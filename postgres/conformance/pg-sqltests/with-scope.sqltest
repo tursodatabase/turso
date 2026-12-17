@@ -1,0 +1,72 @@
+# Which queries of a WITH clause a query sees by their names. Without
+# RECURSIVE a query sees the queries before it: its own name and the name of
+# a later query are names of tables, or of queries of a WITH clause around
+# this one. With RECURSIVE each query sees all queries of the clause.
+# PostgreSQL 18 gave every expected result.
+
+@database :memory:
+
+setup tables {
+    CREATE TABLE wy (a int);
+    INSERT INTO wy VALUES (1), (2);
+    CREATE TABLE wb (v int);
+    INSERT INTO wb VALUES (7);
+}
+
+test with-query-that-names-itself-without-a-table {
+    WITH wx(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM wx WHERE n < 3) SELECT * FROM wx;
+}
+@sqlstate 42P01
+expect error {}
+
+@setup tables
+test with-query-that-names-itself-reads-the-table {
+    WITH wy AS (SELECT a + 10 AS a FROM wy) SELECT min(a), max(a), count(*) FROM wy;
+    WITH wy(a) AS (SELECT a + 10 FROM wy UNION ALL SELECT a + 100 FROM wy WHERE a < 100) SELECT min(a), max(a), count(*) FROM wy;
+    WITH wy AS (SELECT a FROM wy WHERE a IN (SELECT a FROM wy WHERE a > 1)) SELECT * FROM wy;
+    WITH q AS (SELECT 1 AS a), wy AS (SELECT wy.a + q.a AS a FROM wy, q) SELECT min(a), max(a), count(*) FROM wy;
+}
+expect {
+    11|12|2
+    11|102|4
+    2
+    2|3|2
+}
+
+test with-query-that-names-a-later-query-without-a-table {
+    WITH wa AS (SELECT * FROM wc), wc AS (SELECT 1) SELECT * FROM wa;
+}
+@sqlstate 42P01
+expect error {}
+
+@setup tables
+test with-query-that-names-a-later-query-reads-the-table {
+    WITH wa AS (SELECT v FROM wb), wb AS (SELECT 1 AS v) SELECT wa.v, wb.v FROM wa, wb;
+}
+expect {
+    7|1
+}
+
+@setup tables
+test with-recursive-query-sees-itself-and-later-queries {
+    WITH RECURSIVE wy(a) AS (SELECT 1 UNION ALL SELECT a + 1 FROM wy WHERE a < 3) SELECT * FROM wy;
+    WITH RECURSIVE wa AS (SELECT v FROM wb), wb AS (SELECT 1 AS v) SELECT wa.v, wb.v FROM wa, wb;
+}
+expect {
+    1
+    2
+    3
+    1|1
+}
+
+@setup tables
+test with-query-reads-the-with-clause-around-it-before-a-table {
+    WITH wb AS (SELECT 5 AS v) SELECT * FROM (WITH wa AS (SELECT v FROM wb), wb AS (SELECT 6 AS v) SELECT wa.v AS av, wb.v AS bv FROM wa, wb) s;
+    WITH wy AS (SELECT 1 AS a) SELECT * FROM (WITH wy AS (SELECT a + 1 AS a FROM wy) SELECT a FROM wy) s;
+    SELECT min(a), max(a), count(*) FROM (WITH wy AS (SELECT a + 1 AS a FROM wy) SELECT a FROM wy) s;
+}
+expect {
+    5|6
+    2
+    2|3|2
+}

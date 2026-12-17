@@ -1,0 +1,54 @@
+# A subquery of RETURNING reads the table of the statement as it was before
+# the statement (the snapshot of the statement). tursopg computes the
+# subquery after each write, so it refuses such a subquery with 0A000
+# (FIXME(pg-snapshot)). The expected rows are PostgreSQL 18's.
+
+@database :memory:
+
+setup rows {
+    CREATE TABLE t (a int, b text);
+    INSERT INTO t VALUES (1, 'x');
+}
+
+@setup rows
+@compat-gap "syntax:returning"
+test insert-returning-a-count-of-its-table {
+    INSERT INTO t VALUES (2, 'y') RETURNING (SELECT count(*) FROM t);
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup rows
+@compat-gap "syntax:returning"
+test update-returning-a-subquery-of-its-table {
+    UPDATE t SET b = 'z' RETURNING (SELECT max(b) FROM t);
+}
+expect {
+    x
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup rows
+@compat-gap "syntax:returning"
+test delete-returning-a-count-of-its-table {
+    DELETE FROM t RETURNING (SELECT count(*) FROM t);
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup rows
+test insert-returning-a-subquery-of-another-table {
+    CREATE TABLE o (x int);
+    INSERT INTO o VALUES (5);
+    INSERT INTO t VALUES (2, 'y') RETURNING (SELECT x FROM o);
+}
+expect {
+    5
+}

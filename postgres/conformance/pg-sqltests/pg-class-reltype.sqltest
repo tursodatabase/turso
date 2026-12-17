@@ -1,0 +1,38 @@
+# pg_class.reltype is the oid of the composite type of a table, a view or a
+# materialized view, and 0 for an index and a sequence. tursopg makes no
+# composite type for a relation, so a read of reltype of a table fails with
+# 0A000. PostgreSQL 18.7 gave the answers.
+
+@database :memory:
+
+test reltype-of-an-index-and-a-sequence-is-0 {
+    CREATE TABLE t(a int);
+    CREATE INDEX t_a_idx ON t(a);
+    CREATE SEQUENCE s;
+    SELECT relname, reltype FROM pg_class WHERE relname IN ('t_a_idx', 's') ORDER BY 1;
+}
+expect {
+    s|0
+    t_a_idx|0
+}
+
+@compat-gap "type:row-type-of-table"
+test reltype-of-a-table-is-not-supported {
+    CREATE TABLE t(a int);
+    SELECT relname, reltype::regtype FROM pg_class WHERE relname = 't';
+}
+expect {
+    t|t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    the row type of a relation
+}
+
+test other-columns-of-a-table-can-be-read {
+    CREATE TABLE t(a int);
+    SELECT relname, relkind, relpersistence FROM pg_class WHERE relname = 't';
+}
+expect {
+    t|r|p
+}

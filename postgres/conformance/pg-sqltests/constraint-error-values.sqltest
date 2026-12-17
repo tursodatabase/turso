@@ -1,0 +1,127 @@
+# A failed constraint reports the values of the row with the output function
+# of the type of each column, as ExecBuildSlotValueDescription does in
+# PostgreSQL. The DETAIL with the values is not part of the message that the
+# runner checks: postgres/frontend/tests/embedded_errors.rs checks its text.
+# These tests check that the output of an array value gives the error of the
+# constraint and no other error.
+#
+# The runner matches an error pattern without case. Each pattern starts with
+# (?-i), which makes the match exact.
+
+@database :memory:
+
+test check-error-with-a-text-array-with-a-null-element {
+    CREATE TABLE t (id int PRIMARY KEY, b text[] CHECK (cardinality(b) < 2));
+    INSERT INTO t VALUES (1, ARRAY['x y', NULL, 'q"', '', 'NULL']);
+}
+@sqlstate 23514
+expect error {
+    (?-i)new row for relation "t" violates check constraint "t_b_check"
+}
+
+# NOT NULL, CHECK and unique violations on a table with uuid, numeric and
+# timestamptz columns and no array column. The row or the key of the DETAIL
+# goes through uuid_out, numeric_out and timestamptz_out. PostgreSQL 18.7
+# gives each DETAIL of the comments.
+
+# DETAIL:  Failing row contains (null, 1.50, 2024-01-02 03:04:05+00).
+test not-null-error-on-a-uuid-column {
+    SET timezone = 'UTC';
+    CREATE TABLE t (id uuid NOT NULL, amount numeric(10,2), at timestamptz);
+    INSERT INTO t VALUES (NULL, 1.5, '2024-01-02 03:04:05+00');
+}
+@sqlstate 23502
+expect error {
+    (?-i)null value in column "id" of relation "t" violates not-null constraint
+}
+
+# DETAIL:  Failing row contains (a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11, null, 2024-01-02 03:04:05+00).
+test not-null-error-on-a-numeric-column {
+    SET timezone = 'UTC';
+    CREATE TABLE t (id uuid, amount numeric(10,2) NOT NULL, at timestamptz);
+    INSERT INTO t VALUES ('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11', NULL, '2024-01-02 03:04:05+00');
+}
+@sqlstate 23502
+expect error {
+    (?-i)null value in column "amount" of relation "t" violates not-null constraint
+}
+
+# DETAIL:  Failing row contains (a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11, 1.50, null).
+test not-null-error-on-a-timestamptz-column {
+    SET timezone = 'UTC';
+    CREATE TABLE t (id uuid, amount numeric(10,2), at timestamptz NOT NULL);
+    INSERT INTO t VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 1.5, NULL);
+}
+@sqlstate 23502
+expect error {
+    (?-i)null value in column "at" of relation "t" violates not-null constraint
+}
+
+# DETAIL:  Failing row contains (00000000-0000-0000-0000-000000000000, 1.50, 2024-01-02 03:04:05+00).
+test check-error-on-a-uuid-column {
+    SET timezone = 'UTC';
+    CREATE TABLE t (id uuid CHECK (id <> '00000000-0000-0000-0000-000000000000'), amount numeric(10,2), at timestamptz);
+    INSERT INTO t VALUES ('00000000-0000-0000-0000-000000000000', 1.5, '2024-01-02 03:04:05+00');
+}
+@sqlstate 23514
+expect error {
+    (?-i)new row for relation "t" violates check constraint "t_id_check"
+}
+
+# DETAIL:  Failing row contains (a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11, -1.50, 2024-01-02 03:04:05+00).
+test check-error-on-a-numeric-column {
+    SET timezone = 'UTC';
+    CREATE TABLE t (id uuid, amount numeric(10,2) CHECK (amount > 0), at timestamptz);
+    INSERT INTO t VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', -1.5, '2024-01-02 03:04:05+00');
+}
+@sqlstate 23514
+expect error {
+    (?-i)new row for relation "t" violates check constraint "t_amount_check"
+}
+
+# DETAIL:  Failing row contains (a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11, 1.50, 1999-12-31 23:59:59+00).
+test check-error-on-a-timestamptz-column {
+    SET timezone = 'UTC';
+    CREATE TABLE t (id uuid, amount numeric(10,2), at timestamptz CHECK (at > '2000-01-01 00:00:00+00'));
+    INSERT INTO t VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 1.5, '1999-12-31 23:59:59+00');
+}
+@sqlstate 23514
+expect error {
+    (?-i)new row for relation "t" violates check constraint "t_at_check"
+}
+
+# DETAIL:  Key (id)=(a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11) already exists.
+test unique-error-on-a-uuid-column {
+    SET timezone = 'UTC';
+    CREATE TABLE t (id uuid UNIQUE, amount numeric(10,2), at timestamptz);
+    INSERT INTO t VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 1.5, '2024-01-02 03:04:05+00');
+    INSERT INTO t VALUES ('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11', 2, '2025-01-02 03:04:05+00');
+}
+@sqlstate 23505
+expect error {
+    (?-i)duplicate key value violates unique constraint "t_id_key"
+}
+
+# DETAIL:  Key (amount)=(1.50) already exists.
+test unique-error-on-a-numeric-column {
+    SET timezone = 'UTC';
+    CREATE TABLE t (id uuid, amount numeric(10,2) UNIQUE, at timestamptz);
+    INSERT INTO t VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 1.50, '2024-01-02 03:04:05+00');
+    INSERT INTO t VALUES ('b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 1.5, '2025-01-02 03:04:05+00');
+}
+@sqlstate 23505
+expect error {
+    (?-i)duplicate key value violates unique constraint "t_amount_key"
+}
+
+# DETAIL:  Key (at)=(2024-01-02 03:04:05+00) already exists.
+test unique-error-on-a-timestamptz-column {
+    SET timezone = 'UTC';
+    CREATE TABLE t (id uuid, amount numeric(10,2), at timestamptz UNIQUE);
+    INSERT INTO t VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 1.5, '2024-01-02 03:04:05+00');
+    INSERT INTO t VALUES ('b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 2, '2024-01-02 05:04:05+02');
+}
+@sqlstate 23505
+expect error {
+    (?-i)duplicate key value violates unique constraint "t_at_key"
+}

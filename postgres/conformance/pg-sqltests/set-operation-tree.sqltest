@@ -1,0 +1,144 @@
+# PostgreSQL gives the columns of a set operation their types in a tree of
+# operations of two inputs (transformSetOperationTree): an input in
+# parentheses that is a set operation gets its types first. PostgreSQL 18 gave
+# every expected result.
+
+@database :memory:
+
+test right-input-that-is-a-set-operation-gets-its-types-first {
+    SELECT 3 UNION (SELECT '1' UNION SELECT '2');
+}
+@sqlstate 42804
+expect error {
+    UNION types integer and text cannot be matched
+}
+
+test left-to-right-inputs-of-the-right-set-operation-take-the-type-of-the-number {
+    SELECT '1' UNION (SELECT '2' UNION SELECT 3) ORDER BY 1;
+}
+expect {
+    1
+    2
+    3
+}
+
+test two-nulls-in-the-right-set-operation-are-text {
+    SELECT 1 UNION ALL (SELECT NULL UNION ALL SELECT NULL);
+}
+@sqlstate 42804
+expect error {
+    UNION types integer and text cannot be matched
+}
+
+test right-set-operation-of-two-numeric-types {
+    SELECT pg_typeof(x), x FROM (SELECT 1 AS x UNION ALL (SELECT 1.5 UNION ALL SELECT 2)) s ORDER BY x;
+}
+expect {
+    numeric|1
+    numeric|1.5
+    numeric|2
+}
+
+test right-set-operation-removes-its-own-duplicates {
+    SELECT 1 UNION ALL (SELECT 1 UNION SELECT 1);
+    SELECT 1 UNION (SELECT 1 UNION ALL SELECT 1);
+    (SELECT 1 UNION SELECT 2) UNION ALL (SELECT 2 UNION SELECT 3) ORDER BY 1;
+}
+expect {
+    1
+    1
+    1
+    1
+    2
+    2
+    3
+}
+
+test right-intersect-and-except-run-before-the-left-operation {
+    SELECT count(*) FROM (SELECT 1 INTERSECT (SELECT 1 INTERSECT SELECT 2)) s;
+    SELECT 1 EXCEPT (SELECT 1 EXCEPT SELECT 1);
+}
+expect {
+    0
+    1
+}
+
+test right-set-operation-in-a-subquery {
+    SELECT x FROM (SELECT 1 AS x UNION ALL (SELECT 2 UNION ALL SELECT 3)) s ORDER BY x DESC;
+}
+expect {
+    3
+    2
+    1
+}
+
+test collation-of-the-left-input-orders-the-rows-of-the-right-set-operation {
+    SELECT x FROM (SELECT 'b' COLLATE "C" AS x UNION ALL (SELECT 'a' UNION ALL SELECT 'B')) s ORDER BY x;
+}
+expect {
+    B
+    a
+    b
+}
+
+test input-with-limit-and-a-cast-constant {
+    (SELECT '1'::text LIMIT 1) UNION SELECT 1;
+}
+@sqlstate 42804
+expect error {
+    UNION types text and integer cannot be matched
+}
+
+test inputs-with-order-by-and-limit-and-typed-columns {
+    (SELECT 2 AS x ORDER BY 1 LIMIT 1) UNION ALL SELECT 1 ORDER BY 1;
+    SELECT 1.5 UNION ALL (SELECT 2 ORDER BY 1 LIMIT 1) ORDER BY 1;
+}
+expect {
+    1
+    2
+    1.5
+    2
+}
+
+# FIXME(pg-setop-leaf): in PostgreSQL the set operation gives the type of the
+# column to a constant with no type in an input that has ORDER BY, LIMIT,
+# OFFSET or WITH. In tursopg such an input is a query in FROM, which gives the
+# type text to the constant.
+
+@compat-gap "syntax:set-operation"
+test input-with-limit-and-a-string-constant {
+    (SELECT '1' LIMIT 1) UNION SELECT 1;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a constant or a parameter with no type in an input of a set operation that has ORDER BY, LIMIT, OFFSET or WITH is not supported
+}
+
+@compat-gap "syntax:set-operation"
+test input-with-limit-and-a-null {
+    SELECT 2, 3 UNION ALL (SELECT 1 AS a, NULL AS b LIMIT 1) ORDER BY 1;
+}
+expect {
+    1|
+    2|3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a constant or a parameter with no type in an input of a set operation that has ORDER BY, LIMIT, OFFSET or WITH is not supported
+}
+
+@compat-gap "syntax:set-operation"
+test input-with-a-with-clause-and-a-string-constant {
+    (WITH q AS (SELECT 1) SELECT '7' FROM q) UNION SELECT 1 ORDER BY 1;
+}
+expect {
+    1
+    7
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a constant or a parameter with no type in an input of a set operation that has ORDER BY, LIMIT, OFFSET or WITH is not supported
+}

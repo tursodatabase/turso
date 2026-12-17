@@ -182,15 +182,12 @@ expect error {
 }
 
 @setup moods_by_feeling
-@compat-gap "function:enum_range"
 test enum-range-lists-the-labels-in-order {
     SELECT enum_range(NULL::mood);
 }
 expect {
     {sad,ok,happy}
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 setup moods_and_colors {
     CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
@@ -270,12 +267,11 @@ test alter-type-new-value-is-unusable-in-the-transaction-that-adds-it {
 expect error {
     unsafe use of new value "meh" of enum type mood
 }
-@sqlstate 25001
+@sqlstate 0A000
 expect @tursopg error {
-    ALTER TYPE ... ADD cannot run inside a transaction block
+    ALTER TYPE ... ADD VALUE inside a transaction block is not supported
 }
 
-@compat-gap "syntax:alter-type"
 test alter-type-rename-value-of-an-empty-label {
     CREATE TYPE e AS ENUM ('', 'b');
     ALTER TYPE e RENAME VALUE '' TO 'x';
@@ -285,8 +281,6 @@ expect {
     x
     b
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup letters
 @compat-gap "syntax:alter-type"
@@ -303,7 +297,6 @@ expect {
 expect @tursopg error {}
 
 @setup letters
-@compat-gap "syntax:create-index"
 test alter-type-rename-value-with-an-expression-index {
     CREATE INDEX ex ON t ((m::text));
     ALTER TYPE mood RENAME VALUE 'b' TO 'bee';
@@ -312,11 +305,8 @@ test alter-type-rename-value-with-an-expression-index {
 @sqlstate 42P17
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup letters
-@compat-gap "syntax:alter-type"
 test alter-type-add-value-before-an-empty-label {
     CREATE TYPE e AS ENUM ('', 'a', 'b');
     ALTER TYPE e ADD VALUE 'x' BEFORE '';
@@ -328,11 +318,8 @@ expect {
     a
     b
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup letters
-@compat-gap "syntax:alter-type"
 test alter-type-rename-value-with-a-comment-before-value {
     CREATE TYPE e AS ENUM ('', 'a');
     ALTER TYPE e RENAME /* comment */ VALUE '' TO 'x';
@@ -342,8 +329,6 @@ expect {
     x
     a
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup letters
 @compat-gap "syntax:alter-type"
@@ -376,7 +361,6 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "syntax:alter-type"
 test alter-type-add-value-before-an-empty-label-written-as-an-escape-string {
     CREATE TYPE e AS ENUM ('', 'a', 'b');
     ALTER TYPE e ADD VALUE 'x' BEFORE E'';
@@ -388,10 +372,7 @@ expect {
     a
     b
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:alter-type"
 test alter-type-add-value-before-an-empty-label-written-with-dollar-quotes {
     CREATE TYPE e AS ENUM ('', 'a', 'b');
     ALTER TYPE e ADD VALUE 'x' BEFORE $$$$;
@@ -403,10 +384,7 @@ expect {
     a
     b
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:alter-type"
 test alter-type-add-value-after-an-empty-label-written-as-a-unicode-string {
     CREATE TYPE e AS ENUM ('', 'a', 'b');
     ALTER TYPE e ADD VALUE 'x' AFTER U&'';
@@ -418,10 +396,7 @@ expect {
     a
     b
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:alter-type"
 test alter-type-add-value-before-an-empty-label-written-as-two-strings {
     CREATE TYPE e AS ENUM ('', 'a', 'b');
     ALTER TYPE e ADD VALUE 'x' BEFORE ''
@@ -434,8 +409,6 @@ expect {
     a
     b
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup letters
 @compat-gap "type:mood"
@@ -657,40 +630,30 @@ setup mood_arrays {
 }
 
 @setup mood_arrays
-@compat-gap "type:_mood"
 test enum-array-any-with-an-untyped-label {
     SELECT id FROM t WHERE 'sad' = ANY(ms) ORDER BY id;
 }
 expect {
     1
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup mood_arrays
-@compat-gap "type:_mood"
 test enum-array-all-with-an-untyped-label {
     SELECT id FROM t WHERE 'ok' <> ALL(ms) ORDER BY id;
 }
 expect {
     1
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup mood_arrays
-@compat-gap "type:_mood"
 test enum-array-position-of-an-untyped-label {
     SELECT array_position(ms, 'happy') FROM t WHERE id = 1;
 }
 expect {
     2
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup mood_arrays
-@compat-gap "type:_mood"
 test enum-array-remove-of-an-untyped-label {
     SELECT array_remove(ms, 'sad') FROM t ORDER BY id;
 }
@@ -698,11 +661,8 @@ expect {
     {happy}
     {ok}
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup mood_arrays
-@compat-gap "type:_mood"
 test enum-array-append-of-an-untyped-label {
     SELECT array_append(ms, 'ok') FROM t ORDER BY id;
 }
@@ -710,8 +670,6 @@ expect {
     {sad,happy,ok}
     {ok,ok}
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 setup mood_values {
     CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
@@ -720,62 +678,46 @@ setup mood_values {
 }
 
 @setup mood_values
-@compat-gap "type:_mood"
 test enum-array-equals-an-untyped-array-literal {
     SELECT id FROM t WHERE ms = '{ok}';
 }
 expect {
     2
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup mood_values
-@compat-gap "type:_mood"
 test enum-array-differs-from-an-untyped-array-literal {
     SELECT id FROM t WHERE ms <> '{ok}';
 }
 expect {
     1
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup mood_values
-@compat-gap "type:_mood"
 test enum-array-in-a-list-of-untyped-array-literals {
     SELECT id FROM t WHERE ms IN ('{ok}');
 }
 expect {
     2
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup mood_values
-@compat-gap "type:_mood"
 test enum-any-an-untyped-array-literal {
     SELECT id FROM t WHERE m = ANY('{sad,ok}') ORDER BY id;
 }
 expect {
     2
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup mood_values
-@compat-gap "type:_mood"
 test enum-all-an-untyped-array-literal {
     SELECT id FROM t WHERE m <> ALL('{sad,ok}') ORDER BY id;
 }
 expect {
     1
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup mood_values
-@compat-gap "type:_mood"
 test enum-array-concatenated-with-an-untyped-label {
     SELECT ms || 'sad' FROM t WHERE id = 1;
 }
@@ -783,18 +725,51 @@ test enum-array-concatenated-with-an-untyped-label {
 expect error {
     malformed array literal: "sad"
 }
-@sqlstate 0A000
-expect @tursopg error {
-    operator || of an enum array and a value of unknown type is not supported
-}
 
 @setup mood_values
-@compat-gap "type:_mood"
 test enum-array-concatenated-with-an-untyped-array-literal {
     SELECT array_cat(ms, '{sad}') FROM t WHERE id = 1;
 }
 expect {
     {happy,sad,sad}
 }
+
+# A label added between two labels gets the midpoint of their sort orders.
+# When the midpoint is one of the two (float4 has no room left), PostgreSQL
+# gives every label a new sort order (RenumberEnumType) and goes on.
+@compat-gap "syntax:alter-type"
+test alter-type-add-value-that-needs-new-sort-orders {
+    CREATE TYPE e AS ENUM ('a', 'b');
+    ALTER TYPE e ADD VALUE 'x1' AFTER 'a';
+    ALTER TYPE e ADD VALUE 'x2' AFTER 'a';
+    ALTER TYPE e ADD VALUE 'x3' AFTER 'a';
+    ALTER TYPE e ADD VALUE 'x4' AFTER 'a';
+    ALTER TYPE e ADD VALUE 'x5' AFTER 'a';
+    ALTER TYPE e ADD VALUE 'x6' AFTER 'a';
+    ALTER TYPE e ADD VALUE 'x7' AFTER 'a';
+    ALTER TYPE e ADD VALUE 'x8' AFTER 'a';
+    ALTER TYPE e ADD VALUE 'x9' AFTER 'a';
+    ALTER TYPE e ADD VALUE 'x10' AFTER 'a';
+    ALTER TYPE e ADD VALUE 'x11' AFTER 'a';
+    ALTER TYPE e ADD VALUE 'x12' AFTER 'a';
+    ALTER TYPE e ADD VALUE 'x13' AFTER 'a';
+    ALTER TYPE e ADD VALUE 'x14' AFTER 'a';
+    ALTER TYPE e ADD VALUE 'x15' AFTER 'a';
+    ALTER TYPE e ADD VALUE 'x16' AFTER 'a';
+    ALTER TYPE e ADD VALUE 'x17' AFTER 'a';
+    ALTER TYPE e ADD VALUE 'x18' AFTER 'a';
+    ALTER TYPE e ADD VALUE 'x19' AFTER 'a';
+    ALTER TYPE e ADD VALUE 'x20' AFTER 'a';
+    ALTER TYPE e ADD VALUE 'x21' AFTER 'a';
+    ALTER TYPE e ADD VALUE 'x22' AFTER 'a';
+    ALTER TYPE e ADD VALUE 'x23' AFTER 'a';
+    ALTER TYPE e ADD VALUE 'x24' AFTER 'a';
+    SELECT 'x24'::e < 'x23'::e, 'a'::e < 'x24'::e, 'x1'::e < 'b'::e;
+}
+expect {
+    t|t|t
+}
 @sqlstate 0A000
-expect @tursopg error {}
+expect @tursopg error {
+    ALTER TYPE ... ADD VALUE that needs new sort orders for the labels is not supported
+}

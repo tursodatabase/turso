@@ -303,6 +303,10 @@ test regclass-refuses-another-database {
 expect error {
     cross-database references are not implemented: "db.pg_catalog.pg_class"
 }
+@sqlstate 0A000
+expect @tursopg error {
+    a name with a database is not supported in a constant: "db\.pg_catalog\.pg_class"
+}
 
 test regclass-refuses-a-cast-to-boolean {
     SELECT 'pg_class'::regclass::boolean;
@@ -459,6 +463,7 @@ test regclass-in-a-view-needs-the-relation {
 @sqlstate 42P01
 expect error {}
 
+@compat-gap "syntax:create-domain"
 test regclass-in-a-domain-keeps-the-relation-when-it-is-renamed {
     CREATE TABLE h1 (a int);
     CREATE DOMAIN d AS regclass DEFAULT 'h1'::regclass;
@@ -469,6 +474,10 @@ test regclass-in-a-domain-keeps-the-relation-when-it-is-renamed {
 }
 expect {
     h2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    CREATE DOMAIN with DEFAULT is not supported
 }
 
 test regclass-in-a-domain-needs-the-relation {
@@ -497,6 +506,7 @@ expect {
     t
 }
 
+@compat-gap "type:regclass"
 test regclass-default-may-name-the-table-it-is-created-in {
     CREATE TABLE r (c regclass DEFAULT 'r', d int, CHECK (c <> 'r'::regclass OR d IS NULL));
     INSERT INTO r (d) VALUES (NULL);
@@ -504,6 +514,10 @@ test regclass-default-may-name-the-table-it-is-created-in {
 }
 expect {
     r
+}
+@sqlstate 42P01
+expect @tursopg error {
+    relation "r" does not exist
 }
 
 @compat-gap "syntax:create-view"

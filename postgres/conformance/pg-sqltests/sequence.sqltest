@@ -313,6 +313,9 @@ expect error {
     cannot drop column id of table zz_depcol_owner because other objects depend on it
 }
 
+# tursopg reads the names of the sequences in a statement before it creates the
+# sequence of a serial or identity column of the same statement.
+@compat-gap "syntax:create-table"
 test drop-column-refuses-when-a-column-of-the-same-table-uses-its-sequence {
     DROP TABLE IF EXISTS zz_depsame;
     CREATE TABLE zz_depsame (id serial, copy bigint DEFAULT nextval('zz_depsame_id_seq'));
@@ -321,6 +324,26 @@ test drop-column-refuses-when-a-column-of-the-same-table-uses-its-sequence {
 @sqlstate 2BP01
 expect error {
     cannot drop column id of table zz_depsame because other objects depend on it
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an expression that names the sequence zz_depsame_id_seq, which the same statement creates, is not supported
+}
+
+# tursopg reads the names of the sequences in a statement before it creates the
+# sequence of a serial or identity column of the same statement.
+@compat-gap "syntax:create-table"
+test default-names-the-sequence-of-a-serial-column-of-the-same-statement-with-a-cast {
+    CREATE TABLE zz_same_cast (id serial, copy bigint DEFAULT nextval('zz_same_cast_id_seq'::regclass));
+    INSERT INTO zz_same_cast DEFAULT VALUES;
+    SELECT id, copy FROM zz_same_cast;
+}
+expect {
+    1|2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an expression that names the sequence zz_same_cast_id_seq, which the same statement creates, is not supported
 }
 
 test drop-sequence-refuses-when-a-default-uses-it {
@@ -554,6 +577,9 @@ expect error {
     cannot drop sequence
 }
 
+# tursopg reads the names of the sequences in a statement before it creates the
+# sequence of a serial or identity column of the same statement.
+@compat-gap "syntax:create-table"
 test drop-column-drops-its-sequence-when-only-its-own-check-constraint-uses-it {
     CREATE TABLE zz_own_col_check (
         id serial CHECK (id <= nextval('zz_own_col_check_id_seq')),
@@ -565,7 +591,14 @@ test drop-column-drops-its-sequence-when-only-its-own-check-constraint-uses-it {
 expect {
     0
 }
+@sqlstate 0A000
+expect @tursopg error {
+    an expression that names the sequence zz_own_col_check_id_seq, which the same statement creates, is not supported
+}
 
+# tursopg reads the names of the sequences in a statement before it creates the
+# sequence of a serial or identity column of the same statement.
+@compat-gap "syntax:create-table"
 test drop-column-refuses-when-a-check-constraint-of-another-column-uses-its-sequence {
     CREATE TABLE zz_other_col_check (
         id serial,
@@ -576,6 +609,10 @@ test drop-column-refuses-when-a-check-constraint-of-another-column-uses-its-sequ
 @sqlstate 2BP01
 expect error {
     cannot drop column id of table zz_other_col_check because other objects depend on it
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an expression that names the sequence zz_other_col_check_id_seq, which the same statement creates, is not supported
 }
 
 test policy-subquery-keeps-the-sequence-it-was-created-with-after-search-path-changes {
@@ -595,6 +632,9 @@ expect error {
     cannot drop sequence
 }
 
+# tursopg reads the names of the sequences in a statement before it creates the
+# sequence of a serial or identity column of the same statement.
+@compat-gap "syntax:create-table"
 test drop-column-refuses-when-its-check-constraint-uses-its-sequence-but-not-the-column {
     CREATE TABLE zz_unrelated_check (
         id serial CHECK (nextval('zz_unrelated_check_id_seq') > 0),
@@ -605,6 +645,10 @@ test drop-column-refuses-when-its-check-constraint-uses-its-sequence-but-not-the
 @sqlstate 2BP01
 expect error {
     cannot drop column id of table zz_unrelated_check because other objects depend on it
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an expression that names the sequence zz_unrelated_check_id_seq, which the same statement creates, is not supported
 }
 
 test create-sequence-rejects-a-repeated-option {
@@ -634,6 +678,7 @@ expect error {
     sequence type must be smallint, integer, or bigint
 }
 
+@compat-gap "syntax:create-sequence"
 test create-sequence-as-a-type-of-another-schema-does-not-exist {
     DROP SEQUENCE IF EXISTS zz_seq_as_public;
     CREATE SEQUENCE zz_seq_as_public AS public.int4;
@@ -642,7 +687,12 @@ test create-sequence-as-a-type-of-another-schema-does-not-exist {
 expect error {
     type "public.int4" does not exist
 }
+@sqlstate 0A000
+expect @tursopg error {
+    the type name public\.int4, which names a schema other than pg_catalog, is not supported
+}
 
+@compat-gap "syntax:create-sequence"
 test create-sequence-as-a-type-of-a-missing-schema-fails-on-the-schema {
     CREATE SEQUENCE zz_seq_as_missing_schema AS zz_no_such_schema.int4;
 }
@@ -650,7 +700,12 @@ test create-sequence-as-a-type-of-a-missing-schema-fails-on-the-schema {
 expect error {
     schema "zz_no_such_schema" does not exist
 }
+@sqlstate 0A000
+expect @tursopg error {
+    the type name zz_no_such_schema\.int4, which names a schema other than pg_catalog, is not supported
+}
 
+@compat-gap "syntax:create-sequence"
 test create-sequence-as-a-quoted-type-with-capitals-does-not-exist {
     DROP SEQUENCE IF EXISTS zz_seq_as_quoted;
     CREATE SEQUENCE zz_seq_as_quoted AS "INT4";
@@ -658,6 +713,10 @@ test create-sequence-as-a-quoted-type-with-capitals-does-not-exist {
 @sqlstate 42704
 expect error {
     type "INT4" does not exist
+}
+@sqlstate 22023
+expect @tursopg error {
+    sequence type must be smallint, integer, or bigint
 }
 
 test create-sequence-reports-a-repeated-option-before-a-bad-cache {
@@ -687,6 +746,7 @@ expect error {
     conflicting or redundant options
 }
 
+@compat-gap "syntax:sequence-relation"
 test sequence-is-a-relation-with-start-state {
     CREATE SEQUENCE rel_fresh;
     SELECT last_value, log_cnt, is_called FROM rel_fresh;
@@ -694,7 +754,10 @@ test sequence-is-a-relation-with-start-state {
 expect {
     1|0|f
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:sequence-relation"
 test sequence-relation-follows-nextval {
     CREATE SEQUENCE rel_next START 10 INCREMENT 5;
     SELECT nextval('rel_next'), nextval('rel_next');
@@ -704,7 +767,10 @@ expect {
     10|15
     15|t
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:sequence-relation"
 test sequence-relation-follows-setval {
     CREATE SEQUENCE rel_set;
     SELECT setval('rel_set', 40, false);
@@ -718,7 +784,10 @@ expect {
     50
     50|t
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:sequence-relation"
 test sequence-relation-descending {
     CREATE SEQUENCE rel_down INCREMENT -3 MINVALUE -100 MAXVALUE 100 START 100;
     SELECT nextval('rel_down'), nextval('rel_down');
@@ -728,7 +797,10 @@ expect {
     100|97
     97|t
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:sequence-relation"
 test serial-column-sequence-is-a-relation {
     CREATE TABLE rel_serial (id bigserial PRIMARY KEY, title text);
     INSERT INTO rel_serial (title) VALUES ('a'), ('b');
@@ -737,7 +809,10 @@ test serial-column-sequence-is-a-relation {
 expect {
     2|t
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:sequence-relation"
 test sequence-relation-in-schema-and-with-alias {
     CREATE SCHEMA rel_ns;
     CREATE SEQUENCE rel_ns.s START 7;
@@ -746,7 +821,10 @@ test sequence-relation-in-schema-and-with-alias {
 expect {
     7|f
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:sequence-relation"
 test sequence-relation-star {
     CREATE SEQUENCE rel_star START 3;
     SELECT * FROM rel_star;
@@ -754,6 +832,8 @@ test sequence-relation-star {
 expect {
     3|0|f
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test serial-default-prints-the-sequence-as-regclass {
     CREATE TABLE def_serial (id bigserial PRIMARY KEY);
@@ -833,6 +913,7 @@ expect {
     nextval('"Dep_Mixed"'::regclass)|Dep_Mixed|n
 }
 
+@compat-gap "syntax:sequence-relation"
 test sequence-relation-found-in-a-later-search-path-schema {
     CREATE SCHEMA rel_sp_a;
     CREATE SCHEMA rel_sp_b;
@@ -843,7 +924,10 @@ test sequence-relation-found-in-a-later-search-path-schema {
 expect {
     9|0|f
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:sequence-relation"
 test sequence-relation-hides-a-table-of-the-same-name-in-a-later-schema {
     CREATE SCHEMA rel_hide_a;
     CREATE SCHEMA rel_hide_b;
@@ -856,7 +940,10 @@ test sequence-relation-hides-a-table-of-the-same-name-in-a-later-schema {
 expect {
     7|0|f
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:sequence-relation"
 test sequence-relation-shows-nextval-calls-made-in-the-transaction {
     CREATE SEQUENCE rel_tx_seq;
     BEGIN;
@@ -874,6 +961,8 @@ expect {
     2
     2|t
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test default-calling-currval-prints-and-depends-on-the-sequence {
     CREATE SEQUENCE dep_cur_seq;
@@ -962,6 +1051,7 @@ expect error {
     cannot lock rows in sequence "wf_delete_seq"
 }
 
+@compat-gap "syntax:sequence-relation"
 test update-can-set-a-value-from-a-subquery-on-a-sequence {
     CREATE SEQUENCE wf_set_seq START 4;
     CREATE TABLE wf_set (a bigint);
@@ -972,3 +1062,5 @@ test update-can-set-a-value-from-a-subquery-on-a-sequence {
 expect {
     4
 }
+@sqlstate 0A000
+expect @tursopg error {}

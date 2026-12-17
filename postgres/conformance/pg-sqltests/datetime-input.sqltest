@@ -376,17 +376,12 @@ expect {
 
 # PostgreSQL has no = operator for timestamp[] with timestamptz[], so tursopg
 # keeps refusing it although it allows the scalar comparison.
-@compat-gap "operator:timestamp[] = timestamptz[]"
 test datetime-compare-timestamp-array-eq-timestamptz-array {
     SELECT ARRAY['2024-01-05 10:00:00'::timestamp] = ARRAY['2024-01-05 10:00:00+00'::timestamptz];
 }
 @sqlstate 42883
 expect error {
     operator does not exist: timestamp without time zone\[\] = timestamp with time zone\[\]
-}
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type timestamp\[\] with type timestamptz\[\]
 }
 
 # A date compared with a timestamp or a timestamptz fails in tursopg, where
@@ -490,17 +485,12 @@ expect {
     2|2
 }
 
-@compat-gap "operator:timestamptz = date"
 @setup datetime-compare-date-no-index
 test datetime-compare-date-literal-in-timestamptz-scan {
     SELECT id FROM ts WHERE tz IN (CAST('2024-01-05' AS date), CAST('2024-01-06' AS date));
 }
 expect {
     1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type timestamptz with type date
 }
 
 @setup datetime-compare-date-no-index
@@ -590,17 +580,12 @@ expect {
     2|2
 }
 
-@compat-gap "operator:timestamptz = date"
 @setup datetime-compare-date-index
 test datetime-compare-date-literal-in-timestamptz-index {
     SELECT id FROM ts WHERE tz IN (CAST('2024-01-05' AS date), CAST('2024-01-06' AS date));
 }
 expect {
     1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type timestamptz with type date
 }
 
 @setup datetime-compare-date-index
@@ -778,6 +763,7 @@ expect {
 # The index on b.tz makes the join a seek, and the IN forms compare the two
 # types through an ephemeral index.
 @setup datetime-compare-ts-tz
+@compat-gap "syntax:in-subquery"
 test datetime-compare-timestamp-timestamptz-seek-and-in {
     CREATE INDEX b_tz ON b (tz);
     SELECT a.id, b.id FROM a, b WHERE a.ts = b.tz ORDER BY a.id, b.id;
@@ -794,13 +780,13 @@ expect {
     2|1
     2|2
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 # PostgreSQL refuses the comparison of a timestamp with a timestamptz in a
 # generated column, an index expression and a partial index predicate, because
 # its comparison functions are STABLE and these must be IMMUTABLE. A CHECK
-# constraint allows it. (FIXME(pg-catalog): HACK, see
-# refuse_timestamp_timestamptz_comparison_in_schema_expr in
-# core/translate/collate.rs.)
+# constraint allows it.
 
 test datetime-compare-ts-tz-generated-column-is-an-error {
     CREATE TABLE gc (ts timestamp, f boolean GENERATED ALWAYS AS (ts > '2026-01-01+00'::timestamptz) STORED);
@@ -914,7 +900,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    cannot compare type timestamp with type timestamptz
+    the dialect's typer does not type a JOIN USING of columns of two types, or of a column that an earlier FULL or RIGHT JOIN merged yet
 }
 
 # PostgreSQL has no operator that compares a timestamptz with a varchar.
@@ -944,7 +930,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    cannot compare type timestamp with type timestamptz
+    function lag\(anycompatible, integer, anycompatible\) is not supported
 }
 
 # lead's result is one type in PostgreSQL: the timestamp rows convert to
@@ -963,7 +949,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    cannot compare type timestamp with type timestamptz
+    function lead\(anycompatible, integer, anycompatible\) is not supported
 }
 
 # PostgreSQL has no casts between date or time types and numbers: the text of a

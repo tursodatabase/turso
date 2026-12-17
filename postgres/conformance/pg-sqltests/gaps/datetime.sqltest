@@ -175,7 +175,6 @@ expect {
     10000-01-01 00:00:00+00
 }
 
-@compat-gap "type:timestamptz"
 test timestamptz-precision-modifier {
     CREATE TABLE t (created_at timestamptz(3));
     INSERT INTO t VALUES ('2026-01-01 10:00:00.123456+00');
@@ -184,10 +183,7 @@ test timestamptz-precision-modifier {
 expect {
     2026-01-01 10:00:00.123+00
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "syntax:prepare"
 test prepare-timestamptz-parameter {
     CREATE TABLE t (id int, created_at timestamptz);
     PREPARE ins(int, timestamptz) AS INSERT INTO t VALUES ($1, $2);
@@ -197,9 +193,8 @@ test prepare-timestamptz-parameter {
 expect {
     1|2026-01-01 10:00:00+00
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
+@compat-gap "type:clock-constant"
 test default-now-string {
     CREATE TABLE todos (id serial PRIMARY KEY, title text NOT NULL, created_at timestamptz NOT NULL DEFAULT 'now');
     INSERT INTO todos (title) VALUES ('a');
@@ -208,7 +203,10 @@ test default-now-string {
 expect {
     1|a
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "type:clock-constant"
 test where-greater-than-now-string {
     CREATE TABLE t (id int, created_at timestamptz);
     INSERT INTO t VALUES (1, '2025-12-31 23:00Z'), (2, '2026-01-01 00:00Z'), (3, '2026-01-01 10:00Z'), (4, '2026-06-01 00:00+05'), (5, NULL), (6, '2099-01-01Z');
@@ -217,7 +215,10 @@ test where-greater-than-now-string {
 expect {
     6
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "type:clock-constant"
 test where-greater-than-today {
     CREATE TABLE t (id int, created_at timestamptz);
     INSERT INTO t VALUES (1, '2025-12-31 23:00Z'), (2, '2026-01-01 00:00Z'), (3, '2026-01-01 10:00Z'), (4, '2026-06-01 00:00+05'), (5, NULL), (6, '2099-01-01Z');
@@ -226,7 +227,10 @@ test where-greater-than-today {
 expect {
     6
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "type:clock-constant"
 test where-greater-than-tomorrow {
     CREATE TABLE t (id int, created_at timestamptz);
     INSERT INTO t VALUES (1, '2025-12-31 23:00Z'), (2, '2026-01-01 00:00Z'), (3, '2026-01-01 10:00Z'), (4, '2026-06-01 00:00+05'), (5, NULL), (6, '2099-01-01Z');
@@ -235,7 +239,10 @@ test where-greater-than-tomorrow {
 expect {
     6
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "type:clock-constant"
 test where-greater-than-yesterday {
     CREATE TABLE t (id int, created_at timestamptz);
     INSERT INTO t VALUES (1, '2025-12-31 23:00Z'), (2, '2026-01-01 00:00Z'), (3, '2026-01-01 10:00Z'), (4, '2026-06-01 00:00+05'), (5, NULL), (6, '2099-01-01Z');
@@ -244,9 +251,10 @@ test where-greater-than-yesterday {
 expect {
     6
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 # PostgreSQL fills the missing trailing columns with their defaults.
-@compat-gap "syntax:insert"
 test insert-fewer-values-than-columns {
     CREATE TABLE t (id int, created_at timestamptz, done boolean DEFAULT false);
     INSERT INTO t VALUES (1, '2025-12-31 23:00Z'), (2, '2026-01-01 10:00Z'), (3, '2099-01-01Z');
@@ -257,10 +265,7 @@ expect {
     2|open
     3|open
 }
-@sqlstate 42601
-expect @tursopg error {}
 
-@compat-gap "function:pg_typeof"
 test now-minus-interval-days {
     SELECT pg_typeof(now() - interval '7 days');
     SELECT count(*) FROM (SELECT 1) AS one WHERE (now() - interval '7 days') < now() + interval '1000 years';
@@ -269,10 +274,7 @@ expect {
     timestamp with time zone
     1
 }
-@sqlstate 42883
-expect @tursopg error {}
 
-@compat-gap "type:interval"
 test now-minus-interval-field-qualifier {
     SELECT pg_typeof(now() - interval '7' day);
     SELECT count(*) FROM (SELECT 1) AS one WHERE (now() - interval '7' day) < now() + interval '1000 years';
@@ -281,8 +283,6 @@ expect {
     timestamp with time zone
     1
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # An untyped literal next to timestamptz + resolves to interval.
 test timestamptz-plus-untyped-literal {
@@ -414,15 +414,12 @@ expect {
     2026-01-01 10:00:00.5+00
 }
 
-@compat-gap "function:to_timestamp"
 test to-timestamp-with-format {
     SELECT to_timestamp('2026-01-01 10:00', 'YYYY-MM-DD HH24:MI');
 }
 expect {
     2026-01-01 10:00:00+00
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test extract-epoch {
     SELECT extract(epoch FROM timestamptz '2026-08-19 13:45:56.789012+00');
@@ -499,7 +496,6 @@ expect {
     t
 }
 
-@compat-gap "function:make_timestamptz"
 test make-timestamptz-with-a-time-zone-in-a-check {
     CREATE TABLE t (y int, CHECK (make_timestamptz(y, 1, 1, 0, 0, 0, 'UTC') > timestamptz '2000-01-01+00'));
     INSERT INTO t VALUES (2026);
@@ -508,40 +504,28 @@ test make-timestamptz-with-a-time-zone-in-a-check {
 expect {
     2026
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "function:make_timestamptz"
 test make-timestamptz-with-a-time-zone {
     SELECT make_timestamptz(2026, 1, 1, 0, 0, 0, 'UTC');
 }
 expect {
     2026-01-01 00:00:00+00
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "function:make_timestamptz"
 test make-timestamptz-in-an-index {
     CREATE TABLE t (y int);
     CREATE INDEX i ON t (make_timestamptz(y, 1, 1, 0, 0, 0));
 }
 @sqlstate 42P17
 expect error {}
-@sqlstate 42601
-expect @tursopg error {}
 
-@compat-gap "function:make_timestamptz"
 test make-timestamptz-in-an-index-predicate {
     CREATE TABLE t (y int);
     CREATE INDEX i ON t (y) WHERE make_timestamptz(y, 1, 1, 0, 0, 0) > timestamptz '2020-01-01+00';
 }
 @sqlstate 42P17
 expect error {}
-@sqlstate 42601
-expect @tursopg error {}
 
-@compat-gap "function:generate_series"
 test generate-series-timestamp {
     SELECT generate_series(timestamp '2026-01-01', timestamp '2026-01-01 02:00', '1 hour');
 }
@@ -550,8 +534,6 @@ expect {
     2026-01-01 01:00:00
     2026-01-01 02:00:00
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 test timestamptz-cast-to-date {
     SELECT timestamptz '2026-01-31 23:30-05'::date;
@@ -566,15 +548,12 @@ test date-input-invalid {
 @sqlstate 22008
 expect error {}
 
-@compat-gap "type:timestamp"
 test timestamp-precision-modifier {
     SELECT '2026-01-31 10:20:30.123456'::timestamp(2);
 }
 expect {
     2026-01-31 10:20:30.12
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test timestamp-input-infinity {
     SELECT 'infinity'::timestamp;
@@ -804,16 +783,11 @@ expect {
     10:00:00
 }
 
-@compat-gap "type:time(2)"
 test time-with-a-precision {
     SELECT '10:00:00.555555'::time(2)::text;
 }
 expect {
     10:00:00.56
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a type modifier in a cast is not supported
 }
 
 test time-input-with-a-zone-of-the-tz-database {
@@ -824,46 +798,34 @@ expect error {
     invalid input syntax for type time: "10:00 Europe/Helsinki"
 }
 
-# The frontend has no function for generate_series over timestamps with an
-# interval step, and core's would read the interval as a step of 1.
-@compat-gap "function:generate_series"
+# generate_series over timestamps steps by the interval.
 test generate-series-of-timestamps-with-an-interval-step {
     SELECT count(*) FROM generate_series(timestamp '2024-01-01', timestamp '2024-01-02', interval '1 hour');
 }
 expect {
     25
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "function:extract"
 test extract-of-a-time {
     SELECT extract(hour FROM time '10:20:30');
 }
 expect {
     10
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "function:date_part"
 test date-part-of-a-time {
     SELECT date_part('hour', time '10:20:30');
 }
 expect {
     10
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "function:date_part"
 test date-part-of-a-timestamptz-in-an-index {
     CREATE TABLE t (tz timestamptz);
     CREATE INDEX i ON t (date_part('year', tz));
 }
 @sqlstate 42P17
 expect error {}
-expect @tursopg {}
 
 test date-part-of-a-null-unit {
     SELECT date_part(NULL, date '2024-01-01') IS NULL;

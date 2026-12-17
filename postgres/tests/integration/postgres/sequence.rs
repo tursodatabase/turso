@@ -795,9 +795,10 @@ fn test_sequence_passes_integrity_check(db: TempDatabase) {
     let db2 = TempDatabase::builder()
         .with_db_name(path.to_str().unwrap())
         .build();
-    let conn2 = db2.connect_limbo();
+    let conn2 = db2.connect_postgres();
     let rows = conn2
-        .prepare("PRAGMA integrity_check")
+        .inner()
+        .prepare_sqlite("PRAGMA integrity_check")
         .unwrap()
         .run_collect_rows()
         .unwrap();

@@ -29,34 +29,35 @@ expect {
 }
 
 # The engine keeps its catalogs, such as the roles and the privileges of
-# each table, in __turso_internal_* tables, which only a superuser uses.
-@skip-if postgres "PostgreSQL has no __turso_internal_* tables"
+# each table, in __turso_internal_* tables. PostgreSQL has no such
+# relations, so no statement can name them, whatever its role is.
 test role-cannot-read-the-engine-catalog-tables {
     CREATE ROLE gs_catalog_reader;
     SET ROLE gs_catalog_reader;
     SELECT * FROM pg_catalog.__turso_internal_authid;
 }
-@sqlstate 42501
+@sqlstate 42P01
 expect error {
-    permission denied for table __turso_internal_authid
+    relation "pg_catalog.__turso_internal_authid" does not exist
 }
 
-@skip-if postgres "PostgreSQL has no __turso_internal_* tables"
-test superuser-reads-the-engine-catalog-tables {
+test superuser-cannot-read-the-engine-catalog-tables {
     CREATE ROLE gs_catalog_listed;
     SELECT rolname FROM pg_catalog.__turso_internal_authid WHERE rolname = 'gs_catalog_listed';
 }
-expect {
-    gs_catalog_listed
+@sqlstate 42P01
+expect error {
+    relation "pg_catalog.__turso_internal_authid" does not exist
 }
 
-@skip-if postgres "PostgreSQL keeps its oid counter in the control file, not in a sequence"
+# The oid counter is a sequence of the engine. No statement can name it, as
+# in PostgreSQL, which has no such relation.
 test role-cannot-take-an-oid-from-the-oid-counter {
     CREATE ROLE gs_oid_taker;
     SET ROLE gs_oid_taker;
     SELECT nextval('__turso_internal_oids');
 }
-@sqlstate 42501
+@sqlstate 42P01
 expect error {
-    permission denied for sequence __turso_internal_oids
+    relation "__turso_internal_oids" does not exist
 }

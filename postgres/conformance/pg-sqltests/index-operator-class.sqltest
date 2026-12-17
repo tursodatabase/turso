@@ -1,0 +1,100 @@
+# pg_index.indclass holds the default btree operator class of the type of
+# each key column, and pg_index.indcollation the collation of the column.
+# A domain uses the class of its base type, varchar the class of text, an
+# array array_ops and an enum enum_ops. PostgreSQL 18.7 gave the answers.
+
+@database :memory:
+
+@compat-gap "syntax:index-key-order"
+test index-class-and-collation-of-each-column-type {
+    CREATE DOMAIN dd AS text;
+    CREATE TYPE ee AS ENUM ('a');
+    CREATE TABLE t(a int, b text, c varchar(5), d dd, e ee, f int[], g text COLLATE "C", h bpchar(3), i numeric, j uuid, k jsonb, l bytea, m bool, n timestamptz);
+    CREATE INDEX ON t(a, b, c, d, e, f, g, h, i, j, k, l, m, n);
+    SELECT indexrelid::regclass, indclass, indcollation FROM pg_index WHERE indrelid = 't'::regclass;
+}
+expect {
+    t_a_b_c_d_e_f_g_h_i_j_k_l_m_n_idx|1978 3126 3126 3126 10069 10000 3126 10004 3125 10065 10088 10006 10003 3127|0 100 100 100 0 0 950 100 0 0 0 0 0 0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a key that the engine cannot compare as the dialect does
+}
+
+@compat-gap "syntax:index-key-order"
+test index-class-names-of-a-column-index {
+    CREATE TABLE t(a int, c varchar(5), f int[]);
+    CREATE INDEX ON t(a, c, f);
+    SELECT opcname FROM pg_index, unnest(indclass::oid[]) WITH ORDINALITY AS u(class, n), pg_opclass
+    WHERE indrelid = 't'::regclass AND pg_opclass.oid = u.class ORDER BY n;
+}
+expect {
+    int4_ops
+    text_ops
+    array_ops
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a key that the engine cannot compare as the dialect does
+}
+
+# The two tests above without the columns of the types whose keys tursopg
+# refuses (an array and jsonb).
+test index-class-and-collation-of-each-column-type-with-an-index-key {
+    CREATE DOMAIN dd AS text;
+    CREATE TYPE ee AS ENUM ('a');
+    CREATE TABLE t(a int, b text, c varchar(5), d dd, e ee, g text COLLATE "C", h bpchar(3), i numeric, j uuid, l bytea, m bool, n timestamptz, o macaddr);
+    CREATE INDEX ON t(a, b, c, d, e, g, h, i, j, l, m, n, o);
+    SELECT indexrelid::regclass, indclass, indcollation FROM pg_index WHERE indrelid = 't'::regclass;
+}
+expect {
+    t_a_b_c_d_e_g_h_i_j_l_m_n_o_idx|1978 3126 3126 3126 10069 3126 10004 3125 10065 10006 10003 3127 10024|0 100 100 100 0 950 100 0 0 0 0 0 0
+}
+
+test index-class-names-of-a-column-index-with-an-index-key {
+    CREATE TYPE ee AS ENUM ('a');
+    CREATE TABLE t(a int, c varchar(5), e ee, o macaddr);
+    CREATE INDEX ON t(a, c, e, o);
+    SELECT opcname FROM pg_index, unnest(indclass::oid[]) WITH ORDINALITY AS u(class, n), pg_opclass
+    WHERE indrelid = 't'::regclass AND pg_opclass.oid = u.class ORDER BY n;
+}
+expect {
+    int4_ops
+    text_ops
+    enum_ops
+    macaddr_ops
+}
+
+test constraint-index-class-and-collation {
+    CREATE TABLE t(a int PRIMARY KEY, b text UNIQUE, c varchar(3), UNIQUE (c, a));
+    SELECT indexrelid::regclass, indclass, indcollation FROM pg_index WHERE indrelid = 't'::regclass ORDER BY 1;
+}
+expect {
+    t_pkey|1978|0
+    t_b_key|3126|100
+    t_c_a_key|3126 1978|100 0
+}
+
+# tursopg does not know the type of an expression of an index.
+@compat-gap "syntax:catalog"
+test expression-index-class-is-not-supported {
+    CREATE TABLE t(a int, b text);
+    CREATE INDEX ix2 ON t(lower(b), a);
+    SELECT indclass FROM pg_index WHERE indrelid = 't'::regclass;
+}
+expect {
+    3126 1978
+}
+@sqlstate 0A000
+expect @tursopg error {
+    operator class and the collation of an expression of an index
+}
+
+test expression-index-other-columns-can-be-read {
+    CREATE TABLE t(a int, b text);
+    CREATE INDEX ix2 ON t(lower(b), a);
+    SELECT indexrelid::regclass, indkey, indnatts FROM pg_index WHERE indrelid = 't'::regclass;
+}
+expect {
+    ix2|0 1|2
+}

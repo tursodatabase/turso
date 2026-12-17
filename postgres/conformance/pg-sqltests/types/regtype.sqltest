@@ -123,10 +123,6 @@ test regtype-refuses-text-that-is-not-a-type-name {
 expect error {
     syntax error at or near "int4"
 }
-@sqlstate 42601
-expect @tursopg error {
-    invalid type name "int4 int4"
-}
 
 test regtype-refuses-the-empty-text {
     SELECT ''::regtype;
@@ -240,10 +236,6 @@ test regtype-casts-text-with-an-explicit-cast-only {
 @sqlstate 42804
 expect error {
     column "t" is of type regtype but expression is of type text
-}
-@sqlstate 42804
-expect @tursopg error {
-    a value of type text cannot be assigned to type regtype
 }
 
 test regtype-refuses-a-cast-to-boolean {
@@ -413,8 +405,25 @@ test regtype-refuses-a-length-of-zero {
 @sqlstate 22023
 expect error {}
 
+@compat-gap "type:numeric"
 test regtype-refuses-three-modifiers-for-numeric {
     SELECT 'numeric(1, 2, 3)'::regtype;
 }
 @sqlstate 22023
 expect error {}
+@sqlstate 0A000
+expect @tursopg error {
+    a type name with more than two modifiers is not supported: "numeric\(1, 2, 3\)"
+}
+
+# The constant of a regtype DEFAULT is read when the table is created, and
+# it can name a type of a user.
+test regtype-default-names-a-type-of-a-user {
+    CREATE TYPE mood AS ENUM ('a');
+    CREATE TABLE t (a regtype DEFAULT 'mood'::regtype);
+    INSERT INTO t DEFAULT VALUES;
+    SELECT a FROM t;
+}
+expect {
+    mood
+}

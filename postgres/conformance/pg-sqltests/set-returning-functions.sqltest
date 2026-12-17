@@ -65,29 +65,20 @@ test set-returning-function-reads-its-argument-as-the-declared-type {
 expect error {
 }
 
-# A user can define a function with the name of a set-returning function
-# and another number of arguments, and tursopg cannot call a function of a
-# user in FROM.
-@compat-gap "function:pg_partition_ancestors"
+# pg_partition_ancestors takes one argument, so a call with another number
+# of arguments finds no function.
 test set-returning-function-with-no-arguments {
     SELECT * FROM pg_partition_ancestors();
 }
 @sqlstate 42883
 expect error {
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "function:pg_partition_ancestors"
 test set-returning-function-with-too-many-arguments {
     SELECT * FROM pg_partition_ancestors('pg_class', 1);
 }
 @sqlstate 42883
 expect error {
-}
-@sqlstate 0A000
-expect @tursopg error {
 }
 
 @compat-gap "function:pg_partition_ancestors"
@@ -133,16 +124,12 @@ expect error {
 }
 
 # PostgreSQL has no implicit cast from name to regclass and fails with 42883.
-@compat-gap "function:pg_partition_ancestors"
 test set-returning-function-with-an-argument-that-has-no-implicit-cast {
     CREATE TABLE t (n name);
     SELECT count(*) FROM t, pg_partition_ancestors(n);
 }
 @sqlstate 42883
 expect error {
-}
-expect @tursopg {
-    0
 }
 
 test set-returning-function-in-a-select-list {
@@ -266,7 +253,6 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "function:pg_partition_ancestors"
 test set-returning-function-next-to-a-star {
     CREATE TABLE t (a int);
     SELECT count(*) FROM (SELECT *, pg_partition_ancestors('t') FROM t) AS s;
@@ -274,8 +260,6 @@ test set-returning-function-next-to-a-star {
 expect {
     0
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test set-returning-function-next-to-a-table-or-a-column-with-its-name {
     CREATE TABLE pg_partition_ancestors (a int);
@@ -306,9 +290,6 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-# generate_series and unnest are not rows of pg_proc in tursopg, so they are
-# not set-returning functions of a select list.
-@compat-gap "function:generate_series"
 test generate-series-in-a-select-list {
     SELECT generate_series(1, 3);
 }
@@ -317,10 +298,7 @@ expect {
     2
     3
 }
-@sqlstate 42883
-expect @tursopg error {}
 
-@compat-gap "function:generate_series"
 test generate-series-in-a-select-list-for-each-row {
     CREATE TABLE t (a int);
     INSERT INTO t VALUES (1), (2);
@@ -331,10 +309,7 @@ expect {
     2|1
     2|2
 }
-@sqlstate 42883
-expect @tursopg error {}
 
-@compat-gap "function:unnest"
 test unnest-in-a-select-list {
     SELECT unnest(ARRAY[1, 2]);
 }
@@ -342,7 +317,126 @@ expect {
     1
     2
 }
-@sqlstate 42883
+
+# PostgreSQL gives the rows of the function for each row of FROM
+# (ProjectSet), before ORDER BY, DISTINCT and LIMIT.
+test set-returning-function-in-a-select-list-runs-for-each-row-of-from {
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 2), (2, 0), (3, 1), (4, NULL);
+    SELECT a, generate_series(1, b) FROM t;
+    SELECT a, generate_series(1, b) AS g FROM t WHERE a <> 3 ORDER BY g DESC, a;
+    SELECT generate_series(1, 3) LIMIT 2 OFFSET 1;
+    SELECT DISTINCT generate_series(1, 2) FROM t ORDER BY 1;
+    SELECT l.a, r.a, generate_series(1, 2) FROM t l RIGHT JOIN t r ON l.a = r.a + 2 WHERE r.a < 3 ORDER BY 2, 3;
+    SELECT generate_series(1, 2) UNION ALL SELECT generate_series(5, 6);
+    SELECT sum(g) FROM (SELECT generate_series(1, b) AS g FROM t) AS s;
+}
+expect {
+    1|1
+    1|2
+    3|1
+    1|2
+    1|1
+    2
+    3
+    1
+    2
+    3|1|1
+    3|1|2
+    4|2|1
+    4|2|2
+    1
+    2
+    5
+    6
+    4
+}
+
+test set-returning-function-in-the-select-list-of-a-subquery-of-an-expression {
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 2), (2, 0), (3, 1), (4, NULL);
+    SELECT a FROM t WHERE a IN (SELECT generate_series(2, 3)) ORDER BY a;
+    SELECT a, (SELECT generate_series(a, a)) FROM t ORDER BY a;
+    SELECT a FROM t WHERE EXISTS (SELECT generate_series(1, b)) ORDER BY a;
+    SELECT a, ARRAY(SELECT generate_series(1, b)) FROM t WHERE b IS NOT NULL ORDER BY a;
+    INSERT INTO t SELECT generate_series(10, 11), 0;
+    SELECT count(*) FROM t;
+}
+expect {
+    2
+    3
+    1|1
+    2|2
+    3|3
+    4|4
+    1
+    3
+    1|{1,2}
+    2|{}
+    3|{1}
+    6
+}
+
+# The call gives the query no table and no column that a name can read.
+test set-returning-function-in-a-select-list-is-no-column-of-the-query {
+    SELECT generate_series(1, 2), generate_series;
+}
+@sqlstate 42703
+expect error {
+}
+
+test set-returning-function-in-a-select-list-is-no-column-of-where {
+    SELECT generate_series(1, 2) WHERE generate_series > 1;
+}
+@sqlstate 42703
+expect error {
+}
+
+test set-returning-function-in-a-select-list-is-no-table-of-the-query {
+    SELECT generate_series(1, 2) ORDER BY generate_series.generate_series;
+}
+@sqlstate 42P01
+expect error {
+}
+
+# PostgreSQL makes the one row of VALUES the select list of the INSERT.
+@compat-gap "syntax:set-returning-function"
+test set-returning-function-in-the-row-of-insert-values {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (generate_series(1, 2));
+    SELECT a FROM t ORDER BY a;
+}
+expect {
+    1
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# The value of the call is a row.
+@compat-gap "syntax:set-returning-function"
+test set-returning-function-with-several-columns-in-a-select-list {
+    SELECT jsonb_each('{"a": 1}'::jsonb);
+}
+expect {
+    (a,1)
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:set-returning-function"
+test set-returning-function-in-an-argument-of-a-set-returning-function {
+    SELECT generate_series(1, generate_series(1, 3));
+}
+expect {
+    1
+    1
+    2
+    1
+    2
+    3
+}
+@sqlstate 0A000
 expect @tursopg error {}
 
 # A correlated subquery calls unnest again for each outer row, with the same

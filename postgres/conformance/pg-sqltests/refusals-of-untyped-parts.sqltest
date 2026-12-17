@@ -1,0 +1,36 @@
+# A statement that has a part that the typer does not type yet is refused
+# with SQLSTATE 0A000 (feature_not_supported), not with an internal error.
+# Each gap test has a `@compat-gap` label; when tursopg gives the PostgreSQL
+# answer the tursopg run fails with "gap fixed", and then you delete
+# `@compat-gap` and the `expect @tursopg` block.
+
+@database :memory:
+
+# A foreign key is a typed part: the typer chooses how its columns compare.
+test foreign-key-is-not-refused {
+    CREATE TABLE parent (a int PRIMARY KEY);
+    CREATE TABLE child (b int REFERENCES parent);
+    SELECT 1;
+}
+expect {
+    1
+}
+
+# A set operation and a recursive UNION are typed parts: their keys compare
+# with the equality of the type.
+test union-with-order-by-is-not-refused {
+    SELECT 1 UNION SELECT 2 ORDER BY 1;
+}
+expect {
+    1
+    2
+}
+
+test recursive-cte-is-not-refused {
+    WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r ORDER BY n;
+}
+expect {
+    1
+    2
+    3
+}

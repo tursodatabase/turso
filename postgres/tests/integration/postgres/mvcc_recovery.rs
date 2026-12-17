@@ -1,0 +1,347 @@
+//! An open of an MVCC database replays the logical log. The replay reads
+//! the stored tables of each transaction with the types and the schemas
+//! that the transactions of the log made. Each test leaves its statements
+//! in the log, opens the database again and reads the tables.
+
+use super::cross_schema_foreign_keys::{rows, switch_to_mvcc_journal_mode};
+use crate::common::TempDatabase;
+use turso_pg::Connection;
+
+#[test]
+fn recovery_reads_a_table_of_an_enum_of_the_log() {
+    check_reopen(
+        &[],
+        &[
+            "CREATE TYPE mood AS ENUM ('sad', 'ok')",
+            "CREATE TABLE t (id int, m mood DEFAULT 'sad')",
+            "INSERT INTO t VALUES (1, 'ok'), (2, 'sad')",
+            "INSERT INTO t (id) VALUES (3)",
+        ],
+        &[(
+            "SELECT id, m::text AS label FROM t WHERE m < 'ok' OR id = 1 ORDER BY m, id",
+            "2|sad ; 3|sad ; 1|ok",
+        )],
+        &[],
+    );
+}
+
+#[test]
+fn recovery_reads_a_table_of_a_domain_of_the_log() {
+    check_reopen(
+        &[],
+        &[
+            "CREATE DOMAIN pos AS int NOT NULL CHECK (VALUE > 0)",
+            "CREATE TABLE t (a pos)",
+            "INSERT INTO t VALUES (1), (2)",
+        ],
+        &[("SELECT a FROM t ORDER BY a", "1 ; 2")],
+        &[
+            (
+                "INSERT INTO t VALUES (0)",
+                "23514",
+                "value for domain pos violates check constraint \"pos_check\"",
+            ),
+            (
+                "INSERT INTO t VALUES (NULL)",
+                "23502",
+                "domain pos does not allow null values",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn recovery_reads_a_table_of_a_type_in_a_schema_of_the_log() {
+    check_reopen(
+        &[],
+        &[
+            "CREATE SCHEMA s",
+            "CREATE TYPE s.mood AS ENUM ('sad', 'ok')",
+            "CREATE TABLE s.t (id int, m s.mood)",
+            "INSERT INTO s.t VALUES (1, 'ok')",
+        ],
+        &[("SELECT id, m::text FROM s.t", "1|ok")],
+        &[],
+    );
+}
+
+/// The schema of a transaction of the log has the table, also when a later
+/// transaction of the log drops the table again.
+#[test]
+fn recovery_reads_a_table_of_a_type_that_the_log_drops_again() {
+    check_reopen(
+        &[],
+        &[
+            "CREATE TYPE mood AS ENUM ('sad', 'ok')",
+            "CREATE TABLE t (m mood)",
+            "DROP TABLE t",
+        ],
+        &[("SELECT 'sad'::mood::text", "sad")],
+        &[("SELECT * FROM t", "42P01", "relation \"t\" does not exist")],
+    );
+    check_reopen(
+        &[],
+        &[
+            "CREATE TYPE mood AS ENUM ('sad', 'ok')",
+            "CREATE TABLE t (m mood)",
+            "INSERT INTO t VALUES ('ok')",
+            "DROP TABLE t",
+            "DROP TYPE mood",
+            "CREATE TABLE u (a int)",
+            "INSERT INTO u VALUES (7)",
+        ],
+        &[("SELECT a FROM u", "7")],
+        &[(
+            "SELECT 'sad'::mood",
+            "42704",
+            "type \"mood\" does not exist",
+        )],
+    );
+}
+
+/// The file has the types and a table of them. The log drops them, and
+/// gives the name of one of them to a new type.
+#[test]
+fn recovery_drops_a_type_of_the_file() {
+    check_reopen(
+        &[
+            "CREATE TYPE mood AS ENUM ('sad', 'ok')",
+            "CREATE DOMAIN pos AS int CHECK (VALUE > 0)",
+            "CREATE TABLE t (m mood, a pos)",
+            "INSERT INTO t VALUES ('ok', 1)",
+        ],
+        &[
+            "DROP TABLE t",
+            "DROP TYPE mood",
+            "DROP DOMAIN pos",
+            "CREATE TYPE pos AS ENUM ('left', 'right')",
+            "CREATE TABLE t (a pos)",
+            "INSERT INTO t VALUES ('right')",
+        ],
+        &[("SELECT a::text FROM t", "right")],
+        &[(
+            "SELECT 'sad'::mood",
+            "42704",
+            "type \"mood\" does not exist",
+        )],
+    );
+}
+
+/// The log changes the labels of an enum of the file, and a later
+/// transaction of the log makes a table whose default is a new label.
+#[test]
+fn recovery_reads_the_labels_that_the_log_changes() {
+    check_reopen(
+        &[
+            "CREATE TYPE mood AS ENUM ('sad', 'happy')",
+            "CREATE TABLE t (id int, m mood)",
+            "INSERT INTO t VALUES (1, 'happy')",
+        ],
+        &[
+            "ALTER TYPE mood ADD VALUE 'ok' BEFORE 'happy'",
+            "ALTER TYPE mood RENAME VALUE 'sad' TO 'low'",
+            "CREATE TABLE u (id int, m mood DEFAULT 'ok')",
+            "INSERT INTO t VALUES (2, 'ok'), (3, 'low')",
+            "INSERT INTO u (id) VALUES (1)",
+        ],
+        &[
+            (
+                "SELECT id, m::text FROM t WHERE m < 'happy' ORDER BY id",
+                "2|ok ; 3|low",
+            ),
+            ("SELECT id, m::text FROM u", "1|ok"),
+        ],
+        &[(
+            "SELECT 'sad'::mood",
+            "22P02",
+            "invalid input value for enum mood: \"sad\"",
+        )],
+    );
+}
+
+/// The file has an index and a unique constraint on an enum column, and the
+/// log has more rows. The keys compare with enum_cmp before and after the
+/// reopen: a range gives the rows in the order of the labels, and the
+/// unique index refuses a label that it has. The label `meh` has an odd oid,
+/// because ALTER TYPE put it before `ok`, so its comparison reads the sort
+/// orders of the catalog that the open loads. The rows are PostgreSQL 18's.
+#[test]
+fn recovery_reads_an_index_on_an_enum_column_of_the_file() {
+    check_reopen(
+        &[
+            "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')",
+            "ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok'",
+            "CREATE TABLE t (id int, m mood)",
+            "CREATE INDEX t_m ON t (m)",
+            "CREATE TABLE u (m mood UNIQUE)",
+            "INSERT INTO t VALUES (1, 'happy'), (2, 'sad'), (3, 'meh')",
+            "INSERT INTO u VALUES ('meh'), ('happy')",
+        ],
+        &[
+            "INSERT INTO t VALUES (4, 'ok'), (5, 'meh'), (6, NULL)",
+            "INSERT INTO u VALUES ('sad')",
+        ],
+        ENUM_INDEX_QUERIES,
+        ENUM_INDEX_ERRORS,
+    );
+}
+
+/// As above, with the enum, the index and each row only in the log: the
+/// replay of the log puts the keys in the order of enum_cmp.
+#[test]
+fn recovery_reads_an_index_on_an_enum_column_of_the_log() {
+    check_reopen(
+        &[],
+        &[
+            "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')",
+            "ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok'",
+            "CREATE TABLE t (id int, m mood)",
+            "CREATE INDEX t_m ON t (m)",
+            "CREATE TABLE u (m mood UNIQUE)",
+            "INSERT INTO t VALUES (1, 'happy'), (2, 'sad'), (3, 'meh')",
+            "INSERT INTO u VALUES ('meh'), ('happy')",
+            "INSERT INTO t VALUES (4, 'ok'), (5, 'meh'), (6, NULL)",
+            "INSERT INTO u VALUES ('sad')",
+        ],
+        ENUM_INDEX_QUERIES,
+        ENUM_INDEX_ERRORS,
+    );
+}
+
+const ENUM_INDEX_QUERIES: &[(&str, &str)] = &[
+    (
+        "SELECT id, m::text AS label FROM t WHERE m > 'sad' ORDER BY m, id",
+        "3|meh ; 5|meh ; 4|ok ; 1|happy",
+    ),
+    (
+        "SELECT id FROM t WHERE m < 'ok' ORDER BY m DESC, id",
+        "3 ; 5 ; 2",
+    ),
+    ("SELECT id FROM t WHERE m = 'meh' ORDER BY id", "3 ; 5"),
+    (
+        "SELECT m::text AS label FROM u ORDER BY m",
+        "sad ; meh ; happy",
+    ),
+];
+
+const ENUM_INDEX_ERRORS: &[(&str, &str, &str)] = &[
+    (
+        "INSERT INTO u VALUES ('meh')",
+        "23505",
+        "duplicate key value violates unique constraint \"u_m_key\"",
+    ),
+    (
+        "INSERT INTO u VALUES ('sad')",
+        "23505",
+        "duplicate key value violates unique constraint \"u_m_key\"",
+    ),
+];
+
+/// DROP SCHEMA of a built-in schema writes a tombstone, and CREATE SCHEMA
+/// gives the name to a new row of pg_namespace.
+#[test]
+fn recovery_reads_a_table_of_a_public_schema_that_the_log_makes_again() {
+    check_reopen(
+        &[],
+        &[
+            "DROP SCHEMA public",
+            "CREATE SCHEMA public",
+            "CREATE TYPE public.mood AS ENUM ('sad', 'ok')",
+            "CREATE TABLE public.t (m public.mood)",
+            "INSERT INTO public.t VALUES ('ok')",
+        ],
+        &[("SELECT m::text FROM public.t", "ok")],
+        &[],
+    );
+}
+
+/// One transaction of the log makes the schema, the types and the table.
+#[test]
+fn recovery_reads_a_table_of_a_type_of_the_same_transaction() {
+    check_reopen(
+        &[],
+        &[
+            "BEGIN",
+            "CREATE SCHEMA s",
+            "CREATE DOMAIN s.pos AS int CHECK (VALUE > 0)",
+            "CREATE TYPE s.mood AS ENUM ('sad', 'ok')",
+            "CREATE TABLE s.t (a s.pos, m s.mood)",
+            "INSERT INTO s.t VALUES (1, 'ok')",
+            "COMMIT",
+        ],
+        &[("SELECT a, m::text FROM s.t", "1|ok")],
+        &[],
+    );
+}
+
+/// The database is in MVCC mode before the frontend makes its tables, so
+/// the tables of the types and of the schemas are also only in the log.
+#[test]
+fn recovery_reads_a_table_of_an_enum_when_the_catalog_tables_are_in_the_log() {
+    let db = TempDatabase::builder().build();
+    {
+        let conn = db.connect_limbo();
+        conn.pragma_update("journal_mode", "'mvcc'").unwrap();
+        conn.close().unwrap();
+    }
+    let conn = db.connect_postgres();
+    conn.inner().disable_mvcc_auto_checkpoint().unwrap();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TYPE s.mood AS ENUM ('sad', 'ok')",
+        "CREATE TABLE s.t (a s.mood)",
+        "INSERT INTO s.t VALUES ('ok')",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    conn.close().unwrap();
+    drop(conn);
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(rows(&conn, "SELECT a::text FROM s.t"), "ok");
+}
+
+/// Runs `file`, puts it in the database file with a checkpoint, and runs
+/// `log`, which stays in the logical log. Then checks the rows of each
+/// query of `queries` and the SQLSTATE and the message of each statement
+/// of `errors`, before and after a reopen of the database.
+fn check_reopen(
+    file: &[&str],
+    log: &[&str],
+    queries: &[(&str, &str)],
+    errors: &[(&str, &str, &str)],
+) {
+    let db = TempDatabase::builder().build();
+    switch_to_mvcc_journal_mode(&db);
+    let conn = db.connect_postgres();
+    for sql in file {
+        conn.execute(sql).unwrap();
+    }
+    conn.inner()
+        .checkpoint(turso_core::CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+    conn.inner().disable_mvcc_auto_checkpoint().unwrap();
+    for sql in log {
+        conn.execute(sql).unwrap();
+    }
+    let check = |conn: &Connection, when: &str| {
+        for (sql, expected) in queries {
+            assert_eq!(rows(conn, sql), *expected, "{when}: {sql}");
+        }
+        for (sql, sqlstate, message) in errors {
+            let error = conn.execute(sql).unwrap_err();
+            assert_eq!(
+                (error.sqlstate, error.message.as_str()),
+                (*sqlstate, *message),
+                "{when}: {sql}"
+            );
+        }
+    };
+    check(&conn, "before the reopen");
+    conn.close().unwrap();
+    drop(conn);
+    let db = db.reopen();
+    check(&db.connect_postgres(), "after the reopen");
+}

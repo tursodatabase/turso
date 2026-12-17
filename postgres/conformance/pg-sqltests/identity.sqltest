@@ -590,6 +590,9 @@ expect error {
     cannot drop column id of table zz_depcol_owner because other objects depend on it
 }
 
+# tursopg reads the names of the sequences in a statement before it creates the
+# sequence of a serial or identity column of the same statement.
+@compat-gap "syntax:create-table"
 test drop-column-refuses-when-a-column-of-the-same-table-uses-its-sequence {
     DROP TABLE IF EXISTS zz_depsame;
     CREATE TABLE zz_depsame (id int GENERATED ALWAYS AS IDENTITY, copy bigint DEFAULT nextval('zz_depsame_id_seq'));
@@ -598,6 +601,10 @@ test drop-column-refuses-when-a-column-of-the-same-table-uses-its-sequence {
 @sqlstate 2BP01
 expect error {
     cannot drop column id of table zz_depsame because other objects depend on it
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an expression that names the sequence zz_depsame_id_seq, which the same statement creates, is not supported
 }
 
 test identity-takes-the-next-free-sequence-name {

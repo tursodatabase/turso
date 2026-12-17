@@ -1,0 +1,62 @@
+# PostgreSQL 18 gives each NOT NULL column, a primary key column too, a
+# row of pg_constraint with contype n, named <table>_<column>_not_null.
+# conkey is an int2[]. A key and a foreign key are not inheritable
+# (connoinherit). PostgreSQL 18.7 gave the answers.
+
+@database :memory:
+
+test not-null-rows-of-pg-constraint {
+    CREATE TABLE p(x int PRIMARY KEY);
+    CREATE TABLE t(a int PRIMARY KEY, b text NOT NULL UNIQUE CHECK (b <> ''), c int REFERENCES p, d int NOT NULL, CHECK (d > 0));
+    SELECT conname, contype, conkey, condeferrable, condeferred, convalidated, contypid, conindid <> 0, conparentid, confrelid <> 0, conislocal, coninhcount, connoinherit, pg_get_constraintdef(oid), connamespace::regnamespace
+    FROM pg_constraint WHERE conrelid = 't'::regclass ORDER BY conname;
+}
+expect {
+    t_a_not_null|n|{1}|f|f|t|0|f|0|f|t|0|f|NOT NULL a|public
+    t_b_check|c|{2}|f|f|t|0|f|0|f|t|0|f|CHECK ((b <> ''::text))|public
+    t_b_key|u|{2}|f|f|t|0|t|0|f|t|0|t|UNIQUE (b)|public
+    t_b_not_null|n|{2}|f|f|t|0|f|0|f|t|0|f|NOT NULL b|public
+    t_c_fkey|f|{3}|f|f|t|0|t|0|t|t|0|t|FOREIGN KEY (c) REFERENCES p(x)|public
+    t_d_check|c|{4}|f|f|t|0|f|0|f|t|0|f|CHECK ((d > 0))|public
+    t_d_not_null|n|{4}|f|f|t|0|f|0|f|t|0|f|NOT NULL d|public
+    t_pkey|p|{1}|f|f|t|0|t|0|f|t|0|t|PRIMARY KEY (a)|public
+}
+
+test not-null-names-keep-the-case-of-names {
+    CREATE TABLE t2(a int NOT NULL, "A" int NOT NULL);
+    CREATE TABLE "T2"(a int NOT NULL);
+    CREATE TABLE t3(a int, b int, PRIMARY KEY (a, b));
+    SELECT conname, conkey FROM pg_constraint
+    WHERE conrelid IN ('t2'::regclass, '"T2"'::regclass, 't3'::regclass) AND contype = 'n'
+    ORDER BY conname;
+}
+expect {
+    T2_a_not_null|{1}
+    t2_A_not_null|{2}
+    t2_a_not_null|{1}
+    t3_a_not_null|{1}
+    t3_b_not_null|{2}
+}
+
+test conkey-of-a-key-is-an-array {
+    CREATE TABLE t(a int, b int, c int, UNIQUE (c, a));
+    SELECT conkey, conkey[1], array_length(conkey, 1) FROM pg_constraint WHERE conrelid = 't'::regclass;
+}
+expect {
+    {3,1}|3|2
+}
+
+# The schema keeps no name of a NOT NULL constraint, so tursopg refuses the
+# name. PostgreSQL keeps the name nn in pg_constraint.
+@compat-gap "syntax:create-table"
+test named-not-null-is-not-supported {
+    CREATE TABLE t(a int CONSTRAINT nn NOT NULL);
+    SELECT conname, contype FROM pg_constraint WHERE conrelid = 't'::regclass;
+}
+expect {
+    nn|n
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a name for a NOT NULL constraint
+}

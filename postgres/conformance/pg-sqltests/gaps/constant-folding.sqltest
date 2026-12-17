@@ -1,0 +1,20 @@
+# PostgreSQL simplifies each expression when it plans the statement
+# (eval_const_expressions in clauses.c): it folds each call of an immutable
+# function with constant arguments, so a constant that fails fails the
+# statement even when no row is read. tursopg folds no call
+# (FIXME(pg-const-fold) in postgres/frontend/typing). The expected answers are
+# PostgreSQL 18's.
+
+@database :memory:
+
+@compat-gap "syntax:constant-folding"
+test case-arm-that-fails-on-an-empty-table {
+    CREATE TABLE e (a int);
+    SELECT CASE WHEN a > 0 THEN 1 ELSE 1 / 0 END FROM e;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+expect @tursopg {
+}

@@ -557,8 +557,6 @@ fn parent_type_name(
 /// Every key that a new foreign key of `table` can reference: the keys of
 /// the existing tables the dialect allows as parents, and the keys of the
 /// new table itself. While the policy avoids
-/// [`KnownGap::TursopgConfusesSameNameTablesInJoin`], a table of another
-/// schema with the new table's name is not a parent, and while it avoids
 /// [`KnownGap::RepeatedParentColumnChecksOneChildColumnInSqlite`], a key
 /// that lists a column twice is not a parent key.
 pub(super) fn parent_key_candidates<C: Capabilities>(
@@ -569,7 +567,6 @@ pub(super) fn parent_key_candidates<C: Capabilities>(
     let schema = generator.schema();
     let policy = generator.policy();
     let target_db = table.database;
-    let same_name_gap = KnownGap::TursopgConfusesSameNameTablesInJoin;
     let repeated_column_gap = KnownGap::RepeatedParentColumnChecksOneChildColumnInSqlite;
     let mut candidates = Vec::new();
     for parent in &schema.tables {
@@ -583,13 +580,6 @@ pub(super) fn parent_key_candidates<C: Capabilities>(
             }
         };
         if !allowed {
-            continue;
-        }
-        if parent.name == table.name
-            && parent.database.as_deref() != target_db
-            && policy.avoids(same_name_gap)
-        {
-            ctx.record_avoided_gap(same_name_gap);
             continue;
         }
         let primary_key = parent.primary_key_columns();

@@ -248,35 +248,3 @@ fn a_rollback_takes_the_rows_of_its_statements(db: TempDatabase) {
     pg.execute("ROLLBACK").unwrap();
     assert_eq!(dependencies(&pg), OBJECT_DEPENDENCIES);
 }
-
-/// The PostgreSQL frontend has no CREATE VIEW yet. A statement of the
-/// engine makes the view, as a test of the schemas does.
-#[turso_macros::test]
-fn the_rule_of_a_view_has_the_rows_of_the_relations_that_the_view_reads(db: TempDatabase) {
-    let pg = db.connect_postgres();
-    pg.execute("CREATE TABLE a (x int)").unwrap();
-    pg.execute("CREATE TABLE b (y int)").unwrap();
-    let engine = db.connect_limbo();
-    engine
-        .execute("CREATE VIEW public.v AS SELECT a.x, b.y FROM public.a, public.b")
-        .unwrap();
-    let of_rule = |pg: &PgConnection| -> Vec<String> {
-        dependencies(pg)
-            .into_iter()
-            .filter(|row| row.starts_with("rule of "))
-            .collect()
-    };
-    assert_eq!(
-        of_rule(&pg),
-        [
-            "rule of v -> a (n)",
-            "rule of v -> b (n)",
-            "rule of v -> v (i)"
-        ]
-    );
-
-    engine.execute("DROP VIEW public.v").unwrap();
-    assert!(of_rule(&pg).is_empty());
-    // Each table has the row of its schema.
-    assert_eq!(stored_rows(&db), 2);
-}

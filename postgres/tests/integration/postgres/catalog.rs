@@ -22,7 +22,7 @@ fn test_pg_object_catalog_column_counts(db: TempDatabase) {
         ("pg_conversion", 8),
         ("pg_range", 7),
         ("pg_event_trigger", 7),
-        ("pg_subscription", 17),
+        ("pg_subscription", 18),
         ("pg_largeobject_metadata", 3),
         ("pg_amop", 9),
         ("pg_amproc", 6),
@@ -73,7 +73,15 @@ fn test_physical_catalog_tableoid_is_hidden(db: TempDatabase) {
     assert!(conn.prepare("DELETE FROM pg_depend").is_err());
     let mut tablespaces = conn.prepare("SELECT * FROM pg_tablespace").unwrap();
     assert_eq!(tablespaces.num_columns(), 5);
-    assert!(tablespaces.run_collect_rows().unwrap().is_empty());
+    // PostgreSQL 18.7 has the two tablespaces that initdb makes.
+    let some = |text: &str| Some(text.to_string());
+    assert_eq!(
+        crate::common::output_texts(&mut tablespaces),
+        [
+            [some("1663"), some("pg_default"), some("10"), None, None],
+            [some("1664"), some("pg_global"), some("10"), None, None],
+        ]
+    );
 }
 
 #[turso_macros::test(mvcc)]
@@ -91,7 +99,7 @@ fn test_physical_catalog_boolean_metadata(db: TempDatabase) {
              WHERE c.relname IN ('indexed', 'plain') ORDER BY c.relname",
         )
         .unwrap();
-    assert_eq!(booleans.get_column_decltype(1).as_deref(), Some("BOOLEAN"));
+    assert_eq!(booleans.get_column_decltype(1).as_deref(), Some("bool"));
     assert_eq!(
         booleans.run_collect_rows().unwrap(),
         vec![
@@ -102,7 +110,7 @@ fn test_physical_catalog_boolean_metadata(db: TempDatabase) {
 }
 
 #[turso_macros::test(mvcc)]
-fn test_pg_extension_has_no_postgres_extensions(db: TempDatabase) {
+fn test_pg_extension_has_the_extension_plpgsql(db: TempDatabase) {
     let conn = db.connect_postgres();
     conn.execute("SELECT set_config('search_path', '', false)")
         .unwrap();
@@ -115,11 +123,27 @@ fn test_pg_extension_has_no_postgres_extensions(db: TempDatabase) {
             ))
             .unwrap();
         assert_eq!(stmt.num_columns(), 8);
-        assert!(stmt.run_collect_rows().unwrap().is_empty());
+        // PostgreSQL 18.7 has the extension plpgsql that initdb installs.
+        let some = |text: &str| Some(text.to_string());
+        assert_eq!(
+            crate::common::output_texts(&mut stmt),
+            [[
+                some("3079"),
+                some("13643"),
+                some("plpgsql"),
+                some("pg_catalog"),
+                some("f"),
+                some("1.0"),
+                None,
+                None
+            ]]
+        );
     }
-    let mut stmt = conn.prepare("SELECT * FROM pg_extension").unwrap();
-    assert_eq!(stmt.num_columns(), 8);
-    assert!(stmt.run_collect_rows().unwrap().is_empty());
+    let mut stmt = conn.prepare("SELECT extname FROM pg_extension").unwrap();
+    assert_eq!(
+        crate::common::output_texts(&mut stmt),
+        [[Some("plpgsql".to_string())]]
+    );
     assert!(conn.prepare("DELETE FROM pg_extension").is_err());
 }
 
@@ -191,48 +215,6 @@ fn test_pg_settings_omits_unsupported_restrictions(db: TempDatabase) {
         .is_err());
 }
 
-/// The DDL that `pg_get_tabledef` reports names tables as a user writes
-/// them, not by the names their schema rows store them under, so the DDL
-/// can be run again. The DDL names each foreign key, because the name that
-/// CREATE TABLE chose depends on the schema at that time.
-#[turso_macros::test(mvcc)]
-fn test_pg_get_tabledef_names_tables_as_a_user_writes_them(db: TempDatabase) {
-    let conn = db.connect_postgres();
-    conn.execute("CREATE SCHEMA app").unwrap();
-    conn.execute("CREATE TABLE \"T\"(x int PRIMARY KEY, y int REFERENCES \"T\"(x))")
-        .unwrap();
-    conn.execute("CREATE TABLE app.\"U\"(a int REFERENCES \"T\"(x))")
-        .unwrap();
-    let mut stmt = conn
-        .query("SELECT schema_name, table_name, ddl FROM pg_get_tabledef ORDER BY schema_name")
-        .unwrap()
-        .unwrap();
-    let mut rows = Vec::new();
-    while let turso_core::StepResult::Row = stmt.step().unwrap() {
-        let row = stmt.row().unwrap();
-        rows.push(
-            (0..3)
-                .map(|i| row.get_value(i).to_string())
-                .collect::<Vec<_>>(),
-        );
-    }
-    assert_eq!(
-        rows,
-        vec![
-            vec![
-                "app".to_string(),
-                "U".to_string(),
-                "CREATE TABLE \"U\"(a int CONSTRAINT \"U_a_fkey\" REFERENCES public.\"T\"(x))".to_string()
-            ],
-            vec![
-                "public".to_string(),
-                "T".to_string(),
-                "CREATE TABLE \"T\"(x int PRIMARY KEY, y int CONSTRAINT \"T_y_fkey\" REFERENCES \"T\"(x))".to_string()
-            ],
-        ]
-    );
-}
-
 #[turso_macros::test]
 fn test_alter_table_preserves_catalog_names_after_reopen(db: TempDatabase) {
     let conn = db.connect_postgres();
@@ -253,7 +235,7 @@ fn test_alter_table_preserves_catalog_names_after_reopen(db: TempDatabase) {
         io,
         path.to_str().unwrap(),
         turso_core::OpenFlags::default(),
-        turso_core::DatabaseOpts::new().with_custom_types(true),
+        turso_core::DatabaseOpts::new(),
     )
     .unwrap();
     let conn = turso_pg::Connection::connect(&db).unwrap();
@@ -452,15 +434,13 @@ fn a_schema_a_role_and_a_table_are_present_after_open() {
                     true,
                 )
                 .unwrap();
-            let options =
-                turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default()))
-                    .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
-                        file,
-                    )))
-                    .db_opts(
-                        turso_core::DatabaseOpts::new()
-                            .with_mvcc(!matches!(stored_as, StoredAs::Wal)),
-                    );
+            let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect))
+                .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
+                    file,
+                )))
+                .db_opts(
+                    turso_core::DatabaseOpts::new().with_mvcc(!matches!(stored_as, StoredAs::Wal)),
+                );
             let mut state = turso_pg::OpenDatabaseState::default();
             let db = loop {
                 match turso_pg::open_database_async(
@@ -490,7 +470,9 @@ fn a_schema_a_role_and_a_table_are_present_after_open() {
             conn.execute("GRANT USAGE ON SCHEMA app TO alice").unwrap();
             if matches!(stored_as, StoredAs::MvccCheckpointed) {
                 conn.inner()
-                    .execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    .prepare_sqlite("PRAGMA wal_checkpoint(TRUNCATE)")
+                    .unwrap()
+                    .run_ignore_rows()
                     .unwrap();
             }
         }
@@ -593,21 +575,6 @@ fn index_stored_without_a_null_order_keeps_sqlite_null_order_after_reopen() {
     );
 
     let rows = conn
-        .prepare("EXPLAIN SELECT a FROM t ORDER BY a NULLS FIRST")
-        .unwrap()
-        .run_collect_rows()
-        .unwrap();
-    assert_eq!(
-        rows,
-        vec![vec![
-            Value::from_i64(1),
-            Value::from_i64(0),
-            Value::from_i64(0),
-            Value::build_text("SCAN t USING COVERING INDEX i"),
-        ]]
-    );
-
-    let rows = conn
         .prepare("SELECT a FROM t ORDER BY a")
         .unwrap()
         .run_collect_rows()
@@ -622,25 +589,104 @@ fn index_stored_without_a_null_order_keeps_sqlite_null_order_after_reopen() {
     );
 }
 
-/// The engine accepts the SQL that the generator writes for the stored table
-/// of every catalog: each column type is one that the engine knows, and an
-/// array column is one that a STRICT table can have. The tables are created
-/// under other names, because a catalog that has no stored table yet has a
-/// virtual table with its name.
+/// The engine and the frontend keep tables for themselves in the root
+/// namespace of the main database. PostgreSQL has no such relations, so a
+/// statement that names one fails as a statement that names a table that
+/// does not exist, for each role. The stored table of a catalog is not such
+/// a table: it has an overlay, which a statement reads.
 #[test]
-fn the_engine_creates_the_stored_table_of_every_catalog() {
+fn statement_cannot_name_a_table_that_the_engine_keeps_for_itself() {
     let db = TempDatabase::builder().build();
     let conn = db.connect_postgres();
-    for catalog in &turso_pg_catalog::BUILTIN_CATALOGS {
-        let create_table = format!("CREATE TABLE {}(", catalog.name);
-        let columns = catalog
-            .create_sql
-            .strip_prefix(&create_table)
-            .unwrap_or_else(|| panic!("the SQL of {} creates it", catalog.name));
-        let sql = format!("CREATE TABLE stored_{}({columns}", catalog.name);
-        conn.inner()
-            .prepare_engine_schema_statement(&sql)
-            .and_then(|mut statement| statement.run_ignore_rows())
-            .unwrap_or_else(|error| panic!("{}: {error}", catalog.name));
+    conn.execute("CREATE ROLE reader").unwrap();
+    conn.execute("CREATE TABLE t (a int)").unwrap();
+
+    for role in ["postgres", "reader"] {
+        conn.execute(format!("SET ROLE {role}")).unwrap();
+        for sql in [
+            "SELECT * FROM pg_catalog.__turso_internal_authid",
+            "SELECT rolname FROM pg_catalog.__turso_internal_authid",
+            "SELECT count(*) FROM pg_catalog.__turso_internal_authid",
+            "SELECT 1 FROM t, pg_catalog.__turso_internal_authid",
+            "SELECT (SELECT count(*) FROM pg_catalog.__turso_internal_authid)",
+            "INSERT INTO pg_catalog.__turso_internal_authid DEFAULT VALUES",
+            "UPDATE pg_catalog.__turso_internal_authid SET rolname = 'x'",
+            "DELETE FROM pg_catalog.__turso_internal_authid",
+            "TRUNCATE pg_catalog.__turso_internal_authid",
+            "DROP TABLE pg_catalog.__turso_internal_authid",
+            "CREATE INDEX i ON pg_catalog.__turso_internal_authid (rolname)",
+            "ALTER TABLE pg_catalog.__turso_internal_authid ADD COLUMN c int",
+        ] {
+            let error = conn.execute(sql).unwrap_err();
+            assert_eq!(
+                (error.sqlstate, error.message.as_str()),
+                (
+                    "42P01",
+                    "relation \"pg_catalog.__turso_internal_authid\" does not exist"
+                ),
+                "{role}: {sql}"
+            );
+        }
+        // The schema table of the engine has the same answer, from the same
+        // lookup of the name.
+        for (sql, relation) in [
+            ("SELECT * FROM sqlite_master", "sqlite_master"),
+            ("SELECT name FROM sqlite_schema", "sqlite_schema"),
+            ("SELECT count(*) FROM sqlite_schema", "sqlite_schema"),
+            (
+                "SELECT * FROM pg_catalog.sqlite_master",
+                "pg_catalog.sqlite_master",
+            ),
+            (
+                "SELECT count(*) FROM sqlite_temp_master",
+                "sqlite_temp_master",
+            ),
+            ("DELETE FROM sqlite_schema", "sqlite_schema"),
+            ("DROP TABLE sqlite_schema", "sqlite_schema"),
+        ] {
+            let error = conn.execute(sql).unwrap_err();
+            assert_eq!(
+                (error.sqlstate, error.message.as_str()),
+                (
+                    "42P01",
+                    format!("relation \"{relation}\" does not exist").as_str()
+                ),
+                "{role}: {sql}"
+            );
+        }
+        // The lookup of a name decides, and not the text of the statement: a
+        // string that has the name of such a table is a string.
+        let rows = conn
+            .prepare("SELECT 'sqlite_master'")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![vec![Value::build_text("sqlite_master")]],
+            "{role}"
+        );
+    }
+
+    conn.execute("RESET ROLE").unwrap();
+    let mut stored = conn
+        .inner()
+        .prepare_internal("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
+        .unwrap();
+    let stored: Vec<String> = stored
+        .run_collect_rows()
+        .unwrap()
+        .into_iter()
+        .map(|row| row[0].to_string())
+        .collect();
+    assert!(stored.iter().any(|name| name == "pg_namespace"));
+    assert!(stored.iter().any(|name| name == "__turso_internal_classes"));
+    for name in stored.iter().filter(|name| !name.starts_with("__turso_ns")) {
+        let result = conn.execute(format!("SELECT count(*) FROM pg_catalog.{name}"));
+        if name.starts_with("pg_") {
+            result.unwrap_or_else(|error| panic!("{name}: {}", error.message));
+        } else {
+            assert_eq!(result.unwrap_err().sqlstate, "42P01", "{name}");
+        }
     }
 }

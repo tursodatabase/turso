@@ -55,6 +55,7 @@ expect {
     2|1.5
 }
 
+@compat-gap "syntax:window-function"
 test window-sum-is-a-number-again-after-a-nan-leaves-the-frame {
     CREATE TABLE t (n int, x float8);
     INSERT INTO t VALUES (1, 1), (2, 'NaN'), (3, 2), (4, 4), (5, 8);
@@ -68,8 +69,13 @@ expect {
     4|t|f
     5|f|t
 }
+@sqlstate 0A000
+expect @tursopg error {
+    the dialect's typer does not type a window function call yet
+}
 
 
+@compat-gap "function:percentile_cont"
 test percentile-of-nan-is-nan {
     CREATE TABLE t(x float8);
     INSERT INTO t VALUES ('NaN');
@@ -79,7 +85,12 @@ test percentile-of-nan-is-nan {
 expect {
     NaN|NaN
 }
+@sqlstate 0A000
+expect @tursopg error {
+    function percentile_cont\(double precision, double precision\) is not supported
+}
 
+@compat-gap "function:percentile_cont"
 test percentile-interpolation-can-produce-nan {
     CREATE TABLE t(x float8);
     INSERT INTO t VALUES ('-Infinity'), ('Infinity');
@@ -88,7 +99,12 @@ test percentile-interpolation-can-produce-nan {
 expect {
     NaN
 }
+@sqlstate 0A000
+expect @tursopg error {
+    function percentile_cont\(double precision, double precision\) is not supported
+}
 
+@compat-gap "function:percentile_cont"
 test percentile-nan-survives-a-subquery-and-a-predicate {
     CREATE TABLE t(x float8);
     INSERT INTO t VALUES (1), ('NaN');
@@ -98,7 +114,12 @@ test percentile-nan-survives-a-subquery-and-a-predicate {
 expect {
     f|t
 }
+@sqlstate 0A000
+expect @tursopg error {
+    function percentile_cont\(double precision, double precision\) is not supported
+}
 
+@compat-gap "function:percentile_cont"
 test percentile-orders-an-arithmetic-nan-after-numbers {
     CREATE TABLE t(x float8);
     INSERT INTO t VALUES (-('NaN'::float8)), ('Infinity'::float8 - 'Infinity'::float8), (1);
@@ -107,6 +128,10 @@ test percentile-orders-an-arithmetic-nan-after-numbers {
 }
 expect {
     t|NaN
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function percentile_cont\(double precision, double precision\) is not supported
 }
 
 

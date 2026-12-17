@@ -1,0 +1,91 @@
+# ALTER TABLE ADD COLUMN on a table that has rows. PostgreSQL rewrites the
+# table and computes the new column for each row (ATRewriteTable of
+# tablecmds.c). SQLite refuses a NOT NULL column without a default and a
+# stored generated column when the table has rows.
+
+@database :memory:
+
+setup rows {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1), (2);
+}
+
+@setup rows
+test not-null-column-without-default-on-a-table-with-rows {
+    ALTER TABLE t ADD COLUMN c int NOT NULL;
+}
+@sqlstate 23502
+expect error {
+    column "c" of relation "t" contains null values
+}
+
+@setup rows
+test not-null-column-with-default-null-on-a-table-with-rows {
+    ALTER TABLE t ADD COLUMN c int NOT NULL DEFAULT NULL;
+}
+@sqlstate 23502
+expect error {
+    column "c" of relation "t" contains null values
+}
+
+@setup rows
+test not-null-column-with-a-default-fills-the-rows {
+    ALTER TABLE t ADD COLUMN c int NOT NULL DEFAULT 5;
+    SELECT a, c FROM t ORDER BY a;
+}
+expect {
+    1|5
+    2|5
+}
+
+test not-null-column-without-default-on-an-empty-table {
+    CREATE TABLE e (a int);
+    ALTER TABLE e ADD COLUMN c int NOT NULL;
+    INSERT INTO e VALUES (1, 2);
+    SELECT a, c FROM e;
+}
+expect {
+    1|2
+}
+
+@setup rows
+@compat-gap "syntax:alter-table"
+test stored-generated-column-on-a-table-with-rows {
+    ALTER TABLE t ADD COLUMN g int GENERATED ALWAYS AS (a * 2) STORED;
+    SELECT a, g FROM t ORDER BY a;
+}
+expect {
+    1|2
+    2|4
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+test stored-generated-column-on-an-empty-table {
+    CREATE TABLE e (a int);
+    ALTER TABLE e ADD COLUMN g int GENERATED ALWAYS AS (a * 2) STORED;
+    INSERT INTO e (a) VALUES (3);
+    SELECT a, g FROM e;
+}
+expect {
+    3|6
+}
+
+# The table has a row that was written before the array column was added, so
+# a read of that row takes the default of the column. PostgreSQL 18.7 gives
+# these rows. The default of an array column with a type of the dialect is a
+# value of the dialect, which a later ALTER TABLE reads as it reads any other
+# default.
+test add-column-to-a-table-with-an-array-column-that-has-a-default {
+    CREATE TABLE f (x int);
+    INSERT INTO f VALUES (1);
+    ALTER TABLE f ADD COLUMN a int[] DEFAULT '{1,2}';
+    ALTER TABLE f ADD COLUMN a2 int[];
+    ALTER TABLE f ADD COLUMN a3 text DEFAULT 'x';
+    INSERT INTO f (x) VALUES (2);
+    SELECT x, a, a2, a3 FROM f ORDER BY x;
+}
+expect {
+    1|{1,2}||x
+    2|{1,2}||x
+}

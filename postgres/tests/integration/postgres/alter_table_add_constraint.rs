@@ -525,3 +525,29 @@ fn connect(db: &TempDatabase, mvcc: bool) -> Connection {
 
     db.connect_postgres()
 }
+
+#[turso_macros::test]
+fn chosen_names_of_foreign_keys_of_create_table_are_kept_after_reopen(db: TempDatabase) {
+    // GIVEN: a table whose two foreign keys on `x` have no name, and a CHECK
+    // constraint that has the name that PostgreSQL would choose for the
+    // second key.
+    let conn = db.connect_postgres();
+    conn.execute(
+        "CREATE TABLE zp (a int PRIMARY KEY);
+         CREATE TABLE zc (x int REFERENCES zp, CONSTRAINT zc_x_fkey1 CHECK (x > 0),
+                          FOREIGN KEY (x) REFERENCES zp);",
+    )
+    .unwrap();
+    let query =
+        "SELECT conname FROM pg_constraint WHERE conrelid = 'zc'::regclass ORDER BY conname";
+    let names = rows(&conn, query);
+    drop(conn);
+
+    // WHEN: the test opens the database again.
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+
+    // THEN: the keys keep the names that PostgreSQL 18.7 chooses.
+    assert_eq!(names, "zc_x_fkey ; zc_x_fkey1 ; zc_x_fkey2");
+    assert_eq!(rows(&conn, query), names);
+}

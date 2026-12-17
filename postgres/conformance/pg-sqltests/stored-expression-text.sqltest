@@ -1,0 +1,392 @@
+# The text of the expressions that the catalogs store: the keys and the
+# predicate of an index (pg_get_indexdef, pg_indexes, pg_get_expr of
+# pg_index.indexprs and pg_index.indpred), and the pretty mode of
+# pg_get_indexdef, pg_get_constraintdef and pg_get_expr.
+#
+# Each answer is the answer of PostgreSQL 18.7. The tests that print a CASE
+# write `~` in place of each line end.
+
+@database :memory:
+
+test an-index-key-that-is-written-as-a-call-has-no-parentheses {
+    CREATE TABLE t (a int, b int, v varchar(10), s text, r regclass, n numeric, f bool, arr int[]);
+    CREATE INDEX i ON t (lower(s), coalesce(a, 0), nullif(a, b), greatest(a, b), substring(s from 2), trim(s), abs(a));
+    SELECT pg_get_indexdef('i'::regclass);
+    SELECT k, pg_get_indexdef('i'::regclass, k, false), pg_get_indexdef('i'::regclass, k, true) FROM generate_series(1, 7) k;
+}
+expect {
+    CREATE INDEX i ON public.t USING btree (lower(s), COALESCE(a, 0), NULLIF(a, b), GREATEST(a, b), SUBSTRING(s FROM 2), TRIM(BOTH FROM s), abs(a))
+    1|lower(s)|lower(s)
+    2|COALESCE(a, 0)|COALESCE(a, 0)
+    3|NULLIF(a, b)|NULLIF(a, b)
+    4|GREATEST(a, b)|GREATEST(a, b)
+    5|SUBSTRING(s FROM 2)|SUBSTRING(s FROM 2)
+    6|TRIM(BOTH FROM s)|TRIM(BOTH FROM s)
+    7|abs(a)|abs(a)
+}
+
+test an-index-key-that-is-not-a-call-has-parentheses {
+    CREATE TABLE t (a int, b int, v varchar(10), s text, r regclass, n numeric, f bool, arr int[]);
+    CREATE INDEX i ON t ((a + b), (v::text), (s || 'x'), (a IS NULL), (NOT f), (-a), (a = ANY (ARRAY[1, 2])), (a::bigint), (position('a' in s)), (s LIKE 'a%'), (a BETWEEN 1 AND 3), (arr[1]));
+    SELECT pg_get_indexdef('i'::regclass);
+    SELECT pg_get_indexdef('i'::regclass, 0, true);
+    SELECT k, pg_get_indexdef('i'::regclass, k, false), pg_get_indexdef('i'::regclass, k, true) FROM generate_series(1, 12) k;
+}
+expect {
+    CREATE INDEX i ON public.t USING btree (((a + b)), ((v)::text), ((s || 'x'::text)), ((a IS NULL)), ((NOT f)), ((- a)), ((a = ANY (ARRAY[1, 2]))), ((a)::bigint), POSITION(('a'::text) IN (s)), ((s ~~ 'a%'::text)), (((a >= 1) AND (a <= 3))), (arr[1]))
+    CREATE INDEX i ON t USING btree ((a + b), (v::text), (s || 'x'::text), (a IS NULL), (NOT f), (- a), (a = ANY (ARRAY[1, 2])), (a::bigint), POSITION(('a'::text) IN (s)), (s ~~ 'a%'::text), (a >= 1 AND a <= 3), (arr[1]))
+    1|((a + b))|(a + b)
+    2|((v)::text)|(v::text)
+    3|((s || 'x'::text))|(s || 'x'::text)
+    4|((a IS NULL))|(a IS NULL)
+    5|((NOT f))|(NOT f)
+    6|((- a))|(- a)
+    7|((a = ANY (ARRAY[1, 2])))|(a = ANY (ARRAY[1, 2]))
+    8|((a)::bigint)|(a::bigint)
+    9|POSITION(('a'::text) IN (s))|POSITION(('a'::text) IN (s))
+    10|((s ~~ 'a%'::text))|(s ~~ 'a%'::text)
+    11|(((a >= 1) AND (a <= 3)))|(a >= 1 AND a <= 3)
+    12|(arr[1])|(arr[1])
+}
+
+test an-index-key-keeps-its-order-after-its-text {
+    CREATE TABLE t (a int, b int, v varchar(10), s text, r regclass, n numeric, f bool, arr int[]);
+    CREATE INDEX i ON t ((a + b) DESC, lower(s) NULLS FIRST, (b * 2) DESC NULLS LAST, a);
+    SELECT pg_get_indexdef('i'::regclass);
+    SELECT pg_get_indexdef('i'::regclass, 0, true);
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i';
+    SELECT k, pg_get_indexdef('i'::regclass, k, false) FROM generate_series(0, 5) k;
+}
+expect {
+    CREATE INDEX i ON public.t USING btree (((a + b)) DESC, lower(s) NULLS FIRST, ((b * 2)) DESC NULLS LAST, a)
+    CREATE INDEX i ON t USING btree ((a + b) DESC, lower(s) NULLS FIRST, (b * 2) DESC NULLS LAST, a)
+    CREATE INDEX i ON public.t USING btree (((a + b)) DESC, lower(s) NULLS FIRST, ((b * 2)) DESC NULLS LAST, a)
+    0|CREATE INDEX i ON public.t USING btree (((a + b)) DESC, lower(s) NULLS FIRST, ((b * 2)) DESC NULLS LAST, a)
+    1|((a + b))
+    2|lower(s)
+    3|((b * 2))
+    4|a
+    5|
+}
+
+test an-index-key-with-a-case-is-printed-on-several-lines {
+    CREATE TABLE t (a int, b int, v varchar(10), s text, r regclass, n numeric, f bool, arr int[]);
+    CREATE INDEX i ON t ((CASE WHEN a > 0 THEN 1 ELSE 2 END), (CASE a WHEN 1 THEN b + 1 ELSE 2 END));
+    SELECT replace(pg_get_indexdef('i'::regclass), chr(10), '~');
+    SELECT replace(pg_get_indexdef('i'::regclass, 0, true), chr(10), '~');
+    SELECT replace(pg_get_expr(indexprs, indrelid), chr(10), '~') FROM pg_index WHERE indexrelid = 'i'::regclass;
+}
+expect {
+    CREATE INDEX i ON public.t USING btree ((~CASE~    WHEN (a > 0) THEN 1~    ELSE 2~END), (~CASE a~    WHEN 1 THEN (b + 1)~    ELSE 2~END))
+    CREATE INDEX i ON t USING btree ((~CASE~    WHEN a > 0 THEN 1~    ELSE 2~END), (~CASE a~    WHEN 1 THEN b + 1~    ELSE 2~END))
+    ~CASE~    WHEN (a > 0) THEN 1~    ELSE 2~END,~CASE a~    WHEN 1 THEN (b + 1)~    ELSE 2~END
+}
+
+test pretty-index-keys-have-the-parentheses-that-arithmetic-needs {
+    CREATE TABLE t (a int, b int, v varchar(10), s text, r regclass, n numeric, f bool, arr int[]);
+    CREATE INDEX i ON t (((a + b) * 2), (a - (b - 1)), ((a - b) - 1), (a + b * 2), (a / (b / 2)), (a / b / 2), (-(a + b)), (a % 2 + b), ((a + 1)::text || s), (a + 1 > b), (abs(a + b)), (coalesce(a + 1, b * 2)));
+    SELECT k, pg_get_indexdef('i'::regclass, k, false), pg_get_indexdef('i'::regclass, k, true) FROM generate_series(1, 12) k;
+}
+expect {
+    1|(((a + b) * 2))|((a + b) * 2)
+    2|((a - (b - 1)))|(a - (b - 1))
+    3|(((a - b) - 1))|(a - b - 1)
+    4|((a + (b * 2)))|(a + b * 2)
+    5|((a / (b / 2)))|(a / (b / 2))
+    6|(((a / b) / 2))|(a / b / 2)
+    7|((- (a + b)))|(- (a + b))
+    8|(((a % 2) + b))|(a % 2 + b)
+    9|((((a + 1))::text || s))|(((a + 1)::text) || s)
+    10|(((a + 1) > b))|((a + 1) > b)
+    11|abs((a + b))|abs(a + b)
+    12|COALESCE((a + 1), (b * 2))|COALESCE(a + 1, b * 2)
+}
+
+test pretty-index-keys-have-the-parentheses-that-conditions-need {
+    CREATE TABLE t (a int, b int, v varchar(10), s text, r regclass, n numeric, f bool, arr int[]);
+    CREATE INDEX i ON t (((a > 0) = f), ((a IS NULL) IS NOT TRUE), (f AND NOT (a > 0 OR b > 0)), (a > 0 AND (b > 0 OR f)), ((a > 0 AND b > 0) OR f), (nullif(a, 1) IS NULL), (a IS DISTINCT FROM b), (f IS NOT TRUE), (a IN (1, 2)), ((a + b) IS NOT NULL));
+    SELECT k, pg_get_indexdef('i'::regclass, k, false), pg_get_indexdef('i'::regclass, k, true) FROM generate_series(1, 10) k;
+}
+expect {
+    1|(((a > 0) = f))|((a > 0) = f)
+    2|(((a IS NULL) IS NOT TRUE))|((a IS NULL) IS NOT TRUE)
+    3|((f AND (NOT ((a > 0) OR (b > 0)))))|(f AND NOT (a > 0 OR b > 0))
+    4|(((a > 0) AND ((b > 0) OR f)))|(a > 0 AND (b > 0 OR f))
+    5|((((a > 0) AND (b > 0)) OR f))|(a > 0 AND b > 0 OR f)
+    6|((NULLIF(a, 1) IS NULL))|(NULLIF(a, 1) IS NULL)
+    7|((a IS DISTINCT FROM b))|(a IS DISTINCT FROM b)
+    8|((f IS NOT TRUE))|(f IS NOT TRUE)
+    9|((a = ANY (ARRAY[1, 2])))|(a = ANY (ARRAY[1, 2]))
+    10|(((a + b) IS NOT NULL))|((a + b) IS NOT NULL)
+}
+
+test an-index-key-prints-the-call-of-an-sql-function-and-not-its-body {
+    CREATE TABLE t (a int, b int, v varchar(10), s text, r regclass, n numeric, f bool, arr int[]);
+    CREATE FUNCTION f1(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1 + 1';
+    CREATE SCHEMA s1;
+    CREATE FUNCTION s1.g(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1 * 2';
+    CREATE INDEX i ON t (f1(a), s1.g(a), (f1(a) + 1), (s1.g(a + b) * 2), f1(s1.g(a))) WHERE s1.g(b) > f1(0);
+    SELECT pg_get_indexdef('i'::regclass);
+    SELECT pg_get_indexdef('i'::regclass, 0, true);
+    SELECT pg_get_expr(indexprs, indrelid), pg_get_expr(indpred, indrelid) FROM pg_index WHERE indexrelid = 'i'::regclass;
+    SET search_path TO s1, public;
+    SELECT pg_get_indexdef('i'::regclass, 0, true);
+}
+expect {
+    CREATE INDEX i ON public.t USING btree (f1(a), s1.g(a), ((f1(a) + 1)), ((s1.g((a + b)) * 2)), f1(s1.g(a))) WHERE (s1.g(b) > f1(0))
+    CREATE INDEX i ON t USING btree (f1(a), s1.g(a), (f1(a) + 1), (s1.g(a + b) * 2), f1(s1.g(a))) WHERE s1.g(b) > f1(0)
+    f1(a), s1.g(a), (f1(a) + 1), (s1.g((a + b)) * 2), f1(s1.g(a))|(s1.g(b) > f1(0))
+    CREATE INDEX i ON t USING btree (f1(a), g(a), (f1(a) + 1), (g(a + b) * 2), f1(g(a))) WHERE g(b) > f1(0)
+}
+
+test the-predicate-of-an-index-prints-as-postgresql-prints-it {
+    CREATE TABLE t (a int, b int, v varchar(10), s text, r regclass, n numeric, f bool, arr int[]);
+    CREATE INDEX i00 ON t (a) WHERE a > 0 AND b < 5;
+    CREATE INDEX i01 ON t (a) WHERE r = 't'::regclass;
+    CREATE INDEX i02 ON t (a) WHERE a > 0 OR b > 0 AND f;
+    CREATE INDEX i03 ON t (a) WHERE NOT f;
+    CREATE INDEX i04 ON t (a) WHERE s IS NOT NULL;
+    CREATE INDEX i05 ON t (a) WHERE (a + b) * 2 > n;
+    CREATE INDEX i06 ON t (a) WHERE (a > 0 OR b > 0) AND f;
+    CREATE INDEX i07 ON t (a) WHERE a IN (1, 2) AND s LIKE 'x%';
+    CREATE INDEX i08 ON t (a) WHERE f;
+    CREATE INDEX i09 ON t (a) WHERE a > 0 AND (b > 0 AND f);
+    CREATE INDEX i10 ON t (a) WHERE f IS TRUE OR a IS NULL;
+    CREATE INDEX i11 ON t (a) WHERE a + n > 0;
+    CREATE INDEX i12 ON t (a) WHERE v = 'x';
+    SELECT c.relname, pg_get_expr(i.indpred, i.indrelid), pg_get_expr(i.indpred, i.indrelid, true) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 't'::regclass ORDER BY c.relname;
+    SELECT pg_get_indexdef('i00'::regclass);
+    SELECT pg_get_indexdef('i00'::regclass, 0, true);
+    SELECT pg_get_indexdef('i01'::regclass);
+    SELECT pg_get_indexdef('i01'::regclass, 0, true);
+}
+expect {
+    i00|((a > 0) AND (b < 5))|a > 0 AND b < 5
+    i01|((r)::oid = ('t'::regclass)::oid)|r::oid = 't'::regclass::oid
+    i02|((a > 0) OR ((b > 0) AND f))|a > 0 OR b > 0 AND f
+    i03|(NOT f)|NOT f
+    i04|(s IS NOT NULL)|s IS NOT NULL
+    i05|((((a + b) * 2))::numeric > n)|((a + b) * 2)::numeric > n
+    i06|(((a > 0) OR (b > 0)) AND f)|(a > 0 OR b > 0) AND f
+    i07|((a = ANY (ARRAY[1, 2])) AND (s ~~ 'x%'::text))|(a = ANY (ARRAY[1, 2])) AND s ~~ 'x%'::text
+    i08|f|f
+    i09|((a > 0) AND ((b > 0) AND f))|a > 0 AND b > 0 AND f
+    i10|((f IS TRUE) OR (a IS NULL))|f IS TRUE OR a IS NULL
+    i11|(((a)::numeric + n) > (0)::numeric)|(a::numeric + n) > 0::numeric
+    i12|((v)::text = 'x'::text)|v::text = 'x'::text
+    CREATE INDEX i00 ON public.t USING btree (a) WHERE ((a > 0) AND (b < 5))
+    CREATE INDEX i00 ON t USING btree (a) WHERE a > 0 AND b < 5
+    CREATE INDEX i01 ON public.t USING btree (a) WHERE ((r)::oid = ('t'::regclass)::oid)
+    CREATE INDEX i01 ON t USING btree (a) WHERE r::oid = 't'::regclass::oid
+}
+
+test pg-get-expr-prints-the-expressions-of-an-index-with-commas-and-no-other-parentheses {
+    CREATE TABLE t (a int, b int, v varchar(10), s text, r regclass, n numeric, f bool, arr int[]);
+    CREATE UNIQUE INDEX i ON t ((a + b), a, lower(s), (v::text), (b * 2 + 1)) WHERE s IS NOT NULL;
+    SELECT pg_get_expr(indexprs, indrelid), pg_get_expr(indexprs, indrelid, false), pg_get_expr(indexprs, indrelid, true) FROM pg_index WHERE indexrelid = 'i'::regclass;
+    SELECT pg_get_indexdef('i'::regclass);
+}
+expect {
+    (a + b), lower(s), (v)::text, ((b * 2) + 1)|(a + b), lower(s), (v)::text, ((b * 2) + 1)|a + b, lower(s), v::text, b * 2 + 1
+    CREATE UNIQUE INDEX i ON public.t USING btree (((a + b)), a, lower(s), ((v)::text), (((b * 2) + 1))) WHERE (s IS NOT NULL)
+}
+
+test pretty-check-constraints-have-only-the-parentheses-that-they-need {
+    CREATE TABLE t (a int, n bigint, s text, v varchar(10), arr int[], ts timestamptz, f bool, CONSTRAINT c01 CHECK ((a + 1) * 2 > n - (a - 1)), CONSTRAINT c02 CHECK (a + n * 2 > 0 AND (f OR a IS NULL)), CONSTRAINT c03 CHECK ((a > 0) IS TRUE), CONSTRAINT c04 CHECK (a = ANY (arr) AND NOT (a + 1 = ALL (arr))), CONSTRAINT c05 CHECK ((ts AT TIME ZONE 'UTC')::date > '2000-01-01'), CONSTRAINT c06 CHECK (- (a + 1) > 0), CONSTRAINT c07 CHECK ((a::bigint + n)::text <> ''), CONSTRAINT c08 CHECK ((f AND a > 0) IS NOT FALSE), CONSTRAINT c09 CHECK (s || 'a' || 'b' <> ''), CONSTRAINT c10 CHECK (s || ('a' || 'b') <> ''), CONSTRAINT c11 CHECK (a - 1 - 2 > 0), CONSTRAINT c12 CHECK (a - (1 - 2) > 0), CONSTRAINT c13 CHECK (a * 2 / 3 % 4 > 0), CONSTRAINT c14 CHECK ((a > 0) = f), CONSTRAINT c15 CHECK (arr[a + 1] > 0), CONSTRAINT c16 CHECK ((arr || 1)[1] > 0), CONSTRAINT c17 CHECK (upper(s || 'x') <> ''), CONSTRAINT c18 CHECK (s COLLATE "C" > 'a'), CONSTRAINT c19 CHECK (a NOT BETWEEN 1 AND 3), CONSTRAINT c20 CHECK (v::varchar(3) <> 'x'), CONSTRAINT c21 CHECK (position('a' in s) > 0), CONSTRAINT c22 CHECK (row(a, n) IS NOT NULL), CONSTRAINT c23 CHECK (extract(year from ts) > 2000));
+    SELECT conname, pg_get_constraintdef(oid, true) FROM pg_constraint WHERE conrelid = 't'::regclass ORDER BY conname;
+    SELECT pg_get_expr(conbin, conrelid, true) FROM pg_constraint WHERE conname = 'c02';
+    SELECT pg_get_constraintdef(oid), pg_get_constraintdef(oid, false) FROM pg_constraint WHERE conname = 'c02';
+}
+expect {
+    c01|CHECK (((a + 1) * 2) > (n - (a - 1)))
+    c02|CHECK ((a + n * 2) > 0 AND (f OR a IS NULL))
+    c03|CHECK ((a > 0) IS TRUE)
+    c04|CHECK ((a = ANY (arr)) AND NOT ((a + 1) = ALL (arr)))
+    c05|CHECK ((ts AT TIME ZONE 'UTC'::text)::date > '2000-01-01'::date)
+    c06|CHECK ((- (a + 1)) > 0)
+    c07|CHECK (((a::bigint + n)::text) <> ''::text)
+    c08|CHECK ((f AND a > 0) IS NOT FALSE)
+    c09|CHECK (((s || 'a'::text) || 'b'::text) <> ''::text)
+    c10|CHECK ((s || ('a'::text || 'b'::text)) <> ''::text)
+    c11|CHECK ((a - 1 - 2) > 0)
+    c12|CHECK ((a - (1 - 2)) > 0)
+    c13|CHECK ((a * 2 / 3 % 4) > 0)
+    c14|CHECK ((a > 0) = f)
+    c15|CHECK (arr[a + 1] > 0)
+    c16|CHECK ((arr || 1)[1] > 0)
+    c17|CHECK (upper(s || 'x'::text) <> ''::text)
+    c18|CHECK ((s COLLATE "C") > 'a'::text)
+    c19|CHECK (a < 1 OR a > 3)
+    c20|CHECK (v::character varying(3)::text <> 'x'::text)
+    c21|CHECK (POSITION(('a'::text) IN (s)) > 0)
+    c22|CHECK (ROW(a, n) IS NOT NULL)
+    c23|CHECK (EXTRACT(year FROM ts) > 2000::numeric)
+    (a + n * 2) > 0 AND (f OR a IS NULL)
+    CHECK ((((a + (n * 2)) > 0) AND (f OR (a IS NULL))))|CHECK ((((a + (n * 2)) > 0) AND (f OR (a IS NULL))))
+}
+
+test pretty-check-with-a-case-keeps-the-lines-of-the-case {
+    CREATE TABLE t (a int, f bool, CONSTRAINT c CHECK ((CASE WHEN f THEN a + 1 ELSE 0 END) > 0));
+    SELECT replace(pg_get_constraintdef(oid, true), chr(10), '~') FROM pg_constraint WHERE conname = 'c';
+}
+expect {
+    CHECK (~CASE~    WHEN f THEN a + 1~    ELSE 0~END > 0)
+}
+
+test pretty-policy-conditions-have-only-the-parentheses-that-they-need {
+    CREATE SCHEMA auth;
+    CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql AS 'SELECT NULL::uuid';
+    CREATE TABLE t (user_id uuid, team int, owner text, f bool);
+    CREATE POLICY p01 ON t USING (user_id = (SELECT auth.uid()));
+    CREATE POLICY p02 ON t USING (team IN (SELECT 1));
+    CREATE POLICY p03 ON t USING (team NOT IN (SELECT 1));
+    CREATE POLICY p04 ON t USING (owner = (SELECT current_user));
+    CREATE POLICY p05 ON t USING (team = (SELECT team + 1));
+    CREATE POLICY p06 ON t USING (team > 0 AND user_id = (SELECT auth.uid()) OR owner = current_user);
+    CREATE POLICY p07 ON t USING (team + 1 IN (SELECT 1 + 2));
+    CREATE POLICY p08 ON t USING ((team > 0) IN (SELECT true));
+    CREATE POLICY p09 ON t USING (team::bigint IN (SELECT 1::bigint));
+    CREATE POLICY p10 ON t USING ((f AND team > 0) IN (SELECT true));
+    CREATE POLICY p11 ON t USING (team = (SELECT 1) + (SELECT 2) * 3);
+    CREATE POLICY p12 ON t USING (coalesce((SELECT 1), team) > 0);
+    CREATE POLICY p13 ON t USING (NOT (team IN (SELECT 1)) AND f);
+    SELECT polname, pg_get_expr(polqual, polrelid, true) FROM pg_policy WHERE polrelid = 't'::regclass ORDER BY polname;
+    SELECT pg_get_expr(polqual, polrelid) FROM pg_policy WHERE polname = 'p07';
+}
+expect {
+    p01|user_id = (( SELECT auth.uid() AS uid))
+    p02|(team IN ( SELECT 1))
+    p03|NOT (team IN ( SELECT 1))
+    p04|owner = (( SELECT CURRENT_USER AS "current_user"))
+    p05|team = (( SELECT t.team + 1))
+    p06|team > 0 AND user_id = (( SELECT auth.uid() AS uid)) OR owner = CURRENT_USER
+    p07|((team + 1) IN ( SELECT 1 + 2))
+    p08|((team > 0) IN ( SELECT true))
+    p09|(team::bigint IN ( SELECT 1::bigint AS int8))
+    p10|((f AND team > 0) IN ( SELECT true))
+    p11|team = ((( SELECT 1)) + (( SELECT 2)) * 3)
+    p12|COALESCE(( SELECT 1), team) > 0
+    p13|NOT (team IN ( SELECT 1)) AND f
+    ((team + 1) IN ( SELECT (1 + 2)))
+}
+
+test pretty-defaults-have-only-the-parentheses-that-they-need {
+    CREATE FUNCTION dep(int) RETURNS int LANGUAGE sql AS 'SELECT $1 + 1';
+    CREATE TABLE t (c1 int DEFAULT (1 + 2) * 3, c2 int DEFAULT dep(1 + 2) + 1, c3 text DEFAULT 'a' || 1::text, c4 numeric DEFAULT 1::numeric / 3, c5 int DEFAULT -1, c6 int DEFAULT 1 - (2 - 3));
+    SELECT adnum, pg_get_expr(adbin, adrelid), pg_get_expr(adbin, adrelid, true) FROM pg_attrdef WHERE adrelid = 't'::regclass ORDER BY adnum;
+}
+expect {
+    1|((1 + 2) * 3)|(1 + 2) * 3
+    2|(dep((1 + 2)) + 1)|dep(1 + 2) + 1
+    3|('a'::text || (1)::text)|'a'::text || 1::text
+    4|((1)::numeric / (3)::numeric)|1::numeric / 3::numeric
+    5|'-1'::integer|'-1'::integer
+    6|(1 - (2 - 3))|1 - (2 - 3)
+}
+test pg-get-expr-of-the-expressions-of-an-index-needs-the-relation {
+    CREATE TABLE t (a int);
+    CREATE INDEX i ON t ((a + 1));
+    SELECT pg_get_expr(indexprs, 0) FROM pg_index WHERE indexrelid = 'i'::regclass;
+}
+@sqlstate 22023
+expect error {
+    expression contains variables
+}
+
+test pg-get-expr-of-the-predicate-of-an-index-needs-the-relation {
+    CREATE TABLE t (a int);
+    CREATE INDEX i ON t (a) WHERE a > 0;
+    SELECT pg_get_expr(indpred, 0) FROM pg_index WHERE indexrelid = 'i'::regclass;
+}
+@sqlstate 22023
+expect error {
+    expression contains variables
+}
+
+test pg-get-expr-names-the-columns-of-the-relation-that-it-is-given {
+    CREATE TABLE t (id int, name text, n int, CONSTRAINT c CHECK (n > id AND name <> ''), d int DEFAULT 1 + 2);
+    CREATE TABLE w (x int, q text, p int);
+    CREATE SCHEMA s1;
+    CREATE TABLE s1."W 2" (k int, "Q q" text, "select" int);
+    CREATE INDEX ti ON t (lower(name), (n + 1)) WHERE n > 0 AND name <> '';
+    CREATE POLICY p1 ON t USING (name = (SELECT name));
+    CREATE POLICY p2 ON t USING (id IN (SELECT n));
+    CREATE POLICY p3 ON t USING ((SELECT name AS q) = 'x');
+    CREATE POLICY p4 ON t USING (name = (SELECT lower(name)));
+    CREATE POLICY p5 ON t USING (id = (SELECT n + 1));
+    SELECT pg_get_expr(indexprs, 'w'::regclass), pg_get_expr(indexprs, 'w'::regclass, true), pg_get_expr(indpred, 'w'::regclass), pg_get_expr(indpred, 'w'::regclass, true) FROM pg_index WHERE indexrelid = 'ti'::regclass;
+    SELECT pg_get_expr(indexprs, 's1."W 2"'::regclass), pg_get_expr(indpred, 's1."W 2"'::regclass) FROM pg_index WHERE indexrelid = 'ti'::regclass;
+    SELECT pg_get_expr(conbin, 'w'::regclass), pg_get_expr(conbin, 's1."W 2"'::regclass, true) FROM pg_constraint WHERE conname = 'c';
+    SELECT polname, pg_get_expr(polqual, polrelid), pg_get_expr(polqual, 'w'::regclass), pg_get_expr(polqual, 's1."W 2"'::regclass, true) FROM pg_policy WHERE polrelid = 't'::regclass ORDER BY polname;
+    SELECT pg_get_expr(adbin, 'w'::regclass), pg_get_expr(adbin, 0) FROM pg_attrdef WHERE adrelid = 't'::regclass;
+}
+expect {
+    lower(q), (p + 1)|lower(q), p + 1|((p > 0) AND (q <> ''::text))|p > 0 AND q <> ''::text
+    lower("Q q"), ("select" + 1)|(("select" > 0) AND ("Q q" <> ''::text))
+    ((p > x) AND (q <> ''::text))|"select" > k AND "Q q" <> ''::text
+    p1|(name = ( SELECT t.name))|(q = ( SELECT w.q AS name))|"Q q" = (( SELECT "W 2"."Q q" AS name))
+    p2|(id IN ( SELECT t.n))|(x IN ( SELECT w.p AS n))|(k IN ( SELECT "W 2"."select" AS n))
+    p3|(( SELECT t.name AS q) = 'x'::text)|(( SELECT w.q) = 'x'::text)|(( SELECT "W 2"."Q q" AS q)) = 'x'::text
+    p4|(name = ( SELECT lower(t.name) AS lower))|(q = ( SELECT lower(w.q) AS lower))|"Q q" = (( SELECT lower("W 2"."Q q") AS lower))
+    p5|(id = ( SELECT (t.n + 1)))|(x = ( SELECT (w.p + 1)))|k = (( SELECT "W 2"."select" + 1))
+    (1 + 2)|(1 + 2)
+}
+
+test pg-get-expr-of-an-expression-with-no-column-takes-any-relation {
+    CREATE TABLE t (id int, d int DEFAULT 1 + 2);
+    CREATE SEQUENCE sq;
+    CREATE INDEX ti ON t (id) WHERE 1 < 2;
+    SELECT pg_get_expr(adbin, 'sq'::regclass), pg_get_expr(adbin, 'ti'::regclass), pg_get_expr(adbin, 'pg_class'::regclass) FROM pg_attrdef WHERE adrelid = 't'::regclass;
+    SELECT pg_get_expr(indpred, 'sq'::regclass), pg_get_expr(indpred, 0) FROM pg_index WHERE indexrelid = 'ti'::regclass;
+}
+expect {
+    (1 + 2)|(1 + 2)|(1 + 2)
+    (1 < 2)|(1 < 2)
+}
+
+# tursopg reads the names of the columns only from a table of a user.
+@compat-gap "function:pg_get_expr"
+test pg-get-expr-names-the-columns-of-a-catalog {
+    CREATE TABLE t (id int, name text);
+    CREATE INDEX ti ON t (lower(name));
+    SELECT pg_get_expr(indexprs, 'pg_class'::regclass) FROM pg_index WHERE indexrelid = 'ti'::regclass;
+}
+expect {
+    lower(relname)
+}
+@sqlstate 0A000
+expect @tursopg error {
+    pg_get_expr with a relation that is not a table of a user is not supported
+}
+
+test pg-get-expr-fails-for-a-relation-with-fewer-columns {
+    CREATE TABLE t (a int, name text);
+    CREATE TABLE u (a int);
+    CREATE INDEX i ON t (lower(name));
+    SELECT pg_get_expr(indexprs, 'u'::regclass) FROM pg_index WHERE indexrelid = 'i'::regclass;
+}
+@sqlstate XX000
+expect error {
+    invalid attnum 2 for relation "u"
+}
+
+test pg-get-expr-of-a-condition-whose-subquery-reads-a-column-needs-the-relation {
+    CREATE TABLE t (a int, name text);
+    CREATE POLICY p ON t USING ((SELECT name) = 'x');
+    SELECT pg_get_expr(polqual, 0) FROM pg_policy WHERE polname = 'p';
+}
+@sqlstate 22023
+expect error {
+    expression contains variables
+}
+
+test pg-get-expr-fails-for-a-relation-with-fewer-columns-than-a-subquery-reads {
+    CREATE TABLE t (a int, name text);
+    CREATE TABLE u (a int);
+    CREATE POLICY p ON t USING ((SELECT name) = 'x');
+    SELECT pg_get_expr(polqual, 'u'::regclass) FROM pg_policy WHERE polname = 'p';
+}
+@sqlstate XX000
+expect error {
+    invalid attnum 2 for relation "u"
+}
