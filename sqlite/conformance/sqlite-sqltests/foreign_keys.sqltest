@@ -7873,3 +7873,34 @@ test fk-delete-untyped-parent-with-text-in-index-on-key {
 expect {
     1
 }
+
+# 9007199254740993 as REAL rounds to 9007199254740992, the key of the other parent.
+@cross-check-integrity
+test fk-delete-parent-with-large-integer-key-and-real-child-in-index-on-key {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(pid REAL REFERENCES p(id));
+    CREATE INDEX ci ON c(pid);
+    INSERT INTO p VALUES (9007199254740992), (9007199254740993);
+    INSERT INTO c VALUES (9007199254740992);
+    DELETE FROM p WHERE id = 9007199254740993;
+    SELECT id FROM p;
+}
+expect {
+    9007199254740992
+}
+
+@cross-check-integrity
+test fk-delete-parent-with-large-integer-key-and-real-child-in-index-with-more-columns {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(pid REAL REFERENCES p(id), seq INT);
+    CREATE INDEX ci ON c(pid, seq);
+    INSERT INTO p VALUES (9007199254740992), (9007199254740993);
+    INSERT INTO c VALUES (9007199254740992, 1);
+    DELETE FROM p WHERE id = 9007199254740993;
+    SELECT id FROM p;
+}
+expect {
+    9007199254740992
+}
