@@ -112,6 +112,7 @@ pub(crate) use binding::bind_domain_check;
 pub(crate) use binding::bind_generated_column;
 pub(super) use binding::bind_names_and_subqueries;
 pub(crate) use binding::bind_stored_generated_column;
+pub(crate) use binding::check_column_has_type;
 pub(crate) use binding::check_typed_sql_function_body;
 pub(super) use binding::find_unqualified_column;
 pub(super) use binding::for_each_outer_read;

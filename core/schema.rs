@@ -2295,11 +2295,19 @@ impl Schema {
     /// Whether the column's values are encoded before they are stored: an array column, or a
     /// column whose type is a custom type of a STRICT table.
     pub fn column_has_custom_type(&self, column: &Column, is_strict: bool) -> bool {
-        column.is_engine_array() || self.get_type_def(&column.ty_str, is_strict).is_some()
+        // A column with a type of a dialect has no custom type: the dialect
+        // converts its values.
+        column.is_engine_array()
+            || (column.value_type().is_none()
+                && self.get_type_def(&column.ty_str, is_strict).is_some())
     }
 
     /// Whether the column has an array, STRUCT, or UNION type.
     pub fn column_has_composite_type(&self, column: &Column, is_strict: bool) -> bool {
+        if column.value_type().is_some() {
+            // The dialect reads and writes a value of its own type.
+            return false;
+        }
         column.is_engine_array()
             || self
                 .resolve_type(&column.ty_str, is_strict)
@@ -2316,6 +2324,10 @@ impl Schema {
     /// Fails when `column` is lossy, so it cannot be an index, UNIQUE, PRIMARY KEY
     /// or FOREIGN KEY column. See [Self::column_is_lossy].
     pub fn check_column_can_be_key(&self, column: &Column, is_strict: bool) -> crate::Result<()> {
+        if column.value_type().is_some() {
+            // The typer of the dialect decides whether its type can be a key.
+            return Ok(());
+        }
         if column.is_array()
             && self
                 .get_type_def(&column.ty_str, is_strict)
@@ -2348,7 +2360,9 @@ impl Schema {
     /// value, so a key on the column would tell apart values that queries
     /// treat as equal. A type that cannot be resolved is lossy.
     pub fn column_is_lossy(&self, column: &Column, is_strict: bool) -> bool {
-        self.resolve_type(&column.ty_str, is_strict).is_err()
+        // A column with a type of a dialect stores each value as the dialect
+        // reads it.
+        column.value_type().is_none() && self.resolve_type(&column.ty_str, is_strict).is_err()
     }
 
     pub fn type_by_key(&self, key: &type_key::TypeKey) -> Option<&Arc<TypeDef>> {
@@ -2529,7 +2543,9 @@ impl Schema {
         column: &Column,
     ) -> Result<(bool, Vec<CheckConstraint>)> {
         let mut checks = vec![];
-        if column.is_array() {
+        // The typer of the dialect checks the constraints of a domain of
+        // the dialect.
+        if column.is_array() || column.value_type().is_some() {
             return Ok((false, checks));
         }
         let Ok(Some(resolved)) = self.resolve_type_unchecked(&column.ty_str) else {
@@ -5127,7 +5143,7 @@ impl Schema {
     /// rows that DROP TABLE runs. Like SQLite, that DELETE ignores a key that
     /// has a mismatch, which is a key that does not resolve or whose parent
     /// key has no UNIQUE index. Other statements fail on such a key.
-    pub fn resolved_fks_referencing_dropped_table(
+    pub(crate) fn resolved_fks_referencing_dropped_table(
         &self,
         namespace: NamespaceId,
         table_name: &str,
@@ -5158,7 +5174,7 @@ impl Schema {
     /// mismatch (for example, a parent without a matching UNIQUE index), while
     /// a key whose parent table does not exist returns `None` so its deferred
     /// violations can still be cancelled.
-    pub fn resolved_fks_for_dropped_child(
+    pub(crate) fn resolved_fks_for_dropped_child(
         &self,
         namespace: NamespaceId,
         child_tbl: &Arc<BTreeTable>,
@@ -5313,7 +5329,7 @@ impl Schema {
         Ok(Some(resolved))
     }
 
-    pub fn resolved_fks_for_check(
+    pub(crate) fn resolved_fks_for_check(
         &self,
         namespace: NamespaceId,
         child: &Arc<BTreeTable>,
@@ -7572,7 +7588,7 @@ impl BTreeTable {
             .map(|()| expr)
         };
         let self_table = Table::BTree(Arc::new(self.clone()));
-        for column in &mut self.columns {
+        for (pos, column) in self.columns.iter_mut().enumerate() {
             if column.default_bound.is_none() {
                 column.bind_default(resolver)?;
             }
@@ -7580,11 +7596,16 @@ impl BTreeTable {
                 &mut column.generated_type
             {
                 if bound.is_none() {
-                    *bound = Some(Box::new(bind(
-                        expr,
+                    let mut expr = expr.as_ref().clone();
+                    crate::translate::expr::bind_generated_column(
+                        &mut expr,
                         &self_table,
-                        SelfReference::GeneratedColumn,
-                    )?));
+                        pos,
+                        ast::TableInternalId::SELF_TABLE,
+                        namespace,
+                        resolver,
+                    )?;
+                    *bound = Some(Box::new(expr));
                 }
             }
         }

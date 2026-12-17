@@ -130,7 +130,7 @@ impl<'a, 'schema> ExprContext<'a, 'schema> {
         TypeEnv::new(self.tables.tables, self.resolver)
     }
 
-    pub(crate) fn catalog(&self) -> &CatalogContext<'schema> {
+    pub(super) fn catalog(&self) -> &'a CatalogContext<'schema> {
         &self.resolver.catalog
     }
 

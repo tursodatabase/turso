@@ -563,7 +563,21 @@ pub(crate) fn bind_self_reference(
     kind: SelfReference,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    bind_self_reference_of(expr, table, internal_id, namespace, kind, resolver, false)
+    assert_ne!(
+        kind,
+        SelfReference::GeneratedColumn,
+        "bind_generated_column binds a generated column"
+    );
+    let completion = completion_of(kind);
+    let (_, analyzed) = analyze_self_reference(
+        expr,
+        table,
+        internal_id,
+        namespace,
+        self_reference_scope(kind, completion, false),
+        resolver,
+    )?;
+    inline_calls(expr, analyzed)
 }
 
 /// Binds the expression of the generated column at position `column` of
@@ -629,15 +643,20 @@ pub(crate) fn bind_stored_self_reference(
     kind: SelfReference,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    bind_self_reference_of(
+    assert_ne!(
+        kind,
+        SelfReference::GeneratedColumn,
+        "bind_stored_generated_column binds a generated column"
+    );
+    let (_, analyzed) = analyze_self_reference(
         expr,
         table,
         TableInternalId::SELF_TABLE,
         namespace,
-        kind,
+        self_reference_scope(kind, completion_of(kind), true),
         resolver,
-        true,
-    )
+    )?;
+    inline_calls(expr, analyzed)
 }
 
 /// Which bind of the DEFAULT of a column [bind_column_default] does.
@@ -787,78 +806,6 @@ pub(crate) fn bound_to_table(expr: &ast::Expr, internal_id: TableInternalId) -> 
     })
     .expect("the closure does not fail");
     expr
-}
-
-fn bind_self_reference_of(
-    expr: &mut ast::Expr,
-    table: &Table,
-    internal_id: TableInternalId,
-    namespace: NamespaceRef,
-    kind: SelfReference,
-    resolver: &Resolver<'_>,
-    stored_schema: bool,
-) -> Result<()> {
-    let mut tables = TableReferences::new(
-        vec![crate::translate::plan::JoinedTable {
-            op: Operation::Scan(crate::translate::plan::Scan::BTreeTable {
-                iter_dir: crate::translate::plan::IterationDirection::Forwards,
-                index: None,
-            }),
-            unmatched_right_rows_plan: None,
-            table: table.clone(),
-            identifier: table.name().to_ascii_lowercase(),
-            has_alias: false,
-            internal_id,
-            join_info: None,
-            col_used_mask: ColumnUsedMask::default(),
-            column_use_counts: Vec::new(),
-            expression_index_usages: Vec::new(),
-            namespace,
-            indexed: None,
-            plan_estimate: None,
-            row_filter: None,
-            permissions: None,
-        }],
-        vec![],
-    );
-    let scope = BindScope {
-        self_reference: Some(kind),
-        stored_schema,
-        ..BindScope::default()
-    };
-    // SQLite's resolveExprStep refuses the "." operator in an index
-    // expression and in a generated column, but goes on, so that any other
-    // error in the expression is the one it reports.
-    let place = match kind {
-        SelfReference::IndexExpression
-            if !resolver
-                .catalog
-                .dialect
-                .allows_qualified_columns_in_index_terms() =>
-        {
-            Some("index expressions")
-        }
-        SelfReference::GeneratedColumn => Some("generated columns"),
-        _ => None,
-    };
-    let mut qualified = false;
-    walk_expr(expr, &mut |e: &Expr| -> Result<WalkControl> {
-        qualified |= matches!(e, Expr::Qualified(..) | Expr::DoublyQualified(..));
-        Ok(WalkControl::Continue)
-    })?;
-    bind_names(expr, Some(&mut tables), &scope, resolver, None)?;
-    if let Some(place) = place.filter(|_| qualified) {
-        crate::bail_parse_error!("the \".\" operator prohibited in {place}")
-    }
-    // PostgreSQL checks each generated column after it binds the names of
-    // that column. It checks the expressions of an index only after it binds
-    // the names of all of them, so CREATE INDEX does that check.
-    if let (SelfReference::GeneratedColumn, Some(table)) = (kind, table.btree()) {
-        crate::translate::collate::refuse_timestamp_timestamptz_comparison_in_schema_expr(
-            expr, &table, kind, resolver,
-        )?;
-    }
-    Ok(())
 }
 
 /// Stage 1 of the bind of an expression of `table`'s schema. Returns the
@@ -2371,10 +2318,7 @@ fn bind_expr(
             node,
             Expr::Id(_) | Expr::Qualified(..) | Expr::DoublyQualified(..)
         );
-        let is_subquery = matches!(
-            node,
-            Expr::Subquery(_) | Expr::Exists(_) | Expr::InSelect { .. } | Expr::InTable { .. }
-        );
+        let is_subquery = is_subquery_expr(node);
         let is_parentheses = matches!(node, Expr::Parenthesized(exprs) if exprs.len() == 1);
         if binding.error.is_some() && !is_name && !is_subquery && !is_parentheses {
             stopped = true;
@@ -2816,39 +2760,7 @@ fn bind_aggregate_call(
         }
     };
     if owner > 0 {
-        // The subqueries in the arguments are evaluated with the
-        // arguments, by the query that computes the aggregate.
-        if let (Some(query), Some(owner_query)) = (scope.query, owner_clause.query) {
-            let moved = query.subqueries.borrow_mut().split_off(subqueries_before);
-            query
-                .first_scalar_subqueries
-                .borrow_mut()
-                .retain(|(_, _, id)| moved.iter().all(|m| m.internal_id != *id));
-            for mut subquery in moved {
-                subquery.same_query = None;
-                subquery.origin = owner_clause.clause;
-                if let crate::translate::plan::SubqueryState::Unevaluated { plan: Some(plan) } =
-                    &subquery.state
-                {
-                    // This query reads the aggregate, so it still reads the
-                    // tables of the enclosing queries that the subquery
-                    // reads, as SQLite marks each query between them with
-                    // NC_VarSelect.
-                    if let Some(tables) = binding.tables.as_deref_mut() {
-                        for_each_outer_read(plan, &mut |read| {
-                            if let Some(table) =
-                                tables.find_outer_query_ref_by_internal_id_mut(read.internal_id)
-                            {
-                                table.col_used_mask.union_with(&read.col_used_mask)?;
-                                table.rowid_referenced |= read.rowid_referenced;
-                            }
-                            Ok(())
-                        })?;
-                    }
-                }
-                owner_query.subqueries.borrow_mut().push(subquery);
-            }
-        }
+        move_argument_subqueries(binding, scope, owner_clause, subqueries_before)?;
         *expr = Expr::AggregateOfEnclosingQuery {
             call: Box::new(std::mem::take(expr)),
             queries_out: owner,
@@ -3006,7 +2918,7 @@ fn bind_node(
         {
             return Ok(WalkControl::SkipChildren)
         }
-        Expr::Subquery(_) | Expr::Exists(_) | Expr::InSelect { .. } | Expr::InTable { .. } => {
+        expr if is_subquery_expr(expr) => {
             let Some((binder, connection)) = subquery_context.as_mut() else {
                 crate::turso_assert_unreachable!("subquery reached a binder that cannot plan it");
             };
@@ -3146,15 +3058,22 @@ fn bind_id(
             crate::bail_parse_error!("misuse of aliased aggregate {}", normalized_id);
         }
         *expr = result_column.expr.clone();
-        copy_subqueries_of_alias_value(
-            expr,
-            scope,
-            scope,
-            0,
-            Some(referenced_tables),
-            resolver,
-            subquery_context,
-        )?;
+        if scope.alias_is_result_column {
+            if scope.clause == SubqueryOrigin::SelectGroupBy {
+                let query = scope.query.expect("a GROUP BY clause belongs to a query");
+                check_result_column_reads_no_aggregate(expr, query)?;
+            }
+        } else {
+            copy_subqueries_of_alias_value(
+                expr,
+                scope,
+                scope,
+                0,
+                Some(referenced_tables),
+                resolver,
+                subquery_context,
+            )?;
+        }
         return Ok(WalkControl::SkipChildren);
     }
 
@@ -3550,6 +3469,9 @@ fn expand_star_arguments(
                     // is ambiguous.
                     let mut star_columns = Vec::new();
                     expand_star(referenced_tables, &mut star_columns, false, resolver)?;
+                    resolver
+                        .typing
+                        .check_star_columns_have_types(&star_columns, referenced_tables)?;
                     let mut args: Vec<Box<ast::Expr>> = Vec::new();
                     for column in star_columns {
                         let ast::ResultColumn::Expr(column_expr, Some(ast::As::As(column_name))) =
@@ -3969,6 +3891,15 @@ fn hold_misused_aggregate(scope: &BindScope<'_>, name: &str) {
     }
 }
 
+/// Whether `expr` is a subquery expression, which [bind_subquery] binds.
+fn is_subquery_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Subquery(_) | Expr::Exists(_) | Expr::InSelect { .. } | Expr::InTable { .. } => true,
+        Expr::Unresolved(node) => matches!(**node, ast::Unresolved::ArraySubLink(_)),
+        _ => false,
+    }
+}
+
 /// Binds the SELECT of a subquery expression and replaces the expression with
 /// an [Expr::SubqueryResult] that reads the subquery, as SQLite's
 /// resolveExprStep binds the Select of TK_SELECT, TK_EXISTS and TK_IN. The
@@ -4190,6 +4121,28 @@ fn bind_subquery(
     Ok(())
 }
 
+/// Fails when `expr`, a GROUP BY term that is a result column of `query`,
+/// has a subquery that reads an aggregate of `query`. The result column is
+/// bound, so the binder of the GROUP BY clause does not see the subquery.
+pub(crate) fn check_result_column_reads_no_aggregate(
+    expr: &Expr,
+    query: &QueryBindContext,
+) -> Result<()> {
+    let mut reads_aggregate = false;
+    walk_expr(expr, &mut |e: &Expr| -> Result<WalkControl> {
+        if let Expr::SubqueryResult { subquery_id, .. } = e {
+            reads_aggregate |= query.subqueries.borrow().iter().any(|s| {
+                s.internal_id == *subquery_id && matches!(s.reads_aggregate, Some((0, _)))
+            });
+        }
+        Ok(WalkControl::Continue)
+    })?;
+    if reads_aggregate {
+        crate::bail_parse_error!("aggregate functions are not allowed in the GROUP BY clause");
+    }
+    Ok(())
+}
+
 /// Gives each subquery in `value`, a copy of the value of an alias of
 /// `alias_scope`, a copy of its own, as SQLite's resolveAlias copies the
 /// Select of a subquery with sqlite3ExprDup. The copy gets a new id and goes
@@ -4237,6 +4190,9 @@ fn copy_subqueries_of_alias_value(
                 crate::translate::emitter::RowValueSubquery { columns },
             );
         }
+        // The typer reads the types of the columns of the copy by its id
+        // when it completes the expression that names the alias.
+        resolver.typing.copy_subquery_columns(*subquery_id, copy_id);
         if let Some(types) = resolver.subqueries.in_column_types(*subquery_id) {
             let types = types.to_vec();
             resolver.subqueries.insert_in_column_types(copy_id, types);
@@ -4371,7 +4327,7 @@ fn bind_row_arguments(
         return Ok(());
     }
     for arg in args.iter_mut() {
-        if let Some(record) = record_of_named_row(arg, tables, scope)? {
+        if let Some(record) = record_of_named_row(arg, tables, scope, resolver)? {
             **arg = record;
         }
     }
@@ -4387,6 +4343,7 @@ fn record_of_named_row(
     arg: &ast::Expr,
     tables: &mut TableReferences,
     scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
 ) -> Result<Option<ast::Expr>> {
     let (identifier, is_star) = match arg {
         Expr::Qualified(table, column) if column.as_str() == "*" => (table, true),
@@ -4410,6 +4367,9 @@ fn record_of_named_row(
     if !excluded_has_name
         && append_table_star(tables.ident_rules(), tables, &mut star, &identifier, false)?
     {
+        resolver
+            .typing
+            .check_star_columns_have_types(&star, tables)?;
         let Some(table) = tables
             .joined_tables()
             .iter()

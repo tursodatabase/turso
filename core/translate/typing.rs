@@ -174,6 +174,35 @@ impl Typing {
             .transpose()
     }
 
+    /// Fails when a column that a star added to `columns` has no type. A
+    /// name that is bound to such a column fails in the same way
+    /// ([crate::translate::expr::check_column_has_type]). Without this
+    /// check the typer asks for the type of the column, and there is none.
+    pub(super) fn check_star_columns_have_types(
+        &self,
+        columns: &[ast::ResultColumn],
+        tables: &TableReferences,
+    ) -> Result<()> {
+        if self.0.is_none() {
+            return Ok(());
+        }
+        for column in columns {
+            let ast::ResultColumn::Expr(expr, _) = column else {
+                continue;
+            };
+            if let Expr::Column {
+                database: _,
+                table,
+                column,
+                is_rowid_alias: _,
+            } = &**expr
+            {
+                crate::translate::expr::check_column_has_type(*table, *column, Some(tables))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Asserts that `column`, a result column that the statement binds, has
     /// a name when the statement has a typer. The parser of its dialect
     /// names each result column, the column that it reads names a column
@@ -209,6 +238,17 @@ impl Typing {
     pub(super) fn set_subquery_columns(&self, subquery_id: TableInternalId, plan: &Plan) {
         if let Some(typing) = &self.0 {
             typing.set_subquery_columns(subquery_id, plan);
+        }
+    }
+
+    /// [StatementTyping::copy_subquery_columns].
+    pub(super) fn copy_subquery_columns(
+        &self,
+        subquery_id: TableInternalId,
+        copy_id: TableInternalId,
+    ) {
+        if let Some(typing) = &self.0 {
+            typing.copy_subquery_columns(subquery_id, copy_id);
         }
     }
 
@@ -583,6 +623,17 @@ impl StatementTyping {
         self.subquery_columns
             .borrow_mut()
             .insert(subquery_id, result_value_types(plan));
+    }
+
+    /// Gives `copy_id`, a copy of the planned subquery expression
+    /// `subquery_id`, the types of the result columns of that subquery.
+    fn copy_subquery_columns(&self, subquery_id: TableInternalId, copy_id: TableInternalId) {
+        let mut subquery_columns = self.subquery_columns.borrow_mut();
+        let columns = subquery_columns
+            .get(&subquery_id)
+            .expect("a subquery is planned before a copy of it is made")
+            .clone();
+        subquery_columns.insert(copy_id, columns);
     }
 
     fn bound_names<'a>(&'a self, tables: Option<&'a TableReferences>) -> BoundNames<'a> {
