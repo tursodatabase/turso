@@ -757,7 +757,7 @@ pub(super) fn compile_insert(
         &ctx,
         &values,
         inserting_multiple_rows,
-        before_triggers.assigned_columns(),
+        before_triggers.assigned_new_columns(),
     )?;
 
     // Emit subqueries for RETURNING clause (uncorrelated subqueries are evaluated once)

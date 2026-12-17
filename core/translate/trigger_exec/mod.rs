@@ -531,14 +531,14 @@ pub(crate) enum UpdatedColumns<'a> {
 pub(crate) struct FiringTriggers {
     triggers: Vec<FiringTrigger>,
     /// The columns of NEW that the triggers can assign.
-    assigned_columns: ColumnMask,
+    assigned_new_columns: ColumnMask,
 }
 
 impl FiringTriggers {
     /// The columns of NEW that these triggers can assign. The statement takes
     /// them as changed, like the columns of its SET clause.
-    pub(super) fn assigned_columns(&self) -> &ColumnMask {
-        &self.assigned_columns
+    pub(super) fn assigned_new_columns(&self) -> &ColumnMask {
+        &self.assigned_new_columns
     }
 
     /// The triggers, in the order in which they fire.
@@ -556,7 +556,8 @@ impl FiringTriggers {
         // body that is being compiled, and it fails where it calls a body
         // that does not compile.
         if let FiringBody::Compiled(body) = &trigger.body {
-            self.assigned_columns.union_with(body.writes())?;
+            self.assigned_new_columns
+                .union_with(body.assigned_new_columns())?;
         }
         self.triggers.push(trigger);
         Ok(())

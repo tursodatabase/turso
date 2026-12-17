@@ -747,7 +747,7 @@ pub(super) fn emit_upsert(
     // The columns that the BEFORE triggers set in NEW. The row changes them as
     // it changes the SET columns.
     let mut changed_positions = updated_positions.clone();
-    changed_positions.union_with(before_update_triggers.assigned_columns())?;
+    changed_positions.union_with(before_update_triggers.assigned_new_columns())?;
 
     // Fire BEFORE UPDATE triggers. They read and change the row before its
     // checks, as in SQLite and PostgreSQL.
@@ -893,7 +893,7 @@ pub(super) fn emit_upsert(
         }
         // The values that the triggers set in the columns that SET does not
         // change. A trigger cannot set the rowid.
-        for index in before_update_triggers.assigned_columns().iter() {
+        for index in before_update_triggers.assigned_new_columns().iter() {
             if !updated_positions.get(index) {
                 emit_set_value_notnull_check(
                     program,
@@ -1013,7 +1013,7 @@ pub(super) fn emit_upsert(
     }
 
     let (mut directly_changed_cols, rowid_changed) = collect_changed_cols(table, set_pairs);
-    directly_changed_cols.union_with(before_update_triggers.assigned_columns())?;
+    directly_changed_cols.union_with(before_update_triggers.assigned_new_columns())?;
 
     let affected_parent_fks = match (connection.foreign_keys_enabled(), table_btree.as_deref()) {
         (true, Some(table)) => {

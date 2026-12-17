@@ -52,7 +52,7 @@ pub(super) struct TriggerBodyBuilder<'a> {
     column_types: Vec<Option<Box<ast::Type>>>,
     inputs: BodyInputs,
     /// The columns of NEW that the body assigns.
-    writes: ColumnMask,
+    assigned_new_columns: ColumnMask,
     conflict_override: Option<ast::ResolveType>,
     database: Option<ast::Name>,
     /// Whether code of the body can raise an error that undoes the firing
@@ -149,7 +149,7 @@ impl<'a> TriggerBodyBuilder<'a> {
                 statement.has_row(TriggerRow::New),
                 statement.has_row(TriggerRow::Old),
             ),
-            writes: ColumnMask::default(),
+            assigned_new_columns: ColumnMask::default(),
             conflict_override: statement.conflict_override,
             database,
             may_abort: false,
@@ -278,7 +278,7 @@ impl<'a> TriggerBodyBuilder<'a> {
             index: parameter,
             src: value_reg,
         });
-        self.writes.set(index)?;
+        self.assigned_new_columns.set(index)?;
         self.may_abort |= self.program.may_abort();
         Ok(())
     }
@@ -327,7 +327,7 @@ impl<'a> TriggerBodyBuilder<'a> {
             resolver,
             connection,
             inputs,
-            writes,
+            assigned_new_columns,
             may_abort,
             ..
         } = *self;
@@ -337,7 +337,7 @@ impl<'a> TriggerBodyBuilder<'a> {
         Ok(CompiledTriggerBody {
             subprogram: build_subprogram(program, may_abort, connection, "trigger subprogram")?,
             reads: RowReads(inputs.reads),
-            writes,
+            assigned_new_columns,
         })
     }
 }
@@ -349,7 +349,7 @@ pub(super) struct CompiledTriggerBody {
     /// The columns of NEW and OLD that the body reads: its inputs.
     reads: RowReads,
     /// The columns of NEW that the body assigns: its outputs.
-    writes: ColumnMask,
+    assigned_new_columns: ColumnMask,
 }
 
 impl CompiledTriggerBody {
@@ -361,8 +361,8 @@ impl CompiledTriggerBody {
         &self.reads
     }
 
-    pub(super) fn writes(&self) -> &ColumnMask {
-        &self.writes
+    pub(super) fn assigned_new_columns(&self) -> &ColumnMask {
+        &self.assigned_new_columns
     }
 }
 
