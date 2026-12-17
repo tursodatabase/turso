@@ -1151,6 +1151,12 @@ pub(super) fn cast_can_fail(operand: &ast::Expr, type_name: &ast::Type, env: &Ty
         Ok(CastDecision::EngineRules) => false,
         // The dialect's conversion can reject a value, such as `'abc'::int`
         // in PostgreSQL.
+        // FIXME(pg-catalog): This counts every cast that the dialect applies
+        // as one that can fail, also casts that cannot, such as int4 to int8.
+        // A lookup in pg_cast and pg_proc replaces this: the pg_cast entry of
+        // int4 to int8 uses the function int8(integer), which pg_proc marks
+        // proleakproof, so it raises no error. text to int4 has no pg_cast
+        // entry; it uses the input function of int4, which can fail.
         Ok(CastDecision::Applied(_)) => true,
         // The translation of the CAST raises the same error.
         Err(_) => true,
