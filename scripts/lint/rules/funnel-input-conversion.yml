@@ -10,7 +10,6 @@ rule:
   all:
     - any:
         - pattern: "$T::input_type_check_table_ref($$$)"
-        - pattern: "CastContext::Assignment"
     - not:
         inside:
           stopBy: "end"

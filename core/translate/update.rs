@@ -673,83 +673,128 @@ fn bind_update_clauses(
     } else {
         (SubqueryOrigin::DmlSet, false)
     };
-    let set_scope = BindScope {
-        allows_aggregates: set_computes_aggregates,
-        computes_aggregates: set_computes_aggregates,
-        completion: crate::translate::expr::Completion::ByCaller,
-        ..where_scope.in_clause(set_origin)
-    };
-    for set in &mut body.sets {
-        bind_set_expr(&mut set.expr, &mut |expr| {
-            bind_names_and_subqueries(
-                expr,
-                Some(&mut read_scope_tables),
-                &set_scope,
-                resolver,
-                binder,
-                connection,
-            )
-        })?;
-        resolver.typing.assign_set_values(set, &read_scope_tables)?;
-    }
-
-    let set_aggregates = query.aggregates.take();
-    let set_queries = query.subqueries.take();
-    let target = &read_scope_tables.joined_tables()[0].table;
-    // Nothing reads the SET items of the statement after this, so their
-    // expressions and names move into the SET clauses.
-    let set_clauses = collect_update_set_clauses(
-        std::mem::take(&mut body.sets),
-        target,
-        &target.legacy_name_ref(),
-        resolver,
-    )?;
-    let returning = if body.returning.is_empty() {
-        None
-    } else {
-        let mut returning_target = read_scope_tables.joined_tables()[0].clone();
-        // SQLite resolves RETURNING columns for an aliased UPDATE target through the
-        // base table name, not the UPDATE alias. Keep the target table in scope, but
-        // under its schema name so `RETURNING t.col` works while `RETURNING alias.col`
-        // still fails. PostgreSQL keeps the alias.
-        if resolver.catalog.dialect.returning_uses_table_name() {
-            returning_target.identifier = returning_target.table.name().to_string();
-            returning_target.has_alias = false;
+    let mut set_aggregates = Vec::new();
+    let mut set_queries = Vec::new();
+    let mut set_clauses = None;
+    let mut returning = None;
+    let mut where_terms_from_on = where_clause.len();
+    let mut where_queries = Vec::new();
+    for clause in resolver.catalog.dialect.update_clause_order() {
+        match clause {
+            UpdateClause::Set => {
+                let set_scope = BindScope {
+                    allows_aggregates: set_computes_aggregates,
+                    computes_aggregates: set_computes_aggregates,
+                    completion: crate::translate::expr::Completion::ByCaller,
+                    ..where_scope.in_clause(set_origin)
+                };
+                for set in &mut body.sets {
+                    bind_set_expr(&mut set.expr, &mut |expr| {
+                        bind_names_and_subqueries(
+                            expr,
+                            Some(&mut read_scope_tables),
+                            &set_scope,
+                            resolver,
+                            binder,
+                            connection,
+                        )
+                    })?;
+                    resolver.typing.assign_set_values(set, &read_scope_tables)?;
+                }
+                set_aggregates = query.aggregates.take();
+                set_queries = query.subqueries.take();
+                let target = &read_scope_tables.joined_tables()[0].table;
+                // Nothing reads the SET items of the statement after this, so
+                // their expressions and names move into the SET clauses.
+                set_clauses = Some(collect_update_set_clauses(
+                    std::mem::take(&mut body.sets),
+                    target,
+                    &target.legacy_name_ref(),
+                    resolver,
+                )?);
+            }
+            UpdateClause::Returning => {
+                if body.returning.is_empty() {
+                    continue;
+                }
+                let mut returning_target = read_scope_tables.joined_tables()[0].clone();
+                // SQLite resolves RETURNING columns for an aliased UPDATE target through the
+                // base table name, not the UPDATE alias. Keep the target table in scope, but
+                // under its schema name so `RETURNING t.col` works while `RETURNING alias.col`
+                // still fails. PostgreSQL keeps the alias.
+                if resolver.catalog.dialect.returning_uses_table_name() {
+                    returning_target.identifier = returning_target.table.name().to_string();
+                    returning_target.has_alias = false;
+                }
+                let mut returning_table_references = TableReferences::new(
+                    vec![returning_target],
+                    read_scope_tables.outer_query_refs().to_vec(),
+                );
+                // Binding can leave the list half bound, so the check
+                // below binds a copy of the list as it was written.
+                let written = is_update_from.then(|| body.returning.clone());
+                let bound = match bind_returning(
+                    binder,
+                    &mut returning_table_references,
+                    &mut body.returning,
+                    scope,
+                    resolver,
+                    connection,
+                ) {
+                    Ok(bound) => bound,
+                    Err(error) => {
+                        if let Some(mut written) = written {
+                            resolver
+                                .catalog
+                                .dialect
+                                .checks()
+                                .check_returning_names_from_table(&mut || {
+                                    let mut tables = TableReferences::new(
+                                        read_scope_tables.joined_tables().to_vec(),
+                                        read_scope_tables.outer_query_refs().to_vec(),
+                                    );
+                                    bind_returning(
+                                        binder,
+                                        &mut tables,
+                                        &mut written,
+                                        scope,
+                                        resolver,
+                                        connection,
+                                    )
+                                    .map(|_| ())
+                                })?;
+                        }
+                        return Err(error);
+                    }
+                };
+                returning = Some((returning_table_references, bound));
+            }
+            UpdateClause::Where => {
+                // As in SQLite, WHERE cannot name a RETURNING alias.
+                where_terms_from_on = where_clause.len();
+                parse_where(
+                    body.where_clause.take(),
+                    &mut read_scope_tables,
+                    &where_scope,
+                    &mut where_clause,
+                    resolver,
+                    binder,
+                    connection,
+                )?;
+                append_vtab_predicates_to_where_clause(
+                    &mut vtab_predicates,
+                    &mut read_scope_tables,
+                    &where_scope,
+                    &mut where_clause,
+                    resolver,
+                    binder,
+                    connection,
+                )?;
+                where_queries = query.subqueries.take();
+            }
         }
-        let mut returning_table_references = TableReferences::new(
-            vec![returning_target],
-            read_scope_tables.outer_query_refs().to_vec(),
-        );
-        let bound = bind_returning(
-            binder,
-            &mut returning_table_references,
-            &mut body.returning,
-            scope,
-            resolver,
-            connection,
-        )?;
-        Some((returning_table_references, bound))
-    };
-    // As in SQLite, WHERE cannot name a RETURNING alias.
-    let where_terms_from_on = where_clause.len();
-    parse_where(
-        body.where_clause.take(),
-        &mut read_scope_tables,
-        &where_scope,
-        &mut where_clause,
-        resolver,
-        binder,
-        connection,
-    )?;
-    append_vtab_predicates_to_where_clause(
-        &mut vtab_predicates,
-        &mut read_scope_tables,
-        &where_scope,
-        &mut where_clause,
-        resolver,
-        binder,
-        connection,
-    )?;
+    }
+    let set_clauses = set_clauses.expect("the dialect orders the SET clause");
     Ok(BoundUpdate {
         or_conflict: body.or_conflict,
         row_checks: vec![],

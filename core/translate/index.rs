@@ -14,8 +14,8 @@ use crate::translate::{
     catalog::CatalogContext,
     collate::{key_collation, CollationSeq, TextCollation},
     emitter::Resolver,
-    expr::emit_constraint_values_output,
-    expr::expr_type::{column_type, column_type_refs, type_of, type_ordering, ExprType, TypeEnv},
+    expr::emit_typed_constraint_values_output,
+    expr::expr_type::{column_type, type_of, type_ordering, ExprType, TypeEnv},
     expr::{
         bind_self_reference, bound_to_table, emit_stored_column, emit_table_column,
         translate_condition_expr, translate_expr, unwrap_parens, walk_expr_mut, ConditionMetadata,
@@ -206,6 +206,9 @@ pub fn translate_create_index(
     // indexed terms. The terms are not checked when a nested statement such as
     // VACUUM replays the stored schema, so databases where older Turso versions
     // stored an index with a qualified column keep working.
+    // The typer chooses the function of each call in the binds below, and
+    // the stored text of the index keeps that choice.
+    resolver.typing.keep_written_calls();
     let bind = |expr: &Expr, kind: SelfReference| {
         let mut expr = expr.clone();
         bind_self_reference(

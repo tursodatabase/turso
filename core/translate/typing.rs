@@ -91,6 +91,21 @@ impl Typing {
         }
     }
 
+    /// [StatementTyping::keep_written_calls].
+    pub(super) fn keep_written_calls(&self) {
+        if let Some(typing) = &self.0 {
+            typing.keep_written_calls();
+        }
+    }
+
+    /// [StatementTyping::written_calls].
+    pub(super) fn written_calls(&self) -> Vec<WrittenCall> {
+        match &self.0 {
+            Some(typing) => typing.written_calls(),
+            None => Vec::new(),
+        }
+    }
+
     /// [StatementTyping::finish].
     pub(crate) fn finish(
         &self,

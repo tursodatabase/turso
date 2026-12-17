@@ -5,18 +5,14 @@ use crate::function::{AccumulatorFunc, AggFunc, WindowFunc};
 use crate::namespace::NamespaceRef;
 use crate::schema::ident::Ident;
 use crate::schema::{BTreeCharacteristics, BTreeTable, Index, IndexColumn, Table};
-use crate::schema::{RangeOffsets, TypeDef};
 use crate::sync::Arc;
 use crate::translate::aggregation::{translate_aggregation_step, AggArgumentSource};
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::{Resolver, TranslateCtx};
-use crate::translate::expr::expr_type::{
-    type_of, without_domain, without_wrappers, BuiltinType, ExprType, TypeEnv,
-};
+use crate::translate::expr::expr_type::{type_of, without_wrappers, ExprType, TypeEnv};
 use crate::translate::expr::{
-    custom_operator_call, emit_operator_call_on_registers, expr_is_nondeterministic,
-    translate_expr, translate_expr_no_constant_opt, walk_expr, walk_expr_mut, NoConstantOptReason,
-    WalkControl,
+    expr_is_nondeterministic, translate_expr, translate_expr_no_constant_opt, walk_expr,
+    walk_expr_mut, NoConstantOptReason, WalkControl,
 };
 use crate::translate::expr_context::ExprContext;
 use crate::translate::order_by::EmitOrderBy;

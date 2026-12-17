@@ -127,22 +127,22 @@ impl Trigger {
 
 use crate::ast::{
     self, ColumnDefinition, Expr, InitDeferredPred, Literal, Name, NullsOrder, RefAct, ResolveType,
-    SortOrder, TypeOperator,
+    SortOrder,
 };
 use crate::ast::{Cmd, CreateTableBody, Stmt};
 use crate::dialect::{
-    identity_table_sql_marker, ForeignKeyColumnCountCheck, ForeignKeyComparison,
-    ForeignKeyComparisonLookup, ForeignKeyOrder,
+    identity_table_sql_marker, ForeignKeyColumnCountCheck, ForeignKeyComparison, ForeignKeyOrder,
+    StoredTable,
 };
 use crate::storage::btree::{BTreeCursor, CursorTrait};
 use crate::sync::Arc;
 use crate::sync::Mutex;
 use crate::translate::collate::{key_collation, CollationSeq, TextCollation};
-use crate::translate::expr::expr_type::{
-    column_type, primitive_value_type, stored_value_type, BuiltinType, ExprType,
-};
+use crate::translate::expr::expr_type::{column_type, ExprType};
 use crate::translate::plan::{BitSet, ColumnMask, Plan};
-use crate::util::{column_declared_type, type_from_name, UnparsedFromSqlIndex};
+use crate::util::{
+    column_declared_type, is_rowid_alias_type, type_from_name, UnparsedFromSqlIndex,
+};
 use crate::Result;
 use crate::{bail_parse_error, LimboError, Pager, SymbolTable, ValueRef, VirtualTable};
 use bitflags::bitflags;
@@ -5329,22 +5329,15 @@ impl BTreeTable {
         &self,
         column_index: usize,
         definition: &ColumnDefinition,
-        schema: &Schema,
-        dialect: &(impl crate::dialect::Dialect + ?Sized),
         typing: ColumnTyping<'_>,
     ) -> Result<Column> {
-        let can_be_rowid_alias = definition
-            .col_type
-            .as_ref()
-            .is_some_and(|ty| dialect.typing().can_be_rowid_alias(ty));
         let mut column = Column::from_definition(
             definition,
             FromDefinitionFlags::empty().with(FromDefinitionFlags::InStrictTable, self.is_strict),
-            can_be_rowid_alias,
             typing,
         )?;
         if self.is_strict {
-            column.resolve_custom_type(schema)?;
+            column.resolve_array_storage()?;
         }
         if self.columns()[column_index].primary_key()
             && self.primary_key_placement != Some(ConstraintPlacement::Column)
@@ -5360,11 +5353,14 @@ impl BTreeTable {
                 self.has_rowid
                     && self.primary_key_columns.len() == 1
                     && primary_key_is_row_id(
-                        can_be_rowid_alias,
+                        definition.col_type.as_ref(),
                         column.value_type(),
                         typing.typer,
                     )?,
             );
+            if typing.primary_key_implies_not_null && !column.is_rowid_alias() {
+                column.set_notnull(true);
+            }
         }
         Ok(column)
     }
@@ -6667,13 +6663,8 @@ pub fn create_table(
                     _ => std::vec::Vec::new(),
                 };
 
-                let mut typename_exactly_integer = false;
                 let ty = match col_type {
-                    Some(written_type) => {
-                        typename_exactly_integer =
-                            dialect.typing().can_be_rowid_alias(written_type);
-                        type_from_name(&ty_str).0
-                    }
+                    Some(_) => type_from_name(&ty_str).0,
                     None => Type::Null,
                 };
 
@@ -6856,11 +6847,7 @@ pub fn create_table(
                         ColDefFlags::RowIdAlias,
                         primary_key
                             && !primary_key_desc_columns_constraint
-                            && primary_key_is_row_id(
-                                typename_exactly_integer,
-                                value_type,
-                                typing.typer,
-                            )?,
+                            && primary_key_is_row_id(col_type.as_ref(), value_type, typing.typer)?,
                     )
                     .with(ColDefFlags::NotNull, notnull)
                     .with(ColDefFlags::ExplicitNotNull, explicit_notnull)
@@ -7024,11 +7011,12 @@ pub fn create_table(
         has_generated_columns: false,
         logical_to_physical_map: vec![],
         schema_order: None,
+        dialect_sql: None,
         column_dependencies: Default::default(),
     };
     table.renumber_foreign_keys();
     table.prepare_generated_columns()?;
-    if table.is_strict {
+    if table.is_strict || typing.primary_key_implies_not_null {
         for column in table.columns.iter_mut() {
             if column.primary_key() && !column.is_rowid_alias() {
                 column.set_notnull(true);
@@ -7537,15 +7525,18 @@ pub struct ColumnTyping<'a> {
     pub search_order: &'a [NamespaceRef],
     /// The role whose USAGE a type name with a namespace needs.
     pub usage_role: &'a crate::UsageRole,
+    /// [crate::dialect::Dialect::primary_key_implies_not_null] of the
+    /// dialect that the definition is written in. False for a table of the
+    /// engine, which is written in SQLite's dialect.
+    pub primary_key_implies_not_null: bool,
 }
 
 /// Whether a column that is alone the PRIMARY KEY of a table with row ids is
 /// the row id of the table. The typer decides for the type that it gave the
-/// column. For a column with no type of a dialect, `can_be_rowid_alias` is
-/// the answer of the dialect for the type that the definition writes
-/// ([crate::dialect::DialectTyping::can_be_rowid_alias]).
+/// column. A column with no type of a dialect follows SQLite's rule for the
+/// type name that the definition writes ([is_rowid_alias_type]).
 fn primary_key_is_row_id(
-    can_be_rowid_alias: bool,
+    written_type: Option<&ast::Type>,
     value_type: Option<ast::ValueType>,
     typer: Option<&dyn crate::dialect::DialectTyper>,
 ) -> Result<bool> {
@@ -7870,8 +7861,15 @@ impl Column {
             ColDefFlags::RowIdAlias,
             coldef.flags.contains(ColDefFlags::PrimaryKey)
                 && primary_key_order != SortOrder::Desc
-                && primary_key_is_row_id(can_be_rowid_alias, value_type, typing.typer)?,
+                && primary_key_is_row_id(value.col_type.as_ref(), value_type, typing.typer)?,
         );
+        // A row id alias is NOT NULL without the flag ([Self::notnull]).
+        if typing.primary_key_implies_not_null
+            && coldef.flags.contains(ColDefFlags::PrimaryKey)
+            && !coldef.flags.contains(ColDefFlags::RowIdAlias)
+        {
+            coldef.flags.insert(ColDefFlags::NotNull);
+        }
 
         let gen_type = generated.map(|expr| GeneratedType::new(expr, generated_stored));
         let mut col = Column::new(

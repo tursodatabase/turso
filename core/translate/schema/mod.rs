@@ -34,27 +34,24 @@ use crate::translate::collate::CollationSeq;
 use crate::translate::delete::emit_delete_of_dropped_table;
 use crate::translate::emitter::{prepare_cdc_if_necessary, Resolver};
 use crate::translate::expr::expr_type::{
-    dialect_cast_source, first_and_third_arguments, iif_values, query_column_type,
-    without_wrappers, BuiltinType, ExprType,
+    first_and_third_arguments, iif_values, query_column_type, BuiltinType, ExprType,
 };
 use crate::translate::expr::{
-    bind_generated_column, bind_self_reference, takes_input_of_type, walk_expr, SelfReference,
-    WalkControl,
+    bind_generated_column, bind_self_reference, walk_expr, SelfReference, WalkControl,
 };
 use crate::translate::index::check_index_key_column_type;
 use crate::translate::plan::{compound_column_affinity, Plan, QueryDestination};
 use crate::translate::select::{emit_select_plan, prepare_select_plan};
-use crate::translate::stored_names::StoredNames;
+use crate::translate::stored_names::{statement_with_call_schemas, StoredNames};
 use crate::translate::{roles, ProgramBuilder, ProgramBuilderOpts};
-use crate::types::Conversion;
 use crate::util::{
     check_expr_references_column, column_declared_type, dequote, escape_sql_string_literal,
-    is_builtin_strict_type, normalize_ident, quote_identifier, walk_expr_with_subqueries,
-    walk_schema_expressions, SchemaExprOwner, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX,
+    is_builtin_strict_type, normalize_ident, quote_identifier, walk_schema_expressions,
+    SchemaExprOwner, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX,
 };
 use crate::vdbe::builder::CursorType;
 use crate::vdbe::insn::{
-    to_u32, {CmpInsFlags, Cookie, InsertFlags, Insn, RegisterOrLiteral, TypeText},
+    to_u32, {CmpInsFlags, Cookie, InsertFlags, Insn, RegisterOrLiteral},
 };
 use crate::{bail_parse_error, turso_assert, turso_assert_eq, Result};
 use crate::{Connection, Value, MAIN_DB_ID};
@@ -372,15 +369,8 @@ fn resolve_func_return_type(
             _ => CheckExprType::Any,
         }),
         // abs gives a real for text or a blob, without converting it first.
-        // abs of a custom type keeps the type, as in a query, so the type's
-        // operators still apply to `abs(n) + n`.
         ResultType::AbsOfTheFirstArgument => Ok(match first_argument()? {
-            Some(
-                ty @ (CheckExprType::Integer
-                | CheckExprType::Real
-                | CheckExprType::Null
-                | CheckExprType::CustomType(_)),
-            ) => ty,
+            Some(ty @ (CheckExprType::Integer | CheckExprType::Real | CheckExprType::Null)) => ty,
             Some(CheckExprType::Text | CheckExprType::Blob) => CheckExprType::Real,
             Some(CheckExprType::Any) | None => CheckExprType::Any,
         }),
@@ -391,7 +381,7 @@ fn resolve_func_return_type(
             Some(CheckExprType::Integer | CheckExprType::Real | CheckExprType::Text) => {
                 CheckExprType::Text
             }
-            Some(CheckExprType::CustomType(_)) | None => CheckExprType::Any,
+            None => CheckExprType::Any,
         }),
         ResultType::ElementOfTheFirstArgument => Ok(CheckExprType::Any),
         ResultType::Unknown if matches!(func, Func::External(_)) => {
@@ -428,12 +418,9 @@ fn common_check_type(types: impl Iterator<Item = Result<CheckExprType>>) -> Resu
 }
 
 /// Resolve a column's type from its definition.
-fn resolve_column_type(
-    col: &ast::ColumnDefinition,
-    resolver: &CatalogContext,
-) -> Result<CheckExprType> {
+fn resolve_column_type(col: &ast::ColumnDefinition) -> Result<CheckExprType> {
     if let Some(ref col_type) = col.col_type {
-        resolve_type_name(&column_declared_type(&col_type.name), resolver)
+        resolve_type_name(&column_declared_type(&col_type.name))
     } else {
         // No type specified — in STRICT tables this would be caught elsewhere,
         // but treat as ANY for CHECK validation purposes.
@@ -442,7 +429,7 @@ fn resolve_column_type(
 }
 
 /// Resolve a type name string to a CheckExprType.
-fn resolve_type_name(type_name: &str, resolver: &CatalogContext) -> Result<CheckExprType> {
+fn resolve_type_name(type_name: &str) -> Result<CheckExprType> {
     let name_bytes = type_name.as_bytes();
     let result = turso_macros::match_ignore_ascii_case!(match name_bytes {
         b"INT" | b"INTEGER" => Some(CheckExprType::Integer),
@@ -615,24 +602,6 @@ fn validate_check_types_in_expr(
         | ast::Expr::SubqueryResult { .. } => {}
     }
     Ok(())
-}
-
-/// Whether a CHECK constraint may compare two values of these types. A value
-/// of a custom type may also be compared with any value of the type it takes
-/// as input, as in `amount < 50` or `amount > -5 - 1`: the CHECK sees the
-/// value a read gives, as a SELECT does.
-fn can_compare(lty: &CheckExprType, rty: &CheckExprType, resolver: &CatalogContext) -> bool {
-    let is_input_for = |value: &CheckExprType, ty: &CheckExprType| {
-        let (CheckExprType::CustomType(type_name), Some(value_type)) = (ty, value.sql_type_name())
-        else {
-            return false;
-        };
-        resolver
-            .schema()
-            .get_type_def_unchecked(type_name)
-            .is_some_and(|type_def| takes_input_of_type(type_def, value_type))
-    };
-    lty.is_compatible_with(rty) || is_input_for(rty, lty) || is_input_for(lty, rty)
 }
 
 fn validate(
@@ -1641,6 +1610,12 @@ pub fn translate_create_table(
         }
         other => (other, None),
     };
+    // The stored text of the table is the text of the statement, with the
+    // schema of each function that a DEFAULT or a CHECK calls. A table from
+    // a query stores no expression.
+    if ctas_info.is_none() {
+        resolver.typing.keep_written_calls();
+    }
 
     let namespace = if temporary {
         NamespaceRef::root_of(crate::TEMP_DB_ID)
@@ -2082,40 +2057,6 @@ pub(crate) fn table_name_is_taken(
             }
         }
     }
-}
-
-/// Asks the dialect whether the DEFAULT of `column` can be written to it.
-pub(crate) fn check_default_type(column: &Column, resolver: &Resolver) -> Result<()> {
-    let Some(default) = column.bound_default() else {
-        return Ok(());
-    };
-    if column.ty_str.is_empty() {
-        return Ok(());
-    }
-    let source = || {
-        crate::translate::expr::expr_type::cast_source_of(
-            default,
-            &crate::translate::expr::expr_type::TypeEnv::new(None, resolver),
-            resolver.schema(),
-        )
-    };
-    let column_type = crate::translate::expr::expr_type::type_ref_of_name(
-        &column.ty_str,
-        column.array_dimensions(),
-        crate::translate::expr::expr_type::column_modifiers(column),
-        resolver.schema(),
-    );
-    // A DEFAULT is written to the column as an assignment is, so a domain
-    // takes it as the type the domain is based on.
-    let cast_target =
-        crate::translate::expr::expr_type::cast_target_of(column_type.clone(), resolver.schema())?;
-
-    resolver.catalog.dialect.checks().check_column_default(
-        column.name.as_str(),
-        &source,
-        &column_type,
-        &cast_target,
-    )
 }
 
 /// Translates `CREATE SCHEMA name`: a new namespace of the main

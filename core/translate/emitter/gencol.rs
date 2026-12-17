@@ -131,22 +131,15 @@ fn emit_generated_columns(
                     expr,
                     target_reg,
                     resolver,
-                    NoConstantOptReason::CustomTypeEncode,
+                    NoConstantOptReason::EncodeInPlace,
                 )?;
             } else {
                 translate_expr(program, None, expr, target_reg, resolver)?;
             }
-            let source = crate::translate::expr::expr_type::cast_source_of(
-                expr,
-                &crate::translate::expr::expr_type::TypeEnv::new(None, resolver),
-                resolver.schema(),
-            );
             if stores_value {
-                emit_virtual_column_store(program, resolver, column, target_reg, table, source)?;
-            } else {
-                emit_generated_column_assignment_cast(
-                    program, resolver, column, target_reg, table, source,
-                )?;
+                emit_virtual_column_store(program, resolver, column, target_reg, table)?;
+            } else if table.is_strict {
+                resolver.typing.refuse_engine_assignment()?;
             }
             program.emit_column_affinity(target_reg, column.affinity());
         }

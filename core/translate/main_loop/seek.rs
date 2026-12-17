@@ -1,8 +1,6 @@
 use super::*;
-use crate::ast::{self, NullsOrder};
-use crate::schema::Column;
-use crate::translate::expr::bound_to_table;
-use crate::translate::expr::expr_type::{column_type, type_of, ExprType, TypeEnv};
+use crate::ast::NullsOrder;
+use crate::translate::expr::expr_type::TypeEnv;
 use crate::translate::expr_context::TableMetadata;
 use crate::translate::plan::BitSet;
 use crate::vdbe::insn::NullMatchingMask;

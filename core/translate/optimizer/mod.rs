@@ -12,7 +12,7 @@ use super::{
 use crate::alloc::{TursoIteratorExt, TursoVecExt};
 use crate::ast::{self, Expr, SortOrder, SubqueryType, TableInternalId, TriggerEvent};
 use crate::ast::{RefAct, ResolveType};
-use crate::dialect::{ClauseKind, DialectTyper, DialectTyping, Volatility};
+use crate::dialect::{ClauseKind, DialectTyper};
 use crate::schema::ident::Ident;
 use crate::schema::GeneratedType;
 use crate::translate::plan::{BitSet, ColumnMask, MultiIndexBranchAccess};
@@ -2676,13 +2676,11 @@ fn where_term_rejects_null_row(
     expr: &ast::Expr,
     table_id: ast::TableInternalId,
     table_references: Option<&TableReferences>,
-    typing: &dyn DialectTyping,
     typer: Option<&dyn DialectTyper>,
 ) -> bool {
     use ast::Operator::*;
-    let rejects = |expr: &ast::Expr| {
-        where_term_rejects_null_row(expr, table_id, table_references, typing, typer)
-    };
+    let rejects =
+        |expr: &ast::Expr| where_term_rejects_null_row(expr, table_id, table_references, typer);
     let is_direct_virtual_column = |expr: &ast::Expr| {
         let ast::Expr::Column { table, .. } = expr else {
             return false;
@@ -2999,7 +2997,6 @@ fn find_table_access_plan(
                             &term.expr,
                             table_id,
                             Some(table_references),
-                            resolver.catalog.dialect.typing(),
                             resolver.catalog.typer_if_any(),
                         )
                 });
@@ -3030,7 +3027,6 @@ fn find_table_access_plan(
                     &term.expr,
                     table_id,
                     Some(table_references),
-                    resolver.catalog.dialect.typing(),
                     resolver.catalog.typer_if_any(),
                 )
         });
@@ -4649,18 +4645,6 @@ impl Optimizable for ast::Expr {
                 constant
             }
             Expr::Unresolved(_) => unreachable!("name binding replaces each unresolved node"),
-            // Like the date and time functions above, a stable function
-            // returns the same value for the whole statement.
-            Expr::TypedCall { function, args, .. } => {
-                resolver
-                    .catalog
-                    .dialect
-                    .typing()
-                    .function(*function)
-                    .volatility
-                    != Volatility::Volatile
-                    && args.iter().all(|arg| arg.is_constant(resolver))
-            }
             // A merged USING column reads table columns, so its value changes from row to row.
             Expr::MergedColumn(_) => false,
             Expr::Id(_) => true,

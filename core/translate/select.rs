@@ -121,71 +121,6 @@ pub(super) fn compile_query(
     emit_select_plan(plan, resolver, program, connection)
 }
 
-/// The source type of each value of the rows that `plan` gives an INSERT.
-/// The rows of a VALUES list can differ in type, so each of their values is
-/// converted here to its column in `value_columns`, and has no source type
-/// left.
-pub(super) fn insert_value_sources(
-    plan: &mut Plan,
-    value_columns: &[Option<&Column>],
-    resolver: &Resolver,
-) -> Result<Vec<crate::dialect::CastSource>> {
-    if let Plan::Select(select) = plan {
-        if !select.values.is_empty() {
-            cast_values_rows_to_columns(select, value_columns, resolver)?;
-            return Ok(vec![
-                crate::dialect::CastSource::Unnamed;
-                select.result_columns.len()
-            ]);
-        }
-    }
-    let (_, types) = crate::translate::plan::query_output_columns(
-        plan,
-        None,
-        crate::translate::plan::OutputColumnNames::AsWritten,
-        resolver,
-    )?;
-    let dialect_types = crate::translate::plan::query_dialect_column_types(plan, resolver)?;
-    Ok(types
-        .into_iter()
-        .zip(dialect_types)
-        .map(|(ty, dialect_type)| {
-            let mut source =
-                crate::translate::expr::expr_type::dialect_cast_source(ty, resolver.schema());
-            if let crate::dialect::CastSource::Typed(_, source_dialect_type) = &mut source {
-                *source_dialect_type = dialect_type;
-            }
-            source
-        })
-        .collect())
-}
-
-fn cast_values_rows_to_columns(
-    select: &mut SelectPlan,
-    value_columns: &[Option<&Column>],
-    resolver: &Resolver,
-) -> Result<()> {
-    let env =
-        crate::translate::expr::expr_type::TypeEnv::new(Some(&select.table_references), resolver);
-    for row in &mut select.values {
-        for (value, column) in row.iter_mut().zip(value_columns) {
-            let Some(column) = column else {
-                continue;
-            };
-            let source = || {
-                crate::translate::expr::expr_type::cast_source_of(value, &env, resolver.schema())
-            };
-            let converted = crate::translate::emitter::new_values::assignment_cast(
-                value, &source, column, resolver,
-            )?;
-            if let Some(converted) = converted {
-                **value = converted;
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Converts each value that `plan`, the source of an INSERT, gives to the
 /// column that stores it, which `target_column` finds by the position of
 /// the value, in a dialect that types (transformInsertRow in PostgreSQL).
@@ -2060,13 +1995,7 @@ pub(crate) fn set_values_types(plan: &mut SelectPlan, resolver: &Resolver) {
         .assert_engine_types_results(&plan.result_columns);
     for column in 0..plan.result_columns.len() {
         let ty = select_column_type(plan, column, resolver);
-        let is_condition = resolver.schema().type_of_conditions().is_some() && ty.is_condition();
-        let is_registered = matches!(
-            ty,
-            crate::translate::expr::expr_type::ExprType::Custom { .. }
-        );
-        plan.result_columns[column].values_type =
-            (is_condition || is_registered || ty.is_array()).then(|| Box::new(ty));
+        plan.result_columns[column].values_type = ty.is_array().then(|| Box::new(ty));
     }
 }
 

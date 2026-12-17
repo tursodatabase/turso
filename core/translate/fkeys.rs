@@ -12,25 +12,24 @@ use crate::translate::emitter::{
     },
     emit_columns_and_dependencies, ForkShared,
 };
-use crate::translate::expr::expr_type::column_custom_type_of;
 use crate::translate::expr::{
-    emit_constraint_values_output, emit_stored_column, translate_expr,
-    translate_expr_no_constant_opt, BindScope, NoConstantOptReason,
+    emit_stored_column, emit_typed_constraint_values_output, translate_expr_no_constant_opt,
+    BindScope, NoConstantOptReason,
 };
 use crate::translate::plan::ColumnMask;
 use crate::turso_assert;
 use crate::{
-    dialect::{ForeignKeyComparison, UnchangedChildKeyCheck},
+    dialect::{ForeignKeyComparison, ReferencedKeyChange, UnchangedChildKeyCheck},
     error::SQLITE_CONSTRAINT_FOREIGNKEY,
     schema::{
         BTreeTable, ColumnLayout, ForeignKey, ForeignKeyColumn, Index, ParentKeyColumn,
-        ResolvedFkRef, Schema,
+        ResolvedFkRef,
     },
     sync::{Arc, OnceLock, Weak},
     translate::{collate::CollationSeq, emitter::Resolver},
     vdbe::{
         builder::{CursorType, QueryMode},
-        insn::{CmpInsFlags, ConstraintInfo, FkCount, Insn, Subprogram},
+        insn::{to_u32, CmpInsFlags, ConstraintInfo, FkCount, Insn, Subprogram},
         BranchOffset, PreparedProgram,
     },
     Connection, LimboError, Result,

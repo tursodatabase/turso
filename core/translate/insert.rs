@@ -2975,33 +2975,6 @@ impl InsertColumns {
             rowid,
         })
     }
-
-    fn sources(
-        &self,
-        table: &Table,
-        values: &[crate::dialect::CastSource],
-        resolver: &Resolver,
-    ) -> Vec<crate::dialect::CastSource> {
-        let env = crate::translate::expr::expr_type::TypeEnv::new(None, resolver);
-        self.record
-            .iter()
-            .zip(table.columns())
-            .map(|(input, column)| match input.value_index {
-                Some(index) => values
-                    .get(index)
-                    .cloned()
-                    .unwrap_or(crate::dialect::CastSource::Unnamed),
-                None => {
-                    let default = column.bound_default().or(input.type_default.as_deref());
-                    crate::translate::expr::expr_type::cast_source_of(
-                        default.unwrap_or(&Expr::Literal(ast::Literal::Null)),
-                        &env,
-                        resolver.schema(),
-                    )
-                }
-            })
-            .collect()
-    }
 }
 
 /// A value can name an implicit rowid, which has no schema column.

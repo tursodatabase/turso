@@ -44,12 +44,6 @@ pub enum ExprType {
     NotKnownYet,
     /// Several values, as in `(a, b)` or `(SELECT x, y ...)`.
     RowValue,
-    /// A record: one value that has a field for each column of a row, such as
-    /// the row of a table. `fields` has the name and the type of each field.
-    /// A record is stored as an array of the values of its fields.
-    Record {
-        fields: Vec<(String, ExprType)>,
-    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,28 +280,7 @@ impl<'a> TypeEnv<'a> {
 /// dialect.
 pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
     let expr = without_wrappers(expr);
-    // A call of an SQL function has the return type of the function. A
-    // dialect types a call by the built-in or extension function of that
-    // name, which an SQL function comes before.
-    if let Some(ty) = sql_function_call_type(expr, env) {
-        return ty;
-    }
     env.dialect().type_of(expr, &ExprTyper { env })
-}
-
-/// The return type of the SQL function that `expr` calls. None when `expr`
-/// is not a call of an SQL function. An expression that is read without a
-/// statement calls no SQL function: nothing says where to look one up.
-fn sql_function_call_type(expr: &ast::Expr, env: &TypeEnv) -> Option<ExprType> {
-    let ast::Expr::FunctionCall { name, args, .. } = expr else {
-        return None;
-    };
-    let function = env
-        .resolver()?
-        .catalog
-        .resolve_sql_function(name.as_str(), args.len())
-        .ok()??;
-    Some(cast_type(&function.return_type, env.schema()))
 }
 
 /// What a dialect may ask while it types an expression.
@@ -361,54 +334,14 @@ impl ExprTyper<'_, '_> {
         Some(subquery.column(column)?.expr_type.clone())
     }
 
-    /// The type that the schema registers under `name`, with no parameters.
-    pub fn registered_type(&self, name: &str) -> Option<ExprType> {
-        let type_def = self.schema().get_type_def_unchecked(name)?;
-        Some(ExprType::Custom {
-            type_def: Arc::clone(type_def),
-            params: Vec::new(),
-        })
-    }
-
-    /// The type of the call `record(name1, value1, name2, value2, ...)`: a
-    /// record with the names that the call gives and the types of its values.
-    pub fn record_type(&self, args: &[Box<ast::Expr>]) -> ExprType {
-        ExprType::Record {
-            fields: args
-                .chunks_exact(2)
-                .map(|field| {
-                    let name = super::extract_string_literal(&field[0]).unwrap_or_default();
-                    (name, self.type_of(&field[1]))
-                })
-                .collect(),
-        }
-    }
-
     /// The type of a name that is not bound to a column.
     pub fn name_type(&self, name: &str) -> ExprType {
         self.env.name_type(name)
     }
 
-    /// The type that the dialect chooses for the values of `exprs`, when it
-    /// chooses one.
-    pub fn chosen_common_type(&self, exprs: &[&ast::Expr]) -> Option<ExprType> {
-        dialect_common_type(exprs, self.env)
-    }
-
     /// The type that the SQLite affinity of `expr` gives it.
     pub fn affinity_type(&self, expr: &ast::Expr) -> ExprType {
         affinity_type(expr, self.env)
-    }
-
-    /// The type that the function of a custom type's operator returns for the
-    /// operator expression `expr` on operands of these types. `None` when no
-    /// such function runs it.
-    pub fn operator_call_result(
-        &self,
-        expr: &ast::Expr,
-        types: &[ExprType],
-    ) -> Result<Option<ast::Type>> {
-        Ok(find_operator_call(expr, types, self.env)?.map(|call| call.result))
     }
 }
 
@@ -589,70 +522,15 @@ fn base_table_column_type(
     None
 }
 
-/// The type of a column of `table`, which for a virtual table is its declared registered type,
-/// or an array of it.
-fn table_column_type(table: &Table, column: &Column, env: &TypeEnv) -> ExprType {
-    let schema = env.schema();
-    let declared = matches!(table, Table::Virtual(_))
-        && env.resolver().is_some_and(|resolver| {
-            resolver
-                .catalog
-                .dialect
-                .virtual_columns_have_declared_types()
-        });
-    if declared {
-        if let Some(type_def) = schema.get_type_def_unchecked(&column.ty_str) {
-            let scalar = ExprType::Custom {
-                type_def: Arc::clone(type_def),
-                params: column.ty_params.clone(),
-            };
-            return ExprType::array(scalar, column.array_dimensions());
-        }
-    }
-    column_type(column, table.is_strict(), schema)
-}
-
-/// The type of a struct field or union variant, as declared in CREATE TYPE.
-pub fn field_type(
-    base: &ExprType,
-    resolution: &ast::FieldAccessResolution,
-    schema: &Schema,
-) -> ExprType {
-    let ExprType::Custom { type_def, .. } = base else {
-        return ExprType::Unknown;
-    };
-    let type_name = match resolution {
-        ast::FieldAccessResolution::StructField { field_index } => type_def
-            .struct_def()
-            .and_then(|def| def.fields.get(*field_index))
-            .map(|field| &field.type_name),
-        ast::FieldAccessResolution::UnionVariant { tag_index } => type_def
-            .union_def()
-            .and_then(|def| def.variants.iter().find(|v| v.tag_index == *tag_index))
-            .map(|variant| &variant.type_name),
-    };
-    match type_name {
-        Some(name) => match schema.get_type_def(name, true) {
-            Some(type_def) => ExprType::Custom {
-                type_def: Arc::clone(type_def),
-                params: Vec::new(),
-            },
-            None => ExprType::Builtin(builtin_type_of_affinity(Affinity::affinity(name))),
-        },
-        None => ExprType::Unknown,
-    }
-}
-
 /// The order values of this type compare in, if the type has its own: an
 /// array, or numeric. A domain has the
 /// order of the type it is based on.
-pub(crate) fn type_ordering(ty: &ExprType, schema: &Schema) -> Option<TypeOrdering> {
+pub(crate) fn type_ordering(ty: &ExprType) -> Option<TypeOrdering> {
     match ty {
-        ExprType::Custom { type_def, .. } => schema.type_ordering(type_def),
         ExprType::Array { element, .. } => {
             // Elements compare by their stored form.
             let element_is_text = matches!(
-                stored_operand_type(element.as_ref().clone()),
+                sqlite_operand_type(element.as_ref().clone()),
                 ExprType::Builtin(BuiltinType::Text) | ExprType::Untyped
             );
             Some(if element_is_text {
@@ -666,113 +544,44 @@ pub(crate) fn type_ordering(ty: &ExprType, schema: &Schema) -> Option<TypeOrderi
         | ExprType::Null
         | ExprType::Unknown
         | ExprType::NotKnownYet
-        | ExprType::RowValue
-        | ExprType::Record { .. } => None,
+        | ExprType::RowValue => None,
     }
 }
 
-/// Custom types only apply to columns of STRICT tables.
-pub(crate) fn column_type(column: &Column, is_strict: bool, schema: &Schema) -> ExprType {
-    // A column with a type of a dialect has no custom type.
-    let type_def = match column.value_type() {
-        Some(_) => None,
-        None => schema.get_type_def(&column.ty_str, is_strict),
-    };
-    let scalar = match type_def {
-        Some(type_def) => ExprType::Custom {
-            type_def: Arc::clone(type_def),
-            params: column.ty_params.clone(),
-        },
+/// The type of a column. `is_strict` says whether its table is STRICT.
+pub(crate) fn column_type(column: &Column, is_strict: bool) -> ExprType {
+    let scalar = if is_strict && column.ty_str.eq_ignore_ascii_case("blob") {
         // A BLOB column of a STRICT table holds only blobs. In other tables it
         // may hold any value, as may an ANY column.
-        None if is_strict && column.ty_str.eq_ignore_ascii_case("blob") => {
-            ExprType::Builtin(BuiltinType::Blob)
-        }
+        ExprType::Builtin(BuiltinType::Blob)
+    } else if column.is_array() {
         // An array column stores blobs, so its affinity says nothing about its
         // elements; the declared element type does.
-        None if column.is_array() => {
-            ExprType::Builtin(builtin_type_of_affinity(Affinity::affinity(&column.ty_str)))
-        }
-        None => ExprType::Builtin(builtin_type_of_affinity(column.affinity())),
+        ExprType::Builtin(builtin_type_of_affinity(Affinity::affinity(&column.ty_str)))
+    } else {
+        ExprType::Builtin(builtin_type_of_affinity(column.affinity()))
     };
     ExprType::array(scalar, column.array_dimensions())
 }
 
-pub fn cast_type(type_name: &ast::Type, schema: &Schema) -> ExprType {
+pub fn cast_type(type_name: &ast::Type) -> ExprType {
     let name = crate::util::dequote(&type_name.name);
-    let scalar = match custom_cast_target(&name, type_name, schema) {
-        Some(custom) => custom,
-        None => match Affinity::of_written_type(&name) {
-            // A CAST to BLOB always gives a blob.
-            Affinity::Blob => ExprType::Builtin(BuiltinType::Blob),
-            affinity @ (Affinity::Integer
-            | Affinity::Real
-            | Affinity::Numeric
-            | Affinity::Text
-            | Affinity::None) => ExprType::Builtin(builtin_type_of_affinity(affinity)),
-        },
+    let scalar = match Affinity::of_written_type(&name) {
+        // A CAST to BLOB always gives a blob.
+        Affinity::Blob => ExprType::Builtin(BuiltinType::Blob),
+        affinity @ (Affinity::Integer
+        | Affinity::Real
+        | Affinity::Numeric
+        | Affinity::Text
+        | Affinity::None) => ExprType::Builtin(builtin_type_of_affinity(affinity)),
     };
     ExprType::array(scalar, type_name.array_dimensions)
 }
 
-fn custom_cast_target(name: &str, type_name: &ast::Type, schema: &Schema) -> Option<ExprType> {
-    let type_def = schema.get_type_def_unchecked(name)?;
-    if super::is_sqlite_cast_to(type_def, type_name) {
-        return None;
-    }
-    Some(ExprType::Custom {
-        type_def: Arc::clone(type_def),
-        params: written_type_params(type_name),
-    })
-}
-
-/// The arguments written after a type name: `10, 2` in `numeric(10, 2)`.
-#[allow(clippy::vec_box)]
-pub(crate) fn written_type_params(type_name: &ast::Type) -> Vec<Box<ast::Expr>> {
-    match &type_name.size {
-        Some(ast::TypeSize::MaxSize(e)) => vec![e.clone()],
-        Some(ast::TypeSize::TypeSize(e1, e2)) => vec![e1.clone(), e2.clone()],
-        None => Vec::new(),
-    }
-}
-
-/// The array that a value of `ty` is when its type has arrays as values, else `ty`.
-pub fn array_valued_type(ty: ExprType, schema: &Schema) -> ExprType {
-    let ExprType::Custom { type_def, .. } = &ty else {
-        return ty;
-    };
-    let Some(element) = type_def.array_element.as_deref() else {
-        return ty;
-    };
-    let scalar = match schema.get_type_def_unchecked(element) {
-        Some(type_def) => ExprType::Custom {
-            type_def: Arc::clone(type_def),
-            params: Vec::new(),
-        },
-        None => ExprType::Builtin(builtin_type_of_affinity(Affinity::of_written_type(element))),
-    };
-    ExprType::array(scalar, 1)
-}
-
-/// The type an operand has for SQLite's own arithmetic. A custom value that no
-/// function of its type runs goes to SQLite's operator as the kind of value its
-/// type stores: `smallint * 2` is an integer. A decimal written in the
-/// statement is a REAL to SQLite.
-pub(super) fn sqlite_operand_type(ty: ExprType) -> ExprType {
-    operand_type(ty, stored_type)
-}
-
-/// Like [`sqlite_operand_type`], for a value in its stored form: a custom
-/// value is a value of the type it is stored as.
-fn stored_operand_type(ty: ExprType) -> ExprType {
-    operand_type(ty, stored_type)
-}
-
-/// The type an operand has for SQLite's own arithmetic, where `custom_type`
-/// gives the type of a custom value.
-fn operand_type(ty: ExprType, custom_type: impl FnOnce(&TypeDef) -> ExprType) -> ExprType {
+/// The type an operand has for SQLite's own arithmetic. A decimal written in
+/// the statement is a REAL to SQLite, and a condition is an INTEGER.
+fn sqlite_operand_type(ty: ExprType) -> ExprType {
     match &ty {
-        ExprType::Custom { type_def, .. } => custom_type(type_def),
         ExprType::Builtin(BuiltinType::Decimal) => ExprType::Builtin(BuiltinType::Real),
         ExprType::Builtin(BuiltinType::Boolean) => ExprType::Builtin(BuiltinType::Integer),
         ExprType::Builtin(_)
@@ -781,35 +590,7 @@ fn operand_type(ty: ExprType, custom_type: impl FnOnce(&TypeDef) -> ExprType) ->
         | ExprType::Null
         | ExprType::Unknown
         | ExprType::NotKnownYet
-        | ExprType::RowValue
-        | ExprType::Record { .. } => ty,
-    }
-}
-
-/// The built-in type a custom type's values are stored as.
-fn stored_type(type_def: &TypeDef) -> ExprType {
-    ExprType::Builtin(type_def.stored_type())
-}
-
-/// The kind of value a type stores: that of its BASE, which is a SQLite type
-/// or, for a domain, the type the domain is based on.
-pub(crate) fn stored_value_type(type_def: &TypeDef, schema: &Schema) -> Option<BuiltinType> {
-    match schema.get_type_def_unchecked(type_def.base()) {
-        Some(base) => Some(base.stored_type()),
-        None => primitive_value_type(type_def.base()),
-    }
-}
-
-/// The kind of value a BASE such as `integer` holds. A BASE is stored like a
-/// STRICT column, so None for ANY and for a name a STRICT column can't be
-/// declared with.
-pub(crate) fn primitive_value_type(primitive: &str) -> Option<BuiltinType> {
-    match StrictType::named(primitive)? {
-        StrictType::Stores(StorageClass::Integer) => Some(BuiltinType::Integer),
-        StrictType::Stores(StorageClass::Real) => Some(BuiltinType::Real),
-        StrictType::Stores(StorageClass::Text) => Some(BuiltinType::Text),
-        StrictType::Stores(StorageClass::Blob) => Some(BuiltinType::Blob),
-        StrictType::Any => None,
+        | ExprType::RowValue => ty,
     }
 }
 
@@ -820,23 +601,15 @@ pub(crate) fn primitive_value_type(primitive: &str) -> Option<BuiltinType> {
 /// not known yet on either side, the result's type is not known yet either.
 fn arithmetic_type(lhs: &ExprType, rhs: &ExprType) -> ExprType {
     use BuiltinType::{Integer, Numeric, Real};
-    let is_custom_or_decimal = |ty: &ExprType| {
-        matches!(
-            ty,
-            ExprType::Custom { .. } | ExprType::Builtin(BuiltinType::Decimal)
-        )
-    };
+    let is_decimal = |ty: &ExprType| matches!(ty, ExprType::Builtin(BuiltinType::Decimal));
     assert!(
-        !is_custom_or_decimal(lhs) && !is_custom_or_decimal(rhs),
+        !is_decimal(lhs) && !is_decimal(rhs),
         "operands of SQLite arithmetic must be typed as SQLite sees them first"
     );
     let has_no_number_type = |ty: &ExprType| {
         matches!(
             ty,
-            ExprType::Array { .. }
-                | ExprType::RowValue
-                | ExprType::Record { .. }
-                | ExprType::Unknown
+            ExprType::Array { .. } | ExprType::RowValue | ExprType::Unknown
         )
     };
     if has_no_number_type(lhs) || has_no_number_type(rhs) {
@@ -906,33 +679,28 @@ fn common_of_types(types: impl Iterator<Item = ExprType>) -> ExprType {
                     element: b,
                     dimensions: b_dimensions,
                 },
-            ) => ExprType::array(
-                common_element_type(*a, *b, schema),
-                a_dimensions.max(b_dimensions),
-            ),
+            ) => ExprType::array(common_element_type(*a, *b), a_dimensions.max(b_dimensions)),
             (Some(common @ ExprType::Array { .. }), _) => common,
             (_, ty @ ExprType::Array { .. }) => ty,
-            (Some(common), ty) => common_scalar_type(common, ty, schema),
+            (Some(common), ty) => common_scalar_type(common, ty),
         });
     }
     common.unwrap_or(ExprType::Null)
 }
 
-fn common_element_type(a: ExprType, b: ExprType, schema: &Schema) -> ExprType {
+fn common_element_type(a: ExprType, b: ExprType) -> ExprType {
     match (a, b) {
         (a, b) if a.is_unknown_element() => b,
         (a, b) if b.is_unknown_element() => a,
-        (a, b) => common_scalar_type(a, b, schema),
+        (a, b) => common_scalar_type(a, b),
     }
 }
 
-fn common_scalar_type(a: ExprType, b: ExprType, schema: &Schema) -> ExprType {
+fn common_scalar_type(a: ExprType, b: ExprType) -> ExprType {
     use BuiltinType::{Decimal, Integer, Numeric, Real, Text};
     match (a, b) {
-        (ExprType::Unknown | ExprType::RowValue | ExprType::Record { .. }, _)
-        | (_, ExprType::Unknown | ExprType::RowValue | ExprType::Record { .. }) => {
-            ExprType::Unknown
-        }
+        (ExprType::Unknown | ExprType::RowValue, _)
+        | (_, ExprType::Unknown | ExprType::RowValue) => ExprType::Unknown,
         (ExprType::NotKnownYet, _) | (_, ExprType::NotKnownYet) => ExprType::NotKnownYet,
         (ExprType::Untyped, ExprType::Untyped) => ExprType::Untyped,
         (
@@ -940,19 +708,11 @@ fn common_scalar_type(a: ExprType, b: ExprType, schema: &Schema) -> ExprType {
             ExprType::Untyped | ExprType::Builtin(Text),
         ) => ExprType::Builtin(Text),
         (ExprType::Builtin(a), ExprType::Builtin(b)) if a == b => ExprType::Builtin(a),
-        // The result of a comparison mixed with a value of the schema's type
-        // for conditions is a value of that type: `coalesce(a < b, flag)`.
-        (ExprType::Builtin(BuiltinType::Boolean), conditions @ ExprType::Custom { .. })
-        | (conditions @ ExprType::Custom { .. }, ExprType::Builtin(BuiltinType::Boolean))
-            if matches!(&conditions, ExprType::Custom { type_def, .. } if type_def.is_type_of_conditions) =>
-        {
-            conditions
-        }
         // Mixed with another type it is an integer, as it is to SQLite:
         // `CASE WHEN c THEN a < b ELSE 5 END`.
         (ExprType::Builtin(BuiltinType::Boolean), other)
         | (other, ExprType::Builtin(BuiltinType::Boolean)) => {
-            common_scalar_type(ExprType::Builtin(Integer), other, schema)
+            common_scalar_type(ExprType::Builtin(Integer), other)
         }
         (ExprType::Builtin(Decimal), ExprType::Builtin(Integer))
         | (ExprType::Builtin(Integer), ExprType::Builtin(Decimal)) => ExprType::Builtin(Decimal),
@@ -960,145 +720,7 @@ fn common_scalar_type(a: ExprType, b: ExprType, schema: &Schema) -> ExprType {
             a @ ExprType::Builtin(Integer | Real | Decimal | Numeric),
             b @ ExprType::Builtin(Integer | Real | Decimal | Numeric),
         ) => arithmetic_type(&sqlite_operand_type(a), &sqlite_operand_type(b)),
-        (
-            ExprType::Custom {
-                type_def,
-                params: a_params,
-            },
-            ExprType::Custom {
-                type_def: b_type_def,
-                params: b_params,
-            },
-        ) if same_type_def(&type_def, &b_type_def) => ExprType::Custom {
-            type_def,
-            params: if a_params == b_params {
-                a_params
-            } else {
-                Vec::new()
-            },
-        },
-        // A string literal is a value of the custom type it is mixed with, as in
-        // PostgreSQL: coalesce(date_column, '2024-01-01') is a date.
-        (custom @ ExprType::Custom { .. }, ExprType::Untyped)
-        | (ExprType::Untyped, custom @ ExprType::Custom { .. }) => custom,
-        // As in PostgreSQL, a domain mixed with any other type is a value of the
-        // type it is based on: with `CREATE DOMAIN money AS numeric`,
-        // coalesce(money_column, 2) is a numeric.
-        (a, b) if is_domain(&a) || is_domain(&b) => {
-            common_scalar_type(without_domain(a, schema), without_domain(b, schema), schema)
-        }
-        // A number mixed with a type that computes with exact numbers is a value
-        // of that type without parameters: coalesce(numeric_column, 0) is a
-        // numeric, and in `SELECT n FROM t UNION SELECT 10` and `SELECT n FROM t
-        // UNION SELECT real_column` the column compares in numeric order. Its
-        // stored form, a blob, would not compare with the other SELECT's numbers.
-        (
-            ExprType::Custom { type_def, .. },
-            ExprType::Builtin(Integer | Decimal | Real | Numeric),
-        )
-        | (
-            ExprType::Builtin(Integer | Decimal | Real | Numeric),
-            ExprType::Custom { type_def, .. },
-        ) if type_def.computes_with_exact_numbers() => ExprType::Custom {
-            type_def,
-            params: Vec::new(),
-        },
-        // Mixed with anything else, a custom type that does not compute with
-        // exact numbers is a value of the kind its type reads as:
-        // coalesce(smallint_column, 0) is an integer, and
-        // coalesce(numeric_column, bigint_column) is a numeric.
-        (a, b) if lacks_exact_numbers(&a) || lacks_exact_numbers(&b) => common_scalar_type(
-            read_type_unless_exact_numbers(a),
-            read_type_unless_exact_numbers(b),
-            schema,
-        ),
-        // Two different types that compute with exact numbers.
-        (ExprType::Custom { type_def, .. }, other) | (other, ExprType::Custom { type_def, .. }) => {
-            common_scalar_type(stored_type(&type_def), other, schema)
-        }
         _ => ExprType::Builtin(BuiltinType::Any),
-    }
-}
-
-fn lacks_exact_numbers(ty: &ExprType) -> bool {
-    matches!(ty, ExprType::Custom { type_def, .. } if !type_def.computes_with_exact_numbers())
-}
-
-fn read_type_unless_exact_numbers(ty: ExprType) -> ExprType {
-    match &ty {
-        ExprType::Custom { type_def, .. } if lacks_exact_numbers(&ty) => stored_type(type_def),
-        ExprType::Custom { .. }
-        | ExprType::Builtin(_)
-        | ExprType::Array { .. }
-        | ExprType::Untyped
-        | ExprType::Null
-        | ExprType::Unknown
-        | ExprType::NotKnownYet
-        | ExprType::RowValue
-        | ExprType::Record { .. } => ty,
-    }
-}
-
-pub fn is_domain(ty: &ExprType) -> bool {
-    matches!(ty, ExprType::Custom { type_def, .. } if type_def.is_domain)
-}
-
-/// The type's name with each domain replaced by its base type: `boolean[]`
-/// for an array of a domain over boolean. A condition, such as `1 = 1`, has
-/// the name of the schema's type of conditions when the schema has one.
-pub(crate) fn name_without_domains(ty: ExprType, schema: &Schema) -> String {
-    let scalar = |ty: ExprType| match (without_domain(ty, schema), schema.type_of_conditions()) {
-        (ExprType::Builtin(BuiltinType::Boolean), Some(type_def)) => ExprType::Custom {
-            type_def: Arc::clone(type_def),
-            params: Vec::new(),
-        },
-        (ty, _) => ty,
-    };
-    match ty {
-        ExprType::Array {
-            element,
-            dimensions,
-        } => ExprType::array(scalar(*element), dimensions).stored_name_text(),
-        ty => scalar(ty).stored_name_text(),
-    }
-}
-
-/// The type as a function that receives the types of its arguments gets it:
-/// the name that [name_without_domains] gives, and for a record also its
-/// fields, as `record("id" integer, "s" text)`. The name `record` alone does
-/// not say what a record value holds.
-pub(crate) fn argument_type_text(ty: ExprType, schema: &Schema) -> String {
-    match ty {
-        ExprType::Record { fields } => {
-            let fields: Vec<String> = fields
-                .into_iter()
-                .map(|(name, ty)| {
-                    let name = name.replace('"', "\"\"");
-                    format!("\"{name}\" {}", argument_type_text(ty, schema))
-                })
-                .collect();
-            format!("record({})", fields.join(", "))
-        }
-        ty => name_without_domains(ty, schema),
-    }
-}
-
-/// The type a domain is based on, without parameters: the first custom type
-/// under the domain, or the built-in type it reads as. Other types are
-/// returned unchanged.
-pub fn without_domain(ty: ExprType, schema: &Schema) -> ExprType {
-    let ExprType::Custom { type_def, .. } = &ty else {
-        return ty;
-    };
-    if !type_def.is_domain {
-        return ty;
-    }
-    match schema.without_domains(type_def).ok().flatten() {
-        Some(type_def) => ExprType::Custom {
-            type_def,
-            params: Vec::new(),
-        },
-        None => stored_type(type_def),
     }
 }
 
@@ -1120,41 +742,5 @@ fn builtin_type_of_affinity(affinity: Affinity) -> BuiltinType {
         Affinity::Numeric => BuiltinType::Numeric,
         Affinity::Text => BuiltinType::Text,
         Affinity::Blob | Affinity::None => BuiltinType::Any,
-    }
-}
-
-#[cfg(test)]
-mod type_name_tests {
-    use super::*;
-
-    fn type_of_schema(key: &str) -> ExprType {
-        ExprType::Custom {
-            type_def: Arc::new(TypeDef::from_domain(
-                key,
-                "integer",
-                false,
-                &[],
-                None,
-                format!("CREATE DOMAIN {key} AS integer"),
-            )),
-            params: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn a_message_names_a_user_type_without_the_prefix_of_its_key() {
-        let ty = type_of_schema("__turso_ns2_color");
-        assert_eq!(ty.to_string(), "color");
-        assert_eq!(ExprType::array(ty, 2).to_string(), "color[][]");
-    }
-
-    #[test]
-    fn a_lookup_name_keeps_the_key_of_a_user_type() {
-        let ty = type_of_schema("__turso_ns2_color");
-        assert_eq!(ty.stored_name_text(), "__turso_ns2_color");
-        assert_eq!(
-            ExprType::array(ty, 1).stored_name_text(),
-            "__turso_ns2_color[]"
-        );
     }
 }

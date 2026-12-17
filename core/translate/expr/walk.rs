@@ -672,25 +672,19 @@ pub fn expr_is_nondeterministic(expr: &ast::Expr, resolver: &Resolver<'_>) -> Re
 /// the same value for the whole statement, or a function that the dialect says
 /// is stable.
 pub fn expr_is_volatile(expr: &ast::Expr, resolver: &Resolver<'_>) -> Result<bool> {
-    expr_contains_function(
-        expr,
-        &resolver.catalog,
-        |func| is_volatile_function(func, resolver.catalog.dialect.as_ref()),
-        |typed| {
-            typed_node_volatility(typed, resolver.catalog.typer())
-                == crate::dialect::FunctionVolatility::Volatile
-        },
-    )
+    expr_contains_function(expr, &resolver.catalog, is_volatile_function, |typed| {
+        typed_node_volatility(typed, resolver.catalog.typer())
+            == crate::dialect::FunctionVolatility::Volatile
+    })
 }
 
 /// Whether `func` is volatile: two calls of it with the same arguments within
 /// one statement can return different values, as for `random()`. A
-/// deterministic function, an aggregate, a window function, a date and time
-/// function and a function that `dialect` says is stable are not volatile.
-pub(crate) fn is_volatile_function(func: &Func, dialect: &dyn crate::dialect::Dialect) -> bool {
+/// deterministic function, an aggregate, a window function and a date and
+/// time function are not volatile.
+fn is_volatile_function(func: &Func) -> bool {
     is_nondeterministic_scalar_like_function(func)
         && !matches!(func, Func::Scalar(f) if f.is_date_time_function())
-        && !dialect.is_stable_function(func)
 }
 
 fn is_nondeterministic_scalar_like_function(func: &Func) -> bool {

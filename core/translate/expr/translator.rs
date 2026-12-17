@@ -1117,10 +1117,7 @@ fn translate_function_call_expr(
                     let env = TypeEnv::new(referenced_tables, resolver);
                     let written_types: Vec<ExprType> =
                         args.iter().map(|arg| type_of(arg, &env)).collect();
-                    written_types
-                        .into_iter()
-                        .map(|ty| argument_type_text(ty, resolver.schema()))
-                        .collect()
+                    written_types.iter().map(ExprType::to_string).collect()
                 }
                 _ => Vec::new(),
             };

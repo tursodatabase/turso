@@ -1,11 +1,6 @@
 use std::num::NonZeroUsize;
 
-use crate::ast;
-use crate::dialect::{CastContext, CastDecision, CastSource, Untyped};
-use crate::schema::{BTreeTable, Column, ColumnLayout};
-use crate::translate::expr::{
-    emit_custom_type_encode_columns, translate_expr_no_constant_opt, NoConstantOptReason,
-};
+use crate::schema::{BTreeTable, ColumnLayout};
 use crate::translate::plan::ColumnMask;
 use crate::vdbe::affinity::Affinity;
 use crate::vdbe::insn::Insn;

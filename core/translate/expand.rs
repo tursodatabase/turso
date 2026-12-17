@@ -2888,15 +2888,6 @@ fn plan_join_constraint(
                         is_rowid_alias: right_col.is_rowid_alias(),
                     };
 
-                    if !resolver.typing.is_typed() {
-                        // USING makes one merged column whose type PostgreSQL derives
-                        // from both sides, so the pair must pass the result check even
-                        // where a comparison of it is allowed.
-                        check_comparable_results(
-                            [&left_column.expr, &right_column_expr].into_iter(),
-                            &ExprContext::new(Some(&*table_references), resolver),
-                        )?;
-                    }
                     // USING compares the two columns. This is the comparison
                     // as SQLite's parser writes `left = right`. The typer of
                     // the statement, when it has one, writes the comparison

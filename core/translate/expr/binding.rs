@@ -1,15 +1,13 @@
 use super::*;
 use crate::alloc::TursoIteratorExt;
-use crate::dialect::SqlFunctionLookup;
 use crate::function::Deterministic;
 use crate::namespace::NamespaceRef;
 use crate::schema::{
     SCHEMA_TABLE_NAME, SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME, TEMP_SCHEMA_TABLE_NAME_ALT,
 };
 use crate::translate::bind::BindContext;
-use crate::translate::catalog::{AggregateClauses, CatalogContext, WrittenCall};
+use crate::translate::catalog::CatalogContext;
 use crate::translate::expand::{append_table_star, expand_star, CteScope};
-use crate::translate::expr::custom_type_operators::argument_types;
 use crate::translate::expr::walk::for_each_child_mut;
 use crate::translate::plan::{
     alias_or_stored_name, is_schema_table, merge_columns, resolve_unqualified_column_except,
@@ -1357,6 +1355,19 @@ fn keep_inlinable_call(
             typer
                 .written_name_schema(crate::dialect::CallTarget::Function(function))
                 .is_some()
+        })
+        // The statement stores the schema of the function with the text of
+        // a CHECK constraint or a DEFAULT of a table, and of an index.
+        .filter(|kind| {
+            !(typing.keeps_written_calls()
+                && binding.inlined_functions.is_empty()
+                && matches!(
+                    kind,
+                    ast::SchemaExprKind::Check
+                        | ast::SchemaExprKind::ColumnDefault
+                        | ast::SchemaExprKind::IndexExpression
+                        | ast::SchemaExprKind::PartialIndexWhere
+                ))
         });
     if let Some(kind) = stored_definition {
         // FIXME(pg-search-path): the schema stores the text of the
@@ -1806,7 +1817,38 @@ fn bind_typed_call(
     // frontend). A schema field of the call replaces this test.
     let written_with_schema =
         matches!(&*expr, Expr::FunctionCall { name, .. } if name.as_str().contains('.'));
+    // The text of the statement has the call when the statement wrote it:
+    // not a call of a definition that the schema stores, and not a call in
+    // the body of a function.
+    let written = (typing.keeps_written_calls()
+        && !written_with_schema
+        && !scope.stored_schema
+        && binding.inlined_functions.is_empty())
+    .then(|| match &*expr {
+        Expr::FunctionCall {
+            name,
+            distinctness: _distinctness,
+            args,
+            order_by: _order_by,
+            within_group: _within_group,
+            filter_over: _filter_over,
+            schema_expr: _schema_expr,
+        } => (name.as_str().to_string(), args.len()),
+        Expr::FunctionCallStar {
+            name,
+            filter_over: _filter_over,
+            schema_expr: _schema_expr,
+        } => (name.as_str().to_string(), 0),
+        _ => unreachable!("bind_typed_call binds a function call"),
+    });
     let chosen = typing.call(expr, shape, binding.tables.as_deref())?;
+    if let Some((name, args)) = written {
+        typing.add_written_call(crate::translate::typing::WrittenCall {
+            name,
+            args,
+            target: chosen.target,
+        });
+    }
     let reads = reads.into_inner();
     if (binding.checks_function_body || !binding.inlined_functions.is_empty())
         && !matches!(chosen.kind, crate::dialect::CallKind::Scalar)
@@ -2144,207 +2186,6 @@ fn keep_aggregate_code(
     Ok(())
 }
 
-fn type_bound_expr(
-    expr: &mut ast::Expr,
-    tables: Option<&TableReferences>,
-    resolver: &Resolver<'_>,
-) -> Result<()> {
-    let context = BoundNames { tables, resolver };
-    resolver.catalog.dialect.typing().type_expr(expr, &context)
-}
-
-/// [choose_sql_functions] for `expr`, a bound expression that the dialect has
-/// not typed yet. Does nothing when the binding met no call of an SQL
-/// function.
-fn choose_sql_functions_of_typed_arguments(
-    binding: &mut NameBinding<'_, '_, '_>,
-    expr: &mut Expr,
-    scope: &BindScope<'_>,
-    resolver: &Resolver<'_>,
-) -> Result<()> {
-    if !binding.has_call_of_sql_function {
-        return Ok(());
-    }
-    type_bound_expr(expr, binding.tables.as_deref(), resolver)?;
-    choose_sql_functions(binding, expr, scope, resolver)?;
-    // The query keeps `expr` apart from the expression that holds it, so
-    // bind_names does not check its depth.
-    crate::translate::catalog::check_inlined_depth(expr)
-}
-
-/// Puts the body of an SQL function in place of each call of one in `expr`.
-/// The dialect chooses the function from the types of the arguments. A call
-/// inside an argument is done before the call that takes the argument, so
-/// each call has arguments with types.
-///
-/// Returns the number of expressions that the bodies added to `expr`. The
-/// bodies that take the place of the calls in the arguments of a call count
-/// for that call, so one limit holds for a call with all the calls inside
-/// it.
-fn choose_sql_functions(
-    binding: &mut NameBinding<'_, '_, '_>,
-    expr: &mut Expr,
-    scope: &BindScope<'_>,
-    resolver: &Resolver<'_>,
-) -> Result<usize> {
-    let mut added = 0usize;
-    for_each_child_mut(expr, &mut |child| {
-        added = added.saturating_add(choose_sql_functions(binding, child, scope, resolver)?);
-        Ok(())
-    })?;
-    let Expr::FunctionCall {
-        name,
-        distinctness,
-        args,
-        order_by,
-        within_group,
-        filter_over,
-        schema_expr: _,
-    } = &*expr
-    else {
-        return Ok(added);
-    };
-    let is_call_of_sql_function = !matches!(
-        resolver
-            .catalog
-            .find_sql_function(name.as_str(), args.len(), WrittenCall::ByStatement)?,
-        SqlFunctionLookup::None
-    );
-    if !is_call_of_sql_function || !within_group.is_empty() {
-        return Ok(added);
-    }
-    let clauses = AggregateClauses::new(distinctness, order_by, within_group, filter_over);
-    let types = argument_types(args, binding.tables.as_deref(), resolver);
-    let body = resolver.catalog.choose_sql_function(
-        name.as_str(),
-        args,
-        clauses,
-        &|| types.clone(),
-        &mut added,
-        &mut |body| {
-            let was_in_body = std::mem::replace(&mut binding.binds_sql_function_body, true);
-            let bound = bind_expr(binding, body, scope, resolver);
-            binding.binds_sql_function_body = was_in_body;
-            bound.map(|_stopped| ())
-        },
-    )?;
-    let Some(body) = body else {
-        unreachable!("the call of {name} is a call of an SQL function");
-    };
-    binding.inlined_call = true;
-    *expr = Expr::Parenthesized(vec![Box::new(body)]);
-    Ok(added)
-}
-
-/// What the dialect reads from the engine when it types an expression that
-/// [bind_names] bound.
-struct BoundNames<'a, 'r> {
-    tables: Option<&'a TableReferences>,
-    resolver: &'a Resolver<'r>,
-}
-
-impl ast::TypingContext for BoundNames<'_, '_> {
-    /// The type the dialect assigns to this column.
-    fn column_type(&self, table: ast::TableInternalId, column: usize) -> Option<ast::DialectType> {
-        let (_, table) = self.tables?.find_table_by_internal_id(table)?;
-        table_column_dialect_type(table, column, self.resolver)
-    }
-
-    fn has_function(&self, function: ast::FunctionId, arg_count: usize) -> bool {
-        self.resolver
-            .resolve_function_id(function, arg_count)
-            .is_ok_and(|func| !func.is_aggregate())
-    }
-
-    fn is_sql_function_call(&self, name: &str, arg_count: usize) -> bool {
-        !matches!(
-            self.resolver.catalog.resolve_sql_function(name, arg_count),
-            Ok(None)
-        )
-    }
-}
-
-/// What the engine tells the dialect about `tables` while the dialect types or
-/// converts an expression whose names are bound to them.
-pub(crate) fn typing_context<'a, 'r>(
-    tables: Option<&'a TableReferences>,
-    resolver: &'a Resolver<'r>,
-) -> impl ast::TypingContext + 'a {
-    BoundNames { tables, resolver }
-}
-
-/// The type the dialect assigns to `expr`, whose names are bound to `tables`.
-pub(crate) fn expr_dialect_type(
-    expr: &Expr,
-    tables: Option<&TableReferences>,
-    resolver: &Resolver,
-) -> Option<ast::DialectType> {
-    match expr {
-        Expr::TypedConst { value: _value, ty } => Some(*ty),
-        Expr::TypedCall {
-            function: _function,
-            args: _args,
-            result,
-            comparison: _comparison,
-        } => Some(ast::DialectType {
-            id: *result,
-            modifier: ast::TypeMod::NONE,
-        }),
-        Expr::Column {
-            database: _database,
-            table,
-            column,
-            is_rowid_alias: _is_rowid_alias,
-        } => {
-            let (_, table) = tables?.find_table_by_internal_id(*table)?;
-            table_column_dialect_type(table, *column, resolver)
-        }
-        _ => None,
-    }
-}
-
-/// The type the dialect assigns to column `column` of `table`.
-fn table_column_dialect_type(
-    table: &Table,
-    column: usize,
-    resolver: &Resolver,
-) -> Option<ast::DialectType> {
-    let table = match table {
-        Table::BTree(table) => table,
-        Table::FromClauseSubquery(subquery) => {
-            return subquery.dialect_column_types.get(column).copied().flatten();
-        }
-        // FIXME(pg-catalog): columns of virtual tables and of the input of a
-        // recursive CTE get no type.
-        Table::Virtual(_) | Table::RecursiveCteInput(_) => return None,
-    };
-    // FIXME(pg-ctas-strict): CREATE TABLE AS makes a non-STRICT table, whose
-    // columns can hold values of any type. Remove this check when those
-    // tables are STRICT.
-    if !table.is_strict {
-        return None;
-    }
-    column_dialect_type(table.columns().get(column)?, resolver)
-}
-
-/// The type the dialect assigns to the declared type of `column`.
-pub(crate) fn column_dialect_type(
-    column: &Column,
-    resolver: &Resolver,
-) -> Option<ast::DialectType> {
-    // FIXME(pg-catalog): a column stores only its type name, which drops the
-    // array dimensions and the type modifier. Remove this check when columns
-    // store an oid and a typmod.
-    if !column.ty_params.is_empty() || column.is_array() {
-        return None;
-    }
-    resolver
-        .catalog
-        .dialect
-        .typing()
-        .declared_type(&column.ty_str)
-}
-
 /// The state of one [bind_names] call. The function calls in the expression
 /// bind their parts with nested walks, which share it.
 struct NameBinding<'t, 'p, 'b> {
@@ -2397,16 +2238,6 @@ fn bind_expr(
     walk_expr_mut(expr, &mut |node: &mut Expr| -> Result<WalkControl> {
         if stopped {
             return Ok(WalkControl::SkipChildren);
-        }
-        match inline_call(node, scope, resolver)? {
-            SqlFunctionCall::ChosenLater => {
-                binding.has_call_of_sql_function = true;
-                // The walk binds the arguments. choose_sql_functions puts the
-                // body of the function in place of the call once they have
-                // their types.
-                return Ok(WalkControl::Continue);
-            }
-            SqlFunctionCall::No => {}
         }
         if matches!(
             node,
@@ -2789,17 +2620,6 @@ fn bind_named_window(
         scope,
         resolver,
     )?;
-    if binding.error.is_none() {
-        for expr in bound
-            .partition_by
-            .iter_mut()
-            .chain(bound.order_by.iter_mut().map(|(expr, _, _)| expr))
-        {
-            choose_sql_functions_of_typed_arguments(binding, expr, scope, resolver)?;
-            read_literal_operands(expr, binding.tables.as_deref(), resolver)?;
-            check_custom_types(expr, binding.tables.as_deref(), resolver)?;
-        }
-    }
     let mut windows = windows.borrow_mut();
     let def = windows
         .1
@@ -2850,9 +2670,6 @@ fn bind_aggregate_call(
     }
     let reads = reads.into_inner();
     let owner = reads.column_depth.unwrap_or(0);
-    settle_call_before_listing(binding, expr, scope, resolver)?;
-    // The aggregate is listed under the function the dialect chooses for it.
-    choose_aggregate_function(expr, binding.tables.as_deref(), resolver)?;
     let owner_clause = match add_aggregate_of_query(expr, name, scope, owner, resolver) {
         Ok(owner_clause) => owner_clause,
         Err(error) => {
@@ -2916,31 +2733,6 @@ fn move_argument_subqueries(
         }
     }
     Ok(())
-}
-
-/// Applies to the call `expr` every choice of the dialect that
-/// `bind_names` would apply to the expression that holds it later. The query
-/// lists a copy of an aggregate or window call, and translation finds the call
-/// by that copy, so the call must not change after it is listed. The
-/// resolver's choices come first, because the typer then types the casts that
-/// they write.
-fn settle_call_before_listing(
-    binding: &mut NameBinding<'_, '_, '_>,
-    expr: &mut Expr,
-    scope: &BindScope<'_>,
-    resolver: &Resolver<'_>,
-) -> Result<()> {
-    for_each_child_mut(expr, &mut |part| {
-        choose_sql_functions_of_typed_arguments(binding, part, scope, resolver)?;
-        read_literal_operands(part, binding.tables.as_deref(), resolver)
-    })?;
-    resolver.catalog.dialect.typing().type_expr(
-        expr,
-        &BoundNames {
-            tables: binding.tables.as_deref(),
-            resolver,
-        },
-    )
 }
 
 /// Keeps `error` as the error of the binding. SQLite goes on and binds the
@@ -4091,12 +3883,6 @@ fn bind_subquery(
             }
         }
     } else if lhs.is_some() {
-        resolver.subqueries.insert_in_column_types(
-            subquery_id,
-            (0..column_count)
-                .map(|i| super::expr_type::query_column_type(&plan, i, resolver))
-                .collect(),
-        );
         SubqueryType::In {
             cursor_id: 0,
             affinity_str: Arc::default(),

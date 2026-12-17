@@ -11,19 +11,16 @@ use std::sync::Arc;
 use turso_core::ast::{self, CreateTableBody, Privilege, QualifiedName, Stmt};
 use turso_core::dialect::{
     call_builtin_scalar, format_table_sql, parse_table_sql_ast, reject_postgres_table_sql,
-    resolve_builtin_function, table_sql_for_replay, undefined_operator_message, CastContext,
-    CastDecision, CastSource, Catalog, ClauseKind, Dependent, DialectTyper,
-    DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck, ForeignKeyOrder,
-    FunctionChoice, OperandType, OperatorChoice, ResultAliases, ScalarFuncContext, SqliteCatalog,
-    TypeRef, Visibility,
+    resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, CompoundOrderByTerms,
+    Dependent, DialectTyper, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
+    ForeignKeyOrder, JoinSide, Refusal, ResultAliases, ScalarFuncContext, SqliteCatalog,
+    StoredTable, Visibility,
 };
-use turso_core::schema::{
-    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder, TypeDef,
-};
+use turso_core::schema::{BTreeTable, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder};
 use turso_core::security::{policy::RowPolicy, roles::RoleId};
 use turso_core::{
-    Connection, Dialect, DialectChecks, DialectTyping, Func, LimboError, NamespaceId, OpenOptions,
-    Register, Result, ScalarFunc, Value,
+    Connection, Dialect, DialectChecks, Func, LimboError, NamespaceId, OpenOptions, Register,
+    Result, ScalarFunc, Value,
 };
 use turso_parser::parser::Parser;
 
@@ -81,16 +78,9 @@ impl Dialect for SqliteDialect {
         _scope: &turso_core::FunctionScope<'_>,
         _name: &str,
         _argument_count: usize,
-        _argument_types: Option<&dyn Fn() -> Vec<turso_core::dialect::OperandType>>,
-    ) -> turso_core::Result<turso_core::SqlFunctionLookup> {
+    ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
         // SQLite has no functions that users define in SQL.
-        Ok(turso_core::SqlFunctionLookup::None)
-    }
-
-    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
-        // The engine knows the date and time functions, which are the only
-        // functions of SQLite that are stable in a statement.
-        false
+        Ok(None)
     }
 
     fn type_of(
@@ -131,10 +121,8 @@ impl Dialect for SqliteDialect {
         self
     }
 
-    fn typing(&self) -> &dyn DialectTyping {
-        self
-    }
-
+    // SQLite types expressions during code generation, with the engine's
+    // rules.
     fn typer<'a>(&'a self, _schema: Option<&'a Schema>) -> Option<&'a dyn DialectTyper> {
         None
     }
@@ -520,67 +508,12 @@ impl Dialect for SqliteDialect {
         out.push_str("'\"");
     }
 
-    fn json_contains_function(&self) -> Option<&'static str> {
-        None
-    }
-
-    fn choose_operator(
-        &self,
-        _op: &str,
-        _operands: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<OperatorChoice> {
-        Ok(OperatorChoice::LeftToTheEngine)
-    }
-
-    fn choose_common_type(
-        &self,
-        _construct: &str,
-        _inputs: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<Option<ast::Type>> {
-        Ok(None)
-    }
-
     fn core_checks_check_constraint_types(&self) -> bool {
         true
     }
 
-    fn choose_function(
-        &self,
-        _name: &str,
-        _windowed: bool,
-        _args: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<FunctionChoice> {
-        Ok(FunctionChoice::LeftToTheEngine)
-    }
-
-    fn chooses_function_named(&self, _name: &str) -> bool {
-        false
-    }
-
-    fn choose_list_operator(
-        &self,
-        _op: &str,
-        _operands: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<Option<OperatorChoice>> {
-        Ok(None)
-    }
-
-    fn undefined_operator_error(&self, op: &str, operand_types: &[String]) -> LimboError {
-        LimboError::ParseError(undefined_operator_message(op, operand_types))
-    }
-
     fn drop_column_in_table_foreign_key(&self) -> DropColumnInTableForeignKey {
         DropColumnInTableForeignKey::Refuse
-    }
-
-    fn apply_cast(
-        &self,
-        _operand: &ast::Expr,
-        _source: &dyn Fn() -> CastSource,
-        _target: &TypeRef,
-        _context: CastContext,
-    ) -> Result<CastDecision> {
-        Ok(CastDecision::EngineRules)
     }
 
     fn converts_values_before_not_null(&self) -> bool {

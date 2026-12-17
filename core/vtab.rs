@@ -258,13 +258,9 @@ impl VirtualTable {
                         .collect::<Vec<_>>()
                         .join(" ");
                 }
-                let mut column = Column::from_definition(
-                    &definition,
-                    FromDefinitionFlags::empty(),
-                    false,
-                    typing,
-                )
-                .map_err(|error| {
+                let mut column =
+                    Column::from_definition(&definition, FromDefinitionFlags::empty(), typing)
+                        .map_err(|error| {
                             LimboError::NotSupported(format!(
                                 "the dialect cannot type column \"{}\" of virtual table \"{table}\": {error}",
                                 definition.col_name.as_str()
@@ -275,7 +271,7 @@ impl VirtualTable {
             } else {
                 // SQLite reads the affinity from the declared type with
                 // HIDDEN in it.
-                Column::from_definition(definition, FromDefinitionFlags::empty(), false, typing)?
+                Column::from_definition(definition, FromDefinitionFlags::empty(), typing)?
             };
             // The module gives the rowid of each row, so no column of a
             // virtual table is the rowid alias.

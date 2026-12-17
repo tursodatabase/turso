@@ -1,29 +1,18 @@
 use std::{borrow::Borrow, cmp::Ordering, collections::HashMap, hash::Hasher, str::FromStr as _};
 
 use crate::ast::{self, Expr, UnaryOperator};
-use crate::dialect::{
-    CastContext, Dialect, DialectOrdering, KeyNeed, OperandType, OperatorChoice, Untyped,
-};
+use crate::dialect::{DialectOrdering, KeyNeed};
 use icu_collator::{options::CollatorOptions, Collator, CollatorBorrowed};
 use icu_locale::Locale;
 use smallvec::SmallVec;
 
 use crate::{
     function::ExternalCollation,
-    function::ResultType,
-    schema::{Schema, TypeDef},
     sync::{Arc, LazyLock, RwLock, Weak},
     translate::{
         catalog::CatalogContext,
         emitter::Resolver,
-        expr::{
-            common_type_input, expr_dialect_type,
-            expr_type::{
-                first_and_third_arguments, iif_values, query_column_type, same_type_def, type_of,
-                type_ordering, ExprType,
-            },
-            row_value_component_expr, row_value_len, typing_context,
-        },
+        expr::expr_type::{query_column_type, type_of, type_ordering, ExprType},
         expr_context::{ExprContext, ExprProperties},
         plan::{Plan, SelectPlan, TableReferences},
     },
@@ -830,214 +819,6 @@ pub(super) fn push_column_inputs<'a>(
     }
 }
 
-/// What column `column` of `select` gives the common type of a compound
-/// query: the type of its expression. The rows of a VALUES list have one type
-/// already (see [cast_values_columns]), which the first row that is not a
-/// NULL has.
-fn compound_input(select: &SelectPlan, column: usize, resolver: &Resolver) -> OperandType {
-    let context = ExprContext::new(Some(&select.table_references), resolver);
-    let mut inputs = select
-        .column_exprs(column)
-        .map(|value| common_type_input(value, &context.type_env()));
-    let first = inputs
-        .next()
-        .expect("a SELECT gives a value for each of its columns");
-    let has_type = |input: &OperandType| {
-        !matches!(
-            input,
-            OperandType::Untyped | OperandType::Unnamed | OperandType::Null
-        )
-    };
-    if has_type(&first) {
-        return first;
-    }
-    inputs.find(has_type).unwrap_or(first)
-}
-
-/// Casts the values of each column of a VALUES list to the type that the
-/// dialect gives them together, as PostgreSQL gives a column of VALUES the
-/// common type of its rows: it asks for the common type of the first and second
-/// row, of that type and the third, and so on. A dialect that gives none
-/// leaves the values as they are.
-#[allow(clippy::vec_box)]
-pub fn cast_values_columns(
-    values: &mut [Vec<Box<Expr>>],
-    table_references: &TableReferences,
-    resolver: &Resolver,
-) -> Result<()> {
-    let dialect = resolver.catalog.dialect.as_ref();
-    let columns = values.first().map_or(0, Vec::len);
-    let context = ExprContext::new(Some(table_references), resolver);
-    for column in 0..columns {
-        if cast_values_column_to_dialect_type(values, column, table_references, resolver)? {
-            continue;
-        }
-        let inputs: Vec<OperandType> = values
-            .iter()
-            .filter_map(|row| row.get(column))
-            .map(|value| common_type_input(value, &context.type_env()))
-            .collect();
-        let Some(ty) = fold_common_type(dialect, &inputs, |_| "VALUES")? else {
-            continue;
-        };
-        for row in values.iter_mut() {
-            let Some(value) = row.get_mut(column) else {
-                continue;
-            };
-            let inner = std::mem::replace(&mut **value, Expr::Literal(ast::Literal::Null));
-            **value = Expr::Cast {
-                expr: Box::new(inner),
-                type_name: Some(ty.clone()),
-            };
-        }
-    }
-    Ok(())
-}
-
-/// Converts column `column` of every SELECT of a compound query to the common
-/// dialect type of the SELECTs, as PostgreSQL types a tree of set operations
-/// from the left: the common type of the first and second SELECT, then of that
-/// type and the third, and so on, where a change of the common type converts
-/// the SELECTs before it again. Returns false, and changes nothing, when a
-/// SELECT has no dialect type for the column or the dialect converts none,
-/// and the dialect lets the engine's rules type the column.
-// FIXME(pg-catalog): a column that the typer can't type for every SELECT
-// falls back to the engine's rules (fold_common_type), which give the same
-// errors as PostgreSQL for types that can't be matched. Return SQLSTATE 0A000
-// instead once the typer covers every node.
-fn cast_compound_column_to_dialect_type(
-    left: &mut [(SelectPlan, ast::CompoundOperator)],
-    right_most: &mut SelectPlan,
-    column: usize,
-    resolver: &Resolver,
-) -> Result<bool> {
-    let dialect = resolver.catalog.dialect.typing();
-    let arms: Vec<&SelectPlan> = left
-        .iter()
-        .map(|(select, _)| select)
-        .chain([&*right_most])
-        .collect();
-    let mut exprs = Vec::with_capacity(arms.len());
-    for select in &arms {
-        let values: Vec<Expr> = select.column_exprs(column).cloned().collect();
-        let mut types = values
-            .iter()
-            .map(|value| expr_dialect_type(value, Some(&select.table_references), resolver));
-        let first = types.next().flatten();
-        let Some(ty) = first.filter(|first| types.all(|ty| ty == Some(*first))) else {
-            dialect.untyped(Untyped::SetInput)?;
-            return Ok(false);
-        };
-        exprs.push((values, ty));
-    }
-    let mut common = exprs[0].1;
-    for index in 1..exprs.len() {
-        let Some(next) = dialect.common_type(&[common, exprs[index].1]) else {
-            dialect.untyped(Untyped::CommonType(common, exprs[index].1))?;
-            return Ok(false);
-        };
-        let changed = if next == common {
-            index..=index
-        } else {
-            0..=index
-        };
-        for (arm, (values, ty)) in arms
-            .iter()
-            .zip(exprs.iter_mut())
-            .take(index + 1)
-            .skip(*changed.start())
-        {
-            let engine = typing_context(Some(&arm.table_references), resolver);
-            for value in values.iter_mut() {
-                let Some(converted) =
-                    dialect.coerce(value, *ty, next, CastContext::Implicit, &engine)
-                else {
-                    dialect.untyped(Untyped::Conversion {
-                        from: *ty,
-                        to: next,
-                        context: CastContext::Implicit,
-                    })?;
-                    return Ok(false);
-                };
-                *value = converted;
-            }
-            *ty = next;
-        }
-        common = next;
-    }
-    for (select, (values, _)) in left
-        .iter_mut()
-        .map(|(select, _)| select)
-        .chain([&mut *right_most])
-        .zip(exprs)
-    {
-        let result_column = &mut select.result_columns[column];
-        if result_column.alias.is_none() {
-            result_column.alias = result_column
-                .name(&select.table_references)
-                .map(str::to_string);
-        }
-        select.set_column_exprs(column, values);
-    }
-    Ok(true)
-}
-
-/// Converts column `column` of every row of a VALUES list to the common dialect
-/// type of the rows, as PostgreSQL does (transformValuesClause). Returns false,
-/// and changes nothing, when a row has no dialect type for the column or the
-/// dialect converts none, and the dialect lets the engine's rules type the
-/// column.
-// FIXME(pg-catalog): a column that the typer can't type for every row
-// falls back to the engine's rules (fold_common_type), which give the same
-// errors as PostgreSQL for types that can't be matched. Return SQLSTATE 0A000
-// instead once the typer covers every node.
-#[allow(clippy::vec_box)]
-fn cast_values_column_to_dialect_type(
-    values: &mut [Vec<Box<Expr>>],
-    column: usize,
-    table_references: &TableReferences,
-    resolver: &Resolver,
-) -> Result<bool> {
-    let dialect = resolver.catalog.dialect.typing();
-    let mut types = Vec::with_capacity(values.len());
-    for row in values.iter() {
-        let Some(ty) = row
-            .get(column)
-            .and_then(|value| expr_dialect_type(value, Some(table_references), resolver))
-        else {
-            dialect.untyped(Untyped::SetInput)?;
-            return Ok(false);
-        };
-        types.push(ty);
-    }
-    let Some(common) = dialect.common_type(&types) else {
-        let other = types
-            .iter()
-            .find(|ty| **ty != types[0])
-            .unwrap_or(&types[0]);
-        dialect.untyped(Untyped::CommonType(types[0], *other))?;
-        return Ok(false);
-    };
-    let engine = typing_context(Some(table_references), resolver);
-    let mut converted = Vec::with_capacity(values.len());
-    for (row, ty) in values.iter().zip(&types) {
-        let Some(value) = dialect.coerce(&row[column], *ty, common, CastContext::Implicit, &engine)
-        else {
-            dialect.untyped(Untyped::Conversion {
-                from: *ty,
-                to: common,
-                context: CastContext::Implicit,
-            })?;
-            return Ok(false);
-        };
-        converted.push(value);
-    }
-    for (row, value) in values.iter_mut().zip(converted) {
-        *row[column] = value;
-    }
-    Ok(true)
-}
-
 /// Gives the columns of a VALUES list their types in a dialect that types:
 /// the typer gives the values of each column their common type
 /// (transformValuesClause in PostgreSQL), and `result_columns`, the columns
@@ -1235,30 +1016,21 @@ fn common_ordering_of<'a, 'c, 's: 'c, C: Borrow<ExprContext<'c, 's>>>(
 ) -> Result<Option<TypeOrdering>> {
     // Most comparisons have two operands; keep their types off the heap.
     let mut types: SmallVec<[ExprType; 2]> = SmallVec::new();
-    let mut schema = None;
     for (expr, context) in exprs {
         let context: ExprContext<'c, 's> = *context.borrow();
         types.push(type_of(expr, &context.type_env()));
-        schema.get_or_insert(context.schema());
     }
-    match schema {
-        Some(schema) => common_ordering(&types, schema, has_collate),
-        None => Ok(None),
-    }
+    common_ordering(&types, has_collate)
 }
 
 /// The one order among values of `types`, as [common_type_ordering] decides
 /// it. `has_collate` says whether a COLLATE applies to the values. Every
 /// COLLATE that applies to a value is checked here, through [operand_order].
-fn common_ordering(
-    types: &[ExprType],
-    schema: &Schema,
-    has_collate: bool,
-) -> Result<Option<TypeOrdering>> {
+fn common_ordering(types: &[ExprType], has_collate: bool) -> Result<Option<TypeOrdering>> {
     let mut found: Option<(TypeOrdering, &ExprType)> = None;
     let mut array_of_unknown_elements = None;
     for ty in types {
-        let ordering = match operand_order(ty, schema, has_collate)? {
+        let ordering = match operand_order(ty, has_collate)? {
             OperandOrder::None => continue,
             OperandOrder::ArrayOfUnknownElements => {
                 array_of_unknown_elements.get_or_insert(ty);
@@ -1478,8 +1250,6 @@ fn check_type_accepts_collate(ty: &ExprType, schema: &Schema) -> Result<()> {
         // 1, 'a')`, applies to one of its values, and that value is checked as
         // the operand of its own COLLATE.
         ExprType::RowValue => true,
-        // A record is not text.
-        ExprType::Record { .. } => false,
     };
     if accepts {
         return Ok(());
@@ -1642,14 +1412,14 @@ enum OperandOrder {
 /// The order a value of type `ty` brings to a comparison. `has_collate` says
 /// whether a COLLATE applies to the compared values; it is an error when `ty`
 /// takes none.
-fn operand_order(ty: &ExprType, schema: &Schema, has_collate: bool) -> Result<OperandOrder> {
+fn operand_order(ty: &ExprType, has_collate: bool) -> Result<OperandOrder> {
     if has_collate {
-        check_type_accepts_collate(ty, schema)?;
+        check_type_accepts_collate(ty)?;
     }
     if ty.is_array_of_unknown_elements() {
         return Ok(OperandOrder::ArrayOfUnknownElements);
     }
-    Ok(match type_ordering(ty, schema) {
+    Ok(match type_ordering(ty) {
         // The values compare in the type's order, which no COLLATE changes, so
         // a COLLATE here would be ignored.
         Some(_) if has_collate => {

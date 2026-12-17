@@ -1002,26 +1002,6 @@ fn emit_deferred_notnull_checks<'a>(
     Ok(())
 }
 
-/// The source of the new value of each column of a table with `column_count`
-/// columns. `set_values` gives the column index and the expression of each
-/// SET item, and `table_references` has the tables the expressions read.
-pub(crate) fn set_value_sources<'e>(
-    column_count: usize,
-    table_references: &TableReferences,
-    set_values: impl Iterator<Item = (usize, &'e ast::Expr)>,
-    resolver: &Resolver,
-) -> Vec<crate::dialect::CastSource> {
-    let env = crate::translate::expr::expr_type::TypeEnv::new(Some(table_references), resolver);
-    let mut sources = vec![crate::dialect::CastSource::Unnamed; column_count];
-    for (column_index, expr) in set_values {
-        if let Some(source) = sources.get_mut(column_index) {
-            *source =
-                crate::translate::expr::expr_type::cast_source_of(expr, &env, resolver.schema());
-        }
-    }
-    sources
-}
-
 #[instrument(skip_all, level = Level::DEBUG)]
 #[expect(clippy::too_many_arguments)]
 /// Emits the instructions for the UPDATE loop.

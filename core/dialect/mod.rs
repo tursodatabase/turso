@@ -596,10 +596,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// dialect that implements [DialectChecks] itself returns `self`.
     fn checks(&self) -> &dyn DialectChecks;
 
-    /// How the dialect types expressions. A dialect that implements
-    /// [DialectTyping] itself returns `self`.
-    fn typing(&self) -> &dyn DialectTyping;
-
     /// The dialect's type system for `schema`, the schema of the main
     /// database that a statement is compiled against. A dialect can store
     /// types and functions of its users in the schema, and its typer must
@@ -1007,108 +1003,23 @@ pub trait Dialect: Send + Sync + 'static {
     /// PostgreSQL writes a bytea element as quoted hex: `{"\\x6162"}`.
     fn write_array_blob_element(&self, out: &mut String, blob: &[u8]);
 
-    /// The name of the function that runs `a @> b` when neither operand is
-    /// an array, or None when the array function runs it too.
-    ///
-    /// PostgreSQL's `@>` also compares jsonb values: the frontend gives a
-    /// function that it registers. SQLite has no `@>`, and Turso's `@>`
-    /// compares arrays.
-    ///
-    /// FIXME(pg-catalog): This hand-codes the pg_operator entry `jsonb @> jsonb`, whose function is jsonb_contains, beside the entry `anyarray @> anyarray`, whose function is arraycontains. A lookup in pg_operator by the types of the operands replaces this.
-    fn json_contains_function(&self) -> Option<&'static str>;
-
     /// The type of the expression `expr`. The answer is final: the dialect
     /// has no type to fall back on, and types the sub-expressions of `expr`
     /// itself through `typer`. `expr` has no parentheses, unary plus or
     /// COLLATE around it.
     fn type_of(&self, expr: &ast::Expr, typer: &ExprTyper<'_, '_>) -> ExprType;
 
-    /// Chooses the operator `op` for operands of the given types: one type
-    /// for a prefix operator, two for the others. `op` is an arithmetic, bit
-    /// or comparison operator, `||`, `~~` (LIKE), `@>` or `&&`. An error refuses the
-    /// operator. `operands` gives
-    /// the types, and is only called by a dialect that needs them.
-    fn choose_operator(
-        &self,
-        op: &str,
-        operands: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<OperatorChoice>;
-
-    /// The type that the inputs of a construct that gives one value or one
-    /// column from several, have in common, which each input is cast to.
-    /// `construct` is the name of the construct as a dialect words it in an
-    /// error: `CASE`, `COALESCE`, `GREATEST`, `LEAST`, `UNION`, `INTERSECT` or
-    /// `EXCEPT`. `inputs` gives the types of the inputs, and is only called by
-    /// a dialect that needs them. The inputs are in the order of the construct,
-    /// but for a CASE, whose ELSE result comes first and then the THEN results,
-    /// as PostgreSQL lists them. A NULL input has no type. An error refuses
-    /// the inputs, as PostgreSQL does when they have no type in common. `None`
-    /// leaves the type to the engine.
-    fn choose_common_type(
-        &self,
-        construct: &str,
-        inputs: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<Option<ast::Type>>;
-
     /// Whether core compares the types of the two sides of each comparison in
     /// a CHECK constraint of a STRICT table when it creates the table, and
     /// refuses a mismatch such as a text column against an integer. A dialect
-    /// that resolves each operator from the types of its operands
-    /// ([Dialect::choose_operator]) answers false: its own rules refuse the
-    /// operators that have no row, and cast the operands that have one.
+    /// whose typer resolves each operator from the types of its operands
+    /// answers false: its own rules refuse the operators that have no row,
+    /// and cast the operands that have one.
     fn core_checks_check_constraint_types(&self) -> bool;
-
-    /// Chooses how the call of function `name` runs, from the types of its
-    /// arguments, and then of the sort terms of its WITHIN GROUP. `windowed`
-    /// is true for a call with an OVER clause. `args` gives the types, and is
-    /// only called by a dialect that needs them. An error refuses the call. A
-    /// function that the dialect does not choose runs as the engine runs it,
-    /// whatever the arguments are.
-    fn choose_function(
-        &self,
-        name: &str,
-        windowed: bool,
-        args: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<FunctionChoice>;
-
-    /// Whether the dialect chooses the calls of a function of this name
-    /// ([Dialect::choose_function]), although the engine has none. A call of
-    /// the name is not refused as an unknown function, for any number of
-    /// arguments: the choice refuses a call that no function takes, or gives
-    /// the function that runs it.
-    fn chooses_function_named(&self, name: &str) -> bool;
-
-    /// Chooses the `=` of `x IN (a, b, ...)` for the values that read no
-    /// column, when the dialect picks one type for `x` and all of them at
-    /// once. `operands` gives the types of `x` and then of each value, and is
-    /// only called by a dialect that needs them. `None` compares each value
-    /// with `x` alone through [Dialect::choose_operator], as SQLite does, and
-    /// so is a value that reads a column.
-    fn choose_list_operator(
-        &self,
-        op: &str,
-        operands: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<Option<OperatorChoice>>;
-
-    /// The error for an operator that no function runs for operands of these
-    /// types, such as `date * 2`. `operand_types` has one name for a prefix
-    /// operator and two for the others.
-    fn undefined_operator_error(&self, op: &str, operand_types: &[String]) -> LimboError;
 
     /// What ALTER TABLE DROP COLUMN does with a `FOREIGN KEY (...)` table
     /// constraint that names the dropped column.
     fn drop_column_in_table_foreign_key(&self) -> DropColumnInTableForeignKey;
-
-    /// Decides a cast of `operand` to the type `target`, as written. `source`
-    /// gives the type of the operand, and is only called by a dialect that
-    /// needs it.
-    fn apply_cast(
-        &self,
-        operand: &ast::Expr,
-        source: &dyn Fn() -> CastSource,
-        target: &TypeRef,
-        context: CastContext,
-    ) -> Result<CastDecision>;
 
     /// Whether a statement converts the new values of a row to the types of
     /// their columns before it checks NOT NULL.

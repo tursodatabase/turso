@@ -76,13 +76,7 @@ fn test_column_definition_matches_create_table() -> Result<()> {
             FromDefinitionFlags::empty().with(FromDefinitionFlags::InStrictTable, table.is_strict);
         assert_eq!(columns.len(), table.columns().len(), "{sql}");
         for (definition, expected) in columns.iter().zip(table.columns()) {
-            let can_be_rowid_alias = definition.col_type.as_ref().is_some_and(|ty| {
-                turso_core::dialect::DialectTyping::can_be_rowid_alias(
-                    turso_core::dialect::Dialect::typing(&SqliteDialect),
-                    ty,
-                )
-            });
-            let actual = Column::from_definition(definition, flags, can_be_rowid_alias, typing)?;
+            let actual = Column::from_definition(definition, flags, typing)?;
             assert_eq!(actual.name, expected.name, "{sql}");
             assert_eq!(actual.ty_str, expected.ty_str, "{sql}");
             assert_eq!(actual.ty_params, expected.ty_params, "{sql}");

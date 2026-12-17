@@ -1,6 +1,5 @@
 use crate::alloc::TursoVecExt;
 use crate::ast;
-use crate::translate::expr::expr_type::{type_of, TypeEnv};
 use crate::translate::expr_context::ExprContext;
 
 use crate::{

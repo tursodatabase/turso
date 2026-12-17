@@ -4,33 +4,24 @@ use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{BTreeTable, Column, Trigger};
 use crate::sync::Arc;
 use crate::translate::collate::column_collation;
-use crate::translate::emitter::new_values::emit_converted_value;
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::expr::WalkControl;
-use crate::translate::plan::{ColumnMask, QueryDestination};
-use crate::translate::select::translate_select;
 use crate::translate::subquery::{
     emit_non_from_clause_subquery, plan_subqueries_in_expr_without_from_clause,
 };
 use crate::translate::{
     build_program,
     emitter::Resolver,
-    expr::{
-        expr_type::column_custom_type_names, sanitize_string, translate_expr, walk_expr_mut,
-        BindScope,
-    },
+    expr::{translate_expr, walk_expr_mut, BindScope},
     new_program_builder,
     planner::ROWID_STRS,
     translate_inner, ProgramBuilder, ProgramBuilderOpts,
 };
 use crate::turso_assert;
-use crate::util::{
-    normalize_ident, rewrite_select_expressions, single_value_of, visit_expr_with_subqueries_mut,
-    visit_stmt_mut,
-};
+use crate::util::{normalize_ident, rewrite_select_expressions, visit_stmt_mut};
 use crate::vdbe::insn::{Insn, Subprogram};
 use crate::vdbe::BranchOffset;
-use crate::{bail_parse_error, Dialect, QueryMode, Result};
+use crate::{bail_parse_error, QueryMode, Result};
 use std::cell::RefCell;
 use std::num::NonZero;
 

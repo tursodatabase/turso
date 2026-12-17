@@ -948,13 +948,19 @@ pub fn translate_alter_table(
             });
 
             program.emit_insn(Insn::DropColumn {
-                db: database_id,
-                namespace: namespace.id,
-                table: btree.name.key(),
-                column_index: dropped_index,
+                data: Box::new(DropColumnData {
+                    db: database_id,
+                    namespace: namespace.id,
+                    table: btree.name.key(),
+                    column_index: dropped_index,
+                    dialect_sql: btree.dialect_sql.clone(),
+                }),
             });
         }
         ast::AlterTableBody::AddColumn(col_def) => {
+            // The stored text gets the schema of each function that the
+            // DEFAULT or a CHECK of the column calls.
+            resolver.typing.keep_written_calls();
             let is_generated = col_def
                 .constraints
                 .iter()
@@ -984,22 +990,19 @@ pub fn translate_alter_table(
                 }
             }
             let constraints = col_def.constraints.clone();
-            let rowid_alias_dialect = connection.dialect();
-            let can_be_rowid_alias = col_def
-                .col_type
-                .as_ref()
-                .is_some_and(|ty| rowid_alias_dialect.typing().can_be_rowid_alias(ty));
-            let typing = crate::schema::ColumnTyping {
-                typer: resolver.catalog.typer_if_any(),
-                search_order: resolver.catalog.search_order(),
-                usage_role: resolver.catalog.usage_role(),
-            };
             let mut column = Column::from_definition(
                 &col_def,
                 FromDefinitionFlags::empty()
                     .with(FromDefinitionFlags::InStrictTable, btree.is_strict),
-                can_be_rowid_alias,
-                typing,
+                crate::schema::ColumnTyping {
+                    typer: resolver.catalog.typer_if_any(),
+                    search_order: resolver.catalog.search_order(),
+                    usage_role: resolver.catalog.usage_role(),
+                    primary_key_implies_not_null: resolver
+                        .catalog
+                        .dialect
+                        .primary_key_implies_not_null(),
+                },
             )?;
 
             if btree.columns().len() >= crate::types::MAX_COLUMN {
@@ -1491,17 +1494,18 @@ pub fn translate_alter_table(
                             btree.is_strict,
                             &resolver.catalog,
                         )?;
-                        let typing = crate::schema::ColumnTyping {
-                            typer: resolver.catalog.typer_if_any(),
-                            search_order: resolver.catalog.search_order(),
-                            usage_role: resolver.catalog.usage_role(),
-                        };
                         let replacement_column = btree.column_for_alter(
                             column_index,
                             &definition,
-                            resolver.schema(),
-                            &*connection.dialect(),
-                            typing,
+                            crate::schema::ColumnTyping {
+                                typer: resolver.catalog.typer_if_any(),
+                                search_order: resolver.catalog.search_order(),
+                                usage_role: resolver.catalog.usage_role(),
+                                primary_key_implies_not_null: resolver
+                                    .catalog
+                                    .dialect
+                                    .primary_key_implies_not_null(),
+                            },
                         )?;
                         let old_column = &btree.columns()[column_index];
                         // Switching between a rowid alias and a key with an automatic
@@ -1947,10 +1951,13 @@ fn translate_add_constraint(
     table_indexes: &[Arc<Index>],
     constraint: ast::NamedTableConstraint,
     input: &str,
+    stored_names: StoredNames,
     schema_version: u32,
 ) -> Result<()> {
     program.flags.set_checks_existing_rows(true);
     let database_id = namespace.database_id;
+    // The stored text gets the schema of each function that a CHECK calls.
+    resolver.typing.keep_written_calls();
     let mut automatic_index = None;
     let mut automatic_index_data = None;
     // The position in `btree.unique_sets` of the set of a new UNIQUE
@@ -2443,24 +2450,6 @@ fn emit_check_of_row(
         skip_row_label,
         &table_references,
     )
-}
-
-/// Whether the dialect's cast on assignment changes the DEFAULT of `column`
-/// when a row stores it.
-fn dialect_converts_default(column: &Column, resolver: &Resolver) -> Result<bool> {
-    let Some(default) = column.bound_default() else {
-        return Ok(false);
-    };
-    let source = || {
-        crate::translate::expr::expr_type::cast_source_of(
-            default,
-            &crate::translate::expr::expr_type::TypeEnv::new(None, resolver),
-            resolver.schema(),
-        )
-    };
-    let converted =
-        crate::translate::emitter::new_values::assignment_cast(default, &source, column, resolver)?;
-    Ok(converted.is_some_and(|converted| converted != *default))
 }
 
 /// Translates `ALTER TABLE name OWNER TO role`, and the same for the other
@@ -2957,38 +2946,27 @@ fn emit_rewrite_table_rows(
             // Computed again for each row, so that e.g. gen_random_uuid() gives
             // each row its own value. Not hoisted because the encode below
             // rewrites the register in place.
-            let value_source = match source_column_by_schema_idx[column_index] {
-                Some(source_column_idx) => {
-                    crate::translate::expr::expr_type::cast_source_of_column_type(
-                        &original_btree.columns()[source_column_idx],
-                        resolver.schema(),
-                    )
-                }
-                None => {
-                    let default = rewritten_table.columns()[column_index]
-                        .bound_default()
-                        .expect("a rewritten column without a source value must have a default");
-                    translate_expr_no_constant_opt(
-                        program,
-                        None,
-                        default,
-                        layout.to_register(base_dest_reg, column_index),
-                        resolver,
-                        NoConstantOptReason::CustomTypeEncode,
-                    )?;
-                    crate::translate::expr::expr_type::cast_source_of(
-                        default,
-                        &crate::translate::expr::expr_type::TypeEnv::new(None, resolver),
-                        resolver.schema(),
-                    )
-                }
-            };
+            if source_column_by_schema_idx[column_index].is_none() {
+                let default = crate::translate::insert::bound_column_default(
+                    &rewritten_table.columns()[column_index],
+                    resolver,
+                )?
+                .expect("a rewritten column without a source value must have a default");
+                let default = default.as_ref();
+                translate_expr_no_constant_opt(
+                    program,
+                    None,
+                    default,
+                    layout.to_register(base_dest_reg, column_index),
+                    resolver,
+                    NoConstantOptReason::EncodeInPlace,
+                )?;
+            }
             if rewritten_table.is_strict {
                 emit_strict_column_conversion(
                     program,
                     resolver,
                     column_index,
-                    value_source,
                     &original_btree,
                     rewritten_table,
                     base_dest_reg,

@@ -7,17 +7,14 @@
 use crate::ast::{self, CreateTableBody, Privilege, QualifiedName, Stmt};
 use crate::dialect::{
     call_builtin_scalar, format_table_sql, parse_table_sql_ast, reject_postgres_table_sql,
-    resolve_builtin_function, table_sql_for_replay, undefined_operator_message, CastContext,
-    CastDecision, CastSource, Catalog, ClauseKind, Dependent, Dialect, DialectChecks, DialectTyper,
-    DialectTyping, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
-    ForeignKeyOrder, FunctionChoice, OperandType, OperatorChoice, ResultAliases, ScalarFuncContext,
-    SqliteCatalog, TypeRef, Visibility,
+    resolve_builtin_function, table_sql_for_replay, Catalog, ClauseKind, CompoundOrderByTerms,
+    Dependent, Dialect, DialectChecks, DialectTyper, DropColumnInTableForeignKey, ExistsQuery,
+    ForeignKeyColumnCountCheck, ForeignKeyOrder, JoinSide, Refusal, ResultAliases,
+    ScalarFuncContext, SqliteCatalog, StoredTable, Visibility,
 };
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
-use crate::schema::{
-    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder, TypeDef,
-};
+use crate::schema::{BTreeTable, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder};
 use crate::security::{policy::RowPolicy, roles::RoleId};
 use crate::sync::Arc;
 use crate::vdbe::Register;
@@ -69,13 +66,8 @@ impl Dialect for DialectThatCannotParse {
         _scope: &crate::dialect::FunctionScope<'_>,
         _name: &str,
         _argument_count: usize,
-        _argument_types: Option<&dyn Fn() -> Vec<crate::dialect::OperandType>>,
-    ) -> crate::Result<crate::dialect::SqlFunctionLookup> {
-        Ok(crate::dialect::SqlFunctionLookup::None)
-    }
-
-    fn is_stable_function(&self, _func: &crate::function::Func) -> bool {
-        false
+    ) -> crate::Result<Option<crate::dialect::SqlFunction>> {
+        Ok(None)
     }
 
     fn type_of(
@@ -111,10 +103,6 @@ impl Dialect for DialectThatCannotParse {
     }
 
     fn checks(&self) -> &dyn DialectChecks {
-        self
-    }
-
-    fn typing(&self) -> &dyn DialectTyping {
         self
     }
 
@@ -503,67 +491,12 @@ impl Dialect for DialectThatCannotParse {
         out.push_str("'\"");
     }
 
-    fn json_contains_function(&self) -> Option<&'static str> {
-        None
-    }
-
-    fn choose_operator(
-        &self,
-        _op: &str,
-        _operands: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<OperatorChoice> {
-        Ok(OperatorChoice::LeftToTheEngine)
-    }
-
-    fn choose_common_type(
-        &self,
-        _construct: &str,
-        _inputs: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<Option<ast::Type>> {
-        Ok(None)
-    }
-
     fn core_checks_check_constraint_types(&self) -> bool {
         true
     }
 
-    fn choose_function(
-        &self,
-        _name: &str,
-        _windowed: bool,
-        _args: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<FunctionChoice> {
-        Ok(FunctionChoice::LeftToTheEngine)
-    }
-
-    fn chooses_function_named(&self, _name: &str) -> bool {
-        false
-    }
-
-    fn choose_list_operator(
-        &self,
-        _op: &str,
-        _operands: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<Option<OperatorChoice>> {
-        Ok(None)
-    }
-
-    fn undefined_operator_error(&self, op: &str, operand_types: &[String]) -> LimboError {
-        LimboError::ParseError(undefined_operator_message(op, operand_types))
-    }
-
     fn drop_column_in_table_foreign_key(&self) -> DropColumnInTableForeignKey {
         DropColumnInTableForeignKey::Refuse
-    }
-
-    fn apply_cast(
-        &self,
-        _operand: &ast::Expr,
-        _source: &dyn Fn() -> CastSource,
-        _target: &TypeRef,
-        _context: CastContext,
-    ) -> Result<CastDecision> {
-        Ok(CastDecision::EngineRules)
     }
 
     fn converts_values_before_not_null(&self) -> bool {

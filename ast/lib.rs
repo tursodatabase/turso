@@ -550,23 +550,10 @@ impl std::fmt::Display for TableInternalId {
     }
 }
 
-/// What the engine tells a dialect while the dialect types a bound expression.
-pub trait TypingContext {
-    /// The type of this column, or None if the engine doesn't know it.
-    fn column_type(&self, table: TableInternalId, column: usize) -> Option<DialectType>;
-
-    /// Whether the engine can run `function` with `arg_count` arguments.
-    fn has_function(&self, function: FunctionId, arg_count: usize) -> bool;
-
-    /// Whether the engine reads a call of `name` with `arg_count` arguments
-    /// as a call of an SQL function that a user defined.
-    fn is_sql_function_call(&self, name: &str, arg_count: usize) -> bool;
-}
-
-/// What the engine tells the typer of a dialect while the typer types a
-/// bound expression: the types of the things that the expression reads and
-/// that name binding found. Each of them has a type in a dialect that types,
-/// so the methods return no Option.
+/// What the engine tells a dialect while the dialect types a bound expression:
+/// the types of the things that the expression reads and that name binding
+/// found. Each of them has a type in a dialect that types, so the methods
+/// return no Option.
 pub trait BoundTypes {
     /// The type and the collation of this column of a table, a subquery, a
     /// CTE or a join (PostgreSQL's Var).
