@@ -741,6 +741,11 @@ fn get_core_value_blob_or_null(row: &turso_core::Row, index: usize) -> Result<Op
 pub enum SyncEngineIoResult {
     // Protocol waits for some IO - caller must spin turso-db IO event loop and also drive ProtocolIO
     IO,
+    /// The operation asks the caller to wait for `duration` before resuming it.
+    /// Callers that don't track time may treat this exactly like `IO`.
+    Sleep {
+        duration: std::time::Duration,
+    },
 }
 
 pub fn parse_bin_record(
