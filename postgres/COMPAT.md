@@ -345,7 +345,7 @@ Type mapping: serial, smallserial and bigserial (and serial2/4/8) become
 implicit sequence named `<table>_<column>_seq`, or, when a relation of the
 schema has that name, the first of `<table>_<column>_seq1`, `..._seq2`, ...
 that none has. A primary key of one smallint, integer, bigint or oid column is the
-rowid of its table and has no index of its own. boolean, smallint, integer, bigint, uuid, date, time, timestamp[tz], bytea, json, jsonb, inet,
+rowid of its table and has no index of its own. A negative integer that a single-row INSERT, an INSERT ... SELECT, an UPDATE or an upsert gives to an oid key fails with 22003, where PostgreSQL wraps it around, so that -1 is 4294967295 (`gaps/oid-primary-key.sqltest`). boolean, smallint, integer, bigint, uuid, date, time, timestamp[tz], bytea, json, jsonb, inet,
 cidr, macaddr, macaddr8 map to Turso custom types. varchar(n), char(n) and
 numeric(p,s) keep their type modifiers; type modifiers on any other type,
 including time(p), timestamp(p) and bit(n), are rejected. xml, tsvector/tsquery,
