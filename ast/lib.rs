@@ -1542,7 +1542,7 @@ pub struct TableCallColumns {
     /// `WITH ORDINALITY`: one more column, the number of the row.
     pub ordinality: bool,
     /// The column alias list `AS t(a, b)`.
-    aliases: Vec<Name>,
+    pub aliases: Vec<Name>,
     /// The column definition list `AS t(a int, b text)`, for a function that
     /// returns `record`.
     pub definitions: Vec<ColumnDefinition>,
