@@ -2440,9 +2440,9 @@ mod immutable_record {
     }
 }
 
-pub(crate) use immutable_record::{
-    append_record, copy_to_uninit, record_size, write_record, RecordSize,
-};
+#[cfg(test)]
+pub(crate) use immutable_record::append_record;
+pub(crate) use immutable_record::{copy_to_uninit, record_size, write_record, RecordSize};
 pub use immutable_record::{ImmutableRecord, ImmutableRecordRef, InlineValues, RecordBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]

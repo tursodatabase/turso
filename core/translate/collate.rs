@@ -2,6 +2,7 @@ use std::{borrow::Borrow, cmp::Ordering, collections::HashMap, hash::Hasher, str
 
 use crate::ast::{self, Expr, UnaryOperator};
 use crate::dialect::{CastContext, Dialect, OperandType, OperatorChoice, Untyped};
+use branches::{likely, unlikely};
 use icu_collator::{options::CollatorOptions, Collator, CollatorBorrowed};
 use icu_locale::Locale;
 use smallvec::SmallVec;
@@ -123,25 +124,45 @@ impl CollationSeq {
             (ValueRef::Numeric(Numeric::Integer(a)), ValueRef::Numeric(Numeric::Integer(b))) => {
                 a == b
             }
-            (ValueRef::Text(lhs), ValueRef::Text(rhs)) => match collation {
-                TextCollation::Binary => lhs.as_str() == rhs.as_str(),
-                TextCollation::NoCase => {
-                    lhs.as_str().len() == rhs.as_str().len()
-                        && nocase_cmp(lhs.as_str(), rhs.as_str()).is_eq()
+            (ValueRef::Text(lhs), ValueRef::Text(rhs)) => {
+                if let Some(equal) =
+                    self.text_bytes_equal(lhs.as_str().as_bytes(), rhs.as_str().as_bytes())
+                {
+                    return equal;
                 }
-                TextCollation::Rtrim => {
-                    lhs.as_str().trim_end_matches(' ') == rhs.as_str().trim_end_matches(' ')
-                }
-                TextCollation::Locale(_) | TextCollation::Custom(_) => collation
+
+                collation
                     .compare_strings(lhs.as_str(), rhs.as_str())
-                    .is_eq(),
-            },
+                    .is_eq()
+            }
             (ValueRef::Blob(lhs), ValueRef::Blob(rhs)) => lhs == rhs,
             (ValueRef::Null, ValueRef::Null) => true,
             (ValueRef::Numeric(a), ValueRef::Numeric(b)) => a == b,
             (ValueRef::Null | ValueRef::Numeric(_) | ValueRef::Text(_) | ValueRef::Blob(_), _) => {
                 false
             }
+        }
+    }
+
+    /// Byte-level equality for text collations that operate directly on UTF-8
+    /// bytes without decoding characters. Returns `None` for collations that
+    /// require `&str` or a custom ordering.
+    #[turso_macros::spec(ensures: |out| match (out, std::str::from_utf8(lhs), std::str::from_utf8(rhs)) {
+        (Some(equal), Ok(lhs), Ok(rhs)) => *equal == self.compare(
+            ValueRef::Text(crate::types::TextRef::new(lhs, crate::types::TextSubtype::Text)),
+            ValueRef::Text(crate::types::TextRef::new(rhs, crate::types::TextSubtype::Text)),
+        ).is_eq(),
+        _ => true,
+    })]
+    #[inline(always)]
+    pub(crate) fn text_bytes_equal(&self, lhs: &[u8], rhs: &[u8]) -> Option<bool> {
+        match self {
+            Self::Text(TextCollation::Binary) => Some(lhs == rhs),
+            Self::Text(TextCollation::NoCase) => Some(nocase_bytes_eq(lhs, rhs)),
+            Self::Text(TextCollation::Rtrim) => {
+                Some(trim_ascii_spaces_end(lhs) == trim_ascii_spaces_end(rhs))
+            }
+            Self::Text(TextCollation::Locale(_) | TextCollation::Custom(_)) | Self::Type(_) => None,
         }
     }
 
@@ -279,13 +300,31 @@ impl TextCollation {
         match self {
             Self::Binary => hasher.write(text.as_bytes()),
             Self::NoCase => {
-                // Stops at the first NUL like the comparison does.
+                // Stops at the first NUL like the comparison does. Fold in
+                // 64-byte stack chunks so the hasher mixes whole words instead
+                // of one byte at a time.
                 hasher.write_usize(text.len());
-                for byte in text.bytes() {
-                    hasher.write_u8(byte.to_ascii_lowercase());
-                    if byte == 0 {
+                let mut buf = [0u8; 64];
+                let mut bytes = text.as_bytes();
+
+                while !bytes.is_empty() {
+                    let chunk_len = bytes.len().min(buf.len());
+                    let chunk = &bytes[..chunk_len];
+                    let mut has_nul = false;
+
+                    for (dst, &src) in buf[..chunk_len].iter_mut().zip(chunk) {
+                        *dst = src.to_ascii_lowercase();
+                        has_nul |= src == 0;
+                    }
+
+                    if unlikely(has_nul) {
+                        let nul_pos = chunk.iter().position(|&b| b == 0).expect("has_nul is true");
+                        hasher.write(&buf[..=nul_pos]);
                         break;
                     }
+
+                    hasher.write(&buf[..chunk_len]);
+                    bytes = &bytes[chunk_len..];
                 }
             }
             Self::Rtrim => hasher.write(text.trim_end_matches(' ').as_bytes()),
@@ -337,6 +376,47 @@ fn nocase_cmp(lhs: &str, rhs: &str) -> Ordering {
         }
     }
     lhs.len().cmp(&rhs.len())
+}
+
+#[inline(always)]
+fn nocase_bytes_eq(lhs: &[u8], rhs: &[u8]) -> bool {
+    if lhs.len() != rhs.len() {
+        return false;
+    }
+
+    if likely(lhs.eq_ignore_ascii_case(rhs)) {
+        return true;
+    }
+
+    nocase_bytes_eq_nul(lhs, rhs)
+}
+
+#[cold]
+#[inline(never)]
+fn nocase_bytes_eq_nul(lhs: &[u8], rhs: &[u8]) -> bool {
+    for (&left, &right) in lhs.iter().zip(rhs) {
+        let left = left.to_ascii_lowercase();
+        let right = right.to_ascii_lowercase();
+
+        if left != right {
+            return false;
+        }
+
+        if left == 0 {
+            return true;
+        }
+    }
+
+    true
+}
+
+#[inline(always)]
+fn trim_ascii_spaces_end(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&b' ', rest)) = bytes.split_last() {
+        bytes = rest;
+    }
+
+    bytes
 }
 
 #[inline(always)]

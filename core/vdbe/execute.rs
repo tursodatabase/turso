@@ -18662,6 +18662,7 @@ pub fn op_hash_build_finalize(
 }
 
 /// Write payload values from a hash row to registers.
+#[inline(always)]
 fn write_hash_payload_to_registers(
     registers: &mut super::registers::Registers,
     row: HashRow,
@@ -18669,7 +18670,11 @@ fn write_hash_payload_to_registers(
     num_payload: usize,
 ) -> Result<()> {
     if let Some(dest_reg) = payload_dest_reg {
-        registers.decode_columns(row.payload_record(), 0, dest_reg..dest_reg + num_payload)?;
+        if num_payload == 1 {
+            registers.decode_column(row.payload_record(), 0, dest_reg)?;
+        } else if num_payload > 0 {
+            registers.decode_columns(row.payload_record(), 0, dest_reg..dest_reg + num_payload)?;
+        }
     }
     Ok(())
 }
