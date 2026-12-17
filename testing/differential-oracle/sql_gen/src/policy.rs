@@ -413,6 +413,7 @@ impl Policy {
         self.foreign_key_config = ForeignKeyConfig::enabled();
         self.create_table_config.foreign_key_probability = 0.6;
         self.insert_config.upsert_probability = 0.25;
+        self.stmt_weights.pragma_defer_foreign_keys = 2;
         self
     }
 
@@ -521,6 +522,9 @@ pub struct StmtWeights {
     pub create_index: u32,
     pub drop_index: u32,
     pub pragma_foreign_key_list: u32,
+    /// `PRAGMA defer_foreign_keys`, read or set. Zero by default; foreign key
+    /// mode (`Policy::with_foreign_keys`) gives it a weight.
+    pub pragma_defer_foreign_keys: u32,
     pub create_trigger: u32,
     pub drop_trigger: u32,
 
@@ -555,6 +559,7 @@ impl Default for StmtWeights {
             create_index: 2,
             drop_index: 1,
             pragma_foreign_key_list: 1,
+            pragma_defer_foreign_keys: 0,
             create_trigger: 1,
             drop_trigger: 1,
             // Transactions. The generator emits only the ones that are valid
@@ -608,6 +613,7 @@ impl StmtWeights {
             create_index: 0,
             drop_index: 0,
             pragma_foreign_key_list: 0,
+            pragma_defer_foreign_keys: 0,
             create_trigger: 0,
             drop_trigger: 0,
             begin: 0,
@@ -636,6 +642,7 @@ impl StmtWeights {
             StmtKind::CreateIndex => self.create_index,
             StmtKind::DropIndex => self.drop_index,
             StmtKind::PragmaForeignKeyList => self.pragma_foreign_key_list,
+            StmtKind::PragmaDeferForeignKeys => self.pragma_defer_foreign_keys,
             StmtKind::CreateTrigger => self.create_trigger,
             StmtKind::DropTrigger => self.drop_trigger,
             StmtKind::Begin => self.begin,
@@ -665,6 +672,10 @@ impl StmtWeights {
             (StmtKind::CreateIndex, self.create_index),
             (StmtKind::DropIndex, self.drop_index),
             (StmtKind::PragmaForeignKeyList, self.pragma_foreign_key_list),
+            (
+                StmtKind::PragmaDeferForeignKeys,
+                self.pragma_defer_foreign_keys,
+            ),
             (StmtKind::CreateTrigger, self.create_trigger),
             (StmtKind::DropTrigger, self.drop_trigger),
             (StmtKind::Begin, self.begin),

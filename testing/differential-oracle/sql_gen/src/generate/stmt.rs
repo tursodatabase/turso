@@ -117,6 +117,7 @@ fn collect_capability_allowed_stmts<C: Capabilities>() -> Vec<StmtKind> {
     }
     if C::PRAGMA {
         candidates.push(StmtKind::PragmaForeignKeyList);
+        candidates.push(StmtKind::PragmaDeferForeignKeys);
     }
     if C::BEGIN {
         candidates.push(StmtKind::Begin);
@@ -216,6 +217,8 @@ fn is_stmt_valid_for_schema(
         | StmtKind::Rollback
         | StmtKind::Savepoint
         | StmtKind::Release => true,
+        // A connection setting, valid with any schema.
+        StmtKind::PragmaDeferForeignKeys => true,
         // Stubs — always valid (would require tables for views but weight is 0 anyway)
         StmtKind::CreateView => has_tables,
         StmtKind::DropView => true,
@@ -246,6 +249,7 @@ fn is_stmt_valid_for_dialect(kind: StmtKind, dialect: Dialect) -> bool {
             | StmtKind::Savepoint
             | StmtKind::Release => true,
             StmtKind::PragmaForeignKeyList
+            | StmtKind::PragmaDeferForeignKeys
             | StmtKind::CreateTrigger
             | StmtKind::DropTrigger
             | StmtKind::CreateView
@@ -291,6 +295,7 @@ fn dispatch_stmt_generation<C: Capabilities>(
         StmtKind::CreateIndex => generate_create_index(generator, ctx),
         StmtKind::DropIndex => generate_drop_index(generator, ctx),
         StmtKind::PragmaForeignKeyList => generate_pragma_foreign_key_list(generator, ctx),
+        StmtKind::PragmaDeferForeignKeys => Ok(generate_pragma_defer_foreign_keys(ctx)),
         StmtKind::Begin => Ok(Stmt::Begin),
         StmtKind::Commit => Ok(Stmt::Commit),
         StmtKind::Rollback => Ok(generate_rollback(ctx)),
@@ -1860,6 +1865,19 @@ pub fn generate_pragma_foreign_key_list<C: Capabilities>(
         database: table.database.clone(),
         table: table.unqualified_name().to_string(),
     }))
+}
+
+/// Generate `PRAGMA defer_foreign_keys`. Half of the statements set it ON,
+/// because ON defers every foreign key until COMMIT. A quarter set it OFF,
+/// and a quarter read it, which shows whether both engines reset the flag at
+/// the end of a transaction.
+fn generate_pragma_defer_foreign_keys(ctx: &mut Context) -> Stmt {
+    let value = match ctx.gen_range(4) {
+        0 => None,
+        1 => Some(false),
+        _ => Some(true),
+    };
+    Stmt::PragmaDeferForeignKeys(value)
 }
 
 /// Generate a CREATE TRIGGER statement. In foreign key runs it is often a
