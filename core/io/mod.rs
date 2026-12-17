@@ -1689,18 +1689,13 @@ mod shuttle_tests {
                 let c = file.pread(0, c).unwrap();
                 wait_completion_ok(io.as_ref(), &c);
 
-                // Data should be either initial (0x11) or from pwritev (0x22)
-                // depending on race ordering
-                let first_byte = buf.as_slice()[0];
+                // Each byte is from the initial data (0x11) or from pwritev
+                // (0x22). One read can return both, because the kernel can
+                // copy the data of a write while it copies the data of a read.
                 assert!(
-                    first_byte == 0x11 || first_byte == 0x22,
-                    "first byte should be 0x11 or 0x22, got {:#x}",
-                    first_byte
-                );
-                // All 100 bytes should be consistent
-                assert!(
-                    buf.as_slice().iter().all(|&b| b == first_byte),
-                    "all bytes should be the same value"
+                    buf.as_slice().iter().all(|&b| b == 0x11 || b == 0x22),
+                    "each byte should be 0x11 or 0x22, got {:02x?}",
+                    buf.as_slice()
                 );
             }));
         }
