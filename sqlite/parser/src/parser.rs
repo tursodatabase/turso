@@ -294,7 +294,7 @@ impl<'a> Parser<'a> {
             // demand rather than allocated per marker.
             Ok(Expr::Parameter(Parameter::numbered(index)))
         } else {
-            debug_assert!(matches!(token[0], b':' | b'@' | b'$'));
+            debug_assert!(matches!(token[0], b':' | b'@' | b'$' | b'#'));
             let index = if let Some(index) = self.named_parameters.get(token).copied() {
                 index
             } else {
@@ -5849,7 +5849,7 @@ mod tests {
     fn test_namespace_qualified_parameter_names() {
         // TCL passes `$::g` and `$ns::var` into SQL; each spelling is one
         // parameter, keyed on its full text, and a repeat reuses its index.
-        let sql = "SELECT $ns::var, $::g, $ns::var, :::g, @a::b::";
+        let sql = "SELECT $ns::var, $::g, $ns::var, :::g, @a::b::, #ns::var, #ns::var";
         let mut p = Parser::new(sql.as_bytes());
         let cmd = p.next_cmd().unwrap().unwrap();
         assert_eq!(cmd.to_string(), format!("{sql};"));
@@ -5858,7 +5858,8 @@ mod tests {
         assert_eq!(index("$::g"), 2);
         assert_eq!(index(":::g"), 3);
         assert_eq!(index("@a::b::"), 4);
-        assert_eq!(p.named_parameters.len(), 4);
+        assert_eq!(index("#ns::var"), 5);
+        assert_eq!(p.named_parameters.len(), 5);
     }
 
     #[test]
