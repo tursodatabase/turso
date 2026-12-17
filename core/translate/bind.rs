@@ -4,6 +4,7 @@ use crate::vdbe::builder::TableRefIdCounter;
 
 /// Binding can reserve identities for nested queries, but cannot emit instructions.
 pub(crate) struct BindContext<'a> {
+    pub(super) in_trigger: bool,
     pub(super) rules: &'static dyn IdentRules,
     pub(super) table_reference_counter: &'a mut TableRefIdCounter,
     next_cte_id: &'a mut usize,
@@ -15,8 +16,10 @@ impl<'a> BindContext<'a> {
         rules: &'static dyn IdentRules,
         table_reference_counter: &'a mut TableRefIdCounter,
         next_cte_id: &'a mut usize,
+        in_trigger: bool,
     ) -> Self {
         Self {
+            in_trigger,
             rules,
             table_reference_counter,
             next_cte_id,

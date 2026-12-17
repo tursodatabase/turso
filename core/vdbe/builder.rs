@@ -1019,6 +1019,7 @@ impl ProgramBuilder {
             self.ident_rules,
             &mut self.table_reference_counter,
             &mut self.next_cte_id,
+            self.trigger.is_some(),
         )
     }
 

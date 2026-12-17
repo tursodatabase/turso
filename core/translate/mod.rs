@@ -64,7 +64,6 @@ use crate::schema::Schema;
 use crate::security::permission::{Action, Object, PermissionDenied};
 use crate::storage::pager::Pager;
 use crate::sync::Arc;
-use crate::translate::delete::plan_delete;
 use crate::translate::emitter::emit_program;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{BindScope, WalkControl};
@@ -719,7 +718,7 @@ fn plan_delete_statement(
             "DELETE without a WHERE clause is not allowed when require_where (or i_am_a_dummy) is enabled"
         );
     }
-    plan_delete(
+    let bound = delete::bind_delete(
         &tbl_name,
         resolver,
         where_clause,
@@ -727,10 +726,11 @@ fn plan_delete_statement(
         indexed,
         with,
         truncate,
-        program,
+        &mut program.binding(),
         connection,
         root,
-    )
+    )?;
+    delete::plan_delete(bound, resolver, program, connection)
 }
 
 /// Translates an INSERT for [translate_statement]. This function is not
@@ -1260,7 +1260,8 @@ mod tests {
         let query = select(ast::Expr::Subquery(Box::new(select(text("x")))));
         let mut ids = crate::vdbe::builder::TableRefIdCounter::new();
         let mut next_cte = 0;
-        let mut binder = bind::BindContext::new(schema.ident_rules(), &mut ids, &mut next_cte);
+        let mut binder =
+            bind::BindContext::new(schema.ident_rules(), &mut ids, &mut next_cte, false);
         let mut bound = select::bind_select(
             query,
             &resolver,
@@ -1309,6 +1310,7 @@ mod tests {
             crate::schema::ident::SqliteIdentRules::get(),
             &mut ids,
             &mut next_cte,
+            false,
         );
         let result = binder.with_view_expansion(0, "v", |binder| {
             // The same view name in another schema is not a circular reference.
