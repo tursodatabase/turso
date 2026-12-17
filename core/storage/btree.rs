@@ -7999,6 +7999,12 @@ impl CursorTrait for BTreeCursor {
         // Idempotent, so safe across IO re-entry into this function.
         self.move_to_right_state.1 = None;
         self.invalidate_count_cache();
+        // The cursor is between the seek and the advance of a restore. The
+        // page stack that the advance would use goes stale now, so start the
+        // restore again from the saved key.
+        if matches!(self.valid_state, CursorValidState::RequireAdvance(_)) {
+            self.valid_state = CursorValidState::RequireSeek;
+        }
         if self.valid_state != CursorValidState::Valid || !(self.has_record() || self.skip_advance)
         {
             // Nothing to save: cursor has no live position. No invalidation

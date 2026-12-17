@@ -2637,7 +2637,7 @@ impl Pager {
         );
 
         // saveAllCursors at sqlite3BtreeSavepoint (btree.c:4580).
-        self.cursors.invalidate_all();
+        self.cursors.save_all_positions(self.io.as_ref());
 
         // Discard all dirty pages allocated after the savepoint. These pages
         // are never subjournaled (see subjournal_page_if_required), so the loop
@@ -5602,7 +5602,7 @@ impl Pager {
 
                     // Clear page cache only if requested (explicit checkpoints do this, auto-checkpoint does not)
                     if clear_page_cache {
-                        self.cursors.invalidate_all();
+                        self.cursors.save_all_positions(self.io.as_ref());
                         self.page_cache.write().clear(false).map_err(|e| {
                             res.release_guard();
                             LimboError::InternalError(format!("Failed to clear page cache: {e:?}"))
@@ -5659,7 +5659,7 @@ impl Pager {
     }
 
     pub fn clear_page_cache(&self, clear_dirty: bool) {
-        self.cursors.invalidate_all();
+        self.cursors.save_all_positions(self.io.as_ref());
         let dirty_pages = self.dirty_pages.write();
         let mut cache = self.page_cache.write();
         for page_id in dirty_pages.iter() {
@@ -6378,7 +6378,7 @@ impl Pager {
             self.wal.as_ref().is_none_or(|wal| wal.holds_write_lock()),
             "rollback must discard pages while holding the WAL write lock"
         );
-        self.cursors.invalidate_all();
+        self.cursors.save_all_positions(self.io.as_ref());
         let committed_max_frame = self.wal.as_ref().map_or(0, |wal| wal.get_max_frame());
         let mut dirty_pages = self.dirty_pages.write();
         self.page_cache

@@ -5,6 +5,8 @@ use crate::storage::btree::{BTreeCursor, CursorTrait};
 use crate::storage::sqlite3_ondisk::PageSize;
 use crate::sync::Mutex;
 use crate::types::RecordBuf;
+use crate::util::IOExt;
+use crate::IO;
 
 /// The b-tree cursors that are open on one pager, by root page, and the
 /// allocations that closed cursors leave for later cursors on the pager.
@@ -141,17 +143,28 @@ impl CursorRegistry {
             .collect()
     }
 
-    /// Invalidate every cursor's page stack. Called from rollback — pinned
-    /// pages may now hold pre-rollback bytes (cf. saveAllCursors in
-    /// sqlite3BtreeRollback, btree.c:4485).
-    pub(crate) fn invalidate_all(&self) {
+    /// Save the position of every cursor, then drop its page stack. Called
+    /// before the pages in the cache change under the cursors: a rollback, or
+    /// a clear of the page cache. The next step of a cursor seeks to its saved
+    /// position, so a scan that is open on the connection continues from its
+    /// row. Like saveAllCursors in sqlite3BtreeRollback (btree.c:4485) and in
+    /// sqlite3BtreeSavepoint (btree.c:4580).
+    pub(crate) fn save_all_positions(&self, io: &dyn IO) {
         let snapshot: smallvec::SmallVec<[RegisteredCursor; 8]> = {
             let registry = self.cursors.lock();
             registry.values().flat_map(|b| b.iter().copied()).collect()
         };
         for peer in snapshot {
             // SAFETY: see RegisteredCursor's invariant.
-            unsafe { peer.as_mut().invalidate_btree_cache() };
+            let cursor = unsafe { peer.as_mut() };
+            // The callers are not resumable, so wait here for the overflow
+            // pages of an index key. A cursor whose position cannot be saved,
+            // or whose save fails, keeps no position: its next step finds no
+            // row, as it did before positions were saved here.
+            let _ = io.block(|| cursor.try_save_position_for_external_balance());
+            // A saved position is a key, so the cursor does not need its
+            // pages. They must not stay pinned or be read after this point.
+            cursor.invalidate_btree_cache();
         }
     }
 
