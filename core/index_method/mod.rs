@@ -506,11 +506,20 @@ pub struct IndexMethodCostEstimate {
 #[derive(Debug, Clone, Copy)]
 pub struct IndexMethodCostContext<'a> {
     // Only the FTS cost model reads these fields.
-    #[cfg_attr(not(feature = "fts"), allow(dead_code))]
+    #[cfg_attr(
+        not(all(feature = "fts", not(target_family = "wasm"))),
+        allow(dead_code)
+    )]
     pub(crate) pattern_idx: usize,
-    #[cfg_attr(not(feature = "fts"), allow(dead_code))]
+    #[cfg_attr(
+        not(all(feature = "fts", not(target_family = "wasm"))),
+        allow(dead_code)
+    )]
     pub(crate) base_table_rows: f64,
-    #[cfg_attr(not(feature = "fts"), allow(dead_code))]
+    #[cfg_attr(
+        not(all(feature = "fts", not(target_family = "wasm"))),
+        allow(dead_code)
+    )]
     pub(crate) arguments: &'a [ast::Expr],
 }
 
