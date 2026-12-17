@@ -405,18 +405,26 @@ pub fn translate_insert(
         returning_reads,
         resolver,
     )?;
-    let row_checks = row_security::new_row_checks(
+    let mut row_checks = row_security::new_row_checks(
         resolver,
         namespace,
         table_name.as_str(),
         crate::security::policy::Command::Insert,
         reads_columns,
     );
-    let upsert_row_checks = if updates_on_conflict {
+    let mut upsert_row_checks = if updates_on_conflict {
         crate::translate::row_security::upsert_row_checks(resolver, namespace, table_name.as_str())
     } else {
         Default::default()
     };
+    row_security::bind_checks(
+        row_checks
+            .iter_mut()
+            .chain(&mut upsert_row_checks.conflicting_row)
+            .chain(&mut upsert_row_checks.updated_row),
+        &table_references.joined_tables()[0],
+        resolver,
+    )?;
     let has_fks = fk_enabled
         && (resolver.with_schema(database_id, |s| {
             s.has_child_fks(namespace.id, table_name.as_str())

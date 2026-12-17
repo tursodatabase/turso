@@ -1484,6 +1484,12 @@ fn bind_node(
         ..
     } = binding;
     match expr {
+        // Policy scalar SELECTs are bound in their own scope by bind_policy_expr.
+        Expr::Subquery(_)
+            if matches!(scope.self_reference, Some(SelfReference::RowSecurityPolicy)) =>
+        {
+            return Ok(WalkControl::SkipChildren)
+        }
         Expr::Subquery(_) | Expr::Exists(_) | Expr::InSelect { .. } | Expr::InTable { .. } => {
             let Some((program, connection)) = planning.as_mut() else {
                 crate::turso_assert_unreachable!("subquery reached a binder that cannot plan it");

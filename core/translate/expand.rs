@@ -111,13 +111,8 @@ pub(super) fn expand_select(
         connection,
     )?;
 
-    row_security::filter_rows(
-        &[Command::Select],
-        table_references,
-        where_predicates,
-        resolver,
-        program,
-    )?;
+    row_security::filter_rows(&[Command::Select], table_references, resolver)?;
+    row_security::plan_filters(program, table_references, where_predicates, resolver)?;
 
     expand_result_columns(columns, table_references, resolver, connection)
 }

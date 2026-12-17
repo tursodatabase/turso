@@ -364,13 +364,8 @@ fn prepare_update_plan(
         program,
         connection,
     )?;
-    row_security::filter_rows(
-        &[Command::Select],
-        &mut from_tables,
-        &mut where_clause,
-        resolver,
-        program,
-    )?;
+    row_security::filter_rows(&[Command::Select], &mut from_tables, resolver)?;
+    row_security::plan_filters(program, &mut from_tables, &mut where_clause, resolver)?;
 
     // SQLite rejects UPDATE FROM when a NATURAL JOIN (or explicit USING) introduces
     // a column name that already appears in another FROM-side table without being
@@ -718,7 +713,7 @@ fn apply_update_policies(
         &[Command::Update]
     };
     let target_table = read_scope_tables.joined_tables_mut().remove(0);
-    let row_checks = row_security::new_row_checks(
+    let mut row_checks = row_security::new_row_checks(
         resolver,
         target_table.namespace,
         &target_table.table.legacy_name_ref(),
@@ -726,7 +721,9 @@ fn apply_update_policies(
         reads_target_columns,
     );
     let mut target_scope = TableReferences::new(vec![target_table], vec![]);
-    row_security::filter_rows(commands, &mut target_scope, where_clause, resolver, program)?;
+    row_security::filter_rows(commands, &mut target_scope, resolver)?;
+    row_security::bind_checks(&mut row_checks, &target_scope.joined_tables()[0], resolver)?;
+    row_security::plan_filters(program, &mut target_scope, where_clause, resolver)?;
     let target_table = target_scope.joined_tables_mut().remove(0);
     read_scope_tables
         .joined_tables_mut()

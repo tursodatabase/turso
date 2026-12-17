@@ -411,22 +411,13 @@ fn filter_deleted_rows(
     if reads_target_columns {
         commands.push(Command::Select);
     }
-    match &mut plan.rowset_plan {
-        Some(rowset_plan) => row_security::filter_rows(
-            &commands,
-            &mut rowset_plan.table_references,
-            &mut rowset_plan.where_clause,
-            resolver,
-            program,
-        ),
-        None => row_security::filter_rows(
-            &commands,
-            &mut plan.table_references,
-            &mut plan.where_clause,
-            resolver,
-            program,
-        ),
-    }
+    let (tables, predicates) = if let Some(rowset) = &mut plan.rowset_plan {
+        (&mut rowset.table_references, &mut rowset.where_clause)
+    } else {
+        (&mut plan.table_references, &mut plan.where_clause)
+    };
+    row_security::filter_rows(&commands, tables, resolver)?;
+    row_security::plan_filters(program, tables, predicates, resolver)
 }
 
 #[expect(clippy::too_many_arguments)]
