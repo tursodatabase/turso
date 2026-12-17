@@ -244,8 +244,15 @@ pub enum LimboError {
     /// An expression reads a parameter in a place that has none.
     #[error("there is no parameter ${0}")]
     UndefinedParameter(u32),
+    /// A name refers to a database, or to a namespace of one, that the
+    /// connection does not have.
+    #[error("no such database: {name}")]
+    UndefinedDatabase { name: String },
     #[error("No such index: {name}")]
     UndefinedIndex { name: String },
+    /// The search path has no namespace to create an object in.
+    #[error("no schema has been selected to create in")]
+    NoSchemaToCreateIn,
     /// No cast between two types exists.
     #[error("{0}")]
     UndefinedCast(String),
@@ -809,9 +816,11 @@ impl LimboError {
                 | Self::UndefinedColumn(_)
                 | Self::UndefinedFunction(_)
                 | Self::UndefinedParameter(_)
+                | Self::UndefinedDatabase { .. }
                 | Self::UndefinedIndex { .. }
                 | Self::UndefinedObject { .. }
                 | Self::UndefinedCast(_)
+                | Self::NoSchemaToCreateIn
                 | Self::InvalidFunctionType { .. }
                 | Self::NotSupported(_)
                 | Self::DependentObjects(_)

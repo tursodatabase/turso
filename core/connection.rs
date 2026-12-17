@@ -3435,7 +3435,9 @@ impl Connection {
     pub fn get_database_id_by_name(&self, name: &str) -> Result<usize> {
         self.current_qualifiers()
             .database_id(&crate::util::normalize_ident(self.ident_rules(), name))
-            .ok_or_else(|| LimboError::InvalidArgument(format!("no such database: {name}")))
+            .ok_or_else(|| LimboError::UndefinedDatabase {
+                name: name.to_string(),
+            })
     }
 
     /// Get the Database object for a given database id.

@@ -49,6 +49,12 @@ test select-calls-a-missing-function-called-no-such-table {
 @sqlstate 42883
 expect error {}
 
+test create-table-in-missing-schema-called-no-such-table {
+    CREATE TABLE "no such table".t(a int);
+}
+@sqlstate 3F000
+expect error {}
+
 test nextval-of-missing-sequence-called-already-exists {
     SELECT nextval('"s already exists"');
 }
