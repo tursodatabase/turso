@@ -6773,7 +6773,11 @@ impl BTreeTable {
     }
 
     /// Propagate domain NOT NULL and CHECK constraints to table columns.
-    /// The table must not have the constraints of its domains yet.
+    /// The table must not have the CHECK constraints of its domains yet,
+    /// because this adds a copy of each of them.
+    #[turso_macros::spec(
+        requires: self.check_constraints.iter().all(|check| check.domain.is_none()),
+    )]
     fn propagate_domain_constraints(&mut self, schema: &Schema) -> Result<()> {
         for column_index in 0..self.columns.len() {
             self.propagate_domain_constraints_of_column(schema, column_index)?;
