@@ -646,7 +646,7 @@ pub(super) fn translate_alter_table(
             turso_assert_ne!(btree.columns().len(), 0);
 
             let (dropped_index, column) = btree.get_column(column_name).ok_or_else(|| {
-                LimboError::ParseError(format!("no such column: \"{column_name}\""))
+                LimboError::UndefinedColumn(format!("no such column: \"{column_name}\""))
             })?;
 
             // PostgreSQL can drop the only column of a table, but it refuses
@@ -721,7 +721,7 @@ pub(super) fn translate_alter_table(
                 for pos in 0..index.columns.len() {
                     if let Some(expr) = index.index_column_expr(pos, btree.columns()) {
                         if reads_dropped_column(expr) {
-                            return Err(LimboError::ParseError(format!(
+                            return Err(LimboError::UndefinedColumn(format!(
                                 "error in index {} after drop column: no such column: {column_name}",
                                 index.name.as_str()
                             )));
@@ -873,7 +873,7 @@ pub(super) fn translate_alter_table(
                     trigger_entry.namespace.database_id,
                     database_id,
                 )? {
-                    return Err(LimboError::ParseError(format!(
+                    return Err(LimboError::UndefinedColumn(format!(
                         "error in trigger {}: no such column: {}",
                         trigger_entry.trigger.name, bad_col
                     )));
@@ -886,7 +886,7 @@ pub(super) fn translate_alter_table(
                     trigger_entry.namespace.database_id,
                     database_id,
                 )? {
-                    return Err(LimboError::ParseError(format!(
+                    return Err(LimboError::UndefinedColumn(format!(
                         "error in trigger {} after drop column: no such column: {}",
                         trigger_entry.trigger.name, bad_col
                     )));
@@ -1434,7 +1434,7 @@ pub(super) fn translate_alter_table(
             row_security::reject_change_of_policy_column(resolver, namespace, table_name, from)?;
 
             let Some((column_index, _)) = btree.get_column(from) else {
-                return Err(LimboError::ParseError(format!(
+                return Err(LimboError::UndefinedColumn(format!(
                     "no such column: \"{from}\""
                 )));
             };
@@ -1743,26 +1743,23 @@ pub(super) fn translate_alter_table(
                                 ));
                             }
                         }
-                        Err(LimboError::ParseError(message)) => {
-                            let error =
-                                if let Some(column) = message.strip_prefix("no such column: ") {
-                                    format!(
-                                        "error in trigger {} after rename: no such column: {}",
-                                        trigger_entry.trigger.name, column
-                                    )
-                                } else {
-                                    format!(
-                                        "error in trigger {} after rename column: {}",
-                                        trigger_entry.trigger.name, message
-                                    )
-                                };
-                            return Err(LimboError::ParseError(error));
+                        // If we can't rewrite the trigger, fail the ALTER TABLE operation
+                        Err(LimboError::UndefinedColumn(message)) => {
+                            return Err(LimboError::UndefinedColumn(format!(
+                                "error in trigger {} after rename: {message}",
+                                trigger_entry.trigger.name
+                            )));
+                        }
+                        Err(LimboError::UndefinedTable(message)) => {
+                            return Err(LimboError::UndefinedTable(format!(
+                                "error in trigger {} after rename column: {message}",
+                                trigger_entry.trigger.name
+                            )));
                         }
                         Err(e) => {
-                            // If we can't rewrite the trigger, fail the ALTER TABLE operation
                             return Err(LimboError::ParseError(format!(
-                                "error in trigger {} after rename column: {}",
-                                trigger_entry.trigger.name, e
+                                "error in trigger {} after rename column: {e}",
+                                trigger_entry.trigger.name
                             )));
                         }
                     }
@@ -2204,7 +2201,7 @@ fn emit_unique_index_of_added_set(
     let mut columns = crate::alloc::Vec::try_with_capacity_ext(set.columns.len())?;
     for key in &set.columns {
         let Some((position, column)) = table.get_column(&key.name) else {
-            crate::bail_parse_error!("no such column: {}", key.name);
+            crate::bail_error!(UndefinedColumn, "no such column: {}", key.name);
         };
         let ty = column_type(column, table.is_strict, schema);
         key_collation(key.collation, &ty, schema)?;
@@ -3653,7 +3650,7 @@ enum ColumnRenameExprTraversal {
 }
 
 fn no_such_column_error(column_ref: &str) -> LimboError {
-    LimboError::ParseError(format!("no such column: {column_ref}"))
+    LimboError::UndefinedColumn(format!("no such column: {column_ref}"))
 }
 
 /// The trigger and the column that a walk of a trigger's commands renames, or

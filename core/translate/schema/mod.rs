@@ -2241,7 +2241,11 @@ fn collect_autoindexes(
         }
         let col_name = &us.columns.first().unwrap().name;
         let Some((_pos, col)) = table.get_column(col_name) else {
-            bail_parse_error!("Column {col_name} not found in table {}", table.name.key());
+            bail_error!(
+                UndefinedColumn,
+                "Column {col_name} not found in table {}",
+                table.name.key()
+            );
         };
 
         let needs_index = if us.is_primary_key {
@@ -2275,7 +2279,11 @@ fn collect_autoindexes(
 fn check_key_columns_exist(table: &BTreeTable, name: &str) -> Result<()> {
     for column in table.unique_sets.iter().flat_map(|set| &set.columns) {
         if table.get_column(&column.name).is_none() {
-            bail_parse_error!("Column {} not found in table {name}", column.name);
+            bail_error!(
+                UndefinedColumn,
+                "Column {} not found in table {name}",
+                column.name
+            );
         }
     }
     Ok(())

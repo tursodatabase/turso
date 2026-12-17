@@ -927,7 +927,11 @@ fn prepare_policy_expr(
 /// Column `name` of `table` as a policy stores it: unqualified and quoted.
 fn policy_column(name: &ast::Name, table: &BTreeTable) -> Result<ast::Expr> {
     let Some((_, column)) = table.get_column(name.as_str()) else {
-        bail_parse_error!("column \"{}\" does not exist", name.as_str());
+        bail_error!(
+            UndefinedColumn,
+            "column \"{}\" does not exist",
+            name.as_str()
+        );
     };
     if column.is_virtual_generated() {
         bail_parse_error!("policies cannot use generated column \"{}\"", name.as_str());

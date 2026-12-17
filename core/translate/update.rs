@@ -974,7 +974,12 @@ fn collect_update_set_clauses(
                 None => match rowid_name_column_index(table, &ident) {
                     Some(idx) => idx,
                     None => {
-                        crate::bail_parse_error!("no such column: {}.{}", table_name, col_name)
+                        crate::bail_error!(
+                            UndefinedColumn,
+                            "no such column: {}.{}",
+                            table_name,
+                            col_name
+                        )
                     }
                 },
             };
