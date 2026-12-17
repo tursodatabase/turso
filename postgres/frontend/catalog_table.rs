@@ -528,7 +528,8 @@ impl BuiltinReader {
 /// the syntax of the engine, as the engine stores the SQL of an internal
 /// table, so the internal dialect of the PostgreSQL dialect parses it.
 /// Each column has a type of PostgreSQL that the frontend registers, but
-/// not always the type of the column in PostgreSQL: an `oid` is an `int4`.
+/// not always the type of the column in PostgreSQL: a `regproc` is an
+/// `int4`.
 /// Once each column has its type, the generator writes PostgreSQL syntax.
 fn parse_catalog_sql(sql: &str) -> ast::Stmt {
     match parse_statement(catalog_dialect().get_internal_dialect().as_ref(), sql) {
@@ -1060,8 +1061,8 @@ mod tests {
         assert_eq!(
             description.create_sql,
             [
-                "CREATE TABLE pg_description (objoid int4 NOT NULL, \
-                 classoid int4 NOT NULL, objsubid int4 NOT NULL, \
+                "CREATE TABLE pg_description (objoid oid NOT NULL, \
+                 classoid oid NOT NULL, objsubid int4 NOT NULL, \
                  description text NOT NULL) STRICT",
                 "CREATE UNIQUE INDEX pg_description_o_c_o_index \
                  ON pg_description (objoid, classoid, objsubid)",
@@ -1080,7 +1081,7 @@ mod tests {
         let collation = Catalog::of::<PgCollation>();
         assert!(collation.table.get_rowid_alias_column().is_none());
         assert!(
-            collation.create_sql[0].starts_with("CREATE TABLE pg_collation (oid int4 PRIMARY KEY,")
+            collation.create_sql[0].starts_with("CREATE TABLE pg_collation (oid oid PRIMARY KEY,")
         );
         assert!(!collation
             .create_sql
@@ -1101,13 +1102,13 @@ mod tests {
         let overlay_sql = |catalog| CatalogVTab(catalog).schema(&[]).unwrap();
         assert_eq!(
             overlay_sql(catalog::<PgEnum>()),
-            "CREATE TABLE pg_enum (oid int4 PRIMARY KEY, enumtypid int4 NOT NULL, \
+            "CREATE TABLE pg_enum (oid oid PRIMARY KEY, enumtypid oid NOT NULL, \
              enumsortorder float4 NOT NULL, enumlabel name NOT NULL, \
              tableoid int4 HIDDEN) STRICT"
         );
         assert_eq!(
             overlay_sql(catalog::<PgInitPrivs>()),
-            "CREATE TABLE pg_init_privs (objoid int4 NOT NULL, classoid int4 NOT NULL, \
+            "CREATE TABLE pg_init_privs (objoid oid NOT NULL, classoid oid NOT NULL, \
              objsubid int4 NOT NULL, privtype \"char\" NOT NULL, initprivs text NOT NULL, \
              tableoid int4 HIDDEN) STRICT"
         );
@@ -1116,7 +1117,7 @@ mod tests {
             .iter()
             .map(|column| column.ty_str.clone())
             .collect();
-        assert_eq!(types, ["int4", "name", "int4", "text"]);
+        assert_eq!(types, ["oid", "name", "oid", "text"]);
         assert!(overlay_columns("pg_type").is_none());
     }
 
