@@ -1099,7 +1099,7 @@ pub(crate) fn emit_constraint_values_output(
     let names = if info.row_values {
         either::Either::Left(row_names.iter().copied())
     } else {
-        either::Either::Right(info.column_names.iter().map(String::as_str))
+        either::Either::Right(info.column_names.iter().map(ast::Name::as_str))
     };
     for (i, name) in names.enumerate() {
         let Some((_, column)) = table.get_column(name) else {

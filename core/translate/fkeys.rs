@@ -1696,7 +1696,7 @@ pub(super) fn fk_constraint_info(
     let mut info = ConstraintInfo::fk(
         child_table.name.as_str(),
         name,
-        fk.child_columns.iter().cloned(),
+        fk.child_columns.iter().map(String::as_str),
         regs,
         fk.parent_table.as_str().to_string(),
     );
@@ -2466,8 +2466,12 @@ fn emit_fk_referenced_parent_violation(
         kind: crate::ConstraintKind::ForeignKey,
         constraint_name: fk_ref.fk.constraint_name.clone(),
         index_name: None,
-        table_name: fk_ref.parent_table.name.as_str().to_string(),
-        column_names: fk_ref.parent_cols.iter().cloned().collect(),
+        table_name: Name::exact_str(fk_ref.parent_table.name.as_str()),
+        column_names: fk_ref
+            .parent_cols
+            .iter()
+            .map(|col| Name::exact_str(col))
+            .collect(),
         violation_regs: parent_key_regs.into(),
         row_values: false,
         foreign_key: Some(crate::ForeignKeyViolation::ReferencedParent {

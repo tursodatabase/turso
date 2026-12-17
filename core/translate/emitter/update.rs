@@ -699,9 +699,11 @@ fn emit_notnull_constraint_check(
         // (non-null) value or the substituted default: a column may declare
         // DEFAULT (NULL), so substituting the default does not resolve the
         // violation and SQLite aborts.
-        let col_name = table_column.name.clone();
         program.emit_insn(Insn::HaltIfNull {
-            constraint_info: Some(Box::new(ConstraintInfo::not_null(table_name, col_name))),
+            constraint_info: Some(Box::new(ConstraintInfo::not_null(
+                table_name,
+                &table_column.name,
+            ))),
             target_reg,
             err_code: SQLITE_CONSTRAINT_NOTNULL,
             description: description(),
@@ -2955,10 +2957,9 @@ fn emit_rowid_conflict_halt(
                 .unwrap()
                 .primary_key_constraint_name
                 .clone(),
-            [rowid_alias_index.map_or_else(
-                || "rowid".to_string(),
-                |idx| target_table.table.columns()[idx].name.clone(),
-            )],
+            [rowid_alias_index.map_or("rowid", |idx| {
+                target_table.table.columns()[idx].name.as_str()
+            })],
             [target_reg],
         ))),
         err_code: SQLITE_CONSTRAINT_PRIMARYKEY,

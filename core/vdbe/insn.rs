@@ -10,7 +10,7 @@ pub fn to_u32(v: usize) -> u32 {
 }
 
 use super::{execute, BranchOffset, CursorID, FuncCtx, InsnFunction, PageIdx};
-use crate::ast::{ResolveType, SortOrder};
+use crate::ast::{Name, ResolveType, SortOrder};
 use crate::function::AccumulatorFunc;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::{
@@ -524,10 +524,12 @@ pub struct ConstraintInfo {
     pub kind: crate::ConstraintKind,
     pub constraint_name: Option<String>,
     pub index_name: Option<String>,
-    pub table_name: String,
+    /// The table of the constraint. A [Name] keeps a name of up to 24 bytes
+    /// inline.
+    pub(crate) table_name: Name,
     /// The columns of the constraint. Most constraints have one column, so
     /// the list keeps one name inline.
-    pub(crate) column_names: smallvec::SmallVec<[String; 1]>,
+    pub(crate) column_names: smallvec::SmallVec<[Name; 1]>,
     /// The registers of the values that the error reports. A key of one or
     /// two columns, such as a rowid, fits inline.
     pub(crate) violation_regs: smallvec::SmallVec<[usize; 2]>,
@@ -540,18 +542,18 @@ pub struct ConstraintInfo {
 }
 
 impl ConstraintInfo {
-    pub(crate) fn primary_key(
+    pub(crate) fn primary_key<'a>(
         table: &str,
         name: Option<String>,
-        cols: impl IntoIterator<Item = String>,
+        cols: impl IntoIterator<Item = &'a str>,
         regs: impl IntoIterator<Item = usize>,
     ) -> Self {
         Self {
             kind: crate::ConstraintKind::PrimaryKey,
             constraint_name: name,
             index_name: None,
-            table_name: table.to_string(),
-            column_names: cols.into_iter().collect(),
+            table_name: Name::exact_str(table),
+            column_names: cols.into_iter().map(Name::exact_str).collect(),
             violation_regs: regs.into_iter().collect(),
             row_values: false,
             foreign_key: None,
@@ -572,21 +574,25 @@ impl ConstraintInfo {
             kind,
             constraint_name: index.constraint_name.clone(),
             index_name: Some(index.name.as_str().to_string()),
-            table_name: table.name.key(),
-            column_names: index.columns.iter().map(|col| col.name.clone()).collect(),
+            table_name: Name::exact_str(&table.name.rules().key(table.name.as_str())),
+            column_names: index
+                .columns
+                .iter()
+                .map(|col| Name::exact_str(&col.name))
+                .collect(),
             violation_regs: regs.into_iter().collect(),
             row_values: false,
             foreign_key: None,
         }
     }
 
-    pub fn not_null(table: &str, col: String) -> Self {
+    pub(crate) fn not_null(table: &str, col: &str) -> Self {
         Self {
             kind: crate::ConstraintKind::NotNull,
             constraint_name: None,
             index_name: None,
-            table_name: table.to_string(),
-            column_names: smallvec::smallvec![col],
+            table_name: Name::exact_str(table),
+            column_names: smallvec::smallvec![Name::exact_str(col)],
             violation_regs: smallvec::SmallVec::new(),
             row_values: false,
             foreign_key: None,
@@ -600,7 +606,7 @@ impl ConstraintInfo {
             kind: crate::ConstraintKind::Check,
             constraint_name: name,
             index_name: None,
-            table_name: table.to_string(),
+            table_name: Name::exact_str(table),
             column_names: smallvec::SmallVec::new(),
             row_values: !violation_regs.is_empty(),
             violation_regs,
@@ -609,10 +615,10 @@ impl ConstraintInfo {
     }
 
     /// A child row references a key that no row of `parent_table` has.
-    pub(crate) fn fk(
+    pub(crate) fn fk<'a>(
         child_table: &str,
         name: Option<String>,
-        cols: impl IntoIterator<Item = String>,
+        cols: impl IntoIterator<Item = &'a str>,
         regs: impl IntoIterator<Item = usize>,
         parent_table: String,
     ) -> Self {
@@ -620,8 +626,8 @@ impl ConstraintInfo {
             kind: crate::ConstraintKind::ForeignKey,
             constraint_name: name,
             index_name: None,
-            table_name: child_table.to_string(),
-            column_names: cols.into_iter().collect(),
+            table_name: Name::exact_str(child_table),
+            column_names: cols.into_iter().map(Name::exact_str).collect(),
             violation_regs: regs.into_iter().collect(),
             row_values: false,
             foreign_key: Some(crate::ForeignKeyViolation::MissingParent { parent_table }),
