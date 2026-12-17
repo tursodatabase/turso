@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 use crate::ast;
 use rustc_hash::FxHashMap as HashMap;
@@ -10,7 +10,7 @@ use crate::function::Func;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::Schema;
 use crate::security::permission::{Action, Object, PermissionDenied};
-use crate::security::roles::RoleId;
+use crate::security::roles::{RoleId, UsageRole, UsageState};
 use crate::sync::Arc;
 use crate::util::normalize_ident;
 use crate::{AggregateClause, DatabaseCatalog, LimboError, Result, RwLock, SymbolTable};
@@ -50,10 +50,11 @@ pub(crate) struct CatalogContext<'a> {
     /// qualifier.
     search_order: crate::namespace::SearchOrder,
     /// The role that needs USAGE on a namespace of the main database to look
-    /// an object up in it, or None when no role does: the statement is the
-    /// engine's, or its role is a superuser. See
-    /// [`CatalogContext::limit_to_usable_namespaces`].
-    usage_role: Cell<Option<RoleId>>,
+    /// an object up in it, or none: the statement is the engine's, or its
+    /// role is a superuser. See
+    /// [`CatalogContext::limit_to_usable_namespaces`]. The typer of the
+    /// statement shares it, and a fork shares it.
+    usage_role: UsageRole,
 }
 
 /// How deep an expression may be after the calls of SQL functions in it
@@ -137,7 +138,7 @@ impl<'a> CatalogContext<'a> {
             database_scope: RefCell::new(None),
             has_temp_schema,
             search_order: qualifiers.search_order_targets(search_path),
-            usage_role: Cell::new(None),
+            usage_role: UsageRole::none(),
         }
     }
 
@@ -150,7 +151,7 @@ impl<'a> CatalogContext<'a> {
         let (schema, dialect) = (self.schema, self.dialect.clone());
         self.search_order
             .retain(|namespace| role_may_use_namespace(&*dialect, schema, *namespace, role));
-        self.usage_role.set(Some(role));
+        self.usage_role.set_statement_role(role);
     }
 
     /// Runs `f` with no USAGE checks, for an expression of a definition that
@@ -159,14 +160,15 @@ impl<'a> CatalogContext<'a> {
     pub(crate) fn without_usage_checks<T>(&self, f: impl FnOnce() -> T) -> T {
         let role = self.usage_role.replace(None);
         let result = f();
-        self.usage_role.set(role);
+        self.usage_role.replace(role);
         result
     }
 
-    /// The role whose USAGE on a namespace a lookup needs, None for none.
-    /// Replaced while the statement compiles something as the superuser.
-    pub(crate) fn replace_usage_role(&self, role: Option<RoleId>) -> Option<RoleId> {
-        self.usage_role.replace(role)
+    /// Sets the roles whose USAGE on a namespace a lookup needs, and returns
+    /// the ones before. [UsageState::NONE] while the statement compiles
+    /// something as the superuser.
+    pub(super) fn replace_usage_state(&self, state: UsageState) -> UsageState {
+        self.usage_role.replace_state(state)
     }
 
     /// The role whose USAGE on a namespace a name that the statement writes
@@ -207,7 +209,7 @@ impl<'a> CatalogContext<'a> {
             database_scope: RefCell::new(self.database_scope.borrow().clone()),
             has_temp_schema: self.has_temp_schema,
             search_order: self.search_order.clone(),
-            usage_role: Cell::new(self.usage_role.get()),
+            usage_role: self.usage_role.clone(),
         }
     }
 
