@@ -828,6 +828,16 @@ impl Dialect for PostgresDialect {
         crate::classes::row_security_policies(schema, namespace, name)
     }
 
+    fn policy_reading_column<'a>(
+        &self,
+        schema: &'a Schema,
+        namespace: NamespaceId,
+        table: &str,
+        column: &str,
+    ) -> Option<&'a str> {
+        crate::classes::policy_reading_column(schema, namespace, table, column)
+    }
+
     fn default_namespaces(&self) -> &'static [(NamespaceId, &'static str)] {
         &[(crate::namespace::PUBLIC_NAMESPACE, "public")]
     }
@@ -3529,19 +3539,23 @@ fn catalog_policies<'a>(conn: &Connection, schema: &'a Schema) -> Vec<CatalogPol
         let Some(table) = schema.get_btree_table(class.relnamespace, &class.relname) else {
             continue;
         };
-        let condition_text = |condition: &Option<ast::Expr>, written: &Option<String>| {
-            let (condition, written) = (condition.as_ref()?, written.as_ref()?);
-            Some(crate::policies::condition_text(
-                conn, condition, written, &table,
-            ))
-        };
+        let condition_text =
+            |condition: &Option<ast::Expr>, details: &Option<crate::policies::ConditionDetails>| {
+                let (condition, details) = (condition.as_ref()?, details.as_ref()?);
+                Some(crate::policies::condition_text(
+                    conn,
+                    condition,
+                    &details.sql,
+                    &table,
+                ))
+            };
         for (details, policy) in class.relpolicies.iter() {
             policies.push(CatalogPolicy {
                 namespace: class.relnamespace,
                 table_name: &class.relname,
                 policy,
-                qual: condition_text(&policy.using_expr, &details.using_sql),
-                with_check: condition_text(&policy.check_expr, &details.check_sql),
+                qual: condition_text(&policy.using_expr, &details.using),
+                with_check: condition_text(&policy.check_expr, &details.check),
             });
         }
     }
