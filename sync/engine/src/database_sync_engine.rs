@@ -6241,6 +6241,40 @@ mod tests {
         check_legacy_replica_pull(true);
     }
 
+    fn legacy_remote_db(dir: &std::path::Path, with_frames: bool) -> (Vec<u8>, Vec<u8>) {
+        let remote_path = dir.join("remote.db").to_str().unwrap().to_string();
+        let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+        let remote_db =
+            turso_core::Database::open_file(io.clone(), &remote_path, Arc::new(SqliteDialect))
+                .unwrap();
+        let remote_conn = remote_db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        remote_conn.wal_auto_actions_disable();
+        remote_conn
+            .execute("CREATE TABLE items(id INTEGER PRIMARY KEY, value TEXT)")
+            .unwrap();
+        remote_conn
+            .execute("INSERT INTO items VALUES (1, 'base')")
+            .unwrap();
+        remote_conn
+            .checkpoint(turso_core::CheckpointMode::Truncate {
+                upper_bound_inclusive: None,
+            })
+            .unwrap();
+        let base = std::fs::read(&remote_path).unwrap();
+        let frames = if with_frames {
+            remote_conn
+                .execute("INSERT INTO items VALUES (2, 'remote')")
+                .unwrap();
+            let wal = std::fs::read(format!("{remote_path}-wal")).unwrap();
+            wal[32..].to_vec()
+        } else {
+            Vec::new()
+        };
+        (base, frames)
+    }
+
     fn check_legacy_replica_pull(with_frames: bool) {
         for hint in [
             DatabaseSyncEngineProtocolVersion::V1,
@@ -6249,39 +6283,8 @@ mod tests {
             for remote_protocol in [RemotePullProtocol::Pages, RemotePullProtocol::Unknown] {
                 let dir = tempfile::tempdir().unwrap();
                 let main_path = dir.path().join("replica.db").to_str().unwrap().to_string();
-                let remote_path = dir.path().join("remote.db").to_str().unwrap().to_string();
                 let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
-                let remote_db = turso_core::Database::open_file(
-                    io.clone(),
-                    &remote_path,
-                    Arc::new(SqliteDialect),
-                )
-                .unwrap();
-                let remote_conn = remote_db
-                    .connect(ConnectOpts::new(SessionRole::Superuser))
-                    .unwrap();
-                remote_conn.wal_auto_actions_disable();
-                remote_conn
-                    .execute("CREATE TABLE items(id INTEGER PRIMARY KEY, value TEXT)")
-                    .unwrap();
-                remote_conn
-                    .execute("INSERT INTO items VALUES (1, 'base')")
-                    .unwrap();
-                remote_conn
-                    .checkpoint(turso_core::CheckpointMode::Truncate {
-                        upper_bound_inclusive: None,
-                    })
-                    .unwrap();
-                let base = std::fs::read(&remote_path).unwrap();
-                let frames = if with_frames {
-                    remote_conn
-                        .execute("INSERT INTO items VALUES (2, 'remote')")
-                        .unwrap();
-                    let wal = std::fs::read(format!("{remote_path}-wal")).unwrap();
-                    wal[32..].to_vec()
-                } else {
-                    Vec::new()
-                };
+                let (base, frames) = legacy_remote_db(dir.path(), with_frames);
                 let frame_count = frames.len() as u64 / super::WAL_FRAME_SIZE as u64;
                 assert_eq!(frames.len() % super::WAL_FRAME_SIZE, 0);
                 assert_eq!(frame_count > 0, with_frames);
