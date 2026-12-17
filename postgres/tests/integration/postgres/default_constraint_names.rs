@@ -6,12 +6,13 @@
 use crate::common::TempDatabase;
 use turso_pg::Connection;
 
-/// The table and the name of each FOREIGN KEY and CHECK constraint, in the
-/// order of the names.
+/// The table and the name of each FOREIGN KEY and CHECK constraint of a
+/// table, in the order of the names. The catalog also has the CHECK
+/// constraints of the domains of PostgreSQL, which belong to no table.
 fn constraint_names(conn: &Connection) -> Vec<String> {
     conn.query(
         "SELECT conrelid::regclass::text || '.' || conname FROM pg_constraint \
-         WHERE contype IN ('c', 'f') ORDER BY conname",
+         WHERE contype IN ('c', 'f') AND conrelid <> 0 ORDER BY conname",
     )
     .unwrap()
     .unwrap()

@@ -217,13 +217,14 @@ fn a_new_database_has_the_classes_table_and_ddl_maintains_it() {
     assert_eq!(t_namespace, 2200, "public is namespace 2200");
     assert_eq!(t_kind, "r");
     assert_eq!(t_owner, 0, "owned by the bootstrap superuser");
+    // The constraint of each index takes the oid after the index.
     assert_eq!(class_row(&conn, "t_pkey").unwrap().0, 16385);
-    assert_eq!(class_row(&conn, "t_name_key").unwrap().0, 16386);
+    assert_eq!(class_row(&conn, "t_name_key").unwrap().0, 16387);
 
     pg.execute("CREATE INDEX t_name ON t (name)").unwrap();
     assert_eq!(
         class_row(&conn, "t_name").unwrap(),
-        (16387, "t_name".to_string(), 2200, "i".to_string(), 0)
+        (16389, "t_name".to_string(), 2200, "i".to_string(), 0)
     );
 
     pg.execute("CREATE SEQUENCE s").unwrap();
@@ -1726,8 +1727,77 @@ fn an_oid_that_a_rolled_back_statement_took_is_not_given_again() {
     assert!(kept > rolled_back, "{kept} {rolled_back}");
 }
 
+#[test]
+fn constraints_keep_their_rows_and_oids_across_a_reopen() {
+    // GIVEN: tables with each kind of constraint, after the statements that
+    // change the rows of pg_constraint.
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE p (id int PRIMARY KEY, u int UNIQUE)")
+        .unwrap();
+    conn.execute("CREATE TABLE t (x int, a int REFERENCES p CHECK (a > 0), b int, CHECK (b > 0))")
+        .unwrap();
+    conn.execute("ALTER TABLE t ADD FOREIGN KEY (b) REFERENCES p (u) ON DELETE CASCADE")
+        .unwrap();
+    conn.execute("ALTER TABLE t DROP COLUMN x").unwrap();
+    conn.execute("ALTER TABLE t RENAME TO t2").unwrap();
+    let constraints = |conn: &turso_pg::PgConnection| {
+        conn.inner()
+            .prepare(
+                "SELECT oid, conname, contype, conrelid, conindid, confrelid, conkey::text, \
+                 confkey::text, pg_get_constraintdef(oid) FROM pg_constraint \
+                 WHERE conrelid IN ('p'::regclass, 't2'::regclass) ORDER BY oid",
+            )
+            .unwrap()
+            .run_collect_rows()
+            .unwrap()
+    };
+    let names = |rows: &[Vec<Value>]| -> Vec<String> {
+        rows.iter().map(|row| row[1].to_string()).collect()
+    };
+    let before = constraints(&conn);
+    assert_eq!(
+        names(&before),
+        [
+            "p_pkey",
+            "p_u_key",
+            "t_b_check",
+            "t_a_check",
+            "t_a_fkey",
+            "t_b_fkey"
+        ]
+    );
+
+    // WHEN: the database is opened again.
+    drop(conn);
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+
+    // THEN: each constraint has the row and the oid that it had.
+    assert_eq!(constraints(&conn), before);
+
+    // A statement after the reopen changes the rows that the load read, and
+    // the engine reports a foreign key by the name of its row.
+    conn.execute("ALTER TABLE t2 DROP COLUMN a").unwrap();
+    assert_eq!(
+        names(&constraints(&conn)),
+        ["p_pkey", "p_u_key", "t_b_check", "t_b_fkey"]
+    );
+    conn.inner().set_foreign_keys_enabled(true);
+    let error = conn.execute("INSERT INTO t2 VALUES (7)").unwrap_err();
+    assert_eq!(error.constraint_name.as_deref(), Some("t_b_fkey"));
+    conn.execute("CREATE TABLE later (id int PRIMARY KEY)")
+        .unwrap();
+    let later = oids_of(
+        &conn,
+        "SELECT oid FROM pg_constraint WHERE conrelid = 'later'::regclass",
+    );
+    let highest = before.iter().map(|row| row[0].as_int().unwrap()).max();
+    assert!(later[0] > highest.unwrap(), "{later:?} {highest:?}");
+}
+
 #[turso_macros::test(mvcc)]
-fn relations_and_policies_take_their_oids_from_one_counter(db: TempDatabase) {
+fn relations_constraints_and_policies_take_their_oids_from_one_counter(db: TempDatabase) {
     let conn = db.connect_postgres();
     conn.execute("CREATE TABLE t (id int PRIMARY KEY)").unwrap();
     conn.execute("CREATE POLICY p ON t USING (true)").unwrap();
@@ -1736,9 +1806,10 @@ fn relations_and_policies_take_their_oids_from_one_counter(db: TempDatabase) {
     let oids = oids_of(
         &conn,
         "SELECT oid FROM pg_class WHERE relname IN ('t', 't_pkey', 'u') \
+         UNION ALL SELECT oid FROM pg_constraint WHERE conrelid = 't'::regclass \
          UNION ALL SELECT oid FROM pg_policy ORDER BY 1",
     );
-    assert_eq!(oids, (16384..16384 + 4).collect::<Vec<i64>>());
+    assert_eq!(oids, (16384..16384 + 5).collect::<Vec<i64>>());
     assert_eq!(
         oids_of(
             &conn,

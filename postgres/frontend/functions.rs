@@ -256,7 +256,7 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
         "format_type"(FunctionArity::OneOf(&[1, 2]), true) => oid_arg(args, 0)?
             .map(|type_oid| format_type_in(connection, type_oid, typmod_arg(args, 1))),
         "pg_get_constraintdef"(FunctionArity::OneOf(&[1, 2]), false) => oid_arg(args, 0)?
-            .and_then(|oid| crate::catalog::pg_get_constraintdef(connection, oid)),
+            .and_then(|oid| crate::constraints::constraint_definition(connection, oid)),
         "pg_get_indexdef"(FunctionArity::OneOf(&[1, 3]), false) => {
             exec_pg_get_indexdef(connection, args)?
         },
@@ -2865,6 +2865,16 @@ fn exec_pg_get_expr(conn: &Connection, args: &[Register]) -> Result<Option<Strin
             if let Some(oid) = crate::attrdefs::default_reference(expression.as_str()) {
                 return Ok(crate::catalog::column_default_text(conn, oid));
             }
+            // The expression of a CHECK is stored as the oid of its
+            // constraint, and belongs to the table of that constraint.
+            if let Some(oid) = crate::constraints::check_expression(expression.as_str()) {
+                let Some(relation) = oid_arg(args, 1)? else {
+                    return Ok(None);
+                };
+                return Ok(crate::constraints::check_expression_text(
+                    conn, oid, relation,
+                ));
+            }
             // A condition of a policy is stored in a form that only the
             // frontend reads, as a pg_node_tree is. The form names the
             // table of the policy, so the relation argument is not used.
@@ -2872,7 +2882,7 @@ fn exec_pg_get_expr(conn: &Connection, args: &[Register]) -> Result<Option<Strin
                 return Ok(Some(text));
             }
 
-            // TursoPG stores conbin as rendered SQL, so the relation OID and pretty flag do not change the output.
+            // Any other text is shown as it is.
             Ok(Some(expression.as_str().to_string()))
         }
         Some(Value::Null) => Ok(None),

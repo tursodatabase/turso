@@ -54,8 +54,9 @@ use turso_ext::{
     ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode,
 };
 use turso_pg_catalog::{
-    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgDescription, PgEnum,
-    PgIndex, PgInitPrivs, PgNamespace, PgPolicy, PgSequence, RowObject, RowSink,
+    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgConstraint,
+    PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace, PgPolicy, PgSequence, RowObject,
+    RowSink,
 };
 use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
 
@@ -82,7 +83,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 8]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 9]> = LazyLock::new(|| {
     [
         // CREATE SCHEMA and DROP SCHEMA write it, and the schema loader
         // reads it.
@@ -108,6 +109,9 @@ static CATALOG_TABLES: LazyLock<[Catalog; 8]> = LazyLock::new(|| {
         // the column or its table write it, and the load of the schema
         // state reads it.
         Catalog::of::<PgAttrdef>(),
+        // The statements that create and drop a table, add a constraint or
+        // drop a column write it, and the load of the schema state reads it.
+        Catalog::of::<PgConstraint>(),
     ]
 });
 

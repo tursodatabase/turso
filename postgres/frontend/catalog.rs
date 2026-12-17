@@ -1,3 +1,4 @@
+use crate::constraints::{Constraint, ConstraintKind};
 use crate::functions::validate_pg_input;
 use crate::namespace::acl::{check_schema_usage, role_has_namespace_privilege};
 use crate::namespace::namespace_oid;
@@ -8,11 +9,10 @@ use crate::pg_type::{
 use crate::roles::predefined::{predefined_role_by_oid, predefined_role_oid, predefined_roles};
 use crate::roles::{connection_roles, schema_roles, Role, RoleCatalog};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
-use std::collections::BTreeSet;
 use std::fmt::{self, Debug, Display, Formatter, Write as _};
 use std::marker::PhantomData;
 use std::sync::Arc;
-use turso_core::ast::{self, NullsOrder, RefAct, SortOrder};
+use turso_core::ast::{self, NullsOrder, SortOrder};
 use turso_core::schema::type_key::TypeKey;
 use turso_core::schema::{ForeignKeyTargetProblem, RelationKind, TypeDef};
 use turso_core::{
@@ -25,8 +25,8 @@ use turso_core::{
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
     schema::{
-        BTreeTable, CheckConstraint, ForeignKey, Index, IndexColumn, Schema, Sequence, Table,
-        UniqueSet, AUTOINCREMENT_SEQ_PREFIX,
+        BTreeTable, ForeignKey, Index, IndexColumn, Schema, Sequence, Table, UniqueSet,
+        AUTOINCREMENT_SEQ_PREFIX,
     },
     security::policy::RowPolicy,
     security::roles::RoleId,
@@ -37,8 +37,8 @@ use turso_core::{
 use turso_core::{Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
 use turso_pg_catalog::{
-    CatalogTable, PgAttrdef, PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace, PgPolicy,
-    PgSequence,
+    CatalogTable, PgAttrdef, PgConstraint, PgDescription, PgEnum, PgIndex, PgInitPrivs,
+    PgNamespace, PgPolicy, PgSequence,
 };
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::role_keyword::RoleKeyword;
@@ -71,11 +71,6 @@ const WHOLE_OBJECT_COLUMN_NUMBER: i64 = 0;
 
 /// The name prefix of a table's automatic indexes.
 const PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX: &str = "sqlite_autoindex_";
-
-/// The first synthetic constraint oid. Constraints are not relations and
-/// have no stored oid, so theirs are positional; they start far above the
-/// catalog's relation oids, so they never meet one.
-const CONSTRAINT_OID_START: i64 = 1 << 30;
 
 #[derive(Debug, Default)]
 pub struct PostgresDialect {
@@ -1274,16 +1269,15 @@ impl DialectChecks for PostgresDialect {
             return Ok(());
         }
 
-        let parent = schema
-            .get_btree_table(namespace, &index.table_name)
-            .expect("an index belongs to a B-tree table");
-        let parent_oid =
-            stored_relation_oid(schema, namespace, parent.name.as_str()).unwrap_or(PG_INVALID_OID);
-        let parent_indexes = catalog_indexes_of(schema, namespace, &parent, parent_oid);
         let index_oid = stored_relation_oid(schema, namespace, index.name.as_str());
         let (depending, others): (Vec<_>, Vec<_>) = referencing.into_iter().partition(|key| {
-            foreign_key_index(&parent_indexes, parent_oid, key.fk, &parent)
-                .is_some_and(|used| Some(used.oid) == index_oid)
+            let used = crate::constraints::foreign_key_index_oid(
+                schema,
+                key.child_namespace,
+                key.child,
+                key.fk,
+            );
+            used.is_some() && used == index_oid
         });
         let target = format!(
             "index {}",
@@ -1715,26 +1709,6 @@ fn catalog_name_by_oid(oid: i64) -> Option<&'static str> {
         .map(|catalog| catalog.name)
 }
 
-/// Build a mapping from namespace and table name to OID for all user tables.
-fn table_oid_map(schema: &Schema) -> HashMap<(NamespaceId, String), i64> {
-    let mut map = HashMap::default();
-    for (namespace, name, _, oid) in user_tables_with_oids(schema) {
-        map.insert((namespace, name.to_string()), oid);
-    }
-    map
-}
-
-/// Convert a RefAct to its PostgreSQL single-character representation.
-fn ref_act_to_char(act: &RefAct) -> &'static str {
-    match act {
-        RefAct::NoAction => "a",
-        RefAct::Restrict => "r",
-        RefAct::Cascade => "c",
-        RefAct::SetNull => "n",
-        RefAct::SetDefault => "d",
-    }
-}
-
 // Each implemented virtual catalog is registered and given its pg_class
 // identity here. Empty compatibility modules use the separate path below.
 // The OIDs and kinds were checked against PostgreSQL 18 after initdb.
@@ -1747,9 +1721,10 @@ macro_rules! builtin_catalogs {
         pub(crate) const BUILTIN_CATALOGS: &[(i64, &str, RelationKind, bool)] = &[
             $(($table::CATALOG_OID, $name, RelationKind::$kind, $shared),)*
             // catalog_table registers the virtual tables for pg_attrdef,
-            // pg_description, pg_enum, pg_index, pg_init_privs, pg_namespace,
-            // pg_policy and pg_sequence.
+            // pg_constraint, pg_description, pg_enum, pg_index, pg_init_privs,
+            // pg_namespace, pg_policy and pg_sequence.
             (PgAttrdef::OID as i64, PgAttrdef::NAME, RelationKind::Table, false),
+            (PgConstraint::OID as i64, PgConstraint::NAME, RelationKind::Table, false),
             (PgDescription::OID as i64, PgDescription::NAME, RelationKind::Table, false),
             (PgEnum::OID as i64, PgEnum::NAME, RelationKind::Table, false),
             (PgIndex::OID as i64, PgIndex::NAME, RelationKind::Table, false),
@@ -1774,7 +1749,6 @@ builtin_catalogs! {
     (1261, "pg_auth_members", PgAuthMembersTable, Table, true),
     (2605, "pg_cast", PgCastTable, Table, false),
     (PG_CLASS_OID, "pg_class", PgClassTable, Table, false),
-    (2606, "pg_constraint", PgConstraintTable, Table, false),
     (1262, "pg_database", PgDatabaseTable, Table, true),
     (2608, "pg_depend", PgDependTable, Table, false),
     (12043, "pg_indexes", PgIndexesTable, View, false),
@@ -3947,238 +3921,23 @@ fn make_type_row(t: &PgTypeInfo) -> Vec<Value> {
 // pg_constraint
 // ──────────────────────────────────────────────────────────────────────
 
-#[derive(strum::EnumString, strum::IntoStaticStr)]
-enum ConstraintKind {
-    #[strum(serialize = "p")]
-    PrimaryKey,
-    #[strum(serialize = "u")]
-    Unique,
-    #[strum(serialize = "f")]
-    ForeignKey,
-    #[strum(serialize = "c")]
-    Check,
-}
-
-const PG_CONSTRAINT_SQL: &str = "CREATE TABLE pg_constraint (oid INTEGER, conname name, connamespace INTEGER, contype \"char\", condeferrable BOOLEAN, condeferred BOOLEAN, convalidated BOOLEAN, conrelid INTEGER, contypid INTEGER, conindid INTEGER, conparentid INTEGER, confrelid INTEGER, confupdtype \"char\", confdeltype \"char\", confmatchtype \"char\", conislocal BOOLEAN, coninhcount INTEGER, connoinherit BOOLEAN, conkey TEXT, confkey TEXT, conpfeqop TEXT, conppeqop TEXT, conffeqop TEXT, conexclop TEXT, conbin TEXT, tableoid INTEGER HIDDEN) STRICT";
-
-#[derive(Debug)]
-struct PgConstraintTable;
-
-impl SnapshotRows for PgConstraintTable {
-    const SCHEMA: &'static str = PG_CONSTRAINT_SQL;
-    /// Fixed PostgreSQL OID of pg_constraint, which describes primary keys,
-    /// unique constraints, foreign keys and checks.
-    /// Must match PostgreSQL for tableoid and pg_depend references used by pg_dump.
-    const TABLE_OID: Option<i64> = Some(Self::CATALOG_OID);
-    const ESTIMATED_COST: f64 = 100.0;
-    const ESTIMATED_ROWS: u32 = 50;
-
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
-        let schema = conn.current_schema();
-        let tbl_oid_map = table_oid_map(&schema);
-        let indexes = catalog_indexes(&schema);
-
-        catalog_constraints(&schema)
-            .map(|constraint| {
-                let table = constraint.table;
-                let table_name = table.name.as_str();
-                // table_oid_map has the names of the tables as
-                // Table::legacy_name gives them.
-                let table_oid = tbl_oid_map
-                    .get(&(constraint.namespace, table.name.key()))
-                    .copied()
-                    .unwrap_or(0);
-                let foreign_key = match constraint.source {
-                    ConstraintSource::ForeignKey(fk) => Some(fk),
-                    _ => None,
-                };
-                let parent = foreign_key.and_then(|fk| {
-                    schema.get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
-                });
-                let confrelid = foreign_key.map_or(0, |fk| {
-                    tbl_oid_map
-                        .get(&(fk.parent_namespace, fk.parent_table.key()))
-                        .copied()
-                        .unwrap_or(0)
-                });
-                let (conname, kind, conindid, conkey) = match constraint.source {
-                    ConstraintSource::RowidPrimaryKey => {
-                        let index = indexes
-                            .iter()
-                            .find(|index| index.table_oid == table_oid && index.primary)
-                            .expect("rowid primary keys have a catalog index");
-                        let conkey = column_numbers_text(
-                            Some(table),
-                            table
-                                .primary_key_columns
-                                .iter()
-                                .map(|(name, _)| name.as_str()),
-                        );
-                        (
-                            index.name.clone(),
-                            ConstraintKind::PrimaryKey,
-                            index.oid,
-                            Some(conkey),
-                        )
-                    }
-                    ConstraintSource::Unique(us) => {
-                        let primary = unique_set_is_primary_key(table, us);
-                        let conkey = column_numbers_text(
-                            Some(table),
-                            us.columns.iter().map(|c| c.name.as_str()),
-                        );
-                        let positions: Vec<usize> = us
-                            .columns
-                            .iter()
-                            .map(|c| {
-                                table
-                                    .get_column(&c.name)
-                                    .expect("constraint columns exist")
-                                    .0
-                            })
-                            .collect();
-                        let index = indexes
-                            .iter()
-                            .find(|index| {
-                                index.table_oid == table_oid
-                                    && index.unique
-                                    && index.for_constraint
-                                    && index.where_clause.is_none()
-                                    && index
-                                        .columns
-                                        .iter()
-                                        .all(|column| column.expression.is_none())
-                                    && index.primary == primary
-                                    && index
-                                        .columns
-                                        .iter()
-                                        .map(|column| column.position)
-                                        .eq(positions.iter().copied())
-                            })
-                            .expect("unique constraints have a catalog index");
-                        let kind = if primary {
-                            ConstraintKind::PrimaryKey
-                        } else {
-                            ConstraintKind::Unique
-                        };
-                        (index.name.clone(), kind, index.oid, Some(conkey))
-                    }
-                    ConstraintSource::ForeignKey(fk) => {
-                        let conname = foreign_key_name(table_name, fk);
-                        let conkey = column_numbers_text(
-                            Some(table),
-                            fk.child_columns.iter().map(String::as_str),
-                        );
-                        let conindid = parent
-                            .as_deref()
-                            .and_then(|parent| foreign_key_index(&indexes, confrelid, fk, parent))
-                            .map_or(0, |index| index.oid);
-                        (conname, ConstraintKind::ForeignKey, conindid, Some(conkey))
-                    }
-                    ConstraintSource::Check(chk) => {
-                        let conname = check_name(table_name, chk);
-                        let conkey = check_column_numbers_text(&chk.expr, table);
-                        (conname, ConstraintKind::Check, 0, conkey)
-                    }
-                };
-                let confkey = foreign_key.map(|fk| {
-                    column_numbers_text(
-                        parent.as_deref(),
-                        referenced_columns(fk, parent.as_deref()),
-                    )
-                });
-                let conbin = match constraint.source {
-                    ConstraintSource::Check(chk) => {
-                        Some(check_condition_text(conn, &chk.expr, table))
-                    }
-                    _ => None,
-                };
-                let deferred = i64::from(foreign_key.is_some_and(|fk| fk.deferred));
-                let (confupdtype, confdeltype, confmatchtype) = match foreign_key {
-                    Some(fk) => (
-                        Value::build_text(ref_act_to_char(&fk.on_update)),
-                        Value::build_text(ref_act_to_char(&fk.on_delete)),
-                        // MATCH SIMPLE
-                        Value::build_text("s"),
-                    ),
-                    None => (Value::Null, Value::Null, Value::Null),
-                };
-                let text_or_null =
-                    |text: Option<String>| text.map_or(Value::Null, Value::build_text);
-                let contype: &'static str = kind.into();
-                vec![
-                    Value::from_i64(constraint.oid),                      // oid
-                    Value::build_text(conname),                           // conname
-                    Value::from_i64(namespace_oid(constraint.namespace)), // connamespace
-                    Value::build_text(contype),                           // contype
-                    Value::from_i64(deferred),                            // condeferrable
-                    Value::from_i64(deferred),                            // condeferred
-                    Value::from_i64(1),                                   // convalidated
-                    Value::from_i64(table_oid),                           // conrelid
-                    Value::from_i64(0),                                   // contypid
-                    Value::from_i64(conindid),                            // conindid
-                    Value::from_i64(0),                                   // conparentid
-                    Value::from_i64(confrelid),                           // confrelid
-                    confupdtype,                                          // confupdtype
-                    confdeltype,                                          // confdeltype
-                    confmatchtype,                                        // confmatchtype
-                    Value::from_i64(1),                                   // conislocal
-                    Value::from_i64(0),                                   // coninhcount
-                    Value::from_i64(0),                                   // connoinherit
-                    text_or_null(conkey),                                 // conkey
-                    text_or_null(confkey),                                // confkey
-                    Value::Null,                                          // conpfeqop
-                    Value::Null,                                          // conppeqop
-                    Value::Null,                                          // conffeqop
-                    Value::Null,                                          // conexclop
-                    text_or_null(conbin),                                 // conbin
-                ]
-            })
-            .collect()
-    }
-}
-
 /// The names of the constraints of a namespace. Each name has the oids of
 /// the tables that have a constraint with the name. The name of a CHECK of
 /// a domain has no table.
 pub(crate) type ConstraintNames = HashMap<String, Vec<i64>>;
 
 /// The names of the constraints of the tables of the namespace `namespace`
-/// of the main database, as pg_constraint lists them. A statement that
-/// chooses or checks the name of a constraint needs only the names, not the
-/// rows of pg_constraint.
+/// of the main database, as the rows of pg_constraint have them.
 pub(crate) fn constraint_names(schema: &Schema, namespace: NamespaceId) -> ConstraintNames {
     let mut names = ConstraintNames::default();
-    let Some(classes) = crate::classes::class_catalog(schema) else {
-        return names;
-    };
-    for table in schema.tables(namespace) {
-        let Table::BTree(btree) = table.as_ref() else {
-            continue;
-        };
-        let Some(table_class) = classes.get_by_name(namespace, &table.legacy_name()) else {
-            continue;
-        };
-        let table_name = btree.name.as_str();
-        // The match has every source of a constraint, so that a new source
-        // must say where its name comes from.
-        let written = table_constraint_sources(btree).filter_map(|source| match source {
-            // A PRIMARY KEY or UNIQUE constraint has the name of its index.
-            ConstraintSource::RowidPrimaryKey | ConstraintSource::Unique(_) => None,
-            ConstraintSource::ForeignKey(fk) => Some(foreign_key_name(table_name, fk)),
-            ConstraintSource::Check(check) => Some(check_name(table_name, check)),
-        });
-        // The primary key index of a rowid table has no object in the schema.
-        let keys = classes
-            .indexes_of(table_class.oid)
-            .filter(|index| {
-                index.engine_name.as_deref().is_none_or(|engine_name| {
-                    engine_name.starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
-                })
-            })
-            .map(|index| index.relname.clone());
-        for name in keys.chain(written) {
-            names.entry(name).or_default().push(table_class.oid);
+    let namespace_oid = namespace_oid(namespace);
+    let constraints = crate::constraints::constraint_catalog(schema);
+    for constraint in constraints.into_iter().flat_map(|catalog| catalog.iter()) {
+        if constraint.namespace_oid == namespace_oid {
+            names
+                .entry(constraint.name.clone())
+                .or_default()
+                .push(constraint.table_oid);
         }
     }
     // FIXME(pg-catalog): pg_constraint has no rows for the CHECK constraints
@@ -4191,23 +3950,6 @@ pub(crate) fn constraint_names(schema: &Schema, namespace: NamespaceId) -> Const
         }
     }
     names
-}
-
-/// The name of the foreign key `fk` of the table `table_name` in
-/// pg_constraint.
-fn foreign_key_name(table_name: &str, fk: &ForeignKey) -> String {
-    fk.constraint_name
-        .clone()
-        .unwrap_or_else(|| crate::error::default_fk_constraint_name(table_name, &fk.child_columns))
-}
-
-/// The name of the CHECK constraint `check` of the table `table_name` in
-/// pg_constraint.
-fn check_name(table_name: &str, check: &CheckConstraint) -> String {
-    check
-        .name
-        .clone()
-        .unwrap_or_else(|| format!("{table_name}_check"))
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -4939,16 +4681,6 @@ struct RelationRow {
     kind: RelationKind,
 }
 
-struct ConstraintRow<'a> {
-    oid: i64,
-    kind: ConstraintKind,
-    table_oid: i64,
-    index_oid: i64,
-    referenced_table_oid: i64,
-    column_numbers: Option<&'a str>,
-    referenced_column_numbers: Option<&'a str>,
-}
-
 struct IndexRow {
     oid: i64,
     table_oid: i64,
@@ -4973,12 +4705,12 @@ impl SnapshotRows for PgDependTable {
 
     fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
         let mut rows = Vec::new();
-        let constraint_rows = PgConstraintTable::load_rows(conn);
-        let constraints = constraint_rows
-            .iter()
-            .map(Vec::as_slice)
-            .map(ConstraintRow::from_row);
-        let index_rows = catalog_indexes(&conn.current_schema());
+        let schema = conn.current_schema();
+        let constraints: Vec<&Constraint> = crate::constraints::constraint_catalog(&schema)
+            .into_iter()
+            .flat_map(|catalog| catalog.iter())
+            .collect();
+        let index_rows = catalog_indexes(&schema);
         let indexes = index_rows.iter().map(IndexRow::of);
         let relation_rows = PgClassTable::load_rows(conn);
         let relations = relation_rows
@@ -5013,7 +4745,7 @@ impl SnapshotRows for PgDependTable {
         // Other indexes have automatic dependencies on their indexed columns.
         for index in indexes.clone() {
             let columns = object_column_numbers(index.column_numbers.clone());
-            let constraint = constraints.clone().find(|constraint| {
+            let constraint = constraints.iter().find(|constraint| {
                 matches!(
                     constraint.kind,
                     ConstraintKind::PrimaryKey | ConstraintKind::Unique
@@ -5022,7 +4754,7 @@ impl SnapshotRows for PgDependTable {
             if let Some(constraint) = constraint {
                 rows.push(dependency_row(
                     ObjectAddress::whole::<PgClassTable>(index.oid),
-                    ObjectAddress::whole::<PgConstraintTable>(constraint.oid),
+                    ObjectAddress::constraint(constraint.oid),
                     DependencyKind::Internal,
                 ));
             } else {
@@ -5040,19 +4772,19 @@ impl SnapshotRows for PgDependTable {
         // Report constraints' dependencies on local columns and foreign-key references.
         for constraint in constraints {
             // Use automatic dependencies for local columns, or the whole table if none are listed.
-            for column_number in catalog_column_numbers(constraint.column_numbers) {
+            for column_number in object_column_numbers(constraint.columns.clone()) {
                 rows.push(dependency_row(
-                    ObjectAddress::whole::<PgConstraintTable>(constraint.oid),
+                    ObjectAddress::constraint(constraint.oid),
                     ObjectAddress::column(constraint.table_oid, column_number),
                     DependencyKind::Auto,
                 ));
             }
-            if constraint.referenced_table_oid != PG_INVALID_OID {
+            if let Some(reference) = &constraint.reference {
                 // Foreign keys have normal dependencies on their referenced columns.
-                for column_number in catalog_column_numbers(constraint.referenced_column_numbers) {
+                for column_number in object_column_numbers(reference.columns.clone()) {
                     rows.push(dependency_row(
-                        ObjectAddress::whole::<PgConstraintTable>(constraint.oid),
-                        ObjectAddress::column(constraint.referenced_table_oid, column_number),
+                        ObjectAddress::constraint(constraint.oid),
+                        ObjectAddress::column(reference.table_oid, column_number),
                         DependencyKind::Normal,
                     ));
                 }
@@ -5060,7 +4792,7 @@ impl SnapshotRows for PgDependTable {
                 // referenced key, which pg_constraint gives in conindid.
                 if constraint.index_oid != PG_INVALID_OID {
                     rows.push(dependency_row(
-                        ObjectAddress::whole::<PgConstraintTable>(constraint.oid),
+                        ObjectAddress::constraint(constraint.oid),
                         ObjectAddress::whole::<PgClassTable>(constraint.index_oid),
                         DependencyKind::Normal,
                     ));
@@ -5382,19 +5114,7 @@ fn view_rules(schema: &Schema) -> Vec<ViewRule<'_>> {
 }
 
 /// What is added to the oid of a view to make the oid of its `_RETURN` rule.
-/// The oids of relations stay below `CONSTRAINT_OID_START`.
 const VIEW_RULE_OID_OFFSET: i64 = 3 << 30;
-
-fn catalog_column_numbers(text: Option<&str>) -> Vec<i64> {
-    match text {
-        None => vec![WHOLE_OBJECT_COLUMN_NUMBER],
-        Some(text) => object_column_numbers(
-            text.split_ascii_whitespace()
-                .map(|column| column.parse().expect("catalog column numbers are integers"))
-                .collect(),
-        ),
-    }
-}
 
 /// The column numbers that the dependencies of an object name: each number
 /// of `columns` once, in order, or the whole object when there is none.
@@ -5429,6 +5149,14 @@ impl ObjectAddress {
         Self {
             catalog_oid: T::TABLE_OID.expect("dependency catalogs have OIDs"),
             object_oid,
+            column_number: WHOLE_OBJECT_COLUMN_NUMBER,
+        }
+    }
+
+    const fn constraint(constraint_oid: i64) -> Self {
+        Self {
+            catalog_oid: PgConstraint::OID as i64,
+            object_oid: constraint_oid,
             column_number: WHOLE_OBJECT_COLUMN_NUMBER,
         }
     }
@@ -5486,43 +5214,6 @@ impl RelationRow {
     }
 }
 
-impl<'a> ConstraintRow<'a> {
-    // Zero-based positions in PgConstraintTable's SQL column order.
-    const OID_COLUMN: usize = 0;
-    const KIND_COLUMN: usize = 3;
-    const TABLE_OID_COLUMN: usize = 7;
-    const INDEX_OID_COLUMN: usize = 9;
-    const REFERENCED_TABLE_OID_COLUMN: usize = 11;
-    const COLUMN_NUMBERS_COLUMN: usize = 18;
-    const REFERENCED_COLUMN_NUMBERS_COLUMN: usize = 19;
-
-    fn from_row(row: &'a [Value]) -> Self {
-        Self {
-            oid: row[Self::OID_COLUMN]
-                .as_int()
-                .expect("catalog OIDs are integers"),
-            kind: row[Self::KIND_COLUMN]
-                .to_text()
-                .expect("catalog constraint kinds are text")
-                .parse()
-                .expect("catalog constraint kinds are valid"),
-            table_oid: row[Self::TABLE_OID_COLUMN]
-                .as_int()
-                .expect("catalog OIDs are integers"),
-            index_oid: row[Self::INDEX_OID_COLUMN]
-                .as_int()
-                .expect("catalog OIDs are integers"),
-            referenced_table_oid: row[Self::REFERENCED_TABLE_OID_COLUMN]
-                .as_int()
-                .expect("catalog OIDs are integers"),
-            column_numbers: catalog_column_text(&row[Self::COLUMN_NUMBERS_COLUMN]),
-            referenced_column_numbers: catalog_column_text(
-                &row[Self::REFERENCED_COLUMN_NUMBERS_COLUMN],
-            ),
-        }
-    }
-}
-
 impl IndexRow {
     fn of(index: &CatalogIndex) -> Self {
         Self {
@@ -5530,14 +5221,6 @@ impl IndexRow {
             table_oid: index.table_oid,
             column_numbers: crate::indexes::indkey(index.key_positions()),
         }
-    }
-}
-
-fn catalog_column_text(value: &Value) -> Option<&str> {
-    match value {
-        Value::Null => None,
-        Value::Text(text) => Some(text.as_str()),
-        _ => unreachable!("catalog column lists are text or null"),
     }
 }
 
@@ -6191,146 +5874,6 @@ impl VirtualTable for PgGetTableDefTable {
 // pg_get_constraintdef / pg_get_indexdef helper functions
 // ──────────────────────────────────────────────────────────────────────
 
-/// Format a referential action character code to SQL clause text.
-fn ref_act_to_sql(code: &str) -> &'static str {
-    match code {
-        "c" => "CASCADE",
-        "n" => "SET NULL",
-        "d" => "SET DEFAULT",
-        "r" => "RESTRICT",
-        _ => "NO ACTION",
-    }
-}
-
-/// Look up a constraint by OID and return its definition string.
-pub(crate) fn pg_get_constraintdef(conn: &Connection, target_oid: i64) -> Option<String> {
-    let schema = conn.current_schema();
-    let constraint =
-        catalog_constraints(&schema).find(|constraint| constraint.oid == target_oid)?;
-    let btree = constraint.table;
-    let declared_column_list = |names: &mut dyn Iterator<Item = &str>| {
-        names
-            .map(|name| {
-                let (_, column) = btree.get_column(name).expect("constraint columns exist");
-                quote_identifier(&column.name)
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let def = match constraint.source {
-        ConstraintSource::RowidPrimaryKey => format!(
-            "PRIMARY KEY ({})",
-            declared_column_list(
-                &mut btree
-                    .primary_key_columns
-                    .iter()
-                    .map(|(name, _)| name.as_str())
-            )
-        ),
-        ConstraintSource::Unique(us) => {
-            let kw = if unique_set_is_primary_key(btree, us) {
-                "PRIMARY KEY"
-            } else {
-                "UNIQUE"
-            };
-            let col_names =
-                declared_column_list(&mut us.columns.iter().map(|column| column.name.as_str()));
-            format!("{kw} ({col_names})")
-        }
-        ConstraintSource::ForeignKey(fk) => {
-            let parent = schema.get_btree_table(fk.parent_namespace, fk.parent_table.as_str());
-            let child_cols =
-                constraint_column_list(Some(btree), fk.child_columns.iter().map(String::as_str));
-            let parent_cols = constraint_column_list(
-                parent.as_deref(),
-                referenced_columns(fk, parent.as_deref()),
-            );
-            let parent_name =
-                relation_name(conn, &schema, fk.parent_namespace, &fk.parent_table.key());
-            let mut def =
-                format!("FOREIGN KEY ({child_cols}) REFERENCES {parent_name}({parent_cols})");
-            let on_update = ref_act_to_char(&fk.on_update);
-            let on_delete = ref_act_to_char(&fk.on_delete);
-            if on_update != "a" {
-                def.push_str(&format!(" ON UPDATE {}", ref_act_to_sql(on_update)));
-            }
-            if on_delete != "a" {
-                def.push_str(&format!(" ON DELETE {}", ref_act_to_sql(on_delete)));
-            }
-            def
-        }
-        ConstraintSource::Check(chk) => {
-            format!("CHECK ({})", check_condition_text(conn, &chk.expr, btree))
-        }
-    };
-    Some(def)
-}
-
-/// A constraint that pg_constraint lists.
-struct CatalogConstraint<'a> {
-    /// The oid of the constraint in pg_constraint, pg_depend and
-    /// pg_get_constraintdef.
-    oid: i64,
-    /// The namespace of the table of the constraint.
-    namespace: NamespaceId,
-    /// The table of the constraint.
-    table: &'a Arc<BTreeTable>,
-    source: ConstraintSource<'a>,
-}
-
-/// The part of a table's schema that a constraint comes from.
-#[derive(Clone, Copy)]
-enum ConstraintSource<'a> {
-    /// The primary key of a table whose primary key is the rowid.
-    RowidPrimaryKey,
-    /// A PRIMARY KEY or UNIQUE constraint.
-    Unique(&'a UniqueSet),
-    ForeignKey(&'a ForeignKey),
-    Check(&'a CheckConstraint),
-}
-
-/// The constraints of the user tables. The order gives each constraint its
-/// oid, from `CONSTRAINT_OID_START` up: the tables in the order of
-/// [`user_tables_sorted`], and for each table the primary key of a rowid
-/// table, then its unique sets, its foreign keys and its checks.
-fn catalog_constraints(schema: &Schema) -> impl Iterator<Item = CatalogConstraint<'_>> {
-    user_tables_sorted(schema)
-        .into_iter()
-        .filter_map(|(namespace, _, table)| match table.as_ref() {
-            Table::BTree(btree) => Some((namespace, btree)),
-            _ => None,
-        })
-        .flat_map(|(namespace, table)| {
-            table_constraint_sources(table).map(move |source| (namespace, table, source))
-        })
-        .zip(CONSTRAINT_OID_START..)
-        .map(|((namespace, table, source), oid)| CatalogConstraint {
-            oid,
-            namespace,
-            table,
-            source,
-        })
-}
-
-/// The parts of the schema of `table` that its constraints come from: the
-/// primary key of a rowid table, then its unique sets, its foreign keys and
-/// its own checks, without the copies of the checks of a domain.
-fn table_constraint_sources(table: &BTreeTable) -> impl Iterator<Item = ConstraintSource<'_>> {
-    let rowid_primary_key = table
-        .get_rowid_alias_column()
-        .map(|_| ConstraintSource::RowidPrimaryKey);
-    rowid_primary_key
-        .into_iter()
-        .chain(table.unique_sets.iter().map(ConstraintSource::Unique))
-        .chain(
-            table
-                .foreign_keys
-                .iter()
-                .map(|fk| ConstraintSource::ForeignKey(fk)),
-        )
-        .chain(table.own_check_constraints().map(ConstraintSource::Check))
-}
-
 /// The names of the parent columns that foreign key `fk` references: the
 /// columns its REFERENCES clause names, or the primary key of `parent` when
 /// the clause names none. With no `parent` and no named columns, the list is
@@ -6352,90 +5895,22 @@ pub(crate) fn referenced_columns<'a>(
     }
 }
 
-/// The index of `parent` that the foreign key `fk` depends on, which
-/// pg_constraint gives in conindid. `parent_oid` is the oid of `parent`.
-///
-/// PostgreSQL chooses the index when it creates the foreign key. When the
-/// foreign key names no columns, it is the primary key index
-/// (transformFkeyGetPrimaryKey). Otherwise it is the first index in oid order
-/// that is unique, has no WHERE clause and no expressions, and has the
-/// referenced columns in any order (transformFkeyCheckAttrs). An index that
-/// is made later has a higher oid, so this function gives the index of the
-/// creation while that index exists.
-fn foreign_key_index<'a>(
-    indexes: &'a [CatalogIndex],
-    parent_oid: i64,
-    fk: &ForeignKey,
-    parent: &BTreeTable,
-) -> Option<&'a CatalogIndex> {
-    // FIXME(pg-constraint): PostgreSQL stores conindid in the pg_constraint
-    // row when it creates the foreign key. Turso stores no pg_constraint rows,
-    // so this function chooses the index again on each read, with the rules
-    // of the creation. A conindid stored at creation would replace it.
-    let mut parent_indexes = indexes.iter().filter(|index| index.table_oid == parent_oid);
-    if fk.parent_columns.is_empty() {
-        return parent_indexes.find(|index| index.primary);
-    }
-    let columns = fk
-        .parent_columns
-        .iter()
-        .map(|name| parent.get_column(name).map(|(pos, _)| pos))
-        .collect::<Option<BTreeSet<usize>>>()?;
-    parent_indexes
-        .filter(|index| {
-            index.unique
-                && index.where_clause.is_none()
-                && index.columns.len() == fk.parent_columns.len()
-                && index
-                    .columns
-                    .iter()
-                    .all(|column| column.expression.is_none())
-                && index
-                    .columns
-                    .iter()
-                    .map(|column| column.position)
-                    .collect::<BTreeSet<usize>>()
-                    == columns
-        })
-        .min_by_key(|index| index.oid)
-}
-
-/// The 1-based numbers of the columns `names` of `table`, separated by
-/// spaces, as pg_constraint's conkey and confkey show them. A column that
-/// `table` does not have, or any column when there is no `table`, is 0.
-fn column_numbers_text<'a>(
-    table: Option<&BTreeTable>,
-    names: impl IntoIterator<Item = &'a str>,
-) -> String {
-    names
-        .into_iter()
-        .map(|name| {
-            table
-                .and_then(|table| table.get_column(name))
-                .map(|(pos, _)| (pos + 1).to_string())
-                .unwrap_or_else(|| "0".to_string())
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 /// The conkey of a CHECK constraint with expression `expr` on `table`: the
 /// 1-based numbers of the columns that `expr` uses, each once, in the order
-/// that they first appear, separated by spaces. None when `expr` uses no
-/// column. PostgreSQL's StoreRelCheck sets conkey this way, so a CHECK
-/// written on one column but that uses others lists them all.
+/// that they first appear. PostgreSQL's StoreRelCheck sets conkey this way,
+/// so a CHECK written on one column but that uses others lists them all.
 /// `turso_core::schema::collect_column_dependencies_of_expr` does not fit:
 /// it returns a set, which loses the order of first use.
-fn check_column_numbers_text(expr: &ast::Expr, table: &BTreeTable) -> Option<String> {
+pub(crate) fn check_column_numbers(expr: &ast::Expr, table: &BTreeTable) -> Vec<i64> {
     let mut numbers = Vec::new();
     push_check_column_numbers(expr, table, &mut numbers);
-    (!numbers.is_empty()).then(|| numbers.join(" "))
+    numbers
 }
 
 /// Adds to `numbers` the 1-based number of each column of `table` that
 /// `expr` uses and that `numbers` does not hold yet, in the order in which
 /// PostgreSQL's analyzed expression tree holds them.
-fn push_check_column_numbers(expr: &ast::Expr, table: &BTreeTable, numbers: &mut Vec<String>) {
+fn push_check_column_numbers(expr: &ast::Expr, table: &BTreeTable, numbers: &mut Vec<i64>) {
     // FIXME(pg-catalog): PostgreSQL's make_row_comparison_op turns a row =
     // or <>, and make_row_distinct_op a row IS [NOT] DISTINCT FROM, into one
     // comparison per pair of fields. transformAExprIn does the same for each
@@ -6443,7 +5918,7 @@ fn push_check_column_numbers(expr: &ast::Expr, table: &BTreeTable, numbers: &mut
     // conkey follows that order. A row <, <=, > or >= stays a RowCompareExpr
     // with the rows as written, and a row in a pair stays one record. An
     // expression tree with PostgreSQL types would give this order directly.
-    let push_pairs = |lhs: &ast::Expr, rhs: &ast::Expr, numbers: &mut Vec<String>| {
+    let push_pairs = |lhs: &ast::Expr, rhs: &ast::Expr, numbers: &mut Vec<i64>| {
         let (ast::Expr::Parenthesized(lhs), ast::Expr::Parenthesized(rhs)) = (lhs, rhs) else {
             return false;
         };
@@ -6462,7 +5937,7 @@ fn push_check_column_numbers(expr: &ast::Expr, table: &BTreeTable, numbers: &mut
             | ast::Expr::Qualified(_, name)
             | ast::Expr::DoublyQualified(_, _, name) => {
                 if let Some((pos, _)) = table.get_column(name.as_str()) {
-                    let number = (pos + 1).to_string();
+                    let number = pos as i64 + 1;
                     if !numbers.contains(&number) {
                         numbers.push(number);
                     }
@@ -6578,26 +6053,14 @@ fn is_named(class: &crate::classes::RelationClass, name: &str) -> bool {
     class.relname == name
 }
 
-fn constraint_column_list<'a>(
-    table: Option<&BTreeTable>,
-    names: impl IntoIterator<Item = &'a str>,
-) -> String {
-    names
-        .into_iter()
-        .map(|name| {
-            let declared_name = table
-                .and_then(|table| table.get_column(name))
-                .map_or(name, |(_, column)| column.name.as_str());
-            quote_identifier(declared_name)
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 /// The text of a CHECK condition of `table` as PostgreSQL's `pg_get_expr`
 /// prints it. A condition with a form the printer does not know is shown as
 /// the engine's SQL.
-fn check_condition_text(conn: &Connection, condition: &ast::Expr, table: &BTreeTable) -> String {
+pub(crate) fn check_condition_text(
+    conn: &Connection,
+    condition: &ast::Expr,
+    table: &BTreeTable,
+) -> String {
     crate::deparse::condition_text(conn, condition, table)
         .unwrap_or_else(|| render_expr(conn, condition))
 }
@@ -6845,14 +6308,22 @@ pub(crate) struct CatalogIndex {
     name: String,
     columns: Vec<CatalogIndexColumn>,
     unique: bool,
-    primary: bool,
-    /// Whether the index belongs to a PRIMARY KEY or UNIQUE constraint.
-    for_constraint: bool,
+    pub(crate) primary: bool,
     /// The predicate, as the engine keeps it.
     where_clause: Option<Box<ast::Expr>>,
 }
 
 impl CatalogIndex {
+    /// The positions in the table of the key columns of a unique index
+    /// that has no WHERE clause and no expression: an index that a foreign
+    /// key can reference. None for any other index.
+    pub(crate) fn plain_unique_key(&self) -> Option<Vec<usize>> {
+        if !self.unique || self.where_clause.is_some() {
+            return None;
+        }
+        self.key_positions().collect()
+    }
+
     /// The position in the table of each key column, None for an
     /// expression.
     pub(crate) fn key_positions(&self) -> impl Iterator<Item = Option<usize>> + '_ {
@@ -7000,7 +6471,6 @@ fn catalog_index(
             }],
             unique: true,
             primary: true,
-            for_constraint: true,
             where_clause: None,
         };
     };
@@ -7048,7 +6518,6 @@ fn catalog_index(
             .collect(),
         unique: index.unique,
         primary,
-        for_constraint,
         where_clause: index.where_clause.clone(),
     }
 }
@@ -7490,7 +6959,6 @@ mod tests {
             "pg_tables",
             "pg_indexes",
             "pg_get_tabledef",
-            "pg_constraint",
             "pg_type",
             "pg_input_error_info",
             "pg_sequences",
