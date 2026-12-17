@@ -275,6 +275,7 @@ fn split_window_layer(
             written_name: None,
             contains_aggregates: false,
             values_type: None,
+            value_type: None,
             name_source: NameSource::Expression,
         });
     }
@@ -718,6 +719,7 @@ fn push_new_subquery_column(
         written_name: None,
         contains_aggregates,
         values_type: None,
+        value_type: None,
     });
 }
 

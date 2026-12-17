@@ -332,9 +332,9 @@ pub struct ProgramBuilder {
     explain: ExplainInfo,
     pub parameters: Parameters,
     pub(crate) result_columns: Vec<ResultSetColumn>,
-    /// What `Statement::get_column_type_info` reports for each result column. Only
-    /// filled in when custom types are enabled.
-    pub(crate) result_column_types: Vec<Option<crate::statement::ColumnTypeInfo>>,
+    /// What `Statement::get_column_type_info` reports for each result column.
+    /// None when no types were worked out for the statement.
+    pub(crate) result_column_types: Option<Vec<Option<crate::statement::ColumnTypeInfo>>>,
     /// The result columns of each SELECT of a compound query, which give the type of each column
     /// together. Empty for a query that is not compound.
     pub(crate) result_column_branches: Vec<Vec<ResultSetColumn>>,
@@ -434,13 +434,11 @@ pub struct ProgramBuilder {
     subprogram_depth: usize,
     /// The register that a [ast::Typed::CaseTest] node reads: the operand of
     /// the CASE, or the element of the array cast, that is compiled now.
-    #[allow(dead_code, reason = "the typed code of the translator reads it")]
     pub(crate) case_test_register: Option<usize>,
     /// The domains whose CHECK constraints are compiled now, the innermost
     /// last, each with the register of the value that its checks test. A
     /// [ast::Typed::CoerceToDomainValue] node reads the register of the last
     /// one.
-    #[allow(dead_code, reason = "the typed code of the translator reads it")]
     pub(crate) open_domains: Vec<(ast::TypeId, usize)>,
 }
 
@@ -959,7 +957,7 @@ impl ProgramBuilder {
             explain: ExplainInfo::default(),
             parameters: Parameters::new(),
             result_columns: Vec::new(),
-            result_column_types: Vec::new(),
+            result_column_types: None,
             result_array_decode: Vec::new(),
             result_column_branches: Vec::new(),
             table_references: TableReferences::new(vec![], vec![]),
@@ -1581,6 +1579,7 @@ impl ProgramBuilder {
             written_name: None,
             contains_aggregates: false,
             values_type: None,
+            value_type: None,
             name_source: NameSource::Expression,
         });
     }

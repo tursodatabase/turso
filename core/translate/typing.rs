@@ -153,6 +153,25 @@ impl Typing {
             "a result column of a statement with a typer has no type"
         );
     }
+
+    /// [crate::translate::collate::unify_values_columns].
+    #[allow(clippy::vec_box)]
+    pub(super) fn unify_values_columns(
+        &self,
+        values: &mut [Vec<Box<Expr>>],
+        result_columns: &mut [ResultSetColumn],
+        tables: &TableReferences,
+    ) -> Result<()> {
+        match &self.0 {
+            Some(typing) => crate::translate::collate::unify_values_columns(
+                values,
+                result_columns,
+                tables,
+                typing,
+            ),
+            None => Ok(()),
+        }
+    }
 }
 
 /// The typing of the statement that a resolver compiles, in a dialect that

@@ -168,15 +168,22 @@ pub fn process_returning_clause(
                     ),
                 };
 
-                result_columns.push(ResultSetColumn {
+                let column = ResultSetColumn {
                     expr: expr.as_ref().clone(),
                     alias,
                     implicit_column_name,
                     written_name: None,
                     contains_aggregates: false,
                     values_type: None,
+                    // The typer completed the list (bind_returning), so
+                    // it has the type.
+                    value_type: resolver.typing.value_type(expr, Some(&*table_references)),
                     name_source: NameSource::of(expr, Some(&*table_references)),
-                });
+                };
+                resolver
+                    .typing
+                    .assert_result_column_has_name(&column, table_references);
+                result_columns.push(column);
             }
             ast::ResultColumn::Star => {
                 let table = table_references
@@ -196,6 +203,11 @@ pub fn process_returning_clause(
                     };
 
                     result_columns.push(ResultSetColumn {
+                        // The typer gives a column node the type of its
+                        // column.
+                        value_type: resolver
+                            .typing
+                            .value_type(&column_expr, Some(&*table_references)),
                         expr: column_expr,
                         alias: Some(column.name.clone()),
                         implicit_column_name: None,

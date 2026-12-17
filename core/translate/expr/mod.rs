@@ -110,6 +110,7 @@ pub(super) use binding::bind_names_and_subqueries;
 pub(super) use binding::find_unqualified_column;
 pub(super) use binding::for_each_outer_read;
 pub(super) use binding::lookup_unqualified_column;
+pub(crate) use binding::Completion;
 pub use binding::{bind_and_rewrite_expr, BindScope};
 pub(crate) use columns::{emit_encoded_default, DefaultTarget};
 pub use columns::{emit_stored_column, emit_table_column};

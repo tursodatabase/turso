@@ -1560,15 +1560,15 @@ impl Statement {
     /// returned struct is `#[non_exhaustive]` so additional metadata can be
     /// added over time without breaking callers.
     pub fn get_column_type_info(&self, idx: usize) -> Result<Option<ColumnTypeInfo>> {
-        if !self.connection.experimental_custom_types_enabled() {
+        let Some(types) = &self.program.result_column_types else {
             return Err(LimboError::ParseError(
                 "get_column_type_info is not supported in SQLite mode".to_string(),
             ));
-        }
+        };
         if self.query_mode != QueryMode::Normal {
             return Ok(None);
         }
-        Ok(self.program.result_column_types.get(idx).cloned().flatten())
+        Ok(types.get(idx).cloned().flatten())
     }
 
     /// Returns the type affinity name of a result column (e.g., "INTEGER", "TEXT", "REAL", "BLOB", "NUMERIC").

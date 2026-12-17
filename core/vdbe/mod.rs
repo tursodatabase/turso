@@ -2590,7 +2590,9 @@ pub struct PreparedProgram {
     /// `Vdbe.bIsReader`.
     reads_database_file: bool,
     pub(crate) result_columns: Vec<ResultSetColumn>,
-    pub(crate) result_column_types: Vec<Option<crate::statement::ColumnTypeInfo>>,
+    /// What `Statement::get_column_type_info` reports for each result column.
+    /// None when no types were worked out for the statement.
+    pub(crate) result_column_types: Option<Vec<Option<crate::statement::ColumnTypeInfo>>>,
     result_array_decode: Vec<Option<Option<crate::types::TextOutput>>>,
     pub(crate) table_references: TableReferences,
     pub sql: String,

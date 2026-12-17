@@ -950,6 +950,37 @@ fn cast_values_column_to_dialect_type(
     Ok(true)
 }
 
+/// Gives the columns of a VALUES list their types in a dialect that types:
+/// the typer gives the values of each column their common type
+/// (transformValuesClause in PostgreSQL), and `result_columns`, the columns
+/// of the list, get that type.
+#[allow(clippy::vec_box)]
+pub(super) fn unify_values_columns(
+    values: &mut [Vec<Box<Expr>>],
+    result_columns: &mut [crate::translate::plan::ResultSetColumn],
+    table_references: &TableReferences,
+    typing: &crate::translate::typing::StatementTyping,
+) -> Result<()> {
+    for (column, result_column) in result_columns.iter_mut().enumerate() {
+        let mut inputs: Vec<&mut Expr> = values
+            .iter_mut()
+            .filter_map(|row| row.get_mut(column))
+            .map(|value| &mut **value)
+            .collect();
+        let tables = vec![Some(table_references); inputs.len()];
+        let common = typing.unify(&mut inputs, &tables, crate::dialect::UnifyPlace::Values)?;
+        for value in inputs {
+            typing.finish(
+                value,
+                crate::dialect::ExprPlace::ValuesRow,
+                Some(table_references),
+            )?;
+        }
+        result_column.value_type = Some(common);
+    }
+    Ok(())
+}
+
 /// The collation of a compound SELECT's ORDER BY term `column COLLATE name`,
 /// where `arms` are its SELECTs. The COLLATE applies to the column of every
 /// SELECT, so it is an error when any of them has a type that takes none, as

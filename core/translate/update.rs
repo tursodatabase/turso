@@ -856,6 +856,7 @@ fn build_update_from_select(
             implicit_column_name: None,
             written_name: None,
             values_type: None,
+            value_type: None,
             name_source: NameSource::Expression,
         });
     }

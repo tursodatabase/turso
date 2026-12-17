@@ -147,6 +147,10 @@ pub struct ResultSetColumn {
     /// placeholder in a VALUES list. It is boxed because few columns have
     /// it, and a prepared program keeps its result columns.
     pub(crate) values_type: Option<Box<ExprType>>,
+    /// The type of the column in a dialect that types, once the result list
+    /// is complete. In a set operation it is the common type of the column
+    /// in every arm.
+    pub(crate) value_type: Option<ast::ValueType>,
     /// What names the column when it has no alias. See [NameSource].
     pub(crate) name_source: NameSource,
 }
@@ -3655,6 +3659,28 @@ fn naming_select(plan: &Plan) -> (&[ResultSetColumn], &TableReferences) {
             unreachable!("DELETE/UPDATE plans cannot define query output columns")
         }
     }
+}
+
+/// The type that the typer of the statement gave each column of `columns`,
+/// the result columns of one query or of one statement. None when the
+/// columns have no types: the statement has no typer, and the rules of the
+/// engine type its results. A typer gives each result column its type
+/// ([crate::translate::typing::StatementTyping::finish_result_list]), so the
+/// columns have their types together or not at all.
+pub(super) fn result_value_types(columns: &[ResultSetColumn]) -> Option<Vec<ast::ValueType>> {
+    let typed = columns.first()?.value_type.is_some();
+    assert!(
+        columns
+            .iter()
+            .all(|column| column.value_type.is_some() == typed),
+        "the result columns of a query have their types together or not at all"
+    );
+    typed.then(|| {
+        columns
+            .iter()
+            .filter_map(|column| column.value_type)
+            .collect()
+    })
 }
 
 /// Make column names unique as SQLite's sqlite3ColumnsFromExprList() does.

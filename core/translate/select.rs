@@ -1508,20 +1508,45 @@ fn bind_result_columns(
                 // Take the name before binding replaces the identifier.
                 let written_name =
                     column_reference_name(&expr).map(|name| name.as_str().to_string());
+                let scan_before = scope.query.and_then(|query| query.set_returning_scan.get());
+                // No name can read the scan of a set-returning call.
+                let hidden_tables: Vec<ast::TableInternalId> = scope
+                    .hidden_tables
+                    .iter()
+                    .copied()
+                    .chain(scan_before)
+                    .collect();
                 bind_names_and_subqueries(
                     &mut expr,
                     Some(&mut plan.table_references),
                     &BindScope {
                         clause: SubqueryOrigin::SelectList,
+                        // The query completes its result list when all of
+                        // its clauses are bound.
+                        completion: crate::translate::expr::Completion::ByCaller,
                         never_evaluated: bind_as_never_evaluated,
                         computes_aggregates: true,
                         allows_windows: true,
+                        allows_set_returning: true,
+                        hidden_tables: &hidden_tables,
                         ..*scope
                     },
                     resolver,
                     binder,
                     connection,
                 )?;
+                let scan = scope.query.and_then(|query| query.set_returning_scan.get());
+                if let Some(scan) = scan.filter(|_| scan_before.is_none()) {
+                    // FIXME(pg-project-set): see bind_set_returning_call. A
+                    // call inside an expression needs the value of the call
+                    // for each row that it returns.
+                    if !matches!(&*expr, ast::Expr::Column { table, .. } if *table == scan) {
+                        return Err(crate::LimboError::NotSupported(
+                            "a set-returning function inside an expression of a select list is not supported"
+                                .to_string(),
+                        ));
+                    }
+                }
                 let contains_aggregates =
                     first_aggregate_without_over_clause(&expr, resolver)?.is_some();
                 let (alias, implicit_column_name, written_name) = match maybe_alias {
@@ -1549,7 +1574,7 @@ fn bind_result_columns(
                         (alias, None, written_name)
                     }
                 };
-                plan.result_columns.push(ResultSetColumn {
+                let column = ResultSetColumn {
                     alias,
                     implicit_column_name,
                     written_name,
@@ -1557,7 +1582,12 @@ fn bind_result_columns(
                     expr: *expr,
                     contains_aggregates,
                     values_type: None,
-                });
+                    value_type: None,
+                };
+                resolver
+                    .typing
+                    .assert_result_column_has_name(&column, &plan.table_references);
+                plan.result_columns.push(column);
             }
         }
     }
@@ -1794,6 +1824,7 @@ fn bind_values(
             written_name: None,
             contains_aggregates: false,
             values_type: None,
+            value_type: None,
             name_source: NameSource::Expression,
         });
     }
@@ -1811,20 +1842,34 @@ fn bind_values(
         connection,
     )?;
 
-    // The values of a column are one result, so they have one type.
-    // An INSERT converts each row to its target column, so its rows may differ in type.
+    // The values of a column are one result, so the typer of the statement
+    // gives them one type. An INSERT converts each value to its target
+    // column (transformInsertRow in PostgreSQL), so its rows get no common
+    // type.
     if !is_insert_source {
-        crate::translate::collate::cast_values_columns(&mut values, &table_references, resolver)?;
-        let context =
-            crate::translate::expr_context::ExprContext::new(Some(&table_references), resolver);
-        for column in 0..len {
-            crate::translate::collate::check_comparable_results(
-                values
-                    .iter()
-                    .filter_map(|row| row.get(column))
-                    .map(|v| v.as_ref()),
-                &context,
+        resolver.typing.unify_values_columns(
+            &mut values,
+            &mut result_columns,
+            &table_references,
+        )?;
+        if crate::translate::plan::result_value_types(&result_columns).is_none() {
+            // The values of a column are one result, so they have one type.
+            crate::translate::collate::cast_values_columns(
+                &mut values,
+                &table_references,
+                resolver,
             )?;
+            let context =
+                crate::translate::expr_context::ExprContext::new(Some(&table_references), resolver);
+            for column in 0..len {
+                crate::translate::collate::check_comparable_results(
+                    values
+                        .iter()
+                        .filter_map(|row| row.get(column))
+                        .map(|v| v.as_ref()),
+                    &context,
+                )?;
+            }
         }
     }
 

@@ -1129,6 +1129,7 @@ fn build_materialized_build_input_plan(
             written_name: None,
             contains_aggregates: false,
             values_type: None,
+            value_type: None,
             name_source: NameSource::Expression,
         }],
         MaterializedBuildInputMode::KeyPayload { num_keys, .. } => {
@@ -1145,6 +1146,7 @@ fn build_materialized_build_input_plan(
                     written_name: None,
                     contains_aggregates: false,
                     values_type: None,
+                    value_type: None,
                     name_source: NameSource::Expression,
                 });
             }
@@ -1172,6 +1174,7 @@ fn build_materialized_build_input_plan(
                     written_name: None,
                     contains_aggregates: false,
                     values_type: None,
+                    value_type: None,
                     name_source: NameSource::Expression,
                 });
             }

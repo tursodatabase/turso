@@ -979,6 +979,7 @@ fn try_rewrite_single_value_aggregate(
             written_name: None,
             contains_aggregates: false,
             values_type: None,
+            value_type: None,
             name_source: NameSource::Expression,
         });
     }
