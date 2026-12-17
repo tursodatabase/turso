@@ -524,9 +524,9 @@ pub(super) fn with_rowid_value(
     lit: Literal,
 ) -> Literal {
     let gap = KnownGap::MvccAssignsOtherRowids;
-    let is_rowid = column.primary_key
-        && column.data_type == DataType::Integer
-        && table.primary_key_columns().len() == 1;
+    let is_rowid = table
+        .rowid_alias()
+        .is_some_and(|rowid| rowid.name == column.name);
     if !matches!(lit, Literal::Null) || !is_rowid || !policy.avoids(gap) {
         return lit;
     }
@@ -973,6 +973,9 @@ pub(super) fn without_conflict_gap(
         ConflictClause::Replace if sqlite_may_keep_orphan(schema, table) => {
             KnownGap::ReplaceOrUpsertSkipsCheckInSqlite
         }
+        ConflictClause::Replace if replace_may_fail_on_later_unique_index(schema, table, write) => {
+            KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite
+        }
         ConflictClause::Ignore if table.strict && write == Write::Insert => {
             KnownGap::StrictTypeCheckBeforeRowidConflict
         }
@@ -1010,6 +1013,48 @@ pub(super) fn sqlite_may_keep_orphan(schema: &Schema, table: &Table) -> bool {
         .iter()
         .any(|fk| fk.on_delete == FkAction::SetNull || fk.on_update == FkAction::SetNull);
     references_changed || (sets_null && changed.iter().any(|t| schema.has_trigger(t)))
+}
+
+/// Whether a REPLACE write to `table` can show
+/// [`KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite`]: the
+/// write is an UPDATE of a table that can show the gap, or a table whose
+/// rows the write can change has a trigger and some table can show the gap.
+/// An UPDATE in the body of a trigger uses the conflict clause of the outer
+/// statement, and the schema does not record which tables a trigger writes.
+fn replace_may_fail_on_later_unique_index(schema: &Schema, table: &Table, write: Write) -> bool {
+    (write == Write::Update && later_unique_index_may_fail(schema, table))
+        || (tables_changed_by_write(schema, table)
+            .iter()
+            .any(|t| schema.has_trigger(t))
+            && schema
+                .tables
+                .iter()
+                .any(|t| later_unique_index_may_fail(schema, t)))
+}
+
+/// Whether UPDATE OR REPLACE of `table` can show
+/// [`KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite`]: the
+/// table has two or more UNIQUE indexes, and a foreign key whose ON UPDATE
+/// action is not NO ACTION references it. An INTEGER PRIMARY KEY is the
+/// rowid, not an index, so it does not count.
+fn later_unique_index_may_fail(schema: &Schema, table: &Table) -> bool {
+    let referenced_with_update_action = schema
+        .tables
+        .iter()
+        .flat_map(|child| &child.foreign_keys)
+        .any(|fk| {
+            fk.on_update != FkAction::NoAction
+                && schema
+                    .parent_of(fk)
+                    .is_some_and(|parent| same_table(parent, table))
+        });
+    let rowid = table.rowid_alias();
+    let unique_indexes = schema
+        .candidate_keys(table)
+        .iter()
+        .filter(|key| !matches!((key.as_slice(), rowid), ([name], Some(r)) if *name == r.name))
+        .count();
+    referenced_with_update_action && unique_indexes >= 2
 }
 
 /// The tables whose rows a write to `table` can change: `table` itself, and

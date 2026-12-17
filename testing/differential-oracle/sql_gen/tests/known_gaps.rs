@@ -587,6 +587,97 @@ fn upserts_do_nothing_where_sqlite_skips_a_set_null_check_while_the_gap_is_avoid
 }
 
 #[test]
+fn no_update_or_replace_of_a_parent_with_two_unique_indexes_while_the_gap_is_avoided() {
+    // `t` has two UNIQUE indexes besides its INTEGER PRIMARY KEY, and a key
+    // with an ON UPDATE action references it.
+    let parent = Table::new(
+        "t",
+        vec![
+            ColumnDef::new("a", DataType::Integer).primary_key(),
+            ColumnDef::new("d", DataType::Integer).unique(),
+            ColumnDef::new("b", DataType::Integer),
+        ],
+    )
+    .with_unique_key(vec!["a".to_string(), "b".to_string()]);
+    let child = |on_update| {
+        let columns = vec![
+            ColumnDef::new("id", DataType::Integer).primary_key(),
+            ColumnDef::new("x", DataType::Integer),
+        ];
+        Table::new("c", columns).with_foreign_key(ForeignKey {
+            columns: vec!["x".to_string()],
+            parent_database: None,
+            parent_table: "t".to_string(),
+            parent_columns: vec!["d".to_string()],
+            on_delete: FkAction::NoAction,
+            on_update,
+            deferred: false,
+        })
+    };
+    let gap = KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite;
+    let replaces = |on_update, avoided| {
+        let schema = SchemaBuilder::new()
+            .table(parent.clone())
+            .table(child(on_update))
+            .build();
+        let mut policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default()
+        };
+        policy.update_config.or_replace_probability = 1.0;
+        let (statements, count) = generate_all(
+            &schema,
+            policy,
+            gap,
+            sql_gen::generate::stmt::generate_update,
+        );
+        let written = statements
+            .iter()
+            .filter(|stmt| stmt.to_string().starts_with("UPDATE OR REPLACE t "))
+            .count();
+        (written, count)
+    };
+
+    let (written, count) = replaces(FkAction::Cascade, AvoidedGaps::all());
+    assert_eq!(written, 0);
+    assert!(count > 0);
+    let mut all_but_gap = AvoidedGaps::all();
+    all_but_gap.remove(gap);
+    assert!(replaces(FkAction::Cascade, all_but_gap).0 > 0);
+    // A NO ACTION key does not show the gap, so nothing is avoided.
+    assert!(replaces(FkAction::NoAction, AvoidedGaps::all()).0 > 0);
+
+    // An UPDATE in a trigger on `c` uses the OR REPLACE of the INSERT that
+    // fires it, so INSERT OR REPLACE into `c` can show the gap too.
+    let inserts = |avoided| {
+        let schema = SchemaBuilder::new()
+            .table(parent.clone())
+            .table(child(FkAction::Cascade))
+            .trigger(Trigger::new("c_trigger", "c"))
+            .build();
+        let mut policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default()
+        };
+        policy.insert_config.or_replace_probability = 1.0;
+        let (statements, _) = generate_all(
+            &schema,
+            policy,
+            gap,
+            sql_gen::generate::stmt::generate_insert,
+        );
+        statements
+            .iter()
+            .filter(|stmt| stmt.to_string().starts_with("INSERT OR REPLACE INTO c "))
+            .count()
+    };
+    assert_eq!(inserts(AvoidedGaps::all()), 0);
+    let mut all_but_gap = AvoidedGaps::all();
+    all_but_gap.remove(gap);
+    assert!(inserts(all_but_gap) > 0);
+}
+
+#[test]
 fn mvcc_inserts_write_the_rowid_while_the_gap_is_avoided() {
     let schema = SchemaBuilder::new()
         .table(Table::new(
