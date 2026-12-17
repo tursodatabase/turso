@@ -1111,7 +1111,7 @@ pub struct HashCtx {
     /// None if payload optimization is not used for this hash join.
     pub payload_start_reg: Option<usize>,
     /// Payload stored in the hash table, in register order from `payload_start_reg`.
-    pub payload: HashPayload,
+    pub(crate) payload: HashPayload,
     pub build_table_cursor_id: Option<CursorID>,
     pub join_type: HashJoinType,
     /// Gosub register for the inner-loop subroutine wrapping subsequent tables.
@@ -1135,19 +1135,19 @@ pub struct HashCtx {
 /// the probe and a materialized build input all use this layout, so it is
 /// kept in one place.
 #[derive(Debug, Clone, Default)]
-pub struct HashPayload {
+pub(crate) struct HashPayload {
     /// Column references stored in the payload, in order. These references
     /// may point at multiple tables when a build input was materialized from
     /// a join prefix.
-    pub columns: Vec<MaterializedColumnRef>,
+    pub(crate) columns: Vec<MaterializedColumnRef>,
     /// Indexes into `columns` of the values whose text subtype the hash table
     /// stores. See [payload_subtype_indexes].
-    pub subtypes: Vec<usize>,
+    pub(crate) subtypes: Vec<usize>,
 }
 
 impl HashPayload {
     /// Number of payload registers: the values, then the saved subtypes.
-    pub fn num_regs(&self) -> usize {
+    pub(crate) fn num_regs(&self) -> usize {
         self.columns.len() + self.subtypes.len()
     }
 }

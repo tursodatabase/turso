@@ -205,9 +205,18 @@ fn emit_query_loops<'a>(
         t_ctx.reg_nonagg_emit_once_flag = Some(flag);
     }
 
-    // Allocate registers for result columns
+    // Allocate registers for result columns (plus trailing subtype slots for
+    // materialized ephemeral tables that save text subtypes via GetSubtype).
     if t_ctx.reg_result_cols_start.is_none() {
-        t_ctx.reg_result_cols_start = Some(program.alloc_registers(plan.result_columns.len()));
+        let extra_subtype_regs = match &plan.query_destination {
+            QueryDestination::EphemeralTable {
+                subtype_columns, ..
+            } => subtype_columns.len(),
+            _ => 0,
+        };
+        t_ctx.reg_result_cols_start =
+            Some(program.alloc_registers(plan.result_columns.len() + extra_subtype_regs));
+
         program.reg_result_cols_start = t_ctx.reg_result_cols_start
     }
 
@@ -1178,23 +1187,14 @@ fn build_materialized_build_input_plan(
                     name_source: NameSource::Expression,
                 });
             }
-            // The record loses the text subtype of a virtual generated column,
-            // so store subtype(column) after the payload values. The hash build
-            // reads it into the subtype registers of the hash table payload.
-            // subtype(column) computes the column a second time; only virtual
-            // generated columns pay for that.
-            for &i in payload.subtypes.iter() {
-                let value = result_columns[*num_keys + i].expr.clone();
-                result_columns.push(ResultSetColumn {
-                    expr: subtype_call(value),
-                    alias: None,
-                    implicit_column_name: None,
-                    written_name: None,
-                    contains_aggregates: false,
-                    values_type: None,
-                });
-            }
+
             result_columns
+        }
+    };
+    let subtype_columns = match mode {
+        MaterializedBuildInputMode::RowidOnly => Vec::new(),
+        MaterializedBuildInputMode::KeyPayload { num_keys, payload } => {
+            payload.subtypes.iter().map(|&i| *num_keys + i).collect()
         }
     };
 
@@ -1229,6 +1229,7 @@ fn build_materialized_build_input_plan(
                 },
                 MaterializedBuildInputMode::KeyPayload { .. } => EphemeralRowidMode::Auto,
             },
+            subtype_columns,
         },
         distinctness: Distinctness::NonDistinct,
         values: vec![],
@@ -1245,22 +1246,6 @@ fn build_materialized_build_input_plan(
     prune_join_order_for_materialized_inputs(&mut materialize_plan, materialized_build_inputs)?;
 
     Ok(materialize_plan)
-}
-
-/// The built-in `subtype(arg)` call.
-fn subtype_call(arg: Expr) -> Expr {
-    Expr::FunctionCall {
-        name: ast::Name::exact("subtype".to_string()),
-        distinctness: None,
-        args: vec![Box::new(arg)],
-        order_by: vec![],
-        within_group: vec![],
-        filter_over: ast::FunctionTail {
-            filter_clause: None,
-            over_clause: None,
-        },
-        schema_expr: Default::default(),
-    }
 }
 
 fn subquery_reads_only_tables_in(

@@ -9,7 +9,7 @@ use crate::translate::plan::ColumnUsedMask;
 #[derive(Debug, Clone)]
 /// Payload layout metadata recorded during hash-build planning or reuse.
 pub(super) struct HashBuildPayloadInfo {
-    pub payload: HashPayload,
+    pub(super) payload: HashPayload,
     pub key_affinities: String,
     pub use_bloom_filter: bool,
     pub bloom_filter_cursor_id: CursorID,

@@ -885,6 +885,28 @@ fn test_spilled_materialized_hash_join_keeps_json_subtype() {
          WHERE c.r OR a.s",
         &[2572, 2572],
     );
+    // The materialized build input must save the virtual column's subtype via
+    // GetSubtype on the already-evaluated register rather than synthesizing a
+    // SQL `subtype(...)` function call (which fails in PostgreSQL, can be
+    // shadowed by a UDF, and evaluates the generated column twice).
+    let explain = conn
+        .prepare(
+            "EXPLAIN SELECT count(*), sum(json_array(a.v) = '[' || a.v || ']')
+             FROM a RIGHT JOIN d JOIN b ON a.k = b.k JOIN c ON b.k = c.u
+             WHERE c.r OR a.s",
+        )
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    let explain_text = format!("{explain:?}");
+    assert!(
+        !explain_text.contains("subtype(") && !explain_text.contains("\"subtype\""),
+        "materialized build input must not synthesize SQL subtype() calls: {explain_text}"
+    );
+    assert!(
+        explain_text.contains("GetSubtype"),
+        "materialized build input should save virtual column subtypes via GetSubtype"
+    );
 }
 
 /// Runs `sql` with a 32KB hash budget, checks its one row, and checks that

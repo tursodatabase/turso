@@ -2098,6 +2098,7 @@ pub(crate) fn write_set_plan(
             cursor_id,
             table: scratch_table,
             rowid_mode: EphemeralRowidMode::FromResultColumns { skip_null_key },
+            subtype_columns: Vec::new(),
         },
         offset: None,
         contains_constant_false_condition: false,
