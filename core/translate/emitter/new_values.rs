@@ -61,6 +61,17 @@ pub(crate) fn emit_input_conversion(
     sources: &[CastSource],
 ) -> Result<()> {
     if table.is_strict {
+        // The typer of a statement converts each value to the type of its
+        // column when the statement is bound (StatementTyper::assign). It
+        // has no rule for the cast and the type check of a STRICT table.
+        // What holds this: the frontend that types makes no STRICT table
+        // for a user, and it refuses INSERT, UPDATE and DELETE on its own
+        // STRICT catalog tables by the name of the target of the statement.
+        // Not proven: that no trigger and no foreign key action of a typed
+        // statement writes a STRICT table.
+        resolver.typing.assert_untyped(
+            "a statement with a typer writes no STRICT table: its dialect makes none, and it refuses a write to a table of the engine",
+        );
         let only_columns = match values {
             StatementValues::Stored => return Ok(()),
             StatementValues::All => None,
@@ -98,6 +109,9 @@ pub(crate) fn emit_input_conversion(
         .iter()
         .filter(|column| !column.is_virtual_generated())
         .map(|column| column.affinity());
+    // A column with a type of a dialect has no affinity
+    // (Column::set_value_type): the typer of the statement converted its
+    // value when the statement was bound.
     if affinities
         .clone()
         .all(|affinity| affinity == Affinity::Blob)

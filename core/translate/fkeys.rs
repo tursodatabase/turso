@@ -14,7 +14,8 @@ use crate::translate::emitter::{
 };
 use crate::translate::expr::expr_type::column_custom_type_of;
 use crate::translate::expr::{
-    emit_constraint_values_output, emit_stored_column, translate_expr, BindScope,
+    emit_constraint_values_output, emit_stored_column, translate_expr,
+    translate_expr_no_constant_opt, BindScope, NoConstantOptReason,
 };
 use crate::translate::plan::ColumnMask;
 use crate::turso_assert;
@@ -1973,17 +1974,33 @@ fn generate_fk_action_stmt(
     // `child_col1 = ?1 AND child_col2 = ?2 ...`. As in SQLite's
     // `fkActionTrigger`, the OLD key value is the left operand of each `=`,
     // so the collation and the affinity of its parameter decide the
-    // comparison.
+    // comparison. In a dialect that types, the parameter has the type of the
+    // parent key column.
     let mut conditions: Option<Expr> = None;
 
     for (i, (column, child_col)) in fk_ref.columns.iter().zip(child_cols.iter()).enumerate() {
-        let condition = Expr::Binary(
-            Box::new(Expr::Parameter(action_old_key_parameter(
-                fk_ref, column, i, schema,
-            )?)),
-            ast::Operator::Equals,
-            Box::new(action_child_key(column, child_col)),
-        );
+        let condition = match typed_key_parameter(&fk_ref.parent_table, column.parent.pos, i + 1) {
+            // FIXME(pg-catalog): PostgreSQL compares with the operator that
+            // pg_constraint stores for the key (conpfeqop), which
+            // ri_GenerateQual writes as `$1 OPERATOR(pg_catalog.=) col`.
+            // Here the typer resolves `=` for the types of the parameter and
+            // the column. The typer refuses a key with an action when that
+            // `=` is another operator than pfeqop (see
+            // DialectTyper::foreign_key_comparison). An operator node of
+            // pfeqop replaces this.
+            Some(parameter) => Expr::Unresolved(Box::new(ast::Unresolved::Operator {
+                name: ast::OperatorName::unqualified("="),
+                left: Some(Expr::Parameter(parameter)),
+                right: action_child_key(column, child_col),
+            })),
+            None => Expr::Binary(
+                Box::new(Expr::Parameter(action_old_key_parameter(
+                    fk_ref, column, i, schema,
+                )?)),
+                ast::Operator::Equals,
+                Box::new(action_child_key(column, child_col)),
+            ),
+        };
         conditions = Some(match conditions {
             None => condition,
             Some(conditions) => Expr::Binary(
@@ -2026,13 +2043,23 @@ fn generate_fk_action_stmt(
                     // action assigns it to the child column with the
                     // dialect's cast, as PostgreSQL does.
                     let column = &fk_ref.columns[i];
+                    let index = child_cols.len() + i + 1;
 
-                    Expr::Parameter(ast::Parameter::for_column(
-                        fk_param(child_cols.len() + i + 1),
-                        action_parameter_type(&fk_ref.parent_table, column.parent.pos, schema)?,
-                        None,
-                        false,
-                    ))
+                    Expr::Parameter(
+                        match typed_key_parameter(&fk_ref.parent_table, column.parent.pos, index) {
+                            Some(parameter) => parameter,
+                            None => ast::Parameter::for_column(
+                                fk_param(index),
+                                action_parameter_type(
+                                    &fk_ref.parent_table,
+                                    column.parent.pos,
+                                    schema,
+                                )?,
+                                None,
+                                false,
+                            ),
+                        },
+                    )
                 }
                 RefAct::SetDefault => fk_ref
                     .child_table
@@ -2097,6 +2124,21 @@ fn action_old_key_parameter(
         custom_type,
         collation.as_deref(),
         column.parent.is_rowid,
+    ))
+}
+
+/// The parameter with 1-based number `index` that holds a key value of the
+/// column at `pos` of `table` in a dialect that types: a value of the type of
+/// the column, as PostgreSQL gives the query of an action a parameter of the
+/// type of each parent key column. None in a dialect that does not type.
+fn typed_key_parameter(table: &BTreeTable, pos: usize, index: usize) -> Option<ast::Parameter> {
+    let value_type = table.columns()[pos].value_type()?;
+    Some(ast::Parameter::for_typed_column(
+        fk_param(index),
+        ast::DialectType {
+            id: value_type.ty.id,
+            modifier: ast::TypeMod::NONE,
+        },
     ))
 }
 
@@ -2813,8 +2855,8 @@ pub(super) fn emit_child_key_in_parent_form(
             ForeignKeyComparison::CastChild { to } => {
                 emit_child_value_cast(program, resolver, child_table, column, to, reg, reg)?;
             }
-            ForeignKeyComparison::CastChildToType { .. } => {
-                unreachable!("the typed path of the translator is not wired yet")
+            ForeignKeyComparison::CastChildToType { to } => {
+                emit_typed_child_value_cast(program, resolver, child_table, column, to, reg, reg)?;
             }
         }
     }
@@ -2847,8 +2889,10 @@ pub(super) fn emit_child_value_in_parent_form(
             emit_child_value_cast(program, resolver, child_table, column, to, src, dest)?;
             Ok(dest)
         }
-        ForeignKeyComparison::CastChildToType { .. } => {
-            unreachable!("the typed path of the translator is not wired yet")
+        ForeignKeyComparison::CastChildToType { to } => {
+            let dest = program.alloc_register();
+            emit_typed_child_value_cast(program, resolver, child_table, column, to, src, dest)?;
+            Ok(dest)
         }
     }
 }
@@ -2872,8 +2916,10 @@ fn emit_child_value_in_search_form(
             emit_child_value_cast(program, resolver, child_table, column, to, src, dest)?;
             Ok(dest)
         }
-        ForeignKeyComparison::CastChildToType { .. } => {
-            unreachable!("the typed path of the translator is not wired yet")
+        ForeignKeyComparison::CastChildToType { to } => {
+            let dest = program.alloc_register();
+            emit_typed_child_value_cast(program, resolver, child_table, column, to, src, dest)?;
+            Ok(dest)
         }
     }
 }
@@ -2955,6 +3001,48 @@ fn emit_conversion_call(
         reg: dest,
         target_pc: no_match,
     });
+}
+
+/// Casts the child key value of `column` in `src` into `dest`, which can be
+/// `src`, to the type `to` with the cast of the typer (see
+/// [ForeignKeyComparison::CastChildToType]).
+fn emit_typed_child_value_cast(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    child_table: &BTreeTable,
+    column: &ForeignKeyColumn,
+    to: &ast::Type,
+    src: usize,
+    dest: usize,
+) -> Result<()> {
+    let typing = resolver.typing.typed();
+    // The register holds a stored value of the child column, so the cast
+    // reads it as a value of the type of that column.
+    let child_type = child_table.columns()[column.child_pos]
+        .value_type()
+        .expect("each column of a table of a dialect that types has a type");
+    let mut cast = Expr::Cast {
+        expr: Box::new(Expr::Typed(Box::new(ast::Typed::ExecParam {
+            register: src,
+            ty: child_type.ty,
+            collation: child_type.collation,
+        }))),
+        type_name: Some(to.clone()),
+    };
+    typing.type_node(&mut cast, None)?;
+    typing.finish(&mut cast, crate::dialect::ExprPlace::Result, None)?;
+    // An ExecParam is a constant of the statement, but `src` holds the value
+    // of the current row, so the cast must not move to the start of the
+    // program.
+    translate_expr_no_constant_opt(
+        program,
+        None,
+        &cast,
+        dest,
+        resolver,
+        NoConstantOptReason::RegisterReuse,
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

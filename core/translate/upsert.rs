@@ -215,12 +215,22 @@ pub(super) fn resolve_upsert_target(
     // A subquery is bound only for its errors. No index key or index WHERE
     // has one, so a target with a subquery matches no index.
     let target_query = QueryBindContext::default();
-    let scope = BindScope {
-        query: Some(&target_query),
-        ..*scope
-    };
+    let key_count = target.targets.len();
     let mut bound = Vec::new();
-    for expr in target_exprs {
+    for (position, expr) in target_exprs.enumerate() {
+        // A target is the key of an index, and the WHERE is the WHERE of a
+        // partial index (PostgreSQL parse_clause.c resolve_unique_index_expr
+        // and transformOnConflictArbiter).
+        let place = if position < key_count {
+            crate::dialect::ExprPlace::IndexKey
+        } else {
+            crate::dialect::ExprPlace::Condition { clause: "WHERE" }
+        };
+        let scope = BindScope {
+            query: Some(&target_query),
+            completion: crate::translate::expr::Completion::Place(place),
+            ..*scope
+        };
         let mut expr = expr.clone();
         bind_names_and_subqueries(
             &mut expr,
@@ -423,6 +433,7 @@ pub(super) fn bind_do_update(
         clause: SubqueryOrigin::DmlSet,
         query: Some(&query),
         pseudo_tables: &pseudo_tables,
+        completion: crate::translate::expr::Completion::ByCaller,
         ..*scope
     };
     for set in sets.iter_mut() {
@@ -436,12 +447,20 @@ pub(super) fn bind_do_update(
                 connection,
             )
         })?;
+        resolver.typing.assign_set_values(set, &tables)?;
     }
+    // SQLite binds the WHERE after the SET values (update.c sqlite3Update).
+    let where_scope = BindScope {
+        completion: crate::translate::expr::Completion::Place(
+            crate::dialect::ExprPlace::Condition { clause: "WHERE" },
+        ),
+        ..set_scope.in_clause(SubqueryOrigin::DmlWhere)
+    };
     if let Some(pred) = where_clause {
         bind_names_and_subqueries(
             pred,
             Some(&mut tables),
-            &set_scope.in_clause(SubqueryOrigin::DmlWhere),
+            &where_scope,
             resolver,
             binder,
             connection,
