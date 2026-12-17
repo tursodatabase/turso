@@ -2261,7 +2261,8 @@ fn unknown_table_error(
         );
     }
 
-    crate::bail_parse_error!(
+    crate::bail_error!(
+        UndefinedTable,
         "no such table: {}",
         crate::util::table_name_for_error(qualified_name)
     );
@@ -2750,7 +2751,7 @@ fn expand_table_star(
     long_names: bool,
 ) -> crate::Result<()> {
     if !append_table_star(rules, table_references, out_columns, table_name, long_names)? {
-        crate::bail_parse_error!("no such table: {}", table_name);
+        crate::bail_error!(UndefinedTable, "no such table: {}", table_name);
     }
     Ok(())
 }

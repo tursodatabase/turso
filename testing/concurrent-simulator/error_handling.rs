@@ -56,14 +56,11 @@ pub(crate) fn classify_op_error(err: &LimboError, in_tx: bool) -> ErrorAction {
         | LimboError::WriteWriteConflict
         | LimboError::CommitDependencyAborted
         | LimboError::InvalidArgument(..)
-        | LimboError::ParseError(..)
-        | LimboError::DependentObjects(..)
-        | LimboError::UndefinedObject { .. }
-        | LimboError::WrongObjectType(_)
         | LimboError::TxError(..)
         | LimboError::TransactionAlreadyActive
         | LimboError::NoActiveTransaction { .. }
         | LimboError::OutOfMemory => recoverable_error_action(in_tx),
+        err if err.is_statement_error() => recoverable_error_action(in_tx),
         LimboError::SequenceExhausted(_) => recoverable_error_action(in_tx),
         LimboError::Corrupt(_) | LimboError::CheckpointFailed(_) => ErrorAction::Respawn,
         _ => ErrorAction::Fatal,

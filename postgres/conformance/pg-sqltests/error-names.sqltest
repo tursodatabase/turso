@@ -1,0 +1,29 @@
+# The SQLSTATE of an error must not depend on the names in its message. The
+# names in this file contain the texts of other errors. The expectations
+# compare the SQLSTATE and not the message text, because tursopg and
+# PostgreSQL word these errors differently.
+
+@database :memory:
+
+setup odd_names {
+    CREATE TABLE "no such table"(a int, "no such column" int);
+    INSERT INTO "no such table" VALUES (1, 10), (2, 20);
+}
+
+test select-names-a-missing-table-called-no-such-column {
+    SELECT * FROM "no such column";
+}
+@sqlstate 42P01
+expect error {}
+
+test select-names-a-missing-table-called-already-exists {
+    SELECT * FROM "t already exists";
+}
+@sqlstate 42P01
+expect error {}
+
+test nextval-of-missing-sequence-called-already-exists {
+    SELECT nextval('"s already exists"');
+}
+@sqlstate 42P01
+expect error {}

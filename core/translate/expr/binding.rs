@@ -1047,9 +1047,7 @@ pub(crate) fn check_sequence_namespace_usage(expr: &Expr, resolver: &Resolver<'_
         Some([name]) => {
             let name = normalize_ident(rules, name);
             if resolver.sequence_of_mangled_name(&name).is_some() {
-                return Err(LimboError::ParseError(format!(
-                    "sequence \"{written}\" does not exist"
-                )));
+                return Err(LimboError::UndefinedSequence { name: written });
             }
             return Ok(());
         }
@@ -1797,7 +1795,7 @@ fn bind_qualified(
             .dialect
             .unknown_qualifier_is_missing_table()
         {
-            crate::bail_parse_error!("no such table: {}", normalized_table_name);
+            crate::bail_error!(UndefinedTable, "no such table: {}", normalized_table_name);
         }
         crate::bail_parse_error!("no such column: {}.{}", tbl.as_str(), id.as_str());
     }
@@ -1942,7 +1940,7 @@ fn bind_doubly_qualified(
                     resolved_as_db_table_col = true;
                 } else {
                     // Table exists in database but not in FROM clause
-                    return Err(LimboError::ParseError(format!(
+                    return Err(LimboError::UndefinedTable(format!(
                         "table {normalized_tbl_name} is not in FROM clause — \
                          cross-database column references require the table to be explicitly joined"
                     )));
@@ -2903,7 +2901,7 @@ fn record_of_named_row(
         .find(|table| table.identifier == identifier)
     else {
         if is_star {
-            crate::bail_parse_error!("no such table: {}", identifier);
+            crate::bail_error!(UndefinedTable, "no such table: {}", identifier);
         }
         return Ok(None);
     };

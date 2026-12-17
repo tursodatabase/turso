@@ -511,7 +511,7 @@ pub(super) fn translate_drop_view(
         if if_exists {
             return Ok(());
         }
-        return Err(crate::LimboError::ParseError(format!(
+        return Err(crate::LimboError::UndefinedTable(format!(
             "no such view: {normalized_view_name}"
         )));
     };
@@ -533,7 +533,7 @@ pub(super) fn translate_drop_view(
     let view_exists = is_regular_view || is_materialized_view || is_broken_view;
 
     if !view_exists && !if_exists {
-        return Err(crate::LimboError::ParseError(format!(
+        return Err(crate::LimboError::UndefinedTable(format!(
             "no such view: {normalized_view_name}"
         )));
     }

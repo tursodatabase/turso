@@ -150,8 +150,10 @@ pub(crate) fn limbo_error_to_kind(err: &LimboError) -> &'static str {
         LimboError::InternalError(_) => "InternalError",
         LimboError::Conflict(_) => "Conflict",
         LimboError::CheckpointFailed(_) => "CheckpointFailed",
-        LimboError::ParseError(_) => "ParseError",
         LimboError::DependentObjects(_) => "DependentObjects",
+        // The driver reacts to all other statement errors alike, so they need
+        // no kinds of their own.
+        err if err.is_statement_error() => "ParseError",
         LimboError::TxError(_) => "TxError",
         LimboError::TransactionAlreadyActive => "TransactionAlreadyActive",
         LimboError::NoActiveTransaction { op: "commit" } => "NoActiveTransactionCommit",

@@ -441,6 +441,9 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::Constraint(_) => ERRCODE_INTEGRITY_CONSTRAINT_VIOLATION,
         LimboError::LexerError(_) => ERRCODE_SYNTAX_ERROR,
         LimboError::ParseError(msg) => parse_error_sqlstate(msg),
+        LimboError::UndefinedTable(_) | LimboError::UndefinedSequence { .. } => {
+            ERRCODE_UNDEFINED_TABLE
+        }
         LimboError::UndefinedColumn(_) => ERRCODE_UNDEFINED_COLUMN,
         LimboError::SqlError(msg) => sql_error_sqlstate(msg),
         LimboError::PlanningError(_) => ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION,
@@ -473,10 +476,10 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         | LimboError::InvalidBlobSize(_)
         | LimboError::DatatypeMismatch => ERRCODE_DATATYPE_MISMATCH,
         LimboError::SequenceExhausted(_) => ERRCODE_SEQUENCE_GENERATOR_LIMIT_EXCEEDED,
-        LimboError::TxError(msg) => tx_error_sqlstate(msg),
         LimboError::NoActiveTransaction { .. } => ERRCODE_NO_ACTIVE_SQL_TRANSACTION,
         LimboError::TransactionAlreadyActive => ERRCODE_ACTIVE_SQL_TRANSACTION,
         LimboError::ReadOnly => ERRCODE_READ_ONLY_SQL_TRANSACTION,
+        LimboError::TxError(msg) => tx_error_sqlstate(msg),
         LimboError::TxTerminated | LimboError::StatementsInProgress(_) => {
             ERRCODE_INVALID_TRANSACTION_STATE
         }
@@ -550,13 +553,6 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         ERRCODE_DUPLICATE_TABLE
     } else if msg.starts_with("role \"") && msg.ends_with("\" already exists") {
         ERRCODE_DUPLICATE_OBJECT
-    } else if msg.contains("no such table")
-        || msg.starts_with("no such view")
-        || msg.contains("table not found")
-        || msg.starts_with("no such object")
-        || (msg.starts_with("table ") && msg.contains(" is not in FROM clause"))
-    {
-        ERRCODE_UNDEFINED_TABLE
     } else if msg.contains("no such column")
         || msg.contains("column not found")
         || msg.starts_with("cannot join using column ")
@@ -598,10 +594,6 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         ERRCODE_INVALID_COLUMN_REFERENCE
     } else if msg == "malformed JSON" {
         ERRCODE_INVALID_TEXT_REPRESENTATION
-    } else if (msg.starts_with("sequence \"") || msg.starts_with("relation \""))
-        && msg.ends_with("\" does not exist")
-    {
-        ERRCODE_UNDEFINED_TABLE
     } else if msg.starts_with('"')
         && (msg.contains("\" is not a") || msg.ends_with("\" is an index"))
     {
@@ -867,12 +859,6 @@ mod tests {
     #[test]
     fn parse_errors_classify_by_message() {
         for (msg, code) in [
-            ("no such table: t", ERRCODE_UNDEFINED_TABLE),
-            ("no such view: v", ERRCODE_UNDEFINED_TABLE),
-            (
-                "table t is not in FROM clause — cross-database column references require the table to be explicitly joined",
-                ERRCODE_UNDEFINED_TABLE,
-            ),
             ("no such column: c", ERRCODE_UNDEFINED_COLUMN),
             (
                 "cannot join using column c - column not present in both tables",
@@ -966,7 +952,6 @@ mod tests {
                 "view no such function already exists",
                 ERRCODE_DUPLICATE_TABLE,
             ),
-            ("no such table: already exists", ERRCODE_UNDEFINED_TABLE),
             (
                 "table plain has no column named no such column already exists",
                 ERRCODE_UNDEFINED_COLUMN,
@@ -984,7 +969,6 @@ mod tests {
                 "cannot UPDATE generated column \"b\"",
                 ERRCODE_GENERATED_ALWAYS,
             ),
-            ("sequence \"s.q\" does not exist", ERRCODE_UNDEFINED_TABLE),
             (
                 "no schema has been selected to create in",
                 ERRCODE_INVALID_SCHEMA_NAME,

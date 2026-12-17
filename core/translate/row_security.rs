@@ -17,7 +17,7 @@ use crate::ast::{self, TableInternalId};
 use crate::translate::catalog::{AggregateClauses, WrittenCall};
 
 use crate::{
-    bail_parse_error,
+    bail_error, bail_parse_error,
     dialect::{AccessStatement, CmdContext},
     function::Func,
     namespace::{NamespaceId, NamespaceRef},
@@ -785,7 +785,8 @@ fn row_security_table(
         None if schema.get_table(namespace.id, &table_name).is_some() => {
             bail_parse_error!("\"{table_name}\" is not a table")
         }
-        None => bail_parse_error!(
+        None => bail_error!(
+            UndefinedTable,
             "relation \"{}\" does not exist",
             crate::util::table_name_for_error(qualified_name)
         ),
