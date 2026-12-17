@@ -697,6 +697,48 @@ fn analyze_column_default(
     Ok(analyzed)
 }
 
+/// Binds and types `body`, the body of an SQL function that CREATE FUNCTION
+/// makes, with the declared `types`, as PostgreSQL's fmgr_sql_validator
+/// analyzes the body when check_function_bodies is on. Then converts it to
+/// the declared result type (check_sql_fn_retval). The body itself is not
+/// kept: the dialect stores the text of the statement.
+pub(crate) fn check_typed_sql_function_body(
+    body: &Expr,
+    types: &ast::FunctionTypes,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    let typing = resolver.typing.typed();
+    let mut body = body.clone();
+    type_parameters(&mut body, &types.parameters)?;
+    let scope = BindScope {
+        completion: Completion::ByCaller,
+        ..BindScope::default()
+    };
+    let mut no_tables = TableReferences::new(vec![], vec![]);
+    let mut binding = NameBinding {
+        tables: Some(&mut no_tables),
+        subquery_context: None,
+        error: None,
+        inlined_call: false,
+        has_call_of_sql_function: false,
+        binds_sql_function_body: false,
+        inlinable_calls: 0,
+        inlined_functions: Vec::new(),
+        inlined_depth: 0,
+        inlined_expressions: 0,
+        checks_function_body: true,
+    };
+    bind_and_type(&mut binding, &mut body, &scope, resolver, typing)?;
+    typing.function_result(
+        &mut body,
+        ast::ValueType {
+            ty: types.result,
+            collation: ast::CollationId::NONE,
+        },
+        Some(&no_tables),
+    )
+}
+
 /// A copy of `expr`, a schema expression that is bound to
 /// [TableInternalId::SELF_TABLE], with its columns bound to `internal_id`: the
 /// table of the statement that evaluates the expression.
@@ -3920,9 +3962,17 @@ fn bind_subquery(
         }
         _ => crate::alloc::vec![],
     };
+    let mut is_array = false;
     let (select, lhs, not_in, is_exists) = match std::mem::take(expr) {
         Expr::Exists(select) => (select, None, false, true),
         Expr::Subquery(select) => (select, None, false, false),
+        Expr::Unresolved(node) => {
+            let ast::Unresolved::ArraySubLink(select) = *node else {
+                unreachable!("only ARRAY(subquery) is an unresolved subquery");
+            };
+            is_array = true;
+            (select, None, false, false)
+        }
         Expr::InSelect { lhs, not, rhs } => (rhs, Some(lhs), not, false),
         // SQLite's parser makes `x IN tab(args)` into
         // `x IN (SELECT * FROM tab(args))` (parse.y:1487).
@@ -3960,7 +4010,10 @@ fn bind_subquery(
         }
         _ => unreachable!("only subquery expressions are bound here"),
     };
-    let same_query = if lhs.is_none() && !is_exists {
+    // Two equal scalar subqueries of one clause share one evaluation. An
+    // ARRAY subquery gives another value than a scalar subquery of the same
+    // SELECT, so it shares none.
+    let same_query = if lhs.is_none() && !is_exists && !is_array {
         let first = &query.first_scalar_subqueries;
         let found = first
             .borrow()
@@ -4012,11 +4065,34 @@ fn bind_subquery(
         .nested(),
         query_destination,
         connection,
-        false,
+        crate::dialect::ResultListUse::Query,
     )?;
     let column_count = plan.select_result_columns().len();
+    resolver.typing.set_subquery_columns(subquery_id, &plan);
     let query_type = if is_exists {
         SubqueryType::Exists { result_reg: 0 }
+    } else if is_array {
+        // Only a statement with a typer writes an ARRAY subquery.
+        resolver.typing.typed();
+        SubqueryType::Array { result_reg: 0 }
+    } else if plan.result_value_types().is_some() {
+        // The typer gave the columns their types, and no engine rule gives
+        // them a type or an affinity.
+        if lhs.is_some() {
+            SubqueryType::In {
+                cursor_id: 0,
+                affinity_str: Arc::default(),
+                // The typer writes the comparison when it types the node.
+                tests: Vec::new(),
+            }
+        } else {
+            SubqueryType::RowValue {
+                result_reg_start: 0,
+                num_regs: column_count,
+                column: 0,
+                row_count_reg: None,
+            }
+        }
     } else if lhs.is_some() {
         resolver.subqueries.insert_in_column_types(
             subquery_id,

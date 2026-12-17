@@ -702,6 +702,7 @@ pub(super) fn emit_binary_insn(
             let lhs_is_array = is_array(lhs_expr, referenced_tables, resolver);
             let rhs_is_array = is_array(rhs_expr, referenced_tables, resolver);
             if lhs_is_array || rhs_is_array {
+                assert_engine_arrays(resolver);
                 // FIXME(pg-catalog): This chooses between the pg_operator entries `anyarray || anyarray`, `anyarray || anyelement` and `anyelement || anyarray` from whether an operand is an array and whether it is a NULL literal, because the AST does not carry PostgreSQL types. A lookup in pg_operator by the types of both operands, in an expression tree that carries PostgreSQL types, replaces this.
                 let mode = match (lhs_is_array, rhs_is_array) {
                     (true, false) if !is_null_literal(rhs_expr) => {

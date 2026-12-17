@@ -520,6 +520,9 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> b
     let mut can_fail = false;
     walk_expr(expr, &mut |expr: &ast::Expr| -> Result<WalkControl> {
         can_fail |= runs_custom_type_function(expr, env);
+        if let ast::Expr::Typed(typed) = expr {
+            can_fail |= typed_node_can_fail(typed, env.typer());
+        }
         if let ast::Expr::TypedCall { function, .. } = expr {
             can_fail |= !env.dialect().typing().function(*function).leakproof;
         }
@@ -599,6 +602,51 @@ fn virtual_column_read_can_fail(
     }
 }
 
+/// Whether the typed node `typed` can fail for some values of its
+/// sub-expressions. The sub-expressions are checked apart.
+fn typed_node_can_fail(typed: &ast::Typed, typer: &dyn crate::dialect::DialectTyper) -> bool {
+    match typed {
+        // The input function of the target type refuses text that is not a
+        // value of the type.
+        ast::Typed::CoerceViaIo { .. } | ast::Typed::ArrayCoerce { .. } => true,
+        // The constraints of the domain refuse some values.
+        ast::Typed::CoerceToDomain { .. } => true,
+        // The sub-arrays must have the same dimensions.
+        ast::Typed::Array { multidims, .. } => *multidims,
+        // The rows that are arrays must have the same dimensions.
+        ast::Typed::ArraySubLink { .. } => true,
+        // The body of an SQL function can be each expression. The bind puts
+        // the body in place of this node before the planner asks.
+        ast::Typed::InlinableCall { .. } => true,
+        // A call fails for some values when its function is not leakproof.
+        ast::Typed::Func { .. }
+        | ast::Typed::Op { .. }
+        | ast::Typed::Distinct { .. }
+        | ast::Typed::NullIf { .. }
+        | ast::Typed::ScalarArrayOp { .. }
+        | ast::Typed::Aggregate { .. }
+        | ast::Typed::MinMax { .. } => typed
+            .function()
+            .is_some_and(|function| !typer.function(function).leakproof),
+        // These nodes give, move, choose or test values and call no
+        // function.
+        ast::Typed::Const { .. }
+        | ast::Typed::Param { .. }
+        | ast::Typed::ExecParam { .. }
+        | ast::Typed::Relabel { .. }
+        | ast::Typed::Collate { .. }
+        | ast::Typed::Case { .. }
+        | ast::Typed::CaseTest { .. }
+        | ast::Typed::CoerceToDomainValue { .. }
+        | ast::Typed::Row { .. }
+        | ast::Typed::Coalesce { .. }
+        | ast::Typed::BooleanTest { .. }
+        | ast::Typed::RowNullTest { .. }
+        | ast::Typed::SqlValue { .. }
+        | ast::Typed::SubscriptingRef { .. } => false,
+    }
+}
+
 /// Whether `expr` is nondeterministic: it calls a scalar function that is not
 /// deterministic, so two evaluations of `expr` can give different values, in
 /// one statement or in two. A stable function counts here, and does not for
@@ -615,6 +663,10 @@ pub fn expr_is_nondeterministic(expr: &ast::Expr, resolver: &Resolver<'_>) -> Re
         expr,
         &resolver.catalog,
         is_nondeterministic_scalar_like_function,
+        |typed| {
+            typed_node_volatility(typed, resolver.catalog.typer())
+                != crate::dialect::FunctionVolatility::Immutable
+        },
     )
 }
 
@@ -627,9 +679,15 @@ pub fn expr_is_nondeterministic(expr: &ast::Expr, resolver: &Resolver<'_>) -> Re
 /// the same value for the whole statement, or a function that the dialect says
 /// is stable.
 pub fn expr_is_volatile(expr: &ast::Expr, resolver: &Resolver<'_>) -> Result<bool> {
-    expr_contains_function(expr, &resolver.catalog, |func| {
-        is_volatile_function(func, resolver.catalog.dialect.as_ref())
-    })
+    expr_contains_function(
+        expr,
+        &resolver.catalog,
+        |func| is_volatile_function(func, resolver.catalog.dialect.as_ref()),
+        |typed| {
+            typed_node_volatility(typed, resolver.catalog.typer())
+                == crate::dialect::FunctionVolatility::Volatile
+        },
+    )
 }
 
 /// Whether `func` is volatile: two calls of it with the same arguments within
@@ -665,11 +723,13 @@ fn is_nondeterministic_scalar_like_function(func: &Func) -> bool {
 }
 
 /// Returns true if this expression calls a function for which
-/// `matches_function` returns true. `catalog` resolves the names.
+/// `matches_function` returns true, or has a typed node for which
+/// `matches_typed` returns true. `catalog` resolves the names.
 pub(crate) fn expr_contains_function(
     expr: &ast::Expr,
     catalog: &crate::translate::catalog::CatalogContext<'_>,
     matches_function: impl Fn(&Func) -> bool,
+    matches_typed: impl Fn(&ast::Typed) -> bool,
 ) -> Result<bool> {
     let mut found = false;
     crate::util::walk_expr_with_subqueries(expr, &mut |e| -> Result<WalkControl> {
@@ -692,6 +752,13 @@ pub(crate) fn expr_contains_function(
                 filter_over: _filter_over,
                 schema_expr: _schema_expr,
             } => catalog.resolve_function(name.as_str(), 0)?,
+            ast::Expr::Typed(typed) => {
+                if matches_typed(typed) {
+                    found = true;
+                    return Ok(WalkControl::SkipChildren);
+                }
+                None
+            }
             ast::Expr::TypedCall {
                 function,
                 args,
@@ -711,6 +778,76 @@ pub(crate) fn expr_contains_function(
     })?;
 
     Ok(found)
+}
+
+/// The volatility of what the typed node `typed` runs on its
+/// sub-expressions. The sub-expressions are checked apart.
+pub(crate) fn typed_node_volatility(
+    typed: &ast::Typed,
+    typer: &dyn crate::dialect::DialectTyper,
+) -> crate::dialect::FunctionVolatility {
+    use crate::dialect::FunctionVolatility;
+    match typed {
+        // The keyword functions read the clock or the session, and keep one
+        // value for the statement. PostgreSQL's contain_mutable_functions
+        // counts them as stable.
+        ast::Typed::SqlValue { .. } => FunctionVolatility::Stable,
+        // PostgreSQL's contain_mutable_functions reads the volatility of both
+        // functions of a CoerceViaIO.
+        ast::Typed::CoerceViaIo { source, ty, .. } => {
+            let io = typer.io_coercion(*source, *ty);
+            less_constant(
+                typer.function(io.output).volatility,
+                typer.function(io.input).volatility,
+            )
+        }
+        ast::Typed::Func { function, .. }
+        | ast::Typed::Op { function, .. }
+        | ast::Typed::Distinct { function, .. }
+        | ast::Typed::NullIf { function, .. }
+        | ast::Typed::Aggregate { function, .. }
+        | ast::Typed::ScalarArrayOp { function, .. }
+        | ast::Typed::MinMax {
+            compare: function, ..
+        } => typer.function(*function).volatility,
+        // These nodes run no function of their own. The conversion that an
+        // ArrayCoerce runs on each element is one of its sub-expressions.
+        // PostgreSQL's contain_mutable_functions does not read the checks of
+        // a domain, so a CoerceToDomain counts as immutable there too.
+        ast::Typed::Const { .. }
+        | ast::Typed::CoerceToDomain { .. }
+        | ast::Typed::CoerceToDomainValue { .. }
+        | ast::Typed::Param { .. }
+        | ast::Typed::ExecParam { .. }
+        | ast::Typed::Relabel { .. }
+        | ast::Typed::ArrayCoerce { .. }
+        | ast::Typed::Collate { .. }
+        | ast::Typed::Case { .. }
+        | ast::Typed::CaseTest { .. }
+        | ast::Typed::Array { .. }
+        | ast::Typed::Row { .. }
+        | ast::Typed::Coalesce { .. }
+        | ast::Typed::BooleanTest { .. }
+        | ast::Typed::RowNullTest { .. }
+        | ast::Typed::SubscriptingRef { .. }
+        | ast::Typed::ArraySubLink { .. }
+        // The body, which is the sub-expression of the node, runs the code.
+        | ast::Typed::InlinableCall { .. } => FunctionVolatility::Immutable,
+    }
+}
+
+/// The volatility of an expression that runs a function of volatility `left`
+/// and one of volatility `right`.
+fn less_constant(
+    left: crate::dialect::FunctionVolatility,
+    right: crate::dialect::FunctionVolatility,
+) -> crate::dialect::FunctionVolatility {
+    use crate::dialect::FunctionVolatility::*;
+    match (left, right) {
+        (Volatile, _) | (_, Volatile) => Volatile,
+        (Stable, _) | (_, Stable) => Stable,
+        (Immutable, Immutable) => Immutable,
+    }
 }
 
 #[cfg(test)]

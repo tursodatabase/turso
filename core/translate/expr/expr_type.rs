@@ -312,6 +312,15 @@ impl<'a> TypeEnv<'a> {
         }
     }
 
+    /// The typer of the dialect for the schema of the expression, for code
+    /// that holds a typed node: only a dialect with a typer makes one.
+    #[track_caller]
+    pub(super) fn typer(&self) -> &dyn crate::dialect::DialectTyper {
+        self.dialect()
+            .typer(Some(self.schema()))
+            .expect("only a dialect with a typer has typed nodes")
+    }
+
     /// The function a custom type's operator calls.
     pub(crate) fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
         match self {
@@ -878,7 +887,12 @@ pub(crate) fn type_ordering(ty: &ExprType, schema: &Schema) -> Option<TypeOrderi
 
 /// Custom types only apply to columns of STRICT tables.
 pub(crate) fn column_type(column: &Column, is_strict: bool, schema: &Schema) -> ExprType {
-    let scalar = match schema.get_type_def(&column.ty_str, is_strict) {
+    // A column with a type of a dialect has no custom type.
+    let type_def = match column.value_type() {
+        Some(_) => None,
+        None => schema.get_type_def(&column.ty_str, is_strict),
+    };
+    let scalar = match type_def {
         Some(type_def) => ExprType::Custom {
             type_def: Arc::clone(type_def),
             params: column.ty_params.clone(),

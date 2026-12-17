@@ -104,11 +104,14 @@ pub(crate) use affinity::{
     comparison_affinity, do_comparison_affinity, expr_data_type, get_expr_affinity,
     StorageClassMask,
 };
-pub(crate) use arrays::{emit_array_leaf_loop, emit_custom_type_encode_columns, ArrayInput};
+pub(crate) use arrays::{
+    assert_engine_arrays, emit_array_leaf_loop, emit_custom_type_encode_columns, ArrayInput,
+};
 pub(crate) use binary::{row_value_component_expr, row_value_len};
 pub(crate) use binding::bind_generated_column;
 pub(super) use binding::bind_names_and_subqueries;
 pub(crate) use binding::bind_stored_generated_column;
+pub(crate) use binding::check_typed_sql_function_body;
 pub(super) use binding::find_unqualified_column;
 pub(super) use binding::for_each_outer_read;
 pub(super) use binding::lookup_unqualified_column;
@@ -145,6 +148,9 @@ pub(crate) use translator::is_sqlite_cast_to;
 pub use translator::{
     resolve_expr, translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
 };
+pub(crate) use typed::translate_row_count;
+pub(crate) use utils::as_typed_any_of_list;
+pub(crate) use utils::as_typed_operator;
 pub(crate) use utils::column_reference_name;
 pub use utils::{
     as_binary_components, as_comparison, maybe_apply_affinity, sanitize_string,
@@ -157,3 +163,12 @@ pub use walk::{
     expr_references_outer_query, expr_references_subquery_id, walk_expr, walk_expr_mut,
     WalkControl,
 };
+
+/// Stops when a rule of the engine is asked about a node of a dialect that
+/// types. `node` is the name of its variant. The dialect decides everything about such a node, so a caller
+/// that gets here has a bug: it must not ask the engine's rule in a dialect
+/// that types.
+#[cold]
+pub(super) fn engine_rule_on_dialect_node(rule: &str, node: &'static str) -> ! {
+    panic!("the engine's {rule} do not apply to the {node} node of a dialect that types")
+}

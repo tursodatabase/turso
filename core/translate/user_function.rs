@@ -7,31 +7,47 @@ use std::sync::Arc;
 use crate::ast;
 use crate::{
     dialect::{CatalogCmd, CmdContext, CreateFunction, DropFunction},
-    translate::{catalog::check_sql_function_body, emitter::Resolver, schema::emit_schema_cookie},
+    translate::{
+        catalog::check_sql_function_body, emitter::Resolver, expr::check_typed_sql_function_body,
+        schema::emit_schema_cookie,
+    },
     vdbe::builder::ProgramBuilder,
     Connection, Result, MAIN_DB_ID,
 };
 
-/// `CREATE [OR REPLACE] FUNCTION`. Fails when the engine cannot compile
-/// `body` in place of a call, so the catalog stores no function that every
-/// call of would fail.
+/// `CREATE [OR REPLACE] FUNCTION`. With `types`, the body is bound and
+/// typed with the declared types first, as PostgreSQL's validator of SQL
+/// functions analyzes it with check_function_bodies on. With no types, it
+/// fails when the engine cannot compile `body` in place of a call, so the
+/// catalog stores no function that every call of would fail.
 #[expect(clippy::too_many_arguments)]
-pub fn translate_create_function(
+pub(super) fn translate_create_function(
     or_replace: bool,
     name: &ast::QualifiedName,
     argument_count: usize,
     body: &ast::Expr,
+    types: Option<&ast::FunctionTypes>,
     sql: &str,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
 ) -> Result<()> {
-    check_sql_function_body(
-        name.name.as_str(),
-        body,
-        &*resolver.catalog.dialect,
-        resolver.catalog.symbol_table,
-    )?;
+    match types {
+        Some(types) => {
+            crate::turso_assert_eq!(
+                types.parameters.len(),
+                argument_count,
+                "the statement declares the type of each parameter"
+            );
+            check_typed_sql_function_body(body, types, resolver)?;
+        }
+        None => check_sql_function_body(
+            name.name.as_str(),
+            body,
+            &*resolver.catalog.dialect,
+            resolver.catalog.symbol_table,
+        )?,
+    }
     let cmd = CatalogCmd::CreateFunction(CreateFunction {
         or_replace,
         name,

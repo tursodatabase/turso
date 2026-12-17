@@ -1083,10 +1083,12 @@ pub fn table_constraints_from_where_clause(
                 // search for each value uses the first.
                 let in_test = comparison
                     .key_use(BinaryExprSide::Lhs, &context, &mut term_collations[i])?
-                    .map(|key_use| match key_use.operator.as_ast_operator() {
-                        Some(ast::Operator::Equals) => (key_use, false),
-                        Some(ast::Operator::NotEquals) => (key_use, true),
-                        _ => unreachable!("a list of values tests `=` or `<>` with each value"),
+                    .and_then(|key_use| match key_use.operator.as_ast_operator() {
+                        Some(ast::Operator::Equals) => Some((key_use, false)),
+                        Some(ast::Operator::NotEquals) => Some((key_use, true)),
+                        // A list of a dialect can test another operator
+                        // with each value. A search has no use for it.
+                        _ => None,
                     });
                 if let Some((key_use, not)) = in_test {
                     let value_selectivity = in_value_selectivity(

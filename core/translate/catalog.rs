@@ -571,9 +571,12 @@ impl<'a> CatalogContext<'a> {
 
         Ok(expr_contains_subquery(expr)
             || crate::translate::expr::expr_references_any_subquery(expr)
-            || expr_contains_function(expr, self, |func| {
-                is_volatile_function(func, self.dialect.as_ref())
-            })?)
+            || expr_contains_function(
+                expr,
+                self,
+                |func| is_volatile_function(func, self.dialect.as_ref()),
+                |_| unreachable!("a statement with a typer inlines its calls at the bind"),
+            )?)
     }
 
     /// Fails when a call of `name` with `argument_count` arguments calls an

@@ -91,7 +91,11 @@ pub(super) fn bind_query(
         start,
         destination,
         connection,
-        is_insert_source,
+        if is_insert_source {
+            crate::dialect::ResultListUse::InsertSource
+        } else {
+            crate::dialect::ResultListUse::Query
+        },
     )?;
     Ok(BoundQuery { plan })
 }
@@ -330,7 +334,7 @@ pub(super) fn bind_select(
         start,
         query_destination,
         connection,
-        false,
+        crate::dialect::ResultListUse::Query,
     )
 }
 
@@ -353,8 +357,9 @@ pub(super) fn bind_select_arms(
     start: &BindScope,
     query_destination: QueryDestination,
     connection: &Arc<crate::Connection>,
-    is_insert_source: bool,
+    result_list_use: crate::dialect::ResultListUse,
 ) -> Result<Plan> {
+    let is_insert_source = result_list_use == crate::dialect::ResultListUse::InsertSource;
     let _nested_query = resolver.enter_nested_query()?;
     // Like SQLite's With.pOuter, the CTEs of `with` are found before the CTEs
     // of the enclosing queries.
@@ -371,7 +376,7 @@ pub(super) fn bind_select_arms(
     // bind_compound_select while the arms are bound.
     let compound_arms = compound_arms.into_iter();
     let plan = if compound_arms.len() == 0 {
-        Plan::Select(bind_select_arm(
+        let mut select = bind_select_arm(
             first_arm,
             resolver,
             binder,
@@ -382,7 +387,44 @@ pub(super) fn bind_select_arms(
             query_destination,
             connection,
             is_insert_source,
-        )?)
+        )?;
+        // A VALUES list completes its columns when it gives them their
+        // common type.
+        if select.values.is_empty() {
+            match &select.bound_clauses {
+                // plan_bound_select codes NULL for each part of these
+                // columns that is no window call. The typer completes the
+                // columns as the planner codes them, so that it checks no
+                // value that is never evaluated.
+                Some(clauses)
+                    if clauses.columns_never_evaluated
+                        && exists_drops_result_columns(
+                            &select,
+                            &clauses.windows,
+                            clauses.exists_query,
+                            resolver,
+                        ) =>
+                {
+                    resolver.typing.finish_unevaluated_result_list(
+                        &mut select.result_columns,
+                        &select.table_references,
+                        |expr| keep_only_window_calls(expr, &clauses.windows, |_| true),
+                    )?;
+                }
+                // PostgreSQL completes the result list after every clause of
+                // the query (resolveTargetListUnknowns at the end of
+                // transformSelectStmt). The source of an INSERT keeps a
+                // column with no type, which takes the type of its target
+                // column, and so does a term of a recursive CTE, whose
+                // columns take the common type of both terms.
+                _ => resolver.typing.finish_result_list(
+                    &mut select.result_columns,
+                    result_list_use,
+                    &select.table_references,
+                )?,
+            }
+        }
+        Plan::Select(select)
     } else {
         let first = bind_first_compound_arm(
             first_arm,
@@ -1705,6 +1747,25 @@ fn bind_window_clause(
     named_windows.retain(|named_window| used_names.remove(&named_window.name));
     named_windows.reverse();
     Ok(named_windows)
+}
+
+/// Asks the dialect whether the EXISTS query `exists_query` drops its result
+/// columns. Binding has found the aggregates and the windows of `plan`, which
+/// complete the question.
+fn exists_drops_result_columns(
+    plan: &SelectPlan,
+    windows: &[crate::translate::plan::Window],
+    exists_query: ExistsQuery,
+    resolver: &Resolver,
+) -> bool {
+    let computes_aggregates_or_windows = !plan.aggregates.is_empty() || !windows.is_empty();
+    resolver
+        .catalog
+        .dialect
+        .exists_drops_result_columns(&ExistsQuery {
+            aggregates_or_windows: Some(computes_aggregates_or_windows),
+            ..exists_query
+        })
 }
 
 /// Whether a LIMIT is the constant 0, or is not a constant: it reads a

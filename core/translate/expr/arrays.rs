@@ -3,6 +3,17 @@ use crate::function::{AccumulatorFunc, AggFunc};
 use crate::types::StrictType;
 use crate::vdbe::insn::{AggStepData, ArrayEncodeData, ArrayEncodeTarget};
 
+/// Asserts that the statement has no typer. The engine's array code serves
+/// the SQLite dialect, which reaches it with `CAST(x AS T[])` and
+/// `ALTER TABLE ... ADD COLUMN a T[]`. A statement with a typer has the
+/// array code of its dialect ([crate::dialect::ArrayCode] and the functions
+/// of the dialect), so it must not get a value from this code.
+pub(crate) fn assert_engine_arrays(resolver: &Resolver) {
+    resolver
+        .typing
+        .assert_untyped("a statement with a typer reached the engine's array code");
+}
+
 /// What an array leaf loop accepts in place of an array blob.
 #[derive(Clone, Copy)]
 pub(crate) enum ArrayInput<'a> {
@@ -327,8 +338,13 @@ pub(crate) fn emit_custom_type_encode_columns(
         let reg = layout.to_register(start_reg, i);
 
         // Handle array columns: encode input (text or blob) -> record blob for storage
-        if col.is_array() {
+        if col.is_engine_array() {
             emit_array_encode(program, reg, col, resolver, table_name)?;
+            continue;
+        }
+        // The typer converted the value to the type that it gave the
+        // column, so the column has no ENCODE of a custom type.
+        if col.value_type().is_some() {
             continue;
         }
 

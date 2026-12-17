@@ -733,7 +733,10 @@ fn bind_recursive_cte(
         ..*body_scope
     };
 
-    let initial_query = bind_select_arms(
+    // Each of the two queries is an arm of a set operation: for a typer, a
+    // column with no type takes the common type of both.
+    let result_list_use = crate::dialect::ResultListUse::SetOperationArm;
+    let mut initial_query = bind_select_arms(
         select.body.select.clone(),
         select.body.compounds[..first_recursive_query_index - 1]
             .iter()
@@ -747,8 +750,11 @@ fn bind_recursive_cte(
         &body_scope.nested(),
         QueryDestination::placeholder_for_subquery(),
         connection,
-        false,
+        result_list_use,
     )?;
+    resolver
+        .typing
+        .declare_recursive_cte_columns(&mut initial_query)?;
 
     let input_table_id =
         set_recursive_input_table(cte_definition, &initial_query, resolver, binder)?;
@@ -771,7 +777,7 @@ fn bind_recursive_cte(
         &body_scope.nested(),
         QueryDestination::placeholder_for_subquery(),
         connection,
-        false,
+        result_list_use,
     );
     cte_definition.recursive_input.replace(None);
 
@@ -906,6 +912,44 @@ fn set_recursive_input_table(
         .recursive_input
         .replace(Some((input_table.table, input_table_id)));
     Ok(input_table_id)
+}
+
+/// Gives each column of the initial query of a recursive CTE the type that
+/// the recursive query reads, in a dialect that types
+/// (determineRecursiveColTypes in PostgreSQL).
+pub(super) fn declare_recursive_cte_columns(
+    initial_query: &mut Plan,
+    typing: &crate::translate::typing::StatementTyping,
+) -> Result<()> {
+    for select in selects_of_recursive_cte_query(initial_query) {
+        for column in select.result_columns.iter_mut() {
+            let non_recursive = column
+                .value_type
+                .expect("a complete result list of a dialect that types has its types");
+            column.value_type = Some(typing.recursive_column_type(non_recursive));
+        }
+    }
+    Ok(())
+}
+
+/// The SELECTs of the initial query of a recursive CTE: the query itself, or
+/// each SELECT of a set operation.
+fn selects_of_recursive_cte_query(
+    query: &mut Plan,
+) -> Vec<&mut crate::translate::plan::SelectPlan> {
+    match query {
+        Plan::Select(select) => vec![&mut **select],
+        Plan::CompoundSelect {
+            left, right_most, ..
+        } => left
+            .iter_mut()
+            .map(|(select, _)| select)
+            .chain([&mut **right_most])
+            .collect(),
+        Plan::RecursiveCte(_) | Plan::Delete(_) | Plan::Update(_) => {
+            unreachable!("the query of a recursive CTE is a SELECT")
+        }
+    }
 }
 
 /// Makes the plan of a recursive CTE from the plans of its initial and

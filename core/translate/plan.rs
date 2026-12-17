@@ -636,6 +636,10 @@ pub struct RecursiveCtePlan {
 }
 
 impl Plan {
+    /// [result_value_types] for the result columns of this query.
+    pub(super) fn result_value_types(&self) -> Option<Vec<ast::ValueType>> {
+        result_value_types(naming_select(self).0)
+    }
     /// Return the estimated work for this plan's expected number of calls.
     pub(crate) fn estimated_cost(&self) -> Option<f64> {
         match self {
@@ -912,6 +916,13 @@ pub enum QueryDestination {
         /// The register that counts the stored rows, when a second row is an
         /// error (see [ast::SubqueryType::RowValue]).
         row_count_reg: Option<usize>,
+    },
+    /// The rows of an `ARRAY(subquery)` of a dialect that types: each row
+    /// adds the value of its one column to the state of `aggregate` in
+    /// `result_reg` (see [ast::SubqueryType::Array]).
+    ArraySubqueryResult {
+        result_reg: usize,
+        aggregate: Arc<crate::dialect::DialectAggregate>,
     },
     /// The results of the query are stored in a RowSet (for DELETE operations with triggers).
     /// Rowids are added to the RowSet using RowSetAdd, then read back using RowSetRead.

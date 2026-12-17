@@ -147,6 +147,7 @@ fn emit_values_query<'a>(
         t_ctx,
         &plan.limit,
         &plan.offset,
+        &plan.query_destination,
         after_main_loop_label,
     )?;
     let reg_result_cols_start = emit_values(program, plan, t_ctx)?;
@@ -292,7 +293,14 @@ fn emit_query_loops<'a>(
     }
 
     let end_label = program.allocate_label();
-    init_limit(program, t_ctx, &plan.limit, &plan.offset, end_label)?;
+    init_limit(
+        program,
+        t_ctx,
+        &plan.limit,
+        &plan.offset,
+        &plan.query_destination,
+        end_label,
+    )?;
 
     for aggregate in &mut plan.aggregates {
         if aggregate.order_by().is_empty() {

@@ -87,6 +87,9 @@ pub enum AccessMethodParams {
     /// Boxed, as the query of `IndexMethod`: these two variants are the
     /// largest, and the planner moves many access methods of other tables.
     VirtualTable(Box<VirtualTableAccess>),
+    /// A call of a function of a dialect that types, in FROM. The scan keeps
+    /// the arguments that name binding gave it.
+    FunctionScan,
     /// FROM-subquery scan. Coroutine-backed scans run forwards; materialized
     /// subqueries may also be scanned backwards when their intrinsic order
     /// matches the requested extremum order.

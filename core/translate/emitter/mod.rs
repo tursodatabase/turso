@@ -28,6 +28,7 @@ use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::ast::{
     self, Expr, Literal, RefAct, ResolveType, SubqueryType, TableInternalId, TriggerTime,
 };
+use crate::dialect::RowCountEvaluation;
 use crate::instrument;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{
@@ -39,7 +40,7 @@ use crate::security::roles::RoleId;
 use crate::statement::StatementOrigin;
 use crate::translate::expr::expr_type::{column_type, BuiltinType, ExprType};
 use crate::translate::fkeys::FkActionCompileStack;
-use crate::translate::plan::ColumnMask;
+use crate::translate::plan::{ColumnMask, QueryDestination};
 use crate::vdbe::{
     affinity::Affinity,
     builder::{
@@ -1965,11 +1966,12 @@ pub(crate) fn emit_jump_if_other_spelling(
 /// Initialize the limit/offset counters and registers.
 /// In case of compound SELECTs, the limit counter is initialized only once,
 /// hence [LimitCtx::initialize_counter] being false in those cases.
-pub(crate) fn init_limit(
+pub(super) fn init_limit(
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx,
     limit: &Option<Box<Expr>>,
     offset: &Option<Box<Expr>>,
+    destination: &QueryDestination,
     end_label: BranchOffset,
 ) -> Result<()> {
     if t_ctx.limit_ctx.is_none() && limit.is_some() {
@@ -1979,23 +1981,38 @@ pub(crate) fn init_limit(
         return Ok(());
     };
 
-    if limit_ctx.initialize_counter {
-        if let Some(expr) = limit {
-            emit_limit_counter(program, expr, limit_ctx.reg_limit, &t_ctx.resolver)?;
+    match t_ctx.resolver.catalog.dialect.row_count_evaluation() {
+        RowCountEvaluation::DialectCode => {
+            if let (true, Some(limit)) = (limit_ctx.initialize_counter, limit) {
+                let counters = emit_typed_counters(
+                    program,
+                    limit,
+                    limit_ctx.reg_limit,
+                    offset.as_deref(),
+                    destination,
+                    &t_ctx.resolver,
+                )?;
+                if let Some(OffsetCounter { offset, sum }) = counters {
+                    t_ctx.reg_offset = Some(offset);
+                    t_ctx.reg_limit_offset_sum = Some(sum);
+                }
+            }
         }
-    }
-
-    if t_ctx.reg_offset.is_none() {
-        if let Some(expr) = offset {
-            let offset_reg = program.alloc_register();
-            t_ctx.reg_offset = Some(offset_reg);
-            t_ctx.reg_limit_offset_sum = Some(emit_offset_counter(
-                program,
-                expr,
-                offset_reg,
-                limit_ctx.reg_limit,
-                &t_ctx.resolver,
-            )?);
+        RowCountEvaluation::MustBeInteger => {
+            if let (true, Some(expr)) = (limit_ctx.initialize_counter, limit) {
+                emit_limit_counter(program, expr, limit_ctx.reg_limit, &t_ctx.resolver)?;
+            }
+            if let (None, Some(expr)) = (t_ctx.reg_offset, offset) {
+                let offset_reg = program.alloc_register();
+                t_ctx.reg_offset = Some(offset_reg);
+                t_ctx.reg_limit_offset_sum = Some(emit_offset_counter(
+                    program,
+                    expr,
+                    offset_reg,
+                    limit_ctx.reg_limit,
+                    &t_ctx.resolver,
+                )?);
+            }
         }
     }
 
@@ -2125,11 +2142,106 @@ pub(crate) fn emit_offset_counter(
     Ok(combined_reg)
 }
 
+/// Emits the sum of the LIMIT and OFFSET counters, and returns its register.
+fn emit_limit_offset_sum(
+    program: &mut ProgramBuilder,
+    reg_limit: usize,
+    reg_offset: usize,
+) -> usize {
+    let combined_reg = program.alloc_register();
+    program.add_comment(program.offset(), "OFFSET + LIMIT");
+    program.emit_insn(Insn::OffsetLimit {
+        limit_reg: reg_limit,
+        offset_reg: reg_offset,
+        combined_reg,
+    });
+    combined_reg
+}
+
 /// The registers of an OFFSET: its counter, and the sum of the OFFSET and
 /// the LIMIT.
 pub(crate) struct OffsetCounter {
     pub(crate) offset: usize,
     pub(crate) sum: usize,
+}
+
+/// [emit_limit_counter] and [emit_offset_counter] for a dialect whose code
+/// tests each count ([RowCountEvaluation::DialectCode]). It computes the
+/// OFFSET before the LIMIT, and the dialect refuses a count
+/// ([crate::dialect::NodeCode::RowCount]). `destination` is the one of the
+/// query that the counters limit.
+pub(super) fn emit_typed_counters(
+    program: &mut ProgramBuilder,
+    limit: &Expr,
+    reg_limit: usize,
+    offset: Option<&Expr>,
+    destination: &QueryDestination,
+    resolver: &Resolver,
+) -> Result<Option<OffsetCounter>> {
+    let reg_offset = match offset {
+        Some(offset) => {
+            let reg_offset = program.alloc_register();
+            program.add_comment(program.offset(), "OFFSET counter");
+            crate::translate::expr::translate_row_count(
+                program, offset, "OFFSET", reg_offset, resolver,
+            )?;
+            emit_count_for_null(program, reg_offset, 0);
+            Some(reg_offset)
+        }
+        None => None,
+    };
+    if matches!(limit, Expr::Literal(_)) {
+        // The engine wrote the count, for a scalar subquery with no LIMIT.
+        emit_limit_counter(program, limit, reg_limit, resolver)?;
+    } else {
+        program.add_comment(program.offset(), "LIMIT counter");
+        crate::translate::expr::translate_row_count(program, limit, "LIMIT", reg_limit, resolver)?;
+        match destination {
+            // A scalar subquery stops when its result is known: after its
+            // first row, or after the second row when that one is an error.
+            QueryDestination::RowValueSubqueryResult { row_count_reg, .. } => {
+                let most = if row_count_reg.is_some() { 2 } else { 1 };
+                emit_count_for_null(program, reg_limit, most);
+                emit_at_most(program, reg_limit, most);
+            }
+            _ => emit_count_for_null(program, reg_limit, -1),
+        }
+    }
+    Ok(reg_offset.map(|offset| OffsetCounter {
+        offset,
+        sum: emit_limit_offset_sum(program, reg_limit, offset),
+    }))
+}
+
+/// Sets the integer in `reg` to `most` when it is more than `most`.
+fn emit_at_most(program: &mut ProgramBuilder, reg: usize, most: i64) {
+    let most_reg = program.alloc_register();
+    program.emit_int(most, most_reg);
+    let done = program.allocate_label();
+    program.emit_insn(Insn::Le {
+        lhs: reg,
+        rhs: most_reg,
+        target_pc: done,
+        flags: CmpInsFlags::default(),
+        collation: CollationSeq::for_internal_values(),
+    });
+    program.emit_int(most, reg);
+    program.preassign_label_to_next_insn(done);
+}
+
+/// Sets the row count in `reg` to `count` when it is NULL, which is no LIMIT
+/// (a negative counter) and no OFFSET (0).
+fn emit_count_for_null(program: &mut ProgramBuilder, reg: usize, count: i64) {
+    let has_count = program.allocate_label();
+    program.emit_insn(Insn::NotNull {
+        reg,
+        target_pc: has_count,
+    });
+    program.emit_insn(Insn::Integer {
+        value: count,
+        dest: reg,
+    });
+    program.preassign_label_to_next_insn(has_count);
 }
 
 /// Emits `target_columns`, plus the columns needed by `target_columns`, into a

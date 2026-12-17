@@ -1,7 +1,11 @@
 use super::*;
 
-pub fn maybe_apply_affinity(col_type: Type, target_register: usize, program: &mut ProgramBuilder) {
-    if col_type == Type::Real {
+/// Converts an integer that was read from `column` into `target_register` to
+/// a real, when the column has the REAL type of SQLite. A column with a type
+/// of a dialect that types keeps the value as it is stored: only code of the
+/// dialect converts it.
+pub fn maybe_apply_affinity(column: &Column, target_register: usize, program: &mut ProgramBuilder) {
+    if column.value_type().is_none() && column.ty() == Type::Real {
         program.emit_insn(Insn::RealAffinity {
             register: target_register,
         })
@@ -94,6 +98,29 @@ fn typed_comparison(expr: &ast::Expr) -> Option<(&ast::Expr, ast::Operator, &ast
     Some((lhs.as_ref(), *operator, rhs.as_ref()))
 }
 
+/// The operator, the two operands and the collation that the function of the
+/// operator uses, when `expr` is a call of a binary operator of a dialect
+/// that types.
+pub(crate) fn as_typed_operator(
+    expr: &ast::Expr,
+) -> Option<(ast::OperatorId, &ast::Expr, &ast::Expr, ast::CollationId)> {
+    let ast::Expr::Typed(typed) = expr else {
+        return None;
+    };
+    match typed.as_ref() {
+        ast::Typed::Op {
+            operator,
+            args,
+            input_collation,
+            ..
+        } => match args.as_slice() {
+            [lhs, rhs] => Some((*operator, lhs, rhs, *input_collation)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// `scalar operator ANY (ARRAY[element, ...])` of a dialect that types, which
 /// is how such a dialect writes `scalar IN (element, ...)`.
 pub(crate) struct TypedAnyOfList<'a> {
@@ -102,6 +129,38 @@ pub(crate) struct TypedAnyOfList<'a> {
     pub(super) elements: &'a [ast::Expr],
     /// The collation that the function of the operator uses.
     pub(super) input_collation: ast::CollationId,
+}
+
+/// The parts of `expr` when it is `scalar operator ANY (ARRAY[element, ...])`
+/// with an array of one dimension.
+pub(crate) fn as_typed_any_of_list(expr: &ast::Expr) -> Option<TypedAnyOfList<'_>> {
+    let ast::Expr::Typed(typed) = expr else {
+        return None;
+    };
+    let ast::Typed::ScalarArrayOp {
+        operator,
+        any: true,
+        scalar,
+        array: ast::Expr::Typed(array),
+        input_collation,
+        ..
+    } = typed.as_ref()
+    else {
+        return None;
+    };
+    match array.as_ref() {
+        ast::Typed::Array {
+            elements,
+            multidims: false,
+            ..
+        } => Some(TypedAnyOfList {
+            operator: *operator,
+            scalar,
+            elements,
+            input_collation: *input_collation,
+        }),
+        _ => None,
+    }
 }
 
 /// Recursively unwrap parentheses from an expression

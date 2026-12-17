@@ -476,6 +476,7 @@ fn access_method_emits_unique_order_prefix(
         } => index_access_is_unique_point_lookup(Some(index.as_ref()), constraint_refs),
         AccessMethodParams::Subquery { .. }
         | AccessMethodParams::RecursiveCteInput
+        | AccessMethodParams::FunctionScan
         | AccessMethodParams::HashJoin { .. }
         | AccessMethodParams::VirtualTable(_)
         | AccessMethodParams::IndexMethod { .. }

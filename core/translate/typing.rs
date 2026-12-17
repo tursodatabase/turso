@@ -5,16 +5,14 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use super::plan::Plan;
 use super::plan::ResultSetColumn;
 use super::plan::TableReferences;
 use crate::ast::{self, Expr, TableInternalId};
-use crate::dialect::AssignKind;
-use crate::dialect::AssignTarget;
-use crate::dialect::CallShape;
-use crate::dialect::ChosenCall;
-use crate::dialect::ExprPlace;
-use crate::dialect::StatementTyper;
-use crate::dialect::UnifyPlace;
+use crate::dialect::{
+    AssignKind, AssignTarget, CallShape, ChosenCall, ExprPlace, ResultListUse, StatementTyper,
+    UnifyPlace,
+};
 use crate::schema::{BTreeTable, Column};
 use crate::translate::expr::{walk_expr, WalkControl};
 use crate::Result;
@@ -69,6 +67,20 @@ impl Typing {
         assert!(self.0.is_none(), "{what}");
     }
 
+    /// Refuses a value that the code of the engine computes for a column to
+    /// store, in a statement with a typer. The typer converts each value
+    /// that the statement gives to the type of its column
+    /// ([StatementTyping::assign]), and a value that comes here did not
+    /// pass that step.
+    pub(super) fn refuse_engine_assignment(&self) -> Result<()> {
+        match &self.0 {
+            Some(_) => Err(crate::dialect::typer::not_wired(
+                "a value that a column stores",
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// [StatementTyping::assign_to_column].
     pub(super) fn assign_to_column(
         &self,
@@ -79,6 +91,34 @@ impl Typing {
     ) -> Result<()> {
         match &self.0 {
             Some(typing) => typing.assign_to_column(expr, column, kind, tables),
+            None => Ok(()),
+        }
+    }
+
+    /// [StatementTyping::finish_result_list].
+    pub(super) fn finish_result_list(
+        &self,
+        columns: &mut [ResultSetColumn],
+        usage: ResultListUse,
+        tables: &TableReferences,
+    ) -> Result<()> {
+        match &self.0 {
+            Some(typing) => typing.finish_result_list(columns, usage, tables),
+            None => Ok(()),
+        }
+    }
+
+    /// [StatementTyping::finish_unevaluated_result_list].
+    pub(super) fn finish_unevaluated_result_list(
+        &self,
+        columns: &mut [ResultSetColumn],
+        tables: &TableReferences,
+        keep_evaluated_parts: impl Fn(&mut Expr) -> Result<()>,
+    ) -> Result<()> {
+        match &self.0 {
+            Some(typing) => {
+                typing.finish_unevaluated_result_list(columns, tables, keep_evaluated_parts)
+            }
             None => Ok(()),
         }
     }
@@ -154,6 +194,13 @@ impl Typing {
         );
     }
 
+    /// [StatementTyping::set_subquery_columns].
+    pub(super) fn set_subquery_columns(&self, subquery_id: TableInternalId, plan: &Plan) {
+        if let Some(typing) = &self.0 {
+            typing.set_subquery_columns(subquery_id, plan);
+        }
+    }
+
     /// The value that the typer of the statement gives `column`, a column
     /// with no DEFAULT, when the statement gives no value. PostgreSQL gives
     /// such a column a NULL converted to the type of the column
@@ -194,6 +241,16 @@ impl Typing {
                 tables,
                 typing,
             ),
+            None => Ok(()),
+        }
+    }
+
+    /// [crate::translate::expand::declare_recursive_cte_columns].
+    pub(super) fn declare_recursive_cte_columns(&self, non_recursive: &mut Plan) -> Result<()> {
+        match &self.0 {
+            Some(typing) => {
+                crate::translate::expand::declare_recursive_cte_columns(non_recursive, typing)
+            }
             None => Ok(()),
         }
     }
@@ -369,6 +426,68 @@ impl StatementTyping {
         self.typer.borrow_mut().unify(inputs, &contexts, place)
     }
 
+    /// Completes the result list `columns` of a query whose tables are
+    /// `tables`: [StatementTyper::finish] for each column, then
+    /// [StatementTyper::finish_result_list], and gives each column its type.
+    pub(super) fn finish_result_list(
+        &self,
+        columns: &mut [ResultSetColumn],
+        usage: ResultListUse,
+        tables: &TableReferences,
+    ) -> Result<()> {
+        {
+            let mut exprs: Vec<&mut Expr> = columns.iter_mut().map(|c| &mut c.expr).collect();
+            self.finish_result_exprs(&mut exprs, usage, tables)?;
+        }
+        for column in columns.iter_mut() {
+            column.value_type = Some(self.value_type(&column.expr, Some(tables)));
+        }
+        Ok(())
+    }
+
+    /// Completes the result list `columns` of an EXISTS query that evaluates
+    /// no result column. `keep_evaluated_parts` replaces each part of a
+    /// column that the planner does not code with NULL
+    /// ([crate::translate::select::plan_bound_select]). The typer types a
+    /// column that is NULL as a whole, and then completes the list, so it
+    /// checks no value that is never evaluated.
+    fn finish_unevaluated_result_list(
+        &self,
+        columns: &mut [ResultSetColumn],
+        tables: &TableReferences,
+        keep_evaluated_parts: impl Fn(&mut Expr) -> Result<()>,
+    ) -> Result<()> {
+        for column in columns.iter_mut() {
+            keep_evaluated_parts(&mut column.expr)?;
+            if matches!(column.expr, Expr::Literal(ast::Literal::Null)) {
+                self.type_node(&mut column.expr, Some(tables))?;
+            }
+        }
+        self.finish_result_list(columns, ResultListUse::Query, tables)
+    }
+
+    /// Completes the expressions `columns` of a result list or of a
+    /// RETURNING list, whose names are bound to `tables`.
+    fn finish_result_exprs(
+        &self,
+        columns: &mut [&mut Expr],
+        usage: ResultListUse,
+        tables: &TableReferences,
+    ) -> Result<()> {
+        for column in columns.iter_mut() {
+            self.finish(column, ExprPlace::Result, Some(tables))?;
+        }
+        self.typer.borrow_mut().finish_result_list(
+            columns,
+            usage,
+            &self.bound_names(Some(tables)),
+        )?;
+        for column in columns.iter() {
+            assert_typed(column);
+        }
+        Ok(())
+    }
+
     /// [StatementTyper::value_type] for `expr`, whose names are bound to
     /// `tables`.
     pub(super) fn value_type(
@@ -442,6 +561,19 @@ impl StatementTyping {
         )
     }
 
+    /// [StatementTyper::recursive_column_type].
+    pub(super) fn recursive_column_type(&self, non_recursive: ast::ValueType) -> ast::ValueType {
+        self.typer.borrow().recursive_column_type(non_recursive)
+    }
+
+    /// Keeps the types of the result columns of the subquery expression
+    /// `subquery_id`, which `plan` computes, for the node that reads it.
+    fn set_subquery_columns(&self, subquery_id: TableInternalId, plan: &Plan) {
+        self.subquery_columns
+            .borrow_mut()
+            .insert(subquery_id, result_value_types(plan));
+    }
+
     fn bound_names<'a>(&'a self, tables: Option<&'a TableReferences>) -> BoundNames<'a> {
         BoundNames {
             tables,
@@ -449,6 +581,13 @@ impl StatementTyping {
             subquery_columns: &self.subquery_columns,
         }
     }
+}
+
+/// The type of each result column of `plan`, a query of a dialect that types
+/// whose result list is complete.
+pub(super) fn result_value_types(plan: &Plan) -> Vec<ast::ValueType> {
+    plan.result_value_types()
+        .expect("a complete result list of a dialect that types has its types")
 }
 
 /// What name binding found for the names of an expression that is bound to

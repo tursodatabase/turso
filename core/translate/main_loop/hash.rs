@@ -387,7 +387,7 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
                             .get_type_def(&column.ty_str, build_table.table.is_strict())
                             .is_none()
                         {
-                            maybe_apply_affinity(column.ty(), payload_reg + i, planner.program);
+                            maybe_apply_affinity(column, payload_reg + i, planner.program);
                         }
                     }
                     _ => planner.program.emit_column_or_rowid(
