@@ -5052,6 +5052,7 @@ fn build_seek_def_from_constraints(
 /// since a descending index is laid out in reverse order, the comparison operators are reversed, e.g. LT becomes GT, LE becomes GE, etc.
 /// So when you see e.g. a SeekOp::GT for a descending index, it actually means that we are seeking the first row where the index key is LESS than the seek key.
 ///
+#[turso_macros::spec(requires: key.iter().rev().skip(1).all(|k| k.eq.is_some()))]
 fn build_seek_def(
     iter_dir: IterationDirection,
     mut key: Vec<SeekRangeConstraint>,
