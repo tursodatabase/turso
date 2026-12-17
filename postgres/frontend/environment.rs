@@ -250,7 +250,8 @@ pub(crate) fn has_implementation(catalog: &PgCatalog, function: Oid) -> bool {
         // row is the columns of the scan. The code of a call in another
         // place refuses it.
         _ if row.prorettype == crate::functions::lsyscache::RECORDOID => {
-            crate::functions::row_implementation(function).is_some()
+            crate::backend_functions::backend_row_code(function).is_some()
+                || crate::functions::row_implementation(function).is_some()
         }
         _ => {
             crate::backend_functions::backend_code(function).is_some()

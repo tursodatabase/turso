@@ -219,6 +219,9 @@ pub(crate) fn set_code(typer: &PgTyper, function: ast::FunctionId) -> Result<Arc
         if row.prorettype == crate::functions::lsyscache::RECORDOID {
             // A function that returns one row: its OUT parameters or the
             // column definition list of the call give the columns.
+            if let Some(code) = crate::backend_functions::backend_row_code(oid) {
+                return Ok(code);
+            }
             let port = crate::functions::row_implementation(oid)
                 .ok_or_else(|| not_supported_function(row))?;
             return Ok(Arc::new(RowPortCode { row, port }));

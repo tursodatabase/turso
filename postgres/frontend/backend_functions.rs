@@ -17,22 +17,22 @@ use crate::functions::error::{
 };
 use crate::functions::session::Session;
 use turso_core::ast::RelationKind;
-use turso_core::dialect::{CallContext, ScalarCode, SequenceCode};
+use turso_core::dialect::{CallContext, ScalarCode, SequenceCode, SetCode, SetRows};
 use turso_core::namespace::mangle_name;
 use turso_core::security::permission::{Action, Object, PermissionDenied};
 use turso_core::security::roles::RoleId;
 use turso_core::types::Value;
 use turso_core::{ast, NamespaceRef, MAIN_DB_ID};
-use turso_core::{Connection, LimboError, Register, Result};
+use turso_core::{Connection, IOResult, LimboError, Register, Result, Statement};
 use turso_pg_catalog::Oid;
 use turso_pg_parser::role_keyword::RoleKeyword;
 
 use crate::catalog::{
     catalog_name_by_oid, current_database_name, pg_get_indexdef, role_name_by_oid, role_oid,
-    role_oid_by_name, IndexDefinitionPart,
+    role_oid_by_name, schema_name_of, sequence_state_query, IndexDefinitionPart,
 };
 use crate::catalog_functions::{role_keyword_name, table_is_visible};
-use crate::classes::{class_catalog, ClassCatalog};
+use crate::classes::{class_catalog, role_has_relation_privilege, ClassCatalog};
 use crate::error::{not_supported, sqlstate_error};
 use crate::namespace::acl::{
     role_has_schema_privileges, schema_named, schema_of_oid, SchemaPrivilegeQuery,
@@ -166,6 +166,102 @@ fn currval(conn: &Connection, args: &[Register]) -> Result<Value> {
             format!("currval of sequence \"{name}\" is not yet defined in this session"),
             None,
         )),
+    }
+}
+
+/// The code of the pg_proc row `function` in FROM, when it is a function of
+/// this module that returns one row (a function that returns `record`).
+pub(crate) fn backend_row_code(function: Oid) -> Option<Arc<dyn SetCode>> {
+    match function {
+        // pg_get_sequence_data(regclass)
+        6427 => Some(Arc::new(SequenceData)),
+        _ => None,
+    }
+}
+
+/// `pg_get_sequence_data(regclass)` (sequence.c): `last_value` and
+/// `is_called` of the sequence, which pg_dump reads for each sequence. The
+/// row is NULL for a relation that is not a sequence, for an oid of no
+/// relation, and for a role without the SELECT privilege on the sequence:
+/// the function does not fail, so that pg_dump can call it for each row of
+/// pg_sequence.
+#[derive(Debug)]
+struct SequenceData;
+
+impl SetCode for SequenceData {
+    fn rows(
+        &self,
+        context: &CallContext<'_>,
+        columns: &[ast::ValueType],
+        _definitions: Option<&[String]>,
+        args: &[Value],
+    ) -> Result<SetRows> {
+        assert_eq!(columns.len(), 2, "the row is last_value and is_called");
+        let conn = context.connection;
+        let oid = i64::from(datum::get_oid(&args[0]));
+        let schema = conn.current_schema();
+        let classes = class_catalog(&schema).expect("a database of the frontend has its relations");
+        let sequence = classes.get_by_oid(oid).filter(|class| {
+            // pg_class_aclcheck with ACL_SELECT. USAGE, which is enough for
+            // currval, is not enough here.
+            class.relkind == RelationKind::Sequence
+                && (conn.current_role_is_superuser()
+                    || role_has_relation_privilege(
+                        &schema,
+                        class.relnamespace,
+                        &class.relname,
+                        conn.current_role(),
+                        ast::Privilege::Select,
+                    ))
+        });
+        let statement = match sequence {
+            Some(class) => Some(conn.prepare_internal(sequence_state_query(
+                schema_name_of(&schema, class.relnamespace),
+                &class.relname,
+            ))?),
+            None => None,
+        };
+        Ok(Box::new(SequenceDataRows {
+            statement,
+            row: Some(vec![Value::Null; 2]),
+        }))
+    }
+}
+
+/// The one row of a call of [SequenceData]. The state of a sequence is in a
+/// table of the engine, so a statement of the engine reads it. The statement
+/// runs on the connection of the call, in the transaction of the statement
+/// that calls the function, and it can wait for IO.
+struct SequenceDataRows {
+    /// The statement that reads the state. None when the row is NULL, and
+    /// after the statement is done.
+    statement: Option<Statement>,
+    /// The row. None after the iterator gave it.
+    row: Option<Vec<Value>>,
+}
+
+impl Iterator for SequenceDataRows {
+    type Item = Result<IOResult<Vec<Value>>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let row = self.row.as_mut()?;
+        if let Some(statement) = self.statement.as_mut() {
+            let result = statement.run_with_row_callback_nonblock(|state| {
+                row[0] = datum::int64(state.get::<i64>(0)?);
+                row[1] = datum::bool(state.get::<i64>(1)? != 0);
+                Ok(())
+            });
+            match result {
+                Ok(IOResult::Done(())) => self.statement = None,
+                Ok(IOResult::IO(io)) => return Some(Ok(IOResult::IO(io))),
+                Err(error) => {
+                    self.statement = None;
+                    self.row = None;
+                    return Some(Err(*error));
+                }
+            }
+        }
+        self.row.take().map(|row| Ok(IOResult::Done(row)))
     }
 }
 

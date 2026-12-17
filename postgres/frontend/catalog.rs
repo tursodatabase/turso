@@ -1935,7 +1935,7 @@ fn namespaces_sorted(schema: &Schema) -> Vec<NamespaceId> {
 }
 
 /// The PostgreSQL schema name of `namespace`.
-fn schema_name_of(schema: &Schema, namespace: NamespaceId) -> &str {
+pub(crate) fn schema_name_of(schema: &Schema, namespace: NamespaceId) -> &str {
     schema.namespace_name(namespace).unwrap_or("")
 }
 
@@ -4451,11 +4451,7 @@ impl SnapshotRows for PgSequencesTable {
                 // two integers.
                 queries.push(RowQuery {
                     row: position,
-                    sql: format!(
-                        "SELECT last_value, is_called FROM {}.{}",
-                        quote_identifier(schema_name.as_str()),
-                        quote_identifier(sequence.as_str())
-                    ),
+                    sql: sequence_state_query(schema_name.as_str(), sequence.as_str()),
                     fill: |row, cells| {
                         if row.get::<i64>(1)? != 0 {
                             cells[SEQUENCES_LAST_VALUE] = Value::from_i64(row.get::<i64>(0)?);
@@ -4467,6 +4463,17 @@ impl SnapshotRows for PgSequencesTable {
         }
         queries
     }
+}
+
+/// The engine statement that reads the stored state of the sequence
+/// `sequence` of the schema `schema_name`: one row with `last_value` and
+/// `is_called`, as integers.
+pub(crate) fn sequence_state_query(schema_name: &str, sequence: &str) -> String {
+    format!(
+        "SELECT last_value, is_called FROM {}.{}",
+        quote_identifier(schema_name),
+        quote_identifier(sequence)
+    )
 }
 
 const SEQUENCES_SCHEMANAME: usize = 0;
