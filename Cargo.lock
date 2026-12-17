@@ -7465,6 +7465,7 @@ dependencies = [
  "strum",
  "tempfile",
  "tracing",
+ "turso_ast",
  "turso_core",
  "turso_ext",
  "turso_macros",
