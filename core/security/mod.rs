@@ -32,8 +32,9 @@
 //!   [`crate::Dialect::can_set_role`].
 //! - Relations: [`crate::Dialect::relation_owner`],
 //!   [`crate::Dialect::role_has_relation_privilege`],
-//!   [`crate::Dialect::table_rls_enabled`] and
-//!   [`crate::Dialect::row_security_policies`].
+//!   [`crate::Dialect::table_rls_enabled`],
+//!   [`crate::Dialect::row_security_policies`] and
+//!   [`crate::Dialect::policy_reading_column`].
 //!
 //! The defaults of these methods know only [`roles::RoleId::SUPERUSER`],
 //! give every role every privilege and no table row-level security.

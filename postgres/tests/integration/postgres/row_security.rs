@@ -97,6 +97,39 @@ fn policies_are_visible_to_another_connection_and_kept_after_reopening() {
     assert_eq!(rows(&alice, listed_policies), policies);
 }
 
+/// The catalog records which columns a policy reads by the oid of the table,
+/// so the record is still true after the table gets a new name.
+#[test]
+fn a_column_that_a_policy_reads_is_kept_after_renaming_the_table_and_reopening() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE documents (id int, owner text, title text, note text)")
+        .unwrap();
+    conn.execute(
+        "CREATE POLICY own ON documents USING (owner = current_user) WITH CHECK (title <> '')",
+    )
+    .unwrap();
+    conn.execute("ALTER TABLE documents RENAME TO papers")
+        .unwrap();
+    conn.close().unwrap();
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    for column in ["owner", "title"] {
+        let error = conn
+            .execute(format!("ALTER TABLE papers DROP COLUMN {column}"))
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "cannot change column \"{column}\" of table \"papers\" because policy \"own\" uses it"
+            )
+        );
+    }
+    conn.execute("ALTER TABLE papers DROP COLUMN note").unwrap();
+}
+
 /// The stored text of this condition parses to a tree that is not the tree
 /// that `CREATE POLICY` compiled. The session must use the tree that a
 /// reopen reads.

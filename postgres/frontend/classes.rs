@@ -26,6 +26,7 @@ use std::sync::Arc;
 use turso_core::alloc::TryClone;
 use turso_core::ast;
 use turso_core::namespace::NamespaceId;
+use turso_core::schema::stored_query::TableRead;
 use turso_core::schema::{is_user_relation_name, BTreeTable, RelationKind, Schema, UniqueSet};
 use turso_core::security::permission::{Action, Object, PermissionDenied};
 use turso_core::security::roles::RoleId;
@@ -54,7 +55,7 @@ use crate::function_catalog;
 use crate::indexes::{NewIndex, NewIndexColumn};
 use crate::namespace::acl::emit_grant_schemas;
 pub(crate) use crate::oids::FIRST_NORMAL_OBJECT_ID;
-use crate::policies::{self, PolicyDetails, TablePolicies};
+use crate::policies::{self, ColumnReads, ConditionDetails, PolicyDetails, TablePolicies};
 use crate::roles::predefined::privileges_on_all_relations;
 use crate::roles::{schema_roles, stored_role_id};
 use crate::schema_init::{is_stored_catalog_table, TableInit};
@@ -461,6 +462,15 @@ impl ClassCatalog {
     pub(crate) fn set_policies(&mut self, rows: &[Vec<Value>]) -> turso_core::Result<()> {
         for row in rows {
             let (table_oid, details, policy) = policies::policy_from_row(row)?;
+            if let Some(read) = details
+                .reads()
+                .find(|read| !self.by_oid.contains_key(&read.rel))
+            {
+                return Err(LimboError::Corrupt(format!(
+                    "policy \"{}\" reads the relation {}, which has no class row",
+                    policy.name, read.rel
+                )));
+            }
             let table = self.by_oid.get_mut(&table_oid).ok_or_else(|| {
                 LimboError::Corrupt(format!(
                     "policy \"{}\" is on the relation {table_oid}, which has no class row",
@@ -976,6 +986,23 @@ pub(crate) fn row_security_policies<'a>(
     class_catalog(schema)
         .and_then(|catalog| catalog.get_by_name(namespace, name))
         .map_or(&[], |class| class.relpolicies.as_slice())
+}
+
+/// [`turso_core::Dialect::policy_reading_column`] for the PostgreSQL
+/// frontend.
+pub(crate) fn policy_reading_column<'a>(
+    schema: &'a Schema,
+    namespace: NamespaceId,
+    table: &str,
+    column: &str,
+) -> Option<&'a str> {
+    let catalog = class_catalog(schema)?;
+    let table_oid = catalog.get_by_name(namespace, table)?.oid;
+    catalog
+        .classes()
+        .flat_map(|class| class.relpolicies.iter())
+        .find(|(details, _)| details.reads_column(table_oid, column))
+        .map(|(_, policy)| policy.name.as_str())
 }
 
 /// The catalog of a PostgreSQL database: the engine's `sqlite_schema` rows,
@@ -2407,6 +2434,8 @@ pub(crate) fn translate_access_statement(
             namespace,
             name,
             policy,
+            using_reads,
+            check_reads,
         } => {
             let class = user_relation_class(schema, *namespace, name)?;
             let policy_name = policy.policy_name.as_str();
@@ -2430,20 +2459,22 @@ pub(crate) fn translate_access_statement(
                 using_expr: policy.using_expr.as_deref().cloned(),
                 check_expr: policy.check_expr.as_deref().cloned(),
             };
+            let using = condition_details(schema, policy.using_sql.as_deref(), using_reads)?;
+            let check = condition_details(schema, policy.check_sql.as_deref(), check_reads)?;
             let oid_reg = policies::emit_create_policy(
                 program,
                 ctx,
                 class.oid,
                 &mut row_policy,
-                policy.using_sql.as_deref(),
-                policy.check_sql.as_deref(),
+                using.as_ref(),
+                check.as_ref(),
             )?;
             PolicyCreated {
                 namespace: *namespace,
                 name: name.to_string(),
                 policy: row_policy,
-                using_sql: policy.using_sql.clone(),
-                check_sql: policy.check_sql.clone(),
+                using,
+                check,
             }
             .emit(program, oid_reg);
         }
@@ -2566,6 +2597,31 @@ fn user_relation_class<'a>(
         .and_then(|catalog| catalog.get_by_name(namespace, name))
         .filter(|class| !class.relnamespace.is_root())
         .ok_or_else(|| system_catalog_permission_denied(name))
+}
+
+/// What the catalog keeps of a condition that `CREATE POLICY` wrote as `sql`
+/// and that reads `reads`, or None for a condition that the policy lacks.
+fn condition_details(
+    schema: &Schema,
+    sql: Option<&str>,
+    reads: &[TableRead],
+) -> turso_core::Result<Option<ConditionDetails>> {
+    let Some(sql) = sql else {
+        return Ok(None);
+    };
+    let reads = reads
+        .iter()
+        .map(|read| {
+            Ok(ColumnReads {
+                rel: user_relation_class(schema, read.namespace, &read.table)?.oid,
+                columns: read.columns.iter().cloned().collect(),
+            })
+        })
+        .collect::<turso_core::Result<Vec<_>>>()?;
+    Ok(Some(ConditionDetails {
+        sql: sql.to_string(),
+        reads,
+    }))
 }
 
 /// PostgreSQL's error for a statement that changes system catalog `name`.
@@ -3270,8 +3326,8 @@ struct PolicyCreated {
     namespace: NamespaceId,
     name: String,
     policy: RowPolicy,
-    using_sql: Option<String>,
-    check_sql: Option<String>,
+    using: Option<ConditionDetails>,
+    check: Option<ConditionDetails>,
 }
 
 impl PolicyCreated {
@@ -3291,8 +3347,8 @@ impl PolicyCreated {
             class.relpolicies.push(
                 PolicyDetails {
                     oid,
-                    using_sql: self.using_sql.clone(),
-                    check_sql: self.check_sql.clone(),
+                    using: self.using.clone(),
+                    check: self.check.clone(),
                 },
                 self.policy.clone(),
             );
@@ -3794,8 +3850,8 @@ mod tests {
                 using_expr: None,
                 check_expr: None,
             },
-            using_sql: None,
-            check_sql: None,
+            using: None,
+            check: None,
         };
 
         created
@@ -3818,6 +3874,38 @@ mod tests {
         .unwrap();
         let table = classes.get_by_name(NamespaceId::ROOT, "t").unwrap();
         assert!(table.relpolicies.is_empty());
+    }
+
+    /// A read of a table that does not exist means that the table was dropped
+    /// without its policies, so the conditions cannot be trusted.
+    #[test]
+    fn a_stored_policy_that_reads_a_missing_relation_is_corruption() {
+        let policy_reading = |table_oid: i64| {
+            vec![
+                Value::from_i64(20000),
+                Value::build_text("p"),
+                Value::from_i64(TABLE_OID),
+                Value::from_i64(i64::from(b'*')),
+                Value::from_i64(1),
+                Value::build_text("{0}"),
+                Value::build_text(format!(
+                    r#"{{"rel":{TABLE_OID},"expr":"1","reads":[{{"rel":{table_oid},"columns":["a"]}}],"sql":"true"}}"#
+                )),
+                Value::Null,
+            ]
+        };
+
+        let known = table_and_sequence().set_policies(&[policy_reading(TABLE_OID)]);
+        let missing = table_and_sequence().set_policies(&[policy_reading(30000)]);
+
+        assert!(known.is_ok(), "{known:?}");
+        let Err(LimboError::Corrupt(message)) = missing else {
+            panic!("{missing:?}");
+        };
+        assert_eq!(
+            message,
+            "policy \"p\" reads the relation 30000, which has no class row"
+        );
     }
 
     #[test]
