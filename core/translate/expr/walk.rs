@@ -186,6 +186,7 @@ macro_rules! define_walk_expr {
                             | ast::Expr::Literal(_)
                             | ast::Expr::TypedConst { .. }
                             | ast::Expr::DoublyQualified(..)
+                            | ast::Expr::InvalidParameterValue(_)
                             | ast::Expr::Name(_)
                             | ast::Expr::Qualified(..)
                             | ast::Expr::Parameter(_)
@@ -394,6 +395,7 @@ pub(super) fn for_each_child_mut(
         | ast::Expr::Literal(_)
         | ast::Expr::TypedConst { .. }
         | ast::Expr::DoublyQualified(..)
+        | ast::Expr::InvalidParameterValue(_)
         | ast::Expr::Name(_)
         | ast::Expr::Qualified(..)
         | ast::Expr::Parameter(_)
@@ -487,6 +489,7 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> b
                 | ast::Expr::FunctionCallStar { .. }
                 | ast::Expr::Like { .. }
                 | ast::Expr::Raise(_, _)
+                | ast::Expr::InvalidParameterValue(_)
                 | ast::Expr::Binary(
                     _,
                     ast::Operator::ArrowRight

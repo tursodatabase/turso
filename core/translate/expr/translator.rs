@@ -313,6 +313,16 @@ fn translate_expr_by_kind(
         ast::Expr::Raise(..) => {
             translate_raise_expr(program, referenced_tables, expr, target_register, resolver)
         }
+        ast::Expr::InvalidParameterValue(message) => {
+            program.emit_insn(Insn::Halt {
+                error_info: Some(Box::new(HaltErrorInfo::InvalidParameterValue)),
+                err_code: SQLITE_ERROR,
+                description: message.as_str().into(),
+                on_error: crate::vdbe::insn::HaltAction::ABORT,
+                description_reg: None,
+            });
+            Ok(target_register)
+        }
         ast::Expr::Subquery(_) => {
             crate::bail_parse_error!("Subquery is not supported in this position")
         }

@@ -124,7 +124,7 @@ pub(crate) fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
         // RAISE stops the statement and gives no value, so like NULL it adds no
         // kind to a CASE or coalesce: `coalesce(CAST(value AS integer),
         // RAISE(ABORT, 'bad'))` is an integer.
-        ast::Expr::Raise(..) => ExprType::Null,
+        ast::Expr::Raise(..) | ast::Expr::InvalidParameterValue(_) => ExprType::Null,
         // Expressions whose value is never a custom-type value. SQLite's affinity
         // gives their built-in type.
         ast::Expr::FunctionCallStar { name, .. } if name.as_str().eq_ignore_ascii_case("count") => {

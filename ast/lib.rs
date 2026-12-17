@@ -770,6 +770,10 @@ pub enum Expr {
     Qualified(Name, Name),
     /// `RAISE` function call
     Raise(ResolveType, Option<Box<Expr>>),
+    /// Fails the statement with an invalid parameter value error that has
+    /// this message. No SQL text makes it: a dialect's translator does, for a
+    /// check of an argument that it puts around the argument.
+    InvalidParameterValue(String),
     /// Subquery expression
     Subquery(Box<Select>),
     /// Unary expression

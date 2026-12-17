@@ -517,7 +517,15 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::OutOfMemory => ERRCODE_OUT_OF_MEMORY,
         LimboError::TableLocked | LimboError::Busy => ERRCODE_LOCK_NOT_AVAILABLE,
         LimboError::Interrupt => ERRCODE_QUERY_CANCELED,
-        LimboError::Raise(_, error) => raise_sqlstate(&error.to_string()),
+        LimboError::Raise(_, raised) => match raised.as_ref() {
+            LimboError::SqlError(_) => ERRCODE_RAISE_EXCEPTION,
+            LimboError::ConstraintViolation(violation)
+                if violation.kind == ConstraintKind::Trigger =>
+            {
+                ERRCODE_RAISE_EXCEPTION
+            }
+            error => sqlstate(error),
+        },
         LimboError::RaiseIgnore => ERRCODE_ASSERT_FAILURE,
         LimboError::Corrupt(_) | LimboError::NotADB => ERRCODE_DATA_CORRUPTED,
         LimboError::Dialect(error) => error.code,
@@ -533,16 +541,6 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         | LimboError::WrongObjectKind(_)
         | LimboError::InvalidFunctionType { .. } => ERRCODE_WRONG_OBJECT_TYPE,
         _ => ERRCODE_INTERNAL_ERROR,
-    }
-}
-
-/// The SQLSTATE of a RAISE. The translator and the types of the engine check
-/// values with RAISE, and PostgreSQL gives these checks their own SQLSTATE.
-fn raise_sqlstate(msg: &str) -> &'static str {
-    if msg.starts_with("cannot call ") || msg.ends_with(" must be an array of objects") {
-        ERRCODE_INVALID_PARAMETER_VALUE
-    } else {
-        ERRCODE_RAISE_EXCEPTION
     }
 }
 
@@ -698,6 +696,38 @@ mod tests {
                 code,
                 "wrong SQLSTATE for {e:?}"
             );
+        }
+    }
+
+    #[test]
+    fn message_of_an_untyped_error_does_not_change_its_sqlstate() {
+        for message in [
+            "no such table: t",
+            "table t already exists",
+            "no such database: d",
+            "no such savepoint: s",
+            "NOT NULL constraint failed",
+            "invalid input for type boolean: \"x\"",
+        ] {
+            for (variant, code) in [
+                (
+                    LimboError::ParseError as fn(String) -> LimboError,
+                    ERRCODE_SYNTAX_ERROR,
+                ),
+                (LimboError::InvalidArgument, ERRCODE_DATA_EXCEPTION),
+                (
+                    LimboError::SqlError,
+                    ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION,
+                ),
+                (LimboError::TxError, ERRCODE_INVALID_TRANSACTION_STATE),
+                (
+                    LimboError::Constraint,
+                    ERRCODE_INTEGRITY_CONSTRAINT_VIOLATION,
+                ),
+            ] {
+                let error = variant(message.to_string());
+                assert_eq!(ErrorReport::from(&error).sqlstate, code, "{error:?}");
+            }
         }
     }
 }

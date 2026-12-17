@@ -133,8 +133,12 @@ fields are available without a separate conversion. `core_error()` and
 `std::error::Error::source()` expose the original engine error.
 
 The CLI prints these fields and the wire server serializes them. Error
-classification and PostgreSQL wording belong in the frontend. Explicit
-access through `Connection::inner()` uses the core API and its error type.
+classification and PostgreSQL wording belong in the frontend. The variant of
+`LimboError` decides the SQLSTATE (`sqlstate()` in `postgres/frontend/error.rs`).
+The text of the message does not, because it can contain any name. When an error
+of core needs another SQLSTATE, give it another variant where core raises it.
+Explicit access through `Connection::inner()` uses the core API and its error
+type.
 
 ## Rust tests
 

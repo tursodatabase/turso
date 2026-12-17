@@ -76,6 +76,7 @@ pub(super) fn validate_default_expr(expr: &ast::Expr, col: &ColumnDefinition) ->
             | ast::Expr::DoublyQualified(_, _, _)
             | ast::Expr::Parameter(_)
             | ast::Expr::Raise(_, _)
+            | ast::Expr::InvalidParameterValue(_)
             | ast::Expr::Exists(_)
             | ast::Expr::InSelect { .. }
             | ast::Expr::InTable { .. }
@@ -643,6 +644,7 @@ fn validate_check_types_in_expr(
         | ast::Expr::Default
         | ast::Expr::FunctionCallStar { .. }
         | ast::Expr::Raise(_, _)
+        | ast::Expr::InvalidParameterValue(_)
         | ast::Expr::Exists(_)
         | ast::Expr::Subquery(_)
         | ast::Expr::SubqueryResult { .. } => {}

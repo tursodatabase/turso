@@ -606,7 +606,7 @@ fn translate_leaf_condition_expr(
         ast::Expr::FunctionCallStar { .. } => {
             crate::bail_parse_error!("FunctionCallStar in WHERE clause is not supported");
         }
-        ast::Expr::Raise(_, _) => {
+        ast::Expr::Raise(_, _) | ast::Expr::InvalidParameterValue(_) => {
             crate::bail_parse_error!("RAISE in WHERE clause is not supported");
         }
         ast::Expr::Between { .. } => {

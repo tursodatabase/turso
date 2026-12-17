@@ -296,6 +296,18 @@ test add-not-null-column-called-no-such-table-to-a-table-with-rows {
 @sqlstate 23502
 expect error {}
 
+test json-to-recordset-of-an-object {
+    SELECT * FROM json_to_recordset('{"a":1}') AS r(a int);
+}
+@sqlstate 22023
+expect error {}
+
+test json-to-recordset-of-an-array-of-scalars {
+    SELECT * FROM json_to_recordset('[1]') AS r(a int);
+}
+@sqlstate 22023
+expect error {}
+
 test release-missing-savepoint-called-no-such-table {
     BEGIN;
     RELEASE SAVEPOINT "no such table";

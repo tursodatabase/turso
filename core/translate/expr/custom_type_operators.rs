@@ -608,6 +608,7 @@ fn operator_uses(expr: &mut ast::Expr) -> (Vec<&mut ast::Expr>, Vec<OperatorUse>
         | ast::Expr::Parenthesized(_)
         | ast::Expr::Qualified(..)
         | ast::Expr::Raise(..)
+        | ast::Expr::InvalidParameterValue(_)
         | ast::Expr::Register { .. }
         | ast::Expr::AggregateOfEnclosingQuery { .. }
         | ast::Expr::RowId { .. }

@@ -325,6 +325,79 @@ fn array_types_with_more_than_seven_dimensions_are_not_supported() {
     }
 }
 
+/// The PostgreSQL translator checks the argument of functions such as
+/// json_to_recordset, and the check has its own SQLSTATE. The text of a RAISE
+/// that a user wrote must not be taken for such a check.
+#[test]
+fn raise_of_a_user_reports_raise_exception_for_each_message() {
+    let (_io, conn) = pg_connection();
+    for message in [
+        "cannot call json_to_recordset on a scalar",
+        "argument of f must be an array of objects",
+        "some other message",
+    ] {
+        let error = conn
+            .inner()
+            .prepare_sqlite(format!("SELECT RAISE(ABORT, '{message}')"))
+            .unwrap()
+            .run_ignore_rows()
+            .unwrap_err();
+        let report = ErrorReport::from(&error);
+        assert_eq!(report.sqlstate, "P0001", "{error:?}");
+        assert_eq!(report.message, message);
+    }
+}
+
+#[test]
+fn failed_statement_undoes_its_own_changes_and_no_more() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 10), (2, 20)")
+        .unwrap();
+    let rows = || {
+        conn.query("SELECT id, v FROM t ORDER BY id")
+            .unwrap()
+            .unwrap()
+            .run_collect_rows()
+            .unwrap()
+            .iter()
+            .map(|row| (row[0].as_int().unwrap(), row[1].as_int().unwrap()))
+            .collect::<Vec<_>>()
+    };
+    for (sql, code) in [
+        (
+            "INSERT INTO t VALUES (4, 40), (4, 41) ON CONFLICT (id) DO UPDATE SET v = 0",
+            "21000",
+        ),
+        ("UPDATE t SET v = (SELECT v FROM t)", "21000"),
+        ("ALTER TABLE t ADD COLUMN c INT NOT NULL", "23502"),
+        (
+            "INSERT INTO t SELECT a, a FROM json_to_recordset('[{\"a\":4},5]') AS r(a INT)",
+            "22023",
+        ),
+        ("RELEASE SAVEPOINT nosuch", "3B001"),
+        ("ROLLBACK TO SAVEPOINT nosuch", "3B001"),
+    ] {
+        conn.execute("BEGIN").unwrap();
+        conn.execute("INSERT INTO t VALUES (3, 30)").unwrap();
+        conn.execute("SAVEPOINT before_error").unwrap();
+        let error = exec_err(&conn, sql);
+        assert_eq!(error.sqlstate, code, "{sql}: {error:?}");
+        assert!(!conn.inner().get_auto_commit(), "{sql}");
+        conn.execute("ROLLBACK TO SAVEPOINT before_error").unwrap();
+        assert_eq!(rows(), [(1, 10), (2, 20), (3, 30)], "{sql}");
+        conn.execute("ROLLBACK").unwrap();
+
+        // RELEASE and ROLLBACK TO need a transaction block.
+        if code != "3B001" {
+            exec_err(&conn, sql);
+        }
+        assert!(conn.inner().get_auto_commit(), "{sql}");
+        assert_eq!(rows(), [(1, 10), (2, 20)], "{sql}");
+    }
+}
+
 #[test]
 fn nested_begin_keeps_the_open_transaction() {
     // PostgreSQL warns "there is already a transaction in progress" for BEGIN

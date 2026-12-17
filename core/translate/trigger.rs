@@ -449,6 +449,7 @@ impl CrossDbCheckCtx<'_> {
                 | ast::Expr::Parenthesized(..)
                 | ast::Expr::Qualified(..)
                 | ast::Expr::Raise(..)
+                | ast::Expr::InvalidParameterValue(_)
                 | ast::Expr::Unary(..)
                 | ast::Expr::Parameter(..)
                 | ast::Expr::SubqueryResult { .. }

@@ -523,6 +523,7 @@ pub(crate) fn row_value_len(expr: &Expr) -> Result<usize> {
         | Expr::NotNull(_)
         | Expr::Qualified(..)
         | Expr::Raise(..)
+        | Expr::InvalidParameterValue(_)
         | Expr::Register { .. }
         | Expr::AggregateOfEnclosingQuery { .. }
         | Expr::RowId { .. }
