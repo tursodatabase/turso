@@ -1286,6 +1286,8 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     ///
     /// Returns the copy of the row when the entry where it stops is visible and comes
     /// first. The walk then lands on the MvStore head.
+    #[spec(ensures: |out| !matches!(out, Ok(Some(_)))
+        || matches!(self.dual_peek.mvcc_peek, CursorPeek::Raw { .. }))]
     fn skip_hidden_mvcc_entries(&mut self, dir: IterationDirection) -> Result<Option<Option<Row>>> {
         let take_payload = self.take_eq_payload();
         let Self {
