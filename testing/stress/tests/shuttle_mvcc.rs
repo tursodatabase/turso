@@ -258,26 +258,38 @@ async fn foreign_key_orphans_scenario(num_workers: usize, rounds: usize) {
                     result = conn.execute("COMMIT", ()).await;
                 }
                 match result {
-                    Ok(_) => {}
+                    Ok(_) => false,
                     Err(turso::Error::Error(message))
                         if message == "Row lock conflict" || message == "Write-write conflict" =>
                     {
                         let _ = conn.execute("ROLLBACK", ()).await;
+                        true
                     }
                     Err(turso::Error::Constraint(message))
                         if message.contains("FOREIGN KEY constraint failed") =>
                     {
                         let _ = conn.execute("ROLLBACK", ()).await;
+                        false
                     }
                     Err(turso::Error::Busy(_) | turso::Error::BusySnapshot(_)) => {
                         let _ = conn.execute("ROLLBACK", ()).await;
+                        false
                     }
                     Err(error) => panic!("unexpected error: {error:?}"),
                 }
             }));
         }
+        let mut conflicted = Vec::with_capacity(num_workers);
         for handle in handles {
-            handle.await.unwrap();
+            conflicted.push(handle.await.unwrap());
+        }
+        // Workers 2k and 2k + 1 write the same parent. A conflict fails one of
+        // the two, never both.
+        for pair in conflicted.chunks_exact(2) {
+            assert!(
+                !(pair[0] && pair[1]),
+                "round {round}: both transactions of a conflicting pair failed"
+            );
         }
 
         let conn = db.connect().unwrap();
@@ -303,6 +315,55 @@ fn shuttle_test_foreign_key_orphans() {
     let scheduler = RandomScheduler::new(100);
     let runner = shuttle::Runner::new(scheduler, shuttle_config());
     runner.run(|| shuttle::future::block_on(foreign_key_orphans_scenario(4, 4)));
+}
+
+/// Workers insert child rows of one parent row while another worker updates a
+/// column of the parent that is not a key. Neither conflicts with the other, so
+/// every transaction commits.
+async fn foreign_key_no_false_conflict_scenario(num_child_writers: usize, rounds: usize) {
+    let (db, _dir) = setup_mvcc_db(
+        "CREATE TABLE parent(id INTEGER PRIMARY KEY, name TEXT);
+         CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id));
+         INSERT INTO parent VALUES (1, 'a');",
+    )
+    .await;
+
+    for round in 0..rounds {
+        let barrier = Arc::new(Barrier::new(num_child_writers + 1));
+        let mut handles = Vec::new();
+        for worker in 0..=num_child_writers {
+            let conn = db.connect().unwrap();
+            conn.execute("PRAGMA foreign_keys = ON", ()).await.unwrap();
+            let barrier = barrier.clone();
+            let sql = if worker == 0 {
+                format!("UPDATE parent SET name = 'round {round}' WHERE id = 1")
+            } else {
+                let id = 100 + round * num_child_writers + worker;
+                format!("INSERT INTO child VALUES ({id}, 1)")
+            };
+            handles.push(turso_stress::future::spawn(async move {
+                conn.execute("BEGIN CONCURRENT", ()).await.unwrap();
+                query_i64(&conn, "SELECT count(*) FROM parent").await;
+                barrier.wait();
+                conn.execute(&sql, ()).await.unwrap();
+                conn.execute("COMMIT", ()).await.unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+    }
+
+    let conn = db.connect().unwrap();
+    let children = query_i64(&conn, "SELECT count(*) FROM child").await;
+    assert_eq!(children, (num_child_writers * rounds) as i64);
+}
+
+#[test]
+fn shuttle_test_foreign_key_no_false_conflict() {
+    let scheduler = RandomScheduler::new(100);
+    let runner = shuttle::Runner::new(scheduler, shuttle_config());
+    runner.run(|| shuttle::future::block_on(foreign_key_no_false_conflict_scenario(3, 4)));
 }
 
 async fn snapshot_isolation_scenario(num_writers: usize, num_readers: usize, writer_rounds: i64) {
