@@ -1100,6 +1100,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     /// Call it only when the seek key matches at most one row: the B-tree then has no other
     /// visible match, so the seek does not read the B-tree. A later step positions the B-tree
     /// past the row.
+    #[spec(requires: self.eq_bound.as_ref().is_some_and(|bound| bound.one_row))]
     fn land_on_visible_mvcc_head(&mut self, dir: IterationDirection) -> Result<bool> {
         let Some(key) = self.walkable_key(&self.dual_peek.mvcc_peek).cloned() else {
             return Ok(false);

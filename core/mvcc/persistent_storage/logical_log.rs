@@ -3151,6 +3151,11 @@ impl StreamingLogicalLogReader {
     /// Non-blocking: a pread in flight is tracked in `self.in_flight_read`
     /// and the method yields its completion until done. Re-entry picks up
     /// where it left off without re-issuing the read.
+    #[spec(
+        maintains: self.frame_anchor <= self.buffer_offset,
+        ensures: |out| !matches!(out, Ok(IOResult::Done(())))
+            || self.buffer.read().len() - self.buffer_offset >= need,
+    )]
     pub fn read_more_data(&mut self, need: usize) -> IOResultOr<()> {
         loop {
             // Resume hook: a pread that was issued by a previous call to
