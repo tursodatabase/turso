@@ -156,7 +156,7 @@ impl BackingIndex {
     // Only the FTS index method calls this function.
     #[cfg_attr(
         not(all(feature = "fts", not(target_family = "wasm"))),
-        allow(dead_code)
+        expect(dead_code)
     )]
     pub(super) fn on_backing_table(
         table: &BackingTable,
@@ -352,7 +352,7 @@ impl BackingStore {
     // Only the FTS index method calls this function.
     #[cfg_attr(
         not(all(feature = "fts", not(target_family = "wasm"))),
-        allow(dead_code)
+        expect(dead_code)
     )]
     pub(super) fn root_page(&self) -> i64 {
         self.root_page

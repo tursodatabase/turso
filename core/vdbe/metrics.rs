@@ -68,7 +68,7 @@ impl CursorWork {
 /// load and a store, not an atomic read-modify-write. The atomics only make the type
 /// `Sync`.
 #[derive(Debug, Default)]
-#[cfg_attr(not(debug_assertions), allow(dead_code))]
+#[cfg_attr(not(debug_assertions), expect(dead_code))]
 pub(crate) struct CursorWorkCounters {
     #[cfg(debug_assertions)]
     mvcc_entries_examined: AtomicU64,
