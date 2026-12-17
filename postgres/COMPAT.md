@@ -344,7 +344,7 @@ Type mapping: serial, smallserial and bigserial (and serial2/4/8) become
 `int4`, `smallint` and `bigint` with `NOT NULL DEFAULT nextval(...)` and an
 implicit sequence named `<table>_<column>_seq`, or, when a relation of the
 schema has that name, the first of `<table>_<column>_seq1`, `..._seq2`, ...
-that none has. A primary key of one smallint, integer or bigint column is the
+that none has. A primary key of one smallint, integer, bigint or oid column is the
 rowid of its table and has no index of its own. boolean, smallint, integer, bigint, uuid, date, time, timestamp[tz], bytea, json, jsonb, inet,
 cidr, macaddr, macaddr8 map to Turso custom types. varchar(n), char(n) and
 numeric(p,s) keep their type modifiers; type modifiers on any other type,

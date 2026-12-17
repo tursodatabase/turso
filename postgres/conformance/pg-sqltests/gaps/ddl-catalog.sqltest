@@ -1522,33 +1522,24 @@ expect {
     integer|2147483647
 }
 
-# An oid column of a stored catalog is an int4, so an array of its oids is not an oid[]
-@compat-gap "type:oid"
+# An oid column of a stored catalog is an oid, so an array of its oids is an oid[]
 test array-of-catalog-oids-contains-an-oid-array {
     SELECT array_agg(oid) @> ARRAY[11::oid] FROM pg_namespace;
 }
 expect {
     t
 }
-@sqlstate 42883
-expect @tursopg error {}
 
-@compat-gap "type:oid"
 test oid-is-any-of-an-array-of-catalog-oids {
     SELECT 11::oid = ANY(array_agg(oid)) FROM pg_namespace;
 }
 expect {
     t
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "type:oid"
 test array-of-a-catalog-oid-equals-an-oid-array {
     SELECT nspname FROM pg_namespace WHERE ARRAY[oid] = ARRAY[11::oid];
 }
 expect {
     pg_catalog
 }
-@sqlstate 42883
-expect @tursopg error {}
