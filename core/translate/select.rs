@@ -889,9 +889,18 @@ fn bind_select_clauses(
         columns_never_evaluated,
         exists_query,
     } = clauses;
+    let set_returning_scan = query.set_returning_scan.get();
+    // No name can read the scan of a set-returning call.
+    let hidden_tables: Vec<ast::TableInternalId> = scope
+        .hidden_tables
+        .iter()
+        .copied()
+        .chain(set_returning_scan)
+        .collect();
     let scope = &BindScope {
         query: Some(&query),
         allows_aggregates: true,
+        hidden_tables: &hidden_tables,
         ..*scope
     };
     let mut having_predicates = None;
@@ -974,6 +983,9 @@ fn bind_select_clauses(
                     Some(&mut plan.table_references),
                     &BindScope {
                         clause: SubqueryOrigin::SelectHaving,
+                        completion: crate::translate::expr::Completion::Place(
+                            crate::dialect::ExprPlace::Condition { clause: "HAVING" },
+                        ),
                         allows_aggregates,
                         computes_aggregates: true,
                         aliases: names.aliases,
@@ -1007,23 +1019,8 @@ fn bind_select_clauses(
                     "GROUP BY",
                 )?;
                 if is_copy {
-                    // The copy of a column is bound, so the binder does not
-                    // see a subquery in it that reads an aggregate of this query.
-                    let mut reads_aggregate = false;
-                    walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
-                        if let ast::Expr::SubqueryResult { subquery_id, .. } = e {
-                            reads_aggregate |= query.subqueries.borrow().iter().any(|s| {
-                                s.internal_id == *subquery_id
-                                    && matches!(s.reads_aggregate, Some((0, _)))
-                            });
-                        }
-                        Ok(WalkControl::Continue)
-                    })?;
-                    if reads_aggregate {
-                        crate::bail_parse_error!(
-                            "aggregate functions are not allowed in the GROUP BY clause"
-                        );
-                    }
+                    complete_copy_of_result_column(expr, &plan, resolver)?;
+                    crate::translate::expr::check_result_column_reads_no_aggregate(expr, &query)?;
                 } else {
                     let names = clause_visibility(
                         resolver,
@@ -1036,7 +1033,11 @@ fn bind_select_clauses(
                         Some(&mut plan.table_references),
                         &BindScope {
                             clause: SubqueryOrigin::SelectGroupBy,
+                            completion: crate::translate::expr::Completion::Place(
+                                crate::dialect::ExprPlace::SortOrGroup,
+                            ),
                             aliases: names.aliases,
+                            alias_is_result_column: names.alias_is_result_column,
                             hides_enclosing_queries: names.hides_enclosing_queries,
                             ..*scope
                         },
@@ -1094,6 +1095,25 @@ fn bind_select_clauses(
             parse_limit(l, scope, resolver, binder, connection)
         })?;
 
+        // FIXME(pg-project-set): PostgreSQL runs the set-returning calls
+        // of a select list after it groups the rows, computes the
+        // aggregates and the window functions (grouping_planner,
+        // adjust_paths_for_srfs), and DISTINCT ON keeps one of the rows
+        // that they return. The scan of the call is a table of the join,
+        // which runs before these steps. A step as ProjectSet would replace
+        // this refusal.
+        if set_returning_scan.is_some()
+            && (group_by.is_some()
+                || !query.aggregates.borrow().is_empty()
+                || !query.windows.borrow().0.is_empty()
+                || matches!(distinctness, Some(ast::SelectDistinctness::DistinctOn(_))))
+        {
+            return Err(crate::LimboError::NotSupported(
+                "a set-returning function in a select list with GROUP BY, HAVING, an aggregate, \
+                 a window function or DISTINCT ON is not supported"
+                    .to_string(),
+            ));
+        }
         debug_assert_bound(
             &plan,
             &query.windows.borrow().1,
@@ -1432,15 +1452,8 @@ pub(super) fn plan_bound_select(
         );
     }
 
-    let computes_aggregates_or_windows = !plan.aggregates.is_empty() || !windows.is_empty();
     let columns_never_evaluated = columns_never_evaluated
-        && resolver
-            .catalog
-            .dialect
-            .exists_drops_result_columns(&ExistsQuery {
-                aggregates_or_windows: Some(computes_aggregates_or_windows),
-                ..exists_query
-            });
+        && exists_drops_result_columns(plan, &windows, exists_query, resolver);
     if columns_never_evaluated {
         plan.distinctness = Distinctness::NonDistinct;
         // SQLite codes no result column of EXISTS (selectInnerLoop with
@@ -1450,7 +1463,12 @@ pub(super) fn plan_bound_select(
         // window calls stay. Every other part becomes NULL, and the
         // subqueries in it are removed below.
         for column in plan.result_columns.iter_mut() {
-            keep_only_window_calls(&mut column.expr, &windows, |_| true)?;
+            // The typer of a statement completed a typed column in this
+            // form when the names were bound (bind_select_arms), so the
+            // column stays as the typer wrote it.
+            if !matches!(column.expr, Expr::Typed(_)) {
+                keep_only_window_calls(&mut column.expr, &windows, |_| true)?;
+            }
             column.contains_aggregates =
                 first_aggregate_without_over_clause(&column.expr, resolver)?.is_some();
         }
@@ -1970,6 +1988,12 @@ fn bind_values(
 /// which holds only a placeholder. A step that casts the rows afterwards
 /// calls it again.
 pub(crate) fn set_values_types(plan: &mut SelectPlan, resolver: &Resolver) {
+    if crate::translate::plan::result_value_types(&plan.result_columns).is_some() {
+        return;
+    }
+    resolver
+        .typing
+        .assert_engine_types_results(&plan.result_columns);
     for column in 0..plan.result_columns.len() {
         let ty = select_column_type(plan, column, resolver);
         let is_condition = resolver.schema().type_of_conditions().is_some() && ty.is_condition();
@@ -2013,6 +2037,11 @@ pub(crate) fn aggregate_call_name<'a>(expr: &'a ast::Expr, resolver: &Resolver) 
             filter_over,
             schema_expr: _schema_expr,
         } => (name, 0, filter_over, &[][..]),
+        // The typer of the dialect chose an aggregate function for the
+        // call. The node has the function and not its name.
+        ast::Expr::Typed(typed) if matches!(**typed, ast::Typed::Aggregate { .. }) => {
+            return Some("aggregate")
+        }
         _ => return None,
     };
     if filter_over.over_clause.is_some() {
@@ -2033,6 +2062,14 @@ pub(crate) fn aggregate_call_name<'a>(expr: &'a ast::Expr, resolver: &Resolver) 
 /// generally this only applies to parenthesized lists and subqueries.
 fn validate_expr_correct_column_counts(plan: &SelectPlan) -> Result<()> {
     for result_column in plan.result_columns.iter() {
+        // A row of a dialect that types is one value of a row type. The
+        // typer decides if a result column can be one when it completes
+        // the result list, after this check.
+        if let ast::Expr::Typed(typed) = &result_column.expr {
+            if let ast::Typed::Row { .. } = typed.as_ref() {
+                continue;
+            }
+        }
         let vec_size = expr_vector_size(&result_column.expr)?;
         if vec_size != 1 {
             crate::bail_parse_error!("row value misused");
@@ -2113,6 +2150,7 @@ fn bind_sort_term(
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     if replace_column_number_with_copy_of_column_expr(expr, &plan.result_columns, clause)? {
+        complete_copy_of_result_column(expr, plan, resolver)?;
         return Ok(());
     }
     check_sort_name_is_one_output_column(expr, clause, plan, resolver)?;
@@ -2121,7 +2159,11 @@ fn bind_sort_term(
     let scope = BindScope {
         aliases: names.aliases,
         aliases_before_columns: is_name,
+        alias_is_result_column: names.alias_is_result_column,
         hides_enclosing_queries: names.hides_enclosing_queries,
+        completion: crate::translate::expr::Completion::Place(
+            crate::dialect::ExprPlace::SortOrGroup,
+        ),
         ..*scope
     };
     bind_names_and_subqueries(
@@ -2131,6 +2173,24 @@ fn bind_sort_term(
         resolver,
         binder,
         connection,
+    )
+}
+
+/// Completes the copy of a result column that a column number in ORDER BY,
+/// DISTINCT ON or GROUP BY gave, as a term that names the alias of the
+/// column is completed. The query completes its result list only after
+/// every clause, so the copy has no collation yet. PostgreSQL uses the
+/// target entry itself as the sort key (findTargetlistEntrySQL92), and
+/// assigns its collation with the rest of the query.
+fn complete_copy_of_result_column(
+    expr: &mut ast::Expr,
+    plan: &SelectPlan,
+    resolver: &Resolver,
+) -> Result<()> {
+    resolver.typing.finish(
+        expr,
+        crate::dialect::ExprPlace::SortOrGroup,
+        Some(&plan.table_references),
     )
 }
 
@@ -2151,6 +2211,9 @@ pub(crate) fn sort_term_is_name(expr: &ast::Expr, resolver: &Resolver) -> bool {
 pub(crate) struct ClauseNames<'a> {
     /// The result columns whose aliases the term can name.
     pub aliases: &'a [ResultSetColumn],
+    /// A term that names an alias is the result column, and not a copy of
+    /// its value. See [ResultAliases::WholeTerm].
+    alias_is_result_column: bool,
     /// The term cannot name the enclosing queries.
     pub hides_enclosing_queries: bool,
 }
@@ -2171,6 +2234,7 @@ pub(crate) fn clause_visibility<'a>(
     };
     ClauseNames {
         aliases,
+        alias_is_result_column: visibility.result_aliases == ResultAliases::WholeTerm,
         hides_enclosing_queries: !visibility.enclosing_queries,
     }
 }
@@ -2356,10 +2420,23 @@ fn check_order_by_of_distinct_is_in_select_list(
     if !dialect.distinct_order_by_must_be_result_column() {
         return Ok(());
     }
+    // Each ORDER BY term is completed as a sort key, and the result list is
+    // completed only after every clause. transformDistinctClause makes a
+    // sort key of each result column too, so a result column is compared
+    // after it is completed the same way. Then the same expression has the
+    // same collation on both sides.
+    let mut columns: Vec<ast::Expr> = plan.result_columns.iter().map(|c| c.expr.clone()).collect();
+    for column in &mut columns {
+        resolver.typing.finish(
+            column,
+            crate::dialect::ExprPlace::SortOrGroup,
+            Some(&plan.table_references),
+        )?;
+    }
     let is_in_select_list = |expr: &ast::Expr| {
-        plan.result_columns
+        columns
             .iter()
-            .any(|column| exprs_are_equivalent_as_written(&column.expr, expr))
+            .any(|column| exprs_are_equivalent_as_written(column, expr))
     };
     if !order_by.iter().all(|(expr, _, _)| is_in_select_list(expr)) {
         crate::bail_parse_error!(
@@ -2551,8 +2628,19 @@ fn resolve_compound_order_by_expr(
         // term matches no column when no arm matches.
         let mut bound_expr = expr.clone();
         let mut table_references = plan.table_references.clone();
-        if bind_and_rewrite_expr(&mut bound_expr, Some(&mut table_references), root, resolver)
-            .is_err()
+        let term_scope = BindScope {
+            completion: crate::translate::expr::Completion::Place(
+                crate::dialect::ExprPlace::SortOrGroup,
+            ),
+            ..*root
+        };
+        if bind_and_rewrite_expr(
+            &mut bound_expr,
+            Some(&mut table_references),
+            &term_scope,
+            resolver,
+        )
+        .is_err()
         {
             continue;
         }

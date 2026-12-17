@@ -166,6 +166,10 @@ pub fn translate(
         stmt => translate_statement(stmt, &mut resolver, &mut program, &connection, input)?,
     }
 
+    // Every expression of the statement is typed, so each parameter has the
+    // type that its first use gave it.
+    resolver.typing.finish_statement(&mut program.parameters)?;
+
     let required_permissions = resolver.required_permissions.take();
     if !matches!(query_mode, QueryMode::Normal) {
         // EXPLAIN does not run the statement, so the statement cannot check
@@ -456,9 +460,7 @@ fn new_resolver<'a>(
             .dialect
             .role_is_superuser(schema, connection.current_role())
     {
-        resolver
-            .catalog
-            .limit_to_usable_namespaces(connection.current_role());
+        resolver.limit_to_usable_namespaces(connection.current_role());
     }
     resolver.automatic_index = connection.automatic_index();
     resolver.defer_foreign_keys = connection.defer_foreign_keys();

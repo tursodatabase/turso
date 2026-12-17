@@ -113,6 +113,7 @@ pub(crate) use binding::bind_generated_column;
 pub(super) use binding::bind_names_and_subqueries;
 pub(crate) use binding::bind_stored_generated_column;
 pub(crate) use binding::check_column_has_type;
+pub(crate) use binding::check_result_column_reads_no_aggregate;
 pub(crate) use binding::check_typed_sql_function_body;
 pub(super) use binding::find_unqualified_column;
 pub(super) use binding::for_each_outer_read;
@@ -150,8 +151,7 @@ pub(crate) use translator::is_sqlite_cast_to;
 pub use translator::{
     resolve_expr, translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
 };
-pub(crate) use typed::assert_no_engine_code;
-pub(crate) use typed::translate_row_count;
+pub(crate) use typed::{assert_no_engine_code, translate_row_count, with_case_test};
 pub(crate) use utils::as_typed_any_of_list;
 pub(crate) use utils::as_typed_operator;
 pub(crate) use utils::column_reference_name;

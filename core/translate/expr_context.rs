@@ -8,7 +8,7 @@ use crate::{
 
 use super::{
     catalog::CatalogContext,
-    collate::{column_collation, expr_collation, CollationSeq, TextCollation},
+    collate::{column_collation, expr_collation, sort_key_collation, CollationSeq, TextCollation},
     emitter::Resolver,
     expr::expr_type::TypeEnv,
     plan::TableReferences,
@@ -98,6 +98,11 @@ impl<'a, 'schema> ExprContext<'a, 'schema> {
 
     pub(crate) fn expr_collation(&self, expr: &Expr) -> Result<CollationSeq> {
         expr_collation(expr, self)
+    }
+
+    /// [Self::expr_collation] for a key that the statement sorts.
+    pub(super) fn sort_key_collation(&self, expr: &Expr) -> Result<CollationSeq> {
+        sort_key_collation(expr, self)
     }
 
     /// The type that the typer of the statement gave `expr`, a bound

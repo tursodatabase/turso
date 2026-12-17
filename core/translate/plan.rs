@@ -8,9 +8,9 @@ use crate::{
     alloc::{self, TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt},
     function::{AccumulatorFunc, AggFunc},
     schema::{
-        BTreeTable, ColDef, Column, FromClauseSubquery, Index, ParenthesizedJoinColumnVisibility,
-        PseudoCursorType, RecursiveCteInput, RenamedColumn, Table, ROWID_SENTINEL,
-        SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME_ALT,
+        BTreeTable, ColDef, Column, FromClauseSubquery, Index, IndexColumn,
+        ParenthesizedJoinColumnVisibility, PseudoCursorType, RecursiveCteInput, RenamedColumn,
+        Table, ROWID_SENTINEL, SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME_ALT,
     },
     translate::{
         collate::{expr_text_collation, CollationSeq},
@@ -33,7 +33,7 @@ use crate::{
     vdbe::{
         affinity::{self, Affinity},
         builder::{CursorKey, CursorType, ProgramBuilder, Subroutine},
-        insn::{CmpInsFlags, HashDistinctData, Insn},
+        insn::{to_u32, CmpInsFlags, HashDistinctData, IdxInsertFlags, Insn},
         BranchOffset, CursorID,
     },
     Result, VirtualTable, MAIN_DB_ID, TEMP_DB_ID,
@@ -640,6 +640,7 @@ impl Plan {
     pub(super) fn result_value_types(&self) -> Option<Vec<ast::ValueType>> {
         result_value_types(naming_select(self).0)
     }
+
     /// Return the estimated work for this plan's expected number of calls.
     pub(crate) fn estimated_cost(&self) -> Option<f64> {
         match self {
@@ -1114,6 +1115,13 @@ pub enum DistinctMethod {
         previous_key_reg: usize,
         has_previous_reg: usize,
     },
+    /// An ephemeral index of the keys that the statement saw. A dialect that
+    /// types uses it for keys which only its own comparison orders, because
+    /// a hash table hashes and compares keys with the rules of the engine.
+    Index {
+        cursor_id: usize,
+        record_reg: usize,
+    },
 }
 
 /// Translation context for handling DISTINCT columns.
@@ -1133,13 +1141,19 @@ impl DistinctCtx {
         collations: Vec<CollationSeq>,
         ordered: bool,
     ) -> Result<Self> {
-        if let Some(collation) = collations.iter().find(|collation| !collation.can_hash()) {
+        if let Some(collation) = collations.iter().find(|collation| collation.is_custom()) {
             crate::bail_parse_error!("DISTINCT does not support the custom collation {collation}");
         }
         let method = if ordered {
             DistinctMethod::Ordered {
                 previous_key_reg: program.alloc_registers(collations.len()),
                 has_previous_reg: program.alloc_register(),
+            }
+        } else if collations.iter().any(|collation| !collation.can_hash()) {
+            DistinctMethod::Index {
+                cursor_id: program
+                    .alloc_cursor_id(CursorType::BTreeIndex(distinct_keys_index(&collations)?)),
+                record_reg: program.alloc_register(),
             }
         } else {
             DistinctMethod::Hash {
@@ -1171,6 +1185,16 @@ impl DistinctCtx {
                 program.emit_insn(Insn::Integer {
                     value: 0,
                     dest: *has_previous_reg,
+                });
+            }
+            // Opening an ephemeral index that is open removes its rows.
+            DistinctMethod::Index {
+                cursor_id,
+                record_reg: _record_reg,
+            } => {
+                program.emit_insn(Insn::OpenEphemeral {
+                    cursor_id: *cursor_id,
+                    is_table: false,
                 });
             }
         }
@@ -1227,8 +1251,59 @@ impl DistinctCtx {
                     dest: *has_previous_reg,
                 });
             }
+            DistinctMethod::Index {
+                cursor_id,
+                record_reg,
+            } => {
+                program.emit_insn(Insn::Found {
+                    cursor_id: *cursor_id,
+                    target_pc: self.label_on_conflict,
+                    record_reg: start_reg,
+                    num_regs,
+                });
+                program.emit_insn(Insn::MakeRecord {
+                    start_reg: to_u32(start_reg),
+                    count: to_u32(num_regs),
+                    dest_reg: to_u32(*record_reg),
+                    index_name: None,
+                    affinity_str: None,
+                });
+                program.emit_insn(Insn::IdxInsert {
+                    cursor_id: *cursor_id,
+                    record_reg: *record_reg,
+                    unpacked_start: Some(start_reg),
+                    unpacked_count: Some(num_regs as u32),
+                    flags: IdxInsertFlags::new(),
+                });
+            }
         }
     }
+}
+
+/// The ephemeral index of [DistinctMethod::Index] for keys that compare with
+/// `collations`.
+fn distinct_keys_index(collations: &[CollationSeq]) -> Result<Arc<Index>> {
+    Ok(Arc::new(Index {
+        columns: collations
+            .iter()
+            .enumerate()
+            .map(|(position, collation)| {
+                IndexColumn::new(position.to_string(), position, collation.clone())
+            })
+            .try_collect::<alloc::Vec<_>>()?,
+        name: crate::schema::ident::Ident::internal("distinct_keys".to_string()),
+        root_page: 0,
+        ephemeral: true,
+        table_name: String::new(),
+        unique: false,
+        has_rowid: false,
+        where_clause: None,
+        prefilter: None,
+        index_method: None,
+        on_conflict: None,
+        constraint_name: None,
+        bound: None,
+    }))
 }
 
 /// Detected simple-aggregate optimization.
@@ -3474,6 +3549,16 @@ pub(super) fn query_output_columns(
     resolver: &Resolver,
 ) -> Result<(alloc::Vec<Column>, alloc::Vec<ExprType>)> {
     let (result_columns, table_references) = naming_select(plan);
+    if let Some(types) = result_value_types(result_columns) {
+        return typed_query_output_columns(
+            result_columns,
+            &types,
+            table_references,
+            explicit_columns,
+            names,
+        );
+    }
+    resolver.typing.assert_engine_types_results(result_columns);
 
     let compound_arms = match plan {
         Plan::CompoundSelect {
@@ -3550,6 +3635,54 @@ pub(super) fn query_output_columns(
         column.set_collation(Some(text_collation));
         column.set_type_ordering(type_ordering(&result_type, resolver.schema()));
         column_types.try_push(result_type)?;
+    }
+    Ok((columns, column_types))
+}
+
+/// [query_output_columns] for result columns with `types`, the types that the
+/// typer of the statement gave them: each column has that type, and no type
+/// of the engine.
+fn typed_query_output_columns(
+    result_columns: &[ResultSetColumn],
+    types: &[ast::ValueType],
+    table_references: &TableReferences,
+    explicit_columns: Option<&[String]>,
+    names: OutputColumnNames,
+) -> Result<(alloc::Vec<Column>, alloc::Vec<ExprType>)> {
+    let mut columns = alloc::Vec::try_with_capacity_ext(result_columns.len())?;
+    let mut column_types = alloc::Vec::try_with_capacity_ext(result_columns.len())?;
+    for (column_index, (result_column, value_type)) in result_columns.iter().zip(types).enumerate()
+    {
+        let name = explicit_columns
+            .and_then(|names| names.get(column_index).cloned())
+            .or_else(|| {
+                match names {
+                    OutputColumnNames::AsWritten => {
+                        result_column.subquery_column_name(table_references)
+                    }
+                    OutputColumnNames::Resolved => {
+                        result_column.output_column_name(table_references)
+                    }
+                }
+                .map(String::from)
+            })
+            // The parser of a dialect that types names each result column,
+            // and binding names the rest (result_column_name_from_subquery).
+            .expect("a result column of a dialect that types has a name");
+        let mut column = Column::new(
+            name,
+            String::new(),
+            None,
+            None,
+            crate::schema::Type::Blob,
+            None,
+            ColDef::default(),
+        );
+        column.set_value_type(*value_type);
+        columns.try_push(column)?;
+        // The engine's types are not the types of the dialect, so no engine
+        // rule may read one from this column.
+        column_types.try_push(ExprType::Unknown)?;
     }
     Ok((columns, column_types))
 }
@@ -4650,6 +4783,12 @@ impl Aggregate {
                 filter_over: _filter_over,
                 schema_expr: _schema_expr,
             } => order_by,
+            ast::Expr::Typed(typed) => {
+                let ast::Typed::Aggregate { order_by, .. } = &**typed else {
+                    unreachable!("the typed node of an aggregate call is Typed::Aggregate");
+                };
+                order_by
+            }
             _ => &[],
         }
     }

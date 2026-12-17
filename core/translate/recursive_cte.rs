@@ -1,9 +1,10 @@
 use crate::alloc::TursoVecExt;
 use crate::ast::{NullsOrder, SortOrder};
+use crate::dialect::KeyNeed;
 use crate::schema::ident::Ident;
 use crate::schema::{BTreeCharacteristics, BTreeTable, Index, IndexColumn, PseudoCursorType};
 use crate::sync::Arc;
-use crate::translate::collate::{first_collation, CollationSeq};
+use crate::translate::collate::{dialect_key_collation, first_collation, CollationSeq};
 use crate::translate::compound_select::{
     emit_program_for_compound_select, set_select_plan_destination,
 };
@@ -184,9 +185,19 @@ fn open_recursive_cte_cursors(
     // Computed for UNION ALL too, which compares no rows: each column is one
     // result of both queries, so this fails when they give it two types that
     // do not compare, as for a compound SELECT.
-    let collations = (0..num_result_columns)
-        .map(|column| recursive_cte_result_column_collation(recursive_cte, column, resolver))
-        .collect::<Result<Vec<_>>>()?;
+    let collations = match recursive_cte.initial_query.result_value_types() {
+        Some(types) => typed_recursive_cte_keys(recursive_cte, &types, resolver)?,
+        None => {
+            resolver
+                .typing
+                .assert_engine_types_results(recursive_cte.initial_query.select_result_columns());
+            (0..num_result_columns)
+                .map(|column| {
+                    recursive_cte_result_column_collation(recursive_cte, column, resolver)
+                })
+                .collect::<Result<Vec<_>>>()?
+        }
+    };
     let input_record_reg = program.alloc_register();
     let input_cursor_id = program.alloc_cursor_id_keyed_if_not_exists(
         CursorKey::table(recursive_cte.input_table_id),
@@ -358,6 +369,34 @@ fn open_recursive_cte_cursors(
         queue,
         seen_rows_cursor_id,
     })
+}
+
+/// How the rows of a recursive CTE compare by each result column in a dialect
+/// that types: with the equality of [crate::dialect::DialectTyper::key_order]
+/// for the type that the typer gave the column. UNION ALL compares no rows
+/// and has no keys.
+fn typed_recursive_cte_keys(
+    recursive_cte: &RecursiveCtePlan,
+    types: &[crate::ast::ValueType],
+    resolver: &Resolver,
+) -> Result<Vec<CollationSeq>> {
+    if recursive_cte.queue_order.is_some() {
+        // FIXME(pg-recursive-union): the ORDER BY of a recursive query is
+        // the order in which the engine takes the rows from its queue, as in
+        // SQLite. PostgreSQL has no such order: it refuses the clause
+        // (checkWellFormedRecursion).
+        return Err(LimboError::NotSupported(
+            "ORDER BY in a recursive query is not implemented".to_string(),
+        ));
+    }
+    if recursive_cte.union_all {
+        return Ok(Vec::new());
+    }
+    let typer = resolver.catalog.typer();
+    types
+        .iter()
+        .map(|ty| dialect_key_collation(typer, *ty, KeyNeed::RecursiveUnion))
+        .collect()
 }
 
 /// The collation of a result column of a recursive CTE: that of the first

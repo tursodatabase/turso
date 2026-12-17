@@ -492,6 +492,11 @@ pub fn comparison_collation_across_queries(
     rhs: &Expr,
     rhs_context: &ExprContext<'_, '_>,
 ) -> Result<CollationSeq> {
+    if let Some(collation) =
+        engine_order_of_typed_keys([(lhs, lhs_context), (rhs, rhs_context)], KeyNeed::Equality)?
+    {
+        return Ok(collation);
+    }
     check_comparable_exprs(lhs, lhs_context, rhs, rhs_context)?;
     if let Some(ordering) = common_type_ordering([(lhs, lhs_context), (rhs, rhs_context)])? {
         return Ok(CollationSeq::Type(ordering));
@@ -538,6 +543,11 @@ pub fn in_subquery_collation(
     let rhs = &query.select_result_columns()[column].expr;
     let lhs_context = ExprContext::new(lhs_tables, resolver);
     let rhs_context = ExprContext::new(Some(query.select_table_references()), resolver);
+    if let Some(collation) =
+        engine_order_of_typed_keys([(lhs, lhs_context), (rhs, rhs_context)], KeyNeed::Equality)?
+    {
+        return Ok(collation);
+    }
     let types = [
         type_of(lhs, &lhs_context.type_env()),
         query_column_type(query, column, resolver),
@@ -568,6 +578,12 @@ pub fn in_list_collation(
     rhs: &[Box<Expr>],
     context: &ExprContext<'_, '_>,
 ) -> Result<CollationSeq> {
+    let keys = std::iter::once(lhs)
+        .chain(rhs.iter().map(|item| item.as_ref()))
+        .map(|expr| (expr, context));
+    if let Some(collation) = engine_order_of_typed_keys(keys, KeyNeed::Equality)? {
+        return Ok(collation);
+    }
     check_in_list_comparable(lhs, rhs, context)?;
     let operands = std::iter::once(lhs)
         .chain(rhs.iter().map(|item| item.as_ref()))
@@ -582,6 +598,26 @@ pub fn in_list_collation(
 /// DISTINCT, compound select, window partition and index keys use it. An
 /// expression whose type has an order uses that order.
 pub fn expr_collation(expr: &Expr, context: &ExprContext<'_, '_>) -> Result<CollationSeq> {
+    key_collation_for(expr, context, KeyNeed::Equality)
+}
+
+/// [expr_collation] for a key that the statement sorts: in a dialect that
+/// types, the type of the key must have an order.
+pub(super) fn sort_key_collation(
+    expr: &Expr,
+    context: &ExprContext<'_, '_>,
+) -> Result<CollationSeq> {
+    key_collation_for(expr, context, KeyNeed::Order)
+}
+
+fn key_collation_for(
+    expr: &Expr,
+    context: &ExprContext<'_, '_>,
+    need: KeyNeed,
+) -> Result<CollationSeq> {
+    if let Some(ty) = context.dialect_type(expr)? {
+        return dialect_key_collation(context.catalog().typer(), ty, need);
+    }
     if let Some(ordering) = common_type_ordering([(expr, context)])? {
         return Ok(CollationSeq::Type(ordering));
     }
@@ -611,6 +647,9 @@ pub(crate) fn expr_text_collation(
 pub fn first_collation<'a, 'c, 's: 'c>(
     exprs: impl IntoIterator<Item = (&'a Expr, ExprContext<'c, 's>)> + Clone,
 ) -> Result<CollationSeq> {
+    if let Some(collation) = engine_order_of_typed_keys(exprs.clone(), KeyNeed::Equality)? {
+        return Ok(collation);
+    }
     if let Some((_, context)) = exprs.clone().into_iter().next() {
         check_comparable_types(
             context.catalog().dialect.as_ref(),
@@ -640,6 +679,9 @@ pub fn compound_column_collation(
     resolver: &Resolver,
 ) -> Result<CollationSeq> {
     let values = compound_column_exprs(arms, column, resolver);
+    if let Some(collation) = engine_order_of_typed_keys(values.clone(), KeyNeed::Equality)? {
+        return Ok(collation);
+    }
     check_comparable_types(
         resolver.catalog.dialect.as_ref(),
         values
@@ -698,8 +740,15 @@ pub fn cast_compound_columns(
     right_most: &mut SelectPlan,
     resolver: &Resolver,
 ) -> Result<()> {
+    resolver.typing.unify_compound_columns(left, right_most)?;
+    // The typer gave each column the common type of the SELECTs. With no
+    // typer, the dialect gives the common type of a column.
+    let columns = match crate::translate::plan::result_value_types(&right_most.result_columns) {
+        Some(_) => 0,
+        None => right_most.result_columns.len(),
+    };
     let dialect = resolver.catalog.dialect.as_ref();
-    for column in 0..right_most.result_columns.len() {
+    for column in 0..columns {
         if cast_compound_column_to_dialect_type(left, right_most, column, resolver)? {
             continue;
         }
@@ -740,6 +789,119 @@ pub fn cast_compound_columns(
         crate::translate::select::set_values_types(select, resolver);
     }
     Ok(())
+}
+
+/// [cast_compound_columns] in a dialect that types. The typer gives each
+/// column the common type of the arms, as PostgreSQL's
+/// transformSetOperationTree does for a tree of set operations that nests to
+/// the left: the common type of the first two arms, then of that type and the
+/// third arm, and so on. Each step converts every arm so far, so that all of
+/// them give the last type.
+pub(super) fn unify_compound_columns(
+    left: &mut [(SelectPlan, ast::CompoundOperator)],
+    right_most: &mut SelectPlan,
+    typing: &crate::translate::typing::StatementTyping,
+) -> Result<()> {
+    use crate::dialect::ResultListUse;
+    let operators: Vec<ast::CompoundOperator> = left.iter().map(|(_, op)| *op).collect();
+    let mut arms: Vec<&mut SelectPlan> = left
+        .iter_mut()
+        .map(|(select, _)| select)
+        .chain([right_most])
+        .collect();
+    // An arm keeps a column with no type until the set operation gives it
+    // one. A VALUES list completed its columns already.
+    for arm in arms.iter_mut().filter(|arm| arm.values.is_empty()) {
+        let SelectPlan {
+            result_columns,
+            table_references,
+            ..
+        } = &mut **arm;
+        typing.finish_result_list(
+            result_columns,
+            ResultListUse::SetOperationArm,
+            table_references,
+        )?;
+    }
+    let columns = arms[0].result_columns.len();
+    for column in 0..columns {
+        let mut common = None;
+        // The types of the column in which an operator removes duplicates.
+        let mut key_types: Vec<ast::ValueType> = Vec::new();
+        for last in 1..arms.len() {
+            let place = unify_place(operators[last - 1]);
+            let mut inputs: Vec<&mut Expr> = Vec::new();
+            let mut tables: Vec<Option<&TableReferences>> = Vec::new();
+            for arm in arms[..=last].iter_mut() {
+                push_column_inputs(arm, column, &mut inputs, &mut tables);
+            }
+            let ty = typing.unify(&mut inputs, &tables, place)?;
+            if operators[last - 1] != ast::CompoundOperator::UnionAll {
+                key_types.push(ty);
+            }
+            common = Some(ty);
+        }
+        let common = common.expect("a set operation has two arms or more");
+        // FIXME(pg-setop-tree): PostgreSQL removes the duplicates of each
+        // operation in the type that the column has at that operation, and
+        // converts the rows that are left to the type of a later operation
+        // (generate_setop_tlist). The engine converts each arm to the last
+        // type first, and two values that differ can convert to one value:
+        // `bigint UNION bigint UNION ALL double precision`. A plan that keeps
+        // each operation as a node with its own column types replaces this.
+        if key_types
+            .iter()
+            .any(|key| (key.ty.id, key.collation) != (common.ty.id, common.collation))
+        {
+            return Err(LimboError::NotSupported(
+                "a set operation that removes duplicates before a later set operation changes the type of the column"
+                    .to_string(),
+            ));
+        }
+        for arm in arms.iter_mut() {
+            arm.result_columns[column].value_type = Some(common);
+        }
+    }
+    Ok(())
+}
+
+/// The place of [crate::dialect::StatementTyper::unify] for the inputs of the
+/// set operation `operator`.
+pub(super) fn unify_place(operator: ast::CompoundOperator) -> crate::dialect::UnifyPlace {
+    use crate::dialect::UnifyPlace;
+    match operator {
+        ast::CompoundOperator::Union => UnifyPlace::Union,
+        ast::CompoundOperator::UnionAll => UnifyPlace::UnionAll,
+        ast::CompoundOperator::Intersect => UnifyPlace::Intersect,
+        ast::CompoundOperator::Except => UnifyPlace::Except,
+    }
+}
+
+/// Adds the expressions that give column `column` of `select` its values to
+/// `inputs`, the inputs of [crate::dialect::StatementTyper::unify] for the
+/// column of a set operation, and the tables of each of them to `tables`. A
+/// VALUES list gives the value of each of its rows.
+pub(super) fn push_column_inputs<'a>(
+    select: &'a mut SelectPlan,
+    column: usize,
+    inputs: &mut Vec<&'a mut Expr>,
+    tables: &mut Vec<Option<&'a TableReferences>>,
+) {
+    let SelectPlan {
+        result_columns,
+        table_references,
+        values,
+        ..
+    } = select;
+    if values.is_empty() {
+        inputs.push(&mut result_columns[column].expr);
+        tables.push(Some(&*table_references));
+    } else {
+        for row in values.iter_mut() {
+            inputs.push(&mut *row[column]);
+            tables.push(Some(&*table_references));
+        }
+    }
 }
 
 /// What column `column` of `select` gives the common type of a compound
@@ -1068,6 +1230,37 @@ pub(super) fn key_order_collation(
     DialectOrdering::new(typer, ty, order)?
         .map(|ordering| CollationSeq::Dialect(Arc::new(ordering)))
         .ok_or_else(engine_cannot_compare)
+}
+
+/// The collation with which the engine compares `keys` with each other in a
+/// dialect that types, or None in a dialect that does not type. The engine
+/// compares two stored values with its own rule only when the dialect says
+/// that this rule is the order of their type
+/// ([crate::dialect::KeyOrder::engine_order]). Fails for each other key.
+// FIXME(pg-opfamily): this hand-codes the choice that PostgreSQL makes from
+// pg_amop and pg_amproc for each sort, group and index key: it accepts only
+// keys of one type whose default operator class orders as the engine does. A
+// caller that can compare with the comparison function of
+// [crate::dialect::DialectTyper::key_order] must not ask this function.
+fn engine_order_of_typed_keys<'a, 'c, 's: 'c, C: Borrow<ExprContext<'c, 's>>>(
+    keys: impl IntoIterator<Item = (&'a Expr, C)>,
+    need: KeyNeed,
+) -> Result<Option<CollationSeq>> {
+    let mut common: Option<(ast::ValueType, &dyn crate::dialect::DialectTyper)> = None;
+    for (key, context) in keys {
+        let context: ExprContext<'c, 's> = *context.borrow();
+        let Some(ty) = context.dialect_type(key)? else {
+            return Ok(None);
+        };
+        match common {
+            Some((other, _)) if other != ty => return Err(engine_cannot_compare()),
+            _ => common = Some((ty, context.catalog().typer())),
+        }
+    }
+    match common {
+        Some((ty, typer)) => engine_order_collation(typer, ty, need).map(Some),
+        None => Ok(None),
+    }
 }
 
 /// The collation with which the engine compares keys of type `ty` of a
@@ -1839,7 +2032,7 @@ fn for_each_operand<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
         | Expr::Unary(_, expr) => f(expr),
         Expr::FieldAccess { base, .. } => f(base),
         Expr::Typed(_) | Expr::Unresolved(_) => {
-            unreachable!("the typed path of the translator is not wired yet")
+            crate::translate::expr::engine_rule_on_dialect_node("collation rules", expr.into())
         }
         Expr::FunctionCall { args, .. } | Expr::TypedCall { args, .. } => {
             args.iter().for_each(|arg| f(arg))

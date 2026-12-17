@@ -5,9 +5,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use super::plan::Plan;
-use super::plan::ResultSetColumn;
-use super::plan::TableReferences;
+use rustc_hash::FxHashMap as HashMap;
+
+use super::plan::{Plan, ResultSetColumn, SelectPlan, TableReferences};
 use crate::ast::{self, Expr, TableInternalId};
 use crate::dialect::{
     AssignKind, AssignTarget, CallShape, ChosenCall, ExprPlace, ResultListUse, StatementTyper,
@@ -16,7 +16,6 @@ use crate::dialect::{
 use crate::schema::{BTreeTable, Column};
 use crate::translate::expr::{walk_expr, WalkControl};
 use crate::Result;
-use rustc_hash::FxHashMap as HashMap;
 
 /// The typer of the statement that a resolver compiles, when the dialect of
 /// the statement has one. The forks of a resolver share it, because they
@@ -88,6 +87,19 @@ impl Typing {
             Some(_) => Err(crate::dialect::typer::not_wired(
                 "a value that a column stores",
             )),
+            None => Ok(()),
+        }
+    }
+
+    /// [StatementTyping::finish].
+    pub(crate) fn finish(
+        &self,
+        expr: &mut Expr,
+        place: ExprPlace,
+        tables: Option<&TableReferences>,
+    ) -> Result<()> {
+        match &self.0 {
+            Some(typing) => typing.finish(expr, place, tables),
             None => Ok(()),
         }
     }
@@ -174,6 +186,29 @@ impl Typing {
             .transpose()
     }
 
+    /// Completes `returning`, the bound RETURNING list of a statement that
+    /// writes `tables`.
+    pub(super) fn finish_returning_list(
+        &self,
+        returning: &mut [ast::ResultColumn],
+        tables: &TableReferences,
+    ) -> Result<()> {
+        let Some(typing) = &self.0 else {
+            return Ok(());
+        };
+        if returning.is_empty() {
+            return Ok(());
+        }
+        let mut exprs: Vec<&mut Expr> = returning
+            .iter_mut()
+            .filter_map(|column| match column {
+                ast::ResultColumn::Expr(expr, _) => Some(expr.as_mut()),
+                _ => None,
+            })
+            .collect();
+        typing.finish_result_exprs(&mut exprs, ResultListUse::Query, tables)
+    }
+
     /// Fails when a column that a star added to `columns` has no type. A
     /// name that is bound to such a column fails in the same way
     /// ([crate::translate::expr::check_column_has_type]). Without this
@@ -199,6 +234,20 @@ impl Typing {
             {
                 crate::translate::expr::check_column_has_type(*table, *column, Some(tables))?;
             }
+        }
+        Ok(())
+    }
+
+    /// Refuses a column of `columns` that JOIN USING merges from several
+    /// tables.
+    pub(super) fn refuse_merged_columns(&self, columns: &[ast::ResultColumn]) -> Result<()> {
+        let merges_tables = |column: &ast::ResultColumn| matches!(column, ast::ResultColumn::Expr(expr, _) if matches!(**expr, Expr::MergedColumn(_)));
+        if self.0.is_some() && columns.iter().any(merges_tables) {
+            // FIXME(pg-typer-hooks): see typed_using_equality. The merged
+            // column of a FULL or RIGHT JOIN needs a typed COALESCE.
+            return Err(crate::dialect::typer::not_wired(
+                "a column that JOIN USING merges from several tables",
+            ));
         }
         Ok(())
     }
@@ -252,6 +301,26 @@ impl Typing {
         }
     }
 
+    /// [crate::translate::expand::typed_using_equality] for `equality`, the
+    /// comparison `left = right` of the two columns of a JOIN USING as
+    /// SQLite's parser writes it. The typer of the statement writes the
+    /// comparison of its dialect in its place.
+    pub(super) fn type_using_equality(
+        &self,
+        equality: &mut Expr,
+        tables: &TableReferences,
+    ) -> Result<()> {
+        let Some(typing) = &self.0 else {
+            return Ok(());
+        };
+        let written = std::mem::replace(equality, Expr::Literal(ast::Literal::Null));
+        let Expr::Binary(left, ast::Operator::Equals, right) = written else {
+            unreachable!("the comparison of a JOIN USING is written as an equality");
+        };
+        *equality = crate::translate::expand::typed_using_equality(*left, *right, tables, typing)?;
+        Ok(())
+    }
+
     /// The value that the typer of the statement gives `column`, a column
     /// with no DEFAULT, when the statement gives no value. PostgreSQL gives
     /// such a column a NULL converted to the type of the column
@@ -296,6 +365,20 @@ impl Typing {
         }
     }
 
+    /// [crate::translate::collate::unify_compound_columns].
+    pub(super) fn unify_compound_columns(
+        &self,
+        left: &mut [(SelectPlan, ast::CompoundOperator)],
+        right_most: &mut SelectPlan,
+    ) -> Result<()> {
+        match &self.0 {
+            Some(typing) => {
+                crate::translate::collate::unify_compound_columns(left, right_most, typing)
+            }
+            None => Ok(()),
+        }
+    }
+
     /// [crate::translate::expand::declare_recursive_cte_columns].
     pub(super) fn declare_recursive_cte_columns(&self, non_recursive: &mut Plan) -> Result<()> {
         match &self.0 {
@@ -304,6 +387,39 @@ impl Typing {
             }
             None => Ok(()),
         }
+    }
+
+    /// [crate::translate::expand::unify_recursive_cte_columns].
+    pub(super) fn unify_recursive_cte_columns(
+        &self,
+        cte_name: &str,
+        initial_query: &mut Plan,
+        recursive_query: &mut Plan,
+        operator: ast::CompoundOperator,
+    ) -> Result<()> {
+        match &self.0 {
+            Some(typing) => crate::translate::expand::unify_recursive_cte_columns(
+                cte_name,
+                initial_query,
+                recursive_query,
+                operator,
+                typing,
+            ),
+            None => Ok(()),
+        }
+    }
+
+    /// Completes the statement ([StatementTyper::finish_statement]) and
+    /// gives each parameter of `parameters` the type that the typer chose
+    /// for it.
+    pub(super) fn finish_statement(
+        &self,
+        parameters: &mut crate::parameters::Parameters,
+    ) -> Result<()> {
+        if let Some(typing) = &self.0 {
+            parameters.set_dialect_types(typing.typer.borrow_mut().finish_statement()?);
+        }
+        Ok(())
     }
 }
 
@@ -615,6 +731,19 @@ impl StatementTyping {
     /// [StatementTyper::recursive_column_type].
     pub(super) fn recursive_column_type(&self, non_recursive: ast::ValueType) -> ast::ValueType {
         self.typer.borrow().recursive_column_type(non_recursive)
+    }
+
+    /// [StatementTyper::check_recursive_column].
+    pub(super) fn check_recursive_column(
+        &self,
+        name: &str,
+        index: usize,
+        declared: ast::ValueType,
+        overall: ast::ValueType,
+    ) -> Result<()> {
+        self.typer
+            .borrow()
+            .check_recursive_column(name, index, declared, overall)
     }
 
     /// Keeps the types of the result columns of the subquery expression

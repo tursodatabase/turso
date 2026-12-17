@@ -499,6 +499,15 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// Makes the lookups of the statement need USAGE of `role` on the
+    /// namespaces ([CatalogContext::limit_to_usable_namespaces]). The typing
+    /// of the statement starts again, so that the typer looks names up in
+    /// the same namespaces. Nothing of the statement is typed yet.
+    pub(super) fn limit_to_usable_namespaces(&mut self, role: RoleId) {
+        self.catalog.limit_to_usable_namespaces(role);
+        self.typing = crate::translate::typing::Typing::start(&self.catalog);
+    }
+
     pub fn schema(&self) -> &Schema {
         self.catalog.schema()
     }
