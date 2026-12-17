@@ -172,7 +172,7 @@ port to Rust of parts of src/backend/utils/adt/numeric.c of PostgreSQL:
 
 The PostgreSQL frontend vendors the default bool, integer, float, and bytea
 text-formatting routines from pgwire 0.36.3 in
-postgres/frontend/copy/pgwire_text.rs, with local buffer and API adaptations:
+postgres/frontend/text/pgwire_text.rs, with local buffer and API adaptations:
 
 * License: licenses/pgwire-mit-license.md (MIT License)
 * Homepage: https://github.com/sunng87/pgwire
