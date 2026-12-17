@@ -44,8 +44,9 @@ use crate::ast::{self, Cmd, CreateTableBody, Expr, IdentityKind, Privilege, Qual
 use crate::{
     function::ScalarFunc,
     namespace::{NamespaceId, NamespaceRef, Qualifiers},
-    schema::{BTreeTable, Schema, SchemaBuilder, TypeDef},
+    schema::{BTreeTable, Schema, SchemaBuilder, Trigger, TypeDef},
     security::{policy::RowPolicy, roles::RoleId},
+    trigger_body::TriggerBodyBuilder,
     vdbe::Register,
     Clock, CollationSeq, Connection, Func, LimboError, OpenOptions, Result, Value,
     WallClockInstant, IO,
@@ -1035,14 +1036,15 @@ pub trait Dialect: Send + Sync + 'static {
     /// and has generated columns.
     fn converts_values_before_not_null(&self) -> bool;
 
-    /// The function that stands for an assignment to NEW: the command
-    /// `SELECT f('column', value)` of a BEFORE trigger sets the column of NEW
-    /// to the value, where `f` is this function. None when the dialect has no
-    /// such function, as SQLite has none.
-    ///
-    /// Only tests use this, until tursopg runs the PL/pgSQL trigger functions
-    /// that assign to NEW.
-    fn trigger_assign_function(&self) -> Option<&'static str>;
+    /// Writes the body of `trigger` with `builder`: the subprogram that runs
+    /// each time the trigger fires for a row. Core calls this when it
+    /// compiles a statement that fires the trigger. Only the dialect knows
+    /// the syntax of the commands of its triggers.
+    fn compile_trigger_body(
+        &self,
+        trigger: &Trigger,
+        builder: &mut TriggerBodyBuilder<'_>,
+    ) -> Result<()>;
 
     /// When CREATE TABLE refuses a foreign key that has a different number
     /// of columns than the column list after `REFERENCES`.
