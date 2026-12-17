@@ -1568,7 +1568,8 @@ pub fn op_vopen(
             "the slot of cursor id {cursor_id} belongs to one virtual table in a program"
         ),
         _ => {
-            let cursor = virtual_table.open(connection.clone())?;
+            let cursor =
+                virtual_table.open(connection.clone(), || state.times_of_statement(connection))?;
             state.cursors[*cursor_id].replace(Cursor::Virtual(cursor));
         }
     }
@@ -9815,9 +9816,11 @@ fn op_agg_step_dialect(
     aggregate: &crate::dialect::DialectAggregate,
     connection: &Arc<Connection>,
 ) -> InsnResult {
+    let times = state.times_of_statement(connection);
     let context = crate::dialect::CallContext {
         site: &aggregate.site,
         connection,
+        times,
     };
     // The state leaves its register while the code reads the arguments.
     let accumulator = std::mem::replace(
@@ -10115,9 +10118,11 @@ pub(super) fn op_agg_final(
             dest_reg,
             "the state of an aggregate of the dialect gives its value one time"
         );
+        let times = state.times_of_statement(connection);
         let context = crate::dialect::CallContext {
             site: &aggregate.site,
             connection,
+            times,
         };
         let accumulator = std::mem::replace(
             &mut *state.registers.write(acc_reg),
@@ -18411,6 +18416,7 @@ pub(super) fn op_dialect_call(
         },
         insn
     );
+    let times = state.times_of_statement(connection);
     let args = &state.registers[*start_reg..*start_reg + call.site.arguments.len()];
     if call.strict
         && args
@@ -18424,6 +18430,7 @@ pub(super) fn op_dialect_call(
     let context = crate::dialect::CallContext {
         site: &call.site,
         connection,
+        times,
     };
     let value = call.code.call(&context, args)?;
     value.check_length_limit()?;
@@ -18447,9 +18454,11 @@ pub(super) fn op_dialect_array_open(
         },
         insn
     );
+    let times = state.times_of_statement(connection);
     let context = crate::dialect::CallContext {
         site: &array.site,
         connection,
+        times,
     };
     let elements = array
         .code
@@ -18539,9 +18548,11 @@ pub(super) fn op_dialect_array_close(
         .dialect_array_loops
         .remove(loop_reg)
         .expect("DialectArrayOpen starts the loop");
+    let times = state.times_of_statement(connection);
     let context = crate::dialect::CallContext {
         site: &array.site,
         connection,
+        times,
     };
     let value = array.code.with_elements(
         &context,

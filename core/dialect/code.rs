@@ -63,6 +63,9 @@ pub struct CallContext<'a> {
     /// of the session and the state that the frontend keeps for it
     /// ([Connection::context]).
     pub connection: &'a Arc<Connection>,
+    /// When the statement and its transaction started (PostgreSQL's
+    /// `statement_timestamp()` and `now()`).
+    pub times: super::StatementTimes,
 }
 
 /// The code of a function that gives one value for each call, or of a node.

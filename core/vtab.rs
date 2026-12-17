@@ -294,7 +294,14 @@ impl VirtualTable {
         Ok(columns)
     }
 
-    pub fn open(&self, conn: Arc<Connection>) -> crate::Result<VirtualTableCursor> {
+    /// Opens a cursor. `times` gives the start times of the statement that
+    /// opens it. Only the cursor of a call in FROM reads them, so that a
+    /// function there sees the same `now()` as the rest of the statement.
+    pub fn open(
+        &self,
+        conn: Arc<Connection>,
+        times: impl FnOnce() -> crate::dialect::StatementTimes,
+    ) -> crate::Result<VirtualTableCursor> {
         match &self.vtab_type {
             VirtualTableType::Pragma(table) => {
                 Ok(VirtualTableCursor::new_pragma(table.open(conn)?))
@@ -306,7 +313,7 @@ impl VirtualTable {
                 Ok(VirtualTableCursor::new_internal(table.read().open(conn)?))
             }
             VirtualTableType::Function(scan) => Ok(VirtualTableCursor::new_internal(Arc::new(
-                RwLock::new(FunctionScanCursor::new(scan.clone(), conn)),
+                RwLock::new(FunctionScanCursor::new(scan.clone(), conn, times())),
             ))),
         }
     }
@@ -881,6 +888,9 @@ pub(crate) struct FunctionScan {
 struct FunctionScanCursor {
     scan: Arc<FunctionScan>,
     conn: Arc<Connection>,
+    /// The start times of the statement that opened the cursor. A cursor
+    /// lives for one run of its statement.
+    times: crate::dialect::StatementTimes,
     /// The rows that are left. A cursor must be Sync, and the rows are
     /// read only through `&mut self`, so the lock is never contended.
     rows: Option<std::sync::Mutex<crate::dialect::SetRows>>,
@@ -890,10 +900,15 @@ struct FunctionScanCursor {
 }
 
 impl FunctionScanCursor {
-    fn new(scan: Arc<FunctionScan>, conn: Arc<Connection>) -> Self {
+    fn new(
+        scan: Arc<FunctionScan>,
+        conn: Arc<Connection>,
+        times: crate::dialect::StatementTimes,
+    ) -> Self {
         Self {
             scan,
             conn,
+            times,
             rows: None,
             row: Vec::new(),
             ordinal: 0,
@@ -922,6 +937,7 @@ impl InternalVirtualTableCursor for FunctionScanCursor {
             let context = crate::dialect::CallContext {
                 site: &scan.site,
                 connection: &self.conn,
+                times: self.times,
             };
             self.rows = Some(std::sync::Mutex::new(scan.code.rows(
                 &context,

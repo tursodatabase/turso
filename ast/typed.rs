@@ -110,6 +110,10 @@ pub enum Datum {
 }
 
 impl Datum {
+    pub fn float(value: f64) -> Self {
+        Datum::Float(value.to_bits())
+    }
+
     pub fn is_null(&self) -> bool {
         matches!(self, Datum::Null)
     }
