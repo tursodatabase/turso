@@ -1633,16 +1633,17 @@ fn bind_typed_call(
     }
     if let Some(place) = scope.self_reference {
         // PostgreSQL names the place: `aggregate functions are not allowed in check constraints`.
-        let what = match chosen.kind {
-            crate::dialect::CallKind::Window => Some("window"),
-            crate::dialect::CallKind::Aggregate => Some("aggregate"),
-            crate::dialect::CallKind::Scalar | crate::dialect::CallKind::SetReturning => None,
-        };
-        if let Some(what) = what {
-            crate::bail_parse_error!(
-                "{what} functions are not allowed in {}",
-                place.pg_error_clause_name()
-            );
+        let place = place.pg_error_clause_name();
+        match chosen.kind {
+            crate::dialect::CallKind::Window => crate::bail_error!(
+                MisusedWindowFunction,
+                "window functions are not allowed in {place}"
+            ),
+            crate::dialect::CallKind::Aggregate => crate::bail_error!(
+                MisusedAggregate,
+                "aggregate functions are not allowed in {place}"
+            ),
+            crate::dialect::CallKind::Scalar | crate::dialect::CallKind::SetReturning => {}
         }
     }
     match chosen.kind {
@@ -1804,9 +1805,16 @@ fn bind_typed_aggregate(
         };
     if !scope.allows_aggregates {
         if scope.clause_name() == Some("GROUP BY") {
-            crate::bail_parse_error!("aggregate functions are not allowed in the GROUP BY clause");
+            crate::bail_error!(
+                MisusedAggregate,
+                "aggregate functions are not allowed in the GROUP BY clause"
+            );
         }
-        crate::bail_parse_error!("misuse of aggregate function {}()", name.as_str());
+        crate::bail_error!(
+            MisusedAggregate,
+            "misuse of aggregate function {}()",
+            name.as_str()
+        );
     }
     let mut nested = false;
     for part in args
@@ -2424,12 +2432,12 @@ fn bind_call(
             if filter_over.over_clause.is_some()
     );
     if window && (!has_over_clause || !scope.allows_windows) {
-        error = Some(LimboError::ParseError(format!(
+        error = Some(LimboError::MisusedWindowFunction(format!(
             "misuse of window function {}()",
             name.as_str()
         )));
     } else if aggregate.is_some() && !scope.allows_aggregates {
-        error = Some(LimboError::ParseError(format!(
+        error = Some(LimboError::MisusedAggregate(format!(
             "misuse of aggregate function {}()",
             name.as_str()
         )));
@@ -3124,7 +3132,12 @@ fn bind_qualified(
             bind_qualified_name(expr, referenced_tables, table_id, column)
         }
         QualifiedNameMatch::Ambiguous => {
-            crate::bail_parse_error!("ambiguous column name: {}.{}", tbl.as_str(), id.as_str())
+            crate::bail_error!(
+                AmbiguousColumn,
+                "ambiguous column name: {}.{}",
+                tbl.as_str(),
+                id.as_str()
+            )
         }
         QualifiedNameMatch::NoColumn => {
             crate::bail_error!(
@@ -3216,7 +3229,8 @@ fn bind_doubly_qualified(
                     col_name_str
                 )
             }
-            QualifiedNameMatch::Ambiguous => crate::bail_parse_error!(
+            QualifiedNameMatch::Ambiguous => crate::bail_error!(
+                AmbiguousColumn,
                 "ambiguous column name: {}.{}.{}",
                 db_name_str,
                 tbl_name_str,
@@ -3721,7 +3735,10 @@ fn add_aggregate_of_query<'s>(
     // code that reads another one reports the misuse.
     match owner_clause.clause {
         SubqueryOrigin::SelectGroupBy => {
-            crate::bail_parse_error!("aggregate functions are not allowed in the GROUP BY clause")
+            crate::bail_error!(
+                MisusedAggregate,
+                "aggregate functions are not allowed in the GROUP BY clause"
+            )
         }
         _ if owner_clause.computes_aggregates => {}
         // DISTINCT ON terms are bound with the ORDER BY clause.
@@ -3734,7 +3751,7 @@ fn add_aggregate_of_query<'s>(
             return Ok(owner_clause);
         }
         _ if resolver.catalog.dialect.binding_stops_at_first_error() => {
-            crate::bail_parse_error!("misuse of aggregate: {}()", name)
+            crate::bail_error!(MisusedAggregate, "misuse of aggregate: {}()", name)
         }
         _ => {
             hold_misused_aggregate(scope, name);
@@ -3784,7 +3801,7 @@ fn hold_misused_aggregate(scope: &BindScope<'_>, name: &str) {
         .held_error
         .or_else(|| scope.query.map(|query| &query.codegen_error));
     if let Some(held) = held {
-        *held.borrow_mut() = Some(LimboError::ParseError(format!(
+        *held.borrow_mut() = Some(LimboError::MisusedAggregate(format!(
             "misuse of aggregate: {name}()"
         )));
     }
@@ -4034,7 +4051,10 @@ pub(crate) fn check_result_column_reads_no_aggregate(
         Ok(WalkControl::Continue)
     })?;
     if reads_aggregate {
-        crate::bail_parse_error!("aggregate functions are not allowed in the GROUP BY clause");
+        crate::bail_error!(
+            MisusedAggregate,
+            "aggregate functions are not allowed in the GROUP BY clause"
+        );
     }
     Ok(())
 }
@@ -4101,7 +4121,10 @@ fn copy_subqueries_of_alias_value(
         if let (0, Some((0, _)), SubqueryOrigin::SelectGroupBy) =
             (depth, &copy.reads_aggregate, scope.clause)
         {
-            crate::bail_parse_error!("aggregate functions are not allowed in the GROUP BY clause");
+            crate::bail_error!(
+                MisusedAggregate,
+                "aggregate functions are not allowed in the GROUP BY clause"
+            );
         }
         if let (true, Some(_)) = (depth > 0, &copy.reads_aggregate) {
             // As sqlite3ReferencesSrcList sees the columns that the copy
@@ -4575,7 +4598,7 @@ fn resolve_unqualified_outer_name<'s>(
             },
         );
         if found.ambiguous {
-            crate::bail_parse_error!("ambiguous column name: {}", column_name);
+            crate::bail_error!(AmbiguousColumn, "ambiguous column name: {}", column_name);
         }
         if !found.sources.is_empty() {
             let column = merge_columns(found.sources.into_iter().map(
@@ -4695,7 +4718,7 @@ fn find_unqualified_column_with_rowid(
         ColumnLookup::Found(column_index) => Ok(Some(column_index)),
         ColumnLookup::Missing => Ok(None),
         ColumnLookup::Ambiguous => {
-            crate::bail_parse_error!("ambiguous column name: {}", column_name)
+            crate::bail_error!(AmbiguousColumn, "ambiguous column name: {}", column_name)
         }
     }
 }

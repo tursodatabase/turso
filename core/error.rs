@@ -250,6 +250,10 @@ pub enum LimboError {
     UndefinedDatabase { name: String },
     #[error("No such index: {name}")]
     UndefinedIndex { name: String },
+    /// A column name without its table, or a name in ORDER BY, can mean more
+    /// than one column.
+    #[error("{0}")]
+    AmbiguousColumn(String),
     /// A statement creates a table, a view, an index or a sequence whose name
     /// another one has.
     #[error("{0}")]
@@ -265,6 +269,16 @@ pub enum LimboError {
     /// The search path has no namespace to create an object in.
     #[error("no schema has been selected to create in")]
     NoSchemaToCreateIn,
+    /// An aggregate function in a place that cannot have one.
+    #[error("{0}")]
+    MisusedAggregate(String),
+    /// A window function in a place that cannot have one.
+    #[error("{0}")]
+    MisusedWindowFunction(String),
+    /// A clause refers to a column that exists, but not for that clause, such
+    /// as ORDER BY with a position after the last result column.
+    #[error("{0}")]
+    InvalidColumnReference(String),
     /// No cast between two types exists.
     #[error("{0}")]
     UndefinedCast(String),
@@ -842,7 +856,11 @@ impl LimboError {
             | Self::DuplicateSchema(..)
             | Self::DuplicateObject(..)
             | Self::NoSchemaToCreateIn
-            | Self::MalformedJson => true,
+            | Self::MalformedJson
+            | Self::AmbiguousColumn(..)
+            | Self::MisusedAggregate(..)
+            | Self::MisusedWindowFunction(..)
+            | Self::InvalidColumnReference(..) => true,
             Self::Corrupt(..)
             | Self::NotADB
             | Self::InternalError(..)

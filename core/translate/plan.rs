@@ -1830,7 +1830,7 @@ pub(super) fn resolve_unqualified_column_except(
         |table| lookup(table, !has_declared_column),
     );
     if found.ambiguous {
-        crate::bail_parse_error!("ambiguous column name: {}", column_name);
+        crate::bail_error!(AmbiguousColumn, "ambiguous column name: {}", column_name);
     }
     // With no match, the binder must still try rowid names and outer query scopes.
     Ok((!found.sources.is_empty()).then(|| {
