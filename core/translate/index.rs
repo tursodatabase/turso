@@ -194,7 +194,12 @@ pub(super) fn translate_create_index(
     let Some(table) = table else {
         // The index's target table always lives in the index's own database,
         // so SQLite qualifies the missing table with that database name.
-        crate::bail_parse_error!("no such table: {}.{}", db_name, original_tbl_name.as_str());
+        crate::bail_error!(
+            UndefinedTable,
+            "no such table: {}.{}",
+            db_name,
+            original_tbl_name.as_str()
+        );
     };
     let Some(tbl) = table.btree() else {
         crate::bail_parse_error!("virtual tables may not be indexed");

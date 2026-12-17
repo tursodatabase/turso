@@ -3035,7 +3035,7 @@ impl Schema {
 
             Ok(())
         } else {
-            Err(crate::LimboError::ParseError(format!(
+            Err(crate::LimboError::UndefinedTable(format!(
                 "no such view: {name}"
             )))
         }

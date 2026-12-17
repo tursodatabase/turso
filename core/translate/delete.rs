@@ -49,7 +49,8 @@ fn validate_delete(
         s.get_table(namespace.id, tbl_name)
     }) {
         Some(table) => table,
-        None => crate::bail_parse_error!(
+        None => crate::bail_error!(
+            UndefinedTable,
             "no such table: {}",
             crate::util::table_name_for_error(qualified_name)
         ),

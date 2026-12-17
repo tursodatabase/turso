@@ -58,7 +58,7 @@ use crate::vdbe::builder::CursorType;
 use crate::vdbe::insn::{
     to_u32, {CmpInsFlags, Cookie, InsertFlags, Insn, RegisterOrLiteral, TypeText},
 };
-use crate::{bail_parse_error, turso_assert, turso_assert_eq, Result};
+use crate::{bail_error, bail_parse_error, turso_assert, turso_assert_eq, Result};
 use crate::{Connection, Value, MAIN_DB_ID};
 
 use crate::ast;
@@ -2477,7 +2477,8 @@ pub(super) fn translate_drop_table(
         if if_exists {
             return Ok(());
         }
-        bail_parse_error!(
+        bail_error!(
+            UndefinedTable,
             "no such table: {}",
             crate::util::table_name_for_error(&tbl_name)
         );
@@ -2492,7 +2493,8 @@ pub(super) fn translate_drop_table(
         if if_exists {
             return Ok(());
         }
-        bail_parse_error!(
+        bail_error!(
+            UndefinedTable,
             "no such table: {}",
             crate::util::table_name_for_error(&tbl_name)
         );

@@ -16,7 +16,7 @@ use crate::translate::planner::ROWID_STRS;
 use crate::translate::trigger_exec::UpdatedColumns;
 use crate::translate::{roles, row_security};
 use crate::{
-    bail_parse_error,
+    bail_error, bail_parse_error,
     schema::Table,
     vdbe::builder::{ProgramBuilder, ProgramBuilderOpts},
     CaptureDataChangesExt, Connection,
@@ -324,7 +324,8 @@ pub(super) fn bind_update(
         s.get_table(namespace.id, target_name.as_str())
     }) {
         Some(table) => table,
-        None => bail_parse_error!(
+        None => bail_error!(
+            UndefinedTable,
             "no such table: {}",
             crate::util::table_name_for_error(&body.tbl_name)
         ),
