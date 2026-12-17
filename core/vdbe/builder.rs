@@ -400,6 +400,8 @@ pub struct ProgramBuilder {
     init_label: BranchOffset,
     start_offset: BranchOffset,
     pub(crate) reg_result_cols_start: Option<usize>,
+    /// The conflict resolution of the UPDATE that is translated: its OR
+    /// clause, else ABORT. The UPDATE translation sets and reads it.
     pub(crate) resolve_type: ResolveType,
     /// When set, all triggers fired from this program should use this conflict resolution.
     /// This is used in UPSERT DO UPDATE context to ensure nested trigger's OR IGNORE/REPLACE
@@ -1066,24 +1068,15 @@ impl ProgramBuilder {
         self.resolve_type = resolve_type;
     }
 
-    /// The resolve type a constraint Halt must carry for a constraint whose
-    /// effective conflict resolution is `effective`. A statement's own OR
-    /// clause is applied through the program's resolve_type, except in a
-    /// trigger: its program holds every trigger step, each with its own OR
-    /// clause, so each Halt carries its step's resolve type, as in SQLite.
-    /// A trigger fired with an ABORT override (by an UPSERT's DO UPDATE, or
-    /// by an explicit OR ABORT) carries ABORT too, or under DO UPDATE the
-    /// error would take the outer statement's OR clause.
-    pub(crate) fn constraint_halt_on_error(&self, effective: ResolveType) -> Option<ResolveType> {
-        if self.flags.has_statement_conflict() && self.trigger.is_none() {
-            return None;
-        }
+    /// The action that a constraint Halt carries for a constraint whose
+    /// effective conflict resolution is `effective`. As in SQLite, a FAIL or
+    /// ROLLBACK constraint halts with that action, and every other one with
+    /// ABORT, the action of a Halt without one: an IGNORE or REPLACE
+    /// constraint only halts when it cannot resolve the conflict.
+    pub(crate) fn constraint_halt_on_error(effective: ResolveType) -> Option<ResolveType> {
         match effective {
             ResolveType::Fail | ResolveType::Rollback => Some(effective),
-            ResolveType::Abort if self.trigger_conflict_override == Some(ResolveType::Abort) => {
-                Some(effective)
-            }
-            _ => None,
+            ResolveType::Abort | ResolveType::Ignore | ResolveType::Replace => None,
         }
     }
 
@@ -1632,7 +1625,7 @@ impl ProgramBuilder {
             err_code, on_error, ..
         } = &insn
         {
-            if self.halt_may_abort(*err_code, *on_error) {
+            if Self::halt_may_abort(*err_code, *on_error) {
                 self.emitted_abort = true;
             }
         } else if matches!(insn, Insn::FkRestrict { .. }) {
@@ -1655,27 +1648,16 @@ impl ProgramBuilder {
     /// undoes the statement (ABORT), so the statement needs a savepoint.
     /// SQLite calls sqlite3MayAbort() for each halt it codes with OE_Abort:
     /// constraint halts (sqlite3HaltConstraint), window frame and nth_value
-    /// argument checks (window.c windowCheckValue), and RAISE(ABORT). Turso
-    /// halts that carry no resolve type use the program's: a constraint
-    /// error takes the statement's OR clause, and any other error (or a
-    /// foreign key violation) ignores it and undoes the statement.
+    /// argument checks (window.c windowCheckValue), and RAISE(ABORT). A halt
+    /// that carries no action aborts.
     /// SQLITE_FULL (AUTOINCREMENT out of rowids) is left out: SQLite raises
     /// it from OP_NewRowid without sqlite3MayAbort(), and without a statement
     /// journal it rolls back the transaction.
-    fn halt_may_abort(&self, err_code: usize, on_error: Option<ResolveType>) -> bool {
-        use crate::error::{SQLITE_CONSTRAINT, SQLITE_CONSTRAINT_FOREIGNKEY, SQLITE_FULL};
-        if err_code == 0 || err_code == SQLITE_FULL {
+    fn halt_may_abort(err_code: usize, on_error: Option<ResolveType>) -> bool {
+        if err_code == 0 || err_code == crate::error::SQLITE_FULL {
             return false;
         }
-        match on_error {
-            Some(resolve_type) => resolve_type == ResolveType::Abort,
-            None if err_code & 0xff == SQLITE_CONSTRAINT
-                && err_code != SQLITE_CONSTRAINT_FOREIGNKEY =>
-            {
-                self.resolve_type == ResolveType::Abort
-            }
-            None => true,
-        }
+        on_error.is_none_or(|action| action == ResolveType::Abort)
     }
 
     /// Emit a deferred table seek when the index can identify a table row.
@@ -2999,7 +2981,6 @@ impl ProgramBuilder {
             trigger: self.trigger.take(),
             is_subprogram: self.flags.is_subprogram(),
             has_materialized_views: self.has_materialized_views,
-            resolve_type: self.resolve_type,
             prepare_context,
             custom_collations,
             write_databases: self.write_databases,

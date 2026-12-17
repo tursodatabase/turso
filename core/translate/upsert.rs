@@ -504,7 +504,6 @@ pub(super) fn emit_upsert(
     table_references: &mut TableReferences,
     row_checks: &UpsertRowChecks,
 ) -> crate::Result<()> {
-    let constraint_on_error = do_update_constraint_on_error(program);
     // The messages and the instructions below have the lowercase name.
     let table_name = table.legacy_name();
 
@@ -704,7 +703,6 @@ pub(super) fn emit_upsert(
                         col,
                         set_value_reg,
                         key_may_be_generated,
-                        constraint_on_error,
                     );
                 }
                 if col.is_rowid_alias() {
@@ -915,14 +913,7 @@ pub(super) fn emit_upsert(
                 continue;
             }
             let set_value_reg = layout.to_register(new_start, *col_idx);
-            emit_set_value_notnull_check(
-                program,
-                table,
-                col,
-                set_value_reg,
-                key_may_be_generated,
-                constraint_on_error,
-            );
+            emit_set_value_notnull_check(program, table, col, set_value_reg, key_may_be_generated);
         }
         // The values that the triggers set in the columns that SET does not
         // change. A trigger cannot set the rowid.
@@ -934,7 +925,6 @@ pub(super) fn emit_upsert(
                     &table.columns()[index],
                     layout.to_register(new_start, index),
                     key_may_be_generated,
-                    constraint_on_error,
                 );
             }
         }
@@ -958,14 +948,9 @@ pub(super) fn emit_upsert(
     let computes_generated_columns_after_encode = table.btree().is_some_and(|bt| {
         bt.is_strict && sets_custom_type_column(&bt, &changed_positions, resolver)
     });
-    emit_generated_column_notnull_checks(
-        program,
-        ctx,
-        new_start,
-        &layout,
-        constraint_on_error,
-        |_| !computes_generated_columns_after_encode,
-    );
+    emit_generated_column_notnull_checks(program, ctx, new_start, &layout, |_| {
+        !computes_generated_columns_after_encode
+    });
 
     if let Some(bt) = table.btree() {
         if bt.is_strict {
@@ -1016,7 +1001,6 @@ pub(super) fn emit_upsert(
                     ctx,
                     new_start,
                     &layout,
-                    constraint_on_error,
                     Column::is_generated,
                 );
             }
@@ -1047,7 +1031,7 @@ pub(super) fn emit_upsert(
                 .map(|(idx, col)| (col, layout.to_register(new_start, idx))),
             connection,
             ast::ResolveType::Abort,
-            constraint_on_error,
+            None,
             ctx.loop_labels.row_done,
             table_references,
         )?;
@@ -1126,7 +1110,7 @@ pub(super) fn emit_upsert(
                     .find(|c| c.is_rowid_alias())
                     .map_or("rowid", |c| c.name.as_str())
             ),
-            on_error: constraint_on_error,
+            on_error: None,
             description_reg: None,
         });
         program.preassign_label_to_next_insn(ok);
@@ -1274,7 +1258,7 @@ pub(super) fn emit_upsert(
                     constraint_info: Some(Box::new(constraint_info)),
                     err_code,
                     description,
-                    on_error: constraint_on_error,
+                    on_error: None,
                     description_reg: None,
                 });
                 program.preassign_label_to_next_insn(ok);
@@ -1707,26 +1691,15 @@ fn emit_do_update_subqueries(
     Ok(())
 }
 
-/// The resolve type a constraint Halt in the DO UPDATE arm carries. SQLite
-/// runs that UPDATE with ABORT whatever the statement's OR clause is
-/// (`sqlite3UpsertDoUpdate` passes `OE_Abort`). A Halt without an override
-/// keeps the original constraint error, so the override is left off when the
-/// program already resolves conflicts with ABORT.
-fn do_update_constraint_on_error(program: &ProgramBuilder) -> Option<ast::ResolveType> {
-    if program.resolve_type == ast::ResolveType::Abort && program.trigger.is_none() {
-        None
-    } else {
-        Some(ast::ResolveType::Abort)
-    }
-}
-
+/// SQLite runs the UPDATE of a DO UPDATE with ABORT whatever the statement's
+/// OR clause is (`sqlite3UpsertDoUpdate` passes `OE_Abort`), so its constraint
+/// Halts carry no action.
 fn emit_set_value_notnull_check(
     program: &mut ProgramBuilder,
     table: &Table,
     column: &Column,
     set_value_reg: usize,
     key_may_be_generated: bool,
-    on_error: Option<ast::ResolveType>,
 ) {
     if column.notnull() && (!column.is_rowid_alias() || !key_may_be_generated) {
         program.emit_insn(Insn::HaltIfNull {
@@ -1734,7 +1707,7 @@ fn emit_set_value_notnull_check(
             target_reg: set_value_reg,
             err_code: SQLITE_CONSTRAINT_NOTNULL,
             description: table.name().to_string() + "." + column.name.as_str(),
-            on_error,
+            on_error: None,
         });
     }
 }
@@ -1772,7 +1745,6 @@ fn emit_generated_column_notnull_checks(
     ctx: &InsertEmitCtx,
     new_start: usize,
     layout: &ColumnLayout,
-    on_error: Option<ast::ResolveType>,
     include_column: impl Fn(&Column) -> bool,
 ) {
     for (idx, column) in ctx.table.columns().iter().enumerate() {
@@ -1784,7 +1756,7 @@ fn emit_generated_column_notnull_checks(
             target_reg: layout.to_register(new_start, idx),
             err_code: SQLITE_CONSTRAINT_NOTNULL,
             description: format!("{}.{}", ctx.table.name.as_str(), column.name.as_str()),
-            on_error,
+            on_error: None,
         });
     }
 }

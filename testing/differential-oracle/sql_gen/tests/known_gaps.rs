@@ -515,11 +515,6 @@ fn conflict_clauses_that_show_a_gap_are_not_written_while_it_is_avoided() {
             "strict_table",
             "OR IGNORE",
         ),
-        (
-            KnownGap::OrRollbackRollsBackOnTypeError,
-            "strict_table",
-            "OR ROLLBACK",
-        ),
     ];
     for (gap, table, clause) in cases {
         let (written, count) = inserts_with_clause(AvoidedGaps::all(), gap, table, clause);

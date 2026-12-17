@@ -1307,7 +1307,8 @@ pub enum Insn {
         constraint_info: Option<Box<ConstraintInfo>>,
         err_code: usize,
         description: String,
-        /// Override the program's resolve_type for error handling.
+        /// The action of the error (see `LimboError::error_action`), or
+        /// IGNORE for RAISE(IGNORE). None is ABORT.
         on_error: Option<ResolveType>,
         /// If set, read the error description from this register instead of
         /// the static `description` field (used by RAISE with expression messages).
@@ -1320,7 +1321,7 @@ pub enum Insn {
         target_reg: usize,   // P3
         description: String, // p4
         err_code: usize,     // p1
-        /// Override the program's resolve_type for error handling.
+        /// The action of the error. None is ABORT.
         on_error: Option<ResolveType>, // p2
     },
 

@@ -2449,7 +2449,6 @@ fn emit_check_of_row(
     );
     let mut check_resolver = resolver.fork();
     let skip_row_label = program.allocate_label();
-    let check_halt_on_error = program.constraint_halt_on_error(ast::ResolveType::Abort);
     emit_check_constraints(
         program,
         checks,
@@ -2463,7 +2462,7 @@ fn emit_check_of_row(
             .map(|(idx, col)| (col, columns.to_column_reg(idx))),
         connection,
         ast::ResolveType::Abort,
-        check_halt_on_error,
+        None,
         skip_row_label,
         &table_references,
     )

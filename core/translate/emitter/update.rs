@@ -707,7 +707,7 @@ fn emit_notnull_constraint_check(
             target_reg,
             err_code: SQLITE_CONSTRAINT_NOTNULL,
             description: description(),
-            on_error: program.constraint_halt_on_error(or_conflict),
+            on_error: ProgramBuilder::constraint_halt_on_error(or_conflict),
         });
     }
     Ok(())
@@ -1911,7 +1911,7 @@ fn emit_update_insns<'a>(
 
             let check_constraint_tables =
                 TableReferences::new(vec![target_table.as_ref().clone()], vec![]);
-            let check_halt_on_error = program.constraint_halt_on_error(or_conflict);
+            let check_halt_on_error = ProgramBuilder::constraint_halt_on_error(or_conflict);
             emit_check_constraints(
                 program,
                 &relevant_checks,
@@ -2964,7 +2964,7 @@ fn emit_rowid_conflict_halt(
         ))),
         err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
         description: raw_desc,
-        on_error: program.constraint_halt_on_error(on_conflict),
+        on_error: ProgramBuilder::constraint_halt_on_error(on_conflict),
         description_reg: None,
     });
 }
@@ -2987,7 +2987,7 @@ fn emit_unique_conflict_halt(
         constraint_info: Some(Box::new(constraint_info)),
         err_code,
         description: format_unique_violation_desc(btree_table, index),
-        on_error: program.constraint_halt_on_error(on_conflict),
+        on_error: ProgramBuilder::constraint_halt_on_error(on_conflict),
         description_reg: None,
     });
     Ok(())

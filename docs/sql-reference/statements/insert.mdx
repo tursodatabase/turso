@@ -28,7 +28,7 @@ INSERT [OR conflict_action] INTO table_name [(column_name [, ...])]
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `conflict_action` | keyword | One of REPLACE, IGNORE, ABORT, ROLLBACK, or FAIL. Controls behavior on constraint violations |
+| `conflict_action` | keyword | One of REPLACE, IGNORE, ABORT, ROLLBACK, or FAIL. Controls behavior on UNIQUE, PRIMARY KEY, NOT NULL, and CHECK constraint violations. See [Conflict Handling](#conflict-handling) |
 | `table_name` | identifier | The table to insert rows into |
 | `column_name` | identifier | Column to assign a value to. Unlisted columns receive their default value or NULL |
 | `expression` | expression | A value to insert, or the keyword `DEFAULT` to use the column's default value. Must match the position or name of the target column |
@@ -170,6 +170,8 @@ The `OR` clause specifies what happens when an INSERT violates a uniqueness or N
 | `REPLACE` | Delete the conflicting row and insert the new row in its place |
 
 Conflict actions do not apply to foreign key violations. If a statement leaves a violation of an immediate foreign key, it fails with `FOREIGN KEY constraint failed` and its changes are undone. In autocommit mode, a violation of a deferred foreign key has the same result. Thus `FAIL` does not keep the rows of a statement that leaves one of these violations.
+
+Conflict actions also do not apply to other errors, such as a value that a STRICT column refuses (`cannot store TEXT value in INTEGER column t.a`), also when a statement in a trigger stores such a value. The statement fails as with `ABORT`: `IGNORE` does not skip the row, `FAIL` does not keep the rows, and `ROLLBACK` does not end the transaction. In an explicit transaction, a statement that opens no statement journal keeps the rows that it inserted before such an error, as in SQLite before version 3.54.
 
 ```sql
 -- Skip rows that violate a UNIQUE constraint

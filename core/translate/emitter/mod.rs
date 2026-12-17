@@ -2465,7 +2465,8 @@ fn emit_check_constraint_bytecode(
 /// Emit CHECK constraint evaluation with resolver cache setup and teardown.
 /// `stored_columns` gives each column's register, holding the row's stored
 /// value, after ENCODE.
-/// `halt_on_error` is the resolve type carried by the Halt of a failed CHECK.
+/// `halt_on_error` is the action of the Halt of a failed CHECK (see
+/// `ProgramBuilder::constraint_halt_on_error`).
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn emit_check_constraints<'a>(
     program: &mut ProgramBuilder,

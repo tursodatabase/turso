@@ -576,7 +576,6 @@ pub(super) fn compile_insert(
         &lowercase_name,
     );
 
-    program.set_resolve_type(on_conflict.unwrap_or(ResolveType::Abort));
     let mut upsert_actions: Vec<_> = upsert_actions
         .into_iter()
         .map(|(target, action)| (target, program.allocate_label(), action))
@@ -683,9 +682,6 @@ pub(super) fn compile_insert(
         None,
         namespace,
     )?;
-    program
-        .flags
-        .set_has_statement_conflict(on_conflict.is_some());
 
     // Open an ephemeral table for buffering RETURNING results.
     // All DML completes before any RETURNING rows are yielded to the caller.
@@ -1034,7 +1030,7 @@ pub(super) fn compile_insert(
     )?;
 
     // Evaluate CHECK constraints after NOT NULL default substitution and before index mutations.
-    let check_halt_on_error = program.constraint_halt_on_error(ctx.on_conflict);
+    let check_halt_on_error = ProgramBuilder::constraint_halt_on_error(ctx.on_conflict);
     emit_check_constraints(
         program,
         &ctx.table.check_constraints,
@@ -2238,7 +2234,7 @@ fn emit_notnulls(
                     description.push_str(&column_mapping.column.name);
                     description
                 },
-                on_error: program.constraint_halt_on_error(effective),
+                on_error: ProgramBuilder::constraint_halt_on_error(effective),
             });
             program.preassign_label_to_next_insn(value_not_null);
         }
@@ -3654,7 +3650,7 @@ fn emit_pk_uniqueness_check(
                 constraint_info: Some(Box::new(constraint_info)),
                 err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
                 description: raw_desc,
-                on_error: program.constraint_halt_on_error(preflight.effective_on_conflict),
+                on_error: ProgramBuilder::constraint_halt_on_error(preflight.effective_on_conflict),
                 description_reg: None,
             });
         }
@@ -3716,7 +3712,7 @@ fn emit_pk_uniqueness_check(
             ))),
             err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
             description: raw_desc,
-            on_error: program.constraint_halt_on_error(preflight.effective_on_conflict),
+            on_error: ProgramBuilder::constraint_halt_on_error(preflight.effective_on_conflict),
             description_reg: None,
         });
     }
@@ -3877,7 +3873,7 @@ fn emit_unique_index_check(
             constraint_info: Some(Box::new(constraint_info)),
             err_code,
             description: raw_desc,
-            on_error: program.constraint_halt_on_error(preflight.effective_on_conflict),
+            on_error: ProgramBuilder::constraint_halt_on_error(preflight.effective_on_conflict),
             description_reg: None,
         });
     }

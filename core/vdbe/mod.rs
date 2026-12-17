@@ -43,7 +43,7 @@ pub mod value;
 pub use crate::translate::collate::CollationSeq;
 use crate::{
     alloc::{DynAllocator, TryClone},
-    error::LimboError,
+    error::{ErrorAction, LimboError},
     function::FuncCtx,
     mvcc::{database::CommitStateMachine, MvccClock},
     numeric::Numeric,
@@ -68,7 +68,7 @@ use crate::{
 };
 use smallvec::SmallVec;
 
-use crate::ast::{EqpFormat, ResolveType};
+use crate::ast::EqpFormat;
 #[cfg(feature = "json")]
 use crate::json::JsonCacheCell;
 use crate::sync::RwLock;
@@ -2609,7 +2609,6 @@ pub struct PreparedProgram {
     /// materialized view that didn't exist when it was built, so the flag
     /// can't go stale while this program is running.
     has_materialized_views: bool,
-    resolve_type: ResolveType,
     pub(crate) prepare_context: PrepareContext,
     /// The custom collations of the connection that prepared the program. The
     /// program keeps them alive because its `CollationSeq::Custom` values
@@ -3376,7 +3375,7 @@ impl Program {
                 // its own rows, so roll back the whole transaction while
                 // returning the real preparation error to the caller.
                 let rollback_error =
-                    LimboError::Raise(ResolveType::Rollback, prepare_error.clone());
+                    LimboError::Raise(ErrorAction::Rollback, prepare_error.clone());
                 if let Err(abort_err) =
                     self.abort(connection, pager, Some(&rollback_error), state, true)
                 {
@@ -3592,11 +3591,7 @@ impl Program {
             {
                 Some(ProgramStep::Busy)
             }
-            err if (err.is_constraint_failure()
-                && !err.is_foreign_key_constraint()
-                && self.resolve_type == ResolveType::Fail)
-                || matches!(err, LimboError::Raise(ResolveType::Fail, _)) =>
-            {
+            err if err.error_action() == ErrorAction::Fail => {
                 state.pending_fail_error = Some(Box::new(err));
                 None
             }
@@ -4250,18 +4245,15 @@ impl Program {
         // RAISE(IGNORE) rolls nothing back — halt() already staged the
         // trigger's index-method writes and the kept rows keep their index
         // entries — so it must not discard staged index-method work here.
-        // FAIL-class errors likewise keep the changes made before the error:
+        // FAIL errors likewise keep the changes made before the error:
         // `finish_pending_fail` staged their index-method writes before
         // abort() was called (and, on the autocommit path, already
         // committed them), so discarding cursor state here would deliver a
         // rollback outcome for work that is kept.
         let keeps_prior_changes = match err {
             Some(LimboError::RaiseIgnore) => true,
-            Some(LimboError::Raise(ResolveType::Fail, _)) => true,
-            Some(error) if error.is_constraint_failure() => {
-                !error.is_foreign_key_constraint() && self.resolve_type == ResolveType::Fail
-            }
-            _ => false,
+            Some(error) => error.error_action() == ErrorAction::Fail,
+            None => false,
         };
         if (err.is_some() || state.execution_state.is_running()) && !keeps_prior_changes {
             execute::index_method_abort_statement_all(state);
@@ -4353,14 +4345,10 @@ impl Program {
             }
             let must_rollback_tx_if_needed = can_autocommit_now || changed_shared_mvcc_auto_txn;
             if err.is_some() && !pager.is_checkpointing() {
-                // For ON CONFLICT FAIL, do NOT rollback the statement savepoint —
-                // changes made before the error should persist.
-                // For all other resolve types (ABORT, ROLLBACK, etc.), rollback the statement.
-                let is_fail_constraint = (err.is_some_and(LimboError::is_constraint_failure)
-                    && !err.is_some_and(LimboError::is_foreign_key_constraint)
-                    && self.resolve_type == ResolveType::Fail)
-                    || matches!(err, Some(LimboError::Raise(ResolveType::Fail, _)));
-                if !is_fail_constraint {
+                // A FAIL error keeps the changes made before it, so it keeps
+                // the statement savepoint. Every other error rolls the
+                // statement back.
+                if !err.is_some_and(|err| err.error_action() == ErrorAction::Fail) {
                     if let Err(end_stmt_err) =
                         state.end_statement(connection, pager, EndStatement::RollbackSavepoint)
                     {
@@ -4411,36 +4399,25 @@ impl Program {
                     self.rollback_current_txn(connection, pager);
                     connection.set_changes(0);
                 }
-                // Foreign key constraint errors: ON CONFLICT does NOT apply to FK violations.
-                // FK errors always behave like ABORT: rollback statement,
-                // rollback transaction in autocommit mode.
-                Some(error) if error.is_foreign_key_constraint() => {
-                    if must_rollback_tx_if_needed {
-                        self.rollback_current_txn(connection, pager);
-                    }
-                    connection.set_changes(0);
-                }
-                // Constraint and RAISE errors: behavior depends on the effective resolve type.
-                // For normal constraints, the resolve type comes from the statement (ON CONFLICT).
-                // For RAISE errors, the resolve type is embedded in the error variant itself.
-                // - ROLLBACK: rollback the entire transaction regardless of autocommit mode
-                // - FAIL: don't rollback anything - changes persist, transaction stays active
-                // - ABORT (default): rollback statement, rollback txn if autocommit
+                // A constraint error, a foreign key violation or a RAISE error
+                // does what its action says (see LimboError::error_action):
+                // - ROLLBACK: roll back the transaction, also outside autocommit mode
+                // - FAIL: keep the changes and the transaction
+                // - ABORT: the statement was rolled back above; roll back the
+                //   transaction in autocommit mode
                 Some(error)
                     if error.is_constraint_failure()
-                        || matches!(error, LimboError::Raise(_, _)) =>
+                        || error.is_foreign_key_constraint()
+                        || matches!(error, LimboError::Raise(..)) =>
                 {
-                    let effective_resolve = match err {
-                        Some(LimboError::Raise(rt, _)) => *rt,
-                        _ => self.resolve_type,
-                    };
-                    match effective_resolve {
-                        ResolveType::Rollback => {
+                    let action = error.error_action();
+                    match action {
+                        ErrorAction::Rollback => {
                             self.rollback_current_txn(connection, pager);
                             // All deferred FK violations are undone by the full rollback.
                             connection.clear_deferred_foreign_key_violations();
                         }
-                        ResolveType::Fail => {
+                        ErrorAction::Fail => {
                             // FAIL: Don't rollback the transaction.
                             // Changes made before the error persist. In
                             // autocommit mode `finish_pending_fail` already
@@ -4462,21 +4439,21 @@ impl Program {
                             // undo it after abort() returns.
                             state.pending_fresh_tx = None;
                         }
-                        _ => {
+                        ErrorAction::Abort => {
                             if must_rollback_tx_if_needed {
                                 self.rollback_current_txn(connection, pager);
                             }
                         }
                     }
-                    let last_change = match effective_resolve {
-                        ResolveType::Fail => state.n_change.load(Ordering::SeqCst),
-                        _ => 0,
+                    let last_change = match action {
+                        ErrorAction::Fail => state.n_change.load(Ordering::SeqCst),
+                        ErrorAction::Abort | ErrorAction::Rollback => 0,
                     };
                     connection.set_changes(last_change);
                     // The rows FAIL keeps also count in total_changes(). An
                     // autocommit statement added them when it committed; one
                     // inside an open transaction adds them here.
-                    if matches!(effective_resolve, ResolveType::Fail) && !can_autocommit_now {
+                    if action == ErrorAction::Fail && !can_autocommit_now {
                         connection
                             .add_total_changes(state.n_total_change.swap(0, Ordering::SeqCst));
                     }
