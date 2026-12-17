@@ -53,6 +53,7 @@ pub(crate) use binding::{
     validate_function_tail,
 };
 mod columns;
+mod comparison;
 mod condition;
 mod custom_type_operators;
 mod custom_types;
@@ -108,6 +109,7 @@ pub use binding::{bind_and_rewrite_expr, BindScope};
 pub(super) use binding::{find_unqualified_column, for_each_outer_read, lookup_unqualified_column};
 pub(crate) use columns::{emit_encoded_default, DefaultTarget};
 pub use columns::{emit_stored_column, emit_table_column};
+pub(crate) use comparison::{comparison_of, opposite_cmp_op, Comparison, Rhs};
 pub use condition::translate_condition_expr;
 pub(crate) use condition::{emit_schema_condition_flag, translate_check_constraint_jumps};
 pub(crate) use custom_type_operators::{

@@ -11,10 +11,11 @@ use crate::{
     numeric::Numeric,
     schema::{Column, Index, IndexColumn, Schema, Table},
     translate::{
-        collate::{comparison_collation, in_list_collation, CollationSeq},
+        collate::{comparison_collation, CollationSeq},
         expr::{
-            as_binary_components, bound_to_table, do_comparison_affinity, expr_is_volatile,
-            get_expr_affinity, truth_test_rhs, unwrap_parens, walk_expr_mut, WalkControl,
+            as_binary_components, bound_to_table, comparison_of, do_comparison_affinity,
+            expr_is_volatile, get_expr_affinity, opposite_cmp_op, truth_test_rhs, unwrap_parens,
+            walk_expr_mut, Comparison, Rhs, WalkControl,
         },
         expression_index::index_expression_position,
         plan::{
@@ -181,51 +182,48 @@ impl Constraint {
 
         let (idx, side) = self.where_clause_pos;
         let where_term = &where_clause[idx];
-        let Ok(Some((lhs, op, rhs))) = as_binary_components(&where_term.expr) else {
+        let Ok(Some(
+            comparison @ Comparison {
+                rhs: Rhs::Value(rhs),
+                ..
+            },
+        )) = comparison_of(&where_term.expr)
+        else {
             panic!("Expected a valid binary expression");
         };
-        let mut affinity = Affinity::Blob;
-        if op.as_ast_operator().is_some_and(|op| op.is_comparison()) {
-            // `text_col < (SELECT int_col ...)` must use the subquery column's
-            // affinity. With the TEXT side's affinity alone, the seek would
-            // compare the integer as text.
-            affinity = match resolver {
-                Some(resolver) => {
-                    comparison_affinity(lhs, rhs, &ExprContext::new(referenced_tables, resolver))
-                }
-                None => comparison_affinity(lhs, rhs, &TableMetadata::new(referenced_tables)),
-            };
+        // `text_col < (SELECT int_col ...)` must use the subquery column's
+        // affinity. With the TEXT side's affinity alone, the seek would
+        // compare the integer as text.
+        let mut affinity = match resolver {
+            Some(resolver) => comparison.conversion(&ExprContext::new(referenced_tables, resolver)),
+            None => comparison.conversion(&TableMetadata::new(referenced_tables)),
         }
-
-        if side == BinaryExprSide::Lhs {
-            if affinity.expr_needs_no_affinity_change(lhs) {
-                affinity = Affinity::Blob;
-            }
-            (
-                self.operator
-                    .as_ast_operator()
-                    .expect("expected an ast operator because as_binary_components returned Some"),
-                lhs.clone(),
-                affinity,
-            )
-        } else {
-            if affinity.expr_needs_no_affinity_change(rhs) {
-                affinity = Affinity::Blob;
-            }
-            (
-                self.operator
-                    .as_ast_operator()
-                    .expect("expected an ast operator because as_binary_components returned Some"),
-                rhs.clone(),
-                affinity,
-            )
+        .unwrap_or(Affinity::Blob);
+        let constraining = match side {
+            BinaryExprSide::Lhs => comparison.lhs,
+            BinaryExprSide::Rhs => rhs,
+        };
+        if affinity.expr_needs_no_affinity_change(constraining) {
+            affinity = Affinity::Blob;
         }
+        (
+            self.operator
+                .as_ast_operator()
+                .expect("a constraint of a comparison of two values has an operator"),
+            constraining.clone(),
+            affinity,
+        )
     }
 
     pub fn get_constraining_expr_ref<'a>(&self, where_clause: &'a [WhereTerm]) -> &'a ast::Expr {
         let (idx, side) = self.where_clause_pos;
         let where_term = &where_clause[idx];
-        let Ok(Some((lhs, _, rhs))) = as_binary_components(&where_term.expr) else {
+        let Ok(Some(Comparison {
+            lhs,
+            rhs: Rhs::Value(rhs),
+            ..
+        })) = comparison_of(&where_term.expr)
+        else {
             panic!("Expected a valid binary expression");
         };
         if side == BinaryExprSide::Lhs {
@@ -920,61 +918,39 @@ pub fn table_constraints_from_where_clause(
                         || !table_references.outer_join_may_null_extend(table)))
         };
 
-        // Try to extract as binary expression first
-        if let Some((lhs, operator, rhs)) = as_binary_components(&term.expr)? {
-            // `x IS TRUE` checks whether x is true; it does not compare x
-            // with 1. For example, `2 IS TRUE` is true, so an index lookup
-            // for 1 would miss that row. The same rule applies to FALSE,
-            // and it holds through parentheses and COLLATE: `x IS (TRUE)`
-            // is still a truth test (see [truth_test_rhs]).
-            if matches!(operator.as_ast_operator(), Some(ast::Operator::Is))
-                && truth_test_rhs(rhs).is_some()
-            {
-                continue;
-            }
-            // The comparison affinity of the term, per SQLite's
-            // `comparisonAffinity` (see `Constraint::comparison_affinity`).
-            // Each constraint derived from this term gets it. It is found
-            // only for a constraint, because most terms constrain no column
-            // of this table.
-            let cmp_aff = || {
-                operator
-                    .as_ast_operator()
-                    .filter(|op| op.is_comparison())
-                    .map(|_| {
-                        comparison_affinity(
-                            lhs,
-                            rhs,
-                            &ExprContext::new(Some(table_references), resolver),
-                        )
-                    })
-            };
-            let cmp_collation = match operator.as_ast_operator() {
-                Some(op) if op.is_comparison() => {
-                    Some(decide_once(&mut term_collations[i], || {
-                        comparison_collation(
-                            lhs,
-                            rhs,
-                            &ExprContext::new(Some(table_references), resolver),
-                        )
-                    })?)
-                }
-                _ => None,
-            };
-            let is_op = matches!(operator.as_ast_operator(), Some(ast::Operator::Is));
-            // See [Constraint::null_matching]. The constraining value sits
-            // on the opposite side of the constrained column.
-            let null_matching =
-                |constraining_expr: &ast::Expr| is_op && !is_non_null_literal(constraining_expr);
+        // A term that compares two values.
+        let comparison = comparison_of(&term.expr)?;
+        if let Some(
+            comparison @ Comparison {
+                rhs: Rhs::Value(rhs),
+                ..
+            },
+        ) = comparison
+        {
+            let context = ExprContext::new(Some(table_references), resolver);
+            // The engine decides the collation of the term here, also when
+            // the term constrains no column of this table. The collation is
+            // the same for each constraint of the term.
+            comparison.check_operands(&context, &mut term_collations[i])?;
             let is_volatile =
                 |constraining_expr: &ast::Expr| expr_is_volatile(constraining_expr, resolver);
             // A side of the term that is a column of the table, its rowid, or
             // an expression of only this table is constrained by the other
             // side. When the constrained side is the RHS, the operator is
             // reversed: `5 > t.b` constrains `t.b < 5`.
-            for (constrained, constraining, side, constraint_operator) in [
-                (lhs, rhs, BinaryExprSide::Rhs, operator),
-                (rhs, lhs, BinaryExprSide::Lhs, opposite_cmp_op(operator)),
+            for (constrained, constraining, key_side, side) in [
+                (
+                    comparison.lhs,
+                    rhs,
+                    BinaryExprSide::Lhs,
+                    BinaryExprSide::Rhs,
+                ),
+                (
+                    rhs,
+                    comparison.lhs,
+                    BinaryExprSide::Rhs,
+                    BinaryExprSide::Lhs,
+                ),
             ] {
                 let (table_col_pos, expr, is_rowid, table_column, index) = match constrained {
                     ast::Expr::Column {
@@ -1016,13 +992,22 @@ pub fn table_constraints_from_where_clause(
                     }
                     _ => continue,
                 };
+                // The comparison affinity and the NULL rule are found only
+                // for a constraint, because most terms constrain no column
+                // of this table.
+                let Some(key_use) =
+                    comparison.key_use(key_side, &context, &mut term_collations[i])?
+                else {
+                    continue;
+                };
+                let is_op = matches!(key_use.test.as_ast_operator(), Some(ast::Operator::Is));
                 let lhs_mask = table_mask_from_expr(constraining, table_references, subqueries)?;
                 let selectivity = estimate_constraint_selectivity(
                     schema,
                     table_reference,
                     table_column,
-                    operator,
-                    null_matching(constraining),
+                    key_use.test,
+                    key_use.null_matching,
                     index,
                     params,
                     is_rowid,
@@ -1035,7 +1020,7 @@ pub fn table_constraints_from_where_clause(
                     tracing::debug!(
                         table = table_reference.table.name(),
                         where_clause_pos = i,
-                        operator = ?operator,
+                        operator = ?key_use.test,
                         lhs_mask = ?lhs_mask,
                         selectivity,
                         "expr constraint ({matching_side} matches table)"
@@ -1043,7 +1028,7 @@ pub fn table_constraints_from_where_clause(
                 }
                 cs.constraints.push(Constraint {
                     where_clause_pos: (i, side),
-                    operator: constraint_operator,
+                    operator: key_use.test,
                     table_col_pos,
                     expr,
                     constraining_expr: None,
@@ -1052,31 +1037,30 @@ pub fn table_constraints_from_where_clause(
                     usable: true,
                     outer_join_compatible: can_use_before_null_extension(is_op),
                     is_rowid,
-                    comparison_affinity: cmp_aff(),
-                    null_matching: null_matching(constraining),
-                    collation: cmp_collation.clone(),
+                    comparison_affinity: key_use.conversion,
+                    null_matching: key_use.null_matching,
+                    collation: key_use.ordering,
                     constraining_expr_is_volatile: is_volatile(constraining)?,
                 });
             }
         }
 
-        // IN expressions are handled separately from binary expressions above because:
-        // - as_binary_components returns (&Expr, ConstraintOperator, &Expr) - a single RHS
-        // - InList has Vec<Expr> as RHS, SubqueryResult has a different structure entirely
-        // - They don't fit the binary expression abstraction without a more complex return type
-
-        // Handle IN list: col IN (val1, val2, ...)
-        if let ast::Expr::InList { lhs, not, rhs } = &term.expr {
-            let estimated_values = rhs.len() as f64;
+        // `x IN (value, ...)`: the term compares x with each value of the
+        // list.
+        if let Some(
+            comparison @ Comparison {
+                rhs: Rhs::List(values),
+                ..
+            },
+        ) = comparison
+        {
+            let context = ExprContext::new(Some(table_references), resolver);
+            let estimated_values = values.len() as f64;
             let mut rhs_mask = TableMask::default();
             let mut rhs_is_volatile = false;
-            for rhs_expr in rhs.iter() {
-                rhs_mask.union_with(&table_mask_from_expr(
-                    rhs_expr,
-                    table_references,
-                    subqueries,
-                )?)?;
-                rhs_is_volatile |= expr_is_volatile(rhs_expr, resolver)?;
+            for value in values.iter() {
+                rhs_mask.union_with(&table_mask_from_expr(value, table_references, subqueries)?)?;
+                rhs_is_volatile |= expr_is_volatile(value, resolver)?;
             }
             let table_stats = schema
                 .analyze_stats
@@ -1085,52 +1069,55 @@ pub fn table_constraints_from_where_clause(
                 .and_then(|s| s.row_count)
                 .unwrap_or(params.rows_per_table_fallback as u64)
                 as f64;
-            let selectivity = estimate_in_selectivity(estimated_values, row_count, *not);
-            let cmp_collation = Some(decide_once(&mut term_collations[i], || {
-                in_list_collation(
-                    lhs,
-                    rhs,
-                    &ExprContext::new(Some(table_references), resolver),
-                )
-            })?);
+            // The engine decides the collation of the term here, also when
+            // the term constrains no column of this table.
+            comparison.check_operands(&context, &mut term_collations[i])?;
 
-            if let Some((table_col_pos, is_rowid)) =
-                in_operand_column(lhs, table_reference.internal_id, rowid_alias_column)
-            {
-                // SQLite's `comparisonAffinity` for IN-list (`x IN (lit, ...)`)
-                // is the LHS column's affinity; the RHS literals are not folded.
-                let cmp_aff = Some(get_expr_affinity(
-                    lhs,
-                    &ExprContext::new(Some(table_references), resolver),
-                ));
-                let value_selectivity = in_value_selectivity(
-                    schema,
-                    table_reference,
-                    table_col_pos.and_then(index_for_column),
-                    table_col_pos,
-                    is_rowid,
-                    params,
-                );
-                cs.constraints.push(Constraint {
-                    where_clause_pos: (i, BinaryExprSide::Rhs),
-                    operator: ConstraintOperator::In {
-                        not: *not,
-                        estimated_values,
-                        value_selectivity,
-                    },
-                    table_col_pos,
-                    expr: None,
-                    constraining_expr: None,
-                    lhs_mask: rhs_mask,
-                    selectivity,
-                    usable: false, // `is_in_list_seek_key` decides if an IN is a seek key column
-                    outer_join_compatible: can_use_before_null_extension(false),
-                    is_rowid,
-                    comparison_affinity: cmp_aff,
-                    null_matching: false,
-                    collation: cmp_collation,
-                    constraining_expr_is_volatile: rhs_is_volatile,
-                });
+            if let Some((table_col_pos, is_rowid)) = in_operand_column(
+                comparison.lhs,
+                table_reference.internal_id,
+                rowid_alias_column,
+            ) {
+                // The constraint is for a test of equality with each value:
+                // IN, or NOT IN, which tests that no value is equal. A
+                // search for each value uses the first.
+                let in_test = comparison
+                    .key_use(BinaryExprSide::Lhs, &context, &mut term_collations[i])?
+                    .and_then(|key_use| match key_use.test.as_ast_operator() {
+                        Some(ast::Operator::Equals) => Some((key_use, false)),
+                        Some(ast::Operator::NotEquals) => Some((key_use, true)),
+                        _ => None,
+                    });
+                if let Some((key_use, not)) = in_test {
+                    let value_selectivity = in_value_selectivity(
+                        schema,
+                        table_reference,
+                        table_col_pos.and_then(index_for_column),
+                        table_col_pos,
+                        is_rowid,
+                        params,
+                    );
+                    cs.constraints.push(Constraint {
+                        where_clause_pos: (i, BinaryExprSide::Rhs),
+                        operator: ConstraintOperator::In {
+                            not,
+                            estimated_values,
+                            value_selectivity,
+                        },
+                        table_col_pos,
+                        expr: None,
+                        constraining_expr: None,
+                        lhs_mask: rhs_mask,
+                        selectivity: estimate_in_selectivity(estimated_values, row_count, not),
+                        usable: false, // `is_in_list_seek_key` decides if an IN is a seek key column
+                        outer_join_compatible: can_use_before_null_extension(false),
+                        is_rowid,
+                        comparison_affinity: key_use.conversion,
+                        null_matching: false,
+                        collation: key_use.ordering,
+                        constraining_expr_is_volatile: rhs_is_volatile,
+                    });
+                }
             }
         }
 
@@ -1371,19 +1358,6 @@ fn in_operand_column(
         } if *table == table_id => Some((rowid_alias_column, true)),
         _ => None,
     }
-}
-
-/// The collation in `slot`, deciding it with `decide` if it is not decided yet.
-fn decide_once(
-    slot: &mut Option<CollationSeq>,
-    decide: impl FnOnce() -> Result<CollationSeq>,
-) -> Result<CollationSeq> {
-    if let Some(collation) = slot.clone() {
-        return Ok(collation);
-    }
-    let collation = decide()?;
-    *slot = Some(collation.clone());
-    Ok(collation)
 }
 
 /// The collation `x IN (SELECT y ...)` compares with. The subquery's ephemeral
@@ -2345,24 +2319,6 @@ fn to_ext_constraint_op(op: &ConstraintOperator) -> Option<ConstraintOp> {
         ast::Operator::NotEquals => Some(ConstraintOp::Ne),
         _ => None,
     }
-}
-
-fn opposite_cmp_op(op: ConstraintOperator) -> ConstraintOperator {
-    let ConstraintOperator::AstNativeOperator(op_inner) = &op else {
-        return op;
-    };
-    match op_inner {
-        ast::Operator::Equals => ast::Operator::Equals,
-        ast::Operator::Greater => ast::Operator::Less,
-        ast::Operator::GreaterEquals => ast::Operator::LessEquals,
-        ast::Operator::Less => ast::Operator::Greater,
-        ast::Operator::LessEquals => ast::Operator::GreaterEquals,
-        ast::Operator::NotEquals => ast::Operator::NotEquals,
-        ast::Operator::Is => ast::Operator::Is,
-        ast::Operator::IsNot => ast::Operator::IsNot,
-        _ => panic!("unexpected operator: {op:?}"),
-    }
-    .into()
 }
 
 /// Result of analyzing a single term for multi-index scan potential.
