@@ -282,6 +282,10 @@ pub struct Statement {
     reprepare_cmd: Option<Box<Cmd>>,
     /// The parser that reads the SQL text when the statement is prepared again.
     sql_text: SqlText,
+    /// The number of times that a step prepared the statement again. Unlike
+    /// [`StatementStatusCounter::Reprepare`], it cannot be reset and it does
+    /// not include the statements of subprograms.
+    reprepare_count: u64,
 }
 
 crate::assert::assert_send_sync!(Statement);
@@ -376,6 +380,7 @@ impl Statement {
             nested_guard_active,
             analyze_refresh: None,
             reprepare_cmd: None,
+            reprepare_count: 0,
             sql_text: if origin.is_engine() {
                 SqlText::Engine
             } else {
@@ -533,6 +538,14 @@ impl Statement {
             StatementStatusCounter::RowsRead => metrics.rows_read,
             StatementStatusCounter::RowsWritten => metrics.rows_written,
         }
+    }
+
+    /// Returns the number of times that a step prepared this statement again.
+    /// When the number changes, the result columns can be different, so a
+    /// caller that keeps a copy of their names or types must read them again.
+    /// [`Self::reset_stmt_status`] and [`Self::reset_metrics`] do not reset it.
+    pub fn reprepare_count(&self) -> u64 {
+        self.reprepare_count
     }
 
     pub fn reset_stmt_status(&mut self, counter: StatementStatusCounter) {
@@ -1292,6 +1305,7 @@ impl Statement {
         )?;
         self.state.metrics.reprepares = self.state.metrics.reprepares.saturating_add(1);
         self.program = new_program;
+        self.reprepare_count = self.reprepare_count.wrapping_add(1);
         // Load the parameters back into the state
         self.state.parameters = parameters;
         Ok(())
