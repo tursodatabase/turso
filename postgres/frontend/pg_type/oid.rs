@@ -36,11 +36,6 @@ impl Type for Oid {
         Some(Conversion::Function(oid_coerce))
     }
 
-    /// The rowid of a row of a system catalog is the oid of its object.
-    fn can_be_rowid_alias(&self) -> bool {
-        true
-    }
-
     fn order(&self) -> Order {
         Order::Stored
     }
