@@ -478,6 +478,9 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> b
         {
             can_fail |= super::translator::cast_can_fail(operand, type_name, env);
         }
+        if let ast::Expr::Column { table, column, .. } = expr {
+            can_fail |= virtual_column_read_can_fail(*table, *column, env);
+        }
         if matches!(
             expr,
             ast::Expr::FunctionCall { .. }
@@ -503,6 +506,42 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> b
     })
     .expect("walking an expression cannot fail");
     can_fail
+}
+
+/// Return whether reading a column can fail. A virtual generated column
+/// computes its expression on each read. In a STRICT table the read then also
+/// converts the value to the type of the column and runs the ENCODE of a
+/// custom type, which can fail.
+fn virtual_column_read_can_fail(
+    table_id: ast::TableInternalId,
+    column: usize,
+    env: &TypeEnv,
+) -> bool {
+    let can_fail = |table: &BTreeTable| {
+        let Some(column) = table.columns().get(column) else {
+            return false;
+        };
+        if !column.is_virtual_generated() {
+            return false;
+        }
+        let expr = column
+            .bound_generated_expr()
+            .expect("a virtual column is generated");
+        // The expression reads the other columns of the table as SELF_TABLE.
+        let column_env = TypeEnv::over_table(table, env.schema(), env.syms(), env.dialect());
+        table.is_strict || expression_can_fail_on_input(expr, &column_env)
+    };
+    match env {
+        TypeEnv::Statement { tables, resolver } => {
+            if let Some((_, Table::BTree(table))) =
+                tables.and_then(|tables| tables.find_table_by_internal_id(table_id))
+            {
+                return can_fail(table);
+            }
+            table_id.is_self_table() && resolver.self_table().is_some_and(|table| can_fail(&table))
+        }
+        TypeEnv::Table { table, .. } => table_id.is_self_table() && can_fail(table),
+    }
 }
 
 /// Whether `expr` is nondeterministic: it calls a scalar function that is not

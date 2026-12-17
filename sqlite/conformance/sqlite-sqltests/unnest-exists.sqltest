@@ -1180,6 +1180,43 @@ expect error {
     malformed JSON
 }
 
+# The same for a row that a FROM clause subquery reads.
+@setup count_schema
+test count-comparison-keeps-the-error-of-a-later-row-of-a-from-subquery {
+    SELECT id FROM p
+    WHERE p.id = 1
+      AND (SELECT count(*)
+           FROM (SELECT p_id FROM c WHERE json_extract(v, '$.a') = 1) AS sub
+           WHERE sub.p_id = p.id) > 0;
+}
+expect error {
+    malformed JSON
+}
+
+# The same for a virtual generated column, which is computed when it is read.
+# ALTER TABLE does not compute the column for the rows that the table holds.
+@setup count_schema
+test count-comparison-keeps-the-error-of-a-later-row-of-a-virtual-column {
+    ALTER TABLE c ADD COLUMN a GENERATED ALWAYS AS (json_extract(v, '$.a')) VIRTUAL;
+    SELECT id FROM p WHERE (SELECT count(*) FROM c WHERE c.p_id = p.id AND c.a = 1) > 0;
+}
+expect error {
+    malformed JSON
+}
+
+# No row of p passes p.id > 100, so the subquery never runs, and neither does
+# the subquery inside it that fails on the row of c that is not JSON.
+@setup count_schema
+test count-comparison-does-not-run-an-inner-subquery-for-no-outer-rows {
+    SELECT id FROM p
+    WHERE p.id > 100
+      AND (SELECT count(*) FROM c
+           WHERE c.p_id = p.id
+             AND c.v = (SELECT json_extract(v, '$') FROM c WHERE p_id IS NULL)) > 0;
+}
+expect {
+}
+
 # In an outer join condition a false comparison keeps the outer row with NULLs.
 @setup count_schema
 test count-comparison-in-left-join-condition {
