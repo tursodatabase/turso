@@ -678,6 +678,49 @@ fn no_update_or_replace_of_a_parent_with_two_unique_indexes_while_the_gap_is_avo
 }
 
 #[test]
+fn no_defer_foreign_keys_off_in_a_transaction_while_the_gap_is_avoided() {
+    let weights = StmtWeights {
+        select: 0,
+        begin: 2,
+        commit: 1,
+        rollback: 1,
+        pragma_defer_foreign_keys: 4,
+        ..StmtWeights::select_only()
+    };
+    let gap = KnownGap::RemovedForgottenOrphanUndercountsInSqlite;
+    // Returns the number of `PRAGMA defer_foreign_keys = OFF` statements
+    // written in a transaction and outside one.
+    let run = |avoided| {
+        let policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default().with_stmt_weights(weights.clone())
+        };
+        let generator: SqlGen<Full> = SqlGen::new(parent_and_child(), policy);
+        let mut ctx = Context::new_with_seed(5);
+        let mut open = false;
+        let (mut inside, mut outside) = (0, 0);
+        for _ in 0..2000 {
+            match generate_statement(&generator, &mut ctx).expect("the statement is generated") {
+                Stmt::PragmaDeferForeignKeys(Some(false)) if open => inside += 1,
+                Stmt::PragmaDeferForeignKeys(Some(false)) => outside += 1,
+                Stmt::Begin => open = true,
+                Stmt::Commit | Stmt::Rollback(None) => open = false,
+                _ => {}
+            }
+        }
+        (inside, outside, ctx.avoided_gap_count(gap))
+    };
+
+    let (inside, outside, avoided) = run(AvoidedGaps::all());
+    assert_eq!(inside, 0);
+    assert!(outside > 0);
+    assert!(avoided > 0);
+    let mut all_but_gap = AvoidedGaps::all();
+    all_but_gap.remove(gap);
+    assert!(run(all_but_gap).0 > 0);
+}
+
+#[test]
 fn mvcc_inserts_write_the_rowid_while_the_gap_is_avoided() {
     let schema = SchemaBuilder::new()
         .table(Table::new(
@@ -1036,12 +1079,16 @@ fn no_rollback_to_a_deferring_savepoint_while_the_pragma_is_off_while_the_gap_is
         (shows_gap, ctx.avoided_gap_count(gap))
     };
 
-    let (shows_gap, avoided) = run(AvoidedGaps::all());
+    // Avoiding RemovedForgottenOrphanUndercountsInSqlite keeps PRAGMA
+    // defer_foreign_keys=OFF out of transactions, and with it the state that
+    // this gap needs, so both runs write that PRAGMA.
+    let mut avoided_gaps = AvoidedGaps::all();
+    avoided_gaps.remove(KnownGap::RemovedForgottenOrphanUndercountsInSqlite);
+    let (shows_gap, avoided) = run(avoided_gaps.clone());
     assert_eq!(shows_gap, 0);
     assert!(avoided > 0);
     // With every other gap still avoided, the run draws the same random
     // numbers up to the first ROLLBACK TO that the gap changes.
-    let mut all_but_gap = AvoidedGaps::all();
-    all_but_gap.remove(gap);
-    assert!(run(all_but_gap).0 > 0);
+    avoided_gaps.remove(gap);
+    assert!(run(avoided_gaps).0 > 0);
 }

@@ -295,7 +295,9 @@ fn dispatch_stmt_generation<C: Capabilities>(
         StmtKind::CreateIndex => generate_create_index(generator, ctx),
         StmtKind::DropIndex => generate_drop_index(generator, ctx),
         StmtKind::PragmaForeignKeyList => generate_pragma_foreign_key_list(generator, ctx),
-        StmtKind::PragmaDeferForeignKeys => Ok(generate_pragma_defer_foreign_keys(ctx)),
+        StmtKind::PragmaDeferForeignKeys => {
+            Ok(generate_pragma_defer_foreign_keys(generator.policy(), ctx))
+        }
         StmtKind::Begin => Ok(Stmt::Begin),
         StmtKind::Commit => Ok(Stmt::Commit),
         StmtKind::Rollback => Ok(generate_rollback(generator.policy(), ctx)),
@@ -1931,13 +1933,20 @@ pub fn generate_pragma_foreign_key_list<C: Capabilities>(
 /// Generate `PRAGMA defer_foreign_keys`. Half of the statements set it ON,
 /// because ON defers every foreign key until COMMIT. A quarter set it OFF,
 /// and a quarter read it, which shows whether both engines reset the flag at
-/// the end of a transaction.
-fn generate_pragma_defer_foreign_keys(ctx: &mut Context) -> Stmt {
+/// the end of a transaction. To avoid
+/// [`KnownGap::RemovedForgottenOrphanUndercountsInSqlite`], a statement
+/// that would set it OFF in an open transaction reads it instead.
+fn generate_pragma_defer_foreign_keys(policy: &Policy, ctx: &mut Context) -> Stmt {
     let value = match ctx.gen_range(4) {
         0 => None,
         1 => Some(false),
         _ => Some(true),
     };
+    let gap = KnownGap::RemovedForgottenOrphanUndercountsInSqlite;
+    if value == Some(false) && ctx.transaction().is_open() && policy.avoids(gap) {
+        ctx.record_avoided_gap(gap);
+        return Stmt::PragmaDeferForeignKeys(None);
+    }
     Stmt::PragmaDeferForeignKeys(value)
 }
 
