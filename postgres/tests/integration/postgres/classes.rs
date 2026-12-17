@@ -616,22 +616,26 @@ fn stored_relacl(conn: &Arc<Connection>, relname: &str) -> Option<String> {
     }
 }
 
-/// The stored name of the column that owns sequence `relname`, read from
-/// the catalog table.
-fn stored_relownedbycolumn(conn: &Arc<Connection>, relname: &str) -> Option<String> {
-    let rows = conn
+/// The rows of `pg_depend` that say which column owns the sequence
+/// `relname`, each as `table.column number deptype`.
+fn sequence_owners(pg: &turso_pg::PgConnection, relname: &str) -> Vec<String> {
+    let rows = pg
         .prepare(format!(
-            "SELECT relownedbycolumn FROM __turso_internal_classes WHERE relname = '{relname}'"
+            "SELECT refobjid::regclass::text || '.' || a.attname || ' ' || refobjsubid || ' ' || deptype::text
+             FROM pg_depend d
+             JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
+             WHERE d.classid = 'pg_class'::regclass AND d.objid = '{relname}'::regclass
+               AND d.refclassid = 'pg_class'::regclass AND d.objsubid = 0"
         ))
         .unwrap()
         .run_collect_rows()
         .unwrap();
-    assert_eq!(rows.len(), 1, "{relname} has one class row: {rows:?}");
-    match &rows[0][0] {
-        Value::Null => None,
-        Value::Text(text) => Some(text.as_str().to_string()),
-        other => panic!("relownedbycolumn is text or NULL, got {other:?}"),
-    }
+    rows.iter()
+        .map(|row| match &row[0] {
+            Value::Text(text) => text.as_str().to_string(),
+            other => panic!("the owner is text, got {other:?}"),
+        })
+        .collect()
 }
 
 /// The stored values of the columns of `relname`'s class row that do not
@@ -698,38 +702,83 @@ fn rewriting_a_class_row_keeps_the_columns_it_does_not_change(db: TempDatabase) 
 }
 
 #[turso_macros::test(mvcc)]
-fn the_catalog_stores_the_column_that_owns_a_sequence(db: TempDatabase) {
+fn pg_depend_stores_the_column_that_owns_a_sequence(db: TempDatabase) {
     let pg = db.connect_postgres();
-    let conn = db.connect_limbo();
-    pg.execute("CREATE TABLE t (id serial, other int)").unwrap();
-    assert_eq!(
-        stored_relownedbycolumn(&conn, "t_id_seq").as_deref(),
-        Some("id")
-    );
+    pg.execute("CREATE TABLE t (first int, id serial, other int)")
+        .unwrap();
+    assert_eq!(sequence_owners(&pg, "t_id_seq"), ["t.id 2 a"]);
 
+    // The row has the number of the column, which a new name keeps.
     pg.execute("ALTER TABLE t RENAME COLUMN id TO ident")
         .unwrap();
-    assert_eq!(
-        stored_relownedbycolumn(&conn, "t_id_seq").as_deref(),
-        Some("ident")
-    );
+    assert_eq!(sequence_owners(&pg, "t_id_seq"), ["t.ident 2 a"]);
 
     pg.execute("ALTER SEQUENCE t_id_seq OWNED BY t.other")
         .unwrap();
-    assert_eq!(
-        stored_relownedbycolumn(&conn, "t_id_seq").as_deref(),
-        Some("other")
-    );
+    assert_eq!(sequence_owners(&pg, "t_id_seq"), ["t.other 3 a"]);
 
-    pg.execute("ALTER TABLE t RENAME COLUMN ident TO id")
-        .unwrap();
-    assert_eq!(
-        stored_relownedbycolumn(&conn, "t_id_seq").as_deref(),
-        Some("other")
-    );
+    // The columns after a dropped column get new numbers.
+    pg.execute("ALTER TABLE t DROP COLUMN first").unwrap();
+    assert_eq!(sequence_owners(&pg, "t_id_seq"), ["t.other 2 a"]);
 
     pg.execute("ALTER SEQUENCE t_id_seq OWNED BY NONE").unwrap();
-    assert_eq!(stored_relownedbycolumn(&conn, "t_id_seq"), None);
+    assert!(sequence_owners(&pg, "t_id_seq").is_empty());
+    // The sequence now stays when its old owner goes.
+    pg.execute("ALTER TABLE t DROP COLUMN other").unwrap();
+    assert!(sequence_owners(&pg, "t_id_seq").is_empty());
+}
+
+#[turso_macros::test(mvcc)]
+fn the_owner_of_a_sequence_is_the_same_after_a_reopen(db: TempDatabase) {
+    let pg = db.connect_postgres();
+    pg.execute("CREATE TABLE t (first int, id serial, other int)")
+        .unwrap();
+    pg.execute("CREATE TABLE u (id int GENERATED ALWAYS AS IDENTITY, x int)")
+        .unwrap();
+    pg.execute("CREATE SEQUENCE free").unwrap();
+    pg.execute("CREATE SEQUENCE given").unwrap();
+    pg.execute("ALTER SEQUENCE given OWNED BY u.x").unwrap();
+    pg.execute("ALTER TABLE t DROP COLUMN first").unwrap();
+    let owners = |pg: &turso_pg::PgConnection| {
+        ["t_id_seq", "u_id_seq", "free", "given"].map(|sequence| sequence_owners(pg, sequence))
+    };
+    let expected = [
+        vec!["t.id 1 a".to_string()],
+        vec!["u.id 1 i".to_string()],
+        vec![],
+        vec!["u.x 2 a".to_string()],
+    ];
+    assert_eq!(owners(&pg), expected);
+
+    drop(pg);
+    let db = db.reopen();
+    let pg = db.connect_postgres();
+    assert_eq!(owners(&pg), expected);
+    // The schema state that the reopened database loaded has the owners:
+    // a sequence goes with the column or the table that owns it.
+    pg.execute("ALTER TABLE u DROP COLUMN x").unwrap();
+    pg.execute("DROP TABLE t").unwrap();
+    let sequences = pg
+        .prepare("SELECT relname FROM pg_class WHERE relkind = 'S' ORDER BY relname")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(
+        sequences,
+        vec![
+            vec![Value::build_text("free")],
+            vec![Value::build_text("u_id_seq")],
+        ]
+    );
+    // The table u has the row of its schema, and its identity sequence
+    // the row of its owner.
+    let stored = db
+        .connect_limbo()
+        .prepare_engine_schema_statement("SELECT count(*) FROM pg_depend")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(stored, vec![vec![Value::from_i64(2)]]);
 }
 
 #[turso_macros::test(mvcc)]
@@ -1624,8 +1673,8 @@ fn an_obsolete_relation_catalog_layout_is_refused_before_reading_rows() {
         conn.execute_batch(
             "CREATE TABLE __turso_internal_classes (
             oid INTEGER PRIMARY KEY, relname TEXT, relnamespace INTEGER,
-            relkind TEXT, relowner INTEGER, relownedby INTEGER, relacl TEXT,
-            relrowsecurity INTEGER, relownedbycolumn TEXT)",
+            relkind TEXT, relowner INTEGER, relacl TEXT,
+            relrowsecurity INTEGER)",
         )
         .unwrap();
     }
