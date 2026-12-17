@@ -6510,18 +6510,23 @@ pub(super) fn abort_active_subprogram(
     }
 }
 
-pub fn op_real(
+pub(super) fn op_real(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    _connection: &Arc<Connection>,
+    connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Real { value, dest }, insn);
-    state.registers.set_float(
-        *dest,
-        Double::non_nan(*value).expect("f64 passed to op_real should be a valid Double"),
-    );
+    let value = Double::non_nan(*value).unwrap_or_else(|| {
+        // Only a constant of a dialect whose floats have NaN is NaN.
+        turso_assert!(
+            connection.dialect_ref().nan_is_a_value(),
+            "f64 passed to op_real should be a valid Double"
+        );
+        Double::new(*value)
+    });
+    state.registers.set_float(*dest, value);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -10077,7 +10082,7 @@ fn kbn_step_finite(sum: Double, r_err: Double, value: f64) -> Option<(Double, Do
     Some((Double::non_nan(t)?, Double::non_nan(err)?))
 }
 
-pub fn op_agg_final(
+pub(super) fn op_agg_final(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
