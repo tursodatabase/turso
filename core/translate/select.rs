@@ -1612,7 +1612,10 @@ fn bind_window_clause(
             if !named_windows.is_empty() {
                 let base_name = normalize_ident(resolver.schema().ident_rules(), base.as_str());
                 let Some(base_def) = named_windows.iter().rfind(|d| d.name == base_name) else {
-                    crate::bail_parse_error!("no such window: {}", base_name);
+                    return Err(crate::LimboError::UndefinedObject {
+                        kind: "window",
+                        name: base_name.to_string(),
+                    });
                 };
                 if !window_def.window.partition_by.is_empty() {
                     crate::bail_parse_error!(

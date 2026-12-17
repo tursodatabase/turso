@@ -911,7 +911,7 @@ pub(super) fn check_cast_from_text_input_type(
     if target_reads_text {
         return Ok(());
     }
-    Err(LimboError::ParseError(format!(
+    Err(LimboError::UndefinedCast(format!(
         "cannot cast type {source} to type {}",
         crate::util::dequote(&target_name.name)
     )))

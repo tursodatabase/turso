@@ -827,12 +827,10 @@ impl InteractionType {
                     &query_str[0..query_str.len().min(4096)],
                     err
                 );
-                if let Some(
-                    turso_core::LimboError::ParseError(e)
-                    | turso_core::LimboError::UndefinedTable(e)
-                    | turso_core::LimboError::UndefinedColumn(e),
-                ) = &err
-                {
+                if let Some(e) = err.as_ref().filter(|e| {
+                    e.is_parse_error()
+                        && !matches!(e, turso_core::LimboError::UndefinedSequence { .. })
+                }) {
                     // Cross-connection sequence-schema lag is a benign
                     // transient: connection A's CREATE SEQUENCE commits;
                     // connection B picks the seq from the consistent

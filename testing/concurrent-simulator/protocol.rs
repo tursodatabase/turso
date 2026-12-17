@@ -142,7 +142,7 @@ pub(crate) fn limbo_error_to_kind(err: &LimboError) -> &'static str {
         LimboError::SchemaUpdated => "SchemaUpdated",
         LimboError::SchemaConflict => "SchemaConflict",
         LimboError::TableLocked => "TableLocked",
-        LimboError::InvalidArgument(_) => "InvalidArgument",
+        LimboError::InvalidArgument(_) | LimboError::UndefinedIndex { .. } => "InvalidArgument",
         LimboError::Constraint(_) => "Constraint",
         LimboError::Corrupt(_) => "Corrupt",
         LimboError::ReadOnly => "ReadOnly",
@@ -150,10 +150,7 @@ pub(crate) fn limbo_error_to_kind(err: &LimboError) -> &'static str {
         LimboError::InternalError(_) => "InternalError",
         LimboError::Conflict(_) => "Conflict",
         LimboError::CheckpointFailed(_) => "CheckpointFailed",
-        LimboError::ParseError(_)
-        | LimboError::UndefinedTable(_)
-        | LimboError::UndefinedColumn(_)
-        | LimboError::UndefinedSequence { .. } => "ParseError",
+        err if err.is_parse_error() => "ParseError",
         LimboError::DependentObjects(_) => "DependentObjects",
         LimboError::TxError(_) => "TxError",
         LimboError::TransactionAlreadyActive => "TransactionAlreadyActive",

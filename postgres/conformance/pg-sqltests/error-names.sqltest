@@ -69,6 +69,19 @@ test owned-by-missing-column-called-already-exists {
 @sqlstate 42703
 expect error {}
 
+test drop-missing-index-called-no-such-database {
+    DROP INDEX "no such database";
+}
+@sqlstate 42704
+expect error {}
+
+@setup odd_names
+test missing-window-called-no-such-table {
+    SELECT count(*) OVER "no such table" FROM "no such table";
+}
+@sqlstate 42704
+expect error {}
+
 test unique-constraint-on-missing-column-called-already-exists {
     CREATE TABLE t(a int, UNIQUE ("c already exists"));
 }
@@ -79,4 +92,25 @@ test primary-key-on-missing-column-called-already-exists {
     CREATE TABLE t(a int, PRIMARY KEY ("c already exists"));
 }
 @sqlstate 42703
+expect error {}
+
+test cast-without-a-conversion {
+    SELECT true::date;
+}
+@sqlstate 42846
+expect error {}
+
+test ambiguous-column-called-no-such-function {
+    CREATE TABLE x1("no such function" int);
+    CREATE TABLE x2("no such function" int);
+    SELECT "no such function" FROM x1, x2;
+}
+@sqlstate 42702
+expect error {}
+
+test insert-too-many-values-into-table-called-no-such-function {
+    CREATE TABLE "no such function"(a int);
+    INSERT INTO "no such function" VALUES (1, 2);
+}
+@sqlstate 42601
 expect error {}

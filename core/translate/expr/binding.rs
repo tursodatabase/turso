@@ -2169,7 +2169,7 @@ fn function_call_error(
             name: name.as_str().to_string(),
             clause,
         }),
-        Ok(None) => Some(LimboError::ParseError(format!(
+        Ok(None) => Some(LimboError::UndefinedFunction(format!(
             "no such function: {}",
             name.as_str()
         ))),
@@ -2224,7 +2224,7 @@ fn check_schema_expr_node(
     not_valid_in_schema(expr, kind, &|name, argc| {
         let func = resolver.catalog.resolve_function(name, argc)?;
         if func.is_none() && !stored_schema {
-            crate::bail_parse_error!("no such function: {name}");
+            crate::bail_error!(UndefinedFunction, "no such function: {name}");
         }
         Ok(func)
     })
