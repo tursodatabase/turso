@@ -2087,6 +2087,12 @@ fn translate_add_constraint(
                 else {
                     return Ok(());
                 };
+                schema::check_foreign_key_column_types(
+                    dialect.typer(Some(s)),
+                    &fk,
+                    &btree,
+                    &parent,
+                )?;
                 dialect
                     .checks()
                     .check_foreign_key_column_types(s, &fk, &btree, &parent)
@@ -2263,7 +2269,13 @@ fn emit_unique_index_of_added_set(
         key_collation(key.collation, &ty, schema)?;
         // The automatic index is an index like the index of CREATE INDEX, so it
         // accepts the same columns.
-        check_index_key_column(column, &key.name, table, &resolver.catalog)?;
+        check_index_key_column(
+            column,
+            &key.name,
+            table,
+            resolver,
+            program.is_mvcc_enabled(),
+        )?;
         columns.try_push((position, key.sort_order))?;
     }
     // A load of the table text keeps only the first of two UNIQUE or PRIMARY
