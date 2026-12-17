@@ -328,7 +328,7 @@ impl CatalogWriter {
         // Marked as part of an update so that changes() does not count it.
         program.emit_insn(Insn::Delete {
             cursor_id: self.table_cursor,
-            table_name: self.table_name.clone(),
+            table_name: self.table_name.as_str().into(),
             is_part_of_update: true,
         });
     }
@@ -378,7 +378,7 @@ impl CatalogWriter {
         // and an insert: the delete ends the old version of the row.
         program.emit_insn(Insn::Delete {
             cursor_id: self.table_cursor,
-            table_name: self.table_name.clone(),
+            table_name: self.table_name.as_str().into(),
             is_part_of_update: true,
         });
         self.write_row(
@@ -440,7 +440,7 @@ impl CatalogWriter {
             key_reg: row.rowid,
             record_reg,
             flag,
-            table_name: self.table_name.clone(),
+            table_name: self.table_name.as_str().into(),
         });
     }
 

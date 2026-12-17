@@ -1792,7 +1792,9 @@ pub enum Insn {
         key_reg: usize,    // Must be int.
         record_reg: usize, // Blob of record data.
         flag: InsertFlags, // Flags used by insert, for now not used.
-        table_name: String,
+        /// The name of the table, for error messages and EXPLAIN. Most names
+        /// are short, so the name is kept inline.
+        table_name: CompactString,
     },
 
     Int64 {
@@ -1804,7 +1806,9 @@ pub enum Insn {
 
     Delete {
         cursor_id: CursorID,
-        table_name: String,
+        /// The name of the table, for error messages and EXPLAIN. Most names
+        /// are short, so the name is kept inline.
+        table_name: CompactString,
         /// Whether the DELETE is part of an UPDATE statement. If so, it doesn't count towards the change counter.
         is_part_of_update: bool,
     },

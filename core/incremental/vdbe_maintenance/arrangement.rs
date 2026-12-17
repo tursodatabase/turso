@@ -240,7 +240,7 @@ fn emit_output_arrangement(
     });
     program.emit_insn(Insn::Delete {
         cursor_id: table_cursor,
-        table_name: arrangement_table_name.to_string(),
+        table_name: arrangement_table_name.into(),
         is_part_of_update: true,
     });
     program.emit_insn(Insn::Goto {
@@ -283,7 +283,7 @@ fn emit_output_arrangement(
         key_reg: arrangement_rowid_reg,
         record_reg: state_record_reg,
         flag: InsertFlags(InsertFlags::REQUIRE_SEEK | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT),
-        table_name: arrangement_table_name.to_string(),
+        table_name: arrangement_table_name.into(),
     });
     // New rows need a primary-key index entry; replacing an existing table
     // row leaves its identity and index entry unchanged.

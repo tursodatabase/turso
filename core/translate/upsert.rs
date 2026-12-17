@@ -1370,7 +1370,7 @@ pub(super) fn emit_upsert(
         // Now replace the row
         program.emit_insn(Insn::Delete {
             cursor_id: ctx.cursor_id,
-            table_name: table_name.clone(),
+            table_name: table_name.as_str().into(),
             is_part_of_update: true,
         });
         program.emit_insn(Insn::Insert {
@@ -1378,7 +1378,7 @@ pub(super) fn emit_upsert(
             key_reg: rnew,
             record_reg,
             flag: InsertFlags::new().require_seek().update_rowid_change(),
-            table_name: table_name.clone(),
+            table_name: table_name.as_str().into(),
         });
 
         // MVCC AUTOINCREMENT: an ON CONFLICT DO UPDATE that moves the rowid
@@ -1434,7 +1434,7 @@ pub(super) fn emit_upsert(
             key_reg: ctx.conflict_rowid_reg,
             record_reg,
             flag: InsertFlags::new(),
-            table_name: table_name.clone(),
+            table_name: table_name.as_str().into(),
         });
         cdc_before_rec
     };

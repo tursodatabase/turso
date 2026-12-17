@@ -3,6 +3,7 @@ use crate::alloc::TursoIteratorExt;
 use crate::schema::BTreeCharacteristics;
 use crate::translate::plan::{result_column_name_from_subquery, NonFromClauseSubquery};
 use crate::vdbe::builder::CursorType;
+use compact_str::CompactString;
 
 /// Emit literal values - shared between regular and RETURNING expression evaluation
 pub fn emit_literal(
@@ -373,7 +374,7 @@ pub(crate) fn emit_returning_results<'a>(
                 key_reg: eph_rowid_reg,
                 record_reg,
                 flag: InsertFlags::new().is_ephemeral_table_insert(),
-                table_name: String::new(),
+                table_name: CompactString::default(),
             });
         } else {
             program.emit_insn(Insn::ResultRow {

@@ -322,7 +322,7 @@ fn emit_rewrite_of_every_row(
         if database_uses_mvcc(ctx.connection, ctx.database_id) {
             program.emit_insn(Insn::Delete {
                 cursor_id,
-                table_name: SQLITE_TABLEID.to_string(),
+                table_name: SQLITE_TABLEID.into(),
                 is_part_of_update: true,
             });
         }
@@ -332,7 +332,7 @@ fn emit_rewrite_of_every_row(
             key_reg: rowid,
             record_reg: record,
             flag: InsertFlags(0),
-            table_name: written_table_name.to_string(),
+            table_name: written_table_name.into(),
         });
     });
 }
@@ -431,7 +431,7 @@ fn emit_rename_autoincrement_backing_table_entry(
         if database_uses_mvcc(connection, database_id) {
             program.emit_insn(Insn::Delete {
                 cursor_id,
-                table_name: SQLITE_TABLEID.to_string(),
+                table_name: SQLITE_TABLEID.into(),
                 is_part_of_update: true,
             });
         }
@@ -441,7 +441,7 @@ fn emit_rename_autoincrement_backing_table_entry(
             key_reg: rowid,
             record_reg,
             flag: crate::vdbe::insn::InsertFlags(0),
-            table_name: SQLITE_TABLEID.to_string(),
+            table_name: SQLITE_TABLEID.into(),
         });
 
         program.preassign_label_to_next_insn(continue_label);
@@ -532,7 +532,7 @@ fn emit_rename_sqlite_sequence_entry(
         if database_uses_mvcc(connection, database_id) {
             program.emit_insn(Insn::Delete {
                 cursor_id: seq_cursor_id,
-                table_name: crate::schema::SQLITE_SEQUENCE_TABLE_NAME.to_string(),
+                table_name: crate::schema::SQLITE_SEQUENCE_TABLE_NAME.into(),
                 is_part_of_update: true,
             });
         }
@@ -542,7 +542,7 @@ fn emit_rename_sqlite_sequence_entry(
             key_reg: rowid,
             record_reg,
             flag: crate::translate::insert::autoincrement_bookkeeping_insert_flags(),
-            table_name: crate::schema::SQLITE_SEQUENCE_TABLE_NAME.to_string(),
+            table_name: crate::schema::SQLITE_SEQUENCE_TABLE_NAME.into(),
         });
 
         program.preassign_label_to_next_insn(continue_loop_label);

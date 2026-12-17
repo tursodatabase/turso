@@ -126,6 +126,12 @@ impl Ident {
         self.rules.key(&self.text).into_owned()
     }
 
+    /// The form of the name that decides equality, as a `CompactString`. A
+    /// key of up to 24 bytes stays inline, with no allocation.
+    pub(crate) fn compact_key(&self) -> compact_str::CompactString {
+        self.rules.key(&self.text).into()
+    }
+
     /// Whether `name` is this name under the rules of this name.
     pub fn is(&self, name: &str) -> bool {
         self.rules.same_name(&self.text, name)

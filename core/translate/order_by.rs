@@ -1,6 +1,7 @@
 use crate::schema::ident::Ident;
 use crate::translate::expr_context::ExprContext;
 use crate::{alloc::TursoVecExt, sync::Arc};
+use compact_str::CompactString;
 
 use crate::alloc::*;
 use crate::ast::{self, SortOrder};
@@ -470,7 +471,7 @@ impl EmitOrderBy {
             });
             program.emit_insn(Insn::Delete {
                 cursor_id: *sort_cursor,
-                table_name: "".to_string(),
+                table_name: CompactString::default(),
                 is_part_of_update: false,
             });
             program.preassign_label_to_next_insn(insert_label);

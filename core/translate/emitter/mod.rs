@@ -1706,7 +1706,7 @@ pub(super) fn emit_cdc_insns(
         key_reg: change_id_reg,
         record_reg,
         flag: InsertFlags::new().skip_statement_change_count(),
-        table_name: "".to_string(),
+        table_name: CompactString::default(),
     });
     Ok(())
 }
@@ -1781,7 +1781,7 @@ fn emit_cdc_commit_insns(
         key_reg: rowid_reg,
         record_reg,
         flag: InsertFlags::new().skip_statement_change_count(),
-        table_name: "".to_string(),
+        table_name: CompactString::default(),
     });
     Ok(())
 }

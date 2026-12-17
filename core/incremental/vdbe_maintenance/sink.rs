@@ -204,7 +204,7 @@ pub(super) fn emit_terminal_delta(
     // so the row was found in the view.
     program.emit_insn(Insn::Delete {
         cursor_id: view_cursor_id,
-        table_name: view_name.to_string(),
+        table_name: view_name.into(),
         is_part_of_update: true,
     });
     program.emit_insn(Insn::Goto {
@@ -229,7 +229,7 @@ pub(super) fn emit_terminal_delta(
         key_reg: identity_reg,
         record_reg,
         flag: InsertFlags(InsertFlags::REQUIRE_SEEK | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT),
-        table_name: view_name.to_string(),
+        table_name: view_name.into(),
     });
 
     program.preassign_label_to_next_insn(next_label);

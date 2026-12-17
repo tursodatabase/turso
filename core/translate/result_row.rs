@@ -304,7 +304,7 @@ pub fn emit_columns_to_destination(
                         flag: InsertFlags::new()
                             .require_seek()
                             .is_ephemeral_table_insert(),
-                        table_name: table.name.key(),
+                        table_name: table.name.compact_key(),
                     });
                     if let Some(skip_row) = skip_row {
                         program.preassign_label_to_next_insn(skip_row);
@@ -331,7 +331,7 @@ pub fn emit_columns_to_destination(
                         key_reg: rowid_reg,
                         record_reg,
                         flag: InsertFlags::new().is_ephemeral_table_insert(),
-                        table_name: table.name.key(),
+                        table_name: table.name.compact_key(),
                     });
                 }
             }
@@ -399,7 +399,7 @@ pub fn emit_columns_to_destination(
                         key_reg: rowid_reg,
                         record_reg,
                         flag: InsertFlags::new().is_ephemeral_table_insert(),
-                        table_name: table.name.key(),
+                        table_name: table.name.compact_key(),
                     });
                 }
                 RecursiveCteQueue::Ordered { index, sort_keys } => {

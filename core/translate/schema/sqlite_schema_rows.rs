@@ -336,7 +336,7 @@ pub(crate) fn emit_delete_sequence_backing_table_row(
     });
     program.emit_insn(Insn::Delete {
         cursor_id: sqlite_schema_cursor_id,
-        table_name: "sqlite_schema".to_string(),
+        table_name: "sqlite_schema".into(),
         is_part_of_update: false,
     });
     program.preassign_label_to_next_insn(skip_delete_label);
@@ -453,7 +453,7 @@ fn emit_delete_index_row(
 
     program.emit_insn(Insn::Delete {
         cursor_id: sqlite_schema_cursor_id,
-        table_name: "sqlite_schema".to_string(),
+        table_name: "sqlite_schema".into(),
         is_part_of_update: false,
     });
 
@@ -573,7 +573,7 @@ fn emit_delete_rows_of_table(
     }
     program.emit_insn(Insn::Delete {
         cursor_id: sqlite_schema_cursor_id_0,
-        table_name: SQLITE_TABLEID.to_string(),
+        table_name: SQLITE_TABLEID.into(),
         is_part_of_update: false,
     });
 
@@ -688,7 +688,7 @@ fn emit_delete_temp_triggers_on_table(
             program.preassign_label_to_next_insn(temp_delete_label);
             program.emit_insn(Insn::Delete {
                 cursor_id: temp_cursor,
-                table_name: SQLITE_TABLEID.to_string(),
+                table_name: SQLITE_TABLEID.into(),
                 is_part_of_update: false,
             });
             program.preassign_label_to_next_insn(temp_next_label);
@@ -851,7 +851,7 @@ fn emit_drop_view_row(
     });
     program.emit_insn(Insn::Delete {
         cursor_id: sqlite_schema_cursor_id,
-        table_name: "sqlite_schema".to_string(),
+        table_name: "sqlite_schema".into(),
         is_part_of_update: false,
     });
 
@@ -976,7 +976,7 @@ fn emit_delete_trigger_row(
 
     program.emit_insn(Insn::Delete {
         cursor_id: sqlite_schema_cursor_id,
-        table_name: SQLITE_TABLEID.to_string(),
+        table_name: SQLITE_TABLEID.into(),
         is_part_of_update: false,
     });
     program.emit_insn(Insn::Goto {
@@ -1161,7 +1161,7 @@ fn emit_create_type_row(
         key_reg: rowid_reg,
         record_reg,
         flag: InsertFlags::new(),
-        table_name: TURSO_TYPES_TABLE_NAME.to_string(),
+        table_name: TURSO_TYPES_TABLE_NAME.into(),
     });
     Ok(())
 }
@@ -1250,7 +1250,7 @@ fn emit_delete_type_row(
 
     program.emit_insn(Insn::Delete {
         cursor_id: types_cursor_id,
-        table_name: TURSO_TYPES_TABLE_NAME.to_string(),
+        table_name: TURSO_TYPES_TABLE_NAME.into(),
         is_part_of_update: false,
     });
 
@@ -1470,7 +1470,7 @@ pub fn emit_schema_entry(
         key_reg: rowid_reg,
         record_reg,
         flag: InsertFlags::new(),
-        table_name: tbl_name.to_string(),
+        table_name: tbl_name.into(),
     });
 
     if let Some(cdc_table_cursor_id) = cdc_table_cursor_id {

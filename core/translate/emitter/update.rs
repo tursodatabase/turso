@@ -2013,7 +2013,7 @@ fn emit_update_insns<'a>(
             if needs_delete {
                 program.emit_insn(Insn::Delete {
                     cursor_id: target_table_cursor_id,
-                    table_name: table_name.to_string(),
+                    table_name: CompactString::from(&*table_name),
                     is_part_of_update: true,
                 });
             }
@@ -2029,7 +2029,7 @@ fn emit_update_insns<'a>(
                 } else {
                     InsertFlags::new()
                 },
-                table_name: target_table.identifier.clone(),
+                table_name: target_table.identifier.as_str().into(),
             });
 
             // CDC must capture the row exactly as written by this UPDATE, before any FK

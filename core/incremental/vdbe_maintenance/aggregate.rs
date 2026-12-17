@@ -32,6 +32,7 @@ use crate::vdbe::insn::{
     IvmSumKind, RegisterOrLiteral,
 };
 use crate::{LimboError, Result};
+use compact_str::CompactString;
 
 #[expect(clippy::too_many_arguments)]
 pub(super) fn emit_group_aggregate(
@@ -280,7 +281,7 @@ fn emit_group_aggregate_rows(
             key_reg: state_rowid_reg,
             record_reg: state_record_reg,
             flag: InsertFlags(InsertFlags::REQUIRE_SEEK | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT),
-            table_name: state_table_name.clone(),
+            table_name: state_table_name.as_str().into(),
         });
     };
     // A member's count before and after a change.
@@ -450,7 +451,7 @@ fn emit_group_aggregate_rows(
         key_reg: state_rowid_reg,
         record_reg: touched_group_record_reg,
         flag: InsertFlags::new().is_ephemeral_table_insert(),
-        table_name: String::new(),
+        table_name: CompactString::default(),
     });
     let retract_old_label = program.allocate_label();
     program.emit_insn(Insn::If {
@@ -957,7 +958,7 @@ fn emit_group_aggregate_rows(
         });
         program.emit_insn(Insn::Delete {
             cursor_id: state_cursor_id,
-            table_name: state_table_name.clone(),
+            table_name: state_table_name.as_str().into(),
             is_part_of_update: true,
         });
         program.emit_insn(Insn::Goto {
