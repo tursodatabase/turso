@@ -28,6 +28,21 @@ useful flags: `--duration 10m` or `--forever` instead of `--steps`, `--strict` t
 `reachable()` assertions that never fired, and `-v` to stream command output. See the
 [`thesis` README](../../tools/thesis/README.md) for details and for what a seed does not make reproducible.
 
+## Disk Faults
+
+In Antithesis, the test databases are on a volume with the `disk_fault` driver, which is mounted at `/data` (see
+[`testing/stress/docker-compose.yaml`](../stress/docker-compose.yaml)). Antithesis puts this volume on Amnesia, a FUSE
+filesystem that injects disk faults. Three run parameters turn on the faults:
+
+- `custom.disk_fault_crash`: a simulated power loss. Antithesis kills the container during a filesystem operation, and
+  the data that the program did not fsync is lost. The container then starts again.
+- `custom.disk_fault_eio`: filesystem operations (read, write, fsync, rename and more) return EIO.
+- `custom.disk_fault_fsyncgate`: fsync returns EIO and marks the pages that it did not write as clean. A second fsync
+  then succeeds, but the data is lost at the next power loss if the program does not write it again.
+
+The container sets `TMPDIR` and its working directory to `/data`. Thus `turso_stress`, `mktemp --tmpdir` and the
+templates that open a database by a relative path all create their files on the faulted volume.
+
 ## How to Dump Artifacts from a Test Run
 
 To dump the stress tool's log and the database from an Antithesis test run, follow these steps. Note that they require
@@ -66,7 +81,7 @@ print(environment.extract_file({moment, path: "limbostress.log", container}))
 To get the database, find the log line that looks like this:
 
 ```
-db_file=/tmp/.tmpUN86Wk
+db_file=/data/.tmpUN86Wk
 ```
 
 Don't forget to get the WAL. If it exists, it will be named something like `.tmpUN86Wk-wal`.
@@ -93,6 +108,6 @@ only one millisecond, but that will at least give you an idea:
 // play with this
 before = moment.rewind(Time.milliseconds(1000))
 // for every timestamp you check, download the DB and its WAL
-print(environment.extract_file({moment: before, path: "/tmp/.tmp13REAK", container}))
-print(environment.extract_file({moment: before, path: "/tmp/.tmp13REAK-wal", container}))
+print(environment.extract_file({moment: before, path: "/data/.tmp13REAK", container}))
+print(environment.extract_file({moment: before, path: "/data/.tmp13REAK-wal", container}))
 ```
