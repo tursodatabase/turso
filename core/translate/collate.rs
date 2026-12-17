@@ -113,8 +113,9 @@ impl CollationSeq {
 
     /// Whether `lhs` and `rhs` are equal under this collation (same result as
     /// `self.compare(lhs, rhs).is_eq()`).
+    #[turso_macros::spec(ensures: |out| *out == self.compare(lhs, rhs).is_eq())]
     #[inline(always)]
-    pub fn values_equal(&self, lhs: ValueRef, rhs: ValueRef) -> bool {
+    pub(crate) fn values_equal(&self, lhs: ValueRef, rhs: ValueRef) -> bool {
         let Self::Text(collation) = self else {
             return self.compare(lhs, rhs).is_eq();
         };

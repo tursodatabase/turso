@@ -2170,15 +2170,17 @@ mod immutable_record {
     pub(crate) fn record_size<'a>(
         values: impl IntoIterator<Item = impl AsValueRef + 'a>,
     ) -> Result<RecordSize> {
-        let mut size_header = 0;
-        let mut size_values = 0;
+        let mut size_header = 0usize;
+        let mut size_values = 0usize;
+
         for value in values {
             let serial_type = SerialType::from(value.as_value_ref());
-            size_header += varint_len(serial_type.into());
-            size_values += serial_type.size();
+            size_header = size_header.saturating_add(varint_len(serial_type.into()));
+            size_values = size_values.saturating_add(serial_type.size());
         }
         let header = Record::calc_header_size(size_header);
-        let total = header + size_values;
+        let total = header.saturating_add(size_values);
+
         if unlikely(total > Value::MAX_BLOB_LENGTH as usize) {
             return Err(LimboError::TooBig);
         }
@@ -2235,8 +2237,13 @@ mod immutable_record {
                 record_size_mismatch();
             }
             let serial_type = SerialType::from(value);
+            let st: u64 = serial_type.into();
+            crate::turso_debug_assert!(
+                st <= 0x7f,
+                "2-byte record header requires a 1-byte serial type"
+            );
             dst[0].write(2);
-            dst[1].write(u64::from(serial_type) as u8);
+            dst[1].write(st as u8);
             let n = write_value_uninit(value, serial_type, &mut dst[2..]);
             if unlikely(2 + n != dst.len()) {
                 record_size_mismatch();
@@ -2258,9 +2265,15 @@ mod immutable_record {
                 let v2 = second.as_value_ref();
                 let st1 = SerialType::from(v1);
                 let st2 = SerialType::from(v2);
+                let st1_raw: u64 = st1.into();
+                let st2_raw: u64 = st2.into();
+                crate::turso_debug_assert!(
+                    st1_raw <= 0x7f && st2_raw <= 0x7f,
+                    "2-value 3-byte record header requires 1-byte serial types"
+                );
                 dst[0].write(3);
-                dst[1].write(u64::from(st1) as u8);
-                dst[2].write(u64::from(st2) as u8);
+                dst[1].write(st1_raw as u8);
+                dst[2].write(st2_raw as u8);
                 let n1 = write_value_uninit(v1, st1, &mut dst[3..]);
                 let n2 = write_value_uninit(v2, st2, &mut dst[3 + n1..]);
                 if unlikely(3 + n1 + n2 != dst.len()) {
@@ -2271,6 +2284,10 @@ mod immutable_record {
             let value = first.as_value_ref();
             let serial_type = SerialType::from(value);
             let st: u64 = serial_type.into();
+            crate::turso_debug_assert!(
+                (0x80..=0x3fff).contains(&st),
+                "1-value 3-byte record header requires a 2-byte serial type"
+            );
             dst[0].write(3);
             dst[1].write((((st >> 7) & 0x7f) | 0x80) as u8);
             dst[2].write((st & 0x7f) as u8);

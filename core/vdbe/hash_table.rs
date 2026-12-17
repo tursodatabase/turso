@@ -118,17 +118,17 @@ impl<'a> HashRow<'a> {
     }
 
     /// The rowid of the build row.
-    pub fn rowid(&self) -> i64 {
+    pub(super) fn rowid(&self) -> i64 {
         self.rowid
     }
 
     /// The record of the key values.
-    pub fn keys_record(&self) -> &'a [u8] {
+    pub(super) fn keys_record(&self) -> &'a [u8] {
         self.keys
     }
 
     /// The record of the payload values.
-    pub fn payload_record(&self) -> &'a [u8] {
+    pub(super) fn payload_record(&self) -> &'a [u8] {
         self.payload
     }
 }
@@ -195,6 +195,7 @@ impl BucketSlot {
 }
 
 impl BucketIndex {
+    #[turso_macros::spec(ensures: |out| out.as_ref().map_or(true, |idx| idx.mem_used() >= Self::heap_mem(rows.len())))]
     fn build(rows: &RowArena) -> Result<Self> {
         if rows.is_empty() {
             return Ok(Self::default());
@@ -629,6 +630,8 @@ impl RowArena {
         mem_left: usize,
         write: impl FnOnce(&mut RowWriter),
     ) -> Result<usize> {
+        let too_big = |_| LimboError::TooBig;
+        let len_u32 = u32::try_from(len).map_err(too_big)?;
         let mem_before = self.mem_used();
         // The growth depends on the memory that the chunk takes, so it is
         // chosen before the chunk grows, as [Self::push_mem] chooses it.
@@ -637,20 +640,29 @@ impl RowArena {
         } else {
             0
         };
-        let chunk_index = match self.open_chunk {
-            Some(open_chunk) if self.fits(len) => open_chunk,
-            _ => self.grow_for_row(len)?,
+        let (target_chunk_index, target_start) = match self.open_chunk {
+            Some(open_chunk) if self.fits(len) => (open_chunk, self.chunks[open_chunk].len()),
+            _ => match self.open_chunk_to_grow(len) {
+                Some(open_chunk) => (open_chunk, self.chunks[open_chunk].len()),
+                None => (self.chunks.len(), 0),
+            },
         };
-        let too_big = |_| LimboError::TooBig;
-        let start = self.chunks[chunk_index].len();
         let span = RowSpan {
-            chunk: u32::try_from(chunk_index).map_err(too_big)?,
-            start: u32::try_from(start).map_err(too_big)?,
-            len: u32::try_from(len).map_err(too_big)?,
+            chunk: u32::try_from(target_chunk_index).map_err(too_big)?,
+            start: u32::try_from(target_start).map_err(too_big)?,
+            len: len_u32,
         };
         if unlikely(spans_growth > 0) {
             self.spans.try_reserve_exact(spans_growth)?;
         }
+
+        let chunk_index = match self.open_chunk {
+            Some(open_chunk) if self.fits(len) => open_chunk,
+            _ => self.grow_for_row(len)?,
+        };
+        turso_debug_assert!(
+            chunk_index == target_chunk_index && self.chunks[chunk_index].len() == target_start
+        );
         append_row(&mut self.chunks[chunk_index], len, write);
         self.spans.push(span);
         self.row_bytes += len;
@@ -1460,6 +1472,11 @@ impl SpillState {
             if partition.state == PartitionState::Loaded {
                 partition.unload();
             }
+
+            if unlikely(matches!(partition.io_state.get(), SpillIOState::Error)) {
+                return Err(LimboError::InternalError("hash spill I/O failure".into()));
+            }
+
             partition.add_chunk(file_offset, meta.data_size, meta.num_entries)?;
             on_chunk(partition);
             partition.io_state.set(SpillIOState::WaitingForWrite);
@@ -1801,9 +1818,7 @@ impl HashTable {
         let spill_state = self.spill_state.as_ref().expect("spill state exists");
         let row_mem = spill_state.buffer_push_mem(partition_idx, row.len());
         if let Some(c) = self.spill_partitions_for_entry(row_mem, metrics)? {
-            if !c.finished() {
-                return Ok(IOResult::IO(IOCompletions(c)));
-            }
+            return_if_io!(check_completion_io(c));
         }
 
         let spill_state = self.spill_state.as_mut().expect("spill state exists");
@@ -1967,9 +1982,7 @@ impl HashTable {
         }
 
         if let Some(c) = self.spill_partitions_for_entry(row_mem, metrics)? {
-            if !c.succeeded() {
-                return Ok(IOResult::IO(IOCompletions(c)));
-            }
+            return_if_io!(check_completion_io(c));
         }
 
         let mem = {
@@ -2153,10 +2166,11 @@ impl HashTable {
             // that runs again, for example in a correlated subquery, does not
             // allocate it again.
             self.spill_state = None;
-            self.rows.clear();
             self.index = BucketIndex::default();
             self.num_entries = 0;
         }
+
+        self.rows.clear();
         self.distinct_index.clear();
         // The cleared rows and DISTINCT index keep memory for the next run.
         self.mem_used = self.rows.mem_used() + self.distinct_index.mem_used();
@@ -2356,8 +2370,17 @@ impl HashTable {
                 // Check for pending writes from previous call
                 let spill_state = self.spill_state.as_ref().expect("spill state must exist");
                 for spilled in &spill_state.partitions {
-                    if matches!(spilled.io_state.get(), SpillIOState::WaitingForWrite) {
-                        io_yield_one!(Completion::new_yield());
+                    match spilled.io_state.get() {
+                        SpillIOState::Error => {
+                            return Err(LimboError::InternalError(
+                                "hash build spill I/O failure".into(),
+                            )
+                            .into());
+                        }
+                        SpillIOState::WaitingForWrite => {
+                            io_yield_one!(Completion::new_yield());
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -2384,9 +2407,7 @@ impl HashTable {
                     self.spill_partitions(&[partition_idx], metrics.as_deref_mut())?
                 {
                     // Return I/O completion to caller, they will re-enter after completion
-                    if !completion.finished() {
-                        io_yield_one!(completion);
-                    }
+                    return_if_io!(check_completion_io(completion));
                 }
             }
             for partition_idx in materialize_targets {
@@ -2565,7 +2586,7 @@ impl HashTable {
     /// Advance to the next unmatched entry in the hash table.
     /// Returns the entry if found, or None when the scan is complete
     /// (or a spilled partition needs loading).
-    pub fn next_unmatched(&mut self) -> Option<HashRow<'_>> {
+    pub(super) fn next_unmatched(&mut self) -> Option<HashRow<'_>> {
         let has_spill_state = self.spill_state.is_some();
         let in_grace = self.grace_state.is_some();
         let has_pending_grace = !in_grace && self.has_grace_partitions();
@@ -2864,9 +2885,6 @@ impl HashTable {
             let mut offset = 0;
             while offset < parse_buf.len() {
                 let Some((entry_len, varint_size)) = read_varint_partial(&parse_buf[offset..])?
-                    .filter(|&(entry_len, varint_size)| {
-                        offset + varint_size + entry_len as usize <= parse_buf.len()
-                    })
                 else {
                     partition
                         .partial_entry
@@ -2877,8 +2895,34 @@ impl HashTable {
                     break;
                 };
 
-                let start = offset + varint_size;
-                let end = start + entry_len as usize;
+                let Ok(entry_len) = usize::try_from(entry_len) else {
+                    return Err(LimboError::Corrupt(
+                        "hash table row: length overflows usize".into(),
+                    ));
+                };
+
+                let Some(start) = offset.checked_add(varint_size) else {
+                    return Err(LimboError::Corrupt(
+                        "hash table row: offset overflows usize".into(),
+                    ));
+                };
+
+                let Some(end) = start.checked_add(entry_len) else {
+                    return Err(LimboError::Corrupt(
+                        "hash table row: end overflows usize".into(),
+                    ));
+                };
+
+                if end > parse_buf.len() {
+                    partition
+                        .partial_entry
+                        .try_reserve(parse_buf.len() - offset)?;
+                    partition
+                        .partial_entry
+                        .extend_from_slice(&parse_buf[offset..]);
+                    break;
+                }
+
                 partition.rows.push_bytes(&parse_buf[start..end])?;
                 partition.parsed_entries += 1;
                 offset = end;
@@ -3066,12 +3110,12 @@ impl HashTable {
     }
 
     /// Buffer a probe row using a precomputed key hash from [Self::hash_keys].
-    pub(crate) fn buffer_probe_row<V: AsValueRef>(
+    pub(super) fn buffer_probe_row<V: AsValueRef>(
         &mut self,
         hash: u64,
         key_values: &[V],
         probe_rowid: i64,
-        metrics: Option<&mut HashJoinMetrics>,
+        mut metrics: Option<&mut HashJoinMetrics>,
     ) -> IOResultOr<()> {
         let spill_state = self
             .spill_state
@@ -3097,17 +3141,15 @@ impl HashTable {
 
         probe_state.spill.push_to_buffer(partition_idx, &row)?;
 
-        if let Some(metrics) = metrics {
+        if let Some(metrics) = metrics.as_deref_mut() {
             metrics.grace_probe_rows_buffered = metrics.grace_probe_rows_buffered.saturating_add(1);
         }
 
         // If probe buffers exceed budget, spill the largest one that holds
         // `SpillState::min_spill_bytes`.
         if probe_state.spill.buffers_mem > probe_state.mem_budget {
-            if let Some(c) = self.spill_largest_probe_partition(None)? {
-                if !c.finished() {
-                    return Ok(IOResult::IO(IOCompletions(c)));
-                }
+            if let Some(c) = self.spill_largest_probe_partition(metrics)? {
+                return_if_io!(check_completion_io(c));
             }
         }
 
@@ -3184,8 +3226,16 @@ impl HashTable {
 
         // Wait for any pending probe writes
         for spilled in &probe_state.spill.partitions {
-            if matches!(spilled.io_state.get(), SpillIOState::WaitingForWrite) {
-                io_yield_one!(Completion::new_yield());
+            match spilled.io_state.get() {
+                SpillIOState::Error => {
+                    return Err(
+                        LimboError::InternalError("grace probe spill I/O failure".into()).into(),
+                    );
+                }
+                SpillIOState::WaitingForWrite => {
+                    io_yield_one!(Completion::new_yield());
+                }
+                _ => {}
             }
         }
 
@@ -3203,9 +3253,7 @@ impl HashTable {
 
         for partition_idx in flush_targets {
             if let Some(c) = self.spill_probe_partition(partition_idx, metrics.as_deref_mut())? {
-                if !c.finished() {
-                    io_yield_one!(c);
-                }
+                return_if_io!(check_completion_io(c));
             }
         }
 
@@ -3297,7 +3345,7 @@ impl HashTable {
 
     /// Advance to the next probe row, with the probe keys and the probe rowid, or
     /// None when exhausted.
-    pub fn grace_next_probe_entry(&mut self) -> IOResultOr<Option<HashRow<'_>>> {
+    pub(super) fn grace_next_probe_entry(&mut self) -> IOResultOr<Option<HashRow<'_>>> {
         let position = loop {
             let grace = self.grace_state.as_mut().expect("grace state must exist");
             if grace.probe_row_cursor < grace.probe_rows.len() {
@@ -3446,9 +3494,7 @@ impl HashTable {
                     return Ok(IOResult::Done(self.parse_grace_probe_chunk(partition_idx)?));
                 }
                 GraceProbeChunkAction::Read(c) => {
-                    if !c.finished() {
-                        io_yield_one!(c);
-                    }
+                    return_if_io!(check_completion_io(c));
                 }
                 GraceProbeChunkAction::Restart => continue,
                 GraceProbeChunkAction::NoMoreChunks => return Ok(IOResult::Done(false)),
@@ -3481,16 +3527,33 @@ impl HashTable {
                         "truncated grace probe spill chunk header".into(),
                     ));
                 };
-                let total_needed = varint_size + entry_len as usize;
-                if offset + total_needed > data_len {
+
+                let Ok(entry_len) = usize::try_from(entry_len) else {
+                    return Err(LimboError::Corrupt(
+                        "grace probe spill chunk length overflows usize".into(),
+                    ));
+                };
+
+                let Some(start) = offset.checked_add(varint_size) else {
+                    return Err(LimboError::Corrupt(
+                        "grace probe spill chunk offset overflows usize".into(),
+                    ));
+                };
+
+                let Some(end) = start.checked_add(entry_len) else {
+                    return Err(LimboError::Corrupt(
+                        "grace probe spill chunk end overflows usize".into(),
+                    ));
+                };
+
+                if end > data_len {
                     return Err(LimboError::InternalError(
                         "truncated grace probe spill chunk payload".into(),
                     ));
                 }
-                let start = offset + varint_size;
-                let end = start + entry_len as usize;
+
                 rows.push_bytes(&data[start..end])?;
-                offset += total_needed;
+                offset = end;
             }
             drop(chunk_buf);
 
@@ -3524,6 +3587,8 @@ impl HashTable {
         self.rows = RowArena::default();
         self.index = BucketIndex::default();
         self.distinct_index = DistinctIndex::default();
+        self.matched = MatchedBits::default();
+        self.probe_keys = vec![];
         self.num_entries = 0;
         self.mem_used = 0;
         self.loaded_partitions_lru.borrow_mut().clear();
@@ -3531,6 +3596,21 @@ impl HashTable {
         self.probe_spill_state = None;
         self.grace_state = None;
     }
+}
+
+/// Propagates a synchronous completion failure and yields if the I/O is still
+/// pending.
+#[inline]
+fn check_completion_io(c: Completion) -> IOResultOr<()> {
+    if let Some(err) = c.get_error() {
+        return Err(err.into());
+    }
+
+    if !c.finished() {
+        return Ok(IOResult::IO(IOCompletions(c)));
+    }
+
+    Ok(IOResult::Done(()))
 }
 
 #[inline]
@@ -8011,5 +8091,209 @@ mod hashtests {
         fn partition_for_keys<V: AsValueRef>(&self, probe_keys: &[V]) -> Result<usize> {
             Ok(self.partition_index(self.hash_keys(probe_keys)))
         }
+    }
+
+    struct FailWriteFile {
+        inner: Arc<dyn crate::File>,
+    }
+
+    impl crate::File for FailWriteFile {
+        fn lock_file(&self, exclusive: bool) -> Result<()> {
+            self.inner.lock_file(exclusive)
+        }
+
+        fn unlock_file(&self) -> Result<()> {
+            self.inner.unlock_file()
+        }
+
+        fn pread(&self, pos: u64, c: Completion) -> Result<Completion> {
+            self.inner.pread(pos, c)
+        }
+
+        fn pwrite(&self, _pos: u64, _buffer: Arc<Buffer>, c: Completion) -> Result<Completion> {
+            c.error(crate::CompletionError::IOError(
+                std::io::ErrorKind::WriteZero,
+                "injected sync write failure",
+            ));
+
+            Ok(c)
+        }
+
+        fn sync(&self, c: Completion, sync_type: crate::io::FileSyncType) -> Result<Completion> {
+            self.inner.sync(c, sync_type)
+        }
+
+        fn truncate(&self, len: u64, c: Completion) -> Result<Completion> {
+            self.inner.truncate(len, c)
+        }
+
+        fn size(&self) -> Result<u64> {
+            self.inner.size()
+        }
+    }
+
+    struct FailWriteIO {
+        inner: MemoryIO,
+    }
+
+    impl crate::Clock for FailWriteIO {
+        fn current_time_monotonic(&self) -> crate::MonotonicInstant {
+            self.inner.current_time_monotonic()
+        }
+
+        fn current_time_wall_clock(&self) -> crate::WallClockInstant {
+            self.inner.current_time_wall_clock()
+        }
+    }
+
+    impl IO for FailWriteIO {
+        fn open_file(
+            &self,
+            path: &str,
+            flags: crate::OpenFlags,
+            direct: bool,
+        ) -> Result<Arc<dyn crate::File>> {
+            Ok(Arc::new(FailWriteFile {
+                inner: self.inner.open_file(path, flags, direct)?,
+            }))
+        }
+
+        fn remove_file(&self, path: &str) -> Result<()> {
+            self.inner.remove_file(path)
+        }
+
+        fn is_memory(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn spill_write_sync_error_is_returned_not_swallowed() {
+        let io = Arc::new(FailWriteIO {
+            inner: MemoryIO::new(),
+        });
+        let config = HashTableConfig {
+            mem_budget: 2048,
+            ..Default::default()
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+        let payload = Value::from_slice(&vec![0xAAu8; 256]).unwrap();
+        let mut saw_error = false;
+
+        for i in 0..200i64 {
+            match ht.insert(&[Value::from_i64(i)], i, &[payload.clone()], None) {
+                Ok(IOResult::Done(())) => {}
+                Ok(IOResult::IO(_)) => {}
+                Err(_) => {
+                    saw_error = true;
+                    break;
+                }
+            }
+        }
+
+        if !saw_error {
+            saw_error = ht.finalize_build(None).is_err();
+        }
+
+        assert!(
+            saw_error,
+            "synchronous spill pwrite failure must return Err instead of being swallowed"
+        );
+    }
+
+    #[test]
+    fn parse_partition_chunk_rejects_overflowing_entry_len() {
+        let mut ht = table_with_budget(4096);
+        let payload = Value::from_slice(&vec![0xBBu8; 512]).unwrap();
+
+        for i in 0..40i64 {
+            let _ = ht
+                .insert(&[Value::from_i64(i)], i, &[payload.clone()], None)
+                .unwrap();
+        }
+
+        let _ = ht.finalize_build(None).unwrap();
+        assert!(ht.has_spilled());
+
+        // Craft a corrupt varint encoding u64::MAX - 1 so `offset + varint_size
+        // + entry_len` would overflow usize without checked arithmetic.
+        let mut corrupt = std::vec::Vec::new();
+        write_varint_to_vec(u64::MAX - 1, &mut corrupt);
+        corrupt.extend_from_slice(&[0u8; 32]);
+
+        let partition_idx = ht
+            .spill_state
+            .as_ref()
+            .unwrap()
+            .partitions
+            .first()
+            .unwrap()
+            .partition_idx;
+        {
+            let partition = ht
+                .spill_state
+                .as_mut()
+                .unwrap()
+                .find_partition_mut(partition_idx)
+                .unwrap();
+            partition.chunks.truncate(1);
+            partition.current_chunk_idx = 0;
+            partition
+                .buffer_len
+                .store(corrupt.len(), atomic::Ordering::Release);
+            *partition.read_buffer.write() = Some(Arc::new(Buffer::new(corrupt)));
+            partition.io_state.set(SpillIOState::ReadComplete);
+        }
+
+        let result = ht.parse_partition_chunk(partition_idx, None);
+        assert!(
+            result.is_err(),
+            "overflowing entry_len must fail cleanly instead of panicking or succeeding"
+        );
+    }
+
+    #[test]
+    fn buffer_probe_row_spill_updates_probe_metrics() {
+        let mut ht = table_with_budget(2048);
+        let payload = Value::from_slice(&vec![0xCCu8; 256]).unwrap();
+
+        for i in 0..80i64 {
+            let _ = ht
+                .insert(&[Value::from_i64(i)], i, &[payload.clone()], None)
+                .unwrap();
+        }
+
+        let _ = ht.finalize_build(None).unwrap();
+        assert!(ht.has_spilled());
+
+        let mut metrics = HashJoinMetrics::default();
+        let long_pad = "x".repeat(256);
+
+        for i in 0..200i64 {
+            let key = [Value::build_text(format!("{i}_{long_pad}"))];
+            let hash = ht.hash_keys(&key);
+            let _ = ht
+                .buffer_probe_row(hash, &key, i, Some(&mut metrics))
+                .unwrap();
+        }
+
+        assert!(
+            metrics.probe_spill_chunks > 0 && metrics.probe_spill_bytes_written > 0,
+            "buffer_probe_row spills must update probe spill metrics: {metrics:?}"
+        );
+    }
+
+    #[test]
+    fn row_arena_write_row_too_big_keeps_mem_used_unchanged() {
+        let mut arena = RowArena::default();
+        let err = arena
+            .write_row((u32::MAX as usize) + 1, usize::MAX, |_| {})
+            .unwrap_err();
+        assert!(
+            matches!(err, LimboError::TooBig),
+            "expected TooBig, got {err:?}"
+        );
+        assert_eq!(arena.mem_used(), 0);
+        assert!(arena.is_empty());
     }
 }
