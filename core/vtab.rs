@@ -311,9 +311,9 @@ impl VirtualTable {
             VirtualTableType::Internal(table) => {
                 Ok(VirtualTableCursor::new_internal(table.read().open(conn)?))
             }
-            VirtualTableType::Function(scan) => Ok(VirtualTableCursor::new_internal(Arc::new(
-                RwLock::new(FunctionScanCursor::new(scan.clone(), conn, times())),
-            ))),
+            VirtualTableType::Function(scan) => Ok(VirtualTableCursor::new_function(
+                FunctionScanCursor::new(scan.clone(), conn, times()),
+            )),
         }
     }
 
@@ -415,6 +415,9 @@ enum VirtualTableCursorInner {
     Pragma(Box<PragmaVirtualTableCursor>),
     External(crate::ext::ExtensionCursor),
     Internal(Arc<RwLock<dyn InternalVirtualTableCursor>>),
+    /// A call of a function in FROM. Its code can wait for IO, so its
+    /// cursor is not an [InternalVirtualTableCursor], which cannot.
+    Function(Box<FunctionScanCursor>),
 }
 
 pub struct VirtualTableCursor {
@@ -453,6 +456,14 @@ impl VirtualTableCursor {
         }
     }
 
+    fn new_function(cursor: FunctionScanCursor) -> Self {
+        Self {
+            inner: VirtualTableCursorInner::Function(Box::new(cursor)),
+            null_flag: false,
+            filter_args: TursoAllocExt::new(),
+        }
+    }
+
     pub(crate) fn set_null_flag(&mut self, flag: bool) {
         self.null_flag = flag;
     }
@@ -471,6 +482,7 @@ impl VirtualTableCursor {
             VirtualTableCursorInner::Pragma(cursor) => return cursor.next().map_err(Into::into),
             VirtualTableCursorInner::External(cursor) => return cursor.next(),
             VirtualTableCursorInner::Internal(cursor) => cursor.write().next(),
+            VirtualTableCursorInner::Function(cursor) => return cursor.next(),
         };
         result.map(IOResult::Done).map_err(Into::into)
     }
@@ -483,6 +495,7 @@ impl VirtualTableCursor {
             VirtualTableCursorInner::Pragma(cursor) => cursor.rowid(),
             VirtualTableCursorInner::External(cursor) => cursor.rowid(),
             VirtualTableCursorInner::Internal(cursor) => cursor.read().rowid(),
+            VirtualTableCursorInner::Function(cursor) => cursor.rowid(),
         })
     }
 
@@ -513,15 +526,17 @@ impl VirtualTableCursor {
             VirtualTableCursorInner::Pragma(cursor) => cursor.column(column),
             VirtualTableCursorInner::External(cursor) => return cursor.column(column),
             VirtualTableCursorInner::Internal(cursor) => cursor.read().column(column),
+            VirtualTableCursorInner::Function(cursor) => Ok(cursor.column(column)),
         };
         result.map(IOResult::Done).map_err(Into::into)
     }
 
     /// Starts a scan with the values of `arg_registers` as the arguments.
     ///
-    /// An internal cursor reads its arguments only during the call, so the
-    /// values move out of their registers into a vector that this cursor
-    /// keeps, and they move back after the call, also after an error. The
+    /// An internal cursor and the cursor of a function in FROM read their
+    /// arguments only during the call, so the values move out of their
+    /// registers into a vector that this cursor keeps, and they move back
+    /// after the call, also after an error or when the call waits for IO. The
     /// registers must get their values back, because a constant argument,
     /// such as the path of `json_each(doc, '$.a')`, is loaded once for each
     /// statement. Pragma and extension cursors keep their arguments, so they
@@ -552,17 +567,16 @@ impl VirtualTableCursor {
         #[cfg(feature = "json")] json_cache: &crate::json::JsonCacheCell,
     ) -> IOResultOr<bool> {
         self.null_flag = false;
-        let result = match &mut self.inner {
-            VirtualTableCursorInner::Pragma(cursor) => {
-                return cursor
-                    .filter(copy_values(arg_registers)?)
-                    .map_err(Into::into);
-            }
+        match &mut self.inner {
+            VirtualTableCursorInner::Pragma(cursor) => cursor
+                .filter(copy_values(arg_registers)?)
+                .map_err(Into::into),
             VirtualTableCursorInner::External(cursor) => {
                 let arg_count = arg_registers.len();
-                return cursor.filter(idx_num, idx_str, arg_count, copy_values(arg_registers)?);
+                cursor.filter(idx_num, idx_str, arg_count, copy_values(arg_registers)?)
             }
-            VirtualTableCursorInner::Internal(cursor) => {
+            inner @ (VirtualTableCursorInner::Internal(_)
+            | VirtualTableCursorInner::Function(_)) => {
                 let args = &mut self.filter_args;
                 args.clear();
                 for register in arg_registers.iter_mut() {
@@ -572,12 +586,22 @@ impl VirtualTableCursor {
                     };
                     args.try_push(value)?;
                 }
-                #[cfg(feature = "json")]
-                let result = cursor
-                    .write()
-                    .filter_with_json_cache(args, idx_str, idx_num, json_cache);
-                #[cfg(not(feature = "json"))]
-                let result = cursor.write().filter(args, idx_str, idx_num);
+                let result = match inner {
+                    #[cfg(feature = "json")]
+                    VirtualTableCursorInner::Internal(cursor) => cursor
+                        .write()
+                        .filter_with_json_cache(args, idx_str, idx_num, json_cache)
+                        .map(IOResult::Done)
+                        .map_err(Into::into),
+                    #[cfg(not(feature = "json"))]
+                    VirtualTableCursorInner::Internal(cursor) => cursor
+                        .write()
+                        .filter(args, idx_str, idx_num)
+                        .map(IOResult::Done)
+                        .map_err(Into::into),
+                    VirtualTableCursorInner::Function(cursor) => cursor.filter(args),
+                    _ => unreachable!("the arm is of an internal cursor or a function"),
+                };
                 for (register, value) in arg_registers.iter_mut().zip(args.drain(..)) {
                     if let Register::Value(slot) = register {
                         *slot = value;
@@ -585,15 +609,14 @@ impl VirtualTableCursor {
                 }
                 result
             }
-        };
-        result.map(IOResult::Done).map_err(Into::into)
+        }
     }
 
     pub(crate) fn vtab_id(&self) -> Option<u64> {
         match &self.inner {
             VirtualTableCursorInner::Pragma(_) => None,
             VirtualTableCursorInner::External(cursor) => Some(cursor.vtab_id()),
-            VirtualTableCursorInner::Internal(_) => None,
+            VirtualTableCursorInner::Internal(_) | VirtualTableCursorInner::Function(_) => None,
         }
     }
 }
@@ -893,6 +916,11 @@ struct FunctionScanCursor {
     /// The rows that are left. A cursor must be Sync, and the rows are
     /// read only through `&mut self`, so the lock is never contended.
     rows: Option<std::sync::Mutex<crate::dialect::SetRows>>,
+    /// The rows wait for IO. The statement enters the instruction of the
+    /// cursor again after the IO, and the cursor then asks the same rows
+    /// again: a filter does not start a new scan. A reset of the statement
+    /// drops the cursor, so a wait does not stay for the next run.
+    waits: bool,
     row: Vec<Value>,
     /// The number of the current row, from 1.
     ordinal: i64,
@@ -909,19 +937,19 @@ impl FunctionScanCursor {
             conn,
             times,
             rows: None,
+            waits: false,
             row: Vec::new(),
             ordinal: 0,
         }
     }
-}
 
-impl InternalVirtualTableCursor for FunctionScanCursor {
-    fn filter(
-        &mut self,
-        args: &[Value],
-        _idx_str: Option<String>,
-        _idx_num: i32,
-    ) -> Result<bool, LimboError> {
+    /// Starts a new scan with `args`, and goes to its first row. Returns
+    /// whether the scan has one. When the rows wait for IO, the next call
+    /// goes on with the same scan.
+    fn filter(&mut self, args: &[Value]) -> IOResultOr<bool> {
+        if self.waits {
+            return self.next();
+        }
         self.ordinal = 0;
         self.rows = None;
         let scan = &self.scan;
@@ -930,7 +958,9 @@ impl InternalVirtualTableCursor for FunctionScanCursor {
             // with a NULL argument: a set is empty, and one row is NULL.
             if !scan.returns_set {
                 let nulls = vec![Value::Null; scan.columns.len()];
-                self.rows = Some(std::sync::Mutex::new(Box::new(std::iter::once(Ok(nulls)))));
+                self.rows = Some(std::sync::Mutex::new(Box::new(std::iter::once(Ok(
+                    IOResult::Done(nulls),
+                )))));
             }
         } else {
             let context = crate::dialect::CallContext {
@@ -948,16 +978,17 @@ impl InternalVirtualTableCursor for FunctionScanCursor {
         self.next()
     }
 
-    fn next(&mut self) -> Result<bool, LimboError> {
+    /// Goes to the next row. Returns whether the scan has one.
+    fn next(&mut self) -> IOResultOr<bool> {
+        self.waits = false;
         let Some(rows) = self.rows.as_mut() else {
-            return Ok(false);
+            return Ok(IOResult::Done(false));
         };
         let rows = rows
             .get_mut()
             .expect("the rows of a function in FROM are never shared");
         match rows.next() {
-            Some(row) => {
-                let row = row?;
+            Some(Ok(IOResult::Done(row))) => {
                 crate::turso_assert_eq!(
                     row.len(),
                     self.scan.columns.len(),
@@ -965,11 +996,19 @@ impl InternalVirtualTableCursor for FunctionScanCursor {
                 );
                 self.row = row;
                 self.ordinal += 1;
-                Ok(true)
+                Ok(IOResult::Done(true))
+            }
+            Some(Ok(IOResult::IO(io))) => {
+                self.waits = true;
+                Ok(IOResult::IO(io))
+            }
+            Some(Err(error)) => {
+                self.rows = None;
+                Err(error.into())
             }
             None => {
                 self.rows = None;
-                Ok(false)
+                Ok(IOResult::Done(false))
             }
         }
     }
@@ -978,8 +1017,8 @@ impl InternalVirtualTableCursor for FunctionScanCursor {
         self.ordinal
     }
 
-    fn column(&self, column: usize) -> Result<Value, LimboError> {
-        Ok(match self.row.get(column) {
+    fn column(&self, column: usize) -> Value {
+        match self.row.get(column) {
             Some(value) => value.clone(),
             None => {
                 assert!(
@@ -988,7 +1027,7 @@ impl InternalVirtualTableCursor for FunctionScanCursor {
                 );
                 Value::from_i64(self.ordinal)
             }
-        })
+        }
     }
 }
 
@@ -1132,6 +1171,112 @@ mod tests {
                     Value::build_text("$.round"),
                 ]
             );
+        }
+    }
+
+    /// The code of a function in FROM that waits for IO one time before
+    /// each of its rows. A row has the argument of the call and the number
+    /// of the row.
+    #[derive(Debug)]
+    struct WaitingCode {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::dialect::SetCode for WaitingCode {
+        fn rows(
+            &self,
+            _context: &crate::dialect::CallContext<'_>,
+            _columns: &[ast::ValueType],
+            _definitions: Option<&[String]>,
+            args: &[Value],
+        ) -> crate::Result<crate::dialect::SetRows> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let argument = args[0].clone();
+            Ok(Box::new((0..4).map(move |item| {
+                Ok(if item % 2 == 0 {
+                    IOResult::IO(crate::types::IOCompletions(
+                        crate::io::Completion::new_yield(),
+                    ))
+                } else {
+                    IOResult::Done(vec![argument.clone(), Value::from_i64(item / 2)])
+                })
+            })))
+        }
+    }
+
+    #[test]
+    fn function_scan_goes_on_with_its_rows_after_a_wait_for_io() {
+        let io: Arc<dyn crate::IO> = Arc::new(crate::MemoryIO::new());
+        let db = crate::Database::open_file(
+            io,
+            ":memory:",
+            Arc::new(crate::dialect::cannot_parse::DialectThatCannotParse),
+        )
+        .unwrap();
+        let conn = db
+            .connect(crate::ConnectOpts::new(
+                crate::security::roles::SessionRole::Superuser,
+            ))
+            .unwrap();
+        let column = ast::ValueType {
+            ty: ast::DialectType::plain(ast::TypeId(1)),
+            collation: ast::CollationId::NONE,
+        };
+        let code = Arc::new(WaitingCode {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let scan = FunctionScan {
+            site: crate::dialect::CallSite {
+                function: Some(ast::FunctionId(1)),
+                arguments: vec![column],
+                result: column,
+                input_collation: ast::CollationId::NONE,
+            },
+            code: code.clone(),
+            strict: true,
+            returns_set: true,
+            columns: vec![column, column],
+            definitions: None,
+            ordinality: false,
+        };
+        let now = crate::WallClockInstant { secs: 0, micros: 0 };
+        let times = crate::dialect::StatementTimes {
+            statement: now,
+            transaction: now,
+        };
+        let mut cursor =
+            VirtualTableCursor::new_function(FunctionScanCursor::new(Arc::new(scan), conn, times));
+        let calls = || code.calls.load(std::sync::atomic::Ordering::SeqCst);
+        let row = |cursor: &mut VirtualTableCursor| {
+            [0, 1].map(|column| match cursor.column(column).unwrap() {
+                IOResult::Done(value) => value,
+                IOResult::IO(_) => panic!("a column of a function in FROM does not wait"),
+            })
+        };
+        for round in 1..=2 {
+            let argument = Value::from_i64(10 * round);
+            let mut registers = [Register::Value(argument.clone())];
+            // The rows wait before the first row. The registers have their
+            // values again, so the instruction can run again.
+            assert!(matches!(
+                cursor.filter(0, None, &mut registers).unwrap(),
+                IOResult::IO(_)
+            ));
+            assert_eq!(registers[0].get_value(), &argument);
+            // The filter that runs again goes on with the same call.
+            assert!(matches!(
+                cursor.filter(0, None, &mut registers).unwrap(),
+                IOResult::Done(true)
+            ));
+            assert_eq!(calls(), round as usize);
+            assert_eq!(row(&mut cursor), [argument.clone(), Value::from_i64(0)]);
+            assert_eq!(cursor.rowid(), Some(1));
+            assert!(matches!(cursor.next().unwrap(), IOResult::IO(_)));
+            assert!(matches!(cursor.next().unwrap(), IOResult::Done(true)));
+            assert_eq!(row(&mut cursor), [argument, Value::from_i64(1)]);
+            assert_eq!(cursor.rowid(), Some(2));
+            assert!(matches!(cursor.next().unwrap(), IOResult::Done(false)));
+            assert_eq!(calls(), round as usize);
         }
     }
 }

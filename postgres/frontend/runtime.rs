@@ -32,7 +32,7 @@ use turso_core::dialect::{
     AggregateCode, AggregateState, ArrayCode, CallContext, CallSite, ComparisonCode, IoCoercion,
     NodeCode, ScalarCode, SetCode, SetRows,
 };
-use turso_core::{ast, Connection, LimboError, Register, Result, Value, ValueRef};
+use turso_core::{ast, Connection, IOResult, LimboError, Register, Result, Value, ValueRef};
 use turso_pg_catalog::{PgAggregate, PgProc, PgType};
 use turso_pg_tz::FoundZone;
 
@@ -276,7 +276,9 @@ impl SetCode for SetPortCode {
         let session = ConnectionSession::of(context.connection)?;
         let site = site_of(context.site);
         let desc = expected_desc(columns, definitions);
-        (self.port)(&Call::new(&site, &session, args).with_expected_desc(&desc))
+        let rows = (self.port)(&Call::new(&site, &session, args).with_expected_desc(&desc))?;
+        // A port has all its rows when it returns: it does not wait for IO.
+        Ok(Box::new(rows.map(|row| row.map(IOResult::Done))))
     }
 }
 
@@ -308,7 +310,7 @@ impl SetCode for RowPortCode {
         let call = Call::new(&site, &session, args).with_expected_desc(&desc);
         // ExecMakeTableFunctionResult: a NULL row is one row of NULLs.
         let row = (self.port)(&call)?.unwrap_or_else(|| vec![Value::Null; columns.len()]);
-        Ok(Box::new(std::iter::once(Ok(row))))
+        Ok(Box::new(std::iter::once(Ok(IOResult::Done(row)))))
     }
 }
 
@@ -332,7 +334,7 @@ impl SetCode for OneValue {
         );
         let args: Vec<Register> = args.iter().cloned().map(Register::Value).collect();
         let value = self.0.call(context, &args)?;
-        Ok(Box::new(std::iter::once(Ok(vec![value]))))
+        Ok(Box::new(std::iter::once(Ok(IOResult::Done(vec![value])))))
     }
 }
 

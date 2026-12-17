@@ -36,7 +36,7 @@ use std::sync::Arc;
 
 use crate::types::ValueRef;
 use crate::vdbe::Register;
-use crate::{ast, Connection, Result, Value};
+use crate::{ast, Connection, IOResult, Result, Value};
 
 /// What one call knows about its place in the statement (the FmgrInfo and
 /// the fn_expr of a call in PostgreSQL). The engine builds it one time, when
@@ -147,7 +147,14 @@ pub trait AggregateState: Debug + Send + Sync {
 /// The rows of one call of a function in FROM, in order. A row has one value
 /// for each column of the function, in the stored form of the type of the
 /// column.
-pub type SetRows = Box<dyn Iterator<Item = Result<Vec<Value>>> + Send>;
+///
+/// An item can also be IO that the code waits for, such as the IO of a
+/// statement that the code runs on the connection of the call. The engine
+/// then gives the IO to the caller of the statement, and asks for the next
+/// item again when the statement is entered again. The code keeps what it
+/// needs to go on in the iterator. The engine drops the iterator when the
+/// scan ends, and when the statement is reset or dropped during a wait.
+pub type SetRows = Box<dyn Iterator<Item = Result<IOResult<Vec<Value>>>> + Send>;
 
 /// The code of a function that a statement calls in FROM (FunctionScan in
 /// PostgreSQL): a function that returns a set of rows, or one row.
