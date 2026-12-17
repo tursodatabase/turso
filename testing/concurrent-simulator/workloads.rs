@@ -16,7 +16,7 @@ use sql_generation::{
 };
 
 use crate::elle::{ELLE_LIST_APPEND_KEY_COUNT, ELLE_RW_REGISTER_KEY_COUNT, elle_key_name};
-use crate::operations::{Operation, TxMode};
+use crate::operations::{ForeignKeyCheck, Operation, TxMode};
 use crate::{FiberState, SimulatorState};
 
 /// Context passed to workloads for generating operations.
@@ -1112,6 +1112,203 @@ impl Workload for ScanSimCompareWorkload {
     }
 }
 
+pub(crate) const FK_SIM_PARENT: &str = "fk_parent";
+/// Both foreign keys cascade on delete and update.
+pub(crate) const FK_SIM_CASCADE_CHILD: &str = "fk_child_cascade";
+/// The foreign key on `parent_id` sets NULL on delete and cascades on update. An index on
+/// `parent_id` makes parent changes probe the index instead of scanning this table. The foreign
+/// key on `parent_code` has no action, so a parent row with child rows by `code` cannot be
+/// deleted, and its `code` cannot change.
+pub(crate) const FK_SIM_SET_NULL_CHILD: &str = "fk_child_set_null";
+const FK_SIM_CHILDREN: [&str; 2] = [FK_SIM_CASCADE_CHILD, FK_SIM_SET_NULL_CHILD];
+
+/// Small ranges of keys make transactions change the same parent and child rows.
+const FK_SIM_MAX_PARENT_KEY: i64 = 12;
+const FK_SIM_MAX_CHILD_ID: i64 = 24;
+
+/// The parent table has an INTEGER PRIMARY KEY and a UNIQUE text key. Each child table refers
+/// to the parent table by both keys.
+pub fn fk_sim_schema() -> Vec<(String, String)> {
+    vec![
+        (
+            FK_SIM_PARENT.to_string(),
+            format!(
+                "CREATE TABLE IF NOT EXISTS {FK_SIM_PARENT} \
+                 (id INTEGER PRIMARY KEY, code TEXT UNIQUE, v INTEGER)"
+            ),
+        ),
+        (
+            FK_SIM_CASCADE_CHILD.to_string(),
+            format!(
+                "CREATE TABLE IF NOT EXISTS {FK_SIM_CASCADE_CHILD} (id INTEGER PRIMARY KEY, \
+                 parent_id INTEGER REFERENCES {FK_SIM_PARENT}(id) ON DELETE CASCADE ON UPDATE CASCADE, \
+                 parent_code TEXT REFERENCES {FK_SIM_PARENT}(code) ON DELETE CASCADE ON UPDATE CASCADE, \
+                 v INTEGER)"
+            ),
+        ),
+        (
+            FK_SIM_SET_NULL_CHILD.to_string(),
+            format!(
+                "CREATE TABLE IF NOT EXISTS {FK_SIM_SET_NULL_CHILD} (id INTEGER PRIMARY KEY, \
+                 parent_id INTEGER REFERENCES {FK_SIM_PARENT}(id) ON DELETE SET NULL ON UPDATE CASCADE, \
+                 parent_code TEXT REFERENCES {FK_SIM_PARENT}(code), v INTEGER)"
+            ),
+        ),
+        (
+            format!("{FK_SIM_SET_NULL_CHILD}_parent_id"),
+            format!(
+                "CREATE INDEX IF NOT EXISTS {FK_SIM_SET_NULL_CHILD}_parent_id \
+                 ON {FK_SIM_SET_NULL_CHILD}(parent_id)"
+            ),
+        ),
+    ]
+}
+
+/// A parent rowid as SQL, sometimes NULL.
+fn fk_sim_parent_id(rng: &mut ChaCha8Rng) -> String {
+    if rng.random_bool(0.1) {
+        "NULL".to_string()
+    } else {
+        rng.random_range(0..FK_SIM_MAX_PARENT_KEY).to_string()
+    }
+}
+
+/// A parent code as SQL, NULL with probability `null_probability`.
+fn fk_sim_parent_code(rng: &mut ChaCha8Rng, null_probability: f64) -> String {
+    if rng.random_bool(null_probability) {
+        "NULL".to_string()
+    } else {
+        format!("'k{}'", rng.random_range(0..FK_SIM_MAX_PARENT_KEY))
+    }
+}
+
+/// True in SQL if the parent row with `column = value` exists or `value` is NULL.
+fn fk_sim_parent_exists(column: &str, value: &str) -> String {
+    if value == "NULL" {
+        "1".to_string()
+    } else {
+        format!("EXISTS (SELECT 1 FROM {FK_SIM_PARENT} WHERE {column} = {value})")
+    }
+}
+
+/// Write the parent and child tables of [`fk_sim_schema`]: insert, upsert and delete child rows,
+/// change the foreign key of a child row, delete parent rows, change either parent key, and
+/// update a parent column that is not a key.
+///
+/// Each statement checks in its WHERE clause that it keeps every foreign key valid in its own
+/// view of the database, so a foreign key error from the statement is a bug. A concurrent
+/// transaction can still make the write invalid. Then the row locks of foreign key checks make
+/// one of the transactions fail, and [`crate::properties::ChildRowsHaveParents`] finds an
+/// orphan child row if they do not.
+pub struct ForeignKeyWriteWorkload;
+
+impl Workload for ForeignKeyWriteWorkload {
+    fn generate(&self, _ctx: &WorkloadContext, rng: &mut ChaCha8Rng) -> Option<Operation> {
+        let parent = FK_SIM_PARENT;
+        let child = *FK_SIM_CHILDREN.choose(rng).expect("children are not empty");
+        // Child rows by `code` without a foreign key action keep their parent row from being
+        // deleted and its `code` from changing. Half of them have no parent, so that more parent
+        // deletes and `code` changes happen.
+        let child_code_null_probability = if child == FK_SIM_SET_NULL_CHILD {
+            0.5
+        } else {
+            0.1
+        };
+        let no_children_by_code = format!(
+            "NOT EXISTS (SELECT 1 FROM {FK_SIM_SET_NULL_CHILD} WHERE parent_code = {parent}.code)"
+        );
+        let id = rng.random_range(0..FK_SIM_MAX_PARENT_KEY);
+        let child_id = rng.random_range(0..FK_SIM_MAX_CHILD_ID);
+        let v = rng.random_range(0..1000);
+        let sql = match rng.random_range(0..20) {
+            0..=3 => {
+                let code = fk_sim_parent_code(rng, 0.1);
+                format!("INSERT OR IGNORE INTO {parent} VALUES ({id}, {code}, {v})")
+            }
+            4..=8 => {
+                let parent_id = fk_sim_parent_id(rng);
+                let parent_code = fk_sim_parent_code(rng, child_code_null_probability);
+                let row = format!(
+                    "INTO {child}(id, parent_id, parent_code, v) \
+                     SELECT {child_id}, {parent_id}, {parent_code}, {v} WHERE {} AND {}",
+                    fk_sim_parent_exists("id", &parent_id),
+                    fk_sim_parent_exists("code", &parent_code)
+                );
+                match rng.random_range(0..3) {
+                    0 => format!(
+                        "INSERT {row} AND NOT EXISTS (SELECT 1 FROM {child} WHERE id = {child_id})"
+                    ),
+                    1 => format!("INSERT OR REPLACE {row}"),
+                    _ => format!(
+                        "INSERT {row} ON CONFLICT(id) DO UPDATE SET parent_id = excluded.parent_id, \
+                         parent_code = excluded.parent_code, v = excluded.v"
+                    ),
+                }
+            }
+            9..=10 => {
+                if rng.random_bool(0.5) {
+                    let parent_id = fk_sim_parent_id(rng);
+                    format!(
+                        "UPDATE {child} SET parent_id = {parent_id} WHERE id = {child_id} AND {}",
+                        fk_sim_parent_exists("id", &parent_id)
+                    )
+                } else {
+                    let parent_code = fk_sim_parent_code(rng, child_code_null_probability);
+                    format!(
+                        "UPDATE {child} SET parent_code = {parent_code} WHERE id = {child_id} AND {}",
+                        fk_sim_parent_exists("code", &parent_code)
+                    )
+                }
+            }
+            11 => format!("DELETE FROM {child} WHERE id = {child_id}"),
+            12..=14 => {
+                let last = id + rng.random_range(0..3);
+                format!(
+                    "DELETE FROM {parent} WHERE id BETWEEN {id} AND {last} AND {no_children_by_code}"
+                )
+            }
+            15..=16 => {
+                let new_id = rng.random_range(0..FK_SIM_MAX_PARENT_KEY);
+                format!(
+                    "UPDATE {parent} SET id = {new_id} WHERE id = {id} \
+                     AND NOT EXISTS (SELECT 1 FROM {parent} AS p WHERE p.id = {new_id})"
+                )
+            }
+            17 => {
+                let new_code = fk_sim_parent_code(rng, 0.1);
+                format!(
+                    "UPDATE {parent} SET code = {new_code} WHERE id = {id} \
+                     AND NOT EXISTS (SELECT 1 FROM {parent} AS p WHERE p.code = {new_code}) \
+                     AND {no_children_by_code}"
+                )
+            }
+            // Setting a key to its own value does not change the key, so it must not fail for
+            // child rows that refer to it.
+            18 => format!("UPDATE {parent} SET v = v + 1, code = code, id = id WHERE id = {id}"),
+            _ => format!("UPDATE {parent} SET v = v + 1 WHERE id = {id}"),
+        };
+        Some(Operation::Execute { sql })
+    }
+}
+
+/// Look for child rows without a parent row with [`Operation::CheckForeignKeys`].
+pub struct ForeignKeyCheckWorkload;
+
+impl Workload for ForeignKeyCheckWorkload {
+    fn generate(&self, _ctx: &WorkloadContext, rng: &mut ChaCha8Rng) -> Option<Operation> {
+        let check = if rng.random_bool(0.5) {
+            ForeignKeyCheck::Pragma
+        } else {
+            ForeignKeyCheck::ParentLookup
+        };
+        Some(Operation::CheckForeignKeys { check })
+    }
+
+    fn checks_results(&self) -> bool {
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1244,5 +1441,60 @@ mod tests {
         let operation = JsonWorkload.generate(&ctx, &mut rng).unwrap();
 
         assert!(matches!(operation, Operation::Select { ref sql } if sql.contains("json")));
+    }
+
+    #[test]
+    fn foreign_key_writes_keep_foreign_keys_valid_on_one_connection() {
+        let io = Arc::new(MemoryIO::new());
+        let database = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let connection = database
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        connection.set_foreign_keys_enabled(true);
+        for (_, sql) in fk_sim_schema() {
+            connection.execute(&sql).unwrap();
+        }
+        let state = SimulatorState::new(vec![], vec![]);
+        let opts = Opts::default();
+        let ctx = WorkloadContext {
+            fiber_state: &FiberState::Idle,
+            sim_state: &state,
+            opts: &opts,
+            enable_mvcc: false,
+            tables_vec: vec![],
+        };
+        let mut rng = ChaCha8Rng::seed_from_u64(1);
+        let count = |sql: &str| {
+            let mut statement = connection.prepare(sql).unwrap();
+            let mut rows = 0;
+            statement
+                .run_with_row_callback(|_| {
+                    rows += 1;
+                    Ok(())
+                })
+                .unwrap();
+            rows
+        };
+
+        let mut children_seen = false;
+        for _ in 0..2000 {
+            let sql = ForeignKeyWriteWorkload
+                .generate(&ctx, &mut rng)
+                .unwrap()
+                .sql();
+            // The WHERE clause of each write keeps the foreign keys valid, so none fails.
+            connection
+                .execute(&sql)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            children_seen |= count(&format!(
+                "SELECT 1 FROM {FK_SIM_CASCADE_CHILD} WHERE parent_id IS NOT NULL \
+                 UNION ALL SELECT 1 FROM {FK_SIM_SET_NULL_CHILD} WHERE parent_code IS NOT NULL"
+            )) > 0;
+        }
+        assert!(children_seen, "no write made a child row with a parent row");
+        for check in [ForeignKeyCheck::Pragma, ForeignKeyCheck::ParentLookup] {
+            let sql = Operation::CheckForeignKeys { check }.sql();
+            assert_eq!(count(&sql), 0, "{sql}");
+        }
     }
 }
