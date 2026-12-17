@@ -518,9 +518,10 @@ fn virtual_column_read_can_fail(
     env: &TypeEnv,
 ) -> bool {
     let can_fail = |table: &BTreeTable| {
-        let Some(column) = table.columns().get(column) else {
-            return false;
-        };
+        let column = table
+            .columns()
+            .get(column)
+            .expect("a column reference names a column of its table");
         if !column.is_virtual_generated() {
             return false;
         }

@@ -1666,30 +1666,27 @@ fn can_rewrite_as_semi_join(
         return Ok(false);
     }
 
-    let only_a_match_matters = match output {
+    let join_is_equivalent = match output {
         // An aggregate can return a row when its input table is empty, and a
         // limit can drop rows that a join would find.
         SubqueryOutput::Rows => plan.limit.is_none() && plan.aggregates.is_empty(),
-        SubqueryOutput::RowCount => returns_only_count_star(plan),
-    };
-    if !only_a_match_matters {
-        return Ok(false);
-    }
-
-    // The count reads every inner row, but the join stops at the first match.
-    // The checks below look only at the inner WHERE terms, so the inner table
-    // must be a B-tree table: a FROM clause subquery, a view or a virtual
-    // table can fail on a row that the join skips. The join also runs an
-    // inner subquery before the outer loop, even when no outer row would run
-    // the count, so the inner query must have none.
-    if let SubqueryOutput::RowCount = output {
-        let reads_a_btree_table = matches!(
-            plan.table_references.joined_tables(),
-            [table] if matches!(table.table, Table::BTree(_))
-        );
-        if !reads_a_btree_table || !plan.non_from_clause_subqueries.is_empty() {
-            return Ok(false);
+        // The count reads every inner row, but the join stops at the first
+        // match. The checks below look only at the inner WHERE terms, so the
+        // inner table must be a B-tree table: a FROM clause subquery, a view
+        // or a virtual table can fail on a row that the join skips. The join
+        // also runs an inner subquery before the outer loop, even when no
+        // outer row would run the count, so the inner query must have none.
+        SubqueryOutput::RowCount => {
+            returns_only_count_star(plan)
+                && matches!(
+                    plan.table_references.joined_tables(),
+                    [table] if matches!(table.table, Table::BTree(_))
+                )
+                && plan.non_from_clause_subqueries.is_empty()
         }
+    };
+    if !join_is_equivalent {
+        return Ok(false);
     }
 
     if plan
