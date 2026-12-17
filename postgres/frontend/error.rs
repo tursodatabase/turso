@@ -441,7 +441,7 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::ForeignKeyConstraint(_) => ERRCODE_FOREIGN_KEY_VIOLATION,
         LimboError::Constraint(_) => ERRCODE_INTEGRITY_CONSTRAINT_VIOLATION,
         LimboError::LexerError(_) => ERRCODE_SYNTAX_ERROR,
-        LimboError::ParseError(msg) => parse_error_sqlstate(msg),
+        LimboError::ParseError(_) => ERRCODE_SYNTAX_ERROR,
         LimboError::UndefinedTable(_) | LimboError::UndefinedSequence { .. } => {
             ERRCODE_UNDEFINED_TABLE
         }
@@ -531,40 +531,6 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         | LimboError::InvalidFunctionType { .. } => ERRCODE_WRONG_OBJECT_TYPE,
         _ => ERRCODE_INTERNAL_ERROR,
     }
-}
-
-/// The SQLSTATE of a parse error that the engine raised.
-fn parse_error_sqlstate(msg: &str) -> &'static str {
-    if msg.starts_with("cannot rename value ")
-        || msg.starts_with("cannot index an expression of enum type ")
-        || msg.contains(" cannot be a key: the elements of an array of an enum type")
-        || msg == turso_core::REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED
-        || is_refused_trigger_assignment(msg)
-    {
-        ERRCODE_FEATURE_NOT_SUPPORTED
-    } else if msg.starts_with("cannot compare type ") {
-        // tursopg refuses comparisons that PostgreSQL may run, and it does not know
-        // which ones. PostgreSQL itself reports 42883 for some of these, so this
-        // code differs from 42883 only where PostgreSQL also refuses.
-        ERRCODE_FEATURE_NOT_SUPPORTED
-    } else if msg.starts_with("cannot change ownership of identity sequence") {
-        ERRCODE_FEATURE_NOT_SUPPORTED
-    } else if msg == "subqueries in policies are not supported"
-        || (msg.contains("DISTINCT ON") && msg.ends_with(" is not supported"))
-        || (msg.starts_with("the row of ") && msg.ends_with(" is not supported"))
-    {
-        ERRCODE_FEATURE_NOT_SUPPORTED
-    } else {
-        ERRCODE_SYNTAX_ERROR
-    }
-}
-
-/// Whether a parse error refuses an assignment to NEW that PostgreSQL runs:
-/// in a trigger that is not a BEFORE INSERT or UPDATE trigger, or to the
-/// rowid or a generated column.
-fn is_refused_trigger_assignment(msg: &str) -> bool {
-    (msg.starts_with("only a BEFORE INSERT") && msg.contains(" trigger can set NEW."))
-        || msg.starts_with("a trigger cannot set the ")
 }
 
 /// The SQLSTATE of an error that a statement of the engine raised when it ran.
@@ -749,48 +715,6 @@ mod tests {
                 ErrorReport::from(&e).sqlstate,
                 code,
                 "wrong SQLSTATE for {e:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn parse_errors_classify_by_message() {
-        for (msg, code) in [
-            (
-                "SELECT DISTINCT ON with a volatile function in the select list is not supported",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
-            (
-                "an aggregate in a SELECT DISTINCT ON expression of a query with no other aggregate is not supported",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
-            (
-                "a DISTINCT ON expression that is neither a GROUP BY expression nor an aggregate is not supported",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
-            (
-                "a SELECT DISTINCT ON expression that computes on an aggregate in a query without GROUP BY is not supported",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
-            (
-                "cannot change ownership of identity sequence",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
-            (
-                "subqueries in policies are not supported",
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-            ),
-            (
-                "Invalid statement: syntax error at or near \"'malformed JSON'\"",
-                ERRCODE_SYNTAX_ERROR,
-            ),
-            ("unexpected token", ERRCODE_SYNTAX_ERROR),
-        ] {
-            let e = LimboError::ParseError(msg.to_string());
-            assert_eq!(
-                ErrorReport::from(&e).sqlstate,
-                code,
-                "wrong SQLSTATE for parse error {msg:?}"
             );
         }
     }

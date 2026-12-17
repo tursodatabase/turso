@@ -830,13 +830,13 @@ fn prepare_policy_expr(
         match expr {
             ast::Expr::Subquery(select) => {
                 let Some(value) = single_value_of_mut(select) else {
-                    bail_parse_error!("subqueries in policies are not supported")
+                    bail_error!(NotSupported, "subqueries in policies are not supported")
                 };
                 prepare_policy_expr(value, namespace, table, resolver)?;
                 return Ok(WalkControl::SkipChildren);
             }
             ast::Expr::Exists(_) | ast::Expr::InSelect { .. } => {
-                bail_parse_error!("subqueries in policies are not supported")
+                bail_error!(NotSupported, "subqueries in policies are not supported")
             }
             ast::Expr::Qualified(qualifier, name) => {
                 if !crate::schema::ident::same(

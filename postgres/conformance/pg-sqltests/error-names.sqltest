@@ -265,3 +265,9 @@ test invalid-boolean-called-no-such-table {
 }
 @sqlstate 22P02
 expect error {}
+
+test syntax-error-near-a-name-called-malformed-json {
+    SELEC 'malformed JSON';
+}
+@sqlstate 42601
+expect error {}

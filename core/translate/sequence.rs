@@ -1400,7 +1400,7 @@ pub(super) fn translate_alter_sequence_owned_by(
         });
     };
     if is_identity_sequence(resolver, namespace, &normalized_name) {
-        bail_parse_error!("cannot change ownership of identity sequence");
+        bail_error!(NotSupported, "cannot change ownership of identity sequence");
     }
     let owner_column = match owner {
         Some((table_name, column)) => {

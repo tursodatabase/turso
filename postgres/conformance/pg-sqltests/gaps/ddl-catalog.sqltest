@@ -891,7 +891,7 @@ test create-materialized-view-then-select {
 expect {
     1
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {}
 
 # E-64: partitioned table without partitions rejects insert

@@ -1209,7 +1209,7 @@ fn resolve_sorted_columns_with_catalog(
             if resolver.is_some() {
                 if let ExprType::Custom { type_def, .. } = &ty {
                     if schema.type_is_enum(type_def) {
-                        crate::bail_parse_error!(
+                        crate::bail_error!(NotSupported,
                             "cannot index an expression of enum type {}: the index would sort its ids as integers, not in the order of the enum",
                             type_def.display_name()
                         );

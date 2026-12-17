@@ -2336,7 +2336,7 @@ impl Schema {
                 .get_type_def(&column.ty_str, is_strict)
                 .is_some_and(|type_def| self.type_is_enum(type_def))
         {
-            crate::bail_parse_error!(
+            crate::bail_error!(NotSupported,
                 "column '{}' of type '{}[]' cannot be a key: the elements of an array of an enum type compare as their ids, not in the order of the enum",
                 column.name.as_str(),
                 type_key::display_name_of_key(&column.ty_str)

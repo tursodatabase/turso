@@ -1501,7 +1501,7 @@ fn custom_type_of(ty: &ExprType) -> Option<&Arc<TypeDef>> {
 }
 
 fn cannot_compare(a: &ExprType, b: &ExprType) -> LimboError {
-    LimboError::ParseError(format!("cannot compare type {a} with type {b}"))
+    LimboError::NotSupported(format!("cannot compare type {a} with type {b}"))
 }
 
 /// The order a value brings to a comparison with other values.

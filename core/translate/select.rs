@@ -1290,7 +1290,7 @@ pub(super) fn plan_bound_select(
         if !is_aggregate_query {
             for (expr, _, _) in key.iter().take(distinct_on_expr_count) {
                 if first_aggregate_without_over_clause(expr, resolver)?.is_some() {
-                    crate::bail_parse_error!(
+                    crate::bail_error!(NotSupported,
                         "an aggregate in a SELECT DISTINCT ON expression of a query with no other aggregate is not supported"
                     );
                 }
@@ -1320,7 +1320,7 @@ pub(super) fn plan_bound_select(
             .take(distinct_on_expr_count)
             .all(|(expr, _, _)| aggregate_call_name(expr, resolver).is_some());
         if !keys_are_aggregate_calls {
-            crate::bail_parse_error!(
+            crate::bail_error!(NotSupported,
                 "a SELECT DISTINCT ON expression that computes on an aggregate in a query without GROUP BY is not supported"
             );
         }
@@ -2197,7 +2197,8 @@ fn check_distinct_on_can_run_after_the_sort(
 ) -> Result<()> {
     for result_column in plan.result_columns.iter() {
         if expr_is_volatile(&result_column.expr, resolver)? {
-            crate::bail_parse_error!(
+            crate::bail_error!(
+                NotSupported,
                 "SELECT DISTINCT ON with a volatile function in the select list is not supported"
             );
         }
@@ -2209,7 +2210,7 @@ fn check_distinct_on_can_run_after_the_sort(
     };
     for (expr, _, _) in plan.order_by.iter().take(key_count) {
         if !expr_reads_only_grouped_values(expr, group_exprs, resolver)? {
-            crate::bail_parse_error!(
+            crate::bail_error!(NotSupported,
                 "a DISTINCT ON expression that is neither a GROUP BY expression nor an aggregate is not supported"
             );
         }

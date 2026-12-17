@@ -30,7 +30,7 @@ use crate::translate::subprogram::{build_subprogram, BuiltSubprogram};
 use crate::translate::{new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts};
 use crate::util::{visit_expr_with_subqueries_mut, visit_stmt_mut};
 use crate::vdbe::insn::Insn;
-use crate::{bail_parse_error, Connection, QueryMode, Result};
+use crate::{bail_error, bail_parse_error, Connection, QueryMode, Result};
 
 use super::{assigned_column, resolve_row_reference, BodyKey, BodySettings, TriggerRow};
 
@@ -237,14 +237,19 @@ impl<'a> TriggerBodyBuilder<'a> {
         let is_before = self.trigger.time == TriggerTime::Before;
         let has_new = TriggerRow::New.exists_for(&self.trigger.event);
         if !is_before || !has_new {
-            bail_parse_error!(
+            bail_error!(
+                NotSupported,
                 "only a BEFORE INSERT or UPDATE trigger can set NEW.{}",
                 column.as_str()
             );
         }
         let (index, table_column) = assigned_column(self.table, column)?;
         if table_column.is_rowid_alias() {
-            bail_parse_error!("a trigger cannot set the rowid NEW.{}", column.as_str());
+            bail_error!(
+                NotSupported,
+                "a trigger cannot set the rowid NEW.{}",
+                column.as_str()
+            );
         }
         let parameter = self.inputs.param(TriggerRow::New, Some(index));
         visit_expr_with_subqueries_mut(&mut value, &mut self.row_references())?;

@@ -22,7 +22,7 @@ use crate::util::{
 };
 use crate::vdbe::builder::ProgramBuilder;
 use crate::vdbe::insn::{CmpInsFlags, Cookie, Insn, RegisterOrLiteral};
-use crate::{bail_parse_error, Connection, Result};
+use crate::{bail_error, bail_parse_error, Connection, Result};
 
 fn validate_materialized(
     connection: &Arc<crate::Connection>,
@@ -75,7 +75,10 @@ pub(super) fn translate_create_materialized_view(
     program: &mut ProgramBuilder,
 ) -> Result<()> {
     if connection.mvcc_enabled() {
-        bail_parse_error!("Materialized views are not supported in MVCC mode");
+        bail_error!(
+            NotSupported,
+            "Materialized views are not supported in MVCC mode"
+        );
     }
     let namespace = resolver.resolve_namespace_for_create(view_name)?;
     let database_id = namespace.database_id;

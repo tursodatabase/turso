@@ -2903,7 +2903,8 @@ fn record_of_named_row(
             .iter()
             .find(|table| alias_or_stored_name(table) == identifier)
         else {
-            crate::bail_parse_error!(
+            crate::bail_error!(
+                NotSupported,
                 "the row of a table inside a parenthesized join is not supported"
             );
         };
@@ -2980,7 +2981,8 @@ fn missing_row_marker(table: &Table, internal_id: TableInternalId) -> Result<ast
             database: None,
             table: internal_id,
         }),
-        _ => crate::bail_parse_error!(
+        _ => crate::bail_error!(
+            NotSupported,
             "the row of a subquery, a view or a table without a rowid that an outer join can \
              leave out is not supported"
         ),

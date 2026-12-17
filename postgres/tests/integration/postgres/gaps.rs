@@ -689,7 +689,7 @@ fn gap_e_77_ddl_in_a_schema_right_after_create_schema_mvcc(db: TempDatabase) {
 }
 
 // E-78 (S2): CREATE MATERIALIZED VIEW then select (MVCC)
-// tursopg: CREATE MATERIALIZED VIEW fails with a syntax error (42601) in MVCC mode.
+// tursopg: CREATE MATERIALIZED VIEW is not supported (0A000) in MVCC mode.
 // PostgreSQL: 1
 #[turso_macros::test(views)]
 fn gap_e_78_tursopg_returns_wrong_result_create_materialized_view_then_select_mvcc(
@@ -706,7 +706,7 @@ fn gap_e_78_tursopg_returns_wrong_result_create_materialized_view_then_select_mv
         ..GapCase::default()
     }
     .run(db);
-    assert_eq!(out, "[SETUP-ERR 42601] ERROR 42P01");
+    assert_eq!(out, "[SETUP-ERR 0A000] ERROR 42P01");
 }
 
 // E-83: enum column rejects an unknown label after reopen

@@ -2178,7 +2178,7 @@ fn translate_add_constraint(
 /// The error of ALTER TABLE ADD CONSTRAINT UNIQUE on the columns of another
 /// UNIQUE or PRIMARY KEY constraint of the table. The PostgreSQL frontend
 /// reports it as 0A000.
-pub const REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED: &str = "a UNIQUE constraint with the columns of another UNIQUE or PRIMARY KEY constraint of the table is not supported";
+const REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED: &str = "a UNIQUE constraint with the columns of another UNIQUE or PRIMARY KEY constraint of the table is not supported";
 
 /// Creates the automatic index of the UNIQUE constraint `set` that ALTER
 /// TABLE adds to `table`, and fills it from the rows of the table. Two rows
@@ -2226,7 +2226,9 @@ fn emit_unique_index_of_added_set(
         .iter()
         .any(|other| other.has_same_columns(set, table.name.rules()))
     {
-        crate::bail_parse_error!("{REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED}");
+        return Err(LimboError::NotSupported(
+            REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED.to_string(),
+        ));
     }
 
     // SQLite numbers the automatic indexes of a table from 1, in the order
