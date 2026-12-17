@@ -273,3 +273,22 @@ fn test_invalid_operators() {
         );
     }
 }
+
+/// PostgreSQL refuses a parameter as the payload of NOTIFY in its grammar, so
+/// it refuses the whole text and runs none of its statements. The split of a
+/// text must refuse the text too.
+#[test]
+fn test_split_refuses_a_notify_parameter_payload() {
+    for sql in [
+        "CREATE TABLE t (a int); NOTIFY ch, $1;",
+        "SELECT 1; NOTIFY ch, $1::text; SELECT 2",
+    ] {
+        let message = turso_pg_parser::split_statements(sql)
+            .expect_err(sql)
+            .to_string();
+        assert!(
+            message.ends_with(r#"syntax error at or near "$1""#),
+            "{sql}: got {message}"
+        );
+    }
+}

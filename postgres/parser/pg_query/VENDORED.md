@@ -1,30 +1,59 @@
 # Vendored pg_query
 
 This directory is a copy of the Rust crate pg_query 18.1.0 and of the C library
-libpg_query that it contains. The PostgreSQL frontend uses pg_query to parse SQL
-and PL/pgSQL. The copy is here for two reasons:
+libpg_query that it contains. The copy is the module `pg_query` of the crate
+`turso_pg_parser`. The PostgreSQL frontend uses it to parse SQL and PL/pgSQL.
+The copy is here for two reasons:
 
 - crates.io has no release of pg_query with `parse_plpgsql_protobuf`, which gives
   the parse tree of a PL/pgSQL function as Protobuf messages.
 - The grammar of libpg_query must accept the same SQL as the grammar of
   PostgreSQL. The patches of libpg_query that accept more SQL are removed here.
 
+The copy is a module and not a crate, so that `turso_pg_parser` can be
+published alone. A crate on crates.io can only depend on crates that are on
+crates.io too.
+
+The copy keeps the upstream code where possible:
+
+- `#[rustfmt::skip]` on the module keeps the upstream format.
+- clippy allows the lints that the upstream code breaks. The list of these lints
+  is on the module, in `postgres/parser/lib.rs`.
+- `.gitattributes` marks the files as vendored, so GitHub hides their diff.
+
 ## Sources
 
 | Files | Source |
 | --- | --- |
-| The Rust files of this directory | `src/*.rs` and `build.rs` of [tursodatabase/pg_query.rs](https://github.com/tursodatabase/pg_query.rs) at commit `aeb4756c306ac644df0852dcdaf76ad41ead9b97`. This fork of pganalyze/pg_query.rs adds `parse_plpgsql_protobuf`. |
+| The Rust files of this directory, and `postgres/parser/build.rs` | `src/*.rs` and `build.rs` of [tursodatabase/pg_query.rs](https://github.com/tursodatabase/pg_query.rs) at commit `aeb4756c306ac644df0852dcdaf76ad41ead9b97`. This fork of pganalyze/pg_query.rs adds `parse_plpgsql_protobuf`. |
 | `libpg_query/` | [pganalyze/libpg_query](https://github.com/pganalyze/libpg_query) at commit `c55d8c6b46520f360c8af3d134585428fb0a5434` (branch `18-latest`), with the sources of PostgreSQL 18.7. |
 
-The `Cargo.toml`, `README.md` and `rustfmt.toml` of pg_query, and its tests and
-benchmarks, are not copied. `licenses/pg_query-mit-license.md` is its `LICENSE`.
+The other files of pg_query are not copied:
+
+- `turso_pg_parser` has the dependencies of `Cargo.toml`.
+- `licenses/pg_query-mit-license.md` is `LICENSE`.
+- This file replaces `README.md` as the documentation of the module.
+- `rustfmt.toml` has no use, because rustfmt does not format the copy.
+- The tests and the benchmarks are not copied.
 
 The PostgreSQL version is the version in `postgres/version`. A test in
 `postgres/parser` fails when the two versions are different.
 
 ## Changes from the sources
 
-- `src/lib.rs` is `mod.rs`.
+- `src/lib.rs` is `mod.rs`. Its documentation points to this file, in place of
+  the README of pg_query.
+- The other Rust files refer to the module with `super::`, in place of
+  `crate::`.
+- Each example in the documentation starts with the hidden line
+  `# use turso_pg_parser::pg_query;`. Thus the examples run as doctests of
+  `turso_pg_parser`.
+- The copy uses the versions of `itertools`, `serde`, `serde_json` and
+  `thiserror` of the workspace: itertools 0.14 in place of 0.10, and thiserror 2
+  in place of 1.
+- `build.rs` is in `postgres/parser`, the directory of the crate, and rustfmt
+  formats it. It finds libpg_query in `pg_query/libpg_query`, and it has no
+  lines for the `clippy` feature of pg_query.
 - `libpg_query/Makefile`: PostgreSQL 18.7 instead of 18.6, and the patch list
   below.
 - The patches of libpg_query that are not applied:
@@ -46,7 +75,16 @@ The PostgreSQL version is the version in `postgres/version`. A test in
 - `libpg_query/protobuf/pg_query.upb.h`: PostgreSQL 18.7 adds the value
   `WCO_VIEW_CONFLICT_CHECK` to `WCOKind`. The value is added to this file by
   hand, because the generator of this file needs protoc 36.2 with the upb
-  plugin. The value is in `pg_query.proto` and in `protobuf.rs` too.
+  plugin. The value is in `pg_query.proto` and in `protobuf.rs` too. To write
+  `protobuf.rs` again from `pg_query.proto`, build `turso_pg_parser` with
+  `protoc` installed.
+
+## How to update the Rust files
+
+Copy `src/*.rs` of pg_query into this directory, and rename `lib.rs` to
+`mod.rs`. Copy `build.rs` of pg_query to `postgres/parser/build.rs`. Then make
+the changes of the list above again. If clippy reports another lint in the
+copy, add the lint to the list on the module.
 
 ## How to make the files of `libpg_query/` again
 

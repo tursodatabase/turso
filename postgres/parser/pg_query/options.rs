@@ -7,6 +7,7 @@ use std::ops::{BitOr, BitOrAssign};
 /// GUC-style flags occupy the bits above them, and both can be combined:
 ///
 /// ```rust
+/// # use turso_pg_parser::pg_query;
 /// let options = pg_query::ParserOptions::TYPE_NAME | pg_query::ParserOptions::DISABLE_BACKSLASH_QUOTE;
 /// assert_eq!(options.bits(), 17);
 /// ```
@@ -15,6 +16,7 @@ use std::ops::{BitOr, BitOrAssign};
 /// pass `0` when no specific options are needed:
 ///
 /// ```rust
+/// # use turso_pg_parser::pg_query;
 /// let result = pg_query::parse("SELECT * FROM contacts", 0).unwrap();
 /// assert_eq!(result.tables(), vec!["contacts"]);
 /// ```
@@ -83,6 +85,7 @@ impl From<u32> for ParserOptions {
 /// combined:
 ///
 /// ```rust
+/// # use turso_pg_parser::pg_query;
 /// let options = pg_query::FingerprintOptions::RANGEVAR_IGNORE_ALIASES | pg_query::FingerprintOptions::FULL_RELNAME;
 /// assert_eq!(options.bits(), 17);
 /// ```
@@ -160,6 +163,7 @@ impl From<u32> for FingerprintOptions {
 /// configuration:
 ///
 /// ```rust
+/// # use turso_pg_parser::pg_query;
 /// let result = pg_query::parse("SELECT a, b FROM t WHERE x = 1", 0).unwrap();
 /// let pretty = pg_query::deparse(
 ///     &result.protobuf,
@@ -175,7 +179,7 @@ impl From<u32> for FingerprintOptions {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeparseOptions {
     /// Comments to insert into the output, e.g. as returned by
-    /// [`deparse_comments_for_query`](crate::deparse_comments_for_query)
+    /// [`deparse_comments_for_query`](super::deparse_comments_for_query)
     pub comments: Vec<DeparseComment>,
     /// Pretty-print the output with newlines and indentation
     pub pretty_print: bool,
@@ -192,8 +196,8 @@ pub struct DeparseOptions {
 
 /// A comment to re-insert into deparsed output, mirroring the C
 /// `PostgresDeparseComment` struct. Comments are produced by
-/// [`deparse_comments_for_query`](crate::deparse_comments_for_query) and fed
-/// back into [`deparse`](crate::deparse) via [`DeparseOptions::comments`].
+/// [`deparse_comments_for_query`](super::deparse_comments_for_query) and fed
+/// back into [`deparse`](super::deparse) via [`DeparseOptions::comments`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeparseComment {
     /// Insert the comment before the first node whose location is equal or higher than this location
