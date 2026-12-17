@@ -2889,7 +2889,16 @@ where
     fn set_overflow_bit(&mut self, index: usize) -> Result<(), alloc::TryReserveError> {
         let overflow_idx = (index - Self::INLINE_BITS) / 64;
         let bit = (index - Self::INLINE_BITS) % 64;
-        let overflow = self.overflow.get_or_insert_with(|| alloc::vec![]);
+        // Reserve before `overflow` becomes `Some`, so that a failed
+        // reservation does not leave `Some(empty)`.
+        let overflow = match &mut self.overflow {
+            Some(overflow) => overflow,
+            None => {
+                let mut overflow = alloc::vec![];
+                overflow.try_reserve(overflow_idx + 1)?;
+                self.overflow.insert(overflow)
+            }
+        };
         if overflow_idx >= overflow.len() {
             overflow.try_reserve(overflow_idx + 1 - overflow.len())?;
             overflow.resize(overflow_idx + 1, 0);
@@ -3007,7 +3016,16 @@ where
     #[cold]
     #[inline(never)]
     fn union_overflow_with(&mut self, other_ov: &[u64]) -> Result<(), alloc::TryReserveError> {
-        let self_ov = self.overflow.get_or_insert_with(|| alloc::vec![]);
+        // Reserve before `overflow` becomes `Some`, so that a failed
+        // reservation does not leave `Some(empty)`.
+        let self_ov = match &mut self.overflow {
+            Some(self_ov) => self_ov,
+            None => {
+                let mut self_ov = alloc::vec![];
+                self_ov.try_reserve(other_ov.len())?;
+                self.overflow.insert(self_ov)
+            }
+        };
         if self_ov.len() < other_ov.len() {
             self_ov.try_reserve(other_ov.len() - self_ov.len())?;
             self_ov.resize(other_ov.len(), 0);
@@ -5988,6 +6006,16 @@ mod tests {
             "final count mismatch, seed={seed}"
         );
         Ok(())
+    }
+
+    /// A failed reservation must leave the set unchanged. The index `usize::MAX`
+    /// needs about 2^61 bytes of overflow words, so the allocator refuses it.
+    #[test]
+    fn test_bitset_failed_set_keeps_set_empty() {
+        let mut mask: BitSet = BitSet::default();
+        assert!(mask.set(usize::MAX).is_err());
+        assert!(mask.is_empty());
+        assert_eq!(mask, BitSet::default());
     }
 
     #[test]
