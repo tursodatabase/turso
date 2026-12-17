@@ -44,6 +44,7 @@ use turso_pg_parser::sqlstate::SQLSTATE_DUPLICATE_OBJECT;
 use crate::catalog_table::catalog;
 use crate::catalog_writer::{CatalogWriter, Duplicates};
 use crate::classes::class_catalog;
+use crate::depends::{self, column_dependencies, Dependency, DependencyKind, ObjectAddress, Oid};
 use crate::error::sqlstate_error;
 use crate::indexes::NewIndex;
 use crate::namespace::namespace_oid;
@@ -745,6 +746,7 @@ fn emit_new_constraint(
         });
     }
     writer.insert(program, &row);
+    emit_new_constraint_dependencies(program, ctx.schema, &constraint, oid_reg, &regs)?;
     emit_catalog_apply(
         program,
         ConstraintCreated { constraint },
@@ -753,7 +755,71 @@ fn emit_new_constraint(
     Ok(())
 }
 
-/// Emits the deletion of the rows of the constraints with the oids `oids`.
+/// Emits the rows of pg_depend of the new constraint `constraint`, whose
+/// oid is in `oid_reg`. The registers of `regs` hold the other oids.
+fn emit_new_constraint_dependencies(
+    program: &mut ProgramBuilder,
+    schema: &Schema,
+    constraint: &Constraint,
+    oid_reg: usize,
+    regs: &OidRegs,
+) -> Result<()> {
+    let address = ObjectAddress::constraint(Oid::Register(oid_reg));
+    let index = ObjectAddress::relation(Oid::Register(regs.index));
+    let mut dependencies = Vec::new();
+    // The index of a PRIMARY KEY or UNIQUE constraint is a part of the
+    // constraint.
+    if matches!(
+        constraint.kind,
+        ConstraintKind::PrimaryKey | ConstraintKind::Unique
+    ) {
+        dependencies.push(Dependency {
+            dependent: index,
+            referenced: address,
+            kind: DependencyKind::Internal,
+        });
+    }
+    dependencies.extend(column_dependencies(
+        address,
+        Oid::Register(regs.table),
+        constraint.columns.clone(),
+        DependencyKind::Auto,
+    ));
+    if let Some(reference) = &constraint.reference {
+        dependencies.extend(column_dependencies(
+            address,
+            Oid::Register(regs.referenced_table),
+            reference.columns.clone(),
+            DependencyKind::Normal,
+        ));
+    }
+    depends::emit_dependencies(program, schema, dependencies)?;
+    if constraint.reference.is_none() {
+        return Ok(());
+    }
+    // A foreign key depends on the index of the key that it references.
+    // The register of the index holds 0 when the key has no index.
+    let no_index = program.allocate_label();
+    program.emit_insn(Insn::IfNot {
+        reg: regs.index,
+        target_pc: no_index,
+        jump_if_null: true,
+    });
+    depends::emit_dependencies(
+        program,
+        schema,
+        [Dependency {
+            dependent: address,
+            referenced: index,
+            kind: DependencyKind::Normal,
+        }],
+    )?;
+    program.preassign_label_to_next_insn(no_index);
+    Ok(())
+}
+
+/// Emits the deletion of the rows of the constraints with the oids `oids`,
+/// and of their rows in pg_depend.
 fn emit_drop_constraints(
     program: &mut ProgramBuilder,
     schema: &Schema,
@@ -768,6 +834,7 @@ fn emit_drop_constraints(
         let row = writer.seek_row(program, oid_reg, missing_row(*oid));
         writer.delete(program, &row);
     }
+    depends::emit_delete_dependencies_of(program, schema, i64::from(PgConstraint::OID), &oids)?;
     emit_catalog_apply(program, ConstraintsDropped { oids }, vec![]);
     Ok(())
 }

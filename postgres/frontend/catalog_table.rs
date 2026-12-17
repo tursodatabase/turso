@@ -22,6 +22,10 @@
 //! of the engine that read that table, and its unique indexes, thus see only
 //! rows that exist.
 //!
+//! A catalog without a unique index on integer columns, such as
+//! `pg_depend`, has no key. A statement cannot delete or replace a built-in
+//! row of such a catalog, and every query reads all its rows.
+//!
 //! Only some rows can be written (see [`Catalog::is_writable`]): a row of a
 //! pinned object cannot, and neither can a built-in row whose oid is that of
 //! another object in another release of PostgreSQL. A tombstone therefore
@@ -55,8 +59,8 @@ use turso_ext::{
 };
 use turso_pg_catalog::{
     is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgConstraint,
-    PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace, PgPolicy, PgSequence, RowObject,
-    RowSink,
+    PgDepend, PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace, PgPolicy, PgSequence,
+    RowObject, RowSink,
 };
 use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
 
@@ -83,7 +87,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 9]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 10]> = LazyLock::new(|| {
     [
         // CREATE SCHEMA and DROP SCHEMA write it, and the schema loader
         // reads it.
@@ -112,6 +116,11 @@ static CATALOG_TABLES: LazyLock<[Catalog; 9]> = LazyLock::new(|| {
         // The statements that create and drop a table, add a constraint or
         // drop a column write it, and the load of the schema state reads it.
         Catalog::of::<PgConstraint>(),
+        // The statements that create and drop a table, an index, a
+        // constraint, a column default, a view or an owned sequence write
+        // it, and the load of the schema state reads the owner of each
+        // sequence.
+        Catalog::of::<PgDepend>(),
     ]
 });
 
@@ -212,7 +221,7 @@ impl Catalog {
         let readers = table.columns().iter().map(BuiltinReader::of).collect();
         let key = C::ROWS.key_columns();
         assert!(
-            (1..=TOMBSTONE_KEY_COLUMNS).contains(&key.len()),
+            key.len() <= TOMBSTONE_KEY_COLUMNS,
             "a tombstone holds the key of a row of {}",
             C::NAME
         );
@@ -223,7 +232,7 @@ impl Catalog {
             ObjectCatalog::Column(column) => vec![object.oid_column, column],
         };
         assert!(
-            object_columns.iter().all(|column| key.contains(column)),
+            key.is_empty() || object_columns.iter().all(|column| key.contains(column)),
             "the key of {} has the columns of the object of a row",
             C::NAME
         );
@@ -256,7 +265,10 @@ impl Catalog {
             create_sql,
             select_sql,
         };
-        catalog.deletable = (0..C::ROWS.len())
+        // A tombstone names a built-in row by its key, so a catalog without
+        // a key has none.
+        let deletable = if key.is_empty() { 0 } else { C::ROWS.len() };
+        catalog.deletable = (0..deletable)
             .filter(|&index| {
                 let mut row = Vec::new();
                 C::ROWS.row(index, &mut ValueRow(&mut row));
