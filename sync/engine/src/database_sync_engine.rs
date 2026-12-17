@@ -1592,8 +1592,10 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
             ..
         }) = synced_revision
         {
-            // sync WAL from the remote in case of bootstrap - all subsequent initializations will be fast
-            db.pull_changes_from_remote(coro).await?;
+            // sync WAL from the remote in case of bootstrap - all subsequent initializations will be fast.
+            // Long-polling is disabled: connect() must not wait for future changes.
+            let changes = db.wait_changes_from_remote_inner(coro, None).await?;
+            db.apply_changes_from_remote(coro, changes).await?;
         }
         // An MVCC bootstrap serves the last durable generation base so commits
         // since the last natural checkpoint exist only in the retained
