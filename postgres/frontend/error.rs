@@ -555,6 +555,7 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         || msg.contains("table not found")
         || msg.starts_with("no such object")
         || (msg.starts_with("table ") && msg.contains(" is not in FROM clause"))
+        || msg.starts_with("missing FROM-clause entry for table \"")
     {
         SQLSTATE_UNDEFINED_TABLE
     } else if msg.contains("no such column")
@@ -580,6 +581,10 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         SQLSTATE_FEATURE_NOT_SUPPORTED
     } else if msg.contains("already exists") {
         SQLSTATE_DUPLICATE_TABLE
+    } else if msg.starts_with("table reference \"") && msg.ends_with("\" is ambiguous") {
+        SQLSTATE_AMBIGUOUS_ALIAS
+    } else if msg.starts_with("table name \"") && msg.ends_with("\" specified more than once") {
+        SQLSTATE_DUPLICATE_ALIAS
     } else if msg.starts_with("ambiguous column name") || msg.ends_with("\" is ambiguous") {
         SQLSTATE_AMBIGUOUS_COLUMN
     } else if msg.starts_with("misuse of aggregate")
@@ -931,6 +936,18 @@ mod tests {
             ("column \"c\" does not exist", SQLSTATE_UNDEFINED_COLUMN),
             ("function f does not exist", SQLSTATE_UNDEFINED_FUNCTION),
             ("there is no parameter $1", SQLSTATE_UNDEFINED_PARAMETER),
+            (
+                "table reference \"u\" is ambiguous",
+                SQLSTATE_AMBIGUOUS_ALIAS,
+            ),
+            (
+                "table name \"u\" specified more than once",
+                SQLSTATE_DUPLICATE_ALIAS,
+            ),
+            (
+                "missing FROM-clause entry for table \"u\"",
+                SQLSTATE_UNDEFINED_TABLE,
+            ),
             (
                 "window functions are not allowed in policy expressions",
                 SQLSTATE_WINDOWING_ERROR,
