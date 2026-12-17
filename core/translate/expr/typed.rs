@@ -42,9 +42,6 @@ pub(crate) fn assert_no_engine_code(expr: &ast::Expr) {
         | ast::Expr::Parenthesized(_)
         | ast::Expr::Raise(..)
         | ast::Expr::Default
-        | ast::Expr::Subscript { .. }
-        | ast::Expr::TypedConst { .. }
-        | ast::Expr::TypedCall { .. }
         // Name binding and the planner replace these before the code
         // generator reads the expression.
         | ast::Expr::Id(_)

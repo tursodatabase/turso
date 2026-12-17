@@ -116,11 +116,6 @@ macro_rules! define_walk_expr {
                                     stack.push(WalkItem::Expr(arg));
                                 }
                             }
-                            ast::Expr::TypedCall { args, .. } => {
-                                for arg in args.$iter().rev() {
-                                    stack.push(WalkItem::Expr(arg));
-                                }
-                            }
                             ast::Expr::Typed(typed) => {
                                 let first = stack.len();
                                 $typed_children(typed, &mut |child| {
@@ -377,11 +372,6 @@ pub(crate) fn for_each_child_mut(
             }
             if let Some(over) = &mut filter_over.over_clause {
                 over_clause(over, visit)?;
-            }
-        }
-        ast::Expr::TypedCall { args, .. } => {
-            for arg in args.iter_mut() {
-                visit(arg)?;
             }
         }
         ast::Expr::Typed(typed) => typed.for_each_child_mut(&mut |child| visit(child))?,
@@ -746,12 +736,6 @@ pub(crate) fn expr_contains_function(
                 }
                 None
             }
-            ast::Expr::TypedCall {
-                function,
-                args,
-                result: _result,
-                comparison: _comparison,
-            } => Some(catalog.resolve_function_id(*function, args.len())?),
             _ => None,
         };
 

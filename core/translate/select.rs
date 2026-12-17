@@ -1792,13 +1792,17 @@ fn exists_drops_result_columns(
 // as 0. Turso does not fold LIMIT, so only the literal 0 counts. Constant
 // folding in the planner would replace this check.
 fn limit_is_not_positive_constant(limit: &Expr, resolver: &Resolver<'_>) -> bool {
-    if let Expr::Literal(ast::Literal::Numeric(value))
-    | Expr::TypedConst {
-        value: ast::Literal::Numeric(value),
-        ..
-    } = limit
-    {
+    if let Expr::Literal(ast::Literal::Numeric(value)) = limit {
         return value.parse::<i64>().is_ok_and(|value| value <= 0);
+    }
+    if let Expr::Typed(typed) = limit {
+        if let ast::Typed::Const {
+            value: ast::Datum::Integer(value),
+            ..
+        } = typed.as_ref()
+        {
+            return *value <= 0;
+        }
     }
     !limit.is_constant(resolver)
 }

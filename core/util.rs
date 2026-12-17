@@ -755,38 +755,6 @@ fn exprs_match(
             exprs_match(expr1, expr2, operands_can_swap, self_table)
         }
         (Expr::Literal(lit1), Expr::Literal(lit2)) => check_literal_equivalency(lit1, lit2),
-        (
-            Expr::TypedConst {
-                value: value1,
-                ty: ty1,
-            },
-            Expr::TypedConst {
-                value: value2,
-                ty: ty2,
-            },
-        ) => ty1 == ty2 && check_literal_equivalency(value1, value2),
-        (
-            Expr::TypedCall {
-                function: function1,
-                args: args1,
-                result: result1,
-                comparison: _comparison1,
-            },
-            Expr::TypedCall {
-                function: function2,
-                args: args2,
-                result: result2,
-                comparison: _comparison2,
-            },
-        ) => {
-            function1 == function2
-                && result1 == result2
-                && args1.len() == args2.len()
-                && args1
-                    .iter()
-                    .zip(args2)
-                    .all(|(a1, a2)| exprs_match(a1, a2, operands_can_swap, self_table))
-        }
         // Two typed nodes are the same expression when they are the same
         // node. Typed nodes have no spelling that varies: the dialect wrote
         // them from the catalog.

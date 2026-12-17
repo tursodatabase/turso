@@ -95,11 +95,13 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
             get_expr_affinity(first_column, metadata)
         }
         // Literals have NO affinity in SQLite.
-        ast::Expr::Literal(_) | ast::Expr::TypedConst { .. } => Affinity::None,
-        ast::Expr::Register {
-            register: reg,
-            custom_type: _custom_type,
-        } => metadata.register_affinity(*reg).unwrap_or(Affinity::None),
+        ast::Expr::Literal(_) => Affinity::None,
+        ast::Expr::Typed(_) | ast::Expr::Unresolved(_) => {
+            crate::translate::expr::engine_rule_on_dialect_node("affinity rules", expr.into())
+        }
+        ast::Expr::Register { register: reg } => {
+            metadata.register_affinity(*reg).unwrap_or(Affinity::None)
+        }
         ast::Expr::SubqueryResult {
             subquery_id,
             query_type:
@@ -122,7 +124,6 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
         | ast::Expr::FieldAccess { .. }
         | ast::Expr::FunctionCall { .. }
         | ast::Expr::FunctionCallStar { .. }
-        | ast::Expr::TypedCall { .. }
         | ast::Expr::Id(_)
         | ast::Expr::InList { .. }
         | ast::Expr::InSelect { .. }
@@ -154,12 +155,12 @@ pub(crate) fn expr_data_type(expr: &ast::Expr, metadata: &impl ExprProperties) -
         ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => {
             expr_data_type(exprs.first().unwrap(), metadata)
         }
+        // A literal's storage class is its data type; reuse the literal->Value
+        // inference rather than re-deriving the class from the AST here.
         ast::Expr::Typed(_) | ast::Expr::Unresolved(_) => {
             crate::translate::expr::engine_rule_on_dialect_node("storage class rules", expr.into())
         }
-        // A literal's storage class is its data type; reuse the literal->Value
-        // inference rather than re-deriving the class from the AST here.
-        ast::Expr::Literal(lit) | ast::Expr::TypedConst { value: lit, .. } => {
+        ast::Expr::Literal(lit) => {
             match literal_default_value(lit).map(|v| v.value_type()) {
                 Ok(ValueType::Null) => StorageClassMask::from_null(),
                 Ok(ValueType::Text) => StorageClassMask::from_text(),
@@ -175,7 +176,6 @@ pub(crate) fn expr_data_type(expr: &ast::Expr, metadata: &impl ExprProperties) -
         // TK_FUNCTION.
         ast::Expr::FunctionCall { .. }
         | ast::Expr::FunctionCallStar { .. }
-        | ast::Expr::TypedCall { .. }
         | ast::Expr::AggregateOfEnclosingQuery { .. }
         | ast::Expr::MergedColumn(_)
         | ast::Expr::Parameter(_) => StorageClassMask::all(),

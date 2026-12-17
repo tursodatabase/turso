@@ -1572,9 +1572,7 @@ fn for_each_operand<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
         Expr::Typed(_) | Expr::Unresolved(_) => {
             crate::translate::expr::engine_rule_on_dialect_node("collation rules", expr.into())
         }
-        Expr::FunctionCall { args, .. } | Expr::TypedCall { args, .. } => {
-            args.iter().for_each(|arg| f(arg))
-        }
+        Expr::FunctionCall { args, .. } => args.iter().for_each(|arg| f(arg)),
         Expr::AggregateOfEnclosingQuery { call, .. } => f(call),
         Expr::InList { lhs, rhs, .. } => {
             f(lhs);
@@ -1612,7 +1610,6 @@ fn for_each_operand<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
         | Expr::FunctionCallStar { .. }
         | Expr::Id(_)
         | Expr::Literal(_)
-        | Expr::TypedConst { .. }
         | Expr::Name(_)
         | Expr::Qualified(..)
         | Expr::Subquery(_)

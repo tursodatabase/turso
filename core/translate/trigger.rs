@@ -479,7 +479,6 @@ impl CrossDbCheckCtx<'_> {
                 | ast::Expr::FieldAccess { .. }
                 | ast::Expr::FunctionCall { .. }
                 | ast::Expr::FunctionCallStar { .. }
-                | ast::Expr::TypedCall { .. }
                 | ast::Expr::Typed(_)
                 | ast::Expr::Unresolved(_)
                 | ast::Expr::MergedColumn(..)
@@ -490,7 +489,6 @@ impl CrossDbCheckCtx<'_> {
                 | ast::Expr::IsNull(..)
                 | ast::Expr::Like { .. }
                 | ast::Expr::Literal(..)
-                | ast::Expr::TypedConst { .. }
                 | ast::Expr::Name(..)
                 | ast::Expr::NotNull(..)
                 | ast::Expr::Parenthesized(..)

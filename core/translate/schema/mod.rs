@@ -561,11 +561,6 @@ fn validate_check_types_in_expr(
                 validate_check_types_in_expr(arg, columns, resolver)?;
             }
         }
-        ast::Expr::TypedCall { args, .. } => {
-            for arg in args {
-                validate_check_types_in_expr(arg, columns, resolver)?;
-            }
-        }
         // The dialect typed the expression, so it checked the types.
         ast::Expr::Typed(_) => {}
         ast::Expr::Unresolved(_) => unreachable!("name binding replaces each unresolved node"),
@@ -588,7 +583,6 @@ fn validate_check_types_in_expr(
         | ast::Expr::Qualified(_, _)
         | ast::Expr::DoublyQualified(_, _, _)
         | ast::Expr::Literal(_)
-        | ast::Expr::TypedConst { .. }
         | ast::Expr::Parameter(_)
         | ast::Expr::Register { .. }
         | ast::Expr::AggregateOfEnclosingQuery { .. }

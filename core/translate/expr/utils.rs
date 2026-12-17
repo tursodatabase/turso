@@ -77,25 +77,8 @@ pub fn as_comparison(expr: &ast::Expr) -> Option<(&ast::Expr, ast::Operator, &as
         ast::Expr::Binary(lhs, operator, rhs) if operator.is_comparison() => {
             Some((lhs.as_ref(), *operator, rhs.as_ref()))
         }
-        _ => typed_comparison(expr),
+        _ => None,
     }
-}
-
-/// The arguments and the comparison of a typed call that records one.
-fn typed_comparison(expr: &ast::Expr) -> Option<(&ast::Expr, ast::Operator, &ast::Expr)> {
-    let ast::Expr::TypedCall {
-        function: _function,
-        args,
-        result: _result,
-        comparison: Some(operator),
-    } = expr
-    else {
-        return None;
-    };
-    let [lhs, rhs] = args.as_slice() else {
-        unreachable!("a typed call with a comparison has two arguments");
-    };
-    Some((lhs.as_ref(), *operator, rhs.as_ref()))
 }
 
 /// The operator, the two operands and the collation that the function of the

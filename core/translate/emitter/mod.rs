@@ -2048,11 +2048,7 @@ pub(crate) fn emit_limit_counter(
     resolver: &Resolver,
 ) -> Result<()> {
     match limit {
-        Expr::Literal(Literal::Numeric(n))
-        | Expr::TypedConst {
-            value: Literal::Numeric(n),
-            ..
-        } => match parse_numeric_literal(n)? {
+        Expr::Literal(Literal::Numeric(n)) => match parse_numeric_literal(n)? {
             crate::types::Value::Numeric(crate::Numeric::Integer(value)) => {
                 program.add_comment(program.offset(), "LIMIT counter");
                 program.emit_insn(Insn::Integer {
@@ -2104,11 +2100,7 @@ pub(crate) fn emit_offset_counter(
     resolver: &Resolver,
 ) -> Result<usize> {
     match offset {
-        Expr::Literal(Literal::Numeric(n))
-        | Expr::TypedConst {
-            value: Literal::Numeric(n),
-            ..
-        } => match parse_numeric_literal(n)? {
+        Expr::Literal(Literal::Numeric(n)) => match parse_numeric_literal(n)? {
             crate::types::Value::Numeric(crate::Numeric::Integer(value)) => {
                 program.emit_insn(Insn::Integer {
                     value,
