@@ -30,6 +30,60 @@ pub(super) fn translate_between_expr(
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
+    let ast::Expr::Between { not, .. } = between_expr else {
+        unreachable!("translate_between_expr expects Expr::Between");
+    };
+    let (between_resolver, lower, upper) =
+        between_comparison_exprs(program, referenced_tables, between_expr, resolver)?;
+
+    let lower_reg = program.alloc_register();
+    binary_expr_shared(
+        program,
+        referenced_tables,
+        &lower,
+        lower_reg,
+        resolver,
+        &between_resolver,
+        BinaryEmitMode::Value,
+    )?;
+    let upper_reg = program.alloc_register();
+    binary_expr_shared(
+        program,
+        referenced_tables,
+        &upper,
+        upper_reg,
+        resolver,
+        &between_resolver,
+        BinaryEmitMode::Value,
+    )?;
+
+    program.emit_insn(if *not {
+        Insn::Or {
+            lhs: lower_reg,
+            rhs: upper_reg,
+            dest: target_register,
+        }
+    } else {
+        Insn::And {
+            lhs: lower_reg,
+            rhs: upper_reg,
+            dest: target_register,
+        }
+    });
+
+    Ok(target_register)
+}
+
+/// Translates the left side of a BETWEEN once, and returns the two
+/// comparisons that make up the BETWEEN together with the resolver that
+/// holds the left-side registers. Both comparisons use that resolver for the
+/// left side, so the left side does not run again.
+pub(super) fn between_comparison_exprs<'a>(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    between_expr: &ast::Expr,
+    resolver: &Resolver<'a>,
+) -> Result<(Resolver<'a>, ast::Expr, ast::Expr)> {
     let ast::Expr::Between {
         lhs,
         not,
@@ -37,7 +91,7 @@ pub(super) fn translate_between_expr(
         end,
     } = between_expr
     else {
-        unreachable!("translate_between_expr expects Expr::Between");
+        unreachable!("between_comparison_exprs expects Expr::Between");
     };
 
     let lhs_len = expr_vector_size(lhs)?;
@@ -55,18 +109,10 @@ pub(super) fn translate_between_expr(
         between_resolver.cache_expr_reg(std::borrow::Cow::Owned(component), lhs_reg + idx);
     }
 
-    let (lower_op, upper_op, combine_op) = if *not {
-        (
-            ast::Operator::Less,
-            ast::Operator::Greater,
-            ast::Operator::Or,
-        )
+    let (lower_op, upper_op) = if *not {
+        (ast::Operator::Less, ast::Operator::Greater)
     } else {
-        (
-            ast::Operator::GreaterEquals,
-            ast::Operator::LessEquals,
-            ast::Operator::And,
-        )
+        (ast::Operator::GreaterEquals, ast::Operator::LessEquals)
     };
     // The dialect can cast the left side differently for each comparison.
     // Build each comparison with that cast; the left side still comes from
@@ -85,43 +131,8 @@ pub(super) fn translate_between_expr(
         )
     };
     let lower = ast::Expr::Binary(Box::new(lower_lhs), lower_op, start.clone());
-    let lower_reg = program.alloc_register();
-    binary_expr_shared(
-        program,
-        referenced_tables,
-        &lower,
-        lower_reg,
-        resolver,
-        &between_resolver,
-        BinaryEmitMode::Value,
-    )?;
     let upper = ast::Expr::Binary(Box::new(upper_lhs), upper_op, end.clone());
-    let upper_reg = program.alloc_register();
-    binary_expr_shared(
-        program,
-        referenced_tables,
-        &upper,
-        upper_reg,
-        resolver,
-        &between_resolver,
-        BinaryEmitMode::Value,
-    )?;
-
-    program.emit_insn(match combine_op {
-        ast::Operator::And => Insn::And {
-            lhs: lower_reg,
-            rhs: upper_reg,
-            dest: target_register,
-        },
-        ast::Operator::Or => Insn::Or {
-            lhs: lower_reg,
-            rhs: upper_reg,
-            dest: target_register,
-        },
-        _ => unreachable!("BETWEEN combine operator must be AND/OR"),
-    });
-
-    Ok(target_register)
+    Ok((between_resolver, lower, upper))
 }
 
 #[instrument(skip_all, level = Level::DEBUG)]

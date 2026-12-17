@@ -379,31 +379,9 @@ pub fn translate_condition_expr(
     }
     match expr {
         ast::Expr::Binary(lhs, ast::Operator::And, rhs) => {
-            // In a binary AND, never jump to the parent 'jump_target_when_true' label on the first condition, because
-            // the second condition MUST also be true. Instead we instruct the child expression to jump to a local
-            // true label.
-            // A NULL left side goes to the NULL target only when that is the
-            // false target. Otherwise the right side decides between false
-            // and NULL, as with SQLite's jumpIfNull^SQLITE_JUMPIFNULL.
-            let jump_target_when_true = program.allocate_label();
-            let null_is_false = condition_metadata.jump_target_when_null
-                == condition_metadata.jump_target_when_false;
-            translate_condition_expr(
-                program,
-                referenced_tables,
-                lhs,
-                ConditionMetadata {
-                    jump_if_condition_is_true: false,
-                    jump_target_when_true,
-                    jump_target_when_null: if null_is_false {
-                        condition_metadata.jump_target_when_false
-                    } else {
-                        jump_target_when_true
-                    },
-                    ..condition_metadata
-                },
-                resolver,
-            )?;
+            let (jump_target_when_true, lhs_metadata) =
+                and_lhs_metadata(program, condition_metadata);
+            translate_condition_expr(program, referenced_tables, lhs, lhs_metadata, resolver)?;
             program.preassign_label_to_next_insn(jump_target_when_true);
             translate_condition_expr(
                 program,
@@ -414,33 +392,9 @@ pub fn translate_condition_expr(
             )
         }
         ast::Expr::Binary(lhs, ast::Operator::Or, rhs) => {
-            // In a binary OR, never jump to the parent 'jump_target_when_false' or
-            // 'jump_target_when_null' label on the first condition, because the second
-            // condition CAN also be true. Instead we instruct the child expression to
-            // jump to a local false label so the right side of OR gets evaluated.
-            // This is critical for cases like `x IN (NULL, 3) OR b` where the left side
-            // evaluates to NULL — we must still evaluate the right side.
-            // When the NULL target is the true target, a NULL left side goes
-            // there at once, because the OR is then true or NULL.
-            let jump_target_when_false = program.allocate_label();
-            let null_is_true = condition_metadata.jump_target_when_null
-                == condition_metadata.jump_target_when_true;
-            translate_condition_expr(
-                program,
-                referenced_tables,
-                lhs,
-                ConditionMetadata {
-                    jump_if_condition_is_true: true,
-                    jump_target_when_false,
-                    jump_target_when_null: if null_is_true {
-                        condition_metadata.jump_target_when_true
-                    } else {
-                        jump_target_when_false
-                    },
-                    ..condition_metadata
-                },
-                resolver,
-            )?;
+            let (jump_target_when_false, lhs_metadata) =
+                or_lhs_metadata(program, condition_metadata);
+            translate_condition_expr(program, referenced_tables, lhs, lhs_metadata, resolver)?;
             program.preassign_label_to_next_insn(jump_target_when_false);
             translate_condition_expr(
                 program,
@@ -609,17 +563,13 @@ fn translate_leaf_condition_expr(
         ast::Expr::Raise(_, _) => {
             crate::bail_parse_error!("RAISE in WHERE clause is not supported");
         }
-        ast::Expr::Between { .. } => {
-            let between_result_reg = program.alloc_register();
-            translate_between_expr(
-                program,
-                Some(referenced_tables),
-                expr,
-                between_result_reg,
-                resolver,
-            )?;
-            emit_cond_jump(program, condition_metadata, between_result_reg);
-        }
+        ast::Expr::Between { .. } => translate_between_condition(
+            program,
+            referenced_tables,
+            expr,
+            condition_metadata,
+            resolver,
+        )?,
         ast::Expr::Parameter(_) => {
             let reg = program.alloc_register();
             translate_expr(program, Some(referenced_tables), expr, reg, resolver)?;
@@ -823,4 +773,105 @@ fn translate_leaf_condition_expr(
         }
     }
     Ok(())
+}
+
+/// Translates a BETWEEN condition with the jumps of the equal AND or OR
+/// expression, as SQLite does. When the lower comparison decides the result,
+/// the upper comparison does not run, so its errors and side effects do not
+/// happen. For example, `x BETWEEN lo AND hi` does not evaluate `hi` when
+/// `x >= lo` is false.
+fn translate_between_condition(
+    program: &mut ProgramBuilder,
+    referenced_tables: &TableReferences,
+    between_expr: &ast::Expr,
+    condition_metadata: ConditionMetadata,
+    resolver: &Resolver,
+) -> Result<()> {
+    let ast::Expr::Between { not, .. } = between_expr else {
+        unreachable!("translate_between_condition expects Expr::Between");
+    };
+    let (between_resolver, lower, upper) =
+        between_comparison_exprs(program, Some(referenced_tables), between_expr, resolver)?;
+    // BETWEEN is `x >= lo AND x <= hi`, and NOT BETWEEN is
+    // `x < lo OR x > hi`.
+    let (next_label, lower_metadata) = if *not {
+        or_lhs_metadata(program, condition_metadata)
+    } else {
+        and_lhs_metadata(program, condition_metadata)
+    };
+    let lower_reg = program.alloc_register();
+    binary_expr_shared(
+        program,
+        Some(referenced_tables),
+        &lower,
+        lower_reg,
+        resolver,
+        &between_resolver,
+        BinaryEmitMode::Condition(lower_metadata),
+    )?;
+    program.preassign_label_to_next_insn(next_label);
+    let upper_reg = program.alloc_register();
+    binary_expr_shared(
+        program,
+        Some(referenced_tables),
+        &upper,
+        upper_reg,
+        resolver,
+        &between_resolver,
+        BinaryEmitMode::Condition(condition_metadata),
+    )?;
+    Ok(())
+}
+
+/// The label and the metadata for the left side of an AND or a BETWEEN. The
+/// left side jumps to a local true label when it is true, because the right
+/// side can still be false. A NULL left side goes to the NULL target only
+/// when that is the false target. Otherwise the right side decides between
+/// false and NULL, as with SQLite's jumpIfNull^SQLITE_JUMPIFNULL.
+fn and_lhs_metadata(
+    program: &mut ProgramBuilder,
+    condition_metadata: ConditionMetadata,
+) -> (BranchOffset, ConditionMetadata) {
+    let jump_target_when_true = program.allocate_label();
+    let null_is_false =
+        condition_metadata.jump_target_when_null == condition_metadata.jump_target_when_false;
+    (
+        jump_target_when_true,
+        ConditionMetadata {
+            jump_if_condition_is_true: false,
+            jump_target_when_true,
+            jump_target_when_null: if null_is_false {
+                condition_metadata.jump_target_when_false
+            } else {
+                jump_target_when_true
+            },
+            ..condition_metadata
+        },
+    )
+}
+
+/// The label and the metadata for the left side of an OR or a NOT BETWEEN.
+/// The left side jumps to a local false label when it is false, because the
+/// right side can still be true. When the NULL target is the true target, a
+/// NULL left side goes there at once, because the OR is then true or NULL.
+fn or_lhs_metadata(
+    program: &mut ProgramBuilder,
+    condition_metadata: ConditionMetadata,
+) -> (BranchOffset, ConditionMetadata) {
+    let jump_target_when_false = program.allocate_label();
+    let null_is_true =
+        condition_metadata.jump_target_when_null == condition_metadata.jump_target_when_true;
+    (
+        jump_target_when_false,
+        ConditionMetadata {
+            jump_if_condition_is_true: true,
+            jump_target_when_false,
+            jump_target_when_null: if null_is_true {
+                condition_metadata.jump_target_when_true
+            } else {
+                jump_target_when_false
+            },
+            ..condition_metadata
+        },
+    )
 }

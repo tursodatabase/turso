@@ -85,3 +85,29 @@ expect {
 snapshot between_nondeterministic_lhs_and_bound {
     SELECT id FROM t WHERE random() BETWEEN lo AND random();
 }
+
+# The upper bound does not run when the lower comparison decides the result,
+# as in SQLite's AND and OR. abs(-9223372036854775808) raises integer overflow,
+# so the rows that skip it must not raise an error.
+setup short_circuit_schema {
+    CREATE TABLE s (id INTEGER PRIMARY KEY, a INTEGER, lo INTEGER, b INTEGER);
+    INSERT INTO s VALUES (1, 1, 5, -9223372036854775807 - 1), (2, 2, 1, 0);
+}
+
+@setup short_circuit_schema
+test between_lower_false_skips_upper_bound {
+    SELECT count(*) FROM s
+    WHERE (SELECT a FROM s AS inner_s WHERE inner_s.id = s.id) BETWEEN lo AND abs(b);
+}
+expect {
+    0
+}
+
+@setup short_circuit_schema
+test not_between_lower_true_skips_upper_bound {
+    SELECT count(*) FROM s
+    WHERE (SELECT a FROM s AS inner_s WHERE inner_s.id = s.id) NOT BETWEEN lo AND abs(b);
+}
+expect {
+    2
+}
