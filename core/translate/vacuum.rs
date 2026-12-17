@@ -35,7 +35,8 @@ pub fn translate_vacuum(
     let schema_name = schema_name.map_or_else(|| "main".to_string(), |n| n.as_str().to_string());
     match into {
         Some(dest_expr) => {
-            if connection.get_database_id_by_name(&schema_name)? == TEMP_DB_ID {
+            let source_db_id = connection.get_database_id_by_name(&schema_name)?;
+            if source_db_id == TEMP_DB_ID {
                 return Ok(());
             }
             let mut dest_expr = dest_expr.clone();
@@ -74,6 +75,9 @@ pub fn translate_vacuum(
             }
             let dest_reg = program.alloc_register();
             translate_expr(program, None, &dest_expr, dest_reg, resolver)?;
+            // The statements that VacuumInto runs to read the source are nested, so they do
+            // not start a transaction. This one must, before VacuumInto reads anything.
+            program.begin_read_on_database(source_db_id, resolver)?;
             program.emit_insn(Insn::VacuumInto {
                 schema_name,
                 dest_reg,
