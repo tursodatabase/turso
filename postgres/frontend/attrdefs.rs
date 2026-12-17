@@ -214,12 +214,14 @@ pub(crate) fn column_defaults(schema: &Schema) -> Option<&ColumnDefaults> {
     schema_state(schema).map(|state| state.defaults.as_ref())
 }
 
-/// Emits the insert of a row for each column of `table` that has a default.
-/// `table_oid_reg` holds the oid of the table, which the statement creates.
+/// Emits the insert of a row for each column of `table`, a new table of
+/// `namespace`, that has a default. `table_oid_reg` holds the oid of the
+/// table, which the statement creates.
 pub(crate) fn emit_new_table_defaults(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     table_oid_reg: usize,
+    namespace: NamespaceId,
     table: &BTreeTable,
 ) -> Result<()> {
     let mut column_numbers = default_column_numbers(table).peekable();
@@ -228,18 +230,27 @@ pub(crate) fn emit_new_table_defaults(
     }
     let writer = CatalogWriter::open_existing(program, ctx.schema, catalog::<PgAttrdef>())?;
     for column_number in column_numbers {
-        emit_new_default(program, ctx, &writer, table_oid_reg, table, column_number)?;
+        emit_new_default(
+            program,
+            ctx,
+            &writer,
+            table_oid_reg,
+            namespace,
+            table,
+            column_number,
+        )?;
     }
     Ok(())
 }
 
 /// Emits the insert of the row of the default of the last column of
 /// `table`, the column that the statement adds, when it has one.
-/// `table_oid` is the oid of the table.
+/// `table_oid` is the oid of the table, a table of `namespace`.
 pub(crate) fn emit_added_column_default(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     table_oid: i64,
+    namespace: NamespaceId,
     table: &BTreeTable,
 ) -> Result<()> {
     let column_number = table.columns().len() as i64;
@@ -249,7 +260,15 @@ pub(crate) fn emit_added_column_default(
     let writer = CatalogWriter::open_existing(program, ctx.schema, catalog::<PgAttrdef>())?;
     let table_oid_reg = program.alloc_register();
     program.emit_int(table_oid, table_oid_reg);
-    emit_new_default(program, ctx, &writer, table_oid_reg, table, column_number)
+    emit_new_default(
+        program,
+        ctx,
+        &writer,
+        table_oid_reg,
+        namespace,
+        table,
+        column_number,
+    )
 }
 
 /// Emits the deletion of the rows of the defaults of the table with the
@@ -434,6 +453,7 @@ fn emit_new_default(
     ctx: &CmdContext<'_>,
     writer: &CatalogWriter,
     table_oid_reg: usize,
+    namespace: NamespaceId,
     table: &BTreeTable,
     column_number: i64,
 ) -> Result<()> {
@@ -453,9 +473,7 @@ fn emit_new_default(
         referenced: ObjectAddress::column(Oid::Register(table_oid_reg), column_number),
         kind: DependencyKind::Auto,
     };
-    let expression = default_expression(table, column_number)
-        .expect("a column with a row in pg_attrdef has an expression");
-    let names = crate::deparse::relations_referenced(ctx.connection, expression)
+    let names = crate::catalog::default_relations_referenced(ctx, namespace, table, column_number)?
         .into_iter()
         .map(|relation_oid| Dependency {
             dependent: address,

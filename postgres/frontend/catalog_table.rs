@@ -62,12 +62,12 @@ use turso_core::{
 use turso_ext::{
     ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode,
 };
+use turso_pg_catalog::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
 use turso_pg_catalog::{
     is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgConstraint,
     PgDepend, PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace, PgPolicy, PgSequence,
     PgType, RowObject, RowSink,
 };
-use turso_pg_catalog::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
 use turso_sqlite::SqliteDialect;
 
 use crate::catalog_columns::{catalog_schema, stored_table_sql, typed_columns, ColumnInput};

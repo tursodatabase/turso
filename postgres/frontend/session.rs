@@ -31,18 +31,17 @@ use turso_core::{
     Connection, IOResult, LimboError, Qualifier, RemovalScope, Result, Statement, StepResult, Value,
 };
 use turso_core::{DependentObject, NamespaceId, NamespaceRef};
-use turso_pg_parser::cmdtag::CommandTag;
-use turso_pg_parser::foreign_key_tables;
-use turso_pg_parser::prepared::{PgExecuteStmt, PgPrepareStmt};
 use turso_pg_catalog::errcodes::{
     ERRCODE_ACTIVE_SQL_TRANSACTION, ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
     ERRCODE_DUPLICATE_SCHEMA, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE,
     ERRCODE_INVALID_NAME, ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_INVALID_SCHEMA_NAME,
-    ERRCODE_IO_ERROR, ERRCODE_NO_ACTIVE_SQL_TRANSACTION,
-    ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_READ_ONLY_SQL_TRANSACTION,
-    ERRCODE_RESERVED_NAME, ERRCODE_UNDEFINED_FILE, ERRCODE_UNDEFINED_TABLE,
-    ERRCODE_WRONG_OBJECT_TYPE,
+    ERRCODE_IO_ERROR, ERRCODE_NO_ACTIVE_SQL_TRANSACTION, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+    ERRCODE_READ_ONLY_SQL_TRANSACTION, ERRCODE_RESERVED_NAME, ERRCODE_UNDEFINED_FILE,
+    ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
 };
+use turso_pg_parser::cmdtag::CommandTag;
+use turso_pg_parser::foreign_key_tables;
+use turso_pg_parser::prepared::{PgExecuteStmt, PgPrepareStmt};
 use turso_pg_parser::translator::{
     create_table_if_not_exists_name, execution_takes_snapshot, frontend_stmt, is_drop_matview,
     is_information_schema_view, is_tx_exit_stmt, lock_table_names, set_transaction_access_mode,
@@ -1130,9 +1129,7 @@ fn check_execute_argument_functions(
 fn check_prepare(pg_conn: &Arc<PgConnectionInner>, stmt: &PgPrepareStmt) -> Result<()> {
     match prepare_statement_inner(pg_conn, &stmt.query, &stmt.parameter_types) {
         Ok(_) => Ok(()),
-        Err(error) if crate::error::sqlstate(&error) == ERRCODE_READ_ONLY_SQL_TRANSACTION => {
-            Ok(())
-        }
+        Err(error) if crate::error::sqlstate(&error) == ERRCODE_READ_ONLY_SQL_TRANSACTION => Ok(()),
         Err(error) => Err(error),
     }
 }

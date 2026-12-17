@@ -30,18 +30,18 @@ use turso_core::{
 };
 use turso_core::{AnalyzedExpression, Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
-use turso_pg_catalog::{
-    CatalogTable, PgAttrdef, PgClass, PgConstraint, PgDatabase, PgDepend, PgDescription, PgEnum,
-    PgIndex, PgInitPrivs, PgNamespace, PgPolicy, PgSequence, PgType,
-};
-use turso_pg_parser::quote_identifier;
-use turso_pg_parser::role_keyword::RoleKeyword;
 use turso_pg_catalog::errcodes::{
     ERRCODE_AMBIGUOUS_COLUMN, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_GROUPING_ERROR,
     ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INTERNAL_ERROR, ERRCODE_INVALID_COLUMN_REFERENCE,
     ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_OBJECT,
     ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
 };
+use turso_pg_catalog::{
+    CatalogTable, PgAttrdef, PgClass, PgConstraint, PgDatabase, PgDepend, PgDescription, PgEnum,
+    PgIndex, PgInitPrivs, PgNamespace, PgPolicy, PgSequence, PgType,
+};
+use turso_pg_parser::quote_identifier;
+use turso_pg_parser::role_keyword::RoleKeyword;
 
 use crate::error::{not_supported, sql_parse_error, sqlstate_error};
 use crate::ruleutils::{print_stored_expression, PrintMode};
@@ -4229,34 +4229,61 @@ impl AttrdefEntry {
             AnalyzedExpression::Default(&self.table.columns()[position])
         }
     }
+}
 
-    /// The oids of the relations that the expression names by a constant
-    /// of type regclass, on which it depends (find_expr_references_walker).
-    fn relations_referenced(&self, conn: &Connection) -> Vec<i64> {
-        const REGCLASSOID: u32 = 2205;
-        // The load of the schema bound this expression with the same
-        // resolver, so it binds again.
-        let analyzed = crate::ruleutils::analyze(conn, self.namespace, self.what(), &self.default)
-            .expect("a stored expression that the load bound binds again");
-        let mut relations = vec![];
-        turso_core::walk_expr(&analyzed, &mut |node: &ast::Expr| {
-            if let ast::Expr::Typed(typed) = node {
-                if let ast::Typed::Const {
-                    value: ast::Datum::Integer(oid),
-                    ty,
-                    ..
-                } = &**typed
-                {
-                    if ty.id.0 == REGCLASSOID {
-                        relations.push(*oid);
-                    }
+/// The oids of the relations that the default or the generation expression
+/// of the column with the number `column_number` of `table` names by a
+/// constant of type regclass, each once, in the order of the expression.
+/// The default depends on them in pg_depend (find_expr_references_walker).
+/// `table` is the new form of a table of `namespace`, which the statement
+/// of `ctx` makes or changes, so the schema does not have the expression
+/// yet.
+pub(crate) fn default_relations_referenced(
+    ctx: &turso_core::CmdContext<'_>,
+    namespace: NamespaceId,
+    table: &BTreeTable,
+    column_number: i64,
+) -> Result<Vec<i64>> {
+    const REGCLASSOID: u32 = 2205;
+    let position = usize::try_from(column_number - 1).expect("a column number is positive");
+    let column = &table.columns()[position];
+    let Some(expr) = crate::attrdefs::default_expression(table, column_number) else {
+        return Ok(Vec::new());
+    };
+    let table_of_column;
+    let what = if column.default.is_none() {
+        // The table of a statement that creates it still has the prefix of
+        // its namespace in its name (CreateTable::table). The expression
+        // names the table as the schema will have it.
+        let mut named = table.clone();
+        let name = turso_core::namespace::demangle_name(true, table.name.as_str()).1;
+        named.name =
+            turso_core::schema::ident::Ident::with_rules(name.to_string(), table.name.rules());
+        table_of_column = Table::BTree(Arc::new(named));
+        AnalyzedExpression::Generated(&table_of_column, position)
+    } else {
+        AnalyzedExpression::Default(column)
+    };
+    let mut analyzed = ctx.analyze_new_expression(namespace, what, expr)?;
+    crate::ruleutils::keep_calls(&mut analyzed)?;
+    let mut relations = vec![];
+    turso_core::walk_expr(&analyzed, &mut |node: &ast::Expr| {
+        if let ast::Expr::Typed(typed) = node {
+            if let ast::Typed::Const {
+                value: ast::Datum::Integer(oid),
+                ty,
+                ..
+            } = &**typed
+            {
+                if ty.id.0 == REGCLASSOID && !relations.contains(oid) {
+                    relations.push(*oid);
                 }
             }
-            Ok(WalkControl::Continue)
-        })
-        .expect("the walk fails only when its function fails");
-        relations
-    }
+        }
+        Ok(WalkControl::Continue)
+    })
+    .expect("the walk fails only when its function fails");
+    Ok(relations)
 }
 
 /// The entries of pg_attrdef, in the order of their oids: each stored row

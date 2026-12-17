@@ -36,7 +36,6 @@ use turso_core::{
     CatalogApply, CmdContext, Connection, Insn, LimboError, Numeric, ProgramBuilder, Value,
     MAIN_DB_ID,
 };
-use turso_pg_catalog::{CatalogTable, PgEnum, PgType, PG_CATALOG_NAMESPACE, PG_PROC};
 use turso_pg_catalog::errcodes::{
     ERRCODE_DATATYPE_MISMATCH, ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST, ERRCODE_DUPLICATE_OBJECT,
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INVALID_NAME,
@@ -44,6 +43,7 @@ use turso_pg_catalog::errcodes::{
     ERRCODE_READ_ONLY_SQL_TRANSACTION, ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_OBJECT,
     ERRCODE_WRONG_OBJECT_TYPE,
 };
+use turso_pg_catalog::{CatalogTable, PgEnum, PgType, PG_CATALOG_NAMESPACE, PG_PROC};
 use turso_pg_parser::type_stmt::{parse_type_statement, PgDomainElement, PgTypeName, PgTypeStmt};
 
 use crate::catalog_table::catalog;

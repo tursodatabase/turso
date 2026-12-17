@@ -6,11 +6,11 @@ use crate::functions::FixedSession;
 use crate::typing::Oid;
 use turso_core::security::roles::RoleId;
 use turso_core::{Connection, Numeric, Result, Value};
-use turso_pg_parser::role_keyword::RoleKeyword;
 use turso_pg_catalog::errcodes::{
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_NAME, ERRCODE_SYNTAX_ERROR,
     ERRCODE_UNDEFINED_OBJECT,
 };
+use turso_pg_parser::role_keyword::RoleKeyword;
 
 use crate::catalog::{postgres_roles, role_oid};
 use crate::environment::input_function_call;

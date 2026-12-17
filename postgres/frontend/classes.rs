@@ -1329,6 +1329,7 @@ impl Catalog for PostgresCatalog {
                         program,
                         ctx,
                         class.oid,
+                        column.namespace,
                         column.table,
                     )?;
                 }
@@ -1630,7 +1631,13 @@ fn emit_new_table_rows(
     )?;
     // PostgreSQL stores the defaults when it creates the table, before it
     // makes the indexes of the constraints, so they have lower oids.
-    crate::attrdefs::emit_new_table_defaults(program, rows.ctx, table_oid_reg, btree)?;
+    crate::attrdefs::emit_new_table_defaults(
+        program,
+        rows.ctx,
+        table_oid_reg,
+        table.namespace,
+        btree,
+    )?;
     let mut automatic_indexes = table.automatic_indexes.iter();
     let mut chosen_names = vec![table.written_name.as_str().to_string()];
     // pg_constraint lists the constraints of the main database only.

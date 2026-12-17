@@ -248,7 +248,7 @@ fn deparse_expressions(
 /// a call of an SQL function with the body that the planner puts in its
 /// place ([Typed::InlinableCall]). PostgreSQL's tree has only the call
 /// (FuncExpr, OpExpr), so each such node becomes its call here.
-pub(crate) fn analyze(
+fn analyze(
     conn: &Connection,
     namespace: NamespaceId,
     what: AnalyzedExpression<'_>,
@@ -256,7 +256,14 @@ pub(crate) fn analyze(
 ) -> Result<Expr> {
     let mut analyzed =
         conn.analyze_stored_expression(&conn.current_schema(), namespace, what, expr)?;
-    turso_core::walk_expr_mut(&mut analyzed, &mut |node: &mut Expr| {
+    keep_calls(&mut analyzed)?;
+    Ok(analyzed)
+}
+
+/// Puts the call in the place of each [Typed::InlinableCall] of `analyzed`,
+/// a tree of the engine's analysis of a stored expression.
+pub(crate) fn keep_calls(analyzed: &mut Expr) -> Result<()> {
+    turso_core::walk_expr_mut(analyzed, &mut |node: &mut Expr| {
         while let Expr::Typed(typed) = node {
             let Typed::InlinableCall { call, body: _ } = &mut **typed else {
                 break;
@@ -265,7 +272,7 @@ pub(crate) fn analyze(
         }
         Ok(WalkControl::Continue)
     })?;
-    Ok(analyzed)
+    Ok(())
 }
 
 /// The relation `relid`, whose columns pg_get_expr names

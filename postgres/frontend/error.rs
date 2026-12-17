@@ -840,7 +840,10 @@ mod tests {
                 LimboError::CommitDependencyAborted,
                 ERRCODE_T_R_SERIALIZATION_FAILURE,
             ),
-            (LimboError::SchemaConflict, ERRCODE_T_R_SERIALIZATION_FAILURE),
+            (
+                LimboError::SchemaConflict,
+                ERRCODE_T_R_SERIALIZATION_FAILURE,
+            ),
             (LimboError::DatabaseFull, ERRCODE_DISK_FULL),
             (LimboError::OutOfMemory, ERRCODE_OUT_OF_MEMORY),
             (LimboError::Busy, ERRCODE_LOCK_NOT_AVAILABLE),
@@ -1032,10 +1035,7 @@ mod tests {
     #[test]
     fn transaction_errors_classify_by_message() {
         for (msg, code) in [
-            (
-                "no such savepoint: sp",
-                ERRCODE_S_E_INVALID_SPECIFICATION,
-            ),
+            ("no such savepoint: sp", ERRCODE_S_E_INVALID_SPECIFICATION),
             ("transaction is busy", ERRCODE_INVALID_TRANSACTION_STATE),
         ] {
             let e = LimboError::TxError(msg.to_string());
