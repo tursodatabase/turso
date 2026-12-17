@@ -4,13 +4,13 @@
 use sql_gen::ast::{AlterTableAction, CreateTableStmt, ForeignKeyClause, Stmt, TableConstraint};
 use sql_gen::generate::stmt::{
     PG_MAX_IDENTIFIER_BYTES, generate_alter_table, generate_create_index, generate_create_table,
-    generate_drop_table,
+    generate_drop_table, generate_statement,
 };
 use sql_gen::generate::typed::pg_type_name;
 use sql_gen::schema::Trigger;
 use sql_gen::{
     AvoidedGaps, ColumnDef, Context, DataType, Dialect, FkAction, ForeignKey, Full, Index,
-    KnownGap, Policy, Schema, SchemaBuilder, SqlGen, Table,
+    KnownGap, Policy, Schema, SchemaBuilder, SqlGen, StmtWeights, Table,
 };
 
 const SEEDS: std::ops::Range<u64> = 0..300;
@@ -873,4 +873,84 @@ fn no_referenced_table_with_a_missing_parent_is_dropped_while_the_gap_is_avoided
     let only_orphan = SchemaBuilder::new().table(orphan).build();
     let (tables, _) = dropped(&only_orphan, AvoidedGaps::all());
     assert!(tables.iter().all(|table| table != "orphan"));
+}
+
+#[test]
+fn no_rollback_to_a_deferring_savepoint_while_the_pragma_is_off_while_the_gap_is_avoided() {
+    let weights = StmtWeights {
+        select: 0,
+        begin: 2,
+        commit: 1,
+        rollback: 4,
+        savepoint: 4,
+        release: 1,
+        pragma_defer_foreign_keys: 4,
+        ..StmtWeights::select_only()
+    };
+    let gap = KnownGap::RollbackToRestoresPragmaDeferredViolationsInSqlite;
+    // Returns the number of ROLLBACK TO statements that show the gap, and
+    // the number of changes that avoiding it made. Like the generator, the
+    // model turns the pragma off only at the end of a transaction.
+    let run = |avoided| {
+        let policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default().with_stmt_weights(weights.clone())
+        };
+        let generator: SqlGen<Full> = SqlGen::new(parent_and_child(), policy);
+        let mut ctx = Context::new_with_seed(11);
+        let mut defers = false;
+        let mut open = false;
+        let mut opened_by_savepoint = false;
+        // Name, and whether the pragma was ON when the savepoint started.
+        let mut savepoints: Vec<(String, bool)> = Vec::new();
+        let mut shows_gap = 0;
+        for _ in 0..3000 {
+            let stmt =
+                generate_statement(&generator, &mut ctx).expect("the statement is generated");
+            match &stmt {
+                Stmt::PragmaDeferForeignKeys(Some(on)) => defers = *on,
+                Stmt::Begin => open = true,
+                Stmt::Commit | Stmt::Rollback(None) => {
+                    open = false;
+                    opened_by_savepoint = false;
+                    defers = false;
+                    savepoints.clear();
+                }
+                Stmt::Rollback(Some(name)) => {
+                    let position = savepoints.iter().rposition(|(s, _)| s == name).unwrap();
+                    if savepoints[position].1 && !defers {
+                        shows_gap += 1;
+                    }
+                    savepoints.truncate(position + 1);
+                }
+                Stmt::Savepoint(name) => {
+                    if !open {
+                        open = true;
+                        opened_by_savepoint = true;
+                    }
+                    savepoints.push((name.clone(), defers));
+                }
+                Stmt::Release(name) => {
+                    let position = savepoints.iter().rposition(|(s, _)| s == name).unwrap();
+                    savepoints.truncate(position);
+                    if savepoints.is_empty() && opened_by_savepoint {
+                        open = false;
+                        opened_by_savepoint = false;
+                        defers = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        (shows_gap, ctx.avoided_gap_count(gap))
+    };
+
+    let (shows_gap, avoided) = run(AvoidedGaps::all());
+    assert_eq!(shows_gap, 0);
+    assert!(avoided > 0);
+    // With every other gap still avoided, the run draws the same random
+    // numbers up to the first ROLLBACK TO that the gap changes.
+    let mut all_but_gap = AvoidedGaps::all();
+    all_but_gap.remove(gap);
+    assert!(run(all_but_gap).0 > 0);
 }

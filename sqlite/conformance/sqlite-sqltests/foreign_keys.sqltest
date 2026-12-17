@@ -7054,6 +7054,24 @@ expect {
     1
 }
 
+# Like SQLite, ROLLBACK TO gives back the violations that the pragma forgot,
+# and the pragma stays off, so COMMIT fails.
+test fk-defer-pragma-rollback-to-restores-violations-after-off {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id));
+    BEGIN;
+    PRAGMA defer_foreign_keys=ON;
+    INSERT INTO c VALUES(1, 5);
+    SAVEPOINT s;
+    PRAGMA defer_foreign_keys=OFF;
+    ROLLBACK TO s;
+    COMMIT;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
 test fk-defer-pragma-drop-parent-table {
     PRAGMA foreign_keys=ON;
     CREATE TABLE p(id INTEGER PRIMARY KEY);

@@ -298,7 +298,7 @@ fn dispatch_stmt_generation<C: Capabilities>(
         StmtKind::PragmaDeferForeignKeys => Ok(generate_pragma_defer_foreign_keys(ctx)),
         StmtKind::Begin => Ok(Stmt::Begin),
         StmtKind::Commit => Ok(Stmt::Commit),
-        StmtKind::Rollback => Ok(generate_rollback(ctx)),
+        StmtKind::Rollback => Ok(generate_rollback(generator.policy(), ctx)),
         StmtKind::Savepoint => Ok(Stmt::Savepoint(ctx.transaction_mut().new_savepoint_name())),
         StmtKind::Release => generate_release(ctx),
         StmtKind::CreateTrigger => generate_create_trigger(generator, ctx),
@@ -314,11 +314,25 @@ fn dispatch_stmt_generation<C: Capabilities>(
 
 /// Generate `ROLLBACK`, or, when a savepoint is open, `ROLLBACK TO` one of the
 /// open savepoints half of the time.
-fn generate_rollback(ctx: &mut Context) -> Stmt {
-    let open_savepoints = ctx.transaction().savepoints().len();
+fn generate_rollback(policy: &Policy, ctx: &mut Context) -> Stmt {
+    let gap = KnownGap::RollbackToRestoresPragmaDeferredViolationsInSqlite;
+    let transaction = ctx.transaction();
+    let avoid_deferring = policy.avoids(gap) && !transaction.defers_foreign_keys();
+    let savepoints = transaction.savepoints();
+    let mut targets: Vec<String> = savepoints
+        .iter()
+        .filter(|savepoint| !(avoid_deferring && savepoint.started_while_deferring))
+        .map(|savepoint| savepoint.name.clone())
+        .collect();
+    let open_savepoints = savepoints.len();
     if open_savepoints > 0 && ctx.gen_bool() {
-        let index = ctx.gen_range(open_savepoints);
-        return Stmt::Rollback(Some(ctx.transaction().savepoints()[index].clone()));
+        if targets.len() < open_savepoints {
+            ctx.record_avoided_gap(gap);
+        }
+        if !targets.is_empty() {
+            let index = ctx.gen_range(targets.len());
+            return Stmt::Rollback(Some(targets.swap_remove(index)));
+        }
     }
     Stmt::Rollback(None)
 }
@@ -330,7 +344,9 @@ fn generate_release(ctx: &mut Context) -> Result<Stmt, GenError> {
         return Err(GenError::exhausted("release", "no savepoint is open"));
     }
     let index = ctx.gen_range(open_savepoints);
-    Ok(Stmt::Release(ctx.transaction().savepoints()[index].clone()))
+    Ok(Stmt::Release(
+        ctx.transaction().savepoints()[index].name.clone(),
+    ))
 }
 
 /// Generate an INSERT statement.
