@@ -10,7 +10,7 @@ use crate::translate::emitter::{
     delete::{
         emit_fk_child_decrement_for_key, emit_fk_child_decrement_on_delete, MissingParentOfOldKey,
     },
-    emit_columns_and_dependencies,
+    emit_columns_and_dependencies, ForkShared,
 };
 use crate::translate::expr::expr_type::column_custom_type_of;
 use crate::translate::expr::{
@@ -49,8 +49,8 @@ use std::{cell::RefCell, num::NonZeroUsize, rc::Rc};
 ///
 /// A two-table cycle needs the same mechanism: table `a` cascades to `b`, and
 /// `b` cascades back to `a`.
-#[derive(Clone, Default)]
-pub(super) struct FkActionCompileStack(Rc<RefCell<Vec<FkActionCompileStackEntry>>>);
+#[derive(Default)]
+pub(super) struct FkActionCompileStack(RefCell<Vec<FkActionCompileStackEntry>>);
 
 /// One foreign-key action program that is currently being compiled.
 struct FkActionCompileStackEntry {
@@ -84,23 +84,28 @@ impl FkActionCompileStack {
             .map(|entry| entry.slot.clone())
     }
 
-    /// Remember that a foreign-key action program is being compiled.
+    /// Remember that a foreign-key action program is being compiled, in the
+    /// stack of `shared`.
     ///
     /// The returned guard removes the entry from the stack when compilation
     /// ends, including when compilation returns an error.
     fn push(
-        &self,
+        shared: &Rc<ForkShared>,
         foreign_key: Arc<ForeignKey>,
         parent_change: FkActionParentChange,
     ) -> FkActionCompileStackGuard {
         let slot = Arc::new(OnceLock::new());
-        self.0.borrow_mut().push(FkActionCompileStackEntry {
-            foreign_key,
-            parent_change,
-            slot: slot.clone(),
-        });
+        shared
+            .fk_action_compile_stack
+            .0
+            .borrow_mut()
+            .push(FkActionCompileStackEntry {
+                foreign_key,
+                parent_change,
+                slot: slot.clone(),
+            });
         FkActionCompileStackGuard {
-            stack: self.clone(),
+            shared: Rc::clone(shared),
             slot,
         }
     }
@@ -130,14 +135,15 @@ impl FkActionCompileStack {
 
 /// Removes a foreign-key action program from the compile stack when compilation ends.
 struct FkActionCompileStackGuard {
-    stack: FkActionCompileStack,
+    shared: Rc<ForkShared>,
     slot: Arc<OnceLock<Weak<PreparedProgram>>>,
 }
 
 impl Drop for FkActionCompileStackGuard {
     fn drop(&mut self) {
         let ended = self
-            .stack
+            .shared
+            .fk_action_compile_stack
             .0
             .borrow_mut()
             .pop()
@@ -650,6 +656,7 @@ pub fn emit_fk_update_checks(
         };
         if !refuses_kept_keys
             || resolver
+                .fork_shared
                 .fk_action_compile_stack
                 .compiles_an_action_of(&fk_ref.fk)
         {
@@ -1340,6 +1347,7 @@ pub(crate) fn emit_fk_child_new_key_check(
     // key leaves the child key unchanged. So that check does not depend on the
     // transaction that inserted the row, and a missing parent fails with 23503.
     let unchanged_key_check = if resolver
+        .fork_shared
         .fk_action_compile_stack
         .compiles_set_default_of(&fk_ref.fk)
     {
@@ -1828,9 +1836,12 @@ fn emit_fk_action_subprogram(
     description: &'static str,
 ) -> Result<()> {
     let parent_change = ctx.parent_change();
-    let compile_stack = resolver.fk_action_compile_stack.clone();
+    let shared = Rc::clone(&resolver.fork_shared);
 
-    let subprogram = if let Some(slot) = compile_stack.find(&foreign_key, parent_change) {
+    let subprogram = if let Some(slot) = shared
+        .fk_action_compile_stack
+        .find(&foreign_key, parent_change)
+    {
         assert!(
             program.flags.is_subprogram(),
             "recursive foreign-key action calls must be emitted from a foreign-key action subprogram"
@@ -1860,7 +1871,7 @@ fn emit_fk_action_subprogram(
         subprogram_builder
             .flags
             .set_writes_stored_values(ctx.new_key_is_stored);
-        let entry = compile_stack.push(foreign_key, parent_change);
+        let entry = FkActionCompileStack::push(&shared, foreign_key, parent_change);
         subprogram_builder.prologue();
         // Foreign-key actions see every row and need no privileges, as in
         // PostgreSQL, so a cascading delete also removes the rows that
