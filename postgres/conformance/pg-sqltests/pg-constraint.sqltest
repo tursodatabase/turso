@@ -1,5 +1,8 @@
 # pg_constraint is a stored catalog. A statement that makes a table, adds a
 # constraint, drops a column or drops a table writes its rows.
+#
+# PostgreSQL 18 has a row with contype 'n' for each NOT NULL constraint. Turso
+# has no such rows (see postgres/COMPAT.md), so the queries leave them out.
 
 @database :memory:
 
@@ -7,7 +10,7 @@ test pg-constraint-has-a-row-for-each-constraint-of-a-new-table {
     CREATE TABLE p (id int PRIMARY KEY, u int UNIQUE);
     CREATE TABLE t (a int REFERENCES p, b int CHECK (b > 0), c int UNIQUE, d int PRIMARY KEY, FOREIGN KEY (b) REFERENCES p (u) ON UPDATE CASCADE ON DELETE SET NULL, CHECK (a > b));
     SELECT conname, contype, conkey, confkey, confrelid::regclass, conindid::regclass, connoinherit, condeferrable, convalidated, conislocal, pg_get_constraintdef(oid)
-    FROM pg_constraint WHERE conrelid = 't'::regclass ORDER BY conname;
+    FROM pg_constraint WHERE conrelid = 't'::regclass AND contype <> 'n' ORDER BY conname;
 }
 expect {
     t_a_fkey|f|{1}|{1}|p|p_pkey|t|f|t|t|FOREIGN KEY (a) REFERENCES p(id)
@@ -48,7 +51,7 @@ expect {
 test pg-constraint-oids-are-in-the-order-in-which-postgresql-makes-constraints {
     CREATE TABLE p (id int PRIMARY KEY);
     CREATE TABLE o (a int CHECK (a > 0), b int UNIQUE, c int PRIMARY KEY, d int REFERENCES p, e int REFERENCES o);
-    SELECT conname FROM pg_constraint WHERE conrelid = 'o'::regclass ORDER BY oid;
+    SELECT conname FROM pg_constraint WHERE conrelid = 'o'::regclass AND contype <> 'n' ORDER BY oid;
     SELECT count(*) FROM pg_constraint c JOIN pg_class i ON i.oid = c.conindid
     WHERE c.conrelid = 'o'::regclass AND c.contype IN ('p', 'u') AND c.oid > i.oid;
 }
@@ -78,7 +81,7 @@ test pg-constraint-conkey-is-an-array-of-column-numbers {
     CREATE TABLE t (a int, b int CHECK (b > 0), c int UNIQUE, d int PRIMARY KEY, CHECK (a > b));
     SELECT c.conname, a.attname FROM pg_constraint c
     JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
-    WHERE c.conrelid = 't'::regclass ORDER BY c.conname, a.attnum;
+    WHERE c.conrelid = 't'::regclass AND c.contype <> 'n' ORDER BY c.conname, a.attnum;
     SELECT conname, conkey[1], array_length(conkey, 1) FROM pg_constraint
     WHERE conrelid = 't'::regclass AND contype = 'c' ORDER BY conname;
 }
@@ -112,7 +115,7 @@ test pg-constraint-has-a-row-for-an-added-constraint {
     ALTER TABLE t ADD FOREIGN KEY (c) REFERENCES t;
     ALTER TABLE t ADD UNIQUE (a, c);
     SELECT conname, contype, conkey, confkey, conindid::regclass, pg_get_constraintdef(oid)
-    FROM pg_constraint WHERE conrelid = 't'::regclass ORDER BY oid;
+    FROM pg_constraint WHERE conrelid = 't'::regclass AND contype <> 'n' ORDER BY oid;
 }
 expect {
     t_pkey|p|{3}||t_pkey|PRIMARY KEY (d)
@@ -125,7 +128,7 @@ expect {
 test pg-constraint-keeps-its-rows-when-the-table-is-renamed {
     CREATE TABLE p (id int PRIMARY KEY);
     CREATE TABLE t (a int REFERENCES p CHECK (a > 0), d int PRIMARY KEY);
-    CREATE TABLE oids AS SELECT oid AS o FROM pg_constraint WHERE conrelid = 't'::regclass;
+    CREATE TABLE oids AS SELECT oid AS o FROM pg_constraint WHERE conrelid = 't'::regclass AND contype <> 'n';
     ALTER TABLE t RENAME TO t2;
     SELECT conname, pg_get_constraintdef(c.oid) FROM pg_constraint c JOIN oids ON oids.o = c.oid
     WHERE conrelid = 't2'::regclass ORDER BY conname;
@@ -149,7 +152,7 @@ test pg-constraint-follows-a-dropped-column {
     SELECT c.conname, a.attname, f.attname, pg_get_constraintdef(c.oid) FROM pg_constraint c
     JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
     LEFT JOIN pg_attribute f ON f.attrelid = c.confrelid AND f.attnum = ANY (c.confkey)
-    WHERE c.conrelid IN ('t'::regclass, 'p'::regclass) ORDER BY c.conname, a.attnum;
+    WHERE c.conrelid IN ('t'::regclass, 'p'::regclass) AND c.contype <> 'n' ORDER BY c.conname, a.attnum;
 }
 expect {
     p_id_u_key|id||UNIQUE (id, u)
@@ -166,7 +169,7 @@ test pg-constraint-loses-the-rows-of-a-dropped-table {
     CREATE TABLE p (id int PRIMARY KEY);
     CREATE TABLE t (a int REFERENCES p CHECK (a > 0), d int PRIMARY KEY, e int UNIQUE);
     DROP TABLE t;
-    SELECT conname FROM pg_constraint WHERE conname LIKE 't\_%' OR conname LIKE 'p\_%' ORDER BY conname;
+    SELECT conname FROM pg_constraint WHERE (conname LIKE 't\_%' OR conname LIKE 'p\_%') AND contype <> 'n' ORDER BY conname;
 }
 expect {
     p_pkey
