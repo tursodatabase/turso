@@ -40,6 +40,11 @@ filesystem that injects disk faults. Three run parameters turn on the faults:
 - `custom.disk_fault_fsyncgate`: fsync returns EIO and marks the pages that it did not write as clean. A second fsync
   then succeeds, but the data is lost at the next power loss if the program does not write it again.
 
+The `Antithesis experiment` workflow turns on only the crash fault by default, so the nightly runs use only this fault.
+The EIO and fsyncgate faults are off by default, because the stress tool and the integrity checks report an injected EIO
+as a failure. Each fault has a workflow input that turns it on or off for a manual run. When the crash fault is on, the
+workflow clears `custom.include_for_node_termination`, so that the node kill fault does not also kill the container.
+
 The container sets `TMPDIR` and its working directory to `/data`. Thus `turso_stress`, `mktemp --tmpdir` and the
 templates that open a database by a relative path all create their files on the faulted volume.
 

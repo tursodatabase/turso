@@ -29,6 +29,21 @@ on:
         required: false
         default: false
         type: boolean
+      disk_fault_crash:
+        description: "Disk fault: power loss, which erases the data that is not synced"
+        required: false
+        default: true
+        type: boolean
+      disk_fault_eio:
+        description: "Disk fault: filesystem operations return EIO"
+        required: false
+        default: false
+        type: boolean
+      disk_fault_fsyncgate:
+        description: "Disk fault: fsync returns EIO and marks the pages that it did not write as clean"
+        required: false
+        default: false
+        type: boolean
   workflow_call:
     inputs:
       test_name:
@@ -46,6 +61,18 @@ on:
         default: ""
         type: string
       notify_everyone:
+        required: false
+        default: false
+        type: boolean
+      disk_fault_crash:
+        required: false
+        default: true
+        type: boolean
+      disk_fault_eio:
+        required: false
+        default: false
+        type: boolean
+      disk_fault_fsyncgate:
         required: false
         default: false
         type: boolean
@@ -86,6 +113,33 @@ jobs:
     - name: Publish config
       run: bash ./scripts/antithesis/publish-config.sh
 
+    - name: Build test parameters
+      id: params
+      env:
+        DURATION: ${{ inputs.duration }}
+        SOURCE: ${{ github.ref_name }}
+        TARGETED_FUZZING: ${{ inputs.diff_base != '' }}
+        DISK_FAULT_CRASH: ${{ inputs.disk_fault_crash }}
+        DISK_FAULT_EIO: ${{ inputs.disk_fault_eio }}
+        DISK_FAULT_FSYNCGATE: ${{ inputs.disk_fault_fsyncgate }}
+      run: |
+        {
+          echo "value<<EOF"
+          echo "antithesis.duration=$DURATION"
+          echo "antithesis.source=$SOURCE"
+          echo "custom.use_targeted_fuzzing=$TARGETED_FUZZING"
+          echo "custom.disk_fault_crash=$DISK_FAULT_CRASH"
+          echo "custom.disk_fault_eio=$DISK_FAULT_EIO"
+          echo "custom.disk_fault_fsyncgate=$DISK_FAULT_FSYNCGATE"
+          # The crash fault kills the container that owns the faulted volume.
+          # An empty node termination list prevents a second kill of that
+          # container by the node kill fault.
+          if [ "$DISK_FAULT_CRASH" = "true" ]; then
+            echo "custom.include_for_node_termination="
+          fi
+          echo "EOF"
+        } >> "$GITHUB_OUTPUT"
+
     - name: Run Antithesis Tests
       uses: antithesishq/antithesis-trigger-action@v0.5
       with:
@@ -102,7 +156,4 @@ jobs:
           by ${{ github.actor }}${{ inputs.test_name && format(' ({0})', inputs.test_name) || '' }}${{ inputs.diff_base && format(' diff vs {0}', inputs.diff_base) || '' }}
         email_recipients: ${{ inputs.notify_everyone && secrets.ANTITHESIS_EMAIL || '' }}${{ (inputs.notify_everyone && secrets.ANTITHESIS_EMAIL != '' && inputs.notify_email != '') && ';' || '' }}${{ inputs.notify_email }}
         test_name: ${{ inputs.test_name }}
-        additional_parameters: |-
-          antithesis.duration=${{ inputs.duration }}
-          antithesis.source=${{ github.ref_name }}
-          custom.use_targeted_fuzzing=${{ inputs.diff_base != '' }}
+        additional_parameters: ${{ steps.params.outputs.value }}

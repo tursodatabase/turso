@@ -27,6 +27,10 @@ curl --fail -u "$ANTITHESIS_USER:$ANTITHESIS_PASSWD" \
   -X POST https://$ANTITHESIS_TENANT.antithesis.com/api/v1/launch/limbo \
   -d "{\"params\": { \"antithesis.description\":\"$TEST_TYPE on $BRANCH @ $COMMIT\",
       \"custom.duration\":\"4\",
+      \"custom.disk_fault_crash\":\"true\",
+      \"custom.disk_fault_eio\":\"false\",
+      \"custom.disk_fault_fsyncgate\":\"false\",
+      \"custom.include_for_node_termination\":\"\",
       \"antithesis.config_image\":\"$ANTITHESIS_DOCKER_REPO/limbo-config:antithesis-latest\",
       \"antithesis.images\":\"$ANTITHESIS_DOCKER_REPO/limbo-workload:antithesis-latest\"$REPORT_RECIPIENTS
       } }"
