@@ -1824,16 +1824,20 @@ fn update_write_set_reason(
         // scan is still iterating it, causing rows to be skipped or visited
         // twice. Self-referential cascades likewise rewrite rows in the
         // target during the scan. Materialize target rowids first to keep
-        // the write set stable. (See issue #6460.)
-        let referencing_fks = resolver.with_schema(table_ref.namespace.database_id, |s| {
-            s.resolved_fks_referencing(table_ref.namespace.id, btree_table.name.as_str())
-        })?;
-        for fk in &referencing_fks {
-            if matches!(fk.fk.on_update, RefAct::NoAction | RefAct::Restrict) {
-                continue;
-            }
-            if fk.parent_key_may_change(&updated_cols, btree_table)? {
-                break 'requires Some(DmlSafetyReason::FkCascade);
+        // the write set stable. (See issue #6460.) FK actions run only while
+        // foreign keys are on. With them off, the keys are not resolved, so a
+        // key that does not resolve cannot fail the UPDATE (#10496).
+        if connection.foreign_keys_enabled() {
+            let referencing_fks = resolver.with_schema(table_ref.namespace.database_id, |s| {
+                s.resolved_fks_referencing(table_ref.namespace.id, btree_table.name.as_str())
+            })?;
+            for fk in &referencing_fks {
+                if matches!(fk.fk.on_update, RefAct::NoAction | RefAct::Restrict) {
+                    continue;
+                }
+                if fk.parent_key_may_change(&updated_cols, btree_table)? {
+                    break 'requires Some(DmlSafetyReason::FkCascade);
+                }
             }
         }
 
