@@ -470,6 +470,13 @@ fn run_inprocess(args: &Args, seed: u64, swarm: Option<&SwarmConfig>) -> anyhow:
         );
     }
 
+    if whopper.stats.fk_checks > 0 {
+        println!(
+            "\n{} foreign key checks, {} row lock conflicts",
+            whopper.stats.fk_checks, whopper.stats.row_lock_conflicts
+        );
+    }
+
     if args.elle.is_some() {
         println!("\nElle history exported to: {}", args.elle_output);
     }
@@ -604,6 +611,8 @@ fn build_workloads_and_properties(args: &Args, swarm: Option<&SwarmConfig>) -> B
             (10, Box::new(IntegrityCheckWorkload)),
             (15, Box::new(ScanSimWriteWorkload)),
             (8, Box::new(ScanSimCompareWorkload)),
+            (15, Box::new(ForeignKeyWriteWorkload)),
+            (8, Box::new(ForeignKeyCheckWorkload)),
         ];
         let w = match swarm {
             Some(swarm) => {
@@ -630,11 +639,13 @@ fn build_workloads_and_properties(args: &Args, swarm: Option<&SwarmConfig>) -> B
             Box::new(SnapshotStabilityProperty::new()),
             Box::new(RolledBackInsertsNotVisible::new()),
             Box::new(ScanConsistencyProperty),
+            Box::new(ChildRowsHaveParents),
         ];
 
         let mut extra_schema = fts_sim_schema();
         extra_schema.extend(upsert_sim_schema());
         extra_schema.extend(scan_sim_schema());
+        extra_schema.extend(fk_sim_schema());
         (w, p, extra_schema, vec![])
     }
 }

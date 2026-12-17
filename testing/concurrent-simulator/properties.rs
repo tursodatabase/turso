@@ -418,6 +418,43 @@ impl Property for ScanConsistencyProperty {
     }
 }
 
+/// Check that [`Operation::CheckForeignKeys`] finds no child row without a parent row. The
+/// check runs in a transaction or in its own statement, and each sees a consistent view of
+/// committed transactions and its own writes, so a foreign key can never be broken in it.
+pub struct ChildRowsHaveParents;
+
+impl Property for ChildRowsHaveParents {
+    fn finish_op(
+        &mut self,
+        step: usize,
+        fiber_id: usize,
+        _txn_id: Option<u64>,
+        _start_exec_id: u64,
+        _end_exec_id: u64,
+        op: &Operation,
+        result: &OpResult,
+    ) -> anyhow::Result<()> {
+        if !matches!(op, Operation::CheckForeignKeys { .. }) {
+            return Ok(());
+        }
+        let rows = match result {
+            Ok(rows) => rows,
+            Err(err @ (LimboError::ParseError(_) | LimboError::InvalidArgument(_))) => {
+                bail!("step {step} fiber {fiber_id}: the foreign key check was rejected: {err}")
+            }
+            // The driver handles failed operations. There are no rows to examine.
+            Err(_) => return Ok(()),
+        };
+        if !rows.is_empty() {
+            bail!(
+                "step {step} fiber {fiber_id}: {:?} found child rows without a parent row: {rows:?}",
+                op.sql()
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Check if an integrity_check result is informational (not actual corruption).
 /// In MVCC mode, "Page N: never used" is expected for allocated but unused pages.
 fn is_integrity_check_informational(text: &str) -> bool {
