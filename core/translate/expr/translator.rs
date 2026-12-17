@@ -196,12 +196,19 @@ fn translate_expr_by_kind(
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
+    // No rule of the engine computes a value of a statement with a typer.
+    resolver.typing.assert_no_engine_code(expr);
     match expr {
         // The typer of the statement wrote the node, and its dialect gives
         // the code.
-        ast::Expr::Typed(_) => {
-            unreachable!("the typed path of the translator is not wired yet")
-        }
+        ast::Expr::Typed(typed) => typed::translate_typed_node(
+            program,
+            referenced_tables,
+            expr,
+            typed,
+            target_register,
+            resolver,
+        ),
         ast::Expr::SubqueryResult { .. } => translate_subquery_result_expr(
             program,
             referenced_tables,

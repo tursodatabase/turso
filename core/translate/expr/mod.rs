@@ -108,6 +108,7 @@ pub(crate) use arrays::{
     assert_engine_arrays, emit_array_leaf_loop, emit_custom_type_encode_columns, ArrayInput,
 };
 pub(crate) use binary::{row_value_component_expr, row_value_len};
+pub(crate) use binding::bind_domain_check;
 pub(crate) use binding::bind_generated_column;
 pub(super) use binding::bind_names_and_subqueries;
 pub(crate) use binding::bind_stored_generated_column;
@@ -148,6 +149,7 @@ pub(crate) use translator::is_sqlite_cast_to;
 pub use translator::{
     resolve_expr, translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
 };
+pub(crate) use typed::assert_no_engine_code;
 pub(crate) use typed::translate_row_count;
 pub(crate) use utils::as_typed_any_of_list;
 pub(crate) use utils::as_typed_operator;

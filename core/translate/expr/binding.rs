@@ -697,6 +697,39 @@ fn analyze_column_default(
     Ok(analyzed)
 }
 
+/// Binds and types `check`, a CHECK constraint of a domain, as the CHECK
+/// constraint of a table is bound, but with no table: PostgreSQL's
+/// domainAddCheckConstraint analyzes it with no range table, as a check
+/// constraint. The check becomes a boolean. With `stored_schema`, the check
+/// comes from the catalog of the dialect, as in [bind_stored_self_reference];
+/// without it, the statement that creates the check gives it.
+pub(crate) fn bind_domain_check(
+    check: &mut Expr,
+    stored_schema: bool,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    let analyzed = analyze_domain_check(check, stored_schema, resolver)?;
+    inline_calls(check, analyzed)
+}
+
+/// Stage 1 of [bind_domain_check].
+fn analyze_domain_check(
+    check: &mut Expr,
+    stored_schema: bool,
+    resolver: &Resolver<'_>,
+) -> Result<Analyzed> {
+    // Only a statement with a typer makes a domain.
+    resolver.typing.typed();
+    let scope = BindScope {
+        self_reference: Some(SelfReference::Check),
+        stored_schema,
+        completion: Completion::Place(crate::dialect::ExprPlace::Condition { clause: "CHECK" }),
+        ..BindScope::default()
+    };
+    let mut no_tables = TableReferences::new(vec![], vec![]);
+    analyze_names(check, Some(&mut no_tables), &scope, resolver, None)
+}
+
 /// Binds and types `body`, the body of an SQL function that CREATE FUNCTION
 /// makes, with the declared `types`, as PostgreSQL's fmgr_sql_validator
 /// analyzes the body when check_function_bodies is on. Then converts it to

@@ -166,7 +166,8 @@ pub(super) fn wrap_eval_jump_expr_zero_or_null(
     program.preassign_label_to_next_insn(if_true_label);
 }
 
-/// Translate nextval/setval with disk-only backing-table state.
+/// Translate nextval/setval of a dialect that does not type, which names the
+/// sequence in a string literal, with disk-only backing-table state.
 ///
 /// ## Persistence design
 ///
@@ -202,40 +203,110 @@ pub(super) fn translate_sequence_function(
     let is_nextval = matches!(&func_ctx.func, Func::Scalar(ScalarFunc::NextVal));
 
     let seq_name_raw = extract_string_literal(&args[0])?;
+    // FIXME(pg-engine-errors): 42P01 from this text; a typed Refusal replaces it.
     let (namespace, normalized_name) =
         crate::translate::sequence::resolve_sequence_name(&seq_name_raw, resolver).ok_or_else(
             || LimboError::ParseError(format!("sequence \"{seq_name_raw}\" does not exist")),
         )?;
     roles::check_sequence_change(resolver, namespace, &normalized_name, is_nextval)?;
-    let database_id = namespace.database_id;
-    let mangled_seq_name = resolver.mangle_name(namespace, &normalized_name);
     let runtime_args = qualify_sequence_argument(args, resolver);
     let args = runtime_args.as_deref().unwrap_or(args);
-
-    let backing_table_name =
-        crate::translate::sequence::sequence_backing_table_name(&mangled_seq_name);
-    let backing_table = resolver.with_schema(database_id, |s| {
-        s.get_btree_table(NamespaceId::ROOT, &backing_table_name)
-    });
-    if backing_table.is_none() {
-        crate::bail_parse_error!("sequence \"{}\" does not exist", seq_name_raw);
-    }
-
-    // Fetch the immutable sequence descriptor — start/inc/min/max/cycle are
-    // baked into the bytecode as literal Integers since they never change
-    // for a given sequence object.
-    let seq_arc = resolver
-        .with_schema(database_id, |s| {
-            s.get_sequence(namespace.id, &normalized_name).cloned()
-        })
-        .ok_or_else(|| {
-            LimboError::ParseError(format!("sequence \"{seq_name_raw}\" does not exist"))
-        })?;
+    let sequence = SequenceTarget::find(resolver, namespace, normalized_name, &seq_name_raw)?;
 
     let start_reg = program.alloc_registers(args.len());
     for (i, arg) in args.iter().enumerate() {
         translate_expr(program, referenced_tables, arg, start_reg + i, resolver)?;
     }
+    emit_sequence_function(
+        program,
+        resolver,
+        &sequence,
+        func_ctx,
+        start_reg,
+        false,
+        target_register,
+    )?;
+    Ok(target_register)
+}
+
+/// The sequence that a call of nextval or setval changes, with the parts of
+/// the schema that the code of the call reads.
+pub(crate) struct SequenceTarget {
+    namespace: NamespaceRef,
+    /// The name of the sequence without its namespace.
+    name: String,
+    /// The descriptor of the sequence. Start, increment, bounds and cycle are
+    /// baked into the bytecode as literal Integers, since they never change
+    /// for a given sequence object.
+    descriptor: Arc<crate::schema::Sequence>,
+    backing_table: Arc<crate::schema::BTreeTable>,
+}
+
+impl SequenceTarget {
+    /// Sequence `name` of `namespace`. `written` is the name as the
+    /// statement wrote it, for the error when there is no such sequence.
+    pub(crate) fn find(
+        resolver: &Resolver,
+        namespace: NamespaceRef,
+        name: String,
+        written: &str,
+    ) -> Result<Self> {
+        // FIXME(pg-engine-errors): 42P01 from this text; a typed Refusal replaces it.
+        let does_not_exist =
+            || LimboError::ParseError(format!("sequence \"{written}\" does not exist"));
+        let backing_table_name = crate::translate::sequence::sequence_backing_table_name(
+            &resolver.mangle_name(namespace, &name),
+        );
+        let backing_table = resolver
+            .with_schema(namespace.database_id, |s| {
+                s.get_btree_table(NamespaceId::ROOT, &backing_table_name)
+            })
+            .ok_or_else(does_not_exist)?;
+        let descriptor = resolver
+            .with_schema(namespace.database_id, |s| {
+                s.get_sequence(namespace.id, &name).cloned()
+            })
+            .ok_or_else(does_not_exist)?;
+        Ok(Self {
+            namespace,
+            name,
+            descriptor,
+            backing_table,
+        })
+    }
+}
+
+/// Emits the code of the call of nextval or setval that `func_ctx` names on
+/// `sequence`, with its result in `target_register`. The arguments are in
+/// the registers from `start_reg` on. The first one holds the name of the
+/// sequence as [Resolver::runtime_sequence_name] writes it, because the
+/// handler of setval finds the sequence by it when the statement runs.
+///
+/// With `postgres_setval`, setval follows do_setval in PostgreSQL: it writes
+/// the state of the sequence outside the transaction, as nextval does, and a
+/// third argument that is false leaves the current value of the session as
+/// it is. Without it, setval writes the state in the transaction of the
+/// statement and always sets the current value of the session.
+pub(super) fn emit_sequence_function(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    sequence: &SequenceTarget,
+    func_ctx: FuncCtx,
+    start_reg: usize,
+    postgres_setval: bool,
+    target_register: usize,
+) -> Result<()> {
+    let SequenceTarget {
+        namespace,
+        name: normalized_name,
+        descriptor: seq_arc,
+        backing_table,
+    } = sequence;
+    let namespace = *namespace;
+    let arg_count = func_ctx.arg_count as usize;
+    let is_nextval = matches!(&func_ctx.func, Func::Scalar(ScalarFunc::NextVal));
+    let database_id = namespace.database_id;
+    let mangled_seq_name = resolver.mangle_name(namespace, normalized_name);
 
     program.begin_write_on_database(database_id, resolver)?;
 
@@ -248,18 +319,54 @@ pub(super) fn translate_sequence_function(
             program,
             resolver,
             namespace,
-            &normalized_name,
-            &seq_arc,
+            normalized_name,
+            seq_arc,
             target_register,
         )?;
+    } else if postgres_setval {
+        // The Function instruction checks the value and writes the result
+        // into target_register.
+        program.emit_insn(Insn::Function {
+            constant_mask: 0,
+            start_reg: crate::vdbe::insn::to_u32(start_reg),
+            dest: crate::vdbe::insn::to_u32(target_register),
+            func: func_ctx,
+        });
+        let is_called_reg = (arg_count > 2).then_some(start_reg + 2);
+        crate::translate::sequence::emit_autonomous_setval(
+            program,
+            resolver,
+            namespace,
+            normalized_name,
+            seq_arc,
+            start_reg + 1,
+            is_called_reg,
+        )?;
+        let after_currval = is_called_reg.map(|reg| {
+            let label = program.allocate_label();
+            program.emit_insn(Insn::IfNot {
+                reg,
+                target_pc: label,
+                jump_if_null: false,
+            });
+            label
+        });
+        program.emit_insn(Insn::SetSequenceCurrval {
+            db: database_id,
+            namespace: namespace.id,
+            seq_name: normalized_name.clone(),
+            value_reg: start_reg + 1,
+        });
+        if let Some(label) = after_currval {
+            program.preassign_label_to_next_insn(label);
+        }
     } else {
         // setval keeps its own cursor lifecycle: open the backing table,
         // validate the user-supplied value via the Function handler,
         // DELETE every existing row, then INSERT one at the requested
         // value with the descriptor suffix.
-        let backing_table = backing_table.unwrap();
         let root_page = backing_table.root_page;
-        let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(backing_table));
+        let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(backing_table.clone()));
         program.emit_insn(Insn::OpenWrite {
             cursor_id,
             root_page: RegisterOrLiteral::Literal(root_page),
@@ -303,7 +410,7 @@ pub(super) fn translate_sequence_function(
             dst_reg: col_base,
             extra_amount: 0,
         });
-        if args.len() > 2 {
+        if arg_count > 2 {
             program.emit_insn(Insn::Copy {
                 src_reg: start_reg + 2,
                 dst_reg: col_base + 1,
@@ -318,10 +425,10 @@ pub(super) fn translate_sequence_function(
         emit_backing_table_row_insert(
             program,
             cursor_id,
-            &seq_arc,
+            seq_arc,
             col_base,
             start_reg + 1,
-            &normalized_name,
+            normalized_name,
         );
         program.emit_insn(Insn::SetSequenceCurrval {
             db: database_id,
@@ -343,21 +450,7 @@ pub(super) fn translate_sequence_function(
             start_reg + 1,
         );
     }
-
-    Ok(target_register)
-}
-
-/// The sequence that a call of nextval or setval changes, with the parts of
-/// the schema that the code of the call reads.
-pub(crate) struct SequenceTarget {
-    namespace: NamespaceRef,
-    /// The name of the sequence without its namespace.
-    name: String,
-    /// The descriptor of the sequence. Start, increment, bounds and cycle are
-    /// baked into the bytecode as literal Integers, since they never change
-    /// for a given sequence object.
-    descriptor: Arc<crate::schema::Sequence>,
-    backing_table: Arc<crate::schema::BTreeTable>,
+    Ok(())
 }
 
 /// `args` of nextval, currval or setval with the sequence name in the first

@@ -67,6 +67,17 @@ impl Typing {
         assert!(self.0.is_none(), "{what}");
     }
 
+    /// Panics when the statement has a typer and `expr` is a node whose
+    /// value a rule of the engine computes
+    /// ([crate::translate::expr::assert_no_engine_code]). The code generator
+    /// calls it for each node, so a node that the typer did not replace
+    /// cannot get SQLite's code in silence. It decides nothing.
+    pub(super) fn assert_no_engine_code(&self, expr: &Expr) {
+        if self.0.is_some() {
+            crate::translate::expr::assert_no_engine_code(expr);
+        }
+    }
+
     /// Refuses a value that the code of the engine computes for a column to
     /// store, in a statement with a typer. The typer converts each value
     /// that the statement gives to the type of its column
