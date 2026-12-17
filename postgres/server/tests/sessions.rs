@@ -111,23 +111,24 @@ fn time_zone_that_does_not_exist_is_refused_at_connection() {
     }
 }
 
-/// A refusal reaches the client with a workaround in the HINT field of the
-/// ErrorResponse, whether the translator or the frontend refused the
-/// statement.
+/// A refusal reaches the client with the HINT field of the ErrorResponse,
+/// whether the translator or the typer refused the statement.
 #[test]
 fn refusal_hint_reaches_the_client() {
     let server = TestServer::start();
     let mut client = server.connect();
     for (sql, hint) in [
         (
-            // Refused by the translator.
+            // Refused by the translator. FIXME(pg-views): PostgreSQL 18.7
+            // creates the view.
             "CREATE VIEW v AS SELECT 1 AS a",
             "Write the query out where you would use the view.",
         ),
         (
-            // Refused by the frontend, after translation.
-            "CREATE TABLE c AS SELECT TIMESTAMPTZ '2024-03-05 12:34:56.789+02' AS ts",
-            "Create the table with CREATE TABLE, then fill it with INSERT ... SELECT.",
+            // Refused by the typer, after translation, with the SQLSTATE and
+            // the hint of PostgreSQL 18.7 (make_row_comparison_op).
+            "SELECT ROW('a', 'b') ~~ ROW('a', 'b')",
+            "Row comparison operators must be associated with btree operator families.",
         ),
     ] {
         let fields = error_fields(&mut client, sql);
@@ -225,6 +226,88 @@ fn char_values_are_described_as_char() {
         column_type_oids(&mut client, "SELECT c FROM (SELECT c FROM t1) s"),
         vec![CHAR_OID]
     );
+}
+
+/// A RowDescription gives the type length (pg_type.typlen) and the type
+/// modifier of each column, as PostgreSQL 18.7 sends them: -1 for a column
+/// with no modifier. The answer to a Query message, to Describe of a
+/// statement and to Describe of a portal are the same.
+#[test]
+fn row_description_has_the_length_and_the_modifier_of_each_column() {
+    let server = TestServer::start();
+    let mut client = server.connect();
+    query(&mut client, "CREATE TABLE t (v varchar(5))");
+    let cases: [(&str, &[Column]); 7] = [
+        (
+            "SELECT '2020-01-01'::date AS z, 'a'::text AS t",
+            &[(1082, 4, -1), (25, -1, -1)],
+        ),
+        ("SELECT '1 day'::interval", &[(1186, 16, -1)]),
+        // varchar: the length + 4.
+        ("SELECT 'abc'::varchar(3)", &[(1043, -1, 7)]),
+        // numeric: ((precision << 16) | scale) + 4.
+        (
+            "SELECT 1.5::numeric(10,2), 1.5::numeric",
+            &[(1700, -1, 655366), (1700, -1, -1)],
+        ),
+        (
+            "SELECT '2020-01-01 01:02:03.4567'::timestamp(3)",
+            &[(1114, 8, 3)],
+        ),
+        ("SELECT v FROM t", &[(1043, -1, 9)]),
+        ("SELECT 1", &[(23, 4, -1)]),
+    ];
+    for (sql, expected) in cases {
+        client.send_query(sql).unwrap();
+        let simple = row_descriptions(&mut client);
+        assert_eq!(simple, [expected.to_vec()], "simple query: {sql}");
+
+        let mut parse = vec![0];
+        parse.extend_from_slice(sql.as_bytes());
+        parse.extend_from_slice(b"\0\0\0");
+        for (tag, body) in [
+            (b'P', parse),
+            (b'D', b"S\0".to_vec()),
+            (b'B', b"\0\0\0\0\0\0\0\0".to_vec()),
+            (b'D', b"P\0".to_vec()),
+            (b'E', b"\0\0\0\0\0".to_vec()),
+            (b'S', Vec::new()),
+        ] {
+            client.write_message(tag, &body).unwrap();
+        }
+        let extended = row_descriptions(&mut client);
+        assert_eq!(
+            extended,
+            [expected.to_vec(), expected.to_vec()],
+            "Describe of the statement and of the portal: {sql}"
+        );
+    }
+}
+
+/// Describe of a statement that returns no rows gives its parameters and
+/// then NoData, as in PostgreSQL 18.7, also when it has parameters.
+#[test]
+fn describe_of_a_statement_without_rows_sends_no_data() {
+    let server = TestServer::start();
+    let mut client = server.connect();
+    query(&mut client, "CREATE TABLE t (v varchar(5))");
+    // ParameterDescription: the number of parameters and the oid of each.
+    let cases: [(&str, &[u8]); 2] = [
+        ("insert into t values($1)", &[0, 1, 0, 0, 0x04, 0x13]),
+        ("", &[0, 0]),
+    ];
+    for (sql, parameters) in cases {
+        let mut parse = vec![0];
+        parse.extend_from_slice(sql.as_bytes());
+        parse.extend_from_slice(b"\0\0\0");
+        for (tag, body) in [(b'P', parse), (b'D', b"S\0".to_vec()), (b'S', Vec::new())] {
+            client.write_message(tag, &body).unwrap();
+        }
+        let messages = messages_up_to_ready(&mut client);
+        let tags: Vec<u8> = messages.iter().map(|(tag, _)| *tag).collect();
+        assert_eq!(tags, b"1tnZ", "{sql}: {messages:?}");
+        assert_eq!(messages[1].1, parameters, "{sql}");
+    }
 }
 
 #[test]
@@ -429,4 +512,50 @@ fn column_type_oids(client: &mut PgConn, sql: &str) -> Vec<u32> {
         }
     }
     panic!("{sql}: no RowDescription");
+}
+
+/// The type oid, the typlen and the type modifier of a column of a
+/// RowDescription.
+type Column = (u32, i16, i32);
+
+/// Reads the messages up to ReadyForQuery, and returns the columns of each
+/// RowDescription.
+fn row_descriptions(client: &mut PgConn) -> Vec<Vec<Column>> {
+    let mut descriptions = Vec::new();
+    for (tag, body) in messages_up_to_ready(client) {
+        match tag {
+            b'T' => {
+                let count = u16::from_be_bytes([body[0], body[1]]);
+                let mut at = 2;
+                let mut columns = Vec::new();
+                for _ in 0..count {
+                    // The name, then the table oid and the column number.
+                    at += body[at..].iter().position(|&b| b == 0).unwrap() + 1 + 4 + 2;
+                    let oid = u32::from_be_bytes(body[at..at + 4].try_into().unwrap());
+                    let length = i16::from_be_bytes(body[at + 4..at + 6].try_into().unwrap());
+                    let modifier = i32::from_be_bytes(body[at + 6..at + 10].try_into().unwrap());
+                    // The format code.
+                    at += 12;
+                    columns.push((oid, length, modifier));
+                }
+                descriptions.push(columns);
+            }
+            b'E' => panic!("{:?}", turso_pg_client::parse_error_fields(&body).unwrap()),
+            _ => {}
+        }
+    }
+    descriptions
+}
+
+/// Reads the messages up to and with ReadyForQuery.
+fn messages_up_to_ready(client: &mut PgConn) -> Vec<(u8, Vec<u8>)> {
+    let mut messages = Vec::new();
+    loop {
+        let message = client.read_message().unwrap();
+        let done = message.0 == b'Z';
+        messages.push(message);
+        if done {
+            return messages;
+        }
+    }
 }
