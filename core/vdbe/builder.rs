@@ -2889,8 +2889,6 @@ impl ProgramBuilder {
             }
         }
 
-        self.parameters.list.dedup();
-
         // The estimates of the translation reserve room for more instructions
         // than most programs have. A prepared program can stay in a statement
         // cache for a long time, so it keeps no room that it does not use. A

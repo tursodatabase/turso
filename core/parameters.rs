@@ -3,37 +3,16 @@ use crate::translate::plan::BitSet;
 use rustc_hash::FxHashMap as HashMap;
 use std::num::NonZero;
 
-#[derive(Clone, Debug)]
-pub enum Parameter {
-    Indexed(NonZero<usize>),
-    Named(String, NonZero<usize>),
-}
-
-impl PartialEq for Parameter {
-    fn eq(&self, other: &Self) -> bool {
-        self.index() == other.index()
-    }
-}
-
-impl Parameter {
-    pub fn index(&self) -> NonZero<usize> {
-        match self {
-            Parameter::Indexed(index) => *index,
-            Parameter::Named(_, index) => *index,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct Parameters {
     next_index: NonZero<usize>,
-    pub list: Vec<Parameter>,
-    /// Every index currently present in `list`. The set keeps `has_index`
-    /// O(1) instead of scanning `list`, which otherwise makes preparing a
-    /// statement with N parameters O(N^2) (e.g. a large multi-row
-    /// `INSERT ... VALUES` with bound parameters). Parameter indices are
-    /// small, so the set keeps the indices below 64 inline, with no
-    /// allocation.
+    /// The index of each parameter that the statement has. A slot at an
+    /// index that is not in the set has no parameter, which SQLite allows.
+    /// The set keeps `has_index` O(1), which keeps the prepare of a
+    /// statement with N parameters, such as a large multi-row
+    /// `INSERT ... VALUES` with bound parameters, from being O(N^2).
+    /// Parameter indices are small, so the set keeps the indices below 64
+    /// inline, with no allocation.
     present: BitSet,
     /// The names of the named parameters, and the indices of the explicit
     /// `?N` markers. None until the first of them, because most statements
@@ -61,7 +40,7 @@ impl Default for Parameters {
 }
 
 impl Parameters {
-    /// Register an `crate::ast::Parameter` in the parameter list. Returns the
+    /// Register an `crate::ast::Parameter` in the parameters. Returns the
     /// `NonZeroUsize` index for use in `Insn::Variable`.
     // Translation registers each parameter of a statement two times, and a
     // multirow INSERT can have thousands of parameters.
@@ -96,7 +75,6 @@ impl Parameters {
     pub fn new() -> Self {
         Self {
             next_index: 1.try_into().unwrap(),
-            list: vec![],
             present: BitSet::default(),
             names: None,
         }
@@ -181,7 +159,6 @@ impl Parameters {
         // that is present only gets its numbered bit.
         if !self.has_index(index) {
             self.present.set(index.get())?;
-            self.list.push(Parameter::Indexed(index));
         }
         if numbered {
             self.names
@@ -214,18 +191,13 @@ impl Parameters {
             return Ok(index);
         }
 
-        // An `Indexed` slot occupies this index: replace it with the named one.
-        if self.has_index(index) {
-            self.list.retain(|parameter| parameter.index() != index);
-        }
-
+        // An indexed slot at this index becomes the named one.
         tracing::trace!("named parameter at {index} as {name}");
         self.present.set(index.get())?;
         let names = self.names.get_or_insert_with(Box::default);
         names.numbered.clear(index.get());
         names.name_to_index.entry(name.clone()).or_insert(index);
-        names.index_to_name.insert(index, name.clone());
-        self.list.push(Parameter::Named(name, index));
+        names.index_to_name.insert(index, name);
         Ok(index)
     }
 
@@ -336,7 +308,7 @@ mod tests {
             assert!(parameters.has_index(expected));
             assert!(!parameters.is_indexed(expected));
         }
-        assert_eq!(parameters.list.len(), n, "no duplicate slots");
+        assert_eq!(parameters.present.count(), n, "no duplicate slots");
     }
 
     #[test]
@@ -348,7 +320,7 @@ mod tests {
         assert_eq!(a1, a2);
         assert_ne!(a1, b);
         assert_eq!(parameters.count(), 2);
-        assert_eq!(parameters.list.len(), 2);
+        assert_eq!(parameters.present.count(), 2);
     }
 
     #[test]
@@ -364,7 +336,7 @@ mod tests {
         assert_eq!(parameters.name(idx).as_deref(), Some(":x"));
         assert_eq!(parameters.index(":x"), Some(idx));
         assert_eq!(
-            parameters.list.len(),
+            parameters.present.count(),
             1,
             "indexed slot replaced, not duplicated"
         );
@@ -401,7 +373,7 @@ mod tests {
         for _ in 0..100 {
             assert_eq!(parameters.push_index(idx).unwrap(), idx);
         }
-        assert_eq!(parameters.list.len(), 1);
+        assert_eq!(parameters.present.count(), 1);
         assert_eq!(parameters.count(), 5);
         assert!(parameters.has_index(idx));
     }
