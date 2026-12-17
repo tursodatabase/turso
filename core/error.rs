@@ -310,6 +310,8 @@ pub enum LimboError {
     /// PRAGMA query_only refuses a statement that writes.
     #[error("Cannot execute {0} in query_only mode")]
     QueryOnly(&'static str),
+    #[error("malformed JSON")]
+    MalformedJson,
     /// A statement uses something the engine does not support, such as a
     /// feature in a place where the engine cannot run it.
     #[error("{0}")]
@@ -389,6 +391,9 @@ pub enum LimboError {
     DivisionByZero,
     #[error("invalid input syntax for type numeric: \"{0}\"")]
     InvalidTextRepresentation(String),
+    /// A value that is not the text or the number of a boolean.
+    #[error("invalid input for type boolean: \"{0}\"")]
+    InvalidBoolean(String),
     /// A text that is not a label of an enum type.
     #[error("invalid input value for enum {}: \"{}\"", crate::util::quote_identifier(&.0.type_name), .0.label)]
     InvalidEnumLabel(Box<InvalidEnumLabel>),
@@ -840,6 +845,7 @@ impl LimboError {
             Self::Constraint(_)
                 | Self::ConstraintViolation(_)
                 | Self::InvalidTextRepresentation(_)
+                | Self::InvalidBoolean(_)
                 | Self::NumberOutOfRange(_)
                 | Self::DivisionByZero
         )
@@ -894,6 +900,7 @@ impl LimboError {
                 | Self::WrongObjectKind(_)
                 | Self::WrongObjectState(_)
                 | Self::QueryOnly(_)
+                | Self::MalformedJson
         )
     }
 

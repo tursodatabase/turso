@@ -253,3 +253,15 @@ test index-expression-compares-timestamp-with-timestamptz {
 }
 @sqlstate 42P17
 expect error {}
+
+test malformed-json {
+    SELECT '[1'::json -> 0;
+}
+@sqlstate 22P02
+expect error {}
+
+test invalid-boolean-called-no-such-table {
+    SELECT 'no such table'::boolean;
+}
+@sqlstate 22P02
+expect error {}

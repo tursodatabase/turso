@@ -439,9 +439,6 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
             }
         },
         LimboError::ForeignKeyConstraint(_) => ERRCODE_FOREIGN_KEY_VIOLATION,
-        LimboError::Constraint(msg) if msg.starts_with("invalid input for type boolean") => {
-            ERRCODE_INVALID_TEXT_REPRESENTATION
-        }
         LimboError::Constraint(_) => ERRCODE_INTEGRITY_CONSTRAINT_VIOLATION,
         LimboError::LexerError(_) => ERRCODE_SYNTAX_ERROR,
         LimboError::ParseError(msg) => parse_error_sqlstate(msg),
@@ -470,9 +467,10 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::SqlError(msg) => sql_error_sqlstate(msg),
         LimboError::PlanningError(_) => ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION,
         LimboError::DivisionByZero => ERRCODE_DIVISION_BY_ZERO,
-        LimboError::InvalidTextRepresentation(_) | LimboError::InvalidEnumLabel(_) => {
-            ERRCODE_INVALID_TEXT_REPRESENTATION
-        }
+        LimboError::InvalidTextRepresentation(_)
+        | LimboError::InvalidBoolean(_)
+        | LimboError::InvalidEnumLabel(_)
+        | LimboError::MalformedJson => ERRCODE_INVALID_TEXT_REPRESENTATION,
         LimboError::IntegerOverflow | LimboError::NumberOutOfRange(_) => {
             ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE
         }
@@ -549,8 +547,6 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         // which ones. PostgreSQL itself reports 42883 for some of these, so this
         // code differs from 42883 only where PostgreSQL also refuses.
         ERRCODE_FEATURE_NOT_SUPPORTED
-    } else if msg == "malformed JSON" {
-        ERRCODE_INVALID_TEXT_REPRESENTATION
     } else if msg.starts_with("cannot change ownership of identity sequence") {
         ERRCODE_FEATURE_NOT_SUPPORTED
     } else if msg == "subqueries in policies are not supported"
@@ -784,7 +780,6 @@ mod tests {
                 "subqueries in policies are not supported",
                 ERRCODE_FEATURE_NOT_SUPPORTED,
             ),
-            ("malformed JSON", ERRCODE_INVALID_TEXT_REPRESENTATION),
             (
                 "Invalid statement: syntax error at or near \"'malformed JSON'\"",
                 ERRCODE_SYNTAX_ERROR,
