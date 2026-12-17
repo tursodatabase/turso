@@ -225,3 +225,47 @@ test equality-seek-on-real-index {
 expect {
     82|2542981.0
 }
+
+# Without temporary indexes, a range seek with one bound from an earlier table
+# does not keep the hash join out. The range term stays a filter.
+@setup tables
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test earlier-rowid-range-without-automatic-index-gets-hash-join-plan {
+    PRAGMA automatic_index = OFF;
+    EXPLAIN QUERY PLAN
+    SELECT count(*) FROM logs a JOIN events e ON e.ts = a.user_id AND e.id < a.id;
+}
+expect {
+    1|0|0|HASH JOIN logs AS a
+    2|0|0|SCAN events AS e
+}
+
+@setup tables
+test earlier-rowid-range-without-automatic-index {
+    PRAGMA automatic_index = OFF;
+    SELECT count(*), total(a.id * 1000 + e.id)
+    FROM logs a JOIN events e ON e.ts = a.user_id AND e.id < a.id;
+}
+expect {
+    186|7451211.0
+}
+
+@setup tables
+test left-join-earlier-rowid-range-without-automatic-index {
+    PRAGMA automatic_index = OFF;
+    SELECT count(*), count(e.id), total(a.id * 1000 + e.id)
+    FROM logs a LEFT JOIN events e ON e.ts = a.user_id AND e.id < a.id;
+}
+expect {
+    195|186|7451211.0
+}
+
+@setup tables
+test not-exists-earlier-rowid-range-without-automatic-index {
+    PRAGMA automatic_index = OFF;
+    SELECT count(*), total(a.id) FROM logs a
+    WHERE NOT EXISTS (SELECT 1 FROM events e WHERE e.ts = a.user_id AND e.id < a.id);
+}
+expect {
+    9|151.0
+}

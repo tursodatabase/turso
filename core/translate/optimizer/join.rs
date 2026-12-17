@@ -26,8 +26,8 @@ use crate::{
         expr::expr_references_subquery_id,
         optimizer::{
             access_method::{
-                estimate_hash_join_cost, tables_in_hashable_equal_test,
-                try_hash_join_access_method, AccessMethodParams,
+                classify_inner_btree_read, estimate_hash_join_cost, tables_in_hashable_equal_test,
+                try_hash_join_access_method, AccessMethodParams, InnerBtreeRead,
             },
             cost::{
                 estimate_rows_per_seek, index_access_is_unique_point_lookup,
@@ -671,7 +671,8 @@ fn join_lhs_and_rhs(
     //
     // - The would-be build table is accessed via a scan, or we can preserve its
     //   filters by materializing rowids.
-    // - The probe table is not using a selective index seek we’d prefer to keep.
+    // - The probe table does not use a selective seek that we prefer to keep
+    //   (see [InnerBtreeRead::SelectiveSeek]).
     // - The build table has no remaining constraints from prior tables that are
     //   not already consumed as hash-join keys in earlier hash joins.
     if let Some(lhs) = lhs {
@@ -682,12 +683,15 @@ fn join_lhs_and_rhs(
             best_access_method.params,
             AccessMethodParams::BTreeTable {
                 ref index,
-                build_index,
+                build_index: false,
                 ref constraint_refs,
                 ..
-            } if !constraint_refs.is_empty()
-                && !build_index
-                && index.as_ref().is_none_or(|index| !index.ephemeral)
+            } if index.as_ref().is_none_or(|index| !index.ephemeral)
+                && classify_inner_btree_read(
+                    index.as_deref(),
+                    constraint_refs,
+                    &rhs_constraints.constraints,
+                ) == InnerBtreeRead::SelectiveSeek
         );
         let rhs_builds_index = matches!(
             best_access_method.params,
