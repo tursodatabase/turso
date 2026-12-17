@@ -728,6 +728,16 @@ fn rewrite_as_semi_or_anti_join(
         .iter()
         .map(|table| table.internal_id)
         .collect();
+    // Each use of a result alias copies the subquery with the same inner
+    // tables. Once one copy is a join, the next copy must stay a subquery,
+    // because a table can be in the join only one time.
+    if inner_table_ids.iter().any(|id| {
+        plan.table_references
+            .find_table_by_internal_id(*id)
+            .is_some()
+    }) {
+        return Ok(false);
+    }
 
     for term in inner_plan.where_clause.iter().chain(extra_term.iter()) {
         if !can_move_join_term(&term.expr, &outer_table_ids, &inner_table_ids) {

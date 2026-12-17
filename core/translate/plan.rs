@@ -2170,7 +2170,21 @@ impl TableReferences {
     }
 
     /// Add a new [JoinedTable] to the query plan.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the plan already has a table with the same internal ID.
+    /// Lookups by internal ID find only the first such table, so the second
+    /// table would get no conditions and give wrong rows.
     pub fn add_joined_table(&mut self, joined_table: JoinedTable) {
+        assert!(
+            !self
+                .joined_tables
+                .iter()
+                .any(|table| table.internal_id == joined_table.internal_id),
+            "the plan already has a table with internal ID {}",
+            joined_table.internal_id
+        );
         self.joined_tables.push(joined_table);
     }
 

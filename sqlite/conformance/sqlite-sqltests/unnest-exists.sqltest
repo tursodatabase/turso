@@ -1154,6 +1154,20 @@ expect {
     5|2
 }
 
+# Each use of the alias n is a copy of the subquery that reads the same table
+# c. Only one copy can become a join, because a table can be in the join only
+# one time.
+@setup count_schema
+test count-comparisons-through-a-repeated-result-alias {
+    SELECT id, (SELECT count(*) FROM c WHERE c.p_id = p.id) AS n FROM p
+    WHERE n = 0 AND n <= 0
+    ORDER BY id;
+}
+expect {
+    2|0
+    4|0
+}
+
 # The count reads every matching row, so it reaches the row that is not JSON
 # after the first match of p.id = 1. A join that stops at the first match
 # would skip that row and hide the error.
