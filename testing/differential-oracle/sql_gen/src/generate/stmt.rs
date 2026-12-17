@@ -117,6 +117,7 @@ fn collect_capability_allowed_stmts<C: Capabilities>() -> Vec<StmtKind> {
     }
     if C::PRAGMA {
         candidates.push(StmtKind::PragmaForeignKeyList);
+        candidates.push(StmtKind::PragmaDeferForeignKeys);
     }
     if C::BEGIN {
         candidates.push(StmtKind::Begin);
@@ -216,6 +217,8 @@ fn is_stmt_valid_for_schema(
         | StmtKind::Rollback
         | StmtKind::Savepoint
         | StmtKind::Release => true,
+        // A connection setting, valid with any schema.
+        StmtKind::PragmaDeferForeignKeys => true,
         // Stubs — always valid (would require tables for views but weight is 0 anyway)
         StmtKind::CreateView => has_tables,
         StmtKind::DropView => true,
@@ -246,6 +249,7 @@ fn is_stmt_valid_for_dialect(kind: StmtKind, dialect: Dialect) -> bool {
             | StmtKind::Savepoint
             | StmtKind::Release => true,
             StmtKind::PragmaForeignKeyList
+            | StmtKind::PragmaDeferForeignKeys
             | StmtKind::CreateTrigger
             | StmtKind::DropTrigger
             | StmtKind::CreateView
@@ -291,6 +295,7 @@ fn dispatch_stmt_generation<C: Capabilities>(
         StmtKind::CreateIndex => generate_create_index(generator, ctx),
         StmtKind::DropIndex => generate_drop_index(generator, ctx),
         StmtKind::PragmaForeignKeyList => generate_pragma_foreign_key_list(generator, ctx),
+        StmtKind::PragmaDeferForeignKeys => Ok(generate_pragma_defer_foreign_keys(ctx)),
         StmtKind::Begin => Ok(Stmt::Begin),
         StmtKind::Commit => Ok(Stmt::Commit),
         StmtKind::Rollback => Ok(generate_rollback(ctx)),
@@ -1433,7 +1438,7 @@ pub fn generate_drop_table<C: Capabilities>(
 ) -> Result<Stmt, GenError> {
     let policy = generator.policy();
     let schema = generator.schema();
-    let unreferenced: Vec<&Table> = match policy.dialect {
+    let mut candidates: Vec<&Table> = match policy.dialect {
         Dialect::Sqlite => Vec::new(),
         Dialect::Postgres => schema
             .tables
@@ -1441,17 +1446,61 @@ pub fn generate_drop_table<C: Capabilities>(
             .filter(|table| !is_referenced_by_another_table(schema, table))
             .collect(),
     };
-    let table = if unreferenced.is_empty() {
-        ctx.choose(&schema.tables)
-    } else {
-        ctx.choose(&unreferenced).copied()
+    if candidates.is_empty() {
+        candidates = schema.tables.iter().collect();
     }
-    .ok_or_else(|| GenError::schema_empty("tables"))?;
+    if candidates.is_empty() {
+        return Err(GenError::schema_empty("tables"));
+    }
+    let gap = KnownGap::DropTableUndercountsMissingParentInSqlite;
+    if policy.avoids(gap) {
+        let in_transaction = ctx.transaction().is_open();
+        let before = candidates.len();
+        candidates
+            .retain(|table| !drop_can_undercount_missing_parent(schema, table, in_transaction));
+        if candidates.len() < before {
+            ctx.record_avoided_gap(gap);
+        }
+    }
+    let Some(table) = ctx.choose(&candidates).copied() else {
+        // Every table would show the gap: write DROP TABLE IF EXISTS of a
+        // new name, which drops nothing.
+        let names = schema.tables.iter().map(|t| t.name.clone()).collect();
+        return Ok(Stmt::DropTable(DropTableStmt {
+            table: ctx.gen_unique_name("tbl", &names),
+            if_exists: true,
+        }));
+    };
 
     Ok(Stmt::DropTable(DropTableStmt {
         table: table.qualified_name(),
         if_exists: ctx.gen_bool_with_prob(policy.drop_table_config.if_exists_probability),
     }))
+}
+
+/// Whether DROP TABLE of `table` can show
+/// [`KnownGap::DropTableUndercountsMissingParentInSqlite`]: a foreign key of
+/// `table` has no parent table, and SQLite deletes the rows of `table`
+/// before it drops it. SQLite does that when a foreign key references
+/// `table`, or when deferred violations are open, which needs an open
+/// transaction.
+fn drop_can_undercount_missing_parent(
+    schema: &Schema,
+    table: &Table,
+    in_transaction: bool,
+) -> bool {
+    let has_missing_parent = table
+        .foreign_keys
+        .iter()
+        .any(|fk| schema.parent_of(fk).is_none());
+    let is_referenced = || {
+        schema
+            .tables
+            .iter()
+            .flat_map(|t| &t.foreign_keys)
+            .any(|fk| fk.parent_table == table.name && fk.parent_database == table.database)
+    };
+    has_missing_parent && (in_transaction || is_referenced())
 }
 
 /// Generate an ALTER TABLE statement.
@@ -1816,6 +1865,19 @@ pub fn generate_pragma_foreign_key_list<C: Capabilities>(
         database: table.database.clone(),
         table: table.unqualified_name().to_string(),
     }))
+}
+
+/// Generate `PRAGMA defer_foreign_keys`. Half of the statements set it ON,
+/// because ON defers every foreign key until COMMIT. A quarter set it OFF,
+/// and a quarter read it, which shows whether both engines reset the flag at
+/// the end of a transaction.
+fn generate_pragma_defer_foreign_keys(ctx: &mut Context) -> Stmt {
+    let value = match ctx.gen_range(4) {
+        0 => None,
+        1 => Some(false),
+        _ => Some(true),
+    };
+    Stmt::PragmaDeferForeignKeys(value)
 }
 
 /// Generate a CREATE TRIGGER statement. In foreign key runs it is often a

@@ -179,6 +179,49 @@ pub enum KnownGap {
     /// lists a column twice, and by making a new index that lists a column
     /// twice non-unique when it would match the parent key of a foreign key.
     RepeatedParentColumnChecksOneChildColumnInSqlite,
+    /// No issue yet, found by this fuzzer; SQLite's behavior, which Turso
+    /// does not copy because Turso's behavior is the correct one. Both
+    /// engines count open foreign key violations: the statement has a
+    /// counter for immediate keys, checked at the end of the statement, and
+    /// the transaction has a counter for deferred keys, checked at COMMIT.
+    /// In the DELETE that DROP TABLE runs, SQLite (3.54) subtracts one from
+    /// the counter for each row whose key to a missing parent table is not
+    /// NULL, even when the counter is zero (`pTo==0` in `sqlite3FkCheck`).
+    /// Turso subtracts only while the counter is above zero. The engines
+    /// differ only when SQLite subtracts more than the statements counted,
+    /// which needs orphan rows that no statement counted, such as rows
+    /// written while foreign keys were off.
+    ///
+    /// For an immediate key, the counter of the statement goes below zero,
+    /// and the check after the DELETE fails with "FOREIGN KEY constraint
+    /// failed". In this script, the self-reference `r` makes SQLite run the
+    /// DELETE, and the only row of `t` is an orphan of `gone`, so the DELETE
+    /// removes a violation and causes none. SQLite fails the drop and Turso
+    /// drops the table: `CREATE TABLE t (id INTEGER PRIMARY KEY, r INTEGER
+    /// REFERENCES t(id), m INTEGER REFERENCES gone(x)); PRAGMA
+    /// foreign_keys=OFF; INSERT INTO t VALUES (1, NULL, 5); PRAGMA
+    /// foreign_keys=ON; DROP TABLE t;`.
+    ///
+    /// For a deferred key, the counter of the transaction goes below the
+    /// number of open violations, so a later violation cancels out and
+    /// SQLite commits orphan rows. After `CREATE TABLE q (id INTEGER PRIMARY
+    /// KEY); CREATE TABLE d (x REFERENCES q(id) DEFERRABLE INITIALLY
+    /// DEFERRED); CREATE TABLE c (x REFERENCES gone(id) DEFERRABLE INITIALLY
+    /// DEFERRED); PRAGMA foreign_keys=OFF; INSERT INTO c VALUES (1), (2);
+    /// PRAGMA foreign_keys=ON;`, the script `BEGIN; INSERT INTO d VALUES (7);
+    /// DROP TABLE c; INSERT INTO d VALUES (8); COMMIT;` commits on SQLite and
+    /// fails on Turso. Then `PRAGMA foreign_key_check` reports the two rows
+    /// of `d` on both engines. The script needs two rows in `c`: with one,
+    /// the SQLite counter is 1 at COMMIT, and both engines fail.
+    ///
+    /// Do not remove this gap by copying SQLite. SQLite runs the DELETE when
+    /// a foreign key references the table, or when the table has a deferred
+    /// key (or `PRAGMA defer_foreign_keys` is on) and deferred violations
+    /// are open. Avoided by not dropping a table that has a foreign key
+    /// whose parent table does not exist when a foreign key references the
+    /// table, or when a transaction is open: the generator does not track
+    /// deferred violations, and they can be open only in a transaction.
+    DropTableUndercountsMissingParentInSqlite,
     /// #12120: Turso matches the parent columns of a foreign key to a
     /// UNIQUE index or PRIMARY KEY only in the order of the index, where
     /// SQLite accepts any order. For example, after `CREATE TABLE p (a, b,
@@ -229,6 +272,7 @@ impl KnownGap {
             KnownGap::FailedStatementKeepsDeferredViolations
             | KnownGap::ReplaceOrUpsertSkipsCheckInSqlite
             | KnownGap::RepeatedParentColumnChecksOneChildColumnInSqlite
+            | KnownGap::DropTableUndercountsMissingParentInSqlite
             | KnownGap::PermutedParentKeyIsMismatch
             | KnownGap::StrictTypeCheckBeforeRowidConflict
             | KnownGap::OrRollbackRollsBackOnTypeError
@@ -267,6 +311,7 @@ impl KnownGap {
             | KnownGap::TursopgConfusesSameNameTablesInJoin
             | KnownGap::ReplaceOrUpsertSkipsCheckInSqlite
             | KnownGap::RepeatedParentColumnChecksOneChildColumnInSqlite
+            | KnownGap::DropTableUndercountsMissingParentInSqlite
             | KnownGap::PermutedParentKeyIsMismatch
             | KnownGap::StrictTypeCheckBeforeRowidConflict
             | KnownGap::OrRollbackRollsBackOnTypeError => false,
