@@ -36,7 +36,7 @@ impl StatementTyper {
     /// for one function). `call` is the typed node of the call, with its
     /// collations. `name` is the name of the function as the statement
     /// writes it, and `alias` the alias of the table.
-    fn function_columns(
+    pub(crate) fn function_columns(
         &self,
         call: &Expr,
         name: &str,

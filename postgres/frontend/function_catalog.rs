@@ -33,21 +33,27 @@ use crate::error::sqlstate_error;
 use crate::oids::FIRST_NORMAL_OBJECT_ID;
 use crate::roles::stored_role_id;
 use crate::schema_init::TableInit;
-use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
+use crate::schema_state::{
+    change_schema_state, emit_catalog_apply, emit_function_catalog_apply, schema_state,
+};
 use crate::sql_functions::{created_definition, function_namespace, Definition, SqlFunction};
 
 pub(crate) const FUNCTIONS_TABLE_NAME: &str = "__turso_internal_functions";
 
 /// `sql` is the text of the CREATE FUNCTION statement. `pronargs` is the
 /// number of parameters: a schema has one function of a name for each
-/// number of parameters, which [`FunctionCatalog`] checks.
+/// number of parameters, which [`FunctionCatalog`] checks. `proargtypes`
+/// (the oids with a space between two) and `prorettype` are the types that
+/// the statement found with its search path, as pg_proc keeps them.
 const CREATE_FUNCTIONS_TABLE_SQL: &str = "CREATE TABLE __turso_internal_functions (\
     oid INTEGER PRIMARY KEY, \
     proname TEXT NOT NULL, \
     pronamespace INTEGER NOT NULL, \
     pronargs INTEGER NOT NULL, \
     proowner INTEGER NOT NULL, \
-    sql TEXT NOT NULL)";
+    sql TEXT NOT NULL, \
+    proargtypes TEXT NOT NULL, \
+    prorettype INTEGER NOT NULL)";
 
 /// The positions of the columns of the functions table. `oid` is at 0.
 const PRONAME_COLUMN: usize = 1;
@@ -55,6 +61,8 @@ const PRONAMESPACE_COLUMN: usize = 2;
 const PRONARGS_COLUMN: usize = 3;
 const PROOWNER_COLUMN: usize = 4;
 const SQL_COLUMN: usize = 5;
+const PROARGTYPES_COLUMN: usize = 6;
+const PRORETTYPE_COLUMN: usize = 7;
 
 pub(crate) const TABLE_INIT: TableInit = TableInit {
     table: FUNCTIONS_TABLE_NAME,
@@ -70,8 +78,8 @@ pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
         .is_some()
         .then(|| {
             format!(
-                "SELECT oid, proname, pronamespace, pronargs, proowner, sql \
-                 FROM {FUNCTIONS_TABLE_NAME}"
+                "SELECT oid, proname, pronamespace, pronargs, proowner, sql, proargtypes, \
+                 prorettype FROM {FUNCTIONS_TABLE_NAME}"
             )
         })
 }
@@ -104,6 +112,11 @@ impl FunctionCatalog {
         self.oids_by_name
             .get(&(namespace, name.to_string(), argument_count))
             .and_then(|oid| self.by_oid.get(oid))
+    }
+
+    /// The function with the pg_proc oid `oid`.
+    pub(crate) fn by_oid(&self, oid: crate::typing::Oid) -> Option<&Arc<SqlFunction>> {
+        self.by_oid.get(&i64::from(oid))
     }
 
     /// The functions in the order of their oids.
@@ -154,22 +167,29 @@ fn function_from_row(row: &[Value]) -> turso_core::Result<SqlFunction> {
             "{FUNCTIONS_TABLE_NAME} has an invalid row: {row:?}"
         ))
     };
-    let [Value::Numeric(Numeric::Integer(oid)), Value::Text(name), Value::Numeric(Numeric::Integer(namespace)), Value::Numeric(Numeric::Integer(argument_count)), Value::Numeric(Numeric::Integer(owner)), Value::Text(sql)] =
+    let [Value::Numeric(Numeric::Integer(oid)), Value::Text(name), Value::Numeric(Numeric::Integer(namespace)), Value::Numeric(Numeric::Integer(argument_count)), Value::Numeric(Numeric::Integer(owner)), Value::Text(sql), Value::Text(argument_types), Value::Numeric(Numeric::Integer(return_type))] =
         row
     else {
         return Err(corrupt());
     };
+    let argument_types = argument_types
+        .as_str()
+        .split_whitespace()
+        .map(|oid| oid.parse::<crate::typing::Oid>().map_err(|_| corrupt()))
+        .collect::<turso_core::Result<Vec<_>>>()?;
     if *oid < FIRST_NORMAL_OBJECT_ID {
         return Err(corrupt());
     }
-    Ok(SqlFunction::from_stored(
+    SqlFunction::from_stored(
         *oid,
         name.as_str().to_string(),
         NamespaceId::new(u32::try_from(*namespace).map_err(|_| corrupt())?),
         stored_role_id(*owner).ok_or_else(corrupt)?,
         usize::try_from(*argument_count).map_err(|_| corrupt())?,
+        argument_types,
+        crate::typing::Oid::try_from(*return_type).map_err(|_| corrupt())?,
         sql.as_str(),
-    ))
+    )
 }
 
 /// Emits the bytecode that stores the function of `CREATE [OR REPLACE]
@@ -206,16 +226,18 @@ pub(crate) fn emit_create_function(
             writer.update(
                 program,
                 &row,
-                &[SQL_COLUMN],
+                &[SQL_COLUMN, PROARGTYPES_COLUMN, PRORETTYPE_COLUMN],
                 Duplicates::Refuse,
-                |program| {
-                    program.emit_insn(Insn::String8 {
-                        value: create.sql.to_string(),
-                        dest: row.column(SQL_COLUMN),
-                    });
-                },
+                |program| emit_definition_columns(program, &row, create.sql, &definition),
             );
-            emit_catalog_apply(
+            // FIXME(pg-search-path): the new body can call a function
+            // without a schema. A stored DEFAULT or CHECK constraint that
+            // calls this function then cannot be bound, because the bind of
+            // the stored schema has no search path, and the statement fails
+            // with 0A000. PostgreSQL accepts the statement and finds the
+            // function of the body with the search path of the session
+            // that computes the expression.
+            emit_function_catalog_apply(
                 program,
                 FunctionReplaced {
                     oid: function.oid,
@@ -241,12 +263,15 @@ pub(crate) fn emit_create_function(
                 row.column(PRONARGS_COLUMN),
             );
             program.emit_int(owner.get(), row.column(PROOWNER_COLUMN));
-            program.emit_insn(Insn::String8 {
-                value: create.sql.to_string(),
-                dest: row.column(SQL_COLUMN),
-            });
+            emit_definition_columns(program, &row, create.sql, &definition);
             writer.insert(program, &row);
-            emit_catalog_apply(
+            // FIXME(pg-catalog): the stored text of a table names a
+            // function and not its oid, so a new function can change which
+            // function a stored call finds at the next open. The second
+            // bind makes the same choice now. PostgreSQL keeps the oid in
+            // pg_attrdef.adbin and pg_constraint.conbin, where a new
+            // function changes nothing.
+            emit_function_catalog_apply(
                 program,
                 FunctionCreated {
                     name: name.to_string(),
@@ -259,6 +284,33 @@ pub(crate) fn emit_create_function(
             Ok(())
         }
     }
+}
+
+/// Emits the columns of `row` that the statement `sql` defines: its text,
+/// and the oids of the types of `definition`.
+fn emit_definition_columns(
+    program: &mut ProgramBuilder,
+    row: &RowRegs,
+    sql: &str,
+    definition: &Definition,
+) {
+    program.emit_insn(Insn::String8 {
+        value: sql.to_string(),
+        dest: row.column(SQL_COLUMN),
+    });
+    let argument_types: Vec<String> = definition
+        .argument_types
+        .iter()
+        .map(|oid| oid.to_string())
+        .collect();
+    program.emit_insn(Insn::String8 {
+        value: argument_types.join(" "),
+        dest: row.column(PROARGTYPES_COLUMN),
+    });
+    program.emit_int(
+        i64::from(definition.return_type),
+        row.column(PRORETTYPE_COLUMN),
+    );
 }
 
 /// Emits the bytecode that deletes the functions of `DROP FUNCTION`. Fails
@@ -328,11 +380,26 @@ fn emit_delete_functions(
         return Ok(());
     }
     let writer = open_functions_writer(program, schema)?;
-    for &oid in oids {
+    for (position, &oid) in oids.iter().enumerate() {
         emit_delete_comments(program, schema, oid, Dropped::Function)?;
         let row = emit_seek_function(program, &writer, oid);
         writer.delete(program, &row);
-        emit_catalog_apply(program, FunctionDropped { oid }, vec![]);
+        if position + 1 < oids.len() {
+            emit_catalog_apply(program, FunctionDropped { oid }, vec![]);
+            continue;
+        }
+        // The last change binds the stored expressions again, without each
+        // dropped function.
+        // FIXME(pg-depend): the body of another function can call a dropped
+        // function. A stored DEFAULT or CHECK constraint that calls that
+        // other function then cannot be bound, and the statement fails with
+        // 0A000. PostgreSQL has no row of pg_depend for a call in a body
+        // that is text, so it drops the function, and the DEFAULT fails with
+        // 42883 when a statement computes it. A DEFAULT or a CHECK
+        // constraint that calls the dropped function itself has a row of
+        // pg_depend, and DROP FUNCTION fails with 2BP01 before it comes
+        // here.
+        emit_function_catalog_apply(program, FunctionDropped { oid }, vec![]);
     }
     Ok(())
 }

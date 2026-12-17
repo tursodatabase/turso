@@ -1,33 +1,11 @@
 //! The `TimeZone` setting of a session.
 
-use std::sync::Arc;
-
-use turso_core::{Connection, LimboError};
+use turso_core::LimboError;
 use turso_pg_catalog::errcodes::{ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_PARAMETER_VALUE};
-use turso_pg_tz::FoundZone;
 
 use crate::error::sqlstate_error;
-use crate::settings::PgSessionState;
 
 pub(crate) const DEFAULT_TIME_ZONE: &str = "Etc/UTC";
-
-/// The time zone of the session of `connection`: UTC when there is no session.
-pub(crate) fn session_zone(connection: Option<&Connection>) -> Arc<FoundZone> {
-    connection
-        .and_then(|connection| connection.context::<PgSessionState>())
-        .map_or_else(default_zone, PgSessionState::time_zone)
-}
-
-pub(crate) fn default_zone() -> Arc<FoundZone> {
-    static DEFAULT: std::sync::OnceLock<Arc<FoundZone>> = std::sync::OnceLock::new();
-    DEFAULT
-        .get_or_init(|| {
-            Arc::new(
-                turso_pg_tz::lookup(DEFAULT_TIME_ZONE).expect("the database has the default zone"),
-            )
-        })
-        .clone()
-}
 
 /// Whether the session can have the time zone `value`, as a connection that asks for it needs.
 pub fn check_time_zone(value: &str) -> crate::error::Result<()> {

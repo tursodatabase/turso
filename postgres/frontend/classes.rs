@@ -47,19 +47,18 @@ use turso_pg_catalog::errcodes::{
 };
 use turso_pg_catalog::{CatalogTable, PgRewrite};
 
-use turso_pg_parser::translator::PG_CLASS_OID;
-
 use crate::acl::{Acl, ColumnAcls, Privileges, PUBLIC_OID};
 use crate::auth_members::role_does_not_exist;
 use crate::catalog::{engine_role_by_name, role_oid, role_oid_by_name};
 use crate::catalog_writer::{CatalogWriter, Duplicates, RowRegs};
 use crate::depends::{
     self, column_dependencies, Dependency, DependencyKind, ObjectAddress, Oid, SequenceOwner,
+    PG_CLASS_OID,
 };
 use crate::descriptions::{emit_delete_comments, Dropped};
 use crate::error::{not_supported, sqlstate_error, sqlstate_error_with_hint};
 use crate::function_catalog;
-use crate::indexes::{NewIndex, NewIndexColumn};
+use crate::indexes::{KeyType, NewIndex, NewIndexColumn};
 use crate::namespace::acl::emit_grant_schemas;
 pub(crate) use crate::oids::FIRST_NORMAL_OBJECT_ID;
 use crate::policies::{self, PolicyDetails, TablePolicies};
@@ -242,7 +241,7 @@ impl ClassCatalog {
             catalog.relation_metadata(schema, &relations, class)?;
         }
         // The file stores only user relations. Built-in identities belong to the binary.
-        for &(oid, name, kind, _) in crate::catalog::BUILTIN_CATALOGS {
+        for &(oid, name, kind, _) in crate::catalog::BUILTIN_CATALOGS.iter() {
             catalog.add(RelationClass {
                 oid,
                 relname: name.to_string(),
@@ -306,7 +305,7 @@ impl ClassCatalog {
                                 .get_indices(class.relnamespace, &class.relname)
                                 .next()
                                 .is_some(),
-                        table.own_check_constraints().count(),
+                        table.check_constraints.len(),
                     )
                 }
                 RelationKind::View => {
@@ -700,11 +699,21 @@ fn public_class_row(
                 .unwrap_or_else(|| oid.to_string())
         }))
     });
+    let reltype = match class.relkind {
+        RelationKind::Index | RelationKind::Sequence => Value::from_i64(0),
+        // FIXME(pg-row-types): PostgreSQL makes a composite type in pg_type
+        // for each table, view and materialized view, and reltype is its
+        // oid. tursopg makes no such type, so a read of the cell fails with
+        // 0A000. A pg_type row for each relation replaces this.
+        RelationKind::Table | RelationKind::View | RelationKind::MaterializedView => {
+            crate::catalog_columns::unsupported_cell("the row type of a relation")
+        }
+    };
     vec![
         Value::from_i64(class.oid),               // oid
         Value::build_text(class.relname.clone()), // relname
         Value::from_i64(crate::namespace::namespace_oid(class.relnamespace)),
-        Value::from_i64(0), // reltype
+        reltype,
         Value::from_i64(0), // reloftype
         Value::from_i64(role_oid(class.relowner)),
         Value::from_i64(access_method), // relam
@@ -717,6 +726,8 @@ fn public_class_row(
         Value::from_i64(0), // reltoastrelid
         Value::from_i64(i64::from(has_index)),
         Value::from_i64(i64::from(shared)),
+        // The translator refuses a temporary and an unlogged relation
+        // (FIXME(pg-unlogged) there), so each relation is permanent.
         Value::build_text("p"), // relpersistence
         Value::build_text(relkind_letter(class.relkind)),
         Value::from_i64(natts as i64),
@@ -1043,11 +1054,28 @@ impl Catalog for PostgresCatalog {
             CatalogCmd::DropFunction(drop) => {
                 return function_catalog::emit_drop_function(program, ctx, drop)
             }
+            CatalogCmd::DialectCatalog(statement) => {
+                return crate::user_types::emit_type_statement(program, ctx, statement.sql)
+            }
+            // `CheckAttributeType` runs when PostgreSQL makes the relation or
+            // the column, before their catalog rows. ADD COLUMN puts the new
+            // column last.
+            CatalogCmd::CreateTable(table) => {
+                check_column_types(ctx.schema, table.table.columns())?
+            }
+            CatalogCmd::AddColumn(column) => {
+                check_column_types(ctx.schema, column.table.columns().last())?
+            }
             _ => {}
         }
         SqliteCatalog.emit(program, ctx, cmd)?;
         match cmd {
             CatalogCmd::CreateTable(table) => {
+                crate::user_types::refuse_relation_with_type_name(
+                    ctx.schema,
+                    table.namespace,
+                    table.written_name.as_str(),
+                )?;
                 if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                     emit_new_table_rows(program, &rows, table)?;
                 }
@@ -1055,7 +1083,7 @@ impl Catalog for PostgresCatalog {
             CatalogCmd::CreateIndex(index) => {
                 if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                     let table_oid = rows.oid_of(index.namespace, index.table);
-                    let row = new_index_of_statement(index);
+                    let row = new_index_of_statement(ctx.schema, index);
                     let key_numbers =
                         crate::indexes::indkey(row.columns.iter().map(|column| column.position));
                     let index_oid_reg = rows.new_relation(
@@ -1136,6 +1164,11 @@ impl Catalog for PostgresCatalog {
                 }
             }
             CatalogCmd::CreateView(view) => {
+                crate::user_types::refuse_relation_with_type_name(
+                    ctx.schema,
+                    view.namespace,
+                    view.written_name.as_str(),
+                )?;
                 if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                     let view_oid_reg = rows.new_relation(
                         program,
@@ -1154,6 +1187,11 @@ impl Catalog for PostgresCatalog {
                 }
             }
             CatalogCmd::CreateMaterializedView(view) => {
+                crate::user_types::refuse_relation_with_type_name(
+                    ctx.schema,
+                    view.namespace,
+                    view.written_name.as_str(),
+                )?;
                 if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                     rows.new_relation(
                         program,
@@ -1313,24 +1351,17 @@ impl Catalog for PostgresCatalog {
                 crate::constraints::emit_dropped_column(program, ctx.schema, column)?;
                 emit_dependencies_after_dropped_column(program, ctx, column)?;
             }
-            CatalogCmd::DropType(ty) => {
-                let registered = ctx.schema.get_type_def_unchecked(ty.name).map_or_else(
-                    || ty.name.to_string(),
-                    |type_def| type_def.stored_name().to_string(),
-                );
-                crate::enum_labels::emit_delete_enum_labels(program, ctx.schema, &registered)?;
-            }
-            // A trigger has no class row, and neither has a virtual table,
-            // a domain or a schema.
+            // A trigger has no class row, and neither has a virtual table or
+            // a schema.
             CatalogCmd::CreateTrigger(_)
             | CatalogCmd::DropTrigger(_)
             | CatalogCmd::CreateVirtualTable(_)
-            | CatalogCmd::CreateType(_)
-            | CatalogCmd::ReplaceType(_)
             | CatalogCmd::CreateSchema(_)
             | CatalogCmd::DropSchema(_) => {}
-            CatalogCmd::CreateFunction(_) | CatalogCmd::DropFunction(_) => {
-                unreachable!("functions are stored above")
+            CatalogCmd::CreateFunction(_)
+            | CatalogCmd::DropFunction(_)
+            | CatalogCmd::DialectCatalog(_) => {
+                unreachable!("functions and types are stored above")
             }
         }
         Ok(())
@@ -1338,16 +1369,6 @@ impl Catalog for PostgresCatalog {
 
     fn provides_enum_label_ids(&self) -> bool {
         true
-    }
-
-    fn emit_enum_labels(
-        &self,
-        program: &mut ProgramBuilder,
-        ctx: &CmdContext<'_>,
-        type_name: &str,
-        change: turso_core::EnumLabelChange<'_>,
-    ) -> turso_core::Result<Vec<usize>> {
-        crate::enum_labels::emit_enum_labels(program, ctx, type_name, change)
     }
 
     fn emit_access(
@@ -1403,6 +1424,26 @@ impl Catalog for PostgresCatalog {
     fn load_steps(&self) -> Vec<Box<dyn LoadStep>> {
         crate::schema_state::load_steps()
     }
+}
+
+/// Fails as `CheckAttributeType` does when one of `columns`, the columns of
+/// a new relation or a new column, has a pseudo-type (42P16).
+fn check_column_types<'a>(
+    schema: &Schema,
+    columns: impl IntoIterator<Item = &'a turso_core::schema::Column>,
+) -> turso_core::Result<()> {
+    let typer = crate::sql_functions::schema_typer(schema);
+    for column in columns {
+        let name = column.name.as_str();
+        let ty = column
+            .value_type()
+            .expect("the typer gives each new column of a PostgreSQL table its type");
+        typer
+            .typer()
+            .check_attribute_type(name, ty.ty.id.0)
+            .map_err(crate::environment::engine_error)?;
+    }
+    Ok(())
 }
 
 /// Fails as PostgreSQL does when table `table` of `namespace` has a constraint
@@ -1648,6 +1689,7 @@ fn emit_new_table_rows(
                 position: Some(position),
                 descending: false,
                 nulls_first: false,
+                key_type: Some(KeyType::of_column(&btree.columns()[position])),
             }],
             partial: false,
         };
@@ -1697,14 +1739,18 @@ fn new_index_of_unique_set(table: &BTreeTable, set: &UniqueSet) -> NewIndex {
         .columns
         .iter()
         .map(|column| {
-            let (position, _) = table.get_column(&column.name).unwrap_or_else(|| {
+            let (position, table_column) = table.get_column(&column.name).unwrap_or_else(|| {
                 panic!(
                     "the constraint column \"{}\" is a column of \"{}\"",
                     column.name,
                     table.name.as_str()
                 )
             });
-            new_index_column(Some(position), Some(column.sort_order), column.nulls_order)
+            new_index_column(
+                Some((position, KeyType::of_column(table_column))),
+                Some(column.sort_order),
+                column.nulls_order,
+            )
         })
         .collect();
     NewIndex {
@@ -1718,8 +1764,11 @@ fn new_index_of_unique_set(table: &BTreeTable, set: &UniqueSet) -> NewIndex {
 /// What `pg_index` says about the index that the `CREATE INDEX` statement
 /// of `index` creates. The engine has resolved the statement: a key that is
 /// only a column reference, such as `(t.a)`, is that column.
-fn new_index_of_statement(index: &CreateIndex<'_>) -> NewIndex {
+fn new_index_of_statement(schema: &Schema, index: &CreateIndex<'_>) -> NewIndex {
     let resolved = index.index;
+    let table = schema
+        .get_btree_table(index.namespace, index.table)
+        .expect("the engine resolved the table of the index");
     NewIndex {
         unique: resolved.unique,
         primary: false,
@@ -1727,11 +1776,11 @@ fn new_index_of_statement(index: &CreateIndex<'_>) -> NewIndex {
             .columns
             .iter()
             .map(|column| {
-                new_index_column(
-                    column.expression().is_none().then_some(column.pos_in_table),
-                    Some(column.order),
-                    column.nulls_order,
-                )
+                let key = column.expression().is_none().then(|| {
+                    let position = column.pos_in_table;
+                    (position, KeyType::of_column(&table.columns()[position]))
+                });
+                new_index_column(key, Some(column.order), column.nulls_order)
             })
             .collect(),
         partial: resolved.where_clause.is_some(),
@@ -1742,15 +1791,16 @@ fn new_index_of_statement(index: &CreateIndex<'_>) -> NewIndex {
 /// PostgreSQL puts NULLs last in ascending order and first in descending
 /// order when the statement does not say where they go.
 fn new_index_column(
-    position: Option<usize>,
+    key: Option<(usize, KeyType)>,
     order: Option<ast::SortOrder>,
     nulls: Option<ast::NullsOrder>,
 ) -> NewIndexColumn {
     let descending = order == Some(ast::SortOrder::Desc);
     NewIndexColumn {
-        position,
+        position: key.map(|(position, _)| position),
         descending,
         nulls_first: nulls.map_or(descending, |nulls| nulls == ast::NullsOrder::First),
+        key_type: key.map(|(_, key_type)| key_type),
     }
 }
 
@@ -1812,7 +1862,8 @@ fn constraint_index_name(
     let is_check = |name: &str| {
         table
             .table
-            .own_check_constraints()
+            .check_constraints
+            .iter()
             .any(|check| check.name.as_deref() == Some(name))
     };
     let is_foreign_key = |name: &str| {

@@ -62,28 +62,17 @@ pub(crate) fn restore_in_stmt(stmt: &mut ast::Stmt) -> Result<()> {
             }
             Ok(())
         }
-        ast::Stmt::CreateDomain {
-            default,
-            constraints,
-            ..
-        } => {
-            if let Some(default) = default {
-                restore_in_expr(default)?;
-            }
-            for constraint in constraints {
-                restore_in_expr(&mut constraint.check)?;
-            }
-            Ok(())
-        }
         // The frontend refuses a role keyword in an index, because the
-        // keyword is not immutable. The engine keeps a policy as its
-        // expressions, which the frontend reads with `restore_in_expr`.
+        // keyword is not immutable. The frontend keeps the conditions of a
+        // policy as PostgreSQL text, which the PostgreSQL parser reads.
         ast::Stmt::CreateIndex { .. } | ast::Stmt::CreatePolicy { .. } => Ok(()),
         // The text of a function is PostgreSQL text, which the PostgreSQL
         // parser reads.
         ast::Stmt::CreateFunction { .. } => Ok(()),
-        // These definitions have no expression.
+        // These definitions have no expression. The frontend stores a domain
+        // in its own catalog, so the schema of the engine has none.
         ast::Stmt::CreateVirtualTable { .. }
+        | ast::Stmt::CreateDomain { .. }
         | ast::Stmt::CreateType { .. }
         | ast::Stmt::CreateRole { .. }
         | ast::Stmt::CreateSequence { .. }
@@ -109,6 +98,7 @@ pub(crate) fn restore_in_stmt(stmt: &mut ast::Stmt) -> Result<()> {
         | ast::Stmt::DropTrigger { .. }
         | ast::Stmt::DropType { .. }
         | ast::Stmt::DropView { .. }
+        | ast::Stmt::DialectCatalog { .. }
         | ast::Stmt::Grant { .. }
         | ast::Stmt::Insert { .. }
         | ast::Stmt::Optimize { .. }
@@ -207,7 +197,7 @@ mod tests {
     fn stored_trigger_and_materialized_view_get_the_keyword_back() {
         for sql in [
             "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW WHEN `USER` <> 'x' \
-             BEGIN SELECT test_assign('b', `CURRENT_USER`); END",
+             BEGIN SELECT f('b', `CURRENT_USER`); END",
             "CREATE MATERIALIZED VIEW mv AS SELECT a, `SESSION_USER` AS u FROM t \
              WHERE b = `CURRENT_ROLE`",
         ] {
@@ -251,7 +241,7 @@ mod tests {
     #[test]
     fn column_renamed_to_a_keyword_spelling_stays_a_column_after_reopen() {
         use std::sync::Arc;
-        use turso_core::{ConnectOpts, SessionRole, Value};
+        use turso_core::Value;
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("renamed-column.db");
@@ -264,10 +254,7 @@ mod tests {
                 crate::DatabaseOpts::new(),
             )
             .unwrap();
-            let conn = db
-                .connect(ConnectOpts::new(SessionRole::Superuser))
-                .unwrap();
-            conn.set_search_path(Some(vec!["public".to_string()]));
+            let conn = crate::session::PgConnection::connect(&db).unwrap();
             if !reopen {
                 for sql in [
                     "CREATE TABLE t (c text CHECK (c <> 'bad'), d text DEFAULT user, \

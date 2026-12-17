@@ -7,7 +7,7 @@ use turso_pg_tz::FoundZone;
 use crate::time_zone::{checked_setting, DEFAULT_TIME_ZONE};
 use turso_core::{Connection, ConnectionHooks, SavepointMemo};
 
-use crate::functions::parse_bool;
+use crate::functions::bool::parse_bool;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingScope {
@@ -657,6 +657,16 @@ const FIXED_PARAMETERS: &[FixedParameter] = &[
         validation: FixedValidation::Bool(false),
     },
     FixedParameter {
+        name: "bytea_output",
+        value: "hex",
+        validation: FixedValidation::Exact,
+    },
+    FixedParameter {
+        name: "array_nulls",
+        value: "on",
+        validation: FixedValidation::Bool(true),
+    },
+    FixedParameter {
         name: "quote_all_identifiers",
         value: "off",
         validation: FixedValidation::Bool(false),
@@ -684,6 +694,24 @@ const FIXED_PARAMETERS: &[FixedParameter] = &[
     FixedParameter {
         name: "client_min_messages",
         value: "warning",
+        validation: FixedValidation::Exact,
+    },
+    // The ports of formatting.c read the symbols of these locales. They know
+    // the symbols of the locale C only, which are also those of C.UTF-8, the
+    // locale of the database.
+    FixedParameter {
+        name: "lc_monetary",
+        value: "C",
+        validation: FixedValidation::Exact,
+    },
+    FixedParameter {
+        name: "lc_numeric",
+        value: "C",
+        validation: FixedValidation::Exact,
+    },
+    FixedParameter {
+        name: "lc_time",
+        value: "C",
         validation: FixedValidation::Exact,
     },
 ];

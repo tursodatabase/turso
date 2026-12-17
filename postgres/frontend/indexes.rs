@@ -20,9 +20,9 @@
 //! engine keeps the expressions and the predicate of an index in the SQL of
 //! the index, and changes that SQL when a column gets a new name. So the
 //! stored form here only names the index: `{"indexprs":<oid>}` and
-//! `{"indpred":<oid>}`. `pg_get_expr` reads the form with
-//! [`index_expression`] and prints the expressions or the predicate that
-//! the index has now.
+//! `{"indpred":<oid>}`. `pg_get_expr` reads the form and prints the
+//! expressions or the predicate that the index has now
+//! (`crate::catalog::index_expression_text`).
 
 use serde::{Deserialize, Serialize};
 use turso_core::schema::Schema;
@@ -31,7 +31,6 @@ use turso_pg_catalog::{CatalogTable, PgIndex};
 
 use crate::catalog_table::catalog;
 use crate::catalog_writer::{emit_oid_reference, CatalogWriter, Duplicates};
-use crate::pg_type::{int2vector_value, oidvector_value};
 
 const INDEXRELID_COLUMN: usize = 0;
 const INDRELID_COLUMN: usize = 1;
@@ -77,34 +76,46 @@ pub(crate) struct NewIndexColumn {
     pub(crate) position: Option<usize>,
     pub(crate) descending: bool,
     pub(crate) nulls_first: bool,
+    /// The type and the collation of the key, None for an expression.
+    pub(crate) key_type: Option<KeyType>,
+}
+
+/// The pg_type oid and the pg_collation oid of a key column of an index:
+/// those of its column in the table (atttypid and attcollation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KeyType {
+    type_oid: u32,
+    collation: u32,
+}
+
+impl KeyType {
+    /// The key type of the table column `column`.
+    pub(crate) fn of_column(column: &turso_core::schema::Column) -> KeyType {
+        let ty = column
+            .value_type()
+            .expect("each column of a table of a user has a type");
+        KeyType {
+            type_oid: ty.ty.id.0,
+            collation: ty.collation.0,
+        }
+    }
 }
 
 /// The stored form of `indexprs` or `indpred`: the oid of the index that
 /// has the expressions or the predicate.
 #[derive(Serialize, Deserialize)]
-enum StoredExpression {
+pub(crate) enum StoredExpression {
     #[serde(rename = "indexprs")]
     Expressions(i64),
     #[serde(rename = "indpred")]
     Predicate(i64),
 }
 
-/// What a value of `indexprs` or `indpred` stands for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum IndexExpression {
-    /// The expressions of the index with this oid.
-    Expressions(i64),
-    /// The predicate of the index with this oid.
-    Predicate(i64),
-}
-
-/// What `stored`, a value of `indexprs` or `indpred`, stands for. None when
-/// `stored` is not the stored form of one of them.
-pub(crate) fn index_expression(stored: &str) -> Option<IndexExpression> {
-    Some(match serde_json::from_str(stored).ok()? {
-        StoredExpression::Expressions(oid) => IndexExpression::Expressions(oid),
-        StoredExpression::Predicate(oid) => IndexExpression::Predicate(oid),
-    })
+impl StoredExpression {
+    /// The form that the text `stored` is, None when it is not one.
+    pub(crate) fn parse(stored: &str) -> Option<StoredExpression> {
+        serde_json::from_str(stored).ok()
+    }
 }
 
 /// The query that reads the index and the table of each row of the stored
@@ -154,11 +165,7 @@ pub(crate) fn emit_new_index(
     copy(program, oid_reg, row.column(INDEXRELID_COLUMN));
     copy(program, table_oid_reg, row.column(INDRELID_COLUMN));
     let key_count = index.columns.len() as i64;
-    // FIXME(pg-catalog): The collation and the operator class of each key
-    // column are those of the type of the column in pg_collation and
-    // pg_opclass. The frontend does not give the columns of a table the
-    // types of pg_type yet, so both vectors hold 0 for each column.
-    let no_oids = vec![0; index.columns.len()];
+    let classes = key_classes(schema, index)?;
     let integers = [
         (INDNATTS_COLUMN, key_count),
         (INDNKEYATTS_COLUMN, key_count),
@@ -187,13 +194,42 @@ pub(crate) fn emit_new_index(
         .collect();
     let positions = index.columns.iter().map(|column| column.position);
     let vectors = [
-        (INDKEY_COLUMN, int2vector_value(&indkey(positions))),
-        (INDCOLLATION_COLUMN, oidvector_value(&no_oids)),
-        (INDCLASS_COLUMN, oidvector_value(&no_oids)),
-        (INDOPTION_COLUMN, int2vector_value(&options)),
+        (INDKEY_COLUMN, vector_text(&indkey(positions))),
+        (INDOPTION_COLUMN, vector_text(&options)),
     ];
     for (column, value) in vectors {
         emit_vector(program, value, row.column(column));
+    }
+    match classes {
+        Some((collations, opclasses)) => {
+            emit_vector(
+                program,
+                vector_text(&collations),
+                row.column(INDCOLLATION_COLUMN),
+            );
+            emit_vector(
+                program,
+                vector_text(&opclasses),
+                row.column(INDCLASS_COLUMN),
+            );
+        }
+        // FIXME(pg-typer-contract): the engine gives no type to an
+        // expression of an index, so the collation and the operator class
+        // of its key are not known. A read of these cells fails with 0A000
+        // until the engine types the expressions of an index.
+        None => {
+            for column in [INDCOLLATION_COLUMN, INDCLASS_COLUMN] {
+                let Value::Blob(value) = crate::catalog_columns::unsupported_cell(
+                    "the operator class and the collation of an expression of an index",
+                ) else {
+                    unreachable!("an unsupported cell is a blob");
+                };
+                program.emit_insn(Insn::Blob {
+                    value,
+                    dest: row.column(column),
+                });
+            }
+        }
     }
     let has_expressions = index.columns.iter().any(|column| column.position.is_none());
     let expressions = [
@@ -237,7 +273,7 @@ pub(crate) fn emit_set_indkey(
     let oid_reg = program.alloc_register();
     program.emit_int(oid, oid_reg);
     let row = writer.seek_row(program, oid_reg, missing_row(oid));
-    let indkey = int2vector_value(&indkey(positions.iter().copied()));
+    let indkey = vector_text(&indkey(positions.iter().copied()));
     writer.update(
         program,
         &row,
@@ -262,11 +298,43 @@ pub(crate) fn indkey(positions: impl Iterator<Item = Option<usize>>) -> Vec<i64>
 
 /// Emits `value`, the stored value of an `int2vector` or an `oidvector`,
 /// into the register `dest`.
-fn emit_vector(program: &mut ProgramBuilder, value: Value, dest: usize) {
-    let Value::Blob(value) = value else {
-        unreachable!("a vector is stored as a blob");
-    };
-    program.emit_insn(Insn::Blob { value, dest });
+/// The collation and the default btree operator class of each key column
+/// of `index` (`ResolveOpClass` of `indexcmds.c`), or None when a key is
+/// an expression. Fails with 42704 when the type of a key has no default
+/// btree operator class, as CREATE INDEX does in PostgreSQL.
+fn key_classes(schema: &Schema, index: &NewIndex) -> Result<Option<(Vec<i64>, Vec<i64>)>> {
+    let state = crate::schema_state::schema_state(schema)
+        .expect("a database with pg_index has the schema state of the frontend");
+    let typer = state.typer().typer();
+    let mut collations = Vec::with_capacity(index.columns.len());
+    let mut opclasses = Vec::with_capacity(index.columns.len());
+    for column in &index.columns {
+        let Some(key) = column.key_type else {
+            return Ok(None);
+        };
+        let opclass = typer
+            .index_key_opclass(key.type_oid)
+            .map_err(crate::environment::engine_error)?;
+        collations.push(i64::from(key.collation));
+        opclasses.push(i64::from(opclass));
+    }
+    Ok(Some((collations, opclasses)))
+}
+
+fn emit_vector(program: &mut ProgramBuilder, value: String, dest: usize) {
+    program.emit_insn(Insn::String8 { value, dest });
+}
+
+/// The text of an `int2vector` or an `oidvector` with the numbers `values`,
+/// as PostgreSQL prints it. The stored table of a catalog holds each value
+/// as a built-in row holds it, and a built-in row holds a vector as its
+/// text.
+fn vector_text(values: &[i64]) -> String {
+    values
+        .iter()
+        .map(|value| value.to_string())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]
@@ -277,26 +345,6 @@ mod tests {
     fn indkey_has_the_number_of_each_column_and_0_for_an_expression() {
         assert_eq!(indkey([Some(2), None, Some(0)].into_iter()), [3, 0, 1]);
         assert!(indkey(std::iter::empty()).is_empty());
-    }
-
-    #[test]
-    fn a_stored_expression_names_its_index() {
-        assert_eq!(
-            index_expression(r#"{"indexprs":16390}"#),
-            Some(IndexExpression::Expressions(16390))
-        );
-        assert_eq!(
-            index_expression(r#"{"indpred":16391}"#),
-            Some(IndexExpression::Predicate(16391))
-        );
-        for other in [
-            "lower(name)",
-            "{}",
-            r#"{"indexprs":"x"}"#,
-            r#"{"expr":"1","sql":"1"}"#,
-        ] {
-            assert_eq!(index_expression(other), None, "{other}");
-        }
     }
 
     #[test]

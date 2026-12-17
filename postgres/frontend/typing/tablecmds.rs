@@ -18,7 +18,7 @@ use crate::typing::typer::Typer;
 pub(crate) struct ForeignKeyOperators {
     /// Compares a value of the parent key column (left) with a value of the
     /// child column (right). The checks of the key use it.
-    pub(super) pfeqop: Oid,
+    pub(crate) pfeqop: Oid,
     /// Compares two values of the parent key column: the `=` of the operator
     /// class of the parent key.
     pub(super) ppeqop: Oid,
@@ -30,15 +30,15 @@ pub(crate) struct ForeignKeyOperators {
     /// column types cast implicitly to that input type. Then `pfeqop` and
     /// `ffeqop` are `ppeqop`. None when `pfeqop` takes the type of the child
     /// column without its domains.
-    pub(super) child_cast: Option<Oid>,
+    pub(crate) child_cast: Option<Oid>,
     /// The btree operator family of the operator class of the parent key.
-    pub(super) opfamily: Oid,
+    pub(crate) opfamily: Oid,
     /// The input type of the operator class of the parent key.
-    pub(super) opcintype: Oid,
+    pub(crate) opcintype: Oid,
     /// The type of the parent key column without its domains.
-    pub(super) pk_base_type: Oid,
+    pub(crate) pk_base_type: Oid,
     /// The type of the child column without its domains.
-    pub(super) fk_base_type: Oid,
+    pub(crate) fk_base_type: Oid,
 }
 
 impl Typer {
@@ -52,7 +52,7 @@ impl Typer {
     // tursopg always has the default btree operator class of the type of
     // the column, so that class is taken here. An index that can have
     // another operator class replaces this.
-    pub(super) fn foreign_key_operators(
+    pub(crate) fn foreign_key_operators(
         &self,
         conname: &str,
         fk_attr: &str,
@@ -134,7 +134,7 @@ impl Typer {
     /// The name of the type `typid` in a cast of the query of a foreign key
     /// check, with the schema of the type (`ri_add_cast_to` in
     /// ri_triggers.c, which writes `::schema.type`).
-    fn foreign_key_cast_type(&self, typid: Oid) -> Result<turso_ast::Type> {
+    pub(crate) fn foreign_key_cast_type(&self, typid: Oid) -> Result<turso_ast::Type> {
         let row = self.type_row(typid)?;
         if row.typtype == TYPTYPE_PSEUDO {
             // FIXME(pg-catalog): PostgreSQL writes the cast to the input

@@ -32,10 +32,13 @@ use turso_pg_catalog::errcodes::{
     ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_TABLE,
     ERRCODE_WRONG_OBJECT_TYPE,
 };
-use turso_pg_parser::translator::{
-    is_catalog_table_name, PgCommentObject, PgCommentOnStmt, PG_CLASS_OID, PG_NAMESPACE_OID,
-    PG_PROC_OID,
-};
+use turso_pg_parser::translator::{is_catalog_table_name, PgCommentObject, PgCommentOnStmt};
+
+/// The oids of the catalogs of the objects that a comment can be on.
+const PG_CLASS_OID: i64 = <turso_pg_catalog::PgClass as turso_pg_catalog::CatalogTable>::OID as i64;
+const PG_NAMESPACE_OID: i64 =
+    <turso_pg_catalog::PgNamespace as turso_pg_catalog::CatalogTable>::OID as i64;
+const PG_PROC_OID: i64 = <turso_pg_catalog::PgProc as turso_pg_catalog::CatalogTable>::OID as i64;
 
 use crate::catalog_table::Catalog;
 use crate::catalog_writer::{CatalogWriter, Duplicates};
@@ -204,7 +207,7 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
         PgCommentObject::Function(target) => {
             crate::sql_functions::check_is_not_built_in(conn, &schema, target)?;
             let function = crate::sql_functions::find_named_function(conn, &schema, target, false)?
-                .ok_or_else(|| crate::sql_functions::undefined_function(conn, target))?;
+                .ok_or_else(|| crate::sql_functions::undefined_function(conn, &schema, target))?;
             crate::sql_functions::check_owner(conn, &schema, &function)?;
             Ok(DescribedObject {
                 objoid: function.oid,

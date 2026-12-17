@@ -188,7 +188,7 @@ const DATEVAL_NOEND: i32 = i32::MAX;
 
 /// A value of the type `timetz`: PostgreSQL's `TimeTzADT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct TimeTzADT {
+pub(crate) struct TimeTzADT {
     /// The microseconds since midnight, in the zone.
     time: i64,
     /// The offset of the zone from UTC in seconds, positive west of
@@ -232,7 +232,7 @@ fn get_timetz(value: &Value) -> TimeTzADT {
 }
 
 /// `PG_RETURN_TIMETZADT_P`: writes the stored form of a `timetz`.
-fn timetz_datum(time: &TimeTzADT) -> Value {
+pub(crate) fn timetz_datum(time: &TimeTzADT) -> Value {
     let mut bytes = Vec::with_capacity(12);
     bytes.extend_from_slice(&time.time.to_le_bytes());
     bytes.extend_from_slice(&time.zone.to_le_bytes());
@@ -388,14 +388,14 @@ fn make_date(call: &Call<'_>) -> Result<Value> {
 ///
 /// PostgreSQL keeps the last result. That does not change a result, so it
 /// is not here.
-fn get_sql_current_date(session: &dyn Session) -> Result<i32> {
+pub(crate) fn get_sql_current_date(session: &dyn Session) -> Result<i32> {
     let tm = get_current_date_time(session)?;
     Ok(date2j(tm.tm_year, tm.tm_mon, tm.tm_mday) - POSTGRES_EPOCH_JDATE)
 }
 
 /// `GetSQLCurrentTime`: the value of `CURRENT_TIME` and of
 /// `CURRENT_TIME(typmod)`.
-fn get_sql_current_time(session: &dyn Session, typmod: i32) -> Result<TimeTzADT> {
+pub(crate) fn get_sql_current_time(session: &dyn Session, typmod: i32) -> Result<TimeTzADT> {
     let (tm, fsec, tz) = get_current_time_usec(session)?;
     let mut result = tm2timetz(&tm, fsec, tz);
     adjust_time_for_typmod(&mut result.time, typmod);
@@ -403,7 +403,7 @@ fn get_sql_current_time(session: &dyn Session, typmod: i32) -> Result<TimeTzADT>
 }
 
 /// `GetSQLLocalTime`: the value of `LOCALTIME` and of `LOCALTIME(typmod)`.
-fn get_sql_local_time(session: &dyn Session, typmod: i32) -> Result<i64> {
+pub(crate) fn get_sql_local_time(session: &dyn Session, typmod: i32) -> Result<i64> {
     let (tm, fsec, _) = get_current_time_usec(session)?;
     let mut result = tm2time(&tm, fsec);
     adjust_time_for_typmod(&mut result, typmod);

@@ -12,7 +12,11 @@ impl Typer {
     /// The checks of ProcedureCreate on the result type `return_type` and
     /// the parameter types `argument_types` of a new function. PostgreSQL
     /// makes them before it looks for a function with the same name.
-    fn check_procedure_signature(&self, return_type: Oid, argument_types: &[Oid]) -> Result<()> {
+    pub(crate) fn check_procedure_signature(
+        &self,
+        return_type: Oid,
+        argument_types: &[Oid],
+    ) -> Result<()> {
         if let Some(detail) = self.check_valid_polymorphic_signature(return_type, argument_types)? {
             return Err(Error::new(
                 errcodes::ERRCODE_INVALID_FUNCTION_DEFINITION,
@@ -38,7 +42,11 @@ impl Typer {
     /// a parameter has a polymorphic type: PostgreSQL then does not analyze
     /// the body when it creates the function, because the types of the
     /// expressions in it are not known.
-    fn check_sql_function_types(&self, return_type: Oid, argument_types: &[Oid]) -> Result<bool> {
+    pub(crate) fn check_sql_function_types(
+        &self,
+        return_type: Oid,
+        argument_types: &[Oid],
+    ) -> Result<bool> {
         if self.get_typtype(return_type) == TYPTYPE_PSEUDO
             && return_type != RECORDOID
             && return_type != VOIDOID

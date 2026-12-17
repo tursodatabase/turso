@@ -272,12 +272,12 @@ impl Typer {
     }
 
     /// `format_type_be`: the SQL name of a type, for a message.
-    pub(super) fn format_type_be(&self, type_oid: Oid) -> Result<String> {
+    pub(crate) fn format_type_be(&self, type_oid: Oid) -> Result<String> {
         self.format_type_extended(type_oid, None)
     }
 
     /// `format_type_with_typemod`: the SQL name of a type with its modifier.
-    pub(super) fn format_type_with_typemod(&self, type_oid: Oid, typemod: i32) -> Result<String> {
+    pub(crate) fn format_type_with_typemod(&self, type_oid: Oid, typemod: i32) -> Result<String> {
         self.format_type_extended(type_oid, Some(typemod))
     }
 

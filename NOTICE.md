@@ -186,3 +186,8 @@ The PostgreSQL frontend depends on Ryū, distributed by its authors:
 
 * License: licenses/ryu-boost-license.md (Boost Software License 1.0)
 * Homepage: https://github.com/dtolnay/ryu
+
+The PostgreSQL frontend depends on postgres-types, distributed by the rust-postgres project:
+
+* License: licenses/postgres-types-mit-license.md (MIT License)
+* Homepage: https://github.com/sfackler/rust-postgres

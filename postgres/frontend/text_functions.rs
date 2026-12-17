@@ -291,7 +291,10 @@ impl Formatter<'_> {
                 .checked_mul(10)
                 .and_then(|number| number.checked_add(digit))
                 .ok_or_else(|| {
-                    error(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "number is out of range")
+                    error(
+                        ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+                        "number is out of range",
+                    )
                 })?;
             self.advance()?;
             found = true;
@@ -411,9 +414,12 @@ fn append_padded(out: &mut String, text: &str, align_left: bool, width: i32) -> 
         return Ok(());
     }
     let (align_left, width) = if width < 0 {
-        let width = width
-            .checked_neg()
-            .ok_or_else(|| error(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "number is out of range"))?;
+        let width = width.checked_neg().ok_or_else(|| {
+            error(
+                ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+                "number is out of range",
+            )
+        })?;
         (true, width)
     } else {
         (align_left, width)

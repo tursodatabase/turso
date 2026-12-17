@@ -21,7 +21,7 @@ impl SearchPath {
     /// The search path for the schemas of the `search_path` setting. As
     /// `recomputeNamespacePath` does, it puts pg_catalog first when the
     /// setting does not name it.
-    pub(super) fn new(schemas: &[Oid]) -> Self {
+    pub(crate) fn new(schemas: &[Oid]) -> Self {
         let mut path = Vec::with_capacity(schemas.len() + 1);
         if !schemas.contains(&PG_CATALOG_NAMESPACE) {
             path.push(PG_CATALOG_NAMESPACE);
@@ -30,7 +30,7 @@ impl SearchPath {
         Self(path)
     }
 
-    pub(super) fn schemas(&self) -> &[Oid] {
+    pub(crate) fn schemas(&self) -> &[Oid] {
         &self.0
     }
 
@@ -252,7 +252,7 @@ impl crate::typing::typer::Typer {
     /// and the argument types of each function that the name finds. With
     /// `nargs` None every number of arguments matches. With `missing_ok`, a
     /// schema that does not exist gives no candidate.
-    fn funcname_get_candidates(
+    pub(crate) fn funcname_get_candidates(
         &self,
         schema: Option<&str>,
         name: &str,
@@ -292,7 +292,7 @@ impl crate::typing::typer::Typer {
     /// NIL, true, true, false, false)`. Each candidate is the types of its
     /// arguments for the call, and whether the call expands its VARIADIC
     /// parameter.
-    fn call_candidates(
+    pub(crate) fn call_candidates(
         &self,
         schema: &str,
         name: &str,
@@ -319,7 +319,7 @@ impl crate::typing::typer::Typer {
     }
 
     /// The schemas of the search path of this typer, in order.
-    fn search_path(&self) -> &SearchPath {
+    pub(crate) fn search_path(&self) -> &SearchPath {
         &self.path
     }
 }

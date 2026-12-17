@@ -16,8 +16,8 @@ use turso_core::{
     fit_stored_numeric, numeric_arithmetic, stored_numeric_from_text, NumericOperator, Result,
     Value,
 };
-use turso_pg_catalog::errcodes::ERRCODE_DATETIME_FIELD_OVERFLOW;
 use turso_pg_parser::datetime_unit::DatetimeUnit;
+use turso_pg_catalog::errcodes::ERRCODE_DATETIME_FIELD_OVERFLOW;
 
 const SECS_PER_DAY: i64 = 86_400;
 const NUMERIC_MAX_PRECISION: i64 = 1000;

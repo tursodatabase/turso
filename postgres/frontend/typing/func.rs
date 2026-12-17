@@ -437,7 +437,11 @@ impl Typer {
     /// `resolve_aggregate_transtype`: the type of the transition value of
     /// the aggregate `aggfuncid` for arguments of `input_types`. A
     /// polymorphic transition type takes the type that the arguments give.
-    fn resolve_aggregate_transtype(&self, aggfuncid: Oid, input_types: &[Oid]) -> Result<Oid> {
+    pub(crate) fn resolve_aggregate_transtype(
+        &self,
+        aggfuncid: Oid,
+        input_types: &[Oid],
+    ) -> Result<Oid> {
         let aggform = self.catalog.aggregate(aggfuncid).ok_or_else(|| {
             Error::internal(format!("cache lookup failed for aggregate {aggfuncid}"))
         })?;

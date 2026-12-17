@@ -7,7 +7,8 @@ use turso_core::type_ordering::TypeOrdering;
 use turso_core::types::{Conversion, Order, TextInput, Type};
 use turso_core::{ArrayValue, Numeric, Result, Value};
 use turso_pg_catalog::errcodes::{
-    ERRCODE_CANNOT_COERCE, ERRCODE_INVALID_TEXT_REPRESENTATION, ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+    ERRCODE_CANNOT_COERCE, ERRCODE_INVALID_TEXT_REPRESENTATION,
+    ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
 };
 
 const LOWER_BOUND: i32 = 0;

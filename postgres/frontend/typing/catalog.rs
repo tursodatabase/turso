@@ -134,15 +134,15 @@ pub(crate) struct TypeRow {
 /// The pg_proc columns that the typer reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProcRow {
-    pub(super) oid: Oid,
-    pub(super) proname: Cow<'static, str>,
-    pub(super) pronamespace: Oid,
-    pub(super) provariadic: Oid,
+    pub(crate) oid: Oid,
+    pub(crate) proname: Cow<'static, str>,
+    pub(crate) pronamespace: Oid,
+    pub(crate) provariadic: Oid,
     pub(crate) prokind: char,
-    pub(super) proleakproof: bool,
-    pub(super) proisstrict: bool,
+    pub(crate) proleakproof: bool,
+    pub(crate) proisstrict: bool,
     pub(crate) proretset: bool,
-    pub(super) provolatile: char,
+    pub(crate) provolatile: char,
     pub(crate) pronargdefaults: usize,
     pub(crate) prorettype: Oid,
     /// The types of the input arguments. `pronargs` is its length.
@@ -173,18 +173,18 @@ pub(crate) struct OperatorRow {
     pub(super) oprresult: Oid,
     pub(super) oprcom: Oid,
     pub(super) oprnegate: Oid,
-    pub(super) oprcode: Oid,
+    pub(crate) oprcode: Oid,
 }
 
 /// A pg_cast row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CastRow {
     pub(super) oid: Oid,
-    pub(super) castfunc: Oid,
+    pub(crate) castfunc: Oid,
     /// `i` implicit, `a` assignment, `e` explicit.
     pub(super) castcontext: char,
     /// `f` function, `i` input and output functions, `b` binary-coercible.
-    pub(super) castmethod: char,
+    pub(crate) castmethod: char,
 }
 
 /// The pg_aggregate columns that the typer reads.

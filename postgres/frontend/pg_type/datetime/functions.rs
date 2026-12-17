@@ -19,10 +19,10 @@ use crate::functions::{
 };
 use turso_core::native_ext::FunctionArity;
 use turso_core::{LimboError, Numeric, OpenOptions, Register, Result, Value};
+use turso_pg_catalog::printf_g;
 use turso_pg_catalog::errcodes::{
     ERRCODE_DATETIME_FIELD_OVERFLOW, ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
 };
-use turso_pg_catalog::printf_g;
 
 pub(crate) fn register_datetime_functions(options: OpenOptions) -> OpenOptions {
     options
@@ -240,7 +240,8 @@ fn make_timestamp_internal(
     let date_text = format!("{year}-{month:02}-{day:02}");
     let seconds_text = printf_g(sec, 2);
     let time_text = format!("{hour}:{min:02}:{seconds_text}");
-    let overflow = |message: String| sqlstate_error(ERRCODE_DATETIME_FIELD_OVERFLOW, message, None);
+    let overflow =
+        |message: String| sqlstate_error(ERRCODE_DATETIME_FIELD_OVERFLOW, message, None);
     let bc = year < 0;
     let mut tm = Tm {
         year: if bc { year.wrapping_neg() } else { year },

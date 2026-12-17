@@ -80,11 +80,11 @@ pub const PG_CATALOG_NAMESPACE: Oid = 11;
 /// of the server, and the catalog has the columns of this release.
 pub const PG_VERSION: &str = "18.4";
 
-/// The oid of the built-in row of `pg_database` that the ports read for the
-/// database of a session (`MyDatabaseId` of PostgreSQL). It is the row of
-/// `postgres`, the database that `initdb` makes for connections. The table
-/// `pg_database` of the frontend does not show this row: it shows a row of
-/// its own, with another oid and another locale.
+/// The oid in `pg_database` of the database that a session is connected to
+/// (`MyDatabaseId` of PostgreSQL). A tursopg file holds one database, and
+/// its row is the built-in row of `postgres`, the database that `initdb`
+/// makes for connections. The row keeps this oid in each session; the
+/// frontend gives it the name of the database.
 pub const MY_DATABASE_ID: Oid = 5;
 
 /// The text of the body of the built-in function `function` from

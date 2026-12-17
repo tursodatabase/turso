@@ -11,8 +11,8 @@ use crate::resolve::{can_coerce_type, PgCatalog, ANYARRAYOID, ANYENUMOID};
 use turso_core::dialect::{column_type_refs, ForeignKeyComparison, KeyColumnTypes, TypeRef};
 use turso_core::schema::{BTreeTable, ForeignKey, Schema};
 use turso_core::Result;
-use turso_pg_catalog::errcodes::ERRCODE_DATATYPE_MISMATCH;
 use turso_pg_catalog::{PgType, PG_AMOP};
+use turso_pg_catalog::errcodes::ERRCODE_DATATYPE_MISMATCH;
 use turso_pg_typing::Coercion;
 
 /// Fails as PostgreSQL does when a column of the foreign key `fk` of the

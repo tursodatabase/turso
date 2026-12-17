@@ -23,7 +23,7 @@ const F_BIT_IN: Oid = 1564;
 impl Typer {
     /// The type and the collation of a column declared as `ty` with
     /// `collation` (`typenameTypeIdAndMod` and `GetColumnDefCollation`).
-    pub(super) fn column_type(
+    pub(crate) fn column_type(
         &self,
         ty: &ast::Type,
         collation: Option<&ast::Name>,
@@ -58,7 +58,11 @@ impl Typer {
     /// name and a collation that [Typer::column_type] reads back as `ty` with
     /// only pg_catalog on the search path. Fails for a pseudo-type, as
     /// `CheckAttributeType` does.
-    fn declared_type(&self, column: &str, ty: ValueType) -> Result<(ast::Type, Option<ast::Name>)> {
+    pub(crate) fn declared_type(
+        &self,
+        column: &str,
+        ty: ValueType,
+    ) -> Result<(ast::Type, Option<ast::Name>)> {
         let (typid, typmod) = (ty.ty.id.0, ty.ty.modifier.0);
         self.check_attribute_type(column, typid)?;
         // A type is written as its element type with `[]` only when it is
@@ -117,7 +121,7 @@ impl Typer {
 
     /// `CheckAttributeType` with no flags, for the column `column` of type
     /// `typid` of a new relation: a column cannot have a pseudo-type.
-    fn check_attribute_type(&self, column: &str, typid: Oid) -> Result<()> {
+    pub(crate) fn check_attribute_type(&self, column: &str, typid: Oid) -> Result<()> {
         if self.get_typtype(typid) == TYPTYPE_PSEUDO {
             return Err(Error::new(
                 errcodes::ERRCODE_INVALID_TABLE_DEFINITION,
@@ -197,7 +201,7 @@ impl Typer {
     /// schema finds on the search path (`TypenameGetTypid`), or None when
     /// it finds no type. A definition that is stored names the type with
     /// this schema, so that it reads the same type with no search path.
-    fn schema_of_type_name(&self, name: &str) -> Result<Option<String>> {
+    pub(crate) fn schema_of_type_name(&self, name: &str) -> Result<Option<String>> {
         let typoid = typename_get_typid(&*self.catalog, &self.path, name)?;
         if !oid_is_valid(typoid) {
             return Ok(None);
@@ -214,7 +218,7 @@ impl Typer {
     /// for a function in the SQL language, with the errors of
     /// `interpret_function_parameter_list`. Its messages do not quote the
     /// name, as the ones of `typenameType` do.
-    fn sql_function_parameter_type(&self, type_name: &ast::Type) -> Result<Oid> {
+    pub(crate) fn sql_function_parameter_type(&self, type_name: &ast::Type) -> Result<Oid> {
         match self.lookup_type_name(type_name)? {
             Some((tup, _)) if !tup.typisdefined => Err(Error::new(
                 errcodes::ERRCODE_INVALID_FUNCTION_DEFINITION,
@@ -280,7 +284,7 @@ impl Typer {
     /// does not exist counts as a type that does not exist, and these two
     /// errors are the inner `Err`. The outer `Err` is an error that
     /// PostgreSQL always raises, such as a modifier that the type refuses.
-    fn parse_type_string_lookup(
+    pub(crate) fn parse_type_string_lookup(
         &self,
         type_name: &ast::Type,
         soft: bool,

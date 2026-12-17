@@ -39,8 +39,9 @@ use turso_core::{
     BranchOffset, CmpInsFlags, CollationSeq, Insn, LimboError, Numeric, ProgramBuilder, Result,
     Value,
 };
-use turso_pg_catalog::{CatalogTable, PgAttrdef, PgConstraint, PgDepend, PgRewrite};
-use turso_pg_parser::translator::{PG_CLASS_OID, PG_NAMESPACE_OID};
+use turso_pg_catalog::{
+    CatalogTable, PgAttrdef, PgClass, PgConstraint, PgDepend, PgNamespace, PgRewrite,
+};
 
 use crate::catalog_table::catalog;
 use crate::catalog_writer::{CatalogWriter, Duplicates};
@@ -53,6 +54,9 @@ const REFOBJID_COLUMN: usize = 4;
 const REFOBJSUBID_COLUMN: usize = 5;
 const DEPTYPE_COLUMN: usize = 6;
 
+/// The oid of `pg_class`, the catalog that lists the relations.
+pub(crate) const PG_CLASS_OID: i64 = PgClass::OID as i64;
+
 /// `pg_depend.deptype`: how an object depends on another one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DependencyKind {
@@ -62,13 +66,14 @@ pub(crate) enum DependencyKind {
 }
 
 impl DependencyKind {
-    /// The letter of the kind, as a `"char"` stores it.
-    fn stored(self) -> i64 {
-        i64::from(match self {
-            Self::Normal => b'n',
-            Self::Auto => b'a',
-            Self::Internal => b'i',
-        })
+    /// The letter of the kind. The stored table holds a `"char"` as the
+    /// text of its one character.
+    fn stored(self) -> &'static str {
+        match self {
+            Self::Normal => "n",
+            Self::Auto => "a",
+            Self::Internal => "i",
+        }
     }
 }
 
@@ -128,7 +133,7 @@ impl ObjectAddress {
     }
 
     pub(crate) fn namespace(oid: i64) -> Self {
-        Self::whole(PG_NAMESPACE_OID, Oid::Value(oid))
+        Self::whole(i64::from(PgNamespace::OID), Oid::Value(oid))
     }
 }
 
@@ -192,33 +197,28 @@ pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
 /// read, and the column that it depends on as the owner of a sequence.
 /// Stored rows are input from disk, so an invalid row is corruption.
 pub(crate) fn relation_and_owner(row: &[Value]) -> Result<(i64, SequenceOwner)> {
-    let integers: Option<Vec<i64>> = row
-        .iter()
-        .map(|value| match value {
-            Value::Numeric(Numeric::Integer(integer)) => Some(*integer),
-            _ => None,
-        })
-        .collect();
-    let kind_of = |letter: i64| {
-        [DependencyKind::Auto, DependencyKind::Internal]
-            .into_iter()
-            .find(|kind| kind.stored() == letter)
-    };
-    match integers.as_deref() {
-        Some(&[relation_oid, 0, table_oid, column_number, letter])
-            if relation_oid > 0 && table_oid > 0 && column_number > 0 =>
-        {
-            kind_of(letter).map(|kind| {
-                let owner = SequenceOwner {
-                    table_oid,
-                    column_number,
-                    kind,
-                };
-                (relation_oid, owner)
-            })
-        }
+    let integer = |value: &Value| match value {
+        Value::Numeric(Numeric::Integer(integer)) => Some(*integer),
         _ => None,
-    }
+    };
+    let kind_of = |letter: &Value| match letter {
+        Value::Text(letter) => [DependencyKind::Auto, DependencyKind::Internal]
+            .into_iter()
+            .find(|kind| kind.stored() == letter.as_str()),
+        _ => None,
+    };
+    (|| {
+        let [relation_oid, object_column, table_oid, column_number, letter] = row else {
+            return None;
+        };
+        let owner = SequenceOwner {
+            table_oid: integer(table_oid).filter(|oid| *oid > 0)?,
+            column_number: integer(column_number).filter(|number| *number > 0)?,
+            kind: kind_of(letter)?,
+        };
+        let relation_oid = integer(relation_oid).filter(|oid| *oid > 0)?;
+        (integer(object_column)? == 0).then_some((relation_oid, owner))
+    })()
     .ok_or_else(|| LimboError::Corrupt(format!("{} has an invalid row: {row:?}", PgDepend::NAME)))
 }
 
@@ -250,11 +250,14 @@ pub(crate) fn emit_dependencies(
             (OBJSUBID_COLUMN, dependent.column_number),
             (REFCLASSID_COLUMN, referenced.catalog_oid),
             (REFOBJSUBID_COLUMN, referenced.column_number),
-            (DEPTYPE_COLUMN, kind.stored()),
         ];
         for (column, value) in integers {
             program.emit_int(value, row.column(column));
         }
+        program.emit_insn(Insn::String8 {
+            value: kind.stored().to_string(),
+            dest: row.column(DEPTYPE_COLUMN),
+        });
         for (column, oid) in [
             (OBJID_COLUMN, dependent.oid),
             (REFOBJID_COLUMN, referenced.oid),
@@ -392,20 +395,26 @@ fn emit_skip_row_unless_equal(
 mod tests {
     use super::*;
 
-    fn row(values: [i64; 5]) -> Vec<Value> {
-        values.into_iter().map(Value::from_i64).collect()
+    /// A row of [`schema_state_query`]: four integers and the letter of
+    /// the kind.
+    fn row(values: [i64; 4], kind: &str) -> Vec<Value> {
+        values
+            .into_iter()
+            .map(Value::from_i64)
+            .chain([Value::build_text(kind.to_string())])
+            .collect()
     }
 
     #[test]
     fn a_row_reads_back_as_the_owner_that_was_written() {
-        let auto = row([16385, 0, 16384, 2, i64::from(b'a')]);
+        let auto = row([16385, 0, 16384, 2], "a");
         let owner = SequenceOwner {
             table_oid: 16384,
             column_number: 2,
             kind: DependencyKind::Auto,
         };
         assert_eq!(relation_and_owner(&auto).unwrap(), (16385, owner));
-        let internal = row([16385, 0, 16384, 1, i64::from(b'i')]);
+        let internal = row([16385, 0, 16384, 1], "i");
         let (_, owner) = relation_and_owner(&internal).unwrap();
         assert_eq!(owner.kind, DependencyKind::Internal);
         assert_eq!(owner.column_number, 1);
@@ -413,27 +422,26 @@ mod tests {
 
     #[test]
     fn an_invalid_row_is_corruption() {
-        let a = i64::from(b'a');
         for invalid in [
             // The dependent is a column.
-            row([16385, 1, 16384, 2, a]),
+            row([16385, 1, 16384, 2], "a"),
             // A relation does not depend on a column with a normal
             // dependency.
-            row([16385, 0, 16384, 2, i64::from(b'n')]),
-            row([0, 0, 16384, 2, a]),
-            row([16385, 0, 0, 2, a]),
+            row([16385, 0, 16384, 2], "n"),
+            row([0, 0, 16384, 2], "a"),
+            row([16385, 0, 0, 2], "a"),
             // No letter of a kind.
-            row([16385, 0, 16384, 2, 0]),
+            row([16385, 0, 16384, 2], ""),
         ] {
             assert!(
                 matches!(relation_and_owner(&invalid), Err(LimboError::Corrupt(_))),
                 "{invalid:?}"
             );
         }
-        let mut text_kind = row([16385, 0, 16384, 2, a]);
-        text_kind[4] = Value::build_text("a");
-        assert!(relation_and_owner(&text_kind).is_err());
-        assert!(relation_and_owner(&text_kind[..4]).is_err());
+        let mut integer_kind = row([16385, 0, 16384, 2], "a");
+        integer_kind[4] = Value::from_i64(i64::from(b'a'));
+        assert!(relation_and_owner(&integer_kind).is_err());
+        assert!(relation_and_owner(&row([16385, 0, 16384, 2], "a")[..4]).is_err());
     }
 
     #[test]

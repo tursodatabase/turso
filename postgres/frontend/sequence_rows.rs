@@ -15,7 +15,6 @@ use turso_core::schema::{Schema, Sequence};
 use turso_core::{CmpInsFlags, CollationSeq, Insn, ProgramBuilder, Result};
 use turso_pg_catalog::PgSequence;
 
-use crate::catalog::pg_type_oid;
 use crate::catalog_table::catalog;
 use crate::catalog_writer::CatalogWriter;
 
@@ -29,6 +28,10 @@ const SEQCACHE_COLUMN: usize = 6;
 const SEQCYCLE_COLUMN: usize = 7;
 
 const BIGINT_OID: i64 = 20;
+/// The oid of `int2` in pg_type.
+const SMALLINT_OID: i64 = 21;
+/// The oid of `int4` in pg_type.
+const INTEGER_OID: i64 = 23;
 
 /// Emits the insertion of the row of a new sequence whose relation has the
 /// oid in `oid_reg`. A database without the stored table gets no row.
@@ -99,14 +102,18 @@ fn sequence_type_oid(data_type: Option<&ast::Type>) -> i64 {
     let Some(data_type) = data_type else {
         return BIGINT_OID;
     };
-    let oid = pg_type_oid(&data_type.name).unwrap_or_else(|| {
-        panic!(
-            "the translator names a registered type, not {}",
-            data_type.name
-        )
-    });
+    let ty = turso_core::dialect::DialectTyper::column_type(
+        crate::typer::PgTyper::of_no_database(),
+        data_type,
+        None,
+        // The type of a sequence is an integer type of pg_catalog.
+        &[],
+        &turso_core::UsageRole::none(),
+    )
+    .unwrap_or_else(|error| panic!("the type {} of a sequence: {error}", data_type.name));
+    let oid = i64::from(ty.ty.id.0);
     assert!(
-        matches!(data_type.name.as_str(), "smallint" | "integer" | "bigint"),
+        matches!(oid, SMALLINT_OID | INTEGER_OID | BIGINT_OID),
         "a sequence has one of the three integer types, not {}",
         data_type.name
     );

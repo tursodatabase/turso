@@ -30,15 +30,15 @@ pub(super) struct TypeCacheEntry {
 /// The member of a btree operator family that a search on a key runs
 /// ([Typer::key_member]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct KeyMember {
+pub(crate) struct KeyMember {
     /// What the member tests, read as `key <strategy> other operand`.
-    pub(super) strategy: Strategy,
+    pub(crate) strategy: Strategy,
     /// The operator family of the key.
-    family: OperatorFamily,
+    pub(crate) family: OperatorFamily,
     /// The type of the key operand of the member (pg_amop.amoplefttype).
-    pub(super) key: TypeId,
+    pub(crate) key: TypeId,
     /// The type of the other operand of the member (pg_amop.amoprighttype).
-    pub(super) probe: TypeId,
+    pub(crate) probe: TypeId,
 }
 
 /// The hash support functions of the two operand types of an operator that
@@ -46,11 +46,11 @@ pub(super) struct KeyMember {
 /// operator calls equal get the same hash, each from the function of its
 /// own type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct HashFunctions {
+pub(crate) struct HashFunctions {
     /// The function of the type of the left operand.
-    pub(super) left: FunctionId,
+    pub(crate) left: FunctionId,
     /// The function of the type of the right operand.
-    pub(super) right: FunctionId,
+    pub(crate) right: FunctionId,
 }
 
 impl Typer {
@@ -63,7 +63,7 @@ impl Typer {
     /// The functions are the support function 1 of a hash operator family
     /// that has the operator as its `=` (pg_amop and pg_amproc), for the
     /// type of each operand of the member.
-    pub(super) fn hash_functions(
+    pub(crate) fn hash_functions(
         &self,
         operator: OperatorId,
         left: TypeId,
@@ -117,7 +117,7 @@ impl Typer {
     /// How values of `ty` are ordered and compared for equality when the
     /// statement names no operator (`get_sort_group_operators` and the type
     /// cache).
-    pub(super) fn key_order(&self, ty: ValueType, need: KeyNeed) -> Result<KeyOrder> {
+    pub(crate) fn key_order(&self, ty: ValueType, need: KeyNeed) -> Result<KeyOrder> {
         let argtype = ty.ty.id.0;
         let typentry = self.lookup_type_cache(argtype)?;
         if need == KeyNeed::Order && !oid_is_valid(typentry.lt_opr) {
@@ -183,7 +183,7 @@ impl Typer {
     /// the operator (`get_index_clause_from_support`), which finds a search
     /// for some operators that are no members, such as LIKE with a constant
     /// prefix. That is not translated: the answer is None.
-    pub(super) fn key_member(
+    pub(crate) fn key_member(
         &self,
         operator: OperatorId,
         key: TypeId,
@@ -235,7 +235,7 @@ impl Typer {
     /// The operator of `family` that tests `strategy` between a left value
     /// of type `left` and a right value of type `right`
     /// (`get_opfamily_member`).
-    pub(super) fn family_operator(
+    pub(crate) fn family_operator(
         &self,
         family: OperatorFamily,
         left: TypeId,
@@ -255,7 +255,7 @@ impl Typer {
 
     /// The btree comparison function of `family` for a `left` value and a
     /// `right` value (pg_amproc support function 1), if the family has one.
-    fn family_compare(
+    pub(crate) fn family_compare(
         &self,
         family: OperatorFamily,
         left: TypeId,
@@ -428,7 +428,7 @@ impl Typer {
     /// `ResolveOpClass` of `indexcmds.c` for a key that names no operator
     /// class: the default btree operator class of `type_id`, the type of
     /// a key column of an index. Fails with 42704 when the type has none.
-    fn index_key_opclass(&self, type_id: Oid) -> Result<Oid> {
+    pub(crate) fn index_key_opclass(&self, type_id: Oid) -> Result<Oid> {
         let opclass = self.get_default_opclass(type_id, BTREE_AM_OID)?;
         if !oid_is_valid(opclass) {
             return Err(Error::new(

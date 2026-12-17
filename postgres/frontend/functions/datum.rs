@@ -44,32 +44,32 @@ use turso_core::alloc::{TursoFromIterator, ALLOC_ERR_MSG};
 use turso_core::{Value, ValueBlob};
 
 /// `PG_RETURN_BOOL`.
-pub(super) fn bool(value: bool) -> Value {
+pub(crate) fn bool(value: bool) -> Value {
     Value::from_i64(i64::from(value))
 }
 
 /// `PG_RETURN_INT16`.
-pub(super) fn int16(value: i16) -> Value {
+pub(crate) fn int16(value: i16) -> Value {
     Value::from_i64(i64::from(value))
 }
 
 /// `PG_RETURN_INT32`.
-pub(super) fn int32(value: i32) -> Value {
+pub(crate) fn int32(value: i32) -> Value {
     Value::from_i64(i64::from(value))
 }
 
 /// `PG_RETURN_INT64`.
-pub(super) fn int64(value: i64) -> Value {
+pub(crate) fn int64(value: i64) -> Value {
     Value::from_i64(value)
 }
 
 /// `PG_RETURN_OID`.
-pub(super) fn oid(value: u32) -> Value {
+pub(crate) fn oid(value: u32) -> Value {
     Value::from_i64(i64::from(value))
 }
 
 /// `PG_RETURN_CHAR`: a value of the type `"char"`.
-pub(super) fn char(value: u8) -> Value {
+pub(crate) fn char(value: u8) -> Value {
     Value::from_i64(i64::from(value))
 }
 
@@ -84,17 +84,17 @@ pub(super) fn float8(value: f64) -> Value {
 }
 
 /// `PG_RETURN_TEXT_P`.
-pub(super) fn text(value: impl Into<String>) -> Value {
+pub(crate) fn text(value: impl Into<String>) -> Value {
     Value::build_text(value.into())
 }
 
 /// `PG_RETURN_CSTRING`.
-pub(super) fn cstring(value: impl Into<String>) -> Value {
+pub(crate) fn cstring(value: impl Into<String>) -> Value {
     Value::build_text(value.into())
 }
 
 /// `PG_RETURN_BYTEA_P`.
-pub(super) fn bytea(value: Vec<u8>) -> Value {
+pub(crate) fn bytea(value: Vec<u8>) -> Value {
     blob(value)
 }
 
@@ -107,7 +107,7 @@ pub(super) fn blob(bytes: Vec<u8>) -> Value {
 }
 
 /// `DatumGetBool`.
-pub(super) fn get_bool(value: &Value) -> bool {
+pub(crate) fn get_bool(value: &Value) -> bool {
     match integer(value) {
         0 => false,
         1 => true,
@@ -121,17 +121,17 @@ pub(super) fn get_int16(value: &Value) -> i16 {
 }
 
 /// `DatumGetInt32`.
-pub(super) fn get_int32(value: &Value) -> i32 {
+pub(crate) fn get_int32(value: &Value) -> i32 {
     i32::try_from(integer(value)).expect("an int4 datum")
 }
 
 /// `DatumGetInt64`.
-pub(super) fn get_int64(value: &Value) -> i64 {
+pub(crate) fn get_int64(value: &Value) -> i64 {
     integer(value)
 }
 
 /// `DatumGetObjectId`.
-pub(super) fn get_oid(value: &Value) -> u32 {
+pub(crate) fn get_oid(value: &Value) -> u32 {
     u32::try_from(integer(value)).expect("an oid datum")
 }
 
@@ -139,7 +139,7 @@ pub(super) fn get_oid(value: &Value) -> u32 {
 /// Datum in PostgreSQL, for the types that a binary-coercible cast of
 /// pg_cast (castmethod 'b') connects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Int32Form {
+pub(crate) enum Int32Form {
     /// `int4`: an integer -2147483648 to 2147483647.
     Signed,
     /// `oid`, the `reg*` types, `xid` and `cid`: an integer 0 to 4294967295.
@@ -155,7 +155,7 @@ pub(super) enum Int32Form {
 // of the forms of this module, not of the catalog: a new type whose form is
 // an integer, and that a binary-coercible cast reaches, is added here. The
 // test `binary_coercible_casts_keep_or_convert_the_form` fails until it is.
-fn int32_form(ty: turso_pg_catalog::Oid) -> Option<Int32Form> {
+pub(crate) fn int32_form(ty: turso_pg_catalog::Oid) -> Option<Int32Form> {
     match ty {
         23 => Some(Int32Form::Signed), // int4
         26      // oid
@@ -179,7 +179,7 @@ fn int32_form(ty: turso_pg_catalog::Oid) -> Option<Int32Form> {
 
 /// The value of a binary-coercible cast to a type of form `to`: the same 32
 /// bits as `value`, which has one of the two [Int32Form]s.
-pub(super) fn relabel_int32(value: &Value, to: Int32Form) -> Value {
+pub(crate) fn relabel_int32(value: &Value, to: Int32Form) -> Value {
     let stored = integer(value);
     let signed = i32::try_from(stored);
     let unsigned = u32::try_from(stored);
@@ -219,7 +219,7 @@ pub(super) fn get_float8(value: &Value) -> f64 {
 }
 
 /// `DatumGetTextPP` and `DatumGetCString`.
-pub(super) fn get_text(value: &Value) -> &str {
+pub(crate) fn get_text(value: &Value) -> &str {
     match value {
         Value::Text(text) => text.as_str(),
         other => panic!("{other:?} is not a text datum"),
@@ -227,7 +227,7 @@ pub(super) fn get_text(value: &Value) -> &str {
 }
 
 /// `DatumGetByteaPP`.
-pub(super) fn get_bytea(value: &Value) -> &[u8] {
+pub(crate) fn get_bytea(value: &Value) -> &[u8] {
     match value {
         Value::Blob(blob) => blob,
         other => panic!("{other:?} is not a blob datum"),

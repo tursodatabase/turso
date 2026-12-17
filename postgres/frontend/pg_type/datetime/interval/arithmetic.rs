@@ -15,8 +15,8 @@ use super::Interval;
 use crate::error::{division_by_zero, sqlstate_error};
 use crate::pg_type::fits_in_i64;
 use turso_core::Result;
-use turso_pg_catalog::errcodes::ERRCODE_DATETIME_FIELD_OVERFLOW;
 use turso_pg_parser::datetime_unit::DatetimeUnit;
+use turso_pg_catalog::errcodes::ERRCODE_DATETIME_FIELD_OVERFLOW;
 
 pub(super) const DAYS_PER_MONTH: i32 = 30;
 const SECS_PER_DAY: f64 = 86_400.0;

@@ -24,7 +24,7 @@ use crate::typing::typer::{StatementTyper, Typer};
 
 impl Typer {
     /// The boolean type: the type of a condition.
-    pub(super) fn boolean(&self) -> TypeId {
+    pub(crate) fn boolean(&self) -> TypeId {
         TypeId(BOOLOID)
     }
 
@@ -32,7 +32,7 @@ impl Typer {
     /// pg_proc row. pg_proc does not say which code runs a function, so
     /// [FunctionProperties::sequence] is None here: the frontend, which has the
     /// code of the engine, names the functions of a sequence.
-    pub(super) fn function(&self, function: FunctionId) -> Result<FunctionProperties> {
+    pub(crate) fn function(&self, function: FunctionId) -> Result<FunctionProperties> {
         let procform = self.proc_row(function.0)?;
         let volatility = match procform.provolatile {
             'i' => FunctionVolatility::Immutable,
@@ -58,14 +58,14 @@ impl Typer {
 impl StatementTyper {
     /// Types `node`, whose children are typed (`transformExprRecurse` for
     /// one node).
-    pub(super) fn type_node(&mut self, node: &mut Expr, context: &dyn BoundTypes) -> Result<()> {
+    pub(crate) fn type_node(&mut self, node: &mut Expr, context: &dyn BoundTypes) -> Result<()> {
         self.parse(context).transform_expr(node)
     }
 
     /// Chooses the function of the call node `call`, whose arguments are
     /// typed (`ParseFuncOrColumn`). The node has every part that `shape`
     /// names, so the typer reads the node.
-    pub(super) fn call(
+    pub(crate) fn call(
         &mut self,
         call: &mut Expr,
         _shape: CallShape,
@@ -75,7 +75,7 @@ impl StatementTyper {
     }
 
     /// Completes `expr`, which is typed, for `place`.
-    pub(super) fn finish(
+    pub(crate) fn finish(
         &mut self,
         expr: &mut Expr,
         place: ExprPlace,
@@ -123,7 +123,7 @@ impl StatementTyper {
     /// Converts `expr` to the type of the column `target` that stores it
     /// (`transformAssignedExpr`, and `cookDefault` for a default or a
     /// generation expression).
-    pub(super) fn assign(
+    pub(crate) fn assign(
         &mut self,
         expr: &mut Expr,
         target: &AssignTarget<'_>,
@@ -173,7 +173,7 @@ impl StatementTyper {
     /// (`check_sql_fn_retval` for a body that is one SELECT of one
     /// expression, after `resolveTargetListUnknowns` made the column text
     /// when it had no type).
-    fn function_result(
+    pub(crate) fn function_result(
         &mut self,
         body: &mut Expr,
         result: ValueType,
@@ -263,7 +263,7 @@ impl StatementTyper {
     // the subquery raises an error for a NULL argument. No body of
     // pg_catalog does.
     // FIXME(pg-fmgr-sql): the executor of SQL functions replaces this.
-    fn strict_function_body(
+    pub(crate) fn strict_function_body(
         &mut self,
         body: &mut Expr,
         parameters: &[DialectType],
@@ -322,7 +322,7 @@ impl StatementTyper {
 
     /// Chooses the common type of `inputs` and converts each of them to it.
     /// `contexts` has the typing context of each input.
-    pub(super) fn unify(
+    pub(crate) fn unify(
         &mut self,
         inputs: &mut [&mut Expr],
         contexts: &[&dyn BoundTypes],
@@ -591,7 +591,7 @@ impl StatementTyper {
     /// Completes the result list of a query. A column of a query that is no
     /// arm of a set operation and no source of an INSERT, and that still has
     /// no type, becomes text (`resolveTargetListUnknowns`).
-    pub(super) fn finish_result_list(
+    pub(crate) fn finish_result_list(
         &mut self,
         columns: &mut [&mut Expr],
         usage: ResultListUse,
@@ -626,7 +626,7 @@ impl StatementTyper {
 
     /// The type and the collation of `expr`, which is typed (`exprType`,
     /// `exprTypmod` and `exprCollation`).
-    pub(super) fn value_type(&self, expr: &Expr, context: &dyn BoundTypes) -> Result<ValueType> {
+    pub(crate) fn value_type(&self, expr: &Expr, context: &dyn BoundTypes) -> Result<ValueType> {
         Ok(value_type(
             nodes::expr_type(context, expr)?,
             nodes::expr_typmod(context, expr)?,
@@ -639,7 +639,7 @@ impl StatementTyper {
     /// (`analyzeCTETargetList`). A column with no type yet is text. It
     /// keeps a collation that it has, because the column can be
     /// `'foo' COLLATE "bar"`.
-    pub(super) fn recursive_column_type(&self, non_recursive: ValueType) -> ValueType {
+    pub(crate) fn recursive_column_type(&self, non_recursive: ValueType) -> ValueType {
         if non_recursive.ty.id.0 != UNKNOWNOID {
             return non_recursive;
         }
@@ -653,7 +653,7 @@ impl StatementTyper {
     /// The check of `analyzeCTE` for column `index` of the recursive CTE
     /// `name`: `declared` is its type in the non-recursive term, and
     /// `overall` is the type that the union of both terms gave it.
-    pub(super) fn check_recursive_column(
+    pub(crate) fn check_recursive_column(
         &self,
         name: &str,
         index: usize,
@@ -691,7 +691,7 @@ impl StatementTyper {
     /// Ends the statement: the type of each parameter. Fails when a
     /// parameter has no type (the check of `exec_parse_message` and of
     /// PREPARE).
-    pub(super) fn finish_statement(&mut self) -> Result<Vec<DialectType>> {
+    pub(crate) fn finish_statement(&mut self) -> Result<Vec<DialectType>> {
         // FIXME(pg-typer-contract): here the parameter types are final, and
         // PostgreSQL runs check_variable_parameters over the whole statement
         // (parse_analyze_varparams). It refuses a parameter node whose type

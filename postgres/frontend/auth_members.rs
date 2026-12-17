@@ -24,14 +24,15 @@ use turso_core::schema::Schema;
 use turso_core::security::roles::RoleId;
 use turso_core::{CatalogApply, Connection, Insn, LimboError, Numeric, ProgramBuilder, Value};
 use turso_pg_catalog::errcodes::{
-    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INVALID_GRANT_OPERATION,
-    ERRCODE_READ_ONLY_SQL_TRANSACTION, ERRCODE_UNDEFINED_OBJECT,
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE,
+    ERRCODE_INVALID_GRANT_OPERATION, ERRCODE_READ_ONLY_SQL_TRANSACTION,
+    ERRCODE_UNDEFINED_OBJECT,
 };
 
 use crate::catalog::{pg_role_by_name, PgRole, PG_DATABASE_OWNER_NAME};
+use crate::catalog_functions::role_name_in;
 use crate::catalog_writer::CatalogWriter;
 use crate::error::sqlstate_error;
-use crate::functions::role_name_in;
 use crate::roles::predefined::{gives_privileges, predefined_role_oid};
 use crate::roles::{schema_roles, stored_role_id, RoleCatalog};
 use crate::schema_init::TableInit;

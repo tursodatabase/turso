@@ -6,8 +6,9 @@
 //! Only statements that change the schema take an oid. Such a statement has
 //! an exclusive transaction, so two transactions never take the same oid.
 //! PostgreSQL does not give an oid again after a rollback. Here a rollback
-//! gives the oid back, and nothing can see the difference: no stored row has
-//! the oid.
+//! gives the oid back. No stored row has the oid then, but a session that
+//! read the oid before the rollback sees it again on a new object (see the
+//! FIXME at [`emit_allocate_oid`]).
 
 use turso_core::namespace::NamespaceId;
 use turso_core::{CmdContext, ProgramBuilder, Result};
@@ -41,5 +42,12 @@ pub(crate) fn emit_allocate_oid(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
 ) -> Result<usize> {
+    // FIXME(pg-oid-counter): the oid comes from a sequence of the engine in
+    // the transaction of the statement, so a rollback sets the sequence
+    // back, and the next object gets an oid that a rolled-back object had
+    // and that a client may have read. PostgreSQL's counter
+    // (GetNewObjectId) is not transactional: it does not give an oid again
+    // until it wraps around. A counter that a rollback does not set back
+    // replaces this.
     ctx.emit_sequence_nextval(program, NamespaceId::ROOT, OID_SEQUENCE_NAME)
 }

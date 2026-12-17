@@ -30,7 +30,7 @@ pub(crate) struct Typer {
 }
 
 impl Typer {
-    pub(super) fn new(
+    pub(crate) fn new(
         catalog: Arc<dyn Catalog>,
         env: Arc<dyn Environment>,
         path: SearchPath,
@@ -39,7 +39,7 @@ impl Typer {
     }
 
     /// This typer with the search path `path`.
-    fn searching(&self, path: SearchPath) -> Self {
+    pub(crate) fn searching(&self, path: SearchPath) -> Self {
         Self {
             path,
             ..self.clone()
@@ -48,14 +48,14 @@ impl Typer {
 
     /// `TypeIsVisible`: whether the name of the type `typid` without its
     /// schema finds this type through the search path of this typer.
-    fn type_is_visible(&self, typid: Oid) -> Result<bool> {
+    pub(crate) fn type_is_visible(&self, typid: Oid) -> Result<bool> {
         crate::typing::namespace::type_is_visible(&*self.catalog, &self.path, typid)
     }
 
     /// Starts the typing of one statement. The statement owns a copy of
     /// the typer, so it does not borrow this one. The node of a parameter
     /// has its declared type, when the statement declares one.
-    pub(super) fn statement(&self) -> StatementTyper {
+    pub(crate) fn statement(&self) -> StatementTyper {
         StatementTyper {
             typer: self.clone(),
             params: Params { types: Vec::new() },
