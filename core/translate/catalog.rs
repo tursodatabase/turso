@@ -66,7 +66,7 @@ pub(crate) struct CatalogContext<'a> {
 /// 36 KB of stack in a debug build. A thread with a 2 MiB stack thus
 /// compiles about 55 such levels. A function whose body calls the function
 /// again would otherwise be inlined forever.
-const MAX_INLINE_DEPTH: usize = 48;
+pub(super) const MAX_INLINE_DEPTH: usize = 48;
 
 /// How many expressions the inlining of one call of a statement may add
 /// to the statement: the bodies of the SQL functions that are inlined for
@@ -154,6 +154,12 @@ impl<'a> CatalogContext<'a> {
         self.usage_role.set_statement_role(role);
     }
 
+    /// The namespaces in which the statement looks up a name without a
+    /// namespace, in order.
+    pub(super) fn search_order(&self) -> &[NamespaceRef] {
+        &self.search_order
+    }
+
     /// Runs `f` with no USAGE checks, for an expression of a definition that
     /// is stored. PostgreSQL keeps the objects that such a definition names,
     /// so using it needs no USAGE on their namespaces.
@@ -164,11 +170,29 @@ impl<'a> CatalogContext<'a> {
         result
     }
 
+    /// Runs `f` with the USAGE checks of the role of the statement, for the
+    /// body of an SQL function. PostgreSQL parses the body as the caller at
+    /// each call, also when a definition that is stored calls the function.
+    /// tursopg refuses SECURITY DEFINER, so the caller is always the role
+    /// that a lookup in the body needs.
+    pub(super) fn as_caller_of_function_body<T>(&self, f: impl FnOnce() -> T) -> T {
+        let role = self.usage_role.replace(self.usage_role.statement_role());
+        let result = f();
+        self.usage_role.replace(role);
+        result
+    }
+
     /// Sets the roles whose USAGE on a namespace a lookup needs, and returns
     /// the ones before. [UsageState::NONE] while the statement compiles
     /// something as the superuser.
     pub(super) fn replace_usage_state(&self, state: UsageState) -> UsageState {
         self.usage_role.replace_state(state)
+    }
+
+    /// The role whose USAGE a lookup needs, shared with the typer of the
+    /// statement.
+    pub(super) fn usage_role(&self) -> &UsageRole {
+        &self.usage_role
     }
 
     /// The role whose USAGE on a namespace a name that the statement writes
@@ -215,6 +239,22 @@ impl<'a> CatalogContext<'a> {
 
     pub fn schema(&self) -> &Schema {
         self.schema
+    }
+
+    /// The typer of the dialect for the schema of the statement, which
+    /// holds the types and functions of users. For code that holds a typed
+    /// node or a typed column: only a dialect with a typer makes them.
+    #[track_caller]
+    pub(super) fn typer(&self) -> &dyn crate::dialect::DialectTyper {
+        self.typer_if_any()
+            .expect("only a dialect with a typer has typed nodes and typed columns")
+    }
+
+    /// [Self::typer] for code that holds no typed node and no typed column,
+    /// and hands the typer on to code that reads one. None when the dialect
+    /// has no typer.
+    pub(super) fn typer_if_any(&self) -> Option<&dyn crate::dialect::DialectTyper> {
+        self.dialect.typer(Some(self.schema))
     }
 
     pub fn has_temp_database(&self) -> bool {

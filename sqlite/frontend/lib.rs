@@ -390,6 +390,10 @@ impl Dialect for SqliteDialect {
         false
     }
 
+    fn row_count_evaluation(&self) -> turso_core::dialect::RowCountEvaluation {
+        turso_core::dialect::RowCountEvaluation::MustBeInteger
+    }
+
     fn rejects_scalar_subquery_with_several_rows(&self) -> bool {
         false
     }
@@ -698,5 +702,22 @@ impl DialectChecks for SqliteDialect {
         _column_index: usize,
     ) -> Result<()> {
         Ok(())
+    }
+
+    // The engine refuses a function that is not deterministic where it
+    // binds the call of a schema expression, as SQLite does
+    // (sqlite3ResolveSelfReference). SQLite has no other check.
+    fn check_schema_expression_is_immutable(
+        &self,
+        _kind: turso_core::dialect::SelfReference,
+        _calls_not_immutable: &dyn Fn() -> Result<bool>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_array_column_type(&self) -> Result<()> {
+        Err(LimboError::ParseError(
+            "Array column types are not supported in SQLite mode".to_string(),
+        ))
     }
 }

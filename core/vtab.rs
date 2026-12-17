@@ -17,7 +17,6 @@ pub(crate) enum VirtualTableType {
     External(crate::ext::ExtensionTable),
     Internal(Arc<RwLock<dyn InternalVirtualTable>>),
     /// A call of a function of a dialect that types, in FROM.
-    #[allow(dead_code, reason = "the typed code of the translator constructs it")]
     Function(Arc<FunctionScan>),
 }
 

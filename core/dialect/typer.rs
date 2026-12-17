@@ -294,9 +294,9 @@ pub struct HashKeys {
 #[derive(Debug, Clone)]
 pub struct DomainConstraints {
     /// The value must not be NULL. The engine checks it before the checks.
-    pub not_null: bool,
+    pub(crate) not_null: bool,
     /// The CHECK constraints, in the order in which the engine runs them.
-    pub checks: Vec<DomainCheck>,
+    pub(crate) checks: Vec<DomainCheck>,
 }
 
 /// One CHECK constraint of a domain.
@@ -333,7 +333,6 @@ pub struct SqlBody {
 /// (SQLSTATE 0A000 in PostgreSQL), not an internal error.
 // FIXME(pg-typer-hooks): every use of this is a hook that is not wired.
 // Remove the function with its last use.
-#[allow(dead_code, reason = "the typed code of the translator calls it")]
 pub(crate) fn not_wired(part: &str) -> crate::LimboError {
     crate::LimboError::NotSupported(format!("the dialect's typer does not type {part} yet"))
 }

@@ -20,7 +20,7 @@
 #[cfg(test)]
 pub(crate) mod cannot_parse;
 pub mod catalog;
-mod checks;
+pub mod checks;
 pub mod code;
 pub mod typer;
 mod typing;
@@ -28,6 +28,7 @@ mod typing;
 pub use crate::functions::builtin::{
     call_builtin_scalar, resolve_builtin_function, SQLITE_VERSION, SQLITE_VERSION_NUMBER,
 };
+pub use crate::translate::expr::SelfReference;
 pub use crate::translate::schema::SqliteCatalog;
 pub use crate::vdbe::value::push_hex_upper;
 pub use catalog::{
@@ -765,6 +766,16 @@ pub trait Dialect: Send + Sync + 'static {
     /// order of the proposed rows. SQLite updates the row again.
     fn upsert_rejects_row_written_by_same_statement(&self) -> bool;
 
+    /// How the counts of LIMIT and OFFSET are computed.
+    ///
+    /// SQLite computes the LIMIT and then the OFFSET. A count that is not
+    /// an integer fails with "datatype mismatch", as NULL does. A negative
+    /// LIMIT is no limit, and a negative OFFSET skips no rows.
+    /// PostgreSQL computes the OFFSET and then the LIMIT (recompute_limits
+    /// of its executor). A NULL count is no LIMIT and no OFFSET, and a
+    /// negative count is an error.
+    fn row_count_evaluation(&self) -> RowCountEvaluation;
+
     /// Whether a subquery used as an expression, such as `x = (SELECT ...)`,
     /// raises an error when it returns more than one row.
     ///
@@ -1385,6 +1396,19 @@ pub enum ForeignKeyOrder {
     OldestFirst,
 }
 
+/// How the counts of LIMIT and OFFSET are computed
+/// ([Dialect::row_count_evaluation]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowCountEvaluation {
+    /// The LIMIT, then the OFFSET. Each count must be an integer, and NULL
+    /// is not one. A negative LIMIT is no limit, as in SQLite.
+    MustBeInteger,
+    /// The OFFSET, then the LIMIT. The code of the dialect for a count
+    /// ([NodeCode::RowCount]) tests each count, and a NULL count is no
+    /// LIMIT and no OFFSET, as in PostgreSQL. The typer of the dialect
+    /// gives each count the type that the code reads.
+    DialectCode,
+}
 /// Which UPDATE of a child row checks the foreign key of the row when the
 /// UPDATE assigns the child key columns, and the new child key is equal to
 /// the old one.

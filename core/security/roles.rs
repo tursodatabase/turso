@@ -117,7 +117,6 @@ impl UsageRole {
     }
 
     /// The role of the statement, or None.
-    #[allow(dead_code, reason = "the typed code of the translator calls it")]
     pub(crate) fn statement_role(&self) -> Option<RoleId> {
         self.0.lock().statement
     }

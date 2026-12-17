@@ -1129,6 +1129,160 @@ fn parse_named_table(
     }
 }
 
+/// The table of the call `call` of a function: a scan that runs the
+/// function. The arguments of `call` are bound and typed, and the typer
+/// chose `chosen` for the call. `name` is the name of the function as the
+/// statement writes it, `alias_name` the name that the statement gives the table,
+/// and `columns` what it writes for the columns. The names of
+/// `table_references` are the names that the arguments can read.
+#[expect(clippy::too_many_arguments)]
+pub(super) fn function_scan_table(
+    call: Expr,
+    chosen: &crate::dialect::ChosenCall,
+    name: &str,
+    alias_name: Option<String>,
+    columns: Option<&ast::TableCallColumns>,
+    resolver: &Resolver,
+    binder: &mut BindContext<'_>,
+    table_references: &TableReferences,
+) -> Result<JoinedTable> {
+    let typing = resolver.typing.typed();
+    let tables = Some(table_references);
+    let returns_set = match chosen.kind {
+        crate::dialect::CallKind::SetReturning => true,
+        // A function that returns one value is a scan of one row
+        // (ExecMakeTableFunctionResult in PostgreSQL).
+        crate::dialect::CallKind::Scalar => false,
+        crate::dialect::CallKind::Aggregate | crate::dialect::CallKind::Window => {
+            unreachable!("a call with no OVER in FROM is not an aggregate: binding refused it")
+        }
+    };
+    let mut call = if returns_set {
+        let Expr::FunctionCall { args, .. } = call else {
+            unreachable!("the typer keeps the node of a call that returns a set");
+        };
+        let crate::dialect::CallTarget::Function(function) = chosen.target else {
+            unreachable!("the typer resolves a call that returns a set to a function");
+        };
+        // The node of the call, so that the typer gives the call its
+        // collations as it gives them to any call.
+        Expr::Typed(Box::new(ast::Typed::Func {
+            function,
+            args: args.into_iter().map(|argument| *argument).collect(),
+            result: chosen.result.ty,
+            collation: ast::CollationId::NONE,
+            input_collation: ast::CollationId::NONE,
+            format: ast::CoercionForm::ExplicitCall,
+        }))
+    } else {
+        match call {
+            Expr::Typed(typed) if matches!(*typed, ast::Typed::Func { .. }) => Expr::Typed(typed),
+            // FIXME(pg-range-function): PostgreSQL runs a call that the
+            // typer makes a cast (a function-style cast such as
+            // `int4('5')`) as a scan of one row with the value of the cast.
+            // The scan runs the code of a function only.
+            _ => {
+                return Err(crate::LimboError::NotSupported(
+                    "a cast in FROM is not supported".to_string(),
+                ));
+            }
+        }
+    };
+    typing.finish(&mut call, crate::dialect::ExprPlace::FromFunction, tables)?;
+    let (table_name, named_columns) =
+        typing.function_columns(&call, name, alias_name.as_deref(), columns, tables)?;
+    let Expr::Typed(call) = call else {
+        unreachable!("finish keeps the node of a call");
+    };
+    let ast::Typed::Func {
+        function,
+        args,
+        input_collation,
+        ..
+    } = *call
+    else {
+        unreachable!("finish keeps the node of a call");
+    };
+    let ordinality = columns.is_some_and(|columns| columns.ordinality);
+    let function_column_count = named_columns.len() - usize::from(ordinality);
+    let mut table_columns = Vec::with_capacity(named_columns.len());
+    for (name, ty) in &named_columns {
+        let mut column = Column::new(
+            name.clone(),
+            String::new(),
+            None,
+            None,
+            crate::schema::Type::Blob,
+            None,
+            Default::default(),
+        );
+        column.set_value_type(*ty);
+        table_columns.push(column);
+    }
+    let typer = resolver.catalog.typer();
+    let site = crate::dialect::CallSite {
+        function: Some(function),
+        arguments: args
+            .iter()
+            .map(|argument| typing.value_type(argument, tables))
+            .collect(),
+        result: chosen.result,
+        input_collation,
+    };
+    let scan = crate::vtab::FunctionScan {
+        site,
+        code: typer.set_code(function)?,
+        strict: typer.function(function).strict,
+        returns_set,
+        columns: named_columns[..function_column_count]
+            .iter()
+            .map(|(_, ty)| *ty)
+            .collect(),
+        definitions: columns
+            .filter(|columns| !columns.definitions.is_empty())
+            .map(|columns| {
+                columns
+                    .definitions
+                    .iter()
+                    .map(|definition| definition.col_name.as_str().to_string())
+                    .collect()
+            }),
+        ordinality,
+    };
+    let table = Table::Virtual(Arc::new(crate::VirtualTable {
+        name: table_name.clone(),
+        columns: table_columns,
+        strict: false,
+        kind: turso_ext::VTabKind::TableValuedFunction,
+        vtab_type: VirtualTableType::Function(Arc::new(scan)),
+        vtab_id: 0,
+        is_droppable: false,
+        innocuous: true,
+        ident_rules: resolver.schema().ident_rules(),
+    }));
+    Ok(JoinedTable {
+        op: Operation::Scan(Scan::VirtualTable {
+            idx_num: 0,
+            idx_str: None,
+            constraints: args,
+        }),
+        unmatched_right_rows_plan: None,
+        table,
+        has_alias: alias_name.is_some(),
+        identifier: table_name,
+        internal_id: binder.table_reference_counter.next(),
+        join_info: None,
+        col_used_mask: ColumnUsedMask::default(),
+        column_use_counts: Vec::new(),
+        expression_index_usages: Vec::new(),
+        namespace: NamespaceRef::root_of(crate::MAIN_DB_ID),
+        indexed: None,
+        plan_estimate: None,
+        row_filter: None,
+        permissions: None,
+    })
+}
+
 /// Plans a parenthesized group with one source as that source.
 #[inline(never)]
 fn parse_one_source_group(

@@ -110,7 +110,6 @@ impl Parameters {
         self.dialect_types.as_deref()
     }
 
-    #[allow(dead_code, reason = "the typed code of the translator calls it")]
     pub(crate) fn set_dialect_types(&mut self, types: Vec<crate::ast::DialectType>) {
         self.dialect_types = Some(types);
     }

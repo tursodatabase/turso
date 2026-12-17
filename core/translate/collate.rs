@@ -1039,6 +1039,21 @@ pub(super) fn key_order_collation(
         .ok_or_else(engine_cannot_compare)
 }
 
+/// The collation with which the engine compares keys of type `ty` of a
+/// dialect that types: the comparison of the stored values, byte by byte for
+/// a text, when the dialect says that it is the order of the type. Fails
+/// for each other type, and when the type has no order that `need` asks for.
+pub(super) fn engine_order_collation(
+    typer: &dyn crate::dialect::DialectTyper,
+    ty: ast::ValueType,
+    need: KeyNeed,
+) -> Result<CollationSeq> {
+    if typer.key_order(ty, need)?.engine_order {
+        return Ok(CollationSeq::BINARY);
+    }
+    Err(engine_cannot_compare())
+}
+
 /// The error of a statement of a dialect that types that needs a comparison
 /// of keys that the engine cannot make as the dialect does.
 pub(crate) fn engine_cannot_compare() -> LimboError {
@@ -1477,6 +1492,29 @@ pub(crate) fn refuse_timestamp_timestamptz_comparison_in_schema_expr(
         Ok(crate::translate::expr::WalkControl::Continue)
     })?;
     Ok(())
+}
+
+/// Asks the dialect whether `expr`, a bound expression of the schema of kind
+/// `kind`, may be what it is when it is not immutable
+/// ([crate::dialect::DialectChecks::check_schema_expression_is_immutable]).
+/// The typer gives the volatility of each function that it chose.
+///
+/// The binder of schema expressions calls this for a generated column, so
+/// each statement that binds one does the check. CREATE INDEX calls it for
+/// its expressions after it binds the names of all of them, because PostgreSQL
+/// reports an unknown name in one of them first.
+pub(super) fn check_schema_expr_is_immutable(
+    expr: &Expr,
+    kind: crate::translate::expr::SelfReference,
+    resolver: &Resolver,
+) -> Result<()> {
+    resolver
+        .catalog
+        .dialect
+        .checks()
+        .check_schema_expression_is_immutable(kind, &|| {
+            crate::translate::expr::expr_is_nondeterministic(expr, resolver)
+        })
 }
 
 /// [check_comparable] for the types of `lhs` and `rhs`.

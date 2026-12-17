@@ -94,6 +94,16 @@ fn typed_comparison(expr: &ast::Expr) -> Option<(&ast::Expr, ast::Operator, &ast
     Some((lhs.as_ref(), *operator, rhs.as_ref()))
 }
 
+/// `scalar operator ANY (ARRAY[element, ...])` of a dialect that types, which
+/// is how such a dialect writes `scalar IN (element, ...)`.
+pub(crate) struct TypedAnyOfList<'a> {
+    pub(super) operator: ast::OperatorId,
+    pub(super) scalar: &'a ast::Expr,
+    pub(super) elements: &'a [ast::Expr],
+    /// The collation that the function of the operator uses.
+    pub(super) input_collation: ast::CollationId,
+}
+
 /// Recursively unwrap parentheses from an expression
 /// e.g. (((t.x > 5))) -> t.x > 5
 pub fn unwrap_parens(expr: &ast::Expr) -> Result<&ast::Expr> {

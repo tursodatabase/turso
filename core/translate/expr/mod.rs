@@ -44,9 +44,10 @@ mod affinity;
 mod arrays;
 mod binary;
 mod binding;
+pub use binding::SelfReference;
 pub(crate) use binding::{
     bind_column_default, bind_self_reference, bind_stored_self_reference, bound_to_table,
-    check_sequence_namespace_usage, QueryBindContext, SelfReference,
+    check_sequence_namespace_usage, QueryBindContext,
 };
 pub(crate) use binding::{
     column_dialect_type, expr_dialect_type, pure_call_place, refused_clause, typing_context,
@@ -61,6 +62,7 @@ mod emission;
 pub(crate) mod expr_type;
 pub(crate) mod functions;
 mod translator;
+mod typed;
 mod utils;
 mod vectors;
 mod walk;
@@ -105,8 +107,10 @@ pub(crate) use affinity::{
 pub(crate) use arrays::{emit_array_leaf_loop, emit_custom_type_encode_columns, ArrayInput};
 pub(crate) use binary::{row_value_component_expr, row_value_len};
 pub(super) use binding::bind_names_and_subqueries;
+pub(super) use binding::find_unqualified_column;
+pub(super) use binding::for_each_outer_read;
+pub(super) use binding::lookup_unqualified_column;
 pub use binding::{bind_and_rewrite_expr, BindScope};
-pub(super) use binding::{find_unqualified_column, for_each_outer_read, lookup_unqualified_column};
 pub(crate) use columns::{emit_encoded_default, DefaultTarget};
 pub use columns::{emit_stored_column, emit_table_column};
 pub(crate) use comparison::{comparison_of, opposite_cmp_op, Comparison, HashUse, Rhs};

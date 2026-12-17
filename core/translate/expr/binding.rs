@@ -151,6 +151,10 @@ pub(crate) struct QueryBindContext {
     /// reported only when the query is coded. Only a SELECT moves the error
     /// into its plan. Another context drops it.
     pub(crate) codegen_error: std::cell::RefCell<Option<LimboError>>,
+    /// The scan of the set-returning call of the result columns, which
+    /// binding the call added to the tables of the query
+    /// ([bind_set_returning_call]).
+    pub(in crate::translate) set_returning_scan: std::cell::Cell<Option<TableInternalId>>,
 }
 
 impl QueryBindContext {
@@ -180,7 +184,7 @@ pub(crate) fn pure_call_place(kind: ast::SchemaExprKind) -> &'static str {
 /// `type` of SQLite's sqlite3ResolveSelfReference, and decides what the
 /// expression cannot have (resolve.c notValidImpl).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SelfReference {
+pub enum SelfReference {
     Check,
     PartialIndexWhere,
     IndexExpression,

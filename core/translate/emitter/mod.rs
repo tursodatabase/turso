@@ -190,6 +190,9 @@ pub struct Resolver<'a> {
     /// Who prepared the statement being compiled: the connection's user or
     /// the engine. Every caller of [`Resolver::new`] says which.
     pub(crate) origin: StatementOrigin,
+    /// The typer of the statement. Forks share it, because they compile
+    /// parts of the same statement.
+    pub(super) typing: crate::translate::typing::Typing,
 }
 
 /// The state that a resolver shares with its forks, which compile parts of
@@ -461,18 +464,20 @@ impl<'a> Resolver<'a> {
         row_security_role: RoleId,
         origin: StatementOrigin,
     ) -> Self {
+        let catalog = CatalogContext::new(
+            schema,
+            database_schemas,
+            temp_database,
+            attached_databases,
+            qualifiers,
+            symbol_table,
+            enable_custom_types,
+            dialect,
+            search_path,
+        );
+        let typing = crate::translate::typing::Typing::start(&catalog);
         Self {
-            catalog: CatalogContext::new(
-                schema,
-                database_schemas,
-                temp_database,
-                attached_databases,
-                qualifiers,
-                symbol_table,
-                enable_custom_types,
-                dialect,
-                search_path,
-            ),
+            catalog,
             expr_to_reg_cache_enabled: false,
             expr_to_reg_cache: Vec::new(),
             query_level: 0,
@@ -489,6 +494,7 @@ impl<'a> Resolver<'a> {
             required_permissions: RequiredPermissions::default(),
             row_security_role,
             origin,
+            typing,
         }
     }
 
@@ -541,6 +547,7 @@ impl<'a> Resolver<'a> {
             required_permissions: self.required_permissions.clone(),
             row_security_role: self.row_security_role,
             origin: self.origin,
+            typing: self.typing.clone(),
         }
     }
 
@@ -563,6 +570,7 @@ impl<'a> Resolver<'a> {
             required_permissions: self.required_permissions.clone(),
             row_security_role: self.row_security_role,
             origin: self.origin,
+            typing: self.typing.clone(),
         }
     }
 
@@ -2115,6 +2123,13 @@ pub(crate) fn emit_offset_counter(
         combined_reg,
     });
     Ok(combined_reg)
+}
+
+/// The registers of an OFFSET: its counter, and the sum of the OFFSET and
+/// the LIMIT.
+pub(crate) struct OffsetCounter {
+    pub(crate) offset: usize,
+    pub(crate) sum: usize,
 }
 
 /// Emits `target_columns`, plus the columns needed by `target_columns`, into a

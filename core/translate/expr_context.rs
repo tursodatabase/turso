@@ -100,6 +100,22 @@ impl<'a, 'schema> ExprContext<'a, 'schema> {
         expr_collation(expr, self)
     }
 
+    /// The type that the typer of the statement gave `expr`, a bound
+    /// expression, or None when the statement has no typer.
+    pub(super) fn dialect_type(&self, expr: &Expr) -> Result<Option<crate::ast::ValueType>> {
+        // An expression of the schema reads the columns of its own table.
+        if let Some(schema_table) = self.schema_table {
+            return Ok(self.resolver.typing.schema_value_type(
+                expr,
+                self.tables.tables,
+                schema_table.table,
+            ));
+        }
+        self.resolver
+            .typing
+            .bound_value_type(expr, self.tables.tables, || self.resolver.self_table())
+    }
+
     /// What `type_of` needs to know the type of an expression here, such as
     /// the custom type of a column.
     pub(crate) fn type_env(&self) -> TypeEnv<'_> {

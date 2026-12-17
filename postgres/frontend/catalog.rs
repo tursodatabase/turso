@@ -840,6 +840,10 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn row_count_evaluation(&self) -> turso_core::dialect::RowCountEvaluation {
+        turso_core::dialect::RowCountEvaluation::MustBeInteger
+    }
+
     fn rejects_scalar_subquery_with_several_rows(&self) -> bool {
         true
     }
@@ -1404,6 +1408,41 @@ impl DialectChecks for PostgresDialect {
             foreign_key_detail_lines(connection, schema, &others, &format!("depends on {target}"));
 
         Err(LimboError::dependent_objects(target, dependents))
+    }
+
+    // cookDefault (heap.c) for a generated column, ComputeIndexAttrs and
+    // CheckPredicate (indexcmds.c) for an index. The typer gives the
+    // volatility of each function that it chose (pg_proc.provolatile).
+    // PostgreSQL accepts a CHECK and a policy that are not immutable.
+    fn check_schema_expression_is_immutable(
+        &self,
+        kind: turso_core::dialect::SelfReference,
+        calls_not_immutable: &dyn Fn() -> Result<bool>,
+    ) -> Result<()> {
+        use turso_core::dialect::SelfReference;
+        let message = match kind {
+            SelfReference::GeneratedColumn => "generation expression is not immutable",
+            SelfReference::IndexExpression => {
+                "functions in index expression must be marked IMMUTABLE"
+            }
+            SelfReference::PartialIndexWhere => {
+                "functions in index predicate must be marked IMMUTABLE"
+            }
+            SelfReference::Check | SelfReference::RowSecurityPolicy => return Ok(()),
+        };
+        if calls_not_immutable()? {
+            return Err(sqlstate_error(
+                turso_pg_catalog::errcodes::ERRCODE_INVALID_OBJECT_DEFINITION,
+                message,
+                None,
+            ));
+        }
+        Ok(())
+    }
+
+    // The typer gives a column its array type (a row of pg_type).
+    fn check_array_column_type(&self) -> Result<()> {
+        Ok(())
     }
 }
 

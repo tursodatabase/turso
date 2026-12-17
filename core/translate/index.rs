@@ -410,6 +410,46 @@ pub fn translate_create_index(
     Ok(())
 }
 
+/// Fails when the engine cannot order the key column `key` of an index of
+/// `table` as a dialect that types does. `bound` is the bound expression of
+/// the key. CREATE INDEX calls this for a new index, and the schema calls it
+/// when it binds the expressions of a stored index, because the key of an
+/// index that passes is in the engine's order
+/// ([resolve_sorted_columns_with_catalog]).
+// FIXME(pg-opfamily): an expression key is in the order in which the engine
+// compares the stored values. PostgreSQL orders it with the comparison
+// function of the default btree operator class of its type (pg_opclass,
+// pg_amproc), as it orders a column key. The index would have to keep the
+// type of the expression, which only a bound statement has.
+pub(crate) fn check_typed_index_key(
+    key: &IndexColumn,
+    bound: Option<&Expr>,
+    table: &BTreeTable,
+    resolver: &Resolver,
+) -> crate::Result<()> {
+    if key.expression().is_none() {
+        // check_index_key_column checks the type of the column.
+        return Ok(());
+    }
+    // An engine statement, such as the copy of a schema, binds no key. The
+    // schema binds and checks the key when it reads the copy.
+    let Some(bound) = bound else {
+        return Ok(());
+    };
+    let context =
+        crate::translate::expr_context::ExprContext::over_schema_table(table, resolver, false);
+    // A key with no type of a dialect is in the order of the engine's rules.
+    let Some(ty) = context.dialect_type(bound)? else {
+        return Ok(());
+    };
+    crate::translate::collate::engine_order_collation(
+        resolver.catalog.typer(),
+        ty,
+        crate::dialect::KeyNeed::Order,
+    )?;
+    Ok(())
+}
+
 /// Fails when the table column `column`, named `name`, cannot be a column of an
 /// index key. These columns cannot be key columns:
 /// - a column of a type that the dialect does not index (see

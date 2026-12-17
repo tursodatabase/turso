@@ -373,6 +373,10 @@ impl Dialect for DialectThatCannotParse {
         false
     }
 
+    fn row_count_evaluation(&self) -> crate::dialect::RowCountEvaluation {
+        crate::dialect::RowCountEvaluation::MustBeInteger
+    }
+
     fn rejects_scalar_subquery_with_several_rows(&self) -> bool {
         false
     }
@@ -680,6 +684,20 @@ impl DialectChecks for DialectThatCannotParse {
         _column_index: usize,
     ) -> Result<()> {
         Ok(())
+    }
+
+    fn check_schema_expression_is_immutable(
+        &self,
+        _kind: crate::dialect::SelfReference,
+        _calls_not_immutable: &dyn Fn() -> Result<bool>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_array_column_type(&self) -> Result<()> {
+        Err(LimboError::ParseError(
+            "Array column types are not supported in SQLite mode".to_string(),
+        ))
     }
 }
 

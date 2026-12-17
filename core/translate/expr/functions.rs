@@ -1,5 +1,5 @@
 use super::*;
-use crate::namespace::NamespaceId;
+use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::translate::roles;
 use crate::translate::sequence::emit_backing_table_row_insert;
 use crate::vdbe::builder::CursorType;
@@ -345,6 +345,19 @@ pub(super) fn translate_sequence_function(
     }
 
     Ok(target_register)
+}
+
+/// The sequence that a call of nextval or setval changes, with the parts of
+/// the schema that the code of the call reads.
+pub(crate) struct SequenceTarget {
+    namespace: NamespaceRef,
+    /// The name of the sequence without its namespace.
+    name: String,
+    /// The descriptor of the sequence. Start, increment, bounds and cycle are
+    /// baked into the bytecode as literal Integers, since they never change
+    /// for a given sequence object.
+    descriptor: Arc<crate::schema::Sequence>,
+    backing_table: Arc<crate::schema::BTreeTable>,
 }
 
 /// `args` of nextval, currval or setval with the sequence name in the first

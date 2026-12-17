@@ -217,7 +217,7 @@ pub mod type_key;
 pub mod type_registry;
 pub mod view;
 
-use foreign_key_columns::typed_key_column_comparison;
+pub(crate) use foreign_key_columns::typed_key_column_comparison;
 pub use foreign_key_columns::{ForeignKeyColumn, ParentKeyColumn};
 
 /// Recursively rewrite `Expr::Id("value")` (case-insensitive) to `Expr::Id(col_name)`.

@@ -49,6 +49,7 @@ pub(crate) mod subquery;
 pub(crate) mod transaction;
 pub(crate) mod trigger;
 pub(crate) mod trigger_exec;
+pub(crate) mod typing;
 pub(crate) mod update;
 pub(crate) mod upsert;
 pub(crate) mod user_function;
