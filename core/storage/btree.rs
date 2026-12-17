@@ -3927,6 +3927,19 @@ impl BTreeCursor {
                             - parent_contents.overflow_cells.len();
                         let start_of_cell =
                             parent_contents.cell_get_raw_start_offset(actual_cell_idx);
+                        // `cell_get_raw_start_offset` returns the raw cell pointer
+                        // from the page, which a corrupt file can set past the end
+                        // of the page. We read the 4-byte left child pointer through
+                        // this offset now, and write a new page number through it in
+                        // NonRootDoBalancingFinish, so the cell must have room for
+                        // those 4 bytes inside the usable area of the page.
+                        const LEFT_CHILD_PTR_SIZE: usize = 4;
+                        crate::assert_or_bail_corrupt!(
+                            start_of_cell + LEFT_CHILD_PTR_SIZE <= usable_space,
+                            "divider cell pointer {} out of bounds for usable space {}",
+                            start_of_cell,
+                            usable_space
+                        );
                         let buf = parent_contents.as_ptr().as_mut_ptr();
                         unsafe { buf.add(start_of_cell) }
                     };

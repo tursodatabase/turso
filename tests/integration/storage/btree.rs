@@ -414,3 +414,93 @@ fn query_single_text(conn: &Arc<Connection>, sql: &str) -> String {
         other => panic!("expected a row, got {other:?}"),
     }
 }
+
+/// A corrupt divider cell pointer in an interior b-tree page must not make
+/// `balance_non_root` read or write memory outside the page. A database file
+/// with one altered cell pointer used to make an ordinary INSERT that
+/// rebalances read, and then write, a page number through a raw pointer built
+/// from that unchecked offset. The file must give a "corrupt database" error
+/// instead.
+#[test]
+#[cfg(not(feature = "checksum"))]
+fn corrupt_divider_cell_pointer_does_not_escape_page_during_balance() {
+    use crate::common::{try_limbo_exec_rows, TempDatabase};
+
+    const PAGE_SIZE: usize = 512;
+    // Interior page header is 12 bytes: the cell pointer array follows it.
+    const INTERIOR_HEADER_SIZE: usize = 12;
+    const CELL_PTR_SIZE: usize = 2;
+    // The table root is page 2 for the first table created in the file.
+    const ROOT_PAGE: usize = 2;
+
+    let temp_dir = TempDir::new().unwrap();
+    let path = temp_dir.path().join("corrupt_divider.db");
+
+    // Build a two-level table b-tree with a small page size so the interior
+    // root holds many divider cells. Row ids are spaced out so a later INSERT
+    // can land in a non-rightmost leaf and rebalance it. A rollback journal
+    // keeps every page in the main database file, so corrupting it is enough.
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.pragma_update(None, "page_size", PAGE_SIZE as i64)
+            .unwrap();
+        conn.pragma_update(None, "journal_mode", "delete").unwrap();
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)", [])
+            .unwrap();
+        let mut sql = String::from("BEGIN;");
+        for i in 1..600 {
+            sql.push_str(&format!(
+                "INSERT INTO t VALUES({}, '{}');",
+                i * 10,
+                "x".repeat(40)
+            ));
+        }
+        sql.push_str("COMMIT;");
+        conn.execute_batch(&sql).unwrap();
+    }
+
+    let mut bytes = std::fs::read(&path).unwrap();
+    let page_size = u16::from_be_bytes([bytes[16], bytes[17]]) as usize;
+    assert_eq!(page_size, PAGE_SIZE, "page size should be as requested");
+
+    let root_offset = (ROOT_PAGE - 1) * page_size;
+    let page_type = bytes[root_offset];
+    assert_eq!(
+        page_type, 5,
+        "root page should be a table interior page (type 5)"
+    );
+    let cell_count = u16::from_be_bytes([bytes[root_offset + 3], bytes[root_offset + 4]]) as usize;
+    assert!(
+        cell_count >= 5,
+        "interior root should have several divider cells, got {cell_count}"
+    );
+
+    // Corrupt the cell pointer of divider cell index 3 so it points past the
+    // end of the page. An INSERT into the leaf at child index 2 rebalances a
+    // group whose right-most divider is this one, so the balance reads this
+    // pointer. The seek that routes the INSERT does not read this divider, so
+    // the corruption survives until the balance step.
+    let divider_idx = 3;
+    let ptr_offset = root_offset + INTERIOR_HEADER_SIZE + divider_idx * CELL_PTR_SIZE;
+    bytes[ptr_offset] = 0xFF;
+    bytes[ptr_offset + 1] = 0xFF;
+    std::fs::write(&path, bytes).unwrap();
+
+    let db = TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+
+    // The INSERT lands in the leaf at child index 2 and forces a rebalance
+    // that reaches the corrupted divider pointer.
+    let result = try_limbo_exec_rows(
+        &db,
+        &conn,
+        &format!("INSERT INTO t(id, v) VALUES(215, '{}')", "Z".repeat(200)),
+    );
+
+    let err = result.expect_err("a corrupt divider pointer must not succeed");
+    let message = err.to_string();
+    assert!(
+        message.contains("Corrupt database") && message.contains("divider cell pointer"),
+        "expected a corrupt-database error about the divider cell pointer, got: {message}"
+    );
+}
