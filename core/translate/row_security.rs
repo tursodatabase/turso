@@ -871,7 +871,7 @@ fn prepare_policy_expr(
                 *expr = policy_column(name, table)?;
             }
             ast::Expr::Parameter(_) => {
-                bail_parse_error!("there is no parameter $1")
+                return Err(LimboError::UndefinedParameter(1));
             }
             ast::Expr::FunctionCall {
                 name,
@@ -946,7 +946,7 @@ fn policy_column(name: &ast::Name, table: &BTreeTable) -> Result<ast::Expr> {
 /// scalar functions, as in PostgreSQL.
 fn check_policy_function(name: &str, arg_count: usize, resolver: &Resolver) -> Result<()> {
     match resolver.resolve_function(name, arg_count)? {
-        None => bail_parse_error!("function {name} does not exist"),
+        None => bail_error!(UndefinedFunction, "function {name} does not exist"),
         Some(func) if func.is_aggregate() => {
             bail_parse_error!("aggregate functions are not allowed in policy expressions")
         }

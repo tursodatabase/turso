@@ -417,7 +417,7 @@ impl<'a> CatalogContext<'a> {
                 .resolve_sql_function_as(name, args.len(), usage_role)?
                 .is_some()
             {
-                crate::bail_parse_error!("no such function: {name}");
+                crate::bail_error!(UndefinedFunction, "no such function: {name}");
             }
             return Ok(None);
         }

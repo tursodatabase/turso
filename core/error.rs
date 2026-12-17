@@ -239,6 +239,16 @@ pub enum LimboError {
     /// is the one that SQLite gives.
     #[error("{0}")]
     UndefinedColumn(String),
+    #[error("{0}")]
+    UndefinedFunction(String),
+    /// An expression reads a parameter in a place that has none.
+    #[error("there is no parameter ${0}")]
+    UndefinedParameter(u32),
+    #[error("No such index: {name}")]
+    UndefinedIndex { name: String },
+    /// No cast between two types exists.
+    #[error("{0}")]
+    UndefinedCast(String),
     /// A statement uses something the engine does not support, such as a
     /// feature in a place where the engine cannot run it.
     #[error("{0}")]
@@ -797,7 +807,11 @@ impl LimboError {
                 | Self::UndefinedTable(_)
                 | Self::UndefinedSequence { .. }
                 | Self::UndefinedColumn(_)
+                | Self::UndefinedFunction(_)
+                | Self::UndefinedParameter(_)
+                | Self::UndefinedIndex { .. }
                 | Self::UndefinedObject { .. }
+                | Self::UndefinedCast(_)
                 | Self::InvalidFunctionType { .. }
                 | Self::NotSupported(_)
                 | Self::DependentObjects(_)

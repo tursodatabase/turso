@@ -79,7 +79,7 @@ pub(super) fn translate_like_base(
             }
             let func = resolver.resolve_function("regexp", 2)?;
             let Some(func) = func else {
-                crate::bail_parse_error!("no such function: regexp");
+                crate::bail_error!(UndefinedFunction, "no such function: regexp");
             };
             let arg_count = 2;
             let start_reg = program.alloc_registers(arg_count);
