@@ -4307,6 +4307,9 @@ impl Schema {
     /// table that is not bound, or that is bound to the old columns. RENAME
     /// TO does not use it: a bound expression names its table as SELF_TABLE,
     /// so a new table name does not change it.
+    #[turso_macros::spec(
+        ensures: |out| out.is_err() || self.table_expressions_bound(namespace, table_name),
+    )]
     pub fn alter_table<T>(
         &mut self,
         namespace: NamespaceId,
@@ -4345,6 +4348,26 @@ impl Schema {
         }
         self.bind_schema_expressions(dialect, syms, Some((namespace, &table_name)))?;
         Ok(result)
+    }
+
+    /// Whether the CHECK constraints, the generated columns and the index
+    /// expressions of the B-tree table `table_name` are all bound.
+    #[cfg(anodized_panic)]
+    fn table_expressions_bound(&self, namespace: NamespaceId, table_name: &str) -> bool {
+        let Some(table) = self.get_btree_table(namespace, table_name) else {
+            return false;
+        };
+        table.check_constraints.iter().all(|c| c.bound.is_some())
+            && table.columns().iter().all(|c| {
+                !matches!(
+                    c.generated_type(),
+                    GeneratedType::Virtual { bound: None, .. }
+                        | GeneratedType::Stored { bound: None, .. }
+                )
+            })
+            && self
+                .get_indices(namespace, table_name)
+                .all(|index| index.bound.is_some() || !index.has_expressions())
     }
 
     /// Binds each generated column, CHECK constraint, column DEFAULT, index
@@ -5311,6 +5334,15 @@ impl Schema {
     /// Resolve a single FK declared on `child` referencing `parent_tbl`.
     /// When `require_unique` is set, a non-rowid parent key must be backed by
     /// a non-partial UNIQUE index on exactly those columns.
+    #[turso_macros::spec(
+        ensures: |out| out.as_ref().map_or(true, |r| {
+            !r.parent_cols.is_empty()
+                && r.parent_cols.len() == fk.child_columns.len()
+                && r.columns.len() == fk.child_columns.len()
+                && (!r.parent_uses_rowid || r.parent_unique_index.is_none())
+                && (r.parent_uses_rowid || !require_unique || r.parent_unique_index.is_some())
+        }),
+    )]
     fn resolve_fk(
         &self,
         child_namespace: NamespaceId,
@@ -8664,6 +8696,7 @@ impl ForeignKey {
     /// Builds the foreign key from `child_columns` to the parent that
     /// `clause` names.
     #[expect(clippy::too_many_arguments)]
+    #[turso_macros::spec(requires: !child_columns.is_empty())]
     fn from_references(
         constraint_name: Option<&ast::Name>,
         child_columns: Box<[String]>,
