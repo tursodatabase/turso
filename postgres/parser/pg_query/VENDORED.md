@@ -54,6 +54,10 @@ The PostgreSQL version is the version in `postgres/version`. A test in
 - `build.rs` is in `postgres/parser`, the directory of the crate, and rustfmt
   formats it. It finds libpg_query in `pg_query/libpg_query`, and it has no
   lines for the `clippy` feature of pg_query.
+- `build.rs` writes `protobuf.rs` again only when the environment variable
+  `REGENERATE_PROTOBUF` is set. In pg_query, it also does this each time
+  `protoc` is installed. `protobuf.rs` is in git here, so a build must not
+  change it.
 - `libpg_query/Makefile`: PostgreSQL 18.7 instead of 18.6, and the patch list
   below.
 - The patches of libpg_query that are not applied:
@@ -77,7 +81,7 @@ The PostgreSQL version is the version in `postgres/version`. A test in
   hand, because the generator of this file needs protoc 36.2 with the upb
   plugin. The value is in `pg_query.proto` and in `protobuf.rs` too. To write
   `protobuf.rs` again from `pg_query.proto`, build `turso_pg_parser` with
-  `protoc` installed.
+  `protoc` installed and `REGENERATE_PROTOBUF=1`.
 
 ## How to update the Rust files
 
