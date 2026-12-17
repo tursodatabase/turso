@@ -20,7 +20,7 @@ use crate::{
     Connection, LimboError, MvCursor, Result, Value,
 };
 
-pub mod backing_btree;
+pub(crate) mod backing_btree;
 pub mod backing_store;
 #[cfg(all(feature = "fts", not(target_family = "wasm")))]
 pub mod fts;
@@ -30,14 +30,14 @@ pub use backing_store::{
     BackingColumn, BackingIndex, BackingSchema, BackingStore, BackingStoreOp, BackingTable,
 };
 
-pub const BACKING_BTREE_INDEX_METHOD_NAME: &str = "backing_btree";
-pub const TOY_VECTOR_SPARSE_IVF_INDEX_METHOD_NAME: &str = "toy_vector_sparse_ivf";
+pub(crate) const BACKING_BTREE_INDEX_METHOD_NAME: &str = "backing_btree";
+pub(crate) const TOY_VECTOR_SPARSE_IVF_INDEX_METHOD_NAME: &str = "toy_vector_sparse_ivf";
 
 /// Default for `PRAGMA fts_merge_threshold`: the number of visible FTS
 /// segments a statement flush may leave behind before the write path merges
 /// them. Lives here (not in the feature-gated `fts` module) because the
 /// connection setting exists regardless of the feature.
-pub const DEFAULT_FTS_MERGE_THRESHOLD: i64 = 32;
+pub(crate) const DEFAULT_FTS_MERGE_THRESHOLD: i64 = 32;
 
 /// index method "entry point" which can create attachment of the method to the table with given configuration
 /// (this trait acts like a "factory")
@@ -213,14 +213,14 @@ pub struct IndexMethodDatabaseIdentity {
     pub name: String,
     /// Runtime identity of the shared `Database` object. Unlike `id` and
     /// `name`, this distinguishes detach/reattach and close/reopen lifetimes.
-    pub incarnation: u64,
+    incarnation: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct IndexMethodIdentity {
-    pub method_name: String,
-    pub table_name: String,
-    pub index_name: String,
+    pub(crate) method_name: String,
+    pub(crate) table_name: String,
+    pub(crate) index_name: String,
     /// Runtime identity derived from the database incarnation, the schema
     /// generation, and the index's names. Attach/detach and close/reopen
     /// cannot compare equal. Drop/recreate inside one MVCC transaction can
@@ -228,10 +228,10 @@ pub struct IndexMethodIdentity {
     /// tolerate that, because a colliding cursor is merely replaced-and-closed
     /// and index content is validated separately by the persisted
     /// (incarnation, generation) pair.
-    pub runtime_id: u64,
+    pub(crate) runtime_id: u64,
     /// Schema root assigned to the logical definition. Custom index methods
     /// must keep this at zero; physical ownership belongs to backing objects.
-    pub schema_root: i64,
+    schema_root: i64,
 }
 
 fn index_method_runtime_id(
@@ -432,7 +432,7 @@ impl IndexMethodContext {
         &self.index
     }
 
-    pub fn open_table_cursor(&self, table: &str) -> Result<Box<dyn CursorTrait>> {
+    fn open_table_cursor(&self, table: &str) -> Result<Box<dyn CursorTrait>> {
         open_table_cursor(&self.connection()?, self.database.id, table)
     }
 }
@@ -493,9 +493,9 @@ pub(crate) fn ensure_mvcc_support(
 #[derive(Debug, Clone, Copy)]
 pub struct IndexMethodCostEstimate {
     /// Estimated CPU/IO cost (lower is better, comparable to optimizer Cost values)
-    pub estimated_cost: f64,
+    pub(crate) estimated_cost: f64,
     /// Estimated number of rows returned by the query
-    pub estimated_rows: u64,
+    pub(crate) estimated_rows: u64,
 }
 
 /// Planning-time inputs available to an index method's cost model.
@@ -505,9 +505,13 @@ pub struct IndexMethodCostEstimate {
 /// implementations must treat unknown values conservatively.
 #[derive(Debug, Clone, Copy)]
 pub struct IndexMethodCostContext<'a> {
-    pub pattern_idx: usize,
-    pub base_table_rows: f64,
-    pub arguments: &'a [ast::Expr],
+    // Only the FTS cost model reads these fields.
+    #[cfg_attr(not(feature = "fts"), allow(dead_code))]
+    pub(crate) pattern_idx: usize,
+    #[cfg_attr(not(feature = "fts"), allow(dead_code))]
+    pub(crate) base_table_rows: f64,
+    #[cfg_attr(not(feature = "fts"), allow(dead_code))]
+    pub(crate) arguments: &'a [ast::Expr],
 }
 
 /// Internal index state exposed only to test-helper builds.
@@ -519,9 +523,9 @@ pub struct IndexMethodTestStats {
     /// Persistent logical incarnation from the control record.
     pub index_incarnation: Option<u64>,
     /// Transactional manifest generation visible to this cursor.
-    pub manifest_generation: Option<u64>,
+    manifest_generation: Option<u64>,
     /// Files referenced by the visible manifest.
-    pub manifest_file_count: Option<usize>,
+    manifest_file_count: Option<usize>,
     /// Number of physical files visible in the index method's storage.
     pub storage_file_count: usize,
     /// Number of searchable engine segments, when the method is segmented.
@@ -532,23 +536,23 @@ pub struct IndexMethodTestStats {
     pub cached_bytes: Option<usize>,
     /// Complete snapshots rejected from retention because they exceed the
     /// aggregate cache budget by themselves.
-    pub cache_admission_rejections: Option<usize>,
+    cache_admission_rejections: Option<usize>,
     /// Whether the method retained a committed writer for statement reuse.
-    pub cached_writer: Option<bool>,
+    cached_writer: Option<bool>,
     /// Number of Tantivy writers constructed by this attachment.
-    pub tantivy_writer_constructions: Option<usize>,
+    tantivy_writer_constructions: Option<usize>,
     /// Retained-writer cache lookups.
-    pub writer_cache_lookups: Option<usize>,
+    writer_cache_lookups: Option<usize>,
     /// Retained-writer cache hits.
-    pub writer_cache_hits: Option<usize>,
+    writer_cache_hits: Option<usize>,
     /// Retained writers rejected because their owner or snapshot diverged.
-    pub writer_cache_validation_failures: Option<usize>,
+    writer_cache_validation_failures: Option<usize>,
     /// Transaction-private retained writers discarded by rollback.
-    pub writer_cache_rollback_discards: Option<usize>,
+    writer_cache_rollback_discards: Option<usize>,
     /// Retained-writer cache lookups with no reusable entry.
-    pub writer_cache_misses: Option<usize>,
+    writer_cache_misses: Option<usize>,
     /// Read-snapshot cache lookups.
-    pub read_cache_lookups: Option<usize>,
+    read_cache_lookups: Option<usize>,
     /// Snapshot cache checkouts that avoided a backing-directory scan.
     pub read_cache_hits: Option<usize>,
     /// Read-snapshot cache lookups that required a full snapshot load.
@@ -556,13 +560,13 @@ pub struct IndexMethodTestStats {
     /// Complete backing-directory snapshots loaded by the async scan.
     pub full_snapshot_loads: Option<usize>,
     /// Cross-snapshot control-record validations that reused a cached manifest.
-    pub manifest_validation_hits: Option<usize>,
+    manifest_validation_hits: Option<usize>,
     /// Cross-snapshot control-record validations that rejected a stale cache.
-    pub manifest_validation_misses: Option<usize>,
+    manifest_validation_misses: Option<usize>,
     /// Number of segments a merge got.
-    pub merge_segments_claimed: Option<usize>,
+    merge_segments_claimed: Option<usize>,
     /// Number of segments a merge skipped because another merge held them.
-    pub merge_segments_skipped: Option<usize>,
+    merge_segments_skipped: Option<usize>,
 }
 
 /// cursor opened for index method and capable of executing DML/DDL/DQL queries for the index method over fixed table
@@ -744,7 +748,7 @@ fn btree_root_page(connection: &Connection, database_id: usize, root_page: i64) 
 }
 
 /// Helper method to open a table cursor in an index method implementation.
-pub(crate) fn open_table_cursor(
+fn open_table_cursor(
     connection: &Arc<Connection>,
     database_id: usize,
     table: &str,
@@ -773,7 +777,7 @@ pub(crate) fn open_table_cursor(
 }
 
 /// helper method to parse select patterns for [IndexMethodAttachment::definition] call
-pub(crate) fn parse_patterns(
+fn parse_patterns(
     dialect: &dyn crate::dialect::Dialect,
     patterns: &[&str],
 ) -> Result<Vec<ast::Select>> {
