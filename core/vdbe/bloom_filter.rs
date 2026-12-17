@@ -45,6 +45,7 @@ impl BloomFilter {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     /// Inserts an i64 value into the bloom filter.
     pub fn insert_i64(&mut self, value: i64) {
@@ -52,22 +53,10 @@ impl BloomFilter {
         self.count += 1;
     }
 
+    #[cfg(test)]
     #[inline]
     /// Checks if an i64 value might be in the bloom filter.
     pub fn contains_i64(&self, value: i64) -> bool {
-        self.inner.contains(&value)
-    }
-
-    #[inline]
-    /// Inserts a byte slice into the bloom filter.
-    pub fn insert_bytes(&mut self, value: &[u8]) {
-        self.inner.insert(&value);
-        self.count += 1;
-    }
-
-    #[inline]
-    /// Checks if a byte slice might be in the bloom filter.
-    pub fn contains_bytes(&self, value: &[u8]) -> bool {
         self.inner.contains(&value)
     }
 
@@ -121,12 +110,6 @@ impl BloomFilter {
         self.inner.contains(&hash)
     }
 
-    pub fn count(&self) -> usize {
-        self.count
-    }
-    pub fn is_empty(&self) -> bool {
-        self.count == 0
-    }
     pub fn clear(&mut self) {
         self.inner.clear();
         self.count = 0;
