@@ -148,9 +148,6 @@ pub fn plan_delete(
 
     // A DELETE with a subquery in WHERE reads its rowids with a SELECT first.
     if let Plan::Delete(ref mut delete_plan_inner) = delete_plan {
-        if let Some(ref mut rowset_plan) = delete_plan_inner.rowset_plan {
-            plan_subqueries_from_select_plan(program, rowset_plan, resolver)?;
-        }
         let reads_target_columns = delete_reads_target_columns(delete_plan_inner)?;
         let target = &delete_plan_inner.table_references.joined_tables()[0];
         let lowercase_name = target.table.legacy_name_ref();
@@ -411,12 +408,19 @@ fn filter_deleted_rows(
     if reads_target_columns {
         commands.push(Command::Select);
     }
+    let tables = match &mut plan.rowset_plan {
+        Some(rowset) => &mut rowset.table_references,
+        None => &mut plan.table_references,
+    };
+    row_security::filter_rows(&commands, tables, resolver)?;
+    // The WHERE subqueries read their policy values before the target
+    // does. A policy can observe the order through nextval().
     let (tables, predicates) = if let Some(rowset) = &mut plan.rowset_plan {
+        plan_subqueries_from_select_plan(program, rowset, resolver)?;
         (&mut rowset.table_references, &mut rowset.where_clause)
     } else {
         (&mut plan.table_references, &mut plan.where_clause)
     };
-    row_security::filter_rows(&commands, tables, resolver)?;
     row_security::plan_filters(program, tables, predicates, resolver)
 }
 
