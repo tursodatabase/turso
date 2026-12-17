@@ -7,7 +7,9 @@ use crate::alloc::StatementAllocationSite;
 use crate::function::Func;
 use crate::namespace::NamespaceRef;
 use crate::translate::emitter::{
-    delete::{emit_fk_child_decrement_for_key, emit_fk_child_decrement_on_delete},
+    delete::{
+        emit_fk_child_decrement_for_key, emit_fk_child_decrement_on_delete, MissingParentOfOldKey,
+    },
     emit_columns_and_dependencies,
 };
 use crate::translate::expr::expr_type::column_custom_type_of;
@@ -114,6 +116,15 @@ impl FkActionCompileStack {
 
             Arc::ptr_eq(&entry.foreign_key, foreign_key) && action == RefAct::SetDefault
         })
+    }
+
+    /// Whether an action program of `foreign_key` is being compiled, also
+    /// one that is not the innermost.
+    fn compiles_an_action_of(&self, foreign_key: &Arc<ForeignKey>) -> bool {
+        self.0
+            .borrow()
+            .iter()
+            .any(|entry| Arc::ptr_eq(&entry.foreign_key, foreign_key))
     }
 }
 
@@ -604,18 +615,75 @@ pub fn emit_fk_update_checks(
         crate::alloc::vec![]
     };
 
-    // Phase 1: Child OLD decrements.
+    // Phase 1: Child OLD decrements. Where a kept child key may be refused
+    // (see emit_unchanged_child_key_failure), a key that the row keeps is not
+    // taken back: its register records that the counter is not zero and the
+    // OLD key has no parent row, and phase 3 decides about the count. So a
+    // kept key never takes a count that another key counted, and the counter
+    // keeps the first violation that it reports. In an action program of the
+    // key, the parent-side check of the action counted the missing parent,
+    // and the action takes that count back, so the key is decremented there.
+    let refuses_kept_keys = resolver.catalog.dialect.unchanged_child_key_check()
+        == UnchangedChildKeyCheck::RowsOfThisTransaction;
+    let new_reg = |pos: usize| {
+        layout.column_register(
+            new_start_reg,
+            new_rowid_reg,
+            pos,
+            &table_btree.columns()[pos],
+        )
+    };
+    let mut kept_key_counted_regs = Vec::with_capacity(child_fks.len());
     for fk_ref in &child_fks {
-        emit_fk_child_decrement_for_key(
+        let decrement = |program: &mut ProgramBuilder, on_missing| {
+            emit_fk_child_decrement_for_key(
+                program,
+                table_btree,
+                cursor_id,
+                old_rowid_reg,
+                &fk_ref.fk,
+                Some(fk_ref),
+                on_missing,
+                database_id,
+                resolver,
+            )
+        };
+        if !refuses_kept_keys
+            || resolver
+                .fk_action_compile_stack
+                .compiles_an_action_of(&fk_ref.fk)
+        {
+            decrement(program, MissingParentOfOldKey::Decrement)?;
+            kept_key_counted_regs.push(None);
+            continue;
+        }
+        let reg = program.alloc_register();
+        program.emit_insn(Insn::Integer {
+            value: 0,
+            dest: reg,
+        });
+        let changed = program.allocate_label();
+        let done = program.allocate_label();
+        program.emit_insn(Insn::FkIfZero {
+            deferred: resolver.fk_is_deferred(&fk_ref.fk),
+            target_pc: done,
+        });
+        emit_kept_key_check(
             program,
+            resolver,
             table_btree,
+            fk_ref,
             cursor_id,
             old_rowid_reg,
-            &fk_ref.fk,
-            Some(fk_ref),
-            database_id,
-            resolver,
+            &new_reg,
+            changed,
         )?;
+        decrement(program, MissingParentOfOldKey::Record { reg })?;
+        program.emit_insn(Insn::Goto { target_pc: done });
+        program.preassign_label_to_next_insn(changed);
+        decrement(program, MissingParentOfOldKey::Decrement)?;
+        program.preassign_label_to_next_insn(done);
+        kept_key_counted_regs.push(Some(reg));
     }
 
     let prepared = prepare_parent_update_keys(
@@ -661,7 +729,7 @@ pub fn emit_fk_update_checks(
     }
 
     // Phase 3: Child NEW missing-parent checks.
-    for fk_ref in &child_fks {
+    for (fk_ref, &kept_key_counted_reg) in child_fks.iter().zip(&kept_key_counted_regs) {
         emit_fk_child_new_key_check(
             program,
             table_btree,
@@ -672,6 +740,7 @@ pub fn emit_fk_update_checks(
             ChildRowWrite::Update {
                 cursor_id,
                 old_rowid_reg,
+                kept_key_counted_reg,
             },
             database_id,
             resolver,
@@ -1212,9 +1281,15 @@ pub(crate) enum ChildRowWrite {
     Insert { parent_may_come_later: bool },
     /// An UPDATE or an UPSERT DO UPDATE. A missing parent counts a violation.
     /// `cursor_id` is at the OLD row, whose rowid is in `old_rowid_reg`.
+    /// `kept_key_counted_reg` holds 1 when phase 1 of [emit_fk_update_checks]
+    /// found that the row keeps the child key, that the OLD key has no parent
+    /// row, and that the counter is not zero, and so left the count. It is
+    /// `None` when phase 1 does not record that: in an action program of the
+    /// key, or when the dialect checks every kept child key.
     Update {
         cursor_id: usize,
         old_rowid_reg: usize,
+        kept_key_counted_reg: Option<usize>,
     },
 }
 
@@ -1272,12 +1347,30 @@ pub(crate) fn emit_fk_child_new_key_check(
     } else {
         resolver.catalog.dialect.unchanged_child_key_check()
     };
+    // With `kept_key_counted_reg`, phase 1 left the count of the OLD key: a
+    // missing parent keeps that count, and a found parent takes it back.
+    let kept_key_counted_reg = match write {
+        ChildRowWrite::Update {
+            kept_key_counted_reg,
+            ..
+        } => kept_key_counted_reg,
+        ChildRowWrite::Insert { .. } => None,
+    };
+    let done = program.allocate_label();
     let emit_missing_parent = |p: &mut ProgramBuilder| -> Result<()> {
         if let ChildRowWrite::Update {
             cursor_id,
             old_rowid_reg,
+            ..
         } = write
         {
+            if let Some(reg) = kept_key_counted_reg {
+                p.emit_insn(Insn::If {
+                    reg,
+                    target_pc: done,
+                    jump_if_null: false,
+                });
+            }
             match unchanged_key_check {
                 UnchangedChildKeyCheck::Always => {}
                 UnchangedChildKeyCheck::RowsOfThisTransaction => {
@@ -1479,14 +1572,32 @@ pub(crate) fn emit_fk_child_new_key_check(
     }
 
     program.preassign_label_to_next_insn(fk_ok);
+    if let Some(reg) = kept_key_counted_reg {
+        program.emit_insn(Insn::IfNot {
+            reg,
+            target_pc: done,
+            jump_if_null: false,
+        });
+        emit_guarded_fk_decrement(program, done, is_deferred);
+    }
+    program.preassign_label_to_next_insn(done);
     Ok(())
 }
 
 /// Fails the statement with NotSupported when the UPDATE keeps the child key
-/// of `fk_ref`: the key of the OLD row at `cursor_id` and the NEW key, whose
-/// column at position `pos` is in register `new_reg(pos)`, compare equal, as
-/// a search of child rows compares them. The caller has found no parent row
-/// for the NEW key.
+/// of `fk_ref` (see [emit_kept_key_check]). The caller has found no parent
+/// row for the NEW key, and no earlier change of this statement counted the
+/// missing parent of the OLD key.
+///
+/// A counted key does not get here. While the checks are on, a key without
+/// a parent row is counted, or it fails the statement as a RESTRICT key.
+/// So a count shows that an earlier change of this statement removed the
+/// parent row of the key, or that an earlier action of the statement wrote
+/// the key. PostgreSQL then checks the key whatever transaction inserted
+/// the row: its parent-side check looks for the key at the end of the
+/// statement, or the row is a version that the current transaction wrote.
+/// A row that was written while the checks were off has a key that is not
+/// counted, so another counted violation also lets that key pass.
 ///
 /// FIXME(pg-xmin): PostgreSQL checks an unchanged child key only in a row
 /// that the current transaction inserted (RI_FKey_fk_upd_check_required), so
@@ -1504,6 +1615,41 @@ fn emit_unchanged_child_key_failure(
     new_reg: &dyn Fn(usize) -> usize,
 ) -> Result<()> {
     let changed = program.allocate_label();
+    emit_kept_key_check(
+        program,
+        resolver,
+        child_tbl,
+        fk_ref,
+        cursor_id,
+        old_rowid_reg,
+        new_reg,
+        changed,
+    )?;
+    program.emit_insn(Insn::NotSupported {
+        message: format!(
+            "an UPDATE that keeps the foreign key ({}) of a row that has no parent row is not supported, because the check of such a key depends on the transaction that inserted the row",
+            fk_ref.fk.child_columns.join(", "),
+        ),
+    });
+    program.preassign_label_to_next_insn(changed);
+    Ok(())
+}
+
+/// Jumps to `changed` unless the UPDATE keeps the child key of `fk_ref`:
+/// the key of the OLD row at `cursor_id` and the NEW key, whose column at
+/// position `pos` is in register `new_reg(pos)`, compare equal, as a search
+/// of child rows compares them. A NULL column counts as changed.
+#[expect(clippy::too_many_arguments)]
+fn emit_kept_key_check(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    child_tbl: &BTreeTable,
+    fk_ref: &ResolvedFkRef,
+    cursor_id: usize,
+    old_rowid_reg: usize,
+    new_reg: &dyn Fn(usize) -> usize,
+    changed: BranchOffset,
+) -> Result<()> {
     let old_row = emit_columns_and_dependencies(
         program,
         child_tbl,
@@ -1526,14 +1672,6 @@ fn emit_unchanged_child_key_failure(
             collation: column.child_search_collation().clone(),
         });
     }
-
-    program.emit_insn(Insn::NotSupported {
-        message: format!(
-            "an UPDATE that keeps the foreign key ({}) of a row that has no parent row is not supported, because the check of such a key depends on the transaction that inserted the row",
-            fk_ref.fk.child_columns.join(", "),
-        ),
-    });
-    program.preassign_label_to_next_insn(changed);
     Ok(())
 }
 
