@@ -155,11 +155,26 @@ jobs:
         with:
           packages: ''
 
+      # sdkmanager downloads the NDK (about 700 MB) with no retry. A
+      # dropped connection ("Premature EOF") fails the job, so try again
+      # after a pause.
       - name: Install Android NDK
         if: contains(matrix.target, 'linux-android')
         shell: bash
         run: |
-          sdkmanager --install "ndk;27.2.12479018"
+          attempts=3
+          for attempt in $(seq "$attempts"); do
+            if sdkmanager --install "ndk;27.2.12479018"; then
+              break
+            fi
+            if [ "$attempt" -eq "$attempts" ]; then
+              echo "::error::sdkmanager failed $attempts times to install the NDK."
+              exit 1
+            fi
+            delay=$((attempt * 30))
+            echo "::warning::sdkmanager attempt $attempt of $attempts failed; trying again in $delay seconds."
+            sleep "$delay"
+          done
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
@@ -699,7 +714,20 @@ jobs:
         run: |
           set -euo pipefail
           dotnet workload install android
-          sdkmanager --install "ndk;27.2.12479018"
+          # See "Install Android NDK" in build-natives for why this retries.
+          attempts=3
+          for attempt in $(seq "$attempts"); do
+            if sdkmanager --install "ndk;27.2.12479018"; then
+              break
+            fi
+            if [ "$attempt" -eq "$attempts" ]; then
+              echo "::error::sdkmanager failed $attempts times to install the NDK."
+              exit 1
+            fi
+            delay=$((attempt * 30))
+            echo "::warning::sdkmanager attempt $attempt of $attempts failed; trying again in $delay seconds."
+            sleep "$delay"
+          done
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
