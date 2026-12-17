@@ -1296,6 +1296,8 @@ pub struct SelectPlan {
     /// The error that coding this query reports, which binding held (see
     /// [crate::translate::expr::QueryBindContext::codegen_error]).
     pub(crate) codegen_error: Option<crate::LimboError>,
+    /// Clauses that still have their bound expressions until planning consumes them.
+    pub(super) bound_clauses: Option<Box<super::select::BoundSelectClauses>>,
 }
 
 impl SelectPlan {

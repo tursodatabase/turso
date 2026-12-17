@@ -28,9 +28,8 @@ use crate::{
     translate::{
         emitter::{with_columns_in_registers, Resolver},
         expr::{
-            bind_self_reference, translate_expr, translate_expr_no_constant_opt,
-            validate_function_tail, walk_expr, walk_expr_mut, NoConstantOptReason, SelfReference,
-            WalkControl,
+            bind_self_reference, translate_expr_no_constant_opt, validate_function_tail, walk_expr,
+            walk_expr_mut, NoConstantOptReason, SelfReference, WalkControl,
         },
         expression_index::single_table_column_usage,
         plan::{JoinInfo, JoinOrigin, JoinedTable, TableReferences, WhereTerm, WhereTermOrigin},
@@ -57,20 +56,11 @@ use crate::{
 /// role may not access. On the right side of a LEFT JOIN a row that fails it
 /// reads as NULLs, like a row that does not exist.
 ///
-/// The parts of the condition are also added to `where_clause` so that the
-/// optimizer can use them, for example to seek an index on the column a
-/// policy compares with the role. Rows that fail them were already skipped.
-/// They are not added for a table that a RIGHT or FULL JOIN can extend with
-/// NULLs, because there they would also remove the NULL-extended rows that the
-/// join keeps.
-pub(crate) fn filter_rows(
+pub(super) fn filter_rows(
     commands: &[Command],
     table_references: &mut TableReferences,
-    where_clause: &mut Vec<WhereTerm>,
     resolver: &Resolver,
-    program: &mut ProgramBuilder,
 ) -> Result<()> {
-    let mut terms = Vec::new();
     for index in 0..table_references.joined_tables().len() {
         let table = &table_references.joined_tables()[index];
         let Table::BTree(btree) = &table.table else {
@@ -92,7 +82,39 @@ pub(crate) fn filter_rows(
         else {
             continue;
         };
-        let filter = bind_policy_expr(&filter, table, resolver, program)?;
+        let filter = bind_policy_expr(&filter, table, resolver)?;
+        let used_columns = columns_of_table(&filter, table.internal_id)?;
+        let table = &mut table_references.joined_tables_mut()[index];
+        for column in used_columns {
+            table.mark_column_used(column);
+        }
+        table.row_filter = Some(Box::new(filter));
+    }
+    Ok(())
+}
+
+/// The parts of the condition are also added to `where_clause` so that the
+/// optimizer can use them, for example to seek an index on the column a
+/// policy compares with the role. Rows that fail them were already skipped.
+/// They are not added for a table that a RIGHT or FULL JOIN can extend with
+/// NULLs, because there they would also remove the NULL-extended rows that the
+/// join keeps.
+pub(super) fn plan_filters(
+    program: &mut ProgramBuilder,
+    table_references: &mut TableReferences,
+    where_clause: &mut Vec<WhereTerm>,
+    resolver: &Resolver,
+) -> Result<()> {
+    let mut terms = Vec::new();
+    for index in 0..table_references.joined_tables().len() {
+        let table = &mut table_references.joined_tables_mut()[index];
+        let Some(filter) = table.row_filter.as_deref_mut() else {
+            continue;
+        };
+        // The scan and the index predicate share the same scalar results.
+        compute_scalar_selects_once(filter, program, resolver)?;
+        let table = &table_references.joined_tables()[index];
+        let filter = table.row_filter.as_deref().unwrap();
         let join_info = table.join_info.as_ref();
         let extended_with_nulls_by_right_join = join_info.is_some_and(JoinInfo::keeps_right_rows)
             || table_references.is_left_of_right_or_full_join(table.internal_id);
@@ -110,12 +132,6 @@ pub(crate) fn filter_rows(
                 consumed: false,
             }));
         }
-        let used_columns = columns_of_table(&filter, table.internal_id)?;
-        let table = &mut table_references.joined_tables_mut()[index];
-        for column in used_columns {
-            table.mark_column_used(column);
-        }
-        table.row_filter = Some(Box::new(filter));
     }
     where_clause.splice(0..0, terms);
     Ok(())
@@ -207,6 +223,18 @@ pub(crate) fn upsert_row_checks(
     }
 }
 
+/// Each check sees the target alone, including for an ON CONFLICT arm.
+pub(super) fn bind_checks<'a>(
+    checks: impl IntoIterator<Item = &'a mut RowCheck>,
+    table: &JoinedTable,
+    resolver: &Resolver,
+) -> Result<()> {
+    for check in checks {
+        check.condition.expr = bind_policy_expr(&check.condition.expr, table, resolver)?;
+    }
+    Ok(())
+}
+
 /// Emits `checks` on a row that the statement writes to the first table of
 /// `table_references`, whose rowid is in `rowid_reg` and whose columns are in
 /// the registers `columns` gives. The statement fails at the first check that
@@ -235,7 +263,8 @@ pub(crate) fn emit_row_checks<'a>(
         table,
         |program, resolver, _| {
             for check in checks {
-                let expr = bind_policy_expr(&check.condition.expr, table, resolver, program)?;
+                let mut expr = check.condition.expr.clone();
+                compute_scalar_selects_once(&mut expr, program, resolver)?;
                 let result = program.alloc_register();
                 translate_expr_no_constant_opt(
                     program,
@@ -474,11 +503,21 @@ fn bind_policy_expr(
     expr: &ast::Expr,
     table: &JoinedTable,
     resolver: &Resolver,
-    program: &mut ProgramBuilder,
 ) -> Result<ast::Expr> {
     let mut expr = expr.clone();
     resolver.catalog.without_usage_checks(|| {
-        compute_scalar_selects_once(&mut expr, table, resolver, program)?;
+        walk_expr_mut(&mut expr, &mut |node| {
+            let ast::Expr::Subquery(select) = node else {
+                return Ok(WalkControl::Continue);
+            };
+            let value =
+                single_value_of_mut(select).expect("CREATE POLICY stores only scalar SELECTs");
+            *value = bind_policy_expr(value, table, resolver)?;
+            if reads_a_column(value)? {
+                *node = parenthesized(value.clone());
+            }
+            Ok(WalkControl::SkipChildren)
+        })?;
         bind_self_reference(
             &mut expr,
             &table.table,
@@ -498,33 +537,20 @@ fn bind_policy_expr(
 /// computed for every row, as in PostgreSQL.
 fn compute_scalar_selects_once(
     expr: &mut ast::Expr,
-    table: &JoinedTable,
-    resolver: &Resolver,
     program: &mut ProgramBuilder,
+    resolver: &Resolver,
 ) -> Result<()> {
-    walk_expr_mut(expr, &mut |expr: &mut ast::Expr| {
+    walk_expr_mut(expr, &mut |expr| {
         let ast::Expr::Subquery(select) = expr else {
             return Ok(WalkControl::Continue);
         };
-        let mut value = single_value_of(select)
-            .expect("CREATE POLICY stores no other subqueries")
-            .clone();
-        compute_scalar_selects_once(&mut value, table, resolver, program)?;
-        if reads_a_column(&value)? {
-            *expr = parenthesized(value);
-            return Ok(WalkControl::SkipChildren);
-        }
-        bind_self_reference(
-            &mut value,
-            &table.table,
-            table.internal_id,
-            table.namespace,
-            SelfReference::RowSecurityPolicy,
-            resolver,
-        )?;
+        let value = single_value_of_mut(select).expect("bound policy scalar SELECT");
+        compute_scalar_selects_once(value, program, resolver)?;
         let register = program.alloc_register();
-        program.emit_once_per_statement(|program| {
-            translate_expr(program, None, &value, register, resolver)
+        resolver.catalog.without_usage_checks(|| {
+            program.emit_once_per_statement(|program| {
+                super::expr::translate_expr(program, None, value, register, resolver)
+            })
         })?;
         *expr = ast::Expr::Register {
             register,

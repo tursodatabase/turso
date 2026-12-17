@@ -336,7 +336,7 @@ pub fn emit_disk_read_nextval(
 /// in a transaction of its own when the connection has one that may not see
 /// the last `nextval`, as `nextval` does, because sequence state does not
 /// follow the snapshot of the transaction that reads it.
-pub fn emit_sequence_state_read(
+pub(super) fn emit_sequence_state_read(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     namespace: NamespaceRef,

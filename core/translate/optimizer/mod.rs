@@ -2026,6 +2026,7 @@ pub(crate) fn write_set_plan(
         non_from_clause_subqueries,
         simple_aggregate: None,
         codegen_error: None,
+        bound_clauses: None,
     };
     WriteSetPlan {
         select,

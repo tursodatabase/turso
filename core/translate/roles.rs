@@ -831,7 +831,7 @@ impl ColumnsRead {
 }
 
 /// The values of table `table` that `exprs` read, directly or from one of the
-/// planned `subqueries` that they refer to.
+/// bound `subqueries` that they refer to.
 pub(super) fn columns_read_of<'a>(
     table: ast::TableInternalId,
     exprs: impl IntoIterator<Item = &'a ast::Expr>,
@@ -859,7 +859,7 @@ pub(super) fn columns_read_of<'a>(
                 } => add_columns_read_by_subquery(&mut read, table, *subquery_id, subqueries)?,
                 ast::Expr::Subquery(_) | ast::Expr::InSelect { .. } | ast::Expr::Exists(_) => {
                     return Err(LimboError::InternalError(
-                        "subquery is not planned before its privileges are checked".to_string(),
+                        "subquery is not bound before its privileges are checked".to_string(),
                     ));
                 }
                 _ => {}
@@ -883,12 +883,14 @@ fn add_columns_read_by_subquery(
     };
     match &subquery.state {
         SubqueryState::Unevaluated { plan: Some(plan) } => {
-            for outer_ref in plan.used_outer_query_refs() {
+            // Planning has not yet propagated a nested read to its parent.
+            super::expr::for_each_outer_read(plan, &mut |outer_ref| {
                 if outer_ref.internal_id == table {
                     read.columns.union_with(&outer_ref.col_used_mask)?;
                     read.whole_table |= outer_ref.rowid_referenced;
                 }
-            }
+                Ok(())
+            })?;
         }
         // The plan that knew the columns is gone.
         SubqueryState::Evaluated { outer_ref_ids, .. } => {
