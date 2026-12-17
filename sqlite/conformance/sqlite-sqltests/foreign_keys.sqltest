@@ -866,6 +866,33 @@ expect {
     2|1
 }
 
+# With foreign keys off, which is the default, an UPDATE of the parent table does
+# not look at the keys that reference it, so a key that does not resolve is not
+# an error (#10496).
+@cross-check-integrity
+test fk-off-update-parent-of-key-to-missing-column-ok {
+    CREATE TABLE p(a, b);
+    CREATE TABLE c(x REFERENCES p(z));
+    INSERT INTO p VALUES (1, 2);
+    UPDATE p SET a = 5;
+    SELECT * FROM p;
+}
+expect {
+    5|2
+}
+
+@cross-check-integrity
+test fk-off-update-parent-without-primary-key-ok {
+    CREATE TABLE users(name TEXT);
+    CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id REFERENCES users);
+    INSERT INTO users VALUES ('a');
+    UPDATE users SET name = 'b';
+    SELECT * FROM users;
+}
+expect {
+    b
+}
+
 test fk-mismatch-self-ref-update-parent-key {
     CREATE TABLE c(id INTEGER PRIMARY KEY, x, y REFERENCES c(x));
     INSERT INTO c VALUES (1, 1, NULL);
