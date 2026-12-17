@@ -589,7 +589,7 @@ impl VirtualTableModule for CatalogVTab {
         let columns = create_sql
             .strip_suffix(") STRICT")
             .expect("the stored table of a catalog is STRICT");
-        Ok(format!("{columns}, tableoid int4 HIDDEN) STRICT"))
+        Ok(format!("{columns}, tableoid oid HIDDEN) STRICT"))
     }
 
     fn create(&self, _args: &[Value]) -> Result<Self::Table> {
@@ -1104,13 +1104,13 @@ mod tests {
             overlay_sql(catalog::<PgEnum>()),
             "CREATE TABLE pg_enum (oid oid PRIMARY KEY, enumtypid oid NOT NULL, \
              enumsortorder float4 NOT NULL, enumlabel name NOT NULL, \
-             tableoid int4 HIDDEN) STRICT"
+             tableoid oid HIDDEN) STRICT"
         );
         assert_eq!(
             overlay_sql(catalog::<PgInitPrivs>()),
             "CREATE TABLE pg_init_privs (objoid oid NOT NULL, classoid oid NOT NULL, \
              objsubid int4 NOT NULL, privtype \"char\" NOT NULL, initprivs text NOT NULL, \
-             tableoid int4 HIDDEN) STRICT"
+             tableoid oid HIDDEN) STRICT"
         );
         let types: Vec<String> = overlay_columns("pg_namespace")
             .unwrap()
