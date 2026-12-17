@@ -3191,16 +3191,17 @@ fn find_table_access_plan(
         best_plan
     };
 
-    let sort_eliminated = maybe_order_target.as_ref().is_some_and(|order_target| {
-        plan_satisfies_order_target(
+    let sort_eliminated = match maybe_order_target.as_ref() {
+        Some(order_target) => plan_satisfies_order_target(
             &best_plan,
             &access_methods_arena,
             table_references.joined_tables(),
             &constraints_per_table,
             order_target,
             resolver,
-        )
-    });
+        )?,
+        None => false,
+    };
     let subquery_calls = count_subquery_calls_for_plan(
         &planning_context,
         &best_plan,

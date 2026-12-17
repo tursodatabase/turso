@@ -1993,8 +1993,10 @@ fn intrinsic_subquery_scan_direction(
     maybe_order_target: Option<&OrderTarget>,
     table_materialization_required: bool,
     resolver: &Resolver,
-) -> Option<IterationDirection> {
-    let order_target = maybe_order_target?;
+) -> Result<Option<IterationDirection>> {
+    let Some(order_target) = maybe_order_target else {
+        return Ok(None);
+    };
     let cols = &order_target.columns;
 
     let matches_forwards = subquery_intrinsic_order_consumed(
@@ -2003,9 +2005,9 @@ fn intrinsic_subquery_scan_direction(
         IterationDirection::Forwards,
         cols,
         resolver,
-    ) == cols.len();
+    )? == cols.len();
     if matches_forwards {
-        return Some(IterationDirection::Forwards);
+        return Ok(Some(IterationDirection::Forwards));
     }
 
     let matches_backwards = table_materialization_required
@@ -2015,8 +2017,8 @@ fn intrinsic_subquery_scan_direction(
             IterationDirection::Backwards,
             cols,
             resolver,
-        ) == cols.len();
-    matches_backwards.then_some(IterationDirection::Backwards)
+        )? == cols.len();
+    Ok(matches_backwards.then_some(IterationDirection::Backwards))
 }
 
 impl AccessMethodSearch<'_, '_> {
@@ -2159,7 +2161,7 @@ impl AccessMethodSearch<'_, '_> {
                 maybe_order_target,
                 table_materialization_required,
                 planning_context.resolver,
-            ) {
+            )? {
                 return Ok(Some(AccessMethod {
                     cost: scan_cost,
                     estimated_rows_per_outer_row: *base_row_count,

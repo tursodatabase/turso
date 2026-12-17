@@ -265,7 +265,7 @@ pub fn plan_groups_equal_keys(
             table_constraints,
             &target,
             resolver,
-        ) {
+        )? {
             return Ok(true);
         }
     }
@@ -274,14 +274,14 @@ pub fn plan_groups_equal_keys(
 
 /// Check if the plan's row iteration order matches the [OrderTarget]'s column order.
 /// If yes, and this plan is selected, then a sort operation can be eliminated.
-pub fn plan_satisfies_order_target(
+pub(super) fn plan_satisfies_order_target(
     plan: &JoinN,
     access_methods_arena: &[AccessMethod],
     joined_tables: &[JoinedTable],
     table_constraints: &[TableConstraints],
     order_target: &OrderTarget,
     resolver: &Resolver,
-) -> bool {
+) -> Result<bool> {
     // SQLite always sorts after a RIGHT JOIN or FULL JOIN. The unmatched
     // right rows run after the normal loops, so no scan order is sufficient.
     if joined_tables.iter().any(|table| {
@@ -290,7 +290,7 @@ pub fn plan_satisfies_order_target(
             .as_ref()
             .is_some_and(JoinInfo::keeps_right_rows)
     }) {
-        return false;
+        return Ok(false);
     }
     let mut hash_join_build_tables = TableMask::default();
     for (_, access_method_index) in plan.data.iter() {
@@ -312,11 +312,11 @@ pub fn plan_satisfies_order_target(
             // Eventually, we could narrow down this check to consider the ordering of the relations
             // at, or to the right of, the rightmost probe table, but for now this'll do.
             if *materialize_build_input {
-                return false;
+                return Ok(false);
             }
             // Outer hash joins emit unmatched rows in hash-bucket order, not scan order.
             if join_type.keeps_unmatched_build_rows() {
-                return false;
+                return Ok(false);
             }
         }
     }
@@ -335,7 +335,7 @@ pub fn plan_satisfies_order_target(
         // A hash build is consumed into an unordered hash table and omitted
         // from the execution loop order. Its scan order cannot order output.
         if hash_join_build_tables.get(*table_index) {
-            return false;
+            return Ok(false);
         }
 
         // Check if this table has an access method that provides the right ordering.
@@ -402,11 +402,11 @@ pub fn plan_satisfies_order_target(
                         *iter_dir,
                         &order_target.columns[target_col_idx..],
                         resolver,
-                    ),
+                    )?,
                     unique_prefix: false,
                 }
             }
-            _ => return false,
+            _ => return Ok(false),
         };
 
         target_col_idx += consumed.consumed;
@@ -428,7 +428,7 @@ pub fn plan_satisfies_order_target(
             target_col_idx += 1;
         }
         if target_col_idx == num_cols_in_order_target {
-            return true;
+            return Ok(true);
         }
 
         // The next ORDER BY column can only come from a deeper loop if the rows
@@ -442,13 +442,13 @@ pub fn plan_satisfies_order_target(
         // an outer join emits either its matching rows in access order or a
         // single row with NULLs, which is never out of order on its own.
         if !fixed_row_tables.get(*table_index) {
-            return false;
+            return Ok(false);
         }
         prior_tables
             .set(*table_index)
             .expect("a plan cannot contain more than the table limit");
     }
-    target_col_idx == num_cols_in_order_target
+    Ok(target_col_idx == num_cols_in_order_target)
 }
 
 fn access_method_emits_unique_order_prefix(
@@ -491,16 +491,16 @@ fn access_method_emits_unique_order_prefix(
 /// 1. An explicit final `ORDER BY` on the subquery.
 /// 2. GROUP BY keys (we always use a sorter, never hashing - FOR NOW).
 /// 3. A simple single-source finalized scan whose output order is already known.
-pub fn subquery_intrinsic_order_consumed(
+pub(super) fn subquery_intrinsic_order_consumed(
     table_id: TableInternalId,
     subquery: &FromClauseSubquery,
     iter_dir: IterationDirection,
     target: &[ColumnOrder],
     resolver: &Resolver,
-) -> usize {
+) -> Result<usize> {
     let Plan::Select(select_plan) = subquery.plan.as_ref() else {
         // Don't consider sort elision for compound selects
-        return 0;
+        return Ok(0);
     };
     // Explicit ORDER BY takes priority.
     if !select_plan.order_by.is_empty() {
@@ -512,8 +512,8 @@ pub fn subquery_intrinsic_order_consumed(
                 .order_by
                 .iter()
                 .map(|(expr, order, nulls)| (expr.as_ref(), *order, *nulls)),
-        );
-        return match_intrinsic_order(&intrinsic, iter_dir, target);
+        )?;
+        return Ok(match_intrinsic_order(&intrinsic, iter_dir, target));
     }
     // When ORDER BY was merged into GROUP BY and cleared, the GROUP BY
     // sort_order still describes the output row order.
@@ -528,10 +528,10 @@ pub fn subquery_intrinsic_order_consumed(
                 .zip(group_by.sort_order.iter().copied())
                 .zip(group_by.nulls_order.iter().copied())
                 .map(|((expr, order), nulls)| (expr, order, nulls)),
-        );
+        )?;
         let consumed = match_intrinsic_order(&intrinsic, iter_dir, target);
         if consumed > 0 {
-            return consumed;
+            return Ok(consumed);
         }
     }
     finalized_scan_subquery_order_consumed(
@@ -557,7 +557,7 @@ fn build_intrinsic_order(
             Option<ast::NullsOrder>,
         ),
     >,
-) -> Vec<ColumnOrder> {
+) -> Result<Vec<ColumnOrder>> {
     let mut intrinsic = Vec::new();
     for (expr, order, nulls) in exprs {
         let expr = expr.borrow();
@@ -576,7 +576,7 @@ fn build_intrinsic_order(
             nulls_order: nulls,
         });
     }
-    intrinsic
+    Ok(intrinsic)
 }
 
 /// Compare a subquery's intrinsic column order against an outer order target,
@@ -629,7 +629,7 @@ fn finalized_scan_subquery_order_consumed(
     iter_dir: IterationDirection,
     target: &[ColumnOrder],
     resolver: &Resolver,
-) -> usize {
+) -> Result<usize> {
     if select_plan.group_by.is_some()
         || !select_plan.aggregates.is_empty()
         || select_plan.limit.is_some()
@@ -640,7 +640,7 @@ fn finalized_scan_subquery_order_consumed(
         || select_plan.join_order.len() != 1
         || select_plan.joined_tables().len() != 1
     {
-        return 0;
+        return Ok(0);
     }
 
     let joined_table = &select_plan.joined_tables()[select_plan.join_order[0].original_idx];
@@ -649,7 +649,7 @@ fn finalized_scan_subquery_order_consumed(
     let inner_iter_dir = match &joined_table.op {
         Operation::Scan(Scan::BTreeTable { iter_dir, .. })
         | Operation::Scan(Scan::Subquery { iter_dir }) => *iter_dir,
-        _ => return 0,
+        _ => return Ok(0),
     };
 
     // The outer scan direction composes with the direction used to populate the
@@ -670,18 +670,18 @@ fn finalized_scan_subquery_order_consumed(
     let mut mapped_target = Vec::with_capacity(target.len());
     for target_col in target {
         if target_col.table_id != table_id {
-            return 0;
+            return Ok(0);
         }
         let ColumnTarget::Column(result_col_idx) = target_col.target else {
-            return 0;
+            return Ok(0);
         };
         let Some(result_col) = select_plan.result_columns.get(result_col_idx) else {
-            return 0;
+            return Ok(0);
         };
         // The outer query sees result columns of the materialized subquery, but
         // the ordering proof has to be checked against the inner scan columns.
         if subquery_columns[result_col_idx].collation() != target_col.collation {
-            return 0;
+            return Ok(0);
         }
         let Some(mut inner_target_col) = expr_to_column_order(
             &result_col.expr,
@@ -690,16 +690,16 @@ fn finalized_scan_subquery_order_consumed(
             target_col.collation.clone(),
             &select_plan.table_references,
         ) else {
-            return 0;
+            return Ok(0);
         };
         if inner_target_col.table_id != joined_table.internal_id {
-            return 0;
+            return Ok(0);
         }
         inner_target_col.order = target_col.order;
         mapped_target.push(inner_target_col);
     }
 
-    match &joined_table.op {
+    Ok(match &joined_table.op {
         Operation::Scan(Scan::BTreeTable { index, .. }) => {
             btree_access_order_consumed(
                 joined_table,
@@ -718,7 +718,7 @@ fn finalized_scan_subquery_order_consumed(
         }
         Operation::Scan(Scan::Subquery { .. }) => {
             let Table::FromClauseSubquery(from_clause_subquery) = &joined_table.table else {
-                return 0;
+                return Ok(0);
             };
             subquery_intrinsic_order_consumed(
                 joined_table.internal_id,
@@ -726,10 +726,10 @@ fn finalized_scan_subquery_order_consumed(
                 effective_iter_dir,
                 &mapped_target,
                 resolver,
-            )
+            )?
         }
         _ => 0,
-    }
+    })
 }
 
 fn expr_to_column_order(
