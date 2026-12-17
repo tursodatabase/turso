@@ -1091,9 +1091,7 @@ expect {
     2608
 }
 
-# The subquery reads c.reltype. tursopg makes no row type for a table and
-# refuses a read of that cell (FIXME(pg-row-types) in classes.rs).
-@compat-gap "type:row-type-of-table"
+# The subquery reads c.reltype, the row type of each table.
 test pg-depend-for-dump-table-query {
     CREATE TABLE dump_indexed (id INTEGER PRIMARY KEY, value TEXT UNIQUE);
     CREATE TABLE dump_plain (value TEXT);
@@ -1139,8 +1137,6 @@ expect {
     1259|dump_indexed|1|{owner=arwdDxtm/owner}||||heap
     1259|dump_plain|0|{owner=arwdDxtm/owner}||||heap
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test physical-catalog-tableoid {
     CREATE TABLE indexed (id INTEGER PRIMARY KEY, value TEXT UNIQUE DEFAULT 'a');

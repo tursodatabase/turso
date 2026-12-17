@@ -32,11 +32,6 @@ pub(crate) trait Catalog: Send + Sync {
     /// (TYPENAMENSP).
     fn type_by_name(&self, name: &str, namespace: Oid) -> Option<Oid>;
 
-    /// Whether schema `namespace` has a relation `name` whose row type
-    /// PostgreSQL has as the pg_type row `name` of that schema, but this
-    /// catalog does not (a table or a view of a user).
-    fn relation_lacks_row_type(&self, name: &str, namespace: Oid) -> bool;
-
     /// The pg_proc row `oid` (PROCOID).
     fn proc_by_oid(&self, oid: Oid) -> Option<ProcRow>;
 

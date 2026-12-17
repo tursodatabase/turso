@@ -660,17 +660,12 @@ expect error {
     type "smallint" does not exist
 }
 
-@compat-gap "type:array-of-relation-row"
 test regtype-of-the-array-name-of-a-table {
     CREATE TABLE tt (x int);
     SELECT '_tt'::regtype;
 }
 expect {
     tt[]
-}
-@sqlstate 0A000
-expect @tursopg error {
-    the row type of the relation "_tt" is not supported
 }
 
 # FIXME(pg-parse-depth): pg_query sends the parse tree as a protobuf

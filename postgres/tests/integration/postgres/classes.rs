@@ -210,7 +210,9 @@ fn a_new_database_has_the_classes_table_and_ddl_maintains_it() {
         .unwrap();
     let rows = class_rows(&conn);
     // The table, the index of its primary key, and the index of its UNIQUE
-    // constraint, named as PostgreSQL names them.
+    // constraint, named as PostgreSQL names them. The table takes three
+    // oids, as in PostgreSQL: its own, then the oid of its array type and the
+    // oid of its row type.
     assert_eq!(rows.len(), 3, "{rows:?}");
     let (t_oid, _, t_namespace, t_kind, t_owner) = class_row(&conn, "t").unwrap();
     assert_eq!(t_oid, 16384);
@@ -218,13 +220,13 @@ fn a_new_database_has_the_classes_table_and_ddl_maintains_it() {
     assert_eq!(t_kind, "r");
     assert_eq!(t_owner, 0, "owned by the bootstrap superuser");
     // The constraint of each index takes the oid after the index.
-    assert_eq!(class_row(&conn, "t_pkey").unwrap().0, 16385);
-    assert_eq!(class_row(&conn, "t_name_key").unwrap().0, 16387);
+    assert_eq!(class_row(&conn, "t_pkey").unwrap().0, 16387);
+    assert_eq!(class_row(&conn, "t_name_key").unwrap().0, 16389);
 
     pg.execute("CREATE INDEX t_name ON t (name)").unwrap();
     assert_eq!(
         class_row(&conn, "t_name").unwrap(),
-        (16389, "t_name".to_string(), 2200, "i".to_string(), 0)
+        (16391, "t_name".to_string(), 2200, "i".to_string(), 0)
     );
 
     pg.execute("CREATE SEQUENCE s").unwrap();
@@ -311,14 +313,14 @@ fn oids_are_never_reused_even_across_a_reopen() {
     pg.execute("CREATE TABLE b (x INTEGER)").unwrap();
     let (a_oid, ..) = class_row(&conn, "a").unwrap();
     let (b_oid, ..) = class_row(&conn, "b").unwrap();
-    assert_eq!((a_oid, b_oid), (16384, 16385));
+    assert_eq!((a_oid, b_oid), (16384, 16387));
 
     // Drop the relation with the highest oid, so only the stored watermark
     // remembers it was used.
     pg.execute("DROP TABLE b").unwrap();
     pg.execute("CREATE TABLE c (x INTEGER)").unwrap();
     let (c_oid, ..) = class_row(&conn, "c").unwrap();
-    assert_eq!(c_oid, 16386, "the dropped table's oid is not reused");
+    assert_eq!(c_oid, 16390, "the dropped table's oid is not reused");
 
     drop(pg);
     drop(conn);
@@ -328,7 +330,7 @@ fn oids_are_never_reused_even_across_a_reopen() {
     pg.execute("DROP TABLE c").unwrap();
     pg.execute("CREATE TABLE d (x INTEGER)").unwrap();
     let (d_oid, ..) = class_row(&conn, "d").unwrap();
-    assert_eq!(d_oid, 16387, "oids survive a reopen");
+    assert_eq!(d_oid, 16393, "oids survive a reopen");
 }
 
 #[test]
@@ -635,7 +637,7 @@ fn sequence_owners(pg: &turso_pg::PgConnection, relname: &str) -> Vec<String> {
 /// change when the relation is granted, renamed or given an owner, joined by
 /// commas.
 fn stored_pg_class_columns(conn: &turso_pg::Connection, relname: &str) -> String {
-    // reltype of a table fails with 0A000: tursopg makes no row type.
+    // reltype is not in the list: its value is an oid from the oid counter.
     let columns = "reloftype, relam, relfilenode, reltablespace, relpages, reltuples, \
          relallvisible, reltoastrelid, relhasindex, relisshared, relpersistence, relkind, \
          relnatts, relchecks, relhasrules, relhastriggers, relhassubclass, relforcerowsecurity, \
@@ -962,9 +964,9 @@ fn policies_take_oids_from_the_relation_oid_counter_and_keep_them_across_a_reope
     pg.execute("CREATE TABLE u (x INTEGER)").unwrap();
     assert_eq!(
         stored_policy_oids(&conn, "t"),
-        vec![("first".to_string(), 16385), ("second".to_string(), 16386)]
+        vec![("first".to_string(), 16387), ("second".to_string(), 16388)]
     );
-    assert_eq!(class_row(&conn, "u").unwrap().0, 16387);
+    assert_eq!(class_row(&conn, "u").unwrap().0, 16389);
 
     // The dropped policy had the highest oid, which is not used again.
     pg.execute("DROP POLICY second ON t").unwrap();
@@ -972,7 +974,7 @@ fn policies_take_oids_from_the_relation_oid_counter_and_keep_them_across_a_reope
         .unwrap();
     assert_eq!(
         stored_policy_oids(&conn, "t"),
-        vec![("first".to_string(), 16385), ("third".to_string(), 16388)]
+        vec![("first".to_string(), 16387), ("third".to_string(), 16392)]
     );
 
     drop(pg);
@@ -985,9 +987,9 @@ fn policies_take_oids_from_the_relation_oid_counter_and_keep_them_across_a_reope
     assert_eq!(
         stored_policy_oids(&conn, "t"),
         vec![
-            ("first".to_string(), 16385),
-            ("third".to_string(), 16388),
-            ("fourth".to_string(), 16389)
+            ("first".to_string(), 16387),
+            ("third".to_string(), 16392),
+            ("fourth".to_string(), 16393)
         ]
     );
 }
@@ -1956,9 +1958,10 @@ fn relations_constraints_and_policies_take_their_oids_from_one_counter(db: TempD
          WHERE conrelid = 't'::regclass AND contype <> 'n' \
          UNION ALL SELECT oid FROM pg_policy ORDER BY 1",
     );
-    // The row of the NOT NULL constraint of t.id is not stored, and its oid
-    // is not an oid of the counter.
-    assert_eq!(oids, (16384..16384 + 5).collect::<Vec<i64>>());
+    // The table t takes three oids: its own, then the oid of its array type
+    // and the oid of its row type. The row of the NOT NULL constraint of
+    // t.id is not stored, and its oid is not an oid of the counter.
+    assert_eq!(oids, [16384, 16387, 16388, 16389, 16390]);
     assert_eq!(
         oids_of(
             &conn,

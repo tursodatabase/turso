@@ -395,26 +395,6 @@ impl Typer {
                 self.type_row(typoid)?
             }
             None => {
-                // The row type of a relation is a composite type, which
-                // FuncNameAsType does not take. This catalog lacks the row
-                // types of the relations of users, so a relation that the
-                // search path finds before a type is no type here.
-                let relation_first = self.path.schemas().iter().find_map(|namespace| {
-                    if self
-                        .catalog
-                        .type_by_name(funcname.name, *namespace)
-                        .is_some()
-                    {
-                        Some(false)
-                    } else {
-                        self.catalog
-                            .relation_lacks_row_type(funcname.name, *namespace)
-                            .then_some(true)
-                    }
-                });
-                if relation_first == Some(true) {
-                    return Ok(INVALID_OID);
-                }
                 let type_name = ast::Type {
                     namespace: None,
                     name: funcname.name.to_string(),

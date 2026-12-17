@@ -269,6 +269,7 @@ impl SchemaStateRows {
         load.schema_mut()?.dialect_schema = Some(Arc::new(state.clone()));
         load.load_pending_tables()?;
         state.classes = Arc::new(std::mem::take(&mut self.classes).complete(load.schema())?);
+        state.types.check_row_types(&state.classes)?;
         let defaults = std::mem::take(&mut self.defaults);
         defaults.check(load.schema(), &state.classes)?;
         state.defaults = Arc::new(defaults);

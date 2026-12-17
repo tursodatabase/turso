@@ -100,9 +100,14 @@ static CATALOG_TABLES: LazyLock<[Catalog; 11]> = LazyLock::new(|| {
         // COMMENT ON and the statements that drop an object with a comment
         // write it.
         Catalog::of::<PgDescription>(),
-        // CREATE TYPE ... AS ENUM and DROP TYPE write it, and the load of
-        // the schema state reads the rows of the types of users.
-        Catalog::of::<PgType>(),
+        // CREATE TYPE ... AS ENUM, CREATE DOMAIN, DROP TYPE and the
+        // statements that create, drop, rename or give away a table write
+        // it, and the load of the schema state reads the rows of the types
+        // of users.
+        Catalog {
+            unpublished: Some(crate::user_types::is_type_of_unpublished_relation),
+            ..Catalog::of::<PgType>()
+        },
         // CREATE TYPE ... AS ENUM and DROP TYPE write it, and the load of
         // the schema state reads it.
         Catalog::of::<PgEnum>(),
@@ -213,6 +218,10 @@ pub(crate) struct Catalog {
     /// `n` key columns are equal to the parameters. Position 0 reads all
     /// rows.
     select_sql: Vec<String>,
+    /// Whether a stored row belongs to a relation that the schema does not
+    /// have yet, so that the overlay does not return it. None for a catalog
+    /// with no such rows.
+    unpublished: Option<fn(&Schema, &[Value]) -> bool>,
     /// Makes the rows of the catalog that its stored table does not have.
     /// None for a catalog with no such rows.
     derived: Option<DerivedRows>,
@@ -283,6 +292,7 @@ impl Catalog {
             deletable: Vec::new(),
             create_sql,
             select_sql,
+            unpublished: None,
             derived: None,
         };
         // A tombstone names a built-in row by its key, so a catalog without
@@ -930,30 +940,37 @@ impl CatalogCursor {
         let statement = self.statements[position]
             .as_mut()
             .expect("the statement of the filter is prepared");
-        match statement.step()? {
-            StepResult::Row => {
-                let row = statement.row().expect("a step that returns a row has one");
-                let mut values: Vec<Value> = row.get_values().cloned().collect();
-                let rowid = values
-                    .pop()
-                    .and_then(|rowid| rowid.as_int())
-                    .ok_or_else(|| {
-                        LimboError::Corrupt(format!(
-                            "a row of {} has no integer rowid",
-                            self.catalog.name()
-                        ))
-                    })?;
-                self.row = values;
-                self.current = Current::Stored(rowid);
-                Ok(IOResult::Done(true))
+        loop {
+            match statement.step()? {
+                StepResult::Row => {
+                    let row = statement.row().expect("a step that returns a row has one");
+                    let mut values: Vec<Value> = row.get_values().cloned().collect();
+                    let rowid = values
+                        .pop()
+                        .and_then(|rowid| rowid.as_int())
+                        .ok_or_else(|| {
+                            LimboError::Corrupt(format!(
+                                "a row of {} has no integer rowid",
+                                self.catalog.name()
+                            ))
+                        })?;
+                    if self.catalog.unpublished.is_some_and(|unpublished| {
+                        unpublished(&self.conn.current_schema(), &values)
+                    }) {
+                        continue;
+                    }
+                    self.row = values;
+                    self.current = Current::Stored(rowid);
+                    return Ok(IOResult::Done(true));
+                }
+                StepResult::Done => {
+                    self.active = None;
+                    self.current = Current::Done;
+                    self.row.clear();
+                    return Ok(IOResult::Done(false));
+                }
+                waiting => return Ok(IOResult::IO(completions_of(statement, waiting)?)),
             }
-            StepResult::Done => {
-                self.active = None;
-                self.current = Current::Done;
-                self.row.clear();
-                Ok(IOResult::Done(false))
-            }
-            waiting => Ok(IOResult::IO(completions_of(statement, waiting)?)),
         }
     }
 }

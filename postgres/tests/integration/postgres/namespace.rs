@@ -89,8 +89,9 @@ fn a_namespace_keeps_the_objects_stored_under_its_id(db: TempDatabase) {
     conn.execute("CREATE TABLE public.t(x INTEGER); INSERT INTO public.t VALUES(1)")
         .unwrap();
     let app = conn.create_namespace("app").unwrap();
-    // The table public.t took the first oid.
-    assert_eq!(app, Qualifier::in_main("app", NamespaceId::new(16385)));
+    // The table public.t took the first three oids: its own, then the oid of
+    // its array type and the oid of its row type.
+    assert_eq!(app, Qualifier::in_main("app", NamespaceId::new(16387)));
     assert_eq!(conn.qualifier("app"), Some(app));
     assert!(conn.create_namespace("app").is_err());
     assert!(conn.create_namespace("main").is_err());
@@ -102,11 +103,11 @@ fn a_namespace_keeps_the_objects_stored_under_its_id(db: TempDatabase) {
     assert_eq!(
         engine_query_i64(
             &conn,
-            "SELECT count(*) FROM sqlite_schema WHERE name = '__turso_ns16385_t'"
+            "SELECT count(*) FROM sqlite_schema WHERE name = '__turso_ns16387_t'"
         ),
         1
     );
-    assert!(conn.prepare("SELECT x FROM __turso_ns16385_t").is_err());
+    assert!(conn.prepare("SELECT x FROM __turso_ns16387_t").is_err());
     conn.execute("INSERT INTO app.t VALUES(6)").unwrap();
     conn.execute("UPDATE app.t SET x = x + 10 WHERE x = 6")
         .unwrap();
@@ -115,14 +116,14 @@ fn a_namespace_keeps_the_objects_stored_under_its_id(db: TempDatabase) {
     assert_eq!(query_i64(&conn, "SELECT count(*) FROM app.t"), 1);
     assert_eq!(query_i64(&conn, "SELECT count(*) FROM public.t"), 1);
     assert!(conn
-        .execute("CREATE TABLE public.__turso_ns16385_u(x INTEGER)")
+        .execute("CREATE TABLE public.__turso_ns16387_u(x INTEGER)")
         .is_err());
     assert!(conn
-        .execute("CREATE TABLE app.__turso_ns16385_u(x INTEGER)")
+        .execute("CREATE TABLE app.__turso_ns16387_u(x INTEGER)")
         .is_err());
     assert_eq!(
         query_i64(&conn, "SELECT oid FROM pg_namespace WHERE nspname = 'app'"),
-        16385
+        16387
     );
     assert!(conn.drop_namespace("shop").is_err());
 
@@ -131,7 +132,7 @@ fn a_namespace_keeps_the_objects_stored_under_its_id(db: TempDatabase) {
     assert_eq!(
         engine_query_i64(
             &conn,
-            "SELECT count(*) FROM sqlite_schema WHERE name = '__turso_ns16385_t'"
+            "SELECT count(*) FROM sqlite_schema WHERE name = '__turso_ns16387_t'"
         ),
         0
     );
@@ -143,7 +144,7 @@ fn a_namespace_keeps_the_objects_stored_under_its_id(db: TempDatabase) {
     assert!(conn.drop_namespace("main").is_err());
     // The oid of a dropped schema is not given again.
     let shop = conn.create_namespace("shop").unwrap();
-    assert!(shop.target.id > NamespaceId::new(16385), "{shop:?}");
+    assert!(shop.target.id > NamespaceId::new(16387), "{shop:?}");
 }
 
 #[turso_macros::test]
@@ -576,8 +577,8 @@ fn a_namespace_is_created_and_dropped_after_another_connection_changes_the_schem
     conn.execute("SELECT 1").unwrap();
     other.execute("CREATE TABLE public.x(a INTEGER)").unwrap();
     let shop = conn.create_namespace("shop").unwrap();
-    // The table public.x took the first oid.
-    assert_eq!(shop.target.id, NamespaceId::new(16385));
+    // The table public.x took the first three oids.
+    assert_eq!(shop.target.id, NamespaceId::new(16387));
     other.execute("CREATE TABLE public.y(a INTEGER)").unwrap();
     conn.drop_namespace("shop").unwrap();
     assert_eq!(other.qualifier("shop"), None);

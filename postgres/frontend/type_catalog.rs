@@ -10,7 +10,6 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::typing::{Builtins, Catalog, Oid, ProcRow, TypeRow};
-use turso_core::schema::RelationKind;
 use turso_pg_catalog::PG_PUBLIC_NAMESPACE;
 use turso_pg_parser::translator::FunctionVolatility;
 
@@ -175,16 +174,6 @@ impl Catalog for PgCatalog {
             Some(stored) => Some(stored.oid),
             None => Builtins.type_by_name(name, namespace),
         }
-    }
-
-    fn relation_lacks_row_type(&self, name: &str, namespace: Oid) -> bool {
-        // PostgreSQL 18 gives a row type to each relation but an index and a
-        // sequence.
-        self.classes
-            .get_by_relname(namespace_of_oid(namespace), name)
-            .is_some_and(|class| {
-                !matches!(class.relkind, RelationKind::Index | RelationKind::Sequence)
-            })
     }
 
     fn proc_by_oid(&self, oid: Oid) -> Option<ProcRow> {

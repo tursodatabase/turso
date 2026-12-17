@@ -773,3 +773,42 @@ expect {
 expect @tursopg error {
     ALTER TYPE ... ADD VALUE that needs new sort orders for the labels is not supported
 }
+
+# A new type with the name of the array type that PostgreSQL made for
+# another type renames that array type (moveArrayTypeName), and its own array
+# type takes the next free name (makeArrayTypeName). tursopg refuses the
+# statement (FIXME(pg-user-types) in user_types.rs). PostgreSQL 18.7 gave the
+# answers.
+@compat-gap "type:_mood"
+test create-type-with-the-name-of-the-array-type-of-an-enum {
+    CREATE TYPE mood AS ENUM ('a');
+    CREATE TYPE _mood AS ENUM ('b');
+    SELECT typname FROM pg_type WHERE typname LIKE '%mood%' ORDER BY typname COLLATE "C";
+}
+expect {
+    __mood
+    __mood_1
+    _mood
+    mood
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an enum with the name of the array type "_mood" is not supported
+}
+
+@compat-gap "type:_mood"
+test create-domain-with-the-name-of-the-array-type-of-an-enum {
+    CREATE TYPE mood AS ENUM ('a');
+    CREATE DOMAIN _mood AS int;
+    SELECT typname FROM pg_type WHERE typname LIKE '%mood%' ORDER BY typname COLLATE "C";
+}
+expect {
+    __mood
+    __mood_1
+    _mood
+    mood
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a domain with the name of the array type "_mood" is not supported
+}

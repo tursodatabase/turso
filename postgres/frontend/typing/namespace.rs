@@ -428,24 +428,7 @@ pub(super) fn type_of_namespace(
     typname: &str,
     namespace: Oid,
 ) -> Result<Option<Oid>> {
-    if let Some(typoid) = catalog.type_by_name(typname, namespace) {
-        return Ok(Some(typoid));
-    }
-    // FIXME(pg-rowtype): PostgreSQL makes a pg_type row for the row type of
-    // each table and view (heap_create_with_catalog), so the name of a
-    // relation is also the name of a type of its schema. tursopg has no row
-    // types of relations. Rows of pg_type for them, and composite values,
-    // would replace this refusal. The array type of a row type has the name
-    // of the relation after an underscore (makeArrayTypeName).
-    let array_of = typname.strip_prefix('_');
-    if catalog.relation_lacks_row_type(typname, namespace)
-        || array_of.is_some_and(|relname| catalog.relation_lacks_row_type(relname, namespace))
-    {
-        return Err(Error::unsupported(format!(
-            "the row type of the relation \"{typname}\" is not supported"
-        )));
-    }
-    Ok(None)
+    Ok(catalog.type_by_name(typname, namespace))
 }
 
 /// `TypeIsVisible`: whether the unqualified name of type `typid` finds it.

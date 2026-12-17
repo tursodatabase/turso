@@ -439,6 +439,25 @@ impl ClassCatalog {
             .collect()
     }
 
+    /// Whether `schema` has the table or the view of the class row `oid`.
+    /// It does not have it while the statement that creates the relation
+    /// runs: the class row is written before the schema gets the relation
+    /// (see [`Self::rows`]).
+    pub(crate) fn schema_has(&self, schema: &Schema, oid: i64) -> bool {
+        self.get_by_oid(oid).is_some_and(|class| {
+            let name = class.engine_name.as_deref().unwrap_or(&class.relname);
+            match class.relkind {
+                RelationKind::Table | RelationKind::MaterializedView => {
+                    schema.get_btree_table(class.relnamespace, name).is_some()
+                }
+                RelationKind::View => schema.get_view(class.relnamespace, name).is_some(),
+                RelationKind::Index | RelationKind::Sequence => {
+                    unreachable!("an index and a sequence have no row type")
+                }
+            }
+        })
+    }
+
     /// Gives each index its table from `rows`, the rows that
     /// [`crate::indexes::schema_state_query`] read.
     pub(crate) fn set_index_tables(&mut self, rows: &[Vec<Value>]) -> turso_core::Result<()> {
@@ -699,21 +718,22 @@ fn public_class_row(
                 .unwrap_or_else(|| oid.to_string())
         }))
     });
-    let reltype = match class.relkind {
-        RelationKind::Index | RelationKind::Sequence => Value::from_i64(0),
-        // FIXME(pg-row-types): PostgreSQL makes a composite type in pg_type
-        // for each table, view and materialized view, and reltype is its
-        // oid. tursopg makes no such type, so a read of the cell fails with
-        // 0A000. A pg_type row for each relation replaces this.
-        RelationKind::Table | RelationKind::View | RelationKind::MaterializedView => {
-            crate::catalog_columns::unsupported_cell("the row type of a relation")
-        }
+    // The row type of a built-in relation is in the built-in rows of
+    // pg_class, and that of a relation of a user is the pg_type row whose
+    // typrelid is the relation. An index and a sequence have none.
+    let reltype = if class.oid < FIRST_NORMAL_OBJECT_ID {
+        let oid = u32::try_from(class.oid).expect("the oid of a built-in relation is an oid");
+        turso_pg_catalog::PgClass::by_oid(oid)
+            .expect("a built-in relation has a built-in row of pg_class")
+            .reltype
+    } else {
+        crate::user_types::row_type_of(schema, class.oid).map_or(0, |row_type| row_type.oid)
     };
     vec![
         Value::from_i64(class.oid),               // oid
         Value::build_text(class.relname.clone()), // relname
         Value::from_i64(crate::namespace::namespace_oid(class.relnamespace)),
-        reltype,
+        Value::from_i64(i64::from(reltype)),
         Value::from_i64(0), // reloftype
         Value::from_i64(role_oid(class.relowner)),
         Value::from_i64(access_method), // relam
@@ -1071,11 +1091,6 @@ impl Catalog for PostgresCatalog {
         SqliteCatalog.emit(program, ctx, cmd)?;
         match cmd {
             CatalogCmd::CreateTable(table) => {
-                crate::user_types::refuse_relation_with_type_name(
-                    ctx.schema,
-                    table.namespace,
-                    table.written_name.as_str(),
-                )?;
                 if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                     emit_new_table_rows(program, &rows, table)?;
                 }
@@ -1164,11 +1179,6 @@ impl Catalog for PostgresCatalog {
                 }
             }
             CatalogCmd::CreateView(view) => {
-                crate::user_types::refuse_relation_with_type_name(
-                    ctx.schema,
-                    view.namespace,
-                    view.written_name.as_str(),
-                )?;
                 if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                     let view_oid_reg = rows.new_relation(
                         program,
@@ -1187,11 +1197,6 @@ impl Catalog for PostgresCatalog {
                 }
             }
             CatalogCmd::CreateMaterializedView(view) => {
-                crate::user_types::refuse_relation_with_type_name(
-                    ctx.schema,
-                    view.namespace,
-                    view.written_name.as_str(),
-                )?;
                 if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                     rows.new_relation(
                         program,
@@ -2239,6 +2244,7 @@ impl<'a> ClassRowWriter<'a> {
             }
             RelationKind::Sequence | RelationKind::MaterializedView => {}
         }
+        crate::user_types::emit_drop_row_type(program, self.schema, class.oid)?;
         emit_class_row_delete(program, &self.cursors, namespace, name);
         Ok(())
     }
@@ -2272,9 +2278,9 @@ impl<'a> ClassRowWriter<'a> {
         old_name: &str,
         new_name: &str,
     ) -> turso_core::Result<()> {
-        let has_row = class_catalog(self.schema)
-            .is_some_and(|catalog| catalog.get_by_name(namespace, old_name).is_some());
-        if has_row {
+        let class =
+            class_catalog(self.schema).and_then(|catalog| catalog.get_by_name(namespace, old_name));
+        if let Some(class) = class {
             if class_catalog(self.schema)
                 .is_some_and(|catalog| catalog.name_is_taken(namespace, new_name))
             {
@@ -2285,6 +2291,14 @@ impl<'a> ClassRowWriter<'a> {
                 ));
             }
             emit_class_row_rename(program, &self.cursors, namespace, old_name, new_name);
+            // The row type of a relation has the name of the relation.
+            crate::user_types::emit_rename_row_type(
+                program,
+                self.schema,
+                class.oid,
+                namespace,
+                new_name,
+            )?;
         }
         Ok(())
     }
@@ -2448,6 +2462,9 @@ pub(crate) fn translate_access_statement(
                     &column_acls,
                 );
             }
+            // The row type of a relation has the owner of the relation
+            // (ATExecChangeOwner, through AlterTypeOwnerInternal).
+            crate::user_types::emit_row_type_owner(program, schema, class.oid, owner)?;
         }
         AccessStatement::Grant {
             revoke,
@@ -3013,6 +3030,15 @@ fn emit_class_row_insert(
         kind,
     }
     .emit(program, oid_reg, engine_owner_reg, indexed_table_reg);
+    crate::user_types::emit_new_row_type(
+        program,
+        ctx,
+        kind,
+        new.namespace,
+        new.name,
+        owner,
+        oid_reg,
+    )?;
     Ok(Some(oid_reg))
 }
 

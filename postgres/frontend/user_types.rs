@@ -26,7 +26,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use crate::functions::EnumType;
+use crate::functions::{EnumType, Session as _};
 use crate::typing::{Builtins, Catalog as _, Oid, TypeRow, Typer};
 use turso_core::dialect::SchemaStateRow;
 use turso_core::namespace::NamespaceId;
@@ -48,6 +48,7 @@ use turso_pg_parser::type_stmt::{parse_type_statement, PgDomainElement, PgTypeNa
 
 use crate::catalog_table::catalog;
 use crate::catalog_writer::{CatalogWriter, RowRegs};
+use crate::classes::{ClassCatalog, FIRST_NORMAL_OBJECT_ID};
 use crate::error::{sql_parse_error, sqlstate_error};
 use crate::namespace::acl::lookup_explicit_namespace;
 use crate::namespace::namespace_oid;
@@ -73,6 +74,9 @@ const STORED_TYPE_COLUMN_NAMES: &str = "oid, typname, typnamespace, typowner, ty
 
 /// The positions of the columns of pg_type and pg_enum that the code
 /// writes from registers. `oid` is at 0 in both.
+const TYPNAME_COLUMN: usize = 1;
+const TYPOWNER_COLUMN: usize = 3;
+const TYPRELID_COLUMN: usize = 11;
 const TYPELEM_COLUMN: usize = 13;
 const TYPARRAY_COLUMN: usize = 14;
 const ENUMTYPID_COLUMN: usize = 1;
@@ -139,6 +143,8 @@ pub(crate) fn schema_state_enums_query(schema: &Schema) -> Option<String> {
 pub(crate) struct TypeCatalog {
     by_oid: BTreeMap<Oid, StoredType>,
     oids_by_name: HashMap<(Oid, String), Oid>,
+    /// The row type of each relation that has one, by `typrelid`.
+    oids_by_relation: HashMap<Oid, Oid>,
     /// The labels of each enum, in the order of `enumsortorder`.
     labels: HashMap<Oid, Vec<EnumLabel>>,
     /// The enum of each label oid.
@@ -306,16 +312,49 @@ impl TypeCatalog {
         self.by_oid.get(&oid)
     }
 
+    /// Checks the row types against `classes`, the class rows of the same
+    /// database: each relation of a user that has a row type in PostgreSQL
+    /// has one here, and each row type is the type of such a relation. The
+    /// rows are input from disk, so a difference is corruption.
+    pub(crate) fn check_row_types(&self, classes: &ClassCatalog) -> turso_core::Result<()> {
+        let relations: Vec<Oid> = classes
+            .classes()
+            .filter(|class| class.oid >= FIRST_NORMAL_OBJECT_ID && has_row_type(class.relkind))
+            .map(|class| Oid::try_from(class.oid).expect("the oid of a class row is an oid"))
+            .collect();
+        if relations.len() != self.oids_by_relation.len()
+            || relations
+                .iter()
+                .any(|relation| !self.oids_by_relation.contains_key(relation))
+        {
+            return Err(LimboError::Corrupt(format!(
+                "the row types of {} are not those of the relations: {:?} and {relations:?}",
+                PgType::NAME,
+                self.oids_by_relation
+            )));
+        }
+        Ok(())
+    }
+
+    /// The row type of the relation with the pg_class oid `relation`: the
+    /// type whose `typrelid` it is. An index and a sequence have none.
+    fn row_type_of(&self, relation: Oid) -> Option<&StoredType> {
+        self.oids_by_relation
+            .get(&relation)
+            .and_then(|oid| self.by_oid.get(oid))
+    }
+
     /// The names of the types of the schema with the pg_namespace oid
-    /// `namespace`, without the array types that a type of the schema
-    /// made: DROP TYPE of the type drops its array type. The domains come
-    /// first, because a domain depends on its base type, which can be a
-    /// type of the same schema.
+    /// `namespace` that DROP TYPE drops: without the array types that a
+    /// type of the schema made, which go with that type, and without the
+    /// row types of relations, which go with their relations. The domains
+    /// come first, because a domain depends on its base type, which can be
+    /// a type of the same schema.
     pub(crate) fn names_in_schema(&self, namespace: Oid) -> Vec<String> {
         let mut names: Vec<(bool, String)> = self
             .by_oid
             .values()
-            .filter(|stored| stored.typnamespace == namespace)
+            .filter(|stored| stored.typnamespace == namespace && stored.typrelid == 0)
             .filter(|stored| {
                 self.by_oid
                     .get(&stored.typelem)
@@ -347,11 +386,17 @@ impl TypeCatalog {
 
     fn add_type(&mut self, stored: StoredType) -> turso_core::Result<()> {
         let key = (stored.typnamespace, stored.typname.clone());
-        if self.by_oid.contains_key(&stored.oid) || self.oids_by_name.contains_key(&key) {
+        if self.by_oid.contains_key(&stored.oid)
+            || self.oids_by_name.contains_key(&key)
+            || self.oids_by_relation.contains_key(&stored.typrelid)
+        {
             return Err(LimboError::Corrupt(format!(
                 "{} has a duplicate type: {stored:?}",
                 PgType::NAME
             )));
+        }
+        if stored.typrelid != 0 {
+            self.oids_by_relation.insert(stored.typrelid, stored.oid);
         }
         self.oids_by_name.insert(key, stored.oid);
         self.by_oid.insert(stored.oid, stored);
@@ -397,6 +442,7 @@ impl TypeCatalog {
             .expect("a dropped type is in the catalog");
         self.oids_by_name
             .remove(&(stored.typnamespace, stored.typname));
+        self.oids_by_relation.remove(&stored.typrelid);
         for label in self.labels.remove(&oid).unwrap_or_default() {
             self.label_types.remove(&label.oid);
         }
@@ -615,8 +661,46 @@ impl StoredType {
         }
     }
 
+    /// The row of the row type of a new relation before it has its oid, the
+    /// oid of its array type and the oid of the relation, as
+    /// `AddNewRelationType` of `heap.c` makes it.
+    fn new_row_type(name: &str, namespace: Oid, owner: RoleId) -> Self {
+        Self {
+            oid: 0,
+            typname: name.to_string(),
+            typnamespace: namespace,
+            typowner: owner,
+            typlen: -1,
+            typbyval: false,
+            typtype: 'c',
+            typcategory: 'C',
+            typispreferred: false,
+            typisdefined: true,
+            typdelim: ',',
+            typrelid: 0,
+            typsubscript: 0,
+            typelem: 0,
+            typarray: 0,
+            typinput: builtin_proc("record_in"),
+            typoutput: builtin_proc("record_out"),
+            typreceive: builtin_proc("record_recv"),
+            typsend: builtin_proc("record_send"),
+            typmodin: 0,
+            typmodout: 0,
+            typanalyze: 0,
+            typalign: 'd',
+            typstorage: 'x',
+            typnotnull: false,
+            typbasetype: 0,
+            typtypmod: -1,
+            typndims: 0,
+            typcollation: 0,
+        }
+    }
+
     /// The row of the array type of `element` before it has its oid and
-    /// the oid of its element, as `DefineEnum` makes it.
+    /// the oid of its element, as `DefineEnum` and `heap_create_with_catalog`
+    /// make it.
     fn new_array(element: &StoredType, name: String) -> Self {
         Self {
             oid: 0,
@@ -902,7 +986,7 @@ fn emit_create_enum(
             .1;
     let typnamespace = pg_namespace_oid(namespace);
     let type_name = name.name.as_str();
-    let array_name = check_new_type_name(state, namespace, type_name, "an enum")?;
+    let array_name = check_new_type_name(state, namespace, type_name, "an enum", None)?;
     // `EnumValuesCreate` checks the lengths before it takes an oid.
     if let Some(label) = labels.iter().find(|label| label.len() > MAX_NAME_BYTES) {
         return Err(dialect_error(
@@ -964,35 +1048,43 @@ fn emit_create_enum(
 }
 
 /// Fails when `namespace` has a type named `type_name`, or a type with the
-/// name of its array type (`TypeCreate` and `makeArrayTypeName`). Returns
-/// the name of the array type. `kind` names the new type in the message of
-/// the refusal.
+/// name of its array type (`TypeCreate`, `heap_create_with_catalog`,
+/// `RenameTypeInternal` and `makeArrayTypeName`). Returns the name of the
+/// array type. `kind` names the new object in the message of a refusal, and
+/// `hint` is the HINT that PostgreSQL gives when a type has the name.
 fn check_new_type_name(
     state: &SchemaState,
     namespace: NamespaceId,
     type_name: &str,
     kind: &str,
+    hint: Option<&str>,
 ) -> turso_core::Result<String> {
     let typnamespace = pg_namespace_oid(namespace);
-    if state.types.by_name(typnamespace, type_name).is_some()
-        || relation_has_row_type(state, namespace, type_name)
-    {
-        return Err(sqlstate_error(
+    if let Some(stored) = state.types.by_name(typnamespace, type_name) {
+        if is_array_of_its_element(state, stored) {
+            // FIXME(pg-user-types): PostgreSQL gives the array type another
+            // name (`moveArrayTypeName`, through `RenameTypeInternal`) and
+            // makes the new object. A statement that renames the row of the
+            // array type would replace this refusal.
+            return Err(sqlstate_error(
+                ERRCODE_FEATURE_NOT_SUPPORTED,
+                format!("{kind} with the name of the array type \"{type_name}\" is not supported"),
+                None,
+            ));
+        }
+        return Err(dialect_error(
             ERRCODE_DUPLICATE_OBJECT,
             format!("type \"{type_name}\" already exists"),
             None,
+            hint.map(str::to_string),
         ));
     }
     let array_name = array_type_name(type_name);
-    if state.types.by_name(typnamespace, &array_name).is_some()
-        || relation_has_row_type(state, namespace, &array_name)
-    {
-        // FIXME(pg-user-types): `makeArrayTypeName` tries the names
-        // `__mood`, `___mood` and so on when a type has the name `_mood`.
-        // The row of a relation has no pg_type row in tursopg, so the name
-        // would not be the one that PostgreSQL chooses for the same
-        // database. pg_type rows for the rows of relations would replace
-        // this refusal.
+    if state.types.by_name(typnamespace, &array_name).is_some() {
+        // FIXME(pg-user-types): `makeArrayTypeName` adds an underscore and
+        // a number to the name, as `_mood_1` and then `_mood_2`, when a type
+        // has the name `_mood`. A port of that loop would replace this
+        // refusal.
         return Err(sqlstate_error(
             ERRCODE_FEATURE_NOT_SUPPORTED,
             format!(
@@ -1025,56 +1117,210 @@ fn dialect_error(
     }))
 }
 
-/// Whether a relation of `namespace` named `name` has a row type, which is
-/// a type of the same name in PostgreSQL. A table, a view and a
-/// materialized view have one, and a sequence and an index do not.
-fn relation_has_row_type(state: &SchemaState, namespace: NamespaceId, name: &str) -> bool {
-    state
-        .classes
-        .get_by_relname(namespace, name)
-        .is_some_and(|class| {
-            matches!(
-                class.relkind,
-                RelationKind::Table | RelationKind::View | RelationKind::MaterializedView
-            )
-        })
+/// The HINT of PostgreSQL for a new relation with the name of a type
+/// (`heap_create_with_catalog`).
+const RELATION_TYPE_NAME_HINT: &str = "A relation has an associated type of the same name, \
+     so you must use a name that doesn't conflict with any existing type.";
+
+/// Whether PostgreSQL makes a row type for a relation of kind `kind`
+/// (`heap_create_with_catalog`): it does for each relation but an index and
+/// a sequence.
+fn has_row_type(kind: RelationKind) -> bool {
+    match kind {
+        RelationKind::Table | RelationKind::View | RelationKind::MaterializedView => true,
+        RelationKind::Index | RelationKind::Sequence => false,
+    }
 }
 
-/// Fails when a relation that a statement creates with the name `name` in
-/// `namespace` would have the name of a type of a user, as the row type of
-/// the relation does in PostgreSQL (`heap_create_with_catalog`).
-pub(crate) fn refuse_relation_with_type_name(
-    schema: &Schema,
+/// The part of `heap_create_with_catalog` that makes the row type of the
+/// new relation `name` of `namespace` and the array type of that type. It
+/// takes the oid of the array type and then the oid of the row type, after
+/// the oid of the relation, which `relation_oid_reg` holds. Nothing is
+/// written for a relation of a kind that has no row type.
+pub(crate) fn emit_new_row_type(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    kind: RelationKind,
     namespace: NamespaceId,
     name: &str,
+    owner: RoleId,
+    relation_oid_reg: usize,
 ) -> turso_core::Result<()> {
-    let Some(state) = schema_state(schema) else {
+    if !has_row_type(kind) {
         return Ok(());
-    };
-    let Some(stored) = state.types.by_name(pg_namespace_oid(namespace), name) else {
-        return Ok(());
-    };
-    if is_array_of_its_element(state, stored) {
-        // FIXME(pg-user-types): PostgreSQL gives the array type of the
-        // enum another name (`RenameTypeInternal`, through
-        // `moveArrayTypeName`) and creates the relation. A statement that
-        // renames the row of the array type would replace this refusal.
-        return Err(sqlstate_error(
-            ERRCODE_FEATURE_NOT_SUPPORTED,
-            format!("a relation with the name of the array type \"{name}\" is not supported"),
-            None,
-        ));
     }
-    Err(dialect_error(
-        ERRCODE_DUPLICATE_OBJECT,
-        format!("type \"{name}\" already exists"),
-        None,
-        Some(
-            "A relation has an associated type of the same name, so you must use a name \
-             that doesn't conflict with any existing type."
-                .to_string(),
-        ),
-    ))
+    let state = schema_state(ctx.schema).ok_or_else(|| {
+        sqlstate_error(
+            ERRCODE_READ_ONLY_SQL_TRANSACTION,
+            "the database has no catalog of types",
+            None,
+        )
+    })?;
+    let array_name = check_new_type_name(
+        state,
+        namespace,
+        name,
+        "a relation",
+        Some(RELATION_TYPE_NAME_HINT),
+    )?;
+    let types = open_writer::<PgType>(program, ctx.schema)?;
+    let array_oid_reg = emit_allocate_oid(program, ctx)?;
+    let type_oid_reg = emit_allocate_oid(program, ctx)?;
+
+    let row_type = StoredType::new_row_type(name, pg_namespace_oid(namespace), owner);
+    let array_type = StoredType::new_array(&row_type, array_name);
+
+    let row = emit_type_row(program, &types, &row_type, type_oid_reg);
+    copy(program, relation_oid_reg, row.column(TYPRELID_COLUMN));
+    copy(program, array_oid_reg, row.column(TYPARRAY_COLUMN));
+    types.insert(program, &row);
+
+    let row = emit_type_row(program, &types, &array_type, array_oid_reg);
+    copy(program, type_oid_reg, row.column(TYPELEM_COLUMN));
+    types.insert(program, &row);
+
+    emit_catalog_apply(
+        program,
+        RowTypeCreated {
+            row_type,
+            array_type,
+        },
+        vec![relation_oid_reg, array_oid_reg, type_oid_reg],
+    );
+    Ok(())
+}
+
+/// Deletes the row type of the relation with the pg_class oid `relation`
+/// and its array type, which go away with the relation. Nothing is deleted
+/// for a relation that has no row type.
+pub(crate) fn emit_drop_row_type(
+    program: &mut ProgramBuilder,
+    schema: &Schema,
+    relation: i64,
+) -> turso_core::Result<()> {
+    let Some(stored) = row_type_of(schema, relation) else {
+        return Ok(());
+    };
+    let types = open_writer::<PgType>(program, schema)?;
+    for oid in [stored.oid, stored.typarray] {
+        let row = emit_seek(program, &types, oid);
+        types.delete(program, &row);
+    }
+    emit_catalog_apply(program, TypeDropped { oid: stored.oid }, vec![]);
+    Ok(())
+}
+
+/// `RenameTypeInternal` for the row type of the relation with the pg_class
+/// oid `relation`, which a statement renames to `new_name`: the row type
+/// takes the name of the relation, and its array type the name that
+/// `makeArrayTypeName` gives for it.
+pub(crate) fn emit_rename_row_type(
+    program: &mut ProgramBuilder,
+    schema: &Schema,
+    relation: i64,
+    namespace: NamespaceId,
+    new_name: &str,
+) -> turso_core::Result<()> {
+    let (Some(state), Some(stored)) = (schema_state(schema), row_type_of(schema, relation)) else {
+        return Ok(());
+    };
+    let array_name = check_new_type_name(state, namespace, new_name, "a relation", None)?;
+    let types = open_writer::<PgType>(program, schema)?;
+    for (oid, name) in [(stored.oid, new_name), (stored.typarray, &array_name)] {
+        let row = emit_seek(program, &types, oid);
+        types.update(
+            program,
+            &row,
+            &[TYPNAME_COLUMN],
+            crate::catalog_writer::Duplicates::Refuse,
+            |program| {
+                program.emit_insn(Insn::String8 {
+                    value: name.to_string(),
+                    dest: row.column(TYPNAME_COLUMN),
+                })
+            },
+        );
+    }
+    emit_catalog_apply(
+        program,
+        RowTypeChanged {
+            oid: stored.oid,
+            change: RowTypeChange::Name {
+                name: new_name.to_string(),
+                array_name,
+            },
+        },
+        vec![],
+    );
+    Ok(())
+}
+
+/// `AlterTypeOwnerInternal` for the row type of the relation with the
+/// pg_class oid `relation`, whose owner a statement changes to `owner`: the
+/// row type and its array type have the owner of the relation.
+pub(crate) fn emit_row_type_owner(
+    program: &mut ProgramBuilder,
+    schema: &Schema,
+    relation: i64,
+    owner: RoleId,
+) -> turso_core::Result<()> {
+    let Some(stored) = row_type_of(schema, relation) else {
+        return Ok(());
+    };
+    let types = open_writer::<PgType>(program, schema)?;
+    for oid in [stored.oid, stored.typarray] {
+        let row = emit_seek(program, &types, oid);
+        types.update(
+            program,
+            &row,
+            &[TYPOWNER_COLUMN],
+            crate::catalog_writer::Duplicates::Refuse,
+            |program| {
+                program.emit_int(crate::catalog::role_oid(owner), row.column(TYPOWNER_COLUMN))
+            },
+        );
+    }
+    emit_catalog_apply(
+        program,
+        RowTypeChanged {
+            oid: stored.oid,
+            change: RowTypeChange::Owner(owner),
+        },
+        vec![],
+    );
+    Ok(())
+}
+
+/// Whether `row`, a stored row of pg_type, is the row type of a relation
+/// that the schema does not have yet, or the array type of that type.
+/// CREATE TABLE AS writes the catalog rows of its table before it runs its
+/// query, and a scan of that query must not return them: in PostgreSQL a
+/// scan does not see the rows that its own command wrote. pg_class leaves
+/// out the row of such a relation in the same way
+/// ([`crate::classes::ClassCatalog::rows`]).
+pub(crate) fn is_type_of_unpublished_relation(schema: &Schema, row: &[Value]) -> bool {
+    let Some(state) = schema_state(schema) else {
+        return false;
+    };
+    let oid_at = |position: usize| match row.get(position) {
+        Some(Value::Numeric(Numeric::Integer(oid))) => Oid::try_from(*oid).unwrap_or(0),
+        _ => 0,
+    };
+    let relation = match oid_at(TYPRELID_COLUMN) {
+        0 => state
+            .types
+            .by_oid(oid_at(TYPELEM_COLUMN))
+            .map_or(0, |element| element.typrelid),
+        relation => relation,
+    };
+    relation != 0 && !state.classes.schema_has(schema, i64::from(relation))
+}
+
+/// The row type of the relation with the pg_class oid `relation`, see
+/// [`TypeCatalog::row_type_of`].
+pub(crate) fn row_type_of(schema: &Schema, relation: i64) -> Option<&StoredType> {
+    let relation = Oid::try_from(relation).ok()?;
+    schema_state(schema)?.types.row_type_of(relation)
 }
 
 /// Whether `stored` is the array type of a type of a user, which CREATE
@@ -1288,7 +1534,7 @@ fn emit_create_domain(
             None,
         ));
     }
-    let array_name = check_new_type_name(state, namespace, domain_name, "a domain")?;
+    let array_name = check_new_type_name(state, namespace, domain_name, "a domain", None)?;
     let domain = StoredType::new_domain(
         domain_name,
         typnamespace,
@@ -1594,6 +1840,20 @@ fn emit_drop_types(
                 ),
                 None,
                 Some(format!("You can drop type {element} instead.")),
+            ));
+        }
+        if stored.typrelid != 0 {
+            // The row type is a part of its relation (an internal
+            // dependency in pg_depend), so only the relation drops it.
+            let relation = relation_description(ctx.connection, state, stored.typrelid)?;
+            return Err(dialect_error(
+                ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
+                format!(
+                    "cannot drop type {} because {relation} requires it",
+                    format_type(ctx.connection, state, stored.oid)?
+                ),
+                None,
+                Some(format!("You can drop {relation} instead.")),
             ));
         }
         if !dropped.iter().any(|other| other.oid == stored.oid) {
@@ -2132,6 +2392,40 @@ fn format_type(conn: &Connection, state: &SchemaState, oid: Oid) -> turso_core::
         .map_err(|error| LimboError::InternalError(error.message))
 }
 
+/// `getRelationDescription` of `objectaddress.c`: the kind and the name of
+/// the relation with the pg_class oid `relation`, with its schema when the
+/// search path of the session of `conn` does not find the relation.
+fn relation_description(
+    conn: &Connection,
+    state: &SchemaState,
+    relation: Oid,
+) -> turso_core::Result<String> {
+    let class = state
+        .classes
+        .get_by_oid(i64::from(relation))
+        .expect("the relation of a row type has a class row");
+    let kind = match class.relkind {
+        RelationKind::Table => "table",
+        RelationKind::View => "view",
+        RelationKind::MaterializedView => "materialized view",
+        RelationKind::Index | RelationKind::Sequence => {
+            unreachable!("an index and a sequence have no row type")
+        }
+    };
+    let session = crate::runtime::ConnectionSession::of(conn)?;
+    let name = turso_pg_parser::quote_identifier(&class.relname);
+    if session.relation_is_visible(relation)? {
+        return Ok(format!("{kind} {name}"));
+    }
+    let schema = session
+        .get_namespace_name(pg_namespace_oid(class.relnamespace))?
+        .expect("the schema of a relation is in pg_namespace");
+    Ok(format!(
+        "{kind} {}.{name}",
+        turso_pg_parser::quote_identifier(&schema)
+    ))
+}
+
 /// Fails when the current role does not own the type `stored`, as DROP
 /// TYPE needs.
 fn check_owner(
@@ -2360,7 +2654,95 @@ impl CatalogApply for EnumCreated {
     }
 }
 
-/// A type that DROP TYPE deleted, with its array type and labels.
+/// The row type of a relation and its array type that the statement
+/// inserted. The values of the instruction are the oid of the relation, the
+/// oid of the array type and the oid of the row type.
+#[derive(Debug)]
+struct RowTypeCreated {
+    row_type: StoredType,
+    array_type: StoredType,
+}
+
+impl CatalogApply for RowTypeCreated {
+    fn apply(&self, schema: &mut Schema, values: &[Value]) -> turso_core::Result<()> {
+        let oids = values
+            .iter()
+            .map(|value| match value {
+                Value::Numeric(Numeric::Integer(oid)) => Oid::try_from(*oid).ok(),
+                _ => None,
+            })
+            .collect::<Option<Vec<Oid>>>();
+        let Some(&[relation_oid, array_oid, type_oid]) = oids.as_deref() else {
+            return Err(LimboError::InternalError(format!(
+                "a new relation read back {values:?} where the oids of its row type were written"
+            )));
+        };
+        let row_type = StoredType {
+            oid: type_oid,
+            typrelid: relation_oid,
+            typarray: array_oid,
+            ..self.row_type.clone()
+        };
+        let array_type = StoredType {
+            oid: array_oid,
+            typelem: type_oid,
+            ..self.array_type.clone()
+        };
+        change_schema_state(schema, |state| {
+            let types = Arc::make_mut(&mut state.types);
+            types.add_type(row_type)?;
+            types.add_type(array_type)
+        })
+    }
+}
+
+/// A change of the row type `oid` of a relation and of its array type,
+/// which follow the relation.
+#[derive(Debug)]
+struct RowTypeChanged {
+    oid: Oid,
+    change: RowTypeChange,
+}
+
+#[derive(Debug)]
+enum RowTypeChange {
+    /// The new names of the row type and of its array type.
+    Name { name: String, array_name: String },
+    /// The new owner of both types.
+    Owner(RoleId),
+}
+
+impl CatalogApply for RowTypeChanged {
+    fn apply(&self, schema: &mut Schema, _values: &[Value]) -> turso_core::Result<()> {
+        change_schema_state(schema, |state| {
+            let types = Arc::make_mut(&mut state.types);
+            let mut row_type = types
+                .by_oid(self.oid)
+                .expect("the row type of a relation is in the catalog")
+                .clone();
+            let mut array_type = types
+                .by_oid(row_type.typarray)
+                .expect("a row type has its array type in the catalog")
+                .clone();
+            types.remove_type(row_type.oid);
+            types.remove_type(array_type.oid);
+            match &self.change {
+                RowTypeChange::Name { name, array_name } => {
+                    row_type.typname.clone_from(name);
+                    array_type.typname.clone_from(array_name);
+                }
+                RowTypeChange::Owner(owner) => {
+                    row_type.typowner = *owner;
+                    array_type.typowner = *owner;
+                }
+            }
+            types.add_type(row_type)?;
+            types.add_type(array_type)
+        })
+    }
+}
+
+/// A type that a statement deleted, with its array type and labels.
 #[derive(Debug)]
 struct TypeDropped {
     oid: Oid,

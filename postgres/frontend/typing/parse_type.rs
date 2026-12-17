@@ -227,7 +227,10 @@ impl Typer {
                     type_name_to_string(type_name)
                 ),
             )),
-            Some((tup, _)) => Ok(tup.oid),
+            Some((tup, _)) => {
+                self.refuse_row_type_of_user_relation(&tup)?;
+                Ok(tup.oid)
+            }
             None => Err(Error::new(
                 errcodes::ERRCODE_UNDEFINED_OBJECT,
                 format!("type {} does not exist", type_name_to_string(type_name)),
@@ -260,7 +263,38 @@ impl Typer {
                 ),
             ));
         }
+        self.refuse_row_type_of_user_relation(&tup)?;
         Ok((tup, typmod))
+    }
+
+    /// Fails when `tup`, a type that a statement names, is the row type of
+    /// a relation that a statement made, or the array type of one.
+    fn refuse_row_type_of_user_relation(&self, tup: &TypeRow) -> Result<()> {
+        let element = match self.get_element_type(tup.oid) {
+            INVALID_OID => None,
+            element => Some(self.type_row(element)?),
+        };
+        // The row type of a relation has the name of the relation.
+        let row_type = element.as_ref().unwrap_or(tup);
+        if row_type.typrelid < turso_pg_catalog::FIRST_NORMAL_OBJECT_ID {
+            // No type, or the row type of a built-in relation, which no
+            // statement drops.
+            return Ok(());
+        }
+        // FIXME(pg-depend): Workaround for the missing pg_depend.
+        // PostgreSQL lets a statement name the row type of a relation, and
+        // records in pg_depend each stored object that names it (a column,
+        // a function, a domain, a CHECK, a default, an index), so that DROP
+        // TABLE fails with 2BP01 while one is left. tursopg has no such
+        // record: after DROP TABLE, the stored text would name a type that
+        // is gone. This place cannot tell a stored definition from a query,
+        // so it refuses both. A search of the stored definitions at DROP
+        // TABLE replaces this refusal. A value of the type then needs the
+        // record form (FIXME(pg-composite)).
+        Err(Error::unsupported(format!(
+            "the row type of the relation \"{}\" is not supported",
+            row_type.typname
+        )))
     }
 
     /// `LookupTypeNameExtended` for a name with no `%TYPE`: the pg_type row
