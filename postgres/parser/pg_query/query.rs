@@ -3,11 +3,11 @@ use std::os::raw::c_char;
 
 use prost::Message;
 
-use crate::bindings::*;
-use crate::error::*;
-use crate::options::{DeparseComment, DeparseOptions, FingerprintOptions, ParserOptions};
-use crate::parse_result::ParseResult;
-use crate::protobuf;
+use super::bindings::*;
+use super::error::*;
+use super::options::{DeparseComment, DeparseOptions, FingerprintOptions, ParserOptions};
+use super::parse_result::ParseResult;
+use super::protobuf;
 
 /// Represents the resulting fingerprint containing both the raw integer form as well as the
 /// corresponding 16 character hex value.
@@ -25,6 +25,7 @@ pub struct Fingerprint {
 /// # Example
 ///
 /// ```rust
+/// # use turso_pg_parser::pg_query;
 /// use pg_query::{Node, NodeEnum, NodeRef};
 ///
 /// let result = pg_query::parse("SELECT * FROM contacts", 0);
@@ -62,6 +63,7 @@ fn parse_inner(statement: &str, parser_options: ParserOptions) -> Result<ParseRe
 /// # Example
 ///
 /// ```rust
+/// # use turso_pg_parser::pg_query;
 /// use pg_query::{Node, NodeEnum, NodeRef};
 ///
 /// let result = pg_query::parse("INSERT INTO other (name) SELECT name FROM contacts", 0);
@@ -131,6 +133,7 @@ pub fn deparse(protobuf: &protobuf::ParseResult, options: DeparseOptions) -> Res
 /// # Example
 ///
 /// ```rust
+/// # use turso_pg_parser::pg_query;
 /// let query = "SELECT 1 -- cast to string\n";
 /// let comments = pg_query::deparse_comments_for_query(query).unwrap();
 /// assert_eq!(comments.len(), 1);
@@ -182,6 +185,7 @@ pub fn deparse_comments_for_query(query: &str) -> Result<Vec<DeparseComment>> {
 /// # Example
 ///
 /// ```rust
+/// # use turso_pg_parser::pg_query;
 /// let result = pg_query::normalize("SELECT * FROM contacts WHERE name='Paul'");
 /// assert!(result.is_ok());
 /// let result = result.unwrap();
@@ -223,6 +227,7 @@ pub fn normalize(statement: &str) -> Result<String> {
 /// # Example
 ///
 /// ```rust
+/// # use turso_pg_parser::pg_query;
 /// let result = pg_query::fingerprint("SELECT * FROM contacts WHERE name='Paul'", 0, 0);
 /// assert!(result.is_ok());
 /// let result = result.unwrap();
@@ -232,6 +237,7 @@ pub fn normalize(statement: &str) -> Result<String> {
 /// # Example: with fingerprint options
 ///
 /// ```rust
+/// # use turso_pg_parser::pg_query;
 /// // By default the full relation name is not fingerprinted, so both match...
 /// let default = pg_query::fingerprint("SELECT * FROM orders_2024_01", 0, 0).unwrap();
 /// assert_eq!(default.hex, pg_query::fingerprint("SELECT * FROM orders_2024_02", 0, 0).unwrap().hex);
@@ -265,6 +271,7 @@ fn fingerprint_inner(statement: &str, parser_options: ParserOptions, fingerprint
 /// # Example
 ///
 /// ```rust
+/// # use turso_pg_parser::pg_query;
 /// let result = pg_query::parse_plpgsql("
 ///     CREATE OR REPLACE FUNCTION cs_fmt_browser_version(v_name varchar, v_version varchar)
 ///     RETURNS varchar AS $$
@@ -303,6 +310,7 @@ pub fn parse_plpgsql(stmt: &str) -> Result<serde_json::Value> {
 /// # Example
 ///
 /// ```rust
+/// # use turso_pg_parser::pg_query;
 /// use pg_query::protobuf::p_lpg_sql_stmt::Node;
 ///
 /// let result = pg_query::parse_plpgsql_protobuf(
@@ -343,6 +351,7 @@ pub fn parse_plpgsql_protobuf(stmt: &str) -> Result<protobuf::PLpgSqlParseResult
 /// # Example
 ///
 /// ```rust
+/// # use turso_pg_parser::pg_query;
 /// let query = r#"select /*;*/ 1; select "2;", (select 3);"#;
 /// let statements = pg_query::split_with_parser(query).unwrap();
 /// assert_eq!(statements, vec!["select /*;*/ 1", r#"select "2;", (select 3)"#]);
@@ -351,6 +360,7 @@ pub fn parse_plpgsql_protobuf(stmt: &str) -> Result<protobuf::PLpgSqlParseResult
 /// However, `split_with_parser` will fail on malformed statements
 ///
 /// ```rust
+/// # use turso_pg_parser::pg_query;
 /// let query = "select 1; this statement is not sql; select 2;";
 /// let result = pg_query::split_with_parser(query);
 /// let err = r#"syntax error at or near "this""#;
@@ -383,6 +393,7 @@ pub fn split_with_parser(query: &str) -> Result<Vec<&str>> {
 /// # Example
 ///
 /// ```rust
+/// # use turso_pg_parser::pg_query;
 /// use pg_query::protobuf::*;
 /// let sql = "SELECT update AS left /* comment */ FROM between";
 /// let result = pg_query::scan(sql).unwrap();
@@ -425,6 +436,7 @@ pub fn scan(sql: &str) -> Result<protobuf::ScanResult> {
 /// # Example
 ///
 /// ```rust
+/// # use turso_pg_parser::pg_query;
 /// let sql = "SELECT update AS left /* comment */ FROM between";
 /// let tokens = pg_query::scan_tokens(sql).unwrap();
 /// assert_eq!(tokens, pg_query::scan(sql).unwrap().tokens);
@@ -459,6 +471,7 @@ pub fn scan_tokens(sql: &str) -> Result<Vec<protobuf::ScanToken>> {
 /// # Example
 ///
 /// ```rust
+/// # use turso_pg_parser::pg_query;
 /// let result = pg_query::is_utility_stmt("SELECT 1; SHOW fsync;").unwrap();
 /// assert_eq!(result, vec![false, true]);
 /// ```
@@ -478,6 +491,7 @@ pub fn is_utility_stmt(query: &str) -> Result<Vec<bool>> {
 /// Split a potentially-malformed query into separate statements. Note that
 /// invalid tokens will be skipped
 /// ```rust
+/// # use turso_pg_parser::pg_query;
 /// let query = r#"select /*;*/ 1; asdf; select "2;", (select 3); asdf"#;
 /// let statements = pg_query::split_with_scanner(query).unwrap();
 /// assert_eq!(statements, vec![
