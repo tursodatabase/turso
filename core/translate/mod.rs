@@ -136,7 +136,7 @@ pub fn translate(
 
     walk_stmt_expressions(&stmt, &mut |expr| {
         if let ast::Expr::Parameter(parameter) = expr {
-            program.register_parameter(parameter);
+            program.parameters.register_parameter(parameter);
         }
         Ok(WalkControl::Continue)
     })?;

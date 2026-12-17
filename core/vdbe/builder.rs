@@ -847,35 +847,6 @@ macro_rules! emit_explain {
 }
 
 impl ProgramBuilder {
-    /// Register an `ast::Parameter` in the parameter list. Returns the
-    /// `NonZeroUsize` index for use in `Insn::Variable`.
-    // Translation registers each parameter of a statement two times, and a
-    // multirow INSERT can have thousands of parameters.
-    #[inline]
-    pub fn register_parameter(&mut self, parameter: &ast::Parameter) -> NonZeroUsize {
-        let index = usize::try_from(parameter.index.get())
-            .expect("u32 parameter index must fit into usize")
-            .try_into()
-            .expect("parameter index must be non-zero");
-        match &parameter.kind {
-            ast::ParameterKind::Named(name) => {
-                self.parameters.push_named_at(name.as_ref(), index);
-            }
-            ast::ParameterKind::Numbered => {
-                self.parameters.push_numbered(index);
-            }
-            ast::ParameterKind::Anonymous | ast::ParameterKind::Declared(_) => {
-                self.parameters.push_index(index);
-            }
-            ast::ParameterKind::CallerColumn { .. } => {
-                unreachable!(
-                    "a statement does not bind a column of its caller: the Param opcode reads it"
-                )
-            }
-        }
-        index
-    }
-
     /// Run a nested emission scope without leaking its result-column register base
     /// into the surrounding builder state.
     pub fn with_scoped_result_cols_start<T>(
