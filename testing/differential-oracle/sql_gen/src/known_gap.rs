@@ -222,6 +222,40 @@ pub enum KnownGap {
     /// table, or when a transaction is open: the generator does not track
     /// deferred violations, and they can be open only in a transaction.
     DropTableUndercountsMissingParentInSqlite,
+    /// No issue yet, found by this fuzzer; SQLite's behavior, which Turso
+    /// does not copy because Turso's behavior is the correct one. SQLite
+    /// (3.54) counts the violations of immediate keys that statements cause
+    /// while `PRAGMA defer_foreign_keys` is ON in a separate counter of the
+    /// connection, `nDeferredImmCons`. Turning the pragma OFF sets the
+    /// counter to zero, but ROLLBACK TO a savepoint that started while the
+    /// pragma was ON gives it back its value from that time, and the pragma
+    /// stays OFF. Turso restores its count of deferred violations in the
+    /// same way, and COMMIT fails on both engines.
+    ///
+    /// Before COMMIT, the engines differ. With the pragma OFF, SQLite's
+    /// check of immediate keys (`OP_FkIfZero` with P1=0) passes only when
+    /// both the counter of the statement and `nDeferredImmCons` are zero,
+    /// and Turso's check reads only the counter of the statement. So in
+    /// SQLite:
+    ///
+    /// - The check after the DELETE that DROP TABLE runs fails, though the
+    ///   DELETE causes no violation.
+    /// - A statement can take its counter below zero, and then a new
+    ///   violation of an immediate key passes the check at the end of the
+    ///   statement.
+    ///
+    /// After `PRAGMA foreign_keys=ON; CREATE TABLE p (id PRIMARY KEY);
+    /// CREATE TABLE c (x REFERENCES p); BEGIN; PRAGMA defer_foreign_keys=ON;
+    /// INSERT INTO c VALUES (1); SAVEPOINT s; PRAGMA defer_foreign_keys=OFF;
+    /// ROLLBACK TO s;`, `UPDATE c SET x = 2` passes in SQLite and fails in
+    /// Turso. In the same state, `CREATE TABLE q (id PRIMARY KEY); CREATE
+    /// TABLE r (y REFERENCES q); DROP TABLE q;` fails in SQLite and drops
+    /// `q` in Turso.
+    ///
+    /// Avoided by not writing ROLLBACK TO a savepoint that started while the
+    /// pragma could be ON when the pragma is OFF: the generator does not
+    /// track violations, so it cannot tell whether the counter is zero.
+    RollbackToRestoresPragmaDeferredViolationsInSqlite,
     /// #12120: Turso matches the parent columns of a foreign key to a
     /// UNIQUE index or PRIMARY KEY only in the order of the index, where
     /// SQLite accepts any order. For example, after `CREATE TABLE p (a, b,
@@ -273,6 +307,7 @@ impl KnownGap {
             | KnownGap::ReplaceOrUpsertSkipsCheckInSqlite
             | KnownGap::RepeatedParentColumnChecksOneChildColumnInSqlite
             | KnownGap::DropTableUndercountsMissingParentInSqlite
+            | KnownGap::RollbackToRestoresPragmaDeferredViolationsInSqlite
             | KnownGap::PermutedParentKeyIsMismatch
             | KnownGap::StrictTypeCheckBeforeRowidConflict
             | KnownGap::OrRollbackRollsBackOnTypeError
@@ -312,6 +347,7 @@ impl KnownGap {
             | KnownGap::ReplaceOrUpsertSkipsCheckInSqlite
             | KnownGap::RepeatedParentColumnChecksOneChildColumnInSqlite
             | KnownGap::DropTableUndercountsMissingParentInSqlite
+            | KnownGap::RollbackToRestoresPragmaDeferredViolationsInSqlite
             | KnownGap::PermutedParentKeyIsMismatch
             | KnownGap::StrictTypeCheckBeforeRowidConflict
             | KnownGap::OrRollbackRollsBackOnTypeError => false,
