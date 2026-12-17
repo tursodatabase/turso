@@ -2499,6 +2499,9 @@ impl MappedSharedWalCoordination {
             .expect("shared WAL enumeration failed")
     }
 
+    #[turso_macros::spec(ensures: |out| out.as_ref().map_or(true, |frames| {
+        super::wal::latest_frames_valid(frames, min_frame, max_frame)
+    }))]
     pub(crate) fn try_iter_latest_frames(
         &self,
         min_frame: u64,

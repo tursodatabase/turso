@@ -1438,6 +1438,7 @@ pub fn read_varint_partial(buf: &[u8]) -> Result<Option<(u64, usize)>> {
 /// The optional 9th byte carries a full 8 bits (no continuation bit),
 /// giving 64 bits total.  So values needing >56 bits always take 9 bytes.
 #[inline(always)]
+#[turso_macros::spec(ensures: |out| *out == write_varint(&mut [0u8; 9], value))]
 pub fn varint_len(value: u64) -> usize {
     if value <= 0x7f {
         1

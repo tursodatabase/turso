@@ -1013,6 +1013,7 @@ impl WalCoordination for InProcessWalCoordination {
         result
     }
 
+    #[turso_macros::spec(ensures: |out| latest_frames_valid(out, min_frame, max_frame))]
     fn iter_latest_frames(&self, min_frame: u64, max_frame: u64) -> Vec<(u64, u64)> {
         let shared = self.shared.read();
         let frame_cache = shared.runtime.frame_cache.lock();
@@ -1209,6 +1210,7 @@ impl WalCoordination for InProcessWalCoordination {
         }
     }
 
+    #[turso_macros::spec(ensures: |out| *out <= max_frame)]
     fn determine_max_safe_checkpoint_frame(&self, max_frame: u64) -> u64 {
         turso_assert!(
             max_frame <= u32::MAX as u64,
@@ -1462,6 +1464,16 @@ impl WalCoordination for InProcessWalCoordination {
     fn shared_wal_state(&self) -> Arc<RwLock<WalFileShared>> {
         self.shared.clone()
     }
+}
+
+/// Returns true if `frames` has at most one entry per page, sorted by page id,
+/// and each frame is in `min_frame..=max_frame`.
+#[cfg(anodized_panic)]
+pub(super) fn latest_frames_valid(frames: &[(u64, u64)], min_frame: u64, max_frame: u64) -> bool {
+    frames.windows(2).all(|pair| pair[0].0 < pair[1].0)
+        && frames
+            .iter()
+            .all(|&(_, frame)| (min_frame..=max_frame).contains(&frame))
 }
 
 /// Per-connection WAL coordination that delegates to the mmap'd tshm authority.
@@ -2333,6 +2345,7 @@ impl WalCoordination for ShmWalCoordination {
         id = "checkpoint_safe_frame_below_every_reader",
         parent = "wal_protocol_correctness"
     )]
+    #[turso_macros::spec(ensures: |out| *out <= max_frame)]
     fn determine_max_safe_checkpoint_frame(&self, max_frame: u64) -> u64 {
         turso_assert!(
             max_frame <= u32::MAX as u64,
@@ -5482,6 +5495,16 @@ impl WalFile {
     /// [Wal::rewrite_stale_checksums]: at most one batch from `batch_first`
     /// on, not past `last`. The checksum chain of the batch starts at `seed`.
     /// Reads into `buf` if it has the size of the batch.
+    #[turso_macros::spec(
+        requires: batch_first <= last,
+        ensures: |out| match out {
+            Ok(ChecksumRewrite::ReadingFrames { batch_first: first, batch_last, last: end, .. }) => {
+                *first == batch_first && *end == last && first <= batch_last && batch_last <= end
+            }
+            Ok(_) => false,
+            Err(_) => true,
+        },
+    )]
     fn begin_read_rewrite_batch(
         &self,
         seed: (u32, u32),
