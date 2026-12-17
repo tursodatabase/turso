@@ -316,7 +316,7 @@ impl ClassCatalog {
                                 .get_indices(class.relnamespace, &class.relname)
                                 .next()
                                 .is_some(),
-                        table.check_constraints.len(),
+                        table.own_check_constraints().count(),
                     )
                 }
                 RelationKind::View => {
@@ -1702,9 +1702,9 @@ fn constraint_index_name(
     // CHECK constraint of the statement. A key name that the statement wrote
     // fails on such a CHECK name, and a foreign key fails on the name of a key.
     let is_check = |name: &str| {
-        let checks = &table.table.check_constraints;
-        checks
-            .iter()
+        table
+            .table
+            .own_check_constraints()
             .any(|check| check.name.as_deref() == Some(name))
     };
     let is_foreign_key = |name: &str| {

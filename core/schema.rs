@@ -513,6 +513,15 @@ impl TypeDef {
         self.key.name()
     }
 
+    /// The name of the CHECK constraint at `index` of `domain_checks`: the
+    /// name that CREATE DOMAIN gave it, or `<domain>_<index>`.
+    pub fn domain_check_name(&self, index: usize) -> String {
+        self.domain_checks[index]
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("{}_{index}", self.display_name()))
+    }
+
     /// Returns true if this is a STRUCT type.
     pub fn is_struct(&self) -> bool {
         matches!(self.kind, TypeDefKind::Struct(_))
@@ -2532,15 +2541,12 @@ impl Schema {
         for td in &resolved.chain {
             for (i, dc) in td.domain_checks.iter().enumerate() {
                 let rewritten = rewrite_value_to_column(&dc.check, &col_name);
-                let name = dc
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| format!("{}_{}", td.display_name(), i));
                 checks.try_push(CheckConstraint {
-                    name: Some(name),
+                    name: Some(td.domain_check_name(i)),
                     expr: *rewritten,
                     source: None,
                     column: Some(col_name.clone()),
+                    domain: Some(td.stored_name().to_string()),
                     bound: None,
                 })?;
             }
@@ -6262,6 +6268,10 @@ pub struct CheckConstraint {
     /// Column name if this is a column-level CHECK constraint (defined inline with the column).
     /// None if this is a table-level CHECK constraint.
     pub column: Option<String>,
+    /// The stored name of the domain that the constraint comes from, when
+    /// the schema copied it from the type of `column`. None for a constraint
+    /// that the definition of the table has.
+    pub domain: Option<String>,
     /// `expr` bound.
     pub bound: Bound<ast::Expr>,
 }
@@ -6292,6 +6302,7 @@ impl CheckConstraint {
             expr: expr.clone(),
             source: source.map(|s| s.to_string()),
             column: column.map(|s| s.to_string()),
+            domain: None,
             bound: None,
         }
     }
@@ -6780,6 +6791,14 @@ impl BTreeTable {
         Ok(())
     }
 
+    /// The CHECK constraints that the definition of the table has: all of
+    /// them except the ones that the schema copied from a domain.
+    pub fn own_check_constraints(&self) -> impl Iterator<Item = &CheckConstraint> {
+        self.check_constraints
+            .iter()
+            .filter(|check| check.domain.is_none())
+    }
+
     /// Builds the column that `ALTER COLUMN` puts at `column_index`. A table-level
     /// PRIMARY KEY stays in the stored CREATE TABLE, so a column it names stays part of
     /// the key, and the new type decides whether the column is a rowid alias.
@@ -7013,8 +7032,10 @@ impl BTreeTable {
 
             push_generated_clause(&mut sql, column);
 
-            // Add column-level CHECK constraints inline
-            for check_constraint in &self.check_constraints {
+            // Add column-level CHECK constraints inline. The copy of a
+            // CHECK of a domain is not in the definition of the table: a
+            // load of the definition copies it again from the domain.
+            for check_constraint in self.own_check_constraints() {
                 if check_constraint.column.as_deref() == Some(column_name) {
                     sql.push(' ');
                     if let Some(name) = &check_constraint.name {

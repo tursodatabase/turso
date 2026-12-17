@@ -194,3 +194,47 @@ fn test_pg_drop_domain_nonexistent(db: TempDatabase) {
     // IF EXISTS should not error
     conn.execute("DROP DOMAIN IF EXISTS nonexistent").unwrap();
 }
+
+#[test]
+fn alter_table_does_not_store_the_checks_of_a_domain_in_the_table() {
+    // GIVEN: a table with a column of a domain that has a CHECK.
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE DOMAIN pos_int AS integer CHECK (VALUE > 0)")
+        .unwrap();
+    conn.execute("CREATE TABLE t (a pos_int, b integer)")
+        .unwrap();
+    // The column of each CHECK of the table, and whether it comes from a
+    // domain.
+    let checks = |conn: &turso_pg::PgConnection| -> Vec<(Option<String>, bool)> {
+        let schema = conn.inner().current_schema();
+        let public = conn.inner().qualifier("public").unwrap().target.id;
+        let table = schema.get_btree_table(public, "t").unwrap();
+        table
+            .check_constraints
+            .iter()
+            .map(|check| (check.column.clone(), check.domain.is_some()))
+            .collect()
+    };
+
+    // WHEN: ALTER TABLE statements write the definition of the table again.
+    conn.execute("ALTER TABLE t ADD CONSTRAINT small CHECK (b < 100)")
+        .unwrap();
+    conn.execute("ALTER TABLE t RENAME COLUMN b TO bb").unwrap();
+
+    // THEN: the table has its own CHECK and one copy of the CHECK of the
+    // domain, also after the database is opened again.
+    let expected = [(None, false), (Some("a".to_string()), true)];
+    let mut found = checks(&conn);
+    found.sort();
+    assert_eq!(found, expected);
+    drop(conn);
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    let mut found = checks(&conn);
+    found.sort();
+    assert_eq!(found, expected);
+    assert!(conn.execute("INSERT INTO t VALUES (0, 1)").is_err());
+    assert!(conn.execute("INSERT INTO t VALUES (1, 100)").is_err());
+    conn.execute("INSERT INTO t VALUES (1, 1)").unwrap();
+}

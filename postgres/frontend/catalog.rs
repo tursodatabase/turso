@@ -4139,7 +4139,8 @@ impl SnapshotRows for PgConstraintTable {
 }
 
 /// The names of the constraints of a namespace. Each name has the oids of
-/// the tables that have a constraint with the name.
+/// the tables that have a constraint with the name. The name of a CHECK of
+/// a domain has no table.
 pub(crate) type ConstraintNames = HashMap<String, Vec<i64>>;
 
 /// The names of the constraints of the tables of the namespace `namespace`
@@ -4178,6 +4179,15 @@ pub(crate) fn constraint_names(schema: &Schema, namespace: NamespaceId) -> Const
             .map(|index| index.relname.clone());
         for name in keys.chain(written) {
             names.entry(name).or_default().push(table_class.oid);
+        }
+    }
+    // FIXME(pg-catalog): pg_constraint has no rows for the CHECK constraints
+    // of a domain (contypid), so their names come from the types of the
+    // schema. Such a name belongs to no table. Rows for the constraints of
+    // domains replace this.
+    for type_def in schema.type_registry().types_of(namespace) {
+        for index in 0..type_def.domain_checks.len() {
+            names.entry(type_def.domain_check_name(index)).or_default();
         }
     }
     names
@@ -6304,7 +6314,7 @@ fn catalog_constraints(schema: &Schema) -> impl Iterator<Item = CatalogConstrain
 
 /// The parts of the schema of `table` that its constraints come from: the
 /// primary key of a rowid table, then its unique sets, its foreign keys and
-/// its checks.
+/// its own checks, without the copies of the checks of a domain.
 fn table_constraint_sources(table: &BTreeTable) -> impl Iterator<Item = ConstraintSource<'_>> {
     let rowid_primary_key = table
         .get_rowid_alias_column()
@@ -6318,7 +6328,7 @@ fn table_constraint_sources(table: &BTreeTable) -> impl Iterator<Item = Constrai
                 .iter()
                 .map(|fk| ConstraintSource::ForeignKey(fk)),
         )
-        .chain(table.check_constraints.iter().map(ConstraintSource::Check))
+        .chain(table.own_check_constraints().map(ConstraintSource::Check))
 }
 
 /// The names of the parent columns that foreign key `fk` references: the
