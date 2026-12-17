@@ -54,30 +54,21 @@ pub(crate) fn bind_names_in_stored_expressions(
             | ast::AlterTableBody::EnableRowSecurity
             | ast::AlterTableBody::DisableRowSecurity => Ok(false),
         },
-        ast::Stmt::CreateView { select, .. } | ast::Stmt::CreateMaterializedView { select, .. } => {
-            bind_names_in_select(select, resolver)
-        }
-        ast::Stmt::CreatePolicy(policy) => {
-            let mut bound = false;
-            for expr in [&mut policy.using_expr, &mut policy.check_expr]
-                .into_iter()
-                .flatten()
-            {
-                bound |= bind_names(expr, resolver)?;
-            }
-            Ok(bound)
-        }
-        ast::Stmt::Analyze { .. }
+        ast::Stmt::CreateView { .. }
+        | ast::Stmt::CreateMaterializedView { .. }
+        | ast::Stmt::Analyze { .. }
         | ast::Stmt::Attach { .. }
         | ast::Stmt::Begin { .. }
         | ast::Stmt::Commit { .. }
         | ast::Stmt::CreateIndex { .. }
+        | ast::Stmt::CreatePolicy(_)
         | ast::Stmt::CreateTrigger { .. }
         | ast::Stmt::CreateVirtualTable(_)
         | ast::Stmt::CreateType { .. }
         | ast::Stmt::CreateRole { .. }
         | ast::Stmt::DropRole { .. }
         | ast::Stmt::CreateFunction { .. }
+        | ast::Stmt::DialectCatalog { .. }
         | ast::Stmt::DropFunction { .. }
         | ast::Stmt::Grant(_)
         | ast::Stmt::CreateDomain { .. }

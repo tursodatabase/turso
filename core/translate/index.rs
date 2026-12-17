@@ -474,33 +474,12 @@ pub(crate) fn check_typed_index_key(
 /// [check_index_key_column_type].
 pub(super) fn check_index_key_column(
     column: &Column,
-    name: &str,
-    table: &BTreeTable,
     resolver: &Resolver,
     mvcc: bool,
 ) -> crate::Result<()> {
     // This check comes first, so that a type that the dialect does not index
     // gets the error of the dialect, not the order error below.
-    check_index_key_column_type(column, table, resolver, mvcc)?;
-    if column.value_type().is_some() {
-        // The checks below are for a type of the type registry of the
-        // engine.
-        return Ok(());
-    }
-    let schema = resolver.schema();
-    if let Some(type_def) = schema.get_type_def(&column.ty_str, table.is_strict) {
-        if type_def.is_struct() || type_def.is_union() {
-            bail_parse_error!("cannot create index on STRUCT/UNION column '{}'", name);
-        }
-        if column.type_ordering().is_none() && !schema.type_is_sortable(type_def) {
-            bail_parse_error!(
-                "cannot create index on column '{}' of type '{}': type has no order",
-                name,
-                type_def.display_name()
-            );
-        }
-    }
-    schema.check_column_can_be_key(column, table.is_strict)
+    check_index_key_column_type(column, resolver, mvcc)
 }
 
 /// Fails when the dialect does not index values of the type of the table
@@ -1250,33 +1229,24 @@ fn resolve_sorted_columns_with_catalog(
     for sc in cols {
         let order = sc.order.unwrap_or(SortOrder::Asc);
         let nulls = sc.nulls;
-        let (explicit_collation, base_expr) = extract_collation(sc.expr.as_ref(), resolver)?;
+        let (explicit_collation, base_expr) =
+            extract_collation(sc.expr.as_ref(), resolver, dialect.checks())?;
         // Unwrap parentheses for column resolution (SQLite treats (('col')) same as 'col')
         let unwrapped_expr = unwrap_parens(base_expr)?;
         let table_column = resolve_index_column(unwrapped_expr, table);
         let index_column = if let Some((pos, column_name, column)) = table_column {
-            let ty = column_type(column, table.is_strict, schema);
+            let ty = column_type(column, table.is_strict);
             let collation = match column.value_type() {
                 Some(_) => column
                     .key_collation(dialect.typer(Some(schema)), crate::dialect::KeyNeed::Order)?,
-                None => key_collation(explicit_collation, &ty, schema)?
-                    .unwrap_or_else(|| column.collation()),
+                None => {
+                    key_collation(explicit_collation, &ty)?.unwrap_or_else(|| column.collation())
+                }
             };
             let expr = match column.generated_type() {
                 GeneratedType::Virtual { expr, .. } => Some(expr.clone()),
                 GeneratedType::Stored { .. } | GeneratedType::NotGenerated => None,
             };
-            if resolver.is_some() && expr.is_some() {
-                if let ExprType::Custom { type_def, .. } = &ty {
-                    if schema.type_is_enum(type_def) {
-                        crate::bail_parse_error!(
-                            "cannot index the virtual column {} of enum type {}: the index would sort its ids as integers, not in the order of the enum",
-                            column_name,
-                            type_def.display_name()
-                        );
-                    }
-                }
-            }
             IndexColumn {
                 name: column_name,
                 order,
@@ -1303,17 +1273,7 @@ fn resolve_sorted_columns_with_catalog(
                     syms,
                     dialect,
                 );
-                if resolver.is_some() {
-                    if let ExprType::Custom { type_def, .. } = &ty {
-                        if schema.type_is_enum(type_def) {
-                            crate::bail_parse_error!(
-                                "cannot index an expression of enum type {}: the index would sort its ids as integers, not in the order of the enum",
-                                type_def.display_name()
-                            );
-                        }
-                    }
-                }
-                key_collation(explicit_collation, &ty, schema)?.unwrap_or(CollationSeq::BINARY)
+                key_collation(explicit_collation, &ty)?.unwrap_or(CollationSeq::BINARY)
             };
             let expr = without_table_qualifiers(&sc.expr)?;
             IndexColumn {
@@ -1363,7 +1323,7 @@ pub(crate) fn expression_type_ordering(
     syms: &SymbolTable,
     dialect: &dyn Dialect,
 ) -> Option<TypeOrdering> {
-    type_ordering(&expression_type(expr, table, schema, syms, dialect), schema)
+    type_ordering(&expression_type(expr, table, schema, syms, dialect))
 }
 
 /// The type of `expr`, an expression over `table`'s columns such as an

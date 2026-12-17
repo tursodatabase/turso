@@ -162,12 +162,61 @@ impl Dialect for DialectThatCannotParse {
         crate::dialect::format_rewritten_table_sql(self, stmt)
     }
 
-    fn schema_builder(&self, enable_custom_types: bool) -> Result<SchemaBuilder> {
-        crate::schema::builtin::schema_builder(self.ident_rules(), enable_custom_types)
+    // The stored text of every table is the text of the engine.
+    fn rewrite_stored_table_sql(
+        &self,
+        _sql: &str,
+        _change: &crate::dialect::TableChange<'_>,
+    ) -> Result<crate::dialect::StoredRewrite> {
+        Ok(crate::dialect::StoredRewrite::ByEngine)
+    }
+
+    fn format_index_sql(
+        &self,
+        _index: &crate::dialect::CreateIndex<'_>,
+        engine_sql: String,
+        _idx_name: &ast::Name,
+        _tbl_name: &ast::Name,
+    ) -> Result<String> {
+        Ok(engine_sql)
+    }
+
+    fn parse_index_sql(&self, sql: &str) -> Result<Option<ast::Cmd>> {
+        crate::dialect::parse_statement(self, sql)
+    }
+
+    // The stored text of every index is the text of the engine.
+    fn rewrite_stored_index_sql(
+        &self,
+        _sql: &str,
+        _change: &crate::dialect::TableChange<'_>,
+    ) -> Result<crate::dialect::StoredRewrite> {
+        Ok(crate::dialect::StoredRewrite::ByEngine)
+    }
+
+    fn schema_state_tables(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn apply_schema_state_rows(
+        &self,
+        _schema: &mut Schema,
+        rows: &[crate::dialect::SchemaStateRow],
+    ) -> Result<()> {
+        assert!(rows.is_empty(), "the dialect has no state table");
+        Ok(())
+    }
+
+    fn schema_builder(&self) -> Result<SchemaBuilder> {
+        crate::schema::builtin::schema_builder(self.ident_rules())
     }
 
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
         options
+    }
+
+    fn engine_table_modules(&self) -> crate::dialect::EngineTableModules {
+        crate::dialect::EngineTableModules::All
     }
 
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
@@ -190,18 +239,6 @@ impl Dialect for DialectThatCannotParse {
         _args: &[Value],
     ) -> Result<Value> {
         Err(LimboError::ParseError(format!("no such function: {name}")))
-    }
-
-    fn requires_custom_types(&self) -> bool {
-        false
-    }
-
-    fn virtual_columns_have_declared_types(&self) -> bool {
-        false
-    }
-
-    fn compares_timestamp_with_timestamptz(&self) -> bool {
-        false
     }
 
     fn qualified_column_uses_nearest_table_only(&self) -> bool {

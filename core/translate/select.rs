@@ -1282,10 +1282,7 @@ pub(super) fn plan_bound_select(
             let ast::Expr::Cast { expr, .. } = &mut plan.result_columns[index].expr else {
                 unreachable!("the sequence view casts its state columns");
             };
-            **expr = ast::Expr::Register {
-                register,
-                custom_type: None,
-            };
+            **expr = ast::Expr::Register { register };
         }
     }
     super::row_security::plan_filters(
@@ -2724,6 +2721,36 @@ fn resolve_compound_order_by_expr(
         "{} ORDER BY term does not match any column in the result set",
         ordinal(term_number)
     );
+}
+
+/// The 0-based index of the result column of `first_arm`, the first SELECT of
+/// a compound SELECT, that the ORDER BY term `expr` names. The term must be
+/// the name of exactly one result column, as in PostgreSQL's
+/// transformSetOperationStmt.
+fn compound_order_by_first_arm_name(
+    expr: &ast::Expr,
+    first_arm: &SelectPlan,
+    resolver: &Resolver,
+) -> Result<usize> {
+    let Some(name) = bare_name(expr) else {
+        return Err(crate::LimboError::NotSupported(
+            "invalid UNION/INTERSECT/EXCEPT ORDER BY clause".to_string(),
+        ));
+    };
+    let name = normalize_ident(resolver.schema().ident_rules(), name.as_str());
+    let mut columns_with_name = first_arm
+        .result_columns
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| column.name(&first_arm.table_references) == Some(name.as_str()))
+        .map(|(index, _)| index);
+    match (columns_with_name.next(), columns_with_name.next()) {
+        (Some(index), None) => Ok(index),
+        // FIXME(pg-engine-errors): 42702 from this text; a typed Refusal replaces it.
+        (Some(_), Some(_)) => crate::bail_parse_error!("ORDER BY \"{name}\" is ambiguous"),
+        // FIXME(pg-engine-errors): 42703 from this text; a typed Refusal replaces it.
+        (None, _) => crate::bail_parse_error!("column \"{name}\" does not exist"),
+    }
 }
 
 fn resolve_compound_order_by(

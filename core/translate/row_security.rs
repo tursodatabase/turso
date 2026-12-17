@@ -634,10 +634,7 @@ fn compute_scalar_selects_once(
                 ty: value_type.ty,
                 collation: value_type.collation,
             })),
-            None => ast::Expr::Register {
-                register,
-                custom_type: None,
-            },
+            None => ast::Expr::Register { register },
         };
         Ok(WalkControl::SkipChildren)
     })?;

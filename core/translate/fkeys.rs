@@ -2092,22 +2092,9 @@ fn generate_fk_action_stmt(
 }
 
 /// The parameter of the OLD key value of key column `i` of `fk_ref` in the
-/// WHERE clause of an action. It has the type of the value that it holds, as
-/// a trigger's OLD and NEW do: the type of the child column when the caller
-/// converts the OLD key value to the stored form of the child column (see
-/// [fire_fk_action]), and the type of the parent column otherwise. Without a
-/// type, the PostgreSQL frontend reads a parameter as an untyped literal,
-/// with the input function of the type that it is compared with.
-fn action_old_key_parameter(
-    fk_ref: &ResolvedFkRef,
-    column: &ForeignKeyColumn,
-    i: usize,
-    schema: &Schema,
-) -> Result<ast::Parameter> {
-    let custom_type = match column.key_to_child_form() {
-        Some(_) => action_parameter_type(&fk_ref.child_table, column.child_pos, schema)?,
-        None => action_parameter_type(&fk_ref.parent_table, column.parent.pos, schema)?,
-    };
+/// WHERE clause of an action. It has the type of the parent column, as a
+/// trigger's OLD and NEW have the types of their columns.
+fn action_old_key_parameter(column: &ForeignKeyColumn, i: usize) -> Result<ast::Parameter> {
     // SQL can name only a text collation, such as BINARY or NOCASE. A type
     // that has its own order, such as numeric, compares in that order, so
     // its parameter names none.
@@ -2121,7 +2108,6 @@ fn action_old_key_parameter(
 
     Ok(ast::Parameter::for_column(
         fk_param(i + 1),
-        custom_type,
         collation.as_deref(),
         column.parent.is_rowid,
     ))
@@ -2168,41 +2154,6 @@ fn fk_param(index: usize) -> std::num::NonZeroU32 {
         .ok()
         .and_then(std::num::NonZeroU32::new)
         .expect("fk parameter index must fit into NonZeroU32")
-}
-
-/// The custom type of the key column at `pos` of `table`, as a CAST names
-/// it, or None for a column without one. An action parameter of this type
-/// holds a stored key value.
-fn action_parameter_type(
-    table: &BTreeTable,
-    pos: usize,
-    schema: &Schema,
-) -> Result<Option<ast::Type>> {
-    let column = &table.columns()[pos];
-
-    let Some(custom_type) = column_custom_type_of(column, table.is_strict, schema) else {
-        return Ok(None);
-    };
-
-    // The action gives the parameter a stored key value, and a parameter
-    // holds a value as its type reads it. Only a STRUCT or UNION reads its
-    // stored values changed. Neither frontend lets such a type be a key, but
-    // a dialect with custom types can reference a column of one that has no
-    // unique index, so this is an error and not an assertion.
-    let reads_stored_values_unchanged = schema
-        .resolve_type(&column.ty_str, table.is_strict)?
-        .is_some_and(|resolved| resolved.reads_stored_values_unchanged());
-
-    if !reads_stored_values_unchanged {
-        return Err(LimboError::InternalError(format!(
-            "foreign key action cannot pass the key of {}.{} as a value of type {}, which does not read its stored values unchanged",
-            table.name.as_str(),
-            column.name,
-            column.ty_str
-        )));
-    }
-
-    Ok(Some(custom_type.type_name()))
 }
 
 /// The name of the child table's namespace, to qualify the child table of
@@ -2773,45 +2724,15 @@ where
     Ok(())
 }
 
-/// The parent key of `fk_ref` in the registers from `parent_key_start`, as a
-/// search of child rows compares it: those registers when no key column
-/// converts the key (see [ForeignKeyColumn::key_to_child_form]), or a copy
-/// whose converted columns hold values of the child types. Jumps to
-/// `no_match` when no child key is equal to the parent key.
-fn parent_key_in_child_form(
-    program: &mut ProgramBuilder,
-    fk_ref: &ResolvedFkRef,
-    parent_key_start: usize,
-    no_match: BranchOffset,
-) -> usize {
-    if !fk_ref.converts_key_to_child_form() {
-        return parent_key_start;
-    }
-
-    let ncols = fk_ref.columns.len();
-    let key = program.alloc_registers(ncols);
-    program.emit_insn(Insn::Copy {
-        src_reg: parent_key_start,
-        dst_reg: key,
-        extra_amount: ncols - 1,
-    });
-
-    for (i, column) in fk_ref.columns.iter().enumerate() {
-        if let Some(func) = column.key_to_child_form() {
-            emit_conversion_call(program, func, key + i, key + i, no_match);
-        }
-    }
-
-    key
-}
-
 /// Whether the parent's stored key is also the child's stored key, so ON UPDATE
 /// CASCADE can copy it. Holds when every child key column has the type of its
-/// parent key column. Columns without a custom type always qualify: their
-/// stored form is their value. Two columns with a custom type qualify when
-/// their declared types are the same, because a key column type reads its
-/// stored values unchanged (see [action_parameter_type]).
-fn child_key_takes_parent_stored_key(schema: &Schema, fk_ref: &ResolvedFkRef) -> bool {
+/// parent key column. Columns that are not arrays always qualify: their
+/// stored form is their value. Two array columns qualify when their declared
+/// types are the same. A child column with a type of a dialect does not
+/// qualify: the action assigns the value with the typer of its statement,
+/// as PostgreSQL's UPDATE of the action does, so that the checks of a domain
+/// of the child column run.
+fn child_key_takes_parent_stored_key(fk_ref: &ResolvedFkRef) -> bool {
     let child_bt = &fk_ref.child_table;
     let parent_bt = &fk_ref.parent_table;
 
@@ -2819,10 +2740,10 @@ fn child_key_takes_parent_stored_key(schema: &Schema, fk_ref: &ResolvedFkRef) ->
         let child_col = &child_bt.columns()[column.child_pos];
         let parent_col = &parent_bt.columns()[column.parent.pos];
 
-        match (
-            schema.column_has_custom_type(child_col, child_bt.is_strict),
-            schema.column_has_custom_type(parent_col, parent_bt.is_strict),
-        ) {
+        if child_col.value_type().is_some() {
+            return false;
+        }
+        match (child_col.is_array(), parent_col.is_array()) {
             (false, false) => true,
             (true, true) => parent_col.has_same_declared_type(child_col),
             (true, false) | (false, true) => false,
@@ -2922,85 +2843,6 @@ fn emit_child_value_in_search_form(
             Ok(dest)
         }
     }
-}
-
-/// Casts the child key value of `column` in `src` into `dest`, which can be
-/// `src`, with the dialect's cast to the type named `to` (see
-/// [ForeignKeyComparison::CastChild]).
-fn emit_child_value_cast(
-    program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    child_table: &BTreeTable,
-    column: &ForeignKeyColumn,
-    to: &str,
-    src: usize,
-    dest: usize,
-) -> Result<()> {
-    let child_column = &child_table.columns()[column.child_pos];
-    // The register holds a stored value of the child column, so the cast
-    // reads it as a value of the type of that column.
-    let custom_type = column_custom_type_of(child_column, child_table.is_strict, resolver.schema())
-        .map(|ty| Box::new(ty.type_name()));
-    let cast = Expr::Cast {
-        expr: Box::new(Expr::Register {
-            register: src,
-            custom_type,
-        }),
-        type_name: Some(cast_type(to)),
-    };
-    translate_expr(program, None, &cast, dest, resolver)?;
-    Ok(())
-}
-
-/// The type named `name`, without type modifiers, as a CAST names it.
-fn cast_type(name: &str) -> ast::Type {
-    ast::Type {
-        namespace: None,
-        name: name.to_string(),
-        size: None,
-        array_dimensions: 0,
-    }
-}
-
-/// The register that holds the parent key value of `column` in `src` in the
-/// stored form of the child column, as a search of child rows compares it
-/// (see [ForeignKeyColumn::key_to_child_form]): `src` itself, or a new
-/// register. Jumps to `no_match` when no child value is equal to it. A NULL
-/// gives NULL, so it also jumps there.
-fn emit_key_value_in_child_form(
-    program: &mut ProgramBuilder,
-    column: &ForeignKeyColumn,
-    src: usize,
-    no_match: BranchOffset,
-) -> usize {
-    let Some(func) = column.key_to_child_form() else {
-        return src;
-    };
-
-    let dest = program.alloc_register();
-    emit_conversion_call(program, func, src, dest, no_match);
-    dest
-}
-
-/// Calls the key conversion `func` on the value in `src` into `dest`, which
-/// can be `src`, and jumps to `no_match` when it gives NULL.
-fn emit_conversion_call(
-    program: &mut ProgramBuilder,
-    func: &Func,
-    src: usize,
-    dest: usize,
-    no_match: BranchOffset,
-) {
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: crate::vdbe::insn::to_u32(src),
-        dest: crate::vdbe::insn::to_u32(dest),
-        func: crate::function::FuncCtx::new(func.clone(), 1),
-    });
-    program.emit_insn(Insn::IsNull {
-        reg: dest,
-        target_pc: no_match,
-    });
 }
 
 /// Casts the child key value of `column` in `src` into `dest`, which can be

@@ -609,10 +609,6 @@ const TURSO_COLUMN_KIND_NONE: i32 = -1;
 fn column_type_kind_to_c(kind: turso_core::ColumnTypeKind) -> i32 {
     match kind {
         turso_core::ColumnTypeKind::Builtin => 0,
-        turso_core::ColumnTypeKind::Custom => 1,
-        turso_core::ColumnTypeKind::Domain => 2,
-        turso_core::ColumnTypeKind::Struct => 3,
-        turso_core::ColumnTypeKind::Union => 4,
         // `ColumnTypeKind` is `#[non_exhaustive]`; treat unknown variants as
         // "no info" rather than silently mapping them onto an existing kind.
         _ => TURSO_COLUMN_KIND_NONE,
@@ -664,13 +660,8 @@ pub extern "C" fn turso_statement_column_array_dimensions(
 }
 
 /// Get the underlying primitive type name for columns declared with a
-/// `CREATE TYPE` or `CREATE DOMAIN`. Returns one of `"INTEGER"`, `"TEXT"`,
-/// `"REAL"`, `"BLOB"`, `"NUMERIC"`.
-///
-/// Returns NULL when the declared type is a built-in primitive directly,
-/// when no type info is available, or when the column is not a direct
-/// table-column reference. The returned C string must be freed with
-/// `turso_str_deinit`.
+/// `CREATE TYPE` or `CREATE DOMAIN`. Turso has no such types, so it always
+/// returns NULL.
 #[no_mangle]
 #[signature(c)]
 pub extern "C" fn turso_statement_column_base_type(
@@ -690,8 +681,9 @@ pub extern "C" fn turso_statement_column_base_type(
     }
 }
 
-/// Classify the column's declared type: `0 = Builtin`, `1 = Custom`,
-/// `2 = Domain`, `3 = Struct`, `4 = Union`. Returns `-1` (`TURSO_COLUMN_KIND_NONE`)
+/// Classify the column's declared type: `0 = Builtin`. Turso has no custom
+/// types, so the values `1` to `4` of `turso_column_kind_t` (custom, domain,
+/// struct, union) are not returned. Returns `-1` (`TURSO_COLUMN_KIND_NONE`)
 /// when no type information is available — statement finalized, index out
 /// of bounds, or the column is not a direct table-column reference (e.g.
 /// `SELECT id + 1`).

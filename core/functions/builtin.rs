@@ -373,7 +373,7 @@ pub(crate) fn resolve_builtin_function_name(
         "fts_match" => Ok(Some(Func::Fts(FtsFunc::Match))),
         #[cfg(all(feature = "fts", not(target_family = "wasm")))]
         "fts_highlight" => Ok(Some(Func::Fts(FtsFunc::Highlight))),
-        // Test type functions (for custom type system testing)
+        // A test function that the SQLite dialect can still call
         "test_uint_encode" => Ok(Some(Func::Scalar(ScalarFunc::TestUintEncode))),
         #[cfg(feature = "test_helper")]
         "test_nondet_counter" => Ok(Some(Func::Scalar(ScalarFunc::TestNondetCounter))),
@@ -412,10 +412,6 @@ pub(crate) fn resolve_builtin_function_name(
         "record" => Ok(Some(Func::Scalar(ScalarFunc::Record))),
         // Struct/Union functions
         "struct_pack" => Ok(Some(Func::Scalar(ScalarFunc::StructPack))),
-        "struct_extract" => Ok(Some(Func::Scalar(ScalarFunc::StructExtractFunc))),
-        "union_value" => Ok(Some(Func::Scalar(ScalarFunc::UnionValueFunc))),
-        "union_tag" => Ok(Some(Func::Scalar(ScalarFunc::UnionTagFunc))),
-        "union_extract" => Ok(Some(Func::Scalar(ScalarFunc::UnionExtractFunc))),
         // Sequence functions
         "nextval" => Ok(Some(Func::Scalar(ScalarFunc::NextVal))),
         "currval" => Ok(Some(Func::Scalar(ScalarFunc::CurrVal))),

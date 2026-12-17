@@ -709,6 +709,9 @@ impl WriteSql for Stmt {
                 s.text("RETURN")?;
                 body.write_sql(s, context)
             }
+            // The text is in the frontend's syntax, which only the dialect
+            // reads.
+            Self::DialectCatalog { sql } => s.text(sql),
             Self::DropFunction {
                 if_exists,
                 functions,
@@ -1268,12 +1271,6 @@ impl WriteSql for Expr {
                 s.text("ARRAY")?;
                 s.punct("[")?;
                 comma(elements, s, context)?;
-                s.punct("]")
-            }
-            Self::Subscript { base, index } => {
-                base.write_sql(s, context)?;
-                s.punct("[")?;
-                index.write_sql(s, context)?;
                 s.punct("]")
             }
         }

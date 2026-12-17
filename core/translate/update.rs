@@ -520,17 +520,6 @@ fn prepare_update_plan(
     mark_shared_cte_materialization_requirements(&mut read_scope_tables, &mut select_subqueries);
     non_from_clause_subqueries = select_subqueries.split_off(update_subqueries_start);
 
-    let set_value_sources = if table.btree().is_some_and(|btree| btree.is_strict) {
-        set_value_sources(
-            columns.len(),
-            &read_scope_tables,
-            set_clauses.iter().map(|c| (c.column_index, &*c.expr)),
-            resolver,
-        )
-    } else {
-        Vec::new()
-    };
-
     // read_scope_tables was only used for visibility in SET clause expressions, so reconstruct
     // target_table and from_tables here.
     let target_table = read_scope_tables.joined_tables_mut().remove(0);
@@ -1074,14 +1063,7 @@ fn collect_indexes_to_update(
         set.column_index == ROWID_SENTINEL || columns[set.column_index].is_rowid_alias()
     });
     let updated_cols: Option<ColumnMask> = (!rowid_alias_used)
-        .then(|| -> crate::Result<ColumnMask> {
-            let mut updated: ColumnMask = set_clauses
-                .iter()
-                .map(|set| set.column_index)
-                .try_collect()?;
-            updated.union_with(columns_modified_by_triggers)?;
-            Ok(updated)
-        })
+        .then(|| set_clauses.iter().map(|set| set.column_index).try_collect())
         .transpose()?;
     let affected_cols = match (table.btree(), updated_cols.as_ref()) {
         (Some(bt), Some(updated)) => Some(bt.columns_affected_by_update(updated)?),

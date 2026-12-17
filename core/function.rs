@@ -1088,7 +1088,7 @@ pub enum ScalarFunc {
     ConnTxnId,
     IsAutocommit,
     SequenceWatermark,
-    // Test type functions (for custom type system testing)
+    // A test function that the SQLite dialect can still call
     TestUintEncode,
     /// Test-only: returns a monotonically increasing 64-bit integer on every
     /// evaluation. Used to verify that the planner does not deduplicate
@@ -1631,10 +1631,6 @@ impl Display for ScalarFunc {
             Self::ArrayContainsAll => "array_contains_all",
             Self::Record => "record",
             Self::StructPack => "struct_pack",
-            Self::StructExtractFunc => "struct_extract",
-            Self::UnionValueFunc => "union_value",
-            Self::UnionTagFunc => "union_tag",
-            Self::UnionExtractFunc => "union_extract",
             Self::NextVal => "nextval",
             Self::CurrVal | Self::CurrValOfComputedName => "currval",
             Self::SetVal => "setval",
@@ -1770,7 +1766,6 @@ impl ScalarFunc {
             // SQL-standard string and math extensions
             Self::Gcd | Self::Lcm | Self::Repeat => &[2],
             Self::Lpad | Self::Rpad => &[2, 3],
-            // Test functions for custom types
             Self::TestUintEncode | Self::StringReverse => &[1],
             // Built-in type functions
             Self::BooleanToInt | Self::IntToBoolean => &[1],
@@ -1800,10 +1795,6 @@ impl ScalarFunc {
             // happens at INSERT time when the value is stored into a typed column.
             // Standalone calls produce a generic record blob.
             Self::StructPack | Self::Record => &[-1],
-            Self::StructExtractFunc => &[2], // struct_extract(col, 'field')
-            Self::UnionValueFunc => &[2],    // union_value('tag', value)
-            Self::UnionTagFunc => &[1],      // union_tag(col)
-            Self::UnionExtractFunc => &[2],  // union_extract(col, 'tag')
             // Sequence functions
             Self::NextVal | Self::CurrVal | Self::CurrValOfComputedName => &[1],
             Self::SetVal => &[2, 3],
@@ -2083,8 +2074,10 @@ pub enum ReturnType {
     Real,
     Text,
     Blob,
-    /// A type created with CREATE TYPE, such as `date` or `uuid`. The function
-    /// returns the value the way reading a column of that type gives it.
+    /// A type that the function names. No built-in function declares one. A
+    /// function of a native extension can: the variant is part of
+    /// `native_ext`. The type of such a call is unknown to a query, and a
+    /// CHECK of a STRICT table reads the name as a declared type name.
     Custom(&'static str),
     /// An array. Its elements have the type of the elements of the function's
     /// array argument.

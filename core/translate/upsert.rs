@@ -7,10 +7,10 @@ use std::sync::Arc;
 use crate::ast::{self, TriggerEvent, TriggerTime, Upsert};
 
 use super::emitter::gencol::{
-    compute_generated_columns, emit_row_from_cursor, sets_custom_type_column,
+    compute_generated_columns, emit_row_from_cursor, sets_engine_array_column,
 };
 use super::emitter::new_values::{
-    emit_generated_column_type_check, emit_input_conversion, emit_stored_values, StatementValues,
+    emit_generated_column_type_check, emit_input_conversion, StatementValues,
 };
 use super::insert::column_default_expr;
 use crate::alloc::{TryClone, TursoIteratorExt};
@@ -745,15 +745,6 @@ pub(super) fn emit_upsert(
     )?;
 
     if let Some(bt) = table.btree() {
-        let sources = match bt.is_strict {
-            true => crate::translate::emitter::update::set_value_sources(
-                bt.columns().len(),
-                &do_update.tables,
-                set_pairs.iter().map(|(col_idx, expr)| (*col_idx, &**expr)),
-                resolver,
-            ),
-            false => Vec::new(),
-        };
         emit_input_conversion(
             program,
             resolver,
@@ -761,25 +752,12 @@ pub(super) fn emit_upsert(
             new_start,
             &layout,
             StatementValues::of_insert(program),
-            &sources,
         )?;
     }
     let updated_positions: ColumnMask = set_pairs
         .iter()
         .map(|(col_idx, _)| *col_idx)
         .try_collect()?;
-    // The columns that the BEFORE triggers set in NEW. The row changes them as
-    // it changes the SET columns.
-    let modified_by_triggers = match table_btree.as_deref() {
-        Some(btree_table) => columns_modified_by_triggers(
-            &relevant_before_update_triggers,
-            btree_table,
-            resolver.catalog.dialect.as_ref(),
-        )?,
-        None => ColumnMask::default(),
-    };
-    let mut changed_positions = updated_positions.clone();
-    changed_positions.union_with(&modified_by_triggers)?;
 
     // Fire BEFORE UPDATE triggers. They read and change the row before its
     // checks, as in SQLite and PostgreSQL.
@@ -790,21 +768,7 @@ pub(super) fn emit_upsert(
             .chain(std::iter::once(ctx.conflict_rowid_reg))
             .collect();
         if !relevant_before_update_triggers.is_empty() {
-            // NEW row values are in new_start registers. As in UPDATE, the row
-            // holds stored values only: emit_stored_values runs the ENCODE of
-            // the SET values, and the other columns hold the values read from
-            // the table. So the generated columns are computed in the stored
-            // form too, and a trigger reads each column of NEW as a read of
-            // the row gives it. The ENCODE of the full row after the checks
-            // below keeps a stored value as it is.
-            emit_stored_values(
-                program,
-                resolver,
-                btree_table,
-                new_start,
-                &layout,
-                StatementValues::Only(&updated_positions),
-            )?;
+            // NEW row values are in new_start registers.
             compute_new_row_generated_columns(
                 program,
                 ctx,
@@ -961,12 +925,11 @@ pub(super) fn emit_upsert(
         DmlRowForm::UserFacing,
         resolver,
     )?;
-    // When the row changes a column that has a custom type, the generated columns
-    // are computed again after ENCODE, below, and their NOT NULL checks wait for
-    // these values.
-    let computes_generated_columns_after_encode = table.btree().is_some_and(|bt| {
-        bt.is_strict && sets_custom_type_column(&bt, &changed_positions, resolver)
-    });
+    // When a SET column stores an array of the engine, the generated columns are computed
+    // again after ArrayEncode, below, and their NOT NULL checks wait for these values.
+    let computes_generated_columns_after_encode = table
+        .btree()
+        .is_some_and(|bt| bt.is_strict && sets_engine_array_column(&bt, &updated_positions));
     emit_generated_column_notnull_checks(program, ctx, new_start, &layout, |_| {
         !computes_generated_columns_after_encode
     });
@@ -976,7 +939,7 @@ pub(super) fn emit_upsert(
             // Encode ALL columns. Both non-SET columns (decoded from disk above)
             // and SET columns (user-facing values from expressions) need encoding
             // before being written to disk.
-            crate::translate::expr::emit_custom_type_encode_columns(
+            crate::translate::expr::emit_array_encode_columns(
                 program,
                 resolver,
                 bt.columns(),
@@ -987,8 +950,8 @@ pub(super) fn emit_upsert(
             )?;
 
             // The generated columns were computed from the SET values. When a SET column
-            // has a custom type, a read of the row can give other values, so compute
-            // them again from the encoded row, as a read of the row gives them.
+            // stores an array of the engine, a read of the row can give other values, so
+            // compute them again from the encoded row, as a read of the row gives them.
             if computes_generated_columns_after_encode {
                 let dml_ctx = DmlColumnContext::layout(
                     bt.columns(),
@@ -1055,12 +1018,11 @@ pub(super) fn emit_upsert(
         )?;
     }
 
-    let (mut directly_changed_cols, rowid_changed) = collect_changed_cols(table, set_pairs);
-    directly_changed_cols.union_with(&modified_by_triggers)?;
+    let (directly_changed_cols, rowid_changed) = collect_changed_cols(table, set_pairs);
 
     let affected_parent_fks = match (connection.foreign_keys_enabled(), table_btree.as_deref()) {
         (true, Some(table)) => {
-            affected_parent_fks_for_update(resolver, table, &changed_positions, upsert_namespace)?
+            affected_parent_fks_for_update(resolver, table, &updated_positions, upsert_namespace)?
         }
         _ => crate::alloc::vec![],
     };
@@ -1676,8 +1638,7 @@ fn with_rows_in_registers(
             };
             resolver.cache_expr_reg(Cow::Owned(expr), reg);
             if !keeps_collation && !column.is_rowid_alias() {
-                let mut register_column =
-                    RegisterColumn::table_column(column, is_strict, resolver.schema());
+                let mut register_column = RegisterColumn::table_column(column, is_strict);
                 register_column.collation = None;
                 resolver.register_columns.insert(reg, register_column);
             }

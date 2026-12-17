@@ -1,8 +1,8 @@
 //! The decisions of a dialect to accept or refuse a statement.
 
-use super::{CastSource, Dependent, TypeRef};
+use super::Dependent;
 use crate::namespace::NamespaceId;
-use crate::schema::{BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, TypeDef};
+use crate::schema::{BTreeTable, ForeignKeyTargetProblem, Index, Schema, Table};
 use crate::translate::expr::SelfReference;
 use crate::{ast, Connection, Result};
 
@@ -28,71 +28,22 @@ pub trait DialectChecks {
     /// relation catalog.
     fn check_capture_data_changes(&self) -> Result<()>;
 
-    /// Refuses the registered type `type_def`, with `array_dimensions` array
-    /// dimensions, as the declared type of the column `column` of a table. It
-    /// runs after the statement is known to create the column.
-    ///
-    /// PostgreSQL refuses a pseudo-type such as void or anyelement, which
-    /// types an expression and never a column. SQLite registers no such type.
-    fn check_column_type(
+    /// Checks `ty`, the type that the statement declares for parameter
+    /// `parameter` (as `PREPARE p (int) AS ...` does). Each dialect checks
+    /// the name of the type where it later finds the type.
+    fn check_declared_parameter_type(
         &self,
-        column: &str,
-        type_def: &TypeDef,
-        array_dimensions: u32,
+        schema: &Schema,
+        parameter: &ast::Parameter,
+        ty: &ast::Type,
     ) -> Result<()>;
 
-    /// Checks that a bound expression of the schema of kind `kind` gives the
-    /// same value each time it runs with the same row. `calls_not_immutable`
-    /// finds whether the expression calls a function that is not immutable.
-    /// It walks the expression, so a dialect that accepts every expression
-    /// here does not call it.
-    ///
-    /// SQLite has no check of the whole expression: the engine refuses a
-    /// function that is not deterministic where it binds the call.
-    /// PostgreSQL refuses a generated column, an index expression and an
-    /// index predicate that are not immutable (42P17), and accepts a CHECK
-    /// and a policy.
-    fn check_schema_expression_is_immutable(
-        &self,
-        kind: SelfReference,
-        calls_not_immutable: &dyn Fn() -> Result<bool>,
-    ) -> Result<()>;
-
-    /// Refuses the registered type `type_def` as the base type of a domain.
-    fn check_domain_base_type(&self, type_def: &TypeDef) -> Result<()>;
-
-    /// Checks the type of a result column of CREATE TABLE AS or SELECT INTO
-    /// before the table is created. `type_name` is the custom type of the
-    /// column, or `None` when its type is not known at that point.
-    ///
-    /// The new table types its columns with SQLite declared types, so a column
-    /// of a custom type would become a plain column that compares and accepts
-    /// values differently. SQLite has no custom types and accepts every
-    /// column. PostgreSQL refuses the statement, which PostgreSQL itself
-    /// executes with the type kept.
-    fn check_ctas_column_type(&self, column: &str, type_name: Option<&str>) -> Result<()>;
-
-    /// Called when a string literal that nothing read is compared with a value
-    /// of a registered type that is stored as a blob and converts no operand.
-    /// The engine compares the literal as written, which is text, and a blob
-    /// is never equal to text, so the comparison is false for every row. A
-    /// dialect may refuse it. A string literal in a statement is read by
-    /// [super::Dialect::choose_operator] before this, so this is reached only
-    /// for an expression that is compiled without that step.
-    fn check_string_literal_comparison(&self, type_name: &str) -> Result<()>;
-
-    /// Fails when the DEFAULT of the column `column_name` cannot be written to
-    /// a column of the type `column_type`. `cast_target` is the type that the
-    /// DEFAULT is cast to: `column_type`, or the type it is based on when it
-    /// is a domain. An error names `column_type`. `source` gives the type of
-    /// the DEFAULT.
-    fn check_column_default(
-        &self,
-        column_name: &str,
-        source: &dyn Fn() -> CastSource,
-        column_type: &TypeRef,
-        cast_target: &TypeRef,
-    ) -> Result<()>;
+    /// Refuses `name` for a new table, index, view, trigger or sequence, or
+    /// as the new name of a table. The engine calls it only for a name that starts
+    /// with a prefix that it keeps for its own objects (see
+    /// [crate::namespace::is_reserved_object_name]), and every dialect
+    /// refuses such a name. `name` is the name as the statement wrote it.
+    fn check_reserved_object_name(&self, name: &str) -> Result<()>;
 
     /// Refuses a foreign key of a new table whose target cannot be its
     /// parent key. `problem` finds what is wrong with the table or columns
@@ -108,51 +59,61 @@ pub trait DialectChecks {
         problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
     ) -> Result<()>;
 
-    /// Refuses the foreign key `fk` of the table `child` when a column of the
-    /// key has a type that cannot be compared with the type of the column of
-    /// `parent` that it references. PostgreSQL refuses such a foreign key.
-    /// SQLite accepts a foreign key whatever the types of its columns are.
+    /// Checks a query that groups its rows. `first_ungrouped` finds the
+    /// first column that the result columns, HAVING, ORDER BY and the
+    /// windows of the query read outside of an aggregate and of the GROUP BY
+    /// expressions, or None when they read no such column. It walks these
+    /// clauses, so a dialect that accepts such a column does not call it.
     ///
-    /// Core calls this in CREATE TABLE and in ALTER TABLE ADD FOREIGN KEY,
-    /// after this dialect's [Self::check_foreign_key_target] accepted the
-    /// target of the key and after the check of the REFERENCES privilege, as
-    /// PostgreSQL does. Each column of the key is a column of `child`.
-    /// `parent` is the same table as `child` when the key references its own
-    /// table. The primary key of a new table can name a column that the table
-    /// does not have: a later check reports that.
-    fn check_foreign_key_column_types(
+    /// SQLite accepts such a column and reads it from one row of the group.
+    /// PostgreSQL refuses it (check_ungrouped_columns in parse_agg.c).
+    fn check_ungrouped_columns<'a>(
         &self,
-        schema: &Schema,
-        fk: &ForeignKey,
-        child: &BTreeTable,
-        parent: &BTreeTable,
+        first_ungrouped: &dyn Fn() -> Result<Option<UngroupedColumn<'a>>>,
     ) -> Result<()>;
 
-    /// Fails when `condition` cannot be the condition of `construct`, such as
-    /// CHECK, because of its type. `condition` can also be an argument of
-    /// `construct`, such as NOT, AND or OR. `source` gives the type of
-    /// `condition` without its domains. `domain` gives the name of the domain
-    /// that is the type of `condition`, or None when its type is not a domain.
-    /// `condition_type` is the type of conditions of the schema (see
-    /// `Schema::type_of_conditions`).
+    /// Checks the column `column` of a JOIN USING, or a common column of a
+    /// NATURAL JOIN, before the join binds it. `side_with_name_twice` finds
+    /// the side of the join that gives the name to more than one column: the
+    /// left side is checked first, and a name that the left side does not
+    /// have gives None. A dialect that accepts such a join does not call it.
     ///
-    /// SQLite takes a value of any type as a condition.
-    fn check_condition_type(
+    /// SQLite joins on the first column with the name. PostgreSQL refuses
+    /// the join (42702, transformFromClauseItem in parse_clause.c).
+    fn check_join_using_column(
         &self,
-        construct: &str,
-        condition: &ast::Expr,
-        source: &dyn Fn() -> CastSource,
-        domain: &dyn Fn() -> Option<String>,
-        condition_type: &TypeRef,
+        column: &str,
+        side_with_name_twice: &dyn Fn() -> Option<JoinSide>,
     ) -> Result<()>;
 
-    /// Fails when an index key cannot have a column of the type `column_type`.
-    /// `base_type` is the type of the values of the column: `column_type`
-    /// without its domains. CREATE INDEX makes an index. The UNIQUE and PRIMARY
-    /// KEY constraints of CREATE TABLE and ALTER TABLE also make an index.
+    /// Checks a statement that names the table `table`, with the namespace
+    /// `namespace` when the statement wrote one. `is_stored_root_table`
+    /// finds whether the table is the schema table of a database, or a
+    /// stored table of the root namespace of the main database that has no
+    /// overlay. It looks the table up in the schema, so a dialect that
+    /// accepts every table does not call it.
     ///
-    /// SQLite indexes values of any type.
-    fn check_index_key_type(&self, column_type: &TypeRef, base_type: &TypeRef) -> Result<()>;
+    /// SQLite keeps the tables of the user in the root namespace, and lets a
+    /// statement read the schema table. PostgreSQL has no such relation:
+    /// tursopg keeps the tables of the user in the namespaces of their
+    /// schemas, and the root namespace has only the tables that the engine
+    /// and the frontend keep for themselves.
+    fn check_names_stored_root_table(
+        &self,
+        namespace: Option<&str>,
+        table: &str,
+        is_stored_root_table: &dyn Fn() -> bool,
+    ) -> Result<()>;
+
+    /// Called for an index expression or the expression of a generated
+    /// column that has a qualified column name such as `t.a`. `place` names
+    /// the kind of expression in the error. Name binding calls it after it
+    /// bound the names of the expression, so that an error of a name comes
+    /// first.
+    ///
+    /// SQLite refuses the expression (resolveExprStep in resolve.c).
+    /// PostgreSQL accepts it.
+    fn check_qualified_name_in_schema_expression(&self, place: &str) -> Result<()>;
 
     /// Refuses `TRUNCATE` of `table` in `namespace` because of `dependents`,
     /// the objects that depend on the table (see

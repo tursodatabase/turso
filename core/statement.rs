@@ -125,26 +125,20 @@ impl StatementOrigin {
 /// Structured type information for a result column.
 ///
 /// Returned by [`Statement::get_column_type_info`]. Surfaces the array depth
-/// and custom-type resolution that the SQLite-compat `get_column_decltype`
-/// API does not expose, and also carries the inferred-affinity result for
+/// that the SQLite-compat `get_column_decltype` API does not expose, and also carries the inferred-affinity result for
 /// computed expressions (`SELECT 1+1`, function calls in subqueries, etc.)
 /// — the consumer asks one question, the API decides which path applies.
 ///
 /// For a direct table-column reference, `declared_name` is the literal
-/// string the user wrote in CREATE TABLE (`"INTEGER"`, `"cents"`,
-/// `"VARCHAR"`), `array_dimensions` is the bracket depth, and `base_type` /
-/// `kind` carry any CREATE TYPE / CREATE DOMAIN resolution.
+/// string the user wrote in CREATE TABLE (`"INTEGER"`, `"VARCHAR"`) and
+/// `array_dimensions` is the bracket depth.
 ///
 /// For a literal (`SELECT 42`, `SELECT 'x'`, `SELECT 3.14`), `declared_name`
 /// is the primitive that matches the literal's parsed value type
 /// (`"INTEGER"`, `"TEXT"`, `"REAL"`). For a typed expression — CAST, rowid,
 /// or anything else SQLite's affinity rules can pin down — it's the
 /// inferred primitive. In both cases `array_dimensions` is `0`, `base_type`
-/// is `None`, and `kind` is [`ColumnTypeKind::Builtin`]. An expression whose
-/// type is a custom type (`CAST(x AS cents)`, `coalesce(cents_col, 0)`, a
-/// function declared to return one) is reported exactly like a column of
-/// that type: `declared_name` is the type's name, `base_type` the primitive
-/// it is stored as, and `kind` its kind. When none of these paths
+/// is `None`, and `kind` is [`ColumnTypeKind::Builtin`]. When none of these paths
 /// produces a usable primitive (binary arithmetic that SQLite refuses to
 /// propagate through, BLOB literals, NULL literals, function calls without
 /// declared return affinity), `get_column_type_info` returns `Ok(None)`
@@ -157,35 +151,18 @@ impl StatementOrigin {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ColumnTypeInfo {
-    /// The declared type name as written in CREATE TABLE — e.g. `"INTEGER"`,
-    /// `"VARCHAR"`, or the name of a `CREATE TYPE` / `CREATE DOMAIN` such as
-    /// `"cents"`. `get_column_decltype` returns it with the type's parameters.
+    /// The declared type name as written in CREATE TABLE — e.g. `"INTEGER"`
+    /// or `"VARCHAR"`. `get_column_decltype` returns it with the type's
+    /// parameters.
     pub declared_name: String,
     /// Array dimensionality: `0` for scalar columns, `1` for `INTEGER[]`,
     /// `2` for `TEXT[][]`, etc.
     pub array_dimensions: u32,
-    /// For columns whose declared type resolves to a `CREATE TYPE` or
-    /// `CREATE DOMAIN` definition, this is the underlying primitive type name
-    /// (`"INTEGER"`, `"TEXT"`, `"REAL"`, `"BLOB"`, or `"NUMERIC"`). `None`
-    /// when the declared name is a built-in primitive directly.
-    ///
-    /// Use this to distinguish "the user wrote `INTEGER`" (base_type: `None`)
-    /// from "the user wrote `cents`, which happens to be INTEGER underneath"
-    /// (base_type: `Some("INTEGER")`).
+    /// Always `None`. Only the C API `turso_statement_column_base_type`
+    /// reads it.
     pub base_type: Option<String>,
-    /// How the type writes a value as text (`Type::output`), followed through
-    /// a domain to the type it is based on.
-    pub output: Option<crate::types::TextOutput>,
-    /// Classification of the declared type. Distinguishes `BUILTIN` (the
-    /// declared name is a primitive) from the four `CREATE TYPE`/`CREATE
-    /// DOMAIN` flavours.
-    ///
-    /// This matters for callers like wire-protocol layers that need to map
-    /// a column to its native type code: a column declared as a `STRUCT`
-    /// type stores a BLOB on disk (`base_type` is `Some("BLOB")`), but the
-    /// caller usually wants to expose it as a composite/JSON type rather
-    /// than raw bytes. The `kind` field carries that distinction directly
-    /// without forcing the caller to re-query the schema.
+    /// Classification of the declared type. Only the C API
+    /// `turso_statement_column_kind` reads it.
     pub kind: ColumnTypeKind,
     /// The type that the dialect assigned to the column, such as a pg_type
     /// oid and type modifier. `None` when the dialect assigned none.
@@ -203,22 +180,6 @@ pub enum ColumnTypeKind {
     /// A SQLite-style primitive type: `INTEGER`, `TEXT`, `REAL`, `BLOB`,
     /// `NUMERIC`, `ANY`. The declared name is itself the primitive.
     Builtin,
-    /// A registered type such as `uuid`, `boolean` or `numeric`, or a type
-    /// defined with `CREATE TYPE name AS ENUM (...)`. Has an underlying
-    /// primitive (see `base_type`) and an encode pipeline.
-    Custom,
-    /// A domain defined with `CREATE DOMAIN name AS base [CHECK ...]`.
-    /// Shares an underlying primitive with its base type but adds CHECK
-    /// constraints; values are otherwise identical to the base.
-    Domain,
-    /// A composite type defined with `CREATE TYPE name AS STRUCT(...)`.
-    /// Values are stored as BLOBs containing the packed record; the
-    /// declared name carries the field schema.
-    Struct,
-    /// A tagged union defined with `CREATE TYPE name AS UNION(...)`.
-    /// Values are stored as BLOBs containing a tag and a payload; the
-    /// declared name carries the variant schema.
-    Union,
 }
 
 /// The table column that a result column reads.
@@ -1537,19 +1498,20 @@ impl Statement {
     ///
     /// This is Turso's single entry point for "what is the type of this
     /// column?" — covering both **direct table-column references** (where the
-    /// schema carries declared name, array depth, custom-type kind, and the
+    /// schema carries declared name, array depth, kind, and the
     /// resolved primitive) and **computed expressions** (which report the
     /// primitive behind the expression's type). The answer is worked out
     /// when the statement is compiled.
     ///
     /// ### Return value
     ///
-    /// - `Err(_)` when the connection is in SQLite mode, which has no
-    ///   custom types.
-    /// - `Ok(None)` when the statement is in EXPLAIN mode, when `idx` is out
+    /// - `Err(_)` when no types were worked out for the result columns of
+    ///   the statement: the statement has no typer. Each statement in
+    ///   SQLite mode is such a statement.
+    /// - `Ok(None)` for EXPLAIN and EXPLAIN QUERY PLAN.
+    /// - `Ok(None)` when `idx` is out
     ///   of bounds, when the result column has no schema column behind it
-    ///   and its value may be a blob or anything (including arithmetic on a
-    ///   custom type, whose operator decides the result), or when a join/CTE
+    ///   and its value may be a blob or anything, or when a join/CTE
     ///   reference can't be resolved.
     /// - `Ok(Some(info))` otherwise. For a table-column reference, `info`
     ///   carries the declared name verbatim; for an expression, `declared_name`

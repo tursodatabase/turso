@@ -1,7 +1,5 @@
-use super::gencol::{compute_generated_columns, emit_row_from_cursor, sets_custom_type_column};
-use super::new_values::{
-    emit_generated_column_type_check, emit_input_conversion, emit_stored_values, StatementValues,
-};
+use super::gencol::{compute_generated_columns, emit_row_from_cursor, sets_engine_array_column};
+use super::new_values::{emit_generated_column_type_check, emit_input_conversion, StatementValues};
 use super::TranslateCtx;
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::ast::{ResolveType, TriggerEvent, TriggerTime};
@@ -835,59 +833,15 @@ fn emit_update_column_values<'a>(
                         reg: rowid_set_clause_reg,
                         target_pc: None,
                     });
-                    if table_column.is_rowid_alias() {
-                        crate::translate::expr::emit_coerce_rowid(
-                            program,
-                            table_column,
-                            rowid_set_clause_reg,
-                            &t_ctx.resolver,
-                        )?;
-                    }
 
                     program.emit_null(target_reg, None);
                 } else {
-                    // Columns with custom type encode must not have their
-                    // SET expressions hoisted as constants. See the doc
-                    // comment on NoConstantOptReason::CustomTypeEncode.
-                    let has_custom_encode = t_ctx
-                        .resolver
-                        .schema()
-                        .resolve_type_unchecked(&table_column.ty_str)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|r| r.has_encode_or_coerce());
-                    program.with_target_union_type(
-                        t_ctx.resolver.schema(),
-                        &table_column.ty_str,
-                        |program| {
-                            if has_custom_encode {
-                                translate_expr_no_constant_opt(
-                                    program,
-                                    Some(table_references),
-                                    expr,
-                                    target_reg,
-                                    &t_ctx.resolver,
-                                    NoConstantOptReason::CustomTypeEncode,
-                                )
-                            } else if columns_modified_by_triggers.get(idx) {
-                                translate_expr_no_constant_opt(
-                                    program,
-                                    Some(table_references),
-                                    expr,
-                                    target_reg,
-                                    &t_ctx.resolver,
-                                    NoConstantOptReason::TriggerAssignment,
-                                )
-                            } else {
-                                translate_expr(
-                                    program,
-                                    Some(table_references),
-                                    expr,
-                                    target_reg,
-                                    &t_ctx.resolver,
-                                )
-                            }
-                        },
+                    translate_expr(
+                        program,
+                        Some(table_references),
+                        expr,
+                        target_reg,
+                        &t_ctx.resolver,
                     )?;
                     if table_column.notnull() && !skip_notnull_checks {
                         emit_notnull_constraint_check(
@@ -1014,8 +968,8 @@ fn notnull_conflict_resolution(
 /// The checks run in passes, as in INSERT: first the columns the SET clauses
 /// change, because OR REPLACE puts a column's DEFAULT in place of a NULL there,
 /// then the generated columns, once they are computed again from those values.
-/// When a SET column has a custom type, the virtual columns are checked after
-/// ENCODE instead, once they are computed from the encoded row.
+/// When a SET column stores an array of the engine, the virtual columns are
+/// checked after ArrayEncode instead, once they are computed from the encoded row.
 /// `include_column` picks the columns of the pass.
 fn emit_deferred_notnull_checks<'a>(
     program: &mut ProgramBuilder,
@@ -1208,21 +1162,11 @@ fn emit_update_insns<'a>(
         .try_collect()?;
     // The SET values hold the user's values and get ENCODEd, unless the
     // statement writes stored values, as an ON UPDATE CASCADE action does.
-    let set_user_value_columns = if program.flags.writes_stored_values() {
+    let user_value_columns = if program.flags.writes_stored_values() {
         ColumnMask::default()
     } else {
         updated_column_indices.clone()
     };
-    // A column that a BEFORE trigger sets in NEW also gets ENCODEd after the
-    // triggers, because the trigger writes a value that is not encoded. If the
-    // trigger does not set the column, the register keeps the stored value.
-    // ENCODE keeps a stored value as it is, as `UPDATE t SET c = c` needs.
-    let mut user_value_columns = set_user_value_columns.clone();
-    user_value_columns.union_with(columns_modified_by_triggers)?;
-    // The columns that the row changes: the SET columns, and the columns that
-    // BEFORE triggers set.
-    let mut changed_columns = updated_column_indices;
-    changed_columns.union_with(columns_modified_by_triggers)?;
     let updated_column_names = UpdatedColumns::SetClauses(set_clauses);
     let has_any_update_triggers = if let Some(btree_table) = target_table.table.btree() {
         has_triggers_including_temp(
@@ -1610,8 +1554,7 @@ fn emit_update_insns<'a>(
         // One entry for each column and one for the rowid.
         t_ctx.resolver.register_columns.reserve(columns.len() + 1);
         for (idx, col) in columns.iter().enumerate() {
-            let register_column =
-                RegisterColumn::table_column(col, is_strict, t_ctx.resolver.schema());
+            let register_column = RegisterColumn::table_column(col, is_strict);
             t_ctx
                 .resolver
                 .register_columns
@@ -1712,10 +1655,10 @@ fn emit_update_insns<'a>(
         }
     }
 
-    // When a SET column has a custom type, the generated columns are computed again
-    // after ENCODE, below, and their NOT NULL checks wait for these values.
+    // When a SET column stores an array of the engine, the generated columns are computed
+    // again after ArrayEncode, below, and their NOT NULL checks wait for these values.
     let computes_generated_columns_after_encode = target_table.table.btree().is_some_and(|btree| {
-        btree.is_strict && sets_custom_type_column(&btree, &user_value_columns, &t_ctx.resolver)
+        btree.is_strict && sets_engine_array_column(&btree, &user_value_columns)
     });
 
     // The generated columns were computed again above, from the values the
@@ -1803,7 +1746,7 @@ fn emit_update_insns<'a>(
     if let Some(btree_table) = target_table.table.btree() {
         if btree_table.is_strict {
             // Encode updated columns (the others are already encoded)
-            crate::translate::expr::emit_custom_type_encode_columns(
+            crate::translate::expr::emit_array_encode_columns(
                 program,
                 &t_ctx.resolver,
                 btree_table.columns(),
@@ -1813,9 +1756,10 @@ fn emit_update_insns<'a>(
                 &layout,
             )?;
 
-            // The generated columns were computed from the SET values before ENCODE. When a
-            // SET column has a custom type, a read of the row can give other values, so
-            // compute them again from the encoded row, as a read of the row gives them.
+            // The generated columns were computed from the SET values before ArrayEncode.
+            // When a SET column stores an array of the engine, a read of the row can give
+            // other values, so compute them again from the encoded row, as a read of the
+            // row gives them.
             if computes_generated_columns_after_encode {
                 let dml_ctx = DmlColumnContext::layout(
                     btree_table.columns(),
@@ -2445,9 +2389,7 @@ fn emit_update_index_and_fk_checks(
             .expect("index.where_clause was checked to be Some above");
 
             // Evaluate the partial index predicate against the NEW row image.
-            // We use emit_dml_partial_index_where which properly sets up SelfTableContext::ForDML,
-            // allowing resolve_union_from_column to find type definitions for custom type
-            // functions like union_tag() in the WHERE clause.
+            // We use emit_dml_partial_index_where which properly sets up SelfTableContext::ForDML.
             let new_where_expr = index
                 .bound_where_clause()
                 .expect("checked where clause to exist");

@@ -27,31 +27,6 @@ use super::{
 
 use crate::translate::eqp::{EqpDetail, EqpSortMethod};
 
-/// For a result column expression that is a column reference to a custom type,
-/// returns the column definition and type definition.
-fn result_column_custom_type_info<'a>(
-    expr: &ast::Expr,
-    referenced_tables: &'a TableReferences,
-    schema: &'a Schema,
-) -> Option<(
-    &'a crate::schema::Column,
-    std::sync::Arc<crate::schema::TypeDef>,
-)> {
-    if let ast::Expr::Column {
-        table: table_ref_id,
-        column,
-        ..
-    } = expr
-    {
-        let (_, table) = referenced_tables.find_table_by_internal_id(*table_ref_id)?;
-        let col = table.get_column_at(*column)?;
-        let type_def = schema.get_type_def(&col.ty_str, table.is_strict())?.clone();
-        Some((col, type_def))
-    } else {
-        None
-    }
-}
-
 // Metadata for handling ORDER BY operations
 #[derive(Debug)]
 pub struct SortMetadata {
@@ -87,22 +62,6 @@ impl EmitOrderBy {
         has_limit: bool,
         aggregates: &[Aggregate],
     ) -> Result<()> {
-        for (expr, _, _) in order_by.iter() {
-            if let Some((col, type_def)) =
-                result_column_custom_type_info(expr, referenced_tables, t_ctx.resolver.schema())
-            {
-                if col.type_ordering().is_none()
-                    && !t_ctx.resolver.schema().type_is_sortable(&type_def)
-                {
-                    crate::bail_parse_error!(
-                        "cannot ORDER BY column '{}' of type '{}': type has no order",
-                        col.name.as_str(),
-                        type_def.display_name()
-                    );
-                }
-            }
-        }
-
         let only_aggs = order_by
             .iter()
             .all(|(e, _, _)| is_orderby_agg_or_const(&t_ctx.resolver, e, aggregates));

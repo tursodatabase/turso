@@ -135,8 +135,9 @@ enum DmlColumnRegisters {
     },
 }
 
-/// Which form the registers of a row being written hold. A custom-type column
-/// holds either the value the user wrote or the value ENCODE produced.
+/// Which form the registers of a row being written hold. A column that
+/// stores an array of the engine holds either the value the user wrote or the
+/// value ArrayEncode produced.
 #[derive(Clone, Debug)]
 pub enum DmlRowForm {
     /// Every column holds the user's value, as before ENCODE in INSERT.
@@ -333,14 +334,15 @@ pub struct ProgramBuilder {
     pub parameters: Parameters,
     pub(crate) result_columns: Vec<ResultSetColumn>,
     /// What `Statement::get_column_type_info` reports for each result column.
-    /// None when no types were worked out for the statement.
+    /// None until the types are worked out: the typer of the statement gave
+    /// each result column a type.
     pub(crate) result_column_types: Option<Vec<Option<crate::statement::ColumnTypeInfo>>>,
     /// The result columns of each SELECT of a compound query, which give the type of each column
     /// together. Empty for a query that is not compound.
     pub(crate) result_column_branches: Vec<Vec<ResultSetColumn>>,
-    /// For each result column that is an array, how ResultRow writes it as text. Empty when no
+    /// Whether each result column is an array, which ResultRow writes as text. Empty when no
     /// column is an array.
-    pub(crate) result_array_decode: Vec<Option<Option<crate::types::TextOutput>>>,
+    pub(crate) result_array_decode: Vec<bool>,
     /// Bytecode instructions emitted so far.
     pub(crate) insns: Vec<Insn>,
     /// Registry of materialized CTEs, keyed by cte_id.
@@ -369,10 +371,6 @@ pub struct ProgramBuilder {
     /// Temporary cursor mappings for code that reads a source through a second cursor.
     /// A later mapping takes priority, which permits nested translation scopes.
     cursor_overrides: Vec<(CursorKey, CursorID)>,
-    /// Maps identifier names to registers for custom type encode expressions.
-    /// When set, `Expr::Id("value")` resolves to the register holding the input value,
-    /// and type parameter names resolve to registers holding their concrete values.
-    pub(crate) id_register_overrides: HashMap<String, usize>,
     /// Hash join build signatures keyed by hash table id.
     hash_build_signatures: HashMap<usize, HashBuildSignature>,
     /// Hash tables to keep open across subplans (e.g. materialization).
@@ -409,16 +407,6 @@ pub struct ProgramBuilder {
     pub(crate) next_cte_id: usize,
     /// Counter for subquery numbering in EXPLAIN QUERY PLAN output.
     next_subquery_eqp_id: usize,
-    /// Write-context for union-typed columns: tells `union_value('tag', val)`
-    /// which union TypeDef to resolve the tag against.
-    ///
-    /// Unlike read-path functions (`union_tag(col)`, `union_extract(col, 'tag')`)
-    /// which resolve the union type from the column expression they operate on,
-    /// `union_value()` constructs a *new* value — the SQL syntax doesn't reference
-    /// the target column, so the type must come from the INSERT/UPDATE/UPSERT context.
-    ///
-    /// Only [Self::with_target_union_type] changes it.
-    target_union_type: Option<Arc<crate::schema::TypeDef>>,
     /// Whether the schema this program was translated against has any
     /// materialized views at all, set once by `epilogue()`. A schema change
     /// bumps the schema cookie, which forces a reprepare (see
@@ -620,8 +608,8 @@ impl ProgramBuilderFlags {
     }
 
     #[inline]
-    /// When set, the values INSERT and UPDATE write to custom-type columns
-    /// are already stored values, so they are written without ENCODE. Set
+    /// When set, the values INSERT and UPDATE write to array columns
+    /// are already stored values, so they are written without ArrayEncode. Set
     /// for statements that copy rows, such as VACUUM's table copy and an
     /// ON UPDATE CASCADE action.
     pub(crate) const fn writes_stored_values(self) -> bool {
@@ -634,7 +622,7 @@ impl ProgramBuilderFlags {
 
     #[inline]
     /// When true, the next `emit_column` call will not bake the default value
-    /// into the Column instruction. Used for custom type columns where the default
+    /// into the Column instruction. Used for array columns where the default
     /// needs to be encoded before use.
     const fn suppress_column_default(self) -> bool {
         self.get(Self::SUPPRESS_COLUMN_DEFAULT)
@@ -1030,32 +1018,6 @@ impl ProgramBuilder {
     /// Register a materialized CTE so that subsequent references can share it via OpenDup.
     pub(crate) fn register_materialized_cte(&mut self, cte_id: usize, info: MaterializedCteInfo) {
         self.materialized_ctes.insert(cte_id, info);
-    }
-
-    /// The union type that `union_value()` resolves its tags against.
-    pub(crate) fn target_union_type(&self) -> Option<&Arc<crate::schema::TypeDef>> {
-        self.target_union_type.as_ref()
-    }
-
-    /// Runs `f` while `union_value()` resolves its tags against the type named
-    /// `type_name` in `schema`. If that type is not a union type, `union_value()`
-    /// fails in `f`. After `f`, also when `f` fails, the earlier type applies
-    /// again, because a nested `union_value()` is in an expression that can
-    /// still use the outer type.
-    pub(crate) fn with_target_union_type<T>(
-        &mut self,
-        schema: &Schema,
-        type_name: &str,
-        f: impl FnOnce(&mut Self) -> T,
-    ) -> T {
-        let union_type = schema
-            .get_type_def_unchecked(type_name)
-            .filter(|td| td.is_union())
-            .cloned();
-        let earlier = std::mem::replace(&mut self.target_union_type, union_type);
-        let result = f(self);
-        self.target_union_type = earlier;
-        result
     }
 
     /// Set the trigger conflict override. When set, all triggers fired from this program

@@ -660,8 +660,8 @@ pub struct Connection {
     /// replay) can set it.
     triggers_enabled: CompiledFlag,
     /// Whether INSERT and UPDATE statements prepared on this connection write
-    /// the values they are given to custom-type columns as stored values,
-    /// without ENCODE. Set only on the connection VACUUM builds its copy of
+    /// the values they are given to array columns as stored values, without
+    /// ArrayEncode. Set only on the connection VACUUM builds its copy of
     /// the database with, like SQLite's `DBFLAG_Vacuum`.
     writes_stored_values: CompiledFlag,
     /// Number of active top-level write statements on this connection.
@@ -969,7 +969,6 @@ impl Connection {
     fn make_temp_database_opts(&self) -> DatabaseOpts {
         DatabaseOpts::new()
             .with_views(self.db.experimental_views_enabled())
-            .with_custom_types(self.db.experimental_custom_types_enabled())
             .with_index_method(self.db.experimental_index_method_enabled())
             .with_vacuum(self.db.experimental_vacuum_enabled())
             .with_without_rowid(self.db.experimental_without_rowid_enabled())
@@ -3158,11 +3157,7 @@ impl Connection {
         self.db.experimental_index_method_enabled()
     }
 
-    pub fn experimental_custom_types_enabled(&self) -> bool {
-        self.db.experimental_custom_types_enabled()
-    }
-
-    pub fn experimental_attach_enabled(&self) -> bool {
+    pub(crate) fn experimental_attach_enabled(&self) -> bool {
         self.db.experimental_attach_enabled()
     }
 

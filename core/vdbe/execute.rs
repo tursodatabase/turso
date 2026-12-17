@@ -164,9 +164,9 @@ use crate::sync::RwLock;
 
 use super::sorter::Sorter;
 use crate::vdbe::vacuum::{
-    capture_custom_types, mirror_symbols, reject_unsupported_vacuum_auto_vacuum_mode,
-    vacuum_target_build_step, vacuum_target_opts_from_source, VacuumDbHeaderMeta,
-    VacuumTargetBuildConfig, VacuumTargetBuildContext,
+    mirror_symbols, reject_unsupported_vacuum_auto_vacuum_mode, vacuum_target_build_step,
+    vacuum_target_opts_from_source, VacuumDbHeaderMeta, VacuumTargetBuildConfig,
+    VacuumTargetBuildContext,
 };
 
 #[cfg(feature = "json")]
@@ -3083,15 +3083,9 @@ pub fn op_array_decode(
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(
-        ArrayDecode {
-            reg,
-            element_output
-        },
-        insn
-    );
+    load_insn!(ArrayDecode { reg }, insn);
 
-    decode_array_register(state, *reg, element_output, connection)?;
+    decode_array_register(state, *reg, connection)?;
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -3148,7 +3142,6 @@ pub fn op_array_element(
             index_reg,
             dest,
             inner,
-            subscript: type_subscript,
         },
         insn
     );
@@ -3183,9 +3176,6 @@ pub fn op_array_element(
             },
             Err(_) => Value::Null,
         },
-        Value::Text(text) => (*type_subscript)
-            .and_then(|element_of| element_of(text.as_str(), *subscript))
-            .map_or(Value::Null, Value::build_text),
         _ => Value::Null,
     };
 
@@ -3354,85 +3344,6 @@ pub fn op_struct_field(
         .registers
         .decode_blob_column(*src_reg, 0, *field_index, *dest)?;
 
-    state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
-}
-
-/// Pack a tag name and a value into a union blob.
-/// Format: [tag_name_len: 1 byte][tag_name: N bytes][record-format value]
-/// The tag name is embedded directly in the instruction as a String.
-pub fn op_union_pack(
-    _program: &Program,
-    state: &mut ProgramState,
-    insn: &Insn,
-    _connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(
-        UnionPack {
-            tag_index,
-            value_reg,
-            dest,
-        },
-        insn
-    );
-
-    let record =
-        ImmutableRecord::from_registers(std::slice::from_ref(&state.registers[*value_reg]), 1)?;
-    let record_bytes = record.into_payload();
-
-    // Format: [tag_index: 1 byte][record bytes]
-    let mut blob = <crate::ValueBlob as TursoVecExt<u8>>::with_capacity(1 + record_bytes.len());
-    blob.push(*tag_index);
-    blob.extend_from_slice(&record_bytes);
-    state.registers.set_value(*dest, Value::Blob(blob));
-
-    state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
-}
-
-/// Extract the tag name from a union blob as text.
-/// Format: [tag_index: 1 byte][record-format value]
-/// Looks up tag_index in tag_names to return the variant name.
-pub fn op_union_tag(
-    _program: &Program,
-    state: &mut ProgramState,
-    insn: &Insn,
-    _connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(
-        UnionTag {
-            src_reg,
-            dest,
-            tag_names
-        },
-        insn
-    );
-
-    let val = state.registers[*src_reg].get_value();
-    let tag_name = match val {
-        Value::Blob(blob) if !blob.is_empty() => {
-            let tag_index = blob[0] as usize;
-            debug_assert!(
-                tag_index < tag_names.len(),
-                "union tag index {tag_index} out of range (len={})",
-                tag_names.len()
-            );
-            tag_names.get(tag_index)
-        }
-        _ => None,
-    };
-
-    // A register that holds text keeps its buffer: copy the name into it,
-    // without first copying the name into a String that is then freed.
-    match (tag_name, &mut *state.registers.write(*dest)) {
-        (Some(name), Register::Value(Value::Text(existing))) => {
-            existing.do_extend(&name.as_str())?
-        }
-        (Some(name), register) => register.set_text(Text::new(name.clone()))?,
-        (None, register) => register.set_null(),
-    }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -3821,9 +3732,9 @@ pub fn op_result_row(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(ResultRow { start_reg, count }, insn);
-    for (column, element_output) in program.prepared.result_array_decode.iter().enumerate() {
-        if let (Some(element_output), true) = (element_output, column < *count) {
-            decode_array_register(state, *start_reg + column, element_output, connection)?;
+    for (column, is_array) in program.prepared.result_array_decode.iter().enumerate() {
+        if *is_array && column < *count {
+            decode_array_register(state, *start_reg + column, connection)?;
         }
     }
     let row = Row {
@@ -17909,7 +17820,7 @@ pub fn op_alter_column(
         .into_iter()
         .map(|qualifier| qualifier.target)
         .collect();
-    let (old_column_name, is_strict, new_column) = conn.with_schema(*db, |schema| {
+    let (old_column_name, new_column) = conn.with_schema(*db, |schema| {
         let table = schema
             .get_table(*namespace, table_name)
             .expect("table being ALTERed should be in schema");
@@ -17928,26 +17839,19 @@ pub fn op_alter_column(
                 .column_for_alter(
                     *column_index,
                     definition,
-                    schema,
-                    &*dialect,
                     crate::schema::ColumnTyping {
                         typer: conn.dialect().typer(Some(schema)),
                         search_order: &search_order,
                         // The statement checked the USAGE of its role.
                         usage_role: &crate::UsageRole::none(),
+                        primary_key_implies_not_null: conn.dialect().primary_key_implies_not_null(),
                     },
                 )
         });
-        (old_column_name, table.is_strict(), new_column)
+        (old_column_name, new_column)
     });
     let new_column = new_column.transpose()?;
     let new_name = definition.col_name.as_str().to_owned();
-    let (domain_not_null, domain_checks) = match &new_column {
-        Some(new_column) if is_strict => {
-            conn.with_schema(*db, |schema| schema.column_domain_constraints(new_column))?
-        }
-        _ => (false, crate::alloc::vec![]),
-    };
 
     let view_rewrites: Vec<(NamespaceRef, String, RewrittenView)> = if *rename {
         let target_db_name = conn.namespace_name(*db).ok_or_else(|| {
@@ -18148,10 +18052,6 @@ pub fn op_alter_column(
                                     Some(&new_name),
                                 ));
                         }
-                    }
-                    btree.check_constraints.extend(domain_checks);
-                    if domain_not_null {
-                        btree.columns_mut()[*column_index].set_notnull(true);
                     }
 
                     // The REFERENCES clauses of the new definition replace
@@ -20532,7 +20432,7 @@ fn op_vacuum_into_inner(
                 let encryption_opts = target.encryption_opts()?;
                 let source_db = connection.get_source_database(source_db_id);
                 // Mirror source feature flags to the output so schema replay
-                // can resolve custom types, generated columns, vtab modules, etc.
+                // can resolve generated columns, vtab modules, etc.
                 // A connection opens an encrypted database only with its cipher and key, so the
                 // copy of an encrypted source does not need the encryption opt-in.
                 let output_opts = vacuum_target_opts_from_source(&source_db).with_encryption(
@@ -20676,14 +20576,12 @@ fn op_vacuum_into_inner(
                 output_conn.set_reserved_bytes(reserved_bytes)?;
 
                 mirror_symbols(connection, &output_conn);
-                let source_custom_types = capture_custom_types(connection, source_db_id);
 
                 let config = VacuumTargetBuildConfig {
                     source_conn: connection.clone(),
                     escaped_schema_name: escaped_schema_name.clone(),
                     source_db_id,
                     header_meta,
-                    source_custom_types,
                     target_mvcc_enabled: source_db.mvcc_enabled(),
                     target_auto_vacuum_mode: source_auto_vacuum_mode,
                     copy_mvcc_metadata_table: false,

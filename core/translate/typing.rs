@@ -489,6 +489,23 @@ pub(crate) struct StatementTyping {
     /// code that name binding made for it. Name binding knows the tables
     /// that give the arguments their types, and the planner does not.
     aggregates: RefCell<Vec<(Expr, crate::sync::Arc<crate::dialect::DialectAggregate>)>>,
+    /// The function that the typer chose for each call that the statement
+    /// writes without a schema, with the written name and the number of
+    /// written arguments. None when the statement does not keep them: only
+    /// a statement that stores the text of its expressions does, to store
+    /// the schema of each function with it
+    /// ([crate::translate::stored_names::statement_with_call_schemas]).
+    written_calls: RefCell<Option<Vec<WrittenCall>>>,
+}
+
+/// A call that a statement writes without a schema, and what the typer
+/// resolved its name to: a function, or a type for the call form of a cast.
+#[derive(Debug, Clone)]
+pub(crate) struct WrittenCall {
+    pub(crate) name: String,
+    /// The number of arguments that the statement writes.
+    pub(crate) args: usize,
+    pub(crate) target: crate::dialect::CallTarget,
 }
 
 impl std::fmt::Debug for StatementTyping {
@@ -768,7 +785,6 @@ impl StatementTyping {
             // the value, as [ast::Typed::Param] does for a parameter.
             Expr::Register {
                 register: _register,
-                custom_type: _custom_type,
             } => Err(crate::dialect::typer::not_wired(
                 "an argument that the statement computed before",
             )),

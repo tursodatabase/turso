@@ -26,8 +26,7 @@ pub(crate) struct CatalogContext<'a> {
     attached_databases: &'a RwLock<DatabaseCatalog>,
     qualifiers: &'a crate::Qualifiers,
     non_main_schema_cache: RefCell<HashMap<usize, Arc<Schema>>>,
-    pub symbol_table: &'a SymbolTable,
-    pub enable_custom_types: bool,
+    pub(super) symbol_table: &'a SymbolTable,
     /// Schema dialect of the database being compiled against; used when a
     /// fresh placeholder schema must be constructed during resolution.
     pub dialect: Arc<dyn crate::dialect::Dialect>,
@@ -78,18 +77,6 @@ pub(super) const MAX_INLINE_DEPTH: usize = 48;
 /// about 50 ms.
 const MAX_INLINED_EXPRESSIONS: usize = 10_000;
 
-/// The clauses of a function call that only an aggregate or a window
-/// function takes.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct AggregateClauses {
-    pub distinct: bool,
-    pub order_by: bool,
-    /// The number of sort terms of WITHIN GROUP.
-    pub within_group: usize,
-    pub filter: bool,
-    pub over: bool,
-}
-
 /// Context for restricting table resolution while compiling the body of a
 /// database object (a trigger or a view). Mirrors SQLite's view/trigger
 /// schema fixer (`sqlite3FixSelect`/`DbFixer` in `src/fix.c`): unqualified
@@ -120,7 +107,6 @@ impl<'a> CatalogContext<'a> {
         attached_databases: &'a RwLock<DatabaseCatalog>,
         qualifiers: &'a crate::Qualifiers,
         symbol_table: &'a SymbolTable,
-        enable_custom_types: bool,
         dialect: Arc<dyn crate::dialect::Dialect>,
         search_path: Option<&[String]>,
     ) -> Self {
@@ -133,7 +119,6 @@ impl<'a> CatalogContext<'a> {
             qualifiers,
             non_main_schema_cache: RefCell::new(HashMap::default()),
             symbol_table,
-            enable_custom_types,
             dialect,
             database_scope: RefCell::new(None),
             has_temp_schema,
@@ -228,7 +213,6 @@ impl<'a> CatalogContext<'a> {
             qualifiers: self.qualifiers,
             non_main_schema_cache: RefCell::new(HashMap::default()),
             symbol_table: self.symbol_table,
-            enable_custom_types: self.enable_custom_types,
             dialect: self.dialect.clone(),
             database_scope: RefCell::new(self.database_scope.borrow().clone()),
             has_temp_schema: self.has_temp_schema,
@@ -254,10 +238,13 @@ impl<'a> CatalogContext<'a> {
             self.attached_databases,
             self.qualifiers,
             self.symbol_table,
-            self.enable_custom_types,
             self.dialect.get_internal_dialect(),
             None,
         )
+    }
+
+    pub fn schema(&self) -> &Schema {
+        self.schema
     }
 
     /// The typer of the dialect for the schema of the statement, which
@@ -276,15 +263,8 @@ impl<'a> CatalogContext<'a> {
         self.dialect.typer(Some(self.schema))
     }
 
-    pub fn has_temp_database(&self) -> bool {
+    pub(super) fn has_temp_database(&self) -> bool {
         self.has_temp_schema
-    }
-
-    pub fn require_custom_types(&self, feature: &str) -> Result<()> {
-        if !self.enable_custom_types {
-            crate::bail_parse_error!("{} are not supported in SQLite mode", feature);
-        }
-        Ok(())
     }
 
     pub(crate) fn with_database_scope<T>(
@@ -794,7 +774,7 @@ impl<'a> CatalogContext<'a> {
                     // new_schema only fails if built-in type SQL is malformed (programmer bug).
                     let mut schema = self
                         .dialect
-                        .new_schema(self.enable_custom_types)
+                        .new_schema()
                         .expect("built-in type definitions are malformed");
                     schema.copy_table_valued_functions(self.schema);
                     Arc::new(schema)
@@ -1348,70 +1328,6 @@ pub(super) fn count_added_expressions(added: &mut usize, count: usize, called: &
         )));
     }
     Ok(())
-}
-
-/// How many expressions `expr` is: itself and the expressions that it holds.
-fn expression_count(expr: &ast::Expr) -> Result<usize> {
-    use crate::translate::expr::{walk_expr, WalkControl};
-
-    let mut count = 0usize;
-    walk_expr(expr, &mut |_: &ast::Expr| {
-        count += 1;
-        Ok(WalkControl::Continue)
-    })?;
-    Ok(count)
-}
-
-/// How many times `body`, the body of an SQL function with
-/// `parameter_count` parameters, reads each parameter.
-fn parameter_uses(body: &ast::Expr, parameter_count: usize) -> Result<Vec<usize>> {
-    use crate::translate::expr::{walk_expr, WalkControl};
-
-    let mut uses = vec![0usize; parameter_count];
-    walk_expr(body, &mut |expr: &ast::Expr| {
-        if let ast::Expr::Parameter(parameter) = expr {
-            let position = parameter.index.get() as usize - 1;
-            crate::turso_assert!(
-                position < parameter_count,
-                "the body of an SQL function reads a parameter that the function does not have"
-            );
-            uses[position] += 1;
-        }
-        Ok(WalkControl::Continue)
-    })?;
-    Ok(uses)
-}
-
-/// Replaces each parameter in `body`, the body of an SQL function, by its
-/// argument of `args`.
-fn substitute_arguments(body: &mut ast::Expr, args: &[Cow<'_, ast::Expr>]) -> Result<()> {
-    use crate::translate::expr::{walk_expr_mut, WalkControl};
-
-    walk_expr_mut(body, &mut |expr| {
-        let ast::Expr::Parameter(parameter) = expr else {
-            return Ok(WalkControl::Continue);
-        };
-        *expr = args[parameter.index.get() as usize - 1]
-            .clone()
-            .into_owned();
-        // A variable inside the argument is a parameter of the calling
-        // statement, not of the function.
-        Ok(WalkControl::SkipChildren)
-    })?;
-    Ok(())
-}
-
-/// Who wrote a call of an SQL function, which decides whether the call
-/// needs USAGE on the namespace that qualifies the name of the function.
-#[derive(Clone, Copy)]
-pub(crate) enum WrittenCall {
-    /// The statement wrote the call, so it needs USAGE, as PostgreSQL's
-    /// LookupExplicitNamespace decides when it analyzes the statement.
-    ByStatement,
-    /// A definition that is stored, such as a column default, has the call.
-    /// PostgreSQL keeps the function it found when the definition was
-    /// created, so the call needs no USAGE.
-    InDefinition,
 }
 
 /// The `permission denied for schema` error of a role that lacks USAGE on

@@ -19,7 +19,7 @@ use crate::function::JsonFunc;
 use crate::function::{Func, FuncCtx, MathFuncArity, ScalarFunc};
 use crate::schema::{
     BTreeTable, ColDef, Column, ColumnLayout, GeneratedType, ParenthesizedJoinColumn,
-    ParenthesizedJoinColumnVisibility, Table, Type, TypeDef,
+    ParenthesizedJoinColumnVisibility, Table, Type,
 };
 use crate::sync::Arc;
 use crate::translate::expression_index::selected_expression_index;
@@ -44,20 +44,20 @@ mod affinity;
 mod arrays;
 mod binary;
 mod binding;
+pub use binding::AnalyzedExpression;
 pub use binding::SelfReference;
 pub(crate) use binding::{
-    bind_column_default, bind_self_reference, bind_stored_self_reference, bound_to_table,
-    check_sequence_namespace_usage, QueryBindContext,
+    analyze_stored_expression, bind_column_default, bind_domain_check, bind_generated_column,
+    bind_policy_subquery_value, bind_self_reference, bind_stored_generated_column,
+    bind_stored_self_reference, bound_to_table, check_column_has_type,
+    check_result_column_reads_no_aggregate, check_typed_sql_function_body, Completion, DefaultBind,
+    QueryBindContext,
 };
-pub(crate) use binding::{
-    column_dialect_type, expr_dialect_type, pure_call_place, refused_clause, typing_context,
-    validate_function_tail,
-};
+pub(crate) use binding::{pure_call_place, validate_function_tail};
 mod columns;
 mod comparison;
 mod condition;
-mod custom_type_operators;
-mod custom_types;
+mod dml_index;
 mod emission;
 pub(crate) mod expr_type;
 pub(crate) mod functions;
@@ -80,10 +80,6 @@ use columns::*;
 #[allow(unused_imports)]
 use condition::*;
 #[allow(unused_imports)]
-use custom_type_operators::*;
-#[allow(unused_imports)]
-use custom_types::*;
-#[allow(unused_imports)]
 use emission::*;
 #[allow(unused_imports)]
 use expr_type::*;
@@ -104,17 +100,10 @@ pub(crate) use affinity::{
     comparison_affinity, do_comparison_affinity, expr_data_type, get_expr_affinity,
     StorageClassMask,
 };
-pub(crate) use arrays::{
-    assert_engine_arrays, emit_array_leaf_loop, emit_custom_type_encode_columns, ArrayInput,
-};
-pub(crate) use binary::{row_value_component_expr, row_value_len};
+pub(crate) use arrays::{assert_engine_arrays, emit_array_encode_columns};
+pub(crate) use binary::row_value_component_expr;
 pub(super) use binding::bind_names_and_subqueries;
 pub use binding::{bind_and_rewrite_expr, BindScope};
-pub(crate) use binding::{
-    bind_domain_check, bind_generated_column, bind_policy_subquery_value,
-    bind_stored_generated_column, check_column_has_type, check_result_column_reads_no_aggregate,
-    check_typed_sql_function_body, Completion, DefaultBind,
-};
 pub(super) use binding::{find_unqualified_column, for_each_outer_read, lookup_unqualified_column};
 pub(crate) use columns::{emit_encoded_default, DefaultTarget};
 pub use columns::{emit_stored_column, emit_table_column};
@@ -123,19 +112,7 @@ pub(crate) use comparison::{
 };
 pub use condition::translate_condition_expr;
 pub(crate) use condition::{emit_schema_condition_flag, translate_check_constraint_jumps};
-pub(crate) use custom_type_operators::{
-    check_custom_operator, choose_aggregate_function, common_type_input, custom_operator_call,
-    emit_operator_call_on_registers, in_subquery_operator_casts, read_literal_operands,
-};
-pub(crate) use custom_types::read_untyped_operand_as;
-pub(super) use custom_types::Coerce;
-pub(crate) use custom_types::{
-    emit_coerce_rowid, emit_constraint_values_output, emit_conversion_with_params,
-    emit_dml_expr_index_value, emit_dml_partial_index_where, emit_encode_for_comparison,
-    emit_output_for_assignment, emit_output_for_other_type, emit_store_value,
-    emit_untyped_operand_store,
-};
-pub(crate) use custom_types::{runs_custom_type_function, takes_input_of_type};
+pub(crate) use dml_index::{emit_dml_expr_index_value, emit_dml_partial_index_where};
 pub use emission::{
     emit_function_call, emit_literal, process_returning_clause, ReturningBufferCtx,
 };

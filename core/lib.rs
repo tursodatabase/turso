@@ -97,8 +97,6 @@ pub mod vtab;
 #[cfg(any(feature = "fuzz", feature = "bench"))]
 pub use function::MathFunc;
 pub use function::{Deterministic, ExternalFunc, Func, ScalarFunc};
-/// The ENCODE of the built-in date and time types, also used by the PostgreSQL
-/// frontend to check input in `pg_input_is_valid`.
 /// The printf engine backing the SQL printf()/format() functions, also used
 /// by the C API's sqlite3_mprintf/sqlite3_snprintf so both share one
 /// formatting implementation.
@@ -152,12 +150,12 @@ pub(crate) use database::{DatabaseKey, RegistryEntry, DATABASE_MANAGER};
 pub use dialect::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, Catalog, CatalogApply,
     CatalogCmd, CmdContext, CmdOrigin, CreateFunction, CreateIndex, CreateMaterializedView,
-    CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView,
-    CreateVirtualTable, Dependent, DependentObject, Dialect, DialectChecks, DialectTyping,
-    DropColumn, DropFunction, DropIndex, DropSchema, DropSequence, DropTable, DropTrigger,
-    DropType, DropView, EnumLabelChange, FunctionScope, GrantedPrivilege, NewOwner, OwnerColumn,
-    RelationName, RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, SqlFunction,
-    SqlFunctionLookup, SqliteCatalog, StatementTimes, TableText, TempTriggerOfRenamedTable,
+    CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateView, CreateVirtualTable,
+    Dependent, DependentObject, Dialect, DialectCatalog, DialectChecks, DialectTyper, DropColumn,
+    DropFunction, DropIndex, DropSchema, DropSequence, DropTable, DropTrigger, DropView,
+    FunctionScope, GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn,
+    RenameTable, RewrittenTrigger, RewrittenView, SqlFunction, SqliteCatalog, StatementTimes,
+    TableText, TempTriggerOfRenamedTable,
 };
 pub use error::{
     io_error, AggregateClause, CompletionError, ConstraintKind, ConstraintViolation, DialectError,
@@ -184,15 +182,7 @@ pub use io::{
     SyscallIO, WriteCompletion, IO,
 };
 pub use namespace::{NamespaceId, NamespaceRef, Qualifier, Qualifiers};
-pub use numeric::{
-    decimal::{
-        fit_stored_numeric, format_numeric_text, numeric_arithmetic, numeric_function,
-        numeric_typmod_error, stored_numeric_from_text, stored_numeric_text, Decimal,
-        NumericFunction, NumericOperator,
-    },
-    double::Double,
-    Numeric,
-};
+pub use numeric::{double::Double, Numeric};
 pub use schema::load::{LoadQuery, LoadStep, QueryFailure, SchemaLoad};
 pub use security::roles::{SessionRole, UsageRole};
 pub use statement::{
@@ -222,7 +212,7 @@ pub use turso_macros::{
     turso_assert_unreachable, turso_debug_assert, turso_soft_unreachable,
 };
 pub use types::array_text::{
-    array_text, parse_text_array_of_texts, parse_text_array_of_texts_value, parse_text_array_value,
+    parse_text_array_of_texts, parse_text_array_of_texts_value, parse_text_array_value,
     read_text_array_of_texts, text_array_literal, ArrayTextError,
 };
 pub use types::{IOResult, Value, ValueBlob, ValueRef};

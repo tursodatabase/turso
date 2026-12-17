@@ -787,22 +787,7 @@ pub fn translate_aggregation_step(
         }
         AggFunc::Sum => step(distinct_single_arg(program, "sum")?),
         AggFunc::Total => step(distinct_single_arg(program, "total")?),
-        AggFunc::ArrayAgg => {
-            resolver.require_custom_types("Array features")?;
-            let elements_are_arrays = type_of(
-                agg_arg_source.arg_at(0),
-                &TypeEnv::new(Some(referenced_tables), resolver),
-            )
-            .is_array();
-            let col = distinct_single_arg(program, "array_agg")?;
-            let flag = ast::Expr::Literal(ast::Literal::Numeric(
-                u8::from(elements_are_arrays).to_string(),
-            ));
-            AggStepData {
-                delimiter: translate_const_arg(program, referenced_tables, resolver, &flag)?,
-                ..step(col)
-            }
-        }
+        AggFunc::ArrayAgg => return Err(resolver.refuse_removed_feature("Array features")),
         AggFunc::Mode => {
             // Planner rewrites `mode() WITHIN GROUP (ORDER BY x)` to a single arg `[x]`.
             if num_args != 1 {

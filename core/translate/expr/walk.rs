@@ -189,17 +189,15 @@ macro_rules! define_walk_expr {
                             ast::Expr::Unary(_, expr) => {
                                 stack.push(WalkItem::Expr(expr));
                             }
-                            ast::Expr::Array { .. } | ast::Expr::Subscript { .. } => {
-                                unreachable!(
-                                    "Array and Subscript are desugared into function calls \
-                                     by the parser"
-                                )
+                            ast::Expr::Array { elements } => {
+                                for element in elements.$iter().rev() {
+                                    stack.push(WalkItem::Expr(element));
+                                }
                             }
                             ast::Expr::Id(_)
                             | ast::Expr::Column { .. }
                             | ast::Expr::RowId { .. }
                             | ast::Expr::Literal(_)
-                            | ast::Expr::TypedConst { .. }
                             | ast::Expr::DoublyQualified(..)
                             | ast::Expr::Name(_)
                             | ast::Expr::Qualified(..)
@@ -439,14 +437,15 @@ pub(crate) fn for_each_child_mut(
             }
         }
         ast::Expr::FieldAccess { base, .. } => visit(base)?,
-        ast::Expr::Array { .. } | ast::Expr::Subscript { .. } => {
-            unreachable!("Array and Subscript are desugared into function calls by the parser")
+        ast::Expr::Array { elements } => {
+            for element in elements.iter_mut() {
+                visit(element)?;
+            }
         }
         ast::Expr::Id(_)
         | ast::Expr::Column { .. }
         | ast::Expr::RowId { .. }
         | ast::Expr::Literal(_)
-        | ast::Expr::TypedConst { .. }
         | ast::Expr::DoublyQualified(..)
         | ast::Expr::Name(_)
         | ast::Expr::Qualified(..)
@@ -514,26 +513,21 @@ pub fn expr_references_outer_query(expr: &ast::Expr, table_references: &TableRef
 /// expression for other rows than the original plan: more rows, or fewer
 /// rows when it stops at the first match.
 ///
-/// An operator can fail when a custom type's function runs it: `date + 1`
-/// rejects text that is not a date. `env` gives the operands' types.
+/// `env` gives the types of typed nodes.
 pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> bool {
     let mut can_fail = false;
     walk_expr(expr, &mut |expr: &ast::Expr| -> Result<WalkControl> {
-        can_fail |= runs_custom_type_function(expr, env);
         if let ast::Expr::Typed(typed) = expr {
             can_fail |= typed_node_can_fail(typed, env.typer());
-        }
-        if let ast::Expr::TypedCall { function, .. } = expr {
-            can_fail |= !env.dialect().typing().function(*function).leakproof;
         }
         // A CAST without a type name is SQLite's cast to NUMERIC, which
         // cannot fail.
         if let ast::Expr::Cast {
-            expr: operand,
             type_name: Some(type_name),
+            ..
         } = expr
         {
-            can_fail |= super::translator::cast_can_fail(operand, type_name, env);
+            can_fail |= super::translator::cast_can_fail(type_name);
         }
         if let ast::Expr::Column { table, column, .. } = expr {
             can_fail |= virtual_column_read_can_fail(*table, *column, env);
@@ -567,8 +561,7 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> b
 
 /// Return whether reading a column can fail. A virtual generated column
 /// computes its expression on each read. In a STRICT table the read then also
-/// converts the value to the type of the column and runs the ENCODE of a
-/// custom type, which can fail.
+/// converts the value to the type of the column, which can fail.
 fn virtual_column_read_can_fail(
     table_id: ast::TableInternalId,
     column: usize,

@@ -331,16 +331,11 @@ pub(crate) fn serialize_array_from_blob(
         }
         result.push('=');
     }
-    write_braces(&mut result, &view, dialect, element_output.as_ref())?;
+    write_braces(&mut result, &view, dialect)?;
     Ok(result)
 }
 
-fn write_braces(
-    result: &mut String,
-    view: &ArrayView<'_>,
-    dialect: &dyn Dialect,
-    element_output: Option<&TextOutput>,
-) -> Result<()> {
+fn write_braces(result: &mut String, view: &ArrayView<'_>, dialect: &dyn Dialect) -> Result<()> {
     result.push('{');
     let mut first = true;
     for vref in view.elements() {
@@ -351,32 +346,14 @@ fn write_braces(
         first = false;
         match (view.dimensions(), vref) {
             (2.., crate::ValueRef::Null) => result.push_str("NULL"),
-            (2.., inner) => write_braces(
-                result,
-                &ArrayView::parse(inner_array(&inner)?)?,
-                dialect,
-                element_output,
-            )?,
-            (_, vref) => write_value_ref_pg(result, &vref, dialect, element_output)?,
+            (2.., inner) => {
+                write_braces(result, &ArrayView::parse(inner_array(&inner)?)?, dialect)?
+            }
+            (_, vref) => write_value_ref_pg(result, &vref, dialect)?,
         }
     }
     result.push('}');
     Ok(())
-}
-
-/// The PostgreSQL text of the array `array`, as `array_out` writes it, with
-/// each element written by `element_output` when there is one. None when
-/// `array` is not an array.
-pub fn array_text(
-    array: &Value,
-    dialect: &dyn Dialect,
-    element_output: Option<TextOutput>,
-) -> Option<Result<String>> {
-    match array {
-        Value::Blob(blob) if blob.is_empty() => Some(Ok("{}".to_string())),
-        Value::Blob(blob) => Some(serialize_array_from_blob(blob, dialect, element_output)),
-        _ => None,
-    }
 }
 
 /// Formats texts as an array literal in the same format, such as
@@ -707,42 +684,12 @@ mod tests {
         let Value::Blob(blob) = &arr else {
             panic!("Expected Blob");
         };
-        let text = serialize_array_from_blob(
-            blob,
-            &crate::dialect::cannot_parse::DialectThatCannotParse,
-            None,
-        )
-        .unwrap();
+        let text =
+            serialize_array_from_blob(blob, &crate::dialect::cannot_parse::DialectThatCannotParse)
+                .unwrap();
         assert_eq!(text, r#"{1,hello,NULL,"X'6162'"}"#);
     }
 
-    #[test]
-    fn serialize_writes_elements_with_the_output_of_their_type() {
-        fn yes_no(value: &Value) -> Result<String> {
-            Ok(if value.exec_if(false, false) {
-                "yes"
-            } else {
-                "no"
-            }
-            .to_string())
-        }
-        let arr = encode_array(
-            DEFAULT_LOWER_BOUND,
-            &[Value::from_i64(1), Value::Null, Value::from_i64(0)],
-        )
-        .unwrap();
-        let Value::Blob(blob) = &arr else {
-            panic!("Expected Blob");
-        };
-        let dialect = crate::dialect::cannot_parse::DialectThatCannotParse;
-        let text = serialize_array_from_blob(
-            blob,
-            &dialect,
-            Some(crate::types::TextOutput::from_fn(yes_no)),
-        )
-        .unwrap();
-        assert_eq!(text, "{yes,NULL,no}");
-    }
     #[test]
     fn a_text_of_more_than_six_dimensions_is_refused_as_such() {
         let nested = |levels: usize| format!("{}1{}", "{".repeat(levels), "}".repeat(levels));

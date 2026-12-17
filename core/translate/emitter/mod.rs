@@ -224,18 +224,18 @@ pub struct RegisterColumn {
 impl RegisterColumn {
     /// A column of the table being written, with its affinity, collation and
     /// type.
-    pub fn table_column(column: &Column, is_strict: bool, schema: &Schema) -> Self {
+    pub(super) fn table_column(column: &Column, is_strict: bool) -> Self {
         Self {
             affinity: column.affinity(),
             collation: crate::translate::collate::column_collation(column),
-            column_type: column_type(column, is_strict, schema),
+            column_type: column_type(column, is_strict),
         }
     }
 
     /// NEW.x or OLD.x in a trigger. It has the collation and type of column x
     /// but, as in SQLite, no affinity unless x is the rowid alias.
     /// See https://www.sqlite.org/forum/forumpost/819f2d6627
-    pub fn trigger_row_column(column: &Column, is_strict: bool, schema: &Schema) -> Self {
+    pub(super) fn trigger_row_column(column: &Column, is_strict: bool) -> Self {
         Self {
             affinity: if column.is_rowid_alias() {
                 Affinity::Integer
@@ -243,7 +243,7 @@ impl RegisterColumn {
                 Affinity::None
             },
             collation: crate::translate::collate::column_collation(column),
-            column_type: column_type(column, is_strict, schema),
+            column_type: column_type(column, is_strict),
         }
     }
 
@@ -341,8 +341,7 @@ pub(crate) struct RowValueSubqueryColumn {
     /// Lets comparisons follow SQLite's affinity rules, as in
     /// `(SELECT text_col FROM ...) > some_numeric_expr`.
     pub(crate) affinity: Affinity,
-    /// The column's type, which decides custom-type operators: in
-    /// `d - (SELECT e FROM u)` with `e` a date, the result is a number of days.
+    /// The column's type, as `type_of` gives it for a read of the column.
     pub(crate) expr_type: ExprType,
 }
 
@@ -458,7 +457,6 @@ impl<'a> Resolver<'a> {
         attached_databases: &'a RwLock<DatabaseCatalog>,
         qualifiers: &'a crate::Qualifiers,
         symbol_table: &'a SymbolTable,
-        enable_custom_types: bool,
         dqs_dml: DoubleQuotedDml,
         dialect: Arc<dyn crate::dialect::Dialect>,
         search_path: Option<&[String]>,
@@ -472,7 +470,6 @@ impl<'a> Resolver<'a> {
             attached_databases,
             qualifiers,
             symbol_table,
-            enable_custom_types,
             dialect,
             search_path,
         );
@@ -627,13 +624,30 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// Counts a SELECT until the binder leaves its scope.
+    pub(super) fn enter_nested_query(&self) -> Result<NestedQueryGuard<'_>> {
+        let depth = self.query_nesting_depth.get();
+        if self.remaining_query_depth() == 0 {
+            return Err(query_nested_too_deeply_error());
+        }
+        self.query_nesting_depth.set(depth + 1);
+        self.required_permissions.enter_query();
+        Ok(NestedQueryGuard {
+            depth: &self.query_nesting_depth,
+            required_permissions: &self.required_permissions,
+        })
+    }
+
     /// The outermost SELECT opens a scope but does not count as nesting.
     pub(super) fn remaining_query_depth(&self) -> usize {
         ast::MAX_QUERY_DEPTH + 1 - self.fork_shared.query_nesting_depth.get()
     }
 
-    pub fn require_custom_types(&self, feature: &str) -> crate::Result<()> {
-        self.catalog.require_custom_types(feature)
+    /// The error for a feature of arrays, records or structs, which were
+    /// removed from SQLite mode. The SQLite dialect gives it for the syntax
+    /// that still parses.
+    pub(super) fn refuse_removed_feature(&self, feature: &str) -> crate::LimboError {
+        crate::LimboError::ParseError(format!("{feature} are not supported in SQLite mode"))
     }
 
     pub(crate) fn with_self_table_context<T>(

@@ -380,15 +380,7 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
                             &planner.t_ctx.resolver,
                         )?;
                         let column = &build_table.columns()[col_idx];
-                        if planner
-                            .t_ctx
-                            .resolver
-                            .schema()
-                            .get_type_def(&column.ty_str, build_table.table.is_strict())
-                            .is_none()
-                        {
-                            maybe_apply_affinity(column, payload_reg + i, planner.program);
-                        }
+                        maybe_apply_affinity(column, payload_reg + i, planner.program);
                     }
                     _ => planner.program.emit_column_or_rowid(
                         payload_source_cursor_id,

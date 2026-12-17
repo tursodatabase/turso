@@ -793,16 +793,7 @@ fn insn_to_row(
                 0,
                 format!("{} ({})", data.target, data.element_type),
             ),
-            Insn::ValueOutput { reg, .. } => (
-                "ValueOutput",
-                *reg as i64,
-                0,
-                0,
-                Value::build_text(""),
-                0,
-                String::new(),
-            ),
-            Insn::ArrayDecode { reg, .. } => (
+            Insn::ArrayDecode { reg } => (
                 "ArrayDecode",
                 *reg as i64,
                 0,
@@ -816,14 +807,13 @@ fn insn_to_row(
                 index_reg,
                 dest,
                 inner: _,
-                subscript,
             } => (
                 "ArrayElement",
                 *array_reg as i64,
                 *index_reg as i64,
                 *dest as i64,
                 Value::build_text(""),
-                subscript.is_some() as i64,
+                0,
                 String::new(),
             ),
             Insn::ArrayLength { reg, dest } => (

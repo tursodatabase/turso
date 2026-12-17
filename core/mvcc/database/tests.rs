@@ -276,43 +276,6 @@ fn row_payload_allocation_uses_passed_allocator() {
     assert_eq!(row.payload(), &[1, 2, 3]);
 }
 
-#[test]
-fn index_key_with_a_version_1_numeric_is_refused_before_it_is_ordered() {
-    let version_1 = [1u8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 15, 0, 0, 0];
-    let blob = |bytes: &[u8]| Value::Blob(crate::types::value_blob_from_slice(bytes).unwrap());
-    let version_2 = blob(&[2u8, 2, 0, 0, 0, 0, 0, 1, 0x27, 0x0f]);
-    let info = |collation| {
-        Arc::new(
-            IndexInfo::new(
-                [crate::types::KeyInfo {
-                    sort_order: crate::ast::SortOrder::Asc,
-                    collation,
-                    nulls_order: None,
-                }],
-                false,
-                1,
-                false,
-            )
-            .unwrap(),
-        )
-    };
-    let numeric = CollationSeq::Type(crate::type_ordering::TypeOrdering::numeric());
-    let key = |value: Value, collation| {
-        let record = ImmutableRecord::from_values(&[value], 1).unwrap();
-        SortableIndexKey::new_from_payload_in(record.get_payload(), info(collation), TursoAllocator)
-    };
-
-    let error = key(blob(&version_1), numeric.clone())
-        .map(|_| ())
-        .unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "Corrupt database: unsupported numeric blob version: 1"
-    );
-    assert!(key(blob(&version_1), CollationSeq::BINARY).is_ok());
-    assert!(key(version_2, numeric).is_ok());
-}
-
 #[cfg(nightly)]
 #[test]
 fn index_key_payload_allocation_uses_passed_allocator() {

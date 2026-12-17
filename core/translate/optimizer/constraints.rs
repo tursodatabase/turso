@@ -376,25 +376,12 @@ impl TableConstraints {
 /// Build the search terms for an automatic index.
 ///
 /// Terms for the same table column use the same index column.
-pub(super) fn automatic_index_terms(
+fn automatic_index_terms(
     table: &JoinedTable,
     constraints: &TableConstraints,
-    schema: &Schema,
 ) -> SmallVec<[ConstraintRef; 4]> {
     let columns = table.columns();
-    let can_use_term = |term: &Constraint| {
-        if !term.can_drive_index_seek(columns) {
-            return false;
-        }
-        let column = &columns[term
-            .table_col_pos
-            .expect("a term that can drive an index seek has a column")];
-        if schema.column_is_lossy(column, table.table.is_strict()) {
-            return false;
-        }
-        !column.index_order_differs_from_value_order(schema, table.table.is_strict())
-            || term.operator == ast::Operator::Equals.into()
-    };
+    let can_use_term = |term: &Constraint| term.can_drive_index_seek(columns);
     let usable_constraints: SmallVec<[&Constraint; 4]> = constraints
         .constraints
         .iter()
@@ -1307,13 +1294,6 @@ pub fn table_constraints_from_where_clause(
                 }
                 if let Some(table_col_pos) = constraint.table_col_pos {
                     let constrained_column = &table_reference.table.columns()[table_col_pos];
-                    if constrained_column.index_order_differs_from_value_order(
-                        schema,
-                        table_reference.table.is_strict(),
-                    ) && constraint.operator != ast::Operator::Equals.into()
-                    {
-                        continue;
-                    }
                     let idx_col_aff = constrained_column.comparison_affinity();
                     if !constraint.satisfies_index_affinity(idx_col_aff) {
                         continue;

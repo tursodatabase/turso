@@ -1,6 +1,5 @@
-//! Orders of built-in types that SQLite's comparison of the stored value cannot
-//! express: numeric, which is stored as a blob, and arrays. Every other type
-//! sorts and compares by its stored value.
+//! The orders of arrays, which SQLite's comparison of the stored value cannot
+//! express. Every other type sorts and compares by its stored value.
 //!
 //! B-trees, sorters and hash tables use these orders, so each one is total and
 //! never fails: every value has a place, including NULL and values that are
@@ -10,9 +9,6 @@
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
-use crate::numeric::decimal::{
-    numeric_check_stored, numeric_compare, numeric_compare_operands, numeric_hash,
-};
 use crate::numeric::Numeric;
 use crate::types::array_text::{parse_text_array_of_texts_value, parse_text_array_value};
 use crate::types::AsValueRef;
@@ -20,19 +16,9 @@ use crate::vdbe::array_value::ArrayValue;
 use crate::{Value, ValueRef};
 
 /// One order of a type. Two handles are equal when they refer to the same
-/// definition, or to the same enum type.
+/// definition.
 #[derive(Clone)]
-pub struct TypeOrdering(Kind);
-
-mod ranked;
-
-pub use ranked::{EnumRanks, RankSource};
-
-#[derive(Clone)]
-enum Kind {
-    Defined(&'static OrderingDef),
-    Ranked(ranked::Ranked),
-}
+pub struct TypeOrdering(&'static OrderingDef);
 
 /// How a type compares and hashes its values.
 ///
@@ -40,170 +26,61 @@ enum Kind {
 /// not of the type, and never fails. Values that compare equal hash alike.
 pub struct OrderingDef {
     pub name: &'static str,
-    pub compare: fn(ValueRef, ValueRef) -> Ordering,
-    /// Orders comparison operands. Without it, `compare` does.
-    pub compare_operands: Option<OperandComparison>,
-    /// Whether the order reads a text operand itself.
-    pub reads_text_operands: bool,
+    compare: fn(ValueRef, ValueRef) -> Ordering,
     pub hash: fn(ValueRef, &mut dyn Hasher),
 }
-
-pub type OperandComparison = fn(ValueRef, ValueRef) -> crate::Result<Ordering>;
-
-static NUMERIC_DEF: OrderingDef = OrderingDef {
-    name: "numeric",
-    compare: numeric_compare,
-    compare_operands: Some(numeric_compare_operands),
-    reads_text_operands: true,
-    hash: numeric_hash_dyn,
-};
 
 static ARRAY_DEF: OrderingDef = OrderingDef {
     name: "array",
     compare: |left, right| {
-        ArraySortKey::of(left, parse_text_array_value, false).cmp(&ArraySortKey::of(
-            right,
-            parse_text_array_value,
-            false,
-        ))
+        ArraySortKey::of(left, parse_text_array_value)
+            .cmp(&ArraySortKey::of(right, parse_text_array_value))
     },
-    compare_operands: None,
-    reads_text_operands: true,
-    hash: |value, mut state| {
-        ArraySortKey::of(value, parse_text_array_value, false).hash(&mut state)
-    },
+    hash: |value, mut state| ArraySortKey::of(value, parse_text_array_value).hash(&mut state),
 };
 
 static TEXT_ARRAY_DEF: OrderingDef = OrderingDef {
     name: "text_array",
     compare: |left, right| {
-        ArraySortKey::of(left, parse_text_array_of_texts_value, false).cmp(&ArraySortKey::of(
-            right,
-            parse_text_array_of_texts_value,
-            false,
-        ))
+        ArraySortKey::of(left, parse_text_array_of_texts_value)
+            .cmp(&ArraySortKey::of(right, parse_text_array_of_texts_value))
     },
-    compare_operands: None,
-    reads_text_operands: true,
     hash: |value, mut state| {
-        ArraySortKey::of(value, parse_text_array_of_texts_value, false).hash(&mut state)
+        ArraySortKey::of(value, parse_text_array_of_texts_value).hash(&mut state)
     },
-};
-
-static STORED_ARRAY_DEF: OrderingDef = OrderingDef {
-    name: "stored_array",
-    compare: |left, right| {
-        ArraySortKey::of(left, no_array, false).cmp(&ArraySortKey::of(right, no_array, false))
-    },
-    compare_operands: None,
-    reads_text_operands: false,
-    hash: |value, mut state| ArraySortKey::of(value, no_array, false).hash(&mut state),
-};
-
-static STORED_VECTOR_DEF: OrderingDef = OrderingDef {
-    name: "stored_vector",
-    compare: |left, right| {
-        ArraySortKey::of(left, no_array, true).cmp(&ArraySortKey::of(right, no_array, true))
-    },
-    compare_operands: None,
-    reads_text_operands: false,
-    hash: |value, mut state| ArraySortKey::of(value, no_array, true).hash(&mut state),
 };
 
 impl TypeOrdering {
-    /// The numbers of a numeric. A text operand may be `NaN` or an infinity.
-    pub const fn numeric() -> Self {
-        Self(Kind::Defined(&NUMERIC_DEF))
-    }
     /// Arrays whose elements are not texts, such as `integer[]`. An array in
     /// text form is read with numbers for its elements.
     pub const fn array() -> Self {
-        Self(Kind::Defined(&ARRAY_DEF))
+        Self(&ARRAY_DEF)
     }
     /// Arrays whose elements are texts, such as `text[]`. An array in text
     /// form is read with texts for its elements, so `{1}` and `{1.0}` differ.
     pub const fn text_array() -> Self {
-        Self(Kind::Defined(&TEXT_ARRAY_DEF))
-    }
-    /// Arrays whose type reads text itself, such as `int2vector`.
-    pub const fn stored_array() -> Self {
-        Self(Kind::Defined(&STORED_ARRAY_DEF))
-    }
-    /// Like [Self::stored_array], but a shorter array is less than a longer one,
-    /// as for `oidvector`.
-    pub const fn stored_vector() -> Self {
-        Self(Kind::Defined(&STORED_VECTOR_DEF))
+        Self(&TEXT_ARRAY_DEF)
     }
 
     pub const fn new(def: &'static OrderingDef) -> Self {
-        Self(Kind::Defined(def))
-    }
-
-    /// Whether a comparison under this order takes its operands as they are,
-    /// without converting them to the affinity of the column. The labels of
-    /// an enum type are texts that can look like numbers.
-    pub const fn compares_operands_unconverted(&self) -> bool {
-        matches!(self.0, Kind::Ranked(_))
+        Self(def)
     }
 
     /// The name EXPLAIN shows for the order.
     pub const fn name(&self) -> &'static str {
-        match &self.0 {
-            Kind::Defined(def) => def.name,
-            Kind::Ranked(_) => "ranked",
-        }
-    }
-
-    /// Whether the order reads a text operand itself.
-    pub const fn reads_text_operands(&self) -> bool {
-        match &self.0 {
-            Kind::Defined(def) => def.reads_text_operands,
-            Kind::Ranked(_) => false,
-        }
+        self.0.name
     }
 
     pub fn compare(&self, left: ValueRef, right: ValueRef) -> Ordering {
-        match &self.0 {
-            Kind::Defined(def) => (def.compare)(left, right),
-            Kind::Ranked(ranked) => ranked.compare(left, right),
-        }
-    }
-
-    /// Orders the two sides of a comparison operator, such as `n = 'abc'`.
-    /// Unlike [Self::compare], it fails when a numeric is compared with a
-    /// value that is not a number, as in PostgreSQL. The other orders never
-    /// fail.
-    pub fn compare_operands(&self, left: ValueRef, right: ValueRef) -> crate::Result<Ordering> {
-        match &self.0 {
-            Kind::Defined(OrderingDef {
-                compare_operands: Some(compare),
-                ..
-            }) => compare(left, right),
-            _ => Ok(self.compare(left, right)),
-        }
+        (self.0.compare)(left, right)
     }
 
     pub fn hash<H: Hasher>(&self, value: ValueRef, mut state: &mut H) {
-        match &self.0 {
-            Kind::Defined(def) => (def.hash)(value, &mut state),
-            Kind::Ranked(ranked) => ranked.hash(value, &mut state),
-        }
+        (self.0.hash)(value, &mut state)
     }
 
     fn address(&self) -> *const () {
-        match &self.0 {
-            Kind::Defined(def) => std::ptr::from_ref(*def).cast(),
-            Kind::Ranked(ranked) => ranked.address(),
-        }
-    }
-
-    /// Fails for a stored value that the type cannot read and so cannot order.
-    pub fn check_stored(&self, value: ValueRef) -> crate::Result<()> {
-        if *self == Self::numeric() {
-            numeric_check_stored(value)
-        } else {
-            Ok(())
-        }
+        std::ptr::from_ref(self.0).cast()
     }
 }
 
@@ -241,14 +118,6 @@ impl std::fmt::Debug for TypeOrdering {
     }
 }
 
-fn numeric_hash_dyn(value: ValueRef, mut state: &mut dyn Hasher) {
-    numeric_hash(value, &mut state)
-}
-
-fn no_array(_: &str) -> Option<ArrayValue> {
-    None
-}
-
 /// NULL first; then arrays, element by element, then shorter first, then by
 /// lower bound; then any other value in SQLite's order.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -259,13 +128,8 @@ enum ArraySortKey<'a> {
 }
 
 impl<'a> ArraySortKey<'a> {
-    /// `parse_text` reads an array in text form, and `length_first` compares
-    /// the lengths of two arrays before their elements.
-    fn of(
-        value: ValueRef<'a>,
-        parse_text: fn(&str) -> Option<ArrayValue>,
-        length_first: bool,
-    ) -> Self {
+    /// `parse_text` reads an array in text form.
+    fn of(value: ValueRef<'a>, parse_text: fn(&str) -> Option<ArrayValue>) -> Self {
         let array = match value {
             ValueRef::Null => return Self::Null,
             ValueRef::Blob(blob) => ArrayValue::decode(blob).ok(),
@@ -274,9 +138,7 @@ impl<'a> ArraySortKey<'a> {
         };
         match array {
             Some(array) => match (array.leaves(), array.shape()) {
-                (Ok(leaves), Ok(shape)) => {
-                    Self::Elements(ArrayElements(array, leaves, shape, length_first))
-                }
+                (Ok(leaves), Ok(shape)) => Self::Elements(ArrayElements(array, leaves, shape)),
                 _ => Self::Other(value),
             },
             None => Self::Other(value),
@@ -308,7 +170,7 @@ impl Hash for ArraySortKey<'_> {
 /// by length, then by the number of dimensions, then by lower bound. A NULL element is greater than any other
 /// element and equal to another NULL. Other elements compare in SQLite's
 /// order.
-struct ArrayElements(ArrayValue, Vec<Value>, Vec<(i32, usize)>, bool);
+struct ArrayElements(ArrayValue, Vec<Value>, Vec<(i32, usize)>);
 
 impl PartialEq for ArrayElements {
     fn eq(&self, other: &Self) -> bool {
@@ -463,60 +325,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn stored_array_order_does_not_read_text() {
-        assert_order(
-            &TypeOrdering::stored_array(),
-            &[
-                &[Value::Null],
-                &[array_with_bound(0, &[-1])],
-                &[array_with_bound(0, &[1, 2])],
-                &[array_with_bound(0, &[3])],
-                &[array_with_bound(0, &[300])],
-                &[Value::from_text("1 2")],
-            ],
-        );
-        assert!(!TypeOrdering::stored_array().reads_text_operands());
-    }
-
-    #[test]
-    fn stored_vector_order_compares_the_length_first() {
-        assert_order(
-            &TypeOrdering::stored_vector(),
-            &[
-                &[Value::Null],
-                &[array_with_bound(0, &[300])],
-                &[array_with_bound(0, &[1, 2])],
-                &[array_with_bound(0, &[1, 3])],
-                &[array_with_bound(0, &[1, 1, 1])],
-                &[Value::from_text("1 2")],
-            ],
-        );
-        assert!(!TypeOrdering::stored_vector().reads_text_operands());
-    }
-
-    #[test]
-    fn numeric_order_is_the_numeric_types_order() {
-        assert_order(
-            &TypeOrdering::numeric(),
-            &[
-                &[Value::Null],
-                &[int(-1)],
-                &[
-                    Value::from_text("1.5"),
-                    Value::from_text("1.50"),
-                    Value::from_f64(1.5),
-                ],
-                &[Value::from_text("abc")],
-            ],
-        );
-    }
-
     static BY_SIZE: OrderingDef = OrderingDef {
         name: "by_size",
         compare: |left, right| size_of(left).cmp(&size_of(right)),
-        compare_operands: None,
-        reads_text_operands: true,
         hash: |value, mut state| size_of(value).hash(&mut state),
     };
 
@@ -537,7 +348,7 @@ mod tests {
     fn an_order_made_from_a_definition_compares_and_hashes_with_it() {
         let ordering = TypeOrdering::new(&BY_SIZE);
         assert_eq!(ordering.name(), "by_size");
-        assert_ne!(ordering, TypeOrdering::numeric());
+        assert_ne!(ordering, TypeOrdering::array());
         assert_eq!(ordering, TypeOrdering::new(&BY_SIZE));
         assert_order(
             &ordering,

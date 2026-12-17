@@ -206,7 +206,7 @@ macro_rules! expect_arguments_max {
 /// `$reg_names` is a comma-separated list of identifiers bound to allocated
 /// registers for the corresponding arg indices.
 ///
-/// Used by: ArrayElement, ArraySetElement, UnionTag, UnionExtract, UnionValue.
+/// Used by: ArraySetElement.
 macro_rules! translate_fixed_insn {
     ($program:expr, $referenced_tables:expr, $resolver:expr, $args:expr, $dest:expr,
      [$($reg_name:ident <- $idx:expr),+], $insn_expr:expr) => {{

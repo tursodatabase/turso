@@ -440,7 +440,6 @@ fn new_resolver<'a>(
         connection.attached_databases(),
         qualifiers,
         syms,
-        connection.experimental_custom_types_enabled(),
         connection.get_dqs_dml().into(),
         if is_engine_statement {
             connection.dialect().get_internal_dialect()
@@ -606,6 +605,7 @@ fn analyze_statement(
             | ast::Stmt::Grant(_)
             | ast::Stmt::CreateFunction { .. }
             | ast::Stmt::DropFunction { .. }
+            | ast::Stmt::DialectCatalog { .. }
             | ast::Stmt::Delete { .. }
             | ast::Stmt::DropIndex { .. }
             | ast::Stmt::DropTable { .. }
@@ -749,13 +749,6 @@ fn translate_statement(
                         resolver,
                     )
                 };
-            }
-            if connection.experimental_custom_types_enabled() {
-                program.result_column_types = Some(result_column_types::result_column_types(
-                    &program.result_columns,
-                    &program.table_references,
-                    resolver,
-                ));
             }
         }
     }
@@ -913,13 +906,10 @@ fn translate_other_statement(
 ) -> Result<()> {
     match *stmt {
         ast::Stmt::AlterTable(alter) => {
-            translate_alter_table(alter, resolver, program, connection, input)?;
+            translate_alter_table(alter, resolver, program, connection, input, stored_names)?;
         }
-        ast::Stmt::AlterType { type_name, body } => {
-            if !connection.experimental_custom_types_enabled() {
-                bail_parse_error!("Custom types are not supported in SQLite mode");
-            }
-            schema::translate_alter_type(&type_name, &body, resolver, connection, program)?
+        ast::Stmt::AlterType { .. } => {
+            bail_parse_error!("Custom types are not supported in SQLite mode");
         }
         ast::Stmt::Analyze { name } => translate_analyze(name, resolver, program)?,
         ast::Stmt::Attach { expr, db_name, key } => {
@@ -1072,72 +1062,14 @@ fn translate_other_statement(
         } => user_function::translate_drop_function(
             if_exists, &functions, resolver, program, connection,
         )?,
-        ast::Stmt::CreateType {
-            if_not_exists,
-            type_name,
-            body,
-        } => {
-            if !connection.experimental_custom_types_enabled() {
-                bail_parse_error!("Custom types are not supported in SQLite mode");
-            }
-            schema::translate_create_type(
-                &type_name,
-                &body,
-                if_not_exists,
-                resolver,
-                connection,
-                program,
-            )?
+        ast::Stmt::DialectCatalog { sql } => {
+            user_function::translate_dialect_catalog(&sql, resolver, program, connection)?
         }
-        ast::Stmt::CreateDomain {
-            if_not_exists,
-            domain_name,
-            base_type,
-            default,
-            not_null,
-            constraints,
-        } => {
-            if !connection.experimental_custom_types_enabled() {
-                bail_parse_error!("Custom types are not supported in SQLite mode");
-            }
-            schema::translate_create_domain(
-                &domain_name,
-                &base_type,
-                not_null,
-                &constraints,
-                default,
-                if_not_exists,
-                resolver,
-                connection,
-                program,
-            )?
-        }
-        ast::Stmt::DropType {
-            if_exists,
-            type_name,
-        } => {
-            if !connection.experimental_custom_types_enabled() {
-                bail_parse_error!("Custom types are not supported in SQLite mode");
-            }
-            schema::translate_drop_type(
-                &type_name, if_exists, false, resolver, connection, program,
-            )?
-        }
-        ast::Stmt::DropDomain {
-            if_exists,
-            domain_name,
-        } => {
-            if !connection.experimental_custom_types_enabled() {
-                bail_parse_error!("Custom types are not supported in SQLite mode");
-            }
-            schema::translate_drop_type(
-                &domain_name,
-                if_exists,
-                true,
-                resolver,
-                connection,
-                program,
-            )?
+        ast::Stmt::CreateType { .. }
+        | ast::Stmt::CreateDomain { .. }
+        | ast::Stmt::DropType { .. }
+        | ast::Stmt::DropDomain { .. } => {
+            bail_parse_error!("Custom types are not supported in SQLite mode");
         }
         ast::Stmt::Pragma { .. } => {
             bail_parse_error!("PRAGMA statement cannot be evaluated in a nested context")
@@ -1252,6 +1184,7 @@ fn stmt_kind(stmt: &ast::Stmt) -> &'static str {
         ast::Stmt::Grant(_) => "grant",
         ast::Stmt::CreateFunction { .. } => "create_function",
         ast::Stmt::DropFunction { .. } => "drop_function",
+        ast::Stmt::DialectCatalog { .. } => "dialect_catalog",
         ast::Stmt::Delete { .. } => "delete",
         ast::Stmt::Detach { .. } => "detach",
         ast::Stmt::DropIndex { .. } => "drop_index",

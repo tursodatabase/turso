@@ -3633,7 +3633,7 @@ pub(super) fn query_output_columns(
         }
         column.set_array_dimensions(dimensions);
         column.set_collation(Some(text_collation));
-        column.set_type_ordering(type_ordering(&result_type, resolver.schema()));
+        column.set_type_ordering(type_ordering(&result_type));
         column_types.try_push(result_type)?;
     }
     Ok((columns, column_types))

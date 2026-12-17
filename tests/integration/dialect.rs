@@ -15,12 +15,7 @@ use turso_core::security::roles::SessionRole;
 use turso_core::storage::database::DatabaseFile;
 use turso_core::sync::atomic::AtomicUsize;
 use turso_core::sync::atomic::Ordering;
-use turso_core::type_ordering::{EnumRanks, RankSource, TypeOrdering};
-use turso_core::types::Conversion;
-use turso_core::types::EnumValue;
 use turso_core::types::IOResultOr;
-use turso_core::types::Order;
-use turso_core::types::Type;
 use turso_core::vdbe::Register;
 use turso_core::ConnectOpts;
 use turso_core::Connection;
@@ -57,55 +52,6 @@ const TEST_KEYWORD: &str = "TEST_ANSWER";
 struct TestDialect {
     parse_calls: AtomicUsize,
     statement_parse_calls: AtomicUsize,
-}
-
-impl TestDialect {
-    /// The type of a column declared INT.
-    const TYPED: turso_core::ast::DialectType = turso_core::ast::DialectType {
-        id: turso_core::ast::TypeId(1),
-        modifier: turso_core::ast::TypeMod::NONE,
-    };
-    /// The id of extension function test_max.
-    const MAX: turso_core::ast::FunctionId = turso_core::ast::FunctionId(7);
-    /// An id that no function is registered under.
-    const UNREGISTERED: turso_core::ast::FunctionId = turso_core::ast::FunctionId(8);
-}
-
-/// test_max(a, b): the larger of two integers.
-#[derive(Debug)]
-struct TestMax;
-
-impl turso_core::native_ext::ScalarFunction for TestMax {
-    type Call = TestMax;
-
-    fn create_call(&self) -> Result<Self::Call> {
-        Ok(TestMax)
-    }
-}
-
-impl turso_core::native_ext::ScalarCall for TestMax {
-    type Output = Value;
-
-    fn step(
-        &mut self,
-        _context: &turso_core::dialect::ScalarFuncContext<'_>,
-        args: &[Register],
-    ) -> IOResultOr<Value> {
-        // test_max is strict, as TestDialect::is_strict says.
-        if args
-            .iter()
-            .any(|arg| matches!(arg.get_value(), Value::Null))
-        {
-            return Ok(IOResult::Done(Value::Null));
-        }
-        let integer = |register: &Register| match register.get_value() {
-            Value::Numeric(Numeric::Integer(value)) => *value,
-            value => panic!("test_max reads integers, not {value:?}"),
-        };
-        Ok(IOResult::Done(Value::from_i64(
-            integer(&args[0]).max(integer(&args[1])),
-        )))
-    }
 }
 
 #[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
@@ -1933,6 +1879,244 @@ fn alter_table_rename_column_decodes_dialect_formatted_sql() {
     conn.close().unwrap();
 }
 
+/// ALTER TABLE gives the stored text of a table to the dialect that wrote
+/// it, and stores the text that the dialect gives back. The text of
+/// [OwnTextDialect] keeps the spaces of the statement, which the printer of
+/// the engine does not write, and the dialect refuses that printer. Each
+/// statement changes the text that the statement before it stored, so the
+/// table in the schema holds the new text too. A later open reads the table
+/// from that text.
+#[test]
+fn alter_table_changes_stored_text_that_the_dialect_wrote_through_the_dialect() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let open = || {
+        open_db(&io, "dialect-own-text.db", Arc::new(OwnTextDialect))
+            .unwrap()
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap()
+    };
+    let stored_sql = |conn: &Arc<Connection>, table: &str| {
+        let rows = conn
+            .prepare(format!(
+                "SELECT sql FROM sqlite_schema WHERE name = '{table}'"
+            ))
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{table}");
+        rows[0][0].to_string().trim_matches('\'').to_string()
+    };
+    {
+        let conn = open();
+        conn.execute("CREATE TABLE t (  a  INTEGER,  b  TEXT )")
+            .unwrap();
+        conn.execute("CREATE TABLE other (  b  TEXT )").unwrap();
+        for (alter, table, sql) in [
+            (
+                "ALTER TABLE t RENAME COLUMN b TO c",
+                "t",
+                "own text: CREATE TABLE t (  a  INTEGER,  c  TEXT )",
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN d INTEGER",
+                "t",
+                "own text: CREATE TABLE t (  a  INTEGER,  c  TEXT, d INTEGER )",
+            ),
+            (
+                "ALTER TABLE t RENAME TO u",
+                "u",
+                "own text: CREATE TABLE u (  a  INTEGER,  c  TEXT, d INTEGER )",
+            ),
+            (
+                "ALTER TABLE u ADD COLUMN e TEXT",
+                "u",
+                "own text: CREATE TABLE u (  a  INTEGER,  c  TEXT, d INTEGER, e TEXT )",
+            ),
+        ] {
+            conn.execute(alter)
+                .unwrap_or_else(|error| panic!("{alter}: {error}"));
+            assert_eq!(stored_sql(&conn, table), sql, "{alter}");
+        }
+        assert_eq!(
+            stored_sql(&conn, "other"),
+            "own text: CREATE TABLE other (  b  TEXT )"
+        );
+        // The dialect has no text for a column with a new definition.
+        let error = conn
+            .execute("ALTER TABLE u ALTER COLUMN e TO e INTEGER")
+            .unwrap_err();
+        assert!(matches!(error, LimboError::NotSupported(_)), "{error}");
+        conn.execute("INSERT INTO u VALUES (1, 'x', 2, 'y')")
+            .unwrap();
+        conn.close().unwrap();
+    }
+    let conn = open();
+    assert_eq!(
+        conn.prepare("SELECT a, c, d, e FROM u")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap(),
+        vec![vec![
+            Value::from_i64(1),
+            Value::build_text("x"),
+            Value::from_i64(2),
+            Value::build_text("y")
+        ]]
+    );
+    conn.close().unwrap();
+}
+
+/// A dialect that stores a table in its own syntax: the text of the
+/// statement that made the table, after a prefix. The dialect changes that
+/// text for ALTER TABLE, and has no text for a syntax tree of the engine.
+struct OwnTextDialect;
+
+impl OwnTextDialect {
+    const PREFIX: &'static str = "own text: ";
+}
+
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+impl Dialect for OwnTextDialect {
+    fn name(&self) -> &'static str {
+        "own-text-test"
+    }
+
+    fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
+        SqliteDialect.parse_internal(sql)
+    }
+
+    fn parse_table_sql(
+        &self,
+        _schema: &turso_core::schema::Schema,
+        sql: &str,
+        root_page: i64,
+    ) -> Result<StoredTable> {
+        let own = sql.strip_prefix(Self::PREFIX);
+        let mut table = BTreeTable::from_stored_sql(self, own.unwrap_or(sql), root_page, false)?;
+        if own.is_some() {
+            table.dialect_sql = Some(sql.into());
+        }
+        Ok(StoredTable::Table(Box::new(table)))
+    }
+
+    fn parse_table_sql_ast(&self, sql: &str) -> Result<Stmt> {
+        let sql = sql.strip_prefix(Self::PREFIX).unwrap_or(sql);
+        turso_core::dialect::parse_table_sql_ast(self, sql)
+    }
+
+    fn table_sql_for_replay(&self, sql: &str) -> Result<String> {
+        let sql = sql.strip_prefix(Self::PREFIX).unwrap_or(sql);
+        turso_core::dialect::table_sql_for_replay(self, sql)
+    }
+
+    fn format_table_sql(
+        &self,
+        input: &str,
+        _tbl_name: &QualifiedName,
+        _body: &CreateTableBody,
+    ) -> Result<String> {
+        Ok(format!("{}{input}", Self::PREFIX))
+    }
+
+    fn format_rewritten_table_sql(&self, _stmt: &Stmt) -> Result<String> {
+        Err(LimboError::InternalError(
+            "the engine printed a table that the dialect stores in its own syntax".to_string(),
+        ))
+    }
+
+    fn rewrite_stored_table_sql(
+        &self,
+        sql: &str,
+        change: &TableChange<'_>,
+    ) -> Result<StoredRewrite> {
+        let Some(own) = sql.strip_prefix(Self::PREFIX) else {
+            return Ok(StoredRewrite::ByEngine);
+        };
+        let is_table = |table: &str| own.starts_with(&format!("CREATE TABLE {table} "));
+        let rewritten = match *change {
+            TableChange::RenameTable { from, to } if is_table(from) => own.replacen(from, to, 1),
+            TableChange::RenameColumn { table, from, to } if is_table(table) => {
+                own.replacen(&format!(" {from} "), &format!(" {to} "), 1)
+            }
+            TableChange::RenameTable { .. } | TableChange::RenameColumn { .. } => {
+                return Ok(StoredRewrite::Unchanged)
+            }
+            TableChange::Alter { statement, .. } => {
+                let (_, column) = statement
+                    .split_once("ADD COLUMN ")
+                    .expect("the test adds columns only");
+                format!("{}, {column} )", own.strip_suffix(" )").unwrap())
+            }
+        };
+        Ok(StoredRewrite::Text(format!("{}{rewritten}", Self::PREFIX)))
+    }
+
+    fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
+        turso_core::dialect::resolve_builtin_function(name, arg_count)
+    }
+}
+
+/// The engine reads the text that a dialect gives for a change of its stored
+/// text before a row stores it. A statement whose new text the dialect
+/// cannot read fails, and the table keeps the text that a later open reads.
+#[test]
+fn alter_table_does_not_store_text_that_the_dialect_cannot_read() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let open = || {
+        open_db(
+            &io,
+            "dialect-unreadable-rewrite.db",
+            Arc::new(UnreadableRewriteDialect),
+        )
+        .unwrap()
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap()
+    };
+    let stored_sql = "SELECT sql FROM sqlite_schema WHERE name = 't'";
+    let text = Value::build_text("own text: CREATE TABLE t (  a  INTEGER,  b  TEXT )");
+    {
+        let conn = open();
+        conn.execute("CREATE TABLE t (  a  INTEGER,  b  TEXT )")
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 'x')").unwrap();
+        for alter in [
+            "ALTER TABLE t RENAME TO u",
+            "ALTER TABLE t RENAME COLUMN b TO c",
+            "ALTER TABLE t ADD COLUMN d TEXT",
+            "ALTER TABLE t DROP COLUMN b",
+        ] {
+            assert!(conn.execute(alter).is_err(), "{alter}");
+            assert_eq!(first_column(&conn, stored_sql), [text.clone()], "{alter}");
+        }
+        conn.close().unwrap();
+    }
+    let conn = open();
+    assert_eq!(first_column(&conn, stored_sql), [text]);
+    assert_eq!(
+        first_column(&conn, "SELECT b FROM t"),
+        [Value::build_text("x")]
+    );
+    conn.close().unwrap();
+}
+
+/// [OwnTextDialect], but each change of a stored text gives text that the
+/// dialect cannot read.
+struct UnreadableRewriteDialect;
+
+#[turso_macros::delegate(to = OwnTextDialect)]
+impl Dialect for UnreadableRewriteDialect {
+    fn rewrite_stored_table_sql(
+        &self,
+        sql: &str,
+        _change: &TableChange<'_>,
+    ) -> Result<StoredRewrite> {
+        Ok(match sql.strip_prefix(OwnTextDialect::PREFIX) {
+            Some(_) => StoredRewrite::Text(format!("{}CREATE TABLE", OwnTextDialect::PREFIX)),
+            None => StoredRewrite::ByEngine,
+        })
+    }
+}
+
 #[test]
 fn registry_rejects_dialect_mismatch() {
     let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
@@ -2195,92 +2379,8 @@ impl Dialect for NamespacesAndOwnBuilderDialect {
         true
     }
 
-    fn schema_builder(
-        &self,
-        enable_custom_types: bool,
-    ) -> Result<turso_core::schema::SchemaBuilder> {
-        turso_core::schema::builtin::schema_builder(self.ident_rules(), enable_custom_types)
-    }
-}
-
-#[test]
-fn schema_has_at_most_one_type_of_conditions() {
-    let builder = || {
-        turso_core::schema::builtin::schema_builder(
-            turso_core::schema::ident::SqliteIdentRules::get(),
-            true,
-        )
-        .unwrap()
-        .builtin_type(&Truth)
-    };
-    assert!(builder().unwrap().builtin_type(&Truth).is_ok());
-    let Err(error) = builder().unwrap().builtin_type(&Verdict) else {
-        panic!("a second type of conditions was accepted");
-    };
-    assert!(
-        error
-            .to_string()
-            .contains("truth and verdict are both the type of conditions"),
-        "{error}"
-    );
-}
-
-/// The type of conditions: it stores the integers 1 and 0 as they are.
-#[derive(Debug)]
-struct Truth;
-
-impl Type for Truth {
-    fn name(&self) -> &str {
-        "truth"
-    }
-
-    fn params(&self) -> Vec<turso_core::ast::TypeParam> {
-        vec![value_param("integer")]
-    }
-
-    fn base(&self) -> &str {
-        "integer"
-    }
-
-    fn is_type_of_conditions(&self) -> bool {
-        true
-    }
-
-    fn order(&self) -> Order {
-        Order::Stored
-    }
-}
-
-/// A second type of conditions, which a schema refuses.
-#[derive(Debug)]
-struct Verdict;
-
-impl Type for Verdict {
-    fn name(&self) -> &str {
-        "verdict"
-    }
-
-    fn params(&self) -> Vec<turso_core::ast::TypeParam> {
-        vec![value_param("integer")]
-    }
-
-    fn base(&self) -> &str {
-        "integer"
-    }
-
-    fn is_type_of_conditions(&self) -> bool {
-        true
-    }
-
-    fn order(&self) -> Order {
-        Order::Stored
-    }
-}
-
-fn value_param(ty: &str) -> turso_core::ast::TypeParam {
-    turso_core::ast::TypeParam {
-        name: "value".to_string(),
-        ty: Some(ty.to_string()),
+    fn schema_builder(&self) -> Result<turso_core::schema::SchemaBuilder> {
+        turso_core::schema::builtin::schema_builder(self.ident_rules())
     }
 }
 
@@ -2295,10 +2395,6 @@ struct DialectWithCatalog<C> {
 impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
     fn name(&self) -> &'static str {
         "catalog-test"
-    }
-
-    fn requires_custom_types(&self) -> bool {
-        true
     }
 
     fn catalog(&self) -> &dyn turso_core::Catalog {
@@ -2415,22 +2511,6 @@ impl turso_core::Catalog for NotesCommands {
                     .lock()
                     .unwrap()
                     .push(format!("create virtual table {}", table.name));
-            }
-            turso_core::CatalogCmd::CreateType(ty) => {
-                let sql = match ty.sql {
-                    turso_core::TypeText::Literal(sql) => sql.to_string(),
-                    turso_core::TypeText::Register(reg) => format!("built in r[{reg}]"),
-                };
-                self.commands
-                    .lock()
-                    .unwrap()
-                    .push(format!("create type {}: {sql}", ty.name));
-            }
-            turso_core::CatalogCmd::DropType(ty) => {
-                self.commands
-                    .lock()
-                    .unwrap()
-                    .push(format!("drop type {}", ty.name));
             }
             // The catalog of SQLite stores no namespaces, so this catalog
             // gives the namespace its id and stores nothing.
@@ -2682,50 +2762,6 @@ fn the_catalog_gets_a_new_virtual_table() {
 }
 
 #[test]
-fn the_catalog_gets_new_and_dropped_types_and_domains() {
-    let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let dialect = Arc::new(DialectWithCatalog {
-        catalog: NotesCommands {
-            commands: commands.clone(),
-        },
-        namespaces: false,
-    });
-    let options = OpenOptions::new(dialect);
-    let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
-    let conn = db
-        .connect(ConnectOpts::new(SessionRole::Superuser))
-        .unwrap();
-
-    conn.execute("CREATE TYPE cents AS ENUM ('a', 'b')")
-        .unwrap();
-    conn.execute("CREATE DOMAIN positive AS integer CHECK (value > 0)")
-        .unwrap();
-    conn.execute("DROP TYPE cents").unwrap();
-    conn.execute("DROP DOMAIN positive").unwrap();
-
-    let commands = commands.lock().unwrap();
-    let names: Vec<&str> = commands
-        .iter()
-        .map(|command| command.split(':').next().unwrap())
-        .collect();
-    assert_eq!(
-        names,
-        [
-            "create type cents",
-            "create type positive",
-            "drop type cents",
-            "drop type positive"
-        ]
-    );
-    assert!(commands[0].contains("CREATE TYPE cents"), "{}", commands[0]);
-    assert!(
-        commands[1].contains("CREATE DOMAIN positive"),
-        "{}",
-        commands[1]
-    );
-}
-
-#[test]
 fn the_catalog_gets_a_new_schema_and_a_dropped_schema() {
     let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
     let dialect = Arc::new(DialectWithCatalog {
@@ -2871,222 +2907,6 @@ fn a_dialect_that_keeps_nan_sorts_and_groups_all_nans_alike() {
         assert_eq!(rows.len(), if all_rows { 4 } else { 2 }, "{sql}: {rows:?}");
         assert_eq!(rows[0][0], Value::from_f64(f64::INFINITY), "{sql}");
         assert!(rows[1..].iter().all(|row| row[0].is_nan()), "{sql}: {rows:?}");
-    }
-}
-
-const LABEL_IDS: [(&str, i64); 3] = [("a", 30), ("b", 10), ("c", 20)];
-
-/// A type that stores the id of a label and sorts by the order of a
-/// definition that lists some of the labels `a`, `b` and `c`.
-#[derive(Debug)]
-struct Labelled(TypeOrdering);
-
-impl Type for Labelled {
-    fn name(&self) -> &str {
-        "labelled"
-    }
-
-    fn params(&self) -> Vec<turso_core::ast::TypeParam> {
-        vec![value_param("text")]
-    }
-
-    fn base(&self) -> &str {
-        "integer"
-    }
-
-    fn encode(&self) -> Option<Conversion> {
-        Some(Conversion::Function(|value, _params| {
-            let id = LABEL_IDS
-                .iter()
-                .find(|(label, _)| value.to_string() == *label)
-                .map(|(_, id)| *id);
-            id.map(Value::from_i64)
-                .ok_or_else(|| LimboError::Constraint(format!("{value} is not a label")))
-        }))
-    }
-
-    fn order(&self) -> Order {
-        Order::Own(self.0.clone())
-    }
-}
-
-/// A dialect with the type `labelled`, whose order is that of `ordering`.
-struct LabelledDialect(TypeOrdering);
-
-#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
-impl Dialect for LabelledDialect {
-    fn name(&self) -> &'static str {
-        "labelled"
-    }
-
-    fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
-        SqliteDialect.parse_internal(sql)
-    }
-
-    fn requires_custom_types(&self) -> bool {
-        true
-    }
-
-    fn schema_builder(
-        &self,
-        enable_custom_types: bool,
-    ) -> Result<turso_core::schema::SchemaBuilder> {
-        turso_core::schema::builtin::schema_builder(self.ident_rules(), enable_custom_types)?
-            .builtin_type(&Labelled(self.0.clone()))
-    }
-}
-
-fn labelled_order(ranks: &turso_core::type_ordering::EnumRanks, labels: &[&str]) -> TypeOrdering {
-    let values: Vec<EnumValue> = LABEL_IDS
-        .iter()
-        .filter(|(label, _)| labels.contains(label))
-        .map(|(label, id)| EnumValue {
-            id: *id,
-            label: label.to_string(),
-        })
-        .collect();
-    ranks.order(1, &values, RankSource::Added).unwrap()
-}
-
-fn labels(conn: &Arc<Connection>, sql: &str) -> Vec<String> {
-    first_column(conn, sql)
-        .iter()
-        .map(|value| match value {
-            Value::Numeric(Numeric::Integer(id)) => LABEL_IDS
-                .iter()
-                .find(|(_, label_id)| label_id == id)
-                .map(|(label, _)| label.to_string())
-                .unwrap(),
-            other => other.to_string(),
-        })
-        .collect()
-}
-
-#[test]
-fn a_ranked_order_sorts_and_compares_by_position_and_survives_a_new_label() {
-    let ranks = EnumRanks::default();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("ranked.db");
-    let open = |order: TypeOrdering| {
-        crate::common::TempDatabase::builder()
-            .with_db_path(&path)
-            .with_dialect(Arc::new(LabelledDialect(order)))
-            .build()
-    };
-
-    {
-        let db = open(labelled_order(&ranks, &["a", "c"]));
-        let conn = db.connect_limbo();
-        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v labelled) STRICT")
-            .unwrap();
-        conn.execute("CREATE INDEX t_v ON t (v)").unwrap();
-        conn.execute("CREATE TABLE u (v labelled) STRICT").unwrap();
-        conn.execute("CREATE UNIQUE INDEX u_v ON u (v)").unwrap();
-        conn.execute("INSERT INTO t VALUES (1, 'c'), (2, 'a'), (3, 'c'), (4, 'a'), (5, NULL)")
-            .unwrap();
-        conn.execute("INSERT INTO u VALUES ('c'), ('a')").unwrap();
-        assert_eq!(
-            labels(&conn, "SELECT v FROM t INDEXED BY t_v ORDER BY v, id"),
-            ["", "a", "a", "c", "c"]
-        );
-        conn.close().unwrap();
-    }
-
-    let db = open(labelled_order(&ranks, &["a", "b", "c"]));
-    let conn = db.connect_limbo();
-    conn.execute("INSERT INTO t VALUES (6, 'b'), (7, 'b')")
-        .unwrap();
-    conn.execute("INSERT INTO u VALUES ('b')").unwrap();
-    assert!(conn
-        .execute("INSERT INTO u VALUES ('b')")
-        .unwrap_err()
-        .to_string()
-        .contains("UNIQUE"));
-
-    assert_eq!(
-        labels(&conn, "SELECT v FROM t ORDER BY v, id"),
-        ["", "a", "a", "b", "b", "c", "c"]
-    );
-    assert_eq!(
-        labels(&conn, "SELECT v FROM t INDEXED BY t_v ORDER BY v DESC, id"),
-        ["c", "c", "b", "b", "a", "a", ""]
-    );
-    assert_eq!(
-        labels(&conn, "SELECT v FROM u INDEXED BY u_v ORDER BY v"),
-        ["a", "b", "c"]
-    );
-    for (condition, expected) in [
-        ("v = 'b'", vec![6, 7]),
-        ("v < 'b'", vec![2, 4]),
-        ("v >= 'b'", vec![1, 3, 6, 7]),
-        ("v BETWEEN 'a' AND 'b'", vec![2, 4, 6, 7]),
-        ("v IN ('a', 'c')", vec![1, 2, 3, 4]),
-    ] {
-        let expected: Vec<Vec<i64>> = expected.into_iter().map(|id| vec![id]).collect();
-        assert_eq!(
-            integers(
-                &conn,
-                &format!("SELECT id FROM t WHERE {condition} ORDER BY id")
-            ),
-            expected,
-            "{condition}"
-        );
-        assert_eq!(
-            integers(
-                &conn,
-                &format!("SELECT id FROM t INDEXED BY t_v WHERE {condition} ORDER BY id")
-            ),
-            expected,
-            "{condition} through the index"
-        );
-    }
-    assert_eq!(
-        labels(&conn, "SELECT v FROM t GROUP BY v ORDER BY v"),
-        ["", "a", "b", "c"]
-    );
-    assert_eq!(
-        integers(&conn, "SELECT count(*) FROM (SELECT DISTINCT v FROM t)"),
-        vec![vec![4]]
-    );
-    assert_eq!(
-        integers(
-            &conn,
-            "SELECT t.id FROM t JOIN u ON t.v = u.v WHERE u.v = 'b' ORDER BY t.id"
-        ),
-        vec![vec![6], vec![7]]
-    );
-    assert_eq!(
-        first_column(&conn, "PRAGMA integrity_check"),
-        [Value::build_text("ok")]
-    );
-    conn.close().unwrap();
-}
-
-/// Text that is stored in upper case and read with a question mark after it.
-#[derive(Debug)]
-struct Loud;
-
-impl Type for Loud {
-    fn name(&self) -> &str {
-        "loud"
-    }
-
-    fn params(&self) -> Vec<turso_core::ast::TypeParam> {
-        vec![value_param("text")]
-    }
-
-    fn base(&self) -> &str {
-        "text"
-    }
-
-    fn encode(&self) -> Option<Conversion> {
-        Some(Conversion::Function(|value, _params| {
-            Ok(Value::build_text(value.to_string().to_uppercase()))
-        }))
-    }
-
-    fn order(&self) -> Order {
-        Order::Stored
     }
 }
 
@@ -8795,9 +8615,37 @@ fn typer_runs_recursive_ctes() {
             "WITH RECURSIVE r(n, i) AS (SELECT n, 1 FROM e WHERE a = 2 UNION ALL SELECT n, i + 1 FROM r WHERE i < 2) SELECT n, i FROM r",
             &["-1|1", "-1|2"],
         );
+        // The engine runs the recursive query for each row and not for each
+        // step, so these give other rows than in PostgreSQL.
+        assert_not_supported(
+            &conn,
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT DISTINCT n + 1 FROM r WHERE n < 3) SELECT n FROM r",
+            "DISTINCT in the recursive term of a recursive query",
+        );
+        // The dialect refuses an aggregate function in the recursive query
+        // with its own error. An aggregate function of a subquery is not
+        // one of the recursive query.
+        let error = conn
+            .prepare("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT sum(n) FROM r WHERE n < 3) SELECT n FROM r")
+            .err()
+            .map(|error| error.to_string());
+        assert_eq!(
+            error.as_deref(),
+            Some("aggregate functions are not allowed in a recursive query's recursive term")
+        );
         check(
             "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + (SELECT count(*) FROM e WHERE a < 2) FROM r WHERE n < 3) SELECT n FROM r",
             &["1", "2", "3"],
+        );
+        assert_not_supported(
+            &conn,
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3 GROUP BY n) SELECT n FROM r",
+            "GROUP BY or a window function in the recursive term of a recursive query",
+        );
+        assert_not_supported(
+            &conn,
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3 UNION ALL SELECT n + 2 FROM r WHERE n < 3) SELECT n FROM r",
+            "a recursive query whose recursive term is a set operation",
         );
         assert_not_supported(
             &conn,
@@ -8805,6 +8653,65 @@ fn typer_runs_recursive_ctes() {
             "ORDER BY in a recursive query is not implemented",
         );
     }
+}
+
+/// A dialect can give the names of a WITH clause without RECURSIVE only to
+/// the queries after each query. The own name of a query and the name of a
+/// later query are then names of tables, or of queries of a WITH clause
+/// around this one.
+#[test]
+fn plain_with_query_sees_only_the_queries_before_it() {
+    let (_dialect, _db, conn) = typed_db("plain_with_query_sees_only_the_queries_before_it.db");
+    conn.execute("CREATE TABLE x (n INTEGER)").unwrap();
+    conn.execute("INSERT INTO x VALUES (10), (20)").unwrap();
+    conn.execute("CREATE TABLE b (v INTEGER)").unwrap();
+    conn.execute("INSERT INTO b VALUES (7)").unwrap();
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    // The query reads the table of its own name.
+    check(
+        "WITH x AS (SELECT n + 1 AS n FROM x) SELECT n FROM x",
+        &["11", "21"],
+    );
+    // The first query reads the table `b`, and the statement reads the
+    // query `b`.
+    check(
+        "WITH a AS (SELECT v FROM b), b AS (SELECT 1 AS v) SELECT a.v, b.v FROM a, b",
+        &["7|1"],
+    );
+    // No table has the name, so the query has nothing to read.
+    for sql in [
+        "WITH y(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM y WHERE n < 3) SELECT n FROM y",
+        "WITH a AS (SELECT v FROM c), c AS (SELECT 1 AS v) SELECT v FROM a",
+    ] {
+        let error = conn.prepare(sql).err().map(|error| error.to_string());
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|error| error.contains("no such table")),
+            "{sql}: {error:?}"
+        );
+    }
+    // With RECURSIVE each query sees all queries of the clause.
+    check(
+        "WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM x WHERE n < 3) SELECT n FROM x",
+        &["1", "2", "3"],
+    );
+    check(
+        "WITH RECURSIVE a AS (SELECT v FROM b), b AS (SELECT 1 AS v) SELECT v FROM a",
+        &["1"],
+    );
+    // The name of a later query is the name of a query of the WITH clause
+    // around this one, before it is the name of a table.
+    check(
+        "WITH b AS (SELECT 5 AS v) SELECT av, bv FROM (WITH a AS (SELECT v FROM b), b AS (SELECT 6 AS v) SELECT a.v AS av, b.v AS bv FROM a, b) s",
+        &["5|6"],
+    );
+    // A query that reads an earlier query of the same name in the clause
+    // around it: the second `x` is the first one.
+    check(
+        "WITH x AS (SELECT 1 AS n) SELECT n FROM (WITH x AS (SELECT n + 1 AS n FROM x) SELECT n FROM x) s",
+        &["2"],
+    );
 }
 
 /// The engine makes the result list of a join in parentheses again after the
@@ -8882,6 +8789,99 @@ fn typer_types_a_copy_of_an_alias_with_a_subquery() {
         "SELECT a, (SELECT u.a FROM t u WHERE u.a + t.a = 4) AS k FROM t ORDER BY k",
         &["3|1", "2|2", "1|3"],
     );
+}
+
+/// A dialect can let a term of the ORDER BY of a compound SELECT be only the
+/// number of a result column, or the name of one result column of the first
+/// SELECT. The engine then looks at no other SELECT and at no collation of
+/// its own.
+#[test]
+fn compound_order_by_names_a_column_of_the_first_select() {
+    let (_dialect, _db, conn) =
+        typed_table_db("compound_order_by_names_a_column_of_the_first_select.db");
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check(
+        "SELECT a AS x FROM t UNION ALL SELECT 0 AS y ORDER BY x",
+        &["0", "1", "2", "3"],
+    );
+    check(
+        "SELECT a AS x FROM t UNION ALL SELECT 0 AS y ORDER BY 1 DESC",
+        &["3", "2", "1", "0"],
+    );
+    for (sql, error) in [
+        // The name of a column of the second SELECT.
+        (
+            "SELECT a AS x FROM t UNION ALL SELECT 0 AS y ORDER BY y",
+            "column \"y\" does not exist",
+        ),
+        // The name of the table column, which the result column does not have.
+        (
+            "SELECT a AS x FROM t UNION ALL SELECT 0 ORDER BY a",
+            "column \"a\" does not exist",
+        ),
+        (
+            "SELECT a AS x, a AS x FROM t UNION ALL SELECT 0, 0 ORDER BY x",
+            "ORDER BY \"x\" is ambiguous",
+        ),
+        (
+            "SELECT a AS x FROM t UNION ALL SELECT 0 ORDER BY x + 1",
+            "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+        ),
+        (
+            "SELECT b AS x FROM t UNION ALL SELECT 'q' ORDER BY x COLLATE nocase",
+            "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+        ),
+    ] {
+        let found = typed_error(&conn, sql).to_string();
+        assert!(found.contains(error), "{sql}: {found}");
+    }
+}
+
+/// A dialect can refuse a JOIN USING whose column name is the name of two
+/// columns of one side of the join. The engine counts the columns that the
+/// side gives to the query: a column that an earlier USING merged is one.
+#[test]
+fn dialect_refuses_a_using_name_that_one_side_has_twice() {
+    let (_dialect, _db, conn) =
+        typed_table_db("dialect_refuses_a_using_name_that_one_side_has_twice.db");
+    conn.execute("CREATE TABLE u (a INTEGER, c INTEGER)")
+        .unwrap();
+    conn.execute("INSERT INTO u VALUES (1, 10), (3, 30)")
+        .unwrap();
+    let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
+    check("SELECT a, c FROM t JOIN u USING (a)", &["1|10", "3|30"]);
+    // The first USING merges `a`, so the left side of the second join has it
+    // one time.
+    check(
+        "SELECT a FROM t JOIN u USING (a) JOIN u AS v USING (a)",
+        &["1", "3"],
+    );
+    for (sql, side) in [
+        (
+            "SELECT 1 FROM t JOIN (SELECT 1 AS a, 2 AS a) s USING (a)",
+            "Right",
+        ),
+        (
+            "SELECT 1 FROM (SELECT 1 AS a, 2 AS a) s JOIN t USING (a)",
+            "Left",
+        ),
+        (
+            "SELECT 1 FROM t JOIN u ON t.a = u.a JOIN u AS v USING (a)",
+            "Left",
+        ),
+        (
+            "SELECT 1 FROM t JOIN (u JOIN u AS v ON u.a = v.a) USING (a)",
+            "Right",
+        ),
+        (
+            "SELECT 1 FROM (SELECT 1 AS a, 2 AS a) s NATURAL JOIN t",
+            "Left",
+        ),
+    ] {
+        let found = typed_error(&conn, sql).to_string();
+        let expected = format!("USING column a is two times on the {side} side");
+        assert!(found.contains(&expected), "{sql}: {found}");
+    }
 }
 
 /// ORDER BY in an aggregate call gives the rows of each group to the code of
@@ -10459,6 +10459,196 @@ fn typer_does_not_get_the_update_of_sqlite_schema_of_alter_table() {
     // The typer of the dialect types the new column: `%` of the test
     // dialect puts the digits of its operands one after the other.
     assert_eq!(typed_rows(&conn, "SELECT d % 2 FROM u WHERE a = 3"), ["42"]);
+}
+
+/// A dialect whose tables named `w...` wait for its state (see
+/// [StoredTable::Wait]). Its catalog has one step, which puts the state in
+/// the schema and, when `loads_pending_tables` is set, loads the tables
+/// that wait.
+struct DialectThatMakesTablesWait {
+    catalog: CatalogWithAState,
+}
+
+impl DialectThatMakesTablesWait {
+    const PREFIX: &'static str = "/* waits */ ";
+
+    fn new(loads_pending_tables: bool) -> Self {
+        Self {
+            catalog: CatalogWithAState {
+                loads_pending_tables,
+            },
+        }
+    }
+}
+
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
+impl Dialect for DialectThatMakesTablesWait {
+    fn name(&self) -> &'static str {
+        "waits-test"
+    }
+
+    fn catalog(&self) -> &dyn turso_core::Catalog {
+        &self.catalog
+    }
+
+    fn parse_table_sql(
+        &self,
+        schema: &turso_core::schema::Schema,
+        sql: &str,
+        root_page: i64,
+    ) -> Result<StoredTable> {
+        let Some(sql) = sql.strip_prefix(Self::PREFIX) else {
+            return turso_sqlite::SqliteDialect.parse_table_sql(schema, sql, root_page);
+        };
+        if schema.dialect_schema.is_none() {
+            return Ok(StoredTable::Wait);
+        }
+        Ok(StoredTable::Table(Box::new(BTreeTable::from_stored_sql(
+            self, sql, root_page, false,
+        )?)))
+    }
+
+    fn parse_table_sql_ast(&self, sql: &str) -> Result<Stmt> {
+        let sql = sql.strip_prefix(Self::PREFIX).unwrap_or(sql);
+        turso_core::dialect::parse_table_sql_ast(self, sql)
+    }
+
+    fn table_sql_for_replay(&self, sql: &str) -> Result<String> {
+        let sql = sql.strip_prefix(Self::PREFIX).unwrap_or(sql);
+        turso_core::dialect::table_sql_for_replay(self, sql)
+    }
+
+    fn format_table_sql(
+        &self,
+        input: &str,
+        tbl_name: &QualifiedName,
+        _body: &CreateTableBody,
+    ) -> Result<String> {
+        if tbl_name.name.as_str().starts_with('w') {
+            return Ok(format!("{}{input}", Self::PREFIX));
+        }
+        Ok(input.to_string())
+    }
+}
+
+struct CatalogWithAState {
+    loads_pending_tables: bool,
+}
+
+impl turso_core::Catalog for CatalogWithAState {
+    fn emit(
+        &self,
+        program: &mut turso_core::ProgramBuilder,
+        ctx: &turso_core::CmdContext<'_>,
+        cmd: &turso_core::CatalogCmd<'_>,
+    ) -> Result<()> {
+        turso_core::SqliteCatalog.emit(program, ctx, cmd)
+    }
+
+    fn load_steps(&self) -> Vec<Box<dyn turso_core::LoadStep>> {
+        vec![Box::new(StoresTheState {
+            loads_pending_tables: self.loads_pending_tables,
+        })]
+    }
+}
+
+/// A step with no statement: it puts the state of the dialect in the
+/// schema, then loads the tables that wait for it.
+struct StoresTheState {
+    loads_pending_tables: bool,
+}
+
+impl turso_core::LoadStep for StoresTheState {
+    fn next_query(
+        &mut self,
+        load: &mut turso_core::SchemaLoad,
+    ) -> Result<Option<turso_core::LoadQuery>> {
+        if load.schema().dialect_schema.is_none() {
+            assert!(
+                !load.schema().has_table(turso_core::NamespaceId::ROOT, "w"),
+                "the table waits for the state"
+            );
+            load.schema_mut()?.dialect_schema = Some(Arc::new(()));
+            if self.loads_pending_tables {
+                load.load_pending_tables()?;
+            }
+        }
+        Ok(None)
+    }
+
+    fn row(&mut self, _load: &mut turso_core::SchemaLoad, _row: &turso_core::Row) -> Result<()> {
+        unreachable!("the step has no statement")
+    }
+}
+
+/// A table that waits for the state of the dialect is loaded with its
+/// index, its place among the tables, and the view that reads it, when
+/// the step of the dialect loads it.
+#[test]
+fn a_table_that_waits_for_the_state_of_the_dialect_is_loaded_by_its_step() {
+    let db = Database::open_file(
+        Arc::new(MemoryIO::new()),
+        ":memory:",
+        Arc::new(DialectThatMakesTablesWait::new(true)),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE a (x)").unwrap();
+    conn.execute("CREATE TABLE w (x)").unwrap();
+    conn.execute("CREATE INDEX wi ON w (x)").unwrap();
+    conn.execute("CREATE TABLE z (x)").unwrap();
+    conn.execute("CREATE VIEW v AS SELECT x FROM w").unwrap();
+    conn.execute("INSERT INTO w VALUES (1)").unwrap();
+
+    conn.force_reparse_schema_without_publish().unwrap();
+
+    let schema = conn.current_schema();
+    let order = |name: &str| {
+        schema
+            .get_btree_table(turso_core::NamespaceId::ROOT, name)
+            .unwrap()
+            .schema_order
+    };
+    assert!(order("a") < order("w") && order("w") < order("z"));
+    assert_eq!(
+        schema
+            .get_indices(turso_core::NamespaceId::ROOT, "w")
+            .map(|index| index.name.as_str().to_string())
+            .collect::<Vec<_>>(),
+        ["wi"]
+    );
+    let mut stmt = conn.prepare("SELECT x FROM v").unwrap();
+    assert_eq!(
+        stmt.run_collect_rows().unwrap(),
+        vec![vec![Value::from_i64(1)]]
+    );
+}
+
+/// When the step of the dialect does not load the tables that wait, the
+/// load fails: the schema would miss them.
+#[test]
+fn a_load_fails_when_a_table_still_waits_at_its_end() {
+    let db = Database::open_file(
+        Arc::new(MemoryIO::new()),
+        ":memory:",
+        Arc::new(DialectThatMakesTablesWait::new(false)),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE w (x)").unwrap();
+
+    let error = conn.force_reparse_schema_without_publish().unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("the dialect loaded no state for the tables that wait for it"),
+        "{error}"
+    );
 }
 
 /// A statement that the engine writes for itself has the rules of the

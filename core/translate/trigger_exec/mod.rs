@@ -187,37 +187,30 @@ struct TriggerSubprogramContext<'a> {
     /// Sparse parameter allocator (allocates on demand during AST rewrite)
     param_alloc: RefCell<ParamAllocator<'a>>,
     table: Arc<BTreeTable>,
-    /// The custom type of each column. NEW and OLD parameters hold decoded
-    /// values, so they say which custom type they hold.
-    column_types: Vec<Option<Box<ast::Type>>>,
     /// Override conflict resolution for statements within this trigger.
     override_conflict: Option<ast::ResolveType>,
     /// Database name for the trigger's database (used to qualify unqualified table names in body)
     db_name: Option<ast::Name>,
 }
 
-/// The parameter that stands for NEW.x or OLD.x. It carries the custom type
-/// and the collation of column x, and marks the rowid and its INTEGER PRIMARY
-/// KEY alias, which have INTEGER affinity as in SQLite. None for the rowid.
-fn parameter_from_index(
-    index: NonZero<usize>,
-    column: Option<(&Column, Option<&ast::Type>)>,
-) -> Expr {
+/// The parameter that stands for NEW.x or OLD.x. It carries the collation of
+/// column x, and marks the rowid and its INTEGER PRIMARY KEY alias, which
+/// have INTEGER affinity as in SQLite. None for the rowid.
+fn parameter_from_index(index: NonZero<usize>, column: Option<&Column>) -> Expr {
     let nz = u32::try_from(index.get())
         .ok()
         .and_then(std::num::NonZeroU32::new)
         .expect("trigger parameter index must fit into NonZeroU32");
     match column {
-        Some((column, custom_type)) => {
+        Some(column) => {
             let collation = column_collation(column).map(|collation| collation.name());
             Expr::Parameter(ast::Parameter::for_column(
                 nz,
-                custom_type.cloned(),
                 collation.as_deref(),
                 column.is_rowid_alias(),
             ))
         }
-        None => Expr::Parameter(ast::Parameter::for_column(nz, None, None, true)),
+        None => Expr::Parameter(ast::Parameter::for_column(nz, None, true)),
     }
 }
 
@@ -397,11 +390,6 @@ fn execute_trigger_commands(
     let subprogram_ctx = TriggerSubprogramContext {
         param_alloc: RefCell::new(ParamAllocator::new(ctx)),
         table: ctx.table.clone(),
-        column_types: column_custom_type_names(
-            ctx.table.columns(),
-            ctx.table.is_strict,
-            resolver.schema(),
-        ),
         override_conflict: ctx.override_conflict,
         db_name,
     };
@@ -1010,11 +998,7 @@ fn emit_trigger_when_clause(
     crate::stack::trace_stack!("when_clause");
     let mut when_expr = when_clause.clone();
     // Rewrite NEW/OLD references in WHEN clause to use registers
-    // NEW and OLD registers hold decoded values, so they say which
-    // custom type they hold.
-    let column_types =
-        column_custom_type_names(ctx.table.columns(), ctx.table.is_strict, resolver.schema());
-    rewrite_trigger_expr_for_when_clause(&mut when_expr, ctx, &column_types)?;
+    rewrite_trigger_expr_for_when_clause(&mut when_expr, ctx)?;
 
     // Plan and emit any subqueries in the WHEN clause (e.g. IN (SELECT ...), EXISTS, scalar subqueries).
     // This transforms InSelect/Exists/Subquery nodes into SubqueryResult nodes that translate_expr can handle.
@@ -1092,8 +1076,7 @@ fn populate_trigger_row_register_columns(
     );
     resolver.register_columns.reserve(registers.len());
     for (column, &register) in columns.iter().zip(registers) {
-        let register_column =
-            RegisterColumn::trigger_row_column(column, table.is_strict, resolver.schema());
+        let register_column = RegisterColumn::trigger_row_column(column, table.is_strict);
         resolver.register_columns.insert(register, register_column);
     }
     let rowid_register = *registers
@@ -1122,24 +1105,18 @@ fn rewrite_trigger_expr_for_when_clause(
 fn rewrite_expressions_in_select_for_when_clause(
     select: &mut ast::Select,
     ctx: &TriggerContext,
-    column_types: &[Option<Box<ast::Type>>],
 ) -> Result<()> {
     rewrite_select_expressions(select, &mut |e: &mut ast::Expr| {
-        rewrite_trigger_expr_single_for_when_clause(e, ctx, column_types, true)
+        rewrite_trigger_expr_single_for_when_clause(e, ctx, true)
     })
 }
 
 fn rewrite_trigger_expr_single_for_when_clause(
     expr: &mut ast::Expr,
     ctx: &TriggerContext,
-    column_types: &[Option<Box<ast::Type>>],
     allow_non_trigger_qualified: bool,
 ) -> Result<()> {
     let table = &ctx.table;
-    let decoded_column = |register: usize, column: usize| Expr::Register {
-        register,
-        custom_type: column_types[column].clone(),
-    };
     match expr {
         // Bare column references are not valid in trigger WHEN clauses.
         // Per SQLite docs, columns must be qualified with NEW or OLD.
@@ -1182,7 +1159,7 @@ fn rewrite_trigger_expr_single_for_when_clause(
                     *expr = if row == TriggerRow::New && col_def.is_rowid_alias() {
                         Expr::register(rowid_register)
                     } else {
-                        decoded_column(registers[idx], idx)
+                        Expr::register(registers[idx])
                     };
                     return Ok(());
                 }

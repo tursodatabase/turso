@@ -43,15 +43,7 @@ pub(crate) struct ExprContext<'a, 'schema> {
     resolver: &'a Resolver<'schema>,
     /// Set for an expression stored in the schema: its columns are those of
     /// this table, in place of a statement's tables.
-    schema_table: Option<SchemaTable<'a>>,
-}
-
-/// The table that an expression stored in the schema reads, and whether a
-/// comparison of a timestamp with a timestamptz is refused there.
-#[derive(Clone, Copy)]
-struct SchemaTable<'a> {
-    table: &'a BTreeTable,
-    refuse_timestamp_with_timestamptz: bool,
+    schema_table: Option<&'a BTreeTable>,
 }
 
 impl<'a, 'schema> ExprContext<'a, 'schema> {
@@ -122,11 +114,11 @@ impl<'a, 'schema> ExprContext<'a, 'schema> {
     }
 
     /// What `type_of` needs to know the type of an expression here, such as
-    /// the custom type of a column.
+    /// the table of a column.
     pub(crate) fn type_env(&self) -> TypeEnv<'_> {
-        if let Some(schema) = &self.schema_table {
+        if let Some(schema_table) = self.schema_table {
             return TypeEnv::over_table(
-                schema.table,
+                schema_table,
                 self.resolver.schema(),
                 self.resolver.catalog.symbol_table,
                 self.resolver.catalog.dialect.as_ref(),
@@ -211,23 +203,6 @@ impl ExprProperties for ExprContext<'_, '_> {
     fn subquery_affinity(&self, query: TableInternalId, column: usize) -> Option<Affinity> {
         let subquery = self.resolver.subqueries.row_value(query)?;
         Some(subquery.column(column)?.affinity)
-    }
-
-    fn cast_affinity(&self, ty: &crate::ast::Type) -> Option<Affinity> {
-        if ty.array_dimensions > 0 {
-            return None;
-        }
-        let schema = self.resolver.schema();
-        let name = crate::util::dequote(&ty.name);
-        if super::expr::is_sqlite_cast_to(schema.get_type_def_unchecked(&name)?, ty) {
-            return None;
-        }
-        Some(
-            schema
-                .resolve_type_unchecked(&name)
-                .ok()??
-                .comparison_affinity(),
-        )
     }
 }
 

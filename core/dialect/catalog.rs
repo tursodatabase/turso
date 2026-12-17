@@ -59,23 +59,6 @@ pub trait Catalog: Send + Sync {
         false
     }
 
-    /// Emits the bytecode that stores what `change` does to the labels of the
-    /// enum type `type_name`, in the transaction of the statement. It returns
-    /// the registers that hold the ids of the labels that `change` creates,
-    /// in the order of the labels. No id is ever given twice in one database.
-    fn emit_enum_labels(
-        &self,
-        program: &mut ProgramBuilder,
-        ctx: &CmdContext<'_>,
-        type_name: &str,
-        change: EnumLabelChange<'_>,
-    ) -> Result<Vec<usize>> {
-        let _ = (program, ctx, type_name, change);
-        Err(LimboError::InternalError(
-            "this catalog does not store the labels of enum types".to_string(),
-        ))
-    }
-
     /// Steps that read this catalog's own tables while a schema is loaded.
     /// The loader runs them after its own steps, at open and at reload.
     ///
@@ -122,6 +105,15 @@ impl<'a> CmdContext<'a> {
             sqlite_schema_cursor: Cell::new(SqliteSchemaCursor::Unallocated),
             sqlite_schema_rowid_reg: Cell::new(None),
         }
+    }
+
+    /// Binds and types `check`, a CHECK constraint that a statement of the
+    /// dialect gives a domain, as a statement that converts a value to the
+    /// domain binds it ([super::DialectTyper::domain_constraints]), and
+    /// returns the first error. A call of a function of a user must name
+    /// the schema of the function, as in the CHECK constraint of a table.
+    pub fn check_domain_constraint(&self, mut check: ast::Expr) -> Result<()> {
+        crate::translate::expr::bind_domain_check(&mut check, false, self.resolver)
     }
 
     /// Emits the bytecode that takes the next value of the sequence `name`
@@ -254,15 +246,11 @@ pub enum CatalogCmd<'a> {
     CreateTrigger(CreateTrigger<'a>),
     DropTrigger(DropTrigger<'a>),
     CreateVirtualTable(CreateVirtualTable<'a>),
-    CreateType(CreateType<'a>),
-    /// `ALTER TYPE` of an enum type stores the type again with its new
-    /// labels. The labels themselves are not dropped.
-    ReplaceType(CreateType<'a>),
-    DropType(DropType<'a>),
     CreateSchema(CreateSchema<'a>),
     DropSchema(DropSchema<'a>),
     CreateFunction(CreateFunction<'a>),
     DropFunction(DropFunction<'a>),
+    DialectCatalog(DialectCatalog<'a>),
 }
 
 /// A new table. The statement has already emitted the creation of its
@@ -565,32 +553,6 @@ pub struct CreateVirtualTable<'a> {
     pub sql: &'a str,
 }
 
-/// A new custom type or domain of the main database. `sql` is the
-/// statement that creates it, as the engine stores it.
-#[derive(Debug, Clone, Copy)]
-pub struct CreateType<'a> {
-    pub name: &'a str,
-    pub sql: &'a TypeText,
-}
-
-/// What a statement does to the labels of an enum type.
-#[derive(Debug, Clone, Copy)]
-pub enum EnumLabelChange<'a> {
-    /// `CREATE TYPE`: these labels, in this order.
-    Create { labels: &'a [&'a str] },
-    /// `ALTER TYPE ... ADD VALUE`: `label` at `position` of the labels that
-    /// the type has afterwards, counting from 0.
-    Add { label: &'a str, position: usize },
-    /// `ALTER TYPE ... RENAME VALUE`.
-    Rename { from: &'a str, to: &'a str },
-}
-
-/// A custom type or domain that the statement drops.
-#[derive(Debug, Clone, Copy)]
-pub struct DropType<'a> {
-    pub name: &'a str,
-}
-
 /// A new namespace of the main database. The catalog stores the namespace
 /// and puts its id, which is not 0, into the register `id_reg`.
 #[derive(Debug, Clone, Copy)]
@@ -625,6 +587,15 @@ pub struct CreateFunction<'a> {
 pub struct DropFunction<'a> {
     pub if_exists: bool,
     pub functions: &'a [ast::FunctionSignature],
+}
+
+/// A statement about an object that only the dialect's catalog knows. A
+/// catalog that knows no such objects never gets one, because its dialect
+/// does not write the statement.
+#[derive(Debug, Clone, Copy)]
+pub struct DialectCatalog<'a> {
+    /// The text of the statement in the frontend's syntax.
+    pub sql: &'a str,
 }
 
 /// A statement about roles, ownership, privileges or row-level security.
@@ -762,6 +733,20 @@ pub trait CatalogApply: std::fmt::Debug + Send + Sync {
     /// are the values of the registers the instruction names, in the same
     /// order.
     fn apply(&self, schema: &mut Schema, values: &[Value]) -> Result<()>;
+}
+
+/// What [`Insn::CatalogApply`](crate::Insn::CatalogApply) does with the
+/// bound forms of the stored expressions of the schema after its change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundExpressions {
+    /// The change does not touch what a bound form reads.
+    Keep,
+    /// A bound form reads what the change touches, so the instruction binds
+    /// each stored expression again
+    /// ([`Schema::bind_schema_expressions_again`]). When an expression
+    /// cannot be bound after the change, the instruction fails and the
+    /// schema stays as it was before the instruction.
+    BindAgain,
 }
 
 /// Whom a relation belongs to after an [`AccessStatement::ChangeOwner`].

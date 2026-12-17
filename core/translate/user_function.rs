@@ -72,6 +72,18 @@ pub fn translate_drop_function(
     translate_function_cmd(&cmd, resolver, program, connection)
 }
 
+/// A statement about an object that only the dialect's catalog knows
+/// ([ast::Stmt::DialectCatalog]).
+pub(super) fn translate_dialect_catalog(
+    sql: &str,
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<Connection>,
+) -> Result<()> {
+    let cmd = CatalogCmd::DialectCatalog(DialectCatalog { sql });
+    translate_function_cmd(&cmd, resolver, program, connection)
+}
+
 /// Functions are objects of the main database, which the dialect's catalog
 /// stores in the statement's transaction.
 fn translate_function_cmd(

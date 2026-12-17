@@ -139,8 +139,7 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
         | ast::Expr::Parameter(_)
         | ast::Expr::SubqueryResult { .. }
         | ast::Expr::Default
-        | ast::Expr::Array { .. }
-        | ast::Expr::Subscript { .. } => Affinity::None,
+        | ast::Expr::Array { .. } => Affinity::None,
     }
 }
 
@@ -231,8 +230,7 @@ pub(crate) fn expr_data_type(expr: &ast::Expr, metadata: &impl ExprProperties) -
         | ast::Expr::Unary(..)
         | ast::Expr::SubqueryResult { .. }
         | ast::Expr::Default
-        | ast::Expr::Array { .. }
-        | ast::Expr::Subscript { .. } => StorageClassMask::from_numeric(),
+        | ast::Expr::Array { .. } => StorageClassMask::from_numeric(),
     }
 }
 

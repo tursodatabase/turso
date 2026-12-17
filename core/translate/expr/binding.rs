@@ -787,6 +787,78 @@ fn analyze_domain_check(
     analyze_names(check, Some(&mut no_tables), &scope, resolver, None)
 }
 
+/// A stored expression that [analyze_stored_expression] binds.
+#[derive(Clone, Copy)]
+pub enum AnalyzedExpression<'a> {
+    /// A CHECK constraint of the table.
+    Check(&'a Table),
+    /// The DEFAULT of the column.
+    Default(&'a Column),
+    /// The expression of the generated column at this position of the
+    /// table.
+    Generated(&'a Table, usize),
+    /// A CHECK constraint of a domain.
+    DomainCheck,
+    /// An expression key of an index of the table.
+    IndexKey(&'a Table),
+    /// The predicate of a partial index of the table.
+    IndexPredicate(&'a Table),
+    /// A condition of a row security policy of the table. The caller puts
+    /// a typed node of the value in place of each subquery first: binding
+    /// of a schema expression plans no subquery.
+    Policy(&'a Table),
+    /// The value of a `(SELECT value)` with no FROM in a condition of a
+    /// policy of the table, as [bind_policy_subquery_value] binds it.
+    PolicySubqueryValue(&'a Table),
+}
+
+/// Stage 1 of the bind of `expr`, an expression of the stored schema: the
+/// stage that [bind_stored_self_reference], [bind_stored_generated_column],
+/// [bind_column_default], [bind_domain_check] and
+/// [bind_policy_subquery_value] run first. It binds and types the
+/// expression, and a call of an SQL function stays a call
+/// ([ast::Typed::InlinableCall]). This is the tree of PostgreSQL's parse
+/// analysis, which its catalogs keep and its printer reads (ruleutils.c).
+/// Stage 2 ([inline_calls]) is PostgreSQL's planner step. A reader that
+/// runs no code for the expression, as a printer, does not run it.
+pub(crate) fn analyze_stored_expression(
+    expr: &mut Expr,
+    what: AnalyzedExpression<'_>,
+    namespace: NamespaceRef,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    let id = TableInternalId::SELF_TABLE;
+    let self_reference = |expr: &mut Expr, table: &Table, kind: SelfReference| {
+        let scope = self_reference_scope(kind, completion_of(kind), true);
+        analyze_self_reference(expr, table, id, namespace, scope, resolver)
+            .map(|(_, analyzed)| analyzed)
+    };
+    // The count of the calls is for stage 2, which the caller does not run.
+    let Analyzed { inlinable_calls: _ } = match what {
+        AnalyzedExpression::Check(table) => self_reference(expr, table, SelfReference::Check)?,
+        AnalyzedExpression::Generated(table, column) => {
+            analyze_generated_column(expr, table, column, id, namespace, true, resolver)?
+        }
+        AnalyzedExpression::Default(column) => {
+            analyze_column_default(expr, DefaultBind::Stored, column, resolver)?
+        }
+        AnalyzedExpression::Policy(table) => {
+            self_reference(expr, table, SelfReference::RowSecurityPolicy)?
+        }
+        AnalyzedExpression::PolicySubqueryValue(table) => {
+            analyze_policy_subquery_value(expr, table, id, namespace, true, resolver)?.1
+        }
+        AnalyzedExpression::DomainCheck => analyze_domain_check(expr, true, resolver)?,
+        AnalyzedExpression::IndexKey(table) => {
+            self_reference(expr, table, SelfReference::IndexExpression)?
+        }
+        AnalyzedExpression::IndexPredicate(table) => {
+            self_reference(expr, table, SelfReference::PartialIndexWhere)?
+        }
+    };
+    Ok(())
+}
+
 /// Binds and types `body`, the body of an SQL function that CREATE FUNCTION
 /// makes, with the declared `types`, as PostgreSQL's fmgr_sql_validator
 /// analyzes the body when check_function_bodies is on. Then converts it to
@@ -2304,15 +2376,6 @@ struct NameBinding<'t, 'p, 'b> {
     checks_function_body: bool,
 }
 
-/// What [inline_call] found an expression to be.
-enum SqlFunctionCall {
-    /// It is not a call of an SQL function, or it is one that stays a call.
-    No,
-    /// The types of the arguments choose the function, so the call stays
-    /// until the arguments are bound.
-    ChosenLater,
-}
-
 /// Binds the expression `expr` of `scope` as SQLite's sqlite3WalkExpr walks
 /// it with resolveExprStep:
 /// - A function call binds its own parts ([bind_call]) and never stops the
@@ -3223,44 +3286,12 @@ fn bind_qualified(
 
     // --- Error reporting. ---
     if matches!(qualified_match, QualifiedNameMatch::NoTable) {
-        // Dot-notation fallback for struct/union field access (DuckDB-style precedence).
-        //
-        // For `a.b`, resolution order is:
-        //   1. a=table, b=column       (handled above — if we're here, this failed)
-        //   2. a=column, b=struct field (handled below)
-        //
-        // This means table references always win over struct field access.
-        // If a table `t` has a struct column also named `t` with field `x`,
-        // `t.x` resolves as table.column, not column.field. The user can
-        // disambiguate with an alias: `SELECT s.t.x FROM t AS s`.
-        //
-        // We do NOT reject ambiguous schemas at CREATE TABLE time because
-        // the combinatorial explosion (CREATE TYPE, CREATE TABLE, ALTER TABLE)
-        // makes that impractical. Deterministic precedence is sufficient.
-        if let Some(m) = find_custom_type_column(
-            referenced_tables,
-            &normalized_table_name,
-            resolver,
-            excluded,
-        )? {
-            *expr = make_field_access_expr(
-                m.table_id,
-                m.col_idx,
-                m.is_rowid_alias,
-                &normalized_id,
-                m.type_def,
-            )?;
-            referenced_tables.mark_column_used(m.table_id, m.col_idx);
-            return Ok(WalkControl::Continue);
-        }
-        if resolver
-            .catalog
-            .dialect
-            .unknown_qualifier_is_missing_table()
-        {
-            crate::bail_parse_error!("no such table: {}", normalized_table_name);
-        }
-        crate::bail_parse_error!("no such column: {}.{}", tbl.as_str(), id.as_str());
+        return Err(resolver.catalog.dialect.refusal_error(
+            crate::dialect::Refusal::UnknownQualifier {
+                table: tbl.as_str(),
+                column: id.as_str(),
+            },
+        ));
     }
     match qualified_match {
         QualifiedNameMatch::Found(table_id, column) => {
@@ -3412,14 +3443,15 @@ fn bind_doubly_qualified(
         }
     }
     if !resolved_as_db_table_col {
-        // db.table.column failed — try table.column.field for struct/union
+        // db.table.column failed. table.column.field names a field, and no
+        // column has fields.
         let normalized_tbl_name = normalize_ident(resolver.schema().ident_rules(), &db_name_str);
         let normalized_col = normalize_ident(resolver.schema().ident_rules(), &tbl_name_str);
         let field_name = normalize_ident(resolver.schema().ident_rules(), &col_name_str);
         let matching_tbl = referenced_tables
             .find_table_and_internal_id_by_identifier(&normalized_tbl_name)
             .filter(|(tbl_id, _)| !excluded.contains(tbl_id));
-        if let Some((tbl_id, tbl)) = matching_tbl {
+        if let Some((_, tbl)) = matching_tbl {
             let col_idx = tbl.columns().iter().position(|c| {
                 crate::schema::ident::same(
                     resolver.schema().ident_rules(),
@@ -3427,53 +3459,16 @@ fn bind_doubly_qualified(
                     &normalized_col,
                 )
             });
-            if let Some(col_idx) = col_idx {
-                let col = &tbl.columns()[col_idx];
-                let type_def = resolver.schema().get_type_def_unchecked(&col.ty_str);
-                let is_struct_or_union = type_def
-                    .map(|td| td.is_struct() || td.is_union())
-                    .unwrap_or(false);
-                if is_struct_or_union {
-                    *expr = make_field_access_expr(
-                        tbl_id,
-                        col_idx,
-                        col.is_rowid_alias(),
-                        &field_name,
-                        type_def.unwrap(),
-                    )?;
-                    referenced_tables.mark_column_used(tbl_id, col_idx);
-                    return Ok(WalkControl::Continue);
-                } else {
-                    // Column exists but is not a struct/union type
-                    return Err(LimboError::ParseError(format!(
-                        "column '{normalized_col}' is not a STRUCT or UNION type; \
-                         cannot access field '{field_name}'"
-                    )));
-                }
+            if col_idx.is_some() {
+                return Err(LimboError::ParseError(format!(
+                    "column '{normalized_col}' is not a STRUCT or UNION type; \
+                     cannot access field '{field_name}'"
+                )));
             }
         }
-        // Fallback (3): column.field.subfield for nested struct/union access
-        // Handles:
-        //   data.telegram.chat_id — UNION column, variant with struct type
-        //   data.sub.a            — STRUCT column, struct-typed field, sub-field
-        let col_name_norm = normalize_ident(resolver.schema().ident_rules(), &db_name_str);
-        let mid_name = normalize_ident(resolver.schema().ident_rules(), &tbl_name_str);
-        let leaf_field = normalize_ident(resolver.schema().ident_rules(), &col_name_str);
-        if let Some((nested_expr, tbl_id, col_idx)) = try_resolve_nested_field_access(
-            referenced_tables,
-            &col_name_norm,
-            &mid_name,
-            &leaf_field,
-            resolver,
-            excluded,
-        )? {
-            *expr = nested_expr;
-            referenced_tables.mark_column_used(tbl_id, col_idx);
-        } else {
-            return Err(LimboError::ParseError(format!(
-                "no such column: {db_name_str}.{tbl_name_str}.{col_name_str}"
-            )));
-        }
+        return Err(LimboError::ParseError(format!(
+            "no such column: {db_name_str}.{tbl_name_str}.{col_name_str}"
+        )));
     }
     Ok(WalkControl::Continue)
 }
@@ -3587,10 +3582,10 @@ fn function_call_error(
     ) {
         return Some(error);
     }
-    // The array, struct and union functions have their own arity messages,
-    // which must come before the generic arity check below.
+    // The array, struct and union functions are refused before the generic
+    // arity check below.
     if matches!(expr, Expr::FunctionCall { .. }) {
-        if let Err(error) = validate_custom_type_function_call(name.as_str(), args, resolver) {
+        if let Err(error) = refuse_removed_function_call(name.as_str(), resolver) {
             return Some(error);
         }
     }
@@ -4559,37 +4554,6 @@ pub(crate) fn record_of_row(
     }
 }
 
-/// Fails when `expr` uses an operator that no function of its operands' types
-/// runs, such as `d * 2` for a date d, applies a COLLATE to a type that takes
-/// none, or compares two types with different orders. This runs on every
-/// expression a statement binds, so it also catches what the planner never
-/// compiles, as in `WHERE 0 AND d COLLATE nocase = 'x'`. The operands are
-/// bound only once the binding walk is done, so these are further walks.
-fn check_custom_types(
-    expr: &ast::Expr,
-    tables: Option<&TableReferences>,
-    resolver: &Resolver<'_>,
-) -> Result<()> {
-    // Only custom types and arrays refuse an operator, a COLLATE or a
-    // comparison. Without custom types enabled there are neither: the type
-    // registry is empty and arrays are refused.
-    if resolver.schema().type_registry().is_empty() {
-        return Ok(());
-    }
-    let context = ExprContext::new(tables, resolver);
-    // Operators first: `(d * 2) COLLATE nocase` fails because `*` does not
-    // exist for a date, not because its result has no type.
-    walk_expr(expr, &mut |expr: &ast::Expr| -> Result<WalkControl> {
-        check_custom_operator(expr, &context.type_env())?;
-        Ok(WalkControl::Continue)
-    })?;
-    walk_expr(expr, &mut |expr: &ast::Expr| -> Result<WalkControl> {
-        check_expr_collation(expr, &context)?;
-        Ok(WalkControl::Continue)
-    })?;
-    Ok(())
-}
-
 pub(crate) fn validate_function_tail(
     name: &str,
     arg_count: usize,
@@ -5175,361 +5139,20 @@ pub(super) fn extract_string_literal(expr: &ast::Expr) -> crate::Result<String> 
     }
 }
 
-/// Resolve the UnionDef for a column expression. Returns the variant names list
-/// and optionally resolves a tag name to its numeric index.
-/// Used by union_value, union_tag, union_extract function translation.
-///
-/// In the DML index-maintenance path (INSERT with expression indexes),
-/// `referenced_tables` is `None` and columns use `SELF_TABLE`. We fall back
-/// to the Resolver's `SelfTableContext::ForDML` to obtain column metadata.
-/// Resolve the TypeDef for a column expression (Column or DML self-table column).
-pub(super) fn resolve_typedef_from_column(
-    expr: &ast::Expr,
-    referenced_tables: Option<&TableReferences>,
-    resolver: &Resolver,
-) -> Option<Arc<TypeDef>> {
-    let ty_str = match expr {
-        ast::Expr::Column {
-            table,
-            column,
-            database: _database,
-            is_rowid_alias: _is_rowid_alias,
-        } => resolve_column_type_str(*table, *column, referenced_tables, resolver)?,
-        ast::Expr::Parameter(parameter) => parameter.custom_type()?.name.clone(),
-        _ => return None,
-    };
-    let td = resolver.schema().get_type_def_unchecked(&ty_str)?;
-    Some(Arc::clone(td))
-}
-
-pub(super) fn resolve_union_from_column(
-    expr: &ast::Expr,
-    referenced_tables: Option<&TableReferences>,
-    resolver: &Resolver,
-) -> Option<Arc<TypeDef>> {
-    resolve_typedef_from_column(expr, referenced_tables, resolver).filter(|td| td.is_union())
-}
-
-/// Resolve the struct TypeDef that an expression evaluates to.
-///
-/// Handles column references (direct struct column),
-/// `union_extract(...)` (variant's struct type), and
-/// `struct_extract(...)` (field's struct type for nested extraction).
-pub(super) fn resolve_struct_from_expr(
-    expr: &ast::Expr,
-    referenced_tables: Option<&TableReferences>,
-    resolver: &Resolver,
-) -> Option<Arc<TypeDef>> {
-    match expr {
-        ast::Expr::Column {
-            database: _database,
-            table: _table,
-            column: _column,
-            is_rowid_alias: _is_rowid_alias,
-        } => resolve_typedef_from_column(expr, referenced_tables, resolver)
-            .filter(|td| td.is_struct()),
-        ast::Expr::FunctionCall {
-            name,
-            args,
-            distinctness: _distinctness,
-            order_by: _order_by,
-            within_group: _within_group,
-            filter_over: _filter_over,
-            schema_expr: _schema_expr,
-        } => {
-            let normalized =
-                crate::util::normalize_ident(resolver.schema().ident_rules(), name.as_str());
-            match normalized.as_str() {
-                // union_extract(col, 'tag') → variant's type
-                "union_extract" if args.len() == 2 => {
-                    let tag_name = extract_string_literal(&args[1]).ok()?;
-                    let union_td =
-                        resolve_union_from_column(&args[0], referenced_tables, resolver)?;
-                    let (_, variant) = union_td.find_union_variant(&tag_name)?;
-                    let struct_td = resolver
-                        .schema()
-                        .get_type_def_unchecked(&variant.type_name)?;
-                    if struct_td.is_struct() {
-                        Some(Arc::clone(struct_td))
-                    } else {
-                        None
-                    }
-                }
-                // struct_extract(expr, 'field') → field's type (if it's a struct)
-                "struct_extract" if args.len() == 2 => {
-                    let field_name = extract_string_literal(&args[1]).ok()?;
-                    let parent_td =
-                        resolve_struct_from_expr(&args[0], referenced_tables, resolver)?;
-                    let (_, field_def) = parent_td.find_struct_field(&field_name)?;
-                    let field_td = resolver
-                        .schema()
-                        .get_type_def_unchecked(&field_def.type_name)?;
-                    if field_td.is_struct() {
-                        Some(Arc::clone(field_td))
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
-
-/// Get the type string for a column
-pub(super) fn resolve_column_type_str(
-    table: ast::TableInternalId,
-    column: usize,
-    referenced_tables: Option<&TableReferences>,
-    resolver: &Resolver,
-) -> Option<String> {
-    if let Some(rt) = referenced_tables {
-        if let Some((_, tbl)) = rt.find_table_by_internal_id(table) {
-            return Some(tbl.columns().get(column)?.ty_str.clone());
-        }
-    }
-    if table.is_self_table() {
-        return resolver.self_table_column_type_str(column);
-    }
-    None
-}
-
-/// Result of finding a column with a custom (struct/union) type across joined tables.
-pub(super) struct CustomTypeColumnMatch<'a> {
-    table_id: TableInternalId,
-    col_idx: usize,
-    is_rowid_alias: bool,
-    type_def: &'a crate::schema::TypeDef,
-}
-
-/// Search the joined tables, except those in `excluded`, for a column named `col_name` with a struct/union type.
-/// Errors on ambiguity (>1 match). Returns `None` if no match.
-#[turso_macros::trace_stack]
-pub(super) fn find_custom_type_column<'a>(
-    referenced_tables: &TableReferences,
-    col_name: &str,
-    resolver: &'a Resolver<'a>,
-    excluded: &[TableInternalId],
-) -> crate::Result<Option<CustomTypeColumnMatch<'a>>> {
-    let mut result: Option<CustomTypeColumnMatch<'a>> = None;
-    let mut match_count = 0usize;
-    for joined_table in referenced_tables.joined_tables().iter() {
-        if excluded.contains(&joined_table.internal_id) {
-            continue;
-        }
-        let cols = joined_table.table.columns();
-        if let Some(col_idx) = cols.iter().position(|c| {
-            crate::schema::ident::same(resolver.schema().ident_rules(), &c.name, col_name)
-        }) {
-            let col = &cols[col_idx];
-            let type_def = resolver.schema().get_type_def_unchecked(&col.ty_str);
-            let is_struct_or_union = type_def
-                .map(|td| td.is_struct() || td.is_union())
-                .unwrap_or(false);
-            if is_struct_or_union {
-                match_count += 1;
-                result = Some(CustomTypeColumnMatch {
-                    table_id: joined_table.internal_id,
-                    col_idx,
-                    is_rowid_alias: col.is_rowid_alias(),
-                    type_def: type_def.unwrap(),
-                });
-            }
-        }
-    }
-    if match_count > 1 {
-        crate::bail_parse_error!(
-            "ambiguous column reference: '{}' — multiple tables have a struct/union column with this name",
-            col_name
-        );
-    }
-    Ok(result)
-}
-
-/// Build an `Expr::FieldAccess { base: Expr::Column { ... }, field, resolved }` node,
-/// resolving the field index via `resolve_field_access`. Fails when `td` has no
-/// such field or variant.
-pub(super) fn make_field_access_expr(
-    table_id: TableInternalId,
-    col_idx: usize,
-    is_rowid_alias: bool,
-    field_name: &str,
-    td: &crate::schema::TypeDef,
-) -> Result<Expr> {
-    let Some(resolved) = resolve_field_access(td, field_name) else {
-        if td.is_struct() {
-            crate::bail_parse_error!(
-                "no such field '{}' in struct type '{}'",
-                field_name,
-                td.display_name()
-            );
-        }
-        if td.is_union() {
-            crate::bail_parse_error!(
-                "no such variant '{}' in union type '{}'",
-                field_name,
-                td.display_name()
-            );
-        }
-        crate::bail_parse_error!("type '{}' is not a struct or union type", td.display_name());
-    };
-    Ok(Expr::FieldAccess {
-        base: Box::new(Expr::Column {
-            database: None,
-            table: table_id,
-            column: col_idx,
-            is_rowid_alias,
-        }),
-        field: ast::Name::from_bytes(field_name.as_bytes()),
-        resolved,
-    })
-}
-
-/// Try to resolve `col_name.mid_name.leaf_name` as 2-level deep field access
-/// (e.g. `data.telegram.chat_id` where `data` is a UNION column, `telegram` is
-/// a variant with struct type, and `chat_id` is a struct field).
-///
-/// Returns the nested FieldAccess expr plus table_id/col_idx for `mark_column_used`.
-pub(super) fn try_resolve_nested_field_access<'a>(
-    referenced_tables: &TableReferences,
-    col_name: &str,
-    mid_name: &str,
-    leaf_name: &str,
-    resolver: &'a Resolver<'a>,
-    excluded: &[TableInternalId],
-) -> crate::Result<Option<(Expr, TableInternalId, usize)>> {
-    let m = find_custom_type_column(referenced_tables, col_name, resolver, excluded)?;
-    let Some(m) = m else {
-        return Ok(None);
-    };
-    let td = m.type_def;
-
-    // Resolve the inner type name reached via mid_name:
-    // Case A: UNION column — mid_name is a variant tag
-    // Case B: STRUCT column — mid_name is a struct field
-    let inner_type_name = td
-        .find_union_variant(mid_name)
-        .map(|(_, v)| v.type_name.as_str())
-        .or_else(|| {
-            td.find_struct_field(mid_name)
-                .map(|(_, f)| f.type_name.as_str())
-        });
-
-    let inner_td = inner_type_name.and_then(|tn| resolver.schema().get_type_def_unchecked(tn));
-    let Some((mid_resolution, leaf_resolution)) = inner_td.and_then(|inner_td| {
-        let leaf_index = inner_td.find_struct_field(leaf_name)?.0;
-        Some((
-            resolve_field_access(td, mid_name)?,
-            ast::FieldAccessResolution::StructField {
-                field_index: leaf_index,
-            },
-        ))
-    }) else {
-        return Ok(None);
-    };
-
-    let nested_expr = Expr::FieldAccess {
-        base: Box::new(Expr::FieldAccess {
-            base: Box::new(Expr::Column {
-                database: None,
-                table: m.table_id,
-                column: m.col_idx,
-                is_rowid_alias: m.is_rowid_alias,
-            }),
-            field: ast::Name::from_bytes(mid_name.as_bytes()),
-            resolved: mid_resolution,
-        }),
-        field: ast::Name::from_bytes(leaf_name.as_bytes()),
-        resolved: leaf_resolution,
-    };
-
-    Ok(Some((nested_expr, m.table_id, m.col_idx)))
-}
-
-/// Resolve a field/variant name against a TypeDef to produce a FieldAccessResolution.
-pub(super) fn resolve_field_access(
-    td: &crate::schema::TypeDef,
-    field_name: &str,
-) -> Option<ast::FieldAccessResolution> {
-    if let Some((idx, _)) = td.find_struct_field(field_name) {
-        Some(ast::FieldAccessResolution::StructField { field_index: idx })
-    } else if let Some((tag_idx, _)) = td.find_union_variant(field_name) {
-        Some(ast::FieldAccessResolution::UnionVariant { tag_index: tag_idx })
-    } else {
-        None
-    }
-}
-
-/// Validates custom-type function calls (arrays, structs, unions) at bind time.
-///
-/// Compile-time checks belong in the earliest phase that has enough context.
-/// Binding has the resolver (for the custom-types gate) and the raw AST args
-/// (for arity and literal checks). Catching errors here avoids wasting
-/// optimizer and translation cycles on invalid queries, and keeps the
-/// translate_expr match arms focused purely on register allocation and codegen.
-pub(super) fn validate_custom_type_function_call(
-    name: &str,
-    args: &[Box<ast::Expr>],
-    resolver: &Resolver<'_>,
-) -> Result<()> {
+/// Refuses a call of a function of arrays, records or structs, which were
+/// removed from SQLite mode, at bind time, before the call reaches the code
+/// that would run it.
+fn refuse_removed_function_call(name: &str, resolver: &Resolver<'_>) -> Result<()> {
     // The key borrows the name when the name is already in its key form.
     let normalized = resolver.schema().ident_rules().key(name);
-    match normalized.as_ref() {
-        // Arrays
+    let feature = match normalized.as_ref() {
         "array" | "array_element" | "array_set_element" | "array_length" | "cardinality"
         | "array_append" | "array_prepend" | "array_cat" | "array_remove" | "array_contains"
         | "array_position" | "array_slice" | "string_to_array" | "array_to_string"
-        | "array_overlap" | "array_contains_all" => {
-            resolver.require_custom_types("Array features")?;
-        }
-        // Records
-        "record" => {
-            resolver.require_custom_types("Record features")?;
-        }
-        // Structs
-        "struct_pack" => {
-            resolver.require_custom_types("Struct features")?;
-        }
-        "struct_extract" => {
-            resolver.require_custom_types("Struct features")?;
-            if args.len() != 2 {
-                crate::bail_parse_error!("struct_extract() requires exactly 2 arguments");
-            }
-            if !matches!(&*args[1], ast::Expr::Literal(ast::Literal::String(_))) {
-                crate::bail_parse_error!(
-                    "struct_extract() second argument must be a string literal"
-                );
-            }
-        }
-        // Unions
-        "union_value" => {
-            resolver.require_custom_types("Union features")?;
-            if args.len() != 2 {
-                crate::bail_parse_error!("union_value() requires exactly 2 arguments");
-            }
-            if !matches!(&*args[0], ast::Expr::Literal(ast::Literal::String(_))) {
-                crate::bail_parse_error!("union_value() first argument must be a string literal");
-            }
-        }
-        "union_tag" => {
-            resolver.require_custom_types("Union features")?;
-            if args.len() != 1 {
-                crate::bail_parse_error!("union_tag() requires exactly 1 argument");
-            }
-        }
-        "union_extract" => {
-            resolver.require_custom_types("Union features")?;
-            if args.len() != 2 {
-                crate::bail_parse_error!("union_extract() requires exactly 2 arguments");
-            }
-            if !matches!(&*args[1], ast::Expr::Literal(ast::Literal::String(_))) {
-                crate::bail_parse_error!(
-                    "union_extract() second argument must be a string literal"
-                );
-            }
-        }
-        _ => {}
-    }
-    Ok(())
+        | "array_overlap" | "array_contains_all" => "Array features",
+        "record" => "Record features",
+        "struct_pack" => "Struct features",
+        _ => return Ok(()),
+    };
+    Err(resolver.refuse_removed_feature(feature))
 }

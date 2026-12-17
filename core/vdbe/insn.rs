@@ -234,14 +234,6 @@ impl InsertFlags {
     }
 }
 
-/// The text of a CREATE TYPE statement: known when the statement is compiled,
-/// or built by the program into a register.
-#[derive(Clone, Debug)]
-pub enum TypeText {
-    Literal(String),
-    Register(usize),
-}
-
 #[derive(Clone, Copy, Debug)]
 pub enum RegisterOrLiteral<T: Copy + std::fmt::Display> {
     Register(usize),
@@ -334,6 +326,18 @@ pub struct SequenceComputeNextData {
     pub(crate) in_is_called_reg: usize,
     pub(crate) was_empty_reg: usize,
     pub(crate) out_value_reg: usize,
+}
+
+/// Data for DropColumn instruction (boxed to keep Insn small).
+#[derive(Debug, Clone)]
+pub struct DropColumnData {
+    pub db: usize,
+    pub(crate) namespace: NamespaceId,
+    pub table: String,
+    pub(crate) column_index: usize,
+    /// The stored text of the table without the column, when the dialect
+    /// wrote it ([`crate::schema::BTreeTable::dialect_sql`]).
+    pub(crate) dialect_sql: Option<Arc<str>>,
 }
 
 /// Data for AddColumn instruction (boxed to keep Insn small).
@@ -1100,18 +1104,13 @@ pub enum Insn {
     /// rewrites the entire table (for volatile ones).  This lets Postgres
     /// accept `ALTER TABLE ADD COLUMN x DEFAULT now()`.
     ///
-    /// We want the same flexibility as Postgres.  Custom types with ENCODE
-    /// make this need appear sooner: even when the DEFAULT is a constant
-    /// (which SQLite requires), the stored value must be ENCODE(DEFAULT) —
-    /// an arbitrary SQL expression applied to that constant.  For example,
-    /// `DEFAULT ('Hello')` with `ENCODE (lower(value))` needs to store
-    /// `'hello'`.  Since the ENCODE expression can be complex (CASE, function
-    /// calls, etc.), it cannot always be constant-folded into a P4 value.
+    /// We want the same flexibility as Postgres.  A column that stores an
+    /// array of the engine needs it already: even when the DEFAULT is a
+    /// constant (which SQLite requires), the stored value is the record blob
+    /// that ArrayEncode makes from that constant, which is not a P4 value.
     ///
     /// `ColumnHasField` lets us detect short records at runtime and branch to
-    /// bytecode that computes the encoded default dynamically, without
-    /// restricting what expressions ENCODE (or future non-constant defaults)
-    /// may contain.
+    /// bytecode that computes the encoded default dynamically.
     ColumnHasField {
         cursor_id: CursorID,
         column: usize,
@@ -1136,27 +1135,6 @@ pub enum Insn {
         /// Check generated columns after their values have been computed.
         check_generated: bool, // P3
         table_reference: Arc<BTreeTable>, // P4
-    },
-
-    /// Converts the value in `reg` as a STRICT column storing `storage_class`
-    /// does, and fails with "cannot store <kind> value <description>" when it
-    /// can't: '5' becomes 5 for INTEGER, 'abc' is an error. NULL is left as it is.
-    ConvertToType {
-        reg: usize,
-        storage_class: crate::types::StorageClass,
-        description: String,
-    },
-
-    /// Replaces the value in `reg` with what `function` gives for it and for
-    /// the `param_count` values that start at `params_reg`. NULL is left as it
-    /// is. `function` is the ENCODE or COERCE of a type that is written
-    /// in Rust, and `description` names the type and the conversion.
-    TypeConversion {
-        function: crate::types::ConversionFn,
-        reg: usize,
-        params_reg: usize,
-        param_count: usize,
-        description: String,
     },
 
     /// Parse a JSON text array into a native record-format BLOB, validating
@@ -1191,8 +1169,6 @@ pub enum Insn {
         index_reg: usize,
         dest: usize,
         inner: bool,
-        /// The subscripts of the type of the operand, when it is a text of a type that has them.
-        subscript: Option<crate::types::Subscript>,
     },
 
     /// Get the number of elements in a record-format array BLOB.
@@ -1241,23 +1217,6 @@ pub enum Insn {
         src_reg: usize,
         field_index: usize,
         dest: usize,
-    },
-
-    /// Pack a tag index and a value into a union blob.
-    /// Format: [tag_index: 1 byte][record-format value].
-    UnionPack {
-        tag_index: u8,
-        value_reg: usize,
-        dest: usize,
-    },
-
-    /// Extract the tag name from a union blob as text.
-    /// Reads the tag index byte, looks up the name via tag_names.
-    /// If src_reg is NULL, dest = NULL. Otherwise dest = tag name as Text.
-    UnionTag {
-        src_reg: usize,
-        dest: usize,
-        tag_names: Arc<[String]>,
     },
 
     /// Extract the value from a union blob if the tag index matches.
@@ -1962,13 +1921,6 @@ pub enum Insn {
         /// The name of the trigger being dropped
         trigger_name: String,
     },
-    /// Drop a custom type from the in-memory schema
-    DropType {
-        /// The database within which this type needs to be dropped
-        db: usize,
-        /// The name of the type being dropped
-        type_name: String,
-    },
     /// Add a fully-configured sequence to the in-memory schema.
     /// Emitted by CREATE SEQUENCE after ParseSchema has added the backing table.
     AddSequence {
@@ -2105,22 +2057,17 @@ pub enum Insn {
         /// by `SequenceBeginInnerTx`). Empty blob means "no outer tx".
         saved_outer_reg: usize,
     },
-    /// Add a custom type to the in-memory schema by parsing its CREATE TYPE SQL
-    AddType {
-        /// The database within which this type needs to be added
-        db: usize,
-        /// The full CREATE TYPE SQL string
-        sql: TypeText,
-    },
     /// Make the change `apply` to the dialect's state in the in-memory
     /// schema of database `db`, after the statement wrote the same change to
     /// the dialect's own tables. `value_regs` name the registers whose
     /// values `apply` gets, such as the id a created relation was stored
-    /// under.
+    /// under. `bound_expressions` says whether the instruction then binds
+    /// the stored expressions of the schema again.
     CatalogApply {
         db: usize,
         apply: Arc<dyn crate::dialect::CatalogApply>,
         value_regs: Vec<usize>,
+        bound_expressions: crate::dialect::BoundExpressions,
     },
 
     /// Close a cursor.

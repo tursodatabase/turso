@@ -294,9 +294,9 @@ pub struct HashKeys {
 #[derive(Debug, Clone)]
 pub struct DomainConstraints {
     /// The value must not be NULL. The engine checks it before the checks.
-    pub(crate) not_null: bool,
+    pub not_null: bool,
     /// The CHECK constraints, in the order in which the engine runs them.
-    pub(crate) checks: Vec<DomainCheck>,
+    pub checks: Vec<DomainCheck>,
 }
 
 /// One CHECK constraint of a domain.

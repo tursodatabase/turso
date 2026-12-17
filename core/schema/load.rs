@@ -88,18 +88,18 @@ pub struct SchemaLoad {
     /// changes it then changes a copy, which [`Schema::try_make_mut`] makes.
     schema: Arc<Schema>,
     /// Indexes and materialized views of the schema rows. They are built
-    /// after the types are loaded, and None after that.
+    /// after the other schema rows, and None after that.
     unbuilt: Option<UnbuiltViewsAndIndexes>,
-    /// The CREATE TYPE statements of the custom types table.
-    type_sqls: Vec<String>,
+    /// The connection that reads the schema.
+    conn: Arc<Connection>,
 }
 
 impl SchemaLoad {
-    pub(crate) fn new(schema: Arc<Schema>) -> Self {
+    pub(crate) fn new(schema: Arc<Schema>, conn: Arc<Connection>) -> Self {
         Self {
             schema,
             unbuilt: Some(UnbuiltViewsAndIndexes::default()),
-            type_sqls: Vec::new(),
+            conn,
         }
     }
 
@@ -235,7 +235,7 @@ pub(crate) enum StepsFor {
         preserved_sequences: Option<SequencesByNamespace>,
     },
     /// A database is opened. `Schema::make_from_btree` has read the schema
-    /// rows with a cursor, and has built the sequences, custom types, views
+    /// rows with a cursor, and has built the sequences, views
     /// and indexes from them.
     Open,
 }
@@ -256,12 +256,15 @@ pub(crate) fn load_steps(conn: &Arc<Connection>, steps_for: StepsFor) -> Vec<Box
     }
     if reads_schema_rows {
         steps.push(Box::new(Sequences::new(conn.clone(), preserved_sequences)));
-        steps.push(Box::new(CustomTypes::new(conn.clone())));
         steps.push(Box::new(ViewsAndIndexes::new(conn.clone())));
     }
     // The views of the schema rows wait for the names of the namespaces,
     // which a step of the catalog reads.
-    steps.extend(conn.db.dialect().catalog().load_steps());
+    let dialect = conn.db.dialect();
+    steps.extend(dialect.catalog().load_steps());
+    if StoredExpressionBind::of_load(dialect.as_ref()) == StoredExpressionBind::InLastLoadStep {
+        steps.push(Box::new(StoredExpressions::new(conn.clone())));
+    }
     steps
 }
 
@@ -515,48 +518,8 @@ impl LoadStep for Sequences {
     }
 }
 
-/// Reads the CREATE TYPE statements from the custom types table.
-pub(crate) struct CustomTypes {
-    conn: Arc<Connection>,
-    queried: bool,
-}
-
-impl CustomTypes {
-    pub(crate) fn new(conn: Arc<Connection>) -> Self {
-        Self {
-            conn,
-            queried: false,
-        }
-    }
-}
-
-impl LoadStep for CustomTypes {
-    fn next_query(&mut self, load: &mut SchemaLoad) -> Result<Option<LoadQuery>> {
-        if self.queried {
-            return Ok(None);
-        }
-        self.queried = true;
-        if self.conn.experimental_custom_types_enabled()
-            && load
-                .schema()
-                .has_table(NamespaceId::ROOT, TURSO_TYPES_TABLE_NAME)
-        {
-            return Ok(Some(LoadQuery::internal_helper(format!(
-                "SELECT name, sql FROM {TURSO_TYPES_TABLE_NAME}"
-            ))));
-        }
-        Ok(None)
-    }
-
-    fn row(&mut self, load: &mut SchemaLoad, row: &Row) -> Result<()> {
-        load.type_sqls.push(row.get::<&str>(1)?.to_string());
-        Ok(())
-    }
-}
-
-/// Loads the custom types that [`CustomTypes`] read, then builds the
-/// materialized views and indexes that [`SchemaRows`] read. It has no
-/// statement of its own.
+/// Builds the materialized views and indexes that [`SchemaRows`] read. It
+/// has no statement of its own.
 pub(crate) struct ViewsAndIndexes {
     conn: Arc<Connection>,
 }
@@ -573,18 +536,49 @@ impl LoadStep for ViewsAndIndexes {
             .unbuilt
             .take()
             .expect("views and indexes are built once");
-        Schema::try_make_mut(&mut load.schema)?.populate_types_views_then_indices(
+        Schema::try_make_mut(&mut load.schema)?.populate_views_then_indices(
             &self.conn.db.dialect(),
             &self.conn.syms.read(),
-            &load.type_sqls,
             unbuilt,
             self.conn.mv_store().is_some(),
+            StoredExpressionBind::of_load(self.conn.db.dialect().as_ref()),
         )?;
         Ok(None)
     }
 
     fn row(&mut self, _load: &mut SchemaLoad, _row: &Row) -> Result<()> {
         unreachable!("building views and indexes has no statement")
+    }
+}
+
+/// Binds the expressions that the schema stores
+/// ([`Schema::bind_schema_expressions`]), for a dialect that binds them
+/// after the load steps of its catalog
+/// ([`crate::dialect::Dialect::binds_stored_expressions_after_load_steps`]).
+/// It is the last step, and it has no statement of its own.
+pub(crate) struct StoredExpressions {
+    conn: Arc<Connection>,
+}
+
+impl StoredExpressions {
+    pub(crate) fn new(conn: Arc<Connection>) -> Self {
+        Self { conn }
+    }
+}
+
+impl LoadStep for StoredExpressions {
+    fn next_query(&mut self, load: &mut SchemaLoad) -> Result<Option<LoadQuery>> {
+        Schema::try_make_mut(&mut load.schema)?.bind_schema_expressions(
+            &self.conn.db.dialect(),
+            &self.conn.syms.read(),
+            None,
+            crate::schema::StoredBindFailure::OfLoad,
+        )?;
+        Ok(None)
+    }
+
+    fn row(&mut self, _load: &mut SchemaLoad, _row: &Row) -> Result<()> {
+        unreachable!("binding the stored expressions has no statement")
     }
 }
 

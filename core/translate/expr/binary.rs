@@ -540,9 +540,7 @@ pub(crate) fn row_value_len(expr: &Expr) -> Result<usize> {
             ast::Unresolved::Row(args) => args.len(),
             _ => 1,
         },
-        Expr::Array { .. } | Expr::Subscript { .. } => {
-            unreachable!("Array and Subscript are desugared into function calls by the parser")
-        }
+        Expr::Array { .. } => 1,
     })
 }
 
@@ -703,7 +701,10 @@ pub(super) fn emit_binary_insn(
             let rhs_is_array = is_array(rhs_expr, referenced_tables, resolver);
             if lhs_is_array || rhs_is_array {
                 assert_engine_arrays(resolver);
-                // FIXME(pg-catalog): This chooses between the pg_operator entries `anyarray || anyarray`, `anyarray || anyelement` and `anyelement || anyarray` from whether an operand is an array and whether it is a NULL literal, because the AST does not carry PostgreSQL types. A lookup in pg_operator by the types of both operands, in an expression tree that carries PostgreSQL types, replaces this.
+                // Only the SQLite dialect gets here, with an array from
+                // `CAST(x AS T[])` or from a column that `ALTER TABLE ... ADD
+                // COLUMN a T[]` added. The mode follows from whether an
+                // operand is an array and whether it is a NULL literal.
                 let mode = match (lhs_is_array, rhs_is_array) {
                     (true, false) if !is_null_literal(rhs_expr) => {
                         crate::vdbe::insn::ArrayConcatMode::Append
@@ -728,14 +729,7 @@ pub(super) fn emit_binary_insn(
             }
         }
         ast::Operator::ArrayContains | ast::Operator::ArrayOverlap => {
-            let func = containment_func(op, lhs_expr, rhs_expr, referenced_tables, resolver)?;
-            let start = contiguous_operands(program, lhs, rhs);
-            program.emit_insn(Insn::Function {
-                constant_mask: 0,
-                start_reg: crate::vdbe::insn::to_u32(start),
-                dest: crate::vdbe::insn::to_u32(target_register),
-                func: FuncCtx::new(func, 2),
-            });
+            return Err(resolver.refuse_removed_feature("Array features"));
         }
         other_unimplemented => todo!("{:?}", other_unimplemented),
     }
@@ -896,48 +890,11 @@ fn comparison_insn(
     }
 }
 
-/// The function that runs `lhs @> rhs` or `lhs && rhs`. When neither operand
-/// of `@>` is an array, the function of the dialect runs it, if the dialect
-/// has one: PostgreSQL's `@>` also compares jsonb values. The types of the
-/// operands are known only here, not when the statement is parsed.
-///
-/// FIXME(pg-catalog): This chooses between the pg_operator entries `anyarray @> anyarray` and `jsonb @> jsonb` from whether an operand is an array, because the AST does not carry PostgreSQL types. A lookup in pg_operator by the types of both operands, in an expression tree that carries PostgreSQL types, replaces this.
-fn containment_func(
-    op: &ast::Operator,
-    lhs_expr: &Expr,
-    rhs_expr: &Expr,
-    referenced_tables: Option<&TableReferences>,
-    resolver: &Resolver,
-) -> Result<Func> {
-    if matches!(op, ast::Operator::ArrayContains)
-        && !is_array(lhs_expr, referenced_tables, resolver)
-        && !is_array(rhs_expr, referenced_tables, resolver)
-    {
-        if let Some(name) = resolver.catalog.dialect.json_contains_function() {
-            let func = resolver.resolve_function(name, 2)?;
-            return Ok(func.unwrap_or_else(|| {
-                panic!("the dialect gives {name}() for @>, but no function has that name")
-            }));
-        }
-    }
-    resolver.require_custom_types("Array features")?;
-    Ok(Func::Scalar(match op {
-        ast::Operator::ArrayContains => ScalarFunc::ArrayContainsAll,
-        ast::Operator::ArrayOverlap => ScalarFunc::ArrayOverlap,
-        _ => unreachable!("only @> and && run an array function"),
-    }))
-}
-
-pub(super) fn is_null_literal(expr: &Expr) -> bool {
+fn is_null_literal(expr: &Expr) -> bool {
     matches!(expr, Expr::Literal(ast::Literal::Null))
 }
 
-/// Whether `expr` is an array, or a value of a type whose values are arrays,
-/// such as int2vector.
+/// Whether `expr` is an array.
 fn is_array(expr: &Expr, referenced_tables: Option<&TableReferences>, resolver: &Resolver) -> bool {
-    array_valued_type(
-        type_of(expr, &TypeEnv::new(referenced_tables, resolver)),
-        resolver.schema(),
-    )
-    .is_array()
+    type_of(expr, &TypeEnv::new(referenced_tables, resolver)).is_array()
 }
