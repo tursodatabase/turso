@@ -8,6 +8,7 @@ use crate::vdbe::builder::ProgramBuilder;
 use crate::vdbe::insn::{to_u32, IdxInsertFlags, InsertFlags, Insn};
 use crate::vdbe::BranchOffset;
 use crate::Result;
+use compact_str::CompactString;
 
 pub fn emit_values(
     program: &mut ProgramBuilder,
@@ -314,7 +315,9 @@ fn emit_values_to_index(
             count: to_u32(record_count),
             dest_reg: to_u32(record_reg),
             index_name: Some(index.name.as_str().to_string()),
-            affinity_str: affinity_str.as_ref().map(|s| (**s).clone()),
+            affinity_str: affinity_str
+                .as_ref()
+                .map(|s| CompactString::from(s.as_str())),
         });
         program.emit_insn(Insn::IdxInsert {
             cursor_id: *cursor_id,

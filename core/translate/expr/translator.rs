@@ -2,6 +2,7 @@ use super::*;
 use crate::dialect::CastDecision;
 use crate::translate::catalog::{AggregateClauses, WrittenCall};
 use crate::types::StrictType;
+use compact_str::CompactString;
 
 /// Reason why [translate_expr_no_constant_opt()] was called.
 #[derive(Debug)]
@@ -491,7 +492,7 @@ fn translate_subquery_result_expr(
                     program.emit_insn(Insn::Affinity {
                         start_reg: lhs_column_regs_start,
                         count,
-                        affinities: affinity_str.as_ref().clone(),
+                        affinities: CompactString::from(affinity_str.as_str()),
                     });
                 }
             }

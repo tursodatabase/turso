@@ -1,4 +1,5 @@
 use crate::{alloc, turso_assert, turso_assert_eq, types::AsValueRef, Result, Value, ValueRef};
+use compact_str::CompactString;
 
 use crate::ast::{self, ResolveType, SortOrder, TableInternalId};
 use rustc_hash::FxHashMap as HashMap;
@@ -668,7 +669,7 @@ pub(crate) struct HashBuildSignature {
     /// Build-table columns stored as payload.
     pub(crate) payload_refs: Vec<MaterializedColumnRef>,
     /// Affinity string applied to join keys.
-    pub(crate) key_affinities: String,
+    pub(crate) key_affinities: CompactString,
     /// Whether a bloom filter is enabled for this build.
     pub(crate) use_bloom_filter: bool,
     /// Rowid input cursor when the build side is materialized.
@@ -2753,7 +2754,7 @@ impl ProgramBuilder {
         self.emit_insn(Insn::Affinity {
             start_reg: register,
             count: NonZeroUsize::MIN,
-            affinities: affinity.aff_mask().to_string(),
+            affinities: std::iter::once(affinity.aff_mask()).collect(),
         });
     }
 

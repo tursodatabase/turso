@@ -21,6 +21,7 @@ use crate::util::escape_sql_string_literal;
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
 use crate::vdbe::insn::{to_u32, CmpInsFlags, InsertFlags, Insn, RegisterOrLiteral};
 use crate::{LimboError, Result, TEMP_DB_ID};
+use compact_str::CompactString;
 
 /// Renames a table in every row of `sqlite_schema` of its database, in its
 /// row of `sqlite_sequence`, in the row of its AUTOINCREMENT backing table,
@@ -474,7 +475,7 @@ fn emit_rename_sqlite_sequence_entry(
         .columns()
         .iter()
         .map(|col| col.affinity().aff_mask())
-        .collect::<String>();
+        .collect::<CompactString>();
 
     program.emit_insn(Insn::OpenWrite {
         cursor_id: seq_cursor_id,

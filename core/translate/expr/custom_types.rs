@@ -936,7 +936,7 @@ pub(crate) fn emit_encode_for_comparison(
     program.emit_insn(Insn::Affinity {
         start_reg: reg,
         count: std::num::NonZeroUsize::MIN,
-        affinities: storage_class.affinity().aff_mask().to_string(),
+        affinities: std::iter::once(storage_class.affinity().aff_mask()).collect(),
     });
     Ok(())
 }

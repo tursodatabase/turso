@@ -7,6 +7,7 @@ use crate::{
     },
     Result,
 };
+use compact_str::CompactString;
 
 use crate::ast;
 
@@ -243,7 +244,9 @@ pub fn emit_columns_to_destination(
                     count: to_u32(record_count),
                     dest_reg: to_u32(record_reg),
                     index_name: Some(dedupe_index.name.as_str().to_string()),
-                    affinity_str: affinity_str.as_ref().map(|s| (**s).clone()),
+                    affinity_str: affinity_str
+                        .as_ref()
+                        .map(|s| CompactString::from(s.as_str())),
                 });
                 program.emit_insn(Insn::IdxInsert {
                     cursor_id: *index_cursor_id,

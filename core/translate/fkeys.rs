@@ -1,4 +1,5 @@
 use crate::ast::{self, Expr, Literal, Name, QualifiedName, RefAct};
+use compact_str::CompactString;
 
 use super::{
     build_program, new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts,
@@ -511,7 +512,7 @@ where
 
 /// Build the index affinity mask string (one char per indexed column).
 #[inline]
-pub fn build_index_affinity_string(idx: &Index, table: &BTreeTable) -> String {
+pub(super) fn build_index_affinity_string(idx: &Index, table: &BTreeTable) -> CompactString {
     idx.columns
         .iter()
         .map(|ic| table.columns()[ic.pos_in_table].affinity().aff_mask())
@@ -1055,7 +1056,7 @@ fn emit_fk_self_ref_old_key_check(
         )?;
 
         if let Some(cnt) = NonZeroUsize::new(ncols) {
-            let affinities: String = fk_ref
+            let affinities: CompactString = fk_ref
                 .parent_key()
                 .map(|parent| table_btree.columns()[parent.pos].affinity().aff_mask())
                 .collect();

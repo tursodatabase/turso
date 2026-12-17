@@ -73,6 +73,7 @@ use crate::{
     },
     Connection, LimboError, Result, VirtualTable,
 };
+use compact_str::CompactString;
 use gencol::compute_generated_columns;
 use std::borrow::Cow;
 use std::num::NonZeroUsize;
@@ -2098,7 +2099,7 @@ fn emit_notnulls(
                     program.emit_insn(Insn::Affinity {
                         start_reg: column_mapping.register,
                         count: NonZeroUsize::MIN,
-                        affinities: affinity.aff_mask().to_string(),
+                        affinities: std::iter::once(affinity.aff_mask()).collect(),
                     });
                 }
 
@@ -3541,7 +3542,7 @@ fn emit_pk_uniqueness_check(
                     .unwrap_or_else(|| panic!("primary key column missing from insertion: {name}"));
                 col.column.affinity().aff_mask()
             })
-            .collect::<String>();
+            .collect::<CompactString>();
         for (i, (name, _)) in ctx.table.primary_key_columns.iter().enumerate() {
             let src_reg = insertion
                 .get_col_mapping_by_name(ctx.table.name.rules(), name)
@@ -3766,7 +3767,7 @@ fn emit_unique_index_check(
                 ctx.table.columns()[ic.pos_in_table].affinity().aff_mask()
             }
         })
-        .collect::<String>();
+        .collect::<CompactString>();
     program.emit_insn(Insn::Affinity {
         start_reg: idx_start_reg,
         count: NonZeroUsize::new(num_cols).expect("nonzero col count"),
@@ -4579,7 +4580,7 @@ fn emit_update_sqlite_sequence(
         .columns()
         .iter()
         .map(|col| col.affinity().aff_mask())
-        .collect::<String>();
+        .collect::<CompactString>();
     program.emit_insn(Insn::MakeRecord {
         start_reg: to_u32(record_start_reg),
         count: to_u32(2),
@@ -4735,8 +4736,8 @@ fn build_parent_key_image_for_insert(
     }
 
     // Apply affinities of the parent columns (or integer for rowid)
-    let aff: String = if pref.parent_uses_rowid {
-        "i".to_string()
+    let aff: CompactString = if pref.parent_uses_rowid {
+        CompactString::const_new("i")
     } else {
         parent_cols
             .iter()
@@ -4746,7 +4747,7 @@ fn build_parent_key_image_for_insert(
                 })?;
                 Ok::<_, crate::LimboError>(col.affinity().aff_mask())
             })
-            .collect::<Result<String, _>>()?
+            .collect::<Result<CompactString, _>>()?
     };
     if let Some(count) = NonZeroUsize::new(ncols) {
         program.emit_insn(Insn::Affinity {

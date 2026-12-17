@@ -12,6 +12,7 @@ use crate::sync::Arc;
 use crate::translate::row_security;
 use crate::types::StrictType;
 use crate::{turso_assert, turso_assert_eq, turso_assert_ne, SymbolTable};
+use compact_str::CompactString;
 
 use super::{
     index::emit_refill_index,
@@ -3096,7 +3097,7 @@ fn emit_strict_column_conversion(
     Ok(())
 }
 
-fn non_virtual_affinity_str(table: &BTreeTable) -> String {
+fn non_virtual_affinity_str(table: &BTreeTable) -> CompactString {
     table
         .columns()
         .iter()

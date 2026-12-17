@@ -64,6 +64,7 @@ use crate::{
     },
     CaptureDataChangesExt, Connection, HashSet, Result, MAIN_DB_ID,
 };
+use compact_str::CompactString;
 use std::num::NonZeroUsize;
 use tracing::{instrument, Level};
 use turso_macros::{turso_assert, turso_assert_eq};
@@ -2491,7 +2492,7 @@ fn emit_update_index_and_fk_checks(
                         .aff_mask()
                 }
             })
-            .collect::<String>();
+            .collect::<CompactString>();
         program.emit_insn(Insn::Affinity {
             start_reg: idx_start_reg,
             count: NonZeroUsize::new(num_cols).expect("nonzero col count"),

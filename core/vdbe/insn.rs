@@ -22,6 +22,7 @@ use crate::{
     vdbe::affinity::Affinity,
     PreparedProgram, Value,
 };
+use compact_str::CompactString;
 use strum::EnumCount;
 use strum_macros::{EnumDiscriminants, FromRepr, VariantArray};
 use turso_macros::Description;
@@ -1361,7 +1362,9 @@ pub enum Insn {
         count: u32,     // P2
         dest_reg: u32,  // P3
         index_name: Option<String>,
-        affinity_str: Option<String>,
+        /// One affinity character for each column. Most tables have few
+        /// columns, so the string is kept inline.
+        affinity_str: Option<CompactString>,
     },
 
     /// Halt the program.
@@ -2365,7 +2368,9 @@ pub enum Insn {
     Affinity {
         start_reg: usize,
         count: NonZeroUsize,
-        affinities: String,
+        /// One affinity character for each register. Most affinity strings
+        /// are short, so the string is kept inline.
+        affinities: CompactString,
     },
 
     /// Store the number of entries (an integer value) in the table or index opened by cursor P1 in register P2.

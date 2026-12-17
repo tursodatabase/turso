@@ -1,4 +1,5 @@
 use crate::translate::collate::CollationSeq;
+use compact_str::CompactString;
 use rustc_hash::FxHashMap as HashMap;
 use std::borrow::Cow;
 use std::num::NonZeroUsize;
@@ -1183,7 +1184,7 @@ pub(super) fn emit_upsert(
             if idx_meta.unique {
                 // Affinity on the key columns for the NoConflict probe
                 let ok = program.allocate_label();
-                let aff: String = idx_meta
+                let aff: CompactString = idx_meta
                     .columns
                     .iter()
                     .map(|c| {
