@@ -665,7 +665,7 @@ fn emit_notnull_constraint_check(
     skip_row_label: BranchOffset,
     resolver: &Resolver,
 ) -> crate::Result<()> {
-    let description = || format!("{}.{}", table_name, table_column.name);
+    let description = || compact_str::format_compact!("{}.{}", table_name, table_column.name);
     match or_conflict {
         ResolveType::Ignore => {
             program.emit_insn(Insn::IsNull {
@@ -2918,9 +2918,12 @@ fn emit_rowid_conflict_halt(
 ) {
     let table_name = target_table.table.name();
     let raw_desc = if let Some(idx) = rowid_alias_index {
-        table_name.to_string() + "." + target_table.table.columns().get(idx).unwrap().name.as_str()
+        compact_str::format_compact!(
+            "{table_name}.{}",
+            target_table.table.columns().get(idx).unwrap().name
+        )
     } else {
-        table_name.to_string() + ".rowid"
+        compact_str::format_compact!("{table_name}.rowid")
     };
     program.emit_insn(Insn::Halt {
         constraint_info: Some(Box::new(ConstraintInfo::primary_key(

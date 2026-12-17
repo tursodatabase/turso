@@ -303,7 +303,7 @@ fn emit_halt_if_table_has_rows(
         program.emit_insn(Insn::Halt {
             constraint_info: None,
             err_code: 1,
-            description: message.to_string(),
+            description: message.into(),
             on_error: crate::vdbe::insn::HaltAction::ABORT,
             description_reg: None,
         });
@@ -443,7 +443,7 @@ fn emit_column_constraints_validation(
                     program.emit_insn(Insn::Halt {
                         constraint_info: None,
                         err_code: 1,
-                        description: "type mismatch on DEFAULT".to_string(),
+                        description: CompactString::const_new("type mismatch on DEFAULT"),
                         on_error: crate::vdbe::insn::HaltAction::ABORT,
                         description_reg: None,
                     });
@@ -493,7 +493,7 @@ fn emit_column_constraints_validation(
                 program.emit_insn(Insn::Halt {
                     constraint_info: None,
                     err_code: 1,
-                    description: "NOT NULL constraint failed".to_string(),
+                    description: CompactString::const_new("NOT NULL constraint failed"),
                     on_error: crate::vdbe::insn::HaltAction::ABORT,
                     description_reg: None,
                 });

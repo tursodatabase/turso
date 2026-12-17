@@ -983,7 +983,9 @@ fn emit_group_aggregate_rows(
     program.emit_insn(Insn::Halt {
         constraint_info: None,
         err_code: crate::error::SQLITE_ERROR,
-        description: format!("materialized view {view_name} state is corrupted"),
+        description: compact_str::format_compact!(
+            "materialized view {view_name} state is corrupted"
+        ),
         on_error: crate::vdbe::insn::HaltAction::ABORT,
         description_reg: None,
     });

@@ -253,7 +253,7 @@ pub(super) fn emit_terminal_delta(
     program.emit_insn(Insn::Halt {
         constraint_info: None,
         err_code: crate::error::SQLITE_ERROR,
-        description: format!(
+        description: compact_str::format_compact!(
             "materialized view {view_name} received a row whose rowid already holds other values"
         ),
         on_error: crate::vdbe::insn::HaltAction::ABORT,
@@ -263,7 +263,7 @@ pub(super) fn emit_terminal_delta(
     program.emit_insn(Insn::Halt {
         constraint_info: None,
         err_code: crate::error::SQLITE_ERROR,
-        description: format!(
+        description: compact_str::format_compact!(
             "materialized view {view_name} received a retraction for a row it does not hold"
         ),
         on_error: crate::vdbe::insn::HaltAction::ABORT,

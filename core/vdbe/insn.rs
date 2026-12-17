@@ -1371,7 +1371,9 @@ pub enum Insn {
     Halt {
         constraint_info: Option<Box<ConstraintInfo>>,
         err_code: usize,
-        description: String,
+        /// Most descriptions are short, such as the `table.column` of a
+        /// constraint, so the text is kept inline.
+        description: CompactString,
         /// What the halt does with its error. A halt without an error
         /// (`err_code` 0) only reads it for `RAISE(IGNORE)`.
         on_error: HaltAction,
@@ -1383,9 +1385,11 @@ pub enum Insn {
     /// Halt the program if P3 is null.
     HaltIfNull {
         constraint_info: Option<Box<ConstraintInfo>>,
-        target_reg: usize,   // P3
-        description: String, // p4
-        err_code: usize,     // p1
+        target_reg: usize, // P3
+        /// The `table.column` of the constraint. Most are short, so the text
+        /// is kept inline.
+        description: CompactString, // p4
+        err_code: usize,   // p1
         /// The action of the NOT NULL error (see `LimboError::error_action`).
         on_error: crate::error::ErrorAction, // p2
     },

@@ -312,7 +312,7 @@ impl CatalogWriter {
         program.emit_insn(Insn::Halt {
             constraint_info: None,
             err_code: SQLITE_ERROR,
-            description: missing,
+            description: missing.into(),
             on_error: HaltAction::ABORT,
             description_reg: None,
         });
@@ -419,7 +419,8 @@ impl CatalogWriter {
             description: format!(
                 "cannot insert a row of a built-in object into {}",
                 self.table_name
-            ),
+            )
+            .into(),
             on_error: HaltAction::ABORT,
             description_reg: None,
         });
@@ -488,7 +489,8 @@ impl CatalogWriter {
                 description: format!(
                     "duplicate key value violates unique constraint \"{}\"",
                     index.name
-                ),
+                )
+                .into(),
                 on_error: HaltAction::ABORT,
                 description_reg: None,
             });

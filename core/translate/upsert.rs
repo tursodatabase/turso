@@ -524,8 +524,9 @@ pub(super) fn emit_upsert(
         program.emit_insn(Insn::Halt {
             constraint_info: None,
             err_code: SQLITE_ERROR,
-            description: "ON CONFLICT DO UPDATE command cannot affect row a second time"
-                .to_string(),
+            description: CompactString::const_new(
+                "ON CONFLICT DO UPDATE command cannot affect row a second time",
+            ),
             on_error: crate::vdbe::insn::HaltAction::ABORT,
             description_reg: None,
         });
@@ -1077,7 +1078,7 @@ pub(super) fn emit_upsert(
         program.emit_insn(Insn::Halt {
             constraint_info: None,
             err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
-            description: format!(
+            description: compact_str::format_compact!(
                 "{}.{}",
                 table.name(),
                 table
@@ -1682,7 +1683,7 @@ fn emit_set_value_notnull_check(
             constraint_info: None,
             target_reg: set_value_reg,
             err_code: SQLITE_CONSTRAINT_NOTNULL,
-            description: table.name().to_string() + "." + column.name.as_str(),
+            description: compact_str::format_compact!("{}.{}", table.name(), column.name),
             on_error: crate::error::ErrorAction::Abort,
         });
     }
@@ -1731,7 +1732,11 @@ fn emit_generated_column_notnull_checks(
             constraint_info: None,
             target_reg: layout.to_register(new_start, idx),
             err_code: SQLITE_CONSTRAINT_NOTNULL,
-            description: format!("{}.{}", ctx.table.name.as_str(), column.name.as_str()),
+            description: compact_str::format_compact!(
+                "{}.{}",
+                ctx.table.name.as_str(),
+                column.name.as_str()
+            ),
             on_error: crate::error::ErrorAction::Abort,
         });
     }

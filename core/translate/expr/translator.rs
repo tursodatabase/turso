@@ -639,8 +639,9 @@ fn translate_subquery_result_expr(
                     constraint_info: None,
                     target_reg: row_count_reg,
                     err_code: SQLITE_ERROR,
-                    description: "more than one row returned by a subquery used as an expression"
-                        .to_string(),
+                    description: CompactString::const_new(
+                        "more than one row returned by a subquery used as an expression",
+                    ),
                     on_error: crate::error::ErrorAction::Abort,
                 });
             }
@@ -3164,7 +3165,7 @@ fn translate_raise_expr(
             program.emit_insn(Insn::Halt {
                 constraint_info: None,
                 err_code: 0,
-                description: String::new(),
+                description: CompactString::default(),
                 on_error: crate::vdbe::insn::HaltAction::Ignore,
                 description_reg: None,
             });
@@ -3186,7 +3187,7 @@ fn translate_raise_expr(
                         program.emit_insn(Insn::Halt {
                             constraint_info: None,
                             err_code,
-                            description: sanitize_string(s),
+                            description: sanitize_string(s).into(),
                             on_error: crate::vdbe::insn::HaltAction::Raise(action),
                             description_reg: None,
                         });
@@ -3198,7 +3199,7 @@ fn translate_raise_expr(
                         program.emit_insn(Insn::Halt {
                             constraint_info: None,
                             err_code,
-                            description: String::new(),
+                            description: CompactString::default(),
                             on_error: crate::vdbe::insn::HaltAction::Raise(action),
                             description_reg: Some(crate::vdbe::insn::to_u32(reg)),
                         });

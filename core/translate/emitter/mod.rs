@@ -2453,7 +2453,7 @@ fn emit_check_constraint_bytecode(
                 program.emit_insn(Insn::Halt {
                     constraint_info: Some(Box::new(constraint_info)),
                     err_code: SQLITE_CONSTRAINT_CHECK,
-                    description: constraint_name.to_string(),
+                    description: constraint_name.into(),
                     on_error: crate::vdbe::insn::HaltAction::Error(
                         crate::error::ErrorAction::from_resolve_type(or_conflict),
                     ),

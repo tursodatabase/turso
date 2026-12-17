@@ -1820,7 +1820,7 @@ fn emit_rowid_generation(
         program.emit_insn(Insn::Halt {
             constraint_info: None,
             err_code: crate::error::SQLITE_FULL,
-            description: "database or disk is full".to_string(),
+            description: CompactString::const_new("database or disk is full"),
             on_error: crate::vdbe::insn::HaltAction::ABORT,
             description_reg: None,
         });
@@ -2173,7 +2173,7 @@ fn emit_notnulls(
                 target_reg: check_reg,
                 err_code: SQLITE_CONSTRAINT_NOTNULL,
                 description: {
-                    let mut description = String::with_capacity(
+                    let mut description = CompactString::with_capacity(
                         ctx.table.name.as_str().len() + column_mapping.column.name.len() + 2,
                     );
                     description.push_str(ctx.table.name.as_str());
@@ -3576,13 +3576,13 @@ fn emit_pk_uniqueness_check(
                 target_pc: ctx.loop_labels.row_done,
             });
         } else {
-            let raw_desc = ctx
-                .table
-                .primary_key_columns
-                .iter()
-                .map(|(name, _)| format!("{}.{}", ctx.table.name.as_str(), name))
-                .collect::<Vec<_>>()
-                .join(", ");
+            let raw_desc = qualified_column_names(
+                ctx.table.name.as_str(),
+                ctx.table
+                    .primary_key_columns
+                    .iter()
+                    .map(|(name, _)| name.as_str()),
+            );
             let mut constraint_info = ConstraintInfo::primary_key(
                 ctx.table.name.as_str(),
                 ctx.table.primary_key_constraint_name.clone(),
@@ -3651,7 +3651,8 @@ fn emit_pk_uniqueness_check(
             });
             break 'emit_halt;
         }
-        let raw_desc = format!("{}.{}", ctx.table.name.as_str(), rowid_column_name);
+        let raw_desc =
+            compact_str::format_compact!("{}.{}", ctx.table.name.as_str(), rowid_column_name);
         program.emit_insn(Insn::Halt {
             constraint_info: Some(Box::new(ConstraintInfo::primary_key(
                 ctx.table.name.as_str(),
@@ -4374,19 +4375,35 @@ fn insert_select_temp_table(table: &Table, columns: &[InsertTarget]) -> Result<A
 /// Build the UNIQUE constraint error description to match sqlite
 /// columns:     `t.c1` or `t.k, t.c1`
 /// expressions: `index 'i'`
-pub fn format_unique_violation_desc(table: &BTreeTable, index: &Index) -> String {
+pub(super) fn format_unique_violation_desc(table: &BTreeTable, index: &Index) -> CompactString {
     if index.columns.iter().any(|c| c.expression().is_some()) {
-        return format!("index '{}'", index.name.as_str());
+        return compact_str::format_compact!("index '{}'", index.name.as_str());
     }
-    index
-        .columns
-        .iter()
-        .map(|c| {
-            let column = &table.columns()[c.pos_in_table].name;
-            format!("{}.{column}", table.name.as_str())
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
+    qualified_column_names(
+        table.name.as_str(),
+        index
+            .columns
+            .iter()
+            .map(|c| table.columns()[c.pos_in_table].name.as_str()),
+    )
+}
+
+/// The `table.column` names of `columns`, separated by ", ", as the error
+/// text of a UNIQUE or PRIMARY KEY constraint gives them.
+fn qualified_column_names<'a>(
+    table_name: &str,
+    columns: impl Iterator<Item = &'a str>,
+) -> CompactString {
+    let mut names = CompactString::default();
+    for (i, column) in columns.enumerate() {
+        if i > 0 {
+            names.push_str(", ");
+        }
+        names.push_str(table_name);
+        names.push('.');
+        names.push_str(column);
+    }
+    names
 }
 
 fn emit_index_column_value_for_insert(

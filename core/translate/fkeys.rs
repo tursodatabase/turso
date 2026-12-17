@@ -545,7 +545,7 @@ pub fn emit_fk_restrict_halt(
     program.emit_insn(Insn::Halt {
         constraint_info,
         err_code: SQLITE_CONSTRAINT_FOREIGNKEY,
-        description: "FOREIGN KEY constraint failed".to_string(),
+        description: CompactString::const_new("FOREIGN KEY constraint failed"),
         on_error: crate::vdbe::insn::HaltAction::ABORT,
         description_reg: None,
     });

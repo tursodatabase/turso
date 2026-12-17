@@ -22,6 +22,7 @@ use crate::util::normalize_ident;
 use crate::vdbe::builder::{DroppedTableIndexes, ProgramBuilder, ProgramBuilderOpts};
 use crate::vdbe::insn::{DeferredFkCounter, FkCounterKind, Insn};
 use crate::Result;
+use compact_str::CompactString;
 
 use super::plan::{ColumnUsedMask, JoinedTable, TableReferences};
 
@@ -294,7 +295,7 @@ pub fn emit_delete_of_dropped_table(
             });
             program.emit_halt_err(
                 SQLITE_ERROR,
-                "foreign keys on WITHOUT ROWID tables are not supported".to_string(),
+                CompactString::const_new("foreign keys on WITHOUT ROWID tables are not supported"),
             );
             program.preassign_label_to_next_insn(is_empty);
             program.emit_insn(Insn::Close { cursor_id });
