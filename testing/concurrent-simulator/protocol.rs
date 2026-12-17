@@ -154,7 +154,7 @@ pub(crate) fn limbo_error_to_kind(err: &LimboError) -> &'static str {
         LimboError::CheckpointFailed(_) => "CheckpointFailed",
         err if err.is_parse_error() => "ParseError",
         LimboError::DependentObjects(_) => "DependentObjects",
-        LimboError::TxError(_) => "TxError",
+        LimboError::TxError(_) | LimboError::UndefinedSavepoint { .. } => "TxError",
         LimboError::TransactionAlreadyActive => "TransactionAlreadyActive",
         LimboError::NoActiveTransaction { op: "commit" } => "NoActiveTransactionCommit",
         LimboError::NoActiveTransaction { .. } => "NoActiveTransactionRollback",

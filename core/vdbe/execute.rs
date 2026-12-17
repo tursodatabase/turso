@@ -5956,7 +5956,10 @@ pub(super) fn op_savepoint(
             match release_result {
                 SavepointResult::NotFound => {
                     mark_unlikely();
-                    return Err(LimboError::TxError(format!("no such savepoint: {name}")).into());
+                    return Err(LimboError::UndefinedSavepoint {
+                        name: name.to_string(),
+                    }
+                    .into());
                 }
                 SavepointResult::Release => {
                     let _ = conn.release_named_savepoint_frame(name);
@@ -5997,7 +6000,10 @@ pub(super) fn op_savepoint(
 
             let Some(deferred_fk_snapshot) = deferred_fk_snapshot else {
                 mark_unlikely();
-                return Err(LimboError::TxError(format!("no such savepoint: {name}")).into());
+                return Err(LimboError::UndefinedSavepoint {
+                    name: name.to_string(),
+                }
+                .into());
             };
             let frame_info = conn.rollback_named_savepoint_frame(name);
             mirror_named_savepoint_to_active_non_main_databases(
