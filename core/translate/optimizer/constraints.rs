@@ -949,7 +949,7 @@ pub fn table_constraints_from_where_clause(
                     BinaryExprSide::Lhs,
                 ),
             ] {
-                // A search reads the key under a node that does not change the stored value.
+                // Look through a cast that keeps the stored value, such as varchar to text.
                 let constrained = key_operand(constrained, resolver.catalog.typer_if_any());
                 let (table_col_pos, expr, is_rowid, table_column, index) = match constrained {
                     ast::Expr::Column {
@@ -1072,7 +1072,7 @@ pub fn table_constraints_from_where_clause(
             // the term constrains no column of this table.
             comparison.collation(&context, &mut term_collations[i])?;
 
-            // A search reads the key under a node that does not change the stored value.
+            // Look through a cast that keeps the stored value, such as varchar to text.
             let lhs = key_operand(comparison.lhs, resolver.catalog.typer_if_any());
             if let Some((table_col_pos, is_rowid)) =
                 in_operand_column(lhs, table_reference.internal_id, rowid_alias_column)
@@ -1340,9 +1340,9 @@ pub fn table_constraints_from_where_clause(
     Ok(cs)
 }
 
-/// The position of the index key expression that is a relabel node over a value that
-/// `is_key` accepts, when the node does not change the stored value. As in PostgreSQL,
-/// the node is ignored on both the index key and the term operand ([key_operand]).
+/// Returns the position of the index key that is a relabel node over a value that `is_key`
+/// accepts, such as `v::text` on a varchar column. As in PostgreSQL, a search ignores the
+/// relabel on both the index key and the term operand ([key_operand]).
 fn relabeled_key_position(
     index: &Index,
     typer: Option<&dyn crate::dialect::DialectTyper>,

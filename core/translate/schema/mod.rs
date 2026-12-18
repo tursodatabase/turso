@@ -60,8 +60,8 @@ use crate::ast;
 use crate::ast::{ColumnDefinition, TableInternalId};
 use turso_ext::VTabKind;
 
-// FIXME(pg-engine-errors): SQLite's text, 42601 by the default rule. A typed Refusal
-// replaces it.
+// FIXME(pg-engine-errors): the errors have SQLite's text and get the default SQLSTATE
+// 42601. A typed Refusal replaces them.
 pub(crate) fn validate_default_expr(expr: &ast::Expr, col: &ColumnDefinition) -> Result<()> {
     let expr = translate_ident_to_string_literal(expr).unwrap_or_else(|| Box::new(expr.clone()));
     walk_expr(&expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
@@ -3048,6 +3048,6 @@ pub(crate) fn relation_name_is_taken(
     if if_not_exists {
         return Ok(true);
     }
-    // FIXME(pg-engine-errors): 42P07 from this text; a typed Refusal replaces it.
+    // FIXME(pg-engine-errors): 42P07 comes from this text. A typed Refusal replaces it.
     bail_parse_error!("relation \"{name}\" already exists")
 }

@@ -141,8 +141,8 @@ pub use walk::{
 };
 pub(crate) use walk::{expression_can_fail_on_input, typed_node_volatility};
 
-/// Panics when a SQLite rule is asked about a typed node. The dialect decides everything about
-/// such a node, so the caller has a bug. `node` is the variant name.
+/// Panics when code applies a SQLite rule, such as affinity, to a typed node. The dialect decides
+/// everything about such a node, so the caller has a bug. `node` is the variant name.
 #[cold]
 pub(super) fn panic_sqlite_rule_on_typed_node(rule: &str, node: &'static str) -> ! {
     panic!("the engine's {rule} do not apply to a typed {node} node")

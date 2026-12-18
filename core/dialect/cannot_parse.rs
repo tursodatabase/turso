@@ -144,7 +144,7 @@ impl Dialect for DialectThatCannotParse {
         crate::dialect::format_rewritten_table_sql(self, stmt)
     }
 
-    // Every stored table is engine text.
+    // Every stored table is SQLite text.
     fn rewrite_stored_table_sql(
         &self,
         _sql: &str,
@@ -167,7 +167,7 @@ impl Dialect for DialectThatCannotParse {
         crate::dialect::parse_statement(self, sql)
     }
 
-    // Every stored index is engine text.
+    // Every stored index is SQLite text.
     fn rewrite_stored_index_sql(
         &self,
         _sql: &str,

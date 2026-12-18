@@ -489,7 +489,7 @@ pub(super) fn bind_insert_statement(
     };
     let targets = bind_insert_columns(&table, columns, num_values, &*resolver.catalog.dialect)?;
     if let InsertSource::Query(query) = &mut source {
-        // The typer converts each value to its column, for any table.
+        // The typer casts each value to its column's type, for any table.
         resolver
             .typing
             .assign_insert_source(&mut query.plan, &|position| {
@@ -2560,9 +2560,9 @@ fn bind_insert_values(
                                 completion: crate::translate::expr::FinishMode::ByCaller,
                                 ..*scope
                             };
-                            // FIXME(pg-insert-row): PostgreSQL types the whole row before
-                            // converting, so `VALUES ($1, $1)` into int and text columns gives
-                            // 42P08. Bind the whole row first, then convert.
+                            // FIXME(pg-insert-row): PostgreSQL types the whole row before it
+                            // casts, so `VALUES ($1, $1)` into int and text columns fails with
+                            // 42P08. Bind the whole row first, then cast.
                             for row in values_expr.iter_mut() {
                                 for (position, expr) in row.iter_mut().enumerate() {
                                     bind_and_rewrite_expr(

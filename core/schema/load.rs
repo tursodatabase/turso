@@ -111,7 +111,7 @@ impl SchemaLoad {
 
     /// Builds the tables that waited for dialect state, with their views and indexes.
     /// The dialect calls it in a load step, after it loaded its state.
-    // FIXME(pg-schema-load): goes with [crate::dialect::StoredTable::Wait].
+    // FIXME(pg-schema-load): delete this with [crate::dialect::StoredTable::Wait].
     pub fn load_pending_tables(&mut self) -> Result<()> {
         if !self.schema.has_pending_tables() {
             return Ok(());

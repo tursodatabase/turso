@@ -10094,8 +10094,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     _ => {}
                 }
             }
-            // A frame can write the dialect's state tables and a table that needs that
-            // state, so the frame's schema gets the state rows that the frame writes.
+            // A frame can write a `CREATE TYPE` and a table with a column of that type, so
+            // the frame's schema gets the state rows that the frame writes.
             let state_tables = connection.dialect().schema_state_tables();
             let mut state_rows = Vec::new();
             if !state_tables.is_empty() {

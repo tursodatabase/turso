@@ -158,7 +158,7 @@ pub struct Resolver<'a> {
     /// operates as a side-channel since limbo rewrites the AST rather than
     /// redirecting column reads at codegen time.
     pub register_columns: HashMap<usize, RegisterColumn>,
-    /// The planned subqueries that give one row.
+    /// The planned subqueries that return one row.
     pub(super) subqueries: Rc<PlannedSubqueries>,
     /// Context and metadata for resolving Expr::Column values that use
     /// [TableInternalId::SELF_TABLE] as a placeholder. It is boxed because
@@ -310,7 +310,7 @@ pub(crate) struct RowValueSubqueryColumn {
     /// Lets comparisons follow SQLite's affinity rules, as in
     /// `(SELECT text_col FROM ...) > some_numeric_expr`.
     pub(crate) affinity: Affinity,
-    /// The column's type, as `type_of` gives it for a read of the column.
+    /// The column's type, as `type_of` returns it for a read of the column.
     pub(crate) expr_type: ExprType,
 }
 
@@ -449,8 +449,8 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// Makes the statement's lookups need USAGE of `role`. Restarts typing so that the typer
-    /// uses the same namespaces. Nothing is typed yet.
+    /// Makes the statement's schema lookups need USAGE of `role`. Restarts the typer so that
+    /// its lookups check the same role. Nothing is typed yet.
     pub(super) fn require_usage_for(&mut self, role: RoleId) {
         self.catalog.require_usage_for(role);
         self.typing = crate::translate::typing::TyperHandle::start(&self.catalog);
@@ -2123,7 +2123,7 @@ pub(crate) struct OffsetCounter {
     pub(crate) sum: usize,
 }
 
-/// [emit_limit_counter] and [emit_offset_counter] when the dialect's function tests each count
+/// [emit_limit_counter] and [emit_offset_counter] when a dialect function checks each count
 /// ([LimitOffsetEvaluation::ByDialect]). Computes OFFSET before LIMIT.
 pub(super) fn emit_typed_counters(
     program: &mut ProgramBuilder,
@@ -2146,7 +2146,7 @@ pub(super) fn emit_typed_counters(
         None => None,
     };
     if matches!(limit, Expr::Literal(_)) {
-        // The engine wrote this count, for a scalar subquery with no LIMIT.
+        // Core wrote this count, for a scalar subquery with no LIMIT.
         emit_limit_counter(program, limit, reg_limit, resolver)?;
     } else {
         program.add_comment(program.offset(), "LIMIT counter");

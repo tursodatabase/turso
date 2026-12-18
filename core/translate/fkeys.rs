@@ -964,12 +964,12 @@ fn emit_fk_parent_old_probes(
             match resolver.catalog.dialect.referenced_key_change() {
                 // The caller already found that the new key differs.
                 ReferencedKeyChange::UnequalValue => {}
-                // As PostgreSQL: a RESTRICT key that fails at once fails for every row that
-                // references the old key, the row itself included.
+                // As PostgreSQL: a RESTRICT key fails for every row that references the old
+                // key, the row itself included. `UPDATE t SET k = 1.00, r = 1.00` fails.
                 ReferencedKeyChange::OtherStoredBytes
                     if restrict_fails_at_once(resolver, fk_ref.fk.on_update) => {}
-                // The new key can be equal to the old one with other bytes. Then the row
-                // still has the key that its new child key references.
+                // The new key can be equal to the old one with other bytes, such as numeric
+                // 1.0 and 1.00. Then the row still has the key that its new child key references.
                 ReferencedKeyChange::OtherStoredBytes => {
                     let own_key_is_unequal = program.allocate_label();
                     emit_unequal_key_check(
@@ -1497,7 +1497,7 @@ pub(crate) fn emit_fk_child_new_key_check(
             )?;
             let parent_reg = new_reg(column.parent.pos);
             // In a typed dialect, the parent key type's operator class orders the key. A
-            // child value compared as stored then equals the parent when pfeqop says so.
+            // child value compared as stored then equals the parent when pfeqop is true.
             let collation = match (write, &column.parent.collation) {
                 (_, collation @ (CollationSeq::Type(_) | CollationSeq::Dialect(_)))
                 | (ChildRowWrite::Update { .. }, collation) => collation.clone(),

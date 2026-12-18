@@ -196,8 +196,8 @@ pub(super) fn translate_create_index(
     let Some(table) = table else {
         // The index's target table always lives in the index's own database,
         // so SQLite qualifies the missing table with that database name.
-        // FIXME(pg-engine-errors): 42P01 here also for a sequence or view. A Refusal
-        // (42809) replaces it.
+        // FIXME(pg-engine-errors): a sequence also gets 42P01 here. PostgreSQL returns
+        // 42809 for `CREATE INDEX ON seq (last_value)`. A typed Refusal replaces it.
         crate::bail_parse_error!("no such table: {}.{}", db_name, original_tbl_name.as_str());
     };
     let Some(tbl) = table.btree() else {
@@ -422,8 +422,8 @@ pub(super) fn translate_create_index(
     Ok(())
 }
 
-/// Fails when the engine cannot order the expression key `key` of an index on `table` the
-/// way the typed dialect does. `bound` is the bound key expression.
+/// Fails when the expression key `key` of an index on `table` does not sort by its stored value
+/// in the typed dialect. `bound` is the bound key expression.
 // FIXME(pg-opfamily): an expression key is in stored-value order. PostgreSQL orders it with
 // its type's default btree comparison function. The index would need to keep the type.
 pub(crate) fn check_typed_index_key(
@@ -490,13 +490,13 @@ pub(super) fn check_index_key_column_type(
         return Ok(());
     }
     // A typed key orders with its type's default btree comparison function
-    // ([crate::dialect::DialectTyper::key_order]). A type without one cannot be a key.
+    // ([crate::dialect::DialectTyper::key_order]). A type without one, like xml, cannot be a key.
     let order = column.key_collation(
         resolver.catalog.typer_if_any(),
         crate::dialect::KeyRequirement::Order,
     )?;
-    // FIXME(pg-opfamily): the MVCC index store cannot handle a comparison that fails, so we
-    // refuse a typed key unless its comparison is total ([crate::dialect::DialectCompareFunc::infallible]).
+    // FIXME(pg-opfamily): the MVCC index store cannot handle a comparison that fails, so a
+    // typed key needs a comparison that never fails ([crate::dialect::DialectCompareFunc]).
     // PostgreSQL indexes any type with a btree opclass. An MVCC store that can fail fixes this.
     if mvcc && matches!(&order, CollationSeq::Dialect(ordering) if !ordering.is_infallible()) {
         return Err(crate::translate::collate::no_native_comparison_error());
@@ -1232,7 +1232,7 @@ fn resolve_sorted_columns_with_catalog(
         } else {
             let collation = if dialect.typer(Some(schema)).is_some() {
                 // Only the typer knows an expression's type. [check_typed_index_key] accepts only
-                // keys that order as stored values, so BINARY is correct.
+                // keys that sort by their stored values, so BINARY is correct.
                 CollationSeq::BINARY
             } else {
                 let ty = expression_type(

@@ -553,7 +553,7 @@ pub(super) fn emit_upsert(
             rowid_reg: ctx.conflict_rowid_reg,
             target_pc: row_not_written,
         });
-        // FIXME(pg-engine-errors): 21000 from this text; a Halt with a typed error replaces it.
+        // FIXME(pg-engine-errors): 21000 comes from this text. Use a Halt with a typed error.
         program.emit_insn(Insn::Halt {
             constraint_info: None,
             err_code: SQLITE_ERROR,
@@ -948,7 +948,7 @@ pub(super) fn emit_upsert(
             )?;
 
             // The generated columns were computed from the SET values. When a SET column
-            // is an engine array column, a read of the row can give other values, so
+            // is an engine array column, a read of the row can return other values, so
             // compute them again from the encoded row.
             if computes_generated_columns_after_encode {
                 let dml_ctx = DmlColumnContext::layout(

@@ -73,7 +73,7 @@ impl<'a, 'schema> ExprContext<'a, 'schema> {
         sort_key_collation(expr, self)
     }
 
-    /// The typer's type of the bound expression `expr`, or None without a typer.
+    /// The dialect type of the bound expression `expr`, or None without a typer.
     pub(super) fn dialect_type(&self, expr: &Expr) -> Result<Option<crate::ast::ValueType>> {
         // A schema expression reads the columns of its own table.
         if let Some(schema_table) = self.schema_table {

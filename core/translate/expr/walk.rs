@@ -503,7 +503,7 @@ pub fn expr_references_outer_query(expr: &ast::Expr, table_references: &TableRef
 /// expression for other rows than the original plan: more rows, or fewer
 /// rows when it stops at the first match.
 ///
-/// `env` gives the types of typed nodes.
+/// `env` has the types of typed nodes.
 pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> bool {
     let mut can_fail = false;
     walk_expr(expr, &mut |expr: &ast::Expr| -> Result<WalkControl> {

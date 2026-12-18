@@ -1182,7 +1182,7 @@ pub fn translate_create_sequence(
         if if_not_exists {
             return Ok(());
         }
-        // FIXME(pg-engine-errors): 42P07 from this text; a typed Refusal replaces it.
+        // FIXME(pg-engine-errors): 42P07 comes from this text. A typed Refusal replaces it.
         bail_parse_error!("sequence \"{}\" already exists", normalized_name);
     }
 
@@ -1329,7 +1329,7 @@ pub fn translate_drop_sequence(
         if if_exists {
             return Ok(());
         }
-        // FIXME(pg-engine-errors): 42P01 from this text; a typed Refusal replaces it.
+        // FIXME(pg-engine-errors): 42P01 comes from this text. A typed Refusal replaces it.
         bail_parse_error!("sequence \"{}\" does not exist", normalized_name);
     };
     if let Some(usage) = schema::find_object_using_sequence(
@@ -1362,7 +1362,7 @@ pub fn translate_drop_sequence(
         if if_exists {
             return Ok(());
         }
-        // FIXME(pg-engine-errors): 42P01 from this text; a typed Refusal replaces it.
+        // FIXME(pg-engine-errors): 42P01 comes from this text. A typed Refusal replaces it.
         bail_parse_error!("sequence \"{}\" does not exist", normalized_name);
     }
 
@@ -1461,11 +1461,11 @@ pub fn translate_alter_sequence_owned_by(
 ) -> Result<()> {
     let normalized_name = normalize_ident(resolver.schema().ident_rules(), seq_name.name.as_str());
     let Some(namespace) = sequence_namespace(seq_name, resolver)? else {
-        // FIXME(pg-engine-errors): 42P01 from this text; a typed Refusal replaces it.
+        // FIXME(pg-engine-errors): 42P01 comes from this text. A typed Refusal replaces it.
         bail_parse_error!("sequence \"{normalized_name}\" does not exist");
     };
     if is_identity_sequence(resolver, namespace, &normalized_name) {
-        // FIXME(pg-engine-errors): 0A000 from this text; NotSupported or a Refusal replaces it.
+        // FIXME(pg-engine-errors): 0A000 comes from this text. Return NotSupported instead.
         bail_parse_error!("cannot change ownership of identity sequence");
     }
     let owner_column = match owner {
@@ -1481,7 +1481,8 @@ pub fn translate_alter_sequence_owned_by(
                 })
             });
             let (Some(table_namespace), Some(table)) = (table_namespace, table) else {
-                // FIXME(pg-engine-errors): 42P01 from this text; a typed Refusal replaces it.
+                // FIXME(pg-engine-errors): 42P01 comes from this text.
+                // A typed Refusal replaces it.
                 bail_parse_error!("relation \"{normalized_table}\" does not exist");
             };
             if table_namespace.database_id != namespace.database_id
@@ -1493,7 +1494,8 @@ pub fn translate_alter_sequence_owned_by(
                 .get_column(column.as_str())
                 .map(|(_, column)| column.name.clone())
             else {
-                // FIXME(pg-engine-errors): 42703 from this text; a typed Refusal replaces it.
+                // FIXME(pg-engine-errors): 42703 comes from this text.
+                // A typed Refusal replaces it.
                 bail_parse_error!(
                     "column \"{}\" of relation \"{normalized_table}\" does not exist",
                     column.as_str()
@@ -1508,7 +1510,8 @@ pub fn translate_alter_sequence_owned_by(
                     )
                 });
             if sequence_owner.is_some() && table_owner.is_some() && sequence_owner != table_owner {
-                // FIXME(pg-engine-errors): 55000 from this text; a typed Refusal replaces it.
+                // FIXME(pg-engine-errors): 55000 comes from this text.
+                // A typed Refusal replaces it.
                 bail_parse_error!("sequence must have same owner as table it is linked to");
             }
             Some(OwnerColumn {
@@ -1608,7 +1611,7 @@ pub(crate) fn sequence_called_by(
         crate::dialect::SequenceArgument::Name(text) => {
             resolve_sequence_name(&crate::util::dequote(text), resolver)
         }
-        // Only the typer knows what the value is.
+        // A typed constant such as `'s'::regclass`. The typer finds its sequence.
         crate::dialect::SequenceArgument::Value(value) => {
             resolver.catalog.typer().sequence_of(&value).ok()
         }

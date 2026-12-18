@@ -197,7 +197,7 @@ pub struct Sorter {
 /// The keys of one sorter, shared by the records of its chunk heap.
 struct SorterKeys {
     key_info: Vec<KeyInfo>,
-    /// A key has a typed dialect's order, whose comparison can fail.
+    /// True when a key has a typed dialect's order, whose comparison can fail.
     dialect: bool,
     /// The first comparison error while the chunk heap ordered its records. The heap cannot
     /// return an error, so the sorter checks this after each heap change.

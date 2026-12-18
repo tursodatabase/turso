@@ -1103,13 +1103,13 @@ pub fn translate_grant(
             ));
         };
         if kind == ast::RelationKind::Index {
-            // FIXME(pg-engine-errors): PostgreSQL's wording in core. A typed `Refusal`
-            // that the dialect words replaces it.
+            // FIXME(pg-engine-errors): PostgreSQL's message text is in core. A typed `Refusal`
+            // would let the dialect write it.
             bail_parse_error!("\"{normalized_name}\" is an index");
         }
         if *on_sequences && kind != ast::RelationKind::Sequence {
-            // FIXME(pg-engine-errors): PostgreSQL's wording in core. A typed `Refusal`
-            // that the dialect words replaces it.
+            // FIXME(pg-engine-errors): PostgreSQL's message text is in core. A typed `Refusal`
+            // would let the dialect write it.
             bail_parse_error!("\"{normalized_name}\" is not a sequence");
         }
         // Only the main database has dialect schema state to store the

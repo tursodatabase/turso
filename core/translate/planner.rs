@@ -630,7 +630,7 @@ pub(super) fn parse_where(
     if let Some(mut where_expr) = where_clause {
         // BETWEEN is rewritten to binary terms here so each side can be
         // considered independently by constraint extraction and range planning.
-        // A typed dialect's typer writes the two BETWEEN comparisons itself.
+        // The typer writes the two comparisons of `x BETWEEN a AND b` itself.
         if !resolver.typing.has_typer() {
             rewrite_between_exprs(&mut where_expr, Some(resolver))?;
         }
@@ -1428,8 +1428,9 @@ pub(super) fn parse_limit(
     Ok((Some(limit.expr), limit.offset))
 }
 
-/// Binds a copy of a LIMIT or OFFSET with the query's tables, then also with the
-/// enclosing tables, and says whose column it names. Gives the second bind's error.
+/// Binds a copy of a LIMIT or OFFSET with the query's tables, then also with the enclosing
+/// tables, and returns which query owns the column it names, or the second bind's error.
+/// Example: PostgreSQL fails `SELECT a FROM t LIMIT a` with 42P10.
 fn row_count_column(
     written: &Expr,
     (joined_tables, outer_query_refs): (&[JoinedTable], &[OuterQueryReference]),

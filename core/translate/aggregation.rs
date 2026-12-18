@@ -623,8 +623,8 @@ pub(crate) fn open_aggregate_sorter(
         tables,
         resolver,
     )?;
-    // SQLite keeps the last row with equal DISTINCT keys. A typed aggregate keeps the first, like
-    // PostgreSQL.
+    // SQLite keeps the last row with equal DISTINCT keys. A dialect aggregate keeps the first, like
+    // PostgreSQL: `array_agg(DISTINCT x)` over 1.0 and 1.00 returns {1.0}.
     let keeps_last_duplicate =
         aggregate.distinct_uses_order_key() && !matches!(aggregate.func, AggFunc::Dialect(_));
     data.order_collations_nulls.try_push((

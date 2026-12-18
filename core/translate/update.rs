@@ -902,7 +902,7 @@ fn build_update_from_select(
     Ok(write_set_plan)
 }
 
-/// In a typed dialect, converts the values of `set` to the types of their columns in the first
+/// In a typed dialect, casts the values of `set` to the types of their columns in the first
 /// table of `tables`. The code after this reports a name that is not a column.
 pub(super) fn assign_set_values(
     set: &mut ast::Set,
@@ -931,8 +931,8 @@ pub(super) fn assign_set_values(
             }
             Ok(())
         }
-        // FIXME(pg-typer-hooks): PostgreSQL converts each column of a subquery row to its target
-        // column. We have no node for one column of that row here.
+        // FIXME(pg-typer-hooks): PostgreSQL casts each column of the row in
+        // `SET (a, b) = (SELECT x, y FROM u)` to its target column. We have no node for one column.
         _ => Err(crate::dialect::typer::typer_gap_error(
             "a SET of several columns to one row value",
         )),

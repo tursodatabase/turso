@@ -9612,8 +9612,8 @@ pub fn op_agg_step(
     op_agg_step_slow(state, data, connection)
 }
 
-/// AggStep for a typed dialect's aggregate. The dialect's function creates the group state at the
-/// first row and adds each row.
+/// AggStep for a dialect aggregate. The aggregate creates the group's state at the first row and
+/// adds each row to it.
 #[inline(never)]
 fn op_agg_step_dialect(
     state: &mut ProgramState,
@@ -11420,8 +11420,7 @@ pub fn op_function(
                         let Value::Text(sql) = sql else {
                             break 'sql None;
                         };
-                        // ALTER COLUMN on dialect-written text is refused before anything
-                        // is stored.
+                        // ALTER COLUMN on PostgreSQL text fails before anything is stored.
                         if matches!(alter_func, AlterTableFunc::RenameColumn) {
                             match rewrite_stored_sql_for_alter(
                                 connection,
@@ -11840,8 +11839,8 @@ impl Clock for StatementClock<'_> {
 
 pub(crate) type OpAttachState = crate::attach::AttachDatabaseState;
 
-/// What the dialect makes of a schema row's stored text for `change`. Only table and
-/// index rows can hold dialect text. Other rows hold engine text.
+/// Asks the dialect to apply `change` to a schema row's stored text. Only table and index
+/// rows can hold PostgreSQL text. Other rows hold SQLite text, which core changes itself.
 fn rewrite_stored_sql_for_alter(
     connection: &Connection,
     entry_type: &str,

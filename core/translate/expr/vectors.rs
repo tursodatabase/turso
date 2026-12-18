@@ -71,7 +71,7 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
         }
         Expr::DoublyQualified(..) => 1,
         Expr::Exists(_) => 1, // EXISTS returns a single boolean value (0 or 1)
-        // The dialect checked the parts of a typed node.
+        // The typer already rejected a row where one value is needed, so the parts are not checked.
         Expr::Typed(typed) => match typed.as_ref() {
             ast::Typed::Row { args, .. } => args.len(),
             _ => 1,

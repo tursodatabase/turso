@@ -256,8 +256,8 @@ pub enum Stmt {
         /// The expression that a call of the function computes, with the
         /// parameters of the function as numbered parameters.
         body: Box<Expr>,
-        /// The declared parameter and result types. None for an untyped dialect, or when the
-        /// body's types are not known until a call (a polymorphic parameter).
+        /// The declared parameter and result types. None in SQLite, and when the types are
+        /// known only at a call, as for a parameter of type `anyelement`.
         types: Option<FunctionTypes>,
         /// The text of the statement in the frontend's syntax. The engine
         /// does not read it; the dialect stores it.
@@ -543,8 +543,8 @@ impl std::fmt::Display for TableInternalId {
     }
 }
 
-/// The types of what a bound expression reads, for the typer. In a typed dialect
-/// everything has a type, so the methods return no Option.
+/// The types of the columns that a bound expression reads, for the typer. In a typed
+/// dialect every column has a type, so the methods return no Option.
 pub trait ColumnTypes {
     /// The type and collation of a column of a table, subquery, CTE or join.
     fn column_type(&self, table: TableInternalId, column: usize) -> ValueType;
@@ -782,10 +782,11 @@ pub enum Expr {
         /// elements of the array
         elements: Vec<Box<Expr>>,
     },
-    /// Syntax that the dialect resolves from its operand types. Name binding replaces
-    /// it with [Expr::Typed].
+    /// Syntax whose meaning depends on its operand types. Example: in PostgreSQL, `a + b`
+    /// is a different operator for int4 and for numeric. Name binding calls the typer, which
+    /// replaces it with [Expr::Typed].
     Unresolved(Box<Unresolved>),
-    /// An expression that the dialect typed. Not SQL syntax.
+    /// An expression that the typer typed. The parser never writes it.
     Typed(Box<Typed>),
 }
 
@@ -875,7 +876,8 @@ impl Parameter {
         }
     }
 
-    /// A parameter that stands for a caller's column in a subprogram of a typed dialect.
+    /// A parameter that reads a caller's column, such as a foreign key action's parent key,
+    /// in a typed dialect.
     pub fn for_typed_column(index: NonZeroU32, dialect_type: DialectType) -> Self {
         Self {
             index,
@@ -942,8 +944,8 @@ pub enum SubqueryType {
         /// Affinity string used by the IN operator probe and ephemeral materialization.
         /// Mirrors SQLite's exprINAffinity behavior.
         affinity_str: Arc<String>,
-        /// The comparison for each subquery column, from the typer. Empty for an untyped dialect,
-        /// which compares by `affinity_str`.
+        /// The typer's comparison for each subquery column. Empty in SQLite, which compares
+        /// by `affinity_str`.
         tests: Vec<InSubqueryColumnTest>,
     },
 }
@@ -1448,7 +1450,7 @@ pub enum SelectTable {
     /// table
     Table(QualifiedName, Option<As>, Option<Indexed>),
     /// table function call. The last field has what PostgreSQL writes
-    /// after the call besides the alias; the SQLite parser writes None.
+    /// after the call besides the alias. The SQLite parser writes None.
     TableCall(
         QualifiedName,
         Vec<Box<Expr>>,
@@ -2860,7 +2862,7 @@ pub const MAX_ARRAY_VALUE_DIMENSIONS: u32 = 6;
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Type {
-    /// The schema in a type name such as `s.mood`. The engine does not read it.
+    /// The schema in a type name such as `s.mood`. Core does not read it.
     pub namespace: Option<String>,
     /// type name
     pub name: String, // TODO Validate: Ids+
