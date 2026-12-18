@@ -124,8 +124,9 @@ fn choose_operator_for(op: &str, operands: &[OperandType]) -> Result<OperatorCho
     if has_network(&types) && is_operator_of_inet {
         return network_operator_choice(op, &types);
     }
-    // A parameter is sent as text, and is read as the type of the other
-    // operand as a string literal is.
+    // FIXME(pg-catalog): This hand-codes PostgreSQL's rule for an unknown-type parameter, for an operator only: a function argument, an IN list, CASE, COALESCE and a boolean test do not cast a parameter. A typed expression tree replaces it.
+    // A parameter that kept its text is read as the type of the other
+    // operand, as a string literal is.
     let (literal, ty) = match (operands, types.as_slice()) {
         ([OperandType::StringLiteral(literal), _], [_, Some(ty)])
         | ([_, OperandType::StringLiteral(literal)], [Some(ty), _]) => (Some(literal), ty),

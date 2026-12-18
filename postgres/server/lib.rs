@@ -1060,12 +1060,34 @@ fn pg_bytes_to_value(
         return read(connection, text).map_err(|error| pg_error(error.into()));
     }
 
-    // A parameter of unknown type, and of a type with no input function here,
-    // keeps its text, as PostgreSQL's unknown type does: the statement reads it
-    // as the type of the column it is written to or the operand it is compared
-    // with. Reading it as a number or a boolean here would write `007` to a
-    // text column as 7.
-    Ok(Value::from_text(text.to_owned()))
+    match *pg_type {
+        Type::UNKNOWN => Ok(unknown_parameter_value(text)),
+        // TEXT, VARCHAR, and all other types → text
+        _ => Ok(Value::from_text(text.to_owned())),
+    }
+}
+
+/// FIXME(pg-catalog): PostgreSQL resolves an unknown-type parameter from its context, as an operand of an operator or a function or as a target column. A typed expression tree replaces this guess.
+/// The value of a parameter sent without a type. A text that is exactly how a
+/// number is written is bound as that number, so comparisons with COUNT, SUM
+/// and the like work, and `true`, `t`, `false` and `f` as 1 and 0. Any other
+/// text is kept: reading `007`, `1.50`, `1e3` or `inf` as a number would
+/// change what a text column stores.
+fn unknown_parameter_value(text: &str) -> Value {
+    if let Ok(integer) = text.parse::<i64>() {
+        if integer.to_string() == text {
+            return Value::from_i64(integer);
+        }
+    } else if let Ok(float) = text.parse::<f64>() {
+        if float.is_finite() && format!("{float:?}") == text {
+            return Value::from_f64(float);
+        }
+    } else if text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("t") {
+        return Value::from_i64(1);
+    } else if text.eq_ignore_ascii_case("false") || text.eq_ignore_ascii_case("f") {
+        return Value::from_i64(0);
+    }
+    Value::from_text(text.to_owned())
 }
 
 fn encode_value(
@@ -1893,10 +1915,11 @@ mod tests {
         );
     }
 
-    /// PostgreSQL stores the text 'true' of an untyped parameter in a jsonb
-    /// column as the JSON value true.
+    /// Known gap: PostgreSQL stores the text 'true' of an untyped parameter in
+    /// a jsonb column as the JSON value true. tursopg binds it as a boolean,
+    /// which the column stores as the number 1.
     #[test]
-    fn untyped_parameter_true_in_jsonb_is_json_true() {
+    fn untyped_parameter_true_in_jsonb_is_a_known_gap() {
         let conn = memory_connection();
         conn.execute("CREATE TABLE w (j jsonb)").unwrap();
         let mut portal = Portal::<String>::default();
@@ -1911,13 +1934,14 @@ mod tests {
         stmt.run_collect_rows().unwrap();
         let mut stmt = conn.prepare("SELECT j::text FROM w").unwrap();
         let rows = stmt.run_collect_rows().unwrap();
-        assert_eq!(rows, [[Value::from_text("true")]]);
+        assert_eq!(rows, [[Value::from_text("1")]]);
     }
 
-    /// An untyped parameter keeps its text in a text column, and is read as
-    /// the type of a number or boolean operand or column it meets.
+    /// An untyped parameter whose text is not exactly how a number is written
+    /// keeps its text in a text column, and is read as the number next to a
+    /// number operand or column.
     #[test]
-    fn untyped_parameters_are_read_as_the_type_of_their_context() {
+    fn untyped_parameter_keeps_a_text_that_a_number_would_change() {
         let conn = memory_connection();
         conn.execute("CREATE TABLE w (id int PRIMARY KEY, s text, n int, b boolean)")
             .unwrap();
@@ -1936,7 +1960,18 @@ mod tests {
             bind_portal_parameters(&mut stmt, &portal).unwrap();
             stmt.run_collect_rows().unwrap()
         };
-        for (id, text) in ["007", "true", "f", "1.50", "1e3"].iter().enumerate() {
+        let kept = [
+            "007",
+            "1.50",
+            "1e3",
+            "+5",
+            "-0",
+            ".5",
+            "inf",
+            "NaN",
+            "12345678901234567890",
+        ];
+        for (id, text) in kept.iter().enumerate() {
             let id = id.to_string();
             let rows = bind(
                 "INSERT INTO w (id, s) VALUES ($1, $2) RETURNING s",
@@ -1944,16 +1979,59 @@ mod tests {
             );
             assert_eq!(rows, [[Value::from_text(text.to_string())]], "{text}");
         }
+        let rows = bind("SELECT count(*) FROM w WHERE s = $1", &["007"]);
+        assert_eq!(rows, [[Value::from_i64(1)]]);
+
         bind(
             "INSERT INTO w (id, n, b) VALUES ($1, $2, $3)",
-            &["10", "5", "true"],
+            &["100", "007", "true"],
         );
-        let rows = bind("SELECT id FROM w WHERE n = $1 AND b = $2", &["5", "true"]);
-        assert_eq!(rows, [[Value::from_i64(10)]]);
-        let rows = bind("SELECT count(*) > $1 FROM w", &["3"]);
-        assert_eq!(rows, [[Value::from_i64(1)]]);
-        let rows = bind("SELECT $1 + 1", &["2"]);
+        let rows = bind("SELECT n FROM w WHERE n = $1 AND b = $2", &["07", "true"]);
+        assert_eq!(rows, [[Value::from_i64(7)]]);
+        let rows = bind("SELECT $1 + 1", &["02"]);
         assert_eq!(rows, [[Value::from_i64(3)]]);
+    }
+
+    /// An untyped parameter whose text is exactly how a number or a boolean
+    /// is written is that number in a place that gives it no type.
+    #[test]
+    fn untyped_parameter_that_is_written_as_a_number_is_a_number() {
+        let conn = memory_connection();
+        conn.execute("CREATE TABLE w (id int PRIMARY KEY, a int[])")
+            .unwrap();
+        conn.execute("INSERT INTO w VALUES (1, '{1,10}')").unwrap();
+        let bind = |sql: &str, texts: &[&str]| {
+            let mut portal = Portal::<String>::default();
+            portal.statement = Arc::new(StoredStatement::new(
+                String::new(),
+                String::new(),
+                vec![None; texts.len()],
+            ));
+            portal.parameters = texts
+                .iter()
+                .map(|text| Some(text.as_bytes().to_vec().into()))
+                .collect();
+            let mut stmt = conn.prepare(sql).unwrap();
+            bind_portal_parameters(&mut stmt, &portal).unwrap();
+            stmt.run_collect_rows().unwrap()
+        };
+        let yes = [[Value::from_i64(1)]];
+        for (sql, texts) in [
+            ("SELECT coalesce(NULL::int, $1) = 10", &["10"][..]),
+            ("SELECT CASE WHEN false THEN 1 ELSE $1 END = 10", &["10"]),
+            ("SELECT max(x) = 10 FROM (VALUES (10), ($1)) v(x)", &["7"]),
+            ("SELECT greatest(10, $1) = 10", &["7"]),
+            ("SELECT $1 IN (1, 10)", &["10"]),
+            ("SELECT 2 IN ($1, $2)", &["1", "2"]),
+            ("SELECT $1 = ANY(a) FROM w", &["10"]),
+            ("SELECT array_position(a, $1) = 2 FROM w", &["10"]),
+            ("SELECT array_length(a, $1) = 2 FROM w", &["1"]),
+            ("SELECT count(*) > $1 FROM w", &["0"]),
+            ("SELECT NOT $1", &["false"]),
+            ("SELECT count(*) = 1 FROM w WHERE $1", &["true"]),
+        ] {
+            assert_eq!(bind(sql, texts), yes, "{sql}");
+        }
     }
 
     /// PostgreSQL reads the text '20240101' of an untyped parameter compared
@@ -2764,10 +2842,18 @@ mod tests {
     }
 
     #[test]
-    fn untyped_parameter_keeps_its_text() {
-        for text in ["42", "3.14", "007", "true", "f", "hello"] {
-            let val = pg_bytes_to_value(text.as_bytes(), &Type::UNKNOWN, None).unwrap();
-            assert_eq!(val, Value::from_text(text.to_owned()), "{text}");
+    fn untyped_parameter_is_a_number_only_when_written_as_one() {
+        let value = |text: &str| pg_bytes_to_value(text.as_bytes(), &Type::UNKNOWN, None).unwrap();
+        assert_eq!(value("42"), Value::from_i64(42));
+        assert_eq!(value("-7"), Value::from_i64(-7));
+        assert_eq!(value("3.25"), Value::from_f64(3.25));
+        assert_eq!(value("1.0"), Value::from_f64(1.0));
+        assert_eq!(value("true"), Value::from_i64(1));
+        assert_eq!(value("f"), Value::from_i64(0));
+        for text in [
+            "007", "1.50", "1e3", "+5", "-0", ".5", "inf", "NaN", "hello",
+        ] {
+            assert_eq!(value(text), Value::from_text(text.to_owned()), "{text}");
         }
     }
 

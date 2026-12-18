@@ -1148,7 +1148,13 @@ pub(super) fn dialect_operand_type(expr: &ast::Expr, ty: ExprType, env: &TypeEnv
         },
         // PostgreSQL resolves a CASE, coalesce or nullif of only NULLs to text.
         ExprType::Null => engine(EngineType::Text),
-        ExprType::Builtin(BuiltinType::Any) => parameter_or_unnamed(expr),
+        // Only a parameter takes its type from where it is used. Another value
+        // with the engine's type ANY, such as a scalar subquery or a column of a
+        // table function, has a type that nothing declares.
+        ExprType::Builtin(BuiltinType::Any) => match without_wrappers(expr) {
+            ast::Expr::Parameter(_) => OperandType::Untyped,
+            _ => OperandType::Unnamed,
+        },
         ExprType::Custom { type_def, .. } if type_def.enum_values().is_some() => {
             OperandType::Enum(ast::Type {
                 name: type_def.stored_name().to_string(),
@@ -1170,19 +1176,9 @@ pub(super) fn dialect_operand_type(expr: &ast::Expr, ty: ExprType, env: &TypeEnv
                 BuiltinType::Numeric => EngineType::Number,
                 BuiltinType::Text => EngineType::Text,
                 BuiltinType::Blob => EngineType::Blob,
-                BuiltinType::Any => return parameter_or_unnamed(expr),
+                BuiltinType::Any => return OperandType::Untyped,
             })
         }
-        _ => OperandType::Unnamed,
-    }
-}
-
-/// Only a parameter takes its type from where it is used. Another value with
-/// the engine's type ANY, such as a scalar subquery or a column of a table
-/// function, has a type that nothing declares.
-fn parameter_or_unnamed(expr: &ast::Expr) -> OperandType {
-    match without_wrappers(expr) {
-        ast::Expr::Parameter(_) => OperandType::Untyped,
         _ => OperandType::Unnamed,
     }
 }
