@@ -752,6 +752,59 @@ fn mvcc_inserts_write_the_rowid_while_the_gap_is_avoided() {
 }
 
 #[test]
+fn no_dropped_parent_is_created_again_while_a_trigger_exists_while_the_gap_is_avoided() {
+    // `c` still references the dropped table `gone`. A trigger body written
+    // for the old `gone` can insert into a new `gone` without its new
+    // INTEGER PRIMARY KEY.
+    let child = Table::new(
+        "c",
+        vec![
+            ColumnDef::new("id", DataType::Integer).primary_key(),
+            ColumnDef::new("x", DataType::Integer),
+        ],
+    )
+    .with_foreign_key(ForeignKey {
+        columns: vec!["x".to_string()],
+        parent_database: None,
+        parent_table: "gone".to_string(),
+        parent_columns: vec!["id".to_string()],
+        on_delete: FkAction::NoAction,
+        on_update: FkAction::NoAction,
+        deferred: false,
+    });
+    let gap = KnownGap::MvccAssignsOtherRowids;
+    let recreated = |with_trigger: bool, avoided| {
+        let mut builder = SchemaBuilder::new().table(child.clone());
+        if with_trigger {
+            builder = builder.trigger(Trigger::new("c_trigger", "c"));
+        }
+        let mut policy = Policy {
+            avoided_gaps: avoided,
+            mvcc: true,
+            ..Policy::default().with_foreign_keys()
+        };
+        policy.foreign_key_config.recreate_parent_probability = 1.0;
+        policy.foreign_key_config.build_missing_shapes = false;
+        let (statements, count) =
+            generate_all(&builder.build(), policy, gap, generate_create_table);
+        let written = statements
+            .iter()
+            .filter(|stmt| matches!(stmt, Stmt::CreateTable(create) if create.table == "gone"))
+            .count();
+        (written, count)
+    };
+
+    let (written, count) = recreated(true, AvoidedGaps::all());
+    assert_eq!(written, 0);
+    assert!(count > 0);
+    let mut all_but_gap = AvoidedGaps::all();
+    all_but_gap.remove(gap);
+    assert!(recreated(true, all_but_gap).0 > 0);
+    // Without a trigger, the parent is created again.
+    assert!(recreated(false, AvoidedGaps::all()).0 > 0);
+}
+
+#[test]
 fn no_foreign_key_references_a_repeated_column_while_the_gap_is_avoided() {
     // The only key of `p` is a unique index that lists `c` twice.
     let schema = SchemaBuilder::new()

@@ -1181,6 +1181,20 @@ pub fn generate_create_table<C: Capabilities>(
         Some(FkShape::MutualReference) => choose_dropped_parent(generator, ctx, target_db, true),
         Some(_) => None,
     };
+    // A trigger body that was written for the dropped table can insert into
+    // the new table without its new INTEGER PRIMARY KEY, so that the engine
+    // chooses the rowid. The schema does not record which tables a trigger
+    // writes.
+    let rowid_gap = KnownGap::MvccAssignsOtherRowids;
+    let recreated_parent = if recreated_parent.is_some()
+        && !generator.schema().triggers.is_empty()
+        && generator.policy().avoids(rowid_gap)
+    {
+        ctx.record_avoided_gap(rowid_gap);
+        None
+    } else {
+        recreated_parent
+    };
     let reused_name = if recreated_parent.is_none()
         && postgres
         && ctx.gen_bool_with_prob(
