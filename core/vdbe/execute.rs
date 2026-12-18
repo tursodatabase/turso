@@ -4272,8 +4272,8 @@ pub(crate) fn index_method_stage_statement_all(state: &mut ProgramState) -> IORe
             .get_or_insert_with(|| {
                 let mut keys = state
                     .subprogram_stmt_cache
-                    .keys()
-                    .copied()
+                    .iter()
+                    .flat_map(|cache| cache.keys().copied())
                     .collect::<Vec<_>>();
                 keys.sort_unstable();
                 keys
@@ -4282,7 +4282,8 @@ pub(crate) fn index_method_stage_statement_all(state: &mut ProgramState) -> IORe
             let key = subprogram_keys[state.index_method_finalize_subprogram];
             let statement = state
                 .subprogram_stmt_cache
-                .get_mut(&key)
+                .as_deref_mut()
+                .and_then(|cache| cache.get_mut(&key))
                 .expect("finalization key must reference a cached subprogram");
             match statement.prepare_index_methods()? {
                 IOResult::Done(()) => state.index_method_finalize_subprogram += 1,
@@ -4321,7 +4322,11 @@ pub(crate) fn index_method_abort_statement_all(state: &mut ProgramState) {
     for (cursor, context) in &mut state.closed_index_method_cursors {
         cursor.abort_statement(context);
     }
-    for statement in state.subprogram_stmt_cache.values_mut() {
+    for statement in state
+        .subprogram_stmt_cache
+        .iter_mut()
+        .flat_map(|cache| cache.values_mut())
+    {
         statement.abort_index_methods();
     }
     state.index_method_finalize_cursor = 0;
@@ -4342,7 +4347,10 @@ pub(crate) fn index_method_on_transaction_committed_all(
             .filter(|cursor| matches!(cursor, Some(Cursor::IndexMethod(_))))
             .count(),
         closed_cursors = state.closed_index_method_cursors.len(),
-        subprograms = state.subprogram_stmt_cache.len(),
+        subprograms = state
+            .subprogram_stmt_cache
+            .as_ref()
+            .map_or(0, |cache| cache.len()),
         "publishing committed index-method state"
     );
     if !has_index_method_work(state) {
@@ -4371,7 +4379,11 @@ pub(crate) fn index_method_on_transaction_committed_all(
     for (cursor, context) in &mut state.closed_index_method_cursors {
         cursor.on_transaction_committed(context);
     }
-    for statement in state.subprogram_stmt_cache.values_mut() {
+    for statement in state
+        .subprogram_stmt_cache
+        .iter_mut()
+        .flat_map(|cache| cache.values_mut())
+    {
         statement.commit_index_methods();
     }
     connection.index_methods_on_transaction_committed();
@@ -4421,7 +4433,11 @@ fn register_index_method_transactions(
         );
         registered += 1;
     }
-    for statement in state.subprogram_stmt_cache.values_mut() {
+    for statement in state
+        .subprogram_stmt_cache
+        .iter_mut()
+        .flat_map(|cache| cache.values_mut())
+    {
         statement.register_index_methods(connection)?;
     }
     tracing::trace!(
@@ -4437,7 +4453,10 @@ fn register_index_method_transactions(
 #[inline]
 fn has_index_method_work(state: &ProgramState) -> bool {
     !state.closed_index_method_cursors.is_empty()
-        || !state.subprogram_stmt_cache.is_empty()
+        || state
+            .subprogram_stmt_cache
+            .as_ref()
+            .is_some_and(|cache| !cache.is_empty())
         || state
             .cursors
             .iter()
@@ -6300,13 +6319,16 @@ pub(super) fn op_program(
                 // When we have triggers or fk-actions with multi-row inserts, we can re-use
                 // cached statements by storing them key'd by the state.pc if we are in a loop
                 let pc_key = state.pc as usize;
-                let mut statement =
-                    if let Some(mut cached) = state.subprogram_stmt_cache.remove(&pc_key) {
-                        cached.reset_for_subprogram_reuse();
-                        cached
-                    } else {
-                        new_subprogram_statement(&subprogram, connection, pager)?
-                    };
+                let mut statement = if let Some(mut cached) = state
+                    .subprogram_stmt_cache
+                    .as_deref_mut()
+                    .and_then(|cache| cache.remove(&pc_key))
+                {
+                    cached.reset_for_subprogram_reuse();
+                    cached
+                } else {
+                    new_subprogram_statement(&subprogram, connection, pager)?
+                };
                 statement.set_subprogram_depth(state.subprogram_depth + 1);
 
                 // Check if this is a trigger subprogram - if so, track execution
@@ -6435,7 +6457,10 @@ pub(super) fn op_program(
                 // internal state and cannot be safely reused.
                 if !subprogram_aborted {
                     let pc_key = state.pc as usize;
-                    state.subprogram_stmt_cache.insert(pc_key, statement);
+                    state
+                        .subprogram_stmt_cache
+                        .get_or_insert_with(Box::default)
+                        .insert(pc_key, statement);
                 }
                 if raise_ignore {
                     // RAISE(IGNORE) — skip the current row by jumping to ignore_jump_target
@@ -18558,8 +18583,10 @@ pub(super) fn op_hash_build(
     } else {
         data.mem_budget
     };
-    if let std::collections::hash_map::Entry::Vacant(e) =
-        state.hash_tables.entry(data.hash_table_id)
+    if let std::collections::hash_map::Entry::Vacant(e) = state
+        .hash_tables
+        .get_or_insert_with(Box::default)
+        .entry(data.hash_table_id)
     {
         let config = HashTableConfig {
             initial_buckets: 1024,
@@ -18627,7 +18654,7 @@ pub(super) fn op_hash_build(
     }
 
     // Insert the rowid into the hash table
-    if let Some(ht) = state.hash_tables.get_mut(&data.hash_table_id) {
+    if let Some(ht) = hash_table_mut(&mut state.hash_tables, data.hash_table_id) {
         let rowid = op_state.rowid.expect("rowid set");
         let pending = PendingHashInsert {
             values: std::mem::replace(&mut op_state.values, crate::alloc::vec![]),
@@ -18665,8 +18692,10 @@ pub(super) fn op_hash_distinct(
     } else {
         DEFAULT_MEM_BUDGET
     };
-    if let std::collections::hash_map::Entry::Vacant(e) =
-        state.hash_tables.entry(data.hash_table_id)
+    if let std::collections::hash_map::Entry::Vacant(e) = state
+        .hash_tables
+        .get_or_insert_with(Box::default)
+        .entry(data.hash_table_id)
     {
         let config = HashTableConfig {
             initial_buckets: 1024,
@@ -18679,10 +18708,8 @@ pub(super) fn op_hash_distinct(
         };
         e.insert(HashTable::new(config, pager.io.clone())?);
     }
-    let hash_table = state
-        .hash_tables
-        .get_mut(&data.hash_table_id)
-        .expect("hash table exists");
+    let hash_table =
+        hash_table_mut(&mut state.hash_tables, data.hash_table_id).expect("hash table exists");
 
     // Stage the key values in a per-statement scratch Vec, which the refill
     // reuses across rows.
@@ -18720,7 +18747,7 @@ pub(super) fn op_hash_build_finalize(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(HashBuildFinalize { hash_table_id }, insn);
-    if let Some(ht) = state.hash_tables.get_mut(hash_table_id) {
+    if let Some(ht) = hash_table_mut(&mut state.hash_tables, *hash_table_id) {
         // Finalize the build phase, may flush remaining partitions to disk if spilled
         match ht.finalize_build(Some(state.metrics.hash_join_mut()?))? {
             crate::types::IOResult::Done(()) => {}
@@ -18798,7 +18825,7 @@ pub(super) fn op_hash_probe<C, P>(
             ),
         };
 
-    let Some(hash_table) = state.hash_tables.get_mut(&hash_table_id) else {
+    let Some(hash_table) = hash_table_mut(&mut state.hash_tables, hash_table_id) else {
         // Empty build side: treat as no match and jump to target.
         state.active_op_state.clear();
         state.pc = target_pc.as_offset_int();
@@ -18919,9 +18946,7 @@ fn read_probe_keys(
     key_start_reg: usize,
     num_keys: usize,
 ) -> Result<crate::alloc::Vec<Value>> {
-    let mut keys = state
-        .hash_tables
-        .get_mut(&hash_table_id)
+    let mut keys = hash_table_mut(&mut state.hash_tables, hash_table_id)
         .and_then(HashTable::take_probe_keys)
         .unwrap_or_else(|| crate::alloc::vec![]);
     refill_from_registers(&mut keys, &state.registers, key_start_reg, num_keys)?;
@@ -18968,7 +18993,7 @@ pub(super) fn op_hash_next(
         insn
     );
 
-    let hash_table = state.hash_tables.get_mut(hash_table_id).ok_or_else(|| {
+    let hash_table = hash_table_mut(&mut state.hash_tables, *hash_table_id).ok_or_else(|| {
         mark_unlikely();
         LimboError::InternalError(format!("Hash table not found with ID: {hash_table_id}"))
     })?;
@@ -19001,7 +19026,11 @@ pub(super) fn op_hash_close(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(HashClose { hash_table_id }, insn);
-    if let Some(mut hash_table) = state.hash_tables.remove(hash_table_id) {
+    if let Some(mut hash_table) = state
+        .hash_tables
+        .as_deref_mut()
+        .and_then(|hash_tables| hash_tables.remove(hash_table_id))
+    {
         hash_table.close();
     }
     state.pc += 1;
@@ -19016,7 +19045,7 @@ pub(super) fn op_hash_clear(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(HashClear { hash_table_id }, insn);
-    if let Some(hash_table) = state.hash_tables.get_mut(hash_table_id) {
+    if let Some(hash_table) = hash_table_mut(&mut state.hash_tables, *hash_table_id) {
         hash_table.clear()?;
     }
     state.pc += 1;
@@ -19031,7 +19060,7 @@ pub(super) fn op_hash_probe_init(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(HashProbeInit { hash_table_id }, insn);
-    if let Some(hash_table) = state.hash_tables.get_mut(hash_table_id) {
+    if let Some(hash_table) = hash_table_mut(&mut state.hash_tables, *hash_table_id) {
         hash_table.begin_probe_pass();
     }
     state.pc += 1;
@@ -19046,7 +19075,7 @@ pub(super) fn op_hash_mark_matched(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(HashMarkMatched { hash_table_id }, insn);
-    if let Some(hash_table) = state.hash_tables.get_mut(hash_table_id) {
+    if let Some(hash_table) = hash_table_mut(&mut state.hash_tables, *hash_table_id) {
         hash_table.mark_current_matched();
     }
     state.pc += 1;
@@ -19071,7 +19100,7 @@ pub(super) fn op_hash_scan_unmatched(
         insn
     );
 
-    let Some(hash_table) = state.hash_tables.get_mut(hash_table_id) else {
+    let Some(hash_table) = hash_table_mut(&mut state.hash_tables, *hash_table_id) else {
         state.pc = target_pc.as_offset_int();
         return Ok(InsnFunctionStepResult::Step);
     };
@@ -19108,7 +19137,7 @@ pub(super) fn op_hash_next_unmatched(
         insn
     );
 
-    let hash_table = state.hash_tables.get_mut(hash_table_id).ok_or_else(|| {
+    let hash_table = hash_table_mut(&mut state.hash_tables, *hash_table_id).ok_or_else(|| {
         LimboError::InternalError(format!("Hash table not found with ID: {hash_table_id}"))
     })?;
 
@@ -19205,7 +19234,7 @@ pub(super) fn op_hash_grace_init(
     );
     let hash_table_id = *hash_table_id as usize;
 
-    let Some(hash_table) = state.hash_tables.get_mut(&hash_table_id) else {
+    let Some(hash_table) = hash_table_mut(&mut state.hash_tables, hash_table_id) else {
         state.pc = target_pc.as_offset_int();
         return Ok(InsnFunctionStepResult::Step);
     };
@@ -19250,7 +19279,7 @@ pub(super) fn op_hash_grace_load_partition(
     );
     let hash_table_id = *hash_table_id as usize;
 
-    let hash_table = state.hash_tables.get_mut(&hash_table_id).ok_or_else(|| {
+    let hash_table = hash_table_mut(&mut state.hash_tables, hash_table_id).ok_or_else(|| {
         LimboError::InternalError(format!("Hash table not found with ID: {hash_table_id}"))
     })?;
 
@@ -19289,7 +19318,7 @@ pub(super) fn op_hash_grace_next_probe(
     let num_keys = *num_keys as usize;
     let probe_rowid_dest = *probe_rowid_dest as usize;
 
-    let hash_table = state.hash_tables.get_mut(&hash_table_id).ok_or_else(|| {
+    let hash_table = hash_table_mut(&mut state.hash_tables, hash_table_id).ok_or_else(|| {
         mark_unlikely();
         LimboError::InternalError(format!("Hash table not found with ID: {hash_table_id}"))
     })?;
@@ -19331,7 +19360,7 @@ pub(super) fn op_hash_grace_advance_partition(
     );
     let hash_table_id = *hash_table_id as usize;
 
-    let hash_table = state.hash_tables.get_mut(&hash_table_id).ok_or_else(|| {
+    let hash_table = hash_table_mut(&mut state.hash_tables, hash_table_id).ok_or_else(|| {
         mark_unlikely();
         LimboError::InternalError(format!("Hash table not found with ID: {hash_table_id}"))
     })?;
@@ -19342,6 +19371,16 @@ pub(super) fn op_hash_grace_advance_partition(
         state.pc = target_pc.as_offset_int();
     }
     Ok(InsnFunctionStepResult::Step)
+}
+
+/// The hash table `hash_table_id` of `hash_tables`, if the statement made
+/// it. It takes the field and not the whole state, so that a caller can
+/// use the other fields of the state while it holds the hash table.
+fn hash_table_mut(
+    hash_tables: &mut Option<Box<rustc_hash::FxHashMap<usize, HashTable>>>,
+    hash_table_id: usize,
+) -> Option<&mut HashTable> {
+    hash_tables.as_deref_mut()?.get_mut(&hash_table_id)
 }
 
 #[inline(always)]
@@ -20760,7 +20799,10 @@ mod tests {
         let (ht, probe_key, _) = make_spilled_hash_table();
 
         let mut state = ProgramState::new(2, 0);
-        state.hash_tables.insert(7, ht);
+        state
+            .hash_tables
+            .get_or_insert_with(Box::default)
+            .insert(7, ht);
         state.set_register(0, Register::Value(probe_key[0].clone()));
 
         let insn = Insn::HashProbe {
@@ -20815,7 +20857,10 @@ mod tests {
         };
 
         let mut state = ProgramState::new(2, 0);
-        state.hash_tables.insert(7, ht);
+        state
+            .hash_tables
+            .get_or_insert_with(Box::default)
+            .insert(7, ht);
         state.set_register(0, Register::Value(probe_key[0].clone()));
 
         let insn = Insn::HashProbe {
