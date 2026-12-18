@@ -17822,18 +17822,24 @@ pub fn op_alter_column(
             .expect("column being ALTERed should be in schema")
             .name
             .clone();
-        let new_column = table
-            .btree()
-            .expect("only btree tables can be altered")
-            .column_for_alter(*column_index, definition, schema, &*dialect);
+        // RENAME COLUMN keeps the column and changes only its name. Its
+        // definition is only the new name, which is not the definition of a
+        // column.
+        let new_column = (!*rename).then(|| {
+            table
+                .btree()
+                .expect("only btree tables can be altered")
+                .column_for_alter(*column_index, definition, schema, &*dialect)
+        });
         (old_column_name, table.is_strict(), new_column)
     });
-    let new_column = new_column?;
+    let new_column = new_column.transpose()?;
     let new_name = definition.col_name.as_str().to_owned();
-    let (domain_not_null, domain_checks) = if is_strict && !*rename {
-        conn.with_schema(*db, |schema| schema.column_domain_constraints(&new_column))?
-    } else {
-        (false, crate::alloc::vec![])
+    let (domain_not_null, domain_checks) = match &new_column {
+        Some(new_column) if is_strict => {
+            conn.with_schema(*db, |schema| schema.column_domain_constraints(new_column))?
+        }
+        _ => (false, crate::alloc::vec![]),
     };
 
     let view_rewrites: Vec<(NamespaceRef, String, RewrittenView)> = if *rename {
@@ -17932,12 +17938,15 @@ pub fn op_alter_column(
                         );
                     }
                 }
-                if *rename {
-                    btree.columns_mut()[*column_index]
-                        .name
-                        .clone_from(&new_name);
-                } else {
-                    btree.columns_mut()[*column_index] = new_column.clone();
+                match &new_column {
+                    None => {
+                        btree.columns_mut()[*column_index]
+                            .name
+                            .clone_from(&new_name);
+                    }
+                    Some(new_column) => {
+                        btree.columns_mut()[*column_index] = new_column.clone();
+                    }
                 }
 
                 btree.prepare_generated_columns()?;
@@ -18012,7 +18021,7 @@ pub fn op_alter_column(
                 }
 
                 // Maintain rowid-alias bit after change/rename (INTEGER PRIMARY KEY)
-                if !*rename {
+                if let Some(new_column) = &new_column {
                     // recompute alias from `new_column`
                     btree.columns_mut()[*column_index].set_rowid_alias(new_column.is_rowid_alias());
 
