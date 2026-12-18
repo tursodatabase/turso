@@ -7946,3 +7946,124 @@ expect {
     1,NULL
     NULL,NULL
 }
+
+# x + 1 has no column in c, so the probe takes no affinity from it.
+@cross-check-integrity
+test fk-delete-parent-with-child-in-index-with-expression-after-key {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(x, y, PRIMARY KEY(x, y));
+    CREATE TABLE c(b, c, x, FOREIGN KEY(b, c) REFERENCES p(x, y));
+    CREATE INDEX ci ON c(b, c, x + 1);
+    INSERT INTO p VALUES (1, 2);
+    INSERT INTO c VALUES (1, 2, 3);
+    DELETE FROM p;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+# ci has c first, so the probe must be (2, 1), not (1, 2).
+@cross-check-integrity
+test fk-delete-parent-with-child-in-index-in-other-order {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(x, y, PRIMARY KEY(x, y));
+    CREATE TABLE c(b, c, FOREIGN KEY(b, c) REFERENCES p(x, y));
+    CREATE INDEX ci ON c(c, b);
+    INSERT INTO p VALUES (1, 2);
+    INSERT INTO c VALUES (1, 2);
+    DELETE FROM p;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+# ci has only b, so the check compares c in the table row.
+@cross-check-integrity
+test fk-delete-parent-with-child-in-index-on-first-key-column {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(x, y, PRIMARY KEY(x, y));
+    CREATE TABLE c(b, c, FOREIGN KEY(b, c) REFERENCES p(x, y));
+    CREATE INDEX ci ON c(b);
+    INSERT INTO p VALUES (1, 2), (1, 3);
+    INSERT INTO c VALUES (1, 3);
+    DELETE FROM p WHERE y = 3;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+@cross-check-integrity
+test fk-delete-parent-without-child-in-index-on-first-key-column {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(x, y, PRIMARY KEY(x, y));
+    CREATE TABLE c(b, c, FOREIGN KEY(b, c) REFERENCES p(x, y));
+    CREATE INDEX ci ON c(b);
+    INSERT INTO p VALUES (1, 2), (1, 3);
+    INSERT INTO c VALUES (1, 3);
+    DELETE FROM p WHERE y = 2;
+    SELECT x, y FROM p;
+}
+expect {
+    1|3
+}
+
+# ci stores '1' as text, so a seek for the parent key 1 would miss it.
+@cross-check-integrity
+test fk-delete-parent-with-text-child-in-index-on-key {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(x INTEGER PRIMARY KEY);
+    CREATE TABLE c(b REFERENCES p(x));
+    CREATE INDEX ci ON c(b);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES ('1');
+    DELETE FROM p;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+# x has no type, so the text '1' in ci does not equal the parent key 1.
+@cross-check-integrity
+test fk-delete-untyped-parent-with-text-in-index-on-key {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(x PRIMARY KEY);
+    CREATE TABLE c(b TEXT REFERENCES p(x));
+    CREATE INDEX ci ON c(b);
+    INSERT INTO p VALUES (1), ('1');
+    INSERT INTO c VALUES ('1');
+    DELETE FROM p WHERE x = 1;
+    SELECT x FROM p;
+}
+expect {
+    1
+}
+
+# 9007199254740993 as REAL rounds to 9007199254740992, the key of the other parent.
+@cross-check-integrity
+test fk-delete-parent-with-large-integer-key-and-real-child-in-index-on-key {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(pid REAL REFERENCES p(id));
+    CREATE INDEX ci ON c(pid);
+    INSERT INTO p VALUES (9007199254740992), (9007199254740993);
+    INSERT INTO c VALUES (9007199254740992);
+    DELETE FROM p WHERE id = 9007199254740993;
+    SELECT id FROM p;
+}
+expect {
+    9007199254740992
+}
+
+@cross-check-integrity
+test fk-delete-parent-with-child-index-on-expression-named-like-key {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(x PRIMARY KEY);
+    CREATE TABLE c(b, "b + 1" REFERENCES p);
+    CREATE INDEX ci ON c(b + 1);
+    INSERT INTO p VALUES (2);
+    INSERT INTO c VALUES (0, 2);
+    DELETE FROM p;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}

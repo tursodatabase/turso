@@ -29,7 +29,7 @@ addr  opcode          p1  p2  p3  p4        p5  comment
   12    IsNull         5  21   0             0  if (r[5]==NULL) goto 21
   13    OpenRead       2  15   0  k(2,B)     0  =c_strict_k, root=15, iDb=0
   14    Copy           5   6   0             0  r[6]=r[5]
-  15    Affinity       6   1   0             0  r[6..7] = B
+  15    Affinity       6   1   0             0  r[6..7] = A
   16    SeekGE         2  20   6             0  key=[6..6]
   17      IdxGT        2  20   6             0  key=[6..6]
   18      FkCounter    1   0   0             0

@@ -234,20 +234,21 @@ pub fn open_read_table(program: &mut ProgramBuilder, tbl: &Arc<BTreeTable>, db: 
     tcur
 }
 
-/// Copy `len` registers starting at `src_start` to a fresh block and apply index affinities.
+/// Copy the registers at `src_start` + `key_positions` to a fresh block and apply comparison affinities.
+/// A REAL child affinity would round a large integer key to a neighbor.
 /// Returns the destination start register.
 #[inline]
 fn copy_with_affinity(
     program: &mut ProgramBuilder,
     src_start: usize,
-    len: usize,
-    idx: &Index,
-    aff_from_tbl: &BTreeTable,
+    key_positions: &[usize],
+    fk_ref: &ResolvedFkRef,
 ) -> usize {
+    let len = key_positions.len();
     let dst = program.alloc_registers(len);
-    for i in 0..len {
+    for (i, pos) in key_positions.iter().enumerate() {
         program.emit_insn(Insn::Copy {
-            src_reg: src_start + i,
+            src_reg: src_start + pos,
             dst_reg: dst + i,
             extra_amount: 0,
         });
@@ -256,7 +257,10 @@ fn copy_with_affinity(
         program.emit_insn(Insn::Affinity {
             start_reg: dst,
             count,
-            affinities: build_index_affinity_string(idx, aff_from_tbl),
+            affinities: key_positions
+                .iter()
+                .map(|&pos| fk_ref.columns[pos].comparison_affinity.aff_mask())
+                .collect(),
         });
     }
     dst
@@ -409,11 +413,6 @@ where
     F: FnMut(&mut ProgramBuilder) -> Result<()>,
 {
     let child_tbl = &fk_ref.child_table;
-    let some_fk_cols_are_virtual = fk_ref
-        .columns
-        .iter()
-        .any(|column| child_tbl.columns()[column.child_pos].is_virtual_generated());
-
     let ccur = open_read_table(program, child_tbl, database_id);
     let done = program.allocate_label();
     program.emit_insn(Insn::Rewind {
@@ -425,56 +424,16 @@ where
     program.preassign_label_to_next_insn(loop_top);
     let next_row = program.allocate_label();
 
-    let dml_ctx = some_fk_cols_are_virtual
-        .then(|| {
-            let child_rowid = program.alloc_register();
-            program.emit_insn(Insn::RowId {
-                cursor_id: ccur,
-                dest: child_rowid,
-            });
-            emit_columns_and_dependencies(
-                program,
-                child_tbl,
-                ccur,
-                child_rowid,
-                fk_ref.columns.iter().map(|column| column.child_pos),
-                resolver,
-            )
-        })
-        .transpose()?;
-
-    // Compare each FK column to parent key component.
-    for (i, column) in fk_ref.columns.iter().enumerate() {
-        let pos = column.child_pos;
-        let tmp = program.alloc_register();
-        if let Some(ref ctx) = dml_ctx {
-            program.emit_insn(Insn::Copy {
-                src_reg: ctx.to_column_reg(pos),
-                dst_reg: tmp,
-                extra_amount: 0,
-            });
-        } else {
-            emit_stored_column(program, ccur, pos, tmp, resolver)?;
-        }
-        program.emit_insn(Insn::IsNull {
-            reg: tmp,
-            target_pc: next_row,
-        });
-        let value = emit_child_value_in_search_form(program, resolver, child_tbl, column, tmp)?;
-
-        let cont = program.allocate_label();
-        program.emit_insn(Insn::Eq {
-            lhs: value,
-            rhs: parent_key_start + i,
-            target_pc: cont,
-            flags: CmpInsFlags::default().with_affinity(column.comparison_affinity),
-            collation: column.child_search_collation().clone(),
-        });
-        program.emit_insn(Insn::Goto {
-            target_pc: next_row,
-        });
-        program.preassign_label_to_next_insn(cont);
-    }
+    let key_positions: Vec<usize> = (0..fk_ref.columns.len()).collect();
+    emit_child_key_columns_eq(
+        program,
+        fk_ref,
+        ccur,
+        &key_positions,
+        parent_key_start,
+        next_row,
+        resolver,
+    )?;
 
     if let Some(parent_rowid) = self_exclude_rowid {
         let child_rowid = program.alloc_register();
@@ -1188,7 +1147,7 @@ fn emit_fk_parent_key_probe(
     Ok(())
 }
 
-/// An index on exactly the child key columns that can find the child rows of
+/// An index starting with some child key columns, in any order, that can find the child rows of
 /// a parent key: its key columns must compare as a search of child rows
 /// compares them with a parent key (see
 /// [ForeignKeyColumn::child_search_collation]), otherwise a seek would miss or
@@ -1196,11 +1155,15 @@ fn emit_fk_parent_key_probe(
 /// child row has no index of the cast values. A partial index cannot find
 /// the rows, because it has no entries for the child rows that fail its WHERE
 /// clause. An index method, such as an FTS index, has no B-tree to seek.
-pub(super) fn child_index_for_fk(
+/// The affinities of its key columns must suit the comparison affinities,
+/// otherwise a seek would miss child rows.
+/// Also returns, for each of these index columns, the position of its column in the child key.
+/// Of these indexes, the one with the most key columns is used.
+fn child_index_for_fk(
     resolver: &Resolver,
     database_id: usize,
     fk_ref: &ResolvedFkRef,
-) -> Option<Arc<Index>> {
+) -> Option<(Arc<Index>, Vec<usize>)> {
     let casts_child_values = fk_ref
         .columns
         .iter()
@@ -1210,27 +1173,31 @@ pub(super) fn child_index_for_fk(
         return None;
     }
 
-    let child_cols = &fk_ref.fk.child_columns;
     resolver.with_schema(database_id, |s| {
         s.get_indices(fk_ref.child_namespace, fk_ref.child_table.name.as_str())
-            .find(|ix| {
-                ix.where_clause.is_none()
-                    && ix.index_method.is_none()
-                    && ix.columns.len() == child_cols.len()
-                    && ix
-                        .columns
-                        .iter()
-                        .zip(child_cols.iter())
-                        .zip(fk_ref.columns.iter())
-                        .all(|((ic, cc), column)| {
-                            crate::schema::ident::same(
-                                resolver.schema().ident_rules(),
-                                &ic.name,
-                                cc,
-                            ) && ic.collation == *column.child_search_collation()
-                        })
+            .filter(|ix| ix.where_clause.is_none() && ix.index_method.is_none())
+            .filter_map(|ix| {
+                let mut key_positions = Vec::new();
+                for ic in ix.columns.iter() {
+                    let Some(pos) = fk_ref.columns.iter().position(|column| {
+                        ic.pos_in_table == column.child_pos
+                            && ic.collation == *column.child_search_collation()
+                            && fk_ref.child_table.columns()[column.child_pos]
+                                .affinity()
+                                .index_affinity_ok(column.comparison_affinity)
+                    }) else {
+                        break;
+                    };
+                    // In an index such as (b, b), the second b adds no key column.
+                    if key_positions.contains(&pos) {
+                        break;
+                    }
+                    key_positions.push(pos);
+                }
+                (!key_positions.is_empty()).then_some((ix, key_positions))
             })
-            .cloned()
+            .max_by_key(|(_, key_positions)| key_positions.len())
+            .map(|(ix, key_positions)| (ix.clone(), key_positions))
     })
 }
 
@@ -2671,14 +2638,14 @@ fn restrict_is_checked_at_its_turn(resolver: &Resolver) -> bool {
 /// registers starting at `parent_key_start`, emitting `on_match` for each
 /// match. A key that has a NULL matches no row. `skip_child_rowid` leaves out
 /// the child row whose rowid is in that register.
-pub(crate) fn emit_scan_fk_children<F>(
+pub(super) fn emit_scan_fk_children<F>(
     program: &mut ProgramBuilder,
     fk_ref: &ResolvedFkRef,
     parent_key_start: usize,
     skip_child_rowid: Option<usize>,
     database_id: usize,
     resolver: &Resolver,
-    on_match: F,
+    mut on_match: F,
 ) -> Result<()>
 where
     F: FnMut(&mut ProgramBuilder) -> Result<()>,
@@ -2688,10 +2655,53 @@ where
     emit_skip_if_any_null(program, parent_key_start, ncols, skip_check);
     let parent_key_start = parent_key_in_child_form(program, fk_ref, parent_key_start, skip_check);
 
-    if let Some(idx) = child_index_for_fk(resolver, database_id, fk_ref) {
+    if let Some((idx, key_positions)) = child_index_for_fk(resolver, database_id, fk_ref) {
         let icur = open_read_index(program, &idx, database_id);
-        let probe = copy_with_affinity(program, parent_key_start, ncols, &idx, &fk_ref.child_table);
-        index_scan_match_any(program, icur, probe, ncols, skip_child_rowid, on_match)?;
+        let probe = copy_with_affinity(program, parent_key_start, &key_positions, fk_ref);
+        // The key columns that the index does not have are compared in the table row.
+        let other_key_positions: Vec<usize> = (0..ncols)
+            .filter(|pos| !key_positions.contains(pos))
+            .collect();
+        let ccur = (!other_key_positions.is_empty())
+            .then(|| open_read_table(program, &fk_ref.child_table, database_id));
+        index_scan_match_any(
+            program,
+            icur,
+            probe,
+            key_positions.len(),
+            skip_child_rowid,
+            |program| {
+                let Some(ccur) = ccur else {
+                    return on_match(program);
+                };
+                let no_match = program.allocate_label();
+                let child_rowid = program.alloc_register();
+                program.emit_insn(Insn::IdxRowId {
+                    cursor_id: icur,
+                    dest: child_rowid,
+                });
+                program.emit_insn(Insn::SeekRowid {
+                    cursor_id: ccur,
+                    src_reg: child_rowid,
+                    target_pc: no_match,
+                });
+                emit_child_key_columns_eq(
+                    program,
+                    fk_ref,
+                    ccur,
+                    &other_key_positions,
+                    parent_key_start,
+                    no_match,
+                    resolver,
+                )?;
+                on_match(program)?;
+                program.preassign_label_to_next_insn(no_match);
+                Ok(())
+            },
+        )?;
+        if let Some(ccur) = ccur {
+            program.emit_insn(Insn::Close { cursor_id: ccur });
+        }
     } else {
         table_scan_match_any(
             program,
@@ -2738,6 +2748,77 @@ fn parent_key_in_child_form(
     }
 
     key
+}
+
+/// Jump to `no_match` unless the row at `ccur` has, in each child key column at
+/// `key_positions`, a non-NULL value equal to that part of the parent key at
+/// `parent_key_start`.
+fn emit_child_key_columns_eq(
+    program: &mut ProgramBuilder,
+    fk_ref: &ResolvedFkRef,
+    ccur: usize,
+    key_positions: &[usize],
+    parent_key_start: usize,
+    no_match: BranchOffset,
+    resolver: &Resolver,
+) -> Result<()> {
+    let child_tbl = &fk_ref.child_table;
+    let some_fk_cols_are_virtual = key_positions
+        .iter()
+        .any(|&i| child_tbl.columns()[fk_ref.columns[i].child_pos].is_virtual_generated());
+
+    let dml_ctx = some_fk_cols_are_virtual
+        .then(|| {
+            let child_rowid = program.alloc_register();
+            program.emit_insn(Insn::RowId {
+                cursor_id: ccur,
+                dest: child_rowid,
+            });
+            emit_columns_and_dependencies(
+                program,
+                child_tbl,
+                ccur,
+                child_rowid,
+                key_positions.iter().map(|&i| fk_ref.columns[i].child_pos),
+                resolver,
+            )
+        })
+        .transpose()?;
+
+    // Compare each FK column to parent key component.
+    for &i in key_positions {
+        let column = &fk_ref.columns[i];
+        let pos = column.child_pos;
+        let tmp = program.alloc_register();
+        if let Some(ref ctx) = dml_ctx {
+            program.emit_insn(Insn::Copy {
+                src_reg: ctx.to_column_reg(pos),
+                dst_reg: tmp,
+                extra_amount: 0,
+            });
+        } else {
+            emit_stored_column(program, ccur, pos, tmp, resolver)?;
+        }
+        program.emit_insn(Insn::IsNull {
+            reg: tmp,
+            target_pc: no_match,
+        });
+        let value = emit_child_value_in_search_form(program, resolver, child_tbl, column, tmp)?;
+
+        let cont = program.allocate_label();
+        program.emit_insn(Insn::Eq {
+            lhs: value,
+            rhs: parent_key_start + i,
+            target_pc: cont,
+            flags: CmpInsFlags::default().with_affinity(column.comparison_affinity),
+            collation: column.child_search_collation().clone(),
+        });
+        program.emit_insn(Insn::Goto {
+            target_pc: no_match,
+        });
+        program.preassign_label_to_next_insn(cont);
+    }
+    Ok(())
 }
 
 /// Whether the parent's stored key is also the child's stored key, so ON UPDATE
