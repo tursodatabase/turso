@@ -675,6 +675,10 @@ impl DialectChecks for DialectThatCannotParse {
     ) -> Result<()> {
         Ok(())
     }
+
+    fn check_view_write(&self, _statement: &str, _view: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 fn asked_to_parse(sql: &str) -> LimboError {

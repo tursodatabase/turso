@@ -231,6 +231,28 @@ VALUES ('Ivy', 'Product', 88000)
 RETURNING *;
 ```
 
+## INSERT on a View
+
+A view has no rows of its own. An INSERT on a view runs the `INSTEAD OF INSERT` triggers of the view for each row, in place of an insert. The triggers can write the tables of the view. Without such a trigger, the statement fails with `cannot modify v because it is a view`.
+
+```sql
+CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT);
+CREATE VIEW names AS SELECT name FROM people;
+
+CREATE TRIGGER names_insert INSTEAD OF INSERT ON names
+BEGIN
+    INSERT INTO people (name) VALUES (NEW.name);
+END;
+
+INSERT INTO names VALUES ('Alice'), ('Bob');
+```
+
+- `NEW` holds the values of the statement for the columns of the view. A column that the statement does not give is NULL, because a column of a view has no default. The values keep their types: no affinity is applied.
+- The OR clause, such as `INSERT OR REPLACE`, applies to the statements of the triggers.
+- `ON CONFLICT` (UPSERT) on a view fails with `cannot UPSERT a view`.
+- `RETURNING` reads `NEW` after the triggers ran.
+- `changes()` is 0 after the statement, and `last_insert_rowid()` does not change. `PRAGMA count_changes` counts the rows for which the triggers ran.
+
 ## Examples
 
 ### Insert with Subquery Values
@@ -267,3 +289,4 @@ DELETE FROM orders WHERE order_date < '2023-01-01';
 - [REPLACE](/docs/sql-reference/statements/replace) for shorthand INSERT OR REPLACE
 - [SELECT](/docs/sql-reference/statements/select) for the query syntax used with INSERT INTO ... SELECT
 - [CREATE TABLE](/docs/sql-reference/statements/create-table) for column definitions and default values
+- [CREATE TRIGGER](/docs/sql-reference/statements/create-trigger) for the INSTEAD OF triggers that make a view writable

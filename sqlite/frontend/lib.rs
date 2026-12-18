@@ -698,4 +698,9 @@ impl DialectChecks for SqliteDialect {
     ) -> Result<()> {
         Ok(())
     }
+
+    /// The INSTEAD OF triggers of the view run the statement.
+    fn check_view_write(&self, _statement: &str, _view: &str) -> Result<()> {
+        Ok(())
+    }
 }
