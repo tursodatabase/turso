@@ -1357,7 +1357,7 @@ fn test_postgres_alter_table_keeps_non_literal_defaults_readable_after_reopen(db
         io,
         path.to_str().unwrap(),
         turso_core::OpenFlags::default(),
-        turso_core::DatabaseOpts::new().with_custom_types(true),
+        turso_core::DatabaseOpts::new(),
     )
     .unwrap();
     let conn = turso_pg::Connection::connect(&db).unwrap();

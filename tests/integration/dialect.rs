@@ -1276,8 +1276,7 @@ fn dialect_refuses_an_operator_by_the_types_of_its_operands() {
 
 #[test]
 fn dialect_chooses_a_function_by_the_types_of_its_arguments() {
-    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect))
-        .db_opts(DatabaseOpts::new().with_custom_types(true));
+    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect));
     let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
     let conn = db
         .connect(ConnectOpts::new(SessionRole::Superuser))

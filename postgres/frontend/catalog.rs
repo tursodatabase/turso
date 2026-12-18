@@ -6499,7 +6499,7 @@ mod tests {
                 io.clone(),
                 path.to_str().unwrap(),
                 crate::OpenFlags::default(),
-                crate::DatabaseOpts::new().with_custom_types(true),
+                crate::DatabaseOpts::new(),
             )
             .unwrap();
             let conn = connect_with_public(&db);

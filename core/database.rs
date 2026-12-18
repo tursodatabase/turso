@@ -66,7 +66,6 @@ use tracing::{instrument, Level};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DatabaseOpts {
     pub enable_views: bool,
-    pub enable_custom_types: bool,
     pub enable_encryption: bool,
     pub enable_index_method: bool,
     pub enable_autovacuum: bool,
@@ -96,11 +95,6 @@ impl DatabaseOpts {
 
     pub fn with_views(mut self, enable: bool) -> Self {
         self.enable_views = enable;
-        self
-    }
-
-    pub fn with_custom_types(mut self, enable: bool) -> Self {
-        self.enable_custom_types = enable;
         self
     }
 
@@ -941,9 +935,6 @@ impl<A: alloc::ConcurrentAllocator, F: alloc::ConcurrentAllocator> Drop for Data
     }
 }
 
-const CUSTOM_TYPES_REMOVED: &str =
-    "the custom types flag is no longer supported: custom types were removed from SQLite mode. Remove the flag";
-
 impl Database {
     /// Returns true if this database is backed by MemoryIO.
     pub fn is_in_memory_db(&self) -> bool {
@@ -964,11 +955,6 @@ impl Database {
     ) -> Result<Self> {
         let opts = options.db_opts;
         let dialect = options.dialect.clone();
-        if opts.enable_custom_types && !dialect.requires_custom_types() {
-            return Err(LimboError::InvalidArgument(
-                CUSTOM_TYPES_REMOVED.to_string(),
-            ));
-        }
         let wal_path = options
             .wal_path
             .clone()
@@ -1003,7 +989,7 @@ impl Database {
             None
         };
 
-        let enable_custom_types = opts.enable_custom_types || dialect.requires_custom_types();
+        let enable_custom_types = dialect.requires_custom_types();
 
         let enum_ranks = Arc::new(crate::type_ordering::EnumRanks::default());
         let db = Database {
@@ -3995,7 +3981,7 @@ impl Database {
     }
 
     pub fn experimental_custom_types_enabled(&self) -> bool {
-        self.opts.enable_custom_types || self.dialect.requires_custom_types()
+        self.dialect.requires_custom_types()
     }
 
     pub fn experimental_encryption_enabled(&self) -> bool {

@@ -146,7 +146,7 @@ impl TempDatabaseBuilder {
         let mut opts = self
             .opts
             .unwrap_or_else(|| turso_core::DatabaseOpts::new().with_encryption(true));
-        opts = opts.with_without_rowid(true).with_custom_types(true);
+        opts = opts.with_without_rowid(true);
 
         if self.enable_views {
             opts = opts.with_views(true);
@@ -212,9 +212,7 @@ impl TempDatabase {
             "close every connection before reopening, or the cached database is reused"
         );
         drop(db);
-        let opts = turso_core::DatabaseOpts::new()
-            .with_encryption(true)
-            .with_custom_types(true);
+        let opts = turso_core::DatabaseOpts::new().with_encryption(true);
         let db = turso_pg::open_database_with_io(
             io.clone(),
             path.to_str().unwrap(),
