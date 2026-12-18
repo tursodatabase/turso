@@ -4157,7 +4157,7 @@ mod typing {
             true
         }
 
-        // The float type of the dialect has NaN.
+        // The dialect's float type has NaN.
         fn nan_is_a_value(&self) -> bool {
             true
         }
@@ -7719,7 +7719,7 @@ fn typer_runs_insert_update_and_delete() {
             "NULL|'none'|23",
         ],
     );
-    // UPDATE with a condition and with values of the dialect.
+    // UPDATE with a dialect condition and dialect values.
     dialect.reset_calls();
     conn.execute("UPDATE d SET b = a, c = c % 1 WHERE b = 'ONE' OR a IS NULL")
         .unwrap();
@@ -7736,7 +7736,7 @@ fn typer_runs_insert_update_and_delete() {
     );
     conn.execute("UPDATE d SET a = a + 1").unwrap();
     check("SELECT a FROM d", &["13", "33", "2", "4", "NULL"]);
-    // DELETE with a condition of the dialect.
+    // DELETE with a dialect condition.
     conn.execute("DELETE FROM d WHERE b = 'THREE' OR a < 3")
         .unwrap();
     check("SELECT a FROM d", &["13", "33", "NULL"]);
@@ -8095,7 +8095,7 @@ fn typer_runs_aggregates() {
         (dialect.calls("sum.start"), dialect.calls("sum.step")),
         (1, 0)
     );
-    // The value of an aggregate is an operand of the dialect's code.
+    // An aggregate's value is an operand of the dialect's code.
     check("SELECT sum(a) % 1, length(list(b)) + 1 FROM t", &["61|4"]);
     check(
         "SELECT sum(a) FILTER (WHERE b = 'X'), count(*) FILTER (WHERE a < 3), \
@@ -8826,8 +8826,8 @@ fn typer_refuses_keys_of_a_type_with_no_order() {
     }
 }
 
-/// Such a key works when SQLite's comparison is its type's order, and then no comparison
-/// code of the dialect runs.
+/// Such a key works when SQLite's comparison is its type's order, and then the dialect's
+/// comparison code does not run.
 #[test]
 fn typer_runs_keys_of_expressions_with_the_engine_order_of_their_type() {
     let (dialect, _db, conn) = typed_tables_db("typer_runs_keys_of_expressions.db");
@@ -9476,7 +9476,7 @@ fn typer_reads_engine_order_keys_in_each_journal_mode() {
 #[test]
 fn typer_refuses_index_keys_that_the_engine_cannot_compare() {
     let (_dialect, _db, conn) = typed_tables_db("typer_refuses_index_keys.db");
-    // An expression key of the dialect has no column that keeps its type.
+    // A dialect expression key has no column that keeps its type.
     for sql in [
         "CREATE INDEX t_e ON t (b || 'x')",
         "CREATE INDEX t_e ON t (a, length(b) + 1, b || 'x')",
