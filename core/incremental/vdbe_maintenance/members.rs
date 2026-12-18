@@ -38,7 +38,7 @@ pub(super) struct MemberTable {
     index_cursor_id: usize,
     index_name: String,
     /// Number of primary-key columns.
-    pub(super) key_width: usize,
+    key_width: usize,
 }
 
 impl MemberTable {
