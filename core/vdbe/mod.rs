@@ -1263,6 +1263,9 @@ pub struct ProgramState {
     /// Marker which tells about auto transaction cleanup necessary for that connection in case of reset
     /// This is used when statement in auto-commit mode reseted after previous uncomplete execution - in which case we may need to rollback transaction started on previous attempt
     pub(crate) auto_txn_cleanup: TxnCleanup,
+    /// Whether this run of the statement called the commit hook. A commit
+    /// that waits for IO runs again, and must not call the hook again.
+    commit_hook_called: bool,
     /// The state of an EXPLAIN that also shows its subprograms. Only EXPLAIN uses it, and a
     /// prepared statement keeps its program state for as long as it exists, so the first
     /// EXPLAIN step makes it.
@@ -1445,6 +1448,7 @@ impl ProgramState {
             view_delta_state: ViewDeltaApplyState::NotStarted,
             populate_matviews_state: None,
             auto_txn_cleanup: TxnCleanup::None,
+            commit_hook_called: false,
             fk_deferred_violations_when_stmt_started: Default::default(),
             fk_violations: StmtFkViolations::default(),
             rowsets: None,
@@ -1668,6 +1672,7 @@ impl ProgramState {
         self.view_delta_state = ViewDeltaApplyState::NotStarted;
         self.populate_matviews_state = None;
         self.auto_txn_cleanup = TxnCleanup::None;
+        self.commit_hook_called = false;
         self.fk_violations.clear();
         self.fk_deferred_violations_when_stmt_started = Default::default();
         if let Some(rowsets) = self.rowsets.as_deref_mut() {
@@ -3449,6 +3454,13 @@ impl Program {
         connection: &Arc<Connection>,
         pager: &Arc<Pager>,
     ) -> IOResultOr<()> {
+        // As in SQLite's vdbeCommit, the commit hook runs before anything
+        // of the transaction is committed. When it refuses, the caller
+        // rolls back the transaction.
+        if !state.commit_hook_called {
+            state.commit_hook_called = true;
+            connection.call_commit_hook()?;
+        }
         execute::vtab_commit_all(connection)?;
         return_if_io!(execute::index_method_stage_statement_all(state));
         state.end_statement(connection, pager, EndStatement::ReleaseSavepoint)?;
@@ -4644,8 +4656,12 @@ impl Program {
     }
 
     fn rollback_current_txn(&self, connection: &Arc<Connection>, pager: &Arc<Pager>) {
+        let calls_rollback_hook = connection.rollback_calls_hook();
         connection.rollback_current_txn_state(pager, true);
         connection.set_cdc_transaction_id(-1);
+        if calls_rollback_hook {
+            connection.note_rollback();
+        }
     }
 
     /// MVCC sequence operations run in a separate inner tx, which temporarily

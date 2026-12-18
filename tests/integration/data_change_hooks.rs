@@ -6,15 +6,23 @@
 
 use crate::common::{limbo_exec_rows, TempDatabase};
 use crate::queued_io::QueuedIo;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use turso_core::{ConnectOpts, Connection, Database, RowChange, SessionRole, StepResult, IO};
+use turso_core::mvcc::yield_points::{YieldInjector, YieldPoint};
+use turso_core::{
+    ConnectOpts, Connection, Database, LimboError, RowChange, SessionRole, StepResult, IO,
+};
 use turso_sqlite::SqliteDialect;
 
-/// The hook calls of a connection, in order, such as `INSERT main t 1` for a
-/// call of the update hook.
+/// The hook calls of a connection, in order: `INSERT main t 1` for a call of
+/// the update hook, `COMMIT` for the commit hook and `ROLLBACK` for the
+/// rollback hook.
 #[derive(Clone, Default)]
 struct HookLog {
     calls: Arc<Mutex<Vec<String>>>,
+    /// When true, the commit hook asks to roll back.
+    refuse_commit: Arc<AtomicBool>,
 }
 
 impl HookLog {
@@ -34,6 +42,28 @@ impl HookLog {
                 .push(format!("{change} {database} {table} {rowid}"));
         })));
         log
+    }
+
+    /// Sets the update, commit and rollback hooks of `conn` to record their
+    /// calls in a new log.
+    fn install(conn: &Arc<Connection>) -> Self {
+        let log = Self::install_update_hook(conn);
+        let calls = log.calls.clone();
+        let refuse_commit = log.refuse_commit.clone();
+        conn.set_commit_hook(Some(Box::new(move || {
+            calls.lock().unwrap().push("COMMIT".to_string());
+            refuse_commit.load(Ordering::SeqCst)
+        })));
+        let calls = log.calls.clone();
+        conn.set_rollback_hook(Some(Box::new(move || {
+            calls.lock().unwrap().push("ROLLBACK".to_string());
+        })));
+        log
+    }
+
+    /// Makes the commit hook refuse (true) or accept (false) the commits.
+    fn refuse_commits(&self, refuse: bool) {
+        self.refuse_commit.store(refuse, Ordering::SeqCst);
     }
 
     /// The calls since the last `take`.
@@ -408,19 +438,24 @@ fn update_hook_reports_the_rows_of_a_statement_that_fails_later(db: TempDatabase
 
 /// Runs `sql` on `conn`, a connection of a database on `io`, and gives each
 /// queued I/O operation its own step. Returns how many times the statement
-/// waited for I/O.
-fn run_with_io_waits(io: &QueuedIo, conn: &Arc<Connection>, sql: &str) -> usize {
+/// waited for I/O, and the error of the statement.
+fn run_with_io_waits(
+    io: &QueuedIo,
+    conn: &Arc<Connection>,
+    sql: &str,
+) -> (usize, Option<LimboError>) {
     let mut stmt = conn.prepare(sql).unwrap();
     let mut waits = 0;
     loop {
-        match stmt.step().unwrap() {
-            StepResult::IO => {
+        match stmt.step() {
+            Ok(StepResult::IO) => {
                 waits += 1;
                 io.step().unwrap();
             }
-            StepResult::Row | StepResult::Yield => {}
-            StepResult::Done => return waits,
-            other => panic!("unexpected step result {other:?}"),
+            Ok(StepResult::Row | StepResult::Yield) => {}
+            Ok(StepResult::Done) => return (waits, None),
+            Ok(other) => panic!("unexpected step result {other:?}"),
+            Err(err) => return (waits, Some(err)),
         }
     }
 }
@@ -433,15 +468,15 @@ fn changes_of_u(change: &str, rowids: impl IntoIterator<Item = i64>) -> Vec<Stri
         .collect()
 }
 
-/// A statement that waits for I/O in the middle of a write runs the write
-/// instruction again when the I/O is done. The update hook is still called
-/// once for each row.
+/// A statement that waits for I/O in the middle of a write or of a commit
+/// runs the instruction again when the I/O is done. Each hook is still
+/// called once for each row and for each transaction.
 #[test]
-fn update_hook_is_called_once_for_each_row_when_writes_wait_for_io() {
+fn hooks_are_called_once_when_statements_wait_for_io() {
     for journal_mode in ["wal", "mvcc"] {
         let io = Arc::new(QueuedIo::new());
         let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("update-hook-io.db");
+        let path = dir.path().join("hooks-io.db");
         let db = Database::open_file(io.clone(), path.to_str().unwrap(), Arc::new(SqliteDialect))
             .unwrap();
         let conn = db
@@ -459,34 +494,704 @@ fn update_hook_is_called_once_for_each_row_when_writes_wait_for_io() {
                 .unwrap();
         }
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
-        let log = HookLog::install_update_hook(&conn);
+        let log = HookLog::install(&conn);
+        let committed = |mut calls: Vec<String>| {
+            calls.push("COMMIT".to_string());
+            calls
+        };
 
-        let waits = run_with_io_waits(&io, &conn, "UPDATE u SET x = x + 1 WHERE id % 7 = 0");
+        let (waits, err) = run_with_io_waits(&io, &conn, "UPDATE u SET x = x + 1 WHERE id % 7 = 0");
+        assert!(err.is_none(), "{journal_mode}: {err:?}");
         assert!(waits > 0, "{journal_mode}: the UPDATE never waited for I/O");
         assert_eq!(
             log.take(),
-            changes_of_u("UPDATE", (7..=300).step_by(7)),
+            committed(changes_of_u("UPDATE", (7..=300).step_by(7))),
             "{journal_mode}"
         );
 
-        let waits = run_with_io_waits(&io, &conn, "DELETE FROM u WHERE id % 5 = 0");
+        let (waits, err) = run_with_io_waits(&io, &conn, "DELETE FROM u WHERE id % 5 = 0");
+        assert!(err.is_none(), "{journal_mode}: {err:?}");
         assert!(waits > 0, "{journal_mode}: the DELETE never waited for I/O");
         assert_eq!(
             log.take(),
-            changes_of_u("DELETE", (5..=300).step_by(5)),
+            committed(changes_of_u("DELETE", (5..=300).step_by(5))),
             "{journal_mode}"
         );
 
-        let waits = run_with_io_waits(
+        let (waits, err) = run_with_io_waits(
             &io,
             &conn,
             "INSERT INTO u SELECT id + 1000, x, zeroblob(400) FROM u WHERE id <= 40",
         );
+        assert!(err.is_none(), "{journal_mode}: {err:?}");
         assert!(waits > 0, "{journal_mode}: the INSERT never waited for I/O");
         assert_eq!(
             log.take(),
-            changes_of_u("INSERT", (1001..=1040).filter(|id| id % 5 != 0)),
+            committed(changes_of_u(
+                "INSERT",
+                (1001..=1040).filter(|id| id % 5 != 0)
+            )),
             "{journal_mode}"
         );
+
+        // An explicit transaction: the COMMIT statement waits for I/O.
+        for sql in [
+            "BEGIN",
+            "UPDATE u SET x = 0 WHERE id BETWEEN 1 AND 3",
+            "COMMIT",
+        ] {
+            let (_, err) = run_with_io_waits(&io, &conn, sql);
+            assert!(err.is_none(), "{journal_mode}: {sql}: {err:?}");
+        }
+        assert_eq!(
+            log.take(),
+            committed(changes_of_u("UPDATE", 1..=3)),
+            "{journal_mode}"
+        );
+
+        // A statement that fails after it wrote rows rolls back once.
+        let (_, err) = run_with_io_waits(
+            &io,
+            &conn,
+            "INSERT INTO u SELECT id + 2000, x, b FROM u WHERE id <= 4 UNION ALL SELECT 1, 1, 1",
+        );
+        assert!(err.is_some(), "{journal_mode}: the INSERT did not fail");
+        let mut rolled_back = changes_of_u("INSERT", 2001..=2004);
+        rolled_back.push("ROLLBACK".to_string());
+        assert_eq!(log.take(), rolled_back, "{journal_mode}");
     }
+}
+
+/// Whether `conn` is in autocommit mode, as `sqlite3_get_autocommit` says.
+fn in_autocommit(conn: &Arc<Connection>) -> bool {
+    conn.get_auto_commit()
+}
+
+fn count_rows(conn: &Arc<Connection>, table: &str) -> i64 {
+    match limbo_exec_rows(conn, &format!("SELECT count(*) FROM {table}"))[0][0] {
+        rusqlite::types::Value::Integer(count) => count,
+        ref other => panic!("count(*) gave {other:?}"),
+    }
+}
+
+#[turso_macros::test(mvcc)]
+fn commit_hook_is_called_for_each_transaction_that_writes(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    let log = HookLog::install(&conn);
+    assert_eq!(log.run(&conn, "CREATE TABLE t2(a, b)"), ["COMMIT"]);
+    assert_eq!(
+        log.run(
+            &conn,
+            "INSERT INTO t2 VALUES(1, 2);
+             INSERT INTO t2 SELECT a + 1, b + 1 FROM t2;
+             INSERT INTO t2 SELECT a + 2, b + 2 FROM t2;"
+        ),
+        [
+            "INSERT main t2 1",
+            "COMMIT",
+            "INSERT main t2 2",
+            "COMMIT",
+            "INSERT main t2 3",
+            "INSERT main t2 4",
+            "COMMIT"
+        ]
+    );
+    // A transaction that only reads commits without the hook.
+    assert_eq!(log.run(&conn, "SELECT * FROM t2"), [] as [&str; 0]);
+    assert_eq!(
+        log.run(&conn, "BEGIN; SELECT * FROM t2; COMMIT;"),
+        [] as [&str; 0]
+    );
+    assert_eq!(log.run(&conn, "BEGIN; COMMIT;"), [] as [&str; 0]);
+    // A write transaction calls the hook, also when it changed no row.
+    assert_eq!(log.run(&conn, "BEGIN IMMEDIATE; COMMIT;"), ["COMMIT"]);
+    assert_eq!(log.run(&conn, "DELETE FROM t2 WHERE 0"), ["COMMIT"]);
+    assert_eq!(
+        log.run(
+            &conn,
+            "BEGIN; INSERT INTO t2 VALUES(9, 9); UPDATE t2 SET b = 0 WHERE a = 9; COMMIT;"
+        ),
+        ["INSERT main t2 5", "UPDATE main t2 5", "COMMIT"]
+    );
+    // The hook is not called again once it is removed.
+    conn.set_commit_hook(None);
+    assert_eq!(
+        log.run(&conn, "INSERT INTO t2 VALUES(7, 8)"),
+        ["INSERT main t2 6"]
+    );
+}
+
+#[turso_macros::test(mvcc)]
+fn commit_hook_can_query_the_connection_and_sees_the_new_rows(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t2(a, b); INSERT INTO t2 VALUES(1, 2);")
+        .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let weak = Arc::downgrade(&conn);
+    let hook_seen = seen.clone();
+    conn.set_commit_hook(Some(Box::new(move || {
+        let conn = weak.upgrade().unwrap();
+        let rows = limbo_exec_rows(&conn, "SELECT a, b FROM t2 ORDER BY a");
+        hook_seen.lock().unwrap().push(rows.len());
+        false
+    })));
+    conn.execute("INSERT INTO t2 VALUES(5, 6)").unwrap();
+    conn.execute("BEGIN; INSERT INTO t2 VALUES(7, 8); COMMIT;")
+        .unwrap();
+    assert_eq!(*seen.lock().unwrap(), [2, 3]);
+    assert!(in_autocommit(&conn));
+    assert_eq!(count_rows(&conn, "t2"), 3);
+    // The queries of the hook left no transaction behind: another
+    // connection can write.
+    let other = db.connect_limbo();
+    other.execute("INSERT INTO t2 VALUES(9, 9)").unwrap();
+    assert_eq!(count_rows(&conn, "t2"), 4);
+}
+
+#[turso_macros::test(mvcc)]
+fn commit_hook_that_refuses_rolls_back_the_transaction(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t2(a, b); INSERT INTO t2 VALUES(1, 2);")
+        .unwrap();
+    let log = HookLog::install(&conn);
+    log.refuse_commits(true);
+
+    log.take();
+    let err = conn
+        .execute("INSERT INTO t2(rowid, a, b) VALUES(2, 6, 7)")
+        .unwrap_err();
+    assert!(
+        matches!(err, LimboError::CommitHookRollback),
+        "unexpected error {err:?}"
+    );
+    assert_eq!(err.to_string(), "constraint failed");
+    assert_eq!(err.sqlite_extended_result_code(), 531);
+    assert_eq!(log.take(), ["INSERT main t2 2", "COMMIT", "ROLLBACK"]);
+    assert!(in_autocommit(&conn));
+
+    // An explicit COMMIT that the hook refuses rolls back the transaction
+    // and leaves autocommit mode on.
+    assert_eq!(
+        log.run(&conn, "BEGIN; INSERT INTO t2(rowid, a, b) VALUES(3, 8, 9);"),
+        ["INSERT main t2 3"]
+    );
+    assert!(matches!(
+        conn.execute("COMMIT").unwrap_err(),
+        LimboError::CommitHookRollback
+    ));
+    assert_eq!(log.take(), ["COMMIT", "ROLLBACK"]);
+    assert!(in_autocommit(&conn));
+
+    // So does the RELEASE that ends a transaction.
+    conn.execute("SAVEPOINT s; INSERT INTO t2(rowid, a, b) VALUES(4, 10, 11);")
+        .unwrap();
+    assert!(matches!(
+        conn.execute("RELEASE s").unwrap_err(),
+        LimboError::CommitHookRollback
+    ));
+    assert_eq!(log.take(), ["INSERT main t2 4", "COMMIT", "ROLLBACK"]);
+    assert!(in_autocommit(&conn));
+
+    log.refuse_commits(false);
+    assert_eq!(count_rows(&conn, "t2"), 1);
+    assert_eq!(
+        log.run(&conn, "INSERT INTO t2(rowid, a, b) VALUES(5, 3, 4)"),
+        ["INSERT main t2 5", "COMMIT"]
+    );
+    assert_eq!(count_rows(&conn, "t2"), 2);
+}
+
+#[turso_macros::test(mvcc)]
+fn rollback_hook_is_called_when_a_transaction_rolls_back(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE)")
+        .unwrap();
+    let log = HookLog::install(&conn);
+    // A ROLLBACK calls the hook, also for a transaction that did nothing.
+    assert_eq!(log.run(&conn, "BEGIN; ROLLBACK;"), ["ROLLBACK"]);
+    assert_eq!(
+        log.run(&conn, "BEGIN; INSERT INTO t VALUES(1, 1); ROLLBACK;"),
+        ["INSERT main t 1", "ROLLBACK"]
+    );
+    // ROLLBACK TO does not end the transaction and does not call the hook.
+    assert_eq!(
+        log.run(
+            &conn,
+            "SAVEPOINT s1; INSERT INTO t VALUES(10, 10); ROLLBACK TO s1; RELEASE s1;"
+        ),
+        ["INSERT main t 10", "COMMIT"]
+    );
+    assert_eq!(
+        log.run(&conn, "SAVEPOINT s2; ROLLBACK TO s2; RELEASE s2;"),
+        [] as [&str; 0]
+    );
+    assert_eq!(log.run(&conn, "SAVEPOINT s3; ROLLBACK;"), ["ROLLBACK"]);
+    assert_eq!(count_rows(&conn, "t"), 0);
+}
+
+#[turso_macros::test(mvcc)]
+fn rollback_hook_is_called_when_an_error_rolls_back_the_transaction(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE);
+         INSERT INTO t VALUES(1, 1);",
+    )
+    .unwrap();
+    let log = HookLog::install(&conn);
+    // A failing write statement in autocommit mode rolls back its
+    // transaction.
+    assert_eq!(
+        log.run_failing(&conn, "INSERT INTO t VALUES(2, 1)"),
+        ["ROLLBACK"]
+    );
+    assert_eq!(
+        log.run_failing(&conn, "INSERT INTO t VALUES(3, 3), (4, 1)"),
+        ["INSERT main t 3", "ROLLBACK"]
+    );
+    // A failing statement that only reads ends no write transaction.
+    assert_eq!(
+        log.run_failing(&conn, "SELECT abs(-9223372036854775808) FROM t"),
+        [] as [&str; 0]
+    );
+    // In an explicit transaction, an error rolls back the statement only.
+    assert_eq!(
+        log.run(&conn, "BEGIN; INSERT INTO t VALUES(5, 5);"),
+        ["INSERT main t 5"]
+    );
+    assert_eq!(
+        log.run_failing(&conn, "INSERT INTO t VALUES(6, 1)"),
+        [] as [&str; 0]
+    );
+    assert!(!in_autocommit(&conn));
+    // OR ROLLBACK rolls back the whole transaction.
+    assert_eq!(
+        log.run_failing(&conn, "INSERT OR ROLLBACK INTO t VALUES(6, 1)"),
+        ["ROLLBACK"]
+    );
+    assert!(in_autocommit(&conn));
+    // So does RAISE(ROLLBACK) in a trigger.
+    conn.execute(
+        "CREATE TRIGGER tr BEFORE INSERT ON t WHEN new.a = 9 BEGIN SELECT RAISE(ROLLBACK, 'nope'); END",
+    )
+    .unwrap();
+    assert_eq!(
+        log.run(&conn, "BEGIN; INSERT INTO t VALUES(7, 7);"),
+        ["INSERT main t 7"]
+    );
+    assert_eq!(
+        log.run_failing(&conn, "INSERT INTO t VALUES(9, 9)"),
+        ["ROLLBACK"]
+    );
+    assert!(in_autocommit(&conn));
+    assert_eq!(count_rows(&conn, "t"), 1);
+}
+
+#[turso_macros::test(mvcc)]
+fn rollback_hook_is_called_for_a_deferred_foreign_key_violation(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute(
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE p(id INTEGER PRIMARY KEY);
+         CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED);",
+    )
+    .unwrap();
+    let log = HookLog::install(&conn);
+    // A COMMIT that a deferred violation stops calls no hook and leaves the
+    // transaction open.
+    assert_eq!(
+        log.run(&conn, "BEGIN; INSERT INTO c VALUES(1, 5);"),
+        ["INSERT main c 1"]
+    );
+    assert_eq!(log.run_failing(&conn, "COMMIT"), [] as [&str; 0]);
+    assert!(!in_autocommit(&conn));
+    assert_eq!(
+        log.run(&conn, "INSERT INTO p VALUES(5); COMMIT;"),
+        ["INSERT main p 5", "COMMIT"]
+    );
+    // In autocommit mode, the violation rolls back the statement's
+    // transaction.
+    assert_eq!(
+        log.run_failing(&conn, "INSERT INTO c VALUES(2, 6)"),
+        ["INSERT main c 2", "ROLLBACK"]
+    );
+    assert_eq!(count_rows(&conn, "c"), 1);
+}
+
+#[turso_macros::test(mvcc)]
+fn rollback_hook_is_called_when_close_rolls_back_a_transaction(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(a)").unwrap();
+    let log = HookLog::install(&conn);
+    conn.execute("BEGIN; INSERT INTO t VALUES(1);").unwrap();
+    log.take();
+    conn.close().unwrap();
+    assert_eq!(log.take(), ["ROLLBACK"]);
+
+    // A BEGIN with no statement is a transaction too.
+    let conn = db.connect_limbo();
+    let log = HookLog::install(&conn);
+    conn.execute("BEGIN").unwrap();
+    conn.close().unwrap();
+    assert_eq!(log.take(), ["ROLLBACK"]);
+
+    // Without a transaction, close calls no hook.
+    let conn = db.connect_limbo();
+    let log = HookLog::install(&conn);
+    conn.execute("SELECT * FROM t").unwrap();
+    conn.close().unwrap();
+    assert_eq!(log.take(), [] as [&str; 0]);
+    assert_eq!(count_rows(&db.connect_limbo(), "t"), 0);
+}
+
+#[turso_macros::test(mvcc)]
+fn commit_and_rollback_hooks_report_temp_table_writes(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    let log = HookLog::install(&conn);
+    assert_eq!(log.run(&conn, "CREATE TEMP TABLE x(a)"), ["COMMIT"]);
+    assert_eq!(
+        log.run(&conn, "INSERT INTO x VALUES(1)"),
+        ["INSERT temp x 1", "COMMIT"]
+    );
+    assert_eq!(
+        log.run(&conn, "BEGIN; INSERT INTO x VALUES(2); ROLLBACK;"),
+        ["INSERT temp x 2", "ROLLBACK"]
+    );
+}
+
+#[test]
+fn commit_hook_is_called_once_for_a_concurrent_transaction() {
+    let db = TempDatabase::new_with_mvcc("commit-hook-concurrent.db");
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(a INTEGER PRIMARY KEY, b)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES(1, 1)").unwrap();
+    let log = HookLog::install(&conn);
+    assert_eq!(
+        log.run(&conn, "BEGIN CONCURRENT; SELECT * FROM t; COMMIT;"),
+        [] as [&str; 0]
+    );
+    assert_eq!(
+        log.run(
+            &conn,
+            "BEGIN CONCURRENT; INSERT INTO t VALUES(2, 2); UPDATE t SET b = 5 WHERE a = 1; COMMIT;"
+        ),
+        ["INSERT main t 2", "UPDATE main t 1", "COMMIT"]
+    );
+
+    // A concurrent transaction that loses a write-write conflict rolls back.
+    let other = db.connect_limbo();
+    let other_log = HookLog::install(&other);
+    conn.execute("BEGIN CONCURRENT; UPDATE t SET b = 6 WHERE a = 1;")
+        .unwrap();
+    other.execute("BEGIN CONCURRENT").unwrap();
+    let err = other.execute("UPDATE t SET b = 7 WHERE a = 1").unwrap_err();
+    assert!(
+        matches!(err, LimboError::WriteWriteConflict),
+        "unexpected error {err:?}"
+    );
+    assert_eq!(other_log.take(), ["ROLLBACK"]);
+    assert!(in_autocommit(&other));
+    assert_eq!(log.run(&conn, "COMMIT"), ["COMMIT"]);
+}
+
+/// The statements that a hook cannot run on its own connection, with the
+/// operation that the error names.
+const REFUSED_IN_HOOK: [(&str, &str); 6] = [
+    (
+        "INSERT INTO t VALUES(100)",
+        "cannot write to the database from a hook",
+    ),
+    (
+        "CREATE TABLE u(a)",
+        "cannot write to the database from a hook",
+    ),
+    ("BEGIN", "cannot begin or end a transaction from a hook"),
+    ("COMMIT", "cannot begin or end a transaction from a hook"),
+    ("ROLLBACK", "cannot begin or end a transaction from a hook"),
+    ("SAVEPOINT s", "cannot use a savepoint from a hook"),
+];
+
+/// Runs the statements of [REFUSED_IN_HOOK] and close on `conn`, from a
+/// hook, and records the errors.
+fn try_to_change_the_connection(conn: &Arc<Connection>, errors: &Mutex<Vec<String>>) {
+    let mut errors = errors.lock().unwrap();
+    for (sql, _) in REFUSED_IN_HOOK {
+        match conn.execute(sql) {
+            Ok(()) => errors.push(format!("{sql}: no error")),
+            Err(err) => errors.push(err.to_string()),
+        }
+    }
+    match conn.close() {
+        Ok(()) => errors.push("close: no error".to_string()),
+        Err(err) => errors.push(err.to_string()),
+    }
+}
+
+fn expected_refusals() -> Vec<String> {
+    REFUSED_IN_HOOK
+        .iter()
+        .map(|(_, refused)| refused.to_string())
+        .chain(std::iter::once(
+            "cannot close the connection from a hook".to_string(),
+        ))
+        .map(|refused| format!("{refused} - SQL statements in progress"))
+        .collect()
+}
+
+#[turso_macros::test(mvcc)]
+fn a_hook_cannot_write_or_change_the_transaction_of_its_connection(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(a)").unwrap();
+    let errors = Arc::new(Mutex::new(Vec::new()));
+
+    let weak = Arc::downgrade(&conn);
+    let hook_errors = errors.clone();
+    conn.set_update_hook(Some(Box::new(move |_, _, _, _| {
+        try_to_change_the_connection(&weak.upgrade().unwrap(), &hook_errors);
+    })));
+    conn.execute("INSERT INTO t VALUES(1)").unwrap();
+    assert_eq!(
+        std::mem::take(&mut *errors.lock().unwrap()),
+        expected_refusals()
+    );
+    conn.set_update_hook(None);
+
+    let weak = Arc::downgrade(&conn);
+    let hook_errors = errors.clone();
+    conn.set_commit_hook(Some(Box::new(move || {
+        try_to_change_the_connection(&weak.upgrade().unwrap(), &hook_errors);
+        false
+    })));
+    conn.execute("INSERT INTO t VALUES(2)").unwrap();
+    assert_eq!(
+        std::mem::take(&mut *errors.lock().unwrap()),
+        expected_refusals()
+    );
+    conn.execute("BEGIN; INSERT INTO t VALUES(3); COMMIT;")
+        .unwrap();
+    assert_eq!(
+        std::mem::take(&mut *errors.lock().unwrap()),
+        expected_refusals()
+    );
+    conn.set_commit_hook(None);
+
+    let weak = Arc::downgrade(&conn);
+    let hook_errors = errors.clone();
+    conn.set_rollback_hook(Some(Box::new(move || {
+        try_to_change_the_connection(&weak.upgrade().unwrap(), &hook_errors);
+    })));
+    conn.execute("BEGIN; INSERT INTO t VALUES(4); ROLLBACK;")
+        .unwrap();
+    assert_eq!(
+        std::mem::take(&mut *errors.lock().unwrap()),
+        expected_refusals()
+    );
+
+    // The statements that called the hooks were not disturbed.
+    assert!(in_autocommit(&conn));
+    assert_eq!(count_rows(&conn, "t"), 3);
+    let other = db.connect_limbo();
+    other.execute("INSERT INTO t VALUES(5)").unwrap();
+    assert_eq!(count_rows(&conn, "t"), 4);
+}
+
+#[turso_macros::test(mvcc)]
+fn a_query_of_the_rollback_hook_leaves_no_transaction_behind(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE);
+         INSERT INTO t VALUES(1, 1);",
+    )
+    .unwrap();
+    let counts = Arc::new(Mutex::new(Vec::new()));
+    let weak = Arc::downgrade(&conn);
+    let hook_counts = counts.clone();
+    conn.set_rollback_hook(Some(Box::new(move || {
+        let conn = weak.upgrade().unwrap();
+        hook_counts.lock().unwrap().push(count_rows(&conn, "t"));
+    })));
+    // An autocommit statement that fails, and an explicit transaction.
+    conn.execute("INSERT INTO t VALUES(2, 2), (3, 1)")
+        .unwrap_err();
+    conn.execute("BEGIN; INSERT INTO t VALUES(4, 4); ROLLBACK;")
+        .unwrap();
+    assert_eq!(*counts.lock().unwrap(), [1, 1]);
+    // The query of the hook kept no snapshot: this connection sees the row
+    // that another connection commits.
+    let other = db.connect_limbo();
+    other.execute("INSERT INTO t VALUES(5, 5)").unwrap();
+    assert_eq!(count_rows(&conn, "t"), 2);
+    conn.execute("INSERT INTO t VALUES(6, 6)").unwrap();
+    assert_eq!(count_rows(&other, "t"), 3);
+}
+
+/// Yields the first time a state machine reaches each injection point, and
+/// lets it go on when it comes back to the point after the yield. Every
+/// point that the statements reach thus yields once for each visit.
+#[derive(Debug, Default)]
+struct YieldAtEveryPoint {
+    waiting: Mutex<HashSet<(u64, YieldPoint)>>,
+    yields: AtomicUsize,
+}
+
+impl YieldInjector for YieldAtEveryPoint {
+    fn should_yield(&self, instance_id: u64, _selection_key: u64, point: YieldPoint) -> bool {
+        let mut waiting = self.waiting.lock().unwrap();
+        if waiting.remove(&(instance_id, point)) {
+            return false;
+        }
+        waiting.insert((instance_id, point));
+        self.yields.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+}
+
+/// Runs `sql` on `conn` and steps the statement again after each yield.
+fn run_through_yields(conn: &Arc<Connection>, sql: &str) -> Result<(), LimboError> {
+    let mut stmt = conn.prepare(sql)?;
+    loop {
+        match stmt.step()? {
+            StepResult::IO => stmt._io().step()?,
+            StepResult::Row | StepResult::Yield => {}
+            StepResult::Done => return Ok(()),
+            other => panic!("unexpected step result {other:?}"),
+        }
+    }
+}
+
+/// The injected yields of the MVCC cursors and commit state machines, and of
+/// the B-tree writes of overflow rows, make the write and commit
+/// instructions run again. Each hook is still called once.
+#[turso_macros::test(mvcc)]
+fn hooks_are_called_once_when_state_machines_yield(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+         CREATE TABLE log(x);
+         CREATE TRIGGER tr AFTER UPDATE ON t BEGIN INSERT INTO log VALUES(new.a); END;
+         INSERT INTO t VALUES(1, 1), (2, 2), (3, 3);",
+    )
+    .unwrap();
+    let log = HookLog::install(&conn);
+    let injector = Arc::new(YieldAtEveryPoint::default());
+    conn.set_yield_injector(Some(injector.clone()));
+    let statements = [
+        "INSERT INTO t VALUES(4, zeroblob(6000))",
+        "UPDATE t SET b = zeroblob(7000) WHERE a <= 2",
+        "DELETE FROM t WHERE a = 3",
+        "BEGIN",
+        "INSERT INTO t VALUES(5, 5)",
+        "UPDATE t SET b = 0 WHERE a = 5",
+        "COMMIT",
+        "BEGIN",
+        "DELETE FROM t WHERE a = 1",
+        "ROLLBACK",
+    ];
+    for sql in statements {
+        run_through_yields(&conn, sql).unwrap();
+    }
+    let failed = run_through_yields(&conn, "INSERT INTO t VALUES(6, 6), (4, 4)");
+    conn.set_yield_injector(None);
+    assert!(failed.is_err());
+    assert!(injector.yields.load(Ordering::SeqCst) > 0);
+    assert_eq!(
+        log.take(),
+        [
+            "INSERT main t 4",
+            "COMMIT",
+            "UPDATE main t 1",
+            "INSERT main log 1",
+            "UPDATE main t 2",
+            "INSERT main log 2",
+            "COMMIT",
+            "DELETE main t 3",
+            "COMMIT",
+            "INSERT main t 5",
+            "UPDATE main t 5",
+            "INSERT main log 3",
+            "COMMIT",
+            "DELETE main t 1",
+            "ROLLBACK",
+            "INSERT main t 6",
+            "ROLLBACK",
+        ]
+    );
+}
+
+#[test]
+fn hooks_report_the_writes_to_an_attached_database() {
+    for mvcc in [false, true] {
+        let db = TempDatabase::builder()
+            .with_opts(turso_core::DatabaseOpts::new().with_attach(true))
+            .with_mvcc(mvcc)
+            .build();
+        let dir = tempfile::TempDir::new().unwrap();
+        let aux_path = dir.path().join("aux.db");
+        let conn = db.connect_limbo();
+        conn.execute(format!("ATTACH '{}' AS aux", aux_path.display()))
+            .unwrap();
+        conn.execute("CREATE TABLE main.p(a INTEGER PRIMARY KEY)")
+            .unwrap();
+        let log = HookLog::install(&conn);
+        assert_eq!(
+            log.run(&conn, "CREATE TABLE aux.x(a INTEGER PRIMARY KEY, b UNIQUE)"),
+            ["COMMIT"],
+            "mvcc={mvcc}"
+        );
+        assert_eq!(
+            log.run(
+                &conn,
+                "INSERT INTO aux.x VALUES(7, 7); INSERT INTO x VALUES(8, 8);"
+            ),
+            ["INSERT aux x 7", "COMMIT", "INSERT aux x 8", "COMMIT"],
+            "mvcc={mvcc}"
+        );
+        assert_eq!(
+            log.run(
+                &conn,
+                "BEGIN; INSERT INTO x VALUES(9, 9); INSERT INTO p VALUES(100); COMMIT;"
+            ),
+            ["INSERT aux x 9", "INSERT main p 100", "COMMIT"],
+            "mvcc={mvcc}"
+        );
+        assert_eq!(
+            log.run(
+                &conn,
+                "UPDATE x SET b = 0 WHERE a = 7; DELETE FROM x WHERE a = 8;"
+            ),
+            ["UPDATE aux x 7", "COMMIT", "DELETE aux x 8", "COMMIT"],
+            "mvcc={mvcc}"
+        );
+        // A statement that writes only to the attached database and fails
+        // rolls back.
+        assert_eq!(
+            log.run_failing(&conn, "INSERT INTO x VALUES(10, 10), (11, 9)"),
+            ["INSERT aux x 10", "ROLLBACK"],
+            "mvcc={mvcc}"
+        );
+        assert_eq!(count_rows(&conn, "aux.x"), 2, "mvcc={mvcc}");
+    }
+}
+
+#[test]
+fn analyze_and_vacuum_call_no_update_hook() {
+    let db = TempDatabase::new_empty();
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t1(a, b);
+         CREATE INDEX idx1 ON t1(a);
+         INSERT INTO t1 VALUES(1, 2), (3, 4);",
+    )
+    .unwrap();
+    let log = HookLog::install(&conn);
+    // ANALYZE writes sqlite_stat1 for itself: the transaction writes, but
+    // no row change is reported.
+    assert_eq!(log.run(&conn, "ANALYZE"), ["COMMIT"]);
+    // As in SQLite, VACUUM rebuilds the database without the hooks.
+    assert_eq!(log.run(&conn, "VACUUM"), [] as [&str; 0]);
+    // A write of the user to sqlite_stat1 is reported.
+    assert_eq!(
+        log.run(&conn, "INSERT INTO sqlite_stat1 VALUES('t1', 'x', '1')"),
+        ["INSERT main sqlite_stat1 2", "COMMIT"]
+    );
 }

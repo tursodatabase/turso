@@ -1,7 +1,13 @@
-//! The data change notification hooks of a connection: the update hook of
-//! SQLite (`sqlite3_update_hook`).
+//! The data change notification hooks of a connection: the update hook, the
+//! commit hook and the rollback hook of SQLite (`sqlite3_update_hook`,
+//! `sqlite3_commit_hook` and `sqlite3_rollback_hook`).
+//!
+//! A hook is called while the statement that caused the call is in progress.
+//! A hook can read the database with the connection that called it, but it
+//! cannot write to the database or begin, end or close a transaction. Such a
+//! statement fails with [`crate::LimboError::StatementsInProgress`].
 
-use crate::sync::atomic::{AtomicU8, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use crate::sync::{Arc, RwLock};
 
 /// The change to a row that the update hook reports.
@@ -21,9 +27,21 @@ pub enum RowChange {
 /// of the row.
 pub type UpdateHook = Box<dyn Fn(RowChange, &str, &str, i64) + Send + Sync>;
 
+/// The commit hook is called before a transaction commits. When it returns
+/// true, the transaction rolls back and the statement fails with
+/// [`crate::LimboError::CommitHookRollback`].
+pub type CommitHook = Box<dyn Fn() -> bool + Send + Sync>;
+
+/// The rollback hook is called after a transaction rolls back.
+pub type RollbackHook = Box<dyn Fn() + Send + Sync>;
+
 type SharedUpdateHook = Arc<dyn Fn(RowChange, &str, &str, i64) + Send + Sync>;
+type SharedCommitHook = Arc<dyn Fn() -> bool + Send + Sync>;
+type SharedRollbackHook = Arc<dyn Fn() + Send + Sync>;
 
 const UPDATE_HOOK: u8 = 1;
+const COMMIT_HOOK: u8 = 1 << 1;
+const ROLLBACK_HOOK: u8 = 1 << 2;
 
 /// The hooks of one connection.
 ///
@@ -36,6 +54,15 @@ pub(crate) struct DataChangeHooks {
     /// only this atomic when no hook is set.
     set: AtomicU8,
     update: RwLock<Option<SharedUpdateHook>>,
+    commit: RwLock<Option<SharedCommitHook>>,
+    rollback: RwLock<Option<SharedRollbackHook>>,
+    /// The number of hook calls that run now.
+    running: AtomicU32,
+    /// A rollback happened and the rollback hook was not called for it yet.
+    /// The statement that rolled back calls the hook when it has finished
+    /// its own clean-up, so that a query of the hook runs as the only active
+    /// statement (see `Connection::call_pending_rollback_hook`).
+    rollback_pending: AtomicBool,
 }
 
 impl DataChangeHooks {
@@ -43,6 +70,18 @@ impl DataChangeHooks {
         let mut slot = self.update.write();
         *slot = hook.map(SharedUpdateHook::from);
         self.mark(UPDATE_HOOK, slot.is_some());
+    }
+
+    pub(crate) fn set_commit_hook(&self, hook: Option<CommitHook>) {
+        let mut slot = self.commit.write();
+        *slot = hook.map(SharedCommitHook::from);
+        self.mark(COMMIT_HOOK, slot.is_some());
+    }
+
+    pub(crate) fn set_rollback_hook(&self, hook: Option<RollbackHook>) {
+        let mut slot = self.rollback.write();
+        *slot = hook.map(SharedRollbackHook::from);
+        self.mark(ROLLBACK_HOOK, slot.is_some());
     }
 
     /// Sets or clears the bit of a hook. The caller holds the write lock of
@@ -60,6 +99,21 @@ impl DataChangeHooks {
         self.set.load(Ordering::Relaxed) & UPDATE_HOOK != 0
     }
 
+    #[inline(always)]
+    pub(crate) fn has_commit_hook(&self) -> bool {
+        self.set.load(Ordering::Relaxed) & COMMIT_HOOK != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_rollback_hook(&self) -> bool {
+        self.set.load(Ordering::Relaxed) & ROLLBACK_HOOK != 0
+    }
+
+    /// Whether a hook call runs now.
+    pub(crate) fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire) > 0
+    }
+
     pub(crate) fn call_update_hook(
         &self,
         change: RowChange,
@@ -70,7 +124,58 @@ impl DataChangeHooks {
         let Some(hook) = self.update.read().clone() else {
             return;
         };
+        let _running = RunningHook::enter(&self.running);
         hook(change, database, table, rowid);
+    }
+
+    /// Calls the commit hook. Returns true when the hook asks to roll back
+    /// the transaction.
+    pub(crate) fn call_commit_hook(&self) -> bool {
+        let Some(hook) = self.commit.read().clone() else {
+            return false;
+        };
+        let _running = RunningHook::enter(&self.running);
+        hook()
+    }
+
+    /// Records a rollback that the rollback hook must be told about.
+    pub(crate) fn note_rollback(&self) {
+        self.rollback_pending.store(true, Ordering::Release);
+    }
+
+    /// Calls the rollback hook if a rollback was recorded and not reported.
+    pub(crate) fn call_pending_rollback_hook(&self) {
+        if !self.rollback_pending.load(Ordering::Acquire)
+            || !self.rollback_pending.swap(false, Ordering::AcqRel)
+        {
+            return;
+        }
+        self.call_rollback_hook();
+    }
+
+    fn call_rollback_hook(&self) {
+        let Some(hook) = self.rollback.read().clone() else {
+            return;
+        };
+        let _running = RunningHook::enter(&self.running);
+        hook();
+    }
+}
+
+/// Counts a hook call in `DataChangeHooks::running` while it lives. The
+/// count goes down also when the hook panics.
+struct RunningHook<'a>(&'a AtomicU32);
+
+impl<'a> RunningHook<'a> {
+    fn enter(running: &'a AtomicU32) -> Self {
+        running.fetch_add(1, Ordering::AcqRel);
+        Self(running)
+    }
+}
+
+impl Drop for RunningHook<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -85,6 +190,8 @@ mod tests {
         assert!(!hooks.has_update_hook());
         hooks.set_update_hook(Some(Box::new(|_, _, _, _| {})));
         assert!(hooks.has_update_hook());
+        assert!(!hooks.has_commit_hook());
+        assert!(!hooks.has_rollback_hook());
         hooks.set_update_hook(None);
         assert!(!hooks.has_update_hook());
     }
@@ -103,6 +210,42 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(!hooks.has_update_hook());
         hooks.call_update_hook(RowChange::Insert, "main", "t", 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_hook_can_replace_itself_while_it_runs() {
+        let hooks = Arc::new(DataChangeHooks::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let inner_hooks = hooks.clone();
+        let inner_calls = calls.clone();
+        hooks.set_commit_hook(Some(Box::new(move || {
+            inner_calls.fetch_add(1, Ordering::SeqCst);
+            assert!(inner_hooks.is_running());
+            inner_hooks.set_commit_hook(None);
+            false
+        })));
+        assert!(!hooks.call_commit_hook());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!hooks.is_running());
+        assert!(!hooks.has_commit_hook());
+        assert!(!hooks.call_commit_hook());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_noted_rollback_is_reported_once() {
+        let hooks = DataChangeHooks::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls = calls.clone();
+        hooks.set_rollback_hook(Some(Box::new(move || {
+            hook_calls.fetch_add(1, Ordering::SeqCst);
+        })));
+        hooks.call_pending_rollback_hook();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        hooks.note_rollback();
+        hooks.call_pending_rollback_hook();
+        hooks.call_pending_rollback_hook();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

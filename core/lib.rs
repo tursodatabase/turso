@@ -140,7 +140,7 @@ pub use connection::{
     StorageStatsRead, SymbolTable,
 };
 pub use connection_hooks::{ConnectionHooks, SavepointMemo};
-pub use data_change_hooks::{RowChange, UpdateHook};
+pub use data_change_hooks::{CommitHook, RollbackHook, RowChange, UpdateHook};
 pub use database::is_memory_like;
 #[cfg(feature = "simulator")]
 pub use database::{clear_database_registry, SharedWalTestingSnapshot};

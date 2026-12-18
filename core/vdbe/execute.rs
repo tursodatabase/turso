@@ -4072,6 +4072,9 @@ pub(crate) fn halt(
         if can_autocommit_now && connection.foreign_keys_enabled() {
             let deferred_violations = connection.clear_deferred_fk_violations();
             if deferred_violations.total() > 0 {
+                if connection.rollback_calls_hook() {
+                    connection.note_rollback();
+                }
                 vtab_rollback_all(connection)?;
                 if let Some(mv_store) = mv_store.as_ref() {
                     if let Some(tx_id) = connection.get_mv_tx_id() {
@@ -4928,6 +4931,10 @@ fn op_transaction_inner(
     loop {
         match *state.active_op_state.transaction() {
             OpTransactionState::Start => {
+                if write {
+                    connection
+                        .refuse_in_data_change_hook("cannot write to the database from a hook")?;
+                }
                 let conn = connection.clone();
                 let mut started_secondary_tx = false;
                 if write && (conn.is_readonly(*db) || (statement_writes_db && conn.is_query_only()))
@@ -5611,6 +5618,7 @@ pub(super) fn op_auto_commit(
         state.pc += 1;
         return Ok(InsnFunctionStepResult::Step);
     }
+    conn.refuse_in_data_change_hook("cannot begin or end a transaction from a hook")?;
 
     #[derive(Debug)]
     enum TxOp {
@@ -5651,6 +5659,7 @@ pub(super) fn op_auto_commit(
 
         match tx_op {
             TxOp::Rollback => {
+                let calls_rollback_hook = conn.rollback_calls_hook();
                 if let Some(mv_store) = mv_store.as_ref() {
                     if let Some(tx_id) = conn.get_mv_tx_id() {
                         mv_store.rollback_tx(tx_id, pager.clone(), &conn, MAIN_DB_ID);
@@ -5671,6 +5680,9 @@ pub(super) fn op_auto_commit(
                 conn.auto_commit.store(true, Ordering::SeqCst);
                 conn.set_tx_read_only(false);
                 conn.set_cdc_transaction_id(-1);
+                if calls_rollback_hook {
+                    conn.note_rollback();
+                }
             }
             TxOp::Commit => {
                 if conn.tx_is_poisoned() {
@@ -5679,7 +5691,11 @@ pub(super) fn op_auto_commit(
                     // undo only that statement. Letting COMMIT proceed would
                     // persist a partial statement, so COMMIT rolls back the
                     // whole transaction and reports the abandoned write.
+                    let calls_rollback_hook = conn.rollback_calls_hook();
                     conn.rollback_manual_txn_cleanup(pager, true);
+                    if calls_rollback_hook {
+                        conn.note_rollback();
+                    }
                     vtab_rollback_all(&conn)?;
                     return Err(LimboError::TxError(
                         "cannot commit - an unfinished write statement was abandoned".to_string(),
@@ -5688,6 +5704,13 @@ pub(super) fn op_auto_commit(
                 }
                 // Pre-check deferred FKs; leave tx open and do NOT clear violations
                 check_deferred_fk_on_commit(&conn)?;
+                // The hook runs while the transaction is still explicit, so
+                // a query of the hook does not end it. When the hook
+                // refuses, abort() rolls back the transaction.
+                if !state.commit_hook_called {
+                    state.commit_hook_called = true;
+                    conn.call_commit_hook()?;
+                }
                 vtab_commit_all(&conn)?;
                 conn.auto_commit.store(true, Ordering::SeqCst);
                 conn.set_tx_read_only(false);
@@ -5774,6 +5797,7 @@ pub(super) fn op_savepoint(
 ) -> InsnResult {
     load_insn!(Savepoint { op, name }, insn);
     let conn = connection.clone();
+    conn.refuse_in_data_change_hook("cannot use a savepoint from a hook")?;
     let mv_store = conn.mv_store();
 
     // No savepoint operation may run while a write statement on this
