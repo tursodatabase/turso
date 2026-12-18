@@ -657,9 +657,7 @@ pub enum AggFunc {
     PercentileDisc,
     #[strum(disabled)]
     External(Arc<ExtFunc>),
-    /// An aggregate function of a dialect that types, which the dialect's
-    /// typer chose for the call (pg_proc.prokind 'a' in PostgreSQL), with
-    /// the code that the dialect gave for it.
+    /// A typed dialect's aggregate function that the typer chose, with the dialect's code.
     #[strum(disabled)]
     Dialect(Arc<crate::dialect::DialectAggregate>),
 }

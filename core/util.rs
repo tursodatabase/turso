@@ -787,9 +787,8 @@ fn exprs_match(
                     .zip(args2)
                     .all(|(a1, a2)| exprs_match(a1, a2, operands_can_swap, self_table))
         }
-        // Two typed nodes are the same expression when they are the same
-        // node. Typed nodes have no spelling that varies: the dialect wrote
-        // them from the catalog.
+        // Typed nodes come from the catalog and have no spelling variants, so compare them node by
+        // node.
         (Expr::Typed(typed1), Expr::Typed(typed2)) => {
             typed_nodes_match(typed1, typed2, operands_can_swap, self_table)
         }
@@ -956,8 +955,8 @@ fn exprs_match(
     }
 }
 
-/// Whether the typed nodes `typed1` and `typed2` are the same node and their
-/// sub-expressions match as [exprs_match] says.
+/// Whether `typed1` and `typed2` are the same node and their sub-expressions match
+/// ([exprs_match]).
 fn typed_nodes_match(
     typed1: &ast::Typed,
     typed2: &ast::Typed,

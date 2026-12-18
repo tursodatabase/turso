@@ -704,9 +704,8 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
-    // The engine refuses a function that is not deterministic where it
-    // binds the call of a schema expression, as SQLite does
-    // (sqlite3ResolveSelfReference). SQLite has no other check.
+    // The engine already refuses a non-deterministic function in a schema expression, as SQLite
+    // does.
     fn check_schema_expression_is_immutable(
         &self,
         _kind: turso_core::dialect::SelfReference,

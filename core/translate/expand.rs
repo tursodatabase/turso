@@ -734,8 +734,7 @@ fn bind_recursive_cte(
         ..*body_scope
     };
 
-    // Each of the two queries is an arm of a set operation: for a typer, a
-    // column with no type takes the common type of both.
+    // Both queries are set operation arms. An untyped column gets the common type of both.
     let result_list_use = crate::dialect::ResultListUse::SetOperationArm;
     let mut initial_query = bind_select_arms(
         select.body.select.clone(),
@@ -915,10 +914,7 @@ fn set_recursive_input_table(
     Ok(input_table_id)
 }
 
-/// The condition that the columns `left` and `right` of a JOIN USING are
-/// equal, in a dialect that types. The typer gives the two columns their
-/// common type and chooses the `=` of that type (transformJoinUsingClause
-/// and buildMergedJoinVar in PostgreSQL).
+/// The typed `left = right` condition of a JOIN USING, on the columns' common type.
 pub(super) fn typed_using_equality(
     mut left: Expr,
     mut right: Expr,
@@ -927,8 +923,7 @@ pub(super) fn typed_using_equality(
 ) -> Result<Expr> {
     let is_column = |expr: &Expr| matches!(expr, Expr::Column { .. });
     let tables = Some(table_references);
-    // No name was bound to the two columns, so name binding did not check
-    // that each has a type.
+    // Name binding did not see these columns, so it did not check that they have types.
     for side in [&left, &right] {
         if let Expr::Column {
             database: _,
@@ -949,12 +944,8 @@ pub(super) fn typed_using_equality(
         is_column(&left) && is_column(&right)
     };
     if !converted {
-        // FIXME(pg-typer-hooks): the column that USING merges is the left
-        // column, the right column or COALESCE of both, each converted to
-        // the common type. Name binding makes the merged column from the
-        // columns of the tables when a name finds it, with no conversion,
-        // so a merged column of two types, or of an earlier merged column,
-        // would have the wrong type.
+        // FIXME(pg-typer-hooks): name binding builds the merged USING column without converting
+        // it to the common type, so a merge of two types, or of a merged column, would be wrong.
         return Err(crate::dialect::typer::not_wired(
             "a JOIN USING of columns of two types, or of a column that an earlier FULL or RIGHT JOIN merged",
         ));
@@ -975,9 +966,8 @@ pub(super) fn typed_using_equality(
     Ok(equality)
 }
 
-/// Gives each column of the initial query of a recursive CTE the type that
-/// the recursive query reads, in a dialect that types
-/// (determineRecursiveColTypes in PostgreSQL).
+/// In a typed dialect, gives each column of the CTE's initial query the type that the
+/// recursive query reads.
 pub(super) fn declare_recursive_cte_columns(
     initial_query: &mut Plan,
     typing: &crate::translate::typing::StatementTyping,
@@ -986,17 +976,15 @@ pub(super) fn declare_recursive_cte_columns(
         for column in select.result_columns.iter_mut() {
             let non_recursive = column
                 .value_type
-                .expect("a complete result list of a dialect that types has its types");
+                .expect("a finished typed result list has its types");
             column.value_type = Some(typing.recursive_column_type(non_recursive));
         }
     }
     Ok(())
 }
 
-/// Gives each column of a recursive CTE the common type of the initial and
-/// the recursive query, in a dialect that types, and checks it against the
-/// type that the recursive query read, which [declare_recursive_cte_columns]
-/// gave the column of the initial query (analyzeCTE in PostgreSQL).
+/// In a typed dialect, gives each recursive CTE column the common type of both queries, and
+/// checks it against the type from [declare_recursive_cte_columns].
 pub(super) fn unify_recursive_cte_columns(
     cte_name: &str,
     initial_query: &mut Plan,
@@ -1014,10 +1002,9 @@ pub(super) fn unify_recursive_cte_columns(
     for index in 0..recursive.result_columns.len() {
         let declared = initial[0].result_columns[index]
             .value_type
-            .expect("a complete result list of a dialect that types has its types");
-        // The SELECTs of the initial query have one type already, so the
-        // typer changes none of them when the recursive query has that type
-        // too. It fails in the check below when the common type is another.
+            .expect("a finished typed result list has its types");
+        // The initial query already has one type, so the typer changes nothing when the recursive
+        // query matches it. Another common type fails the check below.
         let mut inputs = Vec::new();
         let mut tables = Vec::new();
         for select in initial.iter_mut() {
@@ -1034,8 +1021,7 @@ pub(super) fn unify_recursive_cte_columns(
     Ok(())
 }
 
-/// The SELECTs of the initial query of a recursive CTE: the query itself, or
-/// each SELECT of a set operation.
+/// The SELECTs of a recursive CTE's initial query: the query, or each arm of a set operation.
 fn selects_of_recursive_cte_query(
     query: &mut Plan,
 ) -> Vec<&mut crate::translate::plan::SelectPlan> {
@@ -1259,8 +1245,7 @@ fn parse_named_table(
             indexed.clone(),
             connection,
         ),
-        // In a dialect that types, the typer chooses the function of the
-        // call, and the scan runs the code of that function.
+        // In a typed dialect the typer chooses the function, and the scan runs its code.
         ast::SelectTable::TableCall(..) if resolver.typing.is_typed() => parse_function_table(
             table,
             resolver,
@@ -1272,7 +1257,7 @@ fn parse_named_table(
         ast::SelectTable::TableCall(qualified_name, args, maybe_alias, columns) => {
             assert!(
                 columns.is_none(),
-                "only a dialect that types writes the columns of a function in FROM"
+                "only a typed dialect writes the columns of a function in FROM"
             );
             parse_table(
                 table_references,
@@ -1291,12 +1276,8 @@ fn parse_named_table(
     }
 }
 
-/// Plans a function call in FROM in a dialect that types
-/// (transformRangeFunction and addRangeTableEntryForFunction in
-/// PostgreSQL). The arguments can read the tables on the left of the call
-/// and the tables of the enclosing queries. The typer chooses the function
-/// and gives the columns. The table is a scan whose arguments the main loop
-/// evaluates for each row of the tables on its left.
+/// Plans a FROM function call in a typed dialect. The arguments can read the tables on the
+/// left and the outer queries' tables. The main loop evaluates them for each left row.
 #[inline(never)]
 fn parse_function_table(
     table: Box<ast::SelectTable>,
@@ -1310,10 +1291,8 @@ fn parse_function_table(
         unreachable!("the table is a function call");
     };
     let typing = resolver.typing.typed();
-    // FIXME(pg-range-function): a subquery in an argument would belong to
-    // the query of this FROM clause, whose lists name binding makes after
-    // the FROM clause. Binding the arguments before the FROM clause is
-    // complete would need those lists now.
+    // FIXME(pg-range-function): a subquery in an argument belongs to this FROM clause's query,
+    // whose lists are not built yet.
     let arguments_query = QueryBindContext::default();
     let argument_scope = BindScope {
         query: Some(&arguments_query),
@@ -1376,12 +1355,9 @@ fn parse_function_table(
     Ok(())
 }
 
-/// The table of the call `call` of a function: a scan that runs the
-/// function. The arguments of `call` are bound and typed, and the typer
-/// chose `chosen` for the call. `name` is the name of the function as the
-/// statement writes it, `alias_name` the name that the statement gives the table,
-/// and `columns` what it writes for the columns. The names of
-/// `table_references` are the names that the arguments can read.
+/// The scan table for the function call `call`, whose arguments are bound and typed.
+/// - `chosen`: the function that the typer chose.
+/// - `table_references`: the names that the arguments can read.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn function_scan_table(
     call: Expr,
@@ -1397,8 +1373,7 @@ pub(super) fn function_scan_table(
     let tables = Some(table_references);
     let returns_set = match chosen.kind {
         crate::dialect::CallKind::SetReturning => true,
-        // A function that returns one value is a scan of one row
-        // (ExecMakeTableFunctionResult in PostgreSQL).
+        // A function that returns one value is a one-row scan.
         crate::dialect::CallKind::Scalar => false,
         crate::dialect::CallKind::Aggregate | crate::dialect::CallKind::Window => {
             unreachable!("a call with no OVER in FROM is not an aggregate: binding refused it")
@@ -1411,8 +1386,7 @@ pub(super) fn function_scan_table(
         let crate::dialect::CallTarget::Function(function) = chosen.target else {
             unreachable!("the typer resolves a call that returns a set to a function");
         };
-        // The node of the call, so that the typer gives the call its
-        // collations as it gives them to any call.
+        // Build a call node so that the typer gives it collations like any call.
         Expr::Typed(Box::new(ast::Typed::Func {
             function,
             args: args.into_iter().map(|argument| *argument).collect(),
@@ -1424,10 +1398,8 @@ pub(super) fn function_scan_table(
     } else {
         match call {
             Expr::Typed(typed) if matches!(*typed, ast::Typed::Func { .. }) => Expr::Typed(typed),
-            // FIXME(pg-range-function): PostgreSQL runs a call that the
-            // typer makes a cast (a function-style cast such as
-            // `int4('5')`) as a scan of one row with the value of the cast.
-            // The scan runs the code of a function only.
+            // FIXME(pg-range-function): PostgreSQL runs a function-style cast such as
+            // `int4('5')` in FROM as a one-row scan. Our scan runs only functions.
             _ => {
                 return Err(crate::LimboError::NotSupported(
                     "a cast in FROM is not supported".to_string(),
@@ -1905,8 +1877,7 @@ fn parenthesized_join_output_columns(
             Table::Virtual(_) => true,
             Table::FromClauseSubquery(_) | Table::RecursiveCteInput(_) => false,
         };
-        // The row id has no type in a dialect that types, and no name of
-        // such a dialect reads it.
+        // A typed dialect has no rowid column.
         if !has_rowid || resolver.typing.is_typed() {
             continue;
         }
@@ -1938,8 +1909,7 @@ fn parenthesized_join_output_columns(
             .table_references
             .mark_column_used(table_id, column_index);
     }
-    // This result list takes the place of the list that the plan of the join
-    // completed, so a dialect that types completes it too.
+    // This result list replaces the one from the join plan, so the typer completes it too.
     resolver.typing.finish_result_list(
         &mut select_plan.result_columns,
         crate::dialect::ResultListUse::Query,
@@ -2889,18 +2859,15 @@ fn plan_join_constraint(
                     };
 
                     if !resolver.typing.is_typed() {
-                        // USING makes one merged column whose type PostgreSQL derives
-                        // from both sides, so the pair must pass the result check even
-                        // where a comparison of it is allowed.
+                        // USING makes one merged column with a type from both sides, so the
+                        // pair must pass the result check even where a comparison is allowed.
                         check_comparable_results(
                             [&left_column.expr, &right_column_expr].into_iter(),
                             &ExprContext::new(Some(&*table_references), resolver),
                         )?;
                     }
-                    // USING compares the two columns. This is the comparison
-                    // as SQLite's parser writes `left = right`. The typer of
-                    // the statement, when it has one, writes the comparison
-                    // of its dialect in its place.
+                    // USING compares the two columns, as SQLite writes `left = right`.
+                    // A typed dialect's typer replaces this with its own comparison.
                     let mut expr = Expr::Binary(
                         Box::new(left_column.expr),
                         ast::Operator::Equals,

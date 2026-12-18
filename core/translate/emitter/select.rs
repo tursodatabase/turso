@@ -537,7 +537,7 @@ pub(crate) fn emit_materialized_build_inputs(
                 || build_table.selected_index_stores_used_columns()
             {
                 let payload_columns = collect_materialized_payload_columns(plan, &included_tables)?;
-                // The table stores the keys that the hash table keeps.
+                // The table stores the hash table's keys.
                 let context = ExprContext::new(Some(&plan.table_references), resolver);
                 let key_exprs: Vec<Expr> = hash_join_op
                     .join_keys

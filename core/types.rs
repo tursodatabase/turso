@@ -1236,8 +1236,7 @@ pub enum AggContext {
     /// would inflate every `Register` in the register file.
     External(Box<ExternalAggState>),
     Native(crate::native_ext::AggregateState),
-    /// The state that the code of a dialect that types keeps for one
-    /// aggregate call.
+    /// A typed dialect's state for one aggregate call.
     Dialect(crate::dialect::DialectAggregateState),
 }
 
@@ -2876,7 +2875,7 @@ impl IndexInfo {
     }
 }
 
-/// Orders two keys. Fails when the comparison code of a dialect fails.
+/// Orders two keys. Fails when a typed dialect's comparison fails.
 pub(crate) fn compare_immutable<V1, V2, E1, E2, I1, I2>(
     l: I1,
     r: I2,
@@ -2945,8 +2944,8 @@ where
     Ok(std::cmp::Ordering::Equal)
 }
 
-/// [cmp_in_column] that fails for a stored value its type cannot read, and
-/// with the error of the comparison code of a dialect.
+/// [cmp_in_column] that fails for a stored value its type cannot read, or when a typed dialect's
+/// comparison fails.
 pub fn try_cmp_in_column(a: &ValueRef, b: &ValueRef, key: &KeyInfo) -> Result<Ordering> {
     Ok(cmp_with_sort(key.collation.try_compare(*a, *b)?, a, b, key))
 }

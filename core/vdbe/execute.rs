@@ -6519,7 +6519,7 @@ pub(super) fn op_real(
 ) -> InsnResult {
     load_insn!(Real { value, dest }, insn);
     let value = Double::non_nan(*value).unwrap_or_else(|| {
-        // Only a constant of a dialect whose floats have NaN is NaN.
+        // Only a dialect whose floats have NaN can have a NaN constant.
         turso_assert!(
             connection.dialect_ref().nan_is_a_value(),
             "f64 passed to op_real should be a valid Double"
@@ -7739,7 +7739,7 @@ fn init_agg_payload(func: &AggFunc, payload: &mut crate::alloc::Vec<Value>) -> R
             payload.push(Value::Blob(crate::alloc::vec![]));
         }
         AggFunc::Dialect(_) => {
-            unreachable!("the code of the dialect keeps the state of its aggregate")
+            unreachable!("a dialect aggregate keeps its own state")
         }
         AggFunc::External(_) => {
             mark_unlikely();
@@ -8067,7 +8067,7 @@ fn update_agg_payload(
             *count = count.checked_add(1).or_overflow()?;
         }
         AggFunc::Dialect(_) => {
-            unreachable!("the code of the dialect keeps the state of its aggregate")
+            unreachable!("a dialect aggregate keeps its own state")
         }
         AggFunc::External(_) => {
             mark_unlikely();
@@ -8548,7 +8548,7 @@ fn finalize_agg_payload(
             }
         }
         AggFunc::Dialect(_) => {
-            unreachable!("the code of the dialect keeps the state of its aggregate")
+            unreachable!("a dialect aggregate keeps its own state")
         }
         AggFunc::External(_) => {
             mark_unlikely();
@@ -9578,7 +9578,7 @@ fn inverse_agg_payload(
             unreachable!("planner should reject moving-start frame over non-invertible {func}");
         }
         AggFunc::Dialect(_) => {
-            unreachable!("the code of the dialect keeps the state of its aggregate")
+            unreachable!("a dialect aggregate keeps its own state")
         }
         AggFunc::External(_) => {
             unreachable!("planner rejects moving-start frames over external aggregates");
@@ -9806,8 +9806,8 @@ pub fn op_agg_step(
     op_agg_step_slow(state, data, connection)
 }
 
-/// AggStep for an aggregate of a dialect that types: the code of the dialect
-/// makes the state of the group at its first row, and adds each row to it.
+/// AggStep for a typed dialect's aggregate. The dialect's code creates the group state at the
+/// first row and adds each row.
 #[inline(never)]
 fn op_agg_step_dialect(
     state: &mut ProgramState,
@@ -9819,7 +9819,7 @@ fn op_agg_step_dialect(
         site: &aggregate.site,
         connection,
     };
-    // The state leaves its register while the code reads the arguments.
+    // Take the state out of its register while the code reads the arguments.
     let accumulator = std::mem::replace(
         &mut *state.registers.write(data.acc_reg),
         Register::Value(Value::Null),
@@ -9829,7 +9829,7 @@ fn op_agg_step_dialect(
         Register::Value(Value::Null) => {
             crate::dialect::DialectAggregateState(aggregate.code.start(&context)?)
         }
-        other => unreachable!("{other:?} is not the state of an aggregate of the dialect"),
+        other => unreachable!("{other:?} is not a dialect aggregate's state"),
     };
     let args = &state.registers[data.col..data.col + aggregate.site.arguments.len()];
     group.0.step(&context, args)?;
@@ -10113,7 +10113,7 @@ pub(super) fn op_agg_final(
         crate::turso_assert_eq!(
             acc_reg,
             dest_reg,
-            "the state of an aggregate of the dialect gives its value one time"
+            "a dialect aggregate's state gives its value once"
         );
         let context = crate::dialect::CallContext {
             site: &aggregate.site,
@@ -10125,9 +10125,9 @@ pub(super) fn op_agg_final(
         );
         let value = match accumulator {
             Register::Aggregate(AggContext::Dialect(mut group)) => group.0.finish(&context)?,
-            // A group with no row has the state that the code starts with.
+            // A group with no rows has the initial state.
             Register::Value(Value::Null) => aggregate.code.start(&context)?.finish(&context)?,
-            other => unreachable!("{other:?} is not the state of an aggregate of the dialect"),
+            other => unreachable!("{other:?} is not a dialect aggregate's state"),
         };
         value.check_length_limit()?;
         state.registers.set_value(dest_reg, value);
@@ -17897,8 +17897,7 @@ pub fn op_alter_column(
     let conn = connection.clone();
 
     let dialect = conn.dialect();
-    // The statement checked the definition with the search order of the
-    // connection, so the column gets the same types here.
+    // The statement checked the definition with the connection's search path, so use it here too.
     let search_order: Vec<_> = conn
         .search_order()
         .into_iter()
@@ -17915,7 +17914,7 @@ pub fn op_alter_column(
             .clone();
         // RENAME COLUMN keeps the column and changes only its name. Its
         // definition is only the new name, which is not the definition of a
-        // column: a dialect that types refuses a column that has no type.
+        // column. A typed dialect refuses a column with no type.
         let new_column = (!*rename).then(|| {
             table
                 .btree()
@@ -17928,7 +17927,7 @@ pub fn op_alter_column(
                     crate::schema::ColumnTyping {
                         typer: conn.dialect().typer(Some(schema)),
                         search_order: &search_order,
-                        // The statement checked the USAGE of its role.
+                        // The statement already checked USAGE for its role.
                         usage_role: &crate::UsageRole::none(),
                     },
                 )

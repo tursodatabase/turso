@@ -892,10 +892,8 @@ fn build_update_from_select(
     Ok(write_set_plan)
 }
 
-/// Converts the values of `set`, which are bound to `tables`, to the columns
-/// of the first table of `tables` that store them, in a dialect that types
-/// (transformUpdateTargetList in PostgreSQL). A name that is no column of the
-/// table is an error of the statement, which the code after this reports.
+/// In a typed dialect, converts the values of `set` to the types of their columns in the first
+/// table of `tables`. The code after this reports a name that is not a column.
 pub(super) fn assign_set_values(
     set: &mut ast::Set,
     tables: &TableReferences,
@@ -923,10 +921,8 @@ pub(super) fn assign_set_values(
             }
             Ok(())
         }
-        // FIXME(pg-typer-hooks): PostgreSQL converts each column of the row
-        // that a subquery gives to its target column
-        // (transformMultiAssignRef). The engine has no node for one column
-        // of that row at this point.
+        // FIXME(pg-typer-hooks): PostgreSQL converts each column of a subquery row to its target
+        // column. We have no node for one column of that row here.
         _ => Err(crate::dialect::typer::not_wired(
             "a SET of several columns to one row value",
         )),

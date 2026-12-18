@@ -312,13 +312,12 @@ impl<'a> TypeEnv<'a> {
         }
     }
 
-    /// The typer of the dialect for the schema of the expression, for code
-    /// that holds a typed node: only a dialect with a typer makes one.
+    /// The dialect typer, for code that holds a typed node.
     #[track_caller]
     pub(super) fn typer(&self) -> &dyn crate::dialect::DialectTyper {
         self.dialect()
             .typer(Some(self.schema()))
-            .expect("only a dialect with a typer has typed nodes")
+            .expect("only a typed dialect has typed nodes")
     }
 
     /// The function a custom type's operator calls.
@@ -887,7 +886,7 @@ pub(crate) fn type_ordering(ty: &ExprType, schema: &Schema) -> Option<TypeOrderi
 
 /// Custom types only apply to columns of STRICT tables.
 pub(crate) fn column_type(column: &Column, is_strict: bool, schema: &Schema) -> ExprType {
-    // A column with a type of a dialect has no custom type.
+    // A column with a dialect type has no custom type.
     let type_def = match column.value_type() {
         Some(_) => None,
         None => schema.get_type_def(&column.ty_str, is_strict),

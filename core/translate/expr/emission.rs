@@ -175,8 +175,6 @@ pub fn process_returning_clause(
                     written_name: None,
                     contains_aggregates: false,
                     values_type: None,
-                    // The typer completed the list (bind_returning), so
-                    // it has the type.
                     value_type: resolver.typing.value_type(expr, Some(&*table_references)),
                     name_source: NameSource::of(expr, Some(&*table_references)),
                 };
@@ -203,8 +201,6 @@ pub fn process_returning_clause(
                     };
 
                     result_columns.push(ResultSetColumn {
-                        // The typer gives a column node the type of its
-                        // column.
                         value_type: resolver
                             .typing
                             .value_type(&column_expr, Some(&*table_references)),

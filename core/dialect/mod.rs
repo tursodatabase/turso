@@ -303,21 +303,8 @@ pub trait Dialect: Send + Sync + 'static {
         body: &CreateTableBody,
     ) -> Result<String>;
 
-    /// The text of `statement`, a `CREATE TABLE`, `ALTER TABLE`, `CREATE
-    /// INDEX` or `CREATE POLICY` statement in the syntax of the dialect,
-    /// with the schema of each call of `calls` before the name of the call,
-    /// in the expressions of the statement that the schema stores: a
-    /// DEFAULT, a CHECK constraint, a key and the predicate of an index, and
-    /// a condition of a policy. A call of `statement` that is not in `calls`
-    /// stays as it is. The stored text of a table is made from the result
-    /// ([`Dialect::format_table_sql`]), and it is read with the search path
-    /// of no session. The stored conditions of a policy are the conditions
-    /// of the result, and each statement that applies the policy reads them
-    /// with its own search path.
-    ///
-    /// The engine calls this only with calls for which the typer of the
-    /// dialect gave a schema ([`DialectTyper::call_schema_qualifier`]), so a
-    /// dialect whose typer gives none does not come here.
+    /// Returns the text of a DDL `statement` with a schema name before each call in `calls`.
+    /// A stored definition is read with no search path, so its calls must be qualified.
     fn table_statement_with_call_schemas(
         &self,
         statement: &str,
@@ -570,17 +557,9 @@ pub trait Dialect: Send + Sync + 'static {
     /// [DialectTyping] itself returns `self`.
     fn typing(&self) -> &dyn DialectTyping;
 
-    /// The dialect's type system for `schema`, the schema of the main
-    /// database that a statement is compiled against. A dialect can store
-    /// types and functions of its users in the schema, and its typer must
-    /// see them. `schema` is None for a definition that is read without a
-    /// schema: the stored SQL of a table that [Dialect::parse_table_sql]
-    /// reads, and the columns of a virtual table that a module declares.
-    /// A dialect that implements [DialectTyper] itself returns `Some(self)`.
-    ///
-    /// None for a dialect with no type system of this kind, such as SQLite.
-    /// Its statements have no typed nodes and its columns have no types of
-    /// a dialect, so the rules of the engine run for them.
+    /// The dialect's type system, or None for an untyped dialect such as SQLite.
+    /// - `schema`: where the typer finds user types and functions. None for a definition that is
+    ///   read without a schema, such as a table's stored SQL.
     fn typer<'a>(&'a self, schema: Option<&'a Schema>) -> Option<&'a dyn DialectTyper>;
 
     /// The id of the role named `name`, case-sensitively, when the dialect
@@ -766,14 +745,7 @@ pub trait Dialect: Send + Sync + 'static {
     /// order of the proposed rows. SQLite updates the row again.
     fn upsert_rejects_row_written_by_same_statement(&self) -> bool;
 
-    /// How the counts of LIMIT and OFFSET are computed.
-    ///
-    /// SQLite computes the LIMIT and then the OFFSET. A count that is not
-    /// an integer fails with "datatype mismatch", as NULL does. A negative
-    /// LIMIT is no limit, and a negative OFFSET skips no rows.
-    /// PostgreSQL computes the OFFSET and then the LIMIT (recompute_limits
-    /// of its executor). A NULL count is no LIMIT and no OFFSET, and a
-    /// negative count is an error.
+    /// How LIMIT and OFFSET values are computed and checked.
     fn row_count_evaluation(&self) -> RowCountEvaluation;
 
     /// Whether a subquery used as an expression, such as `x = (SELECT ...)`,
@@ -1400,13 +1372,10 @@ pub enum ForeignKeyOrder {
 /// ([Dialect::row_count_evaluation]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowCountEvaluation {
-    /// The LIMIT, then the OFFSET. Each count must be an integer, and NULL
-    /// is not one. A negative LIMIT is no limit, as in SQLite.
+    /// SQLite: LIMIT first, then OFFSET. NULL is an error, and a negative LIMIT is no limit.
     MustBeInteger,
-    /// The OFFSET, then the LIMIT. The code of the dialect for a count
-    /// ([NodeCode::RowCount]) tests each count, and a NULL count is no
-    /// LIMIT and no OFFSET, as in PostgreSQL. The typer of the dialect
-    /// gives each count the type that the code reads.
+    /// PostgreSQL: OFFSET first, then LIMIT. The dialect's code ([NodeCode::RowCount]) checks
+    /// each value, and NULL means no limit.
     DialectCode,
 }
 /// Which UPDATE of a child row checks the foreign key of the row when the
@@ -1458,12 +1427,8 @@ pub enum ForeignKeyComparison {
     /// rows casts the value of each row, so it cannot seek an index of the
     /// child key.
     CastChild { to: &'static str },
-    /// The child value is cast to the type `to`, without type modifiers,
-    /// before it compares with a parent value. Only a dialect that types
-    /// gives this variant (see
-    /// [crate::dialect::DialectTyper::foreign_key_comparison]), and the
-    /// typer types the cast. A search of child rows casts the value of each
-    /// row, so it cannot seek an index of the child key.
+    /// Cast the child value to `to` before the comparison. Only a typed dialect gives this.
+    /// A search of child rows then cannot use an index on the child key.
     CastChildToType { to: ast::Type },
 }
 

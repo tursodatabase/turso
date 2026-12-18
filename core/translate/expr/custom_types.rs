@@ -1096,8 +1096,8 @@ pub(crate) fn emit_constraint_values_output(
         info.row_values || row_names.is_empty(),
         "the registers of a key have no row names"
     );
-    // A column with a type of the dialect gets the output function of that
-    // type. The loop below writes the other columns.
+    // A column with a dialect type gets that type's output function. The loop below writes the
+    // rest.
     super::typed::emit_typed_constraint_values_output(program, resolver, table, info, row_names)?;
     let names = if info.row_values {
         either::Either::Left(row_names.iter().copied())

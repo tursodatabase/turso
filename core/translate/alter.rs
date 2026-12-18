@@ -1181,13 +1181,8 @@ pub fn translate_alter_table(
                     .dialect()
                     .add_column_computes_default_for_existing_rows();
                 computes_default_for_existing_rows = if column.value_type().is_some() {
-                    // FIXME(pg-attmissingval): a row that is older than the
-                    // column has no value for it. The engine gives such a row the
-                    // literal of the DEFAULT clause, by its own rules. A dialect
-                    // that types has no typed value for the row to read there:
-                    // PostgreSQL keeps one in pg_attribute.attmissingval. Until a
-                    // column holds such a value, each row gets the typed default,
-                    // which reads the same and costs a rewrite of the table.
+                    // FIXME(pg-attmissingval): old rows get the DEFAULT by SQLite rules. Until we
+                    // have attmissingval, rewrite the table with the typed default.
                     let typed_default = column.default.is_some();
                     if typed_default && !rewrites_rows {
                         return Err(LimboError::NotSupported(
@@ -1196,17 +1191,15 @@ pub fn translate_alter_table(
                                 .to_string(),
                         ));
                     }
-                    // PostgreSQL gives the rows that exist a NULL converted to
-                    // the domain of a column with no DEFAULT, so that the
-                    // constraints of the domain run on it (ATExecAddColumn).
+                    // PostgreSQL gives existing rows a NULL converted to the column's domain, so
+                    // that the domain's constraints run on it.
                     let domain_without_default = column.default.is_none()
                         && matches!(
                             resolver.typing.null_of_column(&column, resolver)?,
                             Some(ast::Expr::Typed(typed))
                                 if matches!(*typed, ast::Typed::CoerceToDomain { .. })
                         );
-                    // A NOT NULL column with no default is checked on the NULL
-                    // that each row gets, as PostgreSQL does (ATRewriteTable).
+                    // A NOT NULL column with no default is checked on the NULL that each row gets.
                     rewrites_rows
                         && (has_non_constant_default
                             || typed_default
@@ -2711,8 +2704,7 @@ fn reject_change_of_indexed_column_order(
     let dialect = resolver.catalog.dialect.as_ref();
     let column_name = original_table.columns()[column_index].name.as_str();
     let new_column = &rewritten_table.columns()[column_index];
-    // A key expression over a column with a type of a dialect is bound to
-    // the new table, so that the typer gives it its new type.
+    // Bind a key expression over a typed column to the new table, so it gets the new type.
     let typed_table = new_column
         .value_type()
         .is_some()
@@ -2740,10 +2732,8 @@ fn reject_change_of_indexed_column_order(
                     }
                 }
             } else if let (Some(key), Some(table)) = (index_column.expression(), &typed_table) {
-                // The typer gives the key the type that it has over the new
-                // column. Only a type that the engine orders as the dialect
-                // does can be a key, so the order of an accepted key is the
-                // engine's order before and after.
+                // Only a key that orders as stored values is accepted, so the order does not
+                // change.
                 let mut key = key.clone();
                 bind_self_reference(
                     &mut key,

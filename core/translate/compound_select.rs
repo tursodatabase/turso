@@ -138,8 +138,7 @@ fn prepare_compound_select<'a>(
 
     let real_query_destination = right_most.query_destination.clone();
     let num_result_cols = right_most.result_columns.len();
-    // The typer of the statement gave each column of the set operation its
-    // type, or the columns have none and the engine has the rule.
+    // Typed columns use the typer's types. Without a typer, SQLite's rules apply.
     let collations = match crate::translate::plan::result_value_types(&right_most.result_columns) {
         Some(types) => typed_compound_keys(left, &types, order_by_owned.as_deref(), resolver)?,
         None => {
@@ -693,12 +692,8 @@ fn destination_index_for_dedupe(
 }
 
 // Creates an ephemeral index that will be used to deduplicate the results of any sub-selects
-//
-// The insert of a row that is equal to a row of the index replaces that row,
-// as in SQLite. Two rows that a comparison function of a dialect calls equal
-// can differ, and PostgreSQL keeps the first of them (the first tuple of each
-// group in nodeSetOp.c and nodeAgg.c). The index is unique for such keys, so
-// that the insert keeps the row that the index has.
+//  A typed dialect can call two different rows equal. PostgreSQL keeps the first, so the index is
+// unique for such keys.
 fn create_dedupe_index(
     program: &mut ProgramBuilder,
     right_select: &SelectPlan,
@@ -926,12 +921,8 @@ fn create_collection_index(
     Ok((cursor_id, index))
 }
 
-/// [compound_collations] in a dialect that types: how the rows of the compound
-/// compare by each result column. The typer gave the column one type in
-/// every arm ([ResultSetColumn::value_type]), and the comparison is that of
-/// [crate::dialect::DialectTyper::key_order] for this type: the type's order
-/// for a column that ORDER BY names, and its equality for each column when an
-/// operator removes duplicates (makeSortGroupClauseForSetOp in PostgreSQL).
+/// [compound_collations] for a typed dialect. Each column has one type in every arm.
+/// ORDER BY columns use the type's order, and duplicate removal uses its equality.
 fn typed_compound_keys(
     left: &[(SelectPlan, CompoundOperator)],
     types: &[crate::ast::ValueType],
@@ -952,10 +943,8 @@ fn typed_compound_keys(
             } else if removes_duplicates {
                 KeyNeed::Equality
             } else {
-                // No instruction compares rows by this column, so its type
-                // needs no equality: UNION ALL accepts a json column. With
-                // ORDER BY the rows wait in an index that has this column,
-                // but only the sorter gives them their order.
+                // No instruction compares rows by this column, so its type needs no equality.
+                // UNION ALL accepts a json column. With ORDER BY, only the sorter orders the rows.
                 return Ok(CollationSeq::BINARY);
             };
             dialect_key_collation(typer, *ty, need)

@@ -21,9 +21,8 @@ pub struct ForeignKeyColumn {
     pub(crate) child_pos: usize,
     /// The parent key column.
     pub parent: ParentKeyColumn,
-    /// The collation of the child key column, or None when the column has a
-    /// type of a dialect. The comparison of such a key never converts the
-    /// key, so no search reads the collation of its child column.
+    /// The child key column's collation, or None for a typed column. A typed key is never
+    /// converted, so no search reads it.
     pub(super) child_collation: Option<CollationSeq>,
     /// The affinity applied when a child key value is compared with a parent
     /// key value, as SQLite compares `parent_col = child_col`.
@@ -74,7 +73,7 @@ impl ForeignKeyColumn {
             ForeignKeyComparison::Converted(_) => self
                 .child_collation
                 .as_ref()
-                .expect("only a key of columns without a type of a dialect converts the key"),
+                .expect("only a key of untyped columns converts the key"),
             ForeignKeyComparison::StoredValues
             | ForeignKeyComparison::CastChild { .. }
             | ForeignKeyComparison::CastChildToType { .. } => &self.parent.collation,
@@ -122,12 +121,8 @@ impl Schema {
     }
 }
 
-/// How the foreign key `fk` of the table `child` compares its column
-/// `child_column` with the parent key column `parent_column`, in a dialect
-/// that types: as `typer` decides from the types of the two columns. Fails
-/// with the error of the dialect when the types cannot be compared. `typer`
-/// is the typer of the dialect of the tables, which a column with a type
-/// has.
+/// How the typed foreign key `fk` compares `child_column` with `parent_column`, as `typer` decides
+/// from their types. Fails when the types cannot be compared.
 pub(crate) fn typed_key_column_comparison(
     typer: Option<&dyn DialectTyper>,
     fk: &ForeignKey,
@@ -138,9 +133,9 @@ pub(crate) fn typed_key_column_comparison(
     let (Some(child_type), Some(parent_type)) =
         (child_column.value_type(), parent_column.value_type())
     else {
-        unreachable!("each column of a table of a dialect that types has a type")
+        unreachable!("every column of a typed table has a type")
     };
-    let typer = typer.expect("a column with a type of a dialect has the typer of the dialect");
+    let typer = typer.expect("a typed column has a typer");
     typer.foreign_key_comparison(
         fk,
         child.name.as_str(),
