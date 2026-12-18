@@ -39,6 +39,14 @@ expect {
     app|keep_row
 }
 
+test plpgsql-trigger-function-returning-old {
+    CREATE FUNCTION keep_old_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN OLD; END $$;
+    SELECT count(*) FROM pg_proc WHERE proname = 'keep_old_row';
+}
+expect {
+    1
+}
+
 test replace-plpgsql-trigger-function {
     CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
     CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NULL; END$$;
@@ -287,6 +295,30 @@ expect @tursopg error {
 }
 
 @compat-gap "syntax:create-function"
+test set-trigger-function {
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql SET search_path = public AS $$ BEGIN RETURN NEW; END $$;
+    SELECT proconfig FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    {search_path=public}
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+@compat-gap "syntax:create-function"
+test set-from-current-trigger-function {
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql SET search_path FROM CURRENT AS $$ BEGIN RETURN NEW; END $$;
+    SELECT count(*) FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+@compat-gap "syntax:create-function"
 test window-trigger-function {
     CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql WINDOW AS $$ BEGIN RETURN NEW; END $$;
     SELECT prokind FROM pg_proc WHERE proname = 'f';
@@ -454,6 +486,20 @@ expect @tursopg error {
 test plpgsql-get-diagnostics {
     CREATE TABLE t (a int);
     CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN GET DIAGNOSTICS NEW.a = ROW_COUNT; RETURN NEW; END $$;
+    SELECT count(*) FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+# Outside an exception handler, GET STACKED DIAGNOSTICS fails when it runs.
+# PostgreSQL compiles it.
+@compat-gap "syntax:plpgsql-get-diagnostics"
+test plpgsql-get-stacked-diagnostics {
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN GET STACKED DIAGNOSTICS NEW.a = MESSAGE_TEXT; RETURN NEW; END $$;
     SELECT count(*) FROM pg_proc WHERE proname = 'f';
 }
 expect {
