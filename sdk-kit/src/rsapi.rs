@@ -1244,6 +1244,9 @@ impl TursoConnection {
     pub fn get_auto_commit(&self) -> bool {
         self.connection.get_auto_commit()
     }
+    pub fn explicit_transaction_generation(&self) -> u64 {
+        self.connection.explicit_transaction_generation()
+    }
     pub fn last_insert_rowid(&self) -> i64 {
         self.connection.last_insert_rowid()
     }

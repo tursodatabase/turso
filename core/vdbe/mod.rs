@@ -4538,7 +4538,14 @@ impl Program {
                 }
                 _ => match state.auto_txn_cleanup {
                     TxnCleanup::RollbackTxn => {
-                        if must_rollback_tx_if_needed {
+                        // A SELECT can start in autocommit mode before a
+                        // sibling runs BEGIN. Closing the cursor must not
+                        // roll back writes made after that BEGIN.
+                        let closing_earlier_read = unfinished_statement_reset_or_drop
+                            && inside_explicit_transaction
+                            && state.is_active_read
+                            && self.is_readonly();
+                        if must_rollback_tx_if_needed && !closing_earlier_read {
                             self.rollback_current_txn(connection, pager);
                         }
                     }
