@@ -4427,6 +4427,19 @@ impl Program {
                 }
             }
 
+            // As in SQLite (sqlite3VdbeHalt), an INSERT, UPDATE or DELETE that
+            // fails sets changes() to 0. A FAIL error keeps the count of the
+            // rows that the statement changed, which the arm of the
+            // constraint errors below sets. A statement that the schema
+            // change makes prepare again has not run yet: SQLite finds such
+            // an expired statement before it runs it, so changes() keeps the
+            // count of the statement before.
+            if err.is_some()
+                && self.change_cnt_on
+                && !matches!(err, Some(LimboError::SchemaUpdated))
+            {
+                connection.set_changes(0);
+            }
             match err {
                 // A constraint error, a foreign key violation or a RAISE
                 // error does what its action says (see

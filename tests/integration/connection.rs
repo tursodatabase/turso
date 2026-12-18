@@ -386,6 +386,80 @@ fn test_trigger_depth_limit_stops_chain_of_triggers(tmp_db: TempDatabase) {
     assert_eq!(query_single_i64(&conn, "SELECT count(*) FROM c"), 1);
 }
 
+/// A statement that a schema change makes prepare again keeps the changes()
+/// of the statement before it, as in SQLite, where the expired statement does
+/// not run before it prepares again (upstream changes2.test).
+#[turso_macros::test(mvcc)]
+fn test_statement_prepared_again_keeps_changes(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t1(a, b)").unwrap();
+    conn.execute("CREATE TABLE log(t)").unwrap();
+    let mut stmt = conn
+        .prepare("INSERT INTO log VALUES (changes() || ' changes')")
+        .unwrap();
+    conn.execute("INSERT INTO t1 VALUES (1, 'v1'), (2, 'v2')")
+        .unwrap();
+    stmt.run_ignore_rows().unwrap();
+    stmt.reset().unwrap();
+    // The schema change makes the statement prepare again when it runs.
+    conn.execute("CREATE TABLE t3(x)").unwrap();
+    conn.execute("INSERT INTO t1 VALUES (3, 'v1'), (4, 'v2')")
+        .unwrap();
+    assert_eq!(conn.changes(), 2);
+    stmt.run_ignore_rows().unwrap();
+    let rows = conn
+        .prepare("SELECT t FROM log ORDER BY rowid")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::build_text("2 changes")],
+            vec![Value::build_text("2 changes")],
+        ]
+    );
+}
+
+/// As in SQLite (sqlite3VdbeHalt), an INSERT, UPDATE or DELETE that fails
+/// sets changes() to 0, also for an error that is not a constraint failure:
+/// an error of a function, or the trigger depth limit, after a trigger
+/// restored the count of the statement.
+#[turso_macros::test(mvcc)]
+fn test_failed_write_sets_changes_to_zero(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(a)").unwrap();
+    conn.execute("INSERT INTO t VALUES (0)").unwrap();
+    assert_eq!(conn.changes(), 1);
+    let err = conn
+        .execute("INSERT INTO t VALUES (abs(-9223372036854775808))")
+        .unwrap_err();
+    assert!(err.to_string().contains("integer overflow"), "{err}");
+    assert_eq!(conn.changes(), 0);
+
+    for sql in [
+        "CREATE TABLE c1(a)",
+        "CREATE TABLE c2(a)",
+        "CREATE TABLE c3(a)",
+        "CREATE TRIGGER tc1 BEFORE INSERT ON c1 BEGIN INSERT INTO c2 VALUES (NEW.a); END",
+        "CREATE TRIGGER tc2 BEFORE INSERT ON c2 BEGIN INSERT INTO c3 VALUES (NEW.a); END",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    conn.execute("INSERT INTO c3 VALUES (0)").unwrap();
+    assert_eq!(conn.changes(), 1);
+    // The trigger on c2 runs at level 2.
+    conn.set_trigger_depth_limit(1);
+    let err = conn.execute("INSERT INTO c1 VALUES (1)").unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("too many levels of trigger recursion"),
+        "{err}"
+    );
+    assert_eq!(conn.changes(), 0);
+    conn.set_trigger_depth_limit(1000);
+}
+
 /// A DELETE without WHERE that was prepared before `PRAGMA require_where =
 /// ON` must fail as a DELETE prepared after the PRAGMA does, and it must not
 /// delete rows.
