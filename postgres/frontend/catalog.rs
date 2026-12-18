@@ -1617,8 +1617,7 @@ fn is_only_index_checking_key(
     index: &Index,
     key: &ReferencingKey,
 ) -> Result<bool> {
-    let typer = turso_core::Dialect::typer(&PostgresDialect, Some(schema));
-    let resolved = match schema.resolve_child_fk(key.child_namespace, key.fk, key.child, typer) {
+    let resolved = match schema.resolve_child_fk(key.child_namespace, key.fk, key.child) {
         Ok(Some(resolved)) if !resolved.parent_uses_rowid => resolved,
         // No index checks a key on the rowid, or a key whose parent key has
         // no index in key order, so dropping an index cannot break such a key.

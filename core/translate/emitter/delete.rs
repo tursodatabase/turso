@@ -459,11 +459,7 @@ pub fn emit_fk_child_decrement_on_delete(
 
     if program.flags.deletes_rows_of_dropped_table() {
         for (fk, fk_ref) in resolver.with_schema(database_id, |s| {
-            s.resolved_fks_for_dropped_child(
-                namespace.id,
-                child_tbl,
-                resolver.catalog.dialect.typer(Some(s)),
-            )
+            s.resolved_fks_for_dropped_child(namespace.id, child_tbl)
         })? {
             emit_fk_child_decrement_for_key(
                 program,
@@ -482,12 +478,7 @@ pub fn emit_fk_child_decrement_on_delete(
     }
 
     for fk_ref in resolver.with_schema(database_id, |s| {
-        s.resolved_fks_for_child(
-            namespace.id,
-            child_table_name,
-            None,
-            resolver.catalog.dialect.typer(Some(s)),
-        )
+        s.resolved_fks_for_child(namespace.id, child_table_name, None)
     })? {
         emit_fk_child_decrement_for_key(
             program,

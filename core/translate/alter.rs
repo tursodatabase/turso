@@ -2089,11 +2089,7 @@ fn translate_add_constraint(
             child.foreign_keys = crate::alloc::try_vec![fk.clone()]?;
             let child = Arc::new(child);
             let items = resolver.with_schema(database_id, |s| {
-                s.resolved_fks_for_check(
-                    namespace.id,
-                    &child,
-                    resolver.catalog.dialect.typer(Some(s)),
-                )
+                s.resolved_fks_for_check(namespace.id, &child)
             })?;
             emit_check_of_child(
                 program,

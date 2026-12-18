@@ -355,7 +355,7 @@ fn a_foreign_key_finds_its_parent_in_the_parent_namespace() {
         .unwrap();
 
     let children = schema
-        .resolved_fks_referencing(NamespaceId::ROOT, "p", None)
+        .resolved_fks_referencing(NamespaceId::ROOT, "p")
         .unwrap();
     assert_eq!(children.len(), 1);
     assert_eq!(children[0].child_namespace, other);
@@ -363,14 +363,12 @@ fn a_foreign_key_finds_its_parent_in_the_parent_namespace() {
     assert!(schema.any_resolved_fks_referencing(NamespaceId::ROOT, "p"));
 
     assert!(schema
-        .resolved_fks_referencing(other, "p", None)
+        .resolved_fks_referencing(other, "p")
         .unwrap()
         .is_empty());
     assert!(!schema.any_resolved_fks_referencing(other, "p"));
 
-    let parents = schema
-        .resolved_fks_for_child(other, "c", None, None)
-        .unwrap();
+    let parents = schema.resolved_fks_for_child(other, "c", None).unwrap();
     assert_eq!(parents.len(), 1);
     assert_eq!(parents[0].fk.parent_namespace, NamespaceId::ROOT);
 }
