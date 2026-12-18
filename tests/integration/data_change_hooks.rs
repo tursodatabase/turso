@@ -1,8 +1,9 @@
-//! Tests of the update, commit and rollback hooks of a connection
-//! (`Connection::set_update_hook`, `set_commit_hook` and `set_rollback_hook`),
-//! which match `sqlite3_update_hook`, `sqlite3_commit_hook` and
-//! `sqlite3_rollback_hook` of SQLite 3.50.4. The expected calls are the calls
-//! that SQLite 3.50.4 makes for the same SQL.
+//! Tests of the update, commit, rollback and pre-update hooks of a connection
+//! (`Connection::set_update_hook`, `set_commit_hook`, `set_rollback_hook` and
+//! `set_preupdate_hook`), which match `sqlite3_update_hook`,
+//! `sqlite3_commit_hook`, `sqlite3_rollback_hook` and `sqlite3_preupdate_hook`
+//! of SQLite 3.50.4. The expected calls are the calls that SQLite 3.50.4
+//! makes for the same SQL.
 
 use crate::common::{limbo_exec_rows, TempDatabase};
 use crate::queued_io::QueuedIo;
@@ -11,7 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use turso_core::mvcc::yield_points::{YieldInjector, YieldPoint};
 use turso_core::{
-    ConnectOpts, Connection, Database, LimboError, RowChange, SessionRole, StepResult, IO,
+    ConnectOpts, Connection, Database, LimboError, Numeric, PreUpdate, PreUpdateValueError,
+    RowChange, SessionRole, StepResult, Value, IO,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -42,6 +44,22 @@ impl HookLog {
                 .push(format!("{change} {database} {table} {rowid}"));
         })));
         log
+    }
+
+    /// Sets the pre-update hook of `conn` to record its calls in a new log.
+    fn install_preupdate_hook(conn: &Arc<Connection>) -> Self {
+        let log = Self::default();
+        log.record_preupdate_hook_calls(conn);
+        log
+    }
+
+    /// Sets the pre-update hook of `conn` to record its calls in this log, in
+    /// the form of [describe_preupdate].
+    fn record_preupdate_hook_calls(&self, conn: &Arc<Connection>) {
+        let calls = self.calls.clone();
+        conn.set_preupdate_hook(Some(Box::new(move |change| {
+            calls.lock().unwrap().push(describe_preupdate(change));
+        })));
     }
 
     /// Sets the update, commit and rollback hooks of `conn` to record their
@@ -986,13 +1004,26 @@ fn a_hook_cannot_write_or_change_the_transaction_of_its_connection(db: TempDatab
         std::mem::take(&mut *errors.lock().unwrap()),
         expected_refusals()
     );
+    conn.set_rollback_hook(None);
+
+    let weak = Arc::downgrade(&conn);
+    let hook_errors = errors.clone();
+    conn.set_preupdate_hook(Some(Box::new(move |_| {
+        try_to_change_the_connection(&weak.upgrade().unwrap(), &hook_errors);
+    })));
+    conn.execute("INSERT INTO t VALUES(4)").unwrap();
+    assert_eq!(
+        std::mem::take(&mut *errors.lock().unwrap()),
+        expected_refusals()
+    );
+    conn.set_preupdate_hook(None);
 
     // The statements that called the hooks were not disturbed.
     assert!(in_autocommit(&conn));
-    assert_eq!(count_rows(&conn, "t"), 3);
+    assert_eq!(count_rows(&conn, "t"), 4);
     let other = db.connect_limbo();
     other.execute("INSERT INTO t VALUES(5)").unwrap();
-    assert_eq!(count_rows(&conn, "t"), 4);
+    assert_eq!(count_rows(&conn, "t"), 5);
 }
 
 #[turso_macros::test(mvcc)]
@@ -1193,5 +1224,566 @@ fn analyze_and_vacuum_call_no_update_hook() {
     assert_eq!(
         log.run(&conn, "INSERT INTO sqlite_stat1 VALUES('t1', 'x', '1')"),
         ["INSERT main sqlite_stat1 2", "COMMIT"]
+    );
+}
+
+/// A call of the pre-update hook in the form
+/// `UPDATE main t 1 2 depth=0 old: i:1 t:'x' new: i:2 t:'x'`: the change, the
+/// database, the table, the rowids before and after the change, the trigger
+/// depth, and the columns of the old row and of the new row. A column shows
+/// its type (`i` integer, `r` real, `t` text, `b` blob, `n` NULL) and its
+/// value, or `-` when it has no value (a virtual generated column).
+fn describe_preupdate(change: &PreUpdate<'_>) -> String {
+    let name = match change.change() {
+        RowChange::Insert => "INSERT",
+        RowChange::Update => "UPDATE",
+        RowChange::Delete => "DELETE",
+    };
+    let mut call = format!(
+        "{name} {} {} {} {} depth={}",
+        change.database(),
+        change.table(),
+        change.old_rowid(),
+        change.new_rowid(),
+        change.depth()
+    );
+    if change.change() != RowChange::Insert {
+        call.push_str(" old:");
+        for column in 0..change.column_count() {
+            call.push(' ');
+            call.push_str(&describe_column(change.old_value(column)));
+        }
+    }
+    if change.change() != RowChange::Delete {
+        call.push_str(" new:");
+        for column in 0..change.column_count() {
+            call.push(' ');
+            call.push_str(&describe_column(change.new_value(column)));
+        }
+    }
+    call
+}
+
+/// A column of [describe_preupdate]. A blob of more than 8 bytes shows only
+/// its length.
+fn describe_column(value: Result<&Value, PreUpdateValueError>) -> String {
+    match value {
+        Ok(Value::Null) => "n".to_string(),
+        Ok(Value::Numeric(Numeric::Integer(integer))) => format!("i:{integer}"),
+        Ok(Value::Numeric(Numeric::Float(float))) => format!("r:{:?}", f64::from(*float)),
+        Ok(Value::Text(text)) => format!("t:'{}'", text.as_str()),
+        Ok(Value::Blob(blob)) if blob.len() > 8 => format!("b:{} bytes", blob.len()),
+        Ok(Value::Blob(blob)) => {
+            let hex: String = blob.iter().map(|byte| format!("{byte:02x}")).collect();
+            format!("b:x'{hex}'")
+        }
+        Err(PreUpdateValueError::NoColumn) => "-".to_string(),
+        Err(PreUpdateValueError::NoRow) => "no row".to_string(),
+    }
+}
+
+#[turso_macros::test(mvcc)]
+fn preupdate_hook_reports_the_rows_before_and_after_each_change(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(a INTEGER PRIMARY KEY, b REAL, c, d INT, e TEXT)")
+        .unwrap();
+    let log = HookLog::install_preupdate_hook(&conn);
+    // The new row of an INSERT has the types that SQLite's record stores: a
+    // whole number in a REAL column is an integer when it fits in 6 bytes.
+    assert_eq!(
+        log.run(&conn, "INSERT INTO t VALUES(1, 2, 'x', 3.0, 4)"),
+        ["INSERT main t 1 1 depth=0 new: i:1 i:2 t:'x' i:3 t:'4'"]
+    );
+    assert_eq!(
+        log.run(&conn, "INSERT INTO t VALUES(2, 2.5, x'0102', '8', NULL)"),
+        ["INSERT main t 2 2 depth=0 new: i:2 r:2.5 b:x'0102' i:8 n"]
+    );
+    assert_eq!(
+        log.run(
+            &conn,
+            "INSERT INTO t VALUES(3, 140737488355328, NULL, 1, 1)"
+        ),
+        ["INSERT main t 3 3 depth=0 new: i:3 r:140737488355328.0 n i:1 t:'1'"]
+    );
+    // The old row, and the new row of an UPDATE, have a REAL for each number
+    // in a REAL column.
+    assert_eq!(
+        log.run(&conn, "UPDATE t SET c = 'u' WHERE a = 1"),
+        ["UPDATE main t 1 1 depth=0 old: i:1 r:2.0 t:'x' i:3 t:'4' new: i:1 r:2.0 t:'u' i:3 t:'4'"]
+    );
+    assert_eq!(
+        log.run(&conn, "UPDATE t SET b = b + 1 WHERE a = 2"),
+        [
+            "UPDATE main t 2 2 depth=0 old: i:2 r:2.5 b:x'0102' i:8 n new: i:2 r:3.5 b:x'0102' i:8 n"
+        ]
+    );
+    assert_eq!(
+        log.run(&conn, "DELETE FROM t WHERE a = 3"),
+        ["DELETE main t 3 3 depth=0 old: i:3 r:140737488355328.0 n i:1 t:'1'"]
+    );
+    assert_eq!(
+        log.run(&conn, "INSERT INTO t SELECT a + 10, b, c, d, e FROM t"),
+        [
+            "INSERT main t 11 11 depth=0 new: i:11 i:2 t:'u' i:3 t:'4'",
+            "INSERT main t 12 12 depth=0 new: i:12 r:3.5 b:x'0102' i:8 n",
+        ]
+    );
+}
+
+#[turso_macros::test(mvcc)]
+fn preupdate_hook_gives_the_errors_of_sqlite_for_missing_values(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(a, b)").unwrap();
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let hook_errors = errors.clone();
+    conn.set_preupdate_hook(Some(Box::new(move |change| {
+        let count = change.column_count();
+        hook_errors.lock().unwrap().push([
+            change.old_value(0).err(),
+            change.new_value(0).err(),
+            change.old_value(count).err(),
+            change.new_value(count).err(),
+        ]);
+    })));
+    conn.execute("INSERT INTO t VALUES(1, 2); UPDATE t SET b = 3; DELETE FROM t;")
+        .unwrap();
+    use PreUpdateValueError::{NoColumn, NoRow};
+    // As in SQLite, a change without the row is an error before the column
+    // is checked.
+    assert_eq!(
+        *errors.lock().unwrap(),
+        [
+            [Some(NoRow), None, Some(NoRow), Some(NoColumn)],
+            [None, None, Some(NoColumn), Some(NoColumn)],
+            [None, Some(NoRow), Some(NoColumn), Some(NoRow)],
+        ]
+    );
+}
+
+#[turso_macros::test(mvcc)]
+fn preupdate_hook_reports_both_rowids_of_an_update_that_changes_the_rowid(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+         CREATE TABLE r(x);
+         INSERT INTO t VALUES(1, 'x');
+         INSERT INTO r VALUES('y');",
+    )
+    .unwrap();
+    let log = HookLog::install_preupdate_hook(&conn);
+    assert_eq!(
+        log.run(&conn, "UPDATE t SET a = 5"),
+        ["UPDATE main t 1 5 depth=0 old: i:1 t:'x' new: i:5 t:'x'"]
+    );
+    assert_eq!(
+        log.run(&conn, "UPDATE r SET rowid = 7"),
+        ["UPDATE main r 1 7 depth=0 old: t:'y' new: t:'y'"]
+    );
+}
+
+#[turso_macros::test(mvcc)]
+fn preupdate_hook_reports_the_rows_that_replace_deletes(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE, c);
+         INSERT INTO t VALUES(1, 'x', 1), (2, 'y', 2), (3, 'z', 3);",
+    )
+    .unwrap();
+    let log = HookLog::install_preupdate_hook(&conn);
+    // Unlike the update hook, the pre-update hook reports the rows that a
+    // conflict deletes: a rowid conflict, then a UNIQUE conflict.
+    assert_eq!(
+        log.run(&conn, "REPLACE INTO t VALUES(1, 'w', 4)"),
+        [
+            "DELETE main t 1 1 depth=0 old: i:1 t:'x' i:1",
+            "INSERT main t 1 1 depth=0 new: i:1 t:'w' i:4",
+        ]
+    );
+    assert_eq!(
+        log.run(&conn, "REPLACE INTO t VALUES(5, 'y', 5)"),
+        [
+            "DELETE main t 2 2 depth=0 old: i:2 t:'y' i:2",
+            "INSERT main t 5 5 depth=0 new: i:5 t:'y' i:5",
+        ]
+    );
+    assert_eq!(
+        log.run(&conn, "UPDATE OR REPLACE t SET b = 'z' WHERE a = 5"),
+        [
+            "DELETE main t 3 3 depth=0 old: i:3 t:'z' i:3",
+            "UPDATE main t 5 5 depth=0 old: i:5 t:'y' i:5 new: i:5 t:'z' i:5",
+        ]
+    );
+    assert_eq!(
+        log.run(
+            &conn,
+            "INSERT INTO t VALUES(1, 'v', 0) ON CONFLICT(a) DO UPDATE SET c = excluded.c + 10"
+        ),
+        ["UPDATE main t 1 1 depth=0 old: i:1 t:'w' i:4 new: i:1 t:'w' i:10"]
+    );
+    assert_eq!(
+        log.run(&conn, "INSERT OR IGNORE INTO t VALUES(1, 'q', 0)"),
+        [] as [&str; 0]
+    );
+}
+
+#[turso_macros::test(mvcc)]
+fn preupdate_hook_makes_a_delete_of_all_rows_delete_each_row(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+         INSERT INTO t VALUES(1, 'x'), (2, 'y');",
+    )
+    .unwrap();
+    let log = HookLog::install_update_hook(&conn);
+    log.record_preupdate_hook_calls(&conn);
+    // As in SQLite, a DELETE without WHERE does not erase the table at once
+    // when a pre-update hook is set, so both hooks see each row.
+    assert_eq!(
+        log.run(&conn, "DELETE FROM t"),
+        [
+            "DELETE main t 1 1 depth=0 old: i:1 t:'x'",
+            "DELETE main t 1",
+            "DELETE main t 2 2 depth=0 old: i:2 t:'y'",
+            "DELETE main t 2",
+        ]
+    );
+    conn.set_preupdate_hook(None);
+    assert_eq!(
+        log.run(&conn, "INSERT INTO t VALUES(1, 'x'), (2, 'y')"),
+        ["INSERT main t 1", "INSERT main t 2"]
+    );
+    assert_eq!(log.run(&conn, "DELETE FROM t"), [] as [&str; 0]);
+}
+
+#[turso_macros::test(mvcc)]
+fn preupdate_hook_reports_the_depth_of_triggers_and_foreign_key_actions(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute(
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE p(id INTEGER PRIMARY KEY);
+         CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id) ON DELETE CASCADE);
+         CREATE TABLE log(x);
+         CREATE TABLE log2(y);
+         CREATE TRIGGER tr AFTER DELETE ON c BEGIN INSERT INTO log VALUES(old.id); END;
+         CREATE TRIGGER tr2 AFTER INSERT ON log BEGIN INSERT INTO log2 VALUES(new.x); END;
+         INSERT INTO p VALUES(1);
+         INSERT INTO c VALUES(10, 1);",
+    )
+    .unwrap();
+    let log = HookLog::install_preupdate_hook(&conn);
+    // A foreign key action runs as a trigger, one level below its statement.
+    assert_eq!(
+        log.run(&conn, "DELETE FROM p"),
+        [
+            "DELETE main p 1 1 depth=0 old: i:1",
+            "DELETE main c 10 10 depth=1 old: i:10 i:1",
+            "INSERT main log 1 1 depth=2 new: i:10",
+            "INSERT main log2 1 1 depth=3 new: i:10",
+        ]
+    );
+}
+
+#[turso_macros::test(mvcc)]
+fn preupdate_hook_gives_the_default_values_of_columns_added_later(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a INTEGER PRIMARY KEY);
+         INSERT INTO t VALUES(1);
+         ALTER TABLE t ADD COLUMN b REAL DEFAULT 5;
+         ALTER TABLE t ADD COLUMN c INT DEFAULT -2.0;
+         ALTER TABLE t ADD COLUMN d TEXT DEFAULT 7;
+         ALTER TABLE t ADD COLUMN e DEFAULT 2.0;
+         ALTER TABLE t ADD COLUMN f;",
+    )
+    .unwrap();
+    let log = HookLog::install_preupdate_hook(&conn);
+    // The old row is older than the new columns. As in SQLite, it gets the
+    // default values with the affinity of each column, but the integer
+    // default of the REAL column does not become a REAL.
+    assert_eq!(
+        log.run(&conn, "UPDATE t SET f = 'f'"),
+        [
+            "UPDATE main t 1 1 depth=0 old: i:1 i:5 i:-2 t:'7' r:2.0 n new: i:1 r:5.0 i:-2 t:'7' r:2.0 t:'f'"
+        ]
+    );
+    assert_eq!(
+        log.run(&conn, "DELETE FROM t"),
+        ["DELETE main t 1 1 depth=0 old: i:1 r:5.0 i:-2 t:'7' r:2.0 t:'f'"]
+    );
+}
+
+#[turso_macros::test(mvcc)]
+fn preupdate_hook_reports_analyze_but_not_schema_changes(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+         CREATE INDEX tb ON t(b);
+         INSERT INTO t VALUES(1, 'x'), (2, 'y');",
+    )
+    .unwrap();
+    let log = HookLog::install_update_hook(&conn);
+    log.record_preupdate_hook_calls(&conn);
+    // Unlike the update hook, the pre-update hook reports the rows of
+    // sqlite_stat1 that ANALYZE writes.
+    assert_eq!(
+        log.run(&conn, "ANALYZE"),
+        ["INSERT main sqlite_stat1 1 1 depth=0 new: t:'t' t:'tb' t:'2 1'"]
+    );
+    // MVCC does not give a new row the rowid of a row that the transaction
+    // deleted.
+    let new_rowid = if db.enable_mvcc { 2 } else { 1 };
+    assert_eq!(
+        log.run(&conn, "ANALYZE t"),
+        [
+            "DELETE main sqlite_stat1 1 1 depth=0 old: t:'t' t:'tb' t:'2 1'".to_string(),
+            format!(
+                "INSERT main sqlite_stat1 {new_rowid} {new_rowid} depth=0 new: t:'t' t:'tb' t:'2 1'"
+            ),
+        ]
+    );
+    // A change of the schema table calls no hook.
+    for sql in [
+        "CREATE TABLE u(x)",
+        "ALTER TABLE u ADD COLUMN y",
+        "ALTER TABLE u RENAME TO v",
+        "CREATE TRIGGER tr AFTER INSERT ON v BEGIN SELECT 1; END",
+        "DROP TRIGGER tr",
+        "DROP TABLE v",
+    ] {
+        assert_eq!(log.run(&conn, sql), [] as [&str; 0], "{sql}");
+    }
+}
+
+#[turso_macros::test(mvcc)]
+fn preupdate_hook_gives_no_value_for_a_virtual_column(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b, c AS (b * 2) VIRTUAL, d AS (b + 1) STORED, e)",
+    )
+    .unwrap();
+    let log = HookLog::install_preupdate_hook(&conn);
+    assert_eq!(
+        log.run(&conn, "INSERT INTO t(a, b, e) VALUES(1, 10, 'e')"),
+        ["INSERT main t 1 1 depth=0 new: i:1 i:10 - i:11 t:'e'"]
+    );
+    assert_eq!(
+        log.run(&conn, "UPDATE t SET b = 20"),
+        ["UPDATE main t 1 1 depth=0 old: i:1 i:10 - i:11 t:'e' new: i:1 i:20 - i:21 t:'e'"]
+    );
+    assert_eq!(
+        log.run(&conn, "DELETE FROM t WHERE a = 1"),
+        ["DELETE main t 1 1 depth=0 old: i:1 i:20 - i:21 t:'e'"]
+    );
+}
+
+#[test]
+fn preupdate_hook_reports_without_rowid_tables_with_rowid_zero() {
+    let db = TempDatabase::new_empty();
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE w(k TEXT PRIMARY KEY, v) WITHOUT ROWID")
+        .unwrap();
+    let log = HookLog::install_preupdate_hook(&conn);
+    assert_eq!(
+        log.run(&conn, "INSERT INTO w VALUES('one', 1)"),
+        ["INSERT main w 0 0 depth=0 new: t:'one' i:1"]
+    );
+}
+
+#[test]
+fn preupdate_hook_reports_temp_tables_and_attached_databases() {
+    for mvcc in [false, true] {
+        let db = TempDatabase::builder()
+            .with_opts(turso_core::DatabaseOpts::new().with_attach(true))
+            .with_mvcc(mvcc)
+            .build();
+        let dir = tempfile::TempDir::new().unwrap();
+        let aux_path = dir.path().join("aux.db");
+        let conn = db.connect_limbo();
+        conn.execute(format!("ATTACH '{}' AS aux", aux_path.display()))
+            .unwrap();
+        conn.execute(
+            "CREATE TABLE aux.x(a INTEGER PRIMARY KEY, b);
+             CREATE TEMP TABLE tt(a INTEGER PRIMARY KEY, b);",
+        )
+        .unwrap();
+        let log = HookLog::install_preupdate_hook(&conn);
+        assert_eq!(
+            log.run(
+                &conn,
+                "INSERT INTO x VALUES(1, 'x');
+                 UPDATE x SET b = 'y';
+                 DELETE FROM x WHERE a = 1;
+                 INSERT INTO tt VALUES(1, 'x');
+                 UPDATE tt SET b = 'y';
+                 DELETE FROM tt WHERE a = 1;"
+            ),
+            [
+                "INSERT aux x 1 1 depth=0 new: i:1 t:'x'",
+                "UPDATE aux x 1 1 depth=0 old: i:1 t:'x' new: i:1 t:'y'",
+                "DELETE aux x 1 1 depth=0 old: i:1 t:'y'",
+                "INSERT temp tt 1 1 depth=0 new: i:1 t:'x'",
+                "UPDATE temp tt 1 1 depth=0 old: i:1 t:'x' new: i:1 t:'y'",
+                "DELETE temp tt 1 1 depth=0 old: i:1 t:'y'",
+            ],
+            "mvcc={mvcc}"
+        );
+    }
+}
+
+#[turso_macros::test(mvcc)]
+fn setting_the_preupdate_hook_prepares_the_statements_again(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+         INSERT INTO t VALUES(1, 'x');",
+    )
+    .unwrap();
+    let mut insert = conn.prepare("INSERT INTO t(b) VALUES('y')").unwrap();
+    let mut delete_all = conn.prepare("DELETE FROM t").unwrap();
+    insert.run_ignore_rows().unwrap();
+    insert.reset().unwrap();
+    let log = HookLog::install_preupdate_hook(&conn);
+    insert.run_ignore_rows().unwrap();
+    insert.reset().unwrap();
+    assert_eq!(log.take(), ["INSERT main t 3 3 depth=0 new: i:3 t:'y'"]);
+    // Unlike SQLite, where a DELETE without WHERE that was prepared before
+    // the hook erases the table at once, the statement prepares again and
+    // reports each row.
+    delete_all.run_ignore_rows().unwrap();
+    delete_all.reset().unwrap();
+    assert_eq!(
+        log.take(),
+        [
+            "DELETE main t 1 1 depth=0 old: i:1 t:'x'",
+            "DELETE main t 2 2 depth=0 old: i:2 t:'y'",
+            "DELETE main t 3 3 depth=0 old: i:3 t:'y'",
+        ]
+    );
+    // A new hook in place of the old one gets the calls of the statements.
+    let new_log = HookLog::install_preupdate_hook(&conn);
+    insert.run_ignore_rows().unwrap();
+    insert.reset().unwrap();
+    // MVCC does not give a new row the rowid of a deleted row.
+    let rowid = if db.enable_mvcc { 4 } else { 1 };
+    assert_eq!(log.take(), [] as [&str; 0]);
+    assert_eq!(
+        new_log.take(),
+        [format!(
+            "INSERT main t {rowid} {rowid} depth=0 new: i:{rowid} t:'y'"
+        )]
+    );
+    conn.set_preupdate_hook(None);
+    insert.run_ignore_rows().unwrap();
+    assert_eq!(new_log.take(), [] as [&str; 0]);
+}
+
+/// A statement that waits for I/O in the middle of the read of an old row
+/// runs the instruction that calls the pre-update hook again. The hook is
+/// still called once for each row, with the complete old row.
+#[test]
+fn preupdate_hook_is_called_once_when_statements_wait_for_io() {
+    for journal_mode in ["wal", "mvcc"] {
+        let io = Arc::new(QueuedIo::new());
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("preupdate-io.db");
+        let db = Database::open_file(io.clone(), path.to_str().unwrap(), Arc::new(SqliteDialect))
+            .unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("PRAGMA page_size=512").unwrap();
+        conn.execute("PRAGMA cache_size=9").unwrap();
+        conn.execute(format!("PRAGMA journal_mode='{journal_mode}'"))
+            .unwrap();
+        // The blobs do not fit in a page, so a read of a row also reads
+        // overflow pages, which the small cache does not keep.
+        conn.execute("CREATE TABLE u(id INTEGER PRIMARY KEY, x, b BLOB)")
+            .unwrap();
+        for id in 1..=200 {
+            conn.execute(format!("INSERT INTO u VALUES({id}, {id}, zeroblob(1000))"))
+                .unwrap();
+        }
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        let log = HookLog::install_preupdate_hook(&conn);
+
+        let (waits, err) = run_with_io_waits(&io, &conn, "UPDATE u SET x = -x WHERE id % 7 = 0");
+        assert!(err.is_none(), "{journal_mode}: {err:?}");
+        assert!(waits > 0, "{journal_mode}: the UPDATE never waited for I/O");
+        let expected: Vec<String> = (7..=200)
+            .step_by(7)
+            .map(|id| {
+                format!(
+                    "UPDATE main u {id} {id} depth=0 old: i:{id} i:{id} b:1000 bytes new: i:{id} i:-{id} b:1000 bytes"
+                )
+            })
+            .collect();
+        assert_eq!(log.take(), expected, "{journal_mode}");
+
+        // The DELETE reads no column, so the pre-update hook is the first to
+        // read the overflow pages of the rows.
+        let (waits, err) =
+            run_with_io_waits(&io, &conn, "DELETE FROM u WHERE id BETWEEN 100 AND 130");
+        assert!(err.is_none(), "{journal_mode}: {err:?}");
+        assert!(waits > 0, "{journal_mode}: the DELETE never waited for I/O");
+        let expected: Vec<String> = (100..=130)
+            .map(|id| {
+                let x = if id % 7 == 0 { -id } else { id };
+                format!("DELETE main u {id} {id} depth=0 old: i:{id} i:{x} b:1000 bytes")
+            })
+            .collect();
+        assert_eq!(log.take(), expected, "{journal_mode}");
+
+        let (waits, err) = run_with_io_waits(&io, &conn, "DELETE FROM u WHERE id % 5 = 0");
+        assert!(err.is_none(), "{journal_mode}: {err:?}");
+        assert!(waits > 0, "{journal_mode}: the DELETE never waited for I/O");
+        let expected: Vec<String> = (5..=200)
+            .step_by(5)
+            .filter(|id| !(100..=130).contains(id))
+            .map(|id| {
+                let x = if id % 7 == 0 { -id } else { id };
+                format!("DELETE main u {id} {id} depth=0 old: i:{id} i:{x} b:1000 bytes")
+            })
+            .collect();
+        assert_eq!(log.take(), expected, "{journal_mode}");
+    }
+}
+
+/// The injected yields of the MVCC cursors and commit state machines, and of
+/// the B-tree writes of overflow rows, make the instructions run again. The
+/// pre-update hook is still called once for each row.
+#[turso_macros::test(mvcc)]
+fn preupdate_hook_is_called_once_when_state_machines_yield(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+         CREATE TABLE log(x);
+         CREATE TRIGGER tr AFTER UPDATE ON t BEGIN INSERT INTO log VALUES(new.a); END;
+         INSERT INTO t VALUES(1, 1), (2, zeroblob(5000));",
+    )
+    .unwrap();
+    let log = HookLog::install_preupdate_hook(&conn);
+    let injector = Arc::new(YieldAtEveryPoint::default());
+    conn.set_yield_injector(Some(injector.clone()));
+    for sql in [
+        "INSERT INTO t VALUES(3, zeroblob(6000))",
+        "UPDATE t SET b = zeroblob(7000) WHERE a <= 2",
+        "BEGIN",
+        "DELETE FROM t WHERE a = 3",
+        "COMMIT",
+    ] {
+        run_through_yields(&conn, sql).unwrap();
+    }
+    conn.set_yield_injector(None);
+    assert!(injector.yields.load(Ordering::SeqCst) > 0);
+    assert_eq!(
+        log.take(),
+        [
+            "INSERT main t 3 3 depth=0 new: i:3 b:6000 bytes",
+            "UPDATE main t 1 1 depth=0 old: i:1 i:1 new: i:1 b:7000 bytes",
+            "INSERT main log 1 1 depth=1 new: i:1",
+            "UPDATE main t 2 2 depth=0 old: i:2 b:5000 bytes new: i:2 b:7000 bytes",
+            "INSERT main log 2 2 depth=1 new: i:2",
+            "DELETE main t 3 3 depth=0 old: i:3 b:6000 bytes",
+        ]
     );
 }

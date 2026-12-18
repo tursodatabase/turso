@@ -554,9 +554,13 @@ fn prepare_delete_plan(
             .is_some_and(|bt| table_has_fks(connection, resolver, namespace, bt.name.as_str()));
     // SQLite erases the whole table with OP_Clear in this case. It does not
     // call sqlite3WhereBegin() then, so it never checks whether it can use
-    // the INDEXED BY index.
-    let sqlite_erases_table_without_scan =
-        !has_where_clause && result_columns.is_empty() && !has_delete_triggers && !checks_fks;
+    // the INDEXED BY index. With a pre-update hook, it deletes the rows one
+    // by one, so that the hook sees each of them.
+    let sqlite_erases_table_without_scan = !has_where_clause
+        && result_columns.is_empty()
+        && !has_delete_triggers
+        && !checks_fks
+        && !resolver.calls_preupdate_hook;
     let joined_table = &mut table_references.joined_tables_mut()[0];
     if let Some(ast::Indexed::IndexedBy(name)) = &joined_table.indexed {
         let names_partial_index = indexes

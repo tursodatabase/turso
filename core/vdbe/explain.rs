@@ -1807,6 +1807,23 @@ fn insn_to_row(
                 0,
                 "".to_string(),
             ),
+            Insn::PreUpdate {
+                cursor_id,
+                change,
+                new_row,
+            } => (
+                "PreUpdate",
+                *cursor_id as i64,
+                new_row.map_or(0, |(rowid_reg, _)| rowid_reg as i64),
+                new_row.map_or(0, |(_, record_reg)| record_reg as i64),
+                Value::build_text(match change {
+                    crate::data_change_hooks::RowChange::Insert => "INSERT",
+                    crate::data_change_hooks::RowChange::Update => "UPDATE",
+                    crate::data_change_hooks::RowChange::Delete => "DELETE",
+                }),
+                0,
+                "".to_string(),
+            ),
             Insn::IdxDelete {
                 cursor_id,
                 start_reg,

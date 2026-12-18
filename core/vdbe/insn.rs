@@ -1848,6 +1848,19 @@ pub enum Insn {
         update_hook: bool,
     },
 
+    /// Calls the pre-update hook of the connection for `change`, which the
+    /// next write of cursor `cursor_id` makes: the pre-update hook call of
+    /// SQLite's OP_Insert and OP_Delete. For UPDATE and DELETE, the cursor is
+    /// on the row before the change. For INSERT and UPDATE, `new_row` holds
+    /// the register of the new rowid and the register of the new record. A
+    /// program has the instruction only when the connection had a pre-update
+    /// hook when the program was prepared.
+    PreUpdate {
+        cursor_id: CursorID,
+        change: crate::data_change_hooks::RowChange,
+        new_row: Option<(usize, usize)>,
+    },
+
     /// If P5 is not zero, then raise an SQLITE_CORRUPT_INDEX error if no matching index entry
     /// is found. This happens when running an UPDATE or DELETE statement and the index entry to
     /// be updated or deleted is not found. For some uses of IdxDelete (example: the EXCEPT operator)
@@ -2852,6 +2865,7 @@ impl InsnVariants {
             InsnVariants::Int64 => execute::op_int_64,
             InsnVariants::IdxInsert => execute::op_idx_insert,
             InsnVariants::Delete => execute::op_delete,
+            InsnVariants::PreUpdate => execute::op_pre_update,
             InsnVariants::NewRowid => execute::op_new_rowid,
             InsnVariants::MustBeInt => execute::op_must_be_int,
             InsnVariants::GetSubtype => execute::op_get_subtype,

@@ -1,5 +1,6 @@
-use super::{emit_columns_and_dependencies, Resolver, Result, TranslateCtx};
+use super::{emit_columns_and_dependencies, emit_preupdate, Resolver, Result, TranslateCtx};
 use crate::ast::{TableInternalId, TriggerEvent};
+use crate::data_change_hooks::RowChange;
 use crate::namespace::NamespaceRef;
 use crate::{
     emit_explain,
@@ -394,6 +395,7 @@ fn emit_clear_btree_delete(
         || plan.rowset_plan.is_some()
         || plan.safety.requires_stable_write_set()
         || program.capture_data_changes_info().is_some()
+        || resolver.calls_preupdate_hook
         || plan
             .indexes
             .iter()
@@ -963,6 +965,13 @@ fn emit_delete_row_common(
             )?;
         }
 
+        emit_preupdate(
+            program,
+            &t_ctx.resolver,
+            main_table_cursor_id,
+            RowChange::Delete,
+            None,
+        );
         program.emit_insn(Insn::Delete {
             cursor_id: main_table_cursor_id,
             table_name: table_name.into(),
@@ -1361,6 +1370,9 @@ pub(in crate::translate) fn emit_replace_delete(
         )?;
     }
 
+    // As in SQLite, the pre-update hook sees the rows that REPLACE deletes,
+    // and the update hook does not.
+    emit_preupdate(program, resolver, table_cursor_id, RowChange::Delete, None);
     program.emit_insn(Insn::Delete {
         cursor_id: table_cursor_id,
         table_name: table_name.into(),

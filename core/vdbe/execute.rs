@@ -3,7 +3,7 @@ use crate::alloc::{
     TursoTryWithCapacityExt, TursoVecExt,
 };
 use crate::cdc::TURSO_CDC_VERSION_TABLE_NAME;
-use crate::data_change_hooks::RowChange;
+use crate::data_change_hooks::{PreUpdate, RowChange};
 use crate::dialect::{DependentObject, ScalarFuncContext, StatementTimes};
 use crate::error::{ErrorAction, SQLITE_CONSTRAINT_UNIQUE};
 use crate::function::{AccumulatorFunc, AlterTableFunc, WindowFunc};
@@ -48,7 +48,8 @@ use crate::types::{
 use crate::types::{StorageClass, StrictType};
 use crate::util::{escape_sql_string_literal, normalize_ident, trim_ascii_whitespace};
 use crate::vdbe::affinity::{
-    apply_numeric_affinity, real_to_i64, try_for_float, Affinity, NumericParseResult, ParsedNumber,
+    apply_integer_affinity, apply_numeric_affinity, real_to_i64, try_for_float, Affinity,
+    NumericParseResult, ParsedNumber,
 };
 use crate::vdbe::hash_table::{
     HashEntry, HashInsertResult, HashTable, HashTableConfig, PendingHashInsert, DEFAULT_MEM_BUDGET,
@@ -13072,6 +13073,237 @@ fn call_update_hook(
     let database_id =
         state.cursor_databases[cursor_id].expect("the cursor of a write was opened on a database");
     connection.call_update_hook(change, database_id, table.name.as_str(), rowid);
+}
+
+/// Calls the pre-update hook of the connection for the change that the next
+/// write of a cursor makes, when the connection has a pre-update hook.
+pub(super) fn op_pre_update(
+    program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        PreUpdate {
+            cursor_id,
+            change,
+            new_row,
+        },
+        insn
+    );
+    if connection.has_preupdate_hook() {
+        // A read of the old row can wait for IO, and the instruction then
+        // runs again. The hook is called after the last read, so once.
+        return_if_io!(
+            state,
+            call_preupdate_hook(program, state, connection, *cursor_id, *change, *new_row)
+        );
+    }
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// Reads the rows of `change` and calls the pre-update hook with them. The
+/// old row is the row under cursor `cursor_id`, and `new_row` holds the
+/// registers of the rowid and of the record of the new row.
+#[cold]
+#[inline(never)]
+fn call_preupdate_hook(
+    program: &Program,
+    state: &mut ProgramState,
+    connection: &Connection,
+    cursor_id: usize,
+    change: RowChange,
+    new_row: Option<(usize, usize)>,
+) -> crate::types::IOResultOr<()> {
+    let Some((_, CursorType::BTreeTable(table))) = program.cursor_ref.get(cursor_id) else {
+        unreachable!("only a write to a table calls the pre-update hook")
+    };
+    // As in SQLite, a change of the schema table calls no hook. ALTER TABLE
+    // writes the schema table with an UPDATE statement of its own.
+    let root_page = state.get_cursor(cursor_id).as_btree_mut().root_page();
+    if root_page == 1 || root_page == i64::from(crate::mvcc::database::SQLITE_SCHEMA_MVCC_TABLE_ID)
+    {
+        return Ok(IOResult::Done(()));
+    }
+    let old = if change == RowChange::Insert {
+        None
+    } else {
+        let cursor = state.get_cursor(cursor_id);
+        let cursor = cursor.as_btree_mut();
+        let rowid = if cursor.has_rowid() {
+            crate::return_if_io!(cursor.rowid()).ok_or_else(|| {
+                LimboError::InternalError("the pre-update hook found no row".to_string())
+            })?
+        } else {
+            0
+        };
+        let Some(record) = crate::return_if_io!(cursor.record()) else {
+            return Err(
+                LimboError::InternalError("the pre-update hook found no row".to_string()).into(),
+            );
+        };
+        let values = record.get_values_owned()?;
+        Some((
+            rowid,
+            preupdate_row(table, rowid, values, PreUpdateRow::Old)?,
+        ))
+    };
+    let new = match new_row {
+        None => None,
+        Some((rowid_reg, record_reg)) => {
+            let rowid = if table.has_rowid {
+                match state.registers[rowid_reg].get_value() {
+                    Value::Numeric(Numeric::Integer(rowid)) => *rowid,
+                    _ => unreachable!("the rowid of a new row is an integer"),
+                }
+            } else {
+                0
+            };
+            let values = match &state.registers[record_reg] {
+                Register::Record(record) => record.get_values_owned()?,
+                Register::Value(value) => {
+                    let values = [value];
+                    ImmutableRecord::from_values(values, values.len())?.get_values_owned()?
+                }
+                Register::Aggregate(..) => unreachable!("a row is not an aggregate"),
+            };
+            let kind = if change == RowChange::Update {
+                PreUpdateRow::Updated
+            } else {
+                PreUpdateRow::Inserted
+            };
+            Some((rowid, preupdate_row(table, rowid, values, kind)?))
+        }
+    };
+    let old_rowid = old
+        .as_ref()
+        .or(new.as_ref())
+        .map(|(rowid, _)| *rowid)
+        .expect("a change has an old row or a new row");
+    let new_rowid = new.as_ref().map_or(old_rowid, |(rowid, _)| *rowid);
+    let database_id =
+        state.cursor_databases[cursor_id].expect("the cursor of a write was opened on a database");
+    let database = connection
+        .namespace_name(database_id)
+        .expect("a database that a statement writes has a name");
+    connection.call_preupdate_hook(&PreUpdate {
+        change,
+        database: &database,
+        table: table.name.as_str(),
+        old_rowid,
+        new_rowid,
+        depth: state.subprogram_depth,
+        column_count: table.columns().len(),
+        old: old.as_ref().map(|(_, row)| row.as_slice()),
+        new: new.as_ref().map(|(_, row)| row.as_slice()),
+    });
+    Ok(IOResult::Done(()))
+}
+
+/// A row of a change that the pre-update hook gets. SQLite gives the values
+/// of each row from a different place, and the type of a number in a REAL
+/// column depends on the place.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreUpdateRow {
+    /// The row before an UPDATE or a DELETE. SQLite reads it from the record
+    /// and makes a REAL of an integer in a REAL column.
+    Old,
+    /// The row of an INSERT. SQLite reads it from the record, which stores a
+    /// whole number in a REAL column as an integer when the integer fits in 6
+    /// bytes.
+    Inserted,
+    /// The row after an UPDATE. SQLite reads it from the registers, which
+    /// hold each number in a REAL column as a REAL.
+    Updated,
+}
+
+/// The columns of a row of `table` for the pre-update hook, from the
+/// `values` of its record, as `sqlite3_preupdate_old` and
+/// `sqlite3_preupdate_new` of SQLite give them: the rowid for a rowid alias,
+/// no value for a virtual generated column, and for a column that a short
+/// record lacks (the row is older than an ALTER TABLE ADD COLUMN) the default
+/// value in the old row, else NULL.
+fn preupdate_row(
+    table: &crate::schema::BTreeTable,
+    rowid: i64,
+    values: crate::alloc::Vec<Value>,
+    kind: PreUpdateRow,
+) -> Result<Vec<Option<Value>>> {
+    let mut row = Vec::with_capacity(table.columns().len());
+    for (i, column) in table.columns().iter().enumerate() {
+        if column.is_rowid_alias() {
+            row.push(Some(Value::from_i64(rowid)));
+            continue;
+        }
+        if column.is_virtual_generated() {
+            row.push(None);
+            continue;
+        }
+        let value = match values.get(table.logical_to_physical_map[i]) {
+            None if kind == PreUpdateRow::Old => preupdate_default_value(column)?,
+            None => Value::Null,
+            Some(value) if column.affinity() != Affinity::Real => value.clone(),
+            Some(value) if kind == PreUpdateRow::Inserted => stored_real(value.clone()),
+            Some(Value::Numeric(Numeric::Integer(integer))) => Value::from_f64(*integer as f64),
+            Some(value) => value.clone(),
+        };
+        row.push(Some(value));
+    }
+    Ok(row)
+}
+
+/// The value of `column` in a row that is older than the ALTER TABLE ADD
+/// COLUMN of the column, as `sqlite3_preupdate_old` gives it. SQLite gets
+/// the default value with `sqlite3ValueFromExpr`, which applies the affinity
+/// of the column. Unlike a read of the column, it does not make a REAL of a
+/// whole number.
+fn preupdate_default_value(column: &crate::schema::Column) -> Result<Value> {
+    let Some(default) = column.default.as_deref() else {
+        return Ok(Value::Null);
+    };
+    let value = crate::translate::alter::eval_constant_default_value(default)?;
+    let value = match column.affinity() {
+        Affinity::Text if matches!(value, Value::Numeric(_)) => {
+            match Affinity::Text.convert(&value) {
+                Some(Either::Right(text)) => text,
+                _ => value,
+            }
+        }
+        Affinity::Text | Affinity::Blob | Affinity::None => value,
+        Affinity::Numeric | Affinity::Integer | Affinity::Real => {
+            let value = match apply_numeric_affinity(value.as_value_ref(), true) {
+                Some(ValueRef::Numeric(numeric)) => Value::from(numeric),
+                _ => value,
+            };
+            match apply_integer_affinity(value.as_value_ref()) {
+                Some(ValueRef::Numeric(numeric)) => Value::from(numeric),
+                _ => value,
+            }
+        }
+    };
+    Ok(value)
+}
+
+/// A number in a REAL column as the record of SQLite stores it: a whole
+/// number that fits in 6 bytes as an integer, and any other number as a
+/// REAL. SQLite's OP_MakeRecord stores a REAL as an integer when it can, to
+/// use less space.
+fn stored_real(value: Value) -> Value {
+    let integer = match value {
+        Value::Numeric(Numeric::Integer(integer)) => integer,
+        Value::Numeric(Numeric::Float(_)) => match apply_integer_affinity(value.as_value_ref()) {
+            Some(ValueRef::Numeric(Numeric::Integer(integer))) => integer,
+            _ => return value,
+        },
+        value => return value,
+    };
+    if (-(1 << 47)..1 << 47).contains(&integer) {
+        Value::from_i64(integer)
+    } else {
+        Value::from_f64(integer as f64)
+    }
 }
 
 #[derive(Debug)]

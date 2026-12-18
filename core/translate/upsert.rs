@@ -1,4 +1,6 @@
+use crate::data_change_hooks::RowChange;
 use crate::translate::collate::CollationSeq;
+use crate::translate::emitter::emit_preupdate;
 use compact_str::CompactString;
 use rustc_hash::FxHashMap as HashMap;
 use std::borrow::Cow;
@@ -1370,6 +1372,13 @@ pub(super) fn emit_upsert(
         };
 
         // Now replace the row
+        emit_preupdate(
+            program,
+            resolver,
+            ctx.cursor_id,
+            RowChange::Update,
+            Some((rnew, record_reg)),
+        );
         program.emit_insn(Insn::Delete {
             cursor_id: ctx.cursor_id,
             table_name: table_name.as_str().into(),
@@ -1435,6 +1444,13 @@ pub(super) fn emit_upsert(
         } else {
             None
         };
+        emit_preupdate(
+            program,
+            resolver,
+            ctx.cursor_id,
+            RowChange::Update,
+            Some((ctx.conflict_rowid_reg, record_reg)),
+        );
         program.emit_insn(Insn::Insert {
             cursor: ctx.cursor_id,
             key_reg: ctx.conflict_rowid_reg,

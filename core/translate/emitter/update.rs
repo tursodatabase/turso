@@ -2,9 +2,10 @@ use super::gencol::{compute_generated_columns, emit_row_from_cursor, sets_custom
 use super::new_values::{
     emit_generated_column_type_check, emit_input_conversion, emit_stored_values, StatementValues,
 };
-use super::TranslateCtx;
+use super::{emit_preupdate, TranslateCtx};
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::ast::{ResolveType, TriggerEvent, TriggerTime};
+use crate::data_change_hooks::RowChange;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{Column, ColumnLayout, GeneratedType, Table};
 use crate::translate::collate::CollationSeq;
@@ -2013,6 +2014,13 @@ fn emit_update_insns<'a>(
                     cursor_id: target_table_cursor_id,
                 });
             }
+            emit_preupdate(
+                program,
+                &t_ctx.resolver,
+                target_table_cursor_id,
+                RowChange::Update,
+                Some((effective_rowid_reg, record_reg)),
+            );
             if needs_delete {
                 program.emit_insn(Insn::Delete {
                     cursor_id: target_table_cursor_id,

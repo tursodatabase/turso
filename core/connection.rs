@@ -1,7 +1,9 @@
 #[cfg(feature = "conn_raw_api")]
 use crate::alloc::TryClone;
 use crate::connection_hooks::{ConnectionContext, ConnectionHooks, SavepointMemo};
-use crate::data_change_hooks::{CommitHook, DataChangeHooks, RollbackHook, RowChange, UpdateHook};
+use crate::data_change_hooks::{
+    CommitHook, DataChangeHooks, PreUpdate, PreUpdateHook, RollbackHook, RowChange, UpdateHook,
+};
 use crate::error::io_error;
 use crate::incremental::view::TransactionChanges;
 #[cfg(any(test, injected_yields))]
@@ -5047,6 +5049,25 @@ impl Connection {
         self.data_change_hooks.set_rollback_hook(hook);
     }
 
+    /// Sets the hook that is called before a row of a table is inserted,
+    /// updated or deleted, or removes the hook with `None`. Like SQLite's
+    /// `sqlite3_preupdate_hook`, the hook gets the values of the row before
+    /// and after the change. It is also called for the rows of WITHOUT
+    /// ROWID tables, for the rows that REPLACE deletes and for the rows of
+    /// `sqlite_stat1` that ANALYZE writes, but not for the schema table.
+    /// When the connection gets its first hook or loses it, the statements
+    /// prepare again, so that their writes call the hook from their next run.
+    pub fn set_preupdate_hook(&self, hook: Option<PreUpdateHook>) {
+        let had_hook = self.has_preupdate_hook();
+        let has_hook = hook.is_some();
+        self.data_change_hooks.set_preupdate_hook(hook);
+        // Only a statement that was prepared while a hook was set calls the
+        // hook. A new hook in place of an old one needs no new statements.
+        if had_hook != has_hook {
+            self.bump_prepare_context_generation();
+        }
+    }
+
     /// Whether an update hook is set. The code that writes a row tests this
     /// before it does any work for the hook.
     #[inline(always)]
@@ -5069,6 +5090,17 @@ impl Connection {
             .expect("a database that a statement writes has a name");
         self.data_change_hooks
             .call_update_hook(change, &database, table, rowid);
+    }
+
+    /// Whether a pre-update hook is set.
+    #[inline(always)]
+    pub(crate) fn has_preupdate_hook(&self) -> bool {
+        self.data_change_hooks.has_preupdate_hook()
+    }
+
+    #[cold]
+    pub(crate) fn call_preupdate_hook(&self, change: &PreUpdate<'_>) {
+        self.data_change_hooks.call_preupdate_hook(change);
     }
 
     /// Calls the commit hook before the transaction commits, when the

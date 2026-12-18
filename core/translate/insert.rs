@@ -3,11 +3,13 @@ use crate::ast::{
     self, Expr, InsertBody, OneSelect, QualifiedName, ResolveType, ResultColumn, TriggerEvent,
     TriggerTime, Upsert, UpsertDo, With,
 };
+use crate::data_change_hooks::RowChange;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ColumnLayout;
 use crate::translate::catalog::{AggregateClauses, WrittenCall};
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::delete::emit_replace_delete;
+use crate::translate::emitter::emit_preupdate;
 use crate::translate::emitter::gencol;
 use crate::translate::emitter::new_values::{
     emit_generated_column_type_check, emit_input_conversion, emit_stored_values, StatementValues,
@@ -1166,6 +1168,13 @@ pub(super) fn compile_insert(
     if matches!(ctx.on_conflict, ResolveType::Replace) || has_ddl_replace {
         insert_flags = insert_flags.require_seek();
     }
+    emit_preupdate(
+        program,
+        resolver,
+        ctx.cursor_id,
+        RowChange::Insert,
+        Some((insertion.key_register(), insertion.record_register())),
+    );
     program.emit_insn(Insn::Insert {
         cursor: ctx.cursor_id,
         key_reg: insertion.key_register(),
