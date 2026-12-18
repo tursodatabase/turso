@@ -24,8 +24,8 @@
 use std::sync::Arc;
 
 use super::code::{
-    AggregateCode, AggregateRequest, ArrayCode, ComparisonCode, FromFunctionCode, IoCoercion,
-    ScalarCode, ScalarRequest,
+    AggregateCode, AggregateRequest, ArrayCode, ComparisonCode, IoCoercion, ScalarCode,
+    ScalarRequest, TableFunctionCode,
 };
 use crate::namespace::NamespaceRef;
 use crate::security::roles::UsageRole;
@@ -234,7 +234,7 @@ pub trait DialectTyper {
     /// The code of `function` as a statement calls it in FROM: a function
     /// that returns a set, or one that returns one value or one row. Fails
     /// with SQLSTATE 0A000 when the dialect has no code for the function.
-    fn from_function_code(&self, function: ast::FunctionId) -> Result<Arc<dyn FromFunctionCode>>;
+    fn table_function_code(&self, function: ast::FunctionId) -> Result<Arc<dyn TableFunctionCode>>;
 
     /// The code that reads the elements of an array of type `array` and
     /// that builds an array from converted elements. Fails with SQLSTATE

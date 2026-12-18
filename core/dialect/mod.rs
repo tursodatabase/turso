@@ -44,7 +44,7 @@ pub use checks::DialectChecks;
 pub use code::{
     AggregateCode, AggregateRequest, AggregateState, ArrayCode, CallContext, CallSite,
     ComparisonCode, DialectAggregate, DialectAggregateState, DialectArray, DialectCall,
-    DialectOrdering, FromFunctionCode, IoCoercion, NodeCode, ScalarCode, ScalarRequest, SetRows,
+    DialectOrdering, IoCoercion, NodeCode, ScalarCode, ScalarRequest, SetRows, TableFunctionCode,
 };
 pub use typer::{
     AssignKind, AssignTarget, BinaryExprSide, CallKind, CallShape, CallTarget, ChosenCall,
