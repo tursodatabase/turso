@@ -1051,15 +1051,15 @@ impl ProgramBuilder {
     /// The action that a constraint Halt carries for a constraint whose
     /// effective conflict resolution is `effective`. As in SQLite, a FAIL or
     /// ROLLBACK constraint halts with that action, and every other one with
-    /// ABORT, the action of a Halt without one: an IGNORE or REPLACE
-    /// constraint only halts when it cannot resolve the conflict.
-    pub(crate) fn constraint_halt_on_error(
-        effective: ResolveType,
-    ) -> Option<crate::error::ErrorAction> {
+    /// ABORT: an IGNORE or REPLACE constraint only halts when it cannot
+    /// resolve the conflict.
+    pub(crate) fn constraint_halt_on_error(effective: ResolveType) -> crate::error::ErrorAction {
         match effective {
-            ResolveType::Fail => Some(crate::error::ErrorAction::Fail),
-            ResolveType::Rollback => Some(crate::error::ErrorAction::Rollback),
-            ResolveType::Abort | ResolveType::Ignore | ResolveType::Replace => None,
+            ResolveType::Fail => crate::error::ErrorAction::Fail,
+            ResolveType::Rollback => crate::error::ErrorAction::Rollback,
+            ResolveType::Abort | ResolveType::Ignore | ResolveType::Replace => {
+                crate::error::ErrorAction::Abort
+            }
         }
     }
 
@@ -1612,7 +1612,7 @@ impl ProgramBuilder {
                 err_code, on_error, ..
             } if Self::halt_may_abort(
                 *err_code,
-                on_error.map(crate::vdbe::insn::HaltAction::Error),
+                crate::vdbe::insn::HaltAction::Error(*on_error),
             ) =>
             {
                 self.emitted_abort = true;
@@ -1639,19 +1639,20 @@ impl ProgramBuilder {
     /// undoes the statement (ABORT), so the statement needs a savepoint.
     /// SQLite calls sqlite3MayAbort() for each halt it codes with OE_Abort:
     /// constraint halts (sqlite3HaltConstraint), window frame and nth_value
-    /// argument checks (window.c windowCheckValue), and RAISE(ABORT). A halt
-    /// that carries no action aborts.
+    /// argument checks (window.c windowCheckValue), and RAISE(ABORT).
     /// SQLITE_FULL (AUTOINCREMENT out of rowids) is left out: SQLite raises
     /// it from OP_NewRowid without sqlite3MayAbort(), and without a statement
     /// journal it rolls back the transaction.
-    fn halt_may_abort(err_code: usize, on_error: Option<crate::vdbe::insn::HaltAction>) -> bool {
+    fn halt_may_abort(err_code: usize, on_error: crate::vdbe::insn::HaltAction) -> bool {
+        use crate::{error::ErrorAction, vdbe::insn::HaltAction};
         if err_code == 0 || err_code == crate::error::SQLITE_FULL {
             return false;
         }
 
-        on_error.is_none_or(|action| {
-            action == crate::vdbe::insn::HaltAction::Error(crate::error::ErrorAction::Abort)
-        })
+        match on_error {
+            HaltAction::Error(action) | HaltAction::Raise(action) => action == ErrorAction::Abort,
+            HaltAction::Ignore => false,
+        }
     }
 
     /// Emit a deferred table seek when the index can identify a table row.
@@ -1810,7 +1811,7 @@ impl ProgramBuilder {
             } else {
                 String::new()
             },
-            on_error: None,
+            on_error: crate::vdbe::insn::HaltAction::ABORT,
             description_reg: None,
         });
     }
@@ -1820,7 +1821,7 @@ impl ProgramBuilder {
             constraint_info: None,
             err_code,
             description,
-            on_error: None,
+            on_error: crate::vdbe::insn::HaltAction::ABORT,
             description_reg: None,
         });
     }
@@ -2607,7 +2608,7 @@ impl ProgramBuilder {
                 constraint_info: None,
                 err_code: 0,
                 description: description.to_string(),
-                on_error: None,
+                on_error: crate::vdbe::insn::HaltAction::ABORT,
                 description_reg: None,
             });
             return;

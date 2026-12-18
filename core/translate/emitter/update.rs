@@ -2961,7 +2961,7 @@ fn emit_rowid_conflict_halt(
         ))),
         err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
         description: raw_desc,
-        on_error: ProgramBuilder::constraint_halt_on_error(on_conflict).map(HaltAction::Error),
+        on_error: HaltAction::Error(ProgramBuilder::constraint_halt_on_error(on_conflict)),
         description_reg: None,
     });
 }
@@ -2984,7 +2984,7 @@ fn emit_unique_conflict_halt(
         constraint_info: Some(Box::new(constraint_info)),
         err_code,
         description: format_unique_violation_desc(btree_table, index),
-        on_error: ProgramBuilder::constraint_halt_on_error(on_conflict).map(HaltAction::Error),
+        on_error: HaltAction::Error(ProgramBuilder::constraint_halt_on_error(on_conflict)),
         description_reg: None,
     });
     Ok(())

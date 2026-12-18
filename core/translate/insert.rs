@@ -1873,7 +1873,7 @@ fn emit_rowid_generation(
             constraint_info: None,
             err_code: crate::error::SQLITE_FULL,
             description: "database or disk is full".to_string(),
-            on_error: None,
+            on_error: crate::vdbe::insn::HaltAction::ABORT,
             description_reg: None,
         });
 
@@ -3649,8 +3649,9 @@ fn emit_pk_uniqueness_check(
                 constraint_info: Some(Box::new(constraint_info)),
                 err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
                 description: raw_desc,
-                on_error: ProgramBuilder::constraint_halt_on_error(preflight.effective_on_conflict)
-                    .map(crate::vdbe::insn::HaltAction::Error),
+                on_error: crate::vdbe::insn::HaltAction::Error(
+                    ProgramBuilder::constraint_halt_on_error(preflight.effective_on_conflict),
+                ),
                 description_reg: None,
             });
         }
@@ -3712,8 +3713,9 @@ fn emit_pk_uniqueness_check(
             ))),
             err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
             description: raw_desc,
-            on_error: ProgramBuilder::constraint_halt_on_error(preflight.effective_on_conflict)
-                .map(crate::vdbe::insn::HaltAction::Error),
+            on_error: crate::vdbe::insn::HaltAction::Error(
+                ProgramBuilder::constraint_halt_on_error(preflight.effective_on_conflict),
+            ),
             description_reg: None,
         });
     }
@@ -3874,8 +3876,9 @@ fn emit_unique_index_check(
             constraint_info: Some(Box::new(constraint_info)),
             err_code,
             description: raw_desc,
-            on_error: ProgramBuilder::constraint_halt_on_error(preflight.effective_on_conflict)
-                .map(crate::vdbe::insn::HaltAction::Error),
+            on_error: crate::vdbe::insn::HaltAction::Error(
+                ProgramBuilder::constraint_halt_on_error(preflight.effective_on_conflict),
+            ),
             description_reg: None,
         });
     }

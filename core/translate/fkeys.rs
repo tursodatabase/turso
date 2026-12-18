@@ -540,7 +540,7 @@ pub fn emit_fk_restrict_halt(
         constraint_info,
         err_code: SQLITE_CONSTRAINT_FOREIGNKEY,
         description: "FOREIGN KEY constraint failed".to_string(),
-        on_error: None,
+        on_error: crate::vdbe::insn::HaltAction::ABORT,
         description_reg: None,
     });
     Ok(())

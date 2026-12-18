@@ -2,7 +2,9 @@ use crate::ast::SortOrder;
 use crate::translate::collate::CollationSeq;
 use crate::vdbe::{
     builder::CursorType,
-    insn::{ClearBtreeCount, IntegrityCkData, RegisterOrLiteral, SorterOpenData, TypeText},
+    insn::{
+        ClearBtreeCount, HaltAction, IntegrityCkData, RegisterOrLiteral, SorterOpenData, TypeText,
+    },
 };
 use crate::HashSet;
 
@@ -1065,11 +1067,15 @@ fn insn_to_row(
                 (
                     "Halt",
                     *err_code as i64,
-                    on_error.map_or(0, |rt| rt.bit_value() as i64),
+                    0,
                     p3,
                     Value::build_text(description.clone()),
                     0,
-                    "".to_string(),
+                    if *err_code != 0 || *on_error == HaltAction::Ignore {
+                        on_error.to_string()
+                    } else {
+                        String::new()
+                    },
                 )
             }
             Insn::HaltIfNull {
@@ -1081,11 +1087,11 @@ fn insn_to_row(
             } => (
                 "HaltIfNull",
                 *err_code as i64,
-                on_error.map_or(0, |rt| rt.bit_value() as i64),
+                0,
                 *target_reg as i64,
                 Value::build_text(description.clone()),
                 0,
-                "".to_string(),
+                on_error.to_string(),
             ),
             Insn::RowSecurityViolation { denial } => (
                 "RowSecurityViolation",

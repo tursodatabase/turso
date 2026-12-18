@@ -525,7 +525,7 @@ pub(super) fn emit_upsert(
             err_code: SQLITE_ERROR,
             description: "ON CONFLICT DO UPDATE command cannot affect row a second time"
                 .to_string(),
-            on_error: None,
+            on_error: crate::vdbe::insn::HaltAction::ABORT,
             description_reg: None,
         });
         program.preassign_label_to_next_insn(row_not_written);
@@ -1109,7 +1109,7 @@ pub(super) fn emit_upsert(
                     .find(|c| c.is_rowid_alias())
                     .map_or("rowid", |c| c.name.as_str())
             ),
-            on_error: None,
+            on_error: crate::vdbe::insn::HaltAction::ABORT,
             description_reg: None,
         });
         program.preassign_label_to_next_insn(ok);
@@ -1257,7 +1257,7 @@ pub(super) fn emit_upsert(
                     constraint_info: Some(Box::new(constraint_info)),
                     err_code,
                     description,
-                    on_error: None,
+                    on_error: crate::vdbe::insn::HaltAction::ABORT,
                     description_reg: None,
                 });
                 program.preassign_label_to_next_insn(ok);
@@ -1706,7 +1706,7 @@ fn emit_set_value_notnull_check(
             target_reg: set_value_reg,
             err_code: SQLITE_CONSTRAINT_NOTNULL,
             description: table.name().to_string() + "." + column.name.as_str(),
-            on_error: None,
+            on_error: crate::error::ErrorAction::Abort,
         });
     }
 }
@@ -1755,7 +1755,7 @@ fn emit_generated_column_notnull_checks(
             target_reg: layout.to_register(new_start, idx),
             err_code: SQLITE_CONSTRAINT_NOTNULL,
             description: format!("{}.{}", ctx.table.name.as_str(), column.name.as_str()),
-            on_error: None,
+            on_error: crate::error::ErrorAction::Abort,
         });
     }
 }

@@ -42,15 +42,13 @@ pub enum ErrorAction {
     Rollback,
 }
 
-impl ErrorAction {
-    /// SQLite `OE_*` code used in `EXPLAIN` output (`P2` of `Halt` and
-    /// `HaltIfNull`).
-    pub(crate) const fn bit_value(self) -> u8 {
-        match self {
-            Self::Rollback => 1,
-            Self::Abort => 2,
-            Self::Fail => 3,
-        }
+impl std::fmt::Display for ErrorAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Abort => "ABORT",
+            Self::Fail => "FAIL",
+            Self::Rollback => "ROLLBACK",
+        })
     }
 }
 

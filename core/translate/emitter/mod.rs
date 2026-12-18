@@ -2450,8 +2450,9 @@ fn emit_check_constraint_bytecode(
                     constraint_info: Some(Box::new(constraint_info)),
                     err_code: SQLITE_CONSTRAINT_CHECK,
                     description: constraint_name.to_string(),
-                    on_error: ProgramBuilder::constraint_halt_on_error(or_conflict)
-                        .map(crate::vdbe::insn::HaltAction::Error),
+                    on_error: crate::vdbe::insn::HaltAction::Error(
+                        ProgramBuilder::constraint_halt_on_error(or_conflict),
+                    ),
                     description_reg: None,
                 });
             }

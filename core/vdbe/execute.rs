@@ -4,7 +4,7 @@ use crate::alloc::{
 };
 use crate::cdc::TURSO_CDC_VERSION_TABLE_NAME;
 use crate::dialect::{DependentObject, ScalarFuncContext, StatementTimes};
-use crate::error::SQLITE_CONSTRAINT_UNIQUE;
+use crate::error::{ErrorAction, SQLITE_CONSTRAINT_UNIQUE};
 use crate::function::{AccumulatorFunc, AlterTableFunc, WindowFunc};
 use crate::io::TempFile;
 use crate::mvcc::cursor::{MvccCursorType, NextRowidResult};
@@ -3948,7 +3948,7 @@ pub(crate) fn halt(
     pager: &Arc<Pager>,
     err_code: usize,
     description: &str,
-    on_error: Option<HaltAction>,
+    on_error: HaltAction,
     constraint_info: Option<&ConstraintInfo>,
 ) -> InsnResult {
     state.halt_in_progress = true;
@@ -3963,21 +3963,17 @@ pub(crate) fn halt(
     }
 
     // RAISE(IGNORE) signals the parent to skip the current row
-    let on_error = match on_error {
-        Some(HaltAction::Ignore) => {
-            // RAISE(IGNORE) is not an error: the frame unwinds, but everything
-            // the trigger wrote before the RAISE is kept. Stage index-method
-            // writes now, exactly like the normal trigger-subprogram halt
-            // below, so the kept base rows keep their index entries too.
-            if program.is_trigger_subprogram() {
-                return_if_io!(state, index_method_stage_statement_all(state));
-            }
-
-            return Err(LimboError::RaiseIgnore.into());
+    if on_error == HaltAction::Ignore {
+        // RAISE(IGNORE) is not an error: the frame unwinds, but everything
+        // the trigger wrote before the RAISE is kept. Stage index-method
+        // writes now, exactly like the normal trigger-subprogram halt
+        // below, so the kept base rows keep their index entries too.
+        if program.is_trigger_subprogram() {
+            return_if_io!(state, index_method_stage_statement_all(state));
         }
-        Some(HaltAction::Error(action)) => Some(action),
-        None => None,
-    };
+
+        return Err(LimboError::RaiseIgnore.into());
+    }
 
     let constraint_error = match err_code {
         0 => None,
@@ -4005,25 +4001,29 @@ pub(crate) fn halt(
 
     if let Some(error) = constraint_error {
         // The error carries the action of the Halt, and the program that
-        // aborts applies it (see `LimboError::error_action`). A Halt without
-        // one aborts. A FAIL error keeps the changes made before it, unless a
-        // foreign key violation replaces it, and the dispatch loop commits
-        // them in autocommit mode (see `Program::finish_pending_fail`).
-        let Some(action) = on_error else {
-            return Err(error.into());
-        };
-        // A failed constraint keeps its action in the violation, so that the
-        // caller sees the same error whatever the conflict resolution is. A
-        // RAISE error (a trigger constraint, or an error outside a trigger)
-        // is a Raise error.
-        let error = match error {
-            LimboError::ConstraintViolation(mut violation)
-                if violation.kind != ConstraintKind::Trigger =>
-            {
+        // aborts applies it (see `LimboError::error_action`). A FAIL error
+        // keeps the changes made before it, unless a foreign key violation
+        // replaces it, and the dispatch loop commits them in autocommit mode
+        // (see `Program::finish_pending_fail`).
+        let error = match (on_error, error) {
+            // A failed constraint keeps its action in the violation, so that
+            // the caller sees the same error whatever the conflict resolution
+            // is.
+            (HaltAction::Error(action), LimboError::ConstraintViolation(mut violation)) => {
                 violation.error_action = action;
                 LimboError::ConstraintViolation(violation)
             }
-            error => LimboError::Raise(action, Box::new(error)),
+            (HaltAction::Error(action), error) => {
+                turso_assert!(
+                    action == ErrorAction::Abort,
+                    "only a constraint halt carries FAIL or ROLLBACK"
+                );
+                error
+            }
+            // A RAISE error (a trigger constraint, or an error outside a
+            // trigger).
+            (HaltAction::Raise(action), error) => LimboError::Raise(action, Box::new(error)),
+            (HaltAction::Ignore, _) => unreachable!("RAISE(IGNORE) returns above"),
         };
         return Err(error.into());
     }
@@ -4521,7 +4521,7 @@ pub fn op_halt_if_null(
             pager,
             *err_code,
             description,
-            on_error.map(HaltAction::Error),
+            HaltAction::Error(*on_error),
             constraint_info.as_deref(),
         )
     } else {

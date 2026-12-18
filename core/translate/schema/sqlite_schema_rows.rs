@@ -1127,7 +1127,7 @@ fn emit_create_type_row(
             err_code: constraint_info.kind.sqlite_extended_result_code(),
             description: format_unique_violation_desc(&types_table, index),
             constraint_info: Some(Box::new(constraint_info)),
-            on_error: None,
+            on_error: crate::vdbe::insn::HaltAction::ABORT,
             description_reg: None,
         });
         program.preassign_label_to_next_insn(no_conflict_label);

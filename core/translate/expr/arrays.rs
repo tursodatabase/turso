@@ -88,7 +88,7 @@ pub(crate) fn emit_array_leaf_loop(
         constraint_info: None,
         err_code: SQLITE_ERROR,
         description: "expected an array, but the value is not an array".to_string(),
-        on_error: None,
+        on_error: crate::vdbe::insn::HaltAction::ABORT,
         description_reg: None,
     });
     program.preassign_label_to_next_insn(is_array_label);
