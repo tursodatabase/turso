@@ -492,6 +492,10 @@ test update-returning-real-column-of-view-with-trigger-for-other-event {
 expect {
     4.0|integer|4|6|text
 }
+# JS Number omits .0 for whole numbers
+expect @js {
+    4|integer|4|6|text
+}
 
 # With a trigger that fires, NEW takes the affinities of the view.
 test update-returning-view-with-trigger-applies-affinity {
