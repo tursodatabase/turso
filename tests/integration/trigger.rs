@@ -2,7 +2,7 @@ use crate::common::{do_flush, rusqlite_integrity_check, ExecRows, TempDatabase};
 use asserting::expectations::{any, StringContains};
 use asserting::prelude::*;
 use std::sync::Arc;
-use turso_core::{ConnectOpts, Database, MemoryIO, SessionRole};
+use turso_core::{vdbe::StepResult, ConnectOpts, Database, MemoryIO, SessionRole};
 use turso_sqlite::SqliteDialect;
 
 #[turso_macros::test(mvcc)]
@@ -2352,5 +2352,64 @@ fn test_update_or_replace_trigger_cannot_write_pinned_table(db: TempDatabase) {
             "SELECT b FROM {name} INDEXED BY {name}_b ORDER BY b"
         ));
         assert_eq!(index, vec![(13,), (14,)], "{update}");
+    }
+}
+
+/// A statement that fails while its cursor is pinned unpins the cursor, as
+/// SQLite closes all cursors of a program that halts (closeAllCursors in
+/// sqlite3VdbeHalt). Here the caller keeps the failed statement without a
+/// reset, and the connection then writes the table of the statement, in the
+/// same transaction and after it.
+#[turso_macros::test(mvcc)]
+fn test_failed_update_or_replace_unpins_cursor_of_kept_statement(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("PRAGMA recursive_triggers = ON").unwrap();
+    for (name, trigger, error) in [
+        (
+            "t1",
+            "CREATE TRIGGER tr1 BEFORE DELETE ON t1 BEGIN SELECT RAISE(ABORT, 'no delete'); END",
+            "no delete",
+        ),
+        (
+            "t2",
+            "CREATE TRIGGER tr2 AFTER DELETE ON t2 BEGIN UPDATE t2 SET b = b + 100; END",
+            "constraint failed",
+        ),
+    ] {
+        for sql in [
+            &format!("CREATE TABLE {name}(a UNIQUE, b)"),
+            &format!("INSERT INTO {name} VALUES (1, 10), (2, 20)"),
+            trigger,
+            "BEGIN",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        // The REPLACE fires the DELETE trigger while the cursor of the
+        // UPDATE is pinned, and the trigger makes the UPDATE fail.
+        let mut failed = conn
+            .prepare(format!("UPDATE OR REPLACE {name} SET a = 2 WHERE a = 1"))
+            .unwrap();
+        let err = loop {
+            match failed.step() {
+                Ok(StepResult::IO) => failed._io().step().unwrap(),
+                Ok(StepResult::Done) => panic!("the UPDATE of {name} must fail"),
+                Ok(_) => {}
+                Err(err) => break err,
+            }
+        };
+        assert!(err.to_string().contains(error), "{name}: {err}");
+
+        for sql in [
+            format!("INSERT INTO {name} VALUES (3, 30)"),
+            format!("UPDATE {name} SET b = b + 1"),
+            "COMMIT".to_string(),
+            format!("INSERT INTO {name} VALUES (4, 40)"),
+        ] {
+            conn.execute(&sql)
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        }
+        let rows: Vec<(i64, i64)> = conn.exec_rows(&format!("SELECT a, b FROM {name} ORDER BY a"));
+        assert_eq!(rows, vec![(1, 11), (2, 21), (3, 31), (4, 40)], "{name}");
+        drop(failed);
     }
 }

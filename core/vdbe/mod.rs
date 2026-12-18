@@ -4316,6 +4316,20 @@ impl Program {
         // nested helper statements whose drop releases nested guards. Drop
         // them before the `is_nested_stmt()` check below for the same reason.
         state.close_virtual_table_cursors();
+        // A program that fails between CursorLock and CursorUnlock keeps a
+        // pinned cursor, and the cursors stay until the statement is reset
+        // or dropped. A pinned cursor makes each write of the connection to
+        // its table fail. SQLite closes all cursors of a program that halts
+        // (closeAllCursors in sqlite3VdbeHalt), so the pin ends here.
+        for cursor in state.cursors.iter_mut().flatten() {
+            match cursor {
+                Cursor::BTree(cursor, _) => {
+                    crate::storage::btree::CursorTrait::set_pinned(cursor.as_mut(), false)
+                }
+                Cursor::Dyn(cursor, _) => cursor.set_pinned(false),
+                _ => {}
+            }
+        }
         // RAISE(IGNORE) rolls nothing back — halt() already staged the
         // trigger's index-method writes and the kept rows keep their index
         // entries — so it must not discard staged index-method work here.
