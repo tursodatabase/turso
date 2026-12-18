@@ -2039,6 +2039,30 @@ fn transform_args_into_where_terms(
     Ok(())
 }
 
+/// The columns of the view `view` of `namespace`, as a query that reads the
+/// view sees them: the result columns of the SELECT of the view, with the
+/// names of its column list.
+pub(super) fn view_columns(
+    resolver: &Resolver,
+    binder: &mut BindContext<'_>,
+    view: &View,
+    namespace: NamespaceRef,
+    connection: &Arc<crate::Connection>,
+) -> Result<Vec<Column>> {
+    let mut table_references = TableReferences::new_empty();
+    parse_view_table(
+        &mut table_references,
+        resolver,
+        binder,
+        view,
+        namespace,
+        &ast::Name::exact(view.name.clone()),
+        None,
+        connection,
+    )?;
+    Ok(table_references.joined_tables()[0].columns().to_vec())
+}
+
 /// Plans a use of a view, and adds it to `table_references` as a subquery.
 ///
 /// This function is on the stack one time for each level of views that read

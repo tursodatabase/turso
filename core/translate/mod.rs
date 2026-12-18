@@ -56,6 +56,7 @@ mod user_function;
 mod vacuum;
 mod values;
 pub(crate) mod view;
+mod view_dml;
 mod window;
 
 use crate::alloc::{DynBox, StatementAllocationSite, TursoBoxExt};
@@ -331,6 +332,10 @@ impl Connection {
             Statement::Query(BoundStatement::Delete(delete)) => {
                 returning(&delete.returning, &delete.tables)
             }
+            Statement::Query(BoundStatement::ViewWrite(write)) => write
+                .returning()?
+                .map(|(tables, output)| returning(output, tables))
+                .unwrap_or_default(),
             Statement::Other { .. } => bail_parse_error!("expected a query"),
         };
         Ok((columns, parameters.count()))
@@ -790,6 +795,9 @@ enum BoundStatement {
     Insert(Box<insert::BoundInsert>),
     Update(Box<update::BoundUpdate>),
     Delete(Box<delete::BoundDelete>),
+    /// An INSERT, UPDATE or DELETE on a view, which fires the INSTEAD OF
+    /// triggers of the view.
+    ViewWrite(Box<view_dml::BoundViewWrite>),
 }
 
 #[inline(never)]
@@ -819,20 +827,35 @@ fn bind_statement(
             returning,
             overriding_system_value,
             default_columns,
-        } => BoundStatement::Insert(Box::new(insert::bind_insert_statement(
-            resolver,
-            or_conflict,
-            tbl_name,
-            columns,
-            default_columns,
-            body,
-            returning,
-            with,
-            overriding_system_value,
-            binder,
-            connection,
-            root,
-        )?)),
+        } => match view_dml::ViewTarget::find(resolver, &tbl_name) {
+            Some(view) => BoundStatement::ViewWrite(Box::new(view_dml::bind_insert(
+                view,
+                resolver,
+                binder,
+                connection,
+                root,
+                with,
+                or_conflict,
+                &tbl_name,
+                columns,
+                body,
+                returning,
+            )?)),
+            None => BoundStatement::Insert(Box::new(insert::bind_insert_statement(
+                resolver,
+                or_conflict,
+                tbl_name,
+                columns,
+                default_columns,
+                body,
+                returning,
+                with,
+                overriding_system_value,
+                binder,
+                connection,
+                root,
+            )?)),
+        },
         ast::Stmt::Update(update) => {
             if update.where_clause.is_none() && connection.get_dml_require_where() {
                 bail_parse_error!("UPDATE without a WHERE clause is not allowed when require_where (or i_am_a_dummy) is enabled");
@@ -891,6 +914,9 @@ fn compile_statement(
         BoundStatement::Delete(delete) => {
             let plan = delete::plan_delete(*delete, resolver, program, connection)?;
             emit_program(connection, resolver, program, plan)
+        }
+        BoundStatement::ViewWrite(write) => {
+            view_dml::compile(*write, resolver, program, connection)
         }
     }
 }

@@ -838,12 +838,11 @@ fn get_triggers_including_temp(
             .filter(|trigger| match trigger.target_database_id {
                 // Explicit qualifier: include if it matches this database.
                 Some(target_db) => target_db == database_id,
-                // Unqualified: the trigger targets the temp schema's table if one
-                // exists, otherwise it targets main/attached. Include it only when
-                // no temp table with that name shadows it.
-                None => s
-                    .get_table(NamespaceId::ROOT, &trigger.table_name)
-                    .is_none(),
+                // Unqualified: the trigger targets the temp schema's table or
+                // view if one exists, otherwise it targets main/attached.
+                // Include it only when no temp table or view with that name
+                // shadows it.
+                None => !has_temp_object(s, &trigger.table_name),
             })
             .collect()
         });
@@ -910,9 +909,7 @@ pub(super) fn has_triggers_including_temp(
                 })
                 .any(|trigger| match trigger.target_database_id {
                     Some(target_db) => target_db == database_id,
-                    None => s
-                        .get_table(NamespaceId::ROOT, &trigger.table_name)
-                        .is_none(),
+                    None => !has_temp_object(s, &trigger.table_name),
                 })
         });
         if has_temp {
@@ -920,6 +917,13 @@ pub(super) fn has_triggers_including_temp(
         }
     }
     false
+}
+
+/// Whether the temp schema `temp_schema` has a table or a view named `name`,
+/// which an unqualified TEMP trigger on `name` is on.
+fn has_temp_object(temp_schema: &crate::schema::Schema, name: &str) -> bool {
+    temp_schema.get_table(NamespaceId::ROOT, name).is_some()
+        || temp_schema.get_view(NamespaceId::ROOT, name).is_some()
 }
 
 /// Returns true when `trigger` fires for a statement of kind `event` that
@@ -1317,9 +1321,11 @@ fn resolve_row_reference<'a>(
     if let Some(column) = table.get_column(col) {
         return Ok(Some((row, Some(column))));
     }
-    if ROWID_STRS
-        .iter()
-        .any(|s| crate::schema::ident::same(table.name.rules(), s, col))
+    // The row of a table without rowid, such as a view, has no rowid.
+    if table.has_rowid
+        && ROWID_STRS
+            .iter()
+            .any(|s| crate::schema::ident::same(table.name.rules(), s, col))
     {
         return Ok(Some((row, None)));
     }
