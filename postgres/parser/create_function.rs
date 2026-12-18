@@ -147,10 +147,17 @@ pub(super) fn numeric_value(def: &DefElem) -> Result<f64, ParseError> {
     match def.arg.as_ref().and_then(|arg| arg.node.as_ref()) {
         Some(Node::Integer(integer)) => Ok(integer.ival as f64),
         Some(Node::Float(float)) => {
-            // PostgreSQL's defGetNumeric uses atof, which stops at the first underscore.
+            // PostgreSQL's defGetNumeric uses atof. It reads the longest numeric
+            // prefix, including hex digits, but stops at '_' or the 'o' or 'b' in 0o or 0b.
             let text = float.fval.as_str();
             let number = text.split_once('_').map_or(text, |(prefix, _)| prefix);
-            number.parse().map_err(|_| {
+            let unsigned = number.strip_prefix('-').unwrap_or(number);
+            let value = match unsigned.get(..2) {
+                Some("0o" | "0O" | "0b" | "0B") => return Ok(0.0),
+                Some("0x" | "0X") => crate::translator::decimal_literal(number).parse(),
+                _ => number.parse(),
+            };
+            value.map_err(|_| {
                 ParseError::sqlstate(
                     ERRCODE_FEATURE_NOT_SUPPORTED,
                     format!("invalid number: {text}"),

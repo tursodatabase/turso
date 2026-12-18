@@ -9446,7 +9446,7 @@ fn is_decimal_number(text: &str) -> bool {
 /// decimal digits. Turso's numeric literal parser reads only decimal and hex
 /// text, and reads hex the SQLite way, so a value above i64 wraps around.
 /// Strip digit separators before deciding whether a value fits in an integer.
-fn decimal_literal(literal: &str) -> String {
+pub(super) fn decimal_literal(literal: &str) -> String {
     let literal = literal.replace('_', "");
     let (sign, unsigned) = match literal.strip_prefix('-') {
         Some(rest) => ("-", rest),
