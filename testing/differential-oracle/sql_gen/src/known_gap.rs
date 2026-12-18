@@ -338,6 +338,26 @@ pub enum KnownGap {
     /// where SQLite skips the row. Avoided by not writing INSERT OR IGNORE
     /// into STRICT tables.
     StrictTypeCheckBeforeRowidConflict,
+    /// #9851: Turso runs a subquery expression where SQLite does not run it.
+    /// Turso runs an uncorrelated subquery one time before the loops of the
+    /// outer query. SQLite runs it the first time that an expression reads
+    /// its result. So Turso also runs it when the outer query reads no row,
+    /// and when the subquery is in a CASE branch or in an operand that SQLite
+    /// does not evaluate. If the subquery raises an error, Turso fails where
+    /// SQLite succeeds: `CREATE TABLE t (a); CREATE TABLE s (x); INSERT INTO s
+    /// VALUES (-9223372036854775808); SELECT * FROM t WHERE 1 IN (SELECT 1
+    /// FROM s WHERE abs(x));`. The errors that generated statements reach
+    /// are "integer overflow" from abs() of the smallest integer and from
+    /// sum(). The edge values leave out the integer limits, but conversions
+    /// make them: `~` of a value at or above 2^63 - 1, a CAST to INTEGER of
+    /// a value at or below -2^63, a shift, or a NUMERIC column that stores
+    /// '9223372036854775807'.
+    /// Accepted: when Turso fails with "integer overflow" on a statement
+    /// that contains a subquery expression, the oracle does not run the
+    /// statement on SQLite, so that a write that SQLite does is not missing
+    /// in Turso. A subquery in the body of a trigger that the statement fires
+    /// is not accepted.
+    SubqueryRunsWhereSqliteSkipsIt,
     /// #9029 (and #7474 after a rollback): in MVCC mode, when Turso chooses
     /// the rowid of a new row, it chooses another rowid than SQLite. Turso
     /// continues from the largest rowid that the table ever had, also after
@@ -372,6 +392,7 @@ impl KnownGap {
             | KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite
             | KnownGap::PermutedParentKeyIsMismatch
             | KnownGap::StrictTypeCheckBeforeRowidConflict
+            | KnownGap::SubqueryRunsWhereSqliteSkipsIt
             | KnownGap::MvccAssignsOtherRowids => dialect == Dialect::Sqlite,
             KnownGap::TursopgRefusesAddColumnNotNull
             | KnownGap::TursopgRefusesDropConstrainedColumn
@@ -412,7 +433,8 @@ impl KnownGap {
             | KnownGap::RemovedForgottenOrphanUndercountsInSqlite
             | KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite
             | KnownGap::PermutedParentKeyIsMismatch
-            | KnownGap::StrictTypeCheckBeforeRowidConflict => false,
+            | KnownGap::StrictTypeCheckBeforeRowidConflict
+            | KnownGap::SubqueryRunsWhereSqliteSkipsIt => false,
         }
     }
 }

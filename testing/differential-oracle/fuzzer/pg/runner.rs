@@ -261,6 +261,7 @@ fn recovery_statement(rng: &mut ChaCha8Rng, savepoints: &[String]) -> GeneratedS
         unordered_limit_reason: None,
         check_unnesting_invariant: false,
         written_table: None,
+        turso_overflow_gap: None,
     }
 }
 
