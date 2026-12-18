@@ -203,13 +203,15 @@ pub(super) fn set_insert_stmt_journal_flags(
     // can always fail mid-statement and must be undoable via a statement
     // journal — even when e.g. INSERT OR REPLACE alone would never abort.
     // RETURNING evaluates its expressions after the row is written, so an
-    // expression error strikes mid-statement; the statement needs a savepoint
-    // to undo the row. SQLite gets the same effect because it implements
-    // RETURNING as an internal trigger.
-    // A trigger body that may abort marks the builder when it is compiled
-    // (see ProgramBuilder::mark_may_abort), so triggers are not listed here.
-    let may_abort = has_returning
-        || has_materialized_views
+    // expression error strikes mid-statement. As in SQLite, which codes
+    // RETURNING as an internal trigger in the program of the statement, the
+    // expressions that may abort, such as a function call, mark the builder
+    // when they are emitted (see ProgramBuilder::may_abort), and the
+    // statement is multi-write (see below). Other expressions cannot fail, so
+    // RETURNING itself is not listed here. A trigger body that may abort
+    // also marks the builder when it is compiled (see
+    // ProgramBuilder::mark_may_abort), so triggers are not listed either.
+    let may_abort = has_materialized_views
         || has_index_method
         || has_fks
         || autoinc_may_abort_multi_row
@@ -316,10 +318,9 @@ pub(super) fn set_update_stmt_journal_flags(
         || !btree_table.unique_sets.is_empty()
         || plan.indexes_to_update.iter().any(|idx| idx.unique);
 
-    // RETURNING evaluates after the row write, and triggers mark the builder
-    // themselves; see set_insert_stmt_journal_flags.
-    let may_abort = has_returning
-        || has_materialized_views
+    // The RETURNING expressions and the triggers that may abort mark the
+    // builder themselves; see set_insert_stmt_journal_flags.
+    let may_abort = has_materialized_views
         || has_index_method
         || has_fks
         || constraint_may_abort(
@@ -399,10 +400,11 @@ pub(super) fn set_delete_stmt_journal_flags(
     }
 
     // DELETE has no ON CONFLICT clause, so NOT NULL/CHECK/UNIQUE don't apply —
-    // only FK violations, a RETURNING expression, or materialized-view
-    // maintenance (both evaluated after the row is deleted) can abort. A
-    // trigger body that may abort marks the builder itself.
-    if !has_returning && !has_materialized_views && !has_index_method && !has_fks {
+    // only FK violations or materialized-view maintenance (evaluated after the
+    // row is deleted) can abort. A RETURNING expression and a trigger body
+    // that may abort mark the builder themselves; see
+    // set_insert_stmt_journal_flags.
+    if !has_materialized_views && !has_index_method && !has_fks {
         program.set_may_abort(false);
     }
     Ok(())
