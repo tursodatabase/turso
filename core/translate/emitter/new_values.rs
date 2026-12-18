@@ -62,7 +62,7 @@ pub(crate) fn emit_input_conversion(
 ) -> Result<()> {
     if table.is_strict {
         resolver.typing.assert_untyped(
-            "a statement with a typer writes no STRICT table: core refuses a typed STRICT table, and the dialect refuses a write to a table of the engine",
+            "STRICT tables are a SQLite feature. Typed dialects cannot have STRICT tables.",
         );
         let only_columns = match values {
             StatementValues::Stored => return Ok(()),

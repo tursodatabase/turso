@@ -253,7 +253,7 @@ impl<'a> CatalogContext<'a> {
     #[track_caller]
     pub(super) fn typer(&self) -> &dyn crate::dialect::DialectTyper {
         self.typer_if_any()
-            .expect("only a dialect with a typer has typed nodes and typed columns")
+            .expect("only a typed dialect has typed nodes and typed columns")
     }
 
     /// [Self::typer] for code that holds nothing typed but passes the typer on.
@@ -580,7 +580,7 @@ impl<'a> CatalogContext<'a> {
                 expr,
                 self,
                 |func| is_volatile_function(func, self.dialect.as_ref()),
-                |_| unreachable!("a statement with a typer inlines its calls at the bind"),
+                |_| unreachable!("a typed statement inlines its calls when it is bound"),
             )?)
     }
 

@@ -73,7 +73,7 @@ impl ForeignKeyColumn {
             ForeignKeyComparison::Converted(_) => self
                 .child_collation
                 .as_ref()
-                .expect("only a key of columns without a type of a dialect converts the key"),
+                .expect("only a key of untyped columns converts the key"),
             ForeignKeyComparison::StoredValues
             | ForeignKeyComparison::CastChild { .. }
             | ForeignKeyComparison::CastChildToType { .. } => &self.parent.collation,
@@ -133,9 +133,9 @@ pub(crate) fn typed_key_column_comparison(
     let (Some(child_type), Some(parent_type)) =
         (child_column.value_type(), parent_column.value_type())
     else {
-        unreachable!("each column of a table of a dialect that types has a type")
+        unreachable!("every column of a typed table has a type")
     };
-    let typer = typer.expect("a column with a type of a dialect has the typer of the dialect");
+    let typer = typer.expect("a typed column has a typer");
     typer.foreign_key_comparison(
         fk,
         child.name.as_str(),

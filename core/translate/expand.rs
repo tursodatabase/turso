@@ -976,7 +976,7 @@ pub(super) fn declare_recursive_cte_columns(
         for column in select.result_columns.iter_mut() {
             let non_recursive = column
                 .value_type
-                .expect("a complete result list of a dialect that types has its types");
+                .expect("a finished typed result list has its types");
             column.value_type = Some(typing.recursive_column_type(non_recursive));
         }
     }
@@ -1002,7 +1002,7 @@ pub(super) fn unify_recursive_cte_columns(
     for index in 0..recursive.result_columns.len() {
         let declared = initial[0].result_columns[index]
             .value_type
-            .expect("a complete result list of a dialect that types has its types");
+            .expect("a finished typed result list has its types");
         // The initial query already has one type, so the typer changes nothing when the recursive
         // query matches it. Another common type fails the check below.
         let mut inputs = Vec::new();
@@ -1257,7 +1257,7 @@ fn parse_named_table(
         ast::SelectTable::TableCall(qualified_name, args, maybe_alias, columns) => {
             assert!(
                 columns.is_none(),
-                "only a dialect that types writes the columns of a function in FROM"
+                "only a typed dialect writes the columns of a function in FROM"
             );
             parse_table(
                 table_references,

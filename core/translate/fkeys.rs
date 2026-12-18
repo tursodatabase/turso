@@ -2106,7 +2106,7 @@ fn action_old_key_parameter(
         CollationSeq::Text(collation) => Some(collation.name()),
         CollationSeq::Type(_) => None,
         CollationSeq::Dialect(_) => {
-            unreachable!("the key of a dialect that types compares with a typed parameter")
+            unreachable!("a typed key compares with a typed parameter")
         }
     };
 
@@ -3007,7 +3007,7 @@ fn emit_typed_child_value_cast(
     // The register holds a stored child column value, so cast from the child column's type.
     let child_type = child_table.columns()[column.child_pos]
         .value_type()
-        .expect("each column of a table of a dialect that types has a type");
+        .expect("every column of a typed table has a type");
     let mut cast = Expr::Cast {
         expr: Box::new(Expr::Typed(Box::new(ast::Typed::ExecParam {
             register: src,

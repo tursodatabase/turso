@@ -48,7 +48,7 @@ pub(crate) fn add_aggregate(
             ..
         } = &**typed
         else {
-            unreachable!("an aggregate call of a dialect that types is an Aggregate node");
+            unreachable!("a typed aggregate call is an Aggregate node");
         };
         if aggs
             .iter()

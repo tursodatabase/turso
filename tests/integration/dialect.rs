@@ -6872,7 +6872,7 @@ fn typer_types_parameters() {
 
 /// A node that the typer did not replace is a typer bug, so binding panics.
 #[test]
-#[should_panic(expected = "the typer of the dialect left the Literal node in a bound expression")]
+#[should_panic(expected = "the dialect's typer left the Literal node in a bound expression")]
 fn typer_must_replace_each_node() {
     let (dialect, _db, conn) = typing_db("typer-invariant.db");
     dialect.keep_literals();
@@ -8245,7 +8245,7 @@ fn typer_groups_and_deduplicates_with_the_comparison_of_the_dialect() {
         dialect.reset_calls();
         assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
         let calls = dialect.calls("abs_cmp.keys") + dialect.calls("text_cmp.keys");
-        assert!(calls > 0, "{sql} calls no comparison of the dialect");
+        assert!(calls > 0, "{sql} does not call the dialect's comparison");
     };
     check(
         "SELECT n, count(*), sum(a) FROM k GROUP BY n",
@@ -8417,7 +8417,7 @@ fn typer_removes_duplicates_of_set_operations_with_the_comparison_of_the_dialect
             dialect.reset_calls();
             assert_eq!(typed_rows(&conn, sql), rows, "mvcc {mvcc}: {sql}");
             let calls = dialect.calls("abs_cmp.keys") + dialect.calls("text_cmp.keys");
-            assert!(calls > 0, "{sql} calls no comparison of the dialect");
+            assert!(calls > 0, "{sql} does not call the dialect's comparison");
         };
         // Rows come out in the dialect's order, and the first of equal rows is kept.
         check(

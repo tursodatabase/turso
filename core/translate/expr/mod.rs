@@ -170,5 +170,5 @@ pub use walk::{
 /// such a node, so the caller has a bug. `node` is the variant name.
 #[cold]
 pub(super) fn engine_rule_on_dialect_node(rule: &str, node: &'static str) -> ! {
-    panic!("the engine's {rule} do not apply to the {node} node of a dialect that types")
+    panic!("the engine's {rule} do not apply to a typed {node} node")
 }

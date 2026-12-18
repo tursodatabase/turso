@@ -9122,7 +9122,7 @@ fn primary_key_is_row_id(
 ) -> Result<bool> {
     match value_type {
         Some(value_type) => typer
-            .expect("a column with a type of a dialect has the typer of the dialect")
+            .expect("a typed column has a typer")
             .primary_key_is_row_id(value_type),
         None => Ok(can_be_rowid_alias),
     }
@@ -9661,7 +9661,7 @@ impl Column {
     pub fn collation(&self) -> CollationSeq {
         turso_assert!(
             self.value_type.is_none(),
-            "Column::key_collation gives the order of a column of a dialect that types"
+            "use Column::key_collation for a typed column's order"
         );
         match self.type_ordering.clone() {
             Some(ordering) => CollationSeq::Type(ordering),
@@ -9677,7 +9677,7 @@ impl Column {
     ) -> Result<CollationSeq> {
         match self.value_type {
             Some(ty) => crate::translate::collate::dialect_key_collation(
-                typer.expect("a column with a type of a dialect has the typer of the dialect"),
+                typer.expect("a typed column has a typer"),
                 ty,
                 need,
             ),

@@ -42,7 +42,7 @@ impl Typing {
     pub(super) fn typed(&self) -> &StatementTyping {
         self.0
             .as_deref()
-            .expect("only a statement with a typer has typed nodes and typed columns")
+            .expect("only a typed statement has typed nodes and typed columns")
     }
 
     /// Panics with `what` when the statement has a typer.
@@ -267,7 +267,7 @@ impl Typing {
     ) {
         assert!(
             self.0.is_none() || column.name(tables).is_some(),
-            "a result column of a statement with a typer has a name"
+            "a typed statement's result column has a name"
         );
     }
 
@@ -276,7 +276,7 @@ impl Typing {
     pub(super) fn assert_engine_types_results(&self, columns: &[ResultSetColumn]) {
         assert!(
             self.0.is_none() || columns.is_empty(),
-            "a result column of a statement with a typer has no type"
+            "a typed statement's result column has no type"
         );
     }
 
@@ -781,7 +781,7 @@ impl StatementTyping {
 /// The type of each result column of a complete query.
 pub(super) fn result_value_types(plan: &Plan) -> Vec<ast::ValueType> {
     plan.result_value_types()
-        .expect("a complete result list of a dialect that types has its types")
+        .expect("a finished typed result list has its types")
 }
 
 /// The column types that name binding found for an expression.
@@ -810,7 +810,7 @@ impl ast::BoundTypes for BoundNames<'_> {
         column
             .expect("name binding found each column in its table")
             .value_type()
-            .expect("each column that a dialect that types reads has a type")
+            .expect("every column that a typed statement reads has a type")
     }
 
     fn subquery_columns(&self, subquery_id: TableInternalId) -> Vec<ast::ValueType> {
@@ -841,7 +841,7 @@ fn assert_typed(expr: &Expr) {
         let name: &'static str = node.into();
         assert!(
             allowed,
-            "the typer of the dialect left the {name} node in a bound expression: {node}"
+            "the dialect's typer left the {name} node in a bound expression: {node}"
         );
         Ok(WalkControl::Continue)
     });
@@ -852,10 +852,10 @@ fn assert_typed(expr: &Expr) {
 fn query_free_aggregate(call: &Expr) -> Expr {
     let mut call = call.clone();
     let Expr::Typed(typed) = &mut call else {
-        unreachable!("an aggregate call of a dialect that types is an Aggregate node");
+        unreachable!("a typed aggregate call is an Aggregate node");
     };
     let ast::Typed::Aggregate { levels_up, .. } = &mut **typed else {
-        unreachable!("an aggregate call of a dialect that types is an Aggregate node");
+        unreachable!("a typed aggregate call is an Aggregate node");
     };
     *levels_up = 0;
     call

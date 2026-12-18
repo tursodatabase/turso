@@ -115,7 +115,7 @@ impl CollationSeq {
             Self::Type(ordering) => ordering.name().to_string(),
             Self::Dialect(ordering) => {
                 let function = ordering.order.compare;
-                let function = function.expect("an order of a dialect has a comparison function");
+                let function = function.expect("a dialect order has a comparison function");
                 format!("function {}", function.0)
             }
         }
@@ -134,7 +134,7 @@ impl CollationSeq {
             }
             (Self::Text(_), _, _) => lhs.cmp(&rhs),
             (Self::Dialect(_), _, _) => {
-                unreachable!("the comparison of a dialect can fail: see CollationSeq::try_compare")
+                unreachable!("a dialect comparison can fail: use CollationSeq::try_compare")
             }
         }
     }
@@ -183,7 +183,7 @@ impl CollationSeq {
             Self::Type(ordering) => return ordering.hash(value, hasher),
             Self::Text(collation) => collation,
             Self::Dialect(_) => {
-                unreachable!("no hash table has a key of a dialect: see CollationSeq::can_hash")
+                unreachable!("a hash table never has a dialect key: see CollationSeq::can_hash")
             }
         };
         const NULL_HASH: u8 = 0;
@@ -1474,7 +1474,7 @@ pub(crate) fn check_expr_collation(expr: &Expr, context: &ExprContext<'_, '_>) -
         | Expr::Unary(..)
         | Expr::Parameter(_) => Ok(()),
         Expr::Typed(_) | Expr::Unresolved(_) => unreachable!(
-            "the typer of a dialect checks the collations of its nodes, so this check does not see them"
+            "a typed dialect checks its own collations, so this check never sees its nodes"
         ),
         Expr::Array { .. } | Expr::Subscript { .. } => {
             unreachable!("Array and Subscript are desugared into function calls by the parser")

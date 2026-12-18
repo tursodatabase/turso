@@ -235,7 +235,7 @@ impl<'a> Comparison<'a> {
                 let typer = context.catalog().typer();
                 let key = key_operand(key, Some(typer));
                 let Some(key_type) = context.dialect_type(key)? else {
-                    unreachable!("a typed operator is in a statement of a dialect that types");
+                    unreachable!("a typed operator is in a typed statement");
                 };
                 let Some(search) =
                     typer.key_search(operator, input_collation, key_type, key_side)?
@@ -308,7 +308,7 @@ impl<'a> Comparison<'a> {
                 let typer = context.catalog().typer();
                 let type_of = |expr: &ast::Expr| -> Result<ast::ValueType> {
                     let Some(ty) = context.dialect_type(expr)? else {
-                        unreachable!("a typed operator is in a statement of a dialect that types");
+                        unreachable!("a typed operator is in a typed statement");
                     };
                     Ok(ty)
                 };
@@ -377,7 +377,7 @@ impl<'a> Comparison<'a> {
                 in_list_collation(self.lhs, values, context)
             })?)),
             Rhs::List(Values(ValueList::Dialect(_))) => {
-                unreachable!("an operator of the engine has a list of the engine")
+                unreachable!("an engine operator has an engine list")
             }
         }
     }

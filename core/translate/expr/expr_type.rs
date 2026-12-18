@@ -317,7 +317,7 @@ impl<'a> TypeEnv<'a> {
     pub(super) fn typer(&self) -> &dyn crate::dialect::DialectTyper {
         self.dialect()
             .typer(Some(self.schema()))
-            .expect("only a dialect with a typer has typed nodes")
+            .expect("only a typed dialect has typed nodes")
     }
 
     /// The function a custom type's operator calls.

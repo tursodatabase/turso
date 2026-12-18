@@ -626,7 +626,7 @@ pub(super) fn add_implied_column_equalities(
         // FIXME(pg-opfamily): this pass does not read typed comparisons, so the planner cannot
         // derive `a = c` from `a = b` and `b = c` (PostgreSQL's EquivalenceClass).
         resolver.typing.assert_untyped(
-            "a comparison of a statement with a typer is a typed node, not a comparison node of the engine",
+            "a typed statement's comparison is a typed node, not an SQLite comparison node",
         );
         if operator.as_ast_operator() != Some(ast::Operator::Equals) {
             continue;

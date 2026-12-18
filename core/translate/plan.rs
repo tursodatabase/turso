@@ -3662,7 +3662,7 @@ fn typed_query_output_columns(
                 .map(String::from)
             })
             // A typed dialect's parser or binding names each result column.
-            .expect("a result column of a dialect that types has a name");
+            .expect("a typed result column has a name");
         let mut column = Column::new(
             name,
             String::new(),

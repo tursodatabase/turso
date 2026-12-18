@@ -7739,7 +7739,7 @@ fn init_agg_payload(func: &AggFunc, payload: &mut crate::alloc::Vec<Value>) -> R
             payload.push(Value::Blob(crate::alloc::vec![]));
         }
         AggFunc::Dialect(_) => {
-            unreachable!("the code of the dialect keeps the state of its aggregate")
+            unreachable!("a dialect aggregate keeps its own state")
         }
         AggFunc::External(_) => {
             mark_unlikely();
@@ -8067,7 +8067,7 @@ fn update_agg_payload(
             *count = count.checked_add(1).or_overflow()?;
         }
         AggFunc::Dialect(_) => {
-            unreachable!("the code of the dialect keeps the state of its aggregate")
+            unreachable!("a dialect aggregate keeps its own state")
         }
         AggFunc::External(_) => {
             mark_unlikely();
@@ -8548,7 +8548,7 @@ fn finalize_agg_payload(
             }
         }
         AggFunc::Dialect(_) => {
-            unreachable!("the code of the dialect keeps the state of its aggregate")
+            unreachable!("a dialect aggregate keeps its own state")
         }
         AggFunc::External(_) => {
             mark_unlikely();
@@ -9578,7 +9578,7 @@ fn inverse_agg_payload(
             unreachable!("planner should reject moving-start frame over non-invertible {func}");
         }
         AggFunc::Dialect(_) => {
-            unreachable!("the code of the dialect keeps the state of its aggregate")
+            unreachable!("a dialect aggregate keeps its own state")
         }
         AggFunc::External(_) => {
             unreachable!("planner rejects moving-start frames over external aggregates");
@@ -9829,7 +9829,7 @@ fn op_agg_step_dialect(
         Register::Value(Value::Null) => {
             crate::dialect::DialectAggregateState(aggregate.code.start(&context)?)
         }
-        other => unreachable!("{other:?} is not the state of an aggregate of the dialect"),
+        other => unreachable!("{other:?} is not a dialect aggregate's state"),
     };
     let args = &state.registers[data.col..data.col + aggregate.site.arguments.len()];
     group.0.step(&context, args)?;
@@ -10113,7 +10113,7 @@ pub(super) fn op_agg_final(
         crate::turso_assert_eq!(
             acc_reg,
             dest_reg,
-            "the state of an aggregate of the dialect gives its value one time"
+            "a dialect aggregate's state gives its value once"
         );
         let context = crate::dialect::CallContext {
             site: &aggregate.site,
@@ -10127,7 +10127,7 @@ pub(super) fn op_agg_final(
             Register::Aggregate(AggContext::Dialect(mut group)) => group.0.finish(&context)?,
             // A group with no rows has the initial state.
             Register::Value(Value::Null) => aggregate.code.start(&context)?.finish(&context)?,
-            other => unreachable!("{other:?} is not the state of an aggregate of the dialect"),
+            other => unreachable!("{other:?} is not a dialect aggregate's state"),
         };
         value.check_length_limit()?;
         state.registers.set_value(dest_reg, value);

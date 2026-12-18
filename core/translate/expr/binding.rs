@@ -708,7 +708,7 @@ fn analyze_column_default(
 ) -> Result<Analyzed> {
     if !resolver.catalog.dialect.binds_names_at_create() {
         resolver.typing.assert_untyped(
-            "a dialect that types binds the DEFAULT of a column, because its typer converts the DEFAULT to the type of the column",
+            "a typed dialect binds a column DEFAULT to convert it to the column's type",
         );
         return Ok(Analyzed::default());
     }
@@ -1013,7 +1013,7 @@ fn analyze_names(
         let typing = resolver.typing.typed();
         crate::turso_assert!(
             resolver.catalog.dialect.binding_stops_at_first_error(),
-            "a dialect that types stops name binding at the first error"
+            "a typed dialect stops name binding at the first error"
         );
         bind_and_type(&mut binding, top_level_expr, scope, resolver, typing)?;
         let analyzed = Analyzed {

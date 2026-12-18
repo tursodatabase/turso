@@ -504,9 +504,9 @@ pub(super) fn check_index_key_column_type(
 ) -> crate::Result<()> {
     if column.value_type().is_none() {
         // Only SQLite tables have untyped columns, and a typed dialect cannot index them.
-        resolver.typing.assert_untyped(
-            "a statement with a typer makes an index key only on a column with a type of its dialect",
-        );
+        resolver
+            .typing
+            .assert_untyped("a typed statement makes index keys only on typed columns");
         // A column without a declared type holds values of any type.
         let Some((column_type, base_type)) =
             column_type_refs(column, table.is_strict, resolver.schema())
