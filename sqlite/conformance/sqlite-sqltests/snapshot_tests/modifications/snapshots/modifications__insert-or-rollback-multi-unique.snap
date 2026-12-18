@@ -30,9 +30,9 @@ addr  opcode         p1  p2  p3  p4             p5  comment
   13  NewRowid        2   2   0                  0  r[2]=rowid
   14  HaltIfNull   1299   0   4  items.sku       0  ROLLBACK
   15  HaltIfNull   1299   0   5  items.barcode   0  ROLLBACK
-  16  Affinity        3   4   0                  0  r[3..7] = D, B, B, B
-  17  NotExists       2  19   2                  0
-  18  Halt         1555   0   0  items.id        0  ROLLBACK
+  16  NotExists       2  18   2                  0
+  17  Halt         1555   0   0  items.id        0  ROLLBACK
+  18  Affinity        3   4   0                  0  r[3..7] = D, B, B, B
   19  Copy            5   8   0                  0  r[8]=r[5]
   20  Copy            2   9   0                  0  r[9]=r[2]
   21  Affinity        8   1   0                  0  r[8..9] = B

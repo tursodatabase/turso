@@ -25,10 +25,10 @@ addr  opcode         p1  p2  p3  p4                  p5  comment
    7  MustBeInt       2   0   0                       0
    8  Goto            0  10   0                       0
    9  NewRowid        0   2   0                       0  r[2]=rowid
-  10  Affinity        3   2   0                       0  r[3..5] = D, D
-  11  NotExists       0  14   2                       0
-  12  Copy            2   1   0                       0  r[1]=r[2]
-  13  Goto            0  17   0                       0
+  10  NotExists       0  13   2                       0
+  11  Copy            2   1   0                       0  r[1]=r[2]
+  12  Goto            0  17   0                       0
+  13  Affinity        3   2   0                       0  r[3..5] = D, D
   14  MakeRecord      3   2   5                       0  r[5]=mkrec(r[3..4])
   15  Insert          0   5   2  t                    8  intkey=r[2] data=r[5]
   16  Goto            0  34   0                       0

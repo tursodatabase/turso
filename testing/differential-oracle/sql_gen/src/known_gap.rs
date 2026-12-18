@@ -332,11 +332,12 @@ pub enum KnownGap {
     /// INDEX in another order after that index is gone. Avoided by not
     /// dropping such an index and by making such a new index non-unique.
     PermutedParentKeyIsMismatch,
-    /// #10744: in a STRICT table, Turso checks the column types of a row
-    /// before its INTEGER PRIMARY KEY conflict, so INSERT OR IGNORE of a
-    /// row whose key exists and whose other value has the wrong type fails
-    /// where SQLite skips the row. Avoided by not writing INSERT OR IGNORE
-    /// into STRICT tables.
+    /// In a STRICT table, UPDATE checks the column types of a row before
+    /// the conflict of its new INTEGER PRIMARY KEY, where INSERT and SQLite
+    /// check them after it. So UPDATE OR IGNORE of a row to a key that
+    /// exists, with another value of the wrong type, fails where SQLite
+    /// skips the row. Avoided by not writing UPDATE OR IGNORE into STRICT
+    /// tables.
     StrictTypeCheckBeforeRowidConflict,
     /// #9029 (and #7474 after a rollback): in MVCC mode, when Turso chooses
     /// the rowid of a new row, it chooses another rowid than SQLite. Turso

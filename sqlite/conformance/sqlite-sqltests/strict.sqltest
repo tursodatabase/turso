@@ -192,3 +192,48 @@ test strict-insert-before-trigger-type-error-before-not-null {
 expect error {
     cannot store TEXT value in INT column t10.a
 }
+
+# As in SQLite, the types of the row are checked after its rowid conflict, so
+# a row that the conflict skips or updates can have values of a wrong type.
+test strict-insert-rowid-conflict-before-type-check {
+    CREATE TABLE t11 (id INTEGER PRIMARY KEY, a INTEGER) STRICT;
+    INSERT INTO t11 VALUES (1, 1);
+    INSERT OR IGNORE INTO t11 VALUES (1, 'x');
+    INSERT INTO t11 VALUES (1, 2.5) ON CONFLICT (id) DO NOTHING;
+    INSERT INTO t11 VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET a = 7;
+    SELECT * FROM t11;
+}
+expect {
+    1|7
+}
+
+test strict-insert-rowid-on-conflict-ignore-before-type-check {
+    CREATE TABLE t14 (id INTEGER PRIMARY KEY ON CONFLICT IGNORE, a INTEGER) STRICT;
+    INSERT INTO t14 VALUES (1, 1);
+    INSERT INTO t14 VALUES (1, 'x');
+    SELECT * FROM t14;
+}
+expect {
+    1|1
+}
+
+# The types of the row are checked before its UNIQUE index conflicts.
+test strict-insert-type-check-before-unique-index-conflict {
+    CREATE TABLE t12 (id INTEGER PRIMARY KEY, k TEXT UNIQUE, a INTEGER) STRICT;
+    INSERT INTO t12 VALUES (1, 'k', 1);
+    INSERT OR IGNORE INTO t12 VALUES (2, 'k', 'x');
+}
+expect error {
+    cannot store TEXT value in INTEGER column t12.a
+}
+
+# A CHECK constraint reads the converted row, so the types of the row are
+# checked before its rowid conflict.
+test strict-insert-check-constraint-type-check-before-rowid-conflict {
+    CREATE TABLE t13 (id INTEGER PRIMARY KEY, a INTEGER CHECK (a > 0)) STRICT;
+    INSERT INTO t13 VALUES (1, 1);
+    INSERT OR IGNORE INTO t13 VALUES (1, 'x');
+}
+expect error {
+    cannot store TEXT value in INTEGER column t13.a
+}
