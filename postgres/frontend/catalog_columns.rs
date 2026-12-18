@@ -671,8 +671,8 @@ pub(crate) struct BuiltinCatalogCursor {
 }
 
 impl BuiltinCatalogCursor {
-    /// Loads the first row from `position` on that the key term can
-    /// accept. False when there is none.
+    /// Loads the next row from `position` that can match the key term.
+    /// False when there is none.
     fn load(&mut self) -> bool {
         while self.position < self.table.catalog.rows.len() {
             self.row.clear();
@@ -719,12 +719,9 @@ impl VirtualTableCursor for BuiltinCatalogCursor {
     }
 }
 
-/// The columns of the catalog with the oid `oid` on which a scan of the
-/// catalog skips rows for a term `column = value`, as positions in the
-/// visible columns of its `CREATE TABLE` statement `schema`. A column is
-/// one when it is the first key column of an index of the catalog in the
-/// built-in rows of pg_index, and holds integers (`inputs`). A relation that
-/// is no catalog, such as a view, has no index and so no such column.
+/// Returns the integer columns that lead an index of the catalog `oid` in pg_index, as
+/// positions in the visible columns of `schema`. A scan skips rows on an `=` with one of them.
+/// Example: `pg_attribute_relid_attnum_index` makes `attrelid` one. A view has none.
 pub(crate) fn key_columns(oid: Option<i64>, schema: &str, inputs: &[ColumnInput]) -> Arc<[usize]> {
     let Some(oid) = oid else {
         return Arc::new([]);
@@ -742,8 +739,7 @@ pub(crate) fn key_columns(oid: Option<i64>, schema: &str, inputs: &[ColumnInput]
                 .iter()
                 .find(|row| i64::from(row.attrelid) == oid && row.attnum == attnum)
                 .expect("the key column of a catalog index is a column of the catalog");
-            // A relation that the frontend serves without this column has
-            // no use for the index.
+            // The frontend can serve a catalog without some of its columns.
             names.iter().position(|name| name == attribute.attname)
         })
         .filter(|&column| inputs[column].integer.is_some())
@@ -753,13 +749,9 @@ pub(crate) fn key_columns(oid: Option<i64>, schema: &str, inputs: &[ColumnInput]
     keys.into()
 }
 
-/// The plan of a scan of a catalog whose key columns are `keys` (see
-/// [key_columns]). The scan skips rows with the first usable `=` term on a
-/// key column: it gets the other operand of the term as its argument, and
-/// `idx_num` is the position of the column plus 1. It does not omit the
-/// term, so the engine still tests the term on each row that the scan
-/// gives. The scan still reads each row of the catalog, and only gives the
-/// engine fewer rows, so the estimates stay those of a full scan.
+/// Plans a scan that skips rows on the first usable `=` on a column of `keys`.
+/// `idx_num` is `-(column + 1)` and the other operand is the one argument. The prefix plans
+/// of the stored overlays use 0 and up. The term is not omitted, so core tests each row.
 pub(crate) fn key_scan_info(
     keys: &[usize],
     constraints: &[ConstraintInfo],
@@ -772,7 +764,7 @@ pub(crate) fn key_scan_info(
             && keys.contains(&(constraint.column_index as usize))
     });
     IndexInfo {
-        idx_num: key.map_or(0, |key| constraints[key].column_index as i32 + 1),
+        idx_num: key.map_or(0, |key| -(constraints[key].column_index as i32 + 1)),
         idx_str: None,
         order_by_consumed: false,
         estimated_cost,
@@ -786,55 +778,84 @@ pub(crate) fn key_scan_info(
     }
 }
 
-/// The term `column = value` with which a scan skips rows (see
-/// [key_scan_info]).
+/// The `column = argument` term of a scan that [key_scan_info] planned.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct KeyFilter {
-    column: usize,
-    value: i64,
-    /// The integers that the stored form of the column holds unchanged
-    /// (see [ColumnInput::stored]).
+    pub(crate) column: usize,
+    key: Key,
+    /// The integers that [ColumnInput::stored] returns unchanged.
     range: (i64, i64),
 }
 
 impl KeyFilter {
-    /// The filter of a scan that the engine starts with `idx_num` and
-    /// `args`. None when the scan has no key term, or when the argument is
-    /// not an integer, such as NULL: the scan then gives each row, and the
-    /// engine decides.
+    /// None when the plan `idx_num` has no key term.
     pub(crate) fn of_scan(inputs: &[ColumnInput], idx_num: i32, args: &[Value]) -> Option<Self> {
-        let column = usize::try_from(idx_num).ok()?.checked_sub(1)?;
-        let Some(Value::Numeric(Numeric::Integer(value))) = args.first() else {
-            return None;
+        let column = usize::try_from(-i64::from(idx_num)).ok()?.checked_sub(1)?;
+        let [value] = args else {
+            panic!("a key scan has one argument, not {}", args.len());
         };
         let range = inputs[column]
             .integer
             .expect("a key column of a catalog holds integers");
         Some(Self {
             column,
-            value: *value,
+            key: key_of(value),
             range,
         })
     }
 
-    /// Whether the term can be true for the row `row`, whose values are as
-    /// a built-in row holds them. The planner gives a typed term as an `=`
-    /// constraint only when its operator is the equality of a btree
-    /// operator family for the type of the column (`key_search` of the
-    /// typer), and an `=` of the engine compares two integers by their
-    /// value. Either is true only for two equal integers. So the row is
-    /// skipped only when its cell is an integer that the stored form keeps
-    /// unchanged and that differs from the argument. For each other cell
-    /// the engine decides.
+    /// False only when the term cannot be true for `row`. Core tests the rows that it keeps.
+    /// The typer gives a scan a typed `=` only for a btree equality (`key_search`), which is
+    /// true for two integers only when they are equal.
+    /// Example: `a.attrelid = c.oid` skips the pg_attribute rows of the other tables.
     pub(crate) fn may_match(&self, row: &[Value]) -> bool {
+        let value = match self.key {
+            Key::Value(value) => value,
+            Key::NoRow => return false,
+            Key::AnyRow => return true,
+        };
         match row.get(self.column) {
             Some(Value::Numeric(Numeric::Integer(cell)))
                 if (self.range.0..=self.range.1).contains(cell) =>
             {
-                *cell == self.value
+                *cell == value
             }
             _ => true,
         }
+    }
+}
+
+/// The rows that a key lookup or a key scan reads for one argument (see [key_of]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Key {
+    /// The rows whose key column has this value.
+    Value(i64),
+    /// No row: no integer is equal to the value.
+    NoRow,
+    /// Any row. Core compares each row with the value.
+    AnyRow,
+}
+
+/// Returns the rows that an `=` on an integer key column can match for `value`.
+/// NULL and a real with a fraction match no row. Text or blob can match after core converts
+/// it, so it reads all rows. Example: `WHERE oid = NULL` reads no row.
+pub(crate) fn key_of(value: &Value) -> Key {
+    match value {
+        Value::Null => Key::NoRow,
+        Value::Numeric(Numeric::Integer(integer)) => Key::Value(*integer),
+        Value::Numeric(Numeric::Float(real)) => {
+            let real = f64::from(*real);
+            // -2^63 and 2^63 are exact as f64. Every real in this range
+            // that has no fraction is an i64.
+            if real.fract() == 0.0
+                && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&real)
+            {
+                Key::Value(real as i64)
+            } else {
+                Key::NoRow
+            }
+        }
+        Value::Text(_) | Value::Blob(_) => Key::AnyRow,
     }
 }
 

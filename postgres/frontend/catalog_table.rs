@@ -40,9 +40,10 @@
 //! A lookup by the key of a catalog, which is its `oid` or the columns of a
 //! unique index of PostgreSQL, reads only the matching rows of each source:
 //! the built-in rows are found by binary search, and the stored rows by the
-//! index of the table. The cursor reads the stored table with a statement of
-//! the engine that runs inside the statement that reads the catalog, on the
-//! same connection, so it sees the same transaction.
+//! index of the table. An `=` on the first column of another index, such as
+//! `pg_index.indrelid`, reads the stored rows by that index and skips the built-in rows that
+//! differ. The cursor reads the stored table with an internal statement on the same
+//! connection, so it sees the same transaction.
 
 use std::num::NonZero;
 use std::ops::Range;
@@ -54,8 +55,8 @@ use turso_core::native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModul
 use turso_core::schema::{BTreeTable, Column, Schema};
 use turso_core::types::{IOCompletions, IOResultOr};
 use turso_core::{
-    Completion, Connection, IOResult, Insn, LimboError, NamespaceId, Numeric, OpenOptions,
-    ProgramBuilder, Result, Statement, StepResult, Value,
+    Completion, Connection, IOResult, Insn, LimboError, NamespaceId, OpenOptions, ProgramBuilder,
+    Result, Statement, StepResult, Value,
 };
 use turso_ext::{
     ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode,
@@ -68,7 +69,10 @@ use turso_pg_catalog::{
 };
 use turso_sqlite::SqliteDialect;
 
-use crate::catalog_columns::{catalog_schema, stored_table_sql, typed_columns, ColumnInput};
+use crate::catalog_columns::{
+    catalog_schema, key_columns, key_of, key_scan_info, stored_table_sql, typed_columns,
+    ColumnInput, Key, KeyFilter,
+};
 use crate::catalog_writer::CatalogWriter;
 use crate::error::sqlstate_error;
 use crate::schema_init::TableInit;
@@ -209,8 +213,10 @@ pub(crate) struct Catalog {
     create_sql: Vec<String>,
     /// At position `n`, the query that reads the stored rows whose first
     /// `n` key columns are equal to the parameters. Position 0 reads all
-    /// rows.
+    /// rows. After those, one query for each column of `scan_keys`.
     select_sql: Vec<String>,
+    /// The integer columns that lead an index of the catalog ([key_columns]).
+    scan_keys: Arc<[usize]>,
     /// Whether a stored row belongs to a relation that the schema does not have
     /// yet. The overlay hides such rows. None when a catalog has none.
     unpublished: Option<fn(&Schema, &[Value]) -> bool>,
@@ -235,7 +241,9 @@ impl Catalog {
             "{} has a type for each column",
             C::NAME
         );
-        let inputs = ColumnInput::of_schema(&catalog_schema(C::NAME));
+        let schema = catalog_schema(C::NAME);
+        let inputs = ColumnInput::of_schema(&schema);
+        let scan_keys = key_columns(Some(i64::from(C::OID)), &schema, &inputs);
         let key = C::ROWS.key_columns();
         assert!(
             key.len() <= TOMBSTONE_KEY_COLUMNS,
@@ -258,8 +266,10 @@ impl Catalog {
             .collect();
         let select_list = columns.join(", ");
         let select_sql = (0..=key.len())
-            .map(|prefix| {
-                let condition: Vec<String> = key[..prefix]
+            .map(|prefix| &key[..prefix])
+            .chain(scan_keys.iter().map(std::slice::from_ref))
+            .map(|equal_columns| {
+                let condition: Vec<String> = equal_columns
                     .iter()
                     .enumerate()
                     .map(|(position, &column)| format!("{} = ?{}", columns[column], position + 1))
@@ -281,6 +291,7 @@ impl Catalog {
             deletable: Vec::new(),
             create_sql,
             select_sql,
+            scan_keys,
             unpublished: None,
             derived: None,
         };
@@ -578,12 +589,14 @@ impl VirtualTable for CatalogVTab {
             filter: Filter::Idle,
             current: Current::Done,
             row: Vec::new(),
+            key: None,
         })
     }
 
     /// Uses equalities on the first columns of the key to read only the
     /// rows with these key values. `idx_num` is the number of key columns
     /// with an equality, and the arguments are their values in key order.
+    /// Without one, it uses an `=` on a scan key ([key_scan_info]).
     ///
     /// The constraints are not omitted: the cursor can return rows that do
     /// not match, for example when a value is text, and VDBE then compares
@@ -614,13 +627,19 @@ impl VirtualTable for CatalogVTab {
             constraint_usages[position].argv_index = Some(prefix as u32);
         }
         let rows = self.0.rows.len();
-        let (estimated_cost, estimated_rows) = if prefix > 0 && prefix == key.len() {
-            (1.0, 1)
-        } else if prefix > 0 {
-            (10.0, 10)
-        } else {
+        if prefix == 0 {
             // The stored table adds rows that no estimate knows.
-            (rows as f64, u32::try_from(rows).unwrap_or(u32::MAX - 1))
+            return Ok(key_scan_info(
+                &self.0.scan_keys,
+                constraints,
+                rows as f64,
+                u32::try_from(rows).unwrap_or(u32::MAX - 1),
+            ));
+        }
+        let (estimated_cost, estimated_rows) = if prefix == key.len() {
+            (1.0, 1)
+        } else {
+            (10.0, 10)
         };
         Ok(IndexInfo {
             idx_num: prefix as i32,
@@ -716,25 +735,45 @@ struct CatalogCursor {
     current: Current,
     /// The current row, without `tableoid`.
     row: Vec<Value>,
+    /// The `=` term of a key scan ([key_scan_info]). None for a lookup by key prefix.
+    key: Option<KeyFilter>,
 }
 
 impl VirtualTableCursor for CatalogCursor {
     fn filter(&mut self, args: &[Value], _idx_str: Option<&str>, idx_num: i32) -> IOResultOr<bool> {
         if self.filter == Filter::Idle {
-            let key_len = self.catalog.key().len();
-            let prefix_len = usize::try_from(idx_num).unwrap_or(usize::MAX);
-            if prefix_len > key_len || args.len() != prefix_len {
-                return Err(LimboError::InternalError(format!(
-                    "{} has no plan {idx_num} with {} arguments",
-                    self.catalog.name(),
-                    args.len()
-                ))
-                .into());
-            }
-            let mut prefix = Vec::with_capacity(prefix_len);
+            self.key = KeyFilter::of_scan(&self.catalog.inputs, idx_num, args);
+            let catalog = self.catalog;
+            let key = catalog.key();
+            let (query, columns) = match self.key {
+                Some(filter) => {
+                    let position = catalog
+                        .scan_keys
+                        .iter()
+                        .position(|&column| column == filter.column)
+                        .expect("a key scan is on a scan key of the catalog");
+                    (
+                        key.len() + 1 + position,
+                        std::slice::from_ref(&catalog.scan_keys[position]),
+                    )
+                }
+                None => {
+                    let prefix_len = usize::try_from(idx_num).unwrap_or(usize::MAX);
+                    if prefix_len > key.len() || args.len() != prefix_len {
+                        return Err(LimboError::InternalError(format!(
+                            "{} has no plan {idx_num} with {} arguments",
+                            catalog.name(),
+                            args.len()
+                        ))
+                        .into());
+                    }
+                    (prefix_len, &key[..prefix_len])
+                }
+            };
+            let mut values = Vec::with_capacity(args.len());
             for arg in args {
                 match key_of(arg) {
-                    Key::Value(value) => prefix.push(value),
+                    Key::Value(value) => values.push(value),
                     Key::NoRow => {
                         self.current = Current::Done;
                         self.row.clear();
@@ -744,7 +783,14 @@ impl VirtualTableCursor for CatalogCursor {
                     Key::AnyRow => break,
                 }
             }
-            self.filter = self.start(&prefix)?;
+            // A text or blob argument stops the lookup at the key columns before it.
+            // A key scan then reads all rows. Example: `oid = 'x'` in a statement of the SQLite dialect.
+            let (query, columns) = if values.len() == columns.len() {
+                (query, columns)
+            } else {
+                (values.len(), &key[..values.len()])
+            };
+            self.filter = self.start(query, columns, &values)?;
         }
         if self.filter == Filter::ReadingTombstones {
             if let IOResult::IO(completions) = self.read_tombstones()? {
@@ -789,9 +835,16 @@ impl VirtualTableCursor for CatalogCursor {
 }
 
 impl CatalogCursor {
-    /// Starts a filter that reads the rows whose key starts with `prefix`.
-    /// Returns the first step of the filter.
-    fn start(&mut self, prefix: &[i64]) -> Result<Filter> {
+    /// Starts reading the rows whose `columns` have `values`, with the
+    /// stored rows from `Catalog::select_sql[query]`.
+    fn start(&mut self, query: usize, columns: &[usize], values: &[i64]) -> Result<Filter> {
+        // A key prefix is a range of the built-in rows. A scan reads them
+        // all, and `advance` skips the rows that cannot match.
+        let prefix = if query <= self.catalog.key().len() {
+            values
+        } else {
+            &[]
+        };
         self.builtin = self.catalog.rows.key_range(prefix);
         self.active = None;
         self.deleted.clear();
@@ -800,11 +853,10 @@ impl CatalogCursor {
             .derived
             .map_or_else(Vec::new, |derived| derived(&self.conn));
         // Derived rows have integer keys, like stored rows.
-        let key = self.catalog.key();
         derived.retain(|row| {
-            prefix
+            values
                 .iter()
-                .zip(key)
+                .zip(columns)
                 .all(|(value, &column)| row[column].as_int() == Some(*value))
         });
         self.derived = derived.into_iter().enumerate();
@@ -832,7 +884,7 @@ impl CatalogCursor {
         }
         // Core reads the overlay only while the stored table exists, so
         // the statement finds it.
-        let slot = &mut self.statements[prefix.len()];
+        let slot = &mut self.statements[query];
         let statement = match slot {
             Some(statement) => {
                 statement.reset()?;
@@ -840,14 +892,14 @@ impl CatalogCursor {
             }
             None => slot.insert(
                 self.conn
-                    .prepare_internal(&self.catalog.select_sql[prefix.len()])?,
+                    .prepare_internal(&self.catalog.select_sql[query])?,
             ),
         };
-        for (position, value) in prefix.iter().enumerate() {
+        for (position, value) in values.iter().enumerate() {
             let index = NonZero::new(position + 1).expect("a parameter index is at least 1");
             statement.bind_at(index, Value::from_i64(*value))?;
         }
-        self.active = Some(prefix.len());
+        self.active = Some(query);
         Ok(if reads_tombstones {
             Filter::ReadingTombstones
         } else {
@@ -891,12 +943,13 @@ impl CatalogCursor {
     /// the read of the stored row.
     fn advance(&mut self) -> IOResultOr<bool> {
         let deleted = &self.deleted;
-        if let Some(index) = self.builtin.find(|index| !deleted.contains(index)) {
+        while let Some(index) = self.builtin.find(|index| !deleted.contains(index)) {
             self.row.clear();
             self.catalog.rows.row(index, &mut ValueRow(&mut self.row));
-
-            self.current = Current::Builtin(index);
-            return Ok(IOResult::Done(true));
+            if self.key.is_none_or(|key| key.may_match(&self.row)) {
+                self.current = Current::Builtin(index);
+                return Ok(IOResult::Done(true));
+            }
         }
         if let Some((index, row)) = self.derived.next() {
             self.row = row;
@@ -958,40 +1011,6 @@ fn completions_of(statement: &mut Statement, result: StepResult) -> Result<IOCom
         StepResult::Row | StepResult::Done => {
             unreachable!("the caller handles a row and the end")
         }
-    }
-}
-
-/// What the argument of a lookup asks for.
-enum Key {
-    /// The rows whose key column has this value.
-    Value(i64),
-    /// No row: no integer is equal to the value.
-    NoRow,
-    /// Any row. VDBE compares each row with the value.
-    AnyRow,
-}
-
-/// The integer that `value` can be equal to. A key column is an integer,
-/// which is equal only to an integer, or to a real with the same value. A
-/// text or blob value can be equal after the comparison converts it, so the
-/// cursor then reads all rows from this column on and VDBE decides.
-fn key_of(value: &Value) -> Key {
-    match value {
-        Value::Null => Key::NoRow,
-        Value::Numeric(Numeric::Integer(integer)) => Key::Value(*integer),
-        Value::Numeric(Numeric::Float(real)) => {
-            let real = f64::from(*real);
-            // -2^63 and 2^63 are exact as f64. Every real in this range
-            // that has no fraction is an i64.
-            if real.fract() == 0.0
-                && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&real)
-            {
-                Key::Value(real as i64)
-            } else {
-                Key::NoRow
-            }
-        }
-        Value::Text(_) | Value::Blob(_) => Key::AnyRow,
     }
 }
 

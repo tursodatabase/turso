@@ -22,6 +22,8 @@ test catalog-key-scan-of-an-oid-join {
     SELECT count(*) FROM pg_class c LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 WHERE c.relname IN ('ka', 'kb');
     SELECT c.relname FROM pg_class c WHERE c.relname IN ('ka', 'kb') AND (SELECT count(*) FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0) = 2;
     SELECT i.relname FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_class t ON t.oid = x.indrelid WHERE t.relname = 'ka';
+    SELECT con.conname FROM pg_class c JOIN pg_constraint con ON con.conrelid = c.oid WHERE c.relname = 'ka' ORDER BY 1;
+    SELECT t.relname, count(*) FROM pg_class t JOIN pg_index x ON x.indrelid = t.oid WHERE t.relname IN ('ka', 'kb') GROUP BY t.relname;
 }
 expect {
     ka|2
@@ -33,6 +35,9 @@ expect {
     5
     ka
     ka_pkey
+    ka_id_not_null
+    ka_pkey
+    ka|1
 }
 
 @setup key-tables
@@ -42,6 +47,7 @@ test catalog-key-scan-of-a-reg-value {
     SELECT count(*) FROM kr JOIN pg_attribute a ON a.attrelid = kr.r WHERE a.attnum > 0;
     SELECT kr.t, (SELECT c.relname FROM pg_class c WHERE c.oid = kr.r) FROM kr ORDER BY kr.t NULLS FIRST;
     SELECT DISTINCT p.proname FROM pg_aggregate g JOIN pg_proc p ON p.oid = g.aggfnoid WHERE p.proname = 'count';
+    SELECT count(*) FROM pg_constraint WHERE conrelid = 'ka'::regclass;
 }
 expect {
     3
@@ -51,6 +57,7 @@ expect {
     kb|kb
     nope|kb
     count
+    2
 }
 
 @setup key-tables
@@ -78,11 +85,17 @@ test catalog-key-scan-of-a-null-argument {
     SELECT count(*) FROM pg_attribute WHERE attrelid = NULL::oid;
     SELECT count(*) FROM pg_attribute a WHERE a.attrelid = (SELECT NULL::oid);
     SELECT count(*) FROM (VALUES (NULL::oid), ('kb'::regclass::oid)) v(o) JOIN pg_attribute a ON a.attrelid = v.o WHERE a.attnum > 0;
+    SELECT count(*) FROM pg_constraint WHERE conrelid = NULL::oid;
+    SELECT kr.t, (SELECT count(*) FROM pg_index x WHERE x.indrelid = kr.r) FROM kr ORDER BY kr.t NULLS FIRST;
 }
 expect {
     0
     0
     3
+    0
+    |0
+    kb|0
+    nope|0
 }
 
 @setup key-tables
@@ -90,12 +103,14 @@ test catalog-key-scan-of-a-text-cast {
     SELECT count(*) FROM pg_attribute WHERE attrelid = ('kb'::regclass::oid::text)::oid AND attnum > 0;
     SELECT kr.t, (SELECT count(*) FROM pg_attribute a WHERE a.attrelid = kr.t::regclass AND a.attnum > 0) FROM kr WHERE kr.t <> 'nope' OR kr.t IS NULL ORDER BY kr.t NULLS FIRST;
     SELECT count(*) FROM pg_class c JOIN pg_attribute a ON a.attrelid::text = c.oid::text WHERE c.relname = 'kb' AND a.attnum > 0;
+    SELECT count(*) FROM pg_constraint WHERE conrelid = ('ka'::regclass::oid::text)::oid;
 }
 expect {
     3
     |0
     kb|3
     3
+    2
 }
 
 @setup key-tables
@@ -104,8 +119,10 @@ test catalog-key-scan-of-an-oid-that-no-object-has {
     SELECT count(*) FROM pg_attribute WHERE attrelid = -1;
     SELECT count(*) FROM pg_attribute WHERE attrelid = 999999;
     SELECT count(*) FROM pg_class WHERE oid = 0;
+    SELECT count(*) FROM pg_constraint WHERE conrelid = 4294967295;
 }
 expect {
+    0
     0
     0
     0
