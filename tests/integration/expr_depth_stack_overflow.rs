@@ -494,6 +494,77 @@ fn fk_action_chain_over_the_trigger_depth_limit_is_an_error_also_when_no_row_get
     assert_eq!(rows, 0);
 }
 
+/// Core checks the trigger depth when it compiles the body of a trigger. As
+/// for the other errors of a body, the statement gives this error where it
+/// calls the body, so an error that the statement finds before this place
+/// comes first. Here the values of the row come before the call of the
+/// BEFORE INSERT trigger tr0, which starts a chain past the limit. SQLite
+/// gives the same error: it fails at the limit only when a row gets there.
+#[test]
+fn row_error_comes_before_the_error_of_a_trigger_chain_past_the_depth_limit() {
+    let mut setup = trigger_chain(MAX_TRIGGER_DEPTH + 1);
+    setup[MAX_TRIGGER_DEPTH + 2] =
+        "CREATE TRIGGER tr0 BEFORE INSERT ON t0 BEGIN INSERT INTO t1 VALUES (NEW.x); END"
+            .to_string();
+    let (result, rows) = run_then_count(
+        WORKER_STACK,
+        setup,
+        "INSERT INTO t0 VALUES ((1, 2))",
+        "SELECT count(*) FROM t0".to_string(),
+    );
+    assert_eq!(result.unwrap_err().to_string(), "row value misused");
+    assert_eq!(rows, 0);
+}
+
+/// A statement fails where it calls the first trigger body that does not
+/// compile, so core does not compile the bodies of the triggers that fire
+/// after this one. In a tree of triggers, these bodies would compile again at
+/// each level: a tree 40 levels deep would compile 2^40 bodies.
+#[test]
+fn trigger_tree_with_a_body_that_does_not_compile_fails_at_once() {
+    let (done, finished) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let outcome = run_then_count(
+            WORKER_STACK,
+            trigger_tree_with_a_bad_leaf(40),
+            "INSERT INTO t0 VALUES (1)",
+            "SELECT count(*) FROM t0".to_string(),
+        );
+        let _ = done.send(());
+        outcome
+    });
+    // The channel also disconnects when the thread panics. join() then
+    // passes the panic on.
+    if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+        finished.recv_timeout(std::time::Duration::from_secs(60))
+    {
+        panic!("the INSERT did not fail within 60 seconds");
+    }
+    let (result, rows) = handle.join().unwrap();
+    assert_eq!(result.unwrap_err().to_string(), "no such table: nosuch");
+    assert_eq!(rows, 0);
+}
+
+/// Statements that make a tree of triggers `levels` levels deep: an insert
+/// into `t<i>` fires the triggers `a<i>` and `b<i>`, which both insert into
+/// `t<i + 1>`. An insert into the last table fires `z`, whose body does not
+/// compile, because the table that it names does not exist.
+fn trigger_tree_with_a_bad_leaf(levels: usize) -> Vec<String> {
+    let tables = (0..=levels).map(|i| format!("CREATE TABLE t{i}(x)"));
+    let tree = (0..levels).flat_map(|i| {
+        ["a", "b"].map(|name| {
+            format!(
+                "CREATE TRIGGER {name}{i} AFTER INSERT ON t{i} BEGIN INSERT INTO t{} VALUES (NEW.x); END",
+                i + 1
+            )
+        })
+    });
+    let leaf = format!(
+        "CREATE TRIGGER z AFTER INSERT ON t{levels} BEGIN INSERT INTO nosuch VALUES (NEW.x); END"
+    );
+    tables.chain(tree).chain(std::iter::once(leaf)).collect()
+}
+
 /// Statements that make a chain of `actions` foreign key actions: the key of
 /// each table `t<i>` refers to the key of `t<i - 1>` with ON DELETE CASCADE,
 /// so a delete from `t0` cascades through the chain.

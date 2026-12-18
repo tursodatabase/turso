@@ -23,7 +23,7 @@ use crate::translate::emitter::new_values::emit_converted_value;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::expr_type::column_custom_type_names;
 use crate::translate::expr::BindScope;
-use crate::translate::plan::QueryDestination;
+use crate::translate::plan::{ColumnMask, QueryDestination};
 use crate::translate::select::translate_select;
 use crate::translate::subprogram::{build_subprogram, BuiltSubprogram};
 use crate::translate::{new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts};
@@ -31,7 +31,7 @@ use crate::util::{visit_expr_with_subqueries_mut, visit_stmt_mut};
 use crate::vdbe::insn::Insn;
 use crate::{Connection, QueryMode, Result};
 
-use super::{new_row_column, resolve_row_reference, BodySettings, TriggerContext, TriggerRow};
+use super::{new_row_column, resolve_row_reference, BodySettings, FiringStatement, TriggerRow};
 
 /// Writes the body of one trigger into a subprogram. Each `append_` call adds
 /// code after the code that is already there, so the order of the calls is
@@ -51,6 +51,8 @@ pub(super) struct TriggerBodyBuilder<'a> {
     /// hold decoded values, so they say which custom type they hold.
     column_types: Vec<Option<Box<ast::Type>>>,
     inputs: BodyInputs,
+    /// The columns of NEW that the body assigns.
+    assigned_new_columns: ColumnMask,
     conflict_override: Option<ast::ResolveType>,
     database: Option<ast::Name>,
     /// Whether code of the body can raise an error that undoes the firing
@@ -62,11 +64,9 @@ pub(super) struct TriggerBodyBuilder<'a> {
 }
 
 impl<'a> TriggerBodyBuilder<'a> {
-    /// Starts the body of `trigger`, which a statement fires for the rows of
-    /// `ctx`, with the `settings` of the program of the statement. `depth` is
-    /// the nesting level of the body. The body finds an unqualified table in
-    /// `namespace`, the namespace of the table of the trigger, or in the temp
-    /// database for a temp trigger.
+    /// Starts the body of `trigger`, which `statement` fires, with the
+    /// `settings` of the program of the statement. `depth` is the nesting
+    /// level of the body.
     ///
     /// This function is not inlined, so that the forked [Resolver] and the
     /// other values that it makes are not in the frame of its caller while the
@@ -77,10 +77,10 @@ impl<'a> TriggerBodyBuilder<'a> {
         resolver: &Resolver<'a>,
         settings: &'a BodySettings,
         trigger: &'a Arc<Trigger>,
-        ctx: &'a TriggerContext,
-        namespace: NamespaceRef,
+        statement: &FiringStatement<'a>,
         depth: usize,
     ) -> Result<Box<Self>> {
+        let namespace = statement.namespace;
         // A statement of a trigger in an attached database writes an
         // unqualified table of that database. A trigger in the main or the
         // temp database keeps the name unqualified, so that the name finds a
@@ -128,11 +128,11 @@ impl<'a> TriggerBodyBuilder<'a> {
             },
         )?;
         // The triggers that the body fires take the same conflict resolution.
-        if let Some(override_conflict) = ctx.override_conflict {
-            body_program.set_trigger_conflict_override(override_conflict);
+        if let Some(conflict_override) = statement.conflict_override {
+            body_program.set_trigger_conflict_override(conflict_override);
         }
         body_program.prologue();
-        let table = &ctx.table;
+        let table = statement.table;
         Ok(Box::new(Self {
             program: body_program,
             resolver: resolver.fork_for_trigger_body(trigger_namespace, trigger.name.clone()),
@@ -146,10 +146,11 @@ impl<'a> TriggerBodyBuilder<'a> {
             ),
             inputs: BodyInputs::new(
                 table,
-                ctx.new_registers.is_some(),
-                ctx.old_registers.is_some(),
+                statement.has_row(TriggerRow::New),
+                statement.has_row(TriggerRow::Old),
             ),
-            conflict_override: ctx.override_conflict,
+            assigned_new_columns: ColumnMask::default(),
+            conflict_override: statement.conflict_override,
             database,
             may_abort: false,
         }))
@@ -277,6 +278,7 @@ impl<'a> TriggerBodyBuilder<'a> {
             index: parameter,
             src: value_reg,
         });
+        self.assigned_new_columns.set(index)?;
         self.may_abort |= self.program.may_abort();
         Ok(())
     }
@@ -325,6 +327,7 @@ impl<'a> TriggerBodyBuilder<'a> {
             resolver,
             connection,
             inputs,
+            assigned_new_columns,
             may_abort,
             ..
         } = *self;
@@ -334,16 +337,19 @@ impl<'a> TriggerBodyBuilder<'a> {
         Ok(CompiledTriggerBody {
             subprogram: build_subprogram(program, may_abort, connection, "trigger subprogram")?,
             reads: RowReads(inputs.reads),
+            assigned_new_columns,
         })
     }
 }
 
-/// A compiled trigger body and the columns of NEW and OLD that it reads.
-/// Only [TriggerBodyBuilder::build] makes one.
+/// A compiled trigger body, the columns of NEW and OLD that it reads, and the
+/// columns of NEW that it assigns. Only [TriggerBodyBuilder::build] makes one.
 pub(super) struct CompiledTriggerBody {
     subprogram: BuiltSubprogram,
     /// The columns of NEW and OLD that the body reads: its inputs.
     reads: RowReads,
+    /// The columns of NEW that the body assigns: its outputs.
+    assigned_new_columns: ColumnMask,
 }
 
 impl CompiledTriggerBody {
@@ -353,6 +359,10 @@ impl CompiledTriggerBody {
 
     pub(super) fn reads(&self) -> &RowReads {
         &self.reads
+    }
+
+    pub(super) fn assigned_new_columns(&self) -> &ColumnMask {
+        &self.assigned_new_columns
     }
 }
 

@@ -21,7 +21,7 @@ use super::{
         TableReferences,
     },
     planner::TableMask,
-    trigger_exec::{get_triggers_including_temp, has_triggers_including_temp},
+    trigger_exec::has_triggers_including_temp,
     window::WindowMetadata,
 };
 use crate::alloc::{TryClone, TursoIteratorExt};
@@ -40,7 +40,7 @@ use crate::statement::StatementOrigin;
 use crate::translate::expr::expr_type::{column_type, BuiltinType, ExprType};
 use crate::translate::fkeys::FkActionCompileStack;
 use crate::translate::plan::ColumnMask;
-use crate::translate::trigger_exec::TriggerBodies;
+use crate::translate::trigger_exec::{TriggerBodies, TriggerFactory};
 use crate::vdbe::{
     affinity::Affinity,
     builder::{
@@ -668,6 +668,14 @@ impl<'a> Resolver<'a> {
             .borrow()
             .as_ref()
             .and_then(|scope| scope.column_type_str(column))
+    }
+
+    /// A new trigger factory for the statement that this resolver compiles.
+    /// A body compiles with a fork of this resolver (see
+    /// [Self::fork_for_trigger_body]), so the statements of the body get their
+    /// factories from the fork.
+    pub(super) fn triggers(&self) -> TriggerFactory<'_> {
+        TriggerFactory::new(self)
     }
 
     /// A fork that compiles the body of the trigger `trigger_name`. It
