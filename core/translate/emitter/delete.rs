@@ -1,5 +1,5 @@
 use super::{emit_columns_and_dependencies, emit_preupdate, Resolver, Result, TranslateCtx};
-use crate::ast::{TableInternalId, TriggerEvent};
+use crate::ast::{ResolveType, TableInternalId, TriggerEvent};
 use crate::data_change_hooks::RowChange;
 use crate::namespace::NamespaceRef;
 use crate::{
@@ -1190,26 +1190,6 @@ fn delete_firing_statement(
     }
 }
 
-/// Whether a DELETE of a row of `table` fires triggers. The DELETE that DROP
-/// TABLE runs does not fire them.
-pub(in crate::translate) fn delete_fires_triggers(
-    program: &ProgramBuilder,
-    resolver: &Resolver,
-    namespace: NamespaceRef,
-    table: &BTreeTable,
-    connection: &Connection,
-) -> bool {
-    !program.flags.deletes_rows_of_dropped_table()
-        && has_triggers_including_temp(
-            resolver,
-            namespace,
-            TriggerEvent::Delete,
-            None,
-            table,
-            connection,
-        )
-}
-
 /// The indexes of `table_name` that a DELETE of its rows writes.
 ///
 /// The DELETE that DROP TABLE runs writes no index of the table when no
@@ -1279,15 +1259,18 @@ fn emit_deleted_row(
 /// row's entries from the indexes in `index_cursors`, writes the CDC record
 /// of the delete, deletes the btree row itself, and, when foreign keys are
 /// enabled, prepares and fires the foreign key actions and child counter
-/// decrements. `recheck_after_replace_reg`, when provided, is set to 1 after
-/// the delete.
+/// decrements. With PRAGMA recursive_triggers, it also fires the DELETE
+/// triggers of the table, as SQLite's sqlite3GenerateRowDelete does: the
+/// BEFORE triggers before the delete, and the AFTER triggers after the foreign
+/// key actions. `recheck_after_replace_reg`, when provided, is set to 1 after
+/// the delete, also when a trigger skipped it.
 #[expect(clippy::too_many_arguments)]
 pub(in crate::translate) fn emit_replace_delete(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
     connection: &Arc<Connection>,
     table_references: &TableReferences,
-    table: &BTreeTable,
+    table: &Arc<BTreeTable>,
     table_internal_id: TableInternalId,
     table_cursor_id: usize,
     namespace: NamespaceRef,
@@ -1296,6 +1279,23 @@ pub(in crate::translate) fn emit_replace_delete(
     cdc_cursor_id: Option<usize>,
     recheck_after_replace_reg: Option<usize>,
 ) -> Result<()> {
+    // The end of the delete. A BEFORE trigger can delete the row, and a
+    // trigger can raise IGNORE: then the code continues here.
+    let delete_done = program.allocate_label();
+    let triggers = if replace_fires_delete_triggers(program, resolver, namespace, table, connection)
+    {
+        Some(emit_replace_delete_before_triggers(
+            program,
+            resolver,
+            table,
+            table_cursor_id,
+            namespace,
+            conflicting_rowid_reg,
+            delete_done,
+        )?)
+    } else {
+        None
+    };
     let table_name = table.name.key();
     let prepared_fk_actions = if connection.foreign_keys_enabled() {
         ForeignKeyActions::prepare_fk_delete_actions(
@@ -1386,6 +1386,13 @@ pub(in crate::translate) fn emit_replace_delete(
         connection,
         namespace.database_id,
     )?;
+    if let Some(old_row) = triggers {
+        let firing = replace_delete_firing_statement(table, namespace);
+        let after_triggers = resolver.triggers().of(&firing, TriggerTime::After)?;
+        let row = FiringRow::new(None, Some(old_row), delete_done);
+        fire_triggers(program, resolver, &firing, &after_triggers, &row)?;
+    }
+    program.preassign_label_to_next_insn(delete_done);
     if let Some(recheck_reg) = recheck_after_replace_reg {
         program.emit_insn(Insn::Integer {
             value: 1,
@@ -1394,4 +1401,91 @@ pub(in crate::translate) fn emit_replace_delete(
     }
 
     Ok(())
+}
+
+/// Whether the rows that REPLACE deletes from `table`, which is in
+/// `namespace`, fire the DELETE triggers of the table. As in SQLite
+/// (sqlite3GenerateConstraintChecks in insert.c), they fire them only with
+/// PRAGMA recursive_triggers.
+pub(in crate::translate) fn replace_fires_delete_triggers(
+    program: &ProgramBuilder,
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    table: &BTreeTable,
+    connection: &Connection,
+) -> bool {
+    resolver.fork_shared.trigger_bodies.recursive()
+        && delete_fires_triggers(program, resolver, namespace, table, connection)
+}
+
+/// Whether a DELETE of a row of `table` fires triggers. The DELETE that DROP
+/// TABLE runs does not fire them.
+pub(in crate::translate) fn delete_fires_triggers(
+    program: &ProgramBuilder,
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    table: &BTreeTable,
+    connection: &Connection,
+) -> bool {
+    !program.flags.deletes_rows_of_dropped_table()
+        && has_triggers_including_temp(
+            resolver,
+            namespace,
+            TriggerEvent::Delete,
+            None,
+            table,
+            connection,
+        )
+}
+
+/// Emits the start of a delete of [emit_replace_delete] that fires the DELETE
+/// triggers of `table`: the OLD row from the table cursor, the BEFORE
+/// triggers, and a new seek of the row, which a BEFORE trigger can delete or
+/// move. Jumps to `delete_done` if the row is gone. Returns the registers of
+/// the OLD row: one for each column, then the rowid.
+fn emit_replace_delete_before_triggers(
+    program: &mut ProgramBuilder,
+    resolver: &mut Resolver,
+    table: &Arc<BTreeTable>,
+    table_cursor_id: usize,
+    namespace: NamespaceRef,
+    conflicting_rowid_reg: usize,
+    delete_done: BranchOffset,
+) -> Result<Vec<usize>> {
+    let columns_len = table.columns().len();
+    let columns_start_reg = program.alloc_registers(columns_len);
+    let column_regs: Vec<usize> = (columns_start_reg..columns_start_reg + columns_len).collect();
+    emit_row_from_cursor(program, table, table_cursor_id, &column_regs, resolver)?;
+    let old_row: Vec<usize> = column_regs
+        .into_iter()
+        .chain(std::iter::once(conflicting_rowid_reg))
+        .collect();
+    let firing = replace_delete_firing_statement(table, namespace);
+    let before_triggers = resolver.triggers().of(&firing, TriggerTime::Before)?;
+    if !before_triggers.is_empty() {
+        let row = FiringRow::new(None, Some(old_row.clone()), delete_done);
+        fire_triggers(program, resolver, &firing, &before_triggers, &row)?;
+        program.emit_insn(Insn::NotExists {
+            cursor: table_cursor_id,
+            rowid_reg: conflicting_rowid_reg,
+            target_pc: delete_done,
+        });
+    }
+    Ok(old_row)
+}
+
+/// The delete of a row that REPLACE runs, as the statement that fires the
+/// triggers of `table`, which is in `namespace`. SQLite fires these triggers
+/// with the REPLACE conflict resolution (sqlite3GenerateConstraintChecks in
+/// insert.c), so the statements of their bodies take it.
+fn replace_delete_firing_statement(
+    table: &Arc<BTreeTable>,
+    namespace: NamespaceRef,
+) -> FiringStatement<'_> {
+    FiringStatement {
+        table,
+        namespace,
+        event: FiringEvent::Delete,
+        conflict_override: Some(ResolveType::Replace),
+    }
 }

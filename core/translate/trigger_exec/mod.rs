@@ -398,6 +398,12 @@ impl TriggerBodies {
         result
     }
 
+    /// PRAGMA recursive_triggers when the statement is prepared (see
+    /// [BodySettings::recursive]).
+    pub(super) fn recursive(&self) -> bool {
+        self.settings().recursive
+    }
+
     fn settings(&self) -> Rc<BodySettings> {
         self.0
             .borrow()

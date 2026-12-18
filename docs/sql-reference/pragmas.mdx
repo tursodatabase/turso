@@ -491,6 +491,10 @@ trigger also fires for these changes. Trigger programs and foreign key actions c
 one inside the other up to 1000 levels. Past this limit, the statement fails with
 `too many levels of trigger recursion`.
 
+When the setting is on, a row that the `REPLACE` conflict resolution deletes also fires
+the `DELETE` triggers of its table, and the statements of these triggers use the
+`REPLACE` conflict resolution.
+
 A statement that was prepared before the setting changes is prepared again before it
 runs, as in SQLite.
 

@@ -169,6 +169,9 @@ END;
 INSERT INTO numbers VALUES (1);  -- inserts 1, 2, 3, 4 and 5
 ```
 
+With this setting, a row that the `REPLACE` conflict resolution deletes also fires the
+`DELETE` triggers of its table.
+
 Trigger programs and foreign key actions can run one inside the other up to 1000
 levels. Past this limit, the statement fails with `too many levels of trigger
 recursion`.

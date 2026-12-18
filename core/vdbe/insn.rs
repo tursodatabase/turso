@@ -1542,6 +1542,17 @@ pub enum Insn {
         skips_running_trigger: bool,
     },
 
+    /// Pin the b-tree cursor `cursor_id`, as SQLite's OP_CursorLock. Until
+    /// [Insn::CursorUnlock], a write through another cursor of the same
+    /// b-tree fails with "constraint failed".
+    CursorLock {
+        cursor_id: CursorID,
+    },
+    /// Unpin the b-tree cursor `cursor_id`, as SQLite's OP_CursorUnlock.
+    CursorUnlock {
+        cursor_id: CursorID,
+    },
+
     /// Copy the current VM change counter to the connection-level counters, then reset it.
     /// SQLite emits this between trigger-body DML statements so `changes()` and
     /// `total_changes()` observe the just-completed statement without leaking into the next one.
@@ -2876,6 +2887,8 @@ impl InsnVariants {
             InsnVariants::Return => execute::op_return,
             InsnVariants::Integer => execute::op_integer,
             InsnVariants::Program => execute::op_program,
+            InsnVariants::CursorLock => execute::op_cursor_lock,
+            InsnVariants::CursorUnlock => execute::op_cursor_unlock,
             InsnVariants::ResetCount => execute::op_reset_count,
             InsnVariants::Expire => execute::op_expire,
             InsnVariants::ChangeCount => execute::op_change_count,

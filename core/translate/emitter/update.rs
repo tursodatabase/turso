@@ -22,9 +22,10 @@ use crate::{
     sync::Arc,
     translate::{
         emitter::{
-            delete::emit_replace_delete, emit_cdc_autocommit_commit, emit_cdc_full_record,
-            emit_cdc_insns, emit_cdc_patch_record, emit_check_constraints,
-            emit_index_column_value_new_image, emit_index_column_value_old_image, emit_make_record,
+            delete::{emit_replace_delete, replace_fires_delete_triggers},
+            emit_cdc_autocommit_commit, emit_cdc_full_record, emit_cdc_insns,
+            emit_cdc_patch_record, emit_check_constraints, emit_index_column_value_new_image,
+            emit_index_column_value_old_image, emit_make_record,
             emit_partial_index_where_old_image, emit_program_for_select, OperationMode, Resolver,
             UpdateRowSource,
         },
@@ -2381,13 +2382,25 @@ fn emit_update_index_and_fk_checks(
             indexes_to_update.iter().map(|idx| idx.on_conflict),
         )
     });
-    let recheck_after_replace_reg = (any_replace
-        && connection.foreign_keys_enabled()
-        && t_ctx.resolver.with_schema(update_database_id, |s| {
-            s.has_child_fks(update_namespace.id, table_name)
-                || s.any_resolved_fks_referencing(update_namespace.id, table_name)
-        }))
-    .then(|| {
+    let replace_fires_triggers = target_table.table.btree().is_some_and(|btree_table| {
+        replace_fires_delete_triggers(
+            program,
+            &t_ctx.resolver,
+            update_namespace,
+            &btree_table,
+            connection,
+        )
+    });
+    // As in SQLite (regTrigCnt in sqlite3GenerateConstraintChecks), the
+    // constraints are checked again when a REPLACE delete can run foreign key
+    // actions or DELETE triggers, which can write a conflicting row.
+    let replace_runs_programs = replace_fires_triggers
+        || (connection.foreign_keys_enabled()
+            && t_ctx.resolver.with_schema(update_database_id, |s| {
+                s.has_child_fks(update_namespace.id, table_name)
+                    || s.any_resolved_fks_referencing(update_namespace.id, table_name)
+            }));
+    let recheck_after_replace_reg = (any_replace && replace_runs_programs).then(|| {
         let reg = program.alloc_register();
         program.emit_insn(Insn::Integer {
             value: 0,
@@ -2600,12 +2613,23 @@ fn emit_update_index_and_fk_checks(
                         target_pc: after_delete_label, // Skip if row doesn't exist
                     });
 
+                    // As SQLite does (OP_CursorLock in
+                    // sqlite3GenerateConstraintChecks), the cursor of the UPDATE
+                    // is pinned while the DELETE triggers run. A trigger that
+                    // writes the table then fails with "constraint failed": the
+                    // UPDATE has read the row and the index keys that it writes,
+                    // and a change under it would leave wrong index entries.
+                    if replace_fires_triggers {
+                        program.emit_insn(Insn::CursorLock {
+                            cursor_id: target_table_cursor_id,
+                        });
+                    }
                     emit_replace_delete(
                         program,
                         &mut t_ctx.resolver,
                         connection,
                         table_references,
-                        &*target_table.table.require_btree()?,
+                        &target_table.table.require_btree()?,
                         target_table.internal_id,
                         target_table_cursor_id,
                         update_namespace,
@@ -2614,6 +2638,11 @@ fn emit_update_index_and_fk_checks(
                         t_ctx.cdc_cursor_id,
                         recheck_after_replace_reg,
                     )?;
+                    if replace_fires_triggers {
+                        program.emit_insn(Insn::CursorUnlock {
+                            cursor_id: target_table_cursor_id,
+                        });
+                    }
 
                     program.preassign_label_to_next_insn(after_delete_label);
 
@@ -2906,7 +2935,7 @@ fn emit_rowid_replace<'a>(
         &mut t_ctx.resolver,
         connection,
         table_references,
-        &*target_table.table.require_btree()?,
+        &target_table.table.require_btree()?,
         target_table.internal_id,
         target_table_cursor_id,
         update_namespace,

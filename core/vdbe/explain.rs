@@ -1237,6 +1237,24 @@ fn insn_to_row(
                     comment,
                 )
             }
+            Insn::CursorLock { cursor_id } => (
+                "CursorLock",
+                *cursor_id as i64,
+                0,
+                0,
+                Value::build_text(""),
+                0,
+                String::new(),
+            ),
+            Insn::CursorUnlock { cursor_id } => (
+                "CursorUnlock",
+                *cursor_id as i64,
+                0,
+                0,
+                Value::build_text(""),
+                0,
+                String::new(),
+            ),
             Insn::ResetCount => (
                 "ResetCount",
                 0,

@@ -6589,6 +6589,35 @@ fn new_subprogram_statement(
     Ok(statement)
 }
 
+pub(super) fn op_cursor_lock(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(CursorLock { cursor_id }, insn);
+    state.get_cursor(*cursor_id).as_btree_mut().set_pinned(true);
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+pub(super) fn op_cursor_unlock(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(CursorUnlock { cursor_id }, insn);
+    state
+        .get_cursor(*cursor_id)
+        .as_btree_mut()
+        .set_pinned(false);
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
 pub(super) fn abort_active_subprogram(
     connection: &Arc<Connection>,
     state: &mut ProgramState,

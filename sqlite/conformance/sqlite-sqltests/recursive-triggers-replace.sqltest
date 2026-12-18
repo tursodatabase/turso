@@ -1,0 +1,290 @@
+@database :memory:
+
+# With PRAGMA recursive_triggers ON, a row that the REPLACE conflict
+# resolution deletes fires the DELETE triggers of its table, as in SQLite
+# (sqlite3GenerateConstraintChecks in insert.c). Without the pragma, it does
+# not fire them (see trigger_on_conflict.sqltest).
+
+# Issue #10309.
+test replace-fires-delete-trigger-issue-10309 {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, x UNIQUE);
+    INSERT INTO t(x) VALUES ('b');
+    CREATE TRIGGER td AFTER DELETE ON t WHEN old.x = 'b' BEGIN
+        DELETE FROM t WHERE x = 'a';
+        INSERT INTO t(x) VALUES ('trig');
+    END;
+    INSERT OR REPLACE INTO t(x) VALUES ('a'), ('b');
+    SELECT * FROM t;
+}
+expect {
+    3|b
+    4|trig
+}
+
+test replace-without-recursive-triggers-fires-no-delete-trigger {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE, c);
+    CREATE TABLE log(x);
+    CREATE TRIGGER bd BEFORE DELETE ON t BEGIN INSERT INTO log VALUES('bd ' || old.a); END;
+    CREATE TRIGGER ad AFTER DELETE ON t BEGIN INSERT INTO log VALUES('ad ' || old.a); END;
+    INSERT INTO t VALUES(1, 'x', 'c1'), (2, 'y', 'c2');
+    REPLACE INTO t VALUES(1, 'y', 'new');
+    SELECT count(*) FROM log;
+    SELECT * FROM t;
+}
+expect {
+    0
+    1|y|new
+}
+
+# The rowid conflict comes first, then the UNIQUE conflict. For each
+# deleted row, the BEFORE triggers fire before the delete and the AFTER
+# triggers after it, and all of them between the INSERT triggers.
+test replace-fires-delete-triggers-in-order {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE, c);
+    CREATE TABLE log(x);
+    CREATE TRIGGER bd BEFORE DELETE ON t BEGIN INSERT INTO log VALUES('bd ' || old.a || ' ' || old.b || ' ' || old.c); END;
+    CREATE TRIGGER ad AFTER DELETE ON t BEGIN INSERT INTO log VALUES('ad ' || old.a || ' ' || old.b || ' ' || old.c); END;
+    CREATE TRIGGER bi BEFORE INSERT ON t BEGIN INSERT INTO log VALUES('bi ' || new.a || ' ' || new.b); END;
+    CREATE TRIGGER ai AFTER INSERT ON t BEGIN INSERT INTO log VALUES('ai ' || new.a || ' ' || new.b); END;
+    INSERT INTO t VALUES(1, 'x', 'c1'), (2, 'y', 'c2'), (3, 'z', 'c3');
+    DELETE FROM log;
+    REPLACE INTO t VALUES(1, 'y', 'new');
+    SELECT * FROM log;
+    SELECT * FROM t;
+}
+expect {
+    bi 1 y
+    bd 1 x c1
+    ad 1 x c1
+    bd 2 y c2
+    ad 2 y c2
+    ai 1 y
+    1|y|new
+    3|z|c3
+}
+
+# The most recent UNIQUE index is checked first.
+test replace-fires-delete-triggers-for-each-conflict {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE, c UNIQUE);
+    CREATE TABLE log(x);
+    CREATE TRIGGER ad AFTER DELETE ON t BEGIN INSERT INTO log VALUES('ad ' || old.a || old.b || old.c); END;
+    INSERT INTO t VALUES(1, 'b1', 'c1'), (2, 'b2', 'c2'), (3, 'b3', 'c3');
+    REPLACE INTO t VALUES(3, 'b1', 'c2');
+    SELECT * FROM t;
+    SELECT * FROM log;
+}
+expect {
+    3|b1|c2
+    ad 3b3c3
+    ad 2b2c2
+    ad 1b1c1
+}
+
+# A constraint with ON CONFLICT REPLACE also fires the DELETE triggers. The
+# statements of these triggers take the REPLACE conflict resolution, so the
+# INSERT of the trigger replaces the row of log.
+test replace-delete-triggers-take-replace-conflict-resolution {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    CREATE TABLE log(x UNIQUE, y);
+    INSERT INTO log VALUES(1, 'orig');
+    CREATE TRIGGER td BEFORE DELETE ON t BEGIN INSERT INTO log VALUES(1, 'from td ' || old.b); END;
+    INSERT INTO t VALUES(1, 'a');
+    REPLACE INTO t VALUES(1, 'b');
+    SELECT * FROM t;
+    SELECT * FROM log;
+    CREATE TABLE u(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b);
+    CREATE TRIGGER ud BEFORE DELETE ON u BEGIN INSERT INTO log VALUES(1, 'from ud ' || old.b); END;
+    INSERT INTO u VALUES(1, 'a');
+    INSERT INTO u VALUES(1, 'b');
+    SELECT * FROM u;
+    SELECT * FROM log;
+}
+expect {
+    1|b
+    1|from td a
+    1|b
+    1|from ud a
+}
+
+# Upstream test trigger1-21.1: the AFTER DELETE trigger deletes all rows,
+# also the other conflicting row, before the INSERT writes the new row.
+test replace-delete-trigger-deletes-all-rows {
+    PRAGMA recursive_triggers = true;
+    CREATE TABLE t0(a, b, c UNIQUE);
+    CREATE UNIQUE INDEX i0 ON t0(b) WHERE a;
+    CREATE TRIGGER tr0 AFTER DELETE ON t0 BEGIN
+        DELETE FROM t0;
+    END;
+    INSERT INTO t0(a, b, c) VALUES(0, 0, 9), (1, 1, 1);
+    REPLACE INTO t0(a, b, c) VALUES(2, 0, 9);
+    SELECT * FROM t0;
+}
+expect {
+    2|0|9
+}
+
+# A BEFORE DELETE trigger that raises IGNORE keeps the conflicting row. Then
+# the constraints are checked again, and the INSERT fails.
+test replace-delete-trigger-raise-ignore-unique {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE);
+    CREATE TRIGGER bd BEFORE DELETE ON t BEGIN SELECT RAISE(IGNORE); END;
+    INSERT INTO t VALUES(1, 'x');
+    REPLACE INTO t VALUES(2, 'x');
+}
+expect error {
+    UNIQUE constraint failed: t.b
+}
+
+test replace-delete-trigger-raise-ignore-rowid {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE);
+    CREATE TRIGGER bd BEFORE DELETE ON t BEGIN SELECT RAISE(IGNORE); END;
+    INSERT INTO t VALUES(1, 'x');
+    REPLACE INTO t VALUES(1, 'w');
+}
+expect error {
+    UNIQUE constraint failed: t.a
+}
+
+# An AFTER DELETE trigger inserts a row that conflicts with the new row again.
+test replace-delete-trigger-inserts-conflicting-row {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE);
+    CREATE TRIGGER ad AFTER DELETE ON t BEGIN INSERT INTO t VALUES(old.a + 100, old.b); END;
+    INSERT INTO t VALUES(1, 'x');
+    REPLACE INTO t VALUES(2, 'x');
+}
+expect error {
+    UNIQUE constraint failed: t.b
+}
+
+# With foreign keys, the BEFORE trigger sees the child rows, the ON DELETE
+# CASCADE action deletes them, and the AFTER trigger sees that they are gone.
+test replace-delete-triggers-and-foreign-key-actions {
+    PRAGMA recursive_triggers = ON;
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, k UNIQUE);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id) ON DELETE CASCADE);
+    CREATE TABLE log(x);
+    CREATE TRIGGER pbd BEFORE DELETE ON p BEGIN INSERT INTO log VALUES('pbd ' || old.id || ' children ' || (SELECT count(*) FROM c WHERE pid = old.id)); END;
+    CREATE TRIGGER pad AFTER DELETE ON p BEGIN INSERT INTO log VALUES('pad ' || old.id || ' children ' || (SELECT count(*) FROM c WHERE pid = old.id)); END;
+    CREATE TRIGGER cad AFTER DELETE ON c BEGIN INSERT INTO log VALUES('cad ' || old.id); END;
+    INSERT INTO p VALUES(1, 'a'), (2, 'b');
+    INSERT INTO c VALUES(10, 1), (11, 1), (12, 2);
+    REPLACE INTO p VALUES(3, 'a');
+    SELECT * FROM log;
+    SELECT * FROM p;
+    SELECT * FROM c;
+}
+expect {
+    pbd 1 children 2
+    cad 10
+    cad 11
+    pad 1 children 0
+    2|b
+    3|a
+    12|2
+}
+
+# UPDATE OR REPLACE deletes the conflicting row, and fires the DELETE triggers
+# of the table, before the UPDATE triggers of the updated row.
+test update-or-replace-fires-delete-triggers {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE);
+    CREATE TABLE log(x);
+    CREATE TRIGGER bd BEFORE DELETE ON t BEGIN INSERT INTO log VALUES('bd ' || old.a || old.b); END;
+    CREATE TRIGGER ad AFTER DELETE ON t BEGIN INSERT INTO log VALUES('ad ' || old.a || old.b); END;
+    CREATE TRIGGER au AFTER UPDATE ON t BEGIN INSERT INTO log VALUES('au ' || old.a || new.a || new.b); END;
+    INSERT INTO t VALUES(1, 'x'), (2, 'y'), (3, 'z');
+    UPDATE OR REPLACE t SET b = 'x' WHERE a = 2;
+    SELECT * FROM t;
+    SELECT * FROM log;
+    DELETE FROM log;
+    UPDATE OR REPLACE t SET a = 3 WHERE a = 2;
+    SELECT * FROM t;
+    SELECT * FROM log;
+}
+expect {
+    2|x
+    3|z
+    bd 1x
+    ad 1x
+    au 22x
+    3|x
+    bd 3z
+    ad 3z
+    au 23x
+}
+
+# A REPLACE in a trigger body fires the DELETE triggers too.
+test replace-in-trigger-fires-delete-triggers {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE);
+    CREATE TABLE src(a, b);
+    CREATE TABLE log(x);
+    CREATE TRIGGER ad AFTER DELETE ON t BEGIN INSERT INTO log VALUES('ad ' || old.a || old.b); END;
+    CREATE TRIGGER si AFTER INSERT ON src BEGIN REPLACE INTO t VALUES(new.a, new.b); END;
+    INSERT INTO t VALUES(1, 'x');
+    INSERT INTO src VALUES(2, 'x');
+    SELECT * FROM t;
+    SELECT * FROM log;
+}
+expect {
+    2|x
+    ad 1x
+}
+
+# As SQLite, the UPDATE pins its cursor while the DELETE triggers of a REPLACE
+# run, so a trigger that writes the table of the UPDATE fails. Else the UPDATE
+# would write index entries for a row that the trigger changed under it.
+@skip-if mvcc "an MVCC cursor is not pinned, and the UPDATE does not fail"
+test update-or-replace-delete-trigger-writes-same-table {
+    PRAGMA recursive_triggers = true;
+    CREATE TABLE t1(a UNIQUE ON CONFLICT REPLACE, b);
+    INSERT INTO t1(a, b) VALUES(4, 12), (9, 13);
+    CREATE INDEX i0 ON t1(b);
+    CREATE TRIGGER tr0 DELETE ON t1 BEGIN
+        UPDATE t1 SET b = a;
+    END;
+    UPDATE t1 SET a = 0;
+}
+expect error {
+    constraint failed
+}
+
+@skip-if mvcc "an MVCC cursor is not pinned, and the UPDATE does not fail"
+test update-or-replace-after-delete-trigger-writes-same-table {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE);
+    INSERT INTO t VALUES(1, 'x'), (2, 'y'), (3, 'z');
+    CREATE TRIGGER td AFTER DELETE ON t BEGIN INSERT INTO t VALUES(100 + old.a, 'del' || old.b); END;
+    UPDATE OR REPLACE t SET b = 'x' WHERE a = 2;
+}
+expect error {
+    constraint failed
+}
+
+# The cursor of the UPDATE is pinned only when a UNIQUE index conflicts. When
+# the new rowid conflicts, the triggers can write the table, as in SQLite.
+test update-or-replace-rowid-delete-trigger-writes-same-table {
+    PRAGMA recursive_triggers = true;
+    CREATE TABLE t1(a INTEGER PRIMARY KEY, b);
+    CREATE INDEX i0 ON t1(b);
+    INSERT INTO t1 VALUES(1, 10), (2, 20), (3, 30);
+    CREATE TRIGGER tr0 BEFORE DELETE ON t1 BEGIN
+        UPDATE t1 SET b = b + 100;
+    END;
+    UPDATE OR REPLACE t1 SET a = 3 WHERE a = 2;
+    PRAGMA integrity_check;
+    SELECT * FROM t1;
+}
+expect {
+    ok
+    1|110
+    3|20
+}

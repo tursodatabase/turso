@@ -877,6 +877,14 @@ pub trait CursorTrait: Any + Send + Sync {
     /// Mirror of SQLite's BTCF_Multiple flag; toggled by Pager when a bucket
     /// crosses the 1↔2 threshold.
     fn set_has_peers_for_external_writes(&self, _has_peers: bool) {}
+    /// Pins or unpins the cursor, as SQLite's sqlite3BtreeCursorPin and
+    /// sqlite3BtreeCursorUnpin (BTCF_Pinned). A write through another cursor
+    /// of the same b-tree fails while the cursor is pinned. Default no-op.
+    fn set_pinned(&mut self, _pinned: bool) {}
+    /// Whether the cursor is pinned (see [Self::set_pinned]).
+    fn is_pinned(&self) -> bool {
+        false
+    }
     /// Save position so the cursor can re-seek after a peer write. Returns
     /// [`SavePositionResult::MustInvalidate`] when the position can't be
     /// represented (MVCC cursors, stale page stack); the caller falls back to
@@ -1000,6 +1008,8 @@ pub struct BTreeCursor {
     /// unregister when the bucket crosses the 1↔2 threshold; lets
     /// drive_pending_peer_save skip the registry mutex in the common case.
     has_peers: crate::sync::atomic::AtomicBool,
+    /// Mirrors SQLite's BTCF_Pinned (see CursorTrait::set_pinned).
+    pinned: bool,
     /// True if this cursor went through Cursor::new_btree (and thus pushed
     /// itself into the registry). Direct BTreeCursor::new callers (tests,
     /// internal utilities) bypass that path; their Drop skips unregister.
@@ -1358,6 +1368,7 @@ impl BTreeCursor {
             iteration_pending_descent: None,
             pending_peer_save: None,
             has_peers: crate::sync::atomic::AtomicBool::new(false),
+            pinned: false,
             did_register: crate::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, injected_yields))]
             yield_injector: None,
@@ -6716,6 +6727,14 @@ impl BTreeCursor {
         };
         while *idx < peers.len() {
             let peer = peers[*idx];
+            // SAFETY: see RegisteredCursor's invariant.
+            if unsafe { peer.as_mut().is_pinned() } {
+                // As SQLite's saveCursorPosition (SQLITE_CONSTRAINT_PINNED):
+                // the statement that pinned the peer must keep its position,
+                // so this write fails before it changes a page.
+                self.pending_peer_save = None;
+                return Err(LimboError::Constraint("constraint failed".to_string()).into());
+            }
             // Idempotent, so safe to re-run for the same peer after an IO yield
             // below. SAFETY: see RegisteredCursor's invariant.
             unsafe { peer.as_mut().note_external_row_write(written_rowid) };
@@ -7986,6 +8005,14 @@ impl CursorTrait for BTreeCursor {
     fn set_has_peers_for_external_writes(&self, has_peers: bool) {
         self.has_peers
             .store(has_peers, crate::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn set_pinned(&mut self, pinned: bool) {
+        self.pinned = pinned;
+    }
+
+    fn is_pinned(&self) -> bool {
+        self.pinned
     }
 
     /// Mirrors SQLite's saveCursorPosition (btree.c:756). Saves rowid for
