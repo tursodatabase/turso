@@ -21,7 +21,7 @@ use super::{
         TableReferences,
     },
     planner::TableMask,
-    trigger_exec::{get_triggers_including_temp, has_triggers_including_temp},
+    trigger_exec::has_triggers_including_temp,
     window::WindowMetadata,
 };
 use crate::alloc::{TryClone, TursoIteratorExt};
@@ -40,12 +40,15 @@ use crate::statement::StatementOrigin;
 use crate::translate::expr::expr_type::{column_type, BuiltinType, ExprType};
 use crate::translate::fkeys::FkActionCompileStack;
 use crate::translate::plan::ColumnMask;
+use crate::translate::trigger_exec::{TriggerBodies, TriggerFactory};
 use crate::vdbe::{
     affinity::Affinity,
     builder::{
         CursorKey, CursorType, DmlColumnContext, DmlRowForm, ProgramBuilder, SelfTableContext,
     },
-    insn::{to_u32, CmpInsFlags, ConstraintInfo, InsertFlags, Insn},
+    insn::{
+        to_u32, CmpInsFlags, ConstraintInfo, DeferredFkCounter, FkCounterKind, InsertFlags, Insn,
+    },
     BranchOffset, CursorID,
 };
 use crate::{
@@ -155,11 +158,9 @@ pub struct Resolver<'a> {
     /// operates as a side-channel since limbo rewrites the AST rather than
     /// redirecting column reads at codegen time.
     pub register_columns: HashMap<usize, RegisterColumn>,
-    /// Each planned subquery that gives one row, keyed by its internal ID.
-    pub(crate) row_value_subqueries: Rc<SubqueryMap<RowValueSubquery>>,
-    /// The types of the result columns of each planned IN subquery, keyed by its
-    /// internal ID.
-    pub(crate) in_subquery_column_types: Rc<SubqueryMap<Vec<ExprType>>>,
+    /// The planned subqueries that give one row, and the types of the result
+    /// columns of the planned IN subqueries.
+    pub(super) subqueries: Rc<PlannedSubqueries>,
     /// Context and metadata for resolving Expr::Column values that use
     /// [TableInternalId::SELF_TABLE] as a placeholder. It is boxed because
     /// few expressions set it, for example the keys of expression indexes
@@ -174,16 +175,8 @@ pub struct Resolver<'a> {
     pub defer_foreign_keys: bool,
     #[cfg(feature = "simulator")]
     subquery_unnesting_mode: crate::SubqueryUnnestingMode,
-    /// Foreign-key action programs currently being compiled by this resolver.
-    ///
-    /// This is shared with forked resolvers because `translate_inner` can fork
-    /// the resolver while compiling generated foreign-key action SQL. Without
-    /// shared state, a self-referential `ON DELETE CASCADE` could fail to see
-    /// that its own action program is already being built.
-    pub(super) fk_action_compile_stack: FkActionCompileStack,
-    /// Number of active SELECT scopes, including the outermost query.
-    /// Forks share it because they bind parts of the same statement.
-    query_nesting_depth: Rc<Cell<usize>>,
+    /// The state that the resolver shares with its forks.
+    pub(super) fork_shared: Rc<ForkShared>,
     /// The statement is compiled for a role that is not a superuser, which may
     /// not use a sequence or a PRAGMA anywhere, including inside a view.
     pub(crate) role_is_not_superuser: bool,
@@ -200,6 +193,24 @@ pub struct Resolver<'a> {
     /// Who prepared the statement being compiled: the connection's user or
     /// the engine. Every caller of [`Resolver::new`] says which.
     pub(crate) origin: StatementOrigin,
+}
+
+/// The state that a resolver shares with its forks, which compile parts of
+/// the same statement. It is in one `Rc`, so that each statement makes one
+/// allocation for it.
+#[derive(Default)]
+pub(super) struct ForkShared {
+    /// The foreign-key action programs that are being compiled. Forks share
+    /// them because `translate_inner` can fork the resolver while compiling
+    /// generated foreign-key action SQL. Without shared state, a
+    /// self-referential `ON DELETE CASCADE` could fail to see that its own
+    /// action program is already being built.
+    pub(super) fk_action_compile_stack: FkActionCompileStack,
+    /// The trigger bodies that the statement compiles. Forks share them,
+    /// because they compile parts of the same statement.
+    pub(super) trigger_bodies: TriggerBodies,
+    /// Number of active SELECT scopes, including the outermost query.
+    query_nesting_depth: Cell<usize>,
 }
 
 /// The column a register stands for in [Resolver::register_columns].
@@ -247,43 +258,77 @@ impl RegisterColumn {
     }
 }
 
-/// The planned subqueries of one kind in a resolver, such as the ones that give
-/// one row or the ones on the right of IN. A forked resolver starts a
-/// new, empty layer on top of its parent's layer instead of copying it: deeply nested subqueries fork thousands of times, and copying
-/// every entry on each fork made planning them quadratic. What a fork adds
-/// stays out of its parent, because a fork can compile a separate program
-/// (a trigger or a foreign key action) whose internal IDs repeat the parent's.
-pub(crate) struct SubqueryMap<T> {
-    parent: Option<Rc<SubqueryMap<T>>>,
-    own: RefCell<HashMap<TableInternalId, Rc<T>>>,
+/// The planned subqueries of a resolver: the ones that give one row, and the
+/// types of the result columns of the ones on the right of IN, each keyed by
+/// its internal ID. A forked resolver starts a new, empty layer on top of its
+/// parent's layer instead of copying it: deeply nested subqueries fork
+/// thousands of times, and copying every entry on each fork made planning
+/// them quadratic. What a fork adds stays out of its parent, because a fork
+/// can compile a separate program (a trigger or a foreign key action) whose
+/// internal IDs repeat the parent's. A fork forks both kinds, so one layer
+/// holds both.
+#[derive(Default)]
+pub(super) struct PlannedSubqueries {
+    parent: Option<Rc<PlannedSubqueries>>,
+    row_values: RefCell<HashMap<TableInternalId, Rc<RowValueSubquery>>>,
+    in_column_types: RefCell<HashMap<TableInternalId, Rc<Vec<ExprType>>>>,
 }
 
-impl<T> Default for SubqueryMap<T> {
-    fn default() -> Self {
-        Self {
-            parent: None,
-            own: RefCell::default(),
-        }
-    }
-}
-
-impl<T> SubqueryMap<T> {
-    pub(crate) fn insert(&self, subquery_id: TableInternalId, subquery: T) {
-        self.own.borrow_mut().insert(subquery_id, Rc::new(subquery));
+impl PlannedSubqueries {
+    pub(super) fn insert_row_value(
+        &self,
+        subquery_id: TableInternalId,
+        subquery: RowValueSubquery,
+    ) {
+        self.row_values
+            .borrow_mut()
+            .insert(subquery_id, Rc::new(subquery));
     }
 
-    pub(crate) fn get(&self, subquery_id: TableInternalId) -> Option<Rc<T>> {
-        if let Some(subquery) = self.own.borrow().get(&subquery_id) {
-            return Some(subquery.clone());
-        }
-        self.parent.as_ref()?.get(subquery_id)
+    /// The subquery `subquery_id` that gives one row.
+    pub(super) fn row_value(&self, subquery_id: TableInternalId) -> Option<Rc<RowValueSubquery>> {
+        self.find(|layer| &layer.row_values, subquery_id)
+    }
+
+    pub(super) fn insert_in_column_types(
+        &self,
+        subquery_id: TableInternalId,
+        types: Vec<ExprType>,
+    ) {
+        self.in_column_types
+            .borrow_mut()
+            .insert(subquery_id, Rc::new(types));
+    }
+
+    /// The types of the result columns of the IN subquery `subquery_id`.
+    pub(super) fn in_column_types(
+        &self,
+        subquery_id: TableInternalId,
+    ) -> Option<Rc<Vec<ExprType>>> {
+        self.find(|layer| &layer.in_column_types, subquery_id)
     }
 
     fn fork(self: &Rc<Self>) -> Rc<Self> {
         Rc::new(Self {
             parent: Some(self.clone()),
-            own: RefCell::default(),
+            ..Self::default()
         })
+    }
+
+    /// The entry `subquery_id` of the map that `map` selects, from this layer
+    /// or the nearest parent layer that has it.
+    fn find<T>(
+        &self,
+        map: impl Fn(&Self) -> &RefCell<HashMap<TableInternalId, Rc<T>>>,
+        subquery_id: TableInternalId,
+    ) -> Option<Rc<T>> {
+        let mut layer = self;
+        loop {
+            if let Some(entry) = map(layer).borrow().get(&subquery_id) {
+                return Some(entry.clone());
+            }
+            layer = layer.parent.as_deref()?;
+        }
     }
 }
 
@@ -436,16 +481,14 @@ impl<'a> Resolver<'a> {
             expr_to_reg_cache: Vec::new(),
             query_level: 0,
             register_columns: HashMap::default(),
-            row_value_subqueries: Rc::default(),
-            in_subquery_column_types: Rc::default(),
+            subqueries: Rc::default(),
             self_table_scope: RefCell::new(None),
             dqs_dml,
             automatic_index: true,
             defer_foreign_keys: false,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: crate::SubqueryUnnestingMode::Auto,
-            fk_action_compile_stack: FkActionCompileStack::default(),
-            query_nesting_depth: Rc::default(),
+            fork_shared: Rc::default(),
             role_is_not_superuser: false,
             required_permissions: RequiredPermissions::default(),
             row_security_role,
@@ -467,10 +510,17 @@ impl<'a> Resolver<'a> {
         self.subquery_unnesting_mode
     }
 
-    /// Whether violations of `fk` are counted until the transaction commits
-    /// instead of failing the statement.
-    pub fn fk_is_deferred(&self, fk: &ForeignKey) -> bool {
-        fk.deferred || self.defer_foreign_keys
+    /// The counter that counts the violations of `fk`. A key that does not
+    /// count in the statement counter is checked at COMMIT instead of at the
+    /// end of the statement.
+    pub(super) fn fk_counter(&self, fk: &ForeignKey) -> FkCounterKind {
+        if fk.deferred {
+            FkCounterKind::Transaction(DeferredFkCounter::DeferredKeys)
+        } else if self.defer_foreign_keys {
+            FkCounterKind::Transaction(DeferredFkCounter::ImmediateKeys)
+        } else {
+            FkCounterKind::Statement
+        }
     }
 
     /// Whether `action` makes a foreign key violation fail at once. Like
@@ -490,16 +540,14 @@ impl<'a> Resolver<'a> {
             expr_to_reg_cache: Vec::new(),
             query_level: self.query_level,
             register_columns: HashMap::default(),
-            row_value_subqueries: self.row_value_subqueries.fork(),
-            in_subquery_column_types: self.in_subquery_column_types.fork(),
+            subqueries: self.subqueries.fork(),
             self_table_scope: RefCell::new(self.self_table_scope.borrow().clone()),
             dqs_dml: self.dqs_dml,
             automatic_index: self.automatic_index,
             defer_foreign_keys: self.defer_foreign_keys,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: self.subquery_unnesting_mode,
-            fk_action_compile_stack: self.fk_action_compile_stack.clone(),
-            query_nesting_depth: self.query_nesting_depth.clone(),
+            fork_shared: Rc::clone(&self.fork_shared),
             role_is_not_superuser: self.role_is_not_superuser,
             required_permissions: self.required_permissions.clone(),
             row_security_role: self.row_security_role,
@@ -514,16 +562,14 @@ impl<'a> Resolver<'a> {
             expr_to_reg_cache: self.expr_to_reg_cache.clone(),
             query_level: self.query_level,
             register_columns: self.register_columns.clone(),
-            row_value_subqueries: self.row_value_subqueries.fork(),
-            in_subquery_column_types: self.in_subquery_column_types.fork(),
+            subqueries: self.subqueries.fork(),
             self_table_scope: RefCell::new(self.self_table_scope.borrow().clone()),
             dqs_dml: self.dqs_dml,
             automatic_index: self.automatic_index,
             defer_foreign_keys: self.defer_foreign_keys,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: self.subquery_unnesting_mode,
-            fk_action_compile_stack: self.fk_action_compile_stack.clone(),
-            query_nesting_depth: self.query_nesting_depth.clone(),
+            fork_shared: Rc::clone(&self.fork_shared),
             role_is_not_superuser: self.role_is_not_superuser,
             required_permissions: self.required_permissions.clone(),
             row_security_role: self.row_security_role,
@@ -542,21 +588,21 @@ impl<'a> Resolver<'a> {
 
     /// Counts a SELECT until the binder leaves its scope.
     pub(super) fn enter_nested_query(&self) -> Result<NestedQueryGuard<'_>> {
-        let depth = self.query_nesting_depth.get();
+        let depth = self.fork_shared.query_nesting_depth.get();
         if self.remaining_query_depth() == 0 {
             return Err(query_nested_too_deeply_error());
         }
-        self.query_nesting_depth.set(depth + 1);
+        self.fork_shared.query_nesting_depth.set(depth + 1);
         self.required_permissions.enter_query();
         Ok(NestedQueryGuard {
-            depth: &self.query_nesting_depth,
+            depth: &self.fork_shared.query_nesting_depth,
             required_permissions: &self.required_permissions,
         })
     }
 
     /// The outermost SELECT opens a scope but does not count as nesting.
     pub(super) fn remaining_query_depth(&self) -> usize {
-        ast::MAX_QUERY_DEPTH + 1 - self.query_nesting_depth.get()
+        ast::MAX_QUERY_DEPTH + 1 - self.fork_shared.query_nesting_depth.get()
     }
 
     pub fn require_custom_types(&self, feature: &str) -> crate::Result<()> {
@@ -624,45 +670,35 @@ impl<'a> Resolver<'a> {
             .and_then(|scope| scope.column_type_str(column))
     }
 
-    /// Like `CatalogContext::with_database_scope`, but for callers that hold `&mut Resolver`
-    /// and need to pass it on mutably to `f` (trigger subprogram compilation
-    /// calls `translate_inner`, which takes `&mut Resolver`, once per trigger
-    /// command). `f` receives the same `&mut Resolver` back so it can keep
-    /// reborrowing it, instead of capturing it from the environment, which
-    /// would fight the mutable borrow this method itself takes.
-    pub(crate) fn with_database_scope_mut<T>(
-        &mut self,
-        namespace: NamespaceRef,
-        kind: &'static str,
-        object_name: String,
-        f: impl FnOnce(&mut Self) -> Result<T>,
-    ) -> Result<T> {
-        let previous = self
-            .catalog
-            .database_scope
-            .borrow_mut()
-            .replace(DatabaseScopeContext {
-                namespace,
-                kind,
-                object_name,
-            });
-        let result = f(self);
-        *self.catalog.database_scope.borrow_mut() = previous;
-        result
+    /// A new trigger factory for the statement that this resolver compiles.
+    /// A body compiles with a fork of this resolver (see
+    /// [Self::fork_for_trigger_body]), so the statements of the body get their
+    /// factories from the fork. The factories of a top-level statement share
+    /// the bodies that they compile, because the resolver and its forks share
+    /// them (see [TriggerBodies]).
+    pub(super) fn triggers(&self) -> TriggerFactory<'_> {
+        TriggerFactory::new(self)
     }
 
-    /// Restrict table resolution to the trigger's own database while `f` runs.
-    pub(crate) fn with_trigger_scope<T>(
-        &mut self,
+    /// A fork that compiles the body of the trigger `trigger_name`. It
+    /// restricts table resolution to the trigger's own database, in
+    /// `namespace`, as long as it lives.
+    pub(super) fn fork_for_trigger_body(
+        &self,
         namespace: NamespaceRef,
         trigger_name: String,
-        f: impl FnOnce(&mut Self) -> Result<T>,
-    ) -> Result<T> {
-        self.with_database_scope_mut(namespace, "trigger", trigger_name, f)
+    ) -> Resolver<'a> {
+        let fork = self.fork();
+        *fork.catalog.database_scope.borrow_mut() = Some(DatabaseScopeContext {
+            namespace,
+            kind: "trigger",
+            object_name: trigger_name,
+        });
+        fork
     }
 
     /// Restrict table resolution to the view's own database while `f` runs,
-    /// the same way `with_trigger_scope` does for triggers: a persistent
+    /// the same way `fork_for_trigger_body` does for triggers: a persistent
     /// view's unqualified table names resolve within the database the view
     /// lives in, never through a TEMP table that happens to share a source
     /// table's name, matching SQLite's view schema fixer.
@@ -1387,15 +1423,14 @@ pub(super) fn emit_make_record<'a>(
     start_reg: usize,
     dest_reg: usize,
 ) {
-    let storable_cols: Vec<&Column> = cols
+    let mut storable_count = 0;
+    let affinity_str: String = cols
         .into_iter()
         .filter(|c| !c.is_virtual_generated())
-        .collect();
-    let storable_count = storable_cols.len();
-
-    let affinity_str: String = storable_cols
-        .iter()
-        .map(|c| c.affinity().aff_mask())
+        .map(|c| {
+            storable_count += 1;
+            c.affinity().aff_mask()
+        })
         .collect();
 
     program.emit_insn(Insn::MakeRecord {
@@ -2360,7 +2395,6 @@ fn emit_check_constraint_bytecode(
     check_constraints: &[(&CheckConstraint, ast::Expr)],
     resolver: &mut Resolver,
     or_conflict: ResolveType,
-    halt_on_error: Option<ResolveType>,
     skip_row_label: BranchOffset,
     referenced_tables: &TableReferences,
     table_name: &str,
@@ -2396,23 +2430,32 @@ fn emit_check_constraint_bytecode(
             | ResolveType::Fail
             | ResolveType::Rollback
             | ResolveType::Replace => {
-                let col_regs: Vec<usize> = column_mappings.iter().map(|(_, r)| *r).collect();
-                let col_names: Vec<String> =
-                    column_mappings.iter().map(|(n, _)| n.to_string()).collect();
                 let mut constraint_info = ConstraintInfo::check(
                     table_name,
                     check_constraint.name.clone(),
-                    col_regs,
-                    col_names,
+                    column_mappings.iter().map(|(_, r)| *r),
                 );
+                // Only an error that shows its values reads the names.
                 if let Some(table) = referenced_tables.joined_tables()[0].table.btree() {
-                    emit_constraint_values_output(program, resolver, &table, &mut constraint_info)?;
+                    if resolver.catalog.dialect.constraint_errors_show_values() {
+                        let row_names: Vec<&str> =
+                            column_mappings.iter().map(|(name, _)| *name).collect();
+                        emit_constraint_values_output(
+                            program,
+                            resolver,
+                            &table,
+                            &mut constraint_info,
+                            &row_names,
+                        )?;
+                    }
                 }
                 program.emit_insn(Insn::Halt {
                     constraint_info: Some(Box::new(constraint_info)),
                     err_code: SQLITE_CONSTRAINT_CHECK,
                     description: constraint_name.to_string(),
-                    on_error: halt_on_error,
+                    on_error: crate::vdbe::insn::HaltAction::Error(
+                        crate::error::ErrorAction::from_resolve_type(or_conflict),
+                    ),
                     description_reg: None,
                 });
             }
@@ -2426,9 +2469,8 @@ fn emit_check_constraint_bytecode(
 /// Emit CHECK constraint evaluation with resolver cache setup and teardown.
 /// `stored_columns` gives each column's register, holding the row's stored
 /// value, after ENCODE.
-/// `halt_on_error` is the resolve type carried by the Halt of a failed CHECK.
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn emit_check_constraints<'a>(
+pub(super) fn emit_check_constraints<'a>(
     program: &mut ProgramBuilder,
     check_constraints: &[CheckConstraint],
     resolver: &mut Resolver,
@@ -2437,7 +2479,6 @@ pub(crate) fn emit_check_constraints<'a>(
     stored_columns: impl Iterator<Item = (&'a Column, usize)>,
     connection: &Arc<Connection>,
     or_conflict: ResolveType,
-    halt_on_error: Option<ResolveType>,
     skip_row_label: BranchOffset,
     referenced_tables: &TableReferences,
 ) -> Result<()> {
@@ -2462,7 +2503,6 @@ pub(crate) fn emit_check_constraints<'a>(
                 &bound_checks,
                 resolver,
                 or_conflict,
-                halt_on_error,
                 skip_row_label,
                 referenced_tables,
                 &table.name.key(),

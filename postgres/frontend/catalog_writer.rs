@@ -12,12 +12,12 @@ use std::sync::Arc;
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
 use turso_core::{
-    to_u32, BranchOffset, CmdContext, CmpInsFlags, CollationSeq, CursorType, IdxInsertFlags,
-    InsertFlags, Insn, LimboError, ProgramBuilder, RegisterOrLiteral, Result, MAIN_DB_ID,
-    SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
+    to_u32, BranchOffset, CmdContext, CmpInsFlags, CollationSeq, CursorType, HaltAction,
+    IdxInsertFlags, InsertFlags, Insn, LimboError, ProgramBuilder, RegisterOrLiteral, Result,
+    MAIN_DB_ID, SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
 };
 
-use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
+use turso_pg_catalog::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
 
 use crate::catalog_table::Catalog;
 use crate::error::sqlstate_error;
@@ -98,7 +98,7 @@ impl CatalogWriter {
     ) -> Result<Self> {
         Self::open(program, schema, catalog)?.ok_or_else(|| {
             sqlstate_error(
-                SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+                ERRCODE_READ_ONLY_SQL_TRANSACTION,
                 format!("the database has no {} table", catalog.name()),
                 None,
             )
@@ -313,7 +313,7 @@ impl CatalogWriter {
             constraint_info: None,
             err_code: SQLITE_ERROR,
             description: missing,
-            on_error: None,
+            on_error: HaltAction::ABORT,
             description_reg: None,
         });
         program.preassign_label_to_next_insn(found);
@@ -420,7 +420,7 @@ impl CatalogWriter {
                 "cannot insert a row of a built-in object into {}",
                 self.table_name
             ),
-            on_error: None,
+            on_error: HaltAction::ABORT,
             description_reg: None,
         });
         program.preassign_label_to_next_insn(allowed);
@@ -489,7 +489,7 @@ impl CatalogWriter {
                     "duplicate key value violates unique constraint \"{}\"",
                     index.name
                 ),
-                on_error: None,
+                on_error: HaltAction::ABORT,
                 description_reg: None,
             });
             program.preassign_label_to_next_insn(no_conflict);

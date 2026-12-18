@@ -12,24 +12,23 @@ use crate::names::{
 };
 use crate::policy_condition::written_condition;
 use crate::role_keyword::RoleKeyword;
-use crate::sqlstate::{
-    SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_DUPLICATE_COLUMN, SQLSTATE_DUPLICATE_OBJECT,
-    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_GROUPING_ERROR, SQLSTATE_INVALID_COLUMN_REFERENCE,
-    SQLSTATE_INVALID_ESCAPE_SEQUENCE, SQLSTATE_INVALID_GRANT_OPERATION, SQLSTATE_INVALID_NAME,
-    SQLSTATE_INVALID_OBJECT_DEFINITION, SQLSTATE_INVALID_PARAMETER_VALUE,
-    SQLSTATE_INVALID_RECURSION, SQLSTATE_INVALID_SCHEMA_DEFINITION,
-    SQLSTATE_INVALID_USE_OF_ESCAPE_CHARACTER, SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
-    SQLSTATE_RESERVED_NAME, SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_COLUMN,
-    SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_PARAMETER,
-    SQLSTATE_UNDEFINED_TABLE, SQLSTATE_UNIQUE_VIOLATION, SQLSTATE_WINDOWING_ERROR,
-    SQLSTATE_WRONG_OBJECT_TYPE,
-};
 use crate::table_functions::table_function;
 use crate::ParseError;
 use pg_query::protobuf::JoinType as PgJoinType;
 use pg_query::{NodeRef, ParseResult};
 use turso_ast as ast;
 use turso_ast::GroupBy;
+use turso_pg_catalog::errcodes::{
+    ERRCODE_DATATYPE_MISMATCH, ERRCODE_DUPLICATE_COLUMN, ERRCODE_DUPLICATE_OBJECT,
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_GROUPING_ERROR, ERRCODE_INVALID_COLUMN_REFERENCE,
+    ERRCODE_INVALID_ESCAPE_SEQUENCE, ERRCODE_INVALID_GRANT_OPERATION, ERRCODE_INVALID_NAME,
+    ERRCODE_INVALID_OBJECT_DEFINITION, ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_INVALID_RECURSION,
+    ERRCODE_INVALID_SCHEMA_DEFINITION, ERRCODE_INVALID_USE_OF_ESCAPE_CHARACTER,
+    ERRCODE_PROGRAM_LIMIT_EXCEEDED, ERRCODE_RESERVED_NAME, ERRCODE_SYNTAX_ERROR,
+    ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_FUNCTION, ERRCODE_UNDEFINED_OBJECT,
+    ERRCODE_UNDEFINED_PARAMETER, ERRCODE_UNDEFINED_TABLE, ERRCODE_UNIQUE_VIOLATION,
+    ERRCODE_WINDOWING_ERROR, ERRCODE_WRONG_OBJECT_TYPE,
+};
 
 mod type_names;
 pub use type_names::TypeResolution;
@@ -304,7 +303,7 @@ impl PostgreSQLTranslator {
     fn map_column_type(&self, pg_type: &str, typmods: &[i64]) -> Result<PgTypeMapping, ParseError> {
         let mapping = map_pg_type(pg_type, typmods).ok_or_else(|| {
             ParseError::sqlstate(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 format!("unsupported PostgreSQL type: {pg_type}"),
             )
         })?;
@@ -429,7 +428,7 @@ impl PostgreSQLTranslator {
         let translated = self.translate_with_prereqs(parse_result)?;
         let ast::Cmd::Stmt(stmt) = translated.cmd else {
             return Err(ParseError::sqlstate(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 "expected a PostgreSQL statement".to_string(),
             ));
         };
@@ -445,7 +444,7 @@ impl PostgreSQLTranslator {
         let nodes = parse_result.protobuf.nodes();
         let Some(node) = nodes.first() else {
             return Err(ParseError::sqlstate(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 "No statements found".to_string(),
             ));
         };
@@ -512,7 +511,7 @@ impl PostgreSQLTranslator {
             },
             NodeRef::CopyStmt(_) => {
                 return Err(ParseError::sqlstate(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
                     "COPY is handled at the postgres frontend layer".to_string(),
                 ))
             }
@@ -580,8 +579,8 @@ impl PostgreSQLTranslator {
             .relation
             .as_ref()
             .ok_or_else(|| ParseError::internal_error("CREATE TRIGGER missing table name"))?;
-        // Core reads the command `SELECT test_assign('column', value)` as an
-        // assignment (see Dialect::trigger_assign_function).
+        // The PostgreSQL dialect reads each command `SELECT test_assign('column',
+        // value)` as an assignment (see postgres/frontend/trigger_body.rs).
         let commands = arguments
             .chunks(2)
             .map(|pair| {
@@ -679,7 +678,7 @@ impl PostgreSQLTranslator {
     ) -> Result<ast::Cmd, ParseError> {
         if !explain.options.is_empty() {
             return Err(ParseError::sqlstate(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 "EXPLAIN options are not supported".to_string(),
             ));
         }
@@ -700,7 +699,7 @@ impl PostgreSQLTranslator {
     ) -> Result<ast::Stmt, ParseError> {
         if lock.mode != 1 || lock.nowait {
             return Err(ParseError::sqlstate(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 "only LOCK IN ACCESS SHARE MODE without NOWAIT is supported".to_string(),
             ));
         }
@@ -780,7 +779,7 @@ impl PostgreSQLTranslator {
 
         if create.table_elts.is_empty() {
             return Err(ParseError::sqlstate(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 "CREATE TABLE with no columns is not yet supported",
             ));
         }
@@ -1205,7 +1204,7 @@ impl PostgreSQLTranslator {
                     }
                     let Some(identity_type) = SequenceDataType::of_name(&pg_type) else {
                         return Err(ParseError::sqlstate(
-                            SQLSTATE_INVALID_PARAMETER_VALUE,
+                            ERRCODE_INVALID_PARAMETER_VALUE,
                             "identity column type must be smallint, integer, or bigint",
                         ));
                     };
@@ -1556,7 +1555,7 @@ impl PostgreSQLTranslator {
                 savepoint_name: Some(exact_name(&txn.savepoint_name)),
             }),
             _ => Err(ParseError::sqlstate(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 format!("Unsupported transaction statement kind: {}", txn.kind),
             )),
         }
@@ -1759,19 +1758,19 @@ impl PostgreSQLTranslator {
             }
             AlterTableType::AtColumnDefault => {
                 return Err(ParseError::sqlstate(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
                     "ALTER COLUMN SET/DROP DEFAULT is not supported",
                 ));
             }
             AlterTableType::AtDropNotNull => {
                 return Err(ParseError::sqlstate(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
                     "ALTER COLUMN DROP NOT NULL is not supported",
                 ));
             }
             AlterTableType::AtSetNotNull => {
                 return Err(ParseError::sqlstate(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
                     "ALTER COLUMN SET NOT NULL is not supported",
                 ));
             }
@@ -1801,7 +1800,7 @@ impl PostgreSQLTranslator {
             }
             _ => {
                 let error = ParseError::sqlstate(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
                     format!(
                         "ALTER TABLE {} is not supported",
                         alter_subtype_name(subtype)
@@ -1939,7 +1938,7 @@ impl PostgreSQLTranslator {
             for (position, column) in columns.iter().enumerate() {
                 if columns[..position].iter().any(|earlier| earlier == column) {
                     return Err(ParseError::sqlstate(
-                        SQLSTATE_DUPLICATE_COLUMN,
+                        ERRCODE_DUPLICATE_COLUMN,
                         format!("column \"{column}\" appears twice in unique constraint"),
                     ));
                 }
@@ -1991,7 +1990,7 @@ impl PostgreSQLTranslator {
         {
             let table = bare_table_name(&relation.relname);
             return Err(ParseError::sqlstate(
-                SQLSTATE_DUPLICATE_OBJECT,
+                ERRCODE_DUPLICATE_OBJECT,
                 format!("constraint \"{name}\" for relation \"{table}\" already exists"),
             ));
         }
@@ -2048,7 +2047,7 @@ impl PostgreSQLTranslator {
             Ok(RoleSpecType::RolespecSessionUser) => ast::RoleSpec::SessionUser,
             _ => {
                 return Err(ParseError::sqlstate(
-                    SQLSTATE_UNDEFINED_OBJECT,
+                    ERRCODE_UNDEFINED_OBJECT,
                     "role \"public\" does not exist",
                 ))
             }
@@ -2395,7 +2394,7 @@ impl PostgreSQLTranslator {
             })),
             _ => {
                 return Err(ParseError::sqlstate(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
                     "DROP: unexpected object format",
                 ));
             }
@@ -2427,7 +2426,7 @@ impl PostgreSQLTranslator {
                 seq_name: qualified_name,
             }),
             _ => Err(ParseError::sqlstate(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 format!(
                     "DROP {} is not supported",
                     drop_object_type_name(remove_type)
@@ -2487,7 +2486,7 @@ impl PostgreSQLTranslator {
             ObjectType::ObjectTable => "CREATE TABLE AS",
             _ => {
                 return Err(ParseError::sqlstate(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
                     "CREATE TABLE AS: unsupported object type",
                 ));
             }
@@ -2506,7 +2505,7 @@ impl PostgreSQLTranslator {
             Some(pg_query::protobuf::node::Node::SelectStmt(s)) => s,
             _ => {
                 return Err(ParseError::sqlstate(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
                     format!("{label}: expected SELECT statement"),
                 ));
             }
@@ -2571,7 +2570,7 @@ impl PostgreSQLTranslator {
         // column list rather than silently misname columns.
         if !into_clause.col_names.is_empty() {
             return Err(ParseError::sqlstate(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 "CREATE TABLE AS: explicit column list is not supported",
             ));
         }
@@ -2643,7 +2642,7 @@ impl PostgreSQLTranslator {
         reject_duplicate_columns(
             columns.iter().map(|c| c.as_str()),
             "INSERT",
-            SQLSTATE_DUPLICATE_COLUMN,
+            ERRCODE_DUPLICATE_COLUMN,
         )?;
         let overriding_system_value = match pg_query::protobuf::OverridingKind::try_from(
             insert.r#override,
@@ -2885,7 +2884,7 @@ impl PostgreSQLTranslator {
             sets.iter()
                 .flat_map(|s| s.col_names.iter().map(|n| n.as_str())),
             "UPDATE",
-            SQLSTATE_SYNTAX_ERROR,
+            ERRCODE_SYNTAX_ERROR,
         )?;
 
         // Translate WHERE clause
@@ -3023,7 +3022,7 @@ impl PostgreSQLTranslator {
         let target_list = &select.target_list;
         if target_list.is_empty() {
             return Err(ParseError::sqlstate(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 "SELECT requires at least one column or expression".to_string(),
             ));
         }
@@ -3218,7 +3217,7 @@ impl PostgreSQLTranslator {
         // form. A later leaf is rejected here too, when it is translated.
         if select.into_clause.is_some() {
             return Err(ParseError::sqlstate(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 "SELECT ... INTO is not allowed here",
             ));
         }
@@ -3247,7 +3246,7 @@ impl PostgreSQLTranslator {
         let target_list = &select.target_list;
         if target_list.is_empty() {
             return Err(ParseError::sqlstate(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 "SELECT requires at least one column or expression".to_string(),
             ));
         }
@@ -3439,7 +3438,7 @@ impl PostgreSQLTranslator {
                     let nested = self.translate_join_expr(join_expr)?;
                     if nested.joins.iter().any(join_keeps_unmatched_right_rows) {
                         return Err(ParseError::sqlstate(
-                            SQLSTATE_FEATURE_NOT_SUPPORTED,
+                            ERRCODE_FEATURE_NOT_SUPPORTED,
                             "RIGHT and FULL joins after a comma in FROM are not supported"
                                 .to_string(),
                         )
@@ -3463,7 +3462,7 @@ impl PostgreSQLTranslator {
                 }
                 other => {
                     return Err(ParseError::sqlstate(
-                        SQLSTATE_FEATURE_NOT_SUPPORTED,
+                        ERRCODE_FEATURE_NOT_SUPPORTED,
                         format!("Unsupported FROM item type: {other:?}"),
                     ));
                 }
@@ -3508,7 +3507,7 @@ impl PostgreSQLTranslator {
                 })
             }
             _ => Err(ParseError::sqlstate(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 format!("Unsupported FROM clause type: {:?}", from_item.node),
             )),
         }
@@ -3587,7 +3586,7 @@ impl PostgreSQLTranslator {
                     list.items.first().and_then(|item| item.node.as_ref())
                 else {
                     return Err(ParseError::sqlstate(
-                        SQLSTATE_FEATURE_NOT_SUPPORTED,
+                        ERRCODE_FEATURE_NOT_SUPPORTED,
                         "RangeFunction list item is not a FuncCall",
                     ));
                 };
@@ -3608,7 +3607,7 @@ impl PostgreSQLTranslator {
             Some(pg_query::protobuf::node::Node::FuncCall(func_call)) => (func_call, &[][..]),
             _ => {
                 return Err(ParseError::sqlstate(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
                     format!("Unsupported RangeFunction item: {:?}", func_item.node),
                 ));
             }
@@ -3917,13 +3916,13 @@ impl PostgreSQLTranslator {
     ) -> Result<ast::SelectTable, ParseError> {
         if range_func.ordinality && !range_func.coldeflist.is_empty() {
             return Err(ParseError::sqlstate(
-                SQLSTATE_SYNTAX_ERROR,
+                ERRCODE_SYNTAX_ERROR,
                 "WITH ORDINALITY cannot be used with a column definition list",
             ));
         }
         let [arg] = args else {
             return Err(ParseError::sqlstate(
-                SQLSTATE_UNDEFINED_FUNCTION,
+                ERRCODE_UNDEFINED_FUNCTION,
                 format!("{func_name} requires exactly one argument"),
             ));
         };
@@ -4179,7 +4178,7 @@ impl PostgreSQLTranslator {
                 }
                 _ => {
                     return Err(ParseError::sqlstate(
-                        SQLSTATE_FEATURE_NOT_SUPPORTED,
+                        ERRCODE_FEATURE_NOT_SUPPORTED,
                         format!("Unsupported left side of JOIN: {:?}", larg.node),
                     ));
                 }
@@ -4207,7 +4206,7 @@ impl PostgreSQLTranslator {
                 }
                 _ => {
                     return Err(ParseError::sqlstate(
-                        SQLSTATE_FEATURE_NOT_SUPPORTED,
+                        ERRCODE_FEATURE_NOT_SUPPORTED,
                         format!("Unsupported right side of JOIN: {:?}", rarg.node),
                     ));
                 }
@@ -4229,7 +4228,7 @@ impl PostgreSQLTranslator {
             }
             other => {
                 return Err(ParseError::sqlstate(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
                     format!("Unsupported join type: {other:?}"),
                 ))
             }
@@ -4336,7 +4335,7 @@ impl PostgreSQLTranslator {
                 }
                 _ => {
                     return Err(ParseError::sqlstate(
-                        SQLSTATE_FEATURE_NOT_SUPPORTED,
+                        ERRCODE_FEATURE_NOT_SUPPORTED,
                         "Unsupported target list item".to_string(),
                     ));
                 }
@@ -4411,7 +4410,7 @@ impl PostgreSQLTranslator {
                 ))
             }
             _ => Err(ParseError::sqlstate(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 format!("Unsupported expression type: {:?}", node.node),
             )),
         }
@@ -4476,7 +4475,7 @@ impl PostgreSQLTranslator {
                 Some(pg_query::protobuf::node::Node::AStar(_)) => {
                     // SELECT * case - should be handled in translate_target_list, not here
                     Err(ParseError::sqlstate(
-                        SQLSTATE_FEATURE_NOT_SUPPORTED,
+                        ERRCODE_FEATURE_NOT_SUPPORTED,
                         "AStar should be handled in target list, not as expression".to_string(),
                     ))
                 }
@@ -4539,7 +4538,7 @@ impl PostgreSQLTranslator {
         );
         let written = match written {
             Err(ParseError::Sqlstate {
-                sqlstate: SQLSTATE_FEATURE_NOT_SUPPORTED,
+                sqlstate: ERRCODE_FEATURE_NOT_SUPPORTED,
                 ..
             }) => written,
             Err(error) => return Err(error),
@@ -4631,7 +4630,7 @@ impl PostgreSQLTranslator {
         // $1, $2, etc. — translate to Parameter("$N")
         let index = std::num::NonZeroU32::new(param_ref.number as u32).ok_or_else(|| {
             ParseError::sqlstate(
-                SQLSTATE_UNDEFINED_PARAMETER,
+                ERRCODE_UNDEFINED_PARAMETER,
                 format!("there is no parameter ${}", param_ref.number),
             )
         })?;
@@ -4842,7 +4841,7 @@ impl PostgreSQLTranslator {
                 schema_expr: Default::default(),
             }),
             _ => Err(ParseError::sqlstate(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 format!("Unsupported SqlValueFunction op: {}", svf.op),
             )),
         }
@@ -4908,13 +4907,13 @@ impl PostgreSQLTranslator {
                             (true, Some(start), Some(end)) => (Some(start), end),
                             (true, None, _) => {
                                 return Err(ParseError::sqlstate(
-                                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                                    ERRCODE_FEATURE_NOT_SUPPORTED,
                                     "Array slice missing lower index",
                                 ))
                             }
                             (true, _, None) | (false, _, None) => {
                                 return Err(ParseError::sqlstate(
-                                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                                    ERRCODE_FEATURE_NOT_SUPPORTED,
                                     "Array slice missing upper index",
                                 ))
                             }
@@ -4973,7 +4972,7 @@ impl PostgreSQLTranslator {
                             ast::Expr::Id(name) => name,
                             _ => {
                                 return Err(ParseError::sqlstate(
-                                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                                    ERRCODE_FEATURE_NOT_SUPPORTED,
                                     "Field access on non-identifier expression",
                                 ))
                             }
@@ -4983,7 +4982,7 @@ impl PostgreSQLTranslator {
                 }
                 other => {
                     return Err(ParseError::sqlstate(
-                        SQLSTATE_FEATURE_NOT_SUPPORTED,
+                        ERRCODE_FEATURE_NOT_SUPPORTED,
                         format!("Unsupported indirection step: {other:?}"),
                     ));
                 }
@@ -5037,7 +5036,7 @@ impl PostgreSQLTranslator {
                     }),
                 }),
                 _ => Err(ParseError::sqlstate(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
                     "Unsupported constant type".to_string(),
                 )),
             }
@@ -5198,7 +5197,7 @@ impl PostgreSQLTranslator {
                         regex.replace('\'', "''")
                     )))
                 } else if self.translating_index.get() {
-                    return Err(ParseError::sqlstate(SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    return Err(ParseError::sqlstate(ERRCODE_FEATURE_NOT_SUPPORTED,
                         "CREATE INDEX supports SIMILAR TO only with a string-literal pattern and ESCAPE".to_string(),
                     ));
                 } else {
@@ -5215,7 +5214,7 @@ impl PostgreSQLTranslator {
                 })
             }
             _ => Err(ParseError::sqlstate(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 format!("Unsupported AExpr kind: {:?}", a_expr.kind()),
             )),
         }
@@ -5262,7 +5261,7 @@ impl PostgreSQLTranslator {
                     Box::new(operand),
                 )),
                 _ => Err(ParseError::sqlstate(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
                     format!("Unsupported unary operator: {op_name}"),
                 )),
             };
@@ -5352,13 +5351,13 @@ impl PostgreSQLTranslator {
             // core functions.
             if self.translating_index.get() {
                 return Err(ParseError::sqlstate(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
                     format!("CREATE INDEX does not support the {op_name} operator"),
                 ));
             }
             if self.generation_expression_table.borrow().is_some() {
                 return Err(ParseError::sqlstate(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
                     format!("a generated column does not support the {op_name} operator"),
                 ));
             }
@@ -5455,7 +5454,7 @@ impl PostgreSQLTranslator {
             }
             _ => {
                 return Err(ParseError::sqlstate(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
                     format!("Unsupported operator: {op_name}"),
                 ));
             }
@@ -5545,7 +5544,7 @@ impl PostgreSQLTranslator {
                     "Write EXISTS (SELECT 1 FROM unnest(array) AS v(x) WHERE expr op x). It returns false where ANY returns NULL, so the result differs under NOT and in a select list."
                 };
                 return Err(ParseError::sqlstate(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
                     format!("{op_name} {kw} (array) is not supported"),
                 )
                 .with_hint(hint));
@@ -5633,7 +5632,7 @@ impl PostgreSQLTranslator {
             "!~~*" => (true, true),
             _ => {
                 return Err(ParseError::sqlstate(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
                     format!("Unsupported LIKE operator: {op_name}"),
                 ));
             }
@@ -5659,7 +5658,7 @@ impl PostgreSQLTranslator {
             && matches!(&rhs, ast::Expr::FunctionCall { name, .. } if name.as_str().eq_ignore_ascii_case("like_escape"))
         {
             return Err(ParseError::sqlstate(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 "CREATE INDEX does not support LIKE with ESCAPE".to_string(),
             ));
         }
@@ -5799,7 +5798,7 @@ impl PostgreSQLTranslator {
             .is_some_and(|is_internal| is_internal(&func_name.to_ascii_lowercase()))
         {
             return Err(ParseError::sqlstate(
-                SQLSTATE_UNDEFINED_FUNCTION,
+                ERRCODE_UNDEFINED_FUNCTION,
                 format!("function {func_name} does not exist"),
             ));
         }
@@ -5851,7 +5850,7 @@ impl PostgreSQLTranslator {
             && is_untyped_literal(&func_call.args[0])
         {
             return Err(ParseError::sqlstate(
-                SQLSTATE_DATATYPE_MISMATCH,
+                ERRCODE_DATATYPE_MISMATCH,
                 "could not determine polymorphic type because input has type unknown",
             ));
         }
@@ -5954,7 +5953,7 @@ impl PostgreSQLTranslator {
                 };
                 if let Some(unsupported_use) = unsupported_use {
                     return Err(ParseError::sqlstate(
-                        SQLSTATE_FEATURE_NOT_SUPPORTED,
+                        ERRCODE_FEATURE_NOT_SUPPORTED,
                         format!("{func_name} {unsupported_use} is not supported"),
                     ));
                 }
@@ -5984,7 +5983,7 @@ impl PostgreSQLTranslator {
                     // PostgreSQL refuses these clauses on a function that is
                     // not an aggregate or window function.
                     return Err(ParseError::sqlstate(
-                        SQLSTATE_WRONG_OBJECT_TYPE,
+                        ERRCODE_WRONG_OBJECT_TYPE,
                         format!(
                             "DISTINCT, ORDER BY, FILTER or OVER on {func_name}() is not supported"
                         ),
@@ -6561,13 +6560,13 @@ impl PostgreSQLTranslator {
             // a CYCLE clause is often what makes the query terminate at all).
             if cte.search_clause.is_some() {
                 return Err(ParseError::sqlstate(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
                     "SEARCH clause on a common table expression is not supported",
                 ));
             }
             if cte.cycle_clause.is_some() {
                 return Err(ParseError::sqlstate(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
                     "CYCLE clause on a common table expression is not supported",
                 ));
             }
@@ -6595,7 +6594,7 @@ impl PostgreSQLTranslator {
                 Some(Node::SelectStmt(select_stmt)) => self.translate_select(select_stmt)?,
                 _ => {
                     return Err(ParseError::sqlstate(
-                        SQLSTATE_FEATURE_NOT_SUPPORTED,
+                        ERRCODE_FEATURE_NOT_SUPPORTED,
                         "CTE query is not a SELECT statement",
                     ));
                 }
@@ -6804,7 +6803,7 @@ impl PostgreSQLTranslator {
                     sets.iter()
                         .flat_map(|s| s.col_names.iter().map(|n| n.as_str())),
                     "ON CONFLICT DO UPDATE",
-                    SQLSTATE_SYNTAX_ERROR,
+                    ERRCODE_SYNTAX_ERROR,
                 )?;
                 let where_clause = if let Some(wc) = &clause.where_clause {
                     Some(Box::new(self.translate_expr(wc)?))
@@ -6816,7 +6815,7 @@ impl PostgreSQLTranslator {
             }
             other => {
                 return Err(ParseError::sqlstate(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
                     format!("Unsupported ON CONFLICT action: {other:?}"),
                 ))
             }
@@ -6910,7 +6909,7 @@ impl PostgreSQLTranslator {
             Some(Node::RowExpr(row)) => self.translate_row(row)?,
             Some(Node::SubLink(_)) => self.translate_expr(source)?,
             _ => return Err(ParseError::sqlstate(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression",
             )),
         };
@@ -6954,7 +6953,7 @@ impl PostgreSQLTranslator {
             match &expr.node {
                 Some(Node::AConst(constant)) if !matches!(constant.val, Some(Val::Ival(_))) => {
                     return Err(ParseError::sqlstate(
-                        SQLSTATE_SYNTAX_ERROR,
+                        ERRCODE_SYNTAX_ERROR,
                         format!("non-integer constant in {clause}"),
                     ));
                 }
@@ -7039,7 +7038,7 @@ impl PostgreSQLTranslator {
                 }
                 _ => {
                     return Err(ParseError::sqlstate(
-                        SQLSTATE_FEATURE_NOT_SUPPORTED,
+                        ERRCODE_FEATURE_NOT_SUPPORTED,
                         format!("Unsupported ORDER BY clause item: {:?}", node.node),
                     ));
                 }
@@ -7123,7 +7122,7 @@ impl PostgreSQLTranslator {
                 Ok(result)
             }
             _ => Err(ParseError::sqlstate(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 format!("Unsupported BoolExpr type: {:?}", bool_expr.boolop()),
             )),
         }
@@ -7367,7 +7366,7 @@ const REWRITTEN_FUNCTIONS: [RewrittenFunction; 3] = [
             let count = call.arg_count;
             if count == 0 || (call.schema_qualified && count > 1) {
                 return Err(ParseError::sqlstate(
-                    SQLSTATE_UNDEFINED_FUNCTION,
+                    ERRCODE_UNDEFINED_FUNCTION,
                     if count == 0 {
                         "function unnest() does not exist".into()
                     } else {
@@ -7404,7 +7403,7 @@ const REWRITTEN_FUNCTIONS: [RewrittenFunction; 3] = [
         check_call: |call| {
             if !(2..=3).contains(&call.arg_count) {
                 return Err(ParseError::sqlstate(
-                    SQLSTATE_UNDEFINED_FUNCTION,
+                    ERRCODE_UNDEFINED_FUNCTION,
                     format!(
                         "function generate_series with {} arguments does not exist",
                         call.arg_count
@@ -7421,7 +7420,7 @@ const REWRITTEN_FUNCTIONS: [RewrittenFunction; 3] = [
         check_call: |call| {
             if call.arg_count != 1 {
                 return Err(ParseError::sqlstate(
-                    SQLSTATE_UNDEFINED_FUNCTION,
+                    ERRCODE_UNDEFINED_FUNCTION,
                     format!(
                         "function json_each with {} arguments does not exist",
                         call.arg_count
@@ -7635,7 +7634,7 @@ fn range_function_column_names(
         let aliases = alias_column_names(alias)?;
         if aliases.len() > names.len() {
             return Err(ParseError::sqlstate(
-                SQLSTATE_INVALID_COLUMN_REFERENCE,
+                ERRCODE_INVALID_COLUMN_REFERENCE,
                 format!(
                     "table \"{}\" has {} columns available but {} columns specified",
                     alias.aliasname,
@@ -7683,7 +7682,7 @@ fn rename_result_columns(
     if let Some(columns) = result_column_names(select) {
         if names.len() > columns.len() {
             return Err(ParseError::sqlstate(
-                SQLSTATE_INVALID_COLUMN_REFERENCE,
+                ERRCODE_INVALID_COLUMN_REFERENCE,
                 format!(
                     "table \"{alias}\" has {} columns available but {} columns specified",
                     columns.len(),
@@ -7693,7 +7692,7 @@ fn rename_result_columns(
         }
         for column in columns.into_iter().skip(names.len()) {
             names.push(column.ok_or_else(|| {
-                ParseError::sqlstate(SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ParseError::sqlstate(ERRCODE_FEATURE_NOT_SUPPORTED,
                     "a column alias list shorter than the subquery's unnamed columns is not supported",
                 )
             })?);
@@ -7988,7 +7987,7 @@ impl SequenceOptions {
             for (option, value) in [("MINVALUE", min_value), ("MAXVALUE", max_value)] {
                 if let Some(value) = value.filter(|v| !(type_min..=type_max).contains(v)) {
                     return Err(ParseError::sqlstate(
-                        SQLSTATE_INVALID_PARAMETER_VALUE,
+                        ERRCODE_INVALID_PARAMETER_VALUE,
                         format!(
                             "{option} ({value}) is out of range for sequence data type {}",
                             data_type.name()
@@ -8007,7 +8006,7 @@ impl SequenceOptions {
             None | Some(Some(1)) => {}
             Some(Some(cache)) if cache < 1 => {
                 return Err(ParseError::sqlstate(
-                    SQLSTATE_INVALID_PARAMETER_VALUE,
+                    ERRCODE_INVALID_PARAMETER_VALUE,
                     format!("CACHE ({cache}) must be greater than zero"),
                 ));
             }
@@ -8048,7 +8047,7 @@ fn sequence_data_type(
     }
     let integer_type = SequenceDataType::of_name(name.as_str()).ok_or_else(|| {
         ParseError::sqlstate(
-            SQLSTATE_INVALID_PARAMETER_VALUE,
+            ERRCODE_INVALID_PARAMETER_VALUE,
             "sequence type must be smallint, integer, or bigint".to_string(),
         )
     })?;
@@ -8064,7 +8063,7 @@ fn sequence_data_type(
 
 fn type_does_not_exist(name: &str) -> ParseError {
     ParseError::sqlstate(
-        SQLSTATE_UNDEFINED_OBJECT,
+        ERRCODE_UNDEFINED_OBJECT,
         format!("type \"{name}\" does not exist"),
     )
 }
@@ -8491,7 +8490,7 @@ fn star_qualified_by_other_table(
     };
     if table != target.relname {
         return Some(ParseError::sqlstate(
-            SQLSTATE_UNDEFINED_TABLE,
+            ERRCODE_UNDEFINED_TABLE,
             format!("missing FROM-clause entry for table \"{table}\""),
         ));
     }
@@ -8503,7 +8502,7 @@ fn star_qualified_by_other_table(
         return None;
     }
     Some(ParseError::sqlstate(
-        SQLSTATE_UNDEFINED_TABLE,
+        ERRCODE_UNDEFINED_TABLE,
         format!("invalid reference to FROM-clause entry for table \"{table}\""),
     ))
 }
@@ -8552,7 +8551,7 @@ fn lateral_reference_to_update_target(
         .any(|qualifier| target_names.contains(&qualifier));
     reads_target.then(|| {
         ParseError::sqlstate(
-            SQLSTATE_INVALID_COLUMN_REFERENCE,
+            ERRCODE_INVALID_COLUMN_REFERENCE,
             format!("invalid reference to FROM-clause entry for table \"{refname}\""),
         )
     })
@@ -8593,7 +8592,7 @@ fn recursive_cte_error(cte: &pg_query::protobuf::CommonTableExpr) -> Option<Pars
         return None;
     }
     if select.op() != pg_query::protobuf::SetOperation::SetopUnion {
-        return Some(ParseError::sqlstate(SQLSTATE_INVALID_RECURSION, format!(
+        return Some(ParseError::sqlstate(ERRCODE_INVALID_RECURSION, format!(
                 "recursive query \"{}\" does not have the form non-recursive-term UNION [ALL] recursive-term",
                 cte.ctename
             )));
@@ -8612,7 +8611,7 @@ fn recursive_cte_error(cte: &pg_query::protobuf::CommonTableExpr) -> Option<Pars
         return None;
     };
     Some(ParseError::sqlstate(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        ERRCODE_FEATURE_NOT_SUPPORTED,
         format!("{clause} in a recursive query is not implemented"),
     ))
 }
@@ -8946,13 +8945,13 @@ fn translate_create_role(
     }
     if stmt.role.starts_with("pg_") {
         return Err(ParseError::sqlstate(
-            SQLSTATE_RESERVED_NAME,
+            ERRCODE_RESERVED_NAME,
             format!("role name \"{}\" is reserved", stmt.role),
         ));
     }
     if stmt.role == BOOTSTRAP_SUPERUSER_NAME {
         return Err(ParseError::sqlstate(
-            SQLSTATE_DUPLICATE_OBJECT,
+            ERRCODE_DUPLICATE_OBJECT,
             format!("role \"{BOOTSTRAP_SUPERUSER_NAME}\" already exists"),
         ));
     }
@@ -9010,7 +9009,7 @@ fn translate_grant_role(stmt: &pg_query::protobuf::GrantRoleStmt) -> Result<ast:
             // may name columns.
             if role.priv_name.is_empty() || !role.cols.is_empty() {
                 return Err(ParseError::sqlstate(
-                    SQLSTATE_INVALID_GRANT_OPERATION,
+                    ERRCODE_INVALID_GRANT_OPERATION,
                     "column names cannot be included in GRANT/REVOKE ROLE".to_string(),
                 ));
             }
@@ -9081,7 +9080,7 @@ fn translate_drop_policy(drop: &pg_query::protobuf::DropStmt) -> Result<ast::Stm
         ),
         _ => {
             return Err(ParseError::sqlstate(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 "DROP POLICY: invalid name",
             ))
         }
@@ -9220,7 +9219,7 @@ impl PostgreSQLTranslator {
         let check_label = |label: &str| {
             if label.len() > MAX_IDENTIFIER_BYTES {
                 return Err(ParseError::sqlstate(
-                    SQLSTATE_INVALID_NAME,
+                    ERRCODE_INVALID_NAME,
                     format!("invalid enum label \"{label}\""),
                 ));
             }
@@ -9563,7 +9562,7 @@ fn check_array_subscripts(indirection: &[pg_query::protobuf::Node]) -> Result<()
         }
         if run > ast::MAX_ARRAY_VALUE_DIMENSIONS {
             return Err(ParseError::sqlstate(
-                SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+                ERRCODE_PROGRAM_LIMIT_EXCEEDED,
                 format!(
                     "number of array dimensions ({run}) exceeds the maximum allowed ({})",
                     ast::MAX_ARRAY_VALUE_DIMENSIONS
@@ -9658,7 +9657,7 @@ fn validate_generated_columns<'a>(
         };
         if generation_clauses.next().is_some() {
             return Err(ParseError::sqlstate(
-                SQLSTATE_SYNTAX_ERROR,
+                ERRCODE_SYNTAX_ERROR,
                 format!(
                     "multiple generation clauses specified for column \"{}\" of table \"{}\"",
                     col.colname, table.table_name
@@ -9711,7 +9710,7 @@ impl GenerationTable<'_> {
 
 fn undetermined_type() -> ParseError {
     ParseError::sqlstate(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        ERRCODE_FEATURE_NOT_SUPPORTED,
         "cannot determine the type of an expression in a column generation expression".to_string(),
     )
 }
@@ -9725,7 +9724,7 @@ fn validate_generation_expression(
     let error = |sqlstate: &'static str, message: String| ParseError::sqlstate(sqlstate, message);
     let not_immutable = || {
         error(
-            SQLSTATE_INVALID_OBJECT_DEFINITION,
+            ERRCODE_INVALID_OBJECT_DEFINITION,
             "generation expression is not immutable".to_string(),
         )
     };
@@ -9741,13 +9740,13 @@ fn validate_generation_expression(
         match node {
             NodeRef::SubLink(_) => {
                 return Err(error(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
                     "cannot use subquery in column generation expression".to_string(),
                 ));
             }
             NodeRef::ParamRef(param) => {
                 return Err(error(
-                    SQLSTATE_UNDEFINED_PARAMETER,
+                    ERRCODE_UNDEFINED_PARAMETER,
                     format!("there is no parameter ${}", param.number),
                 ));
             }
@@ -9766,21 +9765,21 @@ fn validate_generation_expression(
                 }
                 if call.over.is_some() {
                     return Err(error(
-                        SQLSTATE_WINDOWING_ERROR,
+                        ERRCODE_WINDOWING_ERROR,
                         "window functions are not allowed in column generation expressions"
                             .to_string(),
                     ));
                 }
                 if is_aggregate_call(call) {
                     return Err(error(
-                        SQLSTATE_GROUPING_ERROR,
+                        ERRCODE_GROUPING_ERROR,
                         "aggregate functions are not allowed in column generation expressions"
                             .to_string(),
                     ));
                 }
                 if pg_func(&name).is_some_and(|f| f.set_returning) {
                     return Err(error(
-                        SQLSTATE_FEATURE_NOT_SUPPORTED,
+                        ERRCODE_FEATURE_NOT_SUPPORTED,
                         "set-returning functions are not allowed in column generation expressions"
                             .to_string(),
                     ));
@@ -9850,19 +9849,19 @@ fn validate_column_reference(
     validate_column_qualifiers(qualifiers, table)?;
     if is_system_column(name) {
         return Err(error(
-            SQLSTATE_INVALID_COLUMN_REFERENCE,
+            ERRCODE_INVALID_COLUMN_REFERENCE,
             format!("cannot use system column \"{name}\" in column generation expression"),
         ));
     }
     if table.has_all_columns && !table.columns.iter().any(|(c, _)| *c == name) {
         return Err(error(
-            SQLSTATE_UNDEFINED_COLUMN,
+            ERRCODE_UNDEFINED_COLUMN,
             format!("column \"{name}\" does not exist"),
         ));
     }
     if table.generated_columns.contains(&name) {
         return Err(error(
-            SQLSTATE_INVALID_OBJECT_DEFINITION,
+            ERRCODE_INVALID_OBJECT_DEFINITION,
             format!("cannot use generated column \"{name}\" in column generation expression"),
         ));
     }
@@ -9882,14 +9881,14 @@ fn validate_column_qualifiers(
     };
     if qualifying_table != table.table_name {
         return Err(ParseError::sqlstate(
-            SQLSTATE_UNDEFINED_TABLE,
+            ERRCODE_UNDEFINED_TABLE,
             format!("missing FROM-clause entry for table \"{qualifying_table}\""),
         ));
     }
     if let (Some(schema), Some(table_schema)) = (schema, table.schema_name) {
         if schema != table_schema {
             return Err(ParseError::sqlstate(
-                SQLSTATE_UNDEFINED_TABLE,
+                ERRCODE_UNDEFINED_TABLE,
                 format!("invalid reference to FROM-clause entry for table \"{qualifying_table}\""),
             ));
         }
@@ -10055,7 +10054,7 @@ fn reject_foreign_key_actions_on_generated_column(
 ) -> Result<(), ParseError> {
     let error = |event: &str| {
         ParseError::sqlstate(
-            SQLSTATE_SYNTAX_ERROR,
+            ERRCODE_SYNTAX_ERROR,
             format!(
                 "invalid {event} action for foreign key constraint containing generated column"
             ),
@@ -10481,14 +10480,14 @@ pub fn check_enum_labels(parse_result: &ParseResult) -> Result<(), ParseError> {
         .find(|label| label.len() > MAX_IDENTIFIER_BYTES)
     {
         return Err(ParseError::sqlstate(
-            SQLSTATE_INVALID_NAME,
+            ERRCODE_INVALID_NAME,
             format!("invalid enum label \"{label}\""),
         ));
     }
     let mut seen = std::collections::HashSet::new();
     if !labels.iter().all(|label| seen.insert(label)) {
         return Err(ParseError::sqlstate(
-            SQLSTATE_UNIQUE_VIOLATION,
+            ERRCODE_UNIQUE_VIOLATION,
             "duplicate key value violates unique constraint \"pg_enum_typid_label_index\"",
         ));
     }
@@ -10843,7 +10842,7 @@ fn create_schema_elements(
                 if relation.schemaname.is_empty() {
                     relation.schemaname = schema.to_string();
                 } else if relation.schemaname != schema {
-                    return Err(ParseError::sqlstate(SQLSTATE_INVALID_SCHEMA_DEFINITION, format!(
+                    return Err(ParseError::sqlstate(ERRCODE_INVALID_SCHEMA_DEFINITION, format!(
                             "CREATE specifies a schema ({}) different from the one being created ({schema})",
                             relation.schemaname
                         )));
@@ -10851,7 +10850,7 @@ fn create_schema_elements(
             }
             let sql = element
                 .deparse(pg_query::DeparseOptions::default())
-                .map_err(|e| ParseError::sqlstate(SQLSTATE_FEATURE_NOT_SUPPORTED, e.to_string()))?;
+                .map_err(|e| ParseError::sqlstate(ERRCODE_FEATURE_NOT_SUPPORTED, e.to_string()))?;
             Ok((order, sql))
         })
         .collect::<Result<Vec<_>, ParseError>>()?;
@@ -11161,7 +11160,7 @@ pub fn try_extract_grant(parse_result: &ParseResult) -> Result<Option<PgGrantStm
         }
         if !columns_allowed {
             return Err(ParseError::sqlstate(
-                SQLSTATE_INVALID_GRANT_OPERATION,
+                ERRCODE_INVALID_GRANT_OPERATION,
                 "column privileges are only valid for relations",
             ));
         }
@@ -11292,7 +11291,7 @@ fn relation_privilege(name: &str, on_sequences: bool) -> Result<ast::Privilege, 
     };
     privilege.ok_or_else(|| {
         ParseError::sqlstate(
-            SQLSTATE_INVALID_GRANT_OPERATION,
+            ERRCODE_INVALID_GRANT_OPERATION,
             format!(
                 "invalid privilege type {} for {}",
                 name.to_uppercase(),
@@ -11310,7 +11309,7 @@ fn schema_privilege(name: &str) -> Result<ast::Privilege, ParseError> {
         "usage" => Ok(ast::Privilege::Usage),
         "create" => Ok(ast::Privilege::Create),
         _ => Err(ParseError::sqlstate(
-            SQLSTATE_INVALID_GRANT_OPERATION,
+            ERRCODE_INVALID_GRANT_OPERATION,
             format!(
                 "invalid privilege type {} for schema",
                 match name {
@@ -11720,7 +11719,7 @@ pub fn try_extract_copy_from(
                 let val = copy_string_option(def)?;
                 if val.len() != 1 {
                     return Err(ParseError::sqlstate(
-                        SQLSTATE_FEATURE_NOT_SUPPORTED,
+                        ERRCODE_FEATURE_NOT_SUPPORTED,
                         "COPY delimiter must be a single one-byte character",
                     ));
                 }
@@ -12107,7 +12106,7 @@ fn sql_function_definition(
                     Some(Node::Integer(integer)) => f64::from(integer.ival),
                     Some(Node::Float(float)) => float.fval.parse().map_err(|_| {
                         ParseError::sqlstate(
-                            SQLSTATE_FEATURE_NOT_SUPPORTED,
+                            ERRCODE_FEATURE_NOT_SUPPORTED,
                             format!("invalid number: {}", float.fval),
                         )
                     })?,
@@ -12284,7 +12283,7 @@ fn written_type_name(type_name: &pg_query::protobuf::TypeName) -> Result<String,
 fn copy_string_option(def: &pg_query::protobuf::DefElem) -> Result<String, ParseError> {
     def_elem_string_val(def).ok_or_else(|| {
         ParseError::sqlstate(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            ERRCODE_FEATURE_NOT_SUPPORTED,
             format!(
                 "COPY {} requires a string argument",
                 def.defname.to_uppercase()
@@ -12475,7 +12474,7 @@ pub fn similar_to_regex(pattern: &str, escape: &str) -> Result<String, ParseErro
         (escape, None) => escape,
         _ => {
             return Err(ParseError::sqlstate(
-                SQLSTATE_INVALID_ESCAPE_SEQUENCE,
+                ERRCODE_INVALID_ESCAPE_SEQUENCE,
                 "invalid escape string: Escape string must be empty or one character.".to_string(),
             ))
         }
@@ -12512,7 +12511,7 @@ pub fn similar_to_regex(pattern: &str, escape: &str) -> Result<String, ParseErro
                         0 => "){1,1}?(",
                         1 => "){1,1}(?:",
                         _ => {
-                            return Err(ParseError::sqlstate(SQLSTATE_INVALID_USE_OF_ESCAPE_CHARACTER, "SQL regular expression may not contain more than two escape-double-quote separators".to_string()))
+                            return Err(ParseError::sqlstate(ERRCODE_INVALID_USE_OF_ESCAPE_CHARACTER, "SQL regular expression may not contain more than two escape-double-quote separators".to_string()))
                         }
                     });
                     separators += 1;
@@ -12823,7 +12822,7 @@ fn reject_positions_in_empty_select_list(
         })) = &item.node
         {
             return Err(ParseError::sqlstate(
-                SQLSTATE_INVALID_COLUMN_REFERENCE,
+                ERRCODE_INVALID_COLUMN_REFERENCE,
                 format!("{clause} position {} is not in select list", position.ival),
             ));
         }
@@ -12921,7 +12920,7 @@ fn compound_operator(
             Err(ParseError::not_supported("INTERSECT ALL / EXCEPT ALL"))
         }
         (other, _) => Err(ParseError::sqlstate(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            ERRCODE_FEATURE_NOT_SUPPORTED,
             format!("Unsupported set operation: {other:?}"),
         )),
     }
@@ -13163,14 +13162,14 @@ fn star_argument_error(names: &[pg_query::protobuf::Node]) -> ParseError {
         Err(error) => return error,
     };
     ParseError::sqlstate(
-        SQLSTATE_WRONG_OBJECT_TYPE,
+        ERRCODE_WRONG_OBJECT_TYPE,
         format!("{name}(*) specified, but {name} is not an aggregate function"),
     )
 }
 
 fn no_such_function(name: &str) -> ParseError {
     ParseError::sqlstate(
-        SQLSTATE_UNDEFINED_FUNCTION,
+        ERRCODE_UNDEFINED_FUNCTION,
         format!("no such function: {name}"),
     )
 }
@@ -13205,7 +13204,7 @@ fn function_name(names: &[pg_query::protobuf::Node]) -> Result<String, ParseErro
         || FUNCTIONS_USER_SQL_CANNOT_CALL.contains(&name.as_str())
     {
         return Err(ParseError::sqlstate(
-            SQLSTATE_UNDEFINED_FUNCTION,
+            ERRCODE_UNDEFINED_FUNCTION,
             format!("no such function: {name}"),
         ));
     }
@@ -16846,7 +16845,7 @@ mod tests {
         assert_eq!(
             name_of_added_constraint(foreign_key, same_table),
             Err(format!(
-                "{SQLSTATE_DUPLICATE_OBJECT}: constraint \"x\" for relation \"t\" already exists"
+                "{ERRCODE_DUPLICATE_OBJECT}: constraint \"x\" for relation \"t\" already exists"
             ))
         );
         // PostgreSQL checks the name of a UNIQUE or CHECK constraint after
@@ -17581,23 +17580,23 @@ mod tests {
         };
         assert_rejected(
             "CREATE TABLE t (a text, c text GENERATED ALWAYS AS (upper(a) || 'x') STORED)",
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            ERRCODE_FEATURE_NOT_SUPPORTED,
         );
         assert_rejected(
             "CREATE TABLE t (a int, c int GENERATED ALWAYS AS (COALESCE(a, 1) + 1) STORED)",
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            ERRCODE_FEATURE_NOT_SUPPORTED,
         );
         assert_rejected(
             "ALTER TABLE t ADD COLUMN c int GENERATED ALWAYS AS (a + 1) STORED",
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            ERRCODE_FEATURE_NOT_SUPPORTED,
         );
         assert_rejected(
             "CREATE TABLE t (ts timestamp, c text GENERATED ALWAYS AS ((ts + interval '1 day')::text) STORED)",
-            SQLSTATE_INVALID_OBJECT_DEFINITION,
+            ERRCODE_INVALID_OBJECT_DEFINITION,
         );
         assert_rejected(
             "CREATE TABLE t (a timestamptz, b timestamptz, c text GENERATED ALWAYS AS ((a - b)::text) STORED)",
-            SQLSTATE_INVALID_OBJECT_DEFINITION,
+            ERRCODE_INVALID_OBJECT_DEFINITION,
         );
         for sql in [
             "CREATE TABLE t (a int, b int, c int GENERATED ALWAYS AS ((a + b) + 1) STORED)",
@@ -18266,7 +18265,7 @@ mod tests {
                     message: got,
                     ..
                 }) => {
-                    assert_eq!(sqlstate, SQLSTATE_FEATURE_NOT_SUPPORTED, "{sql}");
+                    assert_eq!(sqlstate, ERRCODE_FEATURE_NOT_SUPPORTED, "{sql}");
                     assert_eq!(got, message, "{sql}");
                 }
                 other => panic!("{sql}: {other:?}"),
@@ -18282,7 +18281,7 @@ mod tests {
             Err(ParseError::Sqlstate {
                 sqlstate, message, ..
             }) => {
-                assert_eq!(sqlstate, SQLSTATE_INVALID_GRANT_OPERATION);
+                assert_eq!(sqlstate, ERRCODE_INVALID_GRANT_OPERATION);
                 assert_eq!(
                     message,
                     "column names cannot be included in GRANT/REVOKE ROLE"
@@ -18366,7 +18365,7 @@ mod tests {
                 matches!(
                     result,
                     Err(ParseError::Sqlstate {
-                        sqlstate: SQLSTATE_FEATURE_NOT_SUPPORTED,
+                        sqlstate: ERRCODE_FEATURE_NOT_SUPPORTED,
                         ..
                     })
                 ),

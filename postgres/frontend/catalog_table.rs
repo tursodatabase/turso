@@ -22,6 +22,10 @@
 //! of the engine that read that table, and its unique indexes, thus see only
 //! rows that exist.
 //!
+//! A catalog without a unique index on integer columns, such as
+//! `pg_depend`, has no key. A statement cannot delete or replace a built-in
+//! row of such a catalog, and every query reads all its rows.
+//!
 //! Only some rows can be written (see [`Catalog::is_writable`]): a row of a
 //! pinned object cannot, and neither can a built-in row whose oid is that of
 //! another object in another release of PostgreSQL. A tombstone therefore
@@ -53,11 +57,12 @@ use turso_core::{
 use turso_ext::{
     ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode,
 };
+use turso_pg_catalog::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
 use turso_pg_catalog::{
-    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgDescription, PgEnum,
-    PgIndex, PgInitPrivs, PgNamespace, PgPolicy, PgSequence, RowObject, RowSink,
+    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgConstraint,
+    PgDepend, PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace, PgPolicy, PgSequence,
+    RowObject, RowSink,
 };
-use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
 
 use crate::casts::CastType;
 use crate::catalog::{PostgresDialect, TypingMode};
@@ -82,7 +87,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 8]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 10]> = LazyLock::new(|| {
     [
         // CREATE SCHEMA and DROP SCHEMA write it, and the schema loader
         // reads it.
@@ -108,6 +113,14 @@ static CATALOG_TABLES: LazyLock<[Catalog; 8]> = LazyLock::new(|| {
         // the column or its table write it, and the load of the schema
         // state reads it.
         Catalog::of::<PgAttrdef>(),
+        // The statements that create and drop a table, add a constraint or
+        // drop a column write it, and the load of the schema state reads it.
+        Catalog::of::<PgConstraint>(),
+        // The statements that create and drop a table, an index, a
+        // constraint, a column default, a view or an owned sequence write
+        // it, and the load of the schema state reads the owner of each
+        // sequence.
+        Catalog::of::<PgDepend>(),
     ]
 });
 
@@ -208,7 +221,7 @@ impl Catalog {
         let readers = table.columns().iter().map(BuiltinReader::of).collect();
         let key = C::ROWS.key_columns();
         assert!(
-            (1..=TOMBSTONE_KEY_COLUMNS).contains(&key.len()),
+            key.len() <= TOMBSTONE_KEY_COLUMNS,
             "a tombstone holds the key of a row of {}",
             C::NAME
         );
@@ -219,7 +232,7 @@ impl Catalog {
             ObjectCatalog::Column(column) => vec![object.oid_column, column],
         };
         assert!(
-            object_columns.iter().all(|column| key.contains(column)),
+            key.is_empty() || object_columns.iter().all(|column| key.contains(column)),
             "the key of {} has the columns of the object of a row",
             C::NAME
         );
@@ -252,7 +265,10 @@ impl Catalog {
             create_sql,
             select_sql,
         };
-        catalog.deletable = (0..C::ROWS.len())
+        // A tombstone names a built-in row by its key, so a catalog without
+        // a key has none.
+        let deletable = if key.is_empty() { 0 } else { C::ROWS.len() };
+        catalog.deletable = (0..deletable)
             .filter(|&index| {
                 let mut row = Vec::new();
                 C::ROWS.row(index, &mut ValueRow(&mut row));
@@ -401,7 +417,7 @@ impl Catalog {
         let writer = CatalogWriter::open_table(program, schema, TOMBSTONE_TABLE_NAME, 1)?
             .ok_or_else(|| {
                 sqlstate_error(
-                    SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+                    ERRCODE_READ_ONLY_SQL_TRANSACTION,
                     format!("the database has no {TOMBSTONE_TABLE_NAME} table"),
                     None,
                 )
@@ -528,7 +544,8 @@ impl BuiltinReader {
 /// the syntax of the engine, as the engine stores the SQL of an internal
 /// table, so the internal dialect of the PostgreSQL dialect parses it.
 /// Each column has a type of PostgreSQL that the frontend registers, but
-/// not always the type of the column in PostgreSQL: an `oid` is an `int4`.
+/// not always the type of the column in PostgreSQL: a `regproc` is an
+/// `int4`.
 /// Once each column has its type, the generator writes PostgreSQL syntax.
 fn parse_catalog_sql(sql: &str) -> ast::Stmt {
     match parse_statement(catalog_dialect().get_internal_dialect().as_ref(), sql) {
@@ -588,7 +605,7 @@ impl VirtualTableModule for CatalogVTab {
         let columns = create_sql
             .strip_suffix(") STRICT")
             .expect("the stored table of a catalog is STRICT");
-        Ok(format!("{columns}, tableoid int4 HIDDEN) STRICT"))
+        Ok(format!("{columns}, tableoid oid HIDDEN) STRICT"))
     }
 
     fn create(&self, _args: &[Value]) -> Result<Self::Table> {
@@ -1060,8 +1077,8 @@ mod tests {
         assert_eq!(
             description.create_sql,
             [
-                "CREATE TABLE pg_description (objoid int4 NOT NULL, \
-                 classoid int4 NOT NULL, objsubid int4 NOT NULL, \
+                "CREATE TABLE pg_description (objoid oid NOT NULL, \
+                 classoid oid NOT NULL, objsubid int4 NOT NULL, \
                  description text NOT NULL) STRICT",
                 "CREATE UNIQUE INDEX pg_description_o_c_o_index \
                  ON pg_description (objoid, classoid, objsubid)",
@@ -1080,7 +1097,7 @@ mod tests {
         let collation = Catalog::of::<PgCollation>();
         assert!(collation.table.get_rowid_alias_column().is_some());
         assert!(
-            collation.create_sql[0].starts_with("CREATE TABLE pg_collation (oid int4 PRIMARY KEY,")
+            collation.create_sql[0].starts_with("CREATE TABLE pg_collation (oid oid PRIMARY KEY,")
         );
         assert!(!collation
             .create_sql
@@ -1101,22 +1118,22 @@ mod tests {
         let overlay_sql = |catalog| CatalogVTab(catalog).schema(&[]).unwrap();
         assert_eq!(
             overlay_sql(catalog::<PgEnum>()),
-            "CREATE TABLE pg_enum (oid int4 PRIMARY KEY, enumtypid int4 NOT NULL, \
+            "CREATE TABLE pg_enum (oid oid PRIMARY KEY, enumtypid oid NOT NULL, \
              enumsortorder float4 NOT NULL, enumlabel name NOT NULL, \
-             tableoid int4 HIDDEN) STRICT"
+             tableoid oid HIDDEN) STRICT"
         );
         assert_eq!(
             overlay_sql(catalog::<PgInitPrivs>()),
-            "CREATE TABLE pg_init_privs (objoid int4 NOT NULL, classoid int4 NOT NULL, \
+            "CREATE TABLE pg_init_privs (objoid oid NOT NULL, classoid oid NOT NULL, \
              objsubid int4 NOT NULL, privtype \"char\" NOT NULL, initprivs text NOT NULL, \
-             tableoid int4 HIDDEN) STRICT"
+             tableoid oid HIDDEN) STRICT"
         );
         let types: Vec<String> = overlay_columns("pg_namespace")
             .unwrap()
             .iter()
             .map(|column| column.ty_str.clone())
             .collect();
-        assert_eq!(types, ["int4", "name", "int4", "text"]);
+        assert_eq!(types, ["oid", "name", "oid", "text"]);
         assert!(overlay_columns("pg_type").is_none());
     }
 

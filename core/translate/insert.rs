@@ -53,8 +53,7 @@ use crate::{
             emit_non_from_clause_subquery, BoundReturning,
         },
         trigger_exec::{
-            columns_modified_by_triggers, fire_trigger, get_triggers_including_temp,
-            has_triggers_including_temp, TriggerContext,
+            fire_triggers, has_triggers_including_temp, FiringEvent, FiringRow, FiringStatement,
         },
         upsert::{
             bind_do_update, emit_upsert, resolve_upsert_target, BoundDoUpdate, ResolvedUpsertTarget,
@@ -66,7 +65,10 @@ use crate::{
         builder::{
             CursorKey, CursorType, DmlColumnContext, DmlRowForm, ProgramBuilder, ProgramBuilderOpts,
         },
-        insn::{to_u32, ConstraintInfo, IdxInsertFlags, InsertFlags, Insn, RegisterOrLiteral},
+        insn::{
+            to_u32, ConstraintInfo, FkCounterKind, IdxInsertFlags, InsertFlags, Insn,
+            RegisterOrLiteral,
+        },
         BranchOffset,
     },
     Connection, LimboError, Result, VirtualTable,
@@ -290,7 +292,7 @@ pub(super) fn bind_insert_statement(
         &lowercase_name,
         table.columns(),
         ast::Privilege::Insert,
-        &inserted_columns(&table, &columns, &default_columns, &body),
+        || inserted_columns(&table, &columns, &default_columns, &body),
         &roles::ColumnsRead::default(),
     );
     let allow_dbpage_write = if let Some(virtual_table) = table.virtual_table() {
@@ -527,8 +529,8 @@ pub(super) struct BoundInsert {
     source: InsertSource,
     #[allow(clippy::vec_box)]
     values: Vec<Box<Expr>>,
-    table_references: TableReferences,
-    returning: BoundReturning,
+    pub(super) table_references: TableReferences,
+    pub(super) returning: BoundReturning,
     allow_dbpage_write: bool,
     upsert_actions: Vec<(ResolvedUpsertTarget, Box<Upsert>)>,
     do_updates: Vec<Option<BoundDoUpdate>>,
@@ -576,7 +578,6 @@ pub(super) fn compile_insert(
         &lowercase_name,
     );
 
-    program.set_resolve_type(on_conflict.unwrap_or(ResolveType::Abort));
     let mut upsert_actions: Vec<_> = upsert_actions
         .into_iter()
         .map(|(target, action)| (target, program.allocate_label(), action))
@@ -683,9 +684,6 @@ pub(super) fn compile_insert(
         None,
         namespace,
     )?;
-    program
-        .flags
-        .set_has_statement_conflict(on_conflict.is_some());
 
     // Open an ephemeral table for buffering RETURNING results.
     // All DML completes before any RETURNING rows are yielded to the caller.
@@ -738,22 +736,20 @@ pub(super) fn compile_insert(
     let has_user_provided_rowid = btree_table.has_rowid && columns.rowid.is_supplied();
     let insertion = build_insertion(program, &table, &columns)?;
 
-    let relevant_before_triggers = get_triggers_including_temp(
-        resolver,
+    // The statements of the triggers take the conflict resolution of an
+    // enclosing UPSERT DO UPDATE, which forces ABORT, or else of the OR clause
+    // of this INSERT, as in SQLite. Without both, they keep their own.
+    let firing = FiringStatement {
+        table: &btree_table,
         namespace,
-        TriggerEvent::Insert,
-        TriggerTime::Before,
-        None,
-        &btree_table,
-        connection,
-    );
+        event: FiringEvent::Insert,
+        conflict_override: program
+            .trigger_conflict_override
+            .or(ctx.statement_on_conflict),
+    };
+    let before_triggers = resolver.triggers().of(&firing, TriggerTime::Before)?;
     // NEW is the row itself (see emit_row_for_before_triggers), so a BEFORE trigger that
     // assigns to NEW writes the registers of these columns.
-    let assigned_columns = columns_modified_by_triggers(
-        &relevant_before_triggers,
-        &btree_table,
-        resolver.catalog.dialect.as_ref(),
-    )?;
     translate_rows_and_open_tables(
         program,
         resolver,
@@ -761,7 +757,7 @@ pub(super) fn compile_insert(
         &ctx,
         &values,
         inserting_multiple_rows,
-        &assigned_columns,
+        before_triggers.assigned_new_columns(),
     )?;
 
     // Emit subqueries for RETURNING clause (uncorrelated subqueries are evaluated once)
@@ -782,7 +778,7 @@ pub(super) fn compile_insert(
     //   3. NOT NULL, conversion to the column types, generated columns
     //   4. CHECK, uniqueness, foreign keys
     //   5. MakeRecord, Insert, AFTER triggers
-    let has_before_triggers = !relevant_before_triggers.is_empty();
+    let has_before_triggers = !before_triggers.is_empty();
     if has_before_triggers {
         let new_key_reg =
             emit_new_rowid_for_before_triggers(program, &insertion, has_user_provided_rowid);
@@ -815,35 +811,9 @@ pub(super) fn compile_insert(
             ctx.table,
             insertion.first_col_register(),
         )?;
-        // Determine the conflict resolution to propagate to triggers:
-        // 1. If there's already an override from UPSERT DO UPDATE context, use it (forces ABORT)
-        // 2. If the INSERT uses an explicit ON CONFLICT clause, propagate it to
-        //    trigger statements (per SQLite semantics, the outer statement's
-        //    conflict resolution overrides the trigger body's)
-        // 3. Otherwise, don't override (use statement's own conflict resolution)
-        let trigger_ctx = TriggerContext::new(
-            btree_table.clone(),
-            Some(new_registers),
-            None, // No OLD for INSERT
-        );
-        let trigger_ctx = match program
-            .trigger_conflict_override
-            .or(ctx.statement_on_conflict)
-        {
-            Some(override_conflict) => trigger_ctx.with_override_conflict(override_conflict),
-            None => trigger_ctx,
-        };
-        for trigger in relevant_before_triggers {
-            fire_trigger(
-                program,
-                resolver,
-                trigger,
-                &trigger_ctx,
-                connection,
-                namespace,
-                ctx.loop_labels.row_done,
-            )?;
-        }
+        // An INSERT has no OLD row. RAISE(IGNORE) skips the row.
+        let row = FiringRow::new(Some(new_registers), None, ctx.loop_labels.row_done);
+        fire_triggers(program, resolver, &firing, &before_triggers, &row)?;
     }
 
     // The inserted values are the user's values until ENCODE runs below.
@@ -1033,8 +1003,8 @@ pub(super) fn compile_insert(
         insertion.row_registers(),
     )?;
 
-    // Evaluate CHECK constraints after NOT NULL default substitution and before index mutations.
-    let check_halt_on_error = program.constraint_halt_on_error(ctx.on_conflict);
+    // Evaluate CHECK constraints after NOT NULL default substitution and before
+    // index mutations.
     emit_check_constraints(
         program,
         &ctx.table.check_constraints,
@@ -1044,7 +1014,6 @@ pub(super) fn compile_insert(
         insertion.row_registers(),
         connection,
         ctx.on_conflict,
-        check_halt_on_error,
         ctx.loop_labels.row_done,
         &table_references,
     )?;
@@ -1134,16 +1103,8 @@ pub(super) fn compile_insert(
 
     // The AFTER INSERT triggers fire after the row is written, but the foreign
     // key checks below need to know whether there are any.
-    let relevant_after_triggers = get_triggers_including_temp(
-        resolver,
-        namespace,
-        TriggerEvent::Insert,
-        TriggerTime::After,
-        None,
-        &btree_table,
-        connection,
-    );
-    let has_after_triggers = !relevant_after_triggers.is_empty();
+    let after_triggers = resolver.triggers().of(&firing, TriggerTime::After)?;
+    let has_after_triggers = !after_triggers.is_empty();
 
     if has_fks {
         // The FK checks run before any writes (IdxInsert / Insert), in the
@@ -1258,31 +1219,12 @@ pub(super) fn compile_insert(
             .map(|(_, reg)| reg)
             .chain(std::iter::once(insertion.key_register()))
             .collect();
-        // Determine the conflict resolution to propagate to AFTER triggers (same logic as BEFORE)
-        let trigger_ctx_after =
-            TriggerContext::new(btree_table.clone(), Some(new_registers_after), None);
-        let trigger_ctx_after = match program
-            .trigger_conflict_override
-            .or(ctx.statement_on_conflict)
-        {
-            Some(override_conflict) => trigger_ctx_after.with_override_conflict(override_conflict),
-            None => trigger_ctx_after,
-        };
         // RAISE(IGNORE) in an AFTER trigger should only abort the trigger body,
         // not skip post-row work (FK counters, autoincrement, CDC).
         // Use a label that falls through to the next instruction after the trigger loop.
         let after_trigger_done = program.allocate_label();
-        for trigger in relevant_after_triggers {
-            fire_trigger(
-                program,
-                resolver,
-                trigger,
-                &trigger_ctx_after,
-                connection,
-                namespace,
-                after_trigger_done,
-            )?;
-        }
+        let row_after = FiringRow::new(Some(new_registers_after), None, after_trigger_done);
+        fire_triggers(program, resolver, &firing, &after_triggers, &row_after)?;
         program.preassign_label_to_next_insn(after_trigger_done);
     }
 
@@ -1878,7 +1820,7 @@ fn emit_rowid_generation(
             constraint_info: None,
             err_code: crate::error::SQLITE_FULL,
             description: "database or disk is full".to_string(),
-            on_error: None,
+            on_error: crate::vdbe::insn::HaltAction::ABORT,
             description_reg: None,
         });
 
@@ -2178,26 +2120,21 @@ fn emit_notnulls(
                 target_pc: ctx.loop_labels.row_done,
             });
         } else {
-            let all_regs: Vec<usize> = insertion
+            let all_regs: smallvec::SmallVec<[usize; 2]> = insertion
                 .row_registers()
                 .filter(|(column, _)| !column.is_virtual_generated())
                 .map(|(_, reg)| reg)
                 .collect();
-            let all_names: Vec<String> = insertion
-                .col_mappings
-                .iter()
-                .filter(|m| !m.column.is_virtual_generated())
-                .map(|m| m.column.name.clone())
-                .collect();
-            let col_name = column_mapping.column.name.clone();
             let mut constraint_info = ConstraintInfo {
                 kind: crate::ConstraintKind::NotNull,
                 constraint_name: None,
                 index_name: None,
-                table_name: ctx.table.name.as_str().to_string(),
-                column_names: vec![col_name],
+                table_name: ast::Name::exact_str(ctx.table.name.as_str()),
+                column_names: smallvec::smallvec![ast::Name::exact_str(
+                    &column_mapping.column.name
+                )],
+                row_values: !all_regs.is_empty(),
                 violation_regs: all_regs,
-                row_col_names: all_names,
                 foreign_key: None,
             };
             // HaltIfNull runs for every row, so jump over the decode of the
@@ -2216,7 +2153,19 @@ fn emit_notnulls(
                     reg: check_reg,
                     target_pc: value_not_null,
                 });
-                emit_constraint_values_output(program, resolver, ctx.table, &mut constraint_info)?;
+                let row_names: Vec<&str> = insertion
+                    .col_mappings
+                    .iter()
+                    .filter(|m| !m.column.is_virtual_generated())
+                    .map(|m| m.column.name.as_str())
+                    .collect();
+                emit_constraint_values_output(
+                    program,
+                    resolver,
+                    ctx.table,
+                    &mut constraint_info,
+                    &row_names,
+                )?;
             }
             program.emit_insn(Insn::HaltIfNull {
                 constraint_info: Some(Box::new(constraint_info)),
@@ -2231,7 +2180,7 @@ fn emit_notnulls(
                     description.push_str(&column_mapping.column.name);
                     description
                 },
-                on_error: program.constraint_halt_on_error(effective),
+                on_error: crate::error::ErrorAction::from_resolve_type(effective),
             });
             program.preassign_label_to_next_insn(value_not_null);
         }
@@ -2310,7 +2259,7 @@ fn require_upsert_privileges(
             &target.table.legacy_name_ref(),
             target.table.columns(),
             ast::Privilege::Update,
-            &updated,
+            || updated,
             &roles::ColumnsRead::default(),
         );
     }
@@ -3639,18 +3588,17 @@ fn emit_pk_uniqueness_check(
                 ctx.table
                     .primary_key_columns
                     .iter()
-                    .map(|(n, _)| n.clone())
-                    .collect(),
-                (0..ctx.table.primary_key_columns.len())
-                    .map(|i| pk_regs + i)
-                    .collect(),
+                    .map(|(n, _)| n.as_str()),
+                pk_regs..pk_regs + ctx.table.primary_key_columns.len(),
             );
-            emit_constraint_values_output(program, resolver, ctx.table, &mut constraint_info)?;
+            emit_constraint_values_output(program, resolver, ctx.table, &mut constraint_info, &[])?;
             program.emit_insn(Insn::Halt {
                 constraint_info: Some(Box::new(constraint_info)),
                 err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
                 description: raw_desc,
-                on_error: program.constraint_halt_on_error(preflight.effective_on_conflict),
+                on_error: crate::vdbe::insn::HaltAction::Error(
+                    crate::error::ErrorAction::from_resolve_type(preflight.effective_on_conflict),
+                ),
                 description_reg: None,
             });
         }
@@ -3707,12 +3655,14 @@ fn emit_pk_uniqueness_check(
             constraint_info: Some(Box::new(ConstraintInfo::primary_key(
                 ctx.table.name.as_str(),
                 ctx.table.primary_key_constraint_name.clone(),
-                vec![rowid_column_name.to_string()],
-                vec![insertion.key_register()],
+                [rowid_column_name],
+                [insertion.key_register()],
             ))),
             err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
             description: raw_desc,
-            on_error: program.constraint_halt_on_error(preflight.effective_on_conflict),
+            on_error: crate::vdbe::insn::HaltAction::Error(
+                crate::error::ErrorAction::from_resolve_type(preflight.effective_on_conflict),
+            ),
             description_reg: None,
         });
     }
@@ -3865,18 +3815,17 @@ fn emit_unique_index_check(
     } else {
         // ABORT/FAIL/ROLLBACK: halt on conflict.
         let raw_desc = format_unique_violation_desc(ctx.table, index);
-        let mut constraint_info = ConstraintInfo::unique_index(
-            ctx.table,
-            index,
-            (0..num_cols).map(|i| idx_start_reg + i).collect(),
-        );
-        emit_constraint_values_output(program, resolver, ctx.table, &mut constraint_info)?;
+        let mut constraint_info =
+            ConstraintInfo::unique_index(ctx.table, index, idx_start_reg..idx_start_reg + num_cols);
+        emit_constraint_values_output(program, resolver, ctx.table, &mut constraint_info, &[])?;
         let err_code = constraint_info.kind.sqlite_extended_result_code();
         program.emit_insn(Insn::Halt {
             constraint_info: Some(Box::new(constraint_info)),
             err_code,
             description: raw_desc,
-            on_error: program.constraint_halt_on_error(preflight.effective_on_conflict),
+            on_error: crate::vdbe::insn::HaltAction::Error(
+                crate::error::ErrorAction::from_resolve_type(preflight.effective_on_conflict),
+            ),
             description_reg: None,
         });
     }
@@ -4831,14 +4780,14 @@ pub fn emit_parent_side_fk_decrement_on_insert(
     for pref in resolver.with_schema(database_id, |s| {
         s.resolved_fks_referencing(namespace.id, parent_table.name.as_str())
     })? {
-        let is_deferred = resolver.fk_is_deferred(&pref.fk);
-        if !is_deferred && !immediate_violations_possible {
+        let counter = resolver.fk_counter(&pref.fk);
+        if counter == FkCounterKind::Statement && !immediate_violations_possible {
             continue;
         }
         // Nothing to do if the parent counter is 0
         let skip_fk = program.allocate_label();
         program.emit_insn(Insn::FkIfZero {
-            deferred: is_deferred,
+            counter,
             target_pc: skip_fk,
         });
 
@@ -4855,7 +4804,7 @@ pub fn emit_parent_side_fk_decrement_on_insert(
             resolver,
             |p| {
                 let next = p.allocate_label();
-                emit_guarded_fk_decrement(p, next, is_deferred);
+                emit_guarded_fk_decrement(p, next, counter);
                 p.preassign_label_to_next_insn(next);
                 Ok(())
             },

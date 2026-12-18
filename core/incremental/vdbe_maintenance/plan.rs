@@ -14,7 +14,7 @@ use crate::translate::expr::{expr_is_nondeterministic, WalkControl};
 use crate::translate::expr_context::ExprContext;
 use crate::translate::new_program_builder;
 use crate::translate::optimizer::optimize_plan;
-use crate::translate::optimizer::unnest::rewrite_correlated_subqueries;
+use crate::translate::optimizer::unnest::{rewrite_correlated_subqueries, UnnestMode};
 use crate::translate::plan::{
     Aggregate, JoinType, Plan, QueryDestination, SelectPlan, SubqueryState, TableReferences,
 };
@@ -1101,16 +1101,17 @@ fn refuse_custom_types_in_select(plan: &SelectPlan, schema: &crate::schema::Sche
     Ok(())
 }
 
-/// Turn every correlated subquery the regular planner can rewrite into a join
-/// (EXISTS and IN into semi joins, NOT EXISTS into anti joins, scalar
+/// Turn every correlated subquery that view maintenance can rewrite into a
+/// join (EXISTS and IN into semi joins, NOT EXISTS into anti joins, scalar
 /// aggregates into LEFT JOINs), in this plan and in every FROM-clause
-/// subquery.
+/// subquery. Fail when a correlated subquery is left.
 ///
 /// The regular optimizer chooses between a correlated subquery and its
 /// rewrite by cost. Maintenance cannot run a correlated subquery, and the
 /// view's plan is rebuilt whenever the schema changes, so the choice must not
 /// depend on cost: a new index could otherwise make an accepted view
-/// impossible to maintain.
+/// impossible to maintain. The view is refused here, before `optimize_plan`
+/// can make that choice.
 fn unnest_correlated_subqueries(plan: &mut Plan, resolver: &Resolver) -> Result<()> {
     match plan {
         Plan::Select(select) => unnest_select_subqueries(select, resolver),
@@ -1142,7 +1143,18 @@ fn unnest_select_subqueries(plan: &mut SelectPlan, resolver: &Resolver) -> Resul
             unnest_correlated_subqueries(&mut Arc::make_mut(subquery).plan, resolver)?;
         }
     }
-    rewrite_correlated_subqueries(plan, resolver)?;
+    // Incremental maintenance supports joins but not correlated subqueries, so
+    // it asks for every rewrite that view maintenance allows.
+    rewrite_correlated_subqueries(plan, resolver, UnnestMode::ViewMaintenance)?;
+    // `optimize_plan` must not see a correlated subquery. See
+    // [unnest_correlated_subqueries].
+    if plan
+        .non_from_clause_subqueries
+        .iter()
+        .any(|subquery| subquery.correlated)
+    {
+        return unsupported("subqueries");
+    }
     Ok(())
 }
 

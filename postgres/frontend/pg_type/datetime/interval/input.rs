@@ -11,16 +11,16 @@ use super::arithmetic::{interval_out_of_range, DAYS_PER_MONTH};
 use super::Interval;
 use crate::error::sqlstate_error;
 use turso_core::{Result, Value};
-use turso_pg_parser::datetime_unit::DatetimeUnit;
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_DATETIME_FIELD_OVERFLOW, SQLSTATE_FEATURE_NOT_SUPPORTED,
-    SQLSTATE_INVALID_DATETIME_FORMAT, SQLSTATE_INVALID_PARAMETER_VALUE,
-    SQLSTATE_INVALID_TIME_ZONE_DISPLACEMENT_VALUE,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_DATETIME_FIELD_OVERFLOW, ERRCODE_FEATURE_NOT_SUPPORTED,
+    ERRCODE_INVALID_DATETIME_FORMAT, ERRCODE_INVALID_PARAMETER_VALUE,
+    ERRCODE_INVALID_TIME_ZONE_DISPLACEMENT_VALUE,
 };
+use turso_pg_parser::datetime_unit::DatetimeUnit;
 
 const WORK_BUFFER_LEN: usize = 256;
 const MONTHS_PER_YEAR: i32 = 12;
-const SQLSTATE_INTERVAL_FIELD_OVERFLOW: &str = "22015";
+const ERRCODE_INTERVAL_FIELD_OVERFLOW: &str = "22015";
 
 type Parsed<T> = std::result::Result<T, DateTimeError>;
 
@@ -50,30 +50,30 @@ pub(super) fn interval_input(text: &str) -> Result<Value> {
 fn parse_error(error: DateTimeError, text: &str) -> turso_core::LimboError {
     match error {
         DateTimeError::FieldOverflow => sqlstate_error(
-            SQLSTATE_INTERVAL_FIELD_OVERFLOW,
+            ERRCODE_INTERVAL_FIELD_OVERFLOW,
             format!("interval field value out of range: \"{text}\""),
             None,
         ),
         DateTimeError::MonthDayFieldOverflow => sqlstate_error(
-            SQLSTATE_DATETIME_FIELD_OVERFLOW,
+            ERRCODE_DATETIME_FIELD_OVERFLOW,
             format!("date/time field value out of range: \"{text}\""),
             None,
         ),
         DateTimeError::TimeZoneDisplacementOverflow => sqlstate_error(
-            SQLSTATE_INVALID_TIME_ZONE_DISPLACEMENT_VALUE,
+            ERRCODE_INVALID_TIME_ZONE_DISPLACEMENT_VALUE,
             format!("time zone displacement out of range: \"{text}\""),
             None,
         ),
         DateTimeError::BadTimeZone(zone) => sqlstate_error(
-            SQLSTATE_INVALID_PARAMETER_VALUE,
+            ERRCODE_INVALID_PARAMETER_VALUE,
             format!("time zone \"{zone}\" not recognized"),
             None,
         ),
         DateTimeError::NotSupported(message) => {
-            sqlstate_error(SQLSTATE_FEATURE_NOT_SUPPORTED, message, None)
+            sqlstate_error(ERRCODE_FEATURE_NOT_SUPPORTED, message, None)
         }
         DateTimeError::BadFormat => sqlstate_error(
-            SQLSTATE_INVALID_DATETIME_FORMAT,
+            ERRCODE_INVALID_DATETIME_FORMAT,
             format!("invalid input syntax for type interval: \"{text}\""),
             None,
         ),

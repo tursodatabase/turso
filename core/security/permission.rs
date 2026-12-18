@@ -360,8 +360,9 @@ pub(crate) struct RequiredPermissions(Arc<Mutex<RequiredPermissionsState>>);
 struct RequiredPermissionsState {
     relations: Vec<RecordedRelation>,
     /// The queries that are being planned one inside the other, outermost
-    /// first, each by its number.
-    query_path: Vec<u32>,
+    /// first, each by its number. Each SELECT plans at least one query, and
+    /// few nest more than four, so the path keeps four queries inline.
+    query_path: smallvec::SmallVec<[u32; 4]>,
     /// How many queries were planned.
     queries: u32,
 }
@@ -372,7 +373,7 @@ struct RecordedRelation {
     is_target: bool,
     /// The [`RequiredPermissionsState::query_path`] of the query that uses
     /// the relation. Empty for the table that the statement writes.
-    query_path: Vec<u32>,
+    query_path: smallvec::SmallVec<[u32; 4]>,
     permissions: RelationPermissions,
 }
 
@@ -392,7 +393,7 @@ impl RequiredPermissions {
     ) -> RecordedPermissions {
         let mut state = self.0.lock();
         let query_path = if is_target {
-            Vec::new()
+            smallvec::SmallVec::new()
         } else {
             state.query_path.clone()
         };

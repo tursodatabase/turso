@@ -55,6 +55,9 @@ mod builtin_catalog;
 mod builtin_rows;
 #[cfg(test)]
 mod cell;
+// The generated file has one constant per line, which rustfmt would split.
+#[rustfmt::skip]
+pub mod errcodes;
 mod float_out;
 mod pinned;
 mod text_out;
@@ -69,6 +72,13 @@ pub use text_out::push_array;
 
 /// The oid of the schema pg_catalog in `pg_namespace`.
 pub const PG_CATALOG_NAMESPACE: Oid = 11;
+
+/// The oid of the built-in row of `pg_database` that the ports read for the
+/// database of a session (`MyDatabaseId` of PostgreSQL). It is the row of
+/// `postgres`, the database that `initdb` makes for connections. The table
+/// `pg_database` of the frontend does not show this row: it shows a row of
+/// its own, with another oid and another locale.
+pub const MY_DATABASE_ID: Oid = 5;
 
 /// Whether the object with the oid `oid` in the catalog with the oid
 /// `catalog` is pinned: PostgreSQL refuses to drop it, because the system
@@ -130,6 +140,19 @@ mod tests {
         assert!(
             expected == include_str!("generated.rs"),
             "src/generated.rs is out of date: run `cargo run -p turso_pg_catalog_gen`"
+        );
+    }
+
+    #[test]
+    fn the_error_codes_are_what_the_generator_writes() {
+        let expected = turso_pg_catalog_gen::errcodes::generate(
+            include_str!("../upstream/errcodes.txt"),
+            include_str!("../raised-errcodes.txt"),
+        )
+        .unwrap();
+        assert!(
+            expected == include_str!("errcodes.rs"),
+            "src/errcodes.rs is out of date: run `cargo run -p turso_pg_catalog_gen`"
         );
     }
 
@@ -348,8 +371,8 @@ mod tests {
     fn a_catalog_has_the_sql_of_a_sqlite_table() {
         assert_eq!(
             PgCast::CREATE_SQL,
-            "CREATE TABLE pg_cast(oid int4 PRIMARY KEY, castsource int4 NOT NULL, \
-             casttarget int4 NOT NULL, castfunc int4 NOT NULL, \
+            "CREATE TABLE pg_cast(oid oid PRIMARY KEY, castsource oid NOT NULL, \
+             casttarget oid NOT NULL, castfunc oid NOT NULL, \
              castcontext \"char\" NOT NULL, castmethod \"char\" NOT NULL) STRICT"
         );
         assert_eq!(
@@ -364,7 +387,7 @@ mod tests {
                 "CREATE INDEX pg_depend_reference_index ON pg_depend(refclassid, refobjid, refobjsubid)",
             ]
         );
-        assert!(PgDepend::CREATE_SQL.starts_with("CREATE TABLE pg_depend(classid int4 NOT NULL,"));
+        assert!(PgDepend::CREATE_SQL.starts_with("CREATE TABLE pg_depend(classid oid NOT NULL,"));
         // pg_proc has the unique index on its name and argument types.
         assert_eq!(
             PgProc::INDEX_SQL,

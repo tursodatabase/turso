@@ -24,13 +24,13 @@ use turso_core::{
     walk_expr_mut, Connection, Dialect, FunctionScope, LimboError, SqlFunctionLookup, WalkControl,
     MAIN_DB_ID,
 };
-use turso_pg_parser::quote_identifier;
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_AMBIGUOUS_FUNCTION, SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
-    SQLSTATE_DUPLICATE_FUNCTION, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
-    SQLSTATE_INVALID_FUNCTION_DEFINITION, SQLSTATE_INVALID_SCHEMA_NAME, SQLSTATE_UNDEFINED_COLUMN,
-    SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_PARAMETER,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_AMBIGUOUS_FUNCTION, ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST, ERRCODE_DUPLICATE_FUNCTION,
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE,
+    ERRCODE_INVALID_FUNCTION_DEFINITION, ERRCODE_INVALID_SCHEMA_NAME, ERRCODE_UNDEFINED_COLUMN,
+    ERRCODE_UNDEFINED_FUNCTION, ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_PARAMETER,
 };
+use turso_pg_parser::quote_identifier;
 use turso_pg_parser::translator::{
     parse_sql_function_definition, qualified_function_name, split_function_name,
     FunctionPlannerHints, FunctionVolatility, PgCreateFunctionStmt, PgDropFunctionStmt,
@@ -98,7 +98,7 @@ pub(crate) fn resolve_sql_function(
             // that no user defined names no function.
             if schema_name.is_some() && function_name.bytes().any(|b| b.is_ascii_uppercase()) {
                 return Err(sqlstate_error(
-                    SQLSTATE_UNDEFINED_FUNCTION,
+                    ERRCODE_UNDEFINED_FUNCTION,
                     format!("no such function: {name}"),
                     None,
                 ));
@@ -478,7 +478,7 @@ pub(crate) fn create_statement(
             .eq(definition.parameters.iter().map(|p| &p.type_name));
         if !same_argument_types {
             return Err(sqlstate_error(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 format!(
                     "function {} already exists with other argument types; \
                      two functions of a schema with the same name and number of arguments \
@@ -490,7 +490,7 @@ pub(crate) fn create_statement(
         }
         if !stmt.or_replace {
             return Err(sqlstate_error(
-                SQLSTATE_DUPLICATE_FUNCTION,
+                ERRCODE_DUPLICATE_FUNCTION,
                 format!(
                     "function \"{}\" already exists with same argument types",
                     stmt.name
@@ -503,7 +503,7 @@ pub(crate) fn create_statement(
         check_owner(conn, &schema, existing)?;
         if existing_definition.return_type != definition.return_type {
             return Err(crate::error::sqlstate_error_with_hint(
-                SQLSTATE_INVALID_FUNCTION_DEFINITION,
+                ERRCODE_INVALID_FUNCTION_DEFINITION,
                 "cannot change return type of existing function",
                 format!(
                     "Use DROP FUNCTION {} first.",
@@ -523,7 +523,7 @@ pub(crate) fn create_statement(
                 .and_then(|parameter| parameter.name.as_ref());
             if new_name != Some(old_name) {
                 return Err(crate::error::sqlstate_error_with_hint(
-                    SQLSTATE_INVALID_FUNCTION_DEFINITION,
+                    ERRCODE_INVALID_FUNCTION_DEFINITION,
                     format!("cannot change name of input parameter \"{old_name}\""),
                     format!(
                         "Use DROP FUNCTION {} first.",
@@ -606,7 +606,7 @@ fn creation_namespace(
         }
         None => conn.search_order().into_iter().next().ok_or_else(|| {
             sqlstate_error(
-                SQLSTATE_INVALID_SCHEMA_NAME,
+                ERRCODE_INVALID_SCHEMA_NAME,
                 "no schema has been selected to create in",
                 None,
             )
@@ -660,7 +660,7 @@ fn check_name_is_not_built_in(
     };
     if is_built_in || is_built_in_of_postgres() {
         return Err(sqlstate_error(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            ERRCODE_FEATURE_NOT_SUPPORTED,
             format!(
                 "a function with the name and number of parameters of the built-in \
                  function {name} is not supported"
@@ -683,7 +683,7 @@ pub(crate) fn drop_statement(
     for target in &stmt.functions {
         if let Some(built_in) = find_built_in_function(conn, &schema, target)? {
             return Err(sqlstate_error(
-                SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
+                ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
                 format!(
                     "cannot drop function {built_in} because it is required by the database system"
                 ),
@@ -762,7 +762,7 @@ pub(crate) fn check_owner(
         return Ok(());
     }
     Err(sqlstate_error(
-        SQLSTATE_INSUFFICIENT_PRIVILEGE,
+        ERRCODE_INSUFFICIENT_PRIVILEGE,
         format!("must be owner of function {}", function.name),
         None,
     ))
@@ -833,7 +833,7 @@ fn find_built_in_function(
         && !matches!(find_named_function(conn, schema, target, true), Ok(None));
     if built_in.next().is_some() || of_user {
         return Err(sqlstate_error(
-            SQLSTATE_AMBIGUOUS_FUNCTION,
+            ERRCODE_AMBIGUOUS_FUNCTION,
             format!("function name \"{}\" is not unique", target.name),
             None,
         ));
@@ -895,7 +895,7 @@ pub(crate) fn undefined_function(conn: &Connection, target: &PgFunctionTarget) -
     };
     let Some(types) = &target.argument_types else {
         return sqlstate_error(
-            SQLSTATE_UNDEFINED_FUNCTION,
+            ERRCODE_UNDEFINED_FUNCTION,
             format!("could not find a function named \"{name}\""),
             None,
         );
@@ -907,14 +907,14 @@ pub(crate) fn undefined_function(conn: &Connection, target: &PgFunctionTarget) -
     });
     if let Some(unknown) = unknown {
         return sqlstate_error(
-            SQLSTATE_UNDEFINED_OBJECT,
+            ERRCODE_UNDEFINED_OBJECT,
             format!("type \"{unknown}\" does not exist"),
             None,
         );
     }
     let types: Vec<String> = types.iter().map(|name| shown_type_name(name)).collect();
     sqlstate_error(
-        SQLSTATE_UNDEFINED_FUNCTION,
+        ERRCODE_UNDEFINED_FUNCTION,
         format!("function {name}({}) does not exist", types.join(", ")),
         None,
     )
@@ -983,7 +983,7 @@ pub(crate) fn find_named_function(
         };
         if functions.next().is_some() {
             return Err(sqlstate_error(
-                SQLSTATE_AMBIGUOUS_FUNCTION,
+                ERRCODE_AMBIGUOUS_FUNCTION,
                 format!("function name \"{}\" is not unique", target.name),
                 None,
             ));
@@ -1044,7 +1044,7 @@ pub(crate) fn check_catalog_qualified_calls(
             .any(|function| function.name == *name && function.argument_count == *argument_count);
         if is_user_function {
             return Err(sqlstate_error(
-                SQLSTATE_UNDEFINED_FUNCTION,
+                ERRCODE_UNDEFINED_FUNCTION,
                 format!("function pg_catalog.{name} does not exist"),
                 None,
             ));
@@ -1213,7 +1213,7 @@ impl Definition {
                         .position(|parameter| parameter.name.as_deref() == Some(name.as_str()))
                     else {
                         return Err(sqlstate_error(
-                            SQLSTATE_UNDEFINED_COLUMN,
+                            ERRCODE_UNDEFINED_COLUMN,
                             format!("column \"{}\" does not exist", name.as_str()),
                             None,
                         ));
@@ -1225,7 +1225,7 @@ impl Definition {
                     let number = variable.index.get() as usize;
                     if number > parameters.len() {
                         return Err(sqlstate_error(
-                            SQLSTATE_UNDEFINED_PARAMETER,
+                            ERRCODE_UNDEFINED_PARAMETER,
                             format!("there is no parameter ${number}"),
                             None,
                         ));

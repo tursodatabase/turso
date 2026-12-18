@@ -10,7 +10,7 @@ use turso_core::types::IOResultOr;
 use turso_core::{
     ExternalFunc, IOResult, LimboError, Numeric, OpenOptions, Register, Result, Value,
 };
-use turso_pg_parser::sqlstate::SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE;
+use turso_pg_catalog::errcodes::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE;
 
 /// An operator on dates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,7 +47,7 @@ impl DateOperator {
         let date = |value: i64| {
             i32::try_from(value).map_err(|_| {
                 sqlstate_error(
-                    SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+                    ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
                     format!("the value {value} is not a stored date"),
                     None,
                 )
@@ -56,7 +56,7 @@ impl DateOperator {
         let days = |value: i64| {
             i32::try_from(value).map_err(|_| {
                 sqlstate_error(
-                    SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+                    ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
                     "integer out of range",
                     None,
                 )

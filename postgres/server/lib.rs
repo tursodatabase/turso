@@ -14,11 +14,11 @@ use turso_pg::{
     split_statements, sql_parse_error, sqlstate_error, type_input, PgConnection,
     StatementResultKind, TransactionState,
 };
+use turso_pg_catalog::errcodes::{
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_PROTOCOL_VIOLATION,
+};
 use turso_pg_parser::cmdtag::CommandTag;
 use turso_pg_parser::copy::{parse_copy_to_stdout, CopyToStdout};
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_PROTOCOL_VIOLATION,
-};
 use turso_pg_parser::ParseResult;
 
 use pgwire::api::auth::StartupHandler;
@@ -223,7 +223,7 @@ impl StartupHandler for UtcOnlyStartupHandler {
                     error.sqlstate.to_owned(),
                     error_field_value(&error.message),
                 );
-                if error.sqlstate == SQLSTATE_FEATURE_NOT_SUPPORTED {
+                if error.sqlstate == ERRCODE_FEATURE_NOT_SUPPORTED {
                     info.hint = Some(
                         "Set the TimeZone connection parameter to UTC (in psql, PGTZ=UTC). Times with time zone are then shown in UTC."
                             .to_owned(),
@@ -681,7 +681,7 @@ fn binary_formats(format: &Format, count: usize, kind: &str) -> PgWireResult<Vec
             "bind message has {} {kind} formats but {count} {kind}s",
             codes.len()
         );
-        return Err(wire_error(SQLSTATE_PROTOCOL_VIOLATION, message));
+        return Err(wire_error(ERRCODE_PROTOCOL_VIOLATION, message));
     }
     codes
         .iter()
@@ -689,7 +689,7 @@ fn binary_formats(format: &Format, count: usize, kind: &str) -> PgWireResult<Vec
             0 => Ok(false),
             1 => Ok(true),
             _ => Err(wire_error(
-                SQLSTATE_INVALID_PARAMETER_VALUE,
+                ERRCODE_INVALID_PARAMETER_VALUE,
                 format!("unsupported format code: {code}"),
             )),
         })
@@ -701,7 +701,7 @@ fn binary_not_supported(what: &str, pg_type: &Type) -> PgWireError {
         "binary format is not supported for {what} of type {}; use text format",
         pg_type.name()
     );
-    wire_error(SQLSTATE_FEATURE_NOT_SUPPORTED, message)
+    wire_error(ERRCODE_FEATURE_NOT_SUPPORTED, message)
 }
 
 fn wire_error(sqlstate: &'static str, message: String) -> PgWireError {
@@ -1192,7 +1192,7 @@ fn binary_value_not_supported(pg_type: &Type) -> turso_core::LimboError {
         "cannot send this value in binary format as type {}; use text format",
         pg_type.name()
     );
-    sqlstate_error(SQLSTATE_FEATURE_NOT_SUPPORTED, message, None)
+    sqlstate_error(ERRCODE_FEATURE_NOT_SUPPORTED, message, None)
 }
 
 /// FIXME(pg-catalog): This is a second hand-written map from type names to pg_type entries, besides `pg_type_oid` in postgres/frontend/catalog.rs, and the two disagree: this one sends numeric without a precision as float8 and timetz as time, where pg_type has numeric (1700) and timetz (1266). A lookup in a pg_type table replaces this.
@@ -1337,8 +1337,8 @@ fn run_blocking<R>(work: impl FnOnce() -> R) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use turso_pg_parser::sqlstate::{
-        SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_INVALID_TEXT_REPRESENTATION,
+    use turso_pg_catalog::errcodes::{
+        ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_INVALID_TEXT_REPRESENTATION,
     };
 
     use turso_pg_client::{BackendEvent, ConnParams, PgConn};
@@ -1802,11 +1802,11 @@ mod tests {
             ("SELECT abs(i) * 100000000 FROM t", "22003"),
             (
                 "SELECT sum(9007199254740993::int8)",
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
             ),
             (
                 "SELECT 1 UNION ALL SELECT 12.5",
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
             ),
         ] {
             let mut stmt = conn.prepare(sql).unwrap();
@@ -1825,16 +1825,16 @@ mod tests {
             .prepare("SELECT CAST('2024-01-05 10:00+00' AS timestamptz)")
             .unwrap();
         let error = build_field_info(&timestamptz, &Format::UnifiedBinary).unwrap_err();
-        assert_eq!(sqlstate(error), SQLSTATE_FEATURE_NOT_SUPPORTED);
+        assert_eq!(sqlstate(error), ERRCODE_FEATURE_NOT_SUPPORTED);
 
         let codes = |codes: Vec<i16>, count| binary_formats(&Format::Individual(codes), count, "x");
         assert_eq!(codes(vec![0, 1], 2).unwrap(), [false, true]);
         assert_eq!(
             sqlstate(codes(vec![1, 1], 1).unwrap_err()),
-            SQLSTATE_PROTOCOL_VIOLATION
+            ERRCODE_PROTOCOL_VIOLATION
         );
         let error = codes(vec![0, 2], 2).unwrap_err();
-        assert_eq!(sqlstate(error), SQLSTATE_INVALID_PARAMETER_VALUE);
+        assert_eq!(sqlstate(error), ERRCODE_INVALID_PARAMETER_VALUE);
 
         // Parameter types declared in Parse, the binary bytes, and the value
         // bound, or None for a refused parameter.
@@ -1864,7 +1864,7 @@ mod tests {
             let mut stmt = conn.prepare("SELECT $1").unwrap();
             match (bind_portal_parameters(&mut stmt, &portal), expected) {
                 (Ok(()), Some(value)) => assert_eq!(stmt.run_collect_rows().unwrap(), [[value]]),
-                (Err(error), None) => assert_eq!(sqlstate(error), SQLSTATE_FEATURE_NOT_SUPPORTED),
+                (Err(error), None) => assert_eq!(sqlstate(error), ERRCODE_FEATURE_NOT_SUPPORTED),
                 (result, expected) => panic!("{bytes:?}: {result:?}, expected {expected:?}"),
             }
         }
@@ -2197,7 +2197,7 @@ mod tests {
         let events = execute_with_text_parameter(&mut client, "SELECT $1::int", "2.5");
         assert_eq!(
             error_sqlstate(&events),
-            Some(SQLSTATE_INVALID_TEXT_REPRESENTATION),
+            Some(ERRCODE_INVALID_TEXT_REPRESENTATION),
             "{events:?}"
         );
     }
@@ -2212,7 +2212,7 @@ mod tests {
             execute_with_text_parameter(&mut client, "INSERT INTO fraction VALUES ($1)", "2.5");
         assert_eq!(
             error_sqlstate(&events),
-            Some(SQLSTATE_INVALID_TEXT_REPRESENTATION),
+            Some(ERRCODE_INVALID_TEXT_REPRESENTATION),
             "{events:?}"
         );
         assert_row_count(&mut client, "fraction", "0");
@@ -2248,7 +2248,7 @@ mod tests {
     /// Checks that Execute got 0A000 and no rows, followed by ReadyForQuery
     /// with the transaction status `status`.
     fn assert_refused(events: &[BackendEvent], status: u8) {
-        assert_failed(events, SQLSTATE_FEATURE_NOT_SUPPORTED, status);
+        assert_failed(events, ERRCODE_FEATURE_NOT_SUPPORTED, status);
     }
 
     /// Checks that Execute got `sqlstate` and no rows, followed by ReadyForQuery
@@ -2617,11 +2617,7 @@ mod tests {
             let Err(error) = pg_bytes_to_value(text.as_bytes(), &Type::BYTEA, None) else {
                 panic!("{text:?}: no error");
             };
-            assert_eq!(
-                sqlstate(error),
-                SQLSTATE_INVALID_PARAMETER_VALUE,
-                "{text:?}"
-            );
+            assert_eq!(sqlstate(error), ERRCODE_INVALID_PARAMETER_VALUE, "{text:?}");
         }
     }
 
@@ -2687,7 +2683,7 @@ mod tests {
             };
             assert_eq!(
                 sqlstate(error),
-                SQLSTATE_INVALID_TEXT_REPRESENTATION,
+                ERRCODE_INVALID_TEXT_REPRESENTATION,
                 "{text:?}"
             );
         }
@@ -2707,7 +2703,7 @@ mod tests {
             };
             assert_eq!(
                 sqlstate(error),
-                SQLSTATE_INVALID_TEXT_REPRESENTATION,
+                ERRCODE_INVALID_TEXT_REPRESENTATION,
                 "{text:?}"
             );
         }

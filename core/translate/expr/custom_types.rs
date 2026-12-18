@@ -721,16 +721,13 @@ pub(super) fn emit_domain_cast_constraints(
                 "domain {} does not allow null values",
                 resolved.leaf().display_name()
             ),
-            on_error: None,
+            on_error: crate::error::ErrorAction::Abort,
         });
     }
 
     for td in &resolved.chain {
         for (i, dc) in td.domain_checks.iter().enumerate() {
-            let constraint_name = dc
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("{}_{}", td.display_name(), i));
+            let constraint_name = td.domain_check_name(i);
 
             // `value` reads the CAST's result with the CAST's type, as a
             // column of the domain does, so `value < 100` on a domain over
@@ -778,7 +775,7 @@ pub(super) fn emit_domain_cast_constraints(
                     td.display_name(),
                     constraint_name
                 ),
-                on_error: None,
+                on_error: crate::vdbe::insn::HaltAction::ABORT,
                 description_reg: None,
             });
 
@@ -1078,7 +1075,10 @@ fn emit_expr_with_bindings(
 }
 
 /// Writes the array and typed values a constraint error reports with their
-/// OUTPUT, so the error shows text instead of the stored form.
+/// OUTPUT, so the error shows text instead of the stored form. When the
+/// registers of `info` hold the whole row ([ConstraintInfo::row_values]),
+/// `row_names` names the column of each register. Otherwise the registers
+/// hold the key of `info.column_names`, and `row_names` is empty.
 ///
 /// Emit this right before the instruction that raises the error, so only rows
 /// that fail the constraint run the OUTPUT.
@@ -1087,16 +1087,21 @@ pub(crate) fn emit_constraint_values_output(
     resolver: &Resolver,
     table: &BTreeTable,
     info: &mut ConstraintInfo,
+    row_names: &[&str],
 ) -> Result<()> {
     if !resolver.catalog.dialect.constraint_errors_show_values() {
         return Ok(());
     }
-    let names = if info.row_col_names.is_empty() {
-        &info.column_names
+    turso_assert!(
+        info.row_values || row_names.is_empty(),
+        "the registers of a key have no row names"
+    );
+    let names = if info.row_values {
+        either::Either::Left(row_names.iter().copied())
     } else {
-        &info.row_col_names
+        either::Either::Right(info.column_names.iter().map(ast::Name::as_str))
     };
-    for (i, name) in names.iter().enumerate() {
+    for (i, name) in names.enumerate() {
         let Some((_, column)) = table.get_column(name) else {
             continue;
         };

@@ -12,9 +12,9 @@ use std::cmp::Ordering;
 use turso_core::alloc::TursoTryWithCapacityExt;
 use turso_core::native_ext::{FunctionArity, ReturnType, ScalarReturn};
 use turso_core::{LimboError, Numeric, OpenOptions, Register, Result, Value, ValueBlob};
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_BINARY_REPRESENTATION,
-    SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_DATATYPE_MISMATCH, ERRCODE_INVALID_BINARY_REPRESENTATION,
+    ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
 };
 
 /// An inet value. Returning one gives the function the type `inet`.
@@ -164,7 +164,7 @@ pub(crate) fn register_network_functions(mut options: OpenOptions) -> OpenOption
 
 fn not_an_address(function: &str, value: &Value) -> LimboError {
     sqlstate_error(
-        SQLSTATE_DATATYPE_MISMATCH,
+        ERRCODE_DATATYPE_MISMATCH,
         format!("{function} got {value}, which is not an inet or a cidr"),
         None,
     )
@@ -185,7 +185,7 @@ fn integer_of(function: &str, value: &Value) -> Result<Option<i64>> {
         Value::Null => Ok(None),
         Value::Numeric(Numeric::Integer(number)) => Ok(Some(*number)),
         other => Err(sqlstate_error(
-            SQLSTATE_DATATYPE_MISMATCH,
+            ERRCODE_DATATYPE_MISMATCH,
             format!("{function} got {other}, which is not an integer"),
             None,
         )),
@@ -263,7 +263,7 @@ pub(super) fn network_overlap(a1: &InetStruct, a2: &InetStruct) -> bool {
 
 fn could_not_format(type_name: &str) -> LimboError {
     sqlstate_error(
-        SQLSTATE_INVALID_BINARY_REPRESENTATION,
+        ERRCODE_INVALID_BINARY_REPRESENTATION,
         format!("could not format {type_name} value"),
         None,
     )
@@ -458,7 +458,7 @@ fn bitncommon(l: &[u8], r: &[u8], n: i32) -> i32 {
 fn inet_merge(a1: &InetStruct, a2: &InetStruct) -> Result<InetStruct> {
     if a1.family != a2.family {
         return Err(sqlstate_error(
-            SQLSTATE_INVALID_PARAMETER_VALUE,
+            ERRCODE_INVALID_PARAMETER_VALUE,
             "cannot merge addresses from different families",
             None,
         ));
@@ -471,7 +471,7 @@ fn inet_merge(a1: &InetStruct, a2: &InetStruct) -> Result<InetStruct> {
 
 fn invalid_mask_length(bits: i64) -> LimboError {
     sqlstate_error(
-        SQLSTATE_INVALID_PARAMETER_VALUE,
+        ERRCODE_INVALID_PARAMETER_VALUE,
         format!("invalid mask length: {bits}"),
         None,
     )
@@ -480,7 +480,7 @@ fn invalid_mask_length(bits: i64) -> LimboError {
 fn mask_length(src: &InetStruct, bits: i64) -> Result<i32> {
     let bits = i32::try_from(bits).map_err(|_| {
         sqlstate_error(
-            SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+            ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
             "integer out of range",
             None,
         )
@@ -528,7 +528,7 @@ fn inetand(ip: &InetStruct, ip2: &InetStruct) -> Result<InetStruct> {
 
     if ip.family != ip2.family {
         return Err(sqlstate_error(
-            SQLSTATE_INVALID_PARAMETER_VALUE,
+            ERRCODE_INVALID_PARAMETER_VALUE,
             "cannot AND inet values of different sizes",
             None,
         ));
@@ -548,7 +548,7 @@ fn inetor(ip: &InetStruct, ip2: &InetStruct) -> Result<InetStruct> {
 
     if ip.family != ip2.family {
         return Err(sqlstate_error(
-            SQLSTATE_INVALID_PARAMETER_VALUE,
+            ERRCODE_INVALID_PARAMETER_VALUE,
             "cannot OR inet values of different sizes",
             None,
         ));
@@ -590,7 +590,7 @@ fn internal_inetpl(ip: &InetStruct, mut addend: i64) -> Result<InetStruct> {
      */
     if !((addend == 0 && carry == 0) || (addend == -1 && carry == 1)) {
         return Err(sqlstate_error(
-            SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+            ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
             "result is out of range",
             None,
         ));
@@ -606,7 +606,7 @@ fn inetmi(ip: &InetStruct, ip2: &InetStruct) -> Result<i64> {
 
     if ip.family != ip2.family {
         return Err(sqlstate_error(
-            SQLSTATE_INVALID_PARAMETER_VALUE,
+            ERRCODE_INVALID_PARAMETER_VALUE,
             "cannot subtract inet values of different sizes",
             None,
         ));
@@ -639,7 +639,7 @@ fn inetmi(ip: &InetStruct, ip2: &InetStruct) -> Result<i64> {
             };
             if overflows {
                 return Err(sqlstate_error(
-                    SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+                    ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
                     "result is out of range",
                     None,
                 ));

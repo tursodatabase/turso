@@ -87,6 +87,7 @@ mod stats;
 #[cfg(feature = "time")]
 mod time;
 mod translate;
+pub mod trigger_body;
 mod util;
 #[cfg(feature = "uuid")]
 mod uuid;
@@ -161,7 +162,7 @@ pub use dialect::{
 };
 pub use error::{
     io_error, AggregateClause, CompletionError, ConstraintKind, ConstraintViolation, DialectError,
-    ForeignKeyViolation, LimboError, SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
+    ErrorAction, ForeignKeyViolation, LimboError, SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
 };
 pub use function::ContextCollationFunction;
 #[cfg(feature = "io_memory_yield")]
@@ -227,14 +228,14 @@ pub use types::array_text::{
 };
 pub use types::{IOResult, Value, ValueBlob, ValueRef};
 pub use util::{
-    database_path_from_uri, rewrite_select_expressions, walk_schema_expressions, IOExt,
-    SchemaExprOwner,
+    database_path_from_uri, rewrite_select_expressions, single_value_of, walk_schema_expressions,
+    IOExt, SchemaExprOwner,
 };
 pub use vdbe::array::{array_contains_all, array_leaves, array_values_from_any};
 pub use vdbe::array_value::ArrayValue;
 pub use vdbe::builder::{CursorType, ProgramBuilder};
 pub use vdbe::insn::{
-    to_u32, CmpInsFlags, IdxInsertFlags, InsertFlags, Insn, RegisterOrLiteral, TypeText,
+    to_u32, CmpInsFlags, HaltAction, IdxInsertFlags, InsertFlags, Insn, RegisterOrLiteral, TypeText,
 };
 pub use vdbe::metrics::CursorWork;
 pub use vdbe::{

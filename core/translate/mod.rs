@@ -45,6 +45,7 @@ pub(crate) mod select;
 pub(crate) mod sequence;
 pub(crate) mod stmt_journal;
 pub(crate) mod stored_names;
+mod subprogram;
 pub(crate) mod subquery;
 pub(crate) mod transaction;
 pub(crate) mod trigger;
@@ -99,47 +100,21 @@ pub fn translate(
         ast::Stmt::Delete { .. } | ast::Stmt::Insert { .. } | ast::Stmt::Update { .. }
     );
 
-    let mut parameters = crate::parameters::Parameters::new();
     let qualifiers = connection.qualifiers(schema);
-    let mut resolver = new_resolver(schema, &connection, &qualifiers, syms, origin);
-
-    walk_stmt_expressions(&stmt, &mut |expr| {
-        if let ast::Expr::Parameter(parameter) = expr {
-            parameters.register_parameter(parameter);
-        }
-        Ok(WalkControl::Continue)
-    })?;
-
-    // PostgreSQL refuses DROP TABLE, TRUNCATE, DROP INDEX and ALTER TABLE in
-    // a read-only transaction when the command starts, before it looks up
-    // the relation, checks privileges or looks at what depends on it. Other
-    // writes are refused after translation, so that their name errors come
-    // first.
-    let refuses_read_only_first = matches!(
+    let AnalyzedStatement {
         stmt,
-        ast::Stmt::DropTable { .. }
-            | ast::Stmt::Delete { truncate: true, .. }
-            | ast::Stmt::DropIndex { .. }
-            | ast::Stmt::AlterTable { .. }
-    );
-
-    if refuses_read_only_first && matches!(query_mode, QueryMode::Normal) {
-        check_tx_read_only(&connection)?;
-    }
-
-    if origin.is_root() {
-        check_privileges(&stmt, &mut resolver, &connection)?;
-    }
-
-    let mut ids = crate::vdbe::builder::TableRefIdCounter::new();
-    let mut next_cte = 0;
-    let mut binder = bind::BindContext::new(schema.ident_rules(), &mut ids, &mut next_cte, false);
-    let stmt = analyze_statement(
-        Box::new(stmt),
-        &resolver,
-        &mut binder,
+        mut resolver,
+        parameters,
+        ids,
+        next_cte,
+    } = analyze_top_level(
+        schema,
         &connection,
-        &BindScope::default(),
+        &qualifiers,
+        syms,
+        stmt,
+        query_mode,
+        origin,
     )?;
 
     let capture_data_changes_info = if connection.is_mvcc_bootstrap_connection() {
@@ -174,6 +149,10 @@ pub fn translate(
     program.next_cte_id = next_cte;
     program.parameters = parameters;
     program.prologue();
+    resolver
+        .fork_shared
+        .trigger_bodies
+        .compile_for(&connection, &program);
     match stmt {
         Statement::Other { stmt, .. } if matches!(*stmt, ast::Stmt::Pragma { .. }) => {
             let ast::Stmt::Pragma { name, body } = *stmt else {
@@ -299,6 +278,132 @@ pub(crate) fn check_truncate_privilege(
         ast::Privilege::Truncate,
         || Object::Table(name.to_string()),
     )
+}
+
+#[cfg(feature = "test_helper")]
+impl Connection {
+    /// Inspect the output of binding without planning or emitting a program.
+    /// The binder records parameter slots but does not yet infer their types.
+    pub fn analyze_query(
+        self: &Arc<Self>,
+        stmt: ast::Stmt,
+    ) -> Result<(Vec<Option<ast::DialectType>>, usize)> {
+        self.maybe_update_schema();
+        let schema = self.current_schema();
+        let syms = self.syms.read();
+        let qualifiers = self.qualifiers(&schema);
+        let AnalyzedStatement {
+            stmt,
+            resolver,
+            parameters,
+            ..
+        } = analyze_top_level(
+            &schema,
+            self,
+            &qualifiers,
+            &syms,
+            stmt,
+            QueryMode::Normal,
+            crate::statement::StatementOrigin::Root,
+        )?;
+        let returning = |output: &subquery::BoundReturning, tables: &plan::TableReferences| {
+            output
+                .columns
+                .iter()
+                .map(|column| expr::expr_dialect_type(&column.expr, Some(tables), &resolver))
+                .collect()
+        };
+        let columns = match stmt {
+            Statement::Query(BoundStatement::Select(query)) => {
+                plan::query_dialect_column_types(&query.plan, &resolver)?
+                    .into_iter()
+                    .collect()
+            }
+            Statement::Query(BoundStatement::Insert(insert)) => {
+                returning(&insert.returning, &insert.table_references)
+            }
+            Statement::Query(BoundStatement::Update(update)) => update
+                .returning
+                .as_ref()
+                .map(|(tables, output)| returning(output, tables))
+                .unwrap_or_default(),
+            Statement::Query(BoundStatement::Delete(delete)) => {
+                returning(&delete.returning, &delete.tables)
+            }
+            Statement::Other { .. } => bail_parse_error!("expected a query"),
+        };
+        Ok((columns, parameters.count()))
+    }
+}
+
+/// Compilation continues with the resolver and identifiers used during binding.
+struct AnalyzedStatement<'a> {
+    stmt: Statement,
+    resolver: Resolver<'a>,
+    parameters: crate::parameters::Parameters,
+    ids: crate::vdbe::builder::TableRefIdCounter,
+    next_cte: usize,
+}
+
+/// Nested programs inherit their resolver and counters from the caller.
+fn analyze_top_level<'a>(
+    schema: &'a Schema,
+    connection: &'a Arc<Connection>,
+    qualifiers: &'a crate::Qualifiers,
+    syms: &'a SymbolTable,
+    stmt: ast::Stmt,
+    query_mode: QueryMode,
+    origin: crate::statement::StatementOrigin,
+) -> Result<AnalyzedStatement<'a>> {
+    let mut resolver = new_resolver(schema, connection, qualifiers, syms, origin);
+
+    let mut parameters = crate::parameters::Parameters::new();
+    walk_stmt_expressions(&stmt, &mut |expr| {
+        if let ast::Expr::Parameter(parameter) = expr {
+            parameters.register_parameter(parameter);
+        }
+        Ok(WalkControl::Continue)
+    })?;
+
+    // PostgreSQL refuses DROP TABLE, TRUNCATE, DROP INDEX and ALTER TABLE in
+    // a read-only transaction when the command starts, before it looks up
+    // the relation, checks privileges or looks at what depends on it. Other
+    // writes are refused after translation, so that their name errors come
+    // first.
+    let refuses_read_only_first = matches!(
+        stmt,
+        ast::Stmt::DropTable { .. }
+            | ast::Stmt::Delete { truncate: true, .. }
+            | ast::Stmt::DropIndex { .. }
+            | ast::Stmt::AlterTable { .. }
+    );
+
+    if refuses_read_only_first && matches!(query_mode, QueryMode::Normal) {
+        check_tx_read_only(connection)?;
+    }
+
+    if origin.is_root() {
+        check_privileges(&stmt, &mut resolver, connection)?;
+    }
+
+    let mut ids = crate::vdbe::builder::TableRefIdCounter::new();
+    let mut next_cte = 0;
+    let mut binder = bind::BindContext::new(schema.ident_rules(), &mut ids, &mut next_cte, false);
+    let stmt = analyze_statement(
+        Box::new(stmt),
+        &resolver,
+        &mut binder,
+        connection,
+        &BindScope::default(),
+    )?;
+
+    Ok(AnalyzedStatement {
+        stmt,
+        resolver,
+        parameters,
+        ids,
+        next_cte,
+    })
 }
 
 /// The resolver that compiles a statement of `origin` on `connection`.
@@ -453,18 +558,25 @@ pub fn translate_inner(
     // each, and the statement's row-value and IN subqueries are set aside while
     // another statement is compiled. Only such a subprogram has a caller. The
     // resolver of each other statement is new and has nothing to set aside,
-    // and a set-aside for it allocates two empty maps for each prepare.
-    let callers_subqueries = program.flags.is_subprogram().then(|| {
-        (
-            std::mem::take(&mut resolver.row_value_subqueries),
-            std::mem::take(&mut resolver.in_subquery_column_types),
-        )
-    });
-    let result = analyze_statement(stmt, resolver, &mut program.binding(), connection, root)
-        .and_then(|stmt| translate_statement(stmt, resolver, program, connection, input));
-    if let Some((row_value_subqueries, in_subquery_column_types)) = callers_subqueries {
-        resolver.row_value_subqueries = row_value_subqueries;
-        resolver.in_subquery_column_types = in_subquery_column_types;
+    // and a set-aside for it allocates an empty layer for each prepare.
+    let callers_subqueries = program
+        .flags
+        .is_subprogram()
+        .then(|| std::mem::take(&mut resolver.subqueries));
+    // A trigger body that the statement fires is a program one level deeper.
+    // The closure borrows the resolver, so the call goes through a clone of
+    // the state that the resolver shares with its forks.
+    let shared = std::rc::Rc::clone(&resolver.fork_shared);
+    let result = shared.trigger_bodies.with_program_depth(
+        program.subprogram_depth(),
+        #[inline(always)]
+        || {
+            analyze_statement(stmt, resolver, &mut program.binding(), connection, root)
+                .and_then(|stmt| translate_statement(stmt, resolver, program, connection, input))
+        },
+    );
+    if let Some(subqueries) = callers_subqueries {
+        resolver.subqueries = subqueries;
     }
     result
 }
@@ -617,17 +729,22 @@ fn translate_statement(
     }
 
     if !program.flags.reads_stored_values() {
-        let branches: Vec<&[plan::ResultSetColumn]> = if program.result_column_branches.is_empty() {
-            vec![&program.result_columns]
+        // Only a compound SELECT has branches. The result columns of any other
+        // statement are its only branch, which needs no list.
+        program.result_array_decode = if program.result_column_branches.is_empty() {
+            result_row::array_decode_for_results(
+                &[program.result_columns.as_slice()],
+                &program.table_references,
+                resolver,
+            )
         } else {
-            program
+            let branches: Vec<&[plan::ResultSetColumn]> = program
                 .result_column_branches
                 .iter()
                 .map(Vec::as_slice)
-                .collect()
+                .collect();
+            result_row::array_decode_for_results(&branches, &program.table_references, resolver)
         };
-        program.result_array_decode =
-            result_row::array_decode_for_results(&branches, &program.table_references, resolver);
     }
 
     if connection.experimental_custom_types_enabled() {

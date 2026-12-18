@@ -866,6 +866,33 @@ expect {
     2|1
 }
 
+# With foreign keys off, which is the default, an UPDATE of the parent table does
+# not look at the keys that reference it, so a key that does not resolve is not
+# an error (#10496).
+@cross-check-integrity
+test fk-off-update-parent-of-key-to-missing-column-ok {
+    CREATE TABLE p(a, b);
+    CREATE TABLE c(x REFERENCES p(z));
+    INSERT INTO p VALUES (1, 2);
+    UPDATE p SET a = 5;
+    SELECT * FROM p;
+}
+expect {
+    5|2
+}
+
+@cross-check-integrity
+test fk-off-update-parent-without-primary-key-ok {
+    CREATE TABLE users(name TEXT);
+    CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id REFERENCES users);
+    INSERT INTO users VALUES ('a');
+    UPDATE users SET name = 'b';
+    SELECT * FROM users;
+}
+expect {
+    b
+}
+
 test fk-mismatch-self-ref-update-parent-key {
     CREATE TABLE c(id INTEGER PRIMARY KEY, x, y REFERENCES c(x));
     INSERT INTO c VALUES (1, 1, NULL);
@@ -7025,6 +7052,126 @@ test fk-defer-pragma-off-clears-violations {
 expect {
     1
     1
+}
+
+# Like SQLite, ROLLBACK TO gives back the violations that the pragma forgot,
+# and the pragma stays off, so COMMIT fails.
+test fk-defer-pragma-rollback-to-restores-violations-after-off {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id));
+    BEGIN;
+    PRAGMA defer_foreign_keys=ON;
+    INSERT INTO c VALUES(1, 5);
+    SAVEPOINT s;
+    PRAGMA defer_foreign_keys=OFF;
+    ROLLBACK TO s;
+    COMMIT;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+# The orphan row of c was written while foreign keys were off, so no
+# statement counted it. Its DELETE must not take back the count of the
+# deferred key of d.
+test fk-defer-pragma-delete-of-uncounted-orphan-keeps-deferred-violation {
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(x REFERENCES p);
+    CREATE TABLE d(y REFERENCES p DEFERRABLE INITIALLY DEFERRED);
+    INSERT INTO c VALUES(1);
+    PRAGMA foreign_keys=ON;
+    BEGIN;
+    INSERT INTO d VALUES(1);
+    PRAGMA defer_foreign_keys=ON;
+    DELETE FROM c;
+    COMMIT;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+# Turning the pragma off forgot the violation of c, so its DELETE must not
+# take back the count of the deferred key of d.
+test fk-defer-pragma-delete-of-forgotten-violation-keeps-deferred-violation {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(x REFERENCES p);
+    CREATE TABLE d(y REFERENCES p DEFERRABLE INITIALLY DEFERRED);
+    BEGIN;
+    PRAGMA defer_foreign_keys=ON;
+    INSERT INTO c VALUES(1);
+    PRAGMA defer_foreign_keys=OFF;
+    INSERT INTO d VALUES(1);
+    PRAGMA defer_foreign_keys=ON;
+    DELETE FROM c;
+    COMMIT;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+# Turning the pragma off forgot the violations of the deferred key of k, so
+# DROP TABLE k must not take back the count of the immediate key of c.
+# SQLite 3.54 fails the COMMIT too, but SQLite 3.50 commits the orphan.
+@skip-if sqlite "SQLite 3.50 commits the orphan row of c"
+test fk-defer-pragma-drop-table-of-forgotten-orphans-keeps-violation {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE k(id INTEGER PRIMARY KEY, x REFERENCES p DEFERRABLE INITIALLY DEFERRED);
+    CREATE TABLE r(y REFERENCES k(id));
+    CREATE TABLE c(z REFERENCES p);
+    BEGIN;
+    INSERT INTO k VALUES(1, 5), (2, 6);
+    PRAGMA defer_foreign_keys=OFF;
+    PRAGMA defer_foreign_keys=ON;
+    INSERT INTO c VALUES(7);
+    DROP TABLE k;
+    COMMIT;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+@skip-if sqlite "SQLite commits the two orphan rows of c"
+test fk-defer-pragma-drop-table-of-forgotten-orphans-keeps-violations {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE k(id INTEGER PRIMARY KEY, x REFERENCES p DEFERRABLE INITIALLY DEFERRED);
+    CREATE TABLE r(y REFERENCES k(id));
+    CREATE TABLE c(z REFERENCES p);
+    BEGIN;
+    INSERT INTO k VALUES(1, 5), (2, 6);
+    PRAGMA defer_foreign_keys=OFF;
+    PRAGMA defer_foreign_keys=ON;
+    INSERT INTO c VALUES(7);
+    DROP TABLE k;
+    INSERT INTO c VALUES(8);
+    COMMIT;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+# ROLLBACK TO gives back the count of the deferred key of d too, so the
+# DELETE of the orphan of c leaves the violation of d for COMMIT.
+test fk-defer-pragma-rollback-to-restores-deferred-key-violation {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(x REFERENCES p);
+    CREATE TABLE d(y REFERENCES p DEFERRABLE INITIALLY DEFERRED);
+    BEGIN;
+    PRAGMA defer_foreign_keys=ON;
+    INSERT INTO c VALUES(1);
+    INSERT INTO d VALUES(1);
+    SAVEPOINT s;
+    DELETE FROM d;
+    ROLLBACK TO s;
+    DELETE FROM c;
+    COMMIT;
+}
+expect error {
+    FOREIGN KEY constraint failed
 }
 
 test fk-defer-pragma-drop-parent-table {

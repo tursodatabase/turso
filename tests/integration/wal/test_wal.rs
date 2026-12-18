@@ -1,10 +1,16 @@
 use crate::common::{compute_dbhash, do_flush, maybe_setup_tracing, TempDatabase};
-use crate::unreliable_io::UnreliableIo;
+use crate::unreliable_io::{UnreliableIo, UnsyncedWrite};
+use anyhow::Context;
 use asserting::prelude::*;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::sync::{Arc, Mutex};
-use turso_core::storage::sqlite3_ondisk::{WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE};
-use turso_core::{ConnectOpts, Connection, Database, LimboError, Result, SessionRole};
+use turso_core::storage::sqlite3_ondisk::{PageSize, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE};
+use turso_core::{
+    ConnectOpts, Connection, Database, DatabaseOpts, EncryptionKey, EncryptionOpts, LimboError,
+    OpenOptions, Result, SessionRole,
+};
 use turso_sqlite::SqliteDialect;
 
 #[allow(clippy::arc_with_non_send_sync)]
@@ -688,7 +694,7 @@ fn test_power_loss_during_commit_after_spills_overwrote_frames() -> anyhow::Resu
         "the crash must keep only part of the unsynced writes"
     );
 
-    let (_dir, recovered) = UnreliableIo::recover_image(&snapshot.files, db_path)?;
+    let (_dir, recovered) = UnreliableIo::recover_image(&snapshot.files, db_path, None)?;
     assert_eq!(
         execute_and_get_strings(&recovered, "PRAGMA integrity_check")?,
         vec!["ok"]
@@ -730,15 +736,292 @@ fn test_power_loss_during_commit_after_spills_overwrote_frames() -> anyhow::Resu
     Ok(())
 }
 
+/// Cuts power at each frame write of a transaction whose spills write over
+/// frames, so also in the middle of the checksum rewrite and of the commit
+/// frames. Storage can persist a part of one write, so one WAL write of many
+/// frames counts as one write per frame. A part of one frame is not tried:
+/// the frame checksum covers the whole frame, so recovery rejects such a
+/// frame as it rejects a frame that is not on disk. Storage can also persist
+/// unsynced writes in any order, so each crash point is tried with all
+/// earlier writes on disk and with only every second one. Power loss during
+/// the commit fsync is tried with each single write lost. Recovery must give
+/// the state before or after the transaction, and must keep the transaction
+/// committed before it. Turso and SQLite must recover the same state.
+#[test]
+fn test_power_loss_at_each_wal_write_after_spills_overwrote_frames() -> anyhow::Result<()> {
+    power_loss_at_each_wal_write_after_spills_overwrote_frames("power-loss-each-wal-write.db", None)
+}
+
+/// As [test_power_loss_at_each_wal_write_after_spills_overwrote_frames], for
+/// an encrypted database: the checksum rewrite must use the encrypted bytes of
+/// the frames, as the frame writer does. SQLite cannot read the database, so
+/// only Turso recovers it.
+#[test]
+fn test_power_loss_at_each_wal_write_of_an_encrypted_database_after_spills_overwrote_frames(
+) -> anyhow::Result<()> {
+    power_loss_at_each_wal_write_after_spills_overwrote_frames(
+        "power-loss-each-wal-write-encrypted.db",
+        Some(EncryptionOpts {
+            cipher: "aegis256".into(),
+            hexkey: "b1bbfda4f589dc9daaf004fe21111e00dc00c98237102f5c7002a5669fc76327".into(),
+        }),
+    )
+}
+
+fn power_loss_at_each_wal_write_after_spills_overwrote_frames(
+    db_path: &str,
+    encryption: Option<EncryptionOpts>,
+) -> anyhow::Result<()> {
+    const ROWS: i64 = 4_000;
+    let frame_size = WAL_FRAME_HEADER_SIZE + SPILL_TEST_PAGE_SIZE as usize;
+    let wal_path = format!("{db_path}-wal");
+    let io = Arc::new(UnreliableIo::new());
+    let mut options = OpenOptions::new(Arc::new(SqliteDialect))
+        .page_size(PageSize::new(SPILL_TEST_PAGE_SIZE as u32).expect("a valid page size"));
+    let mut key = None;
+    if let Some(encryption) = &encryption {
+        options = options
+            .db_opts(DatabaseOpts::new().with_encryption(true))
+            .encryption(Some(encryption.clone()));
+        key = Some(EncryptionKey::from_hex_string(&encryption.hexkey)?);
+    }
+    let db = Database::open(io.clone(), db_path, options)?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser).with_encryption_key(key))?;
+    conn.execute("PRAGMA synchronous=FULL")?;
+    create_table_for_repeated_spills(&conn, ROWS as u64)?;
+    // An odd id, so that the DELETE keeps the row.
+    conn.execute(format!(
+        "INSERT INTO t VALUES ({}, 'committed before')",
+        2 * ROWS + 1
+    ))?;
+    io.mark_all_durable();
+    let committed_max_frame = conn.wal_state()?.max_frame;
+
+    io.arm_crash_on_sync(&wal_path);
+    conn.execute("DELETE FROM t WHERE id % 2 = 0")?;
+    let mut snapshot = io
+        .take_crash_snapshot()
+        .expect("the commit must fsync the WAL");
+    let final_max_frame = conn.wal_state()?.max_frame;
+    let wal_end = |max_frame: u64| WAL_HEADER_SIZE + max_frame as usize * frame_size;
+    let writes = snapshot.unsynced_writes();
+    assert_eq!(
+        writes.iter().map(|write| write.range().end).max(),
+        Some(wal_end(final_max_frame)),
+        "precondition: the crash snapshot must hold the writes up to the commit frame"
+    );
+    assert!(
+        writes.iter().enumerate().any(|(i, write)| {
+            frame_checksums(write, frame_size).any(|(frame, checksum)| {
+                checksum == [0; 8]
+                    && writes[i + 1..].iter().any(|later| {
+                        frame_checksums(later, frame_size).any(|(later_frame, later_checksum)| {
+                            later_frame == frame && later_checksum != [0; 8]
+                        })
+                    })
+            })
+        }),
+        "precondition: a spill must write over a frame, which leaves a frame with a stale \
+         (zero) checksum that the checksum rewrite writes again before the commit"
+    );
+    let committed_end = wal_end(committed_max_frame);
+    if let Some(write) = writes.iter().find(|write| write.pos < committed_end) {
+        panic!(
+            "the transaction wrote WAL bytes {:?}, but the WAL header and the committed \
+             frames end at byte {committed_end}",
+            write.range()
+        );
+    }
+    snapshot.split_unsynced_writes(WAL_HEADER_SIZE, frame_size);
+
+    let before = RecoveredState {
+        rows: ROWS + 1,
+        committed_before: 1,
+    };
+    let after = RecoveredState {
+        rows: ROWS / 2 + 1,
+        committed_before: 1,
+    };
+    // Many images are equal, for example when the lost write is one that a
+    // later write replaces. Each distinct WAL is recovered once.
+    let mut recovered_wals = HashMap::new();
+    // Recovery gives the state of the last valid commit frame. Two images
+    // that recover to the same frame have the same frames up to it, so the
+    // slow integrity checks run once for each recovered frame.
+    let mut integrity_checked_frames = HashSet::new();
+    let mut recover_and_check =
+        |context: &str, image: HashMap<String, Vec<u8>>| -> anyhow::Result<u64> {
+            let wal_hash = {
+                let mut hasher = std::hash::DefaultHasher::new();
+                image[&wal_path].hash(&mut hasher);
+                hasher.finish()
+            };
+            if let Some(&max_frame) = recovered_wals.get(&wal_hash) {
+                return Ok(max_frame);
+            }
+            let max_frame = recover_and_check_image(
+                &image,
+                db_path,
+                encryption.as_ref(),
+                &mut integrity_checked_frames,
+                |max_frame| {
+                    if max_frame == committed_max_frame {
+                        Some(&before)
+                    } else if max_frame == final_max_frame {
+                        Some(&after)
+                    } else {
+                        None
+                    }
+                },
+            )
+            .with_context(|| context.to_string())?;
+            recovered_wals.insert(wal_hash, max_frame);
+            Ok(max_frame)
+        };
+
+    let n = snapshot.unsynced_writes().len();
+    for writes_on_disk in 0..=n {
+        let recovered_max_frame = recover_and_check(
+            &format!("power loss after {writes_on_disk} of {n} WAL writes, all on disk"),
+            snapshot.image_keeping(|i| i < writes_on_disk),
+        )?;
+        if writes_on_disk == n {
+            assert_eq!(
+                recovered_max_frame, final_max_frame,
+                "with all writes on disk, recovery must give the state after the transaction"
+            );
+        }
+        recover_and_check(
+            &format!("power loss after {writes_on_disk} of {n} WAL writes, every second on disk"),
+            snapshot.image_keeping(|i| i < writes_on_disk && i % 2 == 0),
+        )?;
+    }
+    for lost in 0..n {
+        recover_and_check(
+            &format!("power loss in the commit fsync, WAL write at index {lost} of {n} lost"),
+            snapshot.image_keeping(|i| i != lost),
+        )?;
+    }
+    Ok(())
+}
+
+/// The frame number and the stored checksum of each whole frame header in
+/// `write`.
+fn frame_checksums(
+    write: &UnsyncedWrite,
+    frame_size: usize,
+) -> impl Iterator<Item = (usize, [u8; 8])> + '_ {
+    let first_frame = write
+        .pos
+        .saturating_sub(WAL_HEADER_SIZE)
+        .div_ceil(frame_size)
+        + 1;
+    (first_frame..)
+        .map(move |frame| (frame, WAL_HEADER_SIZE + (frame - 1) * frame_size))
+        .take_while(move |&(_, start)| start + WAL_FRAME_HEADER_SIZE <= write.range().end)
+        .map(move |(frame, start)| {
+            let checksum = start - write.pos + WAL_FRAME_HEADER_SIZE - 8;
+            let checksum: [u8; 8] = write.data[checksum..checksum + 8]
+                .try_into()
+                .expect("a checksum is 8 bytes");
+            (frame, checksum)
+        })
+}
+
+/// Recovers `image` with Turso and, for a database that is not encrypted,
+/// with SQLite. Checks that recovery stops at a frame that `expected_at`
+/// knows, with its state, and that both agree. Runs the integrity checks for
+/// a recovered frame that is not in `integrity_checked_frames` yet. Returns
+/// the recovered max frame.
+fn recover_and_check_image<'a>(
+    image: &HashMap<String, Vec<u8>>,
+    db_path: &str,
+    encryption: Option<&EncryptionOpts>,
+    integrity_checked_frames: &mut HashSet<u64>,
+    expected_at: impl Fn(u64) -> Option<&'a RecoveredState>,
+) -> anyhow::Result<u64> {
+    let (_dir, recovered) =
+        UnreliableIo::recover_image(image, db_path, encryption).context("Turso recovery")?;
+    let state = RecoveredState::of(&execute_and_get_ints(&recovered, RECOVERED_STATE_QUERY)?);
+    let max_frame = recovered.wal_state()?.max_frame;
+    let Some(expected) = expected_at(max_frame) else {
+        anyhow::bail!(
+            "recovery must stop at the last frame before or after the transaction, \
+             but stopped at frame {max_frame}"
+        );
+    };
+    anyhow::ensure!(
+        &state == expected,
+        "Turso recovered {state:?} at frame {max_frame}, expected {expected:?}"
+    );
+    let check_integrity = integrity_checked_frames.insert(max_frame);
+    if check_integrity {
+        let integrity = execute_and_get_strings(&recovered, "PRAGMA integrity_check")?;
+        anyhow::ensure!(
+            integrity == ["ok"],
+            "Turso integrity_check at frame {max_frame}: {integrity:?}"
+        );
+    }
+    if encryption.is_none() {
+        let wal_path = format!("{db_path}-wal");
+        let (_sqlite_dir, sqlite) =
+            open_with_sqlite(&image[db_path], &image[&wal_path]).context("SQLite recovery")?;
+        let sqlite_state = sqlite.query_row(RECOVERED_STATE_QUERY, (), |r| {
+            Ok(RecoveredState {
+                rows: r.get(0)?,
+                committed_before: r.get(1)?,
+            })
+        })?;
+        anyhow::ensure!(
+            &sqlite_state == expected,
+            "SQLite recovered {sqlite_state:?}, Turso recovered {state:?} at frame {max_frame}"
+        );
+        if check_integrity {
+            let integrity: String = sqlite.query_row("PRAGMA integrity_check", (), |r| r.get(0))?;
+            anyhow::ensure!(
+                integrity == "ok",
+                "SQLite integrity_check at frame {max_frame}: {integrity}"
+            );
+        }
+    }
+    Ok(max_frame)
+}
+
+/// The number of rows of `t` and the number of rows that the transaction
+/// before the crash committed.
+const RECOVERED_STATE_QUERY: &str = "SELECT count(*), sum(v = 'committed before') FROM t";
+
+#[derive(Debug, PartialEq)]
+struct RecoveredState {
+    rows: i64,
+    committed_before: i64,
+}
+
+impl RecoveredState {
+    fn of(row: &[i64]) -> Self {
+        let [rows, committed_before] = row else {
+            panic!("expected 2 columns, got {row:?}");
+        };
+        Self {
+            rows: *rows,
+            committed_before: *committed_before,
+        }
+    }
+}
+
 const SPILL_TEST_PAGE_SIZE: u64 = 512;
 
 /// Fills `t` with rows whose index keys are in a different order than their
 /// rowids, so that a change in rowid order changes index pages at random. The
 /// pages are small and the cache has its minimum size, so that a large write
 /// transaction spills the same pages many times. Automatic checkpoints are off,
-/// so that the committed pages stay in the WAL for the recovery checks.
+/// so that the committed pages stay in the WAL for the recovery checks. An
+/// encrypted database fixes its page size when it opens, so its caller must
+/// open it with [SPILL_TEST_PAGE_SIZE].
 fn create_table_for_repeated_spills(conn: &Arc<Connection>, rows: u64) -> Result<()> {
-    conn.execute(format!("PRAGMA page_size={SPILL_TEST_PAGE_SIZE}"))?;
+    if execute_and_get_ints(conn, "PRAGMA page_size")?[0] as u64 != SPILL_TEST_PAGE_SIZE {
+        conn.execute(format!("PRAGMA page_size={SPILL_TEST_PAGE_SIZE}"))?;
+    }
     conn.execute("PRAGMA cache_size=200")?;
     conn.execute("PRAGMA wal_autocheckpoint=0")?;
     conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")?;
@@ -780,5 +1063,10 @@ fn open_with_sqlite(
     std::fs::write(&db_path, db)?;
     std::fs::write(dir.path().join("copy.db-wal"), wal)?;
     let conn = rusqlite::Connection::open(&db_path)?;
+    // The copy is only read, so the checkpoint on close is wasted work.
+    conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )?;
     Ok((dir, conn))
 }

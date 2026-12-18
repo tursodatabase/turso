@@ -4,9 +4,9 @@ use super::Cash;
 use crate::error::sqlstate_error;
 use crate::pg_type::is_c_space;
 use turso_core::Result;
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_INVALID_BINARY_REPRESENTATION, SQLSTATE_INVALID_TEXT_REPRESENTATION,
-    SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE, SQLSTATE_PROTOCOL_VIOLATION,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_INVALID_BINARY_REPRESENTATION, ERRCODE_INVALID_TEXT_REPRESENTATION,
+    ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, ERRCODE_PROTOCOL_VIOLATION,
 };
 
 pub(super) const FRACTION_DIGITS: i32 = 2;
@@ -19,7 +19,7 @@ const NEGATIVE_SIGN: &[u8] = b"-";
 
 fn value_out_of_range(text: &str) -> turso_core::LimboError {
     sqlstate_error(
-        SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+        ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
         format!("value \"{text}\" is out of range for type money"),
         None,
     )
@@ -116,7 +116,7 @@ pub(crate) fn cash_in(text: &str) -> Result<Cash> {
             index += CURRENCY_SYMBOL.len();
         } else {
             return Err(sqlstate_error(
-                SQLSTATE_INVALID_TEXT_REPRESENTATION,
+                ERRCODE_INVALID_TEXT_REPRESENTATION,
                 format!("invalid input syntax for type money: \"{text}\""),
                 None,
             ));
@@ -162,14 +162,14 @@ pub(crate) fn cash_out(cents: Cash) -> String {
 pub(crate) fn cash_recv(message: &[u8]) -> Result<Cash> {
     if message.len() < 8 {
         return Err(sqlstate_error(
-            SQLSTATE_PROTOCOL_VIOLATION,
+            ERRCODE_PROTOCOL_VIOLATION,
             "insufficient data left in message",
             None,
         ));
     }
     let bytes: [u8; 8] = message.try_into().map_err(|_| {
         sqlstate_error(
-            SQLSTATE_INVALID_BINARY_REPRESENTATION,
+            ERRCODE_INVALID_BINARY_REPRESENTATION,
             "incorrect binary data format",
             None,
         )
