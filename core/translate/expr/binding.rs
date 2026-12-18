@@ -141,7 +141,7 @@ pub(crate) enum Completion {
     // FIXME(pg-typer-hooks): every clause must say how its expression is completed. Remove this
     // variant when each one does.
     #[default]
-    NotWired,
+    Unspecified,
     /// [crate::dialect::StatementTyper::finish_expr] completes it for this place.
     Place(crate::dialect::ExprPlace),
     /// The code that binds the clause completes it, with the rest of a result list, a VALUES list
@@ -967,12 +967,12 @@ fn inline_calls(expr: &mut Expr, analyzed: Analyzed) -> Result<()> {
     if analyzed.inlinable_calls == 0 {
         return Ok(());
     }
-    put_bodies_in_place_of_calls(expr)?;
+    inline_sql_function_bodies(expr)?;
     crate::translate::catalog::check_inlined_depth(expr)
 }
 
 /// Inlines the body of each [ast::Typed::InlinableCall] of `expr`.
-fn put_bodies_in_place_of_calls(expr: &mut Expr) -> Result<()> {
+fn inline_sql_function_bodies(expr: &mut Expr) -> Result<()> {
     walk_expr_mut(expr, &mut |node: &mut Expr| -> Result<WalkControl> {
         // A body can be an argument that is also such a call.
         while let Expr::Typed(typed) = node {
@@ -1024,7 +1024,7 @@ fn analyze_names(
                 typing.finish_expr(top_level_expr, place, binding.tables.as_deref())
             }
             Completion::ByCaller => Ok(()),
-            Completion::NotWired => Err(crate::dialect::typer::not_wired(
+            Completion::Unspecified => Err(crate::dialect::typer::typer_gap_error(
                 "an expression of a clause that does not say its place",
             )),
         }
@@ -1063,7 +1063,7 @@ fn bind_and_type(
     let in_function_body = !scope.inlined_functions.is_empty();
     if matches!(expr, Expr::Typed(_)) || (in_function_body && matches!(expr, Expr::Column { .. })) {
         // The statement built this from bound parts and the typer typed it, as for JOIN USING. In
-        // an SQL function body it can be an argument ([put_arguments_in_subqueries]).
+        // an SQL function body it can be an argument ([substitute_params_in_subqueries]).
         if in_function_body {
             read_columns_of_argument(binding, expr, scope)?;
         }
@@ -1103,7 +1103,7 @@ fn bind_and_type(
             // FIXME(pg-typer-hooks): see typed_using_equality. The merged
             // column of a FULL or RIGHT JOIN needs a typed COALESCE.
             Expr::MergedColumn(_) => {
-                return Err(crate::dialect::typer::not_wired(
+                return Err(crate::dialect::typer::typer_gap_error(
                     "a column that JOIN USING merges from several tables",
                 ));
             }
@@ -1112,7 +1112,7 @@ fn bind_and_type(
             Expr::Typed(_) | Expr::SubqueryResult { .. } => return Ok(()),
             other => {
                 let node: &'static str = (&*other).into();
-                return Err(crate::dialect::typer::not_wired(&format!(
+                return Err(crate::dialect::typer::typer_gap_error(&format!(
                     "a name that stands for a {node} node"
                 )));
             }
@@ -1139,7 +1139,7 @@ fn bind_and_type(
     {
         // FIXME(pg-typer-hooks): the parameter stands for a column of the row that fires a
         // trigger or a foreign key action. It must carry that column's type.
-        return Err(crate::dialect::typer::not_wired(
+        return Err(crate::dialect::typer::typer_gap_error(
             "a column of the row of the calling statement",
         ));
     }
@@ -1153,7 +1153,7 @@ fn bind_and_type(
     }
     typing.type_node(expr, binding.tables.as_deref())?;
     // An operator names no schema.
-    keep_inlinable_call(binding, expr, false, scope, resolver, typing)
+    wrap_as_inlinable_call(binding, expr, false, scope, resolver, typing)
 }
 
 /// Makes a typed call of an SQL function, or of an operator that uses one, an
@@ -1161,7 +1161,7 @@ fn bind_and_type(
 /// cannot execute SQL functions, so it refuses a call that it cannot inline.
 /// FIXME(pg-fmgr-sql): PostgreSQL does not inline when an argument that the body reads twice has a
 /// subquery or is costly. Inlining gives the same value unless the argument is volatile.
-fn keep_inlinable_call(
+fn wrap_as_inlinable_call(
     binding: &mut NameBinding<'_, '_, '_>,
     expr: &mut Expr,
     written_with_schema: bool,
@@ -1236,7 +1236,7 @@ fn keep_inlinable_call(
     // The engine plans a subquery when it binds it, so the arguments go into the body's subqueries
     // first.
     let mut subquery_reads = vec![0usize; args.len()];
-    let has_subquery = put_arguments_in_subqueries(&mut body, args, &mut subquery_reads)?;
+    let has_subquery = substitute_params_in_subqueries(&mut body, args, &mut subquery_reads)?;
     if has_subquery
         && (binding.subquery_context.is_none()
             || scope.query.is_none()
@@ -1289,7 +1289,7 @@ fn keep_inlinable_call(
     bound?;
     if binding.inlinable_calls > calls_before {
         // Inline the body's own calls, so that the checks below see what the engine computes.
-        put_bodies_in_place_of_calls(&mut body)?;
+        inline_sql_function_bodies(&mut body)?;
     }
     typing.coerce_sql_body_to_result(&mut body, call_type, binding.tables.as_deref())?;
     if info.strict {
@@ -1381,7 +1381,7 @@ fn type_parameters(body: &mut Expr, parameters: &[ast::DialectType]) -> Result<(
 /// Puts a copy of the bound argument in place of each numbered parameter in the subqueries of
 /// `body`, and counts the copies in `reads`. Returns whether `body` has a subquery. A parameter
 /// outside a subquery stays, and is replaced after the bind.
-fn put_arguments_in_subqueries(
+fn substitute_params_in_subqueries(
     body: &mut Expr,
     args: &[Expr],
     reads: &mut [usize],
@@ -1394,7 +1394,7 @@ fn put_arguments_in_subqueries(
     Ok(has_subquery)
 }
 
-/// [put_arguments_in_subqueries] for `node` when it is a subquery. Returns whether it is one.
+/// [substitute_params_in_subqueries] for `node` when it is a subquery. Returns whether it is one.
 fn put_arguments_in_subquery(node: &mut Expr, args: &[Expr], reads: &mut [usize]) -> Result<bool> {
     // Only SQLite's syntax has IN with the name of a table.
     if matches!(node, Expr::InTable { .. }) {
@@ -1423,7 +1423,7 @@ fn put_arguments_in_subquery(node: &mut Expr, args: &[Expr], reads: &mut [usize]
         };
         let mut arg = arg.clone();
         // Stage 2 does not walk a subquery plan, so inline the argument's own calls now.
-        put_bodies_in_place_of_calls(&mut arg)?;
+        inline_sql_function_bodies(&mut arg)?;
         reads[position] += 1;
         *node = arg;
         Ok(())
@@ -1649,7 +1649,7 @@ fn bind_typed_call(
                 // calls.
                 return Ok(());
             }
-            keep_inlinable_call(binding, expr, written_with_schema, scope, resolver, typing)
+            wrap_as_inlinable_call(binding, expr, written_with_schema, scope, resolver, typing)
         }
         crate::dialect::CallKind::Aggregate => {
             assert!(
@@ -1668,9 +1668,9 @@ fn bind_typed_call(
         }
         // FIXME(pg-typer-hooks): a window call needs a typed node with a bound and typed window,
         // and windows must take a dialect function. The engine links window calls by name.
-        crate::dialect::CallKind::Window => {
-            Err(crate::dialect::typer::not_wired("a window function call"))
-        }
+        crate::dialect::CallKind::Window => Err(crate::dialect::typer::typer_gap_error(
+            "a window function call",
+        )),
         crate::dialect::CallKind::SetReturning => {
             bind_set_returning_call(binding, expr, &chosen, scope, resolver)
         }
@@ -1845,7 +1845,7 @@ fn bind_typed_aggregate(
     }));
     if binding.inlinable_calls > 0 {
         // The query copies the call for the planner now, so inline its parts here.
-        put_bodies_in_place_of_calls(expr)?;
+        inline_sql_function_bodies(expr)?;
     }
     // The query copies the call for the planner now, so it gets its collations here. They come
     // only from the arguments, so completing the clause later gives the same ones.

@@ -209,7 +209,7 @@ pub struct SqlBody {
 /// The 0A000 error for a statement part that has no typing hook yet.
 // FIXME(pg-typer-hooks): every use of this is a hook that is not wired.
 // Remove the function with its last use.
-pub(crate) fn not_wired(part: &str) -> crate::LimboError {
+pub(crate) fn typer_gap_error(part: &str) -> crate::LimboError {
     crate::LimboError::NotSupported(format!("the dialect's typer does not type {part} yet"))
 }
 

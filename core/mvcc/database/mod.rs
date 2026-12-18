@@ -222,12 +222,12 @@ impl SortableIndexKey {
             )?),
             metadata,
         };
-        key.refuse_comparison_that_can_fail()?;
+        key.reject_fallible_comparator()?;
         key.check_stored()?;
         Ok(key)
     }
 
-    fn refuse_comparison_that_can_fail(&self) -> Result<()> {
+    fn reject_fallible_comparator(&self) -> Result<()> {
         for info in self.metadata.key_info.iter() {
             match &info.collation {
                 CollationSeq::Text(_) | CollationSeq::Type(_) => {}

@@ -194,7 +194,7 @@ pub(super) fn assign_insert_source(
     let Plan::Select(select) = plan else {
         // FIXME(pg-typer-hooks): PostgreSQL converts the source columns in a subquery above the
         // set operation. We read the source rows as they are, so this needs that subquery.
-        return Err(crate::dialect::typer::not_wired(
+        return Err(crate::dialect::typer::typer_gap_error(
             "an INSERT whose source is a set operation",
         ));
     };
@@ -221,7 +221,7 @@ pub(super) fn assign_insert_source(
         .is_some_and(|clauses| clauses.is_distinct())
     {
         // FIXME(pg-typer-hooks): as for a set operation. Converting here runs before DISTINCT.
-        return Err(crate::dialect::typer::not_wired(
+        return Err(crate::dialect::typer::typer_gap_error(
             "an INSERT whose source is a SELECT DISTINCT",
         ));
     }

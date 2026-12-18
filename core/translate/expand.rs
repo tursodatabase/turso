@@ -946,7 +946,7 @@ pub(super) fn typed_using_equality(
     if !converted {
         // FIXME(pg-typer-hooks): name binding builds the merged USING column without converting
         // it to the common type, so a merge of two types, or of a merged column, would be wrong.
-        return Err(crate::dialect::typer::not_wired(
+        return Err(crate::dialect::typer::typer_gap_error(
             "a JOIN USING of columns of two types, or of a column that an earlier FULL or RIGHT JOIN merged",
         ));
     }
@@ -993,7 +993,7 @@ pub(super) fn unify_recursive_cte_columns(
     typing: &crate::translate::typing::StatementTypingState,
 ) -> Result<()> {
     let Plan::Select(recursive) = recursive_query else {
-        return Err(crate::dialect::typer::not_wired(
+        return Err(crate::dialect::typer::typer_gap_error(
             "a recursive term that is a set operation",
         ));
     };
@@ -3035,7 +3035,9 @@ fn expand_result_columns(
     resolver
         .typing
         .check_star_columns_have_types(&expanded, table_references)?;
-    resolver.typing.refuse_merged_columns(&expanded)?;
+    resolver
+        .typing
+        .reject_join_using_merged_columns(&expanded)?;
     Ok(expanded)
 }
 

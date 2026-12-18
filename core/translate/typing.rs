@@ -61,7 +61,7 @@ impl TyperHandle {
     /// Fails with a typer: a stored value must go through [StatementTypingState::coerce_to_column].
     pub(super) fn reject_untyped_assignment(&self) -> Result<()> {
         match &self.0 {
-            Some(_) => Err(crate::dialect::typer::not_wired(
+            Some(_) => Err(crate::dialect::typer::typer_gap_error(
                 "a value that a column stores",
             )),
             None => Ok(()),
@@ -246,12 +246,15 @@ impl TyperHandle {
     }
 
     /// Refuses a column that JOIN USING merges from several tables.
-    pub(super) fn refuse_merged_columns(&self, columns: &[ast::ResultColumn]) -> Result<()> {
+    pub(super) fn reject_join_using_merged_columns(
+        &self,
+        columns: &[ast::ResultColumn],
+    ) -> Result<()> {
         let merges_tables = |column: &ast::ResultColumn| matches!(column, ast::ResultColumn::Expr(expr, _) if matches!(**expr, Expr::MergedColumn(_)));
         if self.0.is_some() && columns.iter().any(merges_tables) {
             // FIXME(pg-typer-hooks): see typed_using_equality. The merged
             // column of a FULL or RIGHT JOIN needs a typed COALESCE.
-            return Err(crate::dialect::typer::not_wired(
+            return Err(crate::dialect::typer::typer_gap_error(
                 "a column that JOIN USING merges from several tables",
             ));
         }
@@ -694,7 +697,7 @@ impl StatementTypingState {
             Expr::Register {
                 register: _register,
                 custom_type: _custom_type,
-            } => Err(crate::dialect::typer::not_wired(
+            } => Err(crate::dialect::typer::typer_gap_error(
                 "an argument that the statement computed before",
             )),
             _ => Ok(match self_table {

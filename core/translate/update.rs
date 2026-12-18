@@ -923,7 +923,7 @@ pub(super) fn assign_set_values(
         }
         // FIXME(pg-typer-hooks): PostgreSQL converts each column of a subquery row to its target
         // column. We have no node for one column of that row here.
-        _ => Err(crate::dialect::typer::not_wired(
+        _ => Err(crate::dialect::typer::typer_gap_error(
             "a SET of several columns to one row value",
         )),
     }
