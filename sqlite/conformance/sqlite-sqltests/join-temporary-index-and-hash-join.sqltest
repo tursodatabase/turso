@@ -1,0 +1,2360 @@
+# When the best read of the inner table of a join is an index scan, or a range
+# seek with one bound, it reads a part of the table that grows with the table.
+# Then the planner also tries a temporary index with an equality term that the
+# best read does not use, and a hash join. Without them, the work grows with
+# the square of the rows. An equality seek, and a range seek with two constant
+# bounds or with two bounds from earlier tables, keep their plans.
+
+@database :memory:
+
+setup tables {
+    CREATE TABLE logs(id INTEGER PRIMARY KEY, user_id INT, msg TEXT);
+    WITH RECURSIVE n(v) AS (VALUES(1) UNION ALL SELECT v + 1 FROM n WHERE v < 60)
+    INSERT INTO logs SELECT v, v % 7, 'm' || (v % 5) FROM n;
+    INSERT INTO logs VALUES (61, NULL, 'mx'), (62, NULL, 'mx'), (63, 3, NULL);
+
+    CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);
+    CREATE TABLE memberships(
+        group_id INT NOT NULL, user_id INT NOT NULL, role TEXT,
+        PRIMARY KEY (group_id, user_id)
+    );
+    WITH RECURSIVE n(v) AS (VALUES(1) UNION ALL SELECT v + 1 FROM n WHERE v < 20)
+    INSERT INTO users SELECT v, 'u' || v FROM n;
+    WITH RECURSIVE n(v) AS (VALUES(1) UNION ALL SELECT v + 1 FROM n WHERE v < 10)
+    INSERT INTO memberships
+    SELECT g.v, n.v, 'member'
+    FROM n, (SELECT 1 AS v UNION ALL SELECT 2 UNION ALL SELECT 3) g
+    WHERE (n.v + g.v) % 2 = 0 OR g.v = 3;
+
+    CREATE TABLE events(id INTEGER PRIMARY KEY, user_id INT, kind TEXT, ts INT, payload TEXT);
+    CREATE INDEX events_user_ts ON events(user_id, ts);
+    CREATE INDEX events_kind_ts ON events(kind, ts);
+    WITH RECURSIVE n(v) AS (VALUES(1) UNION ALL SELECT v + 1 FROM n WHERE v < 40)
+    INSERT INTO events SELECT v, v % 4, 'k' || (v % 3), v % 9, 'p' || v FROM n;
+    INSERT INTO events VALUES (41, NULL, 'k1', NULL, 'p41'), (42, 2, 'k1', NULL, 'p42');
+
+    CREATE TABLE accounts(id INTEGER PRIMARY KEY, opened_at INT);
+    CREATE INDEX accounts_opened_at ON accounts(opened_at);
+    CREATE TABLE orders(id INTEGER PRIMARY KEY, account_id INT, amount INT, created_at INT, note TEXT);
+    CREATE INDEX orders_created_at ON orders(created_at);
+    CREATE INDEX orders_account_id ON orders(account_id);
+    WITH RECURSIVE n(v) AS (VALUES(1) UNION ALL SELECT v + 1 FROM n WHERE v < 10)
+    INSERT INTO accounts SELECT v, v * 10 FROM n;
+    WITH RECURSIVE n(v) AS (VALUES(1) UNION ALL SELECT v + 1 FROM n WHERE v < 50)
+    INSERT INTO orders SELECT v, v % 12, v % 4, v * 3, 'n' || v FROM n;
+}
+
+# The earlier rows with the same key. The best real read is `rowid < ?`.
+@setup tables
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test earlier-rows-with-same-key-gets-temporary-index-plan {
+    EXPLAIN QUERY PLAN
+    SELECT count(*) FROM logs a JOIN logs b ON b.user_id = a.user_id AND b.id < a.id;
+}
+expect {
+    1|0|0|SCAN logs AS a
+    2|0|0|SEARCH b USING COVERING INDEX ephemeral_logs_t2 (user_id=? AND id<?)
+}
+
+@setup tables
+test earlier-rows-with-same-key {
+    SELECT count(*), sum(a.id * 1000 + b.id)
+    FROM logs a JOIN logs b ON b.user_id = a.user_id AND b.id < a.id;
+}
+expect {
+    237|10087671
+}
+
+@setup tables
+test earlier-rows-with-same-key-is {
+    SELECT count(*), sum(a.id * 1000 + b.id)
+    FROM logs a JOIN logs b ON b.user_id IS a.user_id AND b.id < a.id;
+}
+expect {
+    238|10149732
+}
+
+@setup tables
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test left-join-earlier-rows-with-same-key-gets-temporary-index-plan {
+    EXPLAIN QUERY PLAN
+    SELECT count(*), count(b.id)
+    FROM logs a LEFT JOIN logs b ON b.user_id = a.user_id AND b.id < a.id;
+}
+expect {
+    1|0|0|SCAN logs AS a
+    2|0|0|SEARCH b USING COVERING INDEX ephemeral_logs_t2 (user_id=? AND id<?) LEFT-JOIN
+}
+
+@setup tables
+test left-join-earlier-rows-with-same-key {
+    SELECT count(*), count(b.id), sum(a.id * 1000 + b.id)
+    FROM logs a LEFT JOIN logs b ON b.user_id = a.user_id AND b.id < a.id;
+}
+expect {
+    246|237|10087671
+}
+
+# The best real read is `rowid > 10`. Its bound is a constant, but it reads a
+# part of the table that grows with the table.
+@setup tables
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test left-join-later-rows-than-constant-gets-temporary-index-plan {
+    EXPLAIN QUERY PLAN
+    SELECT count(*), count(b.id)
+    FROM logs a LEFT JOIN logs b ON b.user_id = a.user_id AND b.id > 10;
+}
+expect {
+    1|0|0|SCAN logs AS a
+    2|0|0|SEARCH b USING COVERING INDEX ephemeral_logs_t2 (user_id=? AND id>?) LEFT-JOIN
+}
+
+@setup tables
+test left-join-later-rows-than-constant {
+    SELECT count(*), count(b.id), sum(a.id * 1000 + b.id)
+    FROM logs a LEFT JOIN logs b ON b.user_id = a.user_id AND b.id > 10;
+}
+expect {
+    448|446|13897157
+}
+
+@setup tables
+test earlier-rows-with-same-key-order-by-desc {
+    SELECT a.id, b.id
+    FROM logs a JOIN logs b ON b.user_id = a.user_id AND b.id < a.id
+    ORDER BY a.id DESC, b.id DESC
+    LIMIT 5;
+}
+expect {
+    63|59
+    63|52
+    63|45
+    63|38
+    63|31
+}
+
+# `user_id` is the second column of the primary key. The best real read is a
+# scan of the primary key index.
+@setup tables
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test exists-on-second-primary-key-column-gets-temporary-index-plan {
+    EXPLAIN QUERY PLAN
+    SELECT count(*) FROM users u
+    WHERE EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = u.id);
+}
+expect {
+    1|0|0|SCAN users AS u
+    2|0|0|SEARCH m USING COVERING INDEX ephemeral_memberships_t3 (user_id=?)
+}
+
+@setup tables
+test exists-on-second-primary-key-column {
+    SELECT count(*), sum(u.id) FROM users u
+    WHERE EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = u.id);
+}
+expect {
+    10|55
+}
+
+# `ts` is the second column of both indexes. The best real read is a scan of
+# an index.
+@setup tables
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test self-join-on-second-index-column-gets-temporary-index-plan {
+    EXPLAIN QUERY PLAN
+    SELECT count(*) FROM events a JOIN events b ON a.ts = b.ts;
+}
+expect {
+    1|0|0|SCAN events AS a USING COVERING INDEX events_kind_ts
+    2|0|0|SEARCH b USING COVERING INDEX ephemeral_events_t2 (ts=?)
+}
+
+@setup tables
+test self-join-on-second-index-column {
+    SELECT count(*), sum(a.id * 1000 + b.id) FROM events a JOIN events b ON a.ts = b.ts;
+}
+expect {
+    180|3693690
+}
+
+# Two bounds from an earlier table make a window. The estimate cannot show its
+# width, so the range seek of the real index keeps its plan.
+@setup tables
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test window-on-real-index-keeps-plan {
+    EXPLAIN QUERY PLAN
+    SELECT count(*) FROM accounts a JOIN orders o
+    ON o.created_at >= a.opened_at + 5 AND o.created_at <= a.opened_at + 20;
+}
+expect {
+    1|0|0|SCAN accounts AS a
+    2|0|0|SEARCH o USING COVERING INDEX orders_created_at (created_at>=? AND created_at<=?)
+}
+
+@setup tables
+test window-on-real-index {
+    SELECT count(*), sum(a.id * 1000 + o.id) FROM accounts a JOIN orders o
+    ON o.created_at >= a.opened_at + 5 AND o.created_at <= a.opened_at + 20;
+}
+expect {
+    54|298215
+}
+
+# The window keeps the temporary index out also with an unindexed equality
+# term. The hash join, which reads each table once, keeps its plan.
+@setup tables
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test window-on-real-index-with-unindexed-equality-keeps-plan {
+    EXPLAIN QUERY PLAN
+    SELECT count(*) FROM accounts a JOIN orders o
+    ON o.created_at >= a.opened_at + 5 AND o.created_at <= a.opened_at + 20
+    AND o.amount = a.id % 4;
+}
+expect {
+    1|0|0|HASH JOIN accounts AS a
+    2|0|0|SCAN orders AS o
+}
+
+@setup tables
+test window-on-real-index-with-unindexed-equality {
+    SELECT count(*), sum(a.id * 1000 + o.id) FROM accounts a JOIN orders o
+    ON o.created_at >= a.opened_at + 5 AND o.created_at <= a.opened_at + 20
+    AND o.amount = a.id % 4;
+}
+expect {
+    13|66274
+}
+
+# A temporary index on (account_id, amount) could seek both terms, but the
+# equality seek on the real index keeps its plan.
+@setup tables
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test equality-seek-on-real-index-keeps-plan {
+    EXPLAIN QUERY PLAN
+    SELECT count(*) FROM logs l JOIN orders o
+    ON o.account_id = l.user_id AND o.amount = l.id % 4;
+}
+expect {
+    1|0|0|SCAN logs AS l
+    2|0|0|SEARCH o USING INDEX orders_account_id (account_id=?)
+}
+
+@setup tables
+test equality-seek-on-real-index {
+    SELECT count(*), sum(l.id * 1000 + o.id) FROM logs l JOIN orders o
+    ON o.account_id = l.user_id AND o.amount = l.id % 4;
+}
+expect {
+    82|2542981
+}
+
+# Without temporary indexes, a range seek with one bound from an earlier table
+# does not keep the hash join out. The range term stays a filter.
+@setup tables
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test earlier-rowid-range-without-automatic-index-gets-hash-join-plan {
+    PRAGMA automatic_index = OFF;
+    EXPLAIN QUERY PLAN
+    SELECT count(*) FROM logs a JOIN events e ON e.ts = a.user_id AND e.id < a.id;
+}
+expect {
+    1|0|0|HASH JOIN logs AS a
+    2|0|0|SCAN events AS e
+}
+
+@setup tables
+test earlier-rowid-range-without-automatic-index {
+    PRAGMA automatic_index = OFF;
+    SELECT count(*), sum(a.id * 1000 + e.id)
+    FROM logs a JOIN events e ON e.ts = a.user_id AND e.id < a.id;
+}
+expect {
+    186|7451211
+}
+
+@setup tables
+test left-join-earlier-rowid-range-without-automatic-index {
+    PRAGMA automatic_index = OFF;
+    SELECT count(*), count(e.id), sum(a.id * 1000 + e.id)
+    FROM logs a LEFT JOIN events e ON e.ts = a.user_id AND e.id < a.id;
+}
+expect {
+    195|186|7451211
+}
+
+@setup tables
+test not-exists-earlier-rowid-range-without-automatic-index {
+    PRAGMA automatic_index = OFF;
+    SELECT count(*), sum(a.id) FROM logs a
+    WHERE NOT EXISTS (SELECT 1 FROM events e WHERE e.ts = a.user_id AND e.id < a.id);
+}
+expect {
+    9|151
+}
+
+# When a constant bounds the rowid, the build of a temporary index reads only
+# the rows in that range. A seek that starts too late loses rows without an
+# error, so these tests compare each kind of bound value with sqlite3, in a
+# LEFT JOIN and in an inner join.
+
+setup edges {
+    CREATE TABLE keys(k INT);
+    INSERT INTO keys VALUES (0), (1), (2), (NULL);
+    CREATE TABLE edges(id INTEGER PRIMARY KEY, k INT);
+    INSERT INTO edges VALUES
+        (-9223372036854775808, 0), (-9223372036854775807, 1), (-1, 2), (0, 0),
+        (1, 1), (9, 2), (10, 0), (11, 1), (12, 2), (100, NULL),
+        (9223372036854774784, 0), (9223372036854775806, 1), (9223372036854775807, 2);
+    CREATE TABLE edges_desc(id INTEGER PRIMARY KEY DESC, k INT);
+    INSERT INTO edges_desc SELECT id, k FROM edges;
+}
+
+@setup edges
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test rowid-bound-left-join-gets-temporary-index-plan {
+    EXPLAIN QUERY PLAN
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id > 10.5;
+}
+expect {
+    1|0|0|SCAN keys AS a
+    2|0|0|SEARCH b USING COVERING INDEX ephemeral_edges_t2 (k=? AND id>?) LEFT-JOIN
+}
+
+@setup edges
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test rowid-bound-join-gets-temporary-index-plan {
+    EXPLAIN QUERY PLAN
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id > 10.5;
+}
+expect {
+    1|0|0|SCAN keys AS a
+    2|0|0|SEARCH b USING COVERING INDEX ephemeral_edges_t2 (k=? AND id>?)
+}
+
+@setup edges
+test left-join-rowid-gt-real {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id > 10.5 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|9223372036854774784
+    1|11
+    1|9223372036854775806
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test join-rowid-gt-real {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id > 10.5 ORDER BY a.k, b.id;
+}
+expect {
+    0|9223372036854774784
+    1|11
+    1|9223372036854775806
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test left-join-rowid-ge-whole-real {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id >= 10.0 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|10
+    0|9223372036854774784
+    1|11
+    1|9223372036854775806
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test join-rowid-ge-whole-real {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id >= 10.0 ORDER BY a.k, b.id;
+}
+expect {
+    0|10
+    0|9223372036854774784
+    1|11
+    1|9223372036854775806
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test left-join-rowid-gt-numeric-text {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id > '10' ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|9223372036854774784
+    1|11
+    1|9223372036854775806
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test join-rowid-gt-numeric-text {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id > '10' ORDER BY a.k, b.id;
+}
+expect {
+    0|9223372036854774784
+    1|11
+    1|9223372036854775806
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test left-join-rowid-gt-real-text {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id > '10.5' ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|9223372036854774784
+    1|11
+    1|9223372036854775806
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test join-rowid-gt-real-text {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id > '10.5' ORDER BY a.k, b.id;
+}
+expect {
+    0|9223372036854774784
+    1|11
+    1|9223372036854775806
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test left-join-rowid-gt-spaced-text {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id > ' 10' ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|9223372036854774784
+    1|11
+    1|9223372036854775806
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test join-rowid-gt-spaced-text {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id > ' 10' ORDER BY a.k, b.id;
+}
+expect {
+    0|9223372036854774784
+    1|11
+    1|9223372036854775806
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test left-join-rowid-gt-exponent-text {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id > '1e1' ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|9223372036854774784
+    1|11
+    1|9223372036854775806
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test join-rowid-gt-exponent-text {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id > '1e1' ORDER BY a.k, b.id;
+}
+expect {
+    0|9223372036854774784
+    1|11
+    1|9223372036854775806
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test left-join-rowid-gt-text {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id > 'abc' ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|
+    1|
+    2|
+}
+
+@setup edges
+test join-rowid-gt-text {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id > 'abc' ORDER BY a.k, b.id;
+}
+expect {
+}
+
+@setup edges
+test left-join-rowid-gt-blob {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id > x'00' ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|
+    1|
+    2|
+}
+
+@setup edges
+test join-rowid-gt-blob {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id > x'00' ORDER BY a.k, b.id;
+}
+expect {
+}
+
+@setup edges
+test left-join-rowid-gt-null {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id > NULL ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|
+    1|
+    2|
+}
+
+@setup edges
+test join-rowid-gt-null {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id > NULL ORDER BY a.k, b.id;
+}
+expect {
+}
+
+@setup edges
+test left-join-rowid-gt-min-int {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id > -9223372036854775808 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|0
+    0|10
+    0|9223372036854774784
+    1|-9223372036854775807
+    1|1
+    1|11
+    1|9223372036854775806
+    2|-1
+    2|9
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test join-rowid-gt-min-int {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id > -9223372036854775808 ORDER BY a.k, b.id;
+}
+expect {
+    0|0
+    0|10
+    0|9223372036854774784
+    1|-9223372036854775807
+    1|1
+    1|11
+    1|9223372036854775806
+    2|-1
+    2|9
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test left-join-rowid-ge-min-int {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id >= -9223372036854775808 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|-9223372036854775808
+    0|0
+    0|10
+    0|9223372036854774784
+    1|-9223372036854775807
+    1|1
+    1|11
+    1|9223372036854775806
+    2|-1
+    2|9
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test join-rowid-ge-min-int {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id >= -9223372036854775808 ORDER BY a.k, b.id;
+}
+expect {
+    0|-9223372036854775808
+    0|0
+    0|10
+    0|9223372036854774784
+    1|-9223372036854775807
+    1|1
+    1|11
+    1|9223372036854775806
+    2|-1
+    2|9
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test left-join-rowid-ge-max-int {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id >= 9223372036854775807 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|
+    1|
+    2|9223372036854775807
+}
+
+@setup edges
+test join-rowid-ge-max-int {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id >= 9223372036854775807 ORDER BY a.k, b.id;
+}
+expect {
+    2|9223372036854775807
+}
+
+@setup edges
+test left-join-rowid-gt-max-int {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id > 9223372036854775807 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|
+    1|
+    2|
+}
+
+@setup edges
+test join-rowid-gt-max-int {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id > 9223372036854775807 ORDER BY a.k, b.id;
+}
+expect {
+}
+
+@setup edges
+test left-join-rowid-ge-two-pow-63-real {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id >= 9223372036854775807.0 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|
+    1|
+    2|
+}
+
+@setup edges
+test join-rowid-ge-two-pow-63-real {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id >= 9223372036854775807.0 ORDER BY a.k, b.id;
+}
+expect {
+}
+
+@setup edges
+test left-join-rowid-gt-large-real {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id > 9.2233720368547748e18 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|
+    1|9223372036854775806
+    2|9223372036854775807
+}
+
+@setup edges
+test join-rowid-gt-large-real {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id > 9.2233720368547748e18 ORDER BY a.k, b.id;
+}
+expect {
+    1|9223372036854775806
+    2|9223372036854775807
+}
+
+@setup edges
+test left-join-rowid-gt-below-min-real {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id > -9.3e18 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|-9223372036854775808
+    0|0
+    0|10
+    0|9223372036854774784
+    1|-9223372036854775807
+    1|1
+    1|11
+    1|9223372036854775806
+    2|-1
+    2|9
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test join-rowid-gt-below-min-real {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id > -9.3e18 ORDER BY a.k, b.id;
+}
+expect {
+    0|-9223372036854775808
+    0|0
+    0|10
+    0|9223372036854774784
+    1|-9223372036854775807
+    1|1
+    1|11
+    1|9223372036854775806
+    2|-1
+    2|9
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test left-join-rowid-gt-above-max-real {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id > 9.3e18 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|
+    1|
+    2|
+}
+
+@setup edges
+test join-rowid-gt-above-max-real {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id > 9.3e18 ORDER BY a.k, b.id;
+}
+expect {
+}
+
+@setup edges
+test left-join-rowid-ge-negative-zero {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id >= -0.0 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|0
+    0|10
+    0|9223372036854774784
+    1|1
+    1|11
+    1|9223372036854775806
+    2|9
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test join-rowid-ge-negative-zero {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id >= -0.0 ORDER BY a.k, b.id;
+}
+expect {
+    0|0
+    0|10
+    0|9223372036854774784
+    1|1
+    1|11
+    1|9223372036854775806
+    2|9
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test left-join-rowid-gt-text-cast {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id > CAST(10 AS TEXT) ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|9223372036854774784
+    1|11
+    1|9223372036854775806
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test join-rowid-gt-text-cast {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id > CAST(10 AS TEXT) ORDER BY a.k, b.id;
+}
+expect {
+    0|9223372036854774784
+    1|11
+    1|9223372036854775806
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test left-join-rowid-gt-text-nocase {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id > '10' COLLATE NOCASE ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|9223372036854774784
+    1|11
+    1|9223372036854775806
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test join-rowid-gt-text-nocase {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id > '10' COLLATE NOCASE ORDER BY a.k, b.id;
+}
+expect {
+    0|9223372036854774784
+    1|11
+    1|9223372036854775806
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test left-join-rowid-lt-real {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id < 10.5 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|-9223372036854775808
+    0|0
+    0|10
+    1|-9223372036854775807
+    1|1
+    2|-1
+    2|9
+}
+
+@setup edges
+test join-rowid-lt-real {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id < 10.5 ORDER BY a.k, b.id;
+}
+expect {
+    0|-9223372036854775808
+    0|0
+    0|10
+    1|-9223372036854775807
+    1|1
+    2|-1
+    2|9
+}
+
+@setup edges
+test left-join-rowid-le-numeric-text {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id <= '10' ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|-9223372036854775808
+    0|0
+    0|10
+    1|-9223372036854775807
+    1|1
+    2|-1
+    2|9
+}
+
+@setup edges
+test join-rowid-le-numeric-text {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id <= '10' ORDER BY a.k, b.id;
+}
+expect {
+    0|-9223372036854775808
+    0|0
+    0|10
+    1|-9223372036854775807
+    1|1
+    2|-1
+    2|9
+}
+
+@setup edges
+test left-join-rowid-lt-min-int {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id < -9223372036854775808 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|
+    1|
+    2|
+}
+
+@setup edges
+test join-rowid-lt-min-int {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id < -9223372036854775808 ORDER BY a.k, b.id;
+}
+expect {
+}
+
+@setup edges
+test left-join-rowid-le-max-int {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id <= 9223372036854775807 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|-9223372036854775808
+    0|0
+    0|10
+    0|9223372036854774784
+    1|-9223372036854775807
+    1|1
+    1|11
+    1|9223372036854775806
+    2|-1
+    2|9
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test join-rowid-le-max-int {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id <= 9223372036854775807 ORDER BY a.k, b.id;
+}
+expect {
+    0|-9223372036854775808
+    0|0
+    0|10
+    0|9223372036854774784
+    1|-9223372036854775807
+    1|1
+    1|11
+    1|9223372036854775806
+    2|-1
+    2|9
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test left-join-rowid-lt-text {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id < 'abc' ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|-9223372036854775808
+    0|0
+    0|10
+    0|9223372036854774784
+    1|-9223372036854775807
+    1|1
+    1|11
+    1|9223372036854775806
+    2|-1
+    2|9
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test join-rowid-lt-text {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id < 'abc' ORDER BY a.k, b.id;
+}
+expect {
+    0|-9223372036854775808
+    0|0
+    0|10
+    0|9223372036854774784
+    1|-9223372036854775807
+    1|1
+    1|11
+    1|9223372036854775806
+    2|-1
+    2|9
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test left-join-rowid-le-null {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id <= NULL ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|
+    1|
+    2|
+}
+
+@setup edges
+test join-rowid-le-null {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id <= NULL ORDER BY a.k, b.id;
+}
+expect {
+}
+
+@setup edges
+test left-join-rowid-lt-below-min-real {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id < -9.3e18 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|
+    1|
+    2|
+}
+
+@setup edges
+test join-rowid-lt-below-min-real {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id < -9.3e18 ORDER BY a.k, b.id;
+}
+expect {
+}
+
+@setup edges
+test left-join-rowid-lt-above-max-real {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id < 9.3e18 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|-9223372036854775808
+    0|0
+    0|10
+    0|9223372036854774784
+    1|-9223372036854775807
+    1|1
+    1|11
+    1|9223372036854775806
+    2|-1
+    2|9
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test join-rowid-lt-above-max-real {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id < 9.3e18 ORDER BY a.k, b.id;
+}
+expect {
+    0|-9223372036854775808
+    0|0
+    0|10
+    0|9223372036854774784
+    1|-9223372036854775807
+    1|1
+    1|11
+    1|9223372036854775806
+    2|-1
+    2|9
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test left-join-rowid-constant-on-left {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND 10 < b.id ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|9223372036854774784
+    1|11
+    1|9223372036854775806
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test join-rowid-constant-on-left {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND 10 < b.id ORDER BY a.k, b.id;
+}
+expect {
+    0|9223372036854774784
+    1|11
+    1|9223372036854775806
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test left-join-rowid-text-constant-on-left {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND '10' < b.id ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|9223372036854774784
+    1|11
+    1|9223372036854775806
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test join-rowid-text-constant-on-left {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND '10' < b.id ORDER BY a.k, b.id;
+}
+expect {
+    0|9223372036854774784
+    1|11
+    1|9223372036854775806
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test left-join-rowid-two-lower-bounds {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id > 10 AND b.id > 0 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|9223372036854774784
+    1|11
+    1|9223372036854775806
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test join-rowid-two-lower-bounds {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id > 10 AND b.id > 0 ORDER BY a.k, b.id;
+}
+expect {
+    0|9223372036854774784
+    1|11
+    1|9223372036854775806
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test left-join-rowid-constant-and-earlier-bound {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id > 0 AND b.id < a.k + 11 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|10
+    1|1
+    1|11
+    2|9
+    2|12
+}
+
+@setup edges
+test join-rowid-constant-and-earlier-bound {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id > 0 AND b.id < a.k + 11 ORDER BY a.k, b.id;
+}
+expect {
+    0|10
+    1|1
+    1|11
+    2|9
+    2|12
+}
+
+@setup edges
+test left-join-rowid-subquery-bound {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id > (SELECT 10) ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|9223372036854774784
+    1|11
+    1|9223372036854775806
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test join-rowid-subquery-bound {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id > (SELECT 10) ORDER BY a.k, b.id;
+}
+expect {
+    0|9223372036854774784
+    1|11
+    1|9223372036854775806
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test left-join-rowid-volatile-bound {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id > abs(random()) * 0 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|10
+    0|9223372036854774784
+    1|1
+    1|11
+    1|9223372036854775806
+    2|9
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test join-rowid-volatile-bound {
+    SELECT a.k, b.id FROM keys a CROSS JOIN edges b WHERE b.k = a.k AND b.id > abs(random()) * 0 ORDER BY a.k, b.id;
+}
+expect {
+    0|10
+    0|9223372036854774784
+    1|1
+    1|11
+    1|9223372036854775806
+    2|9
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test left-join-rowid-bound-in-where {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k WHERE b.id > 10 ORDER BY a.k, b.id;
+}
+expect {
+    0|9223372036854774784
+    1|11
+    1|9223372036854775806
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test left-join-desc-primary-key-gt-text {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges_desc b ON b.k = a.k AND b.id > '10' ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|9223372036854774784
+    1|11
+    1|9223372036854775806
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test left-join-desc-primary-key-gt-real {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges_desc b ON b.k = a.k AND b.id > 10.5 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|9223372036854774784
+    1|11
+    1|9223372036854775806
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test left-join-distinct-subquery-gt-real {
+    SELECT a.k, b.id FROM keys a LEFT JOIN (SELECT DISTINCT id, k FROM edges) b ON b.k = a.k AND b.id > 10.5 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|9223372036854774784
+    1|11
+    1|9223372036854775806
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test left-join-materialized-cte-gt-text {
+    WITH m AS MATERIALIZED (SELECT id, k FROM edges) SELECT a.k, b.id FROM keys a LEFT JOIN m b ON b.k = a.k AND b.id > '10' ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|9223372036854774784
+    1|11
+    1|9223372036854775806
+    2|12
+    2|9223372036854775807
+}
+
+@setup edges
+test exists-rowid-gt-real {
+    SELECT a.k FROM keys a WHERE EXISTS (SELECT 1 FROM edges b WHERE b.k = a.k AND b.id > 10.5) ORDER BY a.k;
+}
+expect {
+    0
+    1
+    2
+}
+
+@setup edges
+test not-exists-rowid-ge-max-int {
+    SELECT a.k FROM keys a WHERE NOT EXISTS (SELECT 1 FROM edges b WHERE b.k = a.k AND b.id >= 9223372036854775807) ORDER BY a.k;
+}
+expect {
+    
+    0
+    1
+}
+
+@setup edges
+test left-join-rowid-bound-from-outer-query {
+    SELECT o.k, (SELECT count(b.id) FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id > o.k * 5) FROM keys o ORDER BY o.k;
+}
+expect {
+    |0
+    0|8
+    1|7
+    2|5
+}
+
+@setup edges
+test left-join-rowid-two-constant-bounds {
+    SELECT a.k, b.id FROM keys a LEFT JOIN edges b ON b.k = a.k AND b.id > 0 AND b.id < 100 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|10
+    1|1
+    1|11
+    2|9
+    2|12
+}
+
+# When a constant bounds a column of a real index that has each column of
+# the temporary index, the build seeks in that index and reads only the rows
+# in that range, without reading the table. These tests compare bounds of
+# each kind with sqlite3 on columns with each affinity, on a DESC index and on
+# an index with a collation. The build does not seek in a partial index,
+# which does not have each row, or in an index that does not have each
+# column, where a wide range would read each row of the table once more.
+
+setup items {
+    CREATE TABLE keys(k INT);
+    INSERT INTO keys VALUES (0), (1), (2), (NULL);
+    CREATE TABLE items(id INTEGER PRIMARY KEY, k INT, v INT, g INT, t TEXT, name TEXT, x, r REAL);
+    INSERT INTO items VALUES
+        (1, 0, NULL, 1, '1', 'a', 1, 5), (2, 1, -3, 1, '10', 'B', '1', 5.5), (3, 2, 0, 2, '2', 'c', 2.5, NULL),
+        (4, 0, 2, 1, 'abc', 'D', 'b', -1), (5, 1, 3, 2, NULL, NULL, x'00', 4.999), (6, 2, 5, 1, '5', 'b', NULL, 5.0),
+        (7, 0, 5, 2, '1', 'A', 1, 6), (8, 1, 7, 1, '10', 'C', '1', '5'), (9, 2, 10, 2, '2', 'd', 2.5, 'abc'),
+        (10, 0, 2.5, 1, 'abc', 'a', 'b', 1e300), (11, 1, '4', 2, NULL, 'B', x'00', -0.0), (12, 2, 'abc', 1, '5', 'c', NULL, 7),
+        (13, 0, x'01', 2, '1', 'D', 1, x'05'), (14, 1, 9223372036854775807, 1, '10', 'b', '1', 9.3e18),
+        (15, 2, -9223372036854775808, 2, '2', 'A', 2.5, -9.3e18), (16, NULL, 4, 1, '3', 'e', 3, 4);
+    CREATE INDEX items_v ON items(v, k);
+    CREATE INDEX items_g_v ON items(g, v, k);
+    CREATE INDEX items_t ON items(t, k);
+    CREATE INDEX items_name_nocase ON items(name COLLATE NOCASE, k);
+    CREATE INDEX items_x ON items(x, k);
+    CREATE INDEX items_r ON items(r, k);
+    CREATE TABLE items_desc(id INTEGER PRIMARY KEY, k INT, v INT);
+    INSERT INTO items_desc SELECT id, k, v FROM items;
+    CREATE INDEX items_desc_v ON items_desc(v DESC, k);
+    CREATE TABLE items_partial(id INTEGER PRIMARY KEY, k INT, v INT);
+    INSERT INTO items_partial SELECT id, k, v FROM items;
+    CREATE INDEX items_partial_v ON items_partial(v, k) WHERE v > 0;
+    CREATE TABLE items_not_covering(id INTEGER PRIMARY KEY, k INT, v INT);
+    INSERT INTO items_not_covering SELECT id, k, v FROM items;
+    CREATE INDEX items_not_covering_v ON items_not_covering(v);
+}
+
+@setup items
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test index-bound-left-join-gets-temporary-index-plan {
+    EXPLAIN QUERY PLAN
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.v > 3;
+}
+expect {
+    1|0|0|SCAN keys AS a
+    2|0|0|SEARCH b USING COVERING INDEX ephemeral_items_t2 (k=? AND v>?) LEFT-JOIN
+}
+
+@setup items
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test index-bound-join-gets-temporary-index-plan {
+    EXPLAIN QUERY PLAN
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.v > 3;
+}
+expect {
+    1|0|0|SCAN keys AS a
+    2|0|0|SEARCH b USING COVERING INDEX ephemeral_items_t2 (k=? AND v>?)
+}
+
+@setup items
+test left-join-index-gt-int {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.v > 3 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|7
+    0|13
+    1|8
+    1|11
+    1|14
+    2|6
+    2|9
+    2|12
+}
+
+@setup items
+test join-index-gt-int {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.v > 3 ORDER BY a.k, b.id;
+}
+expect {
+    0|7
+    0|13
+    1|8
+    1|11
+    1|14
+    2|6
+    2|9
+    2|12
+}
+
+@setup items
+test left-join-index-ge-real {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.v >= 2.5 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|7
+    0|10
+    0|13
+    1|5
+    1|8
+    1|11
+    1|14
+    2|6
+    2|9
+    2|12
+}
+
+@setup items
+test join-index-ge-real {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.v >= 2.5 ORDER BY a.k, b.id;
+}
+expect {
+    0|7
+    0|10
+    0|13
+    1|5
+    1|8
+    1|11
+    1|14
+    2|6
+    2|9
+    2|12
+}
+
+@setup items
+test left-join-index-gt-numeric-text {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.v > '3' ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|7
+    0|13
+    1|8
+    1|11
+    1|14
+    2|6
+    2|9
+    2|12
+}
+
+@setup items
+test join-index-gt-numeric-text {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.v > '3' ORDER BY a.k, b.id;
+}
+expect {
+    0|7
+    0|13
+    1|8
+    1|11
+    1|14
+    2|6
+    2|9
+    2|12
+}
+
+@setup items
+test left-join-index-lt-int {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.v < 3 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|4
+    0|10
+    1|2
+    2|3
+    2|15
+}
+
+@setup items
+test join-index-lt-int {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.v < 3 ORDER BY a.k, b.id;
+}
+expect {
+    0|4
+    0|10
+    1|2
+    2|3
+    2|15
+}
+
+@setup items
+test left-join-index-le-numeric-text {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.v <= '2' ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|4
+    1|2
+    2|3
+    2|15
+}
+
+@setup items
+test join-index-le-numeric-text {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.v <= '2' ORDER BY a.k, b.id;
+}
+expect {
+    0|4
+    1|2
+    2|3
+    2|15
+}
+
+@setup items
+test left-join-index-gt-null {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.v > NULL ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|
+    1|
+    2|
+}
+
+@setup items
+test join-index-gt-null {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.v > NULL ORDER BY a.k, b.id;
+}
+expect {
+}
+
+@setup items
+test left-join-index-gt-text {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.v > 'a' ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|13
+    1|
+    2|12
+}
+
+@setup items
+test join-index-gt-text {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.v > 'a' ORDER BY a.k, b.id;
+}
+expect {
+    0|13
+    2|12
+}
+
+@setup items
+test left-join-index-lt-blob {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.v < x'00' ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|4
+    0|7
+    0|10
+    1|2
+    1|5
+    1|8
+    1|11
+    1|14
+    2|3
+    2|6
+    2|9
+    2|12
+    2|15
+}
+
+@setup items
+test join-index-lt-blob {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.v < x'00' ORDER BY a.k, b.id;
+}
+expect {
+    0|4
+    0|7
+    0|10
+    1|2
+    1|5
+    1|8
+    1|11
+    1|14
+    2|3
+    2|6
+    2|9
+    2|12
+    2|15
+}
+
+@setup items
+test left-join-index-gt-min-int {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.v > -9223372036854775808 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|4
+    0|7
+    0|10
+    0|13
+    1|2
+    1|5
+    1|8
+    1|11
+    1|14
+    2|3
+    2|6
+    2|9
+    2|12
+}
+
+@setup items
+test join-index-gt-min-int {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.v > -9223372036854775808 ORDER BY a.k, b.id;
+}
+expect {
+    0|4
+    0|7
+    0|10
+    0|13
+    1|2
+    1|5
+    1|8
+    1|11
+    1|14
+    2|3
+    2|6
+    2|9
+    2|12
+}
+
+@setup items
+test left-join-index-gt-above-max-real {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.v > 9.3e18 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|13
+    1|
+    2|12
+}
+
+@setup items
+test join-index-gt-above-max-real {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.v > 9.3e18 ORDER BY a.k, b.id;
+}
+expect {
+    0|13
+    2|12
+}
+
+@setup items
+test left-join-index-is-null {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.v IS NULL ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|1
+    1|
+    2|
+}
+
+@setup items
+test join-index-is-null {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.v IS NULL ORDER BY a.k, b.id;
+}
+expect {
+    0|1
+}
+
+@setup items
+test left-join-index-is-int {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.v IS 5 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|7
+    1|
+    2|6
+}
+
+@setup items
+test join-index-is-int {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.v IS 5 ORDER BY a.k, b.id;
+}
+expect {
+    0|7
+    2|6
+}
+
+@setup items
+test left-join-index-eq-int {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.v = 5 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|7
+    1|
+    2|6
+}
+
+@setup items
+test join-index-eq-int {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.v = 5 ORDER BY a.k, b.id;
+}
+expect {
+    0|7
+    2|6
+}
+
+@setup items
+test left-join-index-two-constant-bounds {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.v > 2 AND b.v < 8 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|7
+    0|10
+    1|5
+    1|8
+    1|11
+    2|6
+}
+
+@setup items
+test join-index-two-constant-bounds {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.v > 2 AND b.v < 8 ORDER BY a.k, b.id;
+}
+expect {
+    0|7
+    0|10
+    1|5
+    1|8
+    1|11
+    2|6
+}
+
+@setup items
+test left-join-index-prefix-eq-and-range {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.g = 1 AND b.v > 3 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|
+    1|8
+    1|14
+    2|6
+    2|12
+}
+
+@setup items
+test join-index-prefix-eq-and-range {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.g = 1 AND b.v > 3 ORDER BY a.k, b.id;
+}
+expect {
+    1|8
+    1|14
+    2|6
+    2|12
+}
+
+@setup items
+test left-join-index-prefix-eq {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.g = 1 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|1
+    0|4
+    0|10
+    1|2
+    1|8
+    1|14
+    2|6
+    2|12
+}
+
+@setup items
+test join-index-prefix-eq {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.g = 1 ORDER BY a.k, b.id;
+}
+expect {
+    0|1
+    0|4
+    0|10
+    1|2
+    1|8
+    1|14
+    2|6
+    2|12
+}
+
+@setup items
+test left-join-index-prefix-range {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.g > 1 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|7
+    0|13
+    1|5
+    1|11
+    2|3
+    2|9
+    2|15
+}
+
+@setup items
+test join-index-prefix-range {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.g > 1 ORDER BY a.k, b.id;
+}
+expect {
+    0|7
+    0|13
+    1|5
+    1|11
+    2|3
+    2|9
+    2|15
+}
+
+@setup items
+test left-join-index-text-column-gt-int {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.t > 5 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|4
+    0|10
+    1|
+    2|
+}
+
+@setup items
+test join-index-text-column-gt-int {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.t > 5 ORDER BY a.k, b.id;
+}
+expect {
+    0|4
+    0|10
+}
+
+@setup items
+test left-join-index-text-column-gt-text {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.t > '10' ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|4
+    0|10
+    1|
+    2|3
+    2|6
+    2|9
+    2|12
+    2|15
+}
+
+@setup items
+test join-index-text-column-gt-text {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.t > '10' ORDER BY a.k, b.id;
+}
+expect {
+    0|4
+    0|10
+    2|3
+    2|6
+    2|9
+    2|12
+    2|15
+}
+
+@setup items
+test left-join-index-text-column-lt-int {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.t < 2 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|1
+    0|7
+    0|13
+    1|2
+    1|8
+    1|14
+    2|
+}
+
+@setup items
+test join-index-text-column-lt-int {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.t < 2 ORDER BY a.k, b.id;
+}
+expect {
+    0|1
+    0|7
+    0|13
+    1|2
+    1|8
+    1|14
+}
+
+@setup items
+test left-join-index-nocase-index-binary-compare {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.name > 'b' ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|
+    1|
+    2|3
+    2|9
+    2|12
+}
+
+@setup items
+test join-index-nocase-index-binary-compare {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.name > 'b' ORDER BY a.k, b.id;
+}
+expect {
+    2|3
+    2|9
+    2|12
+}
+
+@setup items
+test left-join-index-nocase-index-nocase-compare {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.name > 'b' COLLATE NOCASE ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|4
+    0|13
+    1|8
+    2|3
+    2|9
+    2|12
+}
+
+@setup items
+test join-index-nocase-index-nocase-compare {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.name > 'b' COLLATE NOCASE ORDER BY a.k, b.id;
+}
+expect {
+    0|4
+    0|13
+    1|8
+    2|3
+    2|9
+    2|12
+}
+
+@setup items
+test left-join-index-untyped-gt-int {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.x > 1 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|4
+    0|10
+    1|2
+    1|5
+    1|8
+    1|11
+    1|14
+    2|3
+    2|9
+    2|15
+}
+
+@setup items
+test join-index-untyped-gt-int {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.x > 1 ORDER BY a.k, b.id;
+}
+expect {
+    0|4
+    0|10
+    1|2
+    1|5
+    1|8
+    1|11
+    1|14
+    2|3
+    2|9
+    2|15
+}
+
+@setup items
+test left-join-index-untyped-gt-text {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.x > '1' ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|4
+    0|10
+    1|5
+    1|11
+    2|
+}
+
+@setup items
+test join-index-untyped-gt-text {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.x > '1' ORDER BY a.k, b.id;
+}
+expect {
+    0|4
+    0|10
+    1|5
+    1|11
+}
+
+@setup items
+test left-join-index-untyped-lt-blob {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.x < x'00' ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|1
+    0|4
+    0|7
+    0|10
+    0|13
+    1|2
+    1|8
+    1|14
+    2|3
+    2|9
+    2|15
+}
+
+@setup items
+test join-index-untyped-lt-blob {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.x < x'00' ORDER BY a.k, b.id;
+}
+expect {
+    0|1
+    0|4
+    0|7
+    0|10
+    0|13
+    1|2
+    1|8
+    1|14
+    2|3
+    2|9
+    2|15
+}
+
+@setup items
+test left-join-index-volatile-bound {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.v > abs(random()) * 0 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|4
+    0|7
+    0|10
+    0|13
+    1|5
+    1|8
+    1|11
+    1|14
+    2|6
+    2|9
+    2|12
+}
+
+@setup items
+test join-index-volatile-bound {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.v > abs(random()) * 0 ORDER BY a.k, b.id;
+}
+expect {
+    0|4
+    0|7
+    0|10
+    0|13
+    1|5
+    1|8
+    1|11
+    1|14
+    2|6
+    2|9
+    2|12
+}
+
+@setup items
+test left-join-index-real-column-gt-int {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.r > 5 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|7
+    0|10
+    0|13
+    1|2
+    1|14
+    2|9
+    2|12
+}
+
+@setup items
+test join-index-real-column-gt-int {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.r > 5 ORDER BY a.k, b.id;
+}
+expect {
+    0|7
+    0|10
+    0|13
+    1|2
+    1|14
+    2|9
+    2|12
+}
+
+@setup items
+test left-join-index-real-column-ge-real {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.r >= 5.0 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|1
+    0|7
+    0|10
+    0|13
+    1|2
+    1|8
+    1|14
+    2|6
+    2|9
+    2|12
+}
+
+@setup items
+test join-index-real-column-ge-real {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.r >= 5.0 ORDER BY a.k, b.id;
+}
+expect {
+    0|1
+    0|7
+    0|10
+    0|13
+    1|2
+    1|8
+    1|14
+    2|6
+    2|9
+    2|12
+}
+
+@setup items
+test left-join-index-real-column-gt-text {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.r > '5' ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|7
+    0|10
+    0|13
+    1|2
+    1|14
+    2|9
+    2|12
+}
+
+@setup items
+test join-index-real-column-gt-text {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.r > '5' ORDER BY a.k, b.id;
+}
+expect {
+    0|7
+    0|10
+    0|13
+    1|2
+    1|14
+    2|9
+    2|12
+}
+
+@setup items
+test left-join-index-real-column-lt-negative-zero {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.r < -0.0 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|4
+    1|
+    2|15
+}
+
+@setup items
+test join-index-real-column-lt-negative-zero {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.r < -0.0 ORDER BY a.k, b.id;
+}
+expect {
+    0|4
+    2|15
+}
+
+@setup items
+test left-join-index-real-column-gt-large {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k AND b.r > 1e299 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|10
+    0|13
+    1|
+    2|9
+}
+
+@setup items
+test join-index-real-column-gt-large {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items b WHERE b.k = a.k AND b.r > 1e299 ORDER BY a.k, b.id;
+}
+expect {
+    0|10
+    0|13
+    2|9
+}
+
+@setup items
+test left-join-desc-index-gt-int {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items_desc b ON b.k = a.k AND b.v > 3 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|7
+    0|13
+    1|8
+    1|11
+    1|14
+    2|6
+    2|9
+    2|12
+}
+
+@setup items
+test join-desc-index-lt-int {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items_desc b WHERE b.k = a.k AND b.v < 3 ORDER BY a.k, b.id;
+}
+expect {
+    0|4
+    0|10
+    1|2
+    2|3
+    2|15
+}
+
+@setup items
+test left-join-desc-index-ge-numeric-text {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items_desc b ON b.k = a.k AND b.v >= '4' ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|7
+    0|13
+    1|8
+    1|11
+    1|14
+    2|6
+    2|9
+    2|12
+}
+
+@setup items
+test left-join-partial-index-gt-negative {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items_partial b ON b.k = a.k AND b.v > -5 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|4
+    0|7
+    0|10
+    0|13
+    1|2
+    1|5
+    1|8
+    1|11
+    1|14
+    2|3
+    2|6
+    2|9
+    2|12
+}
+
+@setup items
+test join-partial-index-gt-negative {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items_partial b WHERE b.k = a.k AND b.v > -5 ORDER BY a.k, b.id;
+}
+expect {
+    0|4
+    0|7
+    0|10
+    0|13
+    1|2
+    1|5
+    1|8
+    1|11
+    1|14
+    2|3
+    2|6
+    2|9
+    2|12
+}
+
+@setup items
+test left-join-not-covering-index-gt-int {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items_not_covering b ON b.k = a.k AND b.v > 3 ORDER BY a.k, b.id;
+}
+expect {
+    |
+    0|7
+    0|13
+    1|8
+    1|11
+    1|14
+    2|6
+    2|9
+    2|12
+}
+
+@setup items
+test join-not-covering-index-lt-int {
+    SELECT a.k, b.id FROM keys a CROSS JOIN items_not_covering b WHERE b.k = a.k AND b.v < 3 ORDER BY a.k, b.id;
+}
+expect {
+    0|4
+    0|10
+    1|2
+    2|3
+    2|15
+}
+
+@setup items
+test left-join-index-bound-in-where {
+    SELECT a.k, b.id FROM keys a LEFT JOIN items b ON b.k = a.k WHERE b.v > 3 ORDER BY a.k, b.id;
+}
+expect {
+    0|7
+    0|13
+    1|8
+    1|11
+    1|14
+    2|6
+    2|9
+    2|12
+}

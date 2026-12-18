@@ -32,6 +32,7 @@ use crate::vdbe::hash_table::DEFAULT_MEM_BUDGET;
 use crate::{
     schema::{FromClauseSubquery, Index, IndexColumn, Table},
     translate::plan::{IndexMethodQuery, IterationDirection, JoinOrderMember, JoinedTable},
+    turso_debug_assert,
     vtab::VirtualTable,
     LimboError, Result,
 };
@@ -933,6 +934,11 @@ impl AccessMethodSearch<'_, '_> {
                 where_clause,
             )?;
         }
+        let best_read = classify_inner_btree_read(
+            best.index.as_deref(),
+            &best.constraint_refs,
+            &rhs_constraints.constraints,
+        );
         let mut best_access_method = AccessMethod {
             cost: best.cost,
             estimated_rows_per_outer_row,
@@ -960,19 +966,17 @@ impl AccessMethodSearch<'_, '_> {
             .join_info
             .as_ref()
             .is_some_and(JoinInfo::keeps_right_rows);
-        let uses_full_table_scan = matches!(
-            &best_access_method.params,
-            AccessMethodParams::BTreeTable {
-                index: None,
-                build_index: false,
-                constraint_refs,
-                ..
-            } if constraint_refs.is_empty()
-        );
+        // The estimate of a temporary index counts no page reads for its seeks,
+        // so it is lower than the estimate of the same seek on a real index.
+        // Thus the temporary index is tried only where its key can read fewer
+        // rows than the best read: after a table scan, with any usable term;
+        // after a growing read, only with an equality term that the best read
+        // does not use, because a key of range terms alone reads as many rows
+        // as a range seek. A selective seek keeps its plan.
         // SQLite does not build this temporary index for the right table of a RIGHT or FULL JOIN.
         // The unmatched-row pass must scan the preserved source after the main loop.
-        if rhs_table.indexed.is_none()
-            && uses_full_table_scan
+        if best_read != InnerBtreeRead::SelectiveSeek
+            && rhs_table.indexed.is_none()
             && !lhs_mask.is_empty()
             && !keeps_right_rows
             && allow_automatic_index
@@ -983,7 +987,29 @@ impl AccessMethodSearch<'_, '_> {
                 lhs_mask,
                 rhs_table_idx,
             );
-            if !constraint_refs.is_empty() {
+            let key_can_read_fewer_rows = match best_read {
+                InnerBtreeRead::TableScan => !constraint_refs.is_empty(),
+                // A growing read has no equality term, so only the WHERE
+                // clause of its partial index can consume an equality term.
+                InnerBtreeRead::GrowingRead => constraint_refs.iter().any(|cref| {
+                    cref.eq.as_ref().is_some_and(|eq| {
+                        let where_term_idx = rhs_constraints.constraints[eq.constraint_pos]
+                            .where_clause_pos
+                            .0;
+                        !best_access_method.consumed_where_terms.get(where_term_idx)
+                    })
+                }),
+                InnerBtreeRead::SelectiveSeek => {
+                    unreachable!("the condition above excludes a selective seek")
+                }
+            };
+            tracing::debug!(
+                table = rhs_table.table.name(),
+                ?best_read,
+                key_can_read_fewer_rows,
+                "temporary index gate"
+            );
+            if key_can_read_fewer_rows {
                 let column_count = rhs_table
                     .columns()
                     .iter()
@@ -1215,6 +1241,62 @@ impl AccessMethodSearch<'_, '_> {
             }
             Err(ResultCode::ConstraintViolation) => Ok(None),
             Err(e) => Err(LimboError::from(e)),
+        }
+    }
+}
+
+/// How a read of a B-tree table without a temporary index grows with the
+/// table, for each row of the tables before it in the join. It decides
+/// whether the planner tries a temporary index or a hash join instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InnerBtreeRead {
+    /// A scan of the table, not of an index.
+    TableScan,
+    /// A scan of an index, or a range seek with one bound, such as
+    /// `b.id < a.id` or `b.id > 10`, or with one constant bound and one bound
+    /// from an earlier table. It reads a part of the table that grows with
+    /// the table.
+    GrowingRead,
+    /// A seek with an equality term, or a range seek with two constant bounds
+    /// or two bounds from earlier tables. Two such bounds make a window that
+    /// usually stays narrow when the table grows, but the estimate cannot
+    /// show it: each bound counts as `sel_range`. So the planner keeps this
+    /// seek.
+    SelectiveSeek,
+}
+
+/// Classify a read of a B-tree table with `index` (`None` for the rowid) and
+/// the seek key `constraint_refs`, which refer to `constraints`.
+pub(super) fn classify_inner_btree_read(
+    index: Option<&Index>,
+    constraint_refs: &[RangeConstraintRef],
+    constraints: &[Constraint],
+) -> InnerBtreeRead {
+    if constraint_refs.iter().any(|cref| cref.eq.is_some()) {
+        return InnerBtreeRead::SelectiveSeek;
+    }
+    let Some(range) = constraint_refs.first() else {
+        return match index {
+            None => InnerBtreeRead::TableScan,
+            Some(_) => InnerBtreeRead::GrowingRead,
+        };
+    };
+    turso_debug_assert!(
+        constraint_refs.len() == 1,
+        "a seek key without an equality term ends at its first range"
+    );
+    match (range.lower_bound, range.upper_bound) {
+        (Some(lower), Some(upper)) => {
+            let from_earlier_table = |pos: usize| !constraints[pos].lhs_mask.is_empty();
+            if from_earlier_table(lower) == from_earlier_table(upper) {
+                InnerBtreeRead::SelectiveSeek
+            } else {
+                InnerBtreeRead::GrowingRead
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => InnerBtreeRead::GrowingRead,
+        (None, None) => {
+            unreachable!("a seek key term without an equality term has a range bound")
         }
     }
 }

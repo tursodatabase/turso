@@ -613,7 +613,8 @@ pub(super) fn emit_table_read_start(
                                     table_columns,
                                     table_ref_id: table.internal_id,
                                     table_references,
-                                    resolver: &t_ctx.resolver,
+                                    database_id: table.namespace.database_id,
+                                    t_ctx,
                                 },
                             )?;
                             bloom_filter = use_bloom_filter;

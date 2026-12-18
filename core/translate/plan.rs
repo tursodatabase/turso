@@ -4251,6 +4251,32 @@ pub(crate) fn query_dialect_column_types(
         .try_collect::<alloc::Vec<_>>()?)
 }
 
+/// The WHERE terms that an automatic index applies while it is built.
+#[derive(Debug, Clone)]
+pub struct AutoIndexPrefilter {
+    /// Bound WHERE terms of the statement. Only rows for which they are true
+    /// go into the index.
+    pub filter: ast::Expr,
+    /// A seek with the terms of `filter` that compare a column with a value
+    /// that is the same for each row. The build reads only the rows that the
+    /// seek finds, instead of all rows of the table. `filter` still checks
+    /// each row that the build reads, so the seek must find each row for
+    /// which `filter` is true.
+    pub(super) build_seek: Option<AutoIndexBuildSeek>,
+}
+
+/// A forward seek that finds the rows that the build of an automatic index
+/// reads.
+#[derive(Debug, Clone)]
+pub(super) struct AutoIndexBuildSeek {
+    /// The index to seek in. None seeks the rowid in the table B-tree. The
+    /// index has each column of the automatic index, and the build reads the
+    /// columns from it. A partial index is not allowed, because it does not
+    /// have each row.
+    pub(super) index: Option<Arc<Index>>,
+    pub(super) seek_def: SeekDef,
+}
+
 /// A definition of a rowid/index search.
 ///
 /// [SeekKey] is the condition that is used to seek to a specific row in a table/index.
