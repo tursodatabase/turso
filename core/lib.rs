@@ -256,7 +256,7 @@ pub const TEMP_DB_ID: usize = 1;
 /// First database index used for ATTACH-ed databases.
 /// SQLite reserves 0 for "main" and 1 for "temp", so attached databases
 /// start at index 2.
-pub const FIRST_ATTACHED_DB_ID: usize = 2;
+const FIRST_ATTACHED_DB_ID: usize = 2;
 
 /// Sentinel used when a SQL schema qualifier references an attached
 /// database name that cannot be resolved against the current
@@ -266,7 +266,7 @@ pub const FIRST_ATTACHED_DB_ID: usize = 2;
 /// `Trigger::target_database_id` so filters never accidentally match a
 /// real database. Never equal to any real db id — guaranteed by
 /// `usize::MAX`.
-pub const INVALID_DB_ID: usize = usize::MAX;
+const INVALID_DB_ID: usize = usize::MAX;
 
 /// Returns true if the database index refers to "main" or "temp"
 pub const fn is_main_or_temp_db(database_id: usize) -> bool {

@@ -1560,7 +1560,7 @@ enum SavepointKind {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum SavepointResult {
+pub(crate) enum SavepointResult {
     /// Releasing the named savepoint should commit the surrounding transaction.
     Commit,
     /// The named savepoint was released without committing the transaction.
