@@ -38,9 +38,9 @@ pub const DEFAULT_MEM_BUDGET: usize = 32 * 1024;
 #[cfg(not(debug_assertions))]
 pub const DEFAULT_MEM_BUDGET: usize = 64 * 1024 * 1024;
 /// Minimum number of partitions for grace hash join.
-pub const MIN_PARTITIONS: usize = 16;
+const MIN_PARTITIONS: usize = 16;
 /// Maximum number of partitions for adaptive partitioning.
-pub const MAX_PARTITIONS: usize = 128;
+const MAX_PARTITIONS: usize = 128;
 
 /// Hash function for join keys using rapidhash
 /// Takes collation into account when hashing text values
@@ -70,7 +70,7 @@ where
 
 /// State machine states for hash table operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HashTableState {
+enum HashTableState {
     Building,
     Probing,
     Spilled,
@@ -1501,7 +1501,7 @@ pub enum SpillIOState {
 
 /// State of a partition in a spilled hash table
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PartitionState {
+enum PartitionState {
     /// data is in partition_buffers
     InMemory,
     /// Has been written to disk, not yet loaded
@@ -1527,7 +1527,7 @@ struct SpillChunk {
 /// Tracks a partition that has been spilled to disk during grace hash join.
 pub struct SpilledPartition {
     /// Partition index (0 to partition_count - 1)
-    pub partition_idx: usize,
+    partition_idx: usize,
     /// Chunks of data belonging to this partition (may have multiple spills)
     chunks: Vec<SpillChunk>,
     /// Current state of the partition
@@ -2237,7 +2237,7 @@ impl HashTable {
     }
 
     /// Get the current state of the hash table.
-    pub fn get_state(&self) -> &HashTableState {
+    fn get_state(&self) -> &HashTableState {
         &self.state
     }
 
@@ -3065,7 +3065,7 @@ impl HashTable {
 
     /// Mark the current matched entry as "matched" for outer join tracking.
     /// Must be called after a successful probe/next_match.
-    pub fn mark_current_matched(&mut self) {
+    pub(super) fn mark_current_matched(&mut self) {
         if !self.track_matched {
             return;
         }
@@ -3086,7 +3086,7 @@ impl HashTable {
     /// Reset all matched bits to false. Called at the start of each outer-loop
     /// iteration so that marks from a previous iteration don't suppress NULL-fill
     /// rows in the current one.
-    pub fn reset_matched_bits(&mut self) {
+    fn reset_matched_bits(&mut self) {
         if let Some(spill_state) = self.spill_state.as_mut() {
             for partition in &mut spill_state.partitions {
                 partition.matched.clear();
@@ -3102,7 +3102,7 @@ impl HashTable {
     /// back from disk, the probe cursor and the matched marks. Build partitions
     /// that never spilled stay resident, since there is no copy on disk to
     /// reload them from.
-    pub fn begin_probe_pass(&mut self) {
+    pub(super) fn begin_probe_pass(&mut self) {
         turso_assert!(
             matches!(
                 self.state,
@@ -3122,7 +3122,7 @@ impl HashTable {
     }
 
     /// Reset the unmatched scan state to the beginning.
-    pub fn begin_unmatched_scan(&mut self) {
+    pub(super) fn begin_unmatched_scan(&mut self) {
         self.unmatched_scan_entry = 0;
         self.unmatched_scan_partition = 0;
     }
@@ -3245,7 +3245,7 @@ impl HashTable {
     }
 
     /// Get the current partition index for unmatched scan (for spilled partition loading).
-    pub fn unmatched_scan_current_partition(&self) -> Option<usize> {
+    pub(super) fn unmatched_scan_current_partition(&self) -> Option<usize> {
         if let Some(grace_state) = self.grace_state.as_ref() {
             return grace_state.current_partition_idx();
         }
@@ -3261,7 +3261,7 @@ impl HashTable {
     }
 
     /// Get the number of spilled partitions.
-    pub fn num_partitions(&self) -> usize {
+    fn num_partitions(&self) -> usize {
         self.spill_state
             .as_ref()
             .map(|s| s.partitions.len())
@@ -3747,7 +3747,7 @@ impl HashTable {
     /// Finalize probe-side spilling after the probe cursor is exhausted.
     /// Flushes remaining in-memory probe buffers for partitions that have spill
     /// chunks, keeps purely in-memory probe buffers as-is.
-    pub fn finalize_probe_spill(
+    pub(super) fn finalize_probe_spill(
         &mut self,
         metrics: Option<&mut HashJoinMetrics>,
     ) -> IOResultOr<()> {
@@ -3827,7 +3827,7 @@ impl HashTable {
     /// Build partitions that never spilled stay resident: the main probe loop already
     /// probed them, and the next probe pass over this table needs them again.
     /// Returns true if there are partitions to process. No IO.
-    pub fn grace_begin(&mut self) -> Result<bool> {
+    pub(super) fn grace_begin(&mut self) -> Result<bool> {
         if self.probe_spill_state.is_none() || self.spill_state.is_none() {
             return Ok(false);
         }
@@ -3867,7 +3867,7 @@ impl HashTable {
 
     /// Load build partition at current index + first probe chunk. IO-blocking.
     /// Returns true if loaded, false if partition list exhausted.
-    pub fn grace_load_current_partition(
+    pub(super) fn grace_load_current_partition(
         &mut self,
         mut metrics: Option<&mut HashJoinMetrics>,
     ) -> IOResultOr<bool> {
@@ -3957,7 +3957,7 @@ impl HashTable {
     }
 
     /// Evict current partition, advance to next. Returns true if more partitions. No IO.
-    pub fn grace_advance_partition(&mut self) -> bool {
+    pub(super) fn grace_advance_partition(&mut self) -> bool {
         self.evict_all_loaded_partitions();
         let grace = self.grace_state.as_mut().expect("grace state must exist");
         grace.partition_list_idx += 1;
@@ -4142,12 +4142,12 @@ impl HashTable {
     }
 
     /// Returns true if grace processing has any spilled partitions to process.
-    pub fn has_grace_partitions(&self) -> bool {
+    pub(super) fn has_grace_partitions(&self) -> bool {
         self.probe_spill_state.is_some()
     }
 
     /// Close the hash table and free resources.
-    pub fn close(&mut self) {
+    pub(super) fn close(&mut self) {
         self.state = HashTableState::Closed;
         self.rows = RowArena::default();
         self.index = BucketIndex::default();

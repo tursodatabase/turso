@@ -1139,15 +1139,15 @@ pub(crate) struct HashPayload {
     /// Column references stored in the payload, in order. These references
     /// may point at multiple tables when a build input was materialized from
     /// a join prefix.
-    pub(crate) columns: Vec<MaterializedColumnRef>,
+    pub(super) columns: Vec<MaterializedColumnRef>,
     /// Indexes into `columns` of the values whose text subtype the hash table
     /// stores. See [payload_subtype_indexes].
-    pub(crate) subtypes: Vec<usize>,
+    pub(super) subtypes: Vec<usize>,
 }
 
 impl HashPayload {
     /// Number of payload registers: the values, then the saved subtypes.
-    pub(crate) fn num_regs(&self) -> usize {
+    pub(super) fn num_regs(&self) -> usize {
         self.columns.len() + self.subtypes.len()
     }
 }
@@ -1160,7 +1160,7 @@ impl HashPayload {
 /// virtual generated column is computed when it is read, and can give JSON
 /// text (`b AS (json_array(a))`). The probe side must still see JSON there, as
 /// it does when it reads the column from the table.
-pub(crate) fn payload_subtype_indexes(
+pub(super) fn payload_subtype_indexes(
     payload_columns: &[MaterializedColumnRef],
     table_references: &TableReferences,
 ) -> Result<Vec<usize>> {

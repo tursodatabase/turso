@@ -556,21 +556,6 @@ impl Register {
         std::mem::forget(emptied);
     }
 
-    /// Fallibly sets the register to a copy of `val`, reusing the register's
-    /// existing allocation when possible; see [Value::try_clone_from].
-    #[inline]
-    fn try_clone_value_from(&mut self, val: &Value) -> crate::Result<()> {
-        match self {
-            Register::Value(v) => v.try_clone_from(val)?,
-            _ => {
-                let mut value = Value::Null;
-                value.try_clone_from(val)?;
-                *self = Register::Value(value);
-            }
-        }
-        Ok(())
-    }
-
     #[inline]
     pub const fn is_null(&self) -> bool {
         matches!(self, Register::Value(Value::Null))
@@ -5377,25 +5362,6 @@ mod tests {
         assert!(register.is_null());
         assert_eq!(rebuilt.as_blob().capacity(), capacity);
         assert_eq!(rebuilt.get_payload().as_ptr(), ptr);
-    }
-
-    #[test]
-    fn register_try_clone_value_from_reuses_value_slot() {
-        let value = Value::build_text(String::from("payload"));
-        let mut register = Register::Value(Value::build_text(String::from(
-            "existing buffer with plenty of capacity to reuse",
-        )));
-        let ptr = match &register {
-            Register::Value(Value::Text(text)) => text.as_str().as_ptr(),
-            _ => unreachable!(),
-        };
-
-        register.try_clone_value_from(&value).unwrap();
-        assert_eq!(register, Register::Value(value));
-        match &register {
-            Register::Value(Value::Text(text)) => assert_eq!(text.as_str().as_ptr(), ptr),
-            _ => unreachable!(),
-        }
     }
 }
 

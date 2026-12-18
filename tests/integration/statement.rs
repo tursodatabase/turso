@@ -920,7 +920,10 @@ fn assert_spilled_hash_join_rows(conn: &Arc<turso_core::Connection>, sql: &str, 
     let expected: Vec<Value> = expected.iter().copied().map(Value::from_i64).collect();
     assert_eq!(rows, vec![expected], "{sql}");
 
-    let metrics = stmt.metrics().hash_join;
+    let metrics = stmt
+        .metrics()
+        .hash_join
+        .expect("the statement ran a hash join");
     assert!(metrics.spill_chunks > 0, "build did not spill: {metrics:?}");
     assert!(
         metrics.grace_partitions_processed > 0,
