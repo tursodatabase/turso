@@ -1,13 +1,20 @@
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use turso_sqlite::SqliteDialect;
 
 use crate::assertions::{AssertColumn, Cell};
 use crate::common::{limbo_exec_rows, sqlite_exec_rows, TempDatabase};
-use crate::queued_io::QueuedIo;
+use crate::queued_io::{QueuedIo, QueuedIoOpKind};
 use asserting::prelude::*;
 use rusqlite::StatementStatus;
+use turso_core::connection::TransactionState;
+use turso_core::mvcc::cursor::CursorYieldPoint;
+use turso_core::mvcc::yield_hooks::YieldPointMarker;
+use turso_core::mvcc::yield_points::{YieldInjector, YieldPoint};
 use turso_core::StatementStatusCounter;
-use turso_core::{vdbe::StepResult, SessionRole};
+use turso_core::{vdbe::StepResult, MemoryIO, SessionRole, IO};
 use turso_core::{ConnectOpts, Database, LimboError};
 
 /// Helper: step a statement through IO until it returns Row or Done.
@@ -419,6 +426,348 @@ fn returning_read_all_rows_commits(tmp_db: TempDatabase) -> anyhow::Result<()> {
         }
         assert_eq!(row_count, 3);
     }
+
+    let rows = limbo_exec_rows(&conn, "SELECT COUNT(*) FROM t");
+    let count = match &rows[0][0] {
+        rusqlite::types::Value::Integer(i) => *i,
+        other => panic!("expected integer, got {other:?}"),
+    };
+    assert_eq!(count, 3);
+    Ok(())
+}
+
+#[turso_macros::test(mvcc)]
+fn reset_open_autocommit_select_does_not_rollback_explicit_begin(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    assert_open_select_cleanup_preserves_explicit_tx(tmp_db, "BEGIN", "COMMIT", false)
+}
+
+#[turso_macros::test(mvcc)]
+fn reset_open_autocommit_select_does_not_rollback_begin_immediate(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    assert_open_select_cleanup_preserves_explicit_tx(tmp_db, "BEGIN IMMEDIATE", "COMMIT", false)
+}
+
+#[turso_macros::test(mvcc)]
+fn reset_open_autocommit_select_does_not_rollback_savepoint(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    assert_open_select_cleanup_preserves_explicit_tx(tmp_db, "SAVEPOINT sp", "RELEASE sp", false)
+}
+
+#[turso_macros::test(mvcc)]
+fn drop_open_autocommit_select_does_not_rollback_explicit_begin(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    assert_open_select_cleanup_preserves_explicit_tx(tmp_db, "BEGIN", "COMMIT", true)
+}
+
+#[turso_macros::test(mvcc)]
+fn reset_open_autocommit_select_does_not_rollback_ddl_in_explicit_tx(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")?;
+    conn.execute("INSERT INTO t VALUES (1), (2)")?;
+
+    let mut sel = conn.prepare("SELECT id FROM t ORDER BY id")?;
+    let first = step_blocking(&mut sel)?;
+    assert!(matches!(first, StepResult::Row));
+
+    conn.execute("BEGIN")?;
+    conn.execute("CREATE TABLE created_in_tx (x INTEGER)")?;
+    conn.execute("INSERT INTO created_in_tx VALUES (42)")?;
+
+    // Resetting the unexhausted autocommit SELECT must not roll back the
+    // explicit transaction that started while the SELECT was open.
+    sel.reset()?;
+
+    conn.execute("COMMIT")?;
+    assert!(conn.get_auto_commit());
+
+    assert_that!(limbo_exec_rows(&conn, "SELECT x FROM created_in_tx"))
+        .column(0)
+        .contains_exactly([Cell::from(42)]);
+    Ok(())
+}
+
+#[turso_macros::test(mvcc)]
+fn reset_open_autocommit_select_without_begin_closes_read_tx(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")?;
+    conn.execute("INSERT INTO t VALUES (1), (2)")?;
+
+    let mut sel = conn.prepare("SELECT id FROM t ORDER BY id")?;
+    let first = step_blocking(&mut sel)?;
+    assert!(matches!(first, StepResult::Row));
+    assert!(conn.get_auto_commit());
+    assert_ne!(conn.get_tx_state(), TransactionState::None);
+
+    sel.reset()?;
+
+    assert!(conn.get_auto_commit());
+    assert_eq!(conn.get_tx_state(), TransactionState::None);
+    assert!(conn.get_mv_tx().is_none());
+    Ok(())
+}
+
+#[turso_macros::test(mvcc)]
+fn reset_open_autocommit_select_preserves_explicit_tx_for_rollback(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")?;
+    conn.execute("INSERT INTO t VALUES (1), (2)")?;
+
+    let mut sel = conn.prepare("SELECT id FROM t ORDER BY id")?;
+    let first = step_blocking(&mut sel)?;
+    assert!(matches!(first, StepResult::Row));
+
+    conn.execute("BEGIN")?;
+    conn.execute("INSERT INTO t VALUES (3)")?;
+
+    // Resetting the unexhausted autocommit SELECT must keep the explicit
+    // transaction active so ROLLBACK can undo the inserted row cleanly.
+    sel.reset()?;
+    assert!(!conn.get_auto_commit());
+
+    conn.execute("ROLLBACK")?;
+    assert!(conn.get_auto_commit());
+
+    let rows = limbo_exec_rows(&conn, "SELECT COUNT(*) FROM t");
+    let count = match &rows[0][0] {
+        rusqlite::types::Value::Integer(i) => *i,
+        other => panic!("expected integer, got {other:?}"),
+    };
+    assert_eq!(count, 2);
+    Ok(())
+}
+
+#[test]
+fn autocommit_select_completion_error_in_explicit_tx_rolls_back() -> anyhow::Result<()> {
+    let io = Arc::new(QueuedIo::new());
+    let db = Database::open_file(
+        io.clone(),
+        "autocommit-select-ioerr-in-explicit-tx.db",
+        Arc::new(SqliteDialect),
+    )?;
+    let setup = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    setup.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, pad TEXT)")?;
+    let pad = "x".repeat(2000);
+    for id in 1..=20 {
+        setup.execute(format!("INSERT INTO t VALUES ({id}, '{pad}')"))?;
+    }
+    setup.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    drop(setup);
+
+    // Use a second connection with a cold page cache so scanning past the
+    // first leaf page requires a disk read.
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    let mut sel = conn.prepare("SELECT id, pad FROM t ORDER BY id")?;
+    let first = step_blocking(&mut sel)?;
+    assert!(matches!(first, StepResult::Row));
+
+    conn.execute("BEGIN")?;
+    conn.execute("INSERT INTO t VALUES (999, 'in_tx')")?;
+
+    io.fail_next_request(QueuedIoOpKind::Pread);
+    let err = loop {
+        match sel.step() {
+            Ok(StepResult::Row) => continue,
+            Ok(StepResult::IO) => io.step()?,
+            Ok(StepResult::Yield) => continue,
+            Ok(other) => panic!("expected CompletionError, got {other:?}"),
+            Err(err) => break err,
+        }
+    };
+    assert!(
+        matches!(err, LimboError::CompletionError(_)),
+        "expected CompletionError, got {err:?}"
+    );
+    io.clear_fault();
+    drop(sel);
+
+    assert!(
+        conn.get_auto_commit(),
+        "I/O error on pre-BEGIN autocommit SELECT must roll back the explicit transaction"
+    );
+    assert!(
+        conn.execute("COMMIT").is_err(),
+        "COMMIT must fail after I/O error rolled back the explicit transaction"
+    );
+    let rows = limbo_exec_rows(&conn, "SELECT COUNT(*) FROM t WHERE id = 999");
+    let count = match &rows[0][0] {
+        rusqlite::types::Value::Integer(i) => *i,
+        other => panic!("expected integer, got {other:?}"),
+    };
+    assert_eq!(count, 0, "uncommitted row must be rolled back on I/O error");
+    Ok(())
+}
+
+#[test]
+fn autocommit_writer_abort_error_in_explicit_tx_rolls_back_wal() -> anyhow::Result<()> {
+    let io = Arc::new(QueuedIo::new());
+    let db = Database::open_file(
+        io.clone(),
+        "autocommit-writer-abort-in-explicit-tx-wal.db",
+        Arc::new(SqliteDialect),
+    )?;
+    let setup = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    setup.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")?;
+    setup.execute("INSERT INTO t VALUES (1)")?;
+    setup.execute("CREATE TABLE src (id INTEGER PRIMARY KEY, val INTEGER, pad TEXT)")?;
+    let pad = "x".repeat(2000);
+    for id in 1..=20 {
+        let val = if id == 20 { 1 } else { 10 + id };
+        setup.execute(format!("INSERT INTO src VALUES ({id}, {val}, '{pad}')"))?;
+    }
+    setup.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    drop(setup);
+
+    // Cold page cache so reading later pages of `src` yields on I/O after the
+    // first rows have already been inserted into `t`.
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    let mut ins = conn.prepare("INSERT INTO t(id) SELECT val FROM src")?;
+    loop {
+        match ins.step()? {
+            StepResult::IO => {
+                if ins.n_change() > 0 {
+                    break;
+                }
+                io.step()?;
+            }
+            StepResult::Yield => continue,
+            other => panic!("expected writer to suspend on IO after dirtying pages, got {other:?}"),
+        }
+    }
+
+    conn.execute("BEGIN")?;
+    assert!(!conn.get_auto_commit());
+
+    let err = loop {
+        match ins.step() {
+            Ok(StepResult::IO) => io.step()?,
+            Ok(StepResult::Yield) => continue,
+            Ok(other) => panic!("expected constraint error, got {other:?}"),
+            Err(err) => break err,
+        }
+    };
+    assert!(
+        err.is_constraint_failure(),
+        "expected constraint failure, got {err:?}"
+    );
+    drop(ins);
+
+    // Partial writes from an autocommit writer without a statement savepoint
+    // must roll back the explicit transaction rather than leak.
+    assert!(
+        conn.get_auto_commit(),
+        "abort error on pre-BEGIN autocommit writer must roll back the explicit transaction"
+    );
+    assert_that!(limbo_exec_rows(&conn, "SELECT id FROM t ORDER BY id"))
+        .column(0)
+        .contains_exactly([Cell::from(1)]);
+    Ok(())
+}
+
+#[test]
+fn autocommit_writer_abort_error_in_explicit_tx_rolls_back_mvcc() -> anyhow::Result<()> {
+    let io = Arc::new(MemoryIO::new());
+    let db = Database::open_file(
+        io,
+        ":memory:autocommit-writer-abort-in-explicit-tx-mvcc",
+        Arc::new(SqliteDialect),
+    )?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    conn.execute("PRAGMA journal_mode = 'mvcc'")?;
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")?;
+    conn.execute("INSERT INTO t VALUES (1)")?;
+    conn.execute("CREATE TABLE src (id INTEGER PRIMARY KEY, val INTEGER)")?;
+    conn.execute("INSERT INTO src VALUES (1, 10), (2, 1)")?;
+
+    conn.set_yield_injector(Some(OnceYieldInjector::new(
+        CursorYieldPoint::NextStart.point(),
+    )));
+    let mut ins = conn.prepare("INSERT INTO t(id) SELECT val FROM src")?;
+    match ins.step()? {
+        StepResult::Yield => {}
+        other => panic!("expected writer to suspend at NextStart yield, got {other:?}"),
+    }
+    assert!(ins.n_change() > 0);
+    conn.set_yield_injector(None);
+
+    conn.execute("BEGIN")?;
+    assert!(!conn.get_auto_commit());
+
+    let err = step_blocking(&mut ins).expect_err("second row should hit PK constraint");
+    assert!(
+        err.is_constraint_failure(),
+        "expected constraint failure, got {err:?}"
+    );
+    drop(ins);
+
+    // Partial writes from an autocommit writer without a statement savepoint
+    // must roll back the explicit transaction rather than leak.
+    assert!(
+        conn.get_auto_commit(),
+        "abort error on pre-BEGIN autocommit writer must roll back the explicit transaction"
+    );
+    assert_that!(limbo_exec_rows(&conn, "SELECT id FROM t ORDER BY id"))
+        .column(0)
+        .contains_exactly([Cell::from(1)]);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct OnceYieldInjector {
+    target: YieldPoint,
+    armed: AtomicBool,
+}
+
+impl OnceYieldInjector {
+    fn new(target: YieldPoint) -> Arc<Self> {
+        Arc::new(Self {
+            target,
+            armed: AtomicBool::new(true),
+        })
+    }
+}
+
+impl YieldInjector for OnceYieldInjector {
+    fn should_yield(&self, _instance_id: u64, _selection_key: u64, point: YieldPoint) -> bool {
+        point == self.target && self.armed.swap(false, Ordering::SeqCst)
+    }
+}
+
+fn assert_open_select_cleanup_preserves_explicit_tx(
+    tmp_db: TempDatabase,
+    begin_sql: &str,
+    end_sql: &str,
+    drop_select: bool,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")?;
+    conn.execute("INSERT INTO t VALUES (1), (2)")?;
+
+    let mut sel = conn.prepare("SELECT id FROM t ORDER BY id")?;
+    let first = step_blocking(&mut sel)?;
+    assert!(matches!(first, StepResult::Row));
+
+    conn.execute(begin_sql)?;
+    conn.execute("INSERT INTO t VALUES (3)")?;
+
+    if drop_select {
+        drop(sel);
+    } else {
+        sel.reset()?;
+    }
+
+    conn.execute(end_sql)?;
+    assert!(conn.get_auto_commit());
 
     let rows = limbo_exec_rows(&conn, "SELECT COUNT(*) FROM t");
     let count = match &rows[0][0] {

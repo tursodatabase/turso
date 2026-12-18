@@ -502,6 +502,264 @@ fn test_stale_statement_uses_defer_foreign_keys(tmp_db: TempDatabase) -> Result<
     Ok(())
 }
 
+#[turso_macros::test]
+fn test_reprepare_if_needed_status_and_noop_states(tmp_db: TempDatabase) -> Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t (a INTEGER, b TEXT)")?;
+    conn.execute("INSERT INTO t VALUES (1, 'one'), (2, 'two')")?;
+
+    let mut stmt = conn.prepare("SELECT * FROM t ORDER BY a")?;
+    assert_eq!(stmt.stmt_status(StatementStatusCounter::Reprepare), 0);
+
+    // Unchanged schema and settings must not reprepare.
+    stmt.reprepare_if_needed()?;
+    stmt.reprepare_if_needed()?;
+    assert_eq!(stmt.stmt_status(StatementStatusCounter::Reprepare), 0);
+    assert_eq!(stmt.num_columns(), 2);
+
+    // Schema change reprepares once and updates column metadata.
+    conn.execute("ALTER TABLE t ADD COLUMN c INTEGER DEFAULT 9")?;
+    stmt.reprepare_if_needed()?;
+    assert_eq!(stmt.stmt_status(StatementStatusCounter::Reprepare), 1);
+    assert_eq!(stmt.num_columns(), 3);
+    assert_eq!(stmt.get_column_name(2).as_ref(), "c");
+
+    // Calling again without another change is a no-op.
+    stmt.reprepare_if_needed()?;
+    assert_eq!(stmt.stmt_status(StatementStatusCounter::Reprepare), 1);
+
+    // Setting change reprepares once.
+    conn.execute("PRAGMA automatic_index = OFF")?;
+    stmt.reprepare_if_needed()?;
+    assert_eq!(stmt.stmt_status(StatementStatusCounter::Reprepare), 2);
+
+    // Non-Init state (Step): mid-scan call must be a no-op and preserve the cursor.
+    let first = step_to_first_row(&mut stmt)?;
+    assert_eq!(
+        first,
+        vec![
+            Value::from_i64(1),
+            Value::build_text("one"),
+            Value::from_i64(9)
+        ]
+    );
+    conn.execute("PRAGMA automatic_index = ON")?;
+    stmt.reprepare_if_needed()?;
+    assert_eq!(stmt.stmt_status(StatementStatusCounter::Reprepare), 2);
+
+    // Read the remaining row and reach Done.
+    let second = step_to_first_row(&mut stmt)?;
+    assert_eq!(
+        second,
+        vec![
+            Value::from_i64(2),
+            Value::build_text("two"),
+            Value::from_i64(9)
+        ]
+    );
+    assert!(stmt.run_one_step_blocking(|| Ok(()), || Ok(()))?.is_none());
+
+    // Non-Init state (Done): call before reset must also be a no-op.
+    stmt.reprepare_if_needed()?;
+    assert_eq!(stmt.stmt_status(StatementStatusCounter::Reprepare), 2);
+
+    // After reset back to Init, the pending setting change triggers reprepare.
+    stmt.reset()?;
+    stmt.reprepare_if_needed()?;
+    assert_eq!(stmt.stmt_status(StatementStatusCounter::Reprepare), 3);
+    Ok(())
+}
+
+#[turso_macros::test]
+fn test_reprepare_if_needed_transaction_snapshot_isolation(tmp_db: TempDatabase) -> Result<()> {
+    let conn1 = tmp_db.connect_limbo();
+    let conn2 = tmp_db.connect_limbo();
+    conn1.execute("CREATE TABLE t (a INTEGER, b TEXT)")?;
+    conn1.execute("INSERT INTO t VALUES (1, 'one')")?;
+
+    let mut stmt = conn1.prepare("SELECT * FROM t")?;
+    assert_eq!(stmt.num_columns(), 2);
+
+    // Acquire a read snapshot on conn1 inside an explicit transaction.
+    conn1.execute("BEGIN")?;
+    let mut probe = conn1.prepare("SELECT a FROM t")?;
+    assert_eq!(probe.run_collect_rows()?, vec![vec![Value::from_i64(1)]]);
+
+    // conn2 commits DDL while conn1 holds its older read snapshot.
+    conn2.execute("ALTER TABLE t ADD COLUMN c INTEGER DEFAULT 42")?;
+
+    // conn1's open snapshot must preserve the 2-column schema.
+    stmt.reprepare_if_needed()?;
+    assert_eq!(stmt.stmt_status(StatementStatusCounter::Reprepare), 0);
+    assert_eq!(stmt.num_columns(), 2);
+    assert_eq!(
+        stmt.run_collect_rows()?,
+        vec![vec![Value::from_i64(1), Value::build_text("one")]]
+    );
+    stmt.reset()?;
+
+    // After ending the snapshot, conn1 adopts conn2's committed schema.
+    conn1.execute("COMMIT")?;
+    stmt.reprepare_if_needed()?;
+    assert_eq!(stmt.stmt_status(StatementStatusCounter::Reprepare), 1);
+    assert_eq!(stmt.num_columns(), 3);
+    assert_eq!(stmt.get_column_name(2).as_ref(), "c");
+
+    // Same-transaction DDL reprepares immediately; ROLLBACK reverts it.
+    conn1.execute("BEGIN")?;
+    conn1.execute("ALTER TABLE t ADD COLUMN d TEXT DEFAULT 'tmp'")?;
+    stmt.reprepare_if_needed()?;
+    assert_eq!(stmt.stmt_status(StatementStatusCounter::Reprepare), 2);
+    assert_eq!(stmt.num_columns(), 4);
+    assert_eq!(stmt.get_column_name(3).as_ref(), "d");
+
+    conn1.execute("ROLLBACK")?;
+    stmt.reprepare_if_needed()?;
+    assert_eq!(stmt.stmt_status(StatementStatusCounter::Reprepare), 3);
+    assert_eq!(stmt.num_columns(), 3);
+    Ok(())
+}
+
+#[turso_macros::test]
+fn test_reprepare_if_needed_writes_do_not_step(tmp_db: TempDatabase) -> Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE counter (x INTEGER)")?;
+    conn.execute("INSERT INTO counter VALUES (1)")?;
+    conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)")?;
+
+    let mut upd = conn.prepare("UPDATE counter SET x = x + 10")?;
+    let mut ins = conn.prepare("INSERT INTO items (name) VALUES ('alpha') RETURNING *")?;
+    assert_eq!(ins.num_columns(), 2);
+
+    conn.execute("ALTER TABLE counter ADD COLUMN y INTEGER")?;
+    conn.execute("ALTER TABLE items ADD COLUMN extra TEXT DEFAULT 'ok'")?;
+
+    upd.reprepare_if_needed()?;
+    assert_eq!(upd.stmt_status(StatementStatusCounter::Reprepare), 1);
+    assert_eq!(
+        conn.prepare("SELECT x FROM counter")?.run_collect_rows()?,
+        vec![vec![Value::from_i64(1)]]
+    );
+
+    ins.reprepare_if_needed()?;
+    assert_eq!(ins.stmt_status(StatementStatusCounter::Reprepare), 1);
+    assert_eq!(ins.num_columns(), 3);
+    assert_eq!(ins.get_column_name(0).as_ref(), "id");
+    assert_eq!(ins.get_column_name(1).as_ref(), "name");
+    assert_eq!(ins.get_column_name(2).as_ref(), "extra");
+    assert_eq!(count_rows(&conn, "items")?, Value::from_i64(0));
+
+    // Stepping now runs the reprepared INSERT ... RETURNING * once.
+    assert_eq!(
+        ins.run_collect_rows()?,
+        vec![vec![
+            Value::from_i64(1),
+            Value::build_text("alpha"),
+            Value::build_text("ok"),
+        ]]
+    );
+    assert_eq!(count_rows(&conn, "items")?, Value::from_i64(1));
+    Ok(())
+}
+
+#[turso_macros::test]
+fn test_reprepare_if_needed_attached_database_cross_connection(tmp_db: TempDatabase) -> Result<()> {
+    let aux_path = tmp_db.path.with_file_name("reprepare-if-needed-aux.db");
+    let attach_sql = format!("ATTACH '{}' AS aux", aux_path.display());
+
+    let conn1 = tmp_db.connect_limbo();
+    let conn2 = tmp_db.connect_limbo();
+    conn1.execute(&attach_sql)?;
+    conn2.execute(&attach_sql)?;
+
+    conn1.execute("CREATE TABLE aux.t (a INTEGER)")?;
+    conn1.execute("INSERT INTO aux.t VALUES (1)")?;
+
+    let mut stmt = conn1.prepare("SELECT * FROM aux.t")?;
+    assert_eq!(stmt.num_columns(), 1);
+    assert_eq!(stmt.get_column_name(0).as_ref(), "a");
+
+    // Cross-connection DDL on the attached database.
+    conn2.execute("ALTER TABLE aux.t ADD COLUMN b TEXT DEFAULT 'aux'")?;
+
+    stmt.reprepare_if_needed()?;
+    assert_eq!(stmt.stmt_status(StatementStatusCounter::Reprepare), 1);
+    assert_eq!(stmt.num_columns(), 2);
+    assert_eq!(stmt.get_column_name(0).as_ref(), "a");
+    assert_eq!(stmt.get_column_name(1).as_ref(), "b");
+
+    // Calling again without further changes is a no-op.
+    stmt.reprepare_if_needed()?;
+    assert_eq!(stmt.stmt_status(StatementStatusCounter::Reprepare), 1);
+
+    assert_eq!(
+        stmt.run_collect_rows()?,
+        vec![vec![Value::from_i64(1), Value::build_text("aux")]]
+    );
+    stmt.reset()?;
+
+    // Open read snapshot on the attached database preserves its older schema.
+    conn1.execute("BEGIN")?;
+    assert_eq!(
+        stmt.run_collect_rows()?,
+        vec![vec![Value::from_i64(1), Value::build_text("aux")]]
+    );
+    stmt.reset()?;
+
+    conn2.execute("ALTER TABLE aux.t ADD COLUMN c INTEGER DEFAULT 7")?;
+
+    stmt.reprepare_if_needed()?;
+    assert_eq!(stmt.stmt_status(StatementStatusCounter::Reprepare), 1);
+    assert_eq!(stmt.num_columns(), 2);
+
+    conn1.execute("COMMIT")?;
+    stmt.reprepare_if_needed()?;
+    assert_eq!(stmt.stmt_status(StatementStatusCounter::Reprepare), 2);
+    assert_eq!(stmt.num_columns(), 3);
+    assert_eq!(stmt.get_column_name(2).as_ref(), "c");
+
+    // Explicit tx opening a *newer* snapshot on aux must still reprepare a stale
+    // statement compiled before that snapshot's DDL.
+    let mut stmt_stale = conn1.prepare("SELECT * FROM aux.t")?;
+    assert_eq!(stmt_stale.num_columns(), 3);
+
+    conn2.execute("ALTER TABLE aux.t ADD COLUMN d TEXT DEFAULT 'v3'")?;
+
+    conn1.execute("BEGIN")?;
+    assert_eq!(
+        conn1.prepare("SELECT a FROM aux.t")?.run_collect_rows()?,
+        vec![vec![Value::from_i64(1)]]
+    );
+
+    stmt_stale.reprepare_if_needed()?;
+    assert_eq!(stmt_stale.stmt_status(StatementStatusCounter::Reprepare), 1);
+    assert_eq!(stmt_stale.num_columns(), 4);
+    assert_eq!(stmt_stale.get_column_name(3).as_ref(), "d");
+    assert_eq!(
+        stmt_stale.run_collect_rows()?,
+        vec![vec![
+            Value::from_i64(1),
+            Value::build_text("aux"),
+            Value::from_i64(7),
+            Value::build_text("v3"),
+        ]]
+    );
+    stmt_stale.reset()?;
+
+    // Further DDL by conn2 while conn1's v3 snapshot stays open must not advance stmt_stale.
+    conn2.execute("ALTER TABLE aux.t ADD COLUMN e INTEGER DEFAULT 99")?;
+    stmt_stale.reprepare_if_needed()?;
+    assert_eq!(stmt_stale.stmt_status(StatementStatusCounter::Reprepare), 1);
+    assert_eq!(stmt_stale.num_columns(), 4);
+
+    conn1.execute("COMMIT")?;
+    stmt_stale.reprepare_if_needed()?;
+    assert_eq!(stmt_stale.stmt_status(StatementStatusCounter::Reprepare), 2);
+    assert_eq!(stmt_stale.num_columns(), 5);
+    assert_eq!(stmt_stale.get_column_name(4).as_ref(), "e");
+    Ok(())
+}
+
 fn step_to_first_row(stmt: &mut turso_core::Statement) -> Result<Vec<Value>> {
     let row = stmt
         .run_one_step_blocking(|| Ok(()), || Ok(()))?

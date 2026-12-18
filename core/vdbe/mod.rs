@@ -746,6 +746,9 @@ pub enum ProgramExecutionState {
 }
 
 impl ProgramExecutionState {
+    pub const fn is_init(&self) -> bool {
+        matches!(self, ProgramExecutionState::Init)
+    }
     pub const fn is_running(&self) -> bool {
         matches!(
             self,
@@ -1819,6 +1822,13 @@ impl ProgramState {
         if is_already_committing {
             return true;
         }
+        // An explicit transaction (BEGIN or SAVEPOINT) can start while an
+        // earlier autocommit statement is still open with
+        // `auto_txn_cleanup == TxnCleanup::RollbackTxn`. Stopping or resetting
+        // that statement must not finish or roll back the explicit transaction.
+        if !connection.get_auto_commit() {
+            return false;
+        }
         let active_writers = connection.n_active_writes.load(Ordering::SeqCst);
         turso_assert!(
             active_writers <= 1,
@@ -1879,8 +1889,7 @@ impl ProgramState {
         if active_writers != 0 {
             return false;
         }
-        self.auto_txn_cleanup == TxnCleanup::RollbackTxn
-            || (connection.get_auto_commit() && attached_txn_open())
+        self.auto_txn_cleanup == TxnCleanup::RollbackTxn || attached_txn_open()
     }
 
     /// The MvStore this statement runs against: the same answer as
@@ -2688,6 +2697,8 @@ pub struct PrepareContext {
     /// attach/detach, extension registration, etc.) without rebuilding the full
     /// context on every step.
     generation: u64,
+    /// Main database schema version snapshot taken at prepare time.
+    schema_version: u32,
 }
 
 impl PrepareContext {
@@ -2695,6 +2706,7 @@ impl PrepareContext {
         Self {
             database_ptr: connection.database_ptr(),
             generation: connection.prepare_context_generation(),
+            schema_version: connection.schema.read().schema_version,
         }
     }
 
@@ -2702,6 +2714,11 @@ impl PrepareContext {
     pub(crate) fn matches_connection(&self, connection: &Connection) -> bool {
         self.database_ptr == connection.database_ptr()
             && self.generation == connection.prepare_context_generation()
+    }
+
+    #[inline]
+    pub fn matches_schema_version(&self, connection: &Connection) -> bool {
+        self.schema_version == connection.schema.read().schema_version
     }
 }
 
@@ -4375,6 +4392,7 @@ impl Program {
             let can_autocommit_now = state.can_autocommit_now(connection, self_counted);
             let is_mvcc = state.mv_store(connection).is_some();
             let changed_shared_mvcc_auto_txn = !can_autocommit_now
+                && !inside_explicit_transaction
                 && state.auto_txn_cleanup == TxnCleanup::RollbackTxn
                 && state.n_change.load(Ordering::SeqCst) > 0;
             if changed_shared_mvcc_auto_txn {
@@ -4387,7 +4405,26 @@ impl Program {
                 // writer had no statement savepoint, so the only safe cleanup
                 // is rolling back the whole MVCC transaction.
             }
-            let must_rollback_tx_if_needed = can_autocommit_now || changed_shared_mvcc_auto_txn;
+            // An autocommit writer opened before BEGIN has no
+            // statement savepoint to undo its partial writes. If it later
+            // fails inside the explicit transaction after modifying state,
+            // rolling back the transaction is the only way to preserve ABORT
+            // atomicity. ON CONFLICT FAIL does not consult
+            // `must_rollback_tx_if_needed` and still keeps prior changes.
+            let autocommit_writer_failed_in_explicit_tx = inside_explicit_transaction
+                && state.auto_txn_cleanup == TxnCleanup::RollbackTxn
+                && unfinished_writer
+                && err.is_some()
+                && (state.n_change.load(Ordering::SeqCst) > 0
+                    || matches!(state.write_baseline, WriteBaseline::None)
+                    || {
+                        let baseline = state.write_baseline;
+                        let mv_store = state.mv_store(connection).cloned();
+                        baseline.advanced(mv_store.as_deref(), connection, pager)
+                    });
+            let must_rollback_tx_if_needed = can_autocommit_now
+                || changed_shared_mvcc_auto_txn
+                || autocommit_writer_failed_in_explicit_tx;
             if err.is_some() && !pager.is_checkpointing() {
                 // A FAIL error keeps the changes made before it, so it keeps
                 // the statement savepoint. Every other error (and a forced
@@ -4538,7 +4575,9 @@ impl Program {
                 }
                 _ => match state.auto_txn_cleanup {
                     TxnCleanup::RollbackTxn => {
-                        if must_rollback_tx_if_needed {
+                        let forces_rollback = err
+                            .is_some_and(|err| error_forces_txn_rollback(err, unfinished_writer));
+                        if must_rollback_tx_if_needed || forces_rollback {
                             self.rollback_current_txn(connection, pager);
                         }
                     }
