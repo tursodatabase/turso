@@ -1,6 +1,6 @@
 // Translated from PostgreSQL 18.4, src/backend/utils/fmgr/funcapi.c and src/backend/parser/parse_relation.c. See licenses/postgres-license.md.
 
-//! The columns of a function call in FROM (`addRangeTableEntryForFunction`).
+//! Port of `addRangeTableEntryForFunction`: the columns of a function call in FROM.
 
 use turso_ast::{
     BoundTypes, CollationId, ColumnConstraint, DialectType, Expr, TableCallColumns, Typed,
@@ -14,28 +14,24 @@ use crate::typing::nodes::{as_typed, dialect_type};
 use crate::typing::oids::*;
 use crate::typing::typer::StatementTyper;
 
-/// `PROARGMODE_OUT`, `PROARGMODE_INOUT` and `PROARGMODE_TABLE`: the modes of
-/// the arguments that are columns of the result.
+/// The argument modes (OUT, INOUT, TABLE) whose arguments are result columns.
 const OUTPUT_ARGUMENT_MODES: [char; 3] = ['o', 'b', 't'];
 
-/// `TypeFuncClass`: what the result of a function is.
+/// Port of `TypeFuncClass`.
 enum TypeFuncClass {
-    /// One value of a type that is not a row.
     Scalar,
-    /// A row whose columns the OUT parameters of the function give.
+    /// A row whose columns come from the OUT parameters.
     Composite(Vec<(String, Oid)>),
-    /// A row of the type `record`, whose columns the call must list.
+    /// A `record` row, whose columns the call must list.
     Record,
-    /// A type that cannot be the result of a function in FROM.
+    /// A type that a function in FROM cannot return.
     Other,
 }
 
 impl StatementTyper {
-    /// The name of the table of the call `call` in FROM and its columns,
-    /// each with its name and its type (`addRangeTableEntryForFunction`
-    /// for one function). `call` is the typed node of the call, with its
-    /// collations. `name` is the name of the function as the statement
-    /// writes it, and `alias` the alias of the table.
+    /// The table name and columns of a function call in FROM.
+    /// - `call`: the typed call node, with its collations.
+    /// - `name`: the function name as written.
     fn function_columns(
         &self,
         call: &Expr,
@@ -47,7 +43,7 @@ impl StatementTyper {
         let Some(Typed::Func { function, .. }) = as_typed(call) else {
             unreachable!("a function in FROM is the node of a call");
         };
-        // The function name without its schema (FigureColname of the call).
+        // The function name without its schema.
         let funcname = name.rsplit_once('.').map_or(name, |(_, name)| name);
         let (aliases, coldeflist, ordinality) = match columns {
             Some(columns) => (
@@ -65,8 +61,6 @@ impl StatementTyper {
             match functypclass {
                 TypeFuncClass::Record => {}
                 TypeFuncClass::Composite(_) => {
-                    // The raw result type is record when the OUT parameters
-                    // give the row, else a named composite type.
                     let message = if procform.prorettype == RECORDOID {
                         "a column definition list is redundant for a function with OUT parameters"
                     } else {
@@ -129,7 +123,7 @@ impl StatementTyper {
             ));
         }
 
-        // buildRelationAliases: the aliases rename the first columns.
+        // The aliases rename the first columns.
         let eref = alias.unwrap_or(funcname).to_string();
         if aliases.len() > tupdesc.len() {
             return Err(Error::new(
@@ -144,9 +138,8 @@ impl StatementTyper {
         for ((name, _), alias) in tupdesc.iter_mut().zip(aliases) {
             *name = alias.as_str().to_string();
         }
-        // FIXME(pg-range-function): PostgreSQL lets a function in FROM have
-        // two columns with the same name, and fails only on a reference to
-        // one of them. The engine finds a column of a table by its name.
+        // FIXME(pg-range-function): PostgreSQL allows two columns with the same name and fails
+        // only on a reference. The engine finds a table column by name.
         for (i, (name, _)) in tupdesc.iter().enumerate() {
             if tupdesc[..i].iter().any(|(earlier, _)| earlier == name) {
                 return Err(Error::unsupported(
@@ -157,19 +150,15 @@ impl StatementTyper {
         Ok((eref, tupdesc))
     }
 
-    /// `get_expr_result_type` for a call of the function `procform` whose
-    /// result has the type `rettype`, after the polymorphic types of the
-    /// call are resolved.
+    /// Port of `get_expr_result_type`, after the call's polymorphic types are resolved.
     fn get_expr_result_type(&self, procform: &ProcRow, rettype: Oid) -> Result<TypeFuncClass> {
         if let Some(out) = self.build_function_result_tupdesc(procform)? {
             return Ok(TypeFuncClass::Composite(out));
         }
-        // get_type_func_class.
         Ok(match self.typer.get_typtype(rettype) {
             TYPTYPE_COMPOSITE => {
-                // FIXME(pg-composite): the columns of a named composite type
-                // are the pg_attribute rows of its pg_class row. The
-                // catalog has no composite type that a function returns.
+                // FIXME(pg-composite): needs pg_attribute. No catalog function returns a named
+                // composite type.
                 return Err(Error::unsupported(
                     "a function in FROM that returns a composite type is not supported",
                 ));
@@ -186,9 +175,7 @@ impl StatementTyper {
         })
     }
 
-    /// `build_function_result_tupdesc_t`: the names and the types of the
-    /// columns that the OUT parameters of `procform` give, or None when it
-    /// has fewer than two.
+    /// Port of `build_function_result_tupdesc_t`. None for fewer than two OUT parameters.
     fn build_function_result_tupdesc(
         &self,
         procform: &ProcRow,
@@ -217,10 +204,8 @@ impl StatementTyper {
             return Ok(None);
         }
         if out.iter().any(|(_, ty)| is_polymorphic_type(*ty)) {
-            // FIXME(pg-catalog): resolve_polymorphic_tupdesc gives a
-            // polymorphic OUT parameter the type that the arguments of the
-            // call resolve. No function of pg_catalog that tursopg runs in
-            // FROM has one.
+            // FIXME(pg-catalog): a polymorphic OUT parameter needs resolve_polymorphic_tupdesc.
+            // No pg_catalog function that Turso runs in FROM has one.
             return Err(Error::unsupported(
                 "a function in FROM with a polymorphic OUT parameter is not supported",
             ));
@@ -228,8 +213,7 @@ impl StatementTyper {
         Ok(Some(out))
     }
 
-    /// `chooseScalarFunctionAlias` for one function: the name of its one
-    /// OUT parameter, the alias of the table, or the name of the function.
+    /// Port of `chooseScalarFunctionAlias` for one function.
     fn choose_scalar_function_alias(
         &self,
         procform: &ProcRow,
@@ -242,9 +226,7 @@ impl StatementTyper {
         alias.unwrap_or(funcname).to_string()
     }
 
-    /// The columns of a column definition list, each with the type and the
-    /// collation that it declares (`typenameTypeIdAndMod`,
-    /// `GetColumnDefCollation` and `CheckAttributeNamesTypes`).
+    /// The columns of a column definition list, each with its declared type and collation.
     fn column_definition_types(
         &self,
         coldeflist: &[turso_ast::ColumnDefinition],
@@ -266,8 +248,7 @@ impl StatementTyper {
             let value_type = self.typer.column_type(ty, collation)?;
             columns.push((name, value_type));
         }
-        // CheckAttributeNamesTypes for a composite type: first the names,
-        // then the types.
+        // Check the names first, then the types, as PostgreSQL does.
         for (i, (name, _)) in columns.iter().enumerate() {
             if columns[..i].iter().any(|(earlier, _)| earlier == name) {
                 return Err(Error::new(
@@ -295,8 +276,7 @@ impl StatementTyper {
     }
 }
 
-/// `get_func_result_name`: the name of the one OUT parameter of
-/// `procform`, when it has exactly one and the parameter has a name.
+/// Port of `get_func_result_name`.
 fn get_func_result_name(procform: &ProcRow) -> Option<&str> {
     let modes = procform.proargmodes.as_ref()?;
     let names = procform.proargnames.as_ref()?;

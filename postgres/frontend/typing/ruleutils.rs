@@ -1,9 +1,8 @@
 // Translated from PostgreSQL 18.4, src/backend/utils/adt/ruleutils.c and
 // src/backend/catalog/namespace.c. See licenses/postgres-license.md.
 
-//! The names that PostgreSQL's printer of expressions (ruleutils.c) writes
-//! for a function, an operator and a collation: bare when the search path
-//! finds the same catalog row by the bare name, else with the schema.
+//! The names that PostgreSQL's expression printer (ruleutils.c) writes for functions,
+//! operators and collations: bare when the search path finds the same row, else qualified.
 
 use crate::typing::catalog::Oid;
 use crate::typing::error::{Error, Result};
@@ -14,11 +13,8 @@ use crate::typing::oids::*;
 use crate::typing::typer::Typer;
 
 impl Typer {
-    /// `generate_function_name` for a call without named arguments: the
-    /// name of the function `funcid` for a call with arguments of the types
-    /// `argtypes`, and `use_variadic`, whether the printer writes VARIADIC
-    /// before the last argument. `has_variadic` is funcvariadic of the call:
-    /// the call wrote VARIADIC.
+    /// Port of `generate_function_name` for a call without named arguments.
+    /// - `has_variadic`: the call wrote VARIADIC.
     fn generate_function_name(
         &self,
         funcid: Oid,
@@ -27,8 +23,7 @@ impl Typer {
     ) -> Result<(String, bool)> {
         let procform = self.proc_row(funcid)?;
         let proname = &procform.proname;
-        // "any" variadics are not treated as variadics for listing: their
-        // arguments are not put in an array.
+        // VARIADIC "any" arguments are not put in an array, so they do not count.
         let use_variadic = if oid_is_valid(procform.provariadic) && procform.provariadic != ANYOID {
             true
         } else {
@@ -57,9 +52,7 @@ impl Typer {
         ))
     }
 
-    /// `generate_operator_name`: the name of the operator `operid` for
-    /// operands of the types `arg1` and `arg2`. `arg1` is 0 for a prefix
-    /// operator.
+    /// Port of `generate_operator_name`. `arg1` is 0 for a prefix operator.
     fn generate_operator_name(&self, operid: Oid, arg1: Oid, arg2: Oid) -> Result<String> {
         let operform = self.operator_row(operid)?;
         let oprname = QualifiedName::unqualified(&operform.oprname);
@@ -84,8 +77,7 @@ impl Typer {
         ))
     }
 
-    /// `generate_collation_name`: the name of the collation `collid`, with
-    /// its schema when `CollationIsVisible` is false.
+    /// Port of `generate_collation_name`.
     fn generate_collation_name(&self, collid: Oid) -> Result<String> {
         let collform = self.catalog.collation_by_oid(collid).ok_or_else(|| {
             Error::internal(format!("cache lookup failed for collation {collid}"))
@@ -102,8 +94,7 @@ impl Typer {
         ))
     }
 
-    /// `CollationIsVisible`: whether the bare name of the collation finds
-    /// it (`CollationGetCollid`).
+    /// Port of `CollationIsVisible`.
     fn collation_is_visible(&self, collid: Oid, collname: &str, collnamespace: Oid) -> bool {
         if collnamespace != PG_CATALOG_NAMESPACE && !self.path.schemas().contains(&collnamespace) {
             return false;
@@ -116,7 +107,7 @@ impl Typer {
             == Some(collid)
     }
 
-    /// `get_namespace_name_or_temp`, for a schema that a catalog row names.
+    /// Port of `get_namespace_name_or_temp`.
     fn namespace_name(&self, namespace: Oid) -> Result<String> {
         self.catalog
             .namespace_name(namespace)
@@ -136,15 +127,14 @@ impl Typer {
         self.get_base_element_type(typid)
     }
 
-    /// The name and the schema of the function `funcid` (pg_proc.proname
-    /// and pronamespace).
+    /// The function's name and schema.
     fn function_name(&self, funcid: Oid) -> Result<(String, Oid)> {
         let row = self.proc_row(funcid)?;
         Ok((row.proname.into_owned(), row.pronamespace))
     }
 }
 
-/// `quote_qualified_identifier`.
+/// Port of `quote_qualified_identifier`.
 fn quote_qualified_identifier(qualifier: Option<&str>, ident: &str) -> String {
     match qualifier {
         Some(qualifier) => format!(

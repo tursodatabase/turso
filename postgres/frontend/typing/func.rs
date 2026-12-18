@@ -1,7 +1,7 @@
 // Translated from PostgreSQL 18.4, src/backend/parser/parse_func.c and src/backend/parser/parse_agg.c. See licenses/postgres-license.md.
 
-//! Function calls: which pg_proc row a call is for the types of its
-//! arguments, and the node that runs it.
+//! Port of parse_func.c and parse_agg.c: picks the pg_proc row of a call from its argument
+//! types, and builds the node that runs it.
 
 use turso_ast::typed::{CallKind, CallTarget, ChosenCall};
 use turso_ast::{
@@ -18,40 +18,34 @@ use crate::typing::nodes::{dialect_type, is_const, is_param, typed};
 use crate::typing::oids::*;
 use crate::typing::typer::{Parse, Typer};
 
-/// What `func_get_detail` found (`FuncDetailCode`).
+/// Port of `FuncDetailCode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FuncDetailCode {
-    /// No function matches.
     NotFound,
-    /// More than one function matches, and none is the best.
+    /// Several functions match, and none is the best.
     Multiple,
-    /// A function.
     Normal,
-    /// A procedure.
     Procedure,
-    /// An aggregate function.
     Aggregate,
-    /// A window function.
     WindowFunc,
-    /// The name is the name of a type, and the call is a cast.
+    /// The name is a type name, so the call is a cast.
     Coercion,
 }
 
-/// The results of `func_get_detail`.
+/// What `func_get_detail` returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct FuncDetail {
     pub(super) code: FuncDetailCode,
     pub(super) funcid: Oid,
     rettype: Oid,
     retset: bool,
-    /// The number of arguments that the variadic parameter takes.
+    /// How many arguments the variadic parameter takes.
     nvargs: usize,
-    /// The element type of the variadic parameter, or 0.
+    /// The variadic parameter's element type, or 0.
     vatype: Oid,
-    /// The declared types of the arguments, with defaults.
+    /// The declared argument types, with defaults.
     true_typeids: Vec<Oid>,
-    /// The number of arguments that the call takes from the defaults of the
-    /// function.
+    /// How many arguments come from the function's defaults.
     ndargs: usize,
 }
 
@@ -71,8 +65,7 @@ impl FuncDetail {
 }
 
 impl Typer {
-    /// `func_match_argtypes`: the candidates whose argument types the input
-    /// types convert to implicitly.
+    /// Port of `func_match_argtypes`.
     pub(super) fn func_match_argtypes(
         &self,
         input_typeids: &[Oid],
@@ -91,8 +84,7 @@ impl Typer {
         Ok(candidates)
     }
 
-    /// `func_select_candidate`: the best of several candidates that all
-    /// accept the input types, or None when no rule chooses one.
+    /// Port of `func_select_candidate`. None when no rule picks one.
     pub(super) fn func_select_candidate(
         &self,
         input_typeids: &[Oid],
@@ -102,8 +94,6 @@ impl Typer {
         if nargs > FUNC_MAX_ARGS {
             return Err(too_many_arguments());
         }
-        // Domains count as their base types. An argument of type unknown
-        // matches nothing exactly.
         let mut input_base_typeids = Vec::with_capacity(nargs);
         let mut nunknowns = 0;
         for &input_typeid in input_typeids {
@@ -115,7 +105,6 @@ impl Typer {
             }
         }
 
-        // Keep the candidates with the most exact matches.
         let mut candidates = keep_best(candidates, |candidate| {
             Ok((0..nargs)
                 .filter(|&i| {
@@ -128,8 +117,6 @@ impl Typer {
             return Ok(candidates.pop());
         }
 
-        // Keep the candidates with the most positions that match exactly or
-        // take a preferred type of the category of the input.
         let mut slot_category = Vec::with_capacity(nargs);
         for &input_base_typeid in &input_base_typeids {
             slot_category.push(self.type_category(input_base_typeid)?);
@@ -150,15 +137,12 @@ impl Typer {
             return Ok(candidates.pop());
         }
 
-        // The rules below use the arguments of type unknown.
         if nunknowns == 0 {
             return Ok(None);
         }
 
-        // For each unknown argument, find the type category that the
-        // candidates take there. The string category wins over the others,
-        // because an unknown constant looks like a string. Two other
-        // categories are a conflict, and then this rule chooses nothing.
+        // An untyped argument looks like a string, so the string category wins. Two other
+        // categories are a conflict, and then this rule picks nothing.
         let mut resolved_unknowns = false;
         let mut slot_has_preferred_type = vec![false; nargs];
         for i in 0..nargs {
@@ -190,8 +174,6 @@ impl Typer {
             }
         }
         if resolved_unknowns {
-            // Keep the candidates that take the chosen category at each
-            // unknown argument, and a preferred type where one takes it.
             let mut kept = Vec::new();
             for current_candidate in &candidates {
                 let mut keepit = true;
@@ -212,7 +194,6 @@ impl Typer {
                     kept.push(current_candidate.clone());
                 }
             }
-            // When the rule keeps no candidate, all of them stay.
             if !kept.is_empty() {
                 candidates = kept;
             }
@@ -221,9 +202,6 @@ impl Typer {
             }
         }
 
-        // The last rule: when all the known arguments have one type, assume
-        // that the unknown arguments have it too, and take the candidate
-        // that accepts it at every position, when exactly one does.
         if nunknowns < nargs {
             let mut known_type = UNKNOWNOID;
             for &input_base_typeid in &input_base_typeids {
@@ -262,9 +240,8 @@ impl Typer {
         Ok(None)
     }
 
-    /// `func_get_detail` with no argument names: the function that the call
-    /// `funcname(argtypes)` is. `first_arg` is the first argument of a call
-    /// that has arguments.
+    /// Port of `func_get_detail` with no argument names.
+    /// - `first_arg`: the call's first argument, if any.
     pub(super) fn func_get_detail(
         &self,
         funcname: QualifiedName<'_>,
@@ -286,18 +263,14 @@ impl Typer {
             include_out_arguments,
         )?;
 
-        // A candidate with exactly the input types is the function.
         let mut best_candidate = raw_candidates
             .iter()
             .find(|candidate| nargs == 0 || candidate.args[..nargs] == *argtypes)
             .cloned();
 
         if best_candidate.is_none() {
-            // A call with one argument whose name is the name of a type can
-            // be a cast to that type: when the conversion runs no function
-            // (the types are binary-compatible), when it is a conversion
-            // through text, and for a constant of type unknown. A cast that
-            // has a function is found as a function, by its name.
+            // A one-argument call named after a type can be a cast with no function: a relabel,
+            // a conversion through text, or an untyped constant.
             if let (1, Some(arg1)) = (nargs, first_arg) {
                 let target_type = self.func_name_as_type(funcname)?;
                 if oid_is_valid(target_type) {
@@ -311,9 +284,7 @@ impl Typer {
                             CoercionContext::Explicit,
                         )? {
                             CoercionPath::RelabelType => true,
-                            // A composite value is not converted to a string
-                            // type this way: `rel.text` and `text(rel)` name
-                            // a column called text, or fail.
+                            // `rel.text` and `text(rel)` name a column called text.
                             CoercionPath::CoerceViaIo => {
                                 !((source_type == RECORDOID || self.is_complex(source_type)?)
                                     && self.type_category(target_type)? == TYPCATEGORY_STRING)
@@ -333,8 +304,6 @@ impl Typer {
                 }
             }
 
-            // Else, the candidates that accept the input types with implicit
-            // conversions, and the best of them.
             if !raw_candidates.is_empty() {
                 let mut current_candidates = self.func_match_argtypes(argtypes, raw_candidates)?;
                 if current_candidates.len() == 1 {
@@ -351,8 +320,7 @@ impl Typer {
         let Some(best_candidate) = best_candidate else {
             return Ok(FuncDetail::without_function(FuncDetailCode::NotFound));
         };
-        // FuncnameGetCandidates marks two functions that the call cannot
-        // tell apart with the oid 0.
+        // An oid of 0 marks two functions that the call cannot tell apart.
         if !oid_is_valid(best_candidate.oid) {
             return Ok(FuncDetail::without_function(FuncDetailCode::Multiple));
         }
@@ -379,12 +347,9 @@ impl Typer {
         })
     }
 
-    /// `FuncNameAsType`: the type that a function name names, when it names
-    /// a type that is defined and is not a composite type. Else 0.
+    /// Port of `FuncNameAsType`. 0 when the name is not a non-composite type.
     fn func_name_as_type(&self, funcname: QualifiedName<'_>) -> Result<Oid> {
         let typtup = match funcname.schema {
-            // LookupTypeNameExtended for a name with a schema: the type of
-            // that schema, and no type when the schema does not exist.
             Some(schema) => {
                 let Some(namespace) = self.catalog.namespace_by_name(schema) else {
                     return Ok(INVALID_OID);
@@ -395,10 +360,8 @@ impl Typer {
                 self.type_row(typoid)?
             }
             None => {
-                // The row type of a relation is a composite type, which
-                // FuncNameAsType does not take. This catalog lacks the row
-                // types of the relations of users, so a relation that the
-                // search path finds before a type is no type here.
+                // FuncNameAsType skips composite types. The catalog lacks the row types of user
+                // tables, so a table that the search path finds first means no type.
                 let relation_first = self.path.schemas().iter().find_map(|namespace| {
                     if self
                         .catalog
@@ -434,9 +397,7 @@ impl Typer {
         }
     }
 
-    /// `resolve_aggregate_transtype`: the type of the transition value of
-    /// the aggregate `aggfuncid` for arguments of `input_types`. A
-    /// polymorphic transition type takes the type that the arguments give.
+    /// Port of `resolve_aggregate_transtype`.
     fn resolve_aggregate_transtype(&self, aggfuncid: Oid, input_types: &[Oid]) -> Result<Oid> {
         let aggform = self.catalog.aggregate(aggfuncid).ok_or_else(|| {
             Error::internal(format!("cache lookup failed for aggregate {aggfuncid}"))
@@ -456,8 +417,7 @@ impl Typer {
     }
 }
 
-/// The step of `func_select_candidate` that keeps the candidates with the
-/// highest count, in their order.
+/// Keeps the candidates with the highest count, in order.
 fn keep_best(
     candidates: Vec<Candidate>,
     mut count: impl FnMut(&Candidate) -> Result<usize>,
@@ -477,7 +437,6 @@ fn keep_best(
     Ok(best)
 }
 
-/// The error for a call with more arguments than a function can have.
 fn too_many_arguments() -> Error {
     Error::new(
         errcodes::ERRCODE_TOO_MANY_ARGUMENTS,
@@ -488,38 +447,33 @@ fn too_many_arguments() -> Error {
 /// The parts of a call that `ParseFuncOrColumn` reads.
 struct CallParts<'a> {
     funcname: &'a str,
-    /// The arguments, typed. With WITHIN GROUP, the ordered arguments follow
-    /// the direct arguments.
+    /// Typed. The WITHIN GROUP arguments follow the direct arguments.
     fargs: Vec<Expr>,
     agg_star: bool,
     agg_distinct: bool,
-    /// The number of terms of the ORDER BY of the call, or of WITHIN GROUP.
+    /// The number of ORDER BY or WITHIN GROUP terms.
     agg_order_len: usize,
     agg_within_group: bool,
     agg_filter: bool,
     over: bool,
 }
 
-/// What `ParseFuncOrColumn` makes of a call.
+/// What `ParseFuncOrColumn` returns.
 enum ResolvedCall {
-    /// The name is a type name and the call is a cast (FUNCDETAIL_COERCION):
-    /// the type, and the expression of the cast.
+    /// The name is a type name, so the call is a cast.
     Coercion { target: Oid, expr: Expr },
-    /// A call of the function `funcid`.
     Function {
         funcid: Oid,
         kind: CallKind,
         rettype: Oid,
-        /// The arguments, converted to the types of the function. The
-        /// arguments of a variadic parameter are one array, and the defaults
-        /// that the call uses follow the written arguments.
+        /// Converted to the parameter types. Variadic arguments are one array, and the
+        /// defaults that the call uses follow the written arguments.
         fargs: Vec<Expr>,
     },
 }
 
 impl Parse<'_> {
-    /// `make_fn_arguments`: converts each argument whose type is not the
-    /// declared type of its parameter.
+    /// Port of `make_fn_arguments`.
     pub(super) fn make_fn_arguments(
         &mut self,
         fargs: &mut [Expr],
@@ -542,14 +496,9 @@ impl Parse<'_> {
         Ok(())
     }
 
-    /// Types the call node `node`, whose arguments are typed
-    /// (`transformFuncCall`). A call of a function becomes the node that
-    /// runs it, and a call whose name is a type name becomes the cast. A
-    /// call of an aggregate, of a window function or of a set-returning
-    /// function stays the call node, with its arguments converted: name
-    /// binding writes the node of such a call. The result says which
-    /// function the call is. Its collations are not known yet:
-    /// `assign_expr_collations` gives them to the node of the call.
+    /// Port of `transformFuncCall` for a call whose arguments are typed.
+    /// Aggregate, window and set-returning calls keep the call node, because the binder
+    /// writes their node. Collations are set later by `assign_expr_collations`.
     pub(super) fn transform_func_call(&mut self, node: &mut Expr) -> Result<ChosenCall> {
         let (
             name,
@@ -601,8 +550,7 @@ impl Parse<'_> {
         let agg_within_group = !within_group.is_empty();
         let agg_distinct = matches!(distinctness, Some(Distinctness::Distinct));
         let over = filter_over.over_clause.is_some();
-        // The ordered arguments of WITHIN GROUP are arguments of the
-        // function for its lookup and for the conversion of the arguments.
+        // The WITHIN GROUP arguments count as arguments for the lookup and the conversions.
         let mut fargs: Vec<Expr> = args.into_iter().map(|arg| *arg).collect();
         for sorted in &mut within_group {
             fargs.push(std::mem::take(&mut *sorted.expr));
@@ -623,11 +571,7 @@ impl Parse<'_> {
         })?;
         let (funcid, kind, rettype, mut fargs) = match resolved {
             ResolvedCall::Coercion { target, expr } => {
-                // The name of the call is the name of the type. The cast
-                // calls no function by that name: it is a relabel, a
-                // conversion through text or a constant. For a cast to
-                // the same type the node is the argument itself, which can
-                // be a call of another function.
+                // A cast to the type that the call names. It calls no function of that name.
                 let result = ValueType {
                     ty: dialect_type(self.expr_type(&expr)?, self.expr_typmod(&expr)?),
                     collation: CollationId::NONE,
@@ -668,7 +612,6 @@ impl Parse<'_> {
             });
             return Ok(chosen);
         }
-        // The ordered arguments go back to their place.
         if agg_within_group {
             let aggregated = fargs.split_off(fargs.len() - within_group.len());
             for (sorted, arg) in within_group.iter_mut().zip(aggregated) {
@@ -676,15 +619,12 @@ impl Parse<'_> {
             }
         }
         if kind == CallKind::Aggregate && !over {
-            // transformAggregateCall: the sort keys and the arguments of
-            // DISTINCT need their operators.
             for sorted in order_by.iter_mut().chain(&mut within_group) {
                 self.add_target_to_sort_list(&mut sorted.expr, sorted.order)?;
             }
             if agg_distinct {
-                // transformDistinctClause: with DISTINCT, each sort key
-                // must be an argument. equal() ignores the place of a node
-                // in the text, and the typed tree has no place.
+                // With DISTINCT, each sort key must be an argument. The typed tree has no text
+                // location, as equal() ignores it.
                 if order_by
                     .iter()
                     .any(|sorted| !fargs.iter().any(|arg| *arg == *sorted.expr))
@@ -699,11 +639,8 @@ impl Parse<'_> {
                 }
             }
         }
-        // FIXME(pg-typed-call): PostgreSQL writes a WindowFunc for a window
-        // call and a FuncExpr with funcretset for a call that returns a
-        // set. The typed tree has no node for them, so such a call stays
-        // the node of the engine, and nothing in the tree says what type its
-        // value has.
+        // FIXME(pg-typed-call): window and set-returning calls need a WindowFunc and a
+        // FuncExpr with funcretset. The typed tree has neither, so the tree has no type for them.
         let args: Vec<Box<Expr>> = fargs.into_iter().map(Box::new).collect();
         *node = if agg_star {
             assert!(args.is_empty(), "f(*) has no arguments");
@@ -726,7 +663,7 @@ impl Parse<'_> {
         Ok(chosen)
     }
 
-    /// `ParseFuncOrColumn` for a call in function syntax.
+    /// Port of `ParseFuncOrColumn` for a call in function syntax.
     fn parse_func_or_column(&mut self, parts: CallParts<'_>) -> Result<ResolvedCall> {
         let CallParts {
             funcname: funcname_text,
@@ -738,8 +675,7 @@ impl Parse<'_> {
             agg_filter,
             over,
         } = parts;
-        // The AST writes a name with a schema as `schema.name`, and has no
-        // name with a dot in one of its parts.
+        // The AST writes a qualified name as `schema.name`.
         let funcname = match funcname_text.split_once('.') {
             Some((schema, name)) => QualifiedName {
                 schema: Some(schema),
@@ -747,16 +683,14 @@ impl Parse<'_> {
             },
             None => QualifiedName::unqualified(funcname_text),
         };
-        // FIXME(pg-variadic): the AST does not say that a call writes
-        // VARIADIC before its last argument, so no call does. A flag in the
-        // call node replaces this.
+        // FIXME(pg-variadic): the AST does not mark `VARIADIC` on the last argument, so no
+        // call has it. A flag in the call node replaces this.
         let mut func_variadic = false;
 
         if fargs.len() > FUNC_MAX_ARGS {
             return Err(too_many_arguments());
         }
-        // A parameter of type void is no argument (a JDBC driver sends one
-        // for the result of a procedure).
+        // A void argument is no argument. A JDBC driver sends one for a procedure's result.
         let mut actual_arg_types: Vec<Oid> = Vec::with_capacity(fargs.len());
         let mut kept: Vec<Expr> = Vec::with_capacity(fargs.len());
         for arg in fargs {
@@ -770,8 +704,7 @@ impl Parse<'_> {
         let mut fargs = kept;
         let nargs = fargs.len();
 
-        // A call with one argument of a composite type can be the selection
-        // of a column, as in `name(table)`.
+        // `name(table)` can select a column.
         let could_be_projection = nargs == 1
             && agg_order_len == 0
             && !agg_filter
@@ -800,8 +733,6 @@ impl Parse<'_> {
         }
 
         if matches!(fdresult, FuncDetailCode::Normal | FuncDetailCode::Coercion) {
-            // A function that is no aggregate takes none of the decoration
-            // of an aggregate call.
             if agg_star {
                 return Err(wrong_object(format!(
                     "{funcname}(*) specified, but {funcname} is not an aggregate function"
@@ -882,27 +813,20 @@ impl Parse<'_> {
                         ))
                     };
                     if !oid_is_valid(detail.vatype) {
-                        // Not variadic: the number of direct arguments is
-                        // the number that the aggregate declares.
                         if num_direct_args != cat_direct_args {
                             return Err(requires_direct());
                         }
                     } else {
-                        // Variadic: find where the variadic parameter is.
                         let mut pronargs = nargs;
                         if detail.nvargs > 1 {
                             pronargs -= detail.nvargs - 1;
                         }
                         if cat_direct_args < pronargs {
-                            // The variadic parameter is an aggregated
-                            // argument, so the direct ones are fixed.
                             if num_direct_args != cat_direct_args {
                                 return Err(requires_direct());
                             }
                         } else if aggkind == AGGKIND_HYPOTHETICAL {
-                            // The variadic parameter holds the hypothetical
-                            // arguments and the aggregated arguments, in
-                            // equal numbers.
+                            // The variadic part has as many hypothetical as aggregated arguments.
                             if detail.nvargs != 2 * num_aggregated_args {
                                 return Err(not_exist(format!(
                                     "To use the hypothetical-set aggregate {funcname}, the number of hypothetical direct arguments (here {}) must match the number of ordering columns (here {num_aggregated_args}).",
@@ -942,7 +866,7 @@ impl Parse<'_> {
                 }
             }
             FuncDetailCode::Coercion => {
-                // The call is a cast: `int4('7')` is `'7'::int4`.
+                // `int4('7')` is `'7'::int4`.
                 let arg = fargs.remove(0);
                 let expr = self.coerce_type(
                     arg,
@@ -969,10 +893,8 @@ impl Parse<'_> {
             }
             FuncDetailCode::NotFound => {
                 if could_be_projection {
-                    // FIXME(pg-composite): ParseComplexProjection reads the
-                    // columns of the composite type from pg_attribute, and
-                    // writes a FieldSelect. The typer has no pg_attribute
-                    // lookup, and the typed tree has no FieldSelect node.
+                    // FIXME(pg-composite): selecting a column needs pg_attribute and a
+                    // FieldSelect node. The typer has neither.
                     return Err(Error::unsupported(format!(
                         "the selection of a column with the call {signature} is not supported"
                     )));
@@ -993,8 +915,7 @@ impl Parse<'_> {
             }
         }
 
-        // The types of the defaults that the call uses count for the
-        // polymorphic types of the function.
+        // The types of the used defaults count for the polymorphic types.
         let defaults = if detail.ndargs > 0 {
             self.function_defaults(detail.funcid, detail.ndargs)?
         } else {
@@ -1017,8 +938,7 @@ impl Parse<'_> {
             assert_eq!(detail.nvargs, 0);
             func_variadic = false;
         }
-        // The arguments that a variadic parameter takes become one array,
-        // unless the parameter is VARIADIC "any".
+        // Variadic arguments become one array, unless the parameter is VARIADIC "any".
         if detail.nvargs > 0 && detail.vatype != ANYOID {
             let non_var_args = nargs - detail.nvargs;
             let vargs = fargs.split_off(non_var_args);
@@ -1043,22 +963,18 @@ impl Parse<'_> {
             assert!(!func_variadic);
             func_variadic = true;
         }
-        // The typed function node has no funcvariadic flag. Only a call
-        // that writes VARIADIC for a VARIADIC "any" parameter needs it, and
-        // the AST has no such call.
+        // The typed node has no funcvariadic flag. Only VARIADIC "any" needs it, and the AST
+        // cannot write that call.
         let _ = func_variadic;
 
         if !defaults.is_empty() {
-            // The planner of PostgreSQL adds the defaults to the call
-            // (add_function_defaults). The engine has no such step, so the
-            // node gets them here. A default whose type is not the type that
-            // the call resolved for its argument would need a conversion,
-            // which the planner makes (recheck_cast_function_args).
+            // PostgreSQL's planner adds the defaults to the call. The engine has no such step,
+            // so the node gets them here.
             if fdresult != FuncDetailCode::Normal
                 || actual_arg_types[nargs..] != declared_arg_types[nargs..]
             {
-                // FIXME(pg-catalog): no function of pg_catalog has a default
-                // for a polymorphic argument, and no aggregate has defaults.
+                // FIXME(pg-catalog): no pg_catalog function has a default for a polymorphic
+                // argument, and no aggregate has defaults.
                 return Err(Error::unsupported(format!(
                     "the call {signature}, which uses the default of a polymorphic argument, is not supported"
                 )));
@@ -1068,8 +984,7 @@ impl Parse<'_> {
 
         let kind = if fdresult == FuncDetailCode::Normal {
             if detail.retset {
-                // The engine checks where the call is
-                // (check_srf_call_placement).
+                // The engine checks where the call is (check_srf_call_placement).
                 CallKind::SetReturning
             } else {
                 CallKind::Scalar
@@ -1129,9 +1044,7 @@ impl Parse<'_> {
         })
     }
 
-    /// `unify_hypothetical_args`: gives each hypothetical direct argument
-    /// and the aggregated argument that it is compared with one type, when
-    /// the aggregate declares them as VARIADIC "any".
+    /// Port of `unify_hypothetical_args`.
     fn unify_hypothetical_args(
         &mut self,
         fargs: &mut [Expr],
@@ -1153,14 +1066,10 @@ impl Parse<'_> {
                     "hypothetical-set aggregate has inconsistent declared argument types",
                 ));
             }
-            // A declared type that is not "any" converts the arguments by
-            // the usual rules.
             if declared_arg_types[hargpos] != ANYOID {
                 continue;
             }
-            // The aggregated argument comes first, so that its type wins
-            // when both types are of the same category and equally
-            // preferred.
+            // The aggregated argument goes first, so its type wins a tie.
             let pair = [&fargs[aargpos], &fargs[hargpos]];
             let commontype =
                 self.select_common_type(&self.expr_types(&pair)?, Some("WITHIN GROUP"))?;
@@ -1181,9 +1090,7 @@ impl Parse<'_> {
         Ok(())
     }
 
-    /// The type decisions of `addTargetToSortList` for a sort key of an
-    /// aggregate: a constant with no type becomes text, and the type must
-    /// have an ordering operator.
+    /// The type rules of `addTargetToSortList` for an aggregate's sort key.
     fn add_target_to_sort_list(&mut self, expr: &mut Expr, order: Option<SortOrder>) -> Result<()> {
         let mut restype = self.expr_type(expr)?;
         if restype == UNKNOWNOID {
@@ -1203,9 +1110,7 @@ impl Parse<'_> {
         Ok(())
     }
 
-    /// The type decisions of `transformDistinctClause` for an argument of
-    /// an aggregate with DISTINCT: a constant with no type becomes text, and
-    /// the type must have equality and an order.
+    /// The type rules of `transformDistinctClause` for an argument of `agg(DISTINCT ..)`.
     fn add_distinct_aggregate_argument(&mut self, expr: &mut Expr) -> Result<()> {
         let mut restype = self.expr_type(expr)?;
         if restype == UNKNOWNOID {
@@ -1234,14 +1139,9 @@ impl Parse<'_> {
         Ok(())
     }
 
-    /// The expressions of the last `ndargs` defaults of the function
-    /// `funcid`, each of the declared type of its argument (the tree that
-    /// PostgreSQL stores in pg_proc.proargdefaults).
-    // FIXME(pg-catalog): PostgreSQL stores the analyzed expression of each
-    // default. The catalog has the SQL text, and the typer has no SQL parser,
-    // so this function reads a list of constants only. Every default of a
-    // function of pg_catalog is a constant. A catalog that holds the
-    // defaults as typed expressions replaces this.
+    /// The last `ndargs` defaults of `funcid`, each of its argument's declared type.
+    // FIXME(pg-catalog): the catalog stores defaults as SQL text and the typer has no
+    // parser, so this reads constants only. All pg_catalog defaults are constants.
     fn function_defaults(&mut self, funcid: Oid, ndargs: usize) -> Result<Vec<Expr>> {
         let pform = self.proc_row(funcid)?;
         let unsupported = |typer: &Typer| -> Result<Error> {
@@ -1267,8 +1167,7 @@ impl Parse<'_> {
             if is_polymorphic_type(declared) || declared == ANYOID {
                 return Err(unsupported(self)?);
             }
-            // CREATE FUNCTION converts a default to the type of its
-            // argument with coerce_to_specific_type.
+            // CREATE FUNCTION converts a default to its argument's type the same way.
             let node = self.make_const(literal)?;
             defaults.push(self.coerce_to_specific_type(node, declared, "DEFAULT")?);
         }
@@ -1276,8 +1175,8 @@ impl Parse<'_> {
     }
 }
 
-/// Reads SQL text that is a list of constants with `, ` between them: NULL,
-/// true, false, a number or a string in quotes. None for any other text.
+/// Parses a `, `-separated list of NULL, true, false, numbers and quoted strings.
+/// None for any other text.
 fn constant_list(text: &str) -> Option<Vec<ast::Literal>> {
     let mut literals = Vec::new();
     let mut rest = text.trim();
@@ -1285,7 +1184,6 @@ fn constant_list(text: &str) -> Option<Vec<ast::Literal>> {
         let end;
         let literal;
         if rest.starts_with('\'') {
-            // A string ends at a quote that is not doubled.
             let bytes = rest.as_bytes();
             let mut index = 1;
             loop {

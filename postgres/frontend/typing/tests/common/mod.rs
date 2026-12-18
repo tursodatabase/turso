@@ -1,10 +1,8 @@
-//! The harness of the typer tests.
+//! Harness for the typer tests.
 //!
-//! A test writes the bound AST of a piece of SQL by hand and gives it to the
-//! typer through the hooks, in the order in which the engine's name binding
-//! calls them. The harness prints the typed tree and compares it with what
-//! PostgreSQL 18 made of the same SQL text: `expected/pg18.tsv`, which
-//! `expected/generate.py` writes from a running server.
+//! A test builds the bound AST of some SQL by hand and calls the typer hooks in the binder's
+//! order. The harness prints the typed tree and compares it with PostgreSQL 18's tree for the
+//! same SQL in `expected/pg18.tsv`, which `expected/generate.py` writes from a live server.
 
 #![allow(dead_code)]
 
@@ -24,9 +22,8 @@ use turso_ast::{
     TypeId, TypeMod, Typed, UnaryOperator, Unresolved, ValueType,
 };
 
-/// The columns of the table `t` of the tests: name, type, modifier and
-/// collation. `expected/generate.py` creates the same table, and
-/// [T::new] checks this list against the columns of that table.
+/// The columns of test table `t`: name, type, typmod, collation.
+/// `expected/generate.py` creates the same table, and [T::new] checks that they match.
 const COLUMNS: &[(&str, u32, i32, u32)] = &[
     ("i2", 21, -1, 0),
     ("i4", 23, -1, 0),
@@ -59,9 +56,8 @@ const COLUMNS: &[(&str, u32, i32, u32)] = &[
 /// The function that [Env] says has no implementation: `pg_catalog.md5(text)`.
 const NOT_IMPLEMENTED: u32 = 2311;
 
-/// The engine functions that parse analysis calls, for the tests. It reads
-/// the constants of the integer types and of boolean as PostgreSQL does, and
-/// keeps the text of a constant of another type.
+/// The engine functions that parse analysis calls. Parses integer and boolean constants
+/// as PostgreSQL does, and keeps other constants as text.
 struct Env;
 
 impl Environment for Env {
@@ -123,8 +119,7 @@ impl Environment for Env {
             }
             // bpchartypmodin and varchartypmodin.
             2913 | 2915 => Ok(numbers[0] + 4),
-            // timestamptypmodin, timestamptztypmodin, timetypmodin and
-            // timetztypmodin.
+            // timestamp, timestamptz, time and timetz typmodin.
             2905 | 2907 | 2909 | 2911 => Ok(numbers[0]),
             other => panic!("the tests have no typmod-in function {other}"),
         }
@@ -154,7 +149,7 @@ impl Environment for Env {
     }
 }
 
-/// The typing context of the tests: the columns of the table `t`.
+/// The typing context of the tests: the columns of table `t`.
 struct Cx;
 
 impl BoundTypes for Cx {
@@ -176,7 +171,7 @@ impl BoundTypes for Cx {
 
 static CX: Cx = Cx;
 
-// The AST of the tests, as the translator of the PostgreSQL parser writes it.
+// Test AST builders, in the form that Turso's PostgreSQL parser writes.
 
 /// An integer or a decimal constant.
 pub(super) fn num(text: &str) -> Expr {
@@ -325,8 +320,7 @@ pub(super) fn row(args: Vec<Expr>) -> Expr {
     unresolved(Unresolved::Row(args))
 }
 
-/// A bit-string constant as the scanner of PostgreSQL passes it on: `b101`
-/// for `B'101'` and `x1F` for `X'1F'`.
+/// A bit-string constant as PostgreSQL's scanner passes it: `b101` for `B'101'`.
 pub(super) fn bits(text: &str) -> Expr {
     unresolved(Unresolved::BitString(text.to_string()))
 }
@@ -504,8 +498,7 @@ pub(super) fn call_star(name: &str, filter: Option<Expr>) -> Expr {
 
 // The walk of name binding.
 
-/// Types `expr` from its leaves, as the engine's name binding does: the
-/// children of a node, then the node.
+/// Types `expr` bottom-up, as the binder does.
 fn bind(typer: &mut StatementTyper, expr: &mut Expr) -> Result<(), Error> {
     match expr {
         Expr::FunctionCall { .. } | Expr::FunctionCallStar { .. } => return bind_call(typer, expr),
@@ -557,9 +550,7 @@ fn bind(typer: &mut StatementTyper, expr: &mut Expr) -> Result<(), Error> {
     typer.type_node(expr, &CX)
 }
 
-/// The operand of a cast. PostgreSQL gives an `ARRAY[]` that is cast the
-/// element type of the cast, so the typer gets it with its elements typed
-/// and the array itself not.
+/// A cast operand. A cast `ARRAY[]` reaches the typer with typed elements and an untyped array.
 fn bind_cast_operand(typer: &mut StatementTyper, operand: &mut Expr) -> Result<(), Error> {
     if let Expr::Array { elements } = operand {
         for element in elements {
@@ -570,8 +561,7 @@ fn bind_cast_operand(typer: &mut StatementTyper, operand: &mut Expr) -> Result<(
     bind(typer, operand)
 }
 
-/// A call: its parts, then the choice of the function, then the node of an
-/// aggregate, which name binding writes.
+/// A call: its parts, then the function choice, then the aggregate node that the binder writes.
 fn bind_call(typer: &mut StatementTyper, expr: &mut Expr) -> Result<(), Error> {
     let shape = match expr {
         Expr::FunctionCall {
@@ -699,8 +689,7 @@ fn const_value(value: &Datum, ty: u32) -> String {
     }
 }
 
-/// The tree in the form that `expected/generate.py` prints PostgreSQL's
-/// tree in.
+/// The tree in the format that `expected/generate.py` prints PostgreSQL's tree in.
 fn render(expr: &Expr) -> String {
     match expr {
         Expr::Column { column, .. } => format!("(var {})", column + 1),
@@ -1005,8 +994,8 @@ fn render_typed(node: &Typed) -> String {
             ..
         } => {
             let order: Vec<Expr> = order_by.iter().map(|term| (*term.expr).clone()).collect();
-            // PostgreSQL keeps the direct arguments of WITHIN GROUP apart,
-            // and its aggregated arguments are the sort keys.
+            // PostgreSQL keeps WITHIN GROUP's direct arguments apart. Its aggregated arguments
+            // are the sort keys.
             let (direct, aggregated): (&[Expr], &[Expr]) = if *within_group {
                 (args, &order)
             } else {
@@ -1091,8 +1080,7 @@ impl T {
         self.failures.borrow_mut().push(message);
     }
 
-    /// `SELECT sql FROM t`: the typed tree of the result column and its
-    /// type.
+    /// `SELECT sql FROM t`: the result column's typed tree and type.
     pub(super) fn expr(&self, sql: &str, mut expr: Expr) {
         let mut typer = self.typer.statement();
         let result = (|| {
@@ -1127,8 +1115,7 @@ impl T {
         self.compare("limit", sql, "", result);
     }
 
-    /// The query `sql`, whose first column takes the common type of
-    /// `inputs`: the type of that column.
+    /// The query `sql`, whose first column takes the common type of `inputs`.
     pub(super) fn query(&self, sql: &str, place: UnifyPlace, mut inputs: Vec<Expr>) {
         let mut typer = self.typer.statement();
         let result = (|| {
@@ -1136,9 +1123,8 @@ impl T {
                 bind(&mut typer, input)?;
             }
             if place == UnifyPlace::JoinUsing {
-                // PostgreSQL types the equality of the two columns before it
-                // merges them (transformJoinUsingClause), so the error of
-                // the equality comes first.
+                // PostgreSQL types the equality of the two columns before it merges them, so the
+                // equality's error comes first.
                 let mut equality = op("=", inputs[0].clone(), inputs[1].clone());
                 typer.type_node(&mut equality, &CX)?;
             }
@@ -1150,10 +1136,8 @@ impl T {
         self.compare("query", sql, "", result);
     }
 
-    /// `WITH RECURSIVE r(x) AS (SELECT first UNION ALL SELECT second FROM r)
-    /// SELECT x FROM r`: the type of the column. `second` reads the column
-    /// `stand_in` of the table `t` where the SQL reads `x`, so `stand_in`
-    /// must have the type that the recursive term reads for `x`.
+    /// `WITH RECURSIVE r(x) AS (SELECT first UNION ALL SELECT second FROM r) SELECT x FROM r`.
+    /// `second` reads `t.stand_in` for `x`, so `stand_in` must have the type of `x`.
     pub(super) fn recursive(
         &self,
         first_sql: &str,
@@ -1188,8 +1172,7 @@ impl T {
         self.compare("recursive", first_sql, second_sql, result);
     }
 
-    /// `CREATE TABLE d (c column DEFAULT sql)`: the stored tree of the
-    /// default.
+    /// `CREATE TABLE d (c column DEFAULT sql)`: the stored tree of the default.
     pub(super) fn default(&self, column: &str, sql: &str, column_type: ast::Type, mut expr: Expr) {
         let mut typer = self.typer.statement();
         let result = (|| {
@@ -1206,8 +1189,7 @@ impl T {
         self.compare("default", column, sql, result);
     }
 
-    /// `INSERT INTO t (column) VALUES (sql)`: whether parse analysis accepts
-    /// the value.
+    /// `INSERT INTO t (column) VALUES (sql)`: whether parse analysis accepts it.
     pub(super) fn insert(&self, column: &str, sql: &str, mut expr: Expr) {
         let mut typer = self.typer.statement();
         let result = (|| {
@@ -1227,8 +1209,7 @@ impl T {
         self.compare("insert", column, sql, result);
     }
 
-    /// `PREPARE p AS SELECT sql FROM t`: the types of the parameters and of
-    /// the result column.
+    /// `PREPARE p AS SELECT sql FROM t`: the parameter and result types.
     pub(super) fn prepare(&self, sql: &str, expr: Expr) {
         let result = self.prepare_result(expr);
         self.compare("prepare", sql, "", result);
@@ -1255,9 +1236,7 @@ impl T {
         ))
     }
 
-    /// `SELECT 1 FROM t WHERE sql`, where `sql` compares `left` with the
-    /// subquery `SELECT columns FROM t` by `operator`: the comparison of
-    /// each column.
+    /// `SELECT 1 FROM t WHERE left operator (SELECT columns FROM t)`: each column's comparison.
     pub(super) fn sublink(
         &self,
         sql: &str,
@@ -1299,9 +1278,7 @@ impl T {
         self.compare("sublink", sql, "", result);
     }
 
-    /// `SELECT 1 FROM t ORDER BY sql`: the typed tree of the sort key, and
-    /// its equality operator, its ordering operator and whether it can be
-    /// hashed.
+    /// `SELECT 1 FROM t ORDER BY sql`: the key's tree, operators and whether it hashes.
     pub(super) fn orderby(&self, sql: &str, expr: Expr) {
         let result = self.sort_or_group(expr, turso_ast::typed::KeyNeed::Order);
         self.compare("orderby", sql, "", result);
@@ -1331,8 +1308,7 @@ impl T {
         ))
     }
 
-    /// `CREATE TABLE d (c sql)`: the type, the modifier and the collation of
-    /// the column.
+    /// `CREATE TABLE d (c sql)`: the column's type, typmod and collation.
     pub(super) fn coltype(&self, sql: &str, column_type: ast::Type, collation: Option<&str>) {
         let collation = collation.map(|name| Name::exact(name.to_string()));
         let result = self
@@ -1347,8 +1323,7 @@ impl T {
         self.compare("catalog", sql, "", Ok(actual));
     }
 
-    /// The defaults of the function `signature` that the call `expr` uses,
-    /// which the typer appends to the `given` written arguments.
+    /// The defaults of `signature` that the typer appends to `given` written arguments.
     pub(super) fn funcdefaults(&self, signature: &str, given: usize, mut expr: Expr) {
         let mut typer = self.typer.statement();
         let result = (|| {
@@ -1369,8 +1344,7 @@ impl T {
         &self.typer
     }
 
-    /// What the typer makes of `expr`, for a case that the typer refuses and
-    /// PostgreSQL accepts.
+    /// What the typer makes of `expr`, for a case that the typer refuses and PostgreSQL accepts.
     pub(super) fn typer_only(&self, mut expr: Expr) -> Result<String, Error> {
         let mut typer = self.typer.statement();
         bind(&mut typer, &mut expr)?;

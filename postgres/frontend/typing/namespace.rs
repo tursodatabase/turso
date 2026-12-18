@@ -1,7 +1,6 @@
 // Translated from PostgreSQL 18.4, src/backend/catalog/namespace.c. See licenses/postgres-license.md.
 
-//! The searches of `namespace.c`: a name, with or without a schema, to the
-//! catalog rows that the search path makes visible.
+//! Port of namespace.c: finds the catalog rows that a name finds, with or without a schema.
 
 use turso_pg_catalog::errcodes;
 
@@ -12,15 +11,13 @@ use crate::typing::oids::{
     oid_is_valid, DATABASE_ENCODING, DATABASE_ENCODING_NAME, INVALID_OID, PG_CATALOG_NAMESPACE,
 };
 
-/// The schemas that an unqualified name is searched in, in order
-/// (`activeSearchPath`).
+/// The schemas to search for an unqualified name, in order (`activeSearchPath`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SearchPath(Vec<Oid>);
 
 impl SearchPath {
-    /// The search path for the schemas of the `search_path` setting. As
-    /// `recomputeNamespacePath` does, it puts pg_catalog first when the
-    /// setting does not name it.
+    /// Builds the path from the `search_path` setting. Puts pg_catalog first when the
+    /// setting does not name it, as PostgreSQL does.
     pub(super) fn new(schemas: &[Oid]) -> Self {
         let mut path = Vec::with_capacity(schemas.len() + 1);
         if !schemas.contains(&PG_CATALOG_NAMESPACE) {
@@ -34,14 +31,12 @@ impl SearchPath {
         &self.0
     }
 
-    /// The position of `namespace` in the path.
     fn position(&self, namespace: Oid) -> Option<usize> {
         self.0.iter().position(|schema| *schema == namespace)
     }
 }
 
-/// A name as written, with its schema when it has one (the `List` of names
-/// that the grammar gives, without a catalog name).
+/// A name as written, with its schema if it has one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct QualifiedName<'a> {
     pub(super) schema: Option<&'a str>,
@@ -55,7 +50,6 @@ impl<'a> QualifiedName<'a> {
 }
 
 impl std::fmt::Display for QualifiedName<'_> {
-    /// `NameListToString`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.schema {
             Some(schema) => write!(f, "{schema}.{}", self.name),
@@ -64,27 +58,24 @@ impl std::fmt::Display for QualifiedName<'_> {
     }
 }
 
-/// One function or operator that a name can be (`struct _FuncCandidateList`).
-/// Named arguments are not in the AST, so `argnumbers` is left out.
+/// A function or operator that a name can be (`_FuncCandidateList`).
+/// The AST has no named arguments, so there is no `argnumbers`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Candidate {
-    /// The position of the schema in the search path.
+    /// The schema's position in the search path.
     pathpos: usize,
-    /// The oid of the row, or 0 for an ambiguous match.
+    /// 0 for an ambiguous match.
     pub(super) oid: Oid,
-    /// The number of arguments of the row.
     nominalnargs: usize,
-    /// The number of variadic arguments that the call expands, or 0.
+    /// How many variadic arguments the call expands, or 0.
     pub(super) nvargs: usize,
-    /// The number of defaulted arguments.
     pub(super) ndargs: usize,
-    /// The argument types, with the variadic argument expanded. Its length is
-    /// `nargs` of PostgreSQL.
+    /// The argument types, with the variadic argument expanded.
     pub(super) args: Vec<Oid>,
 }
 
-/// `LookupExplicitNamespace` with `missing_ok` false: the schema `name`,
-/// which the role of the lookup must have USAGE on.
+/// Port of `LookupExplicitNamespace` with `missing_ok` false.
+/// The lookup's role must have USAGE on the schema.
 pub(super) fn lookup_explicit_namespace(
     catalog: &dyn Catalog,
     env: &dyn Environment,
@@ -97,7 +88,6 @@ pub(super) fn lookup_explicit_namespace(
         )
     })?;
     if !env.has_namespace_usage(namespace_id) {
-        // aclcheck_error with OBJECT_SCHEMA.
         return Err(Error::new(
             errcodes::ERRCODE_INSUFFICIENT_PRIVILEGE,
             format!("permission denied for schema {name}"),
@@ -106,11 +96,8 @@ pub(super) fn lookup_explicit_namespace(
     Ok(namespace_id)
 }
 
-/// `FuncnameGetCandidates` with no argument names and `missing_ok` false:
-/// the functions that `name` can be for a call of `nargs` arguments.
-/// `nargs` None is every function of the name (-1 in PostgreSQL).
-// The arguments of FuncnameGetCandidates, with the catalog and the
-// environment that PostgreSQL reads as global state.
+/// Port of `FuncnameGetCandidates` with no argument names and `missing_ok` false.
+/// `nargs` None means any number of arguments.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn funcname_get_candidates(
     catalog: &dyn Catalog,
@@ -205,10 +192,8 @@ pub(super) fn funcname_get_candidates(
             args,
         };
 
-        // A function of an earlier schema hides one with the same arguments
-        // in a later schema. The catalog rows come in no promised order, so
-        // every candidate is compared, as PostgreSQL does for an unordered
-        // list.
+        // An earlier schema hides a function with the same arguments in a later schema.
+        // Catalog rows come in no fixed order, so compare every candidate.
         if !result.is_empty() && (any_special || !oid_is_valid(namespace_id)) {
             let cmp_nargs = new_result.args.len() - new_result.ndargs;
             let previous = result.iter().position(|previous| {
@@ -217,9 +202,8 @@ pub(super) fn funcname_get_candidates(
             });
             if let Some(previous) = previous {
                 let previous_result = &mut result[previous];
-                // The preferred one is: the earlier in the search path, then
-                // the one that is not variadic. Two that defaults make equal
-                // are ambiguous.
+                // Prefer the earlier schema, then the non-variadic one. Two that defaults make
+                // equal are ambiguous.
                 let preference = if pathpos != previous_result.pathpos {
                     pathpos.cmp(&previous_result.pathpos)
                 } else if variadic && previous_result.nvargs == 0 {
@@ -247,11 +231,8 @@ pub(super) fn funcname_get_candidates(
 }
 
 impl crate::typing::typer::Typer {
-    /// `FuncnameGetCandidates(names, nargs, NIL, false, false, false,
-    /// missing_ok)` for a name with or without the schema `schema`: the oid
-    /// and the argument types of each function that the name finds. With
-    /// `nargs` None every number of arguments matches. With `missing_ok`, a
-    /// schema that does not exist gives no candidate.
+    /// `FuncnameGetCandidates` for a qualified or unqualified name. `nargs` None matches any
+    /// count. With `missing_ok`, a missing schema gives no candidates.
     fn funcname_get_candidates(
         &self,
         schema: Option<&str>,
@@ -278,20 +259,15 @@ impl crate::typing::typer::Typer {
         Ok(candidates
             .into_iter()
             .map(|candidate| {
-                // Only an expansion of VARIADIC or of defaults makes two
-                // candidates the same.
+                // Only a VARIADIC or default expansion makes two candidates the same.
                 assert!(oid_is_valid(candidate.oid), "an ambiguous candidate");
                 (candidate.oid, candidate.args)
             })
             .collect())
     }
 
-    /// The candidates of a call of the function `name` of the schema
-    /// `schema` with `nargs` arguments and no argument names, as
-    /// func_get_detail asks for them: `FuncnameGetCandidates(names, nargs,
-    /// NIL, true, true, false, false)`. Each candidate is the types of its
-    /// arguments for the call, and whether the call expands its VARIADIC
-    /// parameter.
+    /// The candidates of a call with `nargs` arguments, as func_get_detail asks for them.
+    /// Each is the argument types for the call, and whether it expands VARIADIC.
     fn call_candidates(
         &self,
         schema: &str,
@@ -318,14 +294,12 @@ impl crate::typing::typer::Typer {
             .collect())
     }
 
-    /// The schemas of the search path of this typer, in order.
     fn search_path(&self) -> &SearchPath {
         &self.path
     }
 }
 
-/// `OpernameGetOprid`: the operator with exactly these operand types, or 0.
-/// `oprleft` is 0 for a prefix operator.
+/// Port of `OpernameGetOprid`. `oprleft` is 0 for a prefix operator.
 pub(super) fn opername_get_oprid(
     catalog: &dyn Catalog,
     path: &SearchPath,
@@ -354,8 +328,7 @@ pub(super) fn opername_get_oprid(
     INVALID_OID
 }
 
-/// `OpernameGetCandidates` with `missing_schema_ok` false: the operators of
-/// kind `oprkind` (`b` infix, `l` prefix) that `name` can be.
+/// Port of `OpernameGetCandidates`. `oprkind` is `b` for infix and `l` for prefix.
 pub(super) fn opername_get_candidates(
     catalog: &dyn Catalog,
     env: &dyn Environment,
@@ -382,8 +355,7 @@ pub(super) fn opername_get_candidates(
                 Some(position) => pathpos = position,
                 None => continue,
             }
-            // An operator of an earlier schema hides one with the same
-            // operand types in a later schema.
+            // An earlier schema hides an operator with the same operand types.
             let previous = result.iter_mut().find(|previous| {
                 operform.oprleft == previous.args[0] && operform.oprright == previous.args[1]
             });
@@ -408,7 +380,7 @@ pub(super) fn opername_get_candidates(
     Ok(result)
 }
 
-/// `TypenameGetTypid`: the type that the unqualified `typname` names, or 0.
+/// Port of `TypenameGetTypid`.
 pub(super) fn typename_get_typid(
     catalog: &dyn Catalog,
     path: &SearchPath,
@@ -422,7 +394,7 @@ pub(super) fn typename_get_typid(
     Ok(INVALID_OID)
 }
 
-/// The type `typname` of schema `namespace` (TYPENAMENSP), or None.
+/// The type `typname` in schema `namespace`, or None.
 pub(super) fn type_of_namespace(
     catalog: &dyn Catalog,
     typname: &str,
@@ -431,12 +403,8 @@ pub(super) fn type_of_namespace(
     if let Some(typoid) = catalog.type_by_name(typname, namespace) {
         return Ok(Some(typoid));
     }
-    // FIXME(pg-rowtype): PostgreSQL makes a pg_type row for the row type of
-    // each table and view (heap_create_with_catalog), so the name of a
-    // relation is also the name of a type of its schema. tursopg has no row
-    // types of relations. Rows of pg_type for them, and composite values,
-    // would replace this refusal. The array type of a row type has the name
-    // of the relation after an underscore (makeArrayTypeName).
+    // FIXME(pg-rowtype): PostgreSQL makes a row type for each table and view, so a table
+    // name is also a type name. Turso has none. Row types in pg_type replace this refusal.
     let array_of = typname.strip_prefix('_');
     if catalog.relation_lacks_row_type(typname, namespace)
         || array_of.is_some_and(|relname| catalog.relation_lacks_row_type(relname, namespace))
@@ -448,7 +416,7 @@ pub(super) fn type_of_namespace(
     Ok(None)
 }
 
-/// `TypeIsVisible`: whether the unqualified name of type `typid` finds it.
+/// Port of `TypeIsVisible`.
 pub(super) fn type_is_visible(
     catalog: &dyn Catalog,
     path: &SearchPath,
@@ -461,7 +429,6 @@ pub(super) fn type_is_visible(
         if *namespace_id == typform.typnamespace {
             return Ok(true);
         }
-        // A type of the same name in an earlier schema hides it.
         if catalog
             .type_by_name(&typform.typname, *namespace_id)
             .is_some()
@@ -472,7 +439,7 @@ pub(super) fn type_is_visible(
     Ok(false)
 }
 
-/// `get_collation_oid` with `missing_ok` false.
+/// Port of `get_collation_oid` with `missing_ok` false.
 pub(super) fn get_collation_oid(
     catalog: &dyn Catalog,
     env: &dyn Environment,
@@ -502,9 +469,7 @@ pub(super) fn get_collation_oid(
     ))
 }
 
-/// `lookup_collation`: the collation `collname` of schema `collnamespace`
-/// that the database encoding can use, or 0. A collation of the ICU provider
-/// works with UTF8, which is the encoding of every Turso database.
+/// Port of `lookup_collation`. ICU collations work, because every Turso database is UTF8.
 pub(super) fn lookup_collation(catalog: &dyn Catalog, collname: &str, collnamespace: Oid) -> Oid {
     if let Some(row) = catalog.collation_by_name(collname, DATABASE_ENCODING, collnamespace) {
         return row.oid;
@@ -514,9 +479,7 @@ pub(super) fn lookup_collation(catalog: &dyn Catalog, collname: &str, collnamesp
         .map_or(INVALID_OID, |row| row.oid)
 }
 
-/// `get_collation_name`, for an error message. PostgreSQL passes a NULL to
-/// the message for a collation that does not exist; that is a state that the
-/// typer does not produce.
+/// Port of `get_collation_name`, for an error message.
 pub(super) fn get_collation_name(catalog: &dyn Catalog, colloid: Oid) -> String {
     match catalog.collation_by_oid(colloid) {
         Some(row) => row.collname.into_owned(),
