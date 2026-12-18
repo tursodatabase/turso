@@ -1323,7 +1323,7 @@ impl<'a> TranslateCtx<'a> {
 /// `Normal` is the default mode, it will iterate either the table itself or an index on the table.
 /// `PrebuiltEphemeralTable` is used when an ephemeral table containing the target rowids to update has
 /// been built and it is being used for iteration.
-pub(crate) enum UpdateRowSource {
+pub(super) enum UpdateRowSource {
     /// Iterate over the table itself or an index on the table
     Normal,
     /// Iterate over an ephemeral table containing the target rowids to update
@@ -1338,7 +1338,7 @@ pub(crate) enum UpdateRowSource {
 /// Used to distinguish database operations
 #[allow(clippy::upper_case_acronyms, dead_code)]
 #[derive(Debug, Clone)]
-pub(crate) enum OperationMode {
+pub(super) enum OperationMode {
     SELECT,
     INSERT,
     UPDATE(UpdateRowSource),
