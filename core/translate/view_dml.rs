@@ -8,7 +8,7 @@
 //! it fails.
 //!
 //! The triggers read the NEW and OLD rows of the view through a table that has
-//! the columns of the view and no rowid (see [ViewTarget::bind]). The code of
+//! the columns of the view and no rowid (see [bind_view_table]). The code of
 //! the statement fires them with the same machinery as for a table (see
 //! [crate::translate::trigger_exec]).
 
@@ -61,61 +61,11 @@ impl ViewTarget {
         })?;
         Some(Self { view, namespace })
     }
-
-    /// The view as a table, which the triggers of the view and the clauses
-    /// of the statement read: a table with the columns of the view, as a
-    /// query that reads the view sees them, and with no rowid, because the
-    /// rows of a view have none (SQLite's sqlite3ViewGetColumnNames). Only
-    /// the names, the affinities and the collations of the columns are kept:
-    /// a column of a view has no constraint and no default.
-    fn bind(
-        &self,
-        resolver: &Resolver,
-        binder: &mut BindContext<'_>,
-        connection: &Arc<Connection>,
-    ) -> Result<Arc<BTreeTable>> {
-        let columns = crate::translate::expand::view_columns(
-            resolver,
-            binder,
-            &self.view,
-            self.namespace,
-            connection,
-        )?
-        .iter()
-        .map(|column| {
-            let mut plain = Column::new(
-                column.name.clone(),
-                column.ty_str.clone(),
-                None,
-                None,
-                column.ty(),
-                column.text_collation(),
-                ColDef::default(),
-            );
-            if plain.affinity() != column.affinity() {
-                plain.override_affinity(column.affinity());
-            }
-            plain
-        })
-        .collect();
-        Ok(Arc::new(BTreeTable::new(
-            resolver.schema().ident_rules(),
-            0,
-            self.view.name.clone(),
-            vec![],
-            columns,
-            BTreeCharacteristics::empty(),
-            vec![],
-            vec![],
-            vec![],
-            None,
-        )))
-    }
 }
 
 /// An INSERT, UPDATE or DELETE on a view, with its clauses bound.
 pub(super) struct BoundViewWrite {
-    /// The view as a table (see [ViewTarget::bind]).
+    /// The view as a table (see [bind_view_table]).
     table: Arc<BTreeTable>,
     namespace: NamespaceRef,
     /// The conflict resolution of the OR clause, which the statements of the
@@ -231,7 +181,7 @@ pub(super) fn bind_insert(
         ctes: cte_scope.as_ref(),
         ..*root
     };
-    let table = target.bind(resolver, binder, connection)?;
+    let table = bind_view_table(&target, resolver, binder, connection)?;
     check_writable(
         resolver,
         &target,
@@ -340,7 +290,7 @@ pub(super) fn bind_delete(
         ctes: cte_scope.as_ref(),
         ..*root
     };
-    let table = target.bind(resolver, binder, connection)?;
+    let table = bind_view_table(&target, resolver, binder, connection)?;
     check_writable(
         resolver,
         &target,
@@ -396,7 +346,7 @@ pub(super) fn bind_update(
         ctes: cte_scope.as_ref(),
         ..*root
     };
-    let table = target.bind(resolver, binder, connection)?;
+    let table = bind_view_table(&target, resolver, binder, connection)?;
     let set_names: Vec<ast::Name> = update
         .sets
         .iter()
@@ -715,6 +665,56 @@ fn bind_update_from_rows(
     })
 }
 
+/// The view of `target` as a table, which the triggers of the view and the
+/// clauses of the statement read: a table with the columns of the view, as a
+/// query that reads the view sees them, and with no rowid, because the
+/// rows of a view have none (SQLite's sqlite3ViewGetColumnNames). Only
+/// the names, the affinities and the collations of the columns are kept:
+/// a column of a view has no constraint and no default.
+fn bind_view_table(
+    target: &ViewTarget,
+    resolver: &Resolver,
+    binder: &mut BindContext<'_>,
+    connection: &Arc<Connection>,
+) -> Result<Arc<BTreeTable>> {
+    let columns = crate::translate::expand::view_columns(
+        resolver,
+        binder,
+        &target.view,
+        target.namespace,
+        connection,
+    )?
+    .iter()
+    .map(|column| {
+        let mut plain = Column::new(
+            column.name.clone(),
+            column.ty_str.clone(),
+            None,
+            None,
+            column.ty(),
+            column.text_collation(),
+            ColDef::default(),
+        );
+        if plain.affinity() != column.affinity() {
+            plain.override_affinity(column.affinity());
+        }
+        plain
+    })
+    .collect();
+    Ok(Arc::new(BTreeTable::new(
+        resolver.schema().ident_rules(),
+        0,
+        target.view.name.clone(),
+        vec![],
+        columns,
+        BTreeCharacteristics::empty(),
+        vec![],
+        vec![],
+        vec![],
+        None,
+    )))
+}
+
 /// The column of the view that each name of a SET clause names, or None for
 /// a name of the rowid, as SQLite's sqlite3Update finds them. A view has no
 /// INTEGER PRIMARY KEY, so a name of the rowid that no column has names the
@@ -944,143 +944,6 @@ pub(super) fn compile(
             update,
             returning,
         ),
-    }
-}
-
-/// What a statement on a view does for each row besides the triggers: it
-/// counts the row and adds the row of its RETURNING clause.
-struct RowEnd {
-    /// The register that counts the rows for PRAGMA count_changes.
-    count_reg: Option<usize>,
-    returning: Option<ViewReturning>,
-    /// The error of the binding of RETURNING, which the statement reports
-    /// after the errors of the bodies of the triggers (see
-    /// [BoundViewWrite::returning]).
-    returning_error: Option<crate::LimboError>,
-}
-
-struct ViewReturning {
-    table_references: TableReferences,
-    columns: Vec<ResultSetColumn>,
-    subqueries: Vec<crate::translate::plan::NonFromClauseSubquery>,
-    buffer: ReturningBufferCtx,
-}
-
-impl RowEnd {
-    /// Starts the code of a statement on `table`, which returns the rows of
-    /// `returning`, or the number of rows for PRAGMA count_changes.
-    fn start(
-        program: &mut ProgramBuilder,
-        resolver: &Resolver,
-        connection: &Connection,
-        table: &BTreeTable,
-        returning: Result<Option<(TableReferences, BoundReturning)>>,
-    ) -> Result<Self> {
-        let (returning, returning_error) = match returning {
-            Ok(returning) => (returning, None),
-            Err(error) => (None, Some(error)),
-        };
-        let returning = match returning {
-            Some((mut table_references, mut bound)) => {
-                bound.plan(program, &mut table_references, resolver)?;
-                let buffer = ReturningBufferCtx::open(
-                    program,
-                    &table.name.key(),
-                    &bound.columns,
-                    &table_references,
-                )?;
-                program.result_columns.clone_from(&bound.columns);
-                Some(ViewReturning {
-                    table_references,
-                    columns: bound.columns,
-                    subqueries: bound.subqueries,
-                    buffer,
-                })
-            }
-            None => None,
-        };
-        // As in SQLite, a statement in a trigger or with RETURNING has no count.
-        let counts_rows = returning.is_none()
-            && returning_error.is_none()
-            && connection.get_count_changes()
-            && !connection.is_nested_stmt()
-            && !program.flags.is_subprogram();
-        let count_reg = counts_rows.then(|| {
-            let reg = program.alloc_register();
-            program.emit_insn(Insn::Integer {
-                value: 0,
-                dest: reg,
-            });
-            reg
-        });
-        Ok(Self {
-            count_reg,
-            returning,
-            returning_error,
-        })
-    }
-
-    /// Emits the count of a row for PRAGMA count_changes. As in SQLite, an
-    /// INSERT or UPDATE counts a row after its triggers, so a row that a
-    /// trigger skips with RAISE(IGNORE) does not count, and a DELETE counts
-    /// a row before its triggers.
-    fn count_row(&self, program: &mut ProgramBuilder) {
-        if let Some(count_reg) = self.count_reg {
-            program.emit_insn(Insn::AddImm {
-                register: count_reg,
-                value: 1,
-            });
-        }
-    }
-
-    /// Emits the row of RETURNING for a row whose triggers fired, which reads
-    /// the columns of the view from `row_start`: NEW for INSERT and UPDATE,
-    /// and OLD for DELETE.
-    fn emit_returning_row(
-        &mut self,
-        program: &mut ProgramBuilder,
-        resolver: &mut Resolver,
-        table: &BTreeTable,
-        row_start: usize,
-        rowid_reg: usize,
-    ) -> Result<()> {
-        if let Some(error) = self.returning_error.take() {
-            return Err(error);
-        }
-        if let Some(returning) = &mut self.returning {
-            emit_insert_returning_row(
-                program,
-                resolver,
-                &returning.table_references,
-                &returning.columns,
-                &mut returning.subqueries,
-                row_start,
-                rowid_reg,
-                Some(&returning.buffer),
-                &ColumnLayout::from_btree(table)?,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Emits the end of the statement: the rows of RETURNING, or the number
-    /// of rows for PRAGMA count_changes.
-    fn finish(self, program: &mut ProgramBuilder, column_name: &str) {
-        // The queries that the statement compiled, such as the SELECT of an
-        // INSERT, set the result columns of the program.
-        program.result_columns.clear();
-        if let Some(returning) = self.returning {
-            // A violation of a foreign key that the triggers left fails the
-            // statement before it returns a row, as for a table.
-            program.emit_insn(Insn::FkCheck { deferred: false });
-            emit_returning_scan_back(program, &returning.buffer);
-            program.result_columns = returning.columns;
-            program.table_references.extend(returning.table_references);
-        }
-        if let Some(count_reg) = self.count_reg {
-            program.emit_result_row(count_reg, 1);
-            program.add_pragma_result_column(column_name.to_string());
-        }
     }
 }
 
@@ -1427,6 +1290,143 @@ fn emit_set_value(
         SetValue::InRow(position) => program.emit_column_or_rowid(rows_cursor, *position, dest),
     }
     Ok(())
+}
+
+/// What a statement on a view does for each row besides the triggers: it
+/// counts the row and adds the row of its RETURNING clause.
+struct RowEnd {
+    /// The register that counts the rows for PRAGMA count_changes.
+    count_reg: Option<usize>,
+    returning: Option<ViewReturning>,
+    /// The error of the binding of RETURNING, which the statement reports
+    /// after the errors of the bodies of the triggers (see
+    /// [BoundViewWrite::returning]).
+    returning_error: Option<crate::LimboError>,
+}
+
+struct ViewReturning {
+    table_references: TableReferences,
+    columns: Vec<ResultSetColumn>,
+    subqueries: Vec<crate::translate::plan::NonFromClauseSubquery>,
+    buffer: ReturningBufferCtx,
+}
+
+impl RowEnd {
+    /// Starts the code of a statement on `table`, which returns the rows of
+    /// `returning`, or the number of rows for PRAGMA count_changes.
+    fn start(
+        program: &mut ProgramBuilder,
+        resolver: &Resolver,
+        connection: &Connection,
+        table: &BTreeTable,
+        returning: Result<Option<(TableReferences, BoundReturning)>>,
+    ) -> Result<Self> {
+        let (returning, returning_error) = match returning {
+            Ok(returning) => (returning, None),
+            Err(error) => (None, Some(error)),
+        };
+        let returning = match returning {
+            Some((mut table_references, mut bound)) => {
+                bound.plan(program, &mut table_references, resolver)?;
+                let buffer = ReturningBufferCtx::open(
+                    program,
+                    &table.name.key(),
+                    &bound.columns,
+                    &table_references,
+                )?;
+                program.result_columns.clone_from(&bound.columns);
+                Some(ViewReturning {
+                    table_references,
+                    columns: bound.columns,
+                    subqueries: bound.subqueries,
+                    buffer,
+                })
+            }
+            None => None,
+        };
+        // As in SQLite, a statement in a trigger or with RETURNING has no count.
+        let counts_rows = returning.is_none()
+            && returning_error.is_none()
+            && connection.get_count_changes()
+            && !connection.is_nested_stmt()
+            && !program.flags.is_subprogram();
+        let count_reg = counts_rows.then(|| {
+            let reg = program.alloc_register();
+            program.emit_insn(Insn::Integer {
+                value: 0,
+                dest: reg,
+            });
+            reg
+        });
+        Ok(Self {
+            count_reg,
+            returning,
+            returning_error,
+        })
+    }
+
+    /// Emits the count of a row for PRAGMA count_changes. As in SQLite, an
+    /// INSERT or UPDATE counts a row after its triggers, so a row that a
+    /// trigger skips with RAISE(IGNORE) does not count, and a DELETE counts
+    /// a row before its triggers.
+    fn count_row(&self, program: &mut ProgramBuilder) {
+        if let Some(count_reg) = self.count_reg {
+            program.emit_insn(Insn::AddImm {
+                register: count_reg,
+                value: 1,
+            });
+        }
+    }
+
+    /// Emits the row of RETURNING for a row whose triggers fired, which reads
+    /// the columns of the view from `row_start`: NEW for INSERT and UPDATE,
+    /// and OLD for DELETE.
+    fn emit_returning_row(
+        &mut self,
+        program: &mut ProgramBuilder,
+        resolver: &mut Resolver,
+        table: &BTreeTable,
+        row_start: usize,
+        rowid_reg: usize,
+    ) -> Result<()> {
+        if let Some(error) = self.returning_error.take() {
+            return Err(error);
+        }
+        if let Some(returning) = &mut self.returning {
+            emit_insert_returning_row(
+                program,
+                resolver,
+                &returning.table_references,
+                &returning.columns,
+                &mut returning.subqueries,
+                row_start,
+                rowid_reg,
+                Some(&returning.buffer),
+                &ColumnLayout::from_btree(table)?,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Emits the end of the statement: the rows of RETURNING, or the number
+    /// of rows for PRAGMA count_changes.
+    fn finish(self, program: &mut ProgramBuilder, column_name: &str) {
+        // The queries that the statement compiled, such as the SELECT of an
+        // INSERT, set the result columns of the program.
+        program.result_columns.clear();
+        if let Some(returning) = self.returning {
+            // A violation of a foreign key that the triggers left fails the
+            // statement before it returns a row, as for a table.
+            program.emit_insn(Insn::FkCheck { deferred: false });
+            emit_returning_scan_back(program, &returning.buffer);
+            program.result_columns = returning.columns;
+            program.table_references.extend(returning.table_references);
+        }
+        if let Some(count_reg) = self.count_reg {
+            program.emit_result_row(count_reg, 1);
+            program.add_pragma_result_column(column_name.to_string());
+        }
+    }
 }
 
 /// Reads the row of the view at `rows_cursor`, a row of the table that
