@@ -1,0 +1,14 @@
+@database :memory:
+
+# TEXT || BLOB gives TEXT, also when the BLOB is not valid UTF-8, so a STRICT
+# TEXT column accepts the result.
+@cross-check-integrity
+test concat-text-and-invalid-utf8-blob-stores-in-strict-text {
+    CREATE TABLE s(x TEXT) STRICT;
+    INSERT INTO s VALUES ('a' || x'ff'), (x'ff' || 'a');
+    SELECT typeof(x) FROM s ORDER BY rowid;
+}
+expect {
+    text
+    text
+}
