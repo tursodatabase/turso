@@ -2,15 +2,12 @@ use super::*;
 use crate::types::StrictType;
 use crate::vdbe::insn::{ArrayEncodeData, ArrayEncodeTarget};
 
-/// Asserts that the statement has no typer. The engine's array code serves
-/// the SQLite dialect, which reaches it with `CAST(x AS T[])` and
-/// `ALTER TABLE ... ADD COLUMN a T[]`. A statement with a typer has the
-/// array code of its dialect ([crate::dialect::ArrayCode] and the functions
-/// of the dialect), so it must not get a value from this code.
+/// Asserts that the statement has no typer. This array code is for SQLite, which reaches it with
+/// `CAST(x AS T[])` and `ADD COLUMN a T[]`. Typed dialects have their own array code.
 pub(crate) fn assert_engine_arrays(resolver: &Resolver) {
     resolver
         .typing
-        .assert_untyped("a statement with a typer reached the engine's array code");
+        .assert_untyped("a typed statement reached the engine's array code");
 }
 
 /// Emit bytecode that turns the array value in `reg` into what an array column

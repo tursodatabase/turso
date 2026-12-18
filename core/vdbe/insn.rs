@@ -2562,43 +2562,38 @@ pub enum Insn {
         cdc_mode: String,
     },
 
-    /// Calls code of a dialect that types on the registers from `start_reg`,
-    /// one for each argument of the call site, and writes the value to
-    /// `dest`. When the call is strict and an argument is NULL, writes NULL
-    /// and does not call the code.
+    /// Calls typed dialect code on the registers from `start_reg`, one for each argument, and
+    /// writes the result to `dest`. A strict call with a NULL argument writes NULL without calling
+    /// the code.
     DialectCall {
         call: Arc<crate::dialect::DialectCall>,
         start_reg: usize,
         dest: usize,
     },
 
-    /// Starts a loop over the elements of the array in `array_reg`, which is
-    /// not NULL. The dialect's code gives the elements. `loop_reg` names the
-    /// loop for the instructions that follow.
+    /// Starts a loop over the elements of the non-NULL array in `array_reg`, using the dialect's
+    /// code. `loop_reg` names the loop.
     DialectArrayOpen {
         array: Arc<crate::dialect::DialectArray>,
         array_reg: usize,
         loop_reg: usize,
     },
 
-    /// Writes the next element of the loop `loop_reg` to `dest`, or jumps to
-    /// `target_pc_when_done` when the loop has no more elements.
+    /// Writes the next element of loop `loop_reg` to `dest`, or jumps to `target_pc_when_done`.
     DialectArrayNext {
         loop_reg: usize,
         dest: usize,
         target_pc_when_done: BranchOffset,
     },
 
-    /// Keeps the value in `value_reg` as the next element of the array that
-    /// the loop `loop_reg` builds.
+    /// Adds `value_reg` as the next element of the array that loop `loop_reg` builds.
     DialectArrayPush {
         loop_reg: usize,
         value_reg: usize,
     },
 
-    /// Ends the loop `loop_reg`: the dialect's code builds an array with the
-    /// dimensions of the array in `source_reg` from the kept elements, and
-    /// the instruction writes it to `dest`.
+    /// Ends loop `loop_reg`. The dialect's code builds an array from the added elements, with the
+    /// dimensions of the array in `source_reg`, and writes it to `dest`.
     DialectArrayClose {
         array: Arc<crate::dialect::DialectArray>,
         loop_reg: usize,

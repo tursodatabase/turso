@@ -585,12 +585,10 @@ fn virtual_column_read_can_fail(
     }
 }
 
-/// Whether the typed node `typed` can fail for some values of its
-/// sub-expressions. The sub-expressions are checked apart.
+/// Whether a typed node can fail for some values. Its sub-expressions are checked separately.
 fn typed_node_can_fail(typed: &ast::Typed, typer: &dyn crate::dialect::DialectTyper) -> bool {
     match typed {
-        // The input function of the target type refuses text that is not a
-        // value of the type.
+        // The input function refuses text that is not a valid value.
         ast::Typed::CoerceViaIo { .. } | ast::Typed::ArrayCoerce { .. } => true,
         // The constraints of the domain refuse some values.
         ast::Typed::CoerceToDomain { .. } => true,
@@ -598,8 +596,7 @@ fn typed_node_can_fail(typed: &ast::Typed, typer: &dyn crate::dialect::DialectTy
         ast::Typed::Array { multidims, .. } => *multidims,
         // The rows that are arrays must have the same dimensions.
         ast::Typed::ArraySubLink { .. } => true,
-        // The body of an SQL function can be each expression. The bind puts
-        // the body in place of this node before the planner asks.
+        // The body can be any expression. Inlining replaces this node before the planner asks.
         ast::Typed::InlinableCall { .. } => true,
         // A call fails for some values when its function is not leakproof.
         ast::Typed::Func { .. }
@@ -611,8 +608,7 @@ fn typed_node_can_fail(typed: &ast::Typed, typer: &dyn crate::dialect::DialectTy
         | ast::Typed::MinMax { .. } => typed
             .function()
             .is_some_and(|function| !typer.function_info(function).leakproof),
-        // These nodes give, move, choose or test values and call no
-        // function.
+        // These nodes call no function.
         ast::Typed::Const { .. }
         | ast::Typed::Param { .. }
         | ast::Typed::ExecParam { .. }
@@ -751,20 +747,18 @@ pub(super) fn expr_contains_function(
     Ok(found)
 }
 
-/// The volatility of what the typed node `typed` runs on its
-/// sub-expressions. The sub-expressions are checked apart.
+/// The volatility of the functions that a typed node runs itself. Its sub-expressions are checked
+/// separately.
 pub(crate) fn typed_node_volatility(
     typed: &ast::Typed,
     typer: &dyn crate::dialect::DialectTyper,
 ) -> crate::dialect::FunctionVolatility {
     use crate::dialect::FunctionVolatility;
     match typed {
-        // The keyword functions read the clock or the session, and keep one
-        // value for the statement. PostgreSQL's contain_mutable_functions
-        // counts them as stable.
+        // These read the clock or the session and keep one value per statement, so they are
+        // stable.
         ast::Typed::SqlValueFunction { .. } => FunctionVolatility::Stable,
-        // PostgreSQL's contain_mutable_functions reads the volatility of both
-        // functions of a CoerceViaIO.
+        // A CoerceViaIO is as volatile as the less constant of its two functions.
         ast::Typed::CoerceViaIo { source, ty, .. } => {
             let io = typer.io_coercion(*source, *ty);
             less_constant(
@@ -781,10 +775,7 @@ pub(crate) fn typed_node_volatility(
         | ast::Typed::MinMax {
             compare: function, ..
         } => typer.function_info(*function).volatility,
-        // These nodes run no function of their own. The conversion that an
-        // ArrayCoerce runs on each element is one of its sub-expressions.
-        // PostgreSQL's contain_mutable_functions does not read the checks of
-        // a domain, so a CoerceToDomain counts as immutable there too.
+        // These nodes run no function of their own. PostgreSQL also ignores domain checks here.
         ast::Typed::Const { .. }
         | ast::Typed::CoerceToDomain { .. }
         | ast::Typed::CoerceToDomainValue { .. }
@@ -802,13 +793,12 @@ pub(crate) fn typed_node_volatility(
         | ast::Typed::RowNullTest { .. }
         | ast::Typed::SubscriptingRef { .. }
         | ast::Typed::ArraySubLink { .. }
-        // The body, which is the sub-expression of the node, runs the code.
+        // The body, a sub-expression of the node, runs the code.
         | ast::Typed::InlinableCall { .. } => FunctionVolatility::Immutable,
     }
 }
 
-/// The volatility of an expression that runs a function of volatility `left`
-/// and one of volatility `right`.
+/// The volatility of an expression that runs functions of volatility `left` and `right`.
 fn less_constant(
     left: crate::dialect::FunctionVolatility,
     right: crate::dialect::FunctionVolatility,
@@ -893,9 +883,7 @@ mod tests {
         assert_eq!(pre, post);
     }
 
-    /// The rule of a cast through text ([typed_node_volatility]): it is as
-    /// constant as the less constant of its output function and its input
-    /// function.
+    /// A cast through text is as constant as the less constant of its output and input functions.
     #[test]
     fn a_cast_through_text_is_as_constant_as_its_functions() {
         use crate::dialect::FunctionVolatility::*;

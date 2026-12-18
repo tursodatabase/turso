@@ -689,12 +689,9 @@ impl BackingTableWrite {
     }
 }
 
-/// Emits a setval of sequence `seq_name` of `namespace` that writes the
-/// state of the sequence in an autonomous inner transaction, as nextval
-/// does, so that a rollback of the statement or of a concurrent outer
-/// transaction does not undo it. The new value is in `value_reg`, and
-/// `is_called_reg`, when there is one, holds the is_called flag (1 when
-/// there is none). The caller checks the value first.
+/// Emits a setval of sequence `seq_name` in an autonomous inner transaction, like nextval, so that
+/// a rollback does not undo it. The caller checks the value first.
+/// - `is_called_reg`: the is_called flag. None means 1.
 pub(super) fn emit_autonomous_setval(
     program: &mut ProgramBuilder,
     resolver: &Resolver,

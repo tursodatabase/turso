@@ -2971,9 +2971,7 @@ impl WriteSql for crate::Unresolved {
     }
 }
 
-/// Written with the ids of the functions, operators and types, since those
-/// are all that the node holds. Not valid SQL: EXPLAIN and debug output
-/// show it.
+/// Prints the ids that the node holds. Not valid SQL: for EXPLAIN and debug output.
 impl WriteSql for crate::Typed {
     fn write_sql<C: ToSqlContext>(&self, s: &mut SqlWriter<'_>, context: &C) -> fmt::Result {
         use crate::{Datum, Typed};

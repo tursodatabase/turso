@@ -147,9 +147,8 @@ pub struct ResultSetColumn {
     /// placeholder in a VALUES list. It is boxed because few columns have
     /// it, and a prepared program keeps its result columns.
     pub(crate) values_type: Option<Box<ExprType>>,
-    /// The type of the column in a dialect that types, once the result list
-    /// is complete. In a set operation it is the common type of the column
-    /// in every arm.
+    /// The column's type in a typed dialect, once the result list is complete. In a set
+    /// operation, the common type of all arms.
     pub(crate) value_type: Option<ast::ValueType>,
     /// What names the column when it has no alias. See [NameSource].
     pub(crate) name_source: NameSource,
@@ -889,9 +888,8 @@ pub enum QueryDestination {
         /// error (see [ast::SubqueryType::RowValue]).
         row_count_reg: Option<usize>,
     },
-    /// The rows of an `ARRAY(subquery)` of a dialect that types: each row
-    /// adds the value of its one column to the state of `aggregate` in
-    /// `result_reg` (see [ast::SubqueryType::Array]).
+    /// The rows of a typed `ARRAY(subquery)`. Each row adds its one column's value to the
+    /// `aggregate` state in `result_reg` (see [ast::SubqueryType::Array]).
     ArraySubqueryResult {
         result_reg: usize,
         aggregate: Arc<crate::dialect::DialectAggregate>,
@@ -1086,9 +1084,8 @@ pub enum DistinctMethod {
         previous_key_reg: usize,
         has_previous_reg: usize,
     },
-    /// An ephemeral index of the keys that the statement saw. A dialect that
-    /// types uses it for keys which only its own comparison orders, because
-    /// a hash table hashes and compares keys with the rules of the engine.
+    /// An ephemeral index of the keys seen so far. A typed dialect uses it for keys that only
+    /// its own comparison orders, because a hash table uses SQLite's rules.
     Index {
         cursor_id: usize,
         record_reg: usize,
@@ -1158,7 +1155,7 @@ impl DistinctCtx {
                     dest: *has_previous_reg,
                 });
             }
-            // Opening an ephemeral index that is open removes its rows.
+            // Opening an ephemeral index that is already open clears it.
             DistinctMethod::Index {
                 cursor_id,
                 record_reg: _record_reg,
@@ -1251,8 +1248,7 @@ impl DistinctCtx {
     }
 }
 
-/// The ephemeral index of [DistinctMethod::Index] for keys that compare with
-/// `collations`.
+/// The ephemeral index of [DistinctMethod::Index] for keys with `collations`.
 fn distinct_keys_index(collations: &[CollationSeq]) -> Result<Arc<Index>> {
     Ok(Arc::new(Index {
         columns: collations
@@ -3578,9 +3574,8 @@ pub(super) fn query_output_columns(
     Ok((columns, column_types))
 }
 
-/// [query_output_columns] for result columns with `types`, the types that the
-/// typer of the statement gave them: each column has that type, and no type
-/// of the engine.
+/// [query_output_columns] for typed result columns. Each column has its typer type and
+/// no SQLite type.
 fn typed_query_output_columns(
     result_columns: &[ResultSetColumn],
     types: &[ast::ValueType],
@@ -3605,9 +3600,8 @@ fn typed_query_output_columns(
                 }
                 .map(String::from)
             })
-            // The parser of a dialect that types names each result column,
-            // and binding names the rest (result_column_name_from_subquery).
-            .expect("a result column of a dialect that types has a name");
+            // A typed dialect's parser or binding names each result column.
+            .expect("a typed result column has a name");
         let mut column = Column::new(
             name,
             String::new(),
@@ -3619,8 +3613,7 @@ fn typed_query_output_columns(
         );
         column.set_value_type(*value_type);
         columns.try_push(column)?;
-        // The engine's types are not the types of the dialect, so no engine
-        // rule may read one from this column.
+        // SQLite rules must not read a type from a typed column.
         column_types.try_push(ExprType::Unknown)?;
     }
     Ok((columns, column_types))
@@ -3744,12 +3737,8 @@ pub(super) fn naming_select(plan: &Plan) -> (&[ResultSetColumn], &TableReference
     }
 }
 
-/// The type that the typer of the statement gave each column of `columns`,
-/// the result columns of one query or of one statement. None when the
-/// columns have no types: the statement has no typer, and the rules of the
-/// engine type its results. A typer gives each result column its type
-/// ([crate::translate::typing::StatementTyping::finish_result_list]), so the
-/// columns have their types together or not at all.
+/// The typer's type of each result column, or None when the statement has no typer.
+/// A typer types all result columns at once, so either all have types or none do.
 pub(super) fn result_value_types(columns: &[ResultSetColumn]) -> Option<Vec<ast::ValueType>> {
     let typed = columns.first()?.value_type.is_some();
     assert!(

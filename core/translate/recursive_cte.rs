@@ -371,20 +371,16 @@ fn open_recursive_cte_cursors(
     })
 }
 
-/// How the rows of a recursive CTE compare by each result column in a dialect
-/// that types: with the equality of [crate::dialect::DialectTyper::key_order]
-/// for the type that the typer gave the column. UNION ALL compares no rows
-/// and has no keys.
+/// How the rows of a recursive CTE compare by each result column in a typed dialect: with the
+/// equality of each column's type. UNION ALL has no keys.
 fn typed_recursive_cte_keys(
     recursive_cte: &RecursiveCtePlan,
     types: &[crate::ast::ValueType],
     resolver: &Resolver,
 ) -> Result<Vec<CollationSeq>> {
     if recursive_cte.queue_order.is_some() {
-        // FIXME(pg-recursive-union): the ORDER BY of a recursive query is
-        // the order in which the engine takes the rows from its queue, as in
-        // SQLite. PostgreSQL has no such order: it refuses the clause
-        // (checkWellFormedRecursion).
+        // FIXME(pg-recursive-union): ORDER BY in a recursive query is SQLite's queue order.
+        // PostgreSQL refuses the clause.
         return Err(LimboError::NotSupported(
             "ORDER BY in a recursive query is not implemented".to_string(),
         ));

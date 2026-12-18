@@ -2562,20 +2562,9 @@ fn bind_insert_values(
                                 completion: crate::translate::expr::Completion::ByCaller,
                                 ..*scope
                             };
-                            // FIXME(pg-insert-row): PostgreSQL types the
-                            // whole row (transformExpressionList) before it
-                            // converts each value to its column
-                            // (transformInsertRow). So both nodes of $1 in
-                            // `VALUES ($1, $1)` into an integer and a text
-                            // column are unknown when they are converted,
-                            // and the second conversion gives 42P08
-                            // "inconsistent types deduced for parameter $1".
-                            // Here each value is bound and converted before
-                            // the next one is bound, so the second $1 is
-                            // already an integer, which converts to text. Two
-                            // passes over the row, first binding and then
-                            // converting, replace this loop for a dialect
-                            // that types.
+                            // FIXME(pg-insert-row): PostgreSQL types the whole row before
+                            // converting, so `VALUES ($1, $1)` into int and text columns gives
+                            // 42P08. Bind the whole row first, then convert.
                             for row in values_expr.iter_mut() {
                                 for (position, expr) in row.iter_mut().enumerate() {
                                     bind_and_rewrite_expr(
@@ -2584,9 +2573,7 @@ fn bind_insert_values(
                                         &value_scope,
                                         resolver,
                                     )?;
-                                    // PostgreSQL converts each value of the
-                                    // row to its target column
-                                    // (transformInsertRow).
+                                    // Convert each value to its target column's type.
                                     resolver.typing.assign_insert_value(
                                         expr,
                                         || insert_target_column(table, columns, position),

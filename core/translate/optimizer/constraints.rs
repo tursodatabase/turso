@@ -270,12 +270,8 @@ impl Constraint {
         let col = columns.get(pos).unwrap_or_else(|| {
             unreachable!("constraint table_col_pos {pos} out of bounds for {columns:?}")
         });
-        // FIXME(pg-opfamily): a table, a subquery or a view of a dialect that
-        // types gets no temporary index. The index would hold each column
-        // that the statement reads, and a column whose type has no order has
-        // no place in a key of the engine. PostgreSQL joins on a column with
-        // no index with a hash or a merge of the operator family of the join
-        // operator (pg_amop).
+        // FIXME(pg-opfamily): typed tables, subqueries and views get no temporary index, because
+        // a column whose type has no order cannot be a key. PostgreSQL uses a hash or merge join.
         if col.value_type().is_some() {
             return false;
         }
@@ -614,15 +610,10 @@ pub(super) fn add_implied_column_equalities(
         ) else {
             continue;
         };
-        // FIXME(pg-opfamily): a comparison of a statement with a typer is a
-        // typed node, which this pass does not read. Two typed columns that
-        // are equal to a third are equal only when the two `=` operators are
-        // members of one operator family, and the derived comparison is the
-        // operator of DialectTyper::family_operator for the two types
-        // (PostgreSQL's EquivalenceClass). Without it the planner loses the
-        // join orders that need the derived equality.
+        // FIXME(pg-opfamily): this pass does not read typed comparisons, so the planner cannot
+        // derive `a = c` from `a = b` and `b = c` (PostgreSQL's EquivalenceClass).
         resolver.typing.assert_untyped(
-            "a comparison of a statement with a typer is a typed node, not a comparison node of the engine",
+            "a typed statement's comparison is a typed node, not an SQLite comparison node",
         );
         if operator.as_ast_operator() != Some(ast::Operator::Equals) {
             continue;
@@ -958,8 +949,7 @@ pub fn table_constraints_from_where_clause(
                     BinaryExprSide::Lhs,
                 ),
             ] {
-                // A search reads the key under a node that changes no
-                // stored value.
+                // A search reads the key under a node that does not change the stored value.
                 let constrained = key_operand(constrained, resolver.catalog.typer_if_any());
                 let (table_col_pos, expr, is_rowid, table_column, index) = match constrained {
                     ast::Expr::Column {
@@ -1082,8 +1072,7 @@ pub fn table_constraints_from_where_clause(
             // the term constrains no column of this table.
             comparison.collation(&context, &mut term_collations[i])?;
 
-            // A search reads the key under a node that changes no stored
-            // value.
+            // A search reads the key under a node that does not change the stored value.
             let lhs = key_operand(comparison.lhs, resolver.catalog.typer_if_any());
             if let Some((table_col_pos, is_rowid)) =
                 in_operand_column(lhs, table_reference.internal_id, rowid_alias_column)
@@ -1096,8 +1085,7 @@ pub fn table_constraints_from_where_clause(
                     .and_then(|key_use| match key_use.operator.as_ast_operator() {
                         Some(ast::Operator::Equals) => Some((key_use, false)),
                         Some(ast::Operator::NotEquals) => Some((key_use, true)),
-                        // A list of a dialect can test another operator
-                        // with each value. A search has no use for it.
+                        // A typed list can test another operator. A search cannot use it.
                         _ => None,
                     });
                 if let Some((key_use, not)) = in_test {
@@ -1352,12 +1340,9 @@ pub fn table_constraints_from_where_clause(
     Ok(cs)
 }
 
-/// The position of the key expression of `index` that is a relabel node
-/// over a value that `is_key` accepts, when the node changes no stored
-/// value. The constraint has its key without such a node ([key_operand]),
-/// and the key of the index holds the same stored value with the node and
-/// without it. PostgreSQL ignores the node on the key of an index as on the
-/// operand of a term (match_index_to_operand).
+/// The position of the index key expression that is a relabel node over a value that
+/// `is_key` accepts, when the node does not change the stored value. As in PostgreSQL,
+/// the node is ignored on both the index key and the term operand ([key_operand]).
 fn relabeled_key_position(
     index: &Index,
     typer: Option<&dyn crate::dialect::DialectTyper>,

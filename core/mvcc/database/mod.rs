@@ -229,12 +229,9 @@ impl SortableIndexKey {
         for info in self.metadata.key_info.iter() {
             match &info.collation {
                 CollationSeq::Text(_) | CollationSeq::Type(_) => {}
-                // FIXME(pg-opfamily): the skip list of the keys of an index
-                // compares its keys through `Ord`, which cannot give the
-                // error of a comparison function of a dialect to the
-                // statement. So it takes only a key whose comparison the
-                // dialect calls total. A key with a comparison that can
-                // fail needs a list with a comparison that can fail.
+                // FIXME(pg-opfamily): the index skip list compares keys with `Ord`, which cannot
+                // fail. So it takes only typed keys with a total comparison. Other keys need a
+                // list whose comparison can fail.
                 CollationSeq::Dialect(ordering) if ordering.is_total() => {}
                 CollationSeq::Dialect(_) => {
                     return Err(crate::translate::collate::engine_cannot_compare());

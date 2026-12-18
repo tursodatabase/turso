@@ -425,17 +425,10 @@ pub(super) fn translate_create_index(
     Ok(())
 }
 
-/// Fails when the engine cannot order the key column `key` of an index of
-/// `table` as a dialect that types does. `bound` is the bound expression of
-/// the key. CREATE INDEX calls this for a new index, and the schema calls it
-/// when it binds the expressions of a stored index, because the key of an
-/// index that passes is in the engine's order
-/// ([resolve_sorted_columns_with_catalog]).
-// FIXME(pg-opfamily): an expression key is in the order in which the engine
-// compares the stored values. PostgreSQL orders it with the comparison
-// function of the default btree operator class of its type (pg_opclass,
-// pg_amproc), as it orders a column key. The index would have to keep the
-// type of the expression, which only a bound statement has.
+/// Fails when the engine cannot order the expression key `key` of an index on `table` the
+/// way the typed dialect does. `bound` is the bound key expression.
+// FIXME(pg-opfamily): an expression key is in stored-value order. PostgreSQL orders it with
+// its type's default btree comparison function. The index would need to keep the type.
 pub(crate) fn check_typed_index_key(
     key: &IndexColumn,
     bound: Option<&Expr>,
@@ -443,11 +436,10 @@ pub(crate) fn check_typed_index_key(
     resolver: &Resolver,
 ) -> crate::Result<()> {
     if key.expression().is_none() {
-        // check_index_key_column checks the type of the column.
+        // check_index_key_column checks the column's type.
         return Ok(());
     }
-    // An engine statement, such as the copy of a schema, binds no key. The
-    // schema binds and checks the key when it reads the copy.
+    // An internal statement, such as a schema copy, binds no key. The schema checks it on read.
     let Some(bound) = bound else {
         return Ok(());
     };
@@ -473,8 +465,7 @@ pub(crate) fn check_typed_index_key(
 /// - a column that `Schema::check_column_can_be_key` refuses
 ///
 /// CREATE INDEX and ALTER TABLE ADD CONSTRAINT UNIQUE call this function, so
-/// that they accept the same columns. `mvcc` is as in
-/// [check_index_key_column_type].
+/// that they accept the same columns. `mvcc`: as in [check_index_key_column_type].
 pub(super) fn check_index_key_column(
     column: &Column,
     resolver: &Resolver,
@@ -486,10 +477,8 @@ pub(super) fn check_index_key_column(
 }
 
 /// Fails when the dialect does not index values of the type of the table
-/// column `column`, or when the index of the database cannot keep keys in
-/// the order of the type. CREATE TABLE calls this for the columns of its
-/// UNIQUE and PRIMARY KEY constraints, because each of these constraints
-/// gets an index. `mvcc` says that the database is in the MVCC journal mode.
+/// column `column`, or when the index cannot keep keys in the type's order.
+/// - `mvcc`: the database is in MVCC journal mode.
 pub(super) fn check_index_key_column_type(
     column: &Column,
     resolver: &Resolver,
@@ -500,30 +489,20 @@ pub(super) fn check_index_key_column_type(
         // Only a table of the engine has such a column in a database of a
         // dialect that types, and no statement of the dialect can name one
         // as the table of an index or of a constraint.
-        resolver.typing.assert_untyped(
-            "a statement with a typer makes an index key only on a column with a type of its dialect",
-        );
+        resolver
+            .typing
+            .assert_untyped("a typed statement makes index keys only on typed columns");
         return Ok(());
     }
-    // An index orders the keys of a column with a type of the dialect as
-    // PostgreSQL does: with the comparison function of the default btree
-    // operator class of the type (pg_opclass, pg_amproc), which
-    // [crate::dialect::DialectTyper::key_order] gives. A type with no such
-    // function cannot be a key.
+    // A typed key orders with its type's default btree comparison function
+    // ([crate::dialect::DialectTyper::key_order]). A type without one cannot be a key.
     let order = column.key_collation(
         resolver.catalog.typer_if_any(),
         crate::dialect::KeyNeed::Order,
     )?;
-    // FIXME(pg-opfamily): the MVCC store keeps the new keys of an index in a
-    // list whose comparison cannot fail, so it takes a key of a dialect only
-    // when the dialect calls its comparison function total
-    // ([crate::dialect::ComparisonCode::total]). The store refuses each
-    // other key when a statement makes it. This check refuses the key when
-    // the statement defines it, so that no table accepts a constraint and
-    // then refuses each row. PostgreSQL indexes each type that has a btree
-    // operator class, because its btree gives the error of a comparison to
-    // the statement. A list of index keys whose comparison can fail
-    // replaces both checks.
+    // FIXME(pg-opfamily): the MVCC index store cannot handle a comparison that fails, so we
+    // refuse a typed key unless its comparison is total ([crate::dialect::ComparisonCode::total]).
+    // PostgreSQL indexes any type with a btree opclass. An MVCC store that can fail fixes this.
     if mvcc && matches!(&order, CollationSeq::Dialect(ordering) if !ordering.is_total()) {
         return Err(crate::translate::collate::engine_cannot_compare());
     }
@@ -1255,11 +1234,8 @@ fn resolve_sorted_columns_with_catalog(
             }
         } else {
             let collation = if dialect.typer(Some(schema)).is_some() {
-                // Only the typer knows the type of an expression of a dialect
-                // that types, and it types a bound expression. Each place
-                // that binds the key ([check_typed_index_key]) accepts only a
-                // type whose order is the engine's order of the stored
-                // values, so that is the order of the key.
+                // Only the typer knows an expression's type. [check_typed_index_key] accepts only
+                // keys that order as stored values, so BINARY is correct.
                 CollationSeq::BINARY
             } else {
                 let ty = expression_type(

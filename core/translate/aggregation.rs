@@ -623,8 +623,8 @@ pub(crate) fn open_aggregate_sorter(
         tables,
         resolver,
     )?;
-    // SQLite keeps the last of the rows with equal DISTINCT keys. An aggregate
-    // of a dialect that types keeps the first, as PostgreSQL does.
+    // SQLite keeps the last row with equal DISTINCT keys. A typed aggregate keeps the first, like
+    // PostgreSQL.
     let keeps_last_duplicate =
         aggregate.distinct_uses_order_key() && !matches!(aggregate.func, AggFunc::Dialect(_));
     data.order_collations_nulls.try_push((
@@ -860,10 +860,8 @@ pub fn translate_aggregation_step(
     Ok(target_register)
 }
 
-/// The first of `argc` registers that are next to each other and hold the
-/// arguments of an aggregate. AggStep reads the registers from it, but
-/// AggArgumentSource::translate can return the register of an equal constant
-/// that the statement loaded earlier, so each argument gets its own register.
+/// Puts the `argc` aggregate arguments in consecutive registers for AggStep. The argument
+/// translation can reuse an earlier constant's register, so each argument gets its own register.
 fn contiguous_arguments(
     program: &mut ProgramBuilder,
     referenced_tables: &TableReferences,

@@ -209,13 +209,12 @@ impl<'a> TypeEnv<'a> {
         }
     }
 
-    /// The typer of the dialect for the schema of the expression, for code
-    /// that holds a typed node: only a dialect with a typer makes one.
+    /// The dialect typer, for code that holds a typed node.
     #[track_caller]
     pub(super) fn typer(&self) -> &dyn crate::dialect::DialectTyper {
         self.dialect()
             .typer(Some(self.schema()))
-            .expect("only a dialect with a typer has typed nodes")
+            .expect("only a typed dialect has typed nodes")
     }
 
     /// The function with this name and number of arguments, if there is one.

@@ -925,8 +925,8 @@ fn exprs_match(
     }
 }
 
-/// Whether the typed nodes `typed1` and `typed2` are the same node and their
-/// sub-expressions match as [exprs_match] says.
+/// Whether `typed1` and `typed2` are the same node and their sub-expressions match
+/// ([exprs_match]).
 fn typed_nodes_match(
     typed1: &ast::Typed,
     typed2: &ast::Typed,

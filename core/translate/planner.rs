@@ -48,7 +48,7 @@ pub(crate) fn add_aggregate(
             ..
         } = &**typed
         else {
-            unreachable!("an aggregate call of a dialect that types is an Aggregate node");
+            unreachable!("a typed aggregate call is an Aggregate node");
         };
         if aggs
             .iter()
@@ -630,8 +630,7 @@ pub(super) fn parse_where(
     if let Some(mut where_expr) = where_clause {
         // BETWEEN is rewritten to binary terms here so each side can be
         // considered independently by constraint extraction and range planning.
-        // The typer of a dialect that types writes the two comparisons of a
-        // BETWEEN itself (transformAExprBetween in PostgreSQL).
+        // A typed dialect's typer writes the two BETWEEN comparisons itself.
         if !resolver.typing.is_typed() {
             rewrite_between_exprs(&mut where_expr, Some(resolver))?;
         }

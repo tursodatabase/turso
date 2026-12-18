@@ -32,10 +32,8 @@ pub enum CollationSeq {
     /// decides how every pair of values compares. A comparison gets it when an
     /// operand's type has an order.
     Type(TypeOrdering),
-    /// The order of a type of a dialect that types, which the engine cannot
-    /// compute: the comparison function of the dialect decides how two keys
-    /// that are not NULL compare. The comparison can fail, so a place that
-    /// compares such keys uses [Self::try_compare].
+    /// A typed dialect's order. The dialect's comparison function compares two non-NULL keys.
+    /// The comparison can fail, so use [Self::try_compare].
     Dialect(Arc<DialectOrdering>),
 }
 
@@ -106,7 +104,7 @@ impl CollationSeq {
             Self::Type(ordering) => ordering.name().to_string(),
             Self::Dialect(ordering) => {
                 let function = ordering.order.compare;
-                let function = function.expect("an order of a dialect has a comparison function");
+                let function = function.expect("a dialect order has a comparison function");
                 format!("function {}", function.0)
             }
         }
@@ -114,8 +112,8 @@ impl CollationSeq {
 
     /// Orders two values. With a type's order, as the type orders them.
     /// Otherwise values of different kinds order as NULL, numbers, text,
-    /// blobs, and two texts compare with the text collation. Panics for the
-    /// order of a dialect: [Self::try_compare] compares such keys.
+    /// blobs, and two texts compare with the text collation.
+    /// Panics for a typed dialect's order. Use [Self::try_compare] for it.
     #[inline(always)]
     pub fn compare(&self, lhs: ValueRef, rhs: ValueRef) -> Ordering {
         match (self, lhs, rhs) {
@@ -125,7 +123,7 @@ impl CollationSeq {
             }
             (Self::Text(_), _, _) => lhs.cmp(&rhs),
             (Self::Dialect(_), _, _) => {
-                unreachable!("the comparison of a dialect can fail: see CollationSeq::try_compare")
+                unreachable!("a dialect comparison can fail: use CollationSeq::try_compare")
             }
         }
     }
@@ -148,7 +146,7 @@ impl CollationSeq {
             Self::Type(ordering) => return ordering.hash(value, hasher),
             Self::Text(collation) => collation,
             Self::Dialect(_) => {
-                unreachable!("no hash table has a key of a dialect: see CollationSeq::can_hash")
+                unreachable!("a hash table never has a dialect key: see CollationSeq::can_hash")
             }
         };
         const NULL_HASH: u8 = 0;
@@ -549,8 +547,7 @@ pub fn expr_collation(expr: &Expr, context: &ExprContext<'_, '_>) -> Result<Coll
     key_collation_for(expr, context, KeyNeed::Equality)
 }
 
-/// [expr_collation] for a key that the statement sorts: in a dialect that
-/// types, the type of the key must have an order.
+/// [expr_collation] for a sort key. In a typed dialect, the key's type must have an order.
 pub(super) fn sort_key_collation(
     expr: &Expr,
     context: &ExprContext<'_, '_>,
@@ -650,12 +647,8 @@ pub fn cast_compound_columns(
     Ok(())
 }
 
-/// [cast_compound_columns] in a dialect that types. The typer gives each
-/// column the common type of the arms, as PostgreSQL's
-/// transformSetOperationTree does for a tree of set operations that nests to
-/// the left: the common type of the first two arms, then of that type and the
-/// third arm, and so on. Each step converts every arm so far, so that all of
-/// them give the last type.
+/// [cast_compound_columns] for a typed dialect. Resolves the common type left to right:
+/// the first two arms, then that type and the third arm, and so on.
 pub(super) fn unify_compound_columns(
     left: &mut [(SelectPlan, ast::CompoundOperator)],
     right_most: &mut SelectPlan,
@@ -668,8 +661,7 @@ pub(super) fn unify_compound_columns(
         .map(|(select, _)| select)
         .chain([right_most])
         .collect();
-    // An arm keeps a column with no type until the set operation gives it
-    // one. A VALUES list completed its columns already.
+    // A VALUES arm already has its column types.
     for arm in arms.iter_mut().filter(|arm| arm.values.is_empty()) {
         let SelectPlan {
             result_columns,
@@ -685,7 +677,7 @@ pub(super) fn unify_compound_columns(
     let columns = arms[0].result_columns.len();
     for column in 0..columns {
         let mut common = None;
-        // The types of the column in which an operator removes duplicates.
+        // The column types at the operators that remove duplicates.
         let mut key_types: Vec<ast::ValueType> = Vec::new();
         for last in 1..arms.len() {
             let place = unify_place(operators[last - 1]);
@@ -701,13 +693,9 @@ pub(super) fn unify_compound_columns(
             common = Some(ty);
         }
         let common = common.expect("a set operation has two arms or more");
-        // FIXME(pg-setop-tree): PostgreSQL removes the duplicates of each
-        // operation in the type that the column has at that operation, and
-        // converts the rows that are left to the type of a later operation
-        // (generate_setop_tlist). The engine converts each arm to the last
-        // type first, and two values that differ can convert to one value:
-        // `bigint UNION bigint UNION ALL double precision`. A plan that keeps
-        // each operation as a node with its own column types replaces this.
+        // FIXME(pg-setop-tree): PostgreSQL removes duplicates in each operation's own column type.
+        // We convert every arm to the last type first, so two different values can become equal:
+        // `bigint UNION bigint UNION ALL double precision`. A plan node per operation fixes this.
         if key_types
             .iter()
             .any(|key| (key.ty.id, key.collation) != (common.ty.id, common.collation))
@@ -724,8 +712,7 @@ pub(super) fn unify_compound_columns(
     Ok(())
 }
 
-/// The place of [crate::dialect::StatementTyper::unify] for the inputs of the
-/// set operation `operator`.
+/// The [crate::dialect::StatementTyper::unify] place for the inputs of `operator`.
 pub(super) fn unify_place(operator: ast::CompoundOperator) -> crate::dialect::UnifyPlace {
     use crate::dialect::UnifyPlace;
     match operator {
@@ -736,10 +723,8 @@ pub(super) fn unify_place(operator: ast::CompoundOperator) -> crate::dialect::Un
     }
 }
 
-/// Adds the expressions that give column `column` of `select` its values to
-/// `inputs`, the inputs of [crate::dialect::StatementTyper::unify] for the
-/// column of a set operation, and the tables of each of them to `tables`. A
-/// VALUES list gives the value of each of its rows.
+/// Adds the expressions that give column `column` of `select` its values to `inputs`, and
+/// their tables to `tables`. A VALUES list adds the value of each row.
 pub(super) fn push_column_inputs<'a>(
     select: &'a mut SelectPlan,
     column: usize,
@@ -856,11 +841,9 @@ pub(crate) fn first_text_collation<'a, 'c, 's: 'c>(
     Ok(TextCollation::Binary)
 }
 
-/// How keys of type `ty` of a dialect that types compare with each other: as
-/// the engine compares the stored values when the dialect says that this is
-/// the order of the type ([crate::dialect::KeyOrder::engine_order]), else with
-/// the comparison function of the type. Fails when the type has no order
-/// that `need` asks for.
+/// How keys of the typed dialect type `ty` compare: as stored values when
+/// [crate::dialect::KeyOrder::engine_order] says so, else with the type's comparison
+/// function. Fails when the type has no order that `need` asks for.
 pub(crate) fn dialect_key_collation(
     typer: &dyn crate::dialect::DialectTyper,
     ty: ast::ValueType,
@@ -869,8 +852,7 @@ pub(crate) fn dialect_key_collation(
     key_order_collation(typer, ty, typer.key_order(ty, need)?)
 }
 
-/// [dialect_key_collation] for keys of type `ty` whose order the dialect
-/// gave as `order`.
+/// [dialect_key_collation] for a type whose order the dialect already gave as `order`.
 pub(super) fn key_order_collation(
     typer: &dyn crate::dialect::DialectTyper,
     ty: ast::ValueType,
@@ -879,25 +861,16 @@ pub(super) fn key_order_collation(
     if order.engine_order {
         return Ok(CollationSeq::BINARY);
     }
-    // FIXME(pg-hash-opclass): a type with equality and no order (a hash
-    // operator class and no btree operator class, such as xid in PostgreSQL)
-    // is grouped by its hash and equality functions in PostgreSQL. The engine
-    // finds equal keys only through an order.
+    // FIXME(pg-hash-opclass): PostgreSQL groups a type that has equality but no order (such as
+    // xid) with its hash functions. We find equal keys only through an order.
     DialectOrdering::new(typer, ty, order)?
         .map(|ordering| CollationSeq::Dialect(Arc::new(ordering)))
         .ok_or_else(engine_cannot_compare)
 }
 
-/// The collation with which the engine compares `keys` with each other in a
-/// dialect that types, or None in a dialect that does not type. The engine
-/// compares two stored values with its own rule only when the dialect says
-/// that this rule is the order of their type
-/// ([crate::dialect::KeyOrder::engine_order]). Fails for each other key.
-// FIXME(pg-opfamily): this hand-codes the choice that PostgreSQL makes from
-// pg_amop and pg_amproc for each sort, group and index key: it accepts only
-// keys of one type whose default operator class orders as the engine does. A
-// caller that can compare with the comparison function of
-// [crate::dialect::DialectTyper::key_order] must not ask this function.
+/// The collation for `keys` in a typed dialect, or None in SQLite. Fails unless they order as
+/// stored values.
+// FIXME(pg-opfamily): hand-codes PostgreSQL's pg_amop and pg_amproc choice for these keys.
 fn engine_order_of_typed_keys<'a, 'c, 's: 'c, C: Borrow<ExprContext<'c, 's>>>(
     keys: impl IntoIterator<Item = (&'a Expr, C)>,
     need: KeyNeed,
@@ -919,10 +892,8 @@ fn engine_order_of_typed_keys<'a, 'c, 's: 'c, C: Borrow<ExprContext<'c, 's>>>(
     }
 }
 
-/// The collation with which the engine compares keys of type `ty` of a
-/// dialect that types: the comparison of the stored values, byte by byte for
-/// a text, when the dialect says that it is the order of the type. Fails
-/// for each other type, and when the type has no order that `need` asks for.
+/// The collation for keys of the typed dialect type `ty` when they order as stored values
+/// (text byte by byte). Fails for other types and when the type has no order.
 pub(super) fn engine_order_collation(
     typer: &dyn crate::dialect::DialectTyper,
     ty: ast::ValueType,
@@ -934,8 +905,7 @@ pub(super) fn engine_order_collation(
     Err(engine_cannot_compare())
 }
 
-/// The error of a statement of a dialect that types that needs a comparison
-/// of keys that the engine cannot make as the dialect does.
+/// The error for a key that the engine cannot compare the way the typed dialect does.
 pub(crate) fn engine_cannot_compare() -> LimboError {
     LimboError::NotSupported("a key that the engine cannot compare as the dialect does".to_string())
 }

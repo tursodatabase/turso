@@ -166,8 +166,7 @@ pub fn translate(
         stmt => translate_statement(stmt, &mut resolver, &mut program, &connection, input)?,
     }
 
-    // Every expression of the statement is typed, so each parameter has the
-    // type that its first use gave it.
+    // Everything is typed now, so each parameter has the type of its first use.
     resolver.typing.finish_statement(&mut program.parameters)?;
 
     let required_permissions = resolver.required_permissions.take();
@@ -710,9 +709,8 @@ fn translate_statement(
     }
 
     match plan::result_value_types(&program.result_columns) {
-        // The typer gave each result column its type. Such a column leaves
-        // in the stored form of its type, and the frontend converts it for
-        // the client: the engine does not decode its arrays.
+        // Typed result columns leave in their type's stored form, and the frontend converts them
+        // for the client. The engine does not decode their arrays.
         Some(types) => {
             program.result_column_types =
                 Some(result_column_types::typed_result_column_types(&types));
@@ -722,8 +720,7 @@ fn translate_statement(
                 .typing
                 .assert_engine_types_results(&program.result_columns);
             if !program.flags.reads_stored_values() {
-                // Only a compound SELECT has branches. The result columns of
-                // any other statement are its only branch, which needs no list.
+                // Only a compound SELECT has branches.
                 program.result_array_decode = if program.result_column_branches.is_empty() {
                     result_row::array_decode_for_results(
                         &[program.result_columns.as_slice()],

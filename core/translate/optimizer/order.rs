@@ -69,9 +69,8 @@ pub enum OrderTargetPurpose {
 }
 
 impl OrderTargetPurpose {
-    /// What a dialect that types must have for the type of each key of the
-    /// target. Only an ORDER BY needs an order of the type. Each other
-    /// purpose needs rows with equal keys next to each other.
+    /// What a typed dialect needs of each key's type. ORDER BY needs an order. The other purposes
+    /// need only equal keys next to each other.
     pub(super) fn key_need(&self) -> KeyNeed {
         match self {
             OrderTargetPurpose::EliminatesSort(EliminatesSortBy::Order) => KeyNeed::Order,
@@ -108,7 +107,7 @@ impl OrderTarget {
         let mut cols = Vec::new();
         for (expr, order, nulls) in list {
             let context = ExprContext::new(Some(tables), resolver);
-            // A dialect that types gives the error of a type with no order.
+            // A typed dialect fails for a type with no order.
             let collation = match purpose.key_need() {
                 KeyNeed::Order => context.sort_key_collation(expr)?,
                 KeyNeed::Equality => context.expr_collation(expr)?,
@@ -516,8 +515,7 @@ fn access_method_emits_unique_order_prefix(
 /// 2. GROUP BY keys (we always use a sorter, never hashing - FOR NOW).
 /// 3. A simple single-source finalized scan whose output order is already known.
 ///
-/// `need` is what the target needs of the type of each key in a dialect that
-/// types ([OrderTargetPurpose::key_need]).
+/// - `need`: what each key's type must have in a typed dialect ([OrderTargetPurpose::key_need]).
 pub(super) fn subquery_intrinsic_order_consumed(
     table_id: TableInternalId,
     subquery: &FromClauseSubquery,
@@ -578,9 +576,9 @@ pub(super) fn subquery_intrinsic_order_consumed(
 }
 
 /// Build a `ColumnOrder` list from expressions and sort directions by mapping
-/// each expression to a result column position. `need` is what the subquery
-/// needed of the type of each of these keys when it put its rows in this
-/// order: an order for its ORDER BY, equality for its GROUP BY.
+/// each expression to a result column position.
+/// - `need`: what the subquery needed of each key's type, an order for ORDER BY and equality for
+///   GROUP BY.
 fn build_intrinsic_order(
     table_id: TableInternalId,
     select_plan: &crate::translate::plan::SelectPlan,

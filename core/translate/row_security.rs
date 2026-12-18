@@ -520,17 +520,9 @@ fn bind_policy_expr(
     Ok(expr)
 }
 
-/// Binds the value of each `(SELECT value)` of `expr`, a part of a policy
-/// condition of `table`, as the one column of a query. A value that reads a
-/// column of the row takes the place of its subquery, because it is computed
-/// for every row.
-///
-/// In a dialect that types, the typer of the expression around a subquery
-/// must know the type of the subquery, and it reads no subquery. So an
-/// [ast::Typed::ExecParam] of the type of the value stands in for the
-/// subquery while the expression around it is bound. Its register is the
-/// position of the subquery in `typed_selects`.
-/// [put_back_scalar_selects] puts the subquery back.
+/// Binds each `(SELECT value)` in `expr`, part of a policy condition of `table`. In a typed
+/// dialect, a typed [ast::Typed::ExecParam] stands in for each subquery until
+/// [put_back_scalar_selects].
 fn bind_scalar_selects(
     expr: &mut ast::Expr,
     table: &JoinedTable,
@@ -552,8 +544,7 @@ fn bind_scalar_selects(
             resolver,
         )?;
         if reads_a_column(value)? {
-            // The stand-ins in the value stay until the expression around
-            // the value is bound.
+            // The stand-ins stay until the surrounding expression is bound.
             *node = parenthesized(value.clone());
             return Ok(WalkControl::SkipChildren);
         }
@@ -572,10 +563,9 @@ fn bind_scalar_selects(
     Ok(())
 }
 
-/// Puts each subquery of `typed_selects` back in the place of its stand-in
-/// in `expr`, which is bound now (see [bind_scalar_selects]). The stand-in
-/// of the subquery at position `i` has the register `first + i`. The typer
-/// can copy an operand, so a subquery can have more than one stand-in.
+/// Puts each subquery of `typed_selects` back in place of its stand-ins in `expr`.
+/// The stand-in of subquery `i` has register `first + i`. The typer can copy an operand,
+/// so a subquery can have more than one stand-in.
 fn put_back_scalar_selects(
     expr: &mut ast::Expr,
     typed_selects: Vec<ast::Expr>,
@@ -624,8 +614,7 @@ fn compute_scalar_selects_once(
                 super::expr::translate_expr(program, None, value, register, resolver)
             })
         })?;
-        // In a dialect that types, the condition reads the register as a
-        // typed node, which keeps the type of the value.
+        // In a typed dialect, a typed node keeps the value's type.
         *expr = match value_type {
             Some(value_type) => ast::Expr::Typed(Box::new(ast::Typed::ExecParam {
                 register,

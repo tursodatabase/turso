@@ -64,8 +64,7 @@ pub fn translate_select(
     compile_query(query, resolver, program, connection)
 }
 
-/// Finds the column of the target table that the value at a position of a
-/// row of an INSERT is written to. None for a value with no column.
+/// Finds the target column of the INSERT value at a position. None for a value with no column.
 pub(super) type InsertTargetColumn<'a, 'c> = &'a dyn Fn(usize) -> Option<&'c Column>;
 
 /// A SELECT whose names are bound and whose execution plan is pending.
@@ -130,11 +129,8 @@ pub(super) fn assign_insert_source(
     typing: &crate::translate::typing::StatementTyping,
 ) -> Result<()> {
     let Plan::Select(select) = plan else {
-        // FIXME(pg-typer-hooks): PostgreSQL converts the columns of the
-        // source above the source query, which it reads as a subquery in
-        // FROM. The engine reads the rows of the source as they are, so a
-        // conversion of each arm of a set operation, after the operation,
-        // needs that subquery here.
+        // FIXME(pg-typer-hooks): PostgreSQL converts the source columns in a subquery above the
+        // set operation. We read the source rows as they are, so this needs that subquery.
         return Err(crate::dialect::typer::not_wired(
             "an INSERT whose source is a set operation",
         ));
@@ -161,8 +157,7 @@ pub(super) fn assign_insert_source(
         .as_ref()
         .is_some_and(|clauses| clauses.is_distinct())
     {
-        // FIXME(pg-typer-hooks): as for a set operation. A conversion of a
-        // result column here would run before DISTINCT compares the rows.
+        // FIXME(pg-typer-hooks): as for a set operation. Converting here runs before DISTINCT.
         return Err(crate::dialect::typer::not_wired(
             "an INSERT whose source is a SELECT DISTINCT",
         ));
@@ -380,14 +375,11 @@ pub(super) fn bind_select_arms(
             connection,
             is_insert_source,
         )?;
-        // A VALUES list completes its columns when it gives them their
-        // common type.
+        // A VALUES list already has its column types.
         if select.values.is_empty() {
             match &select.bound_clauses {
-                // plan_bound_select codes NULL for each part of these
-                // columns that is no window call. The typer completes the
-                // columns as the planner codes them, so that it checks no
-                // value that is never evaluated.
+                // The planner codes NULL for the parts of these columns that are not window calls.
+                // The typer must not check values that never run.
                 Some(clauses)
                     if clauses.columns_never_evaluated
                         && exists_drops_result_columns(
@@ -410,12 +402,8 @@ pub(super) fn bind_select_arms(
                         clauses.columns_as_written = columns_as_written.into_inner();
                     }
                 }
-                // PostgreSQL completes the result list after every clause of
-                // the query (resolveTargetListUnknowns at the end of
-                // transformSelectStmt). The source of an INSERT keeps a
-                // column with no type, which takes the type of its target
-                // column, and so does a term of a recursive CTE, whose
-                // columns take the common type of both terms.
+                // An INSERT source and a recursive CTE term keep untyped columns. They get
+                // their types later from the target column or from the other term.
                 _ => resolver.typing.finish_result_list(
                     &mut select.result_columns,
                     result_list_use,
@@ -1112,13 +1100,9 @@ fn bind_select_clauses(
             )
         })?;
 
-        // FIXME(pg-project-set): PostgreSQL runs the set-returning calls
-        // of a select list after it groups the rows, computes the
-        // aggregates and the window functions (grouping_planner,
-        // adjust_paths_for_srfs), and DISTINCT ON keeps one of the rows
-        // that they return. The scan of the call is a table of the join,
-        // which runs before these steps. A step as ProjectSet would replace
-        // this refusal.
+        // FIXME(pg-project-set): PostgreSQL runs set-returning calls in the select list after
+        // grouping, aggregates and windows. Our call scan is a join table that runs before them.
+        // A ProjectSet step would replace this refusal.
         if set_returning_scan.is_some()
             && (group_by.is_some()
                 || !query.aggregates.borrow().is_empty()
@@ -1508,9 +1492,7 @@ pub(super) fn plan_bound_select(
         // window calls stay. Every other part becomes NULL, and the
         // subqueries in it are removed below.
         for column in plan.result_columns.iter_mut() {
-            // The typer of a statement completed a typed column in this
-            // form when the names were bound (bind_select_arms), so the
-            // column stays as the typer wrote it.
+            // The typer already completed this column when it bound the names.
             if !matches!(column.expr, Expr::Typed(_)) {
                 keep_only_window_calls(&mut column.expr, &windows, |_| true)?;
             }
@@ -1626,8 +1608,7 @@ fn bind_result_columns(
                     Some(&mut plan.table_references),
                     &BindScope {
                         clause: SubqueryOrigin::SelectList,
-                        // The query completes its result list when all of
-                        // its clauses are bound.
+                        // The query completes its result list after all its clauses are bound.
                         completion: crate::translate::expr::Completion::ByCaller,
                         never_evaluated: bind_as_never_evaluated,
                         computes_aggregates: true,
@@ -1642,9 +1623,8 @@ fn bind_result_columns(
                 )?;
                 let scan = scope.query.and_then(|query| query.set_returning_scan.get());
                 if let Some(scan) = scan.filter(|_| scan_before.is_none()) {
-                    // FIXME(pg-project-set): see bind_set_returning_call. A
-                    // call inside an expression needs the value of the call
-                    // for each row that it returns.
+                    // FIXME(pg-project-set): see bind_set_returning_call. A call inside an
+                    // expression needs the call's value for each row it returns.
                     if !matches!(&*expr, ast::Expr::Column { table, .. } if *table == scan) {
                         return Err(crate::LimboError::NotSupported(
                             "a set-returning function inside an expression of a select list is not supported"
@@ -1975,10 +1955,8 @@ fn bind_values(
         connection,
     )?;
 
-    // The values of a column are one result, so the typer of the statement
-    // gives them one type. An INSERT converts each value to its target
-    // column (transformInsertRow in PostgreSQL), so its rows get no common
-    // type.
+    // A column's values get one common type. An INSERT converts each value to its target
+    // column instead.
     if !is_insert_source {
         resolver.typing.unify_values_columns(
             &mut values,
@@ -2067,8 +2045,7 @@ pub(crate) fn aggregate_call_name<'a>(expr: &'a ast::Expr, resolver: &Resolver) 
             filter_over,
             schema_expr: _schema_expr,
         } => (name, 0, filter_over, &[][..]),
-        // The typer of the dialect chose an aggregate function for the
-        // call. The node has the function and not its name.
+        // The typer chose an aggregate function. The node has the function, not its name.
         ast::Expr::Typed(typed) if matches!(**typed, ast::Typed::Aggregate { .. }) => {
             return Some("aggregate")
         }
@@ -2095,9 +2072,7 @@ fn validate_expr_correct_column_counts(
     dialect: &dyn crate::Dialect,
 ) -> Result<()> {
     for result_column in plan.result_columns.iter() {
-        // A row of a dialect that types is one value of a row type. The
-        // typer decides if a result column can be one when it completes
-        // the result list, after this check.
+        // In a typed dialect a row is one value of a row type. The typer checks it later.
         if let ast::Expr::Typed(typed) = &result_column.expr {
             if let ast::Typed::Row { .. } = typed.as_ref() {
                 continue;
@@ -2224,12 +2199,8 @@ fn bind_sort_term(
     )
 }
 
-/// Completes the copy of a result column that a column number in ORDER BY,
-/// DISTINCT ON or GROUP BY gave, as a term that names the alias of the
-/// column is completed. The query completes its result list only after
-/// every clause, so the copy has no collation yet. PostgreSQL uses the
-/// target entry itself as the sort key (findTargetlistEntrySQL92), and
-/// assigns its collation with the rest of the query.
+/// Completes a result column copied by a column number in ORDER BY, DISTINCT ON or GROUP BY,
+/// like a term that names the column's alias. The copy has no collation yet.
 fn complete_copy_of_result_column(
     expr: &mut ast::Expr,
     plan: &SelectPlan,
@@ -2259,8 +2230,8 @@ pub(crate) fn sort_term_is_name(expr: &ast::Expr, resolver: &Resolver) -> bool {
 pub(crate) struct ClauseNames<'a> {
     /// The result columns whose aliases the term can name.
     pub aliases: &'a [ResultSetColumn],
-    /// A term that names an alias is the result column, and not a copy of
-    /// its value. See [ResultAliases::WholeTerm].
+    /// A term that names an alias is the result column itself, not a copy.
+    /// See [ResultAliases::WholeTerm].
     alias_is_result_column: bool,
     /// The term cannot name the enclosing queries.
     pub hides_enclosing_queries: bool,
@@ -2962,11 +2933,8 @@ fn check_order_by_of_distinct_is_in_select_list(
     if !dialect.distinct_order_by_must_be_result_column() {
         return Ok(());
     }
-    // Each ORDER BY term is completed as a sort key, and the result list is
-    // completed only after every clause. transformDistinctClause makes a
-    // sort key of each result column too, so a result column is compared
-    // after it is completed the same way. Then the same expression has the
-    // same collation on both sides.
+    // Complete each result column as a sort key, like the ORDER BY terms, so that the same
+    // expression gets the same collation on both sides.
     let mut columns: Vec<ast::Expr> = plan.result_columns.iter().map(|c| c.expr.clone()).collect();
     for column in &mut columns {
         resolver.typing.finish(

@@ -3051,13 +3051,8 @@ impl Schema {
                 })?;
                 Ok(expr)
             };
-            // FIXME(pg-fmgr-sql): this binds a DEFAULT, with the bodies of
-            // the SQL functions that it calls, once and with no role.
-            // PostgreSQL parses the body of an SQL function as the caller at
-            // each call, so a body that names a schema without USAGE of the
-            // role of the INSERT fails with 42501 there and runs here. A
-            // DEFAULT that keeps the call, with the body bound for each
-            // statement, replaces this.
+            // FIXME(pg-fmgr-sql): binds a DEFAULT and its SQL function bodies once, with no role.
+            // PostgreSQL binds each body at each call, as the caller. Bind per statement instead.
             let bind_default = |expr: &Expr, column: &Column, name: &str| -> Result<Expr> {
                 let mut expr = expr.clone();
                 crate::translate::expr::bind_column_default(
@@ -4123,12 +4118,8 @@ impl Schema {
 
             let child_column = &child.columns[child_pos];
             let parent_is_rowid = parent_column.is_rowid_alias();
-            // The key is on the two columns. The columns of a table have the
-            // types of the typer of its dialect or none, and a key is
-            // between two tables of one database.
             let column = match (child_column.value_type(), parent_column.value_type()) {
-                // The typer decides the comparison, and the values of typed
-                // columns have no affinity.
+                // The typer decides the comparison. Typed columns have no affinity.
                 (Some(_), Some(_)) => ForeignKeyColumn {
                     child_pos,
                     parent: ParentKeyColumn {
@@ -6915,8 +6906,7 @@ pub fn create_table(
                 let mut order = SortOrder::Asc;
                 let mut unique = false;
                 let mut collation = None;
-                // Before the constraints: the type says who reads the
-                // COLLATE of the column.
+                // Before the constraints: the type decides who handles COLLATE.
                 let value_type = declared_value_type(
                     col_name.as_str(),
                     col_type.as_ref(),
@@ -7003,9 +6993,7 @@ pub fn create_table(
                                 constraint_name: c_def.name.as_ref().map(|n| n.as_str().to_owned()),
                             })?;
                         }
-                        // The typer read the collation with the type that it
-                        // gave the column (see declared_value_type), and the
-                        // engine's collations do not apply to such a column.
+                        // The typer already read the collation with the type.
                         ast::ColumnConstraint::Collate { .. } if value_type.is_some() => {}
                         ast::ColumnConstraint::Collate { ref collation_name } => {
                             let collation_seq = TextCollation::new(collation_name.as_str())?;
@@ -7734,25 +7722,18 @@ pub struct Column {
     explicit_notnull: bool,
     /// ON CONFLICT clause for NOT NULL constraint on this column.
     pub notnull_conflict_clause: Option<ResolveType>,
-    /// The type and the collation that the dialect gives the column
-    /// (pg_attribute.atttypid, atttypmod and attcollation in PostgreSQL).
-    /// None in a dialect that does not type, and for a column that the
-    /// dialect has no type for, such as a column of a virtual table of the
-    /// engine.
+    /// The column's type and collation in a typed dialect. None in SQLite, and for a column
+    /// that the typer cannot type, such as a column of a SQLite virtual table.
     value_type: Option<ast::ValueType>,
 }
 
-/// What the dialect decides for a declared column. The typer of the dialect
-/// gives the column its type, and `search_order` is the order of the
-/// namespaces in which the typer looks up a type name without a namespace
-/// ([crate::dialect::DialectTyper::type_of_declaration]).
+/// What a typed dialect needs to resolve a declared column type.
 #[derive(Clone, Copy)]
 pub struct ColumnTyping<'a> {
-    /// None for a dialect with no typer: its columns get no type of a
-    /// dialect.
+    /// None in a dialect without a typer.
     pub typer: Option<&'a dyn crate::dialect::DialectTyper>,
     pub search_order: &'a [NamespaceRef],
-    /// The role whose USAGE a type name with a namespace needs.
+    /// The role that needs USAGE on the schema of a qualified type name.
     pub usage_role: &'a crate::UsageRole,
     /// [crate::dialect::Dialect::primary_key_implies_not_null] of the
     /// dialect that the definition is written in. False for a table of the
@@ -7771,16 +7752,14 @@ fn primary_key_is_row_id(
 ) -> Result<bool> {
     match value_type {
         Some(value_type) => typer
-            .expect("a column with a type of a dialect has the typer of the dialect")
+            .expect("a typed column has a typer")
             .primary_key_is_row_id(value_type),
         None => Ok(written_type.is_some_and(is_rowid_alias_type)),
     }
 }
 
-/// The type that `typing` gives a column that is declared with `col_type`
-/// and `constraints`, or None in a dialect with no typer.
-/// `in_strict_table` says whether the column is in a STRICT table. A column
-/// of a STRICT table gets no type from a typer: with a typer, it is an error.
+/// The type that the typer gives a declared column, or None without a typer.
+/// Typed dialects cannot have STRICT tables, so a STRICT table with a typer is an error.
 fn declared_value_type(
     column: &str,
     col_type: Option<&ast::Type>,
@@ -7791,10 +7770,7 @@ fn declared_value_type(
     let Some(typer) = typing.typer else {
         return Ok(None);
     };
-    // STRICT is the type check of the engine. A column with a type of a
-    // typer has the type check of the typer, and the code that writes a
-    // STRICT table has no rule for the types of a typer
-    // (emit_input_conversion).
+    // STRICT is a SQLite feature. It knows nothing of the typer's types.
     if in_strict_table {
         return Err(LimboError::NotSupported(
             "a STRICT table with columns that have the types of the dialect".to_string(),
@@ -7971,15 +7947,12 @@ impl Column {
         }
     }
 
-    /// The type and the collation that the dialect gives the column, or None
-    /// when it gives none.
+    /// The column's type and collation in a typed dialect.
     pub fn value_type(&self) -> Option<ast::ValueType> {
         self.value_type
     }
 
-    /// Gives the column the type `value_type` of a dialect that types. The
-    /// dialect converts each value before the engine stores or compares it,
-    /// so the column has no affinity.
+    /// Gives the column a typed dialect's type. The column then has no affinity.
     pub(crate) fn set_value_type(&mut self, value_type: ast::ValueType) {
         self.value_type = Some(value_type);
         self.override_affinity(Affinity::Blob);
@@ -8003,8 +7976,7 @@ impl Column {
         };
         let mut primary_key_order = SortOrder::Asc;
         let mut collation = None;
-        // Before the constraints: the type says who reads the COLLATE of the
-        // column.
+        // Before the constraints: the type decides who handles COLLATE.
         let value_type = declared_value_type(
             name,
             value.col_type.as_ref(),
@@ -8036,8 +8008,7 @@ impl Column {
                         translate_ident_to_string_literal(expr).unwrap_or_else(|| expr.clone()),
                     );
                 }
-                // As in create_table, the typer read the collation of a
-                // column that it gave a type.
+                // The typer already read the collation, as in create_table.
                 ast::ColumnConstraint::Collate { .. } if value_type.is_some() => {}
                 ast::ColumnConstraint::Collate { collation_name } => {
                     let collation_seq = TextCollation::new(collation_name.as_str())?;
@@ -8326,24 +8297,17 @@ impl Column {
     /// it has one, otherwise the declared collation, BINARY when none.
     #[inline]
     pub fn collation(&self) -> CollationSeq {
-        // The order of a column of a dialect that types is in its type, and
-        // only the dialect knows it.
         turso_assert!(
             self.value_type.is_none(),
-            "Column::key_collation gives the order of a column of a dialect that types"
+            "use Column::key_collation for a typed column's order"
         );
         match self.type_ordering.clone() {
             Some(ordering) => CollationSeq::Type(ordering),
             None => CollationSeq::Text(self.collation.unwrap_or(TextCollation::Binary)),
         }
     }
-    /// [Self::collation] for a column of each dialect, for a key with the
-    /// need `need`. In a dialect that types, keys on the column compare in
-    /// the order of its type: with the
-    /// comparison function that `typer` gives for it, or as the engine
-    /// compares the stored values when `typer` says that this is the same
-    /// order. Fails when the type has no order. `typer` is the typer of the
-    /// dialect of the table, which a column with a type has.
+    /// [Self::collation] for an index or sort key. A typed column compares in its type's order,
+    /// as `typer` says. Fails when the type has no order.
     pub(crate) fn key_collation(
         &self,
         typer: Option<&dyn crate::dialect::DialectTyper>,
@@ -8351,7 +8315,7 @@ impl Column {
     ) -> Result<CollationSeq> {
         match self.value_type {
             Some(ty) => crate::translate::collate::dialect_key_collation(
-                typer.expect("a column with a type of a dialect has the typer of the dialect"),
+                typer.expect("a typed column has a typer"),
                 ty,
                 need,
             ),
@@ -8444,17 +8408,14 @@ impl Column {
     pub fn set_hidden(&mut self, v: bool) {
         self.info.set_hidden(v)
     }
-    /// Whether the type that the column declares is written as an array,
-    /// such as `INTEGER[]`. To ask what the column stores, use
-    /// [Self::is_engine_array].
+    /// Whether the declared type is written as an array, such as `INTEGER[]`.
+    /// For what the column stores, use [Self::is_engine_array].
     #[inline]
     pub fn is_array(&self) -> bool {
         self.info.is_array()
     }
-    /// Whether the column stores an array of the engine: a record blob that
-    /// ArrayEncode writes and ArrayDecode reads. A column with a type of a
-    /// dialect is never one. Its type says what it stores, and the functions
-    /// of the dialect read and write its arrays.
+    /// Whether the column stores a SQLite-side array (a record blob that ArrayEncode writes).
+    /// Never true for a typed column.
     #[inline]
     pub(crate) fn is_engine_array(&self) -> bool {
         self.info.is_array() && self.value_type.is_none()
