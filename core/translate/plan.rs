@@ -4427,6 +4427,20 @@ pub(super) fn query_dialect_column_types(
         .try_collect::<alloc::Vec<_>>()?)
 }
 
+/// The WHERE terms that an automatic index applies while it is built.
+#[derive(Debug, Clone)]
+pub struct AutoIndexPrefilter {
+    /// Bound WHERE terms of the statement. Only rows for which they are true
+    /// go into the index.
+    pub filter: ast::Expr,
+    /// The terms of `filter` that compare the rowid with a value that is the
+    /// same for each row, as a forward rowid seek. The build reads only the
+    /// rows in this range instead of all rows of the table. `filter` still
+    /// checks each row that the build reads, so the range must contain each
+    /// row for which `filter` is true.
+    pub(super) rowid_range: Option<SeekDef>,
+}
+
 /// A definition of a rowid/index search.
 ///
 /// [SeekKey] is the condition that is used to seek to a specific row in a table/index.

@@ -1651,3 +1651,45 @@ fn nth_value_reads_from_saved_rows_without_an_accumulator() {
         "nth_value must not keep another copy of saved values in an accumulator"
     );
 }
+
+/// A constant bound on the rowid of the inner table limits the rows that the
+/// build of its temporary index reads. With `e.id > 10`, the build seeks to the
+/// first rowid after 10 instead of reading the table from its first row.
+#[test]
+fn temporary_index_build_seeks_to_constant_rowid_bound() {
+    let io = Arc::new(MemoryIO::new());
+    let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE customers(id INTEGER PRIMARY KEY, region INT)")
+        .unwrap();
+    conn.execute("CREATE TABLE events(id INTEGER PRIMARY KEY, region INT)")
+        .unwrap();
+
+    let statement = conn
+        .prepare(
+            "SELECT count(e.id) FROM customers c
+             LEFT JOIN events e ON e.region = c.region AND e.id > 10",
+        )
+        .unwrap();
+    let instructions = &statement.get_program().insns;
+
+    let build_start = instructions
+        .iter()
+        .position(|instruction| matches!(instruction, Insn::OpenAutoindex { .. }))
+        .expect("the join must build a temporary index on events");
+    let first_read = instructions[build_start..]
+        .iter()
+        .find(|instruction| {
+            matches!(
+                instruction,
+                Insn::Rewind { .. } | Insn::SeekGT { .. } | Insn::SeekGE { .. }
+            )
+        })
+        .expect("the build must read events");
+    assert!(
+        matches!(first_read, Insn::SeekGT { is_index: false, .. }),
+        "the build must seek to the rowid bound, not read events from its first row: {first_read:?}"
+    );
+}

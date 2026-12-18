@@ -1069,7 +1069,7 @@ pub(super) struct AutoIndexResult {
     pub(super) use_bloom_filter: bool,
 }
 
-pub(super) struct AutoIndexBuild<'a> {
+pub(super) struct AutoIndexBuild<'a, 'plan> {
     pub(super) index: &'a Arc<Index>,
     pub(super) table_cursor_id: CursorID,
     pub(super) index_cursor_id: CursorID,
@@ -1081,7 +1081,7 @@ pub(super) struct AutoIndexBuild<'a> {
     pub(super) table_columns: Option<&'a [crate::schema::Column]>,
     pub(super) table_ref_id: crate::ast::TableInternalId,
     pub(super) table_references: &'a TableReferences,
-    pub(super) resolver: &'a Resolver<'a>,
+    pub(super) t_ctx: &'a mut TranslateCtx<'plan>,
 }
 
 /// Open an ephemeral index cursor and build an automatic index on a table.
@@ -1089,7 +1089,7 @@ pub(super) struct AutoIndexBuild<'a> {
 /// Returns the cursor id of the ephemeral index cursor.
 pub(super) fn emit_autoindex(
     program: &mut ProgramBuilder,
-    build: AutoIndexBuild<'_>,
+    build: AutoIndexBuild<'_, '_>,
 ) -> Result<AutoIndexResult> {
     let AutoIndexBuild {
         index,
@@ -1102,7 +1102,7 @@ pub(super) fn emit_autoindex(
         table_columns,
         table_ref_id,
         table_references,
-        resolver,
+        t_ctx,
     } = build;
     turso_assert!(index.ephemeral, "index must be ephemeral", { "index_name": &index.name });
     let label_ephemeral_build_end = program.allocate_label();
@@ -1113,15 +1113,41 @@ pub(super) fn emit_autoindex(
     program.emit_insn(Insn::OpenAutoindex {
         cursor_id: index_cursor_id,
     });
-    // Rewind source table
     let label_ephemeral_build_loop_start = program.allocate_label();
-    program.emit_insn(Insn::Rewind {
-        cursor_id: table_cursor_id,
-        pc_if_empty: label_ephemeral_build_end,
-    });
-    program.preassign_label_to_next_insn(label_ephemeral_build_loop_start);
+    match index
+        .prefilter
+        .as_ref()
+        .and_then(|prefilter| prefilter.rowid_range.as_ref())
+    {
+        // Read only the rowids that the filter can accept.
+        Some(rowid_range) => {
+            let start_reg = program.alloc_registers(
+                rowid_range
+                    .size(&rowid_range.start)
+                    .max(rowid_range.size(&rowid_range.end)),
+            );
+            SeekEmitter::new(
+                program,
+                table_references,
+                rowid_range,
+                t_ctx,
+                table_cursor_id,
+                start_reg,
+                label_ephemeral_build_end,
+                None,
+            )
+            .emit(label_ephemeral_build_loop_start, false)?;
+        }
+        None => {
+            program.emit_insn(Insn::Rewind {
+                cursor_id: table_cursor_id,
+                pc_if_empty: label_ephemeral_build_end,
+            });
+            program.preassign_label_to_next_insn(label_ephemeral_build_loop_start);
+        }
+    }
     let label_ephemeral_build_loop_next = program.allocate_label();
-    if let Some(filter) = &index.prefilter {
+    if let Some(prefilter) = &index.prefilter {
         let filter_passed = program.allocate_label();
         // The table's planned operation reads from the new index. While that
         // index is being built, expressions must read the source cursor.
@@ -1129,14 +1155,14 @@ pub(super) fn emit_autoindex(
         let result = translate_condition_expr(
             program,
             table_references,
-            filter,
+            &prefilter.filter,
             ConditionMetadata {
                 jump_if_condition_is_true: false,
                 jump_target_when_true: filter_passed,
                 jump_target_when_false: label_ephemeral_build_loop_next,
                 jump_target_when_null: label_ephemeral_build_loop_next,
             },
-            resolver,
+            &t_ctx.resolver,
         );
         program.clear_table_cursor_override(table_ref_id);
         result?;
@@ -1162,7 +1188,7 @@ pub(super) fn emit_autoindex(
                         column_def,
                         col.pos_in_table,
                         reg,
-                        resolver,
+                        &t_ctx.resolver,
                     );
                     program.clear_table_cursor_override(table_ref_id);
                     result?;
@@ -1170,7 +1196,13 @@ pub(super) fn emit_autoindex(
                 }
             }
         }
-        emit_stored_column(program, table_cursor_id, col.pos_in_table, reg, resolver)?;
+        emit_stored_column(
+            program,
+            table_cursor_id,
+            col.pos_in_table,
+            reg,
+            &t_ctx.resolver,
+        )?;
     }
     if table_has_rowid {
         program.emit_insn(Insn::RowId {
