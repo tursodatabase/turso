@@ -2850,8 +2850,10 @@ pub(super) struct Insertion<'a> {
     generate_rowid_on_null: bool,
     /// The column values that will be fed to the MakeRecord instruction to insert the row.
     /// If the table has a rowid alias column, it will also be included in this record,
-    /// but a NULL will be stored for it.
-    col_mappings: Vec<ColMapping<'a>>,
+    /// but a NULL will be stored for it. The mappings of a table of up to four
+    /// columns are inline, so that the insert into such a table does not
+    /// allocate them.
+    col_mappings: smallvec::SmallVec<[ColMapping<'a>; 4]>,
     /// The register that will contain the record built using the MakeRecord instruction.
     record_reg: usize,
     /// Base register of the contiguous column block. Non-virtual columns occupy
@@ -2970,7 +2972,10 @@ pub struct ColMapping<'a> {
 struct InsertColumns {
     rowid: BoundRowid,
     targets: Vec<InsertTarget>,
-    record: Vec<InsertColumn>,
+    /// One entry for each column of the table. The entries of a table of up
+    /// to four columns are inline, so that the bind of an insert into such a
+    /// table does not allocate them.
+    record: smallvec::SmallVec<[InsertColumn; 4]>,
 }
 
 #[derive(Default)]
@@ -2988,7 +2993,7 @@ impl InsertColumns {
         rowid: BoundRowid,
         resolver: &Resolver,
     ) -> Result<Self> {
-        let mut record: Vec<_> = table
+        let mut record: smallvec::SmallVec<[_; 4]> = table
             .columns()
             .iter()
             .map(|_| InsertColumn::default())
@@ -3153,7 +3158,7 @@ fn build_insertion<'a>(
             type_default: columns.record[i].type_default.as_deref(),
             register: layout.to_register(base_reg, i),
         })
-        .collect::<Vec<_>>();
+        .collect::<smallvec::SmallVec<[_; 4]>>();
 
     Ok(Insertion {
         key: insertion_key,
