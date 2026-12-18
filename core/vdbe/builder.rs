@@ -131,7 +131,10 @@ enum DmlColumnRegisters {
         layout: ColumnLayout,
     },
     Indexed {
-        column_regs: Vec<usize>,
+        /// The register of each column. The registers of a table of up to 8
+        /// columns are inline, so that the context of most writes makes no
+        /// allocation.
+        column_regs: smallvec::SmallVec<[usize; 8]>,
         rowid_reg: Option<usize>,
     },
 }
@@ -196,7 +199,7 @@ impl DmlColumnContext {
         form: DmlRowForm,
     ) -> Self {
         let mut rowid_alias_col = None;
-        let mut column_regs = Vec::new();
+        let mut column_regs = smallvec::SmallVec::new();
         for (idx, (col, reg)) in pairs.enumerate() {
             column_regs.push(reg);
             if col.is_rowid_alias() {
