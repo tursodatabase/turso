@@ -3242,7 +3242,7 @@ impl HashJoinKey {
     }
 
     /// The term of this key in the WHERE clause.
-    pub(super) fn comparison<'a>(&self, where_clause: &'a [WhereTerm]) -> Comparison<'a> {
+    fn comparison<'a>(&self, where_clause: &'a [WhereTerm]) -> Comparison<'a> {
         let where_term = &where_clause[self.where_clause_idx];
         let Ok(Some(comparison)) = comparison_of(&where_term.expr) else {
             panic!("HashJoinKey: expected a valid binary expression");

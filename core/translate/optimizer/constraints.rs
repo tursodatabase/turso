@@ -4,18 +4,17 @@ use super::{
 };
 use crate::alloc::TursoIteratorExt;
 use crate::ast::{self, SortOrder, TableInternalId};
-use crate::translate::expr::comparison_affinity;
-use crate::translate::expr_context::{ExprContext, ExprProperties, TableMetadata};
+use crate::translate::expr_context::{ExprContext, TableMetadata};
 use crate::{
     function::{Func, ScalarFunc},
     numeric::Numeric,
     schema::{Column, Index, IndexColumn, Schema, Table},
     translate::{
-        collate::{comparison_collation, CollationSeq},
+        collate::CollationSeq,
         expr::{
             as_binary_components, bound_to_table, comparison_of, do_comparison_affinity,
-            expr_is_volatile, get_expr_affinity, in_list_operands, key_operand, opposite_cmp_op,
-            truth_test_rhs, unwrap_parens, walk_expr_mut, Comparison, Rhs, WalkControl,
+            expr_is_volatile, get_expr_affinity, in_list_operands, key_operand, truth_test_rhs,
+            unwrap_parens, walk_expr_mut, Comparison, KeyUse, Rhs, WalkControl,
         },
         expression_index::{index_expression_position, schema_expr_is},
         plan::{
@@ -608,7 +607,11 @@ pub(super) fn add_implied_column_equalities(
         .iter()
         .filter(|term| !term.origin.is_outer_join())
     {
-        let Some((left, operator, right)) = as_binary_components(&term.expr)? else {
+        let Some((left, operator, right)) = turso_macros::funnel_bypass!(
+            id = "comparison-read",
+            reason = "the pass writes a comparison node of the engine from each pair that it reads, so it reads only that node",
+            as_binary_components(&term.expr)?
+        ) else {
             continue;
         };
         // FIXME(pg-opfamily): a comparison of a statement with a typer is a
@@ -2364,19 +2367,16 @@ pub struct IndexableTermSummary {
 }
 
 struct BinaryTermIndexInfo<'a> {
-    lhs: &'a ast::Expr,
-    rhs: &'a ast::Expr,
-    operator: ConstraintOperator,
+    /// What the term tests about the column or the rowid.
+    key_use: KeyUse,
     table_col_pos: Option<usize>,
     constraining_expr: &'a ast::Expr,
     side: BinaryExprSide,
     is_rowid: bool,
 }
 
-/// How a binary term compares its values, and the index that can find them.
+/// The index that can find the values of a binary term.
 struct BinaryTermIndexMatch {
-    comparison_collation: CollationSeq,
-    affinity: Affinity,
     best_index: Option<Arc<Index>>,
     constraint_refs: Vec<RangeConstraintRef>,
 }
@@ -2392,6 +2392,7 @@ impl AccessMethodSearch<'_, '_> {
         let JoinPlanningContext {
             table_references,
             subqueries,
+            resolver,
             ..
         } = *self.planning_context;
         let rowid_alias_column = self
@@ -2399,8 +2400,12 @@ impl AccessMethodSearch<'_, '_> {
             .columns()
             .iter()
             .position(|c| c.is_rowid_alias());
-        let info =
-            analyze_binary_term_index_info(expr, self.rhs_table.internal_id, rowid_alias_column)?;
+        let info = analyze_binary_term_index_info(
+            expr,
+            self.rhs_table.internal_id,
+            rowid_alias_column,
+            &ExprContext::new(Some(table_references), resolver),
+        )?;
         let lhs_mask = table_mask_from_expr(info.constraining_expr, table_references, subqueries)
             .unwrap_or_else(|_| TableMask::default());
         if !lhs_mask.is_empty() {
@@ -2441,26 +2446,32 @@ impl AccessMethodSearch<'_, '_> {
             .columns()
             .iter()
             .position(|c| c.is_rowid_alias());
-        let info = analyze_binary_term_index_info(expr, table_id, rowid_alias_column)?;
+        let info = analyze_binary_term_index_info(
+            expr,
+            table_id,
+            rowid_alias_column,
+            &ExprContext::new(Some(table_references), resolver),
+        )?;
         let BinaryTermIndexMatch {
-            comparison_collation,
-            affinity,
             best_index,
             constraint_refs,
         } = self.match_binary_term_to_index(&info, rowid_alias_column)?;
         let BinaryTermIndexInfo {
-            operator,
+            key_use:
+                KeyUse {
+                    operator,
+                    collation,
+                    affinity,
+                    null_matching,
+                },
             table_col_pos,
             constraining_expr,
             side,
             is_rowid,
-            ..
         } = info;
+        let affinity = affinity.unwrap_or(Affinity::Blob);
 
         let table_column = table_col_pos.and_then(|pos| table_reference.table.columns().get(pos));
-        // See [Constraint::null_matching].
-        let null_matching = operator.as_ast_operator() == Some(ast::Operator::Is)
-            && !is_non_null_literal(constraining_expr);
         let selectivity = estimate_constraint_selectivity(
             schema,
             table_reference,
@@ -2508,7 +2519,7 @@ impl AccessMethodSearch<'_, '_> {
             is_rowid,
             comparison_affinity: Some(affinity),
             null_matching,
-            collation: Some(comparison_collation),
+            collation,
             constraining_expr_is_volatile: is_volatile,
         };
 
@@ -2526,33 +2537,13 @@ impl AccessMethodSearch<'_, '_> {
         info: &BinaryTermIndexInfo,
         rowid_alias_column: Option<usize>,
     ) -> Option<BinaryTermIndexMatch> {
-        let JoinPlanningContext {
-            table_references,
-            resolver,
-            ..
-        } = *self.planning_context;
-        let expr_context = ExprContext::new(Some(table_references), resolver);
-        let comparison_collation = comparison_collation(info.lhs, info.rhs, &expr_context).ok()?;
-        let affinity = term_comparison_affinity(
-            info.lhs,
-            info.rhs,
-            info.operator,
-            info.table_col_pos,
-            &expr_context,
-        );
-        let (best_index, constraint_refs) = self.find_best_index_for_constraint(
-            info,
-            &comparison_collation,
-            affinity,
-            rowid_alias_column,
-        );
+        let (best_index, constraint_refs) =
+            self.find_best_index_for_constraint(info, rowid_alias_column);
         if constraint_refs.is_empty() {
             return None;
         }
 
         Some(BinaryTermIndexMatch {
-            comparison_collation,
-            affinity,
             best_index,
             constraint_refs,
         })
@@ -2562,16 +2553,21 @@ impl AccessMethodSearch<'_, '_> {
     fn find_best_index_for_constraint(
         &self,
         info: &BinaryTermIndexInfo,
-        comparison_collation: &CollationSeq,
-        affinity: Affinity,
         rowid_alias_column: Option<usize>,
     ) -> (Option<Arc<Index>>, Vec<RangeConstraintRef>) {
         let BinaryTermIndexInfo {
-            operator,
+            key_use:
+                KeyUse {
+                    operator,
+                    ref collation,
+                    affinity,
+                    ..
+                },
             table_col_pos,
             is_rowid,
             ..
         } = *info;
+        let affinity = affinity.unwrap_or(Affinity::Blob);
         let table_reference = self.rhs_table;
         let query_where_clause = self.planning_context.where_clause;
         let indexes = self
@@ -2626,7 +2622,7 @@ impl AccessMethodSearch<'_, '_> {
                 if let Some(idx_col_pos) = index.column_table_pos_to_index_pos(col_pos) {
                     // For multi-index OR, we prefer indexes where the constraint column
                     // is the first column (leftmost prefix)
-                    if idx_col_pos == 0 && index.columns[0].collation == *comparison_collation {
+                    if idx_col_pos == 0 && collation.as_ref() == Some(&index.columns[0].collation) {
                         let constraint_ref = single_constraint_ref(
                             Some(col_pos),
                             index.columns[0].order,
@@ -2643,28 +2639,20 @@ impl AccessMethodSearch<'_, '_> {
     }
 }
 
+/// What the term `expr` tests about a column of the table `table_id`, or
+/// about its rowid, when a search on an index or on the rowid can use the
+/// term. None for each other term.
 fn analyze_binary_term_index_info<'a>(
     expr: &'a ast::Expr,
     table_id: TableInternalId,
     rowid_alias_column: Option<usize>,
+    context: &ExprContext<'_, '_>,
 ) -> Option<BinaryTermIndexInfo<'a>> {
-    let (lhs, operator, rhs) = as_binary_components(expr).ok().flatten()?;
-
-    // Check if the operator is usable for index seeks
-    let is_usable_op = matches!(
-        operator.as_ast_operator(),
-        Some(
-            ast::Operator::Equals
-                | ast::Operator::Greater
-                | ast::Operator::GreaterEquals
-                | ast::Operator::Less
-                | ast::Operator::LessEquals
-        )
-    );
-
-    if !is_usable_op {
+    let comparison = comparison_of(expr).ok().flatten()?;
+    let lhs = comparison.lhs;
+    let Rhs::Value(rhs) = comparison.rhs else {
         return None;
-    }
+    };
 
     // Check if this is an indexable constraint on our table
     let (table_col_pos, constraining_expr, side, is_rowid) = match lhs {
@@ -2693,38 +2681,40 @@ fn analyze_binary_term_index_info<'a>(
         },
     };
 
-    // Normalize operator direction so it matches the constrained table column.
-    // Example: `1 > t.b` constrains `t.b < 1`.
-    let operator = if side == BinaryExprSide::Lhs {
-        opposite_cmp_op(operator)
-    } else {
-        operator
+    // The key is the operand that `constraining_expr` is not. For the right
+    // operand the term tests the mirrored operator: `1 > t.b` tests `t.b < 1`.
+    let key_side = match side {
+        BinaryExprSide::Rhs => BinaryExprSide::Lhs,
+        BinaryExprSide::Lhs => BinaryExprSide::Rhs,
     };
+    let key_use = comparison
+        .key_use(key_side, context, &mut None)
+        .ok()
+        .flatten()?;
+
+    // Check if the operator is usable for index seeks
+    let is_usable_op = matches!(
+        key_use.operator.as_ast_operator(),
+        Some(
+            ast::Operator::Equals
+                | ast::Operator::Greater
+                | ast::Operator::GreaterEquals
+                | ast::Operator::Less
+                | ast::Operator::LessEquals
+        )
+    );
+
+    if !is_usable_op {
+        return None;
+    }
 
     Some(BinaryTermIndexInfo {
-        lhs,
-        rhs,
-        operator,
+        key_use,
         table_col_pos,
         constraining_expr,
         side,
         is_rowid,
     })
-}
-
-fn term_comparison_affinity(
-    lhs: &ast::Expr,
-    rhs: &ast::Expr,
-    operator: ConstraintOperator,
-    table_col_pos: Option<usize>,
-    metadata: &impl ExprProperties,
-) -> Affinity {
-    match operator.as_ast_operator() {
-        Some(op) if op.is_comparison() && table_col_pos.is_some() => {
-            comparison_affinity(lhs, rhs, metadata)
-        }
-        _ => Affinity::Blob,
-    }
 }
 
 /// The reference to the single constraint of a one-term branch: the first
