@@ -132,7 +132,7 @@ pub(super) fn expr_type(cx: &dyn BoundTypes, expr: &Expr) -> Result<Oid> {
             | Typed::ArrayCoerce { ty, .. }
             | Typed::CaseTest { ty, .. }
             | Typed::CoerceToDomainValue { ty, .. }
-            | Typed::SqlValue { ty, .. } => ty.id.0,
+            | Typed::SqlValueFunction { ty, .. } => ty.id.0,
             Typed::Func { result, .. }
             | Typed::NullIf { result, .. }
             | Typed::Aggregate { result, .. }
@@ -149,7 +149,7 @@ pub(super) fn expr_type(cx: &dyn BoundTypes, expr: &Expr) -> Result<Oid> {
             Typed::Collate { arg, .. } => expr_type(cx, arg)?,
             // The node is the FuncExpr or OpExpr of parse analysis.
             Typed::InlinableCall { call, body: _ } => expr_type(cx, call)?,
-            Typed::Distinct { .. }
+            Typed::DistinctFrom { .. }
             | Typed::ScalarArrayOp { .. }
             | Typed::BooleanTest { .. }
             | Typed::RowNullTest { .. } => BOOLOID,
@@ -181,7 +181,7 @@ pub(super) fn expr_typmod(cx: &dyn BoundTypes, expr: &Expr) -> Result<i32> {
             | Typed::ArrayCoerce { ty, .. }
             | Typed::CaseTest { ty, .. }
             | Typed::CoerceToDomainValue { ty, .. }
-            | Typed::SqlValue { ty, .. } => ty.modifier.0,
+            | Typed::SqlValueFunction { ty, .. } => ty.modifier.0,
             Typed::SubscriptingRef { result, .. } => result.modifier.0,
             // A function node has a modifier only when it is a length
             // coercion (exprIsLengthCoercion). The typer writes the modifier
@@ -218,7 +218,7 @@ pub(super) fn expr_typmod(cx: &dyn BoundTypes, expr: &Expr) -> Result<i32> {
             }
             Typed::Op { .. }
             | Typed::Aggregate { .. }
-            | Typed::Distinct { .. }
+            | Typed::DistinctFrom { .. }
             | Typed::ScalarArrayOp { .. }
             | Typed::CoerceViaIo { .. }
             | Typed::Row { .. }
@@ -298,14 +298,14 @@ pub(super) fn expr_collation(cx: &dyn BoundTypes, expr: &Expr) -> Result<Oid> {
             | Typed::SubscriptingRef { collation, .. }
             | Typed::ArraySubLink { collation, .. } => collation.0,
             Typed::InlinableCall { call, body: _ } => expr_collation(cx, call)?,
-            Typed::SqlValue { ty, .. } => {
+            Typed::SqlValueFunction { ty, .. } => {
                 if ty.id.0 == NAMEOID {
                     C_COLLATION_OID
                 } else {
                     INVALID_OID
                 }
             }
-            Typed::Distinct { .. }
+            Typed::DistinctFrom { .. }
             | Typed::ScalarArrayOp { .. }
             | Typed::Row { .. }
             | Typed::BooleanTest { .. }
