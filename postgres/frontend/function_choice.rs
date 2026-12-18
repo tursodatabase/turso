@@ -147,6 +147,49 @@ pub(crate) fn choose_function(
         return Ok(cast_result("interval"));
     }
     let args = args();
+    let choice = choose_from_arguments(name.clone(), windowed, args.clone())?;
+    Ok(cast_integer_parameters(&name, &args, choice))
+}
+
+/// FIXME(pg-catalog): The rows of pg_proc give these arguments the type int4. The rows decide this once the calls are resolved through them.
+/// `choice` with the cast of each parameter that is an argument PostgreSQL
+/// takes as an integer, in a call that is not resolved through pg_proc: the
+/// scale of `round` and `trunc`, and the dimension of `array_length`,
+/// `array_lower` and `array_upper`. A parameter holds the text it was sent as.
+fn cast_integer_parameters(
+    name: &str,
+    args: &[OperandType],
+    choice: FunctionChoice,
+) -> FunctionChoice {
+    let takes_integer_second = matches!(
+        name,
+        "round" | "trunc" | "array_length" | "array_lower" | "array_upper"
+    );
+    if !takes_integer_second || args.len() != 2 || !matches!(args[1], OperandType::Untyped) {
+        return choice;
+    }
+    let mut chosen = match choice {
+        FunctionChoice::Chosen(chosen) => chosen,
+        FunctionChoice::LeftToTheEngine => ChosenFunction {
+            function: None,
+            cast_args: vec![],
+            cast_result: None,
+        },
+    };
+    if chosen.cast_args.len() < 2 {
+        chosen.cast_args.resize(2, None);
+    }
+    if chosen.cast_args[1].is_none() {
+        chosen.cast_args[1] = Some(type_named("int4"));
+    }
+    FunctionChoice::Chosen(chosen)
+}
+
+fn choose_from_arguments(
+    name: String,
+    windowed: bool,
+    args: Vec<OperandType>,
+) -> Result<FunctionChoice> {
     if name == "~~*" {
         return crate::operators::choose_ilike(&args);
     }
@@ -194,15 +237,6 @@ pub(crate) fn choose_function(
                 Some(choice) => choice,
                 None => FunctionChoice::LeftToTheEngine,
             }
-        }
-        "array_length" | "array_lower" | "array_upper"
-            if matches!(args.get(1), Some(OperandType::Untyped)) =>
-        {
-            FunctionChoice::Chosen(ChosenFunction {
-                function: None,
-                cast_args: vec![None, Some(type_named("int4"))],
-                cast_result: None,
-            })
         }
         "sum" | "avg"
             if matches!(

@@ -2017,6 +2017,18 @@ mod tests {
             ("SELECT CASE WHEN $1 THEN 1 ELSE 2 END", &["true"], 1),
             ("SELECT CASE WHEN $1 THEN 1 ELSE 2 END", &["false"], 2),
             ("UPDATE w SET n = n WHERE $1 RETURNING id", &["true"], 1),
+            ("SELECT count(*) FROM w JOIN w v ON $1", &["true"], 1),
+            ("SELECT count(*) FILTER (WHERE $1) FROM w", &["true"], 1),
+            ("SELECT $1 IS TRUE", &["true"], 1),
+            ("SELECT $1 IS NOT TRUE", &["true"], 0),
+            ("SELECT $1 IS FALSE", &["f"], 1),
+            ("SELECT round(1.2345, $1) = 1.23", &["2"], 1),
+            ("SELECT trunc(1.2395, $1) = 1.23", &["2"], 1),
+            ("SELECT mod(n, $1) FROM w", &["03"], 2),
+            ("SELECT length(repeat('a', $1))", &["03"], 3),
+            ("SELECT length(substr('abcdef', $1, $2))", &["02", "03"], 3),
+            ("SELECT count(*) FROM generate_series(1, $1)", &["03"], 3),
+            ("SELECT count(*) FROM w WHERE n = ANY($1)", &["{5,6}"], 1),
         ];
         for (sql, texts, expected) in cases {
             assert_eq!(

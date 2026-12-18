@@ -4242,7 +4242,7 @@ impl PostgreSQLTranslator {
         // Translate join constraint (ON / USING)
         let constraint = if let Some(quals) = &join_expr.quals {
             Some(ast::JoinConstraint::On(Box::new(
-                self.translate_expr(quals)?,
+                self.translate_condition(quals)?,
             )))
         } else if !join_expr.using_clause.is_empty() {
             let names = extract_key_columns(&join_expr.using_clause)?
@@ -4654,7 +4654,7 @@ impl PostgreSQLTranslator {
             .arg
             .as_ref()
             .ok_or_else(|| ParseError::internal_error("BooleanTest missing arg"))?;
-        let expr = self.translate_operand(arg)?;
+        let expr = self.translate_condition_operand(arg)?;
         // Map IS TRUE / IS FALSE / IS NOT TRUE / IS NOT FALSE / IS UNKNOWN / IS NOT UNKNOWN
         match BoolTestType::try_from(bt.booltesttype) {
             Ok(BoolTestType::IsTrue) => Ok(ast::Expr::Binary(
@@ -5862,7 +5862,7 @@ impl PostgreSQLTranslator {
 
         // Translate FILTER clause
         let filter_clause = if let Some(ref filter) = func_call.agg_filter {
-            Some(Box::new(self.translate_expr(filter)?))
+            Some(Box::new(self.translate_condition(filter)?))
         } else {
             None
         };
@@ -7134,10 +7134,6 @@ impl PostgreSQLTranslator {
         }
     }
 
-    /// PostgreSQL's parse tree has no nodes for parentheses, so an operand that
-    /// is itself an operator expression gets wrapped here. Without this the
-    /// grouping is lost when the expression is written back as SQL, for example
-    /// `(1+2)*3` in a DEFAULT stored in the table SQL would become `1 + 2 * 3`.
     /// An operand of NOT, AND or OR. A parameter there is a boolean, as
     /// PostgreSQL types a parameter that is tested.
     fn translate_condition_operand(
@@ -7156,6 +7152,10 @@ impl PostgreSQLTranslator {
         Ok(parameter_as_boolean(self.translate_expr(node)?))
     }
 
+    /// PostgreSQL's parse tree has no nodes for parentheses, so an operand that
+    /// is itself an operator expression gets wrapped here. Without this the
+    /// grouping is lost when the expression is written back as SQL, for example
+    /// `(1+2)*3` in a DEFAULT stored in the table SQL would become `1 + 2 * 3`.
     fn translate_operand(&self, node: &pg_query::protobuf::Node) -> Result<ast::Expr, ParseError> {
         let expr = self.translate_expr(node)?;
         Ok(match expr {
