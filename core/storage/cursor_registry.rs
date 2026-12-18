@@ -36,13 +36,13 @@ impl CursorRegistry {
     }
 
     /// An allocation retired by an earlier b-tree cursor on this pager, if any.
-    pub(crate) fn take_cursor_allocation(&self) -> Option<Box<std::mem::MaybeUninit<BTreeCursor>>> {
+    pub(super) fn take_cursor_allocation(&self) -> Option<Box<std::mem::MaybeUninit<BTreeCursor>>> {
         self.cursor_allocations.lock().pop()
     }
 
     /// Keep the allocation of a closed b-tree cursor for the next cursor on
     /// this pager. Extra allocations beyond the pool size are freed.
-    pub(crate) fn recycle_cursor_allocation(
+    pub(super) fn recycle_cursor_allocation(
         &self,
         allocation: Box<std::mem::MaybeUninit<BTreeCursor>>,
     ) {
@@ -60,7 +60,7 @@ impl CursorRegistry {
     /// Capacities of the record buffers that later cursors on this pager can
     /// reuse.
     #[cfg(feature = "test_helper")]
-    pub(crate) fn record_pool_capacities(&self) -> Vec<usize> {
+    pub(super) fn record_pool_capacities(&self) -> Vec<usize> {
         self.record_pool
             .lock()
             .iter()
@@ -97,7 +97,7 @@ impl CursorRegistry {
         }
     }
 
-    pub(crate) fn unregister(&self, cursor: &dyn CursorTrait) {
+    pub(super) fn unregister(&self, cursor: &dyn CursorTrait) {
         let target = RegisteredCursor::for_cursor(cursor);
         let root = cursor.root_page();
         let mut registry = self.cursors.lock();
@@ -121,7 +121,7 @@ impl CursorRegistry {
     /// Snapshot all peers of `except` on the same btree root. Snapshotting
     /// under the lock lets the caller iterate (and yield IO) without
     /// blocking concurrent cursor open/close on the registry.
-    pub(crate) fn snapshot_peers(
+    pub(super) fn snapshot_peers(
         &self,
         except: &dyn CursorTrait,
     ) -> smallvec::SmallVec<[RegisteredCursor; 4]> {
@@ -144,7 +144,7 @@ impl CursorRegistry {
     /// Invalidate every cursor's page stack. Called from rollback — pinned
     /// pages may now hold pre-rollback bytes (cf. saveAllCursors in
     /// sqlite3BtreeRollback, btree.c:4485).
-    pub(crate) fn invalidate_all(&self) {
+    pub(super) fn invalidate_all(&self) {
         let snapshot: smallvec::SmallVec<[RegisteredCursor; 8]> = {
             let registry = self.cursors.lock();
             registry.values().flat_map(|b| b.iter().copied()).collect()
@@ -158,7 +158,7 @@ impl CursorRegistry {
     /// Invalidate the page stacks of every peer on `except`'s btree. Used
     /// by clear_btree / btree_destroy where every page is freed; saving
     /// positions would just stash keys that no longer exist.
-    pub(crate) fn invalidate_peers(&self, except: &dyn CursorTrait) {
+    pub(super) fn invalidate_peers(&self, except: &dyn CursorTrait) {
         let peers = self.snapshot_peers(except);
         for peer in peers {
             // SAFETY: see RegisteredCursor's invariant.
@@ -189,7 +189,7 @@ const CURSOR_POOL_SIZE: usize = 8;
 pub(crate) struct RegisteredCursor(std::ptr::NonNull<dyn CursorTrait>);
 
 impl RegisteredCursor {
-    pub(crate) fn for_cursor(cursor: &dyn CursorTrait) -> Self {
+    fn for_cursor(cursor: &dyn CursorTrait) -> Self {
         Self(std::ptr::NonNull::from(cursor))
     }
 
