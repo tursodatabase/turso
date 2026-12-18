@@ -1071,7 +1071,7 @@ pub(super) fn compile_insert(
     // One entry for each column mapping and one for the rowid. With the room
     // reserved, the map does not grow while it is filled.
     resolver
-        .register_columns
+        .register_columns_mut()
         .reserve(insertion.col_mappings.len() + 1);
     for cm in &insertion.col_mappings {
         let register_column =
@@ -1151,7 +1151,9 @@ pub(super) fn compile_insert(
 
     emit_commit_phase(program, resolver, &insertion, &ctx)?;
 
-    resolver.register_columns.clear();
+    // The rest of the INSERT uses an empty map. The AFTER triggers and the
+    // UPSERT fill maps of their own, and they take this map as the spare map.
+    resolver.release_register_columns();
 
     let mut insert_flags = InsertFlags::new().set_last_rowid();
 

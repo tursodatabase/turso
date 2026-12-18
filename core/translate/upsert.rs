@@ -1639,7 +1639,7 @@ fn with_rows_in_registers(
                 let mut register_column =
                     RegisterColumn::table_column(column, is_strict, resolver.schema());
                 register_column.collation = None;
-                resolver.register_columns.insert(reg, register_column);
+                resolver.register_columns_mut().insert(reg, register_column);
             }
         }
     }

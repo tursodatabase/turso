@@ -481,8 +481,7 @@ impl<'a> Resolver<'a> {
             expr_to_reg_cache_enabled: false,
             expr_to_reg_cache: Vec::new(),
             query_level: 0,
-            // The spare map of this thread, if it has one, is empty.
-            register_columns: SPARE_REGISTER_COLUMNS.with(Cell::take),
+            register_columns: HashMap::default(),
             subqueries: Rc::default(),
             self_table_scope: RefCell::new(None),
             dqs_dml,
@@ -533,6 +532,25 @@ impl<'a> Resolver<'a> {
 
     pub(super) fn has_temp_database(&self) -> bool {
         self.catalog.has_temp_database()
+    }
+
+    /// The register map, to add registers to it. A resolver whose map has no
+    /// room takes the spare map of this thread first. A resolver takes the
+    /// spare map only here, so that it is free for a fork when the resolver
+    /// adds no registers, as the resolver of an UPDATE does.
+    pub(super) fn register_columns_mut(&mut self) -> &mut HashMap<usize, RegisterColumn> {
+        if self.register_columns.capacity() == 0 {
+            // The spare map of this thread, if it has one, is empty.
+            self.register_columns = SPARE_REGISTER_COLUMNS.with(Cell::take);
+        }
+        &mut self.register_columns
+    }
+
+    /// Empties the register map and keeps it as the spare map of this thread,
+    /// as the drop of a resolver does, so that the next map that this thread
+    /// fills, for example the map of a trigger firing, takes it.
+    pub(super) fn release_register_columns(&mut self) {
+        keep_spare_register_columns(std::mem::take(&mut self.register_columns));
     }
 
     pub(super) fn fork(&self) -> Resolver<'a> {
@@ -970,9 +988,10 @@ impl Drop for Resolver<'_> {
 const MAX_SPARE_REGISTER_COLUMNS: usize = 64;
 
 crate::thread::thread_local! {
-    /// The emptied register map of the last resolver of this thread that had
-    /// one, for the next resolver. Each INSERT and UPDATE fills the map of its
-    /// resolver, so without the spare map each of them allocated one.
+    /// The emptied register map of the last resolver or trigger firing of this
+    /// thread that had one, for the next one. Each INSERT, UPDATE and trigger
+    /// firing fills a register map, so without the spare map each of them
+    /// allocated one.
     static SPARE_REGISTER_COLUMNS: Cell<HashMap<usize, RegisterColumn>> =
         const { Cell::new(HashMap::with_hasher(rustc_hash::FxBuildHasher)) };
 }
