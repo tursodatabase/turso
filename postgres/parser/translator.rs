@@ -31,8 +31,8 @@ use turso_pg_catalog::errcodes::{
 };
 
 mod type_names;
-pub use type_names::TypeResolution;
 use type_names::{cast_target_type, check_type_is_supported, takes_modifier_in_cast};
+pub use type_names::{ResolvedTypeName, TypeResolution};
 
 /// Result of translating a PostgreSQL command, which may include
 /// prerequisite statements (e.g., implicit CREATE SEQUENCE for serial columns).
@@ -7857,7 +7857,12 @@ impl SequenceDataType {
     /// The type as the statement that makes the sequence names it.
     fn ast_type(self) -> ast::Type {
         ast::Type {
-            name: self.name().to_string(),
+            name: match self {
+                Self::Smallint => "int2",
+                Self::Integer => "int4",
+                Self::Bigint => "int8",
+            }
+            .to_string(),
             size: None,
             array_dimensions: 0,
         }

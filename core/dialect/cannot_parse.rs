@@ -51,7 +51,7 @@ impl Dialect for DialectThatCannotParse {
     }
 
     fn foreign_key_comparison_lookup(&self) -> super::ForeignKeyComparisonLookup {
-        |_, _| super::ForeignKeyComparison::StoredValues
+        |_, _, _| super::ForeignKeyComparison::StoredValues
     }
 
     fn unchanged_child_key_check(&self) -> super::UnchangedChildKeyCheck {

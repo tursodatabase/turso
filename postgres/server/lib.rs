@@ -721,7 +721,7 @@ enum BinaryEncoding {
     Float4,
     Float8,
     Bytea,
-    /// Four bytes, the oid as an unsigned number: regclass and regtype.
+    /// Four bytes for the unsigned OID of a relation, type or procedure.
     OidAlias,
     /// The byte 1, which is the version of the format, and then the text.
     Jsonb,
@@ -739,7 +739,7 @@ impl BinaryEncoding {
             Type::FLOAT4 => Some(Self::Float4),
             Type::FLOAT8 => Some(Self::Float8),
             Type::BYTEA => Some(Self::Bytea),
-            Type::REGCLASS | Type::REGTYPE => Some(Self::OidAlias),
+            Type::REGCLASS | Type::REGTYPE | Type::REGPROC => Some(Self::OidAlias),
             Type::JSONB => Some(Self::Jsonb),
             _ => None,
         }
@@ -1213,6 +1213,7 @@ fn sqlite_type_to_pg_type(type_str: &str) -> Type {
         "BOOLEAN" | "BOOL" => Type::BOOL,
         "REGCLASS" => Type::REGCLASS,
         "REGTYPE" => Type::REGTYPE,
+        "REGPROC" => Type::REGPROC,
         "INT2VECTOR" => Type::INT2_VECTOR,
         "OIDVECTOR" => Type::OID_VECTOR,
         "UUID" => Type::UUID,
@@ -1719,6 +1720,12 @@ mod tests {
                 Type::REGCLASS,
                 b"\0\0\0\x04\0\0\x04\xeb",
                 b"\0\0\0\x08pg_class",
+            ),
+            (
+                "SELECT typinput AS f FROM pg_type WHERE typname = 'int4'",
+                Type::REGPROC,
+                b"\0\0\0\x04\0\0\0\x2a",
+                b"\0\0\0\x06int4in",
             ),
             (
                 "SELECT 'int4'::regtype",

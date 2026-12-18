@@ -117,7 +117,7 @@ pub(crate) fn argument_type(
         return Ok(Some(ArgType::Known(oid)));
     }
     Ok(crate::pg_type::built_in_type(oid)
-        .map(|ty| ty.array_oid)
+        .map(|ty| i64::from(ty.catalog().typarray))
         .filter(|oid| *oid != 0)
         .map(ArgType::Known))
 }

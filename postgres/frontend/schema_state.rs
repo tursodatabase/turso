@@ -26,6 +26,7 @@ use crate::indexes;
 use crate::namespace::{self, acl::NamespaceAcls};
 use crate::policies;
 use crate::roles::{self, RoleCatalog};
+use crate::type_catalog::{self, TypeCatalog};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SchemaState {
@@ -33,6 +34,7 @@ pub(crate) struct SchemaState {
     pub(crate) defaults: Arc<ColumnDefaults>,
     pub(crate) constraints: Arc<ConstraintCatalog>,
     pub(crate) roles: Arc<RoleCatalog>,
+    pub(crate) types: Arc<TypeCatalog>,
     pub(crate) functions: Arc<FunctionCatalog>,
     pub(crate) namespace_acls: Arc<NamespaceAcls>,
 }
@@ -65,6 +67,7 @@ struct SchemaStateRows {
     defaults: ColumnDefaults,
     constraints: ConstraintCatalog,
     roles: RoleCatalog,
+    types: TypeCatalog,
     functions: FunctionCatalog,
     namespace_acls: NamespaceAcls,
 }
@@ -91,12 +94,13 @@ enum Table {
     Constraints,
     Roles,
     Memberships,
+    Types,
     Functions,
     Namespaces,
 }
 
 impl Table {
-    const ALL: [Table; 10] = [
+    const ALL: [Table; 11] = [
         Table::Classes,
         Table::Indexes,
         Table::Policies,
@@ -105,6 +109,7 @@ impl Table {
         Table::Constraints,
         Table::Roles,
         Table::Memberships,
+        Table::Types,
         Table::Functions,
         Table::Namespaces,
     ];
@@ -121,6 +126,7 @@ impl Table {
             Table::Constraints => constraints::schema_state_query(schema),
             Table::Roles => roles::schema_state_query(schema),
             Table::Memberships => auth_members::schema_state_query(schema),
+            Table::Types => type_catalog::schema_state_query(schema),
             Table::Functions => function_catalog::schema_state_query(schema),
             Table::Namespaces => namespace::acl::schema_state_query(schema),
         })
@@ -167,6 +173,7 @@ impl LoadStep for SchemaStateRows {
             Table::Constraints => self.constraints = ConstraintCatalog::from_rows(rows)?,
             Table::Roles => self.roles = RoleCatalog::new(rows, &[])?,
             Table::Memberships => self.roles.set_memberships(rows)?,
+            Table::Types => self.types = TypeCatalog::new(rows)?,
             Table::Functions => self.functions = FunctionCatalog::new(rows)?,
             Table::Namespaces => {
                 self.namespace_acls = NamespaceAcls::new(rows, &self.roles)?;
@@ -186,6 +193,7 @@ impl SchemaStateRows {
             defaults: Arc::new(defaults),
             constraints: Arc::new(std::mem::take(&mut self.constraints)),
             roles: Arc::new(std::mem::take(&mut self.roles)),
+            types: Arc::new(std::mem::take(&mut self.types)),
             functions: Arc::new(std::mem::take(&mut self.functions)),
             namespace_acls: Arc::new(std::mem::take(&mut self.namespace_acls)),
         }));

@@ -32,10 +32,10 @@ pub use catalog::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, Catalog, CatalogApply,
     CatalogCmd, CmdContext, CmdOrigin, CreateFunction, CreateIndex, CreateMaterializedView,
     CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView,
-    CreateVirtualTable, Dependent, DependentObject, DropColumn, DropFunction, DropIndex,
-    DropSchema, DropSequence, DropTable, DropTrigger, DropType, DropView, EnumLabelChange,
-    GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable,
-    RewrittenTrigger, RewrittenView, TableText, TempTriggerOfRenamedTable,
+    CreateVirtualTable, Dependent, DependentObject, DomainDefinition, DropColumn, DropFunction,
+    DropIndex, DropSchema, DropSequence, DropTable, DropTrigger, DropType, DropView,
+    EnumLabelChange, GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn,
+    RenameTable, RewrittenTrigger, RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
 pub use checks::DialectChecks;
 pub use typing::{DialectTyping, FunctionInfo, Untyped, Volatility};
@@ -1359,8 +1359,11 @@ pub enum UnchangedChildKeyCheck {
 /// value of the parent key column that it references, from the types of the
 /// two columns. The schema calls it when it resolves a foreign key, for two
 /// columns of STRICT tables whose declared types differ.
-pub type ForeignKeyComparisonLookup =
-    fn(child: &KeyColumnTypes, parent: &KeyColumnTypes) -> ForeignKeyComparison;
+pub type ForeignKeyComparisonLookup = fn(
+    schema: &crate::schema::Schema,
+    child: &KeyColumnTypes,
+    parent: &KeyColumnTypes,
+) -> ForeignKeyComparison;
 
 /// The types of a key column of a foreign key (see [column_type_refs]).
 #[derive(Debug)]

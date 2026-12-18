@@ -1027,7 +1027,7 @@ pub(crate) fn name_at_location(sql: &str, location: usize) -> Option<String> {
 
 /// The byte offset just past the name that starts at byte offset
 /// `location` of `sql`, with the schema that may be in front of it.
-fn qualified_name_end(sql: &str, location: usize) -> Result<usize, ParseError> {
+pub fn qualified_name_end(sql: &str, location: usize) -> Result<usize, ParseError> {
     use pg_query::protobuf::Token;
 
     let scan = pg_query::scan(sql).map_err(|e| ParseError::PgQuery(e.into()))?;

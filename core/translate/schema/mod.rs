@@ -10,7 +10,7 @@ pub(crate) use sqlite_schema_rows::{
 
 use crate::dialect::{
     AutomaticIndex, CastSource, CatalogCmd, CmdContext, CreateSchema, CreateTable, CreateType,
-    CreateVirtualTable, DropSchema, DropTable, DropType, EnumLabelChange,
+    CreateVirtualTable, DomainDefinition, DropSchema, DropTable, DropType, EnumLabelChange,
     ForeignKeyColumnCountCheck, TableText, TypeIdentity, TypeRef,
 };
 use std::collections::BTreeSet;
@@ -3186,9 +3186,14 @@ fn emit_type_definition(
     cmd_context: &CmdContext<'_>,
     name: &str,
     sql: TypeText,
+    domain: Option<DomainDefinition<'_>>,
     replace: bool,
 ) -> Result<()> {
-    let create = CreateType { name, sql: &sql };
+    let create = CreateType {
+        name,
+        sql: &sql,
+        domain,
+    };
     let cmd = if replace {
         CatalogCmd::ReplaceType(create)
     } else {
@@ -3212,6 +3217,7 @@ fn emit_type_definition(
 fn persist_type_definition(
     normalized_name: String,
     sql: TypeText,
+    domain: Option<DomainDefinition<'_>>,
     resolver: &Resolver,
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
@@ -3224,7 +3230,7 @@ fn persist_type_definition(
         .is_some();
 
     let cmd_context = CmdContext::new(connection, resolver, MAIN_DB_ID);
-    emit_type_definition(program, &cmd_context, &normalized_name, sql, false)?;
+    emit_type_definition(program, &cmd_context, &normalized_name, sql, domain, false)?;
 
     if types_table_exists {
         // Only when this path emitted no cookie above. `AddType` registers the type in the
@@ -3378,7 +3384,7 @@ pub(super) fn translate_create_type(
         _ => TypeText::Literal(build_create_type_sql(&normalized_name, body)?),
     };
 
-    persist_type_definition(normalized_name, sql, resolver, connection, program)
+    persist_type_definition(normalized_name, sql, None, resolver, connection, program)
 }
 
 /// Build canonical CREATE TYPE SQL from a normalized name and parsed body.
@@ -3665,6 +3671,11 @@ pub(super) fn translate_create_domain(
     persist_type_definition(
         normalized_name,
         TypeText::Literal(sql),
+        Some(DomainDefinition {
+            base: base_type,
+            not_null,
+            default: default.as_deref(),
+        }),
         resolver,
         connection,
         program,
@@ -3787,7 +3798,7 @@ pub(super) fn translate_alter_type(
         TypeText::Literal(type_sql_text(&pieces)?)
     };
 
-    emit_type_definition(program, &cmd_context, &normalized_name, sql, true)?;
+    emit_type_definition(program, &cmd_context, &normalized_name, sql, None, true)?;
     emit_schema_cookie(resolver, program);
     Ok(())
 }

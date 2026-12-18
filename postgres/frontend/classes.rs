@@ -1314,18 +1314,19 @@ impl Catalog for PostgresCatalog {
                 emit_dependencies_after_dropped_column(program, ctx, column)?;
             }
             CatalogCmd::DropType(ty) => {
-                let registered = ctx.schema.get_type_def_unchecked(ty.name).map_or_else(
-                    || ty.name.to_string(),
-                    |type_def| type_def.stored_name().to_string(),
-                );
-                crate::enum_labels::emit_delete_enum_labels(program, ctx.schema, &registered)?;
+                crate::type_catalog::emit_drop(program, ctx.schema, ty.name)?;
+            }
+            CatalogCmd::CreateType(ty) => {
+                // An enum needs its oid earlier, when it writes its labels.
+                if let Some(domain) = ty.domain {
+                    crate::type_catalog::emit_create(program, ctx, ty.name, Some(domain))?;
+                }
             }
             // A trigger has no class row, and neither has a virtual table,
             // a domain or a schema.
             CatalogCmd::CreateTrigger(_)
             | CatalogCmd::DropTrigger(_)
             | CatalogCmd::CreateVirtualTable(_)
-            | CatalogCmd::CreateType(_)
             | CatalogCmd::ReplaceType(_)
             | CatalogCmd::CreateSchema(_)
             | CatalogCmd::DropSchema(_) => {}
