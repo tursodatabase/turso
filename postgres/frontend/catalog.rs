@@ -323,10 +323,10 @@ impl Dialect for PostgresDialect {
         Ok(encode_pg_schema_sql(&sql))
     }
 
-    fn table_statement_with_call_schemas(
+    fn qualify_calls_in_ddl(
         &self,
         _statement: &str,
-        _calls: &[turso_core::dialect::CallSchema],
+        _calls: &[turso_core::dialect::CallQualifier],
     ) -> Result<String> {
         unreachable!("the typer of this dialect gives no schema for a function")
     }
@@ -840,8 +840,8 @@ impl Dialect for PostgresDialect {
         true
     }
 
-    fn row_count_evaluation(&self) -> turso_core::dialect::RowCountEvaluation {
-        turso_core::dialect::RowCountEvaluation::MustBeInteger
+    fn limit_offset_evaluation(&self) -> turso_core::dialect::LimitOffsetEvaluation {
+        turso_core::dialect::LimitOffsetEvaluation::MustBeInteger
     }
 
     fn rejects_scalar_subquery_with_several_rows(&self) -> bool {

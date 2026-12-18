@@ -9,8 +9,8 @@ use rustc_hash::FxHashMap as HashMap;
 use super::plan::{Plan, ResultSetColumn, SelectPlan, TableReferences};
 use crate::ast::{self, Expr, TableInternalId};
 use crate::dialect::{
-    AssignKind, AssignTarget, CallShape, ChosenCall, ExprPlace, ResultListUse, StatementTyper,
-    UnifyPlace,
+    AssignKind, AssignTarget, CallResolution, CallSyntax, ExprClauseKind, ResultListUse,
+    StatementTyper, UnifyKind,
 };
 use crate::schema::{BTreeTable, Column};
 use crate::translate::expr::{walk_expr, WalkControl};
@@ -19,13 +19,13 @@ use crate::Result;
 /// The typer of the statement, if its dialect has one. The forks of a resolver share it.
 /// With no typer, each method does nothing.
 #[derive(Debug, Clone)]
-pub(crate) struct Typing(Option<Rc<StatementTyping>>);
+pub(crate) struct TyperHandle(Option<Rc<StatementTypingState>>);
 
-impl Typing {
+impl TyperHandle {
     /// Starts the typing of a statement whose names `catalog` resolves.
     pub(crate) fn start(catalog: &crate::translate::catalog::CatalogContext<'_>) -> Self {
         Self(catalog.typer_if_any().map(|typer| {
-            Rc::new(StatementTyping::new(
+            Rc::new(StatementTypingState::new(
                 typer.statement_typer(catalog.search_order(), catalog.usage_role()),
             ))
         }))
@@ -33,13 +33,13 @@ impl Typing {
 
     /// Whether the statement has a typer. Ask only where the two paths split before any typed
     /// node exists. `scripts/lint/rules/` names each such place.
-    pub(super) fn is_typed(&self) -> bool {
+    pub(super) fn has_typer(&self) -> bool {
         self.0.is_some()
     }
 
     /// The typer, for code that holds a typed node or column.
     #[track_caller]
-    pub(super) fn typed(&self) -> &StatementTyping {
+    pub(super) fn typer(&self) -> &StatementTypingState {
         self.0
             .as_deref()
             .expect("only a typed statement has typed nodes and typed columns")
@@ -47,41 +47,41 @@ impl Typing {
 
     /// Panics with `what` when the statement has a typer.
     #[track_caller]
-    pub(super) fn assert_untyped(&self, what: &str) {
+    pub(super) fn assert_no_typer(&self, what: &str) {
         assert!(self.0.is_none(), "{what}");
     }
 
     /// Panics when the statement has a typer and `expr` needs SQLite code.
-    pub(super) fn assert_no_engine_code(&self, expr: &Expr) {
+    pub(super) fn assert_no_untyped_nodes(&self, expr: &Expr) {
         if self.0.is_some() {
-            crate::translate::expr::assert_no_engine_code(expr);
+            crate::translate::expr::assert_no_untyped_nodes(expr);
         }
     }
 
-    /// Fails with a typer: a stored value must go through [StatementTyping::assign].
-    pub(super) fn refuse_engine_assignment(&self) -> Result<()> {
+    /// Fails with a typer: a stored value must go through [StatementTypingState::coerce_to_column].
+    pub(super) fn reject_untyped_assignment(&self) -> Result<()> {
         match &self.0 {
-            Some(_) => Err(crate::dialect::typer::not_wired(
+            Some(_) => Err(crate::dialect::typer::typer_gap_error(
                 "a value that a column stores",
             )),
             None => Ok(()),
         }
     }
 
-    /// [StatementTyping::finish].
+    /// [StatementTypingState::finish_expr].
     pub(crate) fn finish(
         &self,
         expr: &mut Expr,
-        place: ExprPlace,
+        place: ExprClauseKind,
         tables: Option<&TableReferences>,
     ) -> Result<()> {
         match &self.0 {
-            Some(typing) => typing.finish(expr, place, tables),
+            Some(typing) => typing.finish_expr(expr, place, tables),
             None => Ok(()),
         }
     }
 
-    /// [StatementTyping::assign_to_column].
+    /// [StatementTypingState::assign_to_column].
     pub(super) fn assign_to_column(
         &self,
         expr: &mut Expr,
@@ -95,7 +95,7 @@ impl Typing {
         }
     }
 
-    /// [StatementTyping::assign_insert_value].
+    /// [StatementTypingState::assign_insert_value].
     pub(super) fn assign_insert_value<'c>(
         &self,
         value: &mut Expr,
@@ -120,7 +120,7 @@ impl Typing {
         }
     }
 
-    /// [StatementTyping::finish_result_list].
+    /// [StatementTypingState::finish_result_list].
     pub(super) fn finish_result_list(
         &self,
         columns: &mut [ResultSetColumn],
@@ -133,7 +133,7 @@ impl Typing {
         }
     }
 
-    /// [StatementTyping::finish_unevaluated_result_list].
+    /// [StatementTypingState::finish_unevaluated_result_list].
     pub(super) fn finish_unevaluated_result_list(
         &self,
         columns: &mut [ResultSetColumn],
@@ -148,7 +148,7 @@ impl Typing {
         }
     }
 
-    /// [StatementTyping::finish_result_exprs].
+    /// [StatementTypingState::finish_result_exprs].
     pub(super) fn finish_result_exprs(
         &self,
         columns: &mut [&mut Expr],
@@ -161,7 +161,7 @@ impl Typing {
         }
     }
 
-    /// [StatementTyping::value_type], or None with no typer.
+    /// [StatementTypingState::value_type], or None with no typer.
     pub(super) fn value_type(
         &self,
         expr: &Expr,
@@ -172,7 +172,7 @@ impl Typing {
             .map(|typing| typing.value_type(expr, tables))
     }
 
-    /// [StatementTyping::schema_value_type], or None with no typer.
+    /// [StatementTypingState::schema_value_type], or None with no typer.
     pub(super) fn schema_value_type(
         &self,
         expr: &Expr,
@@ -184,7 +184,7 @@ impl Typing {
             .map(|typing| typing.schema_value_type(expr, tables, self_table))
     }
 
-    /// [StatementTyping::bound_value_type], or None with no typer.
+    /// [StatementTypingState::bound_value_type], or None with no typer.
     pub(super) fn bound_value_type(
         &self,
         expr: &Expr,
@@ -246,12 +246,15 @@ impl Typing {
     }
 
     /// Refuses a column that JOIN USING merges from several tables.
-    pub(super) fn refuse_merged_columns(&self, columns: &[ast::ResultColumn]) -> Result<()> {
+    pub(super) fn reject_join_using_merged_columns(
+        &self,
+        columns: &[ast::ResultColumn],
+    ) -> Result<()> {
         let merges_tables = |column: &ast::ResultColumn| matches!(column, ast::ResultColumn::Expr(expr, _) if matches!(**expr, Expr::MergedColumn(_)));
         if self.0.is_some() && columns.iter().any(merges_tables) {
             // FIXME(pg-typer-hooks): see typed_using_equality. The merged
             // column of a FULL or RIGHT JOIN needs a typed COALESCE.
-            return Err(crate::dialect::typer::not_wired(
+            return Err(crate::dialect::typer::typer_gap_error(
                 "a column that JOIN USING merges from several tables",
             ));
         }
@@ -273,21 +276,21 @@ impl Typing {
 
     /// Panics when the statement has a typer and `columns`, the result columns with no type,
     /// is not empty.
-    pub(super) fn assert_engine_types_results(&self, columns: &[ResultSetColumn]) {
+    pub(super) fn assert_no_untyped_result_columns(&self, columns: &[ResultSetColumn]) {
         assert!(
             self.0.is_none() || columns.is_empty(),
             "a typed statement's result column has no type"
         );
     }
 
-    /// [StatementTyping::set_subquery_columns].
+    /// [StatementTypingState::set_subquery_columns].
     pub(super) fn set_subquery_columns(&self, subquery_id: TableInternalId, plan: &Plan) {
         if let Some(typing) = &self.0 {
             typing.set_subquery_columns(subquery_id, plan);
         }
     }
 
-    /// [StatementTyping::copy_subquery_columns].
+    /// [StatementTypingState::copy_subquery_columns].
     pub(super) fn copy_subquery_columns(
         &self,
         subquery_id: TableInternalId,
@@ -317,7 +320,7 @@ impl Typing {
 
     /// The value of a column with no DEFAULT when the statement gives none. None with no typer.
     /// It is a NULL converted to the column type, so that a domain checks its constraints.
-    pub(super) fn null_of_column(
+    pub(super) fn implicit_null_default(
         &self,
         column: &Column,
         resolver: &crate::translate::emitter::Resolver,
@@ -427,22 +430,23 @@ impl Typing {
 }
 
 /// The typing state of one statement of a typed dialect.
-pub(crate) struct StatementTyping {
+pub(crate) struct StatementTypingState {
     typer: RefCell<Box<dyn StatementTyper>>,
     /// The result column types of each planned subquery expression.
     subquery_columns: RefCell<HashMap<TableInternalId, Vec<ast::ValueType>>>,
-    /// The code of each aggregate call. Name binding makes it, because the planner does not
+    /// The function of each aggregate call. Name binding makes it, because the planner does not
     /// know the argument types.
     aggregates: RefCell<Vec<(Expr, crate::sync::Arc<crate::dialect::DialectAggregate>)>>,
 }
 
-impl std::fmt::Debug for StatementTyping {
+impl std::fmt::Debug for StatementTypingState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StatementTyping").finish_non_exhaustive()
+        f.debug_struct("StatementTypingState")
+            .finish_non_exhaustive()
     }
 }
 
-impl StatementTyping {
+impl StatementTypingState {
     pub(crate) fn new(typer: Box<dyn StatementTyper>) -> Self {
         Self {
             typer: RefCell::new(typer),
@@ -451,7 +455,7 @@ impl StatementTyping {
         }
     }
 
-    /// Keeps the code of an aggregate call for the planner.
+    /// Keeps the function of an aggregate call for the planner.
     pub(super) fn add_aggregate(
         &self,
         call: &Expr,
@@ -459,21 +463,21 @@ impl StatementTyping {
     ) {
         self.aggregates
             .borrow_mut()
-            .push((query_free_aggregate(call), aggregate));
+            .push((aggregate_at_level_zero(call), aggregate));
     }
 
-    /// The code that [Self::add_aggregate] kept for `call`.
+    /// The function that [Self::add_aggregate] kept for `call`.
     pub(super) fn aggregate(
         &self,
         call: &Expr,
     ) -> crate::sync::Arc<crate::dialect::DialectAggregate> {
-        let call = query_free_aggregate(call);
+        let call = aggregate_at_level_zero(call);
         self.aggregates
             .borrow()
             .iter()
             .find(|(kept, _)| *kept == call)
             .map(|(_, aggregate)| aggregate.clone())
-            .expect("name binding keeps the code of each aggregate call that it writes")
+            .expect("name binding keeps the function of each aggregate call that it writes")
     }
 
     /// [StatementTyper::type_node].
@@ -488,22 +492,22 @@ impl StatementTyping {
     }
 
     /// [StatementTyper::resolve_call].
-    pub(super) fn call(
+    pub(super) fn resolve_call(
         &self,
         call: &mut Expr,
-        shape: CallShape,
+        shape: CallSyntax,
         tables: Option<&TableReferences>,
-    ) -> Result<ChosenCall> {
+    ) -> Result<CallResolution> {
         self.typer
             .borrow_mut()
             .resolve_call(call, shape, &self.bound_names(tables))
     }
 
     /// [StatementTyper::finish_expr], then asserts that only typed nodes are left.
-    pub(crate) fn finish(
+    pub(crate) fn finish_expr(
         &self,
         expr: &mut Expr,
-        place: ExprPlace,
+        place: ExprClauseKind,
         tables: Option<&TableReferences>,
     ) -> Result<()> {
         self.typer
@@ -514,7 +518,7 @@ impl StatementTyping {
     }
 
     /// [StatementTyper::coerce_to_column], then completes `expr` as a stored value.
-    fn assign(
+    fn coerce_to_column(
         &self,
         expr: &mut Expr,
         target: &AssignTarget<'_>,
@@ -523,11 +527,11 @@ impl StatementTyping {
         self.typer
             .borrow_mut()
             .coerce_to_column(expr, target, &self.bound_names(tables))?;
-        self.finish(expr, ExprPlace::Stored, tables)
+        self.finish_expr(expr, ExprClauseKind::Stored, tables)
     }
 
     /// [StatementTyper::coerce_sql_body_to_result] for the body of an inlined SQL function.
-    pub(super) fn function_result(
+    pub(super) fn coerce_sql_body_to_result(
         &self,
         body: &mut Expr,
         result: ast::ValueType,
@@ -544,7 +548,7 @@ impl StatementTyping {
 
     /// [StatementTyper::make_sql_body_strict] for the body of an inlined strict SQL function.
     /// - `parameters`: the types of the Param nodes of `body`.
-    pub(super) fn strict_function_body(
+    pub(super) fn make_sql_body_strict(
         &self,
         body: &mut Expr,
         parameters: &[ast::DialectType],
@@ -569,11 +573,11 @@ impl StatementTyping {
     ) -> Result<()> {
         match column {
             Some(column) => self.assign_to_column(value, column, AssignKind::Insert, tables),
-            None => self.finish(value, ExprPlace::Stored, tables),
+            None => self.finish_expr(value, ExprClauseKind::Stored, tables),
         }
     }
 
-    /// [StatementTyping::assign] for `expr`, a value that `column` stores.
+    /// [StatementTypingState::coerce_to_column] for `expr`, a value that `column` stores.
     pub(super) fn assign_to_column(
         &self,
         expr: &mut Expr,
@@ -593,7 +597,7 @@ impl StatementTyping {
             ty,
             kind,
         };
-        self.assign(expr, &target, tables)
+        self.coerce_to_column(expr, &target, tables)
     }
 
     /// [StatementTyper::unify]. Input `i` is bound to `tables[i]`.
@@ -601,15 +605,15 @@ impl StatementTyping {
         &self,
         inputs: &mut [&mut Expr],
         tables: &[Option<&TableReferences>],
-        place: UnifyPlace,
+        place: UnifyKind,
     ) -> Result<ast::ValueType> {
         let names: Vec<BoundNames<'_>> = tables
             .iter()
             .map(|tables| self.bound_names(*tables))
             .collect();
-        let contexts: Vec<&dyn ast::BoundTypes> = names
+        let contexts: Vec<&dyn ast::ColumnTypes> = names
             .iter()
-            .map(|names| names as &dyn ast::BoundTypes)
+            .map(|names| names as &dyn ast::ColumnTypes)
             .collect();
         self.typer.borrow_mut().unify(inputs, &contexts, place)
     }
@@ -656,7 +660,7 @@ impl StatementTyping {
         tables: &TableReferences,
     ) -> Result<()> {
         for column in columns.iter_mut() {
-            self.finish(column, ExprPlace::Result, Some(tables))?;
+            self.finish_expr(column, ExprClauseKind::Result, Some(tables))?;
         }
         self.typer.borrow_mut().finish_result_list(
             columns,
@@ -693,7 +697,7 @@ impl StatementTyping {
             Expr::Register {
                 register: _register,
                 custom_type: _custom_type,
-            } => Err(crate::dialect::typer::not_wired(
+            } => Err(crate::dialect::typer::typer_gap_error(
                 "an argument that the statement computed before",
             )),
             _ => Ok(match self_table {
@@ -793,7 +797,7 @@ struct BoundNames<'a> {
     subquery_columns: &'a RefCell<HashMap<TableInternalId, Vec<ast::ValueType>>>,
 }
 
-impl ast::BoundTypes for BoundNames<'_> {
+impl ast::ColumnTypes for BoundNames<'_> {
     fn column_type(&self, table: TableInternalId, column: usize) -> ast::ValueType {
         let column = match self.self_table {
             Some(self_table) if table.is_self_table() => self_table.columns().get(column),
@@ -849,7 +853,7 @@ fn assert_typed(expr: &Expr) {
 }
 
 /// `call` with `levels_up` 0, so that a copy of the call in another query matches it.
-fn query_free_aggregate(call: &Expr) -> Expr {
+fn aggregate_at_level_zero(call: &Expr) -> Expr {
     let mut call = call.clone();
     let Expr::Typed(typed) = &mut call else {
         unreachable!("a typed aggregate call is an Aggregate node");

@@ -71,7 +71,7 @@ pub struct ValueType {
 /// How `left IN (subquery)` compares its left side with one column of the subquery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct InColumnTest {
+pub struct InSubqueryColumnTest {
     /// The `=` operator.
     pub operator: OperatorId,
     pub input_collation: CollationId,
@@ -163,7 +163,7 @@ pub enum SqlValueFunction {
 /// The syntax of a call besides its name and arguments. It limits which functions match.
 /// Example: `f(*)` can only be an aggregate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CallShape {
+pub struct CallSyntax {
     /// `f(*)`.
     pub star: bool,
     /// `f(DISTINCT ...)`.
@@ -180,7 +180,7 @@ pub struct CallShape {
 
 /// The result of `StatementTyper::resolve_call`: the function that a call means.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChosenCall {
+pub struct CallResolution {
     pub target: CallTarget,
     pub kind: CallKind,
     pub result: ValueType,
@@ -210,11 +210,11 @@ pub enum CallKind {
 
 /// Where an expression is in a statement (PostgreSQL's ParseExprKind).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExprPlace {
+pub enum ExprClauseKind {
     /// WHERE, HAVING, JOIN ON, FILTER, CHECK and so on. `clause` names it in the error.
     Condition { clause: &'static str },
     /// LIMIT, OFFSET, or a ROWS frame offset.
-    RowCount { clause: &'static str },
+    LimitOffset { clause: &'static str },
     /// A result column of a query, or of RETURNING.
     Result,
     /// A term of GROUP BY, ORDER BY, DISTINCT ON or PARTITION BY.
@@ -251,7 +251,7 @@ pub enum AssignKind {
 /// What [StatementTyper::unify] unifies. The error names it.
 /// A chain of set operations calls the hook once per operation, from the left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnifyPlace {
+pub enum UnifyKind {
     Union,
     /// Its inputs can have different collations, and the column then has none.
     UnionAll,
@@ -326,7 +326,7 @@ pub enum Strategy {
 
 /// What a caller of [DialectTyper::key_order] needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyNeed {
+pub enum KeyRequirement {
     /// An order: ORDER BY, an index key, MIN and MAX.
     Order,
     /// Only equality: GROUP BY, DISTINCT, set operations. A type with no order can have it.
@@ -353,7 +353,7 @@ pub struct KeyOrder {
     /// True when core's own comparison of stored values agrees with `compare`, so core
     /// compares without a call. Example: int4 is stored as an integer.
     /// Claim it only when a test proves it.
-    pub engine_order: bool,
+    pub native_order: bool,
 }
 
 /// Syntax that needs types to resolve. Binding replaces each one with a [Typed] node,

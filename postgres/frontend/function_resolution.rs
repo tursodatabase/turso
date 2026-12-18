@@ -79,7 +79,7 @@ pub(crate) fn choose(name: &str, arguments: &[OperandType]) -> Result<Option<Fun
 ///
 /// FIXME(pg-expression-types): A value that has no type, such as a NULL, a
 /// subquery or a column of a table that is not STRICT, fails here, and an
-/// engine type is read as the PostgreSQL type it most often stands for. Typing
+/// engine type is read as the PostgreSQL type it most often stands for. TyperHandle
 /// every value removes both.
 pub(crate) fn argument_type(
     name: &str,

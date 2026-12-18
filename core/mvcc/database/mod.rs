@@ -222,21 +222,21 @@ impl SortableIndexKey {
             )?),
             metadata,
         };
-        key.refuse_comparison_that_can_fail()?;
+        key.reject_fallible_comparator()?;
         key.check_stored()?;
         Ok(key)
     }
 
-    fn refuse_comparison_that_can_fail(&self) -> Result<()> {
+    fn reject_fallible_comparator(&self) -> Result<()> {
         for info in self.metadata.key_info.iter() {
             match &info.collation {
                 CollationSeq::Text(_) | CollationSeq::Type(_) => {}
                 // FIXME(pg-opfamily): the index skip list compares keys with `Ord`, which cannot
                 // fail. So it takes only typed keys with a total comparison. Other keys need a
                 // list whose comparison can fail.
-                CollationSeq::Dialect(ordering) if ordering.is_total() => {}
+                CollationSeq::Dialect(ordering) if ordering.is_infallible() => {}
                 CollationSeq::Dialect(_) => {
-                    return Err(crate::translate::collate::engine_cannot_compare());
+                    return Err(crate::translate::collate::no_native_comparison_error());
                 }
             }
         }

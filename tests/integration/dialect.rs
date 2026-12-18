@@ -3151,7 +3151,7 @@ mod typing {
     use std::collections::HashMap;
     use std::sync::Mutex;
     use turso_core::ast::{
-        self, BoundTypes, CollationId, Datum, DialectType, FunctionId, Literal, Operator,
+        self, CollationId, ColumnTypes, Datum, DialectType, FunctionId, Literal, Operator,
         OperatorId, TypeId, Typed, ValueType,
     };
     use turso_core::DialectError;
@@ -3203,7 +3203,7 @@ mod typing {
     const INT_ARRAY_OUT: FunctionId = FunctionId(9121);
     const TEXT_ARRAY_OUT: FunctionId = FunctionId(9122);
     const RECORD_OUT: FunctionId = FunctionId(9123);
-    /// The dialect has no code for these two.
+    /// The dialect has no function for these two.
     const PAIR_IN: FunctionId = FunctionId(9124);
     const VARCHAR_OUT: FunctionId = FunctionId(9125);
     const COUNT: FunctionId = FunctionId(2147);
@@ -3681,7 +3681,7 @@ mod typing {
                 Ok(integer(count as i64))
             })
         },
-        // The typer chooses the function, and the dialect has no code for it.
+        // The typer chooses the function, and the dialect has no implementation for it.
         callable(NOCODE.0, "nocode", &[INT], INT, |_, _, _| {
             unreachable!("the function has no code")
         }),
@@ -3831,7 +3831,7 @@ mod typing {
         }
     }
 
-    impl ScalarCode for MockCode {
+    impl DialectScalarFunc for MockCode {
         fn call(&self, context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
             let function = self.function;
             let site = context.site;
@@ -3863,7 +3863,7 @@ mod typing {
         calls: Calls,
     }
 
-    impl ComparisonCode for MockComparison {
+    impl DialectCompareFunc for MockComparison {
         fn compare(
             &self,
             site: &CallSite,
@@ -3883,7 +3883,7 @@ mod typing {
             compare_keys(function.id, site.input_collation, &lhs, &rhs)
         }
 
-        fn total(&self, site: &CallSite) -> bool {
+        fn infallible(&self, site: &CallSite) -> bool {
             // The comparison of two texts fails for the text `!`.
             site.function != Some(TEXT_CMP)
         }
@@ -3892,11 +3892,11 @@ mod typing {
     /// The code of a typed node that names no function.
     #[derive(Debug)]
     struct MockNode {
-        node: NodeCode,
+        node: NodeOp,
         calls: Calls,
     }
 
-    impl ScalarCode for MockNode {
+    impl DialectScalarFunc for MockNode {
         fn call(&self, context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
             let site = context.site;
             assert_eq!(site.function, None);
@@ -3906,13 +3906,13 @@ mod typing {
                 assert_stored(value, ty.ty.id);
             }
             match self.node {
-                NodeCode::Array { ty, element, .. } => {
+                NodeOp::Array { ty, element, .. } => {
                     count_call(&self.calls, "array");
                     assert_eq!(site.result.ty.id, ty);
                     let values: Vec<Value> = values.into_iter().cloned().collect();
                     Ok(encode_array(element, &values))
                 }
-                NodeCode::Row { ty } => {
+                NodeOp::Row { ty } => {
                     count_call(&self.calls, "row");
                     assert_eq!(site.result.ty.id, ty);
                     let fields: Vec<Value> = values
@@ -3925,7 +3925,7 @@ mod typing {
                         .collect();
                     Ok(encode_array(TEXT, &fields))
                 }
-                NodeCode::RowNullTest { is_null } => {
+                NodeOp::RowNullTest { is_null } => {
                     count_call(&self.calls, "row_null_test");
                     // A NULL row is NULL. A row that is not NULL is NULL when
                     // every field is NULL, and is not NULL when no field is.
@@ -3936,24 +3936,24 @@ mod typing {
                             .all(|field| matches!(field, Value::Null) == is_null),
                     }))
                 }
-                NodeCode::SqlValue { .. } => {
+                NodeOp::SqlValue { .. } => {
                     count_call(&self.calls, "sql_value");
                     Ok(text_value("today"))
                 }
-                NodeCode::RowCount { clause } => {
+                NodeOp::LimitOffsetCheck { clause } => {
                     count_call(&self.calls, clause);
                     if !matches!(values[0], Value::Null) && int(values[0]) < 0 {
                         return Err(dialect_error("2201W", format!("negative {clause}")));
                     }
                     Ok(values[0].clone())
                 }
-                NodeCode::Relabel { .. } => {
+                NodeOp::Relabel { .. } => {
                     unreachable!("the test dialect converts no relabeled value")
                 }
-                NodeCode::DomainNotNull { .. } | NodeCode::DomainCheck { .. } => {
+                NodeOp::DomainNotNull { .. } | NodeOp::DomainCheck { .. } => {
                     unreachable!("the test dialect has no domains")
                 }
-                NodeCode::Subscript { .. } => {
+                NodeOp::Subscript { .. } => {
                     unreachable!("the test dialect gives no code for a subscript")
                 }
             }
@@ -3966,7 +3966,7 @@ mod typing {
         calls: Calls,
     }
 
-    impl ArrayCode for MockArray {
+    impl DialectArrayOps for MockArray {
         fn element(&self) -> ValueType {
             plain(self.element)
         }
@@ -4026,7 +4026,7 @@ mod typing {
         }
     }
 
-    impl AggregateCode for MockAggregate {
+    impl DialectAggFunc for MockAggregate {
         fn start(&self, context: &CallContext<'_>) -> Result<Box<dyn AggregateState>> {
             self.check_site(context.site);
             count_call(&self.calls, &format!("{}.start", self.name()));
@@ -4132,9 +4132,9 @@ mod typing {
             "typing-test"
         }
 
-        // The typer's code tests each count (NodeCode::RowCount).
-        fn row_count_evaluation(&self) -> turso_core::dialect::RowCountEvaluation {
-            turso_core::dialect::RowCountEvaluation::DialectCode
+        // The typer's function tests each count (NodeOp::LimitOffsetCheck).
+        fn limit_offset_evaluation(&self) -> turso_core::dialect::LimitOffsetEvaluation {
+            turso_core::dialect::LimitOffsetEvaluation::ByDialect
         }
 
         fn typer<'a>(
@@ -4306,7 +4306,7 @@ mod typing {
             }
         }
 
-        fn key_order(&self, ty: ValueType, need: KeyNeed) -> Result<KeyOrder> {
+        fn key_order(&self, ty: ValueType, need: KeyRequirement) -> Result<KeyOrder> {
             let (family, equal, less, compare) = match ty.ty.id {
                 INT => (INT_FAMILY, INT_EQ.0, INT_LT.0, INT_CMP),
                 TEXT => (TEXT_FAMILY, TEXT_EQ.0, TEXT_LT.0, TEXT_CMP),
@@ -4316,15 +4316,15 @@ mod typing {
                     return Err(type_error(format!(
                         "could not identify an {} operator for type {}",
                         match need {
-                            KeyNeed::Order => "ordering",
-                            KeyNeed::Equality | KeyNeed::RecursiveUnion => "equality",
+                            KeyRequirement::Order => "ordering",
+                            KeyRequirement::Equality | KeyRequirement::RecursiveUnion => "equality",
                         },
                         type_name(other)
                     )))
                 }
             };
             // ABSINT has no hash function.
-            if need == KeyNeed::RecursiveUnion && ty.ty.id == ABS {
+            if need == KeyRequirement::RecursiveUnion && ty.ty.id == ABS {
                 return Err(type_error(
                     "could not implement recursive UNION".to_string(),
                 ));
@@ -4337,7 +4337,7 @@ mod typing {
                 hash: None,
                 collation: ty.collation,
                 // SQLite orders integers as int_cmp does, but not as abs_cmp or text_cmp do.
-                engine_order: matches!(ty.ty.id, INT | BIG),
+                native_order: matches!(ty.ty.id, INT | BIG),
             })
         }
 
@@ -4385,7 +4385,7 @@ mod typing {
             if key.ty.id != key_type {
                 return Ok(None);
             }
-            let order = self.key_order(key, KeyNeed::Order)?;
+            let order = self.key_order(key, KeyRequirement::Order)?;
             if order.collation != input_collation {
                 return Ok(None);
             }
@@ -4420,9 +4420,9 @@ mod typing {
         fn sql_function_body(
             &self,
             function: FunctionId,
-        ) -> Result<Option<turso_core::dialect::SqlBody>> {
+        ) -> Result<Option<turso_core::dialect::SqlFunctionBody>> {
             Ok(
-                sql_function_body(function).map(|body| turso_core::dialect::SqlBody {
+                sql_function_body(function).map(|body| turso_core::dialect::SqlFunctionBody {
                     name: find_function(function)
                         .expect("a function written in SQL is in FUNCTIONS")
                         .name
@@ -4450,7 +4450,7 @@ mod typing {
             )))
         }
 
-        fn scalar_code(&self, request: ScalarRequest) -> Result<Arc<dyn ScalarCode>> {
+        fn scalar_func(&self, request: ScalarRequest) -> Result<Arc<dyn DialectScalarFunc>> {
             match request {
                 ScalarRequest::Function(function) => match find_function(function) {
                     Some(function) if function.id != NOCODE => Ok(Arc::new(MockCode {
@@ -4464,21 +4464,21 @@ mod typing {
                 },
                 ScalarRequest::Node(node) => {
                     let has_code = match node {
-                        NodeCode::Array {
+                        NodeOp::Array {
                             ty,
                             element,
                             multidims,
                         } => element_type(ty) == Some(element) && !multidims,
-                        NodeCode::Row { ty } => ty == RECORD,
-                        NodeCode::RowNullTest { .. } | NodeCode::RowCount { .. } => true,
-                        NodeCode::SqlValue { function, .. } => {
+                        NodeOp::Row { ty } => ty == RECORD,
+                        NodeOp::RowNullTest { .. } | NodeOp::LimitOffsetCheck { .. } => true,
+                        NodeOp::SqlValue { function, .. } => {
                             function == ast::SqlValueFunction::CurrentDate
                         }
-                        NodeCode::Relabel { .. } => {
+                        NodeOp::Relabel { .. } => {
                             unreachable!("the test dialect converts no relabeled value")
                         }
-                        NodeCode::Subscript { .. } => false,
-                        NodeCode::DomainNotNull { .. } | NodeCode::DomainCheck { .. } => {
+                        NodeOp::Subscript { .. } => false,
+                        NodeOp::DomainNotNull { .. } | NodeOp::DomainCheck { .. } => {
                             unreachable!("the test dialect has no domains")
                         }
                     };
@@ -4499,7 +4499,7 @@ mod typing {
             unreachable!("the test dialect has no function of a sequence")
         }
 
-        fn comparison_code(&self, function: FunctionId) -> Result<Arc<dyn ComparisonCode>> {
+        fn compare_func(&self, function: FunctionId) -> Result<Arc<dyn DialectCompareFunc>> {
             match function {
                 INT_CMP | TEXT_CMP | ABS_CMP | BIG_CMP => Ok(Arc::new(MockComparison {
                     function,
@@ -4509,7 +4509,7 @@ mod typing {
             }
         }
 
-        fn aggregate_code(&self, request: AggregateRequest) -> Result<Arc<dyn AggregateCode>> {
+        fn agg_func(&self, request: AggregateRequest) -> Result<Arc<dyn DialectAggFunc>> {
             match request {
                 AggregateRequest::Function(function @ (COUNT_STAR | COUNT | SUM | LIST)) => {
                     Ok(Arc::new(MockAggregate {
@@ -4530,14 +4530,14 @@ mod typing {
             }
         }
 
-        fn table_function_code(&self, function: FunctionId) -> Result<Arc<dyn TableFunctionCode>> {
+        fn table_func(&self, function: FunctionId) -> Result<Arc<dyn DialectTableFunc>> {
             Err(LimboError::NotSupported(format!(
                 "the test dialect has no code for function {} in FROM",
                 function.0
             )))
         }
 
-        fn array_code(&self, array: ValueType) -> Result<Arc<dyn ArrayCode>> {
+        fn array_ops(&self, array: ValueType) -> Result<Arc<dyn DialectArrayOps>> {
             match element_type(array.ty.id) {
                 Some(element) => Ok(Arc::new(MockArray {
                     element,
@@ -4624,13 +4624,13 @@ mod typing {
             self.log.lock().unwrap().push(entry);
         }
 
-        fn type_of(&self, expr: &Expr, context: &dyn BoundTypes) -> TypeId {
+        fn type_of(&self, expr: &Expr, context: &dyn ColumnTypes) -> TypeId {
             self.value_type(expr, context).ty.id
         }
 
         /// Gives `expr` the type `ty`, when it is a constant or a parameter
         /// with no type yet. Returns the type that `expr` then has.
-        fn settle(&mut self, expr: &mut Expr, ty: TypeId, context: &dyn BoundTypes) -> TypeId {
+        fn settle(&mut self, expr: &mut Expr, ty: TypeId, context: &dyn ColumnTypes) -> TypeId {
             if let Expr::Typed(typed) = expr {
                 match &mut **typed {
                     Typed::Const {
@@ -4673,7 +4673,7 @@ mod typing {
             &mut self,
             exprs: &mut [Expr],
             what: &str,
-            context: &dyn BoundTypes,
+            context: &dyn ColumnTypes,
         ) -> Result<TypeId> {
             let mut common = UNKNOWN;
             for expr in exprs.iter() {
@@ -4705,7 +4705,7 @@ mod typing {
             name: &str,
             left: &mut Expr,
             right: &mut Expr,
-            context: &dyn BoundTypes,
+            context: &dyn ColumnTypes,
         ) -> Result<((OperatorId, FunctionId), TypeId)> {
             let (left_type, right_type) =
                 (self.type_of(left, context), self.type_of(right, context));
@@ -4748,7 +4748,7 @@ mod typing {
         }
 
         /// The collation a function uses: the one collation that an argument has.
-        fn input_collation(&self, args: &[&Expr], context: &dyn BoundTypes) -> CollationId {
+        fn input_collation(&self, args: &[&Expr], context: &dyn ColumnTypes) -> CollationId {
             args.iter()
                 .map(|arg| self.value_type(arg, context).collation)
                 .find(|collation| *collation != CollationId::NONE)
@@ -4760,7 +4760,7 @@ mod typing {
             name: &str,
             left: Expr,
             right: Expr,
-            context: &dyn BoundTypes,
+            context: &dyn ColumnTypes,
         ) -> Result<Expr> {
             let (mut left, mut right) = (left, right);
             let (ids, result) = self.choose_operator(name, &mut left, &mut right, context)?;
@@ -4781,7 +4781,7 @@ mod typing {
             &mut self,
             expr: &mut Expr,
             target: TypeId,
-            context: &dyn BoundTypes,
+            context: &dyn ColumnTypes,
         ) -> Option<()> {
             match self.settle(expr, target, context) {
                 ty if ty == target => Some(()),
@@ -4826,7 +4826,7 @@ mod typing {
             &mut self,
             mut expr: Expr,
             target: TypeId,
-            context: &dyn BoundTypes,
+            context: &dyn ColumnTypes,
         ) -> Result<Expr> {
             let source = self.settle(&mut expr, target, context);
             Ok(match (source, target) {
@@ -4879,7 +4879,7 @@ mod typing {
             name: &str,
             types: &[TypeId],
             call: &mut Expr,
-            context: &dyn BoundTypes,
+            context: &dyn ColumnTypes,
         ) -> Result<Option<(Typed, TypeId)>> {
             let node = match (name, types) {
                 ("arr", [_, ..]) => {
@@ -4926,7 +4926,7 @@ mod typing {
                     };
                     (node, INT_ARRAY)
                 }
-                // An array of arrays, for which the dialect has no code.
+                // An array of arrays, for which the dialect has no function.
                 ("arr2", [INT_ARRAY]) => {
                     let node = Typed::Array {
                         ty: INT_ARRAY,
@@ -5048,7 +5048,7 @@ mod typing {
     }
 
     impl StatementTyper for MockStatement {
-        fn type_node(&mut self, node: &mut Expr, context: &dyn BoundTypes) -> Result<()> {
+        fn type_node(&mut self, node: &mut Expr, context: &dyn ColumnTypes) -> Result<()> {
             let name: &'static str = (&*node).into();
             self.log(format!("type_node {name}"));
             if self.keeps_literals && matches!(node, Expr::Literal(_)) {
@@ -5075,7 +5075,7 @@ mod typing {
                         ty: DialectType::plain(TEXT),
                     });
                 }
-                // A value function for which the dialect has no code.
+                // A value function for which the dialect has no function.
                 Expr::Literal(Literal::CurrentTime) => {
                     *node = typed(Typed::SqlValueFunction {
                         function: ast::SqlValueFunction::CurrentTime,
@@ -5285,7 +5285,7 @@ mod typing {
                         query_type: ast::SubqueryType::In {
                             cursor_id,
                             affinity_str,
-                            tests: vec![ast::InColumnTest {
+                            tests: vec![ast::InSubqueryColumnTest {
                                 operator,
                                 input_collation,
                                 value,
@@ -5311,9 +5311,9 @@ mod typing {
         fn resolve_call(
             &mut self,
             call: &mut Expr,
-            shape: CallShape,
-            context: &dyn BoundTypes,
-        ) -> Result<ChosenCall> {
+            shape: CallSyntax,
+            context: &dyn ColumnTypes,
+        ) -> Result<CallResolution> {
             let name = match &*call {
                 Expr::FunctionCall { name, .. } | Expr::FunctionCallStar { name, .. } => {
                     name.as_str().to_lowercase()
@@ -5345,7 +5345,7 @@ mod typing {
                 },
             ));
             // A call with OVER is a window call, even for an aggregate function.
-            let chosen = |function, kind, result| ChosenCall {
+            let chosen = |function, kind, result| CallResolution {
                 target: CallTarget::Function(function),
                 kind: if shape.over { CallKind::Window } else { kind },
                 result: plain(result),
@@ -5373,7 +5373,7 @@ mod typing {
                     settle_argument(self, call, TEXT);
                     return Ok(chosen(LIST, CallKind::Aggregate, TEXT));
                 }
-                // An aggregate for which the dialect has no code.
+                // An aggregate for which the dialect has no function.
                 ("nocode_agg", [INT]) => return Ok(chosen(NOCODE_AGG, CallKind::Aggregate, INT)),
                 ("rank", []) => return Ok(chosen(RANK, CallKind::Window, INT)),
                 _ => {}
@@ -5381,7 +5381,7 @@ mod typing {
             if let Some((node, result)) = self.special_call(&name, &types, call, context)? {
                 *call = typed(node);
                 // A cast in call form: the name is the type name. It calls no function.
-                return Ok(ChosenCall {
+                return Ok(CallResolution {
                     target: CallTarget::Cast(result),
                     kind: CallKind::Scalar,
                     result: plain(result),
@@ -5431,13 +5431,13 @@ mod typing {
         fn finish_expr(
             &mut self,
             expr: &mut Expr,
-            place: ExprPlace,
-            context: &dyn BoundTypes,
+            place: ExprClauseKind,
+            context: &dyn ColumnTypes,
         ) -> Result<()> {
             self.log(format!("finish {place:?}"));
             let wanted = match place {
-                ExprPlace::Condition { clause } => Some((BOOL, clause)),
-                ExprPlace::RowCount { clause } => Some((INT, clause)),
+                ExprClauseKind::Condition { clause } => Some((BOOL, clause)),
+                ExprClauseKind::LimitOffset { clause } => Some((INT, clause)),
                 _ => None,
             };
             if let Some((wanted, clause)) = wanted {
@@ -5449,7 +5449,7 @@ mod typing {
                         type_name(ty)
                     )));
                 }
-            } else if matches!(place, ExprPlace::SortOrGroup) {
+            } else if matches!(place, ExprClauseKind::SortOrGroup) {
                 self.settle(expr, TEXT, context);
             }
             Ok(())
@@ -5459,7 +5459,7 @@ mod typing {
             &mut self,
             expr: &mut Expr,
             target: &AssignTarget<'_>,
-            context: &dyn BoundTypes,
+            context: &dyn ColumnTypes,
         ) -> Result<()> {
             self.log(format!(
                 "assign {} {} {:?}",
@@ -5482,7 +5482,7 @@ mod typing {
             &mut self,
             body: &mut Expr,
             result: ValueType,
-            context: &dyn BoundTypes,
+            context: &dyn ColumnTypes,
         ) -> Result<()> {
             let source = self.type_of(body, context);
             self.convert(body, result.ty.id, context).ok_or_else(|| {
@@ -5501,7 +5501,7 @@ mod typing {
             &mut self,
             body: &mut Expr,
             parameters: &[DialectType],
-            context: &dyn BoundTypes,
+            context: &dyn ColumnTypes,
         ) -> Result<()> {
             let mut strict = true;
             turso_core::walk_expr(body, &mut |node: &Expr| {
@@ -5545,8 +5545,8 @@ mod typing {
         fn unify(
             &mut self,
             inputs: &mut [&mut Expr],
-            contexts: &[&dyn BoundTypes],
-            place: UnifyPlace,
+            contexts: &[&dyn ColumnTypes],
+            place: UnifyKind,
         ) -> Result<ValueType> {
             assert_eq!(inputs.len(), contexts.len());
             let types: Vec<TypeId> = inputs
@@ -5592,7 +5592,7 @@ mod typing {
             &mut self,
             columns: &mut [&mut Expr],
             usage: ResultListUse,
-            context: &dyn BoundTypes,
+            context: &dyn ColumnTypes,
         ) -> Result<()> {
             self.log(format!("finish_result_list {usage:?} {}", columns.len()));
             if usage == ResultListUse::Query {
@@ -5609,12 +5609,12 @@ mod typing {
             _name: &str,
             _alias: Option<&str>,
             _columns: Option<&turso_core::ast::TableCallColumns>,
-            _context: &dyn BoundTypes,
+            _context: &dyn ColumnTypes,
         ) -> Result<(String, Vec<(String, ValueType)>)> {
             unreachable!("the test dialect chooses no function in FROM")
         }
 
-        fn value_type(&self, expr: &Expr, context: &dyn BoundTypes) -> ValueType {
+        fn value_type(&self, expr: &Expr, context: &dyn ColumnTypes) -> ValueType {
             match expr {
                 // GREATEST and LEAST have the type of their arguments.
                 Expr::Typed(typed) => match &**typed {
@@ -5781,7 +5781,7 @@ fn typer_types_each_node_after_its_children_and_completes_each_clause() {
     );
     check(
         "SELECT b, count(*) FROM t WHERE a < 3 GROUP BY b HAVING count(*) = 1 ORDER BY b LIMIT 1 OFFSET 2",
-        &["type_node Column", "call count(*)", "finish Result", "type_node Column", "type_node Literal", "type_node Binary", "finish Condition { clause: \"WHERE\" }", "call count(*)", "finish Result", "type_node Literal", "type_node Binary", "finish Condition { clause: \"HAVING\" }", "type_node Column", "finish SortOrGroup", "type_node Column", "finish SortOrGroup", "type_node Literal", "finish RowCount { clause: \"LIMIT\" }", "type_node Literal", "finish RowCount { clause: \"OFFSET\" }", "finish Result", "finish Result", "finish_result_list Query 2", "finish_statement"],
+        &["type_node Column", "call count(*)", "finish Result", "type_node Column", "type_node Literal", "type_node Binary", "finish Condition { clause: \"WHERE\" }", "call count(*)", "finish Result", "type_node Literal", "type_node Binary", "finish Condition { clause: \"HAVING\" }", "type_node Column", "finish SortOrGroup", "type_node Column", "finish SortOrGroup", "type_node Literal", "finish LimitOffset { clause: \"LIMIT\" }", "type_node Literal", "finish RowCount { clause: \"OFFSET\" }", "finish Result", "finish Result", "finish_result_list Query 2", "finish_statement"],
         None,
     );
     check(
@@ -5789,7 +5789,7 @@ fn typer_types_each_node_after_its_children_and_completes_each_clause() {
         &[
             "type_node Column",
             "type_node Literal",
-            "finish RowCount { clause: \"LIMIT\" }",
+            "finish LimitOffset { clause: \"LIMIT\" }",
             "finish Result",
             "finish_result_list Query 1",
             "finish_statement",
@@ -6691,7 +6691,7 @@ fn typer_types_subqueries_in_every_clause() {
             "finish Result",
             "finish_result_list Query 1",
             "type_node SubqueryResult",
-            "finish RowCount { clause: \"LIMIT\" }",
+            "finish LimitOffset { clause: \"LIMIT\" }",
             "finish Result",
             "finish_result_list Query 1",
             "finish_statement",
@@ -7618,7 +7618,7 @@ fn typer_runs_conditions() {
     );
 }
 
-/// LIMIT and OFFSET read a count that the dialect's code computed.
+/// LIMIT and OFFSET read a count that the dialect's function computed.
 #[test]
 fn typer_runs_limit_and_offset() {
     let (_dialect, _db, conn) = typed_tables_db("typer_runs_limit_and_offset.db");
@@ -7673,7 +7673,7 @@ fn typer_runs_subqueries() {
     );
 }
 
-/// INSERT, UPDATE and DELETE store and read each value through the dialect's code.
+/// INSERT, UPDATE and DELETE store and read each value through the dialect's functions.
 #[test]
 fn typer_runs_insert_update_and_delete() {
     let (dialect, _db, conn) = typed_tables_db("typer_runs_insert_update_and_delete.db");
@@ -7734,7 +7734,7 @@ fn typer_runs_insert_update_and_delete() {
     check("SELECT a FROM d", &["13", "33", "NULL"]);
 }
 
-/// RETURNING uses the dialect's code, on the row that was written or deleted.
+/// RETURNING uses the dialect's functions, on the row that was written or deleted.
 #[test]
 fn typer_runs_returning() {
     let (_dialect, _db, conn) = typed_tables_db("typer_runs_returning.db");

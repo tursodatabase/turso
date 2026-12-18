@@ -19,7 +19,7 @@ use crate::translate::plan::{
 use crate::translate::planner::{add_aggregate, link_window_function};
 use crate::translate::select::aggregate_call_name;
 use crate::translate::sequence::is_sequence_function;
-use crate::translate::typing::StatementTyping;
+use crate::translate::typing::StatementTypingState;
 use crate::util::dequote;
 use crate::AggregateClause;
 
@@ -110,7 +110,7 @@ pub struct BindScope<'a> {
     /// no column.
     pub(in crate::translate) column_default: bool,
     /// How a typed dialect completes the clause's expression.
-    pub(crate) completion: Completion,
+    pub(crate) completion: FinishMode,
     /// The SQL functions whose inlined bodies hold the clause, innermost last. Empty outside a
     /// body.
     pub(in crate::translate) inlined_functions: &'a [ast::FunctionId],
@@ -136,14 +136,14 @@ pub struct BindScope<'a> {
 
 /// How name binding completes a clause's expression in a typed dialect.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum Completion {
+pub(crate) enum FinishMode {
     /// The clause does not say. A typed dialect refuses the expression.
     // FIXME(pg-typer-hooks): every clause must say how its expression is completed. Remove this
     // variant when each one does.
     #[default]
-    NotWired,
+    Unspecified,
     /// [crate::dialect::StatementTyper::finish_expr] completes it for this place.
-    Place(crate::dialect::ExprPlace),
+    Place(crate::dialect::ExprClauseKind),
     /// The code that binds the clause completes it, with the rest of a result list, a VALUES list
     /// or a set operation, or as a stored value.
     ByCaller,
@@ -237,7 +237,7 @@ impl SelfReference {
     }
 
     /// The place's name in PostgreSQL's errors for an aggregate or window call.
-    fn postgres_place(self) -> &'static str {
+    fn pg_error_clause_name(self) -> &'static str {
         match self {
             Self::Check => "check constraints",
             Self::PartialIndexWhere => "index predicates",
@@ -339,11 +339,11 @@ impl BindScope<'_> {
     /// The clause as SQL names it, when the scope knows it.
     fn clause_name(&self) -> Option<&'static str> {
         match self.completion {
-            Completion::Place(
-                crate::dialect::ExprPlace::Condition { clause }
-                | crate::dialect::ExprPlace::RowCount { clause },
+            FinishMode::Place(
+                crate::dialect::ExprClauseKind::Condition { clause }
+                | crate::dialect::ExprClauseKind::LimitOffset { clause },
             ) => return Some(clause),
-            Completion::Place(crate::dialect::ExprPlace::ValuesRow) => return Some("VALUES"),
+            FinishMode::Place(crate::dialect::ExprClauseKind::ValuesRow) => return Some("VALUES"),
             _ => {}
         }
         match self.clause {
@@ -556,7 +556,7 @@ pub(crate) fn bind_self_reference(
         SelfReference::GeneratedColumn,
         "bind_generated_column binds a generated column"
     );
-    let completion = completion_of(kind);
+    let completion = finish_mode_of(kind);
     let (_, analyzed) = analyze_self_reference(
         expr,
         table,
@@ -608,7 +608,7 @@ fn analyze_generated_column(
     resolver: &Resolver<'_>,
 ) -> Result<Analyzed> {
     let kind = SelfReference::GeneratedColumn;
-    let scope = self_reference_scope(kind, completion_of(kind), stored_schema);
+    let scope = self_reference_scope(kind, finish_mode_of(kind), stored_schema);
     let (tables, analyzed) =
         analyze_self_reference(expr, table, internal_id, namespace, scope, resolver)?;
     assign_generated_column(expr, table, column, &tables, resolver)?;
@@ -634,7 +634,7 @@ pub(crate) fn bind_stored_self_reference(
         table,
         TableInternalId::SELF_TABLE,
         namespace,
-        self_reference_scope(kind, completion_of(kind), true),
+        self_reference_scope(kind, finish_mode_of(kind), true),
         resolver,
     )?;
     inline_calls(expr, analyzed)
@@ -665,7 +665,7 @@ fn analyze_policy_subquery_value(
     resolver: &Resolver<'_>,
 ) -> Result<(Option<ast::ValueType>, Analyzed)> {
     let kind = SelfReference::RowSecurityPolicy;
-    let scope = self_reference_scope(kind, Completion::ByCaller, stored_schema);
+    let scope = self_reference_scope(kind, FinishMode::ByCaller, stored_schema);
     let (tables, analyzed) =
         analyze_self_reference(value, table, internal_id, namespace, scope, resolver)?;
     resolver.typing.finish_result_exprs(
@@ -707,7 +707,7 @@ fn analyze_column_default(
     resolver: &Resolver<'_>,
 ) -> Result<Analyzed> {
     if !resolver.catalog.dialect.binds_names_at_create() {
-        resolver.typing.assert_untyped(
+        resolver.typing.assert_no_typer(
             "a typed dialect binds a column DEFAULT to convert it to the column's type",
         );
         return Ok(Analyzed::default());
@@ -715,7 +715,7 @@ fn analyze_column_default(
     let scope = BindScope {
         stored_schema: bind == DefaultBind::Stored,
         column_default: bind == DefaultBind::Definition,
-        completion: Completion::ByCaller,
+        completion: FinishMode::ByCaller,
         ..BindScope::default()
     };
     let mut no_tables = TableReferences::new(vec![], vec![]);
@@ -747,11 +747,13 @@ fn analyze_domain_check(
     stored_schema: bool,
     resolver: &Resolver<'_>,
 ) -> Result<Analyzed> {
-    resolver.typing.typed();
+    resolver.typing.typer();
     let scope = BindScope {
         self_reference: Some(SelfReference::Check),
         stored_schema,
-        completion: Completion::Place(crate::dialect::ExprPlace::Condition { clause: "CHECK" }),
+        completion: FinishMode::Place(crate::dialect::ExprClauseKind::Condition {
+            clause: "CHECK",
+        }),
         ..BindScope::default()
     };
     let mut no_tables = TableReferences::new(vec![], vec![]);
@@ -765,11 +767,11 @@ pub(crate) fn check_typed_sql_function_body(
     types: &ast::FunctionTypes,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    let typing = resolver.typing.typed();
+    let typing = resolver.typing.typer();
     let mut body = body.clone();
     type_parameters(&mut body, &types.parameters)?;
     let scope = BindScope {
-        completion: Completion::ByCaller,
+        completion: FinishMode::ByCaller,
         ..BindScope::default()
     };
     let mut no_tables = TableReferences::new(vec![], vec![]);
@@ -787,7 +789,7 @@ pub(crate) fn check_typed_sql_function_body(
         checks_function_body: true,
     };
     bind_and_type(&mut binding, &mut body, &scope, resolver, typing)?;
-    typing.function_result(
+    typing.coerce_sql_body_to_result(
         &mut body,
         ast::ValueType {
             ty: types.result,
@@ -874,7 +876,7 @@ fn analyze_self_reference(
     // PostgreSQL checks a generated column right after it binds it. CREATE INDEX checks index
     // expressions only after it binds all of them.
     if matches!(kind, SelfReference::GeneratedColumn) {
-        if resolver.typing.is_typed() {
+        if resolver.typing.has_typer() {
             crate::translate::collate::check_schema_expr_is_immutable(expr, kind, resolver)?;
         } else if let Some(table) = table.btree() {
             crate::translate::collate::refuse_timestamp_timestamptz_comparison_in_schema_expr(
@@ -888,7 +890,7 @@ fn analyze_self_reference(
 /// The scope of a schema expression of `kind`.
 fn self_reference_scope(
     kind: SelfReference,
-    completion: Completion,
+    completion: FinishMode,
     stored_schema: bool,
 ) -> BindScope<'static> {
     BindScope {
@@ -900,20 +902,22 @@ fn self_reference_scope(
 }
 
 /// How a typed dialect completes a schema expression of `kind`.
-fn completion_of(kind: SelfReference) -> Completion {
+fn finish_mode_of(kind: SelfReference) -> FinishMode {
     match kind {
         SelfReference::Check => {
-            Completion::Place(crate::dialect::ExprPlace::Condition { clause: "CHECK" })
+            FinishMode::Place(crate::dialect::ExprClauseKind::Condition { clause: "CHECK" })
         }
         SelfReference::PartialIndexWhere => {
-            Completion::Place(crate::dialect::ExprPlace::Condition { clause: "WHERE" })
+            FinishMode::Place(crate::dialect::ExprClauseKind::Condition { clause: "WHERE" })
         }
         SelfReference::RowSecurityPolicy => {
-            Completion::Place(crate::dialect::ExprPlace::Condition { clause: "POLICY" })
+            FinishMode::Place(crate::dialect::ExprClauseKind::Condition { clause: "POLICY" })
         }
-        SelfReference::IndexExpression => Completion::Place(crate::dialect::ExprPlace::IndexKey),
+        SelfReference::IndexExpression => {
+            FinishMode::Place(crate::dialect::ExprClauseKind::IndexKey)
+        }
         // [bind_generated_column] converts it to the column's type.
-        SelfReference::GeneratedColumn => Completion::ByCaller,
+        SelfReference::GeneratedColumn => FinishMode::ByCaller,
     }
 }
 
@@ -967,12 +971,12 @@ fn inline_calls(expr: &mut Expr, analyzed: Analyzed) -> Result<()> {
     if analyzed.inlinable_calls == 0 {
         return Ok(());
     }
-    put_bodies_in_place_of_calls(expr)?;
+    inline_sql_function_bodies(expr)?;
     crate::translate::catalog::check_inlined_depth(expr)
 }
 
 /// Inlines the body of each [ast::Typed::InlinableCall] of `expr`.
-fn put_bodies_in_place_of_calls(expr: &mut Expr) -> Result<()> {
+fn inline_sql_function_bodies(expr: &mut Expr) -> Result<()> {
     walk_expr_mut(expr, &mut |node: &mut Expr| -> Result<WalkControl> {
         // A body can be an argument that is also such a call.
         while let Expr::Typed(typed) = node {
@@ -1009,8 +1013,8 @@ fn analyze_names(
         inlined_expressions: 0,
         checks_function_body: false,
     };
-    if resolver.typing.is_typed() {
-        let typing = resolver.typing.typed();
+    if resolver.typing.has_typer() {
+        let typing = resolver.typing.typer();
         crate::turso_assert!(
             resolver.catalog.dialect.binding_stops_at_first_error(),
             "a typed dialect stops name binding at the first error"
@@ -1020,11 +1024,11 @@ fn analyze_names(
             inlinable_calls: binding.inlinable_calls,
         };
         return match scope.completion {
-            Completion::Place(place) => {
-                typing.finish(top_level_expr, place, binding.tables.as_deref())
+            FinishMode::Place(place) => {
+                typing.finish_expr(top_level_expr, place, binding.tables.as_deref())
             }
-            Completion::ByCaller => Ok(()),
-            Completion::NotWired => Err(crate::dialect::typer::not_wired(
+            FinishMode::ByCaller => Ok(()),
+            FinishMode::Unspecified => Err(crate::dialect::typer::typer_gap_error(
                 "an expression of a clause that does not say its place",
             )),
         }
@@ -1058,12 +1062,12 @@ fn bind_and_type(
     expr: &mut Expr,
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
-    typing: &StatementTyping,
+    typing: &StatementTypingState,
 ) -> Result<()> {
     let in_function_body = !scope.inlined_functions.is_empty();
     if matches!(expr, Expr::Typed(_)) || (in_function_body && matches!(expr, Expr::Column { .. })) {
         // The statement built this from bound parts and the typer typed it, as for JOIN USING. In
-        // an SQL function body it can be an argument ([put_arguments_in_subqueries]).
+        // an SQL function body it can be an argument ([substitute_params_in_subqueries]).
         if in_function_body {
             read_columns_of_argument(binding, expr, scope)?;
         }
@@ -1103,7 +1107,7 @@ fn bind_and_type(
             // FIXME(pg-typer-hooks): see typed_using_equality. The merged
             // column of a FULL or RIGHT JOIN needs a typed COALESCE.
             Expr::MergedColumn(_) => {
-                return Err(crate::dialect::typer::not_wired(
+                return Err(crate::dialect::typer::typer_gap_error(
                     "a column that JOIN USING merges from several tables",
                 ));
             }
@@ -1112,7 +1116,7 @@ fn bind_and_type(
             Expr::Typed(_) | Expr::SubqueryResult { .. } => return Ok(()),
             other => {
                 let node: &'static str = (&*other).into();
-                return Err(crate::dialect::typer::not_wired(&format!(
+                return Err(crate::dialect::typer::typer_gap_error(&format!(
                     "a name that stands for a {node} node"
                 )));
             }
@@ -1139,7 +1143,7 @@ fn bind_and_type(
     {
         // FIXME(pg-typer-hooks): the parameter stands for a column of the row that fires a
         // trigger or a foreign key action. It must carry that column's type.
-        return Err(crate::dialect::typer::not_wired(
+        return Err(crate::dialect::typer::typer_gap_error(
             "a column of the row of the calling statement",
         ));
     }
@@ -1153,7 +1157,7 @@ fn bind_and_type(
     }
     typing.type_node(expr, binding.tables.as_deref())?;
     // An operator names no schema.
-    keep_inlinable_call(binding, expr, false, scope, resolver, typing)
+    wrap_as_inlinable_call(binding, expr, false, scope, resolver, typing)
 }
 
 /// Makes a typed call of an SQL function, or of an operator that uses one, an
@@ -1161,13 +1165,13 @@ fn bind_and_type(
 /// cannot execute SQL functions, so it refuses a call that it cannot inline.
 /// FIXME(pg-fmgr-sql): PostgreSQL does not inline when an argument that the body reads twice has a
 /// subquery or is costly. Inlining gives the same value unless the argument is volatile.
-fn keep_inlinable_call(
+fn wrap_as_inlinable_call(
     binding: &mut NameBinding<'_, '_, '_>,
     expr: &mut Expr,
     written_with_schema: bool,
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
-    typing: &StatementTyping,
+    typing: &StatementTypingState,
 ) -> Result<()> {
     let Expr::Typed(typed) = &*expr else {
         return Ok(());
@@ -1236,7 +1240,7 @@ fn keep_inlinable_call(
     // The engine plans a subquery when it binds it, so the arguments go into the body's subqueries
     // first.
     let mut subquery_reads = vec![0usize; args.len()];
-    let has_subquery = put_arguments_in_subqueries(&mut body, args, &mut subquery_reads)?;
+    let has_subquery = substitute_params_in_subqueries(&mut body, args, &mut subquery_reads)?;
     if has_subquery
         && (binding.subquery_context.is_none()
             || scope.query.is_none()
@@ -1289,11 +1293,11 @@ fn keep_inlinable_call(
     bound?;
     if binding.inlinable_calls > calls_before {
         // Inline the body's own calls, so that the checks below see what the engine computes.
-        put_bodies_in_place_of_calls(&mut body)?;
+        inline_sql_function_bodies(&mut body)?;
     }
-    typing.function_result(&mut body, call_type, binding.tables.as_deref())?;
+    typing.coerce_sql_body_to_result(&mut body, call_type, binding.tables.as_deref())?;
     if info.strict {
-        typing.strict_function_body(&mut body, &parameters, binding.tables.as_deref())?;
+        typing.make_sql_body_strict(&mut body, &parameters, binding.tables.as_deref())?;
     }
     // PostgreSQL does not inline a body more volatile than the function, so the call keeps the
     // function's volatility.
@@ -1381,7 +1385,7 @@ fn type_parameters(body: &mut Expr, parameters: &[ast::DialectType]) -> Result<(
 /// Puts a copy of the bound argument in place of each numbered parameter in the subqueries of
 /// `body`, and counts the copies in `reads`. Returns whether `body` has a subquery. A parameter
 /// outside a subquery stays, and is replaced after the bind.
-fn put_arguments_in_subqueries(
+fn substitute_params_in_subqueries(
     body: &mut Expr,
     args: &[Expr],
     reads: &mut [usize],
@@ -1394,7 +1398,7 @@ fn put_arguments_in_subqueries(
     Ok(has_subquery)
 }
 
-/// [put_arguments_in_subqueries] for `node` when it is a subquery. Returns whether it is one.
+/// [substitute_params_in_subqueries] for `node` when it is a subquery. Returns whether it is one.
 fn put_arguments_in_subquery(node: &mut Expr, args: &[Expr], reads: &mut [usize]) -> Result<bool> {
     // Only SQLite's syntax has IN with the name of a table.
     if matches!(node, Expr::InTable { .. }) {
@@ -1423,7 +1427,7 @@ fn put_arguments_in_subquery(node: &mut Expr, args: &[Expr], reads: &mut [usize]
         };
         let mut arg = arg.clone();
         // Stage 2 does not walk a subquery plan, so inline the argument's own calls now.
-        put_bodies_in_place_of_calls(&mut arg)?;
+        inline_sql_function_bodies(&mut arg)?;
         reads[position] += 1;
         *node = arg;
         Ok(())
@@ -1497,7 +1501,7 @@ fn bind_array_elements(
     elements: &mut [Box<Expr>],
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
-    typing: &StatementTyping,
+    typing: &StatementTypingState,
 ) -> Result<()> {
     for element in elements {
         match &mut **element {
@@ -1517,7 +1521,7 @@ fn bind_typed_call(
     expr: &mut Expr,
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
-    typing: &StatementTyping,
+    typing: &StatementTypingState,
 ) -> Result<()> {
     // The arguments are not bound yet, so a table name is still an Id.
     bind_row_arguments(expr, binding.tables.as_deref_mut(), scope, resolver)?;
@@ -1543,7 +1547,7 @@ fn bind_typed_call(
             within_group,
             filter_over,
             schema_expr: _schema_expr,
-        } => crate::dialect::CallShape {
+        } => crate::dialect::CallSyntax {
             star: false,
             distinct: matches!(distinctness, Some(ast::Distinctness::Distinct)),
             ordered: !order_by.is_empty(),
@@ -1555,7 +1559,7 @@ fn bind_typed_call(
             name: _name,
             filter_over,
             schema_expr: _schema_expr,
-        } => crate::dialect::CallShape {
+        } => crate::dialect::CallSyntax {
             star: true,
             distinct: false,
             ordered: false,
@@ -1588,17 +1592,17 @@ fn bind_typed_call(
     }
     for term in order_by {
         bind_and_type(binding, term, &parts_scope, resolver, typing)?;
-        typing.finish(
+        typing.finish_expr(
             term,
-            crate::dialect::ExprPlace::SortOrGroup,
+            crate::dialect::ExprClauseKind::SortOrGroup,
             binding.tables.as_deref(),
         )?;
     }
     if let Some(filter) = filter {
         bind_and_type(binding, filter, &parts_scope, resolver, typing)?;
-        typing.finish(
+        typing.finish_expr(
             filter,
-            crate::dialect::ExprPlace::Condition { clause: "FILTER" },
+            crate::dialect::ExprClauseKind::Condition { clause: "FILTER" },
             binding.tables.as_deref(),
         )?;
     }
@@ -1606,7 +1610,7 @@ fn bind_typed_call(
     // schema field on the call replaces this test.
     let written_with_schema =
         matches!(&*expr, Expr::FunctionCall { name, .. } if name.as_str().contains('.'));
-    let chosen = typing.call(expr, shape, binding.tables.as_deref())?;
+    let chosen = typing.resolve_call(expr, shape, binding.tables.as_deref())?;
     let reads = reads.into_inner();
     if (binding.checks_function_body || !binding.inlined_functions.is_empty())
         && !matches!(chosen.kind, crate::dialect::CallKind::Scalar)
@@ -1627,7 +1631,7 @@ fn bind_typed_call(
         if let Some(what) = what {
             crate::bail_parse_error!(
                 "{what} functions are not allowed in {}",
-                place.postgres_place()
+                place.pg_error_clause_name()
             );
         }
     }
@@ -1649,7 +1653,7 @@ fn bind_typed_call(
                 // calls.
                 return Ok(());
             }
-            keep_inlinable_call(binding, expr, written_with_schema, scope, resolver, typing)
+            wrap_as_inlinable_call(binding, expr, written_with_schema, scope, resolver, typing)
         }
         crate::dialect::CallKind::Aggregate => {
             assert!(
@@ -1668,9 +1672,9 @@ fn bind_typed_call(
         }
         // FIXME(pg-typer-hooks): a window call needs a typed node with a bound and typed window,
         // and windows must take a dialect function. The engine links window calls by name.
-        crate::dialect::CallKind::Window => {
-            Err(crate::dialect::typer::not_wired("a window function call"))
-        }
+        crate::dialect::CallKind::Window => Err(crate::dialect::typer::typer_gap_error(
+            "a window function call",
+        )),
         crate::dialect::CallKind::SetReturning => {
             bind_set_returning_call(binding, expr, &chosen, scope, resolver)
         }
@@ -1683,7 +1687,7 @@ fn bind_typed_call(
 fn bind_set_returning_call(
     binding: &mut NameBinding<'_, '_, '_>,
     expr: &mut Expr,
-    chosen: &crate::dialect::ChosenCall,
+    chosen: &crate::dialect::CallResolution,
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
@@ -1753,7 +1757,7 @@ fn bind_set_returning_call(
 fn bind_typed_aggregate(
     binding: &mut NameBinding<'_, '_, '_>,
     expr: &mut Expr,
-    chosen: &crate::dialect::ChosenCall,
+    chosen: &crate::dialect::CallResolution,
     scope: &BindScope<'_>,
     reads: SubqueryOuterReads,
     subqueries_before: usize,
@@ -1845,16 +1849,16 @@ fn bind_typed_aggregate(
     }));
     if binding.inlinable_calls > 0 {
         // The query copies the call for the planner now, so inline its parts here.
-        put_bodies_in_place_of_calls(expr)?;
+        inline_sql_function_bodies(expr)?;
     }
     // The query copies the call for the planner now, so it gets its collations here. They come
     // only from the arguments, so completing the clause later gives the same ones.
-    resolver.typing.typed().finish(
+    resolver.typing.typer().finish_expr(
         expr,
-        crate::dialect::ExprPlace::Result,
+        crate::dialect::ExprClauseKind::Result,
         binding.tables.as_deref(),
     )?;
-    keep_aggregate_code(binding, expr, resolver)?;
+    resolve_agg_func(binding, expr, resolver)?;
     let owner_clause = add_aggregate_of_query(expr, name.as_str(), scope, owner, resolver)?;
     if owner > 0 {
         move_argument_subqueries(binding, scope, owner_clause, subqueries_before)?;
@@ -1862,14 +1866,14 @@ fn bind_typed_aggregate(
     Ok(())
 }
 
-/// Gets the dialect's code for an aggregate call and keeps it for the planner. Refuses a call that
+/// Gets the dialect's function for an aggregate call and keeps it for the planner. Refuses a call that
 /// the engine cannot run as the dialect says.
-fn keep_aggregate_code(
+fn resolve_agg_func(
     binding: &NameBinding<'_, '_, '_>,
     call: &Expr,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    let typing = resolver.typing.typed();
+    let typing = resolver.typing.typer();
     let typer = resolver.catalog.typer();
     let Expr::Typed(typed) = call else {
         unreachable!("the caller wrote the Aggregate node");
@@ -1907,7 +1911,7 @@ fn keep_aggregate_code(
             result: typed.value_type(typer.boolean_type()),
             input_collation: *input_collation,
         },
-        code: typer.aggregate_code(crate::dialect::AggregateRequest::Function(*function))?,
+        func: typer.agg_func(crate::dialect::AggregateRequest::Function(*function))?,
     };
     typing.add_aggregate(call, Arc::new(aggregate));
     Ok(())
@@ -3903,7 +3907,7 @@ fn bind_subquery(
     let query_type = if is_exists {
         SubqueryType::Exists { result_reg: 0 }
     } else if is_array {
-        resolver.typing.typed();
+        resolver.typing.typer();
         SubqueryType::Array { result_reg: 0 }
     } else if plan.result_value_types().is_some() {
         // The typer gave the columns their types, so no engine rule gives a type or an affinity.

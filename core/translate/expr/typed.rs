@@ -1,13 +1,13 @@
 //! Code generation for the typed nodes of a typed dialect.
 //!
-//! The dialect gives the code for each value ([crate::dialect::code]). This file only adds
+//! The dialect gives the function for each value ([crate::dialect::funcs]). This file only adds
 //! structure: moves, NULL tests, branches, and `AND`, `OR` and `NOT` on booleans.
 
 use super::*;
-use crate::dialect::{CallSite, DialectArray, DialectCall, NodeCode, ScalarRequest};
+use crate::dialect::{CallSite, DialectArray, DialectCall, NodeOp, ScalarRequest};
 
 /// Panics when `expr` is a node that the typer must replace, because only SQLite has code for it.
-pub(crate) fn assert_no_engine_code(expr: &ast::Expr) {
+pub(crate) fn assert_no_untyped_nodes(expr: &ast::Expr) {
     match expr {
         // AND, OR and NOT have three-valued logic in every dialect.
         ast::Expr::Binary(_, ast::Operator::And | ast::Operator::Or, _)
@@ -46,7 +46,7 @@ pub(crate) fn assert_no_engine_code(expr: &ast::Expr) {
         | ast::Expr::InSelect { .. }
         | ast::Expr::Subquery(_)
         | ast::Expr::Unresolved(_) => {
-            engine_rule_on_dialect_node("code generation rules", expr.into())
+            panic_sqlite_rule_on_typed_node("code generation rules", expr.into())
         }
         ast::Expr::Typed(_)
         | ast::Expr::Column { .. }
@@ -227,7 +227,7 @@ pub(super) fn translate_typed_node(
             translate_node_call(
                 program,
                 referenced_tables,
-                NodeCode::Relabel { ty: ty.id },
+                NodeOp::Relabel { ty: ty.id },
                 std::iter::once(arg),
                 typed.value_type(boolean),
                 target_register,
@@ -289,7 +289,7 @@ pub(super) fn translate_typed_node(
                     result: typed.value_type(boolean),
                     input_collation: ast::CollationId::NONE,
                 },
-                code: typer.array_code(source)?,
+                ops: typer.array_ops(source)?,
             });
             let source_reg = program.alloc_register();
             translate_expr(program, referenced_tables, arg, source_reg, resolver)?;
@@ -438,7 +438,7 @@ pub(super) fn translate_typed_node(
             multidims,
             ..
         } => {
-            let node = NodeCode::Array {
+            let node = NodeOp::Array {
                 ty: *ty,
                 element: *element,
                 multidims: *multidims,
@@ -462,7 +462,7 @@ pub(super) fn translate_typed_node(
             ..
         } => {
             let given = |bounds: &[Option<ast::Expr>]| bounds.iter().map(Option::is_some).collect();
-            let node = NodeCode::Subscript {
+            let node = NodeOp::Subscript {
                 container: *container_type,
                 element: *element,
                 upper: given(upper),
@@ -493,7 +493,7 @@ pub(super) fn translate_typed_node(
         ast::Typed::Row { args, ty, .. } => translate_node_call(
             program,
             referenced_tables,
-            NodeCode::Row { ty: *ty },
+            NodeOp::Row { ty: *ty },
             args.iter(),
             typed.value_type(boolean),
             target_register,
@@ -502,7 +502,7 @@ pub(super) fn translate_typed_node(
         ast::Typed::RowNullTest { arg, is_null } => translate_node_call(
             program,
             referenced_tables,
-            NodeCode::RowNullTest { is_null: *is_null },
+            NodeOp::RowNullTest { is_null: *is_null },
             std::iter::once(arg),
             typed.value_type(boolean),
             target_register,
@@ -511,7 +511,7 @@ pub(super) fn translate_typed_node(
         ast::Typed::SqlValueFunction { function, ty } => translate_node_call(
             program,
             referenced_tables,
-            NodeCode::SqlValue {
+            NodeOp::SqlValue {
                 function: *function,
                 ty: *ty,
             },
@@ -682,7 +682,7 @@ fn translate_scalar_array_op(
     let scalar_type = value_type(scalar, referenced_tables, resolver)?;
     let array_type = value_type(array, referenced_tables, resolver)?;
     let strict = typer.function_info(function).strict;
-    let array_code = typer.array_code(array_type)?;
+    let array_code = typer.array_ops(array_type)?;
     let call = function_call(
         function,
         vec![scalar_type, array_code.element()],
@@ -697,7 +697,7 @@ fn translate_scalar_array_op(
             result: array_type,
             input_collation: ast::CollationId::NONE,
         },
-        code: array_code,
+        ops: array_code,
     });
 
     let operands_reg = program.alloc_registers(2);
@@ -801,7 +801,7 @@ pub(crate) fn translate_row_count(
     translate_node_call(
         program,
         None,
-        NodeCode::RowCount { clause },
+        NodeOp::LimitOffsetCheck { clause },
         std::iter::once(count),
         value_type(count, None, resolver)?,
         target_register,
@@ -809,11 +809,11 @@ pub(crate) fn translate_row_count(
     )
 }
 
-/// Translates a node whose code the dialect gives.
+/// Translates a node whose function the dialect gives.
 fn translate_node_call<'a>(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
-    node: NodeCode,
+    node: NodeOp,
     args: impl Iterator<Item = &'a ast::Expr> + Clone,
     result: ast::ValueType,
     target_register: usize,
@@ -826,11 +826,11 @@ fn translate_node_call<'a>(
             result,
             input_collation: ast::CollationId::NONE,
         },
-        code: resolver
+        func: resolver
             .catalog
             .typer()
-            .scalar_code(ScalarRequest::Node(node))?,
-        // The node's code handles NULL arguments itself.
+            .scalar_func(ScalarRequest::Node(node))?,
+        // The node's function handles NULL arguments itself.
         strict: false,
     });
     let start_reg = translate_arguments(program, referenced_tables, args, resolver)?;
@@ -863,7 +863,7 @@ fn translate_domain_checks(
     if constraints.not_null {
         emit_domain_test(
             program,
-            NodeCode::DomainNotNull { domain },
+            NodeOp::DomainNotNull { domain },
             value,
             value_reg,
             resolver,
@@ -884,7 +884,7 @@ fn translate_domain_checks(
         )?;
         emit_domain_test(
             program,
-            NodeCode::DomainCheck {
+            NodeOp::DomainCheck {
                 domain,
                 constraint: check.name,
             },
@@ -900,7 +900,7 @@ fn translate_domain_checks(
 /// Emits a call of a domain constraint test on the value in `arg_reg`. The result is not read.
 fn emit_domain_test(
     program: &mut ProgramBuilder,
-    node: NodeCode,
+    node: NodeOp,
     arg: ast::ValueType,
     arg_reg: usize,
     resolver: &Resolver,
@@ -912,10 +912,10 @@ fn emit_domain_test(
             result: arg,
             input_collation: ast::CollationId::NONE,
         },
-        code: resolver
+        func: resolver
             .catalog
             .typer()
-            .scalar_code(ScalarRequest::Node(node))?,
+            .scalar_func(ScalarRequest::Node(node))?,
         strict: false,
     });
     let unused_reg = program.alloc_register();
@@ -1077,7 +1077,7 @@ pub(super) fn emit_typed_constraint_values_output(
     Ok(())
 }
 
-/// A call of `function` with the dialect's code for it.
+/// A call of `function` with the dialect's function for it.
 fn function_call(
     function: ast::FunctionId,
     arguments: Vec<ast::ValueType>,
@@ -1093,7 +1093,7 @@ fn function_call(
             result,
             input_collation,
         },
-        code: typer.scalar_code(ScalarRequest::Function(function))?,
+        func: typer.scalar_func(ScalarRequest::Function(function))?,
         strict: typer.function_info(function).strict,
     }))
 }
@@ -1138,7 +1138,7 @@ fn value_type(
 ) -> Result<ast::ValueType> {
     resolver
         .typing
-        .typed()
+        .typer()
         .bound_value_type(expr, referenced_tables, resolver.self_table())
 }
 

@@ -144,7 +144,7 @@ impl<'a> CatalogContext<'a> {
     /// qualifier is not looked up in a namespace without it, so the search
     /// order leaves those out, and a name qualified with one fails with
     /// `permission denied` (see [`CatalogContext::check_namespace_usage`]).
-    pub(crate) fn limit_to_usable_namespaces(&mut self, role: RoleId) {
+    pub(crate) fn require_usage_for(&mut self, role: RoleId) {
         let (schema, dialect) = (self.schema, self.dialect.clone());
         self.search_order
             .retain(|namespace| role_may_use_namespace(&*dialect, schema, *namespace, role));
@@ -234,7 +234,7 @@ impl<'a> CatalogContext<'a> {
 
     /// The context for an internal statement about SQLite tables that the engine writes while
     /// it compiles this statement. No search path and no USAGE checks.
-    pub(super) fn for_engine_statement(&self) -> Self {
+    pub(super) fn for_internal_statement(&self) -> Self {
         Self::new(
             self.schema,
             self.database_schemas,

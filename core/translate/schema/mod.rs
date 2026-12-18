@@ -700,7 +700,7 @@ fn validate(
                         validate_default_expr(expr, col_i)?;
                     }
                     // In a typed dialect, the typer reads the collation with the column's type.
-                    ast::ColumnConstraint::Collate { .. } if binder.typing.is_typed() => {}
+                    ast::ColumnConstraint::Collate { .. } if binder.typing.has_typer() => {}
                     ast::ColumnConstraint::Collate { collation_name } => {
                         let collation = resolver.resolve_collation(collation_name.as_str())?;
                         if collation.is_custom() {
@@ -858,7 +858,7 @@ fn validate(
                     crate::translate::collate::engine_order_collation(
                         resolver.typer(),
                         ty,
-                        crate::dialect::KeyNeed::Order,
+                        crate::dialect::KeyRequirement::Order,
                     )?;
                 }
             }
@@ -1441,7 +1441,9 @@ fn derive_ctas_schema(
         };
         return Ok((info, col_defs));
     }
-    resolver.typing.assert_engine_types_results(result_columns);
+    resolver
+        .typing
+        .assert_no_untyped_result_columns(result_columns);
 
     let mut sql_parts = Vec::with_capacity(result_columns.len());
     let mut col_defs = Vec::with_capacity(result_columns.len());

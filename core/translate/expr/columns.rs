@@ -239,7 +239,7 @@ pub(crate) fn emit_encoded_default(
             )?;
         }
         DefaultTarget::Register(_) => {
-            resolver.typing.refuse_engine_assignment()?;
+            resolver.typing.reject_untyped_assignment()?;
             crate::translate::emitter::new_values::emit_assignment_cast(
                 program,
                 resolver,

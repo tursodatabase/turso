@@ -1,7 +1,7 @@
 # Shared matcher: a test of "does this statement (or this dialect) have a
 # typer". The rules of scripts/lint/rules/no-typing-mode-test.yml use it.
 #
-# A statement shows its typer through Typing::is_typed. A dialect shows its
+# A statement shows its typer through TyperHandle::has_typer. A dialect shows its
 # typer as an Option (Dialect::typer), so each way to ask an Option whether
 # it has a value is a test: a method such as `is_some` or `map`, a pattern
 # (`if let`, `let .. else`, `match`, `matches!`) and the `?` operator.
@@ -11,7 +11,7 @@ id: typing-mode-test
 language: rust
 rule:
   any:
-    - pattern: $X.is_typed()
+    - pattern: $X.has_typer()
     - kind: call_expression
       has:
         field: function

@@ -2630,7 +2630,7 @@ fn bound_column_default<'a>(
     if let Some(default) = column.bound_default() {
         return Ok(Some(Cow::Borrowed(default)));
     }
-    if let Some(null) = resolver.typing.null_of_column(column, resolver)? {
+    if let Some(null) = resolver.typing.implicit_null_default(column, resolver)? {
         return Ok(Some(Cow::Owned(null)));
     }
     let Some(resolved) = resolver.schema().resolve_type(&column.ty_str, is_strict)? else {
@@ -2705,7 +2705,7 @@ fn bind_insert_values(
                             // string when DQS is on and any other name is an error.
                             let mut no_tables = TableReferences::new(vec![], vec![]);
                             let value_scope = BindScope {
-                                completion: crate::translate::expr::Completion::ByCaller,
+                                completion: crate::translate::expr::FinishMode::ByCaller,
                                 ..*scope
                             };
                             // FIXME(pg-insert-row): PostgreSQL types the whole row before

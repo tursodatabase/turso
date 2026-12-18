@@ -113,7 +113,7 @@ pub use binding::{bind_and_rewrite_expr, BindScope};
 pub(crate) use binding::{
     bind_domain_check, bind_generated_column, bind_policy_subquery_value,
     bind_stored_generated_column, check_column_has_type, check_result_column_reads_no_aggregate,
-    check_typed_sql_function_body, Completion, DefaultBind,
+    check_typed_sql_function_body, DefaultBind, FinishMode,
 };
 pub(super) use binding::{find_unqualified_column, for_each_outer_read, lookup_unqualified_column};
 pub(crate) use columns::{emit_encoded_default, DefaultTarget};
@@ -147,7 +147,7 @@ pub(crate) use translator::is_sqlite_cast_to;
 pub use translator::{
     resolve_expr, translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
 };
-pub(crate) use typed::{assert_no_engine_code, translate_row_count, with_case_test};
+pub(crate) use typed::{assert_no_untyped_nodes, translate_row_count, with_case_test};
 pub use utils::{
     as_binary_components, as_comparison, maybe_apply_affinity, sanitize_string,
     skip_parens_and_collate, truth_test_rhs, unwrap_parens, unwrap_parens_owned,
@@ -166,9 +166,9 @@ pub use walk::{
     WalkControl,
 };
 
-/// Panics when an engine rule is asked about a typed node. The dialect decides everything about
+/// Panics when a SQLite rule is asked about a typed node. The dialect decides everything about
 /// such a node, so the caller has a bug. `node` is the variant name.
 #[cold]
-pub(super) fn engine_rule_on_dialect_node(rule: &str, node: &'static str) -> ! {
+pub(super) fn panic_sqlite_rule_on_typed_node(rule: &str, node: &'static str) -> ! {
     panic!("the engine's {rule} do not apply to a typed {node} node")
 }

@@ -61,7 +61,7 @@ pub(crate) fn emit_input_conversion(
     sources: &[CastSource],
 ) -> Result<()> {
     if table.is_strict {
-        resolver.typing.assert_untyped(
+        resolver.typing.assert_no_typer(
             "STRICT tables are a SQLite feature. Typed dialects cannot have STRICT tables.",
         );
         let only_columns = match values {
