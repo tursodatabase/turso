@@ -1,6 +1,5 @@
 @database :memory:
 @requires-file trigger "trigger tests require trigger support"
-@skip-file-if mvcc "views not supported in MVCC mode"
 
 # CREATE TRIGGER ... INSTEAD OF on a view, and DROP VIEW, as in SQLite's
 # sqlite3BeginTrigger and sqlite3CodeDropTable (trigger.c, build.c).

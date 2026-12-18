@@ -1,6 +1,5 @@
 @database :memory:
 @requires-file trigger "trigger tests require trigger support"
-@skip-file-if mvcc "views not supported in MVCC mode"
 
 # DELETE on a view fires the INSTEAD OF DELETE triggers of the view, as in
 # SQLite's sqlite3DeleteFrom for a view.
