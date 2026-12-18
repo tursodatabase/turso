@@ -172,7 +172,7 @@ fn translate_expr_by_kind(
 ) -> Result<usize> {
     resolver.typing.assert_no_untyped_nodes(expr);
     match expr {
-        // The typer wrote the node, and the dialect gives its function.
+        // The typer wrote the node, and the dialect provides its functions.
         ast::Expr::Typed(typed) => typed::translate_typed_node(
             program,
             referenced_tables,

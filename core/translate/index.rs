@@ -422,8 +422,8 @@ pub(super) fn translate_create_index(
     Ok(())
 }
 
-/// Fails when the engine cannot order the expression key `key` of an index on `table` the
-/// way the typed dialect does. `bound` is the bound key expression.
+/// Fails when the expression key `key` of an index on `table` does not sort by its stored value
+/// in the typed dialect. `bound` is the bound key expression.
 // FIXME(pg-opfamily): an expression key is in stored-value order. PostgreSQL orders it with
 // its type's default btree comparison function. The index would need to keep the type.
 pub(crate) fn check_typed_index_key(
@@ -490,7 +490,7 @@ pub(super) fn check_index_key_column_type(
         return Ok(());
     }
     // A typed key orders with its type's default btree comparison function
-    // ([crate::dialect::DialectTyper::key_order]). A type without one cannot be a key.
+    // ([crate::dialect::DialectTyper::key_order]). A type without one, like xml, cannot be a key.
     let order = column.key_collation(
         resolver.catalog.typer_if_any(),
         crate::dialect::KeyRequirement::Order,
@@ -1232,7 +1232,7 @@ fn resolve_sorted_columns_with_catalog(
         } else {
             let collation = if dialect.typer(Some(schema)).is_some() {
                 // Only the typer knows an expression's type. [check_typed_index_key] accepts only
-                // keys that order as stored values, so BINARY is correct.
+                // keys that sort by their stored values, so BINARY is correct.
                 CollationSeq::BINARY
             } else {
                 let ty = expression_type(

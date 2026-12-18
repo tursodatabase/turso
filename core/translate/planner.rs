@@ -630,7 +630,7 @@ pub(super) fn parse_where(
     if let Some(mut where_expr) = where_clause {
         // BETWEEN is rewritten to binary terms here so each side can be
         // considered independently by constraint extraction and range planning.
-        // A typed dialect's typer writes the two BETWEEN comparisons itself.
+        // The typer writes the two comparisons of `x BETWEEN a AND b` itself.
         if !resolver.typing.has_typer() {
             rewrite_between_exprs(&mut where_expr, Some(resolver))?;
         }

@@ -1,7 +1,8 @@
-//! Code generation for the typed nodes of a typed dialect.
+//! Emits bytecode for [ast::Typed] nodes, which only a typed dialect's typer writes.
 //!
-//! The dialect gives the function for each value ([crate::dialect::funcs]). This file only adds
-//! structure: moves, NULL tests, branches, and `AND`, `OR` and `NOT` on booleans.
+//! The dialect provides the function that computes each value ([crate::dialect::funcs]). This
+//! file only emits the code around the calls: moves, NULL tests, branches, and `AND`, `OR` and
+//! `NOT` on booleans.
 
 use super::*;
 use crate::dialect::{CallSite, DialectArray, DialectCall, NodeOp, ScalarRequest};
@@ -56,7 +57,7 @@ pub(crate) fn assert_no_untyped_nodes(expr: &ast::Expr) {
     }
 }
 
-/// The code of a typed node.
+/// Emits the bytecode of a typed node into `target_register`.
 pub(super) fn translate_typed_node(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
@@ -123,7 +124,7 @@ pub(super) fn translate_typed_node(
             input_collation,
             ..
         } => {
-            // Two NULLs are not distinct. A NULL and a value are distinct.
+            // Two NULLs are not distinct, and a NULL and a value are: `NULL IS DISTINCT FROM 1`.
             let operands = [left, right];
             let start_reg =
                 translate_arguments(program, referenced_tables, operands.into_iter(), resolver)?;
@@ -356,7 +357,7 @@ pub(super) fn translate_typed_node(
             for (condition, result) in whens {
                 let next = program.allocate_label();
                 // A condition runs only when the ones before it are not true,
-                // so its constants stay in place.
+                // so its constants are not hoisted to run once before the loop.
                 with_case_test(program, arg_reg, |program| {
                     translate_expr_no_constant_opt(
                         program,
@@ -661,8 +662,8 @@ pub(super) fn translate_typed_node(
     Ok(target_register)
 }
 
-/// `scalar op ANY (array)` or `scalar op ALL (array)`, with PostgreSQL's NULL rules.
-/// An empty array gives false for ANY and true for ALL, even for a NULL scalar.
+/// Emits `scalar op ANY (array)` or `scalar op ALL (array)` with PostgreSQL's NULL rules.
+/// Example: `NULL = ANY ('{}'::int[])` is false, and `1 = ANY ('{NULL}'::int[])` is NULL.
 #[expect(clippy::too_many_arguments)]
 fn translate_scalar_array_op(
     program: &mut ProgramBuilder,
@@ -864,7 +865,7 @@ pub(crate) fn translate_row_count(
     )
 }
 
-/// Translates a node whose function the dialect gives.
+/// Emits a call of the dialect's function for `node`, an operation such as `ARRAY[1, 2]`.
 fn translate_node_call<'a>(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
@@ -893,8 +894,8 @@ fn translate_node_call<'a>(
     Ok(())
 }
 
-/// The NOT NULL and CHECK constraints of `domain` on the value in `value_reg`. The checks are
-/// bound at prepare time, so they see the catalog as it is then.
+/// Emits the NOT NULL and CHECK tests of `domain` on the value in `value_reg`. The checks are
+/// bound at prepare time, so they read the catalog as it is then.
 fn translate_domain_checks(
     program: &mut ProgramBuilder,
     domain: ast::TypeId,
@@ -978,7 +979,7 @@ fn emit_domain_test(
     Ok(())
 }
 
-/// Translates a sequence function call that the engine runs, such as nextval.
+/// Emits a call of a sequence function that core runs itself, such as `nextval('s')`.
 fn translate_sequence_call(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
@@ -1003,8 +1004,8 @@ fn translate_sequence_call(
         _ => None,
     };
     let Some(value) = constant else {
-        // FIXME(pg-sequence-functions): PostgreSQL finds the sequence at run time. The engine
-        // must know it at prepare time. Finding it at run time would replace this refusal.
+        // FIXME(pg-sequence-functions): PostgreSQL finds the sequence at run time. Core must know
+        // it at prepare time. Finding it at run time would replace this refusal.
         return Err(LimboError::NotSupported(
             "a call of a sequence function whose sequence is not a constant is not supported"
                 .to_string(),
@@ -1133,7 +1134,7 @@ pub(crate) fn emit_typed_constraint_values_output(
     Ok(())
 }
 
-/// A call of `function` with the dialect's function for it.
+/// Returns a [DialectCall] of `function` with the dialect's implementation of it.
 fn function_call(
     function: ast::FunctionId,
     arguments: Vec<ast::ValueType>,

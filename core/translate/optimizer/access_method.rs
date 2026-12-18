@@ -881,7 +881,7 @@ impl AccessMethodSearch<'_, '_> {
             }
         }
         // FIXME(pg-range-function): PostgreSQL estimates the rows from pg_proc.prorows (1000 for
-        // most set-returning functions). The dialect does not give us the estimate yet.
+        // most set-returning functions). The dialect does not return the estimate yet.
         let rows = RowCountEstimate::HardcodedFallback(1000.0);
         Ok(Some(AccessMethod {
             cost: estimate_cost_for_scan_or_seek(

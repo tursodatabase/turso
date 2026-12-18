@@ -62,8 +62,8 @@ impl RoleId {
     }
 }
 
-/// The role that needs USAGE on a main database namespace for a qualified name lookup.
-/// The catalog and the typer share one value, so their lookups need the same privileges.
+/// The role that needs USAGE on a schema for a qualified name, such as `app` in `app.f()`.
+/// The catalog and the typer share one value, so their lookups check the same role.
 #[derive(Debug, Clone)]
 pub struct UsageRole(Arc<Mutex<UsageState>>);
 

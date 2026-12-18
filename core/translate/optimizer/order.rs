@@ -69,8 +69,8 @@ pub enum OrderTargetPurpose {
 }
 
 impl OrderTargetPurpose {
-    /// What a typed dialect needs of each key's type. ORDER BY needs an order. The other purposes
-    /// need only equal keys next to each other.
+    /// Returns what each key's type must have in a typed dialect. ORDER BY needs an order. The
+    /// other purposes, such as GROUP BY, need only equal keys next to each other.
     pub(super) fn key_need(&self) -> KeyRequirement {
         match self {
             OrderTargetPurpose::EliminatesSort(EliminatesSortBy::Order) => KeyRequirement::Order,

@@ -521,8 +521,8 @@ fn bind_policy_expr(
 }
 
 /// Binds each `(SELECT value)` in `expr`, part of a policy condition of `table`. In a typed
-/// dialect, a typed [ast::Typed::ExecParam] stands in for each subquery until
-/// [restore_scalar_subqueries].
+/// dialect, a typed [ast::Typed::ExecParam] placeholder replaces each subquery until
+/// [restore_scalar_subqueries] puts it back.
 fn bind_scalar_selects(
     expr: &mut ast::Expr,
     table: &JoinedTable,
@@ -544,7 +544,7 @@ fn bind_scalar_selects(
             resolver,
         )?;
         if reads_a_column(value)? {
-            // The stand-ins stay until the surrounding expression is bound.
+            // The placeholders stay until the surrounding expression is bound.
             *node = parenthesized(value.clone());
             return Ok(WalkControl::SkipChildren);
         }
@@ -563,9 +563,9 @@ fn bind_scalar_selects(
     Ok(())
 }
 
-/// Puts each subquery of `typed_selects` back in place of its stand-ins in `expr`.
-/// The stand-in of subquery `i` has register `first + i`. The typer can copy an operand,
-/// so a subquery can have more than one stand-in.
+/// Puts each subquery of `typed_selects` back in place of its placeholders in `expr`.
+/// The placeholder of subquery `i` has register `first + i`. The typer can copy an operand,
+/// so a subquery can have more than one placeholder.
 fn restore_scalar_subqueries(
     expr: &mut ast::Expr,
     typed_selects: Vec<ast::Expr>,

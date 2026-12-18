@@ -2712,7 +2712,7 @@ fn reject_change_of_indexed_column_order(
                     }
                 }
             } else if let (Some(key), Some(table)) = (index_column.expression(), &typed_table) {
-                // Only a key that orders as stored values is accepted, so the order does not
+                // Only a key that sorts by its stored value is accepted, so the order does not
                 // change.
                 let mut key = key.clone();
                 bind_self_reference(

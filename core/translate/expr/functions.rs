@@ -155,8 +155,8 @@ pub(super) fn wrap_eval_jump_expr_zero_or_null(
     program.preassign_label_to_next_insn(if_true_label);
 }
 
-/// Translates nextval/setval of an untyped dialect, which names the sequence in a string literal,
-/// with disk-only backing-table state.
+/// Translates nextval/setval for SQLite, which names the sequence in a string literal, with
+/// disk-only backing-table state.
 ///
 /// ## Persistence design
 ///

@@ -1246,14 +1246,14 @@ pub enum TableChange<'a> {
 }
 
 /// A call that a statement writes without a schema, and the schema of the
-/// function that the typer chose for it.
+/// function that the typer chose for it. Example: `f(1)` when `f` is in the schema `app`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CallQualifier {
     /// The name of the function as the statement writes it.
     pub name: String,
     /// The number of arguments that the statement writes.
     pub args: usize,
-    /// The name of the schema of the function.
+    /// The function's schema name.
     pub schema: String,
 }
 

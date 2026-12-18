@@ -45,7 +45,7 @@ pub(crate) struct CatalogContext<'a> {
     /// The first one is where CREATE puts an object whose name has no
     /// qualifier.
     search_order: crate::namespace::SearchOrder,
-    /// The role that needs USAGE on a main database namespace to look an object up in it.
+    /// The role that needs USAGE on a schema to look up an object in it, as in `app.t`.
     /// None for an internal statement or a superuser. The typer shares it.
     usage_role: UsageRole,
 }

@@ -138,7 +138,7 @@ fn prepare_compound_select<'a>(
 
     let real_query_destination = right_most.query_destination.clone();
     let num_result_cols = right_most.result_columns.len();
-    // Typed columns use the typer's types. Without a typer, SQLite's rules apply.
+    // Typed columns use dialect types. Without a typer, SQLite's rules apply.
     let collations = match crate::translate::plan::result_value_types(&right_most.result_columns) {
         Some(types) => typed_compound_keys(left, &types, order_by_owned.as_deref(), resolver)?,
         None => {
@@ -692,8 +692,8 @@ fn destination_index_for_dedupe(
 }
 
 // Creates an ephemeral index that will be used to deduplicate the results of any sub-selects
-//  A typed dialect can call two different rows equal. PostgreSQL keeps the first, so the index is
-// unique for such keys.
+// A typed dialect can call two different rows equal, and PostgreSQL keeps the first, so the index
+// is unique for such keys. Example: `SELECT 1.0 UNION SELECT 1.00` returns 1.0.
 fn create_dedupe_index(
     program: &mut ProgramBuilder,
     right_select: &SelectPlan,

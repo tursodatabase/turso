@@ -2941,7 +2941,7 @@ impl WriteSql for crate::Unresolved {
                     None => Ok(()),
                 }
             }
-            // The engine's SQL has no special syntax for the call.
+            // Core's SQL has no special syntax for the call.
             Unresolved::SqlSyntaxCall(call) => call.write_sql(s, context),
             Unresolved::ArraySubLink(query) => {
                 s.keyword("ARRAY")?;

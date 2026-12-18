@@ -9612,8 +9612,8 @@ pub fn op_agg_step(
     op_agg_step_slow(state, data, connection)
 }
 
-/// AggStep for a typed dialect's aggregate. The dialect's function creates the group state at the
-/// first row and adds each row.
+/// AggStep for a dialect aggregate. The aggregate creates the group's state at the first row and
+/// adds each row to it.
 #[inline(never)]
 fn op_agg_step_dialect(
     state: &mut ProgramState,
