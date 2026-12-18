@@ -1,8 +1,8 @@
-//! The typing hooks for a dialect with its own type system.
+//! Hooks that let a dialect bring its own type system.
 //!
-//! The engine binds the names of a statement. While it binds, it calls
-//! [StatementTyper], which replaces each node of SQL syntax with an
-//! [ast::Typed] node. [super::code] has the code that runs the typed nodes.
+//! While core binds the names in a statement, it calls [StatementTyper] to turn each
+//! expression into an [ast::Typed] node. [super::code] is the runtime side: the code that
+//! those nodes call.
 
 use std::sync::Arc;
 
@@ -21,13 +21,14 @@ pub use ast::typed::{
     SequenceFunction, Strategy, UnifyPlace,
 };
 
-/// A dialect's type system ([super::Dialect::typer]). SQLite has none.
-/// A `*_code` hook fails with SQLSTATE 0A000 when the dialect has no code for the request.
+/// A dialect's type system, returned by [super::Dialect::typer]. SQLite has none.
+/// A `*_code` method returns a 0A000 error if the dialect cannot run what was asked for.
 #[turso_macros::delegatable(module = crate::dialect::typer)]
 pub trait DialectTyper {
-    /// Returns the typer for one statement.
-    /// - `search_order`: where to look up an unqualified name (PostgreSQL's search_path).
-    /// - `usage_role`: the role that needs USAGE on the schema of a qualified name. It can
+    /// Creates the typer for one statement.
+    /// - `search_order`: the schemas to search for an unqualified name (PostgreSQL's search_path).
+    ///   Example: it decides which `lower` the call `lower('A')` means.
+    /// - `usage_role`: the role that must have USAGE on the schema in `myschema.f()`. It can
     ///   change while the statement compiles, so read it at each lookup.
     fn statement_typer(
         &self,
@@ -35,7 +36,8 @@ pub trait DialectTyper {
         usage_role: &UsageRole,
     ) -> Box<dyn StatementTyper>;
 
-    /// Resolves a declared column type, such as `varchar(10)`, to a type and a collation.
+    /// Resolves a column type written in DDL to a type and a collation.
+    /// Example: `varchar(10)` in `CREATE TABLE t (name varchar(10))`.
     fn type_of_declaration(
         &self,
         ty: &ast::Type,
@@ -44,28 +46,36 @@ pub trait DialectTyper {
         usage_role: &UsageRole,
     ) -> Result<ast::ValueType>;
 
-    /// How CREATE TABLE AS writes a column type. Reverse of [DialectTyper::type_of_declaration].
+    /// The inverse of [DialectTyper::type_of_declaration].
+    /// Example: `CREATE TABLE t AS SELECT 1.5::numeric(5,2) AS x` must create `x numeric(5,2)`.
     fn declaration_of_type(&self, column: &str, ty: ast::ValueType) -> Result<DeclaredType>;
 
-    /// The type of a condition.
+    /// The type id of the dialect's boolean type.
+    /// Core uses it as the result type of checks that it emits itself.
+    /// Example: the CHECK of `CREATE DOMAIN posint AS int CHECK (VALUE > 0)`.
     fn boolean_type(&self) -> ast::TypeId;
 
-    /// What the planner needs to know about a function, such as strict and volatile.
+    /// The properties of a function that the planner needs.
+    /// Example: `random()` is volatile, so the planner must not compute it once and reuse it.
     fn function_info(&self, function: ast::FunctionId) -> FunctionProperties;
 
-    /// The schema name that a stored definition must write before this call, if any.
-    /// A stored definition is read with no search path.
+    /// The schema to write in front of a function name when core stores an expression as SQL
+    /// text. Stored SQL is parsed later with an empty search path.
+    /// Example: `DEFAULT f(1)` is stored as `DEFAULT app.f(1)` when `f` is in the schema `app`.
     fn call_schema_qualifier(&self, target: CallTarget) -> Option<String>;
 
-    /// The default order and equality of a type, for ORDER BY, GROUP BY and index keys.
+    /// The default sort order and equality of a type.
+    /// Example: `ORDER BY price` on a numeric column sorts with numeric's `<`, not as text.
     fn key_order(&self, ty: ast::ValueType, need: KeyNeed) -> Result<KeyOrder>;
 
-    /// Whether a single-column PRIMARY KEY of this type can be the row id of the table.
-    /// True only for a type that is stored and ordered as an integer. False is always safe.
+    /// Whether a single-column PRIMARY KEY of this type can also be the table's rowid.
+    /// Example: true for `id int4 PRIMARY KEY`, false for `id numeric PRIMARY KEY`.
+    /// False is always safe.
     fn primary_key_is_row_id(&self, ty: ast::ValueType) -> Result<bool>;
 
-    /// Whether an index on a key of type `key` can serve `operator`, and with which strategy.
-    /// None: the statement tests each row.
+    /// Whether an index on a column of type `key` can serve `operator`, and how.
+    /// Example: an index on an int4 column can serve `x < 5::int8`, because `int4 < int8` is in
+    /// the same btree operator family. None means that the operator runs on each row instead.
     fn key_search(
         &self,
         operator: ast::OperatorId,
@@ -74,8 +84,9 @@ pub trait DialectTyper {
         key_side: BinaryExprSide,
     ) -> Result<Option<KeySearch>>;
 
-    /// The hash join keys for `operator`, or None when it cannot be hashed.
-    /// Equal keys are no proof: the engine also runs the operator on each match.
+    /// The expression to hash on each side of `operator` for a hash join, or None.
+    /// Example: `a.x = b.y` with int4 and int8 can hash join, because both hash the same way.
+    /// A hash match is checked again with the operator itself.
     fn hash_keys(
         &self,
         operator: ast::OperatorId,
@@ -95,6 +106,7 @@ pub trait DialectTyper {
     ) -> Option<ast::OperatorId>;
 
     /// How a foreign key compares a child column with its parent column.
+    /// Example: an int4 column that references an int8 key is compared with `int8 = int4`.
     fn foreign_key_comparison(
         &self,
         fk: &crate::schema::ForeignKey,
@@ -105,58 +117,71 @@ pub trait DialectTyper {
         parent: ast::ValueType,
     ) -> Result<crate::dialect::ForeignKeyComparison>;
 
-    /// The body of a function written in SQL, or None for any other function.
-    /// The engine inlines the body at each call. `$n` in the body is parameter n.
+    /// The body of a function written in SQL, or None for any other function. Core inlines it.
+    /// Example: `CREATE FUNCTION add1(int) RETURNS int LANGUAGE sql AS 'SELECT $1 + 1'` gives
+    /// `$1 + 1`, where `$1` is the first parameter.
     fn sql_function_body(&self, function: ast::FunctionId) -> Result<Option<SqlBody>>;
 
-    /// The code that computes one value: a function, or a typed node that names no function.
+    /// Returns the code that computes a scalar value.
+    /// Example: `lower(x)` is a function. `ARRAY[1, 2]` and `a[1]` are operations that have no
+    /// function, so the request for them is a [super::NodeCode].
     fn scalar_code(&self, request: ScalarRequest) -> Result<Arc<dyn ScalarCode>>;
 
-    /// The sequence that the constant first argument of a sequence function names.
+    /// The sequence that the argument of a sequence function refers to.
+    /// Example: `orders_id_seq` in `nextval('orders_id_seq')`. Core must know it at compile time.
     fn sequence_of(&self, value: &ast::Datum) -> Result<(NamespaceRef, String)>;
 
-    /// The code of the comparison function of a [KeyOrder], for sorts, groups and indexes.
+    /// Returns the comparison function of a [KeyOrder], which sorts, groups and index keys call.
+    /// Example: PostgreSQL's `numeric_cmp` for a numeric column.
     fn comparison_code(&self, function: ast::FunctionId) -> Result<Arc<dyn ComparisonCode>>;
 
-    /// The code of an aggregate function, or of `ARRAY(subquery)`.
+    /// Returns the code of an aggregate.
+    /// Example: `sum(price)`, or `ARRAY(SELECT x FROM t)`.
     fn aggregate_code(&self, request: AggregateRequest) -> Result<Arc<dyn AggregateCode>>;
 
-    /// The code of a function that a statement calls in FROM.
+    /// Returns the code of a function that returns rows.
+    /// Example: `SELECT * FROM generate_series(1, 3)`.
     fn table_function_code(&self, function: ast::FunctionId) -> Result<Arc<dyn TableFunctionCode>>;
 
-    /// The code that reads and builds arrays of the type `array`.
+    /// Returns the code that splits and builds arrays of the type `array`.
+    /// Example: `x = ANY('{1,2,3}'::int[])` compares `x` with each element.
     fn array_code(&self, array: ast::ValueType) -> Result<Arc<dyn ArrayCode>>;
 
-    /// The output function of `source` and the input function of `target`, for a cast through text.
+    /// The two functions of a cast that goes through text.
+    /// Example: `42::text` has no cast function. It runs `int4out`, then `textin`.
     fn io_coercion(&self, source: ast::TypeId, target: ast::TypeId) -> IoCoercion;
 
     /// The function that prints a value of `ty` as text, and the type of that text.
+    /// Example: core calls it to print 42 in the error `Key (id)=(42) already exists`.
     fn output_function(&self, ty: ast::TypeId) -> (ast::FunctionId, ast::ValueType);
 
-    /// True when an [ast::Typed::Relabel] to `ty` must run code: the stored form can differ.
+    /// Whether an [ast::Typed::Relabel] to `ty` must convert the value.
+    /// Example: PostgreSQL casts int4 to oid without code, but the stored forms of -1 and
+    /// 4294967295 differ, so this cast converts.
     fn relabel_changes_stored_form(&self, ty: ast::TypeId) -> bool;
 
-    /// The NOT NULL and CHECK constraints of a domain, for [ast::Typed::CoerceToDomain].
+    /// The NOT NULL and CHECK constraints of a domain. Core emits the checks.
+    /// Example: `(-1)::posint` fails for `CREATE DOMAIN posint AS int CHECK (VALUE > 0)`.
     fn domain_constraints(&self, domain: ast::TypeId) -> Result<DomainConstraints>;
 }
 
-/// The answer of [DialectTyper::key_search].
+/// The result of [DialectTyper::key_search].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeySearch {
-    /// Read as `key <strategy> other operand`.
+    /// How the index is searched. Example: `<` in `key < 5`.
     pub strategy: Strategy,
-    /// The order of the keys.
+    /// The sort order of the index keys.
     pub order: KeyOrder,
 }
 
-/// The answer of [DialectTyper::hash_keys]: one key expression for each operand.
+/// The result of [DialectTyper::hash_keys]: the expression to hash on each side.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HashKeys {
     pub lhs: ast::Expr,
     pub rhs: ast::Expr,
 }
 
-/// The answer of [DialectTyper::domain_constraints].
+/// The result of [DialectTyper::domain_constraints].
 #[derive(Debug, Clone)]
 pub struct DomainConstraints {
     /// Checked before `checks`.
@@ -168,24 +193,25 @@ pub struct DomainConstraints {
 /// One CHECK constraint of a domain.
 #[derive(Debug, Clone)]
 pub struct DomainCheck {
-    /// For error messages.
+    /// Used in error messages.
     pub name: String,
-    /// Not bound yet. Reads the value as [ast::Typed::CoerceToDomainValue]. NULL passes.
+    /// Not bound yet. The checked value is [ast::Typed::CoerceToDomainValue] (`VALUE` in SQL).
+    /// The check passes when the result is NULL.
     pub expr: ast::Expr,
 }
 
-/// A column type as a definition writes it ([DialectTyper::declaration_of_type]).
+/// A column type as DDL writes it. The result of [DialectTyper::declaration_of_type].
 #[derive(Debug, Clone)]
 pub struct DeclaredType {
     pub ty: ast::Type,
-    /// None when it is the collation of the type.
+    /// None when it is the type's default collation.
     pub collation: Option<ast::Name>,
 }
 
-/// The answer of [DialectTyper::sql_function_body].
+/// The result of [DialectTyper::sql_function_body].
 #[derive(Debug, Clone)]
 pub struct SqlBody {
-    /// For error messages.
+    /// Used in error messages.
     pub name: String,
     pub body: ast::Expr,
 }
@@ -197,15 +223,16 @@ pub(crate) fn not_wired(part: &str) -> crate::LimboError {
     crate::LimboError::NotSupported(format!("the dialect's typer does not type {part} yet"))
 }
 
-/// The typer of one statement. It holds the types of the parameters.
+/// Types the expressions of one statement. It also infers the types of `$n` parameters.
 pub trait StatementTyper {
     /// Replaces `node` with an [ast::Typed] node. Its children are already typed.
-    /// Aggregate and window calls go to [StatementTyper::resolve_call].
+    /// Example: `a + 1` with an int4 column `a` becomes a call of `int4pl` that returns int4.
+    /// Aggregate and window calls go to [StatementTyper::resolve_call] instead.
     fn type_node(&mut self, node: &mut ast::Expr, context: &dyn ast::BoundTypes) -> Result<()>;
 
-    /// Chooses the function of a call from its argument types, and converts the arguments.
-    /// Binding asks first, because only the chosen function says whether the call is an aggregate.
-    /// A scalar call becomes a typed node. Any other call stays a call node.
+    /// Picks the function that a call means from its argument types, and casts the arguments.
+    /// Example: `round(2.5)` means `round(numeric)`, not `round(float8)`.
+    /// Core asks early in the bind, because only the picked function says if it is an aggregate.
     fn resolve_call(
         &mut self,
         call: &mut ast::Expr,
@@ -213,7 +240,9 @@ pub trait StatementTyper {
         context: &dyn ast::BoundTypes,
     ) -> Result<ChosenCall>;
 
-    /// Last step for an expression in `place`. For example, a condition becomes boolean.
+    /// Applies the rule of the clause that the expression is in (`place`).
+    /// Example: PostgreSQL has no truthy values. `WHERE 't'` is cast to boolean and `WHERE 1`
+    /// is an error.
     fn finish_expr(
         &mut self,
         expr: &mut ast::Expr,
@@ -221,7 +250,8 @@ pub trait StatementTyper {
         context: &dyn ast::BoundTypes,
     ) -> Result<()>;
 
-    /// Converts `expr` to the type of the column that stores it.
+    /// Casts `expr` to the type of the column that stores it.
+    /// Example: `INSERT INTO t (price) VALUES ('1.50')` turns the literal into a numeric.
     fn coerce_to_column(
         &mut self,
         expr: &mut ast::Expr,
@@ -229,7 +259,8 @@ pub trait StatementTyper {
         context: &dyn ast::BoundTypes,
     ) -> Result<()>;
 
-    /// Converts the inlined body of an SQL function to the result type of the function.
+    /// Casts the inlined body of an SQL function to the function's return type.
+    /// Example: the body `SELECT 1` of a function with `RETURNS numeric` gets a cast to numeric.
     fn coerce_sql_body_to_result(
         &mut self,
         body: &mut ast::Expr,
@@ -237,7 +268,8 @@ pub trait StatementTyper {
         context: &dyn ast::BoundTypes,
     ) -> Result<()>;
 
-    /// Makes the inlined body of a strict SQL function give NULL when an argument is NULL.
+    /// Makes the inlined body of a STRICT SQL function return NULL when an argument is NULL.
+    /// Example: with the body `SELECT coalesce($1, 0)`, `f(NULL)` must be NULL and not 0.
     /// - `parameters`: the type of `$n` is `parameters[n - 1]`.
     fn make_sql_body_strict(
         &mut self,
@@ -246,8 +278,9 @@ pub trait StatementTyper {
         context: &dyn ast::BoundTypes,
     ) -> Result<()>;
 
-    /// Chooses one type for `inputs` and converts each to it.
-    /// Used for the rows of VALUES, the arms of a set operation and JOIN USING.
+    /// Finds one common type for `inputs` and casts each to it.
+    /// Example: `SELECT 1 UNION SELECT 2.5` makes both columns numeric. Also used for VALUES
+    /// rows and JOIN USING columns.
     fn unify(
         &mut self,
         inputs: &mut [&mut ast::Expr],
@@ -255,7 +288,8 @@ pub trait StatementTyper {
         place: UnifyPlace,
     ) -> Result<ast::ValueType>;
 
-    /// Last step for a result list. In a query, a column with no type yet becomes text.
+    /// Applies the rules of a SELECT list or a RETURNING list.
+    /// Example: `SELECT 'abc'` returns a text column, because a query cannot return `unknown`.
     fn finish_result_list(
         &mut self,
         columns: &mut [&mut ast::Expr],
@@ -263,7 +297,8 @@ pub trait StatementTyper {
         context: &dyn ast::BoundTypes,
     ) -> Result<()>;
 
-    /// The table name and the columns of a function call in FROM, with its aliases applied.
+    /// The table name and the columns of a function call in FROM.
+    /// Example: `FROM generate_series(1, 3) AS g(n)` is a table `g` with one int4 column `n`.
     fn function_columns(
         &self,
         call: &ast::Expr,
@@ -274,13 +309,16 @@ pub trait StatementTyper {
     ) -> Result<(String, Vec<(String, ast::ValueType)>)>;
 
     /// The type and the collation of a typed expression.
+    /// Example: int4 for `a + 1` when `a` is an int4 column.
     fn value_type(&self, expr: &ast::Expr, context: &dyn ast::BoundTypes) -> ast::ValueType;
 
-    /// The type that the recursive term of a CTE reads for a column of the non-recursive term.
-    /// A column with no type yet is text.
+    /// The type that the recursive term of a CTE sees for a column of the non-recursive term.
+    /// Example: in `WITH RECURSIVE r(x) AS (SELECT 'a' UNION ALL ..)`, `x` is text.
     fn recursive_column_type(&self, non_recursive: ast::ValueType) -> ast::ValueType;
 
     /// Fails when the recursive term changed the type of column `index` of the CTE `name`.
+    /// Example: `WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1.5 FROM r)` fails,
+    /// because `n` is integer in the first term and numeric in the second.
     fn check_recursive_column(
         &self,
         name: &str,
@@ -289,6 +327,7 @@ pub trait StatementTyper {
         overall: ast::ValueType,
     ) -> Result<()>;
 
-    /// Ends the statement and returns the type of each parameter. Fails when one has no type.
+    /// Ends the statement and returns the type of each `$n` parameter.
+    /// Example: [int4] for `SELECT $1 + 1`. Fails when a parameter has no type.
     fn finish_statement(&mut self) -> Result<Vec<ast::DialectType>>;
 }
