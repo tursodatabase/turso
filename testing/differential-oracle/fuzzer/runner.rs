@@ -663,6 +663,7 @@ impl Fuzzer {
             unordered_limit_reason: None,
             check_unnesting_invariant: false,
             written_table: None,
+            prepare_agreement: false,
         };
         match check_differential(
             &self.turso_conn,
