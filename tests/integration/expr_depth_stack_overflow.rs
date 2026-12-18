@@ -465,6 +465,52 @@ fn cascade_over_the_trigger_depth_limit_is_an_error_and_rolls_back() {
     assert_eq!(rows, (MAX_TRIGGER_DEPTH + 1) as i64);
 }
 
+/// A statement fails when core compiles a chain of triggers past the trigger
+/// depth limit, also if no row gets to that level. SQLite fails only when a
+/// row gets there. Here the INSERT inserts no row.
+#[test]
+fn trigger_chain_over_the_trigger_depth_limit_is_an_error_also_when_no_row_gets_there() {
+    let (result, rows) = run_then_count(
+        WORKER_STACK,
+        trigger_chain(MAX_TRIGGER_DEPTH + 1),
+        "INSERT INTO t0 SELECT 1 WHERE 0",
+        "SELECT count(*) FROM t0".to_string(),
+    );
+    assert_eq!(result.unwrap_err().to_string(), TRIGGER_DEPTH_ERROR);
+    assert_eq!(rows, 0);
+}
+
+/// The same for a chain of foreign key actions through different tables.
+/// Here `t0` has no row, so the DELETE deletes no row.
+#[test]
+fn fk_action_chain_over_the_trigger_depth_limit_is_an_error_also_when_no_row_gets_there() {
+    let (result, rows) = run_then_count(
+        WORKER_STACK,
+        fk_action_chain(MAX_TRIGGER_DEPTH + 1),
+        "DELETE FROM t0",
+        "SELECT count(*) FROM t0".to_string(),
+    );
+    assert_eq!(result.unwrap_err().to_string(), TRIGGER_DEPTH_ERROR);
+    assert_eq!(rows, 0);
+}
+
+/// Statements that make a chain of `actions` foreign key actions: the key of
+/// each table `t<i>` refers to the key of `t<i - 1>` with ON DELETE CASCADE,
+/// so a delete from `t0` cascades through the chain.
+fn fk_action_chain(actions: usize) -> Vec<String> {
+    let parent = [
+        "PRAGMA foreign_keys = ON".to_string(),
+        "CREATE TABLE t0(k INTEGER PRIMARY KEY)".to_string(),
+    ];
+    let children = (1..=actions).map(|i| {
+        format!(
+            "CREATE TABLE t{i}(k INTEGER PRIMARY KEY REFERENCES t{}(k) ON DELETE CASCADE)",
+            i - 1
+        )
+    });
+    parent.into_iter().chain(children).collect()
+}
+
 /// Runs `setup`, then `statement`, then `count`, on a thread with `stack_size`
 /// bytes of stack. Returns the result of `statement`, and the integer that
 /// `count` returns after it.

@@ -149,6 +149,10 @@ pub fn translate(
     program.next_cte_id = next_cte;
     program.parameters = parameters;
     program.prologue();
+    resolver
+        .fork_shared
+        .trigger_bodies
+        .compile_for(&connection, &program);
     match stmt {
         Statement::Other { stmt, .. } if matches!(*stmt, ast::Stmt::Pragma { .. }) => {
             let ast::Stmt::Pragma { name, body } = *stmt else {
@@ -559,8 +563,18 @@ pub fn translate_inner(
         .flags
         .is_subprogram()
         .then(|| std::mem::take(&mut resolver.subqueries));
-    let result = analyze_statement(stmt, resolver, &mut program.binding(), connection, root)
-        .and_then(|stmt| translate_statement(stmt, resolver, program, connection, input));
+    // A trigger body that the statement fires is a program one level deeper.
+    // The closure borrows the resolver, so the call goes through a clone of
+    // the state that the resolver shares with its forks.
+    let shared = std::rc::Rc::clone(&resolver.fork_shared);
+    let result = shared.trigger_bodies.with_program_depth(
+        program.subprogram_depth(),
+        #[inline(always)]
+        || {
+            analyze_statement(stmt, resolver, &mut program.binding(), connection, root)
+                .and_then(|stmt| translate_statement(stmt, resolver, program, connection, input))
+        },
+    );
     if let Some(subqueries) = callers_subqueries {
         resolver.subqueries = subqueries;
     }

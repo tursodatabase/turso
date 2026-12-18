@@ -125,6 +125,19 @@ const MAX_TRIGGER_DEPTH: usize = 1000;
 /// The error when a statement goes past [MAX_TRIGGER_DEPTH], the same as in SQLite.
 const TRIGGER_DEPTH_ERROR: &str = "too many levels of trigger recursion";
 
+/// The nesting level of a trigger or foreign key action program that a
+/// program at the nesting level `depth` starts. Fails when that level is past
+/// [MAX_TRIGGER_DEPTH], so a statement fails when core prepares it, also if no
+/// row gets to that level when the statement runs. SQLite fails only when a
+/// row gets to that level.
+pub(crate) fn nested_program_depth(depth: usize) -> crate::Result<usize> {
+    let nested = depth + 1;
+    if nested > MAX_TRIGGER_DEPTH {
+        return Err(LimboError::SqlError(TRIGGER_DEPTH_ERROR.to_string()));
+    }
+    Ok(nested)
+}
+
 pub(crate) type MvccCommitStateMachine = CommitStateMachine<MvccClock, DynAllocator>;
 
 /// State machine for applying pending view deltas with I/O handling.
