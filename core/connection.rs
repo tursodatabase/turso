@@ -24,7 +24,7 @@ use crate::types::{WalFrameInfo, WalState};
 #[cfg(feature = "fs")]
 use crate::util::{OpenMode, OpenOptions};
 use crate::vdbe::builder::ProgramBuilder;
-use crate::vdbe::insn::Insn;
+use crate::vdbe::insn::{DeferredFkCounter, Insn};
 use crate::vdbe::MvccCommitStateMachine;
 #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
 use crate::Page;
@@ -151,11 +151,27 @@ impl TempDbContext {
     }
 }
 
+/// The foreign key violations that a transaction counts until COMMIT, one
+/// count for each [DeferredFkCounter]. Savepoints and statements keep a copy
+/// and give it back when they roll back.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DeferredFkViolations {
+    deferred_keys: isize,
+    immediate_keys: isize,
+}
+
+impl DeferredFkViolations {
+    /// The number of violations that make COMMIT fail.
+    pub(crate) fn total(self) -> isize {
+        self.deferred_keys + self.immediate_keys
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct NamedSavepointFrame {
     pub(crate) name: String,
     pub(crate) starts_transaction: bool,
-    pub(crate) deferred_fk_violations: isize,
+    pub(crate) deferred_fk_violations: DeferredFkViolations,
     /// Snapshot of `conn.schema` taken at SAVEPOINT begin. Used by
     /// ROLLBACK TO to restore the in-memory main schema without re-
     /// reading sqlite_schema from disk — disk reparse from inside a
@@ -651,7 +667,10 @@ pub struct Connection {
     removal_scope: RwLock<Option<RemovalScope>>,
     /// Whether pragma defer_foreign_keys=ON for this connection
     defer_fk_pragma: CompiledFlag,
-    pub(crate) fk_deferred_violations: AtomicIsize,
+    /// The count of [DeferredFkCounter::DeferredKeys].
+    fk_deferred_violations_of_deferred_keys: AtomicIsize,
+    /// The count of [DeferredFkCounter::ImmediateKeys].
+    fk_deferred_violations_of_immediate_keys: AtomicIsize,
     /// Whether non-TEMP triggers fire for statements prepared on this
     /// connection. TEMP triggers always fire, matching SQLite's
     /// `SQLITE_DBCONFIG_ENABLE_TRIGGER`. Not exposed as a PRAGMA: a SQL
@@ -900,7 +919,8 @@ impl Connection {
             fk_pragma: CompiledFlag::new(db.dialect_ref().enforces_foreign_keys_by_default()),
             removal_scope: RwLock::new(None),
             defer_fk_pragma: CompiledFlag::new(false),
-            fk_deferred_violations: AtomicIsize::new(0),
+            fk_deferred_violations_of_deferred_keys: AtomicIsize::new(0),
+            fk_deferred_violations_of_immediate_keys: AtomicIsize::new(0),
             triggers_enabled: CompiledFlag::new(true),
             writes_stored_values: CompiledFlag::new(false),
             n_active_writes: AtomicI32::new(0),
@@ -1656,16 +1676,10 @@ impl Connection {
     /// (see [`Self::prepare_engine_metadata_read`]). It is built as a
     /// statement so that reading the schema parses no SQL.
     pub(crate) fn prepare_schema_table_read(self: &Arc<Connection>) -> Result<Statement> {
-        let stmt = select_all_from(crate::schema::SCHEMA_TABLE_NAME);
-        let sql = stmt.to_string();
-        let cmd = ast::Cmd::Stmt(stmt);
-        let mut statement = self.prepare_cmd_with_input_and_origin(
-            cmd.clone(),
-            &sql,
+        self.prepare_ast_stmt_with_origin(
+            select_all_from(crate::schema::SCHEMA_TABLE_NAME),
             StatementOrigin::EngineMetadataRead,
-        )?;
-        statement.reprepare_from(cmd);
-        Ok(statement)
+        )
     }
 
     /// Prepares a schema statement of the engine's own: SQLite text whatever
@@ -1968,16 +1982,53 @@ impl Connection {
         self.automatic_index_pragma.get()
     }
 
-    pub(crate) fn clear_deferred_foreign_key_violations(&self) -> isize {
-        self.fk_deferred_violations.swap(0, Ordering::Release)
+    /// The foreign key violations that COMMIT checks.
+    pub(crate) fn deferred_fk_violations(&self) -> DeferredFkViolations {
+        DeferredFkViolations {
+            deferred_keys: self
+                .fk_deferred_violations_of_deferred_keys
+                .load(Ordering::Acquire),
+            immediate_keys: self
+                .fk_deferred_violations_of_immediate_keys
+                .load(Ordering::Acquire),
+        }
     }
 
-    pub(crate) fn get_deferred_foreign_key_violations(&self) -> isize {
-        self.fk_deferred_violations.load(Ordering::Acquire)
+    /// Gives back the violations that a savepoint or a statement saved when
+    /// it started.
+    pub(crate) fn restore_deferred_fk_violations(&self, violations: DeferredFkViolations) {
+        self.fk_deferred_violations_of_deferred_keys
+            .store(violations.deferred_keys, Ordering::Release);
+        self.fk_deferred_violations_of_immediate_keys
+            .store(violations.immediate_keys, Ordering::Release);
     }
 
-    pub(crate) fn increment_deferred_foreign_key_violations(&self, v: isize) {
-        self.fk_deferred_violations.fetch_add(v, Ordering::AcqRel);
+    /// Forgets the violations that COMMIT checks, and returns them.
+    pub(crate) fn clear_deferred_fk_violations(&self) -> DeferredFkViolations {
+        DeferredFkViolations {
+            deferred_keys: self
+                .fk_deferred_violations_of_deferred_keys
+                .swap(0, Ordering::AcqRel),
+            immediate_keys: self
+                .fk_deferred_violations_of_immediate_keys
+                .swap(0, Ordering::AcqRel),
+        }
+    }
+
+    pub(crate) fn deferred_fk_violation_count(&self, counter: DeferredFkCounter) -> isize {
+        self.deferred_fk_counter(counter).load(Ordering::Acquire)
+    }
+
+    pub(crate) fn add_deferred_fk_violations(&self, counter: DeferredFkCounter, delta: isize) {
+        self.deferred_fk_counter(counter)
+            .fetch_add(delta, Ordering::AcqRel);
+    }
+
+    fn deferred_fk_counter(&self, counter: DeferredFkCounter) -> &AtomicIsize {
+        match counter {
+            DeferredFkCounter::DeferredKeys => &self.fk_deferred_violations_of_deferred_keys,
+            DeferredFkCounter::ImmediateKeys => &self.fk_deferred_violations_of_immediate_keys,
+        }
     }
 
     pub fn maybe_update_schema(&self) {
@@ -3611,9 +3662,19 @@ impl Connection {
     /// preparing the statement again, after another connection changes the
     /// schema, translates the AST itself.
     pub fn prepare_ast_stmt(self: &Arc<Self>, statement: crate::ast::Stmt) -> Result<Statement> {
+        self.prepare_ast_stmt_with_origin(statement, StatementOrigin::Root)
+    }
+
+    /// Prepares `statement`, a statement of `origin` that its maker built as
+    /// an AST. See [`Self::prepare_ast_stmt`].
+    pub(crate) fn prepare_ast_stmt_with_origin(
+        self: &Arc<Self>,
+        statement: crate::ast::Stmt,
+        origin: StatementOrigin,
+    ) -> Result<Statement> {
         let sql = statement.to_string();
         let cmd = crate::ast::Cmd::Stmt(statement);
-        let mut stmt = self.prepare_translated_cmd(cmd.clone(), &sql)?;
+        let mut stmt = self.prepare_cmd_with_input_and_origin(cmd.clone(), &sql, origin)?;
         stmt.reprepare_from(cmd);
         Ok(stmt)
     }
@@ -3939,7 +4000,7 @@ impl Connection {
         if setting == CompiledSetting::DeferForeignKeys && !value {
             // Like SQLite, turning the pragma off also drops every counted
             // foreign key violation.
-            self.clear_deferred_foreign_key_violations();
+            self.clear_deferred_fk_violations();
         }
         changed
     }
@@ -5437,7 +5498,7 @@ impl Connection {
     /// clear the same state.
     #[turso_macros::spec(ensures: |out| out.is_err()
         || (self.named_savepoints.read().is_empty()
-            && self.get_deferred_foreign_key_violations() == 0
+            && self.deferred_fk_violations() == DeferredFkViolations::default()
             && self.get_cdc_transaction_id() == -1
             && !self.tx_is_poisoned()))]
     pub(crate) fn finish_transaction(&self, pager: &Pager, rolled_back: bool) -> Result<()> {
@@ -5450,7 +5511,7 @@ impl Connection {
         if self.mv_store().is_none() {
             self.clear_pager_savepoints(pager)?;
         }
-        self.clear_deferred_foreign_key_violations();
+        self.clear_deferred_fk_violations();
         self.set_cdc_transaction_id(-1);
         if rolled_back {
             self.index_methods_on_transaction_rolled_back();

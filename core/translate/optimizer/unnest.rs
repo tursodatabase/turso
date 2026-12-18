@@ -1459,7 +1459,11 @@ fn read_column_pair(
     outer_table_ids: &[TableInternalId],
     inner_table_ids: &[TableInternalId],
 ) -> Option<ColumnPair> {
-    let (left, operator, right) = as_binary_components(expr).ok().flatten()?;
+    let (left, operator, right) = turso_macros::funnel_bypass!(
+        id = "comparison-read",
+        reason = "the rewrite writes a comparison node of the engine from each pair that it reads, so it reads only that node",
+        as_binary_components(expr).ok().flatten()?
+    );
     if operator != ast::Operator::Equals.into() {
         return None;
     }
