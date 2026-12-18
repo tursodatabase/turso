@@ -1541,7 +1541,7 @@ impl fmt::Display for AlterTableStmt {
 
 /// An action in an ALTER TABLE statement.
 #[derive(Debug, Clone, strum::EnumDiscriminants)]
-#[strum_discriminants(name(AlterTableActionKind))]
+#[strum_discriminants(name(AlterTableActionKind), vis(pub(crate)))]
 pub enum AlterTableAction {
     /// RENAME TO new_name
     RenameTo(String),
