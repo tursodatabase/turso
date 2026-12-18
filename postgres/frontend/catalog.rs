@@ -438,6 +438,21 @@ impl Dialect for PostgresDialect {
         crate::classes::row_security_policies(schema, namespace, name)
     }
 
+    fn table_triggers(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &str,
+    ) -> Vec<Arc<turso_core::schema::Trigger>> {
+        // FIXME(pg-triggers): tursopg keeps its triggers in sqlite_schema.
+        // PostgreSQL keeps them in the catalog pg_trigger. When tursopg
+        // stores pg_trigger, a read of its rows replaces this.
+        schema
+            .get_triggers_for_table(namespace, table)
+            .cloned()
+            .collect()
+    }
+
     fn checks(&self) -> &dyn DialectChecks {
         self
     }

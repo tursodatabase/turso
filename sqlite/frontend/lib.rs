@@ -34,6 +34,19 @@ pub use turso_core::dialect::{SQLITE_VERSION, SQLITE_VERSION_NUMBER};
 pub struct SqliteDialect;
 
 impl Dialect for SqliteDialect {
+    fn table_triggers(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &str,
+    ) -> Vec<Arc<Trigger>> {
+        // A SQLite database keeps its triggers in sqlite_schema.
+        schema
+            .get_triggers_for_table(namespace, table)
+            .cloned()
+            .collect()
+    }
+
     fn role_has_namespace_privilege(
         &self,
         _schema: &Schema,
