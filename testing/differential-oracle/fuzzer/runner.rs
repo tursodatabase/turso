@@ -1070,6 +1070,7 @@ impl Fuzzer {
             if unchecked_write && self.turso_conn.get_auto_commit() {
                 unchecked_write = false;
                 self.run_integrity_check(stats, executed_sql, &format!("statement {i}"))?;
+                self.run_index_check(&schema, stats, executed_sql, &format!("statement {i}"))?;
             }
             if stmt.is_ddl || rollback_ended_transaction {
                 schema = match self.introspect_and_verify_schemas(stats) {
@@ -1097,6 +1098,7 @@ impl Fuzzer {
         }
 
         self.run_integrity_check(stats, executed_sql, "the last statement")?;
+        self.run_index_check(&schema, stats, executed_sql, "the last statement")?;
 
         *coverage_out = generator.take_coverage();
 
@@ -1173,6 +1175,30 @@ impl Fuzzer {
             }
         }
         Ok(())
+    }
+
+    /// Fail when an index of Turso does not match its table (see
+    /// `index_mismatch`). Unlike `PRAGMA integrity_check`, this check also
+    /// runs in MVCC mode. `after` names the statement the check follows,
+    /// for the failure message.
+    fn run_index_check(
+        &self,
+        schema: &sql_gen::Schema,
+        stats: &mut SimStats,
+        executed_sql: &mut Vec<String>,
+        after: &str,
+    ) -> Result<()> {
+        if !self.config.integrity_check {
+            return Ok(());
+        }
+        let Some(mismatch) = index_mismatch(&self.turso_conn, schema) else {
+            return Ok(());
+        };
+        let e = anyhow::anyhow!("{mismatch}").context(format!("index check after {after}"));
+        stats.oracle_failures += 1;
+        executed_sql.push(format!("-- FAILED: index check after {after} ({e:#})"));
+        tracing::error!("{e:#}");
+        Err(e)
     }
 
     /// Introspect schemas from both databases and verify they match. The
@@ -1404,6 +1430,66 @@ fn push_warning_comments(executed_sql: &mut Vec<String>, stmt_idx: usize, reason
     }
 }
 
+/// How an index of Turso differs from its table, if it does: for each index
+/// of `schema` whose columns are columns of its table, the rowid and the
+/// indexed columns of the rows read through the index (`INDEXED BY`) and
+/// without an index (`NOT INDEXED`), compared as multisets. An index entry
+/// that does not match its row shows here. An index that a query cannot use
+/// alone, such as a partial index, makes a query fail, and is skipped, as
+/// is a table without a rowid.
+fn index_mismatch(conn: &Arc<turso_core::Connection>, schema: &sql_gen::Schema) -> Option<String> {
+    for index in &schema.indexes {
+        let Some(table) = schema
+            .tables
+            .iter()
+            .find(|t| t.name == index.table_name && t.database == index.database)
+        else {
+            continue;
+        };
+        let plain_columns = !index.columns.is_empty()
+            && index
+                .columns
+                .iter()
+                .all(|name| table.columns.iter().any(|c| c.name == *name));
+        if !plain_columns {
+            continue;
+        }
+        let qualified = match &index.database {
+            Some(db) => format!("{db}.{}", table.name),
+            None => table.name.clone(),
+        };
+        let columns = index.columns.join(", ");
+        let read = |access: &str| {
+            let sql = format!("SELECT rowid, {columns} FROM {qualified} {access}");
+            match DifferentialOracle::execute_turso(conn, &sql) {
+                QueryResult::Rows(rows) => {
+                    let mut rows: Vec<String> = rows
+                        .rows()
+                        .iter()
+                        .map(|row| format!("{:?}", row.0))
+                        .collect();
+                    rows.sort();
+                    Some(rows)
+                }
+                _ => None,
+            }
+        };
+        let (Some(table_rows), Some(index_rows)) = (
+            read("NOT INDEXED"),
+            read(&format!("INDEXED BY {}", index.name)),
+        ) else {
+            continue;
+        };
+        if table_rows != index_rows {
+            return Some(format!(
+                "Turso index {} does not match its table {qualified}:\n  rows read without an index: {table_rows:?}\n  rows read through the index: {index_rows:?}",
+                index.name
+            ));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1562,6 +1648,25 @@ mod tests {
         );
         assert_eq!(sqlite, expected);
         assert_eq!(turso, expected);
+    }
+
+    #[test]
+    fn indexes_that_match_their_tables_pass_the_index_check() {
+        let pair = crate::shrink::EnginePair::build_strict(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT);
+             CREATE INDEX t_a ON t (a);
+             CREATE UNIQUE INDEX t_ba ON t (b, a);
+             CREATE INDEX t_partial ON t (a) WHERE a > 1;
+             INSERT INTO t VALUES (1, 1, 'x'), (2, 3, 'y'), (3, NULL, NULL);
+             UPDATE t SET a = 5 WHERE id = 2;
+             DELETE FROM t WHERE id = 1;",
+        )
+        .unwrap();
+        let (turso, _) = pair.connections();
+        let schema = SchemaIntrospector::from_turso_with_attached(turso, Keys::Skip).unwrap();
+        assert_eq!(schema.indexes.len(), 3);
+        // The partial index cannot serve the query alone, and is skipped.
+        assert_eq!(index_mismatch(turso, &schema), None);
     }
 
     #[test]
