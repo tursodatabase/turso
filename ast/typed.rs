@@ -161,10 +161,11 @@ pub enum SqlValueFunction {
     CurrentSchema,
 }
 
-// What name binding and the dialect's typer say to each other. The engine's
-// hook traits are in `core/dialect/typer.rs`.
+// The types that core and the dialect's typer pass to each other.
+// The hook traits are in `core/dialect/typer.rs`.
 
 /// The syntax of a call besides its name and arguments. It limits which functions match.
+/// Example: `f(*)` can only be an aggregate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CallShape {
     /// `f(*)`.
@@ -181,7 +182,7 @@ pub struct CallShape {
     pub over: bool,
 }
 
-/// What the dialect chose for a call.
+/// The result of `StatementTyper::resolve_call`: the function that a call means.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChosenCall {
     pub target: CallTarget,
@@ -201,13 +202,13 @@ pub enum CallTarget {
 /// What kind of function a call runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallKind {
-    /// One value per call.
+    /// One value per call, such as `lower(x)`.
     Scalar,
-    /// One value per group.
+    /// One value per group, such as `sum(x)`.
     Aggregate,
-    /// One value per row of a window.
+    /// One value per row of a window, such as `row_number() OVER ()`.
     Window,
-    /// A set of rows.
+    /// A set of rows, such as `generate_series(1, 3)`.
     SetReturning,
 }
 
@@ -283,7 +284,8 @@ pub struct FunctionProperties {
     pub volatility: FunctionVolatility,
     /// Never fails for any argument (pg_proc.proleakproof), so the planner can run it early.
     pub leakproof: bool,
-    /// The declared result type. A node can differ: a cast function has the cast's type.
+    /// The declared result type. The call node can have another type.
+    /// Example: the cast `x::varchar(5)` has the type varchar(5), but its function returns varchar.
     pub result: DialectType,
     /// Set for a sequence function that the engine runs itself.
     pub sequence: Option<SequenceFunction>,
@@ -302,19 +304,21 @@ pub enum SequenceFunction {
 /// How long a call with the same arguments gives the same value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FunctionVolatility {
-    /// Always.
+    /// Always. Example: `lower('A')`.
     Immutable,
-    /// For the whole statement.
+    /// For the whole statement. Example: `now()`.
     Stable,
-    /// Not even for two calls in one statement.
+    /// Not even for two calls in one statement. Example: `random()`.
     Volatile,
 }
 
 /// A btree operator family (a pg_opfamily oid): operators that agree on one order.
+/// Example: integer_ops has `<`, `=` and `>` for every pair of int2, int4 and int8.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OperatorFamily(pub u32);
 
 /// What an operator tests in a btree family's order (pg_amop.amopstrategy).
+/// Example: `Less` for `<`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Strategy {
     Less,
@@ -350,8 +354,9 @@ pub struct KeyOrder {
     pub hash: Option<FunctionId>,
     /// The collation that `compare` and `hash` use.
     pub collation: CollationId,
-    /// True when the engine's own comparison of stored values agrees with `compare`.
-    /// The engine then compares without a call. Claim it only when a test proves it.
+    /// True when core's own comparison of stored values agrees with `compare`, so core
+    /// compares without a call. Example: int4 is stored as an integer.
+    /// Claim it only when a test proves it.
     pub engine_order: bool,
 }
 
@@ -423,31 +428,35 @@ pub struct SubscriptIndex {
     pub slice: bool,
 }
 
-/// An expression that the dialect typed. Not SQL syntax.
+/// An expression after typing. It says which function runs and what type the result has.
+/// The PostgreSQL node that a variant follows is in parentheses.
 /// Its children are typed nodes, or nodes that mean the same in every dialect, such as a column.
 #[derive(Debug, Clone, PartialEq, Eq, strum::IntoStaticStr)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Typed {
-    /// A constant (Const). `value` is in the stored form of `ty`.
+    /// A constant (Const). Example: `1.5` is a numeric constant.
+    /// `value` holds it in the stored form of `ty`.
     Const {
         value: Datum,
         ty: DialectType,
         collation: CollationId,
     },
-    /// A parameter of the statement with its type (Param).
+    /// A statement parameter with its type (Param).
+    /// Example: `$1` in `WHERE id = $1` is int4 when `id` is int4.
     Param {
         parameter: Parameter,
         ty: DialectType,
         collation: CollationId,
     },
-    /// A value that the statement computes once and keeps in `register` (an InitPlan output).
+    /// A value that core already computed and keeps in `register`.
+    /// Example: a foreign key check compares the parent key with the child's value in a register.
     ExecParam {
         register: usize,
         ty: DialectType,
         collation: CollationId,
     },
-    /// A call of a function (FuncExpr). A cast that runs a function is one
-    /// too.
+    /// A function call (FuncExpr). Example: `lower(name)`.
+    /// A cast that calls a function is one too: `1::numeric` calls `int4_numeric`.
     Func {
         function: FunctionId,
         args: Vec<Expr>,
@@ -458,8 +467,9 @@ pub enum Typed {
         input_collation: CollationId,
         format: CoercionForm,
     },
-    /// An operator (OpExpr). It keeps the operator id, because the planner asks what the
-    /// operator means for an index.
+    /// An operator (OpExpr). Example: `a < 5`.
+    /// It keeps the operator id and not only the function, because the planner looks the
+    /// operator up to see if an index can serve it.
     Op {
         operator: OperatorId,
         function: FunctionId,
@@ -488,8 +498,8 @@ pub enum Typed {
         collation: CollationId,
         input_collation: CollationId,
     },
-    /// `scalar operator ANY (array)` or `scalar operator ALL (array)`
-    /// (ScalarArrayOpExpr). `IN (list)` is one with `=` and ANY.
+    /// `x = ANY (arr)` or `x < ALL (arr)` (ScalarArrayOpExpr).
+    /// `x IN (1, 2)` is `x = ANY (ARRAY[1, 2])`.
     ScalarArrayOp {
         operator: OperatorId,
         function: FunctionId,
@@ -499,15 +509,16 @@ pub enum Typed {
         array: Expr,
         input_collation: CollationId,
     },
-    /// A cast between binary-compatible types (RelabelType). The stored value does not change.
+    /// A cast that converts nothing, because both types have the same binary form (RelabelType).
+    /// Example: `name::text` when `name` is varchar.
     Relabel {
         arg: Expr,
         ty: DialectType,
         collation: CollationId,
         format: CoercionForm,
     },
-    /// A cast through text (CoerceViaIO): the output function of `source`, then the input
-    /// function of `ty`.
+    /// A cast through text (CoerceViaIO). Example: `42::text`.
+    /// It calls the output function of the source type, then the input function of `ty`.
     CoerceViaIo {
         arg: Expr,
         source: TypeId,
@@ -515,8 +526,8 @@ pub enum Typed {
         collation: CollationId,
         format: CoercionForm,
     },
-    /// A cast of each element of an array (ArrayCoerceExpr). `element`
-    /// converts one element, which it reads as a [Typed::CaseTest].
+    /// A cast of each element of an array (ArrayCoerceExpr). Example: `ARRAY[1, 2]::text[]`.
+    /// `element` casts one element, which it reads as a [Typed::CaseTest].
     ArrayCoerce {
         arg: Expr,
         element: Expr,
@@ -530,8 +541,8 @@ pub enum Typed {
         ty: DialectType,
         collation: CollationId,
     },
-    /// `CASE` (CaseExpr). With `arg`, each WHEN condition compares it as a
-    /// [Typed::CaseTest], so `arg` is computed once.
+    /// `CASE` (CaseExpr). In `CASE x WHEN 1 THEN 'a' WHEN 2 THEN 'b' END`, `arg` is `x`.
+    /// Each WHEN condition reads `x` as a [Typed::CaseTest], so `x` is computed once.
     Case {
         ty: TypeId,
         collation: CollationId,
@@ -540,14 +551,14 @@ pub enum Typed {
         whens: Vec<(Expr, Expr)>,
         default: Option<Expr>,
     },
-    /// The value that the node around it supplies: the `arg` of a CASE, or
-    /// the element of an array cast (CaseTestExpr).
+    /// A placeholder for a value that the node around it computed (CaseTestExpr).
+    /// Example: in `CASE x WHEN 1 ..`, the condition is `CaseTest = 1`, and CaseTest is `x`.
     CaseTest {
         ty: DialectType,
         collation: CollationId,
     },
-    /// A value of the domain `ty` (CoerceToDomain). `arg` has the base type. The node checks
-    /// the domain's constraints when the statement runs.
+    /// A cast to the domain `ty` (CoerceToDomain). `arg` has the base type.
+    /// Example: `5::posint` checks `VALUE > 0` when the statement runs.
     CoerceToDomain {
         arg: Expr,
         ty: TypeId,
@@ -567,6 +578,7 @@ pub enum Typed {
         element: TypeId,
         elements: Vec<Expr>,
         /// The elements are arrays, and the result has one more dimension.
+        /// Example: `ARRAY[ARRAY[1, 2], ARRAY[3, 4]]`.
         multidims: bool,
         collation: CollationId,
     },
@@ -593,14 +605,16 @@ pub enum Typed {
     },
     /// `arg IS [NOT] TRUE | FALSE | UNKNOWN` (BooleanTest).
     BooleanTest { arg: Expr, test: BooleanTest },
-    /// `row IS [NOT] NULL`: true when every field is NULL, or when every field is not NULL.
+    /// `row IS [NOT] NULL`. It tests every field.
+    /// Example: `ROW(1, NULL) IS NULL` and `ROW(1, NULL) IS NOT NULL` are both false.
     RowNullTest { arg: Expr, is_null: bool },
-    /// A keyword function (SQLValueFunction).
+    /// A function that SQL writes as a keyword (SQLValueFunction). Example: `CURRENT_DATE`.
     SqlValueFunction {
         function: SqlValueFunction,
         ty: DialectType,
     },
-    /// An aggregate call (Aggref). Binding writes it from the call that the typer chose.
+    /// An aggregate call (Aggref). Example: `sum(x) FILTER (WHERE x > 0)`.
+    /// Binding builds it from the function that the typer picked.
     Aggregate {
         function: FunctionId,
         /// `f(*)`.
@@ -615,13 +629,15 @@ pub enum Typed {
         /// The condition of FILTER, a boolean.
         filter: Option<Expr>,
         /// How many queries up the aggregate is computed (Aggref.agglevelsup).
+        /// Example: 1 for `count(o.id)` in `SELECT (SELECT count(o.id) FROM t) FROM o`.
         levels_up: usize,
         result: DialectType,
         collation: CollationId,
         input_collation: CollationId,
     },
-    /// An element or a slice of a container (SubscriptingRef). `upper` has one item per subscript.
-    /// `lower` is empty for an element. A None item is a bound that the slice omits.
+    /// An element or a slice of an array (SubscriptingRef). Example: `a[1]` or `a[2:3]`.
+    /// `upper` has one item per subscript, and `lower` is empty for an element.
+    /// A None item is a bound that the slice leaves out, as in `a[:3]`.
     SubscriptingRef {
         container: Expr,
         /// The container's type, with a domain replaced by its base type.
@@ -640,13 +656,16 @@ pub enum Typed {
         ty: TypeId,
         collation: CollationId,
     },
-    /// A call of an SQL function before it is inlined. `call` is the [Typed::Func] or [Typed::Op],
-    /// which a printer shows. `body` is the bound function body, which replaces the node.
+    /// A call of an SQL function before it is inlined. Example: `add1(x)` with the body `$1 + 1`.
+    /// `call` is the [Typed::Func] or [Typed::Op], which a printer shows.
+    /// `body` is the bound function body, which replaces the node.
     InlinableCall { call: Expr, body: Expr },
 }
 
 impl Typed {
-    /// The node's type and collation. `boolean` is the dialect's boolean type.
+    /// The node's type and collation.
+    /// - `boolean`: the dialect's boolean type. A node such as `x IS DISTINCT FROM y` returns
+    ///   a boolean and does not store its type.
     pub fn value_type(&self, boolean: TypeId) -> ValueType {
         let plain = |id: TypeId, collation: CollationId| ValueType {
             ty: DialectType::plain(id),
@@ -705,7 +724,7 @@ impl Typed {
         }
     }
 
-    /// The function that the node runs, if it names one.
+    /// The function that the node calls, if any. Example: `int4lt` for `a < 5`.
     pub fn function(&self) -> Option<FunctionId> {
         match self {
             Typed::Func { function, .. }
