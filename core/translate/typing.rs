@@ -504,7 +504,7 @@ impl StatementTypingState {
     }
 
     /// [StatementTyper::finish_expr], then asserts that only typed nodes are left.
-    pub(crate) fn finish_expr(
+    pub(super) fn finish_expr(
         &self,
         expr: &mut Expr,
         place: ExprClauseKind,
