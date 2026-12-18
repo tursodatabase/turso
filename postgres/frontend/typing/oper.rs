@@ -1,7 +1,7 @@
 // Translated from PostgreSQL 18.4, src/backend/parser/parse_oper.c. See licenses/postgres-license.md.
 
 //! Port of parse_oper.c: picks the pg_operator row of an operator from its operand types,
-//! and builds the node that runs it.
+//! and builds the node that runs it. Example: `SELECT 'a' || 1` resolves to `textanycat`.
 
 use turso_ast::{CollationId, Expr, FunctionId, OperatorId, OperatorName, TypeId, Typed};
 use turso_pg_catalog::errcodes;
@@ -19,6 +19,7 @@ use crate::typing::typer::{Parse, Typer};
 
 impl Typer {
     /// Port of `binary_oper_exact`. An untyped operand takes the other operand's type.
+    /// Example: `SELECT 1 = '1'` finds `int4 = int4`.
     fn binary_oper_exact(&self, opname: QualifiedName<'_>, arg1: Oid, arg2: Oid) -> Result<Oid> {
         let (mut arg1, mut arg2) = (arg1, arg2);
         let mut was_unknown = false;
@@ -66,7 +67,7 @@ impl Typer {
         }
     }
 
-    /// Port of `oper`. With `no_error`, None when there is no such operator.
+    /// Port of `oper`. With `no_error`, returns None when there is no such operator.
     pub(super) fn oper(
         &self,
         opname: QualifiedName<'_>,
@@ -104,7 +105,7 @@ impl Typer {
         Ok(tup)
     }
 
-    /// The `=` that `oper` finds for `ltype` and `rtype`, or None.
+    /// Returns the `=` operator that `oper` finds for `ltype` and `rtype`, or None.
     fn equality_operator(&self, ltype: Oid, rtype: Oid) -> Result<Option<Oid>> {
         let name = QualifiedName {
             schema: None,
@@ -113,7 +114,7 @@ impl Typer {
         Ok(self.oper(name, ltype, rtype, true)?.map(|row| row.oid))
     }
 
-    /// Port of `left_oper`.
+    /// Port of `left_oper`: finds a prefix operator, such as `-` in `-x`.
     pub(super) fn left_oper(
         &self,
         op: QualifiedName<'_>,
@@ -194,7 +195,7 @@ impl Typer {
         })
     }
 
-    /// The `make_op` error for an operator with no function.
+    /// Returns the `make_op` error for a shell operator, which has no function.
     fn shell_operator_error(
         &self,
         opname: QualifiedName<'_>,

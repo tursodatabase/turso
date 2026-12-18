@@ -56,8 +56,8 @@ const COLUMNS: &[(&str, u32, i32, u32)] = &[
 /// The function that [Env] says has no implementation: `pg_catalog.md5(text)`.
 const NOT_IMPLEMENTED: u32 = 2311;
 
-/// The engine functions that parse analysis calls. Parses integer and boolean constants
-/// as PostgreSQL does, and keeps other constants as text.
+/// The test implementation of the functions that parse analysis calls. It parses integer and
+/// boolean constants as PostgreSQL does, and keeps other constants as text.
 struct Env;
 
 impl Environment for Env {
@@ -1326,7 +1326,7 @@ impl T {
         self.compare("coltype", sql, "", result);
     }
 
-    /// The value that the catalog query `sql` gives, against `actual`.
+    /// Compares the value that the catalog query `sql` returns with `actual`.
     pub(super) fn catalog(&self, sql: &str, actual: String) {
         self.compare("catalog", sql, "", Ok(actual));
     }
@@ -1352,7 +1352,7 @@ impl T {
         &self.typer
     }
 
-    /// What the typer makes of `expr`, for a case that the typer refuses and PostgreSQL accepts.
+    /// The typer's result for `expr`, for a case that the typer refuses and PostgreSQL accepts.
     pub(super) fn typer_only(&self, mut expr: Expr) -> Result<String, Error> {
         let mut typer = self.typer.statement();
         bind(&mut typer, &mut expr)?;

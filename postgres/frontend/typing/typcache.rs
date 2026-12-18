@@ -12,7 +12,8 @@ use crate::typing::error::{Error, Result};
 use crate::typing::oids::*;
 use crate::typing::typer::Typer;
 
-/// What `lookup_type_cache` finds with every operator flag set. 0 means none.
+/// A type's default operators and support functions, as `lookup_type_cache` returns them with
+/// every flag set. 0 means none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct TypeCacheEntry {
     btree_opf: Oid,
@@ -27,14 +28,15 @@ pub(super) struct TypeCacheEntry {
 }
 
 /// The btree family member that an index search on a key runs ([Typer::key_member]).
+/// Example: `x < 5::int8` on an int4 key runs `<(integer,bigint)` of the family `integer_ops`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct KeyMember {
     /// Read as `key <strategy> other operand`.
     pub(super) strategy: Strategy,
     family: OperatorFamily,
-    /// pg_amop.amoplefttype.
+    /// The key's type, pg_amop.amoplefttype.
     pub(super) key: TypeId,
-    /// pg_amop.amoprighttype.
+    /// The other operand's type, pg_amop.amoprighttype.
     pub(super) probe: TypeId,
 }
 
@@ -94,7 +96,8 @@ impl Typer {
         Ok(None)
     }
 
-    /// How values of `ty` are ordered and compared when the statement names no operator.
+    /// Returns the default equality, `<`, comparison and hash of `ty`, for ORDER BY, GROUP BY
+    /// and DISTINCT. Example: `ORDER BY p` on a point column fails because point has no `<`.
     pub(super) fn key_order(&self, ty: ValueType, need: KeyRequirement) -> Result<KeyOrder> {
         let argtype = ty.ty.id.0;
         let typentry = self.lookup_type_cache(argtype)?;
@@ -144,6 +147,7 @@ impl Typer {
     /// The btree member that an index search on a key of type `key` runs for `operator`,
     /// or None. The caller checks the key's collation.
     /// - `key_is_right`: the key is the right operand, so the member is the commutator.
+    ///   Example: `5 > x` searches the key `x` with `x < 5`.
     pub(super) fn key_member(
         &self,
         operator: OperatorId,
@@ -156,7 +160,7 @@ impl Typer {
             return Ok(None);
         }
         let typentry = self.lookup_type_cache(key.0)?;
-        // As in key_order.
+        // Without `<` and a comparison function the type has no btree order, as in key_order.
         if !oid_is_valid(typentry.lt_opr) || !oid_is_valid(typentry.cmp_proc) {
             return Ok(None);
         }
@@ -335,6 +339,7 @@ impl Typer {
     }
 
     /// The family and input type of `type_id`'s default operator class for `am_id`, or zeros.
+    /// Example: the default btree class of int4 is `int4_ops`, in the family `integer_ops`.
     pub(super) fn default_opclass_family(&self, type_id: Oid, am_id: Oid) -> Result<(Oid, Oid)> {
         let opclass = self.get_default_opclass(type_id, am_id)?;
         if !oid_is_valid(opclass) {
@@ -348,6 +353,7 @@ impl Typer {
     }
 
     /// Port of `ResolveOpClass` for an index key with no operator class. Fails with 42704.
+    /// Example: `CREATE INDEX ON t (p)` fails for a point column: point has no btree class.
     fn index_key_opclass(&self, type_id: Oid) -> Result<Oid> {
         let opclass = self.get_default_opclass(type_id, BTREE_AM_OID)?;
         if !oid_is_valid(opclass) {

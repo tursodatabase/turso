@@ -1,6 +1,7 @@
 // Translated from PostgreSQL 18.4, src/backend/utils/fmgr/funcapi.c and src/backend/parser/parse_relation.c. See licenses/postgres-license.md.
 
 //! Port of `addRangeTableEntryForFunction`: the columns of a function call in FROM.
+//! Example: `SELECT * FROM generate_series(1, 3) AS g` has one integer column named `g`.
 
 use turso_ast::{
     CollationId, ColumnConstraint, ColumnTypes, DialectType, Expr, TableCallColumns, Typed,
@@ -23,6 +24,7 @@ enum TypeFuncClass {
     /// A row whose columns come from the OUT parameters.
     Composite(Vec<(String, Oid)>),
     /// A `record` row, whose columns the call must list.
+    /// Example: `FROM json_to_record('{"a":1}') AS r(a int)`.
     Record,
     /// A type that a function in FROM cannot return.
     Other,
@@ -139,7 +141,7 @@ impl StatementTyper {
             *name = alias.as_str().to_string();
         }
         // FIXME(pg-range-function): PostgreSQL allows two columns with the same name and fails
-        // only on a reference. The engine finds a table column by name.
+        // only on a reference. Core finds a table column by name.
         for (i, (name, _)) in tupdesc.iter().enumerate() {
             if tupdesc[..i].iter().any(|(earlier, _)| earlier == name) {
                 return Err(Error::unsupported(
