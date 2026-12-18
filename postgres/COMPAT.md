@@ -36,6 +36,10 @@ engine can execute. Components:
 - `postgres/server` — PostgreSQL wire protocol (v3) server, built on `pgwire`
 - `postgres/cli` — `tursopg`, a psql-like REPL that can also host the server
 
+In the extended wire protocol, Execute and Describe report a missing portal
+with SQLSTATE `34000`. Bind and Describe report a missing prepared statement
+with SQLSTATE `26000`. These errors abort an open transaction block.
+
 Because the parser accepts the full PostgreSQL grammar, a clause the
 translator does not implement must be rejected explicitly, or its meaning is
 silently dropped. The translator fails closed: unimplemented clauses produce

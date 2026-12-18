@@ -1,10 +1,103 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tempfile::TempDir;
 use turso_core::{ConnectOpts, SessionRole};
 use turso_pg_client::{error_message, BackendEvent, ConnParams, PgConn};
 use turso_pg_server::TursoPgServer;
+
+#[test]
+fn missing_portals_and_statements_return_postgres_errors() {
+    let server = TestServer::start();
+    for (tag, body, sqlstate, message) in [
+        (
+            b'E',
+            &b"nope\0\0\0\0\0"[..],
+            "34000",
+            "portal \"nope\" does not exist",
+        ),
+        (
+            b'E',
+            &b"\0\0\0\0\0"[..],
+            "34000",
+            "portal \"\" does not exist",
+        ),
+        (
+            b'D',
+            &b"Pnope\0"[..],
+            "34000",
+            "portal \"nope\" does not exist",
+        ),
+        (b'D', &b"P\0"[..], "34000", "portal \"\" does not exist"),
+        (
+            b'D',
+            &b"Snope\0"[..],
+            "26000",
+            "prepared statement \"nope\" does not exist",
+        ),
+        (
+            b'D',
+            &b"S\0"[..],
+            "26000",
+            "unnamed prepared statement does not exist",
+        ),
+        (
+            b'B',
+            &b"\0nope\0\0\0\0\0\0\0"[..],
+            "26000",
+            "prepared statement \"nope\" does not exist",
+        ),
+        (
+            b'B',
+            &b"\0\0\0\0\0\0\0\0"[..],
+            "26000",
+            "unnamed prepared statement does not exist",
+        ),
+    ] {
+        let mut client = server.connect();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.write_message(tag, body).unwrap();
+        client.write_message(b'S', b"").unwrap();
+        let BackendEvent::ErrorResponse(fields) = client.read_event().unwrap() else {
+            panic!("expected ErrorResponse for {tag} {body:?}");
+        };
+        assert_eq!(fields[&b'C'], sqlstate, "{tag} {body:?}");
+        assert_eq!(error_message(&fields), message, "{tag} {body:?}");
+        assert!(matches!(
+            client.read_event().unwrap(),
+            BackendEvent::ReadyForQuery(b'I')
+        ));
+        assert_eq!(query(&mut client, "SELECT 1"), ["1"]);
+    }
+}
+
+#[test]
+fn bind_of_missing_statement_aborts_the_transaction() {
+    let server = TestServer::start();
+    let mut client = server.connect();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    query(&mut client, "BEGIN");
+
+    client.write_message(b'B', b"\0nope\0\0\0\0\0\0\0").unwrap();
+    client.write_message(b'S', b"").unwrap();
+    assert!(matches!(
+        client.read_event().unwrap(),
+        BackendEvent::ErrorResponse(_)
+    ));
+    assert!(matches!(
+        client.read_event().unwrap(),
+        BackendEvent::ReadyForQuery(b'E')
+    ));
+    assert_eq!(error_fields(&mut client, "SELECT 1")[&b'C'], "25P02");
+
+    query(&mut client, "ROLLBACK");
+    assert_eq!(query(&mut client, "SELECT 1"), ["1"]);
+}
 
 #[test]
 fn transaction_of_one_client_is_not_visible_to_another() {

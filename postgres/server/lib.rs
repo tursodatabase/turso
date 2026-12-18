@@ -16,8 +16,10 @@ use turso_pg::{
 };
 use turso_pg_parser::cmdtag::CommandTag;
 use turso_pg_parser::copy::{parse_copy_to_stdout, CopyToStdout};
+use turso_pg_parser::prepared::not_prepared;
 use turso_pg_parser::sqlstate::{
-    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_PROTOCOL_VIOLATION,
+    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_CURSOR_NAME, SQLSTATE_INVALID_PARAMETER_VALUE,
+    SQLSTATE_INVALID_SQL_STATEMENT_NAME, SQLSTATE_PROTOCOL_VIOLATION,
 };
 use turso_pg_parser::ParseResult;
 
@@ -396,7 +398,14 @@ impl ExtendedQueryHandler for TursoPgHandler {
     {
         let _times = self.message_times.extended_message_received();
         let in_transaction_block = !self.conn.inner().get_auto_commit();
-        let result = self._on_execute(client, message).await;
+        let named = message.name.is_some();
+        let result = self
+            ._on_execute(client, message)
+            .await
+            .map_err(|error| match error {
+                PgWireError::PortalNotFound(name) => missing_portal(named.then_some(name.as_str())),
+                error => error,
+            });
         if in_transaction_block && self.conn.inner().get_auto_commit() {
             self.message_times.transaction_ended();
         }
@@ -413,7 +422,8 @@ impl ExtendedQueryHandler for TursoPgHandler {
         self.message_times.extended_message_received();
         let statement_name = message.statement_name.as_deref().unwrap_or(DEFAULT_NAME);
         let Some(statement) = client.portal_store().get_statement(statement_name) else {
-            return Err(PgWireError::StatementNotFound(statement_name.to_owned()));
+            let error = missing_statement(message.statement_name.as_deref());
+            return finish_query(client, Err(error), true, &self.conn).await;
         };
         let portal = Portal::try_new(&message, statement)?;
         client.portal_store().put_portal(Arc::new(portal));
@@ -447,7 +457,17 @@ impl ExtendedQueryHandler for TursoPgHandler {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let _times = self.message_times.extended_message_received();
-        let result = self._on_describe(client, message).await;
+        let named = message.name.is_some();
+        let result = self
+            ._on_describe(client, message)
+            .await
+            .map_err(|error| match error {
+                PgWireError::PortalNotFound(name) => missing_portal(named.then_some(name.as_str())),
+                PgWireError::StatementNotFound(name) => {
+                    missing_statement(named.then_some(name.as_str()))
+                }
+                error => error,
+            });
         finish_query(client, result, true, &self.conn).await
     }
 
@@ -702,6 +722,24 @@ fn binary_not_supported(what: &str, pg_type: &Type) -> PgWireError {
         pg_type.name()
     );
     wire_error(SQLSTATE_FEATURE_NOT_SUPPORTED, message)
+}
+
+fn missing_portal(name: Option<&str>) -> PgWireError {
+    let name = name.unwrap_or_default();
+    wire_error(
+        SQLSTATE_INVALID_CURSOR_NAME,
+        format!("portal \"{name}\" does not exist"),
+    )
+}
+
+fn missing_statement(name: Option<&str>) -> PgWireError {
+    match name {
+        Some(name) => pg_error(sql_parse_error(not_prepared(name)).into()),
+        None => wire_error(
+            SQLSTATE_INVALID_SQL_STATEMENT_NAME,
+            "unnamed prepared statement does not exist".to_owned(),
+        ),
+    }
 }
 
 fn wire_error(sqlstate: &'static str, message: String) -> PgWireError {
