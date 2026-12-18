@@ -9,7 +9,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use sql_gen::schema::Trigger;
 use sql_gen::{
-    ColumnDef, DataType, FkAction, ForeignKey, Index, Schema, SchemaBuilder, Table, View,
+    ColumnDef, DataType, FkAction, ForeignKey, Index, Schema, SchemaBuilder, Table,
+    TriggerDefinition, TriggerEventKind, TriggerTiming, View,
 };
 
 /// Query rows with every value as text, NULL as `None`.
@@ -133,7 +134,7 @@ impl SchemaIntrospector {
     ) -> Result<Vec<Trigger>> {
         let prefix = db_name.map_or_else(String::new, |db| format!("{db}."));
         let query = format!(
-            "SELECT name, tbl_name FROM {prefix}sqlite_master WHERE type='trigger' ORDER BY name"
+            "SELECT name, tbl_name, sql FROM {prefix}sqlite_master WHERE type='trigger' ORDER BY name"
         );
         let mut triggers = Vec::new();
         let mut rows = conn
@@ -147,11 +148,16 @@ impl SchemaIntrospector {
             else {
                 return Ok(());
             };
-            let trigger = Trigger::new(name.as_str(), table_name.as_str());
-            triggers.push(match db_name {
-                Some(db_name) => trigger.in_database(db_name),
-                None => trigger,
-            });
+            let sql = match row.get_value(2) {
+                turso_core::Value::Text(sql) => Some(sql.as_str().to_string()),
+                _ => None,
+            };
+            triggers.push(Self::new_trigger(
+                name.as_str(),
+                table_name.as_str(),
+                db_name,
+                sql.as_deref(),
+            ));
             Ok(())
         })
         .context("Failed to iterate trigger info")?;
@@ -165,18 +171,20 @@ impl SchemaIntrospector {
     ) -> Result<Vec<Trigger>> {
         let prefix = db_name.map_or_else(String::new, |db| format!("{db}."));
         let query = format!(
-            "SELECT name, tbl_name FROM {prefix}sqlite_master WHERE type='trigger' ORDER BY name"
+            "SELECT name, tbl_name, sql FROM {prefix}sqlite_master WHERE type='trigger' ORDER BY name"
         );
         let mut stmt = conn
             .prepare(&query)
             .context("Failed to prepare trigger query")?;
 
         stmt.query_map([], |row| {
-            let trigger = Trigger::new(row.get::<_, String>(0)?, row.get::<_, String>(1)?);
-            Ok(match db_name {
-                Some(db_name) => trigger.in_database(db_name),
-                None => trigger,
-            })
+            let sql: Option<String> = row.get(2)?;
+            Ok(Self::new_trigger(
+                &row.get::<_, String>(0)?,
+                &row.get::<_, String>(1)?,
+                db_name,
+                sql.as_deref(),
+            ))
         })
         .context("Failed to query triggers")?
         .collect::<std::result::Result<Vec<_>, _>>()
@@ -432,6 +440,25 @@ impl SchemaIntrospector {
         }
 
         Ok(builder)
+    }
+
+    /// A trigger of the database `db_name`, with what its stored CREATE
+    /// TRIGGER statement `sql` says.
+    fn new_trigger(
+        name: &str,
+        table_name: &str,
+        db_name: Option<&str>,
+        sql: Option<&str>,
+    ) -> Trigger {
+        let trigger = Trigger::new(name, table_name);
+        let trigger = match sql.and_then(trigger_definition) {
+            Some(definition) => trigger.with_definition(definition),
+            None => trigger,
+        };
+        match db_name {
+            Some(db_name) => trigger.in_database(db_name),
+            None => trigger,
+        }
     }
 
     /// The views of the database `db_name`, read with `query`. The views
@@ -1009,6 +1036,52 @@ fn view_sources(
     (sources, column_sources)
 }
 
+/// What a stored CREATE TRIGGER statement says: its timing, its event, the
+/// columns of `UPDATE OF`, and the tables and views that its body writes.
+/// `None` when the statement cannot be read.
+fn trigger_definition(sql: &str) -> Option<TriggerDefinition> {
+    use turso_core::ast::{Cmd, Stmt, TriggerCmd, TriggerEvent, TriggerTime};
+    let mut parser = turso_parser::parser::Parser::new(sql.as_bytes());
+    let Some(Ok(Cmd::Stmt(Stmt::CreateTrigger {
+        time,
+        event,
+        commands,
+        ..
+    }))) = parser.next()
+    else {
+        return None;
+    };
+    let timing = match time {
+        Some(TriggerTime::After) => TriggerTiming::After,
+        Some(TriggerTime::InsteadOf) => TriggerTiming::InsteadOf,
+        Some(TriggerTime::Before) | None => TriggerTiming::Before,
+    };
+    let (event, update_of) = match event {
+        TriggerEvent::Insert => (TriggerEventKind::Insert, Vec::new()),
+        TriggerEvent::Delete => (TriggerEventKind::Delete, Vec::new()),
+        TriggerEvent::Update => (TriggerEventKind::Update, Vec::new()),
+        TriggerEvent::UpdateOf(columns) => (
+            TriggerEventKind::Update,
+            columns.iter().map(|c| c.as_str().to_string()).collect(),
+        ),
+    };
+    let writes = commands
+        .iter()
+        .filter_map(|command| match command {
+            TriggerCmd::Insert { tbl_name, .. }
+            | TriggerCmd::Update { tbl_name, .. }
+            | TriggerCmd::Delete { tbl_name, .. } => Some(tbl_name.as_str().to_string()),
+            TriggerCmd::Select(_) => None,
+        })
+        .collect();
+    Some(TriggerDefinition {
+        timing,
+        event,
+        update_of,
+        writes,
+    })
+}
+
 /// The child columns of every DEFERRABLE INITIALLY DEFERRED foreign key of
 /// a stored CREATE TABLE statement, parsed with the SQLite parser.
 /// `DEFERRABLE` alone, or with `INITIALLY IMMEDIATE`, is checked at once.
@@ -1299,6 +1372,24 @@ mod tests {
     }
 
     #[test]
+    fn trigger_definitions_are_read_from_the_stored_statement() {
+        let definition = trigger_definition(
+            "CREATE TRIGGER trg INSTEAD OF UPDATE OF a, b ON v FOR EACH ROW WHEN NEW.a > 1 \
+             BEGIN UPDATE t SET a = NEW.a WHERE id = OLD.id; INSERT INTO log VALUES (1); \
+             SELECT RAISE(IGNORE); DELETE FROM w WHERE x = OLD.x; END",
+        )
+        .unwrap();
+        assert_eq!(definition.timing, TriggerTiming::InsteadOf);
+        assert_eq!(definition.event, TriggerEventKind::Update);
+        assert_eq!(definition.update_of, ["a", "b"]);
+        assert_eq!(definition.writes, ["t", "log", "w"]);
+        let before =
+            trigger_definition("CREATE TRIGGER trg DELETE ON t BEGIN SELECT 1; END").unwrap();
+        assert_eq!(before.timing, TriggerTiming::Before);
+        assert_eq!(before.event, TriggerEventKind::Delete);
+    }
+
+    #[test]
     fn both_engines_report_views_with_their_columns_and_sources() {
         let statements = [
             "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b REAL)",
@@ -1309,6 +1400,7 @@ mod tests {
             "CREATE TEMP VIEW tv AS SELECT id, a, b FROM t",
             "CREATE VIEW sv AS SELECT * FROM t",
             "CREATE VIEW unnamed AS SELECT a || 'x' FROM t",
+            "CREATE TRIGGER trg INSTEAD OF DELETE ON w BEGIN DELETE FROM t WHERE id = OLD.id; END",
         ];
         let pair = crate::shrink::EnginePair::build_strict(&statements.join("\n")).unwrap();
         let (turso, sqlite) = pair.connections();
@@ -1348,6 +1440,10 @@ mod tests {
             // A column named by the text of an expression is quoted.
             let unnamed = schema.view_in_database("unnamed", None).unwrap();
             assert!(unnamed.columns[0].name.starts_with('"'));
+            let trigger = schema.triggers.iter().find(|t| t.name == "trg").unwrap();
+            let definition = trigger.definition.as_ref().unwrap();
+            assert_eq!(definition.timing, TriggerTiming::InsteadOf);
+            assert_eq!(definition.writes, ["t"]);
         }
     }
 

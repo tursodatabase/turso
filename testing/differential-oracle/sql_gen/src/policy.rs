@@ -2207,10 +2207,10 @@ pub struct TriggerConfig {
     pub(crate) if_exists_probability: f64,
 
     /// Weights for trigger timing (BEFORE, AFTER, INSTEAD OF).
-    pub(crate) timing_weights: TriggerTimingWeights,
+    pub timing_weights: TriggerTimingWeights,
 
     /// Weights for trigger events (INSERT, UPDATE, DELETE).
-    pub(crate) event_weights: TriggerEventWeights,
+    pub event_weights: TriggerEventWeights,
 
     /// Weights for statement types in trigger body.
     pub body_stmt_weights: TriggerBodyStmtWeights,
@@ -2220,6 +2220,11 @@ pub struct TriggerConfig {
 
     /// Maximum number of columns in UPDATE OF clause.
     pub(crate) max_update_of_columns: usize,
+
+    /// Probability that a statement in the body of an INSTEAD OF trigger
+    /// on a view is `SELECT RAISE(IGNORE)` with a condition, which skips
+    /// the rest of the body for some rows.
+    pub(crate) raise_ignore_probability: f64,
 }
 
 impl Default for TriggerConfig {
@@ -2236,6 +2241,7 @@ impl Default for TriggerConfig {
             body_stmt_weights: TriggerBodyStmtWeights::default(),
             update_of_columns_probability: 0.3,
             max_update_of_columns: 3,
+            raise_ignore_probability: 0.15,
         }
     }
 }
@@ -2243,9 +2249,9 @@ impl Default for TriggerConfig {
 /// Weights for trigger timing.
 #[derive(Debug, Clone)]
 pub struct TriggerTimingWeights {
-    pub(crate) before: u32,
-    pub(crate) after: u32,
-    pub(crate) instead_of: u32,
+    pub before: u32,
+    pub after: u32,
+    pub instead_of: u32,
 }
 
 impl Default for TriggerTimingWeights {
@@ -2261,9 +2267,9 @@ impl Default for TriggerTimingWeights {
 /// Weights for trigger events.
 #[derive(Debug, Clone)]
 pub struct TriggerEventWeights {
-    pub(crate) insert: u32,
-    pub(crate) update: u32,
-    pub(crate) delete: u32,
+    pub insert: u32,
+    pub update: u32,
+    pub delete: u32,
 }
 
 impl Default for TriggerEventWeights {

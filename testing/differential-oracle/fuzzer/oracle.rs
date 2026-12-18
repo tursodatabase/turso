@@ -784,14 +784,15 @@ pub(crate) const TURSO_REFUSED_TO_PREPARE: &str =
 
 /// The parts of the error messages of SQLite that Turso must give in the
 /// same words: the errors of views and triggers, which applications test
-/// for.
-const KNOWN_ERRORS: [&str; 6] = [
+/// for, and the message of a RAISE in a generated trigger body.
+const KNOWN_ERRORS: [&str; 7] = [
     "because it is a view",
     "too many levels of trigger recursion",
     "cannot create INSTEAD OF trigger on table",
     "trigger on view",
     "use DROP TABLE to delete table",
     "use DROP VIEW to delete view",
+    sql_gen::VIEW_RAISE_MESSAGE,
 ];
 
 /// How the errors `turso` and `sqlite` of one statement differ, when

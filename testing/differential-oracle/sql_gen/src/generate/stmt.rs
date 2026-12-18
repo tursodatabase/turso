@@ -30,6 +30,7 @@ use crate::generate::typed::{
 };
 use crate::generate::upsert::generate_upsert;
 use crate::generate::view::{generate_create_view, generate_drop_view};
+use crate::generate::view_trigger::{choose_trigger_view, generate_view_trigger};
 use crate::known_gap::KnownGap;
 use crate::policy::{AlterTableConfig, Dialect, Policy};
 use crate::schema::{ColumnDef, DataType, FkAction, ForeignKey, Index, Schema, Table};
@@ -1989,7 +1990,31 @@ pub fn generate_create_trigger<C: Capabilities>(
     );
 
     // Select timing (BEFORE, AFTER, INSTEAD OF)
-    let timing = generate_trigger_timing(ctx, generator)?;
+    let mut timing = generate_trigger_timing(ctx, generator)?;
+
+    // An INSTEAD OF trigger is on a view. Without a view, it stays on the
+    // table, which both engines refuse. A policy that creates views usually
+    // gives the trigger another timing until a view exists.
+    let creates_views = generator.policy().stmt_weights.create_view > 0;
+    if timing == TriggerTiming::InsteadOf
+        && creates_views
+        && generator.schema().readable_views().next().is_none()
+        && ctx.gen_bool_with_prob(0.8)
+    {
+        timing = if ctx.gen_bool() {
+            TriggerTiming::Before
+        } else {
+            TriggerTiming::After
+        };
+    }
+    if timing == TriggerTiming::InsteadOf
+        && generator.policy().dialect == Dialect::Sqlite
+        && let Some(view) = choose_trigger_view(generator.schema(), ctx)
+    {
+        return Ok(Stmt::CreateTrigger(generate_view_trigger(
+            generator, ctx, &view,
+        )));
+    }
 
     // Select event (INSERT, UPDATE, DELETE)
     let event = generate_trigger_event(ctx, generator, &table)?;
@@ -2018,7 +2043,14 @@ pub fn generate_create_trigger<C: Capabilities>(
     // schema (required) OR randomly for main-schema tables (so the
     // fuzzer exercises temp-trigger-on-main paths).
     let target_is_temp = matches!(table.database.as_deref(), Some("temp"));
-    let temporary = target_is_temp || ctx.gen_bool_with_prob(0.2);
+    let event_kind = match &event {
+        TriggerEvent::Insert => TriggerEventKind::Insert,
+        TriggerEvent::Update(_) => TriggerEventKind::Update,
+        TriggerEvent::Delete => TriggerEventKind::Delete,
+    };
+    let temporary = target_is_temp
+        || (ctx.gen_bool_with_prob(0.2)
+            && !avoids_second_temp_trigger(generator, ctx, &table.name, timing, event_kind));
 
     Ok(Stmt::CreateTrigger(CreateTriggerStmt {
         name: trigger_name,
@@ -2035,6 +2067,26 @@ pub fn generate_create_trigger<C: Capabilities>(
         if_not_exists,
         temporary,
     }))
+}
+
+/// Whether the generator must not make a new TEMP trigger on the table or
+/// view `name` of another database, because the object has a TEMP trigger
+/// for the same `timing` and `event`, and the policy avoids
+/// [`KnownGap::TempTriggersFireInHashOrderInSqlite`].
+pub(super) fn avoids_second_temp_trigger<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+    name: &str,
+    timing: TriggerTiming,
+    event: TriggerEventKind,
+) -> bool {
+    let gap = KnownGap::TempTriggersFireInHashOrderInSqlite;
+    let avoided = generator.policy().avoids(gap)
+        && generator.schema().has_temp_trigger_for(name, timing, event);
+    if avoided {
+        ctx.record_avoided_gap(gap);
+    }
+    avoided
 }
 
 /// Generate trigger timing (BEFORE, AFTER, INSTEAD OF).

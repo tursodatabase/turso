@@ -33,8 +33,8 @@ use crate::generate::{
 use crate::ivm::{IvmCreateOutcome, IvmState, collation_probe_bootstrap_sql};
 use crate::memory::{MemorySimIO, SimIO};
 use crate::oracle::{
-    DifferentialOracle, HiddenRowids, OracleResult, QueryResult, QueryValue, check_differential,
-    foreign_key_violations_differ, transaction_ended,
+    DifferentialOracle, HiddenRowids, OracleResult, QueryResult, QueryValue,
+    TURSO_REFUSED_TO_PREPARE, check_differential, foreign_key_violations_differ, transaction_ended,
 };
 use crate::schema::{Keys, SchemaIntrospector, TextRows, foreign_key_mismatch};
 pub use sql_gen::TreeMode;
@@ -138,7 +138,7 @@ fn build_state_dump(
     }
 
     // Indexes and triggers last, so inserting the data above did not fire
-    // them.
+    // them. An INSTEAD OF trigger comes after the view it is on.
     out.push_str("\n-- indexes and triggers\n");
     for db in ["main", "temp", "aux"] {
         for (kind, keyword) in [("index", "INDEX"), ("trigger", "TRIGGER")] {
@@ -972,7 +972,7 @@ impl Fuzzer {
             std::panic::set_hook(prev_hook);
 
             let oracle_result = match oracle_result {
-                Ok(result) => result,
+                Ok(result) => self.accept_known_differences(result, stats),
                 Err(panic) => {
                     let msg = panic
                         .downcast_ref::<&str>()
@@ -1089,6 +1089,23 @@ impl Fuzzer {
         *coverage_out = generator.take_coverage();
 
         Ok(())
+    }
+
+    /// `result`, or a skip in place of a failure that a known gap that the
+    /// run avoids explains. The accepted difference is counted in `stats`.
+    fn accept_known_differences(&self, result: OracleResult, stats: &mut SimStats) -> OracleResult {
+        let gap = KnownGap::TempTriggerBodyResolvedInOtherDatabase;
+        match result {
+            OracleResult::Fail(reason)
+                if self.config.avoided_gaps.contains(gap)
+                    && reason.starts_with(TURSO_REFUSED_TO_PREPARE)
+                    && reason.contains("no such table: aux.") =>
+            {
+                *stats.accepted_gap_differences.entry(gap).or_default() += 1;
+                OracleResult::Skipped(reason)
+            }
+            result => result,
+        }
     }
 
     /// Run `PRAGMA integrity_check` on both databases and fail if either
@@ -1491,33 +1508,40 @@ mod tests {
     }
 
     #[test]
-    fn state_dump_replays_views() {
+    fn state_dump_replays_views_and_their_triggers() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER);
              CREATE VIEW v AS SELECT id, a FROM t;
              CREATE VIEW w AS SELECT id FROM v;
              CREATE TEMP VIEW tv AS SELECT a FROM t;
+             CREATE TRIGGER trg INSTEAD OF INSERT ON v BEGIN INSERT INTO t VALUES (NEW.id, NEW.a); END;
              INSERT INTO t VALUES (10, 0);",
         )
         .unwrap();
         let schema = SchemaIntrospector::from_sqlite_with_attached(&conn, Keys::Skip).unwrap();
         let query = |sql: &str| dump_rows(SchemaIntrospector::sqlite_text_query(&conn, sql));
         let dump = build_state_dump(&schema, "SELECT 1", &query, false);
-        // The views come after the tables.
+        // The views come after the tables and the INSTEAD OF trigger after
+        // its view.
         let pair = crate::shrink::EnginePair::build_strict(&dump).unwrap();
-        for sql in ["SELECT * FROM w", "SELECT * FROM tv"] {
+        for sql in [
+            "INSERT INTO v VALUES (20, 1)",
+            "SELECT * FROM w",
+            "SELECT * FROM tv",
+        ] {
             let (turso, sqlite) = pair.run_both(sql);
             assert!(
                 !turso.is_error() && !sqlite.is_error(),
                 "{sql}: {turso:?} {sqlite:?}"
             );
         }
-        let (turso, sqlite) = pair.run_both("SELECT count(*) FROM w");
+        let (turso, sqlite) = pair.run_both("SELECT count(*) FROM t");
+        // 10, and 20, which the INSTEAD OF trigger inserts.
         let expected = QueryResult::Rows(
             query_result_oracle::ResultSet::new(
                 1,
-                vec![query_result_oracle::Row(vec![QueryValue::Integer(1)])],
+                vec![query_result_oracle::Row(vec![QueryValue::Integer(2)])],
             )
             .unwrap(),
         );
