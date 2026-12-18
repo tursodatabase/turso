@@ -1027,7 +1027,8 @@ fn fire_trigger(
             Some(when_clause) => Some(emit_trigger_when_clause(
                 program,
                 resolver,
-                statement.table,
+                statement,
+                &trigger.trigger,
                 row,
                 when_clause,
             )?),
@@ -1126,8 +1127,11 @@ fn rows_of_event(event: &TriggerEvent) -> impl Iterator<Item = TriggerRow> + '_ 
         .filter(move |row| row.exists_for(event))
 }
 
-/// Emits the WHEN clause of a trigger for [fire_trigger], and returns the
-/// register that holds its value.
+/// Emits the WHEN clause of `trigger` for [fire_trigger], and returns the
+/// register that holds its value. The clause finds its tables in the
+/// database of the trigger, as the body does (see TriggerBodyBuilder::new),
+/// and not as `statement` finds them: SQLite fixes the names of the clause to
+/// that database (sqlite3FixExpr in sqlite3FinishTrigger).
 ///
 /// This function is not inlined, so that the values of the WHEN clause are not
 /// in the stack frame of [fire_trigger], which is on the recursive path of nested
@@ -1136,11 +1140,33 @@ fn rows_of_event(event: &TriggerEvent) -> impl Iterator<Item = TriggerRow> + '_ 
 fn emit_trigger_when_clause(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
-    table: &BTreeTable,
+    statement: &FiringStatement<'_>,
+    trigger: &Trigger,
     rows: &FiringRow,
     when_clause: &ast::Expr,
 ) -> Result<usize> {
     crate::stack::trace_stack!("when_clause");
+    // A TEMP trigger is in the temp database, whatever the database of its
+    // table.
+    let trigger_namespace = if trigger.temporary {
+        NamespaceRef::root_of(crate::TEMP_DB_ID)
+    } else {
+        statement.namespace
+    };
+    resolver.with_trigger_scope(trigger_namespace, trigger.name.clone(), |resolver| {
+        emit_when_condition(program, resolver, statement.table, rows, when_clause)
+    })
+}
+
+/// Emits the WHEN clause of [emit_trigger_when_clause], with the names of the
+/// clause in the database of the trigger.
+fn emit_when_condition(
+    program: &mut ProgramBuilder,
+    resolver: &mut Resolver,
+    table: &BTreeTable,
+    rows: &FiringRow,
+    when_clause: &ast::Expr,
+) -> Result<usize> {
     let mut when_expr = when_clause.clone();
     // Rewrite NEW/OLD references in WHEN clause to use registers
     // NEW and OLD registers hold decoded values, so they say which
