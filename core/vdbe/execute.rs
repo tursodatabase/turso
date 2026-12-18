@@ -4204,7 +4204,7 @@ fn build_constraint_violation_error(
                 .collect();
             violation.row_values = info.row_values;
         }
-        violation.foreign_key.clone_from(&info.foreign_key);
+        violation.foreign_key = info.foreign_key.as_deref().cloned();
         violation.existing_row = program.checks_existing_rows;
     }
     LimboError::ConstraintViolation(Box::new(violation))
