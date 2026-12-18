@@ -59,7 +59,7 @@ pub struct RollbackTo {
     pub checksum: (u32, u32),
     /// WAL checkpoint sequence (generation) the position was captured in;
     /// asserted against the current generation on rollback.
-    pub checkpoint_seq: u32,
+    pub(super) checkpoint_seq: u32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -74,12 +74,12 @@ pub struct CheckpointResult {
     /// In the case of everything backfilled, we need to hold the locks until the db
     /// file is truncated.
     maybe_guard: Option<CheckpointLocks>,
-    pub db_truncate_sent: bool,
-    pub db_sync_sent: bool,
+    pub(super) db_truncate_sent: bool,
+    pub(crate) db_sync_sent: bool,
     /// Whether WAL truncation I/O has been submitted (for TRUNCATE checkpoint mode)
-    pub wal_truncate_sent: bool,
+    pub(super) wal_truncate_sent: bool,
     /// Whether WAL sync I/O has been submitted after truncation
-    pub wal_sync_sent: bool,
+    pub(super) wal_sync_sent: bool,
 }
 
 impl Drop for CheckpointResult {
@@ -109,12 +109,12 @@ impl CheckpointResult {
     pub const fn everything_backfilled(&self) -> bool {
         self.wal_max_frame == self.wal_total_backfilled
     }
-    pub fn should_truncate(&self) -> bool {
+    pub(crate) fn should_truncate(&self) -> bool {
         // TRUNCATE should also clear any stale WAL bytes when the log was restarted
         // (wal_max_frame=0) but the file still contains old frames.
         self.everything_backfilled()
     }
-    pub fn release_guard(&mut self) {
+    pub(crate) fn release_guard(&mut self) {
         let _ = self.maybe_guard.take();
     }
 }
@@ -281,7 +281,7 @@ impl WalConnectionState {
 /// - The embedded value can be atomically read without holding any lock
 pub struct TursoRwLock(AtomicU64);
 
-pub const READMARK_NOT_USED: u32 = 0xffffffff;
+pub(super) const READMARK_NOT_USED: u32 = 0xffffffff;
 const NO_LOCK_HELD: usize = usize::MAX;
 
 impl TursoRwLock {
@@ -362,7 +362,7 @@ impl TursoRwLock {
     }
 
     #[inline]
-    pub fn is_write_locked(&self) -> bool {
+    pub(crate) fn is_write_locked(&self) -> bool {
         Self::has_writer(self.0.load(Ordering::Acquire))
     }
 
@@ -370,7 +370,7 @@ impl TursoRwLock {
     /// only possible if there is exactly single reader at the moment
     /// return true if lock was upgraded succesfully - and false otherwise
     #[inline]
-    pub fn upgrade(&self) -> bool {
+    fn upgrade(&self) -> bool {
         let cur = self.0.load(Ordering::Acquire);
         // Check for single reader: exactly one reader, any value
         if (cur & !Self::VALUE_MASK) != Self::READER_INC {
@@ -386,7 +386,7 @@ impl TursoRwLock {
     /// downgrade write lock to the read lock
     /// MUST be called for a lock acquired by the writer
     #[inline]
-    pub fn downgrade(&self) {
+    fn downgrade(&self) {
         let cur = self.0.load(Ordering::Acquire);
         turso_debug_assert!(Self::has_writer(cur));
         // Preserve value bits, replace writer with one reader
@@ -411,7 +411,7 @@ impl TursoRwLock {
     /// Unlock whatever lock is currently held.
     /// For write lock: clear writer bit
     /// For read lock: decrement reader count
-    pub fn unlock(&self) {
+    pub(crate) fn unlock(&self) {
         let cur = self.0.load(Ordering::Acquire);
         if (cur & Self::WRITER) != 0 {
             // Clear writer bit, preserve everything else (including value)
@@ -437,7 +437,7 @@ impl TursoRwLock {
     /// The embedded read-mark value, but only if a reader currently holds this slot
     /// (otherwise the value is stale from a past holder). Lock-free single-load; used to
     /// find the minimum frame any active reader is pinned at without mutating the slot.
-    pub fn held_value(&self) -> Option<u32> {
+    fn held_value(&self) -> Option<u32> {
         let cur = self.0.load(Ordering::Acquire);
         if Self::has_readers(cur) {
             Some((cur >> Self::VALUE_SHIFT) as u32)
@@ -448,7 +448,7 @@ impl TursoRwLock {
 
     #[inline]
     /// Set the embedded value while holding the write lock.
-    pub fn set_value_exclusive(&self, v: u32) {
+    pub(super) fn set_value_exclusive(&self, v: u32) {
         // Must be called only while WRITER bit is set
         let cur = self.0.load(Ordering::Acquire);
         turso_assert!(Self::has_writer(cur), "must hold exclusive lock");
@@ -467,11 +467,11 @@ pub struct PreparedFrames {
     /// Per-frame metadata: (page_ref, frame_id, cumulative_checksum)
     pub metadata: Vec<(PageRef, u64, (u32, u32))>,
     /// Checksum after all frames in this batch
-    pub final_checksum: (u32, u32),
+    final_checksum: (u32, u32),
     /// Max frame ID after this batch
     pub final_max_frame: u64,
     /// Epoch at preparation time
-    pub epoch: u32,
+    epoch: u32,
 }
 
 /// Metadata published by the coordination backend once a WAL commit becomes visible.
@@ -2603,7 +2603,7 @@ impl ShmWalCoordination {
 }
 
 #[derive(Debug, Clone)]
-pub enum CheckpointState {
+enum CheckpointState {
     Start,
     /// Fsync the WAL before backfilling any frame into the database file.
     /// Under `synchronous=NORMAL` commits do not fsync the WAL, so without
@@ -2622,15 +2622,15 @@ pub enum CheckpointState {
 }
 
 /// IOV_MAX is 1024 on most systems, lets use 512 to be safe
-pub const CKPT_BATCH_PAGES: usize = 512;
+pub(crate) const CKPT_BATCH_PAGES: usize = 512;
 
 /// TODO: *ALL* of these need to be tuned for perf. It is tricky
 /// trying to figure out the ideal numbers here to work together concurrently
 const MIN_AVG_RUN_FOR_FLUSH: f32 = 32.0;
 const MIN_BATCH_LEN_FOR_FLUSH: usize = 512;
 const MAX_INFLIGHT_WRITES: usize = 64;
-pub const MAX_INFLIGHT_READS: usize = 512;
-pub const IOV_MAX: usize = 1024;
+const MAX_INFLIGHT_READS: usize = 512;
+pub(super) const IOV_MAX: usize = 1024;
 
 /// The maximum number of bytes of frames that [Wal::rewrite_stale_checksums]
 /// reads and writes back in one I/O. A batch has at least one frame.
@@ -3114,15 +3114,15 @@ impl fmt::Debug for WalFile {
 /// Authoritative WAL metadata currently shared by all connections in a process.
 pub struct WalSharedMetadata {
     pub enabled: AtomicBool,
-    pub wal_header: Arc<SpinLock<WalHeader>>,
-    pub min_frame: AtomicU64,
+    pub(crate) wal_header: Arc<SpinLock<WalHeader>>,
+    pub(super) min_frame: AtomicU64,
     pub max_frame: AtomicU64,
-    pub nbackfills: AtomicU64,
-    pub transaction_count: AtomicU64,
-    pub last_checksum: (u32, u32), // Check of last frame in WAL, this is a cumulative checksum over all frames in the WAL
-    pub loaded: AtomicBool,
-    pub loaded_from_disk_scan: AtomicBool,
-    pub initialized: AtomicBool,
+    pub(crate) nbackfills: AtomicU64,
+    pub(super) transaction_count: AtomicU64,
+    pub(super) last_checksum: (u32, u32), // Check of last frame in WAL, this is a cumulative checksum over all frames in the WAL
+    pub(super) loaded: AtomicBool,
+    pub(crate) loaded_from_disk_scan: AtomicBool,
+    pub(super) initialized: AtomicBool,
 }
 
 /// The last WAL frame that a checkpoint may copy into the database file, for one WAL generation.
@@ -3168,29 +3168,29 @@ pub struct WalSharedRuntime {
     /// from a partially checkpointed db file.
     /// Slots 1‑4 carry a frame‑number in value and may be shared by many readers. Slot 1 is the
     /// default read lock and is to contain the max_frame in WAL.
-    pub read_locks: [TursoRwLock; 5],
+    pub(crate) read_locks: [TursoRwLock; 5],
     /// Lock used by in-place VACUUM to keep new read/write transactions out
     /// while VACUUM is in progress.
     /// Normal WAL transactions hold this shared for the lifetime of their
     /// transaction. VACUUM holds it exclusively until its final truncate
     /// checkpoint has completed.
-    pub vacuum_lock: TursoRwLock,
+    pub(super) vacuum_lock: TursoRwLock,
     /// There is only one write allowed in WAL mode. This lock takes care of ensuring there is only
     /// one used.
-    pub write_lock: TursoRwLock,
+    pub(super) write_lock: TursoRwLock,
 
     /// Serialises checkpointer threads, only one checkpoint can be in flight at any time. Blocking and exclusive only
-    pub checkpoint_lock: TursoRwLock,
+    pub(super) checkpoint_lock: TursoRwLock,
     /// Increments on each checkpoint, used to prevent stale cached pages being used for
     /// backfilling.
-    pub epoch: AtomicU32,
+    pub(super) epoch: AtomicU32,
     /// Tracks how far the process-local `frame_cache` is known to be complete
     /// for overflow fallback in the current WAL generation.
-    pub overflow_fallback_coverage: Arc<SpinLock<OverflowFallbackCoverage>>,
+    pub(super) overflow_fallback_coverage: Arc<SpinLock<OverflowFallbackCoverage>>,
     /// Every checkpoint of this WAL stops at this frame. See [`CheckpointFrameCap`].
-    pub checkpoint_frame_cap: SpinLock<Option<CheckpointFrameCap>>,
+    pub(crate) checkpoint_frame_cap: SpinLock<Option<CheckpointFrameCap>>,
     #[cfg(test)]
-    pub(crate) frames_compared: AtomicU64,
+    pub(super) frames_compared: AtomicU64,
 }
 
 impl WalSharedRuntime {
@@ -3209,7 +3209,7 @@ impl WalSharedRuntime {
     }
 
     #[cfg(test)]
-    pub(crate) fn take_frames_compared_for_tests(&self) -> u64 {
+    fn take_frames_compared_for_tests(&self) -> u64 {
         self.frames_compared.swap(0, Ordering::Relaxed)
     }
 }
@@ -3238,7 +3238,7 @@ pub struct WalFileShared {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct OverflowFallbackCoverage {
+pub(crate) struct OverflowFallbackCoverage {
     checkpoint_seq: u32,
     salt_1: u32,
     salt_2: u32,
@@ -3264,7 +3264,7 @@ impl OverflowFallbackCoverage {
     }
 
     #[cfg(host_shared_wal)]
-    pub(crate) fn same_generation(&self, snapshot: SharedWalCoordinationHeader) -> bool {
+    fn same_generation(&self, snapshot: SharedWalCoordinationHeader) -> bool {
         self.valid
             && self.checkpoint_seq == snapshot.checkpoint_seq
             && self.salt_1 == snapshot.salt_1
@@ -3272,7 +3272,7 @@ impl OverflowFallbackCoverage {
     }
 
     #[cfg(host_shared_wal)]
-    pub(crate) fn covers(&self, snapshot: SharedWalCoordinationHeader, max_frame: u64) -> bool {
+    fn covers(&self, snapshot: SharedWalCoordinationHeader, max_frame: u64) -> bool {
         self.same_generation(snapshot) && self.max_frame >= max_frame
     }
 }
@@ -3359,7 +3359,7 @@ enum CheckpointLocks {
 /// itself or consume checkpoint_lock already held by the caller.
 /// Most of the time, the default `Acquire` is used, except for VACUUM.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum CheckpointLockSource {
+pub(super) enum CheckpointLockSource {
     #[default]
     Acquire,
     HeldByCaller,
@@ -5420,7 +5420,7 @@ impl WalFile {
     /// The address of the WAL state shared by the connections of the
     /// database.
     #[cfg(feature = "test_helper")]
-    pub(crate) fn shared_ptr(&self) -> usize {
+    pub(super) fn shared_ptr(&self) -> usize {
         Arc::as_ptr(&self.coordination.shared_wal_state()) as usize
     }
 
@@ -5919,7 +5919,7 @@ impl WalFile {
     /// 2. max_frame_read_lock_index == 0 - this means that transaction was initiated to read data from DB file
     /// 3. nbackfills > 0 - otherwise nothing was backfilled and there is no reason to truncate header
     /// 4. max_frame == nbackfills - otherwise there are some non-checkpointed frames in the WAL and we can't truncate the log
-    pub fn try_restart_log_before_write(&self) -> Result<()> {
+    fn try_restart_log_before_write(&self) -> Result<()> {
         let max_frame_read_lock_index = self.max_frame_read_lock_index.load(Ordering::Acquire);
         if max_frame_read_lock_index != 0 {
             tracing::debug!(
@@ -6125,7 +6125,7 @@ impl WalFile {
     /// passive checkpoint materialized after its snapshot, leaking later commits into it.
     /// The guard also keeps everything at-or-below the pinned view immutable, so the page
     /// cache stays valid and needs no invalidation.
-    pub fn mvcc_refresh_if_db_changed(&self) -> bool {
+    fn mvcc_refresh_if_db_changed(&self) -> bool {
         if self.max_frame_read_lock_index.load(Ordering::Acquire) != NO_LOCK_HELD {
             return false;
         }
@@ -6215,7 +6215,7 @@ fn wal_header_matches_authority_snapshot(
         && wal_header.salt_2 == snapshot.salt_2
 }
 
-pub(crate) fn database_identity_from_header_bytes(header_bytes: &[u8]) -> Result<(u32, u32)> {
+pub(super) fn database_identity_from_header_bytes(header_bytes: &[u8]) -> Result<(u32, u32)> {
     if header_bytes.len() < DatabaseHeader::SIZE {
         return Err(LimboError::Corrupt(format!(
             "database header must be at least {} bytes, got {}",
@@ -6385,7 +6385,7 @@ fn classify_authority_snapshot_against_wal(
 }
 
 impl WalFileShared {
-    pub fn last_checksum_and_max_frame(&self) -> ((u32, u32), u64) {
+    pub(crate) fn last_checksum_and_max_frame(&self) -> ((u32, u32), u64) {
         (
             self.metadata.last_checksum,
             self.metadata.max_frame.load(Ordering::Acquire),
@@ -6585,7 +6585,7 @@ impl WalFileShared {
         Ok(self.metadata.initialized.load(Ordering::Acquire))
     }
 
-    pub fn new_noop() -> Arc<RwLock<WalFileShared>> {
+    pub(crate) fn new_noop() -> Arc<RwLock<WalFileShared>> {
         Arc::new(RwLock::new(Self::new_noop_state()))
     }
 
@@ -6731,7 +6731,7 @@ impl WalFileShared {
     /// fresh empty lock. Keep lock identity stable and refresh only state
     /// derived from storage.
     #[cfg(feature = "conn_raw_api")]
-    pub fn replace_after_external_restore(&mut self, restored: WalFileShared) {
+    pub(crate) fn replace_after_external_restore(&mut self, restored: WalFileShared) {
         self.metadata = restored.metadata;
         self.runtime.frame_cache = restored.runtime.frame_cache;
         self.runtime.file = restored.runtime.file;
@@ -6865,7 +6865,7 @@ pub mod test {
     /// The returned `TempDir` deletes the database directory when it drops, so
     /// callers must hold it for as long as they use the database.
     #[allow(clippy::arc_with_non_send_sync)]
-    pub(crate) fn get_database() -> (Arc<Database>, tempfile::TempDir) {
+    fn get_database() -> (Arc<Database>, tempfile::TempDir) {
         let temp_dir = tempfile::tempdir().unwrap();
         let path = temp_dir.path().join("test.db");
         {

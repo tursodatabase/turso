@@ -76,15 +76,15 @@ use ptrmap::*;
 use turso_macros::spec;
 
 #[derive(Debug, Clone)]
-pub struct HeaderRef(PageRef);
+pub(crate) struct HeaderRef(PageRef);
 
 impl HeaderRef {
-    pub fn from_pager(pager: &Pager) -> IOResultOr<Self> {
+    pub(crate) fn from_pager(pager: &Pager) -> IOResultOr<Self> {
         let page = return_if_io!(pager.read_header_page());
         Ok(IOResult::Done(Self(page)))
     }
 
-    pub fn borrow(&self) -> &DatabaseHeader {
+    pub(crate) fn borrow(&self) -> &DatabaseHeader {
         // TODO: Instead of erasing mutability, implement `get_mut_contents` and return a shared reference.
         let content = self.0.get_contents();
         bytemuck::from_bytes::<DatabaseHeader>(&content.as_ptr()[0..DatabaseHeader::SIZE])
@@ -117,7 +117,7 @@ impl HeaderRefMut {
 pub struct TableLeafCellHeader {
     pub rowid: i64,
     /// Offset of the first payload byte on the page.
-    pub payload_start: usize,
+    pub(super) payload_start: usize,
     /// Size of the whole payload, overflow pages included.
     pub payload_size: u64,
 }
@@ -142,10 +142,10 @@ mod page_inner {
         ///
         /// Note that `PageCache::clear` evicts the pages even if pinned, so as long as
         /// we clear the page cache on errors, pins will not 'leak'.
-        pub pin_count: AtomicUsize,
+        pub(in crate::storage) pin_count: AtomicUsize,
         /// The WAL frame number this page was loaded from (0 if loaded from main DB file)
         /// This tracks which version of the page we have in memory
-        pub wal_tag: AtomicU64,
+        pub(super) wal_tag: AtomicU64,
         /// The actual page data buffer. None if not loaded.
         buffer: Option<Arc<Buffer>>,
         /// Start and length of the bytes of `buffer`, kept next to it so a page
@@ -178,7 +178,7 @@ mod page_inner {
         }
 
         /// Creates a PageInner with no buffer loaded.
-        pub fn unloaded(id: usize) -> Self {
+        pub(super) fn unloaded(id: usize) -> Self {
             Self {
                 flags: AtomicUsize::new(0),
                 id,
@@ -199,7 +199,7 @@ mod page_inner {
         }
 
         /// Installs the page data buffer.
-        pub fn set_buffer(&mut self, buffer: Arc<Buffer>) {
+        pub(in crate::storage) fn set_buffer(&mut self, buffer: Arc<Buffer>) {
             self.data_ptr = std::ptr::NonNull::new(buffer.as_mut_ptr())
                 .expect("a page buffer is never at address zero");
             self.data_len = buffer.len();
@@ -207,7 +207,7 @@ mod page_inner {
         }
 
         /// Removes the page data buffer, leaving the page unloaded.
-        pub fn take_buffer(&mut self) -> Option<Arc<Buffer>> {
+        pub(in crate::storage) fn take_buffer(&mut self) -> Option<Arc<Buffer>> {
             self.data_ptr = std::ptr::NonNull::dangling();
             self.data_len = 0;
             self.buffer.take()
@@ -242,7 +242,7 @@ mod page_inner {
             self.id
         }
 
-        pub fn set_id(&mut self, id: usize) {
+        pub(in crate::storage) fn set_id(&mut self, id: usize) {
             self.id = id;
             self.header_offset = Self::header_offset_of(id);
         }
@@ -261,7 +261,7 @@ impl PageInner {
     /// Removes the overflow cells and frees their list. Without this, a page
     /// in the cache keeps the capacity of the list after a balance, and most
     /// pages never get an overflow cell again.
-    pub fn clear_overflow_cells(&mut self) {
+    pub(super) fn clear_overflow_cells(&mut self) {
         self.overflow_cells = crate::alloc::vec![];
     }
 
@@ -327,14 +327,14 @@ impl PageInner {
 
     /// Read a u32 from the page content at the given absolute offset (no db header offset).
     #[inline]
-    pub fn read_u32_no_offset(&self, pos: usize) -> u32 {
+    pub(super) fn read_u32_no_offset(&self, pos: usize) -> u32 {
         let buf = self.as_ptr();
         u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]])
     }
 
     /// Write a u16 at the given absolute offset (no db header offset).
     #[inline(always)]
-    pub fn write_u16_no_offset(&self, pos: usize, value: u16) {
+    pub(super) fn write_u16_no_offset(&self, pos: usize, value: u16) {
         tracing::trace!("write_u16_no_offset(pos={}, value={})", pos, value);
         let buf = self.as_ptr();
         buf[pos..pos + 2].copy_from_slice(&value.to_be_bytes());
@@ -342,38 +342,38 @@ impl PageInner {
 
     /// Write a u32 at the given absolute offset (no db header offset).
     #[inline(always)]
-    pub fn write_u32_no_offset(&self, pos: usize, value: u32) {
+    pub(super) fn write_u32_no_offset(&self, pos: usize, value: u32) {
         tracing::trace!("write_u32_no_offset(pos={}, value={})", pos, value);
         let buf = self.as_ptr();
         buf[pos..pos + 4].copy_from_slice(&value.to_be_bytes());
     }
 
-    pub fn write_page_type(&self, value: u8) {
+    pub(super) fn write_page_type(&self, value: u8) {
         self.write_u8(BTREE_PAGE_TYPE, value);
     }
 
-    pub fn write_rightmost_ptr(&self, value: u32) {
+    pub(super) fn write_rightmost_ptr(&self, value: u32) {
         self.write_u32(BTREE_RIGHTMOST_PTR, value);
     }
 
-    pub fn write_first_freeblock(&self, value: u16) {
+    pub(super) fn write_first_freeblock(&self, value: u16) {
         self.write_u16(BTREE_FIRST_FREEBLOCK, value);
     }
 
-    pub fn write_freeblock(&self, offset: u16, size: u16, next_block: Option<u16>) {
+    pub(super) fn write_freeblock(&self, offset: u16, size: u16, next_block: Option<u16>) {
         self.write_freeblock_next_ptr(offset, next_block.unwrap_or(0));
         self.write_freeblock_size(offset, size);
     }
 
-    pub fn write_freeblock_size(&self, offset: u16, size: u16) {
+    pub(super) fn write_freeblock_size(&self, offset: u16, size: u16) {
         self.write_u16_no_offset(offset as usize + 2, size);
     }
 
-    pub fn write_freeblock_next_ptr(&self, offset: u16, next_block: u16) {
+    pub(super) fn write_freeblock_next_ptr(&self, offset: u16, next_block: u16) {
         self.write_u16_no_offset(offset as usize, next_block);
     }
 
-    pub fn read_freeblock(&self, offset: u16) -> (u16, u16) {
+    pub(super) fn read_freeblock(&self, offset: u16) -> (u16, u16) {
         (
             self.read_u16_no_offset(offset as usize),
             self.read_u16_no_offset(offset as usize + 2),
@@ -381,18 +381,18 @@ impl PageInner {
     }
 
     #[inline(always)]
-    pub fn write_cell_count(&self, value: u16) {
+    pub(super) fn write_cell_count(&self, value: u16) {
         self.write_u16(BTREE_CELL_COUNT, value);
     }
 
     #[inline(always)]
-    pub fn write_cell_content_area(&self, value: usize) {
+    pub(super) fn write_cell_content_area(&self, value: usize) {
         turso_debug_assert!(value <= PageSize::MAX as usize);
         let value = value as u16;
         self.write_u16(BTREE_CELL_CONTENT_AREA, value);
     }
 
-    pub fn write_fragmented_bytes_count(&self, value: u8) {
+    pub(super) fn write_fragmented_bytes_count(&self, value: u8) {
         self.write_u8(BTREE_FRAGMENTED_BYTES_COUNT, value);
     }
 
@@ -407,7 +407,7 @@ impl PageInner {
     }
 
     #[inline]
-    pub fn cell_pointer_array_size(&self) -> usize {
+    pub(super) fn cell_pointer_array_size(&self) -> usize {
         self.cell_count() * CELL_PTR_SIZE_BYTES
     }
 
@@ -433,7 +433,7 @@ impl PageInner {
     }
 
     #[inline]
-    pub fn header_size(&self) -> usize {
+    pub(super) fn header_size(&self) -> usize {
         let is_interior = self.read_u8(BTREE_PAGE_TYPE) <= PageType::TableInterior as u8;
         (!is_interior as usize) * LEAF_PAGE_HEADER_SIZE_BYTES
             + (is_interior as usize) * INTERIOR_PAGE_HEADER_SIZE_BYTES
@@ -445,7 +445,7 @@ impl PageInner {
     }
 
     #[inline(always)]
-    pub fn btree_free_space_fields(&self) -> BtreeFreeSpaceFields {
+    pub(super) fn btree_free_space_fields(&self) -> BtreeFreeSpaceFields {
         let buf = self.as_ptr();
         let header = self.offset();
         let window = &buf[header..header + LEAF_PAGE_HEADER_SIZE_BYTES];
@@ -483,7 +483,7 @@ impl PageInner {
     }
 
     #[inline]
-    pub fn rightmost_pointer_raw(&self) -> crate::Result<Option<*mut u8>> {
+    pub(super) fn rightmost_pointer_raw(&self) -> crate::Result<Option<*mut u8>> {
         match self.page_type()? {
             PageType::IndexInterior | PageType::TableInterior => Ok(Some(unsafe {
                 self.as_ptr()
@@ -513,7 +513,7 @@ impl PageInner {
     }
 
     #[inline(always)]
-    pub fn cell_table_interior_read_rowid(&self, idx: usize) -> crate::Result<i64> {
+    pub(super) fn cell_table_interior_read_rowid(&self, idx: usize) -> crate::Result<i64> {
         turso_debug_assert!(matches!(self.page_type(), Ok(PageType::TableInterior)));
         let buf = self.as_ptr();
         let cell_pointer_array_start = self.header_size();
@@ -528,7 +528,7 @@ impl PageInner {
     }
 
     #[inline(always)]
-    pub fn cell_interior_read_left_child_page(&self, idx: usize) -> crate::Result<u32> {
+    pub(super) fn cell_interior_read_left_child_page(&self, idx: usize) -> crate::Result<u32> {
         turso_debug_assert!(matches!(
             self.page_type(),
             Ok(PageType::TableInterior) | Ok(PageType::IndexInterior)
@@ -552,14 +552,14 @@ impl PageInner {
     }
 
     #[inline(always)]
-    pub fn cell_table_leaf_read_rowid(&self, idx: usize) -> crate::Result<i64> {
+    pub(super) fn cell_table_leaf_read_rowid(&self, idx: usize) -> crate::Result<i64> {
         Ok(self.cell_table_leaf_read_header(idx)?.rowid)
     }
 
     /// The bytes at `start..start + size` of this page, None when the range
     /// is not inside it. The slice is valid as long as the page is alive.
     #[inline(always)]
-    pub fn payload_on_page(&self, start: usize, size: usize) -> Option<&'static [u8]> {
+    pub(super) fn payload_on_page(&self, start: usize, size: usize) -> Option<&'static [u8]> {
         let payload = self.as_ptr().get(start..start + size)?;
         // SAFETY: valid as long as page is alive
         Some(unsafe { std::mem::transmute::<&[u8], &'static [u8]>(payload) })
@@ -569,7 +569,7 @@ impl PageInner {
     ///
     /// Returns `None` for interior pages, cells with overflow pages, and corrupt cells.
     #[inline(always)]
-    pub fn decode_leaf_cell_without_overflow(
+    pub(super) fn decode_leaf_cell_without_overflow(
         &self,
         cell_index: usize,
         limits: &PayloadLimits,
@@ -611,7 +611,10 @@ impl PageInner {
     /// Reads the two varints that start a table leaf cell: the payload size
     /// and the rowid. The payload starts right after them.
     #[inline(always)]
-    pub fn cell_table_leaf_read_header(&self, idx: usize) -> crate::Result<TableLeafCellHeader> {
+    pub(super) fn cell_table_leaf_read_header(
+        &self,
+        idx: usize,
+    ) -> crate::Result<TableLeafCellHeader> {
         turso_debug_assert!(matches!(self.page_type(), Ok(PageType::TableLeaf)));
         let buf = self.as_ptr();
         let pointer_slot =
@@ -643,7 +646,7 @@ impl PageInner {
     ///
     /// Returns: (payload_slice, payload_size, first_overflow_page)
     #[inline(always)]
-    pub fn cell_read_payload_ptr(
+    pub(super) fn cell_read_payload_ptr(
         &self,
         idx: usize,
         limits: PayloadLimits,
@@ -655,7 +658,7 @@ impl PageInner {
     /// [`Self::cell_read_payload_ptr`] with the offset of the payload on
     /// the page in second place.
     #[inline(always)]
-    pub fn cell_read_payload_at(
+    pub(super) fn cell_read_payload_at(
         &self,
         cell_idx: usize,
         limits: PayloadLimits,
@@ -743,7 +746,7 @@ impl PageInner {
     }
 
     #[inline]
-    pub fn cell_pointer_array_offset_and_size(&self) -> (usize, usize) {
+    pub(super) fn cell_pointer_array_offset_and_size(&self) -> (usize, usize) {
         (
             self.cell_pointer_array_offset(),
             self.cell_pointer_array_size(),
@@ -751,12 +754,12 @@ impl PageInner {
     }
 
     #[inline]
-    pub fn cell_pointer_array_offset(&self) -> usize {
+    pub(super) fn cell_pointer_array_offset(&self) -> usize {
         self.offset() + self.header_size()
     }
 
     #[inline]
-    pub fn cell_get_raw_start_offset(&self, idx: usize) -> usize {
+    pub(super) fn cell_get_raw_start_offset(&self, idx: usize) -> usize {
         let cell_pointer_array_start = self.cell_pointer_array_offset();
         let cell_pointer = cell_pointer_array_start + (idx * CELL_PTR_SIZE_BYTES);
         self.read_u16_no_offset(cell_pointer) as usize
@@ -772,7 +775,7 @@ impl PageInner {
         Ok((start, len))
     }
 
-    pub fn cell_get_raw_region_and_overflow(
+    pub(super) fn cell_get_raw_region_and_overflow(
         &self,
         idx: usize,
         usable_size: usize,
@@ -794,7 +797,7 @@ impl PageInner {
     // Always inlined: the balance and defragment loops call it once for each
     // cell of a page, and a call returns its Result through memory.
     #[inline(always)]
-    pub fn _cell_get_raw_region_faster(
+    pub(super) fn _cell_get_raw_region_faster(
         &self,
         idx: usize,
         usable_size: usize,
@@ -814,7 +817,7 @@ impl PageInner {
     /// each pointer itself: [Self::cell_get_raw_start_offset] reads the page
     /// type for each cell to find the array.
     #[inline(always)]
-    pub fn cell_get_raw_region_at(
+    pub(super) fn cell_get_raw_region_at(
         &self,
         start: usize,
         usable_size: usize,
@@ -905,12 +908,12 @@ impl PageInner {
     }
 
     #[inline(always)]
-    pub fn is_leaf(&self) -> bool {
+    pub(super) fn is_leaf(&self) -> bool {
         self.read_u8(BTREE_PAGE_TYPE) > PageType::TableInterior as u8
     }
 
     #[inline(always)]
-    pub fn leaf_and_cell_count(&self) -> (bool, usize) {
+    pub(super) fn leaf_and_cell_count(&self) -> (bool, usize) {
         let buf = self.as_ptr();
         let base = self.offset();
         let header = &buf[base..base + BTREE_CELL_COUNT + 2];
@@ -923,12 +926,12 @@ impl PageInner {
     /// True for table pages (interior or leaf). A corrupt page type byte
     /// answers false; the record reader reports it when it parses the cell.
     #[inline(always)]
-    pub fn is_table(&self) -> bool {
+    pub(super) fn is_table(&self) -> bool {
         let page_type = self.read_u8(BTREE_PAGE_TYPE);
         page_type == PageType::TableLeaf as u8 || page_type == PageType::TableInterior as u8
     }
 
-    pub fn write_database_header(&self, header: &DatabaseHeader) {
+    fn write_database_header(&self, header: &DatabaseHeader) {
         let buf = self.as_ptr();
         buf[0..DatabaseHeader::SIZE].copy_from_slice(bytemuck::bytes_of(header));
     }
@@ -954,7 +957,7 @@ impl PageInner {
 }
 
 pub struct BtreeFreeSpaceFields {
-    pub header_size: usize,
+    pub(super) header_size: usize,
     pub cell_count: usize,
     pub first_freeblock: u16,
     pub cell_content_area: u32,
@@ -965,10 +968,10 @@ pub struct BtreeFreeSpaceFields {
 pub type PageContent = PageInner;
 
 /// WAL tag not set
-pub const TAG_UNSET: u64 = u64::MAX;
+const TAG_UNSET: u64 = u64::MAX;
 /// WAL write in progress, sentinel value set before starting a WAL write
 /// so we can detect if page was modified during the write
-pub const TAG_WRITE_PENDING: u64 = u64::MAX - 1;
+const TAG_WRITE_PENDING: u64 = u64::MAX - 1;
 
 /// Bit layout:
 /// epoch: 20
@@ -980,12 +983,12 @@ const EPOCH_MAX: u32 = (1u32 << EPOCH_BITS) - 1;
 const FRAME_MAX: u64 = (1u64 << FRAME_BITS) - 1;
 
 #[inline]
-pub fn pack_tag_pair(frame: u64, seq: u32) -> u64 {
+fn pack_tag_pair(frame: u64, seq: u32) -> u64 {
     ((seq as u64) << EPOCH_SHIFT) | (frame & FRAME_MAX)
 }
 
 #[inline]
-pub fn unpack_tag_pair(tag: u64) -> (u64, u32) {
+fn unpack_tag_pair(tag: u64) -> (u64, u32) {
     let epoch = ((tag >> EPOCH_SHIFT) & (EPOCH_MAX as u64)) as u32;
     let frame = tag & FRAME_MAX;
     (frame, epoch)
@@ -1046,12 +1049,12 @@ impl Page {
     }
 
     #[inline]
-    pub fn set_locked(&self) {
+    pub(super) fn set_locked(&self) {
         self.get().flags.fetch_or(PAGE_LOCKED, Ordering::Acquire);
     }
 
     #[inline]
-    pub fn clear_locked(&self) {
+    pub(super) fn clear_locked(&self) {
         self.get().flags.fetch_and(!PAGE_LOCKED, Ordering::Release);
     }
 
@@ -1062,7 +1065,7 @@ impl Page {
 
     #[inline]
     /// almost never should be called explicitly - instead [Pager::add_dirty] method must be used
-    pub fn set_dirty(&self) {
+    pub(super) fn set_dirty(&self) {
         tracing::debug!("set_dirty(page={})", self.get().id());
         self.clear_wal_tag();
         // Clear spilled flag since page is being modified again
@@ -1072,7 +1075,7 @@ impl Page {
 
     #[inline]
     /// caller must ensure that `Pager::dirty_pages` will be updated accordingly
-    pub fn clear_dirty(&self) {
+    pub(super) fn clear_dirty(&self) {
         tracing::debug!("clear_dirty(page={})", self.get().id());
         self.get().flags.fetch_and(!PAGE_DIRTY, Ordering::Release);
         self.clear_wal_tag();
@@ -1088,13 +1091,13 @@ impl Page {
 
     /// Returns true if the page has been spilled to WAL and is safe to evict even while dirty.
     #[inline]
-    pub fn is_spilled(&self) -> bool {
+    pub(super) fn is_spilled(&self) -> bool {
         self.get().flags.load(Ordering::Acquire) & PAGE_SPILLED != 0
     }
 
     /// Mark the page as spilled to WAL. Spilled pages remain dirty but may be evicted from cache.
     #[inline]
-    pub fn set_spilled(&self) {
+    pub(super) fn set_spilled(&self) {
         tracing::debug!("set_spilled(page={})", self.get().id());
         self.get().flags.fetch_or(PAGE_SPILLED, Ordering::Release);
     }
@@ -1111,7 +1114,7 @@ impl Page {
     }
 
     #[inline]
-    pub fn set_loaded(&self) {
+    pub(super) fn set_loaded(&self) {
         self.get().flags.fetch_or(PAGE_LOADED, Ordering::Release);
     }
 
@@ -1138,7 +1141,7 @@ impl Page {
     /// Decrement the pin count by 1. If the count reaches 0, the page is no longer
     /// pinned and is eligible for eviction from the page cache.
     #[inline]
-    pub fn unpin(&self) {
+    pub(super) fn unpin(&self) {
         let was_pinned = self.try_unpin();
 
         turso_assert!(
@@ -1151,7 +1154,7 @@ impl Page {
     /// Try to decrement the pin count by 1, but do nothing if it was already 0.
     /// Returns true if the pin count was decremented.
     #[inline]
-    pub fn try_unpin(&self) -> bool {
+    pub(super) fn try_unpin(&self) -> bool {
         self.get()
             .pin_count
             .fetch_update(Ordering::Release, Ordering::SeqCst, |current| {
@@ -1166,7 +1169,7 @@ impl Page {
 
     /// Returns true if the page is pinned and thus not eligible for eviction from the page cache.
     #[inline]
-    pub fn is_pinned(&self) -> bool {
+    pub(super) fn is_pinned(&self) -> bool {
         self.get().pin_count.load(Ordering::Acquire) > 0
     }
 
@@ -1174,7 +1177,7 @@ impl Page {
     /// Set the WAL tag from a (frame, epoch) pair.
     /// If inputs are invalid, stores TAG_UNSET, which will prevent
     /// the cached page from being used during checkpoint.
-    pub fn set_wal_tag(&self, frame: u64, epoch: u32) {
+    pub(super) fn set_wal_tag(&self, frame: u64, epoch: u32) {
         // use only first 20 bits for seq (max: 1048576)
         let e = epoch & EPOCH_MAX;
         self.get()
@@ -1189,7 +1192,7 @@ impl Page {
     }
 
     #[inline]
-    pub fn clear_wal_tag(&self) {
+    pub(super) fn clear_wal_tag(&self) {
         self.get().wal_tag.store(TAG_UNSET, Ordering::Release)
     }
 
@@ -1214,7 +1217,7 @@ impl Page {
     /// `PageCache::discard_uncommitted_pages`, which runs it for each cached
     /// page, so it reads each field once and does not log.
     #[inline]
-    pub fn must_discard_on_rollback(&self, committed_max_frame: u64) -> bool {
+    pub(super) fn must_discard_on_rollback(&self, committed_max_frame: u64) -> bool {
         let inner = self.get();
         let flags = inner.flags.load(Ordering::Acquire);
         if flags & (PAGE_DIRTY | PAGE_LOCKED) != 0 || flags & PAGE_LOADED == 0 {
@@ -1232,7 +1235,7 @@ impl Page {
     /// `PageCache::delete_clean_pages_after_wal_frame`, which runs it for each
     /// cached page, so it reads each field once and does not log.
     #[inline]
-    pub fn is_clean_with_wal_frame_after(&self, max_frame: u64) -> bool {
+    pub(super) fn is_clean_with_wal_frame_after(&self, max_frame: u64) -> bool {
         let inner = self.get();
         if inner.flags.load(Ordering::Acquire) & PAGE_DIRTY != 0 {
             return false;
@@ -1254,7 +1257,7 @@ impl Page {
     /// Mark page as having a WAL write in progress.
     /// This is set before starting a spill/cacheflush so we can detect
     /// if the page was modified during the write.
-    pub fn set_write_pending(&self) {
+    fn set_write_pending(&self) {
         tracing::debug!("set_write_pending(page={})", self.get().id());
         self.get()
             .wal_tag
@@ -1288,7 +1291,7 @@ impl Page {
     }
 
     #[inline]
-    pub fn is_valid_for_checkpoint(&self, target_frame: u64, epoch: u32) -> bool {
+    fn is_valid_for_checkpoint(&self, target_frame: u64, epoch: u32) -> bool {
         let (f, s) = self.wal_tag_pair();
         f == target_frame && s == epoch && !self.is_dirty() && self.is_loaded() && !self.is_locked()
     }
@@ -1624,11 +1627,11 @@ impl Savepoint {
         }
     }
 
-    pub fn add_dirty_page(&self, page_num: u32) {
+    fn add_dirty_page(&self, page_num: u32) {
         self.page_bitmap.write().insert(page_num);
     }
 
-    pub fn has_dirty_page(&self, page_num: u32) -> bool {
+    fn has_dirty_page(&self, page_num: u32) -> bool {
         self.page_bitmap.read().contains(page_num)
     }
 
@@ -1792,7 +1795,7 @@ pub struct Pager {
     /// A page cache for the database.
     page_cache: Arc<RwLock<PageCache>>,
     /// Buffer pool for temporary data storage.
-    pub buffer_pool: Arc<BufferPool>,
+    pub(crate) buffer_pool: Arc<BufferPool>,
     /// I/O interface for input/output operations.
     pub io: Arc<dyn crate::io::IO>,
     /// Reads that have begun (disk IO issued, page allocated) but whose
@@ -1920,7 +1923,7 @@ impl SpillYieldHook {
 }
 
 #[cfg(feature = "autovacuum")]
-pub struct VacuumState {
+struct VacuumState {
     /// State machine for [Pager::ptrmap_get]
     ptrmap_get_state: PtrMapGetState,
     /// State machine for [Pager::ptrmap_put]
@@ -2017,7 +2020,7 @@ enum CacheFlushStep {
 }
 
 #[derive(Default)]
-pub enum CacheFlushState {
+enum CacheFlushState {
     #[default]
     Init,
     WalPrepareStart {
@@ -2039,9 +2042,9 @@ pub enum CacheFlushState {
 
 #[derive(Default)]
 pub struct CollectingState {
-    pub dirty_ids: Vec<usize>,
-    pub current_idx: usize,
-    pub collected_pages: Vec<PageRef>,
+    dirty_ids: Vec<usize>,
+    current_idx: usize,
+    collected_pages: Vec<PageRef>,
     pub completions: Vec<Completion>,
 }
 
@@ -2199,11 +2202,11 @@ impl Pager {
     }
 
     /// Set whether cache spilling is enabled.
-    pub fn set_spill_enabled(&self, enabled: bool) {
+    pub(crate) fn set_spill_enabled(&self, enabled: bool) {
         self.page_cache.write().set_spill_enabled(enabled);
     }
     /// Get whether cache spilling is enabled.
-    pub fn get_spill_enabled(&self) -> bool {
+    pub(crate) fn get_spill_enabled(&self) -> bool {
         self.page_cache.read().is_spill_enabled()
     }
 
@@ -2212,7 +2215,7 @@ impl Pager {
     /// current savepoint. If the savepoint is rolled back, the pages can be restored from the subjournal.
     ///
     /// Currently uses MemoryIO, but should eventually be backed by temporary on-disk files.
-    pub fn open_subjournal(&self) -> Result<()> {
+    pub(crate) fn open_subjournal(&self) -> Result<()> {
         if self.subjournal.read().is_some() {
             return Ok(());
         }
@@ -2231,7 +2234,7 @@ impl Pager {
     ///
     /// A buffer of length page_size + 4 bytes is allocated and the page id
     /// is written to the beginning of the buffer. The rest of the buffer is filled with the page contents.
-    pub fn subjournal_page_if_required(&self, page: &Page) -> Result<()> {
+    fn subjournal_page_if_required(&self, page: &Page) -> Result<()> {
         if self.subjournal.read().is_none() {
             return Ok(());
         }
@@ -2310,7 +2313,7 @@ impl Pager {
 
     /// try to "acquire" ownership on the subjournal of the connection-scoped pager
     /// if another statement owns the subjournal - return Busy error and let the caller retry attempt later
-    pub fn try_use_subjournal(&self) -> Result<()> {
+    pub(crate) fn try_use_subjournal(&self) -> Result<()> {
         let subjournal = self.subjournal.read();
         let subjournal = subjournal.as_ref().expect("subjournal must be opened");
         subjournal.try_use()
@@ -2318,7 +2321,7 @@ impl Pager {
 
     /// release ownership of the subjournal
     /// caller must guarantee that [Self::stop_use_subjournal] is called only after successful call to the [Self::try_use_subjournal]
-    pub fn stop_use_subjournal(&self) {
+    pub(crate) fn stop_use_subjournal(&self) {
         let subjournal = self.subjournal.read();
         let subjournal = subjournal.as_ref().expect("subjournal must be opened");
         subjournal.stop_use()
@@ -2333,7 +2336,7 @@ impl Pager {
         subjournal.in_use()
     }
 
-    pub fn open_savepoint(&self, db_size: u32) -> Result<()> {
+    pub(crate) fn open_savepoint(&self, db_size: u32) -> Result<()> {
         self.open_savepoint_with_kind(
             SavepointKind::Statement,
             db_size,
@@ -2342,7 +2345,7 @@ impl Pager {
     }
 
     /// Release i.e. commit the current savepoint. This basically just means removing it.
-    pub fn release_savepoint(&self) -> Result<()> {
+    pub(crate) fn release_savepoint(&self) -> Result<()> {
         let mut savepoints = self.savepoints.write();
         if !matches!(
             savepoints.last().map(|savepoint| &savepoint.kind),
@@ -2386,7 +2389,7 @@ impl Pager {
     }
 
     /// Releases the newest matching named savepoint and all nested savepoints opened after it.
-    pub fn release_named_savepoint(&self, name: &str) -> Result<SavepointResult> {
+    pub(crate) fn release_named_savepoint(&self, name: &str) -> Result<SavepointResult> {
         let mut savepoints = self.savepoints.write();
         let Some(target_idx) = savepoints.iter().rposition(|savepoint| {
             matches!(
@@ -2438,7 +2441,7 @@ impl Pager {
         Ok(result)
     }
 
-    pub fn clear_savepoints(&self) -> Result<()> {
+    pub(crate) fn clear_savepoints(&self) -> Result<()> {
         *self.savepoints.write() = Vec::new();
         let subjournal = self.subjournal.read();
         let Some(subjournal) = subjournal.as_ref() else {
@@ -2451,7 +2454,7 @@ impl Pager {
 
     /// Rollback to the newest savepoint. This basically just means reading the subjournal from the start offset
     /// of the savepoint to the end of the subjournal and restoring the page images to the page cache.
-    pub fn rollback_to_newest_savepoint(&self) -> Result<bool> {
+    pub(crate) fn rollback_to_newest_savepoint(&self) -> Result<bool> {
         let mut savepoints = self.savepoints.write();
         if !matches!(
             savepoints.last().map(|savepoint| &savepoint.kind),
@@ -2717,7 +2720,7 @@ impl Pager {
 
     #[cfg(feature = "test_helper")]
     /// Used in testing to allow for pending byte pages in smaller dbs
-    pub fn set_pending_byte(val: u32) {
+    pub(crate) fn set_pending_byte(val: u32) {
         PENDING_BYTE.store(val, Ordering::Relaxed);
     }
 
@@ -2728,7 +2731,7 @@ impl Pager {
 
     /// From SQLITE: <https://github.com/sqlite/sqlite/blob/7e38287da43ea3b661da3d8c1f431aa907d648c9/src/btreeInt.h#L608> \
     /// The database page the `PENDING_BYTE` occupies. This page is never used.
-    pub fn pending_byte_page_id(&self) -> Option<u32> {
+    pub(crate) fn pending_byte_page_id(&self) -> Option<u32> {
         // PENDING_BYTE_PAGE(pBt)  ((Pgno)((PENDING_BYTE/((pBt)->pageSize))+1))
         let page_size = self.shared.page_size.load(Ordering::SeqCst);
         Self::get_pending_byte()
@@ -2737,13 +2740,13 @@ impl Pager {
     }
 
     /// Get the maximum page count for this database
-    pub fn get_max_page_count(&self) -> u32 {
+    pub(crate) fn get_max_page_count(&self) -> u32 {
         self.max_page_count.load(Ordering::SeqCst)
     }
 
     /// Set the maximum page count for this database
     /// Returns the new maximum page count (may be clamped to current database size)
-    pub fn set_max_page_count(&self, new_max: u32) -> IOResultOr<u32> {
+    pub(crate) fn set_max_page_count(&self, new_max: u32) -> IOResultOr<u32> {
         // Get current database size
         let current_page_count =
             return_if_io!(self.with_header(|header| header.database_size.get()));
@@ -2754,21 +2757,21 @@ impl Pager {
         Ok(IOResult::Done(clamped_max))
     }
 
-    pub fn set_wal(&mut self, wal: Arc<dyn Wal>) {
+    pub(crate) fn set_wal(&mut self, wal: Arc<dyn Wal>) {
         wal.set_io_context(self.io_ctx.read().clone());
         self.wal = Some(wal);
     }
 
-    pub fn get_auto_vacuum_mode(&self) -> AutoVacuumMode {
+    pub(crate) fn get_auto_vacuum_mode(&self) -> AutoVacuumMode {
         self.auto_vacuum_mode.load(Ordering::SeqCst).into()
     }
 
-    pub fn set_auto_vacuum_mode(&self, mode: AutoVacuumMode) {
+    pub(crate) fn set_auto_vacuum_mode(&self, mode: AutoVacuumMode) {
         self.auto_vacuum_mode.store(mode.into(), Ordering::SeqCst);
     }
 
     /// Persist the auto-vacuum mode to page 1 and keep the pager cache in sync.
-    pub fn persist_auto_vacuum_mode(&self, mode: AutoVacuumMode) -> Result<()> {
+    pub(crate) fn persist_auto_vacuum_mode(&self, mode: AutoVacuumMode) -> Result<()> {
         let (largest_root_page, incremental_vacuum_enabled) = auto_vacuum_header_fields(mode);
 
         if self.db_initialized() {
@@ -2889,7 +2892,7 @@ impl Pager {
     /// `db_page_no_to_update` (1-indexed) is the page whose entry is to be set.
     /// `entry_type` and `parent_page_no` define the new entry.
     #[cfg(feature = "autovacuum")]
-    pub fn ptrmap_put(
+    fn ptrmap_put(
         &self,
         db_page_no_to_update: u32,
         entry_type: PtrmapType,
@@ -2988,7 +2991,7 @@ impl Pager {
     /// This method is used to allocate a new root page for a btree, both for tables and indexes
     /// FIXME: handle no room in page cache
     #[instrument(skip_all, level = Level::DEBUG)]
-    pub fn btree_create(&self, flags: &CreateBTreeFlags) -> IOResultOr<u32> {
+    pub(crate) fn btree_create(&self, flags: &CreateBTreeFlags) -> IOResultOr<u32> {
         let page_type = match flags {
             _ if flags.is_table() => PageType::TableLeaf,
             _ if flags.is_index() => PageType::IndexLeaf,
@@ -3107,7 +3110,7 @@ impl Pager {
     /// The page can contain bytes from an earlier use of its buffer. The caller
     /// writes every byte of the page.
     // FIXME: handle no room in page cache
-    pub fn allocate_overflow_page(&self) -> IOResultOr<PageRef> {
+    pub(super) fn allocate_overflow_page(&self) -> IOResultOr<PageRef> {
         // The caller writes every byte, so the page is not set to zero first.
         // A memset of the page costs about as much as the copy of its payload.
         let page = return_if_io!(self.allocate_page_with(false));
@@ -3172,7 +3175,7 @@ impl Pager {
         (page_size.get() as usize) - (reserved_space as usize)
     }
 
-    pub fn db_initialized(&self) -> bool {
+    pub(crate) fn db_initialized(&self) -> bool {
         self.shared.initialized()
     }
 
@@ -3254,7 +3257,10 @@ impl Pager {
     }
 
     /// Set the initial journal version in page 1 before the database is initialized.
-    pub fn set_initial_journal_version(&self, version: sqlite3_ondisk::Version) -> Result<()> {
+    pub(crate) fn set_initial_journal_version(
+        &self,
+        version: sqlite3_ondisk::Version,
+    ) -> Result<()> {
         turso_assert!(!self.db_initialized());
         let raw_version = sqlite3_ondisk::RawVersion::from(version);
         let IOResult::Done(_) = self.with_header_mut(|header| {
@@ -3281,7 +3287,7 @@ impl Pager {
     }
 
     /// Get the current page size, panicking if not set.
-    pub fn get_page_size_unchecked(&self) -> PageSize {
+    pub(crate) fn get_page_size_unchecked(&self) -> PageSize {
         let page_size = self.get_page_size();
         turso_assert!(
             page_size.is_some(),
@@ -3305,7 +3311,7 @@ impl Pager {
     }
 
     /// Set the page size. Used internally when page size is determined.
-    pub(crate) fn set_page_size(&self, size: PageSize) {
+    fn set_page_size(&self, size: PageSize) {
         let current = self.shared.page_size.load(Ordering::SeqCst);
         turso_assert!(
             self.encryption_cipher() == CipherMode::None || current == 0 || current == size.get(),
@@ -3315,7 +3321,7 @@ impl Pager {
     }
 
     /// Get the current reserved space. Returns None if not set yet.
-    pub fn get_reserved_space(&self) -> Option<u8> {
+    pub(crate) fn get_reserved_space(&self) -> Option<u8> {
         let value = self.reserved_space.load(Ordering::SeqCst);
         if value == RESERVED_SPACE_NOT_SET {
             None
@@ -3325,7 +3331,7 @@ impl Pager {
     }
 
     /// Set the reserved space. Must fit in u8.
-    pub(crate) fn set_reserved_space(&self, space: u8) {
+    fn set_reserved_space(&self, space: u8) {
         assert!(
             self.encryption_cipher() == CipherMode::None
                 || space as usize == self.encryption_cipher().metadata_size()
@@ -3337,7 +3343,7 @@ impl Pager {
     const SCHEMA_COOKIE_NOT_SET: u64 = u64::MAX;
 
     /// Get the cached schema cookie. Returns None if not set yet.
-    pub fn get_schema_cookie_cached(&self) -> Option<u32> {
+    pub(crate) fn get_schema_cookie_cached(&self) -> Option<u32> {
         let value = self.schema_cookie.load(Ordering::SeqCst);
         if value == Self::SCHEMA_COOKIE_NOT_SET {
             None
@@ -3347,12 +3353,12 @@ impl Pager {
     }
 
     /// Set the schema cookie cache.
-    pub fn set_schema_cookie(&self, cookie: Option<u32>) {
+    pub(crate) fn set_schema_cookie(&self, cookie: Option<u32>) {
         let value = cookie.map_or(Self::SCHEMA_COOKIE_NOT_SET, |v| v as u64);
         self.schema_cookie.store(value, Ordering::SeqCst);
     }
 
-    pub fn get_schema_cookie(&self) -> IOResultOr<u32> {
+    pub(crate) fn get_schema_cookie(&self) -> IOResultOr<u32> {
         self.with_header(|header| {
             if self.db_initialized() {
                 self.set_reserved_space(header.reserved_space);
@@ -3373,7 +3379,7 @@ impl Pager {
     /// Lowest WAL frame any active reader is pinned at, or `None` if none / no WAL. Used as the
     /// Passive-checkpoint version-store GC floor (includes readers pinned via `begin_read_tx`
     /// before they publish an MVCC transaction). See `MvStore::rootpage_gc_protected`.
-    pub fn min_pinned_read_frame(&self) -> Option<u64> {
+    pub(crate) fn min_pinned_read_frame(&self) -> Option<u64> {
         self.wal
             .as_ref()
             .and_then(|wal| wal.min_pinned_read_frame())
@@ -3413,7 +3419,7 @@ impl Pager {
     }
 
     /// MVCC-only: refresh connection-private WAL change counters without starting a read tx and invalidate cache if needed.
-    pub fn mvcc_refresh_if_db_changed(&self) {
+    pub(crate) fn mvcc_refresh_if_db_changed(&self) {
         let Some(wal) = self.wal.as_ref() else {
             return;
         };
@@ -3448,7 +3454,7 @@ impl Pager {
     /// `try_restart_log_before_write`. Callers managing WAL state externally
     /// (sync engine) must not pass `Restart` because rotating the WAL header
     /// behind their back invalidates watermarks they have already published.
-    pub fn begin_write_tx(&self, allowed_auto_actions: WalAutoActions) -> IOResultOr<()> {
+    pub(crate) fn begin_write_tx(&self, allowed_auto_actions: WalAutoActions) -> IOResultOr<()> {
         // TODO(Diego): The only possibly allocate page1 here is because OpenEphemeral needs a write transaction
         // we should have a unique API to begin transactions, something like sqlite3BtreeBeginTrans
         return_if_io!(self.maybe_allocate_page1());
@@ -3489,7 +3495,7 @@ impl Pager {
     ///
     /// VACUUM runs on an existing database, so page 1 must already be allocated
     /// and a WAL must be present.
-    pub fn begin_vacuum_blocking_tx(&self) -> IOResultOr<()> {
+    pub(crate) fn begin_vacuum_blocking_tx(&self) -> IOResultOr<()> {
         if !self.db_initialized() {
             return Err(LimboError::InternalError(
                 "begin_vacuum_blocking_tx can be done on an initialized database (page 1 must already be allocated)".into(),
@@ -3512,7 +3518,7 @@ impl Pager {
     /// `sync_mode` belongs to this pager's database because attached databases
     /// can use a different synchronous mode from the connection's main database.
     #[instrument(skip_all, level = Level::DEBUG)]
-    pub fn commit_tx(
+    pub(crate) fn commit_tx(
         &self,
         connection: &Connection,
         sync_mode: SyncMode,
@@ -3605,7 +3611,7 @@ impl Pager {
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
-    pub fn rollback_tx(&self, connection: &Connection) {
+    pub(crate) fn rollback_tx(&self, connection: &Connection) {
         if connection.is_nested_stmt() {
             // Parent statement will handle the transaction rollback.
             return;
@@ -3652,7 +3658,7 @@ impl Pager {
     }
 
     /// End just the write transaction on the WAL, without affecting the read lock.
-    pub fn end_write_tx(&self) {
+    pub(crate) fn end_write_tx(&self) {
         let Some(wal) = self.wal.as_ref() else {
             return;
         };
@@ -3676,7 +3682,7 @@ impl Pager {
 
     /// Rollback and clean up an attached database pager's transaction.
     /// Unlike rollback_tx, this doesn't modify connection-level state.
-    pub fn rollback_attached(&self) {
+    pub(crate) fn rollback_attached(&self) {
         let Some(wal) = self.wal.as_ref() else {
             return;
         };
@@ -3701,7 +3707,7 @@ impl Pager {
     #[tracing::instrument(skip_all, level = Level::DEBUG)]
     /// Reads a page without going through the page cache. The read is
     /// added to `group`, when given, before it is submitted.
-    pub fn read_page_no_cache(
+    pub(crate) fn read_page_no_cache(
         &self,
         page_idx: i64,
         frame_watermark: Option<u64>,
@@ -3769,7 +3775,7 @@ impl Pager {
 
     /// Like `read_page`, but the disk read, if one is needed, is added to
     /// `group` before it is submitted.
-    pub fn read_page_into(
+    pub(super) fn read_page_into(
         &self,
         page_idx: i64,
         group: Option<&mut CompletionGroup>,
@@ -3945,7 +3951,7 @@ impl Pager {
     }
 
     /// Get a page from cache only if it matches the target frame
-    pub fn cache_get_for_checkpoint(
+    pub(super) fn cache_get_for_checkpoint(
         &self,
         page_idx: usize,
         target_frame: u64,
@@ -3974,7 +3980,7 @@ impl Pager {
     }
 
     /// Changes the size of the page cache.
-    pub fn change_page_cache_size(&self, capacity: usize) -> Result<CacheResizeResult> {
+    pub(crate) fn change_page_cache_size(&self, capacity: usize) -> Result<CacheResizeResult> {
         let mut page_cache = self.page_cache.write();
         Ok(page_cache.resize(capacity))
     }
@@ -4016,7 +4022,7 @@ impl Pager {
         .unwrap()
     }
 
-    pub fn add_dirty(&self, page: &Page) -> Result<()> {
+    pub(crate) fn add_dirty(&self, page: &Page) -> Result<()> {
         turso_assert!(
             page.is_loaded(),
             "page must be loaded in add_dirty() so its contents can be subjournaled",
@@ -4624,7 +4630,7 @@ impl Pager {
     /// gates the post-commit auto-checkpoint when `should_checkpoint()` is
     /// true.
     #[instrument(skip_all, level = Level::DEBUG)]
-    pub fn commit_wal(
+    pub(crate) fn commit_wal(
         &self,
         allowed_auto_actions: WalAutoActions,
         checkpoint_threshold: u32,
@@ -4655,7 +4661,7 @@ impl Pager {
         result
     }
 
-    pub fn commit_wal_end(&self) {
+    pub(crate) fn commit_wal_end(&self) {
         self.commit_info.write().reset();
     }
 
@@ -5013,7 +5019,7 @@ impl Pager {
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
-    pub fn wal_get_frame(&self, frame_no: u64, frame: Arc<Buffer>) -> Result<Completion> {
+    pub(crate) fn wal_get_frame(&self, frame_no: u64, frame: Arc<Buffer>) -> Result<Completion> {
         let Some(wal) = self.wal.as_ref() else {
             turso_soft_unreachable!("wal_get_frame() called on database without WAL");
             return Err(LimboError::InternalError(
@@ -5034,7 +5040,7 @@ impl Pager {
         verify = "full",
         id = "wal_insert_frame_marks_cached_page_with_frame_number"
     )]
-    pub fn wal_insert_frame(&self, frame_no: u64, frame: &[u8]) -> Result<WalFrameInfo> {
+    pub(crate) fn wal_insert_frame(&self, frame_no: u64, frame: &[u8]) -> Result<WalFrameInfo> {
         turso_assert!(
             self.is_authenticated(),
             "WAL frame insertion requires an authenticated pager"
@@ -5161,7 +5167,7 @@ impl Pager {
 
     /// Reset checkpoint state machine to initial state.
     /// Use this to clean up after a failed explicit checkpoint (PRAGMA wal_checkpoint).
-    pub fn clear_checkpoint_state(&self) {
+    pub(crate) fn clear_checkpoint_state(&self) {
         let mut state = self.checkpoint_state.write();
         state.phase = CheckpointPhase::NotCheckpointing;
         state.result = None;
@@ -5171,11 +5177,11 @@ impl Pager {
 
     /// Clean up after a auto-checkpoint failure.
     /// Auto-checkpoint executed outside of the main transaction - so WAL transaction was already finalized
-    pub fn cleanup_after_auto_checkpoint_failure(&self) {
+    fn cleanup_after_auto_checkpoint_failure(&self) {
         self.cleanup_after_checkpoint_failure();
     }
 
-    pub fn cleanup_after_checkpoint_failure(&self) {
+    pub(crate) fn cleanup_after_checkpoint_failure(&self) {
         self.reset_checkpoint_state();
         if let Some(wal) = self.wal.as_ref() {
             wal.abort_checkpoint();
@@ -5238,7 +5244,7 @@ impl Pager {
         )
     }
 
-    pub fn vacuum_checkpoint_with_held_lock(
+    pub(crate) fn vacuum_checkpoint_with_held_lock(
         &self,
         sync_mode: crate::SyncMode,
         clear_page_cache: bool,
@@ -5627,7 +5633,7 @@ impl Pager {
     }
 
     #[cfg(feature = "simulator")]
-    pub fn run_checkpoint_until_post_sync_gap_for_testing(
+    pub(crate) fn run_checkpoint_until_post_sync_gap_for_testing(
         &self,
         mode: CheckpointMode,
     ) -> Result<u64> {
@@ -5695,7 +5701,7 @@ impl Pager {
     /// connection being closed is the last open connection to the database),
     /// then SQLite performs a checkpoint before closing the connection and
     /// deletes the WAL file.
-    pub fn checkpoint_shutdown(
+    pub(crate) fn checkpoint_shutdown(
         &self,
         allowed_auto_actions: WalAutoActions,
         sync_mode: crate::SyncMode,
@@ -5738,7 +5744,7 @@ impl Pager {
     /// This is a convenience wrapper around `checkpoint()` that blocks until completion.
     /// Explicit checkpoints clear the page cache after completion.
     #[instrument(skip_all, level = Level::DEBUG)]
-    pub fn blocking_checkpoint(
+    pub(crate) fn blocking_checkpoint(
         &self,
         mode: CheckpointMode,
         sync_mode: crate::SyncMode,
@@ -5898,7 +5904,7 @@ impl Pager {
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
-    pub fn allocate_page1(&self) -> IOResultOr<PageRef> {
+    pub(super) fn allocate_page1(&self) -> IOResultOr<PageRef> {
         turso_assert!(
             self.is_authenticated(),
             "page allocation requires an authenticated pager"
@@ -6281,7 +6287,7 @@ impl Pager {
         }
     }
 
-    pub fn upsert_page_in_cache(
+    pub(super) fn upsert_page_in_cache(
         &self,
         id: usize,
         page: PageRef,
@@ -6507,7 +6513,7 @@ impl Pager {
 }
 
 /// Makes a new page `page_id` whose bytes are all zero.
-pub fn allocate_new_page(page_id: i64, buffer_pool: &Arc<BufferPool>) -> PageRef {
+pub(super) fn allocate_new_page(page_id: i64, buffer_pool: &Arc<BufferPool>) -> PageRef {
     new_loaded_page(page_id, buffer_pool.get_zeroed_page())
 }
 
@@ -6523,7 +6529,7 @@ fn new_loaded_page(page_id: i64, buffer: Buffer) -> PageRef {
     page
 }
 
-pub fn default_page1(cipher: Option<&CipherMode>) -> PageRef {
+pub(crate) fn default_page1(cipher: Option<&CipherMode>) -> PageRef {
     default_page1_with_size(cipher, PageSize::default())
 }
 
@@ -6564,18 +6570,18 @@ pub(crate) fn default_page1_with_size(cipher: Option<&CipherMode>, size: PageSiz
 #[derive(Debug, Clone, Copy)]
 pub struct CreateBTreeFlags(pub u8);
 impl CreateBTreeFlags {
-    pub const TABLE: u8 = 0b0001;
-    pub const INDEX: u8 = 0b0010;
+    const TABLE: u8 = 0b0001;
+    const INDEX: u8 = 0b0010;
 
     pub fn new_table() -> Self {
         Self(CreateBTreeFlags::TABLE)
     }
 
-    pub fn new_index() -> Self {
+    pub(crate) fn new_index() -> Self {
         Self(CreateBTreeFlags::INDEX)
     }
 
-    pub fn is_table(&self) -> bool {
+    fn is_table(&self) -> bool {
         (self.0 & CreateBTreeFlags::TABLE) != 0
     }
 
@@ -6583,7 +6589,7 @@ impl CreateBTreeFlags {
         (self.0 & CreateBTreeFlags::INDEX) != 0
     }
 
-    pub fn get_flags(&self) -> u8 {
+    pub(crate) fn get_flags(&self) -> u8 {
         self.0
     }
 }
@@ -6626,14 +6632,14 @@ pub(crate) mod ptrmap {
     use crate::{turso_assert_greater_than_or_equal, turso_soft_unreachable};
 
     // Constants
-    pub const PTRMAP_ENTRY_SIZE: usize = 5;
+    pub(super) const PTRMAP_ENTRY_SIZE: usize = 5;
     /// Page 1 is the schema page which contains the database header.
     /// Page 2 is the first pointer map page if the database has any pointer map pages.
-    pub const FIRST_PTRMAP_PAGE_NO: u32 = 2;
+    pub(super) const FIRST_PTRMAP_PAGE_NO: u32 = 2;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[repr(u8)]
-    pub enum PtrmapType {
+    pub(super) enum PtrmapType {
         RootPage = 1,
         FreePage = 2,
         Overflow1 = 3,
@@ -6642,7 +6648,7 @@ pub(crate) mod ptrmap {
     }
 
     impl PtrmapType {
-        pub fn from_u8(value: u8) -> Option<Self> {
+        fn from_u8(value: u8) -> Option<Self> {
             match value {
                 1 => Some(PtrmapType::RootPage),
                 2 => Some(PtrmapType::FreePage),
@@ -6656,8 +6662,8 @@ pub(crate) mod ptrmap {
 
     #[derive(Debug, Clone, Copy)]
     pub struct PtrmapEntry {
-        pub entry_type: PtrmapType,
-        pub parent_page_no: u32,
+        pub(super) entry_type: PtrmapType,
+        pub(super) parent_page_no: u32,
     }
 
     impl PtrmapEntry {
@@ -6674,7 +6680,7 @@ pub(crate) mod ptrmap {
             Ok(())
         }
 
-        pub fn deserialize(buffer: &[u8]) -> Option<Self> {
+        pub(super) fn deserialize(buffer: &[u8]) -> Option<Self> {
             if buffer.len() < PTRMAP_ENTRY_SIZE {
                 return None;
             }
@@ -6690,20 +6696,20 @@ pub(crate) mod ptrmap {
 
     /// Calculates how many database pages are mapped by a single pointer map page.
     /// This is based on the total page size, as ptrmap pages are filled with entries.
-    pub fn entries_per_ptrmap_page(page_size: usize) -> usize {
+    pub(super) fn entries_per_ptrmap_page(page_size: usize) -> usize {
         turso_assert_greater_than_or_equal!(page_size, PageSize::MIN as usize);
         page_size / PTRMAP_ENTRY_SIZE
     }
 
     /// Calculates the cycle length of pointer map pages
     /// The cycle length is the number of database pages that are mapped by a single pointer map page.
-    pub fn ptrmap_page_cycle_length(page_size: usize) -> usize {
+    fn ptrmap_page_cycle_length(page_size: usize) -> usize {
         turso_assert_greater_than_or_equal!(page_size, PageSize::MIN as usize);
         (page_size / PTRMAP_ENTRY_SIZE) + 1
     }
 
     /// Determines if a given page number `db_page_no` (1-indexed) is a pointer map page in a database with autovacuum enabled
-    pub fn is_ptrmap_page(db_page_no: u32, page_size: usize) -> bool {
+    pub(super) fn is_ptrmap_page(db_page_no: u32, page_size: usize) -> bool {
         //  The first page cannot be a ptrmap page because its for the schema
         if db_page_no == 1 {
             return false;
@@ -6716,7 +6722,10 @@ pub(crate) mod ptrmap {
 
     /// Calculates which pointer map page (1-indexed) contains the entry for `db_page_no_to_query` (1-indexed).
     /// `db_page_no_to_query` is the page whose ptrmap entry we are interested in.
-    pub fn get_ptrmap_page_no_for_db_page(db_page_no_to_query: u32, page_size: usize) -> u32 {
+    pub(super) fn get_ptrmap_page_no_for_db_page(
+        db_page_no_to_query: u32,
+        page_size: usize,
+    ) -> u32 {
         let group_size = ptrmap_page_cycle_length(page_size) as u32;
         if group_size == 0 {
             panic!("Page size too small, a ptrmap page cannot map any db pages.");
@@ -6730,7 +6739,7 @@ pub(crate) mod ptrmap {
 
     /// Calculates the byte offset of the entry for `db_page_no_to_query` (1-indexed)
     /// within its pointer map page (`ptrmap_page_no`, 1-indexed).
-    pub fn get_ptrmap_offset_in_page(
+    pub(super) fn get_ptrmap_offset_in_page(
         db_page_no_to_query: u32,
         ptrmap_page_no: u32,
         page_size: usize,
