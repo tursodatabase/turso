@@ -479,6 +479,20 @@ expect {
     0
 }
 
+# Without a trigger that fires, a RETURNING expression of REAL affinity
+# gives a floating point value, as in SQLite's codeReturningTrigger, but
+# the value of the column keeps its type.
+test update-returning-real-column-of-view-with-trigger-for-other-event {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, x REAL, z INTEGER);
+    INSERT INTO t VALUES (1, 2.5, 7);
+    CREATE VIEW v AS SELECT id, x, z FROM t;
+    CREATE TRIGGER ti INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+    UPDATE v SET x = 4, z = '6' RETURNING x, typeof(x), x + 0, z, typeof(z);
+}
+expect {
+    4.0|integer|4|6|text
+}
+
 # With a trigger that fires, NEW takes the affinities of the view.
 test update-returning-view-with-trigger-applies-affinity {
     CREATE TABLE t(a INTEGER PRIMARY KEY, b);

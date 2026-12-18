@@ -226,6 +226,12 @@ pub struct ReturningBufferCtx {
     cursor_id: usize,
     /// Number of RETURNING columns (used for scan-back)
     num_columns: usize,
+    /// The RETURNING columns that the scan-back gives a floating point value
+    /// when they hold an integer, as SQLite's codeReturningTrigger does for
+    /// an expression of REAL affinity. Only a statement on a view sets them,
+    /// because a statement on a table applies the affinities of the columns
+    /// before RETURNING reads the row.
+    pub(in crate::translate) real_affinity_columns: Vec<usize>,
 }
 
 impl ReturningBufferCtx {
@@ -269,6 +275,7 @@ impl ReturningBufferCtx {
         Ok(Self {
             cursor_id,
             num_columns: result_columns.len(),
+            real_affinity_columns: Vec::new(),
         })
     }
 }
@@ -293,6 +300,11 @@ pub(crate) fn emit_returning_scan_back(program: &mut ProgramBuilder, buf: &Retur
             dest: result_start_reg + i,
             default: None,
         });
+        if buf.real_affinity_columns.contains(&i) {
+            program.emit_insn(Insn::RealAffinity {
+                register: result_start_reg + i,
+            });
+        }
     }
     program.emit_insn(Insn::ResultRow {
         start_reg: result_start_reg,

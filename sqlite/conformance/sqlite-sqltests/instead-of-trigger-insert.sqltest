@@ -121,6 +121,55 @@ expect {
     text|text|integer
 }
 
+# A trigger reads a column of NEW that has REAL affinity as a floating point
+# value, as SQLite reads each column of NEW (TK_TRIGGER in expr.c). Other
+# columns keep the type that the statement gives.
+test insert-new-real-column-reads-as-real-in-trigger {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, x REAL, y TEXT, z INTEGER);
+    CREATE TABLE log(a, b, c, d, e, f);
+    CREATE VIEW v AS SELECT id, x, y, z FROM t;
+    CREATE TRIGGER v_ins INSTEAD OF INSERT ON v WHEN typeof(new.x) = 'real' BEGIN
+        INSERT INTO log VALUES(new.x, typeof(new.x), new.x + 0, new.y, typeof(new.y), typeof(new.z));
+    END;
+    INSERT INTO v VALUES(2, 3, 4, '5'), (3, '6', 7, 8);
+    SELECT a, typeof(a), b, typeof(c), d, e, f FROM log;
+}
+expect {
+    3.0|real|real|real|4|integer|text
+}
+
+# RETURNING reads NEW as the statement gives it, but a RETURNING expression
+# of REAL affinity gives a floating point value, as in SQLite's
+# codeReturningTrigger. The trigger reads its own copy of the row.
+test insert-returning-real-column-of-view {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, x REAL, y TEXT, z INTEGER);
+    CREATE TABLE log(a, b);
+    CREATE VIEW v AS SELECT id, x, y, z FROM t;
+    CREATE TRIGGER v_ins INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO log VALUES(new.x, typeof(new.x));
+    END;
+    INSERT INTO v VALUES(2, 3, 4, '5') RETURNING *;
+    INSERT INTO v(x) VALUES(6) RETURNING x, typeof(x), x + 0, CAST(x AS REAL), x COLLATE nocase, (SELECT x), +x;
+    SELECT * FROM log;
+}
+expect {
+    2|3.0|4|5
+    6.0|integer|6|6.0|6.0|6.0|6
+    3.0|real
+    6.0|real
+}
+
+# Without a trigger that fires, RETURNING gives the same values.
+test insert-returning-real-column-of-view-with-trigger-for-other-event {
+    CREATE TABLE t(x REAL, n);
+    CREATE VIEW v AS SELECT x, n FROM t;
+    CREATE TRIGGER v_del INSTEAD OF DELETE ON v BEGIN SELECT 1; END;
+    INSERT INTO v VALUES(7, 8) RETURNING x, typeof(x), n;
+}
+expect {
+    7.0|integer|8
+}
+
 @setup view_with_log
 test insert-column-named-twice-takes-first-value {
     INSERT INTO v(x, x) VALUES(9, 10);
