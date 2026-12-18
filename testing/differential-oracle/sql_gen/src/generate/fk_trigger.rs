@@ -15,7 +15,9 @@ use crate::capabilities::Capabilities;
 use crate::context::Context;
 use crate::fk_shape::FkShape;
 use crate::generate::foreign_key::generate_column_value;
-use crate::generate::stmt::{Write, with_rowid_value, without_conflict_gap};
+use crate::generate::stmt::{
+    Write, with_rowid_value, without_conflict_gap, without_replace_in_trigger_body,
+};
 use crate::policy::Dialect;
 use crate::schema::{ColumnDef, Schema, Table};
 
@@ -235,12 +237,13 @@ fn insert_parent<C: Capabilities>(
     let conflict = ctx.choose(&conflicts).copied().flatten();
     let policy = generator.policy();
     let schema = generator.schema();
+    let conflict = without_conflict_gap(ctx, policy, schema, link.parent, conflict, Write::Insert);
     InsertStmt {
         with_clause: None,
         table: link.parent.name.clone(),
         columns,
         values: vec![row],
-        conflict: without_conflict_gap(ctx, policy, schema, link.parent, conflict, Write::Insert),
+        conflict: without_replace_in_trigger_body(ctx, policy, conflict),
         upsert: None,
     }
 }

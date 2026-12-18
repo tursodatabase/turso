@@ -302,10 +302,11 @@ pub enum KnownGap {
     ///
     /// Avoided by not writing UPDATE OR REPLACE to a table that has two or
     /// more UNIQUE indexes when a foreign key whose ON UPDATE action is not
-    /// NO ACTION references the table, and by not writing OR REPLACE when a
+    /// NO ACTION references the table, by not writing OR REPLACE when a
     /// table that the write can change has a trigger and some table could
-    /// show the gap. Delete the gap when the bundled SQLite is 3.54 or
-    /// later.
+    /// show the gap, and by writing no OR REPLACE in trigger bodies: a body
+    /// runs after later statements can add such a key or index. Delete the
+    /// gap when the bundled SQLite is 3.54 or later.
     UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite,
     /// #12120: Turso matches the parent columns of a foreign key to a
     /// UNIQUE index or PRIMARY KEY only in the order of the index, where

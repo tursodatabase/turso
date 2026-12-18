@@ -4,7 +4,7 @@
 use sql_gen::ast::{AlterTableAction, CreateTableStmt, ForeignKeyClause, Stmt, TableConstraint};
 use sql_gen::generate::stmt::{
     PG_MAX_IDENTIFIER_BYTES, generate_alter_table, generate_create_index, generate_create_table,
-    generate_drop_table, generate_statement,
+    generate_create_trigger, generate_drop_table, generate_statement,
 };
 use sql_gen::generate::typed::pg_type_name;
 use sql_gen::schema::Trigger;
@@ -670,6 +670,54 @@ fn no_update_or_replace_of_a_parent_with_two_unique_indexes_while_the_gap_is_avo
     let mut all_but_gap = AvoidedGaps::all();
     all_but_gap.remove(gap);
     assert!(inserts(all_but_gap) > 0);
+}
+
+#[test]
+fn no_or_replace_in_trigger_bodies_while_the_gap_is_avoided() {
+    // Nothing references `t` yet, but a later statement can add a key with
+    // an ON UPDATE action to it, and the trigger body runs after that.
+    let schema = SchemaBuilder::new()
+        .table(
+            Table::new(
+                "t",
+                vec![
+                    ColumnDef::new("a", DataType::Integer).primary_key(),
+                    ColumnDef::new("d", DataType::Integer).unique(),
+                    ColumnDef::new("b", DataType::Integer),
+                ],
+            )
+            .with_unique_key(vec!["a".to_string(), "b".to_string()]),
+        )
+        .table(Table::new(
+            "s",
+            vec![
+                ColumnDef::new("id", DataType::Integer).primary_key(),
+                ColumnDef::new("x", DataType::Integer),
+            ],
+        ))
+        .build();
+    let gap = KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite;
+    let replaces = |avoided| {
+        let mut policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default()
+        };
+        policy.update_config.or_replace_probability = 0.5;
+        policy.insert_config.or_replace_probability = 0.5;
+        let (statements, count) = generate_all(&schema, policy, gap, generate_create_trigger);
+        let written = statements
+            .iter()
+            .filter(|stmt| stmt.to_string().contains("OR REPLACE"))
+            .count();
+        (written, count)
+    };
+
+    let (written, count) = replaces(AvoidedGaps::all());
+    assert_eq!(written, 0);
+    assert!(count > 0);
+    let mut all_but_gap = AvoidedGaps::all();
+    all_but_gap.remove(gap);
+    assert!(replaces(all_but_gap).0 > 0);
 }
 
 #[test]

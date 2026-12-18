@@ -2145,13 +2145,20 @@ fn generate_trigger_body_stmt<C: Capabilities>(
         )
     })?;
 
+    let policy = generator.policy();
     match weights[idx].0 {
         TriggerBodyStmtKind::Insert => match generate_insert(generator, ctx)? {
-            Stmt::Insert(stmt) => Ok(TriggerStmt::Insert(stmt)),
+            Stmt::Insert(mut stmt) => {
+                stmt.conflict = without_replace_in_trigger_body(ctx, policy, stmt.conflict);
+                Ok(TriggerStmt::Insert(stmt))
+            }
             _ => unreachable!(),
         },
         TriggerBodyStmtKind::Update => match generate_update(generator, ctx)? {
-            Stmt::Update(stmt) => Ok(TriggerStmt::Update(stmt)),
+            Stmt::Update(mut stmt) => {
+                stmt.conflict = without_replace_in_trigger_body(ctx, policy, stmt.conflict);
+                Ok(TriggerStmt::Update(stmt))
+            }
             _ => unreachable!(),
         },
         TriggerBodyStmtKind::Delete => match generate_delete(generator, ctx)? {
@@ -2163,6 +2170,25 @@ fn generate_trigger_body_stmt<C: Capabilities>(
             _ => unreachable!(),
         },
     }
+}
+
+/// `conflict`, or no conflict clause in place of OR REPLACE while the policy
+/// avoids [`KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite`].
+/// A trigger body runs after later statements change the schema, for
+/// example a new foreign key with an ON UPDATE action or a new UNIQUE
+/// index, so the check of [`without_conflict_gap`] when the generator
+/// writes the body is not enough.
+pub(super) fn without_replace_in_trigger_body(
+    ctx: &mut Context,
+    policy: &Policy,
+    conflict: Option<ConflictClause>,
+) -> Option<ConflictClause> {
+    let gap = KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite;
+    if matches!(conflict, Some(ConflictClause::Replace)) && policy.avoids(gap) {
+        ctx.record_avoided_gap(gap);
+        return None;
+    }
+    conflict
 }
 
 /// Generate a DROP TRIGGER statement.
