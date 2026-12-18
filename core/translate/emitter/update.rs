@@ -47,8 +47,8 @@ use crate::{
         },
         subquery::{emit_non_from_clause_subqueries_for_eval_at, emit_non_from_clause_subquery},
         trigger_exec::{
-            fire_trigger, get_triggers_including_temp, has_triggers_including_temp, TriggerContext,
-            UpdatedColumns,
+            fire_triggers, has_triggers_including_temp, FiringEvent, FiringRow, FiringStatement,
+            FiringTriggers, UpdatedColumns,
         },
         ProgramBuilder,
     },
@@ -711,26 +711,26 @@ fn emit_notnull_constraint_check(
     Ok(())
 }
 
-/// Build the `TriggerContext` used to fire BEFORE/AFTER row triggers for this
-/// UPDATE. Carries the NEW and OLD register snapshots the trigger body will
-/// read, and propagates a conflict-resolution override when one is in effect:
-/// a `trigger_conflict_override` pushed by an enclosing UPSERT `DO UPDATE`
+/// This UPDATE as the statement that fires the triggers of `btree_table`,
+/// which is in `namespace`. The statements of the triggers take a
+/// conflict-resolution override when one is in effect: a
+/// `trigger_conflict_override` pushed by an enclosing UPSERT `DO UPDATE`
 /// wins, otherwise the outer UPDATE's explicit `OR <conflict>` overrides the
 /// trigger's own conflict resolution. Without an OR clause the trigger's own
 /// resolution applies.
-fn update_trigger_context(
+fn update_firing_statement<'a>(
     program: &ProgramBuilder,
-    btree_table: &Arc<BTreeTable>,
-    new_registers: Option<Vec<usize>>,
-    old_registers: Option<Vec<usize>>,
+    btree_table: &'a Arc<BTreeTable>,
+    namespace: NamespaceRef,
+    set_columns: UpdatedColumns<'a>,
     statement_or_conflict: Option<ResolveType>,
-) -> TriggerContext {
-    let override_conflict = program.trigger_conflict_override.or(statement_or_conflict);
-
-    let trigger_ctx = TriggerContext::new(btree_table.clone(), new_registers, old_registers);
-    match override_conflict {
-        Some(override_conflict) => trigger_ctx.with_override_conflict(override_conflict),
-        None => trigger_ctx,
+) -> FiringStatement<'a> {
+    let conflict_override = program.trigger_conflict_override.or(statement_or_conflict);
+    FiringStatement {
+        table: btree_table,
+        namespace,
+        event: FiringEvent::Update { set_columns },
+        conflict_override,
     }
 }
 
@@ -1337,6 +1337,15 @@ fn emit_update_insns<'a>(
     };
     let skip_set_clauses = false;
 
+    let firing = target_btree.as_ref().map(|btree_table| {
+        update_firing_statement(
+            program,
+            btree_table,
+            update_namespace,
+            updated_column_names,
+            statement_or_conflict,
+        )
+    });
     // A BEFORE UPDATE trigger can change the row before constraint checks run,
     // so NOT NULL checks on SET-clause columns are deferred until after those
     // triggers fire (see emit_deferred_notnull_checks below). AFTER triggers
@@ -1344,19 +1353,11 @@ fn emit_update_insns<'a>(
     // they must not defer the checks. Skipping the inline check for any update
     // trigger, but only re-emitting it when a BEFORE trigger exists, would drop
     // the NOT NULL check entirely for a table that has only AFTER triggers.
-    let relevant_before_update_triggers = match target_table.table.btree() {
-        Some(btree_table) => get_triggers_including_temp(
-            &t_ctx.resolver,
-            update_namespace,
-            TriggerEvent::Update,
-            TriggerTime::Before,
-            Some(updated_column_names),
-            &btree_table,
-            connection,
-        ),
-        None => Vec::new(),
+    let before_update_triggers = match &firing {
+        Some(firing) => t_ctx.resolver.triggers().of(firing, TriggerTime::Before)?,
+        None => FiringTriggers::default(),
     };
-    let has_before_triggers = !relevant_before_update_triggers.is_empty();
+    let has_before_triggers = !before_update_triggers.is_empty();
 
     // SQLite type-checks a STRICT table's new values while computing generated
     // columns, so on such a table a wrong type wins over a NOT NULL violation.
@@ -1497,29 +1498,19 @@ fn emit_update_insns<'a>(
                     .chain(std::iter::once(new_rowid_reg))
                     .collect();
 
-                // Propagate conflict resolution to trigger context:
-                // 1. UPSERT DO UPDATE override takes precedence
-                // 2. Outer UPDATE's explicit ON CONFLICT overrides trigger body
-                // 3. Otherwise, use trigger's own conflict resolution
-                let trigger_ctx = update_trigger_context(
+                let firing = firing
+                    .as_ref()
+                    .expect("an UPDATE of a B-tree table has a firing statement");
+                let old_row = Some(old_registers.clone());
+                let row = FiringRow::new(Some(new_registers), old_row, trigger_ignore_jump_label);
+                fire_triggers(
                     program,
-                    &btree_table,
-                    Some(new_registers),
-                    Some(old_registers.clone()),
-                    statement_or_conflict,
-                );
-
-                for trigger in relevant_before_update_triggers {
-                    fire_trigger(
-                        program,
-                        &mut t_ctx.resolver,
-                        trigger,
-                        &trigger_ctx,
-                        connection,
-                        update_namespace,
-                        trigger_ignore_jump_label,
-                    )?;
-                }
+                    &mut t_ctx.resolver,
+                    firing,
+                    &before_update_triggers,
+                    &row,
+                    connection,
+                )?;
 
                 // BEFORE UPDATE Triggers may have altered the btree so we need to seek again.
                 program.emit_insn(Insn::NotExists {
@@ -2250,17 +2241,9 @@ fn emit_update_insns<'a>(
             // Fire AFTER UPDATE triggers last, after RETURNING has captured the row this
             // UPDATE wrote. An AFTER trigger that rewrites or deletes the row then cannot
             // change what RETURNING reports, matching SQLite.
-            if let Some(btree_table) = target_table.table.btree() {
-                let relevant_triggers = get_triggers_including_temp(
-                    &t_ctx.resolver,
-                    update_namespace,
-                    TriggerEvent::Update,
-                    TriggerTime::After,
-                    Some(updated_column_names),
-                    &btree_table,
-                    connection,
-                );
-                if !relevant_triggers.is_empty() {
+            if let Some(firing) = &firing {
+                let after_triggers = t_ctx.resolver.triggers().of(firing, TriggerTime::After)?;
+                if !after_triggers.is_empty() {
                     // Build raw NEW registers. Values are encoded at this point;
                     // fire_trigger will decode them via decode_trigger_registers.
                     let new_registers_after: Vec<usize> = (0..col_len)
@@ -2271,29 +2254,22 @@ fn emit_update_insns<'a>(
                     // Use preserved OLD registers from BEFORE trigger
                     let old_registers_after = preserved_old_registers;
 
-                    // Propagate conflict resolution to AFTER trigger context (same logic as BEFORE)
-                    let trigger_ctx_after = update_trigger_context(
-                        program,
-                        &btree_table,
-                        Some(new_registers_after),
-                        old_registers_after,
-                        statement_or_conflict,
-                    );
-
                     // RAISE(IGNORE) in an AFTER trigger should only abort the trigger body,
                     // not skip post-row work (RETURNING, CDC).
                     let after_trigger_done = program.allocate_label();
-                    for trigger in relevant_triggers {
-                        fire_trigger(
-                            program,
-                            &mut t_ctx.resolver,
-                            trigger,
-                            &trigger_ctx_after,
-                            connection,
-                            update_namespace,
-                            after_trigger_done,
-                        )?;
-                    }
+                    let row_after = FiringRow::new(
+                        Some(new_registers_after),
+                        old_registers_after,
+                        after_trigger_done,
+                    );
+                    fire_triggers(
+                        program,
+                        &mut t_ctx.resolver,
+                        firing,
+                        &after_triggers,
+                        &row_after,
+                        connection,
+                    )?;
                     program.preassign_label_to_next_insn(after_trigger_done);
                 }
             }

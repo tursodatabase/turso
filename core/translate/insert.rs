@@ -53,8 +53,7 @@ use crate::{
             emit_non_from_clause_subquery, BoundReturning,
         },
         trigger_exec::{
-            columns_modified_by_triggers, fire_trigger, get_triggers_including_temp,
-            has_triggers_including_temp, TriggerContext,
+            fire_triggers, has_triggers_including_temp, FiringEvent, FiringRow, FiringStatement,
         },
         upsert::{
             bind_do_update, emit_upsert, resolve_upsert_target, BoundDoUpdate, ResolvedUpsertTarget,
@@ -737,22 +736,20 @@ pub(super) fn compile_insert(
     let has_user_provided_rowid = btree_table.has_rowid && columns.rowid.is_supplied();
     let insertion = build_insertion(program, &table, &columns)?;
 
-    let relevant_before_triggers = get_triggers_including_temp(
-        resolver,
+    // The statements of the triggers take the conflict resolution of an
+    // enclosing UPSERT DO UPDATE, which forces ABORT, or else of the OR clause
+    // of this INSERT, as in SQLite. Without both, they keep their own.
+    let firing = FiringStatement {
+        table: &btree_table,
         namespace,
-        TriggerEvent::Insert,
-        TriggerTime::Before,
-        None,
-        &btree_table,
-        connection,
-    );
+        event: FiringEvent::Insert,
+        conflict_override: program
+            .trigger_conflict_override
+            .or(ctx.statement_on_conflict),
+    };
+    let before_triggers = resolver.triggers().of(&firing, TriggerTime::Before)?;
     // NEW is the row itself (see emit_row_for_before_triggers), so a BEFORE trigger that
     // assigns to NEW writes the registers of these columns.
-    let assigned_columns = columns_modified_by_triggers(
-        &relevant_before_triggers,
-        &btree_table,
-        resolver.catalog.dialect.as_ref(),
-    )?;
     translate_rows_and_open_tables(
         program,
         resolver,
@@ -760,7 +757,7 @@ pub(super) fn compile_insert(
         &ctx,
         &values,
         inserting_multiple_rows,
-        &assigned_columns,
+        before_triggers.assigned_columns(),
     )?;
 
     // Emit subqueries for RETURNING clause (uncorrelated subqueries are evaluated once)
@@ -781,7 +778,7 @@ pub(super) fn compile_insert(
     //   3. NOT NULL, conversion to the column types, generated columns
     //   4. CHECK, uniqueness, foreign keys
     //   5. MakeRecord, Insert, AFTER triggers
-    let has_before_triggers = !relevant_before_triggers.is_empty();
+    let has_before_triggers = !before_triggers.is_empty();
     if has_before_triggers {
         let new_key_reg =
             emit_new_rowid_for_before_triggers(program, &insertion, has_user_provided_rowid);
@@ -814,35 +811,16 @@ pub(super) fn compile_insert(
             ctx.table,
             insertion.first_col_register(),
         )?;
-        // Determine the conflict resolution to propagate to triggers:
-        // 1. If there's already an override from UPSERT DO UPDATE context, use it (forces ABORT)
-        // 2. If the INSERT uses an explicit ON CONFLICT clause, propagate it to
-        //    trigger statements (per SQLite semantics, the outer statement's
-        //    conflict resolution overrides the trigger body's)
-        // 3. Otherwise, don't override (use statement's own conflict resolution)
-        let trigger_ctx = TriggerContext::new(
-            btree_table.clone(),
-            Some(new_registers),
-            None, // No OLD for INSERT
-        );
-        let trigger_ctx = match program
-            .trigger_conflict_override
-            .or(ctx.statement_on_conflict)
-        {
-            Some(override_conflict) => trigger_ctx.with_override_conflict(override_conflict),
-            None => trigger_ctx,
-        };
-        for trigger in relevant_before_triggers {
-            fire_trigger(
-                program,
-                resolver,
-                trigger,
-                &trigger_ctx,
-                connection,
-                namespace,
-                ctx.loop_labels.row_done,
-            )?;
-        }
+        // An INSERT has no OLD row. RAISE(IGNORE) skips the row.
+        let row = FiringRow::new(Some(new_registers), None, ctx.loop_labels.row_done);
+        fire_triggers(
+            program,
+            resolver,
+            &firing,
+            &before_triggers,
+            &row,
+            connection,
+        )?;
     }
 
     // The inserted values are the user's values until ENCODE runs below.
@@ -1132,16 +1110,8 @@ pub(super) fn compile_insert(
 
     // The AFTER INSERT triggers fire after the row is written, but the foreign
     // key checks below need to know whether there are any.
-    let relevant_after_triggers = get_triggers_including_temp(
-        resolver,
-        namespace,
-        TriggerEvent::Insert,
-        TriggerTime::After,
-        None,
-        &btree_table,
-        connection,
-    );
-    let has_after_triggers = !relevant_after_triggers.is_empty();
+    let after_triggers = resolver.triggers().of(&firing, TriggerTime::After)?;
+    let has_after_triggers = !after_triggers.is_empty();
 
     if has_fks {
         // The FK checks run before any writes (IdxInsert / Insert), in the
@@ -1256,31 +1226,19 @@ pub(super) fn compile_insert(
             .map(|(_, reg)| reg)
             .chain(std::iter::once(insertion.key_register()))
             .collect();
-        // Determine the conflict resolution to propagate to AFTER triggers (same logic as BEFORE)
-        let trigger_ctx_after =
-            TriggerContext::new(btree_table.clone(), Some(new_registers_after), None);
-        let trigger_ctx_after = match program
-            .trigger_conflict_override
-            .or(ctx.statement_on_conflict)
-        {
-            Some(override_conflict) => trigger_ctx_after.with_override_conflict(override_conflict),
-            None => trigger_ctx_after,
-        };
         // RAISE(IGNORE) in an AFTER trigger should only abort the trigger body,
         // not skip post-row work (FK counters, autoincrement, CDC).
         // Use a label that falls through to the next instruction after the trigger loop.
         let after_trigger_done = program.allocate_label();
-        for trigger in relevant_after_triggers {
-            fire_trigger(
-                program,
-                resolver,
-                trigger,
-                &trigger_ctx_after,
-                connection,
-                namespace,
-                after_trigger_done,
-            )?;
-        }
+        let row_after = FiringRow::new(Some(new_registers_after), None, after_trigger_done);
+        fire_triggers(
+            program,
+            resolver,
+            &firing,
+            &after_triggers,
+            &row_after,
+            connection,
+        )?;
         program.preassign_label_to_next_insn(after_trigger_done);
     }
 
