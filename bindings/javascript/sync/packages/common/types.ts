@@ -229,4 +229,4 @@ export interface ProtocolIo {
     read(path: string): Promise<Buffer | Uint8Array | null>;
     write(path: string, content: Buffer | Uint8Array): Promise<void>;
 }
-export type GeneratorResponse = { type: 'IO' } | { type: 'Done' } | ({ type: 'SyncEngineStats' } & DatabaseStats) | { type: 'SyncEngineChanges', changes: any }
+export type GeneratorResponse = { type: 'IO' } | { type: 'Sleep', durationMs: number } | { type: 'Done' } | ({ type: 'SyncEngineStats' } & DatabaseStats) | { type: 'SyncEngineChanges', changes: any }

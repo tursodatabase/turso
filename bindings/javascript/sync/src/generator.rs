@@ -25,6 +25,12 @@ impl<F: Future<Output = turso_sync_engine::Result<()>>> Generator
             genawaiter::GeneratorState::Yielded(SyncEngineIoResult::IO) => {
                 Ok(GeneratorResponse::IO)
             }
+            genawaiter::GeneratorState::Yielded(SyncEngineIoResult::Sleep { duration }) => {
+                // Round sub-millisecond waits up to 1ms, so the JS loop never
+                // spins on a 0ms timer.
+                let duration_ms = duration.as_millis().clamp(1, u32::MAX as u128) as u32;
+                Ok(GeneratorResponse::Sleep { duration_ms })
+            }
             genawaiter::GeneratorState::Complete(Ok(())) => Ok(GeneratorResponse::Done),
             genawaiter::GeneratorState::Complete(Err(err)) => Err(napi::Error::new(
                 napi::Status::GenericFailure,
@@ -42,6 +48,9 @@ pub struct SyncEngineChanges {
 #[napi(discriminant = "type", object_from_js = false)]
 pub enum GeneratorResponse {
     IO,
+    Sleep {
+        duration_ms: u32,
+    },
     Done,
     SyncEngineStats {
         cdc_operations: i64,
