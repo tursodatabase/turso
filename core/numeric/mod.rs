@@ -85,18 +85,18 @@ impl Numeric {
     }
 
     #[inline]
-    pub fn to_f64(&self) -> f64 {
+    pub fn to_f64(self) -> f64 {
         match self {
-            Numeric::Integer(v) => *v as _,
-            Numeric::Float(v) => (*v).into(),
+            Numeric::Integer(v) => v as _,
+            Numeric::Float(v) => v.into(),
         }
     }
 
     #[inline]
-    pub fn to_bool(&self) -> bool {
+    pub fn to_bool(self) -> bool {
         match self {
             Numeric::Integer(0) => false,
-            Numeric::Float(real) if *real == 0.0 => false,
+            Numeric::Float(real) if real == 0.0 => false,
             _ => true,
         }
     }
