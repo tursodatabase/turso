@@ -321,6 +321,7 @@ pub(crate) trait Extendable<T> {
 ///
 /// `src` and `dst` must be valid for `len` bytes and must not overlap.
 #[inline(always)]
+#[turso_macros::spec(requires: ranges_are_disjoint(src, dst, len))]
 unsafe fn copy_nonoverlapping_inline(src: *const u8, dst: *mut u8, len: usize) {
     // Record decoding frequently reuses registers for short values. Fixed-size
     // copies compile inline instead of calling the platform memcpy routine.
@@ -354,6 +355,13 @@ unsafe fn copy_nonoverlapping_inline(src: *const u8, dst: *mut u8, len: usize) {
 ///
 /// `src` and `dst` must be valid for `len` bytes and must not overlap.
 #[inline(always)]
+#[turso_macros::spec(
+    requires: ranges_are_disjoint(src, dst, len),
+    ensures: |out| out.to_le_bytes().iter().fold(0, |acc, b| acc | b)
+        == unsafe { std::slice::from_raw_parts(dst.cast_const(), len) }
+            .iter()
+            .fold(0, |acc, b| acc | b),
+)]
 unsafe fn copy_and_fold(src: *const u8, dst: *mut u8, len: usize) -> u64 {
     unsafe {
         if len >= 16 {
@@ -396,6 +404,13 @@ unsafe fn copy_and_fold(src: *const u8, dst: *mut u8, len: usize) -> u64 {
             0
         }
     }
+}
+
+/// Whether the `len` bytes at `src` and the `len` bytes at `dst` do not overlap.
+#[cfg(anodized_panic)]
+fn ranges_are_disjoint(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    let (src, dst) = (src as usize, dst as usize);
+    len == 0 || src.saturating_add(len) <= dst || dst.saturating_add(len) <= src
 }
 
 impl Text {
@@ -3115,6 +3130,10 @@ pub(crate) fn get_tie_breaker_from_seek_op(seek_op: SeekOp) -> std::cmp::Orderin
 /// 5. **Remaining fields**: If first field is equal and more fields exist,
 ///    delegates to `compare_payload_generic()` with `skip=1`
 #[inline(always)]
+#[turso_macros::spec(
+    captures: right_unpacked.clone() as right_copy,
+    ensures: |out| matches_generic_comparison(out, left_packed, right_copy.clone(), index_info, tie_breaker),
+)]
 fn compare_payload_int<V, I>(
     left_packed: &[u8],
     right_unpacked: I,
@@ -3124,7 +3143,7 @@ fn compare_payload_int<V, I>(
 ) -> Result<std::cmp::Ordering>
 where
     V: AsValueRef,
-    I: ExactSizeIterator<Item = V>,
+    I: ExactSizeIterator<Item = V> + Clone,
 {
     if left_packed.len() < 2 {
         return compare_payload_generic(left_packed, right_unpacked, index_info, 0, tie_breaker);
@@ -3211,6 +3230,10 @@ where
 /// 4. **Length comparison**: If strings are equal, compares lengths
 /// 5. **Remaining fields**: If first field is equal and more fields exist,
 ///    delegates to `compare_payload_generic()` with `skip=1`
+#[turso_macros::spec(
+    captures: right_unpacked.clone() as right_copy,
+    ensures: |out| matches_generic_comparison(out, left_packed, right_copy.clone(), index_info, tie_breaker),
+)]
 fn compare_payload_string<V, I>(
     left_packed: &[u8],
     right_unpacked: I,
@@ -3250,6 +3273,30 @@ where
         }
     }
     compare_payload_string_slow(left_packed, right_unpacked, index_info, tie_breaker)
+}
+
+/// Whether `result` of a fast path of the record comparison is the result
+/// of [compare_payload_generic]. A pair with an error is not compared, since
+/// the two can find a corrupt record in different places.
+#[cfg(anodized_panic)]
+fn matches_generic_comparison<V, I>(
+    result: &Result<std::cmp::Ordering>,
+    left_packed: &[u8],
+    right_unpacked: I,
+    index_info: &IndexInfo,
+    tie_breaker: std::cmp::Ordering,
+) -> bool
+where
+    V: AsValueRef,
+    I: ExactSizeIterator<Item = V>,
+{
+    match (
+        result,
+        compare_payload_generic(left_packed, right_unpacked, index_info, 0, tie_breaker),
+    ) {
+        (Ok(fast), Ok(generic)) => *fast == generic,
+        _ => true,
+    }
 }
 
 /// Compares the fields after the first one of `left_packed` and

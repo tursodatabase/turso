@@ -7823,6 +7823,7 @@ fn init_agg_payload(func: &AggFunc, payload: &mut crate::alloc::Vec<Value>) -> R
 ///   payload `Vec` (one push per row); the leading slots hold a running count and, for the
 ///   ordered-set aggregates, the collation / percentile fraction to use at finalize time.
 #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::AggAccumulate)]
+#[turso_macros::spec(maintains: agg_payload_has_init_shape(func, payload))]
 fn update_agg_payload(
     func: &AggFunc,
     arg: &Value,                // first argument
@@ -8208,6 +8209,24 @@ fn update_agg_payload(
         }
     }
     Ok(())
+}
+
+/// Returns true if the slots that `update_agg_payload` reads as counters hold
+/// integers, as `init_agg_payload` writes them.
+#[cfg(anodized_panic)]
+fn agg_payload_has_init_shape(func: &AggFunc, payload: &[Value]) -> bool {
+    let integers = |range: std::ops::Range<usize>| {
+        payload.len() >= range.end
+            && payload[range]
+                .iter()
+                .all(|v| matches!(v, Value::Numeric(Numeric::Integer(_))))
+    };
+    match func {
+        AggFunc::Count | AggFunc::Count0 => integers(0..1),
+        AggFunc::Avg => integers(2..5),
+        AggFunc::Sum | AggFunc::Total => integers(2..7),
+        _ => true,
+    }
 }
 
 /// Max limit of aggregate Vecs we keep around to reuse their allocations. This is a very naive
@@ -14951,6 +14970,11 @@ const SEQ_COMMIT_STATUS_CONFLICT_RETRY: i64 = 1;
 /// Format: 9 bytes — 8-byte little-endian u64 tx_id followed by 1-byte
 /// mode tag (0=Read, 1=Write/exclusive, 2=Concurrent). Empty Blob means
 /// "no prior mv_tx for this db" (must be restored to `None`).
+#[turso_macros::spec(ensures: |out| decode_saved_outer_mv_tx(out)
+    == outer.map(|(tx_id, mode)| (tx_id, match mode {
+        crate::translate::emitter::TransactionMode::None => crate::translate::emitter::TransactionMode::Read,
+        mode => mode,
+    })))]
 fn encode_saved_outer_mv_tx(
     outer: Option<(TxID, crate::translate::emitter::TransactionMode)>,
 ) -> crate::ValueBlob {

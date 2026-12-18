@@ -1119,6 +1119,10 @@ impl Connection {
     /// Drops the temp pager, clears the committed schema snapshot and
     /// the dirty-schema flag. Called by `set_temp_store` when the user
     /// changes `PRAGMA temp_store` outside of an explicit transaction.
+    #[turso_macros::spec(
+        captures: self.has_non_main_pagers.load(Ordering::Acquire) as had_non_main_pagers,
+        ensures: |_| !had_non_main_pagers || self.has_non_main_pagers.load(Ordering::Acquire),
+    )]
     fn reset_temp_database(&self) {
         if let Some(temp_db) = self.temp.database.write().take() {
             temp_db.pager.rollback_attached();
@@ -1494,6 +1498,7 @@ impl Connection {
 
     /// Reads the schema cookie that is committed in the database file. Must be called outside of
     /// any transaction, because it starts a read transaction by itself.
+    #[turso_macros::spec(requires: self.get_tx_state() == TransactionState::None)]
     fn read_committed_schema_cookie(&self) -> Result<u32> {
         if self.mv_store().is_some() {
             return self.read_current_schema_cookie().or_else(|err| match err {
@@ -3603,12 +3608,20 @@ impl Connection {
 
     /// Adds `qualifier`, so that `name.t` names the objects of the
     /// namespace it refers to.
+    #[turso_macros::spec(
+        captures: self.prepare_context_generation() as old_generation,
+        ensures: |_| self.prepare_context_generation() > old_generation,
+    )]
     pub fn add_qualifier(&self, qualifier: Qualifier) {
         self.qualifiers.add(qualifier);
         self.bump_prepare_context_generation();
     }
 
     /// Removes the qualifier `name` and returns the database it referred to.
+    #[turso_macros::spec(
+        captures: self.prepare_context_generation() as old_generation,
+        ensures: |_| self.prepare_context_generation() > old_generation,
+    )]
     pub fn remove_qualifier(&self, name: &str) -> Option<usize> {
         let database_id = self.qualifiers.remove(name);
         self.bump_prepare_context_generation();
@@ -3689,6 +3702,10 @@ impl Connection {
     /// databases by id. Names that do not exist are skipped when a name is
     /// looked up. Prepared statements compile again with the new search
     /// path when they next run.
+    #[turso_macros::spec(
+        captures: self.prepare_context_generation() as old_generation,
+        ensures: |_| self.prepare_context_generation() > old_generation,
+    )]
     pub fn set_search_path(&self, search_path: Option<Vec<String>>) {
         *self.search_path.write() = search_path;
         self.bump_prepare_context_generation();
@@ -3803,6 +3820,10 @@ impl Connection {
     /// Statements prepared under the previous role are prepared again, because
     /// a statement is compiled for one role: the checks that run when it is
     /// prepared, and the row-level security that limits it, are of that role.
+    #[turso_macros::spec(
+        captures: self.prepare_context_generation() as old_generation,
+        ensures: |_| self.prepare_context_generation() > old_generation,
+    )]
     pub fn set_current_role(&self, role: RoleId) {
         *self.current_role.write() = role;
         self.bump_prepare_context_generation();
@@ -4073,6 +4094,10 @@ impl Connection {
         self.temp_store.get()
     }
 
+    #[turso_macros::spec(
+        captures: [self.temp_store.get() as old_value, self.prepare_context_generation() as old_generation],
+        ensures: |_| old_value == value || self.prepare_context_generation() > old_generation,
+    )]
     pub fn set_temp_store(&self, value: crate::TempStore) {
         if self.temp_store.get() == value {
             return;

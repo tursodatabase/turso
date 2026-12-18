@@ -740,6 +740,12 @@ impl Plan {
     ///
     /// Panics if called on a DELETE or UPDATE plan, which have no result
     /// columns.
+    #[turso_macros::spec(requires: match self {
+        Plan::CompoundSelect { left, right_most, .. } => left
+            .iter()
+            .all(|(plan, _)| plan.result_columns.len() == right_most.result_columns.len()),
+        _ => true,
+    })]
     pub fn select_result_columns(&self) -> &[ResultSetColumn] {
         match self {
             Plan::Select(select_plan) => &select_plan.result_columns,
@@ -1857,6 +1863,12 @@ pub fn unqualified_column_sources<'a, S>(
 /// ```
 ///
 /// The planner and view metadata both use this, so they report the same errors.
+#[turso_macros::spec(ensures: |out| match out {
+    Ok(found) => (has_right_or_full_join || found.len() <= 1)
+        && found.windows(2).all(|pair| pair[0].0 < pair[1].0)
+        && found.last().is_none_or(|&(source_index, _)| source_index < sources.len()),
+    Err(_) => true,
+})]
 pub fn left_using_column_sources<'a, S>(
     rules: &dyn crate::schema::ident::IdentRules,
     sources: &'a [S],
@@ -2882,6 +2894,7 @@ impl<T: From<usize>> BitSet<T>
 where
     usize: From<T>,
 {
+    #[turso_macros::spec(maintains: self.overflow_is_trimmed())]
     #[inline]
     pub fn set(&mut self, index: T) -> Result<(), alloc::TryReserveError> {
         let index: usize = index.into();
@@ -2897,7 +2910,16 @@ where
     fn set_overflow_bit(&mut self, index: usize) -> Result<(), alloc::TryReserveError> {
         let overflow_idx = (index - Self::INLINE_BITS) / 64;
         let bit = (index - Self::INLINE_BITS) % 64;
-        let overflow = self.overflow.get_or_insert_with(|| alloc::vec![]);
+        // Reserve before `overflow` becomes `Some`, so that a failed
+        // reservation does not leave `Some(empty)`.
+        let overflow = match &mut self.overflow {
+            Some(overflow) => overflow,
+            None => {
+                let mut overflow = alloc::vec![];
+                overflow.try_reserve(overflow_idx + 1)?;
+                self.overflow.insert(overflow)
+            }
+        };
         if overflow_idx >= overflow.len() {
             overflow.try_reserve(overflow_idx + 1 - overflow.len())?;
             overflow.resize(overflow_idx + 1, 0);
@@ -2922,6 +2944,7 @@ where
         }
     }
 
+    #[turso_macros::spec(maintains: self.overflow_is_trimmed())]
     pub fn clear(&mut self, index: T) {
         let index: usize = index.into();
         if index < Self::INLINE_BITS {
@@ -2990,6 +3013,7 @@ where
         }
     }
 
+    #[turso_macros::spec(maintains: self.overflow_is_trimmed())]
     pub fn subtract(&mut self, other: &Self) {
         self.inline &= !other.inline;
         if let (Some(self_ov), Some(other_ov)) = (&mut self.overflow, &other.overflow) {
@@ -3000,6 +3024,7 @@ where
         }
     }
 
+    #[turso_macros::spec(maintains: self.overflow_is_trimmed())]
     #[inline]
     pub fn union_with(&mut self, other: &Self) -> Result<(), alloc::TryReserveError> {
         self.inline |= other.inline;
@@ -3012,7 +3037,16 @@ where
     #[cold]
     #[inline(never)]
     fn union_overflow_with(&mut self, other_ov: &[u64]) -> Result<(), alloc::TryReserveError> {
-        let self_ov = self.overflow.get_or_insert_with(|| alloc::vec![]);
+        // Reserve before `overflow` becomes `Some`, so that a failed
+        // reservation does not leave `Some(empty)`.
+        let self_ov = match &mut self.overflow {
+            Some(self_ov) => self_ov,
+            None => {
+                let mut self_ov = alloc::vec![];
+                self_ov.try_reserve(other_ov.len())?;
+                self.overflow.insert(self_ov)
+            }
+        };
         if self_ov.len() < other_ov.len() {
             self_ov.try_reserve(other_ov.len() - self_ov.len())?;
             self_ov.resize(other_ov.len(), 0);
@@ -3133,6 +3167,10 @@ where
 impl<T> TryFrom<u128> for BitSet<T> {
     type Error = alloc::TryReserveError;
 
+    #[turso_macros::spec(ensures: |out| match out {
+        Ok(set) => set.overflow_is_trimmed(),
+        Err(_) => true,
+    })]
     fn try_from(from: u128) -> Result<Self, Self::Error> {
         let high = (from >> 64) as u64;
         let overflow = match high != 0 {
@@ -3144,6 +3182,18 @@ impl<T> TryFrom<u128> for BitSet<T> {
             overflow,
             _phantom: PhantomData,
         })
+    }
+}
+
+#[cfg(anodized_panic)]
+impl<T> BitSet<T> {
+    /// Checks the invariant of `overflow`: it is `None`, or its last word is
+    /// not zero.
+    #[cfg(anodized_panic)]
+    fn overflow_is_trimmed(&self) -> bool {
+        self.overflow
+            .as_ref()
+            .is_none_or(|ov| ov.last().is_some_and(|&word| word != 0))
     }
 }
 
@@ -5023,6 +5073,10 @@ impl NonFromClauseSubquery {
     /// the right-most loop that makes those tables available. For hash joins, this
     /// may map a build-table reference to the probe loop where its rows are produced.
     /// The optimizer can choose a later loop when that loop needs fewer calls.
+    #[turso_macros::spec(ensures: |out| match out {
+        Ok(EvalAt::Loop(i)) => *i < join_order.len(),
+        _ => true,
+    })]
     pub fn get_eval_at(
         &self,
         join_order: &[JoinOrderMember],
@@ -6004,6 +6058,16 @@ mod tests {
             "final count mismatch, seed={seed}"
         );
         Ok(())
+    }
+
+    /// A failed reservation must leave the set unchanged. The index `usize::MAX`
+    /// needs about 2^61 bytes of overflow words, so the allocator refuses it.
+    #[test]
+    fn test_bitset_failed_set_keeps_set_empty() {
+        let mut mask: BitSet = BitSet::default();
+        assert!(mask.set(usize::MAX).is_err());
+        assert!(mask.is_empty());
+        assert_eq!(mask, BitSet::default());
     }
 
     #[test]

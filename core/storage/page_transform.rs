@@ -168,6 +168,7 @@ impl PageCodec for EncryptionPageCodec {
         self.context.required_reserved_bytes()
     }
 
+    #[turso_macros::spec(requires: input.len() == output.len())]
     fn encode_page(
         &self,
         context: PageCodecContext,
@@ -183,6 +184,7 @@ impl PageCodec for EncryptionPageCodec {
         Ok(())
     }
 
+    #[turso_macros::spec(requires: input.len() == output.len())]
     fn decode_page(
         &self,
         context: PageCodecContext,
