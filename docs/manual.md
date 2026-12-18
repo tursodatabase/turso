@@ -960,7 +960,7 @@ Both queries return `1`. The query strings use native Tantivy syntax.
 
 `json_tokenizer` controls string values in all selected JSON columns and defaults to `tokenizer`. It accepts the same tokenizer names. Tantivy's `raw` tokenizer emits each string as one unchanged token: `PERSON-1`, `person-1` and `PERSON 1` remain distinct. Use it for identifiers and exact values. Use `default` for word searches in prose. Other indexed columns keep their `tokenizer` setting. If either tokenizer is `ngram`, `min_gram` and `max_gram` configure its window.
 
-JSON columns accept object text, SQL `NULL` and JSON `null`. Nested objects and arrays are indexed; numeric and boolean values retain their types. Invalid JSON, root arrays/scalars and non-text SQL values, including JSONB blobs, are rejected. Index creation also validates existing rows. Columns omitted from `json_fields` retain ordinary text indexing.
+JSON columns accept JSON object text, JSONB object blobs (`jsonb(...)`), SQL `NULL`, JSON `null`, and JSONB `null`. Nested objects and arrays are indexed; numeric and boolean values retain their types. Invalid JSON, non-JSONB blobs, root arrays/scalars and other non-text SQL values are rejected. Index creation also validates existing rows. Columns omitted from `json_fields` retain ordinary text indexing.
 
 Keys can contain Unicode and punctuation. Escape literal dots in queries: `properties.person\.name:Ann` addresses the key `person.name`, while `properties.person.name:Ann` addresses a nested path. Tantivy 0.26.2 has a known range-query bug for literal dotted keys; exact queries on these keys work.
 
