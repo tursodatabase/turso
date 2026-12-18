@@ -30,7 +30,7 @@ use crate::{
     translate::{collate::CollationSeq, emitter::Resolver},
     vdbe::{
         builder::{CursorType, QueryMode},
-        insn::{CmpInsFlags, ConstraintInfo, FkCount, Insn, Subprogram},
+        insn::{CmpInsFlags, ConstraintInfo, FkCount, FkCounterKind, Insn, Subprogram},
         BranchOffset, PreparedProgram,
     },
     Connection, LimboError, Result,
@@ -166,19 +166,22 @@ enum FkActionParentChange {
     Update,
 }
 
+/// Takes back one count of `counter` when it is above zero. The guard reads
+/// only the counter that the decrement changes, so that the decrement never
+/// takes back a violation that another counter counted.
 #[inline]
-pub fn emit_guarded_fk_decrement(
+pub(super) fn emit_guarded_fk_decrement(
     program: &mut ProgramBuilder,
     label: BranchOffset,
-    deferred: bool,
+    counter: FkCounterKind,
 ) {
     program.emit_insn(Insn::FkIfZero {
-        deferred,
+        counter,
         target_pc: label,
     });
     program.emit_insn(Insn::FkCounter {
         count: FkCount::Repair,
-        deferred,
+        counter,
     });
 }
 
@@ -518,20 +521,20 @@ pub fn build_index_affinity_string(idx: &Index, table: &BTreeTable) -> String {
         .collect()
 }
 
-/// Counts a foreign key violation; for deferred FKs, this is a global counter
-/// on the connection; for immediate FKs, this is a per-statement counter in the program state.
+/// Counts a foreign key violation in `counter`: a counter of the transaction
+/// for a key that COMMIT checks, or the counter of the statement.
 /// Used for NO ACTION behavior where violation is checked at statement/transaction end.
 /// `constraint_info` names the key in the error, when the error can report it.
-pub fn emit_fk_violation(
+fn emit_fk_violation(
     program: &mut ProgramBuilder,
-    deferred: bool,
+    counter: FkCounterKind,
     constraint_info: Option<Box<ConstraintInfo>>,
 ) -> Result<()> {
     program.emit_insn(Insn::FkCounter {
         count: FkCount::Violation {
             info: constraint_info,
         },
-        deferred,
+        counter,
     });
     Ok(())
 }
@@ -682,7 +685,7 @@ pub fn emit_fk_update_checks(
         let changed = program.allocate_label();
         let done = program.allocate_label();
         program.emit_insn(Insn::FkIfZero {
-            deferred: resolver.fk_is_deferred(&fk_ref.fk),
+            counter: resolver.fk_counter(&fk_ref.fk),
             target_pc: done,
         });
         emit_kept_key_check(
@@ -768,13 +771,16 @@ pub fn emit_fk_update_checks(
     for &ParentKeyRun { key_idx, fks } in &prepared.runs {
         let key = &prepared.keys[key_idx];
         let skip = program.allocate_label();
-        let all_immediate = fks.iter().all(|fk| !resolver.fk_is_deferred(&fk.fk));
-        let all_deferred = fks.iter().all(|fk| resolver.fk_is_deferred(&fk.fk));
-        if all_immediate || all_deferred {
-            program.emit_insn(Insn::FkIfZero {
-                deferred: all_deferred,
-                target_pc: skip,
-            });
+        // The run skips its probes only when all its keys count in one
+        // counter, and that counter is zero.
+        let mut counters = fks.iter().map(|fk| resolver.fk_counter(&fk.fk));
+        if let Some(counter) = counters.next() {
+            if counters.all(|other| other == counter) {
+                program.emit_insn(Insn::FkIfZero {
+                    counter,
+                    target_pc: skip,
+                });
+            }
         }
 
         let changed = program.allocate_label();
@@ -1137,14 +1143,14 @@ fn emit_fk_parent_key_probe(
     database_id: usize,
     resolver: &Resolver,
 ) -> Result<()> {
-    let is_deferred = resolver.fk_is_deferred(&fk_ref.fk);
+    let counter = resolver.fk_counter(&fk_ref.fk);
     let skip_probe = matches!(pass, ParentProbePass::New).then(|| {
         // A NEW key can only repair a violation that is already counted, so
         // skip the scan of the child rows when there is none, like SQLite's
         // `fkScanChildren`.
         let label = program.allocate_label();
         program.emit_insn(Insn::FkIfZero {
-            deferred: is_deferred,
+            counter,
             target_pc: label,
         });
         label
@@ -1176,7 +1182,7 @@ fn emit_fk_parent_key_probe(
             // know which key originally incremented it.
             ParentProbePass::New => {
                 let skip = p.allocate_label();
-                emit_guarded_fk_decrement(p, skip, is_deferred);
+                emit_guarded_fk_decrement(p, skip, counter);
                 p.preassign_label_to_next_insn(skip);
                 Ok(())
             }
@@ -1338,7 +1344,7 @@ pub(crate) fn emit_fk_child_new_key_check(
     resolver: &Resolver,
 ) -> Result<()> {
     let ncols = fk_ref.fk.child_columns.len();
-    let is_deferred = resolver.fk_is_deferred(&fk_ref.fk);
+    let counter = resolver.fk_counter(&fk_ref.fk);
     let fk_ok = program.allocate_label();
     let is_self_ref = fk_ref.is_self_referencing();
     let parent_tbl = &fk_ref.parent_table;
@@ -1407,8 +1413,8 @@ pub(crate) fn emit_fk_child_new_key_check(
             }
         }
 
-        if is_deferred {
-            return emit_fk_violation(p, true, None);
+        if let FkCounterKind::Transaction(_) = counter {
+            return emit_fk_violation(p, counter, None);
         }
         let regs = fk_ref
             .columns
@@ -1425,7 +1431,9 @@ pub(crate) fn emit_fk_child_new_key_check(
             ChildRowWrite::Insert {
                 parent_may_come_later: true,
             }
-            | ChildRowWrite::Update { .. } => emit_fk_violation(p, false, Some(constraint_info)),
+            | ChildRowWrite::Update { .. } => {
+                emit_fk_violation(p, FkCounterKind::Statement, Some(constraint_info))
+            }
         }
     };
 
@@ -1601,7 +1609,7 @@ pub(crate) fn emit_fk_child_new_key_check(
             target_pc: done,
             jump_if_null: false,
         });
-        emit_guarded_fk_decrement(program, done, is_deferred);
+        emit_guarded_fk_decrement(program, done, counter);
     }
     program.preassign_label_to_next_insn(done);
     Ok(())
@@ -2495,7 +2503,7 @@ fn emit_fk_referenced_parent_violation(
     let fails_at_once = restrict_fails_at_once(resolver, action);
 
     if !fails_at_once {
-        let deferred = resolver.fk_is_deferred(&fk_ref.fk);
+        let counter = resolver.fk_counter(&fk_ref.fk);
         let action_removes_reference = match action {
             RefAct::Cascade | RefAct::SetNull | RefAct::SetDefault => true,
             RefAct::NoAction | RefAct::Restrict => false,
@@ -2506,13 +2514,13 @@ fn emit_fk_referenced_parent_violation(
             // back for each child row that it deletes or changes.
             program.emit_insn(Insn::FkCounter {
                 count: FkCount::PendingAction,
-                deferred,
+                counter,
             });
             return Ok(());
         }
-        if deferred {
+        if let FkCounterKind::Transaction(_) = counter {
             // COMMIT reports a deferred violation without the key.
-            return emit_fk_violation(program, true, None);
+            return emit_fk_violation(program, counter, None);
         }
     }
 
@@ -2542,7 +2550,7 @@ fn emit_fk_referenced_parent_violation(
         });
         Ok(())
     } else {
-        emit_fk_violation(program, false, Some(Box::new(info)))
+        emit_fk_violation(program, FkCounterKind::Statement, Some(Box::new(info)))
     }
 }
 

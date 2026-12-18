@@ -46,7 +46,9 @@ use crate::vdbe::{
     builder::{
         CursorKey, CursorType, DmlColumnContext, DmlRowForm, ProgramBuilder, SelfTableContext,
     },
-    insn::{to_u32, CmpInsFlags, ConstraintInfo, InsertFlags, Insn},
+    insn::{
+        to_u32, CmpInsFlags, ConstraintInfo, DeferredFkCounter, FkCounterKind, InsertFlags, Insn,
+    },
     BranchOffset, CursorID,
 };
 use crate::{
@@ -519,10 +521,17 @@ impl<'a> Resolver<'a> {
         self.subquery_unnesting_mode
     }
 
-    /// Whether violations of `fk` are counted until the transaction commits
-    /// instead of failing the statement.
-    pub fn fk_is_deferred(&self, fk: &ForeignKey) -> bool {
-        fk.deferred || self.defer_foreign_keys
+    /// The counter that counts the violations of `fk`. A key that does not
+    /// count in the statement counter is checked at COMMIT instead of at the
+    /// end of the statement.
+    pub(super) fn fk_counter(&self, fk: &ForeignKey) -> FkCounterKind {
+        if fk.deferred {
+            FkCounterKind::Transaction(DeferredFkCounter::DeferredKeys)
+        } else if self.defer_foreign_keys {
+            FkCounterKind::Transaction(DeferredFkCounter::ImmediateKeys)
+        } else {
+            FkCounterKind::Statement
+        }
     }
 
     /// Whether `action` makes a foreign key violation fail at once. Like

@@ -3,7 +3,8 @@ use crate::translate::collate::CollationSeq;
 use crate::vdbe::{
     builder::CursorType,
     insn::{
-        ClearBtreeCount, HaltAction, IntegrityCkData, RegisterOrLiteral, SorterOpenData, TypeText,
+        ClearBtreeCount, DeferredFkCounter, FkCounterKind, HaltAction, IntegrityCkData,
+        RegisterOrLiteral, SorterOpenData, TypeText,
     },
 };
 use crate::HashSet;
@@ -2767,19 +2768,19 @@ fn insn_to_row(
             0,
             String::new(),
         ),
-        Insn::FkCounter{count, deferred } => (
+        Insn::FkCounter{count, counter } => (
         "FkCounter",
             count.delta() as i64,
-            *deferred as i64,
+            fk_counter_operand(*counter),
             0,
             Value::build_text(""),
             0,
             String::new(),
         ),
-        Insn::FkIfZero{target_pc, deferred } => (
+        Insn::FkIfZero{target_pc, counter } => (
         "FkIfZero",
             target_pc.as_debug_int() as i64,
-            *deferred as i64,
+            fk_counter_operand(*counter),
             0,
             Value::build_text(""),
             0,
@@ -3127,4 +3128,15 @@ pub(super) fn insn_to_str(
         p5,
         manual_comment.map_or(comment.to_string(), |mc| format!("{comment}; {mc}"))
     )
+}
+
+/// The operand that names `counter` in `FkCounter` and `FkIfZero`. The
+/// values 0 and 1 are the same as SQLite's P1 for an immediate and a deferred
+/// key.
+fn fk_counter_operand(counter: FkCounterKind) -> i64 {
+    match counter {
+        FkCounterKind::Statement => 0,
+        FkCounterKind::Transaction(DeferredFkCounter::DeferredKeys) => 1,
+        FkCounterKind::Transaction(DeferredFkCounter::ImmediateKeys) => 2,
+    }
 }

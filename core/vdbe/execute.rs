@@ -52,7 +52,9 @@ use crate::vdbe::affinity::{
 use crate::vdbe::hash_table::{
     HashEntry, HashInsertResult, HashTable, HashTableConfig, PendingHashInsert, DEFAULT_MEM_BUDGET,
 };
-use crate::vdbe::insn::{AlterColumnData, ConstraintInfo, HaltAction, InsertFlags, TypeText};
+use crate::vdbe::insn::{
+    AlterColumnData, ConstraintInfo, FkCounterKind, HaltAction, InsertFlags, TypeText,
+};
 use crate::vdbe::metrics::HashJoinMetrics;
 use crate::vdbe::vacuum::VacuumInPlaceOpContext;
 use crate::vdbe::value::ComparisonOp;
@@ -4072,8 +4074,8 @@ pub(crate) fn halt(
         // In autocommit mode, a statement that leaves deferred violations must fail here,
         // and it also ends the transaction.
         if can_autocommit_now && connection.foreign_keys_enabled() {
-            let deferred_violations = connection.fk_deferred_violations.swap(0, Ordering::AcqRel);
-            if deferred_violations > 0 {
+            let deferred_violations = connection.clear_deferred_fk_violations();
+            if deferred_violations.total() > 0 {
                 vtab_rollback_all(connection)?;
                 if let Some(mv_store) = mv_store.as_ref() {
                     if let Some(tx_id) = connection.get_mv_tx_id() {
@@ -5431,10 +5433,8 @@ pub fn op_transaction_inner(
                     } else if statement_writes_db && in_explicit_txn {
                         if !state.has_stmt_transaction {
                             state.has_stmt_transaction = true;
-                            state.fk_deferred_violations_when_stmt_started.store(
-                                connection.fk_deferred_violations.load(Ordering::Acquire),
-                                Ordering::SeqCst,
-                            );
+                            state.fk_deferred_violations_when_stmt_started =
+                                connection.deferred_fk_violations();
                             state.clear_fk_immediate_violations();
                         }
                         if let Some(mv_store) = mv_store.as_ref() {
@@ -5814,7 +5814,7 @@ pub fn op_savepoint(
             conn.with_savepoint_schema_snapshot(
                 |main_schema_snapshot, temp_schema_snapshot, staged_schema_snapshot| {
                     let starts_transaction = conn.auto_commit.load(Ordering::SeqCst);
-                    let deferred_fk_violations = conn.get_deferred_foreign_key_violations();
+                    let deferred_fk_violations = conn.deferred_fk_violations();
 
                     if let Some(mv_store) = mv_store.as_ref() {
                         let tx_id = if let Some(tx_id) = conn.get_mv_tx_id() {
@@ -5990,8 +5990,7 @@ pub fn op_savepoint(
                 &conn,
                 SavepointMirror::Rollback(name),
             )?;
-            conn.fk_deferred_violations
-                .store(deferred_fk_snapshot, Ordering::Release);
+            conn.restore_deferred_fk_violations(deferred_fk_snapshot);
 
             // Restore all in-memory schemas (main, temp, attached) from the
             // frame's snapshot. The mirror call above rolled back on-disk
@@ -6055,7 +6054,7 @@ fn check_deferred_fk_on_commit(conn: &Connection) -> Result<()> {
     if !conn.foreign_keys_enabled() {
         return Ok(());
     }
-    if conn.get_deferred_foreign_key_violations() > 0 {
+    if conn.deferred_fk_violations().total() > 0 {
         return Err(LimboError::ForeignKeyConstraint(
             "FOREIGN KEY constraint failed".into(),
         ));
@@ -18638,12 +18637,9 @@ pub fn op_fk_counter(
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(FkCounter { count, deferred }, insn);
-    if *deferred {
-        // Transaction-level counter: add/subtract for deferred FKs.
-        connection.increment_deferred_foreign_key_violations(count.delta());
-    } else {
-        state.count_fk_immediate(count, |state, info| {
+    load_insn!(FkCounter { count, counter }, insn);
+    match counter {
+        FkCounterKind::Statement => state.count_fk_immediate(count, |state, info| {
             build_constraint_violation_error(
                 program,
                 state,
@@ -18651,7 +18647,10 @@ pub fn op_fk_counter(
                 SQLITE_CONSTRAINT_FOREIGNKEY,
                 "FOREIGN KEY constraint failed",
             )
-        });
+        }),
+        FkCounterKind::Transaction(counter) => {
+            connection.add_deferred_fk_violations(*counter, count.delta())
+        }
     }
 
     state.pc += 1;
@@ -18665,27 +18664,15 @@ pub fn op_fk_if_zero(
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(
-        FkIfZero {
-            deferred,
-            target_pc,
-        },
-        insn
-    );
-    let fk_enabled = connection.foreign_keys_enabled();
-
-    // Jump if any:
-    // Foreign keys are disabled globally
-    // p1 is true AND deferred constraint counter is zero
-    // p1 is false AND deferred constraint counter is non-zero
-    if !fk_enabled {
+    load_insn!(FkIfZero { counter, target_pc }, insn);
+    // Jump when foreign keys are off, or when the counter is zero.
+    if !connection.foreign_keys_enabled() {
         state.pc = target_pc.as_offset_int();
         return Ok(InsnFunctionStepResult::Step);
     }
-    let v = if *deferred {
-        connection.get_deferred_foreign_key_violations()
-    } else {
-        state.get_fk_immediate_violations_during_stmt()
+    let v = match counter {
+        FkCounterKind::Statement => state.get_fk_immediate_violations_during_stmt(),
+        FkCounterKind::Transaction(counter) => connection.deferred_fk_violation_count(*counter),
     };
 
     state.pc = if v == 0 {
@@ -18709,7 +18696,7 @@ pub fn op_fk_check(
         return Ok(InsnFunctionStepResult::Step);
     }
     if *deferred {
-        if connection.get_deferred_foreign_key_violations() > 0 {
+        if connection.deferred_fk_violations().total() > 0 {
             return Err(LimboError::ForeignKeyConstraint(
                 "FOREIGN KEY constraint failed".to_string(),
             )
