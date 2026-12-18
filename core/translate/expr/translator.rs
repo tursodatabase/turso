@@ -339,7 +339,7 @@ fn translate_expr_by_kind(
             crate::bail_parse_error!("DEFAULT is only valid in INSERT VALUES");
         }
         ast::Expr::Array { .. } => {
-            unreachable!("only a dialect that types writes Array, and its typer replaces it")
+            unreachable!("only a typed dialect writes Array, and its typer replaces it")
         }
     }
 }

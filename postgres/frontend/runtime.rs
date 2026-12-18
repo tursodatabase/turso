@@ -1464,7 +1464,7 @@ mod tests {
         )
         .unwrap_err();
         let LimboError::Dialect(error) = error else {
-            panic!("{error:?} is not an error of the dialect");
+            panic!("{error:?} is not a dialect error");
         };
         assert_eq!(error.code, "0A000");
     }

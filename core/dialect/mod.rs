@@ -99,7 +99,7 @@ impl StoredTable {
         match self {
             Self::Table(table) => *table,
             Self::Wait => crate::turso_assert_unreachable!(
-                "a table waits for the state of the dialect, which the schema has"
+                "the dialect's state is loaded, so no table waits for it"
             ),
         }
     }

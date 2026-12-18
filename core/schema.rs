@@ -5625,7 +5625,7 @@ impl BTreeTable {
             crate::dialect::StoredRewrite::Text(sql) => self.dialect_sql = Some(sql.into()),
             crate::dialect::StoredRewrite::Unchanged => {}
             crate::dialect::StoredRewrite::ByEngine => crate::turso_assert_unreachable!(
-                "the dialect wrote the text that a table holds as the text of the dialect"
+                "a table with dialect text was rewritten as engine text"
             ),
         }
         Ok(())
