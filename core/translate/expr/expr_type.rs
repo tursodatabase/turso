@@ -550,7 +550,7 @@ pub(crate) fn column_type(column: &Column, is_strict: bool) -> ExprType {
         // A BLOB column of a STRICT table holds only blobs. In other tables it
         // may hold any value, as may an ANY column.
         ExprType::Builtin(BuiltinType::Blob)
-    } else if column.is_array() {
+    } else if column.array_dimensions() > 0 {
         // An array column stores blobs, so its affinity says nothing about its
         // elements; the declared element type does.
         ExprType::Builtin(builtin_type_of_affinity(Affinity::affinity(&column.ty_str)))

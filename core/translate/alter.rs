@@ -360,7 +360,7 @@ fn emit_column_constraints_validation(
     let check_constraints = column_checks(column, constraints);
 
     let virtual_column_check = if table.is_strict && column.is_virtual_generated() {
-        if column.is_engine_array() {
+        if column.is_array() {
             Some(VirtualColumnCheck::Store)
         } else {
             match column.strict_type(&table.name)? {
@@ -3096,8 +3096,8 @@ fn emit_strict_column_conversion(
     let original_column = original_table
         .columns()
         .get(column_index)
-        .filter(|column| column.is_engine_array());
-    if original_column.is_some() && !rewritten_table.columns()[column_index].is_engine_array() {
+        .filter(|column| column.is_array());
+    if original_column.is_some() && !rewritten_table.columns()[column_index].is_array() {
         crate::translate::expr::assert_engine_arrays(resolver);
         program.emit_insn(Insn::ArrayDecode {
             reg: layout.to_register(start_reg, column_index),
