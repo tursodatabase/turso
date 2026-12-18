@@ -1,7 +1,7 @@
 // Translated from PostgreSQL 18.4, src/backend/parser/parse_oper.c. See licenses/postgres-license.md.
 
-//! Operators: which pg_operator row an operator name is for the types of
-//! its operands, and the node that runs it.
+//! Port of parse_oper.c: picks the pg_operator row of an operator from its operand types,
+//! and builds the node that runs it.
 
 use turso_ast::{CollationId, Expr, FunctionId, OperatorId, OperatorName, TypeId, Typed};
 use turso_pg_catalog::errcodes;
@@ -18,8 +18,7 @@ use crate::typing::oids::*;
 use crate::typing::typer::{Parse, Typer};
 
 impl Typer {
-    /// `binary_oper_exact`: the operator with exactly these operand types.
-    /// An operand of type unknown takes the type of the other operand.
+    /// Port of `binary_oper_exact`. An untyped operand takes the other operand's type.
     fn binary_oper_exact(&self, opname: QualifiedName<'_>, arg1: Oid, arg2: Oid) -> Result<Oid> {
         let (mut arg1, mut arg2) = (arg1, arg2);
         let mut was_unknown = false;
@@ -35,8 +34,7 @@ impl Typer {
             return Ok(result);
         }
         if was_unknown {
-            // An operator on the base type of a domain serves too, because
-            // the domain converts to its base type for nothing.
+            // An operator on the domain's base type works too, because the conversion is free.
             let basetype = self.get_base_type(arg1)?;
             if basetype != arg1 {
                 let result =
@@ -49,8 +47,7 @@ impl Typer {
         Ok(INVALID_OID)
     }
 
-    /// `oper_select_candidate`: the best of `candidates` for the operand
-    /// types `input_typeids`.
+    /// Port of `oper_select_candidate`.
     fn oper_select_candidate(
         &self,
         input_typeids: &[Oid],
@@ -69,8 +66,7 @@ impl Typer {
         }
     }
 
-    /// `oper`: the infix operator `opname` for operands of types `ltype_id`
-    /// and `rtype_id`. With `no_error`, None for no such operator.
+    /// Port of `oper`. With `no_error`, None when there is no such operator.
     pub(super) fn oper(
         &self,
         opname: QualifiedName<'_>,
@@ -80,8 +76,7 @@ impl Typer {
     ) -> Result<Option<OperatorRow>> {
         let (mut ltype_id, mut rtype_id) = (ltype_id, rtype_id);
         let mut fdresult = FuncDetailCode::NotFound;
-        // A schema that does not exist fails before any search
-        // (make_oper_cache_key).
+        // A missing schema fails before any search.
         if let Some(schema) = opname.schema {
             lookup_explicit_namespace(&*self.catalog, &*self.env, schema)?;
         }
@@ -90,7 +85,6 @@ impl Typer {
             let clist =
                 opername_get_candidates(&*self.catalog, &*self.env, &self.path, opname, 'b')?;
             if !clist.is_empty() {
-                // An operand with no type takes the type of the other one.
                 if rtype_id == INVALID_OID {
                     rtype_id = ltype_id;
                 } else if ltype_id == INVALID_OID {
@@ -110,8 +104,7 @@ impl Typer {
         Ok(tup)
     }
 
-    /// The operator that `oper` finds for `=` with operands of types `ltype`
-    /// and `rtype` in the search path, or None when it finds none.
+    /// The `=` that `oper` finds for `ltype` and `rtype`, or None.
     fn equality_operator(&self, ltype: Oid, rtype: Oid) -> Result<Option<Oid>> {
         let name = QualifiedName {
             schema: None,
@@ -120,7 +113,7 @@ impl Typer {
         Ok(self.oper(name, ltype, rtype, true)?.map(|row| row.oid))
     }
 
-    /// `left_oper`: the prefix operator `op` for an operand of type `arg`.
+    /// Port of `left_oper`.
     pub(super) fn left_oper(
         &self,
         op: QualifiedName<'_>,
@@ -136,8 +129,7 @@ impl Typer {
             let mut clist =
                 opername_get_candidates(&*self.catalog, &*self.env, &self.path, op, 'l')?;
             if !clist.is_empty() {
-                // The candidates have the operand in the second position.
-                // The functions that choose among them read the first.
+                // The candidates have the operand second. The selection code reads the first.
                 for candidate in &mut clist {
                     candidate.args[0] = candidate.args[1];
                 }
@@ -155,8 +147,7 @@ impl Typer {
         Ok(tup)
     }
 
-    /// `op_signature_string`: an operator with its operand types, for a
-    /// message.
+    /// Port of `op_signature_string`.
     fn op_signature_string(&self, op: QualifiedName<'_>, arg1: Oid, arg2: Oid) -> Result<String> {
         let mut argbuf = String::new();
         if oid_is_valid(arg1) {
@@ -169,8 +160,7 @@ impl Typer {
         Ok(argbuf)
     }
 
-    /// `op_error`: the error for an operator that `oper` or `left_oper` did
-    /// not find.
+    /// Port of `op_error`.
     fn op_error(
         &self,
         op: QualifiedName<'_>,
@@ -204,7 +194,7 @@ impl Typer {
         })
     }
 
-    /// The error of `make_op` for an operator with no function.
+    /// The `make_op` error for an operator with no function.
     fn shell_operator_error(
         &self,
         opname: QualifiedName<'_>,
@@ -221,9 +211,7 @@ impl Typer {
 }
 
 impl Parse<'_> {
-    /// `make_op`: the node of the operator `opname` on `ltree` and `rtree`,
-    /// or on `rtree` alone for a prefix operator. Converts the operands to
-    /// the types of the operator that it chooses.
+    /// Port of `make_op`. `ltree` is None for a prefix operator.
     pub(super) fn make_op(
         &mut self,
         opname: &OperatorName,
@@ -252,8 +240,6 @@ impl Parse<'_> {
         if !oid_is_valid(tup.oprcode) {
             return Err(self.shell_operator_error(opname, &tup)?);
         }
-        // The operands of a polymorphic operator must agree, and they give
-        // the type of the result.
         let rettype = self.enforce_generic_type_consistency(
             &actual_arg_types,
             &mut declared_arg_types,
@@ -261,10 +247,8 @@ impl Parse<'_> {
         )?;
         self.make_fn_arguments(&mut args, &actual_arg_types, &declared_arg_types)?;
         if self.get_func_retset(tup.oprcode)? {
-            // FIXME(pg-srf): PostgreSQL marks the OpExpr with opretset and
-            // checks where the call is (check_srf_call_placement). The typed
-            // operator node cannot return a set. No operator of pg_catalog
-            // returns one.
+            // FIXME(pg-srf): the typed operator node cannot return a set. No pg_catalog
+            // operator returns one.
             return Err(Error::unsupported(
                 "an operator that returns a set is not supported",
             ));
@@ -280,8 +264,7 @@ impl Parse<'_> {
         }))
     }
 
-    /// `make_scalar_array_op`: the node of `ltree opname ANY (rtree)`, or
-    /// ALL with `use_or` false. `rtree` is an array.
+    /// Port of `make_scalar_array_op`: `ltree opname ANY (rtree)`, or ALL with `use_or` false.
     pub(super) fn make_scalar_array_op(
         &mut self,
         opname: &OperatorName,
@@ -292,8 +275,7 @@ impl Parse<'_> {
         let opname = operator_name(opname);
         let ltype_id = self.expr_type(&ltree)?;
         let atype_id = self.expr_type(&rtree)?;
-        // The operator is chosen for the element type of the array. An
-        // unknown constant on the right is an unknown element.
+        // Pick the operator for the element type. An untyped constant is an untyped element.
         let rtype_id = if atype_id == UNKNOWNOID {
             UNKNOWNOID
         } else {
@@ -332,10 +314,7 @@ impl Parse<'_> {
                 "op ANY/ALL (array) requires operator not to return a set",
             ));
         }
-        // The right operand is converted as an array of the type that the
-        // operator takes on its right.
         let res_atype_id = if is_polymorphic_type(declared_arg_types[1]) {
-            // The array is of the right type already.
             atype_id
         } else {
             let res_atype_id = self.get_array_type(declared_arg_types[1]);
@@ -367,7 +346,6 @@ impl Parse<'_> {
     }
 }
 
-/// The name of an operator in the form that the searches take.
 fn operator_name(name: &OperatorName) -> QualifiedName<'_> {
     QualifiedName {
         schema: name.schema.as_deref(),

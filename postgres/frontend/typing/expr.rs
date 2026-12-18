@@ -1,12 +1,9 @@
 // Translated from PostgreSQL 18.4, src/backend/parser/parse_expr.c. See licenses/postgres-license.md.
 
-//! The type decisions of each kind of expression node (`transformExpr`).
+//! Port of parse_expr.c: the type rules of each kind of expression node.
 //!
-//! PostgreSQL transforms an expression from the top: each `transform`
-//! function transforms the children of its node and then types the node.
-//! Name binding of the engine walks the other way and gives the typer one
-//! node whose children are typed, so each function here is the part of a
-//! `transform` function that follows the transformation of the children.
+//! The binder calls the typer on a node after its children are typed. So each function here
+//! is the part of a PostgreSQL `transform*` function that runs after the children.
 
 use turso_ast::typed::{BooleanTest, SqlValueFunction};
 use turso_ast::{
@@ -26,22 +23,16 @@ use crate::typing::nodes::{
 use crate::typing::oids::*;
 use crate::typing::typer::Parse;
 
-/// The comparison of the columns of a subquery with the left side of an
-/// ANY, ALL or IN (`SubLink.testexpr`).
+/// The comparisons of `lhs op ANY/ALL/IN (subquery)` with the subquery's columns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SubLinkTest {
-    /// One comparison for each column of the subquery, in the order of the
-    /// columns. Its right side reads the value of the column as a
-    /// [Typed::CaseTest].
+    /// One comparison per column. The right side reads the column as a [Typed::CaseTest].
     pub(super) columns: Vec<Expr>,
-    /// How the comparisons of several columns give one result: true when
-    /// one comparison that is true is enough (OR, for `<>`), false when all
-    /// must be true (AND, for `=`).
+    /// True: one true comparison is enough (OR, for `<>`). False: all must be true (AND).
     pub(super) any_column: bool,
 }
 
-/// What an operator means in the btree operator families that hold it
-/// (`CompareType`). The order is the order of PostgreSQL's values.
+/// What an operator means in a btree operator family. Ordered as PostgreSQL's `CompareType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum CompareType {
     Lt = 1,
@@ -53,7 +44,7 @@ enum CompareType {
 }
 
 impl Parse<'_> {
-    /// `transformExprRecurse` for one node whose children are typed.
+    /// Port of `transformExprRecurse` for one node whose children are typed.
     pub(super) fn transform_expr(&mut self, node: &mut Expr) -> Result<()> {
         if matches!(
             node,
@@ -71,8 +62,7 @@ impl Parse<'_> {
         match expr {
             Expr::Literal(literal) => self.make_const(&literal),
             Expr::Parameter(parameter) => self.make_param(&parameter),
-            // A column has the type of its table. A typed node is done.
-            // DEFAULT gets its type from the column that it is assigned to.
+            // DEFAULT gets its type later, from the column that it is assigned to.
             Expr::Column { .. } | Expr::Typed(_) | Expr::Default => Ok(expr),
             Expr::SubqueryResult {
                 subquery_id,
@@ -106,18 +96,14 @@ impl Parse<'_> {
                 query_type: SubqueryType::Array { .. },
                 ..
             } => self.transform_array_sublink(subquery_id, expr),
-            // EXISTS is a boolean, and a subquery that gives one value has
-            // the type of the column that it reads. Name binding checks the
-            // number of columns of the subquery.
+            // EXISTS is boolean, and a scalar subquery has the type of its column.
             Expr::SubqueryResult { lhs: None, .. } => Ok(expr),
-            // Parentheses around one expression only group.
             Expr::Parenthesized(mut exprs) if exprs.len() == 1 => {
                 Ok(*exprs.pop().expect("the list has one expression"))
             }
             Expr::Qualified(_, column) if column.as_str() == "*" => {
-                // FIXME(pg-composite): `t.*` in an expression is a whole-row
-                // Var of the row type of the table. The typed tree has no
-                // node for a whole row.
+                // FIXME(pg-composite): `t.*` in an expression is a whole-row value. A typed node
+                // for a whole row replaces this refusal.
                 Err(Error::unsupported(
                     "a reference to a whole row is not supported",
                 ))
@@ -192,11 +178,8 @@ impl Parse<'_> {
                 right,
             } => {
                 if matches!(right, Expr::SubqueryResult { .. } | Expr::Subquery(_)) {
-                    // FIXME(pg-typer-contract): `left op ANY (subquery)` is
-                    // a SubLink with the comparison of each column
-                    // ([Parse::sublink_test]). The node of the engine for
-                    // the result of a subquery has no place for the
-                    // comparison, and it reads one value of the subquery.
+                    // FIXME(pg-typer-contract): `op ANY (subquery)` compares each column.
+                    // The engine's subquery node has no place for that. Such a node replaces this.
                     return Err(Error::unsupported(
                         "a comparison with ANY or ALL of a subquery is not supported",
                     ));
@@ -241,8 +224,6 @@ impl Parse<'_> {
                     ));
                 }
                 // Without a cast, a row has the type record.
-                // transformRowExpr: a cast can give the row another type
-                // and form later.
                 Ok(typed(Typed::Row {
                     args,
                     ty: TypeId(RECORDOID),
@@ -258,10 +239,8 @@ impl Parse<'_> {
                 self.transform_container_subscripts(base, indices)
             }
             Unresolved::SqlSyntaxCall(mut call) => {
-                // With inlining of SQL functions on, the binder can have put
-                // the body of the function in place of the call. The form
-                // only tells a printer how to show the call, and a printer
-                // reads a tree with inlining off.
+                // The binder can inline a SQL function's body here. Printers read the
+                // tree with inlining off, so mark the call as SQL syntax.
                 if let Expr::Typed(typed) = &mut call {
                     if let Typed::Func { format, .. } = &mut **typed {
                         *format = CoercionForm::SqlSyntax;
@@ -275,9 +254,7 @@ impl Parse<'_> {
         }
     }
 
-    /// The ARRAY_SUBLINK case of `transformSubLink`, and the type that
-    /// `exprType` gives the SubLink: the array type over the type of the one
-    /// column of the subquery.
+    /// Port of the ARRAY_SUBLINK case of `transformSubLink`. Gives an array of the column type.
     fn transform_array_sublink(
         &mut self,
         subquery_id: ast::TableInternalId,
@@ -304,12 +281,11 @@ impl Parse<'_> {
         Ok(typed(Typed::ArraySubLink {
             subquery,
             ty: TypeId(array_type),
-            // assign_expr_collations sets it.
             collation: CollationId::NONE,
         }))
     }
 
-    /// `transformAExprOp`.
+    /// Port of `transformAExprOp`.
     fn transform_a_expr_op(
         &mut self,
         name: &OperatorName,
@@ -325,12 +301,9 @@ impl Parse<'_> {
                         ..
                     }
                 ) {
-                    // FIXME(pg-row-compare): `(a, b) = (SELECT ...)` is a
-                    // SubLink of the kind ROWCOMPARE in PostgreSQL, which
-                    // compares the row with every column of the subquery.
-                    // The node of the engine reads one column of the
-                    // subquery. A subquery node that carries the comparison
-                    // of each column replaces this.
+                    // FIXME(pg-row-compare): `(a, b) = (SELECT ...)` compares the row with every
+                    // column. The engine's subquery node reads one column. A subquery node that
+                    // carries a comparison per column replaces this.
                     return Err(Error::unsupported(
                         "the comparison of a row with a subquery is not supported",
                     ));
@@ -344,11 +317,8 @@ impl Parse<'_> {
         self.make_op(name, lexpr, rexpr)
     }
 
-    /// The part of `transformSubLink` for `lhs IN (subquery)`, which the
-    /// grammar writes as `lhs = ANY (subquery)`: chooses the `=` operator
-    /// that compares `lhs` with each column of the subquery. Gives `lhs`
-    /// converted for the comparison, and the comparison of each column with
-    /// the conversion of the column.
+    /// Port of the `lhs IN (subquery)` part of `transformSubLink`.
+    /// Returns `lhs` converted for `=`, and the comparison of each column.
     fn transform_in_subquery(
         &mut self,
         subquery_id: ast::TableInternalId,
@@ -356,15 +326,12 @@ impl Parse<'_> {
     ) -> Result<(Expr, Vec<InColumnTest>)> {
         let columns = self.cx.subquery_columns(subquery_id);
         let is_row = is_row_expr(&lhs);
-        // The test reports a wrong number of columns first, as PostgreSQL.
+        // Report a wrong column count first, as PostgreSQL does.
         let test = self.sublink_test(&OperatorName::unqualified("="), lhs, &columns)?;
         if is_row {
-            // FIXME(pg-row-compare): `(a, b) IN (SELECT ...)` is a SubLink of
-            // the kind ANY that compares each field of the row with one
-            // column of the subquery. The node of the engine keeps the left
-            // side as one typed value, and the typed tree has no row value
-            // that the engine can read field by field. A row node that the
-            // engine reads so replaces this refusal.
+            // FIXME(pg-row-compare): `(a, b) IN (SELECT ...)` compares each field with one
+            // column. The engine keeps the left side as one value and cannot read a row
+            // field by field. A row node that the engine can read replaces this.
             return Err(Error::unsupported(
                 "IN of a row with a subquery is not supported",
             ));
@@ -395,16 +362,14 @@ impl Parse<'_> {
         ))
     }
 
-    /// `transformAExprDistinct`: IS DISTINCT FROM, or IS NOT DISTINCT FROM
-    /// with `not_distinct`.
+    /// Port of `transformAExprDistinct`.
     fn transform_a_expr_distinct(
         &mut self,
         lexpr: Expr,
         rexpr: Expr,
         not_distinct: bool,
     ) -> Result<Expr> {
-        // A comparison with the constant NULL is a null test. The standard
-        // says so, and the test needs no equality operator.
+        // Comparing with a NULL constant is a null test, as the standard says.
         if expr_is_null_constant(&rexpr) {
             return Ok(make_nulltest_from_distinct(lexpr, not_distinct));
         }
@@ -417,7 +382,6 @@ impl Parse<'_> {
         } else {
             self.make_distinct_op(&opname, lexpr, rexpr)?
         };
-        // IS NOT DISTINCT FROM is the negation.
         Ok(if not_distinct {
             make_not(result)
         } else {
@@ -425,8 +389,7 @@ impl Parse<'_> {
         })
     }
 
-    /// `make_distinct_op`: the DistinctExpr of `ltree IS DISTINCT FROM
-    /// rtree`, which runs the `=` operator of the operands.
+    /// Port of `make_distinct_op`.
     fn make_distinct_op(
         &mut self,
         opname: &OperatorName,
@@ -450,8 +413,7 @@ impl Parse<'_> {
         }))
     }
 
-    /// `make_row_distinct_op`: two rows are distinct when a pair of their
-    /// fields is distinct.
+    /// Port of `make_row_distinct_op`: rows are distinct when one pair of fields is.
     fn make_row_distinct_op(
         &mut self,
         opname: &OperatorName,
@@ -472,12 +434,10 @@ impl Parse<'_> {
                 Some(result) => make_bool_expr(true, result, cmp),
             });
         }
-        // Two rows of no fields are not distinct.
         Ok(result.unwrap_or_else(|| make_bool_const(false)))
     }
 
-    /// `make_row_comparison_op`: the comparison of two rows, field by
-    /// field. `largs` and `rargs` are the fields.
+    /// Port of `make_row_comparison_op`.
     fn make_row_comparison_op(
         &mut self,
         opname: &OperatorName,
@@ -489,8 +449,7 @@ impl Parse<'_> {
             return Ok(opexprs.remove(0));
         }
         let cmptype = cmptype.expect("several columns have a common comparison type");
-        // `=` is true when every pair is equal, and `<>` when one pair is
-        // not.
+        // `=` needs every pair equal. `<>` needs one pair not equal.
         let or = match cmptype {
             CompareType::Eq => false,
             CompareType::Ne => true,
@@ -503,9 +462,8 @@ impl Parse<'_> {
         Ok(opexprs.fold(first, |result, cmp| make_bool_expr(or, result, cmp)))
     }
 
-    /// The first part of `make_row_comparison_op`: the comparison of each
-    /// pair of fields, and for more than one pair what the operator means in
-    /// the btree operator families that hold all of the chosen operators.
+    /// The first part of `make_row_comparison_op`: the comparison of each pair of fields,
+    /// and for several pairs what the operators mean in their btree operator families.
     fn row_comparison_columns(
         &mut self,
         opname: &OperatorName,
@@ -548,8 +506,7 @@ impl Parse<'_> {
         if nopers == 1 {
             return Ok((opexprs, None));
         }
-        // The operators must mean the same in btree operator families:
-        // all `=`, all `<>`, or all the same inequality.
+        // All operators must mean the same: all `=`, all `<>`, or all the same inequality.
         let mut cmptypes: Option<Vec<CompareType>> = None;
         for cmp in &opexprs {
             let Some(Typed::Op { operator, .. }) = as_typed(cmp) else {
@@ -576,13 +533,10 @@ impl Parse<'_> {
         Ok((opexprs, Some(cmptype)))
     }
 
-    /// `get_op_index_interpretation`: what the operator `opno` means in the
-    /// btree operator families that hold it. An operator that is in none
-    /// and whose negator is the equality of one means `<>`.
+    /// Port of `get_op_index_interpretation`.
     fn get_op_index_interpretation(&self, opno: Oid) -> Result<Vec<CompareType>> {
         let mut result = Vec::new();
         for amop in self.catalog.amops_of_operator(opno) {
-            // Only a btree index orders its keys.
             if amop.amopmethod != BTREE_AM_OID {
                 continue;
             }
@@ -608,8 +562,7 @@ impl Parse<'_> {
         Ok(result)
     }
 
-    /// `transformAExprNullIf`: NULLIF runs the `=` operator of its
-    /// arguments and has the type of the first one.
+    /// Port of `transformAExprNullIf`.
     fn transform_a_expr_null_if(&mut self, lexpr: Expr, rexpr: Expr) -> Result<Expr> {
         let opname = OperatorName::unqualified("=");
         let (operator, function, left, right, result) =
@@ -620,8 +573,6 @@ impl Parse<'_> {
                 "NULLIF requires = operator to yield boolean",
             ));
         }
-        // The result is the first argument after its conversion for the
-        // operator.
         let result = dialect_type(self.expr_type(&left)?, self.expr_typmod(&left)?);
         Ok(typed(Typed::NullIf {
             operator,
@@ -634,25 +585,20 @@ impl Parse<'_> {
         }))
     }
 
-    /// `transformAExprIn`: `lexpr IN (rexprs)`, or NOT IN with `not`.
+    /// Port of `transformAExprIn`.
     fn transform_a_expr_in(&mut self, lexpr: Expr, not: bool, rexprs: Vec<Expr>) -> Result<Expr> {
-        // The grammar names IN `=` and NOT IN `<>`.
         let opname = OperatorName::unqualified(if not { "<>" } else { "=" });
         let use_or = !not;
         let mut lexpr = lexpr;
 
-        // The items that read no column of the query become one array, so
-        // that the list is compared with one ScalarArrayOpExpr. An item
-        // that reads a column is compared alone, so that the planner can
-        // use an index for it.
+        // Constant items go into one array and one ScalarArrayOpExpr. An item that reads a
+        // column is compared alone, so the planner can use an index for it.
         let has_var: Vec<bool> = rexprs.iter().map(contain_vars_of_level).collect();
         let nonvars = has_var.iter().filter(|has_var| !**has_var).count();
 
         let mut result: Option<Expr> = None;
         let mut rest = rexprs;
         if nonvars > 1 {
-            // The array needs a common type for the left side and all the
-            // items, and that type needs an array type.
             let mut all_types = vec![self.expr_type(&lexpr)?];
             for (rexpr, has_var) in rest.iter().zip(&has_var) {
                 if !has_var {
@@ -660,12 +606,10 @@ impl Parse<'_> {
                 }
             }
             let mut scalar_type = self.select_common_type(&all_types, None)?;
-            // The type must accept every input; a type of the right
-            // category can still accept none of them.
+            // A type of the right category can still fail to accept every input.
             if oid_is_valid(scalar_type) && !self.verify_common_type(scalar_type, &all_types)? {
                 scalar_type = INVALID_OID;
             }
-            // A row type has no ScalarArrayOpExpr.
             let array_type = if oid_is_valid(scalar_type) && scalar_type != RECORDOID {
                 self.get_array_type(scalar_type)
             } else {
@@ -689,15 +633,13 @@ impl Parse<'_> {
                     collation: CollationId::NONE,
                 });
                 result = Some(self.make_scalar_array_op(&opname, use_or, lexpr.clone(), newa)?);
-                // PostgreSQL gives the left side itself to the array
-                // comparison, and a parameter with no type takes its type
-                // there, in the node. The comparisons below copy that node.
+                // PostgreSQL types an untyped parameter inside the array comparison's node.
+                // The comparisons below copy that node, so give them the new type.
                 self.refresh_coerced_param(&mut lexpr);
                 rest = rvars;
             }
         }
 
-        // The other items are compared one by one.
         for rexpr in rest {
             let cmp = if is_row_expr(&lexpr) && is_row_expr(&rexpr) {
                 let largs = row_args(lexpr.clone());
@@ -711,13 +653,11 @@ impl Parse<'_> {
                 Some(result) => make_bool_expr(use_or, result, cmp),
             });
         }
-        // The grammar gives IN at least one item.
         result.ok_or_else(|| Error::internal("IN with an empty list"))
     }
 
-    /// `transformAExprBetween`. PostgreSQL writes BETWEEN as comparisons
-    /// that it then transforms, so it transforms each operand once for each
-    /// comparison that reads it.
+    /// Port of `transformAExprBetween`.
+    /// Each operand is typed once per comparison that reads it, as in PostgreSQL.
     fn transform_a_expr_between(
         &mut self,
         aexpr: &Expr,
@@ -726,14 +666,12 @@ impl Parse<'_> {
         bexpr: &Expr,
         cexpr: &Expr,
     ) -> Result<Expr> {
-        // BETWEEN is `a >= b AND a <= c`, and NOT BETWEEN is
-        // `a < b OR a > c`.
+        // BETWEEN is `a >= b AND a <= c`. NOT BETWEEN is `a < b OR a > c`.
         let inner_or = not;
         let sub1 = self.between_pair(aexpr, not, bexpr, cexpr)?;
         if !symmetric {
             return Ok(sub1);
         }
-        // SYMMETRIC accepts the bounds in the other order too.
         let outer = if inner_or { "AND" } else { "OR" };
         let sub1 = self.coerce_to_boolean(sub1, outer)?;
         let sub2 = self.between_pair(aexpr, not, cexpr, bexpr)?;
@@ -741,8 +679,7 @@ impl Parse<'_> {
         Ok(make_bool_expr(!inner_or, sub1, sub2))
     }
 
-    /// One pair of comparisons of BETWEEN: `a >= low AND a <= high`, or
-    /// `a < low OR a > high` with `not`.
+    /// `a >= low AND a <= high`, or `a < low OR a > high` with `not`.
     fn between_pair(&mut self, aexpr: &Expr, not: bool, low: &Expr, high: &Expr) -> Result<Expr> {
         let (first, second, name) = if not {
             ("<", ">", "OR")
@@ -756,23 +693,17 @@ impl Parse<'_> {
         Ok(make_bool_expr(not, cmp1, cmp2))
     }
 
-    /// One comparison of BETWEEN on copies of its operands.
     fn between_comparison(&mut self, opname: &str, left: &Expr, right: &Expr) -> Result<Expr> {
-        // PostgreSQL transforms the operand again for this comparison. The
-        // result differs from the typed operand only in a parameter that an
-        // earlier comparison gave a type: its node has that type now.
-        // FIXME(pg-typer-hooks): a call inside the operand that PostgreSQL
-        // would resolve again with the type of the parameter keeps the
-        // function of its first resolution. Typing the syntax of the operand
-        // again replaces this.
+        // FIXME(pg-typer-hooks): PostgreSQL types the operand again here. A call inside it
+        // keeps its first resolution, even if a parameter now has a type. Typing the
+        // operand's syntax again replaces this.
         let (mut left, mut right) = (left.clone(), right.clone());
         self.refresh_params(&mut left);
         self.refresh_params(&mut right);
         self.transform_a_expr_op(&OperatorName::unqualified(opname), Some(left), right)
     }
 
-    /// Gives each parameter node of `expr` that has no type the type that
-    /// the statement found for the parameter since the node was made.
+    /// Gives each untyped parameter node the type that the statement found for it since.
     fn refresh_params(&self, expr: &mut Expr) {
         self.refresh_coerced_param(expr);
         let mut visit = |child: &mut Expr| -> Result<()> {
@@ -782,8 +713,7 @@ impl Parse<'_> {
         for_each_child_mut(expr, &mut visit).expect("the visitor does not fail");
     }
 
-    /// [Parse::refresh_params] for the nodes that `coerce_type` changes in
-    /// place: a parameter, also under COLLATE.
+    /// [Parse::refresh_params] for a parameter that `coerce_type` changes in place.
     fn refresh_coerced_param(&self, expr: &mut Expr) {
         let Expr::Typed(node) = expr else {
             return;
@@ -806,33 +736,21 @@ impl Parse<'_> {
         }
     }
 
-    /// `transformBoolExpr` for AND and OR.
+    /// Port of `transformBoolExpr` for AND and OR.
     fn transform_bool_expr(&mut self, or: bool, left: Expr, right: Expr) -> Result<Expr> {
         let opname = if or { "OR" } else { "AND" };
         let left = self.coerce_to_boolean(left, opname)?;
         let right = self.coerce_to_boolean(right, opname)?;
-        // PostgreSQL simplifies the arms of AND and OR from left to right
-        // when it plans the statement (simplify_or_arguments and
-        // simplify_and_arguments in clauses.c): after a constant TRUE of OR
-        // or a constant FALSE of AND, it drops the other arms and never
-        // computes them. The arm on the right has its types, so the errors
-        // of typing it come first, as in PostgreSQL.
-        //
-        // FIXME(pg-const-fold): PostgreSQL also folds each call of an
-        // immutable function with constant arguments before it looks at
-        // the arm (eval_const_expressions), so `1 = 1 OR x` drops x and
-        // `1/0 = 1 OR true` fails when the statement is planned. Here only
-        // a written TRUE or FALSE on the left drops the arm on the right.
-        // Folding calls needs the typer to run functions when it plans.
+        // After TRUE OR or FALSE AND, drop the right arm, as PostgreSQL's planner does.
+        // FIXME(pg-const-fold): PostgreSQL also folds immutable calls first, so `1 = 1 OR x`
+        // drops x. Here only a literal TRUE or FALSE does.
         if constant_bool(&left) == Some(or) && can_drop_arm(&right) {
             return Ok(left);
         }
         Ok(make_bool_expr(or, left, right))
     }
 
-    /// The NullTest case of `transformExprRecurse`: a null test of a row
-    /// tests each field. The argument can have any type, so it is not
-    /// converted.
+    /// Port of the NullTest case of `transformExprRecurse`. A row tests each field.
     fn transform_null_test(&mut self, arg: Expr, is_null: bool) -> Result<Expr> {
         if self.type_is_rowtype(self.expr_type(&arg)?)? {
             return Ok(typed(Typed::RowNullTest { arg, is_null }));
@@ -844,7 +762,7 @@ impl Parse<'_> {
         })
     }
 
-    /// `transformCaseExpr`.
+    /// Port of `transformCaseExpr`.
     fn transform_case_expr(
         &mut self,
         arg: Option<Expr>,
@@ -855,14 +773,11 @@ impl Parse<'_> {
         let mut placeholder = None;
         if let Some(test) = arg.take() {
             let mut test = test;
-            // A test value with no type is text, as a string would be, so
-            // that each `=` has an operand with a type.
+            // An untyped test value is text, so each `=` has a typed operand.
             if self.expr_type(&test)? == UNKNOWNOID {
                 test = self.coerce_to_common_type(test, TEXTOID, "CASE")?;
             }
-            // The comparisons read the value as a placeholder, which must
-            // have the collation of the value. So the value gets its
-            // collations now.
+            // The comparisons read the value through a placeholder, which needs its collation.
             self.assign_expr_collations(&mut test)?;
             placeholder = Some(Typed::CaseTest {
                 ty: dialect_type(self.expr_type(&test)?, self.expr_typmod(&test)?),
@@ -874,7 +789,6 @@ impl Parse<'_> {
         let mut newargs = Vec::with_capacity(whens.len());
         let mut results = Vec::with_capacity(whens.len());
         for (warg, wresult) in whens {
-            // `CASE x WHEN y` is `CASE WHEN x = y`.
             let condition = match &placeholder {
                 Some(placeholder) => self.transform_a_expr_op(
                     &OperatorName::unqualified("="),
@@ -887,12 +801,10 @@ impl Parse<'_> {
             results.push(wresult);
         }
 
-        // No ELSE is ELSE NULL.
         let defresult =
             defresult.unwrap_or_else(|| make_const(UNKNOWNOID, -1, INVALID_OID, Datum::Null));
 
-        // The ELSE result is the first input of the common type, so that an
-        // unknown-type ELSE does not decide it.
+        // ELSE goes first, so that an untyped ELSE does not decide the type.
         let mut resulttypes = vec![self.expr_type(&defresult)?];
         for result in &results {
             resulttypes.push(self.expr_type(result)?);
@@ -914,10 +826,8 @@ impl Parse<'_> {
         }))
     }
 
-    /// `transformArrayExpr`: `ARRAY[elements]`. With `array_type`, the
-    /// array is the operand of a cast to that type, and each element is cast
-    /// to `element_type` with `typmod`. An element that is an `ARRAY[]` of
-    /// the syntax is a sub-array and takes the same types.
+    /// Port of `transformArrayExpr`. With `array_type`, the array is cast to that type, and
+    /// each element is cast to `element_type`. A nested `ARRAY[]` gets the same types.
     // The AST holds the elements of an array in this form.
     #[allow(clippy::vec_box)]
     fn transform_array_expr(
@@ -940,9 +850,7 @@ impl Parse<'_> {
                     newe
                 }
                 newe => {
-                    // An element of an array type is a sub-array too. The
-                    // types int2vector and oidvector are arrays that are
-                    // used as scalars.
+                    // int2vector and oidvector are arrays that are used as scalars.
                     if !multidims {
                         let newetype = self.expr_type(&newe)?;
                         if newetype != INT2VECTOROID
@@ -961,7 +869,6 @@ impl Parse<'_> {
         let coerce_type;
         let coerce_hard;
         if oid_is_valid(array_type) {
-            // The cast gives the type, and each element is cast to it.
             assert!(oid_is_valid(element_type));
             coerce_type = if multidims { array_type } else { element_type };
             coerce_hard = true;
@@ -975,7 +882,6 @@ impl Parse<'_> {
                     "Explicitly cast to the desired type, for example ARRAY[]::integer[].",
                 ));
             }
-            // The elements give the type.
             let mut types = Vec::with_capacity(newelems.len());
             for newe in &newelems {
                 types.push(self.expr_type(newe)?);
@@ -1047,9 +953,7 @@ impl Parse<'_> {
         }))
     }
 
-    /// The common part of `transformCoalesceExpr` and `transformMinMaxExpr`:
-    /// the common type of `args`, and `args` converted to it. `name` names
-    /// the construct in an error.
+    /// The shared part of `transformCoalesceExpr` and `transformMinMaxExpr`.
     fn coerce_to_common(&mut self, name: &str, args: Vec<Expr>) -> Result<(Oid, Vec<Expr>)> {
         let mut types = Vec::with_capacity(args.len());
         for arg in &args {
@@ -1063,9 +967,8 @@ impl Parse<'_> {
         Ok((common, newcoercedargs))
     }
 
-    /// `transformMinMaxExpr`. PostgreSQL finds the comparison function of
-    /// the type when the executor starts (ExecInitExprRec); the typed node
-    /// names it, so the lookup and its error are here.
+    /// Port of `transformMinMaxExpr`. Also looks up the comparison function, which
+    /// PostgreSQL does in the executor, because the typed node names it.
     fn transform_min_max_expr(&mut self, greatest: bool, args: Vec<Expr>) -> Result<Expr> {
         let funcname = if greatest { "GREATEST" } else { "LEAST" };
         let (minmaxtype, args) = self.coerce_to_common(funcname, args)?;
@@ -1090,13 +993,11 @@ impl Parse<'_> {
         }))
     }
 
-    /// `transformTypeCast`: `CAST(arg AS type_name)`. `arg` is typed, or is
-    /// an `ARRAY[]` of the syntax whose elements are typed.
+    /// Port of `transformTypeCast`. `arg` is typed, or is an `ARRAY[]` with typed elements.
     fn transform_type_cast(&mut self, arg: Expr, type_name: &ast::Type) -> Result<Expr> {
         let (target_type, target_typmod) = self.typename_type_id_and_mod(type_name)?;
-        // An ARRAY[] that is cast to an array type gets the element type of
-        // the cast for its elements, and not their common type: an array of
-        // constants with no type needs it, and so does an empty array.
+        // A cast `ARRAY[]` takes the cast's element type, not the common type. Needed for
+        // untyped constants and for an empty array.
         let expr = match arg {
             Expr::Array { elements } => {
                 let mut target_base_typmod = target_typmod;
@@ -1137,11 +1038,10 @@ impl Parse<'_> {
         }
     }
 
-    /// `transformCollateClause`: `arg COLLATE collname`.
+    /// Port of `transformCollateClause`.
     fn transform_collate_clause(&mut self, arg: Expr, collname: &ast::Name) -> Result<Expr> {
         let argtype = self.expr_type(&arg)?;
-        // A constant with no type takes the collation too: it becomes a
-        // string.
+        // An untyped constant becomes a string, so it accepts COLLATE too.
         if !self.type_is_collatable(argtype) && argtype != UNKNOWNOID {
             return Err(Error::new(
                 errcodes::ERRCODE_DATATYPE_MISMATCH,
@@ -1151,8 +1051,8 @@ impl Parse<'_> {
                 ),
             ));
         }
-        // FIXME(pg-search-path): the collation name has no schema in the
-        // AST, so it is searched in the search path.
+        // FIXME(pg-search-path): the AST has no schema for a collation name, so
+        // search the search path.
         let coll_oid = get_collation_oid(
             &*self.catalog,
             &*self.env,
@@ -1167,10 +1067,8 @@ impl Parse<'_> {
         }))
     }
 
-    /// The part of `transformSubLink` for ANY, ALL and IN: the comparison
-    /// of `lefthand` with the columns of the subquery. `lefthand` is typed;
-    /// a row compares each of its fields with one column. Each comparison
-    /// has its collations.
+    /// The ANY, ALL and IN part of `transformSubLink`: compares `lefthand` with the
+    /// subquery's columns. A row compares each field with one column.
     pub(super) fn sublink_test(
         &mut self,
         opname: &OperatorName,
@@ -1182,8 +1080,7 @@ impl Parse<'_> {
         } else {
             vec![lefthand]
         };
-        // The value of each column, as PostgreSQL's Param of the kind
-        // PARAM_SUBLINK.
+        // Each column's value, as PostgreSQL's PARAM_SUBLINK.
         let right_list: Vec<Expr> = columns
             .iter()
             .map(|column| {
@@ -1223,7 +1120,7 @@ impl Parse<'_> {
     }
 }
 
-/// `transformSQLValueFunction`.
+/// Port of `transformSQLValueFunction`.
 fn transform_sql_value_function(
     function: SqlValueFunction,
     precision: Option<i32>,
@@ -1255,8 +1152,7 @@ fn transform_sql_value_function(
                     ),
                 ));
             }
-            // PostgreSQL warns that it reduces a larger precision. The
-            // typer has no way to give a warning.
+            // PostgreSQL warns here. The typer cannot give a warning.
             typmod.min(MAX_TIME_PRECISION)
         }
         (Some(_), None) => {
@@ -1271,14 +1167,12 @@ fn transform_sql_value_function(
     }))
 }
 
-/// The largest precision of a time or timestamp value
-/// (`MAX_TIME_PRECISION` and `MAX_TIMESTAMP_PRECISION`).
+/// `MAX_TIME_PRECISION` and `MAX_TIMESTAMP_PRECISION`.
 const MAX_TIME_PRECISION: i32 = 6;
 
-/// `exprIsNullConstant`: whether the statement writes the constant NULL.
-// FIXME(pg-typer-hooks): PostgreSQL tests the syntax node. The typer gets
-// the typed node, where `NULL::unknown` and `NULL` are the same constant. A
-// test in name binding before it types the operand replaces this.
+/// Port of `exprIsNullConstant`.
+// FIXME(pg-typer-hooks): PostgreSQL tests the syntax, where `NULL::unknown` differs
+// from `NULL`. A test in the binder before typing replaces this.
 fn expr_is_null_constant(arg: &Expr) -> bool {
     matches!(
         as_typed(arg),
@@ -1290,8 +1184,7 @@ fn expr_is_null_constant(arg: &Expr) -> bool {
     )
 }
 
-/// `make_nulltest_from_distinct`: `arg IS DISTINCT FROM NULL` is
-/// `arg IS NOT NULL`. The test is of the whole value, also for a row.
+/// Port of `make_nulltest_from_distinct`. Tests the whole value, also for a row.
 fn make_nulltest_from_distinct(arg: Expr, not_distinct: bool) -> Expr {
     if not_distinct {
         Expr::IsNull(Box::new(arg))
@@ -1300,12 +1193,10 @@ fn make_nulltest_from_distinct(arg: Expr, not_distinct: bool) -> Expr {
     }
 }
 
-/// `IsA(node, RowExpr)`.
 fn is_row_expr(expr: &Expr) -> bool {
     matches!(as_typed(expr), Some(Typed::Row { .. }))
 }
 
-/// The fields of a RowExpr.
 fn row_args(expr: Expr) -> Vec<Expr> {
     let Expr::Typed(node) = expr else {
         unreachable!("the caller checked that the node is a RowExpr");
@@ -1316,7 +1207,7 @@ fn row_args(expr: Expr) -> Vec<Expr> {
     args
 }
 
-/// The parts of the OpExpr of an infix operator that `make_op` made.
+/// The parts of an infix operator's OpExpr from `make_op`.
 fn op_parts(expr: Expr) -> (OperatorId, FunctionId, Expr, Expr, Oid) {
     let Expr::Typed(node) = expr else {
         unreachable!("make_op makes an operator node");
@@ -1336,13 +1227,9 @@ fn op_parts(expr: Expr) -> (OperatorId, FunctionId, Expr, Expr, Oid) {
     (operator, function, left, right, result.0)
 }
 
-/// `contain_vars_of_level(node, 0)`: whether `expr` reads a column of the
-/// query that it is in.
-// FIXME(pg-typer-contract): the typing context does not say which query a
-// column belongs to, nor whether a subquery reads a column of this query.
-// So a column of an outer query and every subquery count as reading a
-// column. The only effect is on the form of an IN list: such an item is
-// compared alone and not in the array.
+/// Port of `contain_vars_of_level(node, 0)`.
+// FIXME(pg-typer-contract): the typer cannot tell outer columns or subqueries apart,
+// so they count as columns. Only the form of an IN list changes.
 fn contain_vars_of_level(expr: &Expr) -> bool {
     if matches!(expr, Expr::Column { .. } | Expr::SubqueryResult { .. }) {
         return true;
@@ -1354,16 +1241,12 @@ fn contain_vars_of_level(expr: &Expr) -> bool {
     found
 }
 
-/// The refusal of a row comparison with `<`, `<=`, `>` or `>=`.
 fn row_compare_unsupported() -> Error {
-    // FIXME(pg-row-compare): PostgreSQL writes a RowCompareExpr with the
-    // operator and the btree operator family of each pair of fields. The
-    // typed tree has no RowCompareExpr node.
+    // FIXME(pg-row-compare): needs a typed RowCompareExpr node.
     Error::unsupported("row comparisons with <, <=, > and >= are not supported")
 }
 
-/// The value of `expr` when it is a constant of type boolean that is not
-/// NULL.
+/// The value of a non-NULL boolean constant.
 fn constant_bool(expr: &Expr) -> Option<bool> {
     match as_typed(expr)? {
         Typed::Const {
@@ -1375,10 +1258,8 @@ fn constant_bool(expr: &Expr) -> Option<bool> {
     }
 }
 
-/// Whether the arm `expr` of AND or OR can be dropped from the typed tree.
-/// The engine planned each subquery, aggregate and window call that it
-/// bound, and gave each parameter a type at its first use, so an arm with
-/// one of them stays.
+/// Whether an AND or OR arm can be dropped. An arm with a subquery, aggregate,
+/// window call or parameter stays, because the binder already planned or typed it.
 fn can_drop_arm(expr: &Expr) -> bool {
     match expr {
         Expr::Typed(node) => {

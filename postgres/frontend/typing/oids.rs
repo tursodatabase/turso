@@ -1,6 +1,5 @@
-//! The oids that PostgreSQL's parse analysis names in its code
-//! (`pg_type_d.h`, `pg_collation_d.h`, `pg_am_d.h`, `pg_operator_d.h`,
-//! `fmgroids.h`). A test checks each of them against the catalog rows.
+//! The oids that PostgreSQL's parse analysis names in its code. A test checks each one
+//! against the catalog.
 
 use crate::typing::catalog::Oid;
 
@@ -77,7 +76,7 @@ pub(super) const F_HASH_RECORD: Oid = 6192;
 
 /// `pg_type.typcategory` of the string types.
 pub(super) const TYPCATEGORY_STRING: char = 'S';
-/// The category of no type: the start value of a search.
+/// No category: the start value of a search.
 pub(super) const TYPCATEGORY_INVALID: char = '\0';
 
 pub(super) const TYPTYPE_BASE: char = 'b';
@@ -262,8 +261,8 @@ mod tests {
         }
     }
 
-    /// The catalog trait has no pg_am lookup, so this test finds each access
-    /// method by what its default operator class of int4 holds.
+    /// The catalog has no pg_am lookup, so find each access method through int4's
+    /// default operator classes.
     #[test]
     fn access_method_oids_name_btree_and_hash() {
         let int4_family = |method| {

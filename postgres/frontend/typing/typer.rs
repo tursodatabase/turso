@@ -1,11 +1,10 @@
 // Translated from PostgreSQL 18.4, src/backend/parser/parse_param.c and src/backend/nodes/nodeFuncs.c. See licenses/postgres-license.md.
 
-//! The typer and the state of one statement.
+//! The typer and the typing state of one statement.
 //!
-//! [Typer] holds what every statement shares: the catalog, the environment
-//! and the search path. [StatementTyper] adds the types of the parameters of
-//! one statement (`ParseState` with the variable-parameter hooks of
-//! `parse_param.c`).
+//! [Typer] holds what all statements share: the catalog, the environment and the search path.
+//! [StatementTyper] adds one statement's parameter types (`ParseState` with the hooks of
+//! parse_param.c).
 
 use std::ops::Deref;
 use std::sync::Arc;
@@ -20,8 +19,7 @@ use crate::typing::namespace::SearchPath;
 use crate::typing::nodes::{self, dialect_type, typed};
 use crate::typing::oids::*;
 
-/// Types expressions by the rules of PostgreSQL's parse analysis. It owns
-/// its catalog and its environment, so a statement can keep a copy of it.
+/// Types expressions by PostgreSQL's parse analysis rules.
 #[derive(Clone)]
 pub(crate) struct Typer {
     pub(super) catalog: Arc<dyn Catalog>,
@@ -38,7 +36,6 @@ impl Typer {
         Self { catalog, env, path }
     }
 
-    /// This typer with the search path `path`.
     fn searching(&self, path: SearchPath) -> Self {
         Self {
             path,
@@ -46,15 +43,12 @@ impl Typer {
         }
     }
 
-    /// `TypeIsVisible`: whether the name of the type `typid` without its
-    /// schema finds this type through the search path of this typer.
+    /// Port of `TypeIsVisible`.
     fn type_is_visible(&self, typid: Oid) -> Result<bool> {
         crate::typing::namespace::type_is_visible(&*self.catalog, &self.path, typid)
     }
 
-    /// Starts the typing of one statement. The statement owns a copy of
-    /// the typer, so it does not borrow this one. The node of a parameter
-    /// has its declared type, when the statement declares one.
+    /// Returns the typer for one statement.
     pub(super) fn statement(&self) -> StatementTyper {
         StatementTyper {
             typer: self.clone(),
@@ -63,9 +57,8 @@ impl Typer {
     }
 }
 
-/// The types of the parameters of a statement (`VarParamState`). A type of
-/// 0 is a parameter that the statement has not used, and `unknown` is one
-/// that no use has given a type.
+/// The parameter types of a statement (`VarParamState`). 0 means unused, and
+/// `unknown` means no use has typed it yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Params {
     pub(super) types: Vec<Oid>,
@@ -78,7 +71,7 @@ pub(crate) struct StatementTyper {
 }
 
 impl StatementTyper {
-    /// The state for one call of a hook.
+    /// The state for one hook call.
     pub(super) fn parse<'p>(&'p mut self, cx: &'p dyn BoundTypes) -> Parse<'p> {
         Parse {
             typer: &self.typer,
@@ -88,9 +81,8 @@ impl StatementTyper {
     }
 }
 
-/// What the functions of parse analysis take as `ParseState *pstate`: the
-/// typer, the parameter types of the statement, and the columns that the
-/// expression can read.
+/// What PostgreSQL passes as `ParseState *pstate`: the typer, the parameter types, and the
+/// columns that the expression can read.
 pub(super) struct Parse<'p> {
     typer: &'p Typer,
     pub(super) params: &'p mut Params,
@@ -121,31 +113,17 @@ impl Parse<'_> {
         nodes::expr_collation(self.cx, expr)
     }
 
-    /// `variable_paramref_hook`: the node of a parameter that the statement
-    /// writes. A parameter that the statement did not declare starts with
-    /// the type unknown.
-    // FIXME(pg-fixed-params): PostgreSQL analyzes a simple query with
-    // parse_analyze_fixedparams and no parameters, so fixed_paramref_hook
-    // refuses `SELECT $1` with 42P02 "there is no parameter $1", at the
-    // first Param that it transforms. Here every statement uses the
-    // variable hook, because the typer does not know whether the statement
-    // came from a simple query: `SELECT $1` gives NULL and `SELECT 1 + $2`
-    // gives 42P18. A count of fixed parameters in Params, 0 for a simple
-    // query, that the frontend passes through the statement typer of core,
-    // replaces this hook for such a statement. A check after prepare in the
-    // server is not a replacement: it would name another parameter and
-    // report another error first.
+    /// Port of `variable_paramref_hook`. An undeclared parameter starts as unknown.
+    // FIXME(pg-fixed-params): PostgreSQL refuses `SELECT $1` in a simple query with 42P02.
+    // The typer cannot tell a simple query, so every statement uses the variable hook.
     pub(super) fn make_param(&mut self, parameter: &Parameter) -> Result<Expr> {
         if let ParameterKind::CallerColumn {
             dialect_type: Some(ty),
             ..
         } = parameter.kind
         {
-            // A key value that the statement of a foreign key gives its
-            // action. PostgreSQL prepares the query of the action with
-            // fixed parameters of the types of the parent key columns
-            // (ri_PlanCheck), and fixed_paramref_hook gives each Param its
-            // type with no modifier and the collation of the type.
+            // A key value that a foreign key passes to its action. PostgreSQL types it as a fixed
+            // parameter: the key column's type, no typmod, the type's collation.
             return Ok(typed(Typed::Param {
                 parameter: parameter.clone(),
                 ty: dialect_type(ty.id.0, -1),
@@ -153,10 +131,8 @@ impl Parse<'_> {
             }));
         }
         if let ParameterKind::CallerColumn { .. } = parameter.kind {
-            // FIXME(pg-triggers): a NEW or OLD column of a trigger is a Var of
-            // the row in PostgreSQL (PL/pgSQL passes it as a parameter with a
-            // type). The typer has no type for this parameter kind. A typing
-            // context that gives the type of a caller column replaces this.
+            // FIXME(pg-triggers): NEW and OLD columns of a trigger have no type here. A typing
+            // context that gives the caller column's type replaces this.
             return Err(Error::unsupported(
                 "a column of the row of a trigger is not supported",
             ));
@@ -169,8 +145,7 @@ impl Parse<'_> {
                 format!("there is no parameter ${paramno}"),
             ));
         }
-        // The Parse message and PREPARE give only the oid of the type of a
-        // parameter, so a declared parameter has no type modifier.
+        // The Parse message and PREPARE give only a type oid, so there is no typmod.
         let declared = match &parameter.kind {
             ParameterKind::Declared(ty) => Some(self.typename_type_id_and_mod(ty)?.0),
             _ => None,
@@ -187,7 +162,6 @@ impl Parse<'_> {
             );
             *pptype = declared;
         }
-        // A parameter that was not seen before starts as unknown.
         if *pptype == INVALID_OID {
             *pptype = UNKNOWNOID;
         }
@@ -199,8 +173,7 @@ impl Parse<'_> {
         }))
     }
 
-    /// `variable_coerce_param_hook`: gives the parameter `node`, which has
-    /// the type unknown, the type that this use of it wants.
+    /// Port of `variable_coerce_param_hook`: an unknown parameter takes this use's type.
     pub(super) fn coerce_unknown_param(&mut self, node: Expr, target_type_id: Oid) -> Result<Expr> {
         let Expr::Typed(param) = node else {
             unreachable!("the caller checked that the node is a Param");
@@ -217,10 +190,8 @@ impl Parse<'_> {
         }
         let known = self.params.types[paramno - 1];
         if known == UNKNOWNOID {
-            // This use gives the parameter its type.
             self.params.types[paramno - 1] = target_type_id;
         } else if known != target_type_id {
-            // An earlier use gave it a different type.
             return Err(Error::new(
                 errcodes::ERRCODE_AMBIGUOUS_PARAMETER,
                 format!("inconsistent types deduced for parameter ${paramno}"),
@@ -231,8 +202,7 @@ impl Parse<'_> {
                 self.format_type_be(target_type_id)?
             )));
         }
-        // The modifier stays -1: nothing makes the value of a parameter
-        // conform to a modifier, so a length conversion must run.
+        // The typmod stays -1, so a length conversion still runs.
         Ok(typed(Typed::Param {
             parameter,
             ty: dialect_type(target_type_id, -1),
@@ -240,16 +210,14 @@ impl Parse<'_> {
         }))
     }
 
-    /// Fails with 0A000 when the function `funcid` has no implementation in
-    /// the engine. The typer writes a node that calls a function only after
-    /// this check.
+    /// Fails with 0A000 when the engine has no code for `funcid`.
+    /// Call it before writing a node that calls the function.
     pub(super) fn require_implementation(&self, funcid: Oid) -> Result<()> {
         self.typer.require_implementation(funcid)
     }
 }
 
 impl Typer {
-    /// See [Parse::require_implementation].
     fn require_implementation(&self, funcid: Oid) -> Result<()> {
         if self.env.has_implementation(funcid) {
             return Ok(());
@@ -261,7 +229,7 @@ impl Typer {
         )))
     }
 
-    /// `func_signature_string` without argument names: `name(type, type)`.
+    /// Port of `func_signature_string` without argument names: `name(type, type)`.
     pub(super) fn func_signature_string(&self, funcname: &str, argtypes: &[Oid]) -> Result<String> {
         let mut signature = format!("{funcname}(");
         for (index, argtype) in argtypes.iter().enumerate() {
@@ -279,8 +247,8 @@ impl Typer {
 mod tests {
     use super::*;
 
-    /// The dialect of the engine is shared between threads and holds a
-    /// typer. A statement keeps its typer in a box that borrows nothing.
+    /// The engine shares its dialect, which holds a typer, between threads.
+    /// A statement keeps its typer in a box that borrows nothing.
     #[test]
     fn the_engine_can_keep_the_typers() {
         fn shared<T: Send + Sync + 'static>() {}
