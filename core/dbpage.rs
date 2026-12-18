@@ -9,7 +9,7 @@ use turso_ext::{
     ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode,
 };
 
-pub const DBPAGE_TABLE_NAME: &str = "sqlite_dbpage";
+pub(crate) const DBPAGE_TABLE_NAME: &str = "sqlite_dbpage";
 
 #[derive(Debug)]
 pub struct DbPageTable;
@@ -114,7 +114,7 @@ impl InternalVirtualTable for DbPageTable {
     }
 }
 
-pub struct DbPageCursor {
+struct DbPageCursor {
     pager: Arc<Pager>,
     pgno: i64,
     mx_pgno: i64,

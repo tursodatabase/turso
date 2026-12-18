@@ -104,7 +104,7 @@ pub struct Ident {
 impl Ident {
     /// A name that the engine made up, which no name written by a user
     /// is compared with.
-    pub fn internal(name: String) -> Self {
+    pub(crate) fn internal(name: String) -> Self {
         Self::with_rules(name, SqliteIdentRules::get())
     }
 
@@ -117,7 +117,7 @@ impl Ident {
         &self.text
     }
 
-    pub fn rules(&self) -> &'static dyn IdentRules {
+    pub(crate) fn rules(&self) -> &'static dyn IdentRules {
         self.rules
     }
 

@@ -1165,7 +1165,7 @@ impl ProgramBuilder {
     /// Nesting level of this program: 0 for the program of a statement, and one
     /// more than the level of the parent program for a trigger or foreign key
     /// action program.
-    pub const fn subprogram_depth(&self) -> usize {
+    pub(crate) const fn subprogram_depth(&self) -> usize {
         self.subprogram_depth
     }
 

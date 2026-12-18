@@ -66,7 +66,7 @@ impl InternalVirtualTable for TursoTypesTable {
     }
 }
 
-pub struct TursoTypesCursor {
+struct TursoTypesCursor {
     conn: Arc<Connection>,
     /// Snapshot of type entries: (display_name, sql_string). A built-in type
     /// is written in Rust and has no SQL.

@@ -48,7 +48,7 @@ impl ProgressHandler {
         self.ops.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn is_enabled(&self) -> bool {
+    fn is_enabled(&self) -> bool {
         self.ops() != 0
     }
 

@@ -88,7 +88,7 @@ impl Parameters {
         index < self.next_index
     }
 
-    pub fn has_index(&self, index: NonZero<usize>) -> bool {
+    fn has_index(&self, index: NonZero<usize>) -> bool {
         self.present.get(index.get())
     }
 

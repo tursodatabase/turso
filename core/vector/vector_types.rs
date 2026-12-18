@@ -16,10 +16,10 @@ pub enum VectorType {
 
 #[derive(Debug)]
 pub struct Vector<'a> {
-    pub vector_type: VectorType,
-    pub dims: usize,
-    pub owned: Option<ValueBlob>,
-    pub refer: Option<&'a [u8]>,
+    pub(crate) vector_type: VectorType,
+    pub(super) dims: usize,
+    pub(super) owned: Option<ValueBlob>,
+    pub(super) refer: Option<&'a [u8]>,
 }
 
 #[derive(Debug)]
@@ -34,7 +34,7 @@ impl<'a> Vector<'a> {
     /// `dims` is the number of vector dimensions (only meaningful for Float1Bit/Float8 where
     /// it can't be inferred from data length alone; for other types it's set to 0 and
     /// computed later in from_data).
-    pub fn vector_type(blob: &[u8]) -> Result<(VectorType, usize, usize)> {
+    fn vector_type(blob: &[u8]) -> Result<(VectorType, usize, usize)> {
         // Even-sized blobs are always float32.
         if blob.len() % 2 == 0 {
             return Ok((VectorType::Float32Dense, blob.len(), 0));
@@ -116,7 +116,7 @@ impl<'a> Vector<'a> {
             ))),
         }
     }
-    pub fn from_f32(mut values_f32: Vec<f32>) -> Self {
+    pub(super) fn from_f32(mut values_f32: Vec<f32>) -> Self {
         let dims = values_f32.len();
         #[cfg(not(nightly))]
         let values = unsafe {
@@ -171,7 +171,7 @@ impl<'a> Vector<'a> {
         }
     }
     #[turso_macros::allocation_site(crate::alloc::VectorAllocationSite::SparseConstruction)]
-    pub fn from_f32_sparse(
+    pub(super) fn from_f32_sparse(
         dims: usize,
         mut values_f32: Vec<f32>,
         mut idx_u32: Vec<u32>,
@@ -227,7 +227,7 @@ impl<'a> Vector<'a> {
         n.div_ceil(4) * 4
     }
 
-    pub fn from_1bit(dims: usize, bits: ValueBlob) -> Self {
+    pub(super) fn from_1bit(dims: usize, bits: ValueBlob) -> Self {
         debug_assert!(bits.len() == dims.div_ceil(8));
         Self {
             vector_type: VectorType::Float1Bit,
@@ -238,7 +238,7 @@ impl<'a> Vector<'a> {
     }
 
     #[turso_macros::allocation_site(crate::alloc::VectorAllocationSite::Float8Construction)]
-    pub fn from_f8(
+    pub(super) fn from_f8(
         dims: usize,
         quantized: ValueBlob,
         alpha: f32,
@@ -266,7 +266,7 @@ impl<'a> Vector<'a> {
     }
 
     #[turso_macros::allocation_site(crate::alloc::VectorAllocationSite::IndexPayloadCopy)]
-    pub fn from_slice_owned(blob: &[u8]) -> Result<Vector<'static>> {
+    pub(crate) fn from_slice_owned(blob: &[u8]) -> Result<Vector<'static>> {
         Vector::from_vec(value_blob_from_slice(blob)?)
     }
 
@@ -405,7 +405,7 @@ impl<'a> Vector<'a> {
         }
     }
 
-    pub fn bin_len(&self) -> usize {
+    pub(super) fn bin_len(&self) -> usize {
         let owned = self.owned.as_ref().map(|x| x.len());
         let refer = self.refer.as_ref().map(|x| x.len());
         owned
@@ -413,7 +413,7 @@ impl<'a> Vector<'a> {
             .expect("Vector invariant: exactly one of owned or refer must be Some")
     }
 
-    pub fn bin_data(&'a self) -> &'a [u8] {
+    pub(super) fn bin_data(&'a self) -> &'a [u8] {
         let owned = self.owned.as_deref();
         let refer = self.refer.as_ref().map(|&x| x);
         owned
@@ -421,7 +421,7 @@ impl<'a> Vector<'a> {
             .expect("Vector invariant: exactly one of owned or refer must be Some")
     }
 
-    pub fn bin_eject(self) -> std::result::Result<ValueBlob, TryReserveError> {
+    pub(super) fn bin_eject(self) -> std::result::Result<ValueBlob, TryReserveError> {
         match self.owned {
             Some(owned) => Ok(owned),
             None => value_blob_from_slice(
@@ -437,7 +437,7 @@ impl<'a> Vector<'a> {
     /// as a `&[f32]` slice. This is only valid if:
     /// - The buffer is correctly aligned for `f32`
     /// - The length of the buffer is exactly `dims * size_of::<f32>()`
-    pub fn as_f32_slice(&self) -> &[f32] {
+    pub(super) fn as_f32_slice(&self) -> &[f32] {
         turso_debug_assert!(self.vector_type == VectorType::Float32Dense);
         if self.dims == 0 {
             return &[];
@@ -466,7 +466,7 @@ impl<'a> Vector<'a> {
     /// as a `&[f64]` slice. This is only valid if:
     /// - The buffer is correctly aligned for `f64`
     /// - The length of the buffer is exactly `dims * size_of::<f64>()`
-    pub fn as_f64_slice(&self) -> &[f64] {
+    pub(super) fn as_f64_slice(&self) -> &[f64] {
         turso_debug_assert!(self.vector_type == VectorType::Float64Dense);
         if self.dims == 0 {
             return &[];
@@ -489,7 +489,7 @@ impl<'a> Vector<'a> {
         unsafe { std::slice::from_raw_parts(ptr as *const f64, self.dims) }
     }
 
-    pub fn as_f32_sparse(&self) -> VectorSparse<'_, f32> {
+    pub(crate) fn as_f32_sparse(&self) -> VectorSparse<'_, f32> {
         turso_debug_assert!(self.vector_type == VectorType::Float32Sparse);
         let ptr = self.bin_data().as_ptr();
         let align = std::mem::align_of::<f32>();
@@ -507,7 +507,7 @@ impl<'a> Vector<'a> {
 
     /// Returns the raw bit-packed bytes for a Float1Bit vector.
     /// Bit `i` is at byte `i/8`, position `i & 7`.
-    pub fn as_1bit_data(&self) -> &[u8] {
+    pub(super) fn as_1bit_data(&self) -> &[u8] {
         debug_assert!(self.vector_type == VectorType::Float1Bit);
         let data = self.bin_data();
         &data[..self.dims.div_ceil(8)]
@@ -515,7 +515,7 @@ impl<'a> Vector<'a> {
 
     /// Returns (quantized_bytes, alpha, shift) for a Float8 vector.
     /// Dequantization: `f_i = alpha * q_i + shift`
-    pub fn as_f8_data(&self) -> (&[u8], f32, f32) {
+    pub(super) fn as_f8_data(&self) -> (&[u8], f32, f32) {
         debug_assert!(self.vector_type == VectorType::Float8);
         let data = self.bin_data();
         let aligned = Self::align4(self.dims);

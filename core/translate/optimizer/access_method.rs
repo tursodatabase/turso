@@ -56,18 +56,18 @@ use crate::translate::planner::TableMask;
 /// Represents a way to access a table.
 pub struct AccessMethod {
     /// The estimated page and CPU work for this path.
-    pub cost: Cost,
+    pub(super) cost: Cost,
     /// Estimated rows produced per outer row before applying remaining filters.
-    pub estimated_rows_per_outer_row: f64,
+    pub(super) estimated_rows_per_outer_row: f64,
     /// WHERE-term indices already accounted for by this access path's row estimate.
-    pub consumed_where_terms: BitSet<usize>,
+    pub(super) consumed_where_terms: BitSet<usize>,
     /// Table-type specific access method details.
     pub params: AccessMethodParams,
 }
 
 /// Table‑specific details of how an [`AccessMethod`] operates.
 #[derive(Debug, Clone)]
-pub enum AccessMethodParams {
+pub(crate) enum AccessMethodParams {
     BTreeTable {
         /// The direction of iteration for the access method.
         /// Typically this is backwards only if it helps satisfy an [OrderTarget].
@@ -156,20 +156,20 @@ pub struct VirtualTableAccess {
     pub idx_str: Option<String>,
     /// Constraint descriptors passed to the virtual table’s `filter` method.
     /// Each corresponds to a column/operator pair from the WHERE clause.
-    pub constraints: Vec<ConstraintInfo>,
+    pub(super) constraints: Vec<ConstraintInfo>,
     /// Information returned by the virtual table's `best_index` method
     /// describing how each constraint will be used.
-    pub constraint_usages: Vec<ConstraintUsage>,
+    pub(super) constraint_usages: Vec<ConstraintUsage>,
 }
 
 /// Result of generic btree candidate selection before it is wrapped into a full
 /// [`AccessMethod`].
 pub(super) struct ChosenBtreeCandidate {
-    pub(super) iter_dir: IterationDirection,
+    iter_dir: IterationDirection,
     pub(super) index: Option<Arc<Index>>,
     pub(super) constraint_refs: SmallVec<[RangeConstraintRef; 2]>,
-    pub(super) base_row_count: RowCountEstimate,
-    pub(super) cost: Cost,
+    base_row_count: RowCountEstimate,
+    cost: Cost,
 }
 
 impl ChosenBtreeCandidate {
@@ -236,26 +236,26 @@ fn unique_key_order_needs_no_lookup(
 
 /// The inputs of the search for the best access method of one table at one
 /// place in a join order.
-pub(crate) struct AccessMethodSearch<'a, 'p> {
-    pub planning_context: &'a JoinPlanningContext<'p>,
+pub(super) struct AccessMethodSearch<'a, 'p> {
+    pub(super) planning_context: &'a JoinPlanningContext<'p>,
     /// The table to read. It is the last table of `join_order`.
-    pub rhs_table: &'a JoinedTable,
+    pub(super) rhs_table: &'a JoinedTable,
     /// The constraints of `rhs_table`. They give positions in the WHERE terms
     /// of `planning_context`.
-    pub rhs_constraints: &'a TableConstraints,
+    pub(super) rhs_constraints: &'a TableConstraints,
     /// The tables joined before `rhs_table`.
-    pub lhs_mask: &'a TableMask,
+    pub(super) lhs_mask: &'a TableMask,
     /// The join order up to `rhs_table`.
-    pub join_order: &'a [JoinOrderMember],
+    pub(super) join_order: &'a [JoinOrderMember],
     /// The WHERE terms that can run after `rhs_table` and not before it, each
     /// with its number of steps.
-    pub ready_where: &'a [(usize, usize)],
+    pub(super) ready_where: &'a [(usize, usize)],
     /// The number of rows that the tables of `lhs_mask` give.
-    pub input_cardinality: f64,
-    pub table_rows: TableRows,
+    pub(super) input_cardinality: f64,
+    pub(super) table_rows: TableRows,
     /// The parts of the multi-index planning that the join order search keeps
     /// for `rhs_table`, or `None` to do them again.
-    pub multi_index_work: Option<&'a MultiIndexTableWork<'p>>,
+    pub(super) multi_index_work: Option<&'a MultiIndexTableWork<'p>>,
 }
 
 impl AccessMethodSearch<'_, '_> {
@@ -824,7 +824,7 @@ impl AccessMethodSearch<'_, '_> {
     }
 
     /// Return the best [AccessMethod] for a given join order.
-    pub fn find_best_access_method(&self) -> Result<Option<AccessMethod>> {
+    pub(super) fn find_best_access_method(&self) -> Result<Option<AccessMethod>> {
         match &self.rhs_table.table {
             Table::BTree(_) => self.find_best_access_method_for_btree(),
             Table::Virtual(vtab) => self.find_best_access_method_for_vtab(vtab),
@@ -1566,7 +1566,7 @@ fn find_hash_join_keys(
 /// - Probe phase: Looking up each probe row in the hash table (one scan of probe table)
 /// - Match phase: Visiting matching rows and scanning unmatched build rows
 /// - Memory pressure: Additional IO cost if the hash table spills to disk
-pub fn estimate_hash_join_cost(
+pub(super) fn estimate_hash_join_cost(
     build_cardinality: f64,
     probe_cardinality: f64,
     rows_visited: f64,
@@ -1618,7 +1618,7 @@ pub fn estimate_hash_join_cost(
 
 /// Try to create a hash join access method for joining two tables.
 #[expect(clippy::too_many_arguments)]
-pub fn try_hash_join_access_method(
+pub(super) fn try_hash_join_access_method(
     build_table: &JoinedTable,
     probe_table: &JoinedTable,
     build_table_idx: usize,

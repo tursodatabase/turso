@@ -101,7 +101,7 @@ fn rowid_update_info(
 }
 
 #[instrument(skip_all, level = Level::DEBUG)]
-pub fn emit_program_for_update(
+pub(super) fn emit_program_for_update(
     connection: &Arc<Connection>,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
@@ -1054,7 +1054,7 @@ fn emit_deferred_notnull_checks<'a>(
 /// The source of the new value of each column of a table with `column_count`
 /// columns. `set_values` gives the column index and the expression of each
 /// SET item, and `table_references` has the tables the expressions read.
-pub(crate) fn set_value_sources<'e>(
+pub(in crate::translate) fn set_value_sources<'e>(
     column_count: usize,
     table_references: &TableReferences,
     set_values: impl Iterator<Item = (usize, &'e ast::Expr)>,

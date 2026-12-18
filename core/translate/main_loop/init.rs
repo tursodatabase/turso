@@ -6,7 +6,7 @@ use crate::translate::emitter::delete::indexes_written_by_delete;
 use crate::translate::expr_context::ExprContext;
 use compact_str::CompactString;
 
-pub fn init_distinct(
+pub(crate) fn init_distinct(
     program: &mut ProgramBuilder,
     plan: &SelectPlan,
     resolver: &Resolver,
@@ -25,10 +25,10 @@ pub fn init_distinct(
 /// hash tables. Also emits condition checks for any WHERE clause terms that need to be evaluated
 /// before the loop (e.g. those that reference only tables that are on the outermost level of the
 /// join order).
-pub struct InitLoop;
+pub(crate) struct InitLoop;
 impl InitLoop {
     #[expect(clippy::too_many_arguments)]
-    pub fn emit<'a>(
+    pub(in crate::translate) fn emit<'a>(
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx<'a>,
         tables: &TableReferences,

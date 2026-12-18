@@ -176,7 +176,7 @@ impl StatementTimes {
 /// of its identity columns, as in `/* turso_identity 0:always 2:default */ `.
 // FIXME: temporary. Remove the marker once the real PostgreSQL catalog is
 // adopted (pedrocarlo is working on it) and stores the identity kind itself.
-pub const IDENTITY_TABLE_SQL_MARKER: &str = "/* turso_identity";
+const IDENTITY_TABLE_SQL_MARKER: &str = "/* turso_identity";
 
 impl dyn Dialect {
     /// The schema a database of this dialect has before its objects are

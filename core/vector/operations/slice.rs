@@ -6,7 +6,11 @@ use crate::{
 };
 
 #[turso_macros::allocation_site(crate::alloc::VectorAllocationSite::Slice)]
-pub fn vector_slice(vector: &Vector, start: usize, end: usize) -> Result<Vector<'static>> {
+pub(in crate::vector) fn vector_slice(
+    vector: &Vector,
+    start: usize,
+    end: usize,
+) -> Result<Vector<'static>> {
     if start > end {
         return Err(LimboError::InvalidArgument(
             "start index must not be greater than end index".into(),

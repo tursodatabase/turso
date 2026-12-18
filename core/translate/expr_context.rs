@@ -69,7 +69,7 @@ impl<'a, 'schema> ExprContext<'a, 'schema> {
     /// The context of an expression stored in the schema, such as a generated
     /// column or an index expression of `table`, whose columns are bound to
     /// [crate::ast::TableInternalId::SELF_TABLE].
-    pub(crate) fn over_schema_table(
+    pub(super) fn over_schema_table(
         table: &'a BTreeTable,
         resolver: &'a Resolver<'schema>,
         refuse_timestamp_with_timestamptz: bool,
@@ -85,7 +85,7 @@ impl<'a, 'schema> ExprContext<'a, 'schema> {
     }
 
     /// Whether this expression may compare a timestamp with a timestamptz.
-    pub(crate) fn compares_timestamp_with_timestamptz(&self) -> bool {
+    pub(super) fn compares_timestamp_with_timestamptz(&self) -> bool {
         !self
             .schema_table
             .is_some_and(|schema| schema.refuse_timestamp_with_timestamptz)
@@ -102,7 +102,7 @@ impl<'a, 'schema> ExprContext<'a, 'schema> {
 
     /// What `type_of` needs to know the type of an expression here, such as
     /// the custom type of a column.
-    pub(crate) fn type_env(&self) -> TypeEnv<'_> {
+    pub(super) fn type_env(&self) -> TypeEnv<'_> {
         if let Some(schema) = &self.schema_table {
             return TypeEnv::over_table(
                 schema.table,
@@ -114,7 +114,7 @@ impl<'a, 'schema> ExprContext<'a, 'schema> {
         TypeEnv::new(self.tables.tables, self.resolver)
     }
 
-    pub(crate) fn catalog(&self) -> &CatalogContext<'schema> {
+    pub(super) fn catalog(&self) -> &CatalogContext<'schema> {
         &self.resolver.catalog
     }
 

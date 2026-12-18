@@ -140,7 +140,7 @@ pub(super) fn plan_filters(
 /// A check that each row a statement writes must pass, or the statement
 /// fails.
 #[derive(Debug, Clone)]
-pub(crate) struct RowCheck {
+pub(super) struct RowCheck {
     condition: Condition,
     /// The condition is a USING condition checked on the existing row.
     using_condition: bool,
@@ -152,7 +152,7 @@ pub(crate) struct RowCheck {
 /// they have none, and the USING conditions of the SELECT policies when the
 /// statement reads the table's columns, so that a role never writes a row it
 /// could not read back that way.
-pub(crate) fn new_row_checks(
+pub(super) fn new_row_checks(
     resolver: &Resolver,
     namespace: NamespaceRef,
     table_name: &str,
@@ -183,20 +183,20 @@ pub(crate) fn new_row_checks(
 /// The checks of row-level security for `INSERT ... ON CONFLICT DO UPDATE`
 /// into `table_name` of `namespace`.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct UpsertRowChecks {
+pub(super) struct UpsertRowChecks {
     /// The checks of the existing row that conflicts, before it is updated:
     /// the USING conditions of the UPDATE and SELECT policies. Unlike a
     /// plain UPDATE, a row that fails them is an error, not skipped, so that
     /// the row the role proposed is never dropped without a word.
-    pub(crate) conflicting_row: Vec<RowCheck>,
+    pub(super) conflicting_row: Vec<RowCheck>,
     /// The checks of the row the update writes, as for a plain UPDATE that
     /// reads the table's columns.
-    pub(crate) updated_row: Vec<RowCheck>,
+    pub(super) updated_row: Vec<RowCheck>,
 }
 
 /// The checks of `INSERT ... ON CONFLICT DO UPDATE` into `table_name` of
 /// `namespace` for the role, as in PostgreSQL.
-pub(crate) fn upsert_row_checks(
+pub(super) fn upsert_row_checks(
     resolver: &Resolver,
     namespace: NamespaceRef,
     table_name: &str,
@@ -240,7 +240,7 @@ pub(super) fn bind_checks<'a>(
 /// the registers `columns` gives. The statement fails at the first check that
 /// the row does not pass; a condition that is NULL fails too, as in
 /// PostgreSQL.
-pub(crate) fn emit_row_checks<'a>(
+pub(super) fn emit_row_checks<'a>(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
     checks: &[RowCheck],
@@ -297,7 +297,7 @@ pub(crate) fn emit_row_checks<'a>(
 /// Checks that the role may read the virtual table. A virtual table that
 /// shows the database file would show the rows that row-level security
 /// hides, so only a superuser may read it, like a PRAGMA.
-pub(crate) fn check_virtual_table(table: &VirtualTable, resolver: &Resolver) -> Result<()> {
+pub(super) fn check_virtual_table(table: &VirtualTable, resolver: &Resolver) -> Result<()> {
     let superuser_only = matches!(
         &table.vtab_type,
         VirtualTableType::Internal(internal) if internal.read().superuser_only()
@@ -603,7 +603,7 @@ fn no_rows() -> ast::Expr {
 /// when the table is renamed and goes away when the table is dropped.
 /// [`crate::translate::roles::check_statement_privileges`] lets the table's
 /// owner and superusers run it.
-pub(crate) fn translate_set_row_security(
+pub(super) fn translate_set_row_security(
     qualified_name: &ast::QualifiedName,
     enabled: bool,
     resolver: &Resolver,
@@ -634,7 +634,7 @@ pub(crate) fn translate_set_row_security(
 /// unqualified column names.
 /// [`crate::translate::roles::check_statement_privileges`] lets the table's
 /// owner and superusers run it.
-pub(crate) fn translate_create_policy(
+pub(super) fn translate_create_policy(
     policy: &ast::CreatePolicy,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
@@ -675,7 +675,7 @@ pub(crate) fn translate_create_policy(
 
 /// DROP POLICY. With IF EXISTS, a missing table or policy is not an error,
 /// as in PostgreSQL.
-pub(crate) fn translate_drop_policy(
+pub(super) fn translate_drop_policy(
     policy_name: &ast::Name,
     tbl_name: &ast::QualifiedName,
     if_exists: bool,
@@ -711,7 +711,7 @@ pub(crate) fn translate_drop_policy(
 
 /// Policies refer to the columns of their table by name, so a column that a
 /// policy uses cannot be renamed, dropped or redefined.
-pub(crate) fn reject_change_of_policy_column(
+pub(super) fn reject_change_of_policy_column(
     resolver: &Resolver,
     namespace: NamespaceRef,
     table_name: &str,
@@ -795,7 +795,7 @@ fn row_security_table(
 /// Has the dialect's catalog store what `statement` changes, in a write
 /// transaction that bumps the schema cookie so that other connections load
 /// what it stored.
-pub(crate) fn translate_access_statement(
+pub(super) fn translate_access_statement(
     statement: &AccessStatement<'_>,
     resolver: &Resolver,
     program: &mut ProgramBuilder,

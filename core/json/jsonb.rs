@@ -596,7 +596,7 @@ enum ArrayPositionKind {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum JsonLocationKind {
+pub(crate) enum JsonLocationKind {
     ObjectProperty(usize),
     DocumentRoot,
     ArrayEntry,

@@ -1413,7 +1413,7 @@ pub(crate) fn emit_open_sqlite_schema_cursor(
 const SQLITE_SCHEMA_ROOT_PAGE: i64 = 1;
 
 #[expect(clippy::too_many_arguments)]
-pub fn emit_schema_entry(
+pub(crate) fn emit_schema_entry(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     sqlite_schema_cursor_id: usize,
@@ -1496,7 +1496,7 @@ pub fn emit_schema_entry(
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum SchemaEntryType {
+pub(crate) enum SchemaEntryType {
     Table,
     Index,
     View,

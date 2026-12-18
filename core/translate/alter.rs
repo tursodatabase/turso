@@ -123,7 +123,7 @@ fn collect_triggers_for_alter_target(
 /// reads the column computes the default. For any other default, ADD COLUMN
 /// needs an empty table or writes the value into each row, so every row
 /// stores the column.
-pub(crate) fn add_column_leaves_default_unstored(default: &ast::Expr) -> bool {
+pub(super) fn add_column_leaves_default_unstored(default: &ast::Expr) -> bool {
     is_strict_constant_default(default) && !default_requires_empty_table(default)
 }
 
@@ -504,7 +504,7 @@ fn emit_column_constraints_validation(
     )
 }
 
-pub fn translate_alter_table(
+pub(super) fn translate_alter_table(
     alter: ast::AlterTable,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
@@ -2549,7 +2549,7 @@ fn translate_alter_owner(
 /// The namespace and kind of the relation `qualified_name` names: a table,
 /// view, materialized view, sequence or index, whichever exists. None when
 /// none does.
-pub(crate) fn owned_relation(
+pub(super) fn owned_relation(
     resolver: &Resolver,
     qualified_name: &ast::QualifiedName,
     normalized_name: &str,

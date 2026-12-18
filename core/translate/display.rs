@@ -30,10 +30,7 @@ fn fmt_order_by_item(
 
 /// Build SQLite-style constraint annotation string for an index seek.
 /// e.g. "(label=? AND fromId>?)"
-pub(crate) fn seek_constraint_annotation(
-    index: Option<&crate::schema::Index>,
-    seek_def: &SeekDef,
-) -> String {
+fn seek_constraint_annotation(index: Option<&crate::schema::Index>, seek_def: &SeekDef) -> String {
     let parts = super::eqp::seek_constraint_parts(index, seek_def);
     if parts.is_empty() {
         String::new()

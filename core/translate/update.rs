@@ -173,7 +173,7 @@ pub(super) fn split_update_set_values(
     }
 }
 
-pub fn translate_update_for_schema_change(
+pub(super) fn translate_update_for_schema_change(
     body: ast::Update,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
@@ -985,7 +985,7 @@ fn collect_update_set_clauses(
     Ok(set_clauses)
 }
 
-pub(crate) fn rowid_name_column_index(table: &Table, name: &str) -> Option<usize> {
+pub(super) fn rowid_name_column_index(table: &Table, name: &str) -> Option<usize> {
     if !ROWID_STRS
         .iter()
         .any(|s| crate::schema::ident::same(table.ident_rules(), s, name))
