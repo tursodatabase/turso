@@ -335,8 +335,10 @@ pub enum KnownGap {
     /// #10744: in a STRICT table, Turso checks the column types of a row
     /// before its INTEGER PRIMARY KEY conflict, so INSERT OR IGNORE of a
     /// row whose key exists and whose other value has the wrong type fails
-    /// where SQLite skips the row. Avoided by not writing INSERT OR IGNORE
-    /// into STRICT tables.
+    /// where SQLite skips the row. With OR ROLLBACK, SQLite ends the
+    /// transaction where Turso fails only the statement. Avoided by not
+    /// writing INSERT OR IGNORE into STRICT tables, and by writing no OR
+    /// IGNORE or OR REPLACE into a STRICT table in a trigger body.
     StrictTypeCheckBeforeRowidConflict,
     /// #9029 (and #7474 after a rollback): in MVCC mode, when Turso chooses
     /// the rowid of a new row, it chooses another rowid than SQLite. Turso
@@ -358,6 +360,32 @@ pub enum KnownGap {
     /// comparison: a view whose columns SQLite cannot read has no columns on
     /// both engines, so the generator does not use it.
     BrokenViewKeepsColumnsInTableInfo,
+    /// No issue yet, found by this fuzzer: the body of a TEMP trigger on a
+    /// table of an attached database finds its tables in that database
+    /// only, so a table of the main database fails with "no such table:
+    /// aux.m". SQLite looks for the table in the temp database, then in the
+    /// main database, then in the attached databases. Example: `ATTACH
+    /// ':memory:' AS aux; CREATE TABLE m(x); CREATE TABLE aux.a(y); CREATE
+    /// TEMP TRIGGER tt BEFORE INSERT ON a BEGIN DELETE FROM m; END; INSERT
+    /// INTO aux.a VALUES (2);`. Accepted by the comparison: a statement that
+    /// only Turso refuses with this error is skipped, as statements without
+    /// a prepare check are.
+    TempTriggerBodyResolvedInOtherDatabase,
+    /// No issue yet, found by this fuzzer: SQLite fires the TEMP triggers on
+    /// a table or view of another database in the order of the hash table
+    /// of the temp schema. Turso fires them oldest first, which is that
+    /// order while the hash table is a plain list. When the temp schema
+    /// holds five triggers, for example four TEMP triggers and the one that
+    /// a RETURNING clause adds for the time of its statement, SQLite puts
+    /// the hash table in buckets, and the order changes. Example: `CREATE
+    /// TABLE h(a); CREATE TEMP TRIGGER h1 AFTER INSERT ON h BEGIN SELECT 1;
+    /// END; CREATE TEMP TRIGGER h2 AFTER UPDATE ON h BEGIN SELECT 1; END;`,
+    /// two TEMP INSTEAD OF INSERT triggers on a view `v` of the main
+    /// database, `DELETE FROM h RETURNING a;`, then an INSERT into `v`: the
+    /// triggers of `v` fire in the opposite order in SQLite. Avoided by not
+    /// creating a TEMP trigger on a table or view of another database that
+    /// has a TEMP trigger for the same timing and event.
+    TempTriggersFireInHashOrderInSqlite,
 }
 
 impl KnownGap {
@@ -380,7 +408,9 @@ impl KnownGap {
             | KnownGap::PermutedParentKeyIsMismatch
             | KnownGap::StrictTypeCheckBeforeRowidConflict
             | KnownGap::MvccAssignsOtherRowids
-            | KnownGap::BrokenViewKeepsColumnsInTableInfo => dialect == Dialect::Sqlite,
+            | KnownGap::BrokenViewKeepsColumnsInTableInfo
+            | KnownGap::TempTriggerBodyResolvedInOtherDatabase
+            | KnownGap::TempTriggersFireInHashOrderInSqlite => dialect == Dialect::Sqlite,
             KnownGap::TursopgRefusesAddColumnNotNull
             | KnownGap::TursopgRefusesDropConstrainedColumn
             | KnownGap::TursopgKeepsLongIdentifiers
@@ -421,7 +451,9 @@ impl KnownGap {
             | KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite
             | KnownGap::PermutedParentKeyIsMismatch
             | KnownGap::StrictTypeCheckBeforeRowidConflict
-            | KnownGap::BrokenViewKeepsColumnsInTableInfo => false,
+            | KnownGap::BrokenViewKeepsColumnsInTableInfo
+            | KnownGap::TempTriggerBodyResolvedInOtherDatabase
+            | KnownGap::TempTriggersFireInHashOrderInSqlite => false,
         }
     }
 }

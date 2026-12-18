@@ -3,6 +3,8 @@
 use std::collections::HashSet;
 use std::fmt;
 
+use crate::ast::{TriggerEventKind, TriggerTiming};
+
 /// SQL data types supported by the generator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
@@ -383,6 +385,23 @@ pub struct Trigger {
     pub name: String,
     pub table_name: String,
     pub database: Option<String>,
+    /// What the CREATE TRIGGER statement of the trigger says. `None` when
+    /// the schema was not read from an engine, or the statement could not
+    /// be read.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub definition: Option<TriggerDefinition>,
+}
+
+/// The parts of a CREATE TRIGGER statement that the generator uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggerDefinition {
+    pub timing: TriggerTiming,
+    pub event: TriggerEventKind,
+    /// The columns of `UPDATE OF`. Empty for every other event.
+    pub update_of: Vec<String>,
+    /// The tables and views that the statements of the body write, by the
+    /// name that the body gives them.
+    pub writes: Vec<String>,
 }
 
 impl Trigger {
@@ -391,12 +410,27 @@ impl Trigger {
             name: name.into(),
             table_name: table_name.into(),
             database: None,
+            definition: None,
         }
     }
 
     pub fn in_database(mut self, db: impl Into<String>) -> Self {
         self.database = Some(db.into());
         self
+    }
+
+    /// Set what the CREATE TRIGGER statement of the trigger says.
+    pub fn with_definition(mut self, definition: TriggerDefinition) -> Self {
+        self.definition = Some(definition);
+        self
+    }
+
+    /// Whether the trigger is an INSTEAD OF trigger for `event`. A trigger
+    /// whose definition is unknown is not.
+    pub(crate) fn is_instead_of(&self, event: TriggerEventKind) -> bool {
+        self.definition.as_ref().is_some_and(|definition| {
+            definition.timing == TriggerTiming::InsteadOf && definition.event == event
+        })
     }
 
     pub fn qualified_name(&self) -> String {
@@ -479,6 +513,15 @@ impl View {
             Some(db) => table.in_database(db.clone()),
             None => table,
         }
+    }
+
+    /// The column of a source that column `index` of the view shows
+    /// unchanged, if any.
+    pub(crate) fn column_source(&self, index: usize) -> Option<(&str, &str)> {
+        self.column_sources
+            .get(index)
+            .and_then(Option::as_ref)
+            .map(|(source, column)| (source.as_str(), column.as_str()))
     }
 }
 
@@ -612,6 +655,36 @@ impl Schema {
             .chain(self.indexes.iter().map(|i| i.name.clone()))
             .chain(self.triggers.iter().map(|t| t.name.clone()))
             .collect()
+    }
+
+    /// The triggers on the table or view `name` of `database`. A TEMP
+    /// trigger can be on an object of another database.
+    pub(crate) fn triggers_on(&self, name: &str, database: Option<&str>) -> Vec<&Trigger> {
+        self.triggers
+            .iter()
+            .filter(|trigger| {
+                trigger.table_name == name
+                    && (trigger.database.as_deref() == database
+                        || trigger.database.as_deref() == Some("temp"))
+            })
+            .collect()
+    }
+
+    /// Whether a TEMP trigger on the table or view `name` fires for `event`
+    /// with `timing`. A TEMP trigger whose definition is unknown counts.
+    pub(crate) fn has_temp_trigger_for(
+        &self,
+        name: &str,
+        timing: TriggerTiming,
+        event: TriggerEventKind,
+    ) -> bool {
+        self.triggers.iter().any(|trigger| {
+            trigger.database.as_deref() == Some("temp")
+                && trigger.table_name == name
+                && trigger.definition.as_ref().is_none_or(|definition| {
+                    definition.timing == timing && definition.event == event
+                })
+        })
     }
 
     /// Returns all table names in the schema.
@@ -833,6 +906,23 @@ mod tests {
         assert!(schema.is_view(&schema.views[0].as_table()));
         assert!(!schema.is_view(&schema.tables[0]));
         assert!(schema.object_names().contains("broken"));
+    }
+
+    #[test]
+    fn a_trigger_is_instead_of_the_event_of_its_definition() {
+        let trigger = |timing| {
+            Trigger::new("trg", "v").with_definition(TriggerDefinition {
+                timing,
+                event: TriggerEventKind::Update,
+                update_of: vec!["a".to_string()],
+                writes: Vec::new(),
+            })
+        };
+        let instead_of = trigger(TriggerTiming::InsteadOf);
+        assert!(instead_of.is_instead_of(TriggerEventKind::Update));
+        assert!(!instead_of.is_instead_of(TriggerEventKind::Delete));
+        assert!(!trigger(TriggerTiming::After).is_instead_of(TriggerEventKind::Update));
+        assert!(!Trigger::new("unknown", "v").is_instead_of(TriggerEventKind::Update));
     }
 
     #[test]

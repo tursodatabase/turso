@@ -10,7 +10,8 @@ use sql_gen::generate::typed::pg_type_name;
 use sql_gen::schema::Trigger;
 use sql_gen::{
     AvoidedGaps, ColumnDef, Context, DataType, Dialect, FkAction, ForeignKey, Full, Index,
-    KnownGap, Policy, Schema, SchemaBuilder, SqlGen, StmtWeights, Table,
+    KnownGap, Policy, Schema, SchemaBuilder, SqlGen, StmtWeights, Table, TriggerDefinition,
+    TriggerEventKind, TriggerEventWeights, TriggerTiming, TriggerTimingWeights,
 };
 
 const SEEDS: std::ops::Range<u64> = 0..300;
@@ -766,6 +767,58 @@ fn no_or_replace_in_trigger_bodies_while_the_gap_is_avoided() {
     let mut all_but_gap = AvoidedGaps::all();
     all_but_gap.remove(gap);
     assert!(replaces(all_but_gap).0 > 0);
+}
+
+#[test]
+fn no_second_temp_trigger_for_an_event_while_the_gap_is_avoided() {
+    let schema =
+        SchemaBuilder::new()
+            .table(Table::new(
+                "t",
+                vec![
+                    ColumnDef::new("id", DataType::Integer).primary_key(),
+                    ColumnDef::new("x", DataType::Integer),
+                ],
+            ))
+            .trigger(Trigger::new("tt", "t").in_database("temp").with_definition(
+                TriggerDefinition {
+                    timing: TriggerTiming::After,
+                    event: TriggerEventKind::Insert,
+                    update_of: Vec::new(),
+                    writes: Vec::new(),
+                },
+            ))
+            .build();
+    let gap = KnownGap::TempTriggersFireInHashOrderInSqlite;
+    let temp_triggers = |avoided| {
+        let mut policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default()
+        };
+        policy.trigger_config.timing_weights = TriggerTimingWeights {
+            before: 0,
+            after: 1,
+            instead_of: 0,
+        };
+        policy.trigger_config.event_weights = TriggerEventWeights {
+            insert: 1,
+            update: 0,
+            delete: 0,
+        };
+        let (statements, count) = generate_all(&schema, policy, gap, generate_create_trigger);
+        let written = statements
+            .iter()
+            .filter(|stmt| stmt.to_string().starts_with("CREATE TEMP TRIGGER"))
+            .count();
+        (written, count)
+    };
+
+    let (written, count) = temp_triggers(AvoidedGaps::all());
+    assert_eq!(written, 0);
+    assert!(count > 0);
+    let mut all_but_gap = AvoidedGaps::all();
+    all_but_gap.remove(gap);
+    assert!(temp_triggers(all_but_gap).0 > 0);
 }
 
 #[test]

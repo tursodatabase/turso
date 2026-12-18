@@ -355,6 +355,7 @@ fn all_of(ctx: &mut Context, conditions: Vec<Expr>) -> Option<Expr> {
         .reduce(|all, condition| Expr::binary_op(ctx, all, BinOp::And, condition))
 }
 
-fn row_value(ctx: &mut Context, row: &str, column: &str) -> Expr {
+/// `row.column`, where `row` is NEW or OLD.
+pub(super) fn row_value(ctx: &mut Context, row: &str, column: &str) -> Expr {
     Expr::column_ref(ctx, Some(row.to_string()), column.to_string())
 }

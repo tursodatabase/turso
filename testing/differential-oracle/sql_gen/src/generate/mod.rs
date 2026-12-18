@@ -27,3 +27,4 @@ pub mod stmt;
 pub mod typed;
 mod upsert;
 mod view;
+pub(crate) mod view_trigger;
