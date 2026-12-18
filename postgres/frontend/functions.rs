@@ -263,7 +263,9 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
         "pg_get_indexdef_ext"(FunctionArity::Exact(3), false) => {
             exec_pg_get_indexdef(connection, args)?
         },
-        "pg_get_triggerdef"(FunctionArity::OneOf(&[1, 2]), false) => None::<String>,
+        "pg_get_triggerdef"(FunctionArity::OneOf(&[1, 2]), false) => {
+            exec_pg_get_triggerdef(connection, args)?
+        },
         "pg_get_expr"(FunctionArity::OneOf(&[2, 3]), true) => exec_pg_get_expr(connection, args)?,
         "pg_input_is_valid"(FunctionArity::Exact(2), true) => {
             exec_pg_input_is_valid(connection, args[0].get_value(), args[1].get_value())?
@@ -2837,6 +2839,24 @@ fn exec_pg_get_indexdef(conn: &Connection, args: &[Register]) -> Result<Option<S
         _ => unreachable!("pg_get_indexdef takes 1 or 3 arguments"),
     };
     Ok(crate::catalog::pg_get_indexdef(conn, oid, part))
+}
+
+/// `pg_get_triggerdef(oid [, pretty])`: the CREATE TRIGGER statement of a
+/// trigger, NULL for an oid that no trigger has. The function is strict.
+fn exec_pg_get_triggerdef(conn: &Connection, args: &[Register]) -> Result<Option<String>> {
+    if args
+        .iter()
+        .any(|arg| matches!(arg.get_value(), Value::Null))
+    {
+        return Ok(None);
+    }
+    let Some(oid) = oid_arg(args, 0)? else {
+        return Ok(None);
+    };
+    let pretty = args
+        .get(1)
+        .is_some_and(|arg| arg.get_value().as_int() == Some(1));
+    Ok(crate::triggers::trigger_definition(conn, oid, pretty))
 }
 
 fn exec_pg_get_expr(conn: &Connection, args: &[Register]) -> Result<Option<String>> {

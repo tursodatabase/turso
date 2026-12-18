@@ -329,8 +329,9 @@ fn pg_get_triggerdef_worker(call: &Call<'_>, trigid: Oid, _pretty: bool) -> Resu
     }
     // FIXME(pg-triggers): the text of a trigger comes from its pg_trigger
     // row (tgname, tgtype, tgargs, tgqual). The session of a port reads no
-    // pg_trigger row, so no call gets here. A port of the rest of the worker
-    // replaces this when the session reads pg_trigger.
+    // pg_trigger row, so no call gets here, and the frontend prints a
+    // trigger with crate::triggers::trigger_definition. A port of the rest
+    // of the worker replaces this when the session reads pg_trigger.
     Err(ereport(
         ERRCODE_FEATURE_NOT_SUPPORTED,
         "the text of a trigger is not supported",
