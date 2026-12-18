@@ -2285,6 +2285,19 @@ fn unknown_table_error(
         );
     }
 
+    // SQLite fixes the tables of a view in the database of the view, and its
+    // error names that database (sqlite3LocateTableItem). It does not fix the
+    // tables of a TEMP view.
+    if let Some((view_namespace, _)) = resolver.catalog.enclosing_view() {
+        if qualified_name.namespace.is_none() && view_namespace.database_id != crate::TEMP_DB_ID {
+            if let Some(database) = resolver.namespace_name(view_namespace.database_id) {
+                crate::bail_parse_error!(
+                    "no such table: {database}.{}",
+                    qualified_name.name.as_str()
+                );
+            }
+        }
+    }
     crate::bail_parse_error!(
         "no such table: {}",
         crate::util::table_name_for_error(qualified_name)
