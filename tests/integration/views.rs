@@ -224,6 +224,49 @@ fn raise_in_instead_of_insert_trigger_keeps_the_rows_that_sqlite_keeps() {
     );
 }
 
+/// SQLite uses a statement journal only for a statement that writes more
+/// than one row and can abort (usesStmtJournal = isMultiWrite && mayAbort).
+/// A STRICT type error does not make a statement able to abort. So in a
+/// transaction, a write on a view keeps the rows that its triggers wrote
+/// before such an error, unless a trigger body or a function call can abort.
+#[test]
+fn error_in_instead_of_trigger_keeps_the_rows_that_sqlite_keeps() {
+    assert_same_as_sqlite(
+        "CREATE TABLE s(a INTEGER PRIMARY KEY, b INTEGER) STRICT;
+         CREATE TABLE u(x UNIQUE);
+         INSERT INTO s VALUES(1, 1), (2, 2);
+         CREATE VIEW v AS SELECT a, b FROM s;
+         CREATE VIEW w AS SELECT x FROM u;
+         CREATE TRIGGER v_upd INSTEAD OF UPDATE ON v BEGIN
+             UPDATE s SET b = new.b WHERE a = old.a;
+         END;
+         CREATE TRIGGER v_ins INSTEAD OF INSERT ON v BEGIN
+             UPDATE s SET b = new.b WHERE a = new.a;
+         END;
+         CREATE TRIGGER v_del INSTEAD OF DELETE ON v BEGIN
+             UPDATE s SET b = CASE old.a WHEN 2 THEN 'y' ELSE 20 END WHERE a = old.a;
+         END;
+         CREATE TRIGGER w_ins INSTEAD OF INSERT ON w BEGIN
+             INSERT INTO u VALUES(new.x);
+         END",
+        &[
+            "BEGIN",
+            "UPDATE v SET b = CASE a WHEN 2 THEN 'x' ELSE 10 END",
+            "INSERT INTO v VALUES(1, 30), (2, 'z')",
+            "DELETE FROM v",
+            // A function call can abort, so the statement undoes its rows.
+            "UPDATE v SET b = CASE a WHEN 2 THEN 'x' ELSE abs(40) END",
+            // The body of w_ins can abort with a UNIQUE error.
+            "INSERT INTO w VALUES(1), (2), (1)",
+            "COMMIT",
+        ],
+        &[
+            "SELECT a, b FROM s ORDER BY a",
+            "SELECT x FROM u ORDER BY x",
+        ],
+    );
+}
+
 /// A database file that SQLite wrote with INSTEAD OF triggers opens, and the
 /// triggers fire.
 #[test]
