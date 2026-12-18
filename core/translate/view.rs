@@ -795,6 +795,16 @@ pub(super) fn translate_drop_view(
         program.preassign_label_to_next_insn(dbsp_end_loop_label);
     }
 
+    // The triggers of the view go with it, as in SQLite's sqlite3CodeDropTable.
+    // The catalog deleted their rows above.
+    for trigger in triggers_of_view(resolver, namespace, &normalized_view_name) {
+        program.emit_insn(Insn::DropTrigger {
+            db: trigger.database_id,
+            namespace: trigger.namespace,
+            trigger_name: trigger.name,
+        });
+    }
+
     // Remove the view from the in-memory schema
     program.emit_insn(Insn::DropView {
         db: database_id,
@@ -816,8 +826,83 @@ pub(super) fn translate_drop_view(
         p5: 1, // update version
     });
 
-    program.epilogue(resolver.schema());
+    // The caller emits the epilogue. A second epilogue would move the
+    // constant instructions of the statement again, which the first one
+    // already moved.
     Ok(())
+}
+
+/// A trigger that DROP VIEW drops with its view.
+pub(super) struct TriggerOfView {
+    pub(super) database_id: usize,
+    namespace: NamespaceId,
+    /// The name of the trigger, normalized.
+    pub(super) name: String,
+}
+
+/// The triggers on the view `view_name` of `namespace`, which DROP VIEW drops
+/// with the view, as SQLite's sqlite3TriggerList (trigger.c) finds them: the
+/// triggers of the database of the view, and the TEMP triggers on the view.
+/// A TEMP trigger on a table or view with the same name in another database
+/// stays.
+pub(super) fn triggers_of_view(
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    view_name: &str,
+) -> Vec<TriggerOfView> {
+    let database_id = namespace.database_id;
+    // An unqualified TEMP trigger is on the object that its name finds: the
+    // object of the temp database if it has one, else this view if the name
+    // finds it.
+    let finds_this_view = |schema: &Schema| {
+        let has_temp_object = schema.get_table(NamespaceId::ROOT, view_name).is_some()
+            || schema.get_view(NamespaceId::ROOT, view_name).is_some();
+        if database_id == crate::TEMP_DB_ID {
+            return has_temp_object;
+        }
+        let unqualified = ast::QualifiedName::single(ast::Name::exact(view_name.to_string()));
+        !has_temp_object
+            && resolver
+                .find_existing_table(&unqualified)
+                .ok()
+                .flatten()
+                .is_some_and(|found| found == namespace)
+    };
+    let mut triggers: Vec<TriggerOfView> = resolver.with_schema(database_id, |schema| {
+        schema
+            .get_triggers_for_table(namespace.id, view_name)
+            .filter(|trigger| {
+                database_id != crate::TEMP_DB_ID
+                    || match trigger.target_database_id {
+                        Some(target) => target == crate::TEMP_DB_ID,
+                        None => finds_this_view(schema),
+                    }
+            })
+            .map(|trigger| TriggerOfView {
+                database_id,
+                namespace: namespace.id,
+                name: trigger.name.clone(),
+            })
+            .collect()
+    });
+    if database_id != crate::TEMP_DB_ID && resolver.has_temp_database() {
+        resolver.with_schema(crate::TEMP_DB_ID, |schema| {
+            triggers.extend(
+                schema
+                    .get_triggers_for_table(NamespaceId::ROOT, view_name)
+                    .filter(|trigger| match trigger.target_database_id {
+                        Some(target) => target == database_id,
+                        None => finds_this_view(schema),
+                    })
+                    .map(|trigger| TriggerOfView {
+                        database_id: crate::TEMP_DB_ID,
+                        namespace: NamespaceId::ROOT,
+                        name: trigger.name.clone(),
+                    }),
+            )
+        });
+    }
+    triggers
 }
 
 /// A description of each object that depends on the table or view `name` of

@@ -198,53 +198,13 @@ pub(super) fn translate_create_trigger(
         );
     }
 
-    if time
-        .as_ref()
-        .is_some_and(|t| *t == ast::TriggerTime::InsteadOf)
-    {
-        bail_parse_error!("INSTEAD OF triggers are not supported yet");
-    }
-
-    // SQLite allows only INSTEAD OF triggers on views (sqlite3BeginTrigger in
-    // trigger.c). A materialized view's storage is registered as a table, so
-    // check for views before the table lookup.
-    if resolver.with_schema(target_table_database_id, |s| {
-        s.get_view(target_table_namespace.id, tbl_name.name.as_str())
-            .is_some()
-            || s.materialized_view_exists(target_table_namespace.id, tbl_name.name.as_str())
-    }) {
-        let time = match time.as_ref() {
-            Some(ast::TriggerTime::After) => "AFTER",
-            _ => "BEFORE",
-        };
-        bail_parse_error!(
-            "cannot create {time} trigger on view: {}",
-            tbl_name.name.as_str()
-        );
-    }
-
-    // Verify the table exists (use the table's database, not the trigger's).
-    let table = resolver.with_schema(target_table_database_id, |s| {
-        s.get_table(target_table_namespace.id, tbl_name.name.as_str())
-    });
-    let Some(table) = table else {
-        // SQLite qualifies a non-temp trigger's missing target table with its
-        // database ("no such table: main.t1"); temp triggers report the name
-        // as the user wrote it.
-        if temporary {
-            bail_parse_error!(
-                "no such table: {}",
-                crate::util::table_name_for_error(&tbl_name)
-            );
-        }
-        let db_name = resolver
-            .namespace_name(target_table_database_id)
-            .unwrap_or_else(|| "main".to_string());
-        bail_parse_error!("no such table: {}.{}", db_name, tbl_name.name.as_str());
-    };
-    if table.virtual_table().is_some() {
-        bail_parse_error!("cannot create triggers on virtual tables");
-    }
+    check_trigger_target(
+        resolver,
+        target_table_namespace,
+        &tbl_name,
+        temporary,
+        time.as_ref(),
+    )?;
     let opts = ProgramBuilderOpts::new(1, 30, 1);
     program.extend(&opts);
 
@@ -309,6 +269,80 @@ fn resolve_create_trigger_namespace(
         crate::MAIN_DB_ID => Ok(table),
         _ => Ok(NamespaceRef::root_of(crate::MAIN_DB_ID)),
     }
+}
+
+/// Refuses a trigger at `time` on `tbl_name`, in `namespace`, as SQLite's
+/// sqlite3BeginTrigger (trigger.c) does: the table must exist and must not be
+/// a virtual table. A view takes only INSTEAD OF triggers, and an INSTEAD OF
+/// trigger goes only on a view.
+fn check_trigger_target(
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    tbl_name: &QualifiedName,
+    temporary: bool,
+    time: Option<&ast::TriggerTime>,
+) -> Result<()> {
+    // SQLite fixes the table of a trigger in the database of the trigger,
+    // and drops its qualifier then, but not for a TEMP trigger. So the
+    // errors show the qualifier only for a TEMP trigger.
+    let shown_name = if temporary {
+        crate::util::table_name_for_error(tbl_name)
+    } else {
+        tbl_name.name.as_str().to_string()
+    };
+    let is_instead_of = time == Some(&ast::TriggerTime::InsteadOf);
+    // A materialized view's storage is registered as a table, so check for
+    // views before the table lookup.
+    let (is_view, is_materialized_view) = resolver.with_schema(namespace.database_id, |s| {
+        (
+            s.get_view(namespace.id, tbl_name.name.as_str()).is_some(),
+            s.materialized_view_exists(namespace.id, tbl_name.name.as_str()),
+        )
+    });
+    if is_view || is_materialized_view {
+        match time {
+            Some(ast::TriggerTime::InsteadOf) if is_view => return Ok(()),
+            // View maintenance writes the rows of a materialized view, and
+            // INSERT, UPDATE and DELETE on it fail, so no trigger on it can
+            // fire.
+            Some(ast::TriggerTime::InsteadOf) => bail_parse_error!(
+                "cannot create INSTEAD OF trigger on materialized view: {shown_name}"
+            ),
+            Some(ast::TriggerTime::After) => {
+                bail_parse_error!("cannot create AFTER trigger on view: {shown_name}")
+            }
+            Some(ast::TriggerTime::Before) | None => {
+                bail_parse_error!("cannot create BEFORE trigger on view: {shown_name}")
+            }
+        }
+    }
+
+    // Verify the table exists (use the table's database, not the trigger's).
+    let table = resolver.with_schema(namespace.database_id, |s| {
+        s.get_table(namespace.id, tbl_name.name.as_str())
+    });
+    let Some(table) = table else {
+        // SQLite qualifies a non-temp trigger's missing target table with its
+        // database ("no such table: main.t1"); temp triggers report the name
+        // as the user wrote it.
+        if temporary {
+            bail_parse_error!(
+                "no such table: {}",
+                crate::util::table_name_for_error(tbl_name)
+            );
+        }
+        let db_name = resolver
+            .namespace_name(namespace.database_id)
+            .unwrap_or_else(|| "main".to_string());
+        bail_parse_error!("no such table: {}.{}", db_name, tbl_name.name.as_str());
+    };
+    if table.virtual_table().is_some() {
+        bail_parse_error!("cannot create triggers on virtual tables");
+    }
+    if is_instead_of {
+        bail_parse_error!("cannot create INSTEAD OF trigger on table: {shown_name}");
+    }
+    Ok(())
 }
 
 /// Validate that no table or expression reference in a trigger body points to a
