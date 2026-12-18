@@ -2049,7 +2049,7 @@ fn assignment_conversions() {
     t.done();
 }
 
-/// What PostgreSQL accepts and the typer refuses with 0A000.
+/// Statements that PostgreSQL accepts and the typer refuses with 0A000.
 #[test]
 fn refusals() {
     let t = T::new();

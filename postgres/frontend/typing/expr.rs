@@ -180,7 +180,7 @@ impl Parse<'_> {
             } => {
                 if matches!(right, Expr::SubqueryResult { .. } | Expr::Subquery(_)) {
                     // FIXME(pg-typer-contract): `op ANY (subquery)` compares each column.
-                    // The engine's subquery node has no place for that. Such a node replaces this.
+                    // Core's subquery node has no place for that. Such a node replaces this.
                     return Err(Error::unsupported(
                         "a comparison with ANY or ALL of a subquery is not supported",
                     ));
@@ -224,7 +224,7 @@ impl Parse<'_> {
                         ),
                     ));
                 }
-                // Without a cast, a row has the type record.
+                // Without a cast, a row has the type record: `pg_typeof(ROW(1, 2))` is record.
                 Ok(typed(Typed::Row {
                     args,
                     ty: TypeId(RECORDOID),
@@ -255,7 +255,8 @@ impl Parse<'_> {
         }
     }
 
-    /// Port of the ARRAY_SUBLINK case of `transformSubLink`. Gives an array of the column type.
+    /// Port of the ARRAY_SUBLINK case of `transformSubLink`. Returns an array of the column's
+    /// type. Example: `ARRAY(SELECT 1)` is int4[].
     fn transform_array_sublink(
         &mut self,
         subquery_id: ast::TableInternalId,
@@ -303,7 +304,7 @@ impl Parse<'_> {
                     }
                 ) {
                     // FIXME(pg-row-compare): `(a, b) = (SELECT ...)` compares the row with every
-                    // column. The engine's subquery node reads one column. A subquery node that
+                    // column. Core's subquery node reads one column. A subquery node that
                     // carries a comparison per column replaces this.
                     return Err(Error::unsupported(
                         "the comparison of a row with a subquery is not supported",
@@ -331,8 +332,8 @@ impl Parse<'_> {
         let test = self.sublink_test(&OperatorName::unqualified("="), lhs, &columns)?;
         if is_row {
             // FIXME(pg-row-compare): `(a, b) IN (SELECT ...)` compares each field with one
-            // column. The engine keeps the left side as one value and cannot read a row
-            // field by field. A row node that the engine can read replaces this.
+            // column. Core keeps the left side as one value and cannot read a row field by
+            // field. A row node that core can read replaces this.
             return Err(Error::unsupported(
                 "IN of a row with a subquery is not supported",
             ));
@@ -371,6 +372,7 @@ impl Parse<'_> {
         not_distinct: bool,
     ) -> Result<Expr> {
         // Comparing with a NULL constant is a null test, as the standard says.
+        // Example: `x IS DISTINCT FROM NULL` becomes `x IS NOT NULL`.
         if expr_is_null_constant(&rexpr) {
             return Ok(make_nulltest_from_distinct(lexpr, not_distinct));
         }
@@ -594,6 +596,7 @@ impl Parse<'_> {
 
         // Constant items go into one array and one ScalarArrayOpExpr. An item that reads a
         // column is compared alone, so the planner can use an index for it.
+        // Example: `x IN (1, 2, y)` becomes `x = ANY (ARRAY[1, 2]) OR x = y`.
         let has_var: Vec<bool> = rexprs.iter().map(contain_vars_of_level).collect();
         let nonvars = has_var.iter().filter(|has_var| !**has_var).count();
 
@@ -680,7 +683,7 @@ impl Parse<'_> {
         Ok(make_bool_expr(!inner_or, sub1, sub2))
     }
 
-    /// `a >= low AND a <= high`, or `a < low OR a > high` with `not`.
+    /// Returns `a >= low AND a <= high`, or `a < low OR a > high` with `not`.
     fn between_pair(&mut self, aexpr: &Expr, not: bool, low: &Expr, high: &Expr) -> Result<Expr> {
         let (first, second, name) = if not {
             ("<", ">", "OR")
@@ -704,7 +707,7 @@ impl Parse<'_> {
         self.transform_a_expr_op(&OperatorName::unqualified(opname), Some(left), right)
     }
 
-    /// Gives each untyped parameter node the type that the statement found for it since.
+    /// Sets on each untyped parameter node the type that the statement found for it since.
     fn refresh_params(&self, expr: &mut Expr) {
         self.refresh_coerced_param(expr);
         let mut visit = |child: &mut Expr| -> Result<()> {
@@ -805,7 +808,8 @@ impl Parse<'_> {
         let defresult =
             defresult.unwrap_or_else(|| make_const(UNKNOWNOID, -1, INVALID_OID, Datum::Null));
 
-        // ELSE goes first, so that an untyped ELSE does not decide the type.
+        // ELSE goes first, so its type wins a tie.
+        // Example: `CASE WHEN c THEN 'a'::varchar ELSE 'b'::char END` is bpchar.
         let mut resulttypes = vec![self.expr_type(&defresult)?];
         for result in &results {
             resulttypes.push(self.expr_type(result)?);
@@ -998,7 +1002,7 @@ impl Parse<'_> {
     fn transform_type_cast(&mut self, arg: Expr, type_name: &ast::Type) -> Result<Expr> {
         let (target_type, target_typmod) = self.typename_type_id_and_mod(type_name)?;
         // A cast `ARRAY[]` takes the cast's element type, not the common type. Needed for
-        // untyped constants and for an empty array.
+        // untyped constants and for an empty array: `ARRAY['1']::int4[]`, `ARRAY[]::int4[]`.
         let expr = match arg {
             Expr::Array { elements } => {
                 let mut target_base_typmod = target_typmod;
@@ -1153,7 +1157,7 @@ fn transform_sql_value_function(
                     ),
                 ));
             }
-            // PostgreSQL warns here. The typer cannot give a warning.
+            // PostgreSQL warns here, as for `CURRENT_TIME(7)`. The typer cannot emit a warning.
             typmod.min(MAX_TIME_PRECISION)
         }
         (Some(_), None) => {
@@ -1208,7 +1212,7 @@ fn row_args(expr: Expr) -> Vec<Expr> {
     args
 }
 
-/// The parts of an infix operator's OpExpr from `make_op`.
+/// Splits an infix operator's OpExpr from `make_op` into its parts.
 fn op_parts(expr: Expr) -> (OperatorId, FunctionId, Expr, Expr, Oid) {
     let Expr::Typed(node) = expr else {
         unreachable!("make_op makes an operator node");
@@ -1247,7 +1251,7 @@ fn row_compare_unsupported() -> Error {
     Error::unsupported("row comparisons with <, <=, > and >= are not supported")
 }
 
-/// The value of a non-NULL boolean constant.
+/// Returns the value of a non-NULL boolean constant.
 fn constant_bool(expr: &Expr) -> Option<bool> {
     match as_typed(expr)? {
         Typed::Const {
@@ -1259,7 +1263,7 @@ fn constant_bool(expr: &Expr) -> Option<bool> {
     }
 }
 
-/// Whether an AND or OR arm can be dropped. An arm with a subquery, aggregate,
+/// True when an AND or OR arm can be dropped. An arm with a subquery, aggregate,
 /// window call or parameter stays, because the binder already planned or typed it.
 fn can_drop_arm(expr: &Expr) -> bool {
     match expr {

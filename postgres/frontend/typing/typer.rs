@@ -71,7 +71,7 @@ pub(crate) struct StatementTyper {
 }
 
 impl StatementTyper {
-    /// The state for one hook call.
+    /// Returns the [Parse] state that types one expression, which reads its columns from `cx`.
     pub(super) fn parse<'p>(&'p mut self, cx: &'p dyn ColumnTypes) -> Parse<'p> {
         Parse {
             typer: &self.typer,
@@ -114,7 +114,7 @@ impl Parse<'_> {
     }
 
     /// Port of `variable_paramref_hook`. An undeclared parameter starts as unknown.
-    // FIXME(pg-fixed-params): PostgreSQL refuses `SELECT $1` in a simple query with 42P02.
+    // FIXME(pg-fixed-params): PostgreSQL rejects `SELECT $1` in a simple query with 42P02.
     // The typer cannot tell a simple query, so every statement uses the variable hook.
     pub(super) fn make_param(&mut self, parameter: &Parameter) -> Result<Expr> {
         if let ParameterKind::CallerColumn {
@@ -132,7 +132,7 @@ impl Parse<'_> {
         }
         if let ParameterKind::CallerColumn { .. } = parameter.kind {
             // FIXME(pg-triggers): NEW and OLD columns of a trigger have no type here. A typing
-            // context that gives the caller column's type replaces this.
+            // context that has the caller column's type replaces this.
             return Err(Error::unsupported(
                 "a column of the row of a trigger is not supported",
             ));
@@ -174,6 +174,7 @@ impl Parse<'_> {
     }
 
     /// Port of `variable_coerce_param_hook`: an unknown parameter takes this use's type.
+    /// Example: `PREPARE p AS SELECT $1 + 1` types `$1` as int4.
     pub(super) fn coerce_unknown_param(&mut self, node: Expr, target_type_id: Oid) -> Result<Expr> {
         let Expr::Typed(param) = node else {
             unreachable!("the caller checked that the node is a Param");
@@ -210,7 +211,7 @@ impl Parse<'_> {
         }))
     }
 
-    /// Fails with 0A000 when the engine has no code for `funcid`.
+    /// Fails with 0A000 when core has no implementation of `funcid`.
     /// Call it before writing a node that calls the function.
     pub(super) fn require_implementation(&self, funcid: Oid) -> Result<()> {
         self.typer.require_implementation(funcid)
@@ -247,7 +248,7 @@ impl Typer {
 mod tests {
     use super::*;
 
-    /// The engine shares its dialect, which holds a typer, between threads.
+    /// Core shares the dialect, which holds a typer, between threads.
     /// A statement keeps its typer in a box that borrows nothing.
     #[test]
     fn the_engine_can_keep_the_typers() {

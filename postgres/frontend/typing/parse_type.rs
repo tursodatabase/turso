@@ -1,6 +1,7 @@
 // Translated from PostgreSQL 18.4, src/backend/parser/parse_type.c and src/backend/parser/parse_node.c. See licenses/postgres-license.md.
 
-//! Port of parse_type.c: type names and written constants.
+//! Port of parse_type.c: resolves type names such as `varchar(10)`, and makes the constants
+//! of literals.
 
 use turso_ast::{self as ast, CollationId, Datum, Expr, Literal, TypeSize, ValueType};
 use turso_pg_catalog::errcodes;
@@ -17,7 +18,6 @@ use crate::typing::typer::Typer;
 
 /// The oid of `numeric_in`, which reads a constant that does not fit in 64 bits.
 const F_NUMERIC_IN: Oid = 1701;
-/// The oid of `bit_in`.
 const F_BIT_IN: Oid = 1564;
 
 impl Typer {
@@ -127,6 +127,7 @@ impl Typer {
     }
 
     /// The numbers that a type name writes in parentheses for the typmod `typmod`.
+    /// Example: `(5,2)` for numeric with typmod 327686.
     fn declared_type_modifier(&self, row: &TypeRow, typmod: i32) -> Result<TypeSize> {
         let refuse = || {
             // FIXME(pg-catalog): an interval's fields are written with keywords that `ast::Type`
@@ -159,7 +160,7 @@ impl Typer {
         {
             return Err(refuse());
         }
-        // Use the numbers only when the type's typmodin gives back the same typmod.
+        // Use the numbers only when the type's typmodin returns the same typmod for them.
         if !oid_is_valid(row.typmodin)
             || self.env.typmod_in(row.typmodin, &texts).ok() != Some(typmod)
         {
@@ -385,7 +386,8 @@ impl Typer {
         self.env.typmod_in(typ.typmodin, &texts)
     }
 
-    /// Port of `make_const`. A string is unknown until its use gives it a type.
+    /// Port of `make_const`. A string constant has type unknown until its context decides.
+    /// Example: `'1'` in `int_col = '1'` becomes an int4 constant.
     pub(super) fn make_const(&self, literal: &Literal) -> Result<Expr> {
         Ok(match literal {
             Literal::Null => make_const(UNKNOWNOID, -1, INVALID_OID, Datum::Null),

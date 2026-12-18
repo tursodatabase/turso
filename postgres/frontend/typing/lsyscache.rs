@@ -10,21 +10,21 @@ use crate::typing::oids::*;
 use crate::typing::typer::Typer;
 
 impl Typer {
-    /// The pg_type row `typid`, or "cache lookup failed for type".
+    /// Returns the pg_type row of `typid`, or fails with "cache lookup failed for type".
     pub(super) fn type_row(&self, typid: Oid) -> Result<TypeRow> {
         self.catalog
             .type_by_oid(typid)
             .ok_or_else(|| Error::internal(format!("cache lookup failed for type {typid}")))
     }
 
-    /// The pg_proc row `funcid`, or "cache lookup failed for function".
+    /// Returns the pg_proc row of `funcid`, or fails with "cache lookup failed for function".
     pub(super) fn proc_row(&self, funcid: Oid) -> Result<ProcRow> {
         self.catalog
             .proc_by_oid(funcid)
             .ok_or_else(|| Error::internal(format!("cache lookup failed for function {funcid}")))
     }
 
-    /// The pg_operator row `opno`, or "cache lookup failed for operator".
+    /// Returns the pg_operator row of `opno`, or fails with "cache lookup failed for operator".
     pub(super) fn operator_row(&self, opno: Oid) -> Result<OperatorRow> {
         self.catalog
             .operator_by_oid(opno)
@@ -32,6 +32,7 @@ impl Typer {
     }
 
     /// `get_commutator`: the commutator of the operator `opno`, else 0.
+    /// Example: the commutator of `<(integer,bigint)` is `>(bigint,integer)`.
     pub(super) fn get_commutator(&self, opno: Oid) -> Oid {
         self.catalog
             .operator_by_oid(opno)
@@ -57,7 +58,8 @@ impl Typer {
         }
     }
 
-    /// `get_type_category_preferred`.
+    /// `get_type_category_preferred`: pg_type.typcategory and pg_type.typispreferred.
+    /// Example: int4 is in category N and is not preferred. float8 is the preferred N type.
     pub(super) fn get_type_category_preferred(&self, typid: Oid) -> Result<(char, bool)> {
         let typtup = self.type_row(typid)?;
         Ok((typtup.typcategory, typtup.typispreferred))
@@ -195,7 +197,7 @@ impl Typer {
         }
     }
 
-    /// `ISCOMPLEX` of parse_type.h.
+    /// `ISCOMPLEX` of parse_type.h: true for a composite type or a domain over one.
     pub(super) fn is_complex(&self, type_id: Oid) -> Result<bool> {
         Ok(oid_is_valid(self.type_or_domain_type_relid(type_id)?))
     }
@@ -355,7 +357,8 @@ impl Typer {
     }
 }
 
-/// `IsTrueArrayType` of pg_type.h: the type subscripts as an array.
+/// `IsTrueArrayType` of pg_type.h: true when the type has an element type and array
+/// subscripting. Example: true for int4[] and int2vector, false for point.
 pub(super) fn is_true_array_type(typeform: &TypeRow) -> bool {
     oid_is_valid(typeform.typelem) && typeform.typsubscript == F_ARRAY_SUBSCRIPT_HANDLER
 }
