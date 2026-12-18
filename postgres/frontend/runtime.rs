@@ -26,8 +26,8 @@ use crate::functions::{
 };
 use crate::typing::{Oid, Typer};
 use turso_core::dialect::{
-    AggregateCode, AggregateState, ArrayCode, CallContext, CallSite, ComparisonCode, IoCoercion,
-    NodeCode, ScalarCode, SetRows, TableFunctionCode,
+    AggregateState, CallContext, CallSite, DialectAggFunc, DialectArrayOps, DialectCompareFunc,
+    DialectScalarFunc, DialectTableFunc, IoCoercion, NodeOp, TableFuncRows,
 };
 use turso_core::{ast, Connection, IOResult, LimboError, Register, Result, Value, ValueRef};
 use turso_pg_catalog::{PgAggregate, PgProc, PgType};
@@ -160,11 +160,11 @@ fn timestamptz_of(time: turso_core::WallClockInstant) -> i64 {
     (time.secs - POSTGRES_EPOCH_SECONDS) * 1_000_000 + i64::from(time.micros)
 }
 
-/// [turso_core::dialect::DialectTyper::scalar_code] for `function`.
+/// [turso_core::dialect::DialectTyper::scalar_func] for `function`.
 pub(crate) fn scalar_code(
     typer: &PgTyper,
     function: ast::FunctionId,
-) -> Result<Arc<dyn ScalarCode>> {
+) -> Result<Arc<dyn DialectScalarFunc>> {
     let oid = function.0;
     if typer.catalog().sql_function(oid).is_some() {
         // FIXME(pg-sql-functions): PostgreSQL inlines or runs an SQL function's body. The engine
@@ -177,15 +177,15 @@ pub(crate) fn scalar_code(
         return Ok(code);
     }
     let port = crate::functions::implementation(oid).ok_or_else(|| not_supported_function(row))?;
-    Ok(Arc::new(PortCode { row, port }))
+    Ok(Arc::new(PortFunc { row, port }))
 }
 
-/// [turso_core::dialect::DialectTyper::table_function_code] for `function`.
+/// [turso_core::dialect::DialectTyper::table_func] for `function`.
 /// A function that returns one value gives one row.
 pub(crate) fn set_code(
     typer: &PgTyper,
     function: ast::FunctionId,
-) -> Result<Arc<dyn TableFunctionCode>> {
+) -> Result<Arc<dyn DialectTableFunc>> {
     let oid = function.0;
     if typer.catalog().sql_function(oid).is_some() {
         // FIXME(pg-sql-functions): PostgreSQL inlines or runs an SQL function's body. The engine
@@ -247,14 +247,14 @@ impl std::fmt::Debug for SetPortCode {
     }
 }
 
-impl TableFunctionCode for SetPortCode {
+impl DialectTableFunc for SetPortCode {
     fn rows(
         &self,
         context: &CallContext<'_>,
         columns: &[ast::ValueType],
         definitions: Option<&[String]>,
         args: &[Value],
-    ) -> Result<SetRows> {
+    ) -> Result<TableFuncRows> {
         let session = ConnectionSession::of(context.connection)?;
         let site = site_of(context.site);
         let desc = expected_desc(columns, definitions);
@@ -278,14 +278,14 @@ impl std::fmt::Debug for RowPortCode {
     }
 }
 
-impl TableFunctionCode for RowPortCode {
+impl DialectTableFunc for RowPortCode {
     fn rows(
         &self,
         context: &CallContext<'_>,
         columns: &[ast::ValueType],
         definitions: Option<&[String]>,
         args: &[Value],
-    ) -> Result<SetRows> {
+    ) -> Result<TableFuncRows> {
         let session = ConnectionSession::of(context.connection)?;
         let site = site_of(context.site);
         let desc = expected_desc(columns, definitions);
@@ -298,16 +298,16 @@ impl TableFunctionCode for RowPortCode {
 
 /// A function in FROM that returns one value: one row with that value.
 #[derive(Debug)]
-struct OneValue(Arc<dyn ScalarCode>);
+struct OneValue(Arc<dyn DialectScalarFunc>);
 
-impl TableFunctionCode for OneValue {
+impl DialectTableFunc for OneValue {
     fn rows(
         &self,
         context: &CallContext<'_>,
         columns: &[ast::ValueType],
         _definitions: Option<&[String]>,
         args: &[Value],
-    ) -> Result<SetRows> {
+    ) -> Result<TableFuncRows> {
         assert_eq!(
             columns.len(),
             1,
@@ -324,20 +324,20 @@ fn not_supported_function(row: &PgProc) -> turso_core::LimboError {
 }
 
 /// A function with a port.
-struct PortCode {
+struct PortFunc {
     row: &'static PgProc,
     port: PgFunction,
 }
 
-impl std::fmt::Debug for PortCode {
+impl std::fmt::Debug for PortFunc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PortCode")
+        f.debug_struct("PortFunc")
             .field("function", &self.row.proname)
             .finish()
     }
 }
 
-impl ScalarCode for PortCode {
+impl DialectScalarFunc for PortFunc {
     fn call(&self, context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
         let session = ConnectionSession::of_call(context)?;
         let site = site_of(context.site);
@@ -369,12 +369,12 @@ fn site_of(site: &CallSite) -> Site {
     }
 }
 
-/// [turso_core::dialect::DialectTyper::comparison_code]: the port of the btree comparison
+/// [turso_core::dialect::DialectTyper::compare_func]: the port of the btree comparison
 /// function `function`, which returns an int4 below, at or above zero.
 pub(crate) fn comparison_code(
     typer: &PgTyper,
     function: ast::FunctionId,
-) -> Result<Arc<dyn ComparisonCode>> {
+) -> Result<Arc<dyn DialectCompareFunc>> {
     let oid = function.0;
     let row = PgProc::by_oid(oid).unwrap_or_else(|| {
         panic!("a key order names the comparison function {oid}, which has no row")
@@ -384,7 +384,7 @@ pub(crate) fn comparison_code(
         "a btree comparison function returns int4"
     );
     // FIXME(pg-typer-contract): a key comparison gets no session, so only immutable functions
-    // work. A `ComparisonCode` that gets the session replaces this refusal.
+    // work. A `DialectCompareFunc` that gets the session replaces this refusal.
     if row.provolatile != 'i' {
         return Err(unsupported(format!(
             "a comparison of keys with the function {}, which reads the session, is not supported",
@@ -403,7 +403,7 @@ pub(crate) fn comparison_code(
 struct PortComparison {
     row: &'static PgProc,
     port: PgFunction,
-    /// The typer of the statement that made the code. The comparison reads its catalog,
+    /// The typer of the statement that made the function. The comparison reads its catalog,
     /// for example an enum's label order.
     typer: PgTyper,
 }
@@ -416,7 +416,7 @@ impl std::fmt::Debug for PortComparison {
     }
 }
 
-impl ComparisonCode for PortComparison {
+impl DialectCompareFunc for PortComparison {
     fn compare(
         &self,
         site: &CallSite,
@@ -433,7 +433,7 @@ impl ComparisonCode for PortComparison {
         Ok(datum::get_int32(&result).cmp(&0))
     }
 
-    fn total(&self, site: &CallSite) -> bool {
+    fn infallible(&self, site: &CallSite) -> bool {
         crate::typer::comparison_cannot_fail(ast::FunctionId(self.row.oid), site.input_collation)
     }
 }
@@ -625,11 +625,11 @@ impl ImmutableSession<'_> {
     }
 }
 
-/// [turso_core::dialect::DialectTyper::aggregate_code] for `function`.
+/// [turso_core::dialect::DialectTyper::agg_func] for `function`.
 pub(crate) fn aggregate_code(
     typer: &PgTyper,
     function: ast::FunctionId,
-) -> Result<Arc<dyn AggregateCode>> {
+) -> Result<Arc<dyn DialectAggFunc>> {
     let oid = function.0;
     let row = PgProc::by_oid(oid)
         .unwrap_or_else(|| panic!("a typed node names the aggregate {oid}, which has no row"));
@@ -676,7 +676,7 @@ impl std::fmt::Debug for PgAggregateCode {
     }
 }
 
-impl AggregateCode for PgAggregateCode {
+impl DialectAggFunc for PgAggregateCode {
     fn start(&self, context: &CallContext<'_>) -> Result<Box<dyn AggregateState>> {
         let argument_types: Vec<Oid> = context.site.arguments.iter().map(|ty| ty.ty.id.0).collect();
         let transition_type = self
@@ -830,25 +830,25 @@ impl AggregateState for PgAggregateState {
     }
 }
 
-/// [turso_core::dialect::DialectTyper::scalar_code] for a node that names no function.
-pub(crate) fn node_code(typer: &PgTyper, node: NodeCode) -> Result<Arc<dyn ScalarCode>> {
+/// [turso_core::dialect::DialectTyper::scalar_func] for a node that names no function.
+pub(crate) fn node_code(typer: &PgTyper, node: NodeOp) -> Result<Arc<dyn DialectScalarFunc>> {
     match node {
-        NodeCode::Array {
+        NodeOp::Array {
             element, multidims, ..
         } => Ok(Arc::new(ArrayConstructor {
             element: element.0,
             multidims,
         })),
-        NodeCode::Subscript {
+        NodeOp::Subscript {
             container,
             element,
             upper,
             lower,
         } => subscript_code(typer, container, element, upper, lower),
         // FIXME(pg-rowtypes): `crate::functions` has no row type yet, so a row has no stored form.
-        NodeCode::Row { .. } => Err(unsupported("a ROW constructor is not supported")),
-        NodeCode::RowNullTest { .. } => Err(unsupported("IS NULL of a row value is not supported")),
-        NodeCode::SqlValue { function, ty } => {
+        NodeOp::Row { .. } => Err(unsupported("a ROW constructor is not supported")),
+        NodeOp::RowNullTest { .. } => Err(unsupported("IS NULL of a row value is not supported")),
+        NodeOp::SqlValue { function, ty } => {
             use ast::SqlValueFunction::*;
             match function {
                 CurrentDate | CurrentTime | CurrentTimestamp | LocalTime | LocalTimestamp => {
@@ -862,30 +862,30 @@ pub(crate) fn node_code(typer: &PgTyper, node: NodeCode) -> Result<Arc<dyn Scala
                 }
             }
         }
-        NodeCode::RowCount { clause: "LIMIT" } => Ok(Arc::new(RowCount {
+        NodeOp::LimitOffsetCheck { clause: "LIMIT" } => Ok(Arc::new(RowCount {
             negative: ereport(
                 ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE,
                 "LIMIT must not be negative",
             ),
         })),
-        NodeCode::RowCount { clause: "OFFSET" } => Ok(Arc::new(RowCount {
+        NodeOp::LimitOffsetCheck { clause: "OFFSET" } => Ok(Arc::new(RowCount {
             negative: ereport(
                 ERRCODE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE,
                 "OFFSET must not be negative",
             ),
         })),
-        NodeCode::RowCount { clause } => unreachable!("{clause} has no count of rows"),
-        NodeCode::Relabel { ty } => {
+        NodeOp::LimitOffsetCheck { clause } => unreachable!("{clause} has no count of rows"),
+        NodeOp::Relabel { ty } => {
             let form = datum::int32_form(ty.0)
                 .unwrap_or_else(|| unreachable!("type {} keeps its stored form", ty.0));
             Ok(Arc::new(Int32Relabel(form)))
         }
-        NodeCode::DomainNotNull { domain } => Ok(Arc::new(DomainTest {
+        NodeOp::DomainNotNull { domain } => Ok(Arc::new(DomainTest {
             typer: typer.clone(),
             domain: domain.0,
             check: None,
         })),
-        NodeCode::DomainCheck { domain, constraint } => Ok(Arc::new(DomainTest {
+        NodeOp::DomainCheck { domain, constraint } => Ok(Arc::new(DomainTest {
             typer: typer.clone(),
             domain: domain.0,
             check: Some(constraint),
@@ -902,7 +902,7 @@ struct DomainTest {
     check: Option<String>,
 }
 
-impl ScalarCode for DomainTest {
+impl DialectScalarFunc for DomainTest {
     fn call(&self, context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
         let value = args[0].get_value();
         let fails = match &self.check {
@@ -944,7 +944,7 @@ pub(crate) fn relabel_converts(ty: ast::TypeId) -> bool {
 #[derive(Debug)]
 struct Int32Relabel(datum::Int32Form);
 
-impl ScalarCode for Int32Relabel {
+impl DialectScalarFunc for Int32Relabel {
     fn call(&self, _context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
         Ok(match args[0].get_value() {
             Value::Null => Value::Null,
@@ -953,14 +953,14 @@ impl ScalarCode for Int32Relabel {
     }
 }
 
-/// The code of a SubscriptingRef that reads an element or a slice.
+/// The implementation of a SubscriptingRef that reads an element or a slice.
 fn subscript_code(
     typer: &PgTyper,
     container: ast::TypeId,
     element: ast::TypeId,
     upper: Vec<bool>,
     lower: Vec<bool>,
-) -> Result<Arc<dyn ScalarCode>> {
+) -> Result<Arc<dyn DialectScalarFunc>> {
     let row = type_of_node(typer, container.0);
     let raw = match row.typsubscript {
         F_ARRAY_SUBSCRIPT_HANDLER => None,
@@ -1008,7 +1008,7 @@ struct SubscriptFetch {
     lower: Vec<bool>,
 }
 
-impl ScalarCode for SubscriptFetch {
+impl DialectScalarFunc for SubscriptFetch {
     fn call(&self, _context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
         let container = args[0].get_value();
         if matches!(container, Value::Null) {
@@ -1062,8 +1062,8 @@ fn raw_get_element(name: &str, length: usize, indx: &[i32]) -> Value {
     }
 }
 
-/// [turso_core::dialect::DialectTyper::aggregate_code] for `ARRAY(subquery)`.
-pub(crate) fn array_sublink_code(column: ast::ValueType) -> Result<Arc<dyn AggregateCode>> {
+/// [turso_core::dialect::DialectTyper::agg_func] for `ARRAY(subquery)`.
+pub(crate) fn array_sublink_code(column: ast::ValueType) -> Result<Arc<dyn DialectAggFunc>> {
     Ok(Arc::new(ArraySublink {
         input_type: column.ty.id.0,
     }))
@@ -1075,7 +1075,7 @@ struct ArraySublink {
     input_type: Oid,
 }
 
-impl AggregateCode for ArraySublink {
+impl DialectAggFunc for ArraySublink {
     fn start(&self, context: &CallContext<'_>) -> Result<Box<dyn AggregateState>> {
         let session = ConnectionSession::of_call(context)?;
         Ok(Box::new(ArraySublinkState {
@@ -1127,7 +1127,7 @@ struct RowCount {
     negative: LimboError,
 }
 
-impl ScalarCode for RowCount {
+impl DialectScalarFunc for RowCount {
     fn call(&self, _context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
         let count = args[0].get_value();
         if !matches!(count, Value::Null) && datum::get_int64(count) < 0 {
@@ -1141,7 +1141,7 @@ impl ScalarCode for RowCount {
 #[derive(Debug)]
 struct SessionName(ast::SqlValueFunction);
 
-impl ScalarCode for SessionName {
+impl DialectScalarFunc for SessionName {
     fn call(&self, context: &CallContext<'_>, _args: &[Register]) -> Result<Value> {
         use ast::SqlValueFunction::*;
         use turso_pg_parser::role_keyword::RoleKeyword;
@@ -1173,7 +1173,7 @@ struct SqlDateTime {
     typmod: i32,
 }
 
-impl ScalarCode for SqlDateTime {
+impl DialectScalarFunc for SqlDateTime {
     fn call(&self, context: &CallContext<'_>, _args: &[Register]) -> Result<Value> {
         use crate::functions::{date, timestamp};
         use ast::SqlValueFunction::*;
@@ -1205,7 +1205,7 @@ impl ScalarCode for SqlDateTime {
     }
 }
 
-/// The code of an ARRAY constructor.
+/// The implementation of an ARRAY constructor.
 #[derive(Debug)]
 struct ArrayConstructor {
     element: Oid,
@@ -1213,7 +1213,7 @@ struct ArrayConstructor {
     multidims: bool,
 }
 
-impl ScalarCode for ArrayConstructor {
+impl DialectScalarFunc for ArrayConstructor {
     fn call(&self, context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
         if !self.multidims {
             let elements: Vec<Value> = args.iter().map(|arg| arg.get_value().clone()).collect();
@@ -1291,8 +1291,11 @@ fn mismatched_dimensions() -> turso_core::LimboError {
     )
 }
 
-/// [turso_core::dialect::DialectTyper::array_code], for ScalarArrayOp and ArrayCoerce.
-pub(crate) fn array_code(typer: &PgTyper, array: ast::ValueType) -> Result<Arc<dyn ArrayCode>> {
+/// [turso_core::dialect::DialectTyper::array_ops], for ScalarArrayOp and ArrayCoerce.
+pub(crate) fn array_code(
+    typer: &PgTyper,
+    array: ast::ValueType,
+) -> Result<Arc<dyn DialectArrayOps>> {
     let row = type_of_node(typer, array.ty.id.0);
     // An array type has an element type and a variable length. `name` is not an array.
     if row.typelem == 0 || row.typlen != -1 {
@@ -1327,7 +1330,7 @@ struct ArrayElements {
     element: ast::ValueType,
 }
 
-impl ArrayCode for ArrayElements {
+impl DialectArrayOps for ArrayElements {
     fn element(&self) -> ast::ValueType {
         self.element
     }

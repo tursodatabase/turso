@@ -125,12 +125,12 @@ pub(super) fn compile_query(
 pub(super) fn assign_insert_source(
     plan: &mut Plan,
     target_column: InsertTargetColumn<'_, '_>,
-    typing: &crate::translate::typing::StatementTyping,
+    typing: &crate::translate::typing::StatementTypingState,
 ) -> Result<()> {
     let Plan::Select(select) = plan else {
         // FIXME(pg-typer-hooks): PostgreSQL converts the source columns in a subquery above the
         // set operation. We read the source rows as they are, so this needs that subquery.
-        return Err(crate::dialect::typer::not_wired(
+        return Err(crate::dialect::typer::typer_gap_error(
             "an INSERT whose source is a set operation",
         ));
     };
@@ -157,7 +157,7 @@ pub(super) fn assign_insert_source(
         .is_some_and(|clauses| clauses.is_distinct())
     {
         // FIXME(pg-typer-hooks): as for a set operation. Converting here runs before DISTINCT.
-        return Err(crate::dialect::typer::not_wired(
+        return Err(crate::dialect::typer::typer_gap_error(
             "an INSERT whose source is a SELECT DISTINCT",
         ));
     }
@@ -976,8 +976,8 @@ fn bind_select_clauses(
                     Some(&mut plan.table_references),
                     &BindScope {
                         clause: SubqueryOrigin::SelectHaving,
-                        completion: crate::translate::expr::Completion::Place(
-                            crate::dialect::ExprPlace::Condition { clause: "HAVING" },
+                        completion: crate::translate::expr::FinishMode::Place(
+                            crate::dialect::ExprClauseKind::Condition { clause: "HAVING" },
                         ),
                         allows_aggregates,
                         computes_aggregates: true,
@@ -1027,8 +1027,8 @@ fn bind_select_clauses(
                         Some(&mut plan.table_references),
                         &BindScope {
                             clause: SubqueryOrigin::SelectGroupBy,
-                            completion: crate::translate::expr::Completion::Place(
-                                crate::dialect::ExprPlace::SortOrGroup,
+                            completion: crate::translate::expr::FinishMode::Place(
+                                crate::dialect::ExprClauseKind::SortOrGroup,
                             ),
                             aliases: names.aliases,
                             alias_is_result_column: names.alias_is_result_column,
@@ -1605,7 +1605,7 @@ fn bind_result_columns(
                     &BindScope {
                         clause: SubqueryOrigin::SelectList,
                         // The query completes its result list after all its clauses are bound.
-                        completion: crate::translate::expr::Completion::ByCaller,
+                        completion: crate::translate::expr::FinishMode::ByCaller,
                         never_evaluated: bind_as_never_evaluated,
                         computes_aggregates: true,
                         allows_windows: true,
@@ -2001,7 +2001,7 @@ pub(crate) fn set_values_types(plan: &mut SelectPlan, resolver: &Resolver) {
     }
     resolver
         .typing
-        .assert_engine_types_results(&plan.result_columns);
+        .assert_no_untyped_result_columns(&plan.result_columns);
     for column in 0..plan.result_columns.len() {
         let ty = select_column_type(plan, column, resolver);
         plan.result_columns[column].values_type = ty.is_array().then(|| Box::new(ty));
@@ -2178,8 +2178,8 @@ fn bind_sort_term(
         aliases_before_columns: is_name,
         alias_is_result_column: names.alias_is_result_column,
         hides_enclosing_queries: names.hides_enclosing_queries,
-        completion: crate::translate::expr::Completion::Place(
-            crate::dialect::ExprPlace::SortOrGroup,
+        completion: crate::translate::expr::FinishMode::Place(
+            crate::dialect::ExprClauseKind::SortOrGroup,
         ),
         ..*scope
     };
@@ -2202,7 +2202,7 @@ fn complete_copy_of_result_column(
 ) -> Result<()> {
     resolver.typing.finish(
         expr,
-        crate::dialect::ExprPlace::SortOrGroup,
+        crate::dialect::ExprClauseKind::SortOrGroup,
         Some(&plan.table_references),
     )
 }
@@ -2421,7 +2421,7 @@ fn first_ungrouped_column<'a>(
     for column in &mut columns {
         resolver.typing.finish(
             column,
-            crate::dialect::ExprPlace::SortOrGroup,
+            crate::dialect::ExprClauseKind::SortOrGroup,
             Some(&plan.table_references),
         )?;
     }
@@ -2898,7 +2898,7 @@ fn check_order_by_of_distinct_is_in_select_list(
     for column in &mut columns {
         resolver.typing.finish(
             column,
-            crate::dialect::ExprPlace::SortOrGroup,
+            crate::dialect::ExprClauseKind::SortOrGroup,
             Some(&plan.table_references),
         )?;
     }
@@ -3115,8 +3115,8 @@ fn resolve_compound_order_by_expr(
         let mut bound_expr = expr.clone();
         let mut table_references = plan.table_references.clone();
         let term_scope = BindScope {
-            completion: crate::translate::expr::Completion::Place(
-                crate::dialect::ExprPlace::SortOrGroup,
+            completion: crate::translate::expr::FinishMode::Place(
+                crate::dialect::ExprClauseKind::SortOrGroup,
             ),
             ..*root
         };

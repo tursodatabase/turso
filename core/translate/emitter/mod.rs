@@ -28,7 +28,7 @@ use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::ast::{
     self, Expr, Literal, RefAct, ResolveType, SubqueryType, TableInternalId, TriggerTime,
 };
-use crate::dialect::RowCountEvaluation;
+use crate::dialect::LimitOffsetEvaluation;
 use crate::instrument;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{
@@ -193,7 +193,7 @@ pub struct Resolver<'a> {
     /// the engine. Every caller of [`Resolver::new`] says which.
     pub(crate) origin: StatementOrigin,
     /// The statement's typer. Forks share it, because they compile parts of the same statement.
-    pub(super) typing: crate::translate::typing::Typing,
+    pub(super) typing: crate::translate::typing::TyperHandle,
 }
 
 /// The state that a resolver shares with its forks, which compile parts of
@@ -426,7 +426,7 @@ impl<'a> Resolver<'a> {
             dialect,
             search_path,
         );
-        let typing = crate::translate::typing::Typing::start(&catalog);
+        let typing = crate::translate::typing::TyperHandle::start(&catalog);
         Self {
             catalog,
             expr_to_reg_cache_enabled: false,
@@ -451,9 +451,9 @@ impl<'a> Resolver<'a> {
 
     /// Makes the statement's lookups need USAGE of `role`. Restarts typing so that the typer
     /// uses the same namespaces. Nothing is typed yet.
-    pub(super) fn limit_to_usable_namespaces(&mut self, role: RoleId) {
-        self.catalog.limit_to_usable_namespaces(role);
-        self.typing = crate::translate::typing::Typing::start(&self.catalog);
+    pub(super) fn require_usage_for(&mut self, role: RoleId) {
+        self.catalog.require_usage_for(role);
+        self.typing = crate::translate::typing::TyperHandle::start(&self.catalog);
     }
 
     pub fn schema(&self) -> &Schema {
@@ -551,9 +551,9 @@ impl<'a> Resolver<'a> {
     /// Forks the resolver for an engine statement inside this one, such as the
     /// `UPDATE sqlite_schema` of an `ALTER TABLE`. The dialect does not resolve or type
     /// it ([`StatementOrigin::is_engine`]).
-    pub(super) fn fork_for_engine_statement(&self) -> Resolver<'a> {
-        let catalog = self.catalog.for_engine_statement();
-        let typing = crate::translate::typing::Typing::start(&catalog);
+    pub(super) fn fork_for_internal_statement(&self) -> Resolver<'a> {
+        let catalog = self.catalog.for_internal_statement();
+        let typing = crate::translate::typing::TyperHandle::start(&catalog);
         Resolver {
             catalog,
             role_is_not_superuser: false,
@@ -1955,8 +1955,8 @@ pub(super) fn init_limit(
         return Ok(());
     };
 
-    match t_ctx.resolver.catalog.dialect.row_count_evaluation() {
-        RowCountEvaluation::DialectCode => {
+    match t_ctx.resolver.catalog.dialect.limit_offset_evaluation() {
+        LimitOffsetEvaluation::ByDialect => {
             if let (true, Some(limit)) = (limit_ctx.initialize_counter, limit) {
                 let counters = emit_typed_counters(
                     program,
@@ -1972,7 +1972,7 @@ pub(super) fn init_limit(
                 }
             }
         }
-        RowCountEvaluation::MustBeInteger => {
+        LimitOffsetEvaluation::MustBeInteger => {
             if let (true, Some(expr)) = (limit_ctx.initialize_counter, limit) {
                 emit_limit_counter(program, expr, limit_ctx.reg_limit, &t_ctx.resolver)?;
             }
@@ -2123,8 +2123,8 @@ pub(crate) struct OffsetCounter {
     pub(crate) sum: usize,
 }
 
-/// [emit_limit_counter] and [emit_offset_counter] when the dialect's code tests each count
-/// ([RowCountEvaluation::DialectCode]). Computes OFFSET before LIMIT.
+/// [emit_limit_counter] and [emit_offset_counter] when the dialect's function tests each count
+/// ([LimitOffsetEvaluation::ByDialect]). Computes OFFSET before LIMIT.
 pub(super) fn emit_typed_counters(
     program: &mut ProgramBuilder,
     limit: &Expr,
@@ -2140,7 +2140,7 @@ pub(super) fn emit_typed_counters(
             crate::translate::expr::translate_row_count(
                 program, offset, "OFFSET", reg_offset, resolver,
             )?;
-            emit_count_for_null(program, reg_offset, 0);
+            emit_default_for_null_count(program, reg_offset, 0);
             Some(reg_offset)
         }
         None => None,
@@ -2156,10 +2156,10 @@ pub(super) fn emit_typed_counters(
             // when a second row is an error.
             QueryDestination::RowValueSubqueryResult { row_count_reg, .. } => {
                 let most = if row_count_reg.is_some() { 2 } else { 1 };
-                emit_count_for_null(program, reg_limit, most);
-                emit_at_most(program, reg_limit, most);
+                emit_default_for_null_count(program, reg_limit, most);
+                emit_clamp_max(program, reg_limit, most);
             }
-            _ => emit_count_for_null(program, reg_limit, -1),
+            _ => emit_default_for_null_count(program, reg_limit, -1),
         }
     }
     Ok(reg_offset.map(|offset| OffsetCounter {
@@ -2169,7 +2169,7 @@ pub(super) fn emit_typed_counters(
 }
 
 /// Sets the integer in `reg` to `most` when it is more than `most`.
-fn emit_at_most(program: &mut ProgramBuilder, reg: usize, most: i64) {
+fn emit_clamp_max(program: &mut ProgramBuilder, reg: usize, most: i64) {
     let most_reg = program.alloc_register();
     program.emit_int(most, most_reg);
     let done = program.allocate_label();
@@ -2186,7 +2186,7 @@ fn emit_at_most(program: &mut ProgramBuilder, reg: usize, most: i64) {
 
 /// Sets the row count in `reg` to `count` when it is NULL. NULL means no LIMIT (a negative
 /// counter) and no OFFSET (0).
-fn emit_count_for_null(program: &mut ProgramBuilder, reg: usize, count: i64) {
+fn emit_default_for_null_count(program: &mut ProgramBuilder, reg: usize, count: i64) {
     let has_count = program.allocate_label();
     program.emit_insn(Insn::NotNull {
         reg,

@@ -760,7 +760,7 @@ pub(crate) fn typed_node_volatility(
         // A CoerceViaIO is as volatile as the less constant of its two functions.
         ast::Typed::CoerceViaIo { source, ty, .. } => {
             let io = typer.io_coercion(*source, *ty);
-            less_constant(
+            max_volatility(
                 typer.function_info(io.output).volatility,
                 typer.function_info(io.input).volatility,
             )
@@ -798,7 +798,7 @@ pub(crate) fn typed_node_volatility(
 }
 
 /// The volatility of an expression that runs functions of volatility `left` and `right`.
-fn less_constant(
+fn max_volatility(
     left: crate::dialect::FunctionVolatility,
     right: crate::dialect::FunctionVolatility,
 ) -> crate::dialect::FunctionVolatility {
@@ -886,10 +886,10 @@ mod tests {
     #[test]
     fn a_cast_through_text_is_as_constant_as_its_functions() {
         use crate::dialect::FunctionVolatility::*;
-        assert_eq!(less_constant(Immutable, Immutable), Immutable);
-        assert_eq!(less_constant(Stable, Immutable), Stable);
-        assert_eq!(less_constant(Immutable, Stable), Stable);
-        assert_eq!(less_constant(Stable, Volatile), Volatile);
-        assert_eq!(less_constant(Volatile, Immutable), Volatile);
+        assert_eq!(max_volatility(Immutable, Immutable), Immutable);
+        assert_eq!(max_volatility(Stable, Immutable), Stable);
+        assert_eq!(max_volatility(Immutable, Stable), Stable);
+        assert_eq!(max_volatility(Stable, Volatile), Volatile);
+        assert_eq!(max_volatility(Volatile, Immutable), Volatile);
     }
 }

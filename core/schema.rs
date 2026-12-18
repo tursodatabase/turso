@@ -4065,7 +4065,8 @@ impl Schema {
                         collation: if parent_is_rowid {
                             CollationSeq::BINARY
                         } else {
-                            parent_column.key_collation(typer, crate::dialect::KeyNeed::Order)?
+                            parent_column
+                                .key_collation(typer, crate::dialect::KeyRequirement::Order)?
                         },
                     },
                     comparison_affinity: Affinity::Blob,
@@ -8217,7 +8218,7 @@ impl Column {
     pub(crate) fn key_collation(
         &self,
         typer: Option<&dyn crate::dialect::DialectTyper>,
-        need: crate::dialect::KeyNeed,
+        need: crate::dialect::KeyRequirement,
     ) -> Result<CollationSeq> {
         match self.value_type {
             Some(ty) => crate::translate::collate::dialect_key_collation(
@@ -8774,7 +8775,7 @@ impl Index {
             let explicit_collation = constraint_columns.get(i).and_then(|c| c.collation);
             let collation = match explicit_collation {
                 Some(collation) => CollationSeq::Text(collation),
-                None => column.key_collation(typer, crate::dialect::KeyNeed::Order)?,
+                None => column.key_collation(typer, crate::dialect::KeyRequirement::Order)?,
             };
             primary_keys
                 .push_within_capacity(IndexColumn {
@@ -8839,7 +8840,7 @@ impl Index {
             let explicit_collation = constraint_columns.get(i).and_then(|c| c.collation);
             let collation = match explicit_collation {
                 Some(collation) => CollationSeq::Text(collation),
-                None => col.key_collation(typer, crate::dialect::KeyNeed::Order)?,
+                None => col.key_collation(typer, crate::dialect::KeyRequirement::Order)?,
             };
             unique_cols
                 .push_within_capacity(IndexColumn {

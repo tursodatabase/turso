@@ -878,7 +878,7 @@ impl Drop for ExtVirtualTableCursor {
 #[derive(Debug)]
 pub(crate) struct FunctionScan {
     pub(crate) site: crate::dialect::CallSite,
-    pub(crate) code: Arc<dyn crate::dialect::TableFunctionCode>,
+    pub(crate) code: Arc<dyn crate::dialect::DialectTableFunc>,
     pub(crate) strict: bool,
     /// The function returns a set. Otherwise it returns one row.
     pub(crate) returns_set: bool,
@@ -896,7 +896,7 @@ struct FunctionScanCursor {
     /// The start times of the statement that opened the cursor.
     times: crate::dialect::StatementTimes,
     /// The remaining rows. The lock is never contended. It only makes the cursor Sync.
-    rows: Option<std::sync::Mutex<crate::dialect::SetRows>>,
+    rows: Option<std::sync::Mutex<crate::dialect::TableFuncRows>>,
     /// The rows wait for IO. After the IO, the next filter call continues the same scan.
     /// A statement reset drops the cursor.
     waits: bool,
@@ -1159,14 +1159,14 @@ mod tests {
         calls: std::sync::atomic::AtomicUsize,
     }
 
-    impl crate::dialect::TableFunctionCode for WaitingCode {
+    impl crate::dialect::DialectTableFunc for WaitingCode {
         fn rows(
             &self,
             _context: &crate::dialect::CallContext<'_>,
             _columns: &[ast::ValueType],
             _definitions: Option<&[String]>,
             args: &[Value],
-        ) -> crate::Result<crate::dialect::SetRows> {
+        ) -> crate::Result<crate::dialect::TableFuncRows> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let argument = args[0].clone();
             Ok(Box::new((0..4).map(move |item| {

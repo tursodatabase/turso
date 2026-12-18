@@ -211,10 +211,10 @@ impl Dialect for PostgresDialect {
         turso_core::dialect::format_table_sql(tbl_name, body)
     }
 
-    fn table_statement_with_call_schemas(
+    fn qualify_calls_in_ddl(
         &self,
         statement: &str,
-        calls: &[turso_core::dialect::CallSchema],
+        calls: &[turso_core::dialect::CallQualifier],
     ) -> Result<String> {
         // FIXME(pg-catalog): PostgreSQL stores function oids in the expression tree. Here
         // the schema is spliced into the stored statement text instead.
@@ -454,7 +454,7 @@ impl Dialect for PostgresDialect {
             // The engine's typed setval code checks the value with this function.
             ScalarFunc::SetVal => turso_core::dialect::call_builtin_scalar(context, func, args),
             _ => unreachable!(
-                "the typer decides the function of a call, and the code of its pg_proc row runs it"
+                "the typer decides the function of a call, and the implementation of its pg_proc row runs it"
             ),
         }
     }
@@ -861,8 +861,8 @@ impl Dialect for PostgresDialect {
         turso_core::dialect::BooleanEvaluation::StopWhenDecided
     }
 
-    fn row_count_evaluation(&self) -> turso_core::dialect::RowCountEvaluation {
-        turso_core::dialect::RowCountEvaluation::DialectCode
+    fn limit_offset_evaluation(&self) -> turso_core::dialect::LimitOffsetEvaluation {
+        turso_core::dialect::LimitOffsetEvaluation::ByDialect
     }
 
     fn rejects_scalar_subquery_with_several_rows(&self) -> bool {
@@ -3050,7 +3050,7 @@ fn index_expression_type(
 /// The columns of a bound index key: those bound to [ast::TableInternalId::SELF_TABLE].
 struct IndexedTable<'a>(&'a BTreeTable);
 
-impl ast::BoundTypes for IndexedTable<'_> {
+impl ast::ColumnTypes for IndexedTable<'_> {
     fn column_type(&self, table: ast::TableInternalId, column: usize) -> ast::ValueType {
         assert!(
             table.is_self_table(),
@@ -5772,7 +5772,7 @@ mod tests {
             let texts: Vec<String> = sorted.iter().map(|row| row[0].to_string()).collect();
             assert_eq!(texts, ["{1}", "{1,5}", "{2}", "{NULL}"], "reopen {reopen}");
             // FIXME(pg-opfamily): MVCC refuses btarraycmp keys, because the function can fail
-            // (ComparisonCode::total). PostgreSQL makes the index.
+            // (DialectCompareFunc::infallible). PostgreSQL makes the index.
             let error = conn.execute("CREATE INDEX u_a ON u(a)").unwrap_err();
             assert_eq!(
                 crate::error::sqlstate(error.core_error()),

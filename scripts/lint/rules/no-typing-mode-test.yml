@@ -4,7 +4,7 @@
 # - it reads its own data: a typed node (ast::Expr::Typed), the type of a
 #   column (Column::value_type), the types of the result columns
 #   (plan::result_value_types);
-# - it calls a step of crate::translate::typing::Typing, which does nothing
+# - it calls a step of crate::translate::typing::TyperHandle, which does nothing
 #   for a statement with no typer;
 # - it asks the dialect one named rule (a method of Dialect or DialectChecks).
 #
@@ -20,7 +20,7 @@
 id: no-typing-mode-test
 language: rust
 severity: error
-message: "Do not test whether the statement or the dialect has a typer. Read a typed node or the type of a column, call a step of Typing, or ask the dialect a named rule. See scripts/lint/rules/no-typing-mode-test.yml."
+message: "Do not test whether the statement or the dialect has a typer. Read a typed node or the type of a column, call a step of TyperHandle, or ask the dialect a named rule. See scripts/lint/rules/no-typing-mode-test.yml."
 files:
   - core/**/*.rs
 ignores:

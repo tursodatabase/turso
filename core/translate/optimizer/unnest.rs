@@ -173,7 +173,7 @@ pub(crate) fn rewrite_correlated_subqueries(
     resolver: &Resolver<'_>,
     mode: UnnestMode<'_>,
 ) -> Result<bool> {
-    if resolver.typing.is_typed() {
+    if resolver.typing.has_typer() {
         // FIXME(pg-opfamily): the rewrite reads only SQLite comparisons. A typed column equality
         // needs an operator family lookup, and no hook gives one yet.
         return Ok(false);

@@ -132,10 +132,10 @@ impl Dialect for DialectThatCannotParse {
         format_table_sql(tbl_name, body)
     }
 
-    fn table_statement_with_call_schemas(
+    fn qualify_calls_in_ddl(
         &self,
         _statement: &str,
-        _calls: &[crate::dialect::CallSchema],
+        _calls: &[crate::dialect::CallQualifier],
     ) -> Result<String> {
         unreachable!("the typer of this dialect gives no schema for a function")
     }
@@ -428,8 +428,8 @@ impl Dialect for DialectThatCannotParse {
         crate::dialect::BooleanEvaluation::BothOperands
     }
 
-    fn row_count_evaluation(&self) -> crate::dialect::RowCountEvaluation {
-        crate::dialect::RowCountEvaluation::MustBeInteger
+    fn limit_offset_evaluation(&self) -> crate::dialect::LimitOffsetEvaluation {
+        crate::dialect::LimitOffsetEvaluation::MustBeInteger
     }
 
     fn rejects_scalar_subquery_with_several_rows(&self) -> bool {

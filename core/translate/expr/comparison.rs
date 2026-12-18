@@ -11,7 +11,7 @@ use super::{
     get_expr_affinity, truth_test_rhs,
 };
 use crate::ast;
-use crate::dialect::{DialectTyper, KeyNeed, Strategy};
+use crate::dialect::{DialectTyper, KeyRequirement, Strategy};
 use crate::translate::collate::{
     comparison_collation, dialect_key_collation, in_list_collation, key_order_collation,
     CollationSeq,
@@ -329,7 +329,7 @@ impl<'a> Comparison<'a> {
                     type_of(&keys.rhs)?,
                     "the two hash keys of an operator have one type"
                 );
-                let collation = dialect_key_collation(typer, key_type, KeyNeed::Equality)?;
+                let collation = dialect_key_collation(typer, key_type, KeyRequirement::Equality)?;
                 (
                     Cow::Owned(keys.lhs),
                     Cow::Owned(keys.rhs),

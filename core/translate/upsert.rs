@@ -220,13 +220,13 @@ pub(super) fn resolve_upsert_target(
     for (position, expr) in target_exprs.enumerate() {
         // A target is an index key, and the WHERE is a partial index's WHERE.
         let place = if position < key_count {
-            crate::dialect::ExprPlace::IndexKey
+            crate::dialect::ExprClauseKind::IndexKey
         } else {
-            crate::dialect::ExprPlace::Condition { clause: "WHERE" }
+            crate::dialect::ExprClauseKind::Condition { clause: "WHERE" }
         };
         let scope = BindScope {
             query: Some(&target_query),
-            completion: crate::translate::expr::Completion::Place(place),
+            completion: crate::translate::expr::FinishMode::Place(place),
             ..*scope
         };
         let mut expr = expr.clone();
@@ -447,7 +447,7 @@ pub(super) fn bind_do_update(
         clause: SubqueryOrigin::DmlSet,
         query: Some(&query),
         pseudo_tables: &pseudo_tables,
-        completion: crate::translate::expr::Completion::ByCaller,
+        completion: crate::translate::expr::FinishMode::ByCaller,
         ..*scope
     };
     for set in sets.iter_mut() {
@@ -465,8 +465,8 @@ pub(super) fn bind_do_update(
     }
     // SQLite binds the WHERE after the SET values.
     let where_scope = BindScope {
-        completion: crate::translate::expr::Completion::Place(
-            crate::dialect::ExprPlace::Condition { clause: "WHERE" },
+        completion: crate::translate::expr::FinishMode::Place(
+            crate::dialect::ExprClauseKind::Condition { clause: "WHERE" },
         ),
         ..set_scope.in_clause(SubqueryOrigin::DmlWhere)
     };

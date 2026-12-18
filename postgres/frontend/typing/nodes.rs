@@ -4,7 +4,7 @@
 //! constructors for the nodes that the typer writes.
 
 use turso_ast::{
-    self as ast, BoundTypes, CoercionForm, CollationId, Datum, DialectType, Expr, Operator,
+    self as ast, CoercionForm, CollationId, ColumnTypes, Datum, DialectType, Expr, Operator,
     SubqueryType, TypeId, TypeMod, Typed, UnaryOperator,
 };
 
@@ -96,7 +96,7 @@ pub(super) fn expression_returns_set(_expr: &Expr) -> bool {
 }
 
 /// Port of `exprType`.
-pub(super) fn expr_type(cx: &dyn BoundTypes, expr: &Expr) -> Result<Oid> {
+pub(super) fn expr_type(cx: &dyn ColumnTypes, expr: &Expr) -> Result<Oid> {
     Ok(match expr {
         Expr::Column { table, column, .. } => cx.column_type(*table, *column).ty.id.0,
         Expr::Binary(_, Operator::And | Operator::Or, _)
@@ -149,7 +149,7 @@ pub(super) fn expr_type(cx: &dyn BoundTypes, expr: &Expr) -> Result<Oid> {
 }
 
 /// Port of `exprTypmod`. -1 when there is none.
-pub(super) fn expr_typmod(cx: &dyn BoundTypes, expr: &Expr) -> Result<i32> {
+pub(super) fn expr_typmod(cx: &dyn ColumnTypes, expr: &Expr) -> Result<i32> {
     Ok(match expr {
         Expr::Column { table, column, .. } => cx.column_type(*table, *column).ty.modifier.0,
         Expr::SubqueryResult {
@@ -216,7 +216,7 @@ pub(super) fn expr_typmod(cx: &dyn BoundTypes, expr: &Expr) -> Result<i32> {
 
 /// The typmod that all `exprs` share with type `commontype`, or -1.
 fn common_typmod(
-    cx: &dyn BoundTypes,
+    cx: &dyn ColumnTypes,
     commontype: Oid,
     exprs: &mut dyn Iterator<Item = &Expr>,
 ) -> Result<i32> {
@@ -239,7 +239,7 @@ fn common_typmod(
 }
 
 /// Port of `exprCollation`. 0 when the type has none.
-pub(super) fn expr_collation(cx: &dyn BoundTypes, expr: &Expr) -> Result<Oid> {
+pub(super) fn expr_collation(cx: &dyn ColumnTypes, expr: &Expr) -> Result<Oid> {
     Ok(match expr {
         Expr::Column { table, column, .. } => cx.column_type(*table, *column).collation.0,
         Expr::Binary(_, Operator::And | Operator::Or, _)
@@ -298,7 +298,7 @@ pub(super) fn expr_collation(cx: &dyn BoundTypes, expr: &Expr) -> Result<Oid> {
 
 /// The subquery result column that an `Expr::SubqueryResult` reads.
 fn sublink_column(
-    cx: &dyn BoundTypes,
+    cx: &dyn ColumnTypes,
     subquery_id: ast::TableInternalId,
     column: usize,
 ) -> Result<ast::ValueType> {
@@ -310,7 +310,7 @@ fn sublink_column(
 
 /// Port of `applyRelabelType` with `overwrite_ok`.
 pub(super) fn apply_relabel_type(
-    cx: &dyn BoundTypes,
+    cx: &dyn ColumnTypes,
     mut arg: Expr,
     rtype: Oid,
     rtypmod: i32,

@@ -13,11 +13,11 @@ use std::sync::Arc;
 
 use crate::typing::{Builtins, Environment, Error, SearchPath, StatementTyper, Typer};
 use turso_ast::typed::{
-    AssignKind, AssignTarget, BooleanTest, CallKind, CallShape, ExprPlace, ResultListUse,
-    SqlValueFunction, UnifyPlace,
+    AssignKind, AssignTarget, BooleanTest, CallKind, CallSyntax, ExprClauseKind, ResultListUse,
+    SqlValueFunction, UnifyKind,
 };
 use turso_ast::{
-    self as ast, BoundTypes, CollationId, Datum, DialectType, Distinctness, Expr, FunctionTail,
+    self as ast, CollationId, ColumnTypes, Datum, DialectType, Distinctness, Expr, FunctionTail,
     Literal, Name, Operator, OperatorName, Parameter, SortOrder, SortedColumn, TableInternalId,
     TypeId, TypeMod, Typed, UnaryOperator, Unresolved, ValueType,
 };
@@ -152,7 +152,7 @@ impl Environment for Env {
 /// The typing context of the tests: the columns of table `t`.
 struct Cx;
 
-impl BoundTypes for Cx {
+impl ColumnTypes for Cx {
     fn column_type(&self, _table: TableInternalId, column: usize) -> ValueType {
         let (_, ty, modifier, collation) = COLUMNS[column];
         ValueType {
@@ -580,9 +580,9 @@ fn bind_call(typer: &mut StatementTyper, expr: &mut Expr) -> Result<(), Error> {
             }
             if let Some(filter) = &mut filter_over.filter_clause {
                 bind(typer, filter)?;
-                typer.finish(filter, ExprPlace::Condition { clause: "FILTER" }, &CX)?;
+                typer.finish(filter, ExprClauseKind::Condition { clause: "FILTER" }, &CX)?;
             }
-            CallShape {
+            CallSyntax {
                 star: false,
                 distinct: distinctness.is_some(),
                 ordered: !order_by.is_empty(),
@@ -594,9 +594,9 @@ fn bind_call(typer: &mut StatementTyper, expr: &mut Expr) -> Result<(), Error> {
         Expr::FunctionCallStar { filter_over, .. } => {
             if let Some(filter) = &mut filter_over.filter_clause {
                 bind(typer, filter)?;
-                typer.finish(filter, ExprPlace::Condition { clause: "FILTER" }, &CX)?;
+                typer.finish(filter, ExprClauseKind::Condition { clause: "FILTER" }, &CX)?;
             }
-            CallShape {
+            CallSyntax {
                 star: true,
                 distinct: false,
                 ordered: false,
@@ -1085,7 +1085,7 @@ impl T {
         let mut typer = self.typer.statement();
         let result = (|| {
             bind(&mut typer, &mut expr)?;
-            typer.finish(&mut expr, ExprPlace::Result, &CX)?;
+            typer.finish(&mut expr, ExprClauseKind::Result, &CX)?;
             typer.finish_result_list(&mut [&mut expr], ResultListUse::Query, &CX)?;
             let ty = typer.value_type(&expr, &CX)?;
             Ok(format!("{} :: {}", render(&expr), render_value_type(ty)))
@@ -1098,7 +1098,11 @@ impl T {
         let mut typer = self.typer.statement();
         let result = (|| {
             bind(&mut typer, &mut expr)?;
-            typer.finish(&mut expr, ExprPlace::Condition { clause: "WHERE" }, &CX)?;
+            typer.finish(
+                &mut expr,
+                ExprClauseKind::Condition { clause: "WHERE" },
+                &CX,
+            )?;
             Ok(render(&expr))
         })();
         self.compare("cond", sql, "", result);
@@ -1109,27 +1113,31 @@ impl T {
         let mut typer = self.typer.statement();
         let result = (|| {
             bind(&mut typer, &mut expr)?;
-            typer.finish(&mut expr, ExprPlace::RowCount { clause: "LIMIT" }, &CX)?;
+            typer.finish(
+                &mut expr,
+                ExprClauseKind::LimitOffset { clause: "LIMIT" },
+                &CX,
+            )?;
             Ok(render(&expr))
         })();
         self.compare("limit", sql, "", result);
     }
 
     /// The query `sql`, whose first column takes the common type of `inputs`.
-    pub(super) fn query(&self, sql: &str, place: UnifyPlace, mut inputs: Vec<Expr>) {
+    pub(super) fn query(&self, sql: &str, place: UnifyKind, mut inputs: Vec<Expr>) {
         let mut typer = self.typer.statement();
         let result = (|| {
             for input in &mut inputs {
                 bind(&mut typer, input)?;
             }
-            if place == UnifyPlace::JoinUsing {
+            if place == UnifyKind::JoinUsing {
                 // PostgreSQL types the equality of the two columns before it merges them, so the
                 // equality's error comes first.
                 let mut equality = op("=", inputs[0].clone(), inputs[1].clone());
                 typer.type_node(&mut equality, &CX)?;
             }
             let mut inputs: Vec<&mut Expr> = inputs.iter_mut().collect();
-            let contexts: Vec<&dyn BoundTypes> = inputs.iter().map(|_| &CX as _).collect();
+            let contexts: Vec<&dyn ColumnTypes> = inputs.iter().map(|_| &CX as _).collect();
             let ty = typer.unify(&mut inputs, &contexts, place)?;
             Ok(render_value_type(ty))
         })();
@@ -1149,7 +1157,7 @@ impl T {
         let mut typer = self.typer.statement();
         let result = (|| {
             bind(&mut typer, &mut first)?;
-            typer.finish(&mut first, ExprPlace::Result, &CX)?;
+            typer.finish(&mut first, ExprClauseKind::Result, &CX)?;
             typer.finish_result_list(&mut [&mut first], ResultListUse::SetOperationArm, &CX)?;
             let declared = typer.recursive_column_type(typer.value_type(&first, &CX)?);
             let column = COLUMNS.iter().position(|c| c.0 == stand_in).unwrap();
@@ -1159,12 +1167,12 @@ impl T {
                 "the column {stand_in} cannot stand in for x of {first_sql}"
             );
             bind(&mut typer, &mut second)?;
-            typer.finish(&mut second, ExprPlace::Result, &CX)?;
+            typer.finish(&mut second, ExprClauseKind::Result, &CX)?;
             typer.finish_result_list(&mut [&mut second], ResultListUse::SetOperationArm, &CX)?;
             let overall = typer.unify(
                 &mut [&mut first, &mut second],
                 &[&CX, &CX],
-                UnifyPlace::Union,
+                UnifyKind::Union,
             )?;
             typer.check_recursive_column("r", 0, declared, overall)?;
             Ok(render_value_type(overall))
@@ -1183,7 +1191,7 @@ impl T {
             };
             bind(&mut typer, &mut expr)?;
             typer.assign(&mut expr, &target, &CX)?;
-            typer.finish(&mut expr, ExprPlace::Stored, &CX)?;
+            typer.finish(&mut expr, ExprClauseKind::Stored, &CX)?;
             Ok(render(&expr))
         })();
         self.compare("default", column, sql, result);
@@ -1203,7 +1211,7 @@ impl T {
             };
             bind(&mut typer, &mut expr)?;
             typer.assign(&mut expr, &target, &CX)?;
-            typer.finish(&mut expr, ExprPlace::Stored, &CX)?;
+            typer.finish(&mut expr, ExprClauseKind::Stored, &CX)?;
             Ok("ok".to_string())
         })();
         self.compare("insert", column, sql, result);
@@ -1224,7 +1232,7 @@ impl T {
     fn prepare_result(&self, mut expr: Expr) -> Result<String, Error> {
         let mut typer = self.typer.statement();
         bind(&mut typer, &mut expr)?;
-        typer.finish(&mut expr, ExprPlace::Result, &CX)?;
+        typer.finish(&mut expr, ExprClauseKind::Result, &CX)?;
         typer.finish_result_list(&mut [&mut expr], ResultListUse::Query, &CX)?;
         let parameters = typer.finish_statement()?;
         let parameters: Vec<String> = parameters.iter().map(|ty| ty.id.0.to_string()).collect();
@@ -1280,24 +1288,24 @@ impl T {
 
     /// `SELECT 1 FROM t ORDER BY sql`: the key's tree, operators and whether it hashes.
     pub(super) fn orderby(&self, sql: &str, expr: Expr) {
-        let result = self.sort_or_group(expr, turso_ast::typed::KeyNeed::Order);
+        let result = self.sort_or_group(expr, turso_ast::typed::KeyRequirement::Order);
         self.compare("orderby", sql, "", result);
     }
 
     /// `SELECT 1 FROM t GROUP BY sql`.
     pub(super) fn groupby(&self, sql: &str, expr: Expr) {
-        let result = self.sort_or_group(expr, turso_ast::typed::KeyNeed::Equality);
+        let result = self.sort_or_group(expr, turso_ast::typed::KeyRequirement::Equality);
         self.compare("groupby", sql, "", result);
     }
 
     fn sort_or_group(
         &self,
         mut expr: Expr,
-        need: turso_ast::typed::KeyNeed,
+        need: turso_ast::typed::KeyRequirement,
     ) -> Result<String, Error> {
         let mut typer = self.typer.statement();
         bind(&mut typer, &mut expr)?;
-        typer.finish(&mut expr, ExprPlace::SortOrGroup, &CX)?;
+        typer.finish(&mut expr, ExprClauseKind::SortOrGroup, &CX)?;
         let order = self.typer.key_order(typer.value_type(&expr, &CX)?, need)?;
         Ok(format!(
             "{} :: {} {} {}",
@@ -1328,7 +1336,7 @@ impl T {
         let mut typer = self.typer.statement();
         let result = (|| {
             bind(&mut typer, &mut expr)?;
-            typer.finish(&mut expr, ExprPlace::Result, &CX)?;
+            typer.finish(&mut expr, ExprClauseKind::Result, &CX)?;
             let Expr::Typed(node) = &expr else {
                 panic!("a call of a function is a typed node");
             };
@@ -1348,7 +1356,7 @@ impl T {
     pub(super) fn typer_only(&self, mut expr: Expr) -> Result<String, Error> {
         let mut typer = self.typer.statement();
         bind(&mut typer, &mut expr)?;
-        typer.finish(&mut expr, ExprPlace::Result, &CX)?;
+        typer.finish(&mut expr, ExprClauseKind::Result, &CX)?;
         Ok(render(&expr))
     }
 

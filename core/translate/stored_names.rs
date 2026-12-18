@@ -3,7 +3,7 @@
 //! schema, so it keeps meaning the same object when the search path changes.
 
 use crate::ast;
-use crate::dialect::CallSchema;
+use crate::dialect::CallQualifier;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{walk_expr_mut, WalkControl};
 use crate::translate::sequence::bind_sequence_call;
@@ -136,7 +136,7 @@ pub(super) fn statement_with_call_schemas<'a>(
             )));
         };
         if let Some(schema) = schema {
-            calls.extend(args.into_iter().map(|args| CallSchema {
+            calls.extend(args.into_iter().map(|args| CallQualifier {
                 name: name.clone(),
                 args,
                 schema: schema.clone(),
@@ -151,7 +151,7 @@ pub(super) fn statement_with_call_schemas<'a>(
     resolver
         .catalog
         .dialect
-        .table_statement_with_call_schemas(statement, &calls)
+        .qualify_calls_in_ddl(statement, &calls)
         .map(Cow::Owned)
 }
 

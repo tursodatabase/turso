@@ -2499,7 +2499,7 @@ pub(super) fn bound_column_default<'a>(
     }
     Ok(resolver
         .typing
-        .null_of_column(column, resolver)?
+        .implicit_null_default(column, resolver)?
         .map(Cow::Owned))
 }
 
@@ -2557,7 +2557,7 @@ fn bind_insert_values(
                             // string when DQS is on and any other name is an error.
                             let mut no_tables = TableReferences::new(vec![], vec![]);
                             let value_scope = BindScope {
-                                completion: crate::translate::expr::Completion::ByCaller,
+                                completion: crate::translate::expr::FinishMode::ByCaller,
                                 ..*scope
                             };
                             // FIXME(pg-insert-row): PostgreSQL types the whole row before

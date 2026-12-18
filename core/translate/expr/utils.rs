@@ -1,7 +1,7 @@
 use super::*;
 
 /// Converts an integer read from `column` to a real when the column has SQLite's REAL type. A
-/// typed dialect column keeps the stored value, because only dialect code converts it.
+/// typed dialect column keeps the stored value, because only the dialect's functions convert it.
 pub fn maybe_apply_affinity(column: &Column, target_register: usize, program: &mut ProgramBuilder) {
     if column.value_type().is_none() && column.ty() == Type::Real {
         program.emit_insn(Insn::RealAffinity {
