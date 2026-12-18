@@ -25,7 +25,7 @@ use crate::trace::Origin;
 use sql_gen_macros::trace_gen;
 
 /// Generate a SELECT statement.
-pub fn generate_select<C: Capabilities>(
+pub(crate) fn generate_select<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<crate::ast::Stmt, GenError> {
@@ -46,7 +46,7 @@ pub fn generate_select<C: Capabilities>(
 /// them can still read tables. A WHERE clause is added with
 /// `SelectConfig::tableless_where_probability`.
 #[trace_gen(Origin::Select)]
-pub fn generate_tableless_select<C: Capabilities>(
+fn generate_tableless_select<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<SelectStmt, GenError> {
@@ -169,7 +169,7 @@ fn generate_supported_correlation_predicate(ctx: &mut Context) -> Option<Expr> {
 /// Always returns exactly one column. Non-aggregate forms use `LIMIT 1`;
 /// ungrouped aggregate forms already return one row.
 #[trace_gen(Origin::Subquery)]
-pub fn generate_simple_select<C: Capabilities>(
+pub(super) fn generate_simple_select<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<SelectStmt, GenError> {
@@ -178,7 +178,7 @@ pub fn generate_simple_select<C: Capabilities>(
 
 /// Generate the SELECT inside an EXISTS expression.
 #[trace_gen(Origin::Subquery)]
-pub fn generate_exists_select<C: Capabilities>(
+pub(super) fn generate_exists_select<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<SelectStmt, GenError> {
@@ -187,7 +187,7 @@ pub fn generate_exists_select<C: Capabilities>(
 
 /// Generate the single-column SELECT inside an IN expression.
 #[trace_gen(Origin::Subquery)]
-pub fn generate_in_select<C: Capabilities>(
+pub(super) fn generate_in_select<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<SelectStmt, GenError> {
@@ -196,7 +196,7 @@ pub fn generate_in_select<C: Capabilities>(
 
 /// Generate a scalar subquery whose one column has type `want`.
 #[trace_gen(Origin::Subquery)]
-pub fn generate_typed_scalar_select<C: Capabilities>(
+pub(super) fn generate_typed_scalar_select<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
     want: DataType,
@@ -207,7 +207,7 @@ pub fn generate_typed_scalar_select<C: Capabilities>(
 /// Generate the SELECT inside an IN expression, with one column of type
 /// `want`.
 #[trace_gen(Origin::Subquery)]
-pub fn generate_typed_in_select<C: Capabilities>(
+pub(super) fn generate_typed_in_select<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
     want: DataType,
@@ -2207,7 +2207,7 @@ fn generate_compound_order_by(
 /// that can be used as FROM sources or JOIN targets. This function is public
 /// so it can be reused by INSERT/UPDATE/DELETE generation.
 #[trace_gen(Origin::Cte)]
-pub fn generate_with_clause<C: Capabilities>(
+pub(super) fn generate_with_clause<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<(WithClause, Vec<Table>), GenError> {

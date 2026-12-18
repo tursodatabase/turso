@@ -184,7 +184,7 @@ impl SelectStmt {
 
     /// Returns a reason code when this SELECT contains a potentially
     /// non-deterministic LIMIT query.
-    pub fn unordered_limit_reason(&self) -> Option<&'static str> {
+    fn unordered_limit_reason(&self) -> Option<&'static str> {
         // Check CTE inner queries
         if let Some(with) = &self.with_clause {
             for cte in &with.ctes {
@@ -275,7 +275,7 @@ impl SelectStmt {
     /// Returns a reason code when this SELECT (or any nested subquery) has `LIMIT`
     /// with `ORDER BY` that doesn't include a unique column, meaning tie-breaking
     /// is engine-dependent.
-    pub fn non_unique_order_by_reason(&self, schema: &Schema) -> Option<&'static str> {
+    fn non_unique_order_by_reason(&self, schema: &Schema) -> Option<&'static str> {
         // Compound SELECTs with LIMIT always flag as non-unique: ORDER BY uses
         // positional indices so unique-column checking doesn't apply.
         if self.limit.is_some() && !self.compounds.is_empty() {
@@ -396,7 +396,7 @@ impl Expr {
 
     /// Returns a reason code when this expression contains a potentially
     /// non-deterministic LIMIT query in a nested subquery.
-    pub fn unordered_limit_reason(&self) -> Option<&'static str> {
+    fn unordered_limit_reason(&self) -> Option<&'static str> {
         match self {
             Expr::Subquery(s) => s.unordered_limit_reason(),
             Expr::InSubquery(i) => i
@@ -450,7 +450,7 @@ impl Expr {
 
     /// Schema-aware check: returns a reason code when a nested subquery has
     /// `LIMIT` with `ORDER BY` that doesn't include a unique column.
-    pub fn non_unique_order_by_reason(&self, schema: &Schema) -> Option<&'static str> {
+    fn non_unique_order_by_reason(&self, schema: &Schema) -> Option<&'static str> {
         match self {
             Expr::Subquery(s) => s.non_unique_order_by_reason(schema),
             Expr::InSubquery(i) => i
@@ -512,7 +512,7 @@ impl Expr {
     /// Returns true if this expression contains an aggregate function call
     /// (COUNT, SUM, AVG, TOTAL, GROUP_CONCAT, MIN, MAX) at any nesting level,
     /// excluding independent subqueries (which have their own scope).
-    pub fn contains_aggregate(&self) -> bool {
+    pub(crate) fn contains_aggregate(&self) -> bool {
         match self {
             Expr::FunctionCall(fc) => {
                 let upper = fc.name.to_uppercase();
@@ -559,7 +559,7 @@ impl Expr {
 
     /// Returns true if this expression references a column (at any depth,
     /// excluding independent subqueries).
-    pub fn contains_column_ref(&self) -> bool {
+    pub(crate) fn contains_column_ref(&self) -> bool {
         match self {
             Expr::ColumnRef(_) => true,
             Expr::FunctionCall(fc) => fc.inputs().any(|a| a.contains_column_ref()),
@@ -599,7 +599,7 @@ impl Expr {
     /// Returns true if this expression tree contains a scalar subquery node.
     ///
     /// Note that this intentionally excludes EXISTS/IN-subquery forms.
-    pub fn contains_scalar_subquery(&self) -> bool {
+    fn contains_scalar_subquery(&self) -> bool {
         match self {
             Expr::Subquery(_) => true,
             Expr::FunctionCall(fc) => fc.inputs().any(|a| a.contains_scalar_subquery()),
@@ -687,10 +687,10 @@ impl fmt::Display for CteMaterialization {
 /// A single CTE definition: `name[(col1, col2)] AS [MATERIALIZED ](SELECT ...)`.
 #[derive(Debug, Clone)]
 pub struct CteDefinition {
-    pub name: String,
-    pub column_aliases: Vec<String>,
-    pub materialization: CteMaterialization,
-    pub query: SelectStmt,
+    pub(crate) name: String,
+    pub(crate) column_aliases: Vec<String>,
+    pub(crate) materialization: CteMaterialization,
+    pub(crate) query: SelectStmt,
 }
 
 impl fmt::Display for CteDefinition {
@@ -713,7 +713,7 @@ impl fmt::Display for CteDefinition {
 /// A WITH clause containing one or more CTEs.
 #[derive(Debug, Clone)]
 pub struct WithClause {
-    pub ctes: Vec<CteDefinition>,
+    pub(crate) ctes: Vec<CteDefinition>,
 }
 
 impl fmt::Display for WithClause {
@@ -732,13 +732,13 @@ impl fmt::Display for WithClause {
 /// The FROM clause of a SELECT statement.
 #[derive(Debug, Clone)]
 pub struct FromClause {
-    pub source: FromSource,
-    pub alias: Option<String>,
+    pub(crate) source: FromSource,
+    pub(crate) alias: Option<String>,
 }
 
 /// What a FROM clause reads from.
 #[derive(Debug, Clone)]
-pub enum FromSource {
+pub(crate) enum FromSource {
     /// A table, view or CTE name.
     Table(String),
     /// A derived table. The AST is kept so that AST walkers can see inside it.
@@ -757,20 +757,20 @@ impl fmt::Display for FromSource {
 /// A JOIN clause.
 #[derive(Debug, Clone)]
 pub struct JoinClause {
-    pub join_type: JoinType,
+    pub(crate) join_type: JoinType,
     /// SQLite treats NATURAL as a modifier that can combine with LEFT, RIGHT, or FULL.
-    pub natural: bool,
+    pub(crate) natural: bool,
     pub table: String,
-    pub alias: Option<String>,
-    pub constraint: Option<JoinConstraint>,
+    pub(crate) alias: Option<String>,
+    pub(crate) constraint: Option<JoinConstraint>,
     /// Parenthesized groups that end after this join, innermost first. Each
     /// group starts before the FROM table. An entry holds the group alias.
-    pub closed_groups: Vec<Option<String>>,
+    pub(crate) closed_groups: Vec<Option<String>>,
 }
 
 /// The type of JOIN.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JoinType {
+pub(crate) enum JoinType {
     Inner,
     Left,
     Right,
@@ -795,7 +795,7 @@ impl fmt::Display for JoinType {
 
 /// An ON or USING clause for a JOIN.
 #[derive(Debug, Clone)]
-pub enum JoinConstraint {
+pub(crate) enum JoinConstraint {
     On(Expr),
     Using(Vec<String>),
 }
@@ -811,7 +811,7 @@ impl fmt::Display for JoinConstraint {
 
 /// A compound operator connecting two SELECT arms.
 #[derive(Debug, Clone, Copy)]
-pub enum CompoundOperator {
+pub(crate) enum CompoundOperator {
     Union,
     UnionAll,
     Intersect,
@@ -831,12 +831,12 @@ impl fmt::Display for CompoundOperator {
 
 /// A compound SELECT arm (e.g. `UNION SELECT ...`).
 #[derive(Debug, Clone)]
-pub struct CompoundSelectArm {
-    pub operator: CompoundOperator,
-    pub distinct: bool,
-    pub columns: Vec<SelectColumn>,
-    pub from: Option<FromClause>,
-    pub where_clause: Option<Expr>,
+pub(crate) struct CompoundSelectArm {
+    pub(crate) operator: CompoundOperator,
+    pub(crate) distinct: bool,
+    pub(crate) columns: Vec<SelectColumn>,
+    pub(crate) from: Option<FromClause>,
+    pub(crate) where_clause: Option<Expr>,
 }
 
 impl fmt::Display for CompoundSelectArm {
@@ -867,26 +867,26 @@ impl fmt::Display for CompoundSelectArm {
 /// A SELECT statement.
 #[derive(Debug, Clone)]
 pub struct SelectStmt {
-    pub with_clause: Option<WithClause>,
-    pub distinct: bool,
-    pub columns: Vec<SelectColumn>,
+    pub(crate) with_clause: Option<WithClause>,
+    pub(crate) distinct: bool,
+    pub(crate) columns: Vec<SelectColumn>,
     /// The FROM clause. None for table-less SELECTs (e.g. `SELECT 1+2`).
-    pub from: Option<FromClause>,
-    pub joins: Vec<JoinClause>,
-    pub where_clause: Option<Expr>,
-    pub group_by: Option<GroupByClause>,
+    pub(crate) from: Option<FromClause>,
+    pub(crate) joins: Vec<JoinClause>,
+    pub(crate) where_clause: Option<Expr>,
+    pub(crate) group_by: Option<GroupByClause>,
     /// Compound arms (UNION/INTERSECT/EXCEPT) following the first SELECT core.
-    pub compounds: Vec<CompoundSelectArm>,
-    pub order_by: Vec<OrderByItem>,
-    pub limit: Option<u64>,
-    pub offset: Option<u64>,
+    pub(crate) compounds: Vec<CompoundSelectArm>,
+    pub(crate) order_by: Vec<OrderByItem>,
+    pub(crate) limit: Option<u64>,
+    pub(crate) offset: Option<u64>,
 }
 
 /// A GROUP BY clause with an optional HAVING condition.
 #[derive(Debug, Clone)]
-pub struct GroupByClause {
-    pub exprs: Vec<Expr>,
-    pub having: Option<Expr>,
+pub(crate) struct GroupByClause {
+    pub(crate) exprs: Vec<Expr>,
+    pub(crate) having: Option<Expr>,
 }
 
 impl fmt::Display for SelectStmt {
@@ -980,9 +980,9 @@ impl fmt::Display for SelectStmt {
 
 /// A column in a SELECT statement.
 #[derive(Debug, Clone)]
-pub struct SelectColumn {
-    pub expr: Expr,
-    pub alias: Option<String>,
+pub(crate) struct SelectColumn {
+    pub(crate) expr: Expr,
+    pub(crate) alias: Option<String>,
 }
 
 impl fmt::Display for SelectColumn {
@@ -997,10 +997,10 @@ impl fmt::Display for SelectColumn {
 
 /// An ORDER BY item.
 #[derive(Debug, Clone)]
-pub struct OrderByItem {
-    pub expr: Expr,
-    pub direction: OrderDirection,
-    pub nulls: Option<NullsOrder>,
+pub(crate) struct OrderByItem {
+    pub(crate) expr: Expr,
+    pub(crate) direction: OrderDirection,
+    pub(crate) nulls: Option<NullsOrder>,
 }
 
 impl fmt::Display for OrderByItem {
@@ -1015,7 +1015,7 @@ impl fmt::Display for OrderByItem {
 
 /// Order direction.
 #[derive(Debug, Clone, Copy)]
-pub enum OrderDirection {
+pub(crate) enum OrderDirection {
     Asc,
     Desc,
 }
@@ -1031,7 +1031,7 @@ impl fmt::Display for OrderDirection {
 
 /// NULLS ordering.
 #[derive(Debug, Clone, Copy)]
-pub enum NullsOrder {
+pub(crate) enum NullsOrder {
     First,
     Last,
 }
@@ -1070,13 +1070,13 @@ impl fmt::Display for ConflictClause {
 /// An INSERT statement.
 #[derive(Debug, Clone)]
 pub struct InsertStmt {
-    pub with_clause: Option<WithClause>,
+    pub(crate) with_clause: Option<WithClause>,
     pub table: String,
-    pub columns: Vec<String>,
-    pub values: Vec<Vec<Expr>>,
-    pub conflict: Option<ConflictClause>,
+    pub(crate) columns: Vec<String>,
+    pub(crate) values: Vec<Vec<Expr>>,
+    pub(crate) conflict: Option<ConflictClause>,
     /// `ON CONFLICT (...) DO ...`, printed after the VALUES rows.
-    pub upsert: Option<UpsertClause>,
+    pub(crate) upsert: Option<UpsertClause>,
 }
 
 impl fmt::Display for InsertStmt {
@@ -1127,15 +1127,15 @@ impl fmt::Display for InsertStmt {
 /// An `ON CONFLICT` clause of an INSERT. It always names its conflict target,
 /// because PostgreSQL requires one for DO UPDATE and SQLite accepts it.
 #[derive(Debug, Clone)]
-pub struct UpsertClause {
+pub(crate) struct UpsertClause {
     /// The columns of a PRIMARY KEY, UNIQUE constraint or unique index.
-    pub target: Vec<String>,
-    pub action: UpsertAction,
+    pub(crate) target: Vec<String>,
+    pub(crate) action: UpsertAction,
 }
 
 /// What an `ON CONFLICT` clause does with the conflicting row.
 #[derive(Debug, Clone)]
-pub enum UpsertAction {
+pub(crate) enum UpsertAction {
     Nothing,
     Update {
         sets: Vec<(String, Expr)>,
@@ -1168,22 +1168,22 @@ impl fmt::Display for UpsertClause {
 /// An UPDATE statement.
 #[derive(Debug, Clone)]
 pub struct UpdateStmt {
-    pub with_clause: Option<WithClause>,
+    pub(crate) with_clause: Option<WithClause>,
     pub table: String,
-    pub alias: Option<String>,
-    pub sets: Vec<(String, Expr)>,
+    pub(crate) alias: Option<String>,
+    pub(crate) sets: Vec<(String, Expr)>,
     pub from: Option<FromClause>,
-    pub joins: Vec<JoinClause>,
-    pub where_clause: Option<Expr>,
-    pub conflict: Option<ConflictClause>,
-    pub returning: Option<Vec<Expr>>,
+    pub(crate) joins: Vec<JoinClause>,
+    pub(crate) where_clause: Option<Expr>,
+    pub(crate) conflict: Option<ConflictClause>,
+    pub(crate) returning: Option<Vec<Expr>>,
     /// Emit `NOT INDEXED` on the target and every FROM/JOIN table, forcing a
     /// rowid-order table scan. An `UPDATE ... FROM` where a target row matches
     /// several source rows uses one of them, and which one depends on the scan
     /// order the planner picks — Turso favors a covering index, SQLite a table
     /// scan, so the results differ. Pinning both engines to a table scan makes
     /// the choice deterministic.
-    pub not_indexed: bool,
+    pub(crate) not_indexed: bool,
 }
 
 impl fmt::Display for UpdateStmt {
@@ -1296,9 +1296,9 @@ fn write_group_ends(f: &mut fmt::Formatter<'_>, join: &JoinClause) -> fmt::Resul
 /// A DELETE statement.
 #[derive(Debug, Clone)]
 pub struct DeleteStmt {
-    pub with_clause: Option<WithClause>,
+    pub(crate) with_clause: Option<WithClause>,
     pub table: String,
-    pub where_clause: Option<Expr>,
+    pub(crate) where_clause: Option<Expr>,
 }
 
 impl fmt::Display for DeleteStmt {
@@ -1323,9 +1323,9 @@ pub struct CreateTableStmt {
     pub columns: Vec<ColumnDefStmt>,
     /// Table constraints, printed after the column definitions.
     pub constraints: Vec<TableConstraint>,
-    pub if_not_exists: bool,
-    pub strict: bool,
-    pub temporary: Option<TemporaryKeyword>,
+    pub(crate) if_not_exists: bool,
+    pub(crate) strict: bool,
+    pub(crate) temporary: Option<TemporaryKeyword>,
 }
 
 impl fmt::Display for CreateTableStmt {
@@ -1432,7 +1432,7 @@ impl fmt::Display for ForeignKeyClause {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TemporaryKeyword {
+pub(crate) enum TemporaryKeyword {
     Temp,
     Temporary,
 }
@@ -1449,7 +1449,7 @@ impl fmt::Display for TemporaryKeyword {
 /// A column definition in CREATE TABLE.
 #[derive(Debug, Clone)]
 pub struct ColumnDefStmt {
-    pub name: String,
+    pub(crate) name: String,
     pub data_type: DataType,
     /// The type name to write in place of the name of `data_type`, such as
     /// DECIMAL(10,2) for a NUMERIC column or ANY for an untyped column of a
@@ -1457,12 +1457,12 @@ pub struct ColumnDefStmt {
     pub type_name: Option<&'static str>,
     pub primary_key: bool,
     pub not_null: bool,
-    pub unique: bool,
+    pub(crate) unique: bool,
     pub default: Option<Expr>,
-    pub check: Option<Expr>,
+    pub(crate) check: Option<Expr>,
     /// `GENERATED ALWAYS AS (<expr>) STORED`. `None` means a regular column.
     /// When this is `Some`, `default`, `not_null`, and `unique` must all be unset.
-    pub generated: Option<Expr>,
+    pub(crate) generated: Option<Expr>,
     /// A column `REFERENCES` clause.
     pub references: Option<ForeignKeyClause>,
 }
@@ -1513,7 +1513,7 @@ impl fmt::Display for ColumnDefStmt {
 #[derive(Debug, Clone)]
 pub struct DropTableStmt {
     pub table: String,
-    pub if_exists: bool,
+    pub(crate) if_exists: bool,
 }
 
 impl fmt::Display for DropTableStmt {
@@ -1580,7 +1580,7 @@ pub struct CreateIndexStmt {
     pub table: String,
     pub columns: Vec<String>,
     pub unique: bool,
-    pub if_not_exists: bool,
+    pub(crate) if_not_exists: bool,
 }
 
 impl fmt::Display for CreateIndexStmt {
@@ -1610,7 +1610,7 @@ impl fmt::Display for CreateIndexStmt {
 #[derive(Debug, Clone)]
 pub struct DropIndexStmt {
     pub name: String,
-    pub if_exists: bool,
+    pub(crate) if_exists: bool,
 }
 
 impl fmt::Display for DropIndexStmt {
@@ -1626,7 +1626,7 @@ impl fmt::Display for DropIndexStmt {
 /// A PRAGMA foreign_key_list statement.
 #[derive(Debug, Clone)]
 pub struct PragmaForeignKeyListStmt {
-    pub database: Option<String>,
+    pub(crate) database: Option<String>,
     pub table: String,
 }
 
@@ -1643,23 +1643,23 @@ impl fmt::Display for PragmaForeignKeyListStmt {
 /// A CREATE TRIGGER statement.
 #[derive(Debug, Clone)]
 pub struct CreateTriggerStmt {
-    pub name: String,
+    pub(crate) name: String,
     /// **Must** be unqualified. The schema on which the trigger fires
     /// is determined by `temporary` (TEMP triggers can target tables in
     /// any schema) or by the schema of the non-temp trigger itself.
     /// SQLite's grammar does NOT accept `CREATE TRIGGER ... ON temp.t`
     /// — the qualifier belongs on the trigger NAME.
     pub table: String,
-    pub timing: TriggerTiming,
-    pub event: TriggerEvent,
-    pub for_each_row: bool,
-    pub when_clause: Option<Expr>,
-    pub body: Vec<TriggerStmt>,
-    pub if_not_exists: bool,
+    pub(crate) timing: TriggerTiming,
+    pub(crate) event: TriggerEvent,
+    pub(crate) for_each_row: bool,
+    pub(crate) when_clause: Option<Expr>,
+    pub(crate) body: Vec<TriggerStmt>,
+    pub(crate) if_not_exists: bool,
     /// When true, emit `CREATE TEMP TRIGGER`. TEMP triggers live in
     /// the temp schema regardless of their name's qualifier and can
     /// target tables in any attached database.
-    pub temporary: bool,
+    pub(crate) temporary: bool,
 }
 
 impl fmt::Display for CreateTriggerStmt {
@@ -1767,8 +1767,8 @@ impl fmt::Display for TriggerStmt {
 /// A DROP TRIGGER statement.
 #[derive(Debug, Clone)]
 pub struct DropTriggerStmt {
-    pub name: String,
-    pub if_exists: bool,
+    pub(crate) name: String,
+    pub(crate) if_exists: bool,
 }
 
 impl fmt::Display for DropTriggerStmt {
@@ -1846,19 +1846,19 @@ impl fmt::Display for Expr {
 // Recording constructors for Expr
 impl Expr {
     /// Create a column reference (records to context).
-    pub fn column_ref(ctx: &mut Context, table: Option<String>, column: String) -> Self {
+    pub(crate) fn column_ref(ctx: &mut Context, table: Option<String>, column: String) -> Self {
         ctx.record(ExprKind::ColumnRef);
         Expr::ColumnRef(ColumnRef { table, column })
     }
 
     /// Create a literal (records to context).
-    pub fn literal(ctx: &mut Context, lit: Literal) -> Self {
+    pub(crate) fn literal(ctx: &mut Context, lit: Literal) -> Self {
         ctx.record(ExprKind::Literal);
         Expr::Literal(lit)
     }
 
     /// Create a binary operation (records to context).
-    pub fn binary_op(ctx: &mut Context, left: Expr, op: BinOp, right: Expr) -> Self {
+    pub(crate) fn binary_op(ctx: &mut Context, left: Expr, op: BinOp, right: Expr) -> Self {
         ctx.record(ExprKind::BinaryOp);
         Expr::BinaryOp(Box::new(BinaryOpExpr {
             left,
@@ -1870,7 +1870,7 @@ impl Expr {
 
     /// Create `left LIKE right [ESCAPE escape]` or `left GLOB right` (records
     /// to context).
-    pub fn pattern_match(
+    pub(crate) fn pattern_match(
         ctx: &mut Context,
         left: Expr,
         op: BinOp,
@@ -1889,13 +1889,13 @@ impl Expr {
     }
 
     /// Create a unary operation (records to context).
-    pub fn unary_op(ctx: &mut Context, op: UnaryOp, operand: Expr) -> Self {
+    pub(crate) fn unary_op(ctx: &mut Context, op: UnaryOp, operand: Expr) -> Self {
         ctx.record(ExprKind::UnaryOp);
         Expr::UnaryOp(Box::new(UnaryOpExpr { op, operand }))
     }
 
     /// Create a function call (records to context).
-    pub fn function_call(ctx: &mut Context, name: String, args: Vec<Expr>) -> Self {
+    pub(crate) fn function_call(ctx: &mut Context, name: String, args: Vec<Expr>) -> Self {
         ctx.record(ExprKind::FunctionCall);
         Expr::FunctionCall(FunctionCallExpr {
             name,
@@ -1908,7 +1908,7 @@ impl Expr {
     }
 
     /// Create a `COUNT(*)` call (records to context).
-    pub fn count_star(ctx: &mut Context) -> Self {
+    pub(crate) fn count_star(ctx: &mut Context) -> Self {
         ctx.record(ExprKind::FunctionCall);
         Expr::FunctionCall(FunctionCallExpr {
             name: "COUNT".to_string(),
@@ -1939,13 +1939,13 @@ impl Expr {
     }
 
     /// Create a subquery (records to context).
-    pub fn subquery(ctx: &mut Context, select: SelectStmt) -> Self {
+    pub(crate) fn subquery(ctx: &mut Context, select: SelectStmt) -> Self {
         ctx.record(ExprKind::Subquery);
         Expr::Subquery(Box::new(select))
     }
 
     /// Create a CASE expression (records to context).
-    pub fn case_expr(
+    pub(crate) fn case_expr(
         ctx: &mut Context,
         operand: Option<Expr>,
         when_clauses: Vec<(Expr, Expr)>,
@@ -1960,7 +1960,7 @@ impl Expr {
     }
 
     /// Create a CAST expression (records to context).
-    pub fn cast(ctx: &mut Context, expr: Expr, target_type: DataType) -> Self {
+    pub(crate) fn cast(ctx: &mut Context, expr: Expr, target_type: DataType) -> Self {
         ctx.record(ExprKind::Cast);
         Expr::Cast(Box::new(CastExpr {
             expr,
@@ -1971,7 +1971,7 @@ impl Expr {
 
     /// Create a CAST expression that writes `type_name`, such as
     /// `double precision`, as the target type (records to context).
-    pub fn cast_as(
+    pub(crate) fn cast_as(
         ctx: &mut Context,
         expr: Expr,
         target_type: DataType,
@@ -1986,7 +1986,13 @@ impl Expr {
     }
 
     /// Create a BETWEEN expression (records to context).
-    pub fn between(ctx: &mut Context, expr: Expr, low: Expr, high: Expr, negated: bool) -> Self {
+    pub(crate) fn between(
+        ctx: &mut Context,
+        expr: Expr,
+        low: Expr,
+        high: Expr,
+        negated: bool,
+    ) -> Self {
         ctx.record(ExprKind::Between);
         Expr::Between(Box::new(BetweenExpr {
             expr,
@@ -1997,7 +2003,7 @@ impl Expr {
     }
 
     /// Create an IN list expression (records to context).
-    pub fn in_list(ctx: &mut Context, expr: Expr, list: Vec<Expr>, negated: bool) -> Self {
+    pub(crate) fn in_list(ctx: &mut Context, expr: Expr, list: Vec<Expr>, negated: bool) -> Self {
         ctx.record(ExprKind::InList);
         Expr::InList(Box::new(InListExpr {
             expr,
@@ -2007,19 +2013,24 @@ impl Expr {
     }
 
     /// Create an IS NULL expression (records to context).
-    pub fn is_null(ctx: &mut Context, expr: Expr, negated: bool) -> Self {
+    pub(crate) fn is_null(ctx: &mut Context, expr: Expr, negated: bool) -> Self {
         ctx.record(ExprKind::IsNull);
         Expr::IsNull(Box::new(IsNullExpr { expr, negated }))
     }
 
     /// Create an EXISTS expression (records to context).
-    pub fn exists(ctx: &mut Context, subquery: SelectStmt, negated: bool) -> Self {
+    pub(crate) fn exists(ctx: &mut Context, subquery: SelectStmt, negated: bool) -> Self {
         ctx.record(ExprKind::Exists);
         Expr::Exists(Box::new(ExistsExpr { subquery, negated }))
     }
 
     /// Create an IN subquery expression (records to context).
-    pub fn in_subquery(ctx: &mut Context, expr: Expr, subquery: SelectStmt, negated: bool) -> Self {
+    pub(crate) fn in_subquery(
+        ctx: &mut Context,
+        expr: Expr,
+        subquery: SelectStmt,
+        negated: bool,
+    ) -> Self {
         ctx.record(ExprKind::InSubquery);
         Expr::InSubquery(Box::new(InSubqueryExpr {
             expr,
@@ -2029,12 +2040,12 @@ impl Expr {
     }
 
     /// Create a parenthesized expression (does not record - it's just grouping).
-    pub fn parenthesized(expr: Expr) -> Self {
+    pub(crate) fn parenthesized(expr: Expr) -> Self {
         Expr::Parenthesized(Box::new(expr))
     }
 
     /// Create a window function expression (records to context).
-    pub fn window_function(
+    pub(crate) fn window_function(
         ctx: &mut Context,
         name: String,
         args: Vec<Expr>,
@@ -2060,19 +2071,19 @@ impl Expr {
 
     /// Create a `RAISE(...)` expression, which only a trigger body can run
     /// (records to context).
-    pub fn raise(ctx: &mut Context, action: RaiseAction) -> Self {
+    pub(crate) fn raise(ctx: &mut Context, action: RaiseAction) -> Self {
         ctx.record(ExprKind::Raise);
         Expr::Raise(Box::new(RaiseExpr { action }))
     }
 
     /// Create an array literal expression (records to context).
-    pub fn array_literal(ctx: &mut Context, elements: Vec<Expr>) -> Self {
+    pub(crate) fn array_literal(ctx: &mut Context, elements: Vec<Expr>) -> Self {
         ctx.record(ExprKind::ArrayLiteral);
         Expr::ArrayLiteral(ArrayLiteralExpr { elements })
     }
 
     /// Create an array subscript expression (records to context).
-    pub fn array_subscript(ctx: &mut Context, array: Expr, index: Expr) -> Self {
+    pub(crate) fn array_subscript(ctx: &mut Context, array: Expr, index: Expr) -> Self {
         ctx.record(ExprKind::ArraySubscript);
         Expr::ArraySubscript(Box::new(ArraySubscriptExpr { array, index }))
     }
@@ -2082,7 +2093,7 @@ impl Expr {
 #[derive(Debug, Clone)]
 pub struct ColumnRef {
     pub table: Option<String>,
-    pub column: String,
+    pub(crate) column: String,
 }
 
 impl fmt::Display for ColumnRef {
@@ -2143,11 +2154,11 @@ impl fmt::Display for Literal {
 /// A binary operation.
 #[derive(Debug, Clone)]
 pub struct BinaryOpExpr {
-    pub left: Expr,
-    pub op: BinOp,
-    pub right: Expr,
+    pub(crate) left: Expr,
+    pub(crate) op: BinOp,
+    pub(crate) right: Expr,
     /// The ESCAPE character of a LIKE expression.
-    pub escape: Option<char>,
+    escape: Option<char>,
 }
 
 impl fmt::Display for BinaryOpExpr {
@@ -2263,7 +2274,7 @@ impl BinOp {
     /// `IS` / `IS NOT` are here because they are ordinary comparisons that happen
     /// to compare NULLs as equal, and because `IS` seeks an index the same way `=`
     /// does — so leaving them out hid a whole class of query plans.
-    pub fn comparison() -> &'static [BinOp] {
+    pub(crate) fn comparison() -> &'static [BinOp] {
         &[
             BinOp::Eq,
             BinOp::Ne,
@@ -2277,12 +2288,12 @@ impl BinOp {
     }
 
     /// Returns logical operators.
-    pub fn logical() -> &'static [BinOp] {
+    pub(crate) fn logical() -> &'static [BinOp] {
         &[BinOp::And, BinOp::Or]
     }
 
     /// Returns arithmetic operators.
-    pub fn arithmetic() -> &'static [BinOp] {
+    pub(crate) fn arithmetic() -> &'static [BinOp] {
         &[BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::Div, BinOp::Mod]
     }
 
@@ -2302,7 +2313,7 @@ impl BinOp {
     }
 
     /// Returns array operators (excludes ContainedBy — no parser support for `<@`).
-    pub fn array() -> &'static [BinOp] {
+    pub(crate) fn array() -> &'static [BinOp] {
         &[BinOp::ArrayContains, BinOp::ArrayOverlap]
     }
 
@@ -2332,8 +2343,8 @@ impl BinOp {
 /// A unary operation.
 #[derive(Debug, Clone)]
 pub struct UnaryOpExpr {
-    pub op: UnaryOp,
-    pub operand: Expr,
+    op: UnaryOp,
+    pub(crate) operand: Expr,
 }
 
 impl fmt::Display for UnaryOpExpr {
@@ -2359,14 +2370,14 @@ pub enum UnaryOp {
 /// A function call.
 #[derive(Debug, Clone)]
 pub struct FunctionCallExpr {
-    pub name: String,
+    pub(crate) name: String,
     pub args: Vec<Expr>,
     /// True for a call written with `*` in place of arguments, as in `COUNT(*)`.
     /// `args` is empty when this is true.
-    pub star: bool,
-    pub distinct: bool,
-    pub order_by: Vec<OrderByItem>,
-    pub filter: Option<Box<Expr>>,
+    star: bool,
+    pub(crate) distinct: bool,
+    pub(crate) order_by: Vec<OrderByItem>,
+    pub(crate) filter: Option<Box<Expr>>,
 }
 
 impl fmt::Display for FunctionCallExpr {
@@ -2413,9 +2424,9 @@ impl FunctionCallExpr {
 /// A CASE expression.
 #[derive(Debug, Clone)]
 pub struct CaseExpr {
-    pub operand: Option<Box<Expr>>,
-    pub when_clauses: Vec<(Expr, Expr)>,
-    pub else_clause: Option<Box<Expr>>,
+    operand: Option<Box<Expr>>,
+    when_clauses: Vec<(Expr, Expr)>,
+    else_clause: Option<Box<Expr>>,
 }
 
 impl fmt::Display for CaseExpr {
@@ -2437,10 +2448,10 @@ impl fmt::Display for CaseExpr {
 /// A CAST expression.
 #[derive(Debug, Clone)]
 pub struct CastExpr {
-    pub expr: Expr,
-    pub target_type: DataType,
+    expr: Expr,
+    target_type: DataType,
     /// The type name to write in place of the name of `target_type`.
-    pub type_name: Option<&'static str>,
+    type_name: Option<&'static str>,
 }
 
 impl fmt::Display for CastExpr {
@@ -2455,10 +2466,10 @@ impl fmt::Display for CastExpr {
 /// A BETWEEN expression.
 #[derive(Debug, Clone)]
 pub struct BetweenExpr {
-    pub expr: Expr,
-    pub low: Expr,
-    pub high: Expr,
-    pub negated: bool,
+    expr: Expr,
+    low: Expr,
+    high: Expr,
+    negated: bool,
 }
 
 impl fmt::Display for BetweenExpr {
@@ -2474,9 +2485,9 @@ impl fmt::Display for BetweenExpr {
 /// An IN list expression.
 #[derive(Debug, Clone)]
 pub struct InListExpr {
-    pub expr: Expr,
-    pub list: Vec<Expr>,
-    pub negated: bool,
+    expr: Expr,
+    list: Vec<Expr>,
+    negated: bool,
 }
 
 impl fmt::Display for InListExpr {
@@ -2499,8 +2510,8 @@ impl fmt::Display for InListExpr {
 /// An IS NULL expression.
 #[derive(Debug, Clone)]
 pub struct IsNullExpr {
-    pub expr: Expr,
-    pub negated: bool,
+    expr: Expr,
+    negated: bool,
 }
 
 impl fmt::Display for IsNullExpr {
@@ -2517,8 +2528,8 @@ impl fmt::Display for IsNullExpr {
 /// An EXISTS expression.
 #[derive(Debug, Clone)]
 pub struct ExistsExpr {
-    pub subquery: SelectStmt,
-    pub negated: bool,
+    subquery: SelectStmt,
+    negated: bool,
 }
 
 impl fmt::Display for ExistsExpr {
@@ -2533,9 +2544,9 @@ impl fmt::Display for ExistsExpr {
 /// An IN subquery expression.
 #[derive(Debug, Clone)]
 pub struct InSubqueryExpr {
-    pub expr: Expr,
-    pub subquery: SelectStmt,
-    pub negated: bool,
+    expr: Expr,
+    subquery: SelectStmt,
+    negated: bool,
 }
 
 // =============================================================================
@@ -2544,7 +2555,7 @@ pub struct InSubqueryExpr {
 
 /// Window frame mode emitted by the SQL generator.
 #[derive(Debug, Clone, Copy)]
-pub enum WindowFrameMode {
+pub(crate) enum WindowFrameMode {
     Rows,
     Groups,
     Range,
@@ -2562,7 +2573,7 @@ impl fmt::Display for WindowFrameMode {
 
 /// One boundary of a generated window frame.
 #[derive(Debug, Clone, Copy)]
-pub enum WindowFrameBoundary {
+pub(crate) enum WindowFrameBoundary {
     UnboundedPreceding,
     Preceding(u64),
     CurrentRow,
@@ -2584,7 +2595,7 @@ impl fmt::Display for WindowFrameBoundary {
 
 /// Rows omitted from a generated window frame before aggregate evaluation.
 #[derive(Debug, Clone, Copy)]
-pub enum WindowFrameExclude {
+pub(crate) enum WindowFrameExclude {
     NoOthers,
     CurrentRow,
     Group,
@@ -2604,11 +2615,11 @@ impl fmt::Display for WindowFrameExclude {
 
 /// A generated `ROWS`/`GROUPS`/`RANGE BETWEEN ... AND ...` clause.
 #[derive(Debug, Clone, Copy)]
-pub struct WindowFrame {
-    pub mode: WindowFrameMode,
-    pub start: WindowFrameBoundary,
-    pub end: WindowFrameBoundary,
-    pub exclude: Option<WindowFrameExclude>,
+pub(crate) struct WindowFrame {
+    pub(crate) mode: WindowFrameMode,
+    pub(crate) start: WindowFrameBoundary,
+    pub(crate) end: WindowFrameBoundary,
+    pub(crate) exclude: Option<WindowFrameExclude>,
 }
 
 impl fmt::Display for WindowFrame {
@@ -2624,14 +2635,14 @@ impl fmt::Display for WindowFrame {
 /// A window function expression: `func(args) OVER (...)`.
 #[derive(Debug, Clone)]
 pub struct WindowFunctionExpr {
-    pub name: String,
+    pub(crate) name: String,
     pub args: Vec<Expr>,
     /// Optional list of partition expressions.
-    pub partition_by: Vec<Expr>,
+    partition_by: Vec<Expr>,
     /// Optional list of order-by expressions with direction.
-    pub order_by: Vec<(Expr, OrderDirection)>,
+    order_by: Vec<(Expr, OrderDirection)>,
     /// Optional explicit frame clause.
-    pub frame: Option<WindowFrame>,
+    pub(crate) frame: Option<WindowFrame>,
 }
 
 impl fmt::Display for WindowFunctionExpr {
@@ -2685,12 +2696,12 @@ pub struct CollateExpr;
 /// A `RAISE(...)` expression of a trigger body.
 #[derive(Debug, Clone)]
 pub struct RaiseExpr {
-    pub action: RaiseAction,
+    action: RaiseAction,
 }
 
 /// What a `RAISE` does to the statement that fired the trigger.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RaiseAction {
+pub(crate) enum RaiseAction {
     /// Skip the rest of the trigger and the change of the row that fired
     /// it; the statement goes on.
     Ignore,
@@ -2715,7 +2726,7 @@ impl fmt::Display for RaiseExpr {
 /// An array literal expression: ARRAY[expr, expr, ...]
 #[derive(Debug, Clone)]
 pub struct ArrayLiteralExpr {
-    pub elements: Vec<Expr>,
+    elements: Vec<Expr>,
 }
 
 impl fmt::Display for ArrayLiteralExpr {
@@ -2734,8 +2745,8 @@ impl fmt::Display for ArrayLiteralExpr {
 /// An array subscript expression: `expr[index]`
 #[derive(Debug, Clone)]
 pub struct ArraySubscriptExpr {
-    pub array: Expr,
-    pub index: Expr,
+    array: Expr,
+    index: Expr,
 }
 
 impl fmt::Display for ArraySubscriptExpr {

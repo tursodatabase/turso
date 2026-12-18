@@ -7,12 +7,12 @@ use crate::policy::{LiteralConfig, Policy, StringCharset};
 use crate::schema::DataType;
 
 /// Generate a literal value for the given data type.
-pub fn generate_literal(ctx: &mut Context, data_type: DataType, policy: &Policy) -> Literal {
+pub(super) fn generate_literal(ctx: &mut Context, data_type: DataType, policy: &Policy) -> Literal {
     generate_literal_with_config(ctx, data_type, &policy.literal_config)
 }
 
 /// Generate a literal value for the given data type using the provided config.
-pub fn generate_literal_with_config(
+fn generate_literal_with_config(
     ctx: &mut Context,
     data_type: DataType,
     config: &LiteralConfig,
@@ -133,19 +133,19 @@ fn generate_edge_literal(
 }
 
 /// Generate an integer literal.
-pub fn generate_integer(ctx: &mut Context, config: &LiteralConfig) -> Literal {
+pub(super) fn generate_integer(ctx: &mut Context, config: &LiteralConfig) -> Literal {
     let value = ctx.gen_i64_range(config.int_min, config.int_max);
     Literal::Integer(value)
 }
 
 /// Generate a real literal.
-pub fn generate_real(ctx: &mut Context, config: &LiteralConfig) -> Literal {
+fn generate_real(ctx: &mut Context, config: &LiteralConfig) -> Literal {
     let value = ctx.gen_f64_range(config.real_min, config.real_max);
     Literal::Real(value)
 }
 
 /// Generate a text literal.
-pub fn generate_text(ctx: &mut Context, config: &LiteralConfig) -> Literal {
+fn generate_text(ctx: &mut Context, config: &LiteralConfig) -> Literal {
     let len = ctx.gen_range_inclusive(config.string_min_len, config.string_max_len);
     let text = generate_string_with_charset(ctx, len, config.string_charset);
     Literal::Text(text)
@@ -186,7 +186,7 @@ fn generate_string_with_charset(ctx: &mut Context, len: usize, charset: StringCh
 /// limitation (see "Limitations" in COMPAT.md), and it reaches TEXT through
 /// many doors — CAST, UPPER, TRIM, REPLACE, || — so keeping generated blobs
 /// valid UTF-8 is the one place to make both engines see the same characters.
-pub fn generate_blob(ctx: &mut Context, config: &LiteralConfig) -> Literal {
+fn generate_blob(ctx: &mut Context, config: &LiteralConfig) -> Literal {
     let len = ctx.gen_range_inclusive(config.blob_min_size, config.blob_max_size);
     let bytes = (0..len)
         .map(|_| ctx.gen_range_inclusive(0x20, 0x7E) as u8)
@@ -195,7 +195,7 @@ pub fn generate_blob(ctx: &mut Context, config: &LiteralConfig) -> Literal {
 }
 
 /// Generate an array literal as a PG-style text string (e.g. '{1, 2, 3}').
-pub fn generate_array_literal(
+fn generate_array_literal(
     ctx: &mut Context,
     data_type: DataType,
     config: &LiteralConfig,
@@ -243,7 +243,7 @@ fn generate_string_alphanumeric(ctx: &mut Context, len: usize) -> String {
 
 /// The limit that a PostgreSQL type name puts on the values of a column.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum PgValueLimit {
+pub(super) enum PgValueLimit {
     /// No limit beyond the type family: bigint, text, numeric, double
     /// precision, boolean, or an unknown type name.
     Unlimited,
@@ -257,7 +257,7 @@ pub enum PgValueLimit {
 
 impl PgValueLimit {
     /// The limit of the type named `type_name`, as CREATE TABLE writes it.
-    pub fn of(type_name: Option<&str>) -> Self {
+    pub(super) fn of(type_name: Option<&str>) -> Self {
         let Some(type_name) = type_name else {
             return Self::Unlimited;
         };
@@ -293,7 +293,7 @@ impl PgValueLimit {
 /// `limit`, edge values included. A value that does not fit fails the
 /// statement, so the limit keeps such failures out. Types that PostgreSQL
 /// statements never use (blobs, arrays, untyped columns) get NULL.
-pub fn generate_pg_literal(
+pub(super) fn generate_pg_literal(
     ctx: &mut Context,
     data_type: DataType,
     limit: PgValueLimit,
