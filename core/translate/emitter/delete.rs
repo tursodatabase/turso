@@ -531,9 +531,9 @@ pub(in crate::translate) fn emit_fk_child_decrement_for_key(
     database_id: usize,
     resolver: &Resolver,
 ) -> crate::Result<()> {
-    let is_deferred = resolver.fk_is_deferred(fk);
+    let counter = resolver.fk_counter(fk);
     let emit_on_missing = |program: &mut ProgramBuilder, skip: BranchOffset| match on_missing {
-        MissingParentOfOldKey::Decrement => emit_guarded_fk_decrement(program, skip, is_deferred),
+        MissingParentOfOldKey::Decrement => emit_guarded_fk_decrement(program, skip, counter),
         MissingParentOfOldKey::Record { reg } => {
             program.emit_insn(Insn::Integer {
                 value: 1,
@@ -544,7 +544,7 @@ pub(in crate::translate) fn emit_fk_child_decrement_for_key(
     let skip_decrement = program.allocate_label();
     // Skip column reads and parent probes when the counter is already zero.
     program.emit_insn(Insn::FkIfZero {
-        deferred: is_deferred,
+        counter,
         target_pc: skip_decrement,
     });
 

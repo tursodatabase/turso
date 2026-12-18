@@ -1,4 +1,5 @@
 use crate::assert::assert_send_sync;
+use crate::connection::DeferredFkViolations;
 use crate::database::AuthenticatedHeader;
 #[cfg(target_vendor = "apple")]
 use crate::io::AtomicFileSyncType;
@@ -19,7 +20,7 @@ use crate::storage::{
     wal::{CheckpointResult, RollbackTo, Wal, IOV_MAX},
 };
 use crate::sync::atomic::{
-    AtomicBool, AtomicIsize, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+    AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
 use crate::sync::Arc;
 use crate::sync::{Mutex, RwLock};
@@ -1579,7 +1580,7 @@ struct SavepointSnapshot {
     start_offset: u64,
     db_size: u32,
     wal_pos: Option<SavepointWalPos>,
-    deferred_fk_violations: isize,
+    deferred_fk_violations: DeferredFkViolations,
 }
 
 struct Savepoint {
@@ -1600,8 +1601,8 @@ struct Savepoint {
     /// transaction has never held the write lock (no frames to rewind), or
     /// when the pager has no WAL.
     wal_pos: RwLock<Option<SavepointWalPos>>,
-    /// Deferred FK counter value at the start of this savepoint.
-    deferred_fk_violations: AtomicIsize,
+    /// The deferred FK violations at the start of this savepoint.
+    deferred_fk_violations: DeferredFkViolations,
 }
 
 impl Savepoint {
@@ -1610,7 +1611,7 @@ impl Savepoint {
         subjournal_offset: u64,
         db_size: u32,
         wal_pos: Option<SavepointWalPos>,
-        deferred_fk_violations: isize,
+        deferred_fk_violations: DeferredFkViolations,
     ) -> Self {
         Self {
             kind,
@@ -1619,7 +1620,7 @@ impl Savepoint {
             page_bitmap: RwLock::new(RoaringBitmap::new()),
             db_size: AtomicU32::new(db_size),
             wal_pos: RwLock::new(wal_pos),
-            deferred_fk_violations: AtomicIsize::new(deferred_fk_violations),
+            deferred_fk_violations,
         }
     }
 
@@ -1649,7 +1650,7 @@ impl Savepoint {
             start_offset: self.start_offset(),
             db_size: self.db_size.load(Ordering::Acquire),
             wal_pos: *self.wal_pos.read(),
-            deferred_fk_violations: self.deferred_fk_violations.load(Ordering::Acquire),
+            deferred_fk_violations: self.deferred_fk_violations,
         }
     }
 
@@ -1661,7 +1662,7 @@ impl Savepoint {
             page_bitmap: RwLock::new(RoaringBitmap::new()),
             db_size: AtomicU32::new(snapshot.db_size),
             wal_pos: RwLock::new(snapshot.wal_pos),
-            deferred_fk_violations: AtomicIsize::new(snapshot.deferred_fk_violations),
+            deferred_fk_violations: snapshot.deferred_fk_violations,
         }
     }
 }
@@ -2333,7 +2334,11 @@ impl Pager {
     }
 
     pub fn open_savepoint(&self, db_size: u32) -> Result<()> {
-        self.open_savepoint_with_kind(SavepointKind::Statement, db_size, 0)
+        self.open_savepoint_with_kind(
+            SavepointKind::Statement,
+            db_size,
+            DeferredFkViolations::default(),
+        )
     }
 
     /// Release i.e. commit the current savepoint. This basically just means removing it.
@@ -2363,12 +2368,12 @@ impl Pager {
     ///
     /// If `starts_transaction` is true, releasing this savepoint at the root depth commits the
     /// transaction.
-    pub fn open_named_savepoint(
+    pub(crate) fn open_named_savepoint(
         &self,
         name: String,
         db_size: u32,
         starts_transaction: bool,
-        deferred_fk_violations: isize,
+        deferred_fk_violations: DeferredFkViolations,
     ) -> Result<()> {
         self.open_savepoint_with_kind(
             SavepointKind::Named {
@@ -2470,7 +2475,10 @@ impl Pager {
     /// Rollback to the newest matching named savepoint while keeping the named savepoint active.
     ///
     /// Returns deferred FK counter snapshot for the rolled-back savepoint.
-    pub fn rollback_to_named_savepoint(&self, name: &str) -> Result<Option<isize>> {
+    pub(crate) fn rollback_to_named_savepoint(
+        &self,
+        name: &str,
+    ) -> Result<Option<DeferredFkViolations>> {
         let target = {
             let savepoints = self.savepoints.read();
             let Some(target_idx) = savepoints.iter().rposition(|savepoint| {
@@ -2512,7 +2520,7 @@ impl Pager {
         &self,
         kind: SavepointKind,
         db_size: u32,
-        deferred_fk_violations: isize,
+        deferred_fk_violations: DeferredFkViolations,
     ) -> Result<()> {
         let subjournal_offset = self
             .savepoints

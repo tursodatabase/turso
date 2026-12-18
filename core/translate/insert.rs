@@ -66,7 +66,10 @@ use crate::{
         builder::{
             CursorKey, CursorType, DmlColumnContext, DmlRowForm, ProgramBuilder, ProgramBuilderOpts,
         },
-        insn::{to_u32, ConstraintInfo, IdxInsertFlags, InsertFlags, Insn, RegisterOrLiteral},
+        insn::{
+            to_u32, ConstraintInfo, FkCounterKind, IdxInsertFlags, InsertFlags, Insn,
+            RegisterOrLiteral,
+        },
         BranchOffset,
     },
     Connection, LimboError, Result, VirtualTable,
@@ -4880,14 +4883,14 @@ pub fn emit_parent_side_fk_decrement_on_insert(
             resolver.catalog.dialect.typer(Some(s)),
         )
     })? {
-        let is_deferred = resolver.fk_is_deferred(&pref.fk);
-        if !is_deferred && !immediate_violations_possible {
+        let counter = resolver.fk_counter(&pref.fk);
+        if counter == FkCounterKind::Statement && !immediate_violations_possible {
             continue;
         }
         // Nothing to do if the parent counter is 0
         let skip_fk = program.allocate_label();
         program.emit_insn(Insn::FkIfZero {
-            deferred: is_deferred,
+            counter,
             target_pc: skip_fk,
         });
 
@@ -4904,7 +4907,7 @@ pub fn emit_parent_side_fk_decrement_on_insert(
             resolver,
             |p| {
                 let next = p.allocate_label();
-                emit_guarded_fk_decrement(p, next, is_deferred);
+                emit_guarded_fk_decrement(p, next, counter);
                 p.preassign_label_to_next_insn(next);
                 Ok(())
             },
