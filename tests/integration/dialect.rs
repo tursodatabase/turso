@@ -5781,7 +5781,7 @@ fn typer_types_each_node_after_its_children_and_completes_each_clause() {
     );
     check(
         "SELECT b, count(*) FROM t WHERE a < 3 GROUP BY b HAVING count(*) = 1 ORDER BY b LIMIT 1 OFFSET 2",
-        &["type_node Column", "call count(*)", "finish Result", "type_node Column", "type_node Literal", "type_node Binary", "finish Condition { clause: \"WHERE\" }", "call count(*)", "finish Result", "type_node Literal", "type_node Binary", "finish Condition { clause: \"HAVING\" }", "type_node Column", "finish SortOrGroup", "type_node Column", "finish SortOrGroup", "type_node Literal", "finish LimitOffset { clause: \"LIMIT\" }", "type_node Literal", "finish RowCount { clause: \"OFFSET\" }", "finish Result", "finish Result", "finish_result_list Query 2", "finish_statement"],
+        &["type_node Column", "call count(*)", "finish Result", "type_node Column", "type_node Literal", "type_node Binary", "finish Condition { clause: \"WHERE\" }", "call count(*)", "finish Result", "type_node Literal", "type_node Binary", "finish Condition { clause: \"HAVING\" }", "type_node Column", "finish SortOrGroup", "type_node Column", "finish SortOrGroup", "type_node Literal", "finish LimitOffset { clause: \"LIMIT\" }", "type_node Literal", "finish LimitOffset { clause: \"OFFSET\" }", "finish Result", "finish Result", "finish_result_list Query 2", "finish_statement"],
         None,
     );
     check(
