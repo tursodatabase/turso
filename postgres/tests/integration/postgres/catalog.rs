@@ -22,7 +22,7 @@ fn test_pg_object_catalog_column_counts(db: TempDatabase) {
         ("pg_conversion", 8),
         ("pg_range", 7),
         ("pg_event_trigger", 7),
-        ("pg_subscription", 17),
+        ("pg_subscription", 18),
         ("pg_largeobject_metadata", 3),
         ("pg_amop", 9),
         ("pg_amproc", 6),

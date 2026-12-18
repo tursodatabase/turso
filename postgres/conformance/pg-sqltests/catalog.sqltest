@@ -1861,6 +1861,22 @@ test pg-publication-dump-discovery-is-empty {
 }
 expect {}
 
+# pg_dump 18 sends these queries to a server of version 18.
+test pg-publication-and-pg-subscription-have-the-columns-of-postgresql-18 {
+    SELECT p.tableoid, p.oid, p.pubname, p.pubowner, p.puballtables,
+           p.pubinsert, p.pubupdate, p.pubdelete, p.pubtruncate, p.pubviaroot,
+           p.pubgencols
+    FROM pg_publication p;
+    SELECT s.subname, s.subrunasowner, s.subfailover, s.suborigin FROM pg_subscription s;
+}
+expect {}
+
+# psql 18 reads this column for `\dO` from a server of version 17 or later.
+test pg-collation-has-the-locale-column-of-postgresql-18 {
+    SELECT collname, colllocale FROM pg_collation WHERE collname = 'no_such_collation';
+}
+expect {}
+
 test pg-publication-rel-tableoid-is-selectable {
     SET search_path TO '';
     SELECT tableoid, oid, prpubid, prrelid,
@@ -3699,13 +3715,9 @@ expect {
 }
 
 # These three catalogs are virtual tables of tursopg. Their columns are the
-# columns of PostgreSQL 18, in its order. One name differs: tursopg keeps the
-# name `daticulocale` that `datlocale` had before PostgreSQL 17, because the
-# server reports version 16.6 and psql reads that name for `\l`. The query
-# gives both names as `datlocale`.
+# columns of PostgreSQL 18, in its order.
 test pg-attribute-pg-database-and-pg-proc-have-the-columns-of-postgresql {
-    SELECT c.relname,
-           replace(string_agg(a.attname::text, ',' ORDER BY a.attnum), 'daticulocale', 'datlocale')
+    SELECT c.relname, string_agg(a.attname::text, ',' ORDER BY a.attnum)
         FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
         WHERE c.relnamespace = 11 AND a.attnum > 0
             AND c.relname IN ('pg_attribute', 'pg_database', 'pg_proc')

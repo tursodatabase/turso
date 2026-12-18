@@ -1703,7 +1703,7 @@ fn wire_from_position_scalar_reports_text() {
     });
 }
 
-/// Leading numeric version of a string like "16.6-pgwire-0.36.3" or "16.6 (...)".
+/// Leading numeric version of a string like "18.7 (Turso v0.9.0)".
 fn numeric_prefix(s: &str) -> &str {
     let end = s
         .find(|c: char| !c.is_ascii_digit() && c != '.')
@@ -1711,9 +1711,9 @@ fn numeric_prefix(s: &str) -> &str {
     &s[..end]
 }
 
-/// The `server_version` startup parameter and version() are from two distinct
-/// sources, and clients see both. Until they share a single source of truth,
-/// this pins their numeric prefixes together so drift is noticed.
+/// The `server_version` startup parameter and version() give the version of
+/// PostgreSQL that the catalogs come from. A client chooses the catalog
+/// columns that it reads by the startup parameter.
 #[test]
 fn wire_server_version_parameter_matches_version_function() {
     with_pg_client(|c| {
@@ -1724,7 +1724,7 @@ fn wire_server_version_parameter_matches_version_function() {
         let reported = version
             .strip_prefix("PostgreSQL ")
             .expect("version() must start with 'PostgreSQL '");
-        assert!(!numeric_prefix(&advertised).is_empty(), "{advertised:?}");
+        assert_eq!(advertised, include_str!("../../version").trim());
         assert_eq!(
             numeric_prefix(&advertised),
             numeric_prefix(reported),

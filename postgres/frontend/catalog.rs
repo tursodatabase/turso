@@ -3317,11 +3317,7 @@ impl SnapshotRows for PgDatabaseTable {
             dattablespace INTEGER,
             datcollate TEXT,
             datctype TEXT,
-            -- FIXME(pg-version): PostgreSQL 17 named this column datlocale.
-            -- The server reports version 16.6, and psql reads daticulocale
-            -- for `\\l` from a server before version 17. The name datlocale
-            -- replaces this when the server reports version 18.
-            daticulocale TEXT,
+            datlocale TEXT,
             daticurules TEXT,
             datcollversion TEXT,
             datacl TEXT,
@@ -3348,7 +3344,7 @@ impl SnapshotRows for PgDatabaseTable {
             Value::from_i64(1663),            // dattablespace (pg_default)
             Value::build_text("en_US.UTF-8"), // datcollate
             Value::build_text("en_US.UTF-8"), // datctype
-            Value::Null,                      // daticulocale
+            Value::Null,                      // datlocale
             Value::Null,                      // daticurules
             Value::Null,                      // datcollversion
             Value::Null,                      // datacl
@@ -4070,7 +4066,7 @@ fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions {
             create_sql: "CREATE TABLE pg_collation (
                 oid INTEGER, collname name, collnamespace INTEGER, collowner INTEGER,
                 collprovider \"char\", collisdeterministic INTEGER, collencoding INTEGER,
-                collcollate TEXT, collctype TEXT, colliculocale TEXT, collicurules TEXT,
+                collcollate TEXT, collctype TEXT, colllocale TEXT, collicurules TEXT,
                 collversion TEXT, tableoid INTEGER HIDDEN
             ) STRICT"
                 .to_string(),
@@ -4091,7 +4087,7 @@ fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions {
     options = options.native_module(
         "pg_publication",
         VTabKind::TableValuedFunction,
-        EmptyPgCatalogTable { create_sql: "CREATE TABLE pg_publication (oid INTEGER, pubname name, pubowner INTEGER, puballtables INTEGER, pubinsert INTEGER, pubupdate INTEGER, pubdelete INTEGER, pubtruncate INTEGER, pubviaroot INTEGER, tableoid INTEGER HIDDEN) STRICT".to_string() },
+        EmptyPgCatalogTable { create_sql: "CREATE TABLE pg_publication (oid INTEGER, pubname name, pubowner INTEGER, puballtables INTEGER, pubinsert INTEGER, pubupdate INTEGER, pubdelete INTEGER, pubtruncate INTEGER, pubviaroot INTEGER, pubgencols \"char\", tableoid INTEGER HIDDEN) STRICT".to_string() },
     );
     options = options.native_module(
         "pg_publication_namespace",
@@ -4223,7 +4219,7 @@ fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions {
             oid INTEGER, subdbid INTEGER, subskiplsn TEXT, subname name, subowner INTEGER,
             subenabled BOOLEAN, subbinary BOOLEAN, substream \"char\", subtwophasestate \"char\",
             subdisableonerr BOOLEAN, subpasswordrequired BOOLEAN, subrunasowner BOOLEAN,
-            subconninfo TEXT, subslotname name, subsynccommit TEXT, subpublications TEXT[],
+            subfailover BOOLEAN, subconninfo TEXT, subslotname name, subsynccommit TEXT, subpublications TEXT[],
             suborigin TEXT, tableoid INTEGER HIDDEN
         ) STRICT",
         ),
