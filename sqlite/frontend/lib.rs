@@ -357,6 +357,16 @@ impl Dialect for SqliteDialect {
         &[]
     }
 
+    fn policy_reading_column<'a>(
+        &self,
+        _schema: &'a Schema,
+        _namespace: NamespaceId,
+        _table: &str,
+        _column: &str,
+    ) -> Option<&'a str> {
+        None
+    }
+
     fn default_namespaces(&self) -> &'static [(NamespaceId, &'static str)] {
         &[]
     }

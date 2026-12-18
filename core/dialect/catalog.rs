@@ -5,7 +5,7 @@
 use crate::ast::{self, Grantee, Privilege, RoleSpec};
 use crate::{
     namespace::{NamespaceId, NamespaceRef},
-    schema::{load::LoadStep, BTreeTable, Index, Schema, UniqueSet},
+    schema::{load::LoadStep, stored_query::TableRead, BTreeTable, Index, Schema, UniqueSet},
     translate::{
         emitter::Resolver,
         schema::{
@@ -661,12 +661,16 @@ pub enum AccessStatement<'a> {
         name: &'a str,
         enabled: bool,
     },
-    /// `CREATE POLICY` on table `name`. Its expressions refer to the
-    /// table's columns by their unqualified names.
+    /// `CREATE POLICY` on table `name`. Its expressions are in the form of
+    /// [`crate::schema::stored_query`].
     CreatePolicy {
         namespace: NamespaceId,
         name: &'a str,
         policy: &'a ast::CreatePolicy,
+        /// What the `USING` expression reads.
+        using_reads: &'a [TableRead],
+        /// What the `WITH CHECK` expression reads.
+        check_reads: &'a [TableRead],
     },
     /// `DROP POLICY policy_name ON name`.
     DropPolicy {

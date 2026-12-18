@@ -61,11 +61,10 @@ pub struct RowPolicy {
     /// role.
     pub roles: Vec<RoleId>,
     /// The USING condition: which existing rows the policy lets the roles
-    /// access. It refers to the columns of the table by their unqualified
-    /// names.
+    /// access. It is in the form of [`crate::schema::stored_query`].
     pub using_expr: Option<ast::Expr>,
     /// The WITH CHECK condition: which new rows the policy lets the roles
-    /// write. It refers to the columns like `using_expr` does.
+    /// write, in the same form as `using_expr`.
     pub check_expr: Option<ast::Expr>,
 }
 

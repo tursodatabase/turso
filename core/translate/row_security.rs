@@ -13,7 +13,7 @@
 
 use std::sync::Arc;
 
-use crate::ast::{self, TableInternalId};
+use crate::ast;
 use crate::translate::catalog::{AggregateClauses, WrittenCall};
 
 use crate::{
@@ -21,7 +21,10 @@ use crate::{
     dialect::{AccessStatement, CmdContext},
     function::Func,
     namespace::{NamespaceId, NamespaceRef},
-    schema::{BTreeTable, Column, Schema, Table},
+    schema::{
+        stored_query::{bind_stored_condition, FoundTable, TableRead},
+        BTreeTable, Column, Schema, Table,
+    },
     security::permission::{Action, Object, PermissionDenied},
     security::policy::{Command, Policy, RowPolicy},
     security::roles::RoleId,
@@ -31,7 +34,6 @@ use crate::{
             bind_self_reference, translate_expr_no_constant_opt, validate_function_tail, walk_expr,
             walk_expr_mut, NoConstantOptReason, SelfReference, WalkControl,
         },
-        expression_index::single_table_column_usage,
         plan::{JoinInfo, JoinOrigin, JoinedTable, TableReferences, WhereTerm, WhereTermOrigin},
         planner::break_predicate_at_and_boundaries,
         roles,
@@ -630,8 +632,8 @@ pub(crate) fn translate_set_row_security(
 /// The conditions may refer to the columns of the table, written as `column`
 /// or `table.column`, call scalar functions, and use `(SELECT <expr>)`
 /// without FROM, which Supabase recommends for function calls because
-/// PostgreSQL computes it once per query. The conditions are stored with
-/// unqualified column names.
+/// PostgreSQL computes it once per query. The conditions are stored in the
+/// form of [`crate::schema::stored_query`], with the columns that they read.
 /// [`crate::translate::roles::check_statement_privileges`] lets the table's
 /// owner and superusers run it.
 pub(crate) fn translate_create_policy(
@@ -655,17 +657,19 @@ pub(crate) fn translate_create_policy(
     // The policy name is kept as the parser gives it, as in PostgreSQL,
     // where a quoted name keeps its case, so "Own" and own are two policies.
     let mut stored = policy.clone();
-    for expr in [&mut stored.using_expr, &mut stored.check_expr]
-        .into_iter()
-        .flatten()
-    {
-        prepare_policy_expr(expr, namespace, &table, resolver)?;
-    }
+    let prepare = |expr: &mut Option<Box<ast::Expr>>| match expr {
+        Some(expr) => prepare_policy_expr(expr, namespace, &table, resolver),
+        None => Ok(Vec::new()),
+    };
+    let using_reads = prepare(&mut stored.using_expr)?;
+    let check_reads = prepare(&mut stored.check_expr)?;
     translate_access_statement(
         &AccessStatement::CreatePolicy {
             namespace: namespace.id,
             name: &table.name.key(),
             policy: &stored,
+            using_reads: &using_reads,
+            check_reads: &check_reads,
         },
         resolver,
         program,
@@ -709,8 +713,8 @@ pub(crate) fn translate_drop_policy(
     )
 }
 
-/// Policies refer to the columns of their table by name, so a column that a
-/// policy uses cannot be renamed, dropped or redefined.
+/// Policies refer to columns by name, so a column that a policy uses cannot be
+/// renamed, dropped or redefined.
 pub(crate) fn reject_change_of_policy_column(
     resolver: &Resolver,
     namespace: NamespaceRef,
@@ -726,33 +730,16 @@ pub(crate) fn reject_change_of_policy_column(
     let Some(table) = schema.get_btree_table(namespace.id, &table_name) else {
         return Ok(());
     };
-    let Some((column, _)) = table.get_column(&column_name) else {
+    let Some((_, column)) = table.get_column(&column_name) else {
         return Ok(());
     };
-    let table = Table::BTree(table);
     let dialect = &resolver.catalog.dialect;
-    for policy in dialect.row_security_policies(schema, namespace.id, &table_name) {
-        for expr in [&policy.using_expr, &policy.check_expr]
-            .into_iter()
-            .flatten()
-        {
-            let mut expr = expr.clone();
-            replace_scalar_selects(&mut expr);
-            bind_self_reference(
-                &mut expr,
-                &table,
-                TableInternalId::SELF_TABLE,
-                namespace,
-                SelfReference::RowSecurityPolicy,
-                resolver,
-            )?;
-            if single_table_column_usage(&expr).is_some_and(|(_, columns)| columns.get(column)) {
-                bail_parse_error!(
-                    "cannot change column \"{column_name}\" of table \"{table_name}\" because policy \"{}\" uses it",
-                    policy.name
-                );
-            }
-        }
+    if let Some(policy) =
+        dialect.policy_reading_column(schema, namespace.id, &table_name, &column.name)
+    {
+        bail_parse_error!(
+            "cannot change column \"{column_name}\" of table \"{table_name}\" because policy \"{policy}\" uses it"
+        );
     }
     Ok(())
 }
@@ -812,62 +799,51 @@ pub(crate) fn translate_access_statement(
     Ok(())
 }
 
-/// Checks a policy condition of `table` of `namespace` and puts it in the
-/// form it is stored in: columns lose their schema and table names, so the
-/// condition still holds after the table is renamed, and are quoted, so a
-/// column named like a keyword, such as `true`, is still read as the column.
-/// `(SELECT <expr>)` without FROM stays, because it is computed once per
-/// statement.
+/// Checks a policy condition of `table` of `namespace`, puts it in the form it
+/// is stored in, and returns what it reads.
 fn prepare_policy_expr(
     expr: &mut ast::Expr,
     namespace: NamespaceRef,
-    table: &BTreeTable,
+    table: &Arc<BTreeTable>,
     resolver: &Resolver,
-) -> Result<()> {
-    let table_name = table.name.key();
-    walk_expr_mut(expr, &mut |expr: &mut ast::Expr| {
+) -> Result<Vec<TableRead>> {
+    check_policy_expr(expr, resolver)?;
+    let row_table = FoundTable {
+        namespace: namespace.id,
+        namespace_name: resolver
+            .name_of_namespace(namespace)
+            .expect("the namespace of a table that a statement found has a name"),
+        table: table.clone(),
+    };
+    let reads = bind_stored_condition(expr, row_table, &|_| {
+        bail_parse_error!("subqueries in policies are not supported")
+    })?;
+    // The condition reads no other table, so each column is of `table`.
+    for name in reads.iter().flat_map(|read| &read.columns) {
+        let (_, column) = table
+            .get_column(name)
+            .expect("the condition reads columns that the table has");
+        if column.is_virtual_generated() {
+            bail_parse_error!("policies cannot use generated column \"{name}\"");
+        }
+    }
+    Ok(reads)
+}
+
+/// Refuses what a policy condition cannot have. `(SELECT <expr>)` without FROM
+/// is the only subquery that it can have, because the statement computes it
+/// once.
+fn check_policy_expr(expr: &ast::Expr, resolver: &Resolver) -> Result<()> {
+    walk_expr(expr, &mut |expr| {
         match expr {
             ast::Expr::Subquery(select) => {
-                let Some(value) = single_value_of_mut(select) else {
+                let Some(value) = single_value_of(select) else {
                     bail_parse_error!("subqueries in policies are not supported")
                 };
-                prepare_policy_expr(value, namespace, table, resolver)?;
-                return Ok(WalkControl::SkipChildren);
+                check_policy_expr(value, resolver)?;
             }
             ast::Expr::Exists(_) | ast::Expr::InSelect { .. } => {
                 bail_parse_error!("subqueries in policies are not supported")
-            }
-            ast::Expr::Qualified(qualifier, name) => {
-                if !crate::schema::ident::same(
-                    resolver.schema().ident_rules(),
-                    qualifier.as_str(),
-                    &table_name,
-                ) {
-                    bail_parse_error!(
-                        "a policy of table \"{table_name}\" can only refer to the columns of that table"
-                    );
-                }
-                *expr = policy_column(name, table)?;
-            }
-            ast::Expr::DoublyQualified(schema, qualifier, name) => {
-                if resolver.namespace_named(&normalize_ident(
-                    resolver.schema().ident_rules(),
-                    schema.as_str(),
-                )) != Some(namespace)
-                    || !crate::schema::ident::same(
-                        resolver.schema().ident_rules(),
-                        qualifier.as_str(),
-                        &table_name,
-                    )
-                {
-                    bail_parse_error!(
-                        "a policy of table \"{table_name}\" can only refer to the columns of that table"
-                    );
-                }
-                *expr = policy_column(name, table)?;
-            }
-            ast::Expr::Id(name) => {
-                *expr = policy_column(name, table)?;
             }
             ast::Expr::Parameter(_) => {
                 bail_parse_error!("there is no parameter $1")
@@ -923,20 +899,6 @@ fn prepare_policy_expr(
     Ok(())
 }
 
-/// Column `name` of `table` as a policy stores it: unqualified and quoted.
-fn policy_column(name: &ast::Name, table: &BTreeTable) -> Result<ast::Expr> {
-    let Some((_, column)) = table.get_column(name.as_str()) else {
-        bail_parse_error!("column \"{}\" does not exist", name.as_str());
-    };
-    if column.is_virtual_generated() {
-        bail_parse_error!("policies cannot use generated column \"{}\"", name.as_str());
-    }
-    Ok(ast::Expr::Id(ast::Name::from_string(format!(
-        "\"{}\"",
-        name.as_str().replace('"', "\"\"")
-    ))))
-}
-
 /// A policy condition is checked on one row at a time, so it can only call
 /// scalar functions, as in PostgreSQL.
 fn check_policy_function(name: &str, arg_count: usize, resolver: &Resolver) -> Result<()> {
@@ -950,20 +912,6 @@ fn check_policy_function(name: &str, arg_count: usize, resolver: &Resolver) -> R
         }
         Some(_) => Ok(()),
     }
-}
-
-/// Replaces each `(SELECT <expr>)` without FROM or any other clause by
-/// `(<expr>)`.
-fn replace_scalar_selects(expr: &mut ast::Expr) {
-    walk_expr_mut(expr, &mut |expr: &mut ast::Expr| {
-        if let ast::Expr::Subquery(select) = expr {
-            if let Some(value) = single_value_of(select) {
-                *expr = parenthesized(value.clone());
-            }
-        }
-        Ok(WalkControl::Continue)
-    })
-    .expect("the walk never fails");
 }
 
 fn parenthesized(expr: ast::Expr) -> ast::Expr {

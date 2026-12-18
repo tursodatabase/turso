@@ -12,18 +12,29 @@
 //!
 //! `polqual` and `polwithcheck` are of the type `pg_node_tree` in
 //! PostgreSQL: a form of the condition that only the server reads, and that
-//! `pg_get_expr` prints. Here the stored form is a JSON object with two
+//! `pg_get_expr` prints. Here the stored form is a JSON object with these
 //! keys:
 //!
-//! | key    | value                                                   |
-//! |--------|---------------------------------------------------------|
-//! | `expr` | the condition as engine SQL                             |
-//! | `sql`  | the condition as PostgreSQL SQL, as `CREATE POLICY` wrote it |
+//! | key     | value                                                  |
+//! |---------|--------------------------------------------------------|
+//! | `rel`   | the oid of the table of the policy                     |
+//! | `expr`  | the condition as engine SQL                            |
+//! | `reads` | the tables and columns that the condition reads        |
+//! | `sql`   | the condition as PostgreSQL SQL, as `CREATE POLICY` wrote it |
 //!
-//! `expr` is what the engine compiled `CREATE POLICY` into, written out as
-//! SQL and read back with the parser of the engine. `sql` is what the
-//! catalogs show when they cannot print the compiled form as PostgreSQL
-//! does.
+//! `expr` is what the engine compiled `CREATE POLICY` into, in the form of
+//! [`turso_core::schema::stored_query`], written out as SQL and read back
+//! with the parser of the engine. `sql` is what the catalogs show when they
+//! cannot print the compiled form as PostgreSQL does.
+//!
+//! `reads` has one entry for each table that the condition reads, such as
+//! `{"rel":16384,"columns":["id","owner"]}`. It has the oid of the table, so
+//! it stays true after the table is renamed. A column has no number that
+//! stays the same when another column is dropped, so it has its name.
+//!
+//! FIXME(pg-depend): PostgreSQL records these reads as rows of `pg_depend`,
+//! where each statement that drops or changes an object looks for them.
+//! `pg_depend` replaces `reads`.
 
 use serde::{Deserialize, Serialize};
 use turso_core::ast;
@@ -55,7 +66,27 @@ struct StoredCondition {
     /// condition names.
     rel: i64,
     expr: String,
+    reads: Vec<ColumnReads>,
     sql: String,
+}
+
+/// The columns that a condition reads of one table. There can be none, as in
+/// `EXISTS (SELECT 1 FROM t)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ColumnReads {
+    /// The oid of the table.
+    pub(crate) rel: i64,
+    pub(crate) columns: Vec<String>,
+}
+
+/// What the catalog keeps of a condition beside the condition that the engine
+/// applies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConditionDetails {
+    /// The condition as PostgreSQL SQL, as `CREATE POLICY` wrote it.
+    pub(crate) sql: String,
+    /// What the condition reads, with one entry for each table.
+    pub(crate) reads: Vec<ColumnReads>,
 }
 
 /// The row-level security policies of a table, in the order of their oids,
@@ -71,11 +102,27 @@ pub(crate) struct TablePolicies {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PolicyDetails {
     pub(crate) oid: i64,
-    /// The `USING` condition as PostgreSQL SQL, as `CREATE POLICY` wrote it.
-    pub(crate) using_sql: Option<String>,
-    /// The `WITH CHECK` condition as PostgreSQL SQL, as `CREATE POLICY`
-    /// wrote it.
-    pub(crate) check_sql: Option<String>,
+    /// The details of the `USING` condition.
+    pub(crate) using: Option<ConditionDetails>,
+    /// The details of the `WITH CHECK` condition.
+    pub(crate) check: Option<ConditionDetails>,
+}
+
+impl PolicyDetails {
+    /// Whether a condition reads column `column` of the table with the oid
+    /// `table_oid`.
+    pub(crate) fn reads_column(&self, table_oid: i64, column: &str) -> bool {
+        self.reads()
+            .any(|read| read.rel == table_oid && read.columns.iter().any(|name| name == column))
+    }
+
+    /// What the conditions read. A table that both read has two entries.
+    pub(crate) fn reads(&self) -> impl Iterator<Item = &ColumnReads> {
+        [&self.using, &self.check]
+            .into_iter()
+            .flatten()
+            .flat_map(|condition| &condition.reads)
+    }
 }
 
 impl TablePolicies {
@@ -143,13 +190,13 @@ pub(crate) fn policy_from_row(row: &[Value]) -> Result<(i64, PolicyDetails, RowP
     let condition = |value: &Value| match value {
         Value::Null => Some((None, None)),
         Value::Text(text) => {
-            let (rel, expr, sql) = parse_stored_condition(text.as_str())?;
-            (rel == *table_oid).then_some((Some(expr), Some(sql)))
+            let (rel, expr, details) = parse_stored_condition(text.as_str())?;
+            (rel == *table_oid).then_some((Some(expr), Some(details)))
         }
         _ => None,
     };
-    let (using_expr, using_sql) = condition(using).ok_or_else(corrupt)?;
-    let (check_expr, check_sql) = condition(check).ok_or_else(corrupt)?;
+    let (using_expr, using) = condition(using).ok_or_else(corrupt)?;
+    let (check_expr, check) = condition(check).ok_or_else(corrupt)?;
     let policy = RowPolicy {
         name: name.as_str().to_string(),
         permissive: *permissive == 1,
@@ -160,8 +207,8 @@ pub(crate) fn policy_from_row(row: &[Value]) -> Result<(i64, PolicyDetails, RowP
     };
     let details = PolicyDetails {
         oid: *oid,
-        using_sql,
-        check_sql,
+        using,
+        check,
     };
     Ok((*table_oid, details, policy))
 }
@@ -177,8 +224,8 @@ pub(crate) fn emit_create_policy(
     ctx: &CmdContext<'_>,
     table_oid: i64,
     policy: &mut RowPolicy,
-    using_sql: Option<&str>,
-    check_sql: Option<&str>,
+    using: Option<&ConditionDetails>,
+    check: Option<&ConditionDetails>,
 ) -> Result<usize> {
     let writer = CatalogWriter::open_existing(program, ctx.schema, catalog::<PgPolicy>())?;
     let row = writer.alloc_row_with_oid(program, ctx)?;
@@ -197,16 +244,16 @@ pub(crate) fn emit_create_policy(
         dest: row.column(ROLES_COLUMN),
     });
     let conditions = [
-        (USING_COLUMN, &mut policy.using_expr, using_sql),
-        (CHECK_COLUMN, &mut policy.check_expr, check_sql),
+        (USING_COLUMN, &mut policy.using_expr, using),
+        (CHECK_COLUMN, &mut policy.check_expr, check),
     ];
-    for (column, expr, sql) in conditions {
-        let (expr, sql) = match (expr, sql) {
-            (Some(expr), Some(sql)) => (expr, sql),
+    for (column, expr, details) in conditions {
+        let (expr, details) = match (expr, details) {
+            (Some(expr), Some(details)) => (expr, details),
             (None, None) => continue,
-            _ => unreachable!("a condition has its SQL text, and only a condition has one"),
+            _ => unreachable!("a condition has details, and only a condition has them"),
         };
-        let stored = stored_condition(table_oid, expr, sql);
+        let stored = stored_condition(table_oid, expr, details);
         let Some((_, read_back, _)) = parse_stored_condition(&stored) else {
             return Err(crate::error::not_supported(format!(
                 "storing the conditions of policy \"{}\"",
@@ -248,7 +295,7 @@ pub(crate) fn emit_drop_policy(
 /// `polqual` or `polwithcheck` of a policy. None when `stored` is not the
 /// stored form of a condition.
 pub(crate) fn stored_condition_text(conn: &turso_core::Connection, stored: &str) -> Option<String> {
-    let (table_oid, expr, sql) = parse_stored_condition(stored)?;
+    let (table_oid, expr, ConditionDetails { sql, .. }) = parse_stored_condition(stored)?;
     let schema = conn.current_schema();
     let table = crate::classes::class_catalog(&schema)
         .and_then(|classes| classes.get_by_oid(table_oid))
@@ -305,21 +352,26 @@ fn parse_roles(text: &str) -> Option<Vec<RoleId>> {
 }
 
 /// The stored form of the condition `expr` of a policy on the table with
-/// the oid `table_oid`, which `CREATE POLICY` wrote as `sql`.
-fn stored_condition(table_oid: i64, expr: &ast::Expr, sql: &str) -> String {
+/// the oid `table_oid`.
+fn stored_condition(table_oid: i64, expr: &ast::Expr, details: &ConditionDetails) -> String {
     serde_json::to_string(&StoredCondition {
         rel: table_oid,
         expr: expr.to_string(),
-        sql: sql.to_string(),
+        reads: details.reads.clone(),
+        sql: details.sql.clone(),
     })
     .expect("a condition serializes")
 }
 
 /// Reads back what [`stored_condition`] wrote: the oid of the table, the
-/// condition and its PostgreSQL SQL. None when it is not valid.
-fn parse_stored_condition(text: &str) -> Option<(i64, ast::Expr, String)> {
+/// condition and its details. None when it is not valid.
+fn parse_stored_condition(text: &str) -> Option<(i64, ast::Expr, ConditionDetails)> {
     let stored: StoredCondition = serde_json::from_str(text).ok()?;
-    Some((stored.rel, parse_condition(&stored.expr)?, stored.sql))
+    let details = ConditionDetails {
+        sql: stored.sql,
+        reads: stored.reads,
+    };
+    Some((stored.rel, parse_condition(&stored.expr)?, details))
 }
 
 /// `pg_policy.polcmd`: the letter of `command`, as a `"char"` stores it.
@@ -378,6 +430,12 @@ pub(crate) fn parse_condition(sql: &str) -> Option<ast::Expr> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use turso_core::namespace::NamespaceId;
+    use turso_core::schema::stored_query::{bind_stored_condition, FoundTable};
+    use turso_core::schema::BTreeTable;
+
     use super::*;
 
     fn row(roles: &str, using: Value) -> Vec<Value> {
@@ -401,7 +459,14 @@ mod tests {
             .iter()
             .map(|role| role_oid(*role).to_string())
             .collect();
-        let stored = stored_condition(16384, &expr, "(x = 1)");
+        let details_of_using = ConditionDetails {
+            sql: "(x = 1)".to_string(),
+            reads: vec![ColumnReads {
+                rel: 16384,
+                columns: vec!["x".to_string()],
+            }],
+        };
+        let stored = stored_condition(16384, &expr, &details_of_using);
 
         let (table_oid, details, policy) = policy_from_row(&row(
             &format!("{{{}}}", oids.join(",")),
@@ -411,8 +476,11 @@ mod tests {
 
         assert_eq!(table_oid, 16384);
         assert_eq!(details.oid, 16390);
-        assert_eq!(details.using_sql.as_deref(), Some("(x = 1)"));
-        assert_eq!(details.check_sql, None);
+        assert_eq!(details.using, Some(details_of_using));
+        assert_eq!(details.check, None);
+        assert!(details.reads_column(16384, "x"));
+        assert!(!details.reads_column(16384, "y"));
+        assert!(!details.reads_column(16385, "x"));
         assert_eq!(policy.name, "p");
         assert!(!policy.permissive);
         assert_eq!(policy.command, ast::PolicyCommand::Update);
@@ -433,8 +501,11 @@ mod tests {
 
     #[test]
     fn an_invalid_row_is_corruption() {
-        let condition =
-            |expr: &str| Value::build_text(format!(r#"{{"rel":16384,"expr":"{expr}","sql":"x"}}"#));
+        let condition = |expr: &str| {
+            Value::build_text(format!(
+                r#"{{"rel":16384,"expr":"{expr}","reads":[],"sql":"x"}}"#
+            ))
+        };
         for invalid in [
             row("0", Value::Null),
             row("{-1}", Value::Null),
@@ -444,7 +515,11 @@ mod tests {
             row("{0}", Value::build_text(r#"{"expr":"1"}"#)),
             row(
                 "{0}",
-                Value::build_text(r#"{"rel":1,"expr":"1","sql":"x"}"#),
+                Value::build_text(r#"{"rel":1,"expr":"1","reads":[],"sql":"x"}"#),
+            ),
+            row(
+                "{0}",
+                Value::build_text(r#"{"rel":16384,"expr":"1","sql":"x"}"#),
             ),
             row("{0}", condition("1 +")),
             row("{0}", condition("1 FROM t")),
@@ -462,5 +537,323 @@ mod tests {
         no_oid[0] = Value::from_i64(0);
         assert!(policy_from_row(&bad_command).is_err());
         assert!(policy_from_row(&no_oid).is_err());
+    }
+
+    const DOCS: &str = "CREATE TABLE docs (id int4, owner text, team_id int4)";
+    const MEMBERS: &str = "CREATE TABLE members (team_id int4, name text)";
+    const ROLES: &str = "CREATE TABLE roles (name text, level int4)";
+
+    /// Binds `condition`, which is PostgreSQL SQL, as a condition of a policy
+    /// on `public.docs`. `tables` are the other tables: the schema and the
+    /// definition of each, in the order in which the search path finds them.
+    /// Returns the stored text and what it reads, one `table(columns)` for
+    /// each table.
+    fn bind(condition: &str, tables: &[(&str, &str)]) -> Result<(String, String)> {
+        let found = |schema: &str, definition: &str| FoundTable {
+            namespace: NamespaceId::new(if schema == "public" { 1 } else { 2 }),
+            namespace_name: schema.to_string(),
+            table: Arc::new(
+                BTreeTable::from_stored_sql(
+                    &crate::catalog::PostgresDialect::default(),
+                    definition,
+                    2,
+                    false,
+                )
+                .unwrap(),
+            ),
+        };
+        let tables: Vec<FoundTable> = [("public", DOCS)]
+            .iter()
+            .chain(tables)
+            .map(|(schema, definition)| found(schema, definition))
+            .collect();
+        let find_table = |name: &ast::QualifiedName| {
+            tables
+                .iter()
+                .find(|table| {
+                    table.table.name.as_str() == name.name.as_str()
+                        && name
+                            .namespace
+                            .as_ref()
+                            .is_none_or(|schema| schema.as_str() == table.namespace_name)
+                })
+                .cloned()
+                .ok_or_else(|| LimboError::ParseError("no such table".to_string()))
+        };
+        let sql = format!("CREATE POLICY p ON docs USING ({condition})");
+        let parsed = turso_pg_parser::parse(&sql).unwrap();
+        let ast::Stmt::CreatePolicy(policy) =
+            turso_pg_parser::translator::PostgreSQLTranslator::new()
+                .with_source_text(&sql)
+                .translate(&parsed)
+                .unwrap()
+        else {
+            panic!("expected CREATE POLICY");
+        };
+        let mut expr = *policy.using_expr.unwrap();
+        let reads = bind_stored_condition(&mut expr, found("public", DOCS), &find_table)?;
+
+        let stored = expr.to_string();
+        let read_back = parse_condition(&stored).expect("the stored text is valid");
+        assert_eq!(read_back.to_string(), stored, "the stored text reads back");
+        let reads: Vec<String> = reads
+            .iter()
+            .map(|read| {
+                let columns: Vec<&str> = read.columns.iter().map(String::as_str).collect();
+                format!("{}({})", read.table, columns.join(","))
+            })
+            .collect();
+        Ok((stored, reads.join(" ")))
+    }
+
+    #[test]
+    fn stored_conditions_name_each_table_and_column_in_full() {
+        for (condition, stored, reads) in [
+            // The columns of the row, in each way to write them.
+            (
+                "id = 1 AND docs.owner = 'a' AND public.docs.team_id = 2",
+                r#"("$row"."id" = 1) AND ("$row"."owner" = 'a') AND ("$row"."team_id" = 2)"#,
+                "docs(id,owner,team_id)",
+            ),
+            (
+                "owner = (SELECT current_user)",
+                r#""$row"."owner" = (SELECT `CURRENT_USER` current_user)"#,
+                "docs(owner)",
+            ),
+            // A column without a qualifier is of the innermost query that has
+            // it: name is of members, and owner is of the row.
+            (
+                "EXISTS (SELECT 1 FROM members WHERE members.team_id = docs.team_id AND name = owner)",
+                r#"EXISTS (SELECT 1 FROM "public"."members" AS "members" WHERE ("members"."team_id" = "$row"."team_id") AND ("members"."name" = "$row"."owner"))"#,
+                "members(name,team_id) docs(owner,team_id)",
+            ),
+            (
+                "team_id IN (SELECT team_id FROM members AS m WHERE m.name = current_user)",
+                r#""$row"."team_id" IN (SELECT "m"."team_id" FROM "public"."members" AS "m" WHERE "m"."name" = `CURRENT_USER`)"#,
+                "members(name,team_id) docs(team_id)",
+            ),
+            // A subquery on the table of the policy hides the row, so both
+            // sides are the inner table, as in PostgreSQL.
+            (
+                "id = (SELECT max(id) FROM docs WHERE owner = docs.owner)",
+                r#""$row"."id" = (SELECT max ("docs"."id") max FROM "public"."docs" AS "docs" WHERE "docs"."owner" = "docs"."owner")"#,
+                "docs(id,owner)",
+            ),
+            // No two tables have the same alias, also in separate queries.
+            (
+                "EXISTS (SELECT 1 FROM members WHERE EXISTS (SELECT 1 FROM members WHERE name = owner))",
+                r#"EXISTS (SELECT 1 FROM "public"."members" AS "members" WHERE EXISTS (SELECT 1 FROM "public"."members" AS "members_1" WHERE "members_1"."name" = "$row"."owner"))"#,
+                "members(name) docs(owner)",
+            ),
+            (
+                "EXISTS (SELECT 1 FROM members AS \"$row\" WHERE \"$row\".name = owner)",
+                r#"EXISTS (SELECT 1 FROM "public"."members" AS "$row_1" WHERE "$row_1"."name" = "$row"."owner")"#,
+                "members(name) docs(owner)",
+            ),
+            (
+                "EXISTS (SELECT * FROM members AS m JOIN roles AS r ON m.name = r.name WHERE level > 1)",
+                r#"EXISTS (SELECT "m"."team_id", "m"."name", "r"."name", "r"."level" FROM "public"."members" AS "m" INNER JOIN "public"."roles" AS "r" ON "m"."name" = "r"."name" WHERE "r"."level" > 1)"#,
+                "members(name,team_id) roles(level,name)",
+            ),
+            (
+                "EXISTS (SELECT r.* FROM members AS m, roles AS r)",
+                r#"EXISTS (SELECT "r"."name", "r"."level" FROM "public"."members" AS "m", "public"."roles" AS "r")"#,
+                "members() roles(level,name)",
+            ),
+            // After a comma, ON does not see the tables before it, so
+            // team_id is of the row and not of members.
+            (
+                "EXISTS (SELECT 1 FROM members, roles AS a JOIN roles AS b ON a.level = team_id)",
+                r#"EXISTS (SELECT 1 FROM "public"."members" AS "members", "public"."roles" AS "a" INNER JOIN "public"."roles" AS "b" ON "a"."level" = "$row"."team_id")"#,
+                "members() roles(level) docs(team_id)",
+            ),
+            // ORDER BY name means the result column, and GROUP BY name means
+            // the column of the table.
+            (
+                "id = (SELECT level AS name FROM roles ORDER BY name DESC LIMIT 1)",
+                r#""$row"."id" = (SELECT "roles"."level" name FROM "public"."roles" AS "roles" ORDER BY 1 DESC NULLS FIRST LIMIT 1)"#,
+                "docs(id) roles(level)",
+            ),
+            (
+                "id IN (SELECT max(level) AS name FROM roles GROUP BY name HAVING count(*) > 1)",
+                r#""$row"."id" IN (SELECT max ("roles"."level") name FROM "public"."roles" AS "roles" GROUP BY "roles"."name" HAVING count (*) > 1)"#,
+                "roles(level,name) docs(id)",
+            ),
+            (
+                "id IN (SELECT level + 1 AS n FROM roles GROUP BY n)",
+                r#""$row"."id" IN (SELECT "roles"."level" + 1 n FROM "public"."roles" AS "roles" GROUP BY 1)"#,
+                "roles(level) docs(id)",
+            ),
+            (
+                "id IN (SELECT level FROM roles UNION SELECT team_id FROM members)",
+                r#""$row"."id" IN (SELECT "roles"."level" FROM "public"."roles" AS "roles" UNION SELECT "members"."team_id" FROM "public"."members" AS "members")"#,
+                "roles(level) members(team_id) docs(id)",
+            ),
+        ] {
+            let bound = bind(condition, &[("public", MEMBERS), ("public", ROLES)]).unwrap();
+            assert_eq!(bound.0, stored, "{condition}");
+            assert_eq!(bound.1, reads, "{condition}");
+        }
+    }
+
+    /// A table has the schema that the search path finds it in when the
+    /// statement creates the policy.
+    #[test]
+    fn stored_conditions_keep_the_schema_of_a_table() {
+        let tables = [("app", MEMBERS), ("public", MEMBERS)];
+
+        let (by_path, _) = bind("EXISTS (SELECT 1 FROM members)", &tables).unwrap();
+        let (by_name, _) = bind(
+            "EXISTS (SELECT 1 FROM public.members WHERE public.members.name = 'a')",
+            &tables,
+        )
+        .unwrap();
+
+        assert_eq!(
+            by_path,
+            r#"EXISTS (SELECT 1 FROM "app"."members" AS "members")"#
+        );
+        assert_eq!(
+            by_name,
+            r#"EXISTS (SELECT 1 FROM "public"."members" AS "members" WHERE "members"."name" = 'a')"#
+        );
+    }
+
+    /// Two tables with the same name in different schemas need no alias, but
+    /// the name alone then means neither of them.
+    #[test]
+    fn stored_conditions_tell_apart_tables_with_the_same_name() {
+        let tables = [("app", MEMBERS), ("public", MEMBERS)];
+
+        let (stored, _) = bind(
+            "EXISTS (SELECT 1 FROM app.members, public.members WHERE app.members.name = public.members.name)",
+            &tables,
+        )
+        .unwrap();
+        let ambiguous = bind(
+            "EXISTS (SELECT 1 FROM app.members, public.members WHERE members.name = 'a')",
+            &tables,
+        );
+
+        assert_eq!(
+            stored,
+            r#"EXISTS (SELECT 1 FROM "app"."members" AS "members", "public"."members" AS "members_1" WHERE "members"."name" = "members_1"."name")"#
+        );
+        let Err(LimboError::ParseError(message)) = ambiguous else {
+            panic!("{ambiguous:?}");
+        };
+        assert_eq!(message, r#"table reference "members" is ambiguous"#);
+    }
+
+    /// The stored form says which table each column is of. The text as written
+    /// does not: after `members` gets a column `owner`, the same text compares
+    /// `name` with that column, and a policy that kept the text shows other
+    /// rows.
+    #[test]
+    fn stored_conditions_name_the_table_of_a_column_without_a_qualifier() {
+        let condition = "EXISTS (SELECT 1 FROM members WHERE name = owner)";
+        let with_owner = "CREATE TABLE members (team_id int4, name text, owner text)";
+
+        let (before, _) = bind(condition, &[("public", MEMBERS)]).unwrap();
+        let (after, _) = bind(condition, &[("public", with_owner)]).unwrap();
+
+        assert!(
+            before.contains(r#""members"."name" = "$row"."owner""#),
+            "{before}"
+        );
+        assert!(
+            after.contains(r#""members"."name" = "members"."owner""#),
+            "{after}"
+        );
+    }
+
+    #[test]
+    fn names_that_are_missing_or_ambiguous_are_errors() {
+        for (condition, error) in [
+            ("missing = 1", r#"column "missing" does not exist"#),
+            ("ctid IS NOT NULL", r#"column "ctid" does not exist"#),
+            ("rowid = 1", r#"column "rowid" does not exist"#),
+            (
+                "members.name = 'a'",
+                r#"missing FROM-clause entry for table "members""#,
+            ),
+            (
+                "app.docs.id = 1",
+                r#"missing FROM-clause entry for table "docs""#,
+            ),
+            (
+                "EXISTS (SELECT 1 FROM members WHERE members.owner = 'a')",
+                r#"column "owner" does not exist"#,
+            ),
+            (
+                "EXISTS (SELECT 1 FROM members AS m WHERE members.name = 'a')",
+                r#"missing FROM-clause entry for table "members""#,
+            ),
+            (
+                "EXISTS (SELECT 1 FROM members AS m WHERE public.m.name = 'a')",
+                r#"missing FROM-clause entry for table "m""#,
+            ),
+            (
+                "EXISTS (SELECT 1 FROM members, roles WHERE name = 'a')",
+                r#"column reference "name" is ambiguous"#,
+            ),
+            (
+                "EXISTS (SELECT 1 FROM members, members)",
+                r#"table name "members" specified more than once"#,
+            ),
+            (
+                "EXISTS (SELECT 1 FROM members JOIN roles AS a ON a.name = b.name JOIN roles AS b ON true)",
+                r#"missing FROM-clause entry for table "b""#,
+            ),
+            (
+                "id IN (SELECT level AS a FROM roles WHERE a > 1)",
+                r#"column "a" does not exist"#,
+            ),
+            (
+                "EXISTS (SELECT level AS a, name AS a FROM roles ORDER BY a)",
+                r#"column reference "a" is ambiguous"#,
+            ),
+        ] {
+            let result = bind(condition, &[("public", MEMBERS), ("public", ROLES)]);
+            let Err(LimboError::ParseError(message)) = result else {
+                panic!("{condition}: {result:?}");
+            };
+            assert_eq!(message, error, "{condition}");
+        }
+    }
+
+    /// A clause whose stored form is not worked out is refused, so that no
+    /// policy has a condition that can change its meaning.
+    #[test]
+    fn clauses_without_a_stored_form_are_not_supported() {
+        for (condition, what) in [
+            ("EXISTS (WITH m AS (SELECT 1) SELECT 1 FROM m)", "WITH"),
+            (
+                "EXISTS (SELECT 1 FROM members NATURAL JOIN roles)",
+                "NATURAL JOIN",
+            ),
+            (
+                "EXISTS (SELECT 1 FROM members JOIN roles USING (name))",
+                "JOIN ... USING",
+            ),
+            (
+                "EXISTS (SELECT 1 FROM (SELECT 1 AS a) AS s)",
+                "a subquery or a function in FROM",
+            ),
+            (
+                "EXISTS (SELECT 1 FROM generate_series(1, 2))",
+                "a subquery or a function in FROM",
+            ),
+            (
+                "id IN (SELECT level FROM roles UNION SELECT 1 ORDER BY 1)",
+                "ORDER BY on a UNION, INTERSECT or EXCEPT",
+            ),
+        ] {
+            let result = bind(condition, &[("public", MEMBERS), ("public", ROLES)]);
+            let Err(LimboError::NotSupported(message)) = result else {
+                panic!("{condition}: {result:?}");
+            };
+            assert_eq!(message, format!("{what} is not supported in a policy"));
+        }
     }
 }

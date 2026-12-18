@@ -213,6 +213,7 @@ mod foreign_key_columns;
 pub mod ident;
 mod indexes;
 pub(crate) mod load;
+pub mod stored_query;
 pub mod type_key;
 pub mod type_registry;
 pub mod view;
