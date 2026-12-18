@@ -30,12 +30,13 @@ pub use crate::translate::schema::SqliteCatalog;
 pub use crate::vdbe::value::push_hex_upper;
 pub use catalog::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, Catalog, CatalogApply,
-    CatalogCmd, CmdContext, CmdOrigin, CreateFunction, CreateIndex, CreateMaterializedView,
-    CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView,
-    CreateVirtualTable, Dependent, DependentObject, DomainDefinition, DropColumn, DropFunction,
-    DropIndex, DropSchema, DropSequence, DropTable, DropTrigger, DropType, DropView,
-    EnumLabelChange, GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn,
-    RenameTable, RewrittenTrigger, RewrittenView, TableText, TempTriggerOfRenamedTable,
+    CatalogCmd, CmdContext, CmdOrigin, CreateFunction, CreateFunctionTrigger, CreateIndex,
+    CreateMaterializedView, CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateType,
+    CreateView, CreateVirtualTable, Dependent, DependentObject, DomainDefinition, DropColumn,
+    DropFunction, DropFunctionTrigger, DropIndex, DropSchema, DropSequence, DropTable, DropTrigger,
+    DropType, DropView, EnumLabelChange, GrantedPrivilege, NewOwner, OwnerColumn, RelationName,
+    RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, TableText,
+    TempTriggerOfRenamedTable,
 };
 pub use checks::DialectChecks;
 pub use typing::{DialectTyping, FunctionInfo, Untyped, Volatility};
@@ -906,7 +907,8 @@ pub trait Dialect: Send + Sync + 'static {
 
     /// The triggers on table `table` of `namespace`, in the database of
     /// `schema`. Core filters them by time and event, orders them and fires
-    /// them.
+    /// them. Each call gives the same `Arc` for a trigger, because the cache
+    /// of compiled bodies and the check of recursion compare the pointers.
     fn table_triggers(
         &self,
         schema: &Schema,

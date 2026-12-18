@@ -263,6 +263,8 @@ pub enum CatalogCmd<'a> {
     DropSchema(DropSchema<'a>),
     CreateFunction(CreateFunction<'a>),
     DropFunction(DropFunction<'a>),
+    CreateFunctionTrigger(CreateFunctionTrigger<'a>),
+    DropFunctionTrigger(DropFunctionTrigger<'a>),
 }
 
 /// A new table. The statement has already emitted the creation of its
@@ -634,6 +636,31 @@ pub struct CreateFunction<'a> {
 pub struct DropFunction<'a> {
     pub if_exists: bool,
     pub functions: &'a [ast::FunctionSignature],
+}
+
+/// A trigger that runs a function that a user defines, which `CREATE
+/// TRIGGER ... EXECUTE FUNCTION` creates on `table`. The engine does not
+/// store such triggers: a catalog that stores none refuses the statement.
+#[derive(Debug, Clone, Copy)]
+pub struct CreateFunctionTrigger<'a> {
+    pub name: &'a ast::Name,
+    pub time: ast::TriggerTime,
+    pub event: &'a ast::TriggerEvent,
+    /// The table, with the namespace that has it.
+    pub table: &'a ast::QualifiedName,
+    /// The function, with the namespace that has it.
+    pub function: &'a ast::QualifiedName,
+    /// The arguments that the trigger gives the function.
+    pub arguments: &'a [String],
+}
+
+/// The trigger `name` on `table` that `DROP TRIGGER` drops, which
+/// [`CreateFunctionTrigger`] created.
+#[derive(Debug, Clone, Copy)]
+pub struct DropFunctionTrigger<'a> {
+    pub name: &'a ast::Name,
+    /// The table, with the namespace that has it.
+    pub table: &'a ast::QualifiedName,
 }
 
 /// A statement about roles, ownership, privileges or row-level security.
