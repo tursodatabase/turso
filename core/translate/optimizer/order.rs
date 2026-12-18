@@ -314,7 +314,8 @@ pub fn plan_satisfies_order_target(
             if *materialize_build_input {
                 return false;
             }
-            // Outer hash joins emit unmatched rows in hash-bucket order, not scan order.
+            // Outer hash joins emit unmatched build rows after all probe rows, in
+            // insertion order or, once spilled, partition order; not scan order.
             if join_type.keeps_unmatched_build_rows() {
                 return false;
             }
