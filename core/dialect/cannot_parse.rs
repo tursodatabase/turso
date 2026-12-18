@@ -13,7 +13,9 @@ use crate::dialect::{
 };
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
-use crate::schema::{BTreeTable, ForeignKeyTargetProblem, Index, Schema, Trigger};
+use crate::schema::{
+    BTreeTable, ForeignKeyTargetProblem, Index, Schema, SqliteTriggerData, Trigger,
+};
 use crate::security::{policy::RowPolicy, roles::RoleId};
 use crate::sync::Arc;
 use crate::trigger_body::TriggerBodyBuilder;
@@ -39,7 +41,7 @@ impl Dialect for DialectThatCannotParse {
         _builder: &mut TriggerBodyBuilder<'_>,
     ) -> Result<()> {
         // A trigger comes from SQL, which this dialect cannot parse.
-        Err(asked_to_parse(&trigger.sql))
+        Err(asked_to_parse(&SqliteTriggerData::of(trigger).sql))
     }
 
     fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
