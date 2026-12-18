@@ -3800,7 +3800,7 @@ fn naming_select(plan: &Plan) -> (&[ResultSetColumn], &TableReferences) {
     }
 }
 
-/// The typer's type of each result column, or None when the statement has no typer.
+/// The dialect type of each result column, or None when the statement has no typer.
 /// A typer types all result columns at once, so either all have types or none do.
 pub(super) fn result_value_types(columns: &[ResultSetColumn]) -> Option<Vec<ast::ValueType>> {
     let typed = columns.first()?.value_type.is_some();

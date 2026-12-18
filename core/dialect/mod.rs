@@ -554,7 +554,7 @@ pub trait Dialect: Send + Sync + 'static {
     /// [DialectTyping] itself returns `self`.
     fn typing(&self) -> &dyn DialectTyping;
 
-    /// The dialect's type system, or None for an untyped dialect such as SQLite.
+    /// Returns the dialect's typer, or None in SQLite.
     /// - `schema`: where the typer finds user types and functions. None for a definition that is
     ///   read without a schema, such as a table's stored SQL.
     fn typer<'a>(&'a self, schema: Option<&'a Schema>) -> Option<&'a dyn DialectTyper>;
@@ -1371,8 +1371,8 @@ pub enum ForeignKeyOrder {
 pub enum LimitOffsetEvaluation {
     /// SQLite: LIMIT first, then OFFSET. NULL is an error, and a negative LIMIT is no limit.
     MustBeInteger,
-    /// PostgreSQL: OFFSET first, then LIMIT. The dialect's function ([NodeOp::LimitOffsetCheck]) checks
-    /// each value, and NULL means no limit.
+    /// PostgreSQL: OFFSET first, then LIMIT. A dialect function ([NodeOp::LimitOffsetCheck])
+    /// checks each value, and NULL means no limit. Example: `LIMIT -1` is an error.
     ByDialect,
 }
 /// Which UPDATE of a child row checks the foreign key of the row when the
@@ -1424,7 +1424,7 @@ pub enum ForeignKeyComparison {
     /// rows casts the value of each row, so it cannot seek an index of the
     /// child key.
     CastChild { to: &'static str },
-    /// Cast the child value to `to` before the comparison. Only a typed dialect gives this.
+    /// Cast the child value to `to` before the comparison. Only a typed dialect returns this.
     /// A search of child rows then cannot use an index on the child key.
     CastChildToType { to: ast::Type },
 }
@@ -1476,14 +1476,14 @@ pub enum ForeignKeyColumnCountCheck {
 }
 
 /// A call that a statement writes without a schema, and the schema of the
-/// function that the typer chose for it.
+/// function that the typer chose for it. Example: `f(1)` when `f` is in the schema `app`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CallQualifier {
     /// The name of the function as the statement writes it.
     pub name: String,
     /// The number of arguments that the statement writes.
     pub args: usize,
-    /// The name of the schema of the function.
+    /// The function's schema name.
     pub schema: String,
 }
 

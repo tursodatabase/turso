@@ -657,7 +657,7 @@ pub enum AggFunc {
     PercentileDisc,
     #[strum(disabled)]
     External(Arc<ExtFunc>),
-    /// A typed dialect's aggregate function that the typer chose, with the dialect's function.
+    /// A dialect aggregate that the typer chose for a call.
     #[strum(disabled)]
     Dialect(Arc<crate::dialect::DialectAggregate>),
 }

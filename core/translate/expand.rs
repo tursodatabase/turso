@@ -944,8 +944,8 @@ pub(super) fn typed_using_equality(
         is_column(&left) && is_column(&right)
     };
     if !converted {
-        // FIXME(pg-typer-hooks): name binding builds the merged USING column without converting
-        // it to the common type, so a merge of two types, or of a merged column, would be wrong.
+        // FIXME(pg-typer-hooks): name binding does not cast the merged USING column to the common
+        // type. Example: in `a JOIN b USING (x)` of int4 and int8, PostgreSQL's `x` is int8.
         return Err(crate::dialect::typer::typer_gap_error(
             "a JOIN USING of columns of two types, or of a column that an earlier FULL or RIGHT JOIN merged",
         ));
@@ -966,8 +966,9 @@ pub(super) fn typed_using_equality(
     Ok(equality)
 }
 
-/// In a typed dialect, gives each column of the CTE's initial query the type that the
-/// recursive query reads.
+/// In a typed dialect, sets the column types of a recursive CTE's initial query, which the
+/// recursive query reads. Example: `n` is int4 in
+/// `WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r)`.
 pub(super) fn declare_recursive_cte_columns(
     initial_query: &mut Plan,
     typing: &crate::translate::typing::StatementTypingState,
@@ -983,8 +984,9 @@ pub(super) fn declare_recursive_cte_columns(
     Ok(())
 }
 
-/// In a typed dialect, gives each recursive CTE column the common type of both queries, and
-/// checks it against the type from [declare_recursive_cte_columns].
+/// In a typed dialect, sets each recursive CTE column to the common type of both queries, and
+/// fails when it differs from the type from [declare_recursive_cte_columns].
+/// Example: `SELECT 1 UNION ALL SELECT n + 1.5 FROM r` fails: int4, then numeric.
 pub(super) fn unify_recursive_cte_columns(
     cte_name: &str,
     initial_query: &mut Plan,
@@ -1386,7 +1388,7 @@ pub(super) fn function_scan_table(
         let crate::dialect::CallTarget::Function(function) = chosen.target else {
             unreachable!("the typer resolves a call that returns a set to a function");
         };
-        // Build a call node so that the typer gives it collations like any call.
+        // Build a call node so that the typer sets its collations like for any call.
         Expr::Typed(Box::new(ast::Typed::Func {
             function,
             args: args.into_iter().map(|argument| *argument).collect(),

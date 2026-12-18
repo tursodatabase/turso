@@ -257,8 +257,8 @@ pub enum Stmt {
         /// parameters of the function as numbered parameters. The engine
         /// checks that it can compile the expression in place of a call.
         body: Box<Expr>,
-        /// The declared parameter and result types. None for an untyped dialect, or when the
-        /// body's types are not known until a call (a polymorphic parameter).
+        /// The declared parameter and result types. None in SQLite, and when the types are
+        /// known only at a call, as for a parameter of type `anyelement`.
         types: Option<FunctionTypes>,
         /// The text of the statement in the frontend's syntax. The engine
         /// does not read it; the dialect stores it.
@@ -550,7 +550,8 @@ pub trait TypingContext {
     fn is_sql_function_call(&self, name: &str, arg_count: usize) -> bool;
 }
 
-/// The types of what a bound expression reads. The typer asks the engine through this.
+/// Returns the types of the columns and subqueries that a bound expression reads.
+/// The typer calls it to type a column reference.
 pub trait ColumnTypes {
     /// The type and collation of a column of a table, subquery, CTE or join.
     fn column_type(&self, table: TableInternalId, column: usize) -> ValueType;
@@ -816,8 +817,9 @@ pub enum Expr {
         comparison: Option<Operator>,
     },
     /// Syntax that a typed dialect resolves from types. Binding replaces it with [Expr::Typed].
+    /// Example: PostgreSQL's `a + b` chooses its operator from the types of `a` and `b`.
     Unresolved(Box<Unresolved>),
-    /// An expression that the dialect typed. Not SQL syntax.
+    /// An expression that the typer typed. The parser never writes it.
     Typed(Box<Typed>),
 }
 
@@ -916,7 +918,8 @@ impl Parameter {
         }
     }
 
-    /// A parameter that stands for a caller's column in a subprogram of a typed dialect.
+    /// A parameter that reads a caller's column, such as a foreign key action's parent key,
+    /// in a typed dialect.
     pub fn for_typed_column(index: NonZeroU32, dialect_type: DialectType) -> Self {
         Self {
             index,
@@ -993,8 +996,8 @@ pub enum SubqueryType {
         /// Affinity string used by the IN operator probe and ephemeral materialization.
         /// Mirrors SQLite's exprINAffinity behavior.
         affinity_str: Arc<String>,
-        /// The comparison for each subquery column, from the typer. Empty for an untyped dialect,
-        /// which compares by `affinity_str`.
+        /// The typer's comparison for each subquery column. Empty in SQLite, which compares
+        /// by `affinity_str`.
         tests: Vec<InSubqueryColumnTest>,
     },
 }
@@ -1502,7 +1505,7 @@ pub enum SelectTable {
     /// table
     Table(QualifiedName, Option<As>, Option<Indexed>),
     /// table function call. The last field has what PostgreSQL writes
-    /// after the call besides the alias; the SQLite parser writes None.
+    /// after the call besides the alias. The SQLite parser writes None.
     TableCall(
         QualifiedName,
         Vec<Box<Expr>>,
@@ -2914,7 +2917,7 @@ pub const MAX_ARRAY_VALUE_DIMENSIONS: u32 = 6;
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Type {
-    /// The schema in a type name such as `s.mood`. The engine does not read it.
+    /// The schema in a type name such as `s.mood`. Core does not read it.
     pub namespace: Option<String>,
     /// type name
     pub name: String, // TODO Validate: Ids+

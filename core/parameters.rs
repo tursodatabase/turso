@@ -38,7 +38,7 @@ pub struct Parameters {
     /// parameter, because most statements have none, and the two maps take
     /// 64 bytes.
     names: Option<Box<ParameterNames>>,
-    /// The typer's type of each parameter, by index from 0. None in SQLite.
+    /// The dialect type of each parameter, by index from 0. None in SQLite.
     dialect_types: Option<Vec<crate::ast::DialectType>>,
 }
 
@@ -101,7 +101,7 @@ impl Parameters {
         }
     }
 
-    /// The typer's type of each parameter, by index from 0. None in SQLite.
+    /// The dialect type of each parameter, by index from 0. None in SQLite.
     pub fn dialect_types(&self) -> Option<&[crate::ast::DialectType]> {
         self.dialect_types.as_deref()
     }

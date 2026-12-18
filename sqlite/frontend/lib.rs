@@ -704,8 +704,8 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
-    // The engine already refuses a non-deterministic function in a schema expression, as SQLite
-    // does.
+    // Core already refuses a non-deterministic function in a schema expression, as SQLite does:
+    // `CREATE INDEX i ON t (random())`.
     fn check_schema_expression_is_immutable(
         &self,
         _kind: turso_core::dialect::SelfReference,

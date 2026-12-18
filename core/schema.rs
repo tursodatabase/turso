@@ -8272,7 +8272,7 @@ pub fn create_table(
                 let mut order = SortOrder::Asc;
                 let mut unique = false;
                 let mut collation = None;
-                // Before the constraints: the type decides who handles COLLATE.
+                // Type the column first. The constraint loop skips COLLATE for a typed column.
                 let value_type = declared_value_type(
                     col_name.as_str(),
                     col_type.as_ref(),
@@ -9104,13 +9104,13 @@ pub struct Column {
     value_type: Option<ast::ValueType>,
 }
 
-/// What a typed dialect needs to resolve a declared column type.
+/// The typer, search path and role that resolve a declared column type such as `varchar(10)`.
 #[derive(Clone, Copy)]
 pub struct ColumnTyping<'a> {
-    /// None in a dialect without a typer.
+    /// None in SQLite.
     pub typer: Option<&'a dyn crate::dialect::DialectTyper>,
     pub search_order: &'a [NamespaceRef],
-    /// The role that needs USAGE on the schema of a qualified type name.
+    /// The role that needs USAGE on the schema of a qualified type, such as `app` in `app.mood`.
     pub usage_role: &'a crate::UsageRole,
 }
 
@@ -9129,8 +9129,7 @@ fn primary_key_is_row_id(
     }
 }
 
-/// The type that the typer gives a declared column, or None without a typer.
-/// Typed dialects cannot have STRICT tables, so a STRICT table with a typer is an error.
+/// Returns the dialect type of a declared column, or None in SQLite.
 fn declared_value_type(
     column: &str,
     col_type: Option<&ast::Type>,
@@ -9141,7 +9140,7 @@ fn declared_value_type(
     let Some(typer) = typing.typer else {
         return Ok(None);
     };
-    // STRICT is a SQLite feature. It knows nothing of the typer's types.
+    // STRICT tables are a SQLite feature. Typed dialects cannot have STRICT tables.
     if in_strict_table {
         return Err(LimboError::NotSupported(
             "a STRICT table with typed columns".to_string(),
@@ -9323,14 +9322,15 @@ impl Column {
         self.value_type
     }
 
-    /// Gives the column a typed dialect's type. The column then has no affinity.
+    /// Sets the column's dialect type. The column then has no affinity.
     pub(crate) fn set_value_type(&mut self, value_type: ast::ValueType) {
         self.value_type = Some(value_type);
         self.override_affinity(Affinity::Blob);
     }
 
-    /// The column that `value` defines.
-    /// - `can_be_rowid_alias`: the dialect's answer for the written type of an untyped column.
+    /// Builds the column that `value` defines.
+    /// - `can_be_rowid_alias`: true when the declared type of an untyped column lets it be a
+    ///   rowid alias, as `INTEGER PRIMARY KEY` is in SQLite.
     pub fn from_definition(
         value: &ColumnDefinition,
         flags: FromDefinitionFlags,
@@ -9348,7 +9348,7 @@ impl Column {
         };
         let mut primary_key_order = SortOrder::Asc;
         let mut collation = None;
-        // Before the constraints: the type decides who handles COLLATE.
+        // Type the column first. The constraint loop skips COLLATE for a typed column.
         let value_type = declared_value_type(
             name,
             value.col_type.as_ref(),
@@ -9669,8 +9669,8 @@ impl Column {
             None => CollationSeq::Text(self.collation.unwrap_or(TextCollation::Binary)),
         }
     }
-    /// [Self::collation] for an index or sort key. A typed column compares in its type's order,
-    /// as `typer` says. Fails when the type has no order.
+    /// [Self::collation] for an index or sort key. A typed column compares in its type's order
+    /// from `typer`. Fails when the type has no order, such as xml.
     pub(crate) fn key_collation(
         &self,
         typer: Option<&dyn crate::dialect::DialectTyper>,
@@ -9814,7 +9814,7 @@ impl Column {
     pub fn is_array(&self) -> bool {
         self.info.is_array()
     }
-    /// Whether the column stores a SQLite-side array (a record blob that ArrayEncode writes).
+    /// Whether the column stores core's own array format (a record blob from ArrayEncode).
     /// Never true for a typed column.
     #[inline]
     pub(crate) fn is_engine_array(&self) -> bool {
