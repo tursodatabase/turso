@@ -98,7 +98,7 @@ pub(crate) fn stored_table_sql<C: CatalogTable>() -> String {
             let constraints: Vec<&str> = words.collect();
             let held = match *ty {
                 "float4" | "float8" => "REAL",
-                ty if holds_integer(ty) => "INTEGER",
+                ty if integer_range(ty).is_some() => "INTEGER",
                 _ => "TEXT",
             };
             if constraints.is_empty() {
@@ -111,14 +111,22 @@ pub(crate) fn stored_table_sql<C: CatalogTable>() -> String {
     format!("CREATE TABLE {name} ({}) STRICT", columns.join(", "))
 }
 
-/// Whether a built-in row holds a value of the type that `postgres.bki`
-/// names `ty` as an integer: a number, a boolean as 0 or 1, and the oid of
-/// an object for an oid and for a type that names an object by its oid.
-fn holds_integer(ty: &str) -> bool {
-    matches!(
-        ty,
-        "oid" | "int2" | "int4" | "int8" | "bool" | "xid" | "cid"
-    ) || is_reg_type(ty)
+/// The values of the type that `postgres.bki` names `ty`, as the lowest and
+/// the highest integer, when a built-in row holds a value of the type as an
+/// integer: a number, a boolean as 0 or 1, and the oid of an object for an
+/// oid and for a type that names an object by its oid. `None` when a row
+/// holds the value as a real or as a text.
+fn integer_range(ty: &str) -> Option<(i64, i64)> {
+    let unsigned32 = (0, i64::from(u32::MAX));
+    match ty {
+        "bool" => Some((0, 1)),
+        "int2" => Some((i16::MIN.into(), i16::MAX.into())),
+        "int4" => Some((i32::MIN.into(), i32::MAX.into())),
+        "int8" => Some((i64::MIN, i64::MAX)),
+        "oid" | "xid" | "cid" => Some(unsigned32),
+        ty if is_reg_type(ty) => Some(unsigned32),
+        _ => None,
+    }
 }
 
 /// Whether `ty` is a type whose value is the oid of an object, which the
@@ -530,6 +538,9 @@ const PG_NODE_TREEOID: Oid = 194;
 pub(crate) struct ColumnInput {
     input: Oid,
     ioparam: Oid,
+    /// The values of the type when the stored form is an integer (see
+    /// [integer_range]).
+    integer: Option<(i64, i64)>,
 }
 
 impl ColumnInput {
@@ -550,6 +561,7 @@ impl ColumnInput {
                     panic!("the type of the catalog column {name}: {}", error.message)
                 });
                 let row = PgType::by_oid(ty.ty.id.0).expect("a column type is a pg_type row");
+                let integer = integer_range(row.typname);
                 if is_reg_type(row.typname) {
                     // The code of a catalog writes the oid of the object,
                     // which is what the type stores, and not the name that
@@ -558,6 +570,7 @@ impl ColumnInput {
                     return Self {
                         input: oid.typinput,
                         ioparam: oid.oid,
+                        integer,
                     };
                 }
                 if row.oid == PG_NODE_TREEOID {
@@ -568,6 +581,7 @@ impl ColumnInput {
                     return Self {
                         input: text.typinput,
                         ioparam: text.oid,
+                        integer,
                     };
                 }
                 Self {
@@ -577,6 +591,7 @@ impl ColumnInput {
                     } else {
                         row.oid
                     },
+                    integer,
                 }
             })
             .collect()
@@ -588,6 +603,20 @@ impl ColumnInput {
     /// input function of the type has no port. The input function reads the
     /// catalog of the connection `conn`: the text of an aclitem names roles.
     pub(crate) fn stored(self, conn: &Connection, value: &Value) -> Result<Value> {
+        match (self.integer, value) {
+            // The input function of the type gives back each integer of
+            // this range unchanged, so the integer is already the stored
+            // form. A catalog read gets each cell of a scan here, and the
+            // call of the input function made the scans of the catalogs
+            // several times slower. The input function decides for an
+            // integer outside the range: it fails or gives another value.
+            (Some((low, high)), Value::Numeric(Numeric::Integer(integer)))
+                if (low..=high).contains(integer) =>
+            {
+                return Ok(value.clone());
+            }
+            _ => {}
+        }
         let text = match value {
             Value::Null => return Ok(Value::Null),
             Value::Text(text) => text.as_str().to_string(),

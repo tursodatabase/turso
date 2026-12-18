@@ -497,3 +497,32 @@ Index Scan using explain_function_policy_docs_owner on explain_function_policy_d
 expect @tursopg {
     1|0|0|SEARCH explain_function_policy_docs USING COVERING INDEX explain_function_policy_docs_owner (owner=?)
 }
+
+setup two_range_index_table {
+    CREATE TABLE ax (id int PRIMARY KEY, a int, d bigint);
+    INSERT INTO ax SELECT i, i % 20, i % 23 FROM generate_series(1, 400) AS s(i);
+    CREATE INDEX ax_a ON ax (a);
+    CREATE INDEX ax_d ON ax (d);
+}
+
+@compat-gap "syntax:explain"
+@setup two_range_index_table
+test explain-reads-two-indexes-for-two-ranges {
+    EXPLAIN SELECT id FROM ax WHERE a > 18 AND d >= 21 ORDER BY id;
+    SELECT id FROM ax WHERE a > 18 AND d >= 21 ORDER BY id;
+}
+expect raw {
+Sort  (cost=36.00..36.52 rows=206 width=4)
+  Sort Key: id
+  ->  Bitmap Heap Scan on ax  (cost=8.83..28.09 rows=206 width=4)
+        Recheck Cond: (d >= 21)
+        Filter: (a > 18)
+        ->  Bitmap Index Scan on ax_d  (cost=0.00..8.78 rows=617 width=0)
+              Index Cond: (d >= 21)
+159
+}
+expect @tursopg {
+    1|0|0|MULTI-INDEX AND ax (ax_a, ax_d)
+    30|0|0|USE SORTER FOR ORDER BY
+    159
+}
