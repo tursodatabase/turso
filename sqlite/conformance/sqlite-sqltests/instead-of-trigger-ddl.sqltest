@@ -205,3 +205,102 @@ test instead-of-trigger-in-main-on-view-of-attached-database {
 expect error {
     ^trigger tr cannot reference objects in database aux$
 }
+
+# ALTER TABLE ... RENAME rewrites the INSTEAD OF triggers whose bodies use
+# the table, as it rewrites the other triggers.
+test rename-table-used-by-instead-of-trigger {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x, y);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO log VALUES(new.a, new.b);
+        INSERT INTO t(a, b) VALUES(new.a, new.b);
+    END;
+    ALTER TABLE log RENAME TO log2;
+    ALTER TABLE t RENAME TO t2;
+    INSERT INTO v VALUES(1, 2);
+    SELECT * FROM log2;
+    SELECT * FROM t2;
+}
+expect {
+    1|2
+    1|2
+}
+
+# From altertab.test 15.x: the rename of a column of the table changes the
+# SET target in the trigger body, and NEW keeps the column of the view.
+test rename-column-used-by-instead-of-trigger {
+    CREATE TABLE x(f1 integer NOT NULL);
+    CREATE VIEW y AS SELECT f1 AS f1 FROM x;
+    CREATE TRIGGER t INSTEAD OF UPDATE OF f1 ON y BEGIN
+        UPDATE x SET f1 = NEW.f1;
+    END;
+    INSERT INTO x VALUES(1), (2), (3);
+    ALTER TABLE x RENAME f1 TO f2;
+    UPDATE y SET f1 = 'x' WHERE f1 = 1;
+    SELECT * FROM x;
+    SELECT sql FROM sqlite_master WHERE name = 'y';
+}
+expect {
+    x
+    x
+    x
+    CREATE VIEW y AS SELECT f2 AS f1 FROM x
+}
+
+test rename-column-of-other-table-with-instead-of-trigger {
+    CREATE TABLE t(a, b);
+    CREATE TABLE other(x, y);
+    CREATE TABLE log(x, y);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO log VALUES(new.a, new.b);
+    END;
+    ALTER TABLE other RENAME COLUMN x TO xx;
+    ALTER TABLE log RENAME COLUMN x TO xx;
+    INSERT INTO v VALUES(1, 2);
+    SELECT xx, y FROM log;
+}
+expect {
+    1|2
+}
+
+# The rename would leave the trigger reading a column that the view does
+# not have any more, so it fails, as in SQLite.
+test rename-column-that-instead-of-trigger-reads-through-view {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO log VALUES(NEW.b);
+    END;
+    ALTER TABLE t RENAME COLUMN b TO bb;
+}
+expect error {
+    ^error in trigger tr after rename: no such column: NEW\.b$
+}
+
+test rename-column-keeps-view-column-of-alias {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE VIEW v AS SELECT a AS a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO log VALUES(new.a);
+    END;
+    ALTER TABLE t RENAME COLUMN a TO aa;
+    INSERT INTO v VALUES(5, 6);
+    SELECT * FROM log;
+}
+expect {
+    5
+}
+
+test rename-column-with-instead-of-trigger-that-is-already-wrong {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE TRIGGER tr INSTEAD OF DELETE ON v WHEN OLD.c IS NULL BEGIN SELECT 1; END;
+    ALTER TABLE t RENAME COLUMN a TO aa;
+}
+expect error {
+    ^error in trigger tr: no such column: OLD\.c$
+}
