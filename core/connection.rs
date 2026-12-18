@@ -5662,7 +5662,7 @@ pub type StepResult = vdbe::StepResult;
 /// Each map is in an [Arc], so that a connection shares the maps of the
 /// built-in symbols of its database. A change to a map copies it first, with
 /// [Arc::make_mut], so that the change is visible only to its owner.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct SymbolTable {
     pub functions: Arc<HashMap<String, Arc<function::ExternalFunc>>>,
     /// The functions that typed calls run, by the id the dialect registered
@@ -5677,6 +5677,34 @@ pub struct SymbolTable {
     /// database that has one, by the normalized name of the table. See
     /// [`crate::OpenOptions::table_overlay`].
     pub(crate) table_overlays: Arc<HashMap<String, Arc<VirtualTable>>>,
+}
+
+/// An [Arc] of the empty map of type `$map`, which all the callers share.
+/// [Arc::make_mut] copies the map before the first change of a caller.
+macro_rules! shared_empty_map {
+    ($map:ty) => {{
+        static EMPTY: std::sync::LazyLock<Arc<$map>> = std::sync::LazyLock::new(Arc::default);
+        Arc::clone(&EMPTY)
+    }};
+}
+
+impl Default for SymbolTable {
+    /// A table with no symbols. Its maps are the shared empty maps, so that
+    /// a new table, as each database makes one, allocates a map only when
+    /// it adds a symbol to it.
+    fn default() -> Self {
+        Self {
+            functions: shared_empty_map!(HashMap<String, Arc<function::ExternalFunc>>),
+            functions_by_id: shared_empty_map!(
+                HashMap<ast::FunctionId, Arc<function::ExternalFunc>>
+            ),
+            collations: shared_empty_map!(HashMap<String, Arc<function::ExternalCollation>>),
+            vtabs: shared_empty_map!(HashMap<String, Arc<VirtualTable>>),
+            vtab_modules: shared_empty_map!(HashMap<String, Arc<crate::ext::VTabImpl>>),
+            index_methods: shared_empty_map!(HashMap<String, Arc<dyn IndexMethod>>),
+            table_overlays: shared_empty_map!(HashMap<String, Arc<VirtualTable>>),
+        }
+    }
 }
 
 impl std::fmt::Debug for SymbolTable {
