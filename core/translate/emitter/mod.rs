@@ -724,6 +724,29 @@ impl<'a> Resolver<'a> {
         fork
     }
 
+    /// Runs `f` with table resolution restricted to the database of the
+    /// trigger `trigger_name`, in `namespace`, as [Self::fork_for_trigger_body]
+    /// restricts it for the body. The statement that fires the trigger
+    /// compiles the WHEN clause of the trigger with this.
+    pub(super) fn with_trigger_scope<T>(
+        &mut self,
+        namespace: NamespaceRef,
+        trigger_name: String,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let previous = self
+            .catalog
+            .database_scope
+            .replace(Some(DatabaseScopeContext {
+                namespace,
+                kind: "trigger",
+                object_name: trigger_name,
+            }));
+        let result = f(self);
+        *self.catalog.database_scope.borrow_mut() = previous;
+        result
+    }
+
     /// Restrict table resolution to the view's own database while `f` runs,
     /// the same way `fork_for_trigger_body` does for triggers: a persistent
     /// view's unqualified table names resolve within the database the view

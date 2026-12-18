@@ -86,7 +86,7 @@ OLD.status
 
 ## WHEN Clause
 
-The optional `WHEN` clause filters which rows cause the trigger body to execute. The expression can reference `NEW` and `OLD` columns.
+The optional `WHEN` clause filters which rows cause the trigger body to execute. The expression can reference `NEW` and `OLD` columns. As in the body, an unqualified table name in the expression names a table of the database of the trigger, also when a `TEMP` table has the same name. A `TEMP` trigger finds a table as a statement does, and can name a table of any database.
 
 ```sql
 -- Only fire when the status column actually changes

@@ -1,0 +1,76 @@
+@database :memory:
+@requires-file trigger "trigger tests require trigger support"
+
+# The WHEN clause of a trigger finds its tables in the database of the
+# trigger, as the body of the trigger does, and not as the statement that
+# fires the trigger finds its tables. SQLite fixes the names of the WHEN
+# clause to the database of the trigger (sqlite3FixExpr in
+# sqlite3FinishTrigger), and a TEMP trigger can read any database.
+
+# An unqualified name in the WHEN clause of a trigger of main finds the table
+# of main, and not a TEMP table with the same name.
+test trigger-when-finds-table-of-main-not-temp {
+    CREATE TABLE t(a);
+    CREATE TABLE x(c);
+    CREATE TEMP TABLE x(c);
+    INSERT INTO temp.x VALUES (1);
+    CREATE TABLE log(v);
+    CREATE TRIGGER tr AFTER INSERT ON t WHEN EXISTS (SELECT 1 FROM x) BEGIN
+        INSERT INTO log VALUES (new.a);
+    END;
+    INSERT INTO t VALUES (5);
+    INSERT INTO main.x VALUES (2);
+    INSERT INTO t VALUES (6);
+    SELECT * FROM log;
+}
+expect {
+    6
+}
+
+# An unqualified name in the WHEN clause of a trigger of an attached
+# database finds the table of that database.
+@skip-if mvcc "attach is not supported for mvcc"
+test trigger-when-finds-table-of-attached-database {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t(a);
+    CREATE TABLE aux.y(c);
+    CREATE TABLE y(c);
+    INSERT INTO aux.y VALUES (1);
+    CREATE TABLE aux.log(v);
+    CREATE TRIGGER aux.tr AFTER INSERT ON t WHEN EXISTS (SELECT 1 FROM y) BEGIN
+        INSERT INTO log VALUES (new.a);
+    END;
+    INSERT INTO aux.t VALUES (6);
+    SELECT * FROM aux.log;
+}
+expect {
+    6
+}
+
+# The body of a trigger of main fires a TEMP trigger whose WHEN clause reads
+# an attached database. A TEMP trigger can read any database, also when the
+# body of a trigger of main fires it.
+@skip-if mvcc "attach is not supported for mvcc"
+test temp-trigger-when-reads-attached-database-from-trigger-body {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    CREATE TABLE aux.x(c);
+    INSERT INTO aux.x VALUES (1);
+    INSERT INTO t VALUES (1, 1), (2, 2);
+    CREATE TABLE u(a INTEGER PRIMARY KEY);
+    INSERT INTO u VALUES (1);
+    CREATE TABLE log(v);
+    CREATE TEMP TRIGGER tt AFTER DELETE ON t WHEN EXISTS (SELECT 1 FROM aux.x) BEGIN
+        INSERT INTO log VALUES (old.a);
+    END;
+    CREATE TRIGGER tu AFTER DELETE ON u BEGIN
+        DELETE FROM t WHERE a = old.a;
+    END;
+    DELETE FROM u WHERE a = 1;
+    SELECT * FROM t;
+    SELECT * FROM log;
+}
+expect {
+    2|2
+    1
+}
