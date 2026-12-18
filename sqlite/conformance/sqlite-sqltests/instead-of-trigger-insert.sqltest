@@ -570,3 +570,43 @@ test insert-into-view-over-dropped-table {
 expect error {
     ^no such table: main\.t$
 }
+
+# SQLite runs RETURNING as a trigger of the statement (sqlite3IsReadOnly).
+# So a view with a trigger for another event takes INSERT ... RETURNING:
+# no trigger fires, nothing changes, and the statement returns its rows.
+test insert-returning-into-view-with-trigger-for-other-event {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 'x'), (2, 'y');
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tu INSTEAD OF UPDATE ON v BEGIN SELECT 1; END;
+    INSERT INTO v VALUES (5, 'z') RETURNING *;
+    SELECT * FROM t;
+    SELECT changes();
+}
+expect {
+    5|z
+    1|x
+    2|y
+    0
+}
+
+test insert-returning-into-view-with-temp-trigger-for-other-event {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TEMP TRIGGER td INSTEAD OF DELETE ON v BEGIN SELECT 1; END;
+    PRAGMA count_changes = 1;
+    INSERT INTO v VALUES (9, 'q') RETURNING *;
+}
+expect {
+    9|q
+}
+
+test insert-into-view-with-trigger-for-other-event-fails {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tu INSTEAD OF UPDATE ON v BEGIN SELECT 1; END;
+    INSERT INTO v VALUES (5, 'z');
+}
+expect error {
+    ^cannot modify v because it is a view$
+}

@@ -316,3 +316,42 @@ test delete-from-view-of-attached-database {
 expect {
     2
 }
+
+# SQLite runs RETURNING as a trigger of the statement (sqlite3IsReadOnly).
+# So a view with a trigger for another event takes DELETE ... RETURNING: no
+# trigger fires, nothing changes, and the statement returns the rows.
+test delete-returning-from-view-with-trigger-for-other-event {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b REAL);
+    INSERT INTO t VALUES (1, 1), (2, 2.5);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tu INSTEAD OF UPDATE ON v BEGIN SELECT 1; END;
+    DELETE FROM v RETURNING a, b, typeof(b);
+    SELECT a, b FROM t;
+    SELECT changes();
+}
+expect {
+    1|1.0|real
+    2|2.5|real
+    1|1.0
+    2|2.5
+    0
+}
+
+test delete-from-view-with-trigger-for-other-event-fails {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TRIGGER tu INSTEAD OF UPDATE ON v BEGIN SELECT 1; END;
+    DELETE FROM v;
+}
+expect error {
+    ^cannot modify v because it is a view$
+}
+
+test delete-returning-from-view-without-trigger-fails {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS SELECT a FROM t;
+    DELETE FROM v RETURNING a;
+}
+expect error {
+    ^cannot modify v because it is a view$
+}

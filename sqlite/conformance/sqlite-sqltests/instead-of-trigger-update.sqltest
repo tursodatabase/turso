@@ -455,3 +455,48 @@ test update-indexed-by-on-view {
 expect error {
     ^no such index: ti$
 }
+
+# SQLite runs RETURNING as a trigger of the statement (sqlite3IsReadOnly).
+# So a view with a trigger for another event, or with an UPDATE OF trigger
+# for other columns, takes UPDATE ... RETURNING: no trigger fires, nothing
+# changes, and the statement returns the rows. Without an INSTEAD OF
+# trigger, SQLite gives NEW no affinity.
+test update-returning-view-with-trigger-for-other-event {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 'x'), (2, 'y');
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER ti INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+    CREATE TRIGGER tuo INSTEAD OF UPDATE OF b ON v BEGIN SELECT 1; END;
+    UPDATE v SET a = '7' RETURNING a, typeof(a), b;
+    SELECT * FROM t;
+    SELECT changes();
+}
+expect {
+    7|text|x
+    7|text|y
+    1|x
+    2|y
+    0
+}
+
+# With a trigger that fires, NEW takes the affinities of the view.
+test update-returning-view-with-trigger-applies-affinity {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 'x');
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tu INSTEAD OF UPDATE ON v BEGIN SELECT 1; END;
+    UPDATE v SET a = '7' RETURNING a, typeof(a);
+}
+expect {
+    7|integer
+}
+
+test update-view-with-update-of-other-column-fails {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tuo INSTEAD OF UPDATE OF b ON v BEGIN SELECT 1; END;
+    UPDATE v SET a = '8';
+}
+expect error {
+    ^cannot modify v because it is a view$
+}

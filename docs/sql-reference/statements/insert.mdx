@@ -233,7 +233,7 @@ RETURNING *;
 
 ## INSERT on a View
 
-A view has no rows of its own. An INSERT on a view runs the `INSTEAD OF INSERT` triggers of the view for each row, in place of an insert. The triggers can write the tables of the view. Without such a trigger, the statement fails with `cannot modify v because it is a view`.
+A view has no rows of its own. An INSERT on a view runs the `INSTEAD OF INSERT` triggers of the view for each row, in place of an insert. The triggers can write the tables of the view. Without such a trigger, the statement fails with `cannot modify v because it is a view`. As in SQLite, a `RETURNING` clause counts as a trigger when the view has a trigger of another kind: the statement then fires no trigger, changes nothing, and returns its rows.
 
 ```sql
 CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT);

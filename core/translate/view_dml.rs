@@ -34,8 +34,8 @@ use crate::translate::planner::ROWID_STRS;
 use crate::translate::select::{bind_query, compile_query, BoundQuery};
 use crate::translate::subquery::{bind_returning, plan_clause_subqueries, BoundReturning};
 use crate::translate::trigger_exec::{
-    fire_triggers, has_triggers_including_temp, FiringEvent, FiringRow, FiringStatement,
-    UpdatedColumns,
+    fire_triggers, has_any_trigger_including_temp, has_triggers_including_temp, FiringEvent,
+    FiringRow, FiringStatement, UpdatedColumns,
 };
 use crate::translate::update::{bind_set_expr, split_update_set_values};
 use crate::util::normalize_ident;
@@ -238,6 +238,7 @@ pub(super) fn bind_insert(
         &table,
         TriggerEvent::Insert,
         None,
+        !returning.is_empty(),
         connection,
     )?;
     let (column_values, rowid_value) = bind_insert_columns(&table, &columns)?;
@@ -346,6 +347,7 @@ pub(super) fn bind_delete(
         &table,
         TriggerEvent::Delete,
         None,
+        !returning.is_empty(),
         connection,
     )?;
     let rows = bind_view_rows(resolver, binder, connection, &scope, &target, where_clause)?;
@@ -406,6 +408,7 @@ pub(super) fn bind_update(
         &table,
         TriggerEvent::Update,
         Some(UpdatedColumns::Names(&set_names)),
+        !update.returning.is_empty(),
         connection,
     )?;
     let sets = std::mem::take(&mut update.sets);
@@ -786,24 +789,34 @@ fn bind_view_rows(
 }
 
 /// Refuses the statement when the view has no INSTEAD OF trigger for
-/// `event`, as SQLite's sqlite3IsReadOnly does. A RETURNING clause does not
-/// count as a trigger here.
+/// `event`, as SQLite's sqlite3IsReadOnly does. SQLite runs RETURNING as a
+/// trigger of the statement, so with `has_returning` a trigger of another
+/// event also makes the view writable: the statement then fires no trigger
+/// and returns its rows. RETURNING alone does not.
 fn check_writable(
     resolver: &Resolver,
     target: &ViewTarget,
     table: &BTreeTable,
     event: TriggerEvent,
     set_columns: Option<UpdatedColumns<'_>>,
+    has_returning: bool,
     connection: &Connection,
 ) -> Result<()> {
-    if !has_triggers_including_temp(
+    let writable = has_triggers_including_temp(
         resolver,
         target.namespace,
         event,
         set_columns,
         table,
         connection,
-    ) {
+    ) || (has_returning
+        && has_any_trigger_including_temp(
+            resolver,
+            target.namespace,
+            &target.view.name,
+            connection,
+        ));
+    if !writable {
         bail_parse_error!(
             "cannot modify {} because it is a view",
             target.view.name.as_str()
@@ -1350,7 +1363,13 @@ fn compile_update(
         restore_returning_row_image_in_cache(resolver, cache);
     }
     emitted?;
-    if let Some(count) = std::num::NonZeroUsize::new(column_count) {
+    // As in SQLite, NEW takes the affinities only for the INSTEAD OF
+    // triggers. A statement that fires none, which a RETURNING clause can
+    // run, returns the values as the SET clauses give them.
+    if let (Some(count), false) = (
+        std::num::NonZeroUsize::new(column_count),
+        triggers.is_empty(),
+    ) {
         program.emit_insn(Insn::Affinity {
             start_reg: new_start,
             count,
