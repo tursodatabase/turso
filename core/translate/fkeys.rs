@@ -1921,6 +1921,7 @@ fn emit_fk_action_subprogram(
         program: subprogram,
         ignore_jump_target,
         skips_running_trigger: false,
+        when: None,
     });
     program.preassign_label_to_next_insn(ignore_jump_target);
 

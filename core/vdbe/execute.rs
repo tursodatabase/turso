@@ -6311,9 +6311,25 @@ pub(super) fn op_program(
             program: call,
             ignore_jump_target,
             skips_running_trigger,
+            when,
         },
         insn
     );
+    if let Some(when) = when {
+        if state.active_op_state.is_idle()
+            && state.registers[*when as usize]
+                .get_value()
+                .exec_if(true, true)
+        {
+            return skip_call_when_condition_is_false(
+                insn,
+                *skips_running_trigger,
+                call,
+                state,
+                connection,
+            );
+        }
+    }
     let subprogram = call.prepared_program()?;
     loop {
         match std::mem::take(state.active_op_state.program()) {
@@ -6511,6 +6527,32 @@ pub(super) fn op_program(
             }
         }
     }
+}
+
+/// Skips the Program instruction `insn`, a call of a trigger whose WHEN
+/// condition is false or NULL. SQLite evaluates the condition in the program
+/// of the trigger, after the check of the trigger depth, so the call fails
+/// past the limit also when the condition is false, unless the call of a
+/// running trigger does nothing (see [skips_call_of_running_trigger]).
+///
+/// This function is not inlined, so that its values are not in the stack
+/// frame of [op_program], which is on the recursive path of nested programs.
+#[inline(never)]
+fn skip_call_when_condition_is_false(
+    insn: &Insn,
+    skips_running_trigger: bool,
+    call: &Subprogram,
+    state: &mut ProgramState,
+    connection: &Connection,
+) -> InsnResult {
+    if state.subprogram_depth >= connection.trigger_depth_limit() {
+        let subprogram = call.prepared_program()?;
+        if !skips_call_of_running_trigger(insn, skips_running_trigger, &subprogram, connection) {
+            return trigger_depth_error();
+        }
+    }
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
 }
 
 /// Whether the Program instruction `insn` does nothing because it calls

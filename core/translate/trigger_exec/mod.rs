@@ -983,9 +983,9 @@ fn fire_trigger(
             region_end: firing_end,
         });
 
-        // Evaluate WHEN clause if present. The code jumps over the trigger
-        // commands when it is false or NULL.
-        let skip_label = match trigger.when() {
+        // Evaluate WHEN clause if present. The call does nothing when it is
+        // false or NULL.
+        let when = match trigger.when() {
             Some(when_clause) => Some(emit_trigger_when_clause(
                 program,
                 resolver,
@@ -996,11 +996,7 @@ fn fire_trigger(
             None => None,
         };
 
-        emit_trigger_call(program, resolver, trigger, row)?;
-
-        if let Some(skip_label) = skip_label {
-            program.preassign_label_to_next_insn(skip_label);
-        }
+        emit_trigger_call(program, resolver, trigger, row, when)?;
 
         // Marks the end of this firing's instruction range for ResetOnce above.
         program.preassign_label_to_next_insn(firing_end);
@@ -1011,10 +1007,11 @@ fn fire_trigger(
     result
 }
 
-/// Emits the call that fires `trigger` for `row`. This is the only way to
-/// fire a trigger. [emit_subprogram_call] adds the needs of the body to
-/// `program`. Fails with the error of the body when the body does not
-/// compile.
+/// Emits the call that fires `trigger` for `row`, which runs the body only if
+/// the register `when` holds a true value, when the trigger has a WHEN
+/// clause. This is the only way to fire a trigger. [emit_subprogram_call]
+/// adds the needs of the body to `program`. Fails with the error of the body
+/// when the body does not compile.
 ///
 /// This function is not inlined, so that its values are not in the stack
 /// frame of the code on the recursive path of nested programs (see
@@ -1025,7 +1022,11 @@ fn emit_trigger_call(
     resolver: &Resolver,
     trigger: &FiringTrigger,
     row: &FiringRow,
+    when: Option<usize>,
 ) -> Result<()> {
+    let when = when.map(|register| {
+        u32::try_from(register).expect("a register index of a program fits in 32 bits")
+    });
     // The factory compiles a body without the program, so the resolver keeps
     // a copy of the depth of the program.
     turso_assert!(
@@ -1052,6 +1053,7 @@ fn emit_trigger_call(
                 program: Subprogram::PendingTrigger(being_compiled.clone()),
                 ignore_jump_target: row.ignore_jump_target,
                 skips_running_trigger,
+                when,
             });
             return Ok(());
         }
@@ -1073,6 +1075,7 @@ fn emit_trigger_call(
         param_registers,
         row.ignore_jump_target,
         skips_running_trigger,
+        when,
     )
 }
 
@@ -1085,9 +1088,8 @@ fn rows_of_event(event: &TriggerEvent) -> impl Iterator<Item = TriggerRow> + '_ 
         .filter(move |row| row.exists_for(event))
 }
 
-/// Emits the WHEN clause of a trigger for [fire_trigger], and a jump to the
-/// returned label when the clause is false or NULL. The caller assigns the
-/// label after the trigger commands.
+/// Emits the WHEN clause of a trigger for [fire_trigger], and returns the
+/// register that holds its value.
 ///
 /// This function is not inlined, so that the values of the WHEN clause are not
 /// in the stack frame of [fire_trigger], which is on the recursive path of nested
@@ -1099,7 +1101,7 @@ fn emit_trigger_when_clause(
     table: &BTreeTable,
     rows: &FiringRow,
     when_clause: &ast::Expr,
-) -> Result<BranchOffset> {
+) -> Result<usize> {
     crate::stack::trace_stack!("when_clause");
     let mut when_expr = when_clause.clone();
     // Rewrite NEW/OLD references in WHEN clause to use registers
@@ -1144,14 +1146,7 @@ fn emit_trigger_when_clause(
 
     let when_reg = program.alloc_register();
     translate_expr(program, None, &when_expr, when_reg, resolver)?;
-
-    let skip_label = program.allocate_label();
-    program.emit_insn(Insn::IfNot {
-        reg: when_reg,
-        jump_if_null: true,
-        target_pc: skip_label,
-    });
-    Ok(skip_label)
+    Ok(when_reg)
 }
 
 fn trigger_event_kind(event: &TriggerEvent) -> &'static str {

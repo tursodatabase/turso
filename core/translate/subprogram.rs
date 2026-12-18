@@ -37,7 +37,8 @@ impl BuiltSubprogram {
 /// parameter of `callee`, in the order of the parameters. When `callee`
 /// stops with RAISE(IGNORE), `program` continues at `ignore_jump_target`.
 /// If `skips_running_trigger`, the call does nothing when the trigger of
-/// `callee` runs already (see [Insn::Program]).
+/// `callee` runs already, and it does nothing when the register `when` does
+/// not hold a true value (see [Insn::Program]).
 pub(super) fn emit_subprogram_call(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -45,6 +46,7 @@ pub(super) fn emit_subprogram_call(
     param_registers: Vec<usize>,
     ignore_jump_target: BranchOffset,
     skips_running_trigger: bool,
+    when: Option<u32>,
 ) -> Result<()> {
     // SQLite compiles a subprogram with the statement that runs it as its
     // top-level parse, so the sqlite3MayAbort() calls of the subprogram set
@@ -72,6 +74,7 @@ pub(super) fn emit_subprogram_call(
         program: Subprogram::PreparedProgram(callee.program.clone()),
         ignore_jump_target,
         skips_running_trigger,
+        when,
     });
     Ok(())
 }

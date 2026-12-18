@@ -1217,13 +1217,17 @@ fn insn_to_row(
                 ignore_jump_target,
                 program: subprogram,
                 skips_running_trigger: _,
+                when,
             } => {
                 let sql = subprogram
                     .prepared_program()
                     .expect("Program subprogram should be resolved before EXPLAIN")
                     .sql
                     .clone();
-                let comment = format!("subprogram={sql}");
+                let comment = match when {
+                    Some(when) => format!("subprogram={sql} if r[{when}]"),
+                    None => format!("subprogram={sql}"),
+                };
                 (
                     "Program",
                     // P1: first parent register that contains a param

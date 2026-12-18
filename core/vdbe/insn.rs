@@ -1540,6 +1540,12 @@ pub enum Insn {
         /// runs already, as in SQLite when PRAGMA recursive_triggers is OFF
         /// (P5 of OP_Program). False for a foreign-key action.
         skips_running_trigger: bool,
+        /// The register that holds the value of the WHEN condition of the
+        /// trigger, if the trigger has one. The call does nothing when the
+        /// value is not true. SQLite evaluates the condition in the program of
+        /// the trigger, so the call checks the trigger depth limit before it.
+        /// A `u32` keeps `Insn` at 64 bytes (see test_insn_size_does_not_grow).
+        when: Option<u32>,
     },
 
     /// Pin the b-tree cursor `cursor_id`, as SQLite's OP_CursorLock. Until

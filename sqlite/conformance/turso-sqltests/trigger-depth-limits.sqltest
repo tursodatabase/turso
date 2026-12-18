@@ -6111,6 +6111,20 @@ expect error {
     too many levels of trigger recursion
 }
 
+# SQLite checks the depth before it evaluates the WHEN condition in the
+# program of the trigger. So the call at level 1001 fails, also when its WHEN
+# condition is false.
+@backend cli
+test recursive-insert-trigger-past-limit-when-false {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(x);
+    CREATE TRIGGER tr AFTER INSERT ON t WHEN new.x < 2000 BEGIN INSERT INTO t VALUES(new.x + 1); END;
+    INSERT INTO t VALUES(1000);
+}
+expect error {
+    too many levels of trigger recursion
+}
+
 @backend cli
 test recursive-delete-trigger-at-limit {
     PRAGMA recursive_triggers = ON;
