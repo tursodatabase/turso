@@ -293,10 +293,11 @@ pub enum KnownGap {
     ///
     /// Avoided by not writing UPDATE OR REPLACE to a table that has two or
     /// more UNIQUE indexes when a foreign key whose ON UPDATE action is not
-    /// NO ACTION references the table, and by not writing OR REPLACE when a
+    /// NO ACTION references the table, by not writing OR REPLACE when a
     /// table that the write can change has a trigger and some table could
-    /// show the gap. Delete the gap when the bundled SQLite is 3.54 or
-    /// later.
+    /// show the gap, and by writing no OR REPLACE in trigger bodies: a body
+    /// runs after later statements can add such a key or index. Delete the
+    /// gap when the bundled SQLite is 3.54 or later.
     UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite,
     /// #12120: Turso matches the parent columns of a foreign key to a
     /// UNIQUE index or PRIMARY KEY only in the order of the index, where
@@ -320,10 +321,14 @@ pub enum KnownGap {
     /// the rowid of a new row, it chooses another rowid than SQLite. Turso
     /// continues from the largest rowid that the table ever had, also after
     /// the rows that held it were deleted or rolled back. Avoided for an
-    /// INTEGER PRIMARY KEY by always writing it with a value. For the hidden
-    /// rowid of a table without one, the oracle leaves the rowids out of the
-    /// table snapshots and of `PRAGMA foreign_key_check`, and compares the
-    /// rows as a multiset.
+    /// INTEGER PRIMARY KEY by always writing it with a value, and by not
+    /// creating a dropped parent table again while a trigger exists and a
+    /// generated trigger body inserts into a table of that name: the body,
+    /// written for the dropped table, can insert into the new table without
+    /// its new INTEGER PRIMARY KEY. For the hidden rowid of a
+    /// table without one, the oracle leaves the rowids out of the table
+    /// snapshots and of `PRAGMA foreign_key_check`, and compares the rows as
+    /// a multiset.
     MvccAssignsOtherRowids,
 }
 

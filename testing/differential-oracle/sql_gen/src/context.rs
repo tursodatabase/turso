@@ -1,6 +1,6 @@
 //! Generation context with RNG and coverage.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use anarchist_readable_name_generator_lib::readable_name_custom;
 use rand::rngs::StdRng;
@@ -161,6 +161,10 @@ pub struct Context {
     /// last, at most `STORED_LITERALS_PER_COLUMN` per column. A condition that
     /// compares a column with one of them can match existing rows.
     stored_literals: HashMap<(String, String), VecDeque<Literal>>,
+    /// The qualified names of the tables that an INSERT in a generated
+    /// trigger body writes. Such a body keeps its column list when the table
+    /// is dropped and created again with other columns.
+    trigger_insert_targets: HashSet<String>,
     /// The declared type name of each column, such as `smallint` or
     /// `varchar(8)`, keyed by qualified table name and column name. The schema
     /// keeps only the type family, so value generation reads the range or
@@ -191,6 +195,7 @@ impl Context {
             table_scope: Vec::new(),
             alias_counter: 0,
             generated_correlated_subquery: false,
+            trigger_insert_targets: HashSet::new(),
             transaction: TransactionState::default(),
             stored_literals: HashMap::new(),
             column_type_names: HashMap::new(),
@@ -410,6 +415,18 @@ impl Context {
     /// not use the RNG.
     pub fn record_avoided_gap(&mut self, gap: KnownGap) {
         *self.avoided_gaps.entry(gap).or_default() += 1;
+    }
+
+    /// Remember that a generated trigger body inserts into `table`, a
+    /// qualified table name.
+    pub(crate) fn remember_trigger_insert_target(&mut self, table: String) {
+        self.trigger_insert_targets.insert(table);
+    }
+
+    /// Whether a generated trigger body inserts into `table`, a qualified
+    /// table name.
+    pub(crate) fn trigger_inserts_into(&self, table: &str) -> bool {
+        self.trigger_insert_targets.contains(table)
     }
 
     /// How often avoiding `gap` changed a choice of the generator.
