@@ -154,8 +154,9 @@ impl TriggerRow {
 /// Makes the firing triggers of a statement. It is the only code that
 /// compiles a trigger body. It compiles each body the first time that the
 /// top-level statement needs it, and gives back the same body after that.
-/// The bodies are keyed by the trigger, the conflict override, the
-/// namespace of the table and the role that the resolver compiles for.
+/// The bodies are keyed by the trigger, the database that the trigger came
+/// from, the conflict override, the namespace of the table and the role that
+/// the resolver compiles for.
 pub(super) struct TriggerFactory<'r> {
     /// Keeps the bodies, and compiles them.
     resolver: &'r Resolver<'r>,
@@ -194,9 +195,9 @@ impl<'r> TriggerFactory<'r> {
             &connection,
         );
         let mut firing = FiringTriggers::default();
-        for trigger in triggers {
+        for (database_id, trigger) in triggers {
             let body = self
-                .body_of(&trigger, statement)
+                .body_of(&trigger, database_id, statement)
                 .unwrap_or_else(FiringBody::Failed);
             let failed = matches!(body, FiringBody::Failed(_));
             firing.push(FiringTrigger { trigger, body })?;
@@ -211,16 +212,19 @@ impl<'r> TriggerFactory<'r> {
         Ok(firing)
     }
 
-    /// The body of `trigger`, which `statement` fires. Compiles the body if
-    /// the statement has no body for it yet.
+    /// The body of `trigger`, which came from the schema of the database
+    /// `database_id`, and which `statement` fires. Compiles the body if the
+    /// statement has no body for it yet.
     fn body_of(
         &self,
         trigger: &Arc<Trigger>,
+        database_id: usize,
         statement: &FiringStatement<'_>,
     ) -> Result<FiringBody> {
         let bodies = &self.resolver.fork_shared.trigger_bodies;
         let key = BodyKey {
             trigger: trigger.clone(),
+            database_id,
             conflict_override: statement.conflict_override,
             namespace: statement.namespace,
             role: self.resolver.row_security_role,
@@ -251,10 +255,12 @@ fn compile_body(
 ) -> Result<CompiledTriggerBody> {
     let settings = resolver.fork_shared.trigger_bodies.settings();
     let mut builder = TriggerBodyBuilder::new(resolver, &settings, key, table, depth)?;
-    resolver
-        .catalog
-        .dialect
-        .compile_trigger_body(&key.trigger, &mut builder)?;
+    resolver.with_schema(key.database_id, |schema| {
+        resolver
+            .catalog
+            .dialect
+            .compile_trigger_body(schema, &key.trigger, &mut builder)
+    })?;
     builder.build()
 }
 
@@ -302,12 +308,15 @@ struct BodySettings {
     mvcc_enabled: bool,
 }
 
-/// What a body depends on: the trigger, the conflict resolution that its
-/// statements take, the namespace of the table of the trigger, and the role
-/// that the resolver compiles for.
+/// What a body depends on: the trigger, the database that the trigger came
+/// from, the conflict resolution that its statements take, the namespace of
+/// the table of the trigger, and the role that the resolver compiles for.
 #[derive(Clone)]
 struct BodyKey {
     trigger: Arc<Trigger>,
+    /// The database whose schema has the trigger: the database of the table,
+    /// or temp. The dialect compiles the body with this schema.
+    database_id: usize,
     conflict_override: Option<ast::ResolveType>,
     namespace: NamespaceRef,
     /// The role whose privileges and row-level security the statements of
@@ -324,11 +333,13 @@ impl BodyKey {
         // not compile before this comparison uses it.
         let BodyKey {
             trigger,
+            database_id,
             conflict_override,
             namespace,
             role,
         } = self;
         Arc::ptr_eq(trigger, &other.trigger)
+            && *database_id == other.database_id
             && *conflict_override == other.conflict_override
             && *namespace == other.namespace
             && *role == other.role
@@ -722,6 +733,7 @@ impl UpdatedColumns<'_> {
 /// schema when the table is not in the temp database. Temp triggers on a
 /// non-temp table are stored in the temp schema, so both schemas must be
 /// consulted for DML on any table. Returns a combined, de-duplicated list.
+/// Each trigger comes with the database whose schema has it.
 fn get_triggers_including_temp(
     resolver: &Resolver,
     namespace: NamespaceRef,
@@ -730,13 +742,13 @@ fn get_triggers_including_temp(
     updated_column_names: Option<UpdatedColumns<'_>>,
     table: &BTreeTable,
     connection: &crate::Connection,
-) -> Vec<Arc<Trigger>> {
+) -> Vec<(usize, Arc<Trigger>)> {
     let database_id = namespace.database_id;
     // Non-TEMP triggers are dropped entirely when triggers are off, same as
     // SQLite's SQLITE_DBCONFIG_ENABLE_TRIGGER=0 (trigger.c, triggersReallyExist).
     // Triggers that live in the TEMP schema (database_id == TEMP_DB_ID) always
     // fire; they are collected below, separately from this table's own schema.
-    let mut triggers: Vec<Arc<Trigger>> =
+    let mut triggers: Vec<(usize, Arc<Trigger>)> =
         if database_id != crate::TEMP_DB_ID && !connection.triggers_enabled() {
             Vec::new()
         } else {
@@ -758,6 +770,7 @@ fn get_triggers_including_temp(
                         None => true, // unqualified → targets this schema's own table
                     }
                 })
+                .map(|trigger| (database_id, trigger))
                 .collect()
             })
         };
@@ -792,14 +805,14 @@ fn get_triggers_including_temp(
         // oldest-first at the front. Mirror that exactly: push each temp
         // trigger onto the front in the same newest-first walk. The order is
         // observable whenever one trigger's changes feed another.
-        let mut list: std::collections::VecDeque<Arc<Trigger>> = triggers.into();
+        let mut list: std::collections::VecDeque<(usize, Arc<Trigger>)> = triggers.into();
         for trigger in temp_triggers {
-            list.push_front(trigger);
+            list.push_front((crate::TEMP_DB_ID, trigger));
         }
         triggers = list.into();
     }
     if resolver.catalog.dialect.fires_triggers_in_name_order() {
-        triggers.sort_by(|a, b| a.name.cmp(&b.name));
+        triggers.sort_by(|(_, a), (_, b)| a.name.cmp(&b.name));
     }
     triggers
 }
