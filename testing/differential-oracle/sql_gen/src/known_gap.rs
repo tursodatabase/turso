@@ -331,9 +331,10 @@ pub enum KnownGap {
     /// continues from the largest rowid that the table ever had, also after
     /// the rows that held it were deleted or rolled back. Avoided for an
     /// INTEGER PRIMARY KEY by always writing it with a value, and by not
-    /// creating a dropped parent table again while a trigger exists: a
-    /// trigger body written for the dropped table can insert into the new
-    /// table without its new INTEGER PRIMARY KEY. For the hidden rowid of a
+    /// creating a dropped parent table again while a trigger exists and a
+    /// generated trigger body inserts into a table of that name: the body,
+    /// written for the dropped table, can insert into the new table without
+    /// its new INTEGER PRIMARY KEY. For the hidden rowid of a
     /// table without one, the oracle leaves the rowids out of the table
     /// snapshots and of `PRAGMA foreign_key_check`, and compares the rows as
     /// a multiset.

@@ -238,6 +238,7 @@ fn insert_parent<C: Capabilities>(
     let policy = generator.policy();
     let schema = generator.schema();
     let conflict = without_conflict_gap(ctx, policy, schema, link.parent, conflict, Write::Insert);
+    ctx.remember_trigger_insert_target(link.parent.qualified_name());
     InsertStmt {
         with_clause: None,
         table: link.parent.name.clone(),

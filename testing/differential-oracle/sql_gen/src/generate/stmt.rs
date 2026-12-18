@@ -1183,17 +1183,19 @@ pub fn generate_create_table<C: Capabilities>(
     };
     // A trigger body that was written for the dropped table can insert into
     // the new table without its new INTEGER PRIMARY KEY, so that the engine
-    // chooses the rowid. The schema does not record which tables a trigger
-    // writes.
+    // chooses the rowid. A parent that never existed, such as the second
+    // table of a mutual reference, has no such body.
     let rowid_gap = KnownGap::MvccAssignsOtherRowids;
-    let recreated_parent = if recreated_parent.is_some()
-        && !generator.schema().triggers.is_empty()
-        && generator.policy().avoids(rowid_gap)
-    {
-        ctx.record_avoided_gap(rowid_gap);
-        None
-    } else {
-        recreated_parent
+    let recreated_parent = match recreated_parent {
+        Some(parent)
+            if !generator.schema().triggers.is_empty()
+                && ctx.trigger_inserts_into(&qualified_table_name(target_db, &parent.name))
+                && generator.policy().avoids(rowid_gap) =>
+        {
+            ctx.record_avoided_gap(rowid_gap);
+            None
+        }
+        recreated_parent => recreated_parent,
     };
     let reused_name = if recreated_parent.is_none()
         && postgres
@@ -2150,6 +2152,7 @@ fn generate_trigger_body_stmt<C: Capabilities>(
         TriggerBodyStmtKind::Insert => match generate_insert(generator, ctx)? {
             Stmt::Insert(mut stmt) => {
                 stmt.conflict = without_replace_in_trigger_body(ctx, policy, stmt.conflict);
+                ctx.remember_trigger_insert_target(stmt.table.clone());
                 Ok(TriggerStmt::Insert(stmt))
             }
             _ => unreachable!(),
@@ -2189,6 +2192,15 @@ pub(super) fn without_replace_in_trigger_body(
         return None;
     }
     conflict
+}
+
+/// The qualified name of the table `name` in `database`, as
+/// [`Table::qualified_name`] writes it.
+fn qualified_table_name(database: Option<&str>, name: &str) -> String {
+    match database {
+        Some(db) => format!("{db}.{name}"),
+        None => name.to_string(),
+    }
 }
 
 /// Generate a DROP TRIGGER statement.

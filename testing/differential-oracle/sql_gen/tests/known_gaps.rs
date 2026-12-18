@@ -800,10 +800,10 @@ fn mvcc_inserts_write_the_rowid_while_the_gap_is_avoided() {
 }
 
 #[test]
-fn no_dropped_parent_is_created_again_while_a_trigger_exists_while_the_gap_is_avoided() {
-    // `c` still references the dropped table `gone`. A trigger body written
-    // for the old `gone` can insert into a new `gone` without its new
-    // INTEGER PRIMARY KEY.
+fn no_dropped_parent_that_a_trigger_inserts_into_is_created_again_while_the_gap_is_avoided() {
+    // `c` references `gone`. A trigger body written while `gone` exists can
+    // insert into it, and after `gone` is dropped, into a new `gone` without
+    // its new INTEGER PRIMARY KEY.
     let child = Table::new(
         "c",
         vec![
@@ -820,12 +820,15 @@ fn no_dropped_parent_is_created_again_while_a_trigger_exists_while_the_gap_is_av
         on_update: FkAction::NoAction,
         deferred: false,
     });
+    let gone = Table::new(
+        "gone",
+        vec![
+            ColumnDef::new("id", DataType::Integer).primary_key(),
+            ColumnDef::new("y", DataType::Integer),
+        ],
+    );
     let gap = KnownGap::MvccAssignsOtherRowids;
-    let recreated = |with_trigger: bool, avoided| {
-        let mut builder = SchemaBuilder::new().table(child.clone());
-        if with_trigger {
-            builder = builder.trigger(Trigger::new("c_trigger", "c"));
-        }
+    let policy = |avoided| {
         let mut policy = Policy {
             avoided_gaps: avoided,
             mvcc: true,
@@ -833,23 +836,55 @@ fn no_dropped_parent_is_created_again_while_a_trigger_exists_while_the_gap_is_av
         };
         policy.foreign_key_config.recreate_parent_probability = 1.0;
         policy.foreign_key_config.build_missing_shapes = false;
-        let (statements, count) =
-            generate_all(&builder.build(), policy, gap, generate_create_table);
-        let written = statements
-            .iter()
-            .filter(|stmt| matches!(stmt, Stmt::CreateTable(create) if create.table == "gone"))
-            .count();
-        (written, count)
+        policy.trigger_config.body_stmt_weights.update = 0;
+        policy.trigger_config.body_stmt_weights.delete = 0;
+        policy.trigger_config.body_stmt_weights.select = 0;
+        policy
+    };
+    let before_drop = SchemaBuilder::new()
+        .table(child.clone())
+        .table(gone)
+        .build();
+    let after_drop = SchemaBuilder::new()
+        .table(child)
+        .trigger(Trigger::new("c_trigger", "c"))
+        .build();
+    // Returns how many seeds create `gone` again, among the seeds where a
+    // generated trigger body inserts into `gone` first (or, without
+    // `insert_first`, among all seeds).
+    let recreated = |avoided: AvoidedGaps, insert_first: bool| {
+        let writer: SqlGen<Full> = SqlGen::new(before_drop.clone(), policy(avoided.clone()));
+        let creator: SqlGen<Full> = SqlGen::new(after_drop.clone(), policy(avoided));
+        let mut seeds = 0;
+        let mut created = 0;
+        for seed in SEEDS {
+            let mut ctx = Context::new_with_seed(seed);
+            if insert_first {
+                let trigger = generate_create_trigger(&writer, &mut ctx)
+                    .expect("the trigger is generated")
+                    .to_string();
+                if !trigger.contains("INTO gone ") {
+                    continue;
+                }
+            }
+            seeds += 1;
+            let stmt = generate_create_table(&creator, &mut ctx).expect("the table is generated");
+            if matches!(stmt, Stmt::CreateTable(create) if create.table == "gone") {
+                created += 1;
+            }
+        }
+        assert!(seeds > 0);
+        created
     };
 
-    let (written, count) = recreated(true, AvoidedGaps::all());
-    assert_eq!(written, 0);
-    assert!(count > 0);
+    assert_eq!(recreated(AvoidedGaps::all(), true), 0);
     let mut all_but_gap = AvoidedGaps::all();
     all_but_gap.remove(gap);
-    assert!(recreated(true, all_but_gap).0 > 0);
-    // Without a trigger, the parent is created again.
-    assert!(recreated(false, AvoidedGaps::all()).0 > 0);
+    assert!(recreated(all_but_gap, true) > 0);
+    // A table that no generated trigger body inserts into, such as the second
+    // table of a mutual reference, is created again even while a trigger
+    // exists.
+    assert!(recreated(AvoidedGaps::all(), false) > 0);
 }
 
 #[test]
