@@ -49,6 +49,32 @@ shape, how many statements wrote to a table of it. `--require-fk-shapes`
 fails a run that completes without a write to a table of every shape that
 applies; a run that stops on an oracle failure reports that failure.
 
+## Views and Triggers
+
+```bash
+cargo run --bin differential_fuzzer -- --seed 12345 --profile views-triggers
+```
+
+`--profile views-triggers` creates views (over one table, a join of two, or
+another view, with WHERE clauses and expressions), INSTEAD OF triggers on the
+views, and INSERT (VALUES or SELECT), UPDATE and DELETE statements on the
+views, with RETURNING and OR clauses, with and without a trigger that serves
+them. It also creates triggers that fire themselves again (a trigger that
+writes its own table, two tables whose triggers write each other, a view
+trigger that writes its own view, DELETE triggers that REPLACE fires), most
+of them with a WHEN clause that ends the chain, sets and reads `PRAGMA
+recursive_triggers`, and reads `SELECT changes(), total_changes(),
+last_insert_rowid()`.
+
+Both engines must prepare the statements on views, the triggers of this
+profile and the PRAGMA alike: when only one engine refuses such a statement,
+the run fails instead of skipping it. When both engines fail with an error of
+views or triggers ("cannot modify v because it is a view", "too many levels
+of trigger recursion", ...), the messages must match. After DDL the runner
+compares the views and their columns, and the state dumps and
+`minimized.sql` recreate the views, the INSTEAD OF triggers and `PRAGMA
+recursive_triggers`.
+
 ## Output Files
 
 All output goes to `simulator-output/` directory:
