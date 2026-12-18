@@ -717,7 +717,7 @@ pub(super) fn emit_domain_cast_constraints(
             constraint_info: None,
             target_reg: reg,
             err_code: SQLITE_CONSTRAINT_NOTNULL,
-            description: format!(
+            description: compact_str::format_compact!(
                 "domain {} does not allow null values",
                 resolved.leaf().display_name()
             ),
@@ -770,7 +770,7 @@ pub(super) fn emit_domain_cast_constraints(
             program.emit_insn(Insn::Halt {
                 constraint_info: None,
                 err_code: SQLITE_CONSTRAINT_CHECK,
-                description: format!(
+                description: compact_str::format_compact!(
                     "value for domain {} violates check constraint \"{}\"",
                     td.display_name(),
                     constraint_name
@@ -936,7 +936,7 @@ pub(crate) fn emit_encode_for_comparison(
     program.emit_insn(Insn::Affinity {
         start_reg: reg,
         count: std::num::NonZeroUsize::MIN,
-        affinities: storage_class.affinity().aff_mask().to_string(),
+        affinities: std::iter::once(storage_class.affinity().aff_mask()).collect(),
     });
     Ok(())
 }

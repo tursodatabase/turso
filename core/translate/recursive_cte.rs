@@ -77,7 +77,7 @@ pub(crate) fn emit_recursive_cte(
             });
             program.emit_insn(Insn::Delete {
                 cursor_id: queue_cursor_id,
-                table_name: table.name.key(),
+                table_name: table.name.compact_key(),
                 is_part_of_update: false,
             });
             for result_column_index in 0..num_result_columns {

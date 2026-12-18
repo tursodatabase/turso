@@ -2,6 +2,7 @@ use std::{borrow::Borrow, cmp::Ordering, collections::HashMap, hash::Hasher, str
 
 use crate::ast::{self, Expr, UnaryOperator};
 use crate::dialect::{CastContext, Dialect, OperandType, OperatorChoice, Untyped};
+use compact_str::CompactString;
 use icu_collator::{options::CollatorOptions, Collator, CollatorBorrowed};
 use icu_locale::Locale;
 use smallvec::SmallVec;
@@ -687,7 +688,7 @@ pub fn cast_compound_columns(
             if result_column.alias.is_none() {
                 result_column.alias = result_column
                     .name(&select.table_references)
-                    .map(str::to_string);
+                    .map(CompactString::from);
             }
             select.cast_result_column(column, &ty);
         }
@@ -848,7 +849,7 @@ fn cast_compound_column_to_dialect_type(
         if result_column.alias.is_none() {
             result_column.alias = result_column
                 .name(&select.table_references)
-                .map(str::to_string);
+                .map(CompactString::from);
         }
         select.set_column_exprs(column, values);
     }
@@ -2247,7 +2248,7 @@ mod tests {
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
-            identifier: "foo".to_string(),
+            identifier: "foo".into(),
             has_alias: false,
             internal_id: TableInternalId::from(1),
             join_info: None,
@@ -2286,7 +2287,7 @@ mod tests {
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
-            identifier: "t1".to_string(),
+            identifier: "t1".into(),
             has_alias: false,
             internal_id: TableInternalId::from(1),
             join_info: None,
@@ -2327,7 +2328,7 @@ mod tests {
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
-            identifier: "t2".to_string(),
+            identifier: "t2".into(),
             has_alias: false,
             internal_id: TableInternalId::from(2),
             join_info: None,
@@ -2378,7 +2379,7 @@ mod tests {
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
-            identifier: "bar".to_string(),
+            identifier: "bar".into(),
             has_alias: false,
             internal_id: TableInternalId::from(1),
             join_info: None,

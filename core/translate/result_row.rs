@@ -7,6 +7,7 @@ use crate::{
     },
     Result,
 };
+use compact_str::CompactString;
 
 use crate::ast;
 
@@ -242,8 +243,10 @@ pub fn emit_columns_to_destination(
                     start_reg: to_u32(record_start),
                     count: to_u32(record_count),
                     dest_reg: to_u32(record_reg),
-                    index_name: Some(dedupe_index.name.as_str().to_string()),
-                    affinity_str: affinity_str.as_ref().map(|s| (**s).clone()),
+                    index_name: Some(dedupe_index.name.as_str().into()),
+                    affinity_str: affinity_str
+                        .as_ref()
+                        .map(|s| CompactString::from(s.as_str())),
                 });
                 program.emit_insn(Insn::IdxInsert {
                     cursor_id: *index_cursor_id,
@@ -282,7 +285,7 @@ pub fn emit_columns_to_destination(
                             start_reg: to_u32(start_reg),
                             count: to_u32(1),
                             dest_reg: to_u32(record_reg),
-                            index_name: Some(table.name.key()),
+                            index_name: Some(table.name.compact_key()),
                             affinity_str: None,
                         });
                     } else if num_columns > 1 {
@@ -290,7 +293,7 @@ pub fn emit_columns_to_destination(
                             start_reg: to_u32(start_reg),
                             count: to_u32(num_columns - 1),
                             dest_reg: to_u32(record_reg),
-                            index_name: Some(table.name.key()),
+                            index_name: Some(table.name.compact_key()),
                             affinity_str: None,
                         });
                     }
@@ -301,7 +304,7 @@ pub fn emit_columns_to_destination(
                         flag: InsertFlags::new()
                             .require_seek()
                             .is_ephemeral_table_insert(),
-                        table_name: table.name.key(),
+                        table_name: table.name.compact_key(),
                     });
                     if let Some(skip_row) = skip_row {
                         program.preassign_label_to_next_insn(skip_row);
@@ -313,7 +316,7 @@ pub fn emit_columns_to_destination(
                             start_reg: to_u32(start_reg),
                             count: to_u32(num_columns),
                             dest_reg: to_u32(record_reg),
-                            index_name: Some(table.name.key()),
+                            index_name: Some(table.name.compact_key()),
                             affinity_str: None,
                         });
                     }
@@ -328,7 +331,7 @@ pub fn emit_columns_to_destination(
                         key_reg: rowid_reg,
                         record_reg,
                         flag: InsertFlags::new().is_ephemeral_table_insert(),
-                        table_name: table.name.key(),
+                        table_name: table.name.compact_key(),
                     });
                 }
             }
@@ -350,7 +353,7 @@ pub fn emit_columns_to_destination(
                     start_reg: to_u32(start_reg),
                     count: to_u32(num_columns),
                     dest_reg: to_u32(record_reg),
-                    index_name: Some(index.name.as_str().to_string()),
+                    index_name: Some(index.name.as_str().into()),
                     affinity_str: None,
                 });
                 program.emit_insn(Insn::Found {
@@ -379,7 +382,7 @@ pub fn emit_columns_to_destination(
                                 start_reg: to_u32(start_reg),
                                 count: to_u32(num_columns),
                                 dest_reg: to_u32(record_reg),
-                                index_name: Some(table.name.key()),
+                                index_name: Some(table.name.compact_key()),
                                 affinity_str: None,
                             });
                             record_reg
@@ -396,7 +399,7 @@ pub fn emit_columns_to_destination(
                         key_reg: rowid_reg,
                         record_reg,
                         flag: InsertFlags::new().is_ephemeral_table_insert(),
-                        table_name: table.name.key(),
+                        table_name: table.name.compact_key(),
                     });
                 }
                 RecursiveCteQueue::Ordered { index, sort_keys } => {
@@ -447,7 +450,7 @@ pub fn emit_columns_to_destination(
                         start_reg: to_u32(queue_row_start_reg),
                         count: to_u32(sort_key_column_count + 1 + num_columns),
                         dest_reg: to_u32(record_reg),
-                        index_name: Some(index.name.as_str().to_string()),
+                        index_name: Some(index.name.as_str().into()),
                         affinity_str: None,
                     });
                     program.emit_insn(Insn::IdxInsert {

@@ -35,6 +35,7 @@ use crate::vdbe::insn::{
 use crate::vdbe::{BranchOffset, CursorID};
 use crate::Result;
 use crate::{turso_assert, turso_assert_eq};
+use compact_str::CompactString;
 use std::mem;
 
 const SUBQUERY_DATABASE_ID: usize = 0;
@@ -1240,7 +1241,7 @@ fn emit_window_check_offset(
     program.emit_insn(Insn::Halt {
         constraint_info: None,
         err_code: crate::error::SQLITE_ERROR,
-        description: msg.to_string(),
+        description: msg.into(),
         on_error: crate::vdbe::insn::HaltAction::ABORT,
         description_reg: None,
     });
@@ -2264,7 +2265,7 @@ fn emit_insert_row_into_buffer(
         key_reg: registers.rowid,
         record_reg: reg_record,
         flag: InsertFlags::new().require_seek(),
-        table_name: table_name.to_string(),
+        table_name: table_name.into(),
     });
 }
 
@@ -3258,7 +3259,7 @@ fn emit_window_op(
     if window_delete_op(window) == Some(op) {
         program.emit_insn(Insn::Delete {
             cursor_id: cursor_for_op,
-            table_name: buffer_table_name,
+            table_name: buffer_table_name.into(),
             is_part_of_update: false,
         });
     }
@@ -3718,7 +3719,7 @@ fn emit_function_inverse(
             });
             program.emit_insn(Insn::Delete {
                 cursor_id: state.cursor,
-                table_name: String::new(),
+                table_name: CompactString::default(),
                 is_part_of_update: false,
             });
             program.preassign_label_to_next_insn(label_skip);
@@ -3996,7 +3997,9 @@ fn emit_first_value_nth_value_lookup(
             program.emit_insn(Insn::Halt {
                 constraint_info: None,
                 err_code: crate::error::SQLITE_ERROR,
-                description: "second argument to nth_value must be a positive integer".to_string(),
+                description: CompactString::const_new(
+                    "second argument to nth_value must be a positive integer",
+                ),
                 on_error: crate::vdbe::insn::HaltAction::ABORT,
                 description_reg: None,
             });
@@ -4068,8 +4071,9 @@ fn emit_first_value_nth_value_lookup(
         program.emit_insn(Insn::Halt {
             constraint_info: None,
             err_code: crate::error::SQLITE_ERROR,
-            description: "first_value/nth_value could not find a saved row within its frame"
-                .to_string(),
+            description: CompactString::const_new(
+                "first_value/nth_value could not find a saved row within its frame",
+            ),
             on_error: crate::vdbe::insn::HaltAction::ABORT,
             description_reg: None,
         });

@@ -41,6 +41,7 @@ use crate::vdbe::builder::ProgramBuilderOpts;
 use crate::vdbe::insn::Insn;
 use crate::HashSet;
 use crate::{vdbe::builder::ProgramBuilder, Result};
+use compact_str::CompactString;
 use std::borrow::Cow;
 
 #[turso_macros::trace_stack]
@@ -1507,7 +1508,7 @@ fn bind_result_columns(
             ResultColumn::Expr(mut expr, maybe_alias) => {
                 // Take the name before binding replaces the identifier.
                 let written_name =
-                    column_reference_name(&expr).map(|name| name.as_str().to_string());
+                    column_reference_name(&expr).map(|name| CompactString::from(name.as_str()));
                 bind_names_and_subqueries(
                     &mut expr,
                     Some(&mut plan.table_references),
@@ -1526,13 +1527,13 @@ fn bind_result_columns(
                     first_aggregate_without_over_clause(&expr, resolver)?.is_some();
                 let (alias, implicit_column_name, written_name) = match maybe_alias {
                     Some(ast::As::As(name)) | Some(ast::As::Elided(name)) => {
-                        (Some(name.into_string()), None, None)
+                        (Some(name.into_compact_string()), None, None)
                     }
                     Some(ast::As::ImplicitColumnName(name)) => {
-                        (None, Some(name.into_string()), written_name)
+                        (None, Some(name.into_compact_string()), written_name)
                     }
                     Some(ast::As::ReplacedColumnName(name)) => {
-                        (None, None, Some(name.into_string()))
+                        (None, None, Some(name.into_compact_string()))
                     }
                     None => {
                         // A dialect can name a column without a name after a
@@ -1543,7 +1544,8 @@ fn bind_result_columns(
                                 &expr,
                                 &query.subqueries.borrow(),
                                 resolver,
-                            ),
+                            )
+                            .map(CompactString::from),
                             _ => None,
                         };
                         (alias, None, written_name)
@@ -1789,7 +1791,7 @@ fn bind_values(
         result_columns.push(ResultSetColumn {
             // these result_columns work as placeholders for the values, so the expr doesn't matter
             expr: ast::Expr::Literal(ast::Literal::Numeric(i.to_string())),
-            alias: Some(default_column_name(i)),
+            alias: Some(default_column_name(i).into()),
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,

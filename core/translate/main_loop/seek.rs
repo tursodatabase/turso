@@ -6,8 +6,9 @@ use crate::translate::expr::expr_type::{column_type, type_of, ExprType, TypeEnv}
 use crate::translate::expr_context::TableMetadata;
 use crate::translate::plan::BitSet;
 use crate::vdbe::insn::NullMatchingMask;
+use compact_str::CompactString;
 
-fn index_seek_affinities(seek_def: &SeekDef, seek_key: &SeekKey) -> String {
+fn index_seek_affinities(seek_def: &SeekDef, seek_key: &SeekKey) -> CompactString {
     // Apply the constraint's resolved comparison affinity to the seek key,
     // not the indexed column's affinity.
     seek_def
@@ -88,7 +89,7 @@ pub(super) fn encode_seek_keys_for_custom_types<'e>(
             program.emit_insn(Insn::Affinity {
                 start_reg: reg,
                 count: std::num::NonZeroUsize::MIN,
-                affinities: affinities.to_string(),
+                affinities: CompactString::from(affinities),
             });
         }
         // An expression column holds the expression's value, not a column's.

@@ -945,6 +945,7 @@ fn fire_trigger(
         program.preassign_label_to_next_insn(firing_end);
         Ok(())
     })();
+    resolver.release_register_columns();
     resolver.register_columns = saved_register_columns;
     result
 }
@@ -1103,7 +1104,7 @@ fn populate_trigger_row_register_columns(
         registers.len() == columns.len() + 1,
         "a trigger row has one register per column and one for the rowid"
     );
-    resolver.register_columns.reserve(registers.len());
+    resolver.register_columns_mut().reserve(registers.len());
     for (column, &register) in columns.iter().zip(registers) {
         let register_column =
             RegisterColumn::trigger_row_column(column, table.is_strict, resolver.schema());

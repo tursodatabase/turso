@@ -1,5 +1,6 @@
 use crate::ast::SortOrder;
 use crate::translate::collate::CollationSeq;
+use crate::translate::plan::BitSet;
 use crate::vdbe::{
     builder::CursorType,
     insn::{
@@ -7,7 +8,6 @@ use crate::vdbe::{
         RegisterOrLiteral, SorterOpenData, TypeText,
     },
 };
-use crate::HashSet;
 
 use super::{Insn, InsnReference, PreparedProgram, Value};
 use crate::function::{Func, ScalarFunc};
@@ -27,46 +27,86 @@ pub(crate) const EXPLAIN_QUERY_PLAN_JSON_COLUMNS_TYPE: [&str; 1] = ["TEXT"];
 
 #[derive(Debug, Clone, Default)]
 pub struct ExplainInfo {
+    /// The notes that only EXPLAIN and EXPLAIN QUERY PLAN make. None in the
+    /// programs of other statements, which thus keep 8 bytes and not 48.
+    notes: Option<Box<ExplainNotes>>,
+    /// Cursor IDs opened as ephemeral (OpenEphemeral / OpenAutoindex / OpenDup).
+    /// Cursor IDs are small, so the set keeps the first 64 of them inline.
+    pub(super) ephemeral_cursors: BitSet,
+}
+
+/// The notes of the program of an EXPLAIN or an EXPLAIN QUERY PLAN.
+#[derive(Debug, Clone, Default)]
+struct ExplainNotes {
     /// map of instruction index to manual comment
-    pub(super) comments: Vec<(InsnReference, &'static str)>,
+    comments: Vec<(InsnReference, &'static str)>,
     /// Shared CTEs materialized before the main query, for `EXPLAIN QUERY PLAN`
     /// consumers. Empty outside `EXPLAIN QUERY PLAN` mode.
-    pub(crate) cte_materializations: Vec<EqpCteMaterialization>,
-    /// Cursor IDs opened as ephemeral (OpenEphemeral / OpenAutoindex / OpenDup).
-    pub(super) ephemeral_cursors: HashSet<usize>,
+    cte_materializations: Vec<EqpCteMaterialization>,
 }
 
 impl ExplainInfo {
     pub(super) fn comment_at(&self, insn_index: InsnReference) -> Option<&'static str> {
-        self.comments
+        self.notes
+            .as_ref()?
+            .comments
             .iter()
             .find(|(offset, _)| *offset == insn_index)
             .map(|(_, comment)| *comment)
     }
 
-    pub(super) fn build_ephemeral_cursors(&mut self, insns: &[Insn]) {
-        self.ephemeral_cursors.clear();
+    /// Adds `comment` to the instruction at `insn_index`.
+    pub(super) fn add_comment(&mut self, insn_index: InsnReference, comment: &'static str) {
+        self.notes_mut().comments.push((insn_index, comment));
+    }
+
+    /// The shared CTEs materialized before the main query, for `EXPLAIN QUERY
+    /// PLAN` consumers. Empty outside `EXPLAIN QUERY PLAN` mode.
+    pub(crate) fn cte_materializations(&self) -> &[EqpCteMaterialization] {
+        self.notes
+            .as_ref()
+            .map_or(&[], |notes| notes.cte_materializations.as_slice())
+    }
+
+    pub(super) fn add_cte_materialization(&mut self, cte: EqpCteMaterialization) {
+        self.notes_mut().cte_materializations.push(cte);
+    }
+
+    /// The notes, which the first note makes.
+    fn notes_mut(&mut self) -> &mut ExplainNotes {
+        self.notes.get_or_insert_with(Box::default)
+    }
+
+    pub(super) fn build_ephemeral_cursors(
+        &mut self,
+        insns: &[Insn],
+    ) -> Result<(), crate::alloc::TryReserveError> {
+        self.ephemeral_cursors = BitSet::default();
         for insn in insns {
             match insn {
                 Insn::OpenEphemeral { cursor_id, .. } => {
-                    self.ephemeral_cursors.insert(*cursor_id);
+                    self.ephemeral_cursors.set(*cursor_id)?;
                 }
                 Insn::OpenAutoindex { cursor_id } => {
-                    self.ephemeral_cursors.insert(*cursor_id);
+                    self.ephemeral_cursors.set(*cursor_id)?;
                 }
                 Insn::OpenDup { new_cursor_id, .. } => {
-                    self.ephemeral_cursors.insert(*new_cursor_id);
+                    self.ephemeral_cursors.set(*new_cursor_id)?;
                 }
                 _ => {}
             }
         }
+        Ok(())
     }
 
     pub(super) fn remap_insn_indices(&mut self, old_to_new: &[usize]) {
-        for (offset, _) in self.comments.iter_mut() {
+        let Some(notes) = self.notes.as_mut() else {
+            return;
+        };
+        for (offset, _) in notes.comments.iter_mut() {
             *offset = old_to_new[*offset as usize] as InsnReference;
         }
-        for cte in self.cte_materializations.iter_mut() {
+        for cte in notes.cte_materializations.iter_mut() {
             for node_id in cte.node_ids.iter_mut() {
                 *node_id = old_to_new[*node_id];
             }
@@ -92,7 +132,7 @@ fn insn_to_row(
             CursorType::ViewDelta { view_name, .. } => view_name.clone(),
             CursorType::Sorter => "sorter".to_string(),
         };
-        if ephemeral_cursors.contains(&cursor_id) {
+        if ephemeral_cursors.get(cursor_id) {
             format!("ephemeral({name})")
         } else {
             name

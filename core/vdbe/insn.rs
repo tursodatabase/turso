@@ -22,6 +22,7 @@ use crate::{
     vdbe::affinity::Affinity,
     PreparedProgram, Value,
 };
+use compact_str::CompactString;
 use strum::EnumCount;
 use strum_macros::{EnumDiscriminants, FromRepr, VariantArray};
 use turso_macros::Description;
@@ -1360,15 +1361,21 @@ pub enum Insn {
         start_reg: u32, // P1
         count: u32,     // P2
         dest_reg: u32,  // P3
-        index_name: Option<String>,
-        affinity_str: Option<String>,
+        /// The name of the index of the record, for EXPLAIN. Most names are
+        /// short, so the name is kept inline.
+        index_name: Option<CompactString>,
+        /// One affinity character for each column. Most tables have few
+        /// columns, so the string is kept inline.
+        affinity_str: Option<CompactString>,
     },
 
     /// Halt the program.
     Halt {
         constraint_info: Option<Box<ConstraintInfo>>,
         err_code: usize,
-        description: String,
+        /// Most descriptions are short, such as the `table.column` of a
+        /// constraint, so the text is kept inline.
+        description: CompactString,
         /// What the halt does with its error. A halt without an error
         /// (`err_code` 0) only reads it for `RAISE(IGNORE)`.
         on_error: HaltAction,
@@ -1380,9 +1387,11 @@ pub enum Insn {
     /// Halt the program if P3 is null.
     HaltIfNull {
         constraint_info: Option<Box<ConstraintInfo>>,
-        target_reg: usize,   // P3
-        description: String, // p4
-        err_code: usize,     // p1
+        target_reg: usize, // P3
+        /// The `table.column` of the constraint. Most are short, so the text
+        /// is kept inline.
+        description: CompactString, // p4
+        err_code: usize,   // p1
         /// The action of the NOT NULL error (see `LimboError::error_action`).
         on_error: crate::error::ErrorAction, // p2
     },
@@ -1789,7 +1798,9 @@ pub enum Insn {
         key_reg: usize,    // Must be int.
         record_reg: usize, // Blob of record data.
         flag: InsertFlags, // Flags used by insert, for now not used.
-        table_name: String,
+        /// The name of the table, for error messages and EXPLAIN. Most names
+        /// are short, so the name is kept inline.
+        table_name: CompactString,
     },
 
     Int64 {
@@ -1801,7 +1812,9 @@ pub enum Insn {
 
     Delete {
         cursor_id: CursorID,
-        table_name: String,
+        /// The name of the table, for error messages and EXPLAIN. Most names
+        /// are short, so the name is kept inline.
+        table_name: CompactString,
         /// Whether the DELETE is part of an UPDATE statement. If so, it doesn't count towards the change counter.
         is_part_of_update: bool,
     },
@@ -2365,7 +2378,9 @@ pub enum Insn {
     Affinity {
         start_reg: usize,
         count: NonZeroUsize,
-        affinities: String,
+        /// One affinity character for each register. Most affinity strings
+        /// are short, so the string is kept inline.
+        affinities: CompactString,
     },
 
     /// Store the number of entries (an integer value) in the table or index opened by cursor P1 in register P2.

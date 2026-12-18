@@ -958,7 +958,7 @@ fn emit_delete_row_common(
 
         program.emit_insn(Insn::Delete {
             cursor_id: main_table_cursor_id,
-            table_name: table_name.to_string(),
+            table_name: table_name.into(),
             is_part_of_update: false,
         });
     }
@@ -1353,7 +1353,7 @@ pub(crate) fn emit_replace_delete(
 
     program.emit_insn(Insn::Delete {
         cursor_id: table_cursor_id,
-        table_name,
+        table_name: table_name.into(),
         is_part_of_update: true,
     });
 

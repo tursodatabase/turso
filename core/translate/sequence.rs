@@ -721,7 +721,7 @@ pub(crate) fn emit_backing_table_compaction(
     });
     program.emit_insn(Insn::Delete {
         cursor_id,
-        table_name: seq_name.to_string(),
+        table_name: seq_name.into(),
         // Sequence compaction is internal bookkeeping, not a SQL row change.
         is_part_of_update: true,
     });
@@ -946,7 +946,7 @@ fn emit_sqlite_sequence_row_write_of_table(
     program.preassign_label_to_next_insn(delete_label);
     program.emit_insn(Insn::Delete {
         cursor_id: sseq_cursor,
-        table_name: SQLITE_SEQUENCE_TABLE_NAME.to_string(),
+        table_name: SQLITE_SEQUENCE_TABLE_NAME.into(),
         // sqlite_sequence maintenance is excluded from changes().
         is_part_of_update: true,
     });
@@ -990,7 +990,7 @@ fn emit_sqlite_sequence_row_write_of_table(
         key_reg: rowid_reg,
         record_reg,
         flag: InsertFlags::new().require_seek().skip_all_change_counts(),
-        table_name: SQLITE_SEQUENCE_TABLE_NAME.to_string(),
+        table_name: SQLITE_SEQUENCE_TABLE_NAME.into(),
     });
     program.emit_insn(Insn::Close {
         cursor_id: sseq_cursor,
@@ -1041,7 +1041,7 @@ pub(crate) fn emit_backing_table_row_insert(
         key_reg,
         record_reg,
         flag: InsertFlags::new().require_seek().skip_all_change_counts(),
-        table_name: table_name.to_string(),
+        table_name: table_name.into(),
     });
 }
 

@@ -255,7 +255,7 @@ pub(super) fn emit_add_to_member(
     });
     program.emit_insn(Insn::Delete {
         cursor_id: table.table_cursor_id,
-        table_name: table.table_name.clone(),
+        table_name: table.table_name.as_str().into(),
         is_part_of_update: true,
     });
     program.emit_insn(Insn::Goto {
@@ -280,7 +280,7 @@ pub(super) fn emit_add_to_member(
         key_reg: rowid_reg,
         record_reg,
         flag: InsertFlags(InsertFlags::REQUIRE_SEEK | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT),
-        table_name: table.table_name.clone(),
+        table_name: table.table_name.as_str().into(),
     });
     // An existing row keeps its index entry.
     program.emit_insn(Insn::IfNot {
@@ -297,7 +297,7 @@ pub(super) fn emit_add_to_member(
         start_reg: to_u32(row_start),
         count: to_u32(key_width + 1),
         dest_reg: to_u32(record_reg),
-        index_name: Some(table.index_name.clone()),
+        index_name: Some(table.index_name.as_str().into()),
         affinity_str: None,
     });
     program.emit_insn(Insn::IdxInsert {

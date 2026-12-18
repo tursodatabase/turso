@@ -1712,6 +1712,12 @@ impl Name {
         self.value.into_string()
     }
 
+    /// Return the string value of the name without a copy. A name of up to
+    /// 24 bytes stays inline.
+    pub fn into_compact_string(self) -> compact_str::CompactString {
+        self.value
+    }
+
     /// Convert value to the string literal (e.g. single-quoted string with escaped single quotes)
     pub fn as_literal(&self) -> String {
         format!("'{}'", self.as_str().replace("'", "''"))
@@ -1823,12 +1829,10 @@ impl QualifiedName {
         }
     }
 
-    /// Return the resolved identifier as a String
-    pub fn identifier(&self) -> String {
-        self.alias.as_ref().map_or_else(
-            || self.name.as_str().to_string(),
-            |alias| alias.as_str().to_string(),
-        )
+    /// The alias, or the name when there is no alias. A text of up to 24
+    /// bytes stays inline.
+    pub fn identifier(&self) -> compact_str::CompactString {
+        self.alias.as_ref().unwrap_or(&self.name).as_str().into()
     }
 }
 

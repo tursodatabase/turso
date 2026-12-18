@@ -38,6 +38,7 @@ use crate::{
     },
     Result, VirtualTable, MAIN_DB_ID, TEMP_DB_ID,
 };
+use compact_str::CompactString;
 use rustc_hash::FxHashMap as HashMap;
 use smallvec::SmallVec;
 use std::{cmp::Ordering, marker::PhantomData, sync::Arc};
@@ -130,16 +131,16 @@ pub struct ResultSetColumn {
     /// `a + 1` in `SELECT a + 1 FROM t`
     pub expr: ast::Expr,
     /// `col` in `SELECT a AS col FROM t`
-    pub(crate) alias: Option<String>,
+    pub(crate) alias: Option<CompactString>,
     /// Original SQL expression text for display as column name.
     /// Only used when there is no explicit alias and the expression is not
     /// a simple column reference. This preserves the verbatim SQL text
     /// (e.g. "f1+F2") as the column name, matching SQLite behavior.
-    pub(crate) implicit_column_name: Option<String>,
+    pub(crate) implicit_column_name: Option<CompactString>,
     /// The name of a column reference without an alias, as written and
     /// without its table: `X` in `SELECT t.X`, `rowid` in `SELECT rowid`.
     /// It names the column in a FROM subquery or a CTE.
-    pub(crate) written_name: Option<String>,
+    pub(crate) written_name: Option<CompactString>,
     // TODO: encode which aggregates (e.g. index bitmask of plan.aggregates) are present in this column
     pub(crate) contains_aggregates: bool,
     /// The type of this column of a VALUES list, when it is the schema's type
@@ -1962,7 +1963,7 @@ pub struct JoinedTable {
     /// Table object, which contains metadata about the table, e.g. columns.
     pub(crate) table: Table,
     /// The name of the table as referred to in the query, either the literal name or an alias e.g. "users" or "u"
-    pub(crate) identifier: String,
+    pub(crate) identifier: CompactString,
     /// Whether FROM gave this table an alias. Then `identifier` is the alias,
     /// and only the alias can qualify the table's columns.
     pub(crate) has_alias: bool,
@@ -2025,7 +2026,7 @@ pub struct TablePlanEstimate {
 #[derive(Debug, Clone)]
 pub(crate) struct OuterQueryReference {
     /// The name of the table as referred to in the query, either the literal name or an alias e.g. "users" or "u"
-    pub(super) identifier: String,
+    pub(super) identifier: CompactString,
     /// Whether FROM gave this table an alias. Then `identifier` is the alias,
     /// and only the alias can qualify the table's columns.
     pub(super) has_alias: bool,
@@ -3729,7 +3730,7 @@ impl JoinedTable {
             op: Operation::default_scan_for(&table),
             unmatched_right_rows_plan: None,
             table,
-            identifier,
+            identifier: identifier.into(),
             has_alias: false,
             internal_id,
             join_info,
@@ -3805,7 +3806,7 @@ impl JoinedTable {
             op: Operation::default_scan_for(&table),
             unmatched_right_rows_plan: None,
             table,
-            identifier,
+            identifier: identifier.into(),
             has_alias: false,
             internal_id,
             join_info,
@@ -3851,7 +3852,7 @@ impl JoinedTable {
             op: Operation::default_scan_for(&table),
             unmatched_right_rows_plan: None,
             table,
-            identifier,
+            identifier: identifier.into(),
             has_alias: false,
             internal_id,
             join_info: None,

@@ -59,7 +59,6 @@ use crate::{
             bind_do_update, emit_upsert, resolve_upsert_target, BoundDoUpdate, ResolvedUpsertTarget,
         },
     },
-    util::normalize_ident,
     vdbe::{
         affinity::Affinity,
         builder::{
@@ -73,6 +72,7 @@ use crate::{
     },
     Connection, LimboError, Result, VirtualTable,
 };
+use compact_str::CompactString;
 use gencol::compute_generated_columns;
 use std::borrow::Cow;
 use std::num::NonZeroUsize;
@@ -1071,7 +1071,7 @@ pub(super) fn compile_insert(
     // One entry for each column mapping and one for the rowid. With the room
     // reserved, the map does not grow while it is filled.
     resolver
-        .register_columns
+        .register_columns_mut()
         .reserve(insertion.col_mappings.len() + 1);
     for cm in &insertion.col_mappings {
         let register_column =
@@ -1151,7 +1151,9 @@ pub(super) fn compile_insert(
 
     emit_commit_phase(program, resolver, &insertion, &ctx)?;
 
-    resolver.register_columns.clear();
+    // The rest of the INSERT uses an empty map. The AFTER triggers and the
+    // UPSERT fill maps of their own, and they take this map as the spare map.
+    resolver.release_register_columns();
 
     let mut insert_flags = InsertFlags::new().set_last_rowid();
 
@@ -1168,7 +1170,7 @@ pub(super) fn compile_insert(
         flag: insert_flags,
         // Runtime change attribution must use the resolved table identity,
         // not the SQL token spelling (`"t"`, `[t]`, aliases, case, ...).
-        table_name: btree_table.name.key(),
+        table_name: btree_table.name.compact_key(),
     });
     emit_remember_written_rowid(program, &ctx, insertion.key_register());
 
@@ -1441,7 +1443,7 @@ pub(crate) fn emit_remember_written_rowid(
         flag: InsertFlags::new()
             .require_seek()
             .is_ephemeral_table_insert(),
-        table_name: ctx.table.name.key(),
+        table_name: ctx.table.name.compact_key(),
     });
 }
 
@@ -1674,7 +1676,7 @@ fn emit_commit_phase(
             start_reg: to_u32(idx_start_reg),
             count: to_u32(num_cols + 1),
             dest_reg: to_u32(record_reg),
-            index_name: Some(index.name.as_str().to_string()),
+            index_name: Some(index.name.as_str().into()),
             affinity_str: None,
         });
         program.emit_insn(Insn::IdxInsert {
@@ -1819,7 +1821,7 @@ fn emit_rowid_generation(
         program.emit_insn(Insn::Halt {
             constraint_info: None,
             err_code: crate::error::SQLITE_FULL,
-            description: "database or disk is full".to_string(),
+            description: CompactString::const_new("database or disk is full"),
             on_error: crate::vdbe::insn::HaltAction::ABORT,
             description_reg: None,
         });
@@ -2098,7 +2100,7 @@ fn emit_notnulls(
                     program.emit_insn(Insn::Affinity {
                         start_reg: column_mapping.register,
                         count: NonZeroUsize::MIN,
-                        affinities: affinity.aff_mask().to_string(),
+                        affinities: std::iter::once(affinity.aff_mask()).collect(),
                     });
                 }
 
@@ -2172,7 +2174,7 @@ fn emit_notnulls(
                 target_reg: check_reg,
                 err_code: SQLITE_CONSTRAINT_NOTNULL,
                 description: {
-                    let mut description = String::with_capacity(
+                    let mut description = CompactString::with_capacity(
                         ctx.table.name.as_str().len() + column_mapping.column.name.len() + 2,
                     );
                     description.push_str(ctx.table.name.as_str());
@@ -3541,7 +3543,7 @@ fn emit_pk_uniqueness_check(
                     .unwrap_or_else(|| panic!("primary key column missing from insertion: {name}"));
                 col.column.affinity().aff_mask()
             })
-            .collect::<String>();
+            .collect::<CompactString>();
         for (i, (name, _)) in ctx.table.primary_key_columns.iter().enumerate() {
             let src_reg = insertion
                 .get_col_mapping_by_name(ctx.table.name.rules(), name)
@@ -3575,13 +3577,13 @@ fn emit_pk_uniqueness_check(
                 target_pc: ctx.loop_labels.row_done,
             });
         } else {
-            let raw_desc = ctx
-                .table
-                .primary_key_columns
-                .iter()
-                .map(|(name, _)| format!("{}.{}", ctx.table.name.as_str(), name))
-                .collect::<Vec<_>>()
-                .join(", ");
+            let raw_desc = qualified_column_names(
+                ctx.table.name.as_str(),
+                ctx.table
+                    .primary_key_columns
+                    .iter()
+                    .map(|(name, _)| name.as_str()),
+            );
             let mut constraint_info = ConstraintInfo::primary_key(
                 ctx.table.name.as_str(),
                 ctx.table.primary_key_constraint_name.clone(),
@@ -3650,7 +3652,8 @@ fn emit_pk_uniqueness_check(
             });
             break 'emit_halt;
         }
-        let raw_desc = format!("{}.{}", ctx.table.name.as_str(), rowid_column_name);
+        let raw_desc =
+            compact_str::format_compact!("{}.{}", ctx.table.name.as_str(), rowid_column_name);
         program.emit_insn(Insn::Halt {
             constraint_info: Some(Box::new(ConstraintInfo::primary_key(
                 ctx.table.name.as_str(),
@@ -3766,7 +3769,7 @@ fn emit_unique_index_check(
                 ctx.table.columns()[ic.pos_in_table].affinity().aff_mask()
             }
         })
-        .collect::<String>();
+        .collect::<CompactString>();
     program.emit_insn(Insn::Affinity {
         start_reg: idx_start_reg,
         count: NonZeroUsize::new(num_cols).expect("nonzero col count"),
@@ -4177,7 +4180,7 @@ fn bind_insert_returning(
     let mut table_references = TableReferences::new(
         vec![JoinedTable {
             table: table.clone(),
-            identifier: normalize_ident(resolver.schema().ident_rules(), table_name),
+            identifier: resolver.schema().ident_rules().key(table_name).into(),
             has_alias: false,
             internal_id: binder.table_reference_counter.next(),
             op: Operation::default_scan_for(table),
@@ -4331,7 +4334,7 @@ fn emit_insert_select_into_temp_table(
         flag: InsertFlags::new()
             .require_seek()
             .is_ephemeral_table_insert(),
-        table_name: "".to_string(),
+        table_name: CompactString::default(),
     });
     // loop back
     program.emit_insn(Insn::Goto {
@@ -4373,19 +4376,35 @@ fn insert_select_temp_table(table: &Table, columns: &[InsertTarget]) -> Result<A
 /// Build the UNIQUE constraint error description to match sqlite
 /// columns:     `t.c1` or `t.k, t.c1`
 /// expressions: `index 'i'`
-pub fn format_unique_violation_desc(table: &BTreeTable, index: &Index) -> String {
+pub(super) fn format_unique_violation_desc(table: &BTreeTable, index: &Index) -> CompactString {
     if index.columns.iter().any(|c| c.expression().is_some()) {
-        return format!("index '{}'", index.name.as_str());
+        return compact_str::format_compact!("index '{}'", index.name.as_str());
     }
-    index
-        .columns
-        .iter()
-        .map(|c| {
-            let column = &table.columns()[c.pos_in_table].name;
-            format!("{}.{column}", table.name.as_str())
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
+    qualified_column_names(
+        table.name.as_str(),
+        index
+            .columns
+            .iter()
+            .map(|c| table.columns()[c.pos_in_table].name.as_str()),
+    )
+}
+
+/// The `table.column` names of `columns`, separated by ", ", as the error
+/// text of a UNIQUE or PRIMARY KEY constraint gives them.
+fn qualified_column_names<'a>(
+    table_name: &str,
+    columns: impl Iterator<Item = &'a str>,
+) -> CompactString {
+    let mut names = CompactString::default();
+    for (i, column) in columns.enumerate() {
+        if i > 0 {
+            names.push_str(", ");
+        }
+        names.push_str(table_name);
+        names.push('.');
+        names.push_str(column);
+    }
+    names
 }
 
 fn emit_index_column_value_for_insert(
@@ -4425,7 +4444,10 @@ fn emit_index_column_value_for_insert(
 
 #[derive(Default)]
 struct ConstraintsToCheck {
-    constraints_to_check: Vec<(ResolvedUpsertTarget, Option<usize>)>,
+    /// The uniqueness checks, in the order that they run. One check is
+    /// inline, so that an insert with one check, for example an insert with
+    /// a rowid into a table without indexes, makes no allocation for them.
+    constraints_to_check: smallvec::SmallVec<[(ResolvedUpsertTarget, Option<usize>); 1]>,
     upsert_catch_all_position: Option<usize>,
 }
 
@@ -4463,9 +4485,8 @@ fn build_constraints_to_check(
     let indices: Vec<_> = resolver.with_schema(namespace.database_id, |s| {
         s.get_indices(namespace.id, table_name).cloned().collect()
     });
-    // The first push to a Vec makes room for 4 checks, also for the one
-    // check of the rowid of a table without indexes.
-    let mut constraints_to_check = Vec::with_capacity(usize::from(checks_rowid) + indices.len());
+    let mut constraints_to_check: smallvec::SmallVec<[_; 1]> =
+        smallvec::SmallVec::with_capacity(usize::from(checks_rowid) + indices.len());
     if checks_rowid {
         // Check uniqueness constraint for rowid if it was provided by user.
         // When the DB allocates it there are no need for separate uniqueness checks.
@@ -4579,7 +4600,7 @@ fn emit_update_sqlite_sequence(
         .columns()
         .iter()
         .map(|col| col.affinity().aff_mask())
-        .collect::<String>();
+        .collect::<CompactString>();
     program.emit_insn(Insn::MakeRecord {
         start_reg: to_u32(record_start_reg),
         count: to_u32(2),
@@ -4605,7 +4626,7 @@ fn emit_update_sqlite_sequence(
         key_reg: r_seq_rowid,
         record_reg,
         flag: autoincrement_bookkeeping_insert_flags(),
-        table_name: SQLITE_SEQUENCE_TABLE_NAME.to_string(),
+        table_name: SQLITE_SEQUENCE_TABLE_NAME.into(),
     });
     program.emit_insn(Insn::Goto {
         target_pc: end_update_label,
@@ -4618,7 +4639,7 @@ fn emit_update_sqlite_sequence(
         key_reg: r_seq_rowid,
         record_reg,
         flag: autoincrement_bookkeeping_insert_flags().require_seek(),
-        table_name: SQLITE_SEQUENCE_TABLE_NAME.to_string(),
+        table_name: SQLITE_SEQUENCE_TABLE_NAME.into(),
     });
 
     program.preassign_label_to_next_insn(end_update_label);
@@ -4735,8 +4756,8 @@ fn build_parent_key_image_for_insert(
     }
 
     // Apply affinities of the parent columns (or integer for rowid)
-    let aff: String = if pref.parent_uses_rowid {
-        "i".to_string()
+    let aff: CompactString = if pref.parent_uses_rowid {
+        CompactString::const_new("i")
     } else {
         parent_cols
             .iter()
@@ -4746,7 +4767,7 @@ fn build_parent_key_image_for_insert(
                 })?;
                 Ok::<_, crate::LimboError>(col.affinity().aff_mask())
             })
-            .collect::<Result<String, _>>()?
+            .collect::<Result<CompactString, _>>()?
     };
     if let Some(count) = NonZeroUsize::new(ncols) {
         program.emit_insn(Insn::Affinity {

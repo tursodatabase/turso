@@ -2885,6 +2885,24 @@ struct InflightWriteBatch {
 }
 
 impl OngoingCheckpoint {
+    fn new(time: MonotonicInstant) -> Self {
+        Self {
+            time,
+            pending_writes: WriteBatch::new(),
+            inflight_writes: Vec::new(),
+            state: CheckpointState::Start,
+            min_frame: 0,
+            max_frame: 0,
+            current_page: 0,
+            pages_to_checkpoint: Vec::new(),
+            // Each connection has its own WalFile, and most connections
+            // never run a checkpoint that reads frames from the WAL. Thus
+            // the list grows when the first read is issued, and does not
+            // reserve MAX_INFLIGHT_READS entries for each connection.
+            inflight_reads: Vec::new(),
+        }
+    }
+
     fn reset(&mut self) {
         self.min_frame = 0;
         self.max_frame = 0;
@@ -3006,7 +3024,11 @@ pub struct WalFile {
     syncing: Arc<AtomicBool>,
     write_lock_held: AtomicBool,
 
-    ongoing_checkpoint: RwLock<OngoingCheckpoint>,
+    /// The state of the checkpoint that this connection runs. None until the
+    /// first checkpoint of the connection, because most connections never
+    /// run one, and the state takes 208 bytes. The checkpoint reads None as
+    /// `CheckpointState::Start`.
+    ongoing_checkpoint: RwLock<Option<Box<OngoingCheckpoint>>>,
     /// This is the index to the read_lock in WalFileShared that we are holding. This lock contains
     /// the max frame for this connection.
     max_frame_read_lock_index: AtomicUsize,
@@ -4411,7 +4433,9 @@ impl Wal for WalFile {
             .inspect_err(|e| {
                 tracing::debug!("WAL checkpoint failed: {e}");
                 let _ = self.checkpoint_guard.write().take();
-                self.ongoing_checkpoint.write().state = CheckpointState::Start;
+                if let Some(oc) = self.ongoing_checkpoint.write().as_mut() {
+                    oc.state = CheckpointState::Start;
+                }
             })
     }
 
@@ -4431,7 +4455,9 @@ impl Wal for WalFile {
         .inspect_err(|e| {
             tracing::debug!("WAL checkpoint failed: {e}");
             let _ = self.checkpoint_guard.write().take();
-            self.ongoing_checkpoint.write().state = CheckpointState::Start;
+            if let Some(oc) = self.ongoing_checkpoint.write().as_mut() {
+                oc.state = CheckpointState::Start;
+            }
         })
     }
 
@@ -5380,27 +5406,12 @@ impl WalFile {
         (last_checksum, max_frame): ((u32, u32), u64),
         buffer_pool: Arc<BufferPool>,
     ) -> Self {
-        let now = io.current_time_monotonic();
         Self {
             io,
             coordination,
             // default to max frame in WAL, so that when we read schema we can read from WAL too if it's there.
             max_frame: AtomicU64::new(max_frame),
-            ongoing_checkpoint: RwLock::new(OngoingCheckpoint {
-                time: now,
-                pending_writes: WriteBatch::new(),
-                inflight_writes: Vec::new(),
-                state: CheckpointState::Start,
-                min_frame: 0,
-                max_frame: 0,
-                current_page: 0,
-                pages_to_checkpoint: Vec::new(),
-                // Each connection has its own WalFile, and most connections
-                // never run a checkpoint that reads frames from the WAL. Thus
-                // the list grows when the first read is issued, and does not
-                // reserve MAX_INFLIGHT_READS entries for each connection.
-                inflight_reads: Vec::new(),
-            }),
+            ongoing_checkpoint: RwLock::new(None),
             buffer_pool,
             checkpoint_seq: AtomicU32::new(0),
             syncing: Arc::new(AtomicBool::new(false)),
@@ -5529,7 +5540,9 @@ impl WalFile {
 
     /// Reset connection-private WAL state.
     fn reset_internal_states(&self) {
-        self.ongoing_checkpoint.write().reset();
+        if let Some(oc) = self.ongoing_checkpoint.write().as_mut() {
+            oc.reset();
+        }
         self.syncing.store(false, Ordering::Release);
     }
 
@@ -5554,7 +5567,11 @@ impl WalFile {
         sync_mode: SyncMode,
     ) -> IOResultOr<CheckpointResult> {
         loop {
-            let state = self.ongoing_checkpoint.read().state.clone();
+            let state = self
+                .ongoing_checkpoint
+                .read()
+                .as_ref()
+                .map_or(CheckpointState::Start, |oc| oc.state.clone());
             tracing::debug!(?state);
             match state {
                 // Acquire the relevant exclusive locks and checkpoint_lock
@@ -5609,13 +5626,13 @@ impl WalFile {
                         max_frame = max_frame.min(cap).max(nbackfills);
                     }
 
-                    {
-                        let mut oc = self.ongoing_checkpoint.write();
+                    let (oc_min_frame, oc_max_frame) = {
+                        let mut guard = self.ongoing_checkpoint.write();
+                        let oc = guard.get_or_insert_with(|| {
+                            Box::new(OngoingCheckpoint::new(self.io.current_time_monotonic()))
+                        });
                         oc.max_frame = max_frame;
                         oc.min_frame = nbackfills + 1;
-                    }
-                    let (oc_min_frame, oc_max_frame) = {
-                        let oc = self.ongoing_checkpoint.read();
                         (oc.min_frame, oc.max_frame)
                     };
                     self.coordination.ensure_local_frame_cache_covers(
@@ -5646,7 +5663,8 @@ impl WalFile {
                     // which forgoes crash durability entirely.
                     let needs_wal_sync = !to_checkpoint.is_empty() && sync_mode != SyncMode::Off;
                     {
-                        let mut oc = self.ongoing_checkpoint.write();
+                        let mut guard = self.ongoing_checkpoint.write();
+                        let oc = guard.as_mut().expect("the checkpoint state was made above");
                         oc.pages_to_checkpoint = to_checkpoint;
                         oc.current_page = 0;
                         oc.inflight_writes.clear();
@@ -5672,7 +5690,8 @@ impl WalFile {
                 // no committed prefix.
                 CheckpointState::SyncWal => {
                     let c = self.sync(pager.get_sync_type())?;
-                    self.ongoing_checkpoint.write().state = CheckpointState::Processing;
+                    Self::checkpoint_state(&mut self.ongoing_checkpoint.write()).state =
+                        CheckpointState::Processing;
                     io_yield_one!(c);
                 }
                 // For locality, reading is ordered by frame ID, and writing ordered by page ID.
@@ -5684,7 +5703,8 @@ impl WalFile {
                     // Gather I/O completions using a completion group
                     let mut nr_completions = 0;
                     let mut group = CompletionGroup::new(|_| {});
-                    let mut ongoing_chkpt = self.ongoing_checkpoint.write();
+                    let mut guard = self.ongoing_checkpoint.write();
+                    let ongoing_chkpt = Self::checkpoint_state(&mut guard);
 
                     // Process completed reads into current batch
                     if ongoing_chkpt.process_pending_reads()? {
@@ -5778,7 +5798,8 @@ impl WalFile {
                 // All eligible frames copied to the db file.
                 // Compute checkpoint result, update nBackfills, restart log if needed.
                 CheckpointState::DetermineResult => {
-                    let mut ongoing_chkpt = self.ongoing_checkpoint.write();
+                    let mut guard = self.ongoing_checkpoint.write();
+                    let ongoing_chkpt = Self::checkpoint_state(&mut guard);
                     turso_assert!(
                         ongoing_chkpt.complete(),
                         "checkpoint pending flush must have finished"
@@ -5827,7 +5848,8 @@ impl WalFile {
                         Self::unlock_after_restart(&self.coordination, None);
                     }
                     let mut checkpoint_result = {
-                        let mut oc = self.ongoing_checkpoint.write();
+                        let mut guard = self.ongoing_checkpoint.write();
+                        let oc = Self::checkpoint_state(&mut guard);
                         let CheckpointState::Finalize {
                             checkpoint_result, ..
                         } = &mut oc.state
@@ -5857,14 +5879,15 @@ impl WalFile {
                     } else {
                         let _ = self.checkpoint_guard.write().take();
                     }
-                    {
-                        let mut oc = self.ongoing_checkpoint.write();
+                    let oc_time = {
+                        let mut guard = self.ongoing_checkpoint.write();
+                        let oc = Self::checkpoint_state(&mut guard);
                         oc.inflight_writes.clear();
                         oc.pending_writes.clear();
                         oc.pages_to_checkpoint.clear();
                         oc.current_page = 0;
-                    }
-                    let oc_time = self.ongoing_checkpoint.read().time;
+                        oc.time
+                    };
                     tracing::debug!(
                         "total time spent checkpointing: {:?}",
                         self.io
@@ -5872,11 +5895,21 @@ impl WalFile {
                             .duration_since(oc_time)
                             .as_millis()
                     );
-                    self.ongoing_checkpoint.write().state = CheckpointState::Start;
+                    Self::checkpoint_state(&mut self.ongoing_checkpoint.write()).state =
+                        CheckpointState::Start;
                     return Ok(IOResult::Done(checkpoint_result));
                 }
             }
         }
+    }
+
+    /// The state of the checkpoint that runs, from the field
+    /// `ongoing_checkpoint`. A checkpoint past `Start` made the state, so it
+    /// exists.
+    fn checkpoint_state(state: &mut Option<Box<OngoingCheckpoint>>) -> &mut OngoingCheckpoint {
+        state
+            .as_deref_mut()
+            .expect("a checkpoint past Start has its state")
     }
 
     /// Coordinate what the maximum safe frame is for us to backfill when checkpointing.

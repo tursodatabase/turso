@@ -58,6 +58,7 @@ use crate::{
     util::{exprs_are_equivalent, parse_numeric_literal},
     CaptureDataChangesExt, Connection, DatabaseCatalog, LimboError, Result, RwLock, SymbolTable,
 };
+use compact_str::CompactString;
 use rustc_hash::FxHashMap as HashMap;
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -454,7 +455,7 @@ impl<'a> Resolver<'a> {
     pub(crate) fn new(
         schema: &'a Schema,
         database_schemas: &'a RwLock<HashMap<usize, Arc<Schema>>>,
-        temp_database: &'a RwLock<Option<crate::connection::TempDatabase>>,
+        temp_database: &'a RwLock<Option<Box<crate::connection::TempDatabase>>>,
         attached_databases: &'a RwLock<DatabaseCatalog>,
         qualifiers: &'a crate::Qualifiers,
         symbol_table: &'a SymbolTable,
@@ -533,6 +534,25 @@ impl<'a> Resolver<'a> {
         self.catalog.has_temp_database()
     }
 
+    /// The register map, to add registers to it. A resolver whose map has no
+    /// room takes the spare map of this thread first. A resolver takes the
+    /// spare map only here, so that it is free for a fork when the resolver
+    /// adds no registers, as the resolver of an UPDATE does.
+    pub(super) fn register_columns_mut(&mut self) -> &mut HashMap<usize, RegisterColumn> {
+        if self.register_columns.capacity() == 0 {
+            // The spare map of this thread, if it has one, is empty.
+            self.register_columns = SPARE_REGISTER_COLUMNS.with(Cell::take);
+        }
+        &mut self.register_columns
+    }
+
+    /// Empties the register map and keeps it as the spare map of this thread,
+    /// as the drop of a resolver does, so that the next map that this thread
+    /// fills, for example the map of a trigger firing, takes it.
+    pub(super) fn release_register_columns(&mut self) {
+        keep_spare_register_columns(std::mem::take(&mut self.register_columns));
+    }
+
     pub(super) fn fork(&self) -> Resolver<'a> {
         Resolver {
             catalog: self.catalog.fork(),
@@ -580,10 +600,9 @@ impl<'a> Resolver<'a> {
     /// Forks the resolver to make the code of a subquery, one query level
     /// deeper.
     pub(super) fn fork_for_subquery(&self) -> Resolver<'a> {
-        Resolver {
-            query_level: self.query_level + 1,
-            ..self.fork_with_expr_cache()
-        }
+        let mut fork = self.fork_with_expr_cache();
+        fork.query_level = self.query_level + 1;
+        fork
     }
 
     /// Counts a SELECT until the binder leaves its scope.
@@ -954,6 +973,44 @@ impl<'a> Resolver<'a> {
     pub(super) fn name_of_namespace(&self, namespace: NamespaceRef) -> Option<String> {
         self.catalog.name_of_namespace(namespace)
     }
+}
+
+impl Drop for Resolver<'_> {
+    /// Keeps the register map, emptied, as the spare map of this thread, for
+    /// the next resolver.
+    fn drop(&mut self) {
+        keep_spare_register_columns(std::mem::take(&mut self.register_columns));
+    }
+}
+
+/// The largest spare register map that a thread keeps: a map with room for
+/// 64 registers.
+const MAX_SPARE_REGISTER_COLUMNS: usize = 64;
+
+crate::thread::thread_local! {
+    /// The emptied register map of the last resolver or trigger firing of this
+    /// thread that had one, for the next one. Each INSERT, UPDATE and trigger
+    /// firing fills a register map, so without the spare map each of them
+    /// allocated one.
+    static SPARE_REGISTER_COLUMNS: Cell<HashMap<usize, RegisterColumn>> =
+        const { Cell::new(HashMap::with_hasher(rustc_hash::FxBuildHasher)) };
+}
+
+/// Keeps `map`, emptied, as the spare map of this thread, unless the thread
+/// keeps a map with as much room, or `map` has room for more than
+/// [MAX_SPARE_REGISTER_COLUMNS] registers.
+fn keep_spare_register_columns(mut map: HashMap<usize, RegisterColumn>) {
+    map.clear();
+    crate::vdbe::builder::keep_spare(map, MAX_SPARE_REGISTER_COLUMNS, |map| {
+        SPARE_REGISTER_COLUMNS.with(|spare| {
+            let current = spare.take();
+            spare.set(if current.capacity() >= map.capacity() {
+                current
+            } else {
+                map
+            });
+        });
+    });
 }
 
 /// Decrements the depth that [Resolver::enter_nested_query] counted, when the
@@ -1424,7 +1481,7 @@ pub(super) fn emit_make_record<'a>(
     dest_reg: usize,
 ) {
     let mut storable_count = 0;
-    let affinity_str: String = cols
+    let affinity_str: CompactString = cols
         .into_iter()
         .filter(|c| !c.is_virtual_generated())
         .map(|c| {
@@ -1705,7 +1762,7 @@ pub(super) fn emit_cdc_insns(
         key_reg: change_id_reg,
         record_reg,
         flag: InsertFlags::new().skip_statement_change_count(),
-        table_name: "".to_string(),
+        table_name: CompactString::default(),
     });
     Ok(())
 }
@@ -1780,7 +1837,7 @@ fn emit_cdc_commit_insns(
         key_reg: rowid_reg,
         record_reg,
         flag: InsertFlags::new().skip_statement_change_count(),
-        table_name: "".to_string(),
+        table_name: CompactString::default(),
     });
     Ok(())
 }
@@ -2452,7 +2509,7 @@ fn emit_check_constraint_bytecode(
                 program.emit_insn(Insn::Halt {
                     constraint_info: Some(Box::new(constraint_info)),
                     err_code: SQLITE_CONSTRAINT_CHECK,
-                    description: constraint_name.to_string(),
+                    description: constraint_name.into(),
                     on_error: crate::vdbe::insn::HaltAction::Error(
                         crate::error::ErrorAction::from_resolve_type(or_conflict),
                     ),

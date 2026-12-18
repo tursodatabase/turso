@@ -1,4 +1,5 @@
 use crate::translate::collate::CollationSeq;
+use compact_str::CompactString;
 use rustc_hash::FxHashMap as HashMap;
 use std::borrow::Cow;
 use std::num::NonZeroUsize;
@@ -193,10 +194,11 @@ pub(super) fn resolve_upsert_target(
         vec![JoinedTable {
             op: Operation::default_scan_for(table),
             table: table.clone(),
-            identifier: normalize_ident(
-                resolver.schema().ident_rules(),
-                alias.map_or(table.name(), |alias| alias.as_str()),
-            ),
+            identifier: resolver
+                .schema()
+                .ident_rules()
+                .key(alias.map_or(table.name(), |alias| alias.as_str()))
+                .into(),
             has_alias: alias.is_some(),
             internal_id: ast::TableInternalId::SELF_TABLE,
             unmatched_right_rows_plan: None,
@@ -383,7 +385,7 @@ pub(super) fn bind_do_update(
     let mut tables = insert_tables.clone();
     let target = &mut tables.joined_tables_mut()[0];
     if let Some(alias) = table_alias {
-        target.identifier = normalize_ident(resolver.schema().ident_rules(), alias);
+        target.identifier = resolver.schema().ident_rules().key(alias).into();
         target.has_alias = true;
     }
     let namespace = target.namespace;
@@ -405,7 +407,7 @@ pub(super) fn bind_do_update(
     // calls `excluded` hides it, and a subquery that reads it is correlated.
     let excluded = binder.table_reference_counter.next();
     tables.add_outer_query_reference(OuterQueryReference {
-        identifier: "excluded".to_string(),
+        identifier: CompactString::const_new("excluded"),
         has_alias: true,
         internal_id: excluded,
         table,
@@ -523,8 +525,9 @@ pub(super) fn emit_upsert(
         program.emit_insn(Insn::Halt {
             constraint_info: None,
             err_code: SQLITE_ERROR,
-            description: "ON CONFLICT DO UPDATE command cannot affect row a second time"
-                .to_string(),
+            description: CompactString::const_new(
+                "ON CONFLICT DO UPDATE command cannot affect row a second time",
+            ),
             on_error: crate::vdbe::insn::HaltAction::ABORT,
             description_reg: None,
         });
@@ -1076,7 +1079,7 @@ pub(super) fn emit_upsert(
         program.emit_insn(Insn::Halt {
             constraint_info: None,
             err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
-            description: format!(
+            description: compact_str::format_compact!(
                 "{}.{}",
                 table.name(),
                 table
@@ -1176,14 +1179,14 @@ pub(super) fn emit_upsert(
                 start_reg: to_u32(ins),
                 count: to_u32(k + 1),
                 dest_reg: to_u32(rec),
-                index_name: Some(idx_meta.name.as_str().to_string()),
+                index_name: Some(idx_meta.name.as_str().into()),
                 affinity_str: None,
             });
 
             if idx_meta.unique {
                 // Affinity on the key columns for the NoConflict probe
                 let ok = program.allocate_label();
-                let aff: String = idx_meta
+                let aff: CompactString = idx_meta
                     .columns
                     .iter()
                     .map(|c| {
@@ -1369,7 +1372,7 @@ pub(super) fn emit_upsert(
         // Now replace the row
         program.emit_insn(Insn::Delete {
             cursor_id: ctx.cursor_id,
-            table_name: table_name.clone(),
+            table_name: table_name.as_str().into(),
             is_part_of_update: true,
         });
         program.emit_insn(Insn::Insert {
@@ -1377,7 +1380,7 @@ pub(super) fn emit_upsert(
             key_reg: rnew,
             record_reg,
             flag: InsertFlags::new().require_seek().update_rowid_change(),
-            table_name: table_name.clone(),
+            table_name: table_name.as_str().into(),
         });
 
         // MVCC AUTOINCREMENT: an ON CONFLICT DO UPDATE that moves the rowid
@@ -1433,7 +1436,7 @@ pub(super) fn emit_upsert(
             key_reg: ctx.conflict_rowid_reg,
             record_reg,
             flag: InsertFlags::new(),
-            table_name: table_name.clone(),
+            table_name: table_name.as_str().into(),
         });
         cdc_before_rec
     };
@@ -1636,7 +1639,7 @@ fn with_rows_in_registers(
                 let mut register_column =
                     RegisterColumn::table_column(column, is_strict, resolver.schema());
                 register_column.collation = None;
-                resolver.register_columns.insert(reg, register_column);
+                resolver.register_columns_mut().insert(reg, register_column);
             }
         }
     }
@@ -1681,7 +1684,7 @@ fn emit_set_value_notnull_check(
             constraint_info: None,
             target_reg: set_value_reg,
             err_code: SQLITE_CONSTRAINT_NOTNULL,
-            description: table.name().to_string() + "." + column.name.as_str(),
+            description: compact_str::format_compact!("{}.{}", table.name(), column.name),
             on_error: crate::error::ErrorAction::Abort,
         });
     }
@@ -1730,7 +1733,11 @@ fn emit_generated_column_notnull_checks(
             constraint_info: None,
             target_reg: layout.to_register(new_start, idx),
             err_code: SQLITE_CONSTRAINT_NOTNULL,
-            description: format!("{}.{}", ctx.table.name.as_str(), column.name.as_str()),
+            description: compact_str::format_compact!(
+                "{}.{}",
+                ctx.table.name.as_str(),
+                column.name.as_str()
+            ),
             on_error: crate::error::ErrorAction::Abort,
         });
     }

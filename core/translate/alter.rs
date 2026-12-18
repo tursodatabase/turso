@@ -12,6 +12,7 @@ use crate::sync::Arc;
 use crate::translate::row_security;
 use crate::types::StrictType;
 use crate::{turso_assert, turso_assert_eq, turso_assert_ne, SymbolTable};
+use compact_str::CompactString;
 
 use super::{
     index::emit_refill_index,
@@ -302,7 +303,7 @@ fn emit_halt_if_table_has_rows(
         program.emit_insn(Insn::Halt {
             constraint_info: None,
             err_code: 1,
-            description: message.to_string(),
+            description: message.into(),
             on_error: crate::vdbe::insn::HaltAction::ABORT,
             description_reg: None,
         });
@@ -442,7 +443,7 @@ fn emit_column_constraints_validation(
                     program.emit_insn(Insn::Halt {
                         constraint_info: None,
                         err_code: 1,
-                        description: "type mismatch on DEFAULT".to_string(),
+                        description: CompactString::const_new("type mismatch on DEFAULT"),
                         on_error: crate::vdbe::insn::HaltAction::ABORT,
                         description_reg: None,
                     });
@@ -492,7 +493,7 @@ fn emit_column_constraints_validation(
                 program.emit_insn(Insn::Halt {
                     constraint_info: None,
                     err_code: 1,
-                    description: "NOT NULL constraint failed".to_string(),
+                    description: CompactString::const_new("NOT NULL constraint failed"),
                     on_error: crate::vdbe::insn::HaltAction::ABORT,
                     description_reg: None,
                 });
@@ -2432,7 +2433,7 @@ fn emit_check_of_row(
             op: Operation::default_scan_for(&joined_table),
             unmatched_right_rows_plan: None,
             table: joined_table,
-            identifier: table.name.key(),
+            identifier: table.name.compact_key(),
             has_alias: false,
             internal_id: program.table_reference_counter.next(),
             join_info: None,
@@ -3008,7 +3009,7 @@ fn emit_rewrite_table_rows(
         if database_uses_mvcc(connection, database_id) {
             program.emit_insn(Insn::Delete {
                 cursor_id,
-                table_name: table_name.clone(),
+                table_name: table_name.as_str().into(),
                 is_part_of_update: true,
             });
         }
@@ -3018,7 +3019,7 @@ fn emit_rewrite_table_rows(
             key_reg: rowid,
             record_reg: record,
             flag: crate::vdbe::insn::InsertFlags(0),
-            table_name: table_name.clone(),
+            table_name: table_name.as_str().into(),
         });
         Ok(())
     })
@@ -3096,7 +3097,7 @@ fn emit_strict_column_conversion(
     Ok(())
 }
 
-fn non_virtual_affinity_str(table: &BTreeTable) -> String {
+fn non_virtual_affinity_str(table: &BTreeTable) -> CompactString {
     table
         .columns()
         .iter()

@@ -23,6 +23,7 @@ use crate::{
     HashSet,
 };
 use crate::{types::StrictType, Result};
+use compact_str::CompactString;
 
 /// Maximum number of errors to report with integrity check. If we exceed this number we will
 /// short circuit the procedure and return early to not waste time. SQLite uses 100 as default.
@@ -129,7 +130,7 @@ fn emit_integrity_result_row(program: &mut ProgramBuilder, registers: &Registers
         err_code: 0,
         on_error: crate::vdbe::insn::HaltAction::ABORT,
         description_reg: None,
-        description: String::new(),
+        description: CompactString::default(),
     });
     program.preassign_label_to_next_insn(continue_label);
 }
@@ -269,7 +270,7 @@ fn translate_integrity_check_for_schema(
                 }),
                 unmatched_right_rows_plan: None,
                 table: Table::BTree(btree_table.clone()),
-                identifier: btree_table.name.key(),
+                identifier: btree_table.name.compact_key(),
                 has_alias: false,
                 internal_id: table_ref_id,
                 join_info: None,

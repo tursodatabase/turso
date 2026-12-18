@@ -1254,7 +1254,7 @@ mod tests {
             op: Operation::default_scan_for(&table),
             unmatched_right_rows_plan: None,
             table,
-            identifier: name,
+            identifier: name.into(),
             has_alias: false,
             internal_id,
             join_info,

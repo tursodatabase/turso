@@ -279,7 +279,7 @@ fn build_select_plan_dag(
         let input = match &joined.table {
             crate::schema::Table::BTree(table) => builder.push(dag::OpNode::Scan {
                 table: table.clone(),
-                identifier: joined.identifier.clone(),
+                identifier: joined.identifier.to_string(),
                 logical_id: joined.internal_id,
             })?,
             crate::schema::Table::FromClauseSubquery(subquery) => {
@@ -291,7 +291,7 @@ fn build_select_plan_dag(
                 builder.push(dag::OpNode::Alias {
                     input,
                     table,
-                    identifier: joined.identifier.clone(),
+                    identifier: joined.identifier.to_string(),
                     logical_id: joined.internal_id,
                 })?
             }

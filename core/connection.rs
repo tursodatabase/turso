@@ -125,8 +125,10 @@ pub(crate) struct TempDatabase {
 /// boundaries, and `schema_did_change` is flipped from inside `SetCookie`.
 pub(crate) struct TempDbContext {
     /// Per-connection temp database (`TEMP_DB_ID`/schema `temp`).
-    /// Lazily initialized on first temp DDL.
-    pub(crate) database: RwLock<Option<TempDatabase>>,
+    /// Lazily initialized on first temp DDL. Boxed, because most
+    /// connections make no temp database, and each connection keeps this
+    /// field.
+    pub(crate) database: RwLock<Option<Box<TempDatabase>>>,
     /// Last committed snapshot of `database.read().as_ref().unwrap().db.schema`.
     /// Updated on successful commit and consulted on full-txn rollback
     /// to restore the in-memory temp schema (there is no shared
@@ -491,6 +493,13 @@ pub(crate) enum CompiledSetting {
     WritesStoredValues,
 }
 
+/// The MVCC transaction of each attached database, by database id.
+type AttachedMvTxs = HashMap<usize, (crate::mvcc::database::TxID, TransactionMode)>;
+
+/// The last value that each sequence gave to a connection, by the database
+/// and the normalized name of the sequence.
+type SequenceCurrvals = HashMap<(usize, String), i64>;
+
 /// Database connection handle.
 ///
 /// If you add a setting that affects SQL compilation or execution, make it a
@@ -610,8 +619,10 @@ pub struct Connection {
     pub(crate) test_nondet_counter: AtomicI64,
     mv_tx: RwLock<Option<(crate::mvcc::database::TxID, TransactionMode)>>,
     /// Per-attached-database MVCC transactions.
-    /// Main DB uses `mv_tx` above for zero-cost hot path access.
-    attached_mv_txs: RwLock<HashMap<usize, (crate::mvcc::database::TxID, TransactionMode)>>,
+    /// Main DB uses `mv_tx` above for zero-cost hot path access. None until
+    /// the first transaction on an attached database, because most
+    /// connections attach no MVCC database.
+    attached_mv_txs: RwLock<Option<Box<AttachedMvTxs>>>,
     #[cfg(any(test, injected_yields))]
     yield_injector: RwLock<Option<Arc<dyn YieldInjector>>>,
     #[cfg(any(test, injected_yields))]
@@ -712,7 +723,9 @@ pub struct Connection {
     check_constraints_pragma: CompiledFlag,
     automatic_index_pragma: CompiledFlag,
     /// Track when each virtual table instance is currently in transaction.
-    pub(crate) vtab_txn_states: RwLock<HashSet<u64>>,
+    /// None until the first virtual table transaction, because most
+    /// connections use no virtual table module with transactions.
+    pub(crate) vtab_txn_states: RwLock<Option<Box<HashSet<u64>>>>,
     /// One prepared cursor per index-method attachment touched by the active
     /// database transaction. Statement reset transfers cursors here so the
     /// eventual transaction outcome is delivered exactly once per attachment.
@@ -735,8 +748,9 @@ pub struct Connection {
     /// counter. The setter of a setting of another type must increment it.
     pub(crate) prepare_context_generation: AtomicU64,
     /// Per-connection last-returned value for each sequence (for currval()),
-    /// by the database and normalized name of the sequence.
-    sequence_currvals: RwLock<HashMap<(usize, String), i64>>,
+    /// by the database and normalized name of the sequence. None until the
+    /// first value, because most connections use no sequence.
+    sequence_currvals: RwLock<Option<Box<SequenceCurrvals>>>,
     /// The role the session logged in as. `SET ROLE` checks against it.
     session_role: RoleId,
     /// The role whose privileges statements are checked against.
@@ -880,7 +894,7 @@ impl Connection {
             #[cfg(feature = "test_helper")]
             test_nondet_counter: AtomicI64::new(0),
             mv_tx: RwLock::new(None),
-            attached_mv_txs: RwLock::new(HashMap::default()),
+            attached_mv_txs: RwLock::new(None),
             #[cfg(any(test, injected_yields))]
             yield_injector: RwLock::new(None),
             #[cfg(any(test, injected_yields))]
@@ -927,7 +941,7 @@ impl Connection {
             )),
             check_constraints_pragma: CompiledFlag::new(false),
             automatic_index_pragma: CompiledFlag::new(true),
-            vtab_txn_states: RwLock::new(HashSet::default()),
+            vtab_txn_states: RwLock::new(None),
             index_method_tx_cursors: crate::sync::Mutex::new(Vec::new()),
             has_index_method_tx_cursors: crate::sync::atomic::AtomicBool::new(false),
             named_savepoints: RwLock::new(Vec::new()),
@@ -935,7 +949,7 @@ impl Connection {
             prepare_context_generation: AtomicU64::new(0),
             session_role: role,
             current_role: RwLock::new(role),
-            sequence_currvals: RwLock::new(HashMap::default()),
+            sequence_currvals: RwLock::new(None),
         });
         // Close and drop of the connection lower this count.
         db.n_connections.fetch_add(1, Ordering::SeqCst);
@@ -1109,7 +1123,7 @@ impl Connection {
         let mut guard = self.temp.database.write();
         if guard.is_none() {
             self.has_non_main_pagers.store(true, Ordering::Release);
-            *guard = Some(temp_db);
+            *guard = Some(Box::new(temp_db));
         }
         Ok(())
     }
@@ -4162,6 +4176,7 @@ impl Connection {
         let normalized = crate::util::normalize_ident(self.ident_rules(), name);
         self.sequence_currvals
             .write()
+            .get_or_insert_with(Box::default)
             .insert((database_id, normalized), value);
     }
 
@@ -4170,6 +4185,7 @@ impl Connection {
         let normalized = crate::util::normalize_ident(self.ident_rules(), name);
         self.sequence_currvals
             .read()
+            .as_deref()?
             .get(&(database_id, normalized))
             .copied()
     }
@@ -4182,23 +4198,25 @@ impl Connection {
     /// session" until a nextval/setval establishes it.
     pub fn clear_sequence_currval(&self, database_id: usize, name: &str) {
         let normalized = crate::util::normalize_ident(self.ident_rules(), name);
-        self.sequence_currvals
-            .write()
-            .remove(&(database_id, normalized));
+        if let Some(currvals) = self.sequence_currvals.write().as_deref_mut() {
+            currvals.remove(&(database_id, normalized));
+        }
     }
 
     /// Drop this connection's currval entries for every sequence.
     pub fn clear_sequence_currvals(&self) {
-        self.sequence_currvals.write().clear();
+        if let Some(currvals) = self.sequence_currvals.write().as_deref_mut() {
+            currvals.clear();
+        }
     }
 
     /// Drop this connection's currval entries of every sequence of a
     /// database. Called on DETACH, since the next ATTACH can get the same
     /// database id.
     pub(crate) fn clear_sequence_currvals_of_database(&self, database_id: usize) {
-        self.sequence_currvals
-            .write()
-            .retain(|(db, _), _| *db != database_id);
+        if let Some(currvals) = self.sequence_currvals.write().as_deref_mut() {
+            currvals.retain(|(db, _), _| *db != database_id);
+        }
     }
 
     /// Total times this connection's autonomous sequence inner-tx ran into
@@ -5109,6 +5127,7 @@ impl Connection {
         } else {
             self.attached_mv_txs
                 .read()
+                .as_deref()?
                 .get(&db)
                 .map(|(tx_id, _)| *tx_id)
         }
@@ -5119,7 +5138,7 @@ impl Connection {
         if db == crate::MAIN_DB_ID {
             self.get_mv_tx()
         } else {
-            self.attached_mv_txs.read().get(&db).copied()
+            self.attached_mv_txs.read().as_deref()?.get(&db).copied()
         }
     }
 
@@ -5131,10 +5150,12 @@ impl Connection {
             let mut txs = self.attached_mv_txs.write();
             match val {
                 Some(v) => {
-                    txs.insert(db, v);
+                    txs.get_or_insert_with(Box::default).insert(db, v);
                 }
                 None => {
-                    txs.remove(&db);
+                    if let Some(txs) = txs.as_deref_mut() {
+                        txs.remove(&db);
+                    }
                 }
             }
         }
@@ -5149,7 +5170,12 @@ impl Connection {
     /// callers in `close()`, `rollback_current_txn()`, and `op_auto_commit`
     /// should all delegate here.
     pub(crate) fn rollback_attached_mvcc_txs(&self, clear_schemas: bool) {
-        let txs: HashMap<usize, _> = self.attached_mv_txs.read().clone();
+        let txs: AttachedMvTxs = self
+            .attached_mv_txs
+            .read()
+            .as_deref()
+            .cloned()
+            .unwrap_or_default();
         let mut cleared_any_schema = false;
         for (&db_id, &(tx_id, _mode)) in &txs {
             if let Some(attached_mv_store) = self.mv_store_for_db(db_id) {
@@ -5168,7 +5194,9 @@ impl Connection {
                 attached_pager.end_read_tx();
             }
         }
-        self.attached_mv_txs.write().clear();
+        if let Some(txs) = self.attached_mv_txs.write().as_deref_mut() {
+            txs.clear();
+        }
         if cleared_any_schema {
             self.bump_prepare_context_generation();
         }
@@ -5519,7 +5547,7 @@ impl Connection {
     /// Iterate over all attached MVCC transactions, calling `f(db_id, tx_id)` for each.
     pub(crate) fn for_each_attached_mv_tx(&self, mut f: impl FnMut(usize, u64)) {
         let txs = self.attached_mv_txs.read();
-        for (&db_id, &(tx_id, _)) in txs.iter() {
+        for (&db_id, &(tx_id, _)) in txs.iter().flat_map(|txs| txs.iter()) {
             f(db_id, tx_id);
         }
     }
@@ -5529,6 +5557,7 @@ impl Connection {
     pub(crate) fn next_attached_mv_tx(&self) -> Option<(usize, u64, TransactionMode)> {
         self.attached_mv_txs
             .read()
+            .as_deref()?
             .iter()
             .next()
             .map(|(&db_id, &(tx_id, mode))| (db_id, tx_id, mode))
