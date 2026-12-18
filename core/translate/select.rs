@@ -1026,8 +1026,8 @@ fn bind_select_clauses(
                     Some(&mut plan.table_references),
                     &BindScope {
                         clause: SubqueryOrigin::SelectHaving,
-                        completion: crate::translate::expr::Completion::Place(
-                            crate::dialect::ExprPlace::Condition { clause: "HAVING" },
+                        completion: crate::translate::expr::FinishMode::Place(
+                            crate::dialect::ExprClauseKind::Condition { clause: "HAVING" },
                         ),
                         allows_aggregates,
                         computes_aggregates: true,
@@ -1076,8 +1076,8 @@ fn bind_select_clauses(
                         Some(&mut plan.table_references),
                         &BindScope {
                             clause: SubqueryOrigin::SelectGroupBy,
-                            completion: crate::translate::expr::Completion::Place(
-                                crate::dialect::ExprPlace::SortOrGroup,
+                            completion: crate::translate::expr::FinishMode::Place(
+                                crate::dialect::ExprClauseKind::SortOrGroup,
                             ),
                             aliases: names.aliases,
                             alias_is_result_column: names.alias_is_result_column,
@@ -1629,7 +1629,7 @@ fn bind_result_columns(
                     &BindScope {
                         clause: SubqueryOrigin::SelectList,
                         // The query completes its result list after all its clauses are bound.
-                        completion: crate::translate::expr::Completion::ByCaller,
+                        completion: crate::translate::expr::FinishMode::ByCaller,
                         never_evaluated: bind_as_never_evaluated,
                         computes_aggregates: true,
                         allows_windows: true,
@@ -2199,8 +2199,8 @@ fn bind_sort_term(
         aliases_before_columns: is_name,
         alias_is_result_column: names.alias_is_result_column,
         hides_enclosing_queries: names.hides_enclosing_queries,
-        completion: crate::translate::expr::Completion::Place(
-            crate::dialect::ExprPlace::SortOrGroup,
+        completion: crate::translate::expr::FinishMode::Place(
+            crate::dialect::ExprClauseKind::SortOrGroup,
         ),
         ..*scope
     };
@@ -2223,7 +2223,7 @@ fn complete_copy_of_result_column(
 ) -> Result<()> {
     resolver.typing.finish(
         expr,
-        crate::dialect::ExprPlace::SortOrGroup,
+        crate::dialect::ExprClauseKind::SortOrGroup,
         Some(&plan.table_references),
     )
 }
@@ -2460,7 +2460,7 @@ fn check_order_by_of_distinct_is_in_select_list(
     for column in &mut columns {
         resolver.typing.finish(
             column,
-            crate::dialect::ExprPlace::SortOrGroup,
+            crate::dialect::ExprClauseKind::SortOrGroup,
             Some(&plan.table_references),
         )?;
     }
@@ -2660,8 +2660,8 @@ fn resolve_compound_order_by_expr(
         let mut bound_expr = expr.clone();
         let mut table_references = plan.table_references.clone();
         let term_scope = BindScope {
-            completion: crate::translate::expr::Completion::Place(
-                crate::dialect::ExprPlace::SortOrGroup,
+            completion: crate::translate::expr::FinishMode::Place(
+                crate::dialect::ExprClauseKind::SortOrGroup,
             ),
             ..*root
         };

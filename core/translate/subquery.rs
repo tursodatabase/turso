@@ -607,8 +607,8 @@ fn finish_row_value_subquery_plan(
         column: 0,
         row_count_reg,
     };
-    if resolver.catalog.dialect.row_count_evaluation()
-        == crate::dialect::RowCountEvaluation::ByDialect
+    if resolver.catalog.dialect.limit_offset_evaluation()
+        == crate::dialect::LimitOffsetEvaluation::ByDialect
         && limit.is_some()
     {
         // The dialect's function tests the LIMIT. The counter code lowers it afterwards.
@@ -960,7 +960,7 @@ pub(super) fn bind_subqueries_from_values(
         query: Some(&query),
         allows_aggregates: true,
         // The VALUES list or the INSERT that reads it gives the types.
-        completion: crate::translate::expr::Completion::ByCaller,
+        completion: crate::translate::expr::FinishMode::ByCaller,
         ..*scope
     };
     for expr in values.iter_mut().flatten() {
@@ -1020,7 +1020,7 @@ pub(super) fn bind_returning(
         query: Some(&query),
         pseudo_tables: &returned_row,
         // The list is complete when all its terms are bound.
-        completion: crate::translate::expr::Completion::ByCaller,
+        completion: crate::translate::expr::FinishMode::ByCaller,
         ..*scope
     };
     for expr in returning_exprs(returning) {

@@ -1,6 +1,6 @@
 use crate::alloc::TursoVecExt;
 use crate::ast::{NullsOrder, SortOrder};
-use crate::dialect::KeyNeed;
+use crate::dialect::KeyRequirement;
 use crate::schema::ident::Ident;
 use crate::schema::{BTreeCharacteristics, BTreeTable, Index, IndexColumn, PseudoCursorType};
 use crate::sync::Arc;
@@ -391,7 +391,7 @@ fn typed_recursive_cte_keys(
     let typer = resolver.catalog.typer();
     types
         .iter()
-        .map(|ty| dialect_key_collation(typer, *ty, KeyNeed::RecursiveUnion))
+        .map(|ty| dialect_key_collation(typer, *ty, KeyRequirement::RecursiveUnion))
         .collect()
 }
 

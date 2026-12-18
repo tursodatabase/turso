@@ -1,5 +1,5 @@
 use crate::ast::{self, SortOrder, TableInternalId};
-use crate::dialect::KeyNeed;
+use crate::dialect::KeyRequirement;
 use crate::schema::{impl_effective_nulls_order, Column, Table};
 use crate::translate::expr_context::ExprContext;
 use crate::vdbe::affinity::Affinity;
@@ -71,14 +71,14 @@ pub enum OrderTargetPurpose {
 impl OrderTargetPurpose {
     /// What a typed dialect needs of each key's type. ORDER BY needs an order. The other purposes
     /// need only equal keys next to each other.
-    pub(super) fn key_need(&self) -> KeyNeed {
+    pub(super) fn key_need(&self) -> KeyRequirement {
         match self {
-            OrderTargetPurpose::EliminatesSort(EliminatesSortBy::Order) => KeyNeed::Order,
+            OrderTargetPurpose::EliminatesSort(EliminatesSortBy::Order) => KeyRequirement::Order,
             OrderTargetPurpose::EliminatesSort(
                 EliminatesSortBy::Group | EliminatesSortBy::GroupByAndOrder,
             )
             | OrderTargetPurpose::Extremum
-            | OrderTargetPurpose::Distinct => KeyNeed::Equality,
+            | OrderTargetPurpose::Distinct => KeyRequirement::Equality,
         }
     }
 }
@@ -109,9 +109,9 @@ impl OrderTarget {
             let context = ExprContext::new(Some(tables), resolver);
             // A typed dialect fails for a type with no order.
             let collation = match purpose.key_need() {
-                KeyNeed::Order => context.sort_key_collation(expr)?,
-                KeyNeed::Equality => context.expr_collation(expr)?,
-                KeyNeed::RecursiveUnion => {
+                KeyRequirement::Order => context.sort_key_collation(expr)?,
+                KeyRequirement::Equality => context.expr_collation(expr)?,
+                KeyRequirement::RecursiveUnion => {
                     unreachable!("no purpose of an order target is the key of a recursive UNION")
                 }
             };
@@ -524,7 +524,7 @@ pub(super) fn subquery_intrinsic_order_consumed(
     subquery: &FromClauseSubquery,
     iter_dir: IterationDirection,
     target: &[ColumnOrder],
-    need: KeyNeed,
+    need: KeyRequirement,
     resolver: &Resolver,
 ) -> Result<usize> {
     let Plan::Select(select_plan) = subquery.plan.as_ref() else {
@@ -541,7 +541,7 @@ pub(super) fn subquery_intrinsic_order_consumed(
                 .order_by
                 .iter()
                 .map(|(expr, order, nulls)| (expr.as_ref(), *order, *nulls)),
-            KeyNeed::Order,
+            KeyRequirement::Order,
             resolver,
         )?;
         return Ok(match_intrinsic_order(&intrinsic, iter_dir, target));
@@ -559,7 +559,7 @@ pub(super) fn subquery_intrinsic_order_consumed(
                 .zip(group_by.sort_order.iter().copied())
                 .zip(group_by.nulls_order.iter().copied())
                 .map(|((expr, order), nulls)| (expr, order, nulls)),
-            KeyNeed::Equality,
+            KeyRequirement::Equality,
             resolver,
         )?;
         let consumed = match_intrinsic_order(&intrinsic, iter_dir, target);
@@ -593,7 +593,7 @@ fn build_intrinsic_order(
             Option<ast::NullsOrder>,
         ),
     >,
-    need: KeyNeed,
+    need: KeyRequirement,
     resolver: &Resolver,
 ) -> Result<Vec<ColumnOrder>> {
     let mut intrinsic = Vec::new();
@@ -667,7 +667,7 @@ fn finalized_scan_subquery_order_consumed(
     subquery_columns: &[Column],
     iter_dir: IterationDirection,
     target: &[ColumnOrder],
-    need: KeyNeed,
+    need: KeyRequirement,
     resolver: &Resolver,
 ) -> Result<usize> {
     if select_plan.group_by.is_some()

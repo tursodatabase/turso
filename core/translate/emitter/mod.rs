@@ -28,7 +28,7 @@ use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::ast::{
     self, Expr, Literal, RefAct, ResolveType, SubqueryType, TableInternalId, TriggerTime,
 };
-use crate::dialect::RowCountEvaluation;
+use crate::dialect::LimitOffsetEvaluation;
 use crate::instrument;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{
@@ -2011,8 +2011,8 @@ pub(super) fn init_limit(
         return Ok(());
     };
 
-    match t_ctx.resolver.catalog.dialect.row_count_evaluation() {
-        RowCountEvaluation::ByDialect => {
+    match t_ctx.resolver.catalog.dialect.limit_offset_evaluation() {
+        LimitOffsetEvaluation::ByDialect => {
             if let (true, Some(limit)) = (limit_ctx.initialize_counter, limit) {
                 let counters = emit_typed_counters(
                     program,
@@ -2028,7 +2028,7 @@ pub(super) fn init_limit(
                 }
             }
         }
-        RowCountEvaluation::MustBeInteger => {
+        LimitOffsetEvaluation::MustBeInteger => {
             if let (true, Some(expr)) = (limit_ctx.initialize_counter, limit) {
                 emit_limit_counter(program, expr, limit_ctx.reg_limit, &t_ctx.resolver)?;
             }
@@ -2188,7 +2188,7 @@ pub(crate) struct OffsetCounter {
 }
 
 /// [emit_limit_counter] and [emit_offset_counter] when the dialect's function tests each count
-/// ([RowCountEvaluation::ByDialect]). Computes OFFSET before LIMIT.
+/// ([LimitOffsetEvaluation::ByDialect]). Computes OFFSET before LIMIT.
 pub(super) fn emit_typed_counters(
     program: &mut ProgramBuilder,
     limit: &Expr,

@@ -448,7 +448,7 @@ pub(crate) fn check_typed_index_key(
     crate::translate::collate::engine_order_collation(
         resolver.catalog.typer(),
         ty,
-        crate::dialect::KeyNeed::Order,
+        crate::dialect::KeyRequirement::Order,
     )?;
     Ok(())
 }
@@ -523,7 +523,7 @@ pub(super) fn check_index_key_column_type(
     // ([crate::dialect::DialectTyper::key_order]). A type without one cannot be a key.
     let order = column.key_collation(
         resolver.catalog.typer_if_any(),
-        crate::dialect::KeyNeed::Order,
+        crate::dialect::KeyRequirement::Order,
     )?;
     // FIXME(pg-opfamily): the MVCC index store cannot handle a comparison that fails, so we
     // refuse a typed key unless its comparison is total ([crate::dialect::DialectCompareFunc::total]).
@@ -1232,8 +1232,10 @@ fn resolve_sorted_columns_with_catalog(
         let index_column = if let Some((pos, column_name, column)) = table_column {
             let ty = column_type(column, table.is_strict, schema);
             let collation = match column.value_type() {
-                Some(_) => column
-                    .key_collation(dialect.typer(Some(schema)), crate::dialect::KeyNeed::Order)?,
+                Some(_) => column.key_collation(
+                    dialect.typer(Some(schema)),
+                    crate::dialect::KeyRequirement::Order,
+                )?,
                 None => key_collation(explicit_collation, &ty, schema)?
                     .unwrap_or_else(|| column.collation()),
             };

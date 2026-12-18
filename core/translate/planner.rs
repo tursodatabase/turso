@@ -641,8 +641,8 @@ pub(super) fn parse_where(
             &mut where_expr,
             Some(table_references),
             &BindScope {
-                completion: crate::translate::expr::Completion::Place(
-                    crate::dialect::ExprPlace::Condition { clause: "WHERE" },
+                completion: crate::translate::expr::FinishMode::Place(
+                    crate::dialect::ExprClauseKind::Condition { clause: "WHERE" },
                 ),
                 ..*scope
             },
@@ -722,8 +722,8 @@ pub(super) fn bind_join_conditions(
             aliases: names.aliases,
             hides_enclosing_queries: names.hides_enclosing_queries,
             hidden_tables: &hidden_tables,
-            completion: crate::translate::expr::Completion::Place(
-                crate::dialect::ExprPlace::Condition { clause: "JOIN/ON" },
+            completion: crate::translate::expr::FinishMode::Place(
+                crate::dialect::ExprClauseKind::Condition { clause: "JOIN/ON" },
             ),
             ..*scope
         };
@@ -1217,8 +1217,8 @@ pub(super) fn append_vtab_predicates_to_where_clause(
             Vec::new()
         };
         let argument_scope = BindScope {
-            completion: crate::translate::expr::Completion::Place(
-                crate::dialect::ExprPlace::FromFunction,
+            completion: crate::translate::expr::FinishMode::Place(
+                crate::dialect::ExprClauseKind::FromFunction,
             ),
             ..if reads_only_earlier_tables {
                 BindScope {
@@ -1381,8 +1381,8 @@ pub(super) fn parse_limit(
         .chain(limit.offset.as_mut().map(|offset| (offset, "OFFSET")));
     for (expr, clause) in clauses {
         let scope = BindScope {
-            completion: crate::translate::expr::Completion::Place(
-                crate::dialect::ExprPlace::RowCount { clause },
+            completion: crate::translate::expr::FinishMode::Place(
+                crate::dialect::ExprClauseKind::LimitOffset { clause },
             ),
             ..scope
         };

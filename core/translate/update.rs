@@ -687,7 +687,7 @@ fn bind_update_clauses(
     let set_scope = BindScope {
         allows_aggregates: set_computes_aggregates,
         computes_aggregates: set_computes_aggregates,
-        completion: crate::translate::expr::Completion::ByCaller,
+        completion: crate::translate::expr::FinishMode::ByCaller,
         ..where_scope.in_clause(set_origin)
     };
     for set in &mut body.sets {

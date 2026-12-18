@@ -373,8 +373,8 @@ impl Dialect for DialectThatCannotParse {
         false
     }
 
-    fn row_count_evaluation(&self) -> crate::dialect::RowCountEvaluation {
-        crate::dialect::RowCountEvaluation::MustBeInteger
+    fn limit_offset_evaluation(&self) -> crate::dialect::LimitOffsetEvaluation {
+        crate::dialect::LimitOffsetEvaluation::MustBeInteger
     }
 
     fn rejects_scalar_subquery_with_several_rows(&self) -> bool {

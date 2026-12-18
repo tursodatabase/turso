@@ -48,10 +48,10 @@ pub use funcs::{
     TableFuncRows,
 };
 pub use typer::{
-    AssignKind, AssignTarget, BinaryExprSide, CallKind, CallShape, CallTarget, ChosenCall,
-    DeclaredType, DialectTyper, DomainCheck, DomainConstraints, ExprPlace, FunctionProperties,
-    FunctionVolatility, HashKeys, KeyNeed, KeyOrder, KeySearch, OperatorFamily, ResultListUse,
-    SequenceFunction, SqlBody, StatementTyper, Strategy, UnifyPlace,
+    AssignKind, AssignTarget, BinaryExprSide, CallKind, CallResolution, CallSyntax, CallTarget,
+    DeclaredType, DialectTyper, DomainCheck, DomainConstraints, ExprClauseKind, FunctionProperties,
+    FunctionVolatility, HashKeys, KeyOrder, KeyRequirement, KeySearch, OperatorFamily,
+    ResultListUse, SequenceFunction, SqlBody, StatementTyper, Strategy, UnifyKind,
 };
 pub use typing::{DialectTyping, FunctionInfo, Untyped, Volatility};
 
@@ -747,7 +747,7 @@ pub trait Dialect: Send + Sync + 'static {
     fn upsert_rejects_row_written_by_same_statement(&self) -> bool;
 
     /// How LIMIT and OFFSET values are computed and checked.
-    fn row_count_evaluation(&self) -> RowCountEvaluation;
+    fn limit_offset_evaluation(&self) -> LimitOffsetEvaluation;
 
     /// Whether a subquery used as an expression, such as `x = (SELECT ...)`,
     /// raises an error when it returns more than one row.
@@ -1370,12 +1370,12 @@ pub enum ForeignKeyOrder {
 }
 
 /// How the counts of LIMIT and OFFSET are computed
-/// ([Dialect::row_count_evaluation]).
+/// ([Dialect::limit_offset_evaluation]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RowCountEvaluation {
+pub enum LimitOffsetEvaluation {
     /// SQLite: LIMIT first, then OFFSET. NULL is an error, and a negative LIMIT is no limit.
     MustBeInteger,
-    /// PostgreSQL: OFFSET first, then LIMIT. The dialect's function ([NodeOp::RowCount]) checks
+    /// PostgreSQL: OFFSET first, then LIMIT. The dialect's function ([NodeOp::LimitOffsetCheck]) checks
     /// each value, and NULL means no limit.
     ByDialect,
 }

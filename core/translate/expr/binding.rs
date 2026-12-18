@@ -110,7 +110,7 @@ pub struct BindScope<'a> {
     /// no column.
     pub(in crate::translate) column_default: bool,
     /// How a typed dialect completes the clause's expression.
-    pub(crate) completion: Completion,
+    pub(crate) completion: FinishMode,
     /// The SQL functions whose inlined bodies hold the clause, innermost last. Empty outside a
     /// body.
     pub(in crate::translate) inlined_functions: &'a [ast::FunctionId],
@@ -136,14 +136,14 @@ pub struct BindScope<'a> {
 
 /// How name binding completes a clause's expression in a typed dialect.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum Completion {
+pub(crate) enum FinishMode {
     /// The clause does not say. A typed dialect refuses the expression.
     // FIXME(pg-typer-hooks): every clause must say how its expression is completed. Remove this
     // variant when each one does.
     #[default]
     Unspecified,
     /// [crate::dialect::StatementTyper::finish_expr] completes it for this place.
-    Place(crate::dialect::ExprPlace),
+    Place(crate::dialect::ExprClauseKind),
     /// The code that binds the clause completes it, with the rest of a result list, a VALUES list
     /// or a set operation, or as a stored value.
     ByCaller,
@@ -237,7 +237,7 @@ impl SelfReference {
     }
 
     /// The place's name in PostgreSQL's errors for an aggregate or window call.
-    fn postgres_place(self) -> &'static str {
+    fn pg_error_clause_name(self) -> &'static str {
         match self {
             Self::Check => "check constraints",
             Self::PartialIndexWhere => "index predicates",
@@ -339,11 +339,11 @@ impl BindScope<'_> {
     /// The clause as SQL names it, when the scope knows it.
     fn clause_name(&self) -> Option<&'static str> {
         match self.completion {
-            Completion::Place(
-                crate::dialect::ExprPlace::Condition { clause }
-                | crate::dialect::ExprPlace::RowCount { clause },
+            FinishMode::Place(
+                crate::dialect::ExprClauseKind::Condition { clause }
+                | crate::dialect::ExprClauseKind::LimitOffset { clause },
             ) => return Some(clause),
-            Completion::Place(crate::dialect::ExprPlace::ValuesRow) => return Some("VALUES"),
+            FinishMode::Place(crate::dialect::ExprClauseKind::ValuesRow) => return Some("VALUES"),
             _ => {}
         }
         match self.clause {
@@ -556,7 +556,7 @@ pub(crate) fn bind_self_reference(
         SelfReference::GeneratedColumn,
         "bind_generated_column binds a generated column"
     );
-    let completion = completion_of(kind);
+    let completion = finish_mode_of(kind);
     let (_, analyzed) = analyze_self_reference(
         expr,
         table,
@@ -608,7 +608,7 @@ fn analyze_generated_column(
     resolver: &Resolver<'_>,
 ) -> Result<Analyzed> {
     let kind = SelfReference::GeneratedColumn;
-    let scope = self_reference_scope(kind, completion_of(kind), stored_schema);
+    let scope = self_reference_scope(kind, finish_mode_of(kind), stored_schema);
     let (tables, analyzed) =
         analyze_self_reference(expr, table, internal_id, namespace, scope, resolver)?;
     assign_generated_column(expr, table, column, &tables, resolver)?;
@@ -634,7 +634,7 @@ pub(crate) fn bind_stored_self_reference(
         table,
         TableInternalId::SELF_TABLE,
         namespace,
-        self_reference_scope(kind, completion_of(kind), true),
+        self_reference_scope(kind, finish_mode_of(kind), true),
         resolver,
     )?;
     inline_calls(expr, analyzed)
@@ -665,7 +665,7 @@ fn analyze_policy_subquery_value(
     resolver: &Resolver<'_>,
 ) -> Result<(Option<ast::ValueType>, Analyzed)> {
     let kind = SelfReference::RowSecurityPolicy;
-    let scope = self_reference_scope(kind, Completion::ByCaller, stored_schema);
+    let scope = self_reference_scope(kind, FinishMode::ByCaller, stored_schema);
     let (tables, analyzed) =
         analyze_self_reference(value, table, internal_id, namespace, scope, resolver)?;
     resolver.typing.finish_result_exprs(
@@ -715,7 +715,7 @@ fn analyze_column_default(
     let scope = BindScope {
         stored_schema: bind == DefaultBind::Stored,
         column_default: bind == DefaultBind::Definition,
-        completion: Completion::ByCaller,
+        completion: FinishMode::ByCaller,
         ..BindScope::default()
     };
     let mut no_tables = TableReferences::new(vec![], vec![]);
@@ -751,7 +751,9 @@ fn analyze_domain_check(
     let scope = BindScope {
         self_reference: Some(SelfReference::Check),
         stored_schema,
-        completion: Completion::Place(crate::dialect::ExprPlace::Condition { clause: "CHECK" }),
+        completion: FinishMode::Place(crate::dialect::ExprClauseKind::Condition {
+            clause: "CHECK",
+        }),
         ..BindScope::default()
     };
     let mut no_tables = TableReferences::new(vec![], vec![]);
@@ -769,7 +771,7 @@ pub(crate) fn check_typed_sql_function_body(
     let mut body = body.clone();
     type_parameters(&mut body, &types.parameters)?;
     let scope = BindScope {
-        completion: Completion::ByCaller,
+        completion: FinishMode::ByCaller,
         ..BindScope::default()
     };
     let mut no_tables = TableReferences::new(vec![], vec![]);
@@ -888,7 +890,7 @@ fn analyze_self_reference(
 /// The scope of a schema expression of `kind`.
 fn self_reference_scope(
     kind: SelfReference,
-    completion: Completion,
+    completion: FinishMode,
     stored_schema: bool,
 ) -> BindScope<'static> {
     BindScope {
@@ -900,20 +902,22 @@ fn self_reference_scope(
 }
 
 /// How a typed dialect completes a schema expression of `kind`.
-fn completion_of(kind: SelfReference) -> Completion {
+fn finish_mode_of(kind: SelfReference) -> FinishMode {
     match kind {
         SelfReference::Check => {
-            Completion::Place(crate::dialect::ExprPlace::Condition { clause: "CHECK" })
+            FinishMode::Place(crate::dialect::ExprClauseKind::Condition { clause: "CHECK" })
         }
         SelfReference::PartialIndexWhere => {
-            Completion::Place(crate::dialect::ExprPlace::Condition { clause: "WHERE" })
+            FinishMode::Place(crate::dialect::ExprClauseKind::Condition { clause: "WHERE" })
         }
         SelfReference::RowSecurityPolicy => {
-            Completion::Place(crate::dialect::ExprPlace::Condition { clause: "POLICY" })
+            FinishMode::Place(crate::dialect::ExprClauseKind::Condition { clause: "POLICY" })
         }
-        SelfReference::IndexExpression => Completion::Place(crate::dialect::ExprPlace::IndexKey),
+        SelfReference::IndexExpression => {
+            FinishMode::Place(crate::dialect::ExprClauseKind::IndexKey)
+        }
         // [bind_generated_column] converts it to the column's type.
-        SelfReference::GeneratedColumn => Completion::ByCaller,
+        SelfReference::GeneratedColumn => FinishMode::ByCaller,
     }
 }
 
@@ -1020,11 +1024,11 @@ fn analyze_names(
             inlinable_calls: binding.inlinable_calls,
         };
         return match scope.completion {
-            Completion::Place(place) => {
+            FinishMode::Place(place) => {
                 typing.finish_expr(top_level_expr, place, binding.tables.as_deref())
             }
-            Completion::ByCaller => Ok(()),
-            Completion::Unspecified => Err(crate::dialect::typer::typer_gap_error(
+            FinishMode::ByCaller => Ok(()),
+            FinishMode::Unspecified => Err(crate::dialect::typer::typer_gap_error(
                 "an expression of a clause that does not say its place",
             )),
         }
@@ -1543,7 +1547,7 @@ fn bind_typed_call(
             within_group,
             filter_over,
             schema_expr: _schema_expr,
-        } => crate::dialect::CallShape {
+        } => crate::dialect::CallSyntax {
             star: false,
             distinct: matches!(distinctness, Some(ast::Distinctness::Distinct)),
             ordered: !order_by.is_empty(),
@@ -1555,7 +1559,7 @@ fn bind_typed_call(
             name: _name,
             filter_over,
             schema_expr: _schema_expr,
-        } => crate::dialect::CallShape {
+        } => crate::dialect::CallSyntax {
             star: true,
             distinct: false,
             ordered: false,
@@ -1590,7 +1594,7 @@ fn bind_typed_call(
         bind_and_type(binding, term, &parts_scope, resolver, typing)?;
         typing.finish_expr(
             term,
-            crate::dialect::ExprPlace::SortOrGroup,
+            crate::dialect::ExprClauseKind::SortOrGroup,
             binding.tables.as_deref(),
         )?;
     }
@@ -1598,7 +1602,7 @@ fn bind_typed_call(
         bind_and_type(binding, filter, &parts_scope, resolver, typing)?;
         typing.finish_expr(
             filter,
-            crate::dialect::ExprPlace::Condition { clause: "FILTER" },
+            crate::dialect::ExprClauseKind::Condition { clause: "FILTER" },
             binding.tables.as_deref(),
         )?;
     }
@@ -1627,7 +1631,7 @@ fn bind_typed_call(
         if let Some(what) = what {
             crate::bail_parse_error!(
                 "{what} functions are not allowed in {}",
-                place.postgres_place()
+                place.pg_error_clause_name()
             );
         }
     }
@@ -1683,7 +1687,7 @@ fn bind_typed_call(
 fn bind_set_returning_call(
     binding: &mut NameBinding<'_, '_, '_>,
     expr: &mut Expr,
-    chosen: &crate::dialect::ChosenCall,
+    chosen: &crate::dialect::CallResolution,
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
@@ -1753,7 +1757,7 @@ fn bind_set_returning_call(
 fn bind_typed_aggregate(
     binding: &mut NameBinding<'_, '_, '_>,
     expr: &mut Expr,
-    chosen: &crate::dialect::ChosenCall,
+    chosen: &crate::dialect::CallResolution,
     scope: &BindScope<'_>,
     reads: SubqueryOuterReads,
     subqueries_before: usize,
@@ -1851,7 +1855,7 @@ fn bind_typed_aggregate(
     // only from the arguments, so completing the clause later gives the same ones.
     resolver.typing.typer().finish_expr(
         expr,
-        crate::dialect::ExprPlace::Result,
+        crate::dialect::ExprClauseKind::Result,
         binding.tables.as_deref(),
     )?;
     resolve_agg_func(binding, expr, resolver)?;

@@ -113,7 +113,7 @@ pub use binding::{bind_and_rewrite_expr, BindScope};
 pub(crate) use binding::{
     bind_domain_check, bind_generated_column, bind_policy_subquery_value,
     bind_stored_generated_column, check_column_has_type, check_result_column_reads_no_aggregate,
-    check_typed_sql_function_body, Completion, DefaultBind,
+    check_typed_sql_function_body, DefaultBind, FinishMode,
 };
 pub(super) use binding::{find_unqualified_column, for_each_outer_read, lookup_unqualified_column};
 pub(crate) use columns::{emit_encoded_default, DefaultTarget};

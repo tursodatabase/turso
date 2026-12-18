@@ -9,8 +9,8 @@ use rustc_hash::FxHashMap as HashMap;
 use super::plan::{Plan, ResultSetColumn, SelectPlan, TableReferences};
 use crate::ast::{self, Expr, TableInternalId};
 use crate::dialect::{
-    AssignKind, AssignTarget, CallShape, ChosenCall, ExprPlace, ResultListUse, StatementTyper,
-    UnifyPlace,
+    AssignKind, AssignTarget, CallResolution, CallSyntax, ExprClauseKind, ResultListUse,
+    StatementTyper, UnifyKind,
 };
 use crate::schema::{BTreeTable, Column};
 use crate::translate::expr::{walk_expr, WalkControl};
@@ -72,7 +72,7 @@ impl TyperHandle {
     pub(crate) fn finish(
         &self,
         expr: &mut Expr,
-        place: ExprPlace,
+        place: ExprClauseKind,
         tables: Option<&TableReferences>,
     ) -> Result<()> {
         match &self.0 {
@@ -495,9 +495,9 @@ impl StatementTypingState {
     pub(super) fn resolve_call(
         &self,
         call: &mut Expr,
-        shape: CallShape,
+        shape: CallSyntax,
         tables: Option<&TableReferences>,
-    ) -> Result<ChosenCall> {
+    ) -> Result<CallResolution> {
         self.typer
             .borrow_mut()
             .resolve_call(call, shape, &self.bound_names(tables))
@@ -507,7 +507,7 @@ impl StatementTypingState {
     pub(crate) fn finish_expr(
         &self,
         expr: &mut Expr,
-        place: ExprPlace,
+        place: ExprClauseKind,
         tables: Option<&TableReferences>,
     ) -> Result<()> {
         self.typer
@@ -527,7 +527,7 @@ impl StatementTypingState {
         self.typer
             .borrow_mut()
             .coerce_to_column(expr, target, &self.bound_names(tables))?;
-        self.finish_expr(expr, ExprPlace::Stored, tables)
+        self.finish_expr(expr, ExprClauseKind::Stored, tables)
     }
 
     /// [StatementTyper::coerce_sql_body_to_result] for the body of an inlined SQL function.
@@ -573,7 +573,7 @@ impl StatementTypingState {
     ) -> Result<()> {
         match column {
             Some(column) => self.assign_to_column(value, column, AssignKind::Insert, tables),
-            None => self.finish_expr(value, ExprPlace::Stored, tables),
+            None => self.finish_expr(value, ExprClauseKind::Stored, tables),
         }
     }
 
@@ -605,7 +605,7 @@ impl StatementTypingState {
         &self,
         inputs: &mut [&mut Expr],
         tables: &[Option<&TableReferences>],
-        place: UnifyPlace,
+        place: UnifyKind,
     ) -> Result<ast::ValueType> {
         let names: Vec<BoundNames<'_>> = tables
             .iter()
@@ -660,7 +660,7 @@ impl StatementTypingState {
         tables: &TableReferences,
     ) -> Result<()> {
         for column in columns.iter_mut() {
-            self.finish_expr(column, ExprPlace::Result, Some(tables))?;
+            self.finish_expr(column, ExprClauseKind::Result, Some(tables))?;
         }
         self.typer.borrow_mut().finish_result_list(
             columns,

@@ -2727,7 +2727,7 @@ fn reject_change_of_indexed_column_order(
                         index_column.collation
                             != new_column.key_collation(
                                 dialect.typer(Some(schema)),
-                                crate::dialect::KeyNeed::Order,
+                                crate::dialect::KeyRequirement::Order,
                             )?
                     }
                 }

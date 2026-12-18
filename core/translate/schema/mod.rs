@@ -858,7 +858,7 @@ fn validate(
                     crate::translate::collate::engine_order_collation(
                         resolver.typer(),
                         ty,
-                        crate::dialect::KeyNeed::Order,
+                        crate::dialect::KeyRequirement::Order,
                     )?;
                 }
             }

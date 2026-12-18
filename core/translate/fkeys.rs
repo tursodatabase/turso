@@ -3025,7 +3025,7 @@ fn emit_typed_child_value_cast(
         type_name: Some(to.clone()),
     };
     typing.type_node(&mut cast, None)?;
-    typing.finish_expr(&mut cast, crate::dialect::ExprPlace::Result, None)?;
+    typing.finish_expr(&mut cast, crate::dialect::ExprClauseKind::Result, None)?;
     // `src` holds the current row's value, so the cast must not be hoisted as a constant.
     translate_expr_no_constant_opt(
         program,

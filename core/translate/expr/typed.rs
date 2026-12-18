@@ -801,7 +801,7 @@ pub(crate) fn translate_row_count(
     translate_node_call(
         program,
         None,
-        NodeOp::RowCount { clause },
+        NodeOp::LimitOffsetCheck { clause },
         std::iter::once(count),
         value_type(count, None, resolver)?,
         target_register,

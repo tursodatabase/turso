@@ -2705,7 +2705,7 @@ fn bind_insert_values(
                             // string when DQS is on and any other name is an error.
                             let mut no_tables = TableReferences::new(vec![], vec![]);
                             let value_scope = BindScope {
-                                completion: crate::translate::expr::Completion::ByCaller,
+                                completion: crate::translate::expr::FinishMode::ByCaller,
                                 ..*scope
                             };
                             // FIXME(pg-insert-row): PostgreSQL types the whole row before

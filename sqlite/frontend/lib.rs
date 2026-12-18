@@ -390,8 +390,8 @@ impl Dialect for SqliteDialect {
         false
     }
 
-    fn row_count_evaluation(&self) -> turso_core::dialect::RowCountEvaluation {
-        turso_core::dialect::RowCountEvaluation::MustBeInteger
+    fn limit_offset_evaluation(&self) -> turso_core::dialect::LimitOffsetEvaluation {
+        turso_core::dialect::LimitOffsetEvaluation::MustBeInteger
     }
 
     fn rejects_scalar_subquery_with_several_rows(&self) -> bool {

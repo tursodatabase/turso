@@ -16,9 +16,9 @@ pub use crate::translate::optimizer::constraints::BinaryExprSide;
 use crate::{ast, Result};
 
 pub use ast::typed::{
-    AssignKind, AssignTarget, CallKind, CallShape, CallTarget, ChosenCall, ExprPlace,
-    FunctionProperties, FunctionVolatility, KeyNeed, KeyOrder, OperatorFamily, ResultListUse,
-    SequenceFunction, Strategy, UnifyPlace,
+    AssignKind, AssignTarget, CallKind, CallResolution, CallSyntax, CallTarget, ExprClauseKind,
+    FunctionProperties, FunctionVolatility, KeyOrder, KeyRequirement, OperatorFamily,
+    ResultListUse, SequenceFunction, Strategy, UnifyKind,
 };
 
 /// A dialect's type system, returned by [super::Dialect::typer]. SQLite has none.
@@ -66,7 +66,7 @@ pub trait DialectTyper {
 
     /// The default sort order and equality of a type.
     /// Example: `ORDER BY price` on a numeric column sorts with numeric's `<`, not as text.
-    fn key_order(&self, ty: ast::ValueType, need: KeyNeed) -> Result<KeyOrder>;
+    fn key_order(&self, ty: ast::ValueType, need: KeyRequirement) -> Result<KeyOrder>;
 
     /// Whether a single-column PRIMARY KEY of this type can also be the table's rowid.
     /// Example: true for `id int4 PRIMARY KEY`, false for `id numeric PRIMARY KEY`.
@@ -226,9 +226,9 @@ pub trait StatementTyper {
     fn resolve_call(
         &mut self,
         call: &mut ast::Expr,
-        shape: CallShape,
+        shape: CallSyntax,
         context: &dyn ast::ColumnTypes,
-    ) -> Result<ChosenCall>;
+    ) -> Result<CallResolution>;
 
     /// Applies the rule of the clause that the expression is in (`place`).
     /// Example: PostgreSQL has no truthy values. `WHERE 't'` is cast to boolean and `WHERE 1`
@@ -236,7 +236,7 @@ pub trait StatementTyper {
     fn finish_expr(
         &mut self,
         expr: &mut ast::Expr,
-        place: ExprPlace,
+        place: ExprClauseKind,
         context: &dyn ast::ColumnTypes,
     ) -> Result<()>;
 
@@ -275,7 +275,7 @@ pub trait StatementTyper {
         &mut self,
         inputs: &mut [&mut ast::Expr],
         contexts: &[&dyn ast::ColumnTypes],
-        place: UnifyPlace,
+        place: UnifyKind,
     ) -> Result<ast::ValueType>;
 
     /// Applies the rules of a SELECT list or a RETURNING list.

@@ -3749,7 +3749,7 @@ impl PostgreSQLTranslator {
                 function,
                 range_func,
                 args,
-                CallShape {
+                CallSyntax {
                     arg_count: func_call.args.len(),
                     schema_qualified: func_call.funcname.len() > 1,
                     has_column_definition_list: !column_definitions.is_empty(),
@@ -7311,7 +7311,7 @@ const _: () = assert!(SELECT_LIST_FUNCTION.len() > 63);
 
 /// What a call of a function in FROM looks like, before its arguments are translated.
 #[derive(Clone, Copy)]
-struct CallShape {
+struct CallSyntax {
     arg_count: usize,
     schema_qualified: bool,
     has_column_definition_list: bool,
@@ -7324,7 +7324,7 @@ struct RewrittenFunction {
     /// The name of the engine's table function, in the main schema.
     engine_name: &'static str,
     /// Refuses a call that PostgreSQL refuses for this function.
-    check_call: fn(CallShape) -> Result<(), ParseError>,
+    check_call: fn(CallSyntax) -> Result<(), ParseError>,
     /// The column of the engine's table function that holds each column of the result,
     /// and the name PostgreSQL gives that column, for a call with this many arguments.
     columns: fn(usize) -> Vec<(ast::Expr, String)>,
@@ -7477,7 +7477,7 @@ fn translate_rewritten_function(
     function: &RewrittenFunction,
     range_func: &pg_query::protobuf::RangeFunction,
     args: Vec<Box<ast::Expr>>,
-    call: CallShape,
+    call: CallSyntax,
 ) -> Result<ast::SelectTable, ParseError> {
     (function.check_call)(call)?;
     // FIXME(pg-catalog): The engine's generate_series reads an interval as a step

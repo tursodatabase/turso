@@ -3940,7 +3940,7 @@ mod typing {
                     count_call(&self.calls, "sql_value");
                     Ok(text_value("today"))
                 }
-                NodeOp::RowCount { clause } => {
+                NodeOp::LimitOffsetCheck { clause } => {
                     count_call(&self.calls, clause);
                     if !matches!(values[0], Value::Null) && int(values[0]) < 0 {
                         return Err(dialect_error("2201W", format!("negative {clause}")));
@@ -4132,9 +4132,9 @@ mod typing {
             "typing-test"
         }
 
-        // The typer's function tests each count (NodeOp::RowCount).
-        fn row_count_evaluation(&self) -> turso_core::dialect::RowCountEvaluation {
-            turso_core::dialect::RowCountEvaluation::ByDialect
+        // The typer's function tests each count (NodeOp::LimitOffsetCheck).
+        fn limit_offset_evaluation(&self) -> turso_core::dialect::LimitOffsetEvaluation {
+            turso_core::dialect::LimitOffsetEvaluation::ByDialect
         }
 
         fn typer<'a>(
@@ -4306,7 +4306,7 @@ mod typing {
             }
         }
 
-        fn key_order(&self, ty: ValueType, need: KeyNeed) -> Result<KeyOrder> {
+        fn key_order(&self, ty: ValueType, need: KeyRequirement) -> Result<KeyOrder> {
             let (family, equal, less, compare) = match ty.ty.id {
                 INT => (INT_FAMILY, INT_EQ.0, INT_LT.0, INT_CMP),
                 TEXT => (TEXT_FAMILY, TEXT_EQ.0, TEXT_LT.0, TEXT_CMP),
@@ -4316,15 +4316,15 @@ mod typing {
                     return Err(type_error(format!(
                         "could not identify an {} operator for type {}",
                         match need {
-                            KeyNeed::Order => "ordering",
-                            KeyNeed::Equality | KeyNeed::RecursiveUnion => "equality",
+                            KeyRequirement::Order => "ordering",
+                            KeyRequirement::Equality | KeyRequirement::RecursiveUnion => "equality",
                         },
                         type_name(other)
                     )))
                 }
             };
             // ABSINT has no hash function.
-            if need == KeyNeed::RecursiveUnion && ty.ty.id == ABS {
+            if need == KeyRequirement::RecursiveUnion && ty.ty.id == ABS {
                 return Err(type_error(
                     "could not implement recursive UNION".to_string(),
                 ));
@@ -4385,7 +4385,7 @@ mod typing {
             if key.ty.id != key_type {
                 return Ok(None);
             }
-            let order = self.key_order(key, KeyNeed::Order)?;
+            let order = self.key_order(key, KeyRequirement::Order)?;
             if order.collation != input_collation {
                 return Ok(None);
             }
@@ -4470,7 +4470,7 @@ mod typing {
                             multidims,
                         } => element_type(ty) == Some(element) && !multidims,
                         NodeOp::Row { ty } => ty == RECORD,
-                        NodeOp::RowNullTest { .. } | NodeOp::RowCount { .. } => true,
+                        NodeOp::RowNullTest { .. } | NodeOp::LimitOffsetCheck { .. } => true,
                         NodeOp::SqlValue { function, .. } => {
                             function == ast::SqlValueFunction::CurrentDate
                         }
@@ -5311,9 +5311,9 @@ mod typing {
         fn resolve_call(
             &mut self,
             call: &mut Expr,
-            shape: CallShape,
+            shape: CallSyntax,
             context: &dyn ColumnTypes,
-        ) -> Result<ChosenCall> {
+        ) -> Result<CallResolution> {
             let name = match &*call {
                 Expr::FunctionCall { name, .. } | Expr::FunctionCallStar { name, .. } => {
                     name.as_str().to_lowercase()
@@ -5345,7 +5345,7 @@ mod typing {
                 },
             ));
             // A call with OVER is a window call, even for an aggregate function.
-            let chosen = |function, kind, result| ChosenCall {
+            let chosen = |function, kind, result| CallResolution {
                 target: CallTarget::Function(function),
                 kind: if shape.over { CallKind::Window } else { kind },
                 result: plain(result),
@@ -5381,7 +5381,7 @@ mod typing {
             if let Some((node, result)) = self.special_call(&name, &types, call, context)? {
                 *call = typed(node);
                 // A cast in call form: the name is the type name. It calls no function.
-                return Ok(ChosenCall {
+                return Ok(CallResolution {
                     target: CallTarget::Cast(result),
                     kind: CallKind::Scalar,
                     result: plain(result),
@@ -5431,13 +5431,13 @@ mod typing {
         fn finish_expr(
             &mut self,
             expr: &mut Expr,
-            place: ExprPlace,
+            place: ExprClauseKind,
             context: &dyn ColumnTypes,
         ) -> Result<()> {
             self.log(format!("finish {place:?}"));
             let wanted = match place {
-                ExprPlace::Condition { clause } => Some((BOOL, clause)),
-                ExprPlace::RowCount { clause } => Some((INT, clause)),
+                ExprClauseKind::Condition { clause } => Some((BOOL, clause)),
+                ExprClauseKind::LimitOffset { clause } => Some((INT, clause)),
                 _ => None,
             };
             if let Some((wanted, clause)) = wanted {
@@ -5449,7 +5449,7 @@ mod typing {
                         type_name(ty)
                     )));
                 }
-            } else if matches!(place, ExprPlace::SortOrGroup) {
+            } else if matches!(place, ExprClauseKind::SortOrGroup) {
                 self.settle(expr, TEXT, context);
             }
             Ok(())
@@ -5546,7 +5546,7 @@ mod typing {
             &mut self,
             inputs: &mut [&mut Expr],
             contexts: &[&dyn ColumnTypes],
-            place: UnifyPlace,
+            place: UnifyKind,
         ) -> Result<ValueType> {
             assert_eq!(inputs.len(), contexts.len());
             let types: Vec<TypeId> = inputs
@@ -5781,7 +5781,7 @@ fn typer_types_each_node_after_its_children_and_completes_each_clause() {
     );
     check(
         "SELECT b, count(*) FROM t WHERE a < 3 GROUP BY b HAVING count(*) = 1 ORDER BY b LIMIT 1 OFFSET 2",
-        &["type_node Column", "call count(*)", "finish Result", "type_node Column", "type_node Literal", "type_node Binary", "finish Condition { clause: \"WHERE\" }", "call count(*)", "finish Result", "type_node Literal", "type_node Binary", "finish Condition { clause: \"HAVING\" }", "type_node Column", "finish SortOrGroup", "type_node Column", "finish SortOrGroup", "type_node Literal", "finish RowCount { clause: \"LIMIT\" }", "type_node Literal", "finish RowCount { clause: \"OFFSET\" }", "finish Result", "finish Result", "finish_result_list Query 2", "finish_statement"],
+        &["type_node Column", "call count(*)", "finish Result", "type_node Column", "type_node Literal", "type_node Binary", "finish Condition { clause: \"WHERE\" }", "call count(*)", "finish Result", "type_node Literal", "type_node Binary", "finish Condition { clause: \"HAVING\" }", "type_node Column", "finish SortOrGroup", "type_node Column", "finish SortOrGroup", "type_node Literal", "finish LimitOffset { clause: \"LIMIT\" }", "type_node Literal", "finish RowCount { clause: \"OFFSET\" }", "finish Result", "finish Result", "finish_result_list Query 2", "finish_statement"],
         None,
     );
     check(
@@ -5789,7 +5789,7 @@ fn typer_types_each_node_after_its_children_and_completes_each_clause() {
         &[
             "type_node Column",
             "type_node Literal",
-            "finish RowCount { clause: \"LIMIT\" }",
+            "finish LimitOffset { clause: \"LIMIT\" }",
             "finish Result",
             "finish_result_list Query 1",
             "finish_statement",
@@ -6691,7 +6691,7 @@ fn typer_types_subqueries_in_every_clause() {
             "finish Result",
             "finish_result_list Query 1",
             "type_node SubqueryResult",
-            "finish RowCount { clause: \"LIMIT\" }",
+            "finish LimitOffset { clause: \"LIMIT\" }",
             "finish Result",
             "finish_result_list Query 1",
             "finish_statement",

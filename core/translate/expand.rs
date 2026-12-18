@@ -939,7 +939,7 @@ pub(super) fn typed_using_equality(
         typing.unify(
             &mut [&mut left, &mut right],
             &[tables, tables],
-            crate::dialect::UnifyPlace::JoinUsing,
+            crate::dialect::UnifyKind::JoinUsing,
         )?;
         is_column(&left) && is_column(&right)
     };
@@ -958,7 +958,7 @@ pub(super) fn typed_using_equality(
     typing.type_node(&mut equality, tables)?;
     typing.finish_expr(
         &mut equality,
-        crate::dialect::ExprPlace::Condition {
+        crate::dialect::ExprClauseKind::Condition {
             clause: "JOIN/USING",
         },
         tables,
@@ -1296,7 +1296,7 @@ fn parse_function_table(
     let arguments_query = QueryBindContext::default();
     let argument_scope = BindScope {
         query: Some(&arguments_query),
-        completion: crate::translate::expr::Completion::ByCaller,
+        completion: crate::translate::expr::FinishMode::ByCaller,
         ..*from_scope
     };
     let mut call = Expr::FunctionCall {
@@ -1329,7 +1329,7 @@ fn parse_function_table(
             "a subquery in an argument of a function in FROM is not supported".to_string(),
         ));
     }
-    let shape = crate::dialect::CallShape {
+    let shape = crate::dialect::CallSyntax {
         star: false,
         distinct: false,
         ordered: false,
@@ -1361,7 +1361,7 @@ fn parse_function_table(
 #[expect(clippy::too_many_arguments)]
 pub(super) fn function_scan_table(
     call: Expr,
-    chosen: &crate::dialect::ChosenCall,
+    chosen: &crate::dialect::CallResolution,
     name: &str,
     alias_name: Option<String>,
     columns: Option<&ast::TableCallColumns>,
@@ -1407,7 +1407,11 @@ pub(super) fn function_scan_table(
             }
         }
     };
-    typing.finish_expr(&mut call, crate::dialect::ExprPlace::FromFunction, tables)?;
+    typing.finish_expr(
+        &mut call,
+        crate::dialect::ExprClauseKind::FromFunction,
+        tables,
+    )?;
     let (table_name, named_columns) =
         typing.function_columns(&call, name, alias_name.as_deref(), columns, tables)?;
     let Expr::Typed(call) = call else {

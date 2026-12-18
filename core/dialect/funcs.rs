@@ -151,7 +151,7 @@ pub enum NodeOp {
         ty: ast::DialectType,
     },
     /// Checks a LIMIT or OFFSET value. Returns a non-negative count, or NULL for no limit.
-    RowCount { clause: &'static str },
+    LimitOffsetCheck { clause: &'static str },
     /// [ast::Typed::Relabel] to `ty`. See [super::DialectTyper::relabel_changes_stored_form].
     Relabel { ty: ast::TypeId },
     /// Fails when the value of an [ast::Typed::CoerceToDomain] is NULL.
