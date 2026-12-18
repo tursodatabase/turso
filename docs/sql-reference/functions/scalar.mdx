@@ -183,6 +183,10 @@ Returns a formatted string using printf-style format specifiers. `printf` is an 
 | `%g` | General floating-point (shortest representation) |
 | `%%` | Literal percent sign |
 
+The `l` and `ll` length modifiers do not change the size of SQL integer values, which are already 64-bit.
+The `h` and `hh` modifiers are unsupported. An unsupported conversion stops formatting and returns
+the text produced so far, or `NULL` if no text or conversion has been processed.
+
 ```sql
 SELECT format('Hello, %s! You are #%d.', 'Alice', 1);
 -- 'Hello, Alice! You are #1.'
