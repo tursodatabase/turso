@@ -178,9 +178,13 @@ fn a_function_row_that_disagrees_with_its_statement_is_corrupt() {
     }
 }
 
-/// tursopg defines only trigger functions in PL/pgSQL, so a row of the
-/// functions table whose statement is another function in PL/pgSQL is
-/// damaged: the call fails with an error.
+/// CREATE FUNCTION refuses a PL/pgSQL function that is not a trigger
+/// function. Thus, only a damaged database can contain this type of
+/// function. The test makes a damaged database. First, the test creates an
+/// SQL function. Then the test replaces the statement of this function in
+/// `__turso_internal_functions` with the statement of a PL/pgSQL function
+/// that returns int. When the database opens again, a call of the function
+/// fails with the error for a damaged row.
 #[test]
 fn a_function_row_with_a_statement_in_plpgsql_is_corrupt() {
     let db = TempDatabase::builder().build();
