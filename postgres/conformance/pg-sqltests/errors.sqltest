@@ -161,14 +161,11 @@ expect {
     2
 }
 
-@compat-gap "syntax:create-function"
 test error-unsupported-function-cost-with-underscores {
     CREATE FUNCTION f() RETURNS int LANGUAGE sql COST 1_000.5 AS 'SELECT 1';
 }
 expect {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @compat-gap "syntax:select-into"
 test error-unsupported-select-into-in-a-set-operation {

@@ -778,6 +778,42 @@ expect {
     10
 }
 
+# PostgreSQL reads a floating-point COST up to the first underscore.
+test cost-function-with-digit-separators {
+    CREATE FUNCTION one() RETURNS int COST 1_000.5 AS $$ SELECT 1 $$ LANGUAGE sql;
+    SELECT one(), procost FROM pg_proc WHERE proname = 'one';
+}
+expect {
+    1|1
+}
+
+# The parser stores integers outside the int4 range as float tokens.
+test hexadecimal-function-cost {
+    CREATE FUNCTION one() RETURNS int COST 0x10000000000 AS $$ SELECT 1 $$ LANGUAGE sql;
+    CREATE FUNCTION two() RETURNS int COST 0x1_0000_0000 AS $$ SELECT 2 $$ LANGUAGE sql;
+    SELECT proname, procost::bigint FROM pg_proc WHERE proname IN ('one', 'two') ORDER BY proname;
+}
+expect {
+    one|1099511627776
+    two|1
+}
+
+test octal-function-cost {
+    CREATE FUNCTION one() RETURNS int COST 0o77777777777777 AS $$ SELECT 1 $$ LANGUAGE sql;
+}
+@sqlstate 22023
+expect error {
+    COST must be positive
+}
+
+test binary-function-rows {
+    CREATE FUNCTION one() RETURNS SETOF int ROWS 0b11111111111111111111111111111111 AS $$ SELECT 1 $$ LANGUAGE sql;
+}
+@sqlstate 22023
+expect error {
+    ROWS must be positive
+}
+
 test zero-cost-function {
     CREATE FUNCTION one() RETURNS int COST 0 AS $$ SELECT 1 $$ LANGUAGE sql;
 }
@@ -802,6 +838,14 @@ expect @tursopg error {
 
 test zero-rows-function {
     CREATE FUNCTION two_rows() RETURNS SETOF int ROWS 0 AS $$ VALUES (1), (2) $$ LANGUAGE sql;
+}
+@sqlstate 22023
+expect error {
+    ROWS must be positive
+}
+
+test rows-function-with-digit-separators {
+    CREATE FUNCTION one() RETURNS SETOF int ROWS 0_1.5 AS $$ SELECT 1 $$ LANGUAGE sql;
 }
 @sqlstate 22023
 expect error {
