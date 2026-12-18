@@ -1,15 +1,13 @@
 use super::consolidate::{consolidate_delta, ConsolidatedDelta};
 use super::members::emit_exact_value_record;
 use super::operator_table_and_index;
-use super::output::{DeltaSource, EmittedNodeOutput, NodeOutput};
-use super::plan::OperatorStateDef;
+use super::output::{DeltaSource, EmittedNodeOutput, MaintenanceNode, NodeOutput};
 use super::source::materialize_delta_source;
 use super::stream::{
     btree_arrangement, open_ephemeral_delta, ArrangementHandle, ArrangementIdentityColumn,
     DeltaIdentity, EphemeralDelta,
 };
 use super::MaintenanceInput;
-use crate::incremental::dag;
 use crate::schema::Schema;
 use crate::translate::collate::CollationSeq;
 use crate::turso_assert;
@@ -25,7 +23,6 @@ use crate::{LimboError, Result};
 /// can compose binding-rowid tuples without losing provenance. A terminal
 /// arrangement publishes its own rowid to satisfy the materialized-view sink's
 /// one-rowid contract.
-#[allow(clippy::too_many_arguments)]
 fn emit_output_arrangement(
     program: &mut ProgramBuilder,
     view_name: &str,
@@ -388,7 +385,7 @@ fn emit_output_arrangement(
         constraint_info: None,
         err_code: crate::error::SQLITE_ERROR,
         description: format!("materialized view {view_name} output arrangement is corrupted"),
-        on_error: None,
+        on_error: crate::vdbe::insn::HaltAction::ABORT,
         description_reg: None,
     });
     program.preassign_label_to_next_insn(end_label);
@@ -430,16 +427,16 @@ fn emit_output_arrangement(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn publish_node_output(
     program: &mut ProgramBuilder,
-    view_name: &str,
-    node_id: dag::NodeId,
+    node: MaintenanceNode,
     output: EmittedNodeOutput,
     maintenance_input: MaintenanceInput,
-    operator_state: &OperatorStateDef,
     schema: &Schema,
 ) -> Result<NodeOutput> {
+    let view_name = node.view_name;
+    let node_id = node.id();
+    let operator_state = node.state;
     let (delta, native_arrangement) = output.into_parts();
     let Some(arrangement_def) = &operator_state.arrangement_table else {
         return NodeOutput::new(node_id, delta, native_arrangement, &operator_state.output);

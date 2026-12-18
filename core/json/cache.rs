@@ -104,7 +104,7 @@ impl JsonCache {
     }
 
     #[cfg(test)]
-    pub fn lookup(
+    fn lookup(
         &mut self,
         key: impl AsValueRef,
     ) -> std::result::Result<Option<Jsonb>, TryReserveError> {
@@ -183,11 +183,15 @@ fn copy_key(stored: &mut Value, key: ValueRef) -> std::result::Result<(), TryRes
     Ok(())
 }
 
+/// The JSON documents and paths that the JSON functions of a statement
+/// parsed. Each statement has one, but most statements call no JSON function,
+/// so each cache is boxed when it is first used and the cell itself stays
+/// small.
 #[derive(Debug)]
 pub struct JsonCacheCell {
-    inner: UnsafeCell<Option<JsonCache>>,
+    inner: UnsafeCell<Option<Box<JsonCache>>>,
     accessed: Cell<bool>,
-    paths: RefCell<PathCache>,
+    paths: RefCell<Option<Box<PathCache>>>,
 }
 
 /// Parsed JSON paths, by their text and mode. A statement usually gives the
@@ -251,7 +255,7 @@ impl JsonCacheCell {
         Self {
             inner: UnsafeCell::new(None),
             accessed: Cell::new(false),
-            paths: RefCell::new(PathCache::default()),
+            paths: RefCell::new(None),
         }
     }
 
@@ -259,6 +263,7 @@ impl JsonCacheCell {
     /// mode `strict`. A path in the cache is not parsed again.
     pub fn path<'t>(&self, text: &'t str, strict: bool) -> crate::Result<CachedJsonPath<'t>> {
         let mut paths = self.paths.borrow_mut();
+        let paths = paths.get_or_insert_with(Box::default);
         if let Some(cached) = paths
             .entries
             .iter()
@@ -295,7 +300,7 @@ impl JsonCacheCell {
     /// Whether the cache holds a document. A JSON function that converts its
     /// argument through the cache fills it, so after the first call the cache
     /// holds documents until the statement resets.
-    pub fn has_documents(&self) -> bool {
+    pub(super) fn has_documents(&self) -> bool {
         let _guard = self.access_guard();
         // SAFETY: the access guard makes a second access to the cache panic
         // while this reference lives.
@@ -310,13 +315,13 @@ impl JsonCacheCell {
     }
 
     #[cfg(test)]
-    pub fn lookup(&self, key: impl AsValueRef) -> Option<Jsonb> {
+    fn lookup(&self, key: impl AsValueRef) -> Option<Jsonb> {
         let _guard = self.access_guard();
 
         unsafe {
             let cache_ptr = self.inner.get();
             if (*cache_ptr).is_none() {
-                *cache_ptr = Some(JsonCache::new());
+                *cache_ptr = Some(Box::new(JsonCache::new()));
             }
 
             if let Some(cache) = &mut (*cache_ptr) {
@@ -333,7 +338,7 @@ impl JsonCacheCell {
     /// has one. The document is not copied, so this is for a caller that only
     /// reads it.
     #[inline]
-    pub fn with_jsonb<R>(
+    pub(super) fn with_jsonb<R>(
         &self,
         key: impl AsValueRef,
         convert: impl FnOnce(ValueRef, &mut Jsonb) -> crate::Result<()>,
@@ -343,7 +348,8 @@ impl JsonCacheCell {
         let _guard = self.access_guard();
         // SAFETY: the access guard makes a second access to the cache panic
         // while this reference lives, also from `convert` or `read`.
-        let cache = unsafe { (*self.inner.get()).get_or_insert_with(JsonCache::new) };
+        let cache =
+            unsafe { (*self.inner.get()).get_or_insert_with(|| Box::new(JsonCache::new())) };
         let id = match cache.find(key) {
             Some(id) => id,
             None => cache.insert_with(key, convert)?,
@@ -367,7 +373,8 @@ impl JsonCacheCell {
         let _guard = self.access_guard();
         // SAFETY: the access guard makes a second access to the cache panic
         // while this reference lives, also from `value`.
-        let cache = unsafe { (*self.inner.get()).get_or_insert_with(JsonCache::new) };
+        let cache =
+            unsafe { (*self.inner.get()).get_or_insert_with(|| Box::new(JsonCache::new())) };
         if let Some(id) = cache.find(key) {
             return Ok(cache.entry(id).try_clone()?);
         }

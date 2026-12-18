@@ -462,15 +462,11 @@ expect @tursopg error {}
 
 # C-42: ::text cast of each type
 @setup t_b_n_ts_j_jb_arr_u_with_rows
-@compat-gap "cast:_text -> text"
 test text-cast-of-each-type {
     SELECT b::text, n::text, ts::text, jb::text, arr::text, u::text FROM t;
 }
 expect {
     true|1.50|2026-10-08 12:00:00+00|{"y": 2}|{a}|a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
-}
-expect @tursopg {
-    true|1.50|2026-10-08 12:00:00+00|{"y": 2}|a|a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
 }
 
 # C-43: result column type of bool comparison via pg_typeof
@@ -485,20 +481,7 @@ expect {
 @sqlstate 42883
 expect @tursopg error {}
 
-# C-44: row_to_json of whole row
-@setup t_b_n_ts_j_jb_arr_u_with_rows
-@compat-gap "function:row_to_json"
-test row-to-json-of-whole-row {
-    SELECT row_to_json(t) FROM t;
-}
-expect {
-    {"b":true,"n":1.50,"ts":"2026-10-08T12:00:00+00:00","j":{"x": 1},"jb":{"y": 2},"arr":["a"],"u":"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"}
-}
-@sqlstate 42703
-expect @tursopg error {}
-
 # C-45: text[] output of an element with a newline
-@compat-gap "type:_text"
 test text-output-of-an-element-with-a-newline {
     CREATE TABLE t (v text[]);
     INSERT INTO t VALUES ('{"a
@@ -509,14 +492,7 @@ expect {
     {"a
     b"}|t
 }
-expect @tursopg {
-    {"a\nb"}|t
-}
 
-# json_object(key, value) with two arguments is a SQLite function. PostgreSQL
-# has no such function and errors. tursopg runs SQLite's function and writes the
-# timestamptz as the number it is stored as.
-@compat-gap "function:json_object"
 test json-object-two-arguments-of-timestamptz {
     CREATE TABLE t (ts timestamptz);
     INSERT INTO t VALUES ('2026-10-08 12:00:00.123456+00');
@@ -524,9 +500,6 @@ test json-object-two-arguments-of-timestamptz {
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    {"ts":844776000123456}
-}
 
 # json_group_array is a SQLite aggregate. PostgreSQL has no such function and
 # errors. tursopg runs SQLite's aggregate and writes the timestamptz as the

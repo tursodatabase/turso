@@ -193,7 +193,7 @@ fn fail_rolls_back_base_rows_when_index_method_preparation_fails() {
         Arc::new(SqliteDialect),
     )
     .unwrap();
-    db.builtin_syms.write().index_methods.insert(
+    std::sync::Arc::make_mut(&mut db.builtin_syms.write().index_methods).insert(
         "failing_prepare".to_string(),
         Arc::new(FailingPrepareIndexMethod),
     );
@@ -394,15 +394,8 @@ impl NoPumpInsideStepIo {
 }
 
 #[cfg(any(feature = "fts", feature = "io_memory_yield"))]
-impl turso_core::Clock for NoPumpInsideStepIo {
-    fn current_time_monotonic(&self) -> turso_core::MonotonicInstant {
-        self.inner.current_time_monotonic()
-    }
-
-    fn current_time_wall_clock(&self) -> turso_core::WallClockInstant {
-        self.inner.current_time_wall_clock()
-    }
-}
+#[turso_macros::delegate(to = *self.inner)]
+impl turso_core::Clock for NoPumpInsideStepIo {}
 
 #[cfg(any(feature = "fts", feature = "io_memory_yield"))]
 impl turso_core::IO for NoPumpInsideStepIo {
@@ -2671,7 +2664,7 @@ unsafe extern "C" fn keepalive_finalize(
 }
 
 fn register_keepalive_aggregate(conn: &Arc<Connection>) {
-    conn.syms.write().functions.insert(
+    std::sync::Arc::make_mut(&mut conn.syms.write().functions).insert(
         "keepalive_agg".to_string(),
         Arc::new(
             turso_core::function::ExternalFunc::new_aggregate(

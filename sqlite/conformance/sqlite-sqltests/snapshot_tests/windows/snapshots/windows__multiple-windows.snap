@@ -168,7 +168,7 @@ addr  opcode           p1   p2   p3  p4                     p5  comment
  128    AggValue        0   52   53  sum                     0  accum=r[52] dest=r[53]
  129    ColumnRange     9    1   54  2                       0  r[54..55]=ephemeral(buffer_table_window_2).region..amount
  130    Column          9    0   56                          0  r[56]=ephemeral(buffer_table_window_2).department
- 131    ColumnRange     9    3   57  4                       0  r[57..60]=ephemeral(buffer_table_window_2).salary..column 6
+ 131    ColumnRange     9    3   57  4                       0  r[57..60]=ephemeral(buffer_table_window_2).salary..column7
  132    Gosub          64  158    0                          0
  133    Delete          9    0    0  buffer_table_window_2   0
  134    Next            9  136    0                          0
@@ -185,7 +185,7 @@ addr  opcode           p1   p2   p3  p4                     p5  comment
  145  AggValue          0   52   53  sum                     0  accum=r[52] dest=r[53]
  146  ColumnRange       9    1   54  2                       0  r[54..55]=ephemeral(buffer_table_window_2).region..amount
  147  Column            9    0   56                          0  r[56]=ephemeral(buffer_table_window_2).department
- 148  ColumnRange       9    3   57  4                       0  r[57..60]=ephemeral(buffer_table_window_2).salary..column 6
+ 148  ColumnRange       9    3   57  4                       0  r[57..60]=ephemeral(buffer_table_window_2).salary..column7
  149  Gosub            64  158    0                          0
  150  Delete            9    0    0  buffer_table_window_2   0
  151  Next              9  153    0                          0
@@ -244,7 +244,7 @@ addr  opcode           p1   p2   p3  p4                     p5  comment
  204    ColumnRange    14    2   89  4                       0  r[89..92]=ephemeral(buffer_table_window_1).department..name
  205    Column         14    1   93                          0  r[93]=ephemeral(buffer_table_window_1).amount
  206    Column         14    0   94                          0  r[94]=ephemeral(buffer_table_window_1).region
- 207    ColumnRange    14    6   95  2                       0  r[95..96]=ephemeral(buffer_table_window_1).column 6..column 7
+ 207    ColumnRange    14    6   95  2                       0  r[95..96]=ephemeral(buffer_table_window_1).column7..column8
  208    Gosub         101  229    0                          0
  209    Delete         14    0    0  buffer_table_window_1   0
  210    Next           14  211    0                          0
@@ -257,7 +257,7 @@ addr  opcode           p1   p2   p3  p4                     p5  comment
  217  ColumnRange      14    2   89  4                       0  r[89..92]=ephemeral(buffer_table_window_1).department..name
  218  Column           14    1   93                          0  r[93]=ephemeral(buffer_table_window_1).amount
  219  Column           14    0   94                          0  r[94]=ephemeral(buffer_table_window_1).region
- 220  ColumnRange      14    6   95  2                       0  r[95..96]=ephemeral(buffer_table_window_1).column 6..column 7
+ 220  ColumnRange      14    6   95  2                       0  r[95..96]=ephemeral(buffer_table_window_1).column7..column8
  221  Gosub           101  229    0                          0
  222  Delete           14    0    0  buffer_table_window_1   0
  223  Next             14  225    0                          0
@@ -314,7 +314,7 @@ addr  opcode           p1   p2   p3  p4                     p5  comment
  274    AggValue        0  123  124  row_number              0  accum=r[123] dest=r[124]
  275    ColumnRange    18    2  125  2                       0  r[125..126]=ephemeral(buffer_table_window_0).emp_id..name
  276    ColumnRange    18    0  127  2                       0  r[127..128]=ephemeral(buffer_table_window_0).department..salary
- 277    ColumnRange    18    4  129  5                       0  r[129..133]=ephemeral(buffer_table_window_0).amount..column 8
+ 277    ColumnRange    18    4  129  5                       0  r[129..133]=ephemeral(buffer_table_window_0).amount..column9
  278    Gosub         138  298    0                          0
  279    Delete         18    0    0  buffer_table_window_0   0
  280    Next           18  281    0                          0
@@ -326,7 +326,7 @@ addr  opcode           p1   p2   p3  p4                     p5  comment
  286  AggValue          0  123  124  row_number              0  accum=r[123] dest=r[124]
  287  ColumnRange      18    2  125  2                       0  r[125..126]=ephemeral(buffer_table_window_0).emp_id..name
  288  ColumnRange      18    0  127  2                       0  r[127..128]=ephemeral(buffer_table_window_0).department..salary
- 289  ColumnRange      18    4  129  5                       0  r[129..133]=ephemeral(buffer_table_window_0).amount..column 8
+ 289  ColumnRange      18    4  129  5                       0  r[129..133]=ephemeral(buffer_table_window_0).amount..column9
  290  Gosub           138  298    0                          0
  291  Delete           18    0    0  buffer_table_window_0   0
  292  Next             18  294    0                          0

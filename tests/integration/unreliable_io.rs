@@ -21,11 +21,13 @@
 //!   subset of the target file's unsynced writes survives and all other
 //!   files keep only their durable bytes — also a legal outcome, because
 //!   the kernel may write back some dirty pages while others never reach
-//!   the platter.
+//!   the platter. [`CrashSnapshot::image_keeping`] builds the image for any
+//!   other subset.
 //!
 //! To reopen a database on a materialized post-crash image, write each
 //! file's bytes to disk and open with the regular platform IO.
-//! [`UnreliableIo::crash_now_and_recover`] does this for the strictest outcome.
+//! [`UnreliableIo::crash_now_and_recover`] does this for the strictest
+//! outcome, and [`UnreliableIo::recover_image`] for any image.
 //!
 //! Other kinds of storage misbehavior tests need — injected write or fsync
 //! errors, reordered writeback — belong in this module too.
@@ -34,8 +36,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use turso_core::{
-    io::FileSyncType, Buffer, Clock, Completion, ConnectOpts, Connection, Database, File,
-    MonotonicInstant, OpenFlags, PlatformIO, SessionRole, WallClockInstant, IO,
+    io::FileSyncType, Buffer, Clock, Completion, CompletionError, ConnectOpts, Connection,
+    Database, DatabaseOpts, EncryptionKey, EncryptionOpts, File, LimboError, OpenFlags,
+    OpenOptions, PlatformIO, SessionRole, IO,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -48,18 +51,20 @@ enum UnsyncedOp {
 impl UnsyncedOp {
     fn apply(&self, image: &mut Vec<u8>) {
         match self {
-            UnsyncedOp::Write { pos, data } => {
-                let end = pos + data.len();
-                if image.len() < end {
-                    image.resize(end, 0);
-                }
-                image[*pos..end].copy_from_slice(data);
-            }
+            UnsyncedOp::Write { pos, data } => write_at(image, *pos, data),
             UnsyncedOp::Truncate { len } => {
                 image.resize(*len, 0);
             }
         }
     }
+}
+
+fn write_at(image: &mut Vec<u8>, pos: usize, data: &[u8]) {
+    let end = pos + data.len();
+    if image.len() < end {
+        image.resize(end, 0);
+    }
+    image[pos..end].copy_from_slice(data);
 }
 
 #[derive(Default)]
@@ -80,12 +85,91 @@ impl FileShadow {
 
 /// The captured post-crash disk state.
 pub struct CrashSnapshot {
-    /// Per-file disk image at the crash point.
+    /// Per-file disk image at the crash point, with every second unsynced
+    /// write to the crash-target file on disk.
     pub files: HashMap<String, Vec<u8>>,
     /// Unsynced writes to the crash-target file that made it to disk.
     pub writes_persisted: usize,
     /// Unsynced writes to the crash-target file that were lost.
     pub writes_dropped: usize,
+    /// The durable bytes of each file at the crash point.
+    durable: HashMap<String, Vec<u8>>,
+    crash_path: String,
+    /// The unsynced writes to the crash-target file, in submission order.
+    unsynced_writes: Vec<UnsyncedWrite>,
+}
+
+/// An unsynced write to the crash-target file of a [CrashSnapshot].
+pub(crate) struct UnsyncedWrite {
+    pub(crate) pos: usize,
+    pub(crate) data: Vec<u8>,
+}
+
+impl UnsyncedWrite {
+    pub(crate) fn range(&self) -> std::ops::Range<usize> {
+        self.pos..self.pos + self.data.len()
+    }
+}
+
+impl CrashSnapshot {
+    /// The unsynced writes to the crash-target file, in submission order.
+    pub(crate) fn unsynced_writes(&self) -> &[UnsyncedWrite] {
+        &self.unsynced_writes
+    }
+
+    /// Splits each unsynced write to the crash-target file at the file
+    /// offsets `first_boundary + k * boundary_step`, for example at WAL frame
+    /// boundaries, so that an image can keep a part of one write: storage can
+    /// persist a part of a write and lose the rest. `files` and the write
+    /// counts then describe the split writes.
+    pub(crate) fn split_unsynced_writes(&mut self, first_boundary: usize, boundary_step: usize) {
+        assert!(boundary_step > 0, "the boundary step must not be zero");
+        let mut split = Vec::with_capacity(self.unsynced_writes.len());
+        for UnsyncedWrite { pos, data } in std::mem::take(&mut self.unsynced_writes) {
+            let mut start = 0;
+            while start < data.len() {
+                let piece_pos = pos + start;
+                let next_boundary = if piece_pos < first_boundary {
+                    first_boundary
+                } else {
+                    first_boundary
+                        + ((piece_pos - first_boundary) / boundary_step + 1) * boundary_step
+                };
+                let end = (next_boundary - pos).min(data.len());
+                split.push(UnsyncedWrite {
+                    pos: piece_pos,
+                    data: data[start..end].to_vec(),
+                });
+                start = end;
+            }
+        }
+        self.unsynced_writes = split;
+        self.keep_every_second_write();
+    }
+
+    /// The disk image when, of the unsynced writes to the crash-target file,
+    /// exactly those whose index `keep` accepts reached the disk. Power loss
+    /// during the fsync can leave any such subset, because the kernel writes
+    /// back dirty pages in any order.
+    pub(crate) fn image_keeping(
+        &self,
+        mut keep: impl FnMut(usize) -> bool,
+    ) -> HashMap<String, Vec<u8>> {
+        let mut images = self.durable.clone();
+        let image = images.entry(self.crash_path.clone()).or_default();
+        for (index, write) in self.unsynced_writes.iter().enumerate() {
+            if keep(index) {
+                write_at(image, write.pos, &write.data);
+            }
+        }
+        images
+    }
+
+    fn keep_every_second_write(&mut self) {
+        self.files = self.image_keeping(|index| index % 2 == 0);
+        self.writes_persisted = self.unsynced_writes.len().div_ceil(2);
+        self.writes_dropped = self.unsynced_writes.len() / 2;
+    }
 }
 
 struct UnreliableIoState {
@@ -94,41 +178,64 @@ struct UnreliableIoState {
     /// simulated power-loss point.
     armed_path: Mutex<Option<String>>,
     snapshot: Mutex<Option<CrashSnapshot>>,
+    /// When set, the next fsync of this file fails or is aborted and makes
+    /// none of its writes durable.
+    failing_sync: Mutex<Option<(String, SyncFailure)>>,
+    /// The fsync that the next `step` fails and its error, for
+    /// [`SyncFailure::Deferred`] and [`SyncFailure::Aborted`].
+    deferred_sync_failure: Mutex<Option<(Completion, CompletionError)>>,
+}
+
+/// How an injected fsync failure reaches the caller.
+#[derive(Clone, Copy, Debug)]
+pub enum SyncFailure {
+    /// The fsync fails its completion before `File::sync` returns.
+    Completion,
+    /// The fsync fails its completion at the next `IO::step`, as with io_uring.
+    Deferred,
+    /// The fsync completion is aborted at the next `IO::step`, as when
+    /// `IO::cancel` runs before the fsync reports a result.
+    Aborted,
+    /// `File::sync` returns the error, as with UnixIO, WindowsIO and GenericIO.
+    Returned,
+    /// `File::sync` returns an error that is not an I/O error, as with a VFS
+    /// extension.
+    ReturnedByVfs,
 }
 
 impl UnreliableIoState {
     /// Builds the post-crash disk image: durable bytes everywhere, plus an
     /// alternating subset of the unsynced writes to the crash-target file
     /// (torn writeback), and none of the unsynced writes to any other file.
+    /// Unsynced truncates of the crash-target file are lost too.
     fn build_crash_snapshot(&self, crash_path: &str) -> CrashSnapshot {
         let files = self.files.lock().unwrap();
-        let mut images = HashMap::new();
-        let mut persisted = 0usize;
-        let mut dropped = 0usize;
+        let mut durable = HashMap::new();
+        let mut unsynced_writes = Vec::new();
         for (path, shadow) in files.iter() {
             let shadow = shadow.lock().unwrap();
-            let mut image = shadow.durable.clone();
+            durable.insert(path.clone(), shadow.durable.clone());
             if path == crash_path {
-                let mut write_idx = 0usize;
                 for op in &shadow.unsynced {
-                    if matches!(op, UnsyncedOp::Write { .. }) {
-                        if write_idx % 2 == 0 {
-                            op.apply(&mut image);
-                            persisted += 1;
-                        } else {
-                            dropped += 1;
-                        }
-                        write_idx += 1;
+                    if let UnsyncedOp::Write { pos, data } = op {
+                        unsynced_writes.push(UnsyncedWrite {
+                            pos: *pos,
+                            data: data.clone(),
+                        });
                     }
                 }
             }
-            images.insert(path.clone(), image);
         }
-        CrashSnapshot {
-            files: images,
-            writes_persisted: persisted,
-            writes_dropped: dropped,
-        }
+        let mut snapshot = CrashSnapshot {
+            files: HashMap::new(),
+            writes_persisted: 0,
+            writes_dropped: 0,
+            durable,
+            crash_path: crash_path.to_string(),
+            unsynced_writes,
+        };
+        snapshot.keep_every_second_write();
+        snapshot
     }
 }
 
@@ -151,6 +258,8 @@ impl UnreliableIo {
                 files: Mutex::new(HashMap::new()),
                 armed_path: Mutex::new(None),
                 snapshot: Mutex::new(None),
+                failing_sync: Mutex::new(None),
+                deferred_sync_failure: Mutex::new(None),
             }),
         }
     }
@@ -169,6 +278,12 @@ impl UnreliableIo {
         *self.state.armed_path.lock().unwrap() = Some(path.to_string());
     }
 
+    /// Makes the next fsync of `path` fail as `failure` says. The fsync makes
+    /// none of the unsynced writes of the file durable.
+    pub fn fail_next_sync(&self, path: &str, failure: SyncFailure) {
+        *self.state.failing_sync.lock().unwrap() = Some((path.to_string(), failure));
+    }
+
     pub fn take_crash_snapshot(&self) -> Option<CrashSnapshot> {
         self.state.snapshot.lock().unwrap().take()
     }
@@ -181,7 +296,18 @@ impl UnreliableIo {
         &self,
         db_path_sim: &str,
     ) -> anyhow::Result<(tempfile::TempDir, Arc<Connection>)> {
-        let files = self.durable_files();
+        Self::recover_image(&self.durable_files(), db_path_sim, None)
+    }
+
+    /// Recovers the image `files` (for example [CrashSnapshot::files]) of the
+    /// database at `db_path_sim` with a fresh database, as
+    /// [Self::crash_now_and_recover] does. `encryption` opens an encrypted
+    /// database.
+    pub(crate) fn recover_image(
+        files: &HashMap<String, Vec<u8>>,
+        db_path_sim: &str,
+        encryption: Option<&EncryptionOpts>,
+    ) -> anyhow::Result<(tempfile::TempDir, Arc<Connection>)> {
         let dir = tempfile::TempDir::new()?;
         let db_path = dir.path().join("recovered.db");
         std::fs::write(
@@ -196,12 +322,21 @@ impl UnreliableIo {
                 std::fs::write(dir.path().join(format!("recovered.db{suffix}")), bytes)?;
             }
         }
-        let recovered_db = Database::open_file(
+        let mut options = OpenOptions::new(Arc::new(SqliteDialect));
+        let mut key = None;
+        if let Some(encryption) = encryption {
+            options = options
+                .db_opts(DatabaseOpts::new().with_encryption(true))
+                .encryption(Some(encryption.clone()));
+            key = Some(EncryptionKey::from_hex_string(&encryption.hexkey)?);
+        }
+        let recovered_db = Database::open(
             Arc::new(PlatformIO::new()?),
             db_path.to_str().unwrap(),
-            Arc::new(SqliteDialect),
+            options,
         )?;
-        let recovered = recovered_db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+        let recovered = recovered_db
+            .connect(ConnectOpts::new(SessionRole::Superuser).with_encryption_key(key))?;
         Ok((dir, recovered))
     }
 
@@ -228,14 +363,8 @@ impl UnreliableIo {
     }
 }
 
-impl Clock for UnreliableIo {
-    fn current_time_monotonic(&self) -> MonotonicInstant {
-        self.inner.current_time_monotonic()
-    }
-    fn current_time_wall_clock(&self) -> WallClockInstant {
-        self.inner.current_time_wall_clock()
-    }
-}
+#[turso_macros::delegate(to = *self.inner)]
+impl Clock for UnreliableIo {}
 
 impl IO for UnreliableIo {
     fn open_file(
@@ -267,6 +396,9 @@ impl IO for UnreliableIo {
     }
 
     fn step(&self) -> turso_core::Result<()> {
+        if let Some((c, err)) = self.state.deferred_sync_failure.lock().unwrap().take() {
+            c.error(err);
+        }
         self.inner.step()
     }
 
@@ -349,6 +481,32 @@ impl File for UnreliableFile {
     }
 
     fn sync(&self, c: Completion, sync_type: FileSyncType) -> turso_core::Result<Completion> {
+        {
+            let mut failing = self.state.failing_sync.lock().unwrap();
+            if let Some((_, failure)) = failing.take_if(|(path, _)| *path == self.path) {
+                let err =
+                    CompletionError::IOError(std::io::ErrorKind::Other, "injected fsync error");
+                return match failure {
+                    SyncFailure::Completion => {
+                        c.error(err);
+                        Ok(c)
+                    }
+                    SyncFailure::Deferred => {
+                        *self.state.deferred_sync_failure.lock().unwrap() = Some((c.clone(), err));
+                        Ok(c)
+                    }
+                    SyncFailure::Aborted => {
+                        *self.state.deferred_sync_failure.lock().unwrap() =
+                            Some((c.clone(), CompletionError::Aborted));
+                        Ok(c)
+                    }
+                    SyncFailure::Returned => Err(LimboError::CompletionError(err)),
+                    SyncFailure::ReturnedByVfs => {
+                        Err(LimboError::ExtensionError("sync failed".to_string()))
+                    }
+                };
+            }
+        }
         // Simulated power loss: crash while the armed file's fsync is in
         // flight, i.e. after its writes were submitted but before any of them
         // were made durable.

@@ -36,7 +36,6 @@ expect {
     2026-01-01 00:00:00+00|1
 }
 
-@compat-gap "function:to_char"
 @setup todo_schema
 test todos-formatted-date {
     SELECT id, to_char(created_at, 'YYYY-MM-DD HH24:MI') FROM todos ORDER BY id;
@@ -48,10 +47,7 @@ expect {
     4|2026-01-02 12:00
     5|2026-01-05 18:45
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "function:to_char"
 @setup todo_schema
 test todos-per-week {
     SELECT to_char(created_at, 'IYYY-IW') AS week, count(*) FROM todos GROUP BY 1 ORDER BY 1;
@@ -60,10 +56,7 @@ expect {
     2026-01|4
     2026-02|1
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "operator:timestamptz - timestamptz"
 @setup todo_schema
 test todos-average-completion-hours {
     SELECT round(avg(extract(epoch FROM completed_at - created_at) / 3600)::numeric, 2) FROM todos WHERE completed_at IS NOT NULL;
@@ -71,8 +64,6 @@ test todos-average-completion-hours {
 expect {
     39.25
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 @compat-gap "function:left"
 @setup todo_schema

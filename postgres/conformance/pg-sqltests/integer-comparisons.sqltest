@@ -1,0 +1,94 @@
+# Comparisons of smallint, integer and bigint, of two columns or of a column
+# and a constant of another integer type, with and without an index on the
+# column.
+
+@database :memory:
+
+setup tables {
+    CREATE TABLE t (n int4);
+    CREATE TABLE u (k bigint, m smallint);
+    CREATE INDEX u_k ON u (k);
+    CREATE INDEX t_n ON t (n);
+    INSERT INTO t VALUES (1), (5), (7), (NULL);
+    INSERT INTO u VALUES (1, 1), (5, 5), (9000000000, -3), (NULL, NULL);
+}
+
+@setup tables
+test integer-comparison-with-an-index {
+    SELECT
+        (SELECT count(*) FROM u WHERE k = 5),
+        (SELECT count(*) FROM u WHERE 5 = k),
+        (SELECT count(*) FROM u WHERE k < 3),
+        (SELECT count(*) FROM u WHERE k >= 9000000000),
+        (SELECT count(*) FROM u WHERE k > 1 AND k <= 5),
+        (SELECT count(*) FROM u WHERE k = 1 OR k = 5);
+}
+expect {
+    1|1|1|1|1|2
+}
+
+# 70000 is an integer, out of the range of smallint, so no smallint equals it.
+@setup tables
+test integer-comparison-of-smallint-with-a-larger-integer {
+    SELECT
+        (SELECT count(*) FROM u WHERE m = 70000),
+        (SELECT count(*) FROM u WHERE m < 70000),
+        (SELECT count(*) FROM u WHERE m <> 70000);
+}
+expect {
+    0|3|3
+}
+
+@setup tables
+test integer-comparison-in-a-join {
+    SELECT t.n, u.k FROM t JOIN u ON u.k = t.n ORDER BY t.n;
+}
+expect {
+    1|1
+    5|5
+}
+
+@setup tables
+test integer-comparison-in-a-left-join {
+    SELECT t.n, u.m FROM t LEFT JOIN u ON u.k = t.n ORDER BY t.n NULLS LAST;
+}
+expect {
+    1|1
+    5|5
+    7|
+    |
+}
+
+@setup tables
+test integer-comparison-in-exists {
+    SELECT
+        (SELECT string_agg(n::text, ',' ORDER BY n) FROM t
+         WHERE EXISTS (SELECT 1 FROM u WHERE u.m = t.n)),
+        (SELECT string_agg(coalesce(n::text, 'null'), ',' ORDER BY n) FROM t
+         WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k = t.n));
+}
+expect {
+    1,5|7,null
+}
+
+@setup tables
+test integer-comparison-in-a-correlated-count {
+    SELECT n, (SELECT count(*) FROM u WHERE u.k = t.n) FROM t ORDER BY n NULLS LAST;
+}
+expect {
+    1|1
+    5|1
+    7|0
+    |0
+}
+
+@setup tables
+test integer-comparison-result {
+    SELECT k, k = 5, k < m, m >= 1 FROM u ORDER BY k NULLS LAST;
+}
+expect {
+    1|f|f|t
+    5|t|f|t
+    9000000000|f|f|f
+    |||
+}

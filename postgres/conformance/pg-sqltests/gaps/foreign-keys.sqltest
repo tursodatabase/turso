@@ -9,68 +9,6 @@
 
 @database :memory:
 
-# PostgreSQL skips CREATE TABLE IF NOT EXISTS when the table already exists,
-# before it resolves any foreign key target. tursopg rewrites foreign key
-# table names before core checks IF NOT EXISTS, so targets that fail name
-# resolution still return an error.
-
-@compat-gap "syntax:foreign-key"
-test create-table-if-not-exists-skips-missing-fk-schema {
-    CREATE TABLE c (x int);
-    CREATE TABLE IF NOT EXISTS c (x int REFERENCES nosuch_schema.p (id));
-    SELECT count(*) FROM c;
-}
-expect {
-    0
-}
-@sqlstate 3F000
-expect @tursopg error {
-    schema "nosuch_schema" does not exist
-}
-
-@compat-gap "syntax:foreign-key"
-test create-table-if-not-exists-skips-information-schema-fk {
-    CREATE TABLE c (x int);
-    CREATE TABLE IF NOT EXISTS c (x int REFERENCES information_schema.tables (table_name));
-    SELECT count(*) FROM c;
-}
-expect {
-    0
-}
-@sqlstate 42809
-expect @tursopg error {
-    referenced relation "tables" is not a table
-}
-
-@compat-gap "syntax:foreign-key"
-test create-table-if-not-exists-skips-missing-pg-catalog-fk {
-    CREATE TABLE c (x int);
-    CREATE TABLE IF NOT EXISTS c (x int REFERENCES pg_catalog.nosuch (id));
-    SELECT count(*) FROM c;
-}
-expect {
-    0
-}
-@sqlstate 42P01
-expect @tursopg error {
-    relation "pg_catalog.nosuch" does not exist
-}
-
-@compat-gap "syntax:foreign-key"
-test create-table-if-not-exists-skips-fk-with-empty-search-path {
-    CREATE TABLE c (x int);
-    SET search_path = '';
-    CREATE TABLE IF NOT EXISTS public.c (x int REFERENCES nosuch (id));
-    SELECT count(*) FROM public.c;
-}
-expect {
-    0
-}
-@sqlstate 42P01
-expect @tursopg error {
-    relation "nosuch" does not exist
-}
-
 # tursopg refuses REFERENCES in ALTER TABLE ADD COLUMN with 0A000, as the
 # integration test gap_e_122 also records. This target's engine name is
 # longer than PostgreSQL's 63-byte identifier limit, so once ADD COLUMN
@@ -91,4 +29,445 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {
     column constraint REFERENCES in ALTER TABLE is not supported
+}
+
+# Schema dependency protection for objects that a foreign key depends on.
+
+test fk-drop-unique-index-referenced-by-fk {
+    CREATE TABLE p (id int, code int);
+    CREATE UNIQUE INDEX p_code_uq ON p (code);
+    CREATE TABLE c (code int REFERENCES p (code));
+    DROP INDEX p_code_uq;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index p_code_uq because other objects depend on it
+}
+
+test fk-drop-referenced-parent-column {
+    CREATE TABLE p (id int PRIMARY KEY, code int UNIQUE);
+    CREATE TABLE c (code int REFERENCES p (code));
+    ALTER TABLE p DROP COLUMN code;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column code of table p because other objects depend on it
+}
+
+# tursopg checks a foreign key only with a unique index that has the
+# referenced columns in the order of the key. It refuses to drop the last
+# such index, also when the key depends on another index.
+@compat-gap "syntax:drop-index"
+test fk-drop-last-unique-index-on-key-columns-in-key-order {
+    CREATE TABLE p (a int, b int);
+    CREATE UNIQUE INDEX u1 ON p (b, a);
+    CREATE UNIQUE INDEX u2 ON p (a, b);
+    CREATE TABLE c (x int, y int, FOREIGN KEY (x, y) REFERENCES p (a, b));
+    DROP INDEX u2;
+    SELECT indexname FROM pg_indexes WHERE tablename = 'p';
+}
+expect {
+    u1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    DROP INDEX of the only index that has the referenced columns of a foreign key in the order of the key is not supported
+}
+
+# PostgreSQL drops a foreign key with a column that is among its own
+# columns, also when the key references its own table and the column is in
+# its parent key too. tursopg cannot drop the key, so it refuses with 0A000.
+@compat-gap "syntax:alter-table"
+test fk-drop-column-on-both-sides-of-self-referencing-key {
+    CREATE TABLE s (t int, id int, parent int, PRIMARY KEY (t, id), FOREIGN KEY (t, parent) REFERENCES s (t, id));
+    ALTER TABLE s DROP COLUMN t;
+    SELECT count(*) FROM pg_constraint WHERE conrelid = 's'::regclass AND contype IN ('f', 'p');
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    DROP COLUMN of a column on both sides of a foreign key of a table on itself is not supported
+}
+
+@compat-gap "syntax:truncate"
+test fk-truncate-referenced-table-cascade {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id));
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    TRUNCATE TABLE p CASCADE;
+    SELECT (SELECT count(*) FROM p), (SELECT count(*) FROM c);
+}
+expect {
+    0|0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    TRUNCATE ... CASCADE is not supported
+}
+
+# Constraint naming, system columns, and DDL validation precision.
+
+test fk-rejects-duplicate-explicit-constraint-name {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (
+        a int,
+        b int,
+        CONSTRAINT my_fk FOREIGN KEY (a) REFERENCES p (id),
+        CONSTRAINT my_fk FOREIGN KEY (b) REFERENCES p (id)
+    );
+}
+@sqlstate 42710
+expect error {
+    constraint "my_fk" for relation "c" already exists
+}
+
+
+test fk-deduplicates-unnamed-constraint-names {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (
+        a int,
+        FOREIGN KEY (a) REFERENCES p (id),
+        FOREIGN KEY (a) REFERENCES p (id)
+    );
+    SELECT conname FROM pg_constraint WHERE conrelid = 'c'::regclass AND contype = 'f' ORDER BY conname;
+}
+expect {
+    c_a_fkey
+    c_a_fkey1
+}
+
+test fk-truncates-long-constraint-names {
+    CREATE TABLE pktable1 (a int PRIMARY KEY);
+    CREATE TABLE pktable2 (a int, b int, PRIMARY KEY (a, b));
+    CREATE TABLE fktable2 (
+        a int,
+        very_very_long_column_name_to_exceed_63_characters int,
+        FOREIGN KEY (very_very_long_column_name_to_exceed_63_characters) REFERENCES pktable1,
+        FOREIGN KEY (a, very_very_long_column_name_to_exceed_63_characters) REFERENCES pktable2,
+        FOREIGN KEY (a, very_very_long_column_name_to_exceed_63_characters) REFERENCES pktable2
+    );
+    SELECT conname FROM pg_constraint WHERE conrelid = 'fktable2'::regclass AND contype = 'f' ORDER BY conname;
+}
+expect {
+    fktable2_a_very_very_long_column_name_to_exceed_63_charac_fkey1
+    fktable2_a_very_very_long_column_name_to_exceed_63_charact_fkey
+    fktable2_very_very_long_column_name_to_exceed_63_character_fkey
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-rejects-system-column-in-referencing-list {
+    CREATE TABLE p (someoid oid PRIMARY KEY);
+    CREATE TABLE c (a int, FOREIGN KEY (tableoid) REFERENCES p (someoid));
+}
+@sqlstate 0A000
+expect error {
+    system columns cannot be used in foreign keys
+}
+@sqlstate 42703
+expect @tursopg error {
+    unknown column "tableoid" in foreign key definition
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-rejects-system-column-in-referenced-list {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (a oid, FOREIGN KEY (a) REFERENCES p (tableoid));
+}
+@sqlstate 0A000
+expect error {
+    system columns cannot be used in foreign keys
+}
+@sqlstate 42703
+expect @tursopg error {
+    column "tableoid" referenced in foreign key constraint does not exist
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-two-inline-references-on-one-column {
+    CREATE TABLE p1 (id int PRIMARY KEY);
+    CREATE TABLE p2 (id int PRIMARY KEY);
+    CREATE TABLE c (a int REFERENCES p1 (id) REFERENCES p2 (id));
+    SELECT count(*) FROM pg_constraint WHERE contype = 'f';
+}
+expect {
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    multiple REFERENCES on one column is not supported
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-domain-references-rejected {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE DOMAIN d AS int REFERENCES p (id);
+}
+@sqlstate 42601
+expect error {
+    foreign key constraints not possible for domains
+}
+@sqlstate 0A000
+expect @tursopg error {
+    domain constraint REFERENCES is not supported
+}
+
+# In tursopg, a primary key that names a column that the table does not
+# have fails with 42601 and a message that differs from PostgreSQL's.
+# PostgreSQL checks the key before the foreign key, so the foreign key that
+# references the key must not fail first with 42804 about its column types.
+@compat-gap "syntax:primary-key"
+test fk-self-reference-to-primary-key-with-missing-column {
+    CREATE TABLE t (a int, b text REFERENCES t, PRIMARY KEY (a, zz));
+}
+@sqlstate 42703
+expect error {
+    column "zz" named in key does not exist
+}
+@sqlstate 42601
+expect @tursopg error {
+    Column zz not found in table t
+}
+
+# Foreign key options and statements that tursopg refuses with 0A000. Each
+# test gives the PostgreSQL result, so the tursopg run reports "gap fixed"
+# when tursopg gives it. Where an option can be wrong in two directions,
+# one test checks that it accepts and another that it refuses.
+
+@compat-gap "syntax:foreign-key"
+test fk-deferrable-initially-deferred-accepts-parent-inserted-later {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id) DEFERRABLE INITIALLY DEFERRED);
+    BEGIN;
+    INSERT INTO c VALUES (1);
+    INSERT INTO p VALUES (1);
+    COMMIT;
+    SELECT pid FROM c;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a DEFERRABLE / INITIALLY DEFERRED constraint is not supported
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-deferrable-initially-deferred-rejects-orphan-at-commit {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id) DEFERRABLE INITIALLY DEFERRED);
+    BEGIN;
+    INSERT INTO c VALUES (1);
+    COMMIT;
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "c" violates foreign key constraint "c_pid_fkey"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a DEFERRABLE / INITIALLY DEFERRED constraint is not supported
+}
+
+@compat-gap "syntax:set-constraints"
+test fk-set-constraints-deferred-defers-an-immediate-key {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id) DEFERRABLE INITIALLY IMMEDIATE);
+    BEGIN;
+    SET CONSTRAINTS c_pid_fkey DEFERRED;
+    INSERT INTO c VALUES (1);
+    INSERT INTO p VALUES (1);
+    COMMIT;
+    SELECT pid FROM c;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a DEFERRABLE / INITIALLY DEFERRED constraint is not supported
+}
+
+# SET CONSTRAINTS ALL in a transaction without deferrable keys changes
+# nothing in PostgreSQL. Test frameworks such as Django's send it.
+@compat-gap "syntax:set-constraints"
+test fk-set-constraints-all-without-deferrable-keys {
+    BEGIN;
+    SET CONSTRAINTS ALL DEFERRED;
+    COMMIT;
+    SELECT 1;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    CONSTRAINTS SET is not supported
+}
+
+@compat-gap "syntax:alter-table"
+test fk-drop-constraint-stops-checking-the-key {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id));
+    ALTER TABLE c DROP CONSTRAINT c_pid_fkey;
+    INSERT INTO c VALUES (99);
+    SELECT pid, (SELECT count(*) FROM pg_constraint WHERE contype = 'f') FROM c;
+}
+expect {
+    99|0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ALTER TABLE DROP CONSTRAINT is not supported
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-match-full-rejects-partly-null-key {
+    CREATE TABLE p (a int, b int, PRIMARY KEY (a, b));
+    CREATE TABLE c (a int, b int, FOREIGN KEY (a, b) REFERENCES p (a, b) MATCH FULL);
+    INSERT INTO c VALUES (1, NULL);
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "c" violates foreign key constraint "c_a_b_fkey"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a MATCH FULL / MATCH PARTIAL foreign key is not supported
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-match-full-accepts-all-null-key {
+    CREATE TABLE p (a int, b int, PRIMARY KEY (a, b));
+    CREATE TABLE c (a int, b int, FOREIGN KEY (a, b) REFERENCES p (a, b) MATCH FULL);
+    INSERT INTO c VALUES (NULL, NULL);
+    SELECT count(*) FROM c;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a MATCH FULL / MATCH PARTIAL foreign key is not supported
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-not-valid-accepts-existing-orphan {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int);
+    INSERT INTO c VALUES (99);
+    ALTER TABLE c ADD CONSTRAINT c_pid_fkey FOREIGN KEY (pid) REFERENCES p (id) NOT VALID;
+    SELECT conname, convalidated FROM pg_constraint WHERE contype = 'f';
+}
+expect {
+    c_pid_fkey|f
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a NOT VALID constraint is not supported
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-not-valid-rejects-new-orphan {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int);
+    INSERT INTO c VALUES (99);
+    ALTER TABLE c ADD CONSTRAINT c_pid_fkey FOREIGN KEY (pid) REFERENCES p (id) NOT VALID;
+    INSERT INTO c VALUES (98);
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "c" violates foreign key constraint "c_pid_fkey"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a NOT VALID constraint is not supported
+}
+
+@compat-gap "syntax:alter-table"
+test fk-validate-constraint-rejects-existing-orphan {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int);
+    INSERT INTO c VALUES (99);
+    ALTER TABLE c ADD CONSTRAINT c_pid_fkey FOREIGN KEY (pid) REFERENCES p (id) NOT VALID;
+    ALTER TABLE c VALIDATE CONSTRAINT c_pid_fkey;
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "c" violates foreign key constraint "c_pid_fkey"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a NOT VALID constraint is not supported
+}
+
+@compat-gap "syntax:alter-table"
+test fk-validate-constraint-marks-key-valid {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    ALTER TABLE c ADD CONSTRAINT c_pid_fkey FOREIGN KEY (pid) REFERENCES p (id) NOT VALID;
+    ALTER TABLE c VALIDATE CONSTRAINT c_pid_fkey;
+    SELECT convalidated FROM pg_constraint WHERE conname = 'c_pid_fkey';
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a NOT VALID constraint is not supported
+}
+
+# VALIDATE CONSTRAINT of a key that is valid already changes nothing in
+# PostgreSQL.
+@compat-gap "syntax:alter-table"
+test fk-validate-constraint-of-a-valid-key {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id));
+    ALTER TABLE c VALIDATE CONSTRAINT c_pid_fkey;
+    SELECT convalidated FROM pg_constraint WHERE conname = 'c_pid_fkey';
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    VALIDATE CONSTRAINT is not supported
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-on-delete-set-null-column-list-clears-only-listed-columns {
+    CREATE TABLE p (tenant int, id int, PRIMARY KEY (tenant, id));
+    CREATE TABLE c (id int PRIMARY KEY, tenant int, pid int, FOREIGN KEY (tenant, pid) REFERENCES p (tenant, id) ON DELETE SET NULL (pid));
+    INSERT INTO p VALUES (1, 10);
+    INSERT INTO c VALUES (1, 1, 10);
+    DELETE FROM p;
+    SELECT id, tenant, pid IS NULL FROM c;
+}
+expect {
+    1|1|t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ON DELETE SET NULL / SET DEFAULT with a column list is not supported
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-on-delete-set-default-column-list-resets-only-listed-columns {
+    CREATE TABLE p (tenant int, id int, PRIMARY KEY (tenant, id));
+    CREATE TABLE c (id int PRIMARY KEY, tenant int, pid int DEFAULT 0, FOREIGN KEY (tenant, pid) REFERENCES p (tenant, id) ON DELETE SET DEFAULT (pid));
+    INSERT INTO p VALUES (1, 0), (1, 10);
+    INSERT INTO c VALUES (1, 1, 10);
+    DELETE FROM p WHERE id = 10;
+    SELECT id, tenant, pid FROM c;
+}
+expect {
+    1|1|0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ON DELETE SET NULL / SET DEFAULT with a column list is not supported
 }

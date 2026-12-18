@@ -53,7 +53,15 @@ fn test_column_definition_matches_create_table() -> Result<()> {
         else {
             panic!("expected CREATE TABLE: {sql}");
         };
-        let table = create_table("t", &body, 0, false, ForeignKeyColumnCountCheck::WhenParsed)?;
+        let table = create_table(
+            "t",
+            &body,
+            0,
+            false,
+            turso_core::schema::ident::SqliteIdentRules::get(),
+            ForeignKeyColumnCountCheck::WhenParsed,
+            &SqliteDialect,
+        )?;
         let CreateTableBody::ColumnsAndConstraints { columns, .. } = body else {
             panic!("expected column definitions: {sql}");
         };
@@ -61,7 +69,13 @@ fn test_column_definition_matches_create_table() -> Result<()> {
             FromDefinitionFlags::empty().with(FromDefinitionFlags::InStrictTable, table.is_strict);
         assert_eq!(columns.len(), table.columns().len(), "{sql}");
         for (definition, expected) in columns.iter().zip(table.columns()) {
-            let actual = Column::from_definition(definition, flags)?;
+            let can_be_rowid_alias = definition.col_type.as_ref().is_some_and(|ty| {
+                turso_core::dialect::DialectTyping::can_be_rowid_alias(
+                    turso_core::dialect::Dialect::typing(&SqliteDialect),
+                    ty,
+                )
+            });
+            let actual = Column::from_definition(definition, flags, can_be_rowid_alias)?;
             assert_eq!(actual.name, expected.name, "{sql}");
             assert_eq!(actual.ty_str, expected.ty_str, "{sql}");
             assert_eq!(actual.ty_params, expected.ty_params, "{sql}");
@@ -344,7 +358,7 @@ fn a_foreign_key_finds_its_parent_in_the_parent_namespace() {
         .unwrap();
     assert_eq!(children.len(), 1);
     assert_eq!(children[0].child_namespace, other);
-    assert_eq!(children[0].child_table.name.to_ascii_lowercase(), "c");
+    assert_eq!(children[0].child_table.name.key(), "c");
     assert!(schema.any_resolved_fks_referencing(NamespaceId::ROOT, "p"));
 
     assert!(schema

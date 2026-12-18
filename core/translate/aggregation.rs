@@ -1,5 +1,6 @@
 use crate::alloc::TursoVecExt;
 use crate::ast;
+use crate::translate::expr::expr_type::{type_of, TypeEnv};
 use crate::translate::expr_context::ExprContext;
 
 use crate::{
@@ -54,6 +55,12 @@ pub fn emit_ungrouped_aggregation<'a>(
     // we now have the agg results in (agg_start_reg..agg_start_reg + aggregates.len() - 1)
     // we need to call translate_expr on each result column, but replace the expr with a register copy in case any part of the
     // result column expression matches a) a group by column or b) an aggregation result.
+    // An entry of the cache is large, and the first push to a Vec makes room
+    // for 4 entries, so make room for the aggregates first.
+    t_ctx
+        .resolver
+        .expr_to_reg_cache
+        .reserve_exact(plan.aggregates.len());
     for (i, agg) in plan.aggregates.iter().enumerate() {
         t_ctx.resolver.cache_aggregate_reg(
             std::borrow::Cow::Borrowed(&agg.original_expr),
@@ -759,7 +766,19 @@ pub fn translate_aggregation_step(
         AggFunc::Total => step(distinct_single_arg(program, "total")?),
         AggFunc::ArrayAgg => {
             resolver.require_custom_types("Array features")?;
-            step(distinct_single_arg(program, "array_agg")?)
+            let elements_are_arrays = type_of(
+                agg_arg_source.arg_at(0),
+                &TypeEnv::new(Some(referenced_tables), resolver),
+            )
+            .is_array();
+            let col = distinct_single_arg(program, "array_agg")?;
+            let flag = ast::Expr::Literal(ast::Literal::Numeric(
+                u8::from(elements_are_arrays).to_string(),
+            ));
+            AggStepData {
+                delimiter: translate_const_arg(program, referenced_tables, resolver, &flag)?,
+                ..step(col)
+            }
         }
         AggFunc::Mode => {
             // Planner rewrites `mode() WITHIN GROUP (ORDER BY x)` to a single arg `[x]`.

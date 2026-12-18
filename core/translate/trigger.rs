@@ -11,7 +11,7 @@ use crate::vdbe::insn::{Cookie, Insn};
 use crate::{bail_parse_error, Connection, Result};
 
 /// Reconstruct SQL string from CREATE TRIGGER AST
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn create_trigger_to_sql(
     temporary: bool,
     if_not_exists: bool,
@@ -86,7 +86,7 @@ pub(crate) fn create_trigger_to_sql(
 }
 
 /// Translate CREATE TRIGGER statement
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn translate_create_trigger(
     trigger_name: QualifiedName,
     resolver: &Resolver,
@@ -101,7 +101,8 @@ pub fn translate_create_trigger(
     commands: &[ast::TriggerCmd],
     when_clause: Option<&ast::Expr>,
 ) -> Result<()> {
-    let normalized_trigger_name = normalize_ident(trigger_name.name.as_str());
+    let normalized_trigger_name =
+        normalize_ident(resolver.schema().ident_rules(), trigger_name.name.as_str());
     if is_reserved_object_name(
         resolver.catalog.dialect.supports_namespaces(),
         &normalized_trigger_name,
@@ -112,7 +113,6 @@ pub fn translate_create_trigger(
             trigger_name.name.as_str()
         );
     }
-    let normalized_table_name = normalize_ident(tbl_name.name.as_str());
     let namespace =
         resolve_create_trigger_namespace(resolver, &trigger_name, &tbl_name, temporary)?;
     let database_id = namespace.database_id;
@@ -165,8 +165,7 @@ pub fn translate_create_trigger(
         );
     }
 
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    program.begin_write_on_database(database_id, resolver)?;
     program.begin_write_operation()?;
 
     // Temp-backed triggers follow SQLite's looser name-resolution rules and may
@@ -181,7 +180,7 @@ pub fn translate_create_trigger(
         )?;
     }
 
-    if crate::schema::is_system_table(&normalized_table_name) {
+    if crate::schema::is_system_table(tbl_name.name.as_str()) {
         bail_parse_error!("cannot create trigger on system table");
     }
 
@@ -210,9 +209,9 @@ pub fn translate_create_trigger(
     // trigger.c). A materialized view's storage is registered as a table, so
     // check for views before the table lookup.
     if resolver.with_schema(target_table_database_id, |s| {
-        s.get_view(target_table_namespace.id, &normalized_table_name)
+        s.get_view(target_table_namespace.id, tbl_name.name.as_str())
             .is_some()
-            || s.materialized_view_exists(target_table_namespace.id, &normalized_table_name)
+            || s.materialized_view_exists(target_table_namespace.id, tbl_name.name.as_str())
     }) {
         let time = match time.as_ref() {
             Some(ast::TriggerTime::After) => "AFTER",
@@ -226,7 +225,7 @@ pub fn translate_create_trigger(
 
     // Verify the table exists (use the table's database, not the trigger's).
     let table = resolver.with_schema(target_table_database_id, |s| {
-        s.get_table(target_table_namespace.id, &normalized_table_name)
+        s.get_table(target_table_namespace.id, tbl_name.name.as_str())
     });
     let Some(table) = table else {
         // SQLite qualifies a non-temp trigger's missing target table with its
@@ -246,7 +245,6 @@ pub fn translate_create_trigger(
     if table.virtual_table().is_some() {
         bail_parse_error!("cannot create triggers on virtual tables");
     }
-
     let opts = ProgramBuilderOpts::new(1, 30, 1);
     program.extend(&opts);
 
@@ -429,6 +427,7 @@ impl CrossDbCheckCtx<'_> {
                 | ast::Expr::FieldAccess { .. }
                 | ast::Expr::FunctionCall { .. }
                 | ast::Expr::FunctionCallStar { .. }
+                | ast::Expr::TypedCall { .. }
                 | ast::Expr::MergedColumn(..)
                 | ast::Expr::Id(..)
                 | ast::Expr::Column { .. }
@@ -437,6 +436,7 @@ impl CrossDbCheckCtx<'_> {
                 | ast::Expr::IsNull(..)
                 | ast::Expr::Like { .. }
                 | ast::Expr::Literal(..)
+                | ast::Expr::TypedConst { .. }
                 | ast::Expr::Name(..)
                 | ast::Expr::NotNull(..)
                 | ast::Expr::Parenthesized(..)
@@ -596,10 +596,10 @@ pub fn translate_drop_trigger(
 ) -> Result<()> {
     let namespace = resolver.resolve_existing_trigger(trigger_name)?;
     let database_id = namespace.database_id;
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    program.begin_write_on_database(database_id, resolver)?;
     program.begin_write_operation()?;
-    let normalized_trigger_name = normalize_ident(trigger_name.name.as_str());
+    let normalized_trigger_name =
+        normalize_ident(resolver.schema().ident_rules(), trigger_name.name.as_str());
 
     // Check if trigger exists
     if resolver.with_schema(database_id, |s| {

@@ -1,0 +1,218 @@
+# The ON DELETE and ON UPDATE actions of a foreign key, where the action
+# changes rows of another schema.
+
+@database :memory:
+
+test on-delete-cascade-deletes-the-rows-of-another-schema {
+    CREATE SCHEMA auth;
+    CREATE TABLE auth.users (id int PRIMARY KEY);
+    CREATE TABLE profiles (
+        id int PRIMARY KEY,
+        user_id int REFERENCES auth.users (id) ON DELETE CASCADE
+    );
+    INSERT INTO auth.users VALUES (1), (2);
+    INSERT INTO profiles VALUES (10, 1), (11, 1), (12, 2);
+    DELETE FROM auth.users WHERE id = 1;
+    SELECT id, user_id FROM profiles;
+}
+expect {
+    12|2
+}
+
+test on-delete-cascade-deletes-a-row-that-has-the-key-of-its-parent {
+    CREATE SCHEMA auth;
+    CREATE TABLE auth.users (id uuid PRIMARY KEY);
+    CREATE TABLE profiles (
+        id uuid PRIMARY KEY REFERENCES auth.users (id) ON DELETE CASCADE,
+        username text
+    );
+    INSERT INTO auth.users VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11');
+    INSERT INTO profiles VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'ada');
+    DELETE FROM auth.users WHERE id = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11';
+    SELECT count(*) FROM profiles;
+}
+expect {
+    0
+}
+
+test on-delete-set-null-clears-the-foreign-keys-in-another-schema {
+    CREATE SCHEMA auth;
+    CREATE TABLE auth.users (id int PRIMARY KEY);
+    CREATE TABLE profiles (
+        id int PRIMARY KEY,
+        user_id int REFERENCES auth.users (id) ON DELETE SET NULL
+    );
+    INSERT INTO auth.users VALUES (1);
+    INSERT INTO profiles VALUES (10, 1);
+    DELETE FROM auth.users WHERE id = 1;
+    SELECT id, user_id FROM profiles;
+}
+expect {
+    10|
+}
+
+test on-delete-set-default-moves-the-rows-to-the-default-parent {
+    CREATE SCHEMA auth;
+    CREATE TABLE auth.users (id int PRIMARY KEY);
+    CREATE TABLE posts (
+        id int PRIMARY KEY,
+        author_id int DEFAULT 0 REFERENCES auth.users (id) ON DELETE SET DEFAULT
+    );
+    INSERT INTO auth.users VALUES (0), (1);
+    INSERT INTO posts VALUES (10, 1);
+    DELETE FROM auth.users WHERE id = 1;
+    SELECT id, author_id FROM posts;
+}
+expect {
+    10|0
+}
+
+test on-update-cascade-follows-a-key-of-another-schema {
+    CREATE SCHEMA ref;
+    CREATE TABLE ref.countries (code text PRIMARY KEY, name text);
+    CREATE TABLE addresses (
+        id int PRIMARY KEY,
+        country text NOT NULL REFERENCES ref.countries (code) ON UPDATE CASCADE
+    );
+    INSERT INTO ref.countries VALUES ('FI', 'Finland'), ('JP', 'Japan');
+    INSERT INTO addresses VALUES (1, 'FI'), (2, 'JP');
+    UPDATE ref.countries SET code = 'FIN' WHERE code = 'FI';
+    SELECT id, country FROM addresses ORDER BY id;
+}
+expect {
+    1|FIN
+    2|JP
+}
+
+test on-update-set-null-clears-the-foreign-keys-in-another-schema {
+    CREATE SCHEMA auth;
+    CREATE TABLE auth.users (id int PRIMARY KEY);
+    CREATE TABLE profiles (
+        id int PRIMARY KEY,
+        user_id int REFERENCES auth.users (id) ON UPDATE SET NULL
+    );
+    INSERT INTO auth.users VALUES (1);
+    INSERT INTO profiles VALUES (10, 1);
+    UPDATE auth.users SET id = 5 WHERE id = 1;
+    SELECT id, user_id FROM profiles;
+}
+expect {
+    10|
+}
+
+test on-update-cascade-follows-a-composite-key-of-another-schema {
+    CREATE SCHEMA inventory;
+    CREATE SCHEMA sales;
+    CREATE TABLE inventory.items (warehouse int, sku text, PRIMARY KEY (warehouse, sku));
+    CREATE TABLE sales.lines (
+        id int PRIMARY KEY,
+        warehouse int,
+        sku text,
+        FOREIGN KEY (warehouse, sku) REFERENCES inventory.items (warehouse, sku)
+            ON UPDATE CASCADE
+    );
+    INSERT INTO inventory.items VALUES (1, 'bolt'), (1, 'nut');
+    INSERT INTO sales.lines VALUES (1, 1, 'bolt'), (2, 1, 'nut');
+    UPDATE inventory.items SET sku = 'bolt-m8' WHERE sku = 'bolt';
+    SELECT id, warehouse, sku FROM sales.lines ORDER BY id;
+}
+expect {
+    1|1|bolt-m8
+    2|1|nut
+}
+
+test on-delete-cascade-runs-through-three-schemas {
+    CREATE SCHEMA org;
+    CREATE SCHEMA auth;
+    CREATE TABLE org.tenants (id int PRIMARY KEY);
+    CREATE TABLE auth.users (
+        id int PRIMARY KEY,
+        tenant_id int REFERENCES org.tenants (id) ON DELETE CASCADE
+    );
+    CREATE TABLE profiles (
+        id int PRIMARY KEY,
+        user_id int REFERENCES auth.users (id) ON DELETE CASCADE
+    );
+    INSERT INTO org.tenants VALUES (1), (2);
+    INSERT INTO auth.users VALUES (1, 1), (2, 2);
+    INSERT INTO profiles VALUES (10, 1), (20, 2);
+    DELETE FROM org.tenants WHERE id = 1;
+    SELECT id, tenant_id FROM auth.users;
+    SELECT id, user_id FROM profiles;
+}
+expect {
+    2|2
+    20|2
+}
+
+test children-in-two-schemas-follow-their-own-delete-actions {
+    CREATE SCHEMA auth;
+    CREATE SCHEMA billing;
+    CREATE TABLE auth.users (id int PRIMARY KEY);
+    CREATE TABLE profiles (
+        id int PRIMARY KEY,
+        user_id int REFERENCES auth.users (id) ON DELETE CASCADE
+    );
+    CREATE TABLE billing.invoices (
+        id int PRIMARY KEY,
+        user_id int REFERENCES auth.users (id) ON DELETE SET NULL
+    );
+    INSERT INTO auth.users VALUES (1);
+    INSERT INTO profiles VALUES (10, 1);
+    INSERT INTO billing.invoices VALUES (500, 1);
+    DELETE FROM auth.users WHERE id = 1;
+    SELECT count(*) FROM profiles;
+    SELECT id, user_id FROM billing.invoices;
+}
+expect {
+    0
+    500|
+}
+
+# Each row gets the value of the action that its table declares first. The
+# second action then finds no row of user 1.
+test the-action-of-the-key-that-is-declared-first-wins-on-one-column {
+    CREATE SCHEMA auth;
+    CREATE TABLE auth.users (id int PRIMARY KEY);
+    CREATE TABLE profiles (
+        id int PRIMARY KEY,
+        user_id int DEFAULT 2,
+        FOREIGN KEY (user_id) REFERENCES auth.users (id) ON DELETE SET DEFAULT,
+        FOREIGN KEY (user_id) REFERENCES auth.users (id) ON DELETE SET NULL
+    );
+    CREATE TABLE invoices (
+        id int PRIMARY KEY,
+        user_id int DEFAULT 2,
+        FOREIGN KEY (user_id) REFERENCES auth.users (id) ON DELETE SET NULL,
+        FOREIGN KEY (user_id) REFERENCES auth.users (id) ON DELETE SET DEFAULT
+    );
+    INSERT INTO auth.users VALUES (1), (2);
+    INSERT INTO profiles VALUES (10, 1);
+    INSERT INTO invoices VALUES (500, 1);
+    DELETE FROM auth.users WHERE id = 1;
+    SELECT id, user_id FROM profiles;
+    SELECT id, user_id FROM invoices;
+}
+expect {
+    10|2
+    500|
+}
+
+# The key of the column is older than the table constraint, so it sets NULL
+# first. The table constraint then finds no row of user 1.
+test a-column-reference-before-a-table-foreign-key-applies-first {
+    CREATE SCHEMA auth;
+    CREATE TABLE auth.users (id int PRIMARY KEY);
+    CREATE TABLE profiles (
+        id int PRIMARY KEY,
+        user_id int DEFAULT 2 REFERENCES auth.users (id) ON DELETE SET NULL,
+        FOREIGN KEY (user_id) REFERENCES auth.users (id) ON DELETE SET DEFAULT
+    );
+    INSERT INTO auth.users VALUES (1), (2);
+    INSERT INTO profiles VALUES (10, 1);
+    DELETE FROM auth.users WHERE id = 1;
+    SELECT id, user_id FROM profiles;
+}
+expect {
+    10|
+}

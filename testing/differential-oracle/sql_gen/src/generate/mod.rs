@@ -18,6 +18,11 @@
 //! 3. Never use hardcoded values for probabilities, ranges, or weights
 
 pub mod expr;
+pub mod fk_shapes;
+pub mod fk_trigger;
+pub mod foreign_key;
 pub mod literal;
 pub mod select;
 pub mod stmt;
+pub mod typed;
+pub mod upsert;

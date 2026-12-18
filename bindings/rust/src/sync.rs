@@ -972,7 +972,7 @@ impl IoWorker {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     async fn process_http(
         sync: &turso_sync_sdk_kit::rsapi::TursoDatabaseSync<Bytes>,
         base_url: Option<&str>,

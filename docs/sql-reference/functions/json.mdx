@@ -302,6 +302,8 @@ Through the PostgreSQL frontend, `?`, `?|` and `?&` test the keys at the top lev
 
 Through the PostgreSQL frontend, `to_json(value)` and `to_jsonb(value)` give a value as JSON, as in PostgreSQL. The type of the value decides the JSON: a number is a JSON number, a boolean is `true` or `false`, an array is a JSON array, a json or jsonb value is the value itself, and a value of another type is a JSON string of its text. Thus `to_json(ARRAY[1,2])` is `[1,2]` and `to_json('a'::text)` is `"a"`. `to_jsonb` gives a jsonb value. A string literal without a type, as in `to_json('a')`, fails with SQLSTATE 42804.
 
+The argument can also be the row of a table of the query. `to_json(t)` and `to_json(t.*)` give a JSON object with a field for each column of the row of `t`, and `to_jsonb(t)` gives it as a jsonb value. `row_to_json(t)` gives the same object as `to_json(t)`, and `row_to_json(t, true)` puts a line feed after each comma. The result is NULL when an outer join found no row for `t`. The row of a subquery, a view or a table without a rowid that an outer join can leave out fails with SQLSTATE 0A000. The name of a function in FROM that returns one value for each row, as `g` and `g.*` after `FROM generate_series(1, 2) g(n)`, fails with SQLSTATE 0A000 too, where PostgreSQL gives the value: name the column of the function, as in `to_json(g.n)`. Only these three functions take a row. In an argument of another function, `t.*` fails with SQLSTATE 0A000 too, and `t` is the name of a column.
+
 Through the PostgreSQL frontend, a cast to `json[]` or `jsonb[]` reads each element as json or jsonb input, as in PostgreSQL. Thus `'{"[1]","x"}'::json[]` and `'{"[1]","x"}'::jsonb[]` fail with SQLSTATE 22P02.
 
 ### json_type

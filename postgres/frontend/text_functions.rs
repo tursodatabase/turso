@@ -10,12 +10,10 @@ use crate::text::output_function_call;
 use std::sync::Arc;
 use turso_core::dialect::ScalarFuncContext;
 use turso_core::native_ext::FunctionArity;
-use turso_core::{
-    array_values_from_any, Connection, ExternalFunc, Numeric, Register, Result, Value,
-};
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_NULL_VALUE_NOT_ALLOWED,
-    SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+use turso_core::{array_leaves, Connection, ExternalFunc, Numeric, Register, Result, Value};
+use turso_pg_catalog::errcodes::{
+    ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_NULL_VALUE_NOT_ALLOWED,
+    ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
 };
 
 pub(crate) fn register_text_functions(options: turso_core::OpenOptions) -> turso_core::OpenOptions {
@@ -125,8 +123,8 @@ fn exec_array_to_string(
         (0, "anyarray") => 1,
         (dimensions, _) => dimensions,
     };
-    let mut elements = Vec::new();
-    if dimensions == 0 || !flatten_array(array, dimensions, &mut elements) {
+    let leaves = array_leaves(array);
+    if dimensions == 0 || leaves.is_none() {
         return Err(crate::functions::undefined_function(
             "array_to_string",
             &types
@@ -140,7 +138,7 @@ fn exec_array_to_string(
     }
     let mut joined = String::new();
     let mut printed = false;
-    for element in &elements {
+    for element in &leaves.unwrap_or_default() {
         let text = match output_function_call(connection, element, element_type)? {
             Some(text) => text,
             None => match &null_string {
@@ -168,24 +166,6 @@ fn text_argument(
         value.get_value(),
         &type_name.get_value().to_string(),
     )
-}
-
-/// Appends the elements of `array`, which has `dimensions` dimensions, in
-/// storage order. False when `array` is not an array.
-fn flatten_array(array: &Value, dimensions: usize, elements: &mut Vec<Value>) -> bool {
-    let Some(items) = array_values_from_any(array) else {
-        return false;
-    };
-    for item in items {
-        if dimensions > 1 && !matches!(item, Value::Null) {
-            if !flatten_array(&item, dimensions - 1, elements) {
-                return false;
-            }
-        } else {
-            elements.push(item);
-        }
-    }
-    true
 }
 
 fn error(sqlstate: &'static str, message: impl Into<String>) -> turso_core::LimboError {
@@ -252,7 +232,7 @@ impl Formatter<'_> {
             let conversion = self.chars[self.position];
             if !"sIL".contains(conversion) {
                 return Err(sqlstate_error_with_hint(
-                    SQLSTATE_INVALID_PARAMETER_VALUE,
+                    ERRCODE_INVALID_PARAMETER_VALUE,
                     format!("unrecognized format() type specifier \"{conversion}\""),
                     FORMAT_HINT,
                 ));
@@ -280,7 +260,7 @@ impl Formatter<'_> {
         self.position += 1;
         if self.position >= self.chars.len() {
             return Err(sqlstate_error_with_hint(
-                SQLSTATE_INVALID_PARAMETER_VALUE,
+                ERRCODE_INVALID_PARAMETER_VALUE,
                 "unterminated format() type specifier",
                 FORMAT_HINT,
             ));
@@ -293,7 +273,7 @@ impl Formatter<'_> {
         let index = self.next_argument;
         if index >= self.values.len() {
             return Err(error(
-                SQLSTATE_INVALID_PARAMETER_VALUE,
+                ERRCODE_INVALID_PARAMETER_VALUE,
                 "too few arguments for format()",
             ));
         }
@@ -311,10 +291,7 @@ impl Formatter<'_> {
                 .checked_mul(10)
                 .and_then(|number| number.checked_add(digit))
                 .ok_or_else(|| {
-                    error(
-                        SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
-                        "number is out of range",
-                    )
+                    error(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "number is out of range")
                 })?;
             self.advance()?;
             found = true;
@@ -348,7 +325,7 @@ impl Formatter<'_> {
             if let Some(number) = self.parse_digits()? {
                 if self.chars[self.position] != '$' {
                     return Err(error(
-                        SQLSTATE_INVALID_PARAMETER_VALUE,
+                        ERRCODE_INVALID_PARAMETER_VALUE,
                         "width argument position must be ended by \"$\"",
                     ));
                 }
@@ -398,7 +375,7 @@ impl Formatter<'_> {
                 's' => append_padded(out, "", align_left, width),
                 'L' => append_padded(out, "NULL", align_left, width),
                 _ => Err(error(
-                    SQLSTATE_NULL_VALUE_NOT_ALLOWED,
+                    ERRCODE_NULL_VALUE_NOT_ALLOWED,
                     "null values cannot be formatted as an SQL identifier",
                 )),
             };
@@ -419,7 +396,7 @@ impl Formatter<'_> {
 fn refuse_argument_zero(number: i32) -> Result<()> {
     if number == 0 {
         return Err(error(
-            SQLSTATE_INVALID_PARAMETER_VALUE,
+            ERRCODE_INVALID_PARAMETER_VALUE,
             "format specifies argument 0, but arguments are numbered from 1",
         ));
     }
@@ -434,12 +411,9 @@ fn append_padded(out: &mut String, text: &str, align_left: bool, width: i32) -> 
         return Ok(());
     }
     let (align_left, width) = if width < 0 {
-        let width = width.checked_neg().ok_or_else(|| {
-            error(
-                SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
-                "number is out of range",
-            )
-        })?;
+        let width = width
+            .checked_neg()
+            .ok_or_else(|| error(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "number is out of range"))?;
         (true, width)
     } else {
         (align_left, width)

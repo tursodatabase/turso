@@ -1,0 +1,61 @@
+@database :memory:
+
+# The CTEs of an INSERT are outside the WITH clause of its SELECT source. As
+# in SQLite (sqlite3WithPush), a CTE of the source can have the name of a CTE
+# of the INSERT and hides it, and the source can read the CTEs of the INSERT.
+
+test insert-source-cte-hides-insert-cte {
+    CREATE TABLE t(x);
+    WITH a AS (SELECT 1) INSERT INTO t WITH a AS (SELECT 2) SELECT * FROM a;
+    SELECT x FROM t;
+}
+expect {
+    2
+}
+
+test insert-source-recursive-cte-hides-insert-cte {
+    CREATE TABLE t(x);
+    WITH c(n) AS (SELECT 100)
+    INSERT INTO t
+    WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3)
+    SELECT n FROM c;
+    SELECT x FROM t;
+}
+expect {
+    1
+    2
+    3
+}
+
+test insert-source-recursive-cte-reads-insert-cte {
+    CREATE TABLE t(x);
+    WITH a(v) AS (SELECT 3)
+    INSERT INTO t
+    WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c, a WHERE n < v)
+    SELECT n FROM c;
+    SELECT x FROM t;
+}
+expect {
+    1
+    2
+    3
+}
+
+test insert-source-cte-reads-insert-cte {
+    CREATE TABLE t(x);
+    WITH a AS (SELECT 1) INSERT INTO t WITH b AS (SELECT * FROM a) SELECT * FROM b;
+    SELECT x FROM t;
+}
+expect {
+    1
+}
+
+test insert-values-reads-insert-cte {
+    CREATE TABLE t(x);
+    WITH a(v) AS (SELECT 7) INSERT INTO t VALUES ((SELECT v FROM a)), (8);
+    SELECT x FROM t;
+}
+expect {
+    7
+    8
+}

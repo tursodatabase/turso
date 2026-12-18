@@ -1,6 +1,11 @@
 //! Which function runs a call, from the types of its arguments. The engine
 //! asks `choose_function` for each call before it compiles it.
 //!
+//! The resolver (`function_resolution.rs`) is how a function must work: it
+//! chooses a row of `pg_proc`. The rules in this file are for the functions in
+//! `LEGACY_FUNCTIONS`, which are found by name. Do not add a function or a rule
+//! for a new function here. Add its rows to `PROCS` and resolve it.
+//!
 //! FIXME(pg-catalog): The rules here hand-code which functions of pg_proc take a numeric or a float, and what PostgreSQL does with such an argument. A lookup of the argument types in pg_proc, with the implicit casts of pg_cast, replaces them.
 
 use crate::catalog::{pg_type_category, pg_type_oid};
@@ -8,12 +13,12 @@ use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use crate::functions::undefined_function;
 use crate::operators::operand_type_name;
 use crate::pg_type::{numeric_function_name, INTERVAL_AVG, INTERVAL_SUM, NUMERIC_AVG, NUMERIC_SUM};
-use crate::procs::PROCS;
+use crate::procs::procs_named;
 use turso_core::ast;
 use turso_core::dialect::{ChosenFunction, EngineType, FunctionChoice, OperandType};
 use turso_core::{Register, Result, Value};
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_AMBIGUOUS_FUNCTION, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_UNDEFINED_FUNCTION,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_AMBIGUOUS_FUNCTION, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_UNDEFINED_FUNCTION,
 };
 
 /// What a call of a function does when an argument is a numeric.
@@ -49,6 +54,8 @@ const NUMERIC_ROWS: [(&str, NumericRow); 53] = [
     ("unlikely", NumericRow::PassThrough),
     ("to_json", NumericRow::PassThrough),
     ("to_jsonb", NumericRow::PassThrough),
+    // The engine's constructor of a record, which keeps each field as it is.
+    ("record", NumericRow::PassThrough),
     ("jsonb_field", NumericRow::PassThrough),
     ("jsonb_field_text", NumericRow::PassThrough),
     ("lag", NumericRow::PassThrough),
@@ -85,7 +92,6 @@ const NUMERIC_ROWS: [(&str, NumericRow); 53] = [
     ("asin", NumericRow::CastToFloat8),
     ("acos", NumericRow::CastToFloat8),
     ("atan", NumericRow::CastToFloat8),
-    ("to_char", NumericRow::CastToFloat8),
     ("make_interval", NumericRow::CastToFloat8),
 ];
 
@@ -118,7 +124,7 @@ pub(crate) fn reject_stored_numeric(name: &str, args: &[Register]) -> Result<()>
 
 fn refused_numeric(name: &str) -> turso_core::LimboError {
     sqlstate_error(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        ERRCODE_FEATURE_NOT_SUPPORTED,
         format!("function {name}(numeric) is not supported"),
         None,
     )
@@ -129,7 +135,11 @@ pub(crate) fn choose_function(
     windowed: bool,
     args: &dyn Fn() -> Vec<OperandType>,
 ) -> Result<FunctionChoice> {
-    let name = name.to_ascii_lowercase();
+    let name = match name {
+        turso_pg_parser::functions::GREATEST_FUNCTION => "greatest".to_string(),
+        turso_pg_parser::functions::LEAST_FUNCTION => "least".to_string(),
+        other => other.to_ascii_lowercase(),
+    };
     if name == NUMERIC_SUM || name == NUMERIC_AVG {
         return Ok(cast_result("numeric"));
     }
@@ -140,7 +150,13 @@ pub(crate) fn choose_function(
     if name == "~~*" {
         return crate::operators::choose_ilike(&args);
     }
-    if PROCS.iter().any(|row| row.name == name) {
+    if name == "row_to_json" && matches!(args.len(), 1 | 2) {
+        return choose_row_to_json(&args);
+    }
+    if let Some(choice) = crate::function_resolution::choose(&name, &args)? {
+        return Ok(choice);
+    }
+    if !procs_named(&name).is_empty() {
         check_arguments_that_never_cast(&name, &args)?;
     }
     // `numeric(numeric, int4)` gives a numeric.
@@ -154,9 +170,6 @@ pub(crate) fn choose_function(
     }
     if name == "age" && matches!(args.len(), 1 | 2) {
         return choose_age(&args);
-    }
-    if name == "date_trunc" && matches!(args.len(), 2 | 3) {
-        return choose_date_trunc(&args);
     }
     if args.iter().any(is_numeric) {
         return choose_numeric_call(&name, windowed, args);
@@ -180,13 +193,6 @@ pub(crate) fn choose_function(
                 None => FunctionChoice::LeftToTheEngine,
             }
         }
-        "to_char" if args.first().and_then(registered_time_type).is_some() => {
-            FunctionChoice::Chosen(ChosenFunction {
-                function: Some("to_char_of_time_type".to_string()),
-                cast_args: vec![],
-                cast_result: None,
-            })
-        }
         "sum" | "avg"
             if matches!(
                 args.first().and_then(registered_time_type),
@@ -196,7 +202,7 @@ pub(crate) fn choose_function(
             // FIXME(pg-catalog): A native aggregate cannot be a window function yet, as for numeric.
             if windowed {
                 return Err(sqlstate_error(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
                     format!("{name} of an interval as a window function is not supported"),
                     None,
                 ));
@@ -243,13 +249,18 @@ pub(crate) fn choose_function(
             FunctionChoice::LeftToTheEngine => aggregate_of_floats(args, Some("float8")),
             chosen => chosen,
         },
-        // The translator writes `greatest` and `least` as the `max` and `min` of several
-        // arguments.
         // The translator writes ARRAY[...] as a call of `array`.
         "array" if args.len() > 1 => common_type_choice(&name, args)?,
         "min" | "max" if args.len() > 1 => common_type_choice(&name, args)?,
         "min" | "max" => aggregate_of_floats(args, None),
         "coalesce" | "ifnull" | "greatest" | "least" => common_type_choice(&name, args)?,
+        // FIXME(pg-proc-only): Do not use this. The engine runs the call as a
+        // SQLite function on the stored form of the arguments, whatever their
+        // types are. PostgreSQL refuses most of these calls, and runs the others
+        // with other results (`round(2.5::float8)`, `greatest(NULL, 2)`). Every
+        // call must be resolved through pg_proc and run the function of the
+        // `prosrc` of its row. Do not add a rule, a name or a function that
+        // leaves a call here. This arm is to be removed.
         _ => FunctionChoice::LeftToTheEngine,
     })
 }
@@ -414,9 +425,10 @@ fn check_arguments_that_never_cast(name: &str, args: &[OperandType]) -> Result<(
     if oids.iter().all(Option::is_none) {
         return Ok(());
     }
-    let mut same_arity = PROCS
+    let mut same_arity = procs_named(name)
         .iter()
-        .filter(|row| row.name == name && row.arg_types.len() == args.len())
+        .copied()
+        .filter(|row| row.arg_types.len() == args.len())
         .peekable();
     if same_arity.peek().is_none() {
         return Ok(());
@@ -571,9 +583,13 @@ fn choose_age(args: &[OperandType]) -> Result<FunctionChoice> {
         && args
             .iter()
             .any(|arg| registered_time_type(arg) == Some("timestamp"));
-    if let [OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed] = args {
+    if let [OperandType::StringLiteral(_)
+    | OperandType::Untyped
+    | OperandType::Unnamed
+    | OperandType::Null] = args
+    {
         return Err(sqlstate_error_with_hint(
-            SQLSTATE_AMBIGUOUS_FUNCTION,
+            ERRCODE_AMBIGUOUS_FUNCTION,
             "function age(unknown) is not unique",
             "Could not choose a best candidate function. You might need to add explicit type casts.",
         ));
@@ -588,7 +604,7 @@ fn choose_age(args: &[OperandType]) -> Result<FunctionChoice> {
                     "timestamptz"
                 }))
             }
-            OperandType::Unnamed => None,
+            OperandType::Unnamed | OperandType::Null => None,
             _ => match registered_time_type(arg) {
                 Some("timestamp" | "timestamptz") => None,
                 Some("date") => Some(type_named("timestamp")),
@@ -607,54 +623,44 @@ fn choose_age(args: &[OperandType]) -> Result<FunctionChoice> {
     }))
 }
 
-/// The choice of `date_trunc(text, timestamp)`, `date_trunc(text, timestamptz)`,
-/// `date_trunc(text, timestamptz, text)` and `date_trunc(text, interval)`. A date in
-/// the second place is cast to timestamptz, the preferred type of the
-/// timestamps, and a time to interval. An untyped literal there is ambiguous
-/// (42725) unless a time zone follows. A second argument of any other type finds
-/// no function.
+/// The choice of `row_to_json(record)` and `row_to_json(record, boolean)`.
+/// Arguments of any other types find no function. A NULL, a parameter and a
+/// string literal have no type of their own, so they take the type of the
+/// parameter, as in PostgreSQL.
 ///
-/// FIXME(pg-catalog): This hand-codes the rows of `date_trunc` in pg_proc and the
-/// implicit casts to their arguments. Resolving the call by the rows replaces it.
-fn choose_date_trunc(args: &[OperandType]) -> Result<FunctionChoice> {
-    let names = || -> Vec<String> { args.iter().map(operand_type_name).collect() };
-    let cast = match &args[1] {
-        // With a time zone, the one row takes a timestamptz.
-        OperandType::StringLiteral(_) | OperandType::Untyped if args.len() == 3 => {
-            Some(type_named("timestamptz"))
-        }
-        OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed
-            if args.len() == 2 =>
-        {
-            let names = names();
-            return Err(sqlstate_error_with_hint(
-                SQLSTATE_AMBIGUOUS_FUNCTION,
-                format!(
-                    "function date_trunc({}) is not unique",
-                    names.join(", ")
-                ),
-                "Could not choose a best candidate function. You might need to add explicit type casts.",
-            ));
-        }
-        OperandType::Unnamed => None,
-        arg => match registered_time_type(arg) {
-            Some("timestamp" | "timestamptz" | "interval") => None,
-            Some("date") => Some(type_named("timestamptz")),
-            Some("time") => Some(type_named("interval")),
-            _ => {
-                let names = names();
-                let names: Vec<&str> = names.iter().map(String::as_str).collect();
-                return Err(undefined_function("date_trunc", &names));
-            }
-        },
+/// FIXME(pg-catalog): This hand-codes the proargtypes of row_to_json in
+/// pg_proc, which are (record) and (record, boolean). Resolving the call by
+/// the rows replaces it.
+fn choose_row_to_json(args: &[OperandType]) -> Result<FunctionChoice> {
+    let has_no_type = |arg: &OperandType| {
+        matches!(
+            arg,
+            OperandType::StringLiteral(_)
+                | OperandType::Untyped
+                | OperandType::Unnamed
+                | OperandType::Null
+        )
     };
-    let mut cast_args = vec![None; args.len()];
-    cast_args[1] = cast;
-    Ok(FunctionChoice::Chosen(ChosenFunction {
-        function: None,
-        cast_args,
-        cast_result: None,
-    }))
+    let record = &args[0];
+    let record_fits = has_no_type(record) || matches!(record, OperandType::Record);
+    let pretty_fits = args
+        .get(1)
+        .is_none_or(|pretty| has_no_type(pretty) || operand_type_name(pretty) == "boolean");
+    if !record_fits || !pretty_fits {
+        let names: Vec<String> = args.iter().map(operand_type_name).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        return Err(undefined_function("row_to_json", &names));
+    }
+    if matches!(record, OperandType::StringLiteral(_)) {
+        // PostgreSQL reads the literal as the text of a record, and it has
+        // no input for a record whose type is not declared.
+        return Err(sqlstate_error(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            "input of anonymous composite types is not implemented",
+            None,
+        ));
+    }
+    Ok(FunctionChoice::LeftToTheEngine)
 }
 
 /// The registered date, timestamp, timestamptz or interval type of an operand.
@@ -775,7 +781,7 @@ fn refuse_numbers(name: &str, args: &[OperandType]) -> turso_core::LimboError {
         .collect();
     types.truncate(args.len());
     sqlstate_error(
-        SQLSTATE_UNDEFINED_FUNCTION,
+        ERRCODE_UNDEFINED_FUNCTION,
         format!("function {name}({}) does not exist", types.join(", ")),
         None,
     )
@@ -808,7 +814,7 @@ pub(crate) fn refuse_untyped_next_to_enum(
     });
     if has_enum && has_untyped {
         return Err(sqlstate_error_with_hint(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            ERRCODE_FEATURE_NOT_SUPPORTED,
             format!("{what} of an enum array and a value of unknown type is not supported"),
             "Cast the value to the enum type or to the enum array type.",
         ));
@@ -931,6 +937,7 @@ const NETWORK_POLYMORPHIC_FUNCTIONS: &[&str] = &[
     "min",
     "nth_value",
     "nullif",
+    "record",
 ];
 
 /// The choice of the call of `name` when an argument is an inet or a cidr. The

@@ -20,7 +20,7 @@ use crate::{
         self,
         display::PlanContext,
         emitter::TransactionMode,
-        plan::{BitSet, Plan, TableReferences},
+        plan::{BitSet, NameSource, Plan, TableReferences},
     },
     turso_assert, turso_soft_unreachable,
     vdbe::{
@@ -38,6 +38,15 @@ use crate::{
 type ProgramExecutionState = vdbe::ProgramExecutionState;
 type Row = vdbe::Row;
 type StepResult = vdbe::StepResult;
+
+/// Which parser reads the SQL text of a statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SqlText {
+    /// The parser of the dialect of the database.
+    Dialect,
+    /// The SQLite parser: the text is the engine's own, in SQLite syntax.
+    Engine,
+}
 
 /// Classifies how a [`Statement`] participates in connection-level lifecycle
 /// and active-statement accounting.
@@ -178,6 +187,9 @@ pub struct ColumnTypeInfo {
     /// than raw bytes. The `kind` field carries that distinction directly
     /// without forcing the caller to re-query the schema.
     pub kind: ColumnTypeKind,
+    /// The type that the dialect assigned to the column, such as a pg_type
+    /// oid and type modifier. `None` when the dialect assigned none.
+    pub dialect_type: Option<crate::ast::DialectType>,
 }
 
 /// Classification of a result column's declared type.
@@ -232,8 +244,9 @@ pub struct Statement {
     query_mode: QueryMode,
     /// Flag to show if the statement was busy
     busy: bool,
-    /// Busy handler state for tracking invocations and timeouts
-    busy_handler_state: Option<BusyHandlerState>,
+    /// Busy handler state for tracking invocations and timeouts. Boxed,
+    /// because few steps are busy and the state is 48 bytes.
+    busy_handler_state: Option<Box<BusyHandlerState>>,
     /// Per-execution timeout override for this statement.
     /// - `None`: use connection default
     /// - `Some(Some(duration))`: override with a query-specific timeout
@@ -254,7 +267,8 @@ pub struct Statement {
     counted_as_active_root: bool,
     /// Post-ANALYZE stats refresh still in flight. `_step` drives it, handing
     /// its waits to the caller, and reports `Done` only once it has finished.
-    analyze_refresh: Option<RefreshAnalyzeStatsState>,
+    /// Boxed, because only ANALYZE has one and the state is 72 bytes.
+    analyze_refresh: Option<Box<RefreshAnalyzeStatsState>>,
     /// True for the parked statement backing an incremental blob handle.
     /// Counted separately in `Connection::n_active_blob_statements` so
     /// explicit checkpoints can subtract it — an open blob handle must not
@@ -268,6 +282,12 @@ pub struct Statement {
     /// Boxed because a `Cmd` is about 440 bytes, and most statements have no
     /// command here: each move of a statement copies all of its bytes.
     reprepare_cmd: Option<Box<Cmd>>,
+    /// The parser that reads the SQL text when the statement is prepared again.
+    sql_text: SqlText,
+    /// The number of times that a step prepared the statement again. Unlike
+    /// [`StatementStatusCounter::Reprepare`], it cannot be reset and it does
+    /// not include the statements of subprograms.
+    reprepare_count: u64,
 }
 
 crate::assert::assert_send_sync!(Statement);
@@ -362,6 +382,12 @@ impl Statement {
             nested_guard_active,
             analyze_refresh: None,
             reprepare_cmd: None,
+            reprepare_count: 0,
+            sql_text: if origin.is_engine() {
+                SqlText::Engine
+            } else {
+                SqlText::Dialect
+            },
         })
     }
 
@@ -516,6 +542,14 @@ impl Statement {
         }
     }
 
+    /// Returns the number of times that a step prepared this statement again.
+    /// When the number changes, the result columns can be different, so a
+    /// caller that keeps a copy of their names or types must read them again.
+    /// [`Self::reset_stmt_status`] and [`Self::reset_metrics`] do not reset it.
+    pub fn reprepare_count(&self) -> u64 {
+        self.reprepare_count
+    }
+
     pub fn reset_stmt_status(&mut self, counter: StatementStatusCounter) {
         self.state.reset_stmt_status(counter);
     }
@@ -652,7 +686,7 @@ impl Statement {
     /// `sqlite_stat1` scan waits and `Done` once it finished or gave up; the
     /// refresh is best-effort, so its errors are logged, not surfaced.
     fn drive_analyze_refresh(&mut self, waker: Option<&Waker>) -> Result<StepResult> {
-        let Some(refresh) = self.analyze_refresh.as_mut() else {
+        let Some(refresh) = self.analyze_refresh.as_deref_mut() else {
             return Ok(StepResult::Done);
         };
         match refresh_analyze_stats_nonblock(&self.connection, refresh) {
@@ -811,7 +845,7 @@ impl Statement {
                 // for another transaction, and only the caller's scheduler can
                 // let that transaction run. Until it finishes this statement
                 // keeps reporting IO/Yield, then Done.
-                self.analyze_refresh = Some(RefreshAnalyzeStatsState::Start);
+                self.analyze_refresh = Some(Box::new(RefreshAnalyzeStatsState::Start));
                 return self.drive_analyze_refresh(waker);
             }
         } else {
@@ -826,7 +860,7 @@ impl Statement {
             // Initialize or get existing busy handler state
             let busy_state = self
                 .busy_handler_state
-                .get_or_insert_with(|| BusyHandlerState::new(now));
+                .get_or_insert_with(|| Box::new(BusyHandlerState::new(now)));
 
             // Invoke the busy handler to determine if we should retry
             if busy_state.invoke(&handler, now) {
@@ -985,19 +1019,15 @@ impl Statement {
         self.state.statement_times = Some(times);
     }
 
-    /// Moves the parent statement's immediate FK violation counter and error
-    /// into this subprogram so parent and child share one statement counter.
-    pub(crate) fn set_fk_immediate_violations(
-        &mut self,
-        count: isize,
-        violation: Option<LimboError>,
-    ) {
-        self.state.set_fk_immediate_violations(count, violation);
+    /// Moves the parent statement's immediate FK violation state into this
+    /// subprogram so parent and child share one statement counter.
+    pub(crate) fn set_fk_immediate_violations(&mut self, violations: vdbe::StmtFkViolations) {
+        self.state.set_fk_immediate_violations(violations);
     }
 
-    /// Moves this subprogram's immediate FK violation counter and error back
-    /// to the parent statement when the subprogram finishes.
-    pub(crate) fn take_fk_immediate_violations(&mut self) -> (isize, Option<LimboError>) {
+    /// Moves this subprogram's immediate FK violation state back to the parent
+    /// statement when the subprogram finishes.
+    pub(crate) fn take_fk_immediate_violations(&mut self) -> vdbe::StmtFkViolations {
         self.state.take_fk_immediate_violations()
     }
 
@@ -1214,6 +1244,10 @@ impl Statement {
         self.reprepare_cmd = Some(Box::new(cmd));
     }
 
+    pub(crate) fn read_sql_as(&mut self, sql_text: SqlText) {
+        self.sql_text = sql_text;
+    }
+
     fn reprepare(&mut self) -> Result<()> {
         tracing::trace!("repreparing statement");
         let conn = self.connection.clone();
@@ -1229,7 +1263,7 @@ impl Statement {
             let cmd = match &self.reprepare_cmd {
                 Some(cmd) => Cmd::clone(cmd),
                 None => {
-                    let (cmd, _) = conn.parse_sql(&self.program.sql)?;
+                    let (cmd, _) = conn.parse_sql_as(&self.program.sql, self.sql_text)?;
                     cmd.expect("Same SQL string should be able to be parsed")
                 }
             };
@@ -1273,6 +1307,7 @@ impl Statement {
         )?;
         self.state.metrics.reprepares = self.state.metrics.reprepares.saturating_add(1);
         self.program = new_program;
+        self.reprepare_count = self.reprepare_count.wrapping_add(1);
         // Load the parameters back into the state
         self.state.parameters = parameters;
         Ok(())
@@ -1315,13 +1350,22 @@ impl Statement {
                 let short = self.connection.get_short_column_names();
 
                 // 2. For column and rowid references, apply full/short column name logic.
+                // A column that the planner bound as an expression is not a column
+                // reference, also after a rewrite replaced it with a column of a subquery.
                 let reference =
                     crate::translate::expr::unwrap_parens(&column.expr).unwrap_or(&column.expr);
                 match reference {
                     crate::ast::Expr::Column { table, .. }
-                    | crate::ast::Expr::RowId { table, .. } => {
+                    | crate::ast::Expr::RowId { table, .. }
+                        if !matches!(column.name_source, NameSource::Text) =>
+                    {
                         if full {
-                            // full_column_names=ON: use REAL_TABLE_NAME.COLUMN
+                            // full_column_names=ON: use REAL_TABLE_NAME.COLUMN. The column that
+                            // the planner bound gives them, because a rewrite can move the
+                            // reference into a subquery.
+                            if let Some((table, name)) = column.name_source.column() {
+                                return Cow::Owned(format!("{}.{}", table.legacy_name(), name));
+                            }
                             if let Some((_, table_ref)) = self
                                 .program
                                 .table_references
@@ -1330,9 +1374,7 @@ impl Statement {
                                 let col_name = match reference {
                                     crate::ast::Expr::Column {
                                         column: col_idx, ..
-                                    } => table_ref
-                                        .get_column_at(*col_idx)
-                                        .and_then(|c| c.name.as_deref()),
+                                    } => table_ref.get_column_at(*col_idx).map(|c| c.name.as_str()),
                                     // The rowid alias column, else rowid.
                                     _ => column.name(&self.program.table_references),
                                 }
@@ -1471,7 +1513,7 @@ impl Statement {
         };
         let (column, declared_type) = match table_column {
             Some(table_column) => (
-                table_column.name.clone()?,
+                table_column.name.clone(),
                 Some(table_column.declared_type()).filter(|ty| !ty.is_empty()),
             ),
             None => ("rowid".to_string(), Some("INTEGER".to_string())),
@@ -1603,51 +1645,23 @@ impl Statement {
     }
 
     pub fn bind_at(&mut self, index: NonZero<usize>, value: Value) -> Result<()> {
+        // The first push to a Vec makes room for 4 values, also when the
+        // program has one parameter. Thus the first bind makes room for the
+        // parameters of the program only. A clear of the bindings keeps the
+        // room.
+        if self.state.parameters.capacity() == 0 {
+            self.state
+                .parameters
+                .reserve_exact(self.program.parameters.count());
+        }
         self.state.bind_at(index, value)?;
         Ok(())
     }
 
-    /// Returns the SQL text with every parameter marker replaced by the
-    /// literal of its currently bound value (NULL when unbound), following
-    /// SQLite's sqlite3_expanded_sql rendering. The dialect finds the
-    /// markers, so string literals, quoted identifiers and comments are
-    /// never mistaken for markers. Each marker resolves to its bind index
-    /// from its own text: `?N` carries the number, named markers are looked
-    /// up in the parameter table (the same marker can occur several times),
-    /// and a bare `?` takes one more than the largest number assigned so
-    /// far, which is SQLite's numbering rule.
-    pub fn expanded_sql(&self) -> String {
-        let sql = self.get_sql();
-        let Ok(markers) = self.connection.dialect().parameter_marker_ranges(sql) else {
-            // The statement already parsed once, so finding its markers
-            // cannot fail; return the unexpanded SQL if it somehow does.
-            return sql.to_string();
-        };
-        let params = &self.program.parameters;
-        let mut out = String::with_capacity(sql.len());
-        let mut max_index = 0usize;
-        let mut copied_up_to = 0;
-        for marker in markers {
-            out.push_str(&sql[copied_up_to..marker.start]);
-            copied_up_to = marker.end;
-            let text = &sql[marker];
-            let index = if let Some(digits) = text.strip_prefix('?') {
-                if digits.is_empty() {
-                    max_index + 1
-                } else {
-                    digits.parse().unwrap_or(0)
-                }
-            } else {
-                params.index(text).map_or(0, |i| i.get())
-            };
-            max_index = max_index.max(index);
-            let value = NonZero::new(index)
-                .map(|i| self.state.get_parameter(i))
-                .unwrap_or(Value::Null);
-            append_expanded_literal(&mut out, &value);
-        }
-        out.push_str(&sql[copied_up_to..]);
-        out
+    /// The value that is bound to the parameter `index`, or NULL when no
+    /// value is bound.
+    pub fn parameter_value(&self, index: NonZero<usize>) -> Value {
+        self.state.get_parameter(index)
     }
 
     pub fn clear_bindings(&mut self) {
@@ -1800,7 +1814,7 @@ impl Statement {
                         &self.pager,
                         0,
                         "",
-                        None,
+                        crate::vdbe::insn::HaltAction::ABORT,
                         None,
                     ) {
                         Ok(vdbe::execute::InsnFunctionStepResult::Done) => {
@@ -1951,40 +1965,6 @@ impl Statement {
     /// Prefer to use helper methods instead such as [Self::run_with_row_callback]
     pub fn _io(&self) -> &dyn crate::IO {
         self.pager.io.as_ref()
-    }
-}
-
-/// Appends `value` to `out` as a SQL literal, the way SQLite renders bound
-/// parameters into expanded SQL: NULL, decimal integers, floats, single-quoted
-/// text with embedded quotes doubled, and x'..' hex blobs.
-///
-/// This deliberately does not reuse Value::exec_quote: SQLite's quote() and
-/// its expanded-SQL rendering differ (quote() emits X'..' uppercase blobs and
-/// truncates text at an embedded NUL; expanded SQL emits x'..' lowercase).
-fn append_expanded_literal(out: &mut String, value: &Value) {
-    use std::fmt::Write;
-    match value {
-        Value::Null => out.push_str("NULL"),
-        Value::Text(t) => {
-            out.push('\'');
-            for ch in t.as_str().chars() {
-                if ch == '\'' {
-                    out.push('\'');
-                }
-                out.push(ch);
-            }
-            out.push('\'');
-        }
-        Value::Blob(b) => {
-            out.push_str("x'");
-            for byte in b.iter() {
-                let _ = write!(out, "{byte:02x}");
-            }
-            out.push('\'');
-        }
-        other => {
-            let _ = write!(out, "{other}");
-        }
     }
 }
 

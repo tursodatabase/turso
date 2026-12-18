@@ -1,8 +1,9 @@
 //! The decisions of a dialect to accept or refuse a statement.
 
-use super::{CastSource, TypeRef};
-use crate::schema::ForeignKeyTargetProblem;
-use crate::Result;
+use super::{CastSource, Dependent, TypeRef};
+use crate::namespace::NamespaceId;
+use crate::schema::{BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, TypeDef};
+use crate::{ast, Connection, Result};
 
 /// Decisions of a dialect to accept or refuse a statement that the engine
 /// can execute.
@@ -25,6 +26,22 @@ pub trait DialectChecks {
     /// relation catalog.
     fn check_capture_data_changes(&self) -> Result<()>;
 
+    /// Refuses the registered type `type_def`, with `array_dimensions` array
+    /// dimensions, as the declared type of the column `column` of a table. It
+    /// runs after the statement is known to create the column.
+    ///
+    /// PostgreSQL refuses a pseudo-type such as void or anyelement, which
+    /// types an expression and never a column. SQLite registers no such type.
+    fn check_column_type(
+        &self,
+        column: &str,
+        type_def: &TypeDef,
+        array_dimensions: u32,
+    ) -> Result<()>;
+
+    /// Refuses the registered type `type_def` as the base type of a domain.
+    fn check_domain_base_type(&self, type_def: &TypeDef) -> Result<()>;
+
     /// Checks the type of a result column of CREATE TABLE AS or SELECT INTO
     /// before the table is created. `type_name` is the custom type of the
     /// column, or `None` when its type is not known at that point.
@@ -46,13 +63,16 @@ pub trait DialectChecks {
     fn check_string_literal_comparison(&self, type_name: &str) -> Result<()>;
 
     /// Fails when the DEFAULT of the column `column_name` cannot be written to
-    /// a column of the type `column_type`. `source` gives the type of the
-    /// DEFAULT.
+    /// a column of the type `column_type`. `cast_target` is the type that the
+    /// DEFAULT is cast to: `column_type`, or the type it is based on when it
+    /// is a domain. An error names `column_type`. `source` gives the type of
+    /// the DEFAULT.
     fn check_column_default(
         &self,
         column_name: &str,
         source: &dyn Fn() -> CastSource,
         column_type: &TypeRef,
+        cast_target: &TypeRef,
     ) -> Result<()>;
 
     /// Refuses a foreign key of a new table whose target cannot be its
@@ -67,5 +87,97 @@ pub trait DialectChecks {
     fn check_foreign_key_target<'a>(
         &self,
         problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
+    ) -> Result<()>;
+
+    /// Refuses the foreign key `fk` of the table `child` when a column of the
+    /// key has a type that cannot be compared with the type of the column of
+    /// `parent` that it references. PostgreSQL refuses such a foreign key.
+    /// SQLite accepts a foreign key whatever the types of its columns are.
+    ///
+    /// Core calls this in CREATE TABLE and in ALTER TABLE ADD FOREIGN KEY,
+    /// after this dialect's [Self::check_foreign_key_target] accepted the
+    /// target of the key and after the check of the REFERENCES privilege, as
+    /// PostgreSQL does. Each column of the key is a column of `child`.
+    /// `parent` is the same table as `child` when the key references its own
+    /// table. The primary key of a new table can name a column that the table
+    /// does not have: a later check reports that.
+    fn check_foreign_key_column_types(
+        &self,
+        schema: &Schema,
+        fk: &ForeignKey,
+        child: &BTreeTable,
+        parent: &BTreeTable,
+    ) -> Result<()>;
+
+    /// Fails when `condition` cannot be the condition of `construct`, such as
+    /// CHECK, because of its type. `condition` can also be an argument of
+    /// `construct`, such as NOT, AND or OR. `source` gives the type of
+    /// `condition` without its domains. `domain` gives the name of the domain
+    /// that is the type of `condition`, or None when its type is not a domain.
+    /// `condition_type` is the type of conditions of the schema (see
+    /// `Schema::type_of_conditions`).
+    ///
+    /// SQLite takes a value of any type as a condition.
+    fn check_condition_type(
+        &self,
+        construct: &str,
+        condition: &ast::Expr,
+        source: &dyn Fn() -> CastSource,
+        domain: &dyn Fn() -> Option<String>,
+        condition_type: &TypeRef,
+    ) -> Result<()>;
+
+    /// Fails when an index key cannot have a column of the type `column_type`.
+    /// `base_type` is the type of the values of the column: `column_type`
+    /// without its domains. CREATE INDEX makes an index. The UNIQUE and PRIMARY
+    /// KEY constraints of CREATE TABLE and ALTER TABLE also make an index.
+    ///
+    /// SQLite indexes values of any type.
+    fn check_index_key_type(&self, column_type: &TypeRef, base_type: &TypeRef) -> Result<()>;
+
+    /// Refuses `TRUNCATE` of `table` in `namespace` because of `dependents`,
+    /// the objects that depend on the table (see
+    /// [super::Dialect::relation_dependents]) and that the statement does
+    /// not truncate too.
+    ///
+    /// PostgreSQL refuses with 0A000 when one of them is a foreign key, and
+    /// views do not count. SQLite has no `TRUNCATE`.
+    fn check_truncate(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &str,
+        dependents: &[Dependent],
+    ) -> Result<()>;
+
+    /// Refuses `DROP INDEX` of `index` in `namespace` when a foreign key
+    /// needs the index.
+    ///
+    /// PostgreSQL refuses with 2BP01 to drop the index that a foreign key
+    /// depends on (`pg_constraint.conindid`). The PostgreSQL frontend also
+    /// refuses with 0A000 to drop the last index with which Turso can check a
+    /// foreign key. SQLite drops the index, and each later statement that
+    /// checks the foreign key fails with "foreign key mismatch".
+    fn check_index_removal(
+        &self,
+        connection: &Connection,
+        schema: &Schema,
+        namespace: NamespaceId,
+        index: &Index,
+    ) -> Result<()>;
+
+    /// Refuses `ALTER TABLE ... DROP COLUMN` of the column at position
+    /// `column_index` of `table` in `namespace` when the parent key of a
+    /// foreign key includes the column.
+    ///
+    /// PostgreSQL refuses it with 2BP01. SQLite does not look at the foreign
+    /// keys that reference the table.
+    fn check_column_removal(
+        &self,
+        connection: &Connection,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &BTreeTable,
+        column_index: usize,
     ) -> Result<()>;
 }

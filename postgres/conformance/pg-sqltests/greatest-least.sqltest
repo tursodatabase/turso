@@ -1,0 +1,59 @@
+# GREATEST and LEAST are expressions, not aggregates, whatever the number of
+# arguments. The expected rows are PostgreSQL 18's.
+
+@database :memory:
+
+test greatest-of-one-argument-keeps-every-row {
+    CREATE TABLE t (a int4);
+    INSERT INTO t VALUES (1), (3), (2);
+    SELECT greatest(a) FROM t ORDER BY a;
+}
+expect {
+    1
+    2
+    3
+}
+
+test least-of-one-argument-keeps-every-row {
+    CREATE TABLE t (a int4);
+    INSERT INTO t VALUES (1), (3), (2);
+    SELECT least(a) FROM t ORDER BY a;
+}
+expect {
+    1
+    2
+    3
+}
+
+test greatest-and-least-of-several-arguments {
+    CREATE TABLE t (a int4, b int4);
+    INSERT INTO t VALUES (1, 5), (4, 2);
+    SELECT greatest(a, b, 3), least(a, b, 3) FROM t ORDER BY a;
+}
+expect {
+    5|1
+    4|2
+}
+
+test max-of-several-arguments-is-not-a-function {
+    SELECT max(1, 2);
+}
+@sqlstate 42883
+expect error {}
+
+test a-function-named-greatest-is-not-greatest {
+    CREATE FUNCTION "greatest"(int, int) RETURNS int LANGUAGE sql AS 'SELECT 42';
+    SELECT "greatest"(1, 2), greatest(1, 2);
+}
+expect {
+    42|2
+}
+
+test an-index-on-greatest-does-not-print-the-internal-name {
+    CREATE TABLE t (a int, b int);
+    CREATE INDEX ti ON t (greatest(a, b));
+    SELECT position('__pg_' IN pg_get_indexdef('ti'::regclass)) = 0, position('GREATEST' IN upper(pg_get_indexdef('ti'::regclass))) > 0;
+}
+expect {
+    t|t
+}

@@ -23,7 +23,7 @@ pub(crate) fn regtype_oid_of_text(conn: &Arc<Connection>, text: &str) -> Result<
     let named = lookup_type_name(conn, text)?;
     let element_oid = match named.kind {
         NamedTypeKind::BuiltIn { oid, .. } => oid,
-        NamedTypeKind::Custom => user_type_oid(&named.name),
+        NamedTypeKind::Custom { key } => user_type_oid(&key),
         NamedTypeKind::RowOfRelation => {
             return Err(not_supported(format!(
                 "a regtype of the row type of the relation \"{}\"",

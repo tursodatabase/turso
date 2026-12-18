@@ -67,7 +67,7 @@ pub fn translate_attach(
         Expr::Id(id) => {
             // For ATTACH, identifiers should be treated as filename strings
             program.emit_insn(Insn::String8 {
-                value: normalize_ident(id.as_str()),
+                value: normalize_ident(resolver.schema().ident_rules(), id.as_str()),
                 dest: arg_reg,
             });
         }
@@ -98,7 +98,7 @@ pub fn translate_attach(
             // For ATTACH, identifiers should be treated as name strings
             // Use normalize_ident to strip quotes from double-quoted identifiers
             program.emit_insn(Insn::String8 {
-                value: normalize_ident(id.as_str()),
+                value: normalize_ident(resolver.schema().ident_rules(), id.as_str()),
                 dest: arg_reg + 1,
             });
         }
@@ -168,7 +168,7 @@ pub fn translate_detach(
             // For DETACH, identifiers should be treated as name strings
             // Use normalize_ident to strip quotes from double-quoted identifiers
             program.emit_insn(Insn::String8 {
-                value: normalize_ident(id.as_str()),
+                value: normalize_ident(resolver.schema().ident_rules(), id.as_str()),
                 dest: arg_reg,
             });
         }
@@ -513,11 +513,11 @@ impl Connection {
                     }));
                 }
                 AttachDatabaseState::Init(init) => {
-                    let mut pager = Arc::new(crate::return_if_io!(init.db._init_nonblock(
+                    let mut pager = crate::return_if_io!(init.db._init_nonblock(
                         &mut init.init_st,
                         init.encryption_key.as_ref(),
                         None,
-                    )));
+                    ));
 
                     if !init.attached_is_fresh {
                         self.reject_initialized_attach_mismatches(&init.alias, &init.db, &pager)?;

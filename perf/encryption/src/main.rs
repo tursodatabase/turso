@@ -332,7 +332,7 @@ async fn setup_database(
     Ok(db)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn worker_thread(
     thread_id: usize,
     db: Database,

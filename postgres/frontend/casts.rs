@@ -29,10 +29,9 @@ use turso_core::{
     numeric_function, stored_numeric_from_text, stored_numeric_text, Connection, LimboError,
     Numeric, NumericFunction, Result, Value,
 };
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_CANNOT_COERCE, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_FEATURE_NOT_SUPPORTED,
-    SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_INVALID_TEXT_REPRESENTATION,
-    SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_CANNOT_COERCE, ERRCODE_DATATYPE_MISMATCH, ERRCODE_FEATURE_NOT_SUPPORTED,
+    ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,7 +112,7 @@ impl CastType {
 
     /// The name of the type as PostgreSQL's format_type() writes it in an
     /// error, such as `integer` for int4.
-    fn formatted_name(self) -> String {
+    pub(crate) fn formatted_name(self) -> String {
         format_type(self.oid(), None)
     }
 
@@ -327,9 +326,7 @@ pub(crate) fn modifier_coercion_function(ty: CastType) -> Option<&'static crate:
     let row = CASTS
         .iter()
         .find(|cast| cast.source == ty && cast.target == ty && cast.function != 0)?;
-    crate::procs::PROCS
-        .iter()
-        .find(|proc| proc.oid == row.function)
+    crate::procs::proc_with_oid(row.function)
 }
 
 /// Whether the implicit cast of a value of the type `oid` to text has a
@@ -423,7 +420,7 @@ pub(crate) fn resolve(
     }
     let (sqlstate, message) = match context {
         CastContext::Assignment => (
-            SQLSTATE_DATATYPE_MISMATCH,
+            ERRCODE_DATATYPE_MISMATCH,
             format!(
                 "a value of type {} cannot be assigned to type {}",
                 source.name(),
@@ -431,7 +428,7 @@ pub(crate) fn resolve(
             ),
         ),
         _ => (
-            SQLSTATE_CANNOT_COERCE,
+            ERRCODE_CANNOT_COERCE,
             format!(
                 "cannot cast type {} to {}",
                 source.formatted_name(),
@@ -623,7 +620,7 @@ fn from_jsonb(connection: &Arc<Connection>, value: &Value, target: CastType) -> 
         _ => return Ok(value.clone()),
     };
     Err(sqlstate_error(
-        SQLSTATE_INVALID_PARAMETER_VALUE,
+        ERRCODE_INVALID_PARAMETER_VALUE,
         format!(
             "cannot cast jsonb {kind} to type {}",
             target.formatted_name()
@@ -700,15 +697,7 @@ fn out_of_range(target: CastType) -> LimboError {
         Int4 => "integer out of range",
         _ => "bigint out of range",
     };
-    sqlstate_error(SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE, message, None)
-}
-
-fn input_error(text: &str, type_name: &str) -> LimboError {
-    sqlstate_error(
-        SQLSTATE_INVALID_TEXT_REPRESENTATION,
-        format!("invalid input syntax for type {type_name}: \"{text}\""),
-        None,
-    )
+    sqlstate_error(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, message, None)
 }
 
 fn to_float(value: &Value, source: CastType, target: CastType) -> Result<Value> {
@@ -716,12 +705,11 @@ fn to_float(value: &Value, source: CastType, target: CastType) -> Result<Value> 
     let number = match value {
         Value::Numeric(number) => *number,
         Value::Text(text) if source == CastType::Numeric => {
-            let float = text
-                .as_str()
-                .trim()
-                .parse()
-                .map_err(|_| input_error(text.as_str(), "numeric"))?;
-            Numeric::Float(turso_core::Double::new(float))
+            let read = type_input(target.oid()).expect("a float type has an INPUT");
+            match read(None, text.as_str())? {
+                Value::Numeric(number) => number,
+                other => return Ok(other),
+            }
         }
         _ => return Ok(value.clone()),
     };
@@ -755,7 +743,7 @@ fn to_numeric(value: &Value, source: CastType) -> Result<Value> {
 
 /// The integer that the numeric `text` rounds to, half away from zero, as
 /// PostgreSQL's numeric to integer casts do.
-fn numeric_text_to_i64(text: &str, target: CastType) -> Result<i64> {
+pub(crate) fn numeric_text_to_i64(text: &str, target: CastType) -> Result<i64> {
     let text = text.trim();
     let message = match text {
         "NaN" => Some("cannot convert NaN to "),
@@ -769,7 +757,7 @@ fn numeric_text_to_i64(text: &str, target: CastType) -> Result<i64> {
             _ => "bigint",
         };
         return Err(sqlstate_error(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            ERRCODE_FEATURE_NOT_SUPPORTED,
             format!("{message}{kind}"),
             None,
         ));

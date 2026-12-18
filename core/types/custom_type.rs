@@ -212,6 +212,12 @@ pub trait Type: Debug + Send + Sync {
         false
     }
 
+    /// Whether the type is a pseudo-type: the type of an expression, never
+    /// the type of a column.
+    fn is_pseudo(&self) -> bool {
+        false
+    }
+
     /// The value of a column of the type that has no DEFAULT of its own.
     fn default(&self) -> Option<Box<ast::Expr>> {
         None
@@ -244,13 +250,6 @@ pub trait Type: Debug + Send + Sync {
     /// as PostgreSQL's `numeric`, which then has no limits. When it may not,
     /// the bare name is SQLite's own type, as in `CAST(x AS NUMERIC)`.
     fn params_optional(&self) -> bool {
-        false
-    }
-
-    /// Whether a PRIMARY KEY of one column of the type is the rowid of its
-    /// table, as `INTEGER PRIMARY KEY` is. Such a type has BASE integer and
-    /// no ENCODE, so the rowid is the value.
-    fn can_be_rowid_alias(&self) -> bool {
         false
     }
 
@@ -318,7 +317,7 @@ impl UserType {
             }],
             base: "integer".to_string(),
             encode: Some(Box::new(super::enum_type::enum_encode(
-                &crate::util::dequote(name),
+                &crate::schema::type_key::display_name_of_key(&crate::util::dequote(name)),
                 &values,
             ))),
             coerce: None,

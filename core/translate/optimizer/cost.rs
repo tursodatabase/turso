@@ -6,7 +6,7 @@ use crate::translate::expr::{walk_expr, WalkControl};
 use crate::translate::optimizer::constraints::RangeConstraintRef;
 use crate::translate::plan::JoinedTable;
 
-use super::constraints::Constraint;
+use super::constraints::{Constraint, ConstraintOperator, EqConstraintRef};
 use super::cost_params::CostModelParams;
 
 /// A simple newtype wrapper over a f64 that represents the cost of an operation.
@@ -266,10 +266,15 @@ pub(crate) fn is_unique_point_lookup(
 ) -> bool {
     // Only plain `=` equalities count. An `IS` equality matches NULL keys, and
     // a UNIQUE index can store many NULL keys, so a key with an `IS` component
-    // can return many rows.
+    // can return many rows. An IN seeks once for each value, so it can also
+    // return many rows.
     let eq_count = usable_constraint_refs
         .iter()
-        .take_while(|cref| cref.eq.as_ref().is_some_and(|eq| !eq.null_matching))
+        .take_while(|cref| {
+            cref.eq
+                .as_ref()
+                .is_some_and(|eq| !eq.null_matching && eq.in_values.is_none())
+        })
         .count();
     index_info.unique && eq_count >= index_info.column_count
 }
@@ -388,9 +393,10 @@ pub(crate) fn estimate_rows_per_seek(
 
     let selectivity_multiplier: f64 = usable_constraint_refs
         .iter()
-        .map(|cref| {
+        .enumerate()
+        .map(|(key_pos, cref)| {
             if let Some(ref eq) = cref.eq {
-                return constraints[eq.constraint_pos].selectivity;
+                return key_selectivity(&constraints[eq.constraint_pos], eq, key_pos);
             }
             let mut selectivity = 1.0;
             if let Some(lower_bound) = cref.lower_bound {
@@ -474,8 +480,36 @@ fn join_probe_constant_selectivity(
     }
     equality_constraints
         .filter(|constraint| constraint.lhs_mask.is_empty())
-        .map(|constraint| constraint.selectivity)
+        .map(|constraint| match constraint.operator {
+            // The row count of the key already has one key for each IN
+            // value, so the constant counts with the selectivity of one value.
+            ConstraintOperator::In {
+                value_selectivity, ..
+            } => value_selectivity,
+            _ => constraint.selectivity,
+        })
         .product()
+}
+
+/// The selectivity of the key column `eq` at position `key_pos` of the key.
+///
+/// The selectivity of an IN term supposes that each IN value matches one
+/// row. After other key columns, an IN reads the rows of one key for each IN
+/// value, as `=` reads the rows of one key, so it counts the selectivity of
+/// `=` for each value. As the first key column, an IN keeps the estimate of
+/// the IN search of an index on that column, which reads one row for each
+/// value. Thus the plans that compare this search with other plans, for
+/// example with a multi-index OR, do not change.
+fn key_selectivity(constraint: &Constraint, eq: &EqConstraintRef, key_pos: usize) -> f64 {
+    match (constraint.operator, eq.in_values) {
+        (
+            ConstraintOperator::In {
+                value_selectivity, ..
+            },
+            Some(in_values),
+        ) if key_pos > 0 => (value_selectivity * in_values.max(1.0)).min(1.0),
+        _ => constraint.selectivity,
+    }
 }
 
 /// Estimate rows per seek using ANALYZE stats (sqlite_stat1 histogram data).
@@ -517,14 +551,43 @@ fn estimate_rows_from_analyze_stats(
     let table_stats = ctx
         .stats
         .table_stats(ctx.rhs_table.namespace.id, ctx.rhs_table.table.name())?;
-    let idx_stats = table_stats.index_stat(index.name.as_str())?;
+    let idx_stats = table_stats.index_stat(&index.name)?;
 
     if eq_prefix_len <= idx_stats.avg_rows_per_distinct_prefix.len() {
-        Some(idx_stats.avg_rows_per_distinct_prefix[eq_prefix_len - 1] as f64)
+        // The average is for one key. An IN column gives one key for each
+        // IN value.
+        Some(
+            idx_stats.avg_rows_per_distinct_prefix[eq_prefix_len - 1] as f64
+                * in_seeks_per_search(constraint_refs),
+        )
     } else {
         // Stats exist for this index but don't cover the equality prefix length.
         // Return None to fall through to selectivity-based estimation.
         None
+    }
+}
+
+/// The row count estimate of a table, with the costs that depend only on it.
+///
+/// The join order search costs each table once for each set of tables that
+/// can come before it. The B-tree depth takes two logarithms and the sort cost
+/// one, so the search computes them once for each table.
+#[derive(Debug, Clone, Copy)]
+pub struct TableRows {
+    pub rows: RowCountEstimate,
+    /// [estimate_btree_depth] of `rows` and `rows_per_table_page`.
+    pub btree_depth: f64,
+    /// [estimate_sort_cpu_cost] of `rows`.
+    pub sort_cpu_cost: Cost,
+}
+
+impl TableRows {
+    pub fn new(rows: RowCountEstimate, params: &CostModelParams) -> Self {
+        Self {
+            rows,
+            btree_depth: estimate_btree_depth(*rows, params.rows_per_table_page),
+            sort_cpu_cost: estimate_sort_cpu_cost(*rows, params),
+        }
     }
 }
 
@@ -540,14 +603,42 @@ pub fn estimate_cost_for_scan_or_seek(
     params: &CostModelParams,
     analyze_ctx: Option<&AnalyzeCtx>,
 ) -> Cost {
-    let base_row_count = *base_row_count;
-
     let Some(index_info) = index_info else {
         // Full table scan (no index)
-        return estimate_scan_cost(base_row_count, input_cardinality, params);
+        return estimate_scan_cost(*base_row_count, input_cardinality, params);
     };
+    let tree_depth = estimate_btree_depth(*base_row_count, params.rows_per_table_page);
+    estimate_seek_cost(
+        index_info,
+        constraints,
+        usable_constraint_refs,
+        input_cardinality,
+        base_row_count,
+        tree_depth,
+        is_index_ordered,
+        params,
+        analyze_ctx,
+    )
+}
 
-    let tree_depth = estimate_btree_depth(base_row_count, params.rows_per_table_page);
+/// [estimate_cost_for_scan_or_seek] with an index, where `tree_depth` is the
+/// [estimate_btree_depth] of `base_row_count` and `rows_per_table_page`.
+#[expect(clippy::too_many_arguments)]
+#[turso_macros::spec(
+    requires: tree_depth == estimate_btree_depth(*base_row_count, params.rows_per_table_page)
+)]
+pub(super) fn estimate_seek_cost(
+    index_info: IndexInfo,
+    constraints: &[Constraint],
+    usable_constraint_refs: &[RangeConstraintRef],
+    input_cardinality: f64,
+    base_row_count: RowCountEstimate,
+    tree_depth: f64,
+    is_index_ordered: bool,
+    params: &CostModelParams,
+    analyze_ctx: Option<&AnalyzeCtx>,
+) -> Cost {
+    let base_row_count = *base_row_count;
 
     if is_unique_point_lookup(index_info, usable_constraint_refs) {
         // Unique point lookup: 1 seek per input row, 1 row returned per seek
@@ -569,6 +660,13 @@ pub fn estimate_cost_for_scan_or_seek(
         analyze_ctx,
     );
 
+    // An IN column makes one seek for each IN value. `rows_per_seek` counts
+    // the rows of all of these seeks. The IN values of one search have the
+    // same key before the IN column, so their seeks read the pages that the
+    // first seek read. These pages are in the cache, and a seek after the
+    // first one costs only the comparisons of a binary search in each page.
+    let in_seeks = in_seeks_per_search(usable_constraint_refs);
+    let comparisons_per_seek = tree_depth * index_info.rows_per_leaf_page.max(2.0).log2();
     let base_cost = estimate_index_cost(
         base_row_count,
         tree_depth,
@@ -576,6 +674,8 @@ pub fn estimate_cost_for_scan_or_seek(
         input_cardinality, // num_seeks = outer cardinality
         rows_per_seek,
         params,
+    ) + Cost(
+        input_cardinality * (in_seeks - 1.0) * comparisons_per_seek * params.cpu_cost_per_seek,
     );
 
     let is_full_scan = usable_constraint_refs.is_empty();
@@ -588,6 +688,17 @@ pub fn estimate_cost_for_scan_or_seek(
     } else {
         base_cost
     }
+}
+
+/// The number of index seeks that one search makes: the product of the
+/// estimated value counts of the IN columns of the key, or 1 when the key has
+/// no IN column.
+fn in_seeks_per_search(usable_constraint_refs: &[RangeConstraintRef]) -> f64 {
+    usable_constraint_refs
+        .iter()
+        .filter_map(|cref| cref.eq.as_ref()?.in_values)
+        .map(|values| values.max(1.0))
+        .product()
 }
 
 #[cfg(test)]

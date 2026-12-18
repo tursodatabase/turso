@@ -112,6 +112,12 @@ harness = false
 required-features = ["bench"]
 
 [[bench]]
+name = "hash_join_sql_benchmark"
+path = "hash_join_sql_benchmark.rs"
+harness = false
+required-features = ["bench"]
+
+[[bench]]
 name = "write_perf_benchmark"
 path = "write_perf_benchmark.rs"
 harness = false
@@ -154,6 +160,11 @@ path = "prepare_benchmark.rs"
 harness = false
 
 [[bench]]
+name = "record_build_benchmark"
+path = "record_build_benchmark.rs"
+harness = false
+
+[[bench]]
 name = "record_recycling"
 path = "record_recycling.rs"
 harness = false
@@ -187,5 +198,21 @@ harness = false
 name = "string_expr_benchmark"
 path = "string_expr_benchmark.rs"
 harness = false
+
+[[bench]]
+name = "savepoint_rollback_benchmark"
+path = "savepoint_rollback_benchmark.rs"
+harness = false
+
+[[bench]]
+name = "drop_table_benchmark"
+path = "drop_table_benchmark.rs"
+harness = false
+
+[[bench]]
+name = "wal_spill_benchmark"
+path = "wal_spill_benchmark.rs"
+harness = false
+
 [lints]
 workspace = true

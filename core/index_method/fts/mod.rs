@@ -51,14 +51,14 @@ use tantivy::{
     fastfield::Column,
     index::SegmentId,
     indexer::{AddOperation, SegmentWriter},
-    query::{EnableScoring, Query, Scorer},
+    query::{EnableScoring, Query, Scorer, Weight},
     schema::{
         Field, FieldType, IndexRecordOption, JsonObjectOptions, OwnedValue, Schema,
         TextFieldIndexing, TextOptions,
     },
     tokenizer::{
-        NgramTokenizer, RawTokenizer, SimpleTokenizer, TextAnalyzer, TokenStream,
-        WhitespaceTokenizer,
+        Language, NgramTokenizer, RawTokenizer, SimpleTokenizer, Stemmer, TextAnalyzer, Token,
+        TokenFilter, TokenStream, Tokenizer, WhitespaceTokenizer,
     },
     DocAddress, DocSet, Index, IndexReader, IndexSettings, Searcher, SegmentReader,
     TantivyDocument, Term, TERMINATED,
@@ -84,7 +84,7 @@ use rows::{
 };
 
 /// Name identifier for the FTS index method, used in `CREATE INDEX ... USING fts`.
-pub const FTS_INDEX_METHOD_NAME: &str = "fts";
+pub(crate) const FTS_INDEX_METHOD_NAME: &str = "fts";
 
 /// The schema objects of one FTS index: one internal table and one key-only
 /// index over `(path, chunk_no, bytes)`.
@@ -135,7 +135,7 @@ fn key_info() -> KeyInfo {
 }
 
 /// Memory budget for Tantivy's per-segment writer arena.
-pub const DEFAULT_MEMORY_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_MEMORY_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 /// Memory budget of the segment writer for each buffered document. A batch of
 /// `BATCH_COMMIT_SIZE` documents gets an initial term table of 2^15 entries,
@@ -148,7 +148,7 @@ const SEGMENT_MEMORY_BUDGET_BYTES_PER_DOC: usize = 1024;
 const MIN_SEGMENT_MEMORY_BUDGET_BYTES: usize = 32 * 1024;
 
 /// Chunk size (512 KiB) for splitting segment files into backing rows.
-pub const DEFAULT_CHUNK_SIZE: usize = 512 * 1024;
+const DEFAULT_CHUNK_SIZE: usize = 512 * 1024;
 
 /// Documents and tombstones buffered before an intra-statement flush builds
 /// an immutable segment. Statement end always flushes whatever is buffered.
@@ -229,7 +229,7 @@ crate::thread::thread_local! {
 /// Standalone function that can be used without an FTS index.
 /// It tokenizes both the query and text using Tantivy's default tokenizer,
 /// finds matching terms, and wraps them with the specified tags.
-pub fn fts_highlight(text: &str, query: &str, before_tag: &str, after_tag: &str) -> String {
+pub(crate) fn fts_highlight(text: &str, query: &str, before_tag: &str, after_tag: &str) -> String {
     if text.is_empty() || query.is_empty() {
         return text.to_string();
     }
@@ -448,8 +448,8 @@ fn split_weights(weights: &str) -> impl Iterator<Item = Result<(&str, &str)>> + 
 /// One statement can open two write cursors over the same index — a trigger
 /// whose body writes the FTS-indexed table it fired on. Their buffered
 /// deletes would tombstone the same postings twice and their buffers would
-/// not see each other's documents, so the second writer is refused with a
-/// `Raise(Abort)` error and the statement rolls back cleanly.
+/// not see each other's documents, so the second writer is refused with an
+/// error that aborts, and the statement rolls back cleanly.
 ///
 /// The slot guards intra-statement reentrancy only. Cross-transaction
 /// writers need no exclusion: they append disjoint segment rows (WAL mode
@@ -541,13 +541,7 @@ type SearcherKey = Vec<(SegmentId, u32, BTreeSet<u32>)>;
 fn searcher_key(segments: &[LoadedSegment]) -> SearcherKey {
     let mut key: SearcherKey = segments
         .iter()
-        .map(|segment| {
-            (
-                segment.id(),
-                segment.descriptor.max_doc,
-                segment.deleted.clone(),
-            )
-        })
+        .map(|segment| (segment.id(), segment.max_doc, segment.deleted.clone()))
         .collect();
     // `SegmentId` compares the bytes of the UUID. They sort in the same
     // order as `uuid_string()`, which is lowercase hex, and the sort then
@@ -600,9 +594,27 @@ impl SearcherCache {
     }
 }
 
+/// The fields of the documents of one FTS index.
+struct FtsFields {
+    /// The user-visible index name, for error messages.
+    index_name: String,
+    /// The Tantivy field of each indexed column.
+    indexed: Vec<(IndexColumn, Field)>,
+    /// The fields that the query parser searches.
+    default: Vec<Field>,
+    /// The boost of each field that has a weight in the WITH clause.
+    boosts: Vec<(Field, f32)>,
+}
+
 /// Attachment-level shared state.
-#[derive(Default)]
 struct FtsShared {
+    /// The schema objects of the index. They are here, and not in each cursor,
+    /// because each query opens a cursor and the names in the objects do not
+    /// change.
+    store: FtsStore,
+    /// The fields of the documents of the index. They are here for the same
+    /// reason as `store`.
+    fields: FtsFields,
     segment_bytes: Mutex<SegmentByteCache>,
     searchers: Mutex<SearcherCache>,
     /// The one cursor currently allowed to flush this index per connection.
@@ -627,6 +639,19 @@ impl std::fmt::Debug for FtsShared {
 }
 
 impl FtsShared {
+    fn new(fields: FtsFields) -> Self {
+        Self {
+            store: FtsStore::new(&fields.index_name),
+            fields,
+            segment_bytes: Mutex::default(),
+            searchers: Mutex::default(),
+            writer_slot: Mutex::default(),
+            scratch: Mutex::default(),
+            visible_segment_estimate: AtomicUsize::default(),
+            stats: FtsRuntimeStats::default(),
+        }
+    }
+
     /// The scratch index exists because tantivy only hands out `SegmentMeta`
     /// values through an `Index`'s segment inventory
     /// (`Index::new_segment_meta`), and the read path needs one per visible
@@ -662,12 +687,8 @@ pub struct FtsIndexAttachment {
     /// Tantivy fields for the document identity
     identity_hi_field: Field,
     identity_lo_field: Field,
-    /// Schema fields for each indexed column
-    indexed_fields: Vec<(IndexColumn, Field)>,
     /// Parsed query patterns for FTS queries
     patterns: Vec<Select>,
-    /// Weights for each field in FTS scoring, from the WITH clause.
-    field_weights: HashMap<String, f32>,
     /// (min_gram, max_gram) for the ngram tokenizer, from the WITH clause
     /// `min_gram`/`max_gram` keys. [DEFAULT_NGRAM_WINDOW] unless configured.
     ngram_window: (usize, usize),
@@ -675,17 +696,84 @@ pub struct FtsIndexAttachment {
 }
 
 /// Supported tokenizer names for FTS indexes
-pub const SUPPORTED_TOKENIZERS: &[&str] = &[
+const SUPPORTED_TOKENIZERS: &[&str] = &[
     "default",    // Tantivy default: lowercase + punctuation split + 40 char limit
     "en_stem",    // Like default, plus English stemming ("running" matches "runs")
+    "ru_stem",    // Lowercase and apply Russian Snowball stemming
     "raw",        // No tokenization - exact match only
     "simple",     // Basic whitespace/punctuation split
     "whitespace", // Split on whitespace only
     "ngram",      // N-gram tokenizer (2-3 chars by default)
 ];
 
+#[derive(Clone)]
+struct RussianYoToYeFilter;
+
+impl TokenFilter for RussianYoToYeFilter {
+    type Tokenizer<T: Tokenizer> = RussianYoToYeFilterWrapper<T>;
+
+    fn transform<T: Tokenizer>(self, tokenizer: T) -> Self::Tokenizer<T> {
+        RussianYoToYeFilterWrapper {
+            tokenizer,
+            buffer: String::new(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RussianYoToYeFilterWrapper<T> {
+    tokenizer: T,
+    buffer: String,
+}
+
+impl<T: Tokenizer> Tokenizer for RussianYoToYeFilterWrapper<T> {
+    type TokenStream<'a> = RussianYoToYeTokenStream<'a, T::TokenStream<'a>>;
+
+    fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
+        self.buffer.clear();
+        RussianYoToYeTokenStream {
+            buffer: &mut self.buffer,
+            tail: self.tokenizer.token_stream(text),
+        }
+    }
+}
+
+struct RussianYoToYeTokenStream<'a, T> {
+    buffer: &'a mut String,
+    tail: T,
+}
+
+impl<T: TokenStream> TokenStream for RussianYoToYeTokenStream<'_, T> {
+    fn advance(&mut self) -> bool {
+        if !self.tail.advance() {
+            return false;
+        }
+        let text = &self.tail.token().text;
+        if text.contains('ё') || text.contains('Ё') {
+            self.buffer.clear();
+            for character in text.chars() {
+                self.buffer.push(if matches!(character, 'ё' | 'Ё') {
+                    'е'
+                } else {
+                    character
+                });
+            }
+            std::mem::swap(&mut self.tail.token_mut().text, self.buffer);
+        }
+        true
+    }
+
+    fn token(&self) -> &Token {
+        self.tail.token()
+    }
+
+    fn token_mut(&mut self) -> &mut Token {
+        self.tail.token_mut()
+    }
+}
+
 /// Supported keys in the WITH clause of an FTS index
-pub const SUPPORTED_WITH_KEYS: &[&str] = &[
+const SUPPORTED_WITH_KEYS: &[&str] = &[
     "tokenizer",
     "weights",
     "min_gram",
@@ -695,7 +783,7 @@ pub const SUPPORTED_WITH_KEYS: &[&str] = &[
 ];
 
 /// Ngram window used when `min_gram`/`max_gram` are not given.
-pub const DEFAULT_NGRAM_WINDOW: (usize, usize) = (2, 3);
+const DEFAULT_NGRAM_WINDOW: (usize, usize) = (2, 3);
 
 impl FtsIndexAttachment {
     #[aristo::intent(
@@ -719,10 +807,7 @@ impl FtsIndexAttachment {
 
     /// Build the attachment with already parsed query patterns, in the
     /// order of [`query_pattern_sql`].
-    pub(crate) fn with_patterns(
-        cfg: IndexMethodConfiguration,
-        patterns: Vec<Select>,
-    ) -> Result<Self> {
+    fn with_patterns(cfg: IndexMethodConfiguration, patterns: Vec<Select>) -> Result<Self> {
         // Validate WITH clause keys the same way bad values are validated:
         // a typo like `tokenzier` must be an error, not a silently different
         // index. Keys are matched case-insensitively.
@@ -896,6 +981,17 @@ impl FtsIndexAttachment {
         }
 
         let schema = schema_builder.build();
+        let default = indexed_fields.iter().map(|(_, f)| *f).collect();
+        let boosts = indexed_fields
+            .iter()
+            .filter_map(|(col, field)| field_weights.get(&col.name).map(|&boost| (*field, boost)))
+            .collect();
+        let shared = Arc::new(FtsShared::new(FtsFields {
+            index_name: cfg.index_name.clone(),
+            indexed: indexed_fields,
+            default,
+            boosts,
+        }));
 
         Ok(Self {
             cfg,
@@ -903,11 +999,9 @@ impl FtsIndexAttachment {
             rowid_field,
             identity_hi_field,
             identity_lo_field,
-            indexed_fields,
             patterns,
-            field_weights,
             ngram_window,
-            shared: Arc::new(FtsShared::default()),
+            shared,
         })
     }
 }
@@ -1103,7 +1197,7 @@ struct PendingPublish {
 /// Driver states for the open/scan machine. Everything that must survive
 /// an I/O yield inside one state lives in the variant; scan results shared
 /// across states live in scratch fields on the cursor
-/// (`scan_descriptors`, `scan_tombs`, `scan_data`).
+/// (`scan_segments`, `scan_tombs`, `scan_data`).
 #[derive(Debug)]
 enum FtsState {
     /// Initial state.
@@ -1118,7 +1212,7 @@ enum FtsState {
     /// by the pre-registry FTS implementation (which is refused).
     ProbeFormat { rewound: bool },
     /// Range-scanning the visible `(SEGMENT, *)` registry rows. `seen`
-    /// holds the ids that this scan put in `scan_descriptors`, so that a
+    /// holds the ids that this scan put in `scan_segments`, so that a
     /// duplicate row is found without a search through all of them.
     ScanSegments {
         seeked: bool,
@@ -1128,13 +1222,16 @@ enum FtsState {
     /// Range-scanning the visible tombstone rows.
     ScanTombs { seeked: bool, advance_pending: bool },
     /// Loading chunk rows for visible segments absent from the byte cache.
-    /// `queue` holds indices into `scan_descriptors`.
+    /// `queue` holds indices into `scan_segments`.
     LoadChunks {
         queue: Vec<usize>,
         pos: usize,
         /// file_ord -> (chunk_no -> bytes) for the segment at `queue[pos]`.
         chunks: HashMap<u32, HashMap<i64, Vec<u8>>>,
-        seeked: bool,
+        /// The chunk prefix of the segment at `queue[pos]`, which each chunk
+        /// row of the segment starts with. The seek to the first chunk row
+        /// sets it, so `None` means that this seek did not finish.
+        prefix: Option<String>,
         advance_pending: bool,
     },
     /// Assembling the Tantivy view over the loaded segment set.
@@ -1171,6 +1268,33 @@ enum StatementCommitState {
     Finish,
 }
 
+/// A segment that the registry scan of an open found.
+#[derive(Debug)]
+enum ScannedSegment {
+    /// The byte cache held the data of the segment, and the scan put it in
+    /// `scan_data`. The scan read only the document count of the row.
+    Cached { segment_id: SegmentId, max_doc: u32 },
+    /// The decoded row of a segment that the open loads, unless the byte
+    /// cache holds it when the load starts.
+    Decoded(SegmentDescriptor),
+}
+
+impl ScannedSegment {
+    fn segment_id(&self) -> SegmentId {
+        match self {
+            Self::Cached { segment_id, .. } => *segment_id,
+            Self::Decoded(descriptor) => descriptor.segment_id,
+        }
+    }
+
+    fn max_doc(&self) -> u32 {
+        match self {
+            Self::Cached { max_doc, .. } => *max_doc,
+            Self::Decoded(descriptor) => descriptor.max_doc,
+        }
+    }
+}
+
 /// Streaming query support: one segment's scorer plus its rowid column.
 struct FtsStreamingSegment {
     scorer: Box<dyn Scorer>,
@@ -1178,8 +1302,22 @@ struct FtsStreamingSegment {
     alive: Option<tantivy::fastfield::AliveBitSet>,
 }
 
+/// The hits of an unordered query, read one segment after the other. The
+/// scorer of a segment can be large (the union scorer of an OR query keeps a
+/// buffer of 16 KiB), so the stream makes the scorer of a segment when it
+/// gets to the segment, and drops it when it goes to the next segment.
 struct FtsHitStream {
-    segments: Vec<FtsStreamingSegment>,
+    /// The weight of the query, until the stream makes the scorer of the last
+    /// segment. No later scorer needs it, and a weight can be larger than the
+    /// scorer of a segment.
+    weight: Option<Box<dyn Weight>>,
+    /// The searcher of the query. The stream keeps its own handle, so that it
+    /// reads the segments of the query also if the cursor assembles a new view.
+    searcher: Searcher,
+    /// The rowid column of each segment of `searcher`.
+    rowid_readers: Arc<[Column<i64>]>,
+    /// The scorer of the segment at `segment_pos`, after the stream made it.
+    segment: Option<FtsStreamingSegment>,
     segment_pos: usize,
     remaining: usize,
     scores_enabled: bool,
@@ -1193,9 +1331,34 @@ impl FtsHitStream {
             return Ok(false);
         }
 
-        while let Some(segment) = self.segments.get_mut(self.segment_pos) {
+        loop {
+            let segment = match &mut self.segment {
+                Some(segment) => segment,
+                None => {
+                    let segment_readers = self.searcher.segment_readers();
+                    let Some(segment_reader) = segment_readers.get(self.segment_pos) else {
+                        return Ok(false);
+                    };
+                    let weight = self
+                        .weight
+                        .as_ref()
+                        .expect("the stream keeps the weight until the last segment");
+                    let scorer = weight
+                        .scorer(segment_reader, 1.0)
+                        .map_err(|e| LimboError::InternalError(format!("FTS scorer error: {e}")))?;
+                    if self.segment_pos + 1 == segment_readers.len() {
+                        self.weight = None;
+                    }
+                    self.segment.insert(FtsStreamingSegment {
+                        scorer,
+                        rowids: self.rowid_readers[self.segment_pos].clone(),
+                        alive: segment_reader.alive_bitset().cloned(),
+                    })
+                }
+            };
             let doc_id = segment.scorer.doc();
             if doc_id == TERMINATED {
+                self.segment = None;
                 self.segment_pos += 1;
                 continue;
             }
@@ -1216,8 +1379,6 @@ impl FtsHitStream {
             self.remaining -= 1;
             return Ok(true);
         }
-
-        Ok(false)
     }
 }
 
@@ -1228,7 +1389,7 @@ impl FtsHitStream {
 /// `SegmentWriter`, then publishes the segment by inserting registry and
 /// chunk rows through the ordinary (MVCC-aware) backing cursor. Insert-only
 /// statements never load the existing index at all.
-pub struct FtsCursor {
+struct FtsCursor {
     allocator: DynAllocator,
     schema: Schema,
     rowid_field: Field,
@@ -1236,14 +1397,6 @@ pub struct FtsCursor {
     identity_lo_field: Field,
     /// (min_gram, max_gram) window for the ngram tokenizer
     ngram_window: (usize, usize),
-    indexed_fields: Vec<(IndexColumn, Field)>,
-    /// The user-visible index name, for error messages.
-    index_name: String,
-    store: FtsStore,
-    /// Pre-computed default fields for QueryParser (avoids rebuilding Vec per query)
-    default_fields: Vec<Field>,
-    /// Pre-computed (Field, boost) pairs for QueryParser (avoids re-iterating per query)
-    field_boosts: Vec<(Field, f32)>,
     shared: Arc<FtsShared>,
     /// This cursor's identity in [`FtsWriterSlot`] claims.
     cursor_instance_id: u64,
@@ -1265,7 +1418,8 @@ pub struct FtsCursor {
     snapshot_loaded: bool,
 
     // Scratch for the open/scan machine.
-    scan_descriptors: Vec<SegmentDescriptor>,
+    /// The segments of the registry rows, in the order of the rows.
+    scan_segments: Vec<ScannedSegment>,
     /// Identities of every visible tombstone row.
     scan_tombs: HashSet<DocumentIdentity>,
     scan_data: HashMap<SegmentId, Arc<SegmentData>>,
@@ -1287,9 +1441,12 @@ pub struct FtsCursor {
     /// in `segments[..].deleted`, which this transaction's own reads use.
     pending_tombstone_rows: Vec<DocumentIdentity>,
     /// Row publication in flight (statement flush, control row, or merge).
-    publish: Option<PendingPublish>,
+    /// Boxed, because only a write makes one, and a query cursor keeps no
+    /// room for it.
+    publish: Option<Box<PendingPublish>>,
     /// A merge that is still claiming its input segments.
-    merge_claim: Option<SegmentClaimer>,
+    /// Boxed for the reason of `publish`.
+    merge_claim: Option<Box<SegmentClaimer>>,
     optimize_state: OptimizeState,
     statement_commit_state: StatementCommitState,
     /// Segment ids this transaction published into the shared byte cache;
@@ -1304,7 +1461,8 @@ pub struct FtsCursor {
 
     // Query iteration.
     current_hits: Vec<(f32, DocAddress, i64)>,
-    streaming_hits: Option<FtsHitStream>,
+    /// Boxed, because the stream is large and only unordered queries make one.
+    streaming_hits: Option<Box<FtsHitStream>>,
     hit_pos: usize,
     current_pattern: i64,
 }
@@ -1312,18 +1470,6 @@ pub struct FtsCursor {
 impl FtsCursor {
     /// Creates a new FTS cursor with the given configuration.
     fn new(attachment: &FtsIndexAttachment) -> Self {
-        let store = FtsStore::new(&attachment.cfg.index_name);
-        let indexed_fields = attachment.indexed_fields.clone();
-        let default_fields: Vec<Field> = indexed_fields.iter().map(|(_, f)| *f).collect();
-        let field_boosts: Vec<(Field, f32)> = indexed_fields
-            .iter()
-            .filter_map(|(col, field)| {
-                attachment
-                    .field_weights
-                    .get(&col.name)
-                    .map(|&boost| (*field, boost))
-            })
-            .collect();
         Self {
             allocator: DynAllocator::default(),
             schema: attachment.schema.clone(),
@@ -1331,11 +1477,6 @@ impl FtsCursor {
             identity_hi_field: attachment.identity_hi_field,
             identity_lo_field: attachment.identity_lo_field,
             ngram_window: attachment.ngram_window,
-            indexed_fields,
-            index_name: attachment.cfg.index_name.clone(),
-            store,
-            default_fields,
-            field_boosts,
             shared: Arc::clone(&attachment.shared),
             cursor_instance_id: NEXT_FTS_CURSOR_INSTANCE.fetch_add(1, Ordering::Relaxed),
             connection: None,
@@ -1346,7 +1487,7 @@ impl FtsCursor {
             control: None,
             segments: Vec::new(),
             snapshot_loaded: false,
-            scan_descriptors: Vec::new(),
+            scan_segments: Vec::new(),
             scan_tombs: HashSet::default(),
             scan_data: HashMap::default(),
             probe_only: false,
@@ -1401,18 +1542,15 @@ impl FtsCursor {
                     .upgrade()
                     .is_some_and(|owner| Arc::ptr_eq(&owner, &conn));
                 if same_live_connection && claim.cursor_instance != self.cursor_instance_id {
-                    // Raise(Abort) so the whole statement rolls back: the
-                    // refused write may sit mid-statement (a trigger body),
-                    // and its base rows must not commit without their index
-                    // entries.
-                    return Err(LimboError::Raise(
-                        crate::ast::ResolveType::Abort,
-                        Box::new(LimboError::Constraint(
-                            "statement already has an open writer on this FTS index; \
-                             a trigger cannot write the FTS-indexed table its firing \
-                             statement is writing"
-                                .to_string(),
-                        )),
+                    // The error aborts, whatever the conflict clause, so the
+                    // whole statement rolls back: the refused write may sit
+                    // mid-statement (a trigger body), and its base rows must
+                    // not commit without their index entries.
+                    return Err(LimboError::Constraint(
+                        "statement already has an open writer on this FTS index; \
+                         a trigger cannot write the FTS-indexed table its firing \
+                         statement is writing"
+                            .to_string(),
                     ));
                 }
                 // A claim from another (or dead) connection: cross-connection
@@ -1445,11 +1583,11 @@ impl FtsCursor {
         if self.fts_dir_cursor.is_some() {
             return Ok(());
         }
-        let backing =
-            BackingStore::lookup(conn, database_id, self.store.index())?.ok_or_else(|| {
+        let backing = BackingStore::lookup(conn, database_id, self.shared.store.index())?
+            .ok_or_else(|| {
                 LimboError::InternalError(format!(
                     "FTS backing store {} not found",
-                    self.store.table_name()
+                    self.shared.store.table_name()
                 ))
             })?;
         self.fts_dir_cursor = Some(backing.open_cursor()?);
@@ -1463,6 +1601,14 @@ impl FtsCursor {
         tokenizers.register("raw", RawTokenizer::default());
         tokenizers.register("simple", SimpleTokenizer::default());
         tokenizers.register("whitespace", WhitespaceTokenizer::default());
+        let russian_stemmer = TextAnalyzer::builder(SimpleTokenizer::default())
+            .filter(tantivy::tokenizer::LowerCaser)
+            .filter(RussianYoToYeFilter)
+            .filter(Stemmer::new(Language::Russian))
+            .build();
+        // Do not add en_stem's 40-byte RemoveLongFilter here: long Russian
+        // words can exceed 40 UTF-8 bytes because Cyrillic letters use two bytes.
+        tokenizers.register("ru_stem", russian_stemmer);
         // Full n-grams for substring matching (not prefix-only). The window
         // comes from the WITH clause `min_gram`/`max_gram` keys and was
         // validated at CREATE INDEX time, so construction cannot fail here.
@@ -1478,8 +1624,9 @@ impl FtsCursor {
     }
 
     fn build_query_parser(&self, index: &Index) -> Arc<tantivy::query::QueryParser> {
-        let mut parser = tantivy::query::QueryParser::for_index(index, self.default_fields.clone());
-        for &(field, boost) in &self.field_boosts {
+        let mut parser =
+            tantivy::query::QueryParser::for_index(index, self.shared.fields.default.clone());
+        for &(field, boost) in &self.shared.fields.boosts {
             parser.set_field_boost(field, boost);
         }
         Arc::new(parser)
@@ -1521,7 +1668,7 @@ impl FtsCursor {
                 // the alive filter is enforced at the SegmentReader level
                 // and every query path honors it.
                 let bytes = with_tantivy_footer(alive_bitset_bytes(
-                    segment.descriptor.max_doc,
+                    segment.max_doc,
                     &segment.deleted,
                     &self.allocator,
                 )?)?;
@@ -1544,6 +1691,11 @@ impl FtsCursor {
             // Manual reload policy: this directory's `watch` cannot deliver
             // callbacks, so the default on-commit policy would never fire.
             .reload_policy(tantivy::ReloadPolicy::Manual)
+            // FTS never reads stored documents: the rowid of a hit comes from
+            // a fast field, and fts_highlight reads the text of the base
+            // table. With no cache, the store reader of a segment makes no
+            // block cache (a map with room for 100 blocks).
+            .doc_store_cache_num_blocks(0)
             .try_into()
             .map_err(|e: tantivy::TantivyError| LimboError::InternalError(e.to_string()))?;
         let parser = self.build_query_parser(&index);
@@ -1627,7 +1779,7 @@ impl FtsCursor {
             match &mut self.state {
                 FtsState::Init => {
                     self.open_cursor(&conn, database_id)?;
-                    self.scan_descriptors.clear();
+                    self.scan_segments.clear();
                     self.scan_tombs.clear();
                     self.scan_data.clear();
                     self.state = FtsState::SeekControl;
@@ -1674,7 +1826,7 @@ impl FtsCursor {
                         self.state = FtsState::ProbeFormat { rewound: false };
                         continue;
                     }
-                    self.control = Some(match FtsControl::decode(&bytes)? {
+                    self.control = Some(match FtsControl::decode(bytes)? {
                         ControlRecord::Current(control) => control,
                         ControlRecord::OtherVersion(format_version) => {
                             return Err(self.unsupported_format_error(format_version).into());
@@ -1713,7 +1865,7 @@ impl FtsCursor {
                                 "FTS index {name} has a backing store with no control row \
                                  and cannot be written; rebuild it with `DROP INDEX {name}` \
                                  followed by `CREATE INDEX ... USING fts`",
-                                name = self.index_name
+                                name = self.shared.fields.index_name
                             ))
                             .into());
                         }
@@ -1745,7 +1897,7 @@ impl FtsCursor {
                         "FTS index {name} was created by an older version of Turso \
                          and its storage format is no longer supported; rebuild it \
                          with `DROP INDEX {name}` followed by `CREATE INDEX ... USING fts`",
-                        name = self.index_name
+                        name = self.shared.fields.index_name
                     ))
                     .into());
                 }
@@ -1759,9 +1911,16 @@ impl FtsCursor {
                     })?;
                     if !*seeked {
                         turso_debug_assert!(
-                            self.scan_descriptors.is_empty() && seen.is_empty(),
+                            self.scan_segments.is_empty() && seen.is_empty(),
                             "FTS registry scan started with descriptors of another scan"
                         );
+                        // The last full scan stored the number of segments
+                        // that it saw. Make room for that number, so that the
+                        // lists do not grow one doubling at a time.
+                        let estimate = self.shared.visible_segment_estimate.load(Ordering::Relaxed);
+                        self.scan_segments.reserve_exact(estimate);
+                        seen.reserve(estimate);
+                        self.scan_data.reserve(estimate);
                         let seek_key = seek_key_for_path(FTS2_SEGMENT_PREFIX)?;
                         let seek_result = return_if_io!(cursor.seek(
                             SeekKey::IndexKey(seek_key.as_record_ref()),
@@ -1817,20 +1976,46 @@ impl FtsCursor {
                         continue;
                     };
                     let segment_id = parse_segment_id(uuid)?;
-                    let descriptor = SegmentDescriptor::decode(segment_id, &bytes)?;
                     // Duplicate segment ids in one searcher trip a
                     // SearcherGeneration assert inside Tantivy; dedupe the
                     // registry scan defensively.
                     if seen.insert(segment_id) {
-                        self.scan_descriptors.push(descriptor);
+                        // A segment never changes, so the data in the byte
+                        // cache is the data of this row, and the open does
+                        // not need the list of its files. The row is still
+                        // checked as a decode checks it.
+                        let cached = self.shared.segment_bytes.lock().get(&segment_id);
+                        let scanned = match cached {
+                            Some(data) => {
+                                let max_doc = SegmentDescriptor::decode_max_doc(bytes)?;
+                                self.scan_data.insert(segment_id, data);
+                                ScannedSegment::Cached {
+                                    segment_id,
+                                    max_doc,
+                                }
+                            }
+                            None => ScannedSegment::Decoded(SegmentDescriptor::decode(
+                                segment_id, bytes,
+                            )?),
+                        };
+                        self.scan_segments.push(scanned);
                     } else {
+                        let descriptor = SegmentDescriptor::decode(segment_id, bytes)?;
                         let existing = self
-                            .scan_descriptors
+                            .scan_segments
                             .iter()
-                            .find(|existing| existing.segment_id == segment_id);
+                            .find(|existing| existing.segment_id() == segment_id);
+                        // The first row of a segment that the byte cache
+                        // held has no decoded descriptor to compare.
+                        let identical = match existing {
+                            Some(ScannedSegment::Decoded(existing)) => {
+                                Some(*existing == descriptor)
+                            }
+                            Some(ScannedSegment::Cached { .. }) | None => None,
+                        };
                         tracing::error!(
                             segment = %segment_id.uuid_string(),
-                            identical = existing == Some(&descriptor),
+                            identical = ?identical,
                             existing = ?existing,
                             duplicate = ?descriptor,
                             "duplicate FTS registry row; keeping the first"
@@ -1892,25 +2077,25 @@ impl FtsCursor {
                     queue,
                     pos,
                     chunks,
-                    seeked,
+                    prefix,
                     advance_pending,
                 } => {
                     let Some(descriptor_idx) = queue.get(*pos).copied() else {
                         self.state = FtsState::BuildIndex;
                         continue;
                     };
-                    let segment_id = self.scan_descriptors[descriptor_idx].segment_id;
-                    let prefix = segment_chunk_prefix(&segment_id);
+                    let segment_id = self.scan_segments[descriptor_idx].segment_id();
                     let cursor = self.fts_dir_cursor.as_mut().ok_or_else(|| {
                         LimboError::InternalError("cursor not initialized".into())
                     })?;
-                    if !*seeked {
-                        let seek_key = seek_key_for_path(&prefix)?;
+                    if prefix.is_none() {
+                        let segment_prefix = segment_chunk_prefix(&segment_id);
+                        let seek_key = seek_key_for_path(&segment_prefix)?;
                         let seek_result = return_if_io!(cursor.seek(
                             SeekKey::IndexKey(seek_key.as_record_ref()),
                             SeekOp::GE { eq_only: false },
                         ));
-                        *seeked = true;
+                        *prefix = Some(segment_prefix);
                         if matches!(seek_result, SeekResult::TryAdvance) {
                             *advance_pending = true;
                         }
@@ -1925,7 +2110,10 @@ impl FtsCursor {
                             LimboError::Corrupt("FTS cursor has no record payload".into())
                         })?;
                         let (path, chunk_no, bytes) = row_fields(record)?;
-                        match path.strip_prefix(prefix.as_str()) {
+                        let segment_prefix = prefix
+                            .as_deref()
+                            .expect("the seek to the first chunk row sets the prefix");
+                        match path.strip_prefix(segment_prefix) {
                             Some(file_ord) => {
                                 let file_ord: u32 = file_ord.parse().map_err(|_| {
                                     LimboError::Corrupt(format!(
@@ -1935,7 +2123,7 @@ impl FtsCursor {
                                 if chunks
                                     .entry(file_ord)
                                     .or_default()
-                                    .insert(chunk_no, bytes)
+                                    .insert(chunk_no, bytes.to_vec())
                                     .is_some()
                                 {
                                     return Err(LimboError::Corrupt(format!(
@@ -1949,7 +2137,11 @@ impl FtsCursor {
                         }
                     }
                     if segment_done {
-                        let descriptor = &self.scan_descriptors[descriptor_idx];
+                        let ScannedSegment::Decoded(descriptor) =
+                            &self.scan_segments[descriptor_idx]
+                        else {
+                            unreachable!("the chunk queue holds only decoded segments");
+                        };
                         let files = assemble_segment_files(
                             descriptor,
                             std::mem::take(chunks),
@@ -1974,36 +2166,37 @@ impl FtsCursor {
                         );
                         self.scan_data.insert(descriptor.segment_id, data);
                         *pos += 1;
-                        *seeked = false;
+                        *prefix = None;
                         *advance_pending = false;
                     }
                 }
                 FtsState::BuildIndex => {
                     if !self.snapshot_loaded {
                         // Adopt the scan results as the visible set.
-                        let descriptors = std::mem::take(&mut self.scan_descriptors);
+                        let scanned = std::mem::take(&mut self.scan_segments);
                         let tombs = std::mem::take(&mut self.scan_tombs);
                         let mut data_by_id = std::mem::take(&mut self.scan_data);
                         let mut applied_tombstones = 0usize;
-                        self.segments = descriptors
-                            .into_iter()
-                            .map(|descriptor| {
-                                let id = descriptor.segment_id;
-                                let data = data_by_id.remove(&id).ok_or_else(|| {
-                                    LimboError::Corrupt(format!(
-                                        "FTS segment {} has a registry row but no loaded data",
-                                        id.uuid_string()
-                                    ))
-                                })?;
-                                // A tombstone names a document, not a
-                                // segment. Find the position of each visible
-                                // tombstone in this segment. A merge can
-                                // move the document after the delete.
-                                let deleted = data.identities.tombstoned_positions(&tombs);
-                                applied_tombstones += deleted.len();
-                                Ok(LoadedSegment::new(descriptor, data, deleted))
-                            })
-                            .collect::<Result<Vec<_>>>()?;
+                        // A `collect` into a `Result` cannot reserve the
+                        // number of segments, so the list grew by doubling.
+                        let mut segments = Vec::with_capacity(scanned.len());
+                        for scanned in scanned {
+                            let id = scanned.segment_id();
+                            let data = data_by_id.remove(&id).ok_or_else(|| {
+                                LimboError::Corrupt(format!(
+                                    "FTS segment {} has a registry row but no loaded data",
+                                    id.uuid_string()
+                                ))
+                            })?;
+                            // A tombstone names a document, not a segment.
+                            // Find the position of each visible tombstone in
+                            // this segment. A merge can move the document
+                            // after the delete.
+                            let deleted = data.identities.tombstoned_positions(&tombs);
+                            applied_tombstones += deleted.len();
+                            segments.push(LoadedSegment::new(id, scanned.max_doc(), data, deleted));
+                        }
+                        self.segments = segments;
                         if applied_tombstones < tombs.len() {
                             // A tombstone that names no visible document.
                             // A merge deletes the tombstones of the
@@ -2037,11 +2230,15 @@ impl FtsCursor {
     }
 
     /// The state that loads chunk rows for scanned descriptors the byte
-    /// cache does not already hold. Cache hits are collected here.
+    /// cache does not already hold. Cache hits are collected here. The
+    /// segments that the cache held at the scan are in `scan_data` already.
     fn chunk_load_state(&mut self) -> FtsState {
         let mut queue = Vec::new();
         let mut cache = self.shared.segment_bytes.lock();
-        for (idx, descriptor) in self.scan_descriptors.iter().enumerate() {
+        for (idx, scanned) in self.scan_segments.iter().enumerate() {
+            let ScannedSegment::Decoded(descriptor) = scanned else {
+                continue;
+            };
             match cache.get(&descriptor.segment_id) {
                 Some(data) => {
                     self.scan_data.insert(descriptor.segment_id, data);
@@ -2053,7 +2250,7 @@ impl FtsCursor {
             queue,
             pos: 0,
             chunks: HashMap::default(),
-            seeked: false,
+            prefix: None,
             advance_pending: false,
         }
     }
@@ -2073,7 +2270,7 @@ impl FtsCursor {
              {format_version}, this version reads format {FTS_STORAGE_FORMAT_VERSION}) \
              and its storage format is not supported; rebuild it with \
              `DROP INDEX {name}` followed by `CREATE INDEX ... USING fts`",
-            name = self.index_name
+            name = self.shared.fields.index_name
         ))
     }
 
@@ -2100,7 +2297,7 @@ impl FtsCursor {
     /// it. Every later open finds it in the schema and does not run DDL.
     fn ensure_backing_store(&mut self, context: &IndexMethodContext) -> IOResultOr<()> {
         if self.pending_store_op.is_none() {
-            self.pending_store_op = Some(context.create_backing_schema(&self.store.schema)?);
+            self.pending_store_op = Some(context.create_backing_schema(&self.shared.store.schema)?);
         }
         let op = self.pending_store_op.as_mut().expect("set above");
         return_if_io!(op.step());
@@ -2194,11 +2391,11 @@ impl FtsCursor {
         if inserts.is_empty() && new_segment.is_none() {
             return Ok(());
         }
-        self.publish = Some(PendingPublish {
+        self.publish = Some(Box::new(PendingPublish {
             inserter: Some(RowInserter::new(inserts)),
             deleter: None,
             apply: PublishApply::AppendSegment(new_segment),
-        });
+        }));
         Ok(())
     }
 
@@ -2261,11 +2458,10 @@ impl FtsCursor {
             .segment_builds
             .fetch_add(1, Ordering::Relaxed);
 
-        let identities = SegmentIdentities::new(
-            (0..max_doc)
-                .map(|position| identity_base.plus(position))
-                .collect(),
-        );
+        let identities = SegmentIdentities::Consecutive {
+            first: identity_base,
+            len: max_doc,
+        };
         let captured = build_dir.captured_files();
         segment_rows_from_files(segment_id, max_doc, captured, identities)
     }
@@ -2304,7 +2500,7 @@ impl FtsCursor {
             return_if_io!(inserter.step(cursor.as_mut()));
             publish.inserter = None;
         }
-        let publish = self.publish.take().expect("publication checked above");
+        let publish = *self.publish.take().expect("publication checked above");
         match publish.apply {
             PublishApply::Nothing => {}
             PublishApply::AppendSegment(new_segment) => {
@@ -2336,7 +2532,7 @@ impl FtsCursor {
             .iter()
             .map(LoadedSegment::id)
             .filter(|id| candidates.contains(id));
-        self.merge_claim = Some(SegmentClaimer::new(ordered));
+        self.merge_claim = Some(Box::new(SegmentClaimer::new(ordered)));
     }
 
     /// Finish the claim staged by `stage_merge_claim`, then build one
@@ -2353,7 +2549,7 @@ impl FtsCursor {
             .as_mut()
             .ok_or_else(|| LimboError::InternalError("cursor not initialized".into()))?;
         return_if_io!(claimer.step(cursor.as_mut()));
-        let claimer = self.merge_claim.take().expect("claim checked above");
+        let claimer = *self.merge_claim.take().expect("claim checked above");
         let (claimed, taken) = claimer.into_outcome();
         self.shared
             .stats
@@ -2493,7 +2689,7 @@ impl FtsCursor {
             tracing::debug!(
                 inputs = candidate_ids.len(),
                 survivors = new_segments.len(),
-                merged_docs = segment.descriptor.max_doc,
+                merged_docs = segment.max_doc,
                 "FTS merge: merged candidate segments"
             );
             inserts = rows;
@@ -2505,11 +2701,11 @@ impl FtsCursor {
             );
             new_segments.push(segment);
         }
-        self.publish = Some(PendingPublish {
+        self.publish = Some(Box::new(PendingPublish {
             inserter: Some(RowInserter::new(inserts)),
             deleter: Some(RowDeleter::new(deletes)),
             apply: PublishApply::ReplaceSegments(new_segments),
-        });
+        }));
         Ok(())
     }
 
@@ -2527,15 +2723,15 @@ impl FtsCursor {
         /// boundary never merge on size grounds.
         const FTS_MERGE_LAYER_BYTES: [u64; 4] = [100 << 10, 1 << 20, 100 << 20, 1 << 30];
         fn segment_bytes(segment: &LoadedSegment) -> u64 {
-            segment.descriptor.files.iter().map(|file| file.size).sum()
+            segment.file_bytes()
         }
 
         let mut candidates: HashSet<SegmentId> = self
             .segments
             .iter()
             .filter(|segment| {
-                segment.descriptor.max_doc > 0
-                    && segment.deleted.len() as u64 * 2 >= u64::from(segment.descriptor.max_doc)
+                segment.max_doc > 0
+                    && segment.deleted.len() as u64 * 2 >= u64::from(segment.max_doc)
             })
             .map(LoadedSegment::id)
             .collect();
@@ -2678,12 +2874,16 @@ impl FtsCursor {
         self.statement_commit_state = StatementCommitState::Start;
         self.segments.clear();
         self.snapshot_loaded = false;
-        self.scan_descriptors.clear();
+        self.scan_segments.clear();
         self.scan_tombs.clear();
         self.scan_data.clear();
         self.control = None;
         self.invalidate_snapshot_view();
-        self.fts_dir_cursor = None;
+        // The pool of the pager keeps the allocation of the cursor for the
+        // next statement that opens a cursor.
+        if let Some(cursor) = self.fts_dir_cursor.take() {
+            cursor.recycle();
+        }
         self.backing = None;
         self.current_hits.clear();
         self.streaming_hits = None;
@@ -2756,20 +2956,43 @@ fn read_segment_identities(
             segment_id.uuid_string()
         ))
     })?;
-    let by_position = (0..max_doc)
-        .map(|position| {
-            hi.first(position)
-                .zip(lo.first(position))
-                .map(|(hi, lo)| DocumentIdentity::new((u128::from(hi) << 64) | u128::from(lo)))
-                .ok_or_else(|| {
-                    LimboError::Corrupt(format!(
-                        "FTS segment {} document {position} has no identity",
-                        segment_id.uuid_string()
-                    ))
-                })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(SegmentIdentities::new(by_position))
+    let identity_at = |position: u32| {
+        hi.first(position)
+            .zip(lo.first(position))
+            .map(|(hi, lo)| DocumentIdentity::new((u128::from(hi) << 64) | u128::from(lo)))
+            .ok_or_else(|| {
+                LimboError::Corrupt(format!(
+                    "FTS segment {} document {position} has no identity",
+                    segment_id.uuid_string()
+                ))
+            })
+    };
+    // A segment from one build has consecutive identities, which need no
+    // list. Read them without a list, up to the first identity that is not
+    // the next one.
+    if max_doc == 0 {
+        return Ok(SegmentIdentities::new(Vec::new()));
+    }
+    let first = identity_at(0)?;
+    let mut position = 1;
+    while position < max_doc && identity_at(position)? == first.plus(position) {
+        position += 1;
+    }
+    if position == max_doc {
+        return Ok(SegmentIdentities::Consecutive {
+            first,
+            len: max_doc,
+        });
+    }
+    // A `collect` into a `Result` cannot reserve the exact number of
+    // documents, so the list grew by doubling.
+    let mut by_position = Vec::new();
+    by_position.try_reserve_exact(max_doc as usize)?;
+    by_position.extend((0..position).map(|position| first.plus(position)));
+    for position in position..max_doc {
+        by_position.push(identity_at(position)?);
+    }
+    Ok(SegmentIdentities::listed(by_position))
 }
 
 /// Assemble one segment's files from its scanned chunk rows, validating
@@ -2937,7 +3160,8 @@ fn segment_rows_from_files(
         bytes: descriptor.encode()?,
     });
     let segment = LoadedSegment::new(
-        descriptor,
+        descriptor.segment_id,
+        descriptor.max_doc,
         Arc::new(SegmentData::new(data_files, identities)),
         BTreeSet::new(),
     );
@@ -3022,7 +3246,8 @@ impl FtsBackingRowDumper {
             let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
                 (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
             });
-            self.rows.push((path, chunk_no, bytes.len(), hash));
+            self.rows
+                .push((path.to_string(), chunk_no, bytes.len(), hash));
             self.advance_pending = true;
         }
     }
@@ -3065,7 +3290,7 @@ impl IndexMethodCursor for FtsCursor {
         self.open_cursor(&conn, database_id)?;
         self.claim_writer_slot()?;
         let control = FtsControl::new(self.mint_index_incarnation());
-        self.publish = Some(PendingPublish {
+        self.publish = Some(Box::new(PendingPublish {
             inserter: Some(RowInserter::new(vec![PendingRow {
                 path: FTS2_CONTROL_PATH.to_string(),
                 chunk_no: 0,
@@ -3073,7 +3298,7 @@ impl IndexMethodCursor for FtsCursor {
             }])),
             deleter: None,
             apply: PublishApply::Nothing,
-        });
+        }));
         self.control = Some(control);
         // A fresh index has an empty visible set; the CREATE INDEX
         // statement's population inserts can proceed without a scan.
@@ -3099,7 +3324,7 @@ impl IndexMethodCursor for FtsCursor {
         }
         tracing::debug!(
             "FTS destroy: dropping internal storage {}",
-            self.store.table_name()
+            self.shared.store.table_name()
         );
 
         self.open_cursor(&conn, database_id)?;
@@ -3118,7 +3343,7 @@ impl IndexMethodCursor for FtsCursor {
         *self.shared.segment_bytes.lock() = SegmentByteCache::default();
         *self.shared.searchers.lock() = SearcherCache::default();
 
-        let mut op = context.drop_backing_schema(&self.store.schema)?;
+        let mut op = context.drop_backing_schema(&self.shared.store.schema)?;
         if let IOResult::IO(io) = op.step()? {
             self.pending_store_op = Some(op);
             return Ok(IOResult::IO(io));
@@ -3188,7 +3413,13 @@ impl IndexMethodCursor for FtsCursor {
         let mut doc = TantivyDocument::default();
         doc.add_i64(self.rowid_field, rowid);
 
-        for ((col, field), reg) in self.indexed_fields.iter().zip(&values[..values.len() - 1]) {
+        for ((col, field), reg) in self
+            .shared
+            .fields
+            .indexed
+            .iter()
+            .zip(&values[..values.len() - 1])
+        {
             if matches!(
                 self.schema.get_field_entry(*field).field_type(),
                 FieldType::JsonObject(_)
@@ -3360,13 +3591,13 @@ impl IndexMethodCursor for FtsCursor {
                 field
                     .parse::<usize>()
                     .ok()
-                    .and_then(|i| self.default_fields.get(i).copied())
+                    .and_then(|i| self.shared.fields.default.get(i).copied())
                     .ok_or_else(|| {
                         LimboError::InternalError("FTS query_start: invalid field".into())
                     })
             })
             .collect::<Result<Vec<_>>>()?;
-        let parser = if selected_fields.len() == self.default_fields.len() {
+        let parser = if selected_fields.len() == self.shared.fields.default.len() {
             Arc::clone(
                 self.cached_parser
                     .as_ref()
@@ -3377,7 +3608,7 @@ impl IndexMethodCursor for FtsCursor {
                 self.index.as_ref().expect("index built with the searcher"),
                 selected_fields,
             );
-            for &(field, boost) in &self.field_boosts {
+            for &(field, boost) in &self.shared.fields.boosts {
                 parser.set_field_boost(field, boost);
             }
             Arc::new(parser)
@@ -3442,24 +3673,16 @@ impl IndexMethodCursor for FtsCursor {
             let weight = query
                 .weight(scoring)
                 .map_err(|e| LimboError::InternalError(format!("FTS query weight error: {e}")))?;
-            let mut segments = Vec::with_capacity(searcher.segment_readers().len());
-            for (segment_ord, segment_reader) in searcher.segment_readers().iter().enumerate() {
-                let scorer = weight
-                    .scorer(segment_reader, 1.0)
-                    .map_err(|e| LimboError::InternalError(format!("FTS scorer error: {e}")))?;
-                segments.push(FtsStreamingSegment {
-                    scorer,
-                    rowids: self.rowid_readers[segment_ord].clone(),
-                    alive: segment_reader.alive_bitset().cloned(),
-                });
-            }
-            let mut stream = FtsHitStream {
-                segments,
+            let mut stream = Box::new(FtsHitStream {
+                weight: Some(weight),
+                searcher: searcher.clone(),
+                rowid_readers: Arc::clone(&self.rowid_readers),
+                segment: None,
                 segment_pos: 0,
                 remaining: limit,
                 scores_enabled,
                 current: None,
-            };
+            });
             let has_result = stream.advance()?;
             self.streaming_hits = Some(stream);
             return Ok(IOResult::Done(has_result));
@@ -3950,7 +4173,7 @@ impl IndexMethodCursor for FtsCursor {
         let file_count: usize = self
             .segments
             .iter()
-            .map(|segment| segment.descriptor.files.len())
+            .map(|segment| segment.data.files.len())
             .sum();
         Ok(Some(crate::index_method::IndexMethodTestStats {
             storage_format_version: format_version,

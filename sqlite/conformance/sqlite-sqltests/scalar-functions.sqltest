@@ -804,6 +804,34 @@ expect {
     NULL
 }
 
+test unhex-multiple-args-first-stop {
+    SELECT quote(unhex('12' || char(0) || '34', ' '));
+}
+expect {
+    X'12'
+}
+
+test unhex-multiple-args-stop-at-nul-in-ignore-set {
+    SELECT quote(unhex('12' || char(0) || '34', char(0)));
+}
+expect {
+    X'12'
+}
+
+test unhex-multiple-args-leading-nul {
+    SELECT quote(unhex(char(0) || '12', ' '));
+}
+expect {
+    X''
+}
+
+test unhex-multiple-args-nul-after-one-digit {
+    SELECT quote(unhex('1' || char(0) || '2', ' '));
+}
+expect {
+    NULL
+}
+
 test trim {
     SELECT trim('   Limbo    ');
 }
@@ -1998,6 +2026,13 @@ expect {
     2
 }
 
+test randomblob-text-and-blob-size {
+    SELECT length(randomblob('5.')), length(randomblob('3x')), length(randomblob(x'33'));
+}
+expect {
+    5|3|3
+}
+
 test zeroblob-int-0 {
     SELECT zeroblob(0) = x'';
 }
@@ -2031,6 +2066,27 @@ test zeroblob-blob {
 }
 expect {
     1
+}
+
+test zeroblob-text-size-uses-integer-prefix {
+    SELECT hex(zeroblob('5.')), hex(zeroblob(' 3 ')), hex(zeroblob('12abc')), length(zeroblob('1e3'));
+}
+expect {
+    0000000000|000000|000000000000000000000000|1
+}
+
+test zeroblob-blob-size-is-read-as-text {
+    SELECT hex(zeroblob(x'33'));
+}
+expect {
+    000000
+}
+
+test zeroblob-randomblob-blob-size-with-invalid-utf8 {
+    SELECT length(zeroblob(x'FF33')), length(zeroblob(x'33FF')), length(randomblob(x'FF33'));
+}
+expect {
+    0|3|1
 }
 
 # CAST tests - INTEGER affinity

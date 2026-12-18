@@ -8,14 +8,14 @@ fn quote_path(path: &str) -> String {
     path.replace('\'', "''")
 }
 
-pub fn bad_path_error(path: &str) -> crate::LimboError {
+pub(super) fn bad_path_error(path: &str) -> crate::LimboError {
     crate::LimboError::ParseError(format!("bad JSON path: '{}'", quote_path(path)))
 }
 
 /// Describes a JSON path, which is a sequence of keys and/or array locators.
 #[derive(Clone, Debug)]
 pub struct JsonPath<'a> {
-    pub elements: Vec<PathElement<'a>>,
+    pub(crate) elements: Vec<PathElement<'a>>,
 }
 
 impl JsonPath<'_> {
@@ -41,7 +41,7 @@ type RawString = bool;
 
 /// PathElement describes a single element of a JSON path.
 #[derive(Clone, Debug, PartialEq)]
-pub enum PathElement<'a> {
+pub(crate) enum PathElement<'a> {
     /// Root element: '$'
     Root(),
     /// JSON key
@@ -77,7 +77,7 @@ pub enum MalformedStepKind {
 
 impl PathElement<'_> {
     /// Array locator for `[index]`, or for `[#-index]` when `from_end` is set.
-    pub fn array_locator(index: u32, from_end: bool) -> PathElement<'static> {
+    pub(super) fn array_locator(index: u32, from_end: bool) -> PathElement<'static> {
         // An index that does not fit in an i32 becomes i32::MAX or i32::MIN.
         // Only an array of more than 2^31 elements could match those, so in
         // practice the path finds nothing, as in SQLite.
@@ -102,7 +102,7 @@ fn estimate_path_capacity(input: &str) -> usize {
 /// Parses a path that starts with `$` into its elements. Like SQLite, the
 /// path is read one step at a time, and a step that is not valid path
 /// syntax becomes a [PathElement::Malformed] element that ends the path.
-pub fn json_path(path: &str) -> crate::Result<JsonPath<'_>> {
+pub(super) fn json_path(path: &str) -> crate::Result<JsonPath<'_>> {
     let Some(rest) = path.strip_prefix('$') else {
         return Err(bad_path_error(path));
     };
@@ -111,7 +111,7 @@ pub fn json_path(path: &str) -> crate::Result<JsonPath<'_>> {
 
 /// Parses the steps after `$` in `rest`, recording `error_path` on any
 /// [PathElement::Malformed] step so error messages quote the original path.
-pub fn json_path_steps<'a>(mut rest: &'a str, error_path: &'a str) -> JsonPath<'a> {
+pub(super) fn json_path_steps<'a>(mut rest: &'a str, error_path: &'a str) -> JsonPath<'a> {
     let mut elements = Vec::with_capacity(estimate_path_capacity(error_path));
     elements.push(PathElement::Root());
     while !rest.is_empty() {

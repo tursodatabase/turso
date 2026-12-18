@@ -1,4 +1,6 @@
-# json has no ordering operator, so a json column cannot be sorted or indexed.
+# json has no ordering operator and no default btree operator class. So a query
+# cannot sort a json column. A json column also cannot be a column of an index,
+# of a UNIQUE constraint or of a PRIMARY KEY.
 
 @database :memory:
 
@@ -13,7 +15,8 @@ test json-column-cannot-be-indexed {
     CREATE TABLE docs (id integer PRIMARY KEY, body json);
     CREATE INDEX docs_body ON docs (body);
 }
-expect error {}
+@sqlstate 42704
+expect error {data type json has no default operator class for access method "btree"}
 
 test column-of-a-domain-over-json-cannot-be-sorted {
     CREATE DOMAIN json_doc AS json;
@@ -28,4 +31,37 @@ test column-of-a-domain-over-json-cannot-be-indexed {
     CREATE TABLE docs (id integer PRIMARY KEY, body json_doc);
     CREATE INDEX docs_body ON docs (body);
 }
-expect error {}
+@sqlstate 42704
+expect error {data type json_doc has no default operator class for access method "btree"}
+
+test json-column-cannot-be-a-primary-key {
+    CREATE TABLE docs (body json PRIMARY KEY);
+}
+@sqlstate 42704
+expect error {data type json has no default operator class for access method "btree"}
+
+test json-column-cannot-be-in-a-unique-constraint {
+    CREATE TABLE docs (id integer, body json, UNIQUE (id, body));
+}
+@sqlstate 42704
+expect error {data type json has no default operator class for access method "btree"}
+
+test json-column-cannot-be-in-a-primary-key {
+    CREATE TABLE docs (id integer, body json, PRIMARY KEY (id, body));
+}
+@sqlstate 42704
+expect error {data type json has no default operator class for access method "btree"}
+
+# PostgreSQL makes the indexes of a new table after it checks the CHECK
+# constraints, and before it adds the foreign keys.
+test check-constraint-fails-before-a-json-key {
+    CREATE TABLE docs (body json UNIQUE, n integer CHECK (n));
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type integer}
+
+test json-key-fails-before-a-foreign-key {
+    CREATE TABLE docs (parent integer REFERENCES nosuch (id), body json UNIQUE);
+}
+@sqlstate 42704
+expect error {data type json has no default operator class for access method "btree"}

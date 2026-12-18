@@ -90,12 +90,15 @@ expect {
     2
 }
 
+@compat-gap "syntax:create-view"
 test fk-references-view {
     CREATE VIEW v AS SELECT 1 AS id;
     CREATE TABLE child (pid int REFERENCES v(id));
 }
 @sqlstate 42809
 expect error {referenced relation "v" is not a table}
+@sqlstate 0A000
+expect @tursopg error {}
 
 test fk-references-sequence {
     CREATE SEQUENCE s;
@@ -397,4 +400,1553 @@ test fk-with-invalid-target-in-create-table-if-not-exists-of-existing-table {
 }
 expect {
     0
+}
+
+# GIVEN a table that exists WHEN CREATE TABLE IF NOT EXISTS names it with a foreign key to a schema that does not exist THEN the statement is skipped without an error
+test create-table-if-not-exists-skips-missing-fk-schema {
+    CREATE TABLE c (x int);
+    CREATE TABLE IF NOT EXISTS c (x int REFERENCES nosuch_schema.p (id));
+    SELECT count(*) FROM c;
+}
+expect {
+    0
+}
+
+# GIVEN a table that exists WHEN CREATE TABLE IF NOT EXISTS names it with a foreign key to an information_schema view THEN the statement is skipped without an error
+test create-table-if-not-exists-skips-information-schema-fk {
+    CREATE TABLE c (x int);
+    CREATE TABLE IF NOT EXISTS c (x int REFERENCES information_schema.tables (table_name));
+    SELECT count(*) FROM c;
+}
+expect {
+    0
+}
+
+# GIVEN a table that exists WHEN CREATE TABLE IF NOT EXISTS names it with a foreign key to a missing pg_catalog relation THEN the statement is skipped without an error
+test create-table-if-not-exists-skips-missing-pg-catalog-fk {
+    CREATE TABLE c (x int);
+    CREATE TABLE IF NOT EXISTS c (x int REFERENCES pg_catalog.nosuch (id));
+    SELECT count(*) FROM c;
+}
+expect {
+    0
+}
+
+# GIVEN a table that exists and an empty search_path WHEN CREATE TABLE IF NOT EXISTS names it with a foreign key to an unqualified name THEN the statement is skipped without an error
+test create-table-if-not-exists-skips-fk-with-empty-search-path {
+    CREATE TABLE c (x int);
+    SET search_path = '';
+    CREATE TABLE IF NOT EXISTS public.c (x int REFERENCES nosuch (id));
+    SELECT count(*) FROM public.c;
+}
+expect {
+    0
+}
+
+# GIVEN no table of the name WHEN CREATE TABLE IF NOT EXISTS has a foreign key to a schema that does not exist THEN the statement fails
+test create-table-if-not-exists-of-new-table-with-missing-fk-schema {
+    CREATE TABLE IF NOT EXISTS c (x int REFERENCES nosuch_schema.p (id));
+}
+@sqlstate 3F000
+expect error {schema "nosuch_schema" does not exist}
+
+# GIVEN a table of the name only in another schema WHEN CREATE TABLE IF NOT EXISTS has a foreign key to a schema that does not exist THEN the statement fails
+test create-table-if-not-exists-with-namesake-in-other-schema-and-missing-fk-schema {
+    CREATE SCHEMA s;
+    CREATE TABLE s.c (x int);
+    CREATE TABLE IF NOT EXISTS c (x int REFERENCES nosuch_schema.p (id));
+}
+@sqlstate 3F000
+expect error {schema "nosuch_schema" does not exist}
+
+# GIVEN a table WHEN CREATE TEMP TABLE IF NOT EXISTS has its name and a foreign key to a schema that does not exist THEN the statement fails, because the temporary table is in another schema
+test create-temp-table-if-not-exists-with-missing-fk-schema {
+    CREATE TABLE c (x int);
+    CREATE TEMP TABLE IF NOT EXISTS c (x int REFERENCES nosuch_schema.p (id));
+}
+@sqlstate 3F000
+expect error {schema "nosuch_schema" does not exist}
+
+# GIVEN an index WHEN CREATE TABLE IF NOT EXISTS has its name and a foreign key to a schema that does not exist THEN the statement is skipped without an error
+test create-table-if-not-exists-skips-name-of-index {
+    CREATE TABLE t (a int);
+    CREATE INDEX ci ON t (a);
+    CREATE TABLE IF NOT EXISTS ci (x int REFERENCES nosuch_schema.p (id));
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+# GIVEN a sequence WHEN CREATE TABLE IF NOT EXISTS has its name, a serial column and a foreign key to a schema that does not exist THEN the statement is skipped and makes no sequence
+test create-table-if-not-exists-skips-name-of-sequence {
+    CREATE SEQUENCE cs;
+    CREATE TABLE IF NOT EXISTS cs (id serial, x int REFERENCES nosuch_schema.p (id));
+    SELECT relname FROM pg_class WHERE relname LIKE 'cs%' ORDER BY relname;
+}
+expect {
+    cs
+}
+
+# GIVEN a table and a role without CREATE on its schema WHEN the role runs CREATE TABLE IF NOT EXISTS of the table THEN the statement fails before it is skipped
+test create-table-if-not-exists-of-existing-table-without-create-privilege {
+    CREATE TABLE c (x int);
+    CREATE ROLE ine_plain_role;
+    SET ROLE ine_plain_role;
+    CREATE TABLE IF NOT EXISTS c (x int);
+}
+@sqlstate 42501
+expect error {permission denied for schema public}
+
+# GIVEN a table and a role without CREATE on its schema WHEN the role runs CREATE TABLE IF NOT EXISTS of the table with a foreign key to a schema that does not exist THEN the privilege error comes first
+test create-table-if-not-exists-with-missing-fk-schema-without-create-privilege {
+    CREATE TABLE c (x int);
+    CREATE ROLE ine_fk_role;
+    SET ROLE ine_fk_role;
+    CREATE TABLE IF NOT EXISTS c (x int REFERENCES nosuch_schema.p (id));
+}
+@sqlstate 42501
+expect error {permission denied for schema public}
+
+# GIVEN a role without CREATE on any schema WHEN the role runs CREATE TABLE IF NOT EXISTS in a schema that does not exist THEN the missing schema is reported before the privilege
+test create-table-if-not-exists-in-missing-schema-without-create-privilege {
+    CREATE ROLE ine_schema_role;
+    SET ROLE ine_schema_role;
+    CREATE TABLE IF NOT EXISTS nosuch.c (x int);
+}
+@sqlstate 3F000
+expect error {schema "nosuch" does not exist}
+
+# GIVEN a table WHEN CREATE TABLE IF NOT EXISTS of the table runs in a transaction that BEGIN READ ONLY started THEN the statement fails before it is skipped
+test create-table-if-not-exists-of-existing-table-in-begin-read-only {
+    CREATE TABLE c (x int);
+    BEGIN READ ONLY;
+    CREATE TABLE IF NOT EXISTS c (x int);
+}
+@sqlstate 25006
+expect error {
+}
+
+# GIVEN a table WHEN CREATE TABLE IF NOT EXISTS of the table runs after SET TRANSACTION READ ONLY THEN the statement fails before it is skipped
+test create-table-if-not-exists-of-existing-table-after-set-transaction-read-only {
+    CREATE TABLE c (x int);
+    BEGIN;
+    SET TRANSACTION READ ONLY;
+    CREATE TABLE IF NOT EXISTS c (x int);
+}
+@sqlstate 25006
+expect error {
+}
+
+# GIVEN a table WHEN CREATE TABLE IF NOT EXISTS of the table with a foreign key to a schema that does not exist runs in a read-only transaction THEN the read-only error comes first
+test create-table-if-not-exists-with-missing-fk-schema-in-read-only-transaction {
+    CREATE TABLE c (x int);
+    BEGIN READ ONLY;
+    CREATE TABLE IF NOT EXISTS c (x int REFERENCES nosuch_schema.p (id));
+}
+@sqlstate 25006
+expect error {
+}
+
+# GIVEN a relation of pg_catalog WHEN CREATE TABLE IF NOT EXISTS names it with a foreign key to a schema that does not exist THEN the statement is skipped without an error
+test create-table-if-not-exists-skips-pg-catalog-relation-with-missing-fk-schema {
+    CREATE TABLE IF NOT EXISTS pg_catalog.pg_type (x int REFERENCES nosuch_schema.p (id));
+    SELECT count(*) FROM pg_class WHERE relname = 'p';
+}
+expect {
+    0
+}
+
+# GIVEN a view of information_schema WHEN CREATE TABLE IF NOT EXISTS names it with a foreign key to a schema that does not exist THEN the statement is skipped without an error
+test create-table-if-not-exists-skips-information-schema-view-with-missing-fk-schema {
+    CREATE TABLE IF NOT EXISTS information_schema.tables (x int REFERENCES nosuch_schema.p (id));
+    SELECT count(*) FROM pg_class WHERE relname = 'p';
+}
+expect {
+    0
+}
+
+# Valid cross-type foreign keys and matching inserts. These pass today and guard
+# against false rejections once foreign key enforcement is enabled by default.
+
+test fk-type-int-to-numeric-accepts-matching-row {
+    CREATE TABLE p (id numeric PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id));
+    INSERT INTO p VALUES (42);
+    INSERT INTO c VALUES (42);
+    SELECT pid FROM c;
+}
+expect {
+    42
+}
+
+test fk-type-int8-to-int4-accepts-matching-row {
+    CREATE TABLE p (id int4 PRIMARY KEY);
+    CREATE TABLE c (pid int8 REFERENCES p (id));
+    INSERT INTO p VALUES (42);
+    INSERT INTO c VALUES (42);
+    SELECT pid FROM c;
+}
+expect {
+    42
+}
+
+test fk-type-int4-to-real-accepts-matching-row {
+    CREATE TABLE p (id real PRIMARY KEY);
+    CREATE TABLE c (pid int4 REFERENCES p (id));
+    INSERT INTO p VALUES (42);
+    INSERT INTO c VALUES (42);
+    SELECT pid FROM c;
+}
+expect {
+    42
+}
+
+test fk-type-text-to-varchar-accepts-matching-row {
+    CREATE TABLE p (code varchar(4) PRIMARY KEY);
+    CREATE TABLE c (code text REFERENCES p (code));
+    INSERT INTO p VALUES ('abc');
+    INSERT INTO c VALUES ('abc');
+    SELECT code FROM c;
+}
+expect {
+    abc
+}
+
+test fk-type-cidr-to-inet-accepts-matching-row {
+    CREATE TABLE p (addr inet PRIMARY KEY);
+    CREATE TABLE c (addr cidr REFERENCES p (addr));
+    INSERT INTO p VALUES ('10.0.0.0/8');
+    INSERT INTO c VALUES ('10.0.0.0/8');
+    SELECT addr FROM c;
+}
+expect {
+    10.0.0.0/8
+}
+
+test fk-type-date-to-timestamp-accepts-matching-row {
+    CREATE TABLE p (ts timestamp PRIMARY KEY);
+    CREATE TABLE c (d date REFERENCES p (ts));
+    INSERT INTO p VALUES ('2024-01-01 00:00:00');
+    INSERT INTO c VALUES ('2024-01-01');
+    SELECT d FROM c;
+}
+expect {
+    2024-01-01
+}
+
+test fk-type-same-enum-accepts-matching-row {
+    CREATE TYPE fk_color AS ENUM ('red', 'blue');
+    CREATE TABLE p (id fk_color PRIMARY KEY);
+    CREATE TABLE c (pid fk_color REFERENCES p (id));
+    INSERT INTO p VALUES ('red');
+    INSERT INTO c VALUES ('red');
+    SELECT pid FROM c;
+}
+expect {
+    red
+}
+
+test fk-type-domain-to-base-accepts-matching-row {
+    CREATE DOMAIN fk_posint AS int CHECK (VALUE > 0);
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid fk_posint REFERENCES p (id));
+    INSERT INTO p VALUES (7);
+    INSERT INTO c VALUES (7);
+    SELECT pid FROM c;
+}
+expect {
+    7
+}
+
+# GIVEN a date primary key WHEN a timestamp column references it THEN the foreign key is created, because the btree family of date has an equality operator for date and timestamp, although timestamp has no implicit cast to date
+test fk-type-timestamp-to-date-accepted {
+    CREATE TABLE p (d date PRIMARY KEY);
+    CREATE TABLE c (ts timestamp REFERENCES p (d));
+    SELECT conname FROM pg_constraint WHERE contype = 'f';
+}
+expect {
+    c_ts_fkey
+}
+
+# GIVEN an int2vector unique key WHEN an int2vector column references it THEN the foreign key is created
+test fk-type-int2vector-to-int2vector-accepted {
+    CREATE TABLE p (k int2vector UNIQUE);
+    CREATE TABLE c (k int2vector REFERENCES p (k));
+    SELECT conname FROM pg_constraint WHERE contype = 'f';
+}
+expect {
+    c_k_fkey
+}
+
+# GIVEN a text primary key WHEN a varchar column references it THEN the foreign key is created
+test fk-type-varchar-to-text-accepted {
+    CREATE TABLE p (code text PRIMARY KEY);
+    CREATE TABLE c (code varchar(4) REFERENCES p (code));
+    SELECT conname FROM pg_constraint WHERE contype = 'f';
+}
+expect {
+    c_code_fkey
+}
+
+# GIVEN a bigint primary key WHEN a column of a domain over int references it THEN the foreign key is created, because the base type of the domain is compared
+test fk-type-domain-over-int-to-int8-accepted {
+    CREATE DOMAIN fk_small AS int;
+    CREATE TABLE p (id bigint PRIMARY KEY);
+    CREATE TABLE c (pid fk_small REFERENCES p (id));
+    SELECT conname FROM pg_constraint WHERE contype = 'f';
+}
+expect {
+    c_pid_fkey
+}
+
+# Foreign keys whose column types PostgreSQL cannot compare. PostgreSQL
+# refuses them when it adds the key.
+
+# GIVEN an int primary key WHEN a text column references it THEN CREATE TABLE fails with 42804
+test fk-rejects-text-referencing-int {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid text REFERENCES p (id));
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_pid_fkey" cannot be implemented}
+
+# GIVEN an int primary key WHEN an inet column references it THEN CREATE TABLE fails with 42804
+test fk-rejects-inet-referencing-int {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid inet REFERENCES p (id));
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_pid_fkey" cannot be implemented}
+
+# GIVEN an int primary key WHEN a numeric column references it THEN CREATE TABLE fails with 42804, because numeric has no implicit cast to int, although int has one to numeric
+test fk-rejects-numeric-referencing-int {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid numeric REFERENCES p (id));
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_pid_fkey" cannot be implemented}
+
+# GIVEN an int primary key WHEN a real column references it THEN CREATE TABLE fails with 42804, because real has no implicit cast to int, although int has one to real
+test fk-rejects-real-referencing-int {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid real REFERENCES p (id));
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_pid_fkey" cannot be implemented}
+
+# GIVEN an int primary key WHEN a bool column references it THEN CREATE TABLE fails with 42804
+test fk-rejects-bool-referencing-int {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid bool REFERENCES p (id));
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_pid_fkey" cannot be implemented}
+
+# GIVEN a uuid primary key WHEN a text column references it THEN CREATE TABLE fails with 42804
+test fk-rejects-text-referencing-uuid {
+    CREATE TABLE p (id uuid PRIMARY KEY);
+    CREATE TABLE c (pid text REFERENCES p (id));
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_pid_fkey" cannot be implemented}
+
+# GIVEN a primary key of an enum type WHEN a column of another enum type with the same labels references it THEN CREATE TABLE fails with 42804
+test fk-rejects-different-enum-types {
+    CREATE TYPE fk_enum_a AS ENUM ('red', 'blue');
+    CREATE TYPE fk_enum_b AS ENUM ('red', 'blue');
+    CREATE TABLE p (id fk_enum_a PRIMARY KEY);
+    CREATE TABLE c (pid fk_enum_b REFERENCES p (id));
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_pid_fkey" cannot be implemented}
+
+# GIVEN a primary key (int, text) WHEN a foreign key names its columns in the order (text, int) THEN CREATE TABLE fails with 42804 and the name of the key lists the columns in that order
+test fk-rejects-composite-swapped-column-types {
+    CREATE TABLE p (a int, b text, PRIMARY KEY (a, b));
+    CREATE TABLE c (x int, y text, FOREIGN KEY (y, x) REFERENCES p);
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_y_x_fkey" cannot be implemented}
+
+# GIVEN a new table with a primary key (int, text) WHEN a foreign key of the table references that key with the columns (text, int) THEN CREATE TABLE fails with 42804
+test fk-rejects-self-reference-swapped-column-types {
+    CREATE TABLE t (
+        p1 int,
+        p2 text,
+        p3 int,
+        p4 text,
+        PRIMARY KEY (p1, p2),
+        FOREIGN KEY (p4, p3) REFERENCES t
+    );
+}
+@sqlstate 42804
+expect error {foreign key constraint "t_p4_p3_fkey" cannot be implemented}
+
+# GIVEN an int primary key and a table with a text column WHEN ALTER TABLE adds a foreign key from the text column THEN the statement fails with 42804
+test add-foreign-key-with-key-columns-of-incompatible-types {
+    CREATE TABLE owners (id int PRIMARY KEY);
+    CREATE TABLE pets (owner_email text);
+    ALTER TABLE pets ADD FOREIGN KEY (owner_email) REFERENCES owners (id);
+}
+@sqlstate 42804
+expect error {foreign key constraint "pets_owner_email_fkey" cannot be implemented}
+
+# GIVEN an enum primary key WHEN a column of a domain over that enum references it THEN CREATE TABLE fails with 42804, because PostgreSQL does not take a domain over an enum as the enum
+test fk-rejects-domain-over-enum-referencing-enum {
+    CREATE TYPE fk_color AS ENUM ('red', 'blue');
+    CREATE DOMAIN fk_color_domain AS fk_color;
+    CREATE TABLE p (id fk_color PRIMARY KEY);
+    CREATE TABLE c (pid fk_color_domain REFERENCES p (id));
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_pid_fkey" cannot be implemented}
+
+# GIVEN a primary key of a domain over an enum WHEN a column of the same domain references it THEN CREATE TABLE fails with 42804, because PostgreSQL does not take a domain over an enum as an enum, on either side
+test fk-rejects-domain-over-enum-referencing-same-domain {
+    CREATE TYPE fk_color AS ENUM ('red', 'blue');
+    CREATE DOMAIN fk_color_domain AS fk_color;
+    CREATE TABLE p (id fk_color_domain PRIMARY KEY);
+    CREATE TABLE c (pid fk_color_domain REFERENCES p (id));
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_pid_fkey" cannot be implemented}
+
+# GIVEN a varchar primary key WHEN an int column references it THEN CREATE TABLE fails with 42804, because varchar takes the class of text, the preferred type of the string types, over that of bpchar
+test fk-rejects-int-referencing-varchar {
+    CREATE TABLE p (code varchar PRIMARY KEY);
+    CREATE TABLE c (code int REFERENCES p);
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_code_fkey" cannot be implemented}
+
+# GIVEN tables in a schema that is not public WHEN a text column references an int key THEN the error names the key without the schema
+test fk-rejects-incompatible-types-in-another-schema {
+    CREATE SCHEMA fk_s;
+    CREATE TABLE fk_s.p (id int PRIMARY KEY);
+    CREATE TABLE fk_s.c (pid text REFERENCES fk_s.p);
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_pid_fkey" cannot be implemented}
+
+# GIVEN an int primary key WHEN a text column references it in a named constraint THEN the error names that constraint
+test fk-rejects-incompatible-types-with-a-constraint-name {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid text CONSTRAINT c_to_p REFERENCES p);
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_to_p" cannot be implemented}
+
+# GIVEN an int key in the table fk_o.t WHEN a new table t in public references fk_o.t with a text column THEN CREATE TABLE fails with 42804, because the parent is fk_o.t and not the new table of the same name
+test fk-rejects-incompatible-types-to-a-table-of-the-same-name-in-another-schema {
+    CREATE SCHEMA fk_o;
+    CREATE TABLE fk_o.t (id int PRIMARY KEY);
+    CREATE TABLE t (id text PRIMARY KEY, r text REFERENCES fk_o.t);
+}
+@sqlstate 42804
+expect error {foreign key constraint "t_r_fkey" cannot be implemented}
+
+# GIVEN a table with an int primary key and a text column WHEN ALTER TABLE adds a foreign key from the text column to the table itself THEN the statement fails with 42804
+test add-foreign-key-to-its-own-table-with-key-columns-of-incompatible-types {
+    CREATE TABLE staff (id int PRIMARY KEY, boss text);
+    ALTER TABLE staff ADD FOREIGN KEY (boss) REFERENCES staff;
+}
+@sqlstate 42804
+expect error {foreign key constraint "staff_boss_fkey" cannot be implemented}
+
+# GIVEN an int[] primary key WHEN a column of an array of a domain over int references it THEN CREATE TABLE fails with 42804, because PostgreSQL keeps the domain of the elements of an array, so the two array types differ
+test fk-rejects-array-of-domain-referencing-array-of-base {
+    CREATE DOMAIN fk_dint AS int;
+    CREATE TABLE p (id int[] PRIMARY KEY);
+    CREATE TABLE c (x fk_dint[] REFERENCES p);
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_x_fkey" cannot be implemented}
+
+# GIVEN a primary key of an array of a domain over int WHEN an int[] column references it THEN CREATE TABLE fails with 42804
+test fk-rejects-array-of-base-referencing-array-of-domain {
+    CREATE DOMAIN fk_dint AS int;
+    CREATE TABLE p (id fk_dint[] PRIMARY KEY);
+    CREATE TABLE c (x int[] REFERENCES p);
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_x_fkey" cannot be implemented}
+
+# GIVEN a primary key of an array of a domain over int WHEN a column of the same array type references it THEN the foreign key is created
+test fk-type-array-of-domain-to-same-array-accepted {
+    CREATE DOMAIN fk_dint AS int;
+    CREATE TABLE p (id fk_dint[] PRIMARY KEY);
+    CREATE TABLE c (x fk_dint[] REFERENCES p);
+    SELECT conname FROM pg_constraint WHERE contype = 'f';
+}
+expect {
+    c_x_fkey
+}
+
+# GIVEN an int primary key WHEN an int[] column references it THEN CREATE TABLE fails with 42804
+test fk-rejects-int-array-referencing-int {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (id int[] REFERENCES p);
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_id_fkey" cannot be implemented}
+
+# GIVEN an int[] primary key WHEN an int column references it THEN CREATE TABLE fails with 42804
+test fk-rejects-int-referencing-int-array {
+    CREATE TABLE p (id int[] PRIMARY KEY);
+    CREATE TABLE c (id int REFERENCES p);
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_id_fkey" cannot be implemented}
+
+# GIVEN an int2vector unique key WHEN an int column references it THEN CREATE TABLE fails with 42804, because the default btree operator class of int2vector is array_ops, which compares only the same array type
+test fk-rejects-int-referencing-int2vector {
+    CREATE TABLE p (k int2vector UNIQUE);
+    CREATE TABLE c (k int REFERENCES p (k));
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_k_fkey" cannot be implemented}
+
+# Structural DDL and valid-path enforcement invariants from PostgreSQL's
+# foreign_key and generated_stored regression tests.
+
+# PostgreSQL allows a referencing column to appear twice in FOREIGN KEY (x, x),
+# unlike the referenced column list.
+test fk-duplicate-referencing-column-accepted {
+    CREATE TABLE p (a int, b int, PRIMARY KEY (a, b));
+    CREATE TABLE c (x int, FOREIGN KEY (x, x) REFERENCES p (a, b));
+    INSERT INTO p VALUES (1, 1);
+    INSERT INTO c VALUES (1);
+    SELECT x FROM c;
+}
+expect {
+    1
+}
+
+# ON DELETE CASCADE deletes the child row without writing the generated column.
+# Unlike stored_generated.sqltest, this also inserts a matching row.
+test fk-generated-column-on-delete-cascade-accepted {
+    CREATE TABLE p (x int PRIMARY KEY);
+    CREATE TABLE c (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED REFERENCES p (x) ON DELETE CASCADE);
+    INSERT INTO p VALUES (2);
+    INSERT INTO c (a) VALUES (1);
+    SELECT a, b FROM c;
+}
+expect {
+    1|2
+}
+
+test fk-generated-column-table-constraint-on-update-cascade-fails {
+    CREATE TABLE p (x int PRIMARY KEY);
+    CREATE TABLE c (a int PRIMARY KEY, b int GENERATED ALWAYS AS (a * 2) STORED, FOREIGN KEY (b) REFERENCES p (x) ON UPDATE CASCADE);
+}
+@sqlstate 42601
+expect error {invalid ON UPDATE action for foreign key constraint containing generated column}
+
+test fk-drop-unrelated-parent-column-preserves-constraint {
+    CREATE TABLE p (x int, id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id));
+    ALTER TABLE p DROP COLUMN x;
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'f';
+}
+expect {
+    FOREIGN KEY (pid) REFERENCES p(id)
+}
+
+# CREATE TABLE creates the foreign keys in the order of the text, for
+# REFERENCES clauses and FOREIGN KEY table constraints alike, so the OIDs of
+# their pg_constraint rows have that order.
+test fk-create-table-keys-in-text-order {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (x int REFERENCES p, y int, FOREIGN KEY (y) REFERENCES p, z int REFERENCES p);
+    SELECT conname FROM pg_constraint WHERE conrelid = 'c'::regclass AND contype = 'f' ORDER BY oid;
+}
+expect {
+    c_x_fkey
+    c_y_fkey
+    c_z_fkey
+}
+
+# MATCH SIMPLE allows partial NULLs in a composite FK even when the non-NULL
+# part does not match any parent row.
+test fk-composite-match-simple-accepts-partial-nulls {
+    CREATE TABLE p (a int, b int, c int, PRIMARY KEY (a, b, c));
+    CREATE TABLE ch (id int PRIMARY KEY, a int, b int, c int, FOREIGN KEY (a, b, c) REFERENCES p (a, b, c));
+    INSERT INTO p VALUES (1, 2, 3);
+    INSERT INTO ch VALUES (1, 1, 2, 3), (2, NULL, 2, 7), (3, 2, NULL, 3), (4, NULL, NULL, NULL);
+    SELECT id, a, b, c FROM ch ORDER BY id;
+}
+expect {
+    1|1|2|3
+    2||2|7
+    3|2||3
+    4|||
+}
+
+# Deleting a UNIQUE parent row that contains a NULL does not conflict with
+# child rows under MATCH SIMPLE.
+test fk-unique-parent-with-nulls-delete-accepted {
+    CREATE TABLE p (a int, b int, c int, UNIQUE (a, b, c));
+    CREATE TABLE ch (a int, b int, c int, FOREIGN KEY (a, b, c) REFERENCES p (a, b, c));
+    INSERT INTO p VALUES (1, 2, 3), (1, 3, NULL), (2, NULL, 4);
+    INSERT INTO ch VALUES (1, 2, 3), (NULL, 3, NULL);
+    DELETE FROM p WHERE a = 2;
+    SELECT a, b, c FROM p ORDER BY a, b;
+}
+expect {
+    1|2|3
+    1|3|
+}
+
+# Under ON UPDATE NO ACTION, a single statement that moves a referenced key
+# away and moves another row into that key value succeeds.
+test fk-on-update-no-action-allows-single-statement-key-shift {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id) ON UPDATE NO ACTION);
+    INSERT INTO p VALUES (1), (7);
+    INSERT INTO c VALUES (1);
+    UPDATE p SET id = CASE id WHEN 1 THEN 5 ELSE 1 END;
+    SELECT id FROM p ORDER BY id;
+}
+expect {
+    1
+    5
+}
+
+# Updating both the key and the self-referencing column of a row to the same
+# new value succeeds in a single statement.
+test fk-self-reference-update-both-columns-accepted {
+    CREATE TABLE t (a int PRIMARY KEY, b int REFERENCES t (a));
+    INSERT INTO t VALUES (1, 1);
+    UPDATE t SET a = 2, b = 2 WHERE a = 1;
+    SELECT a, b FROM t;
+}
+expect {
+    2|2
+}
+
+# Updating a parent row without changing its referenced key value succeeds.
+test fk-parent-update-keeping-key-accepted {
+    CREATE TABLE p (id int PRIMARY KEY, label text);
+    CREATE TABLE c (pid int REFERENCES p (id));
+    INSERT INTO p VALUES (1, 'old');
+    INSERT INTO c VALUES (1);
+    UPDATE p SET id = 1, label = 'new' WHERE id = 1;
+    SELECT id, label FROM p;
+}
+expect {
+    1|new
+}
+
+# A foreign key without a list of referenced columns references the primary
+# key of the parent. pg_constraint gives the primary key columns in confkey
+# and the primary key index in conindid. The tests compare the arrays with
+# the conkey of the primary key, because tursopg shows arrays differently.
+test fk-without-referenced-columns-in-pg-constraint {
+    CREATE TABLE p (z int, x int, y int, PRIMARY KEY (x, y));
+    CREATE TABLE c (a int, b int, CONSTRAINT f1 FOREIGN KEY (a, b) REFERENCES p);
+    SELECT f.confkey = k.conkey, f.conindid = k.conindid, f.conindid::regclass::text
+    FROM pg_constraint f, pg_constraint k
+    WHERE f.conname = 'f1' AND k.conname = 'p_pkey';
+}
+expect {
+    t|t|p_pkey
+}
+
+test fk-added-without-referenced-columns-in-pg-constraint {
+    CREATE TABLE p (z int, x int, y int, PRIMARY KEY (x, y));
+    CREATE TABLE c (a int, b int);
+    ALTER TABLE c ADD CONSTRAINT f1 FOREIGN KEY (a, b) REFERENCES p;
+    SELECT f.confkey = k.conkey, f.conindid = k.conindid, f.conindid::regclass::text
+    FROM pg_constraint f, pg_constraint k
+    WHERE f.conname = 'f1' AND k.conname = 'p_pkey';
+}
+expect {
+    t|t|p_pkey
+}
+
+# conindid of a foreign key is the index of the referenced key.
+test fk-conindid-is-referenced-key-index {
+    CREATE TABLE p (id int PRIMARY KEY, u int UNIQUE, v text, w text, UNIQUE (v, w));
+    CREATE TABLE c (
+        a int CONSTRAINT fa REFERENCES p (id),
+        b int CONSTRAINT fb REFERENCES p (u),
+        v text, w text, CONSTRAINT fvw FOREIGN KEY (v, w) REFERENCES p (v, w)
+    );
+    SELECT conname, conindid::regclass::text FROM pg_constraint
+    WHERE conrelid = 'c'::regclass ORDER BY conname;
+}
+expect {
+    fa|p_pkey
+    fb|p_u_key
+    fvw|p_v_w_key
+}
+
+# When several unique indexes have the referenced columns, conindid is the
+# oldest one that existed when the foreign key was made. Indexes made later
+# do not change it.
+test fk-conindid-is-oldest-matching-index {
+    CREATE TABLE p (id int, u int);
+    CREATE TABLE c (b int);
+    CREATE UNIQUE INDEX z ON p (u);
+    CREATE UNIQUE INDEX a ON p (u);
+    ALTER TABLE c ADD CONSTRAINT f FOREIGN KEY (b) REFERENCES p (u);
+    CREATE UNIQUE INDEX m ON p (u);
+    ALTER TABLE p ADD CONSTRAINT k UNIQUE (u);
+    SELECT conindid::regclass::text FROM pg_constraint WHERE conname = 'f';
+}
+expect {
+    z
+}
+
+# An index matches when it has the referenced columns in any order.
+test fk-conindid-matches-index-columns-in-any-order {
+    CREATE TABLE p (x int, y int);
+    CREATE UNIQUE INDEX r ON p (y, x);
+    ALTER TABLE p ADD CONSTRAINT k UNIQUE (x, y);
+    CREATE TABLE c (a int, b int, CONSTRAINT f FOREIGN KEY (a, b) REFERENCES p (x, y));
+    SELECT conindid::regclass::text FROM pg_constraint WHERE conname = 'f';
+}
+expect {
+    r
+}
+
+# A partial unique index cannot be the index of a referenced key.
+test fk-conindid-skips-partial-index {
+    CREATE TABLE p (id int, u int);
+    CREATE UNIQUE INDEX pp ON p (u) WHERE u > 0;
+    CREATE UNIQUE INDEX pu ON p (u);
+    CREATE TABLE c (b int CONSTRAINT f REFERENCES p (u));
+    SELECT conindid::regclass::text FROM pg_constraint WHERE conname = 'f';
+}
+expect {
+    pu
+}
+
+# A foreign key that names no columns uses the primary key index, also
+# when other unique indexes have the same columns.
+test fk-conindid-prefers-primary-key-index {
+    CREATE TABLE p (id int PRIMARY KEY, UNIQUE (id));
+    CREATE UNIQUE INDEX pi ON p (id);
+    CREATE TABLE c (a int CONSTRAINT fa REFERENCES p (id), b int CONSTRAINT fb REFERENCES p);
+    SELECT conname, conindid::regclass::text FROM pg_constraint
+    WHERE conrelid = 'c'::regclass ORDER BY conname;
+}
+expect {
+    fa|p_pkey
+    fb|p_pkey
+}
+
+test fk-without-referenced-columns-to-itself-in-pg-constraint {
+    CREATE TABLE t (x int, y int, px int, py int, PRIMARY KEY (x, y),
+        CONSTRAINT f FOREIGN KEY (px, py) REFERENCES t);
+    SELECT f.confkey = k.conkey, f.conindid::regclass::text
+    FROM pg_constraint f, pg_constraint k
+    WHERE f.conname = 'f' AND k.conname = 't_pkey';
+}
+expect {
+    t|t_pkey
+}
+
+test fk-without-referenced-columns-to-other-schema-in-pg-constraint {
+    CREATE SCHEMA s;
+    CREATE TABLE s.p (z int, x int, y int, PRIMARY KEY (x, y));
+    CREATE TABLE c (a int, b int, CONSTRAINT f FOREIGN KEY (a, b) REFERENCES s.p);
+    SELECT f.confkey = k.conkey, f.conindid::regclass::text
+    FROM pg_constraint f, pg_constraint k
+    WHERE f.conname = 'f' AND k.conname = 'p_pkey';
+}
+expect {
+    t|s.p_pkey
+}
+
+# pg_depend has the dependencies of a foreign key on the referenced columns
+# and on the index in conindid.
+test fk-without-referenced-columns-in-pg-depend {
+    CREATE TABLE p (z int, x int, y int, PRIMARY KEY (x, y));
+    CREATE UNIQUE INDEX pxy ON p (x, y);
+    CREATE TABLE c (a int, b int, CONSTRAINT f FOREIGN KEY (a, b) REFERENCES p);
+    SELECT refobjid::regclass::text, refobjsubid, deptype FROM pg_depend
+    WHERE classid = 'pg_constraint'::regclass
+      AND objid = (SELECT oid FROM pg_constraint WHERE conname = 'f')
+      AND refobjid <> 'c'::regclass
+    ORDER BY 1, 2;
+}
+expect {
+    p|2|n
+    p|3|n
+    p_pkey|0|n
+}
+
+# The dependency of a foreign key on an index in pg_depend is the index in
+# conindid, not a partial index on the same columns.
+test fk-pg-depend-index-is-conindid {
+    CREATE TABLE p (id int, u int);
+    CREATE UNIQUE INDEX pp ON p (u) WHERE u > 0;
+    CREATE UNIQUE INDEX pu ON p (u);
+    CREATE TABLE c (b int CONSTRAINT f REFERENCES p (u));
+    SELECT refobjid::regclass::text, refobjsubid, deptype FROM pg_depend
+    WHERE classid = 'pg_constraint'::regclass
+      AND objid = (SELECT oid FROM pg_constraint WHERE conname = 'f')
+      AND refobjid <> 'c'::regclass
+    ORDER BY 1, 2;
+}
+expect {
+    p|2|n
+    pu|0|n
+}
+
+# CREATE TABLE makes the primary key index first, also when a UNIQUE
+# constraint comes before PRIMARY KEY. So the primary key index has the
+# lowest oid, and a foreign key to its columns uses it.
+test fk-conindid-is-primary-key-index-declared-after-unique {
+    CREATE TABLE p (x int, y int, UNIQUE (y, x), PRIMARY KEY (x, y));
+    CREATE TABLE c (a int, b int, CONSTRAINT f FOREIGN KEY (a, b) REFERENCES p (x, y));
+    SELECT conindid::regclass::text FROM pg_constraint WHERE conname = 'f';
+    SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = 'p'::regclass ORDER BY indexrelid;
+}
+expect {
+    p_pkey
+    p_pkey
+    p_y_x_key
+}
+
+# PostgreSQL drops the foreign key of the table outside the schema. tursopg
+# cannot drop a foreign key, so it refuses instead of leaving a foreign key
+# pointing to a dropped table.
+@skip-if postgres "PostgreSQL drops the foreign key that references the schema"
+test fk-drop-schema-referenced-from-other-schema {
+    DROP SCHEMA IF EXISTS fk_ref CASCADE;
+    CREATE SCHEMA fk_ref;
+    CREATE TABLE fk_ref.accounts (id int PRIMARY KEY);
+    CREATE TABLE settings (id int PRIMARY KEY REFERENCES fk_ref.accounts(id));
+    DROP SCHEMA fk_ref CASCADE;
+}
+@sqlstate 0A000
+expect error {}
+
+test fk-drop-schema-with-references-inside {
+    DROP SCHEMA IF EXISTS fk_inside CASCADE;
+    CREATE SCHEMA fk_inside;
+    CREATE TABLE fk_inside.parent (id int PRIMARY KEY);
+    CREATE TABLE fk_inside.child (pid int REFERENCES fk_inside.parent(id));
+    INSERT INTO fk_inside.parent VALUES (1);
+    INSERT INTO fk_inside.child VALUES (1);
+    DROP SCHEMA fk_inside CASCADE;
+    SELECT count(*) FROM pg_namespace WHERE nspname = 'fk_inside';
+}
+expect {
+    0
+}
+
+test fk-drop-referenced-table {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES parent(id) ON DELETE CASCADE);
+    DROP TABLE parent;
+}
+@sqlstate 2BP01
+expect error {cannot drop table parent because other objects depend on it}
+
+test fk-drop-referenced-table-if-exists {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES parent(id));
+    DROP TABLE IF EXISTS parent;
+}
+@sqlstate 2BP01
+expect error {cannot drop table parent because other objects depend on it}
+
+test fk-truncate-referenced-table {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES parent(id) ON DELETE CASCADE);
+    INSERT INTO parent VALUES (1);
+    INSERT INTO child VALUES (1);
+    TRUNCATE parent;
+}
+@sqlstate 0A000
+expect error {cannot truncate a table referenced in a foreign key constraint}
+
+test fk-drop-child-then-parent {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES parent(id));
+    INSERT INTO parent VALUES (1);
+    INSERT INTO child VALUES (1);
+    DROP TABLE child;
+    DROP TABLE parent;
+    CREATE TABLE parent (id int);
+    SELECT count(*) FROM parent;
+}
+expect {
+    0
+}
+
+test fk-drop-parent-and-child-in-one-statement {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE TABLE child (id int PRIMARY KEY, pid int REFERENCES parent(id));
+    CREATE TABLE grandchild (cid int REFERENCES child(id));
+    DROP TABLE parent, child, grandchild;
+    SELECT count(*) FROM pg_class WHERE relname IN ('parent', 'child', 'grandchild');
+}
+expect {
+    0
+}
+
+test fk-drop-several-tables-refuses-when-outside-fk-references-one {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES parent(id));
+    CREATE TABLE other (id int);
+    DROP TABLE other, parent;
+}
+@sqlstate 2BP01
+expect error {cannot drop desired object\(s\) because other objects depend on them}
+
+test fk-drop-tables-in-a-foreign-key-cycle-in-one-statement {
+    CREATE TABLE a (id int PRIMARY KEY, bid int);
+    CREATE TABLE b (id int PRIMARY KEY, aid int REFERENCES a(id));
+    ALTER TABLE a ADD CONSTRAINT a_bid_fkey FOREIGN KEY (bid) REFERENCES b(id);
+    DROP TABLE a, b;
+    SELECT count(*) FROM pg_class WHERE relname IN ('a', 'b');
+}
+expect {
+    0
+}
+
+test fk-self-reference-truncate-and-drop {
+    CREATE TABLE t (id int PRIMARY KEY, parent int REFERENCES t(id));
+    INSERT INTO t VALUES (1, NULL), (2, 1);
+    TRUNCATE t;
+    INSERT INTO t VALUES (1, NULL), (2, 1);
+    DROP TABLE t;
+    CREATE TABLE t (id int);
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+# PostgreSQL runs no foreign key action in TRUNCATE and DROP TABLE, so a key
+# of the table on itself does not stop them, even with RESTRICT.
+test fk-self-reference-restrict-truncate-and-drop {
+    CREATE TABLE t (id int PRIMARY KEY, parent int REFERENCES t(id) ON DELETE RESTRICT);
+    INSERT INTO t VALUES (1, 1), (2, 1);
+    TRUNCATE t;
+    INSERT INTO t VALUES (1, 1), (2, 1);
+    DROP TABLE t;
+    CREATE TABLE t (id int);
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+test fk-drop-table-same-name-in-other-schema-is-not-blocked {
+    DROP SCHEMA IF EXISTS fk_other CASCADE;
+    CREATE SCHEMA fk_other;
+    CREATE TABLE fk_other.p (id int PRIMARY KEY);
+    CREATE TABLE fk_other.c (pid int REFERENCES fk_other.p(id));
+    CREATE TABLE p (id int PRIMARY KEY);
+    DROP TABLE p;
+    SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'fk_other' AND c.relname = 'p';
+}
+expect {
+    1
+}
+
+test fk-delete-all-still-allowed-when-truncate-refused {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES parent(id));
+    INSERT INTO parent VALUES (1);
+    DELETE FROM parent;
+    SELECT count(*) FROM parent;
+}
+expect {
+    0
+}
+
+test fk-truncate-parent-and-child-in-one-statement {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE TABLE child (id int PRIMARY KEY, pid int REFERENCES parent(id));
+    CREATE TABLE grandchild (cid int REFERENCES child(id));
+    INSERT INTO parent VALUES (1);
+    INSERT INTO child VALUES (10, 1);
+    INSERT INTO grandchild VALUES (10);
+    TRUNCATE parent, child, grandchild;
+    SELECT (SELECT count(*) FROM parent), (SELECT count(*) FROM child), (SELECT count(*) FROM grandchild);
+}
+expect {
+    0|0|0
+}
+
+test fk-truncate-several-refuses-when-outside-fk-references-one {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES parent(id));
+    CREATE TABLE extra (pid int REFERENCES parent(id));
+    INSERT INTO parent VALUES (1);
+    INSERT INTO child VALUES (1);
+    INSERT INTO extra VALUES (1);
+    TRUNCATE parent, child;
+}
+@sqlstate 0A000
+expect error {cannot truncate a table referenced in a foreign key constraint}
+
+test fk-truncate-tables-in-a-foreign-key-cycle-in-one-statement {
+    CREATE TABLE a (id int PRIMARY KEY, bid int);
+    CREATE TABLE b (id int PRIMARY KEY, aid int REFERENCES a(id));
+    ALTER TABLE a ADD CONSTRAINT a_bid_fkey FOREIGN KEY (bid) REFERENCES b(id);
+    INSERT INTO a VALUES (1, NULL);
+    INSERT INTO b VALUES (1, 1);
+    UPDATE a SET bid = 1;
+    TRUNCATE a, b;
+    SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM b);
+}
+expect {
+    0|0
+}
+
+test fk-truncate-duplicate-table-in-list {
+    CREATE TABLE a (id int);
+    INSERT INTO a VALUES (1), (2);
+    TRUNCATE a, a;
+    SELECT count(*) FROM a;
+}
+expect {
+    0
+}
+
+test fk-truncate-several-fails-when-one-table-is-missing {
+    CREATE TABLE a (id int);
+    INSERT INTO a VALUES (1);
+    TRUNCATE a, nosuch;
+}
+@sqlstate 42P01
+expect error {}
+
+test fk-drop-index-fk-depends-on-after-duplicate-is-dropped {
+    CREATE TABLE p (id int, code int);
+    CREATE UNIQUE INDEX p_code_uq ON p (code);
+    CREATE UNIQUE INDEX p_code_uq2 ON p (code);
+    CREATE TABLE c (code int REFERENCES p (code));
+    DROP INDEX p_code_uq2;
+    DROP INDEX p_code_uq;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index p_code_uq because other objects depend on it
+}
+
+test fk-drop-index-fk-depends-on-after-partial-index-is-dropped {
+    CREATE TABLE p (a int);
+    CREATE UNIQUE INDEX p_a_partial ON p (a) WHERE a > 0;
+    CREATE UNIQUE INDEX p_a_uq ON p (a);
+    CREATE TABLE c (a int REFERENCES p (a));
+    DROP INDEX p_a_partial;
+    DROP INDEX p_a_uq;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index p_a_uq because other objects depend on it
+}
+
+# A foreign key depends on the index that pg_constraint.conindid names: the
+# oldest unique index on the referenced columns, in any order.
+test fk-drop-oldest-unique-index-on-key-columns-in-another-order {
+    CREATE TABLE p (a int, b int);
+    CREATE UNIQUE INDEX u1 ON p (b, a);
+    CREATE UNIQUE INDEX u2 ON p (a, b);
+    CREATE TABLE c (x int, y int, FOREIGN KEY (x, y) REFERENCES p (a, b));
+    DROP INDEX u1;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index u1 because other objects depend on it
+}
+
+# A key depends only on the index that pg_constraint.conindid names.
+test fk-drop-unique-index-that-conindid-does-not-name {
+    CREATE TABLE p (a int, b int);
+    CREATE UNIQUE INDEX u1 ON p (b, a);
+    CREATE UNIQUE INDEX u2 ON p (a, b);
+    CREATE UNIQUE INDEX u3 ON p (a, b);
+    CREATE TABLE c (x int, y int, FOREIGN KEY (x, y) REFERENCES p (a, b));
+    DROP INDEX u2;
+    SELECT indexname FROM pg_indexes WHERE tablename = 'p' ORDER BY indexname;
+}
+expect {
+    u1
+    u3
+}
+
+# The key depends on the older primary key index, and Turso checks the key
+# with the rowid, so the unique index can be dropped.
+test fk-drop-unique-index-on-rowid-primary-key-column {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE UNIQUE INDEX u ON p (id);
+    CREATE TABLE c (x int REFERENCES p (id));
+    DROP INDEX u;
+    SELECT count(*) FROM pg_indexes WHERE indexname = 'u';
+}
+expect {
+    0
+}
+
+test fk-drop-unique-index-after-child-is-dropped {
+    CREATE TABLE p (id int, code int);
+    CREATE UNIQUE INDEX p_code_uq ON p (code);
+    CREATE TABLE c (code int REFERENCES p (code));
+    DROP TABLE c;
+    DROP INDEX p_code_uq;
+    SELECT count(*) FROM pg_indexes WHERE indexname = 'p_code_uq';
+}
+expect {
+    0
+}
+
+test fk-drop-implicitly-referenced-primary-key-column {
+    CREATE TABLE p (id int PRIMARY KEY, x int);
+    CREATE TABLE c (pid int REFERENCES p);
+    ALTER TABLE p DROP COLUMN id;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column id of table p because other objects depend on it
+}
+
+# PostgreSQL can drop the only column of a table, but not when a foreign key
+# references it.
+test fk-drop-only-column-of-parent {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p);
+    ALTER TABLE p DROP COLUMN id;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column id of table p because other objects depend on it
+}
+
+test fk-drop-self-referenced-column {
+    CREATE TABLE s (id int PRIMARY KEY, parent int REFERENCES s (id));
+    ALTER TABLE s DROP COLUMN id;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column id of table s because other objects depend on it
+}
+
+test fk-drop-second-column-of-referenced-composite-key {
+    CREATE TABLE p (a int, b int, UNIQUE (a, b));
+    CREATE TABLE c (x int, y int, FOREIGN KEY (x, y) REFERENCES p (a, b));
+    ALTER TABLE p DROP COLUMN b;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column b of table p because other objects depend on it
+}
+
+test fk-drop-unique-index-of-self-referencing-key {
+    CREATE TABLE s (id int, code int, parent int);
+    CREATE UNIQUE INDEX s_code_uq ON s (code);
+    ALTER TABLE s ADD FOREIGN KEY (parent) REFERENCES s (code);
+    DROP INDEX s_code_uq;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index s_code_uq because other objects depend on it
+}
+
+# An ON DELETE or ON UPDATE action finds the child rows with the parent key
+# as parameters. A date stores its day number (8766 for 2024-01-01), which is
+# not valid input of the date type, so each parameter must have the type of
+# its key column. Time and timestamp keys store numbers too.
+test fk-on-delete-cascade-date-key {
+    CREATE TABLE p (k date PRIMARY KEY);
+    CREATE TABLE c (k date REFERENCES p ON DELETE CASCADE);
+    INSERT INTO p VALUES ('2024-01-01');
+    INSERT INTO c VALUES ('2024-01-01');
+    DELETE FROM p;
+    SELECT count(*) FROM c;
+}
+expect {
+    0
+}
+
+test fk-on-delete-cascade-time-key {
+    CREATE TABLE p (k time PRIMARY KEY);
+    CREATE TABLE c (k time REFERENCES p ON DELETE CASCADE);
+    INSERT INTO p VALUES ('10:00');
+    INSERT INTO c VALUES ('10:00');
+    DELETE FROM p;
+    SELECT count(*) FROM c;
+}
+expect {
+    0
+}
+
+test fk-on-update-cascade-timestamp-key {
+    CREATE TABLE p (k timestamp PRIMARY KEY);
+    CREATE TABLE c (k timestamp REFERENCES p ON UPDATE CASCADE);
+    INSERT INTO p VALUES ('2024-01-01 10:00');
+    INSERT INTO c VALUES ('2024-01-01 10:00');
+    UPDATE p SET k = '2024-02-02 11:00';
+    SELECT k FROM c;
+}
+expect {
+    2024-02-02 11:00:00
+}
+
+test fk-on-delete-set-null-timestamptz-key {
+    CREATE TABLE p (k timestamptz PRIMARY KEY);
+    CREATE TABLE c (k timestamptz REFERENCES p ON DELETE SET NULL);
+    INSERT INTO p VALUES ('2024-01-01 10:00+00');
+    INSERT INTO c VALUES ('2024-01-01 10:00+00');
+    DELETE FROM p;
+    SELECT count(*) FROM c WHERE k IS NULL;
+}
+expect {
+    1
+}
+
+test fk-on-delete-set-default-date-key {
+    CREATE TABLE p (k date PRIMARY KEY);
+    CREATE TABLE c (k date DEFAULT '2000-01-01' REFERENCES p ON DELETE SET DEFAULT);
+    INSERT INTO p VALUES ('2000-01-01'), ('2024-01-01');
+    INSERT INTO c VALUES ('2024-01-01');
+    DELETE FROM p WHERE k = '2024-01-01';
+    SELECT k FROM c;
+}
+expect {
+    2000-01-01
+}
+
+# A numeric parent key and an int child key compare in the order of
+# numeric, which has no collation name.
+test fk-on-update-cascade-numeric-parent-int-child {
+    CREATE TABLE p (k numeric PRIMARY KEY);
+    CREATE TABLE c (k int REFERENCES p ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    UPDATE p SET k = 2;
+    SELECT k FROM c;
+}
+expect {
+    2
+}
+
+test fk-on-delete-set-null-numeric-parent-int-child {
+    CREATE TABLE p (k numeric PRIMARY KEY);
+    CREATE TABLE c (k int REFERENCES p ON DELETE SET NULL);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    DELETE FROM p;
+    SELECT count(*) FROM c WHERE k IS NULL;
+}
+expect {
+    1
+}
+
+test fk-on-delete-cascade-numeric-parent-bigint-child {
+    CREATE TABLE p (k numeric PRIMARY KEY);
+    CREATE TABLE c (k bigint REFERENCES p ON DELETE CASCADE);
+    INSERT INTO p VALUES (5), (6);
+    INSERT INTO c VALUES (5), (6);
+    DELETE FROM p WHERE k = 5;
+    SELECT k FROM c;
+}
+expect {
+    6
+}
+
+# ON UPDATE CASCADE assigns the new numeric key to the int child column with
+# the cast of an assignment, which rounds 2.5 to 3. No parent key is 3.
+test fk-on-update-cascade-numeric-parent-to-a-fraction-fails {
+    CREATE TABLE p (k numeric PRIMARY KEY);
+    CREATE TABLE c (k int REFERENCES p ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    UPDATE p SET k = 2.5;
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "c" violates foreign key constraint "c_k_fkey"
+}
+
+# The UPDATE removes the parent key 1 of row 2 first, and then keeps the
+# child key of row 2. PostgreSQL checks the kept key of row 2 only when the
+# current transaction inserted the row, but its parent-side check fails in
+# either case, so it fails with 23503. tursopg refused the update with 0A000.
+test fk-self-reference-update-removes-the-parent-of-a-kept-key {
+    CREATE TABLE t (id int PRIMARY KEY, pid int REFERENCES t (id));
+    INSERT INTO t VALUES (1, NULL), (2, 1);
+    UPDATE t SET id = id + 10;
+}
+@sqlstate 23503
+expect error {
+    update or delete on table "t" violates foreign key constraint "t_pid_fkey" on table "t"
+}
+
+# The SET DEFAULT action of row 1 writes the key (6, '6'), which has no parent
+# row, into row 2. Then the UPDATE keeps that key in row 2. The action wrote
+# row 2 in the current transaction, so PostgreSQL checks the key and fails
+# with 23503. tursopg refused the update with 0A000.
+test fk-self-reference-update-keeps-a-key-that-set-default-wrote {
+    CREATE TABLE t (id int, k text, pid int DEFAULT 6, pk text DEFAULT '6', PRIMARY KEY (id, k), FOREIGN KEY (pid, pk) REFERENCES t (id, k) ON UPDATE SET DEFAULT);
+    INSERT INTO t VALUES (1, 'a', NULL, NULL), (2, 'b', 1, 'a');
+    UPDATE t SET id = 5;
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "t" violates foreign key constraint "t_pid_pk_fkey"
+}
+
+# One UPDATE moves the parent key 1 from row 1 to row 3, and keeps the key of
+# row 2, which references 1. PostgreSQL does not check row 2, because its key
+# did not change. It checks the NO ACTION key for the old parent key 1 at the
+# end of the statement, when row 3 has the key 1. tursopg checks row 2 when
+# the scan reaches it, and no row has the key 1 then. The change of row 1
+# counted that missing parent, so tursopg leaves the count, and row 3 takes
+# it back.
+test fk-self-reference-update-moves-parent-key-of-unchanged-child {
+    CREATE TABLE t (id int PRIMARY KEY, pid int REFERENCES t (id), v int);
+    INSERT INTO t VALUES (1, NULL, 0), (2, 1, 0), (3, NULL, 0);
+    UPDATE t SET id = CASE id WHEN 1 THEN 5 WHEN 3 THEN 1 ELSE id END;
+    SELECT id, pid, v FROM t ORDER BY id;
+}
+expect {
+    1||0
+    2|1|0
+    5||0
+}
+
+# The CASCADE action of p updates t, and that UPDATE removes the parent key 1
+# of row 2 of t before it keeps the key of row 2. As for an UPDATE of t,
+# PostgreSQL fails with 23503. The key pid is not the key whose action runs.
+# The messages differ: the action takes back its counts while the statement
+# runs, so tursopg does not know which violation came first.
+test fk-cascade-removes-the-parent-of-a-kept-self-reference-key {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE t (id int PRIMARY KEY REFERENCES p (id) ON UPDATE CASCADE, pid int REFERENCES t (id));
+    INSERT INTO p VALUES (1), (2);
+    INSERT INTO t VALUES (1, NULL), (2, 1);
+    UPDATE p SET id = id + 10;
+}
+@sqlstate 23503
+expect error {}
+
+# The SET NULL action of key a writes row 2 and keeps its key b, whose parent
+# key 1 the UPDATE removed. Row 3 then gives the key 1 back, so PostgreSQL
+# accepts the update.
+test fk-set-null-action-keeps-another-key-whose-parent-comes-back {
+    CREATE TABLE t (id int PRIMARY KEY, a int REFERENCES t (id) ON UPDATE SET NULL, b int REFERENCES t (id));
+    INSERT INTO t VALUES (1, NULL, NULL), (2, 1, 1), (3, NULL, NULL);
+    UPDATE t SET id = CASE id WHEN 1 THEN 10 WHEN 3 THEN 1 ELSE id END;
+    SELECT id, a, b FROM t ORDER BY id;
+}
+expect {
+    1||
+    2||1
+    10||
+}
+
+# INSERT ... ON CONFLICT DO UPDATE checks the keys as UPDATE does.
+test fk-self-reference-upsert-keeps-a-key-whose-parent-comes-back {
+    CREATE TABLE t (id int PRIMARY KEY, pid int REFERENCES t (id));
+    INSERT INTO t VALUES (1, NULL), (2, 1), (3, NULL);
+    INSERT INTO t VALUES (1, NULL), (2, 1), (3, NULL) ON CONFLICT (id) DO UPDATE SET id = CASE t.id WHEN 1 THEN 10 WHEN 3 THEN 1 ELSE t.id END, pid = t.pid;
+    SELECT id, pid FROM t ORDER BY id;
+}
+expect {
+    1|
+    2|1
+    10|
+}
+
+# Rows 2 and 3 both keep the key 1, whose parent row the UPDATE removes. The
+# error reports the first violation, the parent-side check of key 1, as in
+# PostgreSQL.
+test fk-self-reference-update-removes-the-parent-of-two-kept-keys {
+    CREATE TABLE t (id int PRIMARY KEY, pid int REFERENCES t (id));
+    INSERT INTO t VALUES (1, NULL), (2, 1), (3, 1);
+    UPDATE t SET id = id + 10;
+}
+@sqlstate 23503
+expect error {
+    update or delete on table "t" violates foreign key constraint "t_pid_fkey" on table "t"
+}
+
+# Row 3 keeps the key b = 1, whose parent row the UPDATE removed, and row 4
+# keeps the RESTRICT key a = 2, whose parent row the UPDATE also removed.
+# PostgreSQL reports the NO ACTION key b with 23503. A kept key does not
+# take back the count of key b, so the count still reports it first.
+test fk-self-reference-update-keeps-a-no-action-key-and-a-restrict-key {
+    CREATE TABLE t (id int PRIMARY KEY, a int REFERENCES t (id) ON UPDATE RESTRICT, b int REFERENCES t (id));
+    INSERT INTO t VALUES (1, NULL, NULL), (2, NULL, NULL), (3, NULL, 1), (4, 2, NULL);
+    UPDATE t SET id = id + 10;
+}
+@sqlstate 23503
+expect error {
+    update or delete on table "t" violates foreign key constraint "t_b_fkey" on table "t"
+}
+
+# The SET NULL action of key a, which the DELETE starts, writes row 2 and
+# keeps its key b, whose parent row the DELETE removed. PostgreSQL fails with
+# 23503 (differential fuzzer, seed 2771374633641765295 of the foreign-keys
+# profile). The messages differ: PostgreSQL reports the parent-side check.
+test fk-delete-set-null-action-keeps-another-key-whose-parent-it-removed {
+    CREATE TABLE t (id int PRIMARY KEY, a int REFERENCES t (id) ON DELETE SET NULL, b int REFERENCES t (id));
+    INSERT INTO t VALUES (1, NULL, NULL), (2, 1, 1);
+    DELETE FROM t WHERE id = 1;
+}
+@sqlstate 23503
+expect error {}
+
+# The key (d, d2) has an unconverted column, d (a date child of a date
+# parent), and a converted column, d2 (a date child of a timestamp parent).
+# The action gets the OLD value of d with the parent type, and the OLD value
+# of d2 with the child type.
+test fk-on-update-and-delete-cascade-key-with-converted-and-unconverted-columns {
+    CREATE TABLE p (d date, ts timestamp, PRIMARY KEY (d, ts));
+    CREATE TABLE c (d date, d2 date, FOREIGN KEY (d, d2) REFERENCES p (d, ts) ON DELETE CASCADE ON UPDATE CASCADE);
+    INSERT INTO p VALUES ('2024-01-01', '2024-01-01 00:00'), ('2024-03-03', '2024-03-03 00:00');
+    INSERT INTO c VALUES ('2024-01-01', '2024-01-01'), ('2024-03-03', '2024-03-03');
+    UPDATE p SET d = '2024-02-02', ts = '2024-02-02 00:00' WHERE d = '2024-01-01';
+    DELETE FROM p WHERE d = '2024-03-03';
+    SELECT d, d2 FROM c;
+}
+expect {
+    2024-02-02|2024-02-02
+}
+
+# ON UPDATE CASCADE assigns the new float8 key to the int child column with
+# the cast of an assignment. The new key is a parameter of type float8, not
+# an untyped literal that the input function of int would read.
+test fk-on-update-cascade-float8-parent-int-child {
+    CREATE TABLE p (k float8 PRIMARY KEY);
+    CREATE TABLE c (k int REFERENCES p ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    UPDATE p SET k = 2;
+    SELECT k FROM c;
+}
+expect {
+    2
+}
+
+# A char(n) parent key compares in the order of bpchar, which ignores the
+# spaces at the end, so its text and varchar child keys 'ab' and 'ab ' both
+# reference the parent key 'ab'. The action casts the child key to bpchar,
+# as PostgreSQL does, because the dialect compares bpchar = text as text.
+test fk-on-delete-cascade-char-parent-text-child {
+    CREATE TABLE p (k char(5) PRIMARY KEY);
+    CREATE TABLE c (id int PRIMARY KEY, k text REFERENCES p (k) ON DELETE CASCADE);
+    INSERT INTO p VALUES ('ab'), ('cd');
+    INSERT INTO c VALUES (1, 'ab'), (2, 'ab '), (3, 'cd');
+    DELETE FROM p WHERE k = 'ab';
+    SELECT id FROM c;
+}
+expect {
+    3
+}
+
+# The new char(5) key goes to the text column with the cast of an
+# assignment, which removes its spaces.
+test fk-on-update-cascade-char-parent-text-child {
+    CREATE TABLE p (k char(5) PRIMARY KEY);
+    CREATE TABLE c (id int PRIMARY KEY, k text REFERENCES p (k) ON UPDATE CASCADE);
+    INSERT INTO p VALUES ('ab'), ('cd');
+    INSERT INTO c VALUES (1, 'ab'), (2, 'ab '), (3, 'cd');
+    UPDATE p SET k = 'xy' WHERE k = 'ab';
+    SELECT id, '[' || k || ']' FROM c ORDER BY id;
+}
+expect {
+    1|[xy]
+    2|[xy]
+    3|[cd]
+}
+
+test fk-on-delete-set-null-char-parent-varchar-child {
+    CREATE TABLE p (k char(5) PRIMARY KEY);
+    CREATE TABLE c (id int PRIMARY KEY, k varchar(5) REFERENCES p (k) ON DELETE SET NULL);
+    INSERT INTO p VALUES ('ab'), ('cd');
+    INSERT INTO c VALUES (1, 'ab'), (2, 'ab  '), (3, 'cd');
+    DELETE FROM p WHERE k = 'ab';
+    SELECT id, coalesce(k, 'NULL') FROM c ORDER BY id;
+}
+expect {
+    1|NULL
+    2|NULL
+    3|cd
+}
+
+# A char(5) child key references a text parent key as text, without the
+# spaces that it stores.
+test fk-on-delete-cascade-text-parent-char-child {
+    CREATE TABLE p (k text PRIMARY KEY);
+    CREATE TABLE c (id int PRIMARY KEY, k char(5) REFERENCES p (k) ON DELETE CASCADE);
+    INSERT INTO p VALUES ('ab'), ('cd');
+    INSERT INTO c VALUES (1, 'ab'), (2, 'cd');
+    DELETE FROM p WHERE k = 'ab';
+    SELECT id FROM c;
+}
+expect {
+    2
+}
+
+test fk-on-update-cascade-text-parent-char-child {
+    CREATE TABLE p (k text PRIMARY KEY);
+    CREATE TABLE c (id int PRIMARY KEY, k char(5) REFERENCES p (k) ON UPDATE CASCADE);
+    INSERT INTO p VALUES ('ab'), ('cd');
+    INSERT INTO c VALUES (1, 'ab'), (2, 'cd');
+    UPDATE p SET k = 'xy' WHERE k = 'ab';
+    SELECT id, '[' || k || ']' FROM c ORDER BY id;
+}
+expect {
+    1|[xy]
+    2|[cd]
+}
+
+# PostgreSQL checks a row that references its own table after the row is
+# inserted, with the equality of the key: in the order of bpchar and of
+# numeric, the reference is equal to the key of its own row.
+test fk-self-reference-char-key-text-reference {
+    CREATE TABLE t (k char(5) PRIMARY KEY, r text REFERENCES t (k));
+    INSERT INTO t VALUES ('ab', 'ab');
+    SELECT r FROM t;
+}
+expect {
+    ab
+}
+
+test fk-self-reference-numeric-key-int-reference {
+    CREATE TABLE t (k numeric PRIMARY KEY, r int REFERENCES t (k));
+    INSERT INTO t VALUES (1, 1);
+    SELECT r FROM t;
+}
+expect {
+    1
+}
+
+# A foreign key without a name gets the name <table>_<columns>_fkey, with
+# the first number that no other constraint of the table has. It keeps the
+# name when the table gets a new name.
+test fk-without-a-name-gets-the-default-name {
+    CREATE TABLE fkn_p (id int PRIMARY KEY, u int UNIQUE, UNIQUE (id, u));
+    CREATE TABLE fkn_c (
+        a int REFERENCES fkn_p,
+        b int REFERENCES fkn_p (u),
+        FOREIGN KEY (a) REFERENCES fkn_p (u),
+        CONSTRAINT fkn_c_b_fkey1 FOREIGN KEY (b) REFERENCES fkn_p,
+        FOREIGN KEY (b) REFERENCES fkn_p,
+        FOREIGN KEY (a, b) REFERENCES fkn_p (id, u)
+    );
+    ALTER TABLE fkn_c RENAME TO fkn_d;
+    SELECT conname FROM pg_constraint
+    WHERE contype = 'f' AND conrelid = 'fkn_d'::regclass ORDER BY conname;
+}
+expect {
+    fkn_c_a_b_fkey
+    fkn_c_a_fkey
+    fkn_c_a_fkey1
+    fkn_c_b_fkey
+    fkn_c_b_fkey1
+    fkn_c_b_fkey2
 }

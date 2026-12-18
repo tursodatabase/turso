@@ -20,7 +20,7 @@ cargo run --release -p memory-benchmark -- --mode wal --workload insert-heavy -i
 cargo run --release -p memory-benchmark -- --mode mvcc --workload mixed -i 100 -b 100 --connections 4
 ```
 
-Run `--help` for all flags (`--checkpoint`, `--cache-size`, `--format`, and others). Workloads: `insert-heavy`, `read-heavy`, `mixed`, `scan-heavy`, `recursive-cte`, `series-blob`, `update-churn`. `update-churn` creates superseded row versions, which is the MVCC GC case.
+Run `--help` for all flags (`--checkpoint`, `--cache-size`, `--format`, and others). Workloads: `insert-heavy`, `read-heavy`, `mixed`, `scan-heavy`, `recursive-cte`, `series-blob`, `update-churn`, `indexed-insert`. `update-churn` creates superseded row versions, which is the MVCC GC case. `indexed-insert` is `insert-heavy` on a table with two secondary indexes, which is the index maintenance case.
 
 MVCC flags `--mvcc-checkpoint-threshold` and `--mvcc-gc-threshold` set the matching PRAGMAs; `-1` disables. To test GC alone, run `update-churn` with `--mvcc-checkpoint-threshold=-1` and compare GC threshold values. Small workloads write less than the default ~4 MB log threshold, so lower it (for example `16384`) to get automatic checkpoints during the run.
 
@@ -71,6 +71,8 @@ Options: `--sql FILE|-`, `--format human|json|csv`, `--top N`, `--statement N[,N
 ## CodSpeed Allocation Tracking in CI
 
 `.github/workflows/codspeed-memory.yml` runs every profile in both journal modes under CodSpeed's memory instrument. Benchmarks are in `perf/memory/codspeed/` and named `<mode>/<workload>/<total-ops>`, at 1x/2x/4x scale plus an 8x `-checkpoint` variant that lowers `mvcc_checkpoint_threshold` to 16 KiB and ends with `PRAGMA wal_checkpoint(TRUNCATE)`. WAL auto-checkpoints at 1000 frames.
+
+The `footprint` bench keeps 1, 8 or 32 databases (`databases[N]`, each opened with one connection that reads its table), connections (`connections[N]`) or prepared statements (`statements[N]`) open at the same time. The WAL database files are made before the measurement. Its peak grows with the memory that one database, connection or statement keeps. `sorted_rows[N]` sorts a table of 1,000 or 10,000 rows by a column that has no index, so its peak grows with the memory of one sorted row. `spilled_sorted_rows[100000]` does the same sort with the smallest page cache, so the sorter writes three sorted runs to a file. `joined_rows[10000]` joins two tables of 10,000 rows on a column that has no index, so the join keeps the rows of one table in a hash table and probes it for each row of the other table. The workloads are in `perf/memory/src/footprint.rs`.
 
 The bench crate has no `[[bin]]` targets. Cargo builds bins (panic=abort in release) next to benches (panic=unwind), and the duplicated `turso_sdk_kit` units then collide on output filenames.
 

@@ -24,14 +24,14 @@ pub(crate) use operators::{
     register_interval_operator_functions, IntervalOperator, StoredInterval,
 };
 use output::interval_output;
-pub(crate) use output::interval_text;
+pub(crate) use output::{interval_text, Fields};
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use turso_core::ast;
 use turso_core::type_ordering::{OrderingDef, TypeOrdering};
 use turso_core::types::{Conversion, Order, TextInput, TextOutput, Type, ValueRef};
 use turso_core::{Result, Value};
-use turso_pg_parser::sqlstate::SQLSTATE_DATATYPE_MISMATCH;
+use turso_pg_catalog::errcodes::ERRCODE_DATATYPE_MISMATCH;
 
 const STORED_LEN: usize = 16;
 
@@ -91,7 +91,7 @@ impl Interval {
         }
         .ok_or_else(|| {
             sqlstate_error(
-                SQLSTATE_DATATYPE_MISMATCH,
+                ERRCODE_DATATYPE_MISMATCH,
                 format!("the value {value} is not a stored interval"),
                 None,
             )
@@ -161,7 +161,7 @@ fn encode_interval(value: &Value, _params: &[Value]) -> Result<Value> {
         Value::Text(text) => interval_input(text.as_str()),
         Value::Blob(_) => Interval::from_value(value).map(|_| value.clone()),
         other => Err(sqlstate_error(
-            SQLSTATE_DATATYPE_MISMATCH,
+            ERRCODE_DATATYPE_MISMATCH,
             format!("the value {other} is not of type interval"),
             None,
         )),

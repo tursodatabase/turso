@@ -583,7 +583,6 @@ fn gap_d_43_statement_after_error_in_tx_25p02(db: TempDatabase) {
 fn gap_d_50_tursopg_returns_wrong_result_prepared_statement_with_two_commands(db: TempDatabase) {
     let out = GapCase {
         sql: "SELECT 1; SELECT 2",
-        fk_off: true,
         ..GapCase::default()
     }
     .run(db);
@@ -654,7 +653,6 @@ fn gap_e_75_in_memory_schema_stays_in_memory(db: TempDatabase) {
         reopen: true,
         reopen_setup: &["CREATE SCHEMA api"],
         memory: true,
-        fk_off: true,
         ..GapCase::default()
     }
     .run(db);
@@ -684,7 +682,6 @@ fn gap_e_77_ddl_in_a_schema_right_after_create_schema_mvcc(db: TempDatabase) {
         setup: &["CREATE SCHEMA IF NOT EXISTS auth"],
         sql: "CREATE TABLE auth.users (id uuid PRIMARY KEY)",
         mvcc: true,
-        fk_off: true,
         ..GapCase::default()
     }
     .run(db);
@@ -742,11 +739,13 @@ fn gap_e_84_enum_type_survives_reopen(db: TempDatabase) {
 }
 
 // E-88: DEFAULT auth.uid() / auth.email() fill the claims after reopen
-// PostgreSQL first creates the auth functions that tursopg has built in.
 #[turso_macros::test(views)]
 fn gap_e_88_default_auth_uid_auth_email_fill_the_claims_afte(db: TempDatabase) {
     let out = GapCase {
         setup: &[
+            "CREATE SCHEMA auth",
+            "CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub')::uuid $$",
+            "CREATE FUNCTION auth.email() RETURNS text LANGUAGE sql STABLE AS $$ SELECT nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'email' $$",
             "CREATE TABLE t (id int, owner uuid DEFAULT auth.uid(), email text DEFAULT auth.email())",
         ],
         sql: "INSERT INTO t (id) VALUES (1) RETURNING owner::text, email",
@@ -835,8 +834,6 @@ struct GapCase {
     memory: bool,
     /// `PRAGMA journal_mode = 'mvcc'` right after open.
     mvcc: bool,
-    /// Leave foreign keys off.
-    fk_off: bool,
 }
 
 impl GapCase {
@@ -877,9 +874,7 @@ impl GapCase {
                 .pragma_update("journal_mode", "'mvcc'")
                 .unwrap();
         }
-        if !self.fk_off {
-            conn.inner().set_foreign_keys_enabled(true);
-        }
+
         conn
     }
 

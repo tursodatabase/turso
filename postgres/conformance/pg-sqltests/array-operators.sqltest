@@ -9,6 +9,14 @@ expect {
     t|f
 }
 
+test any-and-all-with-operator-qualified-by-pg-catalog {
+    SELECT 1 OPERATOR(pg_catalog.=) ANY (ARRAY[1,2]), 3 OPERATOR(pg_catalog.=) ANY (ARRAY[1,2]),
+           3 OPERATOR(pg_catalog.<>) ALL (ARRAY[1,2]), 1 OPERATOR(pg_catalog.<>) ALL (ARRAY[1,2]);
+}
+expect {
+    t|f|t|f
+}
+
 test array-array-literal {
     SELECT ARRAY[1,2] @> ARRAY[1], ARRAY['a'] <@ ARRAY['a','b'], ARRAY[1] && ARRAY[2];
 }

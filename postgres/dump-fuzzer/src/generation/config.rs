@@ -23,6 +23,8 @@ pub enum Feature {
     Grants,
     Revokes,
     DefaultPrivileges,
+    Sequences,
+    Serial,
 }
 
 #[derive(Clone, Debug)]

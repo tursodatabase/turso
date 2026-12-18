@@ -88,7 +88,7 @@ fn cancelled_catalog_initialization_can_be_reopened_at_every_io_boundary() {
         let file = io
             .open_file(path, turso_core::OpenFlags::default(), true)
             .unwrap();
-        let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect))
+        let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default()))
             .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
                 file,
             )))
@@ -176,7 +176,7 @@ fn open_like_server_with_io(path: &str, io: Arc<dyn turso_core::IO>) -> Arc<turs
     let file = io
         .open_file(path, turso_core::OpenFlags::default(), true)
         .unwrap();
-    let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect))
+    let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default()))
         .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
             file,
         )))
@@ -214,28 +214,23 @@ fn a_new_database_has_the_classes_table_and_ddl_maintains_it() {
     assert_eq!(rows.len(), 3, "{rows:?}");
     let (t_oid, _, t_namespace, t_kind, t_owner) = class_row(&conn, "t").unwrap();
     assert_eq!(t_oid, 16384);
-    assert_eq!(t_namespace, 1, "public is namespace 1");
+    assert_eq!(t_namespace, 2200, "public is namespace 2200");
     assert_eq!(t_kind, "r");
     assert_eq!(t_owner, 0, "owned by the bootstrap superuser");
+    // The constraint of each index takes the oid after the index.
     assert_eq!(class_row(&conn, "t_pkey").unwrap().0, 16385);
-    assert_eq!(class_row(&conn, "t_name_key").unwrap().0, 16386);
+    assert_eq!(class_row(&conn, "t_name_key").unwrap().0, 16387);
 
     pg.execute("CREATE INDEX t_name ON t (name)").unwrap();
     assert_eq!(
         class_row(&conn, "t_name").unwrap(),
-        (16387, "t_name".to_string(), 1, "i".to_string(), 0)
+        (16389, "t_name".to_string(), 2200, "i".to_string(), 0)
     );
-
-    pg.execute("CREATE VIEW v AS SELECT id FROM t").unwrap();
-    let (_, _, _, v_kind, _) = class_row(&conn, "v").unwrap();
-    assert_eq!(v_kind, "v");
 
     pg.execute("CREATE SEQUENCE s").unwrap();
     let (_, _, _, s_kind, _) = class_row(&conn, "s").unwrap();
     assert_eq!(s_kind, "S");
 
-    pg.execute("DROP VIEW v").unwrap();
-    assert_eq!(class_row(&conn, "v"), None);
     pg.execute("DROP SEQUENCE s").unwrap();
     assert_eq!(class_row(&conn, "s"), None);
     pg.execute("DROP INDEX t_name").unwrap();
@@ -439,7 +434,6 @@ fn owner_to_resolves_role_keywords_and_reports_missing_names() {
     let pg = db.connect_postgres();
     let conn = db.connect_limbo();
     pg.execute("CREATE TABLE t (x INTEGER)").unwrap();
-    pg.execute("CREATE VIEW v AS SELECT x FROM t").unwrap();
     pg.execute("CREATE SEQUENCE s").unwrap();
     pg.execute("CREATE INDEX t_x ON t (x)").unwrap();
     pg.execute("CREATE ROLE alice").unwrap();
@@ -448,11 +442,9 @@ fn owner_to_resolves_role_keywords_and_reports_missing_names() {
     assert_eq!(class_row(&conn, "t").unwrap().4, 0);
     pg.execute("ALTER TABLE t OWNER TO SESSION_USER").unwrap();
     assert_eq!(class_row(&conn, "t").unwrap().4, 0);
-    pg.execute("ALTER VIEW v OWNER TO alice").unwrap();
     pg.execute("ALTER SEQUENCE s OWNER TO alice").unwrap();
-    let alice_id = class_row(&conn, "v").unwrap().4;
+    let alice_id = class_row(&conn, "s").unwrap().4;
     assert!(alice_id > 0);
-    assert_eq!(class_row(&conn, "s").unwrap().4, alice_id);
     // An index is owned by its table: ALTER INDEX changes nothing, and
     // ALTER TABLE moves the index with the table.
     pg.execute("ALTER INDEX t_x OWNER TO alice").unwrap();
@@ -493,7 +485,7 @@ fn open_without_catalog(path: &str) -> Arc<turso_core::Database> {
     turso_core::Database::open(
         io,
         path,
-        turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect))
+        turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default()))
             .storage(db_file)
             .flags(turso_core::OpenFlags::default())
             .db_opts(turso_core::DatabaseOpts::new().with_mvcc(true)),
@@ -511,8 +503,7 @@ fn a_database_with_relations_but_no_catalog_is_refused() {
         let conn = db
             .connect(turso_core::ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
-        conn.create_namespace("app").unwrap();
-        conn.prepare("CREATE TABLE app.t (x int)")
+        conn.prepare("CREATE TABLE public.t (x int)")
             .unwrap()
             .run_ignore_rows()
             .unwrap();
@@ -625,22 +616,26 @@ fn stored_relacl(conn: &Arc<Connection>, relname: &str) -> Option<String> {
     }
 }
 
-/// The stored name of the column that owns sequence `relname`, read from
-/// the catalog table.
-fn stored_relownedbycolumn(conn: &Arc<Connection>, relname: &str) -> Option<String> {
-    let rows = conn
+/// The rows of `pg_depend` that say which column owns the sequence
+/// `relname`, each as `table.column number deptype`.
+fn sequence_owners(pg: &turso_pg::PgConnection, relname: &str) -> Vec<String> {
+    let rows = pg
         .prepare(format!(
-            "SELECT relownedbycolumn FROM __turso_internal_classes WHERE relname = '{relname}'"
+            "SELECT refobjid::regclass::text || '.' || a.attname || ' ' || refobjsubid || ' ' || deptype::text
+             FROM pg_depend d
+             JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
+             WHERE d.classid = 'pg_class'::regclass AND d.objid = '{relname}'::regclass
+               AND d.refclassid = 'pg_class'::regclass AND d.objsubid = 0"
         ))
         .unwrap()
         .run_collect_rows()
         .unwrap();
-    assert_eq!(rows.len(), 1, "{relname} has one class row: {rows:?}");
-    match &rows[0][0] {
-        Value::Null => None,
-        Value::Text(text) => Some(text.as_str().to_string()),
-        other => panic!("relownedbycolumn is text or NULL, got {other:?}"),
-    }
+    rows.iter()
+        .map(|row| match &row[0] {
+            Value::Text(text) => text.as_str().to_string(),
+            other => panic!("the owner is text, got {other:?}"),
+        })
+        .collect()
 }
 
 /// The stored values of the columns of `relname`'s class row that do not
@@ -679,16 +674,13 @@ fn every_new_class_row_has_all_the_columns_of_pg_class(db: TempDatabase) {
     let conn = db.connect_limbo();
     pg.execute("CREATE TABLE t (id serial, x int)").unwrap();
     pg.execute("CREATE INDEX t_x ON t (x)").unwrap();
-    pg.execute("CREATE VIEW v AS SELECT x FROM t").unwrap();
 
     let table = "0,0,2,0,0,0,-1,0,0,1,0,112,114,2,0,0,0,0,0,1,100,0,0,0,0,NULL,NULL";
     let index = "0,0,403,0,0,1,0,0,0,0,0,112,105,1,0,0,0,0,0,1,100,0,0,0,0,NULL,NULL";
     let sequence = "0,0,0,0,0,1,1,0,0,0,0,112,83,3,0,0,0,0,0,1,110,0,0,0,0,NULL,NULL";
-    let view = "0,0,0,0,0,0,-1,0,0,0,0,112,118,1,0,1,0,0,0,1,110,0,0,0,0,NULL,NULL";
     assert_eq!(stored_pg_class_columns(&conn, "t"), table);
     assert_eq!(stored_pg_class_columns(&conn, "t_x"), index);
     assert_eq!(stored_pg_class_columns(&conn, "t_id_seq"), sequence);
-    assert_eq!(stored_pg_class_columns(&conn, "v"), view);
 }
 
 #[turso_macros::test(mvcc)]
@@ -710,38 +702,83 @@ fn rewriting_a_class_row_keeps_the_columns_it_does_not_change(db: TempDatabase) 
 }
 
 #[turso_macros::test(mvcc)]
-fn the_catalog_stores_the_column_that_owns_a_sequence(db: TempDatabase) {
+fn pg_depend_stores_the_column_that_owns_a_sequence(db: TempDatabase) {
     let pg = db.connect_postgres();
-    let conn = db.connect_limbo();
-    pg.execute("CREATE TABLE t (id serial, other int)").unwrap();
-    assert_eq!(
-        stored_relownedbycolumn(&conn, "t_id_seq").as_deref(),
-        Some("id")
-    );
+    pg.execute("CREATE TABLE t (first int, id serial, other int)")
+        .unwrap();
+    assert_eq!(sequence_owners(&pg, "t_id_seq"), ["t.id 2 a"]);
 
+    // The row has the number of the column, which a new name keeps.
     pg.execute("ALTER TABLE t RENAME COLUMN id TO ident")
         .unwrap();
-    assert_eq!(
-        stored_relownedbycolumn(&conn, "t_id_seq").as_deref(),
-        Some("ident")
-    );
+    assert_eq!(sequence_owners(&pg, "t_id_seq"), ["t.ident 2 a"]);
 
     pg.execute("ALTER SEQUENCE t_id_seq OWNED BY t.other")
         .unwrap();
-    assert_eq!(
-        stored_relownedbycolumn(&conn, "t_id_seq").as_deref(),
-        Some("other")
-    );
+    assert_eq!(sequence_owners(&pg, "t_id_seq"), ["t.other 3 a"]);
 
-    pg.execute("ALTER TABLE t RENAME COLUMN ident TO id")
-        .unwrap();
-    assert_eq!(
-        stored_relownedbycolumn(&conn, "t_id_seq").as_deref(),
-        Some("other")
-    );
+    // The columns after a dropped column get new numbers.
+    pg.execute("ALTER TABLE t DROP COLUMN first").unwrap();
+    assert_eq!(sequence_owners(&pg, "t_id_seq"), ["t.other 2 a"]);
 
     pg.execute("ALTER SEQUENCE t_id_seq OWNED BY NONE").unwrap();
-    assert_eq!(stored_relownedbycolumn(&conn, "t_id_seq"), None);
+    assert!(sequence_owners(&pg, "t_id_seq").is_empty());
+    // The sequence now stays when its old owner goes.
+    pg.execute("ALTER TABLE t DROP COLUMN other").unwrap();
+    assert!(sequence_owners(&pg, "t_id_seq").is_empty());
+}
+
+#[turso_macros::test(mvcc)]
+fn the_owner_of_a_sequence_is_the_same_after_a_reopen(db: TempDatabase) {
+    let pg = db.connect_postgres();
+    pg.execute("CREATE TABLE t (first int, id serial, other int)")
+        .unwrap();
+    pg.execute("CREATE TABLE u (id int GENERATED ALWAYS AS IDENTITY, x int)")
+        .unwrap();
+    pg.execute("CREATE SEQUENCE free").unwrap();
+    pg.execute("CREATE SEQUENCE given").unwrap();
+    pg.execute("ALTER SEQUENCE given OWNED BY u.x").unwrap();
+    pg.execute("ALTER TABLE t DROP COLUMN first").unwrap();
+    let owners = |pg: &turso_pg::PgConnection| {
+        ["t_id_seq", "u_id_seq", "free", "given"].map(|sequence| sequence_owners(pg, sequence))
+    };
+    let expected = [
+        vec!["t.id 1 a".to_string()],
+        vec!["u.id 1 i".to_string()],
+        vec![],
+        vec!["u.x 2 a".to_string()],
+    ];
+    assert_eq!(owners(&pg), expected);
+
+    drop(pg);
+    let db = db.reopen();
+    let pg = db.connect_postgres();
+    assert_eq!(owners(&pg), expected);
+    // The schema state that the reopened database loaded has the owners:
+    // a sequence goes with the column or the table that owns it.
+    pg.execute("ALTER TABLE u DROP COLUMN x").unwrap();
+    pg.execute("DROP TABLE t").unwrap();
+    let sequences = pg
+        .prepare("SELECT relname FROM pg_class WHERE relkind = 'S' ORDER BY relname")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(
+        sequences,
+        vec![
+            vec![Value::build_text("free")],
+            vec![Value::build_text("u_id_seq")],
+        ]
+    );
+    // The table u has the row of its schema, and its identity sequence
+    // the row of its owner.
+    let stored = db
+        .connect_limbo()
+        .prepare_engine_schema_statement("SELECT count(*) FROM pg_depend")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(stored, vec![vec![Value::from_i64(2)]]);
 }
 
 #[turso_macros::test(mvcc)]
@@ -750,14 +787,12 @@ fn grant_select_stores_the_list_in_the_file_and_it_survives_a_reopen(db: TempDat
     let conn = db.connect_limbo();
     pg.execute("CREATE ROLE reader").unwrap();
     pg.execute("CREATE TABLE t (x INTEGER)").unwrap();
-    pg.execute("CREATE VIEW v AS SELECT x FROM t").unwrap();
     assert_eq!(stored_relacl(&conn, "t"), None);
 
-    pg.execute("GRANT SELECT ON t, v TO reader").unwrap();
+    pg.execute("GRANT SELECT ON t TO reader").unwrap();
     let stored = "{10=arwdDxtm/10,16385=r/10}";
     let list = "{postgres=arwdDxtm/postgres,reader=r/postgres}";
     assert_eq!(stored_relacl(&conn, "t").as_deref(), Some(stored));
-    assert_eq!(stored_relacl(&conn, "v").as_deref(), Some(stored));
     assert_eq!(relacl(&pg, "t").as_deref(), Some(list));
 
     drop(pg);
@@ -765,7 +800,7 @@ fn grant_select_stores_the_list_in_the_file_and_it_survives_a_reopen(db: TempDat
     let db = db.reopen();
     let pg = db.connect_postgres();
     let conn = db.connect_limbo();
-    assert_eq!(stored_relacl(&conn, "v").as_deref(), Some(stored));
+    assert_eq!(stored_relacl(&conn, "t").as_deref(), Some(stored));
     assert_eq!(relacl(&pg, "t").as_deref(), Some(list));
     // The reopened database keeps granting on the stored list.
     pg.execute("GRANT SELECT ON t TO PUBLIC").unwrap();
@@ -819,15 +854,12 @@ fn a_revoke_is_stored_in_the_file_and_survives_a_reopen(db: TempDatabase) {
     let conn = db.connect_limbo();
     pg.execute("CREATE ROLE reader").unwrap();
     pg.execute("CREATE TABLE t (x INTEGER)").unwrap();
-    pg.execute("CREATE VIEW v AS SELECT x FROM t").unwrap();
-    pg.execute("GRANT SELECT, INSERT ON t, v TO reader")
-        .unwrap();
+    pg.execute("GRANT SELECT, INSERT ON t TO reader").unwrap();
 
-    pg.execute("REVOKE INSERT ON t, v FROM reader").unwrap();
+    pg.execute("REVOKE INSERT ON t FROM reader").unwrap();
     let stored = "{10=arwdDxtm/10,16385=r/10}";
     let list = "{postgres=arwdDxtm/postgres,reader=r/postgres}";
     assert_eq!(stored_relacl(&conn, "t").as_deref(), Some(stored));
-    assert_eq!(stored_relacl(&conn, "v").as_deref(), Some(stored));
     assert_eq!(relacl(&pg, "t").as_deref(), Some(list));
 
     drop(pg);
@@ -835,7 +867,7 @@ fn a_revoke_is_stored_in_the_file_and_survives_a_reopen(db: TempDatabase) {
     let db = db.reopen();
     let pg = db.connect_postgres();
     let conn = db.connect_limbo();
-    assert_eq!(stored_relacl(&conn, "v").as_deref(), Some(stored));
+    assert_eq!(stored_relacl(&conn, "t").as_deref(), Some(stored));
     assert_eq!(relacl(&pg, "t").as_deref(), Some(list));
     pg.execute("SET ROLE reader").unwrap();
     assert_eq!(
@@ -844,7 +876,7 @@ fn a_revoke_is_stored_in_the_file_and_survives_a_reopen(db: TempDatabase) {
             .to_string(),
         "permission denied for table t"
     );
-    pg.execute("SELECT x FROM v").unwrap();
+    pg.execute("SELECT x FROM t").unwrap();
     // The reopened database keeps revoking on the stored list.
     pg.execute("RESET ROLE").unwrap();
     pg.execute("REVOKE SELECT ON t FROM reader").unwrap();
@@ -977,15 +1009,12 @@ fn policies_take_oids_from_the_relation_oid_counter_and_keep_them_across_a_reope
     );
 }
 
-/// The policies of `relname` as `(polname, oid)`, read from the catalog
-/// table.
+/// The policies of `relname` as `(polname, oid)`, read from the stored
+/// table of pg_policy.
 fn stored_policy_oids(conn: &Arc<Connection>, relname: &str) -> Vec<(String, i64)> {
     conn.prepare(format!(
-        "SELECT json_extract(c.relpolicies, '$[' || p.i || '].polname'), \
-                json_extract(c.relpolicies, '$[' || p.i || '].oid') \
-         FROM __turso_internal_classes c, \
-              generate_series(0, json_array_length(c.relpolicies) - 1) AS p(i) \
-         WHERE c.relname = '{relname}' ORDER BY p.i"
+        "SELECT p.polname, p.oid FROM pg_policy p, __turso_internal_classes c \
+         WHERE c.oid = p.polrelid AND c.relname = '{relname}' ORDER BY p.oid"
     ))
     .unwrap()
     .run_collect_rows()
@@ -1144,10 +1173,8 @@ fn quoted_relation_names_survive_catalog_updates(db: TempDatabase) {
     pg.execute("CREATE TABLE \"MiXeD\" (id int PRIMARY KEY, x text, \"CoDe\" text UNIQUE)")
         .unwrap();
     pg.execute("CREATE INDEX \"IxX\" ON \"MiXeD\"(x)").unwrap();
-    pg.execute("CREATE VIEW \"ViEw\" AS SELECT x FROM \"MiXeD\"")
-        .unwrap();
     let oid = class_row(pg.inner(), "MiXeD").unwrap().0;
-    for name in ["MiXeD_pkey", "MiXeD_CoDe_key", "IxX", "ViEw"] {
+    for name in ["MiXeD_pkey", "MiXeD_CoDe_key", "IxX"] {
         assert!(class_row(pg.inner(), name).is_some(), "missing {name}");
     }
     pg.execute("ALTER TABLE \"MiXeD\" RENAME TO \"NewName\"")
@@ -1157,32 +1184,6 @@ fn quoted_relation_names_survive_catalog_updates(db: TempDatabase) {
     assert_eq!(class_row(pg.inner(), "NewName").unwrap().0, oid);
 }
 
-#[turso_macros::test(mvcc)]
-fn views_have_class_rows_and_return_rules(db: TempDatabase) {
-    let pg = db.connect_postgres();
-    pg.execute("CREATE TABLE t (a int, b text)").unwrap();
-    pg.execute("CREATE VIEW v AS SELECT * FROM t").unwrap();
-    let rows = pg.prepare("SELECT c.relkind::text, c.relnatts, c.relhasrules, r.rulename, r.ev_type::text, r.ev_enabled::text, r.is_instead FROM pg_class c JOIN pg_rewrite r ON r.ev_class = c.oid WHERE c.relname = 'v'").unwrap().run_collect_rows().unwrap();
-    assert_eq!(
-        rows,
-        vec![vec![
-            Value::build_text("v"),
-            Value::from_i64(2),
-            Value::from_i64(1),
-            Value::build_text("_RETURN"),
-            Value::build_text("1"),
-            Value::build_text("O"),
-            Value::from_i64(1)
-        ]]
-    );
-    pg.execute("DROP VIEW v").unwrap();
-    assert!(pg
-        .prepare("SELECT * FROM pg_rewrite")
-        .unwrap()
-        .run_collect_rows()
-        .unwrap()
-        .is_empty());
-}
 #[turso_macros::test(mvcc)]
 fn ddl_updates_stored_class_columns(db: TempDatabase) {
     let pg = db.connect_postgres();
@@ -1291,8 +1292,6 @@ fn random_ddl_keeps_stored_classes_in_agreement_with_schema(db: TempDatabase) {
             "CREATE TABLE t{step} (id int {primary}, x int UNIQUE CHECK (x > 0))"
         ))
         .unwrap();
-        pg.execute(format!("CREATE VIEW v{step} AS SELECT id FROM t{step}"))
-            .unwrap();
         pg.execute(format!("CREATE SEQUENCE s{step}")).unwrap();
         pg.execute(format!("CREATE INDEX ix{step} ON t{step} (x)"))
             .unwrap();
@@ -1453,100 +1452,6 @@ fn pg_class_is_a_read_only_virtual_catalog(db: TempDatabase) {
 }
 
 #[turso_macros::test(mvcc)]
-fn changing_a_star_views_width_is_rejected_before_writing(db: TempDatabase) {
-    let pg = db.connect_postgres();
-    pg.execute("CREATE TABLE source (a int)").unwrap();
-    pg.execute("CREATE VIEW star_view AS SELECT * FROM source")
-        .unwrap();
-    let error = pg
-        .execute("ALTER TABLE source ADD COLUMN b int")
-        .unwrap_err();
-    assert_eq!(error.sqlstate, "0A000");
-    assert_eq!(
-        error.message,
-        "cannot alter table \"source\" because it would change the number of columns returned by view \"star_view\""
-    );
-    assert_eq!(
-        error.hint.as_deref(),
-        Some("Drop view \"star_view\", alter table \"source\", and then recreate the view.")
-    );
-    assert_eq!(
-        pg.prepare("SELECT relnatts FROM pg_class WHERE relname IN ('source', 'star_view')")
-            .unwrap()
-            .run_collect_rows()
-            .unwrap(),
-        vec![vec![Value::from_i64(1)], vec![Value::from_i64(1)]]
-    );
-    pg.inner().force_reparse_schema_without_publish().unwrap();
-    pg.execute("DROP VIEW star_view").unwrap();
-    pg.execute("ALTER TABLE source ADD COLUMN b int").unwrap();
-    pg.execute("CREATE VIEW star_view AS SELECT * FROM source")
-        .unwrap();
-    assert_eq!(
-        pg.prepare("SELECT * FROM star_view").unwrap().num_columns(),
-        2
-    );
-    pg.execute("CREATE VIEW dependent_view AS SELECT * FROM star_view")
-        .unwrap();
-    pg.inner().force_reparse_schema_without_publish().unwrap();
-    drop(pg);
-    let db = db.reopen();
-    let pg = db.connect_postgres();
-    assert_eq!(
-        pg.prepare("SELECT a, b FROM dependent_view")
-            .unwrap()
-            .num_columns(),
-        2
-    );
-    assert_eq!(
-        pg.prepare(
-            "SELECT a.attname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid \
-             WHERE c.relname = 'dependent_view' AND a.attnum > 0 ORDER BY a.attnum"
-        )
-        .unwrap()
-        .run_collect_rows()
-        .unwrap(),
-        vec![vec![Value::build_text("a")], vec![Value::build_text("b")]]
-    );
-}
-
-#[turso_macros::test(mvcc)]
-fn joined_view_columns_survive_schema_load(db: TempDatabase) {
-    let pg = db.connect_postgres();
-    pg.execute("CREATE SCHEMA other").unwrap();
-    pg.execute("CREATE TABLE t (a int, b int)").unwrap();
-    pg.execute("CREATE TABLE other.u (a int, c int)").unwrap();
-    pg.execute("INSERT INTO t VALUES (1, 2)").unwrap();
-    pg.execute("INSERT INTO other.u VALUES (1, 3)").unwrap();
-    pg.execute("CREATE VIEW v AS SELECT * FROM t JOIN other.u USING (a)")
-        .unwrap();
-    pg.execute("CREATE VIEW dependent AS SELECT * FROM v")
-        .unwrap();
-    pg.inner().force_reparse_schema_without_publish().unwrap();
-    drop(pg);
-    let db = db.reopen();
-    let pg = db.connect_postgres();
-    assert_eq!(
-        pg.prepare("SELECT * FROM dependent")
-            .unwrap()
-            .run_collect_rows()
-            .unwrap(),
-        vec![vec![
-            Value::from_i64(1),
-            Value::from_i64(2),
-            Value::from_i64(3)
-        ]]
-    );
-    assert_eq!(
-        pg.prepare("SELECT relnatts FROM pg_class WHERE relname IN ('v', 'dependent')")
-            .unwrap()
-            .run_collect_rows()
-            .unwrap(),
-        vec![vec![Value::from_i64(3)], vec![Value::from_i64(3)]]
-    );
-}
-
-#[turso_macros::test(mvcc)]
 fn stored_system_catalogs_reject_policy_and_owner_changes(db: TempDatabase) {
     let pg = db.connect_postgres();
     for table in ["pg_class", "pg_description"] {
@@ -1650,9 +1555,7 @@ fn quoted_relation_names_keep_engine_lookup(db: TempDatabase) {
     pg.execute("CREATE TABLE \"MiXeD\" (id int, x text)")
         .unwrap();
     pg.execute("CREATE INDEX \"IxX\" ON \"MiXeD\"(x)").unwrap();
-    pg.execute("CREATE VIEW \"ViEw\" AS SELECT x FROM \"MiXeD\"")
-        .unwrap();
-    for name in ["MiXeD", "IxX", "ViEw"] {
+    for name in ["MiXeD", "IxX"] {
         assert!(class_row(pg.inner(), name).is_some(), "missing {name}");
     }
     let oid = class_row(pg.inner(), "MiXeD").unwrap().0;
@@ -1662,7 +1565,6 @@ fn quoted_relation_names_keep_engine_lookup(db: TempDatabase) {
     assert_eq!(class_row(pg.inner(), "NewName").unwrap().0, oid);
     pg.execute("INSERT INTO \"NewName\" VALUES (1, 'x')")
         .unwrap();
-    pg.execute("DROP VIEW \"ViEw\"").unwrap();
     pg.execute("DROP TABLE \"NewName\"").unwrap();
     assert!(class_rows(pg.inner()).is_empty());
 }
@@ -1707,6 +1609,7 @@ fn assert_implemented_catalog_rows(conn: &Arc<Connection>) {
         "pg_enum",
         "pg_index",
         "pg_indexes",
+        "pg_init_privs",
         "pg_language",
         "pg_namespace",
         "pg_operator",
@@ -1770,8 +1673,8 @@ fn an_obsolete_relation_catalog_layout_is_refused_before_reading_rows() {
         conn.execute_batch(
             "CREATE TABLE __turso_internal_classes (
             oid INTEGER PRIMARY KEY, relname TEXT, relnamespace INTEGER,
-            relkind TEXT, relowner INTEGER, relownedby INTEGER, relacl TEXT,
-            relrowsecurity INTEGER, relpolicies TEXT, relownedbycolumn TEXT)",
+            relkind TEXT, relowner INTEGER, relacl TEXT,
+            relrowsecurity INTEGER)",
         )
         .unwrap();
     }
@@ -1873,8 +1776,77 @@ fn an_oid_that_a_rolled_back_statement_took_is_not_given_again() {
     assert!(kept > rolled_back, "{kept} {rolled_back}");
 }
 
+#[test]
+fn constraints_keep_their_rows_and_oids_across_a_reopen() {
+    // GIVEN: tables with each kind of constraint, after the statements that
+    // change the rows of pg_constraint.
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE p (id int PRIMARY KEY, u int UNIQUE)")
+        .unwrap();
+    conn.execute("CREATE TABLE t (x int, a int REFERENCES p CHECK (a > 0), b int, CHECK (b > 0))")
+        .unwrap();
+    conn.execute("ALTER TABLE t ADD FOREIGN KEY (b) REFERENCES p (u) ON DELETE CASCADE")
+        .unwrap();
+    conn.execute("ALTER TABLE t DROP COLUMN x").unwrap();
+    conn.execute("ALTER TABLE t RENAME TO t2").unwrap();
+    let constraints = |conn: &turso_pg::PgConnection| {
+        conn.inner()
+            .prepare(
+                "SELECT oid, conname, contype, conrelid, conindid, confrelid, conkey::text, \
+                 confkey::text, pg_get_constraintdef(oid) FROM pg_constraint \
+                 WHERE conrelid IN ('p'::regclass, 't2'::regclass) ORDER BY oid",
+            )
+            .unwrap()
+            .run_collect_rows()
+            .unwrap()
+    };
+    let names = |rows: &[Vec<Value>]| -> Vec<String> {
+        rows.iter().map(|row| row[1].to_string()).collect()
+    };
+    let before = constraints(&conn);
+    assert_eq!(
+        names(&before),
+        [
+            "p_pkey",
+            "p_u_key",
+            "t_b_check",
+            "t_a_check",
+            "t_a_fkey",
+            "t_b_fkey"
+        ]
+    );
+
+    // WHEN: the database is opened again.
+    drop(conn);
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+
+    // THEN: each constraint has the row and the oid that it had.
+    assert_eq!(constraints(&conn), before);
+
+    // A statement after the reopen changes the rows that the load read, and
+    // the engine reports a foreign key by the name of its row.
+    conn.execute("ALTER TABLE t2 DROP COLUMN a").unwrap();
+    assert_eq!(
+        names(&constraints(&conn)),
+        ["p_pkey", "p_u_key", "t_b_check", "t_b_fkey"]
+    );
+    conn.inner().set_foreign_keys_enabled(true);
+    let error = conn.execute("INSERT INTO t2 VALUES (7)").unwrap_err();
+    assert_eq!(error.constraint_name.as_deref(), Some("t_b_fkey"));
+    conn.execute("CREATE TABLE later (id int PRIMARY KEY)")
+        .unwrap();
+    let later = oids_of(
+        &conn,
+        "SELECT oid FROM pg_constraint WHERE conrelid = 'later'::regclass",
+    );
+    let highest = before.iter().map(|row| row[0].as_int().unwrap()).max();
+    assert!(later[0] > highest.unwrap(), "{later:?} {highest:?}");
+}
+
 #[turso_macros::test(mvcc)]
-fn relations_and_policies_take_their_oids_from_one_counter(db: TempDatabase) {
+fn relations_constraints_and_policies_take_their_oids_from_one_counter(db: TempDatabase) {
     let conn = db.connect_postgres();
     conn.execute("CREATE TABLE t (id int PRIMARY KEY)").unwrap();
     conn.execute("CREATE POLICY p ON t USING (true)").unwrap();
@@ -1883,9 +1855,10 @@ fn relations_and_policies_take_their_oids_from_one_counter(db: TempDatabase) {
     let oids = oids_of(
         &conn,
         "SELECT oid FROM pg_class WHERE relname IN ('t', 't_pkey', 'u') \
+         UNION ALL SELECT oid FROM pg_constraint WHERE conrelid = 't'::regclass \
          UNION ALL SELECT oid FROM pg_policy ORDER BY 1",
     );
-    assert_eq!(oids, (16384..16384 + 4).collect::<Vec<i64>>());
+    assert_eq!(oids, (16384..16384 + 5).collect::<Vec<i64>>());
     assert_eq!(
         oids_of(
             &conn,

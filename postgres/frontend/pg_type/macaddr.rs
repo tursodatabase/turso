@@ -5,9 +5,9 @@ use crate::error::sqlstate_error;
 use turso_core::ast;
 use turso_core::types::{Conversion, Order, TextInput, TextOutput, Type};
 use turso_core::{Result, Value};
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_TEXT_REPRESENTATION,
-    SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_DATATYPE_MISMATCH, ERRCODE_INVALID_TEXT_REPRESENTATION,
+    ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
 };
 
 /// A MAC address with 6 bytes (macaddr) or 8 bytes (macaddr8). A value is
@@ -95,7 +95,7 @@ fn macaddr_input(text: &str) -> Result<Value> {
     for (byte, octet) in bytes.iter_mut().zip(octets) {
         *byte = u8::try_from(octet).map_err(|_| {
             sqlstate_error(
-                SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+                ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
                 format!("invalid octet value in \"macaddr\" value: \"{text}\""),
                 None,
             )
@@ -119,7 +119,7 @@ fn encode_address(kind: MacAddress, value: &Value) -> Result<Value> {
         Value::Text(text) => kind.read(text.as_str()),
         Value::Blob(bytes) if bytes.len() == kind.length() => Ok(value.clone()),
         other => Err(sqlstate_error(
-            SQLSTATE_DATATYPE_MISMATCH,
+            ERRCODE_DATATYPE_MISMATCH,
             format!("the value {other} is not of type {}", kind.type_name()),
             None,
         )),
@@ -145,7 +145,7 @@ fn mac_address_output(value: &Value) -> Result<String> {
     match value {
         Value::Blob(bytes) if matches!(bytes.len(), 6 | 8) => Ok(mac_address_text(bytes)),
         other => Err(sqlstate_error(
-            SQLSTATE_DATATYPE_MISMATCH,
+            ERRCODE_DATATYPE_MISMATCH,
             format!("the value {other} is not a MAC address"),
             None,
         )),
@@ -154,7 +154,7 @@ fn mac_address_output(value: &Value) -> Result<String> {
 
 fn invalid_syntax(type_name: &str, text: &str) -> turso_core::LimboError {
     sqlstate_error(
-        SQLSTATE_INVALID_TEXT_REPRESENTATION,
+        ERRCODE_INVALID_TEXT_REPRESENTATION,
         format!("invalid input syntax for type {type_name}: \"{text}\""),
         None,
     )

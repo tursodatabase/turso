@@ -8,6 +8,7 @@ use turso_core::ConnectOpts;
 use turso_core::ConstraintKind;
 use turso_core::Database;
 use turso_core::DatabaseOpts;
+use turso_core::ErrorAction;
 use turso_core::LimboError;
 use turso_core::MemoryIO;
 use turso_core::OpenFlags;
@@ -90,15 +91,27 @@ fn public_reset_preserves_sqlite_foreign_key_error() {
 }
 
 /// RAISE and a constraint's own ON CONFLICT clause halt with their own
-/// resolve type, and the error still reports the halt's result code.
+/// action, and the error still reports the halt's result code. A RAISE error
+/// is a Raise error, and a failed constraint stays a constraint violation
+/// whatever its action.
 #[test]
-fn errors_with_their_own_resolve_type_keep_the_extended_result_code() {
-    for (sql, message, extended_code) in [
-        ("INSERT INTO raise_abort VALUES (1)", "nope", 1811),
+fn errors_with_their_own_action_keep_the_extended_result_code() {
+    let is_raise_abort: fn(&LimboError) -> bool =
+        |error| matches!(error, LimboError::Raise(ErrorAction::Abort, _));
+    let is_violation: fn(&LimboError) -> bool =
+        |error| matches!(error, LimboError::ConstraintViolation(_));
+    for (sql, message, extended_code, has_expected_variant) in [
+        (
+            "INSERT INTO raise_abort VALUES (1)",
+            "nope",
+            1811,
+            is_raise_abort,
+        ),
         (
             "INSERT INTO unique_rollback VALUES (1)",
             "UNIQUE constraint failed: unique_rollback.a",
             2067,
+            is_violation,
         ),
     ] {
         let conn = constraint_test_connection();
@@ -112,7 +125,7 @@ fn errors_with_their_own_resolve_type_keep_the_extended_result_code() {
                 Ok(result) => panic!("expected constraint error, got {result:?}: {sql}"),
             }
         };
-        assert!(matches!(error, LimboError::Raise(..)), "{sql}: {error:?}");
+        assert!(has_expected_variant(&error), "{sql}: {error:?}");
         assert_eq!(error.to_string(), message, "{sql}");
         assert_eq!(error.sqlite_result_code(), 19, "{sql}");
         assert_eq!(error.sqlite_extended_result_code(), extended_code, "{sql}");
@@ -335,7 +348,7 @@ fn test_expanded_sql() {
     // Unbound parameters render as NULL; markers inside string
     // literals and comments are untouched.
     assert_eq!(
-        stmt.expanded_sql(),
+        turso_sqlite::expanded_sql(&stmt),
         "SELECT NULL, NULL, ':nm' /* ? */, -- ?\nNULL"
     );
 
@@ -346,19 +359,19 @@ fn test_expanded_sql() {
     stmt.bind_at(3.try_into().unwrap(), Value::from_slice(&[1, 2]).unwrap())
         .unwrap();
     assert_eq!(
-        stmt.expanded_sql(),
+        turso_sqlite::expanded_sql(&stmt),
         "SELECT 42, 'it''s', ':nm' /* ? */, -- ?\nx'0102'"
     );
 
     // Bindings survive reset; clear_bindings reverts them to NULL.
     stmt.reset().unwrap();
     assert_eq!(
-        stmt.expanded_sql(),
+        turso_sqlite::expanded_sql(&stmt),
         "SELECT 42, 'it''s', ':nm' /* ? */, -- ?\nx'0102'"
     );
     stmt.clear_bindings();
     assert_eq!(
-        stmt.expanded_sql(),
+        turso_sqlite::expanded_sql(&stmt),
         "SELECT NULL, NULL, ':nm' /* ? */, -- ?\nNULL"
     );
 
@@ -371,7 +384,7 @@ fn test_expanded_sql() {
         .unwrap();
     stmt.bind_at(4.try_into().unwrap(), Value::from_i64(9))
         .unwrap();
-    assert_eq!(stmt.expanded_sql(), "SELECT 7, 'x', 7, 9");
+    assert_eq!(turso_sqlite::expanded_sql(&stmt), "SELECT 7, 'x', 7, 9");
 }
 
 #[test]
@@ -381,7 +394,10 @@ fn a_bound_nan_is_null() {
     for bits in [0x7ff8_0000_0000_0000u64, 0xfff8_0000_0000_0001] {
         stmt.bind_at(1.try_into().unwrap(), Value::from_f64(f64::from_bits(bits)))
             .unwrap();
-        assert_eq!(stmt.expanded_sql(), "SELECT NULL, typeof(NULL)");
+        assert_eq!(
+            turso_sqlite::expanded_sql(&stmt),
+            "SELECT NULL, typeof(NULL)"
+        );
         assert_eq!(
             stmt.run_collect_rows().unwrap(),
             vec![vec![Value::Null, Value::build_text("null")]]
@@ -409,7 +425,10 @@ fn test_tcl_style_parameter_names_bind_and_expand() {
     stmt.bind_at(y, Value::build_text("two")).unwrap();
     stmt.bind_at(k, Value::from_i64(3)).unwrap();
 
-    assert_eq!(stmt.expanded_sql(), "SELECT 1, 'two', 3, 1, '$::x'");
+    assert_eq!(
+        turso_sqlite::expanded_sql(&stmt),
+        "SELECT 1, 'two', 3, 1, '$::x'"
+    );
     let rows = stmt.run_collect_rows().unwrap();
     assert_eq!(
         rows,
@@ -791,7 +810,10 @@ fn test_spilled_hash_join_counts_the_same_on_every_probe_pass() {
         .collect();
     assert_eq!(rows, expected);
 
-    let metrics = stmt.metrics().hash_join;
+    let metrics = stmt
+        .metrics()
+        .hash_join
+        .expect("the statement ran a hash join");
     assert!(metrics.spill_chunks > 0, "build did not spill: {metrics:?}");
     assert!(
         metrics.grace_partitions_processed > 0,

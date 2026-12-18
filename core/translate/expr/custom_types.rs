@@ -173,7 +173,7 @@ pub(crate) fn translate_in_lhs_for_element(
     element: &ast::Expr,
     resolver: &Resolver,
 ) -> Result<usize> {
-    if resolver.schema().type_registry.is_empty() {
+    if resolver.schema().type_registry().is_empty() {
         return Ok(lhs_reg);
     }
     let mut converted = Vec::new();
@@ -271,7 +271,7 @@ pub(crate) fn untyped_values_type<'e>(
     resolver: &Resolver,
 ) -> Result<Option<ResolvedType>> {
     let schema = resolver.schema();
-    if schema.type_registry.is_empty() {
+    if schema.type_registry().is_empty() {
         return Ok(None);
     }
     let mut has_untyped_value = false;
@@ -291,6 +291,7 @@ pub(crate) fn untyped_values_type<'e>(
         | ExprType::Null
         | ExprType::Unknown
         | ExprType::RowValue
+        | ExprType::Record { .. }
         | ExprType::NotKnownYet => {
             refuse_two_custom_types(values, &env)?;
             Ok(None)
@@ -314,16 +315,17 @@ fn refuse_two_custom_types<'e>(
             | ExprType::Null
             | ExprType::Unknown
             | ExprType::RowValue
+            | ExprType::Record { .. }
             | ExprType::NotKnownYet => continue,
         };
         match &seen {
             None => seen = Some(type_def),
-            Some(seen) if seen.name == type_def.name => {}
+            Some(seen) if seen.stored_name() == type_def.stored_name() => {}
             Some(seen) => crate::bail_parse_error!(
                 "cannot tell which type to read a string literal or parameter as: \
                  it is compared with type {} and type {}",
-                seen.name,
-                type_def.name
+                seen.display_name(),
+                type_def.display_name()
             ),
         }
     }
@@ -463,7 +465,7 @@ fn check_string_literal_against_blob_type(
             .catalog
             .dialect
             .checks()
-            .check_string_literal_comparison(&type_def.name)?;
+            .check_string_literal_comparison(type_def.stored_name())?;
     }
     Ok(())
 }
@@ -476,7 +478,7 @@ pub(crate) fn read_untyped_operand_as(
     schema: &crate::schema::Schema,
     other_type: impl FnOnce() -> Result<ExprType>,
 ) -> Result<Option<ResolvedType>> {
-    if schema.type_registry.is_empty() || !is_untyped_operand(operand)? {
+    if schema.type_registry().is_empty() || !is_untyped_operand(operand)? {
         return Ok(None);
     }
     untyped_operands_read_as(schema, other_type()?)
@@ -497,14 +499,15 @@ fn untyped_operands_read_as(
         | ExprType::Null
         | ExprType::Unknown
         | ExprType::RowValue
+        | ExprType::Record { .. }
         // `value` in a type's ENCODE or CHECK, which is compiled
         // without its type.
         | ExprType::NotKnownYet => return Ok(None),
     };
     let resolved = schema
-        .resolve_type_unchecked(&type_def.name)?
+        .resolve_type_unchecked(type_def.stored_name())?
         .ok_or_else(|| {
-            LimboError::InternalError(format!("type {} does not resolve", type_def.name))
+            LimboError::InternalError(format!("type {} does not resolve", type_def.display_name()))
         })?;
     Ok(converts_untyped_operands(&resolved).then_some(resolved))
 }
@@ -616,8 +619,9 @@ fn with_dml_row<'a>(
 }
 
 /// Emits the OUTPUT of the value in `reg` that is written to `column`, when
-/// `source` says the value has a registered type that is not an array (see
-/// `emit_output_for_other_type`).
+/// `source` says the value has a registered type, or is an array of one that
+/// is written to an array column. An array gets the OUTPUT of each of its
+/// leaves (see `emit_output_for_other_type`).
 pub(crate) fn emit_output_for_assignment(
     program: &mut ProgramBuilder,
     source: CastSource,
@@ -625,18 +629,34 @@ pub(crate) fn emit_output_for_assignment(
     reg: usize,
     resolver: &Resolver,
 ) -> Result<()> {
-    let CastSource::Typed(TypeRef {
-        identity: TypeIdentity::Registered(source_type),
-        array_dimensions: 0,
-        ..
-    }) = source
+    let CastSource::Typed(
+        TypeRef {
+            identity: TypeIdentity::Registered(source_type),
+            array_dimensions,
+            ..
+        },
+        _,
+    ) = source
     else {
         return Ok(());
     };
-    if column.is_array() {
-        return Ok(());
+    match (array_dimensions > 0, column.is_array()) {
+        (false, false) => {
+            emit_output_for_other_type(program, &source_type, &column.ty_str, reg, resolver)
+        }
+        (true, true) => {
+            emit_array_leaf_loop(program, reg, ArrayInput::Blob, |program, leaf_reg| {
+                emit_output_for_other_type(
+                    program,
+                    &source_type,
+                    &column.ty_str,
+                    leaf_reg,
+                    resolver,
+                )
+            })
+        }
+        _ => Ok(()),
     }
-    emit_output_for_other_type(program, &source_type, &column.ty_str, reg, resolver)
 }
 
 /// Emits the OUTPUT of the value in `reg`, of type `source`, when the value
@@ -651,7 +671,7 @@ pub(crate) fn emit_output_for_other_type(
     resolver: &Resolver,
 ) -> Result<()> {
     let schema = resolver.schema();
-    let Some(source) = schema.resolve_type_unchecked(&source.name)? else {
+    let Some(source) = schema.resolve_type_unchecked(source.stored_name())? else {
         return Ok(());
     };
     let Some(base) = source.base_type() else {
@@ -697,17 +717,17 @@ pub(super) fn emit_domain_cast_constraints(
             constraint_info: None,
             target_reg: reg,
             err_code: SQLITE_CONSTRAINT_NOTNULL,
-            description: format!("domain {} does not allow null values", resolved.leaf().name),
-            on_error: None,
+            description: format!(
+                "domain {} does not allow null values",
+                resolved.leaf().display_name()
+            ),
+            on_error: crate::error::ErrorAction::Abort,
         });
     }
 
     for td in &resolved.chain {
         for (i, dc) in td.domain_checks.iter().enumerate() {
-            let constraint_name = dc
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("{}_{}", td.name, i));
+            let constraint_name = td.domain_check_name(i);
 
             // `value` reads the CAST's result with the CAST's type, as a
             // column of the domain does, so `value < 100` on a domain over
@@ -752,9 +772,10 @@ pub(super) fn emit_domain_cast_constraints(
                 err_code: SQLITE_CONSTRAINT_CHECK,
                 description: format!(
                     "value for domain {} violates check constraint \"{}\"",
-                    td.name, constraint_name
+                    td.display_name(),
+                    constraint_name
                 ),
-                on_error: None,
+                on_error: crate::vdbe::insn::HaltAction::ABORT,
                 description_reg: None,
             });
 
@@ -794,7 +815,7 @@ pub(crate) fn emit_store_value(
         storage_class: resolved.storage_class()?,
         description: format!(
             "as type {} (BASE {})",
-            resolved.leaf().name,
+            resolved.leaf().stored_name(),
             resolved.primitive.to_uppercase()
         ),
     };
@@ -830,8 +851,7 @@ pub(crate) fn emit_store_value(
 }
 
 /// Runs the COERCE of the type of the rowid alias column `column` on the
-/// rowid in `reg`. A rowid alias of a custom type has no ENCODE (see
-/// `Type::can_be_rowid_alias`).
+/// rowid in `reg`.
 pub(crate) fn emit_coerce_rowid(
     program: &mut ProgramBuilder,
     column: &Column,
@@ -865,7 +885,10 @@ pub(crate) fn check_cast_from_text_input_type(
     let ExprType::Custom { type_def, .. } = source else {
         return Ok(());
     };
-    let Some(source_resolved) = resolver.schema().resolve_type_unchecked(&type_def.name)? else {
+    let Some(source_resolved) = resolver
+        .schema()
+        .resolve_type_unchecked(type_def.stored_name())?
+    else {
         return Ok(());
     };
     let schema = resolver.schema();
@@ -937,7 +960,7 @@ pub(crate) fn emit_conversion(
             reg,
             params_reg: reg,
             param_count: 0,
-            description: format!("{} {clause}", type_def.name),
+            description: format!("{} {clause}", type_def.display_name()),
         }),
         Conversion::Expr(expr) => {
             emit_expr_with_bindings(program, expr, reg, reg, &[], resolver)?;
@@ -998,7 +1021,7 @@ pub(crate) fn emit_conversion_with_params(
                 reg,
                 params_reg,
                 param_count: bindings.len(),
-                description: format!("{} {clause}", type_def.name),
+                description: format!("{} {clause}", type_def.display_name()),
             });
         }
         Conversion::Expr(expr) => {
@@ -1052,7 +1075,10 @@ fn emit_expr_with_bindings(
 }
 
 /// Writes the array and typed values a constraint error reports with their
-/// OUTPUT, so the error shows text instead of the stored form.
+/// OUTPUT, so the error shows text instead of the stored form. When the
+/// registers of `info` hold the whole row ([ConstraintInfo::row_values]),
+/// `row_names` names the column of each register. Otherwise the registers
+/// hold the key of `info.column_names`, and `row_names` is empty.
 ///
 /// Emit this right before the instruction that raises the error, so only rows
 /// that fail the constraint run the OUTPUT.
@@ -1061,16 +1087,21 @@ pub(crate) fn emit_constraint_values_output(
     resolver: &Resolver,
     table: &BTreeTable,
     info: &mut ConstraintInfo,
+    row_names: &[&str],
 ) -> Result<()> {
     if !resolver.catalog.dialect.constraint_errors_show_values() {
         return Ok(());
     }
-    let names = if info.row_col_names.is_empty() {
-        &info.column_names
+    turso_assert!(
+        info.row_values || row_names.is_empty(),
+        "the registers of a key have no row names"
+    );
+    let names = if info.row_values {
+        either::Either::Left(row_names.iter().copied())
     } else {
-        &info.row_col_names
+        either::Either::Right(info.column_names.iter().map(ast::Name::as_str))
     };
-    for (i, name) in names.iter().enumerate() {
+    for (i, name) in names.enumerate() {
         let Some((_, column)) = table.get_column(name) else {
             continue;
         };

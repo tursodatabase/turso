@@ -1,7 +1,7 @@
 use super::*;
 use std::borrow::Cow;
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn binary_expr_shared(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
@@ -49,7 +49,7 @@ pub(super) fn binary_expr_shared(
 /// never inlined, to keep their stack slots out of the frame of
 /// [binary_expr_shared()], which is on the stack at every level of a chain
 /// like `a + b + c`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn emit_row_valued_binary_expr(
     program: &mut ProgramBuilder,
@@ -119,7 +119,7 @@ fn contiguous_operands(program: &mut ProgramBuilder, lhs: usize, rhs: usize) -> 
     regs
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_binary_expr_scalar(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
@@ -131,9 +131,7 @@ pub(super) fn emit_binary_expr_scalar(
     emit_mode: BinaryEmitMode,
 ) -> Result<usize> {
     // Equivalent expressions are reusable only when each occurrence is deterministic.
-    if exprs_are_equivalent(e1, e2)
-        && !expr_contains_nondeterministic_scalar_function(e1, resolver)?
-    {
+    if exprs_are_equivalent(e1, e2) && !expr_is_nondeterministic(e1, resolver)? {
         let shared_reg = resolve_expr(program, referenced_tables, e1, resolver)?;
 
         match emit_mode {
@@ -204,7 +202,7 @@ pub(super) fn emit_binary_expr_scalar(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_binary_expr_row_valued(
     program: &mut ProgramBuilder,
     op: &ast::Operator,
@@ -511,6 +509,7 @@ pub(crate) fn row_value_len(expr: &Expr) -> Result<usize> {
         | Expr::FieldAccess { .. }
         | Expr::FunctionCall { .. }
         | Expr::FunctionCallStar { .. }
+        | Expr::TypedCall { .. }
         | Expr::Id(_)
         | Expr::InList { .. }
         | Expr::InSelect { .. }
@@ -518,6 +517,7 @@ pub(crate) fn row_value_len(expr: &Expr) -> Result<usize> {
         | Expr::IsNull(_)
         | Expr::Like { .. }
         | Expr::Literal(_)
+        | Expr::TypedConst { .. }
         | Expr::MergedColumn(_)
         | Expr::Name(_)
         | Expr::NotNull(_)
@@ -534,7 +534,7 @@ pub(crate) fn row_value_len(expr: &Expr) -> Result<usize> {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_binary_insn(
     program: &mut ProgramBuilder,
     op: &ast::Operator,
@@ -687,13 +687,24 @@ pub(super) fn emit_binary_insn(
             })
         }
         ast::Operator::Concat => {
-            if is_array(lhs_expr, referenced_tables, resolver)
-                || is_array(rhs_expr, referenced_tables, resolver)
-            {
+            let lhs_is_array = is_array(lhs_expr, referenced_tables, resolver);
+            let rhs_is_array = is_array(rhs_expr, referenced_tables, resolver);
+            if lhs_is_array || rhs_is_array {
+                // FIXME(pg-catalog): This chooses between the pg_operator entries `anyarray || anyarray`, `anyarray || anyelement` and `anyelement || anyarray` from whether an operand is an array and whether it is a NULL literal, because the AST does not carry PostgreSQL types. A lookup in pg_operator by the types of both operands, in an expression tree that carries PostgreSQL types, replaces this.
+                let mode = match (lhs_is_array, rhs_is_array) {
+                    (true, false) if !is_null_literal(rhs_expr) => {
+                        crate::vdbe::insn::ArrayConcatMode::Append
+                    }
+                    (false, true) if !is_null_literal(lhs_expr) => {
+                        crate::vdbe::insn::ArrayConcatMode::Prepend
+                    }
+                    _ => crate::vdbe::insn::ArrayConcatMode::Cat,
+                };
                 program.emit_insn(Insn::ArrayConcat {
                     lhs,
                     rhs,
                     dest: target_register,
+                    mode,
                 });
             } else {
                 program.emit_insn(Insn::Concat {
@@ -719,7 +730,7 @@ pub(super) fn emit_binary_insn(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_binary_condition_insn(
     program: &mut ProgramBuilder,
     op: &ast::Operator,
@@ -902,6 +913,10 @@ fn containment_func(
         ast::Operator::ArrayOverlap => ScalarFunc::ArrayOverlap,
         _ => unreachable!("only @> and && run an array function"),
     }))
+}
+
+pub(super) fn is_null_literal(expr: &Expr) -> bool {
+    matches!(expr, Expr::Literal(ast::Literal::Null))
 }
 
 /// Whether `expr` is an array, or a value of a type whose values are arrays,

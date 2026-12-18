@@ -6,9 +6,8 @@ use turso_core::ast;
 use turso_core::type_ordering::TypeOrdering;
 use turso_core::types::{Conversion, Order, TextInput, Type};
 use turso_core::{ArrayValue, Numeric, Result, Value};
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_CANNOT_COERCE, SQLSTATE_INVALID_TEXT_REPRESENTATION,
-    SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_CANNOT_COERCE, ERRCODE_INVALID_TEXT_REPRESENTATION, ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
 };
 
 const LOWER_BOUND: i32 = 0;
@@ -54,7 +53,7 @@ impl Vector {
         let digits = token.strip_prefix(['+', '-']).unwrap_or(token);
         if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(sqlstate_error(
-                SQLSTATE_INVALID_TEXT_REPRESENTATION,
+                ERRCODE_INVALID_TEXT_REPRESENTATION,
                 format!(
                     "invalid input syntax for type {}: \"{rest}\"",
                     self.element_name()
@@ -64,7 +63,7 @@ impl Vector {
         }
         let out_of_range = || {
             sqlstate_error(
-                SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+                ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
                 format!(
                     "value \"{rest}\" is out of range for type {}",
                     self.element_name()
@@ -94,7 +93,7 @@ impl Vector {
             Value::Text(text) => self.read(text.as_str()),
             Value::Blob(blob) if self.is_vector(blob) => Ok(value.clone()),
             _ => Err(sqlstate_error(
-                SQLSTATE_CANNOT_COERCE,
+                ERRCODE_CANNOT_COERCE,
                 format!("cannot cast this value to {}", self.name()),
                 None,
             )),
@@ -105,7 +104,8 @@ impl Vector {
         let Ok(array) = ArrayValue::decode(blob) else {
             return false;
         };
-        (array.lower_bound == LOWER_BOUND || array.elements.is_empty())
+        array.dimensions == 1
+            && (array.lower_bound == LOWER_BOUND || array.elements.is_empty())
             && array.elements.iter().all(|element| match element {
                 Value::Numeric(Numeric::Integer(number)) => {
                     self.element(i128::from(*number)) == Some(*number)
@@ -117,6 +117,7 @@ impl Vector {
 
 fn encode(elements: Vec<Value>) -> Result<Value> {
     ArrayValue {
+        dimensions: 1,
         lower_bound: LOWER_BOUND,
         elements,
     }

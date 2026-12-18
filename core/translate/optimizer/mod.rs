@@ -12,7 +12,7 @@ use super::{
 use crate::alloc::{TursoIteratorExt, TursoVecExt};
 use crate::ast::{self, Expr, SortOrder, SubqueryType, TableInternalId, TriggerEvent};
 use crate::ast::{RefAct, ResolveType};
-use crate::dialect::ClauseKind;
+use crate::dialect::{ClauseKind, DialectTyping, Volatility};
 use crate::schema::ident::Ident;
 use crate::schema::GeneratedType;
 use crate::translate::plan::{BitSet, ColumnMask, MultiIndexBranchAccess};
@@ -35,9 +35,7 @@ use crate::{
         },
         insert::ROWID_COLUMN,
         optimizer::{
-            access_method::{
-                find_best_access_method_for_join_order, AccessMethod, AccessMethodParams,
-            },
+            access_method::{AccessMethod, AccessMethodParams, AccessMethodSearch},
             constraints::{
                 ConstraintUseCandidate, RangeConstraintRef, SeekRangeConstraint, TableConstraints,
             },
@@ -46,11 +44,11 @@ use crate::{
             order::OrderTarget,
         },
         plan::{
-            DmlSafetyReason, EphemeralRowidMode, HashJoinOp, IndexMethodQuery,
+            DmlSafetyReason, EphemeralRowidMode, HashJoinOp, IndexMethodQuery, NameSource,
             NonFromClauseSubquery, QueryDestination, ResultSetColumn, Scan, SeekKeyComponent,
             SubqueryOrigin, SubqueryState, WriteSetPlan,
         },
-        trigger_exec::has_triggers_including_temp,
+        trigger_exec::{has_triggers_including_temp, UpdatedColumns},
     },
     types::SeekOp,
     util::{
@@ -68,7 +66,7 @@ use constraints::{
     add_implied_column_equalities, constraints_from_where_clause, partial_index,
     partial_index_predicate_terms, table_constraints_from_where_clause, Constraint,
 };
-use cost::{estimate_scan_cost, estimate_sort_cpu_cost, Cost};
+use cost::{estimate_scan_cost, estimate_sort_cpu_cost, Cost, TableRows};
 use join::{
     compute_best_join_order_with_context, count_subquery_calls_for_plan, BestJoinOrderResult,
     CorrelatedSubqueryEstimate, JoinN, JoinPlanningContext,
@@ -107,13 +105,12 @@ impl AvailableIndexes {
         let indexes_by_table_id: HashMap<TableInternalId, VecDeque<Arc<Index>>> = table_references
             .joined_tables()
             .iter()
-            .filter(|jt| matches!(jt.table, Table::BTree(_) | Table::Virtual(_))) // only b-tree tables can have indexes
-            .filter(|jt| jt.btree().is_none_or(|btree| btree.has_rowid))
+            .filter(|jt| Self::table_can_have_indexes(jt))
             .filter_map(|jt| {
                 let indexes: VecDeque<_> =
                     resolver.with_schema(jt.namespace.database_id, |schema| {
                         schema
-                            .indices_including_backing(jt.namespace.id, &jt.table.legacy_name())
+                            .indices_including_backing(jt.namespace.id, &jt.table.legacy_name_ref())
                             .cloned()
                             .collect()
                     });
@@ -127,6 +124,13 @@ impl AvailableIndexes {
         Self {
             indexes_by_table_id,
         }
+    }
+
+    /// Whether the planner uses the indexes of `table`. Only b-tree tables and
+    /// virtual tables can have indexes, and not a b-tree table without rowid.
+    fn table_can_have_indexes(table: &JoinedTable) -> bool {
+        matches!(table.table, Table::BTree(_) | Table::Virtual(_))
+            && table.btree().is_none_or(|btree| btree.has_rowid)
     }
 
     pub(crate) fn indexes_for_table(
@@ -153,13 +157,15 @@ impl AvailableIndexes {
 
     fn btree_index_by_name(
         &self,
+        rules: &dyn crate::schema::ident::IdentRules,
         table_id: TableInternalId,
         index_name: &str,
     ) -> Option<Arc<Index>> {
         self.indexes_for_table(table_id)?
             .iter()
             .find(|index| {
-                index.name.eq_ignore_ascii_case(index_name) && index.index_method.is_none()
+                crate::schema::ident::same(rules, &index.name, index_name)
+                    && index.index_method.is_none()
             })
             .cloned()
     }
@@ -255,18 +261,15 @@ pub(crate) fn plan_index_method_predicate<'a>(
     table_references: &'a TableReferences,
     resolver: &Resolver,
 ) -> Option<(&'a JoinedTable, IndexMethodQuery)> {
-    let available_indexes = AvailableIndexes::for_table_references(resolver, table_references);
+    // The condition emitter asks this for each WHERE term, and most tables
+    // have no index method. So this reads only the index methods of each
+    // table, and not all the indexes of all the tables as
+    // [AvailableIndexes::for_table_references] does.
     for table in table_references.joined_tables() {
-        let Some(indexes) = available_indexes.indexes_for_table(table.internal_id) else {
-            continue;
-        };
-        for index in indexes {
+        for index in &index_method_indexes(table, resolver) {
             let Some(module) = &index.index_method else {
-                continue;
+                unreachable!("the filter keeps only the indexes with an index method");
             };
-            if index.is_backing_btree_index() {
-                continue;
-            }
             for (pattern_idx, pattern) in module.definition().patterns.iter().enumerate() {
                 let Some(matched) = try_match_index_method_pattern(
                     pattern,
@@ -299,8 +302,36 @@ pub(crate) fn plan_index_method_predicate<'a>(
     None
 }
 
+/// Whether a table of `table_references` has an index that
+/// [plan_index_method_predicate] can use.
+pub(crate) fn any_table_has_index_method(
+    table_references: &TableReferences,
+    resolver: &Resolver,
+) -> bool {
+    table_references
+        .joined_tables()
+        .iter()
+        .any(|table| !index_method_indexes(table, resolver).is_empty())
+}
+
+/// The indexes of `table` that have an index method, without the B-tree
+/// indexes that back them, in the order of the schema. These are the indexes
+/// of [AvailableIndexes::for_table_references] that have an index method.
+fn index_method_indexes(table: &JoinedTable, resolver: &Resolver) -> Vec<Arc<Index>> {
+    if !AvailableIndexes::table_can_have_indexes(table) {
+        return Vec::new();
+    }
+    resolver.with_schema(table.namespace.database_id, |schema| {
+        schema
+            .indices_including_backing(table.namespace.id, &table.table.legacy_name_ref())
+            .filter(|index| index.index_method.is_some() && !index.is_backing_btree_index())
+            .cloned()
+            .collect()
+    })
+}
+
 /// Try to match an index method pattern against a query's clauses.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn try_match_index_method_pattern(
     pattern: &ast::Select,
     table: &JoinedTable,
@@ -312,7 +343,6 @@ fn try_match_index_method_pattern(
     soft_bind_errors: bool,
     resolver: &Resolver,
 ) -> Option<IndexMethodPatternMatch> {
-    let mut pattern = pattern.clone();
     if pattern.with.is_some() || !pattern.body.compounds.is_empty() {
         return None;
     }
@@ -321,10 +351,10 @@ fn try_match_index_method_pattern(
         columns,
         from: Some(ast::FromClause { select, joins }),
         distinctness: None,
-        where_clause: ref mut pattern_where_clause,
+        where_clause,
         group_by: None,
         window_clause,
-    } = &mut pattern.body.select
+    } = &pattern.body.select
     else {
         if soft_bind_errors {
             return None;
@@ -343,7 +373,43 @@ fn try_match_index_method_pattern(
         panic!("unexpected from clause");
     };
 
-    if name.name.as_str() != table.table.legacy_name() {
+    if name.name.as_str() != table.table.legacy_name_ref() {
+        return None;
+    }
+
+    let pattern_has_order_by = !pattern.order_by.is_empty();
+    let pattern_has_limit = pattern.limit.is_some();
+    let pattern_offset = pattern.limit.as_ref().and_then(|x| x.offset.as_ref());
+
+    // The checks of ORDER BY, LIMIT, OFFSET and of the number of WHERE terms
+    // below do not need the bound pattern, and most patterns of an index fail
+    // them. So they come before the copy and the binding of the pattern.
+
+    // If pattern has ORDER BY or LIMIT, ORDER BY must match exactly
+    if (pattern_has_order_by || pattern_has_limit) && order_by.len() != pattern.order_by.len() {
+        return None;
+    }
+
+    // A pattern with LIMIT or OFFSET needs a query with it, and a pattern
+    // with LIMIT but no OFFSET does not serve a query with OFFSET.
+    if (pattern_has_limit && limit.is_none())
+        || (pattern_offset.is_some() && offset.is_none())
+        || (pattern_has_limit && pattern_offset.is_none() && offset.is_some())
+    {
+        return None;
+    }
+
+    // A pattern with a WHERE clause must cover a WHERE term of the query.
+    if where_clause.is_some() && query_where_terms.is_empty() {
+        return None;
+    }
+
+    // A pattern with ORDER BY or LIMIT must cover all the WHERE terms of the
+    // query, because post-filtering would disrupt the order or apply limits
+    // incorrectly. Its WHERE clause covers at most one term.
+    if (pattern_has_order_by || pattern_has_limit)
+        && query_where_terms.len() > usize::from(where_clause.is_some())
+    {
         return None;
     }
 
@@ -352,7 +418,11 @@ fn try_match_index_method_pattern(
     // A bind error means "the pattern does not match": the index method
     // wrote the pattern for its own index, so a name that does not bind
     // against this table cannot be part of the query, and the query
-    // then uses a plan with no index method.
+    // then uses a plan with no index method. Binding changes the
+    // expressions, so it binds copies of the parts that it reads.
+    let mut columns = columns.clone();
+    let mut pattern_order_by = pattern.order_by.clone();
+    let mut pattern_where_clause = where_clause.clone();
     let mut tables = TableReferences::new(vec![table.clone()], vec![]);
     let mut result_columns = Vec::new();
     for column in columns.iter_mut() {
@@ -361,16 +431,20 @@ fn try_match_index_method_pattern(
             if let Some(ast::As::As(alias)) = alias {
                 result_columns.push(ResultSetColumn {
                     expr: (**e).clone(),
-                    alias: Some(normalize_ident(alias.as_str())),
+                    alias: Some(normalize_ident(
+                        resolver.schema().ident_rules(),
+                        alias.as_str(),
+                    )),
                     implicit_column_name: None,
                     written_name: None,
                     contains_aggregates: false,
-                    values_condition_type: None,
+                    values_type: None,
+                    name_source: NameSource::Expression,
                 });
             }
         }
     }
-    for column in pattern.order_by.iter_mut() {
+    for column in pattern_order_by.iter_mut() {
         // The same rules as bind_sort_term.
         let is_name = sort_term_is_name(&column.expr, resolver);
         let names = clause_visibility(resolver, ClauseKind::OrderBy, is_name, &result_columns);
@@ -381,7 +455,7 @@ fn try_match_index_method_pattern(
         };
         bind_and_rewrite_expr(&mut column.expr, Some(&mut tables), &scope, resolver).ok()?;
     }
-    if let Some(pattern_where) = pattern_where_clause {
+    if let Some(pattern_where) = &mut pattern_where_clause {
         let names = clause_visibility(resolver, ClauseKind::Where, false, &result_columns);
         let scope = BindScope {
             aliases: names.aliases,
@@ -390,21 +464,13 @@ fn try_match_index_method_pattern(
         bind_and_rewrite_expr(pattern_where, Some(&mut tables), &scope, resolver).ok()?;
     }
 
-    let pattern_has_order_by = !pattern.order_by.is_empty();
-    let pattern_has_limit = pattern.limit.is_some();
-
-    // If pattern has ORDER BY or LIMIT, ORDER BY must match exactly
-    if (pattern_has_order_by || pattern_has_limit) && order_by.len() != pattern.order_by.len() {
-        return None;
-    }
-
     let mut where_query_covered: Option<usize> = None;
     let mut parameters = HashMap::default();
 
     // Match ORDER BY if pattern has it
     if pattern_has_order_by {
         for (pattern_column, (query_column, query_order, query_nulls)) in
-            pattern.order_by.iter().zip(order_by.iter())
+            pattern_order_by.iter().zip(order_by.iter())
         {
             if *query_order != pattern_column.order.unwrap_or(SortOrder::Asc) {
                 return None;
@@ -429,31 +495,21 @@ fn try_match_index_method_pattern(
     }
 
     // Match LIMIT if pattern has it
-    match (pattern.limit.as_ref().map(|x| &x.expr), limit) {
-        (Some(_), None) => return None,
-        (Some(pattern_limit), Some(query_limit)) => {
-            let captured = try_capture_parameters(pattern_limit, query_limit)?;
-            parameters.extend(captured);
-        }
-        (None, Some(_)) | (None, None) => {}
+    if let (Some(pattern_limit), Some(query_limit)) =
+        (pattern.limit.as_ref().map(|x| &x.expr), limit)
+    {
+        let captured = try_capture_parameters(pattern_limit, query_limit)?;
+        parameters.extend(captured);
     }
 
     // Match OFFSET if pattern has it
-    match (
-        pattern.limit.as_ref().and_then(|x| x.offset.as_ref()),
-        offset,
-    ) {
-        (Some(_), None) => return None,
-        (Some(pattern_off), Some(query_off)) => {
-            let captured = try_capture_parameters(pattern_off, query_off)?;
-            parameters.extend(captured);
-        }
-        (None, Some(_)) if pattern_has_limit => return None,
-        (None, Some(_)) | (None, None) => {}
+    if let (Some(pattern_off), Some(query_off)) = (pattern_offset, offset) {
+        let captured = try_capture_parameters(pattern_off, query_off)?;
+        parameters.extend(captured);
     }
 
     // Match WHERE clause
-    if let Some(pattern_where) = pattern_where_clause {
+    if let Some(pattern_where) = &pattern_where_clause {
         for (i, query_where) in query_where_terms.iter().enumerate() {
             let num_col_args = count_fts_column_args(pattern_where);
             let captured = if num_col_args > 0 {
@@ -486,22 +542,13 @@ fn try_match_index_method_pattern(
         return None;
     }
 
-    let where_covered_completely = query_where_terms.is_empty()
-        || (where_query_covered.is_some() && query_where_terms.len() == 1);
-
-    // When WHERE is not completely covered, skip patterns with ORDER BY/LIMIT
-    // because post-filtering would disrupt the order or apply limits incorrectly
-    if !where_covered_completely && (pattern_has_order_by || pattern_has_limit) {
-        return None;
-    }
-
     Some(IndexMethodPatternMatch {
         pattern_idx,
         parameters,
         where_covered: where_query_covered,
         pattern_has_order_by,
         pattern_has_limit,
-        pattern_columns: columns.clone(),
+        pattern_columns: columns,
     })
 }
 
@@ -537,13 +584,13 @@ fn sorted_arguments_from_parameters(parameters: &HashMap<i32, ast::Expr>) -> Vec
 /// Collect index method candidates for all tables that have custom index methods.
 /// This function performs pattern matching but does NOT apply the operations,
 /// allowing the DP join ordering algorithm to consider index methods as candidates.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn collect_index_method_candidates(
     table_references: &TableReferences,
     available_indexes: &AvailableIndexes,
     where_clause: &[WhereTerm],
     order_by: &[(Box<ast::Expr>, SortOrder, Option<crate::ast::NullsOrder>)],
-    group_by: &Option<GroupBy>,
+    group_by: &Option<Box<GroupBy>>,
     limit: &Option<Box<Expr>>,
     offset: &Option<Box<Expr>>,
     base_table_rows: &[RowCountEstimate],
@@ -1035,6 +1082,7 @@ struct TableAccessPlan {
     join: JoinN,
     /// Each table position contains an optional unmatched-right plan.
     /// `None` means no extra read, or a default scan when the join needs one.
+    /// The list is empty when no table has a plan.
     unmatched_right_rows_plans: Vec<Option<UnmatchedRightRowsPlan>>,
     subquery_calls: SmallVec<[CorrelatedSubqueryEstimate; 2]>,
     order_target: Option<OrderTarget>,
@@ -1118,27 +1166,66 @@ fn optimize_correlated_select_plan(
     // TODO: Let join search run a correlated subquery as soon as all columns
     // that it needs are ready. It can then compare that step with the added
     // join tables in one search. Until then, both forms need their own search.
-    let Some(mut rewritten) = unnested_select_plan_form(plan, resolver)? else {
-        return optimize_select_plan_form(plan, resolver, cache);
-    };
+
+    // Planning changes the query, so copy it for the rewrite first.
+    let unplanned = Box::new(plan.clone());
 
     #[cfg(feature = "simulator")]
     if resolver.subquery_unnesting_mode() == crate::SubqueryUnnestingMode::Forced {
+        let Some(mut rewritten) = unnested_select_plan_form(unplanned, resolver, &[])? else {
+            return optimize_select_plan_form(plan, resolver, cache);
+        };
         let rewritten_table_plan =
             find_select_plan_form(&mut rewritten, resolver, cache, false, None)?;
         if !rewritten_form_is_emittable(&rewritten) {
             return optimize_select_plan_form(plan, resolver, cache);
         }
         std::mem::swap(plan, &mut rewritten);
-        apply_select_table_plan(plan, rewritten_table_plan, resolver)?;
-        return Ok(());
+        return apply_select_table_plan(plan, rewritten_table_plan, resolver);
     }
 
+    if unnest::may_skip_aggregate_rewrites(plan, resolver) {
+        // The subqueries whose aggregate rewrites are skipped are known only
+        // after `plan` is planned.
+        let original_table_plan = find_select_plan_form(plan, resolver, cache, true, None)?;
+        let skip_aggregate_rewrites = unnest::subqueries_without_aggregate_rewrite(plan, resolver)?;
+        let Some(rewritten) =
+            unnested_select_plan_form(unplanned, resolver, &skip_aggregate_rewrites)?
+        else {
+            return apply_select_table_plan(plan, original_table_plan, resolver);
+        };
+        return keep_cheaper_select_plan_form(
+            plan,
+            original_table_plan,
+            rewritten,
+            resolver,
+            cache,
+        );
+    }
+
+    // Rewrite first: a query that no rewrite applies to is then planned
+    // without saving the plans of its subqueries for the comparison.
+    let Some(rewritten) = unnested_select_plan_form(unplanned, resolver, &[])? else {
+        return optimize_select_plan_form(plan, resolver, cache);
+    };
     let original_table_plan = find_select_plan_form(plan, resolver, cache, true, None)?;
+    keep_cheaper_select_plan_form(plan, original_table_plan, rewritten, resolver, cache)
+}
+
+/// Plans `rewritten`, the form of the query in which correlated subqueries are
+/// joins, and keeps it in `plan` when it costs no more than `plan`. `plan` is
+/// planned already, and `original_table_plan` holds its table reads.
+#[inline(never)]
+fn keep_cheaper_select_plan_form(
+    plan: &mut SelectPlan,
+    original_table_plan: Option<Box<TableAccessPlan>>,
+    mut rewritten: Box<SelectPlan>,
+    resolver: &Resolver,
+    cache: &mut SubqueryPlanCache,
+) -> Result<()> {
     // The query already returns no rows, so a cheaper form cannot be found.
     if plan.contains_constant_false_condition {
-        apply_select_table_plan(plan, original_table_plan, resolver)?;
-        return Ok(());
+        return apply_select_table_plan(plan, original_table_plan, resolver);
     }
     let cost_limit = plan.estimated_cost.map(Cost);
     let rewritten_table_plan =
@@ -1146,32 +1233,35 @@ fn optimize_correlated_select_plan(
     if use_unnested_form(plan, &rewritten) {
         // Equal work is better without one subquery call per outer row.
         std::mem::swap(plan, &mut rewritten);
-        apply_select_table_plan(plan, rewritten_table_plan, resolver)?;
+        apply_select_table_plan(plan, rewritten_table_plan, resolver)
     } else {
-        apply_select_table_plan(plan, original_table_plan, resolver)?;
+        apply_select_table_plan(plan, original_table_plan, resolver)
     }
-
-    Ok(())
 }
 
-/// Returns a copy of a query in which correlated subqueries are joins, or
-/// `None` if the rewrite does not apply.
+/// Rewrites the correlated subqueries of `unplanned`, a copy of the query made
+/// before planning, into joins. Returns `None` if no rewrite applies. The
+/// one-value subqueries in `skip_aggregate_rewrites` get no group-first or
+/// join-first rewrite.
 #[inline(never)]
 fn unnested_select_plan_form(
-    plan: &SelectPlan,
+    mut unplanned: Box<SelectPlan>,
     resolver: &Resolver,
+    skip_aggregate_rewrites: &[TableInternalId],
 ) -> Result<Option<Box<SelectPlan>>> {
-    let mut rewritten = Box::new(plan.clone());
-    if !unnest::rewrite_correlated_subqueries(&mut rewritten, resolver)? {
+    let mode = unnest::UnnestMode::Planning {
+        skip_aggregate_rewrites,
+    };
+    if !unnest::rewrite_correlated_subqueries(&mut unplanned, resolver, mode)? {
         return Ok(None);
     }
     // The join limit counts only the tables of the FROM clause, as in SQLite.
     // When the rewrite moves subquery tables into the join past that limit,
     // run the subqueries in their correlated form instead.
-    if rewritten.table_references.joined_tables().len() > TableReferences::MAX_JOINED_TABLES {
+    if unplanned.table_references.joined_tables().len() > TableReferences::MAX_JOINED_TABLES {
         return Ok(None);
     }
-    Ok(Some(rewritten))
+    Ok(Some(unplanned))
 }
 
 /// Whether the form of a query in which correlated subqueries are joins costs
@@ -1225,11 +1315,42 @@ fn distinct_is_redundant(plan: &SelectPlan, resolver: &Resolver) -> Result<bool>
     let [table] = plan.table_references.joined_tables() else {
         return Ok(false);
     };
+    exprs_hold_unique_key(
+        &plan.table_references,
+        resolver,
+        table,
+        exprs,
+        NullKeys::AreDuplicates,
+    )
+}
+
+/// How rows whose key holds NULL compare with each other.
+#[derive(Clone, Copy)]
+enum NullKeys {
+    /// They are duplicates, as for DISTINCT. A unique index can hold many NULL
+    /// keys, so each key column must be NOT NULL.
+    AreDuplicates,
+    /// They match nothing, as for `=`. A key column can hold NULL.
+    MatchNothing,
+}
+
+/// Return whether the values of `exprs` identify at most one row of `table`:
+/// an expression is the rowid of `table`, or the expressions hold every column
+/// of a unique index of `table` that has no WHERE clause, each in the
+/// collation of that index column. Expressions that are not columns of `table`
+/// do not count.
+fn exprs_hold_unique_key<'e>(
+    table_references: &TableReferences,
+    resolver: &Resolver,
+    table: &JoinedTable,
+    exprs: impl IntoIterator<Item = &'e ast::Expr>,
+    nulls: NullKeys,
+) -> Result<bool> {
     let Some(btree) = table.btree() else {
         return Ok(false);
     };
-    let ctx = ExprContext::new(Some(&plan.table_references), resolver);
-    let mut selected = Vec::new();
+    let ctx = ExprContext::new(Some(table_references), resolver);
+    let mut columns = Vec::new();
     for expr in exprs {
         match expr {
             ast::Expr::RowId {
@@ -1245,21 +1366,28 @@ fn distinct_is_redundant(plan: &SelectPlan, resolver: &Resolver) -> Result<bool>
                 if *is_rowid_alias {
                     return Ok(true);
                 }
-                selected.push((*column, ctx.expr_collation(expr)?));
+                columns.push((*column, ctx.expr_collation(expr)?));
             }
             _ => {}
         }
     }
     Ok(resolver.with_schema(table.namespace.database_id, |schema| {
         schema
-            .indices_including_backing(table.namespace.id, &table.table.legacy_name())
+            .indices_including_backing(table.namespace.id, &table.table.legacy_name_ref())
             .any(|index| {
                 index.unique
                     && index.where_clause.is_none()
                     && index.columns.iter().all(|ic| {
-                        ic.expr.is_none()
-                            && btree.columns()[ic.pos_in_table].notnull()
-                            && selected.iter().any(|(pos, collation)| {
+                        // An expression column has no position in the table.
+                        if ic.expr.is_some() {
+                            return false;
+                        }
+                        let null_keys_are_harmless = match nulls {
+                            NullKeys::AreDuplicates => btree.columns()[ic.pos_in_table].notnull(),
+                            NullKeys::MatchNothing => true,
+                        };
+                        null_keys_are_harmless
+                            && columns.iter().any(|(pos, collation)| {
                                 *pos == ic.pos_in_table && *collation == ic.collation
                             })
                     })
@@ -1377,6 +1505,7 @@ fn choose_select_table_plan(
         // Every row the WHERE clause keeps reaches the LIMIT unless an aggregate or DISTINCT
         // comes between.
         !plan.distinctness.is_distinct() && plan.aggregates.is_empty(),
+        true,
     )?;
     keep_distinct_on_if_order_by_was_removed(plan, distinct_on_order_by);
 
@@ -1687,11 +1816,13 @@ fn optimize_update_plan(
         &mut None,
         1.0,
     )?;
-    plan.target_table = target_tables
-        .joined_tables()
-        .first()
-        .expect("UPDATE must optimize exactly one target table")
-        .clone();
+    let join_order = optimize_result.unwrap_or_else(|| default_join_order(&target_tables));
+    // The plan takes the optimized table back. `target_tables` has no
+    // other use, so the table moves and is not copied.
+    plan.target_table = std::mem::take(target_tables.joined_tables_mut())
+        .into_iter()
+        .next()
+        .expect("UPDATE must optimize exactly one target table");
 
     if let Some(reason) = update_write_set_reason(plan, resolver, connection)? {
         plan.safety.require(reason);
@@ -1700,8 +1831,6 @@ fn optimize_update_plan(
     if !plan.safety.requires_stable_write_set() {
         return Ok(());
     }
-
-    let join_order = optimize_result.unwrap_or_else(|| default_join_order(&target_tables));
 
     build_update_write_set_plan(program, plan)?;
     plan.write_set_plan
@@ -1749,16 +1878,11 @@ fn update_write_set_reason(
             .iter()
             .map(|set_clause| set_clause.column_index)
             .try_collect()?;
-        let updated_col_names: Vec<_> = plan
-            .set_clauses
-            .iter()
-            .flat_map(|set_clause| set_clause.column_names.iter().cloned())
-            .try_collect()?;
         if has_triggers_including_temp(
             resolver,
             table_ref.namespace,
             TriggerEvent::Update,
-            Some(&updated_col_names),
+            Some(UpdatedColumns::SetClauses(&plan.set_clauses)),
             btree_table,
             connection,
         ) {
@@ -1780,16 +1904,20 @@ fn update_write_set_reason(
         // scan is still iterating it, causing rows to be skipped or visited
         // twice. Self-referential cascades likewise rewrite rows in the
         // target during the scan. Materialize target rowids first to keep
-        // the write set stable. (See issue #6460.)
-        let referencing_fks = resolver.with_schema(table_ref.namespace.database_id, |s| {
-            s.resolved_fks_referencing(table_ref.namespace.id, btree_table.name.as_str())
-        })?;
-        for fk in &referencing_fks {
-            if matches!(fk.fk.on_update, RefAct::NoAction | RefAct::Restrict) {
-                continue;
-            }
-            if fk.parent_key_may_change(&updated_cols, btree_table)? {
-                break 'requires Some(DmlSafetyReason::FkCascade);
+        // the write set stable. (See issue #6460.) FK actions run only while
+        // foreign keys are on. With them off, the keys are not resolved, so a
+        // key that does not resolve cannot fail the UPDATE (#10496).
+        if connection.foreign_keys_enabled() {
+            let referencing_fks = resolver.with_schema(table_ref.namespace.database_id, |s| {
+                s.resolved_fks_referencing(table_ref.namespace.id, btree_table.name.as_str())
+            })?;
+            for fk in &referencing_fks {
+                if matches!(fk.fk.on_update, RefAct::NoAction | RefAct::Restrict) {
+                    continue;
+                }
+                if fk.parent_key_may_change(&updated_cols, btree_table)? {
+                    break 'requires Some(DmlSafetyReason::FkCascade);
+                }
             }
         }
 
@@ -1857,7 +1985,7 @@ fn update_write_set_reason(
         if plan
             .indexes_to_update
             .iter()
-            .any(|updated| updated.name.eq_ignore_ascii_case(index.name.as_str()))
+            .any(|updated| updated.name.is(index.name.as_str()))
         {
             break 'requires Some(DmlSafetyReason::KeyMutation);
         }
@@ -1916,7 +2044,7 @@ fn build_update_write_set_plan(program: &mut ProgramBuilder, plan: &mut UpdatePl
 /// writes a row with `result_columns` to a new scratch table with
 /// `columns` for each row that `where_clause` keeps, with the rowid of
 /// `target` as the key. `skip_null_key` skips a row whose key is NULL.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn write_set_plan(
     program: &mut ProgramBuilder,
     scratch_table_id: TableInternalId,
@@ -1930,6 +2058,7 @@ pub(crate) fn write_set_plan(
     skip_null_key: bool,
 ) -> WriteSetPlan {
     let scratch_table = Arc::new(BTreeTable::new(
+        program.ident_rules(),
         0, // root_page, not relevant for ephemeral table definition
         "ephemeral_scratch".to_string(),
         crate::alloc::vec![],
@@ -1953,7 +2082,8 @@ pub(crate) fn write_set_plan(
         implicit_column_name: None,
         written_name: None,
         contains_aggregates: false,
-        values_condition_type: None,
+        values_type: None,
+        name_source: NameSource::Expression,
     });
     let select = SelectPlan {
         join_order: default_join_order(&table_references),
@@ -1980,6 +2110,7 @@ pub(crate) fn write_set_plan(
         non_from_clause_subqueries,
         simple_aggregate: None,
         codegen_error: None,
+        bound_clauses: None,
     };
     WriteSetPlan {
         select,
@@ -2139,7 +2270,7 @@ fn optimize_plan_for_calls(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn optimize_table_access_with_custom_modules(
     result_columns: &mut [ResultSetColumn],
     table_references: &mut TableReferences,
@@ -2147,7 +2278,7 @@ fn optimize_table_access_with_custom_modules(
     subqueries: &[NonFromClauseSubquery],
     where_query: &mut [WhereTerm],
     order_by: &mut Vec<(Box<ast::Expr>, SortOrder, Option<crate::ast::NullsOrder>)>,
-    group_by: &mut Option<GroupBy>,
+    group_by: &mut Option<Box<GroupBy>>,
     limit: &mut Option<Box<Expr>>,
     offset: &mut Option<Box<Expr>>,
     rows_pass_through: bool,
@@ -2330,22 +2461,10 @@ fn base_row_estimate(
     params: &cost_params::CostModelParams,
 ) -> RowCountEstimate {
     match &table.table {
-        Table::BTree(btree) => {
-            if let Some(stats) = schema
-                .analyze_stats
-                .table_stats(table.namespace.id, btree.name.as_str())
-            {
-                if let Some(rows) = stats.row_count.or_else(|| {
-                    stats
-                        .index_stats
-                        .values()
-                        .find_map(|idx_stat| idx_stat.total_rows)
-                }) {
-                    return RowCountEstimate::AnalyzeStats(rows as f64);
-                }
-            }
-            RowCountEstimate::hardcoded_fallback(params)
-        }
+        Table::BTree(_) => analyze_row_count(schema, table).map_or_else(
+            || RowCountEstimate::hardcoded_fallback(params),
+            RowCountEstimate::AnalyzeStats,
+        ),
         Table::FromClauseSubquery(subquery) => match subquery.plan.as_ref() {
             Plan::Select(plan) => {
                 if let Some(rows) = plan.estimated_output_rows {
@@ -2387,6 +2506,25 @@ fn base_row_estimate(
         },
         _ => RowCountEstimate::hardcoded_fallback(params),
     }
+}
+
+/// Return the row count that ANALYZE stored for a B-tree table, if any.
+fn analyze_row_count(schema: &Schema, table: &JoinedTable) -> Option<f64> {
+    let Table::BTree(btree) = &table.table else {
+        return None;
+    };
+    let stats = schema
+        .analyze_stats
+        .table_stats(table.namespace.id, btree.name.as_str())?;
+    stats
+        .row_count
+        .or_else(|| {
+            stats
+                .index_stats
+                .values()
+                .find_map(|idx_stat| idx_stat.total_rows)
+        })
+        .map(|rows| rows as f64)
 }
 
 /// Read a group count from ANALYZE for a simple list of table columns.
@@ -2529,9 +2667,11 @@ fn where_term_rejects_null_row(
     expr: &ast::Expr,
     table_id: ast::TableInternalId,
     table_references: Option<&TableReferences>,
+    typing: &dyn DialectTyping,
 ) -> bool {
     use ast::Operator::*;
-    let rejects = |expr: &ast::Expr| where_term_rejects_null_row(expr, table_id, table_references);
+    let rejects =
+        |expr: &ast::Expr| where_term_rejects_null_row(expr, table_id, table_references, typing);
     let is_direct_virtual_column = |expr: &ast::Expr| {
         let ast::Expr::Column { table, .. } = expr else {
             return false;
@@ -2552,6 +2692,15 @@ fn where_term_rejects_null_row(
         | ast::Expr::FunctionCall { .. }
         | ast::Expr::FunctionCallStar { .. }
         | ast::Expr::Like { .. } => false,
+
+        // A strict function returns NULL for a NULL argument, so one argument
+        // that rejects is enough.
+        ast::Expr::TypedCall {
+            function,
+            args,
+            result: _result,
+            comparison: _comparison,
+        } => typing.function(*function).strict && args.iter().any(|arg| rejects(arg)),
 
         // Both arms must reject on their own: `x OR y` can be TRUE through
         // the other arm, and under a NOT so can `x AND y`. (Top-level WHERE
@@ -2630,8 +2779,11 @@ fn enforce_indexed_by_hints(
                     );
                 }
                 // Verify the index exists and belongs to this table.
-                let forced_index =
-                    available_indexes.btree_index_by_name(table_ref.internal_id, idx_name);
+                let forced_index = available_indexes.btree_index_by_name(
+                    table_ref.table.ident_rules(),
+                    table_ref.internal_id,
+                    idx_name,
+                );
                 let Some(forced_index) = forced_index else {
                     crate::bail_parse_error!("no such index: {}", idx_name);
                 };
@@ -2694,7 +2846,7 @@ fn keep_index_hint_candidates(
 }
 
 /// Choose table reads and write them into the query plan.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn optimize_table_access(
     schema: &Schema,
     resolver: &Resolver,
@@ -2703,7 +2855,7 @@ fn optimize_table_access(
     available_indexes: &AvailableIndexes,
     where_clause: &mut Vec<WhereTerm>,
     order_by: &mut Vec<(Box<ast::Expr>, SortOrder, Option<crate::ast::NullsOrder>)>,
-    group_by: &mut Option<GroupBy>,
+    group_by: &mut Option<Box<GroupBy>>,
     simple_aggregate: Option<&SimpleAggregate>,
     subqueries: &[NonFromClauseSubquery],
     limit: &mut Option<Box<Expr>>,
@@ -2726,6 +2878,8 @@ fn optimize_table_access(
         initial_input_cardinality,
         None,
         true,
+        // FIXME: UPDATE and DELETE do not use an IN column in a seek key yet.
+        false,
     )?
     else {
         return Ok(None);
@@ -2742,7 +2896,7 @@ fn optimize_table_access(
 }
 
 /// Find the best table reads without writing them into table operations.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn find_table_access_plan(
     schema: &Schema,
     resolver: &Resolver,
@@ -2751,7 +2905,7 @@ fn find_table_access_plan(
     available_indexes: &AvailableIndexes,
     where_clause: &mut Vec<WhereTerm>,
     order_by: &mut Vec<(Box<ast::Expr>, SortOrder, Option<crate::ast::NullsOrder>)>,
-    group_by: &mut Option<GroupBy>,
+    group_by: &mut Option<Box<GroupBy>>,
     simple_aggregate: Option<&SimpleAggregate>,
     subqueries: &[NonFromClauseSubquery],
     limit: &mut Option<Box<Expr>>,
@@ -2759,6 +2913,7 @@ fn find_table_access_plan(
     initial_input_cardinality: f64,
     cost_limit: Option<Cost>,
     rows_pass_through: bool,
+    in_seek_keys: bool,
 ) -> Result<Option<TableAccessPlan>> {
     // When optimizer_params feature is enabled, use lazily-loaded params (cached process-wide).
     // Otherwise, use the compile-time static for zero overhead.
@@ -2810,7 +2965,12 @@ fn find_table_access_plan(
                         !term.origin.is_outer_join()
                     };
                     term_can_reduce_join
-                        && where_term_rejects_null_row(&term.expr, table_id, Some(table_references))
+                        && where_term_rejects_null_row(
+                            &term.expr,
+                            table_id,
+                            Some(table_references),
+                            resolver.catalog.dialect.typing(),
+                        )
                 });
         if right_side_must_exist {
             let join_info = table_references.joined_tables_mut()[table_index]
@@ -2835,7 +2995,12 @@ fn find_table_access_plan(
         // the left of a RIGHT JOIN does not require that left row to exist.
         let left_side_must_exist = where_clause.iter().any(|term| {
             term.origin.join_origin().is_none()
-                && where_term_rejects_null_row(&term.expr, table_id, Some(table_references))
+                && where_term_rejects_null_row(
+                    &term.expr,
+                    table_id,
+                    Some(table_references),
+                    resolver.catalog.dialect.typing(),
+                )
         });
         if !left_side_must_exist {
             continue;
@@ -2867,7 +3032,7 @@ fn find_table_access_plan(
             table_references,
             result_columns,
             order_by.as_slice(),
-            group_by.as_ref(),
+            group_by.as_deref(),
             where_clause,
             available_indexes,
         )?;
@@ -2902,13 +3067,16 @@ fn find_table_access_plan(
 
     let mut access_methods_arena = Vec::new();
 
-    // For multi-table queries, collect index method candidates to pass to the DP algorithm.
-    // This allows the optimizer to consider index methods at any position in the join order.
+    // Most queries read one table, so the list keeps the estimate of one table
+    // inline.
     let base_table_rows = table_references
         .joined_tables()
         .iter()
         .map(|t| base_row_estimate(schema, t, params))
-        .collect::<Vec<_>>();
+        .collect::<SmallVec<[RowCountEstimate; 1]>>();
+
+    // For multi-table queries, collect index method candidates to pass to the DP algorithm.
+    // This allows the optimizer to consider index methods at any position in the join order.
 
     let index_method_candidates = if !is_single_table {
         collect_index_method_candidates(
@@ -2932,7 +3100,12 @@ fn find_table_access_plan(
     };
     let maybe_order_target = match simple_aggregate_target {
         Some(target) => Some(target),
-        None => compute_order_target(order_by, group_by.as_mut(), table_references, resolver)?,
+        None => compute_order_target(
+            order_by,
+            group_by.as_deref_mut(),
+            table_references,
+            resolver,
+        )?,
     };
 
     add_implied_column_equalities(where_clause, table_references, resolver)?;
@@ -2945,6 +3118,19 @@ fn find_table_access_plan(
         params,
         resolver,
     )?;
+    // FIXME: The loop code of an outer join, and of the unmatched rows of a
+    // RIGHT or FULL JOIN, does not support an IN column in a seek key yet.
+    let has_right_or_full_join = table_references.has_right_or_full_join();
+    for (table, constraints) in table_references
+        .joined_tables()
+        .iter()
+        .zip(constraints_per_table.iter_mut())
+    {
+        let is_outer = table.join_info.as_ref().is_some_and(JoinInfo::is_outer);
+        if !in_seek_keys || is_outer || has_right_or_full_join {
+            constraints.remove_in_seek_keys();
+        }
+    }
 
     // Enforce INDEXED BY / NOT INDEXED after outer-join rewrites settle, because
     // a null-rejecting WHERE term can turn a LEFT JOIN into an INNER JOIN and
@@ -2962,6 +3148,13 @@ fn find_table_access_plan(
         cost_limit,
         allow_automatic_index: resolver.automatic_index,
         resolver,
+        schema,
+        analyze_stats: &schema.analyze_stats,
+        available_indexes,
+        table_references,
+        subqueries,
+        where_clause,
+        params,
     };
 
     let Some(best_join_order_result) = compute_best_join_order_with_context(
@@ -2971,14 +3164,7 @@ fn find_table_access_plan(
         &constraints_per_table,
         &base_table_rows,
         &mut access_methods_arena,
-        where_clause,
-        subqueries,
         &index_method_candidates,
-        params,
-        &schema.analyze_stats,
-        available_indexes,
-        table_references,
-        schema,
     )?
     else {
         return Ok(None);
@@ -3016,26 +3202,14 @@ fn find_table_access_plan(
         )
     });
     let subquery_calls = count_subquery_calls_for_plan(
+        &planning_context,
         &best_plan,
         &access_methods_arena,
         &constraints_per_table,
-        table_references.joined_tables(),
-        where_clause,
-        subqueries,
         initial_input_cardinality,
-        params,
     )?;
-    let unmatched_right_rows_plans = plan_unmatched_right_rows(
-        resolver,
-        table_references,
-        where_clause,
-        subqueries,
-        &base_table_rows,
-        &best_plan,
-        available_indexes,
-        schema,
-        params,
-    )?;
+    let unmatched_right_rows_plans =
+        plan_unmatched_right_rows(&planning_context, &base_table_rows, &best_plan)?;
 
     Ok(Some(TableAccessPlan {
         access_methods: access_methods_arena,
@@ -3054,20 +3228,28 @@ fn find_table_access_plan(
 /// SQLite plans this read as a new query over one table. The read uses only
 /// WHERE terms whose source tables are available. It does not use ON terms
 /// because those terms decide which right rows match.
-#[allow(clippy::too_many_arguments)]
+///
+/// Returns the plan of each joined table, or an empty list when no table has
+/// a plan.
 fn plan_unmatched_right_rows(
-    resolver: &Resolver,
-    table_references: &TableReferences,
-    where_clause: &[WhereTerm],
-    subqueries: &[NonFromClauseSubquery],
+    planning_context: &JoinPlanningContext,
     base_table_rows: &[RowCountEstimate],
     best_plan: &JoinN,
-    available_indexes: &AvailableIndexes,
-    schema: &Schema,
-    params: &cost_params::CostModelParams,
 ) -> Result<Vec<Option<UnmatchedRightRowsPlan>>> {
-    let table_numbers = best_plan.table_numbers().collect::<Vec<_>>();
-    let mut plans = vec![None; table_references.joined_tables().len()];
+    let JoinPlanningContext {
+        resolver,
+        schema,
+        available_indexes,
+        table_references,
+        subqueries,
+        where_clause,
+        params,
+        ..
+    } = *planning_context;
+    // Most statements have no RIGHT or FULL JOIN. Their lists stay empty, so
+    // the plan of each SELECT, UPDATE and DELETE does not allocate them.
+    let mut table_numbers = Vec::new();
+    let mut plans = Vec::new();
 
     for (table_index, table) in table_references.joined_tables().iter().enumerate() {
         // B-tree and virtual sources use the normal access planner again.
@@ -3079,6 +3261,10 @@ fn plan_unmatched_right_rows(
                 .is_some_and(JoinInfo::keeps_right_rows)
         {
             continue;
+        }
+        if plans.is_empty() {
+            table_numbers = best_plan.table_numbers().collect::<Vec<_>>();
+            plans = vec![None; table_references.joined_tables().len()];
         }
 
         let loop_index = table_numbers
@@ -3136,13 +3322,18 @@ fn plan_unmatched_right_rows(
             params,
             resolver,
         )?;
+        constraints_for_unmatched_rows.remove_in_seek_keys();
         // The main plan already checked that the INDEXED BY index exists. The
         // unmatched-row read follows the same hint, as in SQLite.
         if let Some(indexed) = &table.indexed {
             let forced_index = match indexed {
                 ast::Indexed::IndexedBy(name) => Some(
                     available_indexes
-                        .btree_index_by_name(table.internal_id, name.as_str())
+                        .btree_index_by_name(
+                            table.table.ident_rules(),
+                            table.internal_id,
+                            name.as_str(),
+                        )
                         .expect("the main plan checked that the INDEXED BY index exists"),
                 ),
                 ast::Indexed::NotIndexed => None,
@@ -3183,33 +3374,28 @@ fn plan_unmatched_right_rows(
         let base_row_count = base_table_rows[table_index];
         // This read runs once. It does not set the final result order, and no
         // other query form supplies a cost limit for this read.
-        let Some(access_method) = find_best_access_method_for_join_order(
-            unmatched_table,
-            &constraints_for_unmatched_rows,
-            &left_tables,
-            &join_prefix,
-            JoinPlanningContext {
+        let search = AccessMethodSearch {
+            planning_context: &JoinPlanningContext {
                 maybe_order_target: None,
                 cost_limit: None,
                 // In SQLite, `WHERE_RIGHT_JOIN` mode disables automatic indexes.
                 allow_automatic_index: false,
-                resolver,
+                table_references: &tables_for_unmatched_rows,
+                where_clause: &where_clause_for_unmatched_rows,
+                ..*planning_context
             },
-            &where_clause_for_unmatched_rows,
+            rhs_table: unmatched_table,
+            rhs_constraints: &constraints_for_unmatched_rows,
+            lhs_mask: &left_tables,
+            join_order: &join_prefix,
             // The result subroutine evaluates all WHERE terms after matching.
-            &[],
-            available_indexes,
-            &tables_for_unmatched_rows,
-            subqueries,
-            schema,
-            &schema.analyze_stats,
-            1.0,
-            base_row_count,
-            params,
+            ready_where: &[],
+            input_cardinality: 1.0,
+            table_rows: TableRows::new(base_row_count, params),
             // This read is planned once, so there is no work to share.
-            None,
-        )?
-        else {
+            multi_index_work: None,
+        };
+        let Some(access_method) = search.find_best_access_method()? else {
             // The rowid candidate, or the INDEXED BY candidate, can always scan the table.
             return Err(LimboError::InternalError(
                 "the unmatched-row read found no access method".to_string(),
@@ -3329,7 +3515,6 @@ fn operation_for_unmatched_right_rows(
             }
             build_multi_index_scan_operation(
                 branches,
-                where_term_idx,
                 set_op,
                 original_where_clause,
                 table_references,
@@ -3376,7 +3561,7 @@ fn apply_table_access_plan(
     table_references: &mut TableReferences,
     where_clause: &mut [WhereTerm],
     order_by: &mut Vec<(Box<ast::Expr>, SortOrder, Option<crate::ast::NullsOrder>)>,
-    group_by: &mut Option<GroupBy>,
+    group_by: &mut Option<Box<GroupBy>>,
     plan: TableAccessPlan,
 ) -> Result<Vec<JoinOrderMember>> {
     let TableAccessPlan {
@@ -3413,19 +3598,14 @@ fn apply_table_access_plan(
         }
     }
 
-    let (best_access_methods, best_table_numbers) = (
-        best_plan.best_access_methods().collect::<Vec<_>>(),
-        best_plan.table_numbers().collect::<Vec<_>>(),
-    );
-
     for table in table_references.joined_tables_mut() {
         table.plan_estimate = None;
     }
     let mut input_rows = initial_input_rows;
     let mut total_cost = 0.0;
-    for (position, (&table_idx, &access_method_idx)) in best_table_numbers
-        .iter()
-        .zip(&best_access_methods)
+    for (position, (table_idx, access_method_idx)) in best_plan
+        .table_numbers()
+        .zip(best_plan.best_access_methods())
         .enumerate()
     {
         let access_method = &access_methods_arena[access_method_idx];
@@ -3448,36 +3628,35 @@ fn apply_table_access_plan(
     // Collect hash join build/probe table indices. Build tables are excluded from the main
     // join order because they are consumed during hash build. A table may appear as both
     // probe and build (probe->build chaining) only when the build input is materialized.
-    let (hash_join_build_tables, hash_join_probe_tables): (TableMask, TableMask) =
-        best_access_methods
-            .iter()
-            .filter_map(|&am_idx| {
-                let arena = &access_methods_arena;
-                arena.get(am_idx).and_then(|am| {
-                    if let AccessMethodParams::HashJoin {
-                        build_table_idx,
-                        probe_table_idx,
-                        ..
-                    } = &am.params
-                    {
-                        Some((*build_table_idx, *probe_table_idx))
-                    } else {
-                        None
-                    }
-                })
+    let (hash_join_build_tables, hash_join_probe_tables): (TableMask, TableMask) = best_plan
+        .best_access_methods()
+        .filter_map(|am_idx| {
+            let arena = &access_methods_arena;
+            arena.get(am_idx).and_then(|am| {
+                if let AccessMethodParams::HashJoin {
+                    build_table_idx,
+                    probe_table_idx,
+                    ..
+                } = &am.params
+                {
+                    Some((*build_table_idx, *probe_table_idx))
+                } else {
+                    None
+                }
             })
-            .try_unzip()?;
+        })
+        .try_unzip()?;
     #[cfg(debug_assertions)]
     {
         let mut probe_tables: TableMask = TableMask::default();
         let mut build_tables: HashMap<usize, bool> = HashMap::default();
         let mut pos_by_table: Vec<Option<usize>> =
             vec![None; table_references.joined_tables().len()];
-        for (pos, table_idx) in best_table_numbers.iter().enumerate() {
-            pos_by_table[*table_idx] = Some(pos);
+        for (pos, table_idx) in best_plan.table_numbers().enumerate() {
+            pos_by_table[table_idx] = Some(pos);
         }
 
-        for &am_idx in best_access_methods.iter() {
+        for am_idx in best_plan.best_access_methods() {
             let arena = &access_methods_arena;
             let Some(am) = arena.get(am_idx) else {
                 continue;
@@ -3517,26 +3696,34 @@ fn apply_table_access_plan(
         .filter(|table_idx| !hash_join_probe_tables.get(*table_idx))
         .try_collect()?;
 
-    let best_join_order: Vec<JoinOrderMember> = best_table_numbers
-        .iter()
-        .filter(|table_number| {
-            !hash_join_build_tables.get(**table_number)
-                || hash_join_probe_tables.get(**table_number)
-        })
-        .map(|&table_number| JoinOrderMember {
-            table_id: table_references.joined_tables_mut()[table_number].internal_id,
-            original_idx: table_number,
-            is_outer: table_references.joined_tables_mut()[table_number]
-                .join_info
-                .as_ref()
-                .is_some_and(|join_info| join_info.is_outer()),
-        })
-        .collect();
+    // A collect of a filter does not know the number of tables, so its list
+    // starts with room for 4 entries, also for one table.
+    let mut best_join_order: Vec<JoinOrderMember> = Vec::with_capacity(best_plan.data.len());
+    best_join_order.extend(
+        best_plan
+            .table_numbers()
+            .filter(|table_number| {
+                !hash_join_build_tables.get(*table_number)
+                    || hash_join_probe_tables.get(*table_number)
+            })
+            .map(|table_number| JoinOrderMember {
+                table_id: table_references.joined_tables_mut()[table_number].internal_id,
+                original_idx: table_number,
+                is_outer: table_references.joined_tables_mut()[table_number]
+                    .join_info
+                    .as_ref()
+                    .is_some_and(|join_info| join_info.is_outer()),
+            }),
+    );
 
     // Mutate the Operations in `joined_tables` to use the selected access methods.
     // We iterate over ALL tables (including hash join build tables) to set their operations,
     // even though build tables are not in best_join_order.
-    for (i, &table_idx) in best_table_numbers.iter().enumerate() {
+    for (i, (table_idx, access_method_idx)) in best_plan
+        .table_numbers()
+        .zip(best_plan.best_access_methods())
+        .enumerate()
+    {
         // Skip tables that already have an IndexMethodQuery operation set.
         // This happens when the first table was optimized with a custom index (e.g., FTS)
         // and we're continuing to optimize remaining tables in a multi-table query.
@@ -3546,7 +3733,7 @@ fn apply_table_access_plan(
         ) {
             continue;
         }
-        let access_method = &mut access_methods_arena[best_access_methods[i]];
+        let access_method = &mut access_methods_arena[access_method_idx];
         match &mut access_method.params {
             AccessMethodParams::BTreeTable {
                 iter_dir,
@@ -3557,7 +3744,7 @@ fn apply_table_access_plan(
                 if *build_index {
                     turso_assert!(index.is_none(), "a new temporary index must not exist yet");
                     let prior_tables: TableMask =
-                        best_table_numbers.iter().take(i).copied().try_collect()?;
+                        best_plan.table_numbers().take(i).try_collect()?;
                     *constraint_refs = constraints::usable_constraints_for_lhs_mask(
                         &constraints_per_table[table_idx].constraints,
                         &constraints_per_table[table_idx].temporary_index_terms,
@@ -3684,7 +3871,7 @@ fn apply_table_access_plan(
                 table_references.joined_tables_mut()[table_idx].op =
                     Operation::Search(Search::Seek {
                         index: Some(index.clone()),
-                        seek_def,
+                        seek_def: Box::new(seek_def),
                     });
             }
             AccessMethodParams::HashJoin {
@@ -3744,7 +3931,6 @@ fn apply_table_access_plan(
                 table_references.joined_tables_mut()[table_idx].op =
                     build_multi_index_scan_operation(
                         std::mem::take(branches),
-                        *where_term_idx,
                         set_op.clone(),
                         where_clause,
                         table_references,
@@ -3779,84 +3965,90 @@ fn apply_table_access_plan(
         }
     }
 
-    for (table, plan) in table_references
-        .joined_tables_mut()
-        .iter_mut()
-        .zip(unmatched_right_rows_plans)
-    {
-        table.unmatched_right_rows_plan = plan.map(Box::new);
+    // The list is empty when no table has a plan.
+    let mut unmatched_right_rows_plans = unmatched_right_rows_plans.into_iter();
+    for table in table_references.joined_tables_mut() {
+        table.unmatched_right_rows_plan = unmatched_right_rows_plans.next().flatten().map(Box::new);
     }
 
-    let mut probe_pos_by_table: Vec<Option<usize>> =
-        vec![None; table_references.joined_tables().len()];
-    let mut hash_build_by_probe: Vec<Option<usize>> =
-        vec![None; table_references.joined_tables().len()];
-    for (pos, member) in best_join_order.iter().enumerate() {
-        let table = &table_references.joined_tables()[member.original_idx];
-        if let Operation::HashJoin(hash_join_op) = &table.op {
-            probe_pos_by_table[member.original_idx] = Some(pos);
-            hash_build_by_probe[member.original_idx] = Some(hash_join_op.build_table_idx);
-        }
-    }
-    let selected_build_searches: Vec<bool> = table_references
+    // Only a plan with a hash join needs the positions of its probe and build
+    // tables. Most plans have none, and do not allocate the lists.
+    let has_hash_join = table_references
         .joined_tables()
         .iter()
-        .map(|table| matches!(table.op, Operation::Search(_)))
-        .collect();
+        .any(|table| matches!(table.op, Operation::HashJoin(_)));
+    if has_hash_join {
+        let mut probe_pos_by_table: Vec<Option<usize>> =
+            vec![None; table_references.joined_tables().len()];
+        let mut hash_build_by_probe: Vec<Option<usize>> =
+            vec![None; table_references.joined_tables().len()];
+        for (pos, member) in best_join_order.iter().enumerate() {
+            let table = &table_references.joined_tables()[member.original_idx];
+            if let Operation::HashJoin(hash_join_op) = &table.op {
+                probe_pos_by_table[member.original_idx] = Some(pos);
+                hash_build_by_probe[member.original_idx] = Some(hash_join_op.build_table_idx);
+            }
+        }
+        let selected_build_searches: Vec<bool> = table_references
+            .joined_tables()
+            .iter()
+            .map(|table| matches!(table.op, Operation::Search(_)))
+            .collect();
 
-    // If hash-join build constraints are still evaluated later (not consumed),
-    // avoid materializing the build input to reduce redundant scans.
-    for table in table_references.joined_tables_mut().iter_mut() {
-        let Operation::HashJoin(hash_join_op) = &mut table.op else {
-            continue;
-        };
-        if !hash_join_op.materialize_build_input {
-            continue;
-        }
-        let Some(probe_pos) = best_join_order
-            .iter()
-            .position(|member| member.original_idx == hash_join_op.probe_table_idx)
-        else {
-            continue;
-        };
-        let build_table_was_prior_probe = probe_pos_by_table
-            .get(hash_join_op.build_table_idx)
-            .copied()
-            .flatten()
-            .is_some_and(|pos| pos < probe_pos);
-        if build_table_was_prior_probe {
-            continue;
-        }
-        let mut prior_mask: TableMask = best_join_order[..probe_pos]
-            .iter()
-            .map(|member| member.original_idx)
-            .try_collect()?;
-        // A hash build table is read through its probe table. Include it when
-        // checking which earlier tables can filter this build input.
-        for member in &best_join_order[..probe_pos] {
-            if let Some(build_table_idx) = hash_build_by_probe[member.original_idx] {
-                prior_mask.set(build_table_idx)?;
-            }
-        }
-        let join_key_indices: BitSet = hash_join_op
-            .join_keys
-            .iter()
-            .map(|key| key.where_clause_idx)
-            .try_collect()?;
-        let build_constraints = &constraints_per_table[hash_join_op.build_table_idx];
-        let mut has_prior_constraints = false;
-        for constraint in build_constraints.constraints.iter() {
-            if !constraint.lhs_mask.intersects(&prior_mask) {
+        // If hash-join build constraints are still evaluated later (not consumed),
+        // avoid materializing the build input to reduce redundant scans.
+        for table in table_references.joined_tables_mut().iter_mut() {
+            let Operation::HashJoin(hash_join_op) = &mut table.op else {
+                continue;
+            };
+            if !hash_join_op.materialize_build_input {
                 continue;
             }
-            if join_key_indices.get(constraint.where_clause_pos.0) {
+            let Some(probe_pos) = best_join_order
+                .iter()
+                .position(|member| member.original_idx == hash_join_op.probe_table_idx)
+            else {
+                continue;
+            };
+            let build_table_was_prior_probe = probe_pos_by_table
+                .get(hash_join_op.build_table_idx)
+                .copied()
+                .flatten()
+                .is_some_and(|pos| pos < probe_pos);
+            if build_table_was_prior_probe {
                 continue;
             }
-            has_prior_constraints = true;
-            break;
-        }
-        if !has_prior_constraints && !selected_build_searches[hash_join_op.build_table_idx] {
-            hash_join_op.materialize_build_input = false;
+            let mut prior_mask: TableMask = best_join_order[..probe_pos]
+                .iter()
+                .map(|member| member.original_idx)
+                .try_collect()?;
+            // A hash build table is read through its probe table. Include it when
+            // checking which earlier tables can filter this build input.
+            for member in &best_join_order[..probe_pos] {
+                if let Some(build_table_idx) = hash_build_by_probe[member.original_idx] {
+                    prior_mask.set(build_table_idx)?;
+                }
+            }
+            let join_key_indices: BitSet = hash_join_op
+                .join_keys
+                .iter()
+                .map(|key| key.where_clause_idx)
+                .try_collect()?;
+            let build_constraints = &constraints_per_table[hash_join_op.build_table_idx];
+            let mut has_prior_constraints = false;
+            for constraint in build_constraints.constraints.iter() {
+                if !constraint.lhs_mask.intersects(&prior_mask) {
+                    continue;
+                }
+                if join_key_indices.get(constraint.where_clause_pos.0) {
+                    continue;
+                }
+                has_prior_constraints = true;
+                break;
+            }
+            if !has_prior_constraints && !selected_build_searches[hash_join_op.build_table_idx] {
+                hash_join_op.materialize_build_input = false;
+            }
         }
     }
 
@@ -3890,7 +4082,6 @@ fn apply_table_access_plan(
 /// Build a multi-index operation for the main loop or an unmatched-right read.
 fn build_multi_index_scan_operation(
     branches: Vec<MultiIndexBranchParams>,
-    where_term_idx: usize,
     set_op: SetOperation,
     where_clause: &[WhereTerm],
     table_references: &TableReferences,
@@ -3920,14 +4111,12 @@ fn build_multi_index_scan_operation(
         planned_branches.push(MultiIndexBranch {
             index: branch.index,
             access,
-            estimated_rows: branch.estimated_rows,
             union_residuals: branch.residuals,
         });
     }
 
     Ok(Operation::MultiIndexScan(MultiIndexScanOp {
         branches: planned_branches,
-        where_term_idx,
         set_op,
     }))
 }
@@ -3945,14 +4134,14 @@ fn btree_search_operation(
     if index.is_some() {
         return Ok(Operation::Search(Search::Seek {
             index,
-            seek_def: build_seek_def_from_constraints(
+            seek_def: Box::new(build_seek_def_from_constraints(
                 constraints,
                 constraint_refs,
                 iter_dir,
                 where_clause,
                 Some(table_references),
                 Some(resolver),
-            )?,
+            )?),
         }));
     }
     turso_assert_eq!(
@@ -3970,14 +4159,14 @@ fn btree_search_operation(
     }
     Ok(Operation::Search(Search::Seek {
         index: None,
-        seek_def: build_seek_def_from_constraints(
+        seek_def: Box::new(build_seek_def_from_constraints(
             constraints,
             constraint_refs,
             iter_dir,
             where_clause,
             Some(table_references),
             Some(resolver),
-        )?,
+        )?),
     }))
 }
 
@@ -4005,7 +4194,7 @@ fn in_seek_source(in_expr: &Expr, affinity: Affinity) -> Result<InSeekSource> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn build_vtab_scan_op(
     where_clause: &mut [WhereTerm],
     table_constraints: &TableConstraints,
@@ -4267,6 +4456,7 @@ impl Optimizable for ast::Expr {
             Expr::Exists(..) => false,
             Expr::FunctionCall { .. } => false,
             Expr::FunctionCallStar { .. } => false,
+            Expr::TypedCall { .. } => false,
             // A merged USING column is NULL when all of its source columns are NULL.
             Expr::MergedColumn(_) => false,
             Expr::Id(..) => panic!("Do not call is_nonnull before Id has been rewritten as Column"),
@@ -4298,7 +4488,7 @@ impl Optimizable for ast::Expr {
                         .as_ref()
                         .is_none_or(|escape| escape.is_nonnull(properties, types))
             }
-            Expr::Literal(literal) => match literal {
+            Expr::Literal(literal) | Expr::TypedConst { value: literal, .. } => match literal {
                 ast::Literal::Numeric(_) => true,
                 ast::Literal::String(_) => true,
                 ast::Literal::Blob(_) => true,
@@ -4391,6 +4581,18 @@ impl Optimizable for ast::Expr {
                 same_for_whole_statement && args.iter().all(|arg| arg.is_constant(resolver))
             }
             Expr::FunctionCallStar { .. } => false,
+            // Like the date and time functions above, a stable function
+            // returns the same value for the whole statement.
+            Expr::TypedCall { function, args, .. } => {
+                resolver
+                    .catalog
+                    .dialect
+                    .typing()
+                    .function(*function)
+                    .volatility
+                    != Volatility::Volatile
+                    && args.iter().all(|arg| arg.is_constant(resolver))
+            }
             // A merged USING column reads table columns, so its value changes from row to row.
             Expr::MergedColumn(_) => false,
             Expr::Id(_) => true,
@@ -4414,7 +4616,7 @@ impl Optimizable for ast::Expr {
                         .as_ref()
                         .is_none_or(|escape| escape.is_constant(resolver))
             }
-            Expr::Literal(_) => true,
+            Expr::Literal(_) | Expr::TypedConst { .. } => true,
             Expr::Name(_) => false,
             Expr::NotNull(expr) => expr.is_constant(resolver),
             Expr::Parenthesized(exprs) => exprs.iter().all(|expr| expr.is_constant(resolver)),
@@ -4436,6 +4638,12 @@ impl Optimizable for ast::Expr {
     /// Returns true if the expression is a constant expression that, when evaluated as a condition, is always true or false
     fn check_always_true_or_false(&self) -> Result<Option<AlwaysTrueOrFalse>> {
         match self {
+            // The engine doesn't know the dialect's truth rules, so typed
+            // values are tested at run time.
+            // FIXME(pg-const-fold): PostgreSQL folds constant expressions of
+            // immutable functions before planning (eval_const_expressions).
+            // Typed calls are not folded.
+            Self::TypedConst { .. } | Self::TypedCall { .. } => Ok(None),
             Self::Literal(lit) => match lit {
                 ast::Literal::Numeric(b) => {
                     if let Ok(int_value) = b.parse::<i64>() {
@@ -4551,7 +4759,7 @@ fn ephemeral_index_build(
             GeneratedType::Stored { .. } | GeneratedType::NotGenerated => None,
         };
         IndexColumn {
-            name: c.name.clone().unwrap(),
+            name: c.name.clone(),
             order: SortOrder::Asc,
             nulls_order: None,
             pos_in_table: i,
@@ -4594,7 +4802,7 @@ fn ephemeral_index_build(
             let (pos, column) = btree.get_column(pk_name).ok_or_else(|| {
                 LimboError::InternalError(format!(
                     "PRIMARY KEY column {pk_name} not found in table {}",
-                    btree.name.to_ascii_lowercase()
+                    btree.name.key()
                 ))
             })?;
             if ephemeral_columns.iter().all(|c| c.pos_in_table != pos) {
@@ -4617,7 +4825,7 @@ fn ephemeral_index_build(
         where_clause: None,
     };
     let ephemeral_index = Index {
-        name: Ident::new(format!(
+        name: Ident::internal(format!(
             "ephemeral_{}_{}",
             table_reference.table.legacy_name(),
             table_reference.internal_id
@@ -4749,24 +4957,7 @@ pub fn build_seek_def_from_constraints(
         // Zero-prefix seeks are used for extremum scans over an already ordered
         // source: start at one end of the cursor and stop after the first
         // qualifying row.
-        let (start_op, end_op) = match iter_dir {
-            IterationDirection::Forwards => (SeekOp::GE { eq_only: true }, SeekOp::GT),
-            IterationDirection::Backwards => (SeekOp::LE { eq_only: true }, SeekOp::LT),
-        };
-        return Ok(SeekDef {
-            prefix: Vec::new(),
-            iter_dir,
-            start: SeekKey {
-                last_component: SeekKeyComponent::None,
-                op: start_op,
-                affinity: Affinity::Blob,
-            },
-            end: SeekKey {
-                last_component: SeekKeyComponent::None,
-                op: end_op,
-                affinity: Affinity::Blob,
-            },
-        });
+        return Ok(equality_seek_def(Vec::new(), iter_dir));
     }
     // Extract the key values and operators
     let key = constraint_refs
@@ -4789,8 +4980,7 @@ pub fn build_seek_def_from_constraints(
 /// 2. end [SeekKey], which specifies the key that we will use to terminate the index scan that follows the seek.
 ///
 /// There are some nuances to how, and which parts of, the index key can be used in the start and end [SeekKey]s,
-/// depending on the operator and iteration order. This function explains those nuances inline when dealing with
-/// each case.
+/// depending on the operator and iteration order. [range_seek_key] gives the key for each bound of the last column.
 ///
 /// But to illustrate the general idea, consider the following examples:
 ///
@@ -4803,7 +4993,7 @@ pub fn build_seek_def_from_constraints(
 ///
 /// The preceding examples are for an ascending index. The logic is similar for descending indexes, but an important distinction is that
 /// since a descending index is laid out in reverse order, the comparison operators are reversed, e.g. LT becomes GT, LE becomes GE, etc.
-/// So when you see e.g. a SeekOp::GT below for a descending index, it actually means that we are seeking the first row where the index key is LESS than the seek key.
+/// So when you see e.g. a SeekOp::GT for a descending index, it actually means that we are seeking the first row where the index key is LESS than the seek key.
 ///
 fn build_seek_def(
     iter_dir: IterationDirection,
@@ -4814,24 +5004,7 @@ fn build_seek_def(
 
     // if we searching for exact key - emit definition immediately with prefix as a full key
     if last.eq.is_some() {
-        let (start_op, end_op) = match iter_dir {
-            IterationDirection::Forwards => (SeekOp::GE { eq_only: true }, SeekOp::GT),
-            IterationDirection::Backwards => (SeekOp::LE { eq_only: true }, SeekOp::LT),
-        };
-        return Ok(SeekDef {
-            prefix: key,
-            iter_dir,
-            start: SeekKey {
-                last_component: SeekKeyComponent::None,
-                op: start_op,
-                affinity: Affinity::Blob,
-            },
-            end: SeekKey {
-                last_component: SeekKeyComponent::None,
-                op: end_op,
-                affinity: Affinity::Blob,
-            },
-        });
+        return Ok(equality_seek_def(key, iter_dir));
     }
     turso_assert!(last.lower_bound.is_some() || last.upper_bound.is_some());
 
@@ -4909,254 +5082,107 @@ fn build_seek_def(
         }
     };
 
-    // For the commented examples below, keep in mind that since a descending index is laid out in reverse order, the comparison operators are reversed, e.g. LT becomes GT, LE becomes GE, etc.
-    // Also keep in mind that index keys are compared based on the number of columns given, so for example:
-    // - if key is GT(x:10), then (x=10, y=usize::MAX) is not GT because only X is compared. (x=11, y=<any>) is GT.
-    // - if key is GT(x:10, y:20), then (x=10, y=21) is GT because both X and Y are compared.
-    // - if key is GT(x:10, y:NULL), then (x=10, y=0) is GT because NULL is always LT in index key comparisons.
-    Ok(match iter_dir {
-        IterationDirection::Forwards => {
-            let (mut start, mut end) = match last.sort_order {
-                SortOrder::Asc => {
-                    let start = match last.lower_bound {
-                        // Forwards, Asc, GT: (x=10 AND y>20)
-                        // Start key: start from the first GT(x:10, y:20)
-                        Some((ast::Operator::Greater, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::GT,
-                            affinity,
-                        },
-                        // Forwards, Asc, GE: (x=10 AND y>=20)
-                        // Start key: start from the first GE(x:10, y:20)
-                        Some((ast::Operator::GreaterEquals, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::GE { eq_only: false },
-                            affinity,
-                        },
-                        // Forwards, Asc, None, (x=10 AND y<30)
-                        // Start key: start from the first GE(x:10)
-                        None => SeekKey {
-                            last_component: SeekKeyComponent::None,
-                            op: SeekOp::GE { eq_only: false },
-                            affinity: Affinity::Blob,
-                        },
-                        Some((op, _, _)) => {
-                            crate::bail_parse_error!("build_seek_def: invalid operator: {:?}", op,)
-                        }
-                    };
-                    let end = match last.upper_bound {
-                        // Forwards, Asc, LT, (x=10 AND y<30)
-                        // End key: end at first GE(x:10, y:30)
-                        Some((ast::Operator::Less, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::GE { eq_only: false },
-                            affinity,
-                        },
-                        // Forwards, Asc, LE, (x=10 AND y<=30)
-                        // End key: end at first GT(x:10, y:30)
-                        Some((ast::Operator::LessEquals, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::GT,
-                            affinity,
-                        },
-                        // Forwards, Asc, None, (x=10 AND y>20)
-                        // End key: end at first GT(x:10)
-                        None => SeekKey {
-                            last_component: SeekKeyComponent::None,
-                            op: SeekOp::GT,
-                            affinity: Affinity::Blob,
-                        },
-                        Some((op, _, _)) => {
-                            crate::bail_parse_error!("build_seek_def: invalid operator: {:?}", op,)
-                        }
-                    };
-                    (start, end)
-                }
-                SortOrder::Desc => {
-                    let start = match last.upper_bound {
-                        // Forwards, Desc, LT: (x=10 AND y<30)
-                        // Start key: start from the first GT(x:10, y:30)
-                        Some((ast::Operator::Less, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::GT,
-                            affinity,
-                        },
-                        // Forwards, Desc, LE: (x=10 AND y<=30)
-                        // Start key: start from the first GE(x:10, y:30)
-                        Some((ast::Operator::LessEquals, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::GE { eq_only: false },
-                            affinity,
-                        },
-                        // Forwards, Desc, None: (x=10 AND y>20)
-                        // Start key: start from the first GE(x:10)
-                        None => SeekKey {
-                            last_component: SeekKeyComponent::None,
-                            op: SeekOp::GE { eq_only: false },
-                            affinity: Affinity::Blob,
-                        },
-                        Some((op, _, _)) => {
-                            crate::bail_parse_error!("build_seek_def: invalid operator: {:?}", op,)
-                        }
-                    };
-                    let end = match last.lower_bound {
-                        // Forwards, Asc, GT, (x=10 AND y>20)
-                        // End key: end at first GE(x:10, y:20)
-                        Some((ast::Operator::Greater, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::GE { eq_only: false },
-                            affinity,
-                        },
-                        // Forwards, Asc, GE, (x=10 AND y>=20)
-                        // End key: end at first GT(x:10, y:20)
-                        Some((ast::Operator::GreaterEquals, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::GT,
-                            affinity,
-                        },
-                        // Forwards, Asc, None, (x=10 AND y<30)
-                        // End key: end at first GT(x:10)
-                        None => SeekKey {
-                            last_component: SeekKeyComponent::None,
-                            op: SeekOp::GT,
-                            affinity: Affinity::Blob,
-                        },
-                        Some((op, _, _)) => {
-                            crate::bail_parse_error!("build_seek_def: invalid operator: {:?}", op,)
-                        }
-                    };
-                    (start, end)
+    // The scan starts at the bound that it reaches first: the lower bound when
+    // it reads an ascending column forwards or a descending column backwards,
+    // else the upper bound. It ends at the other bound.
+    let starts_at_lower_bound =
+        (iter_dir == IterationDirection::Forwards) == (last.sort_order == SortOrder::Asc);
+    let (start_bound, end_bound) = if starts_at_lower_bound {
+        (last.lower_bound, last.upper_bound)
+    } else {
+        (last.upper_bound, last.lower_bound)
+    };
+    let mut start = range_seek_key(start_bound, starts_at_lower_bound, iter_dir, true)?;
+    let mut end = range_seek_key(end_bound, !starts_at_lower_bound, iter_dir, false)?;
+    apply_null_boundaries(&mut start, &mut end);
+    Ok(SeekDef {
+        prefix: key,
+        iter_dir,
+        start,
+        end,
+    })
+}
+
+/// The [SeekDef] of a key that is all equalities: the scan reads the rows
+/// whose index key starts with `prefix`.
+fn equality_seek_def(prefix: Vec<SeekRangeConstraint>, iter_dir: IterationDirection) -> SeekDef {
+    let (start_op, end_op) = match iter_dir {
+        IterationDirection::Forwards => (SeekOp::GE { eq_only: true }, SeekOp::GT),
+        IterationDirection::Backwards => (SeekOp::LE { eq_only: true }, SeekOp::LT),
+    };
+    SeekDef {
+        prefix,
+        iter_dir,
+        start: SeekKey {
+            last_component: SeekKeyComponent::None,
+            op: start_op,
+            affinity: Affinity::Blob,
+        },
+        end: SeekKey {
+            last_component: SeekKeyComponent::None,
+            op: end_op,
+            affinity: Affinity::Blob,
+        },
+    }
+}
+
+/// The [SeekKey] at one end of the range of the last column of a seek key.
+/// `bound` is the lower bound of the range if `is_lower_bound`, else its upper
+/// bound. `is_start` says whether the scan starts or ends at this key.
+///
+/// The seek of the start key finds the first key in the range, and the scan
+/// stops at the first key after the range, which the end key finds. For
+/// example, a forwards scan of an ascending index on `(x, y)` with `x = 10` as
+/// the prefix gets these keys:
+///
+/// | bound     | start key       | end key         |
+/// |-----------|-----------------|-----------------|
+/// | `y > 20`  | GT (x:10, y:20) |                 |
+/// | `y >= 20` | GE (x:10, y:20) |                 |
+/// | `y < 30`  |                 | GE (x:10, y:30) |
+/// | `y <= 30` |                 | GT (x:10, y:30) |
+/// | none      | GE (x:10)       | GT (x:10)       |
+///
+/// A backwards scan uses LE and LT in place of GE and GT. A descending index
+/// keeps its keys in reverse order, so there the upper bound of a column is
+/// where a forwards scan starts, and GT finds the first key that is less than
+/// the bound value.
+fn range_seek_key(
+    bound: Option<(ast::Operator, ast::Expr, Affinity)>,
+    is_lower_bound: bool,
+    iter_dir: IterationDirection,
+    is_start: bool,
+) -> Result<SeekKey> {
+    let (last_component, includes_bound_value, affinity) = match bound {
+        Some((op, expr, affinity)) => {
+            let includes_bound_value = match (op, is_lower_bound) {
+                (ast::Operator::Greater, true) | (ast::Operator::Less, false) => false,
+                (ast::Operator::GreaterEquals, true) | (ast::Operator::LessEquals, false) => true,
+                (op, _) => {
+                    crate::bail_parse_error!("build_seek_def: invalid operator: {:?}", op)
                 }
             };
-            apply_null_boundaries(&mut start, &mut end);
-            SeekDef {
-                prefix: key,
-                iter_dir,
-                start,
-                end,
-            }
+            (SeekKeyComponent::Expr(expr), includes_bound_value, affinity)
         }
-        IterationDirection::Backwards => {
-            let (mut start, mut end) = match last.sort_order {
-                SortOrder::Asc => {
-                    let start = match last.upper_bound {
-                        // Backwards, Asc, LT: (x=10 AND y<30)
-                        // Start key: start from the first LT(x:10, y:30)
-                        Some((ast::Operator::Less, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::LT,
-                            affinity,
-                        },
-                        // Backwards, Asc, LT: (x=10 AND y<=30)
-                        // Start key: start from the first LE(x:10, y:30)
-                        Some((ast::Operator::LessEquals, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::LE { eq_only: false },
-                            affinity,
-                        },
-                        // Backwards, Asc, None: (x=10 AND y>20)
-                        // Start key: start from the first LE(x:10)
-                        None => SeekKey {
-                            last_component: SeekKeyComponent::None,
-                            op: SeekOp::LE { eq_only: false },
-                            affinity: Affinity::Blob,
-                        },
-                        Some((op, _, _)) => {
-                            crate::bail_parse_error!("build_seek_def: invalid operator: {:?}", op)
-                        }
-                    };
-                    let end = match last.lower_bound {
-                        // Backwards, Asc, GT, (x=10 AND y>20)
-                        // End key: end at first LE(x:10, y:20)
-                        Some((ast::Operator::Greater, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::LE { eq_only: false },
-                            affinity,
-                        },
-                        // Backwards, Asc, GT, (x=10 AND y>=20)
-                        // End key: end at first LT(x:10, y:20)
-                        Some((ast::Operator::GreaterEquals, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::LT,
-                            affinity,
-                        },
-                        // Backwards, Asc, None, (x=10 AND y<30)
-                        // End key: end at first LT(x:10)
-                        None => SeekKey {
-                            last_component: SeekKeyComponent::None,
-                            op: SeekOp::LT,
-                            affinity: Affinity::Blob,
-                        },
-                        Some((op, _, _)) => {
-                            crate::bail_parse_error!("build_seek_def: invalid operator: {:?}", op,)
-                        }
-                    };
-                    (start, end)
-                }
-                SortOrder::Desc => {
-                    let start = match last.lower_bound {
-                        // Backwards, Desc, LT: (x=10 AND y>20)
-                        // Start key: start from the first LT(x:10, y:20)
-                        Some((ast::Operator::Greater, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::LT,
-                            affinity,
-                        },
-                        // Backwards, Desc, LE: (x=10 AND y>=20)
-                        // Start key: start from the first LE(x:10, y:20)
-                        Some((ast::Operator::GreaterEquals, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::LE { eq_only: false },
-                            affinity,
-                        },
-                        // Backwards, Desc, LE: (x=10 AND y<30)
-                        // Start key: start from the first LE(x:10)
-                        None => SeekKey {
-                            last_component: SeekKeyComponent::None,
-                            op: SeekOp::LE { eq_only: false },
-                            affinity: Affinity::Blob,
-                        },
-                        Some((op, _, _)) => {
-                            crate::bail_parse_error!("build_seek_def: invalid operator: {:?}", op,)
-                        }
-                    };
-                    let end = match last.upper_bound {
-                        // Backwards, Desc, LT, (x=10 AND y<30)
-                        // End key: end at first LE(x:10, y:30)
-                        Some((ast::Operator::Less, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::LE { eq_only: false },
-                            affinity,
-                        },
-                        // Backwards, Desc, LT, (x=10 AND y<=30)
-                        // End key: end at first LT(x:10, y:30)
-                        Some((ast::Operator::LessEquals, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::LT,
-                            affinity,
-                        },
-                        // Backwards, Desc, LT, (x=10 AND y>20)
-                        // End key: end at first LT(x:10)
-                        None => SeekKey {
-                            last_component: SeekKeyComponent::None,
-                            op: SeekOp::LT,
-                            affinity: Affinity::Blob,
-                        },
-                        Some((op, _, _)) => {
-                            crate::bail_parse_error!("build_seek_def: invalid operator: {:?}", op,)
-                        }
-                    };
-                    (start, end)
-                }
-            };
-            apply_null_boundaries(&mut start, &mut end);
-            SeekDef {
-                prefix: key,
-                iter_dir,
-                start,
-                end,
-            }
-        }
+        // Without a bound, the key is the prefix, and the range has every key
+        // that starts with it.
+        None => (SeekKeyComponent::None, true, Affinity::Blob),
+    };
+    // The seek finds the first key in the range: a key equal to the start key
+    // only if the range includes the bound value. The scan ends at the first
+    // key after the range: a key equal to the end key only if the range does
+    // not include the bound value.
+    let op_includes_key = includes_bound_value == is_start;
+    let op = match (iter_dir, op_includes_key) {
+        (IterationDirection::Forwards, true) => SeekOp::GE { eq_only: false },
+        (IterationDirection::Forwards, false) => SeekOp::GT,
+        (IterationDirection::Backwards, true) => SeekOp::LE { eq_only: false },
+        (IterationDirection::Backwards, false) => SeekOp::LT,
+    };
+    Ok(SeekKey {
+        last_component,
+        op,
+        affinity,
     })
 }
 
@@ -5164,6 +5190,7 @@ fn build_seek_def(
 mod tests {
     use super::{where_term_rejects_null_row, Optimizable};
     use crate::ast::{self, Expr, FunctionTail, Name, TableInternalId};
+    use crate::dialect::cannot_parse::DialectThatCannotParse;
     use crate::translate::emitter::{DoubleQuotedDml, Resolver};
     use crate::{schema::Schema, DatabaseCatalog, RwLock, SymbolTable};
     use rustc_hash::FxHashMap as HashMap;
@@ -5299,7 +5326,12 @@ mod tests {
             Box::new(Expr::Literal(ast::Literal::Numeric("127".into()))),
         );
 
-        assert!(!where_term_rejects_null_row(&expr, table, None));
+        assert!(!where_term_rejects_null_row(
+            &expr,
+            table,
+            None,
+            &DialectThatCannotParse
+        ));
     }
 
     #[test]
@@ -5325,7 +5357,12 @@ mod tests {
             Box::new(Expr::Literal(ast::Literal::Numeric("1".into()))),
         );
 
-        assert!(!where_term_rejects_null_row(&expr, target_table, None));
+        assert!(!where_term_rejects_null_row(
+            &expr,
+            target_table,
+            None,
+            &DialectThatCannotParse
+        ));
     }
 
     #[test]
@@ -5354,7 +5391,12 @@ mod tests {
             Box::new(Expr::Literal(ast::Literal::Numeric("2".into()))),
         );
 
-        assert!(!where_term_rejects_null_row(&expr, table, None));
+        assert!(!where_term_rejects_null_row(
+            &expr,
+            table,
+            None,
+            &DialectThatCannotParse
+        ));
     }
 
     #[test]
@@ -5371,7 +5413,12 @@ mod tests {
             Box::new(Expr::Literal(ast::Literal::Null)),
         );
 
-        assert!(!where_term_rejects_null_row(&expr, table, None));
+        assert!(!where_term_rejects_null_row(
+            &expr,
+            table,
+            None,
+            &DialectThatCannotParse
+        ));
     }
 
     #[test]
@@ -5394,8 +5441,18 @@ mod tests {
             rhs: vec![Box::new(Expr::Literal(ast::Literal::Numeric("1".into())))],
         };
 
-        assert!(!where_term_rejects_null_row(&not_in_empty, table, None));
-        assert!(where_term_rejects_null_row(&in_value, table, None));
+        assert!(!where_term_rejects_null_row(
+            &not_in_empty,
+            table,
+            None,
+            &DialectThatCannotParse
+        ));
+        assert!(where_term_rejects_null_row(
+            &in_value,
+            table,
+            None,
+            &DialectThatCannotParse
+        ));
     }
 
     #[test]
@@ -5417,7 +5474,12 @@ mod tests {
             }),
         );
 
-        assert!(!where_term_rejects_null_row(&expr, table, None));
+        assert!(!where_term_rejects_null_row(
+            &expr,
+            table,
+            None,
+            &DialectThatCannotParse
+        ));
     }
 
     #[test]
@@ -5434,7 +5496,12 @@ mod tests {
             Box::new(Expr::Literal(ast::Literal::Numeric("5".into()))),
         );
 
-        assert!(!where_term_rejects_null_row(&expr, table, None));
+        assert!(!where_term_rejects_null_row(
+            &expr,
+            table,
+            None,
+            &DialectThatCannotParse
+        ));
     }
 
     #[test]
@@ -5451,7 +5518,12 @@ mod tests {
             Box::new(Expr::Literal(ast::Literal::Numeric("5".into()))),
         );
 
-        assert!(!where_term_rejects_null_row(&expr, table, None));
+        assert!(!where_term_rejects_null_row(
+            &expr,
+            table,
+            None,
+            &DialectThatCannotParse
+        ));
     }
 
     #[test]
@@ -5481,7 +5553,12 @@ mod tests {
             Box::new(Expr::Literal(ast::Literal::Numeric("0".into()))),
         );
 
-        assert!(!where_term_rejects_null_row(&expr, table, None));
+        assert!(!where_term_rejects_null_row(
+            &expr,
+            table,
+            None,
+            &DialectThatCannotParse
+        ));
     }
 
     #[test]
@@ -5518,7 +5595,12 @@ mod tests {
         // Any CASE can turn NULL inputs into a non-NULL result (here the ELSE
         // arm yields 0 for a NULL t.col), so no CASE term proves anything
         // about null-extended rows. Same rule as SQLite's impliesNotNullRow.
-        assert!(!where_term_rejects_null_row(&expr, table, None));
+        assert!(!where_term_rejects_null_row(
+            &expr,
+            table,
+            None,
+            &DialectThatCannotParse
+        ));
     }
 
     #[test]
@@ -5538,7 +5620,12 @@ mod tests {
             Box::new(Expr::Literal(ast::Literal::Numeric("1".into()))),
         );
 
-        assert!(!where_term_rejects_null_row(&expr, table, None));
+        assert!(!where_term_rejects_null_row(
+            &expr,
+            table,
+            None,
+            &DialectThatCannotParse
+        ));
     }
 
     #[test]
@@ -5568,7 +5655,8 @@ mod tests {
         assert!(where_term_rejects_null_row(
             &both_arms_on_table,
             table,
-            None
+            None,
+            &DialectThatCannotParse
         ));
 
         // t.a = 5 OR u.x = 5: the u arm can make the OR true on t's
@@ -5581,7 +5669,8 @@ mod tests {
         assert!(!where_term_rejects_null_row(
             &one_arm_on_other_table,
             table,
-            None
+            None,
+            &DialectThatCannotParse
         ));
     }
 
@@ -5612,7 +5701,12 @@ mod tests {
             Box::new(Expr::Literal(ast::Literal::Numeric("0".into()))),
         );
 
-        assert!(!where_term_rejects_null_row(&expr, table, None));
+        assert!(!where_term_rejects_null_row(
+            &expr,
+            table,
+            None,
+            &DialectThatCannotParse
+        ));
     }
 
     #[test]
@@ -5628,7 +5722,10 @@ mod tests {
         // input. This includes fts_match.
         for name in ["abs", "fts_match"] {
             let expr = fn_call(name, vec![col.clone()]);
-            assert!(!where_term_rejects_null_row(&expr, table, None), "{name}");
+            assert!(
+                !where_term_rejects_null_row(&expr, table, None, &DialectThatCannotParse),
+                "{name}"
+            );
         }
     }
 }

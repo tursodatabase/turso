@@ -5,16 +5,19 @@
 //! `type_of` calls it to know the type of the result, so the two always agree.
 //! Nothing is written into the expression tree.
 
+use super::binary::is_null_literal;
 use super::*;
 use crate::dialect::{
     ChosenOperator, Dialect, EngineType, FunctionChoice, OperandType, OperatorChoice,
 };
 use crate::function::Deterministic;
 use crate::schema::{OperatorArg, OperatorSignature, BINARY_OPERATORS, PREFIX_OPERATORS};
+use crate::translate::expr::binding::is_window_function_call;
 use crate::translate::expr::expr_type::{
     dialect_operand_type, same_type_def, sqlite_operand_type, type_of, without_wrappers,
     BuiltinType, ColumnCustomType, ExprType, TypeEnv,
 };
+use crate::translate::select::aggregate_call_name;
 
 /// The operators that only the dialect decides: the signatures of a custom type
 /// have none for them, so the engine runs them unless the dialect chooses a
@@ -57,7 +60,7 @@ pub(crate) fn choose_aggregate_function(
     tables: Option<&TableReferences>,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    if resolver.schema().type_registry.is_empty() {
+    if resolver.schema().type_registry().is_empty() {
         return Ok(());
     }
     let ast::Expr::FunctionCall {
@@ -95,12 +98,12 @@ pub(crate) fn read_literal_operands(
     tables: Option<&TableReferences>,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    if resolver.schema().type_registry.is_empty() {
+    if resolver.schema().type_registry().is_empty() {
         return Ok(());
     }
     let context = ExprContext::new(tables, resolver);
     let dialect = resolver.catalog.dialect.as_ref();
-    walk_expr_mut_post(expr, &mut |expr: &mut ast::Expr| -> Result<()> {
+    walk_outside_aggregates(expr, resolver, &mut |expr: &mut ast::Expr| -> Result<()> {
         let cast_to = if let ast::Expr::FunctionCall {
             name,
             args,
@@ -156,6 +159,26 @@ pub(crate) fn read_literal_operands(
     Ok(())
 }
 
+/// Walks `expr` with each sub-expression before the expression that holds it,
+/// except the parts of an aggregate or window call, which the query listed with
+/// the dialect's choices already applied.
+#[turso_macros::trace_stack]
+fn walk_outside_aggregates<F>(
+    expr: &mut ast::Expr,
+    resolver: &Resolver<'_>,
+    func: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&mut ast::Expr) -> Result<()>,
+{
+    if aggregate_call_name(expr, resolver).is_none() && !is_window_function_call(expr, resolver) {
+        for_each_child_mut(expr, &mut |child| {
+            walk_outside_aggregates(child, resolver, func)
+        })?;
+    }
+    func(expr)
+}
+
 /// Casts each result of a CASE to the type the dialect chose for the CASE.
 fn cast_case_results(
     when_then_pairs: &mut [(Box<ast::Expr>, Box<ast::Expr>)],
@@ -209,7 +232,7 @@ fn choose_function_call(
         args.iter()
             .map(|arg| arg.as_ref())
             .chain(within_group.iter().map(|sorted| sorted.expr.as_ref()))
-            .map(|arg| operand_type(arg, &env, OperandType::Unnamed))
+            .map(|arg| operand_type(arg, &env, OperandType::Null))
             .collect()
     })?;
     let FunctionChoice::Chosen(chosen) = choice else {
@@ -234,21 +257,23 @@ fn choose_function_call(
 /// Asks the dialect to choose the `=` of `lhs IN (SELECT rhs ...)`, where
 /// `rhs` is a column of the subquery and `rhs_type` its type. A string literal
 /// selected by the subquery is text, as in PostgreSQL, so it is not read as the
-/// type of `lhs`.
-pub(crate) fn check_in_subquery_operator(
+/// type of `lhs`. Returns the type that the operator casts `lhs` to, and the
+/// type that it casts `rhs` to, each None for an operand that it does not
+/// cast.
+pub(crate) fn in_subquery_operator_casts(
     lhs: &ast::Expr,
     lhs_env: &TypeEnv,
     rhs: &ast::Expr,
     rhs_env: &TypeEnv,
     rhs_type: ExprType,
     resolver: &Resolver<'_>,
-) -> Result<()> {
-    if resolver.schema().type_registry.is_empty() {
-        return Ok(());
+) -> Result<[Option<ast::Type>; 2]> {
+    if resolver.schema().type_registry().is_empty() {
+        return Ok([None, None]);
     }
     let lhs_type = type_of(lhs, lhs_env);
     if matches!(lhs_type, ExprType::Null) || matches!(rhs_type, ExprType::Null) {
-        return Ok(());
+        return Ok([None, None]);
     }
     let operand_types = || {
         let rhs_operand = match dialect_operand_type(rhs, rhs_type.clone(), rhs_env) {
@@ -267,19 +292,17 @@ pub(crate) fn check_in_subquery_operator(
         .catalog
         .dialect
         .choose_operator("=", &operand_types)?;
-    // FIXME(registered-types): Only the comparison of an expression with an
-    // expression is cast, so an operand of an IN subquery that the choice says
-    // to cast is refused. The comparison of two values has no single place
-    // that all comparisons go through yet. Once it has, the subquery's result
-    // column is cast there.
-    if let OperatorChoice::Chosen(chosen) = &choice {
-        if chosen.cast_operands.iter().any(|cast| *cast) {
-            return Err(LimboError::ParseError(format!(
-                "cannot compare type {lhs_type} with type {rhs_type}"
-            )));
-        }
-    }
-    Ok(())
+    let OperatorChoice::Chosen(chosen) = choice else {
+        return Ok([None, None]);
+    };
+    let cast_type = |operand: usize| {
+        chosen
+            .cast_operands
+            .get(operand)
+            .is_some_and(|cast| *cast)
+            .then(|| chosen.operands[operand].clone())
+    };
+    Ok([cast_type(0), cast_type(1)])
 }
 
 /// Asks the dialect to choose `operator` and records, for each string literal
@@ -336,9 +359,36 @@ fn operand_type(expr: &ast::Expr, env: &TypeEnv, null: OperandType) -> OperandTy
         return OperandType::Unnamed;
     }
     match type_of(expr, env) {
-        ExprType::Null => null,
+        ExprType::Null if is_null_literal(without_wrappers(expr)) => null,
         ty => dialect_operand_type(expr, ty, env),
     }
+}
+
+/// The types of the bound arguments `args` of a function call, as the dialect
+/// sees them.
+pub(crate) fn argument_types(
+    args: &[Box<ast::Expr>],
+    tables: Option<&TableReferences>,
+    resolver: &Resolver<'_>,
+) -> Vec<OperandType> {
+    let context = ExprContext::new(tables, resolver);
+    let env = context.type_env();
+    args.iter()
+        .map(|arg| match operand_type(arg, &env, OperandType::Null) {
+            // Only a parameter takes its type from where it is used. Another
+            // value with the engine's type ANY, such as a column of a table
+            // function, has a type that nothing declares.
+            OperandType::Untyped
+                if !matches!(
+                    super::expr_type::without_wrappers(arg),
+                    ast::Expr::Parameter(_)
+                ) =>
+            {
+                OperandType::Unnamed
+            }
+            ty => ty,
+        })
+        .collect()
 }
 
 /// The type of `expr` as the dialect sees an input of a construct that gives
@@ -546,10 +596,12 @@ fn operator_uses(expr: &mut ast::Expr) -> (Vec<&mut ast::Expr>, Vec<OperatorUse>
         | ast::Expr::Exists(_)
         | ast::Expr::FieldAccess { .. }
         | ast::Expr::FunctionCallStar { .. }
+        | ast::Expr::TypedCall { .. }
         | ast::Expr::Id(_)
         | ast::Expr::IsNull(_)
         | ast::Expr::Like { .. }
         | ast::Expr::Literal(_)
+        | ast::Expr::TypedConst { .. }
         | ast::Expr::MergedColumn(_)
         | ast::Expr::Name(_)
         | ast::Expr::NotNull(_)
@@ -768,7 +820,7 @@ fn decided_operator<'a>(
     expr: &'a ast::Expr,
     env: &TypeEnv,
 ) -> Option<(&'static str, Vec<&'a ast::Expr>)> {
-    if env.schema().type_registry.is_empty() {
+    if env.schema().type_registry().is_empty() {
         return None;
     }
     let (op, operands, known) = match expr {
@@ -893,7 +945,7 @@ impl<'a> Operand<'a> {
     /// The operand's type for an error message: `date`, `integer`, ...
     fn type_name(&self) -> String {
         match (&self.value_type, self.expr_type) {
-            (Some(ty), _) => ty.type_def.name.clone(),
+            (Some(ty), _) => ty.type_def.display_name().to_string(),
             // A value whose type is only known when the statement runs, such as
             // the result of json_extract().
             (
@@ -968,7 +1020,8 @@ fn call_for(
     let Some(function) = env.resolve_function(func, signature.args.len())? else {
         return Err(LimboError::InternalError(format!(
             "function {func} for operator {} on type {} does not exist",
-            signature.op, ty.type_def.name
+            signature.op,
+            ty.type_def.display_name()
         )));
     };
     let encode = signature
@@ -987,13 +1040,15 @@ fn call_for(
     if !function.is_deterministic() {
         return Err(LimboError::InternalError(format!(
             "operator {} on type {} must be deterministic",
-            signature.op, ty.type_def.name
+            signature.op,
+            ty.type_def.display_name()
         )));
     }
     let Some(result) = signature.result else {
         return Err(LimboError::InternalError(format!(
             "function {func} for operator {} on type {} has no result type",
-            signature.op, ty.type_def.name
+            signature.op,
+            ty.type_def.display_name()
         )));
     };
     let result = ast::Type {
@@ -1116,13 +1171,15 @@ fn emit_encode(
     if to.encode().is_none() {
         return Err(LimboError::InternalError(format!(
             "type {} has no ENCODE",
-            to.name
+            to.display_name()
         )));
     }
     let resolved = resolver
         .schema()
-        .resolve_type_unchecked(&to.name)?
-        .ok_or_else(|| LimboError::InternalError(format!("type {} does not resolve", to.name)))?;
+        .resolve_type_unchecked(to.stored_name())?
+        .ok_or_else(|| {
+            LimboError::InternalError(format!("type {} does not resolve", to.display_name()))
+        })?;
     program.emit_insn(Insn::Copy {
         src_reg: value_reg,
         dst_reg: dest_reg,

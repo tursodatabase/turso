@@ -8,6 +8,7 @@ use turso_ext::{
 };
 
 use crate::translate::collate::{CollationSeq, TextCollation};
+use crate::vdbe::array_value::MAX_DIMENSIONS;
 use crate::LimboError;
 
 pub type ContextCollationFunction = unsafe extern "C" fn(
@@ -126,7 +127,12 @@ pub enum ExtFunc {
         return_type: Option<crate::native_ext::ReturnType>,
         /// Whether a call also gets the type name of each argument, such as
         /// `boolean[]`, as one more text argument per argument, after them.
+        /// The type of a record argument has its fields:
+        /// `record("id" integer, "s" text)`.
         receives_argument_types: bool,
+        /// Whether an argument of a call can name the row of a table of the
+        /// query. The argument is then a record of the columns of the row.
+        takes_records: bool,
         /// FIXME(pg-catalog): HACK. Set only by
         /// `ExternalFunc::returning_argument_type`, for
         /// date_trunc. The index of the argument
@@ -200,6 +206,16 @@ impl ExtFunc {
         )
     }
 
+    pub fn takes_records(&self) -> bool {
+        matches!(
+            self,
+            Self::NativeScalar {
+                takes_records: true,
+                ..
+            }
+        )
+    }
+
     /// How the type of the function's result follows from its arguments.
     pub fn result_type(&self) -> ResultType {
         match self {
@@ -262,7 +278,7 @@ impl ExtFunc {
 impl ExternalFunc {
     /// `return_type` is the kind of value the function returns, when it
     /// declares one, so that the type of a call to it is known.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn new_scalar(
         name: String,
         argc: i32,
@@ -1099,6 +1115,9 @@ pub enum ScalarFunc {
     ArrayToString,
     ArrayOverlap,
     ArrayContainsAll,
+    /// `record(name1, value1, name2, value2, ...)`: a record with a field for
+    /// each name. The binder writes it for the row of a table.
+    Record,
     // Struct/Union construction and access
     StructPack,
     StructExtractFunc,
@@ -1108,6 +1127,13 @@ pub enum ScalarFunc {
     // Sequence functions
     NextVal,
     CurrVal,
+    /// currval of a name that the statement computes when it runs. The
+    /// translator makes it from a call of currval whose argument is not a
+    /// string literal. PostgreSQL looks such a name up when the statement
+    /// runs, as the current role, so the lookup needs USAGE on the namespace
+    /// that the name gives. A string literal is looked up when the statement
+    /// is analyzed.
+    CurrValOfComputedName,
     SetVal,
 }
 
@@ -1213,13 +1239,17 @@ impl Deterministic for ScalarFunc {
             | ScalarFunc::StringToArray
             | ScalarFunc::ArrayToString
             | ScalarFunc::ArrayOverlap
-            | ScalarFunc::ArrayContainsAll => true,
+            | ScalarFunc::ArrayContainsAll
+            | ScalarFunc::Record => true,
             ScalarFunc::StructPack
             | ScalarFunc::StructExtractFunc
             | ScalarFunc::UnionValueFunc
             | ScalarFunc::UnionTagFunc
             | ScalarFunc::UnionExtractFunc => true,
-            ScalarFunc::NextVal | ScalarFunc::CurrVal | ScalarFunc::SetVal => false,
+            ScalarFunc::NextVal
+            | ScalarFunc::CurrVal
+            | ScalarFunc::CurrValOfComputedName
+            | ScalarFunc::SetVal => false,
         }
     }
 }
@@ -1245,6 +1275,9 @@ impl ScalarFunc {
             | Self::UnionExtractFunc
             // An integer, or a real with the 'subsec' modifier.
             | Self::UnixEpoch
+            // A record type with the fields that the call names, which the
+            // type of the call gives.
+            | Self::Record
             // A value of whatever struct or union type it is compared with or
             // stored in, such as `pos <> struct_pack(0, 0)` on a point column.
             | Self::StructPack
@@ -1279,6 +1312,7 @@ impl ScalarFunc {
             | Self::ArrayPosition
             | Self::NextVal
             | Self::CurrVal
+            | Self::CurrValOfComputedName
             | Self::SetVal => ResultType::Declared(ReturnType::Integer),
             Self::Glob
             | Self::Like
@@ -1446,6 +1480,7 @@ impl ScalarFunc {
             | Self::ArraySlice
             | Self::StringToArray
             | Self::ArrayToString
+            | Self::Record
             | Self::StructPack
             | Self::StructExtractFunc
             | Self::UnionValueFunc
@@ -1453,6 +1488,7 @@ impl ScalarFunc {
             | Self::UnionExtractFunc
             | Self::NextVal
             | Self::CurrVal
+            | Self::CurrValOfComputedName
             | Self::SetVal => false,
             #[cfg(feature = "fs")]
             #[cfg(not(target_family = "wasm"))]
@@ -1580,13 +1616,14 @@ impl Display for ScalarFunc {
             Self::ArrayToString => "array_to_string",
             Self::ArrayOverlap => "array_overlap",
             Self::ArrayContainsAll => "array_contains_all",
+            Self::Record => "record",
             Self::StructPack => "struct_pack",
             Self::StructExtractFunc => "struct_extract",
             Self::UnionValueFunc => "union_value",
             Self::UnionTagFunc => "union_tag",
             Self::UnionExtractFunc => "union_extract",
             Self::NextVal => "nextval",
-            Self::CurrVal => "currval",
+            Self::CurrVal | Self::CurrValOfComputedName => "currval",
             Self::SetVal => "setval",
         };
         write!(f, "{str}")
@@ -1602,6 +1639,7 @@ impl ScalarFunc {
                 | Self::Array
                 | Self::ArrayElement
                 | Self::ArraySetElement
+                | Self::Record
                 | Self::StatInit
                 | Self::StatPush
                 | Self::StatGet
@@ -1741,20 +1779,20 @@ impl ScalarFunc {
             | Self::ArrayPosition
             | Self::ArrayOverlap
             | Self::ArrayContainsAll => &[2],
-            Self::ArraySlice => &[3],
+            Self::ArraySlice => &ARRAY_SLICE_ARITIES,
             Self::StringToArray => &[2, 3],
             Self::ArrayToString => &[2, 3],
             // Struct/Union functions
             // struct_pack is intentionally variable-arity: field count validation
             // happens at INSERT time when the value is stored into a typed column.
             // Standalone calls produce a generic record blob.
-            Self::StructPack => &[-1],
+            Self::StructPack | Self::Record => &[-1],
             Self::StructExtractFunc => &[2], // struct_extract(col, 'field')
             Self::UnionValueFunc => &[2],    // union_value('tag', value)
             Self::UnionTagFunc => &[1],      // union_tag(col)
             Self::UnionExtractFunc => &[2],  // union_extract(col, 'tag')
             // Sequence functions
-            Self::NextVal | Self::CurrVal => &[1],
+            Self::NextVal | Self::CurrVal | Self::CurrValOfComputedName => &[1],
             Self::SetVal => &[2, 3],
         }
     }
@@ -2348,3 +2386,14 @@ pub struct FunctionListEntry {
     pub narg: i32,               // -1 = variable
     pub deterministic: bool,
 }
+
+/// The array and a lower and an upper bound for each of up to MAX_DIMENSIONS dimensions.
+static ARRAY_SLICE_ARITIES: [i32; MAX_DIMENSIONS as usize] = {
+    let mut arities = [0; MAX_DIMENSIONS as usize];
+    let mut dimensions = 0;
+    while dimensions < arities.len() {
+        arities[dimensions] = 1 + 2 * (dimensions as i32 + 1);
+        dimensions += 1;
+    }
+    arities
+};
