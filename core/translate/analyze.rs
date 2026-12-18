@@ -155,7 +155,7 @@ fn find_index_target(
     })
 }
 
-pub fn translate_analyze(
+pub(super) fn translate_analyze(
     target_opt: Option<ast::QualifiedName>,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
