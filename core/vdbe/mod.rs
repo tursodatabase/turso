@@ -1139,6 +1139,41 @@ impl CallerRegisters {
     }
 }
 
+/// The state of the index methods of a statement: the contexts of its
+/// index-method cursors, the cursors that it closed, and where the
+/// finalization of its index methods resumes. A statement keeps it until
+/// the statement is dropped, and a reset of the statement empties it.
+#[derive(Default)]
+struct IndexMethodState {
+    /// Immutable execution/storage context captured when each index-method
+    /// cursor is first opened for this statement, by cursor ID. Empty until
+    /// the first index-method cursor opens.
+    contexts: Vec<Option<std::sync::Arc<crate::index_method::IndexMethodContext>>>,
+    /// Index-method cursors explicitly closed by bytecode after their
+    /// statement work was prepared (CREATE INDEX closes its backfill cursor
+    /// this way). Retain them until commit/rollback decides whether prepared
+    /// in-memory state may be published.
+    closed_cursors: Vec<(
+        Box<dyn crate::index_method::IndexMethodCursor>,
+        std::sync::Arc<crate::index_method::IndexMethodContext>,
+    )>,
+    /// Resumption coordinates for statement-level index-method finalization.
+    finalize_cursor: usize,
+    finalize_subprogram_keys: Option<Vec<usize>>,
+    finalize_subprogram: usize,
+    finalized: bool,
+}
+
+impl IndexMethodState {
+    /// Makes the next finalization start from the first cursor.
+    fn restart_finalization(&mut self) {
+        self.finalize_cursor = 0;
+        self.finalize_subprogram_keys = None;
+        self.finalize_subprogram = 0;
+        self.finalized = false;
+    }
+}
+
 pub struct ProgramState {
     /// Instructions left before the next interrupt/progress check of
     /// normal_step; reloaded with `check_interval` each time it reaches zero.
@@ -1166,23 +1201,10 @@ pub struct ProgramState {
     /// cursors have no database id. Most statements have one cursor, which
     /// the list keeps inline with no allocation, in the size of a Vec.
     cursor_databases: SmallVec<[Option<usize>; 1]>,
-    /// Immutable execution/storage context captured when each index-method
-    /// cursor is first opened for this statement. Empty until the first
-    /// index-method cursor opens, because most programs have none.
-    index_method_contexts: Vec<Option<std::sync::Arc<crate::index_method::IndexMethodContext>>>,
-    /// Index-method cursors explicitly closed by bytecode after their
-    /// statement work was prepared (CREATE INDEX closes its backfill cursor
-    /// this way). Retain them until commit/rollback decides whether prepared
-    /// in-memory state may be published.
-    closed_index_method_cursors: Vec<(
-        Box<dyn crate::index_method::IndexMethodCursor>,
-        std::sync::Arc<crate::index_method::IndexMethodContext>,
-    )>,
-    /// Resumption coordinates for statement-level index-method finalization.
-    index_method_finalize_cursor: usize,
-    index_method_finalize_subprogram_keys: Option<Vec<usize>>,
-    index_method_finalize_subprogram: usize,
-    index_methods_finalized: bool,
+    /// The state of the index methods of the statement. None until the
+    /// first index-method cursor opens or the statement finalizes its index
+    /// methods, because most programs have none.
+    index_methods: Option<Box<IndexMethodState>>,
     /// The sequence counter of each cursor. Empty until a Sequence or
     /// SequenceTest instruction reads one, because most programs have none.
     cursor_seqs: Vec<i64>,
@@ -1408,12 +1430,7 @@ impl ProgramState {
             pc: 0,
             cursors,
             cursor_databases,
-            index_method_contexts: Vec::new(),
-            closed_index_method_cursors: Vec::new(),
-            index_method_finalize_cursor: 0,
-            index_method_finalize_subprogram_keys: None,
-            index_method_finalize_subprogram: 0,
-            index_methods_finalized: false,
+            index_methods: None,
             cursor_seqs: Vec::new(),
             registers,
             caller: None,
@@ -1591,8 +1608,10 @@ impl ProgramState {
         if let Some(max_cursors) = max_cursors {
             self.cursors.resize_with(max_cursors, || None);
             self.cursor_databases.resize(max_cursors, None);
-            if !self.index_method_contexts.is_empty() {
-                self.index_method_contexts.resize_with(max_cursors, || None);
+            if let Some(index_methods) = self.index_methods.as_deref_mut() {
+                if !index_methods.contexts.is_empty() {
+                    index_methods.contexts.resize_with(max_cursors, || None);
+                }
             }
             if !self.cursor_seqs.is_empty() {
                 self.cursor_seqs.resize(max_cursors, 0);
@@ -1610,8 +1629,9 @@ impl ProgramState {
         self.cursor_databases.fill(None);
         for (cursor_id, cursor) in self.cursors.iter_mut().enumerate() {
             let context = self
-                .index_method_contexts
-                .get_mut(cursor_id)
+                .index_methods
+                .as_deref_mut()
+                .and_then(|index_methods| index_methods.contexts.get_mut(cursor_id))
                 .and_then(Option::take);
             if let (Some(Cursor::IndexMethod(cursor)), Some(context)) =
                 (cursor.as_mut(), context.as_ref())
@@ -1626,16 +1646,12 @@ impl ProgramState {
                 _ => {}
             }
         }
-        if !self.closed_index_method_cursors.is_empty() {
-            // for performance reasons
-            for (mut cursor, context) in self.closed_index_method_cursors.drain(..) {
+        if let Some(index_methods) = self.index_methods.as_deref_mut() {
+            for (mut cursor, context) in index_methods.closed_cursors.drain(..) {
                 cursor.close(&context);
             }
+            index_methods.restart_finalization();
         }
-        self.index_method_finalize_cursor = 0;
-        self.index_method_finalize_subprogram_keys = None;
-        self.index_method_finalize_subprogram = 0;
-        self.index_methods_finalized = false;
         self.registers.clear(..);
         self.last_compare = None;
         self.deferred_seeks.iter_mut().for_each(|s| *s = None);
@@ -1743,7 +1759,9 @@ impl ProgramState {
         &self,
         cursor_id: CursorID,
     ) -> Option<&std::sync::Arc<crate::index_method::IndexMethodContext>> {
-        self.index_method_contexts
+        self.index_methods
+            .as_deref()?
+            .contexts
             .get(cursor_id)
             .and_then(Option::as_ref)
     }
@@ -1754,7 +1772,9 @@ impl ProgramState {
         &mut self,
         cursor_id: CursorID,
     ) -> Option<std::sync::Arc<crate::index_method::IndexMethodContext>> {
-        self.index_method_contexts
+        self.index_methods
+            .as_deref_mut()?
+            .contexts
             .get_mut(cursor_id)
             .and_then(Option::take)
     }
@@ -1766,11 +1786,18 @@ impl ProgramState {
         cursor_id: CursorID,
         context: std::sync::Arc<crate::index_method::IndexMethodContext>,
     ) {
-        if self.index_method_contexts.is_empty() {
-            self.index_method_contexts
-                .resize_with(self.cursors.len(), || None);
+        let cursor_count = self.cursors.len();
+        let contexts = &mut self.index_methods_mut().contexts;
+        if contexts.is_empty() {
+            contexts.resize_with(cursor_count, || None);
         }
-        self.index_method_contexts[cursor_id] = Some(context);
+        contexts[cursor_id] = Some(context);
+    }
+
+    /// The state of the index methods of the statement. Makes it if the
+    /// statement has none.
+    fn index_methods_mut(&mut self) -> &mut IndexMethodState {
+        self.index_methods.get_or_insert_with(Box::default)
     }
 
     /// Removes this statement from the connection's counts of reading and
