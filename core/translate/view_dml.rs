@@ -922,6 +922,7 @@ pub(super) fn compile(
     // As in SQLite, the statement writes the database of the view, also
     // when its triggers write other databases.
     program.begin_write_on_database(namespace.database_id, resolver)?;
+    let has_returning = matches!(returning, Ok(Some(_)));
     match rows {
         ViewRows::Insert(insert) => compile_insert(
             program,
@@ -946,7 +947,16 @@ pub(super) fn compile(
             update,
             returning,
         ),
-    }
+    }?;
+    // The statement writes no row itself, and a view has no constraint, so
+    // only RETURNING can make it abort after a trigger wrote a row, as for a
+    // table (see stmt_journal.rs). A trigger body or a function that can
+    // abort marks the program when it is emitted. Without these, a statement
+    // in a transaction keeps the rows that its triggers wrote before an
+    // error, as in SQLite (usesStmtJournal = isMultiWrite && mayAbort).
+    program.set_multi_write(true);
+    program.set_may_abort(has_returning);
+    Ok(())
 }
 
 /// Compiles `INSERT INTO view ...`: for each row of the source, the values
