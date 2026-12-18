@@ -55,6 +55,9 @@ mod builtin_catalog;
 mod builtin_rows;
 #[cfg(test)]
 mod cell;
+// The generated file has one constant per line, which rustfmt would split.
+#[rustfmt::skip]
+pub mod errcodes;
 mod float_out;
 mod pinned;
 mod text_out;
@@ -69,6 +72,13 @@ pub use text_out::push_array;
 
 /// The oid of the schema pg_catalog in `pg_namespace`.
 pub const PG_CATALOG_NAMESPACE: Oid = 11;
+
+/// The oid of the built-in row of `pg_database` that the ports read for the
+/// database of a session (`MyDatabaseId` of PostgreSQL). It is the row of
+/// `postgres`, the database that `initdb` makes for connections. The table
+/// `pg_database` of the frontend does not show this row: it shows a row of
+/// its own, with another oid and another locale.
+pub const MY_DATABASE_ID: Oid = 5;
 
 /// Whether the object with the oid `oid` in the catalog with the oid
 /// `catalog` is pinned: PostgreSQL refuses to drop it, because the system
@@ -130,6 +140,19 @@ mod tests {
         assert!(
             expected == include_str!("generated.rs"),
             "src/generated.rs is out of date: run `cargo run -p turso_pg_catalog_gen`"
+        );
+    }
+
+    #[test]
+    fn the_error_codes_are_what_the_generator_writes() {
+        let expected = turso_pg_catalog_gen::errcodes::generate(
+            include_str!("../upstream/errcodes.txt"),
+            include_str!("../raised-errcodes.txt"),
+        )
+        .unwrap();
+        assert!(
+            expected == include_str!("errcodes.rs"),
+            "src/errcodes.rs is out of date: run `cargo run -p turso_pg_catalog_gen`"
         );
     }
 
@@ -348,8 +371,8 @@ mod tests {
     fn a_catalog_has_the_sql_of_a_sqlite_table() {
         assert_eq!(
             PgCast::CREATE_SQL,
-            "CREATE TABLE pg_cast(oid INTEGER PRIMARY KEY, castsource INTEGER NOT NULL, \
-             casttarget INTEGER NOT NULL, castfunc INTEGER NOT NULL, \
+            "CREATE TABLE pg_cast(oid oid PRIMARY KEY, castsource oid NOT NULL, \
+             casttarget oid NOT NULL, castfunc oid NOT NULL, \
              castcontext \"char\" NOT NULL, castmethod \"char\" NOT NULL) STRICT"
         );
         assert_eq!(
@@ -364,15 +387,11 @@ mod tests {
                 "CREATE INDEX pg_depend_reference_index ON pg_depend(refclassid, refobjid, refobjsubid)",
             ]
         );
-        assert!(
-            PgDepend::CREATE_SQL.starts_with("CREATE TABLE pg_depend(classid INTEGER NOT NULL,")
-        );
-        // pg_proc keeps the unique index on its name and argument types.
+        assert!(PgDepend::CREATE_SQL.starts_with("CREATE TABLE pg_depend(classid oid NOT NULL,"));
+        // pg_proc has the unique index on its name and argument types.
         assert_eq!(
             PgProc::INDEX_SQL,
-            [
-                "CREATE UNIQUE INDEX pg_proc_proname_args_nsp_index ON pg_proc(proname, proargtypes, pronamespace)"
-            ]
+            ["CREATE UNIQUE INDEX pg_proc_proname_args_nsp_index ON pg_proc(proname, proargtypes, pronamespace)"]
         );
     }
 
@@ -446,36 +465,25 @@ mod tests {
         }
     }
 
-    /// A built-in row has one value for each column of `CREATE_SQL`, and the
-    /// rowid of a row finds it.
+    /// A built-in row has one value for each column of `CREATE_SQL`, and a
+    /// catalog whose key is its `oid` has its rows in oid order.
     #[test]
-    fn each_builtin_row_fits_the_table_and_find_returns_it() {
+    fn each_builtin_row_fits_the_table() {
         let mut oid_catalogs = 0;
         for table in &BUILTIN_CATALOGS {
             let columns = column_names(table.create_sql);
-            let oid_is_rowid = table.create_sql.contains("(oid INTEGER PRIMARY KEY,");
-            if oid_is_rowid {
+            let oid_is_key = columns[0] == "oid" && table.rows.key_columns() == [0];
+            if oid_is_key {
                 oid_catalogs += 1;
-                assert_eq!(columns[0], "oid");
             }
             let mut previous_oid = None;
             for (index, row) in catalog_rows(table).iter().enumerate() {
                 assert_eq!(row.len(), columns.len(), "{} row {index}", table.name);
-                let rowid = if oid_is_rowid {
+                if oid_is_key {
                     let oid = row[0].as_int().unwrap();
                     assert!(previous_oid < Some(oid), "{} is in oid order", table.name);
                     previous_oid = Some(oid);
-                    oid
-                } else {
-                    index as i64 + 1
-                };
-                assert_eq!(table.rows.find(rowid), Some(index), "{}", table.name);
-            }
-            assert_eq!(table.rows.find(0), None, "{}", table.name);
-            assert_eq!(table.rows.find(-1), None, "{}", table.name);
-            if !oid_is_rowid {
-                let after_last = table.rows.len() as i64 + 1;
-                assert_eq!(table.rows.find(after_last), None, "{}", table.name);
+                }
             }
         }
         assert_eq!(oid_catalogs, 42);
@@ -532,10 +540,10 @@ mod tests {
     #[test]
     fn known_builtin_rows_have_their_values() {
         let table = |name: &str| BUILTIN_CATALOGS.iter().find(|t| t.name == name).unwrap();
-        let row = |name: &str, rowid: i64| {
+        let row = |name: &str, oid: i64| {
             let table = table(name);
             let mut row = Vec::new();
-            table.rows.row(table.rows.find(rowid).unwrap(), &mut row);
+            table.rows.row(table.rows.key_range(&[oid]).start, &mut row);
             row
         };
         let text = |text: &str| Cell::text(text);

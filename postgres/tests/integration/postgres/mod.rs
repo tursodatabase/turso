@@ -1,8 +1,11 @@
 mod alter_table_add_constraint;
+mod attrdefs;
 mod catalog;
 mod classes;
 mod copy;
 mod cross_schema_foreign_keys;
+mod default_constraint_names;
+mod depends;
 mod descriptions;
 mod dialect;
 mod domain;

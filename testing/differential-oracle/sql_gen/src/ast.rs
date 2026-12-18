@@ -27,6 +27,8 @@ pub enum Stmt {
     CreateIndex(CreateIndexStmt),
     DropIndex(DropIndexStmt),
     PragmaForeignKeyList(PragmaForeignKeyListStmt),
+    /// `PRAGMA defer_foreign_keys`: read the flag (`None`) or set it.
+    PragmaDeferForeignKeys(Option<bool>),
     CreateTrigger(CreateTriggerStmt),
     DropTrigger(DropTriggerStmt),
     Begin,
@@ -56,6 +58,11 @@ impl fmt::Display for Stmt {
             Stmt::CreateIndex(s) => write!(f, "{s}"),
             Stmt::DropIndex(s) => write!(f, "{s}"),
             Stmt::PragmaForeignKeyList(s) => write!(f, "{s}"),
+            Stmt::PragmaDeferForeignKeys(None) => write!(f, "PRAGMA defer_foreign_keys"),
+            Stmt::PragmaDeferForeignKeys(Some(on)) => {
+                let value = if *on { "ON" } else { "OFF" };
+                write!(f, "PRAGMA defer_foreign_keys = {value}")
+            }
             Stmt::CreateTrigger(s) => write!(f, "{s}"),
             Stmt::DropTrigger(s) => write!(f, "{s}"),
             Stmt::Begin => write!(f, "BEGIN"),
@@ -95,6 +102,7 @@ impl Stmt {
             | Stmt::CreateIndex(_)
             | Stmt::DropIndex(_)
             | Stmt::PragmaForeignKeyList(_)
+            | Stmt::PragmaDeferForeignKeys(_)
             | Stmt::CreateTrigger(_)
             | Stmt::DropTrigger(_)
             | Stmt::Begin
@@ -136,6 +144,7 @@ impl Stmt {
             | Stmt::CreateIndex(_)
             | Stmt::DropIndex(_)
             | Stmt::PragmaForeignKeyList(_)
+            | Stmt::PragmaDeferForeignKeys(_)
             | Stmt::CreateTrigger(_)
             | Stmt::DropTrigger(_)
             | Stmt::Begin

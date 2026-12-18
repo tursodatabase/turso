@@ -6,7 +6,7 @@ use super::operator_function::{evaluate, operator_arity, register_functions, Ste
 use crate::error::{division_by_zero, sqlstate_error};
 use std::sync::Arc;
 use turso_core::{LimboError, Numeric, OpenOptions, Result, Value};
-use turso_pg_parser::sqlstate::SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE;
+use turso_pg_catalog::errcodes::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FloatType {
@@ -210,7 +210,7 @@ float_arithmetic!(f64, float8_pl, float8_mi, float8_mul, float8_div);
 
 fn float_overflow_error() -> LimboError {
     sqlstate_error(
-        SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+        ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
         "value out of range: overflow",
         None,
     )
@@ -218,7 +218,7 @@ fn float_overflow_error() -> LimboError {
 
 fn float_underflow_error() -> LimboError {
     sqlstate_error(
-        SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+        ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
         "value out of range: underflow",
         None,
     )

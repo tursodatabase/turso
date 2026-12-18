@@ -6,7 +6,7 @@ use crate::error::sqlstate_error;
 use turso_core::ast;
 use turso_core::types::{Conversion, Order, TextInput, Type};
 use turso_core::{Numeric, Result, Value};
-use turso_pg_parser::sqlstate::SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE;
+use turso_pg_catalog::errcodes::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE;
 
 /// PostgreSQL's oid: a number from 0 to 4294967295, stored as that integer.
 #[derive(Debug)]
@@ -64,7 +64,7 @@ pub(crate) fn check_oid_range(value: &Value) -> Result<Value> {
     match value {
         Value::Numeric(Numeric::Integer(0..=0xFFFF_FFFF)) => Ok(value.clone()),
         Value::Numeric(Numeric::Integer(_)) => Err(sqlstate_error(
-            SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+            ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
             "OID out of range",
             None,
         )),

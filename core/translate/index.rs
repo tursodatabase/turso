@@ -543,6 +543,7 @@ pub(crate) fn emit_refill_index(
             indexed: None,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
         }],
         vec![],
     );
@@ -782,12 +783,9 @@ pub(crate) fn emit_refill_index(
                 for i in 0..columns.len() {
                     program.emit_column_or_rowid(pseudo_cursor_id, i, key_start + i);
                 }
-                let mut info = ConstraintInfo::unique_index(
-                    tbl,
-                    idx,
-                    (key_start..key_start + columns.len()).collect(),
-                );
-                emit_constraint_values_output(program, resolver, tbl, &mut info)?;
+                let mut info =
+                    ConstraintInfo::unique_index(tbl, idx, key_start..key_start + columns.len());
+                emit_constraint_values_output(program, resolver, tbl, &mut info, &[])?;
                 Some(Box::new(info))
             } else {
                 None
@@ -796,7 +794,7 @@ pub(crate) fn emit_refill_index(
                 constraint_info,
                 err_code: SQLITE_CONSTRAINT_UNIQUE,
                 description: format_unique_violation_desc(tbl, idx),
-                on_error: None,
+                on_error: crate::vdbe::insn::HaltAction::ABORT,
                 description_reg: None,
             });
             program.preassign_label_to_next_insn(label_after_sorter_compare);

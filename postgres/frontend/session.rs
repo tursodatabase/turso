@@ -31,17 +31,17 @@ use turso_core::{
     Connection, IOResult, LimboError, Qualifier, RemovalScope, Result, Statement, StepResult, Value,
 };
 use turso_core::{DependentObject, NamespaceId, NamespaceRef};
+use turso_pg_catalog::errcodes::{
+    ERRCODE_ACTIVE_SQL_TRANSACTION, ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
+    ERRCODE_DUPLICATE_SCHEMA, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE,
+    ERRCODE_INTERNAL_ERROR, ERRCODE_INVALID_NAME, ERRCODE_INVALID_PARAMETER_VALUE,
+    ERRCODE_INVALID_SCHEMA_NAME, ERRCODE_IO_ERROR, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+    ERRCODE_RESERVED_NAME, ERRCODE_UNDEFINED_FILE, ERRCODE_UNDEFINED_OBJECT,
+    ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
+};
 use turso_pg_parser::cmdtag::CommandTag;
 use turso_pg_parser::foreign_key_tables;
 use turso_pg_parser::prepared::{PgExecuteStmt, PgPrepareStmt};
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_ACTIVE_SQL_TRANSACTION, SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
-    SQLSTATE_DUPLICATE_SCHEMA, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
-    SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_NAME, SQLSTATE_INVALID_PARAMETER_VALUE,
-    SQLSTATE_INVALID_SCHEMA_NAME, SQLSTATE_IO_ERROR, SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE,
-    SQLSTATE_RESERVED_NAME, SQLSTATE_UNDEFINED_FILE, SQLSTATE_UNDEFINED_OBJECT,
-    SQLSTATE_UNDEFINED_TABLE, SQLSTATE_WRONG_OBJECT_TYPE,
-};
 use turso_pg_parser::translator::{
     check_enum_labels, create_table_if_not_exists_name, execution_takes_snapshot, frontend_stmt,
     is_drop_matview, is_information_schema_view, is_tx_exit_stmt, set_transaction_access_mode,
@@ -114,7 +114,13 @@ pub fn open_database_with_typing(
         Some(vfs) => turso_core::Database::io_for_vfs(vfs)?,
         None => turso_core::Database::io_for_path(path)?,
     };
-    let db = open_with_typing(io.clone(), path, flags, opts, typing)?;
+    let db = open_with_dialect(
+        io.clone(),
+        path,
+        flags,
+        opts,
+        PostgresDialect::with_typing(typing),
+    )?;
     Ok((io, db))
 }
 
@@ -126,15 +132,15 @@ pub fn open_database_with_io(
     flags: turso_core::OpenFlags,
     opts: turso_core::DatabaseOpts,
 ) -> crate::Result<Arc<turso_core::Database>> {
-    open_with_typing(io, path, flags, opts, TypingMode::default())
+    open_with_dialect(io, path, flags, opts, PostgresDialect::default())
 }
 
-fn open_with_typing(
+pub(crate) fn open_with_dialect(
     io: Arc<dyn turso_core::IO>,
     path: &str,
     flags: turso_core::OpenFlags,
     opts: turso_core::DatabaseOpts,
-    typing: TypingMode,
+    dialect: impl Dialect,
 ) -> crate::Result<Arc<turso_core::Database>> {
     let is_empty =
         turso_core::is_memory_like(path) || io.open_file(path, flags, true)?.size()? == 0;
@@ -143,7 +149,7 @@ fn open_with_typing(
     }
     let file = io.open_file(path, flags, true)?;
     let db_file = Arc::new(turso_core::storage::database::DatabaseFile::new(file));
-    let options = turso_core::OpenOptions::new(Arc::new(PostgresDialect::with_typing(typing)))
+    let options = turso_core::OpenOptions::new(Arc::new(dialect))
         .storage(db_file)
         .flags(flags)
         .db_opts(opts.with_mvcc(true));
@@ -233,6 +239,24 @@ impl PgConnection {
         } else {
             TransactionState::Idle
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn analyze(
+        &self,
+        sql: &str,
+    ) -> crate::Result<(Vec<Option<turso_core::ast::DialectType>>, usize)> {
+        let Translation::Translated(stmt) = translate_statement(&self.inner, sql)? else {
+            return Err(crate::error::not_supported("analysis of a frontend command").into());
+        };
+        let translated = stmt.translated;
+        let turso_core::ast::Cmd::Stmt(query) = translated.cmd else {
+            return Err(crate::error::not_supported("analysis of EXPLAIN").into());
+        };
+        if !translated.prereqs.is_empty() || !translated.postreqs.is_empty() {
+            return Err(crate::error::not_supported("analysis of a multi-step command").into());
+        }
+        Ok(self.inner().analyze_query(query).map_err(schema_error)?)
     }
 
     pub fn prepare(&self, sql: impl AsRef<str>) -> crate::Result<crate::Statement> {
@@ -363,7 +387,7 @@ pub(crate) fn refuse_tables_in_no_schema(conn: &Arc<Connection>) -> Result<()> {
         }) || schema.views(turso_core::NamespaceId::ROOT).next().is_some();
     if has_tables_in_no_schema {
         return Err(sqlstate_error(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            ERRCODE_FEATURE_NOT_SUPPORTED,
             "the database keeps its tables in no schema, as an earlier version of tursopg or \
              SQLite made it; this version does not open it",
             None,
@@ -380,7 +404,7 @@ fn apply_tx_access_mode(
     if !read_only && conn.is_tx_read_only() {
         if tx.inside_savepoint() {
             return Err(sqlstate_error(
-                SQLSTATE_ACTIVE_SQL_TRANSACTION,
+                ERRCODE_ACTIVE_SQL_TRANSACTION,
                 "cannot set transaction read-write mode inside a read-only transaction",
                 None,
             )
@@ -388,7 +412,7 @@ fn apply_tx_access_mode(
         }
         if tx.query_started() {
             return Err(sqlstate_error(
-                SQLSTATE_ACTIVE_SQL_TRANSACTION,
+                ERRCODE_ACTIVE_SQL_TRANSACTION,
                 "transaction read-write mode must be set before any query",
                 None,
             )
@@ -661,7 +685,7 @@ fn translate_statement<'a>(
             .unwrap_or(false);
         if has_generated {
             return Err(sqlstate_error(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 format!(
                     "positional INSERT into table \"{table}\" with generated columns \
                      requires an explicit column list"
@@ -674,9 +698,24 @@ fn translate_statement<'a>(
     let conn_for_functions = Arc::clone(&pg_conn.conn);
     let conn_for_types = Arc::clone(&pg_conn.conn);
     let conn_for_constraints = Arc::clone(&pg_conn.conn);
-    // The translator can ask about several constraint names. pg_constraint does
-    // not change during the translation, so the session reads it only once.
-    let constraint_rows = std::cell::OnceCell::new();
+    // CREATE TABLE and ALTER TABLE ADD CONSTRAINT choose or check constraint
+    // names in the schema of their table. A new table is in the schema that
+    // the statement creates it in. The statement fails later for a table that
+    // does not exist.
+    let constraint_namespace = created_table(&pg_conn.conn, &parse_result)
+        .map(|(namespace, _)| namespace)
+        .or_else(|| {
+            let (schema, table) = turso_pg_parser::alter_table_add_table(&parse_result)?;
+            table_namespace(&pg_conn.conn, schema.as_deref(), &table)
+        });
+    // pg_constraint lists the constraints of the main database only.
+    let constraint_names = constraint_namespace
+        .as_ref()
+        .filter(|namespace| namespace.database_id() == turso_core::MAIN_DB_ID)
+        .map(|namespace| {
+            catalog::constraint_names(&pg_conn.conn.current_schema(), namespace.target.id)
+        })
+        .unwrap_or_default();
     let translator = PostgreSQLTranslator::new()
         .with_source_text(&sql)
         .with_type_resolver(move |schema, name, resolution| {
@@ -689,8 +728,18 @@ fn translate_statement<'a>(
         .with_type_modifier_check(crate::pg_type::check_written_modifiers)
         .with_internal_function_check(crate::procs::is_internal_name)
         .with_existing_generated_columns(existing_generated)
-        .with_constraint_name_check(move |schema, table, name| {
-            constraint_name_use(&conn_for_constraints, &constraint_rows, schema, table, name)
+        .with_constraint_name_check(move |_, table, name| {
+            constraint_namespace
+                .as_ref()
+                .map_or_else(NameUse::default, |namespace| {
+                    constraint_name_use(
+                        &conn_for_constraints,
+                        namespace,
+                        &constraint_names,
+                        table,
+                        name,
+                    )
+                })
         })
         .with_repeated_unique_column_check();
     let translated = translator
@@ -700,23 +749,11 @@ fn translate_statement<'a>(
         &pg_conn.conn,
         &translated.catalog_qualified_calls,
     )?;
-    let type_splices = translator.type_name_splices();
-    let sql = splice_type_keys(sql, &type_splices)?;
-    let sql = match &translated.chosen_constraint_name {
-        Some((location, name)) => {
-            // Both offsets are in the text before the type keys go in. ALTER
-            // TABLE has one subcommand, so each type name is in the added
-            // constraint, after its offset, and the keys did not move it.
-            turso_core::turso_assert!(
-                type_splices.iter().all(|(splice, _)| splice > location),
-                "the type names of ADD CONSTRAINT come after the constraint"
-            );
-            Cow::Owned(turso_pg_parser::name_added_constraint(
-                &sql, *location, name,
-            ))
-        }
-        None => sql,
-    };
+    let sql = splice_names(
+        sql,
+        &translator.type_name_splices(),
+        &translated.chosen_constraint_names,
+    )?;
     let sql = write_out_renamed_serial_columns(&pg_conn.conn, sql, &translated.serial_sequences)?;
     reject_catalog_dml(translated.cmd.stmt())?;
     reject_catalog_ddl(translated.cmd.stmt())?;
@@ -726,11 +763,11 @@ fn translate_statement<'a>(
     } = translated.cmd.stmt()
     {
         if let Some(reason) = unsupported_alter_enum(&sql, position.is_some()) {
-            return Err(sqlstate_error(SQLSTATE_FEATURE_NOT_SUPPORTED, reason, None));
+            return Err(sqlstate_error(ERRCODE_FEATURE_NOT_SUPPORTED, reason, None));
         }
         if !pg_conn.conn.get_auto_commit() {
             return Err(sqlstate_error(
-                SQLSTATE_ACTIVE_SQL_TRANSACTION,
+                ERRCODE_ACTIVE_SQL_TRANSACTION,
                 "ALTER TYPE ... ADD cannot run inside a transaction block",
                 None,
             ));
@@ -1879,7 +1916,7 @@ fn name_foreign_key_tables<'a>(
             }
             Some("pg_catalog") => {
                 return Err(sqlstate_error(
-                    SQLSTATE_UNDEFINED_TABLE,
+                    ERRCODE_UNDEFINED_TABLE,
                     format!("relation \"pg_catalog.{name}\" does not exist"),
                     None,
                 ))
@@ -1889,7 +1926,7 @@ fn name_foreign_key_tables<'a>(
             }
             Some("information_schema") => {
                 return Err(sqlstate_error(
-                    SQLSTATE_UNDEFINED_TABLE,
+                    ERRCODE_UNDEFINED_TABLE,
                     format!("relation \"information_schema.{name}\" does not exist"),
                     None,
                 ))
@@ -1939,7 +1976,7 @@ fn refuse_sequences_in_write_from(
             .unwrap_or(false);
         if is_sequence {
             return Err(sqlstate_error(
-                SQLSTATE_WRONG_OBJECT_TYPE,
+                ERRCODE_WRONG_OBJECT_TYPE,
                 format!("cannot lock rows in sequence \"{name}\""),
                 None,
             ));
@@ -2057,7 +2094,7 @@ fn foreign_key_table_namespace(
         .find(is_in_main)
         .ok_or_else(|| {
             sqlstate_error(
-                SQLSTATE_UNDEFINED_TABLE,
+                ERRCODE_UNDEFINED_TABLE,
                 format!("relation \"{name}\" does not exist"),
                 None,
             )
@@ -2075,7 +2112,7 @@ fn catalog_namespace(conn: &Connection) -> Qualifier {
 /// The error for a foreign key to `name`, a view of information_schema.
 fn information_schema_view_error(name: &str) -> LimboError {
     sqlstate_error(
-        SQLSTATE_WRONG_OBJECT_TYPE,
+        ERRCODE_WRONG_OBJECT_TYPE,
         format!("referenced relation \"{name}\" is not a table"),
         None,
     )
@@ -2123,7 +2160,7 @@ fn create_table_schema_from_search_path(
 /// a schema, when the search path has no schema to create it in.
 fn no_schema_to_create_in() -> LimboError {
     sqlstate_error(
-        SQLSTATE_INVALID_SCHEMA_NAME,
+        ERRCODE_INVALID_SCHEMA_NAME,
         "no schema has been selected to create in",
         None,
     )
@@ -2155,39 +2192,27 @@ fn schema_has_relation(conn: &Arc<Connection>, schema: &str, name: &str) -> bool
         })
 }
 
-/// What the schema of table `table` uses `name` for: the name of a relation, of
-/// a constraint, or of a constraint of `table` itself. PostgreSQL refuses a
-/// constraint name that ALTER TABLE ADD CONSTRAINT gives if the name is already
-/// in use. If the statement gives no name, PostgreSQL chooses a free name.
-/// `constraint_rows` keeps the rows of pg_constraint after the first read.
+/// What `namespace`, the schema of table `table`, uses `name` for: the name of
+/// a relation, of a constraint, or of a constraint of `table` itself.
+/// `constraint_names` has the names of the constraints of the schema.
+/// PostgreSQL refuses a constraint name that ALTER TABLE ADD CONSTRAINT gives
+/// if the name is already in use. If a statement gives no name, PostgreSQL
+/// chooses a free name.
 fn constraint_name_use(
     conn: &Arc<Connection>,
-    constraint_rows: &std::cell::OnceCell<Vec<Vec<Value>>>,
-    schema: Option<&str>,
+    namespace: &Qualifier,
+    constraint_names: &catalog::ConstraintNames,
     table: &str,
     name: &str,
 ) -> NameUse {
-    // The statement fails later for a table that does not exist.
-    let Some(namespace) = table_namespace(conn, schema, table) else {
-        return NameUse::default();
-    };
-    let relation = class_name_is_taken(conn, &namespace, name);
-    // pg_constraint lists the constraints of the main database only.
-    let (constraint, constraint_of_table) = if namespace.database_id() == turso_core::MAIN_DB_ID {
-        crate::catalog::pg_constraint_name_use(
-            conn,
-            constraint_rows,
-            namespace.target.id,
-            table,
-            name,
-        )
-    } else {
-        (false, false)
-    };
+    let tables = constraint_names.get(name);
+    let table_oid =
+        catalog::stored_relation_oid(&conn.current_schema(), namespace.target.id, table);
     NameUse {
-        relation,
-        constraint,
-        constraint_of_table,
+        relation: class_name_is_taken(conn, namespace, name),
+        constraint: tables.is_some(),
+        constraint_of_table: tables
+            .is_some_and(|tables| table_oid.is_some_and(|oid| tables.contains(&oid))),
     }
 }
 
@@ -2233,14 +2258,35 @@ fn is_scalar_function(conn: &Arc<Connection>, name: &str) -> bool {
     }
 }
 
-/// `sql` with the key of each resolved type written in place of its name.
-fn splice_type_keys<'a>(sql: Cow<'a, str>, splices: &[(usize, String)]) -> Result<Cow<'a, str>> {
-    if splices.is_empty() {
+/// `sql` with each type name of `type_keys` replaced by its key, and with
+/// `CONSTRAINT name` before each constraint of `constraint_names`. All the
+/// byte offsets are in `sql` as it is now, so the changes go in from the last
+/// offset to the first.
+fn splice_names<'a>(
+    sql: Cow<'a, str>,
+    type_keys: &[(usize, String)],
+    constraint_names: &[(usize, String)],
+) -> Result<Cow<'a, str>> {
+    if type_keys.is_empty() && constraint_names.is_empty() {
         return Ok(sql);
     }
+    let mut splices: Vec<(usize, &str, bool)> = type_keys
+        .iter()
+        .map(|(location, key)| (*location, key.as_str(), true))
+        .chain(
+            constraint_names
+                .iter()
+                .map(|(location, name)| (*location, name.as_str(), false)),
+        )
+        .collect();
+    splices.sort_by_key(|(location, ..)| std::cmp::Reverse(*location));
     let mut sql = sql.into_owned();
-    for (location, key) in splices {
-        sql = turso_pg_parser::name_at(&sql, *location, key).map_err(sql_parse_error)?;
+    for (location, name, is_type_key) in splices {
+        sql = if is_type_key {
+            turso_pg_parser::name_at(&sql, location, name).map_err(sql_parse_error)?
+        } else {
+            turso_pg_parser::name_added_constraint(&sql, location, name)
+        };
     }
     Ok(Cow::Owned(sql))
 }
@@ -2399,13 +2445,13 @@ fn reject_catalog_dml(stmt: &ast::Stmt) -> Result<()> {
     };
     if catalog::is_catalog_view_name(table_name) {
         return Err(sqlstate_error(
-            SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
             format!("cannot {verb} view \"{table_name}\""),
             None,
         ));
     }
     Err(sqlstate_error(
-        SQLSTATE_INSUFFICIENT_PRIVILEGE,
+        ERRCODE_INSUFFICIENT_PRIVILEGE,
         format!("cannot {verb} pg_catalog table \"{table_name}\""),
         None,
     ))
@@ -2436,7 +2482,7 @@ fn reject_catalog_ddl(stmt: &ast::Stmt) -> Result<()> {
         return Ok(());
     }
     Err(sqlstate_error(
-        SQLSTATE_INSUFFICIENT_PRIVILEGE,
+        ERRCODE_INSUFFICIENT_PRIVILEGE,
         format!("permission denied: \"{table_name}\" is a system catalog"),
         None,
     ))
@@ -2447,7 +2493,7 @@ fn reject_sqlite_catalog_access(sql: &str) -> Result<()> {
     for table_name in ["sqlite_master", "sqlite_schema"] {
         if lower.contains(table_name) {
             return Err(sqlstate_error(
-                SQLSTATE_UNDEFINED_TABLE,
+                ERRCODE_UNDEFINED_TABLE,
                 format!("no such table: {table_name}"),
                 None,
             ));
@@ -2524,12 +2570,12 @@ fn translation_error(conn: &Arc<Connection>, error: ParseError) -> LimboError {
             }
             if kind == "type" && !type_exists(conn, Some(schema), name) {
                 return sqlstate_error(
-                    SQLSTATE_UNDEFINED_OBJECT,
+                    ERRCODE_UNDEFINED_OBJECT,
                     format!("type \"{schema}.{name}\" does not exist"),
                     None,
                 );
             }
-            sqlstate_error(SQLSTATE_FEATURE_NOT_SUPPORTED, error.to_string(), None)
+            sqlstate_error(ERRCODE_FEATURE_NOT_SUPPORTED, error.to_string(), None)
         }
         ParseError::UnresolvedFunctionType {
             ref schema,
@@ -2552,10 +2598,10 @@ fn translation_error(conn: &Arc<Connection>, error: ParseError) -> LimboError {
                 type_exists(conn, schema.as_deref(), name)
             };
             if exists {
-                sqlstate_error(SQLSTATE_FEATURE_NOT_SUPPORTED, error.to_string(), None)
+                sqlstate_error(ERRCODE_FEATURE_NOT_SUPPORTED, error.to_string(), None)
             } else {
                 sqlstate_error(
-                    SQLSTATE_UNDEFINED_OBJECT,
+                    ERRCODE_UNDEFINED_OBJECT,
                     used_as.missing_message(full_name),
                     None,
                 )
@@ -2629,7 +2675,7 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
         }
         FrontendStmt::RefreshMatview(stmt) => {
             return Err(sqlstate_error(
-                SQLSTATE_INSUFFICIENT_PRIVILEGE,
+                ERRCODE_INSUFFICIENT_PRIVILEGE,
                 format!("permission denied for materialized view {}", stmt.name),
                 None,
             ));
@@ -2738,7 +2784,12 @@ fn grant_on_schemas_commands(
         command: DeferredCommand::Ast(ast::Stmt::Grant(ast::Grant {
             revoke: stmt.revoke,
             objects: ast::GrantObjects::Schemas {
-                privileges: stmt.privileges.clone(),
+                // The parser refuses a privilege on columns of a schema.
+                privileges: stmt
+                    .privileges
+                    .iter()
+                    .map(|privilege| privilege.privilege)
+                    .collect(),
                 schemas: schemas
                     .iter()
                     .map(|schema| ast::Name::exact(schema.clone()))
@@ -2760,7 +2811,7 @@ fn check_schema_exists(conn: &Connection, schema: &str) -> Result<()> {
 /// PostgreSQL's error for a schema name that names no schema.
 pub(crate) fn undefined_schema(schema: &str) -> LimboError {
     sqlstate_error(
-        SQLSTATE_INVALID_SCHEMA_NAME,
+        ERRCODE_INVALID_SCHEMA_NAME,
         format!("schema \"{schema}\" does not exist"),
         None,
     )
@@ -2796,7 +2847,7 @@ fn handle_pg_set(pg_conn: &Arc<PgConnectionInner>, set_stmt: &PgSetStmt) -> Resu
             [_] => return Err(unsupported_set_value()),
             _ => {
                 return Err(sqlstate_error(
-                    SQLSTATE_INVALID_PARAMETER_VALUE,
+                    ERRCODE_INVALID_PARAMETER_VALUE,
                     format!("SET {name} takes only one argument"),
                     None,
                 ))
@@ -2805,7 +2856,7 @@ fn handle_pg_set(pg_conn: &Arc<PgConnectionInner>, set_stmt: &PgSetStmt) -> Resu
         (Some(Parameter::BuiltIn(parameter)), PgSetTo::Values(values)) => {
             if values.len() != 1 && !parameter.accepts_list() {
                 return Err(sqlstate_error(
-                    SQLSTATE_INVALID_PARAMETER_VALUE,
+                    ERRCODE_INVALID_PARAMETER_VALUE,
                     format!("SET {name} takes only one argument"),
                     None,
                 ));
@@ -2872,7 +2923,7 @@ fn reset_all_settings(conn: &Connection) -> Result<()> {
 fn discard_all(conn: &Connection) -> Result<()> {
     if !conn.get_auto_commit() {
         return Err(sqlstate_error(
-            SQLSTATE_ACTIVE_SQL_TRANSACTION,
+            ERRCODE_ACTIVE_SQL_TRANSACTION,
             "DISCARD ALL cannot run inside a transaction block",
             None,
         ));
@@ -2953,7 +3004,7 @@ pub(crate) fn set_custom_parameter(
 ) -> Result<String> {
     if !is_valid_custom_parameter_name(name) {
         return Err(sqlstate_error(
-            SQLSTATE_INVALID_NAME,
+            ERRCODE_INVALID_NAME,
             format!("invalid configuration parameter name \"{name}\""),
             None,
         ));
@@ -2981,7 +3032,7 @@ pub(crate) fn session_state(conn: &Connection) -> Result<&PgSessionState> {
 /// The error of a SET whose value is valid in PostgreSQL but not of a kind
 /// that tursopg stores for that parameter, such as a number in search_path.
 fn unsupported_set_value() -> LimboError {
-    sqlstate_error(SQLSTATE_FEATURE_NOT_SUPPORTED, "incorrect format", None)
+    sqlstate_error(ERRCODE_FEATURE_NOT_SUPPORTED, "incorrect format", None)
 }
 
 fn is_valid_custom_parameter_name(name: &str) -> bool {
@@ -2999,7 +3050,7 @@ fn is_simple_identifier(name: &str) -> bool {
 fn parse_search_path(value: &str) -> Result<Vec<String>> {
     turso_pg_parser::split_identifier_string(value, ',').ok_or_else(|| {
         sqlstate_error(
-            SQLSTATE_INVALID_PARAMETER_VALUE,
+            ERRCODE_INVALID_PARAMETER_VALUE,
             "invalid value for parameter \"search_path\"",
             None,
         )
@@ -3016,7 +3067,7 @@ fn create_schema_commands(
             return Ok(Vec::new());
         }
         Err(sqlstate_error(
-            SQLSTATE_DUPLICATE_SCHEMA,
+            ERRCODE_DUPLICATE_SCHEMA,
             format!("schema \"{name}\" already exists"),
             None,
         ))
@@ -3026,7 +3077,7 @@ fn create_schema_commands(
     }
     if name.starts_with("pg_") {
         return Err(sqlstate_error(
-            SQLSTATE_RESERVED_NAME,
+            ERRCODE_RESERVED_NAME,
             format!(
                 "unacceptable schema name \"{name}\": the prefix \"pg_\" is reserved for system schemas"
             ), None,
@@ -3040,7 +3091,7 @@ fn create_schema_commands(
 
     if !stmt.elements.is_empty() && !conn.get_auto_commit() {
         return Err(sqlstate_error(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            ERRCODE_FEATURE_NOT_SUPPORTED,
             "CREATE SCHEMA with schema elements cannot run inside a transaction block",
             None,
         ));
@@ -3074,7 +3125,7 @@ fn drop_schema_commands(
             oid,
         ) {
             return Err(sqlstate_error(
-                SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
+                ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
                 format!("cannot drop schema {name} because it is required by the database system"),
                 None,
             ));
@@ -3093,7 +3144,7 @@ fn drop_schema_commands(
     let has_functions = sql_functions::schema_has_functions(conn, namespace);
     if !stmt.cascade && (!objects.is_empty() || has_functions) {
         return Err(sqlstate_error(
-            SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
+            ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
             format!("cannot drop schema \"{name}\" because other objects depend on it"),
             None,
         ));
@@ -3102,7 +3153,7 @@ fn drop_schema_commands(
 
     if let Some(dependent) = sql_functions::dependent_on_schema_functions(conn, namespace)? {
         return Err(sqlstate_error(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            ERRCODE_FEATURE_NOT_SUPPORTED,
             format!(
                 "DROP SCHEMA \"{name}\" CASCADE is not supported when an object of another \
                  schema depends on an object of the schema: {dependent}"
@@ -3482,12 +3533,12 @@ fn drop_view_sql(schema: &Schema, view: &Relation) -> Option<String> {
 /// need that object dropped or changed too, as PostgreSQL does, which is not
 /// supported (0A000).
 fn unsupported_cascade_to_other_objects(error: LimboError) -> LimboError {
-    if crate::error::sqlstate(&error) != SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST {
+    if crate::error::sqlstate(&error) != ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST {
         return error;
     }
     let report = crate::error::ErrorReport::from(&error);
     sqlstate_error(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        ERRCODE_FEATURE_NOT_SUPPORTED,
         format!(
             "DROP ... CASCADE is not supported when an object that is not a view depends on \
              what it drops: {}",
@@ -3551,11 +3602,11 @@ fn sequences_owned_by_tables(
 /// depends on what it drops would need that object dropped too, as
 /// PostgreSQL does, which is not supported (0A000).
 fn unsupported_cascade_to_other_schemas(schema: &str, error: LimboError) -> LimboError {
-    if crate::error::sqlstate(&error) != SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST {
+    if crate::error::sqlstate(&error) != ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST {
         return error;
     }
     sqlstate_error(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        ERRCODE_FEATURE_NOT_SUPPORTED,
         format!(
             "DROP SCHEMA \"{schema}\" CASCADE is not supported when an object of another schema \
              depends on an object of the schema: {error}"
@@ -3666,9 +3717,9 @@ fn prepare_copy_rows(
     let data = std::fs::read_to_string(&stmt.filename).map_err(|e| {
         // The SQLSTATEs that PostgreSQL gives a failed open of a file.
         let sqlstate = match e.kind() {
-            std::io::ErrorKind::NotFound => SQLSTATE_UNDEFINED_FILE,
-            std::io::ErrorKind::PermissionDenied => SQLSTATE_INSUFFICIENT_PRIVILEGE,
-            _ => SQLSTATE_IO_ERROR,
+            std::io::ErrorKind::NotFound => ERRCODE_UNDEFINED_FILE,
+            std::io::ErrorKind::PermissionDenied => ERRCODE_INSUFFICIENT_PRIVILEGE,
+            _ => ERRCODE_IO_ERROR,
         };
         sqlstate_error(
             sqlstate,
@@ -3683,7 +3734,7 @@ fn prepare_copy_rows(
     };
     if column_count == 0 {
         return Err(sqlstate_error(
-            SQLSTATE_UNDEFINED_TABLE,
+            ERRCODE_UNDEFINED_TABLE,
             format!(
                 "COPY FROM: table '{}' not found or has no columns",
                 stmt.table_name
@@ -3722,7 +3773,7 @@ fn prepare_copy_insert(conn: &Arc<Connection>, sql: &str) -> Result<Statement> {
     let mut parser = turso_parser::parser::Parser::new(sql.as_bytes());
     let cmd = parser
         .next_cmd()
-        .map_err(|e| sqlstate_error(SQLSTATE_INTERNAL_ERROR, e.to_string(), None))?;
+        .map_err(|e| sqlstate_error(ERRCODE_INTERNAL_ERROR, e.to_string(), None))?;
     let Some(ast::Cmd::Stmt(mut stmt)) = cmd else {
         return Err(LimboError::InternalError(
             "COPY FROM builds no INSERT".into(),

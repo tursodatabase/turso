@@ -28,9 +28,9 @@ use turso_core::{
     CmpInsFlags, CollationSeq, Connection, Insn, LimboError, ProgramBuilder, Result, Value,
     MAIN_DB_ID,
 };
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_TABLE,
-    SQLSTATE_WRONG_OBJECT_TYPE,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_TABLE,
+    ERRCODE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_parser::translator::{
     is_catalog_table_name, PgCommentObject, PgCommentOnStmt, PG_CLASS_OID, PG_NAMESPACE_OID,
@@ -136,7 +136,7 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
             let (_, class) = find_relation(conn, &schema, schema_name.as_deref(), name)?;
             if class.relkind != *kind {
                 return Err(sqlstate_error(
-                    SQLSTATE_WRONG_OBJECT_TYPE,
+                    ERRCODE_WRONG_OBJECT_TYPE,
                     format!("\"{name}\" is not {}", kind.with_article()),
                     None,
                 ));
@@ -166,7 +166,7 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
             };
             let Some((position, _)) = stored_table.get_column(column) else {
                 return Err(sqlstate_error(
-                    SQLSTATE_UNDEFINED_COLUMN,
+                    ERRCODE_UNDEFINED_COLUMN,
                     format!("column \"{column}\" of relation \"{table}\" does not exist"),
                     None,
                 ));
@@ -190,7 +190,7 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
             };
             if !conn.current_role_is_superuser() {
                 return Err(sqlstate_error(
-                    SQLSTATE_INSUFFICIENT_PRIVILEGE,
+                    ERRCODE_INSUFFICIENT_PRIVILEGE,
                     format!("must be owner of schema {name}"),
                     None,
                 ));
@@ -300,7 +300,7 @@ fn undefined_relation(schema_name: Option<&str>, name: &str) -> LimboError {
         None => name.to_string(),
     };
     sqlstate_error(
-        SQLSTATE_UNDEFINED_TABLE,
+        ERRCODE_UNDEFINED_TABLE,
         format!("relation \"{name}\" does not exist"),
         None,
     )
@@ -341,7 +341,7 @@ fn check_owner(
         return Ok(());
     }
     Err(sqlstate_error(
-        SQLSTATE_INSUFFICIENT_PRIVILEGE,
+        ERRCODE_INSUFFICIENT_PRIVILEGE,
         format!("must be owner of {kind_name} {}", class.relname),
         None,
     ))

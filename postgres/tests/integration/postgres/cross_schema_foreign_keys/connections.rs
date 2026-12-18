@@ -1,9 +1,11 @@
 //! Foreign keys to another schema on a connection that did not create them:
 //! after the database is opened again, and on a connection that was open
-//! before. Also the checks in the MVCC journal mode.
+//! before. Also the checks in the MVCC journal mode, and two transactions
+//! that write the parent and the child table at the same time.
 
 use super::{connect_to_users_and_profiles, rows, switch_to_mvcc_journal_mode};
 use crate::common::TempDatabase;
+use turso_pg::Connection;
 
 #[turso_macros::test]
 fn foreign_key_to_another_schema_is_checked_after_the_database_is_opened_again(db: TempDatabase) {
@@ -155,4 +157,96 @@ fn on_delete_cascade_into_another_schema_is_committed_in_mvcc_journal_mode(db: T
 
     // THEN: the profile of user 1 is gone, and the new profile is stored.
     assert_eq!(rows(&conn, "SELECT id, user_id FROM profiles"), "12|2");
+}
+
+// D-57: child row inserted after another transaction deleted its parent
+// tursopg: the INSERT and the COMMIT succeed, so profile 20 references
+// user 2, which no longer exists (#5955). The check of the INSERT reads
+// user 2 in the snapshot of its transaction, and COMMIT does not find the
+// conflict with the DELETE.
+// PostgreSQL (REPEATABLE READ): the INSERT fails with SQLSTATE 40001
+// (serialization_failure), because its check locks user 2 with FOR KEY
+// SHARE, and a transaction that committed after the snapshot deleted that
+// row. No profile references a missing user.
+#[turso_macros::test]
+fn gap_d_57_tursopg_returns_wrong_result_child_insert_after_a_concurrent_parent_delete(
+    db: TempDatabase,
+) {
+    // GIVEN: users 1 and 2 in `auth` and profile 10 of user 1 in `public`,
+    // and a transaction of a second connection that has its snapshot.
+    let (first, second) = connect_with_an_open_snapshot(&db);
+
+    // WHEN: the first connection deletes user 2, who has no profile. Then
+    // the transaction of the second connection inserts a profile of user 2
+    // and commits.
+    first
+        .execute("DELETE FROM auth.users WHERE id = 2")
+        .unwrap();
+    second
+        .execute("INSERT INTO profiles VALUES (20, 2)")
+        .unwrap();
+    second.execute("COMMIT").unwrap();
+
+    // THEN: profile 20 references a user that does not exist.
+    assert_eq!(orphan_profiles(&first), "20|2");
+}
+
+// D-58: parent row deleted after another transaction inserted its child
+// tursopg: the DELETE and the COMMIT succeed, so profile 20 references
+// user 2, which no longer exists (#5955). The check of the DELETE looks for
+// profiles in the snapshot of its transaction, which does not have profile
+// 20.
+// PostgreSQL (REPEATABLE READ): the DELETE fails with SQLSTATE 23503,
+// because its check also reads the rows that other transactions committed
+// after the snapshot. No profile references a missing user.
+#[turso_macros::test]
+fn gap_d_58_tursopg_returns_wrong_result_parent_delete_after_a_concurrent_child_insert(
+    db: TempDatabase,
+) {
+    // GIVEN: users 1 and 2 in `auth` and profile 10 of user 1 in `public`,
+    // and a transaction of a second connection that has its snapshot.
+    let (first, second) = connect_with_an_open_snapshot(&db);
+
+    // WHEN: the first connection inserts a profile of user 2. Then the
+    // transaction of the second connection deletes user 2 and commits.
+    first
+        .execute("INSERT INTO profiles VALUES (20, 2)")
+        .unwrap();
+    second
+        .execute("DELETE FROM auth.users WHERE id = 2")
+        .unwrap();
+    second.execute("COMMIT").unwrap();
+
+    // THEN: profile 20 references a user that does not exist.
+    assert_eq!(orphan_profiles(&first), "20|2");
+}
+
+/// Two connections to a database in the MVCC journal mode, with users 1
+/// and 2 in `auth` and profile 10 of user 1 in `public`. The second
+/// connection has an open REPEATABLE READ transaction that has read
+/// `auth.users`, so it has its snapshot.
+fn connect_with_an_open_snapshot(db: &TempDatabase) -> (Connection, Connection) {
+    switch_to_mvcc_journal_mode(db);
+    let first = connect_to_users_and_profiles(db);
+    let second = db.connect_postgres();
+    // The second connection checks foreign keys, so the gaps above are
+    // about the snapshot and not about a check that does not run.
+    let error = second
+        .execute("INSERT INTO profiles VALUES (21, 99)")
+        .unwrap_err();
+    assert_eq!(error.sqlstate, "23503");
+    second
+        .execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .unwrap();
+    assert_eq!(rows(&second, "SELECT count(*) FROM auth.users"), "2");
+    (first, second)
+}
+
+/// The profiles whose user does not exist, as `rows` gives them.
+fn orphan_profiles(conn: &Connection) -> String {
+    rows(
+        conn,
+        "SELECT p.id, p.user_id FROM profiles p
+         WHERE NOT EXISTS (SELECT 1 FROM auth.users u WHERE u.id = p.user_id)",
+    )
 }

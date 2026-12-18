@@ -9,8 +9,8 @@ use super::calendar::{
 };
 use crate::error::sqlstate_error;
 use turso_core::{LimboError, Result};
+use turso_pg_catalog::errcodes::ERRCODE_DATETIME_FIELD_OVERFLOW;
 use turso_pg_parser::datetime_unit::DatetimeUnit;
-use turso_pg_parser::sqlstate::SQLSTATE_DATETIME_FIELD_OVERFLOW;
 
 pub(crate) fn is_infinite_timestamp(micros: i64) -> bool {
     micros == TIMESTAMP_NOBEGIN || micros == TIMESTAMP_NOEND
@@ -29,7 +29,7 @@ pub(crate) fn time_out_of_range() -> LimboError {
 }
 
 fn out_of_range(message: &str) -> LimboError {
-    sqlstate_error(SQLSTATE_DATETIME_FIELD_OVERFLOW, message, None)
+    sqlstate_error(ERRCODE_DATETIME_FIELD_OVERFLOW, message, None)
 }
 
 /// The timestamp of a reading of the clock, `secs` since 1970-01-01 and

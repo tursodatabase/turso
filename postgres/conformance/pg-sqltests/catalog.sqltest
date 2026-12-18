@@ -3424,3 +3424,125 @@ expect {
     i
     0
 }
+
+# A correlated subquery reads pg_constraint again for each outer row, with
+# the same cursor. Each read gives the rows of its own outer row.
+test pg-constraint-in-a-correlated-subquery-reads-each-outer-row {
+    CREATE TABLE p (id int PRIMARY KEY, k int UNIQUE);
+    CREATE TABLE a (x int REFERENCES p);
+    CREATE TABLE b (x int REFERENCES p, y int REFERENCES p (k));
+    SELECT relname, (SELECT count(*) FROM pg_constraint con WHERE con.conrelid = c.oid AND con.contype = 'f')
+    FROM pg_class c WHERE relname IN ('a', 'b', 'p') ORDER BY relname;
+}
+expect {
+    a|1
+    b|2
+    p|0
+}
+
+# pg_index has built-in rows and stored rows. Each outer row reads its own.
+test pg-index-in-a-correlated-subquery-reads-built-in-and-stored-rows {
+    CREATE TABLE p (id int PRIMARY KEY, k int UNIQUE);
+    CREATE TABLE a (x int);
+    SELECT relname, (SELECT count(*) FROM pg_index i WHERE i.indrelid = c.oid)
+    FROM pg_class c WHERE relname IN ('a', 'p', 'pg_class', 'pg_namespace') ORDER BY relname;
+}
+expect {
+    a|0
+    p|2
+    pg_class|3
+    pg_namespace|2
+}
+
+# EXISTS stops a scan at its first row, and a NULL key reads no row. The next
+# outer row starts a new scan on the same cursor.
+test pg-index-and-pg-constraint-in-exists-start-a-new-scan-for-each-outer-row {
+    CREATE TABLE p (id int PRIMARY KEY, k int UNIQUE);
+    CREATE TABLE a (x int REFERENCES p);
+    SELECT relname,
+        EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid),
+        EXISTS (SELECT 1 FROM pg_constraint con WHERE con.conrelid = c.oid),
+        (SELECT count(*) FROM pg_index i WHERE i.indexrelid = CASE WHEN c.relname = 'a' THEN NULL ELSE c.oid END)
+    FROM pg_class c WHERE relname IN ('a', 'p', 'p_pkey') ORDER BY relname;
+}
+expect {
+    a|f|t|0
+    p|t|t|0
+    p_pkey|f|f|1
+}
+
+# PostgreSQL reads the last value of a sequence again on each scan of
+# pg_sequences, so each outer row sees the nextval of its own row.
+test pg-sequences-in-a-correlated-subquery-reads-the-current-last-value {
+    CREATE SEQUENCE rp_s;
+    SELECT t.g, t.n, (SELECT last_value FROM pg_sequences WHERE sequencename = 'rp_s' AND t.g > 0)
+    FROM (SELECT g, nextval('rp_s') AS n FROM generate_series(1, 3) AS g OFFSET 0) AS t;
+}
+expect {
+    1|1|1
+    2|2|2
+    3|3|3
+}
+
+test unique-on-the-primary-key-column-has-no-second-index {
+    CREATE TABLE w (id int PRIMARY KEY UNIQUE);
+    SELECT indexname FROM pg_indexes WHERE tablename = 'w' ORDER BY 1;
+}
+expect {
+    w_pkey
+}
+
+test unique-table-constraint-on-the-primary-key-has-no-second-index {
+    CREATE TABLE w2 (id int, PRIMARY KEY (id), UNIQUE (id));
+    SELECT indexname FROM pg_indexes WHERE tablename = 'w2' ORDER BY 1;
+}
+expect {
+    w2_pkey
+}
+
+test unique-on-another-column-keeps-its-index {
+    CREATE TABLE w3 (id int, name text, PRIMARY KEY (id), UNIQUE (name));
+    SELECT indexname FROM pg_indexes WHERE tablename = 'w3' ORDER BY 1;
+}
+expect {
+    w3_name_key
+    w3_pkey
+}
+
+test unique-name-passes-to-the-primary-key {
+    CREATE TABLE w (a int8 PRIMARY KEY CONSTRAINT uq UNIQUE);
+    SELECT conname FROM pg_constraint WHERE conrelid = 'w'::regclass AND contype = 'p';
+}
+expect {
+    uq
+}
+
+# A CHECK of a domain belongs to the domain. A table with a column of the
+# domain has no constraint for it, also when a constraint of the table has
+# the same name.
+test pg-constraint-has-no-row-of-a-table-for-the-check-of-a-domain {
+    CREATE DOMAIN dc_small AS int CONSTRAINT dc_limit CHECK (VALUE < 10);
+    CREATE TABLE dc_u (a dc_small, b int, CONSTRAINT dc_limit CHECK (a > b));
+    ALTER TABLE dc_u ADD COLUMN c dc_small;
+    SELECT conname, contype FROM pg_constraint WHERE conrelid = 'dc_u'::regclass;
+    SELECT relchecks FROM pg_class WHERE relname = 'dc_u';
+}
+expect {
+    dc_limit|c
+    1
+}
+
+# ALTER TABLE writes the definition of the table again. The CHECK of the
+# domain of a column is not a part of it.
+test pg-constraint-has-no-row-of-a-table-for-the-check-of-a-domain-after-alter-table {
+    CREATE DOMAIN dc_low AS int CONSTRAINT dc_low_limit CHECK (VALUE < 10);
+    CREATE TABLE dc_v (a dc_low, b int);
+    ALTER TABLE dc_v ADD CONSTRAINT dc_pos CHECK (a > 0);
+    ALTER TABLE dc_v RENAME COLUMN b TO bb;
+    SELECT conname, contype FROM pg_constraint WHERE conrelid = 'dc_v'::regclass;
+    SELECT relchecks FROM pg_class WHERE relname = 'dc_v';
+}
+expect {
+    dc_pos|c
+    1
+}

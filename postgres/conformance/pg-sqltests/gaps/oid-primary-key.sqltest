@@ -1,0 +1,119 @@
+# Known tursopg gaps against PostgreSQL: a negative integer in an oid
+# PRIMARY KEY
+#
+# Each test with a `@compat-gap "<kind>:<object>"` label records a known
+# difference: its default `expect` block is PostgreSQL 18's answer and its
+# `expect @tursopg` block is tursopg's current wrong answer. When tursopg
+# gives the PostgreSQL answer, the tursopg run fails with "gap fixed": then
+# delete only `@compat-gap` and the `expect @tursopg` block, and keep the
+# test. A test without `@compat-gap` matches PostgreSQL and guards against
+# regressions.
+#
+# PostgreSQL reads a negative integer as an oid by wrapping it around: -1 is
+# 4294967295. A primary key of one oid column is the rowid of its table in
+# tursopg, and the range check of the rowid refuses the negative integer
+# before it wraps.
+
+@database :memory:
+
+setup oid_key {
+    CREATE TABLE t (k oid PRIMARY KEY, v int);
+}
+
+setup oid_key_with_row {
+    CREATE TABLE t (k oid PRIMARY KEY, v int);
+    INSERT INTO t VALUES (5, 1);
+}
+
+@compat-gap "type:oid"
+@setup oid_key
+test oid-key-insert-of-one-row-wraps-a-negative-integer {
+    INSERT INTO t VALUES (-1, 1);
+    SELECT k, v FROM t;
+}
+expect {
+    4294967295|1
+}
+@sqlstate 22003
+expect @tursopg error {}
+
+@compat-gap "type:oid"
+@setup oid_key
+test oid-key-insert-of-one-row-wraps-a-negative-string-literal {
+    INSERT INTO t VALUES ('-1', 1);
+    SELECT k, v FROM t;
+}
+expect {
+    4294967295|1
+}
+@sqlstate 22003
+expect @tursopg error {}
+
+@compat-gap "type:oid"
+@setup oid_key
+test oid-key-insert-select-wraps-a-negative-integer {
+    INSERT INTO t SELECT -1, 1;
+    SELECT k, v FROM t;
+}
+expect {
+    4294967295|1
+}
+@sqlstate 22003
+expect @tursopg error {}
+
+@compat-gap "type:oid"
+@setup oid_key_with_row
+test oid-key-update-wraps-a-negative-integer {
+    UPDATE t SET k = -1;
+    SELECT k, v FROM t;
+}
+expect {
+    4294967295|1
+}
+@sqlstate 22003
+expect @tursopg error {}
+
+@compat-gap "type:oid"
+@setup oid_key_with_row
+test oid-key-upsert-wraps-a-negative-integer {
+    INSERT INTO t VALUES (5, 2) ON CONFLICT (k) DO UPDATE SET k = -1;
+    SELECT k, v FROM t;
+}
+expect {
+    4294967295|1
+}
+@sqlstate 22003
+expect @tursopg error {}
+
+@setup oid_key
+test oid-key-insert-of-many-rows-wraps-a-negative-integer {
+    INSERT INTO t VALUES (-1, 1), (5, 2);
+    SELECT k, v FROM t ORDER BY v;
+}
+expect {
+    4294967295|1
+    5|2
+}
+
+@setup oid_key
+test oid-key-insert-of-a-cast-wraps-a-negative-integer {
+    INSERT INTO t VALUES ((-1)::oid, 1);
+    SELECT k, v FROM t;
+}
+expect {
+    4294967295|1
+}
+
+test oid-column-that-is-not-a-key-wraps-a-negative-integer {
+    CREATE TABLE t (k oid, v int);
+    INSERT INTO t VALUES (-1, 1);
+    INSERT INTO t SELECT -1, 2;
+    INSERT INTO t VALUES (5, 3);
+    UPDATE t SET k = -1 WHERE v = 3;
+    SELECT k, v FROM t ORDER BY v;
+}
+expect {
+    4294967295|1
+    4294967295|2
+    4294967295|3
+}

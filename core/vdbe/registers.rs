@@ -37,7 +37,7 @@ impl Registers {
     }
 
     #[inline]
-    pub(crate) fn set_value(&mut self, index: usize, value: Value) {
+    pub(super) fn set_value(&mut self, index: usize, value: Value) {
         self.write(index).set_value(value)
     }
 
@@ -47,12 +47,12 @@ impl Registers {
     }
 
     #[inline]
-    pub(crate) fn set_float(&mut self, index: usize, value: crate::Double) {
+    pub(super) fn set_float(&mut self, index: usize, value: crate::Double) {
         self.write(index).set_float(value)
     }
 
     #[inline]
-    pub(crate) fn set_numeric(&mut self, index: usize, value: crate::Numeric) {
+    pub(super) fn set_numeric(&mut self, index: usize, value: crate::Numeric) {
         match value {
             crate::Numeric::Integer(value) => self.set_int(index, value),
             crate::Numeric::Float(value) => self.set_float(index, value),
@@ -69,7 +69,7 @@ impl Registers {
     }
 
     #[inline]
-    pub(crate) fn set_blob(
+    pub(super) fn set_blob(
         &mut self,
         index: usize,
         value: crate::types::ValueBlob,
@@ -95,7 +95,7 @@ impl Registers {
     // Column runs this for each row. With only a hint, the compiler kept it
     // out of line, and each call saved and restored six registers.
     #[inline(always)]
-    pub(crate) fn decode_column(
+    pub(super) fn decode_column(
         &mut self,
         payload: &[u8],
         column: usize,
@@ -110,7 +110,7 @@ impl Registers {
 
     /// Decode consecutive columns. Registers beyond the returned count are unchanged.
     #[inline]
-    pub(crate) fn decode_columns(
+    pub(super) fn decode_columns(
         &mut self,
         payload: &[u8],
         column: usize,
@@ -126,7 +126,7 @@ impl Registers {
 
     /// Decode a value whose serial type was read separately from its data.
     #[inline]
-    pub(crate) fn decode_serial(
+    pub(super) fn decode_serial(
         &mut self,
         serial_type: u64,
         data: &mut &[u8],
@@ -143,7 +143,7 @@ impl Registers {
     // each row. The decoder of one column does less work than the decoder of
     // a range, also for a range of one register.
     #[inline(always)]
-    pub(crate) fn decode_record_column(
+    pub(super) fn decode_record_column(
         &mut self,
         source: usize,
         column: usize,
@@ -164,7 +164,7 @@ impl Registers {
     // Column and ColumnRange on a pseudo cursor, such as the rows of a
     // sorter, run this for each row. See decode_column.
     #[inline(always)]
-    pub(crate) fn decode_record_columns(
+    pub(super) fn decode_record_columns(
         &mut self,
         source: usize,
         column: usize,
@@ -182,7 +182,7 @@ impl Registers {
     /// Decode a field from a blob register, or write NULL for a missing field.
     // StructField and UnionExtract run this for each row. See decode_column.
     #[inline(always)]
-    pub(crate) fn decode_blob_column(
+    pub(super) fn decode_blob_column(
         &mut self,
         source: usize,
         offset: usize,
@@ -235,7 +235,7 @@ impl Registers {
     /// never NaN, and a change to it cannot make the register hold another
     /// type, so this write needs no guard.
     #[inline]
-    pub(crate) fn read_two_and_text(
+    pub(super) fn read_two_and_text(
         &mut self,
         lhs: usize,
         rhs: usize,
@@ -252,7 +252,7 @@ impl Registers {
     /// only the value that the aggregate publishes follows the NaN rule, so
     /// this write needs no guard.
     #[inline]
-    pub(crate) fn aggregate_mut(&mut self, index: usize) -> Option<&mut AggContext> {
+    pub(super) fn aggregate_mut(&mut self, index: usize) -> Option<&mut AggContext> {
         match &mut self.values[index] {
             Register::Aggregate(aggregate) => Some(aggregate),
             _ => None,
@@ -263,7 +263,7 @@ impl Registers {
     /// register `acc`. Returns `None` when `acc` holds no aggregate, or when
     /// the two registers are the same. See [Registers::aggregate_mut].
     #[inline]
-    pub(crate) fn read_and_aggregate(
+    pub(super) fn read_and_aggregate(
         &mut self,
         arg: usize,
         acc: usize,
@@ -278,7 +278,7 @@ impl Registers {
     /// the NaN rule of this register file, and so does a copy of it, so this
     /// write needs no guard.
     #[inline]
-    pub(crate) fn copy(&mut self, src: usize, dst: usize) -> Result<(), TryReserveError> {
+    pub(super) fn copy(&mut self, src: usize, dst: usize) -> Result<(), TryReserveError> {
         if src == dst {
             return Ok(());
         }
@@ -308,7 +308,7 @@ impl Registers {
     /// NaN, and a change to it keeps the register an integer, so this write
     /// needs no guard.
     #[inline]
-    pub(crate) fn int_mut(&mut self, index: usize) -> Option<&mut i64> {
+    pub(super) fn int_mut(&mut self, index: usize) -> Option<&mut i64> {
         match &mut self.values[index] {
             Register::Value(Value::Numeric(Numeric::Integer(value))) => Some(value),
             _ => None,
@@ -319,7 +319,7 @@ impl Registers {
     /// registers that do not hold text are skipped. See
     /// [Registers::read_two_and_text].
     #[inline]
-    pub(crate) fn texts_mut(
+    pub(super) fn texts_mut(
         &mut self,
         range: std::ops::Range<usize>,
     ) -> impl Iterator<Item = &mut Text> {
@@ -334,7 +334,7 @@ impl Registers {
     /// Moves the value out of register `index`, and leaves NULL in the
     /// register. NULL is never NaN, so this write needs no guard.
     #[inline]
-    pub(crate) fn take_value(&mut self, index: usize) -> Value {
+    pub(super) fn take_value(&mut self, index: usize) -> Value {
         match std::mem::replace(&mut self.values[index], Register::Value(Value::Null)) {
             Register::Value(value) => value,
             Register::Aggregate(_) | Register::Record(_) => {
@@ -347,7 +347,7 @@ impl Registers {
     /// in the register. See [Register::take_buf]. NULL is never NaN, so this
     /// write needs no guard.
     #[inline]
-    pub(crate) fn take_record_buf(&mut self, index: usize) -> RecordBuf {
+    pub(super) fn take_record_buf(&mut self, index: usize) -> RecordBuf {
         self.values[index].take_buf()
     }
 
@@ -355,11 +355,11 @@ impl Registers {
     /// [Register::put_record_into_null_register]. The NaN rule applies to
     /// values, not to records, so this write needs no guard.
     #[inline]
-    pub(crate) fn put_record(&mut self, index: usize, record: ImmutableRecord) {
+    pub(super) fn put_record(&mut self, index: usize, record: ImmutableRecord) {
         self.values[index].put_record_into_null_register(record)
     }
 
-    pub(crate) fn write_disjoint<const N: usize>(
+    pub(super) fn write_disjoint<const N: usize>(
         &mut self,
         indices: [usize; N],
     ) -> Result<DisjointWrites<'_, N>, std::slice::GetDisjointMutError> {
@@ -447,7 +447,7 @@ impl Normalize for [Register] {
     }
 }
 
-pub(crate) struct DisjointWrites<'a, const N: usize> {
+pub(super) struct DisjointWrites<'a, const N: usize> {
     values: [&'a mut Register; N],
     nan_policy: NanPolicy,
 }

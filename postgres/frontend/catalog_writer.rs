@@ -12,12 +12,12 @@ use std::sync::Arc;
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
 use turso_core::{
-    to_u32, BranchOffset, CmdContext, CmpInsFlags, CollationSeq, CursorType, IdxInsertFlags,
-    InsertFlags, Insn, LimboError, ProgramBuilder, RegisterOrLiteral, Result, MAIN_DB_ID,
-    SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
+    to_u32, BranchOffset, CmdContext, CmpInsFlags, CollationSeq, CursorType, HaltAction,
+    IdxInsertFlags, InsertFlags, Insn, LimboError, ProgramBuilder, RegisterOrLiteral, Result,
+    MAIN_DB_ID, SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
 };
 
-use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
+use turso_pg_catalog::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
 
 use crate::catalog_table::Catalog;
 use crate::error::sqlstate_error;
@@ -98,7 +98,7 @@ impl CatalogWriter {
     ) -> Result<Self> {
         Self::open(program, schema, catalog)?.ok_or_else(|| {
             sqlstate_error(
-                SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+                ERRCODE_READ_ONLY_SQL_TRANSACTION,
                 format!("the database has no {} table", catalog.name()),
                 None,
             )
@@ -191,7 +191,8 @@ impl CatalogWriter {
     /// The registers of a new row whose rowid is the next oid of the
     /// database. The rowid of a catalog table is the oid of the object that
     /// the row describes, so every catalog takes its oids here, from the one
-    /// counter of [`crate::oids`].
+    /// counter of [`crate::oids`]. The insert of the row puts the oid in the
+    /// column `oid` of a catalog whose `oid` is not the rowid.
     pub(crate) fn alloc_row_with_oid(
         &self,
         program: &mut ProgramBuilder,
@@ -312,7 +313,7 @@ impl CatalogWriter {
             constraint_info: None,
             err_code: SQLITE_ERROR,
             description: missing,
-            on_error: None,
+            on_error: HaltAction::ABORT,
             description_reg: None,
         });
         program.preassign_label_to_next_insn(found);
@@ -419,7 +420,7 @@ impl CatalogWriter {
                 "cannot insert a row of a built-in object into {}",
                 self.table_name
             ),
-            on_error: None,
+            on_error: HaltAction::ABORT,
             description_reg: None,
         });
         program.preassign_label_to_next_insn(allowed);
@@ -488,7 +489,7 @@ impl CatalogWriter {
                     "duplicate key value violates unique constraint \"{}\"",
                     index.name
                 ),
-                on_error: None,
+                on_error: HaltAction::ABORT,
                 description_reg: None,
             });
             program.preassign_label_to_next_insn(no_conflict);
@@ -519,4 +520,32 @@ impl CatalogWriter {
             raise_error_if_no_matching_entry: true,
         });
     }
+}
+
+/// Emits the text `{"<key>":<oid>}` into the register `dest`, with the oid
+/// that the register `oid_reg` holds. It is the stored form of a column of
+/// the type `pg_node_tree` whose row only names the object that has the
+/// expression. The statement only has the oid in a register, so the
+/// bytecode makes the text.
+pub(crate) fn emit_oid_reference(
+    program: &mut ProgramBuilder,
+    key: &str,
+    oid_reg: usize,
+    dest: usize,
+) {
+    program.emit_insn(Insn::String8 {
+        value: format!("{{\"{key}\":"),
+        dest,
+    });
+    program.emit_insn(Insn::Concat {
+        lhs: dest,
+        rhs: oid_reg,
+        dest,
+    });
+    let end_reg = program.emit_string8_new_reg("}".to_string());
+    program.emit_insn(Insn::Concat {
+        lhs: dest,
+        rhs: end_reg,
+        dest,
+    });
 }

@@ -253,13 +253,6 @@ pub trait Type: Debug + Send + Sync {
         false
     }
 
-    /// Whether a PRIMARY KEY of one column of the type is the rowid of its
-    /// table, as `INTEGER PRIMARY KEY` is. Such a type has BASE integer and
-    /// no ENCODE, so the rowid is the value.
-    fn can_be_rowid_alias(&self) -> bool {
-        false
-    }
-
     /// The type of the elements, when values of the type are arrays.
     fn array_element(&self) -> Option<&str> {
         None

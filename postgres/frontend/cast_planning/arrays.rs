@@ -11,7 +11,7 @@ use std::sync::Arc;
 use turso_core::ast;
 use turso_core::dialect::{CastContext, CastDecision, CastSource, TypeIdentity, TypeRef};
 use turso_core::{read_text_array_of_texts, ArrayValue, Connection, LimboError, Result, Value};
-use turso_pg_parser::sqlstate::SQLSTATE_DATATYPE_MISMATCH;
+use turso_pg_catalog::errcodes::ERRCODE_DATATYPE_MISMATCH;
 
 /// The decision about a cast with an array on either side, or None when the
 /// cast has none or the engine decides it.
@@ -76,7 +76,7 @@ pub(super) fn check_default(
         CastContext::Assignment,
     );
     match planned {
-        Err(LimboError::Dialect(error)) if error.code == SQLSTATE_DATATYPE_MISMATCH => {
+        Err(LimboError::Dialect(error)) if error.code == ERRCODE_DATATYPE_MISMATCH => {
             Err(default_type_mismatch(
                 column_name,
                 &type_in_message(column_type),

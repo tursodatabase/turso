@@ -344,3 +344,16 @@ expect {
 }
 @sqlstate 42883
 expect @tursopg error {}
+
+# A correlated subquery calls unnest again for each outer row, with the same
+# cursor. Each call gives the rows of its own arguments, also after a call
+# that gives no row.
+test unnest-in-a-correlated-subquery-reads-each-outer-row {
+    SELECT n, (SELECT sum(x) FROM unnest(ARRAY[n, n * 10]) AS x), (SELECT count(*) FROM unnest(CASE WHEN n = 0 THEN ARRAY[]::int[] ELSE ARRAY[n] END) AS y)
+    FROM (VALUES (2), (0), (3)) AS v (n) ORDER BY n;
+}
+expect {
+    0|0|0
+    2|22|1
+    3|33|1
+}

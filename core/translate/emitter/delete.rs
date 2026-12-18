@@ -9,8 +9,8 @@ use crate::{
         emitter::{
             emit_cdc_autocommit_commit, emit_cdc_delete, emit_index_column_value_old_image,
             emit_partial_index_where_old_image, emit_program_for_select,
-            gencol::emit_row_from_cursor, get_triggers_including_temp, has_triggers_including_temp,
-            prepare_cdc_if_necessary, OperationMode, TriggerTime,
+            gencol::emit_row_from_cursor, has_triggers_including_temp, prepare_cdc_if_necessary,
+            OperationMode, TriggerTime,
         },
         eqp::eqp_detail_for_table_op,
         expr::{
@@ -29,11 +29,12 @@ use crate::{
             ResultSetColumn, Search, TableReferences,
         },
         subquery::{emit_non_from_clause_subqueries_for_eval_at, emit_non_from_clause_subquery},
-        trigger_exec::{fire_trigger, TriggerContext},
+        trigger_exec::{fire_triggers, FiringEvent, FiringRow, FiringStatement},
     },
     vdbe::{
         builder::{CursorKey, CursorType, ProgramBuilder},
         insn::{ClearBtreeCount, Insn, RegisterOrLiteral},
+        BranchOffset,
     },
     Connection,
 };
@@ -467,6 +468,7 @@ pub fn emit_fk_child_decrement_on_delete(
                 child_rowid_reg,
                 &fk,
                 fk_ref.as_ref(),
+                MissingParentOfOldKey::Decrement,
                 database_id,
                 resolver,
             )?;
@@ -485,6 +487,7 @@ pub fn emit_fk_child_decrement_on_delete(
             child_rowid_reg,
             &fk_ref.fk,
             Some(&fk_ref),
+            MissingParentOfOldKey::Decrement,
             database_id,
             resolver,
         )?;
@@ -492,26 +495,47 @@ pub fn emit_fk_child_decrement_on_delete(
     Ok(())
 }
 
-/// Subtracts one from the immediate or deferred FK counter when the key of
-/// `fk` in the current child row is not NULL and no parent row matches it.
-/// `fk_ref` is `None` when the parent table does not exist, so no parent row
-/// can match.
+/// What [emit_fk_child_decrement_for_key] does when the FK counter is not
+/// zero and the key has no parent row.
+#[derive(Clone, Copy)]
+pub(in crate::translate) enum MissingParentOfOldKey {
+    /// Subtract one from the counter.
+    Decrement,
+    /// Set `reg` to 1 and leave the counter as it is. The UPDATE keeps the
+    /// key, and its check of the NEW key decides about the count.
+    Record { reg: usize },
+}
+
+/// When the key of `fk` in the current child row is not NULL, no parent row
+/// matches it and the immediate or deferred FK counter is not zero, does
+/// what `on_missing` says. `fk_ref` is `None` when the parent table does not
+/// exist, so no parent row can match.
 #[expect(clippy::too_many_arguments)]
-pub fn emit_fk_child_decrement_for_key(
+pub(in crate::translate) fn emit_fk_child_decrement_for_key(
     program: &mut ProgramBuilder,
     child_tbl: &BTreeTable,
     child_cursor_id: usize,
     child_rowid_reg: usize,
     fk: &ForeignKey,
     fk_ref: Option<&ResolvedFkRef>,
+    on_missing: MissingParentOfOldKey,
     database_id: usize,
     resolver: &Resolver,
 ) -> crate::Result<()> {
-    let is_deferred = resolver.fk_is_deferred(fk);
+    let counter = resolver.fk_counter(fk);
+    let emit_on_missing = |program: &mut ProgramBuilder, skip: BranchOffset| match on_missing {
+        MissingParentOfOldKey::Decrement => emit_guarded_fk_decrement(program, skip, counter),
+        MissingParentOfOldKey::Record { reg } => {
+            program.emit_insn(Insn::Integer {
+                value: 1,
+                dest: reg,
+            });
+        }
+    };
     let skip_decrement = program.allocate_label();
     // Skip column reads and parent probes when the counter is already zero.
     program.emit_insn(Insn::FkIfZero {
-        deferred: is_deferred,
+        counter,
         target_pc: skip_decrement,
     });
 
@@ -538,7 +562,7 @@ pub fn emit_fk_child_decrement_for_key(
     }
 
     let Some(fk_ref) = fk_ref else {
-        emit_guarded_fk_decrement(program, skip_decrement, is_deferred);
+        emit_on_missing(program, skip_decrement);
         program.preassign_label_to_next_insn(skip_decrement);
         return Ok(());
     };
@@ -583,7 +607,7 @@ pub fn emit_fk_child_decrement_for_key(
         // Parent MISSING, decrement is guarded by FkIfZero to avoid underflow
         program.preassign_label_to_next_insn(missing);
         program.emit_insn(Insn::Close { cursor_id: pcur });
-        emit_guarded_fk_decrement(program, done, is_deferred);
+        emit_on_missing(program, done);
         program.preassign_label_to_next_insn(done);
     } else {
         // Probe parent unique index
@@ -627,7 +651,7 @@ pub fn emit_fk_child_decrement_for_key(
         });
         program.preassign_label_to_next_insn(missing);
         program.emit_insn(Insn::Close { cursor_id: icur });
-        emit_guarded_fk_decrement(program, ok, is_deferred);
+        emit_on_missing(program, ok);
         program.preassign_label_to_next_insn(ok);
         program.emit_insn(Insn::Close { cursor_id: icur });
     }
@@ -1062,59 +1086,34 @@ fn emit_delete_insns_when_triggers_present(
 
     let cols_len = table_reference.columns().len();
 
+    // The DELETE as the statement that fires the triggers, when it fires any.
+    let firing = btree_table
+        .as_ref()
+        .filter(|_| has_delete_triggers)
+        .map(|btree_table| delete_firing_statement(btree_table, namespace));
+
     // Fire BEFORE DELETE triggers
-    if has_delete_triggers {
-        if let Some(btree_table) = btree_table.as_ref() {
-            let relevant_triggers = get_triggers_including_temp(
-                &t_ctx.resolver,
-                namespace,
-                TriggerEvent::Delete,
-                TriggerTime::Before,
-                None,
-                btree_table,
-                connection,
-            );
-            if !relevant_triggers.is_empty() {
-                let columns_start_reg = columns_start_reg.expect(
-                    "columns_start_reg must be provided when there are triggers or RETURNING",
-                );
-                let old_registers = (0..cols_len)
-                    .map(|i| columns_start_reg + i)
-                    .chain(std::iter::once(rowid_reg))
-                    .collect::<Vec<_>>();
-                // A DELETE always fires its triggers with the default conflict
-                // resolution, never the enclosing statement's OR clause: SQLite
-                // codes row-delete triggers with OE_Default (delete.c). So a plain
-                // INSERT inside such a trigger aborts on a constraint violation
-                // even when an outer UPDATE/INSERT OR REPLACE is what ultimately
-                // fired this DELETE.
-                let trigger_ctx = TriggerContext::new(
-                    Arc::clone(btree_table),
-                    None, // No NEW for DELETE
-                    Some(old_registers),
-                );
-
-                for trigger in relevant_triggers {
-                    fire_trigger(
-                        program,
-                        &mut t_ctx.resolver,
-                        trigger,
-                        &trigger_ctx,
-                        connection,
-                        namespace,
-                        skip_not_found_label,
-                    )?;
-                }
-            }
-
-            // The BEFORE DELETE triggers may have changed the table or deleted
-            // this row, so seek the row again.
-            program.emit_insn(Insn::NotExists {
-                cursor: main_table_cursor_id,
-                rowid_reg,
-                target_pc: skip_not_found_label,
-            });
+    if let Some(firing) = &firing {
+        let before_triggers = t_ctx.resolver.triggers().of(firing, TriggerTime::Before)?;
+        if !before_triggers.is_empty() {
+            let columns_start_reg = columns_start_reg
+                .expect("columns_start_reg must be provided when there are triggers or RETURNING");
+            let old_registers = (0..cols_len)
+                .map(|i| columns_start_reg + i)
+                .chain(std::iter::once(rowid_reg))
+                .collect::<Vec<_>>();
+            // A DELETE has no NEW row.
+            let row = FiringRow::new(None, Some(old_registers), skip_not_found_label);
+            fire_triggers(program, &mut t_ctx.resolver, firing, &before_triggers, &row)?;
         }
+
+        // The BEFORE DELETE triggers may have changed the table or deleted
+        // this row, so seek the row again.
+        program.emit_insn(Insn::NotExists {
+            cursor: main_table_cursor_id,
+            rowid_reg,
+            target_pc: skip_not_found_label,
+        });
     }
 
     emit_delete_row_common(
@@ -1135,49 +1134,41 @@ fn emit_delete_insns_when_triggers_present(
     )?;
 
     // Fire AFTER DELETE triggers
-    if let Some(btree_table) = btree_table.filter(|_| has_delete_triggers) {
-        let relevant_triggers = get_triggers_including_temp(
-            &t_ctx.resolver,
-            namespace,
-            TriggerEvent::Delete,
-            TriggerTime::After,
-            None,
-            &btree_table,
-            connection,
-        );
-        if !relevant_triggers.is_empty() {
+    if let Some(firing) = &firing {
+        let after_triggers = t_ctx.resolver.triggers().of(firing, TriggerTime::After)?;
+        if !after_triggers.is_empty() {
             let columns_start_reg = columns_start_reg
                 .expect("columns_start_reg must be provided when there are triggers or RETURNING");
             let old_registers = (0..cols_len)
                 .map(|i| columns_start_reg + i)
                 .chain(std::iter::once(rowid_reg))
                 .collect::<Vec<_>>();
-            // A DELETE always fires its triggers with the default conflict
-            // resolution, never the enclosing statement's OR clause (see the
-            // BEFORE-trigger case above and SQLite's delete.c).
-            let trigger_ctx_after = TriggerContext::new(
-                btree_table,
-                None, // No NEW for DELETE
-                Some(old_registers),
-            );
-
-            for trigger in relevant_triggers {
-                fire_trigger(
-                    program,
-                    &mut t_ctx.resolver,
-                    trigger,
-                    &trigger_ctx_after,
-                    connection,
-                    namespace,
-                    skip_not_found_label,
-                )?;
-            }
+            let row = FiringRow::new(None, Some(old_registers), skip_not_found_label);
+            fire_triggers(program, &mut t_ctx.resolver, firing, &after_triggers, &row)?;
         }
     }
 
     program.preassign_label_to_next_insn(skip_not_found_label);
 
     Ok(())
+}
+
+/// This DELETE as the statement that fires the triggers of `table`, which is
+/// in `namespace`. A DELETE always fires its triggers with the default
+/// conflict resolution, never the enclosing statement's OR clause: SQLite
+/// codes row-delete triggers with OE_Default (delete.c). So a plain INSERT
+/// inside such a trigger aborts on a constraint violation even when an outer
+/// UPDATE/INSERT OR REPLACE is what ultimately fired this DELETE.
+fn delete_firing_statement(
+    table: &Arc<BTreeTable>,
+    namespace: NamespaceRef,
+) -> FiringStatement<'_> {
+    FiringStatement {
+        table,
+        namespace,
+        event: FiringEvent::Delete,
+        conflict_override: None,
+    }
 }
 
 /// Whether a DELETE of a row of `table` fires triggers. The DELETE that DROP

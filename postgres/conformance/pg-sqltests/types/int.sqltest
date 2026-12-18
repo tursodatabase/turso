@@ -358,6 +358,16 @@ expect {
     3000000000|b
 }
 
+test smallint-primary-key-default-can-conflict {
+    CREATE TABLE t (id smallint PRIMARY KEY DEFAULT 7, v text);
+    INSERT INTO t (v) VALUES ('original');
+    INSERT INTO t (v) VALUES ('changed')
+        ON CONFLICT (id) DO UPDATE SET v = excluded.v RETURNING id, v;
+}
+expect {
+    7|changed
+}
+
 test smallint-primary-key-refuses-a-duplicate {
     CREATE TABLE t (id smallint PRIMARY KEY, v text);
     INSERT INTO t VALUES (1, 'a');

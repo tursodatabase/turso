@@ -15,7 +15,7 @@ use turso_core::{
     numeric_function, stored_numeric_text, Numeric, NumericFunction, OpenOptions, Register, Result,
     Value,
 };
-use turso_pg_parser::sqlstate::{SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE, SQLSTATE_SYNTAX_ERROR};
+use turso_pg_catalog::errcodes::{ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, ERRCODE_SYNTAX_ERROR};
 
 const F_DECIMAL: u32 = 1 << 1;
 const F_LDECIMAL: u32 = 1 << 2;
@@ -124,11 +124,11 @@ impl NumDesc {
 }
 
 fn syntax_error(message: &str) -> turso_core::LimboError {
-    sqlstate_error(SQLSTATE_SYNTAX_ERROR, message, None)
+    sqlstate_error(ERRCODE_SYNTAX_ERROR, message, None)
 }
 
 fn syntax_error_with_detail(message: &str, detail: &str) -> turso_core::LimboError {
-    sqlstate_error(SQLSTATE_SYNTAX_ERROR, message, Some(detail.to_string()))
+    sqlstate_error(ERRCODE_SYNTAX_ERROR, message, Some(detail.to_string()))
 }
 
 /// `NUMDesc_prepare`.
@@ -479,7 +479,7 @@ fn decimal_shift(value: i64, multi: i32, is_int8: bool) -> Result<i64> {
 
 fn out_of_range(what: &str) -> turso_core::LimboError {
     sqlstate_error(
-        SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+        ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
         format!("{what} out of range"),
         None,
     )

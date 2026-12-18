@@ -40,6 +40,15 @@ verbatim. `genbki.pl` does not read it, and `initdb` runs it after it loads
 which `postgres.bki` leaves out, and the generator sets `pronargdefaults` and
 `proargdefaults` in `pg_proc` from it.
 
+`errcodes.txt` is `src/backend/utils/errcodes.txt` of the PostgreSQL source
+tree, copied verbatim. PostgreSQL's build makes `errcodes.h` from it. The
+generator writes `../src/errcodes.rs` from it: one constant for each error
+code that `../raised-errcodes.txt` lists, with the name of the C macro and
+the SQLSTATE as its value. That list has the conditions that Turso raises.
+No code reads the table as data, so a constant for a condition that Turso
+does not raise would have no use. To raise another condition, add its name
+to the list and run the generator.
+
 `pin_oids.h` is not a file of PostgreSQL. It has four `#define` lines of
 PostgreSQL, which `../update.sh` copies as they are: `FirstGenbkiObjectId`,
 `FirstUnpinnedObjectId` and `FirstNormalObjectId` from
@@ -63,8 +72,13 @@ Do not edit the file.
 
 Some rows depend on the image and not only on the release:
 
-- The cluster has the encoding UTF8 and the locale `en_US.utf8`, which the
-  rows of `pg_database` show.
+- The cluster has the encoding UTF8, the locale provider `builtin` with the
+  locale `C.UTF-8`, and `C` for the settings that the C library reads
+  (`initdb --locale-provider=builtin --builtin-locale=C.UTF-8 --locale=C`).
+  The rows of `pg_database` show it. PostgreSQL itself has the whole rule of
+  this locale: texts sort by code point, and letters change case by the
+  Unicode tables of PostgreSQL. A locale of the C library or of ICU has
+  rules in data files of the operating system, which tursopg does not have.
 - `pg_collation` has the collations of the operating system and of the ICU
   library of the image, with their versions.
 - The oids of the objects that `initdb` creates after it imports the
@@ -86,8 +100,9 @@ Two runs with the same image give the same file. The file leaves out
 postgres/catalog/update.sh REL_18_4
 ```
 
-This replaces `postgres.bki`, `system_functions.sql`, `pin_oids.h`,
-`initdb.bki` and `VERSION`, and generates `src/generated.rs` again. It needs Docker for
+This replaces `postgres.bki`, `system_functions.sql`, `errcodes.txt`,
+`pin_oids.h`, `initdb.bki` and `VERSION`, and generates `src/generated.rs`
+and `src/errcodes.rs` again. It needs Docker for
 `initdb.bki`. The generator stops with an error when a new file has a column
 type or a quoting form that it does not know.
 

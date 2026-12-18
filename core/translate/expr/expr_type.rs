@@ -305,6 +305,13 @@ impl<'a> TypeEnv<'a> {
         }
     }
 
+    pub(super) fn syms(&self) -> &SymbolTable {
+        match self {
+            Self::Statement { resolver, .. } => resolver.catalog.symbol_table,
+            Self::Table { syms, .. } => syms,
+        }
+    }
+
     /// The function a custom type's operator calls.
     pub(crate) fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
         match self {
@@ -453,7 +460,7 @@ impl ExprTyper<'_, '_> {
         subquery_id: ast::TableInternalId,
         column: usize,
     ) -> Option<ExprType> {
-        let subquery = self.env.resolver()?.row_value_subqueries.get(subquery_id)?;
+        let subquery = self.env.resolver()?.subqueries.row_value(subquery_id)?;
         Some(subquery.column(column)?.expr_type.clone())
     }
 
@@ -786,7 +793,8 @@ fn base_table_column_type(
     None
 }
 
-/// The type of a column of `table`, which for a virtual table is its declared registered type.
+/// The type of a column of `table`, which for a virtual table is its declared registered type,
+/// or an array of it.
 fn table_column_type(table: &Table, column: &Column, env: &TypeEnv) -> ExprType {
     let schema = env.schema();
     let declared = matches!(table, Table::Virtual(_))
@@ -798,10 +806,11 @@ fn table_column_type(table: &Table, column: &Column, env: &TypeEnv) -> ExprType 
         });
     if declared {
         if let Some(type_def) = schema.get_type_def_unchecked(&column.ty_str) {
-            return ExprType::Custom {
+            let scalar = ExprType::Custom {
                 type_def: Arc::clone(type_def),
                 params: column.ty_params.clone(),
             };
+            return ExprType::array(scalar, column.array_dimensions());
         }
     }
     column_type(column, table.is_strict(), schema)

@@ -2254,6 +2254,7 @@ mod tests {
             table,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
             indexed: None,
         });
 
@@ -2291,6 +2292,7 @@ mod tests {
             join_info: None,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
             table: Table::BTree(Arc::new(BTreeTable::new(
                 crate::schema::ident::SqliteIdentRules::get(),
                 0,
@@ -2331,6 +2333,7 @@ mod tests {
             join_info: None,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
             table: Table::BTree(Arc::new(BTreeTable::new(
                 crate::schema::ident::SqliteIdentRules::get(),
                 0,
@@ -2381,6 +2384,7 @@ mod tests {
             join_info: None,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
             indexed: None,
             table: Table::BTree(Arc::new(BTreeTable::new(
                 crate::schema::ident::SqliteIdentRules::get(),

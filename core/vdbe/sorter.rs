@@ -243,7 +243,7 @@ impl Sorter {
         self.records.is_empty() && self.chunks.is_empty()
     }
 
-    pub const fn has_more(&self) -> bool {
+    pub(super) const fn has_more(&self) -> bool {
         self.current.is_some()
     }
 
@@ -378,7 +378,7 @@ impl Sorter {
     /// Moves the current record out of the sorter, seeding the next
     /// [Sorter::next] call with `spent`'s allocation. This lets SorterData
     /// transfer records to a register with no allocation or payload copy.
-    pub fn take_current(&mut self, spent: RecordBuf) -> Option<ImmutableRecord> {
+    pub(super) fn take_current(&mut self, spent: RecordBuf) -> Option<ImmutableRecord> {
         let current = self.current.take();
         if current.is_some() {
             self.current = Some(ImmutableRecord::from_buf(spent));

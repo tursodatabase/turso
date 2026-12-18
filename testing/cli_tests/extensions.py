@@ -429,6 +429,8 @@ def test_kv():
     _test_kv(exec_name="sqlite3", ext_path=f"{DEBUG_DIR}/liblimbo_sqlite_test_ext")
     _test_kv_change_counts(exec_name=None, ext_path=f"{DEBUG_DIR}/libturso_ext_tests")
     _test_kv_change_counts(exec_name="sqlite3", ext_path=f"{DEBUG_DIR}/liblimbo_sqlite_test_ext")
+    _test_kv_filter_per_outer_row(exec_name=None, ext_path=f"{DEBUG_DIR}/libturso_ext_tests")
+    _test_kv_filter_per_outer_row(exec_name="sqlite3", ext_path=f"{DEBUG_DIR}/liblimbo_sqlite_test_ext")
 
 
 def _test_kv(exec_name, ext_path):
@@ -578,6 +580,30 @@ def _test_kv_change_counts(exec_name, ext_path):
         "SELECT changes(), total_changes();",
         lambda res: res == "1|7",
         "virtual table DELETE counts a change",
+    )
+    turso.quit()
+
+
+def _test_kv_filter_per_outer_row(exec_name, ext_path):
+    """The inner side of a join and a correlated subquery filter one cursor
+    once for each outer row. Each filter reads only the rows of its own key."""
+    console.info(f"Running test_kv_filter_per_outer_row for {ext_path} in {exec_name}")
+
+    turso = TestTursoShell(init_commands="", exec_name=exec_name)
+    turso.execute_dot(f".load {ext_path}")
+    turso.execute_dot("CREATE TABLE keys(k);")
+    turso.execute_dot("INSERT INTO keys VALUES ('a'), ('b'), ('missing'), ('c');")
+    turso.execute_dot("CREATE VIRTUAL TABLE t USING kv_store;")
+    turso.execute_dot("INSERT INTO t VALUES ('a', '1'), ('b', '2'), ('c', '3');")
+    turso.run_test_fn(
+        "SELECT keys.k, t.value FROM keys CROSS JOIN t WHERE t.key = keys.k;",
+        lambda res: res == "a|1\nb|2\nc|3",
+        "the inner side of a join reads the row of each outer key",
+    )
+    turso.run_test_fn(
+        "SELECT k, coalesce((SELECT value FROM t WHERE key = keys.k), 'none') FROM keys;",
+        lambda res: res == "a|1\nb|2\nmissing|none\nc|3",
+        "a correlated subquery reads the row of each outer key",
     )
     turso.quit()
 

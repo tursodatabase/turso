@@ -224,6 +224,7 @@ impl VirtualTable {
             columns.push(Column::from_definition(
                 definition,
                 FromDefinitionFlags::empty(),
+                false,
             )?);
         }
         // Like SQLite, HIDDEN marks the column and is not part of its declared type.
@@ -381,12 +382,6 @@ impl VirtualTableCursor {
 
     pub(crate) fn get_null_flag(&self) -> bool {
         self.null_flag
-    }
-
-    /// Whether this is the cursor of an internal virtual table, whose filter
-    /// starts a new scan each time.
-    pub(crate) fn is_internal(&self) -> bool {
-        matches!(&self.inner, VirtualTableCursorInner::Internal(_))
     }
 
     pub(crate) fn needs_close_at_done(&self) -> bool {

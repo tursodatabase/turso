@@ -6,6 +6,7 @@ use crate::namespace::NamespaceRef;
 use crate::schema::{
     SCHEMA_TABLE_NAME, SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME, TEMP_SCHEMA_TABLE_NAME_ALT,
 };
+use crate::translate::bind::BindContext;
 use crate::translate::catalog::{AggregateClauses, CatalogContext, WrittenCall};
 use crate::translate::expand::{append_table_star, expand_star, CteScope};
 use crate::translate::expr::custom_type_operators::argument_types;
@@ -314,6 +315,7 @@ impl BindScope<'_> {
                 rowid_referenced: false,
                 outer_join_may_null_extend: tables.outer_join_may_null_extend(t.internal_id),
                 scope_depth: 0,
+                permissions: t.permissions.clone(),
             });
         let queries_named = self.queries_named();
         let outer = tables
@@ -436,12 +438,12 @@ pub fn bind_and_rewrite_expr(
 
 /// Like [bind_and_rewrite_expr], and also binds each subquery expression and
 /// adds the subquery to `scope.subqueries`.
-pub fn bind_names_and_subqueries(
+pub(in crate::translate) fn bind_names_and_subqueries(
     top_level_expr: &mut ast::Expr,
     referenced_tables: Option<&mut TableReferences>,
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
-    program: &mut ProgramBuilder,
+    binder: &mut BindContext<'_>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     bind_names(
@@ -449,7 +451,7 @@ pub fn bind_names_and_subqueries(
         referenced_tables,
         scope,
         resolver,
-        Some((program, connection)),
+        Some((binder, connection)),
     )
 }
 
@@ -559,6 +561,7 @@ fn bind_self_reference_of(
             indexed: None,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
         }],
         vec![],
     );
@@ -608,11 +611,11 @@ fn bind_names(
     referenced_tables: Option<&mut TableReferences>,
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
-    planning: Option<(&mut ProgramBuilder, &Arc<crate::Connection>)>,
+    subquery_context: Option<(&mut BindContext<'_>, &Arc<crate::Connection>)>,
 ) -> Result<()> {
     let mut binding = NameBinding {
         tables: referenced_tables,
-        planning,
+        subquery_context,
         error: None,
         inlined_call: false,
         has_call_of_sql_function: false,
@@ -841,9 +844,9 @@ pub(crate) fn column_dialect_type(
 
 /// The state of one [bind_names] call. The function calls in the expression
 /// bind their parts with nested walks, which share it.
-struct NameBinding<'t, 'p, 'c> {
+struct NameBinding<'t, 'p, 'b> {
     tables: Option<&'t mut TableReferences>,
-    planning: Option<(&'p mut ProgramBuilder, &'c Arc<crate::Connection>)>,
+    subquery_context: Option<(&'p mut BindContext<'b>, &'p Arc<crate::Connection>)>,
     /// The last error, as SQLite's pParse->zErrMsg: each sqlite3ErrorMsg
     /// replaces the message before it.
     error: Option<LimboError>,
@@ -1186,9 +1189,18 @@ fn bind_window_call(
     let query = scope
         .query
         .expect("a clause that allows window functions belongs to a query");
-    let (parts, over) = function_call_parts(expr);
-    bind_list(binding, parts.arguments, &components_scope, resolver)?;
-    bind_list(binding, parts.order_by, &components_scope, resolver)?;
+    // The parts are taken apart at once, so the borrow of `expr` ends when
+    // each list is bound.
+    let (
+        CallParts {
+            arguments,
+            order_by,
+            filter,
+        },
+        over,
+    ) = function_call_parts(expr);
+    bind_list(binding, arguments, &components_scope, resolver)?;
+    bind_list(binding, order_by, &components_scope, resolver)?;
     let mut frame = None;
     if binding.error.is_none() {
         let named_window = match over.as_deref() {
@@ -1215,12 +1227,7 @@ fn bind_window_call(
             frame = window.frame_clause.as_mut();
         }
     }
-    bind_list(
-        binding,
-        parts.filter.into_iter(),
-        &components_scope,
-        resolver,
-    )?;
+    bind_list(binding, filter.into_iter(), &components_scope, resolver)?;
     if let Some(frame) = frame {
         for bound in std::iter::once(&mut frame.start).chain(frame.end.as_mut()) {
             if let ast::FrameBound::Preceding(e) | ast::FrameBound::Following(e) = bound {
@@ -1321,15 +1328,19 @@ fn bind_aggregate_call(
     let subqueries_before = scope
         .query
         .map_or(0, |query| query.subqueries.borrow().len());
-    let (parts, _) = function_call_parts(expr);
-    bind_list(binding, parts.arguments, &arguments_scope, resolver)?;
-    bind_list(binding, parts.order_by, &arguments_scope, resolver)?;
-    bind_list(
-        binding,
-        parts.filter.into_iter(),
-        &arguments_scope,
-        resolver,
-    )?;
+    // The parts are taken apart at once, so the borrow of `expr` ends when
+    // each list is bound.
+    let (
+        CallParts {
+            arguments,
+            order_by,
+            filter,
+        },
+        _,
+    ) = function_call_parts(expr);
+    bind_list(binding, arguments, &arguments_scope, resolver)?;
+    bind_list(binding, order_by, &arguments_scope, resolver)?;
+    bind_list(binding, filter.into_iter(), &arguments_scope, resolver)?;
     if binding.error.is_some() {
         return Ok(());
     }
@@ -1478,12 +1489,18 @@ fn bind_node(
     }
     let NameBinding {
         tables: referenced_tables,
-        planning,
+        subquery_context,
         ..
     } = binding;
     match expr {
+        // Policy scalar SELECTs are bound in their own scope by bind_policy_expr.
+        Expr::Subquery(_)
+            if matches!(scope.self_reference, Some(SelfReference::RowSecurityPolicy)) =>
+        {
+            return Ok(WalkControl::SkipChildren)
+        }
         Expr::Subquery(_) | Expr::Exists(_) | Expr::InSelect { .. } | Expr::InTable { .. } => {
-            let Some((program, connection)) = planning.as_mut() else {
+            let Some((binder, connection)) = subquery_context.as_mut() else {
                 crate::turso_assert_unreachable!("subquery reached a binder that cannot plan it");
             };
             bind_subquery(
@@ -1491,12 +1508,19 @@ fn bind_node(
                 referenced_tables.as_deref_mut(),
                 scope,
                 resolver,
-                program,
+                binder,
                 connection,
             )?;
         }
         Expr::Id(_) => {
-            return bind_id(expr, referenced_tables, planning, excluded, scope, resolver);
+            return bind_id(
+                expr,
+                referenced_tables,
+                subquery_context,
+                excluded,
+                scope,
+                resolver,
+            );
         }
         Expr::Qualified(..) => {
             return bind_qualified(expr, referenced_tables, excluded, scope, resolver);
@@ -1539,7 +1563,7 @@ fn check_declared_parameter_type(
 fn bind_id(
     expr: &mut Expr,
     referenced_tables: &mut Option<&mut TableReferences>,
-    planning: &mut Option<(&mut ProgramBuilder, &Arc<crate::Connection>)>,
+    subquery_context: &mut Option<(&mut BindContext<'_>, &Arc<crate::Connection>)>,
     excluded: &[TableInternalId],
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
@@ -1551,7 +1575,8 @@ fn bind_id(
     let Some(referenced_tables) = referenced_tables else {
         crate::bail_parse_error!("no such column: {}", id.as_str());
     };
-    let normalized_id = normalize_ident(resolver.schema().ident_rules(), id.as_str());
+    // The key borrows the name when the name is already in key form.
+    let normalized_id = resolver.schema().ident_rules().key(id.as_str());
 
     let alias = find_result_column_by_alias(
         resolver.schema().ident_rules(),
@@ -1584,6 +1609,7 @@ fn bind_id(
                     if !btree.has_rowid {
                         crate::bail_parse_error!("no such column: {}", id.as_str());
                     }
+                    referenced_tables.select_rowid(joined_tables[0].internal_id);
                     *expr = row_id_expr;
                     return Ok(WalkControl::Continue);
                 }
@@ -1593,6 +1619,7 @@ fn bind_id(
                         joined_tables.len() != 1
                     })?
                 {
+                    referenced_tables.select_rowid(joined_tables[0].internal_id);
                     *expr = row_id_expr;
                     return Ok(WalkControl::Continue);
                 }
@@ -1619,7 +1646,7 @@ fn bind_id(
             0,
             Some(referenced_tables),
             resolver,
-            planning,
+            subquery_context,
         )?;
         return Ok(WalkControl::SkipChildren);
     }
@@ -1650,7 +1677,7 @@ fn bind_id(
                 depth,
                 Some(referenced_tables),
                 resolver,
-                planning,
+                subquery_context,
             )?;
             // Like SQLite's resolveAlias with incrAggFunctionDepth,
             // the query of the alias computes the aggregates of
@@ -1716,8 +1743,10 @@ fn bind_qualified(
     let Some(referenced_tables) = referenced_tables else {
         crate::bail_parse_error!("no such column: {}.{}", tbl.as_str(), id.as_str());
     };
-    let normalized_table_name = normalize_ident(resolver.schema().ident_rules(), tbl.as_str());
-    let normalized_id = normalize_ident(resolver.schema().ident_rules(), id.as_str());
+    // A key borrows the name when the name is already in key form.
+    let rules = resolver.schema().ident_rules();
+    let normalized_table_name = rules.key(tbl.as_str());
+    let normalized_id = rules.key(id.as_str());
 
     let qualified_match = resolve_qualified_name(
         referenced_tables,
@@ -1744,7 +1773,6 @@ fn bind_qualified(
         // We do NOT reject ambiguous schemas at CREATE TABLE time because
         // the combinatorial explosion (CREATE TYPE, CREATE TABLE, ALTER TABLE)
         // makes that impractical. Deterministic precedence is sufficient.
-        let field_name = normalize_ident(resolver.schema().ident_rules(), id.as_str());
         if let Some(m) = find_custom_type_column(
             referenced_tables,
             &normalized_table_name,
@@ -1755,7 +1783,7 @@ fn bind_qualified(
                 m.table_id,
                 m.col_idx,
                 m.is_rowid_alias,
-                &field_name,
+                &normalized_id,
                 m.type_def,
             )?;
             referenced_tables.mark_column_used(m.table_id, m.col_idx);
@@ -2280,7 +2308,9 @@ pub(crate) fn is_window_function_call(expr: &Expr, resolver: &Resolver<'_>) -> b
 /// The expressions of a function call, which [bind_call] binds in the order
 /// of SQLite's resolveExprStep.
 struct CallParts<'e> {
-    arguments: Vec<&'e mut Expr>,
+    /// The arguments. Most calls have one or two, which the list keeps
+    /// inline. It takes 24 bytes, as a Vec does.
+    arguments: smallvec::SmallVec<[&'e mut Expr; 2]>,
     /// The ORDER BY and WITHIN GROUP expressions.
     order_by: Vec<&'e mut Expr>,
     /// The FILTER expression, if any.
@@ -2443,13 +2473,13 @@ fn bind_subquery(
     referenced_tables: Option<&mut TableReferences>,
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
-    program: &mut ProgramBuilder,
+    binder: &mut BindContext<'_>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     let query = scope
         .query
         .expect("a clause that binds subqueries belongs to a query");
-    let subquery_id = program.table_reference_counter.next();
+    let subquery_id = binder.table_reference_counter.next();
     // Like SQLite, a subquery in LIMIT or OFFSET cannot name the tables of the
     // queries around it.
     let outer_query_refs = match referenced_tables.as_deref() {
@@ -2534,14 +2564,14 @@ fn bind_subquery(
     } else {
         crate::translate::plan::QueryDestination::Unset
     };
-    let plan = crate::translate::select::bind_select_plan_from_arms(
+    let plan = crate::translate::select::bind_select_arms(
         select.body.select,
         select.body.compounds,
         select.with,
         select.order_by,
         select.limit,
         resolver,
-        program,
+        binder,
         &outer_query_refs,
         &BindScope {
             subquery_reads_aggregate: Some(&reads),
@@ -2556,7 +2586,7 @@ fn bind_subquery(
     let query_type = if is_exists {
         SubqueryType::Exists { result_reg: 0 }
     } else if lhs.is_some() {
-        resolver.in_subquery_column_types.insert(
+        resolver.subqueries.insert_in_column_types(
             subquery_id,
             (0..column_count)
                 .map(|i| super::expr_type::query_column_type(&plan, i, resolver))
@@ -2601,7 +2631,7 @@ fn bind_subquery(
         if let ([column], Some(tables)) = (columns.as_slice(), referenced_tables) {
             tables.add_scalar_subquery_affinity(subquery_id, column.affinity);
         }
-        resolver.row_value_subqueries.insert(
+        resolver.subqueries.insert_row_value(
             subquery_id,
             crate::translate::emitter::RowValueSubquery { columns },
         );
@@ -2648,13 +2678,13 @@ fn copy_subqueries_of_alias_value(
     depth: usize,
     mut referenced_tables: Option<&mut TableReferences>,
     resolver: &Resolver<'_>,
-    planning: &mut Option<(&mut ProgramBuilder, &Arc<crate::Connection>)>,
+    subquery_context: &mut Option<(&mut BindContext<'_>, &Arc<crate::Connection>)>,
 ) -> Result<()> {
     walk_expr_mut(value, &mut |expr: &mut Expr| -> Result<WalkControl> {
         let Expr::SubqueryResult { subquery_id, .. } = expr else {
             return Ok(WalkControl::Continue);
         };
-        let (program, _) = planning
+        let (binder, _) = subquery_context
             .as_mut()
             .expect("a clause that names an alias with a subquery binds subqueries");
         let mut copy = alias_scope
@@ -2666,24 +2696,24 @@ fn copy_subqueries_of_alias_value(
             .find(|subquery| subquery.internal_id == *subquery_id)
             .expect("an alias's subquery is in the list of the alias's query")
             .clone();
-        let copy_id = program.table_reference_counter.next();
+        let copy_id = binder.table_reference_counter.next();
         if let Some(columns) = resolver
-            .row_value_subqueries
-            .get(*subquery_id)
+            .subqueries
+            .row_value(*subquery_id)
             .map(|subquery| subquery.columns.clone())
         {
             if let ([column], Some(tables)) = (columns.as_slice(), referenced_tables.as_deref_mut())
             {
                 tables.add_scalar_subquery_affinity(copy_id, column.affinity);
             }
-            resolver.row_value_subqueries.insert(
+            resolver.subqueries.insert_row_value(
                 copy_id,
                 crate::translate::emitter::RowValueSubquery { columns },
             );
         }
-        if let Some(types) = resolver.in_subquery_column_types.get(*subquery_id) {
+        if let Some(types) = resolver.subqueries.in_column_types(*subquery_id) {
             let types = types.to_vec();
-            resolver.in_subquery_column_types.insert(copy_id, types);
+            resolver.subqueries.insert_in_column_types(copy_id, types);
         }
         copy.internal_id = copy_id;
         copy.same_query = None;
@@ -3582,6 +3612,7 @@ fn bind_qualified_name(
             };
             tracing::debug!("rewritten to rowid");
             table_references.mark_rowid_referenced(table_id);
+            table_references.select_rowid(table_id);
         }
     }
 }

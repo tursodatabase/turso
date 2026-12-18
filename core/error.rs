@@ -31,6 +31,42 @@ impl ConstraintKind {
     }
 }
 
+/// What a statement does for an error, as `Vdbe.errorAction` in SQLite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorAction {
+    /// Roll back the statement, and the transaction in autocommit mode.
+    Abort,
+    /// Keep the changes that the statement made before the error.
+    Fail,
+    /// Roll back the transaction.
+    Rollback,
+}
+
+impl ErrorAction {
+    /// The action of an error that conflict resolution `resolve_type` raises.
+    /// As in SQLite, FAIL and ROLLBACK keep their action, and every other
+    /// one aborts: IGNORE and REPLACE only raise an error when they cannot
+    /// resolve the conflict.
+    pub(crate) const fn from_resolve_type(resolve_type: crate::ast::ResolveType) -> Self {
+        use crate::ast::ResolveType;
+        match resolve_type {
+            ResolveType::Fail => Self::Fail,
+            ResolveType::Rollback => Self::Rollback,
+            ResolveType::Abort | ResolveType::Ignore | ResolveType::Replace => Self::Abort,
+        }
+    }
+}
+
+impl std::fmt::Display for ErrorAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Abort => "ABORT",
+            Self::Fail => "FAIL",
+            Self::Rollback => "ROLLBACK",
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ConstraintViolation {
     pub kind: ConstraintKind,
@@ -46,6 +82,9 @@ pub struct ConstraintViolation {
     /// statement. In that case, the statement checked a new constraint or index
     /// against the rows of the table.
     pub existing_row: bool,
+    /// What the statement does for the violation: the conflict resolution of
+    /// the constraint when it is FAIL or ROLLBACK, else ABORT.
+    pub(crate) error_action: ErrorAction,
 }
 
 /// The side of a foreign key that a violation is on, with the table on the
@@ -83,6 +122,7 @@ impl ConstraintViolation {
             row_values: false,
             foreign_key: None,
             existing_row: false,
+            error_action: ErrorAction::Abort,
         }
     }
 }
@@ -255,13 +295,13 @@ pub enum LimboError {
     #[error("{}", .0.message)]
     ConstraintViolation(Box<ConstraintViolation>),
     #[error("{0}")]
-    /// We need to specify for ROLLBACK|FAIL resolve types when to roll the tx back
-    /// so instead of matching on the string, we introduce a specific ForeignKeyConstraint error
+    /// A foreign key violation, raised with the message only. As every foreign
+    /// key violation, it aborts the statement.
     ForeignKeyConstraint(String),
-    /// An error that halts the statement with its own resolve type (RAISE, a
-    /// constraint-level ON CONFLICT clause, or a trigger step's OR clause).
+    /// A RAISE(ABORT | FAIL | ROLLBACK) error, with the action that it gives.
+    /// See [LimboError::error_action].
     #[error("{1}")]
-    Raise(crate::ast::ResolveType, Box<LimboError>),
+    Raise(ErrorAction, Box<LimboError>),
     #[error("RaiseIgnore")]
     RaiseIgnore,
     #[error("Extension error: {0}")]
@@ -700,7 +740,8 @@ impl LimboError {
     }
 
     /// Whether the error is a failed constraint or a value that a type
-    /// refuses, which the conflict clause of the statement handles.
+    /// refuses. Such an error has the result code SQLITE_CONSTRAINT. What the
+    /// statement does for it is [Self::error_action].
     pub fn is_constraint_failure(&self) -> bool {
         matches!(
             self,
@@ -710,6 +751,19 @@ impl LimboError {
                 | Self::NumberOutOfRange(_)
                 | Self::DivisionByZero
         )
+    }
+
+    /// What the statement does for the error, as `Vdbe.errorAction` in
+    /// SQLite: the action of a RAISE error or of a failed constraint, and
+    /// ABORT for every other error. So the conflict clause of the statement
+    /// does not apply to the other errors, such as a value that a STRICT
+    /// column refuses.
+    pub(crate) fn error_action(&self) -> ErrorAction {
+        match self {
+            Self::Raise(action, _) => *action,
+            Self::ConstraintViolation(violation) => violation.error_action,
+            _ => ErrorAction::Abort,
+        }
     }
 
     pub(crate) fn is_foreign_key_constraint(&self) -> bool {

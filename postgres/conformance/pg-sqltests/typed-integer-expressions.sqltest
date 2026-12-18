@@ -108,3 +108,10 @@ expect {
     1|11
     2|33
 }
+
+test separators-in-a-bigint-preserve-integer-division {
+    SELECT 10_000_000_000 / 3, 10_000_000_000 / 3 = 3333333333;
+}
+expect {
+    3333333333|t
+}

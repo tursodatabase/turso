@@ -100,14 +100,20 @@ struct WindowSubqueryContext<'a> {
 /// );
 /// ```
 #[turso_macros::trace_stack]
-pub fn plan_windows(
+pub(super) fn plan_windows(
     program: &mut ProgramBuilder,
     plan: &mut SelectPlan,
     resolver: &Resolver,
     windows: &mut Vec<Window>,
+    remaining_query_depth: usize,
 ) -> crate::Result<()> {
     // Remove named windows that are not referenced by any function, as they can be ignored.
     windows.retain(|w| !w.functions.is_empty());
+
+    // Each window that survives the rewrite adds one nested SELECT.
+    if windows.len() > remaining_query_depth {
+        return Err(super::emitter::query_nested_too_deeply_error());
+    }
 
     if !windows.is_empty() {
         // Sanity check: this should never happen because the syntax disallows combining VALUES with windows
@@ -148,8 +154,6 @@ fn prepare_window_subquery(
         processed_window_count,
     )?;
 
-    // Each window adds one level of subquery, so it counts as a nested query.
-    let nested_query = resolver.enter_nested_query()?;
     prepare_window_subquery(
         program,
         &mut inner_plan,
@@ -157,7 +161,6 @@ fn prepare_window_subquery(
         windows,
         processed_window_count + 1,
     )?;
-    drop(nested_query);
 
     add_window_subquery(
         outer_plan,
@@ -307,6 +310,7 @@ fn split_window_layer(
         estimated_cost: None,
         simple_aggregate: None,
         codegen_error: None,
+        bound_clauses: None,
     });
     move_subqueries_read_by_inner_plan(outer_plan, &mut inner_plan)?;
     Ok((Box::new(current_window), inner_plan, subquery_id))
@@ -1237,7 +1241,7 @@ fn emit_window_check_offset(
         constraint_info: None,
         err_code: crate::error::SQLITE_ERROR,
         description: msg.to_string(),
-        on_error: None,
+        on_error: crate::vdbe::insn::HaltAction::ABORT,
         description_reg: None,
     });
     program.preassign_label_to_next_insn(label_ok);
@@ -3993,7 +3997,7 @@ fn emit_first_value_nth_value_lookup(
                 constraint_info: None,
                 err_code: crate::error::SQLITE_ERROR,
                 description: "second argument to nth_value must be a positive integer".to_string(),
-                on_error: None,
+                on_error: crate::vdbe::insn::HaltAction::ABORT,
                 description_reg: None,
             });
             program.preassign_label_to_next_insn(lbl_n_ok);
@@ -4066,7 +4070,7 @@ fn emit_first_value_nth_value_lookup(
             err_code: crate::error::SQLITE_ERROR,
             description: "first_value/nth_value could not find a saved row within its frame"
                 .to_string(),
-            on_error: None,
+            on_error: crate::vdbe::insn::HaltAction::ABORT,
             description_reg: None,
         });
         // Past frame end falls through here with `result_reg` still NULL.

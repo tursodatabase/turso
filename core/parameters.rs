@@ -34,6 +34,15 @@ pub struct Parameters {
     /// makes preparing a statement with N parameters O(N^2) (e.g. a large
     /// multi-row `INSERT ... VALUES` with bound parameters).
     present: HashMap<NonZero<usize>, bool>,
+    /// The names of the named parameters. None until the first named
+    /// parameter, because most statements have none, and the two maps take
+    /// 64 bytes.
+    names: Option<Box<ParameterNames>>,
+}
+
+/// The names of the named parameters of a statement, in both directions.
+#[derive(Debug, Clone, Default)]
+struct ParameterNames {
     /// Named-parameter name -> index, for O(1) name dedup/lookup.
     name_to_index: HashMap<String, NonZero<usize>>,
     /// Index -> name for indices whose slot is a `Named` parameter. Lets us
@@ -48,13 +57,44 @@ impl Default for Parameters {
 }
 
 impl Parameters {
+    /// Register an `crate::ast::Parameter` in the parameter list. Returns the
+    /// `NonZeroUsize` index for use in `Insn::Variable`.
+    // Translation registers each parameter of a statement two times, and a
+    // multirow INSERT can have thousands of parameters.
+    #[inline]
+    pub(crate) fn register_parameter(
+        &mut self,
+        parameter: &crate::ast::Parameter,
+    ) -> NonZero<usize> {
+        let index = usize::try_from(parameter.index.get())
+            .expect("u32 parameter index must fit into usize")
+            .try_into()
+            .expect("parameter index must be non-zero");
+        match &parameter.kind {
+            crate::ast::ParameterKind::Named(name) => {
+                self.push_named_at(name.as_ref(), index);
+            }
+            crate::ast::ParameterKind::Numbered => {
+                self.push_numbered(index);
+            }
+            crate::ast::ParameterKind::Anonymous | crate::ast::ParameterKind::Declared(_) => {
+                self.push_index(index);
+            }
+            crate::ast::ParameterKind::CallerColumn { .. } => {
+                unreachable!(
+                    "a statement does not bind a column of its caller: the Param opcode reads it"
+                )
+            }
+        }
+        index
+    }
+
     pub fn new() -> Self {
         Self {
             next_index: 1.try_into().unwrap(),
             list: vec![],
             present: HashMap::default(),
-            name_to_index: HashMap::default(),
-            index_to_name: HashMap::default(),
+            names: None,
         }
     }
 
@@ -71,14 +111,14 @@ impl Parameters {
     }
 
     pub fn is_indexed(&self, index: NonZero<usize>) -> bool {
-        self.present.contains_key(&index) && !self.index_to_name.contains_key(&index)
+        self.present.contains_key(&index) && self.name_at(index).is_none()
     }
 
     /// The name of the parameter at `index`: the ":name"/"@name"/"$name"
     /// text for named parameters, "?N" for explicit numbered ones, and None
     /// for anonymous `?` slots, matching sqlite3_bind_parameter_name.
     pub fn name(&self, index: NonZero<usize>) -> Option<String> {
-        if let Some(name) = self.index_to_name.get(&index) {
+        if let Some(name) = self.name_at(index) {
             Some(name.clone())
         } else if self.present.get(&index).copied().unwrap_or(false) {
             Some(format!("?{index}"))
@@ -89,8 +129,8 @@ impl Parameters {
 
     pub fn index(&self, name: impl AsRef<str>) -> Option<NonZero<usize>> {
         let name = name.as_ref();
-        if let Some(index) = self.name_to_index.get(name) {
-            return Some(*index);
+        if let Some(index) = self.index_named(name) {
+            return Some(index);
         }
         // "?N" resolves to N when that numbered marker exists, as
         // sqlite3_bind_parameter_index does.
@@ -131,7 +171,7 @@ impl Parameters {
         // slot keeps its name — a later ?N spelling of the same index
         // neither renames it nor makes "?N" resolvable — and a numbered
         // slot keeps "?N" across later bare-? occurrences.
-        let numbered = numbered && !self.index_to_name.contains_key(&index);
+        let numbered = numbered && self.name_at(index).is_none();
         // An index that is present only gets its numbered bit. An insert would
         // also work, but it makes room for a new entry before it looks for the
         // key, so it grows a full map. A statement registers each of its
@@ -158,7 +198,7 @@ impl Parameters {
 
         // A `Named` slot already exists at this index: keep it (matching the
         // first name encountered), as the original list-scan did.
-        if let Some(existing_name) = self.index_to_name.get(&index) {
+        if let Some(existing_name) = self.name_at(index) {
             if existing_name != &name {
                 tracing::trace!(
                     "named parameter alias at {index} as {name}; keeping existing name {existing_name}"
@@ -174,17 +214,17 @@ impl Parameters {
 
         tracing::trace!("named parameter at {index} as {name}");
         self.present.insert(index, false);
-        self.name_to_index.entry(name.clone()).or_insert(index);
-        self.index_to_name.insert(index, name.clone());
+        let names = self.names.get_or_insert_with(Box::default);
+        names.name_to_index.entry(name.clone()).or_insert(index);
+        names.index_to_name.insert(index, name.clone());
         self.list.push(Parameter::Named(name, index));
         index
     }
 
     pub fn push(&mut self, name: impl AsRef<str>) -> NonZero<usize> {
         match name.as_ref() {
-            name if name.starts_with(['$', ':', '@', '#']) => match self.name_to_index.get(name) {
+            name if name.starts_with(['$', ':', '@', '#']) => match self.index_named(name) {
                 Some(index) => {
-                    let index = *index;
                     tracing::trace!("named parameter at {index} as {name}");
                     index
                 }
@@ -199,6 +239,16 @@ impl Parameters {
                 self.push_index(index)
             }
         }
+    }
+
+    /// The name of the `Named` parameter at `index`.
+    fn name_at(&self, index: NonZero<usize>) -> Option<&String> {
+        self.names.as_ref()?.index_to_name.get(&index)
+    }
+
+    /// The index of the named parameter `name`.
+    fn index_named(&self, name: &str) -> Option<NonZero<usize>> {
+        self.names.as_ref()?.name_to_index.get(name).copied()
     }
 }
 
