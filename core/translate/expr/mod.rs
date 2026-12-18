@@ -103,9 +103,11 @@ pub(crate) use affinity::{
 };
 pub(crate) use arrays::{emit_array_leaf_loop, emit_custom_type_encode_columns, ArrayInput};
 pub(crate) use binary::{row_value_component_expr, row_value_len};
-pub(super) use binding::bind_names_and_subqueries;
 pub use binding::{bind_and_rewrite_expr, BindScope};
-pub(super) use binding::{find_unqualified_column, for_each_outer_read, lookup_unqualified_column};
+pub(super) use binding::{
+    bind_names_and_subqueries, find_result_column_by_alias, find_unqualified_column,
+    for_each_outer_read, lookup_unqualified_column,
+};
 pub(crate) use columns::{emit_encoded_default, DefaultTarget};
 pub use columns::{emit_stored_column, emit_table_column};
 pub use condition::translate_condition_expr;
@@ -130,6 +132,7 @@ pub(crate) use emission::{
     emit_returning_results, emit_returning_scan_back, restore_returning_row_image_in_cache,
     seed_returning_row_image_in_cache,
 };
+pub(super) use metadata::build_between_terms;
 pub use metadata::ConditionMetadata;
 pub(crate) use translator::is_sqlite_cast_to;
 pub use translator::{
@@ -141,6 +144,7 @@ pub use utils::{
     skip_parens_and_collate, truth_test_rhs, unwrap_parens, unwrap_parens_owned,
 };
 pub use vectors::expr_vector_size;
+pub(super) use walk::expr_contains_subquery;
 pub(crate) use walk::{expr_contains_function, expression_can_fail_on_input, is_volatile_function};
 pub use walk::{
     expr_is_nondeterministic, expr_is_volatile, expr_references_any_subquery,

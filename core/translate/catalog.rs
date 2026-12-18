@@ -16,7 +16,7 @@ use crate::util::normalize_ident;
 use crate::{AggregateClause, DatabaseCatalog, LimboError, Result, RwLock, SymbolTable};
 
 use super::collate::TextCollation;
-use super::insert::expr_contains_subquery;
+use super::expr::expr_contains_subquery;
 use super::plan::BitSet;
 
 pub(crate) struct CatalogContext<'a> {
@@ -528,7 +528,6 @@ impl<'a> CatalogContext<'a> {
         use crate::translate::expr::{expr_contains_function, is_volatile_function};
 
         Ok(expr_contains_subquery(expr)
-            || crate::translate::expr::expr_references_any_subquery(expr)
             || expr_contains_function(expr, self, |func| {
                 is_volatile_function(func, self.dialect.as_ref())
             })?)

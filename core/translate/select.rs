@@ -18,12 +18,11 @@ use crate::translate::emitter::{OperationMode, Resolver};
 use crate::translate::expand::{expand_select, CteScope};
 use crate::translate::expr::expr_type::select_column_type;
 use crate::translate::expr::{
-    bind_and_rewrite_expr, bind_names_and_subqueries, column_reference_name, expr_is_volatile,
-    expr_vector_size, skip_parens_and_collate, walk_expr, walk_expr_mut, BindScope,
-    QueryBindContext, WalkControl,
+    bind_and_rewrite_expr, bind_names_and_subqueries, column_reference_name,
+    expr_contains_subquery, expr_is_volatile, expr_vector_size, skip_parens_and_collate, walk_expr,
+    walk_expr_mut, BindScope, QueryBindContext, WalkControl,
 };
 use crate::translate::group_by::compute_group_by_sort_order;
-use crate::translate::insert::expr_contains_subquery;
 use crate::translate::optimizer::{optimize_plan, Optimizable};
 use crate::translate::plan::SubqueryOrigin;
 use crate::translate::plan::{

@@ -124,6 +124,8 @@ SELECT * FROM logs WHERE message REGEXP '^ERROR:';
 
 ### Range and Membership Tests
 
+When the left-hand expression of `BETWEEN` or `NOT BETWEEN` calls a function that can return another value each time it runs, such as `random()`, it is evaluated once. This includes a call inside a subquery, a call inside a view or a CTE that a subquery reads, a row value, and a result-column alias in `WHERE`. When `BETWEEN` or `NOT BETWEEN` is itself the condition, the second comparison is skipped when the first determines the result. When the left-hand expression is evaluated once, a subquery in a bound (scalar, `IN`, or `EXISTS`) is evaluated before the comparisons, even when the first comparison determines the result. In the PostgreSQL dialect, the left-hand expression is evaluated once only when both bounds are literals.
+
 ```sql
 -- BETWEEN (inclusive on both ends)
 SELECT * FROM orders WHERE total BETWEEN 100 AND 500;

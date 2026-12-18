@@ -617,8 +617,8 @@ fn translate_leaf_condition_expr(
                 expr,
                 between_result_reg,
                 resolver,
+                BinaryEmitMode::Condition(condition_metadata),
             )?;
-            emit_cond_jump(program, condition_metadata, between_result_reg);
         }
         ast::Expr::Parameter(_) => {
             let reg = program.alloc_register();

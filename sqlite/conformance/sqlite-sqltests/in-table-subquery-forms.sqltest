@@ -1,0 +1,41 @@
+@database :memory:
+
+# `x IN table` is a subquery: the binder plans it like `x IN (SELECT ...)`.
+# Three places look for a subquery in the text of a clause before they bind it.
+# They must see the `IN table` form too. Without it, the binder reached the
+# subquery in a place that has no query to hold it, and the statement panicked.
+
+test insert-values-in-table {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2);
+    CREATE TABLE x(a);
+    INSERT INTO x VALUES (1 IN t);
+    INSERT INTO x VALUES (5 IN t);
+    INSERT INTO x VALUES (2 NOT IN t);
+    SELECT a FROM x ORDER BY rowid;
+}
+expect {
+    1
+    0
+    0
+}
+
+test compound-order-by-in-table {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2);
+    SELECT a FROM t UNION ALL SELECT 5 ORDER BY 1 IN t;
+}
+expect error {
+    1st ORDER BY term does not match any column in the result set
+}
+
+@skip-if sqlite "SQLite runs a subquery in the LIMIT of a recursive CTE"
+test recursive-cte-limit-in-table {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2);
+    WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c LIMIT 3 + (2 IN t))
+    SELECT count(*) FROM c;
+}
+expect error {
+    Subquery is not supported in this position
+}

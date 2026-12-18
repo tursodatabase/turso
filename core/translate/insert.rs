@@ -32,7 +32,7 @@ use crate::{
         expand::CteScope,
         expr::{
             bind_and_rewrite_expr, emit_constraint_values_output, emit_returning_results,
-            emit_returning_scan_back, restore_returning_row_image_in_cache,
+            emit_returning_scan_back, expr_contains_subquery, restore_returning_row_image_in_cache,
             seed_returning_row_image_in_cache, translate_expr, translate_expr_no_constant_opt,
             walk_expr, walk_expr_mut, BindScope, NoConstantOptReason, ReturningBufferCtx,
             WalkControl,
@@ -2405,24 +2405,6 @@ struct BoundInsertValues {
     values: Vec<Box<Expr>>,
     upsert_actions: Vec<(ResolvedUpsertTarget, Box<Upsert>)>,
     inserting_multiple_rows: bool,
-}
-
-/// Check if an expression contains a subquery (Subquery, InSelect, or Exists).
-/// This is used to detect when single-row VALUES should be routed through the
-/// multi-row path which has proper subquery handling.
-pub(crate) fn expr_contains_subquery(expr: &Expr) -> bool {
-    let mut found_subquery = false;
-    let _ = walk_expr(expr, &mut |e| {
-        if matches!(
-            e,
-            Expr::Subquery(_) | Expr::InSelect { .. } | Expr::Exists(_)
-        ) {
-            found_subquery = true;
-            return Ok(WalkControl::SkipChildren);
-        }
-        Ok(WalkControl::Continue)
-    });
-    found_subquery
 }
 
 /// Returns an error if the INSERT writes a value other than DEFAULT to a

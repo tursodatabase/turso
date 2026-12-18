@@ -81,6 +81,10 @@ expect {
     2
 }
 
+# Known difference from SQLite. A scalar subquery in a bound runs before the
+# comparisons, like an IN or EXISTS bound. So the counter in the bounds is
+# called for every row (12 calls for 4 rows), even when the lower bound already
+# decides. SQLite skips the upper bound: it returns 0 and makes 8 calls.
 @backend cli
 @skip-if sqlite "uses the Turso test-only counter"
 test between-subquery-lhs-and-bounds {
@@ -90,9 +94,26 @@ test between-subquery-lhs-and-bounds {
     WHERE (SELECT test_nondet_counter() % 2 + t.a * 0)
         BETWEEN (SELECT test_nondet_counter() % 2 + t.a * 0)
         AND (SELECT test_nondet_counter() % 2 + t.a * 0);
+    SELECT test_nondet_counter();
 }
 expect {
-    0
+    2
+    12
+}
+
+@backend cli
+@skip-if sqlite "uses the Turso test-only counter"
+test between-subquery-lhs-once-with-subquery-bounds {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3), (4);
+    SELECT COUNT(*) FROM t
+    WHERE (SELECT test_nondet_counter() % 2 + t.a * 0)
+        BETWEEN (SELECT t.a - t.a) AND (SELECT t.a - t.a);
+    SELECT test_nondet_counter();
+}
+expect {
+    2
+    4
 }
 
 @backend cli
@@ -119,6 +140,599 @@ test between-subquery-lhs-update {
 }
 expect {
     2
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-volatile-nonliteral-where {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3), (4);
+    SELECT COUNT(*) FROM t WHERE test_nondet_counter() % 2 BETWEEN a - a AND 0;
+}
+expect {
+    2
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test not-between-volatile-nonliteral-where {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3), (4);
+    SELECT COUNT(*) FROM t WHERE test_nondet_counter() % 2 NOT BETWEEN a - a AND 0;
+}
+expect {
+    2
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-volatile-nonliteral-delete {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3), (4);
+    DELETE FROM t WHERE test_nondet_counter() % 2 BETWEEN a - a AND 0;
+    SELECT COUNT(*) FROM t;
+}
+expect {
+    2
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-volatile-nonliteral-update {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 0), (2, 0), (3, 0), (4, 0);
+    UPDATE t SET b = 1 WHERE test_nondet_counter() % 2 BETWEEN a - a AND 0;
+    SELECT SUM(b) FROM t;
+}
+expect {
+    2
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-volatile-nonliteral-subquery {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3), (4);
+    SELECT COUNT(*) FROM t
+    WHERE (SELECT test_nondet_counter() % 2 + t.a * 0) BETWEEN a - a AND 0;
+}
+expect {
+    2
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-volatile-equal-bound-value {
+    SELECT test_nondet_counter() BETWEEN test_nondet_counter() AND 10;
+    SELECT test_nondet_counter() NOT BETWEEN test_nondet_counter() AND 10;
+    SELECT test_nondet_counter();
+}
+expect {
+    0
+    1
+    4
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-counter-group-by-key {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+    SELECT (SELECT test_nondet_counter() + t.a * 0) BETWEEN 0 AND 0 FROM t GROUP BY a;
+    SELECT test_nondet_counter();
+}
+expect {
+    1
+    0
+    0
+    3
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-counter-group-by-sorter {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+    SELECT (SELECT test_nondet_counter() + t.a * 0) BETWEEN 0 AND 0 FROM t GROUP BY b;
+    SELECT test_nondet_counter();
+}
+expect {
+    1
+    0
+    0
+    3
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-counter-having {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+    SELECT a FROM t GROUP BY a HAVING (SELECT test_nondet_counter() + t.a * 0) BETWEEN 0 AND 0 ORDER BY a;
+    SELECT test_nondet_counter();
+}
+expect {
+    1
+    3
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-counter-order-by {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+    SELECT a FROM t ORDER BY (SELECT test_nondet_counter() + t.a * 0) BETWEEN 0 AND 0, a;
+    SELECT test_nondet_counter();
+}
+expect {
+    2
+    3
+    1
+    3
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-counter-distinct {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+    SELECT DISTINCT (SELECT test_nondet_counter() + t.a * 0) BETWEEN 0 AND 0 FROM t;
+    SELECT test_nondet_counter();
+}
+expect {
+    1
+    0
+    3
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-counter-right-join {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+    CREATE TABLE u(a INTEGER PRIMARY KEY);
+    INSERT INTO u VALUES (1), (4);
+    SELECT t.a, u.a FROM t RIGHT JOIN u ON t.a = u.a
+    WHERE (SELECT test_nondet_counter() % 2 + coalesce(t.a, 0) * 0) BETWEEN 0 AND 0
+    ORDER BY t.a, u.a;
+    SELECT test_nondet_counter();
+}
+expect {
+    1|1
+    4
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-counter-full-join {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+    CREATE TABLE u(a INTEGER PRIMARY KEY);
+    INSERT INTO u VALUES (1), (4);
+    SELECT t.a, u.a FROM t FULL JOIN u ON t.a = u.a
+    WHERE (SELECT test_nondet_counter() % 2 + coalesce(t.a, 0) * 0) BETWEEN 0 AND 0
+    ORDER BY t.a, u.a;
+    SELECT test_nondet_counter();
+}
+expect {
+    1|1
+    3|
+    6
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-counter-left-join-unmatched {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1);
+    CREATE TABLE u(a);
+    SELECT t.a, (SELECT test_nondet_counter() + coalesce(u.a, 0)) BETWEEN 0 AND 0
+    FROM t LEFT JOIN u ON t.a = u.a;
+    SELECT test_nondet_counter();
+}
+expect {
+    1|1
+    1
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-counter-group-by-key-not {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+    SELECT (SELECT test_nondet_counter() + t.a * 0) NOT BETWEEN 0 AND 0 FROM t GROUP BY a;
+    SELECT test_nondet_counter();
+}
+expect {
+    0
+    1
+    1
+    3
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-counter-group-by-sorter-not {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+    SELECT (SELECT test_nondet_counter() + t.a * 0) NOT BETWEEN 0 AND 0 FROM t GROUP BY b;
+    SELECT test_nondet_counter();
+}
+expect {
+    0
+    1
+    1
+    3
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-counter-having-not {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+    SELECT a FROM t GROUP BY a HAVING (SELECT test_nondet_counter() + t.a * 0) NOT BETWEEN 0 AND 0 ORDER BY a;
+    SELECT test_nondet_counter();
+}
+expect {
+    2
+    3
+    3
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-counter-order-by-not {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+    SELECT a FROM t ORDER BY (SELECT test_nondet_counter() + t.a * 0) NOT BETWEEN 0 AND 0, a;
+    SELECT test_nondet_counter();
+}
+expect {
+    1
+    2
+    3
+    3
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-counter-distinct-not {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+    SELECT DISTINCT (SELECT test_nondet_counter() + t.a * 0) NOT BETWEEN 0 AND 0 FROM t;
+    SELECT test_nondet_counter();
+}
+expect {
+    0
+    1
+    3
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-counter-right-join-not {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+    CREATE TABLE u(a INTEGER PRIMARY KEY);
+    INSERT INTO u VALUES (1), (4);
+    SELECT t.a, u.a FROM t RIGHT JOIN u ON t.a = u.a
+    WHERE (SELECT test_nondet_counter() % 2 + coalesce(t.a, 0) * 0) NOT BETWEEN 0 AND 0
+    ORDER BY t.a, u.a;
+    SELECT test_nondet_counter();
+}
+expect {
+    3
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-counter-full-join-not {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+    CREATE TABLE u(a INTEGER PRIMARY KEY);
+    INSERT INTO u VALUES (1), (4);
+    SELECT t.a, u.a FROM t FULL JOIN u ON t.a = u.a
+    WHERE (SELECT test_nondet_counter() % 2 + coalesce(t.a, 0) * 0) NOT BETWEEN 0 AND 0
+    ORDER BY t.a, u.a;
+    SELECT test_nondet_counter();
+}
+expect {
+    2|
+    5
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-counter-left-join-unmatched-not {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1);
+    CREATE TABLE u(a);
+    SELECT t.a, (SELECT test_nondet_counter() + coalesce(u.a, 0)) NOT BETWEEN 0 AND 0
+    FROM t LEFT JOIN u ON t.a = u.a;
+    SELECT test_nondet_counter();
+}
+expect {
+    1|0
+    1
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-counter-empty-aggregate {
+    CREATE TABLE t(a);
+    SELECT count(*), (SELECT test_nondet_counter() + coalesce(t.a, 0)) BETWEEN 0 AND 0 FROM t;
+    SELECT test_nondet_counter();
+}
+expect {
+    0|1
+    1
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-counter-empty-aggregate-not {
+    CREATE TABLE t(a);
+    SELECT count(*), (SELECT test_nondet_counter() + coalesce(t.a, 0)) NOT BETWEEN 0 AND 0 FROM t;
+    SELECT test_nondet_counter();
+}
+expect {
+    0|0
+    1
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-once-alias-where {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3), (4);
+    SELECT test_nondet_counter() % 2 AS r, a FROM t WHERE r BETWEEN a - a AND 0;
+}
+expect {
+    1|1
+    1|2
+    1|3
+    1|4
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-alias-of-correlated-subquery {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3), (4);
+    SELECT (SELECT test_nondet_counter() % 2 + t.a * 0) AS v, a
+    FROM t WHERE a > 0 AND v BETWEEN a - a AND 0;
+    SELECT test_nondet_counter();
+}
+expect {
+    1|1
+    1|2
+    1|3
+    1|4
+    8
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-alias-of-enclosing-query {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3), (4);
+    SELECT test_nondet_counter() % 2 AS v, a FROM t
+    WHERE EXISTS (SELECT 1 WHERE v BETWEEN t.a - t.a AND 0);
+    SELECT test_nondet_counter();
+}
+expect {
+    1|1
+    1|2
+    1|3
+    1|4
+    8
+}
+
+test between-alias-with-missing-column-keeps-where-error-order {
+    SELECT 1 AS v WHERE missing_first AND (v + missing_later) BETWEEN 0 AND 1;
+}
+expect error {
+    no such column: missing_first
+}
+
+test between-alias-keeps-where-error-order {
+    SELECT 1 AS v WHERE missing_first AND abs(v, 2) BETWEEN 0 AND 1;
+}
+expect error {
+    no such column: missing_first
+}
+
+# The binder reads `a IN u` as a subquery, so it cannot bind a copy of this left side.
+test between-alias-with-in-table-in-left-side {
+    CREATE TABLE u(k);
+    INSERT INTO u VALUES (1), (2);
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3), (4);
+    SELECT a, a * 1 AS v FROM t WHERE (v + (a IN u)) BETWEEN 3 AND 3 ORDER BY a;
+}
+expect {
+    2|2
+    3|3
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-once-alias-not-where {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3), (4);
+    SELECT test_nondet_counter() % 2 AS r, a FROM t WHERE r NOT BETWEEN a - a AND 0;
+}
+expect {
+    0|2
+    0|3
+    0|4
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-once-subquery-lower {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3), (4);
+    SELECT COUNT(*) FROM t WHERE test_nondet_counter() % 2 BETWEEN (SELECT 0) AND 0;
+}
+expect {
+    2
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-once-subquery-upper {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3), (4);
+    SELECT COUNT(*) FROM t WHERE test_nondet_counter() % 2 BETWEEN a - a AND (SELECT 0);
+}
+expect {
+    2
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-once-subquery-correlated {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3), (4);
+    SELECT COUNT(*) FROM t WHERE test_nondet_counter() % 2 BETWEEN 0 AND (SELECT t.a - t.a);
+}
+expect {
+    2
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-once-subquery-not-where {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3), (4);
+    SELECT COUNT(*) FROM t WHERE test_nondet_counter() % 2 NOT BETWEEN (SELECT 0) AND 0;
+}
+expect {
+    2
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-once-alias-subquery-bound {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3), (4);
+    SELECT test_nondet_counter() % 2 AS r, a FROM t WHERE r BETWEEN a - a AND (SELECT 0);
+}
+expect {
+    1|1
+    1|2
+    1|3
+    1|4
+}
+
+# A column wins over a SELECT-list alias with the same name, even when the alias calls a
+# nondeterministic function. The comparisons still use the column's affinity and collation.
+test between-column-wins-over-volatile-alias-of-same-name {
+    CREATE TABLE t(a INTEGER, s TEXT COLLATE NOCASE);
+    INSERT INTO t VALUES (2, 'B'), (3, 'c'), (10, 'a');
+    SELECT a, random() * 0 AS a FROM t WHERE a BETWEEN '2' AND '3' ORDER BY 1;
+    SELECT s, random() * 0 AS s FROM t WHERE s NOT BETWEEN 'A' AND 'B' ORDER BY 1;
+}
+expect {
+    2|0
+    3|0
+    c|0
+}
+
+# When a column or an earlier alias wins over a nondeterministic alias of the same name, the
+# BETWEEN is still split, so it matches the BETWEEN predicate of the partial index.
+test between-column-shadowing-volatile-alias-matches-partial-index {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (0), (1), (2);
+    CREATE INDEX ix ON t(a) WHERE a BETWEEN 0 AND 1;
+    SELECT random() * 0 AS a FROM t INDEXED BY ix WHERE a BETWEEN 0 AND 1;
+}
+expect {
+    0
+    0
+}
+
+test between-first-of-two-aliases-matches-partial-index {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (0), (1), (2);
+    CREATE INDEX ix ON t(a) WHERE a BETWEEN 0 AND 1;
+    SELECT a AS r, random() * 0 AS r FROM t INDEXED BY ix WHERE r BETWEEN 0 AND 1 ORDER BY 1;
+}
+expect {
+    0|0
+    1|0
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-once-in-select-bound {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3), (4);
+    SELECT COUNT(*) FROM t WHERE test_nondet_counter() % 2 BETWEEN 0 AND (0 IN (SELECT 1));
+}
+expect {
+    2
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-once-exists-bound {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3), (4);
+    SELECT COUNT(*) FROM t WHERE test_nondet_counter() % 2 BETWEEN 0 AND EXISTS(SELECT 1 WHERE 0);
+}
+expect {
+    2
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-once-row-where {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3), (4);
+    SELECT COUNT(*) FROM t WHERE (test_nondet_counter() % 2, 0) BETWEEN (a - a, 0) AND (0, 0);
+}
+expect {
+    2
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-once-row-not-where {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3), (4);
+    SELECT COUNT(*) FROM t WHERE (test_nondet_counter() % 2, 0) NOT BETWEEN (a - a, 0) AND (0, 0);
+}
+expect {
+    2
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-once-row-value {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3), (4);
+    SELECT SUM((test_nondet_counter() % 2, 0) BETWEEN (0, 0) AND (0, 0)) FROM t;
+}
+expect {
+    2
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-once-row-components {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3), (4);
+    SELECT SUM((test_nondet_counter() % 3, test_nondet_counter() % 3) BETWEEN (0, 1) AND (0, 1)) FROM t;
+    SELECT test_nondet_counter();
+}
+expect {
+    2
+    8
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-once-row-null-affinity-collation {
+    CREATE TABLE t(a TEXT, b REAL, c TEXT COLLATE NOCASE);
+    INSERT INTO t VALUES ('1', 1, 'B'), (NULL, NULL, NULL), ('2', 2, 'a');
+    SELECT (test_nondet_counter() % 1, a) BETWEEN (0, b) AND (0, b),
+           (test_nondet_counter() % 1, c) BETWEEN (0, 'b') AND (0, 'b') FROM t;
+    SELECT test_nondet_counter();
+}
+expect {
+    1|1
+    |
+    1|0
+    6
+}
+
+test between-volatile-condition-skips-upper-bound {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3), (4);
+    SELECT COUNT(*) FROM t WHERE random() % 1 BETWEEN a AND json('bad');
+}
+expect {
+    0
+}
+
+test not-between-volatile-condition-skips-upper-bound {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3), (4);
+    SELECT COUNT(*) FROM t WHERE random() % 1 NOT BETWEEN a AND json('bad');
+}
+expect {
+    4
+}
+
+test between-volatile-value-evaluates-both-bounds {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1);
+    SELECT random() % 1 BETWEEN 1 AND json('bad') FROM t;
+}
+expect error {
+    malformed JSON
 }
 
 # Regression test: multi-index OR must not be used when NOT BETWEEN bounds depend
@@ -237,4 +851,374 @@ test between-deterministic-partial-index-predicate {
 expect {
     a
     bb
+}
+
+test between-row-value-in-select-list {
+    SELECT (1, 2) BETWEEN (0, 0) AND (3, 3), (1, 2) NOT BETWEEN (0, 0) AND (3, 3), (5, 2) BETWEEN (0, 0) AND (3, 3);
+}
+expect {
+    1|0|0
+}
+
+# A comparison applies the column affinity of one side to the other side. The two comparisons
+# of a BETWEEN must not see each other's converted value.
+test between-affinity-does-not-leak-between-comparisons {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, i INTEGER, r REAL, s TEXT);
+    INSERT INTO t VALUES (1, 1, 1.5, 'a'), (2, 2, 2.0, 'B'), (3, 0, -1.0, '');
+    SELECT id, i || '' BETWEEN r AND 2.5, (random() % 1) + i NOT BETWEEN s AND 0 FROM t ORDER BY id;
+}
+expect {
+    1|0|1
+    2|0|1
+    3|0|0
+}
+
+# When both sides of a comparison have an explicit COLLATE, the left side decides.
+test between-explicit-collation-of-the-left-side-wins-over-the-bounds {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2);
+    SELECT COUNT(*) FROM t WHERE (SELECT 'B' || (t.a * 0)) COLLATE NOCASE BETWEEN 'a' COLLATE BINARY AND 'c' COLLATE BINARY;
+    SELECT COUNT(*) FROM t WHERE (SELECT 'B' || (t.a * 0)) COLLATE NOCASE NOT BETWEEN 'a' COLLATE BINARY AND 'c' COLLATE BINARY;
+    SELECT (SELECT 'B' || (t.a * 0)) COLLATE NOCASE BETWEEN 'a' COLLATE BINARY AND 'c' COLLATE BINARY FROM t;
+}
+expect {
+    2
+    0
+    1
+    1
+}
+
+test between-row-explicit-collation-of-the-left-side-wins-over-the-bounds {
+    CREATE TABLE t(a TEXT);
+    INSERT INTO t VALUES ('B'), ('c'), ('D');
+    SELECT COUNT(*) FROM t WHERE ((SELECT t.a) COLLATE NOCASE, 1) BETWEEN ('b' COLLATE BINARY, 0) AND ('d' COLLATE BINARY, 2);
+    SELECT COUNT(*) FROM t WHERE ((SELECT t.a) COLLATE NOCASE, 1) NOT BETWEEN ('b' COLLATE BINARY, 0) AND ('d' COLLATE BINARY, 2);
+}
+expect {
+    3
+    0
+}
+
+# The same checks with a left side that calls random(). That BETWEEN is not split, so the
+# comparisons come from the code that evaluates the left side once, and it must pass the
+# left side first.
+test between-volatile-explicit-collation-of-the-left-side-wins-over-the-bounds {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2);
+    SELECT COUNT(*) FROM t WHERE ('B' || (random() * 0)) COLLATE NOCASE BETWEEN 'a' COLLATE BINARY AND 'c' COLLATE BINARY;
+    SELECT COUNT(*) FROM t WHERE ('B' || (random() * 0)) COLLATE NOCASE NOT BETWEEN 'a' COLLATE BINARY AND 'c' COLLATE BINARY;
+    SELECT ('B' || (random() * 0)) COLLATE NOCASE BETWEEN 'a' COLLATE BINARY AND 'c' COLLATE BINARY FROM t;
+}
+expect {
+    2
+    0
+    1
+    1
+}
+
+test between-volatile-row-explicit-collation-of-the-left-side-wins-over-the-bounds {
+    CREATE TABLE t(a TEXT);
+    INSERT INTO t VALUES ('B'), ('c'), ('D');
+    SELECT COUNT(*) FROM t WHERE (substr(t.a, 1 + random() * 0) COLLATE NOCASE, 1) BETWEEN ('b' COLLATE BINARY, 0) AND ('d' COLLATE BINARY, 2);
+    SELECT COUNT(*) FROM t WHERE (substr(t.a, 1 + random() * 0) COLLATE NOCASE, 1) NOT BETWEEN ('b' COLLATE BINARY, 0) AND ('d' COLLATE BINARY, 2);
+}
+expect {
+    3
+    0
+}
+
+# A left side that has the same value every time it runs can be split, so an
+# index on a bound can serve the range. SQLite searches the index here too.
+test between-date-function-left-side-uses-the-index {
+    CREATE TABLE e(s, f);
+    CREATE INDEX es ON e(s);
+    EXPLAIN QUERY PLAN SELECT * FROM e WHERE date('now') BETWEEN s AND f;
+}
+expect pattern {
+    SEARCH e USING INDEX es
+}
+
+test between-constant-subquery-left-side-uses-the-index {
+    CREATE TABLE r(lo, hi);
+    CREATE INDEX rlo ON r(lo);
+    EXPLAIN QUERY PLAN SELECT * FROM r WHERE (SELECT 15) BETWEEN lo AND hi;
+}
+expect pattern {
+    SEARCH r USING INDEX rlo
+}
+
+# One literal bound does not keep the BETWEEN whole. The left side has the same
+# value for the whole statement, so the index on lo can still serve the range.
+test between-constant-subquery-left-side-with-one-literal-bound-uses-the-index {
+    CREATE TABLE r(lo, hi);
+    CREATE INDEX rlo ON r(lo);
+    EXPLAIN QUERY PLAN SELECT * FROM r WHERE (SELECT 15) BETWEEN lo AND 20;
+}
+expect pattern {
+    SEARCH r USING INDEX rlo
+}
+
+test between-deterministic-subquery-left-side-with-column-bounds {
+    CREATE TABLE u(k, v);
+    INSERT INTO u VALUES (1, 5), (1, 9), (2, 3), (3, 7);
+    CREATE TABLE t(k, lo, hi);
+    INSERT INTO t VALUES (1, 6, 9), (1, 10, 12), (2, 0, 2), (2, 3, 3), (3, NULL, 9), (4, 0, 9);
+    SELECT k, lo, hi FROM t
+    WHERE (SELECT max(v) FROM u WHERE u.k = t.k) BETWEEN lo AND hi ORDER BY k, lo;
+    SELECT '--';
+    SELECT k, lo, hi FROM t
+    WHERE (SELECT max(v) FROM u WHERE u.k = t.k) NOT BETWEEN lo AND hi ORDER BY k, lo;
+}
+expect {
+    1|6|9
+    2|3|3
+    --
+    1|10|12
+    2|0|2
+}
+
+# A subquery in the left side reads a CTE, a view, or a table that a CTE hides. The text
+# of the left side does not show a call in the body of such a source. The BETWEEN stays
+# whole, so the left side runs once: the counter gives 0 one time and 1 after that.
+@skip-if sqlite "uses the Turso test-only counter"
+test between-cte-in-left-side-subquery-runs-once {
+    CREATE TABLE t(a, lo, hi);
+    INSERT INTO t VALUES (1, 0, 0), (2, 0, 0), (3, 0, 0);
+    WITH c(n) AS (SELECT test_nondet_counter()) SELECT count(*) FROM t WHERE (SELECT n FROM c) BETWEEN lo AND hi;
+    SELECT test_nondet_counter();
+}
+expect {
+    3
+    1
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-view-in-left-side-subquery-runs-once {
+    CREATE TABLE t(a, lo, hi);
+    INSERT INTO t VALUES (1, 0, 0), (2, 0, 0), (3, 0, 0);
+    CREATE VIEW v(n) AS SELECT test_nondet_counter();
+    SELECT count(*) FROM t WHERE (SELECT n FROM v) BETWEEN lo AND hi;
+    SELECT test_nondet_counter();
+}
+expect {
+    3
+    1
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-cte-that-hides-table-in-left-side-subquery-runs-once {
+    CREATE TABLE t(a, lo, hi);
+    INSERT INTO t VALUES (1, 0, 0), (2, 0, 0), (3, 0, 0);
+    CREATE TABLE u(n);
+    INSERT INTO u VALUES (5);
+    WITH u(n) AS (SELECT test_nondet_counter()) SELECT count(*) FROM t WHERE (SELECT n FROM u) BETWEEN lo AND hi;
+    SELECT test_nondet_counter();
+}
+expect {
+    3
+    1
+}
+
+# The subquery has a WITH clause of its own, and the CTE reads a view.
+@skip-if sqlite "uses the Turso test-only counter"
+test between-cte-over-view-in-left-side-subquery-runs-once {
+    CREATE TABLE t(a, lo, hi);
+    INSERT INTO t VALUES (1, 0, 0), (2, 0, 0), (3, 0, 0);
+    CREATE VIEW v(n) AS SELECT test_nondet_counter();
+    SELECT count(*) FROM t WHERE (WITH c(n) AS (SELECT n FROM v) SELECT n FROM c) BETWEEN lo AND hi;
+    SELECT test_nondet_counter();
+}
+expect {
+    3
+    1
+}
+
+# The left side is `x IN view`. The view gives 0 the first time, so the left side is 1, and
+# `1 BETWEEN 1 AND 0` is false. When the left side runs twice, the view gives -1 the
+# second time, the left side is 0, and the second comparison is true.
+@skip-if sqlite "uses the Turso test-only counter"
+test between-in-view-in-left-side-runs-once {
+    CREATE TABLE t(a, lo, hi);
+    INSERT INTO t VALUES (1, 1, 0), (2, 1, 0), (3, 1, 0);
+    CREATE VIEW v(x) AS SELECT -test_nondet_counter();
+    SELECT count(*) FROM t WHERE (0 IN v) BETWEEN lo AND hi;
+    SELECT test_nondet_counter();
+}
+expect {
+    0
+    1
+}
+
+# A subquery in the left side names an alias that calls the counter. The alias gives 0 the
+# first time, and `0 BETWEEN 0 + 0 AND -1` is false: no row. Then the counter gives 1.
+@skip-if sqlite "uses the Turso test-only counter"
+test between-alias-with-counter-named-in-left-side-subquery {
+    SELECT -test_nondet_counter() AS x WHERE (SELECT x) BETWEEN 0 + 0 AND -1;
+    SELECT test_nondet_counter();
+}
+expect {
+    1
+}
+
+# A subquery that reads only tables is split, so the index on a bound is used. A CTE that
+# does not hide the table does not change that.
+test between-subquery-over-table-in-left-side-uses-the-index {
+    CREATE TABLE r(lo, hi);
+    CREATE TABLE u(v);
+    CREATE INDEX rlo ON r(lo);
+    EXPLAIN QUERY PLAN SELECT * FROM r WHERE (SELECT max(v) FROM u) BETWEEN lo AND hi;
+}
+expect pattern {
+    SEARCH r USING INDEX rlo
+}
+
+test between-in-table-in-left-side-uses-the-index {
+    CREATE TABLE r(lo, hi);
+    CREATE TABLE u(v);
+    CREATE INDEX rlo ON r(lo);
+    EXPLAIN QUERY PLAN SELECT * FROM r WHERE (1 IN u) BETWEEN lo AND hi;
+}
+expect pattern {
+    SEARCH r USING INDEX rlo
+}
+
+test between-subquery-over-table-with-other-cte-in-scope-uses-the-index {
+    CREATE TABLE r(lo, hi);
+    CREATE TABLE u(v);
+    CREATE INDEX rlo ON r(lo);
+    EXPLAIN QUERY PLAN WITH c(x) AS (SELECT 1) SELECT * FROM r WHERE (SELECT max(v) FROM u) BETWEEN lo AND hi;
+}
+expect pattern {
+    SEARCH r USING INDEX rlo
+}
+
+# The left side names an alias that calls the counter, and it holds a subquery.
+# It stays whole. The counter runs once in WHERE and once in the result column
+# for each row: 8 calls for 4 rows.
+@skip-if sqlite "uses the Turso test-only counter"
+test between-once-alias-and-subquery-in-left-side {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3), (4);
+    SELECT test_nondet_counter() % 2 AS r, a FROM t
+    WHERE r + (SELECT 0) BETWEEN a - a AND 0;
+    SELECT test_nondet_counter();
+}
+expect {
+    1|1
+    1|2
+    1|3
+    1|4
+    8
+}
+
+# The planner does not split a BETWEEN in HAVING or ORDER BY. Its left side can name
+# an alias of an aggregate or call an aggregate, and the bounds can read columns.
+test between-aggregate-in-having-and-order-by {
+    CREATE TABLE t(g, v);
+    INSERT INTO t VALUES (1, 5), (1, 7), (2, 1), (2, 2), (3, 9);
+    SELECT g, sum(v) AS s FROM t GROUP BY g HAVING s BETWEEN g * 4 AND 12 ORDER BY g;
+    SELECT '--';
+    SELECT g, sum(v) AS s FROM t GROUP BY g HAVING s + count(*) BETWEEN g * 4 AND 14 ORDER BY g;
+    SELECT '--';
+    SELECT g, sum(v) AS s FROM t GROUP BY g HAVING s + count(*) NOT BETWEEN g * 4 AND 14 ORDER BY g;
+    SELECT '--';
+    SELECT g, sum(v) AS s FROM t GROUP BY g ORDER BY s + count(*) BETWEEN g * 4 AND 14, g;
+}
+expect {
+    1|12
+    --
+    1|12
+    --
+    2|3
+    3|9
+    --
+    2|3
+    3|9
+    1|12
+}
+
+# The same with window functions in ORDER BY.
+test between-window-call-in-order-by {
+    CREATE TABLE t(g, v);
+    INSERT INTO t VALUES (1, 5), (1, 7), (2, 1), (2, 2), (3, 9);
+    SELECT g, sum(v) OVER () AS w FROM t ORDER BY w + count(*) OVER () BETWEEN g * 10 AND 30, g, v;
+    SELECT '--';
+    SELECT g, v, sum(v) OVER (PARTITION BY g) AS w FROM t
+    ORDER BY w + row_number() OVER (PARTITION BY g ORDER BY v) BETWEEN g * 6 AND 17, g, v;
+}
+expect {
+    3|24
+    1|24
+    1|24
+    2|24
+    2|24
+    --
+    2|1|3
+    2|2|3
+    3|9|9
+    1|5|12
+    1|7|12
+}
+
+# In WHERE the left side can name an alias, so the planner binds a copy of it to look
+# through the alias. An aggregate or a window call in WHERE is misuse. The copy must
+# not try to add it to a query, and the real bind must report it.
+test between-alias-and-aggregate-call-in-where {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3);
+    SELECT a AS v FROM t WHERE v + count(*) BETWEEN 0 AND 100;
+}
+expect error {
+    misuse of aggregate function count()
+}
+
+# The left side names an alias of an aggregate of an enclosing query. The copy that
+# looks through the alias must not add the aggregate to that query. In HAVING and
+# ORDER BY the enclosing query computes the aggregate, and in WHERE it is misuse.
+test between-alias-of-outer-aggregate-in-having-subquery {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3);
+    SELECT sum(a) AS s FROM t GROUP BY a HAVING EXISTS (SELECT 1 WHERE s BETWEEN a AND 2) ORDER BY a;
+}
+expect {
+    1
+    2
+}
+
+test between-alias-of-outer-aggregate-in-order-by-subquery {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3);
+    SELECT sum(a) AS s FROM t GROUP BY a ORDER BY (SELECT 1 WHERE s BETWEEN a AND 2), a;
+}
+expect {
+    3
+    1
+    2
+}
+
+test between-alias-of-outer-aggregate-in-where-subquery {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3);
+    SELECT sum(a) AS s FROM t WHERE EXISTS (SELECT 1 WHERE s BETWEEN a AND 4);
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+test between-alias-and-window-call-in-where {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3);
+    SELECT a AS v FROM t WHERE v + sum(a) OVER () BETWEEN 0 AND 100;
+}
+expect error {
+    misuse of window function sum()
+}
+
+test between-alias-and-window-call-in-subquery-in-where {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3);
+    SELECT a AS v FROM t WHERE EXISTS (SELECT 1 WHERE v + sum(a) OVER () BETWEEN 0 AND 100);
+}
+expect error {
+    misuse of window function sum()
 }
