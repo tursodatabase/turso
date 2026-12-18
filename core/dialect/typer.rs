@@ -7,8 +7,8 @@
 //! parse analysis makes a type decision:
 //!
 //! - after it binds the children of a node ([StatementTyper::type_node]),
-//! - when an expression is complete in its place ([StatementTyper::finish]),
-//! - where a value is stored in a column ([StatementTyper::assign]),
+//! - when an expression is complete in its place ([StatementTyper::finish_expr]),
+//! - where a value is stored in a column ([StatementTyper::coerce_to_column]),
 //! - where several expressions supply one column ([StatementTyper::unify]),
 //! - and when a query's result list is complete
 //!   ([StatementTyper::finish_result_list]).
@@ -24,8 +24,8 @@
 use std::sync::Arc;
 
 use super::code::{
-    AggregateCode, AggregateRequest, ArrayCode, ComparisonCode, IoCoercion, ScalarCode,
-    ScalarRequest, SetCode,
+    AggregateCode, AggregateRequest, ArrayCode, ComparisonCode, FromFunctionCode, IoCoercion,
+    ScalarCode, ScalarRequest,
 };
 use crate::namespace::NamespaceRef;
 use crate::security::roles::UsageRole;
@@ -35,7 +35,7 @@ use crate::{ast, Result};
 pub use ast::typed::{
     AssignKind, AssignTarget, CallKind, CallShape, CallTarget, ChosenCall, ExprPlace,
     FunctionProperties, FunctionVolatility, KeyNeed, KeyOrder, OperatorFamily, ResultListUse,
-    SequenceCode, Strategy, UnifyPlace,
+    SequenceFunction, Strategy, UnifyPlace,
 };
 
 /// The dialect's type system. A dialect that has one returns it from
@@ -57,7 +57,7 @@ pub trait DialectTyper {
     /// when the typer looks it up (LookupExplicitNamespace in PostgreSQL).
     /// The engine changes it while the statement compiles, such as for a
     /// definition that is stored, so the typer reads it at each lookup.
-    fn statement(
+    fn statement_typer(
         &self,
         search_order: &[NamespaceRef],
         usage_role: &UsageRole,
@@ -66,13 +66,13 @@ pub trait DialectTyper {
     /// The type and the collation of a column declared as `ty` with
     /// `collation` (typenameTypeIdAndMod and GetColumnDefCollation in
     /// PostgreSQL). A name without a namespace is looked up in the
-    /// namespaces of `search_order`, as in [DialectTyper::statement]. A
+    /// namespaces of `search_order`, as in [DialectTyper::statement_typer]. A
     /// definition that the schema stores is read with no namespaces, so it
     /// must name each type that is not built in with its namespace. A name
     /// with a namespace needs USAGE of `usage_role` on it, as in
-    /// [DialectTyper::statement]. Fails when the dialect has no such type,
+    /// [DialectTyper::statement_typer]. Fails when the dialect has no such type,
     /// the modifier is not valid for it, or the role lacks USAGE.
-    fn column_type(
+    fn type_of_declaration(
         &self,
         ty: &ast::Type,
         collation: Option<&ast::Name>,
@@ -82,25 +82,25 @@ pub trait DialectTyper {
 
     /// How CREATE TABLE AS declares its column `column`, whose values have
     /// the type `ty`: a type name and a collation that
-    /// [DialectTyper::column_type] reads back as `ty` with no namespaces.
+    /// [DialectTyper::type_of_declaration] reads back as `ty` with no namespaces.
     /// Fails with the error of the dialect for a type that a column cannot
     /// have, such as a pseudo-type of PostgreSQL (42P16).
-    fn declared_type(&self, column: &str, ty: ast::ValueType) -> Result<DeclaredType>;
+    fn declaration_of_type(&self, column: &str, ty: ast::ValueType) -> Result<DeclaredType>;
 
     /// The dialect's boolean type: the type of a condition.
-    fn boolean(&self) -> ast::TypeId;
+    fn boolean_type(&self) -> ast::TypeId;
 
     /// What the planner and the code generator know of `function`: the
     /// facts of its pg_proc row in PostgreSQL, and the engine's code for it
     /// when it is a function of a sequence that the engine runs itself.
-    fn function(&self, function: ast::FunctionId) -> FunctionProperties;
+    fn function_info(&self, function: ast::FunctionId) -> FunctionProperties;
 
     /// The name of the schema that a stored definition writes before the
     /// name of a call that resolved to `target`, or None for a function or
     /// a type that a stored definition finds by its name alone (one of
     /// pg_catalog in PostgreSQL). The schema stores the text of a
     /// definition, and reads the text with the search path of no session.
-    fn written_name_schema(&self, target: CallTarget) -> Option<String>;
+    fn call_schema_qualifier(&self, target: CallTarget) -> Option<String>;
 
     /// How values of `ty` are ordered and compared for equality when the
     /// statement names no operator: the default btree operator class of the
@@ -202,7 +202,7 @@ pub trait DialectTyper {
     /// a subquery, which reads the parameters too. Fails with SQLSTATE 0A000
     /// for a function written in SQL whose calls no such expression can
     /// stand for.
-    fn sql_body(&self, function: ast::FunctionId) -> Result<Option<SqlBody>>;
+    fn sql_function_body(&self, function: ast::FunctionId) -> Result<Option<SqlBody>>;
 
     /// The code that gives one value for each call: the code of a function
     /// that a typed node names, or the code of a typed node that names no
@@ -234,7 +234,7 @@ pub trait DialectTyper {
     /// The code of `function` as a statement calls it in FROM: a function
     /// that returns a set, or one that returns one value or one row. Fails
     /// with SQLSTATE 0A000 when the dialect has no code for the function.
-    fn set_code(&self, function: ast::FunctionId) -> Result<Arc<dyn SetCode>>;
+    fn from_function_code(&self, function: ast::FunctionId) -> Result<Arc<dyn FromFunctionCode>>;
 
     /// The code that reads the elements of an array of type `array` and
     /// that builds an array from converted elements. Fails with SQLSTATE
@@ -259,7 +259,7 @@ pub trait DialectTyper {
     /// whose stored form is not the stored form of `ty`, although the two
     /// types are binary-compatible. The engine then runs the code of
     /// [super::NodeCode::Relabel] on the value instead of copying it.
-    fn relabel_converts(&self, ty: ast::TypeId) -> bool;
+    fn relabel_changes_stored_form(&self, ty: ast::TypeId) -> bool;
 
     /// The constraints of the domain `domain` that a [ast::Typed::CoerceToDomain]
     /// node checks (the constraints of the domain in the type cache of
@@ -310,7 +310,7 @@ pub struct DomainCheck {
     pub expr: ast::Expr,
 }
 
-/// A type as a column definition declares it ([DialectTyper::declared_type]).
+/// A type as a column definition declares it ([DialectTyper::declaration_of_type]).
 #[derive(Debug, Clone)]
 pub struct DeclaredType {
     pub ty: ast::Type,
@@ -319,7 +319,7 @@ pub struct DeclaredType {
     pub collation: Option<ast::Name>,
 }
 
-/// The body of a function written in SQL ([DialectTyper::sql_body]).
+/// The body of a function written in SQL ([DialectTyper::sql_function_body]).
 #[derive(Debug, Clone)]
 pub struct SqlBody {
     /// The name of the function, as an error message names it.
@@ -349,7 +349,7 @@ pub trait StatementTyper {
     /// it is, after it checks the types of the children.
     ///
     /// A function call that the engine lists as an aggregate or a window
-    /// call is not typed here: [StatementTyper::call] does it.
+    /// call is not typed here: [StatementTyper::resolve_call] does it.
     fn type_node(&mut self, node: &mut ast::Expr, context: &dyn ast::BoundTypes) -> Result<()>;
 
     /// Chooses the function of `call` (ParseFuncOrColumn in PostgreSQL), an
@@ -368,7 +368,7 @@ pub trait StatementTyper {
     /// [ast::Typed::Aggregate] node from it and from the returned
     /// [ChosenCall], and refuses a call of [CallKind::Window], which has no
     /// typed node yet.
-    fn call(
+    fn resolve_call(
         &mut self,
         call: &mut ast::Expr,
         shape: CallShape,
@@ -379,7 +379,7 @@ pub trait StatementTyper {
     /// boolean, a LIMIT becomes a 64-bit integer, and each node gets its
     /// collation (coerce_to_boolean, coerce_to_specific_type and
     /// assign_expr_collations in PostgreSQL).
-    fn finish(
+    fn finish_expr(
         &mut self,
         expr: &mut ast::Expr,
         place: ExprPlace,
@@ -389,7 +389,7 @@ pub trait StatementTyper {
     /// Converts `expr` to the type of the column `target` that stores it
     /// (transformAssignedExpr in PostgreSQL). Fails with the error of
     /// PostgreSQL when the type of `expr` has no assignment cast to it.
-    fn assign(
+    fn coerce_to_column(
         &mut self,
         expr: &mut ast::Expr,
         target: &AssignTarget<'_>,
@@ -400,7 +400,7 @@ pub trait StatementTyper {
     /// puts in place of a call, to `result`, the type of the call
     /// (check_sql_fn_retval in PostgreSQL). Fails with the error of the
     /// dialect when the body has a type that the function cannot return.
-    fn function_result(
+    fn coerce_sql_body_to_result(
         &mut self,
         body: &mut ast::Expr,
         result: ast::ValueType,
@@ -414,7 +414,7 @@ pub trait StatementTyper {
     /// in its place afterwards. The engine does not call the function, so
     /// the body must give what the call of a strict function gives. Fails
     /// with SQLSTATE 0A000 when the dialect cannot make the body so.
-    fn strict_function_body(
+    fn make_sql_body_strict(
         &mut self,
         body: &mut ast::Expr,
         parameters: &[ast::DialectType],
@@ -438,7 +438,7 @@ pub trait StatementTyper {
     /// [ResultListUse::Query], a column that still has no type becomes text
     /// (resolveTargetListUnknowns in PostgreSQL). The arm of a set operation
     /// and the source of an INSERT keep such a column, because
-    /// [StatementTyper::unify] or [StatementTyper::assign] gives it the type
+    /// [StatementTyper::unify] or [StatementTyper::coerce_to_column] gives it the type
     /// of its target.
     fn finish_result_list(
         &mut self,
@@ -448,7 +448,7 @@ pub trait StatementTyper {
     ) -> Result<()>;
 
     /// The name of the table of the call `call` in FROM, and its columns.
-    /// `call` is a [ast::Typed::Func] that [StatementTyper::finish] completed
+    /// `call` is a [ast::Typed::Func] that [StatementTyper::finish_expr] completed
     /// for [ExprPlace::FromFunction]. Each column has its name and its type,
     /// after `columns` renamed them and added the ordinality column
     /// (addRangeTableEntryForFunction in PostgreSQL).

@@ -82,7 +82,7 @@ pub(super) fn translate_typed_node(
     resolver: &Resolver,
 ) -> Result<usize> {
     let typer = resolver.catalog.typer();
-    let boolean = typer.boolean();
+    let boolean = typer.boolean_type();
     match typed {
         ast::Typed::InlinableCall { .. } => unreachable!(
             "stage 2 of the bind puts the body of an SQL function in place of its call"
@@ -98,7 +98,9 @@ pub(super) fn translate_typed_node(
                 extra_amount: 0,
             });
         }
-        ast::Typed::Func { function, args, .. } if typer.function(*function).sequence.is_some() => {
+        ast::Typed::Func { function, args, .. }
+            if typer.function_info(*function).sequence.is_some() =>
+        {
             translate_sequence_call(
                 program,
                 referenced_tables,
@@ -130,7 +132,7 @@ pub(super) fn translate_typed_node(
             )?;
             emit_call(program, call, start_reg, target_register);
         }
-        ast::Typed::Distinct {
+        ast::Typed::DistinctFrom {
             function,
             left,
             right,
@@ -240,7 +242,7 @@ pub(super) fn translate_typed_node(
         )?,
         // Two binary-compatible types whose stored forms differ: the dialect
         // converts the value.
-        ast::Typed::Relabel { arg, ty, .. } if typer.relabel_converts(ty.id) => {
+        ast::Typed::Relabel { arg, ty, .. } if typer.relabel_changes_stored_form(ty.id) => {
             translate_node_call(
                 program,
                 referenced_tables,
@@ -534,7 +536,7 @@ pub(super) fn translate_typed_node(
             target_register,
             resolver,
         )?,
-        ast::Typed::SqlValue { function, ty } => translate_node_call(
+        ast::Typed::SqlValueFunction { function, ty } => translate_node_call(
             program,
             referenced_tables,
             NodeCode::SqlValue {
@@ -725,7 +727,7 @@ fn translate_scalar_array_op(
     let typer = resolver.catalog.typer();
     let scalar_type = value_type(scalar, referenced_tables, resolver)?;
     let array_type = value_type(array, referenced_tables, resolver)?;
-    let strict = typer.function(function).strict;
+    let strict = typer.function_info(function).strict;
     let array_code = typer.array_code(array_type)?;
     // The function runs on the scalar and on one element.
     let call = function_call(
@@ -913,7 +915,7 @@ fn translate_domain_checks(
     }
     let constraints = resolver.catalog.typer().domain_constraints(domain)?;
     let boolean = ast::ValueType {
-        ty: ast::DialectType::plain(resolver.catalog.typer().boolean()),
+        ty: ast::DialectType::plain(resolver.catalog.typer().boolean_type()),
         collation: ast::CollationId::NONE,
     };
     if constraints.not_null {
@@ -994,7 +996,7 @@ fn translate_sequence_call(
 ) -> Result<()> {
     let typer = resolver.catalog.typer();
     let code = typer
-        .function(function)
+        .function_info(function)
         .sequence
         .expect("the caller checked that the function is a function of a sequence");
     let [sequence, values @ ..] = args else {
@@ -1037,8 +1039,8 @@ fn translate_sequence_call(
     // E-132 has the tests.
     let (namespace, name) = typer.sequence_of(value)?;
     let func = match code {
-        crate::dialect::SequenceCode::NextVal => ScalarFunc::NextVal,
-        crate::dialect::SequenceCode::SetVal => ScalarFunc::SetVal,
+        crate::dialect::SequenceFunction::NextVal => ScalarFunc::NextVal,
+        crate::dialect::SequenceFunction::SetVal => ScalarFunc::SetVal,
     };
     crate::translate::roles::check_sequence_change(
         resolver,
@@ -1181,7 +1183,7 @@ fn function_call(
             input_collation,
         },
         code: typer.scalar_code(ScalarRequest::Function(function))?,
-        strict: typer.function(function).strict,
+        strict: typer.function_info(function).strict,
     }))
 }
 
@@ -1190,7 +1192,7 @@ fn function_call(
 /// GREATEST.
 fn result_of(function: ast::FunctionId, resolver: &Resolver) -> ast::ValueType {
     ast::ValueType {
-        ty: resolver.catalog.typer().function(function).result,
+        ty: resolver.catalog.typer().function_info(function).result,
         collation: ast::CollationId::NONE,
     }
 }

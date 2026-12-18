@@ -1304,7 +1304,7 @@ pub(crate) fn check_column_type(
     catalog: &CatalogContext,
 ) -> Result<()> {
     // The typer refuses a type that the dialect does not have when the
-    // column is built ([crate::dialect::DialectTyper::column_type]). The
+    // column is built ([crate::dialect::DialectTyper::type_of_declaration]). The
     // rules below are the rules of the engine for the types that it knows.
     if catalog.typer_if_any().is_some() {
         return Ok(());
@@ -1539,9 +1539,9 @@ fn typed_ctas_columns(
     let mut sql_parts = Vec::with_capacity(names.len());
     let mut col_defs = Vec::with_capacity(names.len());
     for (name, ty) in names.iter().zip(types) {
-        let declared = typer.declared_type(name, ty)?;
+        let declared = typer.declaration_of_type(name, ty)?;
         let read_back = typer
-            .column_type(
+            .type_of_declaration(
                 &declared.ty,
                 declared.collation.as_ref(),
                 &[],

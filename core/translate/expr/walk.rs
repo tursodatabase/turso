@@ -621,13 +621,13 @@ fn typed_node_can_fail(typed: &ast::Typed, typer: &dyn crate::dialect::DialectTy
         // A call fails for some values when its function is not leakproof.
         ast::Typed::Func { .. }
         | ast::Typed::Op { .. }
-        | ast::Typed::Distinct { .. }
+        | ast::Typed::DistinctFrom { .. }
         | ast::Typed::NullIf { .. }
         | ast::Typed::ScalarArrayOp { .. }
         | ast::Typed::Aggregate { .. }
         | ast::Typed::MinMax { .. } => typed
             .function()
-            .is_some_and(|function| !typer.function(function).leakproof),
+            .is_some_and(|function| !typer.function_info(function).leakproof),
         // These nodes give, move, choose or test values and call no
         // function.
         ast::Typed::Const { .. }
@@ -642,7 +642,7 @@ fn typed_node_can_fail(typed: &ast::Typed, typer: &dyn crate::dialect::DialectTy
         | ast::Typed::Coalesce { .. }
         | ast::Typed::BooleanTest { .. }
         | ast::Typed::RowNullTest { .. }
-        | ast::Typed::SqlValue { .. }
+        | ast::Typed::SqlValueFunction { .. }
         | ast::Typed::SubscriptingRef { .. } => false,
     }
 }
@@ -791,25 +791,25 @@ pub(crate) fn typed_node_volatility(
         // The keyword functions read the clock or the session, and keep one
         // value for the statement. PostgreSQL's contain_mutable_functions
         // counts them as stable.
-        ast::Typed::SqlValue { .. } => FunctionVolatility::Stable,
+        ast::Typed::SqlValueFunction { .. } => FunctionVolatility::Stable,
         // PostgreSQL's contain_mutable_functions reads the volatility of both
         // functions of a CoerceViaIO.
         ast::Typed::CoerceViaIo { source, ty, .. } => {
             let io = typer.io_coercion(*source, *ty);
             less_constant(
-                typer.function(io.output).volatility,
-                typer.function(io.input).volatility,
+                typer.function_info(io.output).volatility,
+                typer.function_info(io.input).volatility,
             )
         }
         ast::Typed::Func { function, .. }
         | ast::Typed::Op { function, .. }
-        | ast::Typed::Distinct { function, .. }
+        | ast::Typed::DistinctFrom { function, .. }
         | ast::Typed::NullIf { function, .. }
         | ast::Typed::Aggregate { function, .. }
         | ast::Typed::ScalarArrayOp { function, .. }
         | ast::Typed::MinMax {
             compare: function, ..
-        } => typer.function(*function).volatility,
+        } => typer.function_info(*function).volatility,
         // These nodes run no function of their own. The conversion that an
         // ArrayCoerce runs on each element is one of its sub-expressions.
         // PostgreSQL's contain_mutable_functions does not read the checks of

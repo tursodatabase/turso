@@ -2931,7 +2931,7 @@ impl WriteSql for crate::Unresolved {
                 let (prefix, digits) = text.split_at(text.len().min(1));
                 s.text(&format!("{}'{digits}'", prefix.to_uppercase()))
             }
-            Unresolved::SqlValue {
+            Unresolved::SqlValueFunction {
                 function,
                 precision,
             } => {
@@ -3012,7 +3012,7 @@ impl WriteSql for crate::Typed {
             Typed::CoerceToDomainValue { ty, .. } => {
                 return s.text(&format!("domainvalue::t{}", ty.id.0))
             }
-            Typed::SqlValue { function, .. } => return s.text(&format!("{function:?}")),
+            Typed::SqlValueFunction { function, .. } => return s.text(&format!("{function:?}")),
             Typed::Func { function, .. } => format!("f{}", function.0),
             Typed::Aggregate {
                 function,
@@ -3020,7 +3020,7 @@ impl WriteSql for crate::Typed {
                 ..
             } => format!("agg{}_up{levels_up}", function.0),
             Typed::Op { operator, .. } => format!("op{}", operator.0),
-            Typed::Distinct { operator, .. } => format!("distinct{}", operator.0),
+            Typed::DistinctFrom { operator, .. } => format!("distinct{}", operator.0),
             Typed::NullIf { operator, .. } => format!("nullif{}", operator.0),
             Typed::ScalarArrayOp { operator, any, .. } => {
                 format!("{}{}", if *any { "any" } else { "all" }, operator.0)
