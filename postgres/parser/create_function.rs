@@ -143,15 +143,20 @@ fn def_elems(options: &[pg_query::protobuf::Node]) -> Result<Vec<&DefElem>, Pars
         .collect()
 }
 
-fn numeric_value(def: &DefElem) -> Result<f64, ParseError> {
+pub(super) fn numeric_value(def: &DefElem) -> Result<f64, ParseError> {
     match def.arg.as_ref().and_then(|arg| arg.node.as_ref()) {
         Some(Node::Integer(integer)) => Ok(integer.ival as f64),
-        Some(Node::Float(float)) => float.fval.parse().map_err(|_| {
-            ParseError::sqlstate(
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-                format!("invalid number: {}", float.fval),
-            )
-        }),
+        Some(Node::Float(float)) => {
+            // PostgreSQL's defGetNumeric uses atof, which stops at the first underscore.
+            let text = float.fval.as_str();
+            let number = text.split_once('_').map_or(text, |(prefix, _)| prefix);
+            number.parse().map_err(|_| {
+                ParseError::sqlstate(
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
+                    format!("invalid number: {text}"),
+                )
+            })
+        }
         _ => Err(ParseError::internal_error(format!(
             "{} requires a numeric value",
             def.defname.to_uppercase()

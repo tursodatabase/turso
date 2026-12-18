@@ -778,6 +778,15 @@ expect {
     10
 }
 
+# PostgreSQL reads a floating-point COST up to the first underscore.
+test cost-function-with-digit-separators {
+    CREATE FUNCTION one() RETURNS int COST 1_000.5 AS $$ SELECT 1 $$ LANGUAGE sql;
+    SELECT one(), procost FROM pg_proc WHERE proname = 'one';
+}
+expect {
+    1|1
+}
+
 test zero-cost-function {
     CREATE FUNCTION one() RETURNS int COST 0 AS $$ SELECT 1 $$ LANGUAGE sql;
 }
@@ -802,6 +811,14 @@ expect @tursopg error {
 
 test zero-rows-function {
     CREATE FUNCTION two_rows() RETURNS SETOF int ROWS 0 AS $$ VALUES (1), (2) $$ LANGUAGE sql;
+}
+@sqlstate 22023
+expect error {
+    ROWS must be positive
+}
+
+test rows-function-with-digit-separators {
+    CREATE FUNCTION one() RETURNS SETOF int ROWS 0_1.5 AS $$ SELECT 1 $$ LANGUAGE sql;
 }
 @sqlstate 22023
 expect error {
