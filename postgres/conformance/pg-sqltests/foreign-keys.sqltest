@@ -229,10 +229,10 @@ expect error {referenced relation "tables" is not a table}
 test fk-references-engine-table-with-pg-catalog-first-in-search-path {
     CREATE SCHEMA s;
     SET search_path = pg_catalog, s;
-    CREATE TABLE s.child (pid int REFERENCES __turso_internal_classes(oid));
+    CREATE TABLE s.child (pid int REFERENCES __turso_internal_column_acls(attrelid));
 }
 @sqlstate 42P01
-expect error {relation "__turso_internal_classes" does not exist}
+expect error {relation "__turso_internal_column_acls" does not exist}
 
 test fk-references-table-function {
     CREATE TABLE child (pid int REFERENCES unnest(id));
@@ -250,10 +250,10 @@ expect {
 }
 
 test fk-references-a-name-in-pg-catalog-that-is-no-relation {
-    CREATE TABLE child (pid int REFERENCES pg_catalog.__turso_internal_classes(oid));
+    CREATE TABLE child (pid int REFERENCES pg_catalog.__turso_internal_column_acls(attrelid));
 }
 @sqlstate 42P01
-expect error {relation "pg_catalog.__turso_internal_classes" does not exist}
+expect error {relation "pg_catalog.__turso_internal_column_acls" does not exist}
 
 test fk-references-a-quoted-schema-named-like-pg-catalog {
     CREATE TABLE child (relid oid REFERENCES "PG_CATALOG".pg_class(oid));
@@ -262,7 +262,7 @@ test fk-references-a-quoted-schema-named-like-pg-catalog {
 expect error {schema "PG_CATALOG" does not exist}
 
 test fk-references-a-table-in-schema-main {
-    CREATE TABLE child (pid int REFERENCES main.__turso_internal_classes(oid));
+    CREATE TABLE child (pid int REFERENCES main.__turso_internal_column_acls(attrelid));
 }
 @sqlstate 3F000
 expect error {schema "main" does not exist}
