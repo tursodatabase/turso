@@ -1670,6 +1670,48 @@ mod tests {
     }
 
     #[test]
+    fn an_index_that_does_not_match_its_table_fails_the_index_check() {
+        // SQLite writes a database whose index `t_a` holds the values of
+        // column `a`, and whose schema says that the index is on column `b`.
+        // Turso then reads other values through the index than from the
+        // table.
+        let path = std::env::temp_dir().join(format!(
+            "index-mismatch-{}-{:?}.db",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let remove_files = || {
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+            }
+        };
+        remove_files();
+        let sqlite = rusqlite::Connection::open(&path).unwrap();
+        sqlite
+            .execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER);
+                 CREATE INDEX t_a ON t (a);
+                 INSERT INTO t VALUES (1, 10, 20), (2, 30, 40);
+                 PRAGMA writable_schema = ON;
+                 UPDATE sqlite_schema SET sql = 'CREATE INDEX t_a ON t (b)' WHERE name = 't_a';",
+            )
+            .unwrap();
+        drop(sqlite);
+        let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+        let db = Database::open_file(io, path.to_str().unwrap(), Arc::new(SqliteDialect)).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        let schema = SchemaIntrospector::from_turso_with_attached(&conn, Keys::Skip).unwrap();
+        let mismatch = index_mismatch(&conn, &schema);
+        drop(conn);
+        drop(db);
+        remove_files();
+        let mismatch = mismatch.expect("the index check reports the index");
+        assert!(mismatch.contains("index t_a"), "{mismatch}");
+    }
+
+    #[test]
     fn statements_over_64_kib_are_too_large() {
         assert!(!generated_sql_is_too_large(
             &"x".repeat(MAX_GENERATED_SQL_BYTES)
