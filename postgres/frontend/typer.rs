@@ -13,9 +13,9 @@ use turso_core::ast;
 use turso_core::dialect::{
     AggregateCode, AggregateRequest, ArrayCode, AssignTarget, BinaryExprSide, CallShape,
     CallTarget, ChosenCall, ComparisonCode, DeclaredType, DialectTyper, DomainConstraints,
-    ExprPlace, ForeignKeyComparison, FromFunctionCode, FunctionProperties, HashKeys, IoCoercion,
-    KeyNeed, KeyOrder, KeySearch, OperatorFamily, ResultListUse, ScalarCode, ScalarRequest,
-    SqlBody, StatementTyper, Strategy, UnifyPlace,
+    ExprPlace, ForeignKeyComparison, FunctionProperties, HashKeys, IoCoercion, KeyNeed, KeyOrder,
+    KeySearch, OperatorFamily, ResultListUse, ScalarCode, ScalarRequest, SqlBody, StatementTyper,
+    Strategy, TableFunctionCode, UnifyPlace,
 };
 use turso_core::{NamespaceRef, Result};
 
@@ -452,7 +452,7 @@ impl DialectTyper for PgTyper {
         }
     }
 
-    fn from_function_code(&self, function: ast::FunctionId) -> Result<Arc<dyn FromFunctionCode>> {
+    fn table_function_code(&self, function: ast::FunctionId) -> Result<Arc<dyn TableFunctionCode>> {
         crate::runtime::set_code(self, function)
     }
 
