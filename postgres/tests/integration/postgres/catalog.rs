@@ -589,7 +589,7 @@ fn index_stored_without_a_null_order_keeps_sqlite_null_order_after_reopen() {
     );
 }
 
-/// Internal tables of the engine and frontend fail like missing tables, for every role.
+/// Turso's and the frontend's internal tables fail like missing tables, for every role.
 /// A stored catalog table is not one of them: statements read it through an overlay.
 #[test]
 fn statement_cannot_name_a_table_that_the_engine_keeps_for_itself() {

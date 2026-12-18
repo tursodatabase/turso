@@ -645,8 +645,7 @@ impl Parse<'_> {
 }
 
 impl Typer {
-    /// `can_coerce_type`: whether each of `input_typeids` converts to the
-    /// type at the same position of `target_typeids` in `ccontext`.
+    /// Port of `can_coerce_type`.
     pub(crate) fn can_coerce_type(
         &self,
         input_typeids: &[Oid],
@@ -1506,8 +1505,7 @@ impl Typer {
         Ok((category == typcategory || category == TYPCATEGORY_INVALID) && typispreferred)
     }
 
-    /// `IsBinaryCoercible`: whether a value of `srctype` can be passed as a
-    /// value of `targettype` with no conversion at run time.
+    /// Port of `IsBinaryCoercible`: no conversion at run time is needed.
     pub(crate) fn is_binary_coercible(&self, srctype: Oid, targettype: Oid) -> Result<bool> {
         Ok(self.is_binary_coercible_with_cast(srctype, targettype)?.0)
     }

@@ -1119,7 +1119,7 @@ pub enum ResultAliases {
     AnyName,
 }
 
-/// Which of the engine's table-valued modules a dialect has.
+/// Which SQLite table-valued functions a dialect has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineTableModules {
     /// All of them, as in SQLite.

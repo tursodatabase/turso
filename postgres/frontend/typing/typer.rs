@@ -36,7 +36,6 @@ impl Typer {
         Self { catalog, env, path }
     }
 
-    /// This typer with the search path `path`.
     pub(crate) fn searching(&self, path: SearchPath) -> Self {
         Self {
             path,
@@ -44,15 +43,12 @@ impl Typer {
         }
     }
 
-    /// `TypeIsVisible`: whether the name of the type `typid` without its
-    /// schema finds this type through the search path of this typer.
+    /// Port of `TypeIsVisible`.
     pub(crate) fn type_is_visible(&self, typid: Oid) -> Result<bool> {
         crate::typing::namespace::type_is_visible(&*self.catalog, &self.path, typid)
     }
 
-    /// Starts the typing of one statement. The statement owns a copy of
-    /// the typer, so it does not borrow this one. The node of a parameter
-    /// has its declared type, when the statement declares one.
+    /// Returns the typer for one statement.
     pub(crate) fn statement(&self) -> StatementTyper {
         StatementTyper {
             typer: self.clone(),

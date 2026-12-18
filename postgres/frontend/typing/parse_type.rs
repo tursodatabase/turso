@@ -21,8 +21,7 @@ const F_NUMERIC_IN: Oid = 1701;
 const F_BIT_IN: Oid = 1564;
 
 impl Typer {
-    /// The type and the collation of a column declared as `ty` with
-    /// `collation` (`typenameTypeIdAndMod` and `GetColumnDefCollation`).
+    /// The type and collation of a column declared as `ty` with `collation`.
     pub(crate) fn column_type(
         &self,
         ty: &ast::Type,
@@ -54,10 +53,8 @@ impl Typer {
         })
     }
 
-    /// How CREATE TABLE AS declares its column `column` of type `ty`: a type
-    /// name and a collation that [Typer::column_type] reads back as `ty` with
-    /// only pg_catalog on the search path. Fails for a pseudo-type, as
-    /// `CheckAttributeType` does.
+    /// How CREATE TABLE AS declares a column of type `ty`, so that [Typer::column_type]
+    /// reads it back with only pg_catalog on the search path. Fails for a pseudo-type.
     pub(crate) fn declared_type(
         &self,
         column: &str,
@@ -115,8 +112,7 @@ impl Typer {
         ))
     }
 
-    /// `CheckAttributeType` with no flags, for the column `column` of type
-    /// `typid` of a new relation: a column cannot have a pseudo-type.
+    /// Port of `CheckAttributeType` with no flags: a column cannot have a pseudo-type.
     pub(crate) fn check_attribute_type(&self, column: &str, typid: Oid) -> Result<()> {
         if self.get_typtype(typid) == TYPTYPE_PSEUDO {
             return Err(Error::new(
@@ -183,10 +179,8 @@ impl Typer {
         }
     }
 
-    /// The name of the schema of the type that the name `name` with no
-    /// schema finds on the search path (`TypenameGetTypid`), or None when
-    /// it finds no type. A definition that is stored names the type with
-    /// this schema, so that it reads the same type with no search path.
+    /// The schema of the type that the unqualified `name` finds, or None. A stored
+    /// definition names this schema, so it reads the same type with no search path.
     pub(crate) fn schema_of_type_name(&self, name: &str) -> Result<Option<String>> {
         let typoid = typename_get_typid(&*self.catalog, &self.path, name)?;
         if !oid_is_valid(typoid) {
@@ -200,10 +194,8 @@ impl Typer {
         Ok(Some(schema.into_owned()))
     }
 
-    /// The type of a parameter that CREATE FUNCTION declares as `type_name`
-    /// for a function in the SQL language, with the errors of
-    /// `interpret_function_parameter_list`. Its messages do not quote the
-    /// name, as the ones of `typenameType` do.
+    /// The type of an SQL function parameter that CREATE FUNCTION declares as `type_name`.
+    /// Its errors do not quote the name, unlike `typenameType`.
     pub(crate) fn sql_function_parameter_type(&self, type_name: &ast::Type) -> Result<Oid> {
         match self.lookup_type_name(type_name)? {
             Some((tup, _)) if !tup.typisdefined => Err(Error::new(
@@ -251,38 +243,26 @@ impl Typer {
         Ok((tup, typmod))
     }
 
-    /// Fails when `tup`, a type that a statement names, is the row type of
-    /// a relation that a statement made, or the array type of one.
+    /// Fails when `tup` is the row type of a user table, or an array of one.
     fn refuse_row_type_of_user_relation(&self, tup: &TypeRow) -> Result<()> {
         let element = match self.get_element_type(tup.oid) {
             INVALID_OID => None,
             element => Some(self.type_row(element)?),
         };
-        // The row type of a relation has the name of the relation.
         let row_type = element.as_ref().unwrap_or(tup);
         if row_type.typrelid < turso_pg_catalog::FIRST_NORMAL_OBJECT_ID {
-            // No type, or the row type of a built-in relation, which no
-            // statement drops.
+            // Not a row type, or a built-in table, which is never dropped.
             return Ok(());
         }
-        // FIXME(pg-depend): Workaround for the missing pg_depend.
-        // PostgreSQL lets a statement name the row type of a relation, and
-        // records in pg_depend each stored object that names it (a column,
-        // a function, a domain, a CHECK, a default, an index), so that DROP
-        // TABLE fails with 2BP01 while one is left. tursopg has no such
-        // record: after DROP TABLE, the stored text would name a type that
-        // is gone. This place cannot tell a stored definition from a query,
-        // so it refuses both. A search of the stored definitions at DROP
-        // TABLE replaces this refusal. A value of the type then needs the
-        // record form (FIXME(pg-composite)).
+        // FIXME(pg-depend): Workaround for the missing pg_depend. Without it, DROP TABLE
+        // cannot refuse while a stored definition names the row type, so all uses are refused.
         Err(Error::unsupported(format!(
             "the row type of the relation \"{}\" is not supported",
             row_type.typname
         )))
     }
 
-    /// `LookupTypeNameExtended` for a name with no `%TYPE`: the pg_type row
-    /// and the modifier, or None for a name of no type.
+    /// Port of `LookupTypeNameExtended` for a name with no `%TYPE`. None for an unknown name.
     pub(super) fn lookup_type_name(&self, type_name: &ast::Type) -> Result<Option<(TypeRow, i32)>> {
         let typoid = match &type_name.namespace {
             Some(schema) => {
@@ -295,13 +275,8 @@ impl Typer {
         self.lookup_type_oid(typoid, type_name)
     }
 
-    /// The lookup of `parseTypeString`, after the parse of the text: the
-    /// type and the modifier that `type_name` names (`LookupTypeName`), and
-    /// the errors for a type that does not exist or
-    /// is only a shell. With `soft` (an `ErrorSaveContext`), a schema that
-    /// does not exist counts as a type that does not exist, and these two
-    /// errors are the inner `Err`. The outer `Err` is an error that
-    /// PostgreSQL always raises, such as a modifier that the type refuses.
+    /// The lookup part of `parseTypeString`. With `soft`, a missing type or schema is the
+    /// inner `Err`. The outer `Err` is an error that PostgreSQL always raises.
     pub(crate) fn parse_type_string_lookup(
         &self,
         type_name: &ast::Type,

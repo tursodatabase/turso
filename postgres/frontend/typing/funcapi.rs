@@ -29,11 +29,9 @@ enum TypeFuncClass {
 }
 
 impl StatementTyper {
-    /// The name of the table of the call `call` in FROM and its columns,
-    /// each with its name and its type (`addRangeTableEntryForFunction`
-    /// for one function). `call` is the typed node of the call, with its
-    /// collations. `name` is the name of the function as the statement
-    /// writes it, and `alias` the alias of the table.
+    /// The table name and columns of a function call in FROM.
+    /// - `call`: the typed call node, with its collations.
+    /// - `name`: the function name as written.
     pub(crate) fn function_columns(
         &self,
         call: &Expr,

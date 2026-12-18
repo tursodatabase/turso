@@ -379,9 +379,7 @@ impl Typer {
         }
     }
 
-    /// `resolve_aggregate_transtype`: the type of the transition value of
-    /// the aggregate `aggfuncid` for arguments of `input_types`. A
-    /// polymorphic transition type takes the type that the arguments give.
+    /// Port of `resolve_aggregate_transtype`.
     pub(crate) fn resolve_aggregate_transtype(
         &self,
         aggfuncid: Oid,

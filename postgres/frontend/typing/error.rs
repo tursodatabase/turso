@@ -7,7 +7,7 @@ use turso_pg_catalog::errcodes;
 /// A parse analysis error, with PostgreSQL 18's SQLSTATE, message, detail and hint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Error {
-    /// The SQLSTATE code (five characters).
+    /// The SQLSTATE.
     pub(crate) code: &'static str,
     pub(crate) message: String,
     pub(crate) detail: Option<String>,
@@ -41,8 +41,7 @@ impl Error {
         Self::new(errcodes::ERRCODE_INTERNAL_ERROR, message)
     }
 
-    /// A statement that PostgreSQL accepts and this typer cannot type yet, or
-    /// that the engine cannot run.
+    /// A statement that PostgreSQL accepts but this typer or Turso cannot handle yet.
     pub(crate) fn unsupported(message: impl Into<String>) -> Self {
         Self::new(errcodes::ERRCODE_FEATURE_NOT_SUPPORTED, message)
     }

@@ -9,9 +9,8 @@ use crate::typing::oids::*;
 use crate::typing::typer::Typer;
 
 impl Typer {
-    /// The checks of ProcedureCreate on the result type `return_type` and
-    /// the parameter types `argument_types` of a new function. PostgreSQL
-    /// makes them before it looks for a function with the same name.
+    /// The checks of `ProcedureCreate` on a new function's types. They run before the
+    /// lookup of a function with the same name.
     pub(crate) fn check_procedure_signature(
         &self,
         return_type: Oid,
@@ -36,11 +35,8 @@ impl Typer {
         Ok(())
     }
 
-    /// The checks of fmgr_sql_validator on the types of a new SQL function,
-    /// which come after ProcedureCreate stored the function. Returns whether
-    /// a parameter has a polymorphic type: PostgreSQL then does not analyze
-    /// the body when it creates the function, because the types of the
-    /// expressions in it are not known.
+    /// The checks of `fmgr_sql_validator` on a new SQL function's types.
+    /// Returns true for a polymorphic parameter: then the body is not analyzed.
     pub(crate) fn check_sql_function_types(
         &self,
         return_type: Oid,

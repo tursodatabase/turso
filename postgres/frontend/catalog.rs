@@ -59,7 +59,7 @@ pub(crate) const PG_DATABASE_OWNER_NAME: &str = "pg_database_owner";
 /// The name prefix of a table's automatic indexes.
 const PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX: &str = "sqlite_autoindex_";
 
-/// The PostgreSQL dialect of the engine.
+/// The PostgreSQL dialect.
 ///
 /// A bound value must already be the stored form of the parameter's type.
 /// [crate::Statement::bind_at] converts client values.

@@ -29,13 +29,12 @@ pub(super) struct TypeCacheEntry {
 /// The btree family member that an index search on a key runs ([Typer::key_member]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct KeyMember {
-    /// What the member tests, read as `key <strategy> other operand`.
+    /// Read as `key <strategy> other operand`.
     pub(crate) strategy: Strategy,
-    /// The operator family of the key.
     pub(crate) family: OperatorFamily,
-    /// The type of the key operand of the member (pg_amop.amoplefttype).
+    /// pg_amop.amoplefttype.
     pub(crate) key: TypeId,
-    /// The type of the other operand of the member (pg_amop.amoprighttype).
+    /// pg_amop.amoprighttype.
     pub(crate) probe: TypeId,
 }
 
@@ -43,22 +42,13 @@ pub(crate) struct KeyMember {
 /// Values that the operator calls equal get the same hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HashFunctions {
-    /// The function of the type of the left operand.
     pub(crate) left: FunctionId,
-    /// The function of the type of the right operand.
     pub(crate) right: FunctionId,
 }
 
 impl Typer {
-    /// The hash functions with which a hash join runs `operator` on a left
-    /// operand of type `left`, or None when a hash join cannot run the
-    /// operator (`op_hashjoinable` and `get_op_hash_functions`). The
-    /// operator must say that it can (pg_operator.oprcanhash). For the `=`
-    /// of arrays and of rows, which say so for every array and every row,
-    /// the type cache says whether the type of the operand can be hashed.
-    /// The functions are the support function 1 of a hash operator family
-    /// that has the operator as its `=` (pg_amop and pg_amproc), for the
-    /// type of each operand of the member.
+    /// The hash functions for a hash join on `operator`, or None when it cannot hash.
+    /// Port of `op_hashjoinable` and `get_op_hash_functions`.
     pub(crate) fn hash_functions(
         &self,
         operator: OperatorId,
@@ -104,9 +94,7 @@ impl Typer {
         Ok(None)
     }
 
-    /// How values of `ty` are ordered and compared for equality when the
-    /// statement names no operator (`get_sort_group_operators` and the type
-    /// cache).
+    /// How values of `ty` are ordered and compared when the statement names no operator.
     pub(crate) fn key_order(&self, ty: ValueType, need: KeyNeed) -> Result<KeyOrder> {
         let argtype = ty.ty.id.0;
         let typentry = self.lookup_type_cache(argtype)?;
@@ -153,20 +141,10 @@ impl Typer {
         })
     }
 
-    /// The member of the btree operator family of a key of type `key` that
-    /// a search on the key runs for `operator`, or None when a search cannot
-    /// run the operator (`match_opclause_to_indexcol` and
-    /// `match_saopclause_to_indexcol`). The family is the one of the default
-    /// btree operator class of the type, which is the class of each index
-    /// key of the type. `key_is_right` says that the key is the right
-    /// operand of the operator: the member is then the commutator of the
-    /// operator. The caller tests the collation of the key
-    /// (`IndexCollMatchesExprColl`).
-    ///
-    /// PostgreSQL then asks the planner support function of the function of
-    /// the operator (`get_index_clause_from_support`), which finds a search
-    /// for some operators that are no members, such as LIKE with a constant
-    /// prefix. That is not translated: the answer is None.
+    /// The btree member that an index search on a key of type `key` runs for `operator`,
+    /// or None. The caller checks the key's collation. Unlike PostgreSQL, it does not ask the
+    /// planner support function, so LIKE with a constant prefix gets None.
+    /// - `key_is_right`: the key is the right operand, so the member is the commutator.
     pub(crate) fn key_member(
         &self,
         operator: OperatorId,
@@ -208,9 +186,7 @@ impl Typer {
             .filter(|amop| amop.amopmethod == BTREE_AM_OID)
     }
 
-    /// The operator of `family` that tests `strategy` between a left value
-    /// of type `left` and a right value of type `right`
-    /// (`get_opfamily_member`).
+    /// Port of `get_opfamily_member`.
     pub(crate) fn family_operator(
         &self,
         family: OperatorFamily,
@@ -229,8 +205,7 @@ impl Typer {
         oid_is_valid(operator).then_some(OperatorId(operator))
     }
 
-    /// The btree comparison function of `family` for a `left` value and a
-    /// `right` value (pg_amproc support function 1), if the family has one.
+    /// The btree comparison function of `family` for `left` and `right`, if any.
     pub(crate) fn family_compare(
         &self,
         family: OperatorFamily,
@@ -392,9 +367,7 @@ impl Typer {
         Ok((row.opcfamily, row.opcintype))
     }
 
-    /// `ResolveOpClass` of `indexcmds.c` for a key that names no operator
-    /// class: the default btree operator class of `type_id`, the type of
-    /// a key column of an index. Fails with 42704 when the type has none.
+    /// Port of `ResolveOpClass` for an index key with no operator class. Fails with 42704.
     pub(crate) fn index_key_opclass(&self, type_id: Oid) -> Result<Oid> {
         let opclass = self.get_default_opclass(type_id, BTREE_AM_OID)?;
         if !oid_is_valid(opclass) {

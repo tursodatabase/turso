@@ -357,7 +357,7 @@ impl ScalarCode for PortCode {
     }
 }
 
-/// What a port reads of the engine's `site`.
+/// Converts a call site to the form that ports read.
 // FIXME(pg-typer-contract): `CallSite` does not say whether the call is VARIADIC, so ports
 // see every call as not VARIADIC.
 fn site_of(site: &CallSite) -> Site {

@@ -13,11 +13,8 @@ use crate::typing::oids::*;
 use crate::typing::typer::Typer;
 
 impl Typer {
-    /// `generate_function_name` for a call without named arguments: the
-    /// name of the function `funcid` for a call with arguments of the types
-    /// `argtypes`, and `use_variadic`, whether the printer writes VARIADIC
-    /// before the last argument. `has_variadic` is funcvariadic of the call:
-    /// the call wrote VARIADIC.
+    /// Port of `generate_function_name` for a call without named arguments.
+    /// - `has_variadic`: the call wrote VARIADIC.
     pub(crate) fn generate_function_name(
         &self,
         funcid: Oid,
@@ -55,9 +52,7 @@ impl Typer {
         ))
     }
 
-    /// `generate_operator_name`: the name of the operator `operid` for
-    /// operands of the types `arg1` and `arg2`. `arg1` is 0 for a prefix
-    /// operator.
+    /// Port of `generate_operator_name`. `arg1` is 0 for a prefix operator.
     pub(crate) fn generate_operator_name(
         &self,
         operid: Oid,
@@ -87,8 +82,7 @@ impl Typer {
         ))
     }
 
-    /// `generate_collation_name`: the name of the collation `collid`, with
-    /// its schema when `CollationIsVisible` is false.
+    /// Port of `generate_collation_name`.
     pub(crate) fn generate_collation_name(&self, collid: Oid) -> Result<String> {
         let collform = self.catalog.collation_by_oid(collid).ok_or_else(|| {
             Error::internal(format!("cache lookup failed for collation {collid}"))
@@ -138,8 +132,7 @@ impl Typer {
         self.get_base_element_type(typid)
     }
 
-    /// The name and the schema of the function `funcid` (pg_proc.proname
-    /// and pronamespace).
+    /// The function's name and schema.
     pub(crate) fn function_name(&self, funcid: Oid) -> Result<(String, Oid)> {
         let row = self.proc_row(funcid)?;
         Ok((row.proname.into_owned(), row.pronamespace))

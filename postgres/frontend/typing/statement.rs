@@ -22,15 +22,13 @@ use crate::typing::oids::*;
 use crate::typing::typer::{StatementTyper, Typer};
 
 impl Typer {
-    /// The boolean type: the type of a condition.
+    /// The type of a condition.
     pub(crate) fn boolean(&self) -> TypeId {
         TypeId(BOOLOID)
     }
 
-    /// What the planner and the code generator know of `function` from its
-    /// pg_proc row. pg_proc does not say which code runs a function, so
-    /// [FunctionProperties::sequence] is None here: the frontend, which has the
-    /// code of the engine, names the functions of a sequence.
+    /// What the planner and code generator need to know about `function`, from pg_proc.
+    /// [FunctionProperties::sequence] is None: the frontend names the sequence functions.
     pub(crate) fn function(&self, function: FunctionId) -> Result<FunctionProperties> {
         let procform = self.proc_row(function.0)?;
         let volatility = match procform.provolatile {
@@ -55,15 +53,12 @@ impl Typer {
 }
 
 impl StatementTyper {
-    /// Types `node`, whose children are typed (`transformExprRecurse` for
-    /// one node).
+    /// Types one node whose children are typed.
     pub(crate) fn type_node(&mut self, node: &mut Expr, context: &dyn BoundTypes) -> Result<()> {
         self.parse(context).transform_expr(node)
     }
 
-    /// Chooses the function of the call node `call`, whose arguments are
-    /// typed (`ParseFuncOrColumn`). The node has every part that `shape`
-    /// names, so the typer reads the node.
+    /// Picks the function of a call node whose arguments are typed.
     pub(crate) fn call(
         &mut self,
         call: &mut Expr,
@@ -73,7 +68,7 @@ impl StatementTyper {
         self.parse(context).transform_func_call(call)
     }
 
-    /// Completes `expr`, which is typed, for `place`.
+    /// Finishes a typed `expr` for `place`.
     pub(crate) fn finish(
         &mut self,
         expr: &mut Expr,
@@ -116,9 +111,7 @@ impl StatementTyper {
         parse.assign_expr_collations(expr)
     }
 
-    /// Converts `expr` to the type of the column `target` that stores it
-    /// (`transformAssignedExpr`, and `cookDefault` for a default or a
-    /// generation expression).
+    /// Converts `expr` to the type of column `target` (`transformAssignedExpr`, `cookDefault`).
     pub(crate) fn assign(
         &mut self,
         expr: &mut Expr,
@@ -161,11 +154,8 @@ impl StatementTyper {
         Ok(())
     }
 
-    /// Converts `body`, the typed expression of the body of an SQL function
-    /// that a call puts in its place, to `result`, the type of the call
-    /// (`check_sql_fn_retval` for a body that is one SELECT of one
-    /// expression, after `resolveTargetListUnknowns` made the column text
-    /// when it had no type).
+    /// Converts the typed body of an inlined SQL function to `result`, the call's type.
+    /// The body is one SELECT of one expression (`check_sql_fn_retval`).
     pub(crate) fn function_result(
         &mut self,
         body: &mut Expr,
@@ -236,22 +226,11 @@ impl StatementTyper {
         Ok(())
     }
 
-    /// Makes `body`, the typed body of a strict SQL function that a call
-    /// puts in its place, give NULL when an argument of the call is NULL.
-    /// Parameter n of the function is a Param node of the type
-    /// `parameters[n - 1]`. PostgreSQL does not call a strict function with
-    /// a NULL argument: the result is NULL and the body does not run
-    /// (ExecInterpExpr, EEOP_FUNCEXPR_STRICT). inline_function keeps the
-    /// call, and so this check, when the body is not strict or does not
-    /// read each parameter. Here the body takes the place of every call, so
-    /// in these two cases it becomes
-    /// `CASE WHEN $1 IS NOT NULL AND ... THEN body END`.
-    // Workaround for the missing executor of SQL functions (functions.c).
-    // The engine computes a subquery of `body` for a NULL argument too, and
-    // the CASE then drops its value. That differs from PostgreSQL only when
-    // the subquery raises an error for a NULL argument. No body of
-    // pg_catalog does.
-    // FIXME(pg-fmgr-sql): the executor of SQL functions replaces this.
+    /// Makes the inlined body of a strict SQL function give NULL when an argument is NULL,
+    /// as `CASE WHEN $1 IS NOT NULL AND ... THEN body END`. `parameters[n - 1]` types `$n`.
+    // Workaround for the missing SQL function executor. A subquery in the body still runs
+    // for a NULL argument. No pg_catalog body has one that fails then.
+    // FIXME(pg-fmgr-sql): the SQL function executor replaces this.
     pub(crate) fn strict_function_body(
         &mut self,
         body: &mut Expr,
@@ -307,8 +286,8 @@ impl StatementTyper {
         Ok(())
     }
 
-    /// Chooses the common type of `inputs` and converts each of them to it.
-    /// `contexts` has the typing context of each input.
+    /// Picks the common type of `inputs` and converts each to it.
+    /// - `contexts`: the typing context of each input.
     pub(crate) fn unify(
         &mut self,
         inputs: &mut [&mut Expr],
@@ -553,9 +532,8 @@ impl StatementTyper {
         Ok(state)
     }
 
-    /// Completes the result list of a query. A column of a query that is no
-    /// arm of a set operation and no source of an INSERT, and that still has
-    /// no type, becomes text (`resolveTargetListUnknowns`).
+    /// Finishes a query's result list. An untyped column becomes text, unless the query
+    /// is a set operation arm or an INSERT source (`resolveTargetListUnknowns`).
     pub(crate) fn finish_result_list(
         &mut self,
         columns: &mut [&mut Expr],
@@ -586,8 +564,7 @@ impl StatementTyper {
         Ok(())
     }
 
-    /// The type and the collation of `expr`, which is typed (`exprType`,
-    /// `exprTypmod` and `exprCollation`).
+    /// The type and collation of a typed `expr`.
     pub(crate) fn value_type(&self, expr: &Expr, context: &dyn BoundTypes) -> Result<ValueType> {
         Ok(value_type(
             nodes::expr_type(context, expr)?,
@@ -596,11 +573,8 @@ impl StatementTyper {
         ))
     }
 
-    /// The type that the recursive term of a recursive CTE reads for a
-    /// column that has the type `non_recursive` in the non-recursive term
-    /// (`analyzeCTETargetList`). A column with no type yet is text. It
-    /// keeps a collation that it has, because the column can be
-    /// `'foo' COLLATE "bar"`.
+    /// The type that the recursive term of a recursive CTE reads for a column.
+    /// An untyped column is text. It keeps its collation, as in `'foo' COLLATE "bar"`.
     pub(crate) fn recursive_column_type(&self, non_recursive: ValueType) -> ValueType {
         if non_recursive.ty.id.0 != UNKNOWNOID {
             return non_recursive;
@@ -612,9 +586,8 @@ impl StatementTyper {
         value_type(TEXTOID, -1, collation)
     }
 
-    /// The check of `analyzeCTE` for column `index` of the recursive CTE
-    /// `name`: `declared` is its type in the non-recursive term, and
-    /// `overall` is the type that the union of both terms gave it.
+    /// Port of the column check of `analyzeCTE` for a recursive CTE.
+    /// - `overall`: the column's type after the union of both terms.
     pub(crate) fn check_recursive_column(
         &self,
         name: &str,
@@ -650,20 +623,11 @@ impl StatementTyper {
         Ok(())
     }
 
-    /// Ends the statement: the type of each parameter. Fails when a
-    /// parameter has no type (the check of `exec_parse_message` and of
-    /// PREPARE).
+    /// Returns each parameter's type. Fails when a parameter has no type.
     pub(crate) fn finish_statement(&mut self) -> Result<Vec<DialectType>> {
-        // FIXME(pg-typer-contract): here the parameter types are final, and
-        // PostgreSQL runs check_variable_parameters over the whole statement
-        // (parse_analyze_varparams). It refuses a parameter node whose type
-        // is not the final type of its parameter, with SQLSTATE 42P08 "could
-        // not determine data type of parameter $n": a use that left the
-        // parameter unknown before a later use typed it, as in `$1 IS NULL
-        // AND $1 = 1`. This hook gets no tree, so it cannot walk the
-        // statement. The port of the check was removed because nothing
-        // called it. A hook that gets the typed expressions of the statement
-        // would let the check run here.
+        // FIXME(pg-typer-contract): PostgreSQL refuses `$1 IS NULL AND $1 = 1` here with 42P08
+        // (check_variable_parameters). This hook gets no tree. A hook with the typed tree
+        // fixes it.
         let mut types = Vec::with_capacity(self.params.types.len());
         for (index, ptype) in self.params.types.iter().enumerate() {
             if *ptype == INVALID_OID || *ptype == UNKNOWNOID {

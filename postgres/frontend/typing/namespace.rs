@@ -16,9 +16,8 @@ use crate::typing::oids::{
 pub(crate) struct SearchPath(Vec<Oid>);
 
 impl SearchPath {
-    /// The search path for the schemas of the `search_path` setting. As
-    /// `recomputeNamespacePath` does, it puts pg_catalog first when the
-    /// setting does not name it.
+    /// Builds the path from the `search_path` setting. Puts pg_catalog first when the
+    /// setting does not name it, as PostgreSQL does.
     pub(crate) fn new(schemas: &[Oid]) -> Self {
         let mut path = Vec::with_capacity(schemas.len() + 1);
         if !schemas.contains(&PG_CATALOG_NAMESPACE) {
@@ -232,11 +231,8 @@ pub(super) fn funcname_get_candidates(
 }
 
 impl crate::typing::typer::Typer {
-    /// `FuncnameGetCandidates(names, nargs, NIL, false, false, false,
-    /// missing_ok)` for a name with or without the schema `schema`: the oid
-    /// and the argument types of each function that the name finds. With
-    /// `nargs` None every number of arguments matches. With `missing_ok`, a
-    /// schema that does not exist gives no candidate.
+    /// `FuncnameGetCandidates` for a qualified or unqualified name. `nargs` None matches any
+    /// count. With `missing_ok`, a missing schema gives no candidates.
     pub(crate) fn funcname_get_candidates(
         &self,
         schema: Option<&str>,
@@ -270,12 +266,8 @@ impl crate::typing::typer::Typer {
             .collect())
     }
 
-    /// The candidates of a call of the function `name` of the schema
-    /// `schema` with `nargs` arguments and no argument names, as
-    /// func_get_detail asks for them: `FuncnameGetCandidates(names, nargs,
-    /// NIL, true, true, false, false)`. Each candidate is the types of its
-    /// arguments for the call, and whether the call expands its VARIADIC
-    /// parameter.
+    /// The candidates of a call with `nargs` arguments, as func_get_detail asks for them.
+    /// Each is the argument types for the call, and whether it expands VARIADIC.
     pub(crate) fn call_candidates(
         &self,
         schema: &str,
@@ -302,7 +294,6 @@ impl crate::typing::typer::Typer {
             .collect())
     }
 
-    /// The schemas of the search path of this typer, in order.
     pub(crate) fn search_path(&self) -> &SearchPath {
         &self.path
     }
