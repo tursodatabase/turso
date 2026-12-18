@@ -4442,7 +4442,10 @@ fn emit_index_column_value_for_insert(
 
 #[derive(Default)]
 struct ConstraintsToCheck {
-    constraints_to_check: Vec<(ResolvedUpsertTarget, Option<usize>)>,
+    /// The uniqueness checks, in the order that they run. One check is
+    /// inline, so that an insert with one check, for example an insert with
+    /// a rowid into a table without indexes, makes no allocation for them.
+    constraints_to_check: smallvec::SmallVec<[(ResolvedUpsertTarget, Option<usize>); 1]>,
     upsert_catch_all_position: Option<usize>,
 }
 
@@ -4480,9 +4483,8 @@ fn build_constraints_to_check(
     let indices: Vec<_> = resolver.with_schema(namespace.database_id, |s| {
         s.get_indices(namespace.id, table_name).cloned().collect()
     });
-    // The first push to a Vec makes room for 4 checks, also for the one
-    // check of the rowid of a table without indexes.
-    let mut constraints_to_check = Vec::with_capacity(usize::from(checks_rowid) + indices.len());
+    let mut constraints_to_check: smallvec::SmallVec<[_; 1]> =
+        smallvec::SmallVec::with_capacity(usize::from(checks_rowid) + indices.len());
     if checks_rowid {
         // Check uniqueness constraint for rowid if it was provided by user.
         // When the DB allocates it there are no need for separate uniqueness checks.
