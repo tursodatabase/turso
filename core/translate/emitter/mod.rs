@@ -481,7 +481,8 @@ impl<'a> Resolver<'a> {
             expr_to_reg_cache_enabled: false,
             expr_to_reg_cache: Vec::new(),
             query_level: 0,
-            register_columns: HashMap::default(),
+            // The spare map of this thread, if it has one, is empty.
+            register_columns: SPARE_REGISTER_COLUMNS.with(Cell::take),
             subqueries: Rc::default(),
             self_table_scope: RefCell::new(None),
             dqs_dml,
@@ -581,10 +582,9 @@ impl<'a> Resolver<'a> {
     /// Forks the resolver to make the code of a subquery, one query level
     /// deeper.
     pub(super) fn fork_for_subquery(&self) -> Resolver<'a> {
-        Resolver {
-            query_level: self.query_level + 1,
-            ..self.fork_with_expr_cache()
-        }
+        let mut fork = self.fork_with_expr_cache();
+        fork.query_level = self.query_level + 1;
+        fork
     }
 
     /// Counts a SELECT until the binder leaves its scope.
@@ -955,6 +955,43 @@ impl<'a> Resolver<'a> {
     pub(super) fn name_of_namespace(&self, namespace: NamespaceRef) -> Option<String> {
         self.catalog.name_of_namespace(namespace)
     }
+}
+
+impl Drop for Resolver<'_> {
+    /// Keeps the register map, emptied, as the spare map of this thread, for
+    /// the next resolver.
+    fn drop(&mut self) {
+        keep_spare_register_columns(std::mem::take(&mut self.register_columns));
+    }
+}
+
+/// The largest spare register map that a thread keeps: a map with room for
+/// 64 registers.
+const MAX_SPARE_REGISTER_COLUMNS: usize = 64;
+
+crate::thread::thread_local! {
+    /// The emptied register map of the last resolver of this thread that had
+    /// one, for the next resolver. Each INSERT and UPDATE fills the map of its
+    /// resolver, so without the spare map each of them allocated one.
+    static SPARE_REGISTER_COLUMNS: Cell<HashMap<usize, RegisterColumn>> =
+        const { Cell::new(HashMap::with_hasher(rustc_hash::FxBuildHasher)) };
+}
+
+/// Keeps `map`, emptied, as the spare map of this thread, unless the thread
+/// keeps a map with as much room, or `map` has room for more than
+/// [MAX_SPARE_REGISTER_COLUMNS] registers.
+fn keep_spare_register_columns(mut map: HashMap<usize, RegisterColumn>) {
+    map.clear();
+    crate::vdbe::builder::keep_spare(map, MAX_SPARE_REGISTER_COLUMNS, |map| {
+        SPARE_REGISTER_COLUMNS.with(|spare| {
+            let current = spare.take();
+            spare.set(if current.capacity() >= map.capacity() {
+                current
+            } else {
+                map
+            });
+        });
+    });
 }
 
 /// Decrements the depth that [Resolver::enter_nested_query] counted, when the

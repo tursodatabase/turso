@@ -3016,12 +3016,39 @@ fn take_spare<T>(spare: Vec<T>, capacity: usize) -> Vec<T> {
     }
 }
 
-/// Gives `list`, which is empty, to `keep`, which keeps it as a spare list of
-/// this thread, unless the list has room for more than `max` items.
-fn keep_spare<T>(list: Vec<T>, max: usize, keep: impl FnOnce(Vec<T>)) {
-    turso_assert!(list.is_empty(), "a spare list is empty");
-    if list.capacity() <= max {
-        keep(list);
+/// Gives `spare`, which is empty, to `keep`, which keeps it as a spare list
+/// or map of this thread, unless it has room for more than `max` items.
+pub(crate) fn keep_spare<S: Spare>(spare: S, max: usize, keep: impl FnOnce(S)) {
+    turso_assert!(spare.is_empty(), "a spare list or map is empty");
+    if spare.room() <= max {
+        keep(spare);
+    }
+}
+
+/// A list or a map that a thread keeps, emptied, for its next user.
+pub(crate) trait Spare {
+    /// The number of items that it has room for.
+    fn room(&self) -> usize;
+    fn is_empty(&self) -> bool;
+}
+
+impl<T> Spare for Vec<T> {
+    fn room(&self) -> usize {
+        self.capacity()
+    }
+
+    fn is_empty(&self) -> bool {
+        Vec::is_empty(self)
+    }
+}
+
+impl<K, V, S> Spare for std::collections::HashMap<K, V, S> {
+    fn room(&self) -> usize {
+        self.capacity()
+    }
+
+    fn is_empty(&self) -> bool {
+        std::collections::HashMap::is_empty(self)
     }
 }
 
