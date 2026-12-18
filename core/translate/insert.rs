@@ -1393,7 +1393,7 @@ fn emit_row_for_before_triggers(
 
 /// Emits the RETURNING subqueries of an INSERT against the row whose column
 /// values start at `reg_columns_start` and whose rowid is in `rowid_reg`.
-fn emit_returning_subqueries(
+pub(super) fn emit_returning_subqueries(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
     table_references: &TableReferences,

@@ -20,19 +20,24 @@ use crate::translate::bind::BindContext;
 use crate::translate::compound_select::set_select_plan_destination;
 use crate::translate::emitter::Resolver;
 use crate::translate::expand::CteScope;
-use crate::translate::expr::{emit_returning_scan_back, BindScope, ReturningBufferCtx};
-use crate::translate::insert::emit_insert_returning_row;
+use crate::translate::expr::{
+    bind_names_and_subqueries, emit_returning_scan_back, restore_returning_row_image_in_cache,
+    seed_returning_row_image_in_cache, translate_expr_no_constant_opt, BindScope,
+    NoConstantOptReason, QueryBindContext, ReturningBufferCtx,
+};
+use crate::translate::insert::{emit_insert_returning_row, emit_returning_subqueries};
 use crate::translate::plan::{
-    ColumnUsedMask, EphemeralRowidMode, JoinedTable, Operation, QueryDestination, ResultSetColumn,
-    TableReferences,
+    ColumnUsedMask, EphemeralRowidMode, JoinedTable, NonFromClauseSubquery, Operation,
+    QueryDestination, ResultSetColumn, SubqueryOrigin, TableReferences,
 };
 use crate::translate::planner::ROWID_STRS;
 use crate::translate::select::{bind_query, compile_query, BoundQuery};
-use crate::translate::subquery::{bind_returning, BoundReturning};
+use crate::translate::subquery::{bind_returning, plan_clause_subqueries, BoundReturning};
 use crate::translate::trigger_exec::{
     fire_triggers, has_triggers_including_temp, FiringEvent, FiringRow, FiringStatement,
     UpdatedColumns,
 };
+use crate::translate::update::{bind_set_expr, split_update_set_values};
 use crate::util::normalize_ident;
 use crate::vdbe::affinity::Affinity;
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
@@ -142,6 +147,39 @@ enum ViewRows {
     Insert(ViewInsert),
     /// The rows of the view that a DELETE deletes: a SELECT of the view.
     Delete(Box<BoundQuery>),
+    /// The rows of an UPDATE.
+    Update(ViewUpdate),
+}
+
+/// The rows of an UPDATE on a view.
+struct ViewUpdate {
+    /// The rows of the view that the UPDATE changes: a SELECT of the view.
+    /// For UPDATE ... FROM, each row has the values of the SET clauses after
+    /// the columns of the view.
+    rows: Box<BoundQuery>,
+    /// The names of the SET clauses, which select the UPDATE OF triggers.
+    set_names: Vec<ast::Name>,
+    /// The new value of each column of the view, or None for a column that
+    /// keeps its value.
+    columns: Vec<Option<SetValue>>,
+    /// The value that the SET clauses give to the rowid, if one does.
+    rowid: Option<SetValue>,
+    /// The view as the only table of the SET values, which read the columns
+    /// of OLD through it, and the subqueries of the SET values. Empty for
+    /// UPDATE ... FROM.
+    set_scope: TableReferences,
+    set_subqueries: Vec<NonFromClauseSubquery>,
+}
+
+/// The value that a SET clause gives to a column of the view.
+enum SetValue {
+    /// An expression of an UPDATE without FROM, which reads the columns of
+    /// OLD. SQLite computes it for each row, after the triggers of the rows
+    /// before.
+    Expr(Box<ast::Expr>),
+    /// The position of the value in the rows of an UPDATE ... FROM, which
+    /// SQLite computes for all rows before the first trigger fires.
+    InRow(usize),
 }
 
 /// The rows of an INSERT on a view.
@@ -329,6 +367,374 @@ pub(super) fn bind_delete(
     })
 }
 
+/// Binds `UPDATE view SET ...`, as SQLite's sqlite3Update does for a view.
+pub(super) fn bind_update(
+    target: ViewTarget,
+    resolver: &Resolver,
+    binder: &mut BindContext<'_>,
+    connection: &Arc<Connection>,
+    root: &BindScope,
+    mut update: ast::Update,
+) -> Result<BoundViewWrite> {
+    resolver
+        .catalog
+        .dialect
+        .checks()
+        .check_view_write("UPDATE", &target.view.name)?;
+    // A view has no index.
+    if let Some(ast::Indexed::IndexedBy(index)) = &update.indexed {
+        bail_parse_error!("no such index: {}", index.as_str());
+    }
+    let cte_scope = update
+        .with
+        .take()
+        .map(|with| CteScope::new(with, None, &[], binder))
+        .transpose()?;
+    let scope = BindScope {
+        ctes: cte_scope.as_ref(),
+        ..*root
+    };
+    let table = target.bind(resolver, binder, connection)?;
+    let set_names: Vec<ast::Name> = update
+        .sets
+        .iter()
+        .flat_map(|set| set.col_names.iter().cloned())
+        .collect();
+    check_writable(
+        resolver,
+        &target,
+        &table,
+        TriggerEvent::Update,
+        Some(UpdatedColumns::Names(&set_names)),
+        connection,
+    )?;
+    let sets = std::mem::take(&mut update.sets);
+    let rows = match update.from.take() {
+        Some(from) => bind_update_from_rows(
+            resolver,
+            binder,
+            connection,
+            &scope,
+            &target,
+            &table,
+            &update.tbl_name,
+            sets,
+            from,
+            update.where_clause.take(),
+        )?,
+        None => bind_update_rows(
+            resolver,
+            binder,
+            connection,
+            &scope,
+            &target,
+            &table,
+            &update.tbl_name,
+            sets,
+            update.where_clause.take(),
+        )?,
+    };
+    let returning = bind_view_returning(
+        resolver,
+        binder,
+        connection,
+        &scope,
+        &table,
+        target.namespace,
+        &mut update.returning,
+    );
+    Ok(BoundViewWrite {
+        table,
+        namespace: target.namespace,
+        or_conflict: update.or_conflict,
+        rows: ViewRows::Update(ViewUpdate { set_names, ..rows }),
+        returning,
+    })
+}
+
+/// Binds the SET clauses and the rows of an UPDATE on a view without FROM.
+/// As in SQLite, each SET value is bound against the view, with the alias of
+/// the statement, before the WHERE clause, and the rows are a SELECT of the
+/// view (see [bind_view_rows]). Returns the update without the names of its
+/// SET clauses.
+#[expect(clippy::too_many_arguments)]
+fn bind_update_rows(
+    resolver: &Resolver,
+    binder: &mut BindContext<'_>,
+    connection: &Arc<Connection>,
+    scope: &BindScope,
+    target: &ViewTarget,
+    table: &Arc<BTreeTable>,
+    tbl_name: &QualifiedName,
+    sets: Vec<ast::Set>,
+    where_clause: Option<Box<ast::Expr>>,
+) -> Result<ViewUpdate> {
+    let rules = resolver.schema().ident_rules();
+    let view = Table::BTree(table.clone());
+    let mut set_scope = TableReferences::new(
+        vec![JoinedTable {
+            identifier: normalize_ident(
+                rules,
+                tbl_name
+                    .alias
+                    .as_ref()
+                    .map_or(table.name.as_str(), |alias| alias.as_str()),
+            )
+            .into(),
+            has_alias: tbl_name.alias.is_some(),
+            internal_id: binder.table_reference_counter.next(),
+            op: Operation::default_scan_for(&view),
+            table: view,
+            unmatched_right_rows_plan: None,
+            join_info: None,
+            col_used_mask: ColumnUsedMask::default(),
+            column_use_counts: Vec::new(),
+            expression_index_usages: Vec::new(),
+            namespace: target.namespace,
+            indexed: None,
+            plan_estimate: None,
+            row_filter: None,
+            permissions: None,
+        }],
+        vec![],
+    );
+    let query = QueryBindContext::default();
+    let set_bind_scope = BindScope {
+        query: Some(&query),
+        allows_aggregates: false,
+        computes_aggregates: false,
+        ..scope.in_clause(SubqueryOrigin::DmlSet)
+    };
+    let mut columns: Vec<Option<SetValue>> = (0..table.columns().len()).map(|_| None).collect();
+    let mut rowid = None;
+    for ast::Set {
+        col_names,
+        mut expr,
+    } in sets
+    {
+        bind_set_expr(&mut expr, &mut |expr| {
+            bind_names_and_subqueries(
+                expr,
+                Some(&mut set_scope),
+                &set_bind_scope,
+                resolver,
+                binder,
+                connection,
+            )
+        })?;
+        let targets = set_targets(table, &col_names)?;
+        let values = split_update_set_values(expr, col_names.len())?;
+        for (target, value) in targets.into_iter().zip(values) {
+            // A view has no DEFAULT, so DEFAULT gives NULL.
+            let value = if matches!(*value, ast::Expr::Default) {
+                Box::new(ast::Expr::Literal(ast::Literal::Null))
+            } else {
+                value
+            };
+            // As in SQLite, the last SET clause of a column gives its value.
+            match target {
+                Some(index) => columns[index] = Some(SetValue::Expr(value)),
+                None => rowid = Some(SetValue::Expr(value)),
+            }
+        }
+    }
+    let set_subqueries = query.subqueries.into_inner();
+    let rows = bind_view_rows(resolver, binder, connection, scope, target, where_clause)?;
+    Ok(ViewUpdate {
+        rows: Box::new(rows),
+        set_names: Vec::new(),
+        columns,
+        rowid,
+        set_scope,
+        set_subqueries,
+    })
+}
+
+/// Binds the SET clauses and the rows of `UPDATE view SET ... FROM ...`, as
+/// SQLite's updateFromSelect does for a view: the rows are
+/// `SELECT view.*, value, ... FROM view, from WHERE where_clause`, which
+/// computes the SET values of all rows before the first trigger fires.
+/// Returns the update without the names of its SET clauses.
+#[expect(clippy::too_many_arguments)]
+fn bind_update_from_rows(
+    resolver: &Resolver,
+    binder: &mut BindContext<'_>,
+    connection: &Arc<Connection>,
+    scope: &BindScope,
+    target: &ViewTarget,
+    table: &Arc<BTreeTable>,
+    tbl_name: &QualifiedName,
+    sets: Vec<ast::Set>,
+    from: ast::FromClause,
+    where_clause: Option<Box<ast::Expr>>,
+) -> Result<ViewUpdate> {
+    let rules = resolver.schema().ident_rules();
+    // As for a table, the FROM clause cannot name the target again.
+    let identifier = tbl_name.alias.as_ref().unwrap_or(&tbl_name.name);
+    let names_target = |select_table: &ast::SelectTable| match select_table {
+        ast::SelectTable::Table(name, alias, _) => {
+            let alias = alias.as_ref().map_or(&name.name, |alias| alias.name());
+            crate::schema::ident::same(rules, alias.as_str(), identifier.as_str())
+                && crate::schema::ident::same(rules, name.name.as_str(), &target.view.name)
+        }
+        _ => false,
+    };
+    if names_target(&from.select) || from.joins.iter().any(|join| names_target(&join.table)) {
+        bail_parse_error!(
+            "target object/alias may not appear in FROM clause: {}",
+            identifier.as_str()
+        );
+    }
+    let column_count = table.columns().len();
+    let mut columns: Vec<Option<SetValue>> = (0..column_count).map(|_| None).collect();
+    let mut rowid = None;
+    let mut values = Vec::new();
+    for ast::Set { col_names, expr } in sets {
+        let targets = set_targets(table, &col_names)?;
+        let exprs = match *expr {
+            ast::Expr::Parenthesized(exprs) if col_names.len() > 1 => {
+                if exprs.len() != col_names.len() {
+                    bail_parse_error!(
+                        "{} columns assigned {} values",
+                        col_names.len(),
+                        exprs.len()
+                    );
+                }
+                exprs
+            }
+            expr if col_names.len() > 1 => {
+                // FIXME: a row value subquery would need one SELECT result
+                // column for each of its columns, which the binding of a
+                // SELECT cannot give.
+                bail_parse_error!(
+                    "a row value of {} columns in UPDATE ... FROM on a view is not supported: {expr}",
+                    col_names.len()
+                )
+            }
+            expr => vec![Box::new(expr)],
+        };
+        for (target, expr) in targets.into_iter().zip(exprs) {
+            let value = SetValue::InRow(column_count + values.len());
+            // A view has no DEFAULT, so DEFAULT gives NULL.
+            values.push(if matches!(*expr, ast::Expr::Default) {
+                Box::new(ast::Expr::Literal(ast::Literal::Null))
+            } else {
+                expr
+            });
+            match target {
+                Some(index) => columns[index] = Some(value),
+                None => rowid = Some(value),
+            }
+        }
+    }
+    let database = resolver
+        .namespace_name(target.namespace.database_id)
+        .map(ast::Name::exact);
+    let view = QualifiedName {
+        namespace: database,
+        name: ast::Name::exact(target.view.name.clone()),
+        alias: None,
+    };
+    // SQLite reads the columns of the view by their positions in the row of
+    // the join. Here the SELECT names them, so a FROM item with the name of
+    // the view, such as `FROM t AS v`, would hide them: the view then takes
+    // a name that no statement writes.
+    let names_view = |select_table: &ast::SelectTable| match select_table {
+        ast::SelectTable::Table(name, alias, _) => {
+            let alias = alias.as_ref().map_or(&name.name, |alias| alias.name());
+            crate::schema::ident::same(rules, alias.as_str(), identifier.as_str())
+        }
+        ast::SelectTable::TableCall(_, _, Some(alias))
+        | ast::SelectTable::Select {
+            alias: Some(alias), ..
+        }
+        | ast::SelectTable::Sub(_, Some(alias)) => {
+            crate::schema::ident::same(rules, alias.name().as_str(), identifier.as_str())
+        }
+        _ => false,
+    };
+    let alias = if tbl_name.alias.is_none()
+        && (names_view(&from.select) || from.joins.iter().any(|join| names_view(&join.table)))
+    {
+        Some(ast::Name::exact("__turso_view_target".to_string()))
+    } else {
+        tbl_name.alias.clone()
+    };
+    let mut result_columns = vec![ResultColumn::TableStar(
+        alias.clone().unwrap_or_else(|| identifier.clone()),
+    )];
+    result_columns.extend(
+        values
+            .into_iter()
+            .map(|value| ResultColumn::Expr(value, None)),
+    );
+    let mut joins = vec![ast::JoinedSelectTable {
+        operator: ast::JoinOperator::Comma,
+        table: from.select,
+        constraint: None,
+    }];
+    joins.extend(from.joins);
+    let select = ast::Select {
+        with: None,
+        body: ast::SelectBody {
+            select: ast::OneSelect::Select {
+                distinctness: None,
+                columns: result_columns,
+                from: Some(ast::FromClause {
+                    select: Box::new(ast::SelectTable::Table(view, alias.map(ast::As::As), None)),
+                    joins,
+                }),
+                where_clause,
+                group_by: None,
+                window_clause: vec![],
+            },
+            compounds: vec![],
+        },
+        order_by: vec![],
+        limit: None,
+    };
+    let rows = bind_query(
+        select,
+        resolver,
+        binder,
+        QueryDestination::Unset,
+        connection,
+        scope,
+        false,
+    )?;
+    Ok(ViewUpdate {
+        rows: Box::new(rows),
+        set_names: Vec::new(),
+        columns,
+        rowid,
+        set_scope: TableReferences::new_empty(),
+        set_subqueries: Vec::new(),
+    })
+}
+
+/// The column of the view that each name of a SET clause names, or None for
+/// a name of the rowid, as SQLite's sqlite3Update finds them. A view has no
+/// INTEGER PRIMARY KEY, so a name of the rowid that no column has names the
+/// rowid.
+fn set_targets(table: &BTreeTable, names: &[ast::Name]) -> Result<Vec<Option<usize>>> {
+    let rules = table.name.rules();
+    names
+        .iter()
+        .map(|name| {
+            if let Some((index, _)) = table.get_column(name.as_str()) {
+                Ok(Some(index))
+            } else if ROWID_STRS
+                .iter()
+                .any(|rowid| crate::schema::ident::same(rules, rowid, name.as_str()))
+            {
+                Ok(None)
+            } else {
+                bail_parse_error!("no such column: {}", name.as_str())
+            }
+        })
+        .collect()
+}
+
 /// Binds `SELECT * FROM view WHERE where_clause`, the rows of the view that
 /// an UPDATE or DELETE on the view changes, as SQLite's
 /// sqlite3MaterializeView does. As there, the SELECT names the view with its
@@ -514,6 +920,16 @@ pub(super) fn compile(
         ),
         ViewRows::Delete(rows) => compile_delete(
             program, resolver, connection, &table, namespace, *rows, returning,
+        ),
+        ViewRows::Update(update) => compile_update(
+            program,
+            resolver,
+            connection,
+            &table,
+            namespace,
+            or_conflict,
+            update,
+            returning,
         ),
     }
 }
@@ -806,6 +1222,191 @@ fn compile_delete(
     });
     program.preassign_label_to_next_insn(end_label);
     row_end.finish(program, "rows deleted");
+    Ok(())
+}
+
+/// Compiles `UPDATE view SET ...`: the rows of the view that the statement
+/// changes go to an ephemeral table first, as in SQLite. Then, for each row,
+/// the row is OLD, the row with the SET values is NEW, and the INSTEAD OF
+/// UPDATE triggers fire. As SQLite's sqlite3TableAffinity, NEW takes the
+/// affinities of the columns of the view.
+#[expect(clippy::too_many_arguments)]
+fn compile_update(
+    program: &mut ProgramBuilder,
+    resolver: &mut Resolver,
+    connection: &Arc<Connection>,
+    table: &Arc<BTreeTable>,
+    namespace: NamespaceRef,
+    or_conflict: Option<ResolveType>,
+    update: ViewUpdate,
+    returning: Result<Option<(TableReferences, BoundReturning)>>,
+) -> Result<()> {
+    let ViewUpdate {
+        rows,
+        set_names,
+        columns,
+        rowid,
+        mut set_scope,
+        set_subqueries,
+    } = update;
+    let firing = FiringStatement {
+        table,
+        namespace,
+        event: FiringEvent::Update {
+            set_columns: UpdatedColumns::Names(&set_names),
+        },
+        conflict_override: program.trigger_conflict_override.or(or_conflict),
+    };
+    let triggers = resolver
+        .triggers()
+        .of(&firing, ast::TriggerTime::InsteadOf)?;
+    let rows_cursor = emit_rows_into_table(program, resolver, connection, *rows, table)?;
+    let mut columns = columns;
+    let mut rowid = rowid;
+    let mut subqueries = Vec::new();
+    plan_clause_subqueries(
+        program,
+        &mut subqueries,
+        &mut set_scope,
+        columns
+            .iter_mut()
+            .chain(std::iter::once(&mut rowid))
+            .filter_map(|value| match value {
+                Some(SetValue::Expr(expr)) => Some(expr.as_mut()),
+                Some(SetValue::InRow(_)) | None => None,
+            }),
+        set_subqueries,
+        resolver,
+    )?;
+    let mut row_end = RowEnd::start(program, resolver, connection, table, returning)?;
+    let end_label = program.allocate_label();
+    let row_done = program.allocate_label();
+    let loop_start = program.allocate_label();
+    program.emit_insn(Insn::Rewind {
+        cursor_id: rows_cursor,
+        pc_if_empty: end_label,
+    });
+    program.preassign_label_to_next_insn(loop_start);
+    let (old_start, old_rowid) = emit_view_row(program, table, rows_cursor);
+    let layout = ColumnLayout::from_btree(table)?;
+    // A subquery of a SET value runs before the values, and reads the
+    // columns of OLD, as RETURNING reads the columns of its row.
+    if !subqueries.is_empty() {
+        emit_returning_subqueries(
+            program,
+            resolver,
+            &set_scope,
+            &mut subqueries,
+            old_start,
+            old_rowid,
+            &layout,
+        )?;
+    }
+    let column_count = table.columns().len();
+    let new_start = program.alloc_registers(column_count + 1);
+    let new_rowid = new_start + column_count;
+    let cache = (!set_scope.joined_tables().is_empty())
+        .then(|| {
+            seed_returning_row_image_in_cache(&set_scope, old_start, old_rowid, resolver, &layout)
+        })
+        .transpose()?;
+    let emitted = (|| -> Result<()> {
+        // As in SQLite, the value of the rowid must be an integer, although
+        // the triggers of a view cannot read it.
+        match &rowid {
+            Some(value) => {
+                emit_set_value(program, resolver, &set_scope, rows_cursor, value, new_rowid)?;
+                program.emit_insn(Insn::MustBeInt {
+                    reg: new_rowid,
+                    target_pc: None,
+                });
+            }
+            None => program.emit_insn(Insn::Copy {
+                src_reg: old_rowid,
+                dst_reg: new_rowid,
+                extra_amount: 0,
+            }),
+        }
+        for (index, value) in columns.iter().enumerate() {
+            match value {
+                Some(value) => emit_set_value(
+                    program,
+                    resolver,
+                    &set_scope,
+                    rows_cursor,
+                    value,
+                    new_start + index,
+                )?,
+                None => program.emit_insn(Insn::Copy {
+                    src_reg: old_start + index,
+                    dst_reg: new_start + index,
+                    extra_amount: 0,
+                }),
+            }
+        }
+        Ok(())
+    })();
+    if let Some(cache) = cache {
+        restore_returning_row_image_in_cache(resolver, cache);
+    }
+    emitted?;
+    if let Some(count) = std::num::NonZeroUsize::new(column_count) {
+        program.emit_insn(Insn::Affinity {
+            start_reg: new_start,
+            count,
+            affinities: table
+                .columns()
+                .iter()
+                .map(|column| column.affinity().aff_mask())
+                .collect(),
+        });
+    }
+    let row = FiringRow::new(
+        Some((new_start..=new_rowid).collect()),
+        Some((old_start..=old_rowid).collect()),
+        row_done,
+    );
+    fire_triggers(program, resolver, &firing, &triggers, &row)?;
+    row_end.count_row(program);
+    row_end.emit_returning_row(program, resolver, table, new_start, new_rowid)?;
+    program.preassign_label_to_next_insn(row_done);
+    program.emit_insn(Insn::Next {
+        cursor_id: rows_cursor,
+        pc_if_next: loop_start,
+        fullscan: false,
+        is_index: false,
+    });
+    program.preassign_label_to_next_insn(end_label);
+    row_end.finish(program, "rows updated");
+    Ok(())
+}
+
+/// Emits `value`, a SET value of an UPDATE on a view, into `dest`: the
+/// expression, whose reads of the view read OLD, or the column of the row of
+/// UPDATE ... FROM at `rows_cursor`.
+fn emit_set_value(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    set_scope: &TableReferences,
+    rows_cursor: usize,
+    value: &SetValue,
+    dest: usize,
+) -> Result<()> {
+    match value {
+        SetValue::Expr(expr) => {
+            // The registers of NEW are written again for each row, so no
+            // constant goes to the start of the program.
+            translate_expr_no_constant_opt(
+                program,
+                Some(set_scope),
+                expr,
+                dest,
+                resolver,
+                NoConstantOptReason::RegisterReuse,
+            )?;
+        }
+        SetValue::InRow(position) => program.emit_column_or_rowid(rows_cursor, *position, dest),
+    }
     Ok(())
 }
 
