@@ -975,8 +975,7 @@ impl AccessMethodSearch<'_, '_> {
         // as a range seek. A selective seek keeps its plan.
         // SQLite does not build this temporary index for the right table of a RIGHT or FULL JOIN.
         // The unmatched-row pass must scan the preserved source after the main loop.
-        if best_read != InnerBtreeRead::SelectiveSeek
-            && rhs_table.indexed.is_none()
+        if rhs_table.indexed.is_none()
             && !lhs_mask.is_empty()
             && !keeps_right_rows
             && allow_automatic_index
@@ -999,9 +998,7 @@ impl AccessMethodSearch<'_, '_> {
                         !best_access_method.consumed_where_terms.get(where_term_idx)
                     })
                 }),
-                InnerBtreeRead::SelectiveSeek => {
-                    unreachable!("the condition above excludes a selective seek")
-                }
+                InnerBtreeRead::SelectiveSeek => false,
             };
             tracing::debug!(
                 table = rhs_table.table.name(),
@@ -1252,15 +1249,16 @@ impl AccessMethodSearch<'_, '_> {
 pub(super) enum InnerBtreeRead {
     /// A scan of the table, not of an index.
     TableScan,
-    /// A scan of an index, or a range seek with exactly one bound that comes
-    /// from an earlier table, such as `b.id < a.id`. It reads a part of the
-    /// table that grows with the table.
+    /// A scan of an index, or a range seek with one bound, such as
+    /// `b.id < a.id` or `b.id > 10`, or with one constant bound and one bound
+    /// from an earlier table. It reads a part of the table that grows with
+    /// the table.
     GrowingRead,
-    /// A seek with an equality term, or a range seek whose bounds are
-    /// constants or both come from earlier tables. Two such bounds make a
-    /// window that usually stays narrow when the table grows, but the
-    /// estimate cannot show it: each bound counts as `sel_range`. So the
-    /// planner keeps this seek.
+    /// A seek with an equality term, or a range seek with two constant bounds
+    /// or two bounds from earlier tables. Two such bounds make a window that
+    /// usually stays narrow when the table grows, but the estimate cannot
+    /// show it: each bound counts as `sel_range`. So the planner keeps this
+    /// seek.
     SelectiveSeek,
 }
 
@@ -1284,15 +1282,19 @@ pub(super) fn classify_inner_btree_read(
         constraint_refs.len() == 1,
         "a seek key without an equality term ends at its first range"
     );
-    let bounds_from_earlier_tables = [range.lower_bound, range.upper_bound]
-        .into_iter()
-        .flatten()
-        .filter(|&constraint_pos| !constraints[constraint_pos].lhs_mask.is_empty())
-        .count();
-    if bounds_from_earlier_tables == 1 {
-        InnerBtreeRead::GrowingRead
-    } else {
-        InnerBtreeRead::SelectiveSeek
+    match (range.lower_bound, range.upper_bound) {
+        (Some(lower), Some(upper)) => {
+            let from_earlier_table = |pos: usize| !constraints[pos].lhs_mask.is_empty();
+            if from_earlier_table(lower) == from_earlier_table(upper) {
+                InnerBtreeRead::SelectiveSeek
+            } else {
+                InnerBtreeRead::GrowingRead
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => InnerBtreeRead::GrowingRead,
+        (None, None) => {
+            unreachable!("a seek key term without an equality term has a range bound")
+        }
     }
 }
 
