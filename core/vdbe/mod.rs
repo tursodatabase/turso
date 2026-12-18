@@ -4394,217 +4394,216 @@ impl Program {
                 }
             }
 
-            if policy == AbortPolicy::ForceRollback {
-                self.rollback_current_txn(connection, pager);
-                connection.clear_deferred_foreign_key_violations();
-                connection.set_changes(0);
-            } else {
-                match err {
-                    // Transaction errors, e.g. trying to start a nested
-                    // transaction, do not cause a rollback.
-                    Some(LimboError::TxError(_)) => {}
-                    // Table locked errors, e.g. trying to checkpoint in an
-                    // interactive transaction, do not cause a rollback.
-                    Some(LimboError::TableLocked) => {}
-                    // Busy errors do not cause a rollback.
-                    Some(LimboError::Busy) => {}
-                    // Same-connection "SQL statements in progress" rejections
-                    // do not cause a rollback either: the rejected operation
-                    // was refused before it touched any transaction or
-                    // savepoint state, and the in-progress statement it
-                    // collided with must keep running unharmed.
-                    Some(LimboError::StatementsInProgress(_)) => {}
-                    // BusySnapshot errors do not cause a rollback either - user
-                    // must rollback explicitly. BusySnapshot is distinct from
-                    // Busy in that a busy_timeout or handler should not be used
-                    // because it will not help - the snapshot is permanently
-                    // stale and rollback is the only way out for this poor
-                    // transaction.
-                    Some(LimboError::BusySnapshot) => {}
-                    // Schema updated errors do not cause a rollback; the
-                    // statement will be reprepared and retried, and the caller
-                    // is expected to handle transaction cleanup explicitly if
-                    // needed.
-                    Some(LimboError::SchemaUpdated) => {}
-                    Some(
-                        LimboError::WriteWriteConflict
-                        | LimboError::SchemaConflict
-                        | LimboError::CommitDependencyAborted,
-                    ) => {
-                        // These MVCC errors mean the current transaction cannot
-                        // commit. Roll it back even if this statement opened a
-                        // statement savepoint, as DDL does.
-                        if let Err(err) = self.rollback_pending_sequence_outer_tx(state, connection)
-                        {
-                            capture_abort_error(
-                            &mut abort_error,
-                            err,
-                            "Failed to rollback saved outer transaction after sequence conflict",
-                        );
+            match err {
+                // A constraint error, a foreign key violation or a RAISE
+                // error does what its action says (see
+                // LimboError::error_action), and a forced rollback does
+                // ROLLBACK whatever the error is:
+                // - ROLLBACK: roll back the transaction, also outside
+                //   autocommit mode
+                // - FAIL: keep the changes and the transaction
+                // - ABORT: the statement was rolled back above; roll back
+                //   the transaction in autocommit mode
+                // This arm comes first, so that a forced rollback of a
+                // Busy or TxError error also rolls back.
+                Some(error)
+                    if policy == AbortPolicy::ForceRollback
+                        || error.is_constraint_failure()
+                        || error.is_foreign_key_constraint()
+                        || matches!(error, LimboError::Raise(..)) =>
+                {
+                    let action = match policy {
+                        AbortPolicy::ForceRollback => ErrorAction::Rollback,
+                        AbortPolicy::FromError => error.error_action(),
+                    };
+
+                    match action {
+                        ErrorAction::Rollback => {
+                            self.rollback_current_txn(connection, pager);
+                            // All deferred FK violations are undone by the
+                            // full rollback.
+                            connection.clear_deferred_foreign_key_violations();
                         }
-
-                        self.rollback_current_txn(connection, pager);
-                        connection.set_changes(0);
-                    }
-                    // A constraint error, a foreign key violation or a RAISE
-                    // error does what its action says (see
-                    // LimboError::error_action):
-                    // - ROLLBACK: roll back the transaction, also outside
-                    //   autocommit mode
-                    // - FAIL: keep the changes and the transaction
-                    // - ABORT: the statement was rolled back above; roll back
-                    //   the transaction in autocommit mode
-                    Some(error)
-                        if error.is_constraint_failure()
-                            || error.is_foreign_key_constraint()
-                            || matches!(error, LimboError::Raise(..)) =>
-                    {
-                        let action = error.error_action();
-
-                        match action {
-                            ErrorAction::Rollback => {
-                                self.rollback_current_txn(connection, pager);
-                                // All deferred FK violations are undone by the
-                                // full rollback.
-                                connection.clear_deferred_foreign_key_violations();
+                        ErrorAction::Fail => {
+                            // FAIL: Don't rollback the transaction.
+                            // Changes made before the error persist. In
+                            // autocommit mode `finish_pending_fail` already
+                            // released the savepoint and committed them.
+                            if let Err(end_stmt_err) = state.end_statement(
+                                connection,
+                                pager,
+                                EndStatement::ReleaseSavepoint,
+                            ) {
+                                capture_abort_error(
+                                    &mut abort_error,
+                                    end_stmt_err,
+                                    "Failed to release statement savepoint during abort",
+                                );
                             }
-                            ErrorAction::Fail => {
-                                // FAIL: Don't rollback the transaction.
-                                // Changes made before the error persist. In
-                                // autocommit mode `finish_pending_fail` already
-                                // released the savepoint and committed them.
-                                if let Err(end_stmt_err) = state.end_statement(
-                                    connection,
-                                    pager,
-                                    EndStatement::ReleaseSavepoint,
-                                ) {
-                                    capture_abort_error(
-                                        &mut abort_error,
-                                        end_stmt_err,
-                                        "Failed to release statement savepoint during abort",
-                                    );
-                                }
 
-                                // The fresh MVCC tx opened for the first
-                                // statement of a Pending explicit tx is now
-                                // adopted — FAIL keeps changes in the tx. Clear
-                                // it so rollback_pending_fresh_tx_if_needed
-                                // does not undo it after abort() returns.
-                                state.pending_fresh_tx = None;
-                            }
-                            ErrorAction::Abort => {
-                                if must_rollback_tx_if_needed {
-                                    self.rollback_current_txn(connection, pager);
-                                }
-                            }
+                            // The fresh MVCC tx opened for the first
+                            // statement of a Pending explicit tx is now
+                            // adopted — FAIL keeps changes in the tx. Clear
+                            // it so rollback_pending_fresh_tx_if_needed
+                            // does not undo it after abort() returns.
+                            state.pending_fresh_tx = None;
                         }
-
-                        let last_change = match action {
-                            ErrorAction::Fail => state.n_change.load(Ordering::SeqCst),
-                            ErrorAction::Abort | ErrorAction::Rollback => 0,
-                        };
-                        connection.set_changes(last_change);
-
-                        // The rows FAIL keeps also count in total_changes(). An
-                        // autocommit statement added them when it committed;
-                        // one inside an open transaction adds them here.
-                        if action == ErrorAction::Fail && !can_autocommit_now {
-                            connection
-                                .add_total_changes(state.n_total_change.swap(0, Ordering::SeqCst));
-                        }
-                    }
-                    Some(LimboError::RaiseIgnore) => {
-                        tracing::error!(
-                            "BUG: RaiseIgnore reached abort() - should be caught by op_program"
-                        );
-                        debug_assert!(
-                            false,
-                            "RaiseIgnore should be caught by op_program, not reach abort"
-                        );
-                    }
-                    _ => match state.auto_txn_cleanup {
-                        TxnCleanup::RollbackTxn => {
+                        ErrorAction::Abort => {
                             if must_rollback_tx_if_needed {
                                 self.rollback_current_txn(connection, pager);
                             }
                         }
-                        TxnCleanup::RollbackSavepoint => {
-                            // An I/O error invalidates more than the failing
-                            // statement — it may have hit a spill of pages
-                            // other statements dirtied — so the statement
-                            // savepoint is not enough: roll back the whole
-                            // transaction, like SQLite on SQLITE_IOERR.
-                            let io_error = matches!(err, Some(LimboError::CompletionError(_)));
+                    }
 
-                            if can_autocommit_now || io_error {
-                                self.rollback_current_txn(connection, pager);
-                            } else if err.is_none() && !pager.is_checkpointing() {
-                                if let Err(end_stmt_err) = state.end_statement(
-                                    connection,
-                                    pager,
-                                    EndStatement::RollbackSavepoint,
-                                ) {
-                                    capture_abort_error(
-                                        &mut abort_error,
-                                        end_stmt_err,
-                                        "Failed to rollback statement savepoint during abort",
-                                    );
-                                }
-                            }
-                        }
-                        TxnCleanup::None => {
-                            // An ordinary error, or a clean drop (err == None),
-                            // keeps the transaction. A single-row writer raises
-                            // ordinary errors before it writes its row; a
-                            // multi-row statement that the analysis in
-                            // translate/stmt_journal.rs left without a
-                            // statement savepoint keeps the rows written before
-                            // the error, like SQLite, which opens no statement
-                            // journal for statements its may-abort analysis
-                            // clears. A dropped unfinished writer was poisoned
-                            // above and the caller must ROLLBACK explicitly.
-                            let forces_rollback = err.is_some_and(|err| {
-                                error_forces_txn_rollback(err, unfinished_writer)
-                            });
-                            // A single-row writer must not have written
-                            // anything when an ordinary error is raised. A
-                            // violation means a statement shape whose
-                            // expressions run after the write is missing from
-                            // the savepoint analysis — like RETURNING or
-                            // materialized-view maintenance were — or an error
-                            // is missing from error_forces_txn_rollback: fail
-                            // loudly in debug builds, and roll the transaction
-                            // back rather than keep the row. SQLite asserts the
-                            // same invariant (sqlite3VdbeAssertAbortable).
-                            let wrote_without_savepoint = !can_autocommit_now
-                                && unfinished_writer
-                                && !self.is_multi_write
-                                && err.is_some()
-                                && !forces_rollback
-                                && {
-                                    let baseline = state.write_baseline;
-                                    let mv_store = state.mv_store(connection).cloned();
-                                    baseline.advanced(mv_store.as_deref(), connection, pager)
-                                };
+                    let last_change = match action {
+                        ErrorAction::Fail => state.n_change.load(Ordering::SeqCst),
+                        ErrorAction::Abort | ErrorAction::Rollback => 0,
+                    };
+                    connection.set_changes(last_change);
 
-                            if wrote_without_savepoint {
-                                tracing::error!(
-                                    "statement wrote, then failed without a \
-                                 statement savepoint: {err:?}"
-                                );
-                                debug_assert!(
-                                    false,
-                                    "statement wrote, then failed without a \
-                                 statement savepoint: {err:?}"
-                                );
-                            }
-
-                            if can_autocommit_now || forces_rollback || wrote_without_savepoint {
-                                self.rollback_current_txn(connection, pager);
-                            }
-                        }
-                    },
+                    // The rows FAIL keeps also count in total_changes(). An
+                    // autocommit statement added them when it committed;
+                    // one inside an open transaction adds them here.
+                    if action == ErrorAction::Fail && !can_autocommit_now {
+                        connection
+                            .add_total_changes(state.n_total_change.swap(0, Ordering::SeqCst));
+                    }
                 }
+                // Transaction errors, e.g. trying to start a nested
+                // transaction, do not cause a rollback.
+                Some(LimboError::TxError(_)) => {}
+                // Table locked errors, e.g. trying to checkpoint in an
+                // interactive transaction, do not cause a rollback.
+                Some(LimboError::TableLocked) => {}
+                // Busy errors do not cause a rollback.
+                Some(LimboError::Busy) => {}
+                // Same-connection "SQL statements in progress" rejections
+                // do not cause a rollback either: the rejected operation
+                // was refused before it touched any transaction or
+                // savepoint state, and the in-progress statement it
+                // collided with must keep running unharmed.
+                Some(LimboError::StatementsInProgress(_)) => {}
+                // BusySnapshot errors do not cause a rollback either - user
+                // must rollback explicitly. BusySnapshot is distinct from
+                // Busy in that a busy_timeout or handler should not be used
+                // because it will not help - the snapshot is permanently
+                // stale and rollback is the only way out for this poor
+                // transaction.
+                Some(LimboError::BusySnapshot) => {}
+                // Schema updated errors do not cause a rollback; the
+                // statement will be reprepared and retried, and the caller
+                // is expected to handle transaction cleanup explicitly if
+                // needed.
+                Some(LimboError::SchemaUpdated) => {}
+                Some(
+                    LimboError::WriteWriteConflict
+                    | LimboError::SchemaConflict
+                    | LimboError::CommitDependencyAborted,
+                ) => {
+                    // These MVCC errors mean the current transaction cannot
+                    // commit. Roll it back even if this statement opened a
+                    // statement savepoint, as DDL does.
+                    if let Err(err) = self.rollback_pending_sequence_outer_tx(state, connection) {
+                        capture_abort_error(
+                            &mut abort_error,
+                            err,
+                            "Failed to rollback saved outer transaction after sequence conflict",
+                        );
+                    }
+
+                    self.rollback_current_txn(connection, pager);
+                    connection.set_changes(0);
+                }
+                Some(LimboError::RaiseIgnore) => {
+                    tracing::error!(
+                        "BUG: RaiseIgnore reached abort() - should be caught by op_program"
+                    );
+                    debug_assert!(
+                        false,
+                        "RaiseIgnore should be caught by op_program, not reach abort"
+                    );
+                }
+                _ => match state.auto_txn_cleanup {
+                    TxnCleanup::RollbackTxn => {
+                        if must_rollback_tx_if_needed {
+                            self.rollback_current_txn(connection, pager);
+                        }
+                    }
+                    TxnCleanup::RollbackSavepoint => {
+                        // An I/O error invalidates more than the failing
+                        // statement — it may have hit a spill of pages
+                        // other statements dirtied — so the statement
+                        // savepoint is not enough: roll back the whole
+                        // transaction, like SQLite on SQLITE_IOERR.
+                        let io_error = matches!(err, Some(LimboError::CompletionError(_)));
+
+                        if can_autocommit_now || io_error {
+                            self.rollback_current_txn(connection, pager);
+                        } else if err.is_none() && !pager.is_checkpointing() {
+                            if let Err(end_stmt_err) = state.end_statement(
+                                connection,
+                                pager,
+                                EndStatement::RollbackSavepoint,
+                            ) {
+                                capture_abort_error(
+                                    &mut abort_error,
+                                    end_stmt_err,
+                                    "Failed to rollback statement savepoint during abort",
+                                );
+                            }
+                        }
+                    }
+                    TxnCleanup::None => {
+                        // An ordinary error, or a clean drop (err == None),
+                        // keeps the transaction. A single-row writer raises
+                        // ordinary errors before it writes its row; a
+                        // multi-row statement that the analysis in
+                        // translate/stmt_journal.rs left without a
+                        // statement savepoint keeps the rows written before
+                        // the error, like SQLite, which opens no statement
+                        // journal for statements its may-abort analysis
+                        // clears. A dropped unfinished writer was poisoned
+                        // above and the caller must ROLLBACK explicitly.
+                        let forces_rollback = err
+                            .is_some_and(|err| error_forces_txn_rollback(err, unfinished_writer));
+                        // A single-row writer must not have written
+                        // anything when an ordinary error is raised. A
+                        // violation means a statement shape whose
+                        // expressions run after the write is missing from
+                        // the savepoint analysis — like RETURNING or
+                        // materialized-view maintenance were — or an error
+                        // is missing from error_forces_txn_rollback: fail
+                        // loudly in debug builds, and roll the transaction
+                        // back rather than keep the row. SQLite asserts the
+                        // same invariant (sqlite3VdbeAssertAbortable).
+                        let wrote_without_savepoint = !can_autocommit_now
+                            && unfinished_writer
+                            && !self.is_multi_write
+                            && err.is_some()
+                            && !forces_rollback
+                            && {
+                                let baseline = state.write_baseline;
+                                let mv_store = state.mv_store(connection).cloned();
+                                baseline.advanced(mv_store.as_deref(), connection, pager)
+                            };
+
+                        if wrote_without_savepoint {
+                            tracing::error!(
+                                "statement wrote, then failed without a \
+                                 statement savepoint: {err:?}"
+                            );
+                            debug_assert!(
+                                false,
+                                "statement wrote, then failed without a \
+                                 statement savepoint: {err:?}"
+                            );
+                        }
+
+                        if can_autocommit_now || forces_rollback || wrote_without_savepoint {
+                            self.rollback_current_txn(connection, pager);
+                        }
+                    }
+                },
             }
             if (must_rollback_tx_if_needed || inside_explicit_transaction)
                 && !keeps_prior_changes

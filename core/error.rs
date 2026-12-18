@@ -42,6 +42,21 @@ pub enum ErrorAction {
     Rollback,
 }
 
+impl ErrorAction {
+    /// The action of an error that conflict resolution `resolve_type` raises.
+    /// As in SQLite, FAIL and ROLLBACK keep their action, and every other
+    /// one aborts: IGNORE and REPLACE only raise an error when they cannot
+    /// resolve the conflict.
+    pub(crate) const fn from_resolve_type(resolve_type: crate::ast::ResolveType) -> Self {
+        use crate::ast::ResolveType;
+        match resolve_type {
+            ResolveType::Fail => Self::Fail,
+            ResolveType::Rollback => Self::Rollback,
+            ResolveType::Abort | ResolveType::Ignore | ResolveType::Replace => Self::Abort,
+        }
+    }
+}
+
 impl std::fmt::Display for ErrorAction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {

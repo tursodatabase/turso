@@ -2233,7 +2233,7 @@ fn emit_notnulls(
                     description.push_str(&column_mapping.column.name);
                     description
                 },
-                on_error: ProgramBuilder::constraint_halt_on_error(effective),
+                on_error: crate::error::ErrorAction::from_resolve_type(effective),
             });
             program.preassign_label_to_next_insn(value_not_null);
         }
@@ -3650,7 +3650,7 @@ fn emit_pk_uniqueness_check(
                 err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
                 description: raw_desc,
                 on_error: crate::vdbe::insn::HaltAction::Error(
-                    ProgramBuilder::constraint_halt_on_error(preflight.effective_on_conflict),
+                    crate::error::ErrorAction::from_resolve_type(preflight.effective_on_conflict),
                 ),
                 description_reg: None,
             });
@@ -3714,7 +3714,7 @@ fn emit_pk_uniqueness_check(
             err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
             description: raw_desc,
             on_error: crate::vdbe::insn::HaltAction::Error(
-                ProgramBuilder::constraint_halt_on_error(preflight.effective_on_conflict),
+                crate::error::ErrorAction::from_resolve_type(preflight.effective_on_conflict),
             ),
             description_reg: None,
         });
@@ -3877,7 +3877,7 @@ fn emit_unique_index_check(
             err_code,
             description: raw_desc,
             on_error: crate::vdbe::insn::HaltAction::Error(
-                ProgramBuilder::constraint_halt_on_error(preflight.effective_on_conflict),
+                crate::error::ErrorAction::from_resolve_type(preflight.effective_on_conflict),
             ),
             description_reg: None,
         });

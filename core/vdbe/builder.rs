@@ -1048,21 +1048,6 @@ impl ProgramBuilder {
         result
     }
 
-    /// The action that a constraint Halt carries for a constraint whose
-    /// effective conflict resolution is `effective`. As in SQLite, a FAIL or
-    /// ROLLBACK constraint halts with that action, and every other one with
-    /// ABORT: an IGNORE or REPLACE constraint only halts when it cannot
-    /// resolve the conflict.
-    pub(crate) fn constraint_halt_on_error(effective: ResolveType) -> crate::error::ErrorAction {
-        match effective {
-            ResolveType::Fail => crate::error::ErrorAction::Fail,
-            ResolveType::Rollback => crate::error::ErrorAction::Rollback,
-            ResolveType::Abort | ResolveType::Ignore | ResolveType::Replace => {
-                crate::error::ErrorAction::Abort
-            }
-        }
-    }
-
     /// Set the trigger conflict override. When set, all triggers fired from this program
     /// should use this conflict resolution instead of their own OR clauses.
     pub(crate) const fn set_trigger_conflict_override(&mut self, resolve_type: ResolveType) {

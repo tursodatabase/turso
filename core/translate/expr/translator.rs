@@ -3173,12 +3173,7 @@ fn translate_raise_expr(
                 crate::bail_parse_error!("RAISE() may only be used within a trigger-program");
             }
 
-            let action = match resolve_type {
-                ResolveType::Fail => crate::error::ErrorAction::Fail,
-                ResolveType::Abort => crate::error::ErrorAction::Abort,
-                ResolveType::Rollback => crate::error::ErrorAction::Rollback,
-                ResolveType::Ignore | ResolveType::Replace => unreachable!(),
-            };
+            let action = crate::error::ErrorAction::from_resolve_type(*resolve_type);
             let err_code = if in_trigger {
                 SQLITE_CONSTRAINT_TRIGGER
             } else {
