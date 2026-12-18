@@ -1,8 +1,8 @@
-//! The code that a typed dialect gives the engine to run.
+//! The runtime side of a typed dialect: the code that core calls to compute values.
 //!
-//! The engine asks for the code of each function when it prepares a statement, and stores it
-//! in the instruction that calls it. The engine does not look inside a value. It only knows
-//! that NULL is [Value::Null] and that a boolean is the integer 0 or 1.
+//! Core asks the dialect for this code when it prepares a statement, and stores it in the
+//! instruction that calls it. Core never looks inside a value. It only assumes that NULL is
+//! [Value::Null] and that a boolean is the integer 0 or 1.
 
 use std::cmp::Ordering;
 use std::fmt::Debug;
@@ -12,10 +12,12 @@ use crate::types::ValueRef;
 use crate::vdbe::Register;
 use crate::{ast, Connection, IOResult, Result, Value};
 
-/// The fixed facts of one call. Built once, when the statement is prepared.
+/// What is known about a call when the statement is prepared.
+/// Example: for `lower(name)`, the function `lower`, a text argument, a text result and the
+/// collation of `name`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallSite {
-    /// None for a node that names no function ([ScalarRequest::Node]).
+    /// None for an operation that has no function, such as `ARRAY[1, 2]`.
     pub function: Option<ast::FunctionId>,
     pub arguments: Vec<ast::ValueType>,
     pub result: ast::ValueType,
@@ -26,22 +28,24 @@ pub struct CallSite {
 pub struct CallContext<'a> {
     pub site: &'a CallSite,
     /// For session settings and the frontend's own state ([Connection::context]).
+    /// Example: the `TimeZone` setting, which `now()::text` reads.
     pub connection: &'a Arc<Connection>,
     /// When the statement and its transaction started (`statement_timestamp()`, `now()`).
     pub times: super::StatementTimes,
 }
 
-/// The code of a function or a node that gives one value per call.
+/// The code of a scalar function, or of an operation that has no function.
+/// Example: `lower(x)`, or `ARRAY[1, 2]`.
 pub trait ScalarCode: Debug + Send + Sync {
-    /// Runs the code on stored values and returns a stored value.
+    /// Computes the result. The arguments and the result are in stored form.
     /// Not called for a strict function when an argument is NULL.
     fn call(&self, context: &CallContext<'_>, args: &[Register]) -> Result<Value>;
 }
 
-/// The comparison function of a [super::KeyOrder], for sorts and index keys.
-/// It gets no connection, because an index must have the same order on every connection.
+/// The comparison function of a [super::KeyOrder]. Sorts and index keys call it.
+/// It gets no connection, because an index must sort the same way on every connection.
 pub trait ComparisonCode: Debug + Send + Sync {
-    /// Orders two keys. Neither is NULL.
+    /// Compares two keys. Neither is NULL.
     fn compare(&self, site: &CallSite, lhs: ValueRef<'_>, rhs: ValueRef<'_>) -> Result<Ordering>;
 
     /// True when [Self::compare] never fails. An MVCC index needs this, because it compares
@@ -49,14 +53,14 @@ pub trait ComparisonCode: Debug + Send + Sync {
     fn total(&self, site: &CallSite) -> bool;
 }
 
-/// The code of an aggregate function.
-/// The engine does the grouping, FILTER, DISTINCT and ORDER BY.
+/// The code of an aggregate, such as `sum(x)`.
+/// Core does the grouping, FILTER, DISTINCT and ORDER BY itself.
 pub trait AggregateCode: Debug + Send + Sync {
-    /// The state of a group with no rows yet.
+    /// Creates the state of a new group that has no rows yet.
     fn start(&self, context: &CallContext<'_>) -> Result<Box<dyn AggregateState>>;
 }
 
-/// What [super::DialectTyper::aggregate_code] is asked for.
+/// The argument of [super::DialectTyper::aggregate_code].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AggregateRequest {
     Function(ast::FunctionId),
@@ -66,9 +70,11 @@ pub enum AggregateRequest {
     },
 }
 
-/// The state of one aggregate call for one group.
+/// The running state of one aggregate call for one group.
+/// Example: the sum so far.
 pub trait AggregateState: Debug + Send + Sync {
-    /// Adds one row. Also called when an argument is NULL: the code decides what NULL does.
+    /// Adds one row. Also called when an argument is NULL, because the aggregate decides what
+    /// NULL does. Example: `count(x)` skips a NULL and `array_agg(x)` keeps it.
     fn step(&mut self, context: &CallContext<'_>, args: &[Register]) -> Result<()>;
 
     /// The aggregate's value for the group. Called once, after the last row.
@@ -80,7 +86,7 @@ pub trait AggregateState: Debug + Send + Sync {
 /// next item when the statement resumes. A reset or drop during a wait drops the iterator.
 pub type SetRows = Box<dyn Iterator<Item = Result<IOResult<Vec<Value>>>> + Send>;
 
-/// The code of a function that a statement calls in FROM.
+/// The code of a function that returns rows, such as `generate_series(1, 3)`.
 pub trait TableFunctionCode: Debug + Send + Sync {
     /// Returns the rows of one call. The engine reads only the rows that it needs.
     /// - `columns`: the type of each result column.
@@ -94,8 +100,8 @@ pub trait TableFunctionCode: Debug + Send + Sync {
     ) -> Result<SetRows>;
 }
 
-/// Takes an array apart and builds one.
-/// For [ast::Typed::ScalarArrayOp] and [ast::Typed::ArrayCoerce].
+/// Splits an array into its elements and builds an array from elements.
+/// Example: `x = ANY(arr)` reads the elements, and `arr::text[]` casts each one.
 pub trait ArrayCode: Debug + Send + Sync {
     /// The element type.
     fn element(&self) -> ast::ValueType;
@@ -112,16 +118,17 @@ pub trait ArrayCode: Debug + Send + Sync {
     ) -> Result<Value>;
 }
 
-/// What [super::DialectTyper::scalar_code] is asked for.
+/// The argument of [super::DialectTyper::scalar_code].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScalarRequest {
     Function(ast::FunctionId),
-    /// A typed node that names no function.
+    /// An operation that has no function.
     Node(NodeCode),
 }
 
-/// A typed node that only the dialect can compute.
-/// The engine runs this code also when an argument is NULL.
+/// An operation that has no function, so only the dialect can run it.
+/// Example: `ARRAY[1, 2]`, `a[1]`, `ROW(1, 'x')`.
+/// Core calls this code also when an argument is NULL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeCode {
     /// [ast::Typed::Array]: builds an array. With `multidims`, each element is an array.
@@ -181,8 +188,8 @@ pub struct DialectCall {
     pub(crate) strict: bool,
 }
 
-/// The order of keys that the engine cannot compare itself.
-/// The engine places NULL keys, and the dialect's comparison code orders the rest.
+/// A sort order for keys that core cannot compare itself, such as numeric.
+/// Core places the NULL keys, and the dialect's comparison function orders the rest.
 #[derive(Debug)]
 pub struct DialectOrdering {
     pub ty: ast::ValueType,

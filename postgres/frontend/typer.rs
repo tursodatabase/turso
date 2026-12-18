@@ -13,7 +13,7 @@ use turso_core::dialect::{
     CallTarget, ChosenCall, ComparisonCode, DeclaredType, DialectTyper, DomainConstraints,
     ExprPlace, ForeignKeyComparison, FunctionProperties, HashKeys, IoCoercion, KeyNeed, KeyOrder,
     KeySearch, OperatorFamily, ResultListUse, ScalarCode, ScalarRequest, SqlBody, StatementTyper,
-    Strategy, TableFunctionCode, UnifyPlace,
+    TableFunctionCode, UnifyPlace,
 };
 use turso_core::{NamespaceRef, Result};
 
@@ -294,16 +294,6 @@ impl DialectTyper for PgTyper {
             lhs: key(hash.left, lhs),
             rhs: key(hash.right, rhs),
         }))
-    }
-
-    fn family_operator(
-        &self,
-        family: OperatorFamily,
-        left: ast::TypeId,
-        right: ast::TypeId,
-        strategy: Strategy,
-    ) -> Option<ast::OperatorId> {
-        self.typer.family_operator(family, left, right, strategy)
     }
 
     fn foreign_key_comparison(
