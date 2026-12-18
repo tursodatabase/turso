@@ -562,8 +562,7 @@ pub fn translate_inner(
     // statement that fires it. So the same number can name a subquery of
     // each, and the statement's row-value and IN subqueries are set aside while
     // another statement is compiled. Only such a subprogram has a caller. The
-    // resolver of each other statement is new and has nothing to set aside,
-    // and a set-aside for it allocates an empty layer for each prepare.
+    // resolver of each other statement is new and has nothing to set aside.
     let callers_subqueries = program
         .flags
         .is_subprogram()
