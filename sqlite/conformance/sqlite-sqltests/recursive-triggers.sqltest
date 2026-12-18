@@ -492,3 +492,55 @@ test recursive-trigger-doubles-rows {
 expect {
     50|50
 }
+
+# A trigger that an ON DELETE CASCADE action fires deletes the next parent
+# row, whose action fires the trigger again. Without the pragma, the trigger
+# does not fire while it runs, and the chain ends after one more parent row.
+test recursive-trigger-through-foreign-key-actions {
+    PRAGMA foreign_keys = ON;
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, n);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id) ON DELETE CASCADE);
+    CREATE TABLE log(x);
+    CREATE TRIGGER cad AFTER DELETE ON c BEGIN
+        INSERT INTO log VALUES('cad ' || old.id);
+        DELETE FROM p WHERE id = old.pid + 1;
+    END;
+    CREATE TRIGGER pad AFTER DELETE ON p BEGIN INSERT INTO log VALUES('pad ' || old.id); END;
+    INSERT INTO p VALUES(1, 'a'), (2, 'b'), (3, 'c'), (4, 'd');
+    INSERT INTO c VALUES(10, 1), (20, 2), (30, 3), (40, 4);
+    DELETE FROM p WHERE id = 1;
+    SELECT group_concat(x, ', ') FROM log;
+    SELECT count(*) FROM p;
+    SELECT count(*) FROM c;
+}
+expect {
+    cad 10, cad 20, cad 30, cad 40, pad 4, pad 3, pad 2, pad 1
+    0
+    0
+}
+
+test recursive-triggers-off-through-foreign-key-actions {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, n);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id) ON DELETE CASCADE);
+    CREATE TABLE log(x);
+    CREATE TRIGGER cad AFTER DELETE ON c BEGIN
+        INSERT INTO log VALUES('cad ' || old.id);
+        DELETE FROM p WHERE id = old.pid + 1;
+    END;
+    CREATE TRIGGER pad AFTER DELETE ON p BEGIN INSERT INTO log VALUES('pad ' || old.id); END;
+    INSERT INTO p VALUES(1, 'a'), (2, 'b'), (3, 'c'), (4, 'd');
+    INSERT INTO c VALUES(10, 1), (20, 2), (30, 3), (40, 4);
+    DELETE FROM p WHERE id = 1;
+    SELECT group_concat(x, ', ') FROM log;
+    SELECT * FROM p;
+    SELECT * FROM c;
+}
+expect {
+    cad 10, pad 2, pad 1
+    3|c
+    4|d
+    30|3
+    40|4
+}

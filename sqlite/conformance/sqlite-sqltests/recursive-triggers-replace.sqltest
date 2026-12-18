@@ -288,3 +288,80 @@ expect {
     1|110
     3|20
 }
+
+# The row that REPLACE deletes is the root of an ON DELETE CASCADE chain in
+# its own table. Each row of the chain fires the DELETE triggers.
+test replace-delete-triggers-with-self-referencing-cascade {
+    PRAGMA foreign_keys = ON;
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(id INTEGER PRIMARY KEY, parent REFERENCES t(id) ON DELETE CASCADE, k UNIQUE);
+    CREATE TABLE log(x);
+    CREATE TRIGGER td BEFORE DELETE ON t BEGIN INSERT INTO log VALUES('bd ' || old.id); END;
+    CREATE TRIGGER ta AFTER DELETE ON t BEGIN INSERT INTO log VALUES('ad ' || old.id); END;
+    INSERT INTO t VALUES(1, NULL, 'a'), (2, 1, 'b'), (3, 2, 'c'), (4, 1, 'd');
+    REPLACE INTO t VALUES(5, NULL, 'a');
+    SELECT group_concat(x, ', ') FROM log;
+    SELECT * FROM t;
+}
+expect {
+    bd 1, bd 2, bd 3, ad 3, ad 2, bd 4, ad 4, ad 1
+    5||a
+}
+
+# The ON UPDATE CASCADE and ON DELETE SET NULL actions of the deleted parent
+# row fire the UPDATE triggers of the child table, between the DELETE
+# triggers of the parent rows.
+test replace-delete-triggers-with-set-null-action {
+    PRAGMA foreign_keys = ON;
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, k UNIQUE);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pk REFERENCES p(k) ON UPDATE CASCADE ON DELETE SET NULL);
+    CREATE TABLE log(x);
+    CREATE TRIGGER cu AFTER UPDATE ON c BEGIN INSERT INTO log VALUES('cu ' || old.id || ' ' || ifnull(old.pk, 'null') || '->' || ifnull(new.pk, 'null')); END;
+    CREATE TRIGGER pd AFTER DELETE ON p BEGIN INSERT INTO log VALUES('pd ' || old.id); END;
+    INSERT INTO p VALUES(1, 'x'), (2, 'y');
+    INSERT INTO c VALUES(10, 'x'), (20, 'y');
+    REPLACE INTO p VALUES(1, 'y');
+    SELECT group_concat(x, ', ') FROM log;
+    SELECT * FROM p;
+    SELECT * FROM c;
+}
+expect {
+    cu 10 x->null, pd 1, cu 20 y->null, pd 2
+    1|y
+    10|
+    20|
+}
+
+# A BEFORE DELETE trigger deletes the child rows of the row that REPLACE
+# deletes, so the delete does not violate the foreign key. Without the
+# pragma, the trigger does not fire, and the INSERT fails.
+test replace-delete-trigger-removes-child-rows {
+    PRAGMA foreign_keys = ON;
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, k UNIQUE);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id));
+    CREATE TRIGGER pd BEFORE DELETE ON p BEGIN DELETE FROM c WHERE pid = old.id; END;
+    INSERT INTO p VALUES(1, 'x');
+    INSERT INTO c VALUES(10, 1);
+    REPLACE INTO p VALUES(2, 'x');
+    SELECT * FROM p;
+    SELECT count(*) FROM c;
+}
+expect {
+    2|x
+    0
+}
+
+test replace-without-recursive-triggers-keeps-child-rows {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, k UNIQUE);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id));
+    CREATE TRIGGER pd BEFORE DELETE ON p BEGIN DELETE FROM c WHERE pid = old.id; END;
+    INSERT INTO p VALUES(1, 'x');
+    INSERT INTO c VALUES(10, 1);
+    REPLACE INTO p VALUES(2, 'x');
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
