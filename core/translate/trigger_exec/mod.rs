@@ -657,14 +657,15 @@ enum FiringBody {
 /// Check if there are any triggers for a given event (regardless of time).
 /// This is used during plan preparation to determine if materialization is needed.
 fn has_relevant_triggers_type_only(
+    dialect: &dyn crate::Dialect,
     schema: &crate::schema::Schema,
     namespace: NamespaceId,
     event: TriggerEvent,
     updated_column_names: Option<UpdatedColumns<'_>>,
     table: &BTreeTable,
 ) -> bool {
-    let mut triggers = schema.get_triggers_for_table(namespace, table.name.as_str());
-    triggers.any(|trigger| {
+    let triggers = dialect.table_triggers(schema, namespace, table.name.as_str());
+    triggers.iter().any(|trigger| {
         trigger_fires_on_event(table.name.rules(), trigger, &event, updated_column_names)
     })
 }
@@ -672,23 +673,21 @@ fn has_relevant_triggers_type_only(
 /// Check if there are any triggers for a given event (regardless of time).
 /// This is used during plan preparation to determine if materialization is needed.
 fn get_relevant_triggers_type_and_time<'a>(
-    schema: &'a crate::schema::Schema,
+    dialect: &dyn crate::Dialect,
+    schema: &crate::schema::Schema,
     namespace: NamespaceId,
     event: TriggerEvent,
     time: TriggerTime,
     updated_column_names: Option<UpdatedColumns<'a>>,
     table: &'a BTreeTable,
 ) -> impl Iterator<Item = Arc<Trigger>> + 'a + Clone {
-    let triggers = schema.get_triggers_for_table(namespace, table.name.as_str());
+    let triggers = dialect.table_triggers(schema, namespace, table.name.as_str());
     let rules = table.name.rules();
 
     // Filter triggers by event
-    triggers
-        .filter(move |trigger| {
-            trigger_fires_on_event(rules, trigger, &event, updated_column_names)
-                && trigger.time == time
-        })
-        .cloned()
+    triggers.into_iter().filter(move |trigger| {
+        trigger_fires_on_event(rules, trigger, &event, updated_column_names) && trigger.time == time
+    })
 }
 
 /// Like SQLite, compares the names as written, so `SET rowid = ...` fires
@@ -743,6 +742,7 @@ fn get_triggers_including_temp(
         } else {
             resolver.with_schema(database_id, |s| {
                 get_relevant_triggers_type_and_time(
+                    resolver.catalog.dialect.as_ref(),
                     s,
                     namespace.id,
                     event.clone(),
@@ -764,6 +764,7 @@ fn get_triggers_including_temp(
     if database_id != crate::TEMP_DB_ID && resolver.has_temp_database() {
         let temp_triggers: Vec<Arc<Trigger>> = resolver.with_schema(crate::TEMP_DB_ID, |s| {
             get_relevant_triggers_type_and_time(
+                resolver.catalog.dialect.as_ref(),
                 s,
                 NamespaceId::ROOT,
                 event,
@@ -821,6 +822,7 @@ pub(super) fn has_triggers_including_temp(
     } else {
         resolver.with_schema(database_id, |s| {
             has_relevant_triggers_type_only(
+                resolver.catalog.dialect.as_ref(),
                 s,
                 namespace.id,
                 event.clone(),
@@ -835,7 +837,11 @@ pub(super) fn has_triggers_including_temp(
     if database_id != crate::TEMP_DB_ID && resolver.has_temp_database() {
         // Check temp schema for triggers that target this database.
         let has_temp = resolver.with_schema(crate::TEMP_DB_ID, |s| {
-            s.get_triggers_for_table(NamespaceId::ROOT, table.name.as_str())
+            resolver
+                .catalog
+                .dialect
+                .table_triggers(s, NamespaceId::ROOT, table.name.as_str())
+                .iter()
                 .filter(|trigger| {
                     trigger_fires_on_event(
                         table.name.rules(),

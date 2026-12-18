@@ -904,6 +904,16 @@ pub trait Dialect: Send + Sync + 'static {
     /// DEFAULT, and rejects a NULL key.
     fn generates_integer_primary_keys(&self) -> bool;
 
+    /// The triggers on table `table` of `namespace`, in the database of
+    /// `schema`. Core filters them by time and event, orders them and fires
+    /// them.
+    fn table_triggers(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &str,
+    ) -> Vec<Arc<Trigger>>;
+
     /// Whether the triggers that a statement fires at the same time run in
     /// the order of their names.
     ///
