@@ -5144,9 +5144,9 @@ impl Schema {
             &Arc<BTreeTable>,
         ) -> Result<Option<ResolvedFkRef>>,
     ) -> Result<Vec<ResolvedFkRef>> {
-        let parent_tbl = self.get_btree_table(namespace, table_name).ok_or_else(|| {
-            fk_mismatch_err("<unknown>", &normalize_ident(self.ident_rules, table_name))
-        })?;
+        let parent_tbl = self
+            .get_btree_table(namespace, table_name)
+            .ok_or_else(|| fk_mismatch_err("<unknown>", table_name))?;
 
         // Most tables are not the parent of a foreign key, so the list makes
         // no room before its first key.
@@ -5196,9 +5196,7 @@ impl Schema {
     ) -> crate::Result<Vec<ResolvedFkRef>> {
         let child = self
             .get_btree_table(namespace, child_table)
-            .ok_or_else(|| {
-                fk_mismatch_err(&normalize_ident(self.ident_rules, child_table), "<unknown>")
-            })?;
+            .ok_or_else(|| fk_mismatch_err(child_table, "<unknown>"))?;
 
         let mut out = Vec::try_with_capacity_ext(child.foreign_keys.len())?;
         for fk in &child.foreign_keys {
@@ -5212,12 +5210,7 @@ impl Schema {
 
             let resolved = self
                 .resolve_child_fk(namespace, fk, &child)?
-                .ok_or_else(|| {
-                    fk_mismatch_err(
-                        &child.name.key(),
-                        &normalize_ident(self.ident_rules, fk.parent_table.as_str()),
-                    )
-                })?;
+                .ok_or_else(|| fk_mismatch_err(child.name.as_str(), fk.parent_table.as_str()))?;
             out.push_within_capacity(resolved)
                 .expect("resolved FK vector was preallocated to child.foreign_keys.len()");
         }
@@ -5241,10 +5234,7 @@ impl Schema {
                     .get_materialized_view(fk.parent_namespace, parent_name)
                     .is_some()
             {
-                return Err(fk_mismatch_err(
-                    &child.name.key(),
-                    &normalize_ident(self.ident_rules, parent_name),
-                ));
+                return Err(fk_mismatch_err(child.name.as_str(), parent_name));
             }
             return Ok(None);
         };
@@ -5273,10 +5263,7 @@ impl Schema {
                 let mut child_pos = Vec::try_with_capacity_ext(fk.child_columns.len())?;
                 for column_name in fk.child_columns.iter() {
                     let (pos, _) = child.get_column(column_name).ok_or_else(|| {
-                        fk_mismatch_err(
-                            &child.name.key(),
-                            &normalize_ident(self.ident_rules, fk.parent_table.as_str()),
-                        )
+                        fk_mismatch_err(child.name.as_str(), fk.parent_table.as_str())
                     })?;
                     child_pos.try_push(pos)?;
                 }
@@ -5330,14 +5317,17 @@ impl Schema {
         // child_columns is validated non-empty at parse time, but keep a defensive check
         // because schema can be loaded from user-provided sqlite files.
         if fk.child_columns.is_empty() {
-            return Err(fk_mismatch_err(&child.name.key(), &parent_tbl.name.key()));
+            return Err(fk_mismatch_err(
+                child.name.as_str(),
+                fk.parent_table.as_str(),
+            ));
         }
 
         let mut child_pos: Vec<usize> = Vec::try_with_capacity_ext(fk.child_columns.len())?;
         for cname in fk.child_columns.iter() {
             let (i, _) = child
                 .get_column(cname)
-                .ok_or_else(|| fk_mismatch_err(&child.name.key(), &parent_tbl.name.key()))?;
+                .ok_or_else(|| fk_mismatch_err(child.name.as_str(), fk.parent_table.as_str()))?;
             child_pos
                 .push_within_capacity(i)
                 .expect("child FK position vector was preallocated to fk.child_columns.len()");
@@ -5346,7 +5336,10 @@ impl Schema {
         // Resolve parent columns: explicit list, or default to parent's PK columns.
         let parent_cols: Box<[String]> = if fk.parent_columns.is_empty() {
             if parent_tbl.primary_key_columns.is_empty() {
-                return Err(fk_mismatch_err(&child.name.key(), &parent_tbl.name.key()));
+                return Err(fk_mismatch_err(
+                    child.name.as_str(),
+                    fk.parent_table.as_str(),
+                ));
             }
             parent_tbl
                 .primary_key_columns
@@ -5358,14 +5351,20 @@ impl Schema {
         };
 
         if parent_cols.len() != fk.child_columns.len() {
-            return Err(fk_mismatch_err(&child.name.key(), &parent_tbl.name.key()));
+            return Err(fk_mismatch_err(
+                child.name.as_str(),
+                fk.parent_table.as_str(),
+            ));
         }
 
         let mut columns: Vec<ForeignKeyColumn> = Vec::try_with_capacity_ext(parent_cols.len())?;
 
         for (pc, &child_pos) in parent_cols.iter().zip(child_pos.iter()) {
             let Some((parent_pos, parent_column)) = parent_tbl.get_column(pc) else {
-                return Err(fk_mismatch_err(&child.name.key(), &parent_tbl.name.key()));
+                return Err(fk_mismatch_err(
+                    child.name.as_str(),
+                    fk.parent_table.as_str(),
+                ));
             };
 
             let child_column = &child.columns[child_pos];
@@ -5411,7 +5410,10 @@ impl Schema {
                 .find(|idx| self.index_enforces_parent_key(idx, &parent_cols, &columns))
                 .cloned();
             if require_unique && found.is_none() {
-                return Err(fk_mismatch_err(&child.name.key(), &parent_tbl.name.key()));
+                return Err(fk_mismatch_err(
+                    child.name.as_str(),
+                    fk.parent_table.as_str(),
+                ));
             }
             found
         };
