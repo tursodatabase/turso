@@ -10,4 +10,4 @@ mod typer;
 
 pub use builtins::Builtins;
 pub use catalog::{CastRow, Catalog, FunctionRow, OperatorRow};
-pub use typer::{coerce, common_type, type_expr, Coercion, Error, Unsupported};
+pub use typer::{coerce, common_type, expr_type, type_expr, Coercion, Error, Unsupported};
