@@ -1922,6 +1922,8 @@ pub fn visit_stmt<V: AstVisitor>(stmt: &ast::Stmt, visitor: &mut V) -> Result<()
         | ast::Stmt::DropRole { .. }
         | ast::Stmt::CreateFunction { .. }
         | ast::Stmt::DropFunction { .. }
+        | ast::Stmt::CreateFunctionTrigger { .. }
+        | ast::Stmt::DropFunctionTrigger { .. }
         | ast::Stmt::Grant(_)
         | ast::Stmt::CreatePolicy(_)
         | ast::Stmt::DropPolicy { .. }
@@ -2051,6 +2053,8 @@ mod visit_mut {
             | ast::Stmt::DropRole { .. }
             | ast::Stmt::CreateFunction { .. }
             | ast::Stmt::DropFunction { .. }
+            | ast::Stmt::CreateFunctionTrigger { .. }
+            | ast::Stmt::DropFunctionTrigger { .. }
             | ast::Stmt::Grant(_)
             | ast::Stmt::CreatePolicy(_)
             | ast::Stmt::DropPolicy { .. }

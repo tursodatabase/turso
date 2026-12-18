@@ -1,6 +1,7 @@
-//! `CREATE FUNCTION` and `DROP FUNCTION` of functions that users define. The
-//! engine does not store such functions: the dialect's catalog does, and a
-//! catalog that stores none refuses the statements.
+//! `CREATE FUNCTION` and `DROP FUNCTION` of functions that users define, and
+//! `CREATE TRIGGER` and `DROP TRIGGER` of the triggers that run them. The
+//! engine does not store such functions and triggers: the dialect's catalog
+//! does, and a catalog that stores none refuses the statements.
 
 use std::sync::Arc;
 
@@ -58,9 +59,10 @@ pub fn translate_drop_function(
     translate_function_cmd(&cmd, resolver, program, connection)
 }
 
-/// Functions are objects of the main database, which the dialect's catalog
-/// stores in the statement's transaction.
-fn translate_function_cmd(
+/// Functions and the triggers that run them are objects of the main
+/// database, which the dialect's catalog stores in the statement's
+/// transaction.
+pub(super) fn translate_function_cmd(
     cmd: &CatalogCmd<'_>,
     resolver: &Resolver,
     program: &mut ProgramBuilder,

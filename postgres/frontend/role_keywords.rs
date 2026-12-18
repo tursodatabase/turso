@@ -82,6 +82,8 @@ pub(crate) fn restore_in_stmt(stmt: &mut ast::Stmt) -> Result<()> {
         // The text of a function is PostgreSQL text, which the PostgreSQL
         // parser reads.
         ast::Stmt::CreateFunction { .. } => Ok(()),
+        // The arguments of a trigger are text, not expressions.
+        ast::Stmt::CreateFunctionTrigger { .. } => Ok(()),
         // These definitions have no expression.
         ast::Stmt::CreateVirtualTable { .. }
         | ast::Stmt::CreateType { .. }
@@ -100,6 +102,7 @@ pub(crate) fn restore_in_stmt(stmt: &mut ast::Stmt) -> Result<()> {
         | ast::Stmt::Detach { .. }
         | ast::Stmt::DropDomain { .. }
         | ast::Stmt::DropFunction { .. }
+        | ast::Stmt::DropFunctionTrigger { .. }
         | ast::Stmt::DropIndex { .. }
         | ast::Stmt::DropPolicy { .. }
         | ast::Stmt::DropRole { .. }

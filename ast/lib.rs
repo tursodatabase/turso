@@ -265,6 +265,33 @@ pub enum Stmt {
         /// The functions to drop, as the statement names them.
         functions: Vec<FunctionSignature>,
     },
+    /// `CREATE TRIGGER ... EXECUTE FUNCTION`: a trigger that runs a function
+    /// that a user defines, for each row that a statement changes. Not
+    /// SQLite syntax; a frontend with such triggers translates its own
+    /// statement into this. The dialect's catalog stores the trigger, and
+    /// the dialect compiles its body.
+    CreateFunctionTrigger {
+        /// trigger name
+        trigger_name: Name,
+        /// `BEFORE`/`AFTER`/`INSTEAD OF`
+        time: TriggerTime,
+        /// `DELETE`/`INSERT`/`UPDATE`
+        event: TriggerEvent,
+        /// The table, with the namespace that has it.
+        tbl_name: QualifiedName,
+        /// The function, with the namespace that has it.
+        function: QualifiedName,
+        /// The arguments that the trigger gives the function, as text.
+        arguments: Vec<String>,
+    },
+    /// `DROP TRIGGER name ON table` of a trigger of
+    /// [`Stmt::CreateFunctionTrigger`]. Not SQLite syntax.
+    DropFunctionTrigger {
+        /// trigger name
+        trigger_name: Name,
+        /// The table, with the namespace that has it.
+        tbl_name: QualifiedName,
+    },
     /// `CREATE DOMAIN`
     CreateDomain {
         /// `IF NOT EXISTS`

@@ -60,6 +60,7 @@ mod window;
 
 use crate::alloc::{DynBox, StatementAllocationSite, TursoBoxExt};
 use crate::ast;
+use crate::dialect::{CatalogCmd, CreateFunctionTrigger, DropFunctionTrigger};
 use crate::namespace::NamespaceRef;
 use crate::schema::Schema;
 use crate::security::permission::{Action, Object, PermissionDenied};
@@ -618,6 +619,8 @@ fn analyze_statement(
             | ast::Stmt::Grant(_)
             | ast::Stmt::CreateFunction { .. }
             | ast::Stmt::DropFunction { .. }
+            | ast::Stmt::CreateFunctionTrigger { .. }
+            | ast::Stmt::DropFunctionTrigger { .. }
             | ast::Stmt::Delete { .. }
             | ast::Stmt::DropIndex { .. }
             | ast::Stmt::DropTable { .. }
@@ -1065,6 +1068,34 @@ fn translate_other_statement(
         } => user_function::translate_drop_function(
             if_exists, &functions, resolver, program, connection,
         )?,
+        ast::Stmt::CreateFunctionTrigger {
+            trigger_name,
+            time,
+            event,
+            tbl_name,
+            function,
+            arguments,
+        } => {
+            let cmd = CatalogCmd::CreateFunctionTrigger(CreateFunctionTrigger {
+                name: &trigger_name,
+                time,
+                event: &event,
+                table: &tbl_name,
+                function: &function,
+                arguments: &arguments,
+            });
+            user_function::translate_function_cmd(&cmd, resolver, program, connection)?
+        }
+        ast::Stmt::DropFunctionTrigger {
+            trigger_name,
+            tbl_name,
+        } => {
+            let cmd = CatalogCmd::DropFunctionTrigger(DropFunctionTrigger {
+                name: &trigger_name,
+                table: &tbl_name,
+            });
+            user_function::translate_function_cmd(&cmd, resolver, program, connection)?
+        }
         ast::Stmt::CreateType {
             if_not_exists,
             type_name,
@@ -1245,6 +1276,8 @@ fn stmt_kind(stmt: &ast::Stmt) -> &'static str {
         ast::Stmt::Grant(_) => "grant",
         ast::Stmt::CreateFunction { .. } => "create_function",
         ast::Stmt::DropFunction { .. } => "drop_function",
+        ast::Stmt::CreateFunctionTrigger { .. } => "create_function_trigger",
+        ast::Stmt::DropFunctionTrigger { .. } => "drop_function_trigger",
         ast::Stmt::Delete { .. } => "delete",
         ast::Stmt::Detach { .. } => "detach",
         ast::Stmt::DropIndex { .. } => "drop_index",

@@ -79,6 +79,8 @@ pub(crate) fn bind_names_in_stored_expressions(
         | ast::Stmt::DropRole { .. }
         | ast::Stmt::CreateFunction { .. }
         | ast::Stmt::DropFunction { .. }
+        | ast::Stmt::CreateFunctionTrigger { .. }
+        | ast::Stmt::DropFunctionTrigger { .. }
         | ast::Stmt::Grant(_)
         | ast::Stmt::CreateDomain { .. }
         | ast::Stmt::Delete { .. }

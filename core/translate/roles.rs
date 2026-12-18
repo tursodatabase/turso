@@ -89,6 +89,11 @@ pub fn check_statement_privileges(
         // Only the owner may drop a function. The dialect, which keeps the
         // functions and their owners, checks it when it finds the function.
         ast::Stmt::DropFunction { .. } => return Ok(()),
+        // The dialect, which keeps the owners and the privileges of the
+        // tables, checks them when it finds the table of the trigger.
+        ast::Stmt::CreateFunctionTrigger { .. } | ast::Stmt::DropFunctionTrigger { .. } => {
+            return Ok(())
+        }
         ast::Stmt::AlterSequenceOwnedBy { seq_name, .. } => {
             let namespace = crate::translate::sequence::sequence_namespace(seq_name, resolver)
                 .ok()

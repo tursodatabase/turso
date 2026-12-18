@@ -92,6 +92,9 @@ impl Catalog for SqliteCatalog {
             CatalogCmd::DropFunction(_) => {
                 crate::bail_parse_error!("DROP FUNCTION is not supported")
             }
+            CatalogCmd::CreateFunctionTrigger(_) | CatalogCmd::DropFunctionTrigger(_) => {
+                crate::bail_parse_error!("a trigger that executes a function is not supported")
+            }
         }
     }
 }
