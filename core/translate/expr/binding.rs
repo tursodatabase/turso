@@ -1854,7 +1854,7 @@ fn bind_typed_aggregate(
         crate::dialect::ExprPlace::Result,
         binding.tables.as_deref(),
     )?;
-    keep_aggregate_code(binding, expr, resolver)?;
+    resolve_agg_func(binding, expr, resolver)?;
     let owner_clause = add_aggregate_of_query(expr, name.as_str(), scope, owner, resolver)?;
     if owner > 0 {
         move_argument_subqueries(binding, scope, owner_clause, subqueries_before)?;
@@ -1862,9 +1862,9 @@ fn bind_typed_aggregate(
     Ok(())
 }
 
-/// Gets the dialect's code for an aggregate call and keeps it for the planner. Refuses a call that
+/// Gets the dialect's function for an aggregate call and keeps it for the planner. Refuses a call that
 /// the engine cannot run as the dialect says.
-fn keep_aggregate_code(
+fn resolve_agg_func(
     binding: &NameBinding<'_, '_, '_>,
     call: &Expr,
     resolver: &Resolver<'_>,
@@ -1907,7 +1907,7 @@ fn keep_aggregate_code(
             result: typed.value_type(typer.boolean_type()),
             input_collation: *input_collation,
         },
-        code: typer.aggregate_code(crate::dialect::AggregateRequest::Function(*function))?,
+        func: typer.agg_func(crate::dialect::AggregateRequest::Function(*function))?,
     };
     typing.add_aggregate(call, Arc::new(aggregate));
     Ok(())

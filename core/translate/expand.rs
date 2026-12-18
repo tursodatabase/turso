@@ -1245,7 +1245,7 @@ fn parse_named_table(
             indexed.clone(),
             connection,
         ),
-        // In a typed dialect the typer chooses the function, and the scan runs its code.
+        // In a typed dialect the typer chooses the function, and the scan calls it.
         ast::SelectTable::TableCall(..) if resolver.typing.is_typed() => parse_function_table(
             table,
             resolver,
@@ -1450,7 +1450,7 @@ pub(super) fn function_scan_table(
     };
     let scan = crate::vtab::FunctionScan {
         site,
-        code: typer.table_function_code(function)?,
+        code: typer.table_func(function)?,
         strict: typer.function_info(function).strict,
         returns_set,
         columns: named_columns[..function_column_count]

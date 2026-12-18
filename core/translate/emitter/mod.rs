@@ -2012,7 +2012,7 @@ pub(super) fn init_limit(
     };
 
     match t_ctx.resolver.catalog.dialect.row_count_evaluation() {
-        RowCountEvaluation::DialectCode => {
+        RowCountEvaluation::ByDialect => {
             if let (true, Some(limit)) = (limit_ctx.initialize_counter, limit) {
                 let counters = emit_typed_counters(
                     program,
@@ -2187,8 +2187,8 @@ pub(crate) struct OffsetCounter {
     pub(crate) sum: usize,
 }
 
-/// [emit_limit_counter] and [emit_offset_counter] when the dialect's code tests each count
-/// ([RowCountEvaluation::DialectCode]). Computes OFFSET before LIMIT.
+/// [emit_limit_counter] and [emit_offset_counter] when the dialect's function tests each count
+/// ([RowCountEvaluation::ByDialect]). Computes OFFSET before LIMIT.
 pub(super) fn emit_typed_counters(
     program: &mut ProgramBuilder,
     limit: &Expr,

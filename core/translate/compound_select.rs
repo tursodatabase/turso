@@ -1232,7 +1232,7 @@ impl CompoundLimit {
     ) -> crate::Result<Self> {
         let reg_limit = program.alloc_register();
         let offset = match resolver.catalog.dialect.row_count_evaluation() {
-            RowCountEvaluation::DialectCode => {
+            RowCountEvaluation::ByDialect => {
                 let counter = emit_typed_counters(
                     program,
                     &limit,

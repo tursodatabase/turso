@@ -431,7 +431,7 @@ pub(crate) struct StatementTyping {
     typer: RefCell<Box<dyn StatementTyper>>,
     /// The result column types of each planned subquery expression.
     subquery_columns: RefCell<HashMap<TableInternalId, Vec<ast::ValueType>>>,
-    /// The code of each aggregate call. Name binding makes it, because the planner does not
+    /// The function of each aggregate call. Name binding makes it, because the planner does not
     /// know the argument types.
     aggregates: RefCell<Vec<(Expr, crate::sync::Arc<crate::dialect::DialectAggregate>)>>,
 }
@@ -451,7 +451,7 @@ impl StatementTyping {
         }
     }
 
-    /// Keeps the code of an aggregate call for the planner.
+    /// Keeps the function of an aggregate call for the planner.
     pub(super) fn add_aggregate(
         &self,
         call: &Expr,
@@ -462,7 +462,7 @@ impl StatementTyping {
             .push((query_free_aggregate(call), aggregate));
     }
 
-    /// The code that [Self::add_aggregate] kept for `call`.
+    /// The function that [Self::add_aggregate] kept for `call`.
     pub(super) fn aggregate(
         &self,
         call: &Expr,
@@ -473,7 +473,7 @@ impl StatementTyping {
             .iter()
             .find(|(kept, _)| *kept == call)
             .map(|(_, aggregate)| aggregate.clone())
-            .expect("name binding keeps the code of each aggregate call that it writes")
+            .expect("name binding keeps the function of each aggregate call that it writes")
     }
 
     /// [StatementTyper::type_node].

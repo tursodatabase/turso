@@ -1,7 +1,7 @@
-//! The runtime side of a typed dialect: the code that core calls to compute values.
+//! The runtime side of a typed dialect: the functions that core calls to compute values.
 //!
-//! Core asks the dialect for this code when it prepares a statement, and stores it in the
-//! instruction that calls it. Core never looks inside a value. It only assumes that NULL is
+//! Core asks the dialect for these functions when it prepares a statement, and stores each one
+//! in the instruction that calls it. Core never looks inside a value. It only assumes that NULL is
 //! [Value::Null] and that a boolean is the integer 0 or 1.
 
 use std::cmp::Ordering;
@@ -32,9 +32,9 @@ pub struct CallContext<'a> {
     pub connection: &'a Arc<Connection>,
 }
 
-/// The code of a scalar function, or of an operation that has no function.
+/// A scalar function, or an operation that has no function.
 /// Example: `lower(x)`, or `ARRAY[1, 2]`.
-pub trait ScalarCode: Debug + Send + Sync {
+pub trait DialectScalarFunc: Debug + Send + Sync {
     /// Computes the result. The arguments and the result are in stored form.
     /// Not called for a strict function when an argument is NULL.
     fn call(&self, context: &CallContext<'_>, args: &[Register]) -> Result<Value>;
@@ -42,7 +42,7 @@ pub trait ScalarCode: Debug + Send + Sync {
 
 /// The comparison function of a [super::KeyOrder]. Sorts and index keys call it.
 /// It gets no connection, because an index must sort the same way on every connection.
-pub trait ComparisonCode: Debug + Send + Sync {
+pub trait DialectCompareFunc: Debug + Send + Sync {
     /// Compares two keys. Neither is NULL.
     fn compare(&self, site: &CallSite, lhs: ValueRef<'_>, rhs: ValueRef<'_>) -> Result<Ordering>;
 
@@ -51,14 +51,14 @@ pub trait ComparisonCode: Debug + Send + Sync {
     fn total(&self, site: &CallSite) -> bool;
 }
 
-/// The code of an aggregate, such as `sum(x)`.
+/// An aggregate function, such as `sum(x)`.
 /// Core does the grouping, FILTER, DISTINCT and ORDER BY itself.
-pub trait AggregateCode: Debug + Send + Sync {
+pub trait DialectAggFunc: Debug + Send + Sync {
     /// Creates the state of a new group that has no rows yet.
     fn start(&self, context: &CallContext<'_>) -> Result<Box<dyn AggregateState>>;
 }
 
-/// The argument of [super::DialectTyper::aggregate_code].
+/// The argument of [super::DialectTyper::agg_func].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AggregateRequest {
     Function(ast::FunctionId),
@@ -80,10 +80,10 @@ pub trait AggregateState: Debug + Send + Sync {
 }
 
 /// The rows of one call of a function in FROM.
-pub type SetRows = Box<dyn Iterator<Item = Result<Vec<Value>>> + Send>;
+pub type TableFuncRows = Box<dyn Iterator<Item = Result<Vec<Value>>> + Send>;
 
-/// The code of a function that returns rows, such as `generate_series(1, 3)`.
-pub trait TableFunctionCode: Debug + Send + Sync {
+/// A function that returns rows, such as `generate_series(1, 3)`.
+pub trait DialectTableFunc: Debug + Send + Sync {
     /// Returns the rows of one call. The engine reads only the rows that it needs.
     /// - `columns`: the type of each result column.
     /// - `definitions`: the column names of `AS t(a int, ..)`, when the call has that list.
@@ -93,12 +93,12 @@ pub trait TableFunctionCode: Debug + Send + Sync {
         columns: &[ast::ValueType],
         definitions: Option<&[String]>,
         args: &[Value],
-    ) -> Result<SetRows>;
+    ) -> Result<TableFuncRows>;
 }
 
 /// Splits an array into its elements and builds an array from elements.
 /// Example: `x = ANY(arr)` reads the elements, and `arr::text[]` casts each one.
-pub trait ArrayCode: Debug + Send + Sync {
+pub trait DialectArrayOps: Debug + Send + Sync {
     /// The element type.
     fn element(&self) -> ast::ValueType;
 
@@ -114,19 +114,19 @@ pub trait ArrayCode: Debug + Send + Sync {
     ) -> Result<Value>;
 }
 
-/// The argument of [super::DialectTyper::scalar_code].
+/// The argument of [super::DialectTyper::scalar_func].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScalarRequest {
     Function(ast::FunctionId),
     /// An operation that has no function.
-    Node(NodeCode),
+    Node(NodeOp),
 }
 
 /// An operation that has no function, so only the dialect can run it.
 /// Example: `ARRAY[1, 2]`, `a[1]`, `ROW(1, 'x')`.
-/// Core calls this code also when an argument is NULL.
+/// Core calls the dialect's function also when an argument is NULL.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NodeCode {
+pub enum NodeOp {
     /// [ast::Typed::Array]: builds an array. With `multidims`, each element is an array.
     Array {
         ty: ast::TypeId,
@@ -175,11 +175,11 @@ pub struct IoCoercion {
     pub input_arguments: Vec<(ast::Datum, ast::ValueType)>,
 }
 
-/// One call of dialect code, as an instruction stores it.
+/// One call of a dialect's function, as an instruction stores it.
 #[derive(Debug)]
 pub struct DialectCall {
     pub site: CallSite,
-    pub code: Arc<dyn ScalarCode>,
+    pub func: Arc<dyn DialectScalarFunc>,
     /// Skip the call and give NULL when an argument is NULL.
     pub(crate) strict: bool,
 }
@@ -191,8 +191,8 @@ pub struct DialectOrdering {
     pub ty: ast::ValueType,
     pub(crate) order: super::KeyOrder,
     site: CallSite,
-    code: Arc<dyn ComparisonCode>,
-    /// The answer of [ComparisonCode::total].
+    func: Arc<dyn DialectCompareFunc>,
+    /// The answer of [DialectCompareFunc::total].
     total: bool,
 }
 
@@ -213,18 +213,18 @@ impl DialectOrdering {
             result: ty,
             input_collation: order.collation,
         };
-        let code = typer.comparison_code(function)?;
+        let code = typer.compare_func(function)?;
         let total = code.total(&site);
         Ok(Some(Self {
             ty,
             order,
             site,
-            code,
+            func: code,
             total,
         }))
     }
 
-    /// See [ComparisonCode::total].
+    /// See [DialectCompareFunc::total].
     pub(crate) fn is_total(&self) -> bool {
         self.total
     }
@@ -235,7 +235,7 @@ impl DialectOrdering {
             (ValueRef::Null, ValueRef::Null) => Ok(Ordering::Equal),
             (ValueRef::Null, _) => Ok(Ordering::Less),
             (_, ValueRef::Null) => Ok(Ordering::Greater),
-            _ => self.code.compare(&self.site, lhs, rhs),
+            _ => self.func.compare(&self.site, lhs, rhs),
         }
     }
 
@@ -281,7 +281,7 @@ impl Ord for DialectOrdering {
 #[derive(Debug)]
 pub struct DialectAggregate {
     pub site: CallSite,
-    pub code: Arc<dyn AggregateCode>,
+    pub func: Arc<dyn DialectAggFunc>,
 }
 
 /// The state of one aggregate call for one group, as a register stores it.
@@ -294,9 +294,9 @@ impl PartialEq for DialectAggregateState {
     }
 }
 
-/// The array code of one node, as its instructions store it.
+/// The array operations of one node, as its instructions store them.
 #[derive(Debug)]
 pub struct DialectArray {
     pub site: CallSite,
-    pub code: Arc<dyn ArrayCode>,
+    pub ops: Arc<dyn DialectArrayOps>,
 }

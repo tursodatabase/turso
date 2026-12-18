@@ -608,10 +608,10 @@ fn finish_row_value_subquery_plan(
         row_count_reg,
     };
     if resolver.catalog.dialect.row_count_evaluation()
-        == crate::dialect::RowCountEvaluation::DialectCode
+        == crate::dialect::RowCountEvaluation::ByDialect
         && limit.is_some()
     {
-        // The dialect's code tests the LIMIT. The counter code lowers it afterwards.
+        // The dialect's function tests the LIMIT. The counter code lowers it afterwards.
         return Ok(query_type);
     }
     // When a second row is an error, the subquery stops after the second row:
@@ -659,7 +659,7 @@ fn finish_row_value_subquery_plan(
     Ok(query_type)
 }
 
-/// Gives a planned `ARRAY(subquery)` its array register and the dialect's code that adds
+/// Gives a planned `ARRAY(subquery)` its array register and the dialect's function that adds
 /// each row. The rows are not limited.
 fn finish_array_subquery_plan(
     program: &mut ProgramBuilder,
@@ -678,7 +678,7 @@ fn finish_array_subquery_plan(
             result: column,
             input_collation: ast::CollationId::NONE,
         },
-        code: typer.aggregate_code(crate::dialect::AggregateRequest::ArraySubLink { column })?,
+        func: typer.agg_func(crate::dialect::AggregateRequest::ArraySubLink { column })?,
     });
     let result_reg = program.alloc_register();
     set_select_plan_destination(
@@ -2446,7 +2446,7 @@ pub fn emit_non_from_clause_subquery(
             None
         };
 
-        // The dialect's array code gives the array after the last row.
+        // The dialect's array operations give the array after the last row.
         let array_final = match plan.select_query_destination() {
             Some(QueryDestination::ArraySubqueryResult {
                 result_reg,

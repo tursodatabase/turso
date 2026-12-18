@@ -3020,7 +3020,7 @@ fn insn_to_row(
             *dest as i64,
             Value::build_text(match call.site.function {
                 Some(function) => format!("function {}", function.0),
-                None => format!("{:?}", call.code),
+                None => format!("{:?}", call.func),
             }),
             0,
             match call.site.arguments.len() {

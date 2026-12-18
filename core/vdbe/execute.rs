@@ -9805,7 +9805,7 @@ pub fn op_agg_step(
     op_agg_step_slow(state, data, connection)
 }
 
-/// AggStep for a typed dialect's aggregate. The dialect's code creates the group state at the
+/// AggStep for a typed dialect's aggregate. The dialect's function creates the group state at the
 /// first row and adds each row.
 #[inline(never)]
 fn op_agg_step_dialect(
@@ -9818,7 +9818,7 @@ fn op_agg_step_dialect(
         site: &aggregate.site,
         connection,
     };
-    // Take the state out of its register while the code reads the arguments.
+    // Take the state out of its register while the function reads the arguments.
     let accumulator = std::mem::replace(
         &mut *state.registers.write(data.acc_reg),
         Register::Value(Value::Null),
@@ -9826,7 +9826,7 @@ fn op_agg_step_dialect(
     let mut group = match accumulator {
         Register::Aggregate(AggContext::Dialect(group)) => group,
         Register::Value(Value::Null) => {
-            crate::dialect::DialectAggregateState(aggregate.code.start(&context)?)
+            crate::dialect::DialectAggregateState(aggregate.func.start(&context)?)
         }
         other => unreachable!("{other:?} is not a dialect aggregate's state"),
     };
@@ -10125,7 +10125,7 @@ pub(super) fn op_agg_final(
         let value = match accumulator {
             Register::Aggregate(AggContext::Dialect(mut group)) => group.0.finish(&context)?,
             // A group with no rows has the initial state.
-            Register::Value(Value::Null) => aggregate.code.start(&context)?.finish(&context)?,
+            Register::Value(Value::Null) => aggregate.func.start(&context)?.finish(&context)?,
             other => unreachable!("{other:?} is not a dialect aggregate's state"),
         };
         value.check_length_limit()?;
@@ -18423,7 +18423,7 @@ pub(super) fn op_dialect_call(
         site: &call.site,
         connection,
     };
-    let value = call.code.call(&context, args)?;
+    let value = call.func.call(&context, args)?;
     value.check_length_limit()?;
     state.registers.set_value(*dest, value);
     state.pc += 1;
@@ -18450,7 +18450,7 @@ pub(super) fn op_dialect_array_open(
         connection,
     };
     let elements = array
-        .code
+        .ops
         .elements(&context, state.registers[*array_reg].get_value())?;
     state.dialect_array_loops.insert(
         *loop_reg,
@@ -18541,7 +18541,7 @@ pub(super) fn op_dialect_array_close(
         site: &array.site,
         connection,
     };
-    let value = array.code.with_elements(
+    let value = array.ops.with_elements(
         &context,
         state.registers[*source_reg].get_value(),
         array_loop.kept,

@@ -21,7 +21,7 @@
 pub(crate) mod cannot_parse;
 pub mod catalog;
 pub mod checks;
-pub mod code;
+pub mod funcs;
 pub mod typer;
 mod typing;
 
@@ -41,10 +41,11 @@ pub use catalog::{
     RewrittenTrigger, RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
 pub use checks::DialectChecks;
-pub use code::{
-    AggregateCode, AggregateRequest, AggregateState, ArrayCode, CallContext, CallSite,
-    ComparisonCode, DialectAggregate, DialectAggregateState, DialectArray, DialectCall,
-    DialectOrdering, IoCoercion, NodeCode, ScalarCode, ScalarRequest, SetRows, TableFunctionCode,
+pub use funcs::{
+    AggregateRequest, AggregateState, CallContext, CallSite, DialectAggFunc, DialectAggregate,
+    DialectAggregateState, DialectArray, DialectArrayOps, DialectCall, DialectCompareFunc,
+    DialectOrdering, DialectScalarFunc, DialectTableFunc, IoCoercion, NodeOp, ScalarRequest,
+    TableFuncRows,
 };
 pub use typer::{
     AssignKind, AssignTarget, BinaryExprSide, CallKind, CallShape, CallTarget, ChosenCall,
@@ -1374,9 +1375,9 @@ pub enum ForeignKeyOrder {
 pub enum RowCountEvaluation {
     /// SQLite: LIMIT first, then OFFSET. NULL is an error, and a negative LIMIT is no limit.
     MustBeInteger,
-    /// PostgreSQL: OFFSET first, then LIMIT. The dialect's code ([NodeCode::RowCount]) checks
+    /// PostgreSQL: OFFSET first, then LIMIT. The dialect's function ([NodeOp::RowCount]) checks
     /// each value, and NULL means no limit.
-    DialectCode,
+    ByDialect,
 }
 /// Which UPDATE of a child row checks the foreign key of the row when the
 /// UPDATE assigns the child key columns, and the new child key is equal to

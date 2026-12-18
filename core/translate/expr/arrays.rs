@@ -4,7 +4,7 @@ use crate::types::StrictType;
 use crate::vdbe::insn::{AggStepData, ArrayEncodeData, ArrayEncodeTarget};
 
 /// Asserts that the statement has no typer. This array code is for SQLite, which reaches it with
-/// `CAST(x AS T[])` and `ADD COLUMN a T[]`. Typed dialects have their own array code.
+/// `CAST(x AS T[])` and `ADD COLUMN a T[]`. Typed dialects have their own array operations.
 pub(crate) fn assert_engine_arrays(resolver: &Resolver) {
     resolver
         .typing

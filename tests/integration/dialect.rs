@@ -3203,7 +3203,7 @@ mod typing {
     const INT_ARRAY_OUT: FunctionId = FunctionId(9121);
     const TEXT_ARRAY_OUT: FunctionId = FunctionId(9122);
     const RECORD_OUT: FunctionId = FunctionId(9123);
-    /// The dialect has no code for these two.
+    /// The dialect has no function for these two.
     const PAIR_IN: FunctionId = FunctionId(9124);
     const VARCHAR_OUT: FunctionId = FunctionId(9125);
     const COUNT: FunctionId = FunctionId(2147);
@@ -3681,7 +3681,7 @@ mod typing {
                 Ok(integer(count as i64))
             })
         },
-        // The typer chooses the function, and the dialect has no code for it.
+        // The typer chooses the function, and the dialect has no implementation for it.
         callable(NOCODE.0, "nocode", &[INT], INT, |_, _, _| {
             unreachable!("the function has no code")
         }),
@@ -3831,7 +3831,7 @@ mod typing {
         }
     }
 
-    impl ScalarCode for MockCode {
+    impl DialectScalarFunc for MockCode {
         fn call(&self, context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
             let function = self.function;
             let site = context.site;
@@ -3863,7 +3863,7 @@ mod typing {
         calls: Calls,
     }
 
-    impl ComparisonCode for MockComparison {
+    impl DialectCompareFunc for MockComparison {
         fn compare(
             &self,
             site: &CallSite,
@@ -3892,11 +3892,11 @@ mod typing {
     /// The code of a typed node that names no function.
     #[derive(Debug)]
     struct MockNode {
-        node: NodeCode,
+        node: NodeOp,
         calls: Calls,
     }
 
-    impl ScalarCode for MockNode {
+    impl DialectScalarFunc for MockNode {
         fn call(&self, context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
             let site = context.site;
             assert_eq!(site.function, None);
@@ -3906,13 +3906,13 @@ mod typing {
                 assert_stored(value, ty.ty.id);
             }
             match self.node {
-                NodeCode::Array { ty, element, .. } => {
+                NodeOp::Array { ty, element, .. } => {
                     count_call(&self.calls, "array");
                     assert_eq!(site.result.ty.id, ty);
                     let values: Vec<Value> = values.into_iter().cloned().collect();
                     Ok(encode_array(element, &values))
                 }
-                NodeCode::Row { ty } => {
+                NodeOp::Row { ty } => {
                     count_call(&self.calls, "row");
                     assert_eq!(site.result.ty.id, ty);
                     let fields: Vec<Value> = values
@@ -3925,7 +3925,7 @@ mod typing {
                         .collect();
                     Ok(encode_array(TEXT, &fields))
                 }
-                NodeCode::RowNullTest { is_null } => {
+                NodeOp::RowNullTest { is_null } => {
                     count_call(&self.calls, "row_null_test");
                     // A NULL row is NULL. A row that is not NULL is NULL when
                     // every field is NULL, and is not NULL when no field is.
@@ -3936,24 +3936,24 @@ mod typing {
                             .all(|field| matches!(field, Value::Null) == is_null),
                     }))
                 }
-                NodeCode::SqlValue { .. } => {
+                NodeOp::SqlValue { .. } => {
                     count_call(&self.calls, "sql_value");
                     Ok(text_value("today"))
                 }
-                NodeCode::RowCount { clause } => {
+                NodeOp::RowCount { clause } => {
                     count_call(&self.calls, clause);
                     if !matches!(values[0], Value::Null) && int(values[0]) < 0 {
                         return Err(dialect_error("2201W", format!("negative {clause}")));
                     }
                     Ok(values[0].clone())
                 }
-                NodeCode::Relabel { .. } => {
+                NodeOp::Relabel { .. } => {
                     unreachable!("the test dialect converts no relabeled value")
                 }
-                NodeCode::DomainNotNull { .. } | NodeCode::DomainCheck { .. } => {
+                NodeOp::DomainNotNull { .. } | NodeOp::DomainCheck { .. } => {
                     unreachable!("the test dialect has no domains")
                 }
-                NodeCode::Subscript { .. } => {
+                NodeOp::Subscript { .. } => {
                     unreachable!("the test dialect gives no code for a subscript")
                 }
             }
@@ -3966,7 +3966,7 @@ mod typing {
         calls: Calls,
     }
 
-    impl ArrayCode for MockArray {
+    impl DialectArrayOps for MockArray {
         fn element(&self) -> ValueType {
             plain(self.element)
         }
@@ -4026,7 +4026,7 @@ mod typing {
         }
     }
 
-    impl AggregateCode for MockAggregate {
+    impl DialectAggFunc for MockAggregate {
         fn start(&self, context: &CallContext<'_>) -> Result<Box<dyn AggregateState>> {
             self.check_site(context.site);
             count_call(&self.calls, &format!("{}.start", self.name()));
@@ -4132,9 +4132,9 @@ mod typing {
             "typing-test"
         }
 
-        // The typer's code tests each count (NodeCode::RowCount).
+        // The typer's function tests each count (NodeOp::RowCount).
         fn row_count_evaluation(&self) -> turso_core::dialect::RowCountEvaluation {
-            turso_core::dialect::RowCountEvaluation::DialectCode
+            turso_core::dialect::RowCountEvaluation::ByDialect
         }
 
         fn typer<'a>(
@@ -4450,7 +4450,7 @@ mod typing {
             )))
         }
 
-        fn scalar_code(&self, request: ScalarRequest) -> Result<Arc<dyn ScalarCode>> {
+        fn scalar_func(&self, request: ScalarRequest) -> Result<Arc<dyn DialectScalarFunc>> {
             match request {
                 ScalarRequest::Function(function) => match find_function(function) {
                     Some(function) if function.id != NOCODE => Ok(Arc::new(MockCode {
@@ -4464,21 +4464,21 @@ mod typing {
                 },
                 ScalarRequest::Node(node) => {
                     let has_code = match node {
-                        NodeCode::Array {
+                        NodeOp::Array {
                             ty,
                             element,
                             multidims,
                         } => element_type(ty) == Some(element) && !multidims,
-                        NodeCode::Row { ty } => ty == RECORD,
-                        NodeCode::RowNullTest { .. } | NodeCode::RowCount { .. } => true,
-                        NodeCode::SqlValue { function, .. } => {
+                        NodeOp::Row { ty } => ty == RECORD,
+                        NodeOp::RowNullTest { .. } | NodeOp::RowCount { .. } => true,
+                        NodeOp::SqlValue { function, .. } => {
                             function == ast::SqlValueFunction::CurrentDate
                         }
-                        NodeCode::Relabel { .. } => {
+                        NodeOp::Relabel { .. } => {
                             unreachable!("the test dialect converts no relabeled value")
                         }
-                        NodeCode::Subscript { .. } => false,
-                        NodeCode::DomainNotNull { .. } | NodeCode::DomainCheck { .. } => {
+                        NodeOp::Subscript { .. } => false,
+                        NodeOp::DomainNotNull { .. } | NodeOp::DomainCheck { .. } => {
                             unreachable!("the test dialect has no domains")
                         }
                     };
@@ -4499,7 +4499,7 @@ mod typing {
             unreachable!("the test dialect has no function of a sequence")
         }
 
-        fn comparison_code(&self, function: FunctionId) -> Result<Arc<dyn ComparisonCode>> {
+        fn compare_func(&self, function: FunctionId) -> Result<Arc<dyn DialectCompareFunc>> {
             match function {
                 INT_CMP | TEXT_CMP | ABS_CMP | BIG_CMP => Ok(Arc::new(MockComparison {
                     function,
@@ -4509,7 +4509,7 @@ mod typing {
             }
         }
 
-        fn aggregate_code(&self, request: AggregateRequest) -> Result<Arc<dyn AggregateCode>> {
+        fn agg_func(&self, request: AggregateRequest) -> Result<Arc<dyn DialectAggFunc>> {
             match request {
                 AggregateRequest::Function(function @ (COUNT_STAR | COUNT | SUM | LIST)) => {
                     Ok(Arc::new(MockAggregate {
@@ -4530,14 +4530,14 @@ mod typing {
             }
         }
 
-        fn table_function_code(&self, function: FunctionId) -> Result<Arc<dyn TableFunctionCode>> {
+        fn table_func(&self, function: FunctionId) -> Result<Arc<dyn DialectTableFunc>> {
             Err(LimboError::NotSupported(format!(
                 "the test dialect has no code for function {} in FROM",
                 function.0
             )))
         }
 
-        fn array_code(&self, array: ValueType) -> Result<Arc<dyn ArrayCode>> {
+        fn array_ops(&self, array: ValueType) -> Result<Arc<dyn DialectArrayOps>> {
             match element_type(array.ty.id) {
                 Some(element) => Ok(Arc::new(MockArray {
                     element,
@@ -4926,7 +4926,7 @@ mod typing {
                     };
                     (node, INT_ARRAY)
                 }
-                // An array of arrays, for which the dialect has no code.
+                // An array of arrays, for which the dialect has no function.
                 ("arr2", [INT_ARRAY]) => {
                     let node = Typed::Array {
                         ty: INT_ARRAY,
@@ -5075,7 +5075,7 @@ mod typing {
                         ty: DialectType::plain(TEXT),
                     });
                 }
-                // A value function for which the dialect has no code.
+                // A value function for which the dialect has no function.
                 Expr::Literal(Literal::CurrentTime) => {
                     *node = typed(Typed::SqlValueFunction {
                         function: ast::SqlValueFunction::CurrentTime,
@@ -5373,7 +5373,7 @@ mod typing {
                     settle_argument(self, call, TEXT);
                     return Ok(chosen(LIST, CallKind::Aggregate, TEXT));
                 }
-                // An aggregate for which the dialect has no code.
+                // An aggregate for which the dialect has no function.
                 ("nocode_agg", [INT]) => return Ok(chosen(NOCODE_AGG, CallKind::Aggregate, INT)),
                 ("rank", []) => return Ok(chosen(RANK, CallKind::Window, INT)),
                 _ => {}
@@ -7618,7 +7618,7 @@ fn typer_runs_conditions() {
     );
 }
 
-/// LIMIT and OFFSET read a count that the dialect's code computed.
+/// LIMIT and OFFSET read a count that the dialect's function computed.
 #[test]
 fn typer_runs_limit_and_offset() {
     let (_dialect, _db, conn) = typed_tables_db("typer_runs_limit_and_offset.db");
@@ -7673,7 +7673,7 @@ fn typer_runs_subqueries() {
     );
 }
 
-/// INSERT, UPDATE and DELETE store and read each value through the dialect's code.
+/// INSERT, UPDATE and DELETE store and read each value through the dialect's functions.
 #[test]
 fn typer_runs_insert_update_and_delete() {
     let (dialect, _db, conn) = typed_tables_db("typer_runs_insert_update_and_delete.db");
@@ -7734,7 +7734,7 @@ fn typer_runs_insert_update_and_delete() {
     check("SELECT a FROM d", &["13", "33", "NULL"]);
 }
 
-/// RETURNING uses the dialect's code, on the row that was written or deleted.
+/// RETURNING uses the dialect's functions, on the row that was written or deleted.
 #[test]
 fn typer_runs_returning() {
     let (_dialect, _db, conn) = typed_tables_db("typer_runs_returning.db");

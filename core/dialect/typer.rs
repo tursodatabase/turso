@@ -1,14 +1,14 @@
 //! Hooks that let a dialect bring its own type system.
 //!
 //! While core binds the names in a statement, it calls [StatementTyper] to turn each
-//! expression into an [ast::Typed] node. [super::code] is the runtime side: the code that
+//! expression into an [ast::Typed] node. [super::funcs] is the runtime side: the functions that
 //! those nodes call.
 
 use std::sync::Arc;
 
-use super::code::{
-    AggregateCode, AggregateRequest, ArrayCode, ComparisonCode, IoCoercion, ScalarCode,
-    ScalarRequest, TableFunctionCode,
+use super::funcs::{
+    AggregateRequest, DialectAggFunc, DialectArrayOps, DialectCompareFunc, DialectScalarFunc,
+    DialectTableFunc, IoCoercion, ScalarRequest,
 };
 use crate::namespace::NamespaceRef;
 use crate::security::roles::UsageRole;
@@ -112,10 +112,10 @@ pub trait DialectTyper {
     /// `$1 + 1`, where `$1` is the first parameter.
     fn sql_function_body(&self, function: ast::FunctionId) -> Result<Option<SqlBody>>;
 
-    /// Returns the code that computes a scalar value.
+    /// Returns the function that computes a scalar value.
     /// Example: `lower(x)` is a function. `ARRAY[1, 2]` and `a[1]` are operations that have no
-    /// function, so the request for them is a [super::NodeCode].
-    fn scalar_code(&self, request: ScalarRequest) -> Result<Arc<dyn ScalarCode>>;
+    /// function, so the request for them is a [super::NodeOp].
+    fn scalar_func(&self, request: ScalarRequest) -> Result<Arc<dyn DialectScalarFunc>>;
 
     /// The sequence that the argument of a sequence function refers to.
     /// Example: `orders_id_seq` in `nextval('orders_id_seq')`. Core must know it at compile time.
@@ -123,19 +123,19 @@ pub trait DialectTyper {
 
     /// Returns the comparison function of a [KeyOrder], which sorts, groups and index keys call.
     /// Example: PostgreSQL's `numeric_cmp` for a numeric column.
-    fn comparison_code(&self, function: ast::FunctionId) -> Result<Arc<dyn ComparisonCode>>;
+    fn compare_func(&self, function: ast::FunctionId) -> Result<Arc<dyn DialectCompareFunc>>;
 
-    /// Returns the code of an aggregate.
+    /// Returns an aggregate function.
     /// Example: `sum(price)`, or `ARRAY(SELECT x FROM t)`.
-    fn aggregate_code(&self, request: AggregateRequest) -> Result<Arc<dyn AggregateCode>>;
+    fn agg_func(&self, request: AggregateRequest) -> Result<Arc<dyn DialectAggFunc>>;
 
-    /// Returns the code of a function that returns rows.
+    /// Returns a function that returns rows.
     /// Example: `SELECT * FROM generate_series(1, 3)`.
-    fn table_function_code(&self, function: ast::FunctionId) -> Result<Arc<dyn TableFunctionCode>>;
+    fn table_func(&self, function: ast::FunctionId) -> Result<Arc<dyn DialectTableFunc>>;
 
-    /// Returns the code that splits and builds arrays of the type `array`.
+    /// Returns the functions that split and build arrays of the type `array`.
     /// Example: `x = ANY('{1,2,3}'::int[])` compares `x` with each element.
-    fn array_code(&self, array: ast::ValueType) -> Result<Arc<dyn ArrayCode>>;
+    fn array_ops(&self, array: ast::ValueType) -> Result<Arc<dyn DialectArrayOps>>;
 
     /// The two functions of a cast that goes through text.
     /// Example: `42::text` has no cast function. It runs `int4out`, then `textin`.

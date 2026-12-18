@@ -853,7 +853,7 @@ impl Drop for ExtVirtualTableCursor {
 #[derive(Debug)]
 pub(crate) struct FunctionScan {
     pub(crate) site: crate::dialect::CallSite,
-    pub(crate) code: Arc<dyn crate::dialect::TableFunctionCode>,
+    pub(crate) code: Arc<dyn crate::dialect::DialectTableFunc>,
     pub(crate) strict: bool,
     /// The function returns a set. Otherwise it returns one row.
     pub(crate) returns_set: bool,
@@ -869,7 +869,7 @@ struct FunctionScanCursor {
     scan: Arc<FunctionScan>,
     conn: Arc<Connection>,
     /// The rows that are left. A cursor must be Sync. The lock is never contended.
-    rows: Option<std::sync::Mutex<crate::dialect::SetRows>>,
+    rows: Option<std::sync::Mutex<crate::dialect::TableFuncRows>>,
     row: Vec<Value>,
     /// The current row number, from 1.
     ordinal: i64,
