@@ -1,7 +1,8 @@
-//! Values outside the engine: the wire protocol's text and binary forms, and COPY's text.
+//! Converts between stored values and the client's forms: the wire protocol's text and binary
+//! forms, and COPY's text.
 //!
-//! Each form comes from the type's pg_type functions: `typoutput`, `typsend`, `typinput` and
-//! `typreceive`. The frontend has no other per-type format code.
+//! Each conversion calls the type's I/O function from pg_type, and no other per-type code.
+//! Example: an int4 goes to the client through `int4out`, and comes back through `int4in`.
 
 use std::sync::Arc;
 
@@ -19,10 +20,10 @@ use turso_pg_catalog::{PgProc, PgType};
 use crate::environment::{input_function_call, unsupported};
 use crate::runtime::ConnectionSession;
 
-/// `text`.
+/// The pg_type oid of `text`.
 const TEXTOID: Oid = 25;
 
-/// A result column's type, which says how its values are written.
+/// A result column's PostgreSQL type. Its output or send function writes the column's values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextType(Option<ast::DialectType>);
 
@@ -38,7 +39,7 @@ impl TextType {
         Self(info.and_then(|info| info.dialect_type))
     }
 
-    /// The type of result column `index` of an EXPLAIN, which prints the engine's plan.
+    /// The type of result column `index` of an EXPLAIN, which prints core's plan.
     // FIXME(pg-explain): workaround. INTEGER columns go out as int8, the rest as text.
     // PostgreSQL returns one text column "QUERY PLAN". A PostgreSQL plan printer fixes it.
     fn of_explain_column(stmt: &crate::Statement, index: usize) -> Self {
@@ -135,9 +136,10 @@ fn client_type_of(session: &dyn Session, oid: Oid) -> Result<postgres_types::Typ
     Ok(Type::new(row.typname.into_owned(), oid, kind, schema))
 }
 
-/// A type's I/O functions from pg_type, and the type that they get for elements.
+/// The oids of a type's I/O functions from pg_type, and `io_param`, the type argument that
+/// the input and receive functions get.
 struct TypeFunctions {
-    /// 'd' for a domain.
+    /// pg_type.typtype. 'd' for a domain.
     typtype: char,
     input: Oid,
     output: Oid,
@@ -344,11 +346,12 @@ pub(crate) fn binary_value(
     }
 }
 
-/// Fails when a parameter cannot take type `oid` yet.
+/// Fails with 0A000 for a parameter of a domain type.
 fn check_parameter_type(oid: Oid, connection: &Connection) -> Result<()> {
     if type_functions(oid, connection).typtype == 'd' {
-        // FIXME(pg-domains): domain_in reads the base type and then checks the domain's
-        // constraints. We do not check those here yet, so this is refused.
+        // FIXME(pg-domains): PostgreSQL reads a domain parameter with domain_in, which also runs
+        // the domain's CHECK: `EXECUTE p(0)` of `PREPARE p(posint)` fails with 23514. Calling
+        // domain_in here replaces this refusal.
         return Err(unsupported(format!(
             "a parameter of the domain type {} is not supported",
             type_name(oid, connection)?

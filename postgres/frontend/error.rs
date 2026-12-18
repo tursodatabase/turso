@@ -179,7 +179,7 @@ pub struct ErrorReport {
 
 impl From<&LimboError> for ErrorReport {
     fn from(error: &LimboError) -> Self {
-        // FIXME(pg-engine-errors): unhandled variants send the engine's text. Typed errors that
+        // FIXME(pg-engine-errors): unhandled variants send core's text. Typed errors that
         // the dialect words replace this, variant by variant.
         let mut report = Self {
             sqlstate: sqlstate(error),
@@ -686,7 +686,7 @@ fn sql_error_sqlstate(msg: &str) -> &'static str {
     } else if msg == "NOT NULL constraint failed" {
         ERRCODE_NOT_NULL_VIOLATION
     } else {
-        // FIXME(pg-engine-errors): no rule matched, so 42000 with the engine's text.
+        // FIXME(pg-engine-errors): no rule matched, so 42000 with core's text.
         ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION
     }
 }

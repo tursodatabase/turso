@@ -440,7 +440,7 @@ fn for_each_column_ref(
     result
 }
 
-/// Gives `node` the name `to` if it is the name `from`.
+/// Renames the string node `node` to `to` if it is `from`.
 pub(crate) fn rename_it(node: &mut Node, from: &str, to: &str) {
     if let Some(NodeEnum::String(string)) = node.node.as_mut() {
         if string.sval == from {

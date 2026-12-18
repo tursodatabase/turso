@@ -56,7 +56,7 @@ pub(crate) fn check_recursive_with(ctes: &[&CommonTableExpr]) -> Result<Vec<bool
             check_well_formed_recursion(names[item], &queries[item])?;
         } else if inner_recursive_with_names(&queries[item], names[item]) {
             // FIXME(pg-with-scope): PostgreSQL lets a query of WITH RECURSIVE see later queries.
-            // The engine sees only earlier ones. A scope that the dialect gives replaces this.
+            // Core sees only earlier ones. A scope that the dialect gives replaces this.
             return Err(ParseError::not_supported(format!(
                 "a WITH RECURSIVE in query \"{0}\" that has a query with the name \"{0}\"",
                 names[item]
@@ -202,7 +202,7 @@ fn check_well_formed_recursion(name: &str, query: &Value) -> Result<(), ParseErr
     let mut recursive_term = walker(RecursionContext::Ok);
     recursive_term.select_arm(&statement["rarg"])?;
     if recursive_term.self_references != 1 {
-        // PostgreSQL gives this error for a reference in the WITH clause of a data-modifying
+        // PostgreSQL raises this error for a reference in the WITH clause of a data-modifying
         // statement.
         return Err(ParseError::internal_error("missing recursive reference"));
     }

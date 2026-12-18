@@ -198,7 +198,7 @@ impl PgConnection {
         })
     }
 
-    /// The engine connection. A value bound on its statements must already be a stored value.
+    /// Core's connection. A value bound on its statements must already be a stored value.
     /// [crate::Statement::bind_at] converts a client value.
     pub fn inner(&self) -> &Arc<Connection> {
         &self.inner.conn
@@ -480,8 +480,9 @@ fn prepare_statement_inner(
             .with_post_run(post_run));
     }
 
-    // Prepare the prerequisites without running them. The command names what they create, so it
-    // can only be prepared after they run. They run in the statement's savepoint.
+    // Prepare the prerequisites without running them, such as the CREATE SEQUENCE of
+    // `CREATE TABLE t (id serial)`. The command names what they create, so it can only be
+    // prepared after they run. They run in the statement's savepoint.
     let mut validated = None;
     for prereq in &translated.prereqs {
         let input = prereq.to_string();
@@ -493,7 +494,7 @@ fn prepare_statement_inner(
         );
     }
     let cmd = translated.cmd;
-    // Stands for the command until it runs (DeferredWork::finish_statement swaps it in).
+    // A placeholder for the command until it runs. DeferredWork::finish_statement swaps it in.
     let inner = match validated {
         Some(prereq) => prereq,
         None => pg_conn
@@ -755,8 +756,9 @@ fn translate_parsed<'a>(
         .translate_with_prereqs(&parse_result)
         .map_err(|e| translation_error(&pg_conn.conn, e))?;
     let sql = name_added_constraints(sql, &translated.chosen_constraint_names);
-    // FIXME(pg-sequence-functions): only CREATE TABLE text can name a serial column's sequence.
-    // A stored default tree that names the sequence by oid replaces this refusal.
+    // FIXME(pg-sequence-functions): PostgreSQL accepts `ALTER TABLE t ADD COLUMN id serial`.
+    // This frontend fails with 0A000, because only CREATE TABLE text can name a serial column's
+    // sequence. A stored default tree that names the sequence by oid replaces this refusal.
     if !translated.serial_sequences.is_empty()
         && !matches!(translated.cmd.stmt(), ast::Stmt::CreateTable { .. })
     {
@@ -793,10 +795,10 @@ fn translate_parsed<'a>(
     })))
 }
 
-/// Turns the engine's read-only refusal of `command` into PostgreSQL's error.
+/// Turns core's read-only refusal of `command` into PostgreSQL's error.
 fn read_only_transaction_error(error: LimboError, command: CommandTag) -> LimboError {
     match error {
-        // FIXME(pg-command-tag): an unknown tag keeps the engine's error. A complete tag table
+        // FIXME(pg-command-tag): an unknown tag keeps core's error. A complete tag table
         // replaces this case.
         LimboError::ReadOnly if command != CommandTag::Unknown => sqlstate_error(
             ERRCODE_READ_ONLY_SQL_TRANSACTION,
@@ -874,7 +876,8 @@ fn execute_prepared(
 const UNKNOWNOID: crate::typing::Oid = 705;
 
 /// Port of `EvaluateParams` (prepare.c): converts each EXECUTE argument to its parameter type.
-/// Differs: computes the arguments once, at prepare, so it refuses one that is not immutable.
+/// This frontend computes the arguments once, at prepare, so it fails with 0A000 for an
+/// argument that is not immutable, such as `EXECUTE p(random())`.
 fn execute_argument_values(
     pg_conn: &Arc<PgConnectionInner>,
     execute: &PgExecuteStmt,
@@ -1596,7 +1599,7 @@ impl DeferredExecution {
             DeferredPhase::Rollback | DeferredPhase::RollbackRelease
         );
         self.active = None;
-        // A statement that is prepared only when it runs gets the engine's ReadOnly here.
+        // A statement that is prepared only when it runs gets core's ReadOnly here.
         self.error = Some(read_only_transaction_error(error, self.command));
         if self.pg_conn.conn.get_auto_commit() {
             self.savepoint_open = false;
@@ -1818,8 +1821,9 @@ impl DeferredOperation {
                         if conn.is_tx_read_only() {
                             return Err(LimboError::ReadOnly);
                         }
-                        // FIXME(pg-user-types): PostgreSQL allows ADD VALUE in a transaction
-                        // block, but not a use of the label before commit (55P04).
+                        // FIXME(pg-user-types): PostgreSQL accepts ADD VALUE in a transaction
+                        // block, and fails with 55P04 only when the block uses the new label.
+                        // This frontend fails with 0A000 for ADD VALUE in a block.
                         if matches!(stmt.stmt, PgTypeStmt::AddEnumValue { .. })
                             && !conn.get_auto_commit()
                         {
@@ -2647,8 +2651,8 @@ fn write_out_serial_columns<'a>(
     Ok(sql)
 }
 
-/// The name the stored text of a table calls sequence `name` of schema
-/// `schema` by, as the parts of the qualified name.
+/// The parts of the qualified name with which a table's stored text names the sequence
+/// `schema`.`name`.
 // FIXME(pg-catalog): PostgreSQL stores the sequence oid, so a rename does not break the
 // default. The stored text names it by name.
 fn stored_sequence_name(conn: &Arc<Connection>, schema: &str, name: &str) -> Result<Vec<String>> {
@@ -2884,7 +2888,8 @@ fn translation_error(_conn: &Arc<Connection>, error: ParseError) -> LimboError {
     sql_parse_error(error)
 }
 
-/// Refuses a CREATE, ALTER or DROP TYPE form that the frontend does not run.
+/// Fails with 0A000 for a CREATE, ALTER or DROP TYPE form that this frontend does not run.
+/// Example: PostgreSQL accepts `CREATE TYPE pair AS (a int, b int)`.
 // FIXME(pg-catalog): only ENUM, DOMAIN, DROP TYPE and ALTER TYPE ... VALUE run. The others
 // write pg_type, pg_attribute or pg_range rows that we do not store.
 fn refuse_type_statement(stmt: &ast::Stmt) -> Result<()> {
@@ -3327,8 +3332,9 @@ pub(crate) fn set_search_path(
 ) -> Result<String> {
     let mut path = parse_search_path(value.unwrap_or(DEFAULT_SEARCH_PATH))?;
     path.retain(|name| name != "$user" && !is_core_database_name(name));
-    // FIXME(pg-search-path): lookups always search pg_catalog first. PostgreSQL searches it
-    // where the path names it. A search order that keeps that place replaces this refusal.
+    // FIXME(pg-search-path): PostgreSQL accepts `SET search_path = public, pg_catalog` and
+    // then searches public first. Lookups here always search pg_catalog first, so this fails
+    // with 0A000. A search order that keeps pg_catalog's place replaces this refusal.
     if path.iter().skip(1).any(|name| name == "pg_catalog") {
         return Err(crate::error::not_supported(
             "a search_path that names pg_catalog after another schema",
@@ -4300,7 +4306,7 @@ mod tests {
         assert_eq!(after, expected);
     }
 
-    /// The engine's own tables use SQLite type names, which are not PostgreSQL types.
+    /// Core's own tables use SQLite type names, which are not PostgreSQL types.
     /// The second open replays the MVCC log of the first.
     #[test]
     fn a_database_file_opens_and_opens_again() {
@@ -4349,7 +4355,7 @@ mod tests {
         );
     }
 
-    /// The engine types its own UPDATE of `sqlite_schema`, a SQLite table. The new column keeps
+    /// Core types its own UPDATE of `sqlite_schema`, a SQLite table. The new column keeps
     /// its PostgreSQL type in the session that added it.
     #[test]
     fn alter_table_changes_the_row_of_its_table() {
@@ -4388,7 +4394,7 @@ mod tests {
         );
     }
 
-    /// Text printed from the engine's own tree would have SQLite type names and lose the types.
+    /// Text printed from core's own tree would have SQLite type names and lose the types.
     #[test]
     fn alter_table_stores_postgresql_text_that_a_later_open_reads() {
         let dir = tempfile::tempdir().unwrap();
@@ -4487,7 +4493,7 @@ mod tests {
         );
     }
 
-    /// ADD COLUMN writes the typed default into each existing row, because the engine has no
+    /// ADD COLUMN writes the typed default into each existing row, because core has no
     /// typed value for old rows (`FIXME(pg-attmissingval)` in `translate/alter.rs`).
     #[test]
     fn add_column_gives_the_rows_that_exist_the_typed_default() {

@@ -1,5 +1,6 @@
-//! Statements that create, change or drop a user-defined type. The engine does not run
-//! them: the frontend reparses the source text when it writes the catalog rows.
+//! Statements that create, change or drop a user-defined type. Core does not run them:
+//! the frontend reparses the source text when it writes the catalog rows.
+//! Example: `CREATE TYPE mood AS ENUM ('sad', 'ok')`.
 
 use pg_query::protobuf::node::Node;
 use pg_query::protobuf::{ConstrType, DropBehavior, ObjectType};
@@ -13,7 +14,7 @@ use turso_pg_catalog::errcodes::{
     ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_PARAMETER, ERRCODE_UNDEFINED_TABLE,
 };
 
-/// A statement about a user-defined type, with its source text.
+/// CREATE TYPE AS ENUM, CREATE DOMAIN, ALTER TYPE or DROP TYPE, with its source text.
 #[derive(Debug, Clone)]
 pub struct PgTypeCatalogStmt {
     pub sql: String,

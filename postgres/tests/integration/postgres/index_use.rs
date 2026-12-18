@@ -1,5 +1,5 @@
 //! The planner seeks an index on a column of a PostgreSQL type instead of a full scan.
-//! EXPLAIN does not print PostgreSQL's plan, so these tests read the engine's program.
+//! EXPLAIN does not print PostgreSQL's plan, so these tests read core's program.
 
 use crate::common::TempDatabase;
 use turso_core::Insn;
@@ -461,7 +461,7 @@ fn an_in_list_seeks_the_index_of_the_column_for_each_value() {
             "ix_a",
             (false, ids(&[2])),
         ),
-        // PostgreSQL 18.7 also searches the index here. The engine does that only for equality.
+        // PostgreSQL 18.7 also searches the index here. Core does that only for equality.
         (
             "SELECT id FROM ix WHERE a < ANY (ARRAY[2, 3]) ORDER BY id",
             "ix_a",

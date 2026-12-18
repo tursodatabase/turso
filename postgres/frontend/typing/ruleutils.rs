@@ -132,7 +132,7 @@ impl Typer {
         self.get_base_element_type(typid)
     }
 
-    /// The function's name and schema.
+    /// Returns the name and schema oid of the function `funcid`.
     pub(crate) fn function_name(&self, funcid: Oid) -> Result<(String, Oid)> {
         let row = self.proc_row(funcid)?;
         Ok((row.proname.into_owned(), row.pronamespace))

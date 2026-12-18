@@ -2,6 +2,7 @@
 
 //! Port of the type loop of `ATAddForeignKeyConstraint`: the equality operators that a
 //! foreign key uses to compare its columns with the parent key.
+//! Example: an int4 column that references an int8 key checks with `=(bigint,integer)`.
 
 use turso_pg_catalog::errcodes;
 

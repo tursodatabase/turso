@@ -1,6 +1,6 @@
 //! `PREPARE`, `EXECUTE` and `DEALLOCATE` of SQL.
 //!
-//! A prepared statement is its query plus the parameter types that `PREPARE` gives.
+//! A prepared statement is its query plus the parameter types that `PREPARE` declares.
 //! Clients such as pg_dump send `PREPARE` and `EXECUTE` as statements. The caller decides
 //! the types and converts each `EXECUTE` argument.
 
@@ -159,7 +159,8 @@ pub fn argument_is_unknown(arg: &pg_query::protobuf::Node) -> bool {
     )
 }
 
-/// The type that PostgreSQL gives a constant.
+/// The type that PostgreSQL assigns to a constant.
+/// Example: `1` is integer, `3000000000` is bigint and `1.5` is numeric.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConstantType {
     /// A string or NULL.
@@ -212,8 +213,8 @@ fn constant_type(constant: &pg_query::protobuf::AConst) -> Option<ConstantType> 
     }
 }
 
-/// A query that gives one row with the value of each argument. With `types`, each value
-/// is cast to the type at the same position.
+/// Returns `SELECT (arg1), (arg2), ...`, one row with the value of each argument. With
+/// `types`, each value is cast to the type at the same position.
 pub fn arguments_query(
     args: &[pg_query::protobuf::Node],
     types: Option<&[String]>,

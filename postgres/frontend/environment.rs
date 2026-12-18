@@ -1,5 +1,5 @@
-//! What the typer asks of the running system ([crate::typing::Environment]): input functions,
-//! typmod functions, and whether a function can run.
+//! The typer's [crate::typing::Environment]: it calls input and typmod functions while it types
+//! a statement, and says whether a function can run. Example: `'12'::int4` calls `int4in`.
 
 use std::sync::Arc;
 
@@ -23,7 +23,7 @@ type SharedSession = Arc<dyn Session + Send + Sync>;
 pub(crate) struct PgEnvironment {
     catalog: PgCatalog,
     session: SharedSession,
-    /// Whose USAGE a qualified name needs.
+    /// The role that must have USAGE on the schema of a qualified name, such as `s` in `s.f()`.
     usage: UsageCheck,
 }
 
@@ -120,8 +120,9 @@ impl Environment for PgEnvironment {
             (value, session.read.get())
         };
         let (value, read_clock) = call(0);
-        // FIXME(pg-typer-contract): PostgreSQL reads `'now'::timestamptz` with the transaction
-        // start. The typer has no clock, so it refuses a constant that depends on it.
+        // FIXME(pg-typer-contract): PostgreSQL accepts `SELECT 'now'::timestamptz` and reads the
+        // transaction start. The typer has no clock, so it fails with 0A000 for a constant whose
+        // value depends on the clock. A typer that gets the statement's clock replaces this.
         if read_clock {
             let (other, _) = call(CLOCK_SHIFT);
             let same = match (&value, &other) {
@@ -138,7 +139,8 @@ impl Environment for PgEnvironment {
         value.map(datum_of_value).map_err(typing_error)
     }
 
-    /// typenameTypeMod: typmodin gets the modifiers as a `cstring[]`.
+    /// Port of typenameTypeMod: typmodin gets the modifiers as a `cstring[]`.
+    /// Example: `varchar(3)` calls `varchartypmodin('{3}')`, which returns 7 (3 plus the header).
     fn typmod_in(&self, typmodin: Oid, modifiers: &[&str]) -> Result<i32> {
         /// `cstring`.
         const CSTRINGOID: Oid = 2275;
@@ -172,11 +174,12 @@ impl Environment for PgEnvironment {
     }
 }
 
-/// A shift for a second clock read, in another season, so that a value that depends on the
-/// date, time of day or DST changes.
+/// The shift of the second clock read: 200 days, 7 hours, 13 minutes and 1 microsecond.
+/// A value that depends on the date, the time of day or DST differs between the two reads.
 const CLOCK_SHIFT: i64 = ((200 * 24 + 7) * 3600 + 13 * 60) * 1_000_000 + 1;
 
-/// The typer's session with `clock_shift` added to the clock. Notes whether input read it.
+/// The typer's session with `clock_shift` added to each clock read. Sets `read` when an input
+/// function reads the clock.
 struct ShiftedClock<'a> {
     session: &'a dyn Session,
     clock_shift: i64,
@@ -216,10 +219,10 @@ pub(crate) fn has_implementation(catalog: &PgCatalog, function: Oid) -> bool {
     };
     match row.prokind {
         'a' => aggregate_has_implementation(function),
-        // FIXME(pg-window): a window function needs the executor's window object. The engine has
+        // FIXME(pg-window): a window function needs the executor's window object. Core has
         // none for dialect functions.
         'w' => false,
-        // The engine runs a set-returning function in FROM. Name binding refuses it elsewhere.
+        // Core runs a set-returning function in FROM. Name binding refuses it elsewhere.
         _ if row.proretset => crate::functions::set_implementation(function).is_some(),
         // A one-row function runs in FROM, where its columns are the scan's columns. Elsewhere its
         // code refuses it.
@@ -241,8 +244,8 @@ fn aggregate_has_implementation(function: Oid) -> bool {
     let Some(aggregate) = PgAggregate::by_aggfnoid(function) else {
         return false;
     };
-    // FIXME(pg-ordered-set): ordered-set and hypothetical-set aggregates sort their input before
-    // the final function. Our executor does not.
+    // FIXME(pg-ordered-set): an ordered-set aggregate such as `percentile_disc(0.5) WITHIN GROUP
+    // (ORDER BY x)` sorts its input before the final function. Our executor does not sort.
     if aggregate.aggkind != 'n' {
         return false;
     }
@@ -317,7 +320,7 @@ fn typing_error(error: LimboError) -> Error {
     }
 }
 
-/// The engine error for a typer error.
+/// Core's error for a typer error.
 pub(crate) fn engine_error(error: Error) -> LimboError {
     LimboError::Dialect(Box::new(turso_core::DialectError {
         code: error.code,
@@ -327,7 +330,7 @@ pub(crate) fn engine_error(error: Error) -> LimboError {
     }))
 }
 
-/// The error for something that we cannot do as PostgreSQL does.
+/// A 0A000 error, for a statement that this frontend cannot run as PostgreSQL does.
 pub(crate) fn unsupported(message: impl Into<String>) -> LimboError {
     crate::functions::error::ereport(ERRCODE_FEATURE_NOT_SUPPORTED, message)
 }

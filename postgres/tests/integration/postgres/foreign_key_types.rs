@@ -856,7 +856,7 @@ fn set_default_to_the_removed_parent_key_violates_the_key(db: TempDatabase) {
 }
 
 /// A text key and a name key compare with text_ops. They have the same stored form, and
-/// under C collation the comparison compares bytes, as the engine does.
+/// under C collation the comparison compares bytes, as core does.
 #[turso_macros::test]
 fn name_child_row_finds_its_text_parent_row(db: TempDatabase) {
     // GIVEN: text parent keys and a name child key.

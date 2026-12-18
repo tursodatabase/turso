@@ -32,7 +32,7 @@ const UNKNOWNOID: Oid = 705;
 const RECORDOID: Oid = 2249;
 const PG_CATALOG_NAMESPACE: Oid = 11;
 
-/// 0A000 for a form that the printer cannot print as PostgreSQL does.
+/// Returns the 0A000 error for an expression that this port cannot print yet.
 // FIXME(pg-ruleutils): each caller is a get_rule_expr node that is not ported yet.
 fn unprintable(what: &str) -> LimboError {
     crate::environment::unsupported(format!("printing {what} is not supported"))
@@ -61,14 +61,15 @@ pub(crate) enum NamedRelation {
 }
 
 impl PrintMode {
-    /// The mode of pg_get_constraintdef and the catalog views.
+    /// Not pretty, with columns named by the expression's own table.
+    /// pg_get_constraintdef and the catalog views print this way.
     pub(crate) const PLAIN: PrintMode = PrintMode {
         pretty: false,
         relation: NamedRelation::Own,
     };
 }
 
-/// `pg_get_expr` of a stored expression of `namespace`.
+/// Prints a stored expression of a table in `namespace` as `pg_get_expr` does.
 pub(crate) fn print_stored_expression(
     conn: &Connection,
     namespace: NamespaceId,
@@ -91,8 +92,9 @@ pub(crate) fn print_index_expressions(
     Ok(deparse_expressions(conn, namespace, what, keys, mode)?.text)
 }
 
-/// One index key as pg_get_indexdef prints it: in parentheses unless it looks
+/// Prints one index key as pg_get_indexdef does: in parentheses unless it looks
 /// like a function call.
+/// Example: PostgreSQL prints the keys `lower((a)::text)` and `((a + b))`.
 pub(crate) fn print_index_key(
     conn: &Connection,
     namespace: NamespaceId,
@@ -209,8 +211,8 @@ fn deparse_expressions(
     Ok(Deparsed { analyzed, text })
 }
 
-/// The typed tree of a stored expression, with each inlined SQL function call
-/// turned back into the call, as in PostgreSQL's tree.
+/// Analyzes a stored expression and turns each inlined SQL function call back into
+/// the call, because PostgreSQL prints the call and not its body.
 fn analyze(
     conn: &Connection,
     namespace: NamespaceId,
@@ -237,7 +239,8 @@ pub(crate) fn keep_calls(analyzed: &mut Expr) -> Result<()> {
     Ok(())
 }
 
-/// `deparse_context_for`. The caller knows that `relid` exists.
+/// Port of `deparse_context_for`: returns the table that `relid` names.
+/// The caller has checked that `relid` exists.
 fn named_relation(conn: &Connection, relid: Oid) -> Result<Arc<Table>> {
     let schema = conn.current_schema();
     let table = crate::classes::class_catalog(&schema)
@@ -253,14 +256,14 @@ fn named_relation(conn: &Connection, relid: Oid) -> Result<Arc<Table>> {
     }
 }
 
-/// A subquery of a policy condition. It prints in place of the [Typed::ExecParam]
-/// whose register is its index here.
+/// A FROM-less subquery of a policy condition, such as `(SELECT 1)`. It prints in
+/// place of the [Typed::ExecParam] whose register is its index in `sublinks`.
 // FIXME(pg-ruleutils): the typed tree has no SubLink node, so only FROM-less
 // `(SELECT value)` prints. A typed SubLink with its query would replace this.
 struct SubLink {
     /// EXPR_SUBLINK `(SELECT value)`, or ANY_SUBLINK `lhs IN (SELECT value)`.
     kind: SubLinkKind,
-    /// The column's bound and typed value.
+    /// The subquery's one output value, bound and typed.
     value: Expr,
     /// The column name (FigureColname). None when it has none.
     name: Option<String>,
@@ -272,8 +275,8 @@ enum SubLinkKind {
     Any,
 }
 
-/// Replaces each FROM-less subquery with an ExecParam stand-in and records it in
-/// `sublinks`. Refuses every other subquery.
+/// Replaces each FROM-less subquery with a [Typed::ExecParam] and records the
+/// subquery in `sublinks`. Fails with 0A000 on every other subquery.
 fn replace_sublinks(
     conn: &Connection,
     namespace: NamespaceId,
@@ -401,7 +404,8 @@ fn from_less_value(select: &ast::Select) -> Option<(&Expr, Option<&ast::As>)> {
     }
 }
 
-/// exprType, exprTypmod and exprCollation of a bound expression.
+/// The type, modifier and collation of a bound expression, as PostgreSQL's
+/// exprType, exprTypmod and exprCollation return them.
 fn bound_value_type(expr: &Expr, table: Option<&Table>) -> Option<ast::ValueType> {
     match expr {
         Expr::Typed(typed) => Some(typed.value_type(ast::TypeId(BOOLOID))),
@@ -417,10 +421,10 @@ fn bound_value_type(expr: &Expr, table: Option<&Table>) -> Option<ast::ValueType
     }
 }
 
-/// `deparse_context`, with the text in `buf`.
+/// Port of `deparse_context`. The printed text goes to `buf`.
 struct Printer<'a> {
     conn: &'a Connection,
-    /// Uses the session's search_path.
+    /// Resolves names with the session's search_path.
     typer: Typer,
     /// The table whose columns the expression reads.
     table: Option<&'a Table>,
@@ -621,7 +625,7 @@ impl<'a> Printer<'a> {
                 self.buf.push_str("ARRAY[");
                 self.get_rule_expr_list(&elements.iter().collect::<Vec<_>>(), true)?;
                 self.buf.push(']');
-                // An empty array needs its type to read back.
+                // An empty array needs its type to read back: `ARRAY[]::integer[]`.
                 if elements.is_empty() {
                     let name = self
                         .typer
@@ -795,7 +799,7 @@ impl<'a> Printer<'a> {
             Expr::Binary(_, ast::Operator::And | ast::Operator::Or, _)
             | Expr::Unary(ast::UnaryOperator::Not, _) => {
                 return Ok(match parent {
-                    // AND and NOT bind tighter than AND and OR. OR is simple only below OR.
+                    // Below AND, an AND or a NOT needs no parentheses but an OR does.
                     Expr::Binary(_, ast::Operator::And, _) => {
                         !matches!(node, Expr::Binary(_, ast::Operator::Or, _))
                     }
@@ -1133,7 +1137,7 @@ impl<'a> Printer<'a> {
         let mut needlabel = false;
         match consttype {
             INT4OID => {
-                // A negative integer gets quotes and its type, so it reads as one constant.
+                // A negative integer reads back as one constant only in quotes: `'-1'::integer`.
                 if extval.starts_with('-') {
                     self.buf.push_str(&format!("'{extval}'"));
                     needlabel = true;
@@ -1463,9 +1467,9 @@ fn op_args(node: &Expr) -> Option<&[Expr]> {
     }
 }
 
-/// Parents that make a BoolExpr, test or operator below them simple, because
-/// they separate their parts. A function call does, unless it prints as a cast
-/// or with SQL keywords.
+/// True when `parent` separates its arguments, so that an AND, a test or an operator
+/// below it needs no parentheses. Example: `f(a AND b)`. A function call that prints
+/// as a cast or with SQL keywords does not separate its arguments.
 fn separates_its_parts(parent: &Expr) -> bool {
     let Expr::Typed(typed) = parent else {
         return false;

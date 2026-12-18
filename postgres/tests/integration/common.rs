@@ -186,7 +186,7 @@ impl TempDatabaseBuilder {
     }
 }
 
-/// The rows of `stmt` as the client of the server gets them (the type's output text), or
+/// The rows of `stmt` as a client of the server receives them (the type's output text), or
 /// None for NULL. The embedded API returns stored values, which differ for arrays or jsonb.
 #[allow(dead_code)]
 pub(crate) fn output_texts(stmt: &mut turso_pg::Statement) -> Vec<Vec<Option<String>>> {
@@ -205,7 +205,7 @@ pub(crate) fn output_texts(stmt: &mut turso_pg::Statement) -> Vec<Vec<Option<Str
         .collect()
 }
 
-/// The rows of `sql` on `conn`, as [`output_texts`] gives them.
+/// The rows of `sql` on `conn`, as [`output_texts`] returns them.
 #[allow(dead_code)]
 pub(crate) fn query_output_texts(conn: &Connection, sql: &str) -> Vec<Vec<Option<String>>> {
     output_texts(&mut conn.prepare(sql).unwrap())

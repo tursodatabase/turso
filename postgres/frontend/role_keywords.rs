@@ -63,7 +63,7 @@ pub(crate) fn restore_in_stmt(stmt: &mut ast::Stmt) -> Result<()> {
             Ok(())
         }
         // The frontend refuses a role keyword in an index, because the
-        // keyword is not immutable. Policy conditions are PostgreSQL text, which our parser reads.
+        // keyword is not immutable. Policy conditions are PostgreSQL text.
         ast::Stmt::CreateIndex { .. } | ast::Stmt::CreatePolicy { .. } => Ok(()),
         // The text of a function is PostgreSQL text, which the PostgreSQL
         // parser reads.

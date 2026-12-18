@@ -44,9 +44,9 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
                     "aggregate functions are not allowed in JOIN conditions".to_string()
                 }
                 Some(clause) => format!("aggregate functions are not allowed in {clause}"),
-                // FIXME(pg-typer-hooks): core does not name INSERT's VALUES clause, which
-                // PostgreSQL calls "VALUES". Each clause that binds an expression must name
-                // itself.
+                // FIXME(pg-typer-hooks): for `INSERT INTO t VALUES (count(*))` PostgreSQL says
+                // "not allowed in VALUES". Core does not name that clause. Each clause that binds
+                // an expression must name itself.
                 None => "aggregate functions are not allowed here".to_string(),
             };
             sqlstate_error(ERRCODE_GROUPING_ERROR, message, None)
@@ -56,8 +56,8 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
             "aggregate function calls cannot be nested",
             None,
         ),
-        // FIXME(pg-composite): PostgreSQL reads a table name as the whole row, and `t.*` too. The
-        // engine has no row value for typed dialects.
+        // FIXME(pg-composite): PostgreSQL reads `t` in `SELECT t FROM t` as the whole row, and
+        // `t.*` too. Core has no row value for typed dialects.
         Refusal::MissingColumn {
             row_of_table: Some(table),
             ..

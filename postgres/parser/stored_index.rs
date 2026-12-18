@@ -1,5 +1,6 @@
 //! The stored text of an index with an expression key or a predicate: its PostgreSQL
-//! `CREATE INDEX` statement, with the engine names of the index and its table.
+//! `CREATE INDEX` statement, with core's names of the index and its table, such as
+//! `__turso_ns2200_t`.
 
 use pg_query::protobuf::{IndexStmt, RangeVar, ScanToken};
 use pg_query::NodeEnum;
@@ -25,7 +26,7 @@ pub fn name_stored_index(sql: &str, index: &str, table: &str) -> Result<String, 
     ))
 }
 
-/// Parses the stored text of an index, without truncating the engine names in it.
+/// Parses the stored text of an index, without truncating core's names in it.
 pub fn parse_stored_index(sql: &str) -> Result<ParseResult, ParseError> {
     let mut parsed = parse(sql)?;
     let name = index_name_token(sql, index_statement(&parsed, sql)?)?;
@@ -109,7 +110,7 @@ pub fn rename_column_in_stored_index(
     (index != before).then(|| print_index(index)).transpose()
 }
 
-/// The table of `index`, when its engine name is `name`.
+/// The table of `index`, when core's name for it is `name`.
 fn table_named<'a>(index: &'a mut IndexStmt, name: &str) -> Option<&'a mut RangeVar> {
     index
         .relation
@@ -201,7 +202,7 @@ fn index_name_token(sql: &str, statement: &IndexStmt) -> Result<ScanToken, Parse
 mod tests {
     use super::*;
 
-    /// An engine name longer than the 63 bytes that pg_query keeps of an identifier.
+    /// A core name longer than the 63 bytes that pg_query keeps of an identifier.
     fn long_name(name: &str) -> String {
         format!("__turso_ns2200_{name}_{}", "x".repeat(60))
     }

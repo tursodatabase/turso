@@ -17,7 +17,7 @@ pub(super) fn typed(node: Typed) -> Expr {
     Expr::Typed(Box::new(node))
 }
 
-/// A type and typmod in the AST's form.
+/// Returns the AST's [DialectType] for a type oid and typmod.
 pub(super) fn dialect_type(typid: Oid, typmod: i32) -> DialectType {
     DialectType {
         id: TypeId(typid),
@@ -75,7 +75,7 @@ pub(super) fn is_param(expr: &Expr) -> bool {
 /// The `exprType` error for a node that has no type.
 pub(super) fn unrecognized(expr: &Expr) -> Error {
     // FIXME(pg-typed-call): window and set-returning calls have no typed node. They stay
-    // engine call nodes, which have no type.
+    // core's untyped call nodes. A typed node for these calls would replace this 0A000 error.
     if matches!(
         expr,
         Expr::FunctionCall { .. } | Expr::FunctionCallStar { .. }
@@ -89,8 +89,8 @@ pub(super) fn unrecognized(expr: &Expr) -> Error {
 }
 
 /// Port of `expression_returns_set`.
-// FIXME(pg-typed-call): no typed node returns a set. Set-returning calls stay engine
-// call nodes, and `make_op` refuses set-returning operators. So this is always false.
+// FIXME(pg-typed-call): no typed node returns a set. Set-returning calls stay core's untyped
+// call nodes, and `make_op` rejects set-returning operators. So this is always false.
 pub(super) fn expression_returns_set(_expr: &Expr) -> bool {
     false
 }
@@ -148,7 +148,7 @@ pub(super) fn expr_type(cx: &dyn ColumnTypes, expr: &Expr) -> Result<Oid> {
     })
 }
 
-/// Port of `exprTypmod`. -1 when there is none.
+/// Port of `exprTypmod`. Returns -1 when there is none.
 pub(super) fn expr_typmod(cx: &dyn ColumnTypes, expr: &Expr) -> Result<i32> {
     Ok(match expr {
         Expr::Column { table, column, .. } => cx.column_type(*table, *column).ty.modifier.0,

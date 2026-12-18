@@ -94,7 +94,7 @@ pub(crate) use session::{EnumLabel, EnumType, FixedSession, ProcDescription, Ses
 pub(crate) type PgFunction = fn(&Call<'_>) -> Result<Value>;
 
 /// A port of a C function that returns a set: all rows of one call, in order.
-/// The engine reads only the rows that it needs.
+/// Core reads only the rows that it needs.
 pub(crate) type PgSetFunction = fn(&Call<'_>) -> Result<Rows>;
 
 type Rows = Box<dyn Iterator<Item = Result<Vec<Value>>> + Send>;

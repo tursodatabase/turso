@@ -1,7 +1,7 @@
 // Translated from PostgreSQL 18.4, src/backend/parser/parse_func.c and src/backend/parser/parse_agg.c. See licenses/postgres-license.md.
 
 //! Port of parse_func.c and parse_agg.c: picks the pg_proc row of a call from its argument
-//! types, and builds the node that runs it.
+//! types, and builds the node that runs it. Example: `length('abc')` resolves to `length(text)`.
 
 use turso_ast::typed::{CallKind, CallResolution, CallTarget};
 use turso_ast::{
@@ -28,7 +28,7 @@ pub(super) enum FuncDetailCode {
     Procedure,
     Aggregate,
     WindowFunc,
-    /// The name is a type name, so the call is a cast.
+    /// The name is a type name, so the call is a cast. Example: `int4('7')` is `'7'::int4`.
     Coercion,
 }
 
@@ -84,7 +84,9 @@ impl Typer {
         Ok(candidates)
     }
 
-    /// Port of `func_select_candidate`. None when no rule picks one.
+    /// Port of `func_select_candidate`. Returns None when no rule picks one.
+    /// Example: `length('abc')` matches length(text), length(bytea) and others. The untyped
+    /// argument prefers the string category, and text is its preferred type.
     pub(super) fn func_select_candidate(
         &self,
         input_typeids: &[Oid],
@@ -347,7 +349,7 @@ impl Typer {
         })
     }
 
-    /// Port of `FuncNameAsType`. 0 when the name is not a non-composite type.
+    /// Port of `FuncNameAsType`. Returns 0 when the name is not a type or is a composite type.
     fn func_name_as_type(&self, funcname: QualifiedName<'_>) -> Result<Oid> {
         let typtup = match funcname.schema {
             Some(schema) => {
@@ -433,7 +435,7 @@ fn too_many_arguments() -> Error {
 /// The parts of a call that `ParseFuncOrColumn` reads.
 struct CallParts<'a> {
     funcname: &'a str,
-    /// Typed. The WITHIN GROUP arguments follow the direct arguments.
+    /// The typed arguments. The WITHIN GROUP arguments follow the direct arguments.
     fargs: Vec<Expr>,
     agg_star: bool,
     agg_distinct: bool,
@@ -954,7 +956,7 @@ impl Parse<'_> {
         let _ = func_variadic;
 
         if !defaults.is_empty() {
-            // PostgreSQL's planner adds the defaults to the call. The engine has no such step,
+            // PostgreSQL's planner adds the defaults to the call. Core has no such step,
             // so the node gets them here.
             if fdresult != FuncDetailCode::Normal
                 || actual_arg_types[nargs..] != declared_arg_types[nargs..]
@@ -970,7 +972,7 @@ impl Parse<'_> {
 
         let kind = if fdresult == FuncDetailCode::Normal {
             if detail.retset {
-                // The engine checks where the call is (check_srf_call_placement).
+                // Core checks where the call is (check_srf_call_placement).
                 CallKind::SetReturning
             } else {
                 CallKind::Scalar
@@ -1125,7 +1127,7 @@ impl Parse<'_> {
         Ok(())
     }
 
-    /// The last `ndargs` defaults of `funcid`, each of its argument's declared type.
+    /// Returns the last `ndargs` defaults of `funcid`, each cast to its argument's declared type.
     // FIXME(pg-catalog): the catalog stores defaults as SQL text and the typer has no
     // parser, so this reads constants only. All pg_catalog defaults are constants.
     fn function_defaults(&mut self, funcid: Oid, ndargs: usize) -> Result<Vec<Expr>> {
@@ -1162,7 +1164,7 @@ impl Parse<'_> {
 }
 
 /// Parses a `, `-separated list of NULL, true, false, numbers and quoted strings.
-/// None for any other text.
+/// Returns None for any other text.
 fn constant_list(text: &str) -> Option<Vec<ast::Literal>> {
     let mut literals = Vec::new();
     let mut rest = text.trim();

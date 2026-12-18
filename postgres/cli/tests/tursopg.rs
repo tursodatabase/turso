@@ -1673,7 +1673,7 @@ fn numeric_prefix(s: &str) -> &str {
     &s[..end]
 }
 
-/// `server_version` and version() both give the catalog's version.
+/// `server_version` and version() both return the catalog's version.
 #[test]
 fn wire_server_version_parameter_matches_version_function() {
     with_pg_client(|c| {
@@ -1725,7 +1725,7 @@ fn wire_integer_arithmetic_reports_int4() {
     });
 }
 
-/// Integer and numeric arithmetic gives numeric, as in PostgreSQL 18.7.
+/// Integer and numeric arithmetic returns numeric, as in PostgreSQL 18.7.
 #[test]
 fn wire_mixed_arithmetic_widens_to_numeric() {
     with_pg_client(|c| {

@@ -14,10 +14,12 @@ use crate::typing::nodes::{
 use crate::typing::oids::*;
 use crate::typing::typer::{Parse, Typer};
 
-/// Port of `CoercionContext`. A later context allows every cast that an earlier one allows.
+/// Port of `CoercionContext`: where a cast is inserted. A later context allows every cast that
+/// an earlier one allows. Example: int8 to int4 is an assignment cast, so `INSERT` of `8::int8`
+/// into an int4 column works, but `repeat('a', 2::int8)` fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum CoercionContext {
-    /// A conversion that nobody wrote.
+    /// A cast that the query does not write. Example: int4 to numeric in `SELECT 1 + 1.5`.
     Implicit,
     Assignment,
     /// A written cast: `CAST(x AS t)` or `x::t`.
@@ -35,17 +37,18 @@ enum CategoryMismatch<'a> {
     Arguments,
 }
 
-/// Port of `CoercionPathType`.
+/// Port of `CoercionPathType`: how a value is converted from one type to another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CoercionPath {
     None,
-    /// A call of the cast function with this oid.
+    /// Calls the cast function with this pg_proc oid. Example: `1::numeric` calls `numeric(int4)`.
     Func(Oid),
-    /// The two types store the same values.
+    /// Changes only the type, not the value. Example: varchar to text.
     RelabelType,
-    /// A conversion of each element of an array.
+    /// Converts each element of an array. Example: `ARRAY[1, 2]::numeric[]`.
     ArrayCoerce,
-    /// The source's output function, then the target's input function.
+    /// Prints the value with the source's output function and reads the text with the target's
+    /// input function. Example: `'1'::text::int4`, which has no pg_cast row.
     CoerceViaIo,
 }
 
@@ -229,7 +232,7 @@ impl Parse<'_> {
                     false,
                 );
             }
-            // Binary-compatible. A RelabelType still shows the new type.
+            // Binary-coercible, such as varchar to text. A RelabelType still carries the new type.
             if base_type_id != target_type_id {
                 return self.coerce_to_domain(
                     node,
@@ -270,7 +273,8 @@ impl Parse<'_> {
         )))
     }
 
-    /// The `coerce_type` branch for an untyped constant: the target's input function reads it.
+    /// Converts an untyped constant with the target type's input function.
+    /// Example: in `SELECT 1 = '1'`, the literal `'1'` becomes the int4 constant 1.
     fn coerce_unknown_const(
         &mut self,
         node: Expr,
@@ -362,7 +366,8 @@ impl Parse<'_> {
         }))
     }
 
-    /// Port of `coerce_type_typmod`.
+    /// Port of `coerce_type_typmod`: applies a typmod with the type's length cast.
+    /// Example: `'abc'::varchar(2)` returns `ab`.
     fn coerce_type_typmod(
         &mut self,
         mut node: Expr,
@@ -469,7 +474,7 @@ impl Parse<'_> {
                     .ok_or_else(|| {
                         Error::internal("failed to coerce array element type as expected")
                     })?;
-                // The element conversion can give a different typmod than the one asked for.
+                // The element conversion can return a different typmod than the one asked for.
                 let result_typmod = self.expr_typmod(&elemexpr)?;
                 Ok(typed(Typed::ArrayCoerce {
                     arg: node,
@@ -500,6 +505,8 @@ impl Parse<'_> {
     }
 
     /// Port of `coerce_to_boolean`. `construct_name` names the construct in the error.
+    /// Example: PostgreSQL has no truthy values. `WHERE 't'` is cast to boolean and `WHERE 1`
+    /// fails with "argument of WHERE must be type boolean".
     pub(super) fn coerce_to_boolean(&mut self, node: Expr, construct_name: &str) -> Result<Expr> {
         let input_type_id = self.expr_type(&node)?;
         let mut node = node;
@@ -645,7 +652,7 @@ impl Parse<'_> {
 }
 
 impl Typer {
-    /// Port of `can_coerce_type`.
+    /// Port of `can_coerce_type`: true when each input type converts to its target in `ccontext`.
     pub(crate) fn can_coerce_type(
         &self,
         input_typeids: &[Oid],
@@ -693,8 +700,9 @@ impl Typer {
         Ok(true)
     }
 
-    /// Port of `select_common_type`: the type of a UNION, CASE or similar construct.
-    /// With `context` None, inputs of different categories give 0 and no error.
+    /// Port of `select_common_type`: returns the type of a UNION, CASE or similar construct.
+    /// With `context` None, inputs of different categories return 0 and no error.
+    /// Example: `CASE WHEN true THEN 1 ELSE 2.5 END` is numeric.
     pub(super) fn select_common_type(&self, types: &[Oid], context: Option<&str>) -> Result<Oid> {
         let mismatch = match context {
             Some(context) => CategoryMismatch::Construct(context),
@@ -758,7 +766,7 @@ impl Typer {
                 pispreferred = nispreferred;
             }
         }
-        // All inputs are untyped: use text, as for a string.
+        // All inputs are untyped: use text. Example: `SELECT 'a' UNION SELECT 'b'` is text.
         if ptype == UNKNOWNOID {
             ptype = TEXTOID;
         }
@@ -990,6 +998,7 @@ impl Typer {
 
     /// Port of `enforce_generic_type_consistency` with `allow_poly` false.
     /// Replaces each polymorphic entry of `declared_arg_types` and returns the result type.
+    /// Example: `array_append(ARRAY[1], 2)` resolves anyarray to int4[].
     pub(super) fn enforce_generic_type_consistency(
         &self,
         actual_arg_types: &[Oid],
@@ -1505,7 +1514,7 @@ impl Typer {
         Ok((category == typcategory || category == TYPCATEGORY_INVALID) && typispreferred)
     }
 
-    /// Port of `IsBinaryCoercible`: no conversion at run time is needed.
+    /// Port of `IsBinaryCoercible`: true when no conversion runs. Example: varchar to text.
     pub(crate) fn is_binary_coercible(&self, srctype: Oid, targettype: Oid) -> Result<bool> {
         Ok(self.is_binary_coercible_with_cast(srctype, targettype)?.0)
     }
@@ -1547,7 +1556,7 @@ impl Typer {
         })
     }
 
-    /// Port of `find_coercion_pathway`.
+    /// Port of `find_coercion_pathway`: returns how to convert the source type to the target.
     pub(super) fn find_coercion_pathway(
         &self,
         target_type_id: Oid,

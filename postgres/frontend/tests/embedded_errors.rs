@@ -224,8 +224,8 @@ fn foreign_key_of_an_array_and_a_scalar_names_the_types_in_the_detail() {
     );
 }
 
-/// Covers CREATE TABLE with UNIQUE or PRIMARY KEY, CREATE INDEX and ADD CONSTRAINT. jsonb and
-/// array comparisons can fail, and other types are not in `comparison_cannot_fail`.
+/// CREATE TABLE with UNIQUE or PRIMARY KEY, CREATE INDEX and ADD CONSTRAINT each refuse a key
+/// whose comparison can fail (jsonb, arrays) or whose type is not in `comparison_cannot_fail`.
 #[test]
 fn a_key_that_the_index_cannot_keep_is_refused_by_the_statement_that_defines_it() {
     let (_io, conn) = pg_connection();
@@ -2108,7 +2108,7 @@ fn copy_text_encoding_returns_one_record_per_row() {
         )
         .unwrap();
     update.run_ignore_rows().unwrap();
-    // PostgreSQL has no PRAGMA, so call the engine's checkpoint directly.
+    // PostgreSQL has no PRAGMA, so call core's checkpoint directly.
     conn.inner()
         .checkpoint(turso_core::CheckpointMode::Truncate {
             upper_bound_inclusive: None,
@@ -3880,8 +3880,8 @@ fn grammar_errors_have_the_message_and_sqlstate_of_postgres() {
     }
 }
 
-/// The engine reserves the sqlite_ and __turso_ prefixes. PostgreSQL accepts them, so we
-/// refuse them with feature_not_supported.
+/// Core reserves the sqlite_ and __turso_ prefixes. PostgreSQL accepts them, so tursopg
+/// fails with 0A000.
 #[test]
 fn engine_name_prefixes_are_not_supported() {
     let (_io, conn) = pg_connection();

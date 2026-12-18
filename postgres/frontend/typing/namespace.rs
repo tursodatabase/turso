@@ -1,6 +1,7 @@
 // Translated from PostgreSQL 18.4, src/backend/catalog/namespace.c. See licenses/postgres-license.md.
 
-//! Port of namespace.c: finds the catalog rows that a name finds, with or without a schema.
+//! Port of namespace.c: looks up the pg_proc, pg_operator, pg_type and pg_collation rows of a
+//! name, with or without a schema.
 
 use turso_pg_catalog::errcodes;
 
@@ -17,7 +18,8 @@ pub(crate) struct SearchPath(Vec<Oid>);
 
 impl SearchPath {
     /// Builds the path from the `search_path` setting. Puts pg_catalog first when the
-    /// setting does not name it, as PostgreSQL does.
+    /// setting does not name it, as PostgreSQL does. Example: with `search_path = app`,
+    /// `lower('A')` calls `pg_catalog.lower` even when `app.lower(text)` exists.
     pub(crate) fn new(schemas: &[Oid]) -> Self {
         let mut path = Vec::with_capacity(schemas.len() + 1);
         if !schemas.contains(&PG_CATALOG_NAMESPACE) {
@@ -58,7 +60,7 @@ impl std::fmt::Display for QualifiedName<'_> {
     }
 }
 
-/// A function or operator that a name can be (`_FuncCandidateList`).
+/// A pg_proc or pg_operator row that a name can resolve to (`_FuncCandidateList`).
 /// The AST has no named arguments, so there is no `argnumbers`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Candidate {
@@ -202,8 +204,8 @@ pub(super) fn funcname_get_candidates(
             });
             if let Some(previous) = previous {
                 let previous_result = &mut result[previous];
-                // Prefer the earlier schema, then the non-variadic one. Two that defaults make
-                // equal are ambiguous.
+                // Prefer the earlier schema, then the non-variadic one. Two candidates that
+                // become equal through default arguments are ambiguous.
                 let preference = if pathpos != previous_result.pathpos {
                     pathpos.cmp(&previous_result.pathpos)
                 } else if variadic && previous_result.nvargs == 0 {
@@ -232,7 +234,7 @@ pub(super) fn funcname_get_candidates(
 
 impl crate::typing::typer::Typer {
     /// `FuncnameGetCandidates` for a qualified or unqualified name. `nargs` None matches any
-    /// count. With `missing_ok`, a missing schema gives no candidates.
+    /// count. With `missing_ok`, a missing schema returns no candidates.
     pub(crate) fn funcname_get_candidates(
         &self,
         schema: Option<&str>,
@@ -266,7 +268,7 @@ impl crate::typing::typer::Typer {
             .collect())
     }
 
-    /// The candidates of a call with `nargs` arguments, as func_get_detail asks for them.
+    /// The candidates of a call with `nargs` arguments, in the form that func_get_detail uses.
     /// Each is the argument types for the call, and whether it expands VARIADIC.
     pub(crate) fn call_candidates(
         &self,
