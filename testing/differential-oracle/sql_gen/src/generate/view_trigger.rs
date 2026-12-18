@@ -75,7 +75,7 @@ pub(super) fn generate_view_trigger<C: Capabilities>(
             .map_or(TriggerEventKind::Insert, |i| events[i].0)
     };
     let names: Vec<String> = view.columns.iter().map(|c| c.name.clone()).collect();
-    let trigger_event = match event {
+    let mut trigger_event = match event {
         TriggerEventKind::Insert => TriggerEvent::Insert,
         TriggerEventKind::Delete => TriggerEvent::Delete,
         TriggerEventKind::Update => {
@@ -112,13 +112,38 @@ pub(super) fn generate_view_trigger<C: Capabilities>(
         event,
         database,
     };
-    let when_clause = ctx
+    let mut when_clause = ctx
         .gen_bool_with_prob(config.when_probability)
         .then(|| row_condition(generator, ctx, &body_scope));
     let count = ctx.gen_range_inclusive(config.min_body_statements, config.max_body_statements);
-    let body = (0..count)
+    let mut body: Vec<TriggerStmt> = (0..count)
         .map(|_| body_statement(generator, ctx, &body_scope))
         .collect();
+    // Sometimes the body also writes the view itself, which fires the
+    // trigger again when PRAGMA recursive_triggers is ON.
+    if config.recursive_probability > 0.0
+        && ctx.gen_bool_with_prob(config.recursive_probability / 2.0)
+        && let Some((bound, write)) = write_self(generator, ctx, &body_scope)
+    {
+        // An UPDATE OF trigger fires again only for an UPDATE of one of its
+        // columns.
+        if let (TriggerEvent::Update(columns), TriggerStmt::Update(update)) =
+            (&mut trigger_event, &write)
+        {
+            let counter = &update.sets[0].0;
+            if !columns.is_empty() && !columns.contains(counter) {
+                columns.push(counter.clone());
+            }
+        }
+        when_clause = Some(match when_clause {
+            Some(when) if event != TriggerEventKind::Delete => {
+                Expr::binary_op(ctx, bound, BinOp::And, when)
+            }
+            Some(when) => when,
+            None => bound,
+        });
+        body.push(write);
+    }
     // A trigger that is not TEMP is in the database of its view, which the
     // name of a trigger of `aux` must say.
     let name = format!(
@@ -140,6 +165,99 @@ pub(super) fn generate_view_trigger<C: Capabilities>(
         if_not_exists: ctx.gen_bool_with_prob(config.if_not_exists_probability),
         temporary,
     }
+}
+
+/// A write of the view of the trigger by its own body, with the bound that
+/// ends the chain of firings that it starts: `row.c BETWEEN lo AND hi`,
+/// where the write gives `c`, a numeric column of the view, the value
+/// `row.c + 1`. A DELETE deletes the row whose `c` is one more, so the
+/// rows of the view bound it. `None` when the view has no numeric column.
+fn write_self<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+    scope: &BodyScope,
+) -> Option<(Expr, TriggerStmt)> {
+    let view = scope.view;
+    let numeric: Vec<usize> = (0..view.columns.len())
+        .filter(|&i| {
+            matches!(
+                view.columns[i].data_type,
+                DataType::Integer | DataType::Real | DataType::Numeric
+            )
+        })
+        .collect();
+    let counter = view.columns[*ctx.choose(&numeric)?].name.clone();
+    let row = match scope.event {
+        TriggerEventKind::Insert | TriggerEventKind::Update => "NEW",
+        TriggerEventKind::Delete => "OLD",
+    };
+    let max_key = generator.policy().foreign_key_config.max_key_value.max(8);
+    let low = ctx.gen_i64_range(0, max_key);
+    let high = low + ctx.gen_i64_range(1, 4);
+    let value = row_value(ctx, row, &counter);
+    let low = Expr::literal(ctx, Literal::Integer(low));
+    let high = Expr::literal(ctx, Literal::Integer(high));
+    let bound = Expr::between(ctx, value, low, high, false);
+    let next = {
+        let value = row_value(ctx, row, &counter);
+        let one = Expr::literal(ctx, Literal::Integer(1));
+        Expr::binary_op(ctx, value, BinOp::Add, one)
+    };
+    let write = match scope.event {
+        TriggerEventKind::Insert => {
+            let mut columns = vec![counter.clone()];
+            let mut values = vec![next];
+            for column in &view.columns {
+                if column.name != counter && ctx.gen_bool() {
+                    columns.push(column.name.clone());
+                    values.push(row_value(ctx, "NEW", &column.name));
+                }
+            }
+            TriggerStmt::Insert(InsertStmt {
+                with_clause: None,
+                table: view.name.clone(),
+                columns,
+                values: vec![values],
+                select: None,
+                conflict: None,
+                upsert: None,
+                returning: None,
+            })
+        }
+        TriggerEventKind::Update => {
+            let key = ctx
+                .choose(&view.columns)
+                .expect("a view has columns")
+                .name
+                .clone();
+            let left = Expr::column_ref(ctx, None, key.clone());
+            let right = row_value(ctx, "OLD", &key);
+            let filter = Expr::binary_op(ctx, left, BinOp::Is, right);
+            TriggerStmt::Update(UpdateStmt {
+                with_clause: None,
+                table: view.name.clone(),
+                alias: None,
+                sets: vec![(counter, next)],
+                from: None,
+                joins: Vec::new(),
+                where_clause: Some(filter),
+                conflict: None,
+                returning: None,
+                not_indexed: false,
+            })
+        }
+        TriggerEventKind::Delete => {
+            let left = Expr::column_ref(ctx, None, counter);
+            let filter = Expr::binary_op(ctx, left, BinOp::Eq, next);
+            TriggerStmt::Delete(DeleteStmt {
+                with_clause: None,
+                table: view.name.clone(),
+                where_clause: Some(filter),
+                returning: None,
+            })
+        }
+    };
+    Some((bound, write))
 }
 
 /// What the body of a trigger on a view can use.
@@ -707,7 +825,7 @@ fn log_insert<C: Capabilities>(
 /// Give a value to each column of `table` that needs one and is not in
 /// `columns`: a NOT NULL column without a default, and a primary key that is
 /// not the rowid.
-fn add_required_values<C: Capabilities>(
+pub(super) fn add_required_values<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
     table: &Table,
@@ -906,5 +1024,26 @@ mod tests {
             .filter(|t| matches!(t.event, TriggerEvent::Insert))
             .count();
         assert!(inserts < 60, "{inserts} of 300 triggers are for INSERT");
+    }
+
+    #[test]
+    fn a_self_writing_trigger_is_bounded() {
+        let mut policy = Policy::default();
+        policy.trigger_config.recursive_probability = 1.0;
+        let mut self_writes = 0;
+        for trigger in triggers(schema_with_view(None), policy) {
+            let writes_self = trigger.body.iter().any(|stmt| match stmt {
+                TriggerStmt::Insert(s) => s.table == "v",
+                TriggerStmt::Update(s) => s.table == "v",
+                TriggerStmt::Delete(s) => s.table == "v",
+                TriggerStmt::Select(_) => false,
+            });
+            if writes_self && !matches!(trigger.event, TriggerEvent::Delete) {
+                let when = trigger.when_clause.as_ref().expect("a bound").to_string();
+                assert!(when.contains(" BETWEEN "), "{trigger}");
+                self_writes += 1;
+            }
+        }
+        assert!(self_writes > 50, "{self_writes}");
     }
 }

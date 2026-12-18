@@ -23,6 +23,9 @@ use crate::generate::foreign_key::{
 use crate::generate::literal::{
     PgValueLimit, generate_integer, generate_literal, generate_pg_literal,
 };
+use crate::generate::recursive_trigger::{
+    generate_pragma_recursive_triggers, generate_recursive_trigger,
+};
 use crate::generate::select::{generate_select, generate_with_clause};
 use crate::generate::typed::{
     PG_TYPES, generate_typed_expr, pg_limited_type_names, pg_type_name, stored_literal_table_key,
@@ -76,6 +79,7 @@ fn build_stmt_candidates<C: Capabilities>(
     let valid_candidates: Vec<StmtKind> = filter_by_schema_validity(generator, weighted_candidates)
         .filter(|kind| is_stmt_valid_for_dialect(*kind, dialect))
         .filter(|kind| is_stmt_valid_for_transaction(*kind, ctx.transaction(), dialect))
+        .filter(|kind| !shows_avoided_gap(*kind, generator.policy()))
         .collect();
 
     if valid_candidates.is_empty() {
@@ -86,6 +90,13 @@ fn build_stmt_candidates<C: Capabilities>(
     }
 
     Ok(valid_candidates)
+}
+
+/// Whether every statement of `kind` shows a known gap that `policy`
+/// avoids: in MVCC runs the change counters differ
+/// ([`KnownGap::MvccCountsCreateTableAsChange`]).
+fn shows_avoided_gap(kind: StmtKind, policy: &Policy) -> bool {
+    kind == StmtKind::ChangeCounters && policy.avoids(KnownGap::MvccCountsCreateTableAsChange)
 }
 
 /// Collect statement kinds allowed by the capability type parameter.
@@ -122,6 +133,10 @@ fn collect_capability_allowed_stmts<C: Capabilities>() -> Vec<StmtKind> {
     if C::PRAGMA {
         candidates.push(StmtKind::PragmaForeignKeyList);
         candidates.push(StmtKind::PragmaDeferForeignKeys);
+        candidates.push(StmtKind::PragmaRecursiveTriggers);
+    }
+    if C::SELECT {
+        candidates.push(StmtKind::ChangeCounters);
     }
     if C::BEGIN {
         candidates.push(StmtKind::Begin);
@@ -222,7 +237,8 @@ fn is_stmt_valid_for_schema(
         | StmtKind::Savepoint
         | StmtKind::Release => true,
         // A connection setting, valid with any schema.
-        StmtKind::PragmaDeferForeignKeys => true,
+        StmtKind::PragmaDeferForeignKeys | StmtKind::PragmaRecursiveTriggers => true,
+        StmtKind::ChangeCounters => true,
         // A view reads a table. DROP VIEW IF EXISTS is valid without a view.
         StmtKind::CreateView => has_tables,
         StmtKind::DropView => true,
@@ -256,6 +272,8 @@ fn is_stmt_valid_for_dialect(kind: StmtKind, dialect: Dialect) -> bool {
             | StmtKind::Release => true,
             StmtKind::PragmaForeignKeyList
             | StmtKind::PragmaDeferForeignKeys
+            | StmtKind::PragmaRecursiveTriggers
+            | StmtKind::ChangeCounters
             | StmtKind::CreateTrigger
             | StmtKind::DropTrigger
             | StmtKind::CreateView
@@ -309,6 +327,8 @@ fn dispatch_stmt_generation<C: Capabilities>(
         StmtKind::Rollback => Ok(generate_rollback(generator.policy(), ctx)),
         StmtKind::Savepoint => Ok(Stmt::Savepoint(ctx.transaction_mut().new_savepoint_name())),
         StmtKind::Release => generate_release(ctx),
+        StmtKind::PragmaRecursiveTriggers => Ok(generate_pragma_recursive_triggers(ctx)),
+        StmtKind::ChangeCounters => Ok(generate_change_counters(generator.policy(), ctx)),
         StmtKind::CreateTrigger => generate_create_trigger(generator, ctx),
         StmtKind::DropTrigger => generate_drop_trigger(generator, ctx),
         StmtKind::CreateView => generate_create_view(generator, ctx),
@@ -318,6 +338,19 @@ fn dispatch_stmt_generation<C: Capabilities>(
         StmtKind::Reindex => todo!("REINDEX generation"),
         StmtKind::Analyze => todo!("ANALYZE generation"),
     }
+}
+
+/// Generate `SELECT changes(), total_changes(), last_insert_rowid()`.
+/// `last_insert_rowid()` is left out while the policy avoids
+/// [`KnownGap::MvccAssignsOtherRowids`]: in MVCC mode, Turso chooses other
+/// rowids than SQLite.
+fn generate_change_counters(policy: &Policy, ctx: &mut Context) -> Stmt {
+    let gap = KnownGap::MvccAssignsOtherRowids;
+    let last_insert_rowid = !policy.avoids(gap);
+    if !last_insert_rowid {
+        ctx.record_avoided_gap(gap);
+    }
+    Stmt::ChangeCounters { last_insert_rowid }
 }
 
 /// Generate `ROLLBACK`, or, when a savepoint is open, `ROLLBACK TO` one of the
@@ -1988,6 +2021,9 @@ pub fn generate_create_trigger<C: Capabilities>(
     if let Some(trigger) = generate_key_table_trigger(generator, ctx) {
         return Ok(Stmt::CreateTrigger(trigger));
     }
+    if let Some(trigger) = generate_recursive_trigger(generator, ctx) {
+        return Ok(Stmt::CreateTrigger(trigger));
+    }
     let trigger_config = &generator.policy().trigger_config;
     let ident_config = &generator.policy().identifier_config;
 
@@ -2279,6 +2315,18 @@ fn generate_drop_trigger<C: Capabilities>(
 ) -> Result<Stmt, GenError> {
     let trigger_config = &generator.policy().trigger_config;
     let ident_config = &generator.policy().identifier_config;
+
+    let triggers = &generator.schema().triggers;
+    if trigger_config.drop_existing_probability > 0.0
+        && !triggers.is_empty()
+        && ctx.gen_bool_with_prob(trigger_config.drop_existing_probability)
+    {
+        let trigger = ctx.choose(triggers).expect("not empty");
+        return Ok(Stmt::DropTrigger(DropTriggerStmt {
+            name: trigger.qualified_name(),
+            if_exists: ctx.gen_bool_with_prob(trigger_config.if_exists_probability),
+        }));
+    }
 
     // Generate a plausible trigger name
     let table = ctx.choose(&generator.schema().tables);

@@ -29,6 +29,14 @@ pub enum Stmt {
     PragmaForeignKeyList(PragmaForeignKeyListStmt),
     /// `PRAGMA defer_foreign_keys`: read the flag (`None`) or set it.
     PragmaDeferForeignKeys(Option<bool>),
+    /// `PRAGMA recursive_triggers`: read the flag (`None`) or set it.
+    PragmaRecursiveTriggers(Option<bool>),
+    /// `SELECT changes(), total_changes()`, with `last_insert_rowid()` when
+    /// `last_insert_rowid` is true: the counters of the connection, which
+    /// writes and their triggers change.
+    ChangeCounters {
+        last_insert_rowid: bool,
+    },
     CreateTrigger(CreateTriggerStmt),
     DropTrigger(DropTriggerStmt),
     Begin,
@@ -62,6 +70,18 @@ impl fmt::Display for Stmt {
             Stmt::PragmaDeferForeignKeys(Some(on)) => {
                 let value = if *on { "ON" } else { "OFF" };
                 write!(f, "PRAGMA defer_foreign_keys = {value}")
+            }
+            Stmt::PragmaRecursiveTriggers(None) => write!(f, "PRAGMA recursive_triggers"),
+            Stmt::PragmaRecursiveTriggers(Some(on)) => {
+                let value = if *on { "ON" } else { "OFF" };
+                write!(f, "PRAGMA recursive_triggers = {value}")
+            }
+            Stmt::ChangeCounters { last_insert_rowid } => {
+                write!(f, "SELECT changes(), total_changes()")?;
+                if *last_insert_rowid {
+                    write!(f, ", last_insert_rowid()")?;
+                }
+                Ok(())
             }
             Stmt::CreateTrigger(s) => write!(f, "{s}"),
             Stmt::DropTrigger(s) => write!(f, "{s}"),
@@ -103,6 +123,8 @@ impl Stmt {
             | Stmt::DropIndex(_)
             | Stmt::PragmaForeignKeyList(_)
             | Stmt::PragmaDeferForeignKeys(_)
+            | Stmt::PragmaRecursiveTriggers(_)
+            | Stmt::ChangeCounters { .. }
             | Stmt::CreateTrigger(_)
             | Stmt::DropTrigger(_)
             | Stmt::Begin
@@ -145,6 +167,8 @@ impl Stmt {
             | Stmt::DropIndex(_)
             | Stmt::PragmaForeignKeyList(_)
             | Stmt::PragmaDeferForeignKeys(_)
+            | Stmt::PragmaRecursiveTriggers(_)
+            | Stmt::ChangeCounters { .. }
             | Stmt::CreateTrigger(_)
             | Stmt::DropTrigger(_)
             | Stmt::Begin
@@ -2534,8 +2558,8 @@ impl fmt::Display for CastExpr {
 #[derive(Debug, Clone)]
 pub struct BetweenExpr {
     expr: Expr,
-    low: Expr,
-    high: Expr,
+    pub(crate) low: Expr,
+    pub(crate) high: Expr,
     negated: bool,
 }
 

@@ -22,6 +22,7 @@ mod fk_shapes;
 mod fk_trigger;
 mod foreign_key;
 mod literal;
+mod recursive_trigger;
 pub(crate) mod select;
 pub mod stmt;
 pub mod typed;

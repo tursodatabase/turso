@@ -529,6 +529,11 @@ pub struct StmtWeights {
     /// `PRAGMA defer_foreign_keys`, read or set. Zero by default; foreign key
     /// mode (`Policy::with_foreign_keys`) gives it a weight.
     pub pragma_defer_foreign_keys: u32,
+    /// `PRAGMA recursive_triggers`, read or set. Zero by default.
+    pub pragma_recursive_triggers: u32,
+    /// `SELECT changes(), total_changes(), last_insert_rowid()`. Zero by
+    /// default.
+    pub change_counters: u32,
     pub create_trigger: u32,
     pub drop_trigger: u32,
     /// CREATE VIEW. Zero by default.
@@ -566,6 +571,8 @@ impl Default for StmtWeights {
             drop_index: 1,
             pragma_foreign_key_list: 1,
             pragma_defer_foreign_keys: 0,
+            pragma_recursive_triggers: 0,
+            change_counters: 0,
             create_trigger: 1,
             drop_trigger: 1,
             create_view: 0,
@@ -620,6 +627,8 @@ impl StmtWeights {
             drop_index: 0,
             pragma_foreign_key_list: 0,
             pragma_defer_foreign_keys: 0,
+            pragma_recursive_triggers: 0,
+            change_counters: 0,
             create_trigger: 0,
             drop_trigger: 0,
             begin: 0,
@@ -649,6 +658,8 @@ impl StmtWeights {
             StmtKind::DropIndex => self.drop_index,
             StmtKind::PragmaForeignKeyList => self.pragma_foreign_key_list,
             StmtKind::PragmaDeferForeignKeys => self.pragma_defer_foreign_keys,
+            StmtKind::PragmaRecursiveTriggers => self.pragma_recursive_triggers,
+            StmtKind::ChangeCounters => self.change_counters,
             StmtKind::CreateTrigger => self.create_trigger,
             StmtKind::DropTrigger => self.drop_trigger,
             StmtKind::Begin => self.begin,
@@ -682,6 +693,11 @@ impl StmtWeights {
                 StmtKind::PragmaDeferForeignKeys,
                 self.pragma_defer_foreign_keys,
             ),
+            (
+                StmtKind::PragmaRecursiveTriggers,
+                self.pragma_recursive_triggers,
+            ),
+            (StmtKind::ChangeCounters, self.change_counters),
             (StmtKind::CreateTrigger, self.create_trigger),
             (StmtKind::DropTrigger, self.drop_trigger),
             (StmtKind::Begin, self.begin),
@@ -2221,6 +2237,20 @@ pub struct TriggerConfig {
     /// Maximum number of columns in UPDATE OF clause.
     pub(crate) max_update_of_columns: usize,
 
+    /// Probability that a CREATE TRIGGER builds a trigger whose body fires
+    /// itself again, alone or with another trigger (`RecursiveTrigger`).
+    /// Zero by default.
+    pub recursive_probability: f64,
+
+    /// Probability that such a recursive trigger has no bound. With PRAGMA
+    /// recursive_triggers ON, a statement that fires it fails with "too
+    /// many levels of trigger recursion" after many levels, which is slow.
+    pub unbounded_recursion_probability: f64,
+
+    /// Probability that a DROP TRIGGER names an existing trigger. Zero by
+    /// default: DROP TRIGGER names a made-up trigger.
+    pub drop_existing_probability: f64,
+
     /// Probability that a statement in the body of an INSTEAD OF trigger
     /// on a view is `SELECT RAISE(IGNORE)` with a condition, which skips
     /// the rest of the body for some rows.
@@ -2241,6 +2271,9 @@ impl Default for TriggerConfig {
             body_stmt_weights: TriggerBodyStmtWeights::default(),
             update_of_columns_probability: 0.3,
             max_update_of_columns: 3,
+            recursive_probability: 0.0,
+            unbounded_recursion_probability: 0.0,
+            drop_existing_probability: 0.0,
             raise_ignore_probability: 0.15,
         }
     }
