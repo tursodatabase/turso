@@ -846,11 +846,9 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
             });
         }
 
-        // The hash table gave a build row whose keys are equal to the keys
-        // of the probe row. Where equal keys do not prove the term of a key
-        // ([HashUse::exact]), the term tests the two rows here: before each
-        // other condition of the join, and before the join records that the
-        // rows match.
+        // The build row's keys equal the probe row's. When equal keys do not prove the term
+        // ([HashUse::exact]), test the term here, before the other join conditions and before the
+        // rows count as matched.
         for (join_key, _) in self
             .hash_join_op
             .join_keys

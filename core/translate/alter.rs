@@ -2707,8 +2707,7 @@ fn reject_change_of_indexed_column_order(
     let dialect = resolver.catalog.dialect.as_ref();
     let column_name = original_table.columns()[column_index].name.as_str();
     let new_column = &rewritten_table.columns()[column_index];
-    // A key expression over a column with a type of a dialect is bound to
-    // the new table, so that the typer gives it its new type.
+    // Bind a key expression over a typed column to the new table, so it gets the new type.
     let typed_table = new_column
         .value_type()
         .is_some()
@@ -2736,10 +2735,8 @@ fn reject_change_of_indexed_column_order(
                     }
                 }
             } else if let (Some(key), Some(table)) = (index_column.expression(), &typed_table) {
-                // The typer gives the key the type that it has over the new
-                // column. Only a type that the engine orders as the dialect
-                // does can be a key, so the order of an accepted key is the
-                // engine's order before and after.
+                // Only a key that orders as stored values is accepted, so the order does not
+                // change.
                 let mut key = key.clone();
                 bind_self_reference(
                     &mut key,

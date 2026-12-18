@@ -537,8 +537,7 @@ fn row_value_len(expr: &Expr) -> Result<usize> {
         | Expr::RowId { .. }
         | Expr::Unary(..)
         | Expr::Parameter(_) => 1,
-        // A row value of a dialect that types has one component for each of
-        // its fields. Each other node of such a dialect is one value.
+        // A typed row value has one component per field. Every other typed node is one value.
         Expr::Typed(typed) => match typed.as_ref() {
             ast::Typed::Row { args, .. } => args.len(),
             _ => 1,

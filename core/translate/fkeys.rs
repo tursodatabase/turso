@@ -2038,20 +2038,13 @@ fn generate_fk_action_stmt(
     // `child_col1 = ?1 AND child_col2 = ?2 ...`. As in SQLite's
     // `fkActionTrigger`, the OLD key value is the left operand of each `=`,
     // so the collation and the affinity of its parameter decide the
-    // comparison. In a dialect that types, the parameter has the type of the
-    // parent key column.
+    // comparison. In a typed dialect, the parameter has the parent key column's type.
     let mut conditions: Option<Expr> = None;
 
     for (i, (column, child_col)) in fk_ref.columns.iter().zip(child_cols.iter()).enumerate() {
         let condition = match typed_key_parameter(&fk_ref.parent_table, column.parent.pos, i + 1) {
-            // FIXME(pg-catalog): PostgreSQL compares with the operator that
-            // pg_constraint stores for the key (conpfeqop), which
-            // ri_GenerateQual writes as `$1 OPERATOR(pg_catalog.=) col`.
-            // Here the typer resolves `=` for the types of the parameter and
-            // the column. The typer refuses a key with an action when that
-            // `=` is another operator than pfeqop (see
-            // DialectTyper::foreign_key_comparison). An operator node of
-            // pfeqop replaces this.
+            // FIXME(pg-catalog): PostgreSQL compares with the key's stored operator (conpfeqop).
+            // Here the typer resolves `=`. An operator node of pfeqop replaces this.
             Some(parameter) => Expr::Unresolved(Box::new(ast::Unresolved::Operator {
                 name: ast::OperatorName::unqualified("="),
                 left: Some(Expr::Parameter(parameter)),
@@ -2155,7 +2148,7 @@ fn action_old_key_parameter(column: &ForeignKeyColumn, i: usize) -> Result<ast::
         CollationSeq::Text(collation) => Some(collation.name()),
         CollationSeq::Type(_) => None,
         CollationSeq::Dialect(_) => {
-            unreachable!("the key of a dialect that types compares with a typed parameter")
+            unreachable!("a typed key compares with a typed parameter")
         }
     };
 
@@ -2166,10 +2159,8 @@ fn action_old_key_parameter(column: &ForeignKeyColumn, i: usize) -> Result<ast::
     ))
 }
 
-/// The parameter with 1-based number `index` that holds a key value of the
-/// column at `pos` of `table` in a dialect that types: a value of the type of
-/// the column, as PostgreSQL gives the query of an action a parameter of the
-/// type of each parent key column. None in a dialect that does not type.
+/// In a typed dialect, the parameter `$index` for a key value of the column at `pos`, with the
+/// column's type. None in SQLite.
 fn typed_key_parameter(table: &BTreeTable, pos: usize, index: usize) -> Option<ast::Parameter> {
     let value_type = table.columns()[pos].value_type()?;
     Some(ast::Parameter::for_typed_column(
@@ -2851,11 +2842,10 @@ fn emit_typed_child_value_cast(
     dest: usize,
 ) -> Result<()> {
     let typing = resolver.typing.typed();
-    // The register holds a stored value of the child column, so the cast
-    // reads it as a value of the type of that column.
+    // The register holds a stored child column value, so cast from the child column's type.
     let child_type = child_table.columns()[column.child_pos]
         .value_type()
-        .expect("each column of a table of a dialect that types has a type");
+        .expect("every column of a typed table has a type");
     let mut cast = Expr::Cast {
         expr: Box::new(Expr::Typed(Box::new(ast::Typed::ExecParam {
             register: src,
@@ -2866,9 +2856,7 @@ fn emit_typed_child_value_cast(
     };
     typing.type_node(&mut cast, None)?;
     typing.finish(&mut cast, crate::dialect::ExprPlace::Result, None)?;
-    // An ExecParam is a constant of the statement, but `src` holds the value
-    // of the current row, so the cast must not move to the start of the
-    // program.
+    // `src` holds the current row's value, so the cast must not be hoisted as a constant.
     translate_expr_no_constant_opt(
         program,
         None,

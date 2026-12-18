@@ -155,8 +155,8 @@ pub(super) fn wrap_eval_jump_expr_zero_or_null(
     program.preassign_label_to_next_insn(if_true_label);
 }
 
-/// Translate nextval/setval of a dialect that does not type, which names the
-/// sequence in a string literal, with disk-only backing-table state.
+/// Translates nextval/setval of an untyped dialect, which names the sequence in a string literal,
+/// with disk-only backing-table state.
 ///
 /// ## Persistence design
 ///
@@ -192,7 +192,7 @@ pub(super) fn translate_sequence_function(
     let is_nextval = matches!(&func_ctx.func, Func::Scalar(ScalarFunc::NextVal));
 
     let seq_name_raw = extract_string_literal(&args[0])?;
-    // FIXME(pg-engine-errors): 42P01 from this text; a typed Refusal replaces it.
+    // FIXME(pg-engine-errors): 42P01 comes from this text. A typed Refusal replaces it.
     let (namespace, normalized_name) =
         crate::translate::sequence::resolve_sequence_name(&seq_name_raw, resolver).ok_or_else(
             || LimboError::ParseError(format!("sequence \"{seq_name_raw}\" does not exist")),
@@ -218,29 +218,24 @@ pub(super) fn translate_sequence_function(
     Ok(target_register)
 }
 
-/// The sequence that a call of nextval or setval changes, with the parts of
-/// the schema that the code of the call reads.
+/// The sequence that a nextval or setval call changes, with the schema parts its code reads.
 pub(crate) struct SequenceTarget {
     namespace: NamespaceRef,
-    /// The name of the sequence without its namespace.
     name: String,
-    /// The descriptor of the sequence. Start, increment, bounds and cycle are
-    /// baked into the bytecode as literal Integers, since they never change
-    /// for a given sequence object.
+    /// Start, increment, bounds and cycle are baked into the bytecode, since they never change.
     descriptor: Arc<crate::schema::Sequence>,
     backing_table: Arc<crate::schema::BTreeTable>,
 }
 
 impl SequenceTarget {
-    /// Sequence `name` of `namespace`. `written` is the name as the
-    /// statement wrote it, for the error when there is no such sequence.
+    /// Finds sequence `name` of `namespace`. `written` is the name as written, for the error.
     pub(crate) fn find(
         resolver: &Resolver,
         namespace: NamespaceRef,
         name: String,
         written: &str,
     ) -> Result<Self> {
-        // FIXME(pg-engine-errors): 42P01 from this text; a typed Refusal replaces it.
+        // FIXME(pg-engine-errors): 42P01 comes from this text. A typed Refusal replaces it.
         let does_not_exist =
             || LimboError::ParseError(format!("sequence \"{written}\" does not exist"));
         let backing_table_name = crate::translate::sequence::sequence_backing_table_name(
@@ -265,17 +260,9 @@ impl SequenceTarget {
     }
 }
 
-/// Emits the code of the call of nextval or setval that `func_ctx` names on
-/// `sequence`, with its result in `target_register`. The arguments are in
-/// the registers from `start_reg` on. The first one holds the name of the
-/// sequence as [Resolver::runtime_sequence_name] writes it, because the
-/// handler of setval finds the sequence by it when the statement runs.
-///
-/// With `postgres_setval`, setval follows do_setval in PostgreSQL: it writes
-/// the state of the sequence outside the transaction, as nextval does, and a
-/// third argument that is false leaves the current value of the session as
-/// it is. Without it, setval writes the state in the transaction of the
-/// statement and always sets the current value of the session.
+/// Emits a nextval or setval call. The first argument register holds the sequence name
+/// ([Resolver::runtime_sequence_name]), which the setval handler reads at run time.
+/// - `postgres_setval`: setval as in PostgreSQL, outside the transaction.
 pub(super) fn emit_sequence_function(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -313,8 +300,6 @@ pub(super) fn emit_sequence_function(
             target_register,
         )?;
     } else if postgres_setval {
-        // The Function instruction checks the value and writes the result
-        // into target_register.
         program.emit_insn(Insn::Function {
             constant_mask: 0,
             start_reg: crate::vdbe::insn::to_u32(start_reg),

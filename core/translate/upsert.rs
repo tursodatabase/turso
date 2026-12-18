@@ -218,9 +218,7 @@ pub(super) fn resolve_upsert_target(
     let key_count = target.targets.len();
     let mut bound = Vec::new();
     for (position, expr) in target_exprs.enumerate() {
-        // A target is the key of an index, and the WHERE is the WHERE of a
-        // partial index (PostgreSQL parse_clause.c resolve_unique_index_expr
-        // and transformOnConflictArbiter).
+        // A target is an index key, and the WHERE is a partial index's WHERE.
         let place = if position < key_count {
             crate::dialect::ExprPlace::IndexKey
         } else {
@@ -466,7 +464,7 @@ pub(super) fn bind_do_update(
         })?;
         resolver.typing.assign_set_values(set, &tables)?;
     }
-    // SQLite binds the WHERE after the SET values (update.c sqlite3Update).
+    // SQLite binds the WHERE after the SET values.
     let where_scope = BindScope {
         completion: crate::translate::expr::Completion::Place(
             crate::dialect::ExprPlace::Condition { clause: "WHERE" },

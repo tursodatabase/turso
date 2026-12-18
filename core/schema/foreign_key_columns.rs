@@ -53,12 +53,8 @@ impl ForeignKeyColumn {
     }
 }
 
-/// How the foreign key `fk` of the table `child` compares its column
-/// `child_column` with the parent key column `parent_column`, in a dialect
-/// that types: as `typer` decides from the types of the two columns. Fails
-/// with the error of the dialect when the types cannot be compared. `typer`
-/// is the typer of the dialect of the tables, which a column with a type
-/// has.
+/// How the typed foreign key `fk` compares `child_column` with `parent_column`, as `typer` decides
+/// from their types. Fails when the types cannot be compared.
 pub(crate) fn typed_key_column_comparison(
     typer: Option<&dyn DialectTyper>,
     fk: &ForeignKey,
@@ -69,9 +65,9 @@ pub(crate) fn typed_key_column_comparison(
     let (Some(child_type), Some(parent_type)) =
         (child_column.value_type(), parent_column.value_type())
     else {
-        unreachable!("each column of a table of a dialect that types has a type")
+        unreachable!("every column of a typed table has a type")
     };
-    let typer = typer.expect("a column with a type of a dialect has the typer of the dialect");
+    let typer = typer.expect("a typed column has a typer");
     typer.foreign_key_comparison(
         fk,
         child.name.as_str(),

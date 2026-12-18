@@ -1116,12 +1116,11 @@ impl CallerRegisters {
     }
 }
 
-/// A loop over the elements of an array of a dialect that types
-/// ([Insn::DialectArrayOpen]).
+/// A loop over the elements of a typed dialect's array ([Insn::DialectArrayOpen]).
 struct DialectArrayLoop {
-    /// The elements that the loop did not read yet.
+    /// The elements not read yet.
     elements: std::vec::IntoIter<Value>,
-    /// The elements that the loop keeps for the array that it builds.
+    /// The elements kept for the array that the loop builds.
     kept: Vec<Value>,
 }
 
@@ -1292,8 +1291,7 @@ pub struct ProgramState {
     /// RowSet objects stored by register index. None until the first RowSet
     /// instruction runs, because most programs have none.
     rowsets: Option<Box<FxHashMap<usize, RowSet>>>,
-    /// The loops over the elements of arrays of a dialect that types, by the
-    /// register that names each loop.
+    /// The typed array loops, by the register that names each loop.
     dialect_array_loops: FxHashMap<usize, DialectArrayLoop>,
     // Cache of unused allocated Vecs
     spare_agg_payloads: Vec<crate::alloc::Vec<Value>>,

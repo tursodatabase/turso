@@ -1,9 +1,7 @@
 use super::*;
 
-/// Converts an integer that was read from `column` into `target_register` to
-/// a real, when the column has the REAL type of SQLite. A column with a type
-/// of a dialect that types keeps the value as it is stored: only code of the
-/// dialect converts it.
+/// Converts an integer read from `column` to a real when the column has SQLite's REAL type. A
+/// typed dialect column keeps the stored value, because only dialect code converts it.
 pub fn maybe_apply_affinity(column: &Column, target_register: usize, program: &mut ProgramBuilder) {
     if column.value_type().is_none() && column.ty() == Type::Real {
         program.emit_insn(Insn::RealAffinity {
@@ -102,18 +100,17 @@ pub(crate) fn as_typed_operator(
     }
 }
 
-/// `scalar operator ANY (ARRAY[element, ...])` of a dialect that types, which
-/// is how such a dialect writes `scalar IN (element, ...)`.
+/// `scalar op ANY (ARRAY[element, ...])`, which is how a typed dialect writes `scalar IN (element,
+/// ...)`.
 pub(crate) struct TypedAnyOfList<'a> {
     pub(super) operator: ast::OperatorId,
     pub(super) scalar: &'a ast::Expr,
     pub(super) elements: &'a [ast::Expr],
-    /// The collation that the function of the operator uses.
+    /// The collation that the operator's function uses.
     pub(super) input_collation: ast::CollationId,
 }
 
-/// The parts of `expr` when it is `scalar operator ANY (ARRAY[element, ...])`
-/// with an array of one dimension.
+/// The parts of `expr` when it is `scalar op ANY (ARRAY[element, ...])` with a 1-D array.
 pub(crate) fn as_typed_any_of_list(expr: &ast::Expr) -> Option<TypedAnyOfList<'_>> {
     let ast::Expr::Typed(typed) = expr else {
         return None;
@@ -144,8 +141,7 @@ pub(crate) fn as_typed_any_of_list(expr: &ast::Expr) -> Option<TypedAnyOfList<'_
     }
 }
 
-/// The left operand and the values of `expr` when it is an IN list: the
-/// `x IN (value, ...)` of the engine, or the form that
+/// The left operand and the values of an IN list: SQLite's `x IN (value, ...)`, or the form that
 /// [as_typed_any_of_list] reads.
 pub(crate) fn in_list_operands(expr: &ast::Expr) -> Option<(&ast::Expr, Vec<&ast::Expr>)> {
     match expr {

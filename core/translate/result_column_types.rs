@@ -12,10 +12,8 @@ pub(super) fn typed_result_column_types(types: &[ast::ValueType]) -> Vec<Option<
     types
         .iter()
         .map(|value_type| {
-            // FIXME(pg-catalog): the name of the type is the dialect's
-            // (format_type in PostgreSQL), and the typer has no method
-            // that gives it. A client of a dialect that types reads
-            // `dialect_type`.
+            // FIXME(pg-catalog): the type name is the dialect's (format_type), and the typer
+            // cannot give it. A typed dialect's client reads `dialect_type`.
             Some(ColumnTypeInfo {
                 declared_name: String::new(),
                 array_dimensions: 0,

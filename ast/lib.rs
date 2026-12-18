@@ -256,11 +256,8 @@ pub enum Stmt {
         /// The expression that a call of the function computes, with the
         /// parameters of the function as numbered parameters.
         body: Box<Expr>,
-        /// The declared types of the parameters and of the result, with
-        /// which the engine binds and types the body when it creates the
-        /// function. None when the dialect does not type, or when the
-        /// types of the expressions of the body are not known until a call
-        /// (a parameter of a polymorphic type in PostgreSQL).
+        /// The declared parameter and result types. None for an untyped dialect, or when the
+        /// body's types are not known until a call (a polymorphic parameter).
         types: Option<FunctionTypes>,
         /// The text of the statement in the frontend's syntax. The engine
         /// does not read it; the dialect stores it.
@@ -554,12 +551,10 @@ impl std::fmt::Display for TableInternalId {
 /// found. Each of them has a type in a dialect that types, so the methods
 /// return no Option.
 pub trait BoundTypes {
-    /// The type and the collation of this column of a table, a subquery, a
-    /// CTE or a join (PostgreSQL's Var).
+    /// The type and collation of a column of a table, subquery, CTE or join.
     fn column_type(&self, table: TableInternalId, column: usize) -> ValueType;
 
-    /// The types of the result columns of the subquery that an
-    /// [Expr::SubqueryResult] with this id reads.
+    /// The result column types of the subquery behind an [Expr::SubqueryResult].
     fn subquery_columns(&self, subquery_id: TableInternalId) -> Vec<ValueType>;
 }
 
@@ -842,8 +837,7 @@ pub enum ParameterKind {
         /// OLD.rowid, or NEW.id when id is the INTEGER PRIMARY KEY. Like a
         /// rowid column, it has INTEGER affinity.
         is_rowid: bool,
-        /// The type of the value in a dialect that types, without a type
-        /// modifier, or None in a dialect that does not type.
+        /// The value's type in a typed dialect, without a type modifier.
         dialect_type: Option<DialectType>,
     },
 }
@@ -886,8 +880,7 @@ impl Parameter {
         }
     }
 
-    /// A parameter that stands for a column of the caller of a subprogram in
-    /// a dialect that types, whose value has the type `dialect_type`.
+    /// A parameter that stands for a caller's column in a subprogram of a typed dialect.
     pub fn for_typed_column(index: NonZeroU32, dialect_type: DialectType) -> Self {
         Self {
             index,
@@ -945,10 +938,7 @@ pub enum SubqueryType {
         /// result raises the error if it is NULL.
         row_count_reg: Option<usize>,
     },
-    /// `ARRAY(subquery)` of a dialect that types: each row of the subquery
-    /// adds the value of its one column to an array, which is stored in a
-    /// single register. Only a dialect that types writes it
-    /// ([crate::Unresolved::ArraySubLink]).
+    /// `ARRAY(subquery)` in a typed dialect. The array is stored in one register.
     Array { result_reg: usize },
     /// IN subquery; result is stored in an ephemeral index.
     /// Example: `x <NOT> IN (SELECT ...)`
@@ -957,9 +947,8 @@ pub enum SubqueryType {
         /// Affinity string used by the IN operator probe and ephemeral materialization.
         /// Mirrors SQLite's exprINAffinity behavior.
         affinity_str: Arc<String>,
-        /// The comparison of each column of the subquery, which the typer
-        /// of a dialect that types writes. It is empty in a dialect with no
-        /// typer: the engine then compares by `affinity_str`.
+        /// The comparison for each subquery column, from the typer. Empty for an untyped dialect,
+        /// which compares by `affinity_str`.
         tests: Vec<InColumnTest>,
     },
 }
@@ -2876,9 +2865,7 @@ pub const MAX_ARRAY_VALUE_DIMENSIONS: u32 = 6;
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Type {
-    /// The schema that the name of the type names, as in `s.mood`. None
-    /// when the name has no schema. Only a dialect whose types live in
-    /// schemas fills it, and the engine does not read it.
+    /// The schema in a type name such as `s.mood`. The engine does not read it.
     pub namespace: Option<String>,
     /// type name
     pub name: String, // TODO Validate: Ids+

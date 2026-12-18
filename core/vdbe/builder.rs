@@ -423,10 +423,8 @@ pub struct ProgramBuilder {
     /// The register that a [ast::Typed::CaseTest] node reads: the operand of
     /// the CASE, or the element of the array cast, that is compiled now.
     pub(crate) case_test_register: Option<usize>,
-    /// The domains whose CHECK constraints are compiled now, the innermost
-    /// last, each with the register of the value that its checks test. A
-    /// [ast::Typed::CoerceToDomainValue] node reads the register of the last
-    /// one.
+    /// The domains whose CHECK constraints are compiled now, innermost last, each with the
+    /// register of the value it tests. [ast::Typed::CoerceToDomainValue] reads the last one.
     pub(crate) open_domains: Vec<(ast::TypeId, usize)>,
 }
 

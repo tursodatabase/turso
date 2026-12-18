@@ -1375,13 +1375,10 @@ pub enum BooleanEvaluation {
 /// ([Dialect::row_count_evaluation]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowCountEvaluation {
-    /// The LIMIT, then the OFFSET. Each count must be an integer, and NULL
-    /// is not one. A negative LIMIT is no limit, as in SQLite.
+    /// SQLite: LIMIT first, then OFFSET. NULL is an error, and a negative LIMIT is no limit.
     MustBeInteger,
-    /// The OFFSET, then the LIMIT. The code of the dialect for a count
-    /// ([NodeCode::RowCount]) tests each count, and a NULL count is no
-    /// LIMIT and no OFFSET, as in PostgreSQL. The typer of the dialect
-    /// gives each count the type that the code reads.
+    /// PostgreSQL: OFFSET first, then LIMIT. The dialect's code ([NodeCode::RowCount]) checks
+    /// each value, and NULL means no limit.
     DialectCode,
 }
 
