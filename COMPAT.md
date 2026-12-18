@@ -154,7 +154,7 @@ change when they are converted to text.
 | WINDOW functions             | 🚧 Partial | Aggregate functions, `row_number`, `rank`, `dense_rank`, `first_value`, `last_value`, and `nth_value` work with the default frame. Missing: `percent_rank`, `cume_dist`, `ntile`, `lag`, and `lead`. Custom frame specs (`ROWS`/`RANGE`/`GROUPS BETWEEN`, `EXCLUDE`) are not yet supported. |
 | GENERATED                 | 🚧 Partial      | virtual columns only (partial affinity support). |
 | WITHOUT ROWID             | 🚧 Partial | Requires `--experimental-without-rowid`. Effectively **insert-only**: CREATE / INSERT / SELECT work (incl. composite PK), but UPDATE, DELETE, UPSERT, `INSERT OR REPLACE`, secondary UNIQUE constraints, secondary `CREATE INDEX`, `FOREIGN KEY`, CDC, and materialized views are all rejected. AUTOINCREMENT and missing PK rejection are parity with SQLite. |
-| CREATE TRIGGER ... INSTEAD OF | 🚧 Partial | The trigger can be created on a view, INSERT on the view fires it, and DROP VIEW drops it. UPDATE and DELETE on the view do not fire it yet. |
+| CREATE TRIGGER ... INSTEAD OF | 🚧 Partial | The trigger can be created on a view, INSERT and DELETE on the view fire it, and DROP VIEW drops it. UPDATE on the view does not fire it yet. |
 | CREATE VIEW IF NOT EXISTS | 🚧 Partial | Not idempotent — second create on an existing view errors instead of no-op. |
 
 #### Same-connection write statements

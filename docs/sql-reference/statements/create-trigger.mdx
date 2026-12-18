@@ -62,10 +62,10 @@ An `AFTER` trigger fires after the triggering statement has modified the row. Us
 ### INSTEAD OF Triggers
 
 <Warning>
-UPDATE and DELETE on a view do not fire `INSTEAD OF` triggers yet. They fail with an error.
+UPDATE on a view does not fire `INSTEAD OF` triggers yet. It fails with an error.
 </Warning>
 
-An `INSTEAD OF` trigger can only be created on a view. It fires in place of the INSERT, UPDATE or DELETE on the view, so that the trigger body can write the tables of the view. A statement on a view that has no `INSTEAD OF` trigger for it fails with `cannot modify v because it is a view`. See [INSERT on a view](/docs/sql-reference/statements/insert#insert-on-a-view).
+An `INSTEAD OF` trigger can only be created on a view. It fires in place of the INSERT, UPDATE or DELETE on the view, so that the trigger body can write the tables of the view. A statement on a view that has no `INSTEAD OF` trigger for it fails with `cannot modify v because it is a view`. See [INSERT on a view](/docs/sql-reference/statements/insert#insert-on-a-view) and [DELETE on a view](/docs/sql-reference/statements/delete#delete-on-a-view).
 
 - `NEW` and `OLD` hold the columns of the view. A view has no rowid, so `NEW.rowid` fails with `no such column`.
 
