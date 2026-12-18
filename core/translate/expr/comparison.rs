@@ -341,19 +341,25 @@ mod tests {
 
     #[test]
     fn a_truth_test_is_no_comparison() {
-        for keyword in [ast::Literal::True, ast::Literal::False] {
-            let rhs = Box::new(ast::Expr::Parenthesized(vec![Box::new(
-                ast::Expr::Literal(keyword),
-            )]));
-            let expr = binary(number("2"), ast::Operator::Is, rhs);
-            assert!(comparison_of(&expr).unwrap().is_none());
+        // `2 IS TRUE` checks whether 2 is true; it does not compare 2 with
+        // 1, so an index lookup for 1 would miss the row. The parsers write
+        // `x IS [NOT] TRUE` and `x IS [NOT] FALSE` as a BooleanTest.
+        for value in [ast::TruthValue::True, ast::TruthValue::False] {
+            for not in [false, true] {
+                let expr = ast::Expr::BooleanTest {
+                    expr: number("2"),
+                    not,
+                    value,
+                };
+                assert!(comparison_of(&expr).unwrap().is_none());
+            }
         }
-        // IS NOT is a comparison also with TRUE.
-        let expr = binary(
-            number("2"),
-            ast::Operator::IsNot,
+        // A unary `+` keeps the comparison: `2 IS +TRUE` compares 2 with 1.
+        let plus_true = Box::new(ast::Expr::Unary(
+            ast::UnaryOperator::Positive,
             Box::new(ast::Expr::Literal(ast::Literal::True)),
-        );
+        ));
+        let expr = binary(number("2"), ast::Operator::Is, plus_true);
         assert!(comparison_of(&expr).unwrap().is_some());
     }
 
