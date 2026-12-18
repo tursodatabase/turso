@@ -1,3 +1,4 @@
+use crate::common::TempDatabase;
 use tempfile::TempDir;
 use turso_core::connection::*;
 use turso_core::dialect::Dialect;
@@ -338,6 +339,51 @@ fn test_prepared_insert_keeps_its_program_until_count_changes_pragma_runs() {
         insert.run_collect_rows().unwrap(),
         vec![vec![Value::from_i64(1)]]
     );
+}
+
+/// The trigger depth limit of a connection, as SQLite's
+/// SQLITE_LIMIT_TRIGGER_DEPTH: the setter returns the old limit and lowers a
+/// limit above 1000 to 1000.
+#[test]
+fn test_trigger_depth_limit_is_capped_and_returns_old_value() {
+    let db = TempDatabase::new_empty();
+    let conn = db.connect_limbo();
+    assert_eq!(conn.trigger_depth_limit(), 1000);
+    assert_eq!(conn.set_trigger_depth_limit(5), 1000);
+    assert_eq!(conn.trigger_depth_limit(), 5);
+    assert_eq!(conn.set_trigger_depth_limit(5000), 5);
+    assert_eq!(conn.trigger_depth_limit(), 1000);
+}
+
+/// The trigger depth limit of a connection stops a chain of different
+/// triggers. A statement that is already prepared uses the new limit. The
+/// results are those of sqlite3 3.50.4 with `.limit trigger_depth N`.
+#[turso_macros::test(mvcc)]
+fn test_trigger_depth_limit_stops_chain_of_triggers(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    for sql in [
+        "CREATE TABLE a(x)",
+        "CREATE TABLE b(x)",
+        "CREATE TABLE c(x)",
+        "CREATE TRIGGER ta AFTER INSERT ON a BEGIN INSERT INTO b VALUES (new.x); END",
+        "CREATE TRIGGER tb AFTER INSERT ON b BEGIN INSERT INTO c VALUES (new.x); END",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let mut insert = conn.prepare("INSERT INTO a VALUES (1)").unwrap();
+    // The trigger on b runs at level 2.
+    conn.set_trigger_depth_limit(1);
+    let err = insert.run_ignore_rows().unwrap_err().to_string();
+    assert!(
+        err.contains("too many levels of trigger recursion"),
+        "{err}"
+    );
+    assert_eq!(query_single_i64(&conn, "SELECT count(*) FROM c"), 0);
+
+    conn.set_trigger_depth_limit(2);
+    insert.reset().unwrap();
+    insert.run_ignore_rows().unwrap();
+    assert_eq!(query_single_i64(&conn, "SELECT count(*) FROM c"), 1);
 }
 
 /// A DELETE without WHERE that was prepared before `PRAGMA require_where =

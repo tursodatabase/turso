@@ -16,7 +16,8 @@ use crate::statement::{SqlText, StatementOrigin};
 use crate::storage::{checksum::CHECKSUM_REQUIRED_RESERVED_BYTES, pager::SavepointResult};
 use crate::sync::{
     atomic::{
-        AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering,
+        AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, AtomicUsize,
+        Ordering,
     },
     Arc, Mutex, RwLock,
 };
@@ -689,6 +690,9 @@ pub struct Connection {
     /// for its own rules. Only a Rust API caller (the sync engine's row
     /// replay) can set it.
     triggers_enabled: CompiledFlag,
+    /// The most trigger and foreign key action programs that run one inside
+    /// the other: SQLite's SQLITE_LIMIT_TRIGGER_DEPTH.
+    trigger_depth_limit: AtomicUsize,
     /// Whether INSERT and UPDATE statements prepared on this connection write
     /// the values they are given to custom-type columns as stored values,
     /// without ENCODE. Set only on the connection VACUUM builds its copy of
@@ -936,6 +940,7 @@ impl Connection {
             fk_deferred_violations_of_deferred_keys: AtomicIsize::new(0),
             fk_deferred_violations_of_immediate_keys: AtomicIsize::new(0),
             triggers_enabled: CompiledFlag::new(true),
+            trigger_depth_limit: AtomicUsize::new(crate::vdbe::MAX_TRIGGER_DEPTH),
             writes_stored_values: CompiledFlag::new(false),
             n_active_writes: AtomicI32::new(0),
             n_active_root_statements: AtomicI32::new(0),
@@ -1964,6 +1969,24 @@ impl Connection {
 
     pub fn triggers_enabled(&self) -> bool {
         self.triggers_enabled.get()
+    }
+
+    /// The most trigger and foreign key action programs that run one inside
+    /// the other on this connection, as SQLite's SQLITE_LIMIT_TRIGGER_DEPTH.
+    /// A statement that goes past the limit fails with "too many levels of
+    /// trigger recursion". The default is also the maximum: 1000.
+    pub fn trigger_depth_limit(&self) -> usize {
+        self.trigger_depth_limit.load(Ordering::Relaxed)
+    }
+
+    /// Sets the trigger depth limit (see [Self::trigger_depth_limit]) and
+    /// returns the old limit. A limit above the maximum is lowered to the
+    /// maximum, as `sqlite3_limit` does. As in SQLite, a statement reads the
+    /// limit when it runs, so a statement that is already prepared uses the
+    /// new limit.
+    pub fn set_trigger_depth_limit(&self, limit: usize) -> usize {
+        let limit = limit.min(crate::vdbe::MAX_TRIGGER_DEPTH);
+        self.trigger_depth_limit.swap(limit, Ordering::Relaxed)
     }
 
     pub(crate) fn set_writes_stored_values(&self, enable: bool) {

@@ -967,6 +967,14 @@ set DEFAULT_AUTOVACUUM 0  ;# Default autovacuum setting
 # Support for sqlite3_limit command at the global level
 # This is called as sqlite3_limit db LIMIT_TYPE ?VALUE?
 proc sqlite3_limit {db limit_type {value {}}} {
+  # The trigger depth limit is a limit of the connection. As the C function
+  # sqlite3_limit, the command returns the old value.
+  if {$limit_type eq "SQLITE_LIMIT_TRIGGER_DEPTH"} {
+    if {$value eq ""} {
+      return [$db limit trigger_depth]
+    }
+    return [$db limit trigger_depth $value]
+  }
   # If a value is provided, we're setting the limit
   if {$value ne ""} {
     return $value

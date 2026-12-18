@@ -119,8 +119,9 @@ const MAX_CHECK_INTERVAL: u64 = 256;
 /// Maximum number of trigger and foreign key action programs that execute one
 /// inside the other, the same as SQLite's `SQLITE_MAX_TRIGGER_DEPTH` (1000).
 /// The compilation and the execution of these programs recurse one time for
-/// each level, so this limit bounds their stack use.
-const MAX_TRIGGER_DEPTH: usize = 1000;
+/// each level, so this limit bounds their stack use. A connection can set a
+/// lower limit (see `Connection::set_trigger_depth_limit`).
+pub(crate) const MAX_TRIGGER_DEPTH: usize = 1000;
 
 /// The error when a statement goes past [MAX_TRIGGER_DEPTH], the same as in SQLite.
 const TRIGGER_DEPTH_ERROR: &str = "too many levels of trigger recursion";

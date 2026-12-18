@@ -6330,8 +6330,9 @@ pub(super) fn op_program(
                 // calls it at each level where the trigger fires, and a
                 // foreign key action that cascades to its own table executes
                 // one program for each level of the cascade. So this check
-                // finds the depth of each call.
-                if state.subprogram_depth >= crate::vdbe::MAX_TRIGGER_DEPTH {
+                // finds the depth of each call. As in SQLite, it reads the
+                // limit of the connection when the call runs.
+                if state.subprogram_depth >= connection.trigger_depth_limit() {
                     return trigger_depth_error();
                 }
                 // Try to reuse a cached statement for this PC, otherwise create a new one.
