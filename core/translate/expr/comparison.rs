@@ -1,6 +1,8 @@
 //! The one reader of a term that compares two values. Each planner step
 //! that asks what a term compares, or how a search on a key can use the
-//! term, asks it here.
+//! term, asks it here. The lint rule `funnel-comparison-read` refuses a
+//! planner step that reads the operands, the collation or the affinity of a
+//! comparison itself.
 
 use std::borrow::Cow;
 
@@ -117,10 +119,29 @@ pub(crate) struct HashUse<'a> {
     /// false, equal keys only say that the term can be true, and the term
     /// tests each pair of rows that the hash table gives.
     pub(in crate::translate) exact: bool,
+    /// The affinity that the engine applies to each key before the hash
+    /// table reads it (SQLite's `comparisonAffinity`). [Affinity::Blob],
+    /// which changes no value, for an operator of a dialect: its typer
+    /// wrote each conversion as a node.
+    pub(in crate::translate) affinity: Affinity,
 }
 
 /// The comparison that `expr` is, or None when it is no comparison of a
 /// value with a value or with each value of a list.
+#[turso_macros::funnel(
+    id = "comparison-read",
+    bans = [
+        "as_binary_components($$$)",
+        "comparison_collation($$$)",
+        "in_list_collation($$$)",
+        "comparison_affinity($$$)",
+    ],
+    scope = [
+        "core/translate/optimizer/**/*.rs",
+        "core/translate/main_loop/**/*.rs",
+        "core/translate/plan.rs",
+    ],
+)]
 pub(crate) fn comparison_of(expr: &ast::Expr) -> Result<Option<Comparison<'_>>> {
     if let Some((operator, lhs, rhs, input_collation)) = as_typed_operator(expr) {
         return Ok(Some(Comparison {
@@ -270,8 +291,7 @@ impl<'a> Comparison<'a> {
 
     /// How a hash table that keeps the rows of the operand on `build_side`
     /// finds the pairs of rows for which the term is true, or None when a
-    /// hash table cannot find them. The engine applies
-    /// [Comparison::affinity] to each key before the hash table reads it.
+    /// hash table cannot find them.
     pub(in crate::translate) fn hash_use(
         &self,
         build_side: BinaryExprSide,
@@ -280,13 +300,20 @@ impl<'a> Comparison<'a> {
         let Some((lhs, rhs)) = self.equality_operands() else {
             return Ok(None);
         };
-        let (lhs_key, rhs_key, collation, exact) = match self.rule {
+        let (lhs_key, rhs_key, collation, affinity, exact) = match self.rule {
             Rule::Engine(_) => {
                 // The operands are the keys, and the hash table compares two
                 // keys as the term compares its operands. So values that the
                 // collation calls equal must get the same hash.
                 let collation = comparison_collation(lhs, rhs, context)?;
-                (Cow::Borrowed(lhs), Cow::Borrowed(rhs), collation, true)
+                let affinity = comparison_affinity(lhs, rhs, context);
+                (
+                    Cow::Borrowed(lhs),
+                    Cow::Borrowed(rhs),
+                    collation,
+                    affinity,
+                    true,
+                )
             }
             Rule::Dialect {
                 operator,
@@ -319,7 +346,13 @@ impl<'a> Comparison<'a> {
                     "the two hash keys of an operator have one type"
                 );
                 let collation = dialect_key_collation(typer, key_type, KeyNeed::Equality)?;
-                (Cow::Owned(keys.lhs), Cow::Owned(keys.rhs), collation, false)
+                (
+                    Cow::Owned(keys.lhs),
+                    Cow::Owned(keys.rhs),
+                    collation,
+                    Affinity::Blob,
+                    false,
+                )
             }
         };
         if !collation.can_hash() {
@@ -334,6 +367,7 @@ impl<'a> Comparison<'a> {
             probe_key,
             collation,
             exact,
+            affinity,
         }))
     }
 
@@ -427,7 +461,7 @@ pub(crate) fn key_operand<'a>(
 
 /// The operator that tests the same as `op` when its operands change
 /// places: `a < b` is `b > a`.
-pub(crate) fn opposite_cmp_op(op: ConstraintOperator) -> ConstraintOperator {
+fn opposite_cmp_op(op: ConstraintOperator) -> ConstraintOperator {
     let ConstraintOperator::AstNativeOperator(op_inner) = &op else {
         return op;
     };
