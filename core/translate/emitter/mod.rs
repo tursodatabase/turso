@@ -2392,7 +2392,6 @@ fn emit_check_constraint_bytecode(
     check_constraints: &[(&CheckConstraint, ast::Expr)],
     resolver: &mut Resolver,
     or_conflict: ResolveType,
-    halt_on_error: Option<ResolveType>,
     skip_row_label: BranchOffset,
     referenced_tables: &TableReferences,
     table_name: &str,
@@ -2451,7 +2450,9 @@ fn emit_check_constraint_bytecode(
                     constraint_info: Some(Box::new(constraint_info)),
                     err_code: SQLITE_CONSTRAINT_CHECK,
                     description: constraint_name.to_string(),
-                    on_error: halt_on_error,
+                    on_error: crate::vdbe::insn::HaltAction::Error(
+                        crate::error::ErrorAction::from_resolve_type(or_conflict),
+                    ),
                     description_reg: None,
                 });
             }
@@ -2465,9 +2466,8 @@ fn emit_check_constraint_bytecode(
 /// Emit CHECK constraint evaluation with resolver cache setup and teardown.
 /// `stored_columns` gives each column's register, holding the row's stored
 /// value, after ENCODE.
-/// `halt_on_error` is the resolve type carried by the Halt of a failed CHECK.
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn emit_check_constraints<'a>(
+pub(super) fn emit_check_constraints<'a>(
     program: &mut ProgramBuilder,
     check_constraints: &[CheckConstraint],
     resolver: &mut Resolver,
@@ -2476,7 +2476,6 @@ pub(crate) fn emit_check_constraints<'a>(
     stored_columns: impl Iterator<Item = (&'a Column, usize)>,
     connection: &Arc<Connection>,
     or_conflict: ResolveType,
-    halt_on_error: Option<ResolveType>,
     skip_row_label: BranchOffset,
     referenced_tables: &TableReferences,
 ) -> Result<()> {
@@ -2501,7 +2500,6 @@ pub(crate) fn emit_check_constraints<'a>(
                 &bound_checks,
                 resolver,
                 or_conflict,
-                halt_on_error,
                 skip_row_label,
                 referenced_tables,
                 &table.name.key(),

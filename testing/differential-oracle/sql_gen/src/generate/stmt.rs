@@ -957,10 +957,7 @@ pub(super) enum Write {
 }
 
 /// `conflict`, or no conflict clause when it would show on `table` a known
-/// gap that the policy avoids. UPDATE OR ROLLBACK on a STRICT table shows
-/// [`KnownGap::OrRollbackRollsBackOnTypeError`] too, but every profile has
-/// generated it since before this gap was found, so only INSERT avoids it:
-/// avoiding it in UPDATE would change the SQL of the other profiles.
+/// gap that the policy avoids.
 pub(super) fn without_conflict_gap(
     ctx: &mut Context,
     policy: &Policy,
@@ -975,9 +972,6 @@ pub(super) fn without_conflict_gap(
         }
         ConflictClause::Ignore if table.strict && write == Write::Insert => {
             KnownGap::StrictTypeCheckBeforeRowidConflict
-        }
-        ConflictClause::Rollback if table.strict && write == Write::Insert => {
-            KnownGap::OrRollbackRollsBackOnTypeError
         }
         ConflictClause::Replace
         | ConflictClause::Ignore

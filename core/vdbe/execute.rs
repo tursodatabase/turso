@@ -4,7 +4,7 @@ use crate::alloc::{
 };
 use crate::cdc::TURSO_CDC_VERSION_TABLE_NAME;
 use crate::dialect::{DependentObject, ScalarFuncContext, StatementTimes};
-use crate::error::SQLITE_CONSTRAINT_UNIQUE;
+use crate::error::{ErrorAction, SQLITE_CONSTRAINT_UNIQUE};
 use crate::function::{AccumulatorFunc, AlterTableFunc, WindowFunc};
 use crate::io::TempFile;
 use crate::mvcc::cursor::{MvccCursorType, NextRowidResult};
@@ -52,7 +52,7 @@ use crate::vdbe::affinity::{
 use crate::vdbe::hash_table::{
     HashEntry, HashInsertResult, HashTable, HashTableConfig, PendingHashInsert, DEFAULT_MEM_BUDGET,
 };
-use crate::vdbe::insn::{AlterColumnData, ConstraintInfo, InsertFlags, TypeText};
+use crate::vdbe::insn::{AlterColumnData, ConstraintInfo, HaltAction, InsertFlags, TypeText};
 use crate::vdbe::metrics::HashJoinMetrics;
 use crate::vdbe::vacuum::VacuumInPlaceOpContext;
 use crate::vdbe::value::ComparisonOp;
@@ -159,7 +159,7 @@ use super::{
     },
     CommitState,
 };
-use crate::ast::{self, ForeignKeyClause, Name, QualifiedName, ResolveType};
+use crate::ast::{self, ForeignKeyClause, Name, QualifiedName};
 use crate::sync::RwLock;
 
 use super::sorter::Sorter;
@@ -2833,7 +2833,7 @@ pub fn op_type_conversion(
 /// outside a trigger: a plain error. Inside a trigger RAISE(ABORT) is a
 /// trigger constraint error, so `error` becomes one.
 fn raised_in_trigger(error: LimboError) -> LimboError {
-    let LimboError::Raise(resolve_type, raised) = error else {
+    let LimboError::Raise(action, raised) = error else {
         return error;
     };
     let raised = match *raised {
@@ -2842,7 +2842,7 @@ fn raised_in_trigger(error: LimboError) -> LimboError {
         )),
         other => other,
     };
-    LimboError::Raise(resolve_type, Box::new(raised))
+    LimboError::Raise(action, Box::new(raised))
 }
 
 pub fn op_is_type(
@@ -3941,14 +3941,14 @@ pub fn op_prev(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub fn halt(
+pub(crate) fn halt(
     program: &Program,
     state: &mut ProgramState,
     connection: &Arc<Connection>,
     pager: &Arc<Pager>,
     err_code: usize,
     description: &str,
-    on_error: Option<ResolveType>,
+    on_error: HaltAction,
     constraint_info: Option<&ConstraintInfo>,
 ) -> InsnResult {
     state.halt_in_progress = true;
@@ -3963,7 +3963,7 @@ pub fn halt(
     }
 
     // RAISE(IGNORE) signals the parent to skip the current row
-    if on_error == Some(ResolveType::Ignore) {
+    if on_error == HaltAction::Ignore {
         // RAISE(IGNORE) is not an error: the frame unwinds, but everything
         // the trigger wrote before the RAISE is kept. Stage index-method
         // writes now, exactly like the normal trigger-subprogram halt
@@ -3971,6 +3971,7 @@ pub fn halt(
         if program.is_trigger_subprogram() {
             return_if_io!(state, index_method_stage_statement_all(state));
         }
+
         return Err(LimboError::RaiseIgnore.into());
     }
 
@@ -3998,18 +3999,32 @@ pub fn halt(
         ))),
     };
 
-    // Handle constraint errors
     if let Some(error) = constraint_error {
-        // The instruction's own resolve type (RAISE, a constraint-level ON
-        // CONFLICT clause, or a trigger step's OR clause) is embedded in the
-        // error, so whichever program aborts applies it instead of its own.
-        if let Some(resolve_type) = on_error {
-            return Err(LimboError::Raise(resolve_type, Box::new(error)).into());
-        }
-        // abort() applies the resolve type. A FAIL error keeps the changes
-        // made before it, unless a foreign key violation replaces it, and the
-        // dispatch loop commits them in autocommit mode (see
-        // `Program::finish_pending_fail`).
+        // The error carries the action of the Halt, and the program that
+        // aborts applies it (see `LimboError::error_action`). A FAIL error
+        // keeps the changes made before it, unless a foreign key violation
+        // replaces it, and the dispatch loop commits them in autocommit mode
+        // (see `Program::finish_pending_fail`).
+        let error = match (on_error, error) {
+            // A failed constraint keeps its action in the violation, so that
+            // the caller sees the same error whatever the conflict resolution
+            // is.
+            (HaltAction::Error(action), LimboError::ConstraintViolation(mut violation)) => {
+                violation.error_action = action;
+                LimboError::ConstraintViolation(violation)
+            }
+            (HaltAction::Error(action), error) => {
+                turso_assert!(
+                    action == ErrorAction::Abort,
+                    "only a constraint halt carries FAIL or ROLLBACK"
+                );
+                error
+            }
+            // A RAISE error (a trigger constraint, or an error outside a
+            // trigger).
+            (HaltAction::Raise(action), error) => LimboError::Raise(action, Box::new(error)),
+            (HaltAction::Ignore, _) => unreachable!("RAISE(IGNORE) returns above"),
+        };
         return Err(error.into());
     }
 
@@ -4506,7 +4521,7 @@ pub fn op_halt_if_null(
             pager,
             *err_code,
             description,
-            *on_error,
+            HaltAction::Error(*on_error),
             constraint_info.as_deref(),
         )
     } else {
@@ -6248,8 +6263,8 @@ pub fn op_change_count(
 
 /// Execute a subprogram (Program opcode).
 /// Used for both triggers and FK actions (CASCADE, SET NULL, etc.)
-pub fn op_program(
-    program: &Program,
+pub(super) fn op_program(
+    _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
@@ -6378,26 +6393,6 @@ pub fn op_program(
                                 return Err(LimboError::Busy.into());
                             }
                         },
-                        Err(error)
-                            if error.is_constraint_failure()
-                                && !error.is_foreign_key_constraint() =>
-                        {
-                            if program.resolve_type != ResolveType::Ignore {
-                                subprogram_aborted = true;
-                                finish_subprogram(
-                                    connection,
-                                    state,
-                                    &mut statement,
-                                    is_trigger,
-                                    subprogram_aborted,
-                                    saved_last_insert_rowid,
-                                    saved_last_changes_value,
-                                );
-                                return Err(error.into());
-                            }
-                            subprogram_aborted = true;
-                            break;
-                        }
                         Err(LimboError::RaiseIgnore) => {
                             raise_ignore = true;
                             subprogram_aborted = true;

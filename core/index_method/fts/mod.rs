@@ -448,8 +448,8 @@ fn split_weights(weights: &str) -> impl Iterator<Item = Result<(&str, &str)>> + 
 /// One statement can open two write cursors over the same index — a trigger
 /// whose body writes the FTS-indexed table it fired on. Their buffered
 /// deletes would tombstone the same postings twice and their buffers would
-/// not see each other's documents, so the second writer is refused with a
-/// `Raise(Abort)` error and the statement rolls back cleanly.
+/// not see each other's documents, so the second writer is refused with an
+/// error that aborts, and the statement rolls back cleanly.
 ///
 /// The slot guards intra-statement reentrancy only. Cross-transaction
 /// writers need no exclusion: they append disjoint segment rows (WAL mode
@@ -1542,18 +1542,15 @@ impl FtsCursor {
                     .upgrade()
                     .is_some_and(|owner| Arc::ptr_eq(&owner, &conn));
                 if same_live_connection && claim.cursor_instance != self.cursor_instance_id {
-                    // Raise(Abort) so the whole statement rolls back: the
-                    // refused write may sit mid-statement (a trigger body),
-                    // and its base rows must not commit without their index
-                    // entries.
-                    return Err(LimboError::Raise(
-                        crate::ast::ResolveType::Abort,
-                        Box::new(LimboError::Constraint(
-                            "statement already has an open writer on this FTS index; \
-                             a trigger cannot write the FTS-indexed table its firing \
-                             statement is writing"
-                                .to_string(),
-                        )),
+                    // The error aborts, whatever the conflict clause, so the
+                    // whole statement rolls back: the refused write may sit
+                    // mid-statement (a trigger body), and its base rows must
+                    // not commit without their index entries.
+                    return Err(LimboError::Constraint(
+                        "statement already has an open writer on this FTS index; \
+                         a trigger cannot write the FTS-indexed table its firing \
+                         statement is writing"
+                            .to_string(),
                     ));
                 }
                 // A claim from another (or dead) connection: cross-connection

@@ -1241,7 +1241,7 @@ fn emit_window_check_offset(
         constraint_info: None,
         err_code: crate::error::SQLITE_ERROR,
         description: msg.to_string(),
-        on_error: None,
+        on_error: crate::vdbe::insn::HaltAction::ABORT,
         description_reg: None,
     });
     program.preassign_label_to_next_insn(label_ok);
@@ -3997,7 +3997,7 @@ fn emit_first_value_nth_value_lookup(
                 constraint_info: None,
                 err_code: crate::error::SQLITE_ERROR,
                 description: "second argument to nth_value must be a positive integer".to_string(),
-                on_error: None,
+                on_error: crate::vdbe::insn::HaltAction::ABORT,
                 description_reg: None,
             });
             program.preassign_label_to_next_insn(lbl_n_ok);
@@ -4070,7 +4070,7 @@ fn emit_first_value_nth_value_lookup(
             err_code: crate::error::SQLITE_ERROR,
             description: "first_value/nth_value could not find a saved row within its frame"
                 .to_string(),
-            on_error: None,
+            on_error: crate::vdbe::insn::HaltAction::ABORT,
             description_reg: None,
         });
         // Past frame end falls through here with `result_reg` still NULL.

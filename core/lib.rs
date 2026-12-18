@@ -161,7 +161,7 @@ pub use dialect::{
 };
 pub use error::{
     io_error, AggregateClause, CompletionError, ConstraintKind, ConstraintViolation, DialectError,
-    ForeignKeyViolation, LimboError, SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
+    ErrorAction, ForeignKeyViolation, LimboError, SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
 };
 pub use function::ContextCollationFunction;
 #[cfg(feature = "io_memory_yield")]
@@ -234,7 +234,7 @@ pub use vdbe::array::{array_contains_all, array_leaves, array_values_from_any};
 pub use vdbe::array_value::ArrayValue;
 pub use vdbe::builder::{CursorType, ProgramBuilder};
 pub use vdbe::insn::{
-    to_u32, CmpInsFlags, IdxInsertFlags, InsertFlags, Insn, RegisterOrLiteral, TypeText,
+    to_u32, CmpInsFlags, HaltAction, IdxInsertFlags, InsertFlags, Insn, RegisterOrLiteral, TypeText,
 };
 pub use vdbe::metrics::CursorWork;
 pub use vdbe::{

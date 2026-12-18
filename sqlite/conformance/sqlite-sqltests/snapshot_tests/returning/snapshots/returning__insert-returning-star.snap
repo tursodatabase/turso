@@ -40,7 +40,7 @@ addr  opcode           p1  p2  p3  p4     p5  comment
   23    NewRowid        2   6   0          0  r[6]=rowid
   24    Affinity        7   3   0          0  r[7..10] = D, B, E
   25    NotExists       2  27   6          0
-  26    Halt         1555   0   0  t1.id   0
+  26    Halt         1555   0   0  t1.id   0  ABORT
   27    MakeRecord      7   3  10          0  r[10]=mkrec(r[7..9])
   28    Copy            8  11   0          0  r[11]=r[8]
   29    Copy            6  12   0          0  r[12]=r[6]

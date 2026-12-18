@@ -721,7 +721,7 @@ pub(super) fn emit_domain_cast_constraints(
                 "domain {} does not allow null values",
                 resolved.leaf().display_name()
             ),
-            on_error: None,
+            on_error: crate::error::ErrorAction::Abort,
         });
     }
 
@@ -775,7 +775,7 @@ pub(super) fn emit_domain_cast_constraints(
                     td.display_name(),
                     constraint_name
                 ),
-                on_error: None,
+                on_error: crate::vdbe::insn::HaltAction::ABORT,
                 description_reg: None,
             });
 

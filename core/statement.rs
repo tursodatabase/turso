@@ -1814,7 +1814,7 @@ impl Statement {
                         &self.pager,
                         0,
                         "",
-                        None,
+                        crate::vdbe::insn::HaltAction::ABORT,
                         None,
                     ) {
                         Ok(vdbe::execute::InsnFunctionStepResult::Done) => {

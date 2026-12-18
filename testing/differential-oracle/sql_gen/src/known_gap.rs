@@ -274,14 +274,6 @@ pub enum KnownGap {
     /// where SQLite skips the row. Avoided by not writing INSERT OR IGNORE
     /// into STRICT tables.
     StrictTypeCheckBeforeRowidConflict,
-    /// No issue yet, found by this fuzzer: when a row of INSERT OR ROLLBACK
-    /// has a value of the wrong type for a STRICT table, Turso rolls back
-    /// the transaction, where SQLite fails only the statement and keeps the
-    /// transaction open: `CREATE TABLE t (b INTEGER) STRICT; BEGIN; INSERT
-    /// OR ROLLBACK INTO t VALUES ('x'); COMMIT;` fails on Turso with no
-    /// transaction active. UPDATE OR ROLLBACK behaves the same. Avoided by
-    /// not writing INSERT OR ROLLBACK into STRICT tables.
-    OrRollbackRollsBackOnTypeError,
     /// #9029 (and #7474 after a rollback): in MVCC mode, when Turso chooses
     /// the rowid of a new row, it chooses another rowid than SQLite. Turso
     /// continues from the largest rowid that the table ever had, also after
@@ -310,7 +302,6 @@ impl KnownGap {
             | KnownGap::RollbackToRestoresPragmaDeferredViolationsInSqlite
             | KnownGap::PermutedParentKeyIsMismatch
             | KnownGap::StrictTypeCheckBeforeRowidConflict
-            | KnownGap::OrRollbackRollsBackOnTypeError
             | KnownGap::MvccAssignsOtherRowids => dialect == Dialect::Sqlite,
             KnownGap::TursopgRefusesAddColumnNotNull
             | KnownGap::TursopgRefusesDropConstrainedColumn
@@ -349,8 +340,7 @@ impl KnownGap {
             | KnownGap::DropTableUndercountsMissingParentInSqlite
             | KnownGap::RollbackToRestoresPragmaDeferredViolationsInSqlite
             | KnownGap::PermutedParentKeyIsMismatch
-            | KnownGap::StrictTypeCheckBeforeRowidConflict
-            | KnownGap::OrRollbackRollsBackOnTypeError => false,
+            | KnownGap::StrictTypeCheckBeforeRowidConflict => false,
         }
     }
 }

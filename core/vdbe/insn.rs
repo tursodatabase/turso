@@ -10,7 +10,7 @@ pub fn to_u32(v: usize) -> u32 {
 }
 
 use super::{execute, BranchOffset, CursorID, FuncCtx, InsnFunction, PageIdx};
-use crate::ast::{Name, ResolveType, SortOrder};
+use crate::ast::{Name, SortOrder};
 use crate::function::AccumulatorFunc;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::{
@@ -25,6 +25,35 @@ use crate::{
 use strum::EnumCount;
 use strum_macros::{EnumDiscriminants, FromRepr, VariantArray};
 use turso_macros::Description;
+
+/// What `Insn::Halt` does when it stops a statement with an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HaltAction {
+    /// Raise the error of the halt with this action (see
+    /// `LimboError::error_action`). A failed constraint keeps the action in
+    /// its violation. Every other error can only abort.
+    Error(crate::error::ErrorAction),
+    /// `RAISE(ABORT | FAIL | ROLLBACK)`: raise a `LimboError::Raise` with
+    /// this action.
+    Raise(crate::error::ErrorAction),
+    /// `RAISE(IGNORE)`: skip the row that fired the trigger.
+    Ignore,
+}
+
+impl HaltAction {
+    /// The action of a halt that raises a plain error, or no error.
+    pub const ABORT: Self = Self::Error(crate::error::ErrorAction::Abort);
+}
+
+impl std::fmt::Display for HaltAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Error(action) => write!(f, "{action}"),
+            Self::Raise(action) => write!(f, "RAISE({action})"),
+            Self::Ignore => f.write_str("RAISE(IGNORE)"),
+        }
+    }
+}
 
 /// The program run by an `Insn::Program` instruction.
 ///
@@ -1307,8 +1336,9 @@ pub enum Insn {
         constraint_info: Option<Box<ConstraintInfo>>,
         err_code: usize,
         description: String,
-        /// Override the program's resolve_type for error handling.
-        on_error: Option<ResolveType>,
+        /// What the halt does with its error. A halt without an error
+        /// (`err_code` 0) only reads it for `RAISE(IGNORE)`.
+        on_error: HaltAction,
         /// If set, read the error description from this register instead of
         /// the static `description` field (used by RAISE with expression messages).
         description_reg: Option<u32>,
@@ -1320,8 +1350,8 @@ pub enum Insn {
         target_reg: usize,   // P3
         description: String, // p4
         err_code: usize,     // p1
-        /// Override the program's resolve_type for error handling.
-        on_error: Option<ResolveType>, // p2
+        /// The action of the NOT NULL error (see `LimboError::error_action`).
+        on_error: crate::error::ErrorAction, // p2
     },
 
     /// Fail the statement because a row it writes fails a condition of a
