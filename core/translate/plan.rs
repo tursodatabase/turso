@@ -4247,7 +4247,7 @@ pub struct AutoIndexPrefilter {
     /// rows in this range instead of all rows of the table. `filter` still
     /// checks each row that the build reads, so the range must contain each
     /// row for which `filter` is true.
-    pub rowid_range: Option<SeekDef>,
+    pub(super) rowid_range: Option<SeekDef>,
 }
 
 /// A definition of a rowid/index search.

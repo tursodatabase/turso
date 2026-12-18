@@ -9703,7 +9703,7 @@ pub struct Index {
     /// For an automatic index: the bound WHERE terms of the statement that
     /// the build applies. This is not a partial index WHERE clause, so no
     /// code binds it as a schema expression.
-    pub prefilter: Option<Box<crate::translate::plan::AutoIndexPrefilter>>,
+    pub(crate) prefilter: Option<Box<crate::translate::plan::AutoIndexPrefilter>>,
     pub index_method: Option<Arc<dyn IndexMethodAttachment>>,
     /// ON CONFLICT clause from the constraint definition (PRIMARY KEY or UNIQUE).
     pub on_conflict: Option<ResolveType>,
