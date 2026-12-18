@@ -743,6 +743,46 @@ impl WriteSql for Stmt {
                 }
                 Ok(())
             }
+            Self::CreateFunctionTrigger {
+                trigger_name,
+                time,
+                event,
+                tbl_name,
+                function,
+                arguments,
+            } => {
+                s.keyword("CREATE")?;
+                s.keyword("TRIGGER")?;
+                trigger_name.write_sql(s, context)?;
+                time.write_sql(s, context)?;
+                event.write_sql(s, context)?;
+                s.keyword("ON")?;
+                tbl_name.write_sql(s, context)?;
+                s.keyword("FOR")?;
+                s.keyword("EACH")?;
+                s.keyword("ROW")?;
+                s.text("EXECUTE")?;
+                s.text("FUNCTION")?;
+                function.write_sql(s, context)?;
+                s.punct("(")?;
+                for (i, argument) in arguments.iter().enumerate() {
+                    if i > 0 {
+                        s.punct(",")?;
+                    }
+                    s.text(&format!("'{}'", argument.replace('\'', "''")))?;
+                }
+                s.punct(")")
+            }
+            Self::DropFunctionTrigger {
+                trigger_name,
+                tbl_name,
+            } => {
+                s.keyword("DROP")?;
+                s.keyword("TRIGGER")?;
+                trigger_name.write_sql(s, context)?;
+                s.keyword("ON")?;
+                tbl_name.write_sql(s, context)
+            }
             Self::CreateType {
                 if_not_exists,
                 type_name,

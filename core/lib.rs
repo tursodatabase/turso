@@ -152,14 +152,14 @@ pub(crate) use database::{DatabaseCatalog, InitState};
 pub(crate) use database::{DatabaseKey, RegistryEntry, DATABASE_MANAGER};
 pub use dialect::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, Catalog, CatalogApply,
-    CatalogCmd, CmdContext, CmdOrigin, CreateFunction, CreateIndex, CreateMaterializedView,
-    CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView,
-    CreateVirtualTable, Dependent, DependentObject, Dialect, DialectChecks, DialectTyping,
-    DomainDefinition, DropColumn, DropFunction, DropIndex, DropSchema, DropSequence, DropTable,
-    DropTrigger, DropType, DropView, EnumLabelChange, FunctionScope, GrantedPrivilege, NewOwner,
-    OwnerColumn, RelationName, RenameColumn, RenameTable, RewrittenTrigger, RewrittenView,
-    SqlFunction, SqlFunctionLookup, SqliteCatalog, StatementTimes, TableText,
-    TempTriggerOfRenamedTable,
+    CatalogCmd, CmdContext, CmdOrigin, CreateFunction, CreateFunctionTrigger, CreateIndex,
+    CreateMaterializedView, CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateType,
+    CreateView, CreateVirtualTable, Dependent, DependentObject, Dialect, DialectChecks,
+    DialectTyping, DomainDefinition, DropColumn, DropFunction, DropFunctionTrigger, DropIndex,
+    DropSchema, DropSequence, DropTable, DropTrigger, DropType, DropView, EnumLabelChange,
+    FunctionScope, GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn,
+    RenameTable, RewrittenTrigger, RewrittenView, SqlFunction, SqlFunctionLookup, SqliteCatalog,
+    StatementTimes, TableText, TempTriggerOfRenamedTable,
 };
 pub(crate) use error::bail_error;
 pub use error::{

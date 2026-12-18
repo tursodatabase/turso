@@ -1409,6 +1409,9 @@ impl Catalog for PostgresCatalog {
             CatalogCmd::CreateFunction(_) | CatalogCmd::DropFunction(_) => {
                 unreachable!("functions are stored above")
             }
+            CatalogCmd::CreateFunctionTrigger(_) | CatalogCmd::DropFunctionTrigger(_) => {
+                unreachable!("the catalog of SQLite refuses triggers of functions above")
+            }
         }
         Ok(())
     }

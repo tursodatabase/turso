@@ -88,6 +88,8 @@ impl StmtClass {
             | Stmt::DropRole { .. }
             | Stmt::CreateFunction { .. }
             | Stmt::DropFunction { .. }
+            | Stmt::CreateFunctionTrigger { .. }
+            | Stmt::DropFunctionTrigger { .. }
             | Stmt::Grant(_)
             | Stmt::CreateSequence { .. }
             | Stmt::CreateSchema { .. }
