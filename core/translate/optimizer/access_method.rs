@@ -8,7 +8,6 @@ use crate::ast::{self, SortOrder, TableInternalId};
 use turso_ext::{ConstraintInfo, ConstraintUsage, ResultCode};
 
 use crate::alloc::{TryClone, TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt};
-use crate::translate::collate::comparison_collation;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{comparison_of, do_comparison_affinity, walk_expr, WalkControl};
 use crate::translate::expr_context::ExprContext;
@@ -1516,7 +1515,14 @@ pub(super) fn tables_in_hashable_equal_test(
     if !reads_only(left, left_table)? || !reads_only(right, right_table)? {
         return Ok(None);
     }
-    if !comparison_collation(left, right, &ExprContext::new(Some(tables), resolver))?.can_hash() {
+    // The emitter of the hash join asks the same question, so the two agree
+    // on which terms a hash table can serve. The answer is the same for a
+    // hash table on each of the two operands.
+    let context = ExprContext::new(Some(tables), resolver);
+    if comparison
+        .hash_use(BinaryExprSide::Lhs, &context)?
+        .is_none()
+    {
         return Ok(None);
     }
     Ok(Some((left_table, right_table)))
