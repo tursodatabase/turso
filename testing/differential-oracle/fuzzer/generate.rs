@@ -25,6 +25,12 @@ pub struct GeneratedStatement {
     /// of an INSERT, UPDATE or DELETE, or the table of a DROP TABLE. The
     /// foreign key coverage report counts these writes.
     pub written_table: Option<String>,
+    /// Both engines must prepare the statement alike: an engine that
+    /// refuses it alone is an oracle failure, and when both refuse it, the
+    /// errors that the oracle knows must match. The generator writes such a
+    /// statement so that no part of it fails in one engine only. Other
+    /// statements are skipped when an engine refuses them.
+    pub prepare_agreement: bool,
 }
 
 impl std::fmt::Display for GeneratedStatement {
@@ -530,6 +536,7 @@ impl SqlGenerator for SqlGenBackend {
             unordered_limit_reason,
             check_unnesting_invariant,
             written_table: stmt.written_table().map(str::to_string),
+            prepare_agreement: false,
         })
     }
 
@@ -655,6 +662,7 @@ impl SqlGenerator for PropTestBackend {
             unordered_limit_reason: None,
             check_unnesting_invariant: false,
             written_table: None,
+            prepare_agreement: false,
         })
     }
 }
