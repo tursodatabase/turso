@@ -21,7 +21,8 @@ enum CollateStrength {
     None,
     /// From a column or from the type.
     Implicit,
-    /// Two different implicit collations met.
+    /// Two different implicit collations meet. Example: `a || b` for a text column `a` with
+    /// collation "C" and `b` with "POSIX".
     Conflict,
     /// From a COLLATE clause.
     Explicit,
@@ -113,8 +114,8 @@ impl CollationState {
         )
     }
 
-    /// The end of `select_common_collation`. With `none_ok`, a conflict gives no collation.
-    /// Otherwise it is an error.
+    /// Returns the collation, as the end of `select_common_collation` does. On a conflict it
+    /// returns 0 with `none_ok`, and fails otherwise.
     pub(super) fn common_collation(&self, typer: &Typer, none_ok: bool) -> Result<Oid> {
         if self.strength == CollateStrength::Conflict {
             if none_ok {
@@ -138,6 +139,7 @@ impl Parse<'_> {
     }
 
     /// `assign_expr_collations` for a sort or group key, where a collation conflict is an error.
+    /// Example: `ORDER BY a || b` fails when `a` and `b` have different implicit collations.
     pub(super) fn assign_sort_key_collations(&self, expr: &mut Expr) -> Result<()> {
         let mut context = CollationState::new();
         self.assign_collations_walker(expr, &mut context)?;
@@ -148,7 +150,7 @@ impl Parse<'_> {
     }
 
     /// Assigns the collations in `expr` and merges its collation into `context`.
-    /// [CollationState::common_collation] gives the result.
+    /// [CollationState::common_collation] returns the result.
     pub(super) fn merge_expr_collation(
         &self,
         expr: &mut Expr,
@@ -191,7 +193,7 @@ impl Parse<'_> {
                     return Ok(());
                 }
                 Typed::InlinableCall { call, body } => {
-                    // The call gives the collation. The body replaces the call at plan time,
+                    // The call sets the collation. The body replaces the call at plan time,
                     // so it needs its own collations too.
                     self.assign_expr_collations(body)?;
                     return self.assign_collations_walker(call, context);
@@ -233,11 +235,11 @@ impl Parse<'_> {
                 query_type,
                 ..
             } => {
-                // The IN comparison returns a boolean, so its left side gives no collation.
+                // The IN comparison returns a boolean, so its left side sets no collation.
                 if let Some(lhs) = lhs {
                     self.assign_expr_collations(lhs)?;
                 }
-                // A subquery gives its first column's collation, as implicit.
+                // A subquery has its first column's collation, as implicit.
                 let first_column = match query_type {
                     SubqueryType::RowValue { column, .. } => Some(*column),
                     SubqueryType::Array { .. } => Some(0),
@@ -314,7 +316,7 @@ impl Parse<'_> {
                     lower,
                     ..
                 } => {
-                    // Only the container gives the collation, not the subscripts.
+                    // Only the container sets the collation, not the subscripts.
                     for bound in upper.iter_mut().chain(lower.iter_mut()).flatten() {
                         self.assign_expr_collations(bound)?;
                     }
@@ -352,7 +354,8 @@ impl Parse<'_> {
             collation = INVALID_OID;
             strength = CollateStrength::None;
         }
-        // A conflict is no error here. A function that needs the collation fails at run time.
+        // A conflict is no error here. A function that needs the collation fails at run time:
+        // `a < b` with conflicting collations fails only when it compares a row.
         let result_collation = if strength == CollateStrength::Conflict {
             INVALID_OID
         } else {

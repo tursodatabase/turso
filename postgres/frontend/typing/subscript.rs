@@ -35,8 +35,8 @@ impl Parse<'_> {
             F_ARRAY_SUBSCRIPT_HANDLER | F_RAW_ARRAY_SUBSCRIPT_HANDLER => {
                 self.array_subscript_transform(indices, is_slice, container_type, element_type)?
             }
-            // FIXME(pg-subscript): jsonb subscripts need a transform to int4 or text and a fetch by
-            // jsonb_get_element. No test reads one yet.
+            // FIXME(pg-subscript): jsonb subscripts need a transform to int4 or text and a fetch
+            // by jsonb_get_element. No test reads one yet.
             F_JSONB_SUBSCRIPT_HANDLER => {
                 return Err(Error::unsupported("subscripts of jsonb are not supported"))
             }
@@ -48,7 +48,7 @@ impl Parse<'_> {
                 )))
             }
         };
-        // array_subscript_handler on a type with no typelem gives no type.
+        // array_subscript_handler returns no type for a type with no typelem.
         if !oid_is_valid(result_type) {
             return Err(cannot_subscript(&self.format_type_be(container_type)?));
         }
@@ -91,7 +91,8 @@ impl Parse<'_> {
             if is_slice {
                 let lower = match index.lower {
                     Some(lower) => Some(self.coerce_subscript(lower)?),
-                    // In a list with a slice, a single subscript means the slice from 1 to it.
+                    // In a list with a slice, a single subscript means the slice from 1 to it:
+                    // `a[2][1:2]` reads as `a[1:2][1:2]`.
                     None if !index.slice => Some(make_int4_const(1)),
                     None => None,
                 };
@@ -131,7 +132,8 @@ impl Parse<'_> {
         Ok((upper_indexpr, lower_indexpr, result_type))
     }
 
-    /// An array subscript, converted to int4 with an assignment cast.
+    /// Casts an array subscript to int4 with an assignment cast.
+    /// Example: `(ARRAY[10, 20, 30])[1.6]` rounds to 2 and returns 20.
     fn coerce_subscript(&mut self, subscript: Expr) -> Result<Expr> {
         let subscript_type = self.expr_type(&subscript)?;
         self.coerce_to_target_type(

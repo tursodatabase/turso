@@ -40,7 +40,8 @@ impl Error {
         Self::new(errcodes::ERRCODE_INTERNAL_ERROR, message)
     }
 
-    /// A statement that PostgreSQL accepts but this typer or the engine cannot handle yet.
+    /// The 0A000 error for a statement that PostgreSQL accepts but the typer or core cannot
+    /// run yet.
     pub(super) fn unsupported(message: impl Into<String>) -> Self {
         Self::new(errcodes::ERRCODE_FEATURE_NOT_SUPPORTED, message)
     }

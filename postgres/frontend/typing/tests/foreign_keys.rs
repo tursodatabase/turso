@@ -58,7 +58,7 @@ impl Catalog for UserTypes {
             typsubscript: 0,
             typelem: 0,
             typarray: 0,
-            // enum_in, enum_out for the enum; domain_in for the domain.
+            // domain_in for the domain, and anyenum_in for the enum.
             typinput: if typtype == 'd' { 2597 } else { 3504 },
             typoutput: 3505,
             // domain_recv for the domain, enum_recv for the enum.

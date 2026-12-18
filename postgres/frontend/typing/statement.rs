@@ -22,13 +22,13 @@ use crate::typing::oids::*;
 use crate::typing::typer::{StatementTyper, Typer};
 
 impl Typer {
-    /// The type of a condition.
+    /// Returns the type id of boolean, the type that WHERE, HAVING and CHECK require.
     pub(super) fn boolean(&self) -> TypeId {
         TypeId(BOOLOID)
     }
 
-    /// What the planner and code generator need to know about `function`, from pg_proc.
-    /// [FunctionProperties::sequence] is None: the frontend names the sequence functions.
+    /// Reads the strictness, volatility, leakproof flag and return type of `function` from
+    /// pg_proc. [FunctionProperties::sequence] is always None here.
     pub(super) fn function(&self, function: FunctionId) -> Result<FunctionProperties> {
         let procform = self.proc_row(function.0)?;
         let volatility = match procform.provolatile {
@@ -58,7 +58,8 @@ impl StatementTyper {
         self.parse(context).transform_expr(node)
     }
 
-    /// Picks the function of a call node whose arguments are typed.
+    /// Picks the pg_proc row of a call whose arguments are typed.
+    /// Example: `abs(x)` with an int8 `x` picks `abs(bigint)`, which runs `int8abs`.
     pub(super) fn call(
         &mut self,
         call: &mut Expr,
@@ -68,7 +69,9 @@ impl StatementTyper {
         self.parse(context).transform_func_call(call)
     }
 
-    /// Finishes a typed `expr` for `place`.
+    /// Applies the rule of the clause that `expr` is in (`place`).
+    /// Example: PostgreSQL has no truthy values. `WHERE 't'` is cast to boolean and `WHERE 1`
+    /// is an error. `LIMIT 2.5` is cast to int8 and returns 3 rows.
     pub(super) fn finish(
         &mut self,
         expr: &mut Expr,
@@ -111,14 +114,16 @@ impl StatementTyper {
         parse.assign_expr_collations(expr)
     }
 
-    /// Converts `expr` to the type of the column `target` (`transformAssignedExpr`, `cookDefault`).
+    /// Converts `expr` to the type of the column `target`.
+    /// Port of `transformAssignedExpr` and `cookDefault`.
+    /// Example: `INSERT INTO t (i) VALUES (2.5)` stores 3 in an int4 column.
     pub(super) fn assign(
         &mut self,
         expr: &mut Expr,
         target: &AssignTarget<'_>,
         context: &dyn ColumnTypes,
     ) -> Result<()> {
-        // The engine puts the column's default in place of DEFAULT.
+        // Core puts the column's default in place of DEFAULT.
         if matches!(expr, Expr::Default) {
             return Ok(());
         }
@@ -178,9 +183,9 @@ impl StatementTyper {
             restype = TEXTOID;
         }
         if rettype == VOIDOID {
-            // PostgreSQL ignores the body of a void function and inlines only a void body.
+            // Core can inline the call of a void function only when its body is void too.
             // FIXME(pg-fmgr-sql): PostgreSQL runs such a function in an SQL function executor and
-            // discards the value. The engine has no such executor.
+            // discards the value. Core has no such executor.
             if restype != VOIDOID {
                 return Err(Error::unsupported(format!(
                     "a call of a function that returns void, whose body is of type {}, is not supported",
@@ -226,8 +231,8 @@ impl StatementTyper {
         Ok(())
     }
 
-    /// Makes the inlined body of a strict SQL function give NULL when an argument is NULL,
-    /// as `CASE WHEN $1 IS NOT NULL AND ... THEN body END`. `parameters[n - 1]` types `$n`.
+    /// Wraps the inlined body of a strict SQL function so that it returns NULL when an argument
+    /// is NULL: `CASE WHEN $1 IS NOT NULL AND ... THEN body END`. `parameters[n - 1]` types `$n`.
     // Workaround for the missing SQL function executor. A subquery in the body still runs
     // for a NULL argument. No pg_catalog body has one that fails then.
     // FIXME(pg-fmgr-sql): the SQL function executor replaces this.
@@ -249,8 +254,8 @@ impl StatementTyper {
         let mut condition = None;
         for (position, ty) in parameters.iter().enumerate() {
             if parse.type_is_rowtype(ty.id.0)? {
-                // FIXME(pg-composite): a row of all NULLs is not a NULL argument, but `IS NOT NULL`
-                // tests each field. A test of the row value itself replaces this refusal.
+                // FIXME(pg-composite): a row of all NULLs is not a NULL argument, but
+                // `IS NOT NULL` tests each field. A test of the row value itself replaces this.
                 return Err(Error::unsupported(
                     "a call of a strict SQL function with a parameter of a row type, whose body is not strict, is not supported",
                 ));
@@ -287,6 +292,7 @@ impl StatementTyper {
     }
 
     /// Picks the common type of `inputs` and converts each to it.
+    /// Example: the column of `SELECT 1 UNION SELECT 2.5` is numeric.
     /// - `contexts`: the typing context of each input.
     pub(super) fn unify(
         &mut self,
@@ -306,7 +312,7 @@ impl StatementTyper {
         }
     }
 
-    /// The `transformValuesClause` part for one column of a VALUES list.
+    /// Port of the part of `transformValuesClause` that types one column of a VALUES list.
     fn unify_values(
         &mut self,
         inputs: &mut [&mut Expr],
@@ -328,7 +334,7 @@ impl StatementTyper {
         Ok(value_type(coltype, coltypmod, colcoll))
     }
 
-    /// The `transformSetOperationTree` part for one column of a set operation.
+    /// Port of the part of `transformSetOperationTree` that types one column of a set operation.
     /// Types it as a left-deep tree of two-input operations, as PostgreSQL does.
     /// - `all`: whether the last operation is UNION ALL.
     fn unify_set_operation(
@@ -347,7 +353,7 @@ impl StatementTyper {
                 parse.expr_collation(inputs[0])?,
             ));
         }
-        // The column of the operations so far.
+        // The column's type after the operations to the left of `index`.
         let mut left: Option<ValueType> = None;
         for index in 1..inputs.len() {
             let (done, rest) = inputs.split_at_mut(index);
@@ -369,7 +375,7 @@ impl StatementTyper {
                 .select_common_type(&[lcoltype, rcoltype], Some(context_name))?;
 
             // PostgreSQL's planner converts the other inputs later (generate_setop_tlist).
-            // The engine has no such step, so convert every input here.
+            // Core has no such step, so convert every input here.
             match &mut placeholder {
                 None => self.convert_set_operation_input(
                     done[0],
@@ -438,6 +444,7 @@ impl StatementTyper {
     }
 
     /// Port of `buildMergedJoinVar`: converts the two JOIN USING columns to the merged type.
+    /// Example: `a JOIN b USING (x)` with an int2 `a.x` and an int8 `b.x` has an int8 `x`.
     fn unify_join_using(
         &mut self,
         inputs: &mut [&mut Expr],
@@ -495,7 +502,7 @@ impl StatementTyper {
         Ok(types)
     }
 
-    /// `select_common_typmod` for inputs of different contexts.
+    /// Port of `select_common_typmod` for inputs that have different typing contexts.
     fn common_typmod(
         &mut self,
         inputs: &[&mut Expr],
@@ -518,7 +525,7 @@ impl StatementTyper {
         Ok(result)
     }
 
-    /// `select_common_collation` for inputs of different contexts.
+    /// Port of `select_common_collation` for inputs that have different typing contexts.
     fn common_collation(
         &mut self,
         inputs: &mut [&mut Expr],
@@ -532,8 +539,9 @@ impl StatementTyper {
         Ok(state)
     }
 
-    /// Finishes a query's result list. An untyped column becomes text, unless the query
-    /// is a set operation arm or an INSERT source (`resolveTargetListUnknowns`).
+    /// Casts each untyped column of a query's result list to text, unless the query is a set
+    /// operation arm or an INSERT source (`resolveTargetListUnknowns`).
+    /// Example: the column of `SELECT 'a'` is text.
     pub(super) fn finish_result_list(
         &mut self,
         columns: &mut [&mut Expr],
@@ -542,7 +550,7 @@ impl StatementTyper {
     ) -> Result<()> {
         match usage {
             ResultListUse::Query => {}
-            // The target gives the column its type.
+            // The UNION or the INSERT target decides the column's type later.
             ResultListUse::SetOperationArm | ResultListUse::InsertSource => return Ok(()),
         }
         let mut parse = self.parse(context);
@@ -564,7 +572,7 @@ impl StatementTyper {
         Ok(())
     }
 
-    /// The type and collation of a typed `expr`.
+    /// Returns the type, typmod and collation of a typed `expr`.
     pub(super) fn value_type(&self, expr: &Expr, context: &dyn ColumnTypes) -> Result<ValueType> {
         Ok(value_type(
             nodes::expr_type(context, expr)?,
@@ -587,6 +595,8 @@ impl StatementTyper {
     }
 
     /// Port of the column check of `analyzeCTE` for a recursive CTE.
+    /// Example: `WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1.5 FROM r ...)` fails
+    /// because `x` is integer in the first term but numeric overall.
     /// - `overall`: the column's type after the union of both terms.
     pub(super) fn check_recursive_column(
         &self,
@@ -626,7 +636,7 @@ impl StatementTyper {
     /// Returns each parameter's type. Fails when a parameter has no type.
     pub(super) fn finish_statement(&mut self) -> Result<Vec<DialectType>> {
         // FIXME(pg-typer-contract): PostgreSQL refuses `$1 IS NULL AND $1 = 1` here with 42P08
-        // (check_variable_parameters). This hook gets no tree. A hook with the typed tree fixes it.
+        // (check_variable_parameters). This hook gets no tree. A hook with the tree fixes it.
         let mut types = Vec::with_capacity(self.params.types.len());
         for (index, ptype) in self.params.types.iter().enumerate() {
             if *ptype == INVALID_OID || *ptype == UNKNOWNOID {
@@ -642,8 +652,8 @@ impl StatementTyper {
 }
 
 impl crate::typing::typer::Parse<'_> {
-    /// Port of `contain_nonstrict_functions`. False means `expr` is NULL when a parameter
-    /// that it reads is NULL.
+    /// Port of `contain_nonstrict_functions`. False means that `expr` is NULL when a
+    /// parameter that it reads is NULL.
     fn contain_nonstrict_functions(&self, expr: &Expr) -> Result<bool> {
         let mut args_only: Option<&Expr> = None;
         match expr {
@@ -721,7 +731,7 @@ fn value_type(typid: Oid, typmod: i32, collation: Oid) -> ValueType {
 }
 
 /// Refuses a row constructor used as a value.
-// FIXME(pg-composite): PostgreSQL computes a record value. The engine has no stored
+// FIXME(pg-composite): PostgreSQL computes a record value. Core has no stored
 // form for a record and fails with "row value misused".
 fn refuse_row_value(expr: &Expr) -> Result<()> {
     let Expr::Typed(node) = expr else {
