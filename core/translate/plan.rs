@@ -967,6 +967,10 @@ impl QueryDestination {
     }
 }
 
+/// The join order of a query. Most queries read one table, so the order
+/// keeps one member inline and needs no allocation for it.
+pub(super) type JoinOrder = smallvec::SmallVec<[JoinOrderMember; 1]>;
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct JoinOrderMember {
     /// The internal ID of the[TableReference]
@@ -1331,7 +1335,7 @@ pub(super) enum SimpleAggregate {
 pub struct SelectPlan {
     pub(crate) table_references: TableReferences,
     /// The order in which the tables are joined. Tables have usize Ids (their index in joined_tables)
-    pub(super) join_order: Vec<JoinOrderMember>,
+    pub(super) join_order: JoinOrder,
     /// the columns inside SELECT ... FROM
     pub(crate) result_columns: Vec<ResultSetColumn>,
     /// where clause split into a vec at 'AND' boundaries. all join conditions also get shoved in here,

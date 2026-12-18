@@ -281,7 +281,7 @@ fn split_window_layer(
         });
     }
 
-    let new_join_order = vec![JoinOrderMember {
+    let new_join_order = smallvec::smallvec![JoinOrderMember {
         table_id: subquery_id,
         original_idx: 0,
         is_outer: false,
