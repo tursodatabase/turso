@@ -51,6 +51,28 @@ WHERE id IN (SELECT id FROM logs ORDER BY created_at ASC LIMIT 1000);
 ```
 </Info>
 
+### DELETE on a View
+
+A view has no rows of its own. A `DELETE` on a view runs the `INSTEAD OF DELETE` triggers of the view for each row of the view that the `WHERE` clause selects, in place of a delete. The triggers can delete the rows of the tables of the view. Without such a trigger, the statement fails with `cannot modify v because it is a view`.
+
+```sql
+CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT);
+CREATE VIEW names AS SELECT id, name FROM people;
+
+CREATE TRIGGER names_delete INSTEAD OF DELETE ON names
+BEGIN
+    DELETE FROM people WHERE id = OLD.id;
+END;
+
+DELETE FROM names WHERE name = 'Alice';
+```
+
+- The statement reads all rows that it deletes before the first trigger runs, so the triggers do not change which rows it deletes.
+- The `WHERE` clause reads the view by its name, not by the alias of the statement, as in SQLite: `DELETE FROM v AS x WHERE x.a = 1` fails with `no such column: x.a`.
+- `OLD` holds the columns of the view. A view has no rowid.
+- `RETURNING` reads `OLD` after the triggers ran.
+- `changes()` is 0 after the statement. `PRAGMA count_changes` counts the rows that the `WHERE` clause selects.
+
 ## Examples
 
 ### Delete rows matching a condition
@@ -104,3 +126,4 @@ SELECT * FROM events;
 - [INSERT](/docs/sql-reference/statements/insert) for adding new rows
 - [DROP TABLE](/docs/sql-reference/statements/drop-table) for removing an entire table
 - [SELECT](/docs/sql-reference/statements/select) for querying data
+- [CREATE TRIGGER](/docs/sql-reference/statements/create-trigger) for the INSTEAD OF triggers that make a view writable

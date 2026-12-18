@@ -31,8 +31,10 @@ use crate::translate::select::{bind_query, compile_query, BoundQuery};
 use crate::translate::subquery::{bind_returning, BoundReturning};
 use crate::translate::trigger_exec::{
     fire_triggers, has_triggers_including_temp, FiringEvent, FiringRow, FiringStatement,
+    UpdatedColumns,
 };
 use crate::util::normalize_ident;
+use crate::vdbe::affinity::Affinity;
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
 use crate::vdbe::insn::Insn;
 use crate::{bail_parse_error, Connection, Result};
@@ -138,6 +140,8 @@ impl BoundViewWrite {
 enum ViewRows {
     /// The rows of an INSERT.
     Insert(ViewInsert),
+    /// The rows of the view that a DELETE deletes: a SELECT of the view.
+    Delete(Box<BoundQuery>),
 }
 
 /// The rows of an INSERT on a view.
@@ -267,6 +271,114 @@ pub(super) fn bind_insert(
     })
 }
 
+/// Binds `DELETE FROM view ...`, as SQLite's sqlite3DeleteFrom does for a
+/// view.
+#[expect(clippy::too_many_arguments)]
+pub(super) fn bind_delete(
+    target: ViewTarget,
+    resolver: &Resolver,
+    binder: &mut BindContext<'_>,
+    connection: &Arc<Connection>,
+    root: &BindScope,
+    with: Option<With>,
+    indexed: Option<ast::Indexed>,
+    where_clause: Option<Box<ast::Expr>>,
+    mut returning: Vec<ResultColumn>,
+) -> Result<BoundViewWrite> {
+    resolver
+        .catalog
+        .dialect
+        .checks()
+        .check_view_write("DELETE", &target.view.name)?;
+    // A view has no index.
+    if let Some(ast::Indexed::IndexedBy(index)) = indexed {
+        bail_parse_error!("no such index: {}", index.as_str());
+    }
+    let cte_scope = with
+        .map(|with| CteScope::new(with, None, &[], binder))
+        .transpose()?;
+    let scope = BindScope {
+        ctes: cte_scope.as_ref(),
+        ..*root
+    };
+    let table = target.bind(resolver, binder, connection)?;
+    check_writable(
+        resolver,
+        &target,
+        &table,
+        TriggerEvent::Delete,
+        None,
+        connection,
+    )?;
+    let rows = bind_view_rows(resolver, binder, connection, &scope, &target, where_clause)?;
+    let returning = bind_view_returning(
+        resolver,
+        binder,
+        connection,
+        &scope,
+        &table,
+        target.namespace,
+        &mut returning,
+    );
+    Ok(BoundViewWrite {
+        table,
+        namespace: target.namespace,
+        or_conflict: None,
+        rows: ViewRows::Delete(Box::new(rows)),
+        returning,
+    })
+}
+
+/// Binds `SELECT * FROM view WHERE where_clause`, the rows of the view that
+/// an UPDATE or DELETE on the view changes, as SQLite's
+/// sqlite3MaterializeView does. As there, the SELECT names the view with its
+/// database and without the alias of the statement.
+fn bind_view_rows(
+    resolver: &Resolver,
+    binder: &mut BindContext<'_>,
+    connection: &Arc<Connection>,
+    scope: &BindScope,
+    target: &ViewTarget,
+    where_clause: Option<Box<ast::Expr>>,
+) -> Result<BoundQuery> {
+    let database = resolver
+        .namespace_name(target.namespace.database_id)
+        .map(ast::Name::exact);
+    let view = QualifiedName {
+        namespace: database,
+        name: ast::Name::exact(target.view.name.clone()),
+        alias: None,
+    };
+    let select = ast::Select {
+        with: None,
+        body: ast::SelectBody {
+            select: ast::OneSelect::Select {
+                distinctness: None,
+                columns: vec![ResultColumn::Star],
+                from: Some(ast::FromClause {
+                    select: Box::new(ast::SelectTable::Table(view, None, None)),
+                    joins: vec![],
+                }),
+                where_clause,
+                group_by: None,
+                window_clause: vec![],
+            },
+            compounds: vec![],
+        },
+        order_by: vec![],
+        limit: None,
+    };
+    bind_query(
+        select,
+        resolver,
+        binder,
+        QueryDestination::Unset,
+        connection,
+        scope,
+        false,
+    )
+}
+
 /// Refuses the statement when the view has no INSTEAD OF trigger for
 /// `event`, as SQLite's sqlite3IsReadOnly does. A RETURNING clause does not
 /// count as a trigger here.
@@ -275,7 +387,7 @@ fn check_writable(
     target: &ViewTarget,
     table: &BTreeTable,
     event: TriggerEvent,
-    set_columns: Option<crate::translate::trigger_exec::UpdatedColumns<'_>>,
+    set_columns: Option<UpdatedColumns<'_>>,
     connection: &Connection,
 ) -> Result<()> {
     if !has_triggers_including_temp(
@@ -400,10 +512,13 @@ pub(super) fn compile(
             insert,
             returning,
         ),
+        ViewRows::Delete(rows) => compile_delete(
+            program, resolver, connection, &table, namespace, *rows, returning,
+        ),
     }
 }
 
-/// What a statement on a view does for each row after the triggers: it
+/// What a statement on a view does for each row besides the triggers: it
 /// counts the row and adds the row of its RETURNING clause.
 struct RowEnd {
     /// The register that counts the rows for PRAGMA count_changes.
@@ -476,10 +591,23 @@ impl RowEnd {
         })
     }
 
-    /// Emits the end of a row whose triggers fired: the count of the row and
-    /// the row of RETURNING, which reads the columns of the view from
-    /// `row_start`, NEW for INSERT and UPDATE and OLD for DELETE.
-    fn emit_row(
+    /// Emits the count of a row for PRAGMA count_changes. As in SQLite, an
+    /// INSERT or UPDATE counts a row after its triggers, so a row that a
+    /// trigger skips with RAISE(IGNORE) does not count, and a DELETE counts
+    /// a row before its triggers.
+    fn count_row(&self, program: &mut ProgramBuilder) {
+        if let Some(count_reg) = self.count_reg {
+            program.emit_insn(Insn::AddImm {
+                register: count_reg,
+                value: 1,
+            });
+        }
+    }
+
+    /// Emits the row of RETURNING for a row whose triggers fired, which reads
+    /// the columns of the view from `row_start`: NEW for INSERT and UPDATE,
+    /// and OLD for DELETE.
+    fn emit_returning_row(
         &mut self,
         program: &mut ProgramBuilder,
         resolver: &mut Resolver,
@@ -489,12 +617,6 @@ impl RowEnd {
     ) -> Result<()> {
         if let Some(error) = self.returning_error.take() {
             return Err(error);
-        }
-        if let Some(count_reg) = self.count_reg {
-            program.emit_insn(Insn::AddImm {
-                register: count_reg,
-                value: 1,
-            });
         }
         if let Some(returning) = &mut self.returning {
             emit_insert_returning_row(
@@ -621,7 +743,8 @@ fn compile_insert(
     }
     let row = FiringRow::new(Some((new_start..=rowid_reg).collect()), None, row_done);
     fire_triggers(program, resolver, &firing, &triggers, &row)?;
-    row_end.emit_row(program, resolver, table, new_start, rowid_reg)?;
+    row_end.count_row(program);
+    row_end.emit_returning_row(program, resolver, table, new_start, rowid_reg)?;
     program.preassign_label_to_next_insn(row_done);
     if let Some(rows) = &source_rows {
         program.emit_insn(Insn::Next {
@@ -634,6 +757,85 @@ fn compile_insert(
     program.preassign_label_to_next_insn(end_label);
     row_end.finish(program, "rows inserted");
     Ok(())
+}
+
+/// Compiles `DELETE FROM view ...`: the rows of the view that the WHERE
+/// clause selects go to an ephemeral table first, as in SQLite's
+/// sqlite3MaterializeView, so that the triggers do not change them. Then,
+/// for each row, the row is OLD, and the INSTEAD OF DELETE triggers fire.
+fn compile_delete(
+    program: &mut ProgramBuilder,
+    resolver: &mut Resolver,
+    connection: &Arc<Connection>,
+    table: &Arc<BTreeTable>,
+    namespace: NamespaceRef,
+    rows: BoundQuery,
+    returning: Result<Option<(TableReferences, BoundReturning)>>,
+) -> Result<()> {
+    // SQLite gives the triggers of a DELETE no conflict resolution.
+    let firing = FiringStatement {
+        table,
+        namespace,
+        event: FiringEvent::Delete,
+        conflict_override: None,
+    };
+    let triggers = resolver
+        .triggers()
+        .of(&firing, ast::TriggerTime::InsteadOf)?;
+    let rows_cursor = emit_rows_into_table(program, resolver, connection, rows, table)?;
+    let mut row_end = RowEnd::start(program, resolver, connection, table, returning)?;
+    let end_label = program.allocate_label();
+    let row_done = program.allocate_label();
+    let loop_start = program.allocate_label();
+    program.emit_insn(Insn::Rewind {
+        cursor_id: rows_cursor,
+        pc_if_empty: end_label,
+    });
+    program.preassign_label_to_next_insn(loop_start);
+    let (old_start, old_rowid) = emit_view_row(program, table, rows_cursor);
+    let row = FiringRow::new(None, Some((old_start..=old_rowid).collect()), row_done);
+    row_end.count_row(program);
+    fire_triggers(program, resolver, &firing, &triggers, &row)?;
+    row_end.emit_returning_row(program, resolver, table, old_start, old_rowid)?;
+    program.preassign_label_to_next_insn(row_done);
+    program.emit_insn(Insn::Next {
+        cursor_id: rows_cursor,
+        pc_if_next: loop_start,
+        fullscan: false,
+        is_index: false,
+    });
+    program.preassign_label_to_next_insn(end_label);
+    row_end.finish(program, "rows deleted");
+    Ok(())
+}
+
+/// Reads the row of the view at `rows_cursor`, a row of the table that
+/// [emit_rows_into_table] wrote, into new registers: one for each column of
+/// the view, and then the rowid of the row in the table. Returns the first
+/// register and the register of the rowid. As SQLite's
+/// sqlite3ExprCodeGetColumnOfTable, the read gives a column of REAL
+/// affinity a floating point value.
+fn emit_view_row(
+    program: &mut ProgramBuilder,
+    table: &BTreeTable,
+    rows_cursor: usize,
+) -> (usize, usize) {
+    let column_count = table.columns().len();
+    let start = program.alloc_registers(column_count + 1);
+    for (index, column) in table.columns().iter().enumerate() {
+        program.emit_column_or_rowid(rows_cursor, index, start + index);
+        if column.affinity() == Affinity::Real {
+            program.emit_insn(Insn::RealAffinity {
+                register: start + index,
+            });
+        }
+    }
+    let rowid = start + column_count;
+    program.emit_insn(Insn::RowId {
+        cursor_id: rows_cursor,
+        dest: rowid,
+    });
+    (start, rowid)
 }
 
 /// Emits `query`, which writes its rows into a new ephemeral table, and

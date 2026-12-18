@@ -875,18 +875,31 @@ fn bind_statement(
             if where_clause.is_none() && connection.get_dml_require_where() {
                 bail_parse_error!("DELETE without a WHERE clause is not allowed when require_where (or i_am_a_dummy) is enabled");
             }
-            BoundStatement::Delete(Box::new(delete::bind_delete(
-                &tbl_name,
-                resolver,
-                where_clause,
-                returning,
-                indexed,
-                with,
-                truncate,
-                binder,
-                connection,
-                root,
-            )?))
+            match view_dml::ViewTarget::find(resolver, &tbl_name) {
+                Some(view) => BoundStatement::ViewWrite(Box::new(view_dml::bind_delete(
+                    view,
+                    resolver,
+                    binder,
+                    connection,
+                    root,
+                    with,
+                    indexed,
+                    where_clause,
+                    returning,
+                )?)),
+                None => BoundStatement::Delete(Box::new(delete::bind_delete(
+                    &tbl_name,
+                    resolver,
+                    where_clause,
+                    returning,
+                    indexed,
+                    with,
+                    truncate,
+                    binder,
+                    connection,
+                    root,
+                )?)),
+            }
         }
         _ => unreachable!("only SELECT and DML have a bound statement"),
     })
