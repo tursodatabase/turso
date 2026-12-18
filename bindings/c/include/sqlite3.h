@@ -209,6 +209,21 @@ void *sqlite3_commit_hook(sqlite3 *db, int (*xCallback)(void *), void *pArg);
 
 void *sqlite3_rollback_hook(sqlite3 *db, void (*xCallback)(void *), void *pArg);
 
+void *sqlite3_preupdate_hook(sqlite3 *db,
+                             void (*xPreUpdate)(void *pCtx, sqlite3 *db, int op, const char *zDb,
+                                                const char *zName, sqlite3_int64 iKey1, sqlite3_int64 iKey2),
+                             void *pCtx);
+
+int sqlite3_preupdate_old(sqlite3 *db, int iIdx, void **ppValue);
+
+int sqlite3_preupdate_new(sqlite3 *db, int iIdx, void **ppValue);
+
+int sqlite3_preupdate_count(sqlite3 *db);
+
+int sqlite3_preupdate_depth(sqlite3 *db);
+
+int sqlite3_preupdate_blobwrite(sqlite3 *db);
+
 int sqlite3_total_changes(sqlite3 *_db);
 
 int64_t sqlite3_total_changes64(sqlite3 *_db);

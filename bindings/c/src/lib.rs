@@ -228,6 +228,7 @@ struct HookArgs {
     update: usize,
     commit: usize,
     rollback: usize,
+    preupdate: usize,
 }
 
 impl Drop for sqlite3Inner {
@@ -1068,6 +1069,205 @@ unsafe extern "C" fn sqlite3_rollback_hook(
     });
     inner.conn.set_rollback_hook(hook);
     previous as *mut ffi::c_void
+}
+
+/// The callback of sqlite3_preupdate_hook: pArg, the handle, the operation,
+/// the database name, the table name, the rowid before the change and the
+/// rowid after it.
+type PreUpdateHookFn = unsafe extern "C" fn(
+    *mut ffi::c_void,
+    *mut sqlite3,
+    ffi::c_int,
+    *const ffi::c_char,
+    *const ffi::c_char,
+    i64,
+    i64,
+);
+
+/// A change that a callback of sqlite3_preupdate_hook runs for, which
+/// sqlite3_preupdate_old, sqlite3_preupdate_new, sqlite3_preupdate_count and
+/// sqlite3_preupdate_depth read.
+struct CurrentPreUpdate {
+    db: usize,
+    /// Valid until the callback returns, when the entry is removed.
+    change: *const turso_core::PreUpdate<'static>,
+    /// The values that sqlite3_preupdate_old and sqlite3_preupdate_new gave.
+    /// They stay valid until the callback returns, as in SQLite.
+    // The C code keeps pointers to the values, so each value has its own box
+    // and does not move when the vector grows.
+    #[allow(clippy::vec_box)]
+    values: Vec<Box<sqlite3_value>>,
+}
+
+thread_local! {
+    /// The changes whose callbacks run on this thread, the innermost last.
+    static CURRENT_PREUPDATES: std::cell::RefCell<Vec<CurrentPreUpdate>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Removes the innermost entry of CURRENT_PREUPDATES when the callback
+/// returns.
+struct CurrentPreUpdateGuard;
+
+impl Drop for CurrentPreUpdateGuard {
+    fn drop(&mut self) {
+        CURRENT_PREUPDATES.with(|current| current.borrow_mut().pop());
+    }
+}
+
+/// Registers a callback that is called before a row of a table is inserted,
+/// updated or deleted, or removes it when `callback` is NULL. Returns the
+/// pArg of the previous call, or NULL for the first call.
+#[no_mangle]
+unsafe extern "C" fn sqlite3_preupdate_hook(
+    db: *mut sqlite3,
+    callback: Option<PreUpdateHookFn>,
+    p_arg: *mut ffi::c_void,
+) -> *mut ffi::c_void {
+    if db.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mut inner = (*db).inner.lock().unwrap();
+    let previous = std::mem::replace(&mut inner.hook_args.preupdate, p_arg as usize);
+    let db_address = db as usize;
+    let hook: Option<turso_core::PreUpdateHook> = callback.map(|callback| {
+        let arg = p_arg as usize;
+        Box::new(move |change: &turso_core::PreUpdate<'_>| {
+            let op = match change.change() {
+                turso_core::RowChange::Insert => SQLITE_INSERT,
+                turso_core::RowChange::Update => SQLITE_UPDATE,
+                turso_core::RowChange::Delete => SQLITE_DELETE,
+            };
+            let database = CString::new(change.database()).unwrap_or_default();
+            let table = CString::new(change.table()).unwrap_or_default();
+            CURRENT_PREUPDATES.with(|current| {
+                current.borrow_mut().push(CurrentPreUpdate {
+                    db: db_address,
+                    change: (change as *const turso_core::PreUpdate<'_>)
+                        .cast::<turso_core::PreUpdate<'static>>(),
+                    values: Vec::new(),
+                })
+            });
+            let _current = CurrentPreUpdateGuard;
+            // SAFETY: the caller keeps pArg valid while the hook is set.
+            unsafe {
+                callback(
+                    arg as *mut ffi::c_void,
+                    db_address as *mut sqlite3,
+                    op,
+                    database.as_ptr(),
+                    table.as_ptr(),
+                    change.old_rowid(),
+                    change.new_rowid(),
+                )
+            }
+        }) as turso_core::PreUpdateHook
+    });
+    inner.conn.set_preupdate_hook(hook);
+    previous as *mut ffi::c_void
+}
+
+/// Gives in `*value` the value of column `column` of the row before the
+/// change that the running pre-update callback of `db` reports.
+#[no_mangle]
+unsafe extern "C" fn sqlite3_preupdate_old(
+    db: *mut sqlite3,
+    column: ffi::c_int,
+    value: *mut *mut ffi::c_void,
+) -> ffi::c_int {
+    preupdate_value(db, column, value, true)
+}
+
+/// Gives in `*value` the value of column `column` of the row after the
+/// change that the running pre-update callback of `db` reports.
+#[no_mangle]
+unsafe extern "C" fn sqlite3_preupdate_new(
+    db: *mut sqlite3,
+    column: ffi::c_int,
+    value: *mut *mut ffi::c_void,
+) -> ffi::c_int {
+    preupdate_value(db, column, value, false)
+}
+
+/// The number of columns of the row that the running pre-update callback
+/// of `db` reports, or 0 when no callback runs.
+#[no_mangle]
+unsafe extern "C" fn sqlite3_preupdate_count(db: *mut sqlite3) -> ffi::c_int {
+    with_current_preupdate(db, |change| change.column_count() as ffi::c_int).unwrap_or(0)
+}
+
+/// The trigger depth of the change that the running pre-update callback of
+/// `db` reports: 0 for a change of the statement, 1 for a trigger that the
+/// statement fires, and so on. 0 when no callback runs.
+#[no_mangle]
+unsafe extern "C" fn sqlite3_preupdate_depth(db: *mut sqlite3) -> ffi::c_int {
+    with_current_preupdate(db, |change| change.depth() as ffi::c_int).unwrap_or(0)
+}
+
+/// Always -1: Turso has no incremental blob write that calls the pre-update
+/// hook.
+#[no_mangle]
+unsafe extern "C" fn sqlite3_preupdate_blobwrite(_db: *mut sqlite3) -> ffi::c_int {
+    -1
+}
+
+/// Calls `read` with the change that the innermost running pre-update
+/// callback of `db` reports, or gives None when no callback of `db` runs.
+fn with_current_preupdate<T>(
+    db: *mut sqlite3,
+    read: impl FnOnce(&turso_core::PreUpdate<'_>) -> T,
+) -> Option<T> {
+    CURRENT_PREUPDATES.with(|current| {
+        let current = current.borrow();
+        let entry = current.last().filter(|entry| entry.db == db as usize)?;
+        // SAFETY: the entry is removed when the callback returns, and the
+        // change lives until then.
+        Some(read(unsafe { &*entry.change }))
+    })
+}
+
+/// The value of column `column` of the row before (`old`) or after the
+/// change of the running pre-update callback of `db`, stored in `*value`,
+/// with the result code of sqlite3_preupdate_old and sqlite3_preupdate_new.
+unsafe fn preupdate_value(
+    db: *mut sqlite3,
+    column: ffi::c_int,
+    value: *mut *mut ffi::c_void,
+    old: bool,
+) -> ffi::c_int {
+    let rc = CURRENT_PREUPDATES.with(|current| {
+        let mut current = current.borrow_mut();
+        let Some(entry) = current.last_mut().filter(|entry| entry.db == db as usize) else {
+            return SQLITE_MISUSE;
+        };
+        // SAFETY: the entry is removed when the callback returns, and the
+        // change lives until then.
+        let change = unsafe { &*entry.change };
+        // As in SQLite, a change without the row is SQLITE_MISUSE for each
+        // column, and a negative column is not in the row.
+        let column = usize::try_from(column).unwrap_or(usize::MAX);
+        let column_value = if old {
+            change.old_value(column)
+        } else {
+            change.new_value(column)
+        };
+        match column_value {
+            Ok(column_value) => {
+                let mut boxed = Box::new(sqlite3_value::new(column_value.clone()));
+                *value = boxed.as_mut() as *mut sqlite3_value as *mut ffi::c_void;
+                entry.values.push(boxed);
+                SQLITE_OK
+            }
+            Err(turso_core::PreUpdateValueError::NoRow) => SQLITE_MISUSE,
+            Err(turso_core::PreUpdateValueError::NoColumn) => SQLITE_RANGE,
+        }
+    });
+    // As in SQLite, each call sets the error code of the handle, also to
+    // SQLITE_OK.
+    if !db.is_null() {
+        set_db_err_code(&mut (*db).inner.lock().unwrap(), rc);
+    }
+    rc
 }
 
 /// Type for C busy handler callback function.

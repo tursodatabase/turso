@@ -705,7 +705,7 @@ Modifiers:
 | sqlite3_commit_hook      | ✅ Yes     |         |
 | sqlite3_rollback_hook    | ✅ Yes     | Also called when sqlite3_close() rolls back a transaction, as in SQLite |
 | sqlite3_update_hook      | ✅ Yes     |         |
-| sqlite3_preupdate_hook   | ❌ No      |         |
+| sqlite3_preupdate_hook   | ✅ Yes     | With sqlite3_preupdate_old, _new, _count and _depth. sqlite3_preupdate_blobwrite always returns -1 |
 | sqlite3_unlock_notify    | ❌ No      |         |
 | sqlite3_wal_hook         | ❌ No      |         |
 

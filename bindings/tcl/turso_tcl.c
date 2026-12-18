@@ -74,6 +74,7 @@ typedef struct TursoDb {
     Tcl_Obj        *commit_hook;      /* [db commit_hook SCRIPT] */
     Tcl_Obj        *update_hook;      /* [db update_hook SCRIPT] */
     Tcl_Obj        *rollback_hook;    /* [db rollback_hook SCRIPT] */
+    Tcl_Obj        *preupdate_hook;   /* [db preupdate hook SCRIPT] */
 } TursoDb;
 
 /* The commit hook runs its script. As in the upstream binding, an error or
@@ -114,9 +115,30 @@ static void tcl_update_hook(void *cd, int op, const char *db_name,
     Tcl_DecrRefCount(cmd);
 }
 
-/* [db update_hook ?SCRIPT?] and [db rollback_hook ?SCRIPT?], as DbHookCmd
- * of the upstream binding: the result is the script that was set, and an
- * empty SCRIPT removes the hook. */
+/* The pre-update hook runs its script with five more arguments: the
+ * operation, the database, the table, the rowid before the change and the
+ * rowid after it. */
+static void tcl_preupdate_hook(void *cd, sqlite3 *db, int op,
+                               const char *db_name, const char *table,
+                               sqlite_int64 old_rowid, sqlite_int64 new_rowid)
+{
+    TursoDb *tdb = (TursoDb *)cd;
+    static const char *ops[] = {"DELETE", "INSERT", "UPDATE"};
+    (void)db;
+    Tcl_Obj *cmd = Tcl_DuplicateObj(tdb->preupdate_hook);
+    Tcl_IncrRefCount(cmd);
+    Tcl_ListObjAppendElement(NULL, cmd, Tcl_NewStringObj(ops[(op - 1) / 9], -1));
+    Tcl_ListObjAppendElement(NULL, cmd, Tcl_NewStringObj(db_name, -1));
+    Tcl_ListObjAppendElement(NULL, cmd, Tcl_NewStringObj(table, -1));
+    Tcl_ListObjAppendElement(NULL, cmd, Tcl_NewWideIntObj(old_rowid));
+    Tcl_ListObjAppendElement(NULL, cmd, Tcl_NewWideIntObj(new_rowid));
+    Tcl_EvalObjEx(tdb->interp, cmd, TCL_EVAL_DIRECT);
+    Tcl_DecrRefCount(cmd);
+}
+
+/* [db update_hook ?SCRIPT?], [db rollback_hook ?SCRIPT?] and [db preupdate
+ * hook ?SCRIPT?], as DbHookCmd of the upstream binding: the result is the
+ * script that was set, and an empty SCRIPT removes the hook. */
 static void set_hook_script(Tcl_Interp *interp, TursoDb *tdb, Tcl_Obj *arg,
                             Tcl_Obj **hook)
 {
@@ -131,6 +153,7 @@ static void set_hook_script(Tcl_Interp *interp, TursoDb *tdb, Tcl_Obj *arg,
         *hook = arg;
         Tcl_IncrRefCount(*hook);
     }
+    sqlite3_preupdate_hook(tdb->db, tdb->preupdate_hook ? tcl_preupdate_hook : NULL, tdb);
     sqlite3_update_hook(tdb->db, tdb->update_hook ? tcl_update_hook : NULL, tdb);
     sqlite3_rollback_hook(tdb->db, tdb->rollback_hook ? tcl_rollback_hook : NULL, tdb);
 }
@@ -142,6 +165,7 @@ static void clear_hooks(TursoDb *tdb)
     sqlite3_commit_hook(tdb->db, NULL, NULL);
     sqlite3_update_hook(tdb->db, NULL, NULL);
     sqlite3_rollback_hook(tdb->db, NULL, NULL);
+    sqlite3_preupdate_hook(tdb->db, NULL, NULL);
 }
 
 /* The engine calls this every N virtual machine steps; a non-zero result
@@ -624,6 +648,7 @@ static void TursoDbFree(ClientData cd)
     if (tdb->commit_hook) Tcl_DecrRefCount(tdb->commit_hook);
     if (tdb->update_hook) Tcl_DecrRefCount(tdb->update_hook);
     if (tdb->rollback_hook) Tcl_DecrRefCount(tdb->rollback_hook);
+    if (tdb->preupdate_hook) Tcl_DecrRefCount(tdb->preupdate_hook);
     Tcl_Free((char *)tdb);
 }
 
@@ -983,11 +1008,69 @@ static int TursoDbCmd(ClientData cd, Tcl_Interp *interp,
                                                   : &tdb->rollback_hook);
         return TCL_OK;
 
+    /* ---- preupdate count|depth|hook|new|old ?ARGS? ---- */
+
+    case CMD_PREUPDATE: {
+        static const char *subs[] = {"count", "depth", "hook", "new", "old", NULL};
+        enum { PRE_COUNT, PRE_DEPTH, PRE_HOOK, PRE_NEW, PRE_OLD };
+        int sub;
+        if (objc < 3) {
+            Tcl_WrongNumArgs(interp, 2, objv, "SUB-COMMAND ?ARGS?");
+            return TCL_ERROR;
+        }
+        if (Tcl_GetIndexFromObj(interp, objv[2], subs, "sub-command", 0,
+                                &sub) != TCL_OK) {
+            return TCL_ERROR;
+        }
+        switch (sub) {
+        case PRE_COUNT:
+            Tcl_SetObjResult(interp,
+                             Tcl_NewIntObj(sqlite3_preupdate_count(tdb->db)));
+            return TCL_OK;
+        case PRE_DEPTH:
+            if (objc != 3) {
+                Tcl_WrongNumArgs(interp, 3, objv, "");
+                return TCL_ERROR;
+            }
+            Tcl_SetObjResult(interp,
+                             Tcl_NewIntObj(sqlite3_preupdate_depth(tdb->db)));
+            return TCL_OK;
+        case PRE_HOOK:
+            if (objc > 4) {
+                Tcl_WrongNumArgs(interp, 2, objv, "hook ?SCRIPT?");
+                return TCL_ERROR;
+            }
+            set_hook_script(interp, tdb, objc == 4 ? objv[3] : NULL,
+                            &tdb->preupdate_hook);
+            return TCL_OK;
+        default: {
+            int idx;
+            void *value = NULL;
+            int rc;
+            if (objc != 4) {
+                Tcl_WrongNumArgs(interp, 3, objv, "INDEX");
+                return TCL_ERROR;
+            }
+            if (Tcl_GetIntFromObj(interp, objv[3], &idx) != TCL_OK) {
+                return TCL_ERROR;
+            }
+            rc = sub == PRE_OLD ? sqlite3_preupdate_old(tdb->db, idx, &value)
+                                : sqlite3_preupdate_new(tdb->db, idx, &value);
+            if (rc != SQLITE_OK) {
+                Tcl_AppendResult(interp, sqlite3_errmsg(tdb->db), NULL);
+                return TCL_ERROR;
+            }
+            Tcl_SetObjResult(interp,
+                             Tcl_NewStringObj((const char *)sqlite3_value_text(value), -1));
+            return TCL_OK;
+        }
+        }
+    }
+
     case CMD_BUSY:
     case CMD_AUTH:
     case CMD_AUTHORIZER:
     case CMD_WAL_HOOK:
-    case CMD_PREUPDATE:
     case CMD_TRACE:
     case CMD_TRACE_V2:
     case CMD_PROFILE:

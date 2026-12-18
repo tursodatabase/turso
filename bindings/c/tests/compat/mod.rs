@@ -77,6 +77,25 @@ extern "C" {
         callback: Option<unsafe extern "C" fn(*mut libc::c_void)>,
         arg: *mut libc::c_void,
     ) -> *mut libc::c_void;
+    fn sqlite3_preupdate_hook(
+        db: *mut sqlite3,
+        callback: Option<
+            unsafe extern "C" fn(
+                *mut libc::c_void,
+                *mut sqlite3,
+                i32,
+                *const libc::c_char,
+                *const libc::c_char,
+                i64,
+                i64,
+            ),
+        >,
+        arg: *mut libc::c_void,
+    ) -> *mut libc::c_void;
+    fn sqlite3_preupdate_old(db: *mut sqlite3, column: i32, value: *mut *mut libc::c_void) -> i32;
+    fn sqlite3_preupdate_new(db: *mut sqlite3, column: i32, value: *mut *mut libc::c_void) -> i32;
+    fn sqlite3_preupdate_count(db: *mut sqlite3) -> i32;
+    fn sqlite3_preupdate_depth(db: *mut sqlite3) -> i32;
     fn sqlite3_errmsg(db: *mut sqlite3) -> *const libc::c_char;
     fn sqlite3_free(ptr: *mut libc::c_void);
     fn sqlite3_prepare_v2(
@@ -4373,6 +4392,113 @@ mod tests {
             assert_eq!(exec(db, c"BEGIN; INSERT INTO t VALUES(5);"), SQLITE_OK);
             assert_eq!(sqlite3_close(db), SQLITE_OK);
             assert_eq!(calls.take(), ["ROLLBACK"]);
+        }
+    }
+
+    /// Records a call of the pre-update hook as text: the change, the
+    /// database, the table, the rowids, the depth, and the result of
+    /// sqlite3_preupdate_old and sqlite3_preupdate_new for each column and
+    /// for the column after the last.
+    #[cfg(not(all(feature = "sqlite3", target_os = "windows", target_env = "msvc")))]
+    unsafe extern "C" fn record_preupdate(
+        arg: *mut libc::c_void,
+        db: *mut sqlite3,
+        op: i32,
+        db_name: *const libc::c_char,
+        table: *const libc::c_char,
+        old_rowid: i64,
+        new_rowid: i64,
+    ) {
+        let calls = &*(arg as *const HookCalls);
+        let op = match op {
+            9 => "DELETE",
+            18 => "INSERT",
+            23 => "UPDATE",
+            other => panic!("unexpected operation {other}"),
+        };
+        let db_name = std::ffi::CStr::from_ptr(db_name).to_str().unwrap();
+        let table = std::ffi::CStr::from_ptr(table).to_str().unwrap();
+        let mut call = format!(
+            "{op} {db_name} {table} {old_rowid} {new_rowid} depth={}",
+            sqlite3_preupdate_depth(db)
+        );
+        let count = sqlite3_preupdate_count(db);
+        for old in [true, false] {
+            call.push_str(if old { " old:" } else { " new:" });
+            for column in 0..=count {
+                let mut value: *mut libc::c_void = ptr::null_mut();
+                let rc = if old {
+                    sqlite3_preupdate_old(db, column, &mut value)
+                } else {
+                    sqlite3_preupdate_new(db, column, &mut value)
+                };
+                assert_eq!(sqlite3_errcode(db), rc);
+                let shown = match (rc, rc == SQLITE_OK && !value.is_null()) {
+                    (_, true) => match sqlite3_value_type(value) {
+                        1 => format!("i:{}", sqlite3_value_int64(value)),
+                        2 => format!("r:{}", sqlite3_value_double(value)),
+                        3 => format!(
+                            "t:'{}'",
+                            std::ffi::CStr::from_ptr(sqlite3_value_text(value))
+                                .to_str()
+                                .unwrap()
+                        ),
+                        5 => "n".to_string(),
+                        other => format!("type {other}"),
+                    },
+                    (rc, false) => format!("rc={rc}"),
+                };
+                call.push(' ');
+                call.push_str(&shown);
+            }
+        }
+        calls.calls.lock().unwrap().push(call);
+    }
+
+    // On Windows, the `sqlite3` feature links the default SQLite of vcpkg
+    // (`vcpkg install sqlite3:x64-windows-static-md`, features core and json1).
+    // It has no pre-update hook. The linker option /FORCE of .cargo/config.toml
+    // links the test without these functions, and the first call crashes.
+    #[cfg(not(all(feature = "sqlite3", target_os = "windows", target_env = "msvc")))]
+    #[test]
+    fn test_preupdate_hook_reports_the_rows_of_each_change() {
+        unsafe {
+            let mut db: *mut sqlite3 = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert_eq!(
+                exec(db, c"CREATE TABLE t(a INTEGER PRIMARY KEY, b REAL, c)"),
+                SQLITE_OK
+            );
+            let calls = HookCalls::default();
+            let arg = &calls as *const HookCalls as *mut libc::c_void;
+            assert!(sqlite3_preupdate_hook(db, Some(record_preupdate), arg).is_null());
+            assert_eq!(
+                exec(
+                    db,
+                    c"INSERT INTO t VALUES(1, 2, 'x');
+                      UPDATE t SET a = 3, c = NULL;
+                      DELETE FROM t;"
+                ),
+                SQLITE_OK
+            );
+            // An INSERT has no old row (SQLITE_MISUSE) and a DELETE has no new
+            // row; the column after the last is out of range (SQLITE_RANGE).
+            assert_eq!(
+                calls.take(),
+                [
+                    "INSERT main t 1 1 depth=0 old: rc=21 rc=21 rc=21 rc=21 new: i:1 i:2 t:'x' rc=25",
+                    "UPDATE main t 1 3 depth=0 old: i:1 r:2 t:'x' rc=25 new: i:3 r:2 n rc=25",
+                    "DELETE main t 3 3 depth=0 old: i:3 r:2 n rc=25 new: rc=21 rc=21 rc=21 rc=21",
+                ]
+            );
+            // Outside of a callback, there is no change to read.
+            let mut value: *mut libc::c_void = ptr::null_mut();
+            assert_eq!(sqlite3_preupdate_old(db, 0, &mut value), 21);
+            assert_eq!(sqlite3_preupdate_count(db), 0);
+            assert_eq!(sqlite3_preupdate_hook(db, None, ptr::null_mut()), arg);
+            assert_eq!(exec(db, c"INSERT INTO t VALUES(1, 2, 'x')"), SQLITE_OK);
+            assert_eq!(calls.take(), Vec::<String>::new());
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
         }
     }
 }
