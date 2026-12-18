@@ -66,31 +66,83 @@ impl std::fmt::Display for HaltAction {
 pub enum Subprogram {
     /// A finished trigger or foreign-key action program.
     PreparedProgram(Arc<PreparedProgram>),
-    /// A recursive foreign-key action program or trigger body that is still
-    /// being compiled.
+    /// A recursive foreign-key action program that is still being compiled.
     ///
     /// Example: `t(id PRIMARY KEY, parent REFERENCES t(id) ON DELETE CASCADE)`.
     /// The action that deletes child rows from `t` can itself delete more rows
     /// from `t`, so it must call the same action program that is being built.
-    /// A trigger body that writes the table of its trigger calls itself in the
-    /// same way, but that call does not run (see `op_program`).
     /// The slot is filled after compilation finishes. The stored reference is
     /// weak so the finished program does not own itself.
     Pending(Arc<OnceLock<Weak<PreparedProgram>>>),
+    /// A trigger body that is still being compiled. A trigger body that writes
+    /// the table of its trigger calls itself in the same way as a recursive
+    /// foreign-key action, directly or through other triggers. The slot is
+    /// filled after compilation finishes.
+    PendingTrigger(Arc<OnceLock<PendingTriggerBody>>),
 }
 
 impl Subprogram {
     /// Return the finished program that `Insn::Program` should run.
     ///
-    /// `Pending` must have been filled during compilation before execution
-    /// reaches the instruction. If it has not been filled, compilation emitted
-    /// a recursive call without connecting it to the finished program.
+    /// `Pending` and `PendingTrigger` must have been filled during compilation
+    /// before execution reaches the instruction. If one has not been filled,
+    /// compilation emitted a recursive call without connecting it to the
+    /// finished program.
     pub(super) fn prepared_program(&self) -> crate::Result<Arc<PreparedProgram>> {
-        match self {
-            Self::PreparedProgram(program) => Ok(program.clone()),
-            Self::Pending(program) => program.get().and_then(Weak::upgrade).ok_or_else(|| {
-                crate::LimboError::InternalError("recursive subprogram was not resolved".into())
-            }),
+        let program = match self {
+            Self::PreparedProgram(program) => return Ok(program.clone()),
+            Self::Pending(program) => program.get().and_then(Weak::upgrade),
+            Self::PendingTrigger(body) => body.get().and_then(|body| body.program.upgrade()),
+        };
+        program.ok_or_else(|| {
+            crate::LimboError::InternalError("recursive subprogram was not resolved".into())
+        })
+    }
+
+    /// The caller registers that hold the parameters of the program, for a
+    /// call with `param_registers`. A call of a trigger body that was being
+    /// compiled gives the registers of all columns of the rows of the
+    /// trigger, and the body takes its parameters from them (see
+    /// [PendingTriggerBody]). Every other call gives the parameters.
+    pub(super) fn parameter_registers(
+        &self,
+        param_registers: &Arc<[usize]>,
+    ) -> crate::Result<Arc<[usize]>> {
+        let Self::PendingTrigger(body) = self else {
+            return Ok(param_registers.clone());
+        };
+        let body = body.get().ok_or_else(|| {
+            crate::LimboError::InternalError("recursive subprogram was not resolved".into())
+        })?;
+        Ok(body
+            .row_positions
+            .iter()
+            .map(|&position| param_registers[position])
+            .collect())
+    }
+}
+
+/// A trigger body whose compilation ended, for the calls of the body that
+/// the statement compiled before it ended (see [Subprogram::PendingTrigger]).
+/// Such a call does not know which columns of the NEW and OLD rows the body
+/// reads. So it gives the registers of all of them: first the columns of the
+/// NEW row, then those of the OLD row, each row with its rowid last, for the
+/// rows that the trigger has.
+#[derive(Debug)]
+pub struct PendingTriggerBody {
+    /// The program of the body. The reference is weak so the finished program
+    /// does not own itself.
+    program: Weak<PreparedProgram>,
+    /// For each parameter of the body, the position of its register in the
+    /// registers that such a call gives.
+    row_positions: Box<[usize]>,
+}
+
+impl PendingTriggerBody {
+    pub(crate) fn new(program: Weak<PreparedProgram>, row_positions: Box<[usize]>) -> Self {
+        Self {
+            program,
+            row_positions,
         }
     }
 }
@@ -1477,12 +1529,17 @@ pub enum Insn {
         /// For each parameter of the subprogram, the parent register that
         /// holds its value. The parent lends its registers to the subprogram
         /// for each step, and the [Insn::Param] opcodes of the subprogram
-        /// read its parameters there.
+        /// read its parameters there. A call of a trigger body that was being
+        /// compiled gives other registers (see [Subprogram::parameter_registers]).
         param_registers: Arc<[usize]>,
         program: Subprogram,
         /// Jump target when RAISE(IGNORE) fires in the subprogram.
         /// Points to the "skip this row" address in the parent program.
         ignore_jump_target: BranchOffset,
+        /// Whether the call does nothing when the trigger of the subprogram
+        /// runs already, as in SQLite when PRAGMA recursive_triggers is OFF
+        /// (P5 of OP_Program). False for a foreign-key action.
+        skips_running_trigger: bool,
     },
 
     /// Copy the current VM change counter to the connection-level counters, then reset it.
@@ -3071,7 +3128,7 @@ impl Insn {
             // read-only.
             Self::Program { program, .. } => match program {
                 Subprogram::PreparedProgram(p) => p.is_readonly(),
-                Subprogram::Pending(_) => false,
+                Subprogram::Pending(_) | Subprogram::PendingTrigger(_) => false,
             },
             _ => true,
         }

@@ -341,6 +341,68 @@ fn test_prepared_insert_keeps_its_program_until_count_changes_pragma_runs() {
     );
 }
 
+/// Creates the table `r` with a trigger that inserts the next number into
+/// `r` until it inserts 5, and returns the connection.
+fn connection_with_recursive_trigger(tmp_db: &TempDatabase) -> Arc<Connection> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE r(n)").unwrap();
+    conn.execute(
+        "CREATE TRIGGER rt AFTER INSERT ON r WHEN new.n < 5 BEGIN \
+         INSERT INTO r VALUES (new.n + 1); END",
+    )
+    .unwrap();
+    conn
+}
+
+/// The code of a trigger call depends on PRAGMA recursive_triggers, so
+/// SQLite expires the prepared statements when the PRAGMA runs. An INSERT
+/// prepared before `PRAGMA recursive_triggers = ON` must fire its trigger
+/// again for each row that the trigger inserts, as an INSERT prepared after
+/// the PRAGMA does.
+#[turso_macros::test(mvcc)]
+fn test_prepared_insert_fires_recursive_trigger_after_pragma_on(tmp_db: TempDatabase) {
+    let conn = connection_with_recursive_trigger(&tmp_db);
+    let mut insert = conn.prepare("INSERT INTO r VALUES (1)").unwrap();
+    conn.execute("PRAGMA recursive_triggers = ON").unwrap();
+
+    insert.run_ignore_rows().unwrap();
+    assert_eq!(query_single_i64(&conn, "SELECT count(*) FROM r"), 5);
+}
+
+/// An INSERT prepared while PRAGMA recursive_triggers is ON must not fire its
+/// trigger again after `PRAGMA recursive_triggers = OFF` runs.
+#[turso_macros::test(mvcc)]
+fn test_prepared_insert_fires_trigger_once_after_pragma_off(tmp_db: TempDatabase) {
+    let conn = connection_with_recursive_trigger(&tmp_db);
+    conn.execute("PRAGMA recursive_triggers = ON").unwrap();
+    let mut insert = conn.prepare("INSERT INTO r VALUES (1)").unwrap();
+    conn.execute("PRAGMA recursive_triggers = OFF").unwrap();
+
+    insert.run_ignore_rows().unwrap();
+    assert_eq!(query_single_i64(&conn, "SELECT count(*) FROM r"), 2);
+}
+
+/// As in SQLite, `PRAGMA recursive_triggers = ON` sets the flag when it is
+/// prepared, and expires the prepared statements when it runs. An INSERT
+/// prepared before the PRAGMA keeps its program while the PRAGMA is only
+/// prepared. After the PRAGMA runs, the INSERT prepares again.
+#[turso_macros::test(mvcc)]
+fn test_prepared_insert_keeps_its_program_until_recursive_triggers_pragma_runs(
+    tmp_db: TempDatabase,
+) {
+    let conn = connection_with_recursive_trigger(&tmp_db);
+    let mut insert = conn.prepare("INSERT INTO r VALUES (1)").unwrap();
+    let mut pragma = conn.prepare("PRAGMA recursive_triggers = ON").unwrap();
+
+    insert.run_ignore_rows().unwrap();
+    assert_eq!(query_single_i64(&conn, "SELECT count(*) FROM r"), 2);
+
+    pragma.run_ignore_rows().unwrap();
+    insert.reset().unwrap();
+    insert.run_ignore_rows().unwrap();
+    assert_eq!(query_single_i64(&conn, "SELECT count(*) FROM r"), 7);
+}
+
 /// The trigger depth limit of a connection, as SQLite's
 /// SQLITE_LIMIT_TRIGGER_DEPTH: the setter returns the old limit and lowers a
 /// limit above 1000 to 1000.

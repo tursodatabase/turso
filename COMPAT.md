@@ -267,7 +267,7 @@ avoid this window.
 | PRAGMA query_only                | ✅ Yes        |                                              |
 | PRAGMA quick_check               | ✅ Yes        |                                              |
 | PRAGMA read_uncommitted          | ❌ No         |                                              |
-| PRAGMA recursive_triggers        | 🚧 Partial    | The value is kept, but triggers do not fire recursively |
+| PRAGMA recursive_triggers        | 🚧 Partial    | REPLACE does not fire DELETE triggers yet    |
 | PRAGMA reverse_unordered_selects | ❌ No         |                                              |
 | PRAGMA schema_version            | ✅ Yes        | For writes, emulate defensive mode (always noop)|
 | PRAGMA secure_delete             | ❌ No         |                                              |

@@ -6082,3 +6082,107 @@ test on-update-cascade-chain-at-limit {
 expect {
     2
 }
+
+# A trigger that fires itself, with PRAGMA recursive_triggers ON. The
+# statement compiles the body of the trigger one time, and each level of the
+# recursion is a nested program that runs the same body again. A trigger that
+# fires itself 1000 times is at the limit.
+
+@backend cli
+test recursive-insert-trigger-at-limit {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(x);
+    CREATE TRIGGER tr AFTER INSERT ON t WHEN new.x < 2000 BEGIN INSERT INTO t VALUES(new.x + 1); END;
+    INSERT INTO t VALUES(1001);
+    SELECT count(*), min(x), max(x) FROM t;
+}
+expect {
+    1000|1001|2000
+}
+
+@backend cli
+test recursive-insert-trigger-past-limit {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(x);
+    CREATE TRIGGER tr AFTER INSERT ON t WHEN new.x < 2000 BEGIN INSERT INTO t VALUES(new.x + 1); END;
+    INSERT INTO t VALUES(999);
+}
+expect error {
+    too many levels of trigger recursion
+}
+
+@backend cli
+test recursive-delete-trigger-at-limit {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(id INTEGER PRIMARY KEY);
+    CREATE TRIGGER tr AFTER DELETE ON t BEGIN DELETE FROM t WHERE id = old.id + 1; END;
+    WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 1000) INSERT INTO t SELECT i FROM c;
+    DELETE FROM t WHERE id = 1;
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+@backend cli
+test recursive-delete-trigger-past-limit {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(id INTEGER PRIMARY KEY);
+    CREATE TRIGGER tr AFTER DELETE ON t BEGIN DELETE FROM t WHERE id = old.id + 1; END;
+    WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 1001) INSERT INTO t SELECT i FROM c;
+    DELETE FROM t WHERE id = 1;
+}
+expect error {
+    too many levels of trigger recursion
+}
+
+@backend cli
+test recursive-update-trigger-at-limit {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v);
+    CREATE TRIGGER tr AFTER UPDATE ON t BEGIN UPDATE t SET v = new.v + 1 WHERE id = old.id + 1; END;
+    WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 1000) INSERT INTO t SELECT i, 0 FROM c;
+    UPDATE t SET v = 1 WHERE id = 1;
+    SELECT count(*), min(v), max(v) FROM t;
+}
+expect {
+    1000|1|1000
+}
+
+@backend cli
+test recursive-update-trigger-past-limit {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v);
+    CREATE TRIGGER tr AFTER UPDATE ON t BEGIN UPDATE t SET v = new.v + 1 WHERE id = old.id + 1; END;
+    WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 1001) INSERT INTO t SELECT i, 0 FROM c;
+    UPDATE t SET v = 1 WHERE id = 1;
+}
+expect error {
+    too many levels of trigger recursion
+}
+
+# Two triggers that fire each other without end, and a BEFORE trigger that
+# fires itself without end.
+
+@backend cli
+test mutually-recursive-triggers-past-limit {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t3(a, b);
+    CREATE TRIGGER t3i AFTER INSERT ON t3 BEGIN DELETE FROM t3 WHERE rowid = new.rowid; END;
+    CREATE TRIGGER t3d AFTER DELETE ON t3 BEGIN INSERT INTO t3 VALUES(old.a, old.b); END;
+    INSERT INTO t3 VALUES(0, 0);
+}
+expect error {
+    too many levels of trigger recursion
+}
+
+@backend cli
+test recursive-before-insert-trigger-past-limit {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t2(a PRIMARY KEY);
+    CREATE TRIGGER t2_trig BEFORE INSERT ON t2 BEGIN INSERT INTO t2 VALUES(new.a - 1); END;
+    INSERT INTO t2 VALUES(10);
+}
+expect error {
+    too many levels of trigger recursion
+}

@@ -484,7 +484,15 @@ PRAGMA recursive_triggers = ON;
 PRAGMA recursive_triggers = OFF;
 ```
 
-Turso keeps the value, but a trigger does not fire while it runs, whatever the value.
+When the setting is off, a trigger does not fire while it runs: a change that a
+statement of the trigger makes to the table of the trigger, directly or through other
+triggers, does not fire it. Other triggers fire as usual. When the setting is on, a
+trigger also fires for these changes. Trigger programs and foreign key actions can run
+one inside the other up to 1000 levels. Past this limit, the statement fails with
+`too many levels of trigger recursion`.
+
+A statement that was prepared before the setting changes is prepared again before it
+runs, as in SQLite.
 
 ### defer_foreign_keys
 

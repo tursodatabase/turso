@@ -1216,6 +1216,7 @@ fn insn_to_row(
                 param_registers,
                 ignore_jump_target,
                 program: subprogram,
+                skips_running_trigger: _,
             } => {
                 let sql = subprogram
                     .prepared_program()
