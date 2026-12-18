@@ -16,7 +16,8 @@ use crate::dialect::{
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
 use crate::schema::{
-    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder, Trigger, TypeDef,
+    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder,
+    SqliteTriggerData, Trigger, TypeDef,
 };
 use crate::security::{policy::RowPolicy, roles::RoleId};
 use crate::sync::Arc;
@@ -47,7 +48,7 @@ impl Dialect for DialectThatCannotParse {
         _builder: &mut TriggerBodyBuilder<'_>,
     ) -> Result<()> {
         // A trigger comes from SQL, which this dialect cannot parse.
-        Err(asked_to_parse(&trigger.sql))
+        Err(asked_to_parse(&SqliteTriggerData::of(trigger).sql))
     }
 
     fn foreign_key_comparison_lookup(&self) -> super::ForeignKeyComparisonLookup {
