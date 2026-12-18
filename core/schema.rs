@@ -9700,10 +9700,10 @@ pub struct Index {
     /// The WHERE clause of a partial index, as the schema SQL wrote it. It is
     /// not bound.
     pub where_clause: Option<Box<Expr>>,
-    /// For an automatic index: bound WHERE terms of the statement. Only rows
-    /// for which they are true go into the index. This is not a partial index
-    /// WHERE clause, so no code binds it as a schema expression.
-    pub prefilter: Option<Box<Expr>>,
+    /// For an automatic index: the bound WHERE terms of the statement that
+    /// the build applies. This is not a partial index WHERE clause, so no
+    /// code binds it as a schema expression.
+    pub prefilter: Option<Box<crate::translate::plan::AutoIndexPrefilter>>,
     pub index_method: Option<Arc<dyn IndexMethodAttachment>>,
     /// ON CONFLICT clause from the constraint definition (PRIMARY KEY or UNIQUE).
     pub on_conflict: Option<ResolveType>,

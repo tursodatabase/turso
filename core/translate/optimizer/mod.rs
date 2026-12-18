@@ -2,8 +2,8 @@ use super::{
     emitter::Resolver,
     expr_context::{ExprContext, ExprProperties, TableMetadata},
     plan::{
-        DeletePlan, Distinctness, GroupBy, InSeekSource, IterationDirection, JoinInfo,
-        JoinOrderMember, JoinOrigin, JoinType, JoinedTable, MinMaxDef, MultiIndexBranch,
+        AutoIndexPrefilter, DeletePlan, Distinctness, GroupBy, InSeekSource, IterationDirection,
+        JoinInfo, JoinOrderMember, JoinOrigin, JoinType, JoinedTable, MinMaxDef, MultiIndexBranch,
         MultiIndexScanOp, Operation, Plan, Search, SeekDef, SeekKey, SelectPlan, SetOperation,
         SimpleAggregate, TablePlanEstimate, TableReferences, UnmatchedRightRowsPlan, UpdatePlan,
         WhereTerm, WhereTermOrigin,
@@ -4735,7 +4735,7 @@ fn ephemeral_index_build(
         constraint_refs,
         where_clause,
         resolver,
-    );
+    )?;
     // An automatic index has no key expression and no partial index WHERE
     // clause. The prefilter is in Index::prefilter.
     let bound = BoundIndexExpressions {
@@ -4782,6 +4782,8 @@ fn ephemeral_index_build(
 /// `e.account_id = a.id` needs the current account, so it is applied when the
 /// index is searched. The date condition needs only an event row and a fixed
 /// value, so rows before that date can be left out of the index entirely.
+/// When such a condition bounds the rowid, as `e.id > 10` does, the build
+/// also seeks to the rows in that range, instead of reading all rows.
 fn autoindex_prefilter(
     table_reference: &JoinedTable,
     table_references: &TableReferences,
@@ -4789,7 +4791,7 @@ fn autoindex_prefilter(
     constraint_refs: &[RangeConstraintRef],
     where_clause: &[WhereTerm],
     resolver: &Resolver<'_>,
-) -> Option<Expr> {
+) -> Result<Option<AutoIndexPrefilter>> {
     let is_outer_join = table_reference
         .join_info
         .as_ref()
@@ -4799,11 +4801,21 @@ fn autoindex_prefilter(
         .as_ref()
         .is_some_and(JoinInfo::is_full_outer)
     {
-        return None;
+        return Ok(None);
     }
 
     let mut term_positions = SmallVec::<[usize; 4]>::new();
+    // The range part of a key that bounds the rowid with terms of the filter.
+    // The build seeks with it in the table B-tree, so the rowid of the cursor
+    // must be the column. In a materialized subquery it is not.
+    let mut rowid_range: Option<RangeConstraintRef> = None;
+    let table_has_rowid = table_reference
+        .table
+        .btree()
+        .is_some_and(|btree| btree.has_rowid);
     for constraint_ref in constraint_refs {
+        let mut lower_bound = None;
+        let mut upper_bound = None;
         for constraint_pos in [
             constraint_ref.eq.as_ref().map(|eq| eq.constraint_pos),
             constraint_ref.lower_bound,
@@ -4853,13 +4865,56 @@ fn autoindex_prefilter(
                 continue;
             }
             term_positions.push(term_pos);
+            // A seek evaluates its key once, but the filter evaluates a
+            // volatile term for each row, with a different value each time.
+            let bounds_rowid = table_has_rowid
+                && column.is_rowid_alias()
+                && constraint_ref.eq.is_none()
+                && !constraint.constraining_expr_is_volatile;
+            if bounds_rowid && Some(constraint_pos) == constraint_ref.lower_bound {
+                lower_bound = Some(constraint_pos);
+            }
+            if bounds_rowid && Some(constraint_pos) == constraint_ref.upper_bound {
+                upper_bound = Some(constraint_pos);
+            }
+        }
+        if lower_bound.is_some() || upper_bound.is_some() {
+            turso_assert!(
+                rowid_range.is_none(),
+                "a seek key has at most one range part"
+            );
+            rowid_range = Some(RangeConstraintRef {
+                lower_bound,
+                upper_bound,
+                ..constraint_ref.clone()
+            });
         }
     }
 
-    term_positions
+    let Some(filter) = term_positions
         .into_iter()
         .map(|term_pos| where_clause[term_pos].expr.clone())
         .reduce(|left, right| Expr::Binary(Box::new(left), ast::Operator::And, Box::new(right)))
+    else {
+        return Ok(None);
+    };
+    // The same seek definition as a rowid range search with these terms.
+    let rowid_range = rowid_range
+        .map(|range| {
+            build_seek_def_from_constraints(
+                constraints,
+                &[range],
+                IterationDirection::Forwards,
+                where_clause,
+                Some(table_references),
+                Some(resolver),
+            )
+        })
+        .transpose()?;
+    Ok(Some(AutoIndexPrefilter {
+        filter,
+        rowid_range,
+    }))
 }
 
 /// Build a [SeekDef] for a given list of [Constraint]s
