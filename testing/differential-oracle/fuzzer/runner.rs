@@ -496,10 +496,12 @@ impl Fuzzer {
         HiddenRowids::for_run(self.config.mvcc, &self.config.avoided_gaps)
     }
 
-    /// Whether schema introspection reads table keys: only foreign key mode
-    /// uses them.
+    /// Whether schema introspection reads table keys: foreign key mode uses
+    /// them, and the views-triggers profile, whose trigger bodies leave the
+    /// unique keys of a table as they are when the order of the rows that
+    /// fire them is not fixed.
     fn schema_keys(&self) -> Keys {
-        if self.config.foreign_keys {
+        if self.config.foreign_keys || self.config.weight_profile == WeightProfile::ViewsTriggers {
             Keys::Read
         } else {
             Keys::Skip

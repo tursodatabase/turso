@@ -2021,10 +2021,10 @@ pub struct ForeignKeyConfig {
     /// Probability that a value for a key column (a parent key or a child
     /// column) comes from the small range `1..=max_key_value`, so that keys
     /// collide and parent writes hit referenced rows.
-    pub(crate) key_value_probability: f64,
+    pub key_value_probability: f64,
 
     /// The largest value of the small key range.
-    pub(crate) max_key_value: i64,
+    pub max_key_value: i64,
 
     /// Probability that a key value is written in another form of the same
     /// number, such as '01', ' 1', '+1', '1.0' or 1.0 for 1, or 1 for '1' in
@@ -2034,7 +2034,7 @@ pub struct ForeignKeyConfig {
 
     /// Probability that the WHERE clause of a DELETE or UPDATE compares a
     /// key column with a key value.
-    pub(crate) key_where_probability: f64,
+    pub key_where_probability: f64,
 
     /// Probability that a CREATE TRIGGER targets the parent or the child
     /// of a foreign key and its body writes to the other table of it (see
@@ -2211,7 +2211,7 @@ pub struct TriggerConfig {
     pub(crate) max_body_statements: usize,
 
     /// Probability of generating WHEN clause.
-    pub(crate) when_probability: f64,
+    pub when_probability: f64,
 
     /// Probability of using FOR EACH ROW.
     pub(crate) for_each_row_probability: f64,
