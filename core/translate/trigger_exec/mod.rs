@@ -3,7 +3,9 @@
 //! A statement asks [TriggerFactory::of] for the triggers that it fires at
 //! one time, BEFORE or AFTER. The factory compiles the body of each trigger
 //! the first time that the statement needs it, with a [TriggerBodyBuilder],
-//! and gives back the same body after that. The statement compiles the WHEN
+//! and gives back the same body after that. The dialect of the database
+//! writes the commands of the trigger with the builder (see
+//! [crate::Dialect::compile_trigger_body]). The statement compiles the WHEN
 //! condition of each trigger itself, and calls the body with
 //! [emit_trigger_call]. When a body does not compile, the statement gets the
 //! error of the body where it calls the body, as in SQLite (see
@@ -23,24 +25,22 @@ use crate::translate::subquery::{
 };
 use crate::translate::{
     emitter::Resolver,
-    expr::{
-        expr_type::column_custom_type_names, sanitize_string, translate_expr, walk_expr_mut,
-        BindScope,
-    },
+    expr::{expr_type::column_custom_type_names, translate_expr, walk_expr_mut, BindScope},
     planner::ROWID_STRS,
     ProgramBuilder,
 };
 use crate::turso_assert;
-use crate::util::{rewrite_select_expressions, single_value_of};
+use crate::util::rewrite_select_expressions;
 use crate::vdbe::insn::{Insn, Subprogram};
 use crate::vdbe::{BranchOffset, PreparedProgram};
-use crate::{bail_parse_error, CaptureDataChangesInfo, Connection, Dialect, Result};
+use crate::{bail_parse_error, CaptureDataChangesInfo, Connection, Result};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
 mod builder;
-use builder::{CompiledTriggerBody, TriggerBodyBuilder};
+use builder::CompiledTriggerBody;
+pub use builder::TriggerBodyBuilder;
 
 /// A statement that fires triggers.
 pub(crate) struct FiringStatement<'a> {
@@ -238,9 +238,10 @@ impl<'r> TriggerFactory<'r> {
 }
 
 /// Compiles the body of `key`, the trigger on `table` that a statement fires,
-/// at the nesting level `depth`. The statement uses the body again for each
-/// call with the same key, so the body depends only on the key and on the
-/// table of the trigger.
+/// at the nesting level `depth`. The dialect writes the commands of the
+/// trigger into it. The statement uses the body again for each call with the
+/// same key, so the body depends only on the key and on the table of the
+/// trigger.
 #[turso_macros::trace_stack(detail = trigger_event_kind(&key.trigger.event))]
 fn compile_body(
     resolver: &Resolver,
@@ -250,148 +251,11 @@ fn compile_body(
 ) -> Result<CompiledTriggerBody> {
     let settings = resolver.fork_shared.trigger_bodies.settings();
     let mut builder = TriggerBodyBuilder::new(resolver, &settings, key, table, depth)?;
-    compile_trigger_commands(
-        &key.trigger,
-        &mut builder,
-        resolver.catalog.dialect.as_ref(),
-    )?;
+    resolver
+        .catalog
+        .dialect
+        .compile_trigger_body(&key.trigger, &mut builder)?;
     builder.build()
-}
-
-/// Writes the commands of `trigger` into `builder`, in their order. A
-/// command that is the assignment marker of `dialect` assigns to NEW (see
-/// [trigger_assignment]). Each other command is a statement of the body.
-fn compile_trigger_commands(
-    trigger: &Trigger,
-    builder: &mut TriggerBodyBuilder,
-    dialect: &dyn Dialect,
-) -> Result<()> {
-    for command in &trigger.commands {
-        if let Some((column, value)) = trigger_assignment(command, dialect) {
-            builder.append_new_row_assignment(&column, value.clone())?;
-            continue;
-        }
-        let statement = trigger_cmd_to_stmt(
-            command,
-            builder.conflict_override(),
-            builder.trigger_database(),
-        );
-        builder.append_statement(statement)?;
-    }
-    Ok(())
-}
-
-/// Converts a command of a trigger body to the statement that the body runs.
-/// The statement takes `conflict_override` in place of its own conflict
-/// resolution, if it is set, and an unqualified table is in `database`, the
-/// attached database of the trigger. NEW and OLD stay as they are:
-/// [TriggerBodyBuilder::append_statement] rewrites them.
-///
-/// It returns the statement in a [Box] and it is not inlined, so that the frames
-/// on the recursive path of nested programs keep only the [Box] (see
-/// [crate::translate::translate_inner]).
-#[turso_macros::trace_stack(detail = trigger_command_kind(cmd))]
-#[inline(never)]
-fn trigger_cmd_to_stmt(
-    cmd: &ast::TriggerCmd,
-    conflict_override: Option<ast::ResolveType>,
-    database: Option<&ast::Name>,
-) -> Box<ast::Stmt> {
-    use ast::{InsertBody, QualifiedName};
-
-    let tbl_name = |name: &ast::Name| QualifiedName {
-        namespace: database.cloned(),
-        name: name.clone(),
-        alias: None,
-    };
-    match cmd {
-        ast::TriggerCmd::Insert {
-            or_conflict,
-            tbl_name: name,
-            col_names,
-            select,
-            upsert,
-            returning,
-        } => Box::new(ast::Stmt::Insert {
-            overriding_system_value: false,
-            default_columns: vec![],
-            with: None,
-            or_conflict: conflict_override.or(*or_conflict),
-            tbl_name: tbl_name(name),
-            columns: col_names.clone(),
-            body: InsertBody::Select(select.clone(), upsert.clone()),
-            returning: returning.clone(),
-        }),
-        ast::TriggerCmd::Update {
-            or_conflict,
-            tbl_name: name,
-            sets,
-            from,
-            where_clause,
-        } => Box::new(ast::Stmt::Update(ast::Update {
-            with: None,
-            or_conflict: conflict_override.or(*or_conflict),
-            tbl_name: tbl_name(name),
-            indexed: None,
-            sets: sets.clone(),
-            from: from.clone(),
-            where_clause: where_clause.clone(),
-            returning: vec![],
-        })),
-        ast::TriggerCmd::Delete {
-            tbl_name: name,
-            where_clause,
-        } => Box::new(ast::Stmt::Delete {
-            tbl_name: tbl_name(name),
-            where_clause: where_clause.clone(),
-            returning: vec![],
-            indexed: None,
-            with: None,
-            truncate: false,
-        }),
-        ast::TriggerCmd::Select(select) => Box::new(ast::Stmt::Select(select.clone())),
-    }
-}
-
-/// The column and the value of a trigger command that assigns to NEW: the
-/// command `SELECT f('column', value)` with no other clause, where `f` is the
-/// assignment function of `dialect` (see [Dialect::trigger_assign_function]).
-/// None for any other command.
-fn trigger_assignment<'a>(
-    command: &'a ast::TriggerCmd,
-    dialect: &dyn Dialect,
-) -> Option<(ast::Name, &'a Expr)> {
-    let function = dialect.trigger_assign_function()?;
-    let ast::TriggerCmd::Select(select) = command else {
-        return None;
-    };
-    let Expr::FunctionCall {
-        name,
-        distinctness: None,
-        args,
-        order_by,
-        within_group,
-        filter_over,
-        ..
-    } = single_value_of(select)?
-    else {
-        return None;
-    };
-    if !name.as_str().eq_ignore_ascii_case(function)
-        || !order_by.is_empty()
-        || !within_group.is_empty()
-        || filter_over.filter_clause.is_some()
-        || filter_over.over_clause.is_some()
-    {
-        return None;
-    }
-    let [column, value] = args.as_slice() else {
-        return None;
-    };
-    let Expr::Literal(ast::Literal::String(column)) = column.as_ref() else {
-        return None;
-    };
-    Some((ast::Name::exact(sanitize_string(column)), value))
 }
 
 /// The index and the definition of the column of `table` that an
@@ -1213,15 +1077,6 @@ fn trigger_event_kind(event: &TriggerEvent) -> &'static str {
         TriggerEvent::Insert => "insert",
         TriggerEvent::Update => "update",
         TriggerEvent::UpdateOf(_) => "update_of",
-    }
-}
-
-fn trigger_command_kind(command: &ast::TriggerCmd) -> &'static str {
-    match command {
-        ast::TriggerCmd::Insert { .. } => "insert",
-        ast::TriggerCmd::Update { .. } => "update",
-        ast::TriggerCmd::Delete { .. } => "delete",
-        ast::TriggerCmd::Select(_) => "select",
     }
 }
 

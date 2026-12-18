@@ -5,9 +5,10 @@
 
 use crate::common::{limbo_exec_rows, TempDatabase};
 use std::sync::Arc;
-use turso_core::ast::TypeParam;
+use turso_core::ast::{self, TypeParam};
 use turso_core::dialect::Dialect;
-use turso_core::schema::SchemaBuilder;
+use turso_core::schema::{SchemaBuilder, Trigger};
+use turso_core::trigger_body::TriggerBodyBuilder;
 use turso_core::types::{Conversion, Order, Type};
 use turso_core::{Connection, Result, Value};
 
@@ -42,9 +43,94 @@ impl Dialect for AssignDialect {
         }
     }
 
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        Some("test_assign")
+    fn compile_trigger_body(
+        &self,
+        trigger: &Trigger,
+        builder: &mut TriggerBodyBuilder<'_>,
+    ) -> Result<()> {
+        for command in &trigger.commands {
+            if let Some((column, value)) = test_assignment(command) {
+                builder.append_new_row_assignment(&column, value.clone())?;
+                continue;
+            }
+            let statement = match test_statement(command) {
+                Some(statement) => statement,
+                None => turso_sqlite::trigger_cmd_to_stmt(command, builder),
+            };
+            builder.append_statement(statement)?;
+        }
+        Ok(())
     }
+}
+
+/// The column and the value of `command` when it is `SELECT
+/// test_assign('column', value)` with no other clause. None for any other
+/// command. The PostgreSQL frontend reads the same command in its test
+/// builds. These tests keep their own reader, because they use the SQLite
+/// dialect, and core does not know the command.
+fn test_assignment(command: &ast::TriggerCmd) -> Option<(ast::Name, &ast::Expr)> {
+    let ast::TriggerCmd::Select(select) = command else {
+        return None;
+    };
+    let ast::Expr::FunctionCall {
+        name,
+        distinctness: None,
+        args,
+        order_by,
+        within_group,
+        filter_over,
+        ..
+    } = turso_core::single_value_of(select)?
+    else {
+        return None;
+    };
+    if !name.as_str().eq_ignore_ascii_case("test_assign")
+        || !order_by.is_empty()
+        || !within_group.is_empty()
+        || filter_over.filter_clause.is_some()
+        || filter_over.over_clause.is_some()
+    {
+        return None;
+    }
+    let [column, value] = args.as_slice() else {
+        return None;
+    };
+    let ast::Expr::Literal(ast::Literal::String(column)) = column.as_ref() else {
+        return None;
+    };
+    // The literal keeps its quotes, and a quote in the text is doubled.
+    let column = column.strip_prefix('\'')?.strip_suffix('\'')?;
+    Some((ast::Name::exact(column.replace("''", "'")), value))
+}
+
+/// The statement of the command `SELECT test_statement('sql')`, which the
+/// dialect gives to the body as the statement `sql`. None for any other
+/// command.
+fn test_statement(command: &ast::TriggerCmd) -> Option<Box<ast::Stmt>> {
+    let ast::TriggerCmd::Select(select) = command else {
+        return None;
+    };
+    let ast::Expr::FunctionCall { name, args, .. } = turso_core::single_value_of(select)? else {
+        return None;
+    };
+    if !name.as_str().eq_ignore_ascii_case("test_statement") {
+        return None;
+    }
+    let [sql] = args.as_slice() else {
+        return None;
+    };
+    let ast::Expr::Literal(ast::Literal::String(sql)) = sql.as_ref() else {
+        return None;
+    };
+    let sql = sql
+        .strip_prefix('\'')?
+        .strip_suffix('\'')?
+        .replace("''", "'");
+    let mut parser = turso_parser::parser::Parser::new(sql.as_bytes());
+    let Ok(Some(ast::Cmd::Stmt(statement))) = parser.next_cmd() else {
+        panic!("test_statement takes one statement: {sql}");
+    };
+    Some(Box::new(statement))
 }
 
 /// Text that a column stores in upper case: its ENCODE changes the value.
@@ -1115,4 +1201,42 @@ fn upsert_update_trigger_sets_custom_type_column() {
     .unwrap();
     assert_eq!(rows(&conn, "SELECT name FROM log"), ["'X'"]);
     assert_eq!(rows(&conn, "SELECT a, name, n FROM t"), ["1|'Y2'|2"]);
+}
+
+/// A trigger body runs only INSERT, UPDATE, DELETE and SELECT. The grammar
+/// of SQLite keeps the other statements out of a trigger, but a dialect can
+/// give one to the body.
+#[test]
+fn body_runs_only_insert_update_delete_and_select() {
+    let db = open(false);
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(a)").unwrap();
+    for statement in [
+        "BEGIN",
+        "COMMIT",
+        "ROLLBACK",
+        "SAVEPOINT s",
+        "RELEASE s",
+        "VACUUM",
+        "DROP TRIGGER tr",
+        "CREATE TABLE u(b)",
+        "PRAGMA user_version = 1",
+    ] {
+        let message = error(
+            &conn,
+            &format!(
+                "CREATE TRIGGER tr BEFORE INSERT ON t BEGIN
+                   SELECT test_statement('{statement}');
+                 END;
+                 INSERT INTO t VALUES (1);"
+            ),
+        );
+        assert!(
+            message.contains(
+                "a trigger body can run only INSERT, UPDATE, DELETE and SELECT statements"
+            ),
+            "{statement}: {message}"
+        );
+        conn.execute("DROP TRIGGER IF EXISTS tr").unwrap();
+    }
 }

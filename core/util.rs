@@ -2822,7 +2822,7 @@ pub(crate) fn check_expr_references_column(expr: &ast::Expr, col_name: &str) -> 
 }
 
 /// The expression of `SELECT <expr>` without FROM or any other clause.
-pub(crate) fn single_value_of(select: &ast::Select) -> Option<&ast::Expr> {
+pub fn single_value_of(select: &ast::Select) -> Option<&ast::Expr> {
     if select.with.is_some()
         || !select.body.compounds.is_empty()
         || !select.order_by.is_empty()

@@ -87,6 +87,7 @@ mod stats;
 #[cfg(feature = "time")]
 mod time;
 mod translate;
+pub mod trigger_body;
 mod util;
 #[cfg(feature = "uuid")]
 mod uuid;
@@ -227,8 +228,8 @@ pub use types::array_text::{
 };
 pub use types::{IOResult, Value, ValueBlob, ValueRef};
 pub use util::{
-    database_path_from_uri, rewrite_select_expressions, walk_schema_expressions, IOExt,
-    SchemaExprOwner,
+    database_path_from_uri, rewrite_select_expressions, single_value_of, walk_schema_expressions,
+    IOExt, SchemaExprOwner,
 };
 pub use vdbe::array::{array_contains_all, array_leaves, array_values_from_any};
 pub use vdbe::array_value::ArrayValue;
