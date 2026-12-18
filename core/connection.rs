@@ -103,7 +103,7 @@ impl TransactionState {
         matches!(self, Self::None | Self::Pending { .. })
     }
 
-    pub(crate) fn is_pending_concurrent(&self) -> bool {
+    fn is_pending_concurrent(&self) -> bool {
         matches!(self, Self::Pending { concurrent: true })
     }
 }
@@ -135,12 +135,12 @@ pub(crate) struct TempDbContext {
     /// `Database::schema` for temp the way main has). `None` until the
     /// first temp DDL is committed; a rollback with `None` resets the
     /// temp schema to empty.
-    pub(crate) committed_schema: RwLock<Option<Arc<Schema>>>,
+    committed_schema: RwLock<Option<Arc<Schema>>>,
     /// Set by `SetCookie` when a temp DDL runs; read by commit/rollback
     /// to decide whether to snapshot/restore. Cleared on transaction
     /// end. Mirrors the `schema_did_change` field inside
     /// `TransactionState::Write` for the main DB.
-    pub(crate) schema_did_change: AtomicBool,
+    schema_did_change: AtomicBool,
 }
 
 impl TempDbContext {
@@ -300,7 +300,7 @@ pub enum SyncRowStep {
 }
 
 #[derive(Default)]
-pub(crate) struct StatementActivity {
+struct StatementActivity {
     explicit_checkpoint_active: bool,
 }
 
@@ -1336,7 +1336,7 @@ impl Connection {
 
     /// The rules that say when two names are the same name in the databases
     /// of this connection.
-    pub fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
+    pub(crate) fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
         self.dialect().ident_rules()
     }
 
@@ -1352,7 +1352,7 @@ impl Connection {
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
-    pub fn _prepare(self: &Arc<Connection>, sql: impl AsRef<str>) -> Result<Statement> {
+    fn _prepare(self: &Arc<Connection>, sql: impl AsRef<str>) -> Result<Statement> {
         self.prepare_with_origin(sql, StatementOrigin::Root)
     }
 
@@ -1370,7 +1370,7 @@ impl Connection {
         self.prepare_with_text(sql, origin, text)
     }
 
-    pub(crate) fn prepare_with_text(
+    fn prepare_with_text(
         self: &Arc<Connection>,
         sql: impl AsRef<str>,
         origin: StatementOrigin,
@@ -1717,7 +1717,7 @@ impl Connection {
     /// Non-blocking variant of [`Self::read_current_schema_cookie`]. The MVCC
     /// path reads an in-memory header (never yields); the pager path may yield
     /// while reading page 1. Idempotent across re-entry.
-    pub(crate) fn read_current_schema_cookie_nonblock(&self) -> crate::types::IOResultOr<u32> {
+    fn read_current_schema_cookie_nonblock(&self) -> crate::types::IOResultOr<u32> {
         use crate::types::IOResult;
         if let Some(mv_store) = self.mv_store().as_ref() {
             let tx_id = self.get_mv_tx_id();
@@ -1826,7 +1826,7 @@ impl Connection {
         }
     }
 
-    pub(crate) fn parse_sql(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
+    fn parse_sql(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
         self.db.dialect().parse(sql)
     }
 
@@ -1969,19 +1969,19 @@ impl Connection {
 
     /// Like SQLite, turning the pragma off also drops every counted foreign
     /// key violation, including those of DEFERRABLE INITIALLY DEFERRED keys.
-    pub fn set_defer_foreign_keys(&self, enable: bool) {
+    pub(crate) fn set_defer_foreign_keys(&self, enable: bool) {
         self.set_compiled_flag(CompiledSetting::DeferForeignKeys, enable);
     }
 
-    pub fn defer_foreign_keys(&self) -> bool {
+    pub(crate) fn defer_foreign_keys(&self) -> bool {
         self.defer_fk_pragma.get()
     }
 
-    pub fn set_check_constraints_ignored(&self, ignore: bool) {
+    pub(crate) fn set_check_constraints_ignored(&self, ignore: bool) {
         self.set_compiled_flag(CompiledSetting::IgnoreCheckConstraints, ignore);
     }
 
-    pub fn check_constraints_ignored(&self) -> bool {
+    pub(crate) fn check_constraints_ignored(&self) -> bool {
         self.check_constraints_pragma.get()
     }
 
@@ -2736,7 +2736,7 @@ impl Connection {
         let _ = enabled;
     }
 
-    pub fn portable_logical_changes_enabled(&self) -> bool {
+    pub(crate) fn portable_logical_changes_enabled(&self) -> bool {
         #[cfg(feature = "conn_raw_api")]
         {
             self.portable_logical_changes_enabled
@@ -2772,7 +2772,7 @@ impl Connection {
         self.mvcc_log_metadata.read().clone()
     }
 
-    pub(crate) fn clear_mvcc_log_meta(&self) {
+    fn clear_mvcc_log_meta(&self) {
         #[cfg(feature = "conn_raw_api")]
         {
             self.mvcc_log_metadata.write().clear();
@@ -2843,7 +2843,7 @@ impl Connection {
         self.total_changes.fetch_add(num_changes, Ordering::SeqCst);
     }
 
-    pub fn set_changes(&self, num_changes: i64) {
+    pub(crate) fn set_changes(&self, num_changes: i64) {
         self.changes.store(num_changes, Ordering::SeqCst);
     }
 
@@ -2855,10 +2855,10 @@ impl Connection {
         self.total_changes.load(Ordering::SeqCst)
     }
 
-    pub fn get_cache_size(&self) -> i32 {
+    pub(crate) fn get_cache_size(&self) -> i32 {
         self.cache_size.load(Ordering::SeqCst)
     }
-    pub fn set_cache_size(&self, size: i32) {
+    pub(crate) fn set_cache_size(&self, size: i32) {
         self.cache_size.store(size, Ordering::SeqCst);
         self.bump_prepare_context_generation();
     }
@@ -2868,14 +2868,14 @@ impl Connection {
     ) -> crate::sync::RwLockReadGuard<'_, Option<CaptureDataChangesInfo>> {
         self.capture_data_changes.read()
     }
-    pub fn set_capture_data_changes_info(&self, opts: Option<CaptureDataChangesInfo>) {
+    pub(crate) fn set_capture_data_changes_info(&self, opts: Option<CaptureDataChangesInfo>) {
         *self.capture_data_changes.write() = opts;
         self.bump_prepare_context_generation();
     }
-    pub fn get_cdc_transaction_id(&self) -> i64 {
+    pub(crate) fn get_cdc_transaction_id(&self) -> i64 {
         self.cdc_transaction_id.load(Ordering::SeqCst)
     }
-    pub fn set_cdc_transaction_id(&self, id: i64) {
+    pub(crate) fn set_cdc_transaction_id(&self, id: i64) {
         self.cdc_transaction_id.store(id, Ordering::SeqCst);
     }
     pub fn get_page_size(&self) -> PageSize {
@@ -2894,11 +2894,11 @@ impl Connection {
         }
     }
 
-    pub fn is_closed(&self) -> bool {
+    pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
     }
 
-    pub fn is_query_only(&self) -> bool {
+    pub(crate) fn is_query_only(&self) -> bool {
         self.query_only.get()
     }
 
@@ -3214,35 +3214,35 @@ impl Connection {
             .collect()
     }
 
-    pub fn experimental_views_enabled(&self) -> bool {
+    pub(crate) fn experimental_views_enabled(&self) -> bool {
         self.db.experimental_views_enabled()
     }
 
-    pub fn experimental_index_method_enabled(&self) -> bool {
+    pub(crate) fn experimental_index_method_enabled(&self) -> bool {
         self.db.experimental_index_method_enabled()
     }
 
-    pub fn experimental_custom_types_enabled(&self) -> bool {
+    pub(crate) fn experimental_custom_types_enabled(&self) -> bool {
         self.db.experimental_custom_types_enabled()
     }
 
-    pub fn experimental_attach_enabled(&self) -> bool {
+    pub(crate) fn experimental_attach_enabled(&self) -> bool {
         self.db.experimental_attach_enabled()
     }
 
-    pub fn experimental_vacuum_enabled(&self) -> bool {
+    pub(crate) fn experimental_vacuum_enabled(&self) -> bool {
         self.db.experimental_vacuum_enabled()
     }
 
-    pub fn experimental_mvcc_passive_checkpoint_enabled(&self) -> bool {
+    pub(crate) fn experimental_mvcc_passive_checkpoint_enabled(&self) -> bool {
         self.db.experimental_mvcc_passive_checkpoint_enabled()
     }
 
-    pub fn experimental_multiprocess_wal_enabled(&self) -> bool {
+    pub(crate) fn experimental_multiprocess_wal_enabled(&self) -> bool {
         self.db.experimental_multiprocess_wal_enabled()
     }
 
-    pub fn experimental_without_rowid_enabled(&self) -> bool {
+    pub(crate) fn experimental_without_rowid_enabled(&self) -> bool {
         self.db.experimental_without_rowid_enabled()
     }
 
@@ -3402,7 +3402,7 @@ impl Connection {
         }
     }
 
-    pub fn is_db_initialized(&self) -> bool {
+    pub(crate) fn is_db_initialized(&self) -> bool {
         self.db.initialized()
     }
 
@@ -3617,13 +3617,13 @@ impl Connection {
 
     /// Adds `qualifier`, so that `name.t` names the objects of the
     /// namespace it refers to.
-    pub fn add_qualifier(&self, qualifier: Qualifier) {
+    pub(crate) fn add_qualifier(&self, qualifier: Qualifier) {
         self.qualifiers.add(qualifier);
         self.bump_prepare_context_generation();
     }
 
     /// Removes the qualifier `name` and returns the database it referred to.
-    pub fn remove_qualifier(&self, name: &str) -> Option<usize> {
+    pub(crate) fn remove_qualifier(&self, name: &str) -> Option<usize> {
         let database_id = self.qualifiers.remove(name);
         self.bump_prepare_context_generation();
         database_id
@@ -3903,7 +3903,7 @@ impl Connection {
         self.pager.load().clone()
     }
 
-    pub fn get_query_only(&self) -> bool {
+    pub(crate) fn get_query_only(&self) -> bool {
         self.is_query_only()
     }
 
@@ -3923,19 +3923,19 @@ impl Connection {
         self.vdbe_trace.store(value, Ordering::SeqCst);
     }
 
-    pub fn get_vdbe_trace(&self) -> bool {
+    pub(crate) fn get_vdbe_trace(&self) -> bool {
         self.vdbe_trace.load(Ordering::SeqCst)
     }
 
-    pub fn get_dml_require_where(&self) -> bool {
+    pub(crate) fn get_dml_require_where(&self) -> bool {
         self.dml_require_where.get()
     }
 
-    pub fn get_fts_merge_threshold(&self) -> i64 {
+    pub(crate) fn get_fts_merge_threshold(&self) -> i64 {
         self.fts_merge_threshold.load(Ordering::SeqCst)
     }
 
-    pub fn set_fts_merge_threshold(&self, value: i64) {
+    pub(crate) fn set_fts_merge_threshold(&self, value: i64) {
         self.fts_merge_threshold.store(value, Ordering::SeqCst);
     }
 
@@ -3943,7 +3943,7 @@ impl Connection {
         self.set_compiled_flag(CompiledSetting::RequireWhere, value);
     }
 
-    pub fn get_count_changes(&self) -> bool {
+    pub(crate) fn get_count_changes(&self) -> bool {
         self.count_changes.get()
     }
 
@@ -3959,7 +3959,7 @@ impl Connection {
         self.set_compiled_flag(CompiledSetting::DqsDml, value);
     }
 
-    pub fn get_full_column_names(&self) -> bool {
+    pub(crate) fn get_full_column_names(&self) -> bool {
         self.full_column_names.get()
     }
 
@@ -3967,7 +3967,7 @@ impl Connection {
         self.set_compiled_flag(CompiledSetting::FullColumnNames, value);
     }
 
-    pub fn get_short_column_names(&self) -> bool {
+    pub(crate) fn get_short_column_names(&self) -> bool {
         self.short_column_names.get()
     }
 
@@ -4083,11 +4083,11 @@ impl Connection {
         Ok(())
     }
 
-    pub fn get_temp_store(&self) -> crate::TempStore {
+    pub(crate) fn get_temp_store(&self) -> crate::TempStore {
         self.temp_store.get()
     }
 
-    pub fn set_temp_store(&self, value: crate::TempStore) {
+    pub(crate) fn set_temp_store(&self, value: crate::TempStore) {
         if self.temp_store.get() == value {
             return;
         }
@@ -4101,7 +4101,7 @@ impl Connection {
     /// namespace is looked up like the resolver does when a statement is
     /// compiled: in temp when there is a temp database, then through the
     /// search order.
-    pub fn find_sequence(
+    pub(crate) fn find_sequence(
         &self,
         name: &str,
     ) -> Result<(NamespaceRef, Arc<crate::schema::Sequence>)> {
@@ -4172,7 +4172,7 @@ impl Connection {
     }
 
     /// Record that this connection has seen a value from the named sequence (for currval).
-    pub fn set_sequence_currval(&self, database_id: usize, name: &str, value: i64) {
+    pub(crate) fn set_sequence_currval(&self, database_id: usize, name: &str, value: i64) {
         let normalized = crate::util::normalize_ident(self.ident_rules(), name);
         self.sequence_currvals
             .write()
@@ -4181,7 +4181,7 @@ impl Connection {
     }
 
     /// Get the last value returned by nextval/setval for the named sequence on this connection.
-    pub fn get_sequence_currval(&self, database_id: usize, name: &str) -> Option<i64> {
+    pub(crate) fn get_sequence_currval(&self, database_id: usize, name: &str) -> Option<i64> {
         let normalized = crate::util::normalize_ident(self.ident_rules(), name);
         self.sequence_currvals
             .read()
@@ -4196,7 +4196,7 @@ impl Connection {
     /// the stale per-session currval from the prior sequence — `currval()`
     /// on the fresh sequence must error with "not yet defined in this
     /// session" until a nextval/setval establishes it.
-    pub fn clear_sequence_currval(&self, database_id: usize, name: &str) {
+    pub(crate) fn clear_sequence_currval(&self, database_id: usize, name: &str) {
         let normalized = crate::util::normalize_ident(self.ident_rules(), name);
         if let Some(currvals) = self.sequence_currvals.write().as_deref_mut() {
             currvals.remove(&(database_id, normalized));
@@ -4792,12 +4792,12 @@ impl Connection {
         res.map_err(|e| io_error(e, "tempdir"))
     }
 
-    pub fn get_data_sync_retry(&self) -> bool {
+    pub(crate) fn get_data_sync_retry(&self) -> bool {
         self.data_sync_retry
             .load(crate::sync::atomic::Ordering::SeqCst)
     }
 
-    pub fn set_data_sync_retry(&self, value: bool) {
+    pub(crate) fn set_data_sync_retry(&self, value: bool) {
         self.data_sync_retry
             .store(value, crate::sync::atomic::Ordering::SeqCst);
         self.bump_prepare_context_generation();
@@ -4814,12 +4814,12 @@ impl Connection {
     }
 
     /// Creates a HashSet of modules that have been loaded
-    pub fn get_syms_vtab_mods(&self) -> HashSet<String> {
+    pub(crate) fn get_syms_vtab_mods(&self) -> HashSet<String> {
         self.syms.read().vtab_modules.keys().cloned().collect()
     }
 
     /// Names of the collations registered on this connection, sorted.
-    pub fn get_syms_collation_names(&self) -> Vec<String> {
+    pub(crate) fn get_syms_collation_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self
             .syms
             .read()
@@ -4961,7 +4961,7 @@ impl Connection {
     }
 
     /// Get the busy timeout duration.
-    pub fn get_busy_timeout(&self) -> Duration {
+    pub(crate) fn get_busy_timeout(&self) -> Duration {
         match &*self.busy_handler.read() {
             BusyHandler::Timeout(d) => *d,
             _ => Duration::ZERO,
@@ -4981,7 +4981,7 @@ impl Connection {
     }
 
     /// Get a reference to the busy handler.
-    pub fn get_busy_handler(&self) -> crate::sync::RwLockReadGuard<'_, BusyHandler> {
+    pub(crate) fn get_busy_handler(&self) -> crate::sync::RwLockReadGuard<'_, BusyHandler> {
         self.busy_handler.read()
     }
 
@@ -4992,13 +4992,13 @@ impl Connection {
     }
 
     /// Configured progress-handler interval in VM steps; 0 when disabled.
-    pub fn progress_ops(&self) -> u64 {
+    pub(crate) fn progress_ops(&self) -> u64 {
         self.progress_handler.ops()
     }
 
     /// Returns true when the step-based progress handler requests interruption
     /// for the VM steps executed in `(prev_steps, vm_steps]`.
-    pub fn should_interrupt_for_progress(&self, prev_steps: u64, vm_steps: u64) -> bool {
+    pub(crate) fn should_interrupt_for_progress(&self, prev_steps: u64, vm_steps: u64) -> bool {
         self.progress_handler.should_interrupt(prev_steps, vm_steps)
     }
 
@@ -5011,7 +5011,7 @@ impl Connection {
     }
 
     /// Returns true if an interrupt is currently pending for this connection.
-    pub fn is_interrupted(&self) -> bool {
+    pub(crate) fn is_interrupted(&self) -> bool {
         self.interrupt_requested.load(Ordering::SeqCst)
     }
 
@@ -5308,7 +5308,7 @@ impl Connection {
     /// Remove every savepoint of the ended transaction: the connection's
     /// named savepoint frames and the savepoint stacks of the main, temp and
     /// attached pagers.
-    pub(crate) fn close_all_savepoints(&self) {
+    fn close_all_savepoints(&self) {
         self.clear_pager_savepoints(&self.pager.load())
             .expect("clear_savepoints uses memory IO, which completes immediately");
         self.clear_named_savepoints();
@@ -5668,16 +5668,16 @@ pub struct SymbolTable {
     pub functions: Arc<HashMap<String, Arc<function::ExternalFunc>>>,
     /// The functions that typed calls run, by the id the dialect registered
     /// them with. A call by name does not find them.
-    pub functions_by_id: Arc<HashMap<ast::FunctionId, Arc<function::ExternalFunc>>>,
+    pub(crate) functions_by_id: Arc<HashMap<ast::FunctionId, Arc<function::ExternalFunc>>>,
     /// Custom collations by normalized name.
-    pub collations: Arc<HashMap<String, Arc<function::ExternalCollation>>>,
-    pub vtabs: Arc<HashMap<String, Arc<VirtualTable>>>,
+    collations: Arc<HashMap<String, Arc<function::ExternalCollation>>>,
+    pub(crate) vtabs: Arc<HashMap<String, Arc<VirtualTable>>>,
     pub vtab_modules: Arc<HashMap<String, Arc<crate::ext::VTabImpl>>>,
     pub index_methods: Arc<HashMap<String, Arc<dyn IndexMethod>>>,
     /// The overlay of each stored table of the root namespace of the main
     /// database that has one, by the normalized name of the table. See
     /// [`crate::OpenOptions::table_overlay`].
-    pub table_overlays: Arc<HashMap<String, Arc<VirtualTable>>>,
+    pub(crate) table_overlays: Arc<HashMap<String, Arc<VirtualTable>>>,
 }
 
 impl std::fmt::Debug for SymbolTable {
@@ -5727,7 +5727,7 @@ impl SymbolTable {
     }
 
     /// The function registered under `id` that takes `arg_count` arguments.
-    pub fn resolve_function_id(
+    pub(crate) fn resolve_function_id(
         &self,
         id: ast::FunctionId,
         arg_count: usize,
@@ -5747,7 +5747,7 @@ impl SymbolTable {
         })
     }
 
-    pub fn resolve_collation(&self, name: &str) -> Option<TextCollation> {
+    pub(crate) fn resolve_collation(&self, name: &str) -> Option<TextCollation> {
         self.collations
             .get(crate::util::fold_ascii_case(name).as_ref())
             .map(|external| external.collation)

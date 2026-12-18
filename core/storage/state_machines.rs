@@ -1,37 +1,37 @@
 use crate::PageRef;
 
 #[derive(Debug, Clone)]
-pub enum EmptyTableState {
+pub(super) enum EmptyTableState {
     Start,
     ReadPage { page: PageRef },
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum MoveToRightState {
+pub(super) enum MoveToRightState {
     Start,
     ProcessPage,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum SeekToLastState {
+pub(super) enum SeekToLastState {
     Start,
     IsEmpty,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum RewindState {
+pub(super) enum RewindState {
     Start,
     NextRecord,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum AdvanceState {
+pub(super) enum AdvanceState {
     Start,
     Advance,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum CountState {
+pub(super) enum CountState {
     Start,
     Loop,
     /// Resume state used after `CountState::Loop` yielded for spill IO
@@ -46,13 +46,13 @@ pub enum CountState {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum SeekEndState {
+pub(super) enum SeekEndState {
     Start,
     ProcessPage,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum MoveToState {
+pub(super) enum MoveToState {
     Start,
     MoveToPage,
 }
