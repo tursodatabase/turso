@@ -42,6 +42,7 @@ pub(super) fn make_joined_table(
         indexed: None,
         plan_estimate: None,
         row_filter: None,
+        permissions: None,
     }
 }
 
@@ -115,7 +116,7 @@ pub(super) fn seed_ephemeral_stream_cache<'a>(
             default: None,
         });
         let bound = remap_bound_expr(expr, remap)?;
-        resolver.cache_expr_reg(std::borrow::Cow::Owned(bound), value_reg, false);
+        resolver.cache_expr_reg(std::borrow::Cow::Owned(bound), value_reg);
     }
     turso_assert!(
         channel.binding_rowid_columns.len() == channel.schema.bindings.len(),
@@ -149,7 +150,7 @@ pub(super) fn seed_ephemeral_stream_cache<'a>(
             database: None,
             table: phase_id,
         };
-        resolver.cache_expr_reg(std::borrow::Cow::Owned(expr), value_reg, false);
+        resolver.cache_expr_reg(std::borrow::Cow::Owned(expr), value_reg);
     }
     Ok(())
 }

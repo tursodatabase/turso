@@ -1,0 +1,24 @@
+@database :memory:
+
+test unknown-is-a-pseudo-type {
+    SELECT typname, typtype, typcategory, typlen FROM pg_type WHERE typname = 'unknown';
+}
+expect {
+    unknown|p|X|-2
+}
+
+test a-column-cannot-have-the-unknown-type {
+    CREATE TABLE t (c unknown);
+}
+@sqlstate 42P16
+expect error {
+    column "c" has pseudo-type unknown
+}
+
+test a-domain-cannot-be-based-on-the-unknown-type {
+    CREATE DOMAIN d AS unknown;
+}
+@sqlstate 42804
+expect error {
+    "unknown" is not a valid base type for a domain
+}

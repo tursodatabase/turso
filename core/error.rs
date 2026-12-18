@@ -31,6 +31,42 @@ impl ConstraintKind {
     }
 }
 
+/// What a statement does for an error, as `Vdbe.errorAction` in SQLite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorAction {
+    /// Roll back the statement, and the transaction in autocommit mode.
+    Abort,
+    /// Keep the changes that the statement made before the error.
+    Fail,
+    /// Roll back the transaction.
+    Rollback,
+}
+
+impl ErrorAction {
+    /// The action of an error that conflict resolution `resolve_type` raises.
+    /// As in SQLite, FAIL and ROLLBACK keep their action, and every other
+    /// one aborts: IGNORE and REPLACE only raise an error when they cannot
+    /// resolve the conflict.
+    pub(crate) const fn from_resolve_type(resolve_type: crate::ast::ResolveType) -> Self {
+        use crate::ast::ResolveType;
+        match resolve_type {
+            ResolveType::Fail => Self::Fail,
+            ResolveType::Rollback => Self::Rollback,
+            ResolveType::Abort | ResolveType::Ignore | ResolveType::Replace => Self::Abort,
+        }
+    }
+}
+
+impl std::fmt::Display for ErrorAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Abort => "ABORT",
+            Self::Fail => "FAIL",
+            Self::Rollback => "ROLLBACK",
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ConstraintViolation {
     pub kind: ConstraintKind,
@@ -41,7 +77,36 @@ pub struct ConstraintViolation {
     pub column_names: Vec<String>,
     pub values: Vec<crate::Value>,
     pub row_values: bool,
-    pub parent_table: Option<String>,
+    pub foreign_key: Option<ForeignKeyViolation>,
+    /// Whether the row that breaks the constraint was in the table before the
+    /// statement. In that case, the statement checked a new constraint or index
+    /// against the rows of the table.
+    pub existing_row: bool,
+    /// What the statement does for the violation: the conflict resolution of
+    /// the constraint when it is FAIL or ROLLBACK, else ABORT.
+    pub(crate) error_action: ErrorAction,
+}
+
+/// The side of a foreign key that a violation is on, with the table on the
+/// other side.
+#[derive(Debug, Clone)]
+pub enum ForeignKeyViolation {
+    /// A child row references a key that no row of `parent_table` has. The
+    /// table and columns of the violation are the child table and its
+    /// foreign key columns.
+    MissingParent { parent_table: String },
+    /// A DELETE or UPDATE of a parent row removes a key that rows of
+    /// `child_table` still reference. The table and columns of the violation
+    /// are the parent table and its key columns, and its values are the
+    /// removed key.
+    ReferencedParent {
+        child_table: String,
+        child_columns: Vec<String>,
+        /// Whether the RESTRICT setting of the key caused this violation
+        /// (SQLSTATE 23001 in PostgreSQL), rather than a counted NO ACTION
+        /// violation (SQLSTATE 23503).
+        restrict: bool,
+    },
 }
 
 impl ConstraintViolation {
@@ -55,7 +120,9 @@ impl ConstraintViolation {
             column_names: Vec::new(),
             values: Vec::new(),
             row_values: false,
-            parent_table: None,
+            foreign_key: None,
+            existing_row: false,
+            error_action: ErrorAction::Abort,
         }
     }
 }
@@ -92,6 +159,25 @@ pub struct DependentObjects {
     pub dependents: Vec<String>,
 }
 
+/// A sequence that `nextval` could not move, because it reached a bound.
+#[derive(Debug, Clone)]
+pub struct SequenceExhausted {
+    pub name: String,
+    pub ascending: bool,
+    /// The bound that the sequence reached.
+    pub limit: i64,
+}
+
+impl LimboError {
+    pub fn sequence_exhausted(name: String, ascending: bool, limit: i64) -> Self {
+        Self::SequenceExhausted(Box::new(SequenceExhausted {
+            name,
+            ascending,
+            limit,
+        }))
+    }
+}
+
 /// A DROP of one kind of object that named an object of another kind.
 #[derive(Debug, Clone)]
 pub struct WrongObjectType {
@@ -101,6 +187,17 @@ pub struct WrongObjectType {
     pub kind: &'static str,
     /// The kind of object that the DROP expects, such as `domain`.
     pub expected: &'static str,
+}
+
+/// A clause of a function call that only an aggregate or a window function
+/// takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggregateClause {
+    Distinct,
+    WithinGroup,
+    OrderBy,
+    Filter,
+    Over,
 }
 
 #[derive(Debug, Clone, Error, miette::Diagnostic)]
@@ -123,14 +220,31 @@ pub enum LimboError {
     CacheError(#[from] CacheError),
     #[error("database or disk is full")]
     DatabaseFull,
-    #[error("nextval: reached {} value of sequence \"{name}\"", sequence_bound(.ascending))]
-    SequenceExhausted { name: String, ascending: bool },
+    #[error(
+        "nextval: reached {} value of sequence \"{}\" ({})",
+        sequence_bound(&.0.ascending),
+        .0.name,
+        .0.limit
+    )]
+    SequenceExhausted(Box<SequenceExhausted>),
     #[error("{0}")]
     ParseError(String),
     /// A statement names a column that its table does not have. The message
     /// is the one that SQLite gives.
     #[error("{0}")]
     UndefinedColumn(String),
+    /// A statement uses something the engine does not support, such as a
+    /// feature in a place where the engine cannot run it.
+    #[error("{0}")]
+    NotSupported(String),
+    /// A call gives function `name` a clause that a function of its type
+    /// does not take, such as ORDER BY to a function that is not an
+    /// aggregate. The message is the one that SQLite gives.
+    #[error("{}", invalid_function_type_message(.name, .clause))]
+    InvalidFunctionType {
+        name: String,
+        clause: AggregateClause,
+    },
     /// Boxed: the parser error is ~96 bytes inline and would dominate
     /// `LimboError`'s size, which rides in every hot-path `Result`.
     #[error(transparent)]
@@ -181,13 +295,13 @@ pub enum LimboError {
     #[error("{}", .0.message)]
     ConstraintViolation(Box<ConstraintViolation>),
     #[error("{0}")]
-    /// We need to specify for ROLLBACK|FAIL resolve types when to roll the tx back
-    /// so instead of matching on the string, we introduce a specific ForeignKeyConstraint error
+    /// A foreign key violation, raised with the message only. As every foreign
+    /// key violation, it aborts the statement.
     ForeignKeyConstraint(String),
-    /// An error that halts the statement with its own resolve type (RAISE, a
-    /// constraint-level ON CONFLICT clause, or a trigger step's OR clause).
+    /// A RAISE(ABORT | FAIL | ROLLBACK) error, with the action that it gives.
+    /// See [LimboError::error_action].
     #[error("{1}")]
-    Raise(crate::ast::ResolveType, Box<LimboError>),
+    Raise(ErrorAction, Box<LimboError>),
     #[error("RaiseIgnore")]
     RaiseIgnore,
     #[error("Extension error: {0}")]
@@ -206,6 +320,27 @@ pub enum LimboError {
     NumberOutOfRange(String),
     #[error("string or blob too big")]
     TooBig,
+    /// Arrays whose shapes do not fit: SQLSTATE 2202E in PostgreSQL.
+    #[error("{0}")]
+    ArrayShape(String),
+    /// A NULL array given to array_agg of arrays: SQLSTATE 22004 in PostgreSQL.
+    #[error("cannot accumulate null arrays")]
+    ArrayNullInput,
+    /// A function that takes only an array of one dimension, given another: SQLSTATE 22000.
+    #[error("{0}")]
+    ArrayOperand(String),
+    /// A function that does not search or change an array of more than one dimension: 0A000.
+    #[error("{0}")]
+    ArrayDimensionsUnsupported(String),
+    /// An array would have more dimensions than arrays can have: SQLSTATE 54000 in PostgreSQL.
+    #[error("number of array dimensions ({dimensions}) exceeds the maximum allowed ({maximum})")]
+    ArrayTooManyDimensions { dimensions: u32, maximum: u32 },
+    /// A text that is not the text of an array.
+    #[error("malformed array literal: \"{0}\"")]
+    MalformedArrayLiteral(String),
+    /// A dimension of an array that is longer than an array can be: SQLSTATE 54000.
+    #[error("array size exceeds the maximum allowed (134217727)")]
+    ArraySizeTooLarge,
     /// An array has a bound that does not fit its 32-bit subscripts.
     #[error("array {which} bound is too large: {bound}")]
     ArrayBoundTooLarge { which: &'static str, bound: i64 },
@@ -337,7 +472,7 @@ impl LimboError {
             Self::ReadOnly => 8,
             Self::Interrupt => 9,
             Self::Corrupt(_) => 11,
-            Self::DatabaseFull | Self::SequenceExhausted { .. } => 13,
+            Self::DatabaseFull | Self::SequenceExhausted(_) => 13,
             Self::CompletionError(CompletionError::IOError(_, "open")) => 14,
             Self::SchemaUpdated | Self::SchemaConflict => 17,
             Self::TooBig => 18,
@@ -361,6 +496,17 @@ impl LimboError {
         };
         code as i32
     }
+}
+
+fn invalid_function_type_message(name: &str, clause: &AggregateClause) -> String {
+    let clause = match clause {
+        AggregateClause::Distinct => "DISTINCT",
+        AggregateClause::WithinGroup => "WITHIN GROUP",
+        AggregateClause::OrderBy => "ORDER BY",
+        AggregateClause::Filter => "FILTER",
+        AggregateClause::Over => return format!("{name}() may not be used as a window function"),
+    };
+    format!("{clause} may not be used with non-aggregate {name}()")
 }
 
 fn sequence_bound(ascending: &bool) -> &'static str {
@@ -594,7 +740,8 @@ impl LimboError {
     }
 
     /// Whether the error is a failed constraint or a value that a type
-    /// refuses, which the conflict clause of the statement handles.
+    /// refuses. Such an error has the result code SQLITE_CONSTRAINT. What the
+    /// statement does for it is [Self::error_action].
     pub fn is_constraint_failure(&self) -> bool {
         matches!(
             self,
@@ -604,6 +751,19 @@ impl LimboError {
                 | Self::NumberOutOfRange(_)
                 | Self::DivisionByZero
         )
+    }
+
+    /// What the statement does for the error, as `Vdbe.errorAction` in
+    /// SQLite: the action of a RAISE error or of a failed constraint, and
+    /// ABORT for every other error. So the conflict clause of the statement
+    /// does not apply to the other errors, such as a value that a STRICT
+    /// column refuses.
+    pub(crate) fn error_action(&self) -> ErrorAction {
+        match self {
+            Self::Raise(action, _) => *action,
+            Self::ConstraintViolation(violation) => violation.error_action,
+            _ => ErrorAction::Abort,
+        }
     }
 
     pub(crate) fn is_foreign_key_constraint(&self) -> bool {

@@ -1,0 +1,78 @@
+# Which error a statement with two errors gives. PostgreSQL's parse analysis
+# raises each error when it finds it, so the first error wins. A misused
+# aggregate (42803, parse_agg.c check_agglevels_and_constraints) is one of
+# these errors. SQLite goes on after an error, the last error wins, and it
+# reports a misused aggregate later, in the code that reads it.
+
+@database :memory:
+
+setup tables {
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 10);
+}
+
+@setup tables
+test missing-function-before-misused-aggregate {
+    SELECT count(*) FROM t WHERE nosuchfn(1) > count(*);
+}
+@sqlstate 42883
+expect error {
+}
+
+@setup tables
+test misused-aggregate-before-missing-function {
+    SELECT count(*) FROM t WHERE count(*) > nosuchfn(1);
+}
+@sqlstate 42803
+expect error {
+}
+
+@setup tables
+test missing-column-before-misused-aggregate {
+    SELECT count(*) FROM t WHERE nosuchcol > count(*);
+}
+@sqlstate 42703
+expect error {
+}
+
+@setup tables
+test misused-aggregate-before-missing-column {
+    SELECT count(*) FROM t WHERE count(*) > nosuchcol;
+}
+@sqlstate 42803
+expect error {
+}
+
+@setup tables
+test misused-aggregate-in-join-condition-before-missing-function {
+    SELECT 1 FROM t JOIN t u ON count(*) > nosuchfn(1);
+}
+@sqlstate 42803
+expect error {
+}
+
+@setup tables
+test nested-aggregate-before-missing-column {
+    SELECT sum(max(a)) + nosuchcol FROM t;
+}
+@sqlstate 42803
+expect error {
+}
+
+# PostgreSQL transforms the arguments of a call before it looks up the
+# function, so an error in an argument comes first.
+@setup tables
+test missing-column-in-argument-before-missing-function {
+    SELECT nosuchfn(nosuchcol) FROM t;
+}
+@sqlstate 42703
+expect error {
+}
+
+@setup tables
+test misused-aggregate-in-argument-before-missing-function {
+    SELECT a FROM t WHERE nosuchfn(count(*)) > 0;
+}
+@sqlstate 42803
+expect error {
+}

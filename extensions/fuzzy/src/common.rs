@@ -1,14 +1,14 @@
-pub const CCLASS_SILENT: u8 = 0;
-pub const CCLASS_VOWEL: u8 = 1;
-pub const CCLASS_B: u8 = 2;
-pub const CCLASS_Y: u8 = 9;
-pub const CCLASS_L: u8 = 6;
-pub const CCLASS_R: u8 = 7;
+pub(crate) const CCLASS_SILENT: u8 = 0;
+pub(crate) const CCLASS_VOWEL: u8 = 1;
+pub(crate) const CCLASS_B: u8 = 2;
+pub(crate) const CCLASS_Y: u8 = 9;
+pub(crate) const CCLASS_L: u8 = 6;
+pub(crate) const CCLASS_R: u8 = 7;
 //pub const CCLASS_M: u8 = 8;
-pub const CCLASS_DIGIT: u8 = 10;
-pub const CCLASS_SPACE: u8 = 11;
-pub const CCLASS_OTHER: u8 = 12;
-pub const MID_CLASS: [u8; 128] = [
+pub(crate) const CCLASS_DIGIT: u8 = 10;
+pub(crate) const CCLASS_SPACE: u8 = 11;
+pub(crate) const CCLASS_OTHER: u8 = 12;
+pub(crate) const MID_CLASS: [u8; 128] = [
     12, 12, 12, 12, 12, 12, 12, 12, 12, 11, 12, 12, 11, 11, 12, 12, //
     12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 11, //
     12, 12, 12, 12, 12, 12, 0, 12, 12, 12, 12, 12, 12, 12, 12, 12, //
@@ -19,7 +19,7 @@ pub const MID_CLASS: [u8; 128] = [
     2, 3, 7, 3, 4, 1, 2, 2, 3, 1, 3, 12, 12, 12, 12, 12, //
 ];
 
-pub const INIT_CLASS: [u8; 128] = [
+pub(crate) const INIT_CLASS: [u8; 128] = [
     12, 12, 12, 12, 12, 12, 12, 12, 12, 11, 12, 12, 11, 11, 12, 12, //
     12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 11, //
     12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, //
@@ -31,7 +31,7 @@ pub const INIT_CLASS: [u8; 128] = [
 ];
 
 // Based on: const unsigned char className[] = ".ABCDHLRMY9 ?";
-pub const CLASS_NAME: [u8; 13] = [
+pub(crate) const CLASS_NAME: [u8; 13] = [
     b'.', // CCLASS_SILENT (0) -> .
     b'A', // CCLASS_VOWEL (1) -> A
     b'B', // CCLASS_B (2) -> B
@@ -47,8 +47,8 @@ pub const CLASS_NAME: [u8; 13] = [
     b'?', // CCLASS_OTHER (12) -> ?
 ];
 
-pub const SCRIPT_LATIN: u32 = 0x0001;
-pub const SCRIPT_CYRILLIC: u32 = 0x0002;
-pub const SCRIPT_GREEK: u32 = 0x0004;
-pub const SCRIPT_HEBREW: u32 = 0x0008;
-pub const SCRIPT_ARABIC: u32 = 0x0010;
+pub(crate) const SCRIPT_LATIN: u32 = 0x0001;
+pub(crate) const SCRIPT_CYRILLIC: u32 = 0x0002;
+pub(crate) const SCRIPT_GREEK: u32 = 0x0004;
+pub(crate) const SCRIPT_HEBREW: u32 = 0x0008;
+pub(crate) const SCRIPT_ARABIC: u32 = 0x0010;

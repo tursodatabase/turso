@@ -7,10 +7,10 @@ use turso_core::ast;
 use turso_core::schema::{
     OperatorArg, OperatorSignature, RangeOffsets, BINARY_OPERATORS, PREFIX_OPERATORS,
 };
-use turso_core::types::{Conversion, TextInput, Type};
+use turso_core::types::{Conversion, Order, TextInput, Type};
 use turso_core::{Numeric, Result, Value};
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_INVALID_TEXT_REPRESENTATION, ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
 };
 
 /// One of PostgreSQL's integer types. A value is stored as an integer.
@@ -61,9 +61,9 @@ impl IntegerType {
         }
     }
 
-    fn out_of_range(self) -> turso_core::LimboError {
+    pub(super) fn out_of_range(self) -> turso_core::LimboError {
         sqlstate_error(
-            SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+            ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
             format!("{} out of range", self.sql_name()),
             None,
         )
@@ -138,7 +138,7 @@ pub(super) fn read_integer_text(
 ) -> Result<IntegerText> {
     let invalid = || {
         sqlstate_error(
-            SQLSTATE_INVALID_TEXT_REPRESENTATION,
+            ERRCODE_INVALID_TEXT_REPRESENTATION,
             format!("invalid input syntax for type {type_name}: \"{text}\""),
             None,
         )
@@ -195,7 +195,7 @@ pub(super) fn read_integer_text(
 
 pub(super) fn integer_text_out_of_range(text: &str, type_name: &str) -> turso_core::LimboError {
     sqlstate_error(
-        SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+        ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
         format!("value \"{text}\" is out of range for type {type_name}"),
         None,
     )
@@ -266,19 +266,8 @@ impl Type for IntegerType {
         }))
     }
 
-    fn operators(&self) -> Vec<ast::TypeOperator> {
-        vec![ast::TypeOperator {
-            op: "<".to_string(),
-            func_name: None,
-        }]
-    }
-
     fn range_offsets(&self) -> RangeOffsets {
         RangeOffsets::Integer
-    }
-
-    fn can_be_rowid_alias(&self) -> bool {
-        true
     }
 
     /// FIXME(pg-catalog): The operators that a pg_operator row takes with exactly the types of the operands run the function of the row (see `IntegerOperator`). These signatures run SQLite's operator for every other pair, such as `smallint % integer` and `integer + numeric`, where PostgreSQL casts an operand first. The implicit casts of pg_cast replace this.
@@ -302,6 +291,10 @@ impl Type for IntegerType {
             result: None,
         });
         binary.chain(prefix).collect()
+    }
+
+    fn order(&self) -> Order {
+        Order::Stored
     }
 }
 

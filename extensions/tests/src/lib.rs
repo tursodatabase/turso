@@ -72,6 +72,8 @@ impl VTabCursor for KVStoreCursor {
     type Error = String;
 
     fn filter(&mut self, args: &[Value], idx_str: Option<(&str, i32)>) -> ResultCode {
+        self.rows.clear();
+        self.index = None;
         match idx_str {
             Some(("key_eq", 1)) => {
                 let key = args
@@ -86,14 +88,10 @@ impl VTabCursor for KVStoreCursor {
                             .push((rowid, comment.clone(), k.clone(), v.clone()));
                         self.index = Some(0);
                     } else {
-                        self.rows.clear();
-                        self.index = None;
                         return ResultCode::EOF;
                     }
                     return ResultCode::OK;
                 }
-                self.rows.clear();
-                self.index = None;
                 ResultCode::OK
             }
             _ => {
@@ -105,7 +103,6 @@ impl VTabCursor for KVStoreCursor {
                     .collect();
                 self.rows.sort_by_key(|(rowid, _, _, _)| *rowid);
                 if self.rows.is_empty() {
-                    self.index = None;
                     ResultCode::EOF
                 } else {
                     self.index = Some(0);

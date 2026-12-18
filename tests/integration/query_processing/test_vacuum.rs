@@ -209,109 +209,6 @@ fn employee_rows(conn: &Arc<Connection>) -> Vec<(i64, String, i64, f64, String)>
     conn.exec_rows("SELECT id, name, age, salary, status FROM employees ORDER BY id")
 }
 
-fn custom_type_sql_snapshot(conn: &Arc<Connection>) -> Vec<(String, String)> {
-    let rows: Vec<(String, String)> =
-        // A built-in type has no SQL.
-        conn.exec_rows(
-            "SELECT name, sql FROM sqlite_turso_types WHERE sql IS NOT NULL ORDER BY name",
-        );
-    rows.into_iter()
-        .map(|(name, sql)| (name, normalize_sql_whitespace(&sql)))
-        .collect()
-}
-
-fn create_custom_type_ordering_fixture(conn: &Arc<Connection>) -> anyhow::Result<()> {
-    conn.execute(
-        "CREATE TYPE shout \
-         BASE text \
-         ENCODE upper(value) \
-         OPERATOR '<'",
-    )?;
-    conn.execute(
-        "CREATE TABLE words(
-            id INTEGER PRIMARY KEY,
-            word shout NOT NULL DEFAULT 'banana'
-        ) STRICT",
-    )?;
-    conn.execute("CREATE INDEX words_word_idx ON words(word)")?;
-    // Byte order of the inputs (Cherry < apple < banana) differs from the order
-    // of the stored upper-case values (APPLE < BANANA < CHERRY).
-    conn.execute("INSERT INTO words(id, word) VALUES (1, 'Cherry')")?;
-    conn.execute("INSERT INTO words(id, word) VALUES (2, 'apple')")?;
-    conn.execute("INSERT INTO words(id, word) VALUES (3, 'banana')")?;
-    conn.execute("INSERT INTO words(id) VALUES (4)")?;
-    Ok(())
-}
-
-fn assert_custom_type_ordering_fixture(conn: &Arc<Connection>) {
-    // The type has no DECODE, so words read back as they are stored (upper case).
-    let rows: Vec<(i64, String)> = conn.exec_rows("SELECT id, word FROM words ORDER BY id");
-    assert_eq!(
-        rows,
-        vec![
-            (1, "CHERRY".to_string()),
-            (2, "APPLE".to_string()),
-            (3, "BANANA".to_string()),
-            (4, "BANANA".to_string()),
-        ],
-    );
-
-    let ordered: Vec<(i64, String)> = conn.exec_rows(
-        "SELECT id, word FROM words INDEXED BY words_word_idx ORDER BY word ASC, id ASC",
-    );
-    assert_eq!(
-        ordered,
-        vec![
-            (2, "APPLE".to_string()),
-            (3, "BANANA".to_string()),
-            (4, "BANANA".to_string()),
-            (1, "CHERRY".to_string()),
-        ],
-        "the order should survive when scanning the custom-type index",
-    );
-
-    let desc: Vec<(i64, String)> = conn.exec_rows(
-        "SELECT id, word FROM words INDEXED BY words_word_idx ORDER BY word DESC, id DESC",
-    );
-    assert_eq!(
-        desc,
-        vec![
-            (1, "CHERRY".to_string()),
-            (4, "BANANA".to_string()),
-            (3, "BANANA".to_string()),
-            (2, "APPLE".to_string()),
-        ],
-        "descending scans over the custom-type index should use the same order",
-    );
-}
-
-fn assert_custom_type_reusable_for_new_schema(conn: &Arc<Connection>) -> anyhow::Result<()> {
-    conn.execute(
-        "CREATE TABLE extra_words(
-            id INTEGER PRIMARY KEY,
-            word shout NOT NULL DEFAULT 'kiwi'
-        ) STRICT",
-    )?;
-    conn.execute("CREATE INDEX extra_words_word_idx ON extra_words(word)")?;
-    conn.execute("INSERT INTO extra_words(id) VALUES (1)")?;
-    conn.execute("INSERT INTO extra_words(id, word) VALUES (2, 'apricot')")?;
-    conn.execute("INSERT INTO extra_words(id, word) VALUES (3, 'pear')")?;
-
-    let rows: Vec<(i64, String)> = conn.exec_rows(
-        "SELECT id, word FROM extra_words INDEXED BY extra_words_word_idx ORDER BY word ASC, id ASC",
-    );
-    assert_eq!(
-        rows,
-        vec![
-            (2, "APRICOT".to_string()),
-            (1, "KIWI".to_string()),
-            (3, "PEAR".to_string()),
-        ],
-        "the preserved custom type should remain usable in new tables and indexes after VACUUM",
-    );
-    Ok(())
-}
-
 fn wal_file_size(tmp_db: &TempDatabase) -> u64 {
     let wal_path = format!("{}-wal", tmp_db.path.display());
     std::fs::metadata(wal_path).map(|m| m.len()).unwrap_or(0)
@@ -645,6 +542,179 @@ fn populate_until_page_count(
             "could not reach page_count {target_pages}"
         );
     }
+}
+
+/// `BEGIN DEFERRED` starts no read transaction, so `VACUUM INTO` used to copy what the
+/// connection had cached from its last transaction and miss rows that another connection
+/// committed after that.
+#[turso_macros::test(mvcc, init_sql = "CREATE TABLE t (a INTEGER);")]
+fn test_vacuum_into_copies_rows_committed_by_another_connection(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn1 = tmp_db.connect_limbo();
+    conn1.execute("INSERT INTO t VALUES (1)")?;
+    // Reading warms the page cache of this connection.
+    let cached: Vec<(i64,)> = conn1.exec_rows("SELECT a FROM t");
+    assert_eq!(cached, vec![(1,)]);
+
+    let conn2 = tmp_db.connect_limbo();
+    conn2.execute("INSERT INTO t VALUES (2)")?;
+
+    let dest_dir = TempDir::new()?;
+    let dest_path = dest_dir.path().join("copy.db");
+    conn1.execute(format!("VACUUM INTO '{}'", dest_path.to_str().unwrap()))?;
+
+    let dest_db = TempDatabase::new_with_existent_with_opts(&dest_path, tmp_db.db_opts);
+    let dest_conn = dest_db.connect_limbo();
+    assert_eq!(run_integrity_check(&dest_conn), "ok");
+    let copied: Vec<(i64,)> = dest_conn.exec_rows("SELECT a FROM t ORDER BY a");
+    assert_eq!(copied, vec![(1,), (2,)]);
+    Ok(())
+}
+
+/// A schema change that another connection committed made the first run of `VACUUM INTO`
+/// fail with "output file already exists", and left a file behind.
+#[turso_macros::test(mvcc, init_sql = "CREATE TABLE t (a INTEGER);")]
+fn test_vacuum_into_copies_table_created_by_another_connection(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn1 = tmp_db.connect_limbo();
+    conn1.execute("INSERT INTO t VALUES (1)")?;
+    let cached: Vec<(i64,)> = conn1.exec_rows("SELECT a FROM t");
+    assert_eq!(cached, vec![(1,)]);
+
+    let conn2 = tmp_db.connect_limbo();
+    conn2.execute("CREATE TABLE u (b INTEGER)")?;
+    conn2.execute("INSERT INTO u VALUES (7)")?;
+
+    let dest_dir = TempDir::new()?;
+    let dest_path = dest_dir.path().join("copy.db");
+    conn1.execute(format!("VACUUM INTO '{}'", dest_path.to_str().unwrap()))?;
+
+    let dest_db = TempDatabase::new_with_existent_with_opts(&dest_path, tmp_db.db_opts);
+    let dest_conn = dest_db.connect_limbo();
+    assert_eq!(run_integrity_check(&dest_conn), "ok");
+    let u_rows: Vec<(i64,)> = dest_conn.exec_rows("SELECT b FROM u");
+    assert_eq!(u_rows, vec![(7,)]);
+    let t_rows: Vec<(i64,)> = dest_conn.exec_rows("SELECT a FROM t");
+    assert_eq!(t_rows, vec![(1,)]);
+    Ok(())
+}
+
+#[test]
+fn test_vacuum_into_copies_one_snapshot_wal() {
+    check_vacuum_into_copies_one_snapshot("wal", false);
+}
+
+#[test]
+fn test_vacuum_into_copies_one_snapshot_wal_attached() {
+    check_vacuum_into_copies_one_snapshot("wal", true);
+}
+
+#[test]
+fn test_vacuum_into_copies_one_snapshot_mvcc() {
+    check_vacuum_into_copies_one_snapshot("mvcc", false);
+}
+
+#[test]
+fn test_vacuum_into_copies_one_snapshot_mvcc_attached() {
+    check_vacuum_into_copies_one_snapshot("mvcc", true);
+}
+
+/// Runs `VACUUM INTO` again and again. Each run commits from another connection one VM
+/// step later than the run before, until the commit comes after the end of the copy.
+fn check_vacuum_into_copies_one_snapshot(journal_mode: &str, attached: bool) {
+    let mut step = 1;
+    while let Some(copy) = vacuum_into_with_commit_at_step(journal_mode, attached, step) {
+        assert!(
+            copy == [2, 2, 2] || copy == [3, 3, 3],
+            "commit at step {step}: [rows, total, user_version] of the copy is {copy:?}"
+        );
+        step += 1;
+    }
+    assert!(step > 10, "the commit must land inside VACUUM INTO");
+}
+
+/// Commits from another connection when `VACUUM INTO` is at VM step `step`. The commit
+/// changes the row count of `t`, `meta.total` and `user_version` from 2 to 3. Returns the
+/// three values in the copy, or `None` if `VACUUM INTO` has fewer steps.
+fn vacuum_into_with_commit_at_step(
+    journal_mode: &str,
+    attached: bool,
+    step: usize,
+) -> Option<[i64; 3]> {
+    let dir = TempDir::new().unwrap();
+    let opts = DatabaseOpts::new().with_attach(true);
+    let set_journal_mode = format!("PRAGMA journal_mode = '{journal_mode}'");
+
+    let source_path = dir.path().join("source.db");
+    let source_db = TempDatabase::new_with_existent_with_opts(&source_path, opts);
+    let writer = source_db.connect_limbo();
+    let _: Vec<(String,)> = writer.exec_rows(&set_journal_mode);
+    for sql in [
+        "CREATE TABLE t (a INTEGER)",
+        "CREATE TABLE meta (total INTEGER)",
+        "INSERT INTO t VALUES (1), (2)",
+        "INSERT INTO meta VALUES (2)",
+        "PRAGMA user_version = 2",
+    ] {
+        writer.execute(sql).unwrap();
+    }
+
+    let main_db = TempDatabase::new_with_existent_with_opts(&dir.path().join("main.db"), opts);
+    let (conn, schema) = if attached {
+        let conn = main_db.connect_limbo();
+        let _: Vec<(String,)> = conn.exec_rows(&set_journal_mode);
+        conn.execute(format!("ATTACH '{}' AS aux", source_path.display()))
+            .unwrap();
+        (conn, "aux")
+    } else {
+        (source_db.connect_limbo(), "main")
+    };
+    // Reading t, but not meta, leaves only the page of t in the cache of this connection.
+    let rows: Vec<(i64,)> = conn.exec_rows(&format!("SELECT a FROM {schema}.t"));
+    assert_eq!(rows.len(), 2);
+
+    let steps = Arc::new(AtomicUsize::new(0));
+    let steps_in_handler = steps.clone();
+    conn.set_progress_handler(
+        1,
+        Some(Box::new(move || {
+            if steps_in_handler.fetch_add(1, StdOrdering::SeqCst) + 1 == step {
+                for sql in [
+                    "BEGIN",
+                    "INSERT INTO t VALUES (3)",
+                    "UPDATE meta SET total = 3",
+                    "PRAGMA user_version = 3",
+                    "COMMIT",
+                ] {
+                    writer.execute(sql).unwrap();
+                }
+            }
+            false
+        })),
+    );
+    let dest_path = dir.path().join("copy.db");
+    conn.execute(format!("VACUUM {schema} INTO '{}'", dest_path.display()))
+        .unwrap();
+    conn.set_progress_handler(0, None);
+    if steps.load(StdOrdering::SeqCst) < step {
+        return None;
+    }
+
+    let dest_db = TempDatabase::new_with_existent_with_opts(&dest_path, opts);
+    let dest_conn = dest_db.connect_limbo();
+    Some(
+        [
+            "SELECT count(*) FROM t",
+            "SELECT total FROM meta",
+            "PRAGMA user_version",
+        ]
+        .map(|sql| {
+            let rows: Vec<(i64,)> = dest_conn.exec_rows(sql);
+            rows[0].0
+        }),
+    )
 }
 
 #[turso_macros::test(mvcc, init_sql = "CREATE TABLE t (a INTEGER, b TEXT, c BLOB);")]
@@ -3987,90 +4057,6 @@ fn test_vacuum_into_generated_column_with_rowid_and_deletes() -> anyhow::Result<
     Ok(())
 }
 
-/// VACUUM INTO must preserve custom type definitions so that
-/// STRICT tables with custom type columns are correctly created on the destination
-/// and encode/decode values properly.
-#[test]
-fn test_vacuum_into_preserves_custom_types() -> anyhow::Result<()> {
-    let _ = env_logger::try_init();
-    let opts = turso_core::DatabaseOpts::new().with_custom_types(true);
-    let tmp_db = TempDatabase::builder().with_opts(opts).build();
-    let conn = tmp_db.connect_limbo();
-
-    conn.execute("CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100")?;
-    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, amount cents) STRICT")?;
-    conn.execute("INSERT INTO t VALUES (1, 42)")?;
-    conn.execute("INSERT INTO t VALUES (2, 100)")?;
-
-    // Verify decoded values on source
-    let source_rows: Vec<(i64, i64)> = conn.exec_rows("SELECT id, amount FROM t ORDER BY id");
-    assert_eq!(source_rows, vec![(1, 42), (2, 100)]);
-    let hash_opts = turso_dbhash::DbHashOptions {
-        table_filter: Some("t".to_string()),
-        ..Default::default()
-    };
-    let source_hash = compute_dbhash_with_options_and_database_opts(&tmp_db, &hash_opts, opts);
-
-    let dest_dir = TempDir::new()?;
-    let dest_path = dest_dir.path().join("custom_types.db");
-    let dest_path_str = dest_path.to_str().unwrap();
-
-    conn.execute(format!("VACUUM INTO '{dest_path_str}'"))?;
-
-    let dest_db = TempDatabase::new_with_existent_with_opts(&dest_path, opts);
-    let dest_conn = dest_db.connect_limbo();
-
-    assert_eq!(run_integrity_check(&dest_conn), "ok");
-    assert_eq!(
-        source_hash.hash,
-        compute_dbhash_with_options_and_database_opts(&dest_db, &hash_opts, opts).hash
-    );
-
-    // Destination must decode values correctly (42, 100 - not raw 4200, 10000)
-    let dest_rows: Vec<(i64, i64)> = dest_conn.exec_rows("SELECT id, amount FROM t ORDER BY id");
-    assert_eq!(dest_rows, source_rows);
-
-    Ok(())
-}
-
-/// VACUUM INTO must preserve custom types that carry non-monotonic encoders
-/// and indexes on them. The copied destination must still order
-/// through the preserved index and remain usable for new schema objects that
-/// reference the copied type.
-#[test]
-fn test_vacuum_into_preserves_custom_type_ordering_and_schema_reuse() -> anyhow::Result<()> {
-    let opts = turso_core::DatabaseOpts::new().with_custom_types(true);
-    let tmp_db = TempDatabase::builder().with_opts(opts).build();
-    let conn = tmp_db.connect_limbo();
-
-    create_custom_type_ordering_fixture(&conn)?;
-    assert_custom_type_ordering_fixture(&conn);
-    let source_type_sqls = custom_type_sql_snapshot(&conn);
-    let hash_opts = turso_dbhash::DbHashOptions {
-        table_filter: Some("words".to_string()),
-        ..Default::default()
-    };
-    let source_hash =
-        compute_dbhash_with_options_and_database_opts(&tmp_db, &hash_opts, tmp_db.db_opts).hash;
-
-    let dest_dir = TempDir::new()?;
-    let dest_path = dest_dir.path().join("custom_type_ordering.db");
-    conn.execute(format!("VACUUM INTO '{}'", dest_path.to_str().unwrap()))?;
-
-    let dest_db = TempDatabase::new_with_existent_with_opts(&dest_path, opts);
-    let dest_conn = dest_db.connect_limbo();
-    assert_eq!(run_integrity_check(&dest_conn), "ok");
-    assert_eq!(
-        compute_dbhash_with_options_and_database_opts(&dest_db, &hash_opts, opts).hash,
-        source_hash,
-    );
-    assert_eq!(custom_type_sql_snapshot(&dest_conn), source_type_sqls);
-    assert_custom_type_ordering_fixture(&dest_conn);
-    assert_custom_type_reusable_for_new_schema(&dest_conn)?;
-
-    Ok(())
-}
-
 /// VACUUM INTO must preserve AUTOINCREMENT counters so that new inserts
 /// on both source and destination get the same next rowid, and the
 /// destination's `sqlite_sequence` row mirrors the source watermark.
@@ -4362,166 +4348,6 @@ fn test_plain_vacuum_preserves_generated_columns() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Plain VACUUM must preserve custom type definitions and keep decoded values
-/// usable on both the current and reopened connections.
-#[test]
-fn test_plain_vacuum_preserves_custom_types() -> anyhow::Result<()> {
-    let opts = DatabaseOpts::new().with_custom_types(true);
-    let tmp_db = TempDatabase::builder().with_opts(opts).build();
-    let conn = tmp_db.connect_limbo();
-
-    conn.execute("CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100")?;
-    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, amount cents) STRICT")?;
-    conn.execute("INSERT INTO t VALUES (1, 42), (2, 100)")?;
-
-    let before_rows: Vec<(i64, i64)> = conn.exec_rows("SELECT id, amount FROM t ORDER BY id");
-    assert_eq!(before_rows, vec![(1, 42), (2, 100)]);
-    let before_hash = compute_plain_vacuum_dbhash(&tmp_db).hash;
-
-    conn.execute("VACUUM")?;
-    assert_plain_vacuum_folded_into_db_file(&tmp_db, &conn);
-    assert_eq!(run_integrity_check(&conn), "ok");
-    assert_eq!(compute_plain_vacuum_dbhash(&tmp_db).hash, before_hash);
-
-    let after_rows: Vec<(i64, i64)> = conn.exec_rows("SELECT id, amount FROM t ORDER BY id");
-    assert_eq!(after_rows, before_rows);
-    assert_eq!(run_integrity_check(&conn), "ok");
-
-    let reopened = TempDatabase::new_with_existent_with_opts(&tmp_db.path, opts);
-    let reopened_conn = reopened.connect_limbo();
-    assert_eq!(run_integrity_check(&reopened_conn), "ok");
-    assert_eq!(compute_plain_vacuum_dbhash(&reopened).hash, before_hash);
-    let reopened_rows: Vec<(i64, i64)> =
-        reopened_conn.exec_rows("SELECT id, amount FROM t ORDER BY id");
-    assert_eq!(reopened_rows, before_rows);
-
-    Ok(())
-}
-
-/// Plain VACUUM must copy array values as stored. Converting them to display
-/// text and back turned BLOB[] elements into TEXT and changed ANY[] element
-/// types.
-#[test]
-fn test_plain_vacuum_preserves_array_values() -> anyhow::Result<()> {
-    let opts = DatabaseOpts::new().with_custom_types(true);
-    let tmp_db = TempDatabase::builder().with_opts(opts).build();
-    let conn = tmp_db.connect_limbo();
-
-    conn.execute("CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100")?;
-    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, b BLOB[], a ANY[], c cents[]) STRICT")?;
-    conn.execute(
-        "INSERT INTO t VALUES \
-         (1, ARRAY[], ARRAY[1, '1', x'01'], ARRAY[1, 2]), \
-         (2, ARRAY[x'cafe'], NULL, ARRAY[])",
-    )?;
-
-    let query = "SELECT id, hex(b), hex(a), hex(c), c FROM t ORDER BY id";
-    let before_rows: Vec<(i64, String, String, String, String)> = conn.exec_rows(query);
-    assert_eq!(
-        before_rows,
-        vec![
-            (
-                1,
-                "01".to_string(),
-                "04090F0E3101".to_string(),
-                // c reads as the array of values {1,2}; the stored {100,200}
-                // is checked by the database hash below.
-                "03090102".to_string(),
-                "{1,2}".to_string()
-            ),
-            (
-                2,
-                "0210CAFE".to_string(),
-                String::new(),
-                "01".to_string(),
-                "{}".to_string()
-            ),
-        ]
-    );
-    let before_hash = compute_plain_vacuum_dbhash(&tmp_db).hash;
-
-    conn.execute("VACUUM")?;
-    assert_eq!(run_integrity_check(&conn), "ok");
-    assert_eq!(compute_plain_vacuum_dbhash(&tmp_db).hash, before_hash);
-    let after_rows: Vec<(i64, String, String, String, String)> = conn.exec_rows(query);
-    assert_eq!(after_rows, before_rows);
-
-    Ok(())
-}
-
-/// CREATE TABLE and ALTER TABLE reject a COLLATE on a column whose type has its
-/// own order, but a database written before that check can have one. VACUUM
-/// must keep such a table.
-#[test]
-fn test_vacuum_keeps_a_table_with_collate_on_numeric_column() -> anyhow::Result<()> {
-    let opts = DatabaseOpts::new().with_custom_types(true);
-    let dir = TempDir::new()?;
-    let db_path = dir.path().join("collate_on_numeric.db");
-    let stored_sql = "CREATE TABLE t (id INTEGER PRIMARY KEY, n numeric (10, 2) COLLATE NOCASE, UNIQUE (n COLLATE RTRIM)) STRICT";
-    {
-        let sqlite_conn = SqliteConnection::open(&db_path)?;
-        sqlite_conn.execute_batch(
-            "CREATE TABLE t (id INTEGER PRIMARY KEY, n numeric (10, 2) COLLATE NOCASE, UNIQUE (n COLLATE RTRIM));
-             PRAGMA writable_schema = ON;",
-        )?;
-        sqlite_conn.execute(
-            "UPDATE sqlite_schema SET sql = ?1 WHERE name = 't'",
-            [stored_sql],
-        )?;
-    }
-    let tmp_db = TempDatabase::new_with_existent_with_opts(&db_path, opts);
-    let conn = tmp_db.connect_limbo();
-    conn.execute("INSERT INTO t VALUES (1, 9.5), (2, 10.5)")?;
-
-    conn.execute("VACUUM")?;
-
-    let rows: Vec<(i64,)> = conn.exec_rows("SELECT id FROM t ORDER BY n DESC");
-    assert_eq!(rows, vec![(2,), (1,)]);
-    let schema: Vec<(String,)> = conn.exec_rows("SELECT sql FROM sqlite_schema WHERE name = 't'");
-    assert_eq!(schema, vec![(stored_sql.to_string(),)]);
-    Ok(())
-}
-
-/// VACUUM replays the stored CREATE INDEX and CREATE TABLE, so a key on a lossy
-/// custom type column fails with the same error as the statement that made it.
-#[test]
-fn test_vacuum_refuses_a_key_on_a_lossy_custom_type_column() -> anyhow::Result<()> {
-    let opts = DatabaseOpts::new().with_custom_types(true);
-    // (the table and key SQLite creates, the table SQL stored in its place)
-    let cases = [
-        (
-            "CREATE TABLE t (id INTEGER PRIMARY KEY, c TEXT); CREATE INDEX i ON t (c);",
-            "CREATE TABLE t (id INTEGER PRIMARY KEY, c ci) STRICT",
-        ),
-        (
-            "CREATE TABLE t (id INTEGER PRIMARY KEY, c TEXT UNIQUE);",
-            "CREATE TABLE t (id INTEGER PRIMARY KEY, c ci UNIQUE) STRICT",
-        ),
-    ];
-    for (i, (sqlite_sql, stored_sql)) in cases.into_iter().enumerate() {
-        let dir = TempDir::new()?;
-        let db_path = dir.path().join(format!("lossy_key_{i}.db"));
-        {
-            let sqlite_conn = SqliteConnection::open(&db_path)?;
-            sqlite_conn.execute_batch(&format!("{sqlite_sql} PRAGMA writable_schema = ON;"))?;
-            sqlite_conn.execute(
-                "UPDATE sqlite_schema SET sql = ?1 WHERE name = 't'",
-                [stored_sql],
-            )?;
-        }
-        let tmp_db = TempDatabase::new_with_existent_with_opts(&db_path, opts);
-        let conn = tmp_db.connect_limbo();
-        conn.execute("CREATE TYPE ci BASE text ENCODE value DECODE lower(value) OPERATOR '<'")?;
-
-        let err = conn.execute("VACUUM").unwrap_err().to_string();
-        assert!(
-            err.contains("column 'c' of type 'ci' cannot be a key"),
-            "{stored_sql}: unexpected error: {err}"
-        );
-    }
-    Ok(())
-}
-
 /// CREATE TABLE rejects AUTOINCREMENT on a key not declared INTEGER PRIMARY KEY,
 /// but a database written before that check can have one. VACUUM must keep such
 /// a table.
@@ -4551,40 +4377,6 @@ fn test_vacuum_keeps_a_table_with_autoincrement_on_int_primary_key() -> anyhow::
     assert_eq!(rows, vec![(1,)]);
     let schema: Vec<(String,)> = conn.exec_rows("SELECT sql FROM sqlite_schema WHERE name = 't'");
     assert_eq!(schema, vec![(stored_sql.to_string(),)]);
-    Ok(())
-}
-
-/// Plain VACUUM reparses the live schema on the same connection. Custom types
-/// with an index on a non-monotonic encoding must still order correctly after the
-/// rewrite, and the same connection must remain able to use that type in new
-/// DDL immediately afterward.
-#[test]
-fn test_plain_vacuum_preserves_custom_type_ordering_and_schema_reuse() -> anyhow::Result<()> {
-    let opts = DatabaseOpts::new().with_custom_types(true);
-    let tmp_db = TempDatabase::builder().with_opts(opts).build();
-    let conn = tmp_db.connect_limbo();
-
-    create_custom_type_ordering_fixture(&conn)?;
-    assert_custom_type_ordering_fixture(&conn);
-    let source_type_sqls = custom_type_sql_snapshot(&conn);
-    let hash_opts = turso_dbhash::DbHashOptions {
-        table_filter: Some("words".to_string()),
-        ..Default::default()
-    };
-    let source_hash =
-        compute_dbhash_with_options_and_database_opts(&tmp_db, &hash_opts, tmp_db.db_opts).hash;
-
-    conn.execute("VACUUM")?;
-    assert_plain_vacuum_folded_into_db_file(&tmp_db, &conn);
-    assert_eq!(run_integrity_check(&conn), "ok");
-    assert_eq!(
-        compute_dbhash_with_options_and_database_opts(&tmp_db, &hash_opts, tmp_db.db_opts).hash,
-        source_hash,
-    );
-    assert_eq!(custom_type_sql_snapshot(&conn), source_type_sqls);
-    assert_custom_type_ordering_fixture(&conn);
-    assert_custom_type_reusable_for_new_schema(&conn)?;
-
     Ok(())
 }
 

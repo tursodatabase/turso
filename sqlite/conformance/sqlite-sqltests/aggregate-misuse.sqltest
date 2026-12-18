@@ -1,0 +1,367 @@
+@database :memory:
+
+# Where SQLite reports the misuse of an aggregate, and where it does not.
+# Each result was checked with sqlite3 3.50.4.
+
+setup two-rows {
+    CREATE TABLE t(x);
+    INSERT INTO t VALUES (1), (2);
+}
+
+# An alias of an aggregate in WHERE is a copy of the aggregate. WHERE is not
+# in the aggregates that the query computes, so the code of the copy reports
+# the misuse (expr.c, TK_AGG_FUNCTION), with that message.
+@setup two-rows
+test alias-of-an-aggregate-in-where-is-a-misuse {
+    SELECT sum(x) AS s FROM t WHERE s > 0;
+}
+expect error {
+    misuse of aggregate: sum\(\)
+}
+
+# SQLite drops the ORDER BY of an EXISTS query before it resolves the query,
+# so it does not compute the aggregates of that ORDER BY. The sum would
+# overflow.
+@setup two-rows
+test exists-does-not-compute-the-aggregates-of-its-order-by {
+    SELECT EXISTS (SELECT max(x) FROM t ORDER BY sum(9223372036854775807));
+}
+expect {
+    1
+}
+
+setup groups {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20), (2, 30), (3, 40), (3, 50), (3, 60);
+    CREATE TABLE u(a, b);
+    INSERT INTO u VALUES (5, 50), (6, 60);
+}
+
+# The copy of the alias c in the subquery is the count(*) of the outer query,
+# not the count(*) of the subquery. The subquery gets a new value for each
+# group, although it reads no column of the outer query.
+@setup groups
+test alias-copy-in-a-subquery-reads-the-aggregate-of-the-outer-query {
+    SELECT a, count(*) AS c FROM t GROUP BY a HAVING (SELECT count(*) * 100 + c FROM u) = 202;
+}
+expect {
+    2|2
+}
+
+# SQLite sorts the rows of a GROUP BY query, so it does not drop the ORDER BY
+# terms after the rowid. It resolves them and finds the error.
+@setup groups
+test group-by-keeps-the-order-by-terms-after-the-rowid {
+    SELECT a FROM t GROUP BY a ORDER BY rowid, a IN (SELECT a, b FROM u);
+}
+expect error {
+    sub-select returns 2 columns - expected 1
+}
+
+# The code of an aggregate in WHERE reports the misuse, so a name error in a
+# later clause comes first.
+@setup groups
+test name-error-comes-before-an-aggregate-in-where {
+    SELECT count(*) FROM t WHERE sum(b) > 0 ORDER BY nosuch;
+}
+expect error {
+    no such column: nosuch
+}
+
+# The copy of an alias into a subquery in a FROM clause gets the depth of the
+# name contexts between them (resolve.c resolveAlias, incrAggFunctionDepth),
+# but the query of that FROM clause is not one of them (resolve.c:1908,
+# nNestedSelect). No query computes the copy, so its code reports the misuse.
+@setup groups
+test alias-copy-into-a-from-subquery-is-a-misuse {
+    SELECT a, count(*) AS c FROM t GROUP BY a HAVING (SELECT x FROM (SELECT c AS x)) = 2;
+}
+expect error {
+    misuse of aggregate: count\(\)
+}
+
+@setup groups
+test alias-copy-into-a-nested-from-subquery-is-a-misuse {
+    SELECT a, count(*) AS c FROM t GROUP BY a HAVING (SELECT max(y) FROM (SELECT x AS y FROM (SELECT c AS x))) = 2;
+}
+expect error {
+    misuse of aggregate: count\(\)
+}
+
+@setup groups
+test alias-copy-into-a-subquery-of-a-from-subquery-is-a-misuse {
+    SELECT a, count(*) AS c FROM t GROUP BY a ORDER BY (SELECT x FROM (SELECT (SELECT c) AS x)) DESC;
+}
+expect error {
+    misuse of aggregate: count\(\)
+}
+
+@setup groups
+test alias-copy-into-a-from-subquery-of-exists-is-a-misuse {
+    SELECT a, count(*) AS c FROM t GROUP BY a HAVING EXISTS (SELECT 1 FROM (SELECT c AS x) WHERE x = 2);
+}
+expect error {
+    misuse of aggregate: count\(\)
+}
+
+# An aggregate written in the FROM subquery, not copied from an alias, gets
+# the right depth, and the outer query computes it.
+@setup groups
+test aggregate-of-outer-column-in-a-from-subquery {
+    SELECT a, (SELECT x FROM (SELECT sum(t.b) AS x)) FROM t GROUP BY a ORDER BY a;
+}
+expect {
+    1|10
+    2|50
+    3|150
+}
+
+# The code of the ORDER BY reports the misuse of its last aggregate.
+@setup groups
+test last-aggregate-misuse-in-order-by-wins {
+    SELECT a FROM t ORDER BY min(a), max(a);
+}
+expect error {
+    misuse of aggregate: max\(\)
+}
+
+# SQLite codes the whole WHERE expression, also the part after a false
+# constant.
+@setup groups
+test aggregate-misuse-after-false-constant-in-where {
+    SELECT count(*) FROM t WHERE 0 AND count(*);
+}
+expect error {
+    misuse of aggregate: count\(\)
+}
+
+# The aggregate count(t.a) belongs to the outer query, which is not an
+# aggregate query. No query computes it.
+@setup groups
+test aggregate-of-outer-column-in-an-aggregate-argument-is-a-misuse {
+    SELECT (SELECT sum((SELECT count(t.a))) FROM u) FROM t;
+}
+expect error {
+    misuse of aggregate: count\(\)
+}
+
+# SQLite makes no code for a part that it drops, so the misuse in it is not
+# reported: the result columns of EXISTS, the ORDER BY of EXISTS, and the
+# ORDER BY of a query that returns one row.
+@setup groups
+test misuse-in-dropped-exists-column-is-not-reported {
+    SELECT EXISTS (SELECT (SELECT count(*) FROM u WHERE count(*)) FROM t);
+}
+expect {
+    1
+}
+
+@setup groups
+test misuse-in-dropped-exists-order-by-is-not-reported {
+    SELECT EXISTS (SELECT a FROM t ORDER BY (SELECT count(*) FROM u WHERE count(*)));
+}
+expect {
+    1
+}
+
+@setup groups
+test misuse-in-order-by-of-one-row-query-is-not-reported {
+    SELECT 1 ORDER BY (SELECT count(*) FROM u WHERE count(*));
+}
+expect {
+    1
+}
+
+# After the rowid, SQLite drops an ORDER BY term only if the loop already
+# gives that order: a term that reads the table, or a constant
+# (wherePathSatisfiesOrderBy). A subquery that reads no table of the query is
+# not a constant, so SQLite sorts by every term and codes the subquery.
+@setup groups
+test order-by-rowid-keeps-an-uncorrelated-subquery {
+    SELECT a FROM t ORDER BY rowid, (SELECT count(*) FROM u WHERE count(*));
+}
+expect error {
+    misuse of aggregate: count\(\)
+}
+
+setup rowid-table {
+    CREATE TABLE r(id INTEGER PRIMARY KEY, b INTEGER);
+    INSERT INTO r VALUES (1, -9223372036854775807 - 1), (2, 5);
+}
+
+# The same rule decides if SQLite evaluates the later terms. A term that reads
+# the table is satisfied and never evaluated. A subquery that reads no table
+# is evaluated, and here it overflows.
+@setup rowid-table
+test order-by-rowid-drops-a-term-that-reads-the-table {
+    SELECT id FROM r ORDER BY id, abs(b);
+}
+expect {
+    1
+    2
+}
+
+@setup rowid-table
+test order-by-rowid-evaluates-an-uncorrelated-subquery {
+    SELECT id FROM r ORDER BY id, (SELECT abs(-9223372036854775807 - 1));
+}
+expect error {
+    integer overflow
+}
+
+# SQLite sorts the rows of a GROUP BY query by every ORDER BY term.
+@setup rowid-table
+test group-by-evaluates-the-order-by-terms-after-the-rowid {
+    SELECT id FROM r GROUP BY id ORDER BY id, abs(b);
+}
+expect error {
+    integer overflow
+}
+
+# SQLite drops the aggregate after the rowid too, so it does not report the
+# misuse. When a later term is a subquery, it keeps every term and reports it.
+@setup rowid-table
+test order-by-rowid-drops-a-misused-aggregate {
+    SELECT id FROM r ORDER BY id, sum(b);
+}
+expect {
+    1
+    2
+}
+
+@setup rowid-table
+test order-by-rowid-keeps-a-misused-aggregate-before-a-subquery {
+    SELECT id FROM r ORDER BY id, sum(b), (SELECT 1);
+}
+expect error {
+    misuse of aggregate: sum\(\)
+}
+
+# An aggregate of the query in the FILTER of its aggregate is a misuse that
+# the code of the subquery reports, so a later name error comes first.
+@setup rowid-table
+test aggregate-of-the-query-in-filter-subquery-is-a-misuse {
+    SELECT count(*) FILTER (WHERE (SELECT sum(r.b)) > 0) FROM r;
+}
+expect error {
+    misuse of aggregate: sum\(\)
+}
+
+@setup rowid-table
+test name-error-after-aggregate-in-filter-subquery {
+    SELECT count(*) FILTER (WHERE (SELECT sum(r.b)) > 0), nosuchfn(1) FROM r;
+}
+expect error {
+    no such function: nosuchfn
+}
+
+# SQLite codes the arguments of each aggregate that it computes (AggStep),
+# also in an EXISTS query, whose result columns it drops. A subquery in the
+# arguments that reads an aggregate of the same query reports the misuse.
+@setup two-rows
+test aggregate-in-argument-subquery-of-exists-query-is-a-misuse {
+    SELECT EXISTS (SELECT count(*) FILTER (WHERE (SELECT sum(t.x)) > 0) FROM t);
+}
+expect error {
+    misuse of aggregate: sum\(\)
+}
+
+# The ORDER BY of a query that returns one row is dropped, but SQLite still
+# computes its aggregates and codes their arguments.
+@setup two-rows
+test aggregate-in-argument-subquery-of-dropped-order-by-is-a-misuse {
+    SELECT max(x) FROM t ORDER BY sum((SELECT max(t.x)));
+}
+expect error {
+    misuse of aggregate: max\(\)
+}
+
+# SQLite codes WHERE before the arguments of the aggregates, and the first
+# error it codes is reported.
+@setup two-rows
+test where-misuse-before-aggregate-argument-misuse {
+    SELECT sum((SELECT max(t.x))) FROM t WHERE (SELECT min(t.x)) > 0;
+}
+expect error {
+    misuse of aggregate: min\(\)
+}
+
+@setup two-rows
+test aggregate-in-second-select-of-compound-argument-subquery-is-a-misuse {
+    SELECT sum((SELECT 1 UNION SELECT max(t.x))) FROM t;
+}
+expect error {
+    misuse of aggregate: max\(\)
+}
+
+# A plain UPDATE or DELETE binds its expressions with no aggregate context
+# (update.c and delete.c, sqlite3ResolveExprNames with no NC_AllowAgg). An
+# aggregate in a subquery that names only columns of the target belongs to
+# the statement, which computes no aggregate, so its code reports the misuse.
+@setup two-rows
+test update-set-subquery-aggregate-of-target-is-a-misuse {
+    UPDATE t SET x = (SELECT max(t.x));
+}
+expect error {
+    misuse of aggregate: max\(\)
+}
+
+@setup two-rows
+test update-where-subquery-aggregate-of-target-is-a-misuse {
+    UPDATE t SET x = 9 WHERE x = (SELECT max(t.x));
+}
+expect error {
+    misuse of aggregate: max\(\)
+}
+
+@setup two-rows
+test delete-where-subquery-aggregate-of-target-is-a-misuse {
+    DELETE FROM t WHERE x = (SELECT max(t.x));
+}
+expect error {
+    misuse of aggregate: max\(\)
+}
+
+@setup two-rows
+test update-in-trigger-subquery-aggregate-of-target-is-a-misuse {
+    CREATE TABLE log(y);
+    CREATE TRIGGER tr AFTER INSERT ON log BEGIN
+        UPDATE t SET x = (SELECT max(t.x));
+    END;
+    INSERT INTO log VALUES (1);
+}
+expect error {
+    misuse of aggregate: max\(\)
+}
+
+# RETURNING reads the row from registers (NC_UBaseReg), not from a FROM
+# clause, so an aggregate over it belongs to the subquery.
+@setup two-rows
+test returning-subquery-aggregate-of-row-belongs-to-the-subquery {
+    DELETE FROM t WHERE x = 1 RETURNING (SELECT max(t.x));
+}
+expect {
+    1
+}
+
+# The same holds for the excluded row of an upsert (NC_UUpsert). The target
+# table is in the FROM clause of DO UPDATE, so an aggregate over it is a
+# misuse.
+test upsert-subquery-aggregate-of-excluded-belongs-to-the-subquery {
+    CREATE TABLE t(a PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 2);
+    INSERT INTO t VALUES (1, 5) ON CONFLICT(a) DO UPDATE SET b = (SELECT max(excluded.b));
+    SELECT * FROM t;
+}
+expect {
+    1|5
+}
+
+test upsert-subquery-aggregate-of-target-is-a-misuse {
+    CREATE TABLE t(a PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 2);
+    INSERT INTO t VALUES (1, 5) ON CONFLICT(a) DO UPDATE SET b = (SELECT max(t.b) + 1);
+}
+expect error {
+    misuse of aggregate: max\(\)
+}

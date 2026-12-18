@@ -1,0 +1,286 @@
+@database :memory:
+
+test modifier-on-int-column {
+    create table t (a int(3))
+}
+@sqlstate 42601
+expect error {
+    syntax error at or near "\("
+}
+
+test modifier-on-text-column {
+    create table t (a text(5))
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "text"
+}
+
+test modifier-on-uuid-column {
+    create table t (a uuid(2))
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "uuid"
+}
+
+test modifier-on-bool-column {
+    create table t (a boolean(1))
+}
+@sqlstate 42601
+expect error {
+    syntax error at or near "\("
+}
+
+test modifier-on-quoted-char-column {
+    create table t (a "char"(2))
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "char"
+}
+
+test modifier-on-date-column {
+    create table t (a date(2))
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "date"
+}
+
+test modifier-on-int-in-add-column {
+    create table t (b int); alter table t add column a bigint(3)
+}
+@sqlstate 42601
+expect error {
+    syntax error at or near "\("
+}
+
+test modifier-on-int-in-a-cast {
+    select 1::int(3)
+}
+@sqlstate 42601
+expect error {
+    syntax error at or near "\("
+}
+
+test modifier-on-text-in-a-cast {
+    select 'a'::text(3)
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "text"
+}
+
+test modifier-on-quoted-char-in-a-cast {
+    select 'a'::"char"(2)
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "char"
+}
+
+test modifier-on-varchar-column-is-allowed {
+    create table t (a varchar(5)); insert into t values ('abcdef')
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(5\)
+}
+
+test modifier-on-char-n-column-is-allowed {
+    create table t (a char(3)); insert into t values ('abcd')
+}
+@sqlstate 22001
+expect error {
+    value too long for type character\(3\)
+}
+
+test modifier-on-numeric-column-is-allowed {
+    create table t (a numeric(5, 2)); insert into t values (1234.5)
+}
+@sqlstate 22003
+expect error {
+    numeric field overflow
+}
+
+test modifier-on-text-array-column {
+    create table t (a text(3)[])
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "text\[\]"
+}
+
+test modifier-on-int4-array-column {
+    create table t (a int4(3)[])
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "int4\[\]"
+}
+
+test modifier-on-uuid-array-column {
+    create table t (a uuid(2)[])
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "uuid\[\]"
+}
+
+test modifier-on-text-array-cast {
+    select 'a'::text(3)[]
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "text\[\]"
+}
+
+test modifier-on-int4-array-cast {
+    select '1'::int4(3)[]
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "int4\[\]"
+}
+
+test modifier-on-text-two-dimensional-array {
+    create table t (a text(3)[][])
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "text\[\]"
+}
+
+test modifier-on-text-domain {
+    create domain d as text(3)
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "text"
+}
+
+test modifier-on-text-array-domain {
+    create domain d as text(3)[]
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "text\[\]"
+}
+
+test modifier-on-text-alter-column {
+    create table t (a int); alter table t alter column a type text(3)
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "text"
+}
+
+test a-cast-to-a-varchar-of-length-zero-is-refused {
+    SELECT 'a'::varchar(0);
+}
+@sqlstate 22023
+expect error {}
+
+test a-cast-to-a-char-of-length-zero-is-refused {
+    SELECT 'a'::char(0);
+}
+@sqlstate 22023
+expect error {}
+
+test a-cast-to-a-varchar-longer-than-the-limit-is-refused {
+    SELECT 'a'::varchar(10485761);
+}
+@sqlstate 22023
+expect error {}
+
+test a-cast-to-a-numeric-precision-above-the-limit-is-refused {
+    SELECT 1::numeric(1001);
+}
+@sqlstate 22023
+expect error {}
+
+test a-cast-to-a-numeric-scale-above-the-limit-is-refused {
+    SELECT 1::numeric(10, 1001);
+}
+@sqlstate 22023
+expect error {}
+
+test a-cast-to-an-array-of-a-varchar-of-length-zero-is-refused {
+    SELECT ARRAY['a']::varchar(0)[];
+}
+@sqlstate 22023
+expect error {}
+
+test a-cast-to-the-longest-varchar-is-allowed {
+    SELECT 'a'::varchar(10485760);
+}
+expect {
+    a
+}
+
+test a-column-of-a-varchar-of-length-zero-is-refused {
+    CREATE TABLE refused_varchar_zero (a varchar(0));
+}
+@sqlstate 22023
+expect error {}
+
+test a-column-of-a-numeric-precision-above-the-limit-is-refused {
+    CREATE TABLE refused_numeric_precision (a numeric(1001));
+}
+@sqlstate 22023
+expect error {}
+
+test a-column-of-an-array-of-a-char-of-length-zero-is-refused {
+    CREATE TABLE refused_char_zero_array (a char(0)[]);
+}
+@sqlstate 22023
+expect error {}
+
+test a-column-added-with-a-varchar-of-length-zero-is-refused {
+    CREATE TABLE refused_added_column (a int);
+    ALTER TABLE refused_added_column ADD COLUMN b varchar(0);
+}
+@sqlstate 22023
+expect error {}
+
+test a-domain-over-a-varchar-of-length-zero-is-refused {
+    CREATE DOMAIN refused_domain AS varchar(0);
+}
+@sqlstate 22023
+expect error {}
+
+test a-table-whose-modifiers-are-allowed-takes-rows {
+    CREATE TABLE allowed_modifiers (a varchar(5), b numeric(10, 2));
+    INSERT INTO allowed_modifiers VALUES ('abc', 1.005);
+    SELECT a, b FROM allowed_modifiers;
+}
+expect {
+    abc|1.01
+}
+
+test a-cast-with-three-modifiers-for-numeric-is-refused {
+    SELECT 1::numeric(1, 2, 3);
+}
+@sqlstate 22023
+expect error {}
+
+test a-function-parameter-with-a-numeric-precision-above-the-limit-is-refused {
+    CREATE FUNCTION refused_numeric_parameter(a numeric(1001)) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 22023
+expect error {}
+
+test a-function-result-of-a-varchar-of-length-zero-is-refused {
+    CREATE FUNCTION refused_varchar_result() RETURNS varchar(0) LANGUAGE sql AS $$SELECT 'a'::varchar$$;
+}
+@sqlstate 22023
+expect error {}
+
+test a-function-parameter-with-modifiers-that-are-allowed-ignores-them {
+    CREATE FUNCTION keeps_the_text(a varchar(3)) RETURNS varchar(2) LANGUAGE sql AS 'SELECT a';
+    SELECT keeps_the_text('abcdef');
+}
+expect {
+    abcdef
+}

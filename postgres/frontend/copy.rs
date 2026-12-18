@@ -14,9 +14,9 @@ use crate::session::relation_lookup_namespaces;
 use crate::text::{value_text, TextType};
 use std::sync::Arc;
 use turso_core::{Connection, LimboError, Result, Row};
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_BAD_COPY_FILE_FORMAT, SQLSTATE_CHARACTER_NOT_IN_REPERTOIRE, SQLSTATE_UNDEFINED_COLUMN,
-    SQLSTATE_UNDEFINED_TABLE, SQLSTATE_WRONG_OBJECT_TYPE,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_BAD_COPY_FILE_FORMAT, ERRCODE_CHARACTER_NOT_IN_REPERTOIRE, ERRCODE_UNDEFINED_COLUMN,
+    ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_parser::{copy::CopyToStdout, quote_identifier};
 
@@ -43,7 +43,7 @@ impl CopyTextEncoder {
             if index > 0 {
                 output.push(b'\t');
             }
-            match value_text(value, *text_type, &self.connection) {
+            match value_text(value, text_type, &self.connection) {
                 None => output.extend_from_slice(b"\\N"),
                 Some(text) => escape_copy_text(text.as_bytes(), output),
             }
@@ -92,7 +92,7 @@ pub(crate) fn prepare_copy_to_stdout(
     }
     let (namespace, table) = found.ok_or_else(|| {
         sqlstate_error(
-            SQLSTATE_UNDEFINED_TABLE,
+            ERRCODE_UNDEFINED_TABLE,
             format!("COPY table '{}' does not exist", spec.table),
             None,
         )
@@ -102,13 +102,13 @@ pub(crate) fn prepare_copy_to_stdout(
             .columns()
             .iter()
             .filter(|column| !column.hidden() && !column.is_generated())
-            .map(|column| column.name.as_ref().expect("table columns have names"))
+            .map(|column| &column.name)
             .collect::<Vec<_>>()
     } else {
         for name in &spec.columns {
             let (_, column) = table.get_column(name).ok_or_else(|| {
                 sqlstate_error(
-                    SQLSTATE_UNDEFINED_COLUMN,
+                    ERRCODE_UNDEFINED_COLUMN,
                     format!("COPY column '{name}' does not exist"),
                     None,
                 )
@@ -133,7 +133,7 @@ pub(crate) fn prepare_copy_to_stdout(
 /// as a view.
 fn not_a_plain_table() -> LimboError {
     sqlstate_error(
-        SQLSTATE_WRONG_OBJECT_TYPE,
+        ERRCODE_WRONG_OBJECT_TYPE,
         "COPY TO STDOUT requires a plain table",
         None,
     )
@@ -170,7 +170,7 @@ pub fn parse_copy_text_format(
         let fields: Vec<&str> = line.split(delimiter).collect();
         if fields.len() != num_columns {
             return Err(sqlstate_error(
-                SQLSTATE_BAD_COPY_FILE_FORMAT,
+                ERRCODE_BAD_COPY_FILE_FORMAT,
                 format!(
                     "COPY: line {}: expected {} columns, got {}",
                     line_num + 1,
@@ -269,7 +269,7 @@ fn invalid_byte_sequence(bytes: &[u8]) -> LimboError {
         .collect::<Vec<_>>()
         .join(" ");
     sqlstate_error(
-        SQLSTATE_CHARACTER_NOT_IN_REPERTOIRE,
+        ERRCODE_CHARACTER_NOT_IN_REPERTOIRE,
         format!("invalid byte sequence for encoding \"UTF8\": {shown}"),
         None,
     )

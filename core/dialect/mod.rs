@@ -20,35 +20,92 @@
 #[cfg(test)]
 pub(crate) mod cannot_parse;
 pub mod catalog;
+mod checks;
+mod typing;
 
 pub use crate::functions::builtin::{
     call_builtin_scalar, resolve_builtin_function, SQLITE_VERSION, SQLITE_VERSION_NUMBER,
 };
 pub use crate::translate::schema::SqliteCatalog;
+pub use crate::vdbe::value::push_hex_upper;
 pub use catalog::{
-    AccessStatement, AddColumn, AlterColumn, AutomaticIndex, Catalog, CatalogApply, CatalogCmd,
-    CmdContext, CmdOrigin, CreateIndex, CreateMaterializedView, CreateSchema, CreateSequence,
-    CreateTable, CreateTrigger, CreateType, CreateView, CreateVirtualTable, Dependent,
-    DependentObject, DropColumn, DropIndex, DropSchema, DropSequence, DropTable, DropTrigger,
-    DropType, DropView, EnumLabelChange, NewOwner, OwnerColumn, RelationName, RenameColumn,
-    RenameTable, RewrittenTrigger, RewrittenView, TableText, TempTriggerOfRenamedTable,
+    AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, Catalog, CatalogApply,
+    CatalogCmd, CmdContext, CmdOrigin, CreateFunction, CreateIndex, CreateMaterializedView,
+    CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView,
+    CreateVirtualTable, Dependent, DependentObject, DropColumn, DropFunction, DropIndex,
+    DropSchema, DropSequence, DropTable, DropTrigger, DropType, DropView, EnumLabelChange,
+    GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable,
+    RewrittenTrigger, RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
+pub use checks::DialectChecks;
+pub use typing::{DialectTyping, FunctionInfo, Untyped, Volatility};
 
-use crate::ast::{self, Cmd, CreateTableBody, IdentityKind, Privilege, QualifiedName, Stmt};
+use crate::ast::{self, Cmd, CreateTableBody, Expr, IdentityKind, Privilege, QualifiedName, Stmt};
 use crate::{
     function::ScalarFunc,
-    namespace::NamespaceId,
-    schema::{BTreeTable, Schema, SchemaBuilder, TypeDef},
+    namespace::{NamespaceId, NamespaceRef, Qualifiers},
+    schema::{BTreeTable, Schema, SchemaBuilder, Trigger, TypeDef},
     security::{policy::RowPolicy, roles::RoleId},
+    trigger_body::TriggerBodyBuilder,
     vdbe::Register,
     Clock, CollationSeq, Connection, Func, LimboError, OpenOptions, Result, Value,
     WallClockInstant, IO,
 };
-use std::{cell::Cell, ops::Range, sync::Arc};
+use std::{cell::Cell, sync::Arc};
 
 /// Prefix the PostgreSQL frontend puts before the `CREATE TABLE` text it
 /// stores in `sqlite_schema`.
 pub const POSTGRES_TABLE_SQL_PREFIX: &str = "/* turso_frontend:postgres */ ";
+
+/// What a dialect looks its own functions up in when a statement calls one.
+pub struct FunctionScope<'a> {
+    pub schema: &'a Schema,
+    /// The names that can qualify a function name, with their namespaces.
+    pub qualifiers: &'a Qualifiers,
+    /// The namespaces that a function name without a qualifier is looked up
+    /// in, in order.
+    pub search_order: &'a [NamespaceRef],
+    /// The role that needs USAGE on the namespace that qualifies the name,
+    /// or None when the call needs no privilege: a definition that is stored
+    /// makes the call, or the role is a superuser.
+    pub usage_role: Option<RoleId>,
+}
+
+/// A function that a user defined with an SQL expression, as a dialect
+/// finds it for a call. The engine does not call such a function: it
+/// compiles the body in place of the call, with the arguments in place of
+/// the parameters, so the optimizer sees what the function computes.
+pub struct SqlFunction {
+    /// A name that finds this function with any search path, such as
+    /// `public.f`. An expression stored in the schema calls the function
+    /// by this name, so the expression keeps its function when the search
+    /// path changes.
+    pub qualified_name: String,
+    /// The type of the value that a call returns. A call that the engine
+    /// has not compiled the body in place of yet, such as one in a column
+    /// default that is checked against its column, has this type.
+    pub return_type: ast::Type,
+    /// The expression that a call computes. The variable with the number n
+    /// in it is parameter n of the function. The dialect puts in it the
+    /// conversions that a parameter or the result needs.
+    ///
+    /// The body has no subquery. The engine compiles it in places that
+    /// cannot run a subquery, such as a CHECK constraint, and it would
+    /// compute the subquery by the rules of the statement that has the
+    /// call, not as a query of the function.
+    pub body: Expr,
+}
+
+/// What a dialect finds for a call of an SQL function.
+pub enum SqlFunctionLookup {
+    /// The call is of no SQL function.
+    None,
+    Found(SqlFunction),
+    /// Several SQL functions take that number of arguments, and the types of
+    /// the arguments choose between them. The error refuses a call whose
+    /// argument types are not known.
+    NeedsArgumentTypes(crate::LimboError),
+}
 
 /// What a scalar function may read besides its arguments.
 pub struct ScalarFuncContext<'a> {
@@ -60,6 +117,11 @@ pub struct ScalarFuncContext<'a> {
     pub statement_times: &'a Cell<Option<StatementTimes>>,
     /// The collation of the call site, for functions that compare arguments.
     pub collation: &'a CollationSeq,
+    /// Set when the call is in a CHECK constraint, an index or a generated
+    /// column: the text that names that place. A date and time function then
+    /// fails when it reads the clock or the local time zone, as SQLite's
+    /// sqlite3NotPureFunc does.
+    pub pure_call: Option<&'static str>,
 }
 
 impl ScalarFuncContext<'_> {
@@ -123,8 +185,11 @@ impl dyn Dialect {
     pub fn new_schema(&self, enable_custom_types: bool) -> Result<Schema> {
         Ok(self
             .schema_builder(enable_custom_types)?
+            .ident_rules(self.ident_rules())
             .supports_namespaces(self.supports_namespaces())
             .default_namespaces(self.default_namespaces())
+            .foreign_key_order(self.foreign_key_order())
+            .foreign_key_comparison_lookup(self.foreign_key_comparison_lookup())
             .build())
     }
 }
@@ -136,6 +201,11 @@ impl dyn Dialect {
 /// SQLite-compatible callers pass `turso_sqlite::SqliteDialect`. Initial statement
 /// preparation, re-preparation, and every schema load go through this
 /// interface.
+///
+/// The methods have no default bodies, so that each dialect decides each
+/// method. A test dialect writes the methods where it differs from a dialect,
+/// and forwards the others to it with `#[turso_macros::delegate(to = ..)]`.
+#[turso_macros::delegatable(module = crate::dialect)]
 pub trait Dialect: Send + Sync + 'static {
     /// Stable identifier for this dialect (e.g. "sqlite", "postgres").
     ///
@@ -144,9 +214,7 @@ pub trait Dialect: Send + Sync + 'static {
     /// reject an open whose dialect differs from the already-open instance.
     fn name(&self) -> &'static str;
 
-    fn format_error(&self, error: LimboError) -> LimboError {
-        error.into_sqlite_error()
-    }
+    fn format_error(&self, error: LimboError) -> LimboError;
 
     /// Parse the first statement in `sql` into the engine AST.
     ///
@@ -172,11 +240,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// as `b INTEGER DEFAULT 0`. The text is SQLite syntax in every dialect.
     fn parse_internal_column_definition(&self, sql: &str) -> Result<ast::ColumnDefinition>;
 
-    /// The byte ranges of the parameter markers in a statement that
-    /// [`Dialect::parse`] accepted, in the order they appear. Markers inside
-    /// string literals, quoted identifiers and comments are not parameters.
-    fn parameter_marker_ranges(&self, sql: &str) -> Result<Vec<Range<usize>>>;
-
     /// The dialect for the statements that core and the frontend run for
     /// themselves. Those statements are SQLite syntax and expect SQLite
     /// rules in every database.
@@ -189,10 +252,7 @@ pub trait Dialect: Send + Sync + 'static {
     /// `sqlite_sequence`) are plain SQLite text and carry no frontend
     /// marker, so every implementation must fall back to SQLite parsing
     /// for text it does not recognize as its own.
-    fn parse_table_sql(&self, sql: &str, root_page: i64) -> Result<BTreeTable> {
-        reject_postgres_table_sql(sql)?;
-        BTreeTable::from_stored_sql(self, sql, root_page, false)
-    }
+    fn parse_table_sql(&self, sql: &str, root_page: i64) -> Result<BTreeTable>;
 
     /// Decode a storage-backed table's persisted SQL into its `CREATE TABLE`
     /// AST.
@@ -203,10 +263,7 @@ pub trait Dialect: Send + Sync + 'static {
     /// [`Dialect::format_rewritten_table_sql`]. Internal engine tables use
     /// plain SQLite text, so implementations must retain the same SQLite
     /// fallback required by [`Dialect::parse_table_sql`].
-    fn parse_table_sql_ast(&self, sql: &str) -> Result<Stmt> {
-        reject_postgres_table_sql(sql)?;
-        parse_table_sql_ast(self, sql)
-    }
+    fn parse_table_sql_ast(&self, sql: &str) -> Result<Stmt>;
 
     /// Recover SQL that can be prepared to recreate a persisted table.
     ///
@@ -216,10 +273,7 @@ pub trait Dialect: Send + Sync + 'static {
     /// persisted statement originally qualified the source database. Unmarked
     /// internal engine tables must retain the SQLite fallback used by the
     /// schema parsing methods.
-    fn table_sql_for_replay(&self, sql: &str) -> Result<String> {
-        reject_postgres_table_sql(sql)?;
-        table_sql_for_replay(self, sql)
-    }
+    fn table_sql_for_replay(&self, sql: &str) -> Result<String>;
 
     /// Produce the SQL text to store in `sqlite_schema` for a
     /// `CREATE TABLE`.
@@ -231,42 +285,30 @@ pub trait Dialect: Send + Sync + 'static {
     /// recognize in [`Dialect::parse_table_sql`].
     fn format_table_sql(
         &self,
-        _input: &str,
+        input: &str,
         tbl_name: &QualifiedName,
         body: &CreateTableBody,
-    ) -> Result<String> {
-        format_table_sql(tbl_name, body)
-    }
+    ) -> Result<String>;
 
     /// Produce stored SQL after the engine rewrites a `CREATE TABLE` AST.
     ///
     /// Schema rewrites cannot reuse the original frontend text because it no
-    /// longer describes the rewritten table. Dialects that need syntax beyond
-    /// a marker around canonical SQL can override this to render their native
-    /// table definition from the rewritten AST.
-    fn format_rewritten_table_sql(&self, stmt: &Stmt) -> Result<String> {
-        let Stmt::CreateTable { tbl_name, body, .. } = stmt else {
-            return Err(LimboError::InternalError(
-                "format_rewritten_table_sql requires CREATE TABLE".to_string(),
-            ));
-        };
-        self.format_table_sql(&stmt.to_string(), tbl_name, body)
-    }
+    /// longer describes the rewritten table. SQLite formats the rewritten AST
+    /// with [`format_rewritten_table_sql`]. A dialect that needs syntax beyond
+    /// a marker around canonical SQL renders its native table definition from
+    /// the rewritten AST.
+    fn format_rewritten_table_sql(&self, stmt: &Stmt) -> Result<String>;
 
     /// Starts the schema a database of this dialect has before its objects
-    /// are read from the file. The default has the catalog tables and
-    /// built-in types that every dialect has. A dialect with catalog tables
-    /// of its own adds them to the default (constructed with
+    /// are read from the file. [`crate::schema::builtin::schema_builder`] has
+    /// the catalog tables that every dialect has. A dialect with catalog
+    /// tables of its own adds them to that builder (constructed with
     /// [`crate::VirtualTable::new_internal`], which requires no connection).
     ///
     /// [`Dialect::new_schema`] finishes the schema.
-    fn schema_builder(&self, enable_custom_types: bool) -> Result<SchemaBuilder> {
-        crate::schema::builtin::schema_builder(enable_custom_types)
-    }
+    fn schema_builder(&self, enable_custom_types: bool) -> Result<SchemaBuilder>;
 
-    fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
-        options
-    }
+    fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions;
 
     /// Resolve a function name in user SQL to the engine's function IR.
     ///
@@ -278,75 +320,101 @@ pub trait Dialect: Send + Sync + 'static {
     /// itself via [`Dialect::exec_scalar_function`]. Consulted
     /// before extension functions; engine-generated helper statements
     /// always resolve with SQLite semantics instead.
-    fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
-        resolve_builtin_function(name, arg_count)
-    }
+    fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>>;
+
+    /// Whether `func` is stable: while one statement runs, every call of
+    /// `func` with the same arguments returns the same value, and a call has
+    /// no side effects. The value can differ from one statement to the next.
+    /// Examples are a function that returns the time at which the statement
+    /// started and a function that reads a session setting.
+    ///
+    /// A function that is not stable is volatile: two calls in one statement
+    /// can return different values, as for a random number or a clock that
+    /// is read at each call.
+    ///
+    /// The engine asks only about a function that is not deterministic. It
+    /// can compute a stable call once and use the value in several places,
+    /// or compute the call several times where one value is expected.
+    fn is_stable_function(&self, func: &Func) -> bool;
+
+    /// Whether `word` is a keyword of the dialect that stands for a value
+    /// in an expression. The value is fixed while a statement runs and can
+    /// be different in the next statement. The engine gets the value when
+    /// the statement runs: it calls [Dialect::exec_scalar_function] with
+    /// the word as the name and no arguments. A keyword literal with a
+    /// word that the dialect does not know is an error in an expression.
+    fn is_value_keyword(&self, word: &str) -> bool;
+
+    /// Whether `expr` is a constant that cannot fail: it reads no row,
+    /// gives the same value each time, and raises no error. The engine
+    /// asks about an expression that it cannot decide itself, such as a
+    /// cast of a literal, where the dialect knows which text the type
+    /// accepts. The engine can leave such an expression out of a statement
+    /// when nothing reads its value.
+    fn is_constant_that_cannot_fail(&self, expr: &ast::Expr) -> bool;
 
     /// Run built-in scalar function `func` on the registers that hold its
     /// arguments.
     ///
-    /// The default runs the shared implementation in
-    /// [`call_builtin_scalar`]; a dialect overrides it for the
-    /// functions whose behavior differs and delegates the rest.
+    /// SQLite runs the shared implementation in [`call_builtin_scalar`]. A
+    /// dialect runs the functions whose behavior differs itself, and gives
+    /// the other functions to [`call_builtin_scalar`].
     fn call_scalar(
         &self,
         context: &ScalarFuncContext<'_>,
         func: &ScalarFunc,
         args: &[Register],
-    ) -> Result<Value> {
-        call_builtin_scalar(context, func, args)
-    }
+    ) -> Result<Value>;
 
     /// Execute a dialect scalar function at runtime.
     ///
     /// Receives the connection — unlike extension functions — because
     /// catalog functions (e.g. `pg_get_tabledef`) need to inspect the
     /// schema. Only reached through [`Func::Dialect`],
-    /// so a dialect that never resolves to that variant can keep the
-    /// default "no such function" error.
-    fn exec_scalar_function(
-        &self,
-        _conn: &Connection,
-        name: &str,
-        _args: &[Value],
-    ) -> Result<Value> {
-        Err(LimboError::ParseError(format!("no such function: {name}")))
-    }
+    /// so a dialect that never resolves to that variant returns a
+    /// "no such function" error.
+    fn exec_scalar_function(&self, conn: &Connection, name: &str, args: &[Value]) -> Result<Value>;
 
-    /// Whether this dialect needs the custom-type machinery (DECODE/ENCODE,
+    /// The SQL function that a call of `name` with `argument_count`
+    /// arguments calls. A dialect uses it for functions that users define
+    /// with an SQL expression. Consulted for a name that
+    /// [`Dialect::resolve_function`] does not resolve, before extension
+    /// functions. `argument_types` gives the types of the arguments once
+    /// they are bound, and is None before that.
+    fn resolve_sql_function(
+        &self,
+        scope: &FunctionScope<'_>,
+        name: &str,
+        argument_count: usize,
+        argument_types: Option<&dyn Fn() -> Vec<OperandType>>,
+    ) -> Result<SqlFunctionLookup>;
+
+    /// Whether this dialect needs the custom-type machinery (ENCODE,
     /// affinity metadata) regardless of the experimental database flag.
     /// A dialect whose type system leans on custom types (e.g. PostgreSQL)
     /// returns true so its databases never open with the machinery off.
-    fn requires_custom_types(&self) -> bool {
-        false
-    }
+    fn requires_custom_types(&self) -> bool;
 
     /// Whether a column of a virtual table that declares a registered type
     /// holds values of that type, as the columns of PostgreSQL's catalogs do.
-    fn virtual_columns_have_declared_types(&self) -> bool {
-        false
-    }
+    fn virtual_columns_have_declared_types(&self) -> bool;
 
     /// Whether a comparison of a `timestamp` with a `timestamptz` is allowed.
     ///
     /// FIXME(pg-catalog): HACK. This stands in for pg_operator's comparison
     /// operators of the two types and for pg_cast's implicit cast of timestamp
-    /// to timestamptz. It is correct ONLY while both types store the same UTC
-    /// text and the session time zone is always UTC. Delete it with the
+    /// to timestamptz. It is correct ONLY while both types store the same
+    /// number and the session time zone is always UTC. Delete it with the
     /// pg_operator and pg_cast lookup. The SQLite frontend has no such cast,
     /// so the comparison is an error there.
-    fn compares_timestamp_with_timestamptz(&self) -> bool {
-        false
-    }
+    fn compares_timestamp_with_timestamptz(&self) -> bool;
 
     /// Whether `t.c` reads only the nearest query that has a table named `t`.
     ///
     /// SQLite keeps searching outer queries when that table has no column
     /// `c`. PostgreSQL stops there and reports that the column does not
     /// exist.
-    fn qualified_column_uses_nearest_table_only(&self) -> bool {
-        false
-    }
+    fn qualified_column_uses_nearest_table_only(&self) -> bool;
 
     /// Whether the arguments of a table function can only name columns of the
     /// tables listed before it in FROM.
@@ -354,9 +422,7 @@ pub trait Dialect: Send + Sync + 'static {
     /// SQLite looks in every table of the query, so `json_each(value)` reads
     /// `json_each.value` and `json_each(t.x), t` is accepted. PostgreSQL only
     /// lets a function in FROM read the tables to its left.
-    fn table_function_arguments_read_only_earlier_tables(&self) -> bool {
-        false
-    }
+    fn table_function_arguments_read_only_earlier_tables(&self) -> bool;
 
     /// Whether the ON, USING or NATURAL condition of a join can only name the
     /// tables listed since the last comma in FROM.
@@ -364,16 +430,58 @@ pub trait Dialect: Send + Sync + 'static {
     /// In SQLite a comma is one more join operator, so the condition of
     /// `a, b JOIN c ON ...` sees `a`. In PostgreSQL JOIN binds tighter than a
     /// comma: the condition only sees `b` and `c`.
-    fn join_condition_reads_only_tables_since_comma(&self) -> bool {
-        false
-    }
+    fn join_condition_reads_only_tables_since_comma(&self) -> bool;
 
-    /// Whether a sequence named without a schema in an expression stored in
-    /// the schema is bound to the schema it is found in when the expression
-    /// is created.
-    fn binds_names_at_create(&self) -> bool {
-        false
-    }
+    /// Whether a qualified name such as `x.y`, where no table in scope is
+    /// named `x`, is reported as a missing table instead of a missing column.
+    ///
+    /// SQLite reports "no such column: x.y" (lookupName). PostgreSQL reports
+    /// a missing FROM-clause entry for `x`, which is an undefined table.
+    fn unknown_qualifier_is_missing_table(&self) -> bool;
+
+    /// Whether RETURNING names the row that the statement wrote by the table
+    /// name of the target, instead of through the FROM entry of the target.
+    ///
+    /// SQLite resolves RETURNING through the table name, so with
+    /// `DELETE FROM t AS x` the term `t.a` works and `x.a` fails. The row is
+    /// a pseudo table (trigger.c, codeReturningTrigger, NC_UBaseReg), which
+    /// a name with a schema does not find (resolve.c, lookupName), so
+    /// `main.t.a` fails. PostgreSQL resolves it through the FROM entry of the
+    /// target: `x.a` works, `t.a` is an invalid reference to a FROM-clause
+    /// entry, and without an alias `public.t.a` works.
+    fn returning_uses_table_name(&self) -> bool;
+
+    /// The name that a result column without a name takes from a scalar
+    /// subquery in `expr`, the bound expression of the column. None leaves
+    /// the column without a name. `first_column_name` gives the name of the
+    /// first result column of the subquery with an id.
+    ///
+    /// SQLite gives each result column a name in its parser: the text of an
+    /// expression without an alias is its name (sqlite3ExprListSetSpan).
+    /// PostgreSQL names a scalar subquery after the first result column of
+    /// the subquery, which it names after it expands a `*` there. A cast, a
+    /// COLLATE, a subscript and the ELSE of a CASE pass the name of the
+    /// subquery through (parse_target.c, FigureColnameInternal). The
+    /// PostgreSQL translator does not know the columns of a `*`, so it gives
+    /// such a column no name.
+    fn result_column_name_from_subquery(
+        &self,
+        expr: &ast::Expr,
+        first_column_name: &dyn Fn(ast::TableInternalId) -> Option<String>,
+    ) -> Option<String>;
+
+    /// The rules that say when two names are the same name.
+    fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules;
+
+    /// Whether an expression stored in the schema is bound when it is
+    /// created. A sequence, or an SQL function of the dialect, named without
+    /// a schema is bound to the schema it is found in, and a call in a
+    /// column DEFAULT is chosen and checked.
+    ///
+    /// SQLite stores such an expression as written and resolves it when a
+    /// statement uses it, so a database can hold a DEFAULT that names no
+    /// function and must still open.
+    fn binds_names_at_create(&self) -> bool;
 
     /// The name that a message gives the relation `name` of `namespace`.
     fn relation_name_in_messages(
@@ -382,27 +490,24 @@ pub trait Dialect: Send + Sync + 'static {
         schema: &Schema,
         namespace: NamespaceId,
         name: &str,
-    ) -> String {
-        let _ = (connection, schema, namespace);
-        name.to_string()
-    }
+    ) -> String;
 
     /// The objects that depend on the table or view `name` of `namespace`,
     /// directly or through other objects, which DROP without CASCADE refuses
-    /// to leave without it. Each object comes before the objects that it
-    /// depends on, so they can be dropped in this order.
+    /// to leave without it: views and the foreign keys of other tables. Each
+    /// object comes before the objects that it depends on, so they can be
+    /// dropped in this order.
     ///
-    /// SQLite records no dependencies: it drops the relation, and a view
-    /// that reads it fails when it is read.
+    /// SQLite records no dependencies: it drops the relation, a view that
+    /// reads it fails when it is read, and its foreign keys are handled as
+    /// for a `DELETE` of every row
+    /// ([Dialect::table_removal_runs_foreign_key_actions]).
     fn relation_dependents(
         &self,
         schema: &Schema,
         namespace: NamespaceId,
         name: &str,
-    ) -> Vec<Dependent> {
-        let _ = (schema, namespace, name);
-        Vec::new()
-    }
+    ) -> Vec<Dependent>;
 
     /// Whether a database of this dialect supports namespaces: the objects of
     /// a namespace are kept in the schema rows of the main database
@@ -411,72 +516,55 @@ pub trait Dialect: Send + Sync + 'static {
     ///
     /// PostgreSQL stores its schemas this way. SQLite has no namespaces, so
     /// a name that looks like a mangled name is an ordinary name.
-    fn supports_namespaces(&self) -> bool {
-        false
-    }
+    fn supports_namespaces(&self) -> bool;
 
     /// Whether a relation name is unique within its schema across kinds, so
     /// that a table and a sequence cannot share one. PostgreSQL's are.
     /// SQLite lets a sequence take a table's name, and keeps its own rules
     /// for tables, views and indexes.
-    fn relation_names_unique_across_kinds(&self) -> bool {
-        false
-    }
+    fn relation_names_unique_across_kinds(&self) -> bool;
 
-    /// Where the dialect stores the objects of a database. The default
-    /// stores them as rows of `sqlite_schema`.
-    fn catalog(&self) -> &dyn Catalog {
-        &SqliteCatalog
-    }
+    /// Where the dialect stores the objects of a database. SQLite stores them
+    /// as rows of `sqlite_schema`, with [`SqliteCatalog`].
+    fn catalog(&self) -> &dyn Catalog;
+
+    /// The decisions of the dialect to accept or refuse a statement. A
+    /// dialect that implements [DialectChecks] itself returns `self`.
+    fn checks(&self) -> &dyn DialectChecks;
+
+    /// How the dialect types expressions. A dialect that implements
+    /// [DialectTyping] itself returns `self`.
+    fn typing(&self) -> &dyn DialectTyping;
 
     /// The id of the role named `name`, case-sensitively, when the dialect
     /// stores roles. A dialect without roles has none, so a connection can
     /// run only as the superuser.
-    fn role_by_name(&self, schema: &Schema, name: &str) -> Option<RoleId> {
-        let _ = (schema, name);
-        None
-    }
+    fn role_by_name(&self, schema: &Schema, name: &str) -> Option<RoleId>;
 
     /// Whether `role` passes every privilege check. [`RoleId::SUPERUSER`]
     /// does in every dialect.
-    fn role_is_superuser(&self, schema: &Schema, role: RoleId) -> bool {
-        let _ = schema;
-        role == RoleId::SUPERUSER
-    }
+    fn role_is_superuser(&self, schema: &Schema, role: RoleId) -> bool;
 
     /// Whether row-level security does not limit `role`. As in PostgreSQL,
     /// it does not limit a superuser.
-    fn role_bypass_rls(&self, schema: &Schema, role: RoleId) -> bool {
-        self.role_is_superuser(schema, role)
-    }
+    fn role_bypass_rls(&self, schema: &Schema, role: RoleId) -> bool;
 
     /// Whether a session whose current role is `member` may switch to `role`
     /// with `SET ROLE`. A superuser may switch to any role, any role may
     /// switch to itself, and no session may switch to [`RoleId::PUBLIC`].
-    fn can_set_role(&self, schema: &Schema, member: RoleId, role: RoleId) -> bool {
-        role != RoleId::PUBLIC && (member == role || self.role_is_superuser(schema, member))
-    }
+    fn can_set_role(&self, schema: &Schema, member: RoleId, role: RoleId) -> bool;
 
     /// Whether `member` has the privileges of `role`: it is `role`, a
     /// superuser, or, in a dialect with role membership, a role that
     /// inherits the privileges of `role`. An owner check asks this of the
     /// owner, so a role with the owner's privileges acts as the owner.
-    fn role_has_privileges_of(&self, schema: &Schema, member: RoleId, role: RoleId) -> bool {
-        member == role || self.role_is_superuser(schema, member)
-    }
+    fn role_has_privileges_of(&self, schema: &Schema, member: RoleId, role: RoleId) -> bool;
 
     /// The role that owns relation `name` of `namespace`, when the dialect
     /// stores ownership. None means ownership is unknown, and only a
     /// superuser may drop or alter the relation.
-    fn relation_owner(
-        &self,
-        schema: &Schema,
-        namespace: NamespaceId,
-        name: &str,
-    ) -> Option<RoleId> {
-        let _ = (schema, namespace, name);
-        None
-    }
+    fn relation_owner(&self, schema: &Schema, namespace: NamespaceId, name: &str)
+        -> Option<RoleId>;
 
     /// The sequences of `namespace` that `column` of table `table` owns, or
     /// that any column of the table owns when `column` is None.
@@ -489,32 +577,64 @@ pub trait Dialect: Send + Sync + 'static {
         namespace: NamespaceId,
         table: &str,
         column: Option<&str>,
-    ) -> Vec<String> {
-        let _ = (schema, namespace, table, column);
-        Vec::new()
-    }
+    ) -> Vec<String>;
 
     /// Whether `role` has `privilege` on relation `name` of `namespace`,
     /// from the privileges the dialect stores. A dialect without privileges
     /// gives every role every privilege.
-    fn role_has_privilege(
+    fn role_has_relation_privilege(
         &self,
         schema: &Schema,
         namespace: NamespaceId,
         name: &str,
         role: RoleId,
         privilege: Privilege,
-    ) -> bool {
-        let _ = (schema, namespace, name, role, privilege);
-        true
-    }
+    ) -> bool;
+
+    /// Whether `role` has `privilege` on column `column` of relation `name`
+    /// of `namespace`, from the privileges the dialect stores for single
+    /// columns. A privilege on the whole relation, which
+    /// [`Self::role_has_relation_privilege`] gives, does not count here: a
+    /// statement asks for it first, and asks for the columns it uses only
+    /// when the role lacks it. A dialect without column privileges gives
+    /// none.
+    fn role_has_column_privilege(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        name: &str,
+        column: &str,
+        role: RoleId,
+        privilege: Privilege,
+    ) -> bool;
+
+    /// Whether `role` has `privilege` on at least one column of relation
+    /// `name` of `namespace`, as [`Self::role_has_column_privilege`] says for
+    /// one column. A statement that needs the privilege and uses no column
+    /// asks this, such as `SELECT count(*) FROM t`.
+    fn role_has_any_column_privilege(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        name: &str,
+        role: RoleId,
+        privilege: Privilege,
+    ) -> bool;
+
+    /// Whether `role` has `privilege`, USAGE or CREATE, on `namespace` of the
+    /// main database, from the privileges the dialect stores. A dialect
+    /// without privileges on namespaces gives every role both.
+    fn role_has_namespace_privilege(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        role: RoleId,
+        privilege: Privilege,
+    ) -> bool;
 
     /// Whether table `name` of `namespace` has row-level security enabled.
     /// A dialect without row-level security never has it enabled.
-    fn table_rls_enabled(&self, schema: &Schema, namespace: NamespaceId, name: &str) -> bool {
-        let _ = (schema, namespace, name);
-        false
-    }
+    fn table_rls_enabled(&self, schema: &Schema, namespace: NamespaceId, name: &str) -> bool;
 
     /// The policies of table `name` of `namespace`, for every role and
     /// command. A dialect without row-level security has none.
@@ -523,65 +643,193 @@ pub trait Dialect: Send + Sync + 'static {
         schema: &'a Schema,
         namespace: NamespaceId,
         name: &str,
-    ) -> &'a [RowPolicy] {
-        let _ = (schema, namespace, name);
-        &[]
-    }
+    ) -> &'a [RowPolicy];
 
-    /// Checks whether this dialect permits ATTACH and DETACH.
-    fn validate_attach(&self) -> Result<()> {
-        Ok(())
-    }
-
-    /// Whether `PRAGMA capture_data_changes_conn` may create its change
-    /// tables in a database of this dialect.
-    ///
-    /// The PostgreSQL frontend refuses it: CDC tables are created at run
-    /// time, outside the DDL that maintains the dialect's schema state, so
-    /// the PostgreSQL frontend would have relations missing from its
-    /// relation catalog.
-    fn supports_capture_data_changes(&self) -> bool {
-        true
-    }
-
-    /// The namespaces of a database that has never created or dropped one.
-    /// They have ids from 1 in this order and no rows until the first
-    /// CREATE SCHEMA or DROP SCHEMA creates the namespaces table, which then
-    /// stores them with the change.
+    /// The namespaces that a new database has. The catalog stores no row
+    /// for them. When DROP SCHEMA drops one, the catalog records that, and
+    /// gives its id to [`Schema::load_namespace_names`] when the schema is
+    /// loaded.
     ///
     /// PostgreSQL has the schema public. SQLite has no namespaces.
-    fn default_namespaces(&self) -> &'static [&'static str] {
-        &[]
-    }
+    fn default_namespaces(&self) -> &'static [(NamespaceId, &'static str)];
+
+    /// The order in which the foreign keys that reference a row apply to it
+    /// when a statement deletes the row or changes its key. The order decides
+    /// the result when one key has `RESTRICT` and the action of another key
+    /// removes the reference.
+    ///
+    /// SQLite puts each key that it reads from the schema at the front of
+    /// the list of the keys of the parent table, so the newest key comes
+    /// first. PostgreSQL fires the triggers of the keys in the order in which
+    /// the keys were created.
+    fn foreign_key_order(&self) -> ForeignKeyOrder;
+
+    /// Whether a new connection checks foreign keys. The connection can
+    /// change it later with [crate::Connection::set_foreign_keys_enabled].
+    ///
+    /// PostgreSQL always checks foreign keys. SQLite checks them only after
+    /// `PRAGMA foreign_keys = ON`.
+    fn enforces_foreign_keys_by_default(&self) -> bool;
+
+    /// Whether `ON DELETE RESTRICT` and `ON UPDATE RESTRICT` fail a statement
+    /// before the row is deleted or updated and before the action of any
+    /// other key runs, when a child row references the old key.
+    ///
+    /// In SQLite, RESTRICT is one step in [Dialect::foreign_key_order]. It
+    /// runs after the row is deleted or updated, and fails only if a child
+    /// row still references the old key at its turn.
+    fn checks_restrict_before_actions(&self) -> bool;
+
+    /// Whether `DROP TABLE` and `TRUNCATE` run the foreign key actions on the
+    /// rows that they remove, as a `DELETE` does: `CASCADE`, `SET NULL` and
+    /// `SET DEFAULT` change the child rows, and `RESTRICT` and `NO ACTION`
+    /// fail when a child row references a removed row.
+    ///
+    /// SQLite runs them: when foreign keys are on and a key references the
+    /// table, or the table has a deferred key, `DROP TABLE` first deletes
+    /// every row of the table (`sqlite3FkDropTable`). PostgreSQL runs none.
+    /// A dialect can return false only if [Dialect::relation_dependents]
+    /// lists the foreign keys of other tables that reference the table, so
+    /// that DROP TABLE refuses them, and [DialectChecks::check_truncate]
+    /// refuses them for TRUNCATE, unless the statement removes their tables.
+    /// Then the statement, with the other statements of the same removal,
+    /// removes every row that references a removed row, so no immediate
+    /// violation remains. The removal does not count rows for deferred keys:
+    /// with [crate::Connection::set_defer_foreign_keys] on, a violation that
+    /// the transaction counted for a removed row stays counted, and COMMIT
+    /// fails. PostgreSQL refuses such a removal earlier, with 55006, because
+    /// the table has pending trigger events.
+    fn table_removal_runs_foreign_key_actions(&self) -> bool;
+
+    /// How a foreign key compares a value of a child key column with a value
+    /// of the parent key column that it references, when the two columns
+    /// have different types (see [ForeignKeyComparisonLookup]). The schema
+    /// keeps the lookup and calls it when it resolves a foreign key. SQLite
+    /// compares the stored values of every key.
+    fn foreign_key_comparison_lookup(&self) -> ForeignKeyComparisonLookup;
+
+    /// Which UPDATE checks a child key that it assigns without changing it
+    /// (see [UnchangedChildKeyCheck]).
+    fn unchanged_child_key_check(&self) -> UnchangedChildKeyCheck;
 
     /// Whether `INSERT ... ON CONFLICT DO UPDATE` fails when the conflicting
     /// row was already inserted or updated by the same statement.
     ///
     /// PostgreSQL raises an error so that the result does not depend on the
     /// order of the proposed rows. SQLite updates the row again.
-    fn upsert_rejects_row_written_by_same_statement(&self) -> bool {
-        false
-    }
+    fn upsert_rejects_row_written_by_same_statement(&self) -> bool;
 
     /// Whether a subquery used as an expression, such as `x = (SELECT ...)`,
     /// raises an error when it returns more than one row.
     ///
     /// PostgreSQL raises SQLSTATE 21000. SQLite uses the first row.
-    fn rejects_scalar_subquery_with_several_rows(&self) -> bool {
-        false
-    }
+    fn rejects_scalar_subquery_with_several_rows(&self) -> bool;
 
-    /// How an ORDER BY or DISTINCT ON term is matched to the output columns.
-    fn sort_term_matching(&self) -> SortTermMatching {
-        SortTermMatching::Sqlite
-    }
+    /// Which names a clause of a SELECT can read besides the tables of its
+    /// own FROM clause.
+    ///
+    /// SQLite (resolve.c, resolveSelectStep) binds WHERE, ON and HAVING with
+    /// the result aliases (NC_UEList), and GROUP BY and ORDER BY with them in
+    /// resolveOrderGroupBy. A subquery in such a clause reads the aliases too.
+    /// SQLite binds GROUP BY and ORDER BY without the enclosing queries: "The
+    /// ORDER BY and GROUP BY clauses may not refer to terms in outer queries".
+    /// The tables on the left of a LATERAL subquery, which SQLite does not
+    /// have, are not an enclosing query, so every clause of the subquery
+    /// reads them, as in PostgreSQL.
+    ///
+    /// PostgreSQL finds a result alias only in a GROUP BY or ORDER BY term
+    /// that is only a name (parse_clause.c, findTargetlistEntrySQL92), and
+    /// every clause reads the enclosing queries.
+    fn clause_scope(&self, clause: ClauseKind) -> Visibility;
+
+    /// Whether the body of a CTE can name the columns of the queries around
+    /// the FROM clause that uses the CTE.
+    ///
+    /// SQLite binds the body where a FROM clause names the CTE (select.c,
+    /// resolveFromTermToCte), so in
+    /// `WITH c AS (SELECT a) SELECT (SELECT a FROM c) FROM t` the body reads
+    /// `t.a`. PostgreSQL binds the body where the WITH clause is: it sees
+    /// only the queries around the query that has the WITH clause, and
+    /// PostgreSQL 18 reports that `a` does not exist (42703).
+    fn cte_body_sees_queries_around_its_use(&self) -> bool;
+
+    /// Whether EXISTS drops the result columns, the DISTINCT and the ORDER BY
+    /// of `query`, so that it never evaluates them.
+    ///
+    /// SQLite always drops them: it generates no code for the result columns
+    /// of EXISTS (select.c, selectInnerLoop with SRT_Exists) and drops its
+    /// ORDER BY (select.c, IgnorableDistinct). It also reports a misused
+    /// aggregate only when it generates the code that reads it (expr.c,
+    /// TK_AGG_FUNCTION), so `SELECT a FROM t WHERE EXISTS (SELECT sum(t.a))`
+    /// returns rows.
+    ///
+    /// PostgreSQL 18 drops them only when simplify_EXISTS_query
+    /// (subselect.c) accepts the query, and it runs the other queries as
+    /// they are. So `EXISTS (SELECT max(a), 1/0 FROM t)` fails.
+    fn exists_drops_result_columns(&self, query: &ExistsQuery) -> bool;
+
+    /// Whether binding names stops at the first error.
+    /// - SQLite's resolver (resolve.c) goes on after an error, and each later
+    ///   error replaces the one before it (sqlite3ErrorMsg). It reports an
+    ///   aggregate that no query computes later, in the code that reads it
+    ///   (expr.c, TK_AGG_FUNCTION).
+    /// - PostgreSQL's parse analysis reports each error with ereport(ERROR),
+    ///   which leaves the statement at once (elog.c, errfinish), so the first
+    ///   error wins. A misused aggregate is one of these errors: 42803 from
+    ///   parse_agg.c, check_agglevels_and_constraints, when transformExpr
+    ///   reaches the call. Its planner never sees the statement.
+    fn binding_stops_at_first_error(&self) -> bool;
+
+    /// Whether an ORDER BY or DISTINCT ON term can call an aggregate when the
+    /// query has no GROUP BY and no aggregate in its result columns or HAVING.
+    /// - In SQLite it cannot. A query is an aggregate query when it has a
+    ///   GROUP BY or an aggregate in its result columns (resolve.c, resolveSelectStep, which
+    ///   sets SF_Aggregate before it resolves the ORDER BY). An aggregate in
+    ///   the ORDER BY of another query is a misuse, which the code that reads
+    ///   it reports (expr.c, TK_AGG_FUNCTION).
+    /// - In PostgreSQL, an aggregate is allowed in ORDER BY and DISTINCT ON
+    ///   (parse_agg.c, check_agglevels_and_constraints, EXPR_KIND_ORDER_BY and
+    ///   EXPR_KIND_DISTINCT_ON). It sets p_hasAggs, and transformSelectStmt
+    ///   (analyze.c) then checks the query as an aggregate query
+    ///   (parseCheckAggregates).
+    ///
+    /// When this is true, binding does not report such an aggregate as a
+    /// misuse.
+    fn sort_term_allows_aggregate(&self) -> bool;
+
+    /// Whether the SET values of `UPDATE ... FROM` are an aggregate context:
+    /// an aggregate there aggregates over all the joined rows.
+    /// - In SQLite they are. It codes UPDATE FROM as a SELECT whose result
+    ///   columns are the SET values (update.c, updateFromSelect), so an
+    ///   aggregate in SET makes that SELECT an aggregate query.
+    /// - In PostgreSQL they are not. An aggregate in SET is an error, with
+    ///   or without FROM (parse_agg.c, check_agglevels_and_constraints,
+    ///   EXPR_KIND_UPDATE_SOURCE).
+    fn update_from_set_computes_aggregates(&self) -> bool;
+
+    /// Whether a HAVING clause makes the query an aggregate query when the
+    /// query has no GROUP BY and no aggregate in its result columns.
+    /// - In SQLite it does not. A query is an aggregate query when it has a
+    ///   GROUP BY or an aggregate in its result columns (resolve.c,
+    ///   resolveSelectStep). Otherwise HAVING is an error: "HAVING clause on
+    ///   a non-aggregate query".
+    /// - In PostgreSQL it does. The query is grouped into one group, even
+    ///   when HAVING calls no aggregate (analyze.c, transformSelectStmt, and
+    ///   parse_agg.c, parseCheckAggregates, which checks a query that has
+    ///   havingQual), so `SELECT 1 FROM t HAVING true` returns one row.
+    fn having_makes_query_grouped(&self) -> bool;
+
+    /// Whether each ORDER BY term of a SELECT DISTINCT must be a result
+    /// column.
+    ///
+    /// PostgreSQL raises SQLSTATE 42P10 (parse_clause.c,
+    /// transformDistinctClause). SQLite sorts by any expression.
+    fn distinct_order_by_must_be_result_column(&self) -> bool;
 
     /// Whether integer division by zero raises an error.
     ///
     /// PostgreSQL raises SQLSTATE 22012. SQLite returns NULL.
-    fn errors_on_zero_divisor(&self) -> bool {
-        false
-    }
+    fn errors_on_zero_divisor(&self) -> bool;
 
     /// Whether a constant expression that can raise an error, such as
     /// `abs(-9223372036854775808)`, is evaluated only when the statement reaches it.
@@ -589,17 +837,13 @@ pub trait Dialect: Send + Sync + 'static {
     /// SQLite evaluates it the first time it is reached, so
     /// `SELECT abs(-9223372036854775808) FROM t` returns no rows when t is empty.
     /// PostgreSQL evaluates constants when it plans the statement and raises the error.
-    fn evaluates_failing_constants_when_reached(&self) -> bool {
-        true
-    }
+    fn evaluates_failing_constants_when_reached(&self) -> bool;
 
     /// FIXME(pg-catalog): This hand-codes prorettype of the pg_proc entries mod(smallint, smallint), mod(integer, integer) and mod(bigint, bigint), which return their argument type. A lookup in a pg_proc table replaces this.
     /// Whether `mod` of two integers returns an integer.
     ///
     /// PostgreSQL returns an integer. SQLite always returns a REAL.
-    fn mod_of_integers_is_integer(&self) -> bool {
-        false
-    }
+    fn mod_of_integers_is_integer(&self) -> bool;
 
     /// Whether `sum()` and `avg()` count their infinite inputs apart from
     /// the total of the finite ones.
@@ -609,9 +853,7 @@ pub trait Dialect: Send + Sync + 'static {
     /// Removing a row from a window frame adds its negation, so once an
     /// infinite value leaves, the total is `Inf - Inf`, which is NaN, and
     /// the result stays NULL.
-    fn sum_counts_infinite_inputs(&self) -> bool {
-        false
-    }
+    fn sum_counts_infinite_inputs(&self) -> bool;
 
     /// Whether a REAL can be NaN.
     ///
@@ -619,30 +861,24 @@ pub trait Dialect: Send + Sync + 'static {
     /// NaN in a database file are read as NULL. So the SQLite dialect never
     /// writes a NaN to a record, and reads one from a record as NULL.
     /// PostgreSQL's float4 and float8 have NaN as a value.
-    fn nan_is_a_value(&self) -> bool {
-        false
-    }
+    fn nan_is_a_value(&self) -> bool;
 
     /// Whether `ALTER TABLE ADD COLUMN` with a non-constant default works on
     /// a table that has rows.
     ///
     /// PostgreSQL rewrites the table and computes the default for each
     /// existing row. SQLite raises an error unless the table is empty.
-    fn add_column_computes_default_for_existing_rows(&self) -> bool {
-        false
-    }
+    fn add_column_computes_default_for_existing_rows(&self) -> bool;
 
     /// Whether `CREATE INDEX` accepts qualified column names such as `t.a`
     /// in its indexed terms.
     ///
     /// PostgreSQL accepts them. SQLite raises an error.
-    fn allows_qualified_columns_in_index_terms(&self) -> bool {
-        false
-    }
+    fn allows_qualified_columns_in_index_terms(&self) -> bool;
 
-    /// FIXME(pg-catalog): This hand-codes the absence of pg_cast entries from date, json and inet to numbers, booleans and bytea. It decides a CAST only when `apply_cast` gives `CastDecision::EngineRules`, which the PostgreSQL frontend gives for the types of its `ENGINE_RULE_TYPES`. It also decides what such a column stores, which no cast table covers. Rows for these types in the frontend's cast table replace the CAST half.
+    /// FIXME(pg-catalog): This hand-codes the absence of pg_cast entries from date and json to numbers, booleans and bytea. It decides a CAST only when `apply_cast` gives `CastDecision::EngineRules`, which the PostgreSQL frontend gives for the types of its `ENGINE_RULE_TYPES`. It also decides what such a column stores, which no cast table covers. Rows for these types in the frontend's cast table replace the CAST half.
     /// Whether a CAST from a custom type that reads text and has an ENCODE
-    /// (such as date, timestamp, json or inet) is refused when its target does
+    /// (such as date, timestamp or json) is refused when its target does
     /// not read text.
     ///
     /// PostgreSQL has no cast from these types to numbers, booleans or bytea:
@@ -652,52 +888,42 @@ pub trait Dialect: Send + Sync + 'static {
     /// 2020-01-01 where PostgreSQL refuses it: tursopg binds a parameter sent
     /// without a type as a number when its text is one, and refusing numbers
     /// would refuse such parameters too.
-    fn text_input_types_refuse_other_kinds(&self) -> bool {
-        false
-    }
+    fn text_input_types_refuse_other_kinds(&self) -> bool;
 
     /// Whether constraint errors report the values that broke the constraint.
     ///
     /// PostgreSQL shows them in the error DETAIL, so custom type and array
-    /// values are decoded before the error is raised. SQLite's messages name
-    /// only the columns, so no decode runs, and a DECODE that fails cannot
-    /// replace the constraint error.
-    fn constraint_errors_show_values(&self) -> bool {
-        false
-    }
+    /// values are written with their OUTPUT before the error is raised.
+    /// SQLite's messages name only the columns, so no OUTPUT runs.
+    fn constraint_errors_show_values(&self) -> bool;
 
     /// Whether INSERT generates a rowid for an `INTEGER PRIMARY KEY` that is
     /// NULL or not given.
     ///
     /// SQLite does. PostgreSQL gives a key that is not given the column
     /// DEFAULT, and rejects a NULL key.
-    fn generates_integer_primary_keys(&self) -> bool {
-        true
-    }
+    fn generates_integer_primary_keys(&self) -> bool;
 
-    /// Checks the type of a result column of CREATE TABLE AS or SELECT INTO
-    /// before the table is created. `type_name` is the custom type of the
-    /// column, or `None` when its type is not known at that point.
+    /// Whether the triggers that a statement fires at the same time run in
+    /// the order of their names.
     ///
-    /// The new table types its columns with SQLite declared types, so a column
-    /// of a custom type would become a plain column that compares and accepts
-    /// values differently. SQLite has no custom types and accepts every
-    /// column. PostgreSQL refuses the statement, which PostgreSQL itself
-    /// executes with the type kept.
-    fn check_ctas_column_type(&self, column: &str, type_name: Option<&str>) -> Result<()> {
-        let _ = (column, type_name);
-        Ok(())
-    }
+    /// PostgreSQL runs them in the byte order of their names. SQLite runs the
+    /// triggers of a table from the newest to the oldest. The schema keeps a
+    /// quoted name of tursopg in lower case, so the order is the order of
+    /// PostgreSQL only for names in lower case: PostgreSQL runs `"B"` before
+    /// `a`.
+    fn fires_triggers_in_name_order(&self) -> bool;
 
+    /// Whether CREATE TABLE AS declares a column of a registered type that
+    /// keeps its stored value, such as a float, with the name of the type, as
+    /// PostgreSQL keeps the type of each result column. If not, it declares
+    /// the affinity of the expression, as SQLite does.
+    fn ctas_declares_registered_types(&self) -> bool;
     /// Appends a blob element of an array to the array's text, as in
     /// `{"X'6162'"}`.
     ///
     /// PostgreSQL writes a bytea element as quoted hex: `{"\\x6162"}`.
-    fn write_array_blob_element(&self, out: &mut String, blob: &[u8]) {
-        out.push_str("\"X'");
-        crate::vdbe::value::push_hex_upper(out, blob);
-        out.push_str("'\"");
-    }
+    fn write_array_blob_element(&self, out: &mut String, blob: &[u8]);
 
     /// The name of the function that runs `a @> b` when neither operand is
     /// an array, or None when the array function runs it too.
@@ -707,33 +933,68 @@ pub trait Dialect: Send + Sync + 'static {
     /// compares arrays.
     ///
     /// FIXME(pg-catalog): This hand-codes the pg_operator entry `jsonb @> jsonb`, whose function is jsonb_contains, beside the entry `anyarray @> anyarray`, whose function is arraycontains. A lookup in pg_operator by the types of the operands replaces this.
-    fn json_contains_function(&self) -> Option<&'static str> {
-        None
-    }
+    fn json_contains_function(&self) -> Option<&'static str>;
+
+    /// The type of the expression `expr`. The answer is final: the dialect
+    /// has no type to fall back on, and types the sub-expressions of `expr`
+    /// itself through `typer`. `expr` has no parentheses, unary plus or
+    /// COLLATE around it.
+    fn type_of(&self, expr: &ast::Expr, typer: &ExprTyper<'_, '_>) -> ExprType;
 
     /// Chooses the operator `op` for operands of the given types: one type
     /// for a prefix operator, two for the others. `op` is an arithmetic, bit
-    /// or comparison operator, `||`, `~~` (LIKE) or `@>`. An error refuses the
+    /// or comparison operator, `||`, `~~` (LIKE), `@>` or `&&`. An error refuses the
     /// operator. `operands` gives
     /// the types, and is only called by a dialect that needs them.
     fn choose_operator(
         &self,
-        _op: &str,
-        _operands: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<OperatorChoice> {
-        Ok(OperatorChoice::LeftToTheEngine)
-    }
+        op: &str,
+        operands: &dyn Fn() -> Vec<OperandType>,
+    ) -> Result<OperatorChoice>;
 
-    /// Called when a string literal that nothing read is compared with a value
-    /// of a registered type that is stored as a blob and converts no operand.
-    /// The engine compares the literal as written, which is text, and a blob
-    /// is never equal to text, so the comparison is false for every row. A
-    /// dialect may refuse it. A string literal in a statement is read by
-    /// [Dialect::choose_operator] before this, so this is reached only for an
-    /// expression that is compiled without that step.
-    fn check_string_literal_comparison(&self, _type_name: &str) -> Result<()> {
-        Ok(())
-    }
+    /// The type that the inputs of a construct that gives one value or one
+    /// column from several, have in common, which each input is cast to.
+    /// `construct` is the name of the construct as a dialect words it in an
+    /// error: `CASE`, `COALESCE`, `GREATEST`, `LEAST`, `UNION`, `INTERSECT` or
+    /// `EXCEPT`. `inputs` gives the types of the inputs, and is only called by
+    /// a dialect that needs them. The inputs are in the order of the construct,
+    /// but for a CASE, whose ELSE result comes first and then the THEN results,
+    /// as PostgreSQL lists them. A NULL input has no type. An error refuses
+    /// the inputs, as PostgreSQL does when they have no type in common. `None`
+    /// leaves the type to the engine.
+    fn choose_common_type(
+        &self,
+        construct: &str,
+        inputs: &dyn Fn() -> Vec<OperandType>,
+    ) -> Result<Option<ast::Type>>;
+
+    /// Whether core compares the types of the two sides of each comparison in
+    /// a CHECK constraint of a STRICT table when it creates the table, and
+    /// refuses a mismatch such as a text column against an integer. A dialect
+    /// that resolves each operator from the types of its operands
+    /// ([Dialect::choose_operator]) answers false: its own rules refuse the
+    /// operators that have no row, and cast the operands that have one.
+    fn core_checks_check_constraint_types(&self) -> bool;
+
+    /// Chooses how the call of function `name` runs, from the types of its
+    /// arguments, and then of the sort terms of its WITHIN GROUP. `windowed`
+    /// is true for a call with an OVER clause. `args` gives the types, and is
+    /// only called by a dialect that needs them. An error refuses the call. A
+    /// function that the dialect does not choose runs as the engine runs it,
+    /// whatever the arguments are.
+    fn choose_function(
+        &self,
+        name: &str,
+        windowed: bool,
+        args: &dyn Fn() -> Vec<OperandType>,
+    ) -> Result<FunctionChoice>;
+
+    /// Whether the dialect chooses the calls of a function of this name
+    /// ([Dialect::choose_function]), although the engine has none. A call of
+    /// the name is not refused as an unknown function, for any number of
+    /// arguments: the choice refuses a call that no function takes, or gives
+    /// the function that runs it.
+    fn chooses_function_named(&self, name: &str) -> bool;
 
     /// Chooses the `=` of `x IN (a, b, ...)` for the values that read no
     /// column, when the dialect picks one type for `x` and all of them at
@@ -743,37 +1004,29 @@ pub trait Dialect: Send + Sync + 'static {
     /// so is a value that reads a column.
     fn choose_list_operator(
         &self,
-        _op: &str,
-        _operands: &dyn Fn() -> Vec<OperandType>,
-    ) -> Result<Option<OperatorChoice>> {
-        Ok(None)
-    }
+        op: &str,
+        operands: &dyn Fn() -> Vec<OperandType>,
+    ) -> Result<Option<OperatorChoice>>;
 
     /// The error for an operator that no function runs for operands of these
     /// types, such as `date * 2`. `operand_types` has one name for a prefix
     /// operator and two for the others.
-    fn undefined_operator_error(&self, op: &str, operand_types: &[String]) -> LimboError {
-        LimboError::ParseError(undefined_operator_message(op, operand_types))
-    }
+    fn undefined_operator_error(&self, op: &str, operand_types: &[String]) -> LimboError;
 
     /// What ALTER TABLE DROP COLUMN does with a `FOREIGN KEY (...)` table
     /// constraint that names the dropped column.
-    fn drop_column_in_table_foreign_key(&self) -> DropColumnInTableForeignKey {
-        DropColumnInTableForeignKey::Refuse
-    }
+    fn drop_column_in_table_foreign_key(&self) -> DropColumnInTableForeignKey;
 
     /// Decides a cast of `operand` to the type `target`, as written. `source`
     /// gives the type of the operand, and is only called by a dialect that
     /// needs it.
     fn apply_cast(
         &self,
-        _operand: &ast::Expr,
-        _source: &dyn Fn() -> CastSource,
-        _target: &TypeRef,
-        _context: CastContext,
-    ) -> Result<CastDecision> {
-        Ok(CastDecision::EngineRules)
-    }
+        operand: &ast::Expr,
+        source: &dyn Fn() -> CastSource,
+        target: &TypeRef,
+        context: CastContext,
+    ) -> Result<CastDecision>;
 
     /// Whether a statement converts the new values of a row to the types of
     /// their columns before it checks NOT NULL.
@@ -781,21 +1034,21 @@ pub trait Dialect: Send + Sync + 'static {
     /// PostgreSQL does, so a value that its conversion turns into NULL fails
     /// the check. SQLite checks NOT NULL first, unless the table is STRICT
     /// and has generated columns.
-    fn converts_values_before_not_null(&self) -> bool {
-        false
-    }
+    fn converts_values_before_not_null(&self) -> bool;
 
-    /// Fails when the DEFAULT of the column `column_name` cannot be written to
-    /// a column of the type `column_type`. `source` gives the type of the
-    /// DEFAULT.
-    fn check_column_default(
+    /// Writes the body of `trigger` with `builder`: the subprogram that runs
+    /// each time the trigger fires for a row. Core calls this when it
+    /// compiles a statement that fires the trigger. Only the dialect knows
+    /// the syntax of the commands of its triggers.
+    fn compile_trigger_body(
         &self,
-        _column_name: &str,
-        _source: &dyn Fn() -> CastSource,
-        _column_type: &TypeRef,
-    ) -> Result<()> {
-        Ok(())
-    }
+        trigger: &Trigger,
+        builder: &mut TriggerBodyBuilder<'_>,
+    ) -> Result<()>;
+
+    /// When CREATE TABLE refuses a foreign key that has a different number
+    /// of columns than the column list after `REFERENCES`.
+    fn foreign_key_column_count_check(&self) -> ForeignKeyColumnCountCheck;
 }
 
 /// The message of the default [Dialect::undefined_operator_error].
@@ -805,6 +1058,23 @@ pub fn undefined_operator_message(op: &str, operand_types: &[String]) -> String 
         [left, right] => format!("operator does not exist: {left} {op} {right}"),
         _ => unreachable!("an operator has one or two operands"),
     }
+}
+
+/// The parts of the query of EXISTS that can make EXISTS evaluate its result
+/// columns. See [Dialect::exists_drops_result_columns].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExistsQuery {
+    /// The query is a compound SELECT.
+    pub set_operation: bool,
+    /// The query has HAVING.
+    pub having: bool,
+    /// The query computes an aggregate or a window function. `None` before
+    /// the query is bound, when this is not known yet.
+    pub aggregates_or_windows: Option<bool>,
+    /// The query has OFFSET, also OFFSET NULL.
+    pub offset: bool,
+    /// The LIMIT of the query is the constant 0, or is not a constant.
+    pub limit_not_positive_constant: bool,
 }
 
 /// What a dialect decided for an operator.
@@ -841,6 +1111,42 @@ pub struct OperatorFunction {
     pub result: ast::Type,
 }
 
+pub use crate::translate::alter::literal_default_value;
+pub use crate::translate::expr::expr_type::{
+    array_valued_type, cast_type, column_type_refs, field_type, first_and_third_arguments,
+    iif_values, is_domain, same_type_def, without_domain, BuiltinType, ExprType, ExprTyper,
+};
+
+/// What a dialect decided for the call of a function.
+#[derive(Debug, Clone)]
+pub enum FunctionChoice {
+    /// The engine's own rules run the call. SQLite always gives this.
+    ///
+    /// FIXME(pg-proc-only): The PostgreSQL frontend must not give this. It runs
+    /// a SQLite function on the stored form of the arguments. Every call of the
+    /// PostgreSQL frontend is resolved through pg_proc and runs the function of
+    /// the `prosrc` of its row. It is to be removed from that frontend.
+    LeftToTheEngine,
+    /// The call runs with the changes of the choice.
+    Chosen(ChosenFunction),
+}
+
+/// How a dialect changes the call of a function: the function that runs, and
+/// the type each argument is cast to before the call.
+#[derive(Debug, Clone)]
+pub struct ChosenFunction {
+    /// The function that runs in place of the one that was written, with the
+    /// same arguments. `None` keeps the function.
+    pub function: Option<String>,
+    /// For each argument in order, the type it is cast to, or `None` to leave
+    /// it. Arguments after the last entry are left.
+    pub cast_args: Vec<Option<ast::Type>>,
+    /// The type the call is cast to, which gives the result the type of the
+    /// function that runs. The engine does not ask the dialect about the
+    /// call that it has cast.
+    pub cast_result: Option<ast::Type>,
+}
+
 /// What is known about the type of an operand.
 #[derive(Debug, Clone)]
 pub enum OperandType {
@@ -858,8 +1164,12 @@ pub enum OperandType {
         ty: EngineType,
         array_dimensions: u32,
     },
+    /// A record, such as the row of a table.
+    Record,
+    /// The literal NULL. Its type comes from where it is used.
+    Null,
     /// FIXME(registered-types): Every value has a registered type, so this variant goes away.
-    /// A value that nothing declares a type for: NULL, a subquery, or a value
+    /// A value that nothing declares a type for: a subquery, or a value
     /// read from a column of a table that is not STRICT.
     Unnamed,
 }
@@ -880,7 +1190,7 @@ pub enum EngineType {
     /// A number that may be an integer or a real.
     Number,
     /// Text. It is also the type of a value that a cast to a registered type
-    /// such as uuid, json or inet gives.
+    /// such as uuid or json gives.
     Text,
     Blob,
 }
@@ -911,7 +1221,9 @@ pub enum CastContext {
 pub enum CastSource {
     /// A string literal or a parameter. Its type comes from where it is used.
     Untyped,
-    Typed(TypeRef),
+    /// A value of a known type, and the type the dialect assigns to it when
+    /// the dialect typed the expression of the value.
+    Typed(TypeRef, Option<ast::DialectType>),
     /// A value that nothing declares a type for, such as NULL.
     Unnamed,
 }
@@ -922,6 +1234,11 @@ pub struct TypeRef {
     pub identity: TypeIdentity,
     /// 0 for a type that is not an array.
     pub array_dimensions: u32,
+    /// The modifiers of the type as they are written or declared, such as the
+    /// 3 of `varchar(3)` or the 10 and 2 of `numeric(10, 2)`. Core does not
+    /// interpret them. Empty for a type without modifiers, and for the type of
+    /// an expression.
+    pub modifiers: Vec<ast::Expr>,
 }
 
 /// How core knows a type.
@@ -941,8 +1258,23 @@ impl TypeRef {
     /// written with.
     pub fn name(&self) -> &str {
         match &self.identity {
-            TypeIdentity::Registered(type_def) => &type_def.name,
+            TypeIdentity::Registered(type_def) => type_def.stored_name(),
             TypeIdentity::Name(name) => name,
+        }
+    }
+
+    /// The enum type that this type names. None for any other type, and for
+    /// an array of an enum.
+    pub fn enum_type(&self) -> Option<&TypeDef> {
+        match &self.identity {
+            TypeIdentity::Registered(type_def)
+                if self.array_dimensions == 0
+                    && !type_def.is_builtin
+                    && type_def.enum_values().is_some() =>
+            {
+                Some(type_def)
+            }
+            _ => None,
         }
     }
 }
@@ -951,23 +1283,134 @@ impl TypeRef {
 #[derive(Debug, Clone)]
 pub enum CastDecision {
     /// The dialect decided the cast. The engine casts this operand, which
-    /// may be the operand of the cast wrapped in a conversion, to the target
-    /// and checks nothing else.
+    /// may be the operand of the cast wrapped in a conversion, to the target.
+    /// The engine makes no check of the source type, but a target of a
+    /// custom type still runs its ENCODE.
     Applied(ast::Expr),
     /// The dialect leaves the cast to the rules of the engine.
     EngineRules,
 }
 
-/// How an ORDER BY or DISTINCT ON term is matched to the output columns.
+/// A clause of a SELECT whose names `Dialect::clause_scope` describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SortTermMatching {
-    /// A name anywhere in the term can be an output column name, and the first output
-    /// column with that name is used.
-    Sqlite,
-    /// Only a term that is a bare name can be an output column name, and it is an error
-    /// when output columns with different expressions share that name. Every ORDER BY
-    /// term of a SELECT DISTINCT must be an output column.
-    Sql92,
+pub enum ClauseKind {
+    Where,
+    On,
+    GroupBy,
+    Having,
+    /// ORDER BY and DISTINCT ON.
+    OrderBy,
+}
+
+/// The names that a clause of a SELECT can read besides its own FROM clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Visibility {
+    /// Where the clause can name the aliases of the result columns.
+    pub result_aliases: ResultAliases,
+    /// Whether the clause can name the columns of the enclosing queries, and
+    /// the result aliases that the enclosing clause can name. The tables on
+    /// the left of a LATERAL subquery are not an enclosing query.
+    pub enclosing_queries: bool,
+}
+
+/// Where a clause can name the aliases of the result columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultAliases {
+    /// Nowhere.
+    None,
+    /// Only as a term that is only a name, with a COLLATE counted as a part
+    /// of the term. A subquery in the clause cannot name them. In ORDER BY it
+    /// is an error when result columns with different expressions have the
+    /// name. This is PostgreSQL's findTargetlistEntrySQL92 (parse_clause.c).
+    WholeTerm,
+    /// Anywhere in the clause, the subqueries in it included. In ORDER BY,
+    /// SQLite ignores a COLLATE around a name (resolveOrderGroupBy), and the
+    /// first result column with the name is used.
+    AnyName,
+}
+
+/// The order in which the foreign keys that reference a row apply to it. A
+/// key is newer than another key when its table was created later, or when it
+/// comes later in the definition of the same table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForeignKeyOrder {
+    /// The newest key comes first, as in SQLite.
+    NewestFirst,
+    /// The oldest key comes first, as in PostgreSQL.
+    OldestFirst,
+}
+
+/// Which UPDATE of a child row checks the foreign key of the row when the
+/// UPDATE assigns the child key columns, and the new child key is equal to
+/// the old one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnchangedChildKeyCheck {
+    /// Every such UPDATE checks the key, as SQLite does.
+    Always,
+    /// Only an UPDATE of a row that the current transaction inserted checks
+    /// the key, as PostgreSQL does (RI_FKey_fk_upd_check_required). Turso
+    /// does not record which transaction inserted a row, so a check of an
+    /// unchanged key that finds no parent row fails with
+    /// [crate::LimboError::NotSupported].
+    RowsOfThisTransaction,
+}
+
+/// Decides how a foreign key compares a value of a child key column with a
+/// value of the parent key column that it references, from the types of the
+/// two columns. The schema calls it when it resolves a foreign key, for two
+/// columns of STRICT tables whose declared types differ.
+pub type ForeignKeyComparisonLookup =
+    fn(child: &KeyColumnTypes, parent: &KeyColumnTypes) -> ForeignKeyComparison;
+
+/// The types of a key column of a foreign key (see [column_type_refs]).
+#[derive(Debug)]
+pub struct KeyColumnTypes {
+    /// The declared type, which can be a domain.
+    pub declared: TypeRef,
+    /// The type of the values: the declared type without its domains.
+    pub without_domains: TypeRef,
+}
+
+/// How a foreign key compares a value of a child key column with a value of
+/// the parent key column that it references (see
+/// [ForeignKeyComparisonLookup]). The two values compare with the collation
+/// of the parent column, unless the variant says otherwise.
+#[derive(Debug, Clone)]
+pub enum ForeignKeyComparison {
+    /// The stored values compare as they are. Every key of SQLite compares so.
+    StoredValues,
+    /// The two types store equal values differently. A search converts the
+    /// key value to the stored form of the column whose rows it searches,
+    /// so it can seek an index of that column. A search of child rows
+    /// compares with the collation of the child column.
+    Converted(ForeignKeyConversion),
+    /// The child value is cast to the type named `to`, without type
+    /// modifiers, before it compares with a parent value. A search of child
+    /// rows casts the value of each row, so it cannot seek an index of the
+    /// child key.
+    CastChild { to: &'static str },
+}
+
+/// The scalar functions that convert a key value of a foreign key between the
+/// stored forms of the types of its child and parent key columns (see
+/// [ForeignKeyComparison::Converted]). Each function takes one stored value of
+/// one type and gives the stored value of the other type that is equal to it,
+/// or NULL when no value of the other type is equal to it. NULL gives NULL,
+/// because NULL is equal to no value. A function fails when its argument is
+/// not a stored value of its type. A dialect gives the functions themselves,
+/// so SQL cannot call them by name.
+///
+/// Both types must read their stored values unchanged (see
+/// [crate::schema::ResolvedType::reads_stored_values_unchanged]), because an
+/// ON DELETE or ON UPDATE action gets the stored key values as parameters of
+/// these types. An action fails with an error when a type of one of its
+/// parameters does not.
+#[derive(Debug, Clone)]
+pub struct ForeignKeyConversion {
+    /// From the type of the child key column to that of the parent key column.
+    pub to_parent: crate::function::Func,
+    /// From the type of the parent key column to that of the child key column.
+    pub to_child: crate::function::Func,
 }
 
 /// What ALTER TABLE DROP COLUMN does with a `FOREIGN KEY (...)` table
@@ -979,6 +1422,19 @@ pub enum DropColumnInTableForeignKey {
     Refuse,
     /// The constraint goes away with the column, as in PostgreSQL.
     DropConstraint,
+}
+
+/// When CREATE TABLE refuses a foreign key that has a different number of
+/// columns than the column list after `REFERENCES`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForeignKeyColumnCountCheck {
+    /// When the foreign key is parsed, before the referenced table is
+    /// looked up, as in SQLite.
+    WhenParsed,
+    /// As [crate::schema::ForeignKeyTargetProblem::ColumnCountMismatch], after the
+    /// referenced table, its columns and its unique key are looked up, as in
+    /// PostgreSQL.
+    AfterTargetLookup,
 }
 
 /// Refuses table SQL stored by the PostgreSQL frontend. The SQL comment that
@@ -1005,6 +1461,21 @@ pub fn format_table_sql(tbl_name: &QualifiedName, body: &CreateTableBody) -> Res
             crate::bail_parse_error!("CREATE TABLE AS SELECT is not supported")
         }
     }
+}
+
+/// Formats the stored SQL of a `CREATE TABLE` that the engine rewrote, with
+/// [`Dialect::format_table_sql`] of `dialect`. This is the SQLite behavior of
+/// [`Dialect::format_rewritten_table_sql`].
+pub fn format_rewritten_table_sql(
+    dialect: &(impl Dialect + ?Sized),
+    stmt: &Stmt,
+) -> Result<String> {
+    let Stmt::CreateTable { tbl_name, body, .. } = stmt else {
+        return Err(LimboError::InternalError(
+            "format_rewritten_table_sql requires CREATE TABLE".to_string(),
+        ));
+    };
+    dialect.format_table_sql(&stmt.to_string(), tbl_name, body)
 }
 
 /// Recover persisted SQLite table SQL for schema replay.

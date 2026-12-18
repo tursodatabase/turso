@@ -217,6 +217,7 @@ fn native_scalar_borrows_the_same_registers_across_io() {
         clock: &io,
         statement_times: &statement_times,
         collation: &CollationSeq::BINARY,
+        pure_call: None,
     };
     let value = finish(&queue, || {
         function.func.call_scalar(&mut state, &context, &args)
@@ -596,7 +597,7 @@ fn native_scalar_helper_queries_release_nested_trigger_state_on_cancellation() {
                     _ => unreachable!(),
                 }
                 assert!(!conn.is_nested_stmt(), "{mode}: {explicit}: {cancellation}");
-                assert!(conn.executing_triggers.read().is_empty());
+                assert!(conn.executing_triggers.is_empty());
                 // An I/O error rolls back the whole transaction, like SQLite
                 // on SQLITE_IOERR, so the explicit transaction (and its 503
                 // row) is already gone and COMMIT has nothing to commit.
@@ -1160,7 +1161,7 @@ fn abort_releases_nested_trigger_calls_and_restores_trigger_state() {
         .unwrap();
         let mut stmt = conn.prepare("INSERT INTO parent VALUES (7)").unwrap();
         assert!(matches!(stmt.step().unwrap(), StepResult::IO));
-        assert_eq!(conn.executing_triggers.read().len(), 2);
+        assert_eq!(conn.executing_triggers.len(), 2);
         assert_eq!(conn.last_insert_rowid(), 97);
         if fail_completion {
             queue
@@ -1176,7 +1177,7 @@ fn abort_releases_nested_trigger_calls_and_restores_trigger_state() {
             stmt.reset().unwrap();
         }
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
-        assert!(conn.executing_triggers.read().is_empty());
+        assert!(conn.executing_triggers.is_empty());
         assert_eq!(conn.last_insert_rowid(), 7);
         assert!(conn
             .prepare("SELECT id FROM parent")
@@ -1862,6 +1863,33 @@ fn native_writes_yield_and_keep_existing_transaction_callbacks() {
     assert_eq!(*rows.lock(), vec![(1, 14)]);
     conn.execute("DROP TABLE store").unwrap();
     assert_eq!(events.lock().last(), Some(&"destroy"));
+}
+
+/// A write to a virtual table needs a statement journal, also for one row,
+/// because the module can fail on each row. SQLite calls sqlite3MayAbort()
+/// for each write to a virtual table.
+#[test]
+fn native_writes_need_statement_journal() {
+    let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
+        "native_store",
+        VTabKind::VirtualTable,
+        RowsModule {
+            queue: Arc::new(Mutex::new(Vec::new())),
+            rows: Arc::new(Mutex::new(Vec::new())),
+            events: Arc::new(Mutex::new(Vec::new())),
+            writable: true,
+        },
+    ));
+    conn.execute("CREATE VIRTUAL TABLE store USING native_store")
+        .unwrap();
+    for sql in [
+        "INSERT INTO store(value) VALUES (13)",
+        "INSERT INTO store(value) VALUES (13), (27)",
+        "UPDATE store SET value = value + 1 WHERE rowid = 1",
+        "DELETE FROM store WHERE rowid = 2",
+    ] {
+        assert!(crate::stmt_journal::needs_stmt_journal(&conn, sql), "{sql}");
+    }
 }
 
 #[test]

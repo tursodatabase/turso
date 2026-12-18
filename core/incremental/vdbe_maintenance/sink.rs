@@ -256,7 +256,7 @@ pub(super) fn emit_terminal_delta(
         description: format!(
             "materialized view {view_name} received a row whose rowid already holds other values"
         ),
-        on_error: None,
+        on_error: crate::vdbe::insn::HaltAction::ABORT,
         description_reg: None,
     });
     program.preassign_label_to_next_insn(negative_weight_label);
@@ -266,7 +266,7 @@ pub(super) fn emit_terminal_delta(
         description: format!(
             "materialized view {view_name} received a retraction for a row it does not hold"
         ),
-        on_error: None,
+        on_error: crate::vdbe::insn::HaltAction::ABORT,
         description_reg: None,
     });
     program.preassign_label_to_next_insn(end_label);

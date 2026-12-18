@@ -458,7 +458,7 @@ fn find_translit(c: u32) -> Option<&'static Transliteration> {
 
 /// Convert the input string from UTF-8 into pure ASCII by converting
 /// all non-ASCII characters to some combination of characters in the ASCII subset.
-pub fn transliterate(input: &[u8]) -> Vec<u8> {
+fn transliterate(input: &[u8]) -> Vec<u8> {
     let mut output = Vec::with_capacity(input.len() * 4);
     let mut pos = 0;
 
@@ -487,12 +487,12 @@ pub fn transliterate(input: &[u8]) -> Vec<u8> {
     output
 }
 
-pub fn transliterate_str(input: &str) -> String {
+pub(crate) fn transliterate_str(input: &str) -> String {
     let result = transliterate(input.as_bytes());
     String::from_utf8(result).unwrap_or_else(|_| "?".to_string())
 }
 
-pub fn script_code(input: &[u8]) -> i32 {
+pub(crate) fn script_code(input: &[u8]) -> i32 {
     let mut pos = 0;
     let mut script_mask = 0;
     let mut seen_digit = false;

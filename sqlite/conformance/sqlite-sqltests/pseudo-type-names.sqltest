@@ -1,0 +1,10 @@
+@database :memory:
+
+test pseudo-type-names-are-plain-declared-types {
+    CREATE TABLE t (c void, d anyelement, e unknown);
+    INSERT INTO t VALUES (1, 'a', 'b');
+    SELECT typeof(c), typeof(d), typeof(e) FROM t;
+}
+expect {
+    integer|text|text
+}

@@ -8,7 +8,7 @@ use crate::functions::{like_matches, pg_scalar_function, Boolean};
 use turso_core::alloc::TursoTryWithCapacityExt;
 use turso_core::native_ext::{FunctionArity, ReturnType, ScalarReturn};
 use turso_core::{OpenOptions, Register, Result, Value, ValueBlob};
-use turso_pg_parser::sqlstate::{SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE};
+use turso_pg_catalog::errcodes::{ERRCODE_DATATYPE_MISMATCH, ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE};
 
 /// A bytea value. Returning one gives the function the type `bytea`.
 pub(crate) struct Bytea(pub(crate) ValueBlob);
@@ -57,13 +57,13 @@ pub(crate) fn register_bytea_functions(options: OpenOptions) -> OpenOptions {
 
 /// The two bytea arguments of a function, or None when one is NULL.
 ///
-/// FIXME(registered-types): A string literal reaches here as text when the expression is compiled without the binding pass that reads it as bytea: a DEFAULT, a generation expression and an index predicate. A typed expression tree that every context analyzes once reads it.
+/// FIXME(registered-types): A string literal reaches here as text when the expression is compiled without the binding pass that reads it as bytea: a DEFAULT and a generation expression. A typed expression tree that every context analyzes once reads it.
 fn byteas(args: &[Register]) -> Result<Option<(&[u8], &[u8])>> {
     match (args[0].get_value(), args[1].get_value()) {
         (Value::Null, _) | (_, Value::Null) => Ok(None),
         (Value::Blob(left), Value::Blob(right)) => Ok(Some((left, right))),
         (Value::Blob(_), other) | (other, _) => Err(sqlstate_error(
-            SQLSTATE_DATATYPE_MISMATCH,
+            ERRCODE_DATATYPE_MISMATCH,
             format!("the value {other} is not of type bytea"),
             None,
         )),
@@ -102,7 +102,7 @@ pub(crate) fn int_to_bytea(value: i64, from: IntegerType) -> Result<Value> {
 pub(crate) fn bytea_to_int(bytes: &[u8], target: IntegerType) -> Result<i64> {
     if bytes.len() > usize::from(target.digits()) {
         return Err(sqlstate_error(
-            SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+            ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
             format!("{} out of range", target.sql_name()),
             None,
         ));

@@ -17,6 +17,16 @@ This project depends on rustls, rustls-native-certs, and tokio-rustls, distribut
 * Homepage: https://github.com/rustls/rustls-native-certs
 * Homepage: https://github.com/rustls/tokio-rustls
 
+This project depends on smallvec, distributed by the Servo Project Developers:
+
+* License: licenses/bindings/rust/smallvec-mit-license.md (MIT License)
+* Homepage: https://github.com/servo/rust-smallvec
+
+This project depends on compact_str, distributed by Parker Timmerman:
+
+* License: licenses/ast/compact_str-mit-license.md (MIT License)
+* Homepage: https://github.com/ParkMyCar/compact_str
+
 This project depends on rustls-platform-verifier, distributed by the rustls project:
 
 * License: licenses/serverless/rust/rustls-platform-verifier-mit-license.md (MIT License)
@@ -55,11 +65,22 @@ This project depends on libm, distributed by the rust-lang project:
 * License: licenses/extensions/libm-mit-license.md (MIT License)
 * Homepage: https://github.com/rust-lang/libm
 
+This project depends on memchr, distributed by Andrew Gallant:
+
+* License: licenses/core/memchr-mit-license.md (MIT License)
+* Homepage: https://github.com/BurntSushi/memchr
+
 This project includes a vendored copy of crossbeam-skiplist (in `core/skiplist`), distributed by the Crossbeam project developers:
 
 * License: licenses/core/crossbeam-skiplist-apache-license.md (Apache License v2.0)
 * License: licenses/core/crossbeam-skiplist-mit-license.md (MIT License)
 * Homepage: https://github.com/crossbeam-rs/crossbeam
+
+This project depends on anodized, distributed by the Anodized Project Contributors:
+
+* License: licenses/core/anodized-apache-license.md (Apache License v2.0)
+* License: licenses/core/anodized-mit-license.md (MIT License)
+* Homepage: https://github.com/anodized-rs/anodized
 
 This project depends on pastey, distributed by the pastey authors:
 
@@ -99,6 +120,13 @@ The FTS profiler depends on spin, distributed by the spin-rs authors:
 * License: licenses/perf/spin-mit-license.md (MIT License)
 * Homepage: https://github.com/mvdnes/spin-rs
 
+The PostgreSQL frontend contains Rust translated from PostgreSQL 18.6 in
+postgres/frontend/resolve/, the rules that choose a function from the types of
+its arguments:
+
+* License: licenses/postgres-license.md (PostgreSQL License)
+* Homepage: https://www.postgresql.org
+
 The PostgreSQL frontend depends on Chumsky, distributed by the Chumsky authors:
 
 * License: licenses/chumsky-mit-license.md (MIT License)
@@ -121,8 +149,17 @@ The PostgreSQL dump fuzzer uses comfy-table, distributed by its authors:
 * Homepage: https://github.com/nukesor/comfy-table
 
 postgres/catalog/upstream/postgres.bki is the file that PostgreSQL's genbki.pl
-generates from the catalog data files of the PostgreSQL source tree, and
-postgres/catalog/src/generated.rs is generated from that file:
+generates from the catalog data files of the PostgreSQL source tree.
+postgres/catalog/upstream/initdb.bki has the rows of the system catalogs of a
+cluster that PostgreSQL's initdb made. postgres/catalog/src/generated.rs is
+generated from those two files:
+
+* License: licenses/postgres-license.md (PostgreSQL License)
+* Homepage: https://www.postgresql.org/
+
+postgres/tz/upstream/tzdata.zi is copied from the src/timezone/data directory
+of the PostgreSQL source tree. It is the time zone database of the IANA, which
+is in the public domain. postgres/tz/zones.bin is built from it:
 
 * License: licenses/postgres-license.md (PostgreSQL License)
 * Homepage: https://www.postgresql.org/

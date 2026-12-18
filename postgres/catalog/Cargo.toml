@@ -11,9 +11,7 @@ description = "The built-in rows of PostgreSQL's system catalogs, for Turso"
 workspace = true
 
 [dependencies]
-# The built-in rows of each catalog write themselves as values of core. A user of this crate
-# chooses the other features of core. Core does not build without "fs".
-turso_core = { path = "../../core", version = "0.9.0-pre.8", default-features = false, features = ["fs"] }
+ryu = "1.0.19"
 
 [dev-dependencies]
 turso_pg_catalog_gen = { path = "generator" }

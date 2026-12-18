@@ -2,8 +2,7 @@ use std::sync::Arc;
 
 use genawaiter::GeneratorState;
 use tempfile::TempDir;
-use turso_core::{Connection, Database, DatabaseOpts, OpenOptions, PlatformIO, IO};
-use turso_sqlite::SqliteDialect;
+use turso_core::{Connection, DatabaseOpts, PlatformIO, IO};
 use turso_sync_engine::database_sync_engine::{DatabaseSyncEngine, DatabaseSyncEngineOpts};
 use turso_sync_engine::database_sync_operations::SyncEngineIoStats;
 use turso_sync_engine::types::{Coro, DatabaseSyncEngineProtocolVersion};
@@ -98,30 +97,6 @@ impl Replica {
         let server = SyncEngineIoStats::new(Arc::new(server));
         let engine = drive(&io, async |coro| {
             DatabaseSyncEngine::create_db(coro, io.clone(), server, db_path, opts).await
-        })?;
-        Ok(Self {
-            io,
-            engine,
-            _dir: dir.clone(),
-        })
-    }
-
-    pub fn open_existing(
-        dir: &Arc<TempDir>,
-        server: InProcessServer,
-        db_opts: DatabaseOpts,
-    ) -> Result<Self> {
-        let db_path = dir.path().join("replica.db").to_string_lossy().into_owned();
-        let io: Arc<dyn IO> = Arc::new(PlatformIO::new()?);
-        let server = SyncEngineIoStats::new(Arc::new(server));
-        let main_db = Database::open(
-            io.clone(),
-            &db_path,
-            OpenOptions::new(Arc::new(SqliteDialect)).db_opts(db_opts),
-        )?;
-        let engine = drive(&io, async |coro| {
-            DatabaseSyncEngine::open_db(coro, io.clone(), server, main_db, replica_opts(db_opts))
-                .await
         })?;
         Ok(Self {
             io,

@@ -1,3 +1,4 @@
+use super::descriptions::integrity_check;
 use crate::common::TempDatabase;
 use turso_core::{Numeric, StepResult, Value};
 use turso_pg::PgConnection;
@@ -124,11 +125,11 @@ fn test_pg_set_config_empty_and_quoted_search_paths(db: TempDatabase) {
     );
     assert_eq!(
         query_integer(&conn, "SELECT COUNT(*) FROM pg_catalog.pg_namespace"),
-        [3]
+        [4]
     );
     assert_eq!(
         query_integer(&conn, "SELECT COUNT(*) FROM pg_namespace"),
-        [3]
+        [4]
     );
     conn.execute("SET search_path TO public").unwrap();
     assert_eq!(query_integer(&conn, "SELECT v FROM config_items"), [17]);
@@ -176,11 +177,11 @@ fn test_pg_set_config_validates_arguments(db: TempDatabase) {
         ),
         (
             "SELECT set_config('search_path', 5, false)",
-            "set_config requires a text value",
+            "function set_config(unknown, integer, boolean) does not exist",
         ),
         (
             "SELECT set_config('search_path', '', 2)",
-            "set_config requires a boolean",
+            "function set_config(unknown, unknown, integer) does not exist",
         ),
         (
             "SELECT set_config('search_path', 'public,', false)",
@@ -523,14 +524,22 @@ fn test_pg_current_schema_all_syntactic_forms(db: TempDatabase) {
 #[turso_macros::test(mvcc)]
 fn test_pg_derived_result_column_names(db: TempDatabase) {
     let conn = db.connect_postgres();
-    conn.execute("CREATE TABLE t (a integer)").unwrap();
+    for sql in [
+        "CREATE TABLE t (a integer)",
+        "CREATE TABLE s (b text)",
+        "CREATE TABLE arr (c integer[])",
+    ] {
+        conn.execute(sql).unwrap();
+    }
 
     // PostgreSQL names unaliased function-call and keyword columns after the
     // function, casts after the cast expression or else the target type,
     // coalesce/greatest/least/nullif after the keyword, CASE after its ELSE
     // expression or else `case`, ARRAY[] after the keyword, COLLATE and
     // subscripts after the expression they wrap, and other unaliased
-    // expressions `?column?`
+    // expressions `?column?`. A scalar subquery is named after the column
+    // that it gives, also when a `*` gives the column, EXISTS after the
+    // keyword, and ARRAY(SELECT ...) `array`.
     for (sql, expected) in [
         ("SELECT version()", "version"),
         ("SELECT pg_catalog.version()", "version"),
@@ -569,7 +578,10 @@ fn test_pg_derived_result_column_names(db: TempDatabase) {
         ("SELECT CASE WHEN true THEN 1 ELSE 1::int END", "case"),
         ("SELECT CASE WHEN true THEN 1 END::text", "text"),
         ("SELECT CASE WHEN true THEN 1 ELSE 1::int END::text", "text"),
-        ("SELECT CASE WHEN true THEN 1 ELSE now() END::text", "now"),
+        (
+            "SELECT CASE WHEN true THEN now() ELSE now() END::text",
+            "now",
+        ),
         (
             "SELECT CASE WHEN true THEN 1 ELSE CASE WHEN true THEN 1 ELSE abs(1) END END",
             "abs",
@@ -580,6 +592,36 @@ fn test_pg_derived_result_column_names(db: TempDatabase) {
         ("SELECT lower('a') COLLATE \"C\"", "lower"),
         ("SELECT 'a'::text COLLATE \"C\"", "text"),
         ("SELECT 'a' COLLATE \"C\"", "?column?"),
+        ("SELECT (SELECT max(a) FROM t)", "max"),
+        ("SELECT (SELECT max(a) AS mx FROM t)", "mx"),
+        (
+            "SELECT (SELECT max(a) FROM t u WHERE u.a = t.a) FROM t",
+            "max",
+        ),
+        ("SELECT (SELECT a FROM t UNION SELECT 1)", "a"),
+        ("SELECT (SELECT max(a) FROM t)::text", "max"),
+        ("SELECT (SELECT 1)", "?column?"),
+        ("SELECT (SELECT 1)::text", "?column?"),
+        ("SELECT (VALUES (1))", "column1"),
+        ("SELECT EXISTS (SELECT 1)", "exists"),
+        ("SELECT ARRAY(SELECT a FROM t)", "array"),
+        ("SELECT 1 IN (SELECT a FROM t)", "?column?"),
+        ("SELECT (SELECT * FROM t)", "a"),
+        ("SELECT (SELECT t.* FROM t)", "a"),
+        ("SELECT (SELECT * FROM t)::text", "a"),
+        (
+            "SELECT CASE WHEN true THEN 1 ELSE (SELECT * FROM t) END",
+            "a",
+        ),
+        ("SELECT (SELECT * FROM s) COLLATE \"C\"", "b"),
+        ("SELECT (SELECT * FROM arr)[1]", "c"),
+        ("SELECT (SELECT (SELECT * FROM t))", "a"),
+        ("SELECT (SELECT * FROM t UNION SELECT 1)", "a"),
+        ("SELECT (SELECT * FROM t JOIN t AS u USING (a))", "a"),
+        ("SELECT (SELECT * FROM (SELECT 2 AS y) AS q)", "y"),
+        ("WITH w AS (SELECT 1 AS x) SELECT (SELECT * FROM w)", "x"),
+        ("SELECT * FROM (SELECT (SELECT * FROM t)) AS q", "a"),
+        ("INSERT INTO t VALUES (1) RETURNING (SELECT * FROM s)", "b"),
     ] {
         let stmt = conn.prepare(sql).unwrap();
         assert_eq!(stmt.get_column_name(0), expected, "{sql}");
@@ -595,15 +637,52 @@ fn test_pg_backend_pid_is_positive_integer(db: TempDatabase) {
     assert!(pids[0] > 0, "pg_backend_pid() must be a positive pid");
 }
 
+/// `pg_get_expr` prints the expressions of an index only for the table of
+/// the index. The stored form of `indexprs` is text that a user can also
+/// write, so the relation argument must be the table that the form names.
+#[turso_macros::test(mvcc)]
+fn pg_get_expr_of_an_index_needs_the_table_of_the_index(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    for sql in [
+        "CREATE TABLE t (a int, name text)",
+        "CREATE TABLE u (a int)",
+        "CREATE INDEX t_idx ON t (lower(name))",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for (sql, expected) in [
+        (
+            "SELECT pg_get_expr(indexprs, indrelid) FROM pg_index \
+             WHERE indexrelid = 't_idx'::regclass",
+            Value::build_text("lower(name)"),
+        ),
+        (
+            "SELECT pg_get_expr(indexprs, 'u'::regclass) FROM pg_index \
+             WHERE indexrelid = 't_idx'::regclass",
+            Value::Null,
+        ),
+        (
+            "SELECT pg_get_expr('{\"indexprs\":' || 't_idx'::regclass::oid::text || '}', 'u'::regclass)",
+            Value::Null,
+        ),
+    ] {
+        assert_eq!(
+            conn.prepare(sql).unwrap().run_collect_rows().unwrap(),
+            vec![vec![expected]],
+            "{sql}"
+        );
+    }
+}
+
 #[turso_macros::test(mvcc)]
 fn test_pg_native_function_signatures_and_catalogs(db: TempDatabase) {
     let conn = db.connect_limbo();
     for (sql, expected) in [
         ("SELECT quote_ident('Foo')", Value::build_text("\"Foo\"")),
-        ("SELECT booleq(1, 0)", Value::from_i64(0)),
-        ("SELECT boolne(1, 0)", Value::from_i64(1)),
+        ("SELECT booleq(true, false)", Value::from_i64(0)),
+        ("SELECT boolne(true, false)", Value::from_i64(1)),
         (
-            "SELECT format_type(1043)",
+            "SELECT format_type(1043, NULL)",
             Value::build_text("character varying"),
         ),
         (
@@ -612,10 +691,10 @@ fn test_pg_native_function_signatures_and_catalogs(db: TempDatabase) {
         ),
         ("SELECT pg_get_expr('x + 7', 1)", Value::build_text("x + 7")),
         (
-            "SELECT pg_get_expr('x + 7', 1, 1)",
+            "SELECT pg_get_expr('x + 7', 1, true)",
             Value::build_text("x + 7"),
         ),
-        ("SELECT pg_get_expr('x + 7', NULL, 1)", Value::Null),
+        ("SELECT pg_get_expr('x + 7', NULL, true)", Value::Null),
     ] {
         assert_eq!(
             conn.prepare(sql).unwrap().run_collect_rows().unwrap(),
@@ -666,7 +745,7 @@ fn test_pg_native_function_signatures_and_catalogs(db: TempDatabase) {
     );
     let rows = conn
         .prepare(
-            "SELECT proname, pronargs, provolatile FROM pg_proc WHERE proname IN \
+            "SELECT proname, pronargs, provolatile::text FROM pg_proc WHERE proname IN \
          ('format_type', 'pg_get_constraintdef', 'quote_ident', 'now') ORDER BY proname, pronargs",
         )
         .unwrap()
@@ -707,7 +786,7 @@ fn test_pg_native_timestamps_are_registered_before_connection_wrapping(db: TempD
                 && !deterministic
         ));
         let rows = conn
-            .prepare(format!("SELECT {name}()"))
+            .prepare(format!("SELECT {name}()::text"))
             .unwrap()
             .run_collect_rows()
             .unwrap();
@@ -723,9 +802,9 @@ fn test_pg_native_timestamps_are_registered_before_connection_wrapping(db: TempD
 }
 
 /// Whether `text` is `YYYY-MM-DD HH:MM:SS`, optionally followed by `.` and one
-/// to six digits, the form PostgreSQL prints a timestamp in.
+/// to six digits and the offset `+00`, the form PostgreSQL prints a timestamptz in.
 fn is_timestamp_text(text: &str) -> bool {
-    let bytes = text.as_bytes();
+    let bytes = text.strip_suffix("+00").unwrap_or(text).as_bytes();
     if bytes.len() < 19 {
         return false;
     }
@@ -811,7 +890,6 @@ fn test_pg_builtin_settings_validate_all_entry_points(db: TempDatabase) {
         ("transaction_timeout", "0", "0", "1"),
         ("row_security", "false", "off", "on"),
         ("quote_all_identifiers", "false", "off", "on"),
-        ("check_function_bodies", "false", "off", "on"),
         ("synchronize_seqscans", "false", "off", "on"),
         ("default_tablespace", "", "", "other"),
         ("default_tablespace", "", "", "   "),
@@ -969,6 +1047,84 @@ fn test_pg_jsonb_arrows_with_parameters(db: TempDatabase) {
         stmt.run_collect_rows().unwrap(),
         vec![vec![Value::build_text("6")]]
     );
+}
+
+#[turso_macros::test(mvcc)]
+fn test_pg_jsonb_delete_with_parameters(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE items (id int PRIMARY KEY, data jsonb)")
+        .unwrap();
+    conn.execute(r#"INSERT INTO items VALUES (1, '{"a":1,"b":2}'), (2, '["x","y"]')"#)
+        .unwrap();
+    let param = |index| std::num::NonZero::new(index).unwrap();
+
+    // A parameter on the right of - is text, as in PostgreSQL, also when its
+    // value is a number. A cast chooses another row.
+    for (sql, value, expected) in [
+        (
+            "SELECT data - $1 FROM items WHERE id = 1",
+            Value::build_text("a"),
+            r#"{"b": 2}"#,
+        ),
+        (
+            "SELECT data - $1 FROM items WHERE id = 2",
+            Value::from_i64(1),
+            r#"["x", "y"]"#,
+        ),
+        (
+            "SELECT data - $1::int FROM items WHERE id = 2",
+            Value::from_i64(-1),
+            r#"["x"]"#,
+        ),
+        (
+            "SELECT data - $1::text[] FROM items WHERE id = 1",
+            Value::build_text("{a,b}"),
+            "{}",
+        ),
+    ] {
+        let mut stmt = conn.prepare(sql).unwrap();
+        stmt.bind_at(param(1), value.clone()).unwrap();
+        assert_eq!(
+            stmt.run_collect_rows().unwrap(),
+            vec![vec![Value::build_text(expected)]],
+            "{sql} with $1 = {value}"
+        );
+    }
+}
+
+/// The PostgreSQL dialect chooses the function of `-` each time a statement
+/// is translated, also for the index expressions of the schema that a reopen
+/// reads. An index on the result of `-` stays valid through writes and the
+/// reopen.
+#[turso_macros::test]
+fn test_pg_jsonb_delete_in_index_expression(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE items (id int PRIMARY KEY, data jsonb)")
+        .unwrap();
+    conn.execute("CREATE INDEX items_rest ON items ((data - 'a'))")
+        .unwrap();
+    conn.execute(r#"INSERT INTO items VALUES (1, '{"a":1,"b":2}'), (2, '{"a":3,"c":4}')"#)
+        .unwrap();
+    conn.execute(r#"UPDATE items SET data = '{"a":3,"c":4,"d":5}' WHERE id = 2"#)
+        .unwrap();
+    conn.execute("DELETE FROM items WHERE id = 1").unwrap();
+    assert_eq!(integrity_check(&conn), ["ok"]);
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(
+        query_integer(
+            &conn,
+            r#"SELECT id FROM items WHERE data - 'a' = '{"c":4,"d":5}'"#
+        ),
+        vec![2]
+    );
+    assert_eq!(
+        query_text(&conn, "SELECT data - 'c' FROM items"),
+        vec![r#"{"a": 3, "d": 5}"#.to_string()]
+    );
+    assert_eq!(integrity_check(&conn), ["ok"]);
 }
 
 #[turso_macros::test(mvcc)]

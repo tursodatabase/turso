@@ -109,7 +109,7 @@ impl Decimal {
         negated
     }
 
-    fn is_zero(&self) -> bool {
+    pub(super) fn is_zero(&self) -> bool {
         !self.sign.is_special() && self.digits.is_empty()
     }
 
@@ -425,7 +425,7 @@ impl Decimal {
 
     /// Truncates a finite value toward zero to `rscale` decimal digits after
     /// the point.
-    fn trunc(&mut self, rscale: i32) {
+    pub(super) fn trunc(&mut self, rscale: i32) {
         self.dscale = rscale;
         let decimal_digits = (self.weight + 1) * DEC_DIGITS + rscale;
         if decimal_digits <= 0 {

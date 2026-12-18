@@ -130,8 +130,8 @@ addr  opcode              p1   p2   p3  p4                                      
   91  Integer              1   37    0                                               0  r[37]=1
   92  HashGraceLoadPart    2    0  101                                               0  hash_table_id=2
   93  HashGraceNextProbe   2   32   99                                               0  hash_table_id=2 keys=r[32]..r[32] probe_rowid_dest=r[36]
-  94  SeekRowid            4   36   93                                               0  if (r[36]!=cursor 4 for table lineitem.rowid) goto 93
-  95  HashProbe            2   32    1  r[38]=93 payload=r[33]..r[35]                0
+  94  HashProbe            2   32    1  r[38]=93 payload=r[33]..r[35]                0
+  95  SeekRowid            4   36   93                                               0  if (r[36]!=cursor 4 for table lineitem.rowid) goto 93
   96  Goto                 0   77    0                                               0
   97  HashNext             2   38   93   payload=r[33]..r[35]                        0
   98  Goto                 0   77    0                                               0

@@ -38,7 +38,6 @@ Turso is a drop-in replacement for SQLite, but adds features that SQLite doesn't
 - **Change Data Capture** — track row-level changes per connection with `PRAGMA capture_data_changes_conn`
 - **MCP Server** — run as a [Model Context Protocol](https://modelcontextprotocol.io/) server for AI assistants (`--mcp`)
 - **Local Sync Server** — serve a database over HTTP for client SDKs to sync against (`--sync-server`), or serve a whole directory of databases at once (`--sync-dir`)
-- **Array Types** — array columns in STRICT tables with operators like `@>`, `<@`, `||`
 - **Built-in Extensions** — crypto, regexp, fuzzy matching, IP address functions, CSV, percentile
 
 ### Experimental Features
@@ -46,7 +45,6 @@ Turso is a drop-in replacement for SQLite, but adds features that SQLite doesn't
 These features are available behind `--experimental-*` flags:
 
 - **Materialized Views** — incrementally maintained views with automatic change tracking
-- **Custom Types** — user-defined types with `CREATE TYPE`, custom encode/decode and operators
 - **At-Rest Encryption** — transparent database encryption (AES-GCM, AEGIS ciphers)
 - **Full-Text Search** — Tantivy-powered FTS with custom index methods
 - **Generated Columns** — virtual and stored computed columns

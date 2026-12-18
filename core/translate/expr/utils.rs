@@ -58,8 +58,40 @@ pub fn as_binary_components(
             ConstraintOperator::Like { not: *not },
             rhs.as_ref(),
         ))),
-        _ => Ok(None),
+        other => {
+            Ok(typed_comparison(other).map(|(lhs, operator, rhs)| (lhs, operator.into(), rhs)))
+        }
     }
+}
+
+/// The operands and the operator of the comparison `expr`: a binary
+/// comparison (`=`, `<>`, `<`, `<=`, `>`, `>=`, IS, IS NOT), or a typed call
+/// that gives the same result as one. Each optimizer pass that reads a
+/// comparison reads it here, so that it sees both forms.
+pub fn as_comparison(expr: &ast::Expr) -> Option<(&ast::Expr, ast::Operator, &ast::Expr)> {
+    match expr {
+        ast::Expr::Binary(lhs, operator, rhs) if operator.is_comparison() => {
+            Some((lhs.as_ref(), *operator, rhs.as_ref()))
+        }
+        _ => typed_comparison(expr),
+    }
+}
+
+/// The arguments and the comparison of a typed call that records one.
+fn typed_comparison(expr: &ast::Expr) -> Option<(&ast::Expr, ast::Operator, &ast::Expr)> {
+    let ast::Expr::TypedCall {
+        function: _function,
+        args,
+        result: _result,
+        comparison: Some(operator),
+    } = expr
+    else {
+        return None;
+    };
+    let [lhs, rhs] = args.as_slice() else {
+        unreachable!("a typed call with a comparison has two arguments");
+    };
+    Some((lhs.as_ref(), *operator, rhs.as_ref()))
 }
 
 /// Recursively unwrap parentheses from an expression
@@ -80,6 +112,17 @@ pub fn unwrap_parens(expr: &ast::Expr) -> Result<&ast::Expr> {
     }
 }
 
+/// The name, as written, of `expr` if it is a column reference: `X` in
+/// `t.X`, `(X)` or `X COLLATE nocase`.
+pub(crate) fn column_reference_name(expr: &ast::Expr) -> Option<&ast::Name> {
+    match skip_parens_and_collate(expr) {
+        ast::Expr::Id(name)
+        | ast::Expr::Qualified(_, name)
+        | ast::Expr::DoublyQualified(_, _, name) => Some(name),
+        _ => None,
+    }
+}
+
 /// If the right-hand side of `IS` / `IS NOT` is the TRUE or FALSE keyword —
 /// possibly inside parentheses or under COLLATE — return its boolean value.
 /// `x IS TRUE` and friends then test the truth of x instead of comparing
@@ -92,12 +135,23 @@ pub fn unwrap_parens(expr: &ast::Expr) -> Result<&ast::Expr> {
 /// evaluator, the condition emitter, and the index-seek guard in the
 /// optimizer — must call this one function, so they cannot drift apart.
 pub fn truth_test_rhs(expr: &ast::Expr) -> Option<bool> {
-    match expr {
+    match skip_parens_and_collate(expr) {
         ast::Expr::Literal(ast::Literal::True) => Some(true),
         ast::Expr::Literal(ast::Literal::False) => Some(false),
-        ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => truth_test_rhs(&exprs[0]),
-        ast::Expr::Collate(inner, _) => truth_test_rhs(inner),
         _ => None,
+    }
+}
+
+/// Skip parentheses and COLLATE around an expression. SQLite's parser keeps
+/// no node for parentheses, and SQLite's sqlite3ExprSkipCollate() skips
+/// COLLATE, so `(t.x) COLLATE nocase` names a column like `t.x` does.
+pub fn skip_parens_and_collate(mut expr: &ast::Expr) -> &ast::Expr {
+    loop {
+        match expr {
+            ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => expr = &exprs[0],
+            ast::Expr::Collate(inner, _) => expr = inner,
+            _ => return expr,
+        }
     }
 }
 

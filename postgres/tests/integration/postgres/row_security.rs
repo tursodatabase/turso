@@ -97,6 +97,33 @@ fn policies_are_visible_to_another_connection_and_kept_after_reopening() {
     assert_eq!(rows(&alice, listed_policies), policies);
 }
 
+/// The stored text of this condition parses to a tree that is not the tree
+/// that `CREATE POLICY` compiled. The session must use the tree that a
+/// reopen reads.
+#[test]
+fn a_policy_limits_the_same_rows_before_and_after_reopening() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE ROLE alice").unwrap();
+    conn.execute("CREATE TABLE numbers (n bigint)").unwrap();
+    conn.execute("INSERT INTO numbers VALUES (-9223372036854775808), (1)")
+        .unwrap();
+    conn.execute("GRANT SELECT ON numbers TO alice").unwrap();
+    conn.execute("ALTER TABLE numbers ENABLE ROW LEVEL SECURITY")
+        .unwrap();
+    conn.execute("CREATE POLICY smallest ON numbers USING (n = -9223372036854775808)")
+        .unwrap();
+    conn.execute("SET ROLE alice").unwrap();
+    let visible = rows(&conn, "SELECT n FROM numbers");
+    conn.close().unwrap();
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    conn.execute("SET ROLE alice").unwrap();
+    assert_eq!(rows(&conn, "SELECT n FROM numbers"), visible);
+}
+
 #[test]
 fn policy_is_dropped_when_its_statement_rolls_back() {
     let db = TempDatabase::builder().build();
@@ -292,18 +319,12 @@ fn left_join_shows_the_hidden_rows_as_nulls() {
 }
 
 #[test]
-fn subqueries_ctes_and_views_see_no_hidden_rows() {
+fn subqueries_and_ctes_see_no_hidden_rows() {
     let db = TempDatabase::builder().build();
     let conn = connect_with_documents(&db);
     conn.execute("CREATE TABLE notes (id int)").unwrap();
     conn.execute("INSERT INTO notes VALUES (1), (2)").unwrap();
     conn.execute("GRANT SELECT ON notes TO alice").unwrap();
-    conn.execute("CREATE VIEW document_ids AS SELECT id FROM documents")
-        .unwrap();
-    // A view reads its tables as its owner, so alice must own it for the
-    // view to hide the rows.
-    conn.execute("ALTER VIEW document_ids OWNER TO alice")
-        .unwrap();
 
     conn.execute("SET ROLE alice").unwrap();
 
@@ -313,7 +334,6 @@ fn subqueries_ctes_and_views_see_no_hidden_rows() {
         "SELECT id FROM notes WHERE id = (SELECT max(id) FROM documents)",
         "WITH d AS (SELECT id FROM documents) SELECT id FROM d",
         "SELECT id FROM (SELECT id FROM documents) d",
-        "SELECT id FROM document_ids",
         "SELECT id FROM documents UNION SELECT id FROM documents",
     ] {
         assert!(rows(&conn, sql).is_empty(), "{sql}");

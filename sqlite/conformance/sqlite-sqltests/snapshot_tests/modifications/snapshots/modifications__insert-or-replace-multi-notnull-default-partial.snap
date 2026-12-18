@@ -25,11 +25,11 @@ addr  opcode         p1  p2  p3  p4               p5  comment
   10  NotNull         4  13   0                    0  r[4]!=NULL -> goto 13
   11  Integer        42   4   0                    0  r[4]=42
   12  Affinity        4   1   0                    0  r[4..5] = D
-  13  HaltIfNull   1299   0   4  t_defaults.val    0
+  13  HaltIfNull   1299   0   4  t_defaults.val    0  ABORT
   14  NotNull         5  17   0                    0  r[5]!=NULL -> goto 17
   15  String8         0   5   0  unnamed           0  r[5]='unnamed'
   16  Affinity        5   1   0                    0  r[5..6] = B
-  17  HaltIfNull   1299   0   5  t_defaults.name   0
+  17  HaltIfNull   1299   0   5  t_defaults.name   0  ABORT
   18  Affinity        3   3   0                    0  r[3..6] = D, D, B
   19  NotExists       0  24   2                    0
   20  Copy            2   1   0                    0  r[1]=r[2]

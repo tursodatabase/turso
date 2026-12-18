@@ -159,16 +159,12 @@ expect error {
     cannot cast type oid to smallint
 }
 
-@compat-gap "type:numeric"
 test oid-refuses-cast-to-numeric {
     SELECT 5::oid::numeric;
 }
 @sqlstate 42846
 expect error {
     cannot cast type oid to numeric
-}
-expect @tursopg {
-    5.0
 }
 
 test oid-casts-to-text {

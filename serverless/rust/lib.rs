@@ -46,9 +46,11 @@
 //! # TLS
 //!
 //! HTTPS uses rustls. The `tls-aws-lc` feature (default) selects the aws-lc-rs
-//! crypto provider. To use ring, turn off the default features and enable
-//! `tls-ring`. If the application installs a process-level rustls
-//! `CryptoProvider`, that provider is used instead.
+//! crypto provider, which prefers the post-quantum X25519MLKEM768 key
+//! exchange. To use ring, turn off the default features and enable
+//! `tls-ring`. ring has no post-quantum key exchange. If the application
+//! installs a process-level rustls `CryptoProvider`, that provider is used
+//! instead.
 
 #[cfg(not(any(feature = "tls-aws-lc", feature = "tls-ring", target_arch = "wasm32")))]
 compile_error!("turso_serverless needs a TLS crypto provider: enable `tls-aws-lc` or `tls-ring`");

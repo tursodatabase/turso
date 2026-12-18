@@ -227,3 +227,169 @@ expect {
     1020|9999
     1030|9999
 }
+
+# A trigger counts immediate foreign key violations on the counter of the
+# statement that fires it. The trigger's child row has no parent until the
+# second row of the INSERT inserts it.
+@cross-check-integrity
+test trigger-child-without-parent-repaired-by-later-row {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(x REFERENCES p);
+    CREATE TRIGGER tr AFTER INSERT ON p WHEN new.id = 1 BEGIN
+        INSERT INTO c VALUES (2);
+    END;
+    INSERT INTO p VALUES (1), (2);
+    SELECT * FROM c;
+}
+expect {
+    2
+}
+
+# A single-row INSERT that fires an AFTER trigger counts a missing parent
+# instead of failing at once, because the trigger can insert the parent.
+@cross-check-integrity
+test trigger-inserts-parent-of-inserted-child {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(x REFERENCES p);
+    CREATE TRIGGER tr AFTER INSERT ON c BEGIN
+        INSERT OR IGNORE INTO p VALUES (new.x);
+    END;
+    INSERT INTO c VALUES (5);
+    SELECT * FROM p;
+}
+expect {
+    5
+}
+
+@cross-check-integrity
+test trigger-does-not-insert-parent-of-inserted-child {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(x REFERENCES p);
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr AFTER INSERT ON c BEGIN
+        INSERT INTO log VALUES (new.x);
+    END;
+    INSERT INTO c VALUES (5);
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+@cross-check-integrity
+test trigger-inserts-parent-of-updated-child {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(k INTEGER PRIMARY KEY, x REFERENCES p);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1, 1);
+    CREATE TRIGGER tr AFTER UPDATE ON c BEGIN
+        INSERT OR IGNORE INTO p VALUES (new.x);
+    END;
+    UPDATE c SET x = 9;
+    SELECT * FROM c;
+}
+expect {
+    1|9
+}
+
+# The BEFORE trigger inserts a child row of the row that the statement is
+# about to insert.
+@cross-check-integrity
+test before-trigger-inserts-child-of-inserted-parent {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(x REFERENCES p);
+    CREATE TRIGGER tr BEFORE INSERT ON p BEGIN
+        INSERT INTO c VALUES (new.id);
+    END;
+    INSERT INTO p VALUES (7);
+    SELECT * FROM c;
+}
+expect {
+    7
+}
+
+# The inserted parent row repairs the child rows that referenced its key
+# before it was inserted. The child row that its AFTER trigger inserts found
+# its parent and counted no violation, so it must not cancel the violation of
+# the other child row.
+@cross-check-integrity
+test after-trigger-child-does-not-cancel-other-violation {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(x REFERENCES p);
+    CREATE TRIGGER tr AFTER INSERT ON p BEGIN
+        INSERT INTO c VALUES (new.id), (new.id + 100);
+    END;
+    INSERT INTO p VALUES (1), (2);
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+@cross-check-integrity
+test after-trigger-child-does-not-cancel-other-deferred-violation {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(x REFERENCES p DEFERRABLE INITIALLY DEFERRED);
+    CREATE TRIGGER tr AFTER INSERT ON p BEGIN
+        INSERT INTO c VALUES (new.id), (new.id + 100);
+    END;
+    BEGIN;
+    INSERT INTO p VALUES (1);
+    COMMIT;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+# A trigger does not fire while it runs, also through a foreign key action.
+# The cascade of the DELETE in the body of c_ad runs the action that fires
+# c_ad, and this action deletes a row of c. c_ad does not fire for this row,
+# so the cascade stops after one level.
+@cross-check-integrity
+test fk-delete-cascade-does-not-fire-a-running-trigger {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, n);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id) ON DELETE CASCADE, n);
+    INSERT INTO p VALUES (1, 0), (2, 0), (3, 0);
+    INSERT INTO c VALUES (10, 1, 0), (20, 2, 0), (30, 3, 0);
+    CREATE TRIGGER c_ad AFTER DELETE ON c BEGIN
+        DELETE FROM p WHERE id = OLD.pid + 1;
+    END;
+    DELETE FROM p WHERE id = 1;
+    SELECT * FROM p ORDER BY id;
+    SELECT * FROM c ORDER BY id;
+}
+expect {
+    3|0
+    30|3|0
+}
+
+# The same with ON UPDATE CASCADE: the cascade of the UPDATE in the body of
+# c_au updates a row of c, and c_au does not fire for this row.
+@cross-check-integrity
+test fk-update-cascade-does-not-fire-a-running-trigger {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, n);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id) ON UPDATE CASCADE, n);
+    INSERT INTO p VALUES (1, 0), (2, 0), (3, 0);
+    INSERT INTO c VALUES (10, 1, 0), (20, 2, 0), (30, 3, 0);
+    CREATE TRIGGER c_au AFTER UPDATE ON c BEGIN
+        UPDATE p SET id = id + 100 WHERE id = OLD.pid + 1;
+    END;
+    UPDATE p SET id = 101 WHERE id = 1;
+    SELECT * FROM p ORDER BY id;
+    SELECT * FROM c ORDER BY id;
+}
+expect {
+    3|0
+    101|0
+    102|0
+    10|101|0
+    20|102|0
+    30|3|0
+}

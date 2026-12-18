@@ -36,6 +36,8 @@ The optional `OR` clause specifies how to handle constraint violations during th
 
 Conflict algorithms do not apply to foreign key violations. If a statement leaves a violation of an immediate foreign key, it fails with `FOREIGN KEY constraint failed` and its changes are undone. In autocommit mode, a violation of a deferred foreign key has the same result. Thus `FAIL` does not keep the changes of a statement that leaves one of these violations.
 
+Conflict algorithms also do not apply to other errors. For example, a STRICT column can refuse a value (`cannot store TEXT value in INTEGER column t.a`), also a value that a statement in a trigger stores. The statement then fails as with `ABORT`, whatever its conflict algorithm: `IGNORE` does not skip the row, and `ROLLBACK` does not end the transaction. In autocommit mode, the changes that the statement made before the error are not kept, also under `FAIL`. In an explicit transaction, these changes can stay, as in SQLite 3.50. For example, after `CREATE TABLE t(a INTEGER, b INTEGER) STRICT; INSERT INTO t VALUES (1, 1), (2, 2); BEGIN; UPDATE t SET b = CASE a WHEN 2 THEN 'x' ELSE 10 END;` the row `(1, 10)` stays changed. To undo such changes, roll back the transaction.
+
 ```sql
 UPDATE OR IGNORE employees
 SET department = 'Engineering'
@@ -95,6 +97,8 @@ WHERE inventory.product_id = order_items.product_id
 
 When the target table also appears in the `FROM` clause, it refers to a second instance of that table that can be used for self-joins.
 
+As in SQLite, an aggregate function in a `SET` expression of an `UPDATE ... FROM` aggregates over all the joined rows. This includes an aggregate in a subquery that names only columns of the target or of the `FROM` tables, such as `(SELECT max(u.v))`. The join then gives one row, so the statement updates at most one target row. Without `FROM`, such an aggregate is an error. The PostgreSQL frontend refuses an aggregate in `SET` also with `FROM`, as PostgreSQL does.
+
 ### WHERE Clause
 
 The `WHERE` clause restricts which rows are updated. Only rows where the expression evaluates to true are modified. If the `WHERE` clause is omitted, every row in the table is updated.
@@ -102,6 +106,8 @@ The `WHERE` clause restricts which rows are updated. Only rows where the express
 ### RETURNING Clause
 
 The `RETURNING` clause causes the `UPDATE` statement to return the new values of each modified row. The result columns can be expressions referencing the updated column values.
+
+If the table has an alias, `RETURNING` names the table by its table name, as in SQLite: after `UPDATE t AS x SET ...`, `RETURNING t.a` works and `RETURNING x.a` fails. The PostgreSQL frontend names the table by its alias, as PostgreSQL does: `RETURNING x.a` works and `RETURNING t.a` fails.
 
 ```sql
 UPDATE accounts

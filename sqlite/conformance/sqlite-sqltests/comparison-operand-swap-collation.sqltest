@@ -1,0 +1,105 @@
+@database :memory:
+
+# `x=y` and `y=x` are different expressions when both operands have a
+# collation: the left operand's collation wins. x is NOCASE and y is BINARY,
+# so x=y is true and y=x is false. Expected values come from SQLite 3.50.4.
+
+setup collation_table {
+    CREATE TABLE t(x TEXT COLLATE NOCASE, y TEXT);
+    INSERT INTO t VALUES('a', 'A');
+}
+
+@setup collation_table
+test swapped-eq-two-aggregates {
+    SELECT max(x = y), max(y = x) FROM t;
+}
+expect {
+    1|0
+}
+
+@setup collation_table
+test swapped-ne-two-aggregates {
+    SELECT min(x <> y), min(y <> x) FROM t;
+}
+expect {
+    0|1
+}
+
+@setup collation_table
+test swapped-eq-in-having {
+    SELECT x FROM t GROUP BY x HAVING max(x = y) = 1 AND max(y = x) = 0;
+}
+expect {
+    a
+}
+
+@setup collation_table
+test swapped-eq-in-group-by-function {
+    SELECT abs(y = x) FROM t GROUP BY abs(x = y);
+}
+expect {
+    0
+}
+
+@setup collation_table
+test swapped-eq-in-group-by {
+    SELECT y = x FROM t GROUP BY x = y;
+}
+expect {
+    0
+}
+
+@setup collation_table
+test swapped-eq-both-in-group-by {
+    SELECT x = y, y = x FROM t GROUP BY x = y, y = x;
+}
+expect {
+    1|0
+}
+
+@setup collation_table
+test swapped-eq-in-filter {
+    SELECT count(*) FILTER (WHERE x = y), count(*) FILTER (WHERE y = x) FROM t;
+}
+expect {
+    1|0
+}
+
+@setup collation_table
+test swapped-eq-in-window-call {
+    SELECT max(x = y) OVER (), max(y = x) OVER () FROM t;
+}
+expect {
+    1|0
+}
+
+@setup collation_table
+test swapped-eq-explicit-collate-both-sides {
+    SELECT max(y COLLATE BINARY = x COLLATE NOCASE), max(x COLLATE NOCASE = y COLLATE BINARY) FROM t;
+}
+expect {
+    0|1
+}
+
+# One operand has no collation, so the swap cannot change the result.
+@setup collation_table
+test swapped-eq-literal-operand {
+    SELECT max(x = 'A'), max('A' = x) FROM t;
+}
+expect {
+    1|1
+}
+
+# A partial index on `a=1` still serves a query that writes `1=a`.
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test partial-index-where-reversed-eq-literal {
+    CREATE TABLE p(a, b);
+    CREATE INDEX pi ON p(b) WHERE a = 1;
+    INSERT INTO p VALUES(1, 5), (2, 5);
+    EXPLAIN QUERY PLAN SELECT b FROM p WHERE 1 = a AND b = 5;
+    SELECT a, b FROM p WHERE 1 = a AND b = 5;
+}
+expect {
+    1|0|0|SEARCH p USING COVERING INDEX pi (b=?)
+    1|5
+}

@@ -464,7 +464,8 @@ mod subjournal_tests {
     /// | t_pidx   | partial unique index               | UNIQUE (from partial index)      |
     /// | child    | FKs                                | deferred FK violations           |
     ///
-    /// `PRAGMA cache_size=50` forces page spilling to exercise subjournal I/O.
+    /// Turso raises `PRAGMA cache_size=50` to its minimum of 200 pages, so the
+    /// pragma does not make Turso spill pages to the WAL.
     #[turso_macros::test]
     pub fn subjournal_differential_fuzz(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("subjournal_differential_fuzz");

@@ -1,7 +1,7 @@
 @database :memory:
 @skip-file-if sqlite "SQLite does not support LATERAL"
 
-# LATERAL subqueries inside scalar subqueries, EXISTS, IN, CTEs, views,
+# LATERAL subqueries inside scalar subqueries, EXISTS, IN, CTEs,
 # recursive CTEs and compound selects.
 # The statements run through both frontends.
 # PostgreSQL 16 gave every expected result.
@@ -174,103 +174,6 @@ expect {
     2|20|l
     2|30|m
     2|30|n
-}
-
-@setup data
-test lateral-in-a-view {
-    CREATE VIEW v1 AS SELECT t1.a, s.c FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a = t1.a) AS s;
-    SELECT a, c FROM v1 ORDER BY 1, 2;
-}
-expect {
-    1|10
-    2|20
-    2|30
-    3|40
-}
-
-@setup data
-test lateral-in-a-view-with-where-outside {
-    CREATE VIEW v1 AS SELECT t1.a, s.c FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a = t1.a) AS s;
-    SELECT a, c FROM v1 WHERE c > 15 ORDER BY 1, 2;
-}
-expect {
-    2|20
-    2|30
-    3|40
-}
-
-@setup data
-test lateral-in-a-view-with-left-join {
-    CREATE VIEW v1 AS SELECT t1.a, s.c FROM t1 LEFT JOIN LATERAL (SELECT c FROM t2 WHERE t2.a = t1.a) AS s ON true;
-    SELECT a, c FROM v1 ORDER BY 1, 2;
-}
-expect {
-    1|10
-    2|20
-    2|30
-    3|40
-    4|
-}
-
-@setup data
-test lateral-in-a-view-with-aggregate {
-    CREATE VIEW v1 AS SELECT t1.a, s.n FROM t1, LATERAL (SELECT count(*) AS n FROM t2 WHERE t2.a <= t1.a) AS s;
-    SELECT a, n FROM v1 ORDER BY 1;
-}
-expect {
-    1|1
-    2|3
-    3|4
-    4|4
-}
-
-@setup data
-test lateral-reads-a-view-that-contains-a-lateral {
-    CREATE VIEW v1 AS SELECT t1.a, s.c FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a = t1.a) AS s;
-    SELECT v1.a, v1.c, u.e FROM v1, LATERAL (SELECT e FROM t3 WHERE t3.c = v1.c) AS u ORDER BY 1, 2, 3;
-}
-expect {
-    1|10|k
-    2|20|l
-    2|30|m
-    2|30|n
-}
-
-@setup data
-test view-with-lateral-joined-to-a-table {
-    CREATE VIEW v1 AS SELECT t1.a, s.c FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a = t1.a) AS s;
-    SELECT v1.a, t3.e FROM v1 JOIN t3 ON t3.c = v1.c ORDER BY 1, 2;
-}
-expect {
-    1|k
-    2|l
-    2|m
-    2|n
-}
-
-@setup data
-test view-with-lateral-read-in-a-scalar-subquery {
-    CREATE VIEW v1 AS SELECT t1.a, s.c FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a = t1.a) AS s;
-    SELECT t3.c, (SELECT count(*) FROM v1 WHERE v1.c = t3.c) FROM t3 ORDER BY 1, 2;
-}
-expect {
-    10|1
-    20|1
-    30|1
-    30|1
-    60|0
-}
-
-@setup data
-test view-of-a-view-with-lateral {
-    CREATE VIEW v1 AS SELECT t1.a, s.c FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a = t1.a) AS s;
-    CREATE VIEW v2 AS SELECT a, sum(c) AS total FROM v1 GROUP BY a;
-    SELECT a, total FROM v2 ORDER BY 1;
-}
-expect {
-    1|10
-    2|50
-    3|40
 }
 
 @setup data

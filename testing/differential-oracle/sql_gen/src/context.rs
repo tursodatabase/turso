@@ -1,12 +1,13 @@
 //! Generation context with RNG and coverage.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use anarchist_readable_name_generator_lib::readable_name_custom;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
 use crate::ast::{Literal, Stmt};
+use crate::known_gap::KnownGap;
 use crate::schema::Table;
 use crate::trace::{Coverage, ExprKind, Origin, OriginPath, StmtKind};
 
@@ -29,10 +30,28 @@ pub struct TransactionState {
     /// Whether SAVEPOINT, not BEGIN, opened the transaction. Then releasing
     /// the outermost savepoint commits the transaction.
     opened_by_savepoint: bool,
-    /// The names of the open savepoints, outermost first.
-    savepoints: Vec<String>,
+    /// The open savepoints, outermost first.
+    savepoints: Vec<OpenSavepoint>,
     /// The number used in the next savepoint name, so that names are unique.
     next_savepoint_number: usize,
+    /// Whether `PRAGMA defer_foreign_keys` can be ON. The engines turn it off
+    /// when a transaction ends, and also after a statement in autocommit
+    /// mode, which this state does not see. So outside a transaction the
+    /// value can be ON when the engines have it OFF. In a transaction, only
+    /// a generated PRAGMA changes it. A COMMIT or RELEASE that fails leaves
+    /// the transaction and the pragma as they were, though `apply` took the
+    /// statement as the end of the transaction; [`Self::set_open`] then sets
+    /// the value to ON.
+    defers_foreign_keys: bool,
+}
+
+/// A savepoint that the transaction has open.
+#[derive(Debug, Clone)]
+pub(crate) struct OpenSavepoint {
+    pub(crate) name: String,
+    /// Whether `PRAGMA defer_foreign_keys` could be ON when the savepoint
+    /// started (see [`KnownGap::RollbackToRestoresPragmaDeferredViolationsInSqlite`]).
+    pub(crate) started_while_deferring: bool,
 }
 
 impl TransactionState {
@@ -40,8 +59,12 @@ impl TransactionState {
         self.open
     }
 
-    pub fn savepoints(&self) -> &[String] {
+    pub(crate) fn savepoints(&self) -> &[OpenSavepoint] {
         &self.savepoints
+    }
+
+    pub(crate) fn defers_foreign_keys(&self) -> bool {
+        self.defers_foreign_keys
     }
 
     /// A savepoint name that no earlier SAVEPOINT used.
@@ -61,8 +84,8 @@ impl TransactionState {
             Stmt::Commit | Stmt::Rollback(None) => self.close(),
             Stmt::Rollback(Some(name)) => {
                 // ROLLBACK TO keeps the named savepoint open and removes the
-                // newer ones.
-                if let Some(position) = self.savepoints.iter().rposition(|s| s == name) {
+                // newer ones. It does not change PRAGMA defer_foreign_keys.
+                if let Some(position) = self.savepoints.iter().rposition(|s| s.name == *name) {
                     self.savepoints.truncate(position + 1);
                 }
             }
@@ -71,16 +94,20 @@ impl TransactionState {
                     self.open = true;
                     self.opened_by_savepoint = true;
                 }
-                self.savepoints.push(name.clone());
+                self.savepoints.push(OpenSavepoint {
+                    name: name.clone(),
+                    started_while_deferring: self.defers_foreign_keys,
+                });
             }
             Stmt::Release(name) => {
-                if let Some(position) = self.savepoints.iter().rposition(|s| s == name) {
+                if let Some(position) = self.savepoints.iter().rposition(|s| s.name == *name) {
                     self.savepoints.truncate(position);
                 }
                 if self.savepoints.is_empty() && self.opened_by_savepoint {
                     self.close();
                 }
             }
+            Stmt::PragmaDeferForeignKeys(Some(on)) => self.defers_foreign_keys = *on,
             _ => {}
         }
     }
@@ -93,12 +120,19 @@ impl TransactionState {
         if !open {
             self.close();
         } else if !self.open {
+            // A COMMIT or RELEASE failed, for example on deferred foreign key
+            // violations. The engines kept the transaction, and the pragma
+            // can still be ON.
             self.open = true;
             self.opened_by_savepoint = false;
+            self.defers_foreign_keys = true;
         }
     }
 
     fn close(&mut self) {
+        if self.open {
+            self.defers_foreign_keys = false;
+        }
         self.open = false;
         self.opened_by_savepoint = false;
         self.savepoints.clear();
@@ -127,6 +161,18 @@ pub struct Context {
     /// last, at most `STORED_LITERALS_PER_COLUMN` per column. A condition that
     /// compares a column with one of them can match existing rows.
     stored_literals: HashMap<(String, String), VecDeque<Literal>>,
+    /// The qualified names of the tables that an INSERT in a generated
+    /// trigger body writes. Such a body keeps its column list when the table
+    /// is dropped and created again with other columns.
+    trigger_insert_targets: HashSet<String>,
+    /// The declared type name of each column, such as `smallint` or
+    /// `varchar(8)`, keyed by qualified table name and column name. The schema
+    /// keeps only the type family, so value generation reads the range or
+    /// length limit of a column from here.
+    column_type_names: HashMap<(String, String), String>,
+    /// How often avoiding each known gap changed what the generator wrote,
+    /// so that a run shows what each avoidance costs in coverage.
+    avoided_gaps: BTreeMap<KnownGap, usize>,
 }
 
 /// How many stored literals the context keeps for each column.
@@ -149,8 +195,11 @@ impl Context {
             table_scope: Vec::new(),
             alias_counter: 0,
             generated_correlated_subquery: false,
+            trigger_insert_targets: HashSet::new(),
             transaction: TransactionState::default(),
             stored_literals: HashMap::new(),
+            column_type_names: HashMap::new(),
+            avoided_gaps: BTreeMap::new(),
         }
     }
 
@@ -361,6 +410,30 @@ impl Context {
         std::mem::take(&mut self.coverage)
     }
 
+    /// Record that avoiding `gap` changed a choice of the generator: it
+    /// left out a candidate or replaced a value it had drawn. Recording does
+    /// not use the RNG.
+    pub fn record_avoided_gap(&mut self, gap: KnownGap) {
+        *self.avoided_gaps.entry(gap).or_default() += 1;
+    }
+
+    /// Remember that a generated trigger body inserts into `table`, a
+    /// qualified table name.
+    pub(crate) fn remember_trigger_insert_target(&mut self, table: String) {
+        self.trigger_insert_targets.insert(table);
+    }
+
+    /// Whether a generated trigger body inserts into `table`, a qualified
+    /// table name.
+    pub(crate) fn trigger_inserts_into(&self, table: &str) -> bool {
+        self.trigger_insert_targets.contains(table)
+    }
+
+    /// How often avoiding `gap` changed a choice of the generator.
+    pub fn avoided_gap_count(&self, gap: KnownGap) -> usize {
+        self.avoided_gaps.get(&gap).copied().unwrap_or(0)
+    }
+
     // RNG methods
 
     /// Generate a random boolean.
@@ -394,6 +467,49 @@ impl Context {
         }
         let index = self.gen_range(count);
         self.stored_literals[&key].get(index).cloned()
+    }
+
+    /// Record the declared type name of `column` of the table with qualified
+    /// name `table`. CREATE TABLE and ALTER TABLE ADD COLUMN call this, and so
+    /// can a caller that reads the types of an existing database.
+    pub fn set_column_type_name(&mut self, table: &str, column: &str, type_name: &str) {
+        self.column_type_names.insert(
+            (table.to_string(), column.to_string()),
+            type_name.to_string(),
+        );
+    }
+
+    /// The declared type name of `column` of the table with qualified name
+    /// `table`, if it is known.
+    pub fn column_type_name(&self, table: &str, column: &str) -> Option<&str> {
+        self.column_type_names
+            .get(&(table.to_string(), column.to_string()))
+            .map(String::as_str)
+    }
+
+    /// Move the recorded column type names of a renamed table.
+    pub fn rename_table_type_names(&mut self, old_table: &str, new_table: &str) {
+        let moved: Vec<((String, String), String)> = self
+            .column_type_names
+            .iter()
+            .filter(|((table, _), _)| table == old_table)
+            .map(|((_, column), type_name)| {
+                ((new_table.to_string(), column.clone()), type_name.clone())
+            })
+            .collect();
+        self.column_type_names
+            .retain(|(table, _), _| table != old_table);
+        self.column_type_names.extend(moved);
+    }
+
+    /// Move the recorded type name of a renamed column.
+    pub fn rename_column_type_name(&mut self, table: &str, old_column: &str, new_column: &str) {
+        if let Some(type_name) = self
+            .column_type_names
+            .remove(&(table.to_string(), old_column.to_string()))
+        {
+            self.set_column_type_name(table, new_column, &type_name);
+        }
     }
 
     /// Generate a random boolean with the given probability of being true.

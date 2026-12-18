@@ -17,14 +17,8 @@ use tempfile::NamedTempFile;
 use turso::{Builder, Connection, Database, Value};
 use turso_ast::{Cmd, Stmt};
 
-const TURSO_RUST_EXPERIMENTAL_FEATURES: &[&str] = &[
-    "attach",
-    "index_method",
-    "views",
-    "custom_types",
-    "vacuum",
-    "without_rowid",
-];
+const TURSO_RUST_EXPERIMENTAL_FEATURES: &[&str] =
+    &["attach", "index_method", "views", "vacuum", "without_rowid"];
 
 fn apply_turso_experimental_features(mut builder: Builder) -> Builder {
     for feature in TURSO_RUST_EXPERIMENTAL_FEATURES {
@@ -32,7 +26,6 @@ fn apply_turso_experimental_features(mut builder: Builder) -> Builder {
             "attach" => builder.experimental_attach(true),
             "index_method" => builder.experimental_index_method(true),
             "views" => builder.experimental_materialized_views(true),
-            "custom_types" => builder.experimental_custom_types(true),
             "vacuum" => builder.experimental_vacuum(true),
             "without_rowid" => builder.experimental_without_rowid(true),
             _ => unreachable!("unexpected sqltests Rust backend experimental feature"),
@@ -90,7 +83,6 @@ impl SqlBackend for RustBackend {
         HashSet::from_iter([
             Capability::Trigger,
             Capability::MaterializedViews,
-            Capability::CustomTypes,
             Capability::IndexMethod,
         ])
     }

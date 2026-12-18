@@ -10,15 +10,15 @@ use crate::schema::BTreeTable;
 use crate::sync::Arc;
 use crate::translate::collate::{first_collation, CollationSeq};
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::{expr_contains_nondeterministic_scalar_function, WalkControl};
+use crate::translate::expr::{expr_is_nondeterministic, WalkControl};
 use crate::translate::expr_context::ExprContext;
 use crate::translate::new_program_builder;
 use crate::translate::optimizer::optimize_plan;
-use crate::translate::optimizer::unnest::rewrite_correlated_subqueries;
+use crate::translate::optimizer::unnest::{rewrite_correlated_subqueries, UnnestMode};
 use crate::translate::plan::{
     Aggregate, JoinType, Plan, QueryDestination, SelectPlan, SubqueryState, TableReferences,
 };
-use crate::translate::planner::resolve_window_and_aggregate_functions;
+use crate::translate::planner::add_aggregate;
 use crate::translate::select::prepare_select_plan;
 use crate::util::walk_expr_with_subqueries;
 use crate::vdbe::affinity::Affinity;
@@ -93,7 +93,7 @@ fn validate_stream_expr(
                     return Ok(WalkControl::SkipChildren);
                 }
             }
-            ast::Expr::Variable(_) => {
+            ast::Expr::Parameter(_) => {
                 return Err(LimboError::ParseError(
                     "materialized views with bound parameters are not supported".to_string(),
                 ));
@@ -131,7 +131,7 @@ fn validate_stream_expr(
 /// Reject collected aggregates the maintenance codegen cannot invert.
 ///
 /// Aggregate recognition and deduplication use the planner's own collector
-/// ([`resolve_window_and_aggregate_functions`]); this is only the IVM gate on
+/// ([`add_aggregate`]); this is only the IVM gate on
 /// top of it.
 fn validate_supported_aggregate(agg: &Aggregate) -> Result<()> {
     if !agg.order_by().is_empty() {
@@ -222,6 +222,7 @@ fn synthesized_derived_table(
     columns: crate::alloc::Vec<crate::schema::Column>,
 ) -> BTreeTable {
     BTreeTable::new(
+        crate::schema::ident::SqliteIdentRules::get(),
         0,
         name.to_string(),
         crate::alloc::vec![],
@@ -623,9 +624,10 @@ fn hidden_count_aggregate(resolver: &Resolver) -> Result<Vec<Aggregate>> {
             filter_clause: None,
             over_clause: None,
         },
+        schema_expr: Default::default(),
     };
     let mut aggregates = Vec::new();
-    resolve_window_and_aggregate_functions(&count_star, resolver, &mut aggregates, None, &mut [])?;
+    add_aggregate(&mut aggregates, &count_star, resolver)?;
     Ok(aggregates)
 }
 
@@ -995,6 +997,7 @@ pub(crate) fn plan_view(
         new_program_builder(connection, StatementAllocationSite::ProgramBuilder, || {
             ProgramBuilder::new_for_subprogram(
                 QueryMode::Normal,
+                resolver.schema().ident_rules(),
                 None,
                 ProgramBuilderOpts::new(8, 32, 8),
                 connection.mvcc_enabled(),
@@ -1005,7 +1008,6 @@ pub(crate) fn plan_view(
         select.clone(),
         resolver,
         &mut planner_program,
-        &[],
         QueryDestination::ResultRows,
         connection,
     )?;
@@ -1067,7 +1069,7 @@ fn refuse_custom_types_in_select(plan: &SelectPlan, schema: &crate::schema::Sche
                 {
                     return Err(LimboError::ParseError(format!(
                         "materialized views over custom types are not supported: column {} of {} has type {}",
-                        column.name.as_deref().unwrap_or("?"),
+                        column.name.as_str(),
                         btree.name.as_str(),
                         column.ty_str
                     )));
@@ -1099,16 +1101,17 @@ fn refuse_custom_types_in_select(plan: &SelectPlan, schema: &crate::schema::Sche
     Ok(())
 }
 
-/// Turn every correlated subquery the regular planner can rewrite into a join
-/// (EXISTS and IN into semi joins, NOT EXISTS into anti joins, scalar
+/// Turn every correlated subquery that view maintenance can rewrite into a
+/// join (EXISTS and IN into semi joins, NOT EXISTS into anti joins, scalar
 /// aggregates into LEFT JOINs), in this plan and in every FROM-clause
-/// subquery.
+/// subquery. Fail when a correlated subquery is left.
 ///
 /// The regular optimizer chooses between a correlated subquery and its
 /// rewrite by cost. Maintenance cannot run a correlated subquery, and the
 /// view's plan is rebuilt whenever the schema changes, so the choice must not
 /// depend on cost: a new index could otherwise make an accepted view
-/// impossible to maintain.
+/// impossible to maintain. The view is refused here, before `optimize_plan`
+/// can make that choice.
 fn unnest_correlated_subqueries(plan: &mut Plan, resolver: &Resolver) -> Result<()> {
     match plan {
         Plan::Select(select) => unnest_select_subqueries(select, resolver),
@@ -1140,7 +1143,18 @@ fn unnest_select_subqueries(plan: &mut SelectPlan, resolver: &Resolver) -> Resul
             unnest_correlated_subqueries(&mut Arc::make_mut(subquery).plan, resolver)?;
         }
     }
-    rewrite_correlated_subqueries(plan, resolver)?;
+    // Incremental maintenance supports joins but not correlated subqueries, so
+    // it asks for every rewrite that view maintenance allows.
+    rewrite_correlated_subqueries(plan, resolver, UnnestMode::ViewMaintenance)?;
+    // `optimize_plan` must not see a correlated subquery. See
+    // [unnest_correlated_subqueries].
+    if plan
+        .non_from_clause_subqueries
+        .iter()
+        .any(|subquery| subquery.correlated)
+    {
+        return unsupported("subqueries");
+    }
     Ok(())
 }
 
@@ -1351,24 +1365,17 @@ fn validate_planned_node(
 }
 
 /// Whether `expr` can give a different value in a later statement than it gave
-/// when a row was added to the view: a non-deterministic function, or
-/// `CURRENT_DATE`, `CURRENT_TIME` or `CURRENT_TIMESTAMP`. Those literals are
-/// fixed within one statement, so the shared helper treats them as
-/// deterministic, but a view keeps its rows across statements.
+/// when a row was added to the view: a non-deterministic function,
+/// `CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP` or a keyword of the dialect.
+/// Those literals are fixed within one statement, so the shared helper
+/// treats them as deterministic, but a view keeps its rows across statements.
 fn changes_between_statements(expr: &ast::Expr, resolver: &Resolver) -> Result<bool> {
-    if expr_contains_nondeterministic_scalar_function(expr, resolver)? {
+    if expr_is_nondeterministic(expr, resolver)? {
         return Ok(true);
     }
     let mut found = false;
     crate::util::walk_expr_with_subqueries(expr, &mut |node| -> Result<WalkControl> {
-        if matches!(
-            node,
-            ast::Expr::Literal(
-                ast::Literal::CurrentDate
-                    | ast::Literal::CurrentTime
-                    | ast::Literal::CurrentTimestamp
-            )
-        ) {
+        if matches!(node, ast::Expr::Literal(literal) if literal.varies_between_statements()) {
             found = true;
         }
         Ok(WalkControl::Continue)
@@ -2025,6 +2032,7 @@ mod tests {
 
     fn test_table() -> Arc<BTreeTable> {
         Arc::new(BTreeTable::new(
+            crate::schema::ident::SqliteIdentRules::get(),
             1,
             "t".to_string(),
             crate::alloc::vec![],
@@ -2053,6 +2061,7 @@ mod tests {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         }
     }
 
@@ -2072,6 +2081,7 @@ mod tests {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         }
     }
 

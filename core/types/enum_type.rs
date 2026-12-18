@@ -1,8 +1,10 @@
 //! Enum types: a label for each integer a column stores, sorted in the order
 //! the labels are given.
 
+use super::TextOutput;
 use crate::ast;
-use crate::{LimboError, Result};
+use crate::{LimboError, Numeric, Result, Value};
+use std::sync::Arc;
 
 /// A label of an enum type and the integer a column stores for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,8 +154,8 @@ pub fn enum_identity_of(name: &str, values: &[EnumValue]) -> u64 {
     hasher.finish()
 }
 
-/// The ENCODE of an enum type: the id of the label, or an error for a text
-/// that is not a label. `type_name` is the name of the type without quotes.
+/// The ENCODE of an enum type: the id of a label, the id of a value that is
+/// stored already, or an error for any other value. `type_name` is the name of the type without quotes.
 pub(crate) fn enum_encode(type_name: &str, values: &[EnumValue]) -> ast::Expr {
     let invalid = ast::Expr::FunctionCall {
         name: ast::Name::exact("enum_invalid_label".to_string()),
@@ -165,33 +167,32 @@ pub(crate) fn enum_encode(type_name: &str, values: &[EnumValue]) -> ast::Expr {
             filter_clause: None,
             over_clause: None,
         },
+        schema_expr: Default::default(),
     };
-    case_of_value(
-        values
-            .iter()
-            .map(|v| (string_literal(&v.label), integer_literal(v.id))),
-        invalid,
-    )
+    let labels = values
+        .iter()
+        .map(|v| (string_literal(&v.label), integer_literal(v.id)));
+    let ids = values
+        .iter()
+        .map(|v| (integer_literal(v.id), integer_literal(v.id)));
+    case_of_value(labels.chain(ids), invalid)
 }
 
-/// The DECODE of an enum type: the label of the id.
-pub(crate) fn enum_decode(values: &[EnumValue]) -> ast::Expr {
-    if values.is_empty() {
-        return ast::Expr::Cast {
-            expr: Box::new(value()),
-            type_name: Some(ast::Type {
-                name: "text".to_string(),
-                size: None,
-                array_dimensions: 0,
-            }),
+/// The OUTPUT of an enum type: the label of an id.
+pub(crate) fn enum_output(values: &[EnumValue]) -> TextOutput {
+    let values: Arc<[EnumValue]> = values.into();
+    TextOutput::new(move |value| {
+        let label = match value {
+            Value::Numeric(Numeric::Integer(id)) => values
+                .iter()
+                .find(|candidate| candidate.id == *id)
+                .map(|candidate| candidate.label.clone()),
+            _ => None,
         };
-    }
-    case_of_value(
-        values
-            .iter()
-            .map(|v| (integer_literal(v.id), string_literal(&v.label))),
-        ast::Expr::Literal(ast::Literal::Null),
-    )
+        label.ok_or_else(|| {
+            LimboError::InternalError(format!("the value {value} is not the id of an enum label"))
+        })
+    })
 }
 
 fn case_of_value(
@@ -228,5 +229,28 @@ fn integer_literal(id: i64) -> ast::Expr {
         ast::Expr::Unary(ast::UnaryOperator::Negative, Box::new(digits))
     } else {
         digits
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_enum_output_writes_the_label_of_an_id() {
+        let output = enum_output(&std::vec![
+            EnumValue {
+                id: 30,
+                label: "sad".to_string(),
+            },
+            EnumValue {
+                id: 10,
+                label: "ok".to_string(),
+            },
+        ]);
+        assert_eq!(output.write(&Value::from_i64(10)).unwrap(), "ok");
+        assert_eq!(output.write(&Value::from_i64(30)).unwrap(), "sad");
+        assert!(output.write(&Value::from_i64(20)).is_err());
+        assert!(output.write(&Value::build_text("ok")).is_err());
     }
 }

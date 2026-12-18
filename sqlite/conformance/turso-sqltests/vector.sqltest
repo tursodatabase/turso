@@ -131,9 +131,10 @@ test vector-insert-double-quotes {
     );
     INSERT INTO vector_test (id, format, vec_data)
     VALUES (2, 'Bracketed_comma_separated', vector("[4.000000,5.000000,6.000000]"));
+    SELECT id, format, vector_extract(vec_data) from vector_test;
 }
-expect error {
-    .*no such column: \[4.000000,5.000000,6.000000\]
+expect {
+    2|Bracketed_comma_separated|[4,5,6]
 }
 
 test vector1bit-basic {
@@ -292,7 +293,9 @@ expect {
     [1,0,0]
 }
 
-# A correlated subquery runs a new index search for each outer row.
+# A correlated subquery runs a new index search for each outer row. The
+# ORDER BY reads the outer column through a result column, because SQLite does
+# not let the ORDER BY of a subquery name a column of an outer query.
 @requires index_method "uses CREATE INDEX ... USING"
 test vector-index-correlated-subquery {
     CREATE TABLE t(id INTEGER PRIMARY KEY, e BLOB);
@@ -306,7 +309,7 @@ test vector-index-correlated-subquery {
         (1, vector32_sparse('[1,0,0]')),
         (2, vector32_sparse('[0,1,0]')),
         (3, vector32_sparse('[0,0,1]'));
-    SELECT k, (SELECT id FROM t ORDER BY vector_distance_jaccard(t.e, q.v) LIMIT 1) FROM q;
+    SELECT k, (SELECT id FROM (SELECT id, vector_distance_jaccard(t.e, q.v) AS d FROM t ORDER BY d LIMIT 1)) FROM q;
 }
 expect {
     1|1

@@ -18,8 +18,9 @@ workspace = true
 [features]
 default = ["tls-aws-lc"]
 # Crypto provider for HTTPS. If both are on, aws-lc-rs is used. To use ring
-# only, turn off the default features.
-tls-aws-lc = ["reqwest/rustls-no-provider", "rustls/aws_lc_rs"]
+# only, turn off the default features. aws-lc-rs sends an X25519MLKEM768 key
+# share first. ring has no post-quantum key exchange.
+tls-aws-lc = ["reqwest/rustls-no-provider", "rustls/aws_lc_rs", "rustls/prefer-post-quantum"]
 tls-ring = ["reqwest/rustls-no-provider", "rustls/ring"]
 
 [dependencies]

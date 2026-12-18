@@ -2092,3 +2092,18 @@ expect {
     5|5
     3|8
 }
+
+# The initial and the recursive query read the same MATERIALIZED CTE of the
+# WITH clause of the body, so random() in it is computed once.
+test recursive-cte-arms-share-materialized-cte-of-body {
+    WITH RECURSIVE r(n) AS (
+        WITH c AS MATERIALIZED (SELECT abs(random()) % 1000 AS v)
+        SELECT v FROM c
+        UNION ALL
+        SELECT n + 1 FROM r WHERE n < (SELECT v FROM c) + 2
+    )
+    SELECT count(*) FROM r;
+}
+expect {
+    3
+}

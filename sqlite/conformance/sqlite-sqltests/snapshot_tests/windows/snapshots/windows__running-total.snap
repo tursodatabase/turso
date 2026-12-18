@@ -176,7 +176,7 @@ addr  opcode           p1   p2   p3  p4                     p5  comment
  144    AggValue        0   51   52  sum                     0  accum=r[51] dest=r[52]
  145    ColumnRange     8    1   53  2                       0  r[53..54]=ephemeral(buffer_table_window_0).sale_id..emp_id
  146    Column          8    0   55                          0  r[55]=ephemeral(buffer_table_window_0).sale_date
- 147    ColumnRange     8    3   56  2                       0  r[56..57]=ephemeral(buffer_table_window_0).amount..column 4
+ 147    ColumnRange     8    3   56  2                       0  r[56..57]=ephemeral(buffer_table_window_0).amount..column5
  148    Gosub          64  183    0                          0
  149    Delete          8    0    0  buffer_table_window_0   0
  150    Next            8  152    0                          0
@@ -199,7 +199,7 @@ addr  opcode           p1   p2   p3  p4                     p5  comment
  167  AggValue          0   51   52  sum                     0  accum=r[51] dest=r[52]
  168  ColumnRange       8    1   53  2                       0  r[53..54]=ephemeral(buffer_table_window_0).sale_id..emp_id
  169  Column            8    0   55                          0  r[55]=ephemeral(buffer_table_window_0).sale_date
- 170  ColumnRange       8    3   56  2                       0  r[56..57]=ephemeral(buffer_table_window_0).amount..column 4
+ 170  ColumnRange       8    3   56  2                       0  r[56..57]=ephemeral(buffer_table_window_0).amount..column5
  171  Gosub            64  183    0                          0
  172  Delete            8    0    0  buffer_table_window_0   0
  173  Next              8  175    0                          0

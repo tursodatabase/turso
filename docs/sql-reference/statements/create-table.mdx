@@ -145,6 +145,8 @@ CREATE TABLE accounts (
 );
 ```
 
+In the PostgreSQL frontend, a `UNIQUE` or `PRIMARY KEY` constraint, of a column or of the table, cannot have a `json` column or a column of a domain over `json`: the statement fails with SQLSTATE `42704`, as in PostgreSQL, because `json` has no default B-tree operator class.
+
 ### DEFAULT
 
 Specifies a default value for the column when an INSERT statement does not provide one.
@@ -172,6 +174,8 @@ The default expression can be:
 ### CHECK
 
 Defines a boolean expression that must evaluate to true (or NULL) for every row in the table. The expression can reference any column in the same row.
+
+In the PostgreSQL frontend, the expression must be `boolean`, as in PostgreSQL: an expression such as a `text`, `integer`, array or enum column, a column of a domain over such a type, or a `CASE` of string constants, fails with SQLSTATE `42804`. Each argument of `NOT`, `AND` and `OR` in the expression must be `boolean` too. A string constant that is the whole expression, or an argument of `NOT`, `AND` or `OR`, must be a boolean: `CHECK ('abc')` fails with SQLSTATE `22P02`. A string constant that is a boolean, such as `CHECK ('t')`, is not supported (SQLSTATE `0A000`): write `true` or `false` instead.
 
 ```sql
 CREATE TABLE employees (
@@ -268,6 +272,8 @@ CREATE TABLE assignments (
 );
 ```
 
+In the PostgreSQL frontend, a `UNIQUE` constraint that names a column twice fails with SQLSTATE `42701`, as in PostgreSQL.
+
 ### Sort Order and NULL Placement in Table Constraints
 
 <Info>
@@ -319,8 +325,14 @@ CREATE TABLE reservations (
 Foreign key constraints enforce referential integrity between tables. They ensure that values in the child table correspond to existing values in the parent table.
 
 <Info>
-Foreign key enforcement is off by default. Enable it with `PRAGMA foreign_keys = ON;` before performing operations that should be checked.
+In the SQLite frontend, foreign key enforcement is off by default. Enable it with `PRAGMA foreign_keys = ON;` before performing operations that should be checked. The PostgreSQL frontend checks foreign keys by default, as PostgreSQL does.
 </Info>
+
+The PostgreSQL frontend rejects a `CREATE TABLE` with a foreign key that references a table or column that does not exist, a view, a sequence, an index, a system catalog, the same column twice, columns that have no PRIMARY KEY or UNIQUE constraint, or a different number of columns than the foreign key has, as PostgreSQL does. It reports these errors in the same order as PostgreSQL, so a missing table is reported before a wrong number of columns. It also rejects a foreign key whose columns have types that PostgreSQL cannot compare with the types of the columns that the key references, such as a `text` column that references an `integer` column, or a column of an enum type that references a column of another enum type: the statement fails with SQLSTATE `42804`, as in PostgreSQL. Types that PostgreSQL can compare are accepted: an `integer` column can reference a `bigint` column and the reverse, an `integer` column can reference a `numeric` column but a `numeric` column cannot reference an `integer` column, and `varchar` and `text`, or `date` and `timestamp`, can reference each other. A domain is compared as its base type, except a domain over an enum, which PostgreSQL does not accept as that enum. An array of a domain is a type of its own: it is not compared as an array of the base type, so it can reference only a column of the same array type.
+
+When foreign key checks are on, the PostgreSQL frontend compares a child key with a parent key as PostgreSQL does. A `date` key and a `timestamp` or `timestamptz` key compare as the timestamp at midnight of the date. Thus the `date` child key `2024-01-01` references the `timestamp` parent key `2024-01-01 00:00:00`, but not the parent key `2024-01-01 12:00:00`. When the operator class of the parent key has no `=` operator for the type of the child key, the child key is first cast to the type of the operator class, as in PostgreSQL. Thus a `char(5)` child key loses the spaces at its end, so the child key `'ab'` references the `text` parent key `'ab'`, and a `numeric` child key is rounded to `float8` before it is compared with a `float8` parent key. As in PostgreSQL, a search for the child rows of such a key cannot use an index on the child key, so a `DELETE` or `UPDATE` of a parent key reads all rows of the child table.
+
+PostgreSQL checks the key of a child row that an `UPDATE` writes only when the key changes, or when the current transaction inserted the row. Turso does not record which transaction inserted a row. So in the PostgreSQL frontend, an `UPDATE` that writes the same key to a child row without a parent row fails with SQLSTATE `0A000` (feature not supported), where PostgreSQL can accept it. Examples are `UPDATE c SET k = k` on such a row, and an `ON UPDATE CASCADE` that moves a `timestamp` parent key from midnight to another time of the same day, which writes the same key to each `date` child row. An `ON DELETE SET DEFAULT` or `ON UPDATE SET DEFAULT` action is an exception: as in PostgreSQL, a default that equals the removed parent key fails with SQLSTATE `23503`. A key whose parent row an earlier change of the same statement removed, or that an earlier action of the same statement wrote, is an exception too, unless the action of that key itself writes the row, as in the `ON UPDATE CASCADE` example. Such a key is checked as PostgreSQL checks it: the statement fails with SQLSTATE `23503` if the key has no parent row at the end of the statement, and succeeds if a later row gives the key a parent. An example is `UPDATE t SET id = id + 10` on a table `t` whose rows reference other rows of `t`.
 
 #### Syntax
 
@@ -350,6 +362,12 @@ The `ON DELETE` and `ON UPDATE` clauses specify what happens to child rows when 
 | `CASCADE` | Deletes or updates all child rows that reference the parent row |
 | `SET NULL` | Sets the foreign key columns in child rows to NULL |
 | `SET DEFAULT` | Sets the foreign key columns in child rows to their default values |
+
+When several foreign keys reference a row that a statement deletes, they apply to the row one after the other, in the same order as in SQLite: the keys of the table that was created last come first, and within a table the key that was declared last comes first. `ON DELETE RESTRICT` is one step in this order. It fails the statement only if a child row still references the deleted row when its turn comes, so an `ON DELETE CASCADE` or `ON DELETE SET NULL` of a key that comes before it can remove the reference first.
+
+The `ON UPDATE` actions run in the same order when a statement changes the parent key, and `ON UPDATE RESTRICT` is one step in it: it fails the statement only if a child row still references the old key when its turn comes.
+
+Within a table, the keys of `REFERENCES` clauses come in the order of their columns, and the `FOREIGN KEY` table constraints come after them. A column that `ALTER TABLE ... ADD COLUMN` adds with a `REFERENCES` clause is the last column, so its key comes after the keys of the other columns and before the table constraints.
 
 ```sql
 CREATE TABLE departments (
@@ -399,20 +417,6 @@ Every column in a STRICT table must have an explicit type declaration.
 CREATE TABLE bad (
     id INTEGER PRIMARY KEY,
     data  -- error: missing type
-) STRICT;
-```
-
-<Info>
-**Turso Extension**: STRICT tables also support custom types defined with [CREATE TYPE](/docs/sql-reference/statements/create-type) and [array types](/docs/sql-reference/data-types#array-types). Custom types extend the type system with user-defined encoding, decoding, validation, and operator overloading. Array columns are declared by appending `[]` to a base type.
-</Info>
-
-```sql
-CREATE TABLE events (
-    id uuid PRIMARY KEY,
-    name varchar(100) NOT NULL,
-    event_date date,
-    is_active boolean DEFAULT 1,
-    tags TEXT[]
 ) STRICT;
 ```
 
@@ -514,5 +518,4 @@ CREATE TABLE IF NOT EXISTS sessions (
 - [DROP TABLE](/docs/sql-reference/statements/drop-table) for removing tables
 - [Data Types](/docs/sql-reference/data-types) for type affinity and STRICT table types
 - [CREATE INDEX](/docs/sql-reference/statements/create-index) for indexing table columns
-- [CREATE TYPE](/docs/sql-reference/statements/create-type) for custom types in STRICT tables
 - [INSERT](/docs/sql-reference/statements/insert) for adding rows to a table

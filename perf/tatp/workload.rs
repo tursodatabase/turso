@@ -1,5 +1,5 @@
-//! The TATP workload, as `upstream/doc/TATP_Description.pdf` and the
-//! reference implementation in `upstream/source/src/` define it: the
+//! The TATP workload, as `doc/TATP_Description.pdf` and the reference
+//! implementation in `source/src/` of the TATP Benchmark Suite define it: the
 //! schema, the rows that populate it, the seven transactions and the keys
 //! they look up. Nothing here touches a database; the engines turn what this
 //! module generates into statements.
@@ -7,7 +7,7 @@
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
-/// `upstream/bin/targetDBSchema.sql` without its `DROP TABLE`s and the
+/// The suite's `bin/targetDBSchema.sql` without its `DROP TABLE`s and the
 /// `tps` table, which no transaction uses.
 pub const SCHEMA: &str = "
 CREATE TABLE subscriber
@@ -42,8 +42,8 @@ pub const INSERT_ACCESS_INFO: &str = "INSERT INTO access_info VALUES (?, ?, ?, ?
 pub const INSERT_SPECIAL_FACILITY: &str = "INSERT INTO special_facility VALUES (?, ?, ?, ?, ?, ?)";
 pub const INSERT_CALL_FORWARDING: &str = "INSERT INTO call_forwarding VALUES (?, ?, ?, ?, ?)";
 
-/// The statements of the seven transactions, from
-/// `upstream/bin/tr_mix_generic.sql`, with the reference's placeholders
+/// The statements of the seven transactions, from the suite's
+/// `bin/tr_mix_generic.sql`, with the reference's placeholders
 /// turned into parameters.
 pub const GET_SUBSCRIBER_DATA: &str = "SELECT s_id, sub_nbr,
     bit_1, bit_2, bit_3, bit_4, bit_5, bit_6, bit_7, bit_8, bit_9, bit_10,
@@ -67,8 +67,8 @@ pub const SPECIAL_FACILITY_TYPES: &str = "SELECT sf_type FROM special_facility W
 pub const DELETE_CALL_FORWARDING: &str =
     "DELETE FROM call_forwarding WHERE s_id = ? AND sf_type = ? AND start_time = ?";
 
-/// Subscribers inserted per transaction while populating, as in
-/// `upstream/tdf/example.tdf`.
+/// Subscribers inserted per transaction while populating, as in the
+/// suite's `tdf/example.tdf`.
 pub const POPULATION_COMMIT_BLOCK: u64 = 2000;
 
 #[derive(Debug, Clone)]
@@ -84,8 +84,8 @@ pub enum Table {
     CallForwarding,
 }
 
-/// Generates the initial rows the way `populateDatabase` in
-/// `upstream/source/src/targetdb.c` does: subscribers in a shuffled order,
+/// Generates the initial rows the way `populateDatabase` in the
+/// suite's `source/src/targetdb.c` does: subscribers in a shuffled order,
 /// each followed by its 1 to 4 access_info rows, its 1 to 4
 /// special_facility rows and, under each of those, 0 to 3 call_forwarding
 /// rows.
@@ -312,8 +312,8 @@ impl Txn {
 pub enum Mix {
     /// 80% reads and 20% writes: the mix TATP results are quoted for.
     Standard,
-    /// Only the three read transactions, `read_mix` in
-    /// `upstream/tdf/example.tdf`.
+    /// Only the three read transactions, `read_mix` in the
+    /// suite's `tdf/example.tdf`.
     Read,
 }
 

@@ -10,6 +10,9 @@ pub trait LogicalClock: Send + Sync {
     /// before any other caller can observe a timestamp.
     fn get_timestamp<F: FnOnce(u64)>(&self, f: F) -> u64;
     fn reset(&self, ts: u64);
+    /// Spec helper: the timestamp that the next `get_timestamp` call returns.
+    #[cfg(anodized_panic)]
+    fn peek(&self) -> u64;
 }
 
 /// A mutex-guarded clock for concurrent MVCC use.
@@ -105,5 +108,10 @@ impl LogicalClock for MvccClock {
 
     fn reset(&self, ts: u64) {
         *self.inner.lock() = ts;
+    }
+
+    #[cfg(anodized_panic)]
+    fn peek(&self) -> u64 {
+        *self.inner.lock()
     }
 }

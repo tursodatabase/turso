@@ -2,6 +2,7 @@ use super::*;
 use crate::alloc::TursoIteratorExt;
 use crate::function::AggFunc;
 use crate::schema::ident::Ident;
+use crate::translate::emitter::delete::indexes_written_by_delete;
 use crate::translate::expr_context::ExprContext;
 
 pub fn init_distinct(
@@ -25,7 +26,7 @@ pub fn init_distinct(
 /// join order).
 pub struct InitLoop;
 impl InitLoop {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn emit<'a>(
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx<'a>,
@@ -47,10 +48,9 @@ impl InitLoop {
             "meta_right_joins length must match tables length"
         );
 
-        if matches!(
-            &mode,
-            OperationMode::INSERT | OperationMode::UPDATE { .. } | OperationMode::DELETE
-        ) {
+        // A DELETE prepares its own CDC cursor in emit_row_loop_delete, because a
+        // RowSet DELETE can skip InitLoop.
+        if matches!(&mode, OperationMode::INSERT | OperationMode::UPDATE { .. }) {
             turso_assert_eq!(tables.joined_tables().len(), 1);
             let changed_table = match mode {
                 OperationMode::UPDATE(UpdateRowSource::PrebuiltEphemeralTable {
@@ -63,7 +63,7 @@ impl InitLoop {
                 program,
                 t_ctx.resolver.schema(),
                 changed_table.namespace.database_id,
-                Some(&changed_table.table.legacy_name()),
+                Some(&changed_table.table.legacy_name_ref()),
             )?;
             if let Some((cdc_cursor_id, _)) = prepared {
                 t_ctx.cdc_cursor_id = Some(cdc_cursor_id);
@@ -130,10 +130,7 @@ impl InitLoop {
                 continue;
             }
             // Ensure non-main databases have a Transaction instruction for read access.
-            let schema_cookie = t_ctx
-                .resolver
-                .with_schema(table.namespace.database_id, |s| s.schema_version);
-            program.begin_read_on_database(table.namespace.database_id, schema_cookie)?;
+            program.begin_read_on_database(table.namespace.database_id, &t_ctx.resolver)?;
             // Initialize bookkeeping for OUTER JOIN
             if let Some(join_info) = table.join_info.as_ref() {
                 if join_info.keeps_left_rows() {
@@ -206,19 +203,22 @@ impl InitLoop {
                                 db: table.namespace.database_id,
                             });
                         }
-                        // For delete, we need to open all the other indexes too for writing
-                        let indices: Vec<_> =
-                            t_ctx
-                                .resolver
-                                .with_schema(table.namespace.database_id, |s| {
-                                    s.get_indices(table.namespace.id, table.table.name())
-                                        .cloned()
-                                        .collect()
-                                });
+
+                        // Open for writing the other indexes that the DELETE
+                        // writes.
+                        let indices = indexes_written_by_delete(
+                            program,
+                            &t_ctx.resolver,
+                            table.namespace,
+                            table.table.name(),
+                        );
+
                         for index in &indices {
-                            if table.op.index().is_some_and(|table_index| {
-                                table_index.name.eq_ignore_ascii_case(index.name.as_str())
-                            }) {
+                            if table
+                                .op
+                                .index()
+                                .is_some_and(|table_index| table_index.name.is(index.name.as_str()))
+                            {
                                 continue;
                             }
                             let cursor_id = program.alloc_cursor_index(
@@ -335,7 +335,7 @@ impl InitLoop {
                                         });
                                 for index in &indices {
                                     if table.op.index().is_some_and(|table_index| {
-                                        table_index.name.eq_ignore_ascii_case(index.name.as_str())
+                                        table_index.name.is(index.name.as_str())
                                     }) {
                                         continue;
                                     }
@@ -438,9 +438,11 @@ impl InitLoop {
                                         .collect()
                                 });
                         for index in &indices {
-                            if table.op.index().is_some_and(|table_index| {
-                                table_index.name.eq_ignore_ascii_case(index.name.as_str())
-                            }) {
+                            if table
+                                .op
+                                .index()
+                                .is_some_and(|table_index| table_index.name.is(index.name.as_str()))
+                            {
                                 continue;
                             }
                             let cursor_id = program.alloc_cursor_index(
@@ -592,18 +594,15 @@ fn right_join_metadata(
             .iter()
             .enumerate()
             .map(|(key_position, &column_position)| {
-                let name = table.table.columns()[column_position]
-                    .name
-                    .clone()
-                    .unwrap_or_default();
-                IndexColumn::new(&name, key_position, CollationSeq::BINARY)
+                let name = &table.table.columns()[column_position].name;
+                IndexColumn::new(name, key_position, CollationSeq::BINARY)
             })
             .try_collect::<crate::alloc::Vec<_>>()?,
         None => crate::alloc::vec![IndexColumn::new("rowid", 0, CollationSeq::BINARY)],
     };
     let key_len = key_columns.len();
     let matched_rows_index = Arc::new(Index {
-        name: Ident::new(format!(
+        name: Ident::internal(format!(
             "right_join_matches_{}",
             usize::from(table.internal_id)
         )),
@@ -614,9 +613,11 @@ fn right_join_metadata(
         ephemeral: true,
         has_rowid: false,
         where_clause: None,
+        prefilter: None,
         index_method: None,
         on_conflict: None,
         constraint_name: None,
+        bound: None,
     });
     Ok(RightJoinMetadata {
         matched_rows_cursor_id: program.alloc_cursor_id(CursorType::BTreeIndex(matched_rows_index)),
@@ -703,7 +704,7 @@ fn emit_percentile_fraction_check(
         constraint_info: None,
         err_code: crate::error::SQLITE_ERROR,
         description: "percentile value is not between 0 and 1".to_string(),
-        on_error: None,
+        on_error: crate::vdbe::insn::HaltAction::ABORT,
         description_reg: None,
     });
     program.preassign_label_to_next_insn(done);

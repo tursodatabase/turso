@@ -1,0 +1,41 @@
+# Known tursopg gaps against PostgreSQL: || with an array
+#
+# Each test with a `@compat-gap "<kind>:<object>"` label records a known
+# difference: its default `expect` block is PostgreSQL 18's answer and its
+# `expect @tursopg` block is tursopg's current wrong answer. When tursopg
+# gives the PostgreSQL answer, the tursopg run fails with "gap fixed": then
+# delete only `@compat-gap` and the `expect @tursopg` block, and keep the
+# test.
+
+@database :memory:
+
+test array-concatenation-with-an-element-literal {
+    SELECT ARRAY['a','b']::text[] || 'c';
+}
+@sqlstate 22P02
+expect error {
+    malformed array literal: "c"
+}
+
+test element-literal-concatenation-with-an-array {
+    SELECT 'c' || ARRAY['a','b']::text[];
+}
+@sqlstate 22P02
+expect error {
+    malformed array literal: "c"
+}
+
+test integer-array-concatenation-with-an-element-literal {
+    SELECT ARRAY[1,2]::int4[] || '3';
+}
+@sqlstate 22P02
+expect error {
+    malformed array literal: "3"
+}
+
+test array-concatenation-with-a-null-element {
+    SELECT ARRAY['a','b']::text[] || NULL::text;
+}
+expect {
+    {a,b,NULL}
+}

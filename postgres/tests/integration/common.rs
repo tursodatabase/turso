@@ -29,8 +29,6 @@ pub struct TempDatabase {
     pub db: Arc<Database>,
 }
 
-unsafe impl Send for TempDatabase {}
-
 #[derive(Debug, Default, Clone)]
 pub struct TempDatabaseBuilder {
     db_name: Option<String>,
@@ -43,15 +41,8 @@ struct TestIo {
     io: Arc<dyn IO>,
 }
 
-impl Clock for TestIo {
-    fn current_time_monotonic(&self) -> turso_core::MonotonicInstant {
-        self.io.current_time_monotonic()
-    }
-
-    fn current_time_wall_clock(&self) -> turso_core::WallClockInstant {
-        self.io.current_time_wall_clock()
-    }
-}
+#[turso_macros::delegate(to = *self.io)]
+impl Clock for TestIo {}
 
 impl IO for TestIo {
     fn sleep(&self, _duration: std::time::Duration) {}

@@ -1,6 +1,6 @@
 /// Computes and returns the soundex representation of a given string.
 /// https://en.wikipedia.org/wiki/Soundex
-pub fn soundex(input: Option<&str>) -> Option<String> {
+pub(crate) fn soundex(input: Option<&str>) -> Option<String> {
     if let Some(input_str) = input {
         if input_str.is_empty() {
             return Some("".to_string());
