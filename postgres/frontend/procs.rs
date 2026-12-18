@@ -522,6 +522,37 @@ pub(crate) fn is_internal_name(name: &str) -> bool {
     !procs_with_source(name).is_empty() && !NAMES.contains(name)
 }
 
+/// Whether PostgreSQL has a function `name` in pg_catalog and tursopg has no
+/// function of that name, with any arguments.
+pub(crate) fn is_only_in_postgres(name: &str) -> bool {
+    static NAMES: LazyLock<std::collections::HashSet<&'static str>> = LazyLock::new(|| {
+        turso_pg_catalog::PG_PROC
+            .iter()
+            .filter(|row| row.pronamespace == turso_pg_catalog::PG_CATALOG_NAMESPACE)
+            .map(|row| row.proname)
+            .collect()
+    });
+    NAMES.contains(name)
+        && procs_named(name).is_empty()
+        && !crate::function_choice::engine_has_function_named(name)
+        && !is_registered_by_frontend(name)
+}
+
+/// Whether the frontend registers a function `name` with the engine.
+fn is_registered_by_frontend(name: &str) -> bool {
+    static NAMES: LazyLock<std::collections::HashSet<String>> = LazyLock::new(|| {
+        let dialect = std::sync::Arc::new(crate::catalog::PostgresDialect::default());
+        let options = crate::functions::register_functions(turso_core::OpenOptions::new(dialect));
+        options
+            .native_extensions
+            .functions
+            .iter()
+            .map(|function| function.name.clone())
+            .collect()
+    });
+    NAMES.contains(name)
+}
+
 /// Whether every row of `PROCS` named `name` has one of `RESOLVED_SOURCES`.
 pub(crate) fn is_resolved(name: &str) -> bool {
     let rows = procs_named(name);

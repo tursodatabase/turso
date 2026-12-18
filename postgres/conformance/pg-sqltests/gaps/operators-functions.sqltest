@@ -293,7 +293,7 @@ expect {
     a
     b
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # B-41: jsonb -> int index
@@ -450,7 +450,7 @@ test to-tsvector-output {
 expect {
     'brown':3 'fox':4 'quick':2
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # B-60: int4range @> elem
@@ -461,7 +461,7 @@ test int4range-elem {
 expect {
     t
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # B-61: range overlap / strictly left / adjacent
@@ -483,7 +483,7 @@ test tstzrange-contains {
 expect {
     t
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # B-63: json_build_object
@@ -495,7 +495,7 @@ test json-build-object {
 expect {
     {"id" : 1, "s" : "abc"}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # B-64: jsonb_build_object
@@ -507,7 +507,7 @@ test jsonb-build-object {
 expect {
     {"s": "abc", "id": 1}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # B-65: json_agg
@@ -519,7 +519,7 @@ test json-agg {
 expect {
     [1, 2, 3, 4]
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # B-66: jsonb_agg
@@ -531,7 +531,7 @@ test jsonb-agg {
 expect {
     [1, 2, 3, 4]
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # B-70: array_to_json
@@ -552,7 +552,7 @@ test json-object-agg {
 expect {
     { "abc" : 10, "Abd" : null }
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # B-72: coalesce(json_agg(...), '[]')
@@ -564,7 +564,7 @@ test coalesce-json-agg {
 expect {
     []
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # B-73: count(*) OVER ()
@@ -642,7 +642,7 @@ test pg-typeof {
 expect {
     integer|numeric|text|boolean
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # B-82: integer division truncates
@@ -931,7 +931,7 @@ test jsonb-typeof-jsonb-array-length {
 expect {
     array|2
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # B-108: generate_series column alias
@@ -1161,7 +1161,7 @@ test pg-size-pretty {
 expect {
     8192 bytes|10 MB
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # to_char with the numeric format patterns: PostgreSQL's answers recorded

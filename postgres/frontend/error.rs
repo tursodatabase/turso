@@ -562,6 +562,17 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         || msg.starts_with("cannot join using column ")
     {
         SQLSTATE_UNDEFINED_COLUMN
+    } else if msg
+        .strip_prefix("no such function: ")
+        .is_some_and(crate::procs::is_only_in_postgres)
+        || msg
+            .strip_prefix("unknown datatype for array elements: \"")
+            .and_then(|rest| rest.strip_suffix('"'))
+            .is_some_and(|element| {
+                crate::pg_type::pg_catalog_has_type(turso_pg_catalog::PG_CATALOG_NAMESPACE, element)
+            })
+    {
+        SQLSTATE_FEATURE_NOT_SUPPORTED
     } else if msg.contains("no such function") || msg.contains("no such window") {
         SQLSTATE_UNDEFINED_FUNCTION
     } else if msg.starts_with("cannot cast type ") {

@@ -3940,7 +3940,7 @@ test has-function-privilege-of-a-sql-function {
 expect {
     t|t
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {
     no such function: has_function_privilege
 }
@@ -4277,7 +4277,7 @@ test to-regproc-of-a-sql-function {
 expect {
     t|t
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {
     no such function: to_regproc
 }
@@ -4302,7 +4302,7 @@ test pg-get-function-identity-arguments-of-a-sql-function {
 expect {
     id integer, name text
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {
     no such function: pg_get_function_identity_arguments
 }
@@ -4327,7 +4327,7 @@ test pg-get-functiondef-of-a-sql-function {
 expect {
     CREATE OR REPLACE FUNCTION public.label(id integer, name text)
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {
     no such function: pg_get_functiondef
 }

@@ -1,0 +1,76 @@
+# XML is not supported. tursopg refuses the XML syntax, the type xml and the
+# functions of pg_catalog that PostgreSQL has and tursopg does not, with 0A000.
+
+@database :memory:
+
+@skip-if postgres "PostgreSQL runs XML when it is built with libxml"
+test xmlparse {
+    SELECT XMLPARSE(DOCUMENT '<root/>');
+}
+@sqlstate 0A000
+expect error {}
+
+@skip-if postgres "PostgreSQL runs XML when it is built with libxml"
+test is-document {
+    SELECT 1 IS DOCUMENT;
+}
+@sqlstate 0A000
+expect error {}
+
+@skip-if postgres "PostgreSQL runs XML when it is built with libxml"
+test xml-cast {
+    SELECT '<x/>'::xml;
+}
+@sqlstate 0A000
+expect error {}
+
+@skip-if postgres "PostgreSQL runs XML when it is built with libxml"
+test xml-array-cast {
+    SELECT NULL::xml[];
+}
+@sqlstate 0A000
+expect error {}
+
+@skip-if postgres "PostgreSQL runs XML when it is built with libxml"
+test xml-column {
+    CREATE TABLE t (v xml);
+}
+@sqlstate 0A000
+expect error {}
+
+@skip-if postgres "PostgreSQL runs XML when it is built with libxml"
+test xml-function-without-an-xml-argument {
+    SELECT xml_is_well_formed('<x/>');
+}
+@sqlstate 0A000
+expect error {}
+
+@skip-if postgres "PostgreSQL runs XML when it is built with libxml"
+test xml-function-in-from {
+    SELECT * FROM xml_is_well_formed('<x/>');
+}
+@sqlstate 0A000
+expect error {}
+
+test user-function-named-like-an-xml-function {
+    CREATE FUNCTION xpath(a int) RETURNS int LANGUAGE sql AS 'SELECT a + 1';
+    SELECT xpath(1);
+}
+expect {
+    2
+}
+
+test function-that-no-database-has {
+    SELECT no_such_function_anywhere(1);
+}
+@sqlstate 42883
+expect error {}
+
+test user-type-named-xml {
+    CREATE TYPE xml AS ENUM ('a');
+    SET search_path = public, pg_catalog;
+    SELECT 'a'::xml;
+}
+expect {
+    a
+}

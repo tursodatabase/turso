@@ -1271,7 +1271,7 @@ test table-and-column-privilege-functions {
 expect {
     t|f|t|t
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # E-110: pg_has_role
@@ -1283,7 +1283,7 @@ test pg-has-role {
 expect {
     t|f
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # E-111: pg_is_other_temp_schema
@@ -1294,7 +1294,7 @@ test pg-is-other-temp-schema {
 expect {
     f
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # E-112: pg_column_is_updatable
@@ -1306,7 +1306,7 @@ test pg-column-is-updatable {
 expect {
     t
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # E-113: pg_total_relation_size and pg_relation_size
@@ -1318,7 +1318,7 @@ test pg-total-relation-size-and-pg-relation-size {
 expect {
     t|t
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # E-114: pg_stat_user_tables

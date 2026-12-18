@@ -269,7 +269,7 @@ expect {
     timestamp with time zone
     1
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 @compat-gap "type:interval"
@@ -550,7 +550,7 @@ expect {
     2026-01-01 01:00:00
     2026-01-01 02:00:00
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 test timestamptz-cast-to-date {

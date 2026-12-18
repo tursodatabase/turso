@@ -77,7 +77,7 @@ expect {
     4|8|FIX
     5|9|PLA
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 @setup todo_schema

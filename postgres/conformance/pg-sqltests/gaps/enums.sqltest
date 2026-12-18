@@ -189,7 +189,7 @@ test enum-range-lists-the-labels-in-order {
 expect {
     {sad,ok,happy}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 setup moods_and_colors {
