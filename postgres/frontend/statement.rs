@@ -172,6 +172,25 @@ impl Statement {
         }
     }
 
+    /// The type advertised to clients. The catalog stores procedure OIDs
+    /// in int4 columns until SQL supports regproc as a value type.
+    pub fn get_column_type_info(
+        &self,
+        index: usize,
+    ) -> turso_core::Result<Option<turso_core::ColumnTypeInfo>> {
+        let Some(mut info) = self.inner.get_column_type_info(index)? else {
+            return Ok(None);
+        };
+        if info.declared_name.eq_ignore_ascii_case("int4")
+            && self.inner.get_column_origin(index).is_some_and(|origin| {
+                crate::catalog_table::is_type_procedure(&origin.table, &origin.column)
+            })
+        {
+            info.declared_name = "regproc".to_string();
+        }
+        Ok(Some(info))
+    }
+
     /// Result semantics independent of core columns and read/write policy.
     pub fn result_kind(&self) -> StatementResultKind {
         self.result_kind

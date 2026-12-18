@@ -2282,11 +2282,13 @@ fn splice_names<'a>(
     splices.sort_by_key(|(location, ..)| std::cmp::Reverse(*location));
     let mut sql = sql.into_owned();
     for (location, name, is_type_key) in splices {
-        sql = if is_type_key {
-            turso_pg_parser::name_at(&sql, location, name).map_err(sql_parse_error)?
+        if is_type_key {
+            let end =
+                turso_pg_parser::qualified_name_end(&sql, location).map_err(sql_parse_error)?;
+            sql.replace_range(location..end, name);
         } else {
-            turso_pg_parser::name_added_constraint(&sql, location, name)
-        };
+            sql = turso_pg_parser::name_added_constraint(&sql, location, name);
+        }
     }
     Ok(Cow::Owned(sql))
 }

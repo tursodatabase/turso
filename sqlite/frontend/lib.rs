@@ -66,7 +66,7 @@ impl Dialect for SqliteDialect {
     }
 
     fn foreign_key_comparison_lookup(&self) -> turso_core::dialect::ForeignKeyComparisonLookup {
-        |_, _| turso_core::dialect::ForeignKeyComparison::StoredValues
+        |_, _, _| turso_core::dialect::ForeignKeyComparison::StoredValues
     }
 
     fn unchanged_child_key_check(&self) -> turso_core::dialect::UnchangedChildKeyCheck {

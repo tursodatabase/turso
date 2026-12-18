@@ -1435,7 +1435,7 @@ impl SchemaBuilder {
                 namespace_names_loaded: true,
                 last_table_schema_order: 0,
                 foreign_key_order: ForeignKeyOrder::NewestFirst,
-                foreign_key_comparison_lookup: |_, _| ForeignKeyComparison::StoredValues,
+                foreign_key_comparison_lookup: |_, _, _| ForeignKeyComparison::StoredValues,
                 pending_views: None,
                 dialect_schema: None,
                 enum_ranks: Arc::default(),
