@@ -42,8 +42,8 @@ use crate::{
         main_loop::{CloseLoop, InitLoop, OpenLoop},
         plan::{
             EvalAt, IterationDirection, JoinOrderMember, JoinedTable, NonFromClauseSubquery,
-            Operation, OuterQueryReference, QueryDestination, ResultSetColumn, Scan, Search,
-            SubqueryEvalPhase, TableReferences, UpdatePlan, UpdateSetClause,
+            Operation, OuterQueryReference, QueryDestination, Scan, Search, SubqueryEvalPhase,
+            TableReferences, UpdatePlan, UpdateSetClause,
         },
         subquery::{emit_non_from_clause_subqueries_for_eval_at, emit_non_from_clause_subquery},
         trigger_exec::{
@@ -109,28 +109,7 @@ pub fn emit_program_for_update(
 ) -> Result<()> {
     let mut update_loop = open_update_loop(connection, resolver, program, &mut plan)?;
 
-    // Emit update instructions
-    emit_update_insns(
-        connection,
-        &mut update_loop.write_phase_tables,
-        &plan.set_clauses,
-        &update_loop.set_value_sources,
-        plan.or_conflict,
-        plan.cdc_update_alter_statement.as_deref(),
-        &plan.indexes_to_update,
-        &plan.columns_modified_by_triggers,
-        plan.returning.as_ref(),
-        update_loop.temp_cursor_id,
-        &mut update_loop.t_ctx,
-        program,
-        &update_loop.index_cursors,
-        &update_loop.all_index_cursors,
-        update_loop.target_table_cursor_id,
-        update_loop.target_table.clone(),
-        update_loop.returning_buffer.as_ref(),
-        &mut update_loop.update_subqueries,
-        &plan.row_checks,
-    )?;
+    emit_update_insns(connection, program, &plan, &mut update_loop)?;
 
     let write_phase_tables = close_update_loop(resolver, program, update_loop)?;
     program.result_columns = plan.returning.unwrap_or_default();
@@ -595,24 +574,42 @@ fn prepare_update_write_phase(
     })
 }
 
-/// Shared state threaded through the per-column emission loop of an UPDATE.
-///
-/// Bundles everything a column-level emitter needs to produce the NEW-image
-/// register for a single target column: the target table and its cursor, the
-/// register layout (`start` + `layout`) that maps column index → register,
-/// rowid bookkeeping (including whether the UPDATE changes the rowid and
-/// where the new value comes from), the optional partial-index cursor in use,
-/// CDC tracking registers, and the mask of columns the UPDATE changes so
-/// untouched columns can be copied from the OLD image.
+/// The values that the code for one row of an UPDATE reads, for
+/// [emit_update_insns] and the functions it calls: the target table and its
+/// cursors, the register layout of the row (`beg`, `start` and `layout`, which
+/// map a column index to its register), the rowid bookkeeping (whether the
+/// UPDATE changes the rowid, where the new value comes from and how a rowid
+/// conflict is resolved), the index cursor that the loop reads, the CDC
+/// registers, the columns that the UPDATE changes, and the labels that the row
+/// jumps to.
 struct UpdateColumnCtx<'a> {
     cdc_update_alter_statement: Option<&'a str>,
     target_table: &'a Arc<JoinedTable>,
     /// The name of the target table, for error messages.
     table_name: &'a str,
     target_table_cursor_id: usize,
+    /// The indexes whose entries the UPDATE changes, and for each its cursor
+    /// and the register of its new record.
+    indexes_to_update: &'a [Arc<Index>],
+    index_cursors: &'a [(usize, usize)],
+    /// The cursors of all indexes of the table when a conflict can be
+    /// resolved by REPLACE, which deletes a row from every index. Otherwise
+    /// empty.
+    all_index_cursors: &'a [(Arc<Index>, usize)],
+    /// The register of the rowid of the row before the UPDATE. The registers
+    /// of the VUpdate arguments of a virtual table also start here.
+    beg: usize,
+    /// The first register of the new values of the columns.
     start: usize,
+    /// The register of the rowid of the row after the UPDATE.
+    effective_rowid_reg: usize,
     updates_rowid: bool,
     rowid_set_clause_reg: Option<usize>,
+    rowid_alias_index: Option<usize>,
+    /// The conflict resolution of the INTEGER PRIMARY KEY: the statement's OR
+    /// clause, else the clause of the table definition.
+    effective_rowid_alias_conflict: ResolveType,
+    or_conflict: ResolveType,
     is_virtual_table: bool,
     index: &'a Option<(Arc<Index>, usize)>,
     cdc_updates_register: Option<usize>,
@@ -620,6 +617,12 @@ struct UpdateColumnCtx<'a> {
     affected_columns: &'a ColumnMask,
     /// Explicit `OR <conflict>` clause on the UPDATE statement, if any.
     statement_or_conflict: Option<ResolveType>,
+    columns_modified_by_triggers: &'a ColumnMask,
+    /// The label of the next row, for a row that OR IGNORE skips.
+    skip_row_label: BranchOffset,
+    /// The label for a row that is no longer in the table when the cursor
+    /// seeks it again.
+    check_rowid_not_exists_label: Option<BranchOffset>,
 }
 
 impl UpdateColumnCtx<'_> {
@@ -648,29 +651,28 @@ struct CdcUpdateRegisters {
 /// Emit the VDBE instructions that enforce a `NOT NULL` constraint on the
 /// value currently in `target_reg`, honoring the UPDATE's OR conflict clause:
 ///
-/// - `OR IGNORE`: branch to `skip_row_label` when the value is NULL, leaving
+/// - `OR IGNORE`: branch to the `skip_row_label` of `column_ctx` when the value is NULL, leaving
 ///   the existing row untouched.
 /// - `OR REPLACE`: if the column has a DEFAULT, evaluate it into `target_reg`;
 ///   otherwise halt with `SQLITE_CONSTRAINT_NOTNULL`.
 /// - everything else (ABORT/ROLLBACK/FAIL, or the default): halt with
 ///   `SQLITE_CONSTRAINT_NOTNULL`.
-#[expect(clippy::too_many_arguments)]
 fn emit_notnull_constraint_check(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,
+    column_ctx: &UpdateColumnCtx<'_>,
     target_reg: usize,
     table_column: &Column,
-    table_name: &str,
     or_conflict: ResolveType,
-    skip_row_label: BranchOffset,
     resolver: &Resolver,
 ) -> crate::Result<()> {
+    let table_name = column_ctx.table_name;
     let description = || compact_str::format_compact!("{}.{}", table_name, table_column.name);
     match or_conflict {
         ResolveType::Ignore => {
             program.emit_insn(Insn::IsNull {
                 reg: target_reg,
-                target_pc: skip_row_label,
+                target_pc: column_ctx.skip_row_label,
             });
         }
         ResolveType::Replace => {
@@ -744,7 +746,6 @@ pub(in crate::translate) fn update_firing_statement<'a>(
 ///
 /// Returns whether an unchanged column was read from the table cursor. That read
 /// happens for every row, so it finishes any pending DeferredSeek.
-#[expect(clippy::too_many_arguments)]
 fn emit_update_column_values<'a>(
     program: &mut ProgramBuilder,
     table_references: &mut TableReferences,
@@ -752,9 +753,7 @@ fn emit_update_column_values<'a>(
     column_ctx: &UpdateColumnCtx<'_>,
     t_ctx: &mut TranslateCtx<'a>,
     skip_set_clauses: bool,
-    skip_row_label: BranchOffset,
     skip_notnull_checks: bool,
-    columns_modified_by_triggers: &ColumnMask,
 ) -> crate::Result<bool> {
     let mut table_column_was_read = false;
     if let Some(expr) = set_clauses
@@ -787,7 +786,7 @@ fn emit_update_column_values<'a>(
         }
         // After the BEFORE triggers, a column that a trigger sets keeps the
         // value that the trigger gave it.
-        if skip_set_clauses && columns_modified_by_triggers.get(idx) {
+        if skip_set_clauses && column_ctx.columns_modified_by_triggers.get(idx) {
             continue;
         }
         let update_expr = set_clauses
@@ -823,14 +822,13 @@ fn emit_update_column_values<'a>(
                         emit_notnull_constraint_check(
                             program,
                             table_references,
+                            column_ctx,
                             rowid_set_clause_reg,
                             table_column,
-                            column_ctx.table_name,
                             notnull_conflict_resolution(
                                 column_ctx.statement_or_conflict,
                                 table_column,
                             ),
-                            skip_row_label,
                             &t_ctx.resolver,
                         )?;
                     }
@@ -872,7 +870,7 @@ fn emit_update_column_values<'a>(
                                     &t_ctx.resolver,
                                     NoConstantOptReason::CustomTypeEncode,
                                 )
-                            } else if columns_modified_by_triggers.get(idx) {
+                            } else if column_ctx.columns_modified_by_triggers.get(idx) {
                                 translate_expr_no_constant_opt(
                                     program,
                                     Some(table_references),
@@ -896,14 +894,13 @@ fn emit_update_column_values<'a>(
                         emit_notnull_constraint_check(
                             program,
                             table_references,
+                            column_ctx,
                             target_reg,
                             table_column,
-                            column_ctx.table_name,
                             notnull_conflict_resolution(
                                 column_ctx.statement_or_conflict,
                                 table_column,
                             ),
-                            skip_row_label,
                             &t_ctx.resolver,
                         )?;
                     }
@@ -988,7 +985,7 @@ fn emit_update_column_values<'a>(
                 new_value,
             }) = column_ctx
                 .cdc_update_registers(idx, table_column)
-                .filter(|_| !columns_modified_by_triggers.get(idx))
+                .filter(|_| !column_ctx.columns_modified_by_triggers.get(idx))
             {
                 program.emit_bool(false, change_flag);
                 program.mark_last_insn_constant();
@@ -1023,13 +1020,11 @@ fn notnull_conflict_resolution(
 fn emit_deferred_notnull_checks<'a>(
     program: &mut ProgramBuilder,
     table_references: &mut TableReferences,
-    target_table: &Arc<JoinedTable>,
     column_ctx: &UpdateColumnCtx<'_>,
-    skip_row_label: BranchOffset,
     t_ctx: &mut TranslateCtx<'a>,
     include_column: impl Fn(&Column) -> bool,
 ) -> crate::Result<()> {
-    for (idx, table_column) in target_table.table.columns().iter().enumerate() {
+    for (idx, table_column) in column_ctx.target_table.table.columns().iter().enumerate() {
         if !table_column.notnull() || table_column.is_rowid_alias() {
             continue;
         }
@@ -1040,11 +1035,10 @@ fn emit_deferred_notnull_checks<'a>(
         emit_notnull_constraint_check(
             program,
             table_references,
+            column_ctx,
             target_reg,
             table_column,
-            column_ctx.table_name,
             notnull_conflict_resolution(column_ctx.statement_or_conflict, table_column),
-            skip_row_label,
             &t_ctx.resolver,
         )?;
     }
@@ -1071,39 +1065,28 @@ pub(crate) fn set_value_sources<'e>(
     sources
 }
 
+/// Emits the instructions for one row of the UPDATE loop that
+/// [open_update_loop] opened.
 #[instrument(skip_all, level = Level::DEBUG)]
-#[expect(clippy::too_many_arguments)]
-/// Emits the instructions for the UPDATE loop.
-///
-/// `temp_cursor_id` is the cursor id of the prebuilt write set, when UPDATE is using one.
-///
-/// `target_table_cursor_id` is the cursor id of the table that is being updated.
-///
-/// `target_table` is the table that is being updated.
-///
-/// `all_index_cursors` contains cursors for ALL indexes on the table (used for REPLACE to delete
-/// conflicting rows from all indexes, not just those being updated).
 fn emit_update_insns<'a>(
     connection: &Arc<Connection>,
-    table_references: &mut TableReferences,
-    set_clauses: &[UpdateSetClause],
-    set_value_sources: &[crate::dialect::CastSource],
-    statement_or_conflict: Option<ResolveType>,
-    cdc_update_alter_statement: Option<&str>,
-    indexes_to_update: &[Arc<Index>],
-    columns_modified_by_triggers: &ColumnMask,
-    returning: Option<&'a Vec<ResultSetColumn>>,
-    temp_cursor_id: Option<usize>,
-    t_ctx: &mut TranslateCtx<'a>,
     program: &mut ProgramBuilder,
-    index_cursors: &[(usize, usize)],
-    all_index_cursors: &[(Arc<Index>, usize)],
-    target_table_cursor_id: usize,
-    target_table: Arc<JoinedTable>,
-    returning_buffer: Option<&ReturningBufferCtx>,
-    non_from_clause_subqueries: &mut [NonFromClauseSubquery],
-    row_checks: &[crate::translate::row_security::RowCheck],
+    plan: &'a UpdatePlan,
+    update_loop: &mut UpdateLoop<'a>,
 ) -> crate::Result<()> {
+    let set_clauses = &plan.set_clauses;
+    let statement_or_conflict = plan.or_conflict;
+    let indexes_to_update = &plan.indexes_to_update;
+    let columns_modified_by_triggers = &plan.columns_modified_by_triggers;
+    let returning = plan.returning.as_ref();
+    let t_ctx = &mut *update_loop.t_ctx;
+    let table_references = &mut update_loop.write_phase_tables;
+    let non_from_clause_subqueries = &mut update_loop.update_subqueries;
+    let returning_buffer = update_loop.returning_buffer.as_ref();
+    // The cursor of the prebuilt write set, when the UPDATE uses one.
+    let temp_cursor_id = update_loop.temp_cursor_id;
+    let target_table = &update_loop.target_table;
+    let target_table_cursor_id = update_loop.target_table_cursor_id;
     let uses_write_set = temp_cursor_id.is_some();
     let iteration_cursor_id = temp_cursor_id.unwrap_or(target_table_cursor_id);
     let or_conflict = statement_or_conflict.unwrap_or(ResolveType::Abort);
@@ -1324,19 +1307,30 @@ fn emit_update_insns<'a>(
     };
     let has_parent_fk_actions = has_post_update_fk_steps(&t_ctx.resolver, &affected_parent_fks);
     let column_ctx = UpdateColumnCtx {
-        cdc_update_alter_statement,
-        target_table: &target_table,
+        cdc_update_alter_statement: plan.cdc_update_alter_statement.as_deref(),
+        target_table,
         table_name: target_table.table.name(),
         target_table_cursor_id,
+        indexes_to_update,
+        index_cursors: &update_loop.index_cursors,
+        all_index_cursors: &update_loop.all_index_cursors,
+        beg,
         start,
+        effective_rowid_reg,
         updates_rowid,
         rowid_set_clause_reg,
+        rowid_alias_index,
+        effective_rowid_alias_conflict,
+        or_conflict,
         is_virtual_table,
         index: &index,
         cdc_updates_register,
         layout: &layout,
         affected_columns: &affected_columns,
         statement_or_conflict,
+        columns_modified_by_triggers,
+        skip_row_label,
+        check_rowid_not_exists_label,
     };
     let skip_set_clauses = false;
 
@@ -1382,9 +1376,7 @@ fn emit_update_insns<'a>(
         &column_ctx,
         t_ctx,
         skip_set_clauses,
-        skip_row_label,
         has_before_triggers || notnull_checks_follow_type_check,
-        columns_modified_by_triggers,
     )?;
 
     // For non-STRICT tables, apply column affinity to the NEW values early.
@@ -1412,20 +1404,10 @@ fn emit_update_insns<'a>(
     }
 
     // Fire BEFORE UPDATE triggers and preserve old_registers for AFTER triggers
-    let mut has_after_triggers = false;
     let preserved_old_registers: Option<Vec<usize>> =
         if let Some(btree_table) = target_table.table.btree() {
-            has_after_triggers = has_triggers_including_temp(
-                &t_ctx.resolver,
-                update_namespace,
-                TriggerEvent::Update,
-                Some(updated_column_names),
-                &btree_table,
-                connection,
-            );
-
             let needs_old_registers =
-                has_before_triggers || has_after_triggers || has_parent_fk_actions;
+                has_before_triggers || has_any_update_triggers || has_parent_fk_actions;
 
             // Only read OLD row values when triggers or FK cascades need them
             let columns = target_table.table.columns();
@@ -1460,7 +1442,7 @@ fn emit_update_insns<'a>(
                     start,
                     &layout,
                     StatementValues::Only(&set_user_value_columns),
-                    set_value_sources,
+                    &update_loop.set_value_sources,
                 )?;
                 emit_stored_values(
                     program,
@@ -1523,7 +1505,7 @@ fn emit_update_insns<'a>(
                 ),
             });
 
-                if has_after_triggers {
+                if has_any_update_triggers {
                     // Preserve pseudo-row 'OLD' for AFTER triggers by copying to new registers
                     // (since registers might be overwritten during trigger execution)
                     let preserved: Vec<usize> = old_registers
@@ -1573,24 +1555,16 @@ fn emit_update_insns<'a>(
             &column_ctx,
             t_ctx,
             skip_set_clauses,
-            skip_row_label,
             false,
-            columns_modified_by_triggers,
         )?;
 
         // Now emit NOT NULL checks for SET clause columns that were deferred
         // from the first emit_update_column_values call. In SQLite, NOT NULL
         // constraint checks happen after BEFORE triggers fire. The generated
         // columns are checked below, after they are computed again.
-        emit_deferred_notnull_checks(
-            program,
-            table_references,
-            &target_table,
-            &column_ctx,
-            skip_row_label,
-            t_ctx,
-            |column| !column.is_generated(),
-        )?;
+        emit_deferred_notnull_checks(program, table_references, &column_ctx, t_ctx, |column| {
+            !column.is_generated()
+        })?;
     }
 
     // Populate register-to-affinity map for expression index evaluation.
@@ -1632,7 +1606,7 @@ fn emit_update_insns<'a>(
         let sources = if has_before_triggers {
             &[][..]
         } else {
-            set_value_sources
+            &update_loop.set_value_sources
         };
         emit_input_conversion(
             program,
@@ -1649,9 +1623,7 @@ fn emit_update_insns<'a>(
             emit_deferred_notnull_checks(
                 program,
                 table_references,
-                &target_table,
                 &column_ctx,
-                skip_row_label,
                 t_ctx,
                 |column| !column.is_generated(),
             )?;
@@ -1685,7 +1657,7 @@ fn emit_update_insns<'a>(
         if btree.is_strict
             || update_affects_virtual_columns
             || has_before_triggers
-            || has_after_triggers
+            || has_any_update_triggers
             || has_returning
             || has_check_constraints
             || index_references_virtual_column
@@ -1716,21 +1688,10 @@ fn emit_update_insns<'a>(
 
     // The generated columns were computed again above, from the values the
     // deferred checks may have replaced with a DEFAULT.
-    emit_deferred_notnull_checks(
-        program,
-        table_references,
-        &target_table,
-        &column_ctx,
-        skip_row_label,
-        t_ctx,
-        |column| column.is_generated() && !computes_generated_columns_after_encode,
-    )?;
-    emit_cdc_updates_of_computed_columns(
-        program,
-        &target_table,
-        &column_ctx,
-        columns_modified_by_triggers,
-    );
+    emit_deferred_notnull_checks(program, table_references, &column_ctx, t_ctx, |column| {
+        column.is_generated() && !computes_generated_columns_after_encode
+    })?;
+    emit_cdc_updates_of_computed_columns(program, &column_ctx);
 
     // Non-REPLACE PK constraint check. Must run BEFORE the index preflight so that
     // PK ABORT/FAIL/ROLLBACK fires before an index IGNORE can silently skip the row.
@@ -1771,7 +1732,7 @@ fn emit_update_insns<'a>(
                 // ABORT/FAIL/ROLLBACK behavior
                 emit_rowid_conflict_halt(
                     program,
-                    &target_table,
+                    target_table,
                     rowid_alias_index,
                     target_reg,
                     effective_rowid_alias_conflict,
@@ -1846,9 +1807,7 @@ fn emit_update_insns<'a>(
                 emit_deferred_notnull_checks(
                     program,
                     table_references,
-                    &target_table,
                     &column_ctx,
-                    skip_row_label,
                     t_ctx,
                     Column::is_generated,
                 )?;
@@ -1859,11 +1818,11 @@ fn emit_update_insns<'a>(
         // before the CHECK constraints, as in PostgreSQL. Most UPDATEs have
         // no row checks, so the copy of the target table that the checks
         // read is made only when there are checks.
-        if !row_checks.is_empty() {
+        if !plan.row_checks.is_empty() {
             crate::translate::row_security::emit_row_checks(
                 program,
                 &mut t_ctx.resolver,
-                row_checks,
+                &plan.row_checks,
                 &TableReferences::new(vec![target_table.as_ref().clone()], vec![]),
                 effective_rowid_reg,
                 layout.row_registers(btree_table.columns(), start, effective_rowid_reg),
@@ -1925,27 +1884,7 @@ fn emit_update_insns<'a>(
         program,
         t_ctx,
         table_references,
-        &target_table,
-        indexes_to_update,
-        index_cursors,
-        all_index_cursors,
-        target_table_cursor_id,
-        internal_id,
-        &layout,
-        beg,
-        start,
-        effective_rowid_reg,
-        rowid_set_clause_reg,
-        rowid_alias_index,
-        updates_rowid,
-        effective_rowid_alias_conflict,
-        statement_or_conflict,
-        skip_row_label,
-        check_rowid_not_exists_label,
-        &table_name,
-        update_namespace,
-        update_database_id,
-        &affected_columns,
+        &column_ctx,
         &affected_parent_fks,
     )?;
 
@@ -2306,37 +2245,38 @@ fn emit_update_insns<'a>(
 /// This function is not inlined, so that its values are not in the stack frame
 /// of [emit_update_insns], which is on the recursive path of nested programs
 /// (see [crate::translate::translate_inner]).
-#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn emit_update_index_and_fk_checks(
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx<'_>,
     table_references: &mut TableReferences,
-    target_table: &Arc<JoinedTable>,
-    indexes_to_update: &[Arc<Index>],
-    index_cursors: &[(usize, usize)],
-    all_index_cursors: &[(Arc<Index>, usize)],
-    target_table_cursor_id: usize,
-    internal_id: crate::ast::TableInternalId,
-    layout: &ColumnLayout,
-    beg: usize,
-    start: usize,
-    effective_rowid_reg: usize,
-    rowid_set_clause_reg: Option<usize>,
-    rowid_alias_index: Option<usize>,
-    updates_rowid: bool,
-    effective_rowid_alias_conflict: ResolveType,
-    statement_or_conflict: Option<ResolveType>,
-    skip_row_label: BranchOffset,
-    check_rowid_not_exists_label: Option<BranchOffset>,
-    table_name: &str,
-    update_namespace: NamespaceRef,
-    update_database_id: usize,
-    affected_columns: &ColumnMask,
+    column_ctx: &UpdateColumnCtx<'_>,
     affected_parent_fks: &[crate::schema::ResolvedFkRef],
 ) -> Result<()> {
-    let or_conflict = statement_or_conflict.unwrap_or(ResolveType::Abort);
+    let UpdateColumnCtx {
+        target_table,
+        target_table_cursor_id,
+        indexes_to_update,
+        index_cursors,
+        beg,
+        start,
+        effective_rowid_reg,
+        rowid_set_clause_reg,
+        rowid_alias_index,
+        updates_rowid,
+        effective_rowid_alias_conflict,
+        or_conflict,
+        statement_or_conflict,
+        skip_row_label,
+        check_rowid_not_exists_label,
+        layout,
+        affected_columns,
+        ..
+    } = *column_ctx;
+    let internal_id = target_table.internal_id;
+    let update_namespace = target_table.namespace;
+    let table_name = target_table.table.legacy_name_ref();
     // =========================================================================
     // Three-phase index update — matches SQLite's separated architecture.
     // Phase 1: Evaluate partial WHERE predicates, build new index keys,
@@ -2370,10 +2310,12 @@ fn emit_update_index_and_fk_checks(
     });
     let recheck_after_replace_reg = (any_replace
         && connection.foreign_keys_enabled()
-        && t_ctx.resolver.with_schema(update_database_id, |s| {
-            s.has_child_fks(update_namespace.id, table_name)
-                || s.any_resolved_fks_referencing(update_namespace.id, table_name)
-        }))
+        && t_ctx
+            .resolver
+            .with_schema(update_namespace.database_id, |s| {
+                s.has_child_fks(update_namespace.id, &table_name)
+                    || s.any_resolved_fks_referencing(update_namespace.id, &table_name)
+            }))
     .then(|| {
         let reg = program.alloc_register();
         program.emit_insn(Insn::Integer {
@@ -2397,15 +2339,8 @@ fn emit_update_index_and_fk_checks(
             program,
             connection,
             table_references,
-            target_table,
-            target_table_cursor_id,
-            all_index_cursors,
-            rowid_set_clause_reg.expect("rowid_set_clause_reg must be set"),
-            beg,
-            check_rowid_not_exists_label
-                .expect("check_rowid_not_exists_label must be set when rowid is updated"),
+            column_ctx,
             recheck_after_replace_reg,
-            update_namespace,
             t_ctx,
         )?;
     }
@@ -2596,7 +2531,7 @@ fn emit_update_index_and_fk_checks(
                         target_table.internal_id,
                         target_table_cursor_id,
                         update_namespace,
-                        all_index_cursors,
+                        column_ctx.all_index_cursors,
                         idx_rowid_reg,
                         t_ctx.cdc_cursor_id,
                         recheck_after_replace_reg,
@@ -2651,15 +2586,8 @@ fn emit_update_index_and_fk_checks(
             program,
             connection,
             table_references,
-            target_table,
-            target_table_cursor_id,
-            all_index_cursors,
-            rowid_set_clause_reg.expect("rowid_set_clause_reg must be set"),
-            beg,
-            check_rowid_not_exists_label
-                .expect("check_rowid_not_exists_label must be set when rowid is updated"),
+            column_ctx,
             recheck_after_replace_reg,
-            update_namespace,
             t_ctx,
         )?;
     }
@@ -2860,21 +2788,23 @@ fn emit_update_index_and_fk_checks(
 
 /// Delete the row that holds the new rowid, if it is not the row under update,
 /// then seek back to the row under update.
-#[expect(clippy::too_many_arguments)]
 fn emit_rowid_replace<'a>(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
     table_references: &mut TableReferences,
-    target_table: &Arc<JoinedTable>,
-    target_table_cursor_id: usize,
-    all_index_cursors: &[(Arc<Index>, usize)],
-    new_rowid_reg: usize,
-    old_rowid_reg: usize,
-    row_not_found_label: BranchOffset,
+    column_ctx: &UpdateColumnCtx<'_>,
     recheck_after_replace_reg: Option<usize>,
-    update_namespace: NamespaceRef,
     t_ctx: &mut TranslateCtx<'a>,
 ) -> crate::Result<()> {
+    let target_table = column_ctx.target_table;
+    let target_table_cursor_id = column_ctx.target_table_cursor_id;
+    let new_rowid_reg = column_ctx
+        .rowid_set_clause_reg
+        .expect("rowid_set_clause_reg must be set");
+    let old_rowid_reg = column_ctx.beg;
+    let row_not_found_label = column_ctx
+        .check_rowid_not_exists_label
+        .expect("check_rowid_not_exists_label must be set when rowid is updated");
     let no_rowid_conflict_label = program.allocate_label();
     program.emit_insn(Insn::Eq {
         lhs: new_rowid_reg,
@@ -2896,8 +2826,8 @@ fn emit_rowid_replace<'a>(
         &*target_table.table.require_btree()?,
         target_table.internal_id,
         target_table_cursor_id,
-        update_namespace,
-        all_index_cursors,
+        target_table.namespace,
+        column_ctx.all_index_cursors,
         new_rowid_reg,
         t_ctx.cdc_cursor_id,
         recheck_after_replace_reg,
@@ -2978,14 +2908,12 @@ fn emit_unique_conflict_halt(
 /// columns that BEFORE triggers set.
 fn emit_cdc_updates_of_computed_columns(
     program: &mut ProgramBuilder,
-    target_table: &JoinedTable,
     column_ctx: &UpdateColumnCtx<'_>,
-    columns_modified_by_triggers: &ColumnMask,
 ) {
-    for (idx, table_column) in target_table.table.columns().iter().enumerate() {
+    for (idx, table_column) in column_ctx.target_table.table.columns().iter().enumerate() {
         let is_affected_generated_column =
             table_column.is_generated() && column_ctx.affected_columns.get(idx);
-        if !is_affected_generated_column && !columns_modified_by_triggers.get(idx) {
+        if !is_affected_generated_column && !column_ctx.columns_modified_by_triggers.get(idx) {
             continue;
         }
         if let Some(CdcUpdateRegisters {
