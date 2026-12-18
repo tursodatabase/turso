@@ -6812,7 +6812,7 @@ impl PostgreSQLTranslator {
                     SQLSTATE_SYNTAX_ERROR,
                 )?;
                 let where_clause = if let Some(wc) = &clause.where_clause {
-                    Some(Box::new(self.translate_expr(wc)?))
+                    Some(Box::new(self.translate_condition(wc)?))
                 } else {
                     None
                 };
@@ -6858,7 +6858,7 @@ impl PostgreSQLTranslator {
                     .collect::<Result<_, _>>()?;
 
                 let where_clause = if let Some(wc) = &infer.where_clause {
-                    Some(Box::new(self.translate_expr(wc)?))
+                    Some(Box::new(self.translate_condition(wc)?))
                 } else {
                     None
                 };

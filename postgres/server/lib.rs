@@ -2017,6 +2017,12 @@ mod tests {
             ("SELECT CASE WHEN $1 THEN 1 ELSE 2 END", &["true"], 1),
             ("SELECT CASE WHEN $1 THEN 1 ELSE 2 END", &["false"], 2),
             ("UPDATE w SET n = n WHERE $1 RETURNING id", &["true"], 1),
+            (
+                "INSERT INTO w (id, n) VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET n = 8 WHERE $1 RETURNING n",
+                &["true"],
+                8,
+            ),
+            ("UPDATE w SET n = 5 WHERE id = 1 RETURNING n", &[], 5),
             ("SELECT count(*) FROM w JOIN w v ON $1", &["true"], 1),
             ("SELECT count(*) FILTER (WHERE $1) FROM w", &["true"], 1),
             ("SELECT $1 IS TRUE", &["true"], 1),

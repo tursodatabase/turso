@@ -124,9 +124,9 @@ fn choose_operator_for(op: &str, operands: &[OperandType]) -> Result<OperatorCho
     if has_network(&types) && is_operator_of_inet {
         return network_operator_choice(op, &types);
     }
-    // FIXME(pg-catalog): This hand-codes PostgreSQL's rule for an unknown-type parameter next to a typed operand. `choose_list_operator`, `common_type_name`, `parameter_as_the_element` and the translator's `parameter_as_boolean` hand-code the other places. A typed expression tree replaces them.
     // A parameter holds the text it was sent as, and is read as the type of
     // the other operand, as a string literal is.
+    // FIXME(pg-catalog): This hand-codes PostgreSQL's rule for an unknown-type parameter next to a typed operand. `choose_list_operator`, `common_type_name`, `parameter_as_the_element` and the translator's `parameter_as_boolean` hand-code the other places, and a typed expression tree replaces all of them.
     let (literal, ty) = match (operands, types.as_slice()) {
         ([OperandType::StringLiteral(literal), _], [_, Some(ty)])
         | ([_, OperandType::StringLiteral(literal)], [Some(ty), _]) => (Some(literal), ty),
