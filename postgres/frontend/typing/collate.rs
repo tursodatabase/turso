@@ -549,7 +549,7 @@ fn set_collations(node: &mut Expr, result_collation: Oid, input: Oid) {
             *collation = result_collation;
             *input_collation = input;
         }
-        Typed::Distinct {
+        Typed::DistinctFrom {
             input_collation, ..
         }
         | Typed::ScalarArrayOp {
@@ -574,7 +574,7 @@ fn set_collations(node: &mut Expr, result_collation: Oid, input: Oid) {
         | Typed::Row { .. }
         | Typed::BooleanTest { .. }
         | Typed::RowNullTest { .. }
-        | Typed::SqlValue { .. }
+        | Typed::SqlValueFunction { .. }
         | Typed::InlinableCall { .. } => {}
     }
 }

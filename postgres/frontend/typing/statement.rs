@@ -753,8 +753,8 @@ impl crate::typing::typer::Parse<'_> {
                 | Typed::CaseTest { .. }
                 | Typed::CoerceToDomain { .. }
                 | Typed::CoerceToDomainValue { .. }
-                | Typed::SqlValue { .. } => {}
-                Typed::Distinct { .. }
+                | Typed::SqlValueFunction { .. } => {}
+                Typed::DistinctFrom { .. }
                 | Typed::NullIf { .. }
                 | Typed::Case { .. }
                 | Typed::Array { .. }
