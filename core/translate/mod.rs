@@ -860,9 +860,14 @@ fn bind_statement(
             if update.where_clause.is_none() && connection.get_dml_require_where() {
                 bail_parse_error!("UPDATE without a WHERE clause is not allowed when require_where (or i_am_a_dummy) is enabled");
             }
-            BoundStatement::Update(Box::new(update::bind_update(
-                binder, resolver, update, connection, false, root,
-            )?))
+            match view_dml::ViewTarget::find(resolver, &update.tbl_name) {
+                Some(view) => BoundStatement::ViewWrite(Box::new(view_dml::bind_update(
+                    view, resolver, binder, connection, root, update,
+                )?)),
+                None => BoundStatement::Update(Box::new(update::bind_update(
+                    binder, resolver, update, connection, false, root,
+                )?)),
+            }
         }
         ast::Stmt::Delete {
             tbl_name,

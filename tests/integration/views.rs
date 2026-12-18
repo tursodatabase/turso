@@ -240,6 +240,14 @@ fn instead_of_triggers_of_a_database_that_sqlite_wrote_fire() {
              CREATE TRIGGER v_ins INSTEAD OF INSERT ON v BEGIN
                  INSERT INTO t VALUES(new.a, new.b);
                  INSERT INTO log VALUES('ins ' || new.a);
+             END;
+             CREATE TRIGGER v_upd INSTEAD OF UPDATE OF b ON v BEGIN
+                 UPDATE t SET b = new.b WHERE a = old.a;
+                 INSERT INTO log VALUES('upd ' || old.a);
+             END;
+             CREATE TRIGGER v_del INSTEAD OF DELETE ON v WHEN old.a > 1 BEGIN
+                 DELETE FROM t WHERE a = old.a;
+                 INSERT INTO log VALUES('del ' || old.a);
              END;",
         )
         .unwrap();
@@ -247,13 +255,16 @@ fn instead_of_triggers_of_a_database_that_sqlite_wrote_fire() {
 
     let tmp_db = TempDatabase::new_with_existent(&path);
     let conn = tmp_db.connect_limbo();
-    conn.execute("INSERT INTO v VALUES(1, 'one'), (2, 'two')")
+    conn.execute("INSERT INTO v VALUES(1, 'one'), (2, 'two'), (3, 'three')")
         .unwrap();
+    conn.execute("UPDATE v SET b = upper(b) WHERE a < 3")
+        .unwrap();
+    conn.execute("DELETE FROM v WHERE a <> 2").unwrap();
     assert_eq!(
         limbo_exec_rows(&conn, "SELECT a, b FROM t ORDER BY a"),
         vec![
-            vec![Value::Integer(1), Value::Text("one".into())],
-            vec![Value::Integer(2), Value::Text("two".into())],
+            vec![Value::Integer(1), Value::Text("ONE".into())],
+            vec![Value::Integer(2), Value::Text("TWO".into())],
         ]
     );
     assert_eq!(
@@ -261,6 +272,10 @@ fn instead_of_triggers_of_a_database_that_sqlite_wrote_fire() {
         vec![
             vec![Value::Text("ins 1".into())],
             vec![Value::Text("ins 2".into())],
+            vec![Value::Text("ins 3".into())],
+            vec![Value::Text("upd 1".into())],
+            vec![Value::Text("upd 2".into())],
+            vec![Value::Text("del 3".into())],
         ]
     );
     conn.execute("DROP VIEW v").unwrap();
