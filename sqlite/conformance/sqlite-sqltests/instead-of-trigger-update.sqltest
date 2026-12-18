@@ -505,6 +505,39 @@ expect {
     7|integer
 }
 
+# SQLite compiles RETURNING as a TEMP trigger on the view, which the
+# statements of the trigger bodies see too (sqlite3TriggerList). So a
+# statement of a body can write the view for the event of the statement,
+# also when no trigger of the view fires for it. Without RETURNING, the
+# statement of the body fails.
+setup view_written_by_its_trigger_body {
+    CREATE TEMP TABLE t(p INTEGER PRIMARY KEY, r, n);
+    CREATE TEMP VIEW v(n, r) AS SELECT p, r FROM t;
+    CREATE TEMP TRIGGER tr INSTEAD OF UPDATE OF r ON v BEGIN
+        UPDATE v SET n = new.n + 1 WHERE r IS old.r;
+    END;
+}
+
+@setup view_written_by_its_trigger_body
+test update-returning-view-written-by-its-trigger-body {
+    UPDATE v SET r = 1 RETURNING *;
+    INSERT INTO t VALUES (1, 0, 0);
+    UPDATE v SET r = 1 RETURNING *;
+    SELECT * FROM t;
+}
+expect {
+    1|1
+    1|0|0
+}
+
+@setup view_written_by_its_trigger_body
+test update-view-written-by-its-trigger-body-fails-without-returning {
+    UPDATE v SET r = 1;
+}
+expect error {
+    ^cannot modify v because it is a view$
+}
+
 test update-view-with-update-of-other-column-fails {
     CREATE TABLE t(a, b);
     CREATE VIEW v AS SELECT a, b FROM t;

@@ -217,6 +217,9 @@ pub(super) struct ForkShared {
     pub(super) trigger_bodies: TriggerBodies,
     /// Number of active SELECT scopes, including the outermost query.
     query_nesting_depth: Cell<usize>,
+    /// The view that the statement writes with RETURNING. The statements of
+    /// the trigger bodies that the statement fires read it.
+    pub(super) returning_view: RefCell<Option<super::view_dml::ReturningView>>,
 }
 
 /// The column a register stands for in [Resolver::register_columns].

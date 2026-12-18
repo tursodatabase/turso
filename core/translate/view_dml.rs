@@ -65,6 +65,18 @@ impl ViewTarget {
     }
 }
 
+/// The view that a statement writes with RETURNING, and the event of the
+/// statement. SQLite compiles RETURNING as a TEMP trigger on the view
+/// (sqlite3AddReturning), and the statements of the trigger bodies that the
+/// statement fires see this trigger too (sqlite3TriggerList). Thus such a
+/// statement can write the view for the same event, also when no trigger of
+/// the view fires for it (see [check_writable]).
+pub(super) struct ReturningView {
+    namespace: NamespaceRef,
+    name: String,
+    event: TriggerEvent,
+}
+
 /// An INSERT, UPDATE or DELETE on a view, with its clauses bound.
 pub(super) struct BoundViewWrite {
     /// The view as a table (see [bind_view_table]).
@@ -794,7 +806,10 @@ fn bind_view_rows(
 /// `event`, as SQLite's sqlite3IsReadOnly does. SQLite runs RETURNING as a
 /// trigger of the statement, so with `has_returning` a trigger of another
 /// event also makes the view writable: the statement then fires no trigger
-/// and returns its rows. RETURNING alone does not.
+/// and returns its rows. RETURNING alone does not. A statement of a trigger
+/// body also sees the RETURNING of the statement that fires the trigger,
+/// when that statement writes the same view for the same event (see
+/// [ReturningView]).
 fn check_writable(
     resolver: &Resolver,
     target: &ViewTarget,
@@ -804,20 +819,32 @@ fn check_writable(
     has_returning: bool,
     connection: &Connection,
 ) -> Result<()> {
-    let writable = has_triggers_including_temp(
-        resolver,
-        target.namespace,
-        event,
-        set_columns,
-        table,
-        connection,
-    ) || (has_returning
-        && has_any_trigger_including_temp(
+    let sees_returning = resolver
+        .fork_shared
+        .returning_view
+        .borrow()
+        .as_ref()
+        .is_some_and(|view| {
+            view.namespace == target.namespace
+                && view.event == event
+                && crate::schema::ident::same(table.name.rules(), &view.name, &target.view.name)
+        });
+    let writable = sees_returning
+        || has_triggers_including_temp(
             resolver,
             target.namespace,
-            &target.view.name,
+            event,
+            set_columns,
+            table,
             connection,
-        ));
+        )
+        || (has_returning
+            && has_any_trigger_including_temp(
+                resolver,
+                target.namespace,
+                &target.view.name,
+                connection,
+            ));
     if !writable {
         bail_parse_error!(
             "cannot modify {} because it is a view",
@@ -923,6 +950,18 @@ pub(super) fn compile(
     // when its triggers write other databases.
     program.begin_write_on_database(namespace.database_id, resolver)?;
     let has_returning = matches!(returning, Ok(Some(_)));
+    if has_returning {
+        let event = match &rows {
+            ViewRows::Insert(_) => TriggerEvent::Insert,
+            ViewRows::Delete(_) => TriggerEvent::Delete,
+            ViewRows::Update(_) => TriggerEvent::Update,
+        };
+        *resolver.fork_shared.returning_view.borrow_mut() = Some(ReturningView {
+            namespace,
+            name: table.name.as_str().to_string(),
+            event,
+        });
+    }
     match rows {
         ViewRows::Insert(insert) => compile_insert(
             program,

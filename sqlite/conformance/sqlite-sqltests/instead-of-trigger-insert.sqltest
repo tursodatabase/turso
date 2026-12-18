@@ -650,6 +650,21 @@ expect {
     9|q
 }
 
+# The RETURNING of an INSERT makes the view writable only for an INSERT in
+# a trigger body, as the RETURNING trigger of SQLite has the event of the
+# statement.
+test insert-returning-view-deleted-by-its-trigger-body-fails {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TRIGGER ti INSTEAD OF INSERT ON v BEGIN
+        DELETE FROM v WHERE a = new.a;
+    END;
+    INSERT INTO v VALUES (1) RETURNING *;
+}
+expect error {
+    ^cannot modify v because it is a view$
+}
+
 test insert-into-view-with-trigger-for-other-event-fails {
     CREATE TABLE t(a, b);
     CREATE VIEW v AS SELECT a, b FROM t;
