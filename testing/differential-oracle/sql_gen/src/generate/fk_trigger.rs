@@ -137,6 +137,7 @@ fn build_trigger<C: Capabilities>(
                 with_clause: None,
                 table: link.child.name.clone(),
                 where_clause: key_match(ctx, link.child_columns, "OLD", &parent_names),
+                returning: None,
             };
             (
                 link.parent,
@@ -246,6 +247,8 @@ fn insert_parent<C: Capabilities>(
         values: vec![row],
         conflict: without_replace_in_trigger_body(ctx, policy, conflict),
         upsert: None,
+        select: None,
+        returning: None,
     }
 }
 

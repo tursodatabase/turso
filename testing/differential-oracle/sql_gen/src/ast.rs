@@ -1074,9 +1074,14 @@ pub struct InsertStmt {
     pub table: String,
     pub(crate) columns: Vec<String>,
     pub(crate) values: Vec<Vec<Expr>>,
+    /// `INSERT ... SELECT`: the rows come from this query, and `values` is
+    /// empty.
+    pub(crate) select: Option<Box<SelectStmt>>,
     pub(crate) conflict: Option<ConflictClause>,
     /// `ON CONFLICT (...) DO ...`, printed after the VALUES rows.
     pub(crate) upsert: Option<UpsertClause>,
+    /// The expressions of a RETURNING clause.
+    pub(crate) returning: Option<Vec<Expr>>,
 }
 
 impl fmt::Display for InsertStmt {
@@ -1101,27 +1106,45 @@ impl fmt::Display for InsertStmt {
             write!(f, ")")?;
         }
 
-        write!(f, " VALUES ")?;
-        for (i, row) in self.values.iter().enumerate() {
-            if i > 0 {
-                write!(f, ", ")?;
-            }
-            write!(f, "(")?;
-            for (j, val) in row.iter().enumerate() {
-                if j > 0 {
+        if let Some(select) = &self.select {
+            write!(f, " {select}")?;
+        } else {
+            write!(f, " VALUES ")?;
+            for (i, row) in self.values.iter().enumerate() {
+                if i > 0 {
                     write!(f, ", ")?;
                 }
-                write!(f, "{val}")?;
+                write!(f, "(")?;
+                for (j, val) in row.iter().enumerate() {
+                    if j > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{val}")?;
+                }
+                write!(f, ")")?;
             }
-            write!(f, ")")?;
         }
 
         if let Some(upsert) = &self.upsert {
             write!(f, " {upsert}")?;
         }
 
-        Ok(())
+        write_returning(f, self.returning.as_deref())
     }
+}
+
+/// Write ` RETURNING a, b` when `returning` is set.
+fn write_returning(f: &mut fmt::Formatter<'_>, returning: Option<&[Expr]>) -> fmt::Result {
+    if let Some(returning) = returning {
+        write!(f, " RETURNING ")?;
+        for (i, expr) in returning.iter().enumerate() {
+            if i > 0 {
+                write!(f, ", ")?;
+            }
+            write!(f, "{expr}")?;
+        }
+    }
+    Ok(())
 }
 
 /// An `ON CONFLICT` clause of an INSERT. It always names its conflict target,
@@ -1264,17 +1287,7 @@ impl fmt::Display for UpdateStmt {
             write!(f, " WHERE {where_clause}")?;
         }
 
-        if let Some(returning) = &self.returning {
-            write!(f, " RETURNING ")?;
-            for (i, expr) in returning.iter().enumerate() {
-                if i > 0 {
-                    write!(f, ", ")?;
-                }
-                write!(f, "{expr}")?;
-            }
-        }
-
-        Ok(())
+        write_returning(f, self.returning.as_deref())
     }
 }
 
@@ -1299,6 +1312,8 @@ pub struct DeleteStmt {
     pub(crate) with_clause: Option<WithClause>,
     pub table: String,
     pub(crate) where_clause: Option<Expr>,
+    /// The expressions of a RETURNING clause.
+    pub(crate) returning: Option<Vec<Expr>>,
 }
 
 impl fmt::Display for DeleteStmt {
@@ -1312,7 +1327,7 @@ impl fmt::Display for DeleteStmt {
             write!(f, " WHERE {where_clause}")?;
         }
 
-        Ok(())
+        write_returning(f, self.returning.as_deref())
     }
 }
 
@@ -3152,6 +3167,8 @@ mod tests {
             ]],
             conflict: None,
             upsert: None,
+            select: None,
+            returning: None,
         };
 
         assert_eq!(
@@ -3589,6 +3606,8 @@ mod tests {
             values: vec![vec![Expr::literal(&mut ctx, Literal::Integer(1))]],
             conflict: None,
             upsert: None,
+            select: None,
+            returning: None,
         };
 
         let sql = insert.to_string();
