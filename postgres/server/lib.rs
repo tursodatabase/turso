@@ -1969,6 +1969,7 @@ mod tests {
             .unwrap();
         conn.execute("INSERT INTO w VALUES (1, 5, true, '{1,10}')")
             .unwrap();
+        conn.execute("CREATE SEQUENCE sq").unwrap();
         let integer = |n: i64| vec![vec![Value::from_i64(n)]];
         let cases: &[(&str, &[&str], i64)] = &[
             ("SELECT count(*) FROM w WHERE n = $1", &["05"], 1),
@@ -2035,6 +2036,25 @@ mod tests {
             ("SELECT length(substr('abcdef', $1, $2))", &["02", "03"], 3),
             ("SELECT count(*) FROM generate_series(1, $1)", &["03"], 3),
             ("SELECT count(*) FROM w WHERE n = ANY($1)", &["{5,6}"], 1),
+            ("SELECT a[$1] FROM w", &["02"], 10),
+            ("SELECT a[1 + $1] FROM w", &["01"], 10),
+            ("SELECT (ARRAY[5, 6, 7])[$1]", &["02"], 6),
+            ("SELECT array_length(a[$1:$2], 1) FROM w", &["01", "02"], 2),
+            ("SELECT (a[$1:$2])[1] FROM w", &["02", "02"], 10),
+            ("SELECT setval('sq', $1)", &["010"], 10),
+            ("SELECT setval('sq', $1, $2)", &["011", "true"], 11),
+            ("SELECT count(*) FROM w WHERE $1 IN (SELECT n FROM w)", &["05"], 1),
+            ("SELECT count(*) FROM w WHERE $1 = (SELECT n FROM w)", &["05"], 1),
+            ("SELECT n = -$1 FROM w", &["-05"], 1),
+            ("SELECT (ARRAY[1, $1])[2]", &["07"], 7),
+            ("SELECT n & $1 FROM w", &["04"], 4),
+            ("SELECT CASE n WHEN $1 THEN 1 ELSE 2 END FROM w", &["05"], 1),
+            ("SELECT coalesce(NULL::bigint, $1) = 5000000000", &["5000000000"], 1),
+            ("SELECT coalesce(NULL::numeric, $1) = 9", &["09"], 1),
+            ("SELECT coalesce(NULL::float8, $1) = 2.5", &["2.5"], 1),
+            ("SELECT coalesce(NULL::boolean, $1)", &["true"], 1),
+            ("SELECT greatest(DATE '2024-01-15', $1) = DATE '2024-02-01'", &["2024-02-01"], 1),
+            ("SELECT count(*) FROM (SELECT n FROM w UNION ALL SELECT $1) u WHERE n = 5", &["05"], 2),
         ];
         for (sql, texts, expected) in cases {
             assert_eq!(

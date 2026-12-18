@@ -151,21 +151,40 @@ pub(crate) fn choose_function(
     Ok(cast_integer_parameters(&name, &args, choice))
 }
 
-/// FIXME(pg-catalog): The rows of pg_proc give these arguments the type int4. The rows decide this once the calls are resolved through them.
+/// FIXME(pg-catalog): The rows of pg_proc, and `transformContainerSubscripts` for a subscript, give these arguments an integer type. The rows decide this once the calls are resolved through them.
 /// `choice` with the cast of each parameter that is an argument PostgreSQL
 /// takes as an integer, in a call that is not resolved through pg_proc: the
-/// scale of `round` and `trunc`, and the dimension of `array_length`,
-/// `array_lower` and `array_upper`. A parameter holds the text it was sent as.
+/// scale of `round` and `trunc`, the dimension of `array_length`,
+/// `array_lower` and `array_upper`, the subscript and the bounds of a slice
+/// of an array, which the translator writes as `array_element` and
+/// `array_slice`, and the value of `setval`, whose third argument is a
+/// boolean. A parameter holds the text it was sent as.
 fn cast_integer_parameters(
     name: &str,
     args: &[OperandType],
     choice: FunctionChoice,
 ) -> FunctionChoice {
-    let takes_integer_second = matches!(
-        name,
-        "round" | "trunc" | "array_length" | "array_lower" | "array_upper"
-    );
-    if !takes_integer_second || args.len() != 2 || !matches!(args[1], OperandType::Untyped) {
+    let is_array = |arg: &OperandType| match arg {
+        OperandType::Registered(ty) => ty.array_dimensions > 0,
+        OperandType::Engine {
+            array_dimensions, ..
+        } => *array_dimensions > 0,
+        _ => false,
+    };
+    let (integers, integer_type) = match name {
+        "round" | "trunc" | "array_length" | "array_lower" | "array_upper" if args.len() == 2 => {
+            (1..2, "int4")
+        }
+        "array_element" | "array_slice" if args.first().is_some_and(is_array) => {
+            (1..args.len(), "int4")
+        }
+        "setval" if args.len() >= 2 => (1..2, "int8"),
+        _ => return choice,
+    };
+    if !args[1..]
+        .iter()
+        .any(|arg| matches!(arg, OperandType::Untyped))
+    {
         return choice;
     }
     let mut chosen = match choice {
@@ -176,11 +195,20 @@ fn cast_integer_parameters(
             cast_result: None,
         },
     };
-    if chosen.cast_args.len() < 2 {
-        chosen.cast_args.resize(2, None);
+    if chosen.cast_args.len() < args.len() {
+        chosen.cast_args.resize(args.len(), None);
     }
-    if chosen.cast_args[1].is_none() {
-        chosen.cast_args[1] = Some(type_named("int4"));
+    for index in integers {
+        if matches!(args[index], OperandType::Untyped) && chosen.cast_args[index].is_none() {
+            chosen.cast_args[index] = Some(type_named(integer_type));
+        }
+    }
+    // `setval(sequence, value, is_called)`.
+    if name == "setval"
+        && matches!(args.get(2), Some(OperandType::Untyped))
+        && chosen.cast_args[2].is_none()
+    {
+        chosen.cast_args[2] = Some(type_named("boolean"));
     }
     FunctionChoice::Chosen(chosen)
 }
