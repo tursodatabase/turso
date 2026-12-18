@@ -7259,7 +7259,7 @@ impl CursorTrait for BTreeCursor {
     /// 3. LoadPage -> load the page.
     /// 4. FindCell -> find the cell to be deleted in the page.
     /// 5. ClearOverflowPages -> Clear the overflow pages if there are any before dropping the cell, then if we are in a leaf page we just drop the cell in place.
-    /// if we are in interior page, we need to rotate keys in order to replace current cell (InteriorNodeReplacement).
+    ///    if we are in interior page, we need to rotate keys in order to replace current cell (InteriorNodeReplacement).
     /// 6. InteriorNodeReplacement -> we copy the left subtree leaf node into the deleted interior node's place.
     /// 7. Balancing -> perform balancing
     /// 8. PostInteriorNodeReplacement -> if an interior node was replaced, we need to advance the cursor once.

@@ -1,5 +1,11 @@
 use crate::sync::Mutex;
 
+/// The proof that the caller holds the lock of the clock. Only the clock makes it, and
+/// only inside `get_timestamp`, so a function that takes `&ClockLocked` runs under the
+/// clock lock. The exclusive transaction protocol of `turso_protocols::mvcc` needs this:
+/// it treats each action under the clock lock as one atomic step.
+pub struct ClockLocked(());
+
 /// Logical clock.
 pub trait LogicalClock: Send + Sync {
     /// Generates the next timestamp, calls `f` with it, then returns it.
@@ -7,8 +13,9 @@ pub trait LogicalClock: Send + Sync {
     /// Implementations that guard concurrent commit protocols (e.g.
     /// [`MvccClock`]) hold their internal lock across the `f` call, so
     /// that the timestamp is published (e.g. stored as `Preparing(ts)`)
-    /// before any other caller can observe a timestamp.
-    fn get_timestamp<F: FnOnce(u64)>(&self, f: F) -> u64;
+    /// before any other caller can observe a timestamp. `f` gets a
+    /// [`ClockLocked`] token as the proof of this lock.
+    fn get_timestamp<F: FnOnce(u64, &ClockLocked)>(&self, f: F) -> u64;
     fn reset(&self, ts: u64);
     /// Spec helper: the timestamp that the next `get_timestamp` call returns.
     #[cfg(anodized_panic)]
@@ -98,11 +105,11 @@ impl MvccClock {
 }
 
 impl LogicalClock for MvccClock {
-    fn get_timestamp<F: FnOnce(u64)>(&self, f: F) -> u64 {
+    fn get_timestamp<F: FnOnce(u64, &ClockLocked)>(&self, f: F) -> u64 {
         let mut guard = self.inner.lock();
         let ts = *guard;
         *guard += 1;
-        f(ts);
+        f(ts, &ClockLocked(()));
         ts
     }
 

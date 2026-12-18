@@ -1,0 +1,13 @@
+[package]
+name = "turso_protocols"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The protocol cores of Turso, which Aeneas translates to Lean"
+
+[lints]
+workspace = true
+
+[dependencies]
