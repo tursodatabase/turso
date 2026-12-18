@@ -27,10 +27,10 @@ addr  opcode         p1  p2  p3  p4        p5  comment
    9  MustBeInt       2   0   0             0
   10  Goto            0  12   0             0
   11  NewRowid        1   2   0             0  r[2]=rowid
-  12  Affinity        3   3   0             0  r[3..6] = D, D, D
-  13  NotExists       1  16   2             0
-  14  Copy            2   1   0             0  r[1]=r[2]
-  15  Goto            0  28   0             0
+  12  NotExists       1  15   2             0
+  13  Copy            2   1   0             0  r[1]=r[2]
+  14  Goto            0  28   0             0
+  15  Affinity        3   3   0             0  r[3..6] = D, D, D
   16  Copy            4   7   0             0  r[7]=r[4]
   17  Copy            2   8   0             0  r[8]=r[2]
   18  Affinity        7   1   0             0  r[7..8] = D

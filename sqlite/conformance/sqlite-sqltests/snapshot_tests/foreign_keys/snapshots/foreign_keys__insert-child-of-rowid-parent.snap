@@ -24,9 +24,9 @@ addr  opcode         p1  p2  p3  p4                             p5  comment
    7  MustBeInt       2   0   0                                  0
    8  Goto            0  10   0                                  0
    9  NewRowid        0   2   0                                  0  r[2]=rowid
-  10  Affinity        3   2   0                                  0  r[3..5] = D, D
-  11  NotExists       0  13   2                                  0
-  12  Halt         1555   0   0  c_rowid.id                      0  ABORT
+  10  NotExists       0  12   2                                  0
+  11  Halt         1555   0   0  c_rowid.id                      0  ABORT
+  12  Affinity        3   2   0                                  0  r[3..5] = D, D
   13  MakeRecord      3   2   5                                  0  r[5]=mkrec(r[3..4])
   14  IsNull          4  23   0                                  0  if (r[4]==NULL) goto 23
   15  OpenRead        1   2   0  k(2,B,B)                        0  =p_rowid, root=2, iDb=0

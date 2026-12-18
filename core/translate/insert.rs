@@ -916,46 +916,61 @@ pub(super) fn compile_insert(
             !column.is_generated() && !has_custom_type(column)
         })?;
     }
-    if !has_before_triggers {
-        emit_input_conversion(
-            program,
-            resolver,
-            ctx.table,
-            insertion.first_col_register(),
-            &ctx.table.column_layout()?,
-            StatementValues::of_insert(program),
-            &value_sources,
-        )?;
-    }
-    if let Some(type_check_table) = &maybe_type_check_table {
-        if !program.flags.writes_stored_values() {
-            // Encode values for columns with custom types.
-            emit_custom_type_encode(program, resolver, &insertion, &ctx.table.name.key())?;
-            if let BoundRowid::Alias {
-                column_index,
-                resolved_type: Some(ty),
-                ..
-            } = &columns.rowid
-            {
-                super::expr::emit_store_value(
-                    program,
-                    ty,
-                    insertion.key_register(),
-                    super::expr::Coerce::WithArgs(&table.columns()[*column_index].ty_params),
-                    resolver,
-                )?;
-            }
+    let table_ref = ctx.table;
+    let layout = ctx.table.column_layout()?;
+    let mut convert_row = |program: &mut ProgramBuilder, resolver: &Resolver| -> Result<()> {
+        if !has_before_triggers {
+            emit_input_conversion(
+                program,
+                resolver,
+                table_ref,
+                insertion.first_col_register(),
+                &layout,
+                StatementValues::of_insert(program),
+                &value_sources,
+            )?;
         }
+        if let Some(type_check_table) = &maybe_type_check_table {
+            if !program.flags.writes_stored_values() {
+                // Encode values for columns with custom types.
+                emit_custom_type_encode(program, resolver, &insertion, &table_ref.name.key())?;
+                if let BoundRowid::Alias {
+                    column_index,
+                    resolved_type: Some(ty),
+                    ..
+                } = &columns.rowid
+                {
+                    super::expr::emit_store_value(
+                        program,
+                        ty,
+                        insertion.key_register(),
+                        super::expr::Coerce::WithArgs(&table.columns()[*column_index].ty_params),
+                        resolver,
+                    )?;
+                }
+            }
 
-        // Post-encode TypeCheck: validate that encode produced the correct storage type (BASE).
-        // We don't check generated columns in this initial pass because their dependencies could
-        // still be REPLACEd.
-        program.emit_insn(Insn::TypeCheck {
-            start_reg: insertion.first_col_register(),
-            count: insertion.num_non_virtual_cols,
-            check_generated: false,
-            table_reference: Arc::clone(type_check_table),
-        });
+            // Post-encode TypeCheck: validate that encode produced the correct storage type (BASE).
+            // We don't check generated columns in this initial pass because their dependencies could
+            // still be REPLACEd.
+            program.emit_insn(Insn::TypeCheck {
+                start_reg: insertion.first_col_register(),
+                count: insertion.num_non_virtual_cols,
+                check_generated: false,
+                table_reference: Arc::clone(type_check_table),
+            });
+        }
+        Ok(())
+    };
+    // As SQLite (`bAffinityDone` in sqlite3GenerateConstraintChecks), convert the row after
+    // the check of its rowid conflict and before the checks of its UNIQUE indexes, unless an
+    // earlier step reads the converted row. So a row that a rowid conflict skips or updates
+    // keeps the values that the statement gave, also values of a wrong type for STRICT.
+    let converts_before_rowid_conflict = types_checked_first
+        || !ctx.table.check_constraints.is_empty()
+        || ctx.table.columns().iter().any(has_custom_type);
+    if converts_before_rowid_conflict {
+        convert_row(program, resolver)?;
     }
     emit_notnulls(program, &ctx, &insertion, resolver, true, |column| {
         !column.is_generated() && (types_checked_first || has_custom_type(column))
@@ -970,14 +985,14 @@ pub(super) fn compile_insert(
             &btree_table,
         )?;
 
-        if let Some(type_check_table) = maybe_type_check_table {
+        if let Some(type_check_table) = &maybe_type_check_table {
             program.emit_insn(Insn::TypeCheck {
                 start_reg: insertion.first_col_register(),
                 count: ctx.table.columns().len(),
                 //TODO here we could eventually type-check only virtual columns and the stored
                 // columns that have NOT NULL REPLACE.
                 check_generated: true,
-                table_reference: type_check_table,
+                table_reference: Arc::clone(type_check_table),
             });
         }
 
@@ -1091,6 +1106,7 @@ pub(super) fn compile_insert(
         &insertion,
         &constraints,
         &mut preflight_ctx,
+        (!converts_before_rowid_conflict).then_some(&mut convert_row),
     )?;
 
     // Create and insert the record
@@ -3843,6 +3859,9 @@ fn emit_unique_index_check(
 // DO UPDATE (matching target) -> fetch conflicting rowid and jump to `upsert_entry`.
 //
 // otherwise, raise SQLITE_CONSTRAINT_UNIQUE
+//
+// `convert_row`, when given, converts the row before the first UNIQUE index check, or after
+// the checks when there is no UNIQUE index.
 fn emit_preflight_constraint_checks(
     program: &mut ProgramBuilder,
     ctx: &mut InsertEmitCtx,
@@ -3850,6 +3869,7 @@ fn emit_preflight_constraint_checks(
     insertion: &Insertion,
     constraints: &ConstraintsToCheck,
     preflight: &mut PreflightCtx,
+    mut convert_row: Option<impl FnMut(&mut ProgramBuilder, &Resolver) -> Result<()>>,
 ) -> Result<()> {
     let mut seen_replace = false;
     for (constraint, position) in &constraints.constraints_to_check {
@@ -3901,6 +3921,9 @@ fn emit_preflight_constraint_checks(
                 )?;
             }
             ResolvedUpsertTarget::Index(index) => {
+                if let Some(mut convert_row) = convert_row.take() {
+                    convert_row(program, resolver)?;
+                }
                 emit_index_uniqueness_check(
                     program,
                     ctx,
@@ -3937,6 +3960,9 @@ fn emit_preflight_constraint_checks(
             }
         }
         program.preassign_label_to_next_insn(recheck_done);
+    }
+    if let Some(mut convert_row) = convert_row {
+        convert_row(program, resolver)?;
     }
     Ok(())
 }

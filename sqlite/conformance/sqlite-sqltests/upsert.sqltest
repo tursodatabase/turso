@@ -2022,3 +2022,21 @@ test upsert-target-where-subquery-cte {
 expect {
     1|4
 }
+
+# As in SQLite, a row gets the affinity of its columns after its rowid
+# conflict and before its UNIQUE index conflicts. So excluded has the value
+# that the INSERT gave on a rowid conflict, and the converted value on a
+# UNIQUE index conflict.
+test upsert-excluded-affinity-after-rowid-conflict {
+    CREATE TABLE ea1 (id INTEGER PRIMARY KEY, b INTEGER, c);
+    INSERT INTO ea1 VALUES (1, 1, NULL);
+    INSERT INTO ea1 VALUES (1, '5', NULL) ON CONFLICT (id) DO UPDATE SET c = typeof(excluded.b);
+    CREATE TABLE ea2 (id INTEGER PRIMARY KEY, b INTEGER UNIQUE, c);
+    INSERT INTO ea2 VALUES (1, 1, NULL);
+    INSERT INTO ea2 VALUES (2, '1', NULL) ON CONFLICT (b) DO UPDATE SET c = typeof(excluded.b);
+    SELECT c FROM ea1 UNION ALL SELECT c FROM ea2;
+}
+expect {
+    text
+    integer
+}
