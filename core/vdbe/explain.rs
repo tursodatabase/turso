@@ -2615,6 +2615,7 @@ fn insn_to_row(
                     roots,
                     dropped_roots,
                     message_register,
+                    partial,
                 } = data.as_ref();
                 (
                     "IntegrityCk",
@@ -2623,7 +2624,10 @@ fn insn_to_row(
                     0,
                     Value::build_text(""),
                     0,
-                    format!("db={db} roots={roots:?} dropped_roots={dropped_roots:?} message_register={message_register}"),
+                    format!(
+                        "db={db} roots={roots:?} dropped_roots={dropped_roots:?} message_register={message_register}{}",
+                        if *partial { " partial" } else { "" }
+                    ),
                 )
             }
             Insn::RowData { cursor_id, dest } => (

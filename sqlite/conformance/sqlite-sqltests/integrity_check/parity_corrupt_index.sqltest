@@ -16,3 +16,27 @@ test quick-check-corrupt-missing-index-entry {
 expect {
     wrong # of entries in index idx_b
 }
+
+# With a table name, only that table and its indexes are checked
+test integrity-check-of-corrupt-table {
+    PRAGMA integrity_check(t);
+}
+expect unordered {
+    wrong # of entries in index idx_b
+    row 3 missing from index idx_b
+}
+
+test integrity-check-of-schema-table-in-corrupt-database {
+    PRAGMA integrity_check(sqlite_schema);
+}
+expect {
+    ok
+}
+
+# The database has two errors. Turso and SQLite report them in a different order.
+test integrity-check-error-limit {
+    PRAGMA integrity_check(1);
+}
+expect pattern {
+    \A(wrong # of entries in|row 3 missing from) index idx_b\z
+}

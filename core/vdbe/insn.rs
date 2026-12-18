@@ -355,6 +355,10 @@ pub struct IntegrityCkData {
     pub roots: Vec<i64>,
     pub dropped_roots: Vec<i64>,
     pub message_register: usize,
+    /// True when `roots` holds only the b-trees of one table, as in
+    /// `PRAGMA integrity_check(t)`. Then the pages of the other b-trees are not
+    /// marked, so the page-usage check is not done.
+    pub partial: bool,
 }
 
 /// Data for AddSequence instruction (boxed to keep Insn small).

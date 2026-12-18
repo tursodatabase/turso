@@ -36,6 +36,40 @@ expect unordered {
     row 3 missing from index idx_b
 }
 
+# With a table name, only that table and its indexes are checked
+test integrity-check-of-one-table {
+    CREATE TABLE main.other(x);
+    PRAGMA integrity_check(other);
+    PRAGMA quick_check(other);
+}
+expect {
+    ok
+    ok
+}
+
+test integrity-check-of-unknown-table {
+    PRAGMA main.integrity_check(nope);
+}
+expect error {
+    no such table: main.nope
+}
+
+test integrity-check-of-index-name {
+    CREATE TABLE t(x);
+    CREATE INDEX i ON t(x);
+    PRAGMA integrity_check(i);
+}
+expect error {
+    no such table: i
+}
+
+test integrity-check-of-keyword {
+    PRAGMA integrity_check(on);
+}
+expect error {
+    no such table: on
+}
+
 # Test basic quick_check on empty database
 test quick-check-empty {
     PRAGMA quick_check;
