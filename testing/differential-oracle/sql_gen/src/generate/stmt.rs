@@ -422,7 +422,7 @@ pub fn generate_insert<C: Capabilities>(
 
     // --- Upsert ---
     let upsert = if ctx.gen_bool_with_prob(insert_config.upsert_probability) {
-        generate_upsert(generator, ctx, &table, &columns)?
+        generate_upsert(generator, ctx, &table, &columns, values.len())?
     } else {
         None
     };

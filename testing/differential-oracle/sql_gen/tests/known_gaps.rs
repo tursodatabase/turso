@@ -582,6 +582,77 @@ fn upserts_do_nothing_where_sqlite_skips_a_set_null_check_while_the_gap_is_avoid
 }
 
 #[test]
+fn no_multi_row_do_update_in_a_transaction_while_the_gap_is_avoided() {
+    let schema = SchemaBuilder::new()
+        .table(Table::new(
+            "t",
+            vec![
+                ColumnDef::new("a", DataType::Integer).primary_key(),
+                ColumnDef::new("b", DataType::Integer),
+            ],
+        ))
+        .build();
+    let gap = KnownGap::UpsertKeepsEarlierRowsAfterErrorInBundledSqlite;
+    let multi_row_do_updates = |avoided| {
+        let mut policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default()
+        };
+        policy.insert_config.upsert_probability = 1.0;
+        policy.insert_config.upsert_do_nothing_probability = 0.0;
+        policy.insert_config.cte_probability = 0.0;
+        let generator: SqlGen<Full> = SqlGen::new(schema.clone(), policy);
+        let mut count = 0;
+        let mut written = 0;
+        for seed in SEEDS {
+            let mut ctx = Context::new_with_seed(seed);
+            ctx.transaction_mut().apply(&Stmt::Begin);
+            let sql = sql_gen::generate::stmt::generate_insert(&generator, &mut ctx)
+                .expect("the statement is generated")
+                .to_string();
+            count += ctx.avoided_gap_count(gap);
+            if sql.contains("DO UPDATE") && values_rows(&sql) > 1 {
+                written += 1;
+            }
+        }
+        (written, count)
+    };
+    let (written, count) = multi_row_do_updates(AvoidedGaps::all());
+    assert_eq!(written, 0);
+    assert!(count > 0);
+    assert!(multi_row_do_updates(AvoidedGaps::none()).0 > 0);
+}
+
+/// The number of rows in the VALUES clause of the INSERT `sql`: the
+/// parenthesized groups outside string literals, up to the first word after
+/// them, such as ON CONFLICT.
+fn values_rows(sql: &str) -> usize {
+    let start = sql
+        .find(" VALUES ")
+        .expect("the INSERT has a VALUES clause")
+        + " VALUES ".len();
+    let mut rows = 0;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    for c in sql[start..].chars() {
+        match c {
+            '\'' => in_string = !in_string,
+            _ if in_string => {}
+            '(' => {
+                if depth == 0 {
+                    rows += 1;
+                }
+                depth += 1;
+            }
+            ')' => depth -= 1,
+            c if depth == 0 && c.is_alphabetic() => break,
+            _ => {}
+        }
+    }
+    rows
+}
+
+#[test]
 fn no_update_or_replace_of_a_parent_with_two_unique_indexes_while_the_gap_is_avoided() {
     // `t` has two UNIQUE indexes besides its INTEGER PRIMARY KEY, and a key
     // with or without an action references it.
