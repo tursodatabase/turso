@@ -1080,6 +1080,43 @@ impl Dialect for NoMinusForTextDialect {
             )
         };
         match name.to_ascii_lowercase().as_str() {
+            "generate_series"
+                if args
+                    .iter()
+                    .any(|arg| matches!(arg, OperandType::StringLiteral(_))) =>
+            {
+                Err(LimboError::ParseError(
+                    "no generate_series for text".to_string(),
+                ))
+            }
+            "generate_series" if args.len() == 2 && !is_integer(&args[0]) => {
+                Ok(FunctionChoice::Chosen(ChosenFunction {
+                    function: None,
+                    cast_args: vec![
+                        Some(turso_core::ast::Type {
+                            name: "INTEGER".to_string(),
+                            size: None,
+                            array_dimensions: 0,
+                        }),
+                        None,
+                    ],
+                    cast_result: None,
+                }))
+            }
+            "generate_series" if args.len() == 1 => Ok(FunctionChoice::Chosen(ChosenFunction {
+                function: Some("abs".to_string()),
+                cast_args: vec![],
+                cast_result: None,
+            })),
+            "generate_series" if args.len() == 3 => Ok(FunctionChoice::Chosen(ChosenFunction {
+                function: None,
+                cast_args: vec![],
+                cast_result: Some(turso_core::ast::Type {
+                    name: "TEXT".to_string(),
+                    size: None,
+                    array_dimensions: 0,
+                }),
+            })),
             "lower" if args.iter().any(is_integer) => Ok(FunctionChoice::Chosen(ChosenFunction {
                 function: None,
                 cast_args: vec![Some(turso_core::ast::Type {
@@ -3128,6 +3165,47 @@ fn a_declared_parameter_of_an_unregistered_type_is_refused() {
                 "the type {name} of parameter $1 is not a registered type"
             )),
             "{err}"
+        );
+    }
+}
+
+#[test]
+fn dialect_chooses_a_table_function_by_the_types_of_its_arguments() {
+    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect));
+    let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TYPE mood AS ENUM ('sad', 'ok')")
+        .unwrap();
+
+    let error = conn
+        .prepare("SELECT value FROM generate_series('a', 3)")
+        .expect_err("refused")
+        .to_string();
+    assert!(error.contains("no generate_series for text"), "{error}");
+
+    let casts = |sql: &str| {
+        let rows = conn
+            .prepare(format!("EXPLAIN {sql}"))
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        rows.iter()
+            .filter(|row| row[1].to_string() == "Cast")
+            .count()
+    };
+    assert_eq!(casts("SELECT value FROM generate_series(1, 3)"), 0);
+    assert_eq!(casts("SELECT value FROM generate_series(1.5, 3)"), 1);
+
+    for sql in [
+        "SELECT value FROM generate_series(3)",
+        "SELECT value FROM generate_series(1, 3, 1)",
+    ] {
+        let error = conn.prepare(sql).expect_err(sql).to_string();
+        assert!(
+            error.contains("names a function or a result type"),
+            "{sql}: {error}"
         );
     }
 }

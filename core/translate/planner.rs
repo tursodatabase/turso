@@ -13,7 +13,10 @@ use crate::translate::plan::BitSet;
 use crate::translate::plan::{Window, WindowFunction};
 use crate::translate::{
     emitter::Resolver,
-    expr::{expr_is_nondeterministic, expr_is_volatile, expr_vector_size, BindScope, WalkControl},
+    expr::{
+        choose_table_function_arguments, expr_is_nondeterministic, expr_is_volatile,
+        expr_vector_size, BindScope, WalkControl,
+    },
     plan::{NonFromClauseSubquery, SubqueryOrigin, SubqueryState},
     select::{bare_name, clause_visibility},
 };
@@ -1164,9 +1167,13 @@ pub(super) fn append_vtab_predicates_to_where_clause(
         .catalog
         .dialect
         .table_function_arguments_read_only_earlier_tables();
+    let mut bound = Vec::with_capacity(vtab_predicates.len());
     for mut expr in vtab_predicates.drain(..) {
-        let table_function = vtab_predicate_table_id(&expr)
-            .expect("a table-function argument must constrain its hidden column");
+        let (table_function, _) = split_vtab_predicate(&mut expr).ok_or_else(|| {
+            crate::LimboError::InternalError(
+                "a table-function argument does not constrain its hidden column".to_string(),
+            )
+        })?;
         let hidden_tables = if reads_only_earlier_tables {
             tables_from(table_references, table_function)
         } else {
@@ -1189,12 +1196,19 @@ pub(super) fn append_vtab_predicates_to_where_clause(
             binder,
             connection,
         )?;
-
+        bound.push((table_function, expr));
+    }
+    choose_table_functions(&mut bound, table_references, resolver)?;
+    for (table_function, expr) in bound {
         // SQLite treats a table-function argument as an ON term for that table.
         // This keeps the term with the table when a later RIGHT JOIN adds NULL rows.
         let table_reference = table_references
             .find_joined_table_by_internal_id(table_function)
-            .expect("a table-function argument must have a table reference");
+            .ok_or_else(|| {
+                crate::LimboError::InternalError(
+                    "a table-function argument has no table".to_string(),
+                )
+            })?;
         let join = JoinOrigin::new(
             table_function,
             table_reference
@@ -1211,6 +1225,43 @@ pub(super) fn append_vtab_predicates_to_where_clause(
     Ok(())
 }
 
+/// Asks the dialect to choose each table function from the types of its bound
+/// arguments, which `bound` lists in the order of the call, a table function
+/// after another.
+fn choose_table_functions(
+    bound: &mut [(TableInternalId, Expr)],
+    table_references: &TableReferences,
+    resolver: &Resolver,
+) -> Result<()> {
+    let mut rest = bound;
+    while let Some(&(table_function, _)) = rest.first() {
+        let count = rest
+            .iter()
+            .take_while(|(table, _)| *table == table_function)
+            .count();
+        let (call, after) = rest.split_at_mut(count);
+        rest = after;
+        let internal_error = || {
+            crate::LimboError::InternalError("a table-function argument has no table".to_string())
+        };
+        let table = table_references
+            .find_joined_table_by_internal_id(table_function)
+            .ok_or_else(internal_error)?;
+        let mut arguments = call
+            .iter_mut()
+            .map(|(_, predicate)| split_vtab_predicate(predicate).map(|(_, argument)| argument))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(internal_error)?;
+        choose_table_function_arguments(
+            table.table.name(),
+            &mut arguments,
+            table_references,
+            resolver,
+        )?;
+    }
+    Ok(())
+}
+
 /// The table `first` and every table listed after it.
 fn tables_from(table_references: &TableReferences, first: TableInternalId) -> Vec<TableInternalId> {
     table_references
@@ -1221,24 +1272,26 @@ fn tables_from(table_references: &TableReferences, first: TableInternalId) -> Ve
         .collect()
 }
 
-/// Get the source table from `hidden_column = +(argument)`.
-fn vtab_predicate_table_id(expr: &Expr) -> Option<TableInternalId> {
-    match expr {
-        Expr::Binary(lhs, ast::Operator::Equals, rhs)
-            if matches!(rhs.as_ref(), Expr::Unary(ast::UnaryOperator::Positive, _)) =>
-        {
-            match lhs.as_ref() {
-                Expr::Column {
-                    table,
-                    database: _database,
-                    column: _column,
-                    is_rowid_alias: _is_rowid_alias,
-                } => Some(*table),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
+/// The table and the argument of a term `hidden_column = +(argument)`, which
+/// is how `transform_args_into_where_terms` writes the argument of a table
+/// function.
+fn split_vtab_predicate(expr: &mut Expr) -> Option<(TableInternalId, &mut Expr)> {
+    let Expr::Binary(lhs, ast::Operator::Equals, rhs) = expr else {
+        return None;
+    };
+    let Expr::Column {
+        table,
+        database: _database,
+        column: _column,
+        is_rowid_alias: _is_rowid_alias,
+    } = lhs.as_ref()
+    else {
+        return None;
+    };
+    let Expr::Unary(ast::UnaryOperator::Positive, argument) = rhs.as_mut() else {
+        return None;
+    };
+    Some((*table, argument))
 }
 
 /// Splits `predicate` at its top-level ANDs and adds the parts to

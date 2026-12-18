@@ -241,17 +241,56 @@ fn choose_function_call(
     if let Some(function) = chosen.function {
         *name = ast::Name::exact(function);
     }
-    for (arg, ty) in args.iter_mut().zip(chosen.cast_args) {
-        let Some(ty) = ty else {
-            continue;
-        };
-        let value = std::mem::replace(arg.as_mut(), ast::Expr::Literal(ast::Literal::Null));
-        **arg = ast::Expr::Cast {
-            expr: Box::new(value),
-            type_name: Some(ty),
-        };
-    }
+    cast_arguments(args.iter_mut().map(|arg| arg.as_mut()), chosen.cast_args);
     Ok(chosen.cast_result)
+}
+
+/// Casts each argument to the type that the choice of the call names for it.
+fn cast_arguments<'a>(
+    args: impl Iterator<Item = &'a mut ast::Expr>,
+    types: Vec<Option<ast::Type>>,
+) {
+    for (arg, ty) in args.zip(types) {
+        if let Some(ty) = ty {
+            let value = std::mem::replace(arg, ast::Expr::Literal(ast::Literal::Null));
+            *arg = ast::Expr::cast(value, Some(ty));
+        }
+    }
+}
+
+/// Asks the dialect to choose the call of the table function `name`, as it
+/// chooses the call of a function in an expression, from the types of its
+/// bound arguments `args`, and casts the arguments that the choice names. The
+/// table function that runs is the one that was written, and its columns have
+/// their own types, so a choice that names a function or a result type is an
+/// error.
+pub(crate) fn choose_table_function_arguments(
+    name: &str,
+    args: &mut [&mut ast::Expr],
+    tables: &TableReferences,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    if resolver.schema().type_registry().is_empty() {
+        return Ok(());
+    }
+    let context = ExprContext::new(Some(tables), resolver);
+    let env = context.type_env();
+    let choice = resolver.catalog.dialect.choose_function(name, false, &|| {
+        args.iter()
+            .map(|arg| operand_type(arg, &env, OperandType::Null))
+            .collect()
+    })?;
+    let FunctionChoice::Chosen(chosen) = choice else {
+        return Ok(());
+    };
+    if chosen.function.is_some() || chosen.cast_result.is_some() {
+        return Err(crate::LimboError::InternalError(format!(
+            "the choice of the table function {name} names a function or a result type, \
+             which a table function does not take"
+        )));
+    }
+    cast_arguments(args.iter_mut().map(|arg| &mut **arg), chosen.cast_args);
+    Ok(())
 }
 
 /// Asks the dialect to choose the `=` of `lhs IN (SELECT rhs ...)`, where
