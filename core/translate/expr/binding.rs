@@ -550,7 +550,7 @@ fn bind_self_reference_of(
             }),
             unmatched_right_rows_plan: None,
             table: table.clone(),
-            identifier: table.name().to_ascii_lowercase(),
+            identifier: table.name().to_ascii_lowercase().into(),
             has_alias: false,
             internal_id,
             join_info: None,

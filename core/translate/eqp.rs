@@ -28,7 +28,7 @@ impl EqpTable {
     pub(crate) fn from_joined(table: &JoinedTable) -> Self {
         let name = table.table.legacy_name();
         Self {
-            alias: (name != table.identifier).then(|| table.identifier.clone()),
+            alias: (name != table.identifier).then(|| table.identifier.to_string()),
             name,
         }
     }

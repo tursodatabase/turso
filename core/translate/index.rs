@@ -532,7 +532,7 @@ pub(crate) fn emit_refill_index(
             }),
             unmatched_right_rows_plan: None,
             table: Table::BTree(tbl.clone()),
-            identifier: tbl_name,
+            identifier: tbl_name.into(),
             has_alias: false,
             internal_id: table_ref,
             join_info: None,

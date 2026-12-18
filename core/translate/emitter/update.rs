@@ -545,7 +545,7 @@ fn prepare_update_write_phase(
         let mut write_phase_tables = TableReferences::new(
             vec![JoinedTable {
                 table: Table::BTree(scratch_table),
-                identifier: "ephemeral_scratch".to_string(),
+                identifier: CompactString::const_new("ephemeral_scratch"),
                 has_alias: false,
                 internal_id: scratch_table_internal_id,
                 op: Operation::Scan(Scan::BTreeTable {

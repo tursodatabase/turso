@@ -750,7 +750,7 @@ fn bind_update_clauses(
         // under its schema name so `RETURNING t.col` works while `RETURNING alias.col`
         // still fails. PostgreSQL keeps the alias.
         if resolver.catalog.dialect.returning_uses_table_name() {
-            returning_target.identifier = returning_target.table.name().to_string();
+            returning_target.identifier = returning_target.table.name().into();
             returning_target.has_alias = false;
         }
         let mut returning_table_references = TableReferences::new(

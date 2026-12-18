@@ -483,7 +483,7 @@ fn bind_delete_clauses(
     let alias = target.identifier.clone();
     let has_alias = target.has_alias;
     if uses_table_name {
-        target.identifier = target.table.name().to_string();
+        target.identifier = target.table.name().into();
         target.has_alias = false;
     }
     let bound = bind_returning(

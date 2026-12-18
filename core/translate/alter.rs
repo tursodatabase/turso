@@ -2433,7 +2433,7 @@ fn emit_check_of_row(
             op: Operation::default_scan_for(&joined_table),
             unmatched_right_rows_plan: None,
             table: joined_table,
-            identifier: table.name.key(),
+            identifier: table.name.compact_key(),
             has_alias: false,
             internal_id: program.table_reference_counter.next(),
             join_info: None,

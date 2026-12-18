@@ -59,7 +59,6 @@ use crate::{
             bind_do_update, emit_upsert, resolve_upsert_target, BoundDoUpdate, ResolvedUpsertTarget,
         },
     },
-    util::normalize_ident,
     vdbe::{
         affinity::Affinity,
         builder::{
@@ -4179,7 +4178,7 @@ fn bind_insert_returning(
     let mut table_references = TableReferences::new(
         vec![JoinedTable {
             table: table.clone(),
-            identifier: normalize_ident(resolver.schema().ident_rules(), table_name),
+            identifier: resolver.schema().ident_rules().key(table_name).into(),
             has_alias: false,
             internal_id: binder.table_reference_counter.next(),
             op: Operation::default_scan_for(table),

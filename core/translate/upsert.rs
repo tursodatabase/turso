@@ -194,10 +194,11 @@ pub(super) fn resolve_upsert_target(
         vec![JoinedTable {
             op: Operation::default_scan_for(table),
             table: table.clone(),
-            identifier: normalize_ident(
-                resolver.schema().ident_rules(),
-                alias.map_or(table.name(), |alias| alias.as_str()),
-            ),
+            identifier: resolver
+                .schema()
+                .ident_rules()
+                .key(alias.map_or(table.name(), |alias| alias.as_str()))
+                .into(),
             has_alias: alias.is_some(),
             internal_id: ast::TableInternalId::SELF_TABLE,
             unmatched_right_rows_plan: None,
@@ -384,7 +385,7 @@ pub(super) fn bind_do_update(
     let mut tables = insert_tables.clone();
     let target = &mut tables.joined_tables_mut()[0];
     if let Some(alias) = table_alias {
-        target.identifier = normalize_ident(resolver.schema().ident_rules(), alias);
+        target.identifier = resolver.schema().ident_rules().key(alias).into();
         target.has_alias = true;
     }
     let namespace = target.namespace;
@@ -406,7 +407,7 @@ pub(super) fn bind_do_update(
     // calls `excluded` hides it, and a subquery that reads it is correlated.
     let excluded = binder.table_reference_counter.next();
     tables.add_outer_query_reference(OuterQueryReference {
-        identifier: "excluded".to_string(),
+        identifier: CompactString::const_new("excluded"),
         has_alias: true,
         internal_id: excluded,
         table,
