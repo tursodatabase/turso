@@ -9,7 +9,7 @@
 use std::ops::Deref;
 use std::sync::Arc;
 
-use turso_ast::{BoundTypes, CollationId, Expr, Parameter, ParameterKind, Typed};
+use turso_ast::{CollationId, ColumnTypes, Expr, Parameter, ParameterKind, Typed};
 use turso_pg_catalog::errcodes;
 
 use crate::typing::catalog::{Catalog, Oid};
@@ -72,7 +72,7 @@ pub(crate) struct StatementTyper {
 
 impl StatementTyper {
     /// The state for one hook call.
-    pub(super) fn parse<'p>(&'p mut self, cx: &'p dyn BoundTypes) -> Parse<'p> {
+    pub(super) fn parse<'p>(&'p mut self, cx: &'p dyn ColumnTypes) -> Parse<'p> {
         Parse {
             typer: &self.typer,
             params: &mut self.params,
@@ -86,7 +86,7 @@ impl StatementTyper {
 pub(super) struct Parse<'p> {
     typer: &'p Typer,
     pub(super) params: &'p mut Params,
-    pub(super) cx: &'p dyn BoundTypes,
+    pub(super) cx: &'p dyn ColumnTypes,
 }
 
 impl<'p> Deref for Parse<'p> {
