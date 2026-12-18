@@ -1733,6 +1733,7 @@ pub(super) fn translate_alter_table(
                         trigger_entry.namespace.database_id,
                         database_id,
                         resolver,
+                        connection,
                     ) {
                         Ok(new_sql) => {
                             if new_sql != trigger_entry.trigger.sql {
@@ -1826,7 +1827,7 @@ pub(super) fn translate_alter_table(
             if rename {
                 check_view_triggers_after_rename(
                     resolver,
-                    connection.dialect().as_ref(),
+                    connection,
                     namespace,
                     &btree,
                     column_index,
@@ -3293,6 +3294,7 @@ fn rewrite_trigger_sql_for_column_rename(
     trigger_database_id: usize,
     target_database_id: usize,
     resolver: &Resolver,
+    connection: &Arc<crate::Connection>,
 ) -> Result<String> {
     // Parse the trigger SQL
     let cmd = crate::dialect::parse_statement(dialect, trigger_sql)
@@ -3330,17 +3332,23 @@ fn rewrite_trigger_sql_for_column_rename(
         &trigger_table_name,
         tbl_name.namespace.as_ref().map(|db| db.as_str()),
     );
-    let trigger_table = trigger_table_namespace
-        .and_then(|namespace| {
-            resolver.with_schema(namespace.database_id, |schema| {
-                schema
-                    .get_btree_table(namespace.id, &trigger_table_name)
-                    .or_else(|| view_as_trigger_table(schema, namespace.id, &trigger_table_name))
-            })
-        })
-        .ok_or_else(|| {
-            LimboError::ParseError(format!("trigger table not found: {trigger_table_name}"))
-        })?;
+    let trigger_table = match trigger_table_namespace {
+        Some(namespace) => match resolver.with_schema(namespace.database_id, |schema| {
+            schema.get_btree_table(namespace.id, &trigger_table_name)
+        }) {
+            Some(table) => Some(table),
+            None => resolver
+                .with_schema(namespace.database_id, |schema| {
+                    schema.get_view(namespace.id, &trigger_table_name)
+                })
+                .map(|view| view_trigger_table(resolver, &view, namespace, connection))
+                .transpose()?,
+        },
+        None => None,
+    }
+    .ok_or_else(|| {
+        LimboError::ParseError(format!("trigger table not found: {trigger_table_name}"))
+    })?;
 
     // Check if this trigger references the column being renamed
     // We need to check if the column exists in the table being renamed
@@ -3531,7 +3539,7 @@ fn rewrite_trigger_sql_for_column_rename(
 /// database of the table.
 fn check_view_triggers_after_rename(
     resolver: &Resolver,
-    dialect: &dyn crate::dialect::Dialect,
+    connection: &Arc<crate::Connection>,
     namespace: NamespaceRef,
     table: &BTreeTable,
     column_index: usize,
@@ -3570,7 +3578,7 @@ fn check_view_triggers_after_rename(
             columns: column_names,
             select,
             ..
-        }))) = crate::dialect::parse_statement(dialect, &view.sql)
+        }))) = crate::dialect::parse_statement(connection.dialect().as_ref(), &view.sql)
         else {
             continue;
         };
@@ -3583,17 +3591,22 @@ fn check_view_triggers_after_rename(
         if columns.is_empty() {
             continue;
         }
-        let columns_before = resolver.with_schema(namespace.database_id, |schema| {
-            schema
-                .get_view(namespace.id, &view.name)
-                .map(|view| view.columns.clone())
-                .filter(|columns| !columns.is_empty())
-        });
+        // The columns of the view before the rename, as a statement on the
+        // view sees them now. A view over `*` has the columns that its table
+        // has now, and the stored columns of the view can be older.
+        let table_before = resolver
+            .with_schema(namespace.database_id, |schema| {
+                schema.get_view(namespace.id, &view.name)
+            })
+            .map(|view| view_trigger_table(resolver, &view, namespace, connection))
+            .transpose()?;
         for trigger in schema_after.get_triggers_for_table(namespace.id, &view.name) {
             // SQLite reads each trigger before the rename too, and reports a
             // trigger that is wrong already without "after rename".
-            if let Some(columns_before) = &columns_before {
-                if let Some(missing) = missing_row_column(trigger, columns_before, &schema_after)? {
+            if let Some(table_before) = &table_before {
+                if let Some(missing) =
+                    missing_row_column(trigger, table_before.columns(), &schema_after)?
+                {
                     return Err(LimboError::ParseError(format!(
                         "error in trigger {}: no such column: {missing}",
                         trigger.name
@@ -3656,28 +3669,26 @@ impl crate::util::AstVisitor for MissingRowColumn<'_> {
     }
 }
 
-/// The view `name` of `namespace` as the table of its INSTEAD OF triggers: a
-/// table with the columns of the view and no rowid. ALTER TABLE cannot
-/// change a view, so the rewrite of such a trigger only reads the names of
-/// these columns.
-fn view_as_trigger_table(
-    schema: &crate::schema::Schema,
-    namespace: NamespaceId,
-    name: &str,
-) -> Option<Arc<BTreeTable>> {
-    let view = schema.get_view(namespace, name)?;
-    Some(Arc::new(BTreeTable::new(
-        schema.ident_rules(),
-        0,
-        view.name.clone(),
-        crate::alloc::vec![],
-        view.columns.clone(),
-        crate::schema::BTreeCharacteristics::empty(),
-        crate::alloc::vec![],
-        crate::alloc::vec![],
-        crate::alloc::vec![],
-        None,
-    )))
+/// The view `view` of `namespace` as the table of its INSTEAD OF triggers,
+/// with the columns of the view as a statement on the view sees them now
+/// (see [crate::translate::view_dml::bind_view_table]). ALTER TABLE cannot
+/// change a view, so the rewrite of such a trigger and the check after the
+/// rename only read the names of these columns.
+fn view_trigger_table(
+    resolver: &Resolver,
+    view: &crate::schema::View,
+    namespace: NamespaceRef,
+    connection: &Arc<crate::Connection>,
+) -> Result<Arc<BTreeTable>> {
+    let mut ids = crate::vdbe::builder::TableRefIdCounter::new();
+    let mut next_cte = 0;
+    let mut binder = crate::translate::bind::BindContext::new(
+        resolver.schema().ident_rules(),
+        &mut ids,
+        &mut next_cte,
+        false,
+    );
+    crate::translate::view_dml::bind_view_table(view, namespace, resolver, &mut binder, connection)
 }
 
 #[derive(Clone, Copy)]
