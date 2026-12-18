@@ -28,9 +28,9 @@ const SEQCACHE_COLUMN: usize = 6;
 const SEQCYCLE_COLUMN: usize = 7;
 
 const BIGINT_OID: i64 = 20;
-/// The oid of `int2` in pg_type.
+/// `int2`.
 const SMALLINT_OID: i64 = 21;
-/// The oid of `int4` in pg_type.
+/// `int4`.
 const INTEGER_OID: i64 = 23;
 
 /// Emits the insertion of the row of a new sequence whose relation has the
@@ -106,7 +106,7 @@ fn sequence_type_oid(data_type: Option<&ast::Type>) -> i64 {
         crate::typer::PgTyper::of_no_database(),
         data_type,
         None,
-        // The type of a sequence is an integer type of pg_catalog.
+        // A sequence's type is a pg_catalog integer type.
         &[],
         &turso_core::UsageRole::none(),
     )

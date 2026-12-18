@@ -696,9 +696,8 @@ const FIXED_PARAMETERS: &[FixedParameter] = &[
         value: "warning",
         validation: FixedValidation::Exact,
     },
-    // The ports of formatting.c read the symbols of these locales. They know
-    // the symbols of the locale C only, which are also those of C.UTF-8, the
-    // locale of the database.
+    // The formatting.c ports know only the C locale's symbols, which are also C.UTF-8's, the
+    // database locale.
     FixedParameter {
         name: "lc_monetary",
         value: "C",

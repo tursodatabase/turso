@@ -589,11 +589,8 @@ fn index_stored_without_a_null_order_keeps_sqlite_null_order_after_reopen() {
     );
 }
 
-/// The engine and the frontend keep tables for themselves in the root
-/// namespace of the main database. PostgreSQL has no such relations, so a
-/// statement that names one fails as a statement that names a table that
-/// does not exist, for each role. The stored table of a catalog is not such
-/// a table: it has an overlay, which a statement reads.
+/// Turso's and the frontend's internal tables fail like missing tables, for every role.
+/// A stored catalog table is not one of them: statements read it through an overlay.
 #[test]
 fn statement_cannot_name_a_table_that_the_engine_keeps_for_itself() {
     let db = TempDatabase::builder().build();
@@ -627,8 +624,7 @@ fn statement_cannot_name_a_table_that_the_engine_keeps_for_itself() {
                 "{role}: {sql}"
             );
         }
-        // The schema table of the engine has the same answer, from the same
-        // lookup of the name.
+        // The engine's schema table fails the same way.
         for (sql, relation) in [
             ("SELECT * FROM sqlite_master", "sqlite_master"),
             ("SELECT name FROM sqlite_schema", "sqlite_schema"),
@@ -654,8 +650,7 @@ fn statement_cannot_name_a_table_that_the_engine_keeps_for_itself() {
                 "{role}: {sql}"
             );
         }
-        // The lookup of a name decides, and not the text of the statement: a
-        // string that has the name of such a table is a string.
+        // The name lookup decides, not the text: a string with such a name is just a string.
         let rows = conn
             .prepare("SELECT 'sqlite_master'")
             .unwrap()

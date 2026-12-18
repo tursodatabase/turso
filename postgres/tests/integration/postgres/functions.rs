@@ -435,8 +435,7 @@ fn sqlstate_of(conn: &PgConnection, sql: &str) -> String {
     error.sqlstate.to_string()
 }
 
-/// pg_is_in_recovery() is false on a primary, as in PostgreSQL 18.7. It
-/// resolves with an empty search path, through pg_catalog.
+/// pg_is_in_recovery() is false, as in PostgreSQL 18.7, also with an empty search path.
 #[turso_macros::test(mvcc)]
 fn test_pg_is_in_recovery_is_false(db: TempDatabase) {
     let conn = db.connect_postgres();
@@ -499,8 +498,7 @@ fn test_pg_current_database_matches_pg_database(db: TempDatabase) {
         query_text(&conn, "SELECT current_catalog"),
         [expected.clone()]
     );
-    // The database of the connection is a row of pg_database, as in
-    // PostgreSQL, and its oid is the same in each session.
+    // The database is a pg_database row, as in PostgreSQL, with the same oid in each session.
     let row = "SELECT oid::text FROM pg_catalog.pg_database WHERE datname = current_database()";
     let oid = query_text(&conn, row);
     assert_eq!(oid.len(), 1);
@@ -680,19 +678,15 @@ fn test_pg_derived_result_column_names(db: TempDatabase) {
     }
 }
 
-/// tursopg has no port of pg_backend_pid and refuses it with 0A000.
-/// PostgreSQL 18.7 gives the process id of the backend, a positive integer.
+/// tursopg has no pg_backend_pid. PostgreSQL 18.7 gives the backend's process id.
 #[turso_macros::test(mvcc)]
 fn test_pg_backend_pid_is_refused(db: TempDatabase) {
     let conn = db.connect_postgres();
     assert_eq!(sqlstate_of(&conn, "SELECT pg_backend_pid()"), "0A000");
 }
 
-/// `pg_get_expr` of `indexprs` names the columns of the relation that the
-/// caller gives. PostgreSQL 18.7 gives `lower(name)` for the table of the
-/// index, and the error "invalid attnum 2 for relation u" (XX000) for a
-/// table with one column. It has no `pg_get_expr(text, regclass)`, so the
-/// last statement fails with 42883 there.
+/// `pg_get_expr` of `indexprs` names the columns of the given relation. PostgreSQL 18.7
+/// gives `lower(name)`, XX000 for a one-column table, and 42883 for the text form.
 #[turso_macros::test(mvcc)]
 fn pg_get_expr_of_an_index_names_the_columns_of_the_given_relation(db: TempDatabase) {
     let conn = db.connect_postgres();
@@ -763,8 +757,7 @@ fn test_pg_native_function_signatures_and_catalogs(db: TempDatabase) {
     ] {
         assert!(conn.prepare(sql).is_err(), "{sql}");
     }
-    // PostgreSQL 18.7 refuses a literal of type pg_node_tree with 0A000
-    // "cannot accept a value of type pg_node_tree".
+    // PostgreSQL 18.7 refuses a pg_node_tree literal with 0A000.
     for sql in [
         "SELECT pg_get_expr('x + 7', 1)",
         "SELECT pg_get_expr('x + 7', 1, true)",
@@ -965,11 +958,8 @@ fn test_pg_jsonb_arrows_with_parameters(db: TempDatabase) {
     let mut stmt = conn
         .prepare("SELECT data ->> $1 FROM items WHERE id = 3")
         .unwrap();
-    // The typer gives $1 the type text (->> of jsonb and text), so the
-    // integer -1 is the key "-1", which an array does not have.
-    // PostgreSQL 18.7:
-    //   PREPARE p AS SELECT '[5,6]'::jsonb ->> $1, pg_typeof($1);
-    //   EXECUTE p(-1);  -- gives NULL | text
+    // $1 is text (jsonb ->> text), so -1 is the key "-1", which an array lacks.
+    // PostgreSQL 18.7 gives NULL | text for `EXECUTE p(-1)`.
     stmt.bind_at(param(1), Value::from_i64(-1)).unwrap();
     assert_eq!(stmt.run_collect_rows().unwrap(), vec![vec![Value::Null]]);
 }
@@ -1018,10 +1008,8 @@ fn test_pg_jsonb_delete_with_parameters(db: TempDatabase) {
 }
 
 /// The PostgreSQL dialect chooses the function of `-` each time a statement
-/// is translated. tursopg refuses an index on a jsonb value with 0A000: the
-/// engine cannot order jsonb keys as PostgreSQL does (jsonb_ops). PostgreSQL
-/// 18.7 makes the index. The statements after it run on the table without
-/// the index, also after a reopen.
+/// is translated. An index on jsonb is refused with 0A000 (no jsonb_ops order), so the
+/// statements run without it, also after a reopen.
 #[turso_macros::test]
 fn test_pg_jsonb_delete_in_index_expression(db: TempDatabase) {
     let conn = db.connect_postgres();

@@ -14,9 +14,8 @@ use crate::{
     Connection, Result, MAIN_DB_ID,
 };
 
-/// `CREATE [OR REPLACE] FUNCTION`. With `types`, the body is bound and
-/// typed with the declared types first, as PostgreSQL's validator of SQL
-/// functions analyzes it with check_function_bodies on.
+/// `CREATE [OR REPLACE] FUNCTION`. With `types`, the body is first bound and typed
+/// with the declared types, as PostgreSQL does with check_function_bodies on.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn translate_create_function(
     or_replace: bool,
@@ -61,8 +60,7 @@ pub fn translate_drop_function(
     translate_function_cmd(&cmd, resolver, program, connection)
 }
 
-/// A statement about an object that only the dialect's catalog knows
-/// ([ast::Stmt::DialectCatalog]).
+/// A statement that only the dialect's catalog knows ([ast::Stmt::DialectCatalog]).
 pub(super) fn translate_dialect_catalog(
     sql: &str,
     resolver: &Resolver,

@@ -27,8 +27,7 @@ pub struct CallContext<'a> {
     pub site: &'a CallSite,
     /// For session settings and the frontend's own state ([Connection::context]).
     pub connection: &'a Arc<Connection>,
-    /// When the statement and its transaction started (PostgreSQL's
-    /// `statement_timestamp()` and `now()`).
+    /// When the statement and its transaction started (`statement_timestamp()`, `now()`).
     pub times: super::StatementTimes,
 }
 
@@ -76,16 +75,9 @@ pub trait AggregateState: Debug + Send + Sync {
     fn finish(&mut self, context: &CallContext<'_>) -> Result<Value>;
 }
 
-/// The rows of one call of a function in FROM, in order. A row has one value
-/// for each column of the function, in the stored form of the type of the
-/// column.
-///
-/// An item can also be IO that the code waits for, such as the IO of a
-/// statement that the code runs on the connection of the call. The engine
-/// then gives the IO to the caller of the statement, and asks for the next
-/// item again when the statement is entered again. The code keeps what it
-/// needs to go on in the iterator. The engine drops the iterator when the
-/// scan ends, and when the statement is reset or dropped during a wait.
+/// The rows of one call of a function in FROM, in stored form.
+/// An item can be IO to wait for. The engine passes it to the caller and asks for the
+/// next item when the statement resumes. A reset or drop during a wait drops the iterator.
 pub type SetRows = Box<dyn Iterator<Item = Result<IOResult<Vec<Value>>>> + Send>;
 
 /// The code of a function that a statement calls in FROM.
@@ -282,7 +274,7 @@ impl Ord for DialectOrdering {
     }
 }
 
-/// One aggregate call of the dialect, as its instructions store it.
+/// One dialect aggregate call, as its instructions store it.
 #[derive(Debug)]
 pub struct DialectAggregate {
     pub site: CallSite,

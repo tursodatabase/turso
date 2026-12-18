@@ -30,14 +30,13 @@ impl StatementValues<'_> {
     }
 }
 
-// FIXME: Each statement still emits its own NOT NULL checks, ENCODE and last type check. INSERT, UPDATE and ON CONFLICT DO UPDATE order them differently, also on a table with no array column, so one order for all would change which error SQLite reports first.
+// FIXME: each statement still emits its own NOT NULL checks, ENCODE and last type check.
+// Their order differs, and one order for all would change which error SQLite reports first.
 /// Converts the values that a statement gave for a row of `table`, in the
 /// registers that start at `start_reg`, to the input types of their columns:
-/// affinity, or for a STRICT table the cast on assignment and then
-/// the type check, which needs the converted values.
-// INSERT, UPDATE, UPSERT and ALTER convert new values only here, so the
-// cast, the type check and their order are the same for each statement
-// (PR 12382). Insn::TypeCheck is not banned: the check
+/// affinity, or for a STRICT table the cast on assignment and then the type check.
+// INSERT, UPDATE, UPSERT and ALTER convert new values only here, so all of them use the
+// same order (PR 12382). Insn::TypeCheck is not banned: the check
 // after ENCODE (BTreeTable::type_check_table_ref) is a different step.
 #[turso_macros::funnel(
     id = "input-conversion",
@@ -118,10 +117,8 @@ pub(in crate::translate) fn emit_generated_column_type_check(
     if generated.is_empty() {
         return Ok(());
     }
-    // The check reads only the generated columns: the row keeps the text of
-    // an array that the statement gives until the array is encoded after
-    // the triggers, and this check refuses that text. The other values
-    // were converted already or come from the table.
+    // Check only the generated columns. The row keeps an array's text until it is
+    // encoded after the triggers, and this check would refuse that text.
     program.emit_insn(Insn::TypeCheck {
         start_reg,
         count: table.columns().len(),

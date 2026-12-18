@@ -998,7 +998,7 @@ impl AggFunc {
             #[cfg(feature = "json")]
             Self::JsonGroupObject => "json_group_object",
             Self::External(_) => "extension function",
-            Self::Dialect(_) => "aggregate of the dialect",
+            Self::Dialect(_) => "dialect aggregate",
         }
     }
 }
@@ -1075,7 +1075,7 @@ pub enum ScalarFunc {
     ConnTxnId,
     IsAutocommit,
     SequenceWatermark,
-    // A test function that the SQLite dialect can still call
+    // A test function that the SQLite dialect can still call.
     TestUintEncode,
     /// Test-only: returns a monotonically increasing 64-bit integer on every
     /// evaluation. Used to verify that the planner does not deduplicate
@@ -2045,10 +2045,8 @@ pub enum ReturnType {
     Real,
     Text,
     Blob,
-    /// A type that the function names. No built-in function declares one. A
-    /// function of a native extension can: the variant is part of
-    /// `native_ext`. The type of such a call is unknown to a query, and a
-    /// CHECK of a STRICT table reads the name as a declared type name.
+    /// A type that a native extension function names. Queries do not know its type, and a
+    /// STRICT table CHECK reads it as a declared type name.
     Custom(&'static str),
     /// An array. Its elements have the type of the elements of the function's
     /// array argument.

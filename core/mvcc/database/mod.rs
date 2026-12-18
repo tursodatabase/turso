@@ -448,9 +448,7 @@ impl PartialOrd for SortableIndexKey {
 
 impl Ord for SortableIndexKey {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // [Self::new_from_payload_in] takes only keys whose comparison cannot fail:
-        // stored values that their type orders, and keys of a dialect whose
-        // comparison the dialect calls total.
+        // [Self::new_from_payload_in] takes only keys whose comparison cannot fail.
         self.compare(other).expect("Failed to compare IndexKeys")
     }
 }
@@ -4615,8 +4613,8 @@ pub struct RecoverCtx {
     replay_cutoff_ts: u64,
     max_commit_ts_seen: u64,
     schema_rows: HashMap<i64, ImmutableRecord>,
-    /// The tables of [`crate::Dialect::schema_state_tables`] that the schema
-    /// rows have, by their table id. None before the first frame reads it.
+    /// The table ids of [`crate::Dialect::schema_state_tables`]. None before the first
+    /// frame reads them.
     state_table_ids: Option<Vec<(MVTableId, &'static str)>>,
     dropped_root_pages: HashSet<i64>,
     current_schema: Arc<Schema>,
@@ -10091,10 +10089,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     _ => {}
                 }
             }
-            // The dialect reads a stored table with state that it keeps in
-            // tables of its own. A frame can write those tables and a table
-            // that needs the new rows, so the schema of the frame gets the
-            // rows that the frame writes.
+            // A frame can write the dialect's state tables and a table that needs that
+            // state, so the frame's schema gets the state rows that the frame writes.
             let state_tables = connection.dialect().schema_state_tables();
             let mut state_rows = Vec::new();
             if !state_tables.is_empty() {
@@ -10134,10 +10130,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                                 ImmutableRecordRef::from_bin_record(record).get_values_owned()
                             })
                             .transpose()?
-                            // The dialect API holds a std vector, and the
-                            // record gives a vector of the allocator of core.
-                            // On a stable build the two are the same type,
-                            // and the collect keeps the buffer.
+                            // The dialect API takes a std Vec and the record gives a Vec of
+                            // core's allocator. On stable they are the same type.
                             .map(|values| values.into_iter().collect()),
                     });
                 }
@@ -10596,8 +10590,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     /// Build a `Schema` from `sqlite_schema` records, given as (rowid, record).
-    /// The state of the dialect is the state of the schema of `connection`,
-    /// changed for `state_rows`.
+    /// The dialect state is the connection's, changed by `state_rows`.
     fn build_schema_from_rows<'r>(
         &self,
         connection: &Arc<Connection>,
@@ -10609,14 +10602,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let mut fresh = connection.db.new_schema()?;
         fresh.schema_version = schema_cookie;
         Self::rehydrate_table_valued_functions(&mut fresh, preserved_table_valued_functions);
-        // The dialect parses the tables of the rows with the state that it
-        // loaded from its own tables. The recovery installs the schema of
-        // each frame in the connection, so the state of the connection has
-        // the rows of the frames before this one. The state is copied here
-        // because of the workaround at StoredTable::Wait: the load reads
-        // the tables before the state. FIXME(pg-schema-load): a fixed load
-        // order (schema rows, then the state tables of the dialect, then the
-        // tables, then the stored expressions) replaces the copy.
+        // Workaround: copy the connection's dialect state, which has the rows of earlier
+        // frames, because the load reads tables before the state.
+        // FIXME(pg-schema-load): a fixed load order replaces the copy.
         fresh
             .dialect_schema
             .clone_from(&connection.schema.read().dialect_schema);
@@ -10663,8 +10651,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             &syms,
             unbuilt,
             mv_store.is_some(),
-            // The recovery is a part of an open, and the load steps of the
-            // open run after it.
+            // Recovery is part of an open, and the open's load steps run after it.
             crate::schema::StoredExpressionBind::of_load(connection.dialect().as_ref()),
         )?;
         fresh.check_no_pending_tables()?;

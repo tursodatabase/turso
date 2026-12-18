@@ -1,10 +1,6 @@
-//! The checks of PostgreSQL on the queries of a `WITH RECURSIVE`: a port of
-//! `makeDependencyGraph` and `checkWellFormedRecursion` of `parse_cte.c`.
-//!
-//! The walkers read the parse tree as JSON, because pg_query has no function
-//! that gives the children of any node, and these checks must see every node
-//! (PostgreSQL's `raw_expression_tree_walker`). pg_query writes a node as an
-//! object with one field, whose name is the type of the node.
+//! Port of the `WITH RECURSIVE` checks of `parse_cte.c`: `makeDependencyGraph` and
+//! `checkWellFormedRecursion`. The walkers read the parse tree as JSON, because pg_query
+//! cannot list the children of an arbitrary node.
 
 use std::collections::BTreeSet;
 
@@ -14,13 +10,8 @@ use serde_json::Value;
 use crate::ParseError;
 use turso_pg_catalog::errcodes::{ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_RECURSION};
 
-/// Checks the queries `ctes` of a `WITH RECURSIVE` as PostgreSQL's
-/// `transformWithClause` does before it analyzes them: no two queries read
-/// each other, and a query that reads itself has the form
-/// `non-recursive-term UNION [ALL] recursive-term`, with one reference to
-/// itself, in a place of the recursive term that PostgreSQL accepts. Returns
-/// for each query whether it reads itself. One refusal here is not
-/// PostgreSQL's: it has a FIXME.
+/// Checks the queries of a `WITH RECURSIVE`, as PostgreSQL does before it analyzes them.
+/// Returns for each query whether it reads itself.
 pub(crate) fn check_recursive_with(ctes: &[&CommonTableExpr]) -> Result<Vec<bool>, ParseError> {
     let names: Vec<&str> = ctes.iter().map(|cte| cte.ctename.as_str()).collect();
     let queries: Vec<Value> = ctes
@@ -29,7 +20,7 @@ pub(crate) fn check_recursive_with(ctes: &[&CommonTableExpr]) -> Result<Vec<bool
         .collect::<Result<_, _>>()
         .map_err(|error| ParseError::internal_error(error.to_string()))?;
 
-    // makeDependencyGraph.
+    // Port of makeDependencyGraph.
     let mut depends_on = Vec::with_capacity(ctes.len());
     let mut recursive = Vec::with_capacity(ctes.len());
     for (current, query) in queries.iter().enumerate() {
@@ -44,8 +35,7 @@ pub(crate) fn check_recursive_with(ctes: &[&CommonTableExpr]) -> Result<Vec<bool
         depends_on.push(walker.depends_on);
         recursive.push(walker.recursive);
     }
-    // TopologicalSort: PostgreSQL checks, and then analyzes, each query after
-    // the queries that it reads.
+    // PostgreSQL checks each query after the queries that it reads.
     let mut order: Vec<usize> = (0..ctes.len()).collect();
     for position in 0..order.len() {
         let Some(free) = (position..order.len()).find(|&item| depends_on[order[item]].is_empty())
@@ -65,15 +55,8 @@ pub(crate) fn check_recursive_with(ctes: &[&CommonTableExpr]) -> Result<Vec<bool
         if recursive[item] {
             check_well_formed_recursion(names[item], &queries[item])?;
         } else if inner_recursive_with_names(&queries[item], names[item]) {
-            // FIXME(pg-with-scope): in PostgreSQL each query of a WITH
-            // RECURSIVE sees the queries after it (transformWithClause), so
-            // a query of an inner WITH RECURSIVE reads the later query of
-            // that WITH with this name. The engine decides from the text
-            // whether a query reads itself, and there a query of an inner
-            // WITH sees only the queries before it. The engine can then find
-            // a recursion that PostgreSQL does not have. A count of the
-            // references in the engine that asks the dialect for the scope
-            // replaces this.
+            // FIXME(pg-with-scope): PostgreSQL lets a query of WITH RECURSIVE see later queries.
+            // The engine sees only earlier ones. A scope that the dialect gives replaces this.
             return Err(ParseError::not_supported(format!(
                 "a WITH RECURSIVE in query \"{0}\" that has a query with the name \"{0}\"",
                 names[item]
@@ -99,23 +82,19 @@ fn inner_recursive_with_names(value: &Value, name: &str) -> bool {
     }
 }
 
-/// The walker of `makeDependencyGraph` for one query of the `WITH RECURSIVE`:
-/// it finds the queries of the list that the query reads.
+/// Port of the `makeDependencyGraph` walker: finds the queries that one query reads.
 struct DependencyWalker<'a> {
-    /// The names of the queries of the `WITH RECURSIVE`.
     names: &'a [&'a str],
     /// The index of the query that the walker reads.
     current: usize,
-    /// The names that each WITH clause around the node gives to its queries.
+    /// The names that each enclosing WITH clause gives to its queries.
     inner_withs: Vec<Vec<&'a str>>,
-    /// The indexes of the other queries that the query reads.
     depends_on: BTreeSet<usize>,
-    /// Whether the query reads itself.
     recursive: bool,
 }
 
 impl<'a> DependencyWalker<'a> {
-    /// makeDependencyGraphWalker.
+    /// Port of `makeDependencyGraphWalker`.
     fn node(&mut self, tag: &'a str, node: &'a Value) -> Result<(), ParseError> {
         match tag {
             "RangeVar" => {
@@ -140,9 +119,7 @@ impl<'a> DependencyWalker<'a> {
         }
     }
 
-    /// WalkInnerWith: a WITH RECURSIVE gives its names to all of its queries
-    /// and to the statement, and a WITH gives each name to the queries after
-    /// that query and to the statement.
+    /// Port of `WalkInnerWith`.
     fn walk_inner_with(&mut self, tag: &'a str, statement: &'a Value) -> Result<(), ParseError> {
         let with = &statement["with_clause"];
         let ctes = inner_ctes(with);
@@ -166,8 +143,7 @@ impl<'a> DependencyWalker<'a> {
     }
 }
 
-/// Where a walker of `checkWellFormedRecursion` is in the query
-/// (RecursionContext in PostgreSQL).
+/// Where a `checkWellFormedRecursion` walker is in the query.
 #[derive(Clone, Copy, PartialEq)]
 enum RecursionContext {
     Ok,
@@ -178,8 +154,7 @@ enum RecursionContext {
     Except,
 }
 
-/// checkWellFormedRecursion for the query `query` with the name `name`,
-/// which reads itself.
+/// Port of `checkWellFormedRecursion` for a query `name` that reads itself.
 fn check_well_formed_recursion(name: &str, query: &Value) -> Result<(), ParseError> {
     let invalid = |message: String| ParseError::sqlstate(ERRCODE_INVALID_RECURSION, message);
     let Some(("SelectStmt", statement)) = tagged_node(&query["node"]) else {
@@ -198,15 +173,14 @@ fn check_well_formed_recursion(name: &str, query: &Value) -> Result<(), ParseErr
         context,
         self_references: 0,
     };
-    // PostgreSQL checks the WITH clause of the query before the terms of the
-    // UNION, so that a reference in it gets this error and no other.
+    // PostgreSQL checks the WITH clause before the UNION terms, so a reference in it gets
+    // this error.
     let with = &statement["with_clause"];
     if !with.is_null() {
         let mut walker = walker(RecursionContext::Sublink);
         walk_children(&with["ctes"], &mut |tag, node| walker.node(tag, node))?;
     }
-    // LIMIT ALL, LIMIT NULL and OFFSET NULL count too: the parse tree has
-    // them as a NULL constant.
+    // LIMIT ALL, LIMIT NULL and OFFSET NULL count too: the parse tree has a NULL constant.
     let clause = if !is_empty(&statement["sort_clause"]) {
         Some("ORDER BY")
     } else if !statement["limit_offset"].is_null() {
@@ -228,28 +202,24 @@ fn check_well_formed_recursion(name: &str, query: &Value) -> Result<(), ParseErr
     let mut recursive_term = walker(RecursionContext::Ok);
     recursive_term.select_arm(&statement["rarg"])?;
     if recursive_term.self_references != 1 {
-        // PostgreSQL has this error for a reference that only
-        // makeDependencyGraph sees, in the WITH clause of a data-modifying
+        // PostgreSQL gives this error for a reference in the WITH clause of a data-modifying
         // statement.
         return Err(ParseError::internal_error("missing recursive reference"));
     }
     Ok(())
 }
 
-/// The walker of `checkWellFormedRecursion` for one part of a query that
-/// reads itself.
+/// The `checkWellFormedRecursion` walker for one part of a query that reads itself.
 struct WellFormedWalker<'a> {
-    /// The name of the query.
     name: &'a str,
-    /// The names that each WITH clause around the node gives to its queries.
+    /// The names that each enclosing WITH clause gives to its queries.
     inner_withs: Vec<Vec<&'a str>>,
     context: RecursionContext,
-    /// The references to the query that the walker found.
     self_references: usize,
 }
 
 impl<'a> WellFormedWalker<'a> {
-    /// checkWellFormedRecursionWalker.
+    /// Port of `checkWellFormedRecursionWalker`.
     fn node(&mut self, tag: &'a str, node: &'a Value) -> Result<(), ParseError> {
         let save_context = self.context;
         match tag {
@@ -288,7 +258,6 @@ impl<'a> WellFormedWalker<'a> {
                 self.walk(&node["quals"])
             }
             "SubLink" => {
-                // The subquery does not depend on the context around it.
                 self.context = RecursionContext::Sublink;
                 self.walk(&node["subselect"])?;
                 self.context = save_context;
@@ -332,8 +301,7 @@ impl<'a> WellFormedWalker<'a> {
         ))
     }
 
-    /// A SelectStmt that is the `larg` or `rarg` of a set operation, or
-    /// nothing.
+    /// A SelectStmt that is the `larg` or `rarg` of a set operation, or nothing.
     fn select_arm(&mut self, statement: &'a Value) -> Result<(), ParseError> {
         if statement.is_null() {
             return Ok(());
@@ -341,9 +309,7 @@ impl<'a> WellFormedWalker<'a> {
         self.select(statement)
     }
 
-    /// The SelectStmt case of checkWellFormedRecursionWalker: the queries of
-    /// the WITH clause of the statement with the names that they see, then
-    /// the statement.
+    /// The SelectStmt case of `checkWellFormedRecursionWalker`.
     fn select(&mut self, statement: &'a Value) -> Result<(), ParseError> {
         let with = &statement["with_clause"];
         if with.is_null() {
@@ -369,9 +335,7 @@ impl<'a> WellFormedWalker<'a> {
         Ok(())
     }
 
-    /// checkWellFormedSelectStmt: a reference is not valid in an INTERSECT
-    /// ALL, in the left term of an EXCEPT ALL or in the right term of an
-    /// EXCEPT.
+    /// Port of `checkWellFormedSelectStmt`.
     fn select_statement(&mut self, statement: &'a Value) -> Result<(), ParseError> {
         let save_context = self.context;
         let operation = statement["op"].as_i64();
@@ -409,9 +373,8 @@ impl<'a> WellFormedWalker<'a> {
     }
 }
 
-/// The name of the table `table`, a RangeVar, when the name can be the name
-/// of a query of the WITH clause that a walker checks: the name has no
-/// schema, and no WITH clause of `inner_withs` gives it to a query.
+/// The table name when it can name a CTE being checked: unqualified, and no WITH of
+/// `inner_withs` reuses it.
 fn cte_reference<'a>(table: &'a Value, inner_withs: &[Vec<&'a str>]) -> Option<&'a str> {
     if table["schemaname"] != "" {
         return None;
@@ -421,7 +384,7 @@ fn cte_reference<'a>(table: &'a Value, inner_withs: &[Vec<&'a str>]) -> Option<&
     (!captured).then_some(name)
 }
 
-/// The name and the query of each query of the WITH clause `with`.
+/// The name and query of each CTE of `with`.
 fn inner_ctes(with: &Value) -> Vec<(&str, &Value)> {
     with["ctes"]
         .as_array()
@@ -434,9 +397,8 @@ fn inner_ctes(with: &Value) -> Vec<(&str, &Value)> {
         .collect()
 }
 
-/// Calls `visit` with the type and the fields of each node in `value` that is
-/// not in another node. `value` is a node, a list of nodes, or the fields of
-/// a struct that is not a node.
+/// Calls `visit` with the type and fields of each top-level node in `value`, a node, a
+/// list of nodes, or the fields of a non-node struct.
 fn walk_children<'a>(
     value: &'a Value,
     visit: &mut impl FnMut(&'a str, &'a Value) -> Result<(), ParseError>,
@@ -451,10 +413,8 @@ fn walk_children<'a>(
     }
 }
 
-/// Calls `visit` with each node in the fields `node` of a node of type `tag`,
-/// as PostgreSQL's raw_expression_tree_walker does. That function gives a
-/// WITH clause to the walker, and the walkers of this file skip it there:
-/// they read the WITH clause of a statement themselves.
+/// Port of `raw_expression_tree_walker`, except that it skips WITH clauses: the walkers
+/// read them themselves.
 fn walk_node_children<'a>(
     tag: &str,
     node: &'a Value,
@@ -464,8 +424,7 @@ fn walk_node_children<'a>(
         return Ok(());
     };
     if tag == "SelectStmt" {
-        // The order of raw_expression_tree_walker, which decides the error
-        // of a query with two faults.
+        // PostgreSQL's walk order, which decides the error of a query with two faults.
         for field in [
             "distinct_clause",
             "into_clause",
@@ -503,8 +462,7 @@ fn walk_node_children<'a>(
     Ok(())
 }
 
-/// The type and the fields of the node `value`. None for a value that is not
-/// a node.
+/// The type and fields of the node `value`. None when it is not a node.
 fn tagged_node(value: &Value) -> Option<(&str, &Value)> {
     let mut fields = value.as_object()?.iter();
     let (tag, node) = fields.next()?;

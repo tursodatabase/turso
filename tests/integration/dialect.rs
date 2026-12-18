@@ -1031,13 +1031,8 @@ fn alter_table_rename_column_decodes_dialect_formatted_sql() {
     conn.close().unwrap();
 }
 
-/// ALTER TABLE gives the stored text of a table to the dialect that wrote
-/// it, and stores the text that the dialect gives back. The text of
-/// [OwnTextDialect] keeps the spaces of the statement, which the printer of
-/// the engine does not write, and the dialect refuses that printer. Each
-/// statement changes the text that the statement before it stored, so the
-/// table in the schema holds the new text too. A later open reads the table
-/// from that text.
+/// ALTER TABLE lets the dialect edit its own stored text, keeps the result in the
+/// schema, and a reopen reads it.
 #[test]
 fn alter_table_changes_stored_text_that_the_dialect_wrote_through_the_dialect() {
     let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
@@ -1093,7 +1088,6 @@ fn alter_table_changes_stored_text_that_the_dialect_wrote_through_the_dialect() 
             stored_sql(&conn, "other"),
             "own text: CREATE TABLE other (  b  TEXT )"
         );
-        // The dialect has no text for a column with a new definition.
         let error = conn
             .execute("ALTER TABLE u ALTER COLUMN e TO e INTEGER")
             .unwrap_err();
@@ -1118,9 +1112,8 @@ fn alter_table_changes_stored_text_that_the_dialect_wrote_through_the_dialect() 
     conn.close().unwrap();
 }
 
-/// A dialect that stores a table in its own syntax: the text of the
-/// statement that made the table, after a prefix. The dialect changes that
-/// text for ALTER TABLE, and has no text for a syntax tree of the engine.
+/// Stores a table as its CREATE text after a prefix. Edits that text for ALTER TABLE,
+/// and refuses the engine's printer.
 struct OwnTextDialect;
 
 impl OwnTextDialect {
@@ -1208,9 +1201,7 @@ impl Dialect for OwnTextDialect {
     }
 }
 
-/// The engine reads the text that a dialect gives for a change of its stored
-/// text before a row stores it. A statement whose new text the dialect
-/// cannot read fails, and the table keeps the text that a later open reads.
+/// An ALTER TABLE fails when the dialect's new text does not parse, and the old text stays.
 #[test]
 fn alter_table_does_not_store_text_that_the_dialect_cannot_read() {
     let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
@@ -1251,8 +1242,7 @@ fn alter_table_does_not_store_text_that_the_dialect_cannot_read() {
     conn.close().unwrap();
 }
 
-/// [OwnTextDialect], but each change of a stored text gives text that the
-/// dialect cannot read.
+/// [OwnTextDialect], but each edit gives text that does not parse.
 struct UnreadableRewriteDialect;
 
 #[turso_macros::delegate(to = OwnTextDialect)]
@@ -2997,15 +2987,12 @@ mod typing {
     #[derive(Default)]
     pub(super) struct TypingDialect {
         typer: MockTyper,
-        /// Each column of a PRIMARY KEY is NOT NULL, and INSERT generates
-        /// no key.
+        /// PRIMARY KEY columns are NOT NULL, and INSERT generates no key.
         keys_are_not_null: bool,
     }
 
     impl TypingDialect {
-        /// The dialect with the rule of PostgreSQL for a PRIMARY KEY: each
-        /// of its columns is NOT NULL, and a key that the statement does not
-        /// give is the DEFAULT of its column.
+        /// PostgreSQL's PRIMARY KEY rule: NOT NULL, and a missing key gets its DEFAULT.
         pub(super) fn with_keys_that_are_not_null() -> Self {
             Self {
                 keys_are_not_null: true,
@@ -3013,8 +3000,7 @@ mod typing {
             }
         }
 
-        /// Takes the log of the hooks that name binding called since the
-        /// last call.
+        /// Takes the log of typer hooks called since the last call.
         pub(super) fn take_log(&self) -> Vec<String> {
             std::mem::take(&mut self.typer.log.lock().unwrap())
         }
@@ -3053,13 +3039,12 @@ mod typing {
             "typing-test"
         }
 
-        // As PostgreSQL: typer_runs_boolean_logic counts the calls of the
-        // right operand.
+        // As PostgreSQL. typer_runs_boolean_logic counts the right operand's calls.
         fn boolean_value_evaluation(&self) -> turso_core::dialect::BooleanEvaluation {
             turso_core::dialect::BooleanEvaluation::StopWhenDecided
         }
 
-        // The code of the typer tests each count (NodeCode::RowCount).
+        // The typer's code checks each count (NodeCode::RowCount).
         fn row_count_evaluation(&self) -> turso_core::dialect::RowCountEvaluation {
             turso_core::dialect::RowCountEvaluation::DialectCode
         }
@@ -3092,7 +3077,7 @@ mod typing {
             true
         }
 
-        // The float type of the dialect has NaN.
+        // The dialect's float type has NaN.
         fn nan_is_a_value(&self) -> bool {
             true
         }
@@ -3110,13 +3095,8 @@ mod typing {
             !self.keys_are_not_null
         }
 
-        // The table of a stored definition gets its column types from this
-        // dialect, and not from the dialect that the other methods forward
-        // to. A table of the engine keeps the types of the engine: the
-        // statements of the engine read it, and they have no typer. Only
-        // the name is read before the choice, because a table of this
-        // dialect can have what the engine does not know, such as a
-        // collation of the typer.
+        // Stored tables get their column types from this dialect, not the forwarded one.
+        // SQLite tables keep engine types, because untyped engine statements read them.
         fn parse_table_sql(
             &self,
             schema: &turso_core::schema::Schema,
@@ -3141,8 +3121,8 @@ mod typing {
 
     #[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
     impl DialectChecks for TypingDialect {
-        // As PostgreSQL: an aggregate is an error, and the engine cannot run
-        // the other three as the dialect needs.
+        // As PostgreSQL: aggregates are an error, and the engine cannot run the others
+        // per step.
         fn check_recursive_term(&self, term: RecursiveTerm) -> Result<()> {
             let not_supported = |what: &str| Err(LimboError::NotSupported(what.to_string()));
             if term.set_operation {
@@ -3165,8 +3145,7 @@ mod typing {
             Ok(())
         }
 
-        // As SQLite, this dialect accepts a column that a query that groups
-        // reads outside of an aggregate and of the GROUP BY expressions.
+        // As SQLite: accepts ungrouped columns.
         fn check_ungrouped_columns<'a>(
             &self,
             _first_ungrouped: &dyn Fn() -> Result<Option<UngroupedColumn<'a>>>,
@@ -3192,13 +3171,11 @@ mod typing {
             Ok(())
         }
 
-        // The typer gives a column its array type.
         fn check_array_column_type(&self) -> Result<()> {
             Ok(())
         }
 
-        // The typer gives a column its type, and refuses a type that it
-        // does not have.
+        // The typer checks column types.
         fn check_column_type(
             &self,
             _column: &ast::ColumnDefinition,
@@ -3208,23 +3185,21 @@ mod typing {
             Ok(())
         }
 
-        // The typer gives no type to the state of a sequence.
+        // The typer has no types for a sequence's state.
         fn check_reads_sequence_as_relation(&self) -> Result<()> {
             Err(LimboError::NotSupported(
                 "reading a sequence as a relation is not supported".to_string(),
             ))
         }
 
-        // The order of a type of this dialect is not the engine's order of
-        // its stored values.
+        // This dialect's type order is not the engine's order of stored values.
         fn check_without_rowid_table(&self) -> Result<()> {
             Err(LimboError::NotSupported(
                 "a WITHOUT ROWID table".to_string(),
             ))
         }
 
-        // The collations of this dialect are not the collations of the
-        // engine, so the engine must not read the name of a COLLATE.
+        // This dialect's collations are not engine collations.
         fn check_collate_clause(&self, place: CollatePlace) -> Result<()> {
             Err(LimboError::NotSupported(
                 match place {
@@ -3236,8 +3211,7 @@ mod typing {
             ))
         }
 
-        // As PostgreSQL, this dialect refuses a USING name that one side of
-        // the join has two times.
+        // As PostgreSQL: refuses a USING name that appears twice on one side.
         fn check_join_using_column(
             &self,
             column: &str,
@@ -6541,13 +6515,12 @@ fn typer_runs_coalesce_greatest_and_least() {
     );
 }
 
-/// The engine computes AND, OR, NOT and the tests of a boolean on the stored
-/// form of a boolean, with the three truth values of SQL. The right operand
-/// of AND and OR does not run when the left operand decides the result.
+/// AND, OR, NOT and boolean tests follow SQL three-valued logic on stored booleans,
+/// and skip the right operand when the left decides.
 #[test]
 fn typer_runs_boolean_logic() {
     let (dialect, _db, conn) = typed_table_db("typer_runs_boolean_logic.db");
-    // The operand of each test is true, false, and NULL.
+    // Each test's operand is true, false and NULL.
     assert_eq!(
         typed_rows(
             &conn,
@@ -6576,13 +6549,11 @@ fn typer_runs_boolean_logic() {
         ),
         ["1|1", "0|1", "0|0"]
     );
-    // AND runs its right operand for the first row, and OR for the two
-    // other rows.
+    // AND runs its right operand for the first row, OR for the other two.
     assert_eq!(dialect.calls("tick"), 3);
 }
 
-/// A statement reads the value of a parameter in the stored form of the type
-/// that the typer gave the parameter.
+/// A parameter's value is read in the stored form of its typed type.
 #[test]
 fn typer_runs_parameters() {
     let (dialect, _db, conn) = typed_table_db("typer_runs_parameters.db");
@@ -6801,7 +6772,7 @@ fn typer_runs_insert_update_and_delete() {
             "NULL|'none'|23",
         ],
     );
-    // UPDATE with a condition and with values of the dialect.
+    // UPDATE with a dialect condition and dialect values.
     dialect.reset_calls();
     conn.execute("UPDATE d SET b = a, c = c % 1 WHERE b = 'ONE' OR a IS NULL")
         .unwrap();
@@ -6818,7 +6789,7 @@ fn typer_runs_insert_update_and_delete() {
     );
     conn.execute("UPDATE d SET a = a + 1").unwrap();
     check("SELECT a FROM d", &["13", "33", "2", "4", "NULL"]);
-    // DELETE with a condition of the dialect.
+    // DELETE with a dialect condition.
     conn.execute("DELETE FROM d WHERE b = 'THREE' OR a < 3")
         .unwrap();
     check("SELECT a FROM d", &["13", "33", "NULL"]);
@@ -7177,7 +7148,7 @@ fn typer_runs_aggregates() {
         (dialect.calls("sum.start"), dialect.calls("sum.step")),
         (1, 0)
     );
-    // The value of an aggregate is an operand of the dialect's code.
+    // An aggregate's value is an operand of the dialect's code.
     check("SELECT sum(a) % 1, length(list(b)) + 1 FROM t", &["61|4"]);
     check(
         "SELECT sum(a) FILTER (WHERE b = 'X'), count(*) FILTER (WHERE a < 3), \
@@ -7689,16 +7660,15 @@ fn typer_runs_recursive_ctes() {
             "WITH RECURSIVE r(n, i) AS (SELECT n, 1 FROM e WHERE a = 2 UNION ALL SELECT n, i + 1 FROM r WHERE i < 2) SELECT n, i FROM r",
             &["-1|1", "-1|2"],
         );
-        // The engine runs the recursive query for each row and not for each
-        // step, so these give other rows than in PostgreSQL.
+        // The engine runs the recursive query per row, not per step, so these would
+        // differ from PostgreSQL.
         assert_not_supported(
             &conn,
             "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT DISTINCT n + 1 FROM r WHERE n < 3) SELECT n FROM r",
             "DISTINCT in the recursive term of a recursive query",
         );
-        // The dialect refuses an aggregate function in the recursive query
-        // with its own error. An aggregate function of a subquery is not
-        // one of the recursive query.
+        // The dialect refuses an aggregate in the recursive query with its own error.
+        // An aggregate in a subquery does not count.
         let error = conn
             .prepare("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT sum(n) FROM r WHERE n < 3) SELECT n FROM r")
             .err()
@@ -7729,10 +7699,8 @@ fn typer_runs_recursive_ctes() {
     }
 }
 
-/// A dialect can give the names of a WITH clause without RECURSIVE only to
-/// the queries after each query. The own name of a query and the name of a
-/// later query are then names of tables, or of queries of a WITH clause
-/// around this one.
+/// Without RECURSIVE, a WITH query sees only earlier queries. Its own name and later
+/// names mean tables, or queries of an outer WITH.
 #[test]
 fn plain_with_query_sees_only_the_queries_before_it() {
     let (_dialect, _db, conn) = typed_db("plain_with_query_sees_only_the_queries_before_it.db");
@@ -7741,18 +7709,17 @@ fn plain_with_query_sees_only_the_queries_before_it() {
     conn.execute("CREATE TABLE b (v INTEGER)").unwrap();
     conn.execute("INSERT INTO b VALUES (7)").unwrap();
     let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
-    // The query reads the table of its own name.
+    // The query reads the table with its own name.
     check(
         "WITH x AS (SELECT n + 1 AS n FROM x) SELECT n FROM x",
         &["11", "21"],
     );
-    // The first query reads the table `b`, and the statement reads the
-    // query `b`.
+    // `a` reads the table `b`. The outer SELECT reads the query `b`.
     check(
         "WITH a AS (SELECT v FROM b), b AS (SELECT 1 AS v) SELECT a.v, b.v FROM a, b",
         &["7|1"],
     );
-    // No table has the name, so the query has nothing to read.
+    // No table has the name.
     for sql in [
         "WITH y(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM y WHERE n < 3) SELECT n FROM y",
         "WITH a AS (SELECT v FROM c), c AS (SELECT 1 AS v) SELECT v FROM a",
@@ -7765,7 +7732,7 @@ fn plain_with_query_sees_only_the_queries_before_it() {
             "{sql}: {error:?}"
         );
     }
-    // With RECURSIVE each query sees all queries of the clause.
+    // With RECURSIVE each query sees all queries.
     check(
         "WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM x WHERE n < 3) SELECT n FROM x",
         &["1", "2", "3"],
@@ -7774,24 +7741,20 @@ fn plain_with_query_sees_only_the_queries_before_it() {
         "WITH RECURSIVE a AS (SELECT v FROM b), b AS (SELECT 1 AS v) SELECT v FROM a",
         &["1"],
     );
-    // The name of a later query is the name of a query of the WITH clause
-    // around this one, before it is the name of a table.
+    // A later name is an outer WITH query before it is a table.
     check(
         "WITH b AS (SELECT 5 AS v) SELECT av, bv FROM (WITH a AS (SELECT v FROM b), b AS (SELECT 6 AS v) SELECT a.v AS av, b.v AS bv FROM a, b) s",
         &["5|6"],
     );
-    // A query that reads an earlier query of the same name in the clause
-    // around it: the second `x` is the first one.
+    // The inner `x` reads the outer `x`.
     check(
         "WITH x AS (SELECT 1 AS n) SELECT n FROM (WITH x AS (SELECT n + 1 AS n FROM x) SELECT n FROM x) s",
         &["2"],
     );
 }
 
-/// The engine makes the result list of a join in parentheses again after the
-/// plan of the join completed its own list, so that the query around the join
-/// can read each column of each table. A dialect that types completes this
-/// list too, and it has no column for a row id, which has no type.
+/// The engine rebuilds the result list of a parenthesized join. A typed dialect's list
+/// has no rowid column, because a rowid has no type.
 #[test]
 fn typer_completes_the_result_list_of_a_parenthesized_join() {
     let (_dialect, _db, conn) =
@@ -7862,10 +7825,8 @@ fn typer_types_a_copy_of_an_alias_with_a_subquery() {
     );
 }
 
-/// A dialect can let a term of the ORDER BY of a compound SELECT be only the
-/// number of a result column, or the name of one result column of the first
-/// SELECT. The engine then looks at no other SELECT and at no collation of
-/// its own.
+/// A compound ORDER BY term can be limited to a column number or a column name of the
+/// first SELECT.
 #[test]
 fn compound_order_by_names_a_column_of_the_first_select() {
     let (_dialect, _db, conn) =
@@ -7880,12 +7841,12 @@ fn compound_order_by_names_a_column_of_the_first_select() {
         &["3", "2", "1", "0"],
     );
     for (sql, error) in [
-        // The name of a column of the second SELECT.
+        // A column name of the second SELECT.
         (
             "SELECT a AS x FROM t UNION ALL SELECT 0 AS y ORDER BY y",
             "column \"y\" does not exist",
         ),
-        // The name of the table column, which the result column does not have.
+        // A table column name that the result column does not have.
         (
             "SELECT a AS x FROM t UNION ALL SELECT 0 ORDER BY a",
             "column \"a\" does not exist",
@@ -7908,9 +7869,8 @@ fn compound_order_by_names_a_column_of_the_first_select() {
     }
 }
 
-/// A dialect can refuse a JOIN USING whose column name is the name of two
-/// columns of one side of the join. The engine counts the columns that the
-/// side gives to the query: a column that an earlier USING merged is one.
+/// A dialect can refuse a USING name that one side has twice. A column merged by an
+/// earlier USING counts once.
 #[test]
 fn dialect_refuses_a_using_name_that_one_side_has_twice() {
     let (_dialect, _db, conn) =
@@ -7921,8 +7881,7 @@ fn dialect_refuses_a_using_name_that_one_side_has_twice() {
         .unwrap();
     let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
     check("SELECT a, c FROM t JOIN u USING (a)", &["1|10", "3|30"]);
-    // The first USING merges `a`, so the left side of the second join has it
-    // one time.
+    // The first USING merges `a`, so the left side has it once.
     check(
         "SELECT a FROM t JOIN u USING (a) JOIN u AS v USING (a)",
         &["1", "3"],
@@ -7955,8 +7914,7 @@ fn dialect_refuses_a_using_name_that_one_side_has_twice() {
     }
 }
 
-/// ORDER BY in an aggregate call gives the rows of each group to the code of
-/// the aggregate in the order of the dialect.
+/// ORDER BY in an aggregate call feeds the rows in the dialect's order.
 #[test]
 fn typer_runs_ordered_aggregates() {
     let (_dialect, _db, conn) = typed_keys_db("typer_runs_ordered_aggregates.db");
@@ -8091,8 +8049,8 @@ fn typer_refuses_keys_of_a_type_with_no_order() {
     }
 }
 
-/// Such a key works when SQLite's comparison is its type's order, and then no comparison
-/// code of the dialect runs.
+/// Such a key works when SQLite's comparison is its type's order, and then the dialect's
+/// comparison code does not run.
 #[test]
 fn typer_runs_keys_of_expressions_with_the_engine_order_of_their_type() {
     let (dialect, _db, conn) = typed_tables_db("typer_runs_keys_of_expressions.db");
@@ -8157,11 +8115,7 @@ fn typer_refuses_a_strict_table() {
         "CREATE TABLE s (a INTEGER PRIMARY KEY, b TEXT) STRICT",
         "CREATE TABLE s (a nosuch) STRICT",
     ] {
-        assert_not_supported(
-            &conn,
-            sql,
-            "a STRICT table with columns that have the types of the dialect",
-        );
+        assert_not_supported(&conn, sql, "a STRICT table with typed columns");
     }
     let sql = "CREATE TABLE s STRICT AS SELECT a FROM t";
     let error = typed_error(&conn, sql);
@@ -8745,15 +8699,14 @@ fn typer_reads_engine_order_keys_in_each_journal_mode() {
 #[test]
 fn typer_refuses_index_keys_that_the_engine_cannot_compare() {
     let (_dialect, _db, conn) = typed_tables_db("typer_refuses_index_keys.db");
-    // An expression key of the dialect has no column that keeps its type.
+    // A dialect expression key has no column that keeps its type.
     for sql in [
         "CREATE INDEX t_e ON t (b || 'x')",
         "CREATE INDEX t_e ON t (a, length(b) + 1, b || 'x')",
     ] {
         assert_not_supported(&conn, sql, NO_ENGINE_ORDER);
     }
-    // The tree of a WITHOUT ROWID table is in the engine's order of its
-    // primary key.
+    // A WITHOUT ROWID table is in the engine's key order.
     let without_rowid = crate::common::TempDatabase::builder()
         .with_dialect(Arc::new(typing::TypingDialect::default()))
         .build();
@@ -8762,11 +8715,8 @@ fn typer_refuses_index_keys_that_the_engine_cannot_compare() {
         "CREATE TABLE k (a INTEGER PRIMARY KEY, b TEXT) WITHOUT ROWID",
         "a WITHOUT ROWID table",
     );
-    // A database in the MVCC journal mode keeps the new keys of an index in
-    // a list that it orders with a comparison that cannot fail. The
-    // comparison of two texts of the test dialect can fail, so the
-    // statement that defines a text key fails, and no table accepts a key
-    // and then refuses each row.
+    // An MVCC index needs a comparison that cannot fail. This dialect's text comparison
+    // can fail, so a text key is refused when it is defined, not on each row.
     let (_dialect, _mvcc_db, mvcc) = typed_db("typer_refuses_index_keys_mvcc.db");
     mvcc.execute("PRAGMA journal_mode = mvcc").unwrap();
     mvcc.execute("CREATE TABLE k (a INTEGER, n ABSINT, b TEXT)")
@@ -8781,7 +8731,7 @@ fn typer_refuses_index_keys_that_the_engine_cannot_compare() {
     }
     mvcc.execute("CREATE INDEX k_a ON k (a)").unwrap();
     mvcc.execute("INSERT INTO k VALUES (1, 1, 'x')").unwrap();
-    // The engine reads a COLLATE of a key with its own rule.
+    // The engine would read a key's COLLATE with its own rule.
     assert_not_supported(
         &conn,
         "CREATE TABLE k (a INTEGER, UNIQUE (a COLLATE nocase))",
@@ -8790,14 +8740,13 @@ fn typer_refuses_index_keys_that_the_engine_cannot_compare() {
     for sql in [
         "CREATE INDEX t_bc ON t (b COLLATE nocase)",
         "CREATE INDEX t_bc ON t ((b || 'x') COLLATE nocase)",
-        // The collation of the dialect is no collation of the engine, and
-        // the engine does not look the name up.
+        // A dialect collation is not an engine collation.
         "CREATE INDEX t_bc ON t (b COLLATE exact)",
         "CREATE INDEX t_bc ON t (((b COLLATE exact)))",
     ] {
         assert_not_supported(&conn, sql, "COLLATE in an index key");
     }
-    // A type with no order has the error of the dialect.
+    // A type with no order gives the dialect's error.
     for sql in [
         "CREATE TABLE k (p PAIR PRIMARY KEY)",
         "CREATE TABLE k (a INTEGER, p PAIR, UNIQUE (a, p))",
@@ -9096,11 +9045,8 @@ fn typer_decides_which_primary_key_is_the_row_id() {
     }
 }
 
-/// The dialect says that each column of a PRIMARY KEY is NOT NULL, and that
-/// INSERT generates no key. Then NULL in a key column is a NOT NULL
-/// violation: in the key that is the row id, where SQLite makes a new row id
-/// from NULL, and in a key with an index, where SQLite stores NULL. A key
-/// that the statement does not give is the DEFAULT of its column.
+/// When the dialect makes PRIMARY KEY columns NOT NULL, a NULL key is a NOT NULL error,
+/// both for the rowid key and for an indexed key. A missing key gets its DEFAULT.
 #[test]
 fn dialect_decides_that_a_primary_key_is_not_null() {
     for mvcc in [false, true] {
@@ -9128,7 +9074,7 @@ fn dialect_decides_that_a_primary_key_is_not_null() {
         conn.execute("CREATE TABLE two (a INTEGER, b BIGINT, v TEXT, PRIMARY KEY (a, b))")
             .unwrap();
 
-        // The key that is the row id.
+        // The rowid key.
         for sql in [
             "INSERT INTO r VALUES (NULL, 'a')",
             "INSERT INTO r (v) VALUES ('a')",
@@ -9151,8 +9097,7 @@ fn dialect_decides_that_a_primary_key_is_not_null() {
         refused(&conn, "INSERT INTO r VALUES (5, 'b')", "r.id");
         assert_eq!(typed_rows(&conn, "SELECT id, v FROM r"), ["5|'a'"]);
 
-        // A key that the statement does not give is the DEFAULT, and no new
-        // row id.
+        // A missing key gets its DEFAULT, not a new rowid.
         conn.execute("INSERT INTO d (v) VALUES ('x')").unwrap();
         refused(&conn, "INSERT INTO d (v) VALUES ('y')", "d.id");
         refused(
@@ -9162,7 +9107,7 @@ fn dialect_decides_that_a_primary_key_is_not_null() {
         );
         assert_eq!(typed_rows(&conn, "SELECT id, v FROM d"), ["7|'x'"]);
 
-        // A key with an index.
+        // An indexed key.
         refused(
             &conn,
             "INSERT INTO two VALUES (NULL, 1, 'x')",
@@ -9179,7 +9124,7 @@ fn dialect_decides_that_a_primary_key_is_not_null() {
             "UPDATE two SET b = NULL",
             "NOT NULL constraint failed: two.b",
         );
-        // The new definition of a key column keeps the rule.
+        // Redefining a key column keeps the rule.
         conn.execute("ALTER TABLE two ALTER COLUMN b TO b INTEGER")
             .unwrap();
         refused(
@@ -9194,8 +9139,7 @@ fn dialect_decides_that_a_primary_key_is_not_null() {
             "mvcc {mvcc}"
         );
 
-        // The dialect that leaves the rule to the kind of the table makes a
-        // new row id from NULL, and stores NULL in a key with an index.
+        // With SQLite's rule, NULL makes a new rowid, and an indexed key stores NULL.
         let (_dialect, _db, sqlite_keys) =
             typed_db(&format!("dialect_leaves_a_primary_key_nullable_{mvcc}.db"));
         if mvcc {
@@ -9221,12 +9165,11 @@ fn dialect_decides_that_a_primary_key_is_not_null() {
 
         conn.close().unwrap();
         if mvcc {
-            // The test dialect cannot read the schema of an MVCC database
-            // again: the engine reads the row ids of the schema table, which
-            // have no type in the dialect.
+            // The test dialect cannot reload an MVCC schema: the schema table's rowids
+            // have no dialect type.
             continue;
         }
-        // The schema that is read again keeps the rule.
+        // A reloaded schema keeps the rule.
         let db = open_db(&io, &path, dialect()).unwrap();
         let conn = db
             .connect(ConnectOpts::new(SessionRole::Superuser))
@@ -9249,10 +9192,8 @@ fn dialect_decides_that_a_primary_key_is_not_null() {
     }
 }
 
-/// A subquery, a VALUES list, a common table expression or a view in FROM
-/// gives its columns the types of the dialect. The statement that reads it
-/// compares these columns in the order of their types. It sorts again only
-/// when the rows of the subquery are not already in that order.
+/// A subquery, VALUES, CTE or view in FROM has typed columns. The outer statement
+/// sorts again only when the rows are not already in the types' order.
 #[test]
 fn typer_orders_the_rows_of_a_subquery_in_from() {
     for mvcc in [false, true] {
@@ -9652,10 +9593,8 @@ fn typer_does_not_get_the_update_of_sqlite_schema_of_alter_table() {
     assert_eq!(typed_rows(&conn, "SELECT d % 2 FROM u WHERE a = 3"), ["42"]);
 }
 
-/// A dialect whose tables named `w...` wait for its state (see
-/// [StoredTable::Wait]). Its catalog has one step, which puts the state in
-/// the schema and, when `loads_pending_tables` is set, loads the tables
-/// that wait.
+/// Tables named `w...` wait for dialect state ([StoredTable::Wait]). The catalog's one
+/// step stores the state and, with `loads_pending_tables`, loads the waiting tables.
 struct DialectThatMakesTablesWait {
     catalog: CatalogWithAState,
 }
@@ -9743,8 +9682,7 @@ impl turso_core::Catalog for CatalogWithAState {
     }
 }
 
-/// A step with no statement: it puts the state of the dialect in the
-/// schema, then loads the tables that wait for it.
+/// A step that stores the dialect state, then loads the waiting tables.
 struct StoresTheState {
     loads_pending_tables: bool,
 }
@@ -9772,9 +9710,7 @@ impl turso_core::LoadStep for StoresTheState {
     }
 }
 
-/// A table that waits for the state of the dialect is loaded with its
-/// index, its place among the tables, and the view that reads it, when
-/// the step of the dialect loads it.
+/// A waiting table loads with its index, its position and its view.
 #[test]
 fn a_table_that_waits_for_the_state_of_the_dialect_is_loaded_by_its_step() {
     let db = Database::open_file(
@@ -9817,8 +9753,6 @@ fn a_table_that_waits_for_the_state_of_the_dialect_is_loaded_by_its_step() {
     );
 }
 
-/// When the step of the dialect does not load the tables that wait, the
-/// load fails: the schema would miss them.
 #[test]
 fn a_load_fails_when_a_table_still_waits_at_its_end() {
     let db = Database::open_file(
@@ -9842,12 +9776,8 @@ fn a_load_fails_when_a_table_still_waits_at_its_end() {
     );
 }
 
-/// A statement that the engine writes for itself has the rules of the
-/// engine, whatever the dialect of the database is: the typer of the dialect
-/// does not get it. A database file in the MVCC journal mode runs such
-/// statements when it opens. They make and read the table of the MVCC
-/// metadata, and they read `sqlite_schema` with its `rowid`, which has no
-/// type in a dialect that types.
+/// The typer does not see the engine's own statements, such as the MVCC metadata
+/// statements at open, which read the untyped `rowid` of `sqlite_schema`.
 #[test]
 fn typer_does_not_get_the_statements_of_the_engine() {
     let open = |builder: crate::common::TempDatabaseBuilder| {

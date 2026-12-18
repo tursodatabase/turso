@@ -1067,11 +1067,8 @@ fn test_errors_on_zero_divisor_dialect() {
     }
 }
 
-/// Which operands of AND and OR run is a dialect property. SQLite computes
-/// both, so an error of the right operand shows when the left operand alone
-/// decides the result. A dialect whose `boolean_value_evaluation()` is
-/// `StopWhenDecided` does not run the right operand then. The results are the
-/// same when the right operand runs.
+/// SQLite runs both operands of AND and OR, so a right operand error shows even when the
+/// left decides. `StopWhenDecided` skips it. Results match when the right operand runs.
 #[test]
 fn test_boolean_value_evaluation_dialect() {
     use crate::common::TempDatabase;

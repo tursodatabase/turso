@@ -36,9 +36,7 @@
 //! - `bki` puts the rows of each catalog together.
 //! - `defaults` sets the argument defaults of the rows of `pg_proc` from
 //!   `system_functions.sql`, which `postgres.bki` does not have.
-//! - `sql_bodies` takes from `system_functions.sql` the text of the body of
-//!   each function of `pg_catalog` that is written in SQL, whose
-//!   `prosqlbody` is a query tree.
+//! - `sql_bodies` reads the SQL body text of the built-in SQL functions.
 //! - `column` gives a column its Rust type, and a value its Rust expression
 //!   and its SQL value.
 //! - `sql` writes the `CREATE TABLE` and `CREATE INDEX` statements of a
@@ -155,8 +153,7 @@ pub enum SqlValue {
 pub struct Upstream<'a> {
     /// `postgres.bki`: the columns and the indexes of each catalog.
     pub bki: &'a str,
-    /// `system_functions.sql`: the argument defaults of the functions, and
-    /// the bodies of the functions written in SQL.
+    /// `system_functions.sql`: argument defaults and SQL function bodies.
     pub system_functions: &'a str,
     /// `initdb.bki`: the rows of each catalog.
     pub initdb: &'a str,

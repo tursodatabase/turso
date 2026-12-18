@@ -1,24 +1,19 @@
-//! The planner seeks an index on a column of a PostgreSQL type, and does not
-//! scan the whole table. EXPLAIN of the PostgreSQL frontend does not print
-//! PostgreSQL's plan, so these tests read the engine's program of the
-//! prepared statement.
+//! The planner seeks an index on a column of a PostgreSQL type instead of a full scan.
+//! EXPLAIN does not print PostgreSQL's plan, so these tests read the engine's program.
 
 use crate::common::TempDatabase;
 use turso_core::Insn;
 use turso_core::Value;
 use turso_pg::Connection;
 
-/// Prepares `sql` on the engine connection of `conn` and asserts that the
-/// program seeks the index `index`. Then runs the statement and returns the
-/// values of its first column.
+/// Asserts that the program of `sql` seeks `index`, then returns the first column's values.
 fn assert_seeks_index(conn: &Connection, sql: &str, index: &str) -> Vec<Value> {
     let (seeks, rows) = seeks_index(conn, sql, index);
     assert!(seeks, "{sql} must seek the index {index}");
     rows
 }
 
-/// Whether the program of `sql` seeks the index `index`, and the values of
-/// the first column of its rows.
+/// Whether the program of `sql` seeks `index`, and the first column's values.
 fn seeks_index(conn: &Connection, sql: &str, index: &str) -> (bool, Vec<Value>) {
     let mut stmt = conn.inner().prepare(sql).unwrap();
     let program = stmt.get_program();
@@ -120,12 +115,8 @@ fn a_comparison_with_a_bytea_seeks_the_index_of_the_bytea_column() {
     }
 }
 
-/// A policy with `owner = current_user` runs the operator `=(text, name)`,
-/// `texteqname`. Its input collation is the collation of the name, which is
-/// C. PostgreSQL uses an index only when the collation of the index is the
-/// collation of the operator (`IndexCollMatchesExprColl`), so it seeks the
-/// index of a `text COLLATE "C"` column, and scans the table for a column
-/// with the default collation. EXPLAIN of PostgreSQL 18.7 gives both.
+/// `owner = current_user` runs `texteqname`, whose collation is C. PostgreSQL 18.7 seeks the
+/// index of a `text COLLATE "C"` column and scans for a default-collation column.
 #[test]
 fn a_policy_that_compares_a_column_with_the_role_seeks_the_index_of_the_column() {
     let db = TempDatabase::builder().build();
@@ -204,8 +195,7 @@ fn a_range_on_a_key_expression_seeks_the_index_of_the_expression() {
     }
 }
 
-/// The partial index serves a statement whose WHERE has the condition of
-/// the index, and no other statement.
+/// A partial index serves only a statement whose WHERE has the index's condition.
 #[test]
 fn a_key_expression_of_a_partial_index_seeks_when_the_statement_has_its_condition() {
     let (_db, conn) = table_with_expression_keys();
@@ -215,9 +205,8 @@ fn a_key_expression_of_a_partial_index_seeks_when_the_statement_has_its_conditio
     assert_eq!(seeks_index(&conn, sql, "ex_low"), (false, ids(&[1])));
 }
 
-/// The key is a cast. The search value has the type of the key, or a type
-/// that the operator family of the key compares with it as the engine does
-/// (int8 and int4).
+/// The key is a cast. The search value has the key's type, or a type that the key's
+/// operator family compares with it (int8 and int4).
 #[test]
 fn a_comparison_with_a_cast_seeks_the_index_of_the_cast() {
     let (_db, conn) = table_with_expression_keys();
@@ -230,10 +219,8 @@ fn a_comparison_with_a_cast_seeks_the_index_of_the_cast() {
     }
 }
 
-/// An index serves only an operator of the btree operator family of its
-/// key. `<>` is in no btree family. `~<~` is in text_pattern_ops and not in
-/// text_ops. No operator compares an int8 with a numeric, so the statement
-/// casts the key, and a cast of the key is not the key.
+/// An index serves only operators of its key's btree family. `<>` is in none, `~<~` is not
+/// in text_ops, and int8 vs numeric casts the key, so none of them seeks.
 #[test]
 fn an_operator_of_another_family_does_not_seek_the_index_of_the_expression() {
     let (_db, conn) = table_with_expression_keys();
@@ -256,12 +243,8 @@ fn an_operator_of_another_family_does_not_seek_the_index_of_the_expression() {
     }
 }
 
-/// `=(text, name)` and the other comparisons of a text with a name are
-/// members of the btree operator family text_ops, and their input collation
-/// is the collation of the name, which is C. The index of a text column
-/// with the collation C serves them, and so does the index of a name column
-/// for a comparison with a text. The index of a text column with the
-/// default collation does not, as in PostgreSQL (see the policy test).
+/// Text vs name comparisons use the name's collation, C. Indexes of a C text column and of a
+/// name column serve them. A default-collation text index does not, as in PostgreSQL.
 #[test]
 fn a_comparison_of_a_text_with_a_name_seeks_an_index_with_the_collation_of_the_name() {
     let db = TempDatabase::builder().build();
@@ -314,11 +297,8 @@ fn a_comparison_of_a_text_with_a_name_seeks_an_index_with_the_collation_of_the_n
     assert_eq!(seeks_index(&conn, sql, "names_t"), (false, ids(&[2])));
 }
 
-/// A comparison of a varchar column is a comparison of texts: the typer
-/// writes the column under a relabel node (RelabelType), which changes no
-/// stored value. The key of the search is the column under the node, as in
-/// PostgreSQL (match_index_to_operand). PostgreSQL 18.7 plans
-/// `Index Cond: ((v)::text = 'k2'::text)` for the first statement.
+/// The typer wraps a varchar column in a RelabelType. The search key is the column under
+/// it, as in PostgreSQL 18.7: `Index Cond: ((v)::text = 'k2'::text)`.
 #[test]
 fn a_comparison_of_a_varchar_column_seeks_the_index_of_the_column() {
     let db = TempDatabase::builder().build();
@@ -340,12 +320,8 @@ fn a_comparison_of_a_varchar_column_seeks_the_index_of_the_column() {
     }
 }
 
-/// The keys of an index on an enum column are in the order of enum_cmp, the
-/// comparison function of the btree operator family of the type, so each
-/// operator of the family searches the index. PostgreSQL 18.7 plans an Index
-/// Scan on ex_m with the Index Cond of each statement (read in a rolled-back
-/// transaction, with enable_seqscan and enable_bitmapscan off), and gives
-/// these rows.
+/// An enum index is in enum_cmp order, so each operator of its family searches it, as an
+/// Index Scan on ex_m does in PostgreSQL 18.7.
 #[test]
 fn a_comparison_with_an_enum_label_seeks_the_index_of_the_enum_column() {
     let db = TempDatabase::builder().build();
@@ -375,15 +351,12 @@ fn a_comparison_with_an_enum_label_seeks_the_index_of_the_enum_column() {
     ] {
         assert_eq!(assert_seeks_index(&conn, sql, "ex_m"), expected, "{sql}");
     }
-    // The index gives the rows in the order of the labels, so the
-    // statement sorts nothing. PostgreSQL 18.7: Index Scan using ex_m, and
-    // no Sort node.
+    // The index gives rows in label order, so nothing is sorted (PostgreSQL 18.7: no Sort).
     let sql = "SELECT id FROM ex WHERE m > 'sad' ORDER BY m";
     assert_eq!(sorts(&conn, sql), (false, ids(&[3, 1])), "{sql}");
 }
 
-/// Whether the program of `sql` sorts rows, and the values of the first
-/// column of its rows.
+/// Whether the program of `sql` sorts rows, and the first column's values.
 fn sorts(conn: &Connection, sql: &str) -> (bool, Vec<Value>) {
     let mut stmt = conn.inner().prepare(sql).unwrap();
     let sorts = stmt
@@ -400,10 +373,8 @@ fn sorts(conn: &Connection, sql: &str) -> (bool, Vec<Value>) {
     (sorts, rows)
 }
 
-/// A term of the WHERE clause on a column with no index is known to the
-/// planner: each row that passes `b = 5` has an equal `b`, so ORDER BY b
-/// sorts nothing. PostgreSQL 18.7 plans a Seq Scan with the filter and no
-/// Sort node for the first two statements, and a Sort for the others.
+/// After `b = 5` all rows have the same `b`, so ORDER BY b sorts nothing.
+/// PostgreSQL 18.7 has no Sort for the first two statements, and a Sort for the others.
 #[test]
 fn an_order_by_on_a_column_that_an_equality_fixes_does_not_sort() {
     let db = TempDatabase::builder().build();
@@ -436,11 +407,8 @@ fn an_order_by_on_a_column_that_an_equality_fixes_does_not_sort() {
     }
 }
 
-/// The key expression of an index can also be a column under a relabel
-/// node. It holds the stored values of the column, so a comparison of the
-/// column searches it. PostgreSQL 18.7 plans an Index Scan of such an index
-/// with `Index Cond: ((v)::text = 'k2'::text)` for each of these statements
-/// (match_index_to_operand ignores the node on the key of the index too).
+/// An index key can be a column under a relabel node too, and a column comparison searches
+/// it. PostgreSQL 18.7: `Index Cond: ((v)::text = 'k2'::text)` for each statement.
 #[test]
 fn a_comparison_of_a_varchar_column_seeks_an_index_of_the_column_as_a_text() {
     let db = TempDatabase::builder().build();
@@ -461,14 +429,8 @@ fn a_comparison_of_a_varchar_column_seeks_an_index_of_the_column_as_a_text() {
     }
 }
 
-/// An IN list is an equality with each value of the list, so the planner
-/// searches the index of the column for each value. A cidr column that the
-/// statement compares with inet values is under a relabel node, and is the
-/// key as in a comparison with one value. PostgreSQL 18.7 plans
-/// `Index Cond: (a = ANY ('{1,3}'::integer[]))` on the index of `a` for the
-/// first statement,
-/// `Index Cond: ((c)::inet = ANY ('{10.1.0.0/24,10.3.0.0/24}'::inet[]))` on
-/// the index of `c` for the second, and a Seq Scan for NOT IN.
+/// An IN list seeks the column's index once per value, also for a cidr column under a
+/// relabel node. PostgreSQL 18.7 uses `= ANY` index conditions, and a Seq Scan for NOT IN.
 #[test]
 fn an_in_list_seeks_the_index_of_the_column_for_each_value() {
     let db = TempDatabase::builder().build();
@@ -499,9 +461,7 @@ fn an_in_list_seeks_the_index_of_the_column_for_each_value() {
             "ix_a",
             (false, ids(&[2])),
         ),
-        // PostgreSQL 18.7 searches the index for this term too
-        // (`Index Cond: (a < ANY ('{2,3}'::integer[]))`). The engine
-        // searches for each value of a list only with an equality.
+        // PostgreSQL 18.7 also searches the index here. The engine does that only for equality.
         (
             "SELECT id FROM ix WHERE a < ANY (ARRAY[2, 3]) ORDER BY id",
             "ix_a",
@@ -512,12 +472,8 @@ fn an_in_list_seeks_the_index_of_the_column_for_each_value() {
     }
 }
 
-/// `oid IN (subquery of int4)` compares with `oid = oid` after a conversion
-/// of the column of the subquery. The subquery stores each converted value in
-/// an ephemeral index one time, and the statement then searches: the index of
-/// the left column for each stored value, or the ephemeral index for each
-/// row when the term is NOT IN. PostgreSQL 18.7 hashes the subquery
-/// (`Hash Cond: (ox.o = (ints.i)::oid)`, `hashed SubPlan 1` for NOT IN).
+/// `oid IN (subquery of int4)` stores the converted values in an ephemeral index once, then
+/// searches: the left column's index, or the ephemeral index for NOT IN.
 #[test]
 fn an_in_subquery_with_a_converted_column_searches_an_index() {
     let db = TempDatabase::builder().build();
@@ -547,8 +503,7 @@ fn an_in_subquery_with_a_converted_column_searches_an_index() {
         let stmt = conn.inner().prepare(sql).unwrap();
         let insns = &stmt.get_program().insns;
         let count = |test: fn(&Insn) -> bool| insns.iter().filter(|insn| test(insn)).count();
-        // One ephemeral index holds the rows of the subquery, which run one
-        // time for the statement.
+        // One ephemeral index holds the subquery's rows, which run once.
         assert_eq!(
             count(|insn| matches!(
                 insn,
@@ -573,11 +528,8 @@ fn an_in_subquery_with_a_converted_column_searches_an_index() {
     );
 }
 
-/// `n IN (SELECT ...)` of numeric values: the ephemeral index of the stored
-/// values is in the order of numeric_cmp, the comparison function of the
-/// family of `=`, so 1.0 matches 1.00 and NaN matches NaN. The statement
-/// searches the index of the left column with each stored value, and that
-/// index is in the same order. The rows are those of PostgreSQL 18.7.
+/// An ephemeral index of numeric values is in numeric_cmp order, so 1.0 matches 1.00 and
+/// NaN matches NaN. The rows are PostgreSQL 18.7's.
 #[test]
 fn an_in_subquery_of_numeric_values_searches_in_the_order_of_numeric() {
     let db = TempDatabase::builder().build();
@@ -605,11 +557,8 @@ fn an_in_subquery_of_numeric_values_searches_in_the_order_of_numeric() {
     );
 }
 
-/// A set-returning call of a select list is a scan of the function inside
-/// the loops of the tables of FROM, as PostgreSQL's ProjectSet above the
-/// join: the rows of one row of FROM come together. The psql query of
-/// `\d` for the foreign keys that refer to a table has such a call in a
-/// subquery of IN: the subquery runs one time, into one ephemeral index.
+/// A set-returning call in a select list runs inside the FROM loops, like ProjectSet. psql's
+/// `\d` foreign key query has one in an IN subquery, which runs once into one ephemeral index.
 #[test]
 fn a_set_returning_call_of_a_select_list_is_the_last_loop() {
     let db = TempDatabase::builder().build();

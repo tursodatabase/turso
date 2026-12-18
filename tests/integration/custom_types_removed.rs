@@ -71,11 +71,9 @@ fn the_base_syntax_of_create_type_is_a_syntax_error() {
     assert!(error.contains("after the type name"), "{error}");
 }
 
-/// A database that an older version of Turso wrote with custom types is
-/// refused at open. The fixtures were written by Turso 0.9.0-pre.10, with
-/// custom types turned on by a test dialect: `array` with `CREATE TABLE
-/// t(id INTEGER PRIMARY KEY, a integer[]) STRICT`, and `created_type` with
-/// `CREATE TYPE mood AS ENUM ('sad', 'ok')`.
+/// A database with custom types from an older Turso is refused at open. Turso
+/// 0.9.0-pre.10 wrote the fixtures: `array` has an `integer[]` column, and
+/// `created_type` has `CREATE TYPE mood AS ENUM ('sad', 'ok')`.
 #[test]
 fn a_database_with_custom_types_is_refused() {
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

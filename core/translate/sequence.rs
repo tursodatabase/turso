@@ -128,8 +128,7 @@ fn emit_sequence_initial_row(
     let sql = sequence_backing_table_sql(seq_name);
 
     // Open the newly-created table by its root page register and insert the initial row.
-    // The table is one of the engine, so the dialect reads its SQL as it reads
-    // the row of sqlite_schema: with the types of the engine.
+    // This is a SQLite table, so the dialect reads its SQL with engine types.
     let seq_btree = Arc::new(resolver.with_schema(database_id, |schema| {
         resolver
             .catalog
@@ -1596,9 +1595,8 @@ pub(crate) fn sequence_called_by(
     expr: &ast::Expr,
     resolver: &Resolver,
 ) -> Option<(NamespaceRef, String)> {
-    // The callers give an expression as written or as stored, which no
-    // typer has typed, so this finds the sequence by the name of the
-    // function and the form of its first argument, which the dialect reads.
+    // The expression is untyped (as written or stored), so find the sequence by the
+    // function name and the dialect's reading of the first argument.
     let ast::Expr::FunctionCall { name, args, .. } = expr else {
         return None;
     };
@@ -1610,7 +1608,7 @@ pub(crate) fn sequence_called_by(
         crate::dialect::SequenceArgument::Name(text) => {
             resolve_sequence_name(&crate::util::dequote(text), resolver)
         }
-        // Only the typer of the dialect knows what the value is.
+        // Only the typer knows what the value is.
         crate::dialect::SequenceArgument::Value(value) => {
             resolver.catalog.typer().sequence_of(&value).ok()
         }

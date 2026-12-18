@@ -184,9 +184,8 @@ struct TriggerSubprogramContext<'a> {
     db_name: Option<ast::Name>,
 }
 
-/// The parameter that stands for NEW.x or OLD.x. It carries the collation of
-/// column x, and marks the rowid and its INTEGER PRIMARY KEY alias, which
-/// have INTEGER affinity as in SQLite. None for the rowid.
+/// The parameter for NEW.x or OLD.x, with column x's collation. The rowid and its
+/// INTEGER PRIMARY KEY alias get INTEGER affinity, as in SQLite. None for the rowid.
 fn parameter_from_index(index: NonZero<usize>, column: Option<&Column>) -> Expr {
     let nz = u32::try_from(index.get())
         .ok()

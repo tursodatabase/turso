@@ -150,11 +150,10 @@ pub(crate) fn expr_data_type(expr: &ast::Expr, metadata: &impl ExprProperties) -
         ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => {
             expr_data_type(exprs.first().unwrap(), metadata)
         }
-        // A literal's storage class is its data type; reuse the literal->Value
-        // inference rather than re-deriving the class from the AST here.
         ast::Expr::Typed(_) | ast::Expr::Unresolved(_) => {
             crate::translate::expr::engine_rule_on_dialect_node("storage class rules", expr.into())
         }
+        // A literal's storage class is its data type. Reuse the literal->Value inference.
         ast::Expr::Literal(lit) => {
             match literal_default_value(lit).map(|v| v.value_type()) {
                 Ok(ValueType::Null) => StorageClassMask::from_null(),

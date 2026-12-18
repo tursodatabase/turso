@@ -1,8 +1,7 @@
-//! The equality operators of a foreign key column
-//! ([Typer::foreign_key_operators]). Each expectation is what PostgreSQL 18.7
-//! stores in conpfeqop, conppeqop and conffeqop of pg_constraint, or the
-//! error that it gives, for `CREATE TABLE c (x <child type> REFERENCES p)`
-//! with `CREATE TABLE p (a <parent type> PRIMARY KEY)`.
+//! Tests of [Typer::foreign_key_operators]. Each expectation is what PostgreSQL 18.7 stores
+//! in pg_constraint's conpfeqop, conppeqop and conffeqop, or its error, for
+//! `CREATE TABLE c (x <child type> REFERENCES p)` and `CREATE TABLE p (a <parent type>
+//! PRIMARY KEY)`.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -22,8 +21,7 @@ const INT4_ARRAY: Oid = 1007;
 const INT8_ARRAY: Oid = 1016;
 const ANYENUM: Oid = 3500;
 
-/// The btree operator families integer_ops, datetime_ops, text_ops and
-/// enum_ops.
+/// The btree families integer_ops, datetime_ops, text_ops and enum_ops.
 const INTEGER_OPS: Oid = 1976;
 const DATETIME_OPS: Oid = 434;
 const TEXT_OPS: Oid = 1994;
@@ -63,8 +61,7 @@ impl Catalog for UserTypes {
             // enum_in, enum_out for the enum; domain_in for the domain.
             typinput: if typtype == 'd' { 2597 } else { 3504 },
             typoutput: 3505,
-            // domain_recv for the domain, enum_recv for the enum. A domain
-            // has the send function of its base type: int4send or enum_send.
+            // domain_recv for the domain, enum_recv for the enum.
             typreceive: if typtype == 'd' { 2598 } else { 3532 },
             typsend: if typbasetype == INT4 { 2407 } else { 3533 },
             typmodin: 0,
@@ -118,8 +115,7 @@ fn typer() -> Typer {
     )
 }
 
-/// The operators of the key `c_x_fkey` from a column of type `child` to a
-/// parent key column of type `parent`.
+/// The operators of `c_x_fkey` from a `child` column to a `parent` key column.
 fn operators(child: Oid, parent: Oid) -> Result<ForeignKeyOperators> {
     typer().foreign_key_operators("c_x_fkey", "x", "a", parent, child)
 }
@@ -188,9 +184,8 @@ fn date_child_of_timestamp_parent_takes_the_cross_type_equality() {
     );
 }
 
-/// text_ops has no operator for varchar, and varchar casts implicitly to
-/// text, so the key casts the child value to text and compares with
-/// =(text,text) 98.
+/// text_ops has no varchar operator, so the key casts the child value to text and
+/// compares with =(text,text) 98.
 #[test]
 fn varchar_child_of_text_parent_casts_the_child_value() {
     assert_eq!(
@@ -208,8 +203,7 @@ fn varchar_child_of_text_parent_casts_the_child_value() {
     );
 }
 
-/// Both column types must cast to anyarray together, which needs one element
-/// type.
+/// Both column types must cast to anyarray together, so they need one element type.
 #[test]
 fn int8_array_child_of_int4_array_parent_is_refused() {
     assert_eq!(
@@ -236,8 +230,7 @@ fn enum_child_of_the_same_enum_casts_to_anyenum() {
     );
 }
 
-/// PostgreSQL does not take a domain over an enum as anyenum, and the
-/// detail names the domain, not its base type.
+/// A domain over an enum is not anyenum, and the detail names the domain.
 #[test]
 fn domain_over_enum_child_of_enum_parent_is_refused() {
     assert_eq!(
@@ -246,9 +239,7 @@ fn domain_over_enum_child_of_enum_parent_is_refused() {
     );
 }
 
-/// The family has =(bigint,integer) for the base type of a domain over int4,
-/// so the key compares the child value without a cast, as PostgreSQL 18.7
-/// stores for `x int4_d REFERENCES p` with `p (a int8 PRIMARY KEY)`.
+/// The family has =(bigint,integer) for the base type of a domain over int4, so no cast.
 #[test]
 fn domain_over_int4_child_of_int8_parent_takes_the_cross_type_equality() {
     assert_eq!(

@@ -210,9 +210,8 @@ fn a_new_database_has_the_classes_table_and_ddl_maintains_it() {
         .unwrap();
     let rows = class_rows(&conn);
     // The table, the index of its primary key, and the index of its UNIQUE
-    // constraint, named as PostgreSQL names them. The table takes three
-    // oids, as in PostgreSQL: its own, then the oid of its array type and the
-    // oid of its row type.
+    // constraint, named as PostgreSQL names them. The table takes three oids, as in
+    // PostgreSQL: its own, its array type's and its row type's.
     assert_eq!(rows.len(), 3, "{rows:?}");
     let (t_oid, _, t_namespace, t_kind, t_owner) = class_row(&conn, "t").unwrap();
     assert_eq!(t_oid, 16384);
@@ -1009,9 +1008,7 @@ fn stored_policy_oids(conn: &Arc<Connection>, relname: &str) -> Vec<(String, i64
     .collect()
 }
 
-/// A table without a class row is one the engine made for itself. A
-/// statement of a user does not see it, as PostgreSQL does not have it: the
-/// superuser and other roles get 42P01.
+/// A table without a pg_class row is internal to the engine. Users get 42P01 for it.
 #[test]
 fn a_table_without_a_class_row_is_not_a_relation_of_users() {
     let db = TempDatabase::builder().build();
@@ -1579,9 +1576,7 @@ fn assert_implemented_catalog_rows(conn: &Arc<Connection>) {
         .unwrap()
         .run_collect_rows()
         .unwrap();
-    // pg_class lists the catalogs and system views that the frontend serves:
-    // the ones that statements write, and the ones whose rows are the
-    // built-in rows of a cluster that initdb made.
+    // pg_class lists the catalogs and system views that the frontend serves.
     let expected = [
         "pg_aggregate",
         "pg_am",
@@ -1787,14 +1782,8 @@ fn enum_labels_get_distinct_oids_in_every_connection_in_the_order_they_were_made
     assert_eq!(relations.len(), 2, "{relation_oids:?}");
 }
 
-/// Two connections write the keys of an index on an enum column, and each
-/// one reads them in the order of the labels. The label `meh` has an odd
-/// oid, so its comparison reads the sort orders of the type. The second
-/// connection read the schema before the first one added that label and
-/// made the index.
-///
-/// A type with an odd label and an index takes no new label, and a type
-/// with even labels only takes a label at its end.
+/// Two connections write enum index keys, and each reads them in label order. `meh` has an
+/// odd oid, so comparing it reads the sort orders. The second connection has an old schema.
 #[turso_macros::test(mvcc)]
 fn an_index_on_an_enum_column_orders_the_keys_of_each_connection(db: TempDatabase) {
     use super::cross_schema_foreign_keys::rows;
@@ -1886,8 +1875,7 @@ fn constraints_keep_their_rows_and_oids_across_a_reopen() {
         .unwrap();
     conn.execute("ALTER TABLE t DROP COLUMN x").unwrap();
     conn.execute("ALTER TABLE t RENAME TO t2").unwrap();
-    // The rows of the NOT NULL constraints are not stored, and their oids
-    // are not oids of the counter of the database.
+    // NOT NULL constraint rows are not stored, and their oids do not come from the counter.
     let constraints = |conn: &turso_pg::PgConnection| {
         conn.inner()
             .prepare(
@@ -1958,9 +1946,8 @@ fn relations_constraints_and_policies_take_their_oids_from_one_counter(db: TempD
          WHERE conrelid = 't'::regclass AND contype <> 'n' \
          UNION ALL SELECT oid FROM pg_policy ORDER BY 1",
     );
-    // The table t takes three oids: its own, then the oid of its array type
-    // and the oid of its row type. The row of the NOT NULL constraint of
-    // t.id is not stored, and its oid is not an oid of the counter.
+    // t takes three oids: its own, its array type's and its row type's. The NOT NULL row of
+    // t.id is not stored and takes no counter oid.
     assert_eq!(oids, [16384, 16387, 16388, 16389, 16390]);
     assert_eq!(
         oids_of(
@@ -2028,8 +2015,7 @@ fn alter_type_changes_the_rows_of_pg_enum_and_keeps_their_oids(db: TempDatabase)
             "SELECT enumsortorder::int4 FROM pg_enum WHERE enumtypid = 'mood'::regtype \
              ORDER BY enumsortorder"
         ),
-        // PostgreSQL 18.7 gives a label added before the first label the
-        // sort order of the first label minus one.
+        // PostgreSQL 18.7 gives a label before the first one the first's sort order minus one.
         [0, 1, 2]
     );
     assert_eq!(super::descriptions::integrity_check(&conn), ["ok"]);

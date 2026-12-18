@@ -1,12 +1,8 @@
 //! `PREPARE`, `EXECUTE` and `DEALLOCATE` of SQL.
 //!
-//! A prepared statement is its query with the types that `PREPARE` gives for
-//! its parameters. `EXECUTE` gives one expression for each parameter. A
-//! client that sends `PREPARE` as a statement of its own, such as pg_dump, is
-//! the reason for this: a driver uses the extended query protocol instead.
-//!
-//! This module decides nothing about types. The caller finds the type of
-//! each parameter and converts each argument of `EXECUTE` to it.
+//! A prepared statement is its query plus the parameter types that `PREPARE` gives.
+//! Clients such as pg_dump send `PREPARE` and `EXECUTE` as statements. The caller decides
+//! the types and converts each `EXECUTE` argument.
 
 use pg_query::{NodeEnum, NodeRef};
 use turso_ast as ast;
@@ -18,13 +14,11 @@ use turso_pg_catalog::errcodes::{
     ERRCODE_INVALID_SQL_STATEMENT_NAME, ERRCODE_UNDEFINED_PARAMETER, ERRCODE_WINDOWING_ERROR,
 };
 
-/// A prepared statement: its query, as pg_query prints it, and the types
-/// that `PREPARE` gives for its parameters.
+/// A prepared statement: its query, as pg_query prints it, and its parameter types.
 #[derive(Debug, Clone)]
 pub struct PgPrepareStmt {
     pub name: String,
-    /// The type of `$1`, `$2` and so on, as it is written. The query can use
-    /// a parameter with a higher number, which has no type here.
+    /// The types of `$1`, `$2`, ... as written. A higher parameter number has no type here.
     pub parameter_types: Vec<ast::Type>,
     pub query: String,
 }
@@ -32,7 +26,6 @@ pub struct PgPrepareStmt {
 #[derive(Debug, Clone)]
 pub struct PgExecuteStmt {
     pub name: String,
-    /// The arguments, as the parser of PostgreSQL gives them.
     pub args: Vec<pg_query::protobuf::Node>,
 }
 
@@ -56,9 +49,7 @@ pub fn not_prepared(name: &str) -> ParseError {
     )
 }
 
-/// The message of EvaluateParams when EXECUTE gives `given` arguments for
-/// the `expected` parameters of the prepared statement `name`, and its
-/// DETAIL.
+/// PostgreSQL's message and DETAIL when EXECUTE gives the wrong number of arguments.
 pub fn wrong_argument_count(name: &str, expected: usize, given: usize) -> (String, String) {
     (
         format!("wrong number of parameters for prepared statement \"{name}\""),
@@ -116,11 +107,8 @@ pub fn try_extract_execute(
     }))
 }
 
-/// Refuses an argument of EXECUTE that has a subquery, a parameter or a
-/// window function, with the errors of transformExpr for
-/// EXPR_KIND_EXECUTE_PARAMETER. Returns the name of each function that the
-/// arguments call, for the caller to refuse an aggregate or a set-returning
-/// function, which only the catalog shows.
+/// Refuses an EXECUTE argument with a subquery, a parameter or a window function, with
+/// PostgreSQL's errors. Returns the called function names, for the caller to check.
 pub fn check_execute_arguments(
     args: &[pg_query::protobuf::Node],
 ) -> Result<Vec<String>, ParseError> {
@@ -163,8 +151,7 @@ pub fn check_execute_arguments(
     Ok(functions)
 }
 
-/// Whether the argument `arg` of EXECUTE has the type unknown: a string
-/// constant or NULL, whose type the parameter decides (make_const).
+/// Whether an EXECUTE argument has type unknown: a string constant or NULL.
 pub fn argument_is_unknown(arg: &pg_query::protobuf::Node) -> bool {
     matches!(
         arg.node.as_ref(),
@@ -172,7 +159,7 @@ pub fn argument_is_unknown(arg: &pg_query::protobuf::Node) -> bool {
     )
 }
 
-/// The type that make_const gives a constant.
+/// The type that PostgreSQL gives a constant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConstantType {
     /// A string or NULL.
@@ -187,13 +174,11 @@ pub enum ConstantType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConstantArgument {
     pub constant: ConstantType,
-    /// Whether the argument casts the constant (`'1'::int`, `CAST(1 AS
-    /// text)`). The cast gives the type of the argument.
+    /// Whether the argument casts the constant (`'1'::int`). The cast gives the type.
     pub cast: bool,
 }
 
-/// The argument `arg` of EXECUTE as a constant or a cast of a constant, or
-/// None for any other expression.
+/// An EXECUTE argument that is a constant or a cast of one. None for anything else.
 pub fn constant_argument(arg: &pg_query::protobuf::Node) -> Option<ConstantArgument> {
     match arg.node.as_ref()? {
         NodeEnum::AConst(constant) => Some(ConstantArgument {
@@ -211,7 +196,7 @@ pub fn constant_argument(arg: &pg_query::protobuf::Node) -> Option<ConstantArgum
     }
 }
 
-/// make_const: the type of `constant`. None for a bit string.
+/// The type of `constant`. None for a bit string.
 fn constant_type(constant: &pg_query::protobuf::AConst) -> Option<ConstantType> {
     use pg_query::protobuf::a_const::Val;
     if constant.isnull {
@@ -227,9 +212,8 @@ fn constant_type(constant: &pg_query::protobuf::AConst) -> Option<ConstantType> 
     }
 }
 
-/// A query that gives one row with the value of each argument in `args`.
-/// With `types`, each value is converted with CAST to the type at the same
-/// position, which is written as format_type gives it.
+/// A query that gives one row with the value of each argument. With `types`, each value
+/// is cast to the type at the same position.
 pub fn arguments_query(
     args: &[pg_query::protobuf::Node],
     types: Option<&[String]>,

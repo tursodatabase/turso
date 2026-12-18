@@ -12,9 +12,7 @@ use crate::ParseError;
 /// policy, with its columns named without their table, as `pg_get_expr`
 /// prints them. A condition can only read the columns of the policy's
 /// table, and without the table's name the text stays valid after the
-/// table is renamed. A condition whose text does not read back as the same
-/// expression is refused, because pg_query does not print every expression
-/// as valid SQL, and the text is what the policy is after a load.
+/// table is renamed. A condition that does not read back as the same expression is refused.
 pub(crate) fn written_condition(condition: &Node) -> Result<String, ParseError> {
     let mut condition = condition.clone();
     for_each_node(&mut condition, &mut |node| {
@@ -173,14 +171,8 @@ pub(crate) fn deparse_expr(expr: &Node) -> Result<String, ParseError> {
         })
 }
 
-/// Puts `condition`, the condition of a policy, in the form that the engine
-/// applies: each `x IN (SELECT v)` whose subquery has no FROM and no other
-/// clause becomes `x = (SELECT v)`. PostgreSQL makes an ANY SubLink with
-/// the operator `=` of the type of `x` and the type of the column of the
-/// subquery, as for the scalar subquery `x = (SELECT v)`. The subquery
-/// gives exactly one row, so the ANY of its one value is that comparison,
-/// also when a value is NULL. The engine computes such a scalar subquery
-/// once per statement. The stored text and the printed text keep IN.
+/// Rewrites `x IN (SELECT v)` with no FROM or other clause to `x = (SELECT v)`, which the
+/// engine computes once per statement. The two are equal, also for NULL. Stored text keeps IN.
 pub(crate) fn applied_condition(condition: &mut Node) -> Result<(), ParseError> {
     use pg_query::protobuf::{AExpr, AExprKind, SubLink, SubLinkType};
 

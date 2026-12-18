@@ -125,7 +125,8 @@ impl StatementOrigin {
 /// Structured type information for a result column.
 ///
 /// Returned by [`Statement::get_column_type_info`]. Surfaces the array depth
-/// that the SQLite-compat `get_column_decltype` API does not expose, and also carries the inferred-affinity result for
+/// that the SQLite-compat `get_column_decltype` API does not expose, and also carries
+/// the inferred-affinity result for
 /// computed expressions (`SELECT 1+1`, function calls in subqueries, etc.)
 /// — the consumer asks one question, the API decides which path applies.
 ///
@@ -151,18 +152,16 @@ impl StatementOrigin {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ColumnTypeInfo {
-    /// The declared type name as written in CREATE TABLE — e.g. `"INTEGER"`
-    /// or `"VARCHAR"`. `get_column_decltype` returns it with the type's
-    /// parameters.
+    /// The declared type name as written in CREATE TABLE, such as `"INTEGER"`.
+    /// `get_column_decltype` returns it with the type's parameters.
     pub declared_name: String,
     /// Array dimensionality: `0` for scalar columns, `1` for `INTEGER[]`,
     /// `2` for `TEXT[][]`, etc.
     pub array_dimensions: u32,
-    /// Always `None`. Only the C API `turso_statement_column_base_type`
-    /// reads it.
+    /// Always `None`. Only the C API `turso_statement_column_base_type` reads it.
     pub base_type: Option<String>,
-    /// Classification of the declared type. Only the C API
-    /// `turso_statement_column_kind` reads it.
+    /// Classification of the declared type. Only the C API `turso_statement_column_kind`
+    /// reads it.
     pub kind: ColumnTypeKind,
     /// The type that the dialect assigned to the column, such as a pg_type
     /// oid and type modifier. `None` when the dialect assigned none.
@@ -1247,8 +1246,8 @@ impl Statement {
             )?
         };
 
-        // The values bound before stay bound, so the dialect decides whether
-        // the new program may read them.
+        // Values bound before stay bound, so the dialect decides if the new program
+        // may read them.
         conn.dialect_ref().checks().check_reprepared_parameters(
             self.program.parameters.dialect_types(),
             new_program.parameters.dialect_types(),
@@ -1512,9 +1511,7 @@ impl Statement {
     ///
     /// ### Return value
     ///
-    /// - `Err(_)` when no types were worked out for the result columns of
-    ///   the statement: the statement has no typer. Each statement in
-    ///   SQLite mode is such a statement.
+    /// - `Err(_)` when the statement has no typer, which is every statement in SQLite mode.
     /// - `Ok(None)` for EXPLAIN and EXPLAIN QUERY PLAN.
     /// - `Ok(None)` when `idx` is out
     ///   of bounds, when the result column has no schema column behind it

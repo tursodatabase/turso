@@ -271,14 +271,11 @@ pub enum Stmt {
         /// The functions to drop, as the statement names them.
         functions: Vec<FunctionSignature>,
     },
-    /// A statement about an object that only the dialect's catalog knows,
-    /// such as `CREATE TYPE`, `ALTER TYPE`, `DROP TYPE` and `CREATE DOMAIN`
-    /// of PostgreSQL. Not SQLite syntax. The engine gives the statement a
-    /// write transaction on the main database, the instructions of the
-    /// dialect's catalog for it, and a new schema cookie, and nothing else.
+    /// A statement that only the dialect's catalog knows, such as PostgreSQL's
+    /// `CREATE TYPE` or `CREATE DOMAIN`. The engine only gives it a write transaction,
+    /// the catalog's instructions and a new schema cookie.
     DialectCatalog {
-        /// The text of the statement in the frontend's syntax, as the
-        /// frontend got it. The dialect's catalog parses it again.
+        /// The statement text as the frontend got it. The catalog parses it again.
         sql: String,
     },
     /// `CREATE DOMAIN`
@@ -546,10 +543,8 @@ impl std::fmt::Display for TableInternalId {
     }
 }
 
-/// What the engine tells a dialect while the dialect types a bound expression:
-/// the types of the things that the expression reads and that name binding
-/// found. Each of them has a type in a dialect that types, so the methods
-/// return no Option.
+/// The types of what a bound expression reads, for the typer. In a typed dialect
+/// everything has a type, so the methods return no Option.
 pub trait BoundTypes {
     /// The type and collation of a column of a table, subquery, CTE or join.
     fn column_type(&self, table: TableInternalId, column: usize) -> ValueType;
@@ -787,8 +782,8 @@ pub enum Expr {
         /// elements of the array
         elements: Vec<Box<Expr>>,
     },
-    /// Syntax that the dialect resolves from the types of its parts. Name
-    /// binding replaces it by [Expr::Typed].
+    /// Syntax that the dialect resolves from its operand types. Name binding replaces
+    /// it with [Expr::Typed].
     Unresolved(Box<Unresolved>),
     /// An expression that the dialect typed. Not SQL syntax.
     Typed(Box<Typed>),

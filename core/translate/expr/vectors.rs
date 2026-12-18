@@ -177,7 +177,7 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
         },
         Expr::Default => 1,
         Expr::Array { .. } => {
-            unreachable!("only a dialect that types writes Array, and its typer replaces it")
+            unreachable!("only a typed dialect writes Array, and its typer replaces it")
         }
     })
 }

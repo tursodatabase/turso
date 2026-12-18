@@ -1,25 +1,8 @@
 //! Rust ports of PostgreSQL 18's built-in functions.
 //!
-//! PostgreSQL finds the code of a built-in function from its pg_proc row:
-//! `prosrc` names a C function. This module has a Rust port for each C function
-//! that tursopg runs, registered under the same name. [implementation] finds
-//! the port of a pg_proc row. A typed expression calls a function by the oid
-//! of that row and by nothing else.
-//!
-//! A port does what the C function does, for every input: the same result,
-//! the same error code and message. A function of the engine or of SQLite is
-//! never a port.
-//!
-//! Each module has the ports of the source file of PostgreSQL with the same
-//! name, and lists them in `PORTS` (functions that return one value) and
-//! `SET_PORTS` (functions that return a set).
-//!
-//! # The stored form of each type
-//!
-//! A value of a PostgreSQL type is one engine value (PostgreSQL's Datum).
-//! [datum] says which for the basic types, and has the functions that read
-//! and write each form. The module of a type that is not there says the form
-//! of the type in its documentation.
+//! Each port has the name of the C function that a pg_proc row's `prosrc` names, and gives the
+//! same results and errors. [implementation] finds the port of a row. Each module ports the
+//! PostgreSQL source file of the same name. [datum] defines how each type is stored.
 
 mod call;
 pub(crate) mod datum;
@@ -107,46 +90,38 @@ use turso_pg_catalog::{Oid, PgProc};
 pub(crate) use call::{oid_function_call, Call, Internal, ResultColumn, Site, INVALID_OID};
 pub(crate) use session::{EnumLabel, EnumType, FixedSession, ProcDescription, Session};
 
-/// A port of one C function of PostgreSQL that returns one value.
+/// A port of a C function that returns one value.
 pub(crate) type PgFunction = fn(&Call<'_>) -> Result<Value>;
 
-/// A port of one C function of PostgreSQL that returns a set: all the rows
-/// of one call, in order. A row has one value, or one value for each column
-/// when the function returns rows of several columns. The engine reads only
-/// the rows that the statement needs.
+/// A port of a C function that returns a set: all rows of one call, in order.
+/// The engine reads only the rows that it needs.
 pub(crate) type PgSetFunction = fn(&Call<'_>) -> Result<Rows>;
 
-/// The rows of one call of a function that returns a set.
 type Rows = Box<dyn Iterator<Item = Result<Vec<Value>>> + Send>;
 
-/// A port and the name of the C function that it ports (pg_proc.prosrc).
+/// A port and the name of its C function (pg_proc.prosrc).
 struct Port {
     symbol: &'static str,
     function: PgFunction,
 }
 
-/// A port of a function that returns a set, and the name of its C function.
+/// [Port] for a function that returns a set.
 struct SetPort {
     symbol: &'static str,
     function: PgSetFunction,
 }
 
-/// A port of one C function of PostgreSQL that returns one composite value
-/// (a function that returns `record`, with or without OUT parameters): the
-/// value of each column, or None for a NULL row. The module has no stored
-/// form of a composite value, so only a call in FROM, which gives each
-/// column of the row as a column of the scan, runs such a port.
+/// A port of a C function that returns one `record`: each column's value, or None for a NULL
+/// row. There is no stored composite form, so only a call in FROM runs it.
 pub(crate) type PgRowFunction = fn(&Call<'_>) -> Result<Option<Vec<Value>>>;
 
-/// A port of a function that returns one row, and the name of its C
-/// function.
+/// [Port] for a function that returns one row.
 struct RowPort {
     symbol: &'static str,
     function: PgRowFunction,
 }
 
-/// Lists ports by the names of their Rust functions, which are the names of
-/// the C functions.
+/// Lists ports by their Rust names, which are the C names.
 macro_rules! ports {
     ($($name:ident),* $(,)?) => {
         &[$($crate::functions::Port { symbol: stringify!($name), function: $name }),*]
@@ -170,7 +145,7 @@ macro_rules! row_ports {
 }
 pub(crate) use row_ports;
 
-/// The ports of each source file of PostgreSQL.
+/// The ports of each PostgreSQL source file.
 const FAMILIES: &[&[Port]] = &[
     acl::PORTS,
     array_userfuncs::PORTS,
@@ -234,7 +209,7 @@ const FAMILIES: &[&[Port]] = &[
     xid::PORTS,
 ];
 
-/// The ports of the functions that return a set, of each source file.
+/// The set-returning ports of each source file.
 const SET_FAMILIES: &[&[SetPort]] = &[
     acl::SET_PORTS,
     array_userfuncs::SET_PORTS,
@@ -298,19 +273,14 @@ const SET_FAMILIES: &[&[SetPort]] = &[
     xid::SET_PORTS,
 ];
 
-/// The ports of the functions that return one row, of each source file
-/// that has one.
+/// The one-row ports of each source file that has any.
 const ROW_FAMILIES: &[&[RowPort]] = &[jsonfuncs::ROW_PORTS, misc::ROW_PORTS];
 
-/// The language of a pg_proc row whose `prosrc` names a C function of the
-/// server (pg_language row `internal`).
+/// pg_language `internal`: `prosrc` names a C function of the server.
 const INTERNAL_LANGUAGE: Oid = 12;
 
-/// The port that runs the pg_proc row with the oid `function`, or None when
-/// the row's C function has no port or returns a set. The typer refuses a
-/// call of a function with no port (SQLSTATE 0A000). A built-in row written
-/// in SQL (prolang `sql`) has no port, because it has no C function: name
-/// binding puts its body in place of the call, as for a function of a user.
+/// The port of pg_proc row `function`. None when there is no port or it returns a set.
+/// A built-in SQL function has no port: name binding inlines its body.
 pub(crate) fn implementation(function: Oid) -> Option<PgFunction> {
     static PORTS: OnceLock<HashMap<&'static str, PgFunction>> = OnceLock::new();
     let ports = PORTS.get_or_init(|| {
@@ -324,7 +294,6 @@ pub(crate) fn implementation(function: Oid) -> Option<PgFunction> {
     ports.get(internal_symbol(function)?).copied()
 }
 
-/// [implementation] for a row that returns a set (`proretset`).
 pub(crate) fn set_implementation(function: Oid) -> Option<PgSetFunction> {
     static PORTS: OnceLock<HashMap<&'static str, PgSetFunction>> = OnceLock::new();
     let ports = PORTS.get_or_init(|| {
@@ -338,8 +307,7 @@ pub(crate) fn set_implementation(function: Oid) -> Option<PgSetFunction> {
     ports.get(internal_symbol(function)?).copied()
 }
 
-/// [implementation] for a row that returns one row of the type `record`
-/// and no set.
+/// [implementation] for a row that returns one `record` and no set.
 pub(crate) fn row_implementation(function: Oid) -> Option<PgRowFunction> {
     static PORTS: OnceLock<HashMap<&'static str, PgRowFunction>> = OnceLock::new();
     let ports = PORTS.get_or_init(|| {
@@ -353,8 +321,7 @@ pub(crate) fn row_implementation(function: Oid) -> Option<PgRowFunction> {
     ports.get(internal_symbol(function)?).copied()
 }
 
-/// The name of the C function of the pg_proc row with the oid `function`,
-/// or None when the row is not of the language `internal`.
+/// The C function name of `function`, or None when its language is not `internal`.
 fn internal_symbol(function: Oid) -> Option<&'static str> {
     let row = PgProc::by_oid(function)?;
     (row.prolang == INTERNAL_LANGUAGE).then_some(row.prosrc)
@@ -376,9 +343,8 @@ mod tests {
     use turso_core::LimboError;
     use turso_pg_catalog::PG_PROC;
 
-    /// A port must be the C function of some pg_proc row, or nothing can
-    /// call it. A port in `PORTS` is of rows that return one value, and a
-    /// port in `SET_PORTS` of rows that return a set.
+    /// A port that no pg_proc row names cannot be called. `PORTS` and `SET_PORTS` must also match
+    /// the row's `proretset`.
     #[test]
     fn every_port_is_the_function_of_a_pg_proc_row() {
         let symbols = |set: bool| -> HashSet<&str> {
@@ -433,7 +399,7 @@ mod tests {
         println!("{ported} of {} pg_proc rows have a port", PG_PROC.len());
     }
 
-    /// The first pg_proc row that the C function `symbol` runs.
+    /// The first pg_proc row that runs `symbol`.
     pub(super) fn row_of(symbol: &str) -> &'static PgProc {
         PG_PROC
             .iter()
@@ -441,10 +407,8 @@ mod tests {
             .unwrap_or_else(|| panic!("no pg_proc row runs {symbol}"))
     }
 
-    /// The result of the port of the C function `symbol` on `args`, in a
-    /// [FixedSession] with its first settings, with no collation and no
-    /// expression. A test that needs a collation, the types of an expression
-    /// or other settings calls [oid_function_call] with them.
+    /// Calls `symbol` on `args` in a default [FixedSession], with no collation and no expression.
+    /// For other settings, call [oid_function_call].
     pub(super) fn call(symbol: &str, args: &[Value]) -> Result<Value> {
         oid_function_call(
             row_of(symbol).oid,
@@ -458,7 +422,7 @@ mod tests {
         call(symbol, args).unwrap()
     }
 
-    /// The SQLSTATE and the message of the error of a call.
+    /// The SQLSTATE and message of a call's error.
     pub(super) fn error_of(symbol: &str, args: &[Value]) -> (&'static str, String) {
         match call(symbol, args).unwrap_err() {
             LimboError::Dialect(error) => (error.code, error.message),
@@ -466,8 +430,7 @@ mod tests {
         }
     }
 
-    /// The rows of the port of the C function `symbol`, which returns a
-    /// set, on `args`. The session and the expression are those of [call].
+    /// The rows of set-returning `symbol` on `args`, set up as in [call].
     pub(super) fn call_set(symbol: &str, args: &[Value]) -> Result<Vec<Vec<Value>>> {
         let row = PG_PROC
             .iter()
@@ -482,8 +445,7 @@ mod tests {
         call_set(symbol, args).unwrap()
     }
 
-    /// The SQLSTATE and the message of the error of a call of a function
-    /// that returns a set.
+    /// [error_of] for a set-returning function.
     pub(super) fn set_error_of(symbol: &str, args: &[Value]) -> (&'static str, String) {
         match call_set(symbol, args).unwrap_err() {
             LimboError::Dialect(error) => (error.code, error.message),
@@ -491,7 +453,6 @@ mod tests {
         }
     }
 
-    /// An integer datum.
     pub(super) fn i(value: impl Into<i64>) -> Value {
         Value::from_i64(value.into())
     }

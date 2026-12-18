@@ -6,9 +6,8 @@
 //! constraints of [`crate::constraints`], the roles of [`crate::roles`]
 //! with their memberships of [`crate::auth_members`], the functions of
 //! [`crate::function_catalog`] and the privileges on schemas of
-//! [`crate::namespace::acl`] and the types of users of
-//! [`crate::user_types`], each loaded from its own table, and the typer of
-//! these rows.
+//! [`crate::namespace::acl`], the user types of [`crate::user_types`], and
+//! the typer of these rows.
 
 use std::sync::Arc;
 
@@ -47,21 +46,18 @@ pub(crate) struct SchemaState {
     pub(crate) functions: Arc<FunctionCatalog>,
     pub(crate) namespace_acls: Arc<NamespaceAcls>,
     pub(crate) types: Arc<TypeCatalog>,
-    /// The schemas that the typer has, with their pg_namespace oids.
+    /// The schemas that the typer knows, with their pg_namespace oids.
     namespaces: Arc<[(Oid, String)]>,
-    /// The typer of the schemas of the schema and of the rows above. Every
-    /// change of the state makes it again, so it never reads old rows.
+    /// Rebuilt on every change of the state, so it never reads old rows.
     typer: Arc<PgTyper>,
 }
 
 impl SchemaState {
-    /// The typer of the statements that the schema of this state compiles.
     pub(crate) fn typer(&self) -> &PgTyper {
         &self.typer
     }
 
-    /// Makes the typer again from the schemas `namespaces` and the rows of
-    /// this state.
+    /// Rebuilds the typer from `namespaces` and the rows of this state.
     fn make_typer<'a>(&mut self, namespaces: impl Iterator<Item = (NamespaceId, &'a str)>) {
         self.namespaces = namespaces
             .map(|(id, name)| {
@@ -73,7 +69,6 @@ impl SchemaState {
         self.make_typer_of_namespaces();
     }
 
-    /// Makes the typer again from the schemas and the rows of this state.
     fn make_typer_of_namespaces(&mut self) {
         self.typer = Arc::new(PgTyper::new(PgCatalog::new(
             self.namespaces.clone(),
@@ -103,8 +98,8 @@ pub(crate) fn load_steps() -> Vec<Box<dyn LoadStep>> {
 
 /// Loads the frontend's schema state. It reads the tables of [`Table`] in
 /// order. `reading` is the table being read now, None before the first one.
-/// When a table ends, its rows go into `classes`, `defaults`, `roles`, `functions`,
-/// `namespace_acls`, `type_rows` or `enum_rows`. The step stores the result only after the last table,
+/// When a table ends, its rows go into their field. The result is stored only
+/// after the last table,
 /// because a statement must never see classes without their roles. The
 /// schemas come after the roles, which their privileges name.
 #[derive(Default)]
@@ -116,8 +111,7 @@ struct SchemaStateRows {
     roles: RoleCatalog,
     functions: FunctionCatalog,
     namespace_acls: NamespaceAcls,
-    /// The rows of pg_type and pg_enum, which make the types once both are
-    /// read.
+    /// pg_type and pg_enum rows. They make the types once both are read.
     type_rows: Vec<Vec<Value>>,
     enum_rows: Vec<Vec<Value>>,
     domain_constraint_rows: Vec<Vec<Value>>,
@@ -149,7 +143,7 @@ enum Table {
     Namespaces,
     Types,
     Enums,
-    /// The constraints of domains, which come after their domains.
+    /// Domain constraints. They come after their domains.
     DomainConstraints,
 }
 
@@ -260,12 +254,9 @@ impl SchemaStateRows {
             namespaces: Arc::default(),
             typer: Arc::new(PgTyper::new(PgCatalog::default())),
         };
-        // The step of the schemas ran before this one.
         state.make_typer(load.schema().namespaces());
-        // The tables of users waited for the typer, which reads the types of
-        // their columns (StoredTable::Wait). A column type does not need the
-        // classes. The classes are checked against the tables, so they come
-        // after the tables, and the typer is made again with them.
+        // User tables waited for the typer to type their columns (StoredTable::Wait).
+        // The classes are checked against the tables, so they load after them.
         load.schema_mut()?.dialect_schema = Some(Arc::new(state.clone()));
         load.load_pending_tables()?;
         state.classes = Arc::new(std::mem::take(&mut self.classes).complete(load.schema())?);
@@ -279,9 +270,7 @@ impl SchemaStateRows {
     }
 }
 
-/// The tables whose rows give the schemas and the types of the state, which
-/// the text of a stored table names
-/// ([`turso_core::Dialect::schema_state_tables`]).
+/// The tables that hold the schemas and types that stored table text names.
 pub(crate) const RECOVERED_TABLES: &[&str] = &[
     PgNamespace::NAME,
     TOMBSTONE_TABLE_NAME,
@@ -290,14 +279,9 @@ pub(crate) const RECOVERED_TABLES: &[&str] = &[
     user_types::DOMAIN_CONSTRAINTS_TABLE,
 ];
 
-/// Changes the schemas and the types of the state of `schema` for `rows`,
-/// the rows of [`RECOVERED_TABLES`] that a transaction of the logical log
-/// wrote or deleted, and makes the typer again
-/// ([`turso_core::Dialect::apply_schema_state_rows`]). A database whose tables
-/// of the frontend are only in the log has no state yet, and starts from
-/// an empty one. The classes, the roles, the functions and the privileges
-/// stay as they are: the text of a stored table names only types and
-/// schemas, and the load steps read every table again after the recovery.
+/// Applies the rows of [`RECOVERED_TABLES`] that a logical log transaction
+/// wrote or deleted, and rebuilds the typer. Only schemas and types change,
+/// because stored table text names only those. The load reads the rest again.
 pub(crate) fn apply_recovered_rows(
     schema: &mut Schema,
     rows: &[SchemaStateRow],
@@ -337,8 +321,7 @@ pub(crate) fn apply_recovered_rows(
                     namespaces.push((oid, name.to_string()));
                 }
             }
-            // A tombstone of pg_namespace is a built-in schema that a
-            // statement dropped.
+            // A pg_namespace tombstone is a built-in schema that a statement dropped.
             (TOMBSTONE_TABLE_NAME, Some(values)) => {
                 let (Some(catalog), Some(oid)) = (
                     values.first().and_then(Value::as_int),
@@ -350,8 +333,7 @@ pub(crate) fn apply_recovered_rows(
                     namespaces.retain(|(other, _)| i64::from(*other) != oid);
                 }
             }
-            // No statement deletes a tombstone, and the row id does not
-            // say which row of which catalog comes back.
+            // No statement deletes a tombstone, and the rowid does not say which row comes back.
             (TOMBSTONE_TABLE_NAME, None) => return Err(corrupt(row)),
             _ => {}
         }
@@ -364,8 +346,8 @@ pub(crate) fn apply_recovered_rows(
 }
 
 /// Changes the frontend's schema state in `schema` with `change`, so that
-/// it follows the stored rows the running statement wrote, and makes its
-/// typer again. Does nothing when the state is not loaded.
+/// matches the rows that the running statement wrote, and rebuilds its
+/// typer. Does nothing when the state is not loaded.
 pub(crate) fn change_schema_state(
     schema: &mut Schema,
     change: impl FnOnce(&mut SchemaState) -> turso_core::Result<()>,
@@ -373,10 +355,8 @@ pub(crate) fn change_schema_state(
     change_schema_state_and_namespaces(schema, None, change)
 }
 
-/// [change_schema_state] for a statement that creates or drops a schema.
-/// Core changes the schemas of `schema` after the frontend's instructions
-/// run, so the typer gets the schemas as they will be: the schemas of
-/// `schema` with `namespace` added (`Some(name)`) or removed (`None`).
+/// [change_schema_state] for CREATE SCHEMA and DROP SCHEMA. Core changes the
+/// schemas only after these instructions run, so this adds or removes `namespace` itself.
 pub(crate) fn change_schema_state_and_namespaces(
     schema: &mut Schema,
     namespace: Option<(NamespaceId, Option<&str>)>,
@@ -421,16 +401,10 @@ pub(crate) fn emit_catalog_apply(
     });
 }
 
-/// [emit_catalog_apply] for a change of the functions. The bound form of a
-/// DEFAULT or a CHECK constraint that calls a function has the body of the
-/// function in place of the call, so the instruction binds the stored
-/// expressions of the tables again after the change.
-// FIXME(pg-catalog): PostgreSQL stores the oid of the function in the
-// expression tree (pg_attrdef.adbin, pg_constraint.conbin) and reads the
-// body from pg_proc when it plans a statement that computes the expression
-// (inline_function in clauses.c). The schema here keeps one bound form for
-// all statements. A bound form that keeps the call, with the body put in
-// place when a statement uses it, replaces the second bind.
+/// [emit_catalog_apply] for a change of the functions. Then binds the stored
+/// expressions again, because a bound DEFAULT or CHECK has the function body inlined.
+// FIXME(pg-catalog): PostgreSQL stores the function oid and inlines the body at
+// plan time. A bound form that keeps the call would replace the second bind.
 pub(crate) fn emit_function_catalog_apply(
     program: &mut ProgramBuilder,
     apply: impl CatalogApply + 'static,

@@ -1,21 +1,10 @@
 // Translated from PostgreSQL 18.4, src/backend/utils/adt/ruleutils.c. See licenses/postgres-license.md.
 
-//! PostgreSQL's text of a stored expression, as `pg_get_expr`,
-//! `pg_get_constraintdef`, `pg_get_indexdef` and the `qual` of `pg_policies`
-//! print it (`deparse_expression_pretty` with PRETTYFLAG_INDENT, and with
-//! PRETTYFLAG_PAREN when the caller asks for the pretty mode).
+//! Port of ruleutils.c: prints a stored expression as `pg_get_expr`,
+//! `pg_get_constraintdef`, `pg_get_indexdef` and `pg_policies.qual` do.
 //!
-//! The printer reads the tree of parse analysis of the expression:
-//! [turso_core::Connection::analyze_stored_expression] runs the first stage
-//! of the bind of the stored expression, which binds and types it and keeps
-//! each call of an SQL function. Each
-//! name of a function, an operator, a type and a collation comes from the
-//! catalog, and has its schema only when the search path of the session
-//! does not find the same row by the bare name. Each constant is the text of
-//! the output function of its type.
-//!
-//! A form that this module does not print is refused with SQLSTATE 0A000 at
-//! the place that prints it.
+//! It prints the typed tree of [turso_core::Connection::analyze_stored_expression].
+//! Names are qualified only when the session's search_path does not find them.
 
 use std::sync::Arc;
 
@@ -29,11 +18,11 @@ use crate::functions::error::{ereport, ERRCODE_INTERNAL_ERROR, ERRCODE_INVALID_P
 
 use crate::environment::engine_error;
 
-/// `PRETTYINDENT_STD`: the indent of a clause of a query.
+/// `PRETTYINDENT_STD`.
 const PRETTYINDENT_STD: i32 = 8;
-/// `PRETTYINDENT_VAR`: the indent of a WHEN of a CASE.
+/// `PRETTYINDENT_VAR`.
 const PRETTYINDENT_VAR: i32 = 4;
-/// `PRETTYINDENT_LIMIT`: above this indent, each level indents less.
+/// `PRETTYINDENT_LIMIT`.
 const PRETTYINDENT_LIMIT: i32 = 40;
 
 const BOOLOID: Oid = 16;
@@ -43,56 +32,43 @@ const UNKNOWNOID: Oid = 705;
 const RECORDOID: Oid = 2249;
 const PG_CATALOG_NAMESPACE: Oid = 11;
 
-/// The error of the printer for a form that it does not print as
-/// PostgreSQL does: SQLSTATE 0A000.
-// FIXME(pg-ruleutils): each caller of this is a node of get_rule_expr that
-// the printer does not port. The comment at each caller says what is
-// missing.
+/// 0A000 for a form that the printer cannot print as PostgreSQL does.
+// FIXME(pg-ruleutils): each caller is a get_rule_expr node that is not ported yet.
 fn unprintable(what: &str) -> LimboError {
     crate::environment::unsupported(format!("printing {what} is not supported"))
 }
 
-/// The cell of a catalog row for an expression that the printer refuses: a
-/// read of the cell fails with SQLSTATE 0A000, and a scan that does not read
-/// the cell is not affected.
+/// A catalog cell for an unprintable expression. Reading it fails with 0A000.
 pub(crate) fn unprintable_cell() -> turso_core::Value {
     crate::catalog_columns::unsupported_cell("printing this expression as PostgreSQL prints it")
 }
 
-/// How [print_stored_expression] prints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PrintMode {
-    /// pg_get_expr with `pretty` true (PRETTYFLAG_PAREN and
-    /// PRETTYFLAG_SCHEMA as well).
+    /// pg_get_expr's `pretty` (PRETTYFLAG_PAREN and PRETTYFLAG_SCHEMA).
     pub(crate) pretty: bool,
     pub(crate) relation: NamedRelation,
 }
 
-/// The relation whose columns give their names to the columns that a
-/// printed expression reads: the `relid` of pg_get_expr. A column has the
-/// name of the column of this relation at the same position.
+/// The relation that names the columns: pg_get_expr's `relid`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NamedRelation {
-    /// The relation that the expression belongs to.
+    /// The expression's own relation.
     Own,
-    /// No relation (`relid` 0): an expression that reads a column is an
-    /// error.
+    /// `relid` 0. Reading a column is an error.
     None,
-    /// The relation with this oid, which exists.
     Oid(Oid),
 }
 
 impl PrintMode {
-    /// The mode of pg_get_constraintdef and of the catalog views.
+    /// The mode of pg_get_constraintdef and the catalog views.
     pub(crate) const PLAIN: PrintMode = PrintMode {
         pretty: false,
         relation: NamedRelation::Own,
     };
 }
 
-/// PostgreSQL's text of `expr`, an expression that the schema of `conn`
-/// stores in the schema `namespace` (pg_get_expr). The session's search
-/// path decides which names have their schema.
+/// `pg_get_expr` of a stored expression of `namespace`.
 pub(crate) fn print_stored_expression(
     conn: &Connection,
     namespace: NamespaceId,
@@ -103,9 +79,7 @@ pub(crate) fn print_stored_expression(
     Ok(deparse_expressions(conn, namespace, what, &[expr], mode)?.text)
 }
 
-/// PostgreSQL's text of `keys`, the expression keys of an index on
-/// `table`, as pg_get_expr prints `pg_index.indexprs`: the list of the
-/// expressions with a comma between them.
+/// `pg_index.indexprs` as pg_get_expr prints it: the keys joined by commas.
 pub(crate) fn print_index_expressions(
     conn: &Connection,
     namespace: NamespaceId,
@@ -117,9 +91,8 @@ pub(crate) fn print_index_expressions(
     Ok(deparse_expressions(conn, namespace, what, keys, mode)?.text)
 }
 
-/// PostgreSQL's text of `expr`, an expression key of an index on `table`,
-/// as pg_get_indexdef prints the key: a key that is not written as a call
-/// of a function is in parentheses (pg_get_indexdef_worker).
+/// One index key as pg_get_indexdef prints it: in parentheses unless it looks
+/// like a function call.
 pub(crate) fn print_index_key(
     conn: &Connection,
     namespace: NamespaceId,
@@ -136,9 +109,7 @@ pub(crate) fn print_index_key(
     })
 }
 
-/// `looks_like_function`: whether the grammar reads the text of `node` as
-/// a call of a function (func_expr_common_subexpr), so that the text needs
-/// no parentheses as the key of an index.
+/// Port of `looks_like_function`.
 fn looks_like_function(node: &Expr) -> bool {
     let Expr::Typed(typed) = node else {
         return false;
@@ -149,8 +120,7 @@ fn looks_like_function(node: &Expr) -> bool {
             format,
             ast::CoercionForm::ExplicitCall | ast::CoercionForm::SqlSyntax
         ),
-        // XmlExpr and JsonExpr are in the list of PostgreSQL too. The typed
-        // tree has no such node.
+        // PostgreSQL also lists XmlExpr and JsonExpr. The typed tree has neither.
         Typed::NullIf { .. }
         | Typed::Coalesce { .. }
         | Typed::MinMax { .. }
@@ -159,16 +129,13 @@ fn looks_like_function(node: &Expr) -> bool {
     }
 }
 
-/// The stored expressions that [deparse_expressions] printed.
 struct Deparsed {
-    /// The tree of parse analysis of each expression.
     analyzed: Vec<Expr>,
     text: String,
 }
 
-/// `deparse_expression_pretty` of the stored expressions `exprs`, after
-/// their parse analysis. More than one expression is a List, which
-/// get_rule_expr prints with a comma between its members.
+/// `deparse_expression_pretty` of `exprs`. Several expressions print as a List,
+/// joined by commas.
 fn deparse_expressions(
     conn: &Connection,
     namespace: NamespaceId,
@@ -194,8 +161,7 @@ fn deparse_expressions(
         }
         analyzed.push(analyze(conn, namespace, what, &expr)?);
     }
-    // `pull_varnos`: a column that a subquery reads from the row of the
-    // table is a column of the expression too.
+    // `pull_varnos`: a column that a subquery reads counts too.
     let mut reads_a_column = false;
     let values = sublinks.iter().map(|sublink| &sublink.value);
     for expr in analyzed.iter().chain(values) {
@@ -243,11 +209,8 @@ fn deparse_expressions(
     Ok(Deparsed { analyzed, text })
 }
 
-/// The tree of parse analysis of `expr`, a stored expression of the
-/// schema of `conn` in the schema `namespace`. The engine's analysis keeps
-/// a call of an SQL function with the body that the planner puts in its
-/// place ([Typed::InlinableCall]). PostgreSQL's tree has only the call
-/// (FuncExpr, OpExpr), so each such node becomes its call here.
+/// The typed tree of a stored expression, with each inlined SQL function call
+/// turned back into the call, as in PostgreSQL's tree.
 fn analyze(
     conn: &Connection,
     namespace: NamespaceId,
@@ -260,8 +223,7 @@ fn analyze(
     Ok(analyzed)
 }
 
-/// Puts the call in the place of each [Typed::InlinableCall] of `analyzed`,
-/// a tree of the engine's analysis of a stored expression.
+/// Replaces each [Typed::InlinableCall] with its call.
 pub(crate) fn keep_calls(analyzed: &mut Expr) -> Result<()> {
     turso_core::walk_expr_mut(analyzed, &mut |node: &mut Expr| {
         while let Expr::Typed(typed) = node {
@@ -275,8 +237,7 @@ pub(crate) fn keep_calls(analyzed: &mut Expr) -> Result<()> {
     Ok(())
 }
 
-/// The relation `relid`, whose columns pg_get_expr names
-/// (`deparse_context_for`). The caller knows that a relation has the oid.
+/// `deparse_context_for`. The caller knows that `relid` exists.
 fn named_relation(conn: &Connection, relid: Oid) -> Result<Arc<Table>> {
     let schema = conn.current_schema();
     let table = crate::classes::class_catalog(&schema)
@@ -284,35 +245,24 @@ fn named_relation(conn: &Connection, relid: Oid) -> Result<Arc<Table>> {
         .and_then(|class| schema.get_table(class.relnamespace, &class.relname));
     match table {
         Some(table) if matches!(*table, Table::BTree(_)) => Ok(table),
-        // FIXME(pg-ruleutils): PostgreSQL names the columns of any relation
-        // that pg_attribute has rows for: a view, an index, a sequence and
-        // a catalog too. Here only a table of a user has its columns in a
-        // form that the printer reads. A lookup of the names in the rows
-        // of pg_attribute replaces this.
+        // FIXME(pg-ruleutils): PostgreSQL names the columns of any relation in pg_attribute.
+        // Here only user tables work. A pg_attribute lookup would replace this.
         _ => Err(crate::environment::unsupported(
             "pg_get_expr with a relation that is not a table of a user is not supported",
         )),
     }
 }
 
-/// A subquery of a stored condition of a policy, which the printer prints
-/// in place of the [Typed::ExecParam] whose register is its position in the
-/// side table.
-// FIXME(pg-ruleutils): PostgreSQL's tree of parse analysis has a SubLink
-// node with the analyzed query, and get_sublink_expr prints the query with
-// get_query_def. The typed tree has no SubLink node, and the binding of a
-// stored expression plans no query. So the printer binds the value of a
-// FROM-less `(SELECT value)` alone, puts an ExecParam stand-in of its type
-// in place of the subquery, and keeps the kind of the SubLink here. A typed
-// SubLink node with its query replaces this side table, and then a
-// subquery with a FROM clause prints too.
+/// A subquery of a policy condition. It prints in place of the [Typed::ExecParam]
+/// whose register is its index here.
+// FIXME(pg-ruleutils): the typed tree has no SubLink node, so only FROM-less
+// `(SELECT value)` prints. A typed SubLink with its query would replace this.
 struct SubLink {
     /// EXPR_SUBLINK `(SELECT value)`, or ANY_SUBLINK `lhs IN (SELECT value)`.
     kind: SubLinkKind,
-    /// The value of the one column, bound and typed.
+    /// The column's bound and typed value.
     value: Expr,
-    /// The name of the column (resname, from FigureColname), or None for a
-    /// value that has no name.
+    /// The column name (FigureColname). None when it has none.
     name: Option<String>,
 }
 
@@ -322,8 +272,7 @@ enum SubLinkKind {
     Any,
 }
 
-/// Puts an ExecParam stand-in in place of each FROM-less subquery of
-/// `expr`, a condition of a policy of `table`, and adds its [SubLink] to
+/// Replaces each FROM-less subquery with an ExecParam stand-in and records it in
 /// `sublinks`. Refuses every other subquery.
 fn replace_sublinks(
     conn: &Connection,
@@ -340,8 +289,7 @@ fn replace_sublinks(
             Expr::InSelect { lhs, not, rhs } => {
                 replace_sublinks(conn, namespace, table, lhs, sublinks)?;
                 let stand_in = sublink(conn, namespace, table, rhs, SubLinkKind::Any, sublinks)?;
-                // `lhs IN (subquery)` is the SubLink ANY with the test
-                // `lhs = value`, as transformSubLink makes it.
+                // transformSubLink makes `lhs IN (subquery)` an ANY SubLink with `lhs = value`.
                 let test = Expr::Unresolved(Box::new(ast::Unresolved::Operator {
                     name: ast::OperatorName::unqualified("="),
                     left: Some(std::mem::take(lhs)),
@@ -374,8 +322,7 @@ fn replace_sublinks(
     Ok(())
 }
 
-/// The stand-in of the subquery `select` of the kind `kind`, after it adds
-/// the subquery to `sublinks`.
+/// Records the subquery in `sublinks` and returns its stand-in.
 fn sublink(
     conn: &Connection,
     namespace: NamespaceId,
@@ -384,8 +331,7 @@ fn sublink(
     kind: SubLinkKind,
     sublinks: &mut Vec<SubLink>,
 ) -> Result<Expr> {
-    // FIXME(pg-ruleutils): get_query_def prints a query with FROM, WHERE and
-    // the other clauses. The printer has no analyzed query (see SubLink).
+    // FIXME(pg-ruleutils): get_query_def prints any query. There is no analyzed query here.
     let Some((value, alias)) = from_less_value(select) else {
         return Err(unprintable(
             "a subquery with a FROM clause or another clause",
@@ -416,7 +362,7 @@ fn sublink(
             Some(name.as_str().to_string())
         }
         Some(ast::As::ReplacedColumnName(_)) | None => match &value {
-            // FigureColname: a column reference has the name of its column.
+            // FigureColname: a column reference has its column's name.
             Expr::Column { column, .. } => Some(table.columns()[*column].name.clone()),
             _ => None,
         },
@@ -430,8 +376,7 @@ fn sublink(
     })))
 }
 
-/// The value and the alias of `SELECT value` with no FROM and no other
-/// clause.
+/// The value and alias of a `SELECT value` with no other clause.
 fn from_less_value(select: &ast::Select) -> Option<(&Expr, Option<&ast::As>)> {
     if select.with.is_some()
         || !select.body.compounds.is_empty()
@@ -456,8 +401,7 @@ fn from_less_value(select: &ast::Select) -> Option<(&Expr, Option<&ast::As>)> {
     }
 }
 
-/// The type of the bound expression `expr` (exprType, exprTypmod and
-/// exprCollation). A column is a column of `table`.
+/// exprType, exprTypmod and exprCollation of a bound expression.
 fn bound_value_type(expr: &Expr, table: Option<&Table>) -> Option<ast::ValueType> {
     match expr {
         Expr::Typed(typed) => Some(typed.value_type(ast::TypeId(BOOLOID))),
@@ -473,28 +417,27 @@ fn bound_value_type(expr: &Expr, table: Option<&Table>) -> Option<ast::ValueType
     }
 }
 
-/// `deparse_context` of ruleutils.c, with the text in `buf`.
+/// `deparse_context`, with the text in `buf`.
 struct Printer<'a> {
     conn: &'a Connection,
-    /// The typer of the schema, with the search path of the session.
+    /// Uses the session's search_path.
     typer: Typer,
     /// The table whose columns the expression reads.
     table: Option<&'a Table>,
-    /// The relation whose columns give their names to the columns that the
-    /// expression reads: `table`, or the relation that pg_get_expr names.
+    /// The relation that names the columns: `table`, or pg_get_expr's relation.
     names: Option<&'a Table>,
     sublinks: &'a [SubLink],
     buf: String,
     /// `indentLevel`.
     indent_level: i32,
-    /// `varprefix`: a column has the name of its table before it.
+    /// `varprefix`: qualify columns with their table name.
     varprefix: bool,
     /// PRETTYFLAG_PAREN.
     pretty: bool,
 }
 
 impl<'a> Printer<'a> {
-    /// `get_rule_expr`. `showimplicit` prints an implicit cast too.
+    /// `get_rule_expr`. `showimplicit` prints implicit casts too.
     fn get_rule_expr(&mut self, node: &Expr, showimplicit: bool) -> Result<()> {
         match node {
             Expr::Typed(typed) => self.get_typed_expr(node, typed, showimplicit),
@@ -512,10 +455,8 @@ impl<'a> Printer<'a> {
                 } else {
                     " OR "
                 };
-                // The grammar adds the right operand of a chain to the
-                // BoolExpr on its left (makeAndExpr), so a chain on the left
-                // is one BoolExpr. A BoolExpr on the right keeps its own
-                // parentheses.
+                // makeAndExpr flattens a chain on the left into one BoolExpr. A BoolExpr on
+                // the right keeps its own parentheses.
                 let mut args = vec![&**right];
                 let mut first = &**left;
                 while let Expr::Binary(l, inner, r) = first {
@@ -545,8 +486,7 @@ impl<'a> Printer<'a> {
                 Ok(())
             }
             Expr::IsNull(arg) | Expr::NotNull(arg) => {
-                // The typer makes a null test of a row a RowNullTest, so
-                // this one tests a value that is not a row.
+                // The typer makes a row's null test a RowNullTest, so this is not a row.
                 self.open_paren();
                 self.get_rule_expr_paren(arg, true, node)?;
                 self.buf.push_str(if matches!(node, Expr::IsNull(_)) {
@@ -557,10 +497,8 @@ impl<'a> Printer<'a> {
                 self.close_paren();
                 Ok(())
             }
-            // FIXME(pg-ruleutils): get_sublink_expr prints a SubLink. The
-            // bound tree of a statement has the result of a planned
-            // subquery here, and the analysis of a stored expression puts a
-            // stand-in in place of each subquery that it prints.
+            // FIXME(pg-ruleutils): get_sublink_expr. Here the bound tree has a planned
+            // subquery's result. Printable subqueries are stand-ins by now.
             Expr::SubqueryResult { .. } => Err(unprintable("a subquery")),
             other => {
                 let name: &'static str = other.into();
@@ -569,8 +507,7 @@ impl<'a> Printer<'a> {
         }
     }
 
-    /// The cases of get_rule_expr for `typed`, the node of parse analysis
-    /// that `node` is.
+    /// The get_rule_expr cases for typed nodes.
     fn get_typed_expr(&mut self, node: &Expr, typed: &Typed, showimplicit: bool) -> Result<()> {
         match typed {
             Typed::InlinableCall { call, body: _ } => self.get_rule_expr(call, showimplicit),
@@ -579,8 +516,7 @@ impl<'a> Printer<'a> {
                 ty,
                 collation,
             } => self.get_const_expr(value, *ty, *collation, 0),
-            // FIXME(pg-ruleutils): get_parameter prints `$n`. A stored
-            // expression has no parameter.
+            // FIXME(pg-ruleutils): get_parameter prints `$n`. Stored expressions have none.
             Typed::Param { .. } => Err(unprintable("a parameter")),
             Typed::ExecParam { register, .. } => {
                 let sublink = &self.sublinks[*register];
@@ -646,8 +582,7 @@ impl<'a> Printer<'a> {
             Typed::CoerceToDomain {
                 arg, ty, format, ..
             } => {
-                // The one cast whose hidden form has no parentheses in the
-                // pretty mode (get_rule_expr, not get_rule_expr_paren).
+                // The only cast whose hidden form gets no parentheses in pretty mode.
                 if *format == ast::CoercionForm::ImplicitCast && !showimplicit {
                     self.get_rule_expr(arg, false)
                 } else {
@@ -671,7 +606,7 @@ impl<'a> Printer<'a> {
                 default,
                 ..
             } => self.get_case_expr(arg.as_ref(), whens, default.as_ref()),
-            // A CaseTestExpr is printed by the node that supplies its value.
+            // The node that supplies a CaseTestExpr's value prints it.
             Typed::CaseTest { .. } => Err(unprintable("a CASE value outside its CASE")),
             Typed::CoerceToDomainValue { .. } => {
                 self.buf.push_str("VALUE");
@@ -686,7 +621,7 @@ impl<'a> Printer<'a> {
                 self.buf.push_str("ARRAY[");
                 self.get_rule_expr_list(&elements.iter().collect::<Vec<_>>(), true)?;
                 self.buf.push(']');
-                // An empty array needs its type to be read again.
+                // An empty array needs its type to read back.
                 if elements.is_empty() {
                     let name = self
                         .typer
@@ -697,9 +632,8 @@ impl<'a> Printer<'a> {
                 Ok(())
             }
             Typed::Row { args, ty, format } => {
-                // FIXME(pg-composite): get_rule_expr skips the dropped
-                // columns of a named composite type. The typed tree has no
-                // row of a named composite type yet.
+                // FIXME(pg-composite): get_rule_expr skips dropped columns of a named composite
+                // type. The typed tree has no named composite rows yet.
                 if ty.0 != RECORDOID {
                     return Err(unprintable("a row of a composite type"));
                 }
@@ -770,9 +704,8 @@ impl<'a> Printer<'a> {
                 }
                 Ok(())
             }
-            // FIXME(pg-ruleutils): get_agg_expr prints an aggregate. A
-            // stored expression of a table has none, and pg_get_viewdef is
-            // not supported.
+            // FIXME(pg-ruleutils): get_agg_expr. Stored table expressions have no aggregates,
+            // and pg_get_viewdef is not supported.
             Typed::Aggregate { .. } => Err(unprintable("an aggregate")),
             Typed::SubscriptingRef {
                 container,
@@ -804,14 +737,13 @@ impl<'a> Printer<'a> {
                 }
                 Ok(())
             }
-            // FIXME(pg-ruleutils): get_sublink_expr prints ARRAY(query) with
-            // get_query_def. The bound tree has the result of a planned
-            // subquery here.
+            // FIXME(pg-ruleutils): get_sublink_expr prints ARRAY(query). The bound tree has a
+            // planned subquery's result.
             Typed::ArraySubLink { .. } => Err(unprintable("ARRAY(subquery)")),
         }
     }
 
-    /// The arguments `args` separated by commas (get_rule_expr of a List).
+    /// get_rule_expr of a List: the arguments joined by commas.
     fn get_rule_expr_list(&mut self, args: &[&Expr], showimplicit: bool) -> Result<()> {
         for (i, arg) in args.iter().enumerate() {
             if i > 0 {
@@ -822,25 +754,21 @@ impl<'a> Printer<'a> {
         Ok(())
     }
 
-    /// The `(` that a node writes around itself when PRETTYFLAG_PAREN is
-    /// off. With the flag, the node above decides the parentheses
-    /// ([Self::get_rule_expr_paren]).
+    /// The `(` a node writes when PRETTYFLAG_PAREN is off. With the flag, the
+    /// parent decides ([Self::get_rule_expr_paren]).
     fn open_paren(&mut self) {
         if !self.pretty {
             self.buf.push('(');
         }
     }
 
-    /// The `)` of [Self::open_paren].
     fn close_paren(&mut self) {
         if !self.pretty {
             self.buf.push(')');
         }
     }
 
-    /// `get_rule_expr_paren`: get_rule_expr of `node`, a part of `parent`
-    /// that the syntax of `parent` does not separate. With PRETTYFLAG_PAREN
-    /// the text is in parentheses unless `node` is simple below `parent`.
+    /// Port of `get_rule_expr_paren`.
     fn get_rule_expr_paren(
         &mut self,
         node: &Expr,
@@ -858,8 +786,7 @@ impl<'a> Printer<'a> {
         Ok(())
     }
 
-    /// `isSimpleNode` with PRETTYFLAG_PAREN: whether `node` needs no
-    /// parentheses as a part of `parent`.
+    /// Port of `isSimpleNode`, with PRETTYFLAG_PAREN.
     fn is_simple_node(&self, node: &Expr, parent: &Expr) -> Result<bool> {
         let typed = match node {
             // A Var is one word.
@@ -868,8 +795,7 @@ impl<'a> Printer<'a> {
             Expr::Binary(_, ast::Operator::And | ast::Operator::Or, _)
             | Expr::Unary(ast::UnaryOperator::Not, _) => {
                 return Ok(match parent {
-                    // AND and NOT bind tighter than AND and OR. OR is simple
-                    // only below OR.
+                    // AND and NOT bind tighter than AND and OR. OR is simple only below OR.
                     Expr::Binary(_, ast::Operator::And, _) => {
                         !matches!(node, Expr::Binary(_, ast::Operator::Or, _))
                     }
@@ -889,8 +815,7 @@ impl<'a> Printer<'a> {
             Typed::Const { .. } | Typed::Param { .. } | Typed::CoerceToDomainValue { .. } => {
                 Ok(true)
             }
-            // Like a function: `name(..)` or `name[..]`. The keywords of a
-            // CASE act as parentheses.
+            // Function-like: `name(..)` or `name[..]`. CASE keywords act as parentheses.
             Typed::SubscriptingRef { .. }
             | Typed::Array { .. }
             | Typed::Row { .. }
@@ -916,7 +841,7 @@ impl<'a> Printer<'a> {
                 }
                 Ok(self.is_simple_test(parent))
             }
-            // The stand-in of a SubLink, and the tests.
+            // The SubLink stand-in, and the tests.
             Typed::ExecParam { .. }
             | Typed::ArraySubLink { .. }
             | Typed::BooleanTest { .. }
@@ -929,9 +854,7 @@ impl<'a> Printer<'a> {
         }
     }
 
-    /// The OpExpr case of isSimpleNode below an OpExpr: `node`, an operand
-    /// of the operator `parent` with the operands `parent_args`. Only the
-    /// operators `+ -` and `* / %` are known.
+    /// The OpExpr-below-OpExpr case of isSimpleNode. Only `+ -` and `* / %` are known.
     fn is_simple_operand(&self, node: &Expr, parent: &Expr, parent_args: &[Expr]) -> Result<bool> {
         let priority = |op: Option<String>| match op.as_deref() {
             Some("+" | "-") => Some(false),
@@ -948,14 +871,12 @@ impl<'a> Printer<'a> {
             // The operator binds tighter than its parent.
             (true, false) => true,
             (false, true) => false,
-            // The same priority: `(a - b) - c` needs no parentheses,
-            // `a - (b - c)` does.
+            // Same priority: `(a - b) - c` needs no parentheses, `a - (b - c)` does.
             _ => std::ptr::eq(node, &parent_args[0]),
         })
     }
 
-    /// `get_simple_binary_op_name`: the name of the binary operator `node`
-    /// when it is one character.
+    /// Port of `get_simple_binary_op_name`.
     fn get_simple_binary_op_name(&self, node: &Expr) -> Result<Option<String>> {
         let Expr::Typed(typed) = node else {
             return Ok(None);
@@ -977,10 +898,8 @@ impl<'a> Printer<'a> {
         Ok((name.len() == 1).then_some(name))
     }
 
-    /// The cases of isSimpleNode for a SubLink, a NullTest, a BooleanTest, a
-    /// DistinctExpr, and an OpExpr that is not below an OpExpr: simple when
-    /// `parent` separates its parts, or is a BoolExpr, which has a lower
-    /// precedence.
+    /// isSimpleNode for SubLink, NullTest, BooleanTest, DistinctExpr, and an OpExpr
+    /// that is not below an OpExpr.
     fn is_simple_test(&self, parent: &Expr) -> bool {
         matches!(
             parent,
@@ -989,7 +908,7 @@ impl<'a> Printer<'a> {
         ) || separates_its_parts(parent)
     }
 
-    /// `get_variable`: the name of the column `column` of the table.
+    /// Port of `get_variable`.
     fn get_variable(&mut self, column: usize) -> Result<()> {
         let (relation, attname) = self.column_name(column)?;
         if self.varprefix {
@@ -1000,16 +919,14 @@ impl<'a> Printer<'a> {
         Ok(())
     }
 
-    /// The name of the relation that names the columns, and its name of
-    /// the column at the position `column`.
+    /// The naming relation's name, and its name for column `column`.
     fn column_name(&self, column: usize) -> Result<(&'a str, &'a str)> {
         let Some(names) = self.names else {
             unreachable!("an expression that reads a column has a relation that names it");
         };
         match names.columns().get(column) {
             Some(named) => Ok((names.name(), &named.name)),
-            // The relation that pg_get_expr names has fewer columns than
-            // the relation of the expression.
+            // pg_get_expr's relation has fewer columns than the expression's relation.
             None => Err(ereport(
                 ERRCODE_INTERNAL_ERROR,
                 format!(
@@ -1021,7 +938,7 @@ impl<'a> Printer<'a> {
         }
     }
 
-    /// The type and the modifier of a bound node (exprType, exprTypmod).
+    /// exprType and exprTypmod.
     fn expr_type(&self, expr: &Expr) -> Result<(Oid, i32)> {
         match bound_value_type(expr, self.table) {
             Some(ty) => Ok((ty.ty.id.0, ty.ty.modifier.0)),
@@ -1029,12 +946,10 @@ impl<'a> Printer<'a> {
         }
     }
 
-    /// `get_oper_expr` of `node`, the operator `operator` with the operands
-    /// `args`.
+    /// Port of `get_oper_expr`.
     fn get_oper_expr(&mut self, node: &Expr, operator: Oid, args: &[Expr]) -> Result<()> {
         if let Some((left, right, register)) = self.any_sublink_test(node) {
-            // The test of IN (subquery): get_sublink_expr prints the
-            // SubLink, not the operator.
+            // The test of IN (subquery): get_sublink_expr prints the SubLink, not the operator.
             let opname = self
                 .typer
                 .generate_operator_name(operator, self.expr_type(left)?.0, self.expr_type(right)?.0)
@@ -1070,12 +985,8 @@ impl<'a> Printer<'a> {
         Ok(())
     }
 
-    /// The two operands of `node` and the register of the stand-in, when
-    /// `node` is the test of `x IN (subquery)`: an operator whose right
-    /// operand is the stand-in of the subquery, alone or with the
-    /// conversion that the operator needs around it (transformSubLink
-    /// makes the test from the Param of the column, and make_op converts
-    /// the Param). PostgreSQL has a SubLink node there.
+    /// The operands and stand-in register when `node` is the test of `x IN
+    /// (subquery)`: PostgreSQL has a SubLink here. The stand-in can be under a cast.
     fn any_sublink_test<'e>(&self, node: &'e Expr) -> Option<(&'e Expr, &'e Expr, usize)> {
         let [left, right] = op_args(node)? else {
             return None;
@@ -1089,9 +1000,8 @@ impl<'a> Printer<'a> {
         (self.sublinks[*register].kind == SubLinkKind::Any).then_some((left, right, *register))
     }
 
-    /// `get_sublink_expr` of an EXPR or an ANY SubLink whose query is
-    /// `SELECT value` with no other clause. `test` is the left operand, the
-    /// operator and the node of the test of an ANY SubLink.
+    /// `get_sublink_expr` of an EXPR or ANY SubLink over `SELECT value`. `test` is
+    /// the left operand, operator and node of an ANY test.
     fn get_sublink_expr(
         &mut self,
         register: usize,
@@ -1099,10 +1009,8 @@ impl<'a> Printer<'a> {
     ) -> Result<()> {
         self.buf.push('(');
         if let Some((left, opname, node)) = test {
-            // PostgreSQL 18.7 prints the left operand with
-            // get_rule_expr_paren (measured: the pretty mode gives
-            // `((team + 1) IN ( SELECT 1))`). The source of 18.4 has
-            // get_rule_expr here.
+            // PostgreSQL 18.7 uses get_rule_expr_paren here (measured). 18.4's source has
+            // get_rule_expr.
             self.get_rule_expr_paren(left, true, node)?;
             if opname == "=" {
                 self.buf.push_str(" IN (");
@@ -1115,18 +1023,15 @@ impl<'a> Printer<'a> {
         Ok(())
     }
 
-    /// `get_query_def` of `SELECT value` with no FROM and no other clause
-    /// (get_basic_select_query and get_target_list).
+    /// `get_query_def` of a FROM-less `SELECT value`.
     fn get_from_less_query(&mut self, register: usize) -> Result<()> {
         let sublink = &self.sublinks[register];
         let saved = (self.indent_level, self.varprefix);
-        // A query of a SubLink has a namespace above it, so its columns
-        // have the name of their table (varprefix).
+        // A SubLink's query has a namespace above it, so columns get their table name.
         self.varprefix = true;
         self.indent_level += PRETTYINDENT_STD;
         self.buf.push_str(" SELECT ");
-        // The one column of the target list: a column keeps its own name,
-        // another value is named "?column?" unless it has a name.
+        // A column keeps its name. Another value is "?column?" unless it has a name.
         let attname = match &sublink.value {
             Expr::Column { column, .. } => {
                 self.get_rule_expr(&sublink.value, true)?;
@@ -1147,8 +1052,7 @@ impl<'a> Printer<'a> {
         Ok(())
     }
 
-    /// The cast node `node` of `arg`: `get_coercion_expr` unless the cast
-    /// is implicit and `showimplicit` is false.
+    /// `get_coercion_expr`, unless the cast is implicit and `showimplicit` is false.
     fn get_cast(
         &mut self,
         node: &Expr,
@@ -1164,7 +1068,7 @@ impl<'a> Printer<'a> {
         self.get_coercion_expr(arg, resulttype, resulttypmod, node)
     }
 
-    /// `get_coercion_expr`: `(arg)::type`, for the cast node `parent`.
+    /// Port of `get_coercion_expr`: `(arg)::type`.
     fn get_coercion_expr(
         &mut self,
         arg: &Expr,
@@ -1173,8 +1077,7 @@ impl<'a> Printer<'a> {
         parent: &Expr,
     ) -> Result<()> {
         match arg {
-            // A constant of the type with no modifier under a cast that
-            // gives the modifier prints with no type of its own.
+            // An unmodified constant under a cast that adds the modifier prints without its type.
             Expr::Typed(typed)
                 if matches!(
                     &**typed,
@@ -1205,8 +1108,7 @@ impl<'a> Printer<'a> {
         Ok(())
     }
 
-    /// `get_const_expr`. `showtype` is -1 for no type, 0 for the type when
-    /// the parser would not give the constant its type, 1 for the type.
+    /// Port of `get_const_expr`. `showtype`: -1 never, 0 when needed, 1 always.
     fn get_const_expr(
         &mut self,
         value: &ast::Datum,
@@ -1216,8 +1118,7 @@ impl<'a> Printer<'a> {
     ) -> Result<()> {
         let consttype = ty.id.0;
         let Some(extval) = crate::values::datum_text(value, consttype, self.conn)? else {
-            // A NULL always has its type, so that it is read as the same
-            // type again.
+            // A NULL always has its type, so it reads back as the same type.
             self.buf.push_str("NULL");
             if showtype >= 0 {
                 let name = self
@@ -1232,8 +1133,7 @@ impl<'a> Printer<'a> {
         let mut needlabel = false;
         match consttype {
             INT4OID => {
-                // A negative integer has quotes and its type, so that it
-                // reads as a constant and not as `-` and a constant.
+                // A negative integer gets quotes and its type, so it reads as one constant.
                 if extval.starts_with('-') {
                     self.buf.push_str(&format!("'{extval}'"));
                     needlabel = true;
@@ -1242,8 +1142,7 @@ impl<'a> Printer<'a> {
                 }
             }
             NUMERICOID => {
-                // A numeric that looks like a float constant (with a point
-                // or an exponent, and no sign) reads as a numeric.
+                // A numeric that looks like a float constant reads back as a numeric.
                 if extval.starts_with(|c: char| c.is_ascii_digit())
                     && extval.contains(['e', 'E', '.'])
                 {
@@ -1281,8 +1180,7 @@ impl<'a> Printer<'a> {
         self.get_const_collation(consttype, collation)
     }
 
-    /// `get_const_collation`: COLLATE when the collation of the constant is
-    /// not the collation of its type.
+    /// Port of `get_const_collation`.
     fn get_const_collation(&mut self, consttype: Oid, collation: ast::CollationId) -> Result<()> {
         if collation.0 != 0 && collation.0 != self.typer.type_collation(consttype) {
             let name = self
@@ -1294,7 +1192,7 @@ impl<'a> Printer<'a> {
         Ok(())
     }
 
-    /// `get_func_expr` of `node`, a call of the function `funcid`.
+    /// Port of `get_func_expr`.
     fn get_func_expr(
         &mut self,
         node: &Expr,
@@ -1311,8 +1209,8 @@ impl<'a> Printer<'a> {
             format,
             ast::CoercionForm::ExplicitCast | ast::CoercionForm::ImplicitCast
         ) {
-            // exprIsLengthCoercion: the second argument of a cast function
-            // with two or three arguments is the modifier.
+            // exprIsLengthCoercion: the second argument of a 2 or 3 argument cast function
+            // is the modifier.
             let typmod = match args {
                 [_, Expr::Typed(second), ..] if args.len() <= 3 => match &**second {
                     Typed::Const {
@@ -1335,12 +1233,8 @@ impl<'a> Printer<'a> {
             .iter()
             .map(|arg| self.expr_type(arg).map(|(ty, _)| ty))
             .collect::<Result<Vec<_>>>()?;
-        // funcvariadic is false and no argument is a NamedArgExpr: the
-        // translator refuses a call that writes VARIADIC or names an
-        // argument (FIXME(pg-variadic) in translate_func_call), so the typed
-        // node keeps neither. When it accepts them, the node needs both
-        // (funcvariadic and NamedArgExpr), and they go to
-        // generate_function_name and to the list below.
+        // funcvariadic is false and there is no NamedArgExpr, because the translator
+        // refuses VARIADIC and named arguments (FIXME(pg-variadic)).
         let (name, use_variadic) = self
             .typer
             .generate_function_name(funcid, &argtypes, false)
@@ -1359,9 +1253,7 @@ impl<'a> Printer<'a> {
         Ok(())
     }
 
-    /// `get_func_sql_syntax` of `node`: a call that SQL writes with
-    /// keywords, as the grammar read it. False for a function that it does
-    /// not know.
+    /// Port of `get_func_sql_syntax`. False for a function that it does not know.
     fn get_func_sql_syntax(&mut self, node: &Expr, funcid: Oid, args: &[Expr]) -> Result<bool> {
         let (proname, namespace) = self.typer.function_name(funcid).map_err(engine_error)?;
         if namespace != PG_CATALOG_NAMESPACE {
@@ -1440,8 +1332,7 @@ impl<'a> Printer<'a> {
                 }
                 self.buf.push(')');
             }
-            // Extra parentheses, because the arguments are b_expr in the
-            // grammar.
+            // Extra parentheses, because the grammar has b_expr arguments.
             ("position", [string, substring]) => {
                 self.buf.push_str("POSITION((");
                 self.get_rule_expr(substring, false)?;
@@ -1449,8 +1340,7 @@ impl<'a> Printer<'a> {
                 self.get_rule_expr(string, false)?;
                 self.buf.push_str("))");
             }
-            // The forms with integer positions. `substring(text, text)` is
-            // not one of them, and prints as a call.
+            // The integer-position forms. `substring(text, text)` prints as a call.
             ("substring", [string, from, rest @ ..])
                 if rest.len() <= 1 && argtypes[1] == INT4OID =>
             {
@@ -1493,8 +1383,7 @@ impl<'a> Printer<'a> {
         Ok(true)
     }
 
-    /// The CASE case of get_rule_expr, with the newlines and the indent of
-    /// PRETTYFLAG_INDENT.
+    /// The CASE case of get_rule_expr, with PRETTYFLAG_INDENT layout.
     fn get_case_expr(
         &mut self,
         arg: Option<&Expr>,
@@ -1508,9 +1397,7 @@ impl<'a> Printer<'a> {
         }
         for (condition, result) in whens {
             let mut w = condition;
-            // With an argument, each WHEN is `CaseTestExpr = value`, maybe
-            // with an implicit cast above the CaseTestExpr. Only the value
-            // is printed.
+            // With an argument, each WHEN is `CaseTestExpr = value`. Only the value prints.
             if arg.is_some() {
                 if let Expr::Typed(typed) = condition {
                     if let Typed::Op { args, .. } = &**typed {
@@ -1536,8 +1423,7 @@ impl<'a> Printer<'a> {
         Ok(())
     }
 
-    /// `appendContextKeyword` with PRETTYFLAG_INDENT: a new line, the
-    /// indent, and `keyword`.
+    /// Port of `appendContextKeyword`, with PRETTYFLAG_INDENT.
     fn append_context_keyword(
         &mut self,
         keyword: &str,
@@ -1553,8 +1439,7 @@ impl<'a> Printer<'a> {
         let indent_amount = if self.indent_level < PRETTYINDENT_LIMIT {
             self.indent_level.max(0) + indent_plus
         } else {
-            // Deep levels indent less, and wrap, so that the indent does
-            // not grow without limit.
+            // Deep levels indent less, and wrap, so the indent stays bounded.
             let amount = PRETTYINDENT_LIMIT
                 + (self.indent_level - PRETTYINDENT_LIMIT) / (PRETTYINDENT_STD / 2);
             amount % PRETTYINDENT_LIMIT + indent_plus
@@ -1567,7 +1452,7 @@ impl<'a> Printer<'a> {
     }
 }
 
-/// The operands of `node` when it is an operator (OpExpr).
+/// The operands of an OpExpr.
 fn op_args(node: &Expr) -> Option<&[Expr]> {
     let Expr::Typed(typed) = node else {
         return None;
@@ -1578,10 +1463,9 @@ fn op_args(node: &Expr) -> Option<&[Expr]> {
     }
 }
 
-/// The parents of isSimpleNode that make a BoolExpr, a test or an operator
-/// below them simple: a node with its own parentheses or with other
-/// separators between its parts. A call of a function has its own
-/// parentheses unless it is printed as a cast or with the keywords of SQL.
+/// Parents that make a BoolExpr, test or operator below them simple, because
+/// they separate their parts. A function call does, unless it prints as a cast
+/// or with SQL keywords.
 fn separates_its_parts(parent: &Expr) -> bool {
     let Expr::Typed(typed) = parent else {
         return false;
@@ -1600,8 +1484,7 @@ fn separates_its_parts(parent: &Expr) -> bool {
     }
 }
 
-/// The text of a constant of type text that the grammar writes as a
-/// keyword argument, such as the field of EXTRACT.
+/// The text of a keyword argument constant, such as EXTRACT's field.
 fn const_text(expr: &Expr) -> String {
     match expr {
         Expr::Typed(typed) => match &**typed {
@@ -1615,7 +1498,7 @@ fn const_text(expr: &Expr) -> String {
     }
 }
 
-/// `strip_implicit_coercions`.
+/// Port of `strip_implicit_coercions`.
 fn strip_implicit_coercions(expr: &Expr) -> &Expr {
     let Expr::Typed(typed) = expr else {
         return expr;
@@ -1671,15 +1554,13 @@ mod tests {
         crate::PgConnection::connect(&db).unwrap()
     }
 
-    /// The table `name` of the schema `public`, and the schema.
     fn table(conn: &crate::PgConnection, name: &str) -> (NamespaceId, Arc<Table>) {
         let schema = conn.inner().current_schema();
         let public = schema.namespace_named("public").unwrap();
         (public, schema.get_table(public, name).unwrap())
     }
 
-    /// The condition `condition` as the PostgreSQL translator reads it in
-    /// the WHERE clause of a query of `table`.
+    /// `condition` as a WHERE clause on `table`.
     fn condition(table: &str, condition: &str) -> Expr {
         let sql = format!("SELECT 1 FROM {table} WHERE {condition}");
         let parsed = turso_pg_parser::parse(&sql).unwrap();
@@ -1695,8 +1576,7 @@ mod tests {
         *where_clause.unwrap()
     }
 
-    /// The text that the printer gives each CHECK of the table `zq`, in
-    /// the order of the table.
+    /// The printed text of each CHECK of table `zq`.
     fn checks(conn: &crate::PgConnection) -> Vec<Result<String>> {
         let (namespace, table) = table(conn, "zq");
         let Table::BTree(btree) = &*table else {
@@ -1717,8 +1597,7 @@ mod tests {
             .collect()
     }
 
-    /// The pairs are a CHECK and what PostgreSQL 18's pg_get_constraintdef
-    /// prints in `CHECK (...)` for it.
+    /// Each pair is a CHECK and PostgreSQL 18's pg_get_constraintdef text.
     #[test]
     fn checks_print_as_postgres_prints_them() {
         let cases = [
@@ -1766,8 +1645,7 @@ mod tests {
         }
     }
 
-    /// The pairs are a DEFAULT and what PostgreSQL 18's pg_get_expr prints
-    /// for it.
+    /// Each pair is a DEFAULT and PostgreSQL 18's pg_get_expr text.
     #[test]
     fn defaults_print_as_postgres_prints_them() {
         let cases = [
@@ -1788,9 +1666,8 @@ mod tests {
             ("int DEFAULT 1 + 2", "(1 + 2)"),
             ("bigint DEFAULT 7", "7"),
             ("varchar(5) DEFAULT 'q'", "'q'::character varying"),
-            // A function with a variadic parameter of an array type has its
-            // last arguments in an array, which prints after VARIADIC. A
-            // variadic "any" keeps its arguments.
+            // A variadic array parameter prints its last arguments after VARIADIC. A
+            // variadic "any" keeps them.
             (
                 "jsonb DEFAULT jsonb_extract_path('{}', 'a', 'b')",
                 "jsonb_extract_path('{}'::jsonb, VARIADIC ARRAY['a'::text, 'b'::text])",
@@ -1827,11 +1704,7 @@ mod tests {
         }
     }
 
-    /// The pairs are a condition of a policy and what PostgreSQL 18's
-    /// pg_get_expr prints for it. A FROM-less subquery prints as
-    /// get_query_def prints it, with the name of the column from
-    /// FigureColname, and a column of the table in it has the name of the
-    /// table.
+    /// Each pair is a policy condition and PostgreSQL 18's pg_get_expr text.
     #[test]
     fn policy_conditions_with_a_from_less_subquery_print_as_postgres_prints_them() {
         let conn = connection();
@@ -1853,10 +1726,9 @@ mod tests {
             ),
             ("team IN (SELECT 1)", "(team IN ( SELECT 1))"),
             ("team NOT IN (SELECT 1)", "(NOT (team IN ( SELECT 1)))"),
-            // PostgreSQL prints `= ANY (subquery)` as IN (get_sublink_expr).
+            // PostgreSQL prints `= ANY (subquery)` as IN.
             ("team = ANY (SELECT 1)", "(team IN ( SELECT 1))"),
-            // The test converts the column of the subquery, and the
-            // conversion is not printed.
+            // The test casts the subquery's column, and the cast does not print.
             ("team::oid IN (SELECT 1)", "((team)::oid IN ( SELECT 1))"),
             (
                 "team::oid IN (SELECT 1::int8)",
@@ -1883,8 +1755,7 @@ mod tests {
         }
     }
 
-    /// A subquery that is not `(SELECT value)` with no other clause is
-    /// refused with 0A000 where it is printed.
+    /// Any other subquery fails with 0A000.
     #[test]
     fn other_subqueries_of_a_policy_are_refused() {
         let conn = connection();

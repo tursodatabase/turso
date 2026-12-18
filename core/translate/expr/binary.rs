@@ -90,9 +90,8 @@ fn emit_row_valued_binary_expr(
     Ok(target_register)
 }
 
-/// Translates `operand`, one side of a comparison, into `reg`. In a row value
-/// such as `(a, b) = (1, 2)`, each element is translated into its own
-/// register, starting at `reg`.
+/// Translates one side of a comparison into `reg`. Each element of a row value such as
+/// `(a, b)` gets its own register, starting at `reg`.
 pub(super) fn translate_compared_operand(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
@@ -104,8 +103,8 @@ pub(super) fn translate_compared_operand(
     if len <= 1 {
         return translate_expr(program, referenced_tables, operand, reg, resolver);
     }
-    // Each component is translated as one value, so a row value nested
-    // inside another is "row value misused", as in SQLite.
+    // Each component is one value, so a nested row value is "row value misused", as in
+    // SQLite.
     for i in 0..len {
         let component = row_value_component_expr(operand, i)?;
         translate_expr(program, referenced_tables, &component, reg + i, resolver)?;
@@ -707,10 +706,8 @@ pub(super) fn emit_binary_insn(
             let rhs_is_array = is_array(rhs_expr, referenced_tables, resolver);
             if lhs_is_array || rhs_is_array {
                 assert_engine_arrays(resolver);
-                // Only the SQLite dialect gets here, with an array from
-                // `CAST(x AS T[])` or from a column that `ALTER TABLE ... ADD
-                // COLUMN a T[]` added. The mode follows from whether an
-                // operand is an array and whether it is a NULL literal.
+                // Only the SQLite dialect gets here, with an array from `CAST(x AS T[])`
+                // or from an `ALTER TABLE ... ADD COLUMN a T[]` column.
                 let mode = match (lhs_is_array, rhs_is_array) {
                     (true, false) if !is_null_literal(rhs_expr) => {
                         crate::vdbe::insn::ArrayConcatMode::Append

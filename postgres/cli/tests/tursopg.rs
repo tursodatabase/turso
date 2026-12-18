@@ -1047,15 +1047,12 @@ fn named_window_running_total() {
     assert_window_refused(&output);
 }
 
-/// FIXME(pg-window): tursopg refuses every call of a window function,
-/// named window or not. PostgreSQL 18.7 runs these queries; for
-/// example the sums of `SUM(salary) OVER w` with `WINDOW w AS (PARTITION BY
-/// dept)` are the totals of each department.
+/// FIXME(pg-window): tursopg refuses every window function call. PostgreSQL 18.7 runs
+/// these queries.
 fn assert_window_refused(output: &Output) {
     assert_eq!(output.status.code(), Some(1));
     let out = stdout(output);
-    // An aggregate over a window and a function of pg_proc of kind 'w'
-    // (row_number) are refused at two places.
+    // A window aggregate and a 'w' function (row_number) are refused in two places.
     assert!(
         out.contains("does not type a window function call yet")
             || out.contains("function row_number() is not supported"),
@@ -1676,8 +1673,7 @@ fn numeric_prefix(s: &str) -> &str {
     &s[..end]
 }
 
-/// The `server_version` startup parameter and version() give the same
-/// version, the version of the catalog (`turso_pg_catalog::PG_VERSION`).
+/// `server_version` and version() both give the catalog's version.
 #[test]
 fn wire_server_version_parameter_matches_version_function() {
     with_pg_client(|c| {
@@ -1697,8 +1693,7 @@ fn wire_server_version_parameter_matches_version_function() {
     });
 }
 
-/// `SELECT 3.14` reports NUMERIC: PostgreSQL 18.7 gives a numeric literal
-/// with a decimal point the type numeric.
+/// `SELECT 3.14` reports NUMERIC, as in PostgreSQL 18.7.
 #[test]
 fn wire_real_literal_reports_numeric() {
     with_pg_client(|c| {
@@ -1730,8 +1725,7 @@ fn wire_integer_arithmetic_reports_int4() {
     });
 }
 
-/// Arithmetic of an integer and a numeric literal gives numeric, as in
-/// PostgreSQL 18.7.
+/// Integer and numeric arithmetic gives numeric, as in PostgreSQL 18.7.
 #[test]
 fn wire_mixed_arithmetic_widens_to_numeric() {
     with_pg_client(|c| {
@@ -1821,8 +1815,7 @@ fn wire_concat_reports_text() {
     });
 }
 
-/// Unary +/- keeps the type of the operand, and so do parentheses. The
-/// operand of NOT is boolean, as in PostgreSQL 18.7.
+/// Unary +/- and parentheses keep the operand's type. NOT takes boolean.
 #[test]
 fn wire_unary_and_parens_propagate() {
     with_pg_client(|c| {

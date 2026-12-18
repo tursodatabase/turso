@@ -200,10 +200,8 @@ fn foreign_key_violation_reports_structured_fields() {
     );
 }
 
-// FIXME(pg-opfamily): an array cannot be the key of an index (btarraycmp
-// can fail, see comparison_cannot_fail), so the parent key is not an array
-// here. PostgreSQL gives the same error with `integer[]` for a parent key
-// of type int[].
+// FIXME(pg-opfamily): an array cannot be an index key (btarraycmp can fail), so the parent
+// key is not an array here. PostgreSQL gives the same error for an int[] parent key.
 #[test]
 fn foreign_key_of_an_array_and_a_scalar_names_the_types_in_the_detail() {
     let (_io, conn) = pg_connection();
@@ -226,11 +224,8 @@ fn foreign_key_of_an_array_and_a_scalar_names_the_types_in_the_detail() {
     );
 }
 
-/// A key that the index of the database cannot keep is refused by the
-/// statement that defines it, and not by the first row: CREATE TABLE with
-/// UNIQUE or PRIMARY KEY, CREATE INDEX and ALTER TABLE ADD CONSTRAINT. The
-/// comparison functions of jsonb and of arrays can fail, and the other
-/// types have no comparison function in `comparison_cannot_fail`.
+/// Covers CREATE TABLE with UNIQUE or PRIMARY KEY, CREATE INDEX and ADD CONSTRAINT. jsonb and
+/// array comparisons can fail, and other types are not in `comparison_cannot_fail`.
 #[test]
 fn a_key_that_the_index_cannot_keep_is_refused_by_the_statement_that_defines_it() {
     let (_io, conn) = pg_connection();
@@ -273,7 +268,6 @@ fn a_key_that_the_index_cannot_keep_is_refused_by_the_statement_that_defines_it(
             "{sql}"
         );
     }
-    // No statement left a table or an index behind.
     let mut stmt = conn
         .prepare(
             "SELECT relname FROM pg_class WHERE relname LIKE 't\\_%' OR relname LIKE 'plain\\_%'",
@@ -284,8 +278,6 @@ fn a_key_that_the_index_cannot_keep_is_refused_by_the_statement_that_defines_it(
         .unwrap();
 }
 
-/// The DETAIL of a failed constraint on an enum key shows the label, as
-/// PostgreSQL 18 does.
 #[test]
 fn constraint_details_show_the_label_of_an_enum_key() {
     let (_io, conn) = pg_connection();
@@ -367,8 +359,7 @@ fn not_null_violation_reports_column_name() {
     );
 }
 
-/// ON CONFLICT DO UPDATE checks NOT NULL on the SET values and on the
-/// generated columns, with the same error as an INSERT.
+/// Also checks generated columns, with the same error as an INSERT.
 #[test]
 fn not_null_violation_of_on_conflict_do_update_reports_column_name() {
     let (_io, conn) = pg_connection();
@@ -1457,8 +1448,7 @@ fn foreign_key_referenced_parent_key_shows_a_uuid_as_uuid_out_writes_it() {
     );
 }
 
-/// The DETAIL of a failed constraint on a table with uuid, boolean and array
-/// columns. Each expected text is the one of PostgreSQL 18.
+/// Each expected text is PostgreSQL 18's.
 #[test]
 fn constraint_details_show_uuid_boolean_and_array_values_as_output_text() {
     let (_io, conn) = pg_connection();
@@ -1520,10 +1510,7 @@ fn constraint_details_show_uuid_boolean_and_array_values_as_output_text() {
     }
 }
 
-/// The DETAIL of a failed constraint writes each value with the output
-/// function of the type of its column, and cuts a value of the row that is
-/// longer than 64 bytes (ExecBuildSlotValueDescription in PostgreSQL). Each
-/// expected text is the one of PostgreSQL 18.
+/// Values longer than 64 bytes are cut. Each expected text is PostgreSQL 18's.
 #[test]
 fn constraint_details_write_values_with_the_output_function_of_their_type() {
     let (_io, conn) = pg_connection();
@@ -1577,10 +1564,7 @@ fn constraint_details_write_values_with_the_output_function_of_their_type() {
     }
 }
 
-/// The DETAIL of a NOT NULL, a CHECK and a unique violation on a table with
-/// uuid, numeric and timestamptz columns: uuid_out, numeric_out and
-/// timestamptz_out write the values, in a table with no array column too.
-/// Each expected text is the one of PostgreSQL 18.7 with TimeZone UTC.
+/// Also a table with no array column. Expected texts are PostgreSQL 18.7's with TimeZone UTC.
 #[test]
 fn constraint_details_show_uuid_numeric_and_timestamptz_values_as_output_text() {
     let (_io, conn) = pg_connection();
@@ -1639,7 +1623,7 @@ fn constraint_details_show_uuid_numeric_and_timestamptz_values_as_output_text() 
             "UPDATE t_ck SET amount = -2",
             "Failing row contains (a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11, -2.00, 2024-01-02 03:04:05+00).",
         ),
-        // Unique. The key is the one of the new row.
+        // Unique. The key is the new row's.
         (
             "INSERT INTO t_u VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 3, '2026-01-02 03:04:05+00')",
             "Key (id)=(a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11) already exists.",
@@ -1940,10 +1924,8 @@ fn interrupted_statement_aborts_the_block() {
 
 #[test]
 fn a_timeout_and_a_cancel_have_the_messages_of_postgres() {
-    // PostgreSQL 18.7: `SET statement_timeout = 1; SELECT pg_sleep(0.1)`
-    // fails with 57014 "canceling statement due to statement timeout"; a
-    // cancel request gives 57014 "canceling statement due to user request"
-    // (ProcessInterrupts in postgres.c).
+    // PostgreSQL 18.7: a timeout gives 57014 "canceling statement due to statement timeout", and
+    // a cancel gives 57014 "canceling statement due to user request".
     let (_io, conn) = pg_connection();
     conn.execute("CREATE TABLE t (x INT)").unwrap();
     conn.execute("INSERT INTO t VALUES (1)").unwrap();
@@ -1967,9 +1949,8 @@ fn a_timeout_and_a_cancel_have_the_messages_of_postgres() {
 
 #[test]
 fn a_write_in_a_read_only_transaction_names_its_command() {
-    // PostgreSQL 18.7: `BEGIN READ ONLY; CREATE TEMP SEQUENCE s` fails with
-    // 25006 "cannot execute CREATE SEQUENCE in a read-only transaction";
-    // DML names its command in the same way (ExecCheckXactReadOnly).
+    // PostgreSQL 18.7: `BEGIN READ ONLY; CREATE TEMP SEQUENCE s` fails with 25006 "cannot execute
+    // CREATE SEQUENCE in a read-only transaction". DML names its command the same way.
     let (_io, conn) = pg_connection();
     conn.execute("CREATE TABLE t (x INT)").unwrap();
     for (sql, command) in [
@@ -2127,8 +2108,7 @@ fn copy_text_encoding_returns_one_record_per_row() {
         )
         .unwrap();
     update.run_ignore_rows().unwrap();
-    // A PostgreSQL session has no PRAGMA statement, so the test calls the
-    // engine's checkpoint directly.
+    // PostgreSQL has no PRAGMA, so call the engine's checkpoint directly.
     conn.inner()
         .checkpoint(turso_core::CheckpointMode::Truncate {
             upper_bound_inclusive: None,
@@ -2962,12 +2942,10 @@ fn engine_connection_parses_a_statement_only_as_postgresql() {
     )
     .unwrap();
     let conn = Connection::connect(&db).unwrap();
-    // PostgreSQL has no PRAGMA statement. SQLite text that the PostgreSQL
-    // parser refuses must not run.
+    // PostgreSQL has no PRAGMA. SQLite text that the PostgreSQL parser refuses must not run.
     let error = turso_pg::Error::from(conn.inner().execute("PRAGMA user_version").unwrap_err());
     assert_eq!(error.sqlstate, "42601", "{error}");
-    // The translator refuses CREATE VIEW. The SQLite parser must not make a
-    // view in its place.
+    // The translator refuses CREATE VIEW. The SQLite parser must not create a view instead.
     let error = turso_pg::Error::from(
         conn.inner()
             .execute("CREATE VIEW v AS SELECT 1")
@@ -3327,9 +3305,8 @@ fn sequence_count(conn: &Connection, name: &str) -> Vec<Vec<Value>> {
     stmt.run_collect_rows().unwrap()
 }
 
-/// A serial column makes its sequence before the table. When the table
-/// fails, PostgreSQL removes the sequence again, and the error of the
-/// table is the error that the user sees.
+/// A serial column creates its sequence before the table. When the table fails, PostgreSQL
+/// drops the sequence, and the user sees the table's error.
 #[test]
 fn failed_create_table_removes_its_serial_sequence() {
     let (_io, conn) = pg_connection();
@@ -3342,8 +3319,7 @@ fn failed_create_table_removes_its_serial_sequence() {
     );
 }
 
-/// In a transaction block, the error of the table aborts the block, as in
-/// PostgreSQL, and the rollback leaves no sequence.
+/// The rollback leaves no sequence.
 #[test]
 fn failed_create_table_in_a_transaction_aborts_it() {
     let (_io, conn) = pg_connection();
@@ -3359,8 +3335,7 @@ fn failed_create_table_in_a_transaction_aborts_it() {
     );
 }
 
-/// The table of a serial column is prepared after its sequence exists, so
-/// its default finds the sequence.
+/// The table is prepared after its sequence exists.
 #[test]
 fn serial_default_finds_its_sequence() {
     let (_io, conn) = pg_connection();
@@ -3880,9 +3855,7 @@ fn index_drop_keeps_an_index_that_checks_the_foreign_key_in_key_order() {
     assert_eq!(e.sqlstate, "23503", "{e:?}");
 }
 
-/// The raw parser's errors have PostgreSQL's message and SQLSTATE: a syntax
-/// error is 42601, and an error that gram.y reports with another errcode
-/// keeps it (PostgreSQL 18.7).
+/// A syntax error is 42601, and a grammar error with another errcode keeps it (PG 18.7).
 #[test]
 fn grammar_errors_have_the_message_and_sqlstate_of_postgres() {
     let (_io, conn) = pg_connection();
@@ -3907,9 +3880,8 @@ fn grammar_errors_have_the_message_and_sqlstate_of_postgres() {
     }
 }
 
-/// The engine keeps the names that start with sqlite_ or __turso_ for its
-/// own objects. PostgreSQL accepts these names, so tursopg refuses them with
-/// feature_not_supported.
+/// The engine reserves the sqlite_ and __turso_ prefixes. PostgreSQL accepts them, so we
+/// refuse them with feature_not_supported.
 #[test]
 fn engine_name_prefixes_are_not_supported() {
     let (_io, conn) = pg_connection();

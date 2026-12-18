@@ -209,8 +209,7 @@ fn emit_create_index_row(
     let idx_name = resolver.name_in_sql(namespace, index.written_name);
     let tbl_name = resolver.name_in_sql(namespace, index.written_table);
     let sql = canonical_create_index_sql(index.statement, idx_name.clone(), tbl_name.clone());
-    // The dialect of the resolver is the one that parsed the statement, as
-    // for the text of a table ([table_sql]).
+    // The resolver's dialect parsed the statement, as for a table ([table_sql]).
     let sql = resolver
         .catalog
         .dialect

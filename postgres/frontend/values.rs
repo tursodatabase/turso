@@ -1,11 +1,7 @@
-//! The forms of a value outside the engine: the text and the binary form
-//! that the pgwire server sends and receives, and the text that
-//! `COPY` writes and reads.
+//! Values outside the engine: the wire protocol's text and binary forms, and COPY's text.
 //!
-//! Each form is the work of a function of the type of the value, which
-//! pg_type names: `typoutput` writes the text, `typsend` the binary form,
-//! `typinput` reads the text and `typreceive` the binary form. The frontend
-//! has no other code for the form of any type.
+//! Each form comes from the type's pg_type functions: `typoutput`, `typsend`, `typinput` and
+//! `typreceive`. The frontend has no other per-type format code.
 
 use std::sync::Arc;
 
@@ -23,10 +19,10 @@ use turso_pg_catalog::{PgProc, PgType};
 use crate::environment::{input_function_call, unsupported};
 use crate::runtime::ConnectionSession;
 
-/// The oid of the type `text` in pg_type.
+/// `text`.
 const TEXTOID: Oid = 25;
 
-/// The type of a result column, which says how its values are written.
+/// A result column's type, which says how its values are written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextType(Option<ast::DialectType>);
 
@@ -42,13 +38,9 @@ impl TextType {
         Self(info.and_then(|info| info.dialect_type))
     }
 
-    /// The type of result column `index` of an EXPLAIN, which prints the
-    /// engine's plan.
-    // FIXME(pg-explain): workaround for the missing printer of PostgreSQL
-    // plans. EXPLAIN prints the engine's plan, whose columns have no type of
-    // PostgreSQL. A column that the engine declares INTEGER is written as
-    // int8, the others as text. PostgreSQL 18.7 returns one column
-    // "QUERY PLAN" of type text. A printer of PostgreSQL plans replaces this.
+    /// The type of result column `index` of an EXPLAIN, which prints the engine's plan.
+    // FIXME(pg-explain): workaround. INTEGER columns go out as int8, the rest as text.
+    // PostgreSQL returns one text column "QUERY PLAN". A PostgreSQL plan printer fixes it.
     fn of_explain_column(stmt: &crate::Statement, index: usize) -> Self {
         let declared = stmt
             .get_column_type_name(index)
@@ -59,20 +51,16 @@ impl TextType {
         }))
     }
 
-    /// The type that the typer gave each parameter of `stmt`, by the
-    /// number of the parameter less 1.
+    /// The type that the typer gave each parameter of `stmt`, by parameter number minus 1.
     pub fn of_parameters(stmt: &crate::Statement) -> Vec<ast::DialectType> {
         stmt.parameters()
             .dialect_types()
             .map_or_else(Vec::new, <[ast::DialectType]>::to_vec)
     }
 
-    /// The pg_type oid and the modifier of the column, as the row
-    /// description of the wire protocol gives them.
-    // FIXME(pg-typer-contract): a statement of the engine gives its columns
-    // no type of the dialect. PostgreSQL has a type for each column of each
-    // statement. Such a column holds text or NULL in the engine, so it is
-    // described as `text`. A value of it that is not text is refused.
+    /// The pg_type oid and typmod for the wire protocol's row description.
+    // FIXME(pg-typer-contract): an engine statement's columns have no PostgreSQL type. They hold
+    // text or NULL, so they are described as `text`, and a value that is not text is refused.
     pub(crate) fn oid_and_modifier(&self) -> (Oid, i32) {
         match self.0 {
             Some(ty) => (ty.id.0, ty.modifier.0),
@@ -80,12 +68,8 @@ impl TextType {
         }
     }
 
-    /// The pg_type oid, the length (pg_type.typlen) and the modifier that
-    /// the row description gives a column of this type. For a domain the
-    /// oid and the modifier are the base type of the domain and the
-    /// modifier that the domain gives it: SendRowDescriptionMessage calls
-    /// getBaseTypeAndTypmod. The length of a domain is the length of its
-    /// base type.
+    /// The oid, typlen and typmod that the row description gives this type.
+    /// A domain is described as its base type, with the domain's typmod.
     pub fn described(&self, connection: &Connection) -> Result<(Oid, i16, i32)> {
         let (oid, modifier) = self.oid_and_modifier();
         let session = ConnectionSession::of(connection)?;
@@ -94,10 +78,8 @@ impl TextType {
     }
 }
 
-/// The type `oid` of pg_type as a `Type` of the postgres-types crate, which
-/// pgwire takes to describe a column or a parameter. pgwire sends only the
-/// oid of it. A type that the crate does not list gets its name, its schema
-/// and its kind from pg_type.
+/// The postgres-types `Type` for `oid`, which pgwire uses to describe columns and parameters.
+/// pgwire sends only the oid. A type the crate does not list gets its details from pg_type.
 pub fn client_type(oid: Oid, connection: &Connection) -> Result<postgres_types::Type> {
     let session = ConnectionSession::of(connection)?;
     client_type_of(&session, oid)
@@ -132,11 +114,9 @@ fn client_type_of(session: &dyn Session, oid: Oid) -> Result<postgres_types::Typ
             get_multirange_range(session, oid)?,
         )?),
         TYPTYPE_PSEUDO => Kind::Pseudo,
-        // FIXME(pg-wire): workaround for the Type of the postgres-types
-        // crate, which lists the fields of a composite type: the session
-        // has no lookup of the attributes of a row type. PostgreSQL sends
-        // only the oid, which pg_type has. A row description that takes the
-        // oid itself replaces this refusal.
+        // FIXME(pg-wire): workaround. A postgres-types composite `Type` needs its fields, and the
+        // session cannot look up row type attributes. A row description that takes the oid
+        // replaces this refusal.
         TYPTYPE_COMPOSITE => {
             return Err(unsupported(format!(
                 "a value of the composite type {} cannot be described to the client; this is not supported",
@@ -155,10 +135,9 @@ fn client_type_of(session: &dyn Session, oid: Oid) -> Result<postgres_types::Typ
     Ok(Type::new(row.typname.into_owned(), oid, kind, schema))
 }
 
-/// The functions of pg_type that read and write the forms of a value of a
-/// type, and the type that they get for its elements (getTypeIOParam).
+/// A type's I/O functions from pg_type, and the type that they get for elements.
 struct TypeFunctions {
-    /// pg_type.typtype: 'd' for a domain.
+    /// 'd' for a domain.
     typtype: char,
     input: Oid,
     output: Oid,
@@ -167,8 +146,7 @@ struct TypeFunctions {
     io_param: Oid,
 }
 
-/// The [TypeFunctions] of the type `oid`: of a built-in row, or of a row
-/// of a user in the schema of `connection`.
+/// The [TypeFunctions] of `oid`: a built-in row, or a user's row in `connection`'s schema.
 fn type_functions(oid: Oid, connection: &Connection) -> TypeFunctions {
     if let Some(row) = PgType::by_oid(oid) {
         return TypeFunctions {
@@ -198,8 +176,7 @@ fn type_functions(oid: Oid, connection: &Connection) -> TypeFunctions {
         .unwrap_or_else(|| panic!("the type {oid} of a value is in pg_type"))
 }
 
-/// The text of `value` in a column of type `ty`, as the output function of
-/// the type writes it (OutputFunctionCall). None for NULL.
+/// `value` as its type's output function writes it. None for NULL.
 pub fn value_text(
     value: &Value,
     ty: &TextType,
@@ -224,9 +201,8 @@ pub fn value_text(
     Ok(Some(datum::get_text(&text).to_string()))
 }
 
-/// The text that the output function of the type `oid` writes for the
-/// constant `value` (OidOutputFunctionCall), for the printer of
-/// expressions. None for NULL.
+/// The constant `value` as the output function of `oid` writes it, for the expression
+/// printer. None for NULL.
 pub(crate) fn datum_text(
     datum: &ast::Datum,
     oid: Oid,
@@ -249,8 +225,7 @@ pub(crate) fn datum_text(
     Ok(Some(datum::get_text(&text).to_string()))
 }
 
-/// The binary form of `value` in a column of type `ty`, as the send
-/// function of the type writes it (SendFunctionCall). None for NULL.
+/// `value` as its type's send function writes it. None for NULL.
 pub fn value_binary(
     value: &Value,
     ty: &TextType,
@@ -275,8 +250,7 @@ pub fn value_binary(
     Ok(Some(datum::get_bytea(&bytes).to_vec()))
 }
 
-/// The type that the input and the receive function of the type `oid`
-/// whose elements are `typelem` get (getTypeIOParam).
+/// The type argument that the input and receive functions get (getTypeIOParam).
 fn io_param(oid: Oid, typelem: Oid) -> Oid {
     if typelem != 0 {
         typelem
@@ -285,19 +259,9 @@ fn io_param(oid: Oid, typelem: Oid) -> Oid {
     }
 }
 
-/// The stored form of `value`, which a client of the embedded API binds to
-/// a parameter of the type `ty`. The API has no formats, so the rule is:
-/// - NULL is NULL.
-/// - A blob is the binary form of bytea. Only bytea takes it.
-/// - Each other value is the text format of a parameter (exec_bind_message):
-///   the input function of `ty` reads its text, with the type modifier -1.
-///   The text of an integer is its decimal digits (int8out), and the text of
-///   a float is the shortest text that reads back as the same float
-///   (float8out with extra_float_digits 1).
-///
-/// A shortcut below skips the text only where the input function gives the
-/// same value: an integer in the range of int2, int4 or int8, and a float to
-/// float8.
+/// The stored value for `value` bound through the embedded API to a parameter of type `ty`.
+/// NULL is NULL. A blob is bytea's binary form, so only bytea takes it. Any other value goes
+/// through `ty`'s input function as text, except fast paths that give the same value.
 pub(crate) fn bound_value(
     value: Value,
     ty: ast::DialectType,
@@ -309,11 +273,8 @@ pub(crate) fn bound_value(
         Value::Null => Ok(Value::Null),
         Value::Blob(_) if oid == BYTEAOID => Ok(value),
         Value::Blob(_) => {
-            // FIXME(pg-bind): the embedded API has no binary format with a
-            // type, so a blob has one meaning, the value of bytea. A blob
-            // bound to a parameter of another type has no exact meaning. A
-            // binary format of the API, read by the receive function of the
-            // type (typreceive), would replace this refusal.
+            // FIXME(pg-bind): the embedded API has no typed binary format, so a blob means only
+            // bytea. A binary format read by the type's receive function replaces this refusal.
             Err(unsupported(format!(
                 "a blob bound to a parameter of type {} is not supported",
                 type_name(oid, connection)?
@@ -344,9 +305,7 @@ pub(crate) fn bound_value(
     }
 }
 
-/// The stored form of the value of the type `ty` that `bytes` hold in the
-/// binary form of the wire protocol, as the receive function of the type
-/// reads it (OidReceiveFunctionCall).
+/// The stored value of type `ty` from wire binary `bytes`, read by the type's receive function.
 pub(crate) fn binary_value(
     bytes: &[u8],
     ty: ast::DialectType,
@@ -357,11 +316,9 @@ pub(crate) fn binary_value(
     let receive = PgProc::by_oid(functions.receive)
         .unwrap_or_else(|| panic!("pg_type names the receive function {}", functions.receive));
     let session = ConnectionSession::of(connection)?;
-    // A receive function reads a StringInfo, which is of the type
-    // `internal`. The ports take the bytes of the message.
+    // A receive function reads a StringInfo (`internal`). The ports take the message bytes.
     let message = datum::bytea(bytes.to_vec());
-    // A receive function takes the message, then the type that its
-    // elements have (an enum: the enum itself), then the type modifier.
+    // Arguments: the message, the element type (an enum: itself), the typmod.
     match receive.pronargs {
         1 => oid_function_call(functions.receive, &Site::DIRECT, &session, &[message]),
         2 => oid_function_call(
@@ -387,14 +344,11 @@ pub(crate) fn binary_value(
     }
 }
 
-/// Fails when a parameter cannot take a value of the type `oid` yet.
+/// Fails when a parameter cannot take type `oid` yet.
 fn check_parameter_type(oid: Oid, connection: &Connection) -> Result<()> {
     if type_functions(oid, connection).typtype == 'd' {
-        // FIXME(pg-domains): PostgreSQL reads a parameter of a domain type
-        // with domain_in, which reads the text with the input function of
-        // the base type and then checks the constraints of the domain.
-        // tursopg does not check the constraints of a domain here yet. The
-        // checks of the domain would replace this refusal.
+        // FIXME(pg-domains): domain_in reads the base type and then checks the domain's
+        // constraints. We do not check those here yet, so this is refused.
         return Err(unsupported(format!(
             "a parameter of the domain type {} is not supported",
             type_name(oid, connection)?
@@ -403,15 +357,14 @@ fn check_parameter_type(oid: Oid, connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// The name of the type `oid` in a message, as format_type_be writes it.
+/// The name of type `oid` for a message, as format_type_be writes it.
 fn type_name(oid: Oid, connection: &Connection) -> Result<String> {
     connection.with_schema(turso_core::MAIN_DB_ID, |schema| {
         crate::sql_functions::type_name(connection, schema, oid)
     })
 }
 
-/// The stored form of the value of the type `ty` that `text` writes, as
-/// the input function of the type reads it (OidInputFunctionCall).
+/// The stored value of type `ty` from `text`, read by the type's input function.
 fn text_value(text: &str, ty: ast::DialectType, connection: &Arc<Connection>) -> Result<Value> {
     let functions = type_functions(ty.id.0, connection);
     let session = ConnectionSession::of(connection)?;

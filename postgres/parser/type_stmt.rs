@@ -1,7 +1,5 @@
-//! The statements that create, change or drop a type of a user. The engine
-//! does not know these statements: the frontend gives it the source text of
-//! the statement, and reads the statement again from that text when it
-//! writes the catalog rows (see [`parse_type_statement`]).
+//! Statements that create, change or drop a user-defined type. The engine does not run
+//! them: the frontend reparses the source text when it writes the catalog rows.
 
 use pg_query::protobuf::node::Node;
 use pg_query::protobuf::{ConstrType, DropBehavior, ObjectType};
@@ -15,15 +13,13 @@ use turso_pg_catalog::errcodes::{
     ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_PARAMETER, ERRCODE_UNDEFINED_TABLE,
 };
 
-/// A statement about a type of a user, with its source text.
+/// A statement about a user-defined type, with its source text.
 #[derive(Debug, Clone)]
 pub struct PgTypeCatalogStmt {
-    /// The source text of the one statement.
     pub sql: String,
     pub stmt: PgTypeStmt,
 }
 
-/// What a statement about a type of a user does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PgTypeStmt {
     /// `CREATE TYPE name AS ENUM (labels)`.
@@ -42,19 +38,17 @@ pub enum PgTypeStmt {
     CreateDomain {
         name: PgTypeName,
         base: ast::Type,
-        /// The base type as PostgreSQL's TypeNameToString writes it.
+        /// The base type, as PostgreSQL prints a type name.
         base_text: String,
-        /// The statement has a COLLATE clause.
+        /// Whether the statement has a COLLATE clause.
         collate: bool,
         elements: Vec<PgDomainElement>,
     },
-    /// `ALTER TYPE name ADD VALUE [IF NOT EXISTS] label [BEFORE | AFTER
-    /// neighbor]`.
+    /// `ALTER TYPE name ADD VALUE [IF NOT EXISTS] label [BEFORE | AFTER neighbor]`.
     AddEnumValue {
         name: PgTypeName,
         label: String,
-        /// The label next to which the new label goes, and whether it goes
-        /// after it. None puts the new label after the last one.
+        /// The neighbor label, and true for AFTER. None adds the label at the end.
         neighbor: Option<(String, bool)>,
         if_not_exists: bool,
     },
@@ -66,8 +60,7 @@ pub enum PgTypeStmt {
     },
 }
 
-/// One element of the list of constraints of CREATE DOMAIN, in the order of
-/// the statement.
+/// One constraint element of CREATE DOMAIN, in statement order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PgDomainElement {
     /// `NULL`.
@@ -77,9 +70,8 @@ pub enum PgDomainElement {
         name: Option<String>,
         no_inherit: bool,
     },
-    /// `[CONSTRAINT name] CHECK (condition) [NO INHERIT]`. `condition` is
-    /// the text that pg_query prints for the condition. [`domain_check`]
-    /// reads it.
+    /// `[CONSTRAINT name] CHECK (condition) [NO INHERIT]`. `condition` is pg_query's text,
+    /// read by [`domain_check`].
     Check {
         name: Option<String>,
         condition: String,
@@ -87,23 +79,21 @@ pub enum PgDomainElement {
     },
     /// `DEFAULT expression`.
     Default,
-    /// An element that PostgreSQL's DefineDomain refuses, with the SQLSTATE
-    /// and the message of its error.
+    /// An element that PostgreSQL refuses, with the SQLSTATE and message of its error.
     Refused {
         sqlstate: &'static str,
         message: &'static str,
     },
 }
 
-/// The name of a type as a statement writes it, with or without its schema.
+/// A type name as written, with or without its schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgTypeName {
     pub schema: Option<String>,
     pub name: String,
 }
 
-/// The statement of `parse_result` if it is a statement about a type of a
-/// user. `sql` is the source text of the statement.
+/// The statement if it is about a user-defined type.
 pub(crate) fn try_extract_type_statement(
     sql: &str,
     parse_result: &ParseResult,
@@ -121,8 +111,7 @@ pub(crate) fn try_extract_type_statement(
     }))
 }
 
-/// Reads the statement about a type of a user from its source text `sql`,
-/// which [`try_extract_type_statement`] accepted.
+/// Reads a type statement from the text that [`try_extract_type_statement`] accepted.
 pub fn parse_type_statement(sql: &str) -> Result<PgTypeStmt, ParseError> {
     let parse_result = crate::parse(sql)?;
     let nodes = parse_result.protobuf.nodes();
@@ -134,8 +123,7 @@ pub fn parse_type_statement(sql: &str) -> Result<PgTypeStmt, ParseError> {
         .ok_or_else(|| ParseError::internal_error("not a statement about a type"))
 }
 
-/// The statement about a type of a user that `node` is. `sql` is the source
-/// text of the statement.
+/// The type statement that `node` is, if any.
 fn type_statement(sql: &str, node: &NodeRef<'_>) -> Result<Option<PgTypeStmt>, ParseError> {
     Ok(Some(match node {
         NodeRef::CreateEnumStmt(create) => PgTypeStmt::CreateEnum {
@@ -215,8 +203,7 @@ fn type_statement(sql: &str, node: &NodeRef<'_>) -> Result<Option<PgTypeStmt>, P
     }))
 }
 
-/// The element of CREATE DOMAIN that `constraint` is. The messages of the
-/// refused elements are the ones of PostgreSQL's DefineDomain.
+/// The CREATE DOMAIN element of `constraint`. Refusals use PostgreSQL's messages.
 fn domain_element(
     constraint: &pg_query::protobuf::Constraint,
 ) -> Result<PgDomainElement, ParseError> {
@@ -279,8 +266,7 @@ fn domain_element(
     }
 }
 
-/// `TypeNameToString`: the names of `name` joined with dots, and `[]` for
-/// an array.
+/// Port of `TypeNameToString`: the name parts joined with dots, and `[]` for an array.
 fn type_name_text(name: &pg_query::protobuf::TypeName) -> Result<String, ParseError> {
     let mut text = extract_key_columns(&name.names)?.join(".");
     if name.pct_type {
@@ -292,12 +278,8 @@ fn type_name_text(name: &pg_query::protobuf::TypeName) -> Result<String, ParseEr
     Ok(text)
 }
 
-/// Reads `condition`, the text of a CHECK constraint of a domain that
-/// [`PgDomainElement::Check`] gives or that the catalog stores. Fails with
-/// the error of PostgreSQL for a node that a CHECK constraint of a domain
-/// cannot have: a column other than `VALUE`, a subquery or a parameter. The
-/// first such node of the condition gives the error. `VALUE` is an
-/// [`ast::Expr::Id`] named `value` in the result.
+/// Reads the text of a domain's CHECK constraint. Fails with PostgreSQL's error for a
+/// column other than `VALUE`, a subquery or a parameter. `VALUE` becomes `Id("value")`.
 pub fn domain_check(condition: &str) -> Result<ast::Expr, ParseError> {
     let sql = format!("SELECT {condition}");
     let parse_result = crate::parse(&sql)?;
@@ -330,10 +312,7 @@ pub fn domain_check(condition: &str) -> Result<ast::Expr, ParseError> {
     crate::translator::PostgreSQLTranslator::new().translate_function_body(&sql)
 }
 
-/// The error of PostgreSQL for `node` in a CHECK constraint of a domain,
-/// which has no table: replace_domain_constraint_value makes the column
-/// `value` the value of the domain, and transformColumnRef,
-/// transformSubLink and transformParamRef refuse the other nodes.
+/// PostgreSQL's error for `node` in a domain's CHECK constraint, which has no table.
 fn refusal_in_domain_check(node: &pg_query::protobuf::node::Node) -> Option<ParseError> {
     match node {
         Node::ColumnRef(column) => {
@@ -372,18 +351,16 @@ fn refusal_in_domain_check(node: &pg_query::protobuf::node::Node) -> Option<Pars
     }
 }
 
-/// Which form of ALTER TYPE on an enum a statement is.
+/// Which ALTER TYPE form on an enum a statement is.
 struct AlterEnumForm {
-    /// RENAME VALUE, and not ADD VALUE.
+    /// RENAME VALUE, not ADD VALUE.
     renames: bool,
-    /// ADD VALUE names a label with BEFORE or AFTER.
+    /// ADD VALUE with BEFORE or AFTER.
     has_neighbor: bool,
 }
 
-/// The form of the ALTER TYPE statement on an enum `sql`, read from its
-/// tokens. PostgreSQL's AlterEnumStmt tells the forms apart by NULL labels
-/// (`oldVal` and `newValNeighbor`). The protobuf of pg_query gives a NULL
-/// string and an empty string both as "", and an empty label is valid.
+/// The ALTER TYPE form, read from the tokens. pg_query's protobuf gives NULL and empty
+/// labels both as "", and an empty label is valid, so the parse tree cannot tell.
 fn alter_enum_form(sql: &str) -> Result<AlterEnumForm, ParseError> {
     use pg_query::protobuf::Token;
 
@@ -394,11 +371,8 @@ fn alter_enum_form(sql: &str) -> Result<AlterEnumForm, ParseError> {
         .map(|token| token.token())
         .filter(|token| !matches!(token, Token::SqlComment | Token::CComment))
         .collect();
-    // The grammar: `ALTER TYPE any_name RENAME VALUE Sconst TO Sconst` and
-    // `ALTER TYPE any_name ADD VALUE [IF NOT EXISTS] Sconst [BEFORE |
-    // AFTER Sconst]`. A name can be a keyword, such as `rename` or
-    // `before`, but it is not followed by VALUE, and no keyword comes
-    // after the first label.
+    // A type name can be a keyword such as `rename` or `before`, but VALUE never follows it,
+    // and no keyword follows the first label.
     let value_at = tokens
         .windows(2)
         .position(|pair| matches!(pair, [Token::Rename | Token::AddP, Token::ValueP]))
@@ -411,9 +385,8 @@ fn alter_enum_form(sql: &str) -> Result<AlterEnumForm, ParseError> {
     })
 }
 
-/// The name of a type that DROP TYPE names. The grammar of DROP TYPE takes
-/// a type name without array bounds and type modifiers, but with `%TYPE`
-/// and `SETOF`, which PostgreSQL refuses later.
+/// The type name of DROP TYPE. The grammar allows `%TYPE` and `SETOF`, which PostgreSQL
+/// refuses later.
 fn type_name_of_type_name(name: &pg_query::protobuf::TypeName) -> Result<PgTypeName, ParseError> {
     if name.pct_type || name.setof || !name.array_bounds.is_empty() || !name.typmods.is_empty() {
         return Err(ParseError::not_supported(
@@ -423,8 +396,7 @@ fn type_name_of_type_name(name: &pg_query::protobuf::TypeName) -> Result<PgTypeN
     type_name_of_names(&name.names)
 }
 
-/// The name of a type that a list of names writes: the type, or the schema
-/// and the type.
+/// A type name from a list of names: the type, or the schema and the type.
 fn type_name_of_names(names: &[pg_query::protobuf::Node]) -> Result<PgTypeName, ParseError> {
     match extract_key_columns(names)?.as_slice() {
         [name] => Ok(PgTypeName {
@@ -503,7 +475,7 @@ mod tests {
             panic!("CREATE DOMAIN gives CreateDomain");
         };
         assert_eq!(name.schema.as_deref(), Some("s"));
-        // TypeNameToString writes the name that the grammar gives the type.
+        // PostgreSQL prints the grammar's name of the type.
         assert_eq!(base_text, "pg_catalog.varchar");
         assert!(!collate);
         assert_eq!(

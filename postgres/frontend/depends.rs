@@ -54,7 +54,7 @@ const REFOBJID_COLUMN: usize = 4;
 const REFOBJSUBID_COLUMN: usize = 5;
 const DEPTYPE_COLUMN: usize = 6;
 
-/// The oid of `pg_class`, the catalog that lists the relations.
+/// The oid of `pg_class`.
 pub(crate) const PG_CLASS_OID: i64 = PgClass::OID as i64;
 
 /// `pg_depend.deptype`: how an object depends on another one.
@@ -66,8 +66,7 @@ pub(crate) enum DependencyKind {
 }
 
 impl DependencyKind {
-    /// The letter of the kind. The stored table holds a `"char"` as the
-    /// text of its one character.
+    /// The kind letter. A `"char"` is stored as text of one character.
     fn stored(self) -> &'static str {
         match self {
             Self::Normal => "n",
@@ -395,8 +394,7 @@ fn emit_skip_row_unless_equal(
 mod tests {
     use super::*;
 
-    /// A row of [`schema_state_query`]: four integers and the letter of
-    /// the kind.
+    /// A [`schema_state_query`] row: four integers and the kind letter.
     fn row(values: [i64; 4], kind: &str) -> Vec<Value> {
         values
             .into_iter()

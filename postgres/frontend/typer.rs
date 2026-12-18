@@ -1,10 +1,8 @@
-//! The type system of the PostgreSQL dialect, as the engine sees it: the
-//! hooks of [turso_core::DialectTyper] and [turso_core::StatementTyper]
-//! over the typer of `crate::typing`.
+//! The PostgreSQL typer as the engine sees it: [turso_core::DialectTyper] and
+//! [turso_core::StatementTyper] over `crate::typing`.
 //!
-//! The typer decides every type, operator, function and cast from the
-//! catalog ([crate::type_catalog::PgCatalog]). This module only carries its
-//! answers and its errors to the engine.
+//! `crate::typing` makes every typing decision from the catalog. This module passes its answers
+//! and errors to the engine.
 
 use std::sync::{Arc, LazyLock};
 
@@ -23,7 +21,6 @@ use crate::environment::{engine_error, PgEnvironment};
 use crate::namespace::acl::UsageCheck;
 use crate::type_catalog::PgCatalog;
 
-/// The typer of the PostgreSQL dialect.
 #[derive(Clone)]
 pub(crate) struct PgTyper {
     typer: Typer,
@@ -37,23 +34,17 @@ impl std::fmt::Debug for PgTyper {
 }
 
 impl PgTyper {
-    /// The typer of no database: the built-in catalog rows, the settings of
-    /// a new session and the search path of a new session. It types what is
-    /// read without a schema (see [turso_core::Dialect::typer]) and the
-    /// columns of the catalogs, which have built-in types only.
+    /// The typer with only the built-in catalog and a new session's settings and search path.
+    /// Types unqualified reads with no schema and the catalog columns.
     pub(crate) fn of_no_database() -> &'static PgTyper {
         static TYPER: LazyLock<PgTyper> = LazyLock::new(|| PgTyper::new(PgCatalog::default()));
         &TYPER
     }
 
-    /// The typer of the catalog rows `catalog`. A statement gives it the
-    /// search path of the statement ([DialectTyper::statement_typer]). Its own
-    /// search path has only `pg_catalog`, for the questions that are not
-    /// about a statement: those find a name of another schema only when the
-    /// name has its schema.
-    // FIXME(pg-typer-contract): the typer reads a constant with the settings
-    // of a new session (`TimeZone`, `DateStyle`). A `Dialect::typer` that
-    // also gets the settings of the statement replaces it.
+    /// The typer of `catalog`. Its own search path is only `pg_catalog`. A statement gets its
+    /// search path from [DialectTyper::statement_typer].
+    // FIXME(pg-typer-contract): constants are read with a new session's `TimeZone` and
+    // `DateStyle`. A `Dialect::typer` that gets the statement's settings replaces this.
     pub(crate) fn new(catalog: PgCatalog) -> PgTyper {
         let environment = PgEnvironment::of_new_session(catalog.clone());
         PgTyper {
@@ -66,8 +57,7 @@ impl PgTyper {
         }
     }
 
-    /// The typer of `crate::typing`, for the questions of the frontend
-    /// that are not hooks of the engine.
+    /// The inner typer, for frontend questions that are not engine hooks.
     pub(crate) fn typer(&self) -> &Typer {
         &self.typer
     }
@@ -76,9 +66,8 @@ impl PgTyper {
         &self.catalog
     }
 
-    /// A typer with the search path `path` whose lookups of a schema by
-    /// name need the USAGE of `role` (LookupExplicitNamespace), for a
-    /// statement that the frontend checks without the engine.
+    /// A typer with search path `path` whose schema lookups need `role` to have USAGE.
+    /// For statements that the frontend checks without the engine.
     pub(crate) fn role_typer(
         &self,
         role: turso_core::security::roles::RoleId,
@@ -93,15 +82,9 @@ impl PgTyper {
 }
 
 impl PgTyper {
-    /// Whether the engine's own comparison of a stored value of type `left`
-    /// with a stored value of type `right` gives the result of the
-    /// comparison function of `family` for the two types (pg_amproc with
-    /// amproclefttype `left` and amprocrighttype `right`, such as btint84cmp).
-    /// `collation` is the collation that the function gets, which is the
-    /// collation of the key: a function that compares texts orders them
-    /// with it. With true, a search in an index on a `left` key, whose keys
-    /// are in the engine's order, takes a `right` value as its key. False is
-    /// always safe: the statement then reads each row.
+    /// Whether the engine's comparison of a stored `left` with a stored `right` gives the result
+    /// of `family`'s comparison function for the two types under `collation`.
+    /// If true, an index on a `left` key can be searched with a `right` value.
     fn engine_order_across(
         &self,
         family: OperatorFamily,
@@ -121,8 +104,7 @@ impl DialectTyper for PgTyper {
         search_order: &[NamespaceRef],
         usage_role: &turso_core::UsageRole,
     ) -> Box<dyn StatementTyper> {
-        // A constant such as `'t'::regclass` looks up its name while the
-        // statement is typed, through the search path of the statement.
+        // A constant such as `'t'::regclass` looks up its name with the statement's search path.
         let typer = crate::catalog_session::CatalogSession::statement_typer(
             &self.catalog,
             search_path(search_order),
@@ -159,9 +141,7 @@ impl DialectTyper for PgTyper {
     }
 
     fn function_info(&self, function: ast::FunctionId) -> FunctionProperties {
-        // The typer fails only for an id that pg_proc has no row for. The
-        // engine asks about the functions of typed nodes, which the typer
-        // wrote from pg_proc rows.
+        // Fails only for an id with no pg_proc row. Typed nodes name only pg_proc rows.
         let row = self
             .typer
             .function(function)
@@ -174,7 +154,6 @@ impl DialectTyper for PgTyper {
 
     fn call_schema_qualifier(&self, target: CallTarget) -> Option<String> {
         let namespace = match target {
-            // The typer chose the function from its pg_proc row.
             CallTarget::Function(function) => {
                 self.catalog
                     .proc_by_oid(function.0)
@@ -183,8 +162,7 @@ impl DialectTyper for PgTyper {
                     })
                     .pronamespace
             }
-            // The typer found the type of the call form of a cast by the
-            // written name, from its pg_type row (FuncNameAsType).
+            // The call form of a cast, such as `int4(x)`: the typer found the type by name.
             CallTarget::Cast(ty) => {
                 self.catalog
                     .type_by_oid(ty.0)
@@ -192,8 +170,7 @@ impl DialectTyper for PgTyper {
                     .typnamespace
             }
         };
-        // PostgreSQL searches pg_catalog with every search path
-        // (recomputeNamespacePath in namespace.c).
+        // PostgreSQL always searches pg_catalog.
         (namespace != turso_pg_catalog::PG_CATALOG_NAMESPACE).then(|| {
             self.catalog
                 .namespace_name(namespace)
@@ -212,20 +189,10 @@ impl DialectTyper for PgTyper {
     }
 
     fn primary_key_is_row_id(&self, ty: ast::ValueType) -> Result<bool> {
-        // A row id has the stored form of an int8. So a key can be the row
-        // id when the engine orders its values as the operator family of the
-        // type does, and also orders them against an int8 as the family
-        // does. pg_amproc has a comparison function with int8 only in the
-        // btree family integer_ops: for int2, int4 and int8.
-        // FIXME(pg-user-types): a domain over int2, int4 or int8 is not the
-        // row id here. key_order finds the family of the base type
-        // (get_default_opclass reads the base type), but the comparison
-        // below asks pg_amproc with the type of the column, the domain, and
-        // pg_amproc names only the base types; a domain over int8 also
-        // fails the test against int8. PostgreSQL uses the operator class of
-        // the base type for a domain (getBaseType in GetDefaultOpClass).
-        // Look up the base type here when a test shows that a key that is
-        // the row id still runs the CHECK constraints of its domain.
+        // A row id is stored as an int8, so a key can be the row id only when the engine orders it
+        // as its family does, also against int8. Only integer_ops (int2, int4, int8) has that.
+        // FIXME(pg-user-types): a domain over int2, int4 or int8 is not the row id, because
+        // pg_amproc names only the base types. Look up the base type when a test needs it.
         let int8 = ast::TypeId(crate::functions::lsyscache::INT8OID);
         let order = self.key_order(ty, KeyNeed::Order)?;
         Ok(order.engine_order
@@ -251,18 +218,13 @@ impl DialectTyper for PgTyper {
             return Ok(None);
         };
         let order = self.key_order(key, KeyNeed::Order)?;
-        // An index is in the order of the collation of its key. An operator
-        // that compares with another collation has another order
-        // (IndexCollMatchesExprColl in PostgreSQL).
+        // An index is ordered by its key's collation. An operator with another collation is not.
         if order.collation != ast::CollationId::NONE && order.collation != input_collation {
             return Ok(None);
         }
-        // FIXME(pg-opfamily): a member between two types, such as int8 = int4,
-        // gets a search only when the engine's comparison of the stored
-        // values is the order of the family for the two types. For each other
-        // pair PostgreSQL compares the key of the search with the comparison
-        // function of the two types (pg_amproc), which an index of the engine
-        // does not keep: the engine has one comparison for each index key.
+        // FIXME(pg-opfamily): a cross-type member such as int8 = int4 gets an index search only
+        // when the engine's order matches. An index that keeps the cross-type comparison replaces
+        // this.
         if member.key != member.probe
             && !(order.engine_order
                 && self.engine_order_across(
@@ -285,8 +247,7 @@ impl DialectTyper for PgTyper {
         operator: ast::OperatorId,
         input_collation: ast::CollationId,
         (lhs, lhs_type): (&ast::Expr, ast::ValueType),
-        // PostgreSQL decides from the type of the left operand alone
-        // (check_hashjoinable).
+        // PostgreSQL decides from the left operand's type alone.
         (rhs, _rhs_type): (&ast::Expr, ast::ValueType),
     ) -> Result<Option<HashKeys>> {
         let Some(hash) = self
@@ -296,14 +257,9 @@ impl DialectTyper for PgTyper {
         else {
             return Ok(None);
         };
-        // Workaround for the hash table of the engine, in which a NULL key
-        // is equal to no key. That is right only for an operator that is
-        // NULL for a NULL operand. PostgreSQL also hashes the keys of an
-        // operator that is not strict, and a NULL key then has the hash 0
-        // (ExecHashJoin). Each operator of a built-in hash operator family
-        // is strict.
-        // FIXME(pg-hash-join): a hash table that can keep a NULL key
-        // replaces this test.
+        // Workaround: the engine's hash table matches no NULL key, which is right only for a
+        // strict operator. All built-in hash operators are strict.
+        // FIXME(pg-hash-join): a hash table that can keep a NULL key replaces this test.
         let operator_function = self
             .catalog
             .operator_by_oid(operator.0)
@@ -315,12 +271,9 @@ impl DialectTyper for PgTyper {
         {
             return Ok(None);
         }
-        // Workaround for a hash support function with no port. The join
-        // then tests each pair of rows with the operator, which gives the
-        // rows that PostgreSQL gives, in a time that grows with the product
-        // of the two row counts.
-        // FIXME(pg-hash-join): the ports of the hash support functions of
-        // pg_amproc that have none replace this test.
+        // Workaround: a hash support function with no port. The join then tests each pair of rows,
+        // which is correct but quadratic.
+        // FIXME(pg-hash-join): ports of the missing hash support functions replace this test.
         for function in [hash.left, hash.right] {
             if !crate::environment::has_implementation(&self.catalog, function.0) {
                 return Ok(None);
@@ -332,8 +285,7 @@ impl DialectTyper for PgTyper {
                 args: vec![operand.clone()],
                 result: self.function_info(function).result,
                 collation: ast::CollationId::NONE,
-                // The hash function gets the collation of the operator
-                // (ExecHashTableCreate reads it from the hash clause).
+                // The hash function gets the operator's collation, as in PostgreSQL.
                 input_collation,
                 format: ast::CoercionForm::ExplicitCall,
             }))
@@ -387,14 +339,9 @@ impl DialectTyper for PgTyper {
         if !(has_action(fk.on_delete) || has_action(fk.on_update)) {
             return Ok(comparison);
         }
-        // FIXME(pg-catalog): the WHERE of an action compares the parent key
-        // value with the child column, or with its cast value, with the `=`
-        // that the typer resolves for their types. PostgreSQL compares with
-        // pfeqop (conpfeqop of pg_constraint), which can be another
-        // operator: for a char parent key and a text child column, `=`
-        // resolves to =(text,text) and pfeqop is =(character,character).
-        // An action that compares with an operator node of pfeqop replaces
-        // this check and its refusal.
+        // FIXME(pg-catalog): the action's WHERE uses the `=` that the typer resolves. PostgreSQL
+        // uses pfeqop, which can differ (char key, text column). An operator node of pfeqop
+        // replaces this.
         let resolves_to_pfeqop = |right: u32| -> Result<bool> {
             let equality = self
                 .typer
@@ -409,10 +356,8 @@ impl DialectTyper for PgTyper {
             (ForeignKeyComparison::StoredValues, _) if resolves_to_pfeqop(child.ty.id.0)? => {
                 Ok(comparison)
             }
-            // PostgreSQL casts the child column of the WHERE to the input
-            // type of the operator class (ri_GenerateQual). The stored
-            // values compare as the cast values do, so the checks can cast
-            // too.
+            // PostgreSQL casts the child column to the opclass input type. The stored values
+            // compare as the cast values do, so the checks can cast too.
             (ForeignKeyComparison::StoredValues, Some(cast)) if resolves_to_pfeqop(cast)? => {
                 let to = self
                     .typer
@@ -477,21 +422,16 @@ impl DialectTyper for PgTyper {
     }
 }
 
-/// How the engine compares a child value with a parent value of a foreign
-/// key whose equality operators PostgreSQL chose as `operators`, when the
-/// parent key column has the type `parent`. The checks seek the index of the
-/// parent key with the child value, and the index compares in the order of
-/// the operator class of the parent key. So the engine compares the stored
-/// values when the order of that class gives pfeqop's result for them.
+/// How the engine compares a child value with a parent key value of a foreign key.
+/// The checks seek the parent key's index, so the index order must give pfeqop's result.
 fn foreign_key_comparison(
     typer: &PgTyper,
     operators: &crate::typing::ForeignKeyOperators,
     parent: ast::ValueType,
 ) -> Result<ForeignKeyComparison> {
     let opcintype = operators.opcintype;
-    // The comparison function of the class takes values of its input type,
-    // and values of a type that is binary-coercible to it when the engine
-    // stores both types in one form.
+    // The class's comparison takes its input type, and a binary-coercible type that is stored
+    // the same way.
     let stored_as_class_input = |base_type: u32| -> Result<bool> {
         Ok(base_type == opcintype
             || (typer
@@ -507,14 +447,10 @@ fn foreign_key_comparison(
         return Ok(ForeignKeyComparison::StoredValues);
     }
     match operators.child_cast {
-        // pfeqop compares the parent key type with another type. The engine
-        // compares the stored values as pfeqop does when it orders values of
-        // the parent key type as the class does, and orders values of the two
-        // types against each other as the comparison function of the family
-        // for the two types does.
+        // pfeqop is cross-type. The stored values compare correctly when the engine orders the
+        // parent type as the class does, and the two types against each other as the family does.
         None => {
             let family = OperatorFamily(operators.opfamily);
-            // The comparison function gets the collation of the parent key.
             let parent_order = (operators.pk_base_type == opcintype)
                 .then(|| typer.key_order(parent, KeyNeed::Order))
                 .transpose()?
@@ -529,28 +465,19 @@ fn foreign_key_comparison(
             }) {
                 return Ok(ForeignKeyComparison::StoredValues);
             }
-            // FIXME(pg-catalog): PostgreSQL compares the key values with
-            // the cross-type btree operator that it stores in
-            // pg_constraint.conpfeqop, such as =(timestamp,date) of the
-            // family datetime_ops. The engine seeks an index of the parent
-            // key only in the order of the parent key type, with keys of
-            // that type. A search that calls the comparison function of the
-            // family for the two types replaces this refusal.
+            // FIXME(pg-catalog): PostgreSQL compares with the cross-type operator in conpfeqop,
+            // such as =(timestamp,date). A search that calls the family's cross-type comparison
+            // replaces this.
             Err(turso_core::LimboError::NotSupported(
                 "a foreign key whose columns have types that compare with a cross-type operator is not supported".to_string(),
             ))
         }
-        // PostgreSQL casts the child value to the input type of the
-        // operator class, and compares it with ppeqop. The engine compares
-        // the cast value with a parent value in the order of the parent key,
-        // which is ppeqop's order when the parent type is stored as a value
-        // of the input type of the class.
+        // PostgreSQL casts the child value to the class's input type. Comparing the cast value in
+        // the parent key's order is correct when the parent type is stored as that input type.
         Some(cast_type) => {
             if !stored_as_class_input(operators.pk_base_type)? {
-                // FIXME(pg-opfamily): the parent key type is stored in
-                // another form than the input type of its operator class.
-                // A comparison that converts the parent value too replaces
-                // this refusal.
+                // FIXME(pg-opfamily): the parent type is stored differently from the class's input
+                // type. A comparison that converts the parent value too replaces this refusal.
                 return Err(turso_core::LimboError::NotSupported(
                     "a foreign key whose parent key type is not stored as the input type of its operator class is not supported".to_string(),
                 ));
@@ -564,11 +491,8 @@ fn foreign_key_comparison(
     }
 }
 
-/// The search path of the session of `conn` (`activeSearchPath`): the
-/// schemas of the `search_path` setting that exist and whose USAGE the role
-/// of the session has. The engine gives a statement the same schemas
-/// ([DialectTyper::statement_typer]), so a lookup at run time finds what the
-/// statement finds.
+/// The session's search path: the `search_path` schemas that exist and that the role has
+/// USAGE on. Statements get the same schemas, so a run-time lookup finds what they found.
 pub(crate) fn session_search_path(conn: &turso_core::Connection) -> SearchPath {
     let search_order: Vec<NamespaceRef> = conn
         .search_order()
@@ -578,9 +502,7 @@ pub(crate) fn session_search_path(conn: &turso_core::Connection) -> SearchPath {
     search_path(&search_order)
 }
 
-/// The search path of the namespaces `search_order` of the engine
-/// (`activeSearchPath`). PostgreSQL has one database, so each namespace is a
-/// schema of the main database.
+/// The search path of `search_order`. Each namespace is a schema of the main database.
 fn search_path(search_order: &[NamespaceRef]) -> SearchPath {
     let schemas: Vec<crate::typing::Oid> = search_order
         .iter()
@@ -596,23 +518,17 @@ fn search_path(search_order: &[NamespaceRef]) -> SearchPath {
     SearchPath::new(&schemas)
 }
 
-/// Whether the engine's order of the stored values of keys is the order of
-/// the btree comparison function `compare` under the collation `collation`:
-/// the order of integers for an integer form, and the order of the bytes
-/// for a text form or a blob form. Each function here has a test in
-/// [tests] that compares both orders over edge values and generated values.
-/// A function without such a test is not here.
-// FIXME(pg-catalog): this hand-codes the fact "the stored form orders as the
-// operator class does", for which PostgreSQL has no catalog column. Each
-// other comparison is a call of the comparison function.
+/// Whether the engine's order of stored keys (integers, or bytes) is `compare`'s order under
+/// `collation`. Each function listed here has a test in [tests].
+// FIXME(pg-catalog): hand-codes "the stored form orders as the operator class does".
+// PostgreSQL has no catalog column for it.
 fn engine_orders_as(compare: ast::FunctionId, collation: ast::CollationId) -> Result<bool> {
     use comparison_functions::*;
     Ok(match compare.0 {
         BTINT2CMP | BTINT4CMP | BTINT8CMP | BTOIDCMP | BTBOOLCMP | BTCHARCMP | DATE_CMP
         | TIME_CMP | TIMESTAMP_CMP | TIMESTAMPTZ_CMP | BYTEACMP | UUID_CMP => true,
-        // varstr_cmp compares the bytes when the collation is C. A key with
-        // no collation fails in the comparison function, as PostgreSQL
-        // fails at the first comparison.
+        // Under C these compare bytes. With no collation, the comparison function fails, as in
+        // PostgreSQL.
         BTTEXTCMP | BTNAMECMP => {
             collation != ast::CollationId::NONE
                 && crate::functions::pg_locale::pg_newlocale_from_collation(collation.0)?
@@ -622,16 +538,9 @@ fn engine_orders_as(compare: ast::FunctionId, collation: ast::CollationId) -> Re
     })
 }
 
-/// Whether the engine's comparison of a stored value of one type with a
-/// stored value of another type gives the result of the cross-type btree
-/// comparison function `compare` under the collation `collation`. The
-/// integer types all store an integer, so the engine compares the numbers,
-/// as the functions do. A name and a text both store a text, and
-/// btnametextcmp and bttextnamecmp call varstr_cmp, which compares the
-/// bytes when the collation is C. Each function here has a test in [tests]
-/// over the edge values of both types.
-// FIXME(pg-catalog): this hand-codes the same fact as [engine_orders_as], for
-// a pair of types.
+/// As [engine_orders_as], for a cross-type `compare`: integers against integers, and name
+/// against text under C. Each function listed here has a test in [tests].
+// FIXME(pg-catalog): hand-codes the same fact as [engine_orders_as], for a pair of types.
 fn engine_orders_across(compare: ast::FunctionId, collation: ast::CollationId) -> bool {
     use comparison_functions::*;
     match compare.0 {
@@ -647,44 +556,24 @@ fn engine_orders_across(compare: ast::FunctionId, collation: ast::CollationId) -
     }
 }
 
-/// Whether the port of the btree comparison function `compare` under the
-/// collation `collation` orders every two stored values of its type and
-/// returns no error ([turso_core::dialect::ComparisonCode::total]). Each
-/// function here has a port with no error path, or a port whose error
-/// paths no key of an index reaches (enum_cmp), and a test of its order
-/// over edge values in `index-key-order.sqltest`. A function without both
-/// is not here.
-// FIXME(pg-catalog): this hand-codes the fact "the comparison function
-// cannot fail", for which PostgreSQL has no catalog column: its btree gives
-// the error of a comparison function to the statement. A list of index keys
-// of the MVCC journal mode whose comparison can fail replaces it.
+/// Whether the port of `compare` under `collation` never fails
+/// ([turso_core::dialect::ComparisonCode::total]). Tested in `index-key-order.sqltest`.
+// FIXME(pg-catalog): hand-codes "the comparison cannot fail". PostgreSQL has no catalog column
+// for it. A list of MVCC index keys whose comparison can fail replaces this.
 pub(crate) fn comparison_cannot_fail(
     compare: ast::FunctionId,
     collation: ast::CollationId,
 ) -> bool {
     use comparison_functions::*;
     match compare.0 {
-        // cmp_numerics, float4_cmp_internal, float8_cmp_internal,
-        // interval_cmp_internal and network_cmp_internal compute a number
-        // from the two values and raise no error.
+        // These compute a number from the two values and raise no error.
         NUMERIC_CMP | BTFLOAT4CMP | BTFLOAT8CMP | INTERVAL_CMP | NETWORK_CMP => true,
-        // enum_cmp_internal compares two even oids as numbers and reads no
-        // catalog. When one oid is odd, it reads the sort orders of the
-        // catalog that the comparison code holds, and fails for a label
-        // that this catalog does not have. No comparison of the keys of a
-        // stored index gets such a label. While an index has a key of the
-        // type, ALTER TYPE ... ADD VALUE fails if the type has a label with
-        // an odd oid or the new label gets one
-        // (check_no_index_key_of_enum). So a type with an odd label keeps
-        // its labels as long as the index is there, and each catalog that
-        // built the order of the index has each of them. No statement
-        // removes a label.
+        // Odd-oid labels read the catalog and can fail, but ADD VALUE refuses an odd oid while an
+        // index has the type (check_no_index_key_of_enum), so an index key never hits that path.
         ENUM_CMP => true,
-        // macaddr_cmp_internal compares the six bytes and raises no error.
         MACADDR_CMP => true,
-        // bpcharcmp calls varstr_cmp, which raises an error for a key with
-        // no collation. The port has the order of a C collation only, and
-        // gives an error for each other collation.
+        // With no collation the comparison fails. The port has only the C order, and fails for
+        // any other collation.
         BPCHARCMP => {
             collation != ast::CollationId::NONE
                 && matches!(
@@ -696,9 +585,7 @@ pub(crate) fn comparison_cannot_fail(
     }
 }
 
-/// The pg_proc oids of the btree comparison functions whose order
-/// [engine_orders_as], [engine_orders_across] and [comparison_cannot_fail]
-/// know.
+/// The pg_proc oids of the btree comparison functions that the functions above know.
 mod comparison_functions {
     use crate::typing::Oid;
 
@@ -734,7 +621,6 @@ mod comparison_functions {
     pub(super) const BTINT82CMP: Oid = 2193;
 }
 
-/// The typing of one statement.
 struct PgStatementTyper(crate::typing::StatementTyper);
 
 impl StatementTyper for PgStatementTyper {
@@ -766,15 +652,9 @@ impl StatementTyper for PgStatementTyper {
         target: &AssignTarget<'_>,
         context: &dyn ast::BoundTypes,
     ) -> Result<()> {
-        // FIXME(pg-default-cooking): for CREATE TABLE, core's
-        // `translate_create_table` calls `Column::bind_default`, which calls
-        // `bind_column_default` (core/translate/expr/binding.rs) and so this
-        // function, before the table is in the catalog. The conversion of a
-        // constant to the type of the column runs its input function now, so
-        // `c regclass DEFAULT 'r'` in `CREATE TABLE r` fails with 42P01.
-        // PostgreSQL cooks the defaults (cookDefault) after heap_create, when
-        // the table exists. Typing the defaults after the table is in the
-        // catalog replaces this.
+        // FIXME(pg-default-cooking): CREATE TABLE binds defaults before the table is in the
+        // catalog, so `c regclass DEFAULT 'r'` in `CREATE TABLE r` fails with 42P01. PostgreSQL
+        // cooks defaults after the table exists. Typing defaults after that replaces this.
         self.0.assign(expr, target, context).map_err(engine_error)
     }
 
@@ -834,11 +714,9 @@ impl StatementTyper for PgStatementTyper {
     }
 
     fn value_type(&self, expr: &ast::Expr, context: &dyn ast::BoundTypes) -> ast::ValueType {
-        // FIXME(pg-typer-contract): the typer fails for a node that has no
-        // type: a window call or a set-returning call that stays a node of
-        // the engine. The hook of the engine returns no error, and the
-        // engine refuses both calls before it asks for their type. A hook
-        // that returns a Result replaces the panic.
+        // FIXME(pg-typer-contract): the typer fails for a node with no type (a window or
+        // set-returning call). The engine refuses both before it asks. A Result hook replaces
+        // this.
         self.0.value_type(expr, context).unwrap_or_else(|error| {
             panic!("the engine asked for the type of a node that has none: {error}")
         })
@@ -875,7 +753,7 @@ mod tests {
     use super::comparison_functions::*;
     use super::*;
 
-    /// A generator of the same values in each run (xorshift64*).
+    /// A deterministic generator (xorshift64*).
     struct Random(u64);
 
     impl Random {
@@ -886,18 +764,15 @@ mod tests {
             self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
         }
 
-        /// `count` values that `make` builds from random numbers.
         fn values(&mut self, count: usize, make: impl Fn(u64) -> Value) -> Vec<Value> {
             (0..count).map(|_| make(self.next())).collect()
         }
     }
 
-    /// The count of generated values of each test.
     const GENERATED: usize = 300;
 
-    /// Asserts that [engine_orders_as] says yes for `compare` under
-    /// `collation`, and that the engine orders each pair of `values` as the
-    /// port of `compare` does. `ty` is the type of the keys.
+    /// Asserts that [engine_orders_as] says yes for `compare` under `collation`, and that the
+    /// engine orders each pair of `values` as the port does.
     fn assert_engine_orders_as(compare: Oid, ty: Oid, collation: u32, values: &[Value]) {
         let compare = ast::FunctionId(compare);
         let collation = ast::CollationId(collation);
@@ -926,7 +801,6 @@ mod tests {
         }
     }
 
-    /// The edge values of the integers of a range.
     fn integer_edges(min: i64, max: i64) -> Vec<i64> {
         vec![min, min + 1, -2, -1, 0, 1, 2, max - 1, max]
     }
@@ -961,8 +835,7 @@ mod tests {
         assert_engine_orders_as(BTINT8CMP, 20, 0, &values);
     }
 
-    /// btoidcmp compares the oids as unsigned numbers. The stored form is
-    /// not negative, so the order of the integers is the same.
+    /// btoidcmp compares unsigned. The stored oid is never negative, so the orders match.
     #[test]
     fn engine_orders_oid_as_btoidcmp() {
         let edges = [
@@ -985,8 +858,7 @@ mod tests {
         assert_engine_orders_as(BTBOOLCMP, 16, 0, &[datum::bool(false), datum::bool(true)]);
     }
 
-    /// btcharcmp compares the bytes as unsigned numbers, and the stored
-    /// form is the byte from 0 to 255.
+    /// btcharcmp compares unsigned bytes, and the stored form is 0 to 255.
     #[test]
     fn engine_orders_char_as_btcharcmp() {
         let values: Vec<Value> = (0..=u8::MAX).map(datum::char).collect();
@@ -1006,7 +878,7 @@ mod tests {
 
     #[test]
     fn engine_orders_time_as_time_cmp() {
-        /// The microseconds of a day: 24:00:00 is a time.
+        /// 24:00:00 is a valid time.
         const USECS_PER_DAY: u64 = 86_400_000_000;
         let mut values: Vec<Value> = [0, 1, USECS_PER_DAY - 1, USECS_PER_DAY]
             .into_iter()
@@ -1040,8 +912,7 @@ mod tests {
         assert_engine_orders_as(TIMESTAMPTZ_CMP, 1184, 0, &values);
     }
 
-    /// Bytes of a random length from 0 to 7, from a few byte values, so
-    /// that many values share a prefix.
+    /// Random bytes of length 0 to 7 from a few byte values, so that many share a prefix.
     fn random_bytes(n: u64) -> Vec<u8> {
         const BYTES: [u8; 6] = [0x00, 0x01, 0x61, 0x7f, 0x80, 0xff];
         let length = (n % 8) as usize;
@@ -1078,8 +949,7 @@ mod tests {
         assert_engine_orders_as(UUID_CMP, 2950, 0, &values);
     }
 
-    /// Texts of a random length from 0 to 5 characters, from characters of
-    /// one to four bytes in UTF-8, so that many texts share a prefix.
+    /// Random text of 0 to 5 characters of 1 to 4 UTF-8 bytes, so that many share a prefix.
     fn random_text(n: u64) -> Value {
         const CHARACTERS: [char; 16] = [
             ' ',
@@ -1106,7 +976,6 @@ mod tests {
         datum::text(text)
     }
 
-    /// The texts of the tests of the text types.
     fn texts(seed: u64) -> Vec<Value> {
         let mut values: Vec<Value> = ["", "a", "a ", "aa", "ab", "b", "A", "é", "e\u{301}"]
             .into_iter()
@@ -1116,9 +985,8 @@ mod tests {
         values
     }
 
-    /// The collations whose order is the order of the bytes: the default
-    /// collation of the database (builtin C.UTF-8), the libc collations C and
-    /// POSIX, and the builtin collations.
+    /// Collations that order by bytes: the database default (builtin C.UTF-8), libc C and POSIX,
+    /// and the builtin ones.
     const BYTE_ORDER_COLLATIONS: [u32; 6] = [100, 950, 951, 962, 811, 6411];
 
     #[test]
@@ -1145,7 +1013,6 @@ mod tests {
         }
     }
 
-    /// The integers of a type: its edge values and generated values.
     fn integers(ty: Oid, seed: u64) -> Vec<Value> {
         let (min, max, make): (i64, i64, fn(u64) -> Value) = match ty {
             21 => (i16::MIN.into(), i16::MAX.into(), |n| datum::int16(n as i16)),
@@ -1161,12 +1028,9 @@ mod tests {
         values
     }
 
-    /// Asserts that the typer's integer family has the comparison function
-    /// `compare` for `left` and `right` values, that [engine_orders_across]
-    /// says yes for it, and that the engine compares each `left` value with
-    /// each `right` value as the port of `compare` does.
+    /// As [assert_engine_orders_family_across], in the integer family.
     fn assert_engine_orders_across(compare: Oid, left: Oid, right: Oid) {
-        /// The btree family of the integer types (integer_ops).
+        /// integer_ops.
         const INTEGER_BTREE_FAMILY: Oid = 1976;
         assert_engine_orders_family_across(
             INTEGER_BTREE_FAMILY,
@@ -1177,11 +1041,8 @@ mod tests {
         );
     }
 
-    /// Asserts that the btree family `family` has the comparison function
-    /// `compare` for values of the type of `left` and of the type of
-    /// `right`, that [engine_orders_across] says yes for it under
-    /// `collation`, and that the engine compares each value of `left` with
-    /// each value of `right` as the port of `compare` does.
+    /// Asserts that `family` has `compare` for `left` and `right`, that [engine_orders_across]
+    /// says yes under `collation`, and that the engine compares each pair as the port does.
     fn assert_engine_orders_family_across(
         family: Oid,
         compare: Oid,
@@ -1220,7 +1081,7 @@ mod tests {
         }
     }
 
-    /// The btree family of text and name (text_ops).
+    /// text_ops.
     const TEXT_BTREE_FAMILY: Oid = 1994;
 
     #[test]
@@ -1262,19 +1123,15 @@ mod tests {
         assert_engine_orders_across(BTINT84CMP, 20, 23);
     }
 
-    /// No other pair of types: float4 and float8 put NaN last, and an
-    /// integer and a float8 have no comparison function in one family. A
-    /// text and a name are in the order of the bytes only under a C
-    /// collation.
+    /// float4 and float8 put NaN last, integer and float8 share no family, and text and name
+    /// are in byte order only under C.
     #[test]
     fn engine_does_not_order_other_pairs() {
-        /// The btree family of the float types (float_ops).
+        /// float_ops.
         const FLOAT_BTREE_FAMILY: Oid = 1970;
         const INTEGER_BTREE_FAMILY: Oid = 1976;
         let typer = PgTyper::of_no_database();
-        // The last three: a text and a name under a libc collation and an
-        // ICU collation whose order is not the order of the bytes, and
-        // under no collation.
+        // The last three: text and name under a non-byte libc collation, an ICU one, and none.
         for (family, left, right, collation) in [
             (FLOAT_BTREE_FAMILY, 700, 701, 0),
             (FLOAT_BTREE_FAMILY, 701, 700, 0),
@@ -1292,9 +1149,8 @@ mod tests {
         }
     }
 
-    /// The comparison of these types is not the order of their stored form,
-    /// or no test proves it: bpchar ignores trailing spaces, float8 puts NaN
-    /// last and -0 equal to 0, numeric is a blob of digits.
+    /// bpchar ignores trailing spaces, float8 puts NaN last and -0 equal to 0, numeric is a blob
+    /// of digits.
     #[test]
     fn engine_does_not_order_other_types() {
         const BPCHARCMP: Oid = 1078;
@@ -1304,20 +1160,15 @@ mod tests {
             let compare = ast::FunctionId(compare);
             assert!(!engine_orders_as(compare, ast::CollationId(100)).unwrap());
         }
-        // A libc collation and an ICU collation whose order is not the
-        // order of the bytes, and no collation.
+        // A non-byte libc collation, an ICU one, and none.
         for collation in [12360, 12362, 0] {
             let collation = ast::CollationId(collation);
             assert!(!engine_orders_as(ast::FunctionId(BTTEXTCMP), collation).unwrap());
         }
     }
 
-    /// The types whose single-column PRIMARY KEY is the row id of its table:
-    /// int2, int4 and int8, which pg_amproc compares with int8 in
-    /// integer_ops and which the engine orders as integers. An oid, a date,
-    /// a time, a timestamp and a boolean have the stored form of an integer
-    /// too, but pg_amproc has no comparison of them with int8. The stored
-    /// form of the other types is not an integer.
+    /// int2, int4 and int8 compare with int8 in integer_ops. oid, date, time, timestamp and bool
+    /// are stored as integers too, but have no comparison with int8.
     #[test]
     fn the_integer_types_are_the_row_id() {
         let typer = PgTyper::of_no_database();

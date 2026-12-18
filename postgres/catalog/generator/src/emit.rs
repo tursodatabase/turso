@@ -264,8 +264,7 @@ pub(crate) fn emit_builtin_catalogs(code: &mut String, tables: &[Table]) {
     code.push_str("];\n");
 }
 
-/// Writes the text of the body of each function of `pg_catalog` that is
-/// written in SQL with a `prosqlbody`.
+/// Writes the SQL body text of each pg_catalog function that has a `prosqlbody`.
 pub(crate) fn emit_sql_bodies(code: &mut String, bodies: &[SqlBody]) {
     code.push_str(&format!(
         "\n/// The body of each function of `pg_catalog` that is written in SQL and \

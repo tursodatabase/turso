@@ -1359,8 +1359,7 @@ where
     Ok(None)
 }
 
-/// Whether `name` reads the row id of a table that has no column with the
-/// name, in a statement of `dialect`.
+/// Whether `name` reads the rowid of a table that has no column with that name.
 pub(super) fn names_row_id(
     dialect: &dyn crate::Dialect,
     rules: &dyn crate::schema::ident::IdentRules,
@@ -1374,9 +1373,8 @@ pub(super) fn names_row_id(
 
 #[allow(clippy::type_complexity)]
 #[turso_macros::trace_stack]
-/// Binds the LIMIT and the OFFSET of a query. `tables` are the tables of the
-/// FROM clause of the query and the tables of its enclosing queries that it
-/// can read, and `scope` is its scope.
+/// Binds the LIMIT and OFFSET of a query. `tables` are the query's FROM tables and the
+/// enclosing tables it can read.
 pub(super) fn parse_limit(
     mut limit: Limit,
     tables: (&[JoinedTable], &[OuterQueryReference]),
@@ -1403,8 +1401,8 @@ pub(super) fn parse_limit(
             ),
             ..scope
         };
-        // A failed bind can leave the expression half bound, so the check
-        // below binds a copy of the expression as it was written.
+        // A failed bind can leave the expression half bound, so the check below binds a
+        // copy as written.
         let written = expr.clone();
         if let Err(error) =
             bind_names_and_subqueries(expr, None, &scope, resolver, binder, connection)
@@ -1430,10 +1428,8 @@ pub(super) fn parse_limit(
     Ok((Some(limit.expr), limit.offset))
 }
 
-/// Binds a copy of the LIMIT or OFFSET expression `written` first with the
-/// tables of its query, then also with the tables of the enclosing queries,
-/// and says whose column it names. It gives the error of the second bind
-/// when neither bind succeeds.
+/// Binds a copy of a LIMIT or OFFSET with the query's tables, then also with the
+/// enclosing tables, and says whose column it names. Gives the second bind's error.
 fn row_count_column(
     written: &Expr,
     (joined_tables, outer_query_refs): (&[JoinedTable], &[OuterQueryReference]),

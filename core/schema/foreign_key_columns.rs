@@ -40,8 +40,8 @@ pub struct ParentKeyColumn {
     pub(crate) is_rowid: bool,
     /// The collation of the column, BINARY for the rowid. A child key matches
     /// a parent key when they compare equal under it, as in SQLite's
-    /// `fkScanChildren` and `fkActionTrigger`. Only an index with this
-    /// collation can enforce the parent key.
+    /// `fkScanChildren` and `fkActionTrigger`. Only an index with this collation can
+    /// enforce the parent key.
     pub collation: CollationSeq,
 }
 

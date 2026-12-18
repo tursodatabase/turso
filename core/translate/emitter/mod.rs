@@ -254,8 +254,8 @@ impl RegisterColumn {
     }
 }
 
-/// The planned subqueries of a resolver that give one row, each keyed by its
-/// internal ID. A forked resolver starts a new, empty layer on top of its
+/// The planned single-row subqueries of a resolver, by internal ID. A forked resolver
+/// starts a new, empty layer on top of its
 /// parent's layer instead of copying it: deeply nested subqueries fork
 /// thousands of times, and copying every entry on each fork made planning
 /// them quadratic. What a fork adds stays out of its parent, because a fork
@@ -278,8 +278,7 @@ impl PlannedSubqueries {
             .insert(subquery_id, Rc::new(subquery));
     }
 
-    /// The subquery `subquery_id` that gives one row, from this layer or the
-    /// nearest parent layer that has it.
+    /// The single-row subquery `subquery_id`, from the nearest layer that has it.
     pub(super) fn row_value(&self, subquery_id: TableInternalId) -> Option<Rc<RowValueSubquery>> {
         let mut layer = self;
         loop {
@@ -540,13 +539,9 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// Forks the resolver to compile a statement that the engine writes
-    /// about its own tables inside the statement of this resolver, such as
-    /// the `UPDATE sqlite_schema` of an `ALTER TABLE`. The statement of the
-    /// engine has the rules of the engine, as a statement that the engine
-    /// prepares has (see [`StatementOrigin::is_engine`]): the dialect of the
-    /// database does not resolve it, and the typer of that dialect does not
-    /// type it. The tables of the engine have no types of the dialect.
+    /// Forks the resolver for an engine statement inside this one, such as the
+    /// `UPDATE sqlite_schema` of an `ALTER TABLE`. The dialect does not resolve or type
+    /// it ([`StatementOrigin::is_engine`]).
     pub(super) fn fork_for_engine_statement(&self) -> Resolver<'a> {
         let catalog = self.catalog.for_engine_statement();
         let typing = crate::translate::typing::Typing::start(&catalog);
@@ -579,9 +574,7 @@ impl<'a> Resolver<'a> {
         ast::MAX_QUERY_DEPTH + 1 - self.fork_shared.query_nesting_depth.get()
     }
 
-    /// The error for a feature of arrays, records or structs, which were
-    /// removed from SQLite mode. The SQLite dialect gives it for the syntax
-    /// that still parses.
+    /// The error for an array, record or struct feature, which SQLite mode removed.
     pub(super) fn refuse_removed_feature(&self, feature: &str) -> crate::LimboError {
         crate::LimboError::ParseError(format!("{feature} are not supported in SQLite mode"))
     }

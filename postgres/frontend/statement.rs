@@ -33,8 +33,7 @@ pub(crate) enum TxRole {
     RollbackToSavepoint,
 }
 
-/// A WARNING that a statement raised and that did not stop it. The server
-/// sends it to the client as a NoticeResponse.
+/// A WARNING that did not stop its statement. The server sends it as a NoticeResponse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Warning {
     pub sqlstate: &'static str,
@@ -173,9 +172,8 @@ pub struct Statement {
     /// the snapshot when the query starts, so a partially consumed or
     /// abandoned statement counts too.
     marks_query_start: bool,
-    /// Whether [`Statement::interrupt`] stopped the statement. The engine
-    /// also stops a statement when its timeout runs out, and PostgreSQL
-    /// gives each cause its own message.
+    /// Whether [`Statement::interrupt`] stopped the statement. A timeout also stops it, and
+    /// PostgreSQL gives each cause its own message.
     canceled: bool,
 }
 
@@ -195,8 +193,7 @@ impl Statement {
         }
     }
 
-    /// The error of the statement after the engine stopped it with
-    /// `StepResult::Interrupt`: a cancel or a timeout that ran out.
+    /// The error after `StepResult::Interrupt`: a cancel or a timeout.
     fn interrupt_error(&self) -> crate::Error {
         if self.canceled {
             LimboError::Interrupt.into()
@@ -518,12 +515,9 @@ impl Statement {
         self.inner.get_connection()
     }
 
-    /// Binds `value` to the parameter `index`. In a statement that the
-    /// PostgreSQL typer typed, the value is first converted to the stored
-    /// form of the type of the parameter ([crate::values::bound_value]), as
-    /// Bind does in PostgreSQL. A statement that the frontend translated in
-    /// the engine's own dialect has no such types: only functions of the
-    /// engine read its parameters, so it takes the value as it is.
+    /// Binds `value` to parameter `index`. In a typed statement, the value is first converted to
+    /// the parameter's stored type ([crate::values::bound_value]). Untyped statements take it as
+    /// is.
     pub fn bind_at(&mut self, index: NonZero<usize>, value: Value) -> Result<()> {
         let value = match self.parameter_type(index)? {
             Some(ty) => crate::values::bound_value(value, ty, self.connection())?,
@@ -532,17 +526,13 @@ impl Statement {
         self.inner.bind_at(index, value).map_err(Into::into)
     }
 
-    /// Binds `value`, which is already in the stored form of the type of
-    /// the parameter `index`, as EXECUTE computes it. Nothing converts it.
+    /// Binds a value that is already stored form, as EXECUTE computes it. No conversion.
     pub(crate) fn bind_stored_at(&mut self, index: NonZero<usize>, value: Value) -> Result<()> {
         self.inner.bind_at(index, value).map_err(Into::into)
     }
 
-    /// Binds the value whose binary form of the wire protocol is `bytes`
-    /// to the parameter `index`: the receive function of the type of the
-    /// parameter reads it (exec_bind_message in PostgreSQL). Fails for a
-    /// statement that the typer did not type, because only a type names a
-    /// receive function.
+    /// Binds wire binary `bytes` to parameter `index`, read by the type's receive function.
+    /// Fails for an untyped statement, because only a type names a receive function.
     pub fn bind_binary_at(&mut self, index: NonZero<usize>, bytes: &[u8]) -> Result<()> {
         let Some(ty) = self.parameter_type(index)? else {
             return Err(crate::environment::unsupported(format!(
@@ -554,10 +544,8 @@ impl Statement {
         self.inner.bind_at(index, value).map_err(Into::into)
     }
 
-    /// The type that the typer gave the parameter `index`, or None for a
-    /// statement that the typer did not type. Fails for an index that the
-    /// statement does not have, with the SQLSTATE of PostgreSQL for a Bind
-    /// message with too many parameters.
+    /// The type of parameter `index`, or None for an untyped statement. Fails with PostgreSQL's
+    /// SQLSTATE for an index that the statement does not have.
     fn parameter_type(&self, index: NonZero<usize>) -> Result<Option<ast::DialectType>> {
         let Some(types) = self.inner.parameters().dialect_types() else {
             return Ok(None);

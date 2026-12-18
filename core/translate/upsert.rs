@@ -275,8 +275,7 @@ pub(super) fn resolve_upsert_target(
     let indexes: Vec<_> = resolver.with_schema(namespace.database_id, |s| {
         s.get_indices(namespace.id, table.name()).cloned().collect()
     });
-    // A partial index whose keys are the targets, but whose WHERE is not
-    // the WHERE of the target as written.
+    // A partial index whose keys match the target but whose WHERE differs as written.
     let mut partial_index_with_other_where = false;
     'indexes: for idx in indexes {
         if !idx.unique || idx.columns.len() != targets.len() {
@@ -924,7 +923,7 @@ pub(super) fn emit_upsert(
         DmlRowForm::UserFacing,
         resolver,
     )?;
-    // When a SET column stores an array of the engine, the generated columns are computed
+    // When a SET column is an engine array column, the generated columns are computed
     // again after ArrayEncode, below, and their NOT NULL checks wait for these values.
     let computes_generated_columns_after_encode = table
         .btree()
@@ -949,8 +948,8 @@ pub(super) fn emit_upsert(
             )?;
 
             // The generated columns were computed from the SET values. When a SET column
-            // stores an array of the engine, a read of the row can give other values, so
-            // compute them again from the encoded row, as a read of the row gives them.
+            // is an engine array column, a read of the row can give other values, so
+            // compute them again from the encoded row.
             if computes_generated_columns_after_encode {
                 let dml_ctx = DmlColumnContext::layout(
                     bt.columns(),

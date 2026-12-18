@@ -578,10 +578,8 @@ impl From<Text> for String {
     }
 }
 
-// Note: Struct values are serialized directly in VDBE instructions (MakeArray)
-// using the SQLite record format. No intermediate StructValue type is
-// needed: blobs are constructed from registers and extracted directly into
-// registers.
+// Struct values are serialized directly in VDBE instructions (MakeArray) in the SQLite
+// record format. No StructValue type is needed.
 
 /// Owned bytes stored by [`Value::Blob`].
 ///

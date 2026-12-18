@@ -7,10 +7,8 @@ pub enum NoConstantOptReason {
     /// so hoisting those register assignments is not safe.
     /// e.g. SELECT COALESCE(1, t.x, NULL) would overwrite 1 with NULL, which is invalid.
     RegisterReuse,
-    /// The value is encoded in place after this expression is evaluated, as
-    /// ArrayEncode encodes an array. If the expression were hoisted (evaluated
-    /// once before the loop), the second iteration would read the already
-    /// encoded value from the register and encode it again.
+    /// The value is encoded in place after evaluation, as ArrayEncode does. A hoisted
+    /// expression would be encoded again on the second iteration.
     EncodeInPlace,
     /// IN-list values are inserted into an ephemeral table in a loop.
     /// Each value reuses the same register, so hoisting would collapse
@@ -341,7 +339,7 @@ fn translate_expr_by_kind(
             crate::bail_parse_error!("DEFAULT is only valid in INSERT VALUES");
         }
         ast::Expr::Array { .. } => {
-            unreachable!("only a dialect that types writes Array, and its typer replaces it")
+            unreachable!("only a typed dialect writes Array, and its typer replaces it")
         }
     }
 }
@@ -609,8 +607,8 @@ fn translate_subquery_result_expr(
                 ));
             }
             if let Some(row_count_reg) = *row_count_reg {
-                // FIXME(pg-engine-errors): 21000 from this text;
-                // a Halt with a typed error replaces it.
+                // FIXME(pg-engine-errors): 21000 from this text. A Halt with a typed error
+                // replaces it.
                 program.emit_insn(Insn::HaltIfNull {
                     constraint_info: None,
                     target_reg: row_count_reg,
@@ -829,8 +827,7 @@ fn translate_cast_expr(
     if let (Some(tn), Some(cast_type_name)) = (type_name, &cast_type_name) {
         if tn.array_dimensions > 0 {
             crate::schema::check_array_element_type(cast_type_name)?;
-            // The element type is a STRICT type name such as `integer`: the
-            // elements are checked against it.
+            // The element type is a STRICT type name such as `integer`.
             let element_type_name = cast_type_name.clone();
             // emit_array_encode_as() reads the type of the elements from a
             // column. No code reads the name of this column.
@@ -866,11 +863,9 @@ fn translate_cast_expr(
     Ok(target_register)
 }
 
-/// Whether a CAST to `type_name` can fail for some value of its operand.
-/// The affinity cast of the engine never fails. The cast to an array checks
-/// each element, so it can fail. A new step of [translate_cast_expr] that
-/// can fail must also make this answer "can fail", or a plan that stops at
-/// the first matching row hides its error.
+/// Whether a CAST to `type_name` can fail. Only array casts can, because they check
+/// each element. Keep this in sync with [translate_cast_expr], or a plan that stops
+/// at the first matching row hides the error.
 pub(super) fn cast_can_fail(type_name: &ast::Type) -> bool {
     type_name.array_dimensions > 0
 }
@@ -1145,8 +1140,7 @@ fn translate_function_call_expr(
                 ScalarFunc::Cast => {
                     unreachable!("this is always ast::Expr::Cast")
                 }
-                // The arity check is done at bind time, and so is the
-                // refusal in refuse_removed_function_call.
+                // Arity and refuse_removed_function_call are checked at bind time.
                 ScalarFunc::Array => {
                     let elements_are_arrays =
                         array_constructor_of_arrays(referenced_tables, resolver, args);

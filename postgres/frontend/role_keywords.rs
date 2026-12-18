@@ -63,14 +63,12 @@ pub(crate) fn restore_in_stmt(stmt: &mut ast::Stmt) -> Result<()> {
             Ok(())
         }
         // The frontend refuses a role keyword in an index, because the
-        // keyword is not immutable. The frontend keeps the conditions of a
-        // policy as PostgreSQL text, which the PostgreSQL parser reads.
+        // keyword is not immutable. Policy conditions are PostgreSQL text, which our parser reads.
         ast::Stmt::CreateIndex { .. } | ast::Stmt::CreatePolicy { .. } => Ok(()),
         // The text of a function is PostgreSQL text, which the PostgreSQL
         // parser reads.
         ast::Stmt::CreateFunction { .. } => Ok(()),
-        // These definitions have no expression. The frontend stores a domain
-        // in its own catalog, so the schema of the engine has none.
+        // These have no expression. A domain lives in the frontend's own catalog.
         ast::Stmt::CreateVirtualTable { .. }
         | ast::Stmt::CreateDomain { .. }
         | ast::Stmt::CreateType { .. }

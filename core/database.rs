@@ -3878,7 +3878,6 @@ impl Database {
         f(schema)
     }
 
-    /// An empty schema for this database.
     pub(crate) fn new_schema(&self) -> Result<Schema> {
         self.dialect.new_schema()
     }

@@ -1,13 +1,11 @@
 //! The type information `Statement::get_column_type_info` reports for each result
-//! column. It is worked out while the statement is compiled, when the types
-//! of the result columns are known.
+//! column. Worked out at compile time, when the result column types are known.
 
 use crate::ast;
 
 use crate::statement::{ColumnTypeInfo, ColumnTypeKind};
 
-/// The type information of result columns whose types are `types`, the
-/// types that the typer of the statement gave them.
+/// The type information of result columns with typer types `types`.
 pub(super) fn typed_result_column_types(types: &[ast::ValueType]) -> Vec<Option<ColumnTypeInfo>> {
     types
         .iter()

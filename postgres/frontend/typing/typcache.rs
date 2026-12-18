@@ -1,7 +1,7 @@
 // Translated from PostgreSQL 18.4, src/backend/utils/cache/typcache.c, src/backend/utils/cache/lsyscache.c, src/backend/commands/indexcmds.c and src/backend/optimizer/path/indxpath.c. See licenses/postgres-license.md.
 
-//! The operators and the support functions that a type has by default: its
-//! default btree and hash operator classes (`lookup_type_cache`).
+//! Port of typcache.c and related code: a type's default operators and support functions,
+//! from its default btree and hash operator classes.
 
 use turso_ast::typed::{KeyNeed, KeyOrder, OperatorFamily, Strategy};
 use turso_ast::{FunctionId, OperatorId, TypeId, ValueType};
@@ -12,8 +12,7 @@ use crate::typing::error::{Error, Result};
 use crate::typing::oids::*;
 use crate::typing::typer::Typer;
 
-/// What `lookup_type_cache` finds for a type when every operator flag is
-/// set. A field is 0 when the type has no such operator or function.
+/// What `lookup_type_cache` finds with every operator flag set. 0 means none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct TypeCacheEntry {
     btree_opf: Oid,
@@ -27,42 +26,29 @@ pub(super) struct TypeCacheEntry {
     hash_proc: Oid,
 }
 
-/// The member of a btree operator family that a search on a key runs
-/// ([Typer::key_member]).
+/// The btree family member that an index search on a key runs ([Typer::key_member]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct KeyMember {
-    /// What the member tests, read as `key <strategy> other operand`.
+    /// Read as `key <strategy> other operand`.
     pub(crate) strategy: Strategy,
-    /// The operator family of the key.
     pub(crate) family: OperatorFamily,
-    /// The type of the key operand of the member (pg_amop.amoplefttype).
+    /// pg_amop.amoplefttype.
     pub(crate) key: TypeId,
-    /// The type of the other operand of the member (pg_amop.amoprighttype).
+    /// pg_amop.amoprighttype.
     pub(crate) probe: TypeId,
 }
 
-/// The hash support functions of the two operand types of an operator that
-/// a hash join can run ([Typer::hash_functions]). Two values that the
-/// operator calls equal get the same hash, each from the function of its
-/// own type.
+/// The hash functions of both operand types of a hash-joinable operator.
+/// Values that the operator calls equal get the same hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HashFunctions {
-    /// The function of the type of the left operand.
     pub(crate) left: FunctionId,
-    /// The function of the type of the right operand.
     pub(crate) right: FunctionId,
 }
 
 impl Typer {
-    /// The hash functions with which a hash join runs `operator` on a left
-    /// operand of type `left`, or None when a hash join cannot run the
-    /// operator (`op_hashjoinable` and `get_op_hash_functions`). The
-    /// operator must say that it can (pg_operator.oprcanhash). For the `=`
-    /// of arrays and of rows, which say so for every array and every row,
-    /// the type cache says whether the type of the operand can be hashed.
-    /// The functions are the support function 1 of a hash operator family
-    /// that has the operator as its `=` (pg_amop and pg_amproc), for the
-    /// type of each operand of the member.
+    /// The hash functions for a hash join on `operator`, or None when it cannot hash.
+    /// Port of `op_hashjoinable` and `get_op_hash_functions`.
     pub(crate) fn hash_functions(
         &self,
         operator: OperatorId,
@@ -70,13 +56,8 @@ impl Typer {
     ) -> Result<Option<HashFunctions>> {
         let hashjoinable = match operator.0 {
             ARRAY_EQ_OP | RECORD_EQ_OP => {
-                // FIXME(pg-composite): the type cache refuses a type that
-                // holds a composite type, because it cannot read the
-                // fields, and it says that no row type can be hashed. So
-                // the answer is None for such a type: the join tests each
-                // pair of rows. PostgreSQL hashes a row whose fields can
-                // all be hashed. This test goes away when the type cache
-                // reads the fields from pg_attribute.
+                // FIXME(pg-composite): the type cache cannot read a composite type's fields, so it
+                // refuses to hash it and the join compares each pair. Needs pg_attribute.
                 if self.holds_composite(left.0)? {
                     return Ok(None);
                 }
@@ -92,8 +73,7 @@ impl Typer {
         if !hashjoinable {
             return Ok(None);
         }
-        // The operator can be the `=` of more than one hash family. Any
-        // one serves, so the first that has both functions is taken.
+        // The operator can be `=` in several hash families. Take the first with both functions.
         for amop in self.catalog.amops_of_operator(operator.0) {
             if amop.amopmethod != HASH_AM_OID || amop.amopstrategy != HT_EQUAL_STRATEGY {
                 continue;
@@ -114,9 +94,7 @@ impl Typer {
         Ok(None)
     }
 
-    /// How values of `ty` are ordered and compared for equality when the
-    /// statement names no operator (`get_sort_group_operators` and the type
-    /// cache).
+    /// How values of `ty` are ordered and compared when the statement names no operator.
     pub(crate) fn key_order(&self, ty: ValueType, need: KeyNeed) -> Result<KeyOrder> {
         let argtype = ty.ty.id.0;
         let typentry = self.lookup_type_cache(argtype)?;
@@ -140,7 +118,6 @@ impl Typer {
             ));
         }
         if need == KeyNeed::RecursiveUnion && !oid_is_valid(typentry.hash_proc) {
-            // `generate_recursion_path`: "We only support hashing here".
             return Err(Error::new(
                 errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
                 "could not implement recursive UNION",
@@ -148,9 +125,7 @@ impl Typer {
             .with_detail("All column datatypes must be hashable."));
         }
         let some = |oid: Oid| oid_is_valid(oid).then_some(oid);
-        // The family gives an order only when the type has `<` and a
-        // comparison function in it. An array of a type with no order has
-        // the array family, and has no order.
+        // The family gives an order only when the type has `<` and a comparison function.
         let ordered = oid_is_valid(typentry.lt_opr) && oid_is_valid(typentry.cmp_proc);
         Ok(KeyOrder {
             family: some(typentry.btree_opf)
@@ -161,47 +136,28 @@ impl Typer {
             compare: some(typentry.cmp_proc).map(FunctionId),
             hash: some(typentry.hash_proc).map(FunctionId),
             collation: ty.collation,
-            // The frontend decides it from the comparison function: its
-            // tests compare the engine's order of the stored values with
-            // the order of the function, and the ports are not in this
-            // module.
+            // The frontend decides this from the comparison function.
             engine_order: false,
         })
     }
 
-    /// The member of the btree operator family of a key of type `key` that
-    /// a search on the key runs for `operator`, or None when a search cannot
-    /// run the operator (`match_opclause_to_indexcol` and
-    /// `match_saopclause_to_indexcol`). The family is the one of the default
-    /// btree operator class of the type, which is the class of each index
-    /// key of the type. `key_is_right` says that the key is the right
-    /// operand of the operator: the member is then the commutator of the
-    /// operator. The caller tests the collation of the key
-    /// (`IndexCollMatchesExprColl`).
-    ///
-    /// PostgreSQL then asks the planner support function of the function of
-    /// the operator (`get_index_clause_from_support`), which finds a search
-    /// for some operators that are no members, such as LIKE with a constant
-    /// prefix. That is not translated: the answer is None.
+    /// The btree member that an index search on a key of type `key` runs for `operator`,
+    /// or None. The caller checks the key's collation. Unlike PostgreSQL, it does not ask the
+    /// planner support function, so LIKE with a constant prefix gets None.
+    /// - `key_is_right`: the key is the right operand, so the member is the commutator.
     pub(crate) fn key_member(
         &self,
         operator: OperatorId,
         key: TypeId,
         key_is_right: bool,
     ) -> Result<Option<KeyMember>> {
-        // FIXME(pg-composite): the type cache refuses a type that holds a
-        // composite type, because it cannot read the fields. So
-        // [Self::key_order] refuses each index key of such a type, and no
-        // index has one. A search needs an index, so the answer is None: the
-        // statement reads each row and runs the operator. PostgreSQL makes a
-        // btree index on such a key and searches it. This test goes away
-        // when the type cache reads the fields from pg_attribute.
+        // FIXME(pg-composite): the type cache cannot read a composite type's fields, so no
+        // index has such a key and the statement scans. Needs pg_attribute.
         if self.holds_composite(key.0)? {
             return Ok(None);
         }
         let typentry = self.lookup_type_cache(key.0)?;
-        // As in key_order: the family gives an order only when the type has
-        // `<` and a comparison function in it.
+        // As in key_order.
         if !oid_is_valid(typentry.lt_opr) || !oid_is_valid(typentry.cmp_proc) {
             return Ok(None);
         }
@@ -223,18 +179,14 @@ impl Typer {
         }))
     }
 
-    /// The pg_amop row of the search operator `operator` in the btree
-    /// operator family `family` (`op_in_opfamily` and
-    /// `get_op_opfamily_properties`).
+    /// The pg_amop row of `operator` in the btree family `family`.
     fn btree_member(&self, operator: Oid, family: Oid) -> Option<AmopRow> {
         self.catalog
             .amop_by_operator(operator, AMOP_SEARCH, family)
             .filter(|amop| amop.amopmethod == BTREE_AM_OID)
     }
 
-    /// The operator of `family` that tests `strategy` between a left value
-    /// of type `left` and a right value of type `right`
-    /// (`get_opfamily_member`).
+    /// Port of `get_opfamily_member`.
     pub(crate) fn family_operator(
         &self,
         family: OperatorFamily,
@@ -253,8 +205,7 @@ impl Typer {
         oid_is_valid(operator).then_some(OperatorId(operator))
     }
 
-    /// The btree comparison function of `family` for a `left` value and a
-    /// `right` value (pg_amproc support function 1), if the family has one.
+    /// The btree comparison function of `family` for `left` and `right`, if any.
     pub(crate) fn family_compare(
         &self,
         family: OperatorFamily,
@@ -265,9 +216,7 @@ impl Typer {
         oid_is_valid(function).then_some(FunctionId(function))
     }
 
-    /// `get_sort_group_operators` with every operator asked for and none
-    /// required: the `<`, `=` and `>` operators of the type and whether the
-    /// type can be hashed.
+    /// Port of `get_sort_group_operators` with every operator asked for and none required.
     pub(super) fn get_sort_group_operators(
         &self,
         argtype: Oid,
@@ -300,8 +249,7 @@ impl Typer {
         Ok(typentry)
     }
 
-    /// `lookup_type_cache` with the flags of every operator and support
-    /// function that the typer reads.
+    /// Port of `lookup_type_cache` with every flag that the typer reads.
     pub(super) fn lookup_type_cache(&self, type_id: Oid) -> Result<TypeCacheEntry> {
         let typtup = self.type_row(type_id)?;
         if !typtup.typisdefined {
@@ -330,8 +278,7 @@ impl Typer {
         if !oid_is_valid(eq_opr) {
             eq_opr = hash_eq_opr;
         }
-        // The array and record operators work only when the element or the
-        // fields have the operator.
+        // Array and record operators work only when the elements or fields have them.
         if (eq_opr == ARRAY_EQ_OP && !self.array_element_entry(type_id, |e| e.eq_opr)?)
             || (eq_opr == RECORD_EQ_OP && !self.record_fields_have(type_id, false)?)
         {
@@ -369,8 +316,7 @@ impl Typer {
             cmp_proc = INVALID_OID;
         }
 
-        // The hash function is used only when the hash operator class has
-        // the same equality as the btree operator class.
+        // Use the hash function only when the hash class has the btree class's equality.
         let mut hash_proc = INVALID_OID;
         if oid_is_valid(hash_opf) && (!oid_is_valid(eq_opr) || eq_opr == hash_eq_opr) {
             hash_proc =
@@ -379,10 +325,7 @@ impl Typer {
         if hash_proc == F_HASH_ARRAY && !self.array_element_entry(type_id, |e| e.hash_proc)? {
             hash_proc = INVALID_OID;
         } else if hash_proc == F_HASH_RECORD {
-            // FIXME(pg-composite): record_fields_have_hashing reads the
-            // fields of a composite type from pg_attribute, and the record
-            // type itself has no hashing. The typer has no pg_attribute
-            // lookup, so no row type is hashed.
+            // FIXME(pg-composite): hashing a row type needs its fields from pg_attribute.
             hash_proc = INVALID_OID;
         } else if hash_proc == F_HASH_RANGE {
             let subtype = self.get_range_subtype(self.get_base_type(type_id)?);
@@ -411,8 +354,7 @@ impl Typer {
         })
     }
 
-    /// The family and the input type of the default operator class of
-    /// `type_id` for the access method `am_id`, or zeros.
+    /// The family and input type of `type_id`'s default operator class for `am_id`, or zeros.
     pub(super) fn default_opclass_family(&self, type_id: Oid, am_id: Oid) -> Result<(Oid, Oid)> {
         let opclass = self.get_default_opclass(type_id, am_id)?;
         if !oid_is_valid(opclass) {
@@ -425,9 +367,7 @@ impl Typer {
         Ok((row.opcfamily, row.opcintype))
     }
 
-    /// `ResolveOpClass` of `indexcmds.c` for a key that names no operator
-    /// class: the default btree operator class of `type_id`, the type of
-    /// a key column of an index. Fails with 42704 when the type has none.
+    /// Port of `ResolveOpClass` for an index key with no operator class. Fails with 42704.
     pub(crate) fn index_key_opclass(&self, type_id: Oid) -> Result<Oid> {
         let opclass = self.get_default_opclass(type_id, BTREE_AM_OID)?;
         if !oid_is_valid(opclass) {
@@ -445,16 +385,12 @@ impl Typer {
         Ok(opclass)
     }
 
-    /// `GetDefaultOpClass`: the default operator class of `type_id` for the
-    /// access method `am_id`, or 0. An operator class for a type that
-    /// `type_id` is binary-coercible to serves when no class is for the type
-    /// itself, and a class for a preferred type wins among those.
+    /// Port of `GetDefaultOpClass`. Returns 0 when there is none.
     fn get_default_opclass(&self, type_id: Oid, am_id: Oid) -> Result<Oid> {
         let mut result = INVALID_OID;
         let mut nexact = 0;
         let mut ncompatible = 0;
         let mut ncompatiblepreferred = 0;
-        // A domain uses the operator class of its base type.
         let type_id = self.get_base_type(type_id)?;
         let tcategory = self.type_category(type_id)?;
         for opclass in self.catalog.opclasses_of_method(am_id) {
@@ -492,8 +428,7 @@ impl Typer {
         Ok(INVALID_OID)
     }
 
-    /// `cache_array_element_properties`: whether the element type of the
-    /// array type `type_id` has the operator or function that `field` reads.
+    /// Port of `cache_array_element_properties`.
     fn array_element_entry(
         &self,
         type_id: Oid,
@@ -506,17 +441,14 @@ impl Typer {
         Ok(oid_is_valid(field(&self.lookup_type_cache(elem_type)?)))
     }
 
-    /// `cache_record_field_properties`: whether the fields of the row type
-    /// `type_id` all have equality, or a comparison function with `compare`.
+    /// Port of `cache_record_field_properties`.
     fn record_fields_have(&self, type_id: Oid, _compare: bool) -> Result<bool> {
         if type_id == RECORDOID {
-            // The fields of a record are known only when the statement runs.
+            // A record's fields are known only at run time.
             return Ok(true);
         }
         if self.holds_composite(type_id)? {
-            // FIXME(pg-composite): PostgreSQL reads the fields of the
-            // composite type from pg_attribute and asks the type cache for
-            // each field type. The typer has no pg_attribute lookup.
+            // FIXME(pg-composite): needs the composite type's fields from pg_attribute.
             return Err(Error::unsupported(format!(
                 "comparison of values of composite type {} is not supported",
                 self.format_type_be(type_id)?
@@ -525,9 +457,8 @@ impl Typer {
         Ok(false)
     }
 
-    /// Whether `type_id` is a composite type, a domain over one, or an array
-    /// of one of these. [Self::lookup_type_cache] refuses such a type
-    /// ([Self::record_fields_have]).
+    /// Whether `type_id` is a composite type, a domain over one, or an array of these.
+    /// [Self::lookup_type_cache] refuses such a type.
     fn holds_composite(&self, type_id: Oid) -> Result<bool> {
         let elem_type = self.get_base_element_type(type_id);
         if oid_is_valid(elem_type) {
@@ -538,8 +469,7 @@ impl Typer {
     }
 }
 
-/// The strategy of the number `strategy` of a btree operator family
-/// (pg_amop.amopstrategy).
+/// The strategy of a btree pg_amop.amopstrategy number.
 fn btree_strategy(strategy: i16) -> Strategy {
     match strategy {
         BT_LESS_STRATEGY => Strategy::Less,

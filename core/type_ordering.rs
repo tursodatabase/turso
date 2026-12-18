@@ -1,5 +1,5 @@
-//! The orders of arrays, which SQLite's comparison of the stored value cannot
-//! express. Every other type sorts and compares by its stored value.
+//! The orders of arrays, which a comparison of stored values cannot express. Every
+//! other type sorts by its stored value.
 //!
 //! B-trees, sorters and hash tables use these orders, so each one is total and
 //! never fails: every value has a place, including NULL and values that are

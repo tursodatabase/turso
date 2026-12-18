@@ -6,10 +6,8 @@
 //! the rows of its policies. The load of the schema state reads the rows and
 //! gives each table its policies.
 //!
-//! The stored table holds each value as a built-in row of a catalog holds
-//! it (see [`crate::catalog_columns::stored_table_sql`]). `polroles` is the
-//! text of an `oid[]` with the oids of the roles, and `{0}` for a policy
-//! that applies to `PUBLIC`. `polcmd` is the letter of the command.
+//! Stored values are in the text form of the built-in rows. `polroles` is an
+//! `oid[]`, `{0}` for `PUBLIC`. `polcmd` is the command letter.
 //!
 //! `polqual` and `polwithcheck` are of the type `pg_node_tree` in
 //! PostgreSQL: a form of the condition that only the server reads, and that
@@ -21,17 +19,10 @@
 //! | `rel` | the oid of the table of the policy                           |
 //! | `sql` | the condition as PostgreSQL SQL, as `CREATE POLICY` wrote it |
 //!
-//! `sql` names each column without its table. It names with its schema
-//! each function and each type that the search path of the statement found
-//! outside pg_catalog, and it names a relation by its oid. A load of the
-//! schema reads `sql` with the PostgreSQL parser, and each statement that
-//! applies the policy types the condition.
-// FIXME(pg-catalog): PostgreSQL stores the condition of a policy as the
-// typed expression tree that CREATE POLICY made (pg_policy.polqual holds
-// `{OPEXPR :opno 96 ...}` for `a = 1`), and reads that tree back. The tree
-// names each function, operator and type by its oid. Here the stored
-// condition is text, and each statement binds its names again. A stored
-// typed tree replaces the text.
+//! `sql` has unqualified columns, schema-qualified functions and types outside
+//! pg_catalog, and relation oids. Each statement that applies the policy types it.
+// FIXME(pg-catalog): PostgreSQL stores the typed expression tree, with oids. Here
+// the condition is text, and each statement binds it again.
 
 use serde::{Deserialize, Serialize};
 use turso_core::ast;
@@ -54,8 +45,7 @@ const ROLES_COLUMN: usize = 5;
 const USING_COLUMN: usize = 6;
 const CHECK_COLUMN: usize = 7;
 
-/// The stored form of a condition of a policy. A value with another key is
-/// not this form.
+/// The stored form of a policy condition.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredCondition {
@@ -220,9 +210,7 @@ pub(crate) fn emit_create_policy(
                 policy.name
             )));
         };
-        // The stored text names its functions and types with their
-        // schemas, which the tree of the statement does not. The session
-        // uses the tree that a later load of the schema reads, so the
+        // Use the tree that a later schema load reads, with qualified names, so the
         // policy does not change at a reopen.
         *expr = read_back;
         program.emit_insn(Insn::String8 {
@@ -253,9 +241,8 @@ pub(crate) fn emit_drop_policy(
 }
 
 /// PostgreSQL's text of the condition that `stored` holds, the value of
-/// `polqual` or `polwithcheck` of a policy, as pg_get_expr prints it in
-/// `mode`. None when `stored` is not the stored form of a condition. Fails
-/// with SQLSTATE 0A000 for a condition that the printer does not print.
+/// `polqual` or `polwithcheck` as pg_get_expr prints it. None when `stored` is
+/// not a stored condition. Fails with 0A000 when the printer cannot print it.
 pub(crate) fn stored_condition_text(
     conn: &turso_core::Connection,
     stored: &str,
@@ -271,20 +258,16 @@ pub(crate) fn stored_condition_text(
         });
     Some(match table {
         Some((namespace, table)) => condition_text(conn, namespace, &table, &sql, mode),
-        // FIXME(pg-ruleutils): PostgreSQL prints the node tree of the value,
-        // which stays valid after the table is dropped. The stored form
-        // names the columns of its table, so the value of a policy of a
-        // dropped table is refused.
+        // FIXME(pg-ruleutils): the stored form names the table's columns, so a policy of a
+        // dropped table cannot be printed. PostgreSQL prints its node tree.
         None => Err(crate::environment::unsupported(
             "pg_get_expr of a condition of a policy of a dropped table is not supported",
         )),
     })
 }
 
-/// PostgreSQL's text of the condition `sql` of a policy on `table`, a table
-/// of the schema `namespace`, as pg_get_expr prints it in `mode`. `sql` is
-/// the text that the catalog stores. The printer reads it as it is written,
-/// not in the form that the engine applies, which has no IN of a subquery.
+/// A policy condition as pg_get_expr prints it. `sql` is the stored text. It is
+/// printed as written, not in the engine's form, which has no IN subquery.
 pub(crate) fn condition_text(
     conn: &turso_core::Connection,
     namespace: turso_core::NamespaceId,
@@ -316,9 +299,7 @@ pub(crate) fn policy_roles(roles: Vec<RoleId>) -> Vec<RoleId> {
     }
 }
 
-/// `pg_policy.polroles`: the oids of `roles` as PostgreSQL prints an
-/// `oid[]`, which is the text that the input function of the type reads
-/// for a query of the catalog.
+/// `pg_policy.polroles`: the role oids as an `oid[]` literal.
 fn stored_roles(roles: &[RoleId]) -> String {
     let oids: Vec<String> = roles
         .iter()
@@ -327,9 +308,7 @@ fn stored_roles(roles: &[RoleId]) -> String {
     format!("{{{}}}", oids.join(","))
 }
 
-/// The roles of `text`, which [`stored_roles`] wrote. None when it is not
-/// that form: only this module writes the column, so this does not read
-/// the other forms that the input of an array accepts.
+/// Reads what [`stored_roles`] wrote. None for any other form.
 fn parse_roles(text: &str) -> Option<Vec<RoleId>> {
     text.strip_prefix('{')?
         .strip_suffix('}')?
@@ -342,8 +321,6 @@ fn parse_roles(text: &str) -> Option<Vec<RoleId>> {
         .collect()
 }
 
-/// The stored form of the condition of a policy on the table with the oid
-/// `table_oid`, which `CREATE POLICY` wrote as `sql`.
 fn stored_condition(table_oid: i64, sql: &str) -> String {
     serde_json::to_string(&StoredCondition {
         rel: table_oid,
@@ -353,10 +330,8 @@ fn stored_condition(table_oid: i64, sql: &str) -> String {
 }
 
 /// Reads back what [`stored_condition`] wrote: the oid of the table, the
-/// condition and its PostgreSQL SQL. None when it is not valid. The
-/// condition is the tree that the PostgreSQL parser reads from the SQL, in
-/// the form that the engine applies, with no types: each statement that
-/// applies the policy binds and types it.
+/// Reads what [`stored_condition`] wrote: table oid, untyped condition and its SQL.
+/// None when it is not valid.
 fn parse_stored_condition(text: &str) -> Option<(i64, ast::Expr, String)> {
     let stored: StoredCondition = serde_json::from_str(text).ok()?;
     let expr = turso_pg_parser::translator::PostgreSQLTranslator::new()
@@ -365,8 +340,7 @@ fn parse_stored_condition(text: &str) -> Option<(i64, ast::Expr, String)> {
     Some((stored.rel, expr, stored.sql))
 }
 
-/// `pg_policy.polcmd`: the letter of `command`, as PostgreSQL prints a
-/// `"char"`.
+/// `pg_policy.polcmd`.
 fn command_letter(command: ast::PolicyCommand) -> char {
     match command {
         ast::PolicyCommand::All => '*',
@@ -405,9 +379,7 @@ mod tests {
         ]
     }
 
-    /// The condition has an operator, a role keyword, a cast and a call of
-    /// a function that takes any number of arguments. The parser of the
-    /// engine reads none of them as PostgreSQL does.
+    /// The condition has syntax that the SQLite parser reads differently.
     #[test]
     fn a_row_reads_back_as_the_policy_that_was_written() {
         let sql = "x + 1 > 2 AND owner = CURRENT_USER AND x::text <> '{\"sql\":1}' AND GREATEST(x, 0) IN (1, 2)";
@@ -450,8 +422,7 @@ mod tests {
             row("{0}", Value::build_text("not json")),
             row("{0}", Value::build_text(r#"{"sql":"1"}"#)),
             row("{0}", Value::build_text(r#"{"rel":1,"sql":"x"}"#)),
-            // The form that an older version wrote: the condition as SQL of
-            // the engine, beside the PostgreSQL text.
+            // The older form: the condition as SQLite SQL, beside the PostgreSQL text.
             row(
                 "{0}",
                 Value::build_text(r#"{"rel":16384,"expr":"1","sql":"1"}"#),

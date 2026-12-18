@@ -99,9 +99,8 @@ impl NamespaceAcls {
     }
 }
 
-/// `LookupExplicitNamespace` for a statement that the frontend runs: the
-/// schema `name` of the main database, which the current role of `conn`
-/// must have USAGE on. With `missing_ok`, None when no schema has the name.
+/// The schema `name` of the main database, which the current role must have USAGE on.
+/// With `missing_ok`, None when it does not exist.
 pub(crate) fn lookup_explicit_namespace(
     conn: &Connection,
     name: &str,
@@ -302,8 +301,7 @@ pub(crate) fn role_has_namespace_privilege(
     role_has_privilege_in(schema_roles(schema), acls, namespace, role, privilege)
 }
 
-/// [role_has_namespace_privilege] over the roles `roles` and the stored
-/// lists `acls`, None when the database stores none.
+/// [role_has_namespace_privilege] over `roles` and `acls`. None when the database stores none.
 pub(crate) fn role_has_privilege_in(
     roles: &RoleCatalog,
     acls: Option<&NamespaceAcls>,
@@ -398,7 +396,7 @@ fn owner_and_acl(schema: &Schema, namespace: NamespaceId) -> (i64, Acl) {
     )
 }
 
-/// [owner_and_acl] from the stored lists `acls`.
+/// [owner_and_acl] from `acls`.
 fn owner_and_acl_in(acls: Option<&NamespaceAcls>, namespace: NamespaceId) -> (i64, Acl) {
     let stored = acls.and_then(|acls| acls.stored.get(&namespace));
     let (owner, acl) = match stored {
@@ -589,17 +587,15 @@ fn builtin_row(namespace: NamespaceId) -> Option<&'static PgNamespace> {
         .and_then(PgNamespace::by_oid)
 }
 
-/// Whose USAGE on a schema a lookup of a name with the schema needs
-/// (`GetUserId` of LookupExplicitNamespace).
+/// Whose USAGE on a schema a qualified name lookup needs.
 #[derive(Debug, Clone)]
 pub(crate) enum UsageCheck {
-    /// No role's: a lookup that belongs to no statement and no connection.
+    /// Nobody: a lookup outside any statement or connection.
     Nobody,
-    /// The role that the engine gives the statement, read at each lookup,
-    /// because the engine changes it while the statement compiles.
+    /// The statement's role, read at each lookup, because it can change while the statement
+    /// compiles.
     Statement(turso_core::UsageRole),
-    /// The current role of a connection, for a lookup while a statement
-    /// runs.
+    /// A connection's current role, for a lookup while a statement runs.
     Role(RoleId),
 }
 

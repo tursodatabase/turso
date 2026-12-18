@@ -27,8 +27,7 @@ fn emit_array_encode(
     emit_array_encode_as(program, reg, col, resolver, target)
 }
 
-/// [emit_array_encode] for elements of the type `col.ty_str`, building an
-/// array for `target`.
+/// [emit_array_encode] with `col.ty_str` as the element type, for `target`.
 pub(super) fn emit_array_encode_as(
     program: &mut ProgramBuilder,
     reg: usize,
@@ -80,8 +79,7 @@ pub(crate) fn emit_array_encode_columns(
 
         let reg = layout.to_register(start_reg, i);
 
-        // Encode array input (text or blob) into a record blob for storage.
-        // A plain type has no ENCODE; TypeCheck checks its values.
+        // Encode array input (text or blob) into a record blob. TypeCheck checks other types.
         if col.is_engine_array() {
             emit_array_encode(program, reg, col, resolver, table_name)?;
         }

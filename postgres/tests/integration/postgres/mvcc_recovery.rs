@@ -1,7 +1,5 @@
-//! An open of an MVCC database replays the logical log. The replay reads
-//! the stored tables of each transaction with the types and the schemas
-//! that the transactions of the log made. Each test leaves its statements
-//! in the log, opens the database again and reads the tables.
+//! Opening an MVCC database replays the logical log with the types and schemas that the
+//! log's transactions made. Each test leaves statements in the log, then reopens.
 
 use super::cross_schema_foreign_keys::{rows, switch_to_mvcc_journal_mode};
 use crate::common::TempDatabase;
@@ -65,8 +63,7 @@ fn recovery_reads_a_table_of_a_type_in_a_schema_of_the_log() {
     );
 }
 
-/// The schema of a transaction of the log has the table, also when a later
-/// transaction of the log drops the table again.
+/// A log transaction sees the table, also when a later one drops it.
 #[test]
 fn recovery_reads_a_table_of_a_type_that_the_log_drops_again() {
     check_reopen(
@@ -99,8 +96,7 @@ fn recovery_reads_a_table_of_a_type_that_the_log_drops_again() {
     );
 }
 
-/// The file has the types and a table of them. The log drops them, and
-/// gives the name of one of them to a new type.
+/// The log drops types of the file and reuses one name for a new type.
 #[test]
 fn recovery_drops_a_type_of_the_file() {
     check_reopen(
@@ -127,8 +123,7 @@ fn recovery_drops_a_type_of_the_file() {
     );
 }
 
-/// The log changes the labels of an enum of the file, and a later
-/// transaction of the log makes a table whose default is a new label.
+/// The log changes an enum's labels, then makes a table whose default is a new label.
 #[test]
 fn recovery_reads_the_labels_that_the_log_changes() {
     check_reopen(
@@ -159,12 +154,8 @@ fn recovery_reads_the_labels_that_the_log_changes() {
     );
 }
 
-/// The file has an index and a unique constraint on an enum column, and the
-/// log has more rows. The keys compare with enum_cmp before and after the
-/// reopen: a range gives the rows in the order of the labels, and the
-/// unique index refuses a label that it has. The label `meh` has an odd oid,
-/// because ALTER TYPE put it before `ok`, so its comparison reads the sort
-/// orders of the catalog that the open loads. The rows are PostgreSQL 18's.
+/// An enum index and unique constraint in the file, more rows in the log. Keys compare with
+/// enum_cmp before and after reopen. `meh` has an odd oid, so it reads the sort orders.
 #[test]
 fn recovery_reads_an_index_on_an_enum_column_of_the_file() {
     check_reopen(
@@ -186,8 +177,7 @@ fn recovery_reads_an_index_on_an_enum_column_of_the_file() {
     );
 }
 
-/// As above, with the enum, the index and each row only in the log: the
-/// replay of the log puts the keys in the order of enum_cmp.
+/// As above, with everything only in the log.
 #[test]
 fn recovery_reads_an_index_on_an_enum_column_of_the_log() {
     check_reopen(
@@ -237,8 +227,7 @@ const ENUM_INDEX_ERRORS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// DROP SCHEMA of a built-in schema writes a tombstone, and CREATE SCHEMA
-/// gives the name to a new row of pg_namespace.
+/// DROP SCHEMA of a built-in schema writes a tombstone, and CREATE SCHEMA makes a new row.
 #[test]
 fn recovery_reads_a_table_of_a_public_schema_that_the_log_makes_again() {
     check_reopen(
@@ -274,8 +263,7 @@ fn recovery_reads_a_table_of_a_type_of_the_same_transaction() {
     );
 }
 
-/// The database is in MVCC mode before the frontend makes its tables, so
-/// the tables of the types and of the schemas are also only in the log.
+/// MVCC is on before the frontend makes its tables, so the catalog tables are only in the log.
 #[test]
 fn recovery_reads_a_table_of_an_enum_when_the_catalog_tables_are_in_the_log() {
     let db = TempDatabase::builder().build();
@@ -301,10 +289,8 @@ fn recovery_reads_a_table_of_an_enum_when_the_catalog_tables_are_in_the_log() {
     assert_eq!(rows(&conn, "SELECT a::text FROM s.t"), "ok");
 }
 
-/// Runs `file`, puts it in the database file with a checkpoint, and runs
-/// `log`, which stays in the logical log. Then checks the rows of each
-/// query of `queries` and the SQLSTATE and the message of each statement
-/// of `errors`, before and after a reopen of the database.
+/// Runs `file` and checkpoints it, then runs `log`, which stays in the log. Checks `queries`
+/// and `errors` before and after a reopen.
 fn check_reopen(
     file: &[&str],
     log: &[&str],

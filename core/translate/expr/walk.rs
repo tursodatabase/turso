@@ -666,8 +666,8 @@ pub fn expr_is_volatile(expr: &ast::Expr, resolver: &Resolver<'_>) -> Result<boo
 
 /// Whether `func` is volatile: two calls of it with the same arguments within
 /// one statement can return different values, as for `random()`. A
-/// deterministic function, an aggregate, a window function and a date and
-/// time function are not volatile.
+/// deterministic function, an aggregate, a window function and a date/time function
+/// are not volatile.
 fn is_volatile_function(func: &Func) -> bool {
     is_nondeterministic_scalar_like_function(func)
         && !matches!(func, Func::Scalar(f) if f.is_date_time_function())
@@ -695,9 +695,8 @@ fn is_nondeterministic_scalar_like_function(func: &Func) -> bool {
     }
 }
 
-/// Returns true if this expression calls a function for which
-/// `matches_function` returns true, or has a typed node for which
-/// `matches_typed` returns true. `catalog` resolves the names.
+/// Returns true if this expression calls a function that `matches_function` accepts, or
+/// has a typed node that `matches_typed` accepts.
 pub(super) fn expr_contains_function(
     expr: &ast::Expr,
     catalog: &crate::translate::catalog::CatalogContext<'_>,

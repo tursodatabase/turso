@@ -709,8 +709,7 @@ impl WriteSql for Stmt {
                 s.text("RETURN")?;
                 body.write_sql(s, context)
             }
-            // The text is in the frontend's syntax, which only the dialect
-            // reads.
+            // The text is in the frontend's syntax.
             Self::DialectCatalog { sql } => s.text(sql),
             Self::DropFunction {
                 if_exists,

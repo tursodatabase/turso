@@ -89,7 +89,6 @@ pub struct SchemaLoad {
     /// Indexes and materialized views of the schema rows. They are built
     /// after the other schema rows, and None after that.
     unbuilt: Option<UnbuiltViewsAndIndexes>,
-    /// The connection that reads the schema.
     conn: Arc<Connection>,
 }
 
@@ -110,11 +109,9 @@ impl SchemaLoad {
         Ok(Schema::try_make_mut(&mut self.schema)?)
     }
 
-    /// Part of the workaround at [crate::dialect::StoredTable::Wait]:
-    /// builds the tables that were put aside, and the views and indexes put
-    /// aside with them. The PostgreSQL frontend calls it in a load step,
-    /// after it put its state in the schema.
-    // FIXME(pg-schema-load): deleted with [crate::dialect::StoredTable::Wait].
+    /// Builds the tables that waited for dialect state, with their views and indexes.
+    /// The dialect calls it in a load step, after it loaded its state.
+    // FIXME(pg-schema-load): goes with [crate::dialect::StoredTable::Wait].
     pub fn load_pending_tables(&mut self) -> Result<()> {
         if !self.schema.has_pending_tables() {
             return Ok(());
@@ -535,8 +532,7 @@ impl LoadStep for Sequences {
     }
 }
 
-/// Builds the materialized views and indexes that [`SchemaRows`] read. It
-/// has no statement of its own.
+/// Builds the materialized views and indexes that [`SchemaRows`] read. Runs no statement.
 pub(crate) struct ViewsAndIndexes {
     conn: Arc<Connection>,
 }
@@ -568,11 +564,8 @@ impl LoadStep for ViewsAndIndexes {
     }
 }
 
-/// Binds the expressions that the schema stores
-/// ([`Schema::bind_schema_expressions`]), for a dialect that binds them
-/// after the load steps of its catalog
-/// ([`crate::dialect::Dialect::binds_stored_expressions_after_load_steps`]).
-/// It is the last step, and it has no statement of its own.
+/// The last load step: binds the stored expressions, for a dialect that binds them after
+/// its catalog steps ([`crate::dialect::Dialect::binds_stored_expressions_after_load_steps`]).
 pub(crate) struct StoredExpressions {
     conn: Arc<Connection>,
 }

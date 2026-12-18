@@ -186,10 +186,8 @@ impl TempDatabaseBuilder {
     }
 }
 
-/// The rows of `stmt`, each value as the output function of the type of its
-/// column writes it (the text that a client of the server gets), or None
-/// for NULL. The embedded API returns the datum of each value, which is not
-/// text for a type such as an array, jsonb or aclitem[].
+/// The rows of `stmt` as the client of the server gets them (the type's output text), or
+/// None for NULL. The embedded API returns stored values, which differ for arrays or jsonb.
 #[allow(dead_code)]
 pub(crate) fn output_texts(stmt: &mut turso_pg::Statement) -> Vec<Vec<Option<String>>> {
     let types: Vec<turso_pg::TextType> = (0..stmt.num_columns())

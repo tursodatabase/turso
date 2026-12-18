@@ -709,8 +709,7 @@ fn primary_key_of_each_integer_type_is_the_rowid() {
     let db = TempDatabase::builder().build();
     let conn = db.connect_postgres();
     let index_count = || {
-        // The filter is in Rust because the engine statement cannot call
-        // a scalar function such as LIKE.
+        // Filtered in Rust because an engine statement cannot call LIKE.
         let rows = conn
             .inner()
             .prepare_engine_schema_statement(

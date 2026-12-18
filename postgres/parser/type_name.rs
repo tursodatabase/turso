@@ -1,5 +1,5 @@
-//! A type name written as text, such as the argument of `regtypein` or
-//! `to_regtype`, read with PostgreSQL's grammar (`typeStringToTypeName`).
+//! Reads a type name in text, such as the argument of `regtypein` or `to_regtype`, with
+//! PostgreSQL's grammar.
 
 use crate::ParseError;
 use pg_query::protobuf::{a_const, node::Node, Token, TypeName};
@@ -35,16 +35,14 @@ impl WrittenTypeName {
 /// Why [parse_type_name] did not read a type name.
 #[derive(Debug)]
 pub enum TypeNameError {
-    /// PostgreSQL's "invalid type name" for a text of only whitespace or a
-    /// name with `SETOF`. A caller that gives an `ErrorSaveContext` keeps
-    /// this error there.
+    /// PostgreSQL's "invalid type name", for whitespace only or `SETOF`. A caller with an
+    /// `ErrorSaveContext` keeps it there.
     Invalid(ParseError),
-    /// An error that PostgreSQL always raises, such as an error of the
-    /// grammar.
+    /// An error that PostgreSQL always raises, such as a grammar error.
     Hard(ParseError),
 }
 
-/// Reads `text` as a type name (`typeStringToTypeName` of PostgreSQL).
+/// Port of `typeStringToTypeName`.
 pub fn parse_type_name(text: &str) -> Result<WrittenTypeName, TypeNameError> {
     let invalid = || {
         ParseError::sqlstate(
@@ -73,8 +71,8 @@ pub fn parse_type_name(text: &str) -> Result<WrittenTypeName, TypeNameError> {
         return Err(TypeNameError::Invalid(invalid()));
     }
     if type_name.pct_type {
-        // FIXME(pg-type-name): LookupTypeName reads `table.column%TYPE` as
-        // the type of the column. The typer has no lookup of a column.
+        // FIXME(pg-type-name): `table.column%TYPE` names a column's type. The typer cannot look
+        // up a column.
         return Err(TypeNameError::Hard(ParseError::sqlstate(
             ERRCODE_FEATURE_NOT_SUPPORTED,
             "a type name with %TYPE is not supported here",
@@ -90,8 +88,7 @@ pub fn parse_type_name(text: &str) -> Result<WrittenTypeName, TypeNameError> {
     Ok(written)
 }
 
-/// The type name of the one cast of `SELECT CAST(NULL AS ...)`, or None when
-/// the statement is something else.
+/// The type name of the one cast of `SELECT CAST(NULL AS ...)`, or None.
 fn cast_type_name(parsed: &crate::ParseResult) -> Option<&TypeName> {
     let [statement] = parsed.protobuf.stmts.as_slice() else {
         return None;
@@ -139,7 +136,7 @@ fn names_pg_catalog(text: &str) -> bool {
         .is_some_and(|schema| schema.eq_ignore_ascii_case("pg_catalog"))
 }
 
-/// The parts of `type_name`, which the text `text` wrote.
+/// The parts of `type_name`, which `text` wrote.
 fn written_type_name(type_name: &TypeName, text: &str) -> Result<WrittenTypeName, ParseError> {
     let mut names: Vec<String> = type_name
         .names
@@ -149,7 +146,6 @@ fn written_type_name(type_name: &TypeName, text: &str) -> Result<WrittenTypeName
             other => unreachable!("the grammar gives a type name of strings, not {other:?}"),
         })
         .collect();
-    // DeconstructQualifiedName.
     let (catalog, schema, name) = match names.len() {
         1 => (None, None, names.remove(0)),
         2 => {
@@ -182,9 +178,8 @@ fn written_type_name(type_name: &TypeName, text: &str) -> Result<WrittenTypeName
             _ => None,
         })
         .collect::<Option<Vec<_>>>()
-        // FIXME(pg-type-name): typenameTypeMod also passes a modifier that is
-        // a string, a float or an identifier to the typmodin function of the
-        // type, as text. No built-in type takes one.
+        // FIXME(pg-type-name): PostgreSQL also passes a string, float or identifier modifier
+        // to the type's typmodin as text. No built-in type takes one.
         .ok_or_else(|| {
             ParseError::sqlstate(
                 ERRCODE_FEATURE_NOT_SUPPORTED,
@@ -268,8 +263,6 @@ mod tests {
         );
     }
 
-    /// The texts that PostgreSQL's grammar refuses, and the soft errors of
-    /// `typeStringToTypeName`.
     #[test]
     fn text_that_is_not_one_type_name_is_refused() {
         let error = |text: &str| match parse_type_name(text) {
@@ -294,7 +287,7 @@ mod tests {
             let expected = ("hard", format!("invalid type name \"{text}\""));
             assert_eq!(error(text), expected, "{text}");
         }
-        // The error of the grammar, as for a statement.
+        // A grammar error, as for a statement.
         let (kind, message) = error("int4 x");
         assert_eq!(kind, "hard");
         assert!(

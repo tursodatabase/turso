@@ -1,8 +1,7 @@
 use super::*;
 
-/// Evaluate an index expression in a DML context (INSERT/UPDATE/UPSERT) from
-/// the row's stored values in the registers that `row` gives for each column,
-/// and its rowid in `rowid_reg`.
+/// Evaluate an index expression in INSERT, UPDATE or UPSERT from the row's stored values
+/// (`row`) and its rowid (`rowid_reg`).
 pub(crate) fn emit_dml_expr_index_value<'a>(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -18,11 +17,8 @@ pub(crate) fn emit_dml_expr_index_value<'a>(
     })
 }
 
-/// Evaluate the WHERE clause `expr` of a partial index in a DML context, as
-/// [emit_dml_expr_index_value()] evaluates an index expression. `dest_reg` is
-/// set to 1 when the row belongs in the index, and to 0 when the clause is
-/// false or NULL. As in SQLite, the clause is coded as jumps, so an AND or OR
-/// does not run an operand that cannot change its result.
+/// Evaluate a partial index WHERE in a DML context. `dest_reg` gets 1 when the row
+/// belongs in the index, else 0. As in SQLite, AND and OR short-circuit.
 pub(crate) fn emit_dml_partial_index_where<'a>(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -43,8 +39,7 @@ pub(crate) fn emit_dml_partial_index_where<'a>(
     })
 }
 
-/// Runs `emit` with the columns of a schema expression reading the row in
-/// the registers that `row` gives for each column, and in `rowid_reg`.
+/// Runs `emit` with schema expression columns reading the row from `row` and `rowid_reg`.
 fn with_dml_row<'a>(
     program: &mut ProgramBuilder,
     resolver: &Resolver,

@@ -1,27 +1,8 @@
-//! The types that users make: the rows of `pg_type` and `pg_enum` that
-//! CREATE TYPE ... AS ENUM writes and DROP TYPE deletes.
-//!
-//! The rows are in the stored tables of the catalogs (see
-//! [`crate::catalog_table`]). The engine gives the frontend the source text
-//! of the statement ([`turso_core::DialectCatalog`]), and the frontend
-//! reads the statement again here, checks it, and emits the bytecode that
-//! writes the rows. [`TypeCatalog`] holds the same rows in memory, in the
-//! schema state of [`crate::schema_state`], so that the typer and the
-//! functions of the types find them. It is loaded from the stored rows,
-//! and each statement that writes rows changes it with a
-//! [`CatalogApply`], so a rollback undoes it with the rows.
-//!
-//! An enum is written as `DefineEnum` of PostgreSQL's `typecmds.c` writes
-//! it: the oid of the array type first, then the oid of the type, then an
-//! even oid for each label (`EnumValuesCreate` of `pg_enum.c`). The row of
-//! the type comes before the rows of the labels, and the row of the array
-//! type last.
-//!
-//! CREATE DOMAIN writes the rows of the domain and its array type as
-//! `DefineDomain` does, and a row of [`DOMAIN_CONSTRAINTS_TABLE`] for each
-//! NOT NULL and CHECK constraint, in the order of the statement. pg_constraint
-//! shows these rows. A CHECK constraint is stored as PostgreSQL text, which
-//! only the PostgreSQL parser reads ([`domain_constraints`]).
+//! User types: the `pg_type` and `pg_enum` rows that CREATE TYPE, CREATE DOMAIN
+//! and DROP TYPE write. The frontend parses the statement again, checks it and
+//! emits the bytecode that writes the rows. [`TypeCatalog`] keeps the same rows in
+//! memory for the typer. Each write changes it through a [`CatalogApply`], so a
+//! rollback undoes it. Oids are taken in the same order as in PostgreSQL.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -56,24 +37,20 @@ use crate::oids::emit_allocate_oid;
 use crate::schema_init::TableInit;
 use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state, SchemaState};
 
-/// `NAMEDATALEN - 1`: the most bytes of a name, and of an enum label.
+/// `NAMEDATALEN - 1`: the maximum bytes in a name or an enum label.
 const MAX_NAME_BYTES: usize = 63;
 
-/// The columns of pg_type that [`schema_state_types_query`] reads: all
-/// but the last three, which hold NULL for each type that a statement can
-/// make.
+/// The pg_type columns that [`schema_state_types_query`] reads. The last three
+/// are NULL for every user type.
 const STORED_TYPE_COLUMNS: usize = 29;
 
-/// The names of the [`STORED_TYPE_COLUMNS`] columns, in the order of the
-/// table.
 const STORED_TYPE_COLUMN_NAMES: &str = "oid, typname, typnamespace, typowner, typlen, \
     typbyval, typtype, typcategory, typispreferred, typisdefined, typdelim, typrelid, \
     typsubscript, typelem, typarray, typinput, typoutput, typreceive, typsend, typmodin, \
     typmodout, typanalyze, typalign, typstorage, typnotnull, typbasetype, typtypmod, \
     typndims, typcollation";
 
-/// The positions of the columns of pg_type and pg_enum that the code
-/// writes from registers. `oid` is at 0 in both.
+/// Column positions in pg_type and pg_enum. `oid` is at 0 in both.
 const TYPNAME_COLUMN: usize = 1;
 const TYPOWNER_COLUMN: usize = 3;
 const TYPRELID_COLUMN: usize = 11;
@@ -83,14 +60,10 @@ const ENUMTYPID_COLUMN: usize = 1;
 const ENUMSORTORDER_COLUMN: usize = 2;
 const ENUMLABEL_COLUMN: usize = 3;
 
-/// The table of the NOT NULL and CHECK constraints of domains: the rows of
-/// pg_constraint whose `contypid` is a domain. `contype` is `n` or `c`, and
-/// `consrc` is the text of the condition of a CHECK constraint (see
-/// [`turso_pg_parser::type_stmt::domain_check`]). The namespace of a
-/// constraint is the namespace of its domain.
-// FIXME(pg-catalog): pg_constraint is computed from the tables of the
-// engine, and holds no stored rows. A stored pg_constraint, with the
-// expression tree of each check in conbin, would replace this table.
+/// The NOT NULL (`n`) and CHECK (`c`) constraints of domains. `consrc` is the
+/// CHECK condition's text.
+// FIXME(pg-catalog): pg_constraint has no stored rows. A stored pg_constraint
+// with conbin would replace this table.
 pub(crate) const DOMAIN_CONSTRAINTS_TABLE: &str = "__turso_internal_pg_domain_constraints";
 
 pub(crate) const TABLE_INIT: TableInit = TableInit {
@@ -100,15 +73,13 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
          contype TEXT NOT NULL, consrc TEXT)"],
 };
 
-/// The positions of the columns of [`DOMAIN_CONSTRAINTS_TABLE`] that the
-/// code writes. `oid` is at 0.
+/// Column positions in [`DOMAIN_CONSTRAINTS_TABLE`]. `oid` is at 0.
 const CONTYPID_COLUMN: usize = 1;
 const CONNAME_COLUMN: usize = 2;
 const CONTYPE_COLUMN: usize = 3;
 const CONSRC_COLUMN: usize = 4;
 
-/// The query that reads the rows of [`DOMAIN_CONSTRAINTS_TABLE`] for the
-/// frontend's schema state, or None when the database does not have it.
+/// None when the database does not have the table.
 pub(crate) fn schema_state_domain_constraints_query(schema: &Schema) -> Option<String> {
     schema
         .has_table(NamespaceId::ROOT, DOMAIN_CONSTRAINTS_TABLE)
@@ -119,16 +90,14 @@ pub(crate) fn schema_state_domain_constraints_query(schema: &Schema) -> Option<S
         })
 }
 
-/// The query that reads the rows of pg_type for the frontend's schema
-/// state, or None when the database has no stored pg_type.
+/// None when the database has no stored pg_type.
 pub(crate) fn schema_state_types_query(schema: &Schema) -> Option<String> {
     schema
         .has_table(NamespaceId::ROOT, PgType::NAME)
         .then(|| format!("SELECT {STORED_TYPE_COLUMN_NAMES} FROM {}", PgType::NAME))
 }
 
-/// The query that reads the rows of pg_enum for the frontend's schema
-/// state, or None when the database has no stored pg_enum.
+/// None when the database has no stored pg_enum.
 pub(crate) fn schema_state_enums_query(schema: &Schema) -> Option<String> {
     schema.has_table(NamespaceId::ROOT, PgEnum::NAME).then(|| {
         format!(
@@ -138,33 +107,30 @@ pub(crate) fn schema_state_enums_query(schema: &Schema) -> Option<String> {
     })
 }
 
-/// The types of users of a database, with the labels of each enum.
+/// A database's user types, with each enum's labels.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TypeCatalog {
     by_oid: BTreeMap<Oid, StoredType>,
     oids_by_name: HashMap<(Oid, String), Oid>,
-    /// The row type of each relation that has one, by `typrelid`.
+    /// Row types by `typrelid`.
     oids_by_relation: HashMap<Oid, Oid>,
-    /// The labels of each enum, in the order of `enumsortorder`.
+    /// Each enum's labels, by `enumsortorder`.
     labels: HashMap<Oid, Vec<EnumLabel>>,
     /// The enum of each label oid.
     label_types: HashMap<Oid, Oid>,
-    /// The constraints of each domain, in the order of their names.
+    /// Each domain's constraints, by name.
     domain_constraints: HashMap<Oid, Vec<DomainConstraint>>,
 }
 
-/// A NOT NULL or CHECK constraint of a domain: a row of
-/// [`DOMAIN_CONSTRAINTS_TABLE`].
+/// A row of [`DOMAIN_CONSTRAINTS_TABLE`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DomainConstraint {
     pub(crate) oid: Oid,
     pub(crate) name: String,
-    /// The text of the condition of a CHECK constraint. None for the NOT
-    /// NULL constraint.
+    /// The CHECK condition's text. None for NOT NULL.
     pub(crate) check: Option<String>,
 }
 
-/// A row of pg_enum.
 #[derive(Debug, Clone, PartialEq)]
 struct EnumLabel {
     oid: Oid,
@@ -173,10 +139,7 @@ struct EnumLabel {
 }
 
 impl TypeCatalog {
-    /// The catalog of the rows that [`schema_state_types_query`],
-    /// [`schema_state_enums_query`] and
-    /// [`schema_state_domain_constraints_query`] read. Stored rows are input
-    /// from disk, so an invalid row is corruption.
+    /// Builds the catalog from the schema state queries. An invalid row is corruption.
     pub(crate) fn new(
         types: &[Vec<Value>],
         labels: &[Vec<Value>],
@@ -197,11 +160,8 @@ impl TypeCatalog {
         Ok(catalog)
     }
 
-    /// The catalog with the changes of `rows`: the rows of pg_type, of
-    /// pg_enum and of [`DOMAIN_CONSTRAINTS_TABLE`] that a transaction of the
-    /// logical log wrote or deleted, in the order of the transaction. A row
-    /// of another table changes nothing. The rows are input from disk, so
-    /// an invalid row is corruption.
+    /// Applies the type rows that a logical log transaction wrote or deleted, in
+    /// order. Rows of other tables are ignored. An invalid row is corruption.
     pub(crate) fn with_changed_rows(&self, rows: &[SchemaStateRow]) -> turso_core::Result<Self> {
         let mut types = self.by_oid.clone();
         let mut labels = BTreeMap::new();
@@ -223,7 +183,7 @@ impl TypeCatalog {
             let oid = Oid::try_from(row.rowid).map_err(|_| {
                 LimboError::Corrupt(format!("the logical log has an invalid row: {row:?}"))
             })?;
-            // The stored record has NULL for `oid`: the row id holds it.
+            // The stored record has NULL for `oid`, because the rowid holds it.
             let values = row.values.as_ref().map(|values| {
                 let mut values = values.clone();
                 if let Some(first) = values.first_mut() {
@@ -266,14 +226,13 @@ impl TypeCatalog {
         Ok(catalog)
     }
 
-    /// The constraints of the domain `domain`, in the order of their names.
+    /// Ordered by name.
     fn domain_constraints(&self, domain: Oid) -> &[DomainConstraint] {
         self.domain_constraints
             .get(&domain)
             .map_or(&[], Vec::as_slice)
     }
 
-    /// Each domain with its constraints.
     pub(crate) fn domains_with_constraints(
         &self,
     ) -> impl Iterator<Item = (&StoredType, &[DomainConstraint])> {
@@ -307,15 +266,12 @@ impl TypeCatalog {
         Ok(())
     }
 
-    /// The type of a user with the oid `oid`.
     pub(crate) fn by_oid(&self, oid: Oid) -> Option<&StoredType> {
         self.by_oid.get(&oid)
     }
 
-    /// Checks the row types against `classes`, the class rows of the same
-    /// database: each relation of a user that has a row type in PostgreSQL
-    /// has one here, and each row type is the type of such a relation. The
-    /// rows are input from disk, so a difference is corruption.
+    /// Checks that the row types match `classes`: one per relation that needs one,
+    /// and none for other relations. A difference is corruption.
     pub(crate) fn check_row_types(&self, classes: &ClassCatalog) -> turso_core::Result<()> {
         let relations: Vec<Oid> = classes
             .classes()
@@ -336,20 +292,16 @@ impl TypeCatalog {
         Ok(())
     }
 
-    /// The row type of the relation with the pg_class oid `relation`: the
-    /// type whose `typrelid` it is. An index and a sequence have none.
+    /// The row type of a pg_class oid. Indexes and sequences have none.
     fn row_type_of(&self, relation: Oid) -> Option<&StoredType> {
         self.oids_by_relation
             .get(&relation)
             .and_then(|oid| self.by_oid.get(oid))
     }
 
-    /// The names of the types of the schema with the pg_namespace oid
-    /// `namespace` that DROP TYPE drops: without the array types that a
-    /// type of the schema made, which go with that type, and without the
-    /// row types of relations, which go with their relations. The domains
-    /// come first, because a domain depends on its base type, which can be
-    /// a type of the same schema.
+    /// The types that DROP SCHEMA drops in `namespace`. Array types and row types are
+    /// left out, because they go with their owner. Domains come first, because a
+    /// domain depends on its base type.
     pub(crate) fn names_in_schema(&self, namespace: Oid) -> Vec<String> {
         let mut names: Vec<(bool, String)> = self
             .by_oid
@@ -366,20 +318,17 @@ impl TypeCatalog {
         names.into_iter().map(|(_, name)| name).collect()
     }
 
-    /// The type `name` of the schema with the pg_namespace oid `namespace`.
     pub(crate) fn by_name(&self, namespace: Oid, name: &str) -> Option<&StoredType> {
         self.oids_by_name
             .get(&(namespace, name.to_string()))
             .and_then(|oid| self.by_oid.get(oid))
     }
 
-    /// The labels of the enum `type_oid`, in the order of their sort
-    /// orders. Empty for an enum without labels.
+    /// Ordered by sort order.
     fn labels(&self, type_oid: Oid) -> &[EnumLabel] {
         self.labels.get(&type_oid).map_or(&[], Vec::as_slice)
     }
 
-    /// The enum that has the label with the pg_enum oid `oid`.
     fn type_of_label(&self, oid: Oid) -> Option<Oid> {
         self.label_types.get(&oid).copied()
     }
@@ -450,8 +399,6 @@ impl TypeCatalog {
     }
 }
 
-/// The constraint of a row read with
-/// [`schema_state_domain_constraints_query`], with the oid of its domain.
 fn domain_constraint_from_row(row: &[Value]) -> turso_core::Result<(Oid, DomainConstraint)> {
     let corrupt = || {
         LimboError::Corrupt(format!(
@@ -478,8 +425,6 @@ fn domain_constraint_from_row(row: &[Value]) -> turso_core::Result<(Oid, DomainC
     ))
 }
 
-/// The label of a row read with [`schema_state_enums_query`], with the oid
-/// of its enum.
 fn label_from_row(row: &[Value]) -> turso_core::Result<(Oid, EnumLabel)> {
     let corrupt = || LimboError::Corrupt(format!("{} has an invalid row: {row:?}", PgEnum::NAME));
     let [Value::Numeric(Numeric::Integer(oid)), Value::Numeric(Numeric::Integer(type_oid)), Value::Numeric(sort_order), Value::Text(label)] =
@@ -503,7 +448,7 @@ fn label_from_row(row: &[Value]) -> turso_core::Result<(Oid, EnumLabel)> {
     ))
 }
 
-/// A row of pg_type of a user: its first [`STORED_TYPE_COLUMNS`] columns.
+/// A user's pg_type row: its first [`STORED_TYPE_COLUMNS`] columns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StoredType {
     pub(crate) oid: Oid,
@@ -538,14 +483,12 @@ pub(crate) struct StoredType {
 }
 
 impl StoredType {
-    /// typlen, typbyval, typalign and typstorage, which a column of the
-    /// type copies into pg_attribute.
+    /// The values that a column of this type copies into pg_attribute.
     pub(crate) fn attribute_shape(&self) -> (i16, bool, char, char) {
         (self.typlen, self.typbyval, self.typalign, self.typstorage)
     }
 
-    /// The row of an enum before it has its oid and the oid of its array
-    /// type, as `DefineEnum` makes it.
+    /// An enum row without its oids yet, as `DefineEnum` makes it.
     fn new_enum(name: &str, namespace: Oid, owner: RoleId) -> Self {
         Self {
             oid: 0,
@@ -580,9 +523,8 @@ impl StoredType {
         }
     }
 
-    /// The row of a domain over `base` before it has its oid and the oid of
-    /// its array type, as `DefineDomain` makes it. `typmod` is the modifier
-    /// of the base type.
+    /// A domain row without its oids yet, as `DefineDomain` makes it. `typmod` is
+    /// the base type's modifier.
     fn new_domain(
         name: &str,
         namespace: Oid,
@@ -600,7 +542,6 @@ impl StoredType {
             typbyval: base.typbyval,
             typtype: 'd',
             typcategory: base.typcategory,
-            // A domain is never a preferred type.
             typispreferred: false,
             typisdefined: true,
             typdelim: base.typdelim,
@@ -625,8 +566,7 @@ impl StoredType {
         }
     }
 
-    /// The row of the built-in type `row`, as a base type of a domain reads
-    /// it.
+    /// A built-in type's row, read as a domain's base type.
     fn of_builtin(row: &PgType) -> Self {
         Self {
             oid: row.oid,
@@ -661,9 +601,7 @@ impl StoredType {
         }
     }
 
-    /// The row of the row type of a new relation before it has its oid, the
-    /// oid of its array type and the oid of the relation, as
-    /// `AddNewRelationType` of `heap.c` makes it.
+    /// A new relation's row type without its oids yet, as `AddNewRelationType` makes it.
     fn new_row_type(name: &str, namespace: Oid, owner: RoleId) -> Self {
         Self {
             oid: 0,
@@ -698,9 +636,7 @@ impl StoredType {
         }
     }
 
-    /// The row of the array type of `element` before it has its oid and
-    /// the oid of its element, as `DefineEnum` and `heap_create_with_catalog`
-    /// make it.
+    /// The array type of `element`, without its oids yet.
     fn new_array(element: &StoredType, name: String) -> Self {
         Self {
             oid: 0,
@@ -725,9 +661,7 @@ impl StoredType {
             typmodin: 0,
             typmodout: 0,
             typanalyze: builtin_proc("array_typanalyze"),
-            // An array of an element aligned on 4 bytes or less is aligned
-            // on 4 bytes, and an array of an element aligned on 8 bytes on 8
-            // bytes (`DefineEnum` and `DefineDomain`).
+            // Arrays align on 8 bytes when the element does, else on 4 bytes.
             typalign: if element.typalign == 'd' { 'd' } else { 'i' },
             typstorage: 'x',
             typnotnull: false,
@@ -738,13 +672,11 @@ impl StoredType {
         }
     }
 
-    /// The I/O functions of the type: `typinput`, `typoutput`,
-    /// `typreceive` and `typsend`.
+    /// `typinput`, `typoutput`, `typreceive` and `typsend`.
     pub(crate) fn io_functions(&self) -> [Oid; 4] {
         [self.typinput, self.typoutput, self.typreceive, self.typsend]
     }
 
-    /// The row as the typer reads it.
     pub(crate) fn type_row(&self) -> TypeRow {
         TypeRow {
             oid: self.oid,
@@ -776,8 +708,7 @@ impl StoredType {
         }
     }
 
-    /// The values of the row as the stored table holds them, in the order
-    /// of its columns. `oid` is NULL: the rowid holds it.
+    /// The row in stored table order. `oid` is NULL, because the rowid holds it.
     fn stored_values(&self) -> [Value; STORED_TYPE_COLUMNS] {
         let oid = |oid: Oid| Value::from_i64(i64::from(oid));
         let char = |c: char| Value::from_text(c.to_string());
@@ -786,7 +717,6 @@ impl StoredType {
             Value::Null,
             Value::from_text(self.typname.clone()),
             oid(self.typnamespace),
-            // pg_type holds the oid of the role, as pg_roles gives it.
             Value::from_i64(crate::catalog::role_oid(self.typowner)),
             Value::from_i64(i64::from(self.typlen)),
             bool(self.typbyval),
@@ -816,7 +746,6 @@ impl StoredType {
         ]
     }
 
-    /// The type of a row read with [`schema_state_types_query`].
     fn from_row(row: &[Value]) -> turso_core::Result<Self> {
         let corrupt =
             || LimboError::Corrupt(format!("{} has an invalid row: {row:?}", PgType::NAME));
@@ -886,9 +815,7 @@ impl StoredType {
     }
 }
 
-/// The oid of the function `name` of pg_catalog, which the rows of a type
-/// name as its I/O functions. `DefineEnum` names them by their `F_`
-/// constants, which are these oids.
+/// The oid of a pg_catalog function that a type row names as an I/O function.
 fn builtin_proc(name: &str) -> Oid {
     let mut functions = PG_PROC.iter().filter(|function| {
         function.pronamespace == PG_CATALOG_NAMESPACE && function.proname == name
@@ -903,8 +830,7 @@ fn builtin_proc(name: &str) -> Oid {
     function.oid
 }
 
-/// `makeArrayTypeName`: the name of the array type of the type `name`, an
-/// underscore and as much of the name as fits in a name.
+/// Port of `makeArrayTypeName`: an underscore and as much of `name` as fits.
 fn array_type_name(name: &str) -> String {
     let mut end = name.len().min(MAX_NAME_BYTES - 1);
     while !name.is_char_boundary(end) {
@@ -913,9 +839,7 @@ fn array_type_name(name: &str) -> String {
     format!("_{}", &name[..end])
 }
 
-/// Emits the bytecode of a statement about a type of a user: `sql` is its
-/// source text, which the frontend accepted with
-/// [`turso_pg_parser::type_stmt::try_extract_type_statement`].
+/// Emits the bytecode of a user type statement. `sql` is the source text.
 pub(crate) fn emit_type_statement(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
@@ -973,7 +897,7 @@ pub(crate) fn emit_type_statement(
     }
 }
 
-/// `DefineEnum`.
+/// Port of `DefineEnum`.
 fn emit_create_enum(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
@@ -1047,11 +971,8 @@ fn emit_create_enum(
     Ok(())
 }
 
-/// Fails when `namespace` has a type named `type_name`, or a type with the
-/// name of its array type (`TypeCreate`, `heap_create_with_catalog`,
-/// `RenameTypeInternal` and `makeArrayTypeName`). Returns the name of the
-/// array type. `kind` names the new object in the message of a refusal, and
-/// `hint` is the HINT that PostgreSQL gives when a type has the name.
+/// Fails when `namespace` has a type named `type_name` or its array name.
+/// Returns the array name. `kind` and `hint` are for the error.
 fn check_new_type_name(
     state: &SchemaState,
     namespace: NamespaceId,
@@ -1062,10 +983,8 @@ fn check_new_type_name(
     let typnamespace = pg_namespace_oid(namespace);
     if let Some(stored) = state.types.by_name(typnamespace, type_name) {
         if is_array_of_its_element(state, stored) {
-            // FIXME(pg-user-types): PostgreSQL gives the array type another
-            // name (`moveArrayTypeName`, through `RenameTypeInternal`) and
-            // makes the new object. A statement that renames the row of the
-            // array type would replace this refusal.
+            // FIXME(pg-user-types): PostgreSQL renames the old array type
+            // (`moveArrayTypeName`). Renaming its row would replace this refusal.
             return Err(sqlstate_error(
                 ERRCODE_FEATURE_NOT_SUPPORTED,
                 format!("{kind} with the name of the array type \"{type_name}\" is not supported"),
@@ -1081,10 +1000,8 @@ fn check_new_type_name(
     }
     let array_name = array_type_name(type_name);
     if state.types.by_name(typnamespace, &array_name).is_some() {
-        // FIXME(pg-user-types): `makeArrayTypeName` adds an underscore and
-        // a number to the name, as `_mood_1` and then `_mood_2`, when a type
-        // has the name `_mood`. A port of that loop would replace this
-        // refusal.
+        // FIXME(pg-user-types): `makeArrayTypeName` tries `_mood_1`, `_mood_2` and so on
+        // when `_mood` is taken.
         return Err(sqlstate_error(
             ERRCODE_FEATURE_NOT_SUPPORTED,
             format!(
@@ -1096,13 +1013,11 @@ fn check_new_type_name(
     Ok(array_name)
 }
 
-/// The `enumsortorder` of the label at `position` of CREATE TYPE.
 fn sort_order(position: usize) -> f32 {
     (position + 1) as f32
 }
 
-/// The error with SQLSTATE `code`, and the DETAIL and HINT that PostgreSQL
-/// gives with it.
+/// An error with PostgreSQL's DETAIL and HINT.
 fn dialect_error(
     code: &'static str,
     message: String,
@@ -1117,14 +1032,10 @@ fn dialect_error(
     }))
 }
 
-/// The HINT of PostgreSQL for a new relation with the name of a type
-/// (`heap_create_with_catalog`).
 const RELATION_TYPE_NAME_HINT: &str = "A relation has an associated type of the same name, \
      so you must use a name that doesn't conflict with any existing type.";
 
-/// Whether PostgreSQL makes a row type for a relation of kind `kind`
-/// (`heap_create_with_catalog`): it does for each relation but an index and
-/// a sequence.
+/// Every relation but an index or a sequence has a row type.
 fn has_row_type(kind: RelationKind) -> bool {
     match kind {
         RelationKind::Table | RelationKind::View | RelationKind::MaterializedView => true,
@@ -1132,11 +1043,8 @@ fn has_row_type(kind: RelationKind) -> bool {
     }
 }
 
-/// The part of `heap_create_with_catalog` that makes the row type of the
-/// new relation `name` of `namespace` and the array type of that type. It
-/// takes the oid of the array type and then the oid of the row type, after
-/// the oid of the relation, which `relation_oid_reg` holds. Nothing is
-/// written for a relation of a kind that has no row type.
+/// Writes the row type of a new relation and its array type, as
+/// `heap_create_with_catalog` does. Writes nothing when the kind has no row type.
 pub(crate) fn emit_new_row_type(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
@@ -1190,9 +1098,7 @@ pub(crate) fn emit_new_row_type(
     Ok(())
 }
 
-/// Deletes the row type of the relation with the pg_class oid `relation`
-/// and its array type, which go away with the relation. Nothing is deleted
-/// for a relation that has no row type.
+/// Deletes a relation's row type and its array type, if it has one.
 pub(crate) fn emit_drop_row_type(
     program: &mut ProgramBuilder,
     schema: &Schema,
@@ -1210,10 +1116,7 @@ pub(crate) fn emit_drop_row_type(
     Ok(())
 }
 
-/// `RenameTypeInternal` for the row type of the relation with the pg_class
-/// oid `relation`, which a statement renames to `new_name`: the row type
-/// takes the name of the relation, and its array type the name that
-/// `makeArrayTypeName` gives for it.
+/// Renames a relation's row type and its array type with the relation.
 pub(crate) fn emit_rename_row_type(
     program: &mut ProgramBuilder,
     schema: &Schema,
@@ -1255,9 +1158,7 @@ pub(crate) fn emit_rename_row_type(
     Ok(())
 }
 
-/// `AlterTypeOwnerInternal` for the row type of the relation with the
-/// pg_class oid `relation`, whose owner a statement changes to `owner`: the
-/// row type and its array type have the owner of the relation.
+/// Gives a relation's row type and its array type the relation's new owner.
 pub(crate) fn emit_row_type_owner(
     program: &mut ProgramBuilder,
     schema: &Schema,
@@ -1291,13 +1192,9 @@ pub(crate) fn emit_row_type_owner(
     Ok(())
 }
 
-/// Whether `row`, a stored row of pg_type, is the row type of a relation
-/// that the schema does not have yet, or the array type of that type.
-/// CREATE TABLE AS writes the catalog rows of its table before it runs its
-/// query, and a scan of that query must not return them: in PostgreSQL a
-/// scan does not see the rows that its own command wrote. pg_class leaves
-/// out the row of such a relation in the same way
-/// ([`crate::classes::ClassCatalog::rows`]).
+/// Whether `row` is the row type, or its array, of a relation that the schema
+/// does not have yet. CREATE TABLE AS writes these before its query runs, and the
+/// query must not see them.
 pub(crate) fn is_type_of_unpublished_relation(schema: &Schema, row: &[Value]) -> bool {
     let Some(state) = schema_state(schema) else {
         return false;
@@ -1316,15 +1213,13 @@ pub(crate) fn is_type_of_unpublished_relation(schema: &Schema, row: &[Value]) ->
     relation != 0 && !state.classes.schema_has(schema, i64::from(relation))
 }
 
-/// The row type of the relation with the pg_class oid `relation`, see
-/// [`TypeCatalog::row_type_of`].
+/// See [`TypeCatalog::row_type_of`].
 pub(crate) fn row_type_of(schema: &Schema, relation: i64) -> Option<&StoredType> {
     let relation = Oid::try_from(relation).ok()?;
     schema_state(schema)?.types.row_type_of(relation)
 }
 
-/// Whether `stored` is the array type of a type of a user, which CREATE
-/// TYPE made with it.
+/// Whether `stored` is the array type that CREATE TYPE made with a user type.
 fn is_array_of_its_element(state: &SchemaState, stored: &StoredType) -> bool {
     stored.typelem != 0
         && state
@@ -1333,8 +1228,7 @@ fn is_array_of_its_element(state: &SchemaState, stored: &StoredType) -> bool {
             .is_some_and(|element| element.typarray == stored.oid)
 }
 
-/// Emits a row of pg_type with the values of `stored` and the oid in
-/// `oid_reg`. The caller writes the oids of other types and inserts it.
+/// Emits a pg_type row. The caller fills in the other type oids and inserts it.
 fn emit_type_row(
     program: &mut ProgramBuilder,
     writer: &CatalogWriter,
@@ -1359,9 +1253,8 @@ fn emit_type_row(
     row
 }
 
-/// `GetNewOid` in the loop of `EnumValuesCreate`, which takes oids until
-/// it gets an even one. An even oid lets `enum_cmp` compare two labels
-/// that were made in order by their oids.
+/// Takes oids until one is even, as `EnumValuesCreate` does. Even oids let
+/// `enum_cmp` compare labels by oid.
 fn emit_allocate_even_oid(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
@@ -1390,12 +1283,11 @@ fn open_writer<C: CatalogTable>(
     })
 }
 
-/// The oid of the pg_namespace row of `namespace`.
 fn pg_namespace_oid(namespace: NamespaceId) -> Oid {
     Oid::try_from(namespace_oid(namespace)).expect("the oid of a schema is an oid")
 }
 
-/// `DefineDomain`: CREATE DOMAIN.
+/// Port of `DefineDomain`.
 #[expect(clippy::too_many_arguments)]
 fn emit_create_domain(
     program: &mut ProgramBuilder,
@@ -1435,12 +1327,8 @@ fn emit_create_domain(
             ))
         }
     }
-    // FIXME(pg-domains): PostgreSQL accepts a domain over a domain, an
-    // array, a composite type or a range. The checks of a domain over a
-    // domain run the checks of the base domain first, an array of a domain
-    // checks each element (ArrayCoerceExpr over CoerceToDomain), and the
-    // engine has no rows of composite types and no range types. Code for
-    // each would replace these refusals.
+    // FIXME(pg-domains): PostgreSQL accepts a domain over a domain, an array, a
+    // composite type or a range. Each needs its own code here.
     let refused_base = match base_row.typtype {
         'd' => Some("another domain"),
         'c' => Some("a composite type"),
@@ -1456,18 +1344,14 @@ fn emit_create_domain(
         ));
     }
     if collate {
-        // FIXME(pg-domains): a domain with its own collation gives it to
-        // each value of the domain. The typer reads the collation of a type
-        // from typcollation, which this would set. A test of the collation
-        // of the values of such a domain would replace this refusal.
+        // FIXME(pg-domains): a domain collation needs typcollation, which the typer reads.
         return Err(sqlstate_error(
             ERRCODE_FEATURE_NOT_SUPPORTED,
             "CREATE DOMAIN with COLLATE is not supported",
             None,
         ));
     }
-    // The first loop of DefineDomain, over the elements in the order of the
-    // statement.
+    // The first loop of DefineDomain.
     let mut saw_default = false;
     let mut null_defined = false;
     let mut not_null = false;
@@ -1523,11 +1407,8 @@ fn emit_create_domain(
         }
     }
     if saw_default {
-        // FIXME(pg-domains): PostgreSQL stores the default in
-        // pg_type.typdefaultbin, and a column of the domain with no DEFAULT
-        // of its own takes it (build_column_default). The engine asks no
-        // dialect for the default of a type. A hook that gives it would
-        // replace this refusal.
+        // FIXME(pg-domains): the engine cannot ask the dialect for a type's default, so
+        // a column of the domain could not use it.
         return Err(sqlstate_error(
             ERRCODE_FEATURE_NOT_SUPPORTED,
             "CREATE DOMAIN with DEFAULT is not supported",
@@ -1543,8 +1424,7 @@ fn emit_create_domain(
         base_typmod,
         not_null,
     );
-    // The second loop of DefineDomain: domainAddNotNullConstraint and
-    // domainAddCheckConstraint, in the order of the statement.
+    // The second loop of DefineDomain: the constraints, in statement order.
     let constraint_names = std::cell::OnceCell::new();
     let mut constraints: Vec<DomainConstraint> = Vec::new();
     for element in elements {
@@ -1568,8 +1448,7 @@ fn emit_create_domain(
                 }
                 written.clone()
             }
-            // ChooseConstraintName: a name that no constraint of the
-            // schema has.
+            // ChooseConstraintName: a name that no constraint of the schema has.
             None => turso_pg_parser::translator::available_object_name(
                 domain_name,
                 None,
@@ -1674,10 +1553,8 @@ fn conflicting_null_constraints() -> LimboError {
     )
 }
 
-/// The text `condition` of a CHECK constraint of a domain, with the schema
-/// before each type name that the search path of the session finds outside
-/// pg_catalog, as the stored text of a table has it
-/// ([`qualify_stored_type_names`]).
+/// The domain CHECK text with schema-qualified type names, like stored table
+/// text ([`qualify_stored_type_names`]).
 fn qualified_domain_check(conn: &Connection, condition: &str) -> turso_core::Result<String> {
     let sql = format!("SELECT {condition}");
     let parse_result = turso_pg_parser::parse(&sql).map_err(sql_parse_error)?;
@@ -1690,10 +1567,8 @@ fn qualified_domain_check(conn: &Connection, condition: &str) -> turso_core::Res
         .to_string())
 }
 
-/// [`turso_core::dialect::DialectTyper::domain_constraints`] for the
-/// PostgreSQL frontend: the constraints of the domain `domain` of `types`.
-/// The checks are in the order of their names, as the type cache of
-/// PostgreSQL sorts them (load_domaintype_info).
+/// The domain's constraints for the typer. Checks are sorted by name, as in
+/// PostgreSQL's type cache.
 pub(crate) fn domain_constraints(
     types: &TypeCatalog,
     domain: Oid,
@@ -1711,12 +1586,8 @@ pub(crate) fn domain_constraints(
             .is_none_or(|base| base.typtype != 'd'),
         "CREATE DOMAIN refuses a domain over a domain"
     );
-    // FIXME(pg-catalog): PostgreSQL stores a check as an expression tree
-    // that names each function and type by its oid (pg_constraint.conbin).
-    // Here each statement reads the text again, and the binder resolves the
-    // names again: a function or a type of a user has its schema in the
-    // text, and a built-in one is in pg_catalog, which the search path
-    // searches first. A stored expression tree would replace the text.
+    // FIXME(pg-catalog): PostgreSQL stores a check as a tree with oids. Here each
+    // statement parses the text and binds the names again.
     let checks = types
         .domain_constraints(domain)
         .iter()
@@ -1736,16 +1607,13 @@ pub(crate) fn domain_constraints(
     })
 }
 
-/// The constraints of the built-in domain `domain`, a domain of
-/// information_schema.
+/// The constraints of a built-in information_schema domain.
 fn builtin_domain_constraints(
     domain: &PgType,
 ) -> turso_core::Result<turso_core::dialect::DomainConstraints> {
     assert_eq!(domain.typtype, 'd', "a CoerceToDomain node names a domain");
-    // FIXME(pg-catalog): the built-in pg_constraint holds the CHECK of a
-    // built-in domain (cardinal_number, yes_or_no) as a node tree in conbin,
-    // which nothing here reads. A reader of conbin would replace this
-    // refusal.
+    // FIXME(pg-catalog): built-in domain CHECKs are only in conbin, which nothing
+    // here reads.
     if turso_pg_catalog::PG_CONSTRAINT
         .iter()
         .any(|constraint| constraint.contypid == domain.oid)
@@ -1761,9 +1629,7 @@ fn builtin_domain_constraints(
     })
 }
 
-/// The condition `condition` of a CHECK constraint of the domain `domain`,
-/// not bound, with each `VALUE` as the value that the domain checks
-/// (CoerceToDomainValue, of the base type with its modifier).
+/// The unbound CHECK condition, with `VALUE` typed as the domain's base type.
 pub(crate) fn domain_check_expr(
     condition: &str,
     domain: &StoredType,
@@ -1786,9 +1652,7 @@ pub(crate) fn domain_check_expr(
     Ok(expr)
 }
 
-/// `RemoveObjects` for DROP TYPE: looks each type up, checks that the
-/// current role owns it and that nothing depends on it, and emits the
-/// bytecode that deletes its rows.
+/// DROP TYPE: checks each type's owner and dependents, then deletes its rows.
 fn emit_drop_types(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
@@ -1843,8 +1707,7 @@ fn emit_drop_types(
             ));
         }
         if stored.typrelid != 0 {
-            // The row type is a part of its relation (an internal
-            // dependency in pg_depend), so only the relation drops it.
+            // A row type belongs to its relation, so only the relation can drop it.
             let relation = relation_description(ctx.connection, state, stored.typrelid)?;
             return Err(dialect_error(
                 ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
@@ -1880,9 +1743,7 @@ fn emit_drop_types(
         false => None,
     };
     for stored in dropped {
-        // `RemoveTypeById` deletes the rows of the labels with the type, and
-        // the drop of the dependent objects deletes the constraints of a
-        // domain.
+        // Labels and domain constraints go with the type.
         for label in state.types.labels(stored.oid) {
             let row = emit_seek(program, &enums, label.oid);
             enums.delete(program, &row);
@@ -1903,7 +1764,7 @@ fn emit_drop_types(
     Ok(())
 }
 
-/// `AlterEnum` with `AddEnumLabel` of `pg_enum.c`: ALTER TYPE ... ADD VALUE.
+/// ALTER TYPE ... ADD VALUE.
 fn emit_add_enum_value(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
@@ -1917,18 +1778,15 @@ fn emit_add_enum_value(
     check_label_length(label)?;
     let labels = state.types.labels(stored.oid);
     if labels.iter().any(|existing| existing.label == label) {
-        // FIXME(pg-notice): PostgreSQL sends the NOTICE `enum label "x"
-        // already exists, skipping`. The frontend sends no notices yet.
+        // FIXME(pg-notice): PostgreSQL sends a "skipping" NOTICE. The frontend sends no notices.
         if if_not_exists {
             return Ok(());
         }
         return Err(label_exists(label));
     }
     let sort_order = new_label_sort_order(labels, neighbor)?;
-    // The new oid is larger than the oid of each label, so it sorts in
-    // the right place by its oid unless an even label sorts after it. Then
-    // `AddEnumLabel` takes an odd oid, which makes enum_cmp compare by
-    // the sort orders.
+    // The new oid is the largest, so it sorts right unless an even label sorts after
+    // it. Then it gets an odd oid, and enum_cmp compares by sort order.
     let misorders = labels
         .iter()
         .any(|existing| existing.oid & 1 == 0 && existing.sort_order >= sort_order);
@@ -1961,24 +1819,10 @@ fn emit_add_enum_value(
     Ok(())
 }
 
-/// Workaround for the catalog that the comparison of the keys of a stored
-/// index reads. Fails when a column of the enum `stored`, or of a domain
-/// over it, is a key of an index. ALTER TYPE ... ADD VALUE calls it when the
-/// new label gets an odd oid (`new_label_is_odd`) or the type has a label
-/// with an odd oid.
-///
-/// enum_cmp compares two even oids as numbers, and reads the sort orders of
-/// the catalog when one oid is odd. The comparison code of an index key
-/// holds the catalog of the schema that built it, and the MVCC store keeps
-/// keys with that code after the schema changes. Such a key would not find
-/// the new label, and the comparison of the store cannot fail
-/// ([crate::typer::comparison_cannot_fail]). With this check, the labels of
-/// a type that has an odd label do not change while an index has a key of
-/// the type, and each other type with such an index has only even labels.
-// FIXME(pg-opfamily): PostgreSQL adds the label, and its type cache reads
-// pg_enum again when a comparison does not find a label
-// (compare_values_of_enum). An index whose comparison can fail and reads
-// the catalog of its statement would replace this refusal.
+/// Workaround: fails when an index key has this enum's type, or a domain over it.
+/// An odd label makes enum_cmp read the catalog, and an MVCC index keeps the old
+/// catalog. Its comparisons cannot fail, so they must not meet a new label.
+// FIXME(pg-opfamily): PostgreSQL reloads pg_enum when a label is not found.
 fn check_no_index_key_of_enum(
     ctx: &CmdContext<'_>,
     state: &SchemaState,
@@ -2032,8 +1876,7 @@ fn check_no_index_key_of_enum(
     Ok(())
 }
 
-/// `GetNewOid` in a loop that takes oids until it gets an odd one when
-/// `odd`, else an even one.
+/// Takes oids until one is odd when `odd`, else even.
 fn emit_allocate_oid_of_parity(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
@@ -2062,16 +1905,14 @@ fn emit_allocate_oid_of_parity(
             jump_if_null: false,
         });
     }
-    // The counter gives each oid once, so the next oid has the other
-    // parity.
+    // The counter gives each oid once, so the next one has the other parity.
     let next_reg = emit_allocate_oid(program, ctx)?;
     copy(program, next_reg, oid_reg);
     program.preassign_label_to_next_insn(done);
     Ok(oid_reg)
 }
 
-/// `AlterEnum` with `RenameEnumLabel` of `pg_enum.c`: ALTER TYPE ...
-/// RENAME VALUE.
+/// ALTER TYPE ... RENAME VALUE.
 fn emit_rename_enum_value(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
@@ -2117,8 +1958,7 @@ fn emit_rename_enum_value(
     Ok(())
 }
 
-/// `typenameTypeId` and `checkEnumOwner` of `AlterEnum`: the enum that
-/// ALTER TYPE names, which the current role owns.
+/// The enum that ALTER TYPE names. Fails unless the current role owns it.
 fn find_enum_to_alter<'a>(
     ctx: &CmdContext<'_>,
     state: &'a SchemaState,
@@ -2145,8 +1985,6 @@ fn find_enum_to_alter<'a>(
     Ok(stored)
 }
 
-/// The check of the length of a new label of `AddEnumLabel` and
-/// `RenameEnumLabel`.
 fn check_label_length(label: &str) -> turso_core::Result<()> {
     if label.len() > MAX_NAME_BYTES {
         return Err(dialect_error(
@@ -2175,9 +2013,7 @@ fn not_an_existing_label(label: &str) -> LimboError {
     )
 }
 
-/// The `enumsortorder` that `AddEnumLabel` gives a new label: after the
-/// last label, or next to `neighbor` (its label, and whether the new label
-/// goes after it). `labels` are the labels of the enum in order.
+/// A new label's `enumsortorder`: after the last label, or next to `neighbor`.
 fn new_label_sort_order(
     labels: &[EnumLabel],
     neighbor: Option<(&str, bool)>,
@@ -2200,10 +2036,8 @@ fn new_label_sort_order(
     };
     let midpoint = (next_to + other.sort_order) / 2.0;
     if midpoint == next_to || midpoint == other.sort_order {
-        // FIXME(pg-user-types): PostgreSQL gives every label of the enum
-        // the sort order of its position (RenumberEnumType) and starts
-        // again. The update of each row of pg_enum of the type would
-        // replace this refusal.
+        // FIXME(pg-user-types): PostgreSQL renumbers all labels (RenumberEnumType) and
+        // tries again.
         return Err(sqlstate_error(
             ERRCODE_FEATURE_NOT_SUPPORTED,
             "ALTER TYPE ... ADD VALUE that needs new sort orders for the labels is not supported",
@@ -2213,16 +2047,10 @@ fn new_label_sort_order(
     Ok(midpoint)
 }
 
-/// Fails when an expression that the schema stores has a string constant
-/// with `label` in it.
-// FIXME(pg-catalog): PostgreSQL stores an expression as a tree whose
-// constant of an enum holds the oid of the label, so a renamed label keeps
-// its place in a DEFAULT, a CHECK, an index or a view. tursopg stores the
-// text of the expression, where the constant holds the label, and would
-// read the old label after RENAME VALUE. Stored expression trees with
-// typed constants would replace this refusal. The check looks at each
-// string constant, because the text does not say which constants are of
-// the enum.
+/// Fails when a stored expression has a string constant that contains `label`.
+// FIXME(pg-catalog): PostgreSQL stores enum constants by oid, so a renamed label
+// still works. Stored text keeps the old label. Every string constant is checked,
+// because the text does not say which are enums.
 fn refuse_stored_expressions_with_label(schema: &Schema, label: &str) -> turso_core::Result<()> {
     let mut owner_with_label = None;
     turso_core::walk_schema_expressions(
@@ -2249,8 +2077,7 @@ fn refuse_stored_expressions_with_label(schema: &Schema, label: &str) -> turso_c
     }
 }
 
-/// Moves the cursor of `writer` to the row with `oid` and reads it. The
-/// schema state was loaded from the table, so the row must be there.
+/// Seeks to the row with `oid` and reads it. The row must exist.
 fn emit_seek(program: &mut ProgramBuilder, writer: &CatalogWriter, oid: Oid) -> RowRegs {
     let oid_reg = program.alloc_register();
     program.emit_int(i64::from(oid), oid_reg);
@@ -2261,14 +2088,12 @@ fn emit_seek(program: &mut ProgramBuilder, writer: &CatalogWriter, oid: Oid) -> 
     )
 }
 
-/// A type that a name of DROP TYPE found.
 enum FoundType<'a> {
     User(&'a StoredType),
     Builtin(Oid),
 }
 
-/// `LookupTypeNameOid` for DROP TYPE: the type that `name` names. None
-/// when there is none and `if_exists` skips it.
+/// The type that DROP TYPE names. None when it is missing and `if_exists` is set.
 fn find_type<'a>(
     conn: &Connection,
     state: &'a SchemaState,
@@ -2289,9 +2114,8 @@ fn find_type<'a>(
                 .map(FoundType::User),
             None => return Ok(None),
         },
-        // PostgreSQL searches pg_catalog first when the search path does not
-        // name it, or names it first. `session::set_search_path` refuses a
-        // path that names it at another place (FIXME(pg-search-path) there).
+        // pg_catalog comes first unless the search_path puts it later, which
+        // `session::set_search_path` refuses.
         None => builtin().or_else(|| {
             conn.search_order()
                 .into_iter()
@@ -2323,22 +2147,10 @@ fn find_type<'a>(
     }
 }
 
-/// The text of the CREATE TABLE or ALTER TABLE statement `sql` with the
-/// schema before each type name that has no schema and finds a type outside
-/// pg_catalog on the search path of the session, or None when no name needs
-/// it. A column definition of the qualified text can go into the stored text
-/// of a table as it is. The stored
-/// text of a table is read with no search path (only pg_catalog), so it must
-/// name such a type with its schema, as PostgreSQL stores `atttypid` and
-/// not a name. This covers each type name of the statement: column types,
-/// and casts in DEFAULT and CHECK expressions. A built-in type keeps the
-/// name that the user wrote.
-// FIXME(pg-search-path): A call of a function of a user in a stored DEFAULT,
-// CHECK or generated expression is stored with the name that the user
-// wrote, which the search path of a later session can make name another
-// function. PostgreSQL stores the oid of the function (in the expression
-// tree of pg_attrdef or pg_constraint). The qualification of the name needs
-// the typed call, which chooses the function.
+/// `sql` with each unqualified user type name qualified, or None when none needs it.
+/// Stored table text is read with only pg_catalog on the search_path.
+// FIXME(pg-search-path): user function calls in stored expressions keep the
+// written name, which a later search_path can resolve to another function.
 pub(crate) fn qualify_stored_type_names(
     conn: &Connection,
     sql: &str,
@@ -2349,8 +2161,7 @@ pub(crate) fn qualify_stored_type_names(
         return Ok(None);
     }
     let schema = conn.current_schema();
-    // Without the state, the database has no catalog tables, so every type
-    // is in pg_catalog.
+    // Without the state there are no catalog tables, so every type is in pg_catalog.
     let Some(state) = schema_state(&schema) else {
         return Ok(None);
     };
@@ -2365,8 +2176,7 @@ pub(crate) fn qualify_stored_type_names(
             .map_err(crate::environment::engine_error)?;
         match schema {
             Some(schema) if schema != "pg_catalog" => splices.push((location, schema)),
-            // A name that finds no type stays, and the typer gives its
-            // error when it types the column.
+            // The typer reports an unknown name when it types the column.
             Some(_) | None => {}
         }
     }
@@ -2381,8 +2191,7 @@ pub(crate) fn qualify_stored_type_names(
     Ok(Some(sql))
 }
 
-/// `format_type_be`: the name of the type `oid` in a message, with its
-/// schema when the search path of the session of `conn` does not find it.
+/// `format_type_be`: the type's name, qualified when the search_path does not find it.
 fn format_type(conn: &Connection, state: &SchemaState, oid: Oid) -> turso_core::Result<String> {
     state
         .typer()
@@ -2392,9 +2201,8 @@ fn format_type(conn: &Connection, state: &SchemaState, oid: Oid) -> turso_core::
         .map_err(|error| LimboError::InternalError(error.message))
 }
 
-/// `getRelationDescription` of `objectaddress.c`: the kind and the name of
-/// the relation with the pg_class oid `relation`, with its schema when the
-/// search path of the session of `conn` does not find the relation.
+/// `getRelationDescription`: kind and name, qualified when the search_path does
+/// not find it.
 fn relation_description(
     conn: &Connection,
     state: &SchemaState,
@@ -2426,8 +2234,7 @@ fn relation_description(
     ))
 }
 
-/// Fails when the current role does not own the type `stored`, as DROP
-/// TYPE needs.
+/// Fails when the current role does not own the type.
 fn check_owner(
     conn: &Connection,
     schema: &Schema,
@@ -2450,15 +2257,10 @@ fn check_owner(
     ))
 }
 
-/// `findDependentObjects` and `reportDependentObjects` for a DROP TYPE
-/// without CASCADE: fails when a column or a function has the type or its
-/// array type.
-// FIXME(pg-depend): PostgreSQL finds the objects that depend on a type in
-// pg_depend, which tursopg does not have. This finds the columns and the
-// functions whose types are the type or its array type. Any other object
-// whose stored text names the type, such as a CHECK, a default, a view or a
-// policy, makes the statement fail with SQLSTATE 0A000, because it may
-// depend on the type. pg_depend rows for each object would replace these searches.
+/// DROP TYPE without CASCADE: fails when a column or function uses the type or
+/// its array type.
+// FIXME(pg-depend): without pg_depend, any other stored text that names the type
+// (CHECK, default, view, policy) fails with 0A000.
 fn check_no_dependents(
     conn: &Connection,
     schema: &Schema,
@@ -2509,10 +2311,7 @@ fn check_no_dependents(
                     ));
                 }
             }
-            // A column of the type explains its name in the text of the
-            // table, so the DROP fails as in PostgreSQL. The text can name
-            // the type in other places too, but without CASCADE the DROP
-            // fails because of the column.
+            // A column of the type is enough to fail as PostgreSQL does.
             let has_column_of_type = dependents.len() + array_dependents.len() > dependents_before;
             if !has_column_of_type && names_type(&btree.to_sql(), &stored.typname) {
                 named_by.push(format!("table {table_name}"));
@@ -2536,7 +2335,7 @@ fn check_no_dependents(
                 format_type(conn, state, domain.oid)?
             ));
         }
-        // The constraints of the dropped domain go away with it.
+        // The dropped domain's constraints go with it.
         if domain.oid == stored.oid {
             continue;
         }
@@ -2585,8 +2384,7 @@ fn check_no_dependents(
     Ok(())
 }
 
-/// Whether the SQL text `sql` has the word `name`, in any case, as a name
-/// of a type in it would be written.
+/// Whether `sql` has the word `name`, in any case.
 fn names_type(sql: &str, name: &str) -> bool {
     let is_name_byte = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80;
     let sql_lower = sql.to_lowercase();
@@ -2599,9 +2397,7 @@ fn names_type(sql: &str, name: &str) -> bool {
     })
 }
 
-/// An enum and its array type that CREATE TYPE inserted. The values of the
-/// instruction are the oid of the array type, the oid of the enum, and
-/// the oid of each label in the order of the statement.
+/// Instruction values: array oid, enum oid, then each label oid in statement order.
 #[derive(Debug)]
 struct EnumCreated {
     enum_type: StoredType,
@@ -2654,9 +2450,7 @@ impl CatalogApply for EnumCreated {
     }
 }
 
-/// The row type of a relation and its array type that the statement
-/// inserted. The values of the instruction are the oid of the relation, the
-/// oid of the array type and the oid of the row type.
+/// Instruction values: relation oid, array oid, row type oid.
 #[derive(Debug)]
 struct RowTypeCreated {
     row_type: StoredType,
@@ -2696,8 +2490,7 @@ impl CatalogApply for RowTypeCreated {
     }
 }
 
-/// A change of the row type `oid` of a relation and of its array type,
-/// which follow the relation.
+/// A change of a relation's row type and its array type.
 #[derive(Debug)]
 struct RowTypeChanged {
     oid: Oid,
@@ -2706,9 +2499,7 @@ struct RowTypeChanged {
 
 #[derive(Debug)]
 enum RowTypeChange {
-    /// The new names of the row type and of its array type.
     Name { name: String, array_name: String },
-    /// The new owner of both types.
     Owner(RoleId),
 }
 
@@ -2742,7 +2533,7 @@ impl CatalogApply for RowTypeChanged {
     }
 }
 
-/// A type that a statement deleted, with its array type and labels.
+/// A dropped type, with its array type and labels.
 #[derive(Debug)]
 struct TypeDropped {
     oid: Oid,
@@ -2763,10 +2554,8 @@ impl CatalogApply for TypeDropped {
     }
 }
 
-/// A domain and its array type that CREATE DOMAIN inserted, with its
-/// constraints. The values of the instruction are the oid of the array
-/// type, the oid of the domain, and the oid of each constraint in the order
-/// of the statement.
+/// Instruction values: array oid, domain oid, then each constraint oid in
+/// statement order.
 #[derive(Debug)]
 struct DomainCreated {
     domain: StoredType,
@@ -2818,8 +2607,7 @@ impl CatalogApply for DomainCreated {
     }
 }
 
-/// A label that ALTER TYPE ... ADD VALUE inserted. The value of the
-/// instruction is the oid of the label.
+/// Instruction value: the label oid.
 #[derive(Debug)]
 struct EnumLabelAdded {
     type_oid: Oid,
@@ -2851,7 +2639,6 @@ impl CatalogApply for EnumLabelAdded {
     }
 }
 
-/// A label that ALTER TYPE ... RENAME VALUE renamed.
 #[derive(Debug)]
 struct EnumLabelRenamed {
     type_oid: Oid,
@@ -2868,10 +2655,8 @@ impl CatalogApply for EnumLabelRenamed {
     }
 }
 
-/// The enum `type_oid` of the catalog of `typer` with its labels, as the
-/// ports read it ([crate::functions::Session::enum_type]). Its name is
-/// `format_type_be` in the search path of `typer`. None when the catalog
-/// has no such enum.
+/// The enum and its labels for the ports ([crate::functions::Session::enum_type]).
+/// Its name is formatted with `typer`'s search_path.
 pub(crate) fn enum_type(
     typer: &Typer,
     types: &TypeCatalog,
@@ -2898,8 +2683,7 @@ pub(crate) fn enum_type(
     }))
 }
 
-/// The names of the CHECK constraints of the domain `domain` of `types`, in
-/// the order of their names ([crate::functions::Session::domain_check_constraints]).
+/// See [crate::functions::Session::domain_check_constraints].
 pub(crate) fn domain_check_constraints(types: &TypeCatalog, domain: Oid) -> Vec<String> {
     types
         .domain_constraints(domain)
@@ -2909,8 +2693,7 @@ pub(crate) fn domain_check_constraints(types: &TypeCatalog, domain: Oid) -> Vec<
         .collect()
 }
 
-/// [enum_type] of the enum that has the label with the pg_enum oid
-/// `label`.
+/// [enum_type] of the enum that has this label oid.
 pub(crate) fn enum_type_of_label(
     typer: &Typer,
     types: &TypeCatalog,
@@ -2928,7 +2711,7 @@ mod tests {
         assert_eq!(array_type_name("mood"), "_mood");
         let long = "a".repeat(63);
         assert_eq!(array_type_name(&long), format!("_{}", "a".repeat(62)));
-        // A name is cut at the start of a character.
+        // A name is cut at a character boundary.
         let wide = format!("{}é", "a".repeat(61));
         assert_eq!(array_type_name(&wide), format!("_{}", "a".repeat(61)));
     }

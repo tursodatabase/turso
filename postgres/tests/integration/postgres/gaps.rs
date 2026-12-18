@@ -278,8 +278,7 @@ fn gap_a_69_untyped_1_2026_10_08_14_00_02_into_timestamptz_c(db: TempDatabase) {
 fn gap_a_70_insert_jsonb_text_param_into_jsonb_column(db: TempDatabase) {
     let out = GapCase {
         setup: &["CREATE TABLE t (j jsonb)"],
-        // The embedded API returns the datum of a jsonb value; the cast
-        // gives its text.
+        // The embedded API returns jsonb's stored value. The cast gives its text.
         sql: "INSERT INTO t VALUES ($1) RETURNING j::text",
         params: &[P::Text(r#"{"b": 1, "a": 2}"#)],
         ..GapCase::default()
@@ -762,9 +761,8 @@ fn gap_e_88_default_auth_uid_auth_email_fill_the_claims_afte(db: TempDatabase) {
     assert_eq!(out, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11|a@b.co");
 }
 
-// E-132: a failed statement outside BEGIN undoes its nextval
-// PostgreSQL 18: [SETUP-ERR 22012] 2. A failed statement does not undo the
-// nextval that it called, so the next nextval gives 2.
+// E-132: a failed statement outside BEGIN undoes its nextval.
+// PostgreSQL 18 keeps it, so the next nextval gives 2.
 #[turso_macros::test(views)]
 fn gap_e_132_tursopg_returns_wrong_result_a_failed_statement_undoes_its_nextval(db: TempDatabase) {
     let out = GapCase {

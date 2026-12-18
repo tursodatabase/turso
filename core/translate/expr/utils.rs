@@ -77,9 +77,8 @@ pub fn as_comparison(expr: &ast::Expr) -> Option<(&ast::Expr, ast::Operator, &as
     }
 }
 
-/// The operator, the two operands and the collation that the function of the
-/// operator uses, when `expr` is a call of a binary operator of a dialect
-/// that types.
+/// The operator, operands and collation of `expr`, when it is a typed dialect's binary
+/// operator call.
 pub(crate) fn as_typed_operator(
     expr: &ast::Expr,
 ) -> Option<(ast::OperatorId, &ast::Expr, &ast::Expr, ast::CollationId)> {

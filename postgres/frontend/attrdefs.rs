@@ -214,9 +214,8 @@ pub(crate) fn column_defaults(schema: &Schema) -> Option<&ColumnDefaults> {
     schema_state(schema).map(|state| state.defaults.as_ref())
 }
 
-/// Emits the insert of a row for each column of `table`, a new table of
-/// `namespace`, that has a default. `table_oid_reg` holds the oid of the
-/// table, which the statement creates.
+/// Emits an insert for each column with a default of the new `table`. `table_oid_reg` holds
+/// the table's oid.
 pub(crate) fn emit_new_table_defaults(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
@@ -245,7 +244,7 @@ pub(crate) fn emit_new_table_defaults(
 
 /// Emits the insert of the row of the default of the last column of
 /// `table`, the column that the statement adds, when it has one.
-/// `table_oid` is the oid of the table, a table of `namespace`.
+/// `table_oid` is the oid of a table of `namespace`.
 pub(crate) fn emit_added_column_default(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,

@@ -34,8 +34,7 @@ pub(crate) fn assert_no_engine_code(expr: &ast::Expr) {
         | ast::Expr::Parenthesized(_)
         | ast::Expr::Raise(..)
         | ast::Expr::Default
-        // Name binding and the planner replace these before the code
-        // generator reads the expression.
+        // Name binding and the planner replace these before code generation.
         | ast::Expr::Id(_)
         | ast::Expr::Name(_)
         | ast::Expr::Qualified(..)
@@ -788,10 +787,8 @@ fn translate_scalar_array_op(
     Ok(())
 }
 
-/// `lhs AND rhs` or `lhs OR rhs` as a value, with the three truth values of
-/// SQL. As the BoolExpr steps of PostgreSQL, the right operand does not run
-/// when the left operand decides the result: a false left operand of `AND`,
-/// or a true left operand of `OR`.
+/// `lhs AND rhs` or `lhs OR rhs` as a value, with SQL three-valued logic. The right
+/// operand is skipped when the left decides the result.
 pub(super) fn translate_and_or(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
@@ -847,9 +844,8 @@ pub(super) fn translate_and_or(
     Ok(target_register)
 }
 
-/// Emits the count of rows of `count`, the expression of the clause `clause`
-/// (LIMIT or OFFSET), into `target_register`: an integer that is not
-/// negative, or NULL. The dialect refuses a wrong count.
+/// Emits a LIMIT or OFFSET count into `target_register`: a non-negative integer or NULL.
+/// The dialect refuses a bad count.
 pub(crate) fn translate_row_count(
     program: &mut ProgramBuilder,
     count: &ast::Expr,
@@ -1090,13 +1086,9 @@ pub(crate) fn with_case_test<T>(
     result
 }
 
-/// Writes the values that a constraint error reports as the output function
-/// of the type of each column writes them, as ExecBuildSlotValueDescription
-/// and BuildIndexValueDescription in PostgreSQL do. The registers of `info`
-/// then hold the text.
-///
-/// Emit this right before the instruction that raises the error, so only rows
-/// that fail the constraint run the output functions.
+/// Converts the values that a constraint error reports to text with each column type's
+/// output function. Emit it right before the instruction that raises the error, so only
+/// failing rows pay for it.
 pub(crate) fn emit_typed_constraint_values_output(
     program: &mut ProgramBuilder,
     resolver: &Resolver,

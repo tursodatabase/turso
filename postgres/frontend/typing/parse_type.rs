@@ -1,6 +1,6 @@
 // Translated from PostgreSQL 18.4, src/backend/parser/parse_type.c and src/backend/parser/parse_node.c. See licenses/postgres-license.md.
 
-//! Type names and written constants.
+//! Port of parse_type.c: type names and written constants.
 
 use turso_ast::{self as ast, CollationId, Datum, Expr, Literal, TypeSize, ValueType};
 use turso_pg_catalog::errcodes;
@@ -15,14 +15,13 @@ use crate::typing::nodes::{dialect_type, make_bool_const, make_const, make_int4_
 use crate::typing::oids::*;
 use crate::typing::typer::Typer;
 
-/// The oid of `numeric_in`, which reads a constant that is no 64-bit integer.
+/// The oid of `numeric_in`, which reads a constant that does not fit in 64 bits.
 const F_NUMERIC_IN: Oid = 1701;
-/// The oid of `bit_in`, which reads a bit-string constant.
+/// The oid of `bit_in`.
 const F_BIT_IN: Oid = 1564;
 
 impl Typer {
-    /// The type and the collation of a column declared as `ty` with
-    /// `collation` (`typenameTypeIdAndMod` and `GetColumnDefCollation`).
+    /// The type and collation of a column declared as `ty` with `collation`.
     pub(crate) fn column_type(
         &self,
         ty: &ast::Type,
@@ -54,10 +53,8 @@ impl Typer {
         })
     }
 
-    /// How CREATE TABLE AS declares its column `column` of type `ty`: a type
-    /// name and a collation that [Typer::column_type] reads back as `ty` with
-    /// only pg_catalog on the search path. Fails for a pseudo-type, as
-    /// `CheckAttributeType` does.
+    /// How CREATE TABLE AS declares a column of type `ty`, so that [Typer::column_type]
+    /// reads it back with only pg_catalog on the search path. Fails for a pseudo-type.
     pub(crate) fn declared_type(
         &self,
         column: &str,
@@ -65,10 +62,8 @@ impl Typer {
     ) -> Result<(ast::Type, Option<ast::Name>)> {
         let (typid, typmod) = (ty.ty.id.0, ty.ty.modifier.0);
         self.check_attribute_type(column, typid)?;
-        // A type is written as its element type with `[]` only when it is
-        // the array type of that element. The types int2vector and
-        // oidvector are true arrays of int2 and oid, but `int2[]` reads back
-        // as _int2, so they are written with their own names.
+        // int2vector and oidvector are true arrays, but `int2[]` reads back as _int2,
+        // so they keep their own names.
         let element = self.get_element_type(typid);
         let (base, array_dimensions) = match element {
             INVALID_OID => (typid, 0),
@@ -77,10 +72,8 @@ impl Typer {
         };
         let row = self.type_row(base)?;
         if row.typnamespace != PG_CATALOG_NAMESPACE {
-            // FIXME(pg-search-path): a stored definition is read with only
-            // pg_catalog on the search path, and this text does not name
-            // the schema of the type. The schema in `ast::Type::namespace`
-            // replaces this refusal.
+            // FIXME(pg-search-path): a stored definition is read with only pg_catalog on the
+            // search path. Writing the schema in `ast::Type::namespace` replaces this refusal.
             return Err(Error::unsupported(format!(
                 "CREATE TABLE AS of a column of type {}, which is not in pg_catalog, is not supported",
                 self.format_type_be(typid)?
@@ -99,7 +92,7 @@ impl Typer {
                     )));
                 };
                 if row.collnamespace != PG_CATALOG_NAMESPACE {
-                    // FIXME(pg-search-path): see the type above.
+                    // FIXME(pg-search-path): as above.
                     return Err(Error::unsupported(format!(
                         "CREATE TABLE AS of a column with the collation {}, which is not in pg_catalog, is not supported",
                         row.collname
@@ -119,8 +112,7 @@ impl Typer {
         ))
     }
 
-    /// `CheckAttributeType` with no flags, for the column `column` of type
-    /// `typid` of a new relation: a column cannot have a pseudo-type.
+    /// Port of `CheckAttributeType` with no flags: a column cannot have a pseudo-type.
     pub(crate) fn check_attribute_type(&self, column: &str, typid: Oid) -> Result<()> {
         if self.get_typtype(typid) == TYPTYPE_PSEUDO {
             return Err(Error::new(
@@ -134,17 +126,11 @@ impl Typer {
         Ok(())
     }
 
-    /// The modifiers that a type name writes for the modifier `typmod` of the
-    /// type `row`: the numbers that its typmodout function prints in
-    /// parentheses.
+    /// The numbers that a type name writes in parentheses for the typmod `typmod`.
     fn declared_type_modifier(&self, row: &TypeRow, typmod: i32) -> Result<TypeSize> {
         let refuse = || {
-            // FIXME(pg-catalog): such a modifier, as the fields of an
-            // interval, is written with keywords that `ast::Type` has no
-            // place for. The typmodout text of an interval with only a
-            // precision, as `(2)`, has the same form as a list of
-            // modifiers, but the typmodin function reads one number as
-            // the fields.
+            // FIXME(pg-catalog): an interval's fields are written with keywords that `ast::Type`
+            // cannot hold. `(2)` looks like a precision, but typmodin reads it as the fields.
             Error::unsupported(format!(
                 "CREATE TABLE AS of a column of type {} is not supported",
                 self.format_type_with_typemod(row.oid, typmod)
@@ -155,9 +141,7 @@ impl Typer {
             return Err(refuse());
         }
         let text = self.env.typmod_out(row.typmodout, typmod);
-        // The typmodout functions of the time and timestamp types add the
-        // words of the time zone, which the type name `row.typname` (as
-        // `timestamptz`) already gives.
+        // The type name (`timestamptz`) already says the time zone, so drop those words.
         let text = [" with time zone", " without time zone"]
             .iter()
             .find_map(|words| text.strip_suffix(words))
@@ -175,9 +159,7 @@ impl Typer {
         {
             return Err(refuse());
         }
-        // The numbers are written as a list of modifiers, which the
-        // typmodin function of the type reads. They declare the type only
-        // when that function gives back the same modifier.
+        // Use the numbers only when the type's typmodin gives back the same typmod.
         if !oid_is_valid(row.typmodin)
             || self.env.typmod_in(row.typmodin, &texts).ok() != Some(typmod)
         {
@@ -197,10 +179,8 @@ impl Typer {
         }
     }
 
-    /// The name of the schema of the type that the name `name` with no
-    /// schema finds on the search path (`TypenameGetTypid`), or None when
-    /// it finds no type. A definition that is stored names the type with
-    /// this schema, so that it reads the same type with no search path.
+    /// The schema of the type that the unqualified `name` finds, or None. A stored
+    /// definition names this schema, so it reads the same type with no search path.
     pub(crate) fn schema_of_type_name(&self, name: &str) -> Result<Option<String>> {
         let typoid = typename_get_typid(&*self.catalog, &self.path, name)?;
         if !oid_is_valid(typoid) {
@@ -214,10 +194,8 @@ impl Typer {
         Ok(Some(schema.into_owned()))
     }
 
-    /// The type of a parameter that CREATE FUNCTION declares as `type_name`
-    /// for a function in the SQL language, with the errors of
-    /// `interpret_function_parameter_list`. Its messages do not quote the
-    /// name, as the ones of `typenameType` do.
+    /// The type of an SQL function parameter that CREATE FUNCTION declares as `type_name`.
+    /// Its errors do not quote the name, unlike `typenameType`.
     pub(crate) fn sql_function_parameter_type(&self, type_name: &ast::Type) -> Result<Oid> {
         match self.lookup_type_name(type_name)? {
             Some((tup, _)) if !tup.typisdefined => Err(Error::new(
@@ -238,15 +216,13 @@ impl Typer {
         }
     }
 
-    /// `typenameTypeIdAndMod`: the type and the modifier that `type_name`
-    /// names.
+    /// Port of `typenameTypeIdAndMod`.
     pub(super) fn typename_type_id_and_mod(&self, type_name: &ast::Type) -> Result<(Oid, i32)> {
         let (tup, typmod) = self.typename_type(type_name)?;
         Ok((tup.oid, typmod))
     }
 
-    /// `typenameType`: the pg_type row and the modifier that `type_name`
-    /// names. Fails for a name of no type and for a shell type.
+    /// Port of `typenameType`. Fails for an unknown name and for a shell type.
     fn typename_type(&self, type_name: &ast::Type) -> Result<(TypeRow, i32)> {
         let Some((tup, typmod)) = self.lookup_type_name(type_name)? else {
             return Err(Error::new(
@@ -267,38 +243,26 @@ impl Typer {
         Ok((tup, typmod))
     }
 
-    /// Fails when `tup`, a type that a statement names, is the row type of
-    /// a relation that a statement made, or the array type of one.
+    /// Fails when `tup` is the row type of a user table, or an array of one.
     fn refuse_row_type_of_user_relation(&self, tup: &TypeRow) -> Result<()> {
         let element = match self.get_element_type(tup.oid) {
             INVALID_OID => None,
             element => Some(self.type_row(element)?),
         };
-        // The row type of a relation has the name of the relation.
         let row_type = element.as_ref().unwrap_or(tup);
         if row_type.typrelid < turso_pg_catalog::FIRST_NORMAL_OBJECT_ID {
-            // No type, or the row type of a built-in relation, which no
-            // statement drops.
+            // Not a row type, or a built-in table, which is never dropped.
             return Ok(());
         }
-        // FIXME(pg-depend): Workaround for the missing pg_depend.
-        // PostgreSQL lets a statement name the row type of a relation, and
-        // records in pg_depend each stored object that names it (a column,
-        // a function, a domain, a CHECK, a default, an index), so that DROP
-        // TABLE fails with 2BP01 while one is left. tursopg has no such
-        // record: after DROP TABLE, the stored text would name a type that
-        // is gone. This place cannot tell a stored definition from a query,
-        // so it refuses both. A search of the stored definitions at DROP
-        // TABLE replaces this refusal. A value of the type then needs the
-        // record form (FIXME(pg-composite)).
+        // FIXME(pg-depend): Workaround for the missing pg_depend. Without it, DROP TABLE
+        // cannot refuse while a stored definition names the row type, so all uses are refused.
         Err(Error::unsupported(format!(
             "the row type of the relation \"{}\" is not supported",
             row_type.typname
         )))
     }
 
-    /// `LookupTypeNameExtended` for a name with no `%TYPE`: the pg_type row
-    /// and the modifier, or None for a name of no type.
+    /// Port of `LookupTypeNameExtended` for a name with no `%TYPE`. None for an unknown name.
     pub(super) fn lookup_type_name(&self, type_name: &ast::Type) -> Result<Option<(TypeRow, i32)>> {
         let typoid = match &type_name.namespace {
             Some(schema) => {
@@ -311,13 +275,8 @@ impl Typer {
         self.lookup_type_oid(typoid, type_name)
     }
 
-    /// The lookup of `parseTypeString`, after the parse of the text: the
-    /// type and the modifier that `type_name` names (`LookupTypeName`), and
-    /// the errors for a type that does not exist or
-    /// is only a shell. With `soft` (an `ErrorSaveContext`), a schema that
-    /// does not exist counts as a type that does not exist, and these two
-    /// errors are the inner `Err`. The outer `Err` is an error that
-    /// PostgreSQL always raises, such as a modifier that the type refuses.
+    /// The lookup part of `parseTypeString`. With `soft`, a missing type or schema is the
+    /// inner `Err`. The outer `Err` is an error that PostgreSQL always raises.
     pub(crate) fn parse_type_string_lookup(
         &self,
         type_name: &ast::Type,
@@ -365,9 +324,7 @@ impl Typer {
         }
     }
 
-    /// The rest of `LookupTypeName` after the search of the name, which
-    /// found `typoid` (0 for no type): the array type for an array
-    /// reference, and the modifier.
+    /// The rest of `LookupTypeName` after the name search found `typoid` (0 for none).
     fn lookup_type_oid(
         &self,
         mut typoid: Oid,
@@ -384,13 +341,9 @@ impl Typer {
         Ok(Some((tup, typmod)))
     }
 
-    /// `typenameTypeMod`: the modifier that the modifiers of `type_name`
-    /// give for the type `typ`, which the `typmodin` function of the type
-    /// computes.
+    /// Port of `typenameTypeMod`.
     fn typename_type_mod(&self, type_name: &ast::Type, typ: &TypeRow) -> Result<i32> {
         let modifiers: Vec<&Expr> = match &type_name.size {
-            // A name with no modifiers has no modifier (TypeName.typemod is
-            // -1 for every name that the grammar makes).
             None => return Ok(-1),
             Some(TypeSize::MaxSize(first)) => vec![first],
             Some(TypeSize::TypeSize(first, second)) => vec![first, second],
@@ -432,13 +385,11 @@ impl Typer {
         self.env.typmod_in(typ.typmodin, &texts)
     }
 
-    /// `make_const`: the constant node of a constant that the statement
-    /// writes. A string has the type unknown until its use gives it a type.
+    /// Port of `make_const`. A string is unknown until its use gives it a type.
     pub(super) fn make_const(&self, literal: &Literal) -> Result<Expr> {
         Ok(match literal {
             Literal::Null => make_const(UNKNOWNOID, -1, INVALID_OID, Datum::Null),
             Literal::Numeric(text) => match strtoint64(text) {
-                // An integer is int4 when it fits, else int8, else numeric.
                 Some(val64) => match i32::try_from(val64) {
                     Ok(val32) => make_int4_const(val32),
                     Err(_) => make_const(INT8OID, -1, INVALID_OID, Datum::Integer(val64)),
@@ -468,16 +419,14 @@ impl Typer {
         })
     }
 
-    /// The branch of `make_const` for a bit-string constant: `b0101` or
-    /// `x1F`, which `bit_in` reads.
+    /// The `make_const` branch for a bit-string constant: `b0101` or `x1F`.
     pub(super) fn make_bit_string_const(&self, text: &str) -> Result<Expr> {
         let value = self.env.input(F_BIT_IN, text, INVALID_OID, -1)?;
         Ok(make_const(BITOID, -1, INVALID_OID, value))
     }
 }
 
-/// `TypeNameToString`: a type name as the statement writes it, for a
-/// message.
+/// Port of `TypeNameToString`.
 fn type_name_to_string(type_name: &ast::Type) -> String {
     let mut string = match &type_name.namespace {
         Some(schema) => format!("{schema}.{}", type_name.name),
@@ -489,8 +438,7 @@ fn type_name_to_string(type_name: &ast::Type) -> String {
     string
 }
 
-/// The text of a string constant. The AST holds it in quotes, with each
-/// quote of the text doubled.
+/// The text of a string constant. The AST holds it quoted, with quotes doubled.
 fn unquote_string(text: &str) -> String {
     match text
         .strip_prefix('\'')
@@ -501,10 +449,8 @@ fn unquote_string(text: &str) -> String {
     }
 }
 
-/// `pg_strtoint64_safe` for the text of a numeric constant: a decimal,
-/// hexadecimal (`0x`), octal (`0o`) or binary (`0b`) integer with optional
-/// `_` between digits. None for any other text and for a value that does not
-/// fit in 64 bits.
+/// Port of `pg_strtoint64_safe` for a numeric constant. Accepts `0x`, `0o`, `0b` and `_`.
+/// None for other text and for values that do not fit in 64 bits.
 fn strtoint64(text: &str) -> Option<i64> {
     let (negative, digits) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
@@ -516,8 +462,7 @@ fn strtoint64(text: &str) -> Option<i64> {
         Some("0b" | "0B") => (2, &digits[2..]),
         _ => (10, digits),
     };
-    // The scanner accepts one `_` before each digit of a group. After a
-    // radix prefix the first digit can follow a `_` too.
+    // The scanner accepts one `_` before each digit, also right after a radix prefix.
     let mut value: i128 = 0;
     let mut any_digit = false;
     let mut previous_underscore = radix == 10;

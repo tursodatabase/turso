@@ -123,7 +123,7 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
         } => ExprType::RowValue,
         ast::Expr::Collate(..) => unreachable!("without_wrappers looks through COLLATE"),
         ast::Expr::Array { .. } => {
-            unreachable!("only a dialect that types writes Array, and its typer replaces it")
+            unreachable!("only a typed dialect writes Array, and its typer replaces it")
         }
     }
 }

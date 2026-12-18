@@ -660,8 +660,7 @@ fn columns_of_table(expr: &ast::Expr, internal_id: ast::TableInternalId) -> Resu
     Ok(columns)
 }
 
-/// A condition that no row passes: a boolean false, as PostgreSQL's
-/// add_security_quals adds when no permissive policy applies.
+/// A condition that no row passes, used when no permissive policy applies.
 fn no_rows() -> ast::Expr {
     ast::Expr::Literal(ast::Literal::False)
 }
@@ -732,10 +731,8 @@ pub(super) fn translate_create_policy(
     {
         prepare_policy_expr(expr, namespace, &table, resolver)?;
     }
-    // PostgreSQL analyzes a policy condition when CREATE POLICY runs, so an
-    // error in the condition, such as a function that does not exist, is
-    // an error of CREATE POLICY. The analysis also chooses the function of
-    // each call, and the stored text of a condition keeps that choice.
+    // As PostgreSQL: analyze the condition at CREATE POLICY, so its errors are
+    // CREATE POLICY errors. The stored text keeps the chosen functions.
     resolver.typing.keep_written_calls();
     let self_table = Table::BTree(table.clone());
     for expr in [&stored.using_expr, &stored.check_expr]
@@ -753,9 +750,8 @@ pub(super) fn translate_create_policy(
             resolver,
         )?;
     }
-    // A later statement reads the text of a condition with its own search
-    // path, so the text names each function of a user with its schema. The
-    // dialect writes the text of the conditions when it parses a statement.
+    // Later statements read the condition with their own search path, so the text
+    // qualifies each user function with its schema.
     if let Cow::Owned(statement) = statement_with_call_schemas(input, resolver)? {
         let (Some(ast::Cmd::Stmt(ast::Stmt::CreatePolicy(named))), _) =
             resolver.catalog.dialect.parse(&statement)?
@@ -937,16 +933,16 @@ fn prepare_policy_expr(
         match expr {
             ast::Expr::Subquery(select) => {
                 let Some(value) = single_value_of_mut(select) else {
-                    // FIXME(pg-engine-errors): 0A000 from this text;
-                    // NotSupported or a Refusal replaces it.
+                    // FIXME(pg-engine-errors): 0A000 from this text. NotSupported or a
+                    // Refusal replaces it.
                     bail_parse_error!("subqueries in policies are not supported")
                 };
                 prepare_policy_expr(value, namespace, table, resolver)?;
                 return Ok(WalkControl::SkipChildren);
             }
             ast::Expr::Exists(_) | ast::Expr::InSelect { .. } => {
-                // FIXME(pg-engine-errors): 0A000 from this text;
-                // NotSupported or a Refusal replaces it.
+                // FIXME(pg-engine-errors): 0A000 from this text. NotSupported or a
+                // Refusal replaces it.
                 bail_parse_error!("subqueries in policies are not supported")
             }
             ast::Expr::Qualified(qualifier, name) => {

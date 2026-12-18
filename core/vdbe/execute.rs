@@ -11423,8 +11423,8 @@ pub fn op_function(
                         let Value::Text(sql) = sql else {
                             break 'sql None;
                         };
-                        // ALTER COLUMN is refused for a table whose text the
-                        // dialect wrote, before it stores anything.
+                        // ALTER COLUMN on dialect-written text is refused before anything
+                        // is stored.
                         if matches!(alter_func, AlterTableFunc::RenameColumn) {
                             match rewrite_stored_sql_for_alter(
                                 connection,
@@ -11843,12 +11843,8 @@ impl Clock for StatementClock<'_> {
 
 pub(crate) type OpAttachState = crate::attach::AttachDatabaseState;
 
-/// What the dialect makes of `sql`, the stored text of a row of the schema
-/// table, for `change`. Only the row of a table with storage and the row of
-/// an index can hold text that the dialect wrote
-/// ([`crate::Dialect::rewrite_stored_table_sql`],
-/// [`crate::Dialect::rewrite_stored_index_sql`]). The text of every other
-/// row is the text of the engine.
+/// What the dialect makes of a schema row's stored text for `change`. Only table and
+/// index rows can hold dialect text. Other rows hold engine text.
 fn rewrite_stored_sql_for_alter(
     connection: &Connection,
     entry_type: &str,
@@ -11865,10 +11861,8 @@ fn rewrite_stored_sql_for_alter(
     }
     let rewrite = dialect.rewrite_stored_table_sql(sql, change)?;
     if let crate::dialect::StoredRewrite::Text(text) = &rewrite {
-        // A later open reads the table from this text. The read here is
-        // the read of an open, with the state of the dialect that the
-        // schema of the statement has. If it fails, the statement fails
-        // and the row keeps its old text.
+        // Parse the new text as a reopen would. If that fails, the statement fails and
+        // the row keeps its old text.
         connection
             .with_schema(crate::MAIN_DB_ID, |schema| {
                 dialect.parse_table_sql(schema, text, root_page)
@@ -14515,10 +14509,7 @@ pub(super) fn op_catalog_apply(
             schema
                 .bind_schema_expressions_again(&connection.dialect(), &connection.syms.read())
                 .inspect_err(|_| {
-                    // A later open binds the same expressions with the same
-                    // state, and fails. So the statement fails now, and the
-                    // schema gets back the state and the bound forms that
-                    // it had.
+                    // A reopen would fail the same way, so fail now and restore the schema.
                     *schema = before;
                 })
         }
@@ -14561,8 +14552,8 @@ pub fn op_sequence_compute_next(
     let seq = connection
         .with_schema(*db, |s| s.get_sequence(*namespace, seq_name).cloned())
         .ok_or_else(|| {
-            // FIXME(pg-engine-errors): PostgreSQL's wording, written in core; a typed
-            // `Refusal` variant that the dialect words replaces it.
+            // FIXME(pg-engine-errors): PostgreSQL's wording in core. A typed `Refusal` that
+            // the dialect words replaces it.
             crate::LimboError::ParseError(format!("sequence \"{seq_name}\" does not exist"))
         })?;
 
@@ -14712,8 +14703,8 @@ pub fn op_sequence_track_allocation(
         let seq = connection
             .with_schema(*db, |s| s.get_sequence(*namespace, seq_name).cloned())
             .ok_or_else(|| {
-                // FIXME(pg-engine-errors): PostgreSQL's wording, written in core; a typed
-                // `Refusal` variant that the dialect words replaces it.
+                // FIXME(pg-engine-errors): PostgreSQL's wording in core. A typed `Refusal`
+                // that the dialect words replaces it.
                 crate::LimboError::ParseError(format!("sequence \"{seq_name}\" does not exist"))
             })?;
         let current_watermark =
@@ -17144,11 +17135,9 @@ pub fn op_rename_table(
 
     let conn = connection.clone();
 
-    // An automatic index is named after the table's mangled name, the name
-    // its schema row has, and the stored text of a table names it so too.
+    // Automatic indexes are named after the table's mangled name, as in its schema row.
     let mangled_from = crate::namespace::mangle_name(*namespace, &normalized_from);
-    // The name of an automatic index has the new table name as the statement
-    // wrote it.
+    // The new name is as the statement wrote it.
     let mangled_to = crate::namespace::mangle_name(*namespace, to.as_str());
     let dialect = conn.dialect();
     let stored_change = crate::dialect::TableChange::RenameTable {
@@ -17732,8 +17721,7 @@ pub fn op_alter_column(
     let conn = connection.clone();
 
     let normalized_table_name = normalize_ident(connection.ident_rules(), table_name.as_str());
-    // The statement checked the definition with the search order of the
-    // connection, so the column gets the same types here.
+    // Use the connection's search order, as the statement did when it checked the column.
     let search_order: Vec<_> = conn
         .search_order()
         .into_iter()

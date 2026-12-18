@@ -73,23 +73,15 @@ pub use text_out::push_array;
 /// The oid of the schema pg_catalog in `pg_namespace`.
 pub const PG_CATALOG_NAMESPACE: Oid = 11;
 
-/// The version of the PostgreSQL release whose catalog files are in
-/// `upstream/` (its tag is in `upstream/VERSION`). The server reports this
-/// version in `version()` and in the `server_version` startup parameter,
-/// because a client such as psql chooses its catalog queries by the version
-/// of the server, and the catalog has the columns of this release.
+/// The PostgreSQL release of the catalog files in `upstream/`. Clients such as psql choose
+/// their catalog queries by the server version, so the server reports this one.
 pub const PG_VERSION: &str = "18.4";
 
-/// The oid in `pg_database` of the database that a session is connected to
-/// (`MyDatabaseId` of PostgreSQL). A tursopg file holds one database, and
-/// its row is the built-in row of `postgres`, the database that `initdb`
-/// makes for connections. The row keeps this oid in each session; the
-/// frontend gives it the name of the database.
+/// The `pg_database` oid of the session's database. A tursopg file holds one database:
+/// the built-in `postgres` row, renamed to the database's name.
 pub const MY_DATABASE_ID: Oid = 5;
 
-/// The text of the body of the built-in function `function` from
-/// `PG_PROC_SQL_BODIES`, or None when the function has no `prosqlbody`
-/// there.
+/// The SQL body text of a built-in function. None when it has no `prosqlbody`.
 pub fn sql_body_text(function: Oid) -> Option<&'static str> {
     PG_PROC_SQL_BODIES
         .binary_search_by_key(&function, |(oid, _)| *oid)

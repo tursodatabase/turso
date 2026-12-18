@@ -252,9 +252,7 @@ impl ClassCatalog {
                 relownedby: None,
                 engine_name: Some(name.to_string()),
                 relindrelid: 0,
-                // The privileges that initdb gives the relation and its
-                // columns. pg_init_privs has the same lists, and pg_dump
-                // writes a GRANT or a REVOKE for each difference.
+                // initdb's privileges. pg_dump diffs these against pg_init_privs.
                 relacl: Acl::of_builtin_relation(builtin),
                 attacls: ColumnAcls::of_builtin_relation(builtin),
                 relrowsecurity: false,
@@ -443,10 +441,8 @@ impl ClassCatalog {
             .collect()
     }
 
-    /// Whether `schema` has the table or the view of the class row `oid`.
-    /// It does not have it while the statement that creates the relation
-    /// runs: the class row is written before the schema gets the relation
-    /// (see [`Self::rows`]).
+    /// Whether `schema` has the relation of class row `oid`. False while the
+    /// CREATE statement runs, because the class row is written first.
     pub(crate) fn schema_has(&self, schema: &Schema, oid: i64) -> bool {
         self.get_by_oid(oid).is_some_and(|class| {
             let name = class.engine_name.as_deref().unwrap_or(&class.relname);
@@ -722,9 +718,8 @@ fn public_class_row(
                 .unwrap_or_else(|| oid.to_string())
         }))
     });
-    // The row type of a built-in relation is in the built-in rows of
-    // pg_class, and that of a relation of a user is the pg_type row whose
-    // typrelid is the relation. An index and a sequence have none.
+    // A built-in relation's row type is in the built-in pg_class rows. A user
+    // relation's row type is the pg_type row with that typrelid.
     let reltype = if class.oid < FIRST_NORMAL_OBJECT_ID {
         let oid = u32::try_from(class.oid).expect("the oid of a built-in relation is an oid");
         turso_pg_catalog::PgClass::by_oid(oid)
@@ -750,8 +745,7 @@ fn public_class_row(
         Value::from_i64(0), // reltoastrelid
         Value::from_i64(i64::from(has_index)),
         Value::from_i64(i64::from(shared)),
-        // The translator refuses a temporary and an unlogged relation
-        // (FIXME(pg-unlogged) there), so each relation is permanent.
+        // Temporary and unlogged relations are refused earlier, so all are permanent.
         Value::build_text("p"), // relpersistence
         Value::build_text(relkind_letter(class.relkind)),
         Value::from_i64(natts as i64),
@@ -1081,9 +1075,7 @@ impl Catalog for PostgresCatalog {
             CatalogCmd::DialectCatalog(statement) => {
                 return crate::user_types::emit_type_statement(program, ctx, statement.sql)
             }
-            // `CheckAttributeType` runs when PostgreSQL makes the relation or
-            // the column, before their catalog rows. ADD COLUMN puts the new
-            // column last.
+            // PostgreSQL checks column types before it writes the catalog rows.
             CatalogCmd::CreateTable(table) => {
                 check_column_types(ctx.schema, table.table.columns())?
             }
@@ -1361,8 +1353,6 @@ impl Catalog for PostgresCatalog {
                 crate::constraints::emit_dropped_column(program, ctx.schema, column)?;
                 emit_dependencies_after_dropped_column(program, ctx, column)?;
             }
-            // A trigger has no class row, and neither has a virtual table or
-            // a schema.
             CatalogCmd::CreateTrigger(_)
             | CatalogCmd::DropTrigger(_)
             | CatalogCmd::CreateVirtualTable(_)
@@ -1436,8 +1426,7 @@ impl Catalog for PostgresCatalog {
     }
 }
 
-/// Fails as `CheckAttributeType` does when one of `columns`, the columns of
-/// a new relation or a new column, has a pseudo-type (42P16).
+/// Fails with 42P16 when a new column has a pseudo-type, as `CheckAttributeType` does.
 fn check_column_types<'a>(
     schema: &Schema,
     columns: impl IntoIterator<Item = &'a turso_core::schema::Column>,
@@ -2295,7 +2284,7 @@ impl<'a> ClassRowWriter<'a> {
                 ));
             }
             emit_class_row_rename(program, &self.cursors, namespace, old_name, new_name);
-            // The row type of a relation has the name of the relation.
+            // The row type has the relation's name.
             crate::user_types::emit_rename_row_type(
                 program,
                 self.schema,
@@ -2466,8 +2455,7 @@ pub(crate) fn translate_access_statement(
                     &column_acls,
                 );
             }
-            // The row type of a relation has the owner of the relation
-            // (ATExecChangeOwner, through AlterTypeOwnerInternal).
+            // The row type has the relation's owner.
             crate::user_types::emit_row_type_owner(program, schema, class.oid, owner)?;
         }
         AccessStatement::Grant {

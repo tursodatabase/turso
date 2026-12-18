@@ -1,14 +1,12 @@
-//! Compares the types that binding gives the result columns of a statement
-//! with the types of PostgreSQL's PREPARE.
+//! Compares the result column types that binding gives with PostgreSQL's PREPARE.
 //! ORACLE_MODE=relaxed (default) reports Turso 0A000 separately. In strict
 //! mode every Turso 0A000 fails, even when PostgreSQL also returns 0A000.
 //! PG_DSN=postgresql://localhost/postgres cargo test -p turso_pg --lib type_differential::generated -- --ignored --nocapture
 //! SEED, GEN_CASES and WRONG_ARGS control generation. SAVE_CASES writes
 //! the fixture DDL and queries. REPLAY_CASES reads a trusted file in that format.
 //! Only fixture DDL runs. A mismatch fails the test after all cases are reported.
-//! With COMPARE_VALUES=1, `values::result_values_agree_with_postgres` also
-//! runs the generated statements on one row and compares the values and the
-//! SQLSTATEs.
+//! With COMPARE_VALUES=1, `values::result_values_agree_with_postgres` also compares values
+//! and SQLSTATEs on one row.
 
 mod cases;
 mod expressions;
@@ -35,8 +33,7 @@ fn fixture(pg: &LivePg, ddl: &str) -> Connection {
     conn
 }
 
-/// Runs `ddl` on the server in a private schema that the server drops when
-/// the connection ends.
+/// Runs `ddl` on the server in a private schema that is dropped when the connection ends.
 fn pg_fixture(pg: &LivePg, ddl: &str) {
     assert_eq!(
         pg.query("SHOW server_version_num").unwrap()[0][0]

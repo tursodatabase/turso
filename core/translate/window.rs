@@ -2822,12 +2822,8 @@ fn emit_window_range_test(
 }
 
 /// Fails unless a RANGE frame ordered by `order_expr` may have the offset
-/// `offset`. The ORDER BY value sorts with SQLite's comparison, so the frame
-/// takes any offset of a SQLite type, checked when the statement runs, as in
-/// SQLite. A NULL, a string or a parameter is read when the statement runs
-/// too. An array takes no offset and is no offset, and neither is a row value
-/// such as `(a, b)` or a value whose type nothing declares or isn't known
-/// yet, such as the result of `+` on an array.
+/// `offset`. Any SQLite type works and is checked at run time, as in SQLite. Arrays,
+/// row values and values of unknown type are refused.
 ///
 /// `offset` is None when it is not a constant: the frame then reads it as
 /// NULL, as SQLite does.
@@ -2855,9 +2851,8 @@ fn check_range_offset_type(order_expr: &Expr, offset: Option<&Expr>, env: &TypeE
     Ok(())
 }
 
-/// Whether a value of type `ty` can be the ORDER BY value of a RANGE frame
-/// with an offset, or the offset: a value of a SQLite type, or one that is
-/// read when the statement runs.
+/// Whether a value of `ty` can be a RANGE frame's ORDER BY value or offset: a SQLite
+/// type, or a value read at run time.
 fn takes_range_offsets(ty: &ExprType) -> bool {
     match ty {
         ExprType::Null | ExprType::Untyped | ExprType::Builtin(_) => true,

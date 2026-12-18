@@ -528,9 +528,8 @@ fn connect(db: &TempDatabase, mvcc: bool) -> Connection {
 
 #[turso_macros::test]
 fn chosen_names_of_foreign_keys_of_create_table_are_kept_after_reopen(db: TempDatabase) {
-    // GIVEN: a table whose two foreign keys on `x` have no name, and a CHECK
-    // constraint that has the name that PostgreSQL would choose for the
-    // second key.
+    // GIVEN: two unnamed foreign keys on `x`, and a CHECK with the name that PostgreSQL would
+    // choose for the second key.
     let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE zp (a int PRIMARY KEY);

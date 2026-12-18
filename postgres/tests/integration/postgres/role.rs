@@ -692,9 +692,8 @@ fn current_user_and_session_user_name_the_superuser() {
 #[test]
 fn create_role_keeps_the_last_inserted_rowid() {
     let db = TempDatabase::builder().build();
-    // A session puts the table in a schema. A connection of the engine with
-    // no session would put it in the root namespace, where a statement of
-    // PostgreSQL finds no table.
+    // A session puts the table in a schema. Without one it would go to the root namespace,
+    // where PostgreSQL statements find no table.
     let conn = db.connect_postgres();
     conn.execute("CREATE TABLE t (x int)").unwrap();
     conn.execute("INSERT INTO t VALUES (1), (2), (3)").unwrap();

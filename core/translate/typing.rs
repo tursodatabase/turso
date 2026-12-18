@@ -449,21 +449,18 @@ pub(crate) struct StatementTyping {
     /// The code of each aggregate call. Name binding makes it, because the planner does not
     /// know the argument types.
     aggregates: RefCell<Vec<(Expr, crate::sync::Arc<crate::dialect::DialectAggregate>)>>,
-    /// The function that the typer chose for each call that the statement
-    /// writes without a schema, with the written name and the number of
-    /// written arguments. None when the statement does not keep them: only
-    /// a statement that stores the text of its expressions does, to store
-    /// the schema of each function with it
+    /// The typer's choice for each unqualified call, with its written name and argument
+    /// count. None unless the statement stores its expression text
     /// ([crate::translate::stored_names::statement_with_call_schemas]).
     written_calls: RefCell<Option<Vec<WrittenCall>>>,
 }
 
-/// A call that a statement writes without a schema, and what the typer
-/// resolved its name to: a function, or a type for the call form of a cast.
+/// An unqualified call and what the typer resolved it to: a function, or a type for a
+/// cast written as a call.
 #[derive(Debug, Clone)]
 pub(crate) struct WrittenCall {
     pub(crate) name: String,
-    /// The number of arguments that the statement writes.
+    /// The number of written arguments.
     pub(crate) args: usize,
     pub(crate) target: crate::dialect::CallTarget,
 }
@@ -484,19 +481,17 @@ impl StatementTyping {
         }
     }
 
-    /// Starts to keep the function of each call that the statement writes
-    /// without a schema.
+    /// Starts recording the typer's choice for each unqualified call.
     fn keep_written_calls(&self) {
         self.written_calls.borrow_mut().get_or_insert_default();
     }
 
-    /// Whether the statement stores the schema of the function of each call
-    /// that it writes without one.
+    /// Whether the statement records its unqualified calls.
     pub(super) fn keeps_written_calls(&self) -> bool {
         self.written_calls.borrow().is_some()
     }
 
-    /// Keeps `call`, a call that the statement writes without a schema.
+    /// Records an unqualified call.
     pub(super) fn add_written_call(&self, call: WrittenCall) {
         self.written_calls
             .borrow_mut()
@@ -505,14 +500,12 @@ impl StatementTyping {
             .push(call);
     }
 
-    /// The calls of [Self::add_written_call], or nothing when the statement
-    /// does not keep them.
+    /// The recorded calls, or none when the statement does not record them.
     fn written_calls(&self) -> Vec<WrittenCall> {
         self.written_calls.borrow().clone().unwrap_or_default()
     }
 
-    /// Keeps `aggregate`, the call site and the code of the aggregate call
-    /// `call`, for the planner.
+    /// Keeps the call site and code of the aggregate call `call`, for the planner.
     pub(super) fn add_aggregate(
         &self,
         call: &Expr,

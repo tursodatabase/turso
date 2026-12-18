@@ -1,7 +1,5 @@
-//! The translator writes what the statement says and decides nothing about
-//! types. Each test here gives SQL and the AST that the translator must
-//! write for it: the name of an operator, of a function and of a type as
-//! PostgreSQL's grammar gives it, and the text of a constant as written.
+//! The translator writes what the statement says and decides nothing about types. Names of
+//! operators, functions and types are as PostgreSQL's grammar gives them.
 
 use turso_ast as ast;
 use turso_ast::{Expr, Literal, OperatorName, SqlValueFunction, Unresolved};
@@ -13,8 +11,7 @@ fn translate(sql: &str) -> Result<ast::Stmt, ParseError> {
     PostgreSQLTranslator::new().translate(&parse(sql).unwrap_or_else(|e| panic!("{sql}: {e}")))
 }
 
-/// The SQLSTATE and the message of the error that the translation of `sql`
-/// gives.
+/// The SQLSTATE and message of the error that translating `sql` gives.
 fn error(sql: &str) -> (String, String) {
     let parsed = parse(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     match PostgreSQLTranslator::new().translate_with_prereqs(&parsed) {
@@ -113,9 +110,8 @@ fn ty_with(type_name: &str, modifiers: &[Expr]) -> ast::Type {
     }
 }
 
-/// The type `type_name` of pg_catalog. The grammar names a type with a
-/// keyword name, such as `int` or `varchar`, with its schema, so that a type
-/// of a user with the same name does not hide it (SystemTypeName).
+/// A pg_catalog type. The grammar qualifies keyword type names such as `int`, so a user
+/// type with the same name does not hide them.
 fn sys(type_name: &str) -> ast::Type {
     in_pg_catalog(ty(type_name))
 }
@@ -168,8 +164,7 @@ fn subquery(sql: &str) -> Expr {
 fn a_number_keeps_the_text_that_the_scanner_gives() {
     for (sql, text) in [
         ("42", "42"),
-        // The scanner of PostgreSQL gives an integer that fits in 32 bits
-        // as a number, whatever its base.
+        // An integer that fits in 32 bits comes as a number, whatever its base.
         ("0x1F", "31"),
         ("0o17", "15"),
         ("0b11", "3"),
@@ -375,9 +370,7 @@ fn any_and_all_keep_the_operator_and_the_right_side() {
         expr("a <= ALL (SELECT b FROM t)"),
         quantified("<=", true, id("a"), subquery("SELECT b FROM t"))
     );
-    // transformSubLink names the operator of `x IN (subquery)` `=`, so
-    // after parse analysis `x = ANY (subquery)` is the same sublink, and
-    // ruleutils prints both as IN. No later step sees the difference.
+    // After parse analysis, `x = ANY (subquery)` and `x IN (subquery)` are the same sublink.
     assert_eq!(
         expr("a = ANY (SELECT b FROM t)"),
         Expr::InSelect {
@@ -394,8 +387,7 @@ fn any_and_all_keep_the_operator_and_the_right_side() {
             rhs: Box::new(select_of("SELECT b FROM t")),
         }
     );
-    // A schema on the operator name is kept: the name is looked up as
-    // written.
+    // A schema on the operator name is kept.
     assert_eq!(
         expr("a OPERATOR(pg_catalog.=) ANY (SELECT b FROM t)"),
         unresolved(Unresolved::Quantified {
@@ -574,8 +566,7 @@ fn a_type_keeps_every_modifier() {
         ("a::time(2)", sys_with("time", &[num("2")])),
         ("a::bit(4)", sys_with("bit", &[num("4")])),
         ("a::bit varying(8)", sys_with("varbit", &[num("8")])),
-        // The grammar writes the fields of an interval as a bit mask:
-        // DAY TO SECOND is 7176, and no fields with a precision is 32767.
+        // The grammar writes interval fields as a bit mask: DAY TO SECOND is 7176, none is 32767.
         (
             "a::interval day to second(3)",
             sys_with("interval", &[num("7176"), num("3")]),
@@ -585,8 +576,7 @@ fn a_type_keeps_every_modifier() {
             sys_with("interval", &[num("32767"), num("2")]),
         ),
         ("a::interval year", sys_with("interval", &[num("4")])),
-        // PostgreSQL refuses a modifier that the type does not take. The
-        // translator does not know which types take one.
+        // The translator does not know which types take a modifier. The typer refuses it.
         ("a::int4(3)", ty_with("int4", &[num("3")])),
         ("a::mytype('x')", ty_with("mytype", &[string("x")])),
         ("a::mytype(b)", ty_with("mytype", &[id("b")])),
@@ -598,8 +588,7 @@ fn a_type_keeps_every_modifier() {
 
 #[test]
 fn an_array_type_has_one_dimension() {
-    // PostgreSQL has one array type for an element type, whatever the
-    // number of brackets and the sizes in them.
+    // PostgreSQL has one array type per element type, whatever the brackets say.
     for sql in [
         "a::int[]",
         "a::int[][]",
@@ -741,8 +730,7 @@ fn the_grammar_names_the_function_of_special_syntax_and_keeps_the_syntax() {
     }
 }
 
-/// A call that the grammar writes for a special syntax of SQL
-/// (COERCE_SQL_SYNTAX), which a printer writes in that syntax again.
+/// A call that the grammar writes for special SQL syntax, which is printed in that syntax.
 fn sql_syntax(function: &str, args: Vec<Expr>) -> Expr {
     unresolved(Unresolved::SqlSyntaxCall(call(function, args)))
 }
@@ -882,8 +870,7 @@ fn arrays_subscripts_and_slices_are_their_nodes() {
         expr("a[1][b]"),
         subscript(id("a"), vec![item(num("1")), item(id("b"))])
     );
-    // Seven subscripts, which is more than the six that an array can have:
-    // the typer refuses it, the translator does not.
+    // Seven subscripts, more than an array can have: the typer refuses it, not the translator.
     assert!(translate("SELECT a[1][1][1][1][1][1][1]").is_ok());
     assert_eq!(
         expr("a[1:2]"),
@@ -1046,8 +1033,7 @@ fn limit_and_offset_are_as_written() {
         limit("SELECT a FROM t FETCH FIRST 3 ROWS ONLY"),
         Some((num("3"), None))
     );
-    // LIMIT ALL and LIMIT NULL are both a count of NULL, which is no limit
-    // (nodeLimit.c). OFFSET without LIMIT has the same count.
+    // LIMIT ALL, LIMIT NULL and OFFSET without LIMIT all have a NULL count: no limit.
     assert_eq!(
         limit("SELECT a FROM t LIMIT ALL"),
         Some((Expr::Literal(Literal::Null), None))
@@ -1164,8 +1150,7 @@ fn a_serial_column_is_an_integer_column_with_a_sequence() {
             .iter()
             .map(|constraint| &constraint.constraint)
             .collect();
-        // transformColumnDefinition: the default is
-        // nextval('schema.t_id_seq'::regclass), and the column is NOT NULL.
+        // The default is nextval('schema.t_id_seq'::regclass), and the column is NOT NULL.
         let default = ast::ColumnConstraint::Default(Box::new(call(
             "pg_catalog.nextval",
             vec![cast(string("public.t_id_seq"), ty("regclass"))],
@@ -1353,8 +1338,7 @@ fn create_function_gives_the_types_next_to_the_statement() {
         ]
     );
     assert_eq!(definition.return_type, sys_with("varchar", &[num("5")]));
-    // The body is as written: no cast to the return type, and the
-    // parameter `a` is a name.
+    // The body is as written: no cast to the return type, and `a` is a name.
     assert_eq!(
         definition.body,
         op(
@@ -1389,8 +1373,7 @@ fn prepare_gives_the_types_next_to_the_query() {
             array_of(ty("text")),
         ]
     );
-    // The query has no casts added: `$4` has no type here, and the typer
-    // finds it.
+    // No casts are added: `$4` has no type here, and the typer finds it.
     assert_eq!(statement.query, "SELECT $1, $2, $3, $4");
     let statement = prepare("PREPARE q AS SELECT 1").unwrap().unwrap();
     assert!(statement.parameter_types.is_empty());

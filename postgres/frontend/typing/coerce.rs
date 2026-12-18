@@ -1,7 +1,6 @@
 // Translated from PostgreSQL 18.4, src/backend/parser/parse_coerce.c. See licenses/postgres-license.md.
 
-//! Conversions between types: which exist, and the expression that does
-//! one.
+//! Port of parse_coerce.c: which type conversions exist, and the expression for each.
 
 use turso_ast::{CoercionForm, CollationId, Datum, Expr, TypeId, Typed};
 use turso_pg_catalog::errcodes;
@@ -15,19 +14,17 @@ use crate::typing::nodes::{
 use crate::typing::oids::*;
 use crate::typing::typer::{Parse, Typer};
 
-/// Where a conversion is written (`CoercionContext`). A later one allows
-/// every cast that an earlier one allows.
+/// Port of `CoercionContext`. A later context allows every cast that an earlier one allows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum CoercionContext {
-    /// A conversion that an expression needs and that nobody wrote.
+    /// A conversion that nobody wrote.
     Implicit,
-    /// The assignment of a value to a column.
     Assignment,
     /// A written cast: `CAST(x AS t)` or `x::t`.
     Explicit,
 }
 
-/// What `select_common_type` does for inputs of different type categories.
+/// What `select_common_type` does when inputs have different type categories.
 #[derive(Clone, Copy)]
 enum CategoryMismatch<'a> {
     /// Returns no type.
@@ -38,27 +35,23 @@ enum CategoryMismatch<'a> {
     Arguments,
 }
 
-/// How to convert between two types (`CoercionPathType`).
+/// Port of `CoercionPathType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CoercionPath {
-    /// No conversion exists.
     None,
-    /// A call of the function with this oid.
+    /// A call of the cast function with this oid.
     Func(Oid),
-    /// The two types have the same stored values.
+    /// The two types store the same values.
     RelabelType,
     /// A conversion of each element of an array.
     ArrayCoerce,
-    /// The output function of the source and the input function of the
-    /// target.
+    /// The source's output function, then the target's input function.
     CoerceViaIo,
 }
 
 impl Parse<'_> {
-    /// `coerce_to_target_type`: converts `expr` of type `exprtype` to
-    /// `targettype` with modifier `targettypmod`, or returns None when
-    /// `ccontext` allows no such conversion. `cformat` is how a printer
-    /// shows the conversion.
+    /// Port of `coerce_to_target_type`. Returns None when `ccontext` allows no conversion.
+    /// - `cformat`: how a printer shows the conversion.
     pub(super) fn coerce_to_target_type(
         &mut self,
         expr: Expr,
@@ -72,8 +65,7 @@ impl Parse<'_> {
             return Ok(None);
         }
 
-        // A COLLATE at the top of the input stays at the top of the result,
-        // because COLLATE binds more loosely than a cast in the SQL standard.
+        // COLLATE binds more loosely than a cast, so it stays on top.
         let mut expr = expr;
         let mut top_collation = None;
         loop {
@@ -92,17 +84,14 @@ impl Parse<'_> {
             }
         }
 
-        // PostgreSQL compares the result with the input by identity; a Const
-        // and a Param are changed in place, so they count as the input. Only
-        // a modifier step can add a second node, so the input is kept only
-        // then.
+        // Keep the input only when a typmod step can add a second node. PostgreSQL compares
+        // by identity, and a Const or Param that changed in place still counts as the input.
         let input = (targettypmod >= 0).then(|| expr.clone());
         let result =
             self.coerce_type(expr, exprtype, targettype, targettypmod, ccontext, cformat)?;
 
-        // The modifier is applied in a separate step, so that a cast to
-        // varchar(n) is a cast to varchar and then a length check. When both
-        // steps add a node, the inner one is shown as implicit.
+        // The typmod is a separate step: varchar(n) is a cast to varchar, then a length
+        // check. When both steps add a node, the inner one is shown as implicit.
         let hide_input_coercion = input.is_some_and(|input| {
             result != input
                 && !matches!(
@@ -132,10 +121,8 @@ impl Parse<'_> {
         Ok(Some(result))
     }
 
-    /// `coerce_type`: converts `node` of type `input_type_id` to
-    /// `target_type_id`. The caller checked with `can_coerce_type` that the
-    /// conversion exists. The modifier is only used for a constant with no
-    /// type; `coerce_type_typmod` applies it to other values.
+    /// Port of `coerce_type`. The caller checked the conversion with `can_coerce_type`.
+    /// The typmod is only used for an untyped constant.
     pub(super) fn coerce_type(
         &mut self,
         node: Expr,
@@ -152,8 +139,6 @@ impl Parse<'_> {
             target_type_id,
             ANYOID | ANYELEMENTOID | ANYNONARRAYOID | ANYCOMPATIBLEOID | ANYCOMPATIBLENONARRAYOID
         ) {
-            // The function takes any type: no conversion. An unknown
-            // constant stays unknown here.
             return Ok(node);
         }
         if matches!(
@@ -167,8 +152,7 @@ impl Parse<'_> {
                 | ANYCOMPATIBLEMULTIRANGEOID
         ) && input_type_id != UNKNOWNOID
         {
-            // A domain over an array, enum or range type is passed as its
-            // base type, so that the function sees a type that it knows.
+            // Pass a domain over array, enum or range as its base type, which the function knows.
             let base_type_id = self.get_base_type(input_type_id)?;
             if base_type_id != input_type_id {
                 return Ok(typed(Typed::Relabel {
@@ -190,15 +174,13 @@ impl Parse<'_> {
             );
         }
         if let Some(Typed::Param { ty, .. }) = as_typed(&node) {
-            // variable_coerce_param_hook: a parameter with no type takes the
-            // type that its first use wants.
+            // An untyped parameter takes the type of its first use (`variable_coerce_param_hook`).
             if ty.id.0 == UNKNOWNOID {
                 return self.coerce_unknown_param(node, target_type_id);
             }
         }
         if let Expr::Typed(typed_node) = &node {
             if matches!(**typed_node, Typed::Collate { .. }) {
-                // The COLLATE stays above the conversion.
                 let Expr::Typed(typed_node) = node else {
                     unreachable!("checked above");
                 };
@@ -229,8 +211,6 @@ impl Parse<'_> {
             let mut base_type_mod = target_type_mod;
             let base_type_id = self.get_base_type_and_typmod(target_type_id, &mut base_type_mod)?;
             if pathtype != CoercionPath::RelabelType {
-                // A domain target gets the conversion to its base type and
-                // then the checks of the domain.
                 let result = self.build_coercion_expression(
                     node,
                     pathtype,
@@ -249,9 +229,7 @@ impl Parse<'_> {
                     false,
                 );
             }
-            // The types are binary-compatible. A domain target still needs
-            // its checks; any other target is a RelabelType, so that the
-            // expression shows its new type.
+            // Binary-compatible. A RelabelType still shows the new type.
             if base_type_id != target_type_id {
                 return self.coerce_to_domain(
                     node,
@@ -271,24 +249,20 @@ impl Parse<'_> {
             }));
         }
         if input_type_id == RECORDOID && self.is_complex(target_type_id)? {
-            // FIXME(pg-composite): coerce_record_to_complex converts each
-            // field of a ROW() to the type of the same column of the
-            // composite type, which it reads from pg_attribute
-            // (lookup_rowtype_tupdesc). The typer has no pg_attribute lookup.
+            // FIXME(pg-composite): converting a ROW() to a composite type needs the fields'
+            // types from pg_attribute. The typer has no pg_attribute lookup.
             return Err(Error::unsupported(format!(
                 "cast of a row to composite type {} is not supported",
                 self.format_type_be(target_type_id)?
             )));
         }
         if target_type_id == RECORDOID && self.is_complex(input_type_id)? {
-            // A composite value is a record as it is.
             return Ok(node);
         }
         if target_type_id == RECORDARRAYOID && self.is_complex_array(input_type_id)? {
             return Ok(node);
         }
-        // typeInheritsFrom and typeIsOfTypedTable: can_coerce_type accepts
-        // them only through row_type_is_a, which accepts nothing.
+        // can_coerce_type accepts these only through row_type_is_a, which accepts nothing.
         Err(Error::internal(format!(
             "failed to find conversion function from {} to {}",
             self.format_type_be(input_type_id)?,
@@ -296,8 +270,7 @@ impl Parse<'_> {
         )))
     }
 
-    /// The branch of `coerce_type` for a constant of type unknown: reads the
-    /// text of the constant with the input function of the target type.
+    /// The `coerce_type` branch for an untyped constant: the target's input function reads it.
     fn coerce_unknown_const(
         &mut self,
         node: Expr,
@@ -312,14 +285,11 @@ impl Parse<'_> {
         let Typed::Const { value, .. } = *con else {
             unreachable!("the caller checked that the node is a Const");
         };
-        // The input function of the base type reads the text; domain_in is
-        // not called, so that the domain checks run when the statement runs.
+        // Use the base type's input function, not domain_in, so domain checks run at run time.
         let mut base_type_mod = target_type_mod;
         let base_type_id = self.get_base_type_and_typmod(target_type_id, &mut base_type_mod)?;
-        // Input functions follow the rules of an implicit conversion for
-        // length checks, so they get no modifier, and the caller applies the
-        // length conversion. interval needs the modifier to read its input
-        // as the SQL standard says.
+        // Input functions get no typmod, and the caller applies the length conversion.
+        // Only interval needs the typmod to read its input.
         let input_type_mod = if base_type_id == INTERVALOID {
             base_type_mod
         } else {
@@ -327,8 +297,6 @@ impl Parse<'_> {
         };
         let base_type = self.type_row(base_type_id)?;
         let value = match value {
-            // The input functions of the base types are strict: NULL stays
-            // NULL and no function runs (InputFunctionCall).
             Datum::Null => Datum::Null,
             Datum::Text(text) => self.string_type_datum(&base_type, &text, input_type_mod)?,
             other => {
@@ -353,10 +321,8 @@ impl Parse<'_> {
         )
     }
 
-    /// `coerce_to_domain`: applies the constraints of the domain `type_id`
-    /// to `arg`, which has the base type of the domain. Returns `arg` when
-    /// `type_id` is not a domain. With `hide_input_coercion`, the node of
-    /// `arg` is shown as implicit.
+    /// Port of `coerce_to_domain`. Returns `arg` when `type_id` is not a domain.
+    /// With `hide_input_coercion`, `arg`'s node is shown as implicit.
     #[expect(clippy::too_many_arguments)]
     fn coerce_to_domain(
         &mut self,
@@ -375,8 +341,7 @@ impl Parse<'_> {
         if hide_input_coercion {
             hide_coercion_node(&mut arg);
         }
-        // The value gets the modifier of the base type first, so that the
-        // checks of the domain see the value that the domain stores.
+        // Apply the base type's typmod first, so the domain checks see the stored value.
         let arg = if base_type_mod >= 0 {
             self.coerce_type_typmod(
                 arg,
@@ -389,8 +354,6 @@ impl Parse<'_> {
         } else {
             arg
         };
-        // The collation is assigned later (parse_collate.c), and a domain
-        // has no modifier.
         Ok(typed(Typed::CoerceToDomain {
             arg,
             ty: turso_ast::TypeId(type_id),
@@ -399,9 +362,7 @@ impl Parse<'_> {
         }))
     }
 
-    /// `coerce_type_typmod`: makes a value of type `target_type_id` conform
-    /// to the modifier `target_typ_mod`, with the length-conversion function
-    /// of the type when it has one.
+    /// Port of `coerce_type_typmod`.
     fn coerce_type_typmod(
         &mut self,
         mut node: Expr,
@@ -411,15 +372,12 @@ impl Parse<'_> {
         cformat: CoercionForm,
         hide_input_coercion: bool,
     ) -> Result<Expr> {
-        // The value has the modifier already. A Const or a Var with the
-        // wrong modifier is not marked as right here; see below.
         if target_typ_mod == self.expr_typmod(&node)? {
             return Ok(node);
         }
         if hide_input_coercion {
             hide_coercion_node(&mut node);
         }
-        // A negative modifier means no length limit: no function runs.
         let pathtype = if target_typ_mod < 0 {
             CoercionPath::None
         } else {
@@ -435,8 +393,6 @@ impl Parse<'_> {
                 cformat,
             )
         } else {
-            // The value keeps its bits and only shows the modifier. The
-            // collation of the value stays, because the value is the same.
             let collation = self.expr_collation(&node)?;
             apply_relabel_type(
                 self.cx,
@@ -449,8 +405,7 @@ impl Parse<'_> {
         }
     }
 
-    /// `build_coercion_expression`: the expression that converts `node` by
-    /// `pathtype` to `target_type_id` with modifier `target_typ_mod`.
+    /// Port of `build_coercion_expression`.
     fn build_coercion_expression(
         &mut self,
         node: Expr,
@@ -463,8 +418,7 @@ impl Parse<'_> {
         match pathtype {
             CoercionPath::Func(func_id) => {
                 let procstruct = self.proc_row(func_id)?;
-                // A cast function takes the value, and optionally the
-                // modifier of the target and whether the cast is explicit.
+                // A cast function takes the value, and optionally the typmod and an explicit flag.
                 assert!(!procstruct.proretset);
                 assert_eq!(procstruct.prokind, PROKIND_FUNCTION);
                 let nargs = procstruct.proargtypes.len();
@@ -480,9 +434,7 @@ impl Parse<'_> {
                 if nargs == 3 {
                     args.push(make_bool_const(ccontext == CoercionContext::Explicit));
                 }
-                // exprTypmod reads the modifier of a cast function from its
-                // second argument (exprIsLengthCoercion). The node carries
-                // it, so that nothing has to read the argument again.
+                // The node carries the typmod, so nothing has to read the second argument again.
                 let result_typmod = if nargs >= 2 { target_typ_mod } else { -1 };
                 Ok(typed(Typed::Func {
                     function: turso_ast::FunctionId(func_id),
@@ -494,14 +446,11 @@ impl Parse<'_> {
                 }))
             }
             CoercionPath::ArrayCoerce => {
-                // The element conversion reads one element of the source
-                // array as a CaseTestExpr.
                 let mut source_base_type_mod = self.expr_typmod(&node)?;
                 let source_base_type_id = self
                     .get_base_type_and_typmod(self.expr_type(&node)?, &mut source_base_type_mod)?;
                 let source_element_type = self.get_element_type(source_base_type_id);
                 assert!(oid_is_valid(source_element_type));
-                // The modifier of an array is the modifier of its elements.
                 let ctest = typed(Typed::CaseTest {
                     ty: dialect_type(source_element_type, source_base_type_mod),
                     collation: CollationId::NONE,
@@ -520,8 +469,7 @@ impl Parse<'_> {
                     .ok_or_else(|| {
                         Error::internal("failed to coerce array element type as expected")
                     })?;
-                // The array has the modifier that the element conversion
-                // gives, which is not always the one that was asked for.
+                // The element conversion can give a different typmod than the one asked for.
                 let result_typmod = self.expr_typmod(&elemexpr)?;
                 Ok(typed(Typed::ArrayCoerce {
                     arg: node,
@@ -532,8 +480,6 @@ impl Parse<'_> {
                 }))
             }
             CoercionPath::CoerceViaIo => {
-                // The engine runs the output function of the source type and
-                // the input function of the target type.
                 let source_type_id = self.expr_type(&node)?;
                 let source = self.type_row(source_type_id)?;
                 self.require_implementation(source.typoutput)?;
@@ -553,8 +499,7 @@ impl Parse<'_> {
         }
     }
 
-    /// `coerce_to_boolean`: converts `node` to a boolean for the construct
-    /// that `construct_name` names in the error.
+    /// Port of `coerce_to_boolean`. `construct_name` names the construct in the error.
     pub(super) fn coerce_to_boolean(&mut self, node: Expr, construct_name: &str) -> Result<Expr> {
         let input_type_id = self.expr_type(&node)?;
         let mut node = node;
@@ -589,9 +534,7 @@ impl Parse<'_> {
         Ok(node)
     }
 
-    /// `coerce_to_specific_type_typmod`: converts `node` to `target_type_id`
-    /// with `target_typmod` for the construct that `construct_name` names in
-    /// the error.
+    /// Port of `coerce_to_specific_type_typmod`.
     fn coerce_to_specific_type_typmod(
         &mut self,
         node: Expr,
@@ -633,7 +576,7 @@ impl Parse<'_> {
         Ok(node)
     }
 
-    /// `coerce_to_specific_type`.
+    /// Port of `coerce_to_specific_type`.
     pub(super) fn coerce_to_specific_type(
         &mut self,
         node: Expr,
@@ -643,9 +586,7 @@ impl Parse<'_> {
         self.coerce_to_specific_type_typmod(node, target_type_id, -1, construct_name)
     }
 
-    /// `coerce_to_common_type`: converts `node` to the type that
-    /// `select_common_type` chose. `context` names the construct in the
-    /// error.
+    /// Port of `coerce_to_common_type`. `context` names the construct in the error.
     pub(super) fn coerce_to_common_type(
         &mut self,
         node: Expr,
@@ -681,8 +622,7 @@ impl Parse<'_> {
         }
     }
 
-    /// `select_common_typmod`: the modifier that all of `exprs` have with
-    /// type `common_type`, or -1.
+    /// Port of `select_common_typmod`. Returns -1 when the inputs differ.
     pub(super) fn select_common_typmod(&self, exprs: &[&Expr], common_type: Oid) -> Result<i32> {
         let mut result = -1;
         for (index, expr) in exprs.iter().enumerate() {
@@ -699,15 +639,13 @@ impl Parse<'_> {
         Ok(result)
     }
 
-    /// The types of `exprs`, for the functions that choose a common type.
     pub(super) fn expr_types(&self, exprs: &[&Expr]) -> Result<Vec<Oid>> {
         exprs.iter().map(|expr| self.expr_type(expr)).collect()
     }
 }
 
 impl Typer {
-    /// `can_coerce_type`: whether each of `input_typeids` converts to the
-    /// type at the same position of `target_typeids` in `ccontext`.
+    /// Port of `can_coerce_type`.
     pub(crate) fn can_coerce_type(
         &self,
         input_typeids: &[Oid],
@@ -719,17 +657,14 @@ impl Typer {
             if input_type_id == target_type_id {
                 continue;
             }
-            // "any" accepts every type.
             if target_type_id == ANYOID {
                 continue;
             }
-            // The polymorphic types are checked together below.
             if is_polymorphic_type(target_type_id) {
                 have_generics = true;
                 continue;
             }
-            // An unknown constant converts to every type, or fails when its
-            // text is read.
+            // An untyped constant converts to every type, or fails when its text is read.
             if input_type_id == UNKNOWNOID {
                 continue;
             }
@@ -738,8 +673,6 @@ impl Typer {
             {
                 continue;
             }
-            // A ROW() converts to a composite type, and a composite value is
-            // a record.
             if input_type_id == RECORDOID && self.is_complex(target_type_id)? {
                 continue;
             }
@@ -760,10 +693,8 @@ impl Typer {
         Ok(true)
     }
 
-    /// `select_common_type` on the types of the expressions: the type that
-    /// a UNION, a CASE or a similar construct gives to inputs of `types`.
-    /// With `context` None, inputs of different categories give 0 and no
-    /// error.
+    /// Port of `select_common_type`: the type of a UNION, CASE or similar construct.
+    /// With `context` None, inputs of different categories give 0 and no error.
     pub(super) fn select_common_type(&self, types: &[Oid], context: Option<&str>) -> Result<Oid> {
         let mismatch = match context {
             Some(context) => CategoryMismatch::Construct(context),
@@ -772,8 +703,7 @@ impl Typer {
         self.select_common_type_of(types, mismatch)
     }
 
-    /// `select_common_type_from_oids`: `select_common_type` for the
-    /// arguments of a function.
+    /// Port of `select_common_type_from_oids`.
     fn select_common_type_from_oids(&self, typeids: &[Oid], noerror: bool) -> Result<Oid> {
         let mismatch = if noerror {
             CategoryMismatch::NoType
@@ -783,17 +713,14 @@ impl Typer {
         self.select_common_type_of(typeids, mismatch)
     }
 
-    /// The rule of `select_common_type` and `select_common_type_from_oids`,
-    /// which differ only in the error for types of different categories.
+    /// The shared rule of the two `select_common_type` ports. Only the error differs.
     fn select_common_type_of(&self, types: &[Oid], mismatch: CategoryMismatch<'_>) -> Result<Oid> {
         assert!(!types.is_empty());
         let mut ptype = types[0];
-        // Inputs that all have one known type keep it, also when it is a
-        // domain.
+        // Inputs of one known type keep it, even a domain.
         if ptype != UNKNOWNOID && types.iter().all(|ntype| *ntype == ptype) {
             return Ok(ptype);
         }
-        // Domains count as their base types.
         ptype = self.get_base_type(ptype)?;
         let (mut pcategory, mut pispreferred) = self.get_type_category_preferred(ptype)?;
         for &ntype in &types[1..] {
@@ -803,12 +730,10 @@ impl Typer {
             }
             let (ncategory, nispreferred) = self.get_type_category_preferred(ntype)?;
             if ptype == UNKNOWNOID {
-                // The first type that is known.
                 ptype = ntype;
                 pcategory = ncategory;
                 pispreferred = nispreferred;
             } else if ncategory != pcategory {
-                // Types of different categories have no common type.
                 let message = match mismatch {
                     CategoryMismatch::NoType => return Ok(INVALID_OID),
                     CategoryMismatch::Construct(context) => format!(
@@ -827,22 +752,20 @@ impl Typer {
                 && self.can_coerce_type(&[ptype], &[ntype], CoercionContext::Implicit)?
                 && !self.can_coerce_type(&[ntype], &[ptype], CoercionContext::Implicit)?
             {
-                // The new type is the wider one: the old one converts to it
-                // implicitly and not the reverse.
+                // The new type is wider: the old one converts to it implicitly, not the reverse.
                 ptype = ntype;
                 pcategory = ncategory;
                 pispreferred = nispreferred;
             }
         }
-        // Inputs that are all unknown are text, as a string would be.
+        // All inputs are untyped: use text, as for a string.
         if ptype == UNKNOWNOID {
             ptype = TEXTOID;
         }
         Ok(ptype)
     }
 
-    /// `verify_common_type`: whether every one of `types` converts
-    /// implicitly to `common_type`.
+    /// Port of `verify_common_type`.
     pub(super) fn verify_common_type(&self, common_type: Oid, types: &[Oid]) -> Result<bool> {
         for &ntype in types {
             if !self.can_coerce_type(&[ntype], &[common_type], CoercionContext::Implicit)? {
@@ -852,9 +775,7 @@ impl Typer {
         Ok(true)
     }
 
-    /// `check_generic_type_consistency`: whether the actual argument types
-    /// agree with the polymorphic declared types of a function. It is the
-    /// test of `enforce_generic_type_consistency` without the errors.
+    /// Port of `check_generic_type_consistency`.
     fn check_generic_type_consistency(
         &self,
         actual_arg_types: &[Oid],
@@ -873,8 +794,7 @@ impl Typer {
         let mut have_anycompatible_nonarray = false;
         let mut anycompatible_actual_types: Vec<Oid> = Vec::new();
 
-        // Each polymorphic argument must agree with the others of its kind.
-        // An unknown argument agrees with everything.
+        // An untyped argument agrees with everything.
         for (&decl_type, &actual_type) in declared_arg_types.iter().zip(actual_arg_types) {
             let mut actual_type = actual_type;
             match decl_type {
@@ -948,7 +868,6 @@ impl Typer {
                     }
                     actual_type = self.get_base_type(actual_type)?;
                     if oid_is_valid(anycompatible_range_typeid) {
-                        // All anycompatiblerange arguments are one type.
                         if anycompatible_range_typeid != actual_type {
                             return Ok(false);
                         }
@@ -982,12 +901,9 @@ impl Typer {
             }
         }
 
-        // The element type of the array argument must be the anyelement
-        // type.
         if oid_is_valid(array_typeid) {
             if array_typeid == ANYARRAYOID {
-                // A pg_statistic column of type anyarray matches anyarray
-                // and nothing constrains its element type.
+                // A pg_statistic column of type anyarray. Nothing constrains its element type.
             } else {
                 let array_typelem = self.get_element_type(array_typeid);
                 if !oid_is_valid(array_typelem) {
@@ -1001,8 +917,6 @@ impl Typer {
             }
         }
 
-        // The range type of the multirange argument must be the anyrange
-        // type.
         if oid_is_valid(multirange_typeid) {
             let multirange_typelem = self.get_multirange_range(multirange_typeid);
             if !oid_is_valid(multirange_typelem) {
@@ -1018,7 +932,6 @@ impl Typer {
             }
         }
 
-        // The subtype of the range argument must be the anyelement type.
         if oid_is_valid(range_typeid) {
             let range_typelem = self.get_range_subtype(range_typeid);
             if !oid_is_valid(range_typelem) {
@@ -1038,8 +951,6 @@ impl Typer {
             return Ok(false);
         }
 
-        // The anycompatible family: the multirange gives the range, and the
-        // range gives one more type to unify.
         if oid_is_valid(anycompatible_multirange_typeid) {
             if oid_is_valid(anycompatible_range_typeid) {
                 if anycompatible_multirange_typelem != anycompatible_range_typeid {
@@ -1061,15 +972,13 @@ impl Typer {
             if !oid_is_valid(anycompatible_typeid) {
                 return Ok(false);
             }
-            // The common type must be one that every argument converts to.
             if !self.verify_common_type(anycompatible_typeid, &anycompatible_actual_types)? {
                 return Ok(false);
             }
             if have_anycompatible_nonarray && self.type_is_array_domain(anycompatible_typeid) {
                 return Ok(false);
             }
-            // The subtype of a range cannot be converted, so the common
-            // type must be exactly it.
+            // A range's subtype cannot be converted, so the common type must equal it.
             if oid_is_valid(anycompatible_range_typelem)
                 && anycompatible_range_typelem != anycompatible_typeid
             {
@@ -1079,11 +988,8 @@ impl Typer {
         Ok(true)
     }
 
-    /// `enforce_generic_type_consistency` with `allow_poly` false: checks
-    /// the actual argument types against the polymorphic declared types of
-    /// a function, replaces each polymorphic entry of `declared_arg_types`
-    /// that needs a conversion by the type to convert to, and returns the
-    /// result type that `rettype` stands for.
+    /// Port of `enforce_generic_type_consistency` with `allow_poly` false.
+    /// Replaces each polymorphic entry of `declared_arg_types` and returns the result type.
     pub(super) fn enforce_generic_type_consistency(
         &self,
         actual_arg_types: &[Oid],
@@ -1149,7 +1055,6 @@ impl Typer {
         let mut n_poly_args = 0;
         let mut anycompatible_actual_types: Vec<Oid> = Vec::new();
 
-        // Each polymorphic argument must agree with the others of its kind.
         for (&decl_type, &actual_type) in declared_arg_types.iter().zip(actual_arg_types) {
             let mut actual_type = actual_type;
             match decl_type {
@@ -1293,18 +1198,15 @@ impl Typer {
             }
         }
 
-        // A function with no polymorphic argument has its declared result.
         if n_poly_args == 0 && !have_poly_anycompatible {
             return Ok(rettype);
         }
 
         if n_poly_args > 0 {
-            // The element type of the array argument is the anyelement type.
             if oid_is_valid(array_typeid) {
                 let array_typelem = if array_typeid == ANYARRAYOID {
-                    // A pg_statistic column of type anyarray. It matches
-                    // anyarray alone, and its element type is not known, so
-                    // the function must not need that type.
+                    // A pg_statistic column of type anyarray. Its element type is unknown, so the
+                    // function must not need it.
                     if n_poly_args != 1
                         || (rettype != ANYARRAYOID && is_polymorphic_type_family1(rettype))
                     {
@@ -1335,7 +1237,6 @@ impl Typer {
                 }
             }
 
-            // The range type of the multirange argument is the anyrange type.
             if oid_is_valid(multirange_typeid) {
                 let multirange_typelem = self.get_multirange_range(multirange_typeid);
                 if !oid_is_valid(multirange_typelem) {
@@ -1355,12 +1256,9 @@ impl Typer {
                     )?);
                 }
             } else if have_anymultirange && oid_is_valid(range_typeid) {
-                // The multirange type of the anyrange type, for a result or
-                // an unknown argument of type anymultirange.
                 multirange_typeid = self.get_range_multirange(range_typeid);
             }
 
-            // The subtype of the range argument is the anyelement type.
             if oid_is_valid(range_typeid) {
                 let range_typelem = self.get_range_subtype(range_typeid);
                 if !oid_is_valid(range_typelem) {
@@ -1382,7 +1280,6 @@ impl Typer {
             }
 
             if !oid_is_valid(elem_typeid) {
-                // Only unknown arguments: nothing says what the type is.
                 return Err(mismatch(
                     "could not determine polymorphic type because input has type unknown"
                         .to_string(),
@@ -1406,8 +1303,6 @@ impl Typer {
         }
 
         if have_poly_anycompatible {
-            // The multirange gives the range, and the range gives one more
-            // type to unify.
             if oid_is_valid(anycompatible_multirange_typeid) {
                 if oid_is_valid(anycompatible_range_typeid) {
                     if anycompatible_multirange_typelem != anycompatible_range_typeid {
@@ -1428,7 +1323,6 @@ impl Typer {
                             self.format_type_be(anycompatible_multirange_typeid)?
                         )));
                     }
-                    // This enables the element type check below.
                     have_anycompatible_range = true;
                     anycompatible_actual_types.push(anycompatible_range_typelem);
                 }
@@ -1440,8 +1334,6 @@ impl Typer {
             if !anycompatible_actual_types.is_empty() {
                 anycompatible_typeid =
                     self.select_common_type_from_oids(&anycompatible_actual_types, false)?;
-                // The common type must be one that every argument converts
-                // to.
                 if !self.verify_common_type(anycompatible_typeid, &anycompatible_actual_types)? {
                     return Err(mismatch(
                         "arguments of anycompatible family cannot be cast to a common type"
@@ -1455,8 +1347,7 @@ impl Typer {
                     }
                 }
                 if have_anycompatible_range {
-                    // A range type is not found from its subtype, and its
-                    // subtype cannot be converted.
+                    // A range type cannot be found from its subtype.
                     if !oid_is_valid(anycompatible_range_typeid) {
                         return Err(undetermined("anycompatiblerange"));
                     }
@@ -1487,8 +1378,7 @@ impl Typer {
                     )));
                 }
             } else {
-                // Only unknown arguments: they are text, as in
-                // select_common_type. A range type is not found that way.
+                // Only untyped arguments: use text, as select_common_type does.
                 anycompatible_typeid = TEXTOID;
                 anycompatible_array_typeid = TEXTARRAYOID;
                 if have_anycompatible_range {
@@ -1499,7 +1389,6 @@ impl Typer {
                 }
             }
 
-            // The arguments convert to the types that were found.
             for decl_type in declared_arg_types.iter_mut() {
                 *decl_type = match *decl_type {
                     ANYCOMPATIBLEOID | ANYCOMPATIBLENONARRAYOID => anycompatible_typeid,
@@ -1511,8 +1400,6 @@ impl Typer {
             }
         }
 
-        // An unknown argument of a family-1 polymorphic type takes the type
-        // that the other arguments gave.
         if have_poly_unknowns {
             for (decl_type, &actual_type) in declared_arg_types.iter_mut().zip(actual_arg_types) {
                 if actual_type != UNKNOWNOID {
@@ -1530,7 +1417,6 @@ impl Typer {
                         *decl_type = array_typeid;
                     }
                     ANYRANGEOID => {
-                        // A range type is not found from its subtype.
                         if !oid_is_valid(range_typeid) {
                             return Err(undetermined("anyrange"));
                         }
@@ -1547,7 +1433,6 @@ impl Typer {
             }
         }
 
-        // The result type that the polymorphic result stands for.
         match rettype {
             ANYELEMENTOID | ANYNONARRAYOID | ANYENUMOID => Ok(elem_typeid),
             ANYARRAYOID => {
@@ -1603,42 +1488,36 @@ impl Typer {
                 }
                 Ok(anycompatible_multirange_typeid)
             }
-            // The result type is not polymorphic.
             _ => Ok(rettype),
         }
     }
 
-    /// `TypeCategory`: pg_type.typcategory.
+    /// Port of `TypeCategory`.
     pub(super) fn type_category(&self, typid: Oid) -> Result<char> {
         let (typcategory, _) = self.get_type_category_preferred(typid)?;
         assert_ne!(typcategory, TYPCATEGORY_INVALID);
         Ok(typcategory)
     }
 
-    /// `IsPreferredType`: whether `typid` is a preferred type of `category`,
-    /// or of its own category when `category` is `TYPCATEGORY_INVALID`.
+    /// Port of `IsPreferredType`.
     pub(super) fn is_preferred_type(&self, category: char, typid: Oid) -> Result<bool> {
         let (typcategory, typispreferred) = self.get_type_category_preferred(typid)?;
         Ok((category == typcategory || category == TYPCATEGORY_INVALID) && typispreferred)
     }
 
-    /// `IsBinaryCoercible`: whether a value of `srctype` can be passed as a
-    /// value of `targettype` with no conversion at run time.
+    /// Port of `IsBinaryCoercible`: no conversion at run time is needed.
     pub(crate) fn is_binary_coercible(&self, srctype: Oid, targettype: Oid) -> Result<bool> {
         Ok(self.is_binary_coercible_with_cast(srctype, targettype)?.0)
     }
 
-    /// `IsBinaryCoercibleWithCast`: `IsBinaryCoercible`, and the oid of the
-    /// pg_cast row that makes it so, or 0.
+    /// Port of `IsBinaryCoercibleWithCast`. Also returns the pg_cast row's oid, or 0.
     fn is_binary_coercible_with_cast(&self, srctype: Oid, targettype: Oid) -> Result<(bool, Oid)> {
         if srctype == targettype {
             return Ok((true, INVALID_OID));
         }
-        // Anything is coercible to any, anyelement or anycompatible.
         if matches!(targettype, ANYOID | ANYELEMENTOID | ANYCOMPATIBLEOID) {
             return Ok((true, INVALID_OID));
         }
-        // A domain is coercible to what its base type is.
         let srctype = if oid_is_valid(srctype) {
             self.get_base_type(srctype)?
         } else {
@@ -1660,7 +1539,6 @@ impl Typer {
         if accepted {
             return Ok((true, INVALID_OID));
         }
-        // Else pg_cast says: an implicit cast with no function.
         Ok(match self.catalog.cast(srctype, targettype) {
             Some(cast_form) if cast_form.castmethod == 'b' && cast_form.castcontext == 'i' => {
                 (true, cast_form.oid)
@@ -1669,15 +1547,13 @@ impl Typer {
         })
     }
 
-    /// `find_coercion_pathway`: how to convert a value of `source_type_id`
-    /// to `target_type_id` in `ccontext`.
+    /// Port of `find_coercion_pathway`.
     pub(super) fn find_coercion_pathway(
         &self,
         target_type_id: Oid,
         source_type_id: Oid,
         ccontext: CoercionContext,
     ) -> Result<CoercionPath> {
-        // Domains convert as their base types.
         let source_type_id = if oid_is_valid(source_type_id) {
             self.get_base_type(source_type_id)?
         } else {
@@ -1688,7 +1564,6 @@ impl Typer {
         } else {
             target_type_id
         };
-        // Domains over one base type are binary-compatible.
         if source_type_id == target_type_id {
             return Ok(CoercionPath::RelabelType);
         }
@@ -1706,7 +1581,6 @@ impl Typer {
                     )))
                 }
             };
-            // The cast applies when the context allows it.
             if ccontext >= castcontext {
                 result = match cast_form.castmethod {
                     'f' => CoercionPath::Func(cast_form.castfunc),
@@ -1721,10 +1595,8 @@ impl Typer {
                 };
             }
         } else {
-            // No pg_cast row. An array converts when its elements do.
-            // int2vector and oidvector are arrays in name only: their
-            // values have fixed bounds that an array conversion would
-            // break.
+            // No pg_cast row: an array converts when its elements do. int2vector and oidvector
+            // have fixed bounds that an array conversion would break.
             if target_type_id != OIDVECTOROID && target_type_id != INT2VECTOROID {
                 let target_elem = self.get_element_type(target_type_id);
                 let source_elem = self.get_element_type(source_type_id);
@@ -1736,8 +1608,7 @@ impl Typer {
                     result = CoercionPath::ArrayCoerce;
                 }
             }
-            // Every type converts to a string type on assignment, and from
-            // a string type with a written cast, through its text form.
+            // Any type converts to a string type on assignment, and back with an explicit cast.
             if result == CoercionPath::None
                 && ((ccontext >= CoercionContext::Assignment
                     && self.type_category(target_type_id)? == TYPCATEGORY_STRING)
@@ -1750,11 +1621,10 @@ impl Typer {
         Ok(result)
     }
 
-    /// `find_typmod_coercion_function`: the function that makes a value of
-    /// `type_id` conform to a modifier: the cast of the type to itself.
+    /// Port of `find_typmod_coercion_function`: the cast of the type to itself.
     fn find_typmod_coercion_function(&self, type_id: Oid) -> Result<CoercionPath> {
         let type_form = self.type_row(type_id)?;
-        // An array uses the function of its element type on each element.
+        // An array applies its element type's function to each element.
         let (type_id, is_array) = if crate::typing::lsyscache::is_true_array_type(&type_form) {
             (type_form.typelem, true)
         } else {
@@ -1773,15 +1643,14 @@ impl Typer {
         })
     }
 
-    /// `is_complex_array`: an array of a composite type.
+    /// Port of `is_complex_array`.
     fn is_complex_array(&self, typid: Oid) -> Result<bool> {
         let elemtype = self.get_element_type(typid);
         Ok(oid_is_valid(elemtype) && self.is_complex(elemtype)?)
     }
 }
 
-/// `hide_coercion_node`: shows the conversion node `node` as implicit, so
-/// that a printer shows only the outer one of two conversions.
+/// Port of `hide_coercion_node`: shows `node` as implicit, so a printer shows only the outer cast.
 fn hide_coercion_node(node: &mut Expr) {
     let format = match node {
         Expr::Typed(typed_node) => match &mut **typed_node {

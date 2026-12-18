@@ -1,9 +1,5 @@
-//! Changes to the stored text of a table. The stored text of a table of a
-//! user is a PostgreSQL `CREATE TABLE` statement, and it stays one after
-//! each `ALTER TABLE`: a change edits the tree that pg_query parses from the
-//! text, and pg_query prints the new text. PostgreSQL has no such text. It
-//! keeps a table as rows of pg_class, pg_attribute, pg_attrdef and
-//! pg_constraint, and a rename there changes one row.
+//! Edits the stored text of a user table, a PostgreSQL `CREATE TABLE` statement.
+//! An `ALTER TABLE` edits the parse tree of that text, and pg_query prints the new text.
 
 use pg_query::protobuf::{AlterTableType, ConstrType, CreateStmt, Node, RangeVar};
 use pg_query::NodeEnum;
@@ -12,11 +8,8 @@ use crate::policy_condition::for_each_node;
 use crate::translator::{bare_table_name, string_value};
 use crate::{parse_stored_table, ParseError};
 
-/// The stored text `stored` of a table after `statement`, an `ALTER TABLE`
-/// statement with one `ADD COLUMN`, `DROP COLUMN` or `ADD CONSTRAINT`.
-/// `statement` is the text that the session gave to the engine, so a
-/// column or a constraint that it adds goes into the stored text as the
-/// session wrote it there.
+/// The stored table text after an `ALTER TABLE` with one `ADD COLUMN`, `DROP COLUMN` or
+/// `ADD CONSTRAINT`. New columns and constraints keep the session's spelling.
 pub fn alter_stored_table(stored: &str, statement: &str) -> Result<String, ParseError> {
     let mut create = stored_create_table(stored)?;
     let mut parsed = parse_stored_table(statement)?;
@@ -78,10 +71,8 @@ pub fn alter_stored_table(stored: &str, statement: &str) -> Result<String, Parse
     print_create_table(create)
 }
 
-/// The stored text `stored` of a table after the table with the engine name
-/// `from` got the engine name `to`, or None when `stored` does not name the
-/// table. `stored` names it when it is the text of that table, or when a
-/// foreign key of it refers to that table.
+/// The stored text after the table `from` is renamed to `to`. None when `stored` names
+/// neither that table nor a foreign key to it.
 pub fn rename_table_in_stored_table(
     stored: &str,
     from: &str,
@@ -104,8 +95,7 @@ pub fn rename_table_in_stored_table(
         constraint.pktable.as_mut().map(&mut rename);
     });
     if is_renamed_table {
-        // An expression of the table can name a column with the name of
-        // the table before it: `t.a`.
+        // An expression can qualify a column with the old table name: `t.a`.
         let (from, to) = (bare_table_name(from), bare_table_name(to));
         for_each_column_ref(&mut create, &mut |fields| {
             if let [.., table, _column] = fields {
@@ -116,11 +106,8 @@ pub fn rename_table_in_stored_table(
     changed.then(|| print_create_table(create)).transpose()
 }
 
-/// The stored text `stored` of a table after column `from` of the table
-/// with the engine name `table` got the name `to`, or None when `stored`
-/// does not name the column. `stored` names it when it is the text of that
-/// table and the table has the column, or when a foreign key of it refers
-/// to the column.
+/// The stored text after column `from` of `table` is renamed to `to`. None when `stored`
+/// names neither that column nor a foreign key to it.
 pub fn rename_column_in_stored_table(
     stored: &str,
     table: &str,
@@ -150,8 +137,7 @@ pub fn rename_column_in_stored_table(
                 rename_it(column, from, to);
             }
         });
-        // A column name with a table name before it can only name this
-        // table, because an expression of a table reads no other table.
+        // A qualified column name can only name this table.
         for_each_column_ref(&mut create, &mut |fields| {
             if let Some(column) = fields.last_mut() {
                 rename_it(column, from, to);
@@ -170,32 +156,18 @@ pub fn rename_column_in_stored_table(
         .transpose()
 }
 
-/// A function call that an expression of a table statement writes with no
-/// schema before the name.
+/// An unqualified function call in an expression of a table statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnqualifiedCall {
-    /// The byte offset of the function name in the statement.
+    /// Byte offset of the function name in the statement.
     pub location: usize,
     pub name: String,
-    /// The number of arguments that the call writes.
     pub args: usize,
 }
 
-/// The function calls with no schema in the expressions that `statement`
-/// stores. `statement` is one CREATE TABLE statement, one ALTER TABLE
-/// statement that adds a column or a constraint, one CREATE INDEX statement
-/// or one CREATE POLICY statement. The expressions of a table are each
-/// DEFAULT, each CHECK and the expression of each generated column. The
-/// expressions of an index are its expression keys and its predicate. The
-/// expressions of a policy are its USING and WITH CHECK conditions.
-///
-/// A call in a part that the walk does not read would have no place, so an
-/// expression with such a part is refused: a node that the walk does not
-/// know and a window, and for a table or an index a subquery. PostgreSQL
-/// allows no subquery and no window in the expressions of a table or of an
-/// index. A condition of a
-/// policy can have a subquery. The walk reads a subquery that has no FROM,
-/// no WITH and no WINDOW clause, and another subquery is refused.
+/// The unqualified function calls in the stored expressions of a CREATE TABLE, ALTER TABLE
+/// ADD, CREATE INDEX or CREATE POLICY statement.
+/// Refuses an expression with a part that the walk does not read, so no call is missed.
 pub fn unqualified_calls_of_table_statement(
     statement: &str,
 ) -> Result<Vec<UnqualifiedCall>, ParseError> {
@@ -213,8 +185,6 @@ pub fn unqualified_calls_of_table_statement(
                 has_unread_part |= call.over.is_some();
                 if let [name] = call.funcname.as_slice() {
                     calls.push(UnqualifiedCall {
-                        // The grammar gives each call that a statement
-                        // writes the place of its name (makeFuncCall).
                         location: usize::try_from(call.location)
                             .expect("a function call has the place of its name"),
                         name: string_value(name)
@@ -288,8 +258,7 @@ pub fn unqualified_calls_of_table_statement(
     result.map(|()| calls)
 }
 
-/// The `CREATE TABLE` statement that `stored`, the stored text of a table,
-/// is.
+/// Parses the stored text of a table as its `CREATE TABLE` statement.
 fn stored_create_table(stored: &str) -> Result<CreateStmt, ParseError> {
     let mut parsed = parse_stored_table(stored)?;
     match parsed.protobuf.stmts.as_mut_slice() {
@@ -306,19 +275,9 @@ fn stored_create_table(stored: &str) -> Result<CreateStmt, ParseError> {
     })
 }
 
-/// Removes from `create`, a `CREATE TABLE` statement, each UNIQUE constraint
-/// that has exactly the columns of the PRIMARY KEY, in the same order.
-/// PostgreSQL keeps one index for such constraints, and the key takes the
-/// name of the first of them that has a name when the key has none
-/// (transformIndexConstraints in parse_utilcmd.c). Returns whether it
-/// removed a constraint.
-///
-/// PostgreSQL does this for the constraints of one statement. A UNIQUE
-/// constraint that a later `ALTER TABLE` adds on the columns of the key is
-/// a constraint of its own, with its own index. The stored text of a table
-/// has the constraints of both statements. So a statement loses the
-/// constraint before its text is stored (see `name_create_table`), and the
-/// stored text is read as it is.
+/// Removes each UNIQUE constraint with exactly the PRIMARY KEY columns, as PostgreSQL does.
+/// Returns whether it removed one. Call it only on a statement, never on stored text: there
+/// such a constraint came from ALTER TABLE and is a separate constraint.
 pub(crate) fn merge_unique_with_primary_key(create: &mut CreateStmt) -> bool {
     let is = |constraint: &pg_query::protobuf::Constraint, contype: ConstrType| {
         constraint.contype == contype as i32
@@ -330,7 +289,7 @@ pub(crate) fn merge_unique_with_primary_key(create: &mut CreateStmt) -> bool {
             .filter_map(|key| string_value(key).map(str::to_string))
             .collect()
     };
-    // A constraint of a column has no column list: its column is the key.
+    // A column constraint has no column list: its column is the key.
     let mut key: Option<Vec<String>> = None;
     for element in &create.table_elts {
         match element.node.as_ref() {
@@ -352,9 +311,7 @@ pub(crate) fn merge_unique_with_primary_key(create: &mut CreateStmt) -> bool {
     let Some(key) = key else {
         return false;
     };
-    // PostgreSQL merges two constraints only when their indexes are equal.
-    // The index of a key includes no other column, is not deferrable, and
-    // does not treat two NULLs as equal.
+    // PostgreSQL merges only equal indexes: no INCLUDE, not deferrable, NULLs distinct.
     let has_the_index_of_the_key = |constraint: &pg_query::protobuf::Constraint| {
         is(constraint, ConstrType::ConstrUnique)
             && constraint.including.is_empty()
@@ -380,10 +337,8 @@ pub(crate) fn merge_unique_with_primary_key(create: &mut CreateStmt) -> bool {
                 false
             }
             Some(NodeEnum::ColumnDef(column)) if key.as_slice() == [column.colname.clone()] => {
-                // DEFERRABLE and INITIALLY DEFERRED are nodes after the
-                // constraint that they change. A constraint with one of them
-                // stays, and a NOT DEFERRABLE or INITIALLY IMMEDIATE, which
-                // changes nothing, goes with its constraint.
+                // DEFERRABLE and INITIALLY DEFERRED are nodes after their constraint, and
+                // keep it. NOT DEFERRABLE and INITIALLY IMMEDIATE change nothing and go with it.
                 let attribute = |node: Option<&Node>| match node.and_then(|node| node.node.as_ref())
                 {
                     Some(NodeEnum::Constraint(constraint)) => {
@@ -435,12 +390,10 @@ pub(crate) fn merge_unique_with_primary_key(create: &mut CreateStmt) -> bool {
 pub(crate) fn print_create_table(create: CreateStmt) -> Result<String, ParseError> {
     NodeEnum::CreateStmt(create)
         .deparse(pg_query::DeparseOptions::default())
-        // pg_query fails to deparse only a node that it does not support.
         .map_err(|error| ParseError::not_supported(format!("this table definition: {error}")))
 }
 
-/// Calls `visit` with each constraint of `elements`, the elements of a
-/// table: the constraints of the table and the constraints of each column.
+/// Calls `visit` with each table and column constraint of `elements`.
 fn for_each_constraint<'a>(
     elements: impl IntoIterator<Item = &'a mut Node>,
     visit: &mut impl FnMut(&mut pg_query::protobuf::Constraint),
@@ -460,10 +413,8 @@ fn for_each_constraint<'a>(
     }
 }
 
-/// Calls `visit` with the name parts of each column that an expression of
-/// `create` names: a default, a CHECK constraint, the expression of a
-/// generated column. An expression with a node that the walk does not know
-/// is refused, because a name in it would keep its old value.
+/// Calls `visit` with the name parts of each column ref in a default, CHECK or generated
+/// expression. Refuses an unknown node, because a name in it would not be renamed.
 fn for_each_column_ref(
     create: &mut CreateStmt,
     visit: &mut impl FnMut(&mut [Node]),
@@ -504,8 +455,7 @@ mod tests {
 
     const T: &str = "__turso_ns2200_t";
 
-    /// The text that the schema stores for the statement `sql`, which
-    /// creates the table `t`.
+    /// The text that the schema stores for `sql`, which creates `t`.
     fn stored(sql: &str) -> String {
         crate::name_create_table(sql, T).unwrap()
     }
@@ -538,8 +488,7 @@ mod tests {
         for sql in [
             "CREATE TABLE t (a int  PRIMARY KEY, b int UNIQUE, UNIQUE (b, a))",
             "CREATE TABLE t (a int UNIQUE, UNIQUE (a))",
-            // The index of each of these constraints is not the index of
-            // the key, so PostgreSQL keeps the constraint.
+            // Each of these indexes differs from the key's index, so the constraint stays.
             "CREATE TABLE t (a int PRIMARY KEY UNIQUE DEFERRABLE)",
             "CREATE TABLE t (a int PRIMARY KEY, UNIQUE (a) DEFERRABLE)",
             "CREATE TABLE t (a int PRIMARY KEY, UNIQUE NULLS NOT DISTINCT (a))",
@@ -553,8 +502,6 @@ mod tests {
         }
     }
 
-    /// ALTER TABLE adds a UNIQUE constraint on the column of the key to the
-    /// stored text, and the stored text keeps it.
     #[test]
     fn stored_text_keeps_a_unique_constraint_that_alter_table_adds_on_the_key() {
         let stored = alter_stored_table(
@@ -580,8 +527,7 @@ mod tests {
             };
             constraints.len()
         };
-        // The schema load keeps the constraint. A statement with this text
-        // loses it.
+        // The schema load keeps the constraint. A statement with this text drops it.
         assert_eq!(translate(crate::translator::PostgreSQLTranslator::new()), 1);
         assert_eq!(
             translate(
@@ -711,8 +657,7 @@ mod tests {
         );
     }
 
-    /// A new name that is a keyword stays a name: pg_query prints it in
-    /// quotes, and the keyword `user` of the same text stays the keyword.
+    /// pg_query quotes a new name that is a keyword. The keyword `user` in the text stays.
     #[test]
     fn rename_column_to_the_spelling_of_a_keyword_quotes_the_name() {
         let stored = format!("CREATE TABLE {T} (c text DEFAULT user, CHECK (c <> user))");
@@ -740,8 +685,7 @@ mod tests {
         );
     }
 
-    /// Each call with no schema, as its name, its number of arguments and
-    /// the text of the statement from its place.
+    /// Each unqualified call: its name, its argument count and the statement text from its offset.
     fn calls(statement: &str) -> Vec<(String, usize, &str)> {
         unqualified_calls_of_table_statement(statement)
             .unwrap()

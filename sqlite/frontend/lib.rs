@@ -113,8 +113,7 @@ impl Dialect for SqliteDialect {
         self
     }
 
-    // SQLite types expressions during code generation, with the engine's
-    // rules.
+    // SQLite types expressions during code generation, with the engine's rules.
     fn typer<'a>(&'a self, _schema: Option<&'a Schema>) -> Option<&'a dyn DialectTyper> {
         None
     }
@@ -161,7 +160,7 @@ impl Dialect for SqliteDialect {
         turso_core::dialect::format_rewritten_table_sql(self, stmt)
     }
 
-    // The stored text of every table is the text of the engine.
+    // Every stored table is engine text.
     fn rewrite_stored_table_sql(
         &self,
         _sql: &str,
@@ -184,7 +183,7 @@ impl Dialect for SqliteDialect {
         turso_core::dialect::parse_statement(self, sql)
     }
 
-    // The stored text of every index is the text of the engine.
+    // Every stored index is engine text.
     fn rewrite_stored_index_sql(
         &self,
         _sql: &str,
@@ -574,8 +573,7 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
-    // SQLite binds a value as it is, so a bound value has no form that a
-    // new program could read differently.
+    // SQLite binds values as they are, so a new program cannot read them differently.
     fn check_reprepared_parameters(
         &self,
         _old: Option<&[ast::DialectType]>,
@@ -588,8 +586,7 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
-    // Only the PostgreSQL parser makes a declared parameter, and the
-    // SQLite dialect has no type that a parameter can declare.
+    // Only the PostgreSQL parser makes declared parameters.
     fn check_declared_parameter_type(
         &self,
         _schema: &Schema,
@@ -602,8 +599,8 @@ impl DialectChecks for SqliteDialect {
         )))
     }
 
-    // SQLite refuses the names that start with sqlite_; Turso refuses its
-    // own prefixes too, with the same error.
+    // SQLite refuses names that start with sqlite_. Turso refuses its own prefixes with
+    // the same error.
     fn check_reserved_object_name(&self, name: &str) -> Result<()> {
         Err(LimboError::ParseError(format!(
             "Object name reserved for internal use: {name}"
@@ -627,8 +624,7 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
-    /// The tables of the user are in the root namespace, and a statement
-    /// may read the schema table.
+    /// User tables are in the root namespace, and a statement may read the schema table.
     fn check_names_stored_root_table(
         &self,
         _namespace: Option<&str>,
@@ -699,12 +695,12 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
-    // The collations of SQLite are the collations of the engine.
+    // SQLite's collations are the engine's collations.
     fn check_collate_clause(&self, _place: turso_core::dialect::CollatePlace) -> Result<()> {
         Ok(())
     }
 
-    // The order of the tree is the order of SQLite's keys.
+    // The tree order is SQLite's key order.
     fn check_without_rowid_table(&self) -> Result<()> {
         Ok(())
     }
@@ -713,9 +709,8 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
-    // The engine refuses a function that is not deterministic where it
-    // binds the call of a schema expression, as SQLite does
-    // (sqlite3ResolveSelfReference). SQLite has no other check.
+    // The engine refuses a non-deterministic function where it binds a schema
+    // expression call, as SQLite does. SQLite has no other check.
     fn check_schema_expression_is_immutable(
         &self,
         _kind: turso_core::dialect::SelfReference,

@@ -8,8 +8,7 @@ use crate::sync::{Arc, OnceLock};
 use crate::vtab::{VirtualTable, VirtualTableType};
 use turso_ext::VTabKind;
 
-/// Starts the schema of a database: the built-in catalog tables. A dialect
-/// adds its own tables to the builder.
+/// Starts a database schema with the built-in catalog tables. A dialect adds its own.
 pub fn schema_builder(rules: &'static dyn IdentRules) -> crate::Result<SchemaBuilder> {
     let builder = SchemaBuilder::new()?.ident_rules(rules);
     builtin_catalog(builder, rules)

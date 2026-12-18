@@ -1,12 +1,8 @@
-//! PostgreSQL 18's parse analysis of expressions, for the Turso AST: the
-//! type of each node, the function that each operator, call and cast runs,
-//! and the collation of each value.
+//! Port of PostgreSQL 18's parse analysis of expressions: types each node and picks the
+//! function of each operator, call and cast.
 //!
-//! [Typer] has the methods of the engine's typer hooks
-//! (`core/dialect/typer.rs`). It reads the catalog only through [Catalog],
-//! and asks the engine only through [Environment] and
-//! [turso_ast::BoundTypes]. Its result is a tree of [turso_ast::Typed]
-//! nodes or an [Error] with the SQLSTATE and the message of PostgreSQL.
+//! [Typer] implements the typer hooks of `core/dialect/typer.rs`. It reads the catalog only
+//! through [Catalog], and the rest of Turso only through [Environment].
 
 mod builtins;
 pub(crate) mod catalog;

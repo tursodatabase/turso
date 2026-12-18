@@ -1,10 +1,6 @@
-//! The catalog rows that the typer reads.
-//!
-//! [PgCatalog] has the built-in rows of the PostgreSQL 18 catalogs
-//! ([crate::typing::Builtins]) and, over them, the rows of the objects
-//! that statements created: the schemas, the functions and the types of
-//! users. A statement cannot create an operator, a cast or an operator
-//! class, so every other search gives the built-in rows.
+//! The catalog rows that the typer reads: the built-in PostgreSQL 18 rows, plus the
+//! schemas, functions and types that users created. Users cannot create operators,
+//! casts or opclasses, so those are always built-in.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -21,32 +17,22 @@ use crate::roles::RoleCatalog;
 use crate::sql_functions::SqlFunction;
 use crate::user_types::TypeCatalog;
 
-/// pg_language row `sql`.
 pub(crate) const SQL_LANGUAGE_OID: Oid = 14;
 
-/// The catalog rows of one schema version of a database.
+/// The catalog rows of one schema version.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PgCatalog {
-    /// The schemas that the database stores, with their oids. None for the
-    /// catalog of no database, which has the built-in schemas.
+    /// None when there is no database. Then only the built-in schemas exist.
     namespaces: Option<Arc<[(Oid, String)]>>,
-    /// The functions of users.
     functions: Arc<FunctionCatalog>,
-    /// The types of users.
     types: Arc<TypeCatalog>,
-    /// The relations, for the lookups of the ports ([crate::catalog_session]).
     classes: Arc<ClassCatalog>,
-    /// The roles, for the lookups of the ports and the checks of USAGE.
     roles: Arc<RoleCatalog>,
-    /// The privileges on the schemas, for the checks of USAGE. None for the
-    /// catalog of no database, which has no roles.
+    /// Schema privileges, for USAGE checks. None when there is no database.
     namespace_acls: Option<Arc<NamespaceAcls>>,
 }
 
 impl PgCatalog {
-    /// The catalog of the schemas `namespaces`, the functions `functions`,
-    /// the types `types`, the relations `classes`, the roles `roles` and the
-    /// privileges on the schemas `namespace_acls` that a database stores.
     pub(crate) fn new(
         namespaces: Arc<[(Oid, String)]>,
         functions: Arc<FunctionCatalog>,
@@ -65,8 +51,7 @@ impl PgCatalog {
         }
     }
 
-    /// Whether the lookups of `usage` may use the schema `namespace`
-    /// (`object_aclcheck` with ACL_USAGE).
+    /// Whether `usage` has USAGE on `namespace`.
     pub(crate) fn has_namespace_usage(&self, usage: &UsageCheck, namespace: Oid) -> bool {
         let Some(role) = usage.role() else {
             return true;
@@ -80,7 +65,6 @@ impl PgCatalog {
         )
     }
 
-    /// The types of users.
     pub(crate) fn user_types(&self) -> &TypeCatalog {
         &self.types
     }
@@ -93,18 +77,15 @@ impl PgCatalog {
         &self.roles
     }
 
-    /// The function of a user with the pg_proc oid `oid`.
     pub(crate) fn sql_function(&self, oid: Oid) -> Option<&Arc<SqlFunction>> {
         self.functions.by_oid(oid)
     }
 }
 
-/// The oid of the pg_namespace row of `namespace`.
 pub(crate) fn pg_namespace_oid(namespace: turso_core::NamespaceId) -> Oid {
     Oid::try_from(namespace_oid(namespace)).expect("the oid of a schema is an oid")
 }
 
-/// The pg_proc row of the function `function` of a user.
 fn user_proc_row(function: &SqlFunction) -> ProcRow {
     let definition = &function.definition;
     ProcRow {
@@ -125,8 +106,7 @@ fn user_proc_row(function: &SqlFunction) -> ProcRow {
         prorettype: definition.return_type,
         proargtypes: Cow::Owned(definition.argument_types.clone()),
         proallargtypes: None,
-        // FIXME(pg-sql-functions): a function of a user has no OUT
-        // parameters and no names of its arguments in pg_proc yet.
+        // FIXME(pg-sql-functions): user functions have no OUT parameters or argument names yet.
         proargmodes: None,
         proargnames: None,
         proargdefaults: None,
@@ -142,8 +122,7 @@ impl Catalog for PgCatalog {
         if let Some((oid, _)) = namespaces.iter().find(|(_, stored)| stored == name) {
             return Some(*oid);
         }
-        // `public` is a built-in row that DROP SCHEMA can remove. The
-        // database stores it while it exists.
+        // DROP SCHEMA can remove the built-in `public`. The database stores it while it exists.
         Builtins
             .namespace_by_name(name)
             .filter(|oid| *oid != PG_PUBLIC_NAMESPACE)
