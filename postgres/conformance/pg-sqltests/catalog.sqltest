@@ -3688,3 +3688,31 @@ expect {
     __colour_1|f|t
     _colour|f|f
 }
+
+# These three catalogs are virtual tables of tursopg. Their columns are the
+# columns of PostgreSQL 18, in its order.
+test pg-attribute-pg-database-and-pg-proc-have-the-columns-of-postgresql {
+    SELECT c.relname, string_agg(a.attname::text, ',' ORDER BY a.attnum)
+        FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+        WHERE c.relnamespace = 11 AND a.attnum > 0
+            AND c.relname IN ('pg_attribute', 'pg_database', 'pg_proc')
+        GROUP BY c.relname ORDER BY c.relname;
+}
+expect {
+    pg_attribute|attrelid,attname,atttypid,attlen,attnum,atttypmod,attndims,attbyval,attalign,attstorage,attcompression,attnotnull,atthasdef,atthasmissing,attidentity,attgenerated,attisdropped,attislocal,attinhcount,attcollation,attstattarget,attacl,attoptions,attfdwoptions,attmissingval
+    pg_database|oid,datname,datdba,encoding,datlocprovider,datistemplate,datallowconn,dathasloginevt,datconnlimit,datfrozenxid,datminmxid,dattablespace,datcollate,datctype,datlocale,daticurules,datcollversion,datacl
+    pg_proc|oid,proname,pronamespace,proowner,prolang,procost,prorows,provariadic,prosupport,prokind,prosecdef,proleakproof,proisstrict,proretset,provolatile,proparallel,pronargs,pronargdefaults,prorettype,proargtypes,proallargtypes,proargmodes,proargnames,proargdefaults,protrftypes,prosrc,probin,prosqlbody,proconfig,proacl
+}
+
+test pg-attribute-attstattarget-is-null-and-builtin-prosupport-is-a-name {
+    CREATE TABLE t (a int);
+    SELECT attstattarget IS NULL FROM pg_attribute WHERE attrelid = 't'::regclass AND attname = 'a';
+    SELECT prosupport FROM pg_proc WHERE oid = 2005;
+    SELECT dathasloginevt, datcollversion IS NULL OR datcollversion <> '' FROM pg_database
+        WHERE datname = current_database();
+}
+expect {
+    t
+    textlike_support
+    f|t
+}
