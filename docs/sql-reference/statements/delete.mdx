@@ -53,7 +53,7 @@ WHERE id IN (SELECT id FROM logs ORDER BY created_at ASC LIMIT 1000);
 
 ### DELETE on a View
 
-A view has no rows of its own. A `DELETE` on a view runs the `INSTEAD OF DELETE` triggers of the view for each row of the view that the `WHERE` clause selects, in place of a delete. The triggers can delete the rows of the tables of the view. Without such a trigger, the statement fails with `cannot modify v because it is a view`.
+A view has no rows of its own. A `DELETE` on a view runs the `INSTEAD OF DELETE` triggers of the view for each row of the view that the `WHERE` clause selects, in place of a delete. The triggers can delete the rows of the tables of the view. Without such a trigger, the statement fails with `cannot modify v because it is a view`. As in SQLite, a `RETURNING` clause counts as a trigger when the view has a trigger of another kind: the statement then fires no trigger, changes nothing, and returns its rows.
 
 ```sql
 CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT);

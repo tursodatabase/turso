@@ -919,6 +919,37 @@ pub(super) fn has_triggers_including_temp(
     false
 }
 
+/// Whether a trigger of any event and any time is on the table or view
+/// `table_name` of `namespace`, as SQLite's sqlite3TriggerList finds them:
+/// the triggers of its database when triggers are on, and the TEMP triggers
+/// on it.
+pub(super) fn has_any_trigger_including_temp(
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    table_name: &str,
+    connection: &crate::Connection,
+) -> bool {
+    let database_id = namespace.database_id;
+    let has_own_trigger = (database_id == crate::TEMP_DB_ID || connection.triggers_enabled())
+        && resolver.with_schema(database_id, |s| {
+            s.get_triggers_for_table(namespace.id, table_name)
+                .any(|trigger| match trigger.target_database_id {
+                    Some(target_db) => target_db == database_id,
+                    None => true,
+                })
+        });
+    has_own_trigger
+        || (database_id != crate::TEMP_DB_ID
+            && resolver.has_temp_database()
+            && resolver.with_schema(crate::TEMP_DB_ID, |s| {
+                s.get_triggers_for_table(NamespaceId::ROOT, table_name)
+                    .any(|trigger| match trigger.target_database_id {
+                        Some(target_db) => target_db == database_id,
+                        None => !has_temp_object(s, &trigger.table_name),
+                    })
+            }))
+}
+
 /// Whether the temp schema `temp_schema` has a table or a view named `name`,
 /// which an unqualified TEMP trigger on `name` is on.
 fn has_temp_object(temp_schema: &crate::schema::Schema, name: &str) -> bool {
