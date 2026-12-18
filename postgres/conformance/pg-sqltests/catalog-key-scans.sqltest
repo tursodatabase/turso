@@ -1,0 +1,113 @@
+# A scan of a catalog skips the rows that a term `=` on the first key
+# column of a catalog index cannot accept, such as pg_attribute.attrelid
+# or pg_class.oid. These tests compare an oid, a reg* value, an int8, an
+# int2, a text cast, NULL and an oid that no object has, on both sides of
+# a join and in correlated subqueries. A scan that skipped too many rows
+# would give lower counts.
+
+@database :memory:
+
+setup key-tables {
+    CREATE TABLE ka (id int PRIMARY KEY, n text);
+    CREATE TABLE kb (x int, y int, z int);
+    CREATE TABLE kr (r regclass, o oid, b bigint, s smallint, t text);
+    INSERT INTO kr VALUES (NULL, NULL, NULL, NULL, NULL), ('kb', 'kb'::regclass, 'kb'::regclass::oid::int8, 0, 'kb'), ('kb', 999999, 4294967295, -1, 'nope');
+}
+
+@setup key-tables
+test catalog-key-scan-of-an-oid-join {
+    SELECT c.relname, count(*) FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid WHERE c.relname IN ('ka', 'kb') AND a.attnum > 0 GROUP BY c.relname ORDER BY 1;
+    SELECT a.attname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'kb' AND a.attnum > 0 ORDER BY a.attnum;
+    SELECT count(*) FROM pg_class c, pg_attribute a WHERE c.oid = a.attrelid AND a.attname = 'z' AND c.relname = 'kb';
+    SELECT count(*) FROM pg_class c LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 WHERE c.relname IN ('ka', 'kb');
+    SELECT c.relname FROM pg_class c WHERE c.relname IN ('ka', 'kb') AND (SELECT count(*) FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0) = 2;
+    SELECT i.relname FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_class t ON t.oid = x.indrelid WHERE t.relname = 'ka';
+}
+expect {
+    ka|2
+    kb|3
+    x
+    y
+    z
+    1
+    5
+    ka
+    ka_pkey
+}
+
+@setup key-tables
+test catalog-key-scan-of-a-reg-value {
+    SELECT count(*) FROM pg_attribute WHERE attrelid = 'kb'::regclass AND attnum > 0;
+    SELECT count(*) FROM pg_class c WHERE c.oid = 'ka'::regclass;
+    SELECT count(*) FROM kr JOIN pg_attribute a ON a.attrelid = kr.r WHERE a.attnum > 0;
+    SELECT kr.t, (SELECT c.relname FROM pg_class c WHERE c.oid = kr.r) FROM kr ORDER BY kr.t NULLS FIRST;
+    SELECT DISTINCT p.proname FROM pg_aggregate g JOIN pg_proc p ON p.oid = g.aggfnoid WHERE p.proname = 'count';
+}
+expect {
+    3
+    1
+    6
+    |
+    kb|kb
+    nope|kb
+    count
+}
+
+@setup key-tables
+test catalog-key-scan-of-an-integer-argument {
+    SELECT count(*) FROM pg_attribute WHERE attrelid = 'kb'::regclass::oid::int8 AND attnum > 0;
+    SELECT kr.t, (SELECT count(*) FROM pg_attribute a WHERE a.attrelid = kr.b AND a.attnum > 0) FROM kr ORDER BY kr.t NULLS FIRST;
+    SELECT kr.t, (SELECT count(*) FROM pg_attribute a WHERE a.attrelid = kr.s) FROM kr ORDER BY kr.t NULLS FIRST;
+    SELECT kr.t, (SELECT count(*) FROM pg_attribute a WHERE a.attrelid = kr.o AND a.attnum > 0) FROM kr ORDER BY kr.t NULLS FIRST;
+}
+expect {
+    3
+    |0
+    kb|3
+    nope|0
+    |0
+    kb|0
+    nope|0
+    |0
+    kb|3
+    nope|0
+}
+
+@setup key-tables
+test catalog-key-scan-of-a-null-argument {
+    SELECT count(*) FROM pg_attribute WHERE attrelid = NULL::oid;
+    SELECT count(*) FROM pg_attribute a WHERE a.attrelid = (SELECT NULL::oid);
+    SELECT count(*) FROM (VALUES (NULL::oid), ('kb'::regclass::oid)) v(o) JOIN pg_attribute a ON a.attrelid = v.o WHERE a.attnum > 0;
+}
+expect {
+    0
+    0
+    3
+}
+
+@setup key-tables
+test catalog-key-scan-of-a-text-cast {
+    SELECT count(*) FROM pg_attribute WHERE attrelid = ('kb'::regclass::oid::text)::oid AND attnum > 0;
+    SELECT kr.t, (SELECT count(*) FROM pg_attribute a WHERE a.attrelid = kr.t::regclass AND a.attnum > 0) FROM kr WHERE kr.t <> 'nope' OR kr.t IS NULL ORDER BY kr.t NULLS FIRST;
+    SELECT count(*) FROM pg_class c JOIN pg_attribute a ON a.attrelid::text = c.oid::text WHERE c.relname = 'kb' AND a.attnum > 0;
+}
+expect {
+    3
+    |0
+    kb|3
+    3
+}
+
+@setup key-tables
+test catalog-key-scan-of-an-oid-that-no-object-has {
+    SELECT count(*) FROM pg_attribute WHERE attrelid = 4294967295;
+    SELECT count(*) FROM pg_attribute WHERE attrelid = -1;
+    SELECT count(*) FROM pg_attribute WHERE attrelid = 999999;
+    SELECT count(*) FROM pg_class WHERE oid = 0;
+}
+expect {
+    0
+    0
+    0
+    0
+}

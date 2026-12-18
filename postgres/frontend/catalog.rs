@@ -1,4 +1,4 @@
-use crate::catalog_columns::{typed_schema, ColumnInput};
+use crate::catalog_columns::{key_columns, key_scan_info, typed_schema, ColumnInput, KeyFilter};
 use crate::namespace::acl::role_has_namespace_privilege;
 use crate::namespace::namespace_oid;
 use crate::roles::predefined::{predefined_role_by_oid, predefined_role_oid, predefined_roles};
@@ -4586,13 +4586,17 @@ struct RowQuery {
 #[derive(Debug)]
 struct SnapshotCatalog<T> {
     inputs: Arc<[ColumnInput]>,
+    keys: Arc<[usize]>,
     rows: PhantomData<T>,
 }
 
 impl<T: SnapshotRows> SnapshotCatalog<T> {
     fn new() -> Self {
+        let schema = typed_schema(T::SCHEMA);
+        let inputs = ColumnInput::of_schema(&schema);
         Self {
-            inputs: ColumnInput::of_schema(&typed_schema(T::SCHEMA)).into(),
+            keys: key_columns(T::TABLE_OID, &schema, &inputs),
+            inputs: inputs.into(),
             rows: PhantomData,
         }
     }
@@ -4608,6 +4612,7 @@ impl<T: SnapshotRows> VirtualTableModule for SnapshotCatalog<T> {
     fn create(&self, _args: &[Value]) -> Result<Self::Table> {
         Ok(Self {
             inputs: self.inputs.clone(),
+            keys: self.keys.clone(),
             rows: PhantomData,
         })
     }
@@ -4634,6 +4639,7 @@ impl<T: SnapshotRows> VirtualTable for SnapshotCatalog<T> {
             statement: None,
             filled: false,
             keeps_rows: false,
+            key: None,
         })
     }
 
@@ -4642,22 +4648,12 @@ impl<T: SnapshotRows> VirtualTable for SnapshotCatalog<T> {
         constraints: &[ConstraintInfo],
         _order_by: &[OrderByInfo],
     ) -> Result<IndexInfo, ResultCode> {
-        let constraint_usages = constraints
-            .iter()
-            .map(|_| turso_ext::ConstraintUsage {
-                argv_index: None,
-                omit: false,
-            })
-            .collect();
-
-        Ok(IndexInfo {
-            idx_num: 0,
-            idx_str: None,
-            order_by_consumed: false,
-            estimated_cost: T::ESTIMATED_COST,
-            estimated_rows: T::ESTIMATED_ROWS,
-            constraint_usages,
-        })
+        Ok(key_scan_info(
+            &self.keys,
+            constraints,
+            T::ESTIMATED_COST,
+            T::ESTIMATED_ROWS,
+        ))
     }
 }
 
@@ -4677,12 +4673,27 @@ struct SnapshotCursor {
     /// join is filtered once per outer row, and a load reads the whole schema. Row
     /// query cells are not kept, because the statement can change them.
     keeps_rows: bool,
+    key: Option<KeyFilter>,
+}
+
+impl SnapshotCursor {
+    /// Moves to the next row from `current_row` that can match the key
+    /// term. False when there is none.
+    fn skip_to_match(&mut self) -> bool {
+        while let Some(row) = self.rows.get(self.current_row) {
+            if self.key.is_none_or(|key| key.may_match(row)) {
+                return true;
+            }
+            self.current_row += 1;
+        }
+        false
+    }
 }
 
 impl VirtualTableCursor for SnapshotCursor {
     fn next(&mut self) -> turso_core::types::IOResultOr<bool> {
         self.current_row += 1;
-        Ok(IOResult::Done(self.current_row < self.rows.len()))
+        Ok(IOResult::Done(self.skip_to_match()))
     }
 
     fn rowid(&self) -> i64 {
@@ -4707,17 +4718,18 @@ impl VirtualTableCursor for SnapshotCursor {
 
     fn filter(
         &mut self,
-        _args: &[Value],
+        args: &[Value],
         _idx_str: Option<&str>,
-        _idx_num: i32,
+        idx_num: i32,
     ) -> turso_core::types::IOResultOr<bool> {
+        self.key = KeyFilter::of_scan(&self.inputs, idx_num, args);
         if self.keeps_rows {
             assert!(
                 self.statement.is_none() && self.next_query == 0,
                 "a cursor keeps its rows only after its row queries are done"
             );
             self.current_row = 0;
-            return Ok(IOResult::Done(!self.rows.is_empty()));
+            return Ok(IOResult::Done(self.skip_to_match()));
         }
         if self.next_query == 0 && self.statement.is_none() {
             self.current_row = 0;
@@ -4754,7 +4766,8 @@ impl VirtualTableCursor for SnapshotCursor {
         self.next_query = 0;
         self.keeps_rows = self.queries.is_empty();
         self.queries = Vec::new();
-        Ok(IOResult::Done(!self.rows.is_empty()))
+        // Skip rows after the row queries, because a row query can fill any cell, the key cell too.
+        Ok(IOResult::Done(self.skip_to_match()))
     }
 }
 
