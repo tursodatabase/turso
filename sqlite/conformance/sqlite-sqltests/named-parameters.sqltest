@@ -1,0 +1,15 @@
+@database :memory:
+
+test hash-named-parameter {
+    SELECT #a IS NULL;
+}
+expect {
+    1
+}
+
+test hash-digit-is-not-a-parameter {
+    SELECT #1;
+}
+expect error {
+    near "#1": syntax error
+}

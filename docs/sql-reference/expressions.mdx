@@ -62,6 +62,10 @@ The PostgreSQL frontend refuses a comparison, an arithmetic operator or a bit op
 
 `CREATE TABLE ... AS SELECT` of a boolean, such as `CREATE TABLE c AS SELECT 1 < 2 AS x`, is not supported in the PostgreSQL frontend and fails with SQLSTATE `0A000`.
 
+## Named parameters
+
+The SQLite frontend accepts `:name`, `@name`, `$name` and `#name`. The prefix is part of the name. In `SELECT #a, #a, :a`, the first two columns share a bound value and the third uses a separate parameter. A digit cannot immediately follow `#`.
+
 ## Operators
 
 ### Arithmetic Operators
