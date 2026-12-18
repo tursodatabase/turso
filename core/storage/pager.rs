@@ -2732,8 +2732,14 @@ impl Pager {
     /// From SQLITE: <https://github.com/sqlite/sqlite/blob/7e38287da43ea3b661da3d8c1f431aa907d648c9/src/btreeInt.h#L608> \
     /// The database page the `PENDING_BYTE` occupies. This page is never used.
     pub(crate) fn pending_byte_page_id(&self) -> Option<u32> {
-        // PENDING_BYTE_PAGE(pBt)  ((Pgno)((PENDING_BYTE/((pBt)->pageSize))+1))
         let page_size = self.shared.page_size.load(Ordering::SeqCst);
+        Self::pending_byte_page_for_page_size(page_size)
+    }
+
+    /// The page that holds `PENDING_BYTE` in a file with pages of `page_size` bytes, or
+    /// `None` when `page_size` is 0.
+    fn pending_byte_page_for_page_size(page_size: u32) -> Option<u32> {
+        // PENDING_BYTE_PAGE(pBt)  ((Pgno)((PENDING_BYTE/((pBt)->pageSize))+1))
         Self::get_pending_byte()
             .checked_div(page_size)
             .map(|val| val + 1)
@@ -6210,27 +6216,33 @@ impl Pager {
                 AllocatePageState::AllocateNewPage { current_db_size } => {
                     let mut new_db_size = *current_db_size + 1;
 
+                    // The pending-byte page is never used. A pointer map page can come
+                    // right after it, so skip it before the pointer map page check, as
+                    // SQLite's allocateBtreePage does.
+                    let pending_byte_page_id = self.pending_byte_page_id();
+                    if Some(new_db_size) == pending_byte_page_id {
+                        new_db_size += 1;
+                    }
+
                     // As in SQLite's allocateBtreePage, a pointer map page is only created
                     // when the file grows: if the next page is a pointer map page, it is
                     // allocated too and the page after it is returned.
                     #[cfg(feature = "autovacuum")]
                     let mut ptrmap_page_id = None;
                     #[cfg(feature = "autovacuum")]
-                    if matches!(
+                    if !matches!(
                         AutoVacuumMode::from(self.auto_vacuum_mode.load(Ordering::SeqCst)),
-                        AutoVacuumMode::Full
+                        AutoVacuumMode::None
                     ) && PtrmapLayout::from_header(header).is_ptrmap_page(new_db_size)
                     {
                         ptrmap_page_id = Some(new_db_size);
                         new_db_size += 1;
+                        if Some(new_db_size) == pending_byte_page_id {
+                            new_db_size += 1;
+                        }
                     }
-
-                    // if new_db_size reaches the pending page, we need to allocate a new one
-                    let pending_byte_page_id = self.pending_byte_page_id();
-                    let skips_pending_byte_page = Some(new_db_size) == pending_byte_page_id;
-                    if skips_pending_byte_page {
-                        new_db_size += 1;
-                    }
+                    let skipped_pending_byte_page = pending_byte_page_id
+                        .filter(|&page_id| page_id > *current_db_size && page_id < new_db_size);
 
                     // Check if allocating a new page would exceed the maximum page count
                     let max_page_count = self.get_max_page_count();
@@ -6246,10 +6258,10 @@ impl Pager {
                         self.page_cache.write().force_insert_page(page_key, page)?;
                     }
 
-                    if skips_pending_byte_page {
+                    if let Some(pending_byte_page_id) = skipped_pending_byte_page {
                         // HIPP special page is assumed to zeroed and should never be read or written to by the BTREE
                         let richard_hipp_special_page =
-                            allocate_new_page((new_db_size - 1) as i64, &self.buffer_pool);
+                            allocate_new_page(pending_byte_page_id as i64, &self.buffer_pool);
                         self.add_dirty(&richard_hipp_special_page)?;
                         let page_key = PageCacheKey::new(richard_hipp_special_page.get().id());
                         self.page_cache
@@ -6689,18 +6701,22 @@ pub(crate) mod ptrmap {
 
     /// The positions of the pointer map pages in a database file. As in SQLite's
     /// ptrmapPageno, they depend on the usable size of a page (page size minus reserved
-    /// bytes).
+    /// bytes) and on the pending-byte page.
     #[derive(Debug, Clone, Copy)]
     pub(super) struct PtrmapLayout {
         /// The number of entries in one pointer map page.
         entries_per_page: u32,
+        /// The page that holds `PENDING_BYTE`. This page is never used.
+        pending_byte_page: u32,
     }
 
     impl PtrmapLayout {
-        pub(super) fn new(_page_size: u32, usable_size: usize) -> Self {
+        pub(super) fn new(page_size: u32, usable_size: usize) -> Self {
             turso_assert_greater_than_or_equal!(usable_size, PageSize::MIN_USABLE_SPACE as usize);
             Self {
                 entries_per_page: (usable_size / PTRMAP_ENTRY_SIZE) as u32,
+                pending_byte_page: super::Pager::pending_byte_page_for_page_size(page_size)
+                    .expect("page size of a database header is never 0"),
             }
         }
 
@@ -6723,7 +6739,14 @@ pub(crate) mod ptrmap {
             let effective_page_index = db_page_no_to_query - FIRST_PTRMAP_PAGE_NO;
             let group_idx = effective_page_index / group_size;
 
-            (group_idx * group_size) + FIRST_PTRMAP_PAGE_NO
+            let ptrmap_page_no = (group_idx * group_size) + FIRST_PTRMAP_PAGE_NO;
+            // As in SQLite's ptrmapPageno: the pending-byte page is never used, so when the
+            // pointer map page would be on it, the next page is the pointer map page.
+            if ptrmap_page_no == self.pending_byte_page {
+                ptrmap_page_no + 1
+            } else {
+                ptrmap_page_no
+            }
         }
 
         /// Calculates the byte offset of the entry for `db_page_no_to_query` (1-indexed)
@@ -7377,6 +7400,34 @@ mod ptrmap_tests {
             layout.get_ptrmap_offset_in_page(108, 105).unwrap(),
             2 * PTRMAP_ENTRY_SIZE
         );
+    }
+
+    #[test]
+    fn ptrmap_page_moves_off_pending_byte_page() {
+        // With 1024-byte pages, the pending-byte page 1048577 is the first page of a
+        // group of 205 pages, so the ptrmap page of that group is 1048578, as in SQLite.
+        let layout = PtrmapLayout::new(1024, 1024);
+        assert_eq!((1048577 - FIRST_PTRMAP_PAGE_NO) % 205, 0);
+
+        assert!(!layout.is_ptrmap_page(1048577));
+        assert!(layout.is_ptrmap_page(1048578));
+        assert_eq!(layout.get_ptrmap_page_no_for_db_page(1048576), 1048372);
+        assert_eq!(layout.get_ptrmap_page_no_for_db_page(1048579), 1048578);
+        assert_eq!(layout.get_ptrmap_page_no_for_db_page(1048781), 1048578);
+        assert_eq!(layout.get_ptrmap_page_no_for_db_page(1048782), 1048782);
+
+        // SQLite: offset = 5*(pgno - ptrmap_page - 1)
+        assert_eq!(
+            layout.get_ptrmap_offset_in_page(1048579, 1048578).unwrap(),
+            0
+        );
+        assert_eq!(
+            layout.get_ptrmap_offset_in_page(1048781, 1048578).unwrap(),
+            202 * PTRMAP_ENTRY_SIZE
+        );
+        assert!(layout.get_ptrmap_offset_in_page(1048577, 1048578).is_err());
+        assert!(layout.get_ptrmap_offset_in_page(1048578, 1048578).is_err());
+        assert!(layout.get_ptrmap_offset_in_page(1048782, 1048578).is_err());
     }
 
     #[test]
