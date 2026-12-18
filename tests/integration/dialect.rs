@@ -4408,20 +4408,6 @@ mod typing {
             Ok(None)
         }
 
-        fn family_operator(
-            &self,
-            family: OperatorFamily,
-            left: TypeId,
-            right: TypeId,
-            strategy: Strategy,
-        ) -> Option<OperatorId> {
-            match (family, left, right, strategy) {
-                (INT_FAMILY, INT, INT, Strategy::Equal) => Some(INT_EQ.0),
-                (INT_FAMILY, INT, INT, Strategy::Less) => Some(INT_LT.0),
-                _ => None,
-            }
-        }
-
         fn call_schema_qualifier(&self, _target: CallTarget) -> Option<String> {
             None
         }
