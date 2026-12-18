@@ -4265,7 +4265,7 @@ mod typing {
 
     impl DialectTyper for MockTyper {
         // The mock types no name with a namespace, so it reads no role.
-        fn statement(
+        fn statement_typer(
             &self,
             search_order: &[turso_core::NamespaceRef],
             _usage_role: &turso_core::UsageRole,
@@ -4280,7 +4280,7 @@ mod typing {
             })
         }
 
-        fn column_type(
+        fn type_of_declaration(
             &self,
             ty: &ast::Type,
             _collation: Option<&ast::Name>,
@@ -4300,7 +4300,7 @@ mod typing {
                 .ok_or_else(|| type_error(format!("type \"{}\" does not exist", ty.name)))
         }
 
-        fn declared_type(
+        fn declaration_of_type(
             &self,
             column: &str,
             ty: ValueType,
@@ -4332,11 +4332,11 @@ mod typing {
             })
         }
 
-        fn boolean(&self) -> TypeId {
+        fn boolean_type(&self) -> TypeId {
             BOOL
         }
 
-        fn function(&self, function: FunctionId) -> FunctionProperties {
+        fn function_info(&self, function: FunctionId) -> FunctionProperties {
             let function = find_function(function);
             FunctionProperties {
                 strict: function.is_none_or(|function| function.strict),
@@ -4473,7 +4473,7 @@ mod typing {
             }
         }
 
-        fn written_name_schema(&self, _target: CallTarget) -> Option<String> {
+        fn call_schema_qualifier(&self, _target: CallTarget) -> Option<String> {
             // Each function and type of the test dialect is found by its
             // name alone.
             None
@@ -4486,7 +4486,10 @@ mod typing {
             Ok(matches!(ty.ty.id, INT | BIG))
         }
 
-        fn sql_body(&self, function: FunctionId) -> Result<Option<turso_core::dialect::SqlBody>> {
+        fn sql_function_body(
+            &self,
+            function: FunctionId,
+        ) -> Result<Option<turso_core::dialect::SqlBody>> {
             Ok(
                 sql_function_body(function).map(|body| turso_core::dialect::SqlBody {
                     name: find_function(function)
@@ -4597,7 +4600,7 @@ mod typing {
             }
         }
 
-        fn set_code(&self, function: FunctionId) -> Result<Arc<dyn SetCode>> {
+        fn from_function_code(&self, function: FunctionId) -> Result<Arc<dyn FromFunctionCode>> {
             Err(LimboError::NotSupported(format!(
                 "the test dialect has no code for function {} in FROM",
                 function.0
@@ -4654,7 +4657,7 @@ mod typing {
             )
         }
 
-        fn relabel_converts(&self, _ty: TypeId) -> bool {
+        fn relabel_changes_stored_form(&self, _ty: TypeId) -> bool {
             // The relabeled types of the test dialect are text types with
             // the same stored form.
             false
@@ -5147,14 +5150,14 @@ mod typing {
                 }
                 Expr::Literal(Literal::Null) => *node = constant(Datum::Null, UNKNOWN),
                 Expr::Literal(Literal::CurrentDate) => {
-                    *node = typed(Typed::SqlValue {
+                    *node = typed(Typed::SqlValueFunction {
                         function: ast::SqlValueFunction::CurrentDate,
                         ty: DialectType::plain(TEXT),
                     });
                 }
                 // A value function for which the dialect has no code.
                 Expr::Literal(Literal::CurrentTime) => {
-                    *node = typed(Typed::SqlValue {
+                    *node = typed(Typed::SqlValueFunction {
                         function: ast::SqlValueFunction::CurrentTime,
                         ty: DialectType::plain(TEXT),
                     });
@@ -5184,7 +5187,7 @@ mod typing {
                     let (mut left, mut right) = (*left, *right);
                     let (ids, _) = self.choose_operator("=", &mut left, &mut right, context)?;
                     let input_collation = self.input_collation(&[&left, &right], context);
-                    let distinct = typed(Typed::Distinct {
+                    let distinct = typed(Typed::DistinctFrom {
                         operator: ids.0,
                         function: ids.1,
                         left,
@@ -5389,7 +5392,7 @@ mod typing {
             Ok(())
         }
 
-        fn call(
+        fn resolve_call(
             &mut self,
             call: &mut Expr,
             shape: CallShape,
@@ -5514,7 +5517,7 @@ mod typing {
             Ok(chosen(function.id, CallKind::Scalar, function.result))
         }
 
-        fn finish(
+        fn finish_expr(
             &mut self,
             expr: &mut Expr,
             place: ExprPlace,
@@ -5541,7 +5544,7 @@ mod typing {
             Ok(())
         }
 
-        fn assign(
+        fn coerce_to_column(
             &mut self,
             expr: &mut Expr,
             target: &AssignTarget<'_>,
@@ -5564,7 +5567,7 @@ mod typing {
             })
         }
 
-        fn function_result(
+        fn coerce_sql_body_to_result(
             &mut self,
             body: &mut Expr,
             result: ValueType,
@@ -5584,7 +5587,7 @@ mod typing {
         // As PostgreSQL does not call a strict function with a NULL
         // argument: a body that calls a function that is not strict gives
         // its value only when no parameter is NULL.
-        fn strict_function_body(
+        fn make_sql_body_strict(
             &mut self,
             body: &mut Expr,
             parameters: &[DialectType],

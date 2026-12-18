@@ -44,13 +44,13 @@ pub use checks::DialectChecks;
 pub use code::{
     AggregateCode, AggregateRequest, AggregateState, ArrayCode, CallContext, CallSite,
     ComparisonCode, DialectAggregate, DialectAggregateState, DialectArray, DialectCall,
-    DialectOrdering, IoCoercion, NodeCode, ScalarCode, ScalarRequest, SetCode, SetRows,
+    DialectOrdering, FromFunctionCode, IoCoercion, NodeCode, ScalarCode, ScalarRequest, SetRows,
 };
 pub use typer::{
     AssignKind, AssignTarget, BinaryExprSide, CallKind, CallShape, CallTarget, ChosenCall,
     DeclaredType, DialectTyper, DomainCheck, DomainConstraints, ExprPlace, FunctionProperties,
     FunctionVolatility, HashKeys, KeyNeed, KeyOrder, KeySearch, OperatorFamily, ResultListUse,
-    SequenceCode, SqlBody, StatementTyper, Strategy, UnifyPlace,
+    SequenceFunction, SqlBody, StatementTyper, Strategy, UnifyPlace,
 };
 pub use typing::{DialectTyping, FunctionInfo, Untyped, Volatility};
 
@@ -316,7 +316,7 @@ pub trait Dialect: Send + Sync + 'static {
     /// with its own search path.
     ///
     /// The engine calls this only with calls for which the typer of the
-    /// dialect gave a schema ([`DialectTyper::written_name_schema`]), so a
+    /// dialect gave a schema ([`DialectTyper::call_schema_qualifier`]), so a
     /// dialect whose typer gives none does not come here.
     fn table_statement_with_call_schemas(
         &self,
