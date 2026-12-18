@@ -1085,9 +1085,12 @@ pub trait Dialect: Send + Sync + 'static {
     /// Writes the body of `trigger` with `builder`: the subprogram that runs
     /// each time the trigger fires for a row. Core calls this when it
     /// compiles a statement that fires the trigger. Only the dialect knows
-    /// the syntax of the commands of its triggers.
+    /// the syntax of the commands of its triggers. `schema` is the schema of
+    /// the database that the trigger came from, as given to
+    /// [Self::table_triggers].
     fn compile_trigger_body(
         &self,
+        schema: &Schema,
         trigger: &Trigger,
         builder: &mut TriggerBodyBuilder<'_>,
     ) -> Result<()>;
