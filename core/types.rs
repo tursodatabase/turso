@@ -2591,7 +2591,7 @@ impl<'a> ValueRef<'a> {
         }
     }
 
-    pub fn to_text(&self) -> Option<&'a str> {
+    pub fn to_text(self) -> Option<&'a str> {
         match self {
             Self::Text(t) => Some(t.as_str()),
             _ => None,
