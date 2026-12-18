@@ -337,8 +337,10 @@ pub enum KnownGap {
     /// row whose key exists and whose other value has the wrong type fails
     /// where SQLite skips the row. With OR ROLLBACK, SQLite ends the
     /// transaction where Turso fails only the statement. Avoided by not
-    /// writing INSERT OR IGNORE into STRICT tables, and by writing no OR
-    /// IGNORE or OR REPLACE into a STRICT table in a trigger body.
+    /// writing INSERT OR IGNORE into STRICT tables, by writing no OR IGNORE
+    /// or OR REPLACE into a STRICT table in a trigger body, and by writing
+    /// no conflict clause but OR ABORT on a write of a view whose triggers
+    /// can write a STRICT table.
     StrictTypeCheckBeforeRowidConflict,
     /// #9029 (and #7474 after a rollback): in MVCC mode, when Turso chooses
     /// the rowid of a new row, it chooses another rowid than SQLite. Turso

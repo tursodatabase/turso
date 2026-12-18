@@ -412,6 +412,11 @@ impl Context {
         std::mem::take(&mut self.prepare_agreement)
     }
 
+    /// Whether the generator is writing the body of a trigger.
+    pub(crate) fn in_trigger_body(&self) -> bool {
+        self.origin_stack.0.contains(&Origin::TriggerBody)
+    }
+
     pub(crate) fn transaction(&self) -> &TransactionState {
         &self.transaction
     }

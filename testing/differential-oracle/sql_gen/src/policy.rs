@@ -2306,8 +2306,10 @@ impl Default for TriggerBodyStmtWeights {
 // View Configuration
 // =============================================================================
 
-/// Configuration for CREATE VIEW and DROP VIEW. It has an effect only when
-/// the statement weights create or drop views (`StmtWeights::create_view`).
+/// Configuration for CREATE VIEW, DROP VIEW, and the INSERT, UPDATE and
+/// DELETE statements that write a view. It has an effect only when the
+/// statement weights create views (`StmtWeights::create_view`), or when the
+/// schema already has views.
 #[derive(Debug, Clone)]
 pub struct ViewConfig {
     /// Probability that a CREATE VIEW reads a join of two tables.
@@ -2343,6 +2345,27 @@ pub struct ViewConfig {
 
     /// Probability of IF EXISTS in DROP VIEW.
     pub(crate) if_exists_probability: f64,
+
+    /// Probability that an INSERT, UPDATE or DELETE writes a view instead
+    /// of a table, when the schema has a view.
+    pub write_probability: f64,
+
+    /// Probability that a write of a view is a statement that an INSTEAD OF
+    /// trigger of the view serves, when a view has such a trigger.
+    /// Otherwise the write picks any view, and a statement that no trigger
+    /// serves fails.
+    pub(crate) triggered_write_probability: f64,
+
+    /// Probability that an INSERT into a view takes its rows from a SELECT.
+    pub(crate) insert_select_probability: f64,
+
+    /// Probability of a RETURNING clause on a write of a view.
+    pub(crate) returning_probability: f64,
+
+    /// Probability of an OR conflict clause on a write of a view. The
+    /// clause replaces the conflict clauses of the statements in the
+    /// triggers that the write fires.
+    pub(crate) conflict_probability: f64,
 }
 
 impl Default for ViewConfig {
@@ -2358,6 +2381,11 @@ impl Default for ViewConfig {
             temporary_probability: 0.1,
             if_not_exists_probability: 0.2,
             if_exists_probability: 0.5,
+            write_probability: 0.0,
+            triggered_write_probability: 0.8,
+            insert_select_probability: 0.2,
+            returning_probability: 0.2,
+            conflict_probability: 0.15,
         }
     }
 }

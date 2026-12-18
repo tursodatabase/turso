@@ -464,8 +464,10 @@ fn insert_source<C: Capabilities>(
         table: table.name.clone(),
         columns,
         values: vec![row],
+        select: None,
         conflict: body_conflict(ctx, generator.policy(), table),
         upsert: None,
+        returning: None,
     }
 }
 
@@ -529,6 +531,7 @@ fn delete_source<C: Capabilities>(
         with_clause: None,
         table: table.name.clone(),
         where_clause: Some(row_match(generator, ctx, scope, table, mapped, "OLD")),
+        returning: None,
     }
 }
 
@@ -604,8 +607,10 @@ fn write_other_view<C: Capabilities>(
                 table: view.name.clone(),
                 columns,
                 values: vec![row],
+                select: None,
                 conflict: None,
                 upsert: None,
+                returning: None,
             })
         }
         TriggerEventKind::Update => {
@@ -635,6 +640,7 @@ fn write_other_view<C: Capabilities>(
                 with_clause: None,
                 table: view.name.clone(),
                 where_clause: Some(filter),
+                returning: None,
             })
         }
     }
@@ -691,8 +697,10 @@ fn log_insert<C: Capabilities>(
         table: table.name.clone(),
         columns,
         values: vec![row],
+        select: None,
         conflict: body_conflict(ctx, generator.policy(), table),
         upsert: None,
+        returning: None,
     }
 }
 

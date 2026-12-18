@@ -29,7 +29,9 @@ use crate::generate::typed::{
     typed_literal_expr,
 };
 use crate::generate::upsert::generate_upsert;
-use crate::generate::view::{generate_create_view, generate_drop_view};
+use crate::generate::view::{
+    ViewWrite, generate_create_view, generate_drop_view, maybe_write_view,
+};
 use crate::generate::view_trigger::{choose_trigger_view, generate_view_trigger};
 use crate::known_gap::KnownGap;
 use crate::policy::{AlterTableConfig, Dialect, Policy};
@@ -361,6 +363,9 @@ pub fn generate_insert<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Stmt, GenError> {
+    if let Some(stmt) = maybe_write_view(generator, ctx, ViewWrite::Insert) {
+        return stmt;
+    }
     let insert_config = &generator.policy().insert_config;
 
     // --- Optional CTE ---
@@ -448,6 +453,8 @@ pub fn generate_insert<C: Capabilities>(
         values,
         conflict,
         upsert,
+        select: None,
+        returning: None,
     }))
 }
 
@@ -546,6 +553,9 @@ pub fn generate_update<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Stmt, GenError> {
+    if let Some(stmt) = maybe_write_view(generator, ctx, ViewWrite::Update) {
+        return stmt;
+    }
     let update_config = &generator.policy().update_config;
 
     // --- Optional CTE ---
@@ -1104,6 +1114,9 @@ pub(crate) fn generate_delete<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Stmt, GenError> {
+    if let Some(stmt) = maybe_write_view(generator, ctx, ViewWrite::Delete) {
+        return stmt;
+    }
     let delete_config = &generator.policy().delete_config;
 
     // --- Optional CTE ---
@@ -1139,6 +1152,7 @@ pub(crate) fn generate_delete<C: Capabilities>(
             with_clause: with_clause.clone(),
             table: table.qualified_name(),
             where_clause,
+            returning: None,
         }))
     })
 }
