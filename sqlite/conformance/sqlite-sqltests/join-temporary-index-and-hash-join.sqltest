@@ -59,20 +59,20 @@ expect {
 
 @setup tables
 test earlier-rows-with-same-key {
-    SELECT count(*), total(a.id * 1000 + b.id)
+    SELECT count(*), sum(a.id * 1000 + b.id)
     FROM logs a JOIN logs b ON b.user_id = a.user_id AND b.id < a.id;
 }
 expect {
-    237|10087671.0
+    237|10087671
 }
 
 @setup tables
 test earlier-rows-with-same-key-is {
-    SELECT count(*), total(a.id * 1000 + b.id)
+    SELECT count(*), sum(a.id * 1000 + b.id)
     FROM logs a JOIN logs b ON b.user_id IS a.user_id AND b.id < a.id;
 }
 expect {
-    238|10149732.0
+    238|10149732
 }
 
 @setup tables
@@ -89,11 +89,11 @@ expect {
 
 @setup tables
 test left-join-earlier-rows-with-same-key {
-    SELECT count(*), count(b.id), total(a.id * 1000 + b.id)
+    SELECT count(*), count(b.id), sum(a.id * 1000 + b.id)
     FROM logs a LEFT JOIN logs b ON b.user_id = a.user_id AND b.id < a.id;
 }
 expect {
-    246|237|10087671.0
+    246|237|10087671
 }
 
 @setup tables
@@ -127,11 +127,11 @@ expect {
 
 @setup tables
 test exists-on-second-primary-key-column {
-    SELECT count(*), total(u.id) FROM users u
+    SELECT count(*), sum(u.id) FROM users u
     WHERE EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = u.id);
 }
 expect {
-    10|55.0
+    10|55
 }
 
 # `ts` is the second column of both indexes. The best real read is a scan of
@@ -149,10 +149,10 @@ expect {
 
 @setup tables
 test self-join-on-second-index-column {
-    SELECT count(*), total(a.id * 1000 + b.id) FROM events a JOIN events b ON a.ts = b.ts;
+    SELECT count(*), sum(a.id * 1000 + b.id) FROM events a JOIN events b ON a.ts = b.ts;
 }
 expect {
-    180|3693690.0
+    180|3693690
 }
 
 # Two bounds from an earlier table make a window. The estimate cannot show its
@@ -171,11 +171,11 @@ expect {
 
 @setup tables
 test window-on-real-index {
-    SELECT count(*), total(a.id * 1000 + o.id) FROM accounts a JOIN orders o
+    SELECT count(*), sum(a.id * 1000 + o.id) FROM accounts a JOIN orders o
     ON o.created_at >= a.opened_at + 5 AND o.created_at <= a.opened_at + 20;
 }
 expect {
-    54|298215.0
+    54|298215
 }
 
 # The window keeps the temporary index out also with an unindexed equality
@@ -195,12 +195,12 @@ expect {
 
 @setup tables
 test window-on-real-index-with-unindexed-equality {
-    SELECT count(*), total(a.id * 1000 + o.id) FROM accounts a JOIN orders o
+    SELECT count(*), sum(a.id * 1000 + o.id) FROM accounts a JOIN orders o
     ON o.created_at >= a.opened_at + 5 AND o.created_at <= a.opened_at + 20
     AND o.amount = a.id % 4;
 }
 expect {
-    13|66274.0
+    13|66274
 }
 
 # A temporary index on (account_id, amount) could seek both terms, but the
@@ -219,11 +219,11 @@ expect {
 
 @setup tables
 test equality-seek-on-real-index {
-    SELECT count(*), total(l.id * 1000 + o.id) FROM logs l JOIN orders o
+    SELECT count(*), sum(l.id * 1000 + o.id) FROM logs l JOIN orders o
     ON o.account_id = l.user_id AND o.amount = l.id % 4;
 }
 expect {
-    82|2542981.0
+    82|2542981
 }
 
 # Without temporary indexes, a range seek with one bound from an earlier table
@@ -243,29 +243,29 @@ expect {
 @setup tables
 test earlier-rowid-range-without-automatic-index {
     PRAGMA automatic_index = OFF;
-    SELECT count(*), total(a.id * 1000 + e.id)
+    SELECT count(*), sum(a.id * 1000 + e.id)
     FROM logs a JOIN events e ON e.ts = a.user_id AND e.id < a.id;
 }
 expect {
-    186|7451211.0
+    186|7451211
 }
 
 @setup tables
 test left-join-earlier-rowid-range-without-automatic-index {
     PRAGMA automatic_index = OFF;
-    SELECT count(*), count(e.id), total(a.id * 1000 + e.id)
+    SELECT count(*), count(e.id), sum(a.id * 1000 + e.id)
     FROM logs a LEFT JOIN events e ON e.ts = a.user_id AND e.id < a.id;
 }
 expect {
-    195|186|7451211.0
+    195|186|7451211
 }
 
 @setup tables
 test not-exists-earlier-rowid-range-without-automatic-index {
     PRAGMA automatic_index = OFF;
-    SELECT count(*), total(a.id) FROM logs a
+    SELECT count(*), sum(a.id) FROM logs a
     WHERE NOT EXISTS (SELECT 1 FROM events e WHERE e.ts = a.user_id AND e.id < a.id);
 }
 expect {
-    9|151.0
+    9|151
 }
