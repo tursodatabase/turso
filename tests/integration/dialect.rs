@@ -3131,3 +3131,27 @@ fn a_declared_parameter_of_an_unregistered_type_is_refused() {
         );
     }
 }
+
+/// A dialect with custom types whose `Dialect::drop_type_finds_builtin_types`
+/// is true keeps refusing to drop one of its built-in types, with IF EXISTS
+/// too.
+#[test]
+fn dialect_that_finds_builtin_types_refuses_to_drop_one() {
+    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect))
+        .db_opts(DatabaseOpts::new().with_custom_types(true));
+    let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    for sql in ["DROP TYPE loud", "DROP TYPE IF EXISTS loud"] {
+        let error = conn
+            .execute(sql)
+            .err()
+            .map(|error| error.to_string())
+            .expect("a built-in type is not dropped");
+        assert!(
+            error.contains("cannot drop built-in type: loud"),
+            "{sql}: {error}"
+        );
+    }
+}
