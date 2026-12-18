@@ -9,7 +9,9 @@ use turso_core::native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModul
 use turso_core::schema::{Column, ColumnTyping, FromDefinitionFlags};
 use turso_core::types::IOResultOr;
 use turso_core::{ast, Connection, IOResult, Numeric, Result, Value};
-use turso_ext::{ConstraintInfo, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode};
+use turso_ext::{
+    ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode,
+};
 use turso_pg_catalog::{BuiltinCatalog, CatalogTable, PgType, RowSink};
 
 use crate::catalog::PostgresDialect;
@@ -593,6 +595,7 @@ impl ColumnInput {
 pub(crate) struct BuiltinCatalogTable {
     catalog: &'static BuiltinCatalog,
     inputs: Arc<[ColumnInput]>,
+    keys: Arc<[usize]>,
 }
 
 impl std::fmt::Debug for BuiltinCatalogTable {
@@ -605,9 +608,11 @@ impl std::fmt::Debug for BuiltinCatalogTable {
 
 impl BuiltinCatalogTable {
     pub(crate) fn new(catalog: &'static BuiltinCatalog) -> Self {
-        let inputs = ColumnInput::of_schema(&catalog_schema(catalog.name));
+        let schema = catalog_schema(catalog.name);
+        let inputs = ColumnInput::of_schema(&schema);
         Self {
             catalog,
+            keys: key_columns(Some(i64::from(catalog.oid)), &schema, &inputs),
             inputs: inputs.into(),
         }
     }
@@ -638,6 +643,7 @@ impl VirtualTable for BuiltinCatalogTable {
             table: self.clone(),
             position: 0,
             row: Vec::new(),
+            key: None,
         })
     }
 
@@ -646,20 +652,12 @@ impl VirtualTable for BuiltinCatalogTable {
         constraints: &[ConstraintInfo],
         _order_by: &[OrderByInfo],
     ) -> std::result::Result<IndexInfo, ResultCode> {
-        Ok(IndexInfo {
-            idx_num: 0,
-            idx_str: None,
-            order_by_consumed: false,
-            estimated_cost: self.catalog.rows.len() as f64,
-            estimated_rows: u32::try_from(self.catalog.rows.len()).unwrap_or(u32::MAX),
-            constraint_usages: constraints
-                .iter()
-                .map(|_| ConstraintUsage {
-                    argv_index: None,
-                    omit: false,
-                })
-                .collect(),
-        })
+        Ok(key_scan_info(
+            &self.keys,
+            constraints,
+            self.catalog.rows.len() as f64,
+            u32::try_from(self.catalog.rows.len()).unwrap_or(u32::MAX),
+        ))
     }
 }
 
@@ -669,29 +667,32 @@ pub(crate) struct BuiltinCatalogCursor {
     position: usize,
     /// The row at `position`, as PostgreSQL prints it.
     row: Vec<Value>,
+    key: Option<KeyFilter>,
 }
 
 impl BuiltinCatalogCursor {
+    /// Loads the first row from `position` on that the key term can
+    /// accept. False when there is none.
     fn load(&mut self) -> bool {
-        self.row.clear();
-        if self.position >= self.table.catalog.rows.len() {
-            return false;
+        while self.position < self.table.catalog.rows.len() {
+            self.row.clear();
+            self.table
+                .catalog
+                .rows
+                .row(self.position, &mut PrintedRow(&mut self.row));
+            if self.key.is_none_or(|key| key.may_match(&self.row)) {
+                return true;
+            }
+            self.position += 1;
         }
-        self.table
-            .catalog
-            .rows
-            .row(self.position, &mut PrintedRow(&mut self.row));
-        true
+        self.row.clear();
+        false
     }
 }
 
 impl VirtualTableCursor for BuiltinCatalogCursor {
-    fn filter(
-        &mut self,
-        _args: &[Value],
-        _idx_str: Option<&str>,
-        _idx_num: i32,
-    ) -> IOResultOr<bool> {
+    fn filter(&mut self, args: &[Value], _idx_str: Option<&str>, idx_num: i32) -> IOResultOr<bool> {
+        self.key = KeyFilter::of_scan(&self.table.inputs, idx_num, args);
         self.position = 0;
         Ok(IOResult::Done(self.load()))
     }
@@ -715,6 +716,125 @@ impl VirtualTableCursor for BuiltinCatalogCursor {
             None => Value::Null,
         };
         Ok(IOResult::Done(value))
+    }
+}
+
+/// The columns of the catalog with the oid `oid` on which a scan of the
+/// catalog skips rows for a term `column = value`, as positions in the
+/// visible columns of its `CREATE TABLE` statement `schema`. A column is
+/// one when it is the first key column of an index of the catalog in the
+/// built-in rows of pg_index, and holds integers (`inputs`). A relation that
+/// is no catalog, such as a view, has no index and so no such column.
+pub(crate) fn key_columns(oid: Option<i64>, schema: &str, inputs: &[ColumnInput]) -> Arc<[usize]> {
+    let Some(oid) = oid else {
+        return Arc::new([]);
+    };
+    let names: Vec<String> = visible_definitions(schema)
+        .iter()
+        .map(|column| column.col_name.as_str().to_string())
+        .collect();
+    let mut keys: Vec<usize> = turso_pg_catalog::PG_INDEX
+        .iter()
+        .filter(|index| i64::from(index.indrelid) == oid)
+        .filter_map(|index| {
+            let attnum = *index.indkey.first().expect("an index has a key column");
+            let attribute = turso_pg_catalog::PG_ATTRIBUTE
+                .iter()
+                .find(|row| i64::from(row.attrelid) == oid && row.attnum == attnum)
+                .expect("the key column of a catalog index is a column of the catalog");
+            // A relation that the frontend serves without this column has
+            // no use for the index.
+            names.iter().position(|name| name == attribute.attname)
+        })
+        .filter(|&column| inputs[column].integer.is_some())
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys.into()
+}
+
+/// The plan of a scan of a catalog whose key columns are `keys` (see
+/// [key_columns]). The scan skips rows with the first usable `=` term on a
+/// key column: it gets the other operand of the term as its argument, and
+/// `idx_num` is the position of the column plus 1. It does not omit the
+/// term, so the engine still tests the term on each row that the scan
+/// gives. The scan still reads each row of the catalog, and only gives the
+/// engine fewer rows, so the estimates stay those of a full scan.
+pub(crate) fn key_scan_info(
+    keys: &[usize],
+    constraints: &[ConstraintInfo],
+    estimated_cost: f64,
+    estimated_rows: u32,
+) -> IndexInfo {
+    let key = constraints.iter().position(|constraint| {
+        constraint.usable
+            && constraint.op == ConstraintOp::Eq
+            && keys.contains(&(constraint.column_index as usize))
+    });
+    IndexInfo {
+        idx_num: key.map_or(0, |key| constraints[key].column_index as i32 + 1),
+        idx_str: None,
+        order_by_consumed: false,
+        estimated_cost,
+        estimated_rows,
+        constraint_usages: (0..constraints.len())
+            .map(|position| ConstraintUsage {
+                argv_index: (Some(position) == key).then_some(1),
+                omit: false,
+            })
+            .collect(),
+    }
+}
+
+/// The term `column = value` with which a scan skips rows (see
+/// [key_scan_info]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KeyFilter {
+    column: usize,
+    value: i64,
+    /// The integers that the stored form of the column holds unchanged
+    /// (see [ColumnInput::stored]).
+    range: (i64, i64),
+}
+
+impl KeyFilter {
+    /// The filter of a scan that the engine starts with `idx_num` and
+    /// `args`. None when the scan has no key term, or when the argument is
+    /// not an integer, such as NULL: the scan then gives each row, and the
+    /// engine decides.
+    pub(crate) fn of_scan(inputs: &[ColumnInput], idx_num: i32, args: &[Value]) -> Option<Self> {
+        let column = usize::try_from(idx_num).ok()?.checked_sub(1)?;
+        let Some(Value::Numeric(Numeric::Integer(value))) = args.first() else {
+            return None;
+        };
+        let range = inputs[column]
+            .integer
+            .expect("a key column of a catalog holds integers");
+        Some(Self {
+            column,
+            value: *value,
+            range,
+        })
+    }
+
+    /// Whether the term can be true for the row `row`, whose values are as
+    /// a built-in row holds them. The planner gives a typed term as an `=`
+    /// constraint only when its operator is the equality of a btree
+    /// operator family for the type of the column (`key_search` of the
+    /// typer), and an `=` of the engine compares two integers by their
+    /// value. Either is true only for two equal integers. So the row is
+    /// skipped only when its cell is an integer that the stored form keeps
+    /// unchanged and that differs from the argument. For each other cell
+    /// the engine decides.
+    pub(crate) fn may_match(&self, row: &[Value]) -> bool {
+        match row.get(self.column) {
+            Some(Value::Numeric(Numeric::Integer(cell)))
+                if (self.range.0..=self.range.1).contains(cell) =>
+            {
+                *cell == self.value
+            }
+            _ => true,
+        }
     }
 }
 
