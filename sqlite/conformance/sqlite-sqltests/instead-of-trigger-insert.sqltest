@@ -685,6 +685,36 @@ expect error {
     ^cannot modify v because it is a view$
 }
 
+# A TEMP trigger on main.v is on main.v, also when a TEMP view v hides it.
+# So the TEMP view has no trigger, as SQLite's sqlite3TriggerList finds the
+# triggers, and an INSERT on it fails.
+setup temp_view_over_main_view_with_trigger {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TEMP VIEW v AS SELECT 1 AS a;
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER tr INSTEAD OF INSERT ON main.v BEGIN
+        INSERT INTO log VALUES (new.a);
+    END;
+}
+
+@setup temp_view_over_main_view_with_trigger
+test insert-into-temp-view-with-temp-trigger-on-main-view-fails {
+    INSERT INTO temp.v VALUES (1);
+}
+expect error {
+    ^cannot modify v because it is a view$
+}
+
+@setup temp_view_over_main_view_with_trigger
+test insert-into-main-view-fires-temp-trigger-on-it {
+    INSERT INTO main.v VALUES (2);
+    SELECT * FROM log;
+}
+expect {
+    2
+}
+
 test insert-into-view-with-trigger-for-other-event-fails {
     CREATE TABLE t(a, b);
     CREATE VIEW v AS SELECT a, b FROM t;

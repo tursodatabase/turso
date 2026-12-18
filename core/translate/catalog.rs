@@ -809,6 +809,14 @@ impl<'a> CatalogContext<'a> {
             .or_else(|| self.search_order.first().copied())
     }
 
+    /// The namespace of the table, view or materialized view that the
+    /// unqualified name `name` finds in the search order, as for a statement
+    /// outside any trigger or view: the temp schema first. The scope of an
+    /// enclosing trigger or view does not change it.
+    pub(super) fn find_unqualified_table(&self, name: &str) -> Option<NamespaceRef> {
+        self.find_unqualified_existing(name, Self::namespace_has_table_like_object)
+    }
+
     /// The namespace of the table, view or materialized view named
     /// `qualified_name`.
     pub(super) fn resolve_existing_table(

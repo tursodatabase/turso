@@ -1312,19 +1312,16 @@ pub(super) fn translate_alter_table(
                     )));
                 }
                 if trigger_entry.namespace.database_id == crate::TEMP_DB_ID {
-                    let temp_trigger_targets_renamed_table =
-                        crate::schema::ident::same(
-                            resolver.schema().ident_rules(),
-                            &trigger_entry.trigger.table_name,
-                            &normalized_old_name,
-                        ) && match trigger_entry.trigger.target_database_id {
-                            Some(target_db) => target_db == database_id,
-                            None => resolver.with_schema(crate::TEMP_DB_ID, |schema| {
-                                schema
-                                    .get_table(NamespaceId::ROOT, &normalized_old_name)
-                                    .is_none()
-                            }),
-                        };
+                    let temp_trigger_targets_renamed_table = crate::schema::ident::same(
+                        resolver.schema().ident_rules(),
+                        &trigger_entry.trigger.table_name,
+                        &normalized_old_name,
+                    )
+                        && super::trigger_exec::temp_trigger_is_on(
+                            resolver,
+                            &trigger_entry.trigger,
+                            namespace,
+                        );
                     // Pass the renamed database's NAME so the rewrite
                     // only touches triggers whose `tbl_name.namespace`
                     // actually points at the db we are renaming in
