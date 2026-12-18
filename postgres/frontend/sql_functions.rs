@@ -555,18 +555,18 @@ pub(crate) fn create_statement(
             }
         }
     }
-    // The engine checks that it can compile the body in place of a call.
-    // tursopg refuses a call of a trigger function before that.
-    let body = Box::new(match &definition.body {
-        FunctionBody::Sql(body) => body.clone(),
-        FunctionBody::Plpgsql => ast::Expr::Literal(ast::Literal::Null),
-    });
+    // resolve_sql_function refuses each call of a trigger function, so the
+    // engine never compiles one in place of a call.
+    let inlined_expression = match &definition.body {
+        FunctionBody::Sql(body) => Some(Box::new(body.clone())),
+        FunctionBody::Plpgsql => None,
+    };
     crate::session::session_state(conn)?.keep_created_function(&stmt.sql, definition);
     Ok(ast::Stmt::CreateFunction {
         or_replace: stmt.or_replace,
         name: qualified_name(&schema_name, &stmt.name),
         argument_count,
-        body,
+        inlined_expression,
         sql: stmt.sql.clone(),
     })
 }
