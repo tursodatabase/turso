@@ -4,7 +4,7 @@ use smallvec::SmallVec;
 use std::borrow::Cow;
 
 use crate::alloc::TursoIteratorExt;
-use crate::ast::{self, Expr, TriggerEvent, TriggerTime};
+use crate::ast::{self, Expr, TriggerTime};
 use crate::namespace::NamespaceRef;
 use crate::schema::{ColDef, Column, Type, EXPR_INDEX_SENTINEL, ROWID_SENTINEL};
 use crate::security::policy::Command;
@@ -13,9 +13,7 @@ use crate::translate::expr::{bind_names_and_subqueries, BindScope, QueryBindCont
 use crate::translate::expression_index::expression_index_column_usage;
 use crate::translate::plan::{ColumnMask, Operation};
 use crate::translate::planner::ROWID_STRS;
-use crate::translate::trigger_exec::{
-    columns_modified_by_triggers, get_triggers_including_temp, UpdatedColumns,
-};
+use crate::translate::trigger_exec::UpdatedColumns;
 use crate::translate::{roles, row_security};
 use crate::{
     bail_parse_error,
@@ -26,7 +24,7 @@ use crate::{
 use turso_macros::turso_assert;
 
 use super::emitter::emit_program;
-use super::emitter::update::set_value_sources;
+use super::emitter::update::{set_value_sources, update_firing_statement};
 use super::expand::{parse_from, CteScope};
 use super::insert::column_default_expr;
 use super::optimizer::optimize_plan;
@@ -80,7 +78,15 @@ pub(super) fn plan_update(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
 ) -> crate::Result<Plan> {
-    let plan = prepare_and_optimize_update_plan(program, resolver, bound, connection, None)?;
+    let before_trigger_columns = before_trigger_columns(&bound, resolver, program)?;
+    let plan = prepare_and_optimize_update_plan(
+        program,
+        resolver,
+        bound,
+        connection,
+        None,
+        before_trigger_columns,
+    )?;
     let Plan::Update(ref update_plan) = plan else {
         unreachable!("prepare_and_optimize_update_plan must return Plan::Update");
     };
@@ -182,12 +188,48 @@ pub fn translate_update_for_schema_change(
         true,
         &BindScope::default(),
     )?;
-    let plan =
-        prepare_and_optimize_update_plan(program, resolver, bound, connection, Some(ddl_query))?;
+    let before_trigger_columns = before_trigger_columns(&bound, resolver, program)?;
+    let plan = prepare_and_optimize_update_plan(
+        program,
+        resolver,
+        bound,
+        connection,
+        Some(ddl_query),
+        before_trigger_columns,
+    )?;
     let opts = ProgramBuilderOpts::new(1, 20, 4);
     program.extend(&opts);
     emit_program(connection, resolver, program, plan)?;
     Ok(())
+}
+
+/// The columns that the BEFORE triggers of the UPDATE `bound` can assign.
+/// The UPDATE compiles the bodies of these triggers here, before it plans
+/// the statement: the compilation of nested triggers recurses through this
+/// function (see [crate::translate::translate_inner]), and the frames of
+/// the planner are large. A body that does not compile assigns no column,
+/// and the UPDATE gives its error where it calls the body.
+#[inline(never)]
+fn before_trigger_columns(
+    bound: &BoundUpdate,
+    resolver: &Resolver,
+    program: &ProgramBuilder,
+) -> crate::Result<ColumnMask> {
+    let target = &bound.read_scope_tables.joined_tables()[0];
+    let Some(btree) = target.table.btree() else {
+        return Ok(ColumnMask::default());
+    };
+    // The emitter makes the firing statement with the same function, so it
+    // finds the bodies that this compiles.
+    let firing = update_firing_statement(
+        program,
+        &btree,
+        target.namespace,
+        UpdatedColumns::SetClauses(&bound.set_clauses),
+        bound.or_conflict,
+    );
+    let before_triggers = resolver.triggers().of(&firing, TriggerTime::Before)?;
+    Ok(before_triggers.assigned_new_columns().clone())
 }
 
 fn prepare_and_optimize_update_plan(
@@ -196,6 +238,7 @@ fn prepare_and_optimize_update_plan(
     bound: BoundUpdate,
     connection: &Arc<Connection>,
     ddl_query_for_cdc_update: Option<&str>,
+    columns_modified_by_triggers: ColumnMask,
 ) -> crate::Result<Plan> {
     let mut update_plan = prepare_update_plan(
         program,
@@ -203,6 +246,7 @@ fn prepare_and_optimize_update_plan(
         bound,
         connection,
         ddl_query_for_cdc_update.is_some(),
+        columns_modified_by_triggers,
     )?;
     if let Some(ddl_query_for_cdc_update) = ddl_query_for_cdc_update {
         if program.capture_data_changes_info().has_updates() {
@@ -377,12 +421,15 @@ pub(super) fn bind_update(
     Ok(bound)
 }
 
+/// `columns_modified_by_triggers` are the columns that the BEFORE triggers
+/// of the statement can assign (see [before_trigger_columns]).
 fn prepare_update_plan(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     bound: BoundUpdate,
     connection: &Arc<Connection>,
     is_internal_schema_change: bool,
+    columns_modified_by_triggers: ColumnMask,
 ) -> crate::Result<UpdatePlan> {
     let BoundUpdate {
         or_conflict,
@@ -474,25 +521,6 @@ fn prepare_update_plan(
     )?;
 
     row_security::plan_filters(program, &mut read_scope_tables, &mut where_clause, resolver)?;
-    let columns_modified_by_triggers = match table.btree() {
-        Some(btree) => {
-            let before_triggers = get_triggers_including_temp(
-                resolver,
-                namespace,
-                TriggerEvent::Update,
-                TriggerTime::Before,
-                Some(UpdatedColumns::SetClauses(&set_clauses)),
-                &btree,
-                connection,
-            );
-            columns_modified_by_triggers(
-                &before_triggers,
-                &btree,
-                resolver.catalog.dialect.as_ref(),
-            )?
-        }
-        None => ColumnMask::default(),
-    };
     let indexes_to_update = collect_indexes_to_update(
         &table,
         &table_name,

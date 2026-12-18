@@ -56,11 +56,19 @@ levels. The statement fails also when no row gets to level 1001 at run time,
 where SQLite fails only when a row gets to that level. When foreign keys are
 on, `DROP TABLE` compiles the `ON DELETE` actions of the foreign keys that
 refer to the table. Thus `DROP TABLE` can fail in the same way, also when the
-table has no rows. A foreign key action that cascades to its own table runs the
+table has no rows.
+
+As in SQLite, Turso compiles the program of a trigger one time for a statement,
+at the first level where the statement needs it. The program then runs at each
+level where the trigger fires. When the body of a trigger fires the same
+trigger, directly or through other triggers, Turso drops the programs of the
+triggers between the two firings, and compiles them again where the statement
+needs them. Turso compiles a foreign key action at each place where the
+statement needs it, and compiles again with it the programs of the triggers that
+the action fires. A foreign key action that cascades to its own table runs the
 same program at each level of the cascade, for example an `ON DELETE CASCADE`
-through a chain of rows of one table. For such a cascade, the error occurs only
-when the statement gets to level 1001, as in SQLite, and the statement rolls
-back.
+through a chain of rows of one table. Thus a statement can also fail when it
+gets to level 1001 at run time, as in SQLite, and then the statement rolls back.
 
 The limits on compound terms and on nested queries also apply when Turso reads
 the views and triggers that a database stores. SQLite and older versions of

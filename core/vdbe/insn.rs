@@ -58,18 +58,21 @@ impl std::fmt::Display for HaltAction {
 /// The program run by an `Insn::Program` instruction.
 ///
 /// Most callers already have a finished trigger or foreign-key action program.
-/// Recursive foreign-key actions are different: while compiling one action
-/// program, the generated SQL can need to emit a call back to that same action
-/// program before it has finished compiling.
+/// Recursive foreign-key actions and trigger bodies are different: while
+/// compiling one action program or trigger body, the generated SQL can need to
+/// emit a call back to that same program before it has finished compiling.
 #[derive(Debug, Clone)]
 pub enum Subprogram {
     /// A finished trigger or foreign-key action program.
     PreparedProgram(Arc<PreparedProgram>),
-    /// A recursive foreign-key action program that is still being compiled.
+    /// A recursive foreign-key action program or trigger body that is still
+    /// being compiled.
     ///
     /// Example: `t(id PRIMARY KEY, parent REFERENCES t(id) ON DELETE CASCADE)`.
     /// The action that deletes child rows from `t` can itself delete more rows
     /// from `t`, so it must call the same action program that is being built.
+    /// A trigger body that writes the table of its trigger calls itself in the
+    /// same way, but that call does not run (see `op_program`).
     /// The slot is filled after compilation finishes. The stored reference is
     /// weak so the finished program does not own itself.
     Pending(Arc<OnceLock<Weak<PreparedProgram>>>),
@@ -80,15 +83,12 @@ impl Subprogram {
     ///
     /// `Pending` must have been filled during compilation before execution
     /// reaches the instruction. If it has not been filled, compilation emitted
-    /// a recursive foreign-key action call without connecting it to the
-    /// finished action program.
+    /// a recursive call without connecting it to the finished program.
     pub(super) fn prepared_program(&self) -> crate::Result<Arc<PreparedProgram>> {
         match self {
             Self::PreparedProgram(program) => Ok(program.clone()),
             Self::Pending(program) => program.get().and_then(Weak::upgrade).ok_or_else(|| {
-                crate::LimboError::InternalError(
-                    "recursive foreign-key action subprogram was not resolved".into(),
-                )
+                crate::LimboError::InternalError("recursive subprogram was not resolved".into())
             }),
         }
     }
@@ -3008,8 +3008,9 @@ impl Insn {
             | Self::JournalMode { .. }
             | Self::Vacuum { .. } => false,
             Self::MaxPgcnt { new_max, .. } => *new_max == 0,
-            // A recursive foreign-key action is treated as writable while it's still being
-            // compiled; only fully-prepared subprograms can declare themselves read-only.
+            // A recursive foreign-key action or trigger body is treated as writable while it's
+            // still being compiled; only fully-prepared subprograms can declare themselves
+            // read-only.
             Self::Program { program, .. } => match program {
                 Subprogram::PreparedProgram(p) => p.is_readonly(),
                 Subprogram::Pending(_) => false,

@@ -493,55 +493,86 @@ fn upsert_reads_set_column() {
     assert_eq!(rows(&conn, "SELECT a, b FROM u"), ["2|'key'"]);
 }
 
+/// CREATE TRIGGER accepts any assignment, as PostgreSQL accepts a trigger
+/// function that it cannot run. The statement that fires the trigger
+/// compiles its body, and an assignment that core cannot compile fails it
+/// there, before the statement changes a row. An assignment of an AFTER
+/// trigger or of a DELETE trigger fails, because core cannot run it yet.
 #[test]
-fn create_trigger_refuses_unsupported_assignments() {
-    let db = open(false);
-    let conn = db.connect_limbo();
-    conn.execute(
-        "CREATE TABLE t(id INTEGER PRIMARY KEY, a, g AS (a * 2));
-         CREATE VIEW v AS SELECT a FROM t;",
-    )
-    .unwrap();
-    for (sql, message) in [
+fn firing_statement_refuses_unsupported_assignments() {
+    for (trigger, statement, message) in [
         (
             "CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT test_assign('a', 1); END",
+            "INSERT INTO t(a) VALUES (1)",
             "only a BEFORE INSERT or UPDATE trigger can set NEW.a",
         ),
         (
             "CREATE TRIGGER tr AFTER UPDATE ON t BEGIN SELECT test_assign('a', 1); END",
+            "UPDATE t SET a = 1",
             "only a BEFORE INSERT or UPDATE trigger can set NEW.a",
         ),
         (
             "CREATE TRIGGER tr BEFORE DELETE ON t BEGIN SELECT test_assign('a', 1); END",
+            "DELETE FROM t",
             "only a BEFORE INSERT or UPDATE trigger can set NEW.a",
         ),
         (
             "CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN SELECT test_assign('id', 1); END",
+            "UPDATE t SET a = 1",
             "a trigger cannot set the rowid NEW.id",
         ),
         (
             "CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT test_assign('nope', 1); END",
+            "INSERT INTO t(a) VALUES (1)",
             "no such column: NEW.nope",
         ),
         (
             "CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT test_assign('id', 1); END",
+            "INSERT INTO t(a) VALUES (1)",
             "a trigger cannot set the rowid NEW.id",
         ),
-        (
-            "CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT test_assign('g', 1); END",
-            "a trigger cannot set the generated column NEW.g",
-        ),
     ] {
-        let error = error(&conn, sql);
-        assert!(error.contains(message), "{sql}: {error}");
+        let db = open(false);
+        let conn = db.connect_limbo();
+        conn.execute(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, a);
+             INSERT INTO t(a) VALUES (0);",
+        )
+        .unwrap();
+        conn.execute(trigger).unwrap();
+        let error = error(&conn, statement);
+        assert!(error.contains(message), "{trigger}: {statement}: {error}");
+        assert_eq!(rows(&conn, "SELECT id, a FROM t"), ["1|0"], "{trigger}");
     }
-    assert_eq!(
-        rows(
-            &conn,
-            "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger'"
-        ),
-        ["0"]
-    );
+}
+
+/// A trigger can assign a generated column, but the assignment has no
+/// effect: the statement computes the column after its BEFORE triggers, as
+/// PostgreSQL does.
+#[test]
+fn assignment_to_generated_column_has_no_effect() {
+    let db = open(false);
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, v AS (a * 2), s AS (a * 3) STORED);
+         CREATE TRIGGER ti BEFORE INSERT ON t BEGIN
+           SELECT test_assign('v', 100);
+           SELECT test_assign('s', 100);
+         END;
+         CREATE TRIGGER tu BEFORE UPDATE ON t BEGIN
+           SELECT test_assign('v', 200);
+           SELECT test_assign('s', 200);
+         END;
+         INSERT INTO t(a) VALUES (1);",
+    )
+    .unwrap();
+    assert_eq!(rows(&conn, "SELECT id, a, v, s FROM t"), ["1|1|2|3"]);
+    conn.execute("UPDATE t SET a = 2").unwrap();
+    assert_eq!(rows(&conn, "SELECT id, a, v, s FROM t"), ["1|2|4|6"]);
+    conn.execute("INSERT INTO t(a) VALUES (2) ON CONFLICT (a) DO UPDATE SET a = 5")
+        .unwrap();
+    assert_eq!(rows(&conn, "SELECT id, a, v, s FROM t"), ["1|5|10|15"]);
+    assert_eq!(rows(&conn, "PRAGMA integrity_check"), ["'ok'"]);
 }
 
 /// The schema stores the marker call as an ordinary SELECT, and the dialect

@@ -673,7 +673,9 @@ impl<'a> Resolver<'a> {
     /// A new trigger factory for the statement that this resolver compiles.
     /// A body compiles with a fork of this resolver (see
     /// [Self::fork_for_trigger_body]), so the statements of the body get their
-    /// factories from the fork.
+    /// factories from the fork. The factories of a top-level statement share
+    /// the bodies that they compile, because the resolver and its forks share
+    /// them (see [TriggerBodies]).
     pub(super) fn triggers(&self) -> TriggerFactory<'_> {
         TriggerFactory::new(self)
     }

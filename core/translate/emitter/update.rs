@@ -712,13 +712,15 @@ fn emit_notnull_constraint_check(
 }
 
 /// This UPDATE as the statement that fires the triggers of `btree_table`,
-/// which is in `namespace`. The statements of the triggers take a
+/// which is in `namespace`. `statement_or_conflict` is the OR clause of the
+/// UPDATE, if it has one. The statements of the triggers take a
 /// conflict-resolution override when one is in effect: a
 /// `trigger_conflict_override` pushed by an enclosing UPSERT `DO UPDATE`
 /// wins, otherwise the outer UPDATE's explicit `OR <conflict>` overrides the
 /// trigger's own conflict resolution. Without an OR clause the trigger's own
-/// resolution applies.
-fn update_firing_statement<'a>(
+/// resolution applies. The planner of the UPDATE also makes the statement
+/// here, so that the emitter finds the bodies that the planner compiled.
+pub(in crate::translate) fn update_firing_statement<'a>(
     program: &ProgramBuilder,
     btree_table: &'a Arc<BTreeTable>,
     namespace: NamespaceRef,

@@ -416,18 +416,14 @@ impl RemovalScope {
     }
 }
 
-/// A stack of triggers. A connection has one stack for the triggers that it
-/// compiles and one for the triggers that it executes.
+/// A stack of triggers: the triggers that a connection executes.
 pub struct TriggerStack {
-    /// "compilation" or "execution", for the debug logs.
-    kind: &'static str,
     triggers: RwLock<Vec<Arc<Trigger>>>,
 }
 
 impl TriggerStack {
-    pub(crate) fn new(kind: &'static str) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            kind,
             triggers: RwLock::new(Vec::new()),
         }
     }
@@ -438,15 +434,14 @@ impl TriggerStack {
     }
 
     pub(crate) fn push(&self, trigger: Arc<Trigger>) {
-        tracing::debug!("Starting trigger {}: {}", self.kind, trigger.name);
+        tracing::debug!("Starting trigger execution: {}", trigger.name);
         self.triggers.write().push(trigger);
     }
 
     pub(crate) fn pop(&self) {
         let trigger = self.triggers.write().pop();
         tracing::debug!(
-            "Ending trigger {}: {:?}",
-            self.kind,
+            "Ending trigger execution: {:?}",
             trigger.as_ref().map(|t| &t.name)
         );
     }
@@ -639,10 +634,9 @@ pub struct Connection {
     /// The state is integer as we may want to spawn deep nested programs (e.g. Root -[run]-> S1 -[run]-> S2 -[run]-> ...)
     /// and we need to track current nestedness depth in order to properly understand when we will reach the root back again
     nestedness: AtomicI32,
-    /// Stack of currently compiling triggers to prevent recursive trigger subprogram compilation
-    pub(super) compiling_triggers: TriggerStack,
-    /// Stack of currently executing triggers to prevent recursive trigger execution
-    /// Only prevents the same trigger from firing again, allowing different triggers on the same table to fire
+    /// The triggers that run now, the innermost last. A trigger does not fire
+    /// while it runs (see `op_program`), but other triggers on the same table
+    /// fire.
     pub executing_triggers: TriggerStack,
     pub(crate) encryption_key: Option<EncryptionKey>,
     sync_mode: AtomicSyncMode,
@@ -898,8 +892,7 @@ impl Connection {
                 crate::incremental::vdbe_maintenance::MaintenanceProgramCache::new(),
             metrics: RwLock::new(ConnectionMetrics::new()),
             nestedness: AtomicI32::new(0),
-            compiling_triggers: crate::connection::TriggerStack::new("compilation"),
-            executing_triggers: crate::connection::TriggerStack::new("execution"),
+            executing_triggers: crate::connection::TriggerStack::new(),
             encryption_key,
             sync_mode: AtomicSyncMode::new(SyncMode::Full),
             temp_store: AtomicTempStore::new(crate::TempStore::Default),

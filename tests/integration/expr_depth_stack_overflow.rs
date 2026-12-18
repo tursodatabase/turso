@@ -565,6 +565,180 @@ fn trigger_tree_with_a_bad_leaf(levels: usize) -> Vec<String> {
     tables.chain(tree).chain(std::iter::once(leaf)).collect()
 }
 
+/// A body that fires itself holds a call of itself that does not run. The
+/// statement does not keep the bodies that call such a body before its
+/// compilation ends, and keeps the other bodies. Here each trigger updates
+/// its own table, so each body fires itself. If the statement did not keep
+/// the other bodies either, it would compile the bodies of each level again
+/// for each level above it, about 2^levels times.
+#[test]
+fn triggers_that_fire_themselves_compile_at_once() {
+    let (done, finished) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let outcome = run_then_count(
+            WORKER_STACK,
+            trigger_tree_that_updates_its_tables(30),
+            "UPDATE t0 SET x = 1",
+            "SELECT count(*) FROM t0 WHERE x = 1".to_string(),
+        );
+        let _ = done.send(());
+        outcome
+    });
+    // The channel also disconnects when the thread panics. join() then
+    // passes the panic on.
+    if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+        finished.recv_timeout(std::time::Duration::from_secs(60))
+    {
+        panic!("the UPDATE did not run within 60 seconds");
+    }
+    let (result, rows) = handle.join().unwrap();
+    result.unwrap();
+    assert_eq!(rows, 1);
+}
+
+/// Statements that make a tree of triggers `levels` levels deep: an update
+/// of `t<i>` fires the triggers `a<i>` and `b<i>`, which both update `t<i>`
+/// and `t<i + 1>`. Only `t0` has a row.
+fn trigger_tree_that_updates_its_tables(levels: usize) -> Vec<String> {
+    let tables = (0..=levels).map(|i| format!("CREATE TABLE t{i}(x)"));
+    let tree = (0..levels).flat_map(|i| {
+        ["a", "b"].map(|name| {
+            format!(
+                "CREATE TRIGGER {name}{i} AFTER UPDATE ON t{i} BEGIN \
+                 UPDATE t{i} SET x = NEW.x; UPDATE t{} SET x = NEW.x; END",
+                i + 1
+            )
+        })
+    });
+    let row = "INSERT INTO t0 VALUES (0)".to_string();
+    tables.chain(tree).chain(std::iter::once(row)).collect()
+}
+
+/// A statement compiles the body of a trigger one time, at the level of its
+/// first call, and calls this body at each level where the trigger fires.
+/// Here the first statement of the body of tr0 fires the chain tr1, tr2, and
+/// so on, past the trigger depth limit, but no row gets there. The second
+/// statement fires tr999 at the second level, where its chain is short. The
+/// INSERT fails when core compiles the chain of the first statement, where
+/// SQLite fails only when a row gets past the limit.
+#[test]
+fn trigger_past_the_depth_limit_fails_also_where_its_chain_is_short() {
+    let last = MAX_TRIGGER_DEPTH;
+    let mut setup = trigger_chain(last + 1);
+    setup[last + 2] = "CREATE TRIGGER tr0 AFTER INSERT ON t0 BEGIN \
+         INSERT INTO t1 SELECT NEW.x WHERE NEW.x < 0; \
+         INSERT INTO t999 VALUES (NEW.x); END"
+        .to_string();
+    let (result, rows) = run_then_count(
+        WORKER_STACK,
+        setup,
+        "INSERT INTO t0 VALUES (1)",
+        "SELECT count(*) FROM t0".to_string(),
+    );
+    assert_eq!(result.unwrap_err().to_string(), TRIGGER_DEPTH_ERROR);
+    assert_eq!(rows, 0);
+}
+
+/// The other order: the first statement of the body of tr0 fires tr999 at
+/// the second level, where its chain is short. The second statement fires
+/// the chain tr1, tr2, and so on, but no row gets there. At level 1000, the
+/// chain calls the body of tr999 that the statement compiled at the second
+/// level, so the compilation stays under the trigger depth limit. Thus the
+/// INSERT runs. SQLite runs it too, because it fails only when a row gets
+/// past the limit.
+#[test]
+fn trigger_chain_uses_a_body_compiled_at_a_lower_level() {
+    let last = MAX_TRIGGER_DEPTH;
+    let mut setup = trigger_chain(last + 1);
+    setup[last + 2] = "CREATE TRIGGER tr0 AFTER INSERT ON t0 BEGIN \
+         INSERT INTO t999 VALUES (NEW.x); \
+         INSERT INTO t1 SELECT NEW.x WHERE NEW.x < 0; END"
+        .to_string();
+    let (result, rows) = run_then_count(
+        WORKER_STACK,
+        setup,
+        "INSERT INTO t0 VALUES (1)",
+        format!("SELECT count(*) FROM t{}", last + 1),
+    );
+    result.unwrap();
+    assert_eq!(rows, 1);
+}
+
+/// A trigger does not fire while it runs. Thus in the body of a trigger, a
+/// call of the same trigger does not run, whatever its conflict resolution
+/// is, and the statement does not compile the body again for this call. Here
+/// the UPDATE OR IGNORE fires tr0 with the conflict resolution IGNORE. Each
+/// trigger of the chain updates the key of p, and the ON UPDATE CASCADE
+/// action of the foreign key of t0 fires tr0 again without IGNORE. The
+/// statement drops the bodies that an action compiles when the action ends.
+/// If the statement compiled the chain again in each action, its program
+/// would grow with the square of the number of triggers. EXPLAIN shows each
+/// program of the statement one time.
+#[test]
+fn trigger_fired_again_with_another_conflict_resolution_compiles_once() {
+    let explain_rows = |triggers| {
+        explain_rows(
+            trigger_cycle_through_fk_action(triggers),
+            "EXPLAIN UPDATE OR IGNORE t0 SET x = 1",
+        )
+    };
+    let (short, long) = (explain_rows(20), explain_rows(40));
+    assert!(
+        long < 3 * short,
+        "EXPLAIN shows {short} rows for 20 triggers, but {long} rows for 40 triggers"
+    );
+}
+
+/// Statements that make a chain of `triggers` triggers: an update of `t<i>`
+/// fires `tr<i>`, which updates `t<i + 1>` and the key of `p`. The ON UPDATE
+/// CASCADE action of the foreign key of `t0` then updates `t0`. Each table has
+/// one row.
+fn trigger_cycle_through_fk_action(triggers: usize) -> Vec<String> {
+    let parent = [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE p(k INTEGER PRIMARY KEY)",
+        "INSERT INTO p VALUES (1)",
+        "CREATE TABLE t0(x, k REFERENCES p(k) ON UPDATE CASCADE)",
+        "INSERT INTO t0 VALUES (0, 1)",
+    ]
+    .map(String::from);
+    let tables = (1..=triggers).flat_map(|i| {
+        [
+            format!("CREATE TABLE t{i}(x)"),
+            format!("INSERT INTO t{i} VALUES (0)"),
+        ]
+    });
+    let chain = (0..triggers).map(|i| {
+        format!(
+            "CREATE TRIGGER tr{i} AFTER UPDATE ON t{i} BEGIN \
+             UPDATE t{} SET x = NEW.x; UPDATE p SET k = k + 1; END",
+            i + 1
+        )
+    });
+    parent.into_iter().chain(tables).chain(chain).collect()
+}
+
+/// Runs `setup`, then `explain`, on a thread with a large stack. Returns the
+/// number of rows of `explain`.
+fn explain_rows(setup: Vec<String>, explain: &'static str) -> usize {
+    std::thread::Builder::new()
+        .stack_size(WORKER_STACK)
+        .spawn(move || {
+            let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+            let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+            let conn = db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap();
+            for sql in &setup {
+                conn.execute(sql).unwrap();
+            }
+            crate::common::limbo_exec_rows(&conn, explain).len()
+        })
+        .expect("failed to spawn worker thread")
+        .join()
+        .expect("worker thread panicked")
+}
+
 /// Statements that make a chain of `actions` foreign key actions: the key of
 /// each table `t<i>` refers to the key of `t<i - 1>` with ON DELETE CASCADE,
 /// so a delete from `t0` cascades through the chain.

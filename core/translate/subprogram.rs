@@ -24,6 +24,14 @@ pub(super) struct BuiltSubprogram {
     may_abort: bool,
 }
 
+impl BuiltSubprogram {
+    /// The program, for the slot that a call reads when the call comes
+    /// before the end of the build of the subprogram.
+    pub(super) fn program(&self) -> &Arc<PreparedProgram> {
+        &self.program
+    }
+}
+
 /// Emits the call of `callee` in `program`, and adds the needs of `callee`
 /// to the needs of `program`. Each register of `param_registers` holds a
 /// parameter of `callee`, in the order of the parameters. When `callee`

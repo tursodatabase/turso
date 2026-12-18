@@ -2,15 +2,18 @@
 //!
 //! A statement asks [TriggerFactory::of] for the triggers that it fires at
 //! one time, BEFORE or AFTER. The factory compiles the body of each trigger
-//! with a [TriggerBodyBuilder]. The statement compiles the WHEN condition of
-//! each trigger itself, and calls the body with [emit_trigger_call]. When a
-//! body does not compile, the statement gets the error of the body where it
-//! calls the body, as in SQLite (see [FiringBody::Failed]).
+//! the first time that the statement needs it, with a [TriggerBodyBuilder],
+//! and gives back the same body after that. The statement compiles the WHEN
+//! condition of each trigger itself, and calls the body with
+//! [emit_trigger_call]. When a body does not compile, the statement gets the
+//! error of the body where it calls the body, as in SQLite (see
+//! [FiringBody::Failed]).
 
 use crate::ast::{self, Expr, TriggerEvent, TriggerTime};
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{ident::IdentRules, BTreeTable, Column, Trigger};
-use crate::sync::Arc;
+use crate::security::roles::RoleId;
+use crate::sync::{Arc, OnceLock, Weak};
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::expr::WalkControl;
 use crate::translate::plan::ColumnMask;
@@ -29,10 +32,11 @@ use crate::translate::{
 };
 use crate::turso_assert;
 use crate::util::{rewrite_select_expressions, single_value_of};
-use crate::vdbe::insn::Insn;
-use crate::vdbe::BranchOffset;
+use crate::vdbe::insn::{Insn, Subprogram};
+use crate::vdbe::{BranchOffset, PreparedProgram};
 use crate::{bail_parse_error, CaptureDataChangesInfo, Connection, Dialect, Result};
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 mod builder;
@@ -66,15 +70,6 @@ impl FiringStatement<'_> {
             FiringEvent::Insert => (TriggerEvent::Insert, None),
             FiringEvent::Update { set_columns } => (TriggerEvent::Update, Some(set_columns)),
             FiringEvent::Delete => (TriggerEvent::Delete, None),
-        }
-    }
-
-    /// Whether the triggers of the statement have the row `row`.
-    fn has_row(&self, row: TriggerRow) -> bool {
-        match self.event {
-            FiringEvent::Insert => row == TriggerRow::New,
-            FiringEvent::Update { set_columns: _ } => true,
-            FiringEvent::Delete => row == TriggerRow::Old,
         }
     }
 }
@@ -134,6 +129,16 @@ impl TriggerRow {
         }
     }
 
+    /// Whether a trigger on `event` has this row: an INSERT trigger has NEW,
+    /// a DELETE trigger has OLD, and an UPDATE trigger has both.
+    fn exists_for(self, event: &TriggerEvent) -> bool {
+        match event {
+            TriggerEvent::Insert => self == Self::New,
+            TriggerEvent::Update | TriggerEvent::UpdateOf(_) => true,
+            TriggerEvent::Delete => self == Self::Old,
+        }
+    }
+
     /// The error for a reference to this row in a trigger that does not have it.
     fn not_available_error(self) -> crate::LimboError {
         crate::LimboError::ParseError(
@@ -147,9 +152,12 @@ impl TriggerRow {
 }
 
 /// Makes the firing triggers of a statement. It is the only code that
-/// compiles a trigger body.
+/// compiles a trigger body. It compiles each body the first time that the
+/// top-level statement needs it, and gives back the same body after that.
+/// The bodies are keyed by the trigger, the conflict override, the
+/// namespace of the table and the role that the resolver compiles for.
 pub(super) struct TriggerFactory<'r> {
-    /// Compiles the bodies.
+    /// Keeps the bodies, and compiles them.
     resolver: &'r Resolver<'r>,
 }
 
@@ -160,7 +168,9 @@ impl<'r> TriggerFactory<'r> {
 
     /// The triggers of `statement` that fire at `time`, each with its
     /// compiled body, or with the error of a body that does not compile. The
-    /// list ends at the first body that does not compile.
+    /// list ends at the first body that does not compile. A body that a
+    /// statement of the body fires while it is compiled gets a call that does
+    /// not run (see [FiringBody::BeingCompiled]).
     pub(super) fn of(
         &self,
         statement: &FiringStatement<'_>,
@@ -186,7 +196,7 @@ impl<'r> TriggerFactory<'r> {
         let mut firing = FiringTriggers::default();
         for trigger in triggers {
             let body = self
-                .body_of(&trigger, statement, &connection)
+                .body_of(&trigger, statement)
                 .unwrap_or_else(FiringBody::Failed);
             let failed = matches!(body, FiringBody::Failed(_));
             firing.push(FiringTrigger { trigger, body })?;
@@ -201,49 +211,50 @@ impl<'r> TriggerFactory<'r> {
         Ok(firing)
     }
 
-    /// The body of `trigger`, which `statement` fires on `connection`.
+    /// The body of `trigger`, which `statement` fires. Compiles the body if
+    /// the statement has no body for it yet.
     fn body_of(
         &self,
         trigger: &Arc<Trigger>,
         statement: &FiringStatement<'_>,
-        connection: &Arc<Connection>,
     ) -> Result<FiringBody> {
-        struct TriggerCompilationGuard {
-            connection: Arc<Connection>,
-        }
-
-        impl Drop for TriggerCompilationGuard {
-            fn drop(&mut self) {
-                self.connection.compiling_triggers.pop();
-            }
-        }
-
-        if connection.compiling_triggers.contains(trigger) {
-            tracing::debug!("Trigger is already compiling: {}", trigger.name);
-            return Ok(FiringBody::BeingCompiled);
-        }
-        let depth = self.resolver.fork_shared.trigger_bodies.nested_depth()?;
-        connection.compiling_triggers.push(trigger.clone());
-        let _trigger_compilation_guard = TriggerCompilationGuard {
-            connection: connection.clone(),
+        let bodies = &self.resolver.fork_shared.trigger_bodies;
+        let key = BodyKey {
+            trigger: trigger.clone(),
+            conflict_override: statement.conflict_override,
+            namespace: statement.namespace,
+            role: self.resolver.row_security_role,
         };
-        let body = compile_body(self.resolver, trigger, statement, depth)?;
-        Ok(FiringBody::Compiled(Arc::new(body)))
+        if let Some(body) = bodies.find(&key) {
+            return Ok(body);
+        }
+        // The statement does not keep a body past the trigger depth limit,
+        // so that a call at a lower level can compile the body.
+        let depth = bodies.nested_depth()?;
+        bodies.start(key.clone());
+        let compiled = compile_body(self.resolver, &key, statement.table, depth);
+        Ok(bodies.finish(compiled))
     }
 }
 
-/// Compiles the body of `trigger`, which `statement` fires, at the nesting
-/// level `depth`.
-#[turso_macros::trace_stack(detail = trigger_event_kind(&trigger.event))]
+/// Compiles the body of `key`, the trigger on `table` that a statement fires,
+/// at the nesting level `depth`. The statement uses the body again for each
+/// call with the same key, so the body depends only on the key and on the
+/// table of the trigger.
+#[turso_macros::trace_stack(detail = trigger_event_kind(&key.trigger.event))]
 fn compile_body(
     resolver: &Resolver,
-    trigger: &Arc<Trigger>,
-    statement: &FiringStatement<'_>,
+    key: &BodyKey,
+    table: &Arc<BTreeTable>,
     depth: usize,
 ) -> Result<CompiledTriggerBody> {
     let settings = resolver.fork_shared.trigger_bodies.settings();
-    let mut builder = TriggerBodyBuilder::new(resolver, &settings, trigger, statement, depth)?;
-    compile_trigger_commands(trigger, &mut builder, resolver.catalog.dialect.as_ref())?;
+    let mut builder = TriggerBodyBuilder::new(resolver, &settings, key, table, depth)?;
+    compile_trigger_commands(
+        &key.trigger,
+        &mut builder,
+        resolver.catalog.dialect.as_ref(),
+    )?;
     builder.build()
 }
 
@@ -342,28 +353,11 @@ fn trigger_cmd_to_stmt(
     }
 }
 
-/// The columns of `table` that the commands of `triggers` assign to NEW.
-pub(crate) fn columns_modified_by_triggers(
-    triggers: &[Arc<Trigger>],
-    table: &BTreeTable,
-    dialect: &dyn Dialect,
-) -> Result<ColumnMask> {
-    let mut columns = ColumnMask::default();
-    for command in triggers.iter().flat_map(|trigger| &trigger.commands) {
-        let Some((column, _)) = trigger_assignment(command, dialect) else {
-            continue;
-        };
-        let (index, _) = assigned_column(table, &column)?;
-        columns.set(index)?;
-    }
-    Ok(columns)
-}
-
 /// The column and the value of a trigger command that assigns to NEW: the
 /// command `SELECT f('column', value)` with no other clause, where `f` is the
 /// assignment function of `dialect` (see [Dialect::trigger_assign_function]).
 /// None for any other command.
-pub(crate) fn trigger_assignment<'a>(
+fn trigger_assignment<'a>(
     command: &'a ast::TriggerCmd,
     dialect: &dyn Dialect,
 ) -> Option<(ast::Name, &'a Expr)> {
@@ -400,49 +394,20 @@ pub(crate) fn trigger_assignment<'a>(
     Some((ast::Name::exact(sanitize_string(column)), value))
 }
 
-/// The index of the column of `table` that an assignment to NEW.`column`
-/// sets, in a trigger that fires on `event`, BEFORE the event if
-/// `is_before`. Refuses the assignments that a trigger cannot make: in a
-/// trigger that is not BEFORE INSERT or BEFORE UPDATE, and to the rowid.
-pub(super) fn new_row_column(
-    is_before: bool,
-    event: &TriggerEvent,
-    table: &BTreeTable,
-    column: &ast::Name,
-) -> Result<usize> {
-    let has_new = matches!(
-        event,
-        TriggerEvent::Insert | TriggerEvent::Update | TriggerEvent::UpdateOf(_)
-    );
-    if !is_before || !has_new {
-        bail_parse_error!(
-            "only a BEFORE INSERT or UPDATE trigger can set NEW.{}",
-            column.as_str()
-        );
-    }
-    let (index, table_column) = assigned_column(table, column)?;
-    if table_column.is_rowid_alias() {
-        bail_parse_error!("a trigger cannot set the rowid NEW.{}", column.as_str());
-    }
-    Ok(index)
-}
-
 /// The index and the definition of the column of `table` that an
 /// assignment to NEW sets.
-pub(crate) fn assigned_column<'a>(
-    table: &'a BTreeTable,
-    column: &ast::Name,
-) -> Result<(usize, &'a Column)> {
+fn assigned_column<'a>(table: &'a BTreeTable, column: &ast::Name) -> Result<(usize, &'a Column)> {
     let Some(found) = table.get_column(column.as_str()) else {
         bail_parse_error!("no such column: NEW.{}", column.as_str());
     };
     Ok(found)
 }
 
-/// The settings and the nesting level with which the resolver of one
-/// top-level statement compiles trigger bodies. The resolver keeps them in the
-/// state that its forks share (see [crate::translate::emitter::ForkShared]),
-/// because they compile parts of the same statement.
+/// The trigger bodies that one top-level statement compiles, with the
+/// settings and the nesting level with which its resolver compiles them. The
+/// resolver keeps them in the state that its forks share (see
+/// [crate::translate::emitter::ForkShared]), because they compile parts of
+/// the same statement.
 #[derive(Default)]
 pub(super) struct TriggerBodies(RefCell<TriggerBodiesState>);
 
@@ -454,6 +419,14 @@ struct TriggerBodiesState {
     /// The nesting level of the program whose statement the resolver
     /// compiles now: 0 for the program of the top-level statement.
     program_depth: usize,
+    /// The compiled bodies that the statement can use again, in the order of
+    /// their compilation.
+    compiled: Vec<CompiledBody>,
+    /// The bodies that are being compiled, the innermost last.
+    being_compiled: Vec<BodyBeingCompiled>,
+    /// The number of foreign key actions that the statement compiles now,
+    /// one inside the other.
+    fk_actions: usize,
 }
 
 /// What a trigger body takes from the program of the statement that fires
@@ -463,6 +436,65 @@ struct BodySettings {
     ident_rules: &'static dyn IdentRules,
     capture_data_changes_info: Option<CaptureDataChangesInfo>,
     mvcc_enabled: bool,
+}
+
+/// What a body depends on: the trigger, the conflict resolution that its
+/// statements take, the namespace of the table of the trigger, and the role
+/// that the resolver compiles for.
+#[derive(Clone)]
+struct BodyKey {
+    trigger: Arc<Trigger>,
+    conflict_override: Option<ast::ResolveType>,
+    namespace: NamespaceRef,
+    /// The role whose privileges and row-level security the statements of
+    /// the body take. A foreign key action compiles as the superuser
+    /// ([Resolver::as_superuser]), so a trigger that the action fires reads
+    /// all rows. The same trigger that the statement fires reads only the
+    /// rows of the role of the statement.
+    role: RoleId,
+}
+
+impl BodyKey {
+    fn is(&self, other: &BodyKey) -> bool {
+        // The pattern names each field, so that a new field of the key does
+        // not compile before this comparison uses it.
+        let BodyKey {
+            trigger,
+            conflict_override,
+            namespace,
+            role,
+        } = self;
+        Arc::ptr_eq(trigger, &other.trigger)
+            && *conflict_override == other.conflict_override
+            && *namespace == other.namespace
+            && *role == other.role
+    }
+}
+
+struct CompiledBody {
+    key: BodyKey,
+    /// The body, or the error of a body that does not compile.
+    body: Result<Arc<CompiledTriggerBody>>,
+    /// The bodies that are being compiled whose call this body holds before
+    /// their program exists (see FiringBody::BeingCompiled), directly or
+    /// through the bodies that it calls, as their indexes in
+    /// `being_compiled`. The statement uses this body only while all of them
+    /// are being compiled.
+    pending_calls: BTreeSet<usize>,
+    /// The number of foreign key actions that the statement compiled when it
+    /// compiled this body. The statement uses this body only while these
+    /// actions are being compiled (see [TriggerBodies::end_fk_action]).
+    fk_actions: usize,
+}
+
+struct BodyBeingCompiled {
+    key: BodyKey,
+    /// The program of the body, once it is compiled. A call of the body that
+    /// is compiled before the body ends finds the program here.
+    program: Arc<OnceLock<Weak<PreparedProgram>>>,
+    /// The other bodies that are being compiled whose call this body holds
+    /// before their program exists, as for [CompiledBody::pending_calls].
+    pending_calls: BTreeSet<usize>,
 }
 
 impl TriggerBodies {
@@ -512,6 +544,164 @@ impl TriggerBodies {
     fn program_depth(&self) -> usize {
         self.0.borrow().program_depth
     }
+
+    /// The body of `key`, if the statement compiled it, or the body of its
+    /// trigger, if the statement compiles this body now. For a body that does
+    /// not compile, the error of the body.
+    fn find(&self, key: &BodyKey) -> Option<FiringBody> {
+        let mut state = self.0.borrow_mut();
+        let TriggerBodiesState {
+            compiled,
+            being_compiled,
+            ..
+        } = &mut *state;
+        // A call of a trigger in the body of the same trigger does not run
+        // (see FiringBody::BeingCompiled), whatever its conflict resolution,
+        // namespace and role are. So the call uses the body that is being
+        // compiled, also for another key, and the statement does not compile
+        // the trigger again one level deeper. SQLite compiles the body again
+        // for each conflict resolution (getRowTrigger in trigger.c), but it
+        // keeps all bodies until the statement ends. This statement drops the
+        // bodies that a foreign key action compiles when the action ends. So
+        // for a chain of triggers that each fire an action that fires the
+        // first trigger again, it would compile the chain again in each
+        // action.
+        if let Some(index) = being_compiled
+            .iter()
+            .position(|being_compiled| Arc::ptr_eq(&being_compiled.key.trigger, &key.trigger))
+        {
+            let body = FiringBody::BeingCompiled(being_compiled[index].program.clone());
+            hold_pending_calls(being_compiled, [index]);
+            return Some(body);
+        }
+        let compiled = compiled.iter().find(|compiled| compiled.key.is(key))?;
+        hold_pending_calls(being_compiled, compiled.pending_calls.iter().copied());
+        Some(compiled.firing_body())
+    }
+
+    /// Records that the compilation of the body of `key` starts.
+    fn start(&self, key: BodyKey) {
+        let mut state = self.0.borrow_mut();
+        state.being_compiled.push(BodyBeingCompiled {
+            key,
+            program: Arc::new(OnceLock::new()),
+            pending_calls: BTreeSet::new(),
+        });
+    }
+
+    /// Ends the compilation of the innermost body that is being compiled,
+    /// which gave `compiled`, and keeps the body for the next calls. As in
+    /// SQLite (getRowTrigger in trigger.c), the statement also keeps the
+    /// error of a body that does not compile, and does not compile the body
+    /// again.
+    fn finish(&self, compiled: Result<CompiledTriggerBody>) -> FiringBody {
+        let mut state = self.0.borrow_mut();
+        let being_compiled = state
+            .being_compiled
+            .pop()
+            .expect("the compilation of a body ends after it starts");
+        let body = compiled.map(Arc::new);
+        if let Ok(body) = &body {
+            being_compiled
+                .program
+                .set(Arc::downgrade(body.subprogram().program()))
+                .expect("the program of a body is set when its compilation ends");
+        }
+        // A body that the statement compiled while it compiled this body can
+        // hold a call of this body that does not run (see
+        // FiringBody::BeingCompiled). Such a call reads no column of NEW and
+        // OLD, and starts no transaction, because the facts of this body were
+        // not known. The call is correct only inside this trigger, where
+        // op_program skips it. In another place it could run, so the
+        // statement does not keep the bodies that hold such a call, directly
+        // or through the bodies that they call, and compiles them again when
+        // it needs them. It keeps the other bodies, so that triggers that
+        // fire themselves do not compile the bodies below them again at each
+        // level. When this body does not compile, such a call also has no
+        // program. A later change can let the statement keep every body: a
+        // body can read NEW and OLD from its caller at run time, as SQLite
+        // does with OP_Param, and find its transactions at run time.
+        let index = state.being_compiled.len();
+        state
+            .compiled
+            .retain(|compiled| !compiled.pending_calls.contains(&index));
+        // A body that does not compile has no program, so it calls no body.
+        let pending_calls = if body.is_ok() {
+            being_compiled.pending_calls
+        } else {
+            BTreeSet::new()
+        };
+        // The body that fired this body calls it, so it also holds the calls
+        // of this body.
+        hold_pending_calls(&mut state.being_compiled, pending_calls.iter().copied());
+        let compiled = CompiledBody {
+            key: being_compiled.key,
+            body,
+            pending_calls,
+            fk_actions: state.fk_actions,
+        };
+        let body = compiled.firing_body();
+        state.compiled.push(compiled);
+        body
+    }
+
+    /// Records that the statement starts to compile a foreign key action.
+    pub(super) fn start_fk_action(&self) {
+        self.0.borrow_mut().fk_actions += 1;
+    }
+
+    /// Records that the compilation of the innermost foreign key action ends,
+    /// and drops the bodies that the statement compiled for it. A trigger that
+    /// the action fires can run the same action again, before the program of
+    /// the action exists (FkActionCompileStack). Such a call is correct only
+    /// inside the action, as for the bodies of triggers (see [Self::finish]).
+    /// The statement compiles an action again at each place where it needs
+    /// the action, so it also compiles these bodies again there.
+    pub(super) fn end_fk_action(&self) {
+        let mut state = self.0.borrow_mut();
+        let fk_actions = state.fk_actions;
+        state
+            .compiled
+            .retain(|compiled| compiled.fk_actions < fk_actions);
+        state.fk_actions = fk_actions
+            .checked_sub(1)
+            .expect("the compilation of a foreign key action ends after it starts");
+    }
+}
+
+/// Records that the innermost body in `being_compiled` holds the calls of the
+/// bodies at `pending_calls` in `being_compiled`, before their programs
+/// exist. A body that calls itself needs no record: the call is always inside
+/// the body, where op_program skips it.
+fn hold_pending_calls(
+    being_compiled: &mut [BodyBeingCompiled],
+    pending_calls: impl IntoIterator<Item = usize>,
+) {
+    for pending_call in pending_calls {
+        let innermost_index = being_compiled
+            .len()
+            .checked_sub(1)
+            .expect("only a body that is being compiled calls a body before its program exists");
+        turso_assert!(
+            pending_call <= innermost_index,
+            "the statement keeps no body that calls a body whose compilation ended"
+        );
+        if pending_call < innermost_index {
+            being_compiled[innermost_index]
+                .pending_calls
+                .insert(pending_call);
+        }
+    }
+}
+
+impl CompiledBody {
+    /// The body that the calls of this entry use.
+    fn firing_body(&self) -> FiringBody {
+        match &self.body {
+            Ok(body) => FiringBody::Compiled(body.clone()),
+            Err(error) => FiringBody::Failed(error.clone()),
+        }
+    }
 }
 
 /// The columns that an UPDATE assigns, by the names that its SET list
@@ -552,9 +742,9 @@ impl FiringTriggers {
     }
 
     fn push(&mut self, trigger: FiringTrigger) -> Result<()> {
-        // Only a compiled body assigns columns. The statement does not call a
-        // body that is being compiled, and it fails where it calls a body
-        // that does not compile.
+        // Only a compiled body assigns columns. The call of a body that is
+        // being compiled does not run, and the statement fails where it calls
+        // a body that does not compile.
         if let FiringBody::Compiled(body) = &trigger.body {
             self.assigned_new_columns
                 .union_with(body.assigned_new_columns())?;
@@ -584,10 +774,13 @@ impl FiringTrigger {
 enum FiringBody {
     Compiled(Arc<CompiledTriggerBody>),
     /// The body of a trigger that a statement of the body fires, directly or
-    /// through other triggers, while the body is compiled. As in SQLite
-    /// without PRAGMA recursive_triggers, a trigger does not fire while it
-    /// runs, so the statement does not call this body.
-    BeingCompiled,
+    /// through other triggers, while the body is compiled, also with another
+    /// conflict resolution, namespace or role. The call uses this body, and
+    /// reads its program when the compilation ends. The call runs only inside
+    /// the trigger, and, as in SQLite without PRAGMA recursive_triggers, a
+    /// trigger does not fire while it runs, so op_program skips the call.
+    /// Thus the call assigns no column of NEW, and it cannot abort.
+    BeingCompiled(Arc<OnceLock<Weak<PreparedProgram>>>),
     /// The error of a body that does not compile, also of a body past the
     /// trigger depth limit. SQLite compiles a body at the place where the
     /// statement calls it (codeRowTrigger in trigger.c). Thus an error that
@@ -666,7 +859,7 @@ impl UpdatedColumns<'_> {
 /// schema when the table is not in the temp database. Temp triggers on a
 /// non-temp table are stored in the temp schema, so both schemas must be
 /// consulted for DML on any table. Returns a combined, de-duplicated list.
-pub(super) fn get_triggers_including_temp(
+fn get_triggers_including_temp(
     resolver: &Resolver,
     namespace: NamespaceRef,
     event: TriggerEvent,
@@ -915,9 +1108,16 @@ fn emit_trigger_call(
     );
     let body = match &trigger.body {
         FiringBody::Compiled(body) => body,
-        // A statement of the body of the trigger makes this call, so the
-        // trigger runs when the call runs (see FiringBody::BeingCompiled).
-        FiringBody::BeingCompiled => return Ok(()),
+        // The call does not run (see FiringBody::BeingCompiled), so it gives
+        // no parameter, starts no transaction, and adds no needs.
+        FiringBody::BeingCompiled(being_compiled) => {
+            program.emit_insn(Insn::Program {
+                param_registers: Vec::new().into(),
+                program: Subprogram::Pending(being_compiled.clone()),
+                ignore_jump_target: row.ignore_jump_target,
+            });
+            return Ok(());
+        }
         FiringBody::Failed(error) => return Err(error.clone()),
     };
     // Each parameter reads the register of its column in the row.
