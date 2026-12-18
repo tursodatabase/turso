@@ -16,6 +16,12 @@ PRAGMA pragma-name = value;
 PRAGMA pragma-name(value);
 ```
 
+A PRAGMA that turns a setting on or off, such as `foreign_keys`, reads its value as
+SQLite does. A value that starts with a digit is a 32-bit integer, and only its lowest
+byte counts: `1` and `2` turn the setting on, and `0`, `00`, `0.5` and `256` turn it
+off. A word turns the setting on only if it is `ON`, `YES` or `TRUE`, in any case. Any
+other value turns the setting off, also a negative number such as `-1`.
+
 ## Database Metadata
 
 ### database_list

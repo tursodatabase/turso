@@ -36,3 +36,18 @@ test pragma-count-changes-off-is-silent {
 expect {
     2
 }
+
+# SQLite reads the value of a flag PRAGMA with sqlite3GetBoolean: 256 and 00
+# turn the flag off, and +1 turns it on.
+test pragma-count-changes-flag-value-as-sqlite-reads-it {
+    CREATE TABLE t1 (x);
+    PRAGMA count_changes = 256;
+    INSERT INTO t1 VALUES (1);
+    PRAGMA count_changes = +1;
+    INSERT INTO t1 VALUES (2);
+    PRAGMA count_changes = 00;
+    INSERT INTO t1 VALUES (3);
+}
+expect {
+    1
+}
