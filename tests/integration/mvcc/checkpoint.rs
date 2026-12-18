@@ -3942,12 +3942,12 @@ fn test_unique_lookup_survives_passive_checkpoint_mid_seek() {
             }
             StepResult::IO => io.step().unwrap(),
             StepResult::Row | StepResult::Done => {
-                panic!("unique seek finished before SeekStart yield")
+                panic!("unique lookup finished before SeekStart yield")
             }
             other => panic!("unexpected reader step before yield: {other:?}"),
         }
     }
-    assert!(got_yield, "unique seek must pause at SeekStart");
+    assert!(got_yield, "unique lookup must pause at SeekStart");
 
     let ckpt = db.connect();
     ckpt.execute("PRAGMA mvcc_checkpoint_threshold = 0")
