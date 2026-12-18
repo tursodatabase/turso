@@ -1922,8 +1922,11 @@ impl ProgramBuilder {
         let num_non_constant = (0..len)
             .filter(|&idx| !Self::insn_is_constant(spans, &mut span_idx, idx))
             .count();
-        let mut constant = Vec::with_capacity(len - num_non_constant);
-        let mut old_to_new = vec![0usize; len];
+        // Most programs have a few constant instructions and less than 64
+        // instructions, so the two lists stay on the stack.
+        let mut constant: smallvec::SmallVec<[Insn; 4]> =
+            smallvec::SmallVec::with_capacity(len - num_non_constant);
+        let mut old_to_new: smallvec::SmallVec<[usize; 64]> = smallvec::smallvec![0usize; len];
         let mut span_idx = 0;
         let mut old_idx = 0;
         let mut non_const_pos = 0;
