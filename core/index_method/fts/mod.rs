@@ -4217,17 +4217,25 @@ fn add_json_value(
     column: &str,
     value: &Register,
 ) -> Result<()> {
-    let text = match value {
+    let text: std::borrow::Cow<'_, str> = match value {
         Register::Value(Value::Null) => return Ok(()),
-        Register::Value(Value::Text(text)) => text.as_str(),
+        Register::Value(Value::Text(text)) => std::borrow::Cow::Borrowed(text.as_str()),
+        #[cfg(feature = "json")]
+        Register::Value(Value::Blob(blob)) if crate::json::is_jsonb_blob(blob.as_slice()) => {
+            let jsonb = crate::json::jsonb::Jsonb::from_raw_data(blob.as_slice())?;
+            std::borrow::Cow::Owned(jsonb.to_string()?)
+        }
         _ => {
-            return Err(LimboError::InvalidArgument(format!(
-                "FTS JSON column '{column}' requires JSON text or NULL"
-            )))
+            #[cfg(feature = "json")]
+            let message =
+                format!("FTS JSON column '{column}' requires JSON text, JSONB blob, or NULL");
+            #[cfg(not(feature = "json"))]
+            let message = format!("FTS JSON column '{column}' requires JSON text or NULL");
+            return Err(LimboError::InvalidArgument(message));
         }
     };
-    let object: Option<serde_json::Map<String, serde_json::Value>> = serde_json::from_str(text)
-        .map_err(|error| {
+    let object: Option<serde_json::Map<String, serde_json::Value>> =
+        serde_json::from_str(text.as_ref()).map_err(|error| {
             LimboError::InvalidArgument(format!(
                 "invalid JSON object in FTS column '{column}': {error}"
             ))

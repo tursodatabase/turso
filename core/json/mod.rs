@@ -152,7 +152,7 @@ fn malformed_json_error(error: JsonError) -> LimboError {
 /// Whether a JSON function reads a blob as JSONB: SQLite's rule in
 /// [`looks_like_jsonb_blob`], plus a check of the whole document,
 /// because later readers trust its interior offsets.
-fn is_jsonb_blob(slice: &[u8]) -> bool {
+pub(crate) fn is_jsonb_blob(slice: &[u8]) -> bool {
     looks_like_jsonb_blob(slice) && validate_jsonb(slice)
 }
 
