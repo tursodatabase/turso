@@ -3845,7 +3845,7 @@ impl PostgreSQLTranslator {
                 ))
             }
         };
-        Ok(unresolved(ast::Unresolved::SqlValue {
+        Ok(unresolved(ast::Unresolved::SqlValueFunction {
             function,
             precision: has_precision.then_some(svf.typmod),
         }))

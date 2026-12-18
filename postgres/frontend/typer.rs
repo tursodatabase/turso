@@ -13,9 +13,9 @@ use turso_core::ast;
 use turso_core::dialect::{
     AggregateCode, AggregateRequest, ArrayCode, AssignTarget, BinaryExprSide, CallShape,
     CallTarget, ChosenCall, ComparisonCode, DeclaredType, DialectTyper, DomainConstraints,
-    ExprPlace, ForeignKeyComparison, FunctionProperties, HashKeys, IoCoercion, KeyNeed, KeyOrder,
-    KeySearch, OperatorFamily, ResultListUse, ScalarCode, ScalarRequest, SetCode, SqlBody,
-    StatementTyper, Strategy, UnifyPlace,
+    ExprPlace, ForeignKeyComparison, FromFunctionCode, FunctionProperties, HashKeys, IoCoercion,
+    KeyNeed, KeyOrder, KeySearch, OperatorFamily, ResultListUse, ScalarCode, ScalarRequest,
+    SqlBody, StatementTyper, Strategy, UnifyPlace,
 };
 use turso_core::{NamespaceRef, Result};
 
@@ -47,7 +47,7 @@ impl PgTyper {
     }
 
     /// The typer of the catalog rows `catalog`. A statement gives it the
-    /// search path of the statement ([DialectTyper::statement]). Its own
+    /// search path of the statement ([DialectTyper::statement_typer]). Its own
     /// search path has only `pg_catalog`, for the questions that are not
     /// about a statement: those find a name of another schema only when the
     /// name has its schema.
@@ -116,7 +116,7 @@ impl PgTyper {
 }
 
 impl DialectTyper for PgTyper {
-    fn statement(
+    fn statement_typer(
         &self,
         search_order: &[NamespaceRef],
         usage_role: &turso_core::UsageRole,
@@ -131,7 +131,7 @@ impl DialectTyper for PgTyper {
         Box::new(PgStatementTyper(typer.statement()))
     }
 
-    fn column_type(
+    fn type_of_declaration(
         &self,
         ty: &ast::Type,
         collation: Option<&ast::Name>,
@@ -149,16 +149,16 @@ impl DialectTyper for PgTyper {
         .map_err(engine_error)
     }
 
-    fn declared_type(&self, column: &str, ty: ast::ValueType) -> Result<DeclaredType> {
+    fn declaration_of_type(&self, column: &str, ty: ast::ValueType) -> Result<DeclaredType> {
         let (ty, collation) = self.typer.declared_type(column, ty).map_err(engine_error)?;
         Ok(DeclaredType { ty, collation })
     }
 
-    fn boolean(&self) -> ast::TypeId {
+    fn boolean_type(&self) -> ast::TypeId {
         self.typer.boolean()
     }
 
-    fn function(&self, function: ast::FunctionId) -> FunctionProperties {
+    fn function_info(&self, function: ast::FunctionId) -> FunctionProperties {
         // The typer fails only for an id that pg_proc has no row for. The
         // engine asks about the functions of typed nodes, which the typer
         // wrote from pg_proc rows.
@@ -172,7 +172,7 @@ impl DialectTyper for PgTyper {
         }
     }
 
-    fn written_name_schema(&self, target: CallTarget) -> Option<String> {
+    fn call_schema_qualifier(&self, target: CallTarget) -> Option<String> {
         let namespace = match target {
             // The typer chose the function from its pg_proc row.
             CallTarget::Function(function) => {
@@ -309,7 +309,10 @@ impl DialectTyper for PgTyper {
             .operator_by_oid(operator.0)
             .unwrap_or_else(|| panic!("a typed node names operator {}", operator.0))
             .oprcode;
-        if !self.function(ast::FunctionId(operator_function)).strict {
+        if !self
+            .function_info(ast::FunctionId(operator_function))
+            .strict
+        {
             return Ok(None);
         }
         // Workaround for a hash support function with no port. The join
@@ -327,7 +330,7 @@ impl DialectTyper for PgTyper {
             ast::Expr::Typed(Box::new(ast::Typed::Func {
                 function,
                 args: vec![operand.clone()],
-                result: self.function(function).result,
+                result: self.function_info(function).result,
                 collation: ast::CollationId::NONE,
                 // The hash function gets the collation of the operator
                 // (ExecHashTableCreate reads it from the hash clause).
@@ -423,7 +426,7 @@ impl DialectTyper for PgTyper {
         }
     }
 
-    fn sql_body(&self, function: ast::FunctionId) -> Result<Option<SqlBody>> {
+    fn sql_function_body(&self, function: ast::FunctionId) -> Result<Option<SqlBody>> {
         crate::function_body::sql_body(&self.catalog, function)
     }
 
@@ -449,7 +452,7 @@ impl DialectTyper for PgTyper {
         }
     }
 
-    fn set_code(&self, function: ast::FunctionId) -> Result<Arc<dyn SetCode>> {
+    fn from_function_code(&self, function: ast::FunctionId) -> Result<Arc<dyn FromFunctionCode>> {
         crate::runtime::set_code(self, function)
     }
 
@@ -465,7 +468,7 @@ impl DialectTyper for PgTyper {
         crate::runtime::output_function(self, ty)
     }
 
-    fn relabel_converts(&self, ty: ast::TypeId) -> bool {
+    fn relabel_changes_stored_form(&self, ty: ast::TypeId) -> bool {
         crate::runtime::relabel_converts(ty)
     }
 
@@ -564,7 +567,7 @@ fn foreign_key_comparison(
 /// The search path of the session of `conn` (`activeSearchPath`): the
 /// schemas of the `search_path` setting that exist and whose USAGE the role
 /// of the session has. The engine gives a statement the same schemas
-/// ([DialectTyper::statement]), so a lookup at run time finds what the
+/// ([DialectTyper::statement_typer]), so a lookup at run time finds what the
 /// statement finds.
 pub(crate) fn session_search_path(conn: &turso_core::Connection) -> SearchPath {
     let search_order: Vec<NamespaceRef> = conn
@@ -739,7 +742,7 @@ impl StatementTyper for PgStatementTyper {
         self.0.type_node(node, context).map_err(engine_error)
     }
 
-    fn call(
+    fn resolve_call(
         &mut self,
         call: &mut ast::Expr,
         shape: CallShape,
@@ -748,7 +751,7 @@ impl StatementTyper for PgStatementTyper {
         self.0.call(call, shape, context).map_err(engine_error)
     }
 
-    fn finish(
+    fn finish_expr(
         &mut self,
         expr: &mut ast::Expr,
         place: ExprPlace,
@@ -757,7 +760,7 @@ impl StatementTyper for PgStatementTyper {
         self.0.finish(expr, place, context).map_err(engine_error)
     }
 
-    fn assign(
+    fn coerce_to_column(
         &mut self,
         expr: &mut ast::Expr,
         target: &AssignTarget<'_>,
@@ -775,7 +778,7 @@ impl StatementTyper for PgStatementTyper {
         self.0.assign(expr, target, context).map_err(engine_error)
     }
 
-    fn function_result(
+    fn coerce_sql_body_to_result(
         &mut self,
         body: &mut ast::Expr,
         result: ast::ValueType,
@@ -786,7 +789,7 @@ impl StatementTyper for PgStatementTyper {
             .map_err(engine_error)
     }
 
-    fn strict_function_body(
+    fn make_sql_body_strict(
         &mut self,
         body: &mut ast::Expr,
         parameters: &[ast::DialectType],

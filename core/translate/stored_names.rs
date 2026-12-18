@@ -119,7 +119,7 @@ pub(crate) fn bind_names_in_stored_expressions(
 /// expressions of its index, or the conditions of its policy
 /// ([crate::translate::typing::Typing::keep_written_calls]), so this comes after those binds. The stored text is read with the search
 /// path of no session, which finds only the functions for which the typer
-/// gives no schema ([crate::dialect::DialectTyper::written_name_schema]).
+/// gives no schema ([crate::dialect::DialectTyper::call_schema_qualifier]).
 pub(super) fn statement_with_call_schemas<'a>(
     statement: &'a str,
     resolver: &Resolver,
@@ -135,7 +135,7 @@ pub(super) fn statement_with_call_schemas<'a>(
         BTreeMap::new();
     for call in written_calls {
         let (schemas, args) = choices.entry(call.name).or_default();
-        schemas.insert(typer.written_name_schema(call.target));
+        schemas.insert(typer.call_schema_qualifier(call.target));
         args.insert(call.args);
     }
     let mut calls = Vec::new();

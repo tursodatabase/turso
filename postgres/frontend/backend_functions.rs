@@ -17,7 +17,7 @@ use crate::functions::error::{
 };
 use crate::functions::session::Session;
 use turso_core::ast::RelationKind;
-use turso_core::dialect::{CallContext, ScalarCode, SequenceCode, SetCode, SetRows};
+use turso_core::dialect::{CallContext, FromFunctionCode, ScalarCode, SequenceFunction, SetRows};
 use turso_core::namespace::mangle_name;
 use turso_core::security::permission::{Action, Object, PermissionDenied};
 use turso_core::security::roles::RoleId;
@@ -83,12 +83,12 @@ pub(crate) fn backend_code(function: Oid) -> Option<Arc<dyn ScalarCode>> {
 // sequence that the last nextval of the session used (last_used_seq in
 // sequence.c), and the session does not keep it. The typer refuses its calls
 // with 0A000, as for any function without code.
-pub(crate) fn sequence_code(function: Oid) -> Option<SequenceCode> {
+pub(crate) fn sequence_code(function: Oid) -> Option<SequenceFunction> {
     match function {
         // nextval(regclass)
-        1574 => Some(SequenceCode::NextVal),
+        1574 => Some(SequenceFunction::NextVal),
         // setval(regclass, bigint) and setval(regclass, bigint, boolean)
-        1576 | 1765 => Some(SequenceCode::SetVal),
+        1576 | 1765 => Some(SequenceFunction::SetVal),
         _ => None,
     }
 }
@@ -171,7 +171,7 @@ fn currval(conn: &Connection, args: &[Register]) -> Result<Value> {
 
 /// The code of the pg_proc row `function` in FROM, when it is a function of
 /// this module that returns one row (a function that returns `record`).
-pub(crate) fn backend_row_code(function: Oid) -> Option<Arc<dyn SetCode>> {
+pub(crate) fn backend_row_code(function: Oid) -> Option<Arc<dyn FromFunctionCode>> {
     match function {
         // pg_get_sequence_data(regclass)
         6427 => Some(Arc::new(SequenceData)),
@@ -188,7 +188,7 @@ pub(crate) fn backend_row_code(function: Oid) -> Option<Arc<dyn SetCode>> {
 #[derive(Debug)]
 struct SequenceData;
 
-impl SetCode for SequenceData {
+impl FromFunctionCode for SequenceData {
     fn rows(
         &self,
         context: &CallContext<'_>,

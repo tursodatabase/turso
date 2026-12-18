@@ -1182,7 +1182,7 @@ mod tests {
         calls: std::sync::atomic::AtomicUsize,
     }
 
-    impl crate::dialect::SetCode for WaitingCode {
+    impl crate::dialect::FromFunctionCode for WaitingCode {
         fn rows(
             &self,
             _context: &crate::dialect::CallContext<'_>,

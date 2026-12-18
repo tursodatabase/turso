@@ -810,7 +810,7 @@ fn coalesce_greatest_least_and_the_sql_value_functions_are_unresolved() {
     ] {
         assert_eq!(
             expr(sql),
-            unresolved(Unresolved::SqlValue {
+            unresolved(Unresolved::SqlValueFunction {
                 function,
                 precision,
             }),

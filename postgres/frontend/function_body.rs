@@ -15,7 +15,7 @@ use crate::type_catalog::PgCatalog;
 /// `pg_language.oid` of the language `sql`.
 const SQLLANGUAGE_ID: Oid = 14;
 
-/// [turso_core::dialect::DialectTyper::sql_body] for the PostgreSQL
+/// [turso_core::dialect::DialectTyper::sql_function_body] for the PostgreSQL
 /// frontend: the expression that the body of the SQL function `function`
 /// selects, with parameter n as the numbered parameter n.
 pub(crate) fn sql_body(catalog: &PgCatalog, function: ast::FunctionId) -> Result<Option<SqlBody>> {

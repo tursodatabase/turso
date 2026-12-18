@@ -102,7 +102,7 @@ fn sequence_type_oid(data_type: Option<&ast::Type>) -> i64 {
     let Some(data_type) = data_type else {
         return BIGINT_OID;
     };
-    let ty = turso_core::dialect::DialectTyper::column_type(
+    let ty = turso_core::dialect::DialectTyper::type_of_declaration(
         crate::typer::PgTyper::of_no_database(),
         data_type,
         None,
