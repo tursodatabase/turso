@@ -12,6 +12,7 @@
 //! the statement fires them with the same machinery as for a table (see
 //! [crate::translate::trigger_exec]).
 
+use crate::alloc::TursoIteratorExt;
 use crate::ast::{self, InsertBody, QualifiedName, ResolveType, ResultColumn, TriggerEvent, With};
 use crate::namespace::NamespaceRef;
 use crate::schema::{BTreeCharacteristics, BTreeTable, ColDef, Column, ColumnLayout, Table, View};
@@ -714,17 +715,17 @@ fn bind_view_table(
         }
         plain
     })
-    .collect();
+    .try_collect()?;
     Ok(Arc::new(BTreeTable::new(
         resolver.schema().ident_rules(),
         0,
         target.view.name.clone(),
-        vec![],
+        crate::alloc::vec![],
         columns,
         BTreeCharacteristics::empty(),
-        vec![],
-        vec![],
-        vec![],
+        crate::alloc::vec![],
+        crate::alloc::vec![],
+        crate::alloc::vec![],
         None,
     )))
 }
@@ -1569,17 +1570,17 @@ fn emit_rows_into_table(
 ) -> Result<usize> {
     let columns = (0..query.plan.select_result_columns().len())
         .map(|index| Column::new_default_text(format!("value{}", index + 1), String::new(), None))
-        .collect();
+        .try_collect()?;
     let rows_table = Arc::new(BTreeTable::new(
         view.name.rules(),
         0,
         view.name.key(),
-        vec![],
+        crate::alloc::vec![],
         columns,
         BTreeCharacteristics::HAS_ROWID,
-        vec![],
-        vec![],
-        vec![],
+        crate::alloc::vec![],
+        crate::alloc::vec![],
+        crate::alloc::vec![],
         None,
     ));
     let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(rows_table.clone()));
