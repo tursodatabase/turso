@@ -5480,9 +5480,9 @@ impl Schema {
                         parent_column,
                     ),
                 },
-                (Some(_), None) | (None, Some(_)) => unreachable!(
-                    "a foreign key between a column with a type of a dialect and a column with none"
-                ),
+                (Some(_), None) | (None, Some(_)) => {
+                    unreachable!("a foreign key between a typed column and an untyped column")
+                }
             };
             columns
                 .push_within_capacity(column)
@@ -9143,7 +9143,7 @@ fn declared_value_type(
     // STRICT is a SQLite feature. It knows nothing of the typer's types.
     if in_strict_table {
         return Err(LimboError::NotSupported(
-            "a STRICT table with columns that have the types of the dialect".to_string(),
+            "a STRICT table with typed columns".to_string(),
         ));
     }
     let Some(col_type) = col_type else {

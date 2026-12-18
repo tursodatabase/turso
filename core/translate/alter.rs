@@ -1186,7 +1186,7 @@ pub fn translate_alter_table(
                     let typed_default = column.default.is_some();
                     if typed_default && !rewrites_rows {
                         return Err(LimboError::NotSupported(
-                            "ADD COLUMN with a DEFAULT, in a dialect that types and does not \
+                            "ADD COLUMN with a DEFAULT, in a typed dialect that does not \
                              compute the default for the rows that exist"
                                 .to_string(),
                         ));

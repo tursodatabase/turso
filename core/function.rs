@@ -1009,7 +1009,7 @@ impl AggFunc {
             #[cfg(feature = "json")]
             Self::JsonGroupObject => "json_group_object",
             Self::External(_) => "extension function",
-            Self::Dialect(_) => "aggregate of the dialect",
+            Self::Dialect(_) => "dialect aggregate",
         }
     }
 }
