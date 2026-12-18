@@ -515,14 +515,14 @@ fn bind_policy_expr(
             SelfReference::RowSecurityPolicy,
             resolver,
         )?;
-        put_back_scalar_selects(&mut expr, typed_selects, 0)
+        restore_scalar_subqueries(&mut expr, typed_selects, 0)
     })?;
     Ok(expr)
 }
 
 /// Binds each `(SELECT value)` in `expr`, part of a policy condition of `table`. In a typed
 /// dialect, a typed [ast::Typed::ExecParam] stands in for each subquery until
-/// [put_back_scalar_selects].
+/// [restore_scalar_subqueries].
 fn bind_scalar_selects(
     expr: &mut ast::Expr,
     table: &JoinedTable,
@@ -549,7 +549,7 @@ fn bind_scalar_selects(
             return Ok(WalkControl::SkipChildren);
         }
         let nested = typed_selects.split_off(first_nested);
-        put_back_scalar_selects(value, nested, first_nested)?;
+        restore_scalar_subqueries(value, nested, first_nested)?;
         if let Some(value_type) = value_type {
             let stand_in = ast::Expr::Typed(Box::new(ast::Typed::ExecParam {
                 register: typed_selects.len(),
@@ -566,7 +566,7 @@ fn bind_scalar_selects(
 /// Puts each subquery of `typed_selects` back in place of its stand-ins in `expr`.
 /// The stand-in of subquery `i` has register `first + i`. The typer can copy an operand,
 /// so a subquery can have more than one stand-in.
-fn put_back_scalar_selects(
+fn restore_scalar_subqueries(
     expr: &mut ast::Expr,
     typed_selects: Vec<ast::Expr>,
     first: usize,

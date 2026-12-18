@@ -56,7 +56,7 @@ pub(crate) fn add_aggregate(
         {
             aggs.push(Aggregate {
                 order_cursor: None,
-                func: AggFunc::Dialect(resolver.typing.typed().aggregate(expr)),
+                func: AggFunc::Dialect(resolver.typing.typer().aggregate(expr)),
                 args: args.clone(),
                 original_expr: expr.clone(),
                 distinctness: if *distinct {
@@ -631,7 +631,7 @@ pub(super) fn parse_where(
         // BETWEEN is rewritten to binary terms here so each side can be
         // considered independently by constraint extraction and range planning.
         // A typed dialect's typer writes the two BETWEEN comparisons itself.
-        if !resolver.typing.is_typed() {
+        if !resolver.typing.has_typer() {
             rewrite_between_exprs(&mut where_expr, Some(resolver))?;
         }
         // SQLite resolves the names of the whole WHERE expression in one walk
@@ -641,8 +641,8 @@ pub(super) fn parse_where(
             &mut where_expr,
             Some(table_references),
             &BindScope {
-                completion: crate::translate::expr::Completion::Place(
-                    crate::dialect::ExprPlace::Condition { clause: "WHERE" },
+                completion: crate::translate::expr::FinishMode::Place(
+                    crate::dialect::ExprClauseKind::Condition { clause: "WHERE" },
                 ),
                 ..*scope
             },
@@ -722,8 +722,8 @@ pub(super) fn bind_join_conditions(
             aliases: names.aliases,
             hides_enclosing_queries: names.hides_enclosing_queries,
             hidden_tables: &hidden_tables,
-            completion: crate::translate::expr::Completion::Place(
-                crate::dialect::ExprPlace::Condition { clause: "JOIN/ON" },
+            completion: crate::translate::expr::FinishMode::Place(
+                crate::dialect::ExprClauseKind::Condition { clause: "JOIN/ON" },
             ),
             ..*scope
         };
@@ -1217,8 +1217,8 @@ pub(super) fn append_vtab_predicates_to_where_clause(
             Vec::new()
         };
         let argument_scope = BindScope {
-            completion: crate::translate::expr::Completion::Place(
-                crate::dialect::ExprPlace::FromFunction,
+            completion: crate::translate::expr::FinishMode::Place(
+                crate::dialect::ExprClauseKind::FromFunction,
             ),
             ..if reads_only_earlier_tables {
                 BindScope {
@@ -1396,8 +1396,8 @@ pub(super) fn parse_limit(
         .chain(limit.offset.as_mut().map(|offset| (offset, "OFFSET")));
     for (expr, clause) in clauses {
         let scope = BindScope {
-            completion: crate::translate::expr::Completion::Place(
-                crate::dialect::ExprPlace::RowCount { clause },
+            completion: crate::translate::expr::FinishMode::Place(
+                crate::dialect::ExprClauseKind::LimitOffset { clause },
             ),
             ..scope
         };

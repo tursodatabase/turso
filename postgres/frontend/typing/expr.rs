@@ -7,8 +7,9 @@
 
 use turso_ast::typed::{BooleanTest, SqlValueFunction};
 use turso_ast::{
-    self as ast, CoercionForm, CollationId, Datum, Expr, FunctionId, InColumnTest, Operator,
-    OperatorId, OperatorName, SubqueryType, TypeId, Typed, UnaryOperator, Unresolved, ValueType,
+    self as ast, CoercionForm, CollationId, Datum, Expr, FunctionId, InSubqueryColumnTest,
+    Operator, OperatorId, OperatorName, SubqueryType, TypeId, Typed, UnaryOperator, Unresolved,
+    ValueType,
 };
 use turso_pg_catalog::errcodes;
 
@@ -323,7 +324,7 @@ impl Parse<'_> {
         &mut self,
         subquery_id: ast::TableInternalId,
         lhs: Expr,
-    ) -> Result<(Expr, Vec<InColumnTest>)> {
+    ) -> Result<(Expr, Vec<InSubqueryColumnTest>)> {
         let columns = self.cx.subquery_columns(subquery_id);
         let is_row = is_row_expr(&lhs);
         // Report a wrong column count first, as PostgreSQL does.
@@ -354,7 +355,7 @@ impl Parse<'_> {
         let left = args.pop().expect("an infix operator has two operands");
         Ok((
             left,
-            vec![InColumnTest {
+            vec![InSubqueryColumnTest {
                 operator,
                 input_collation,
                 value,

@@ -5,7 +5,7 @@ pub mod keyword;
 pub mod typed;
 
 pub use typed::{
-    BooleanTest, CoercionForm, CollationId, Datum, DialectType, FunctionId, InColumnTest,
+    BooleanTest, CoercionForm, CollationId, Datum, DialectType, FunctionId, InSubqueryColumnTest,
     OperatorId, OperatorName, SqlValueFunction, SubscriptIndex, TypeId, TypeMod, Typed, Unresolved,
     ValueType,
 };
@@ -545,7 +545,7 @@ impl std::fmt::Display for TableInternalId {
 
 /// The types of what a bound expression reads, for the typer. In a typed dialect
 /// everything has a type, so the methods return no Option.
-pub trait BoundTypes {
+pub trait ColumnTypes {
     /// The type and collation of a column of a table, subquery, CTE or join.
     fn column_type(&self, table: TableInternalId, column: usize) -> ValueType;
 
@@ -944,7 +944,7 @@ pub enum SubqueryType {
         affinity_str: Arc<String>,
         /// The comparison for each subquery column, from the typer. Empty for an untyped dialect,
         /// which compares by `affinity_str`.
-        tests: Vec<InColumnTest>,
+        tests: Vec<InSubqueryColumnTest>,
     },
 }
 

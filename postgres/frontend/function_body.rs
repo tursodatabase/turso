@@ -2,7 +2,7 @@
 //! expression, or a scalar subquery for a body that reads tables.
 
 use crate::typing::Oid;
-use turso_core::dialect::SqlBody;
+use turso_core::dialect::SqlFunctionBody;
 use turso_core::{ast, Result};
 use turso_pg_catalog::PgProc;
 
@@ -14,9 +14,12 @@ const SQLLANGUAGE_ID: Oid = 14;
 
 /// [turso_core::dialect::DialectTyper::sql_function_body]: the expression that `function`'s
 /// body selects, with parameter n as numbered parameter n.
-pub(crate) fn sql_body(catalog: &PgCatalog, function: ast::FunctionId) -> Result<Option<SqlBody>> {
+pub(crate) fn sql_body(
+    catalog: &PgCatalog,
+    function: ast::FunctionId,
+) -> Result<Option<SqlFunctionBody>> {
     if let Some(function) = catalog.sql_function(function.0) {
-        return Ok(Some(SqlBody {
+        return Ok(Some(SqlFunctionBody {
             name: function.name.clone(),
             body: function.definition.body().clone(),
         }));
@@ -65,7 +68,7 @@ pub(crate) fn sql_body(catalog: &PgCatalog, function: ast::FunctionId) -> Result
         }
     }
     .map_err(sql_parse_error)?;
-    Ok(Some(SqlBody {
+    Ok(Some(SqlFunctionBody {
         name: row.proname.to_string(),
         body,
     }))

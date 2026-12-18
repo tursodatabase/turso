@@ -1158,7 +1158,7 @@ pub(super) fn translate_alter_table(
                 // domain constraints run.
                 let domain_without_default = column.default.is_none()
                     && matches!(
-                        resolver.typing.null_of_column(&column, resolver)?,
+                        resolver.typing.implicit_null_default(&column, resolver)?,
                         Some(ast::Expr::Typed(typed))
                             if matches!(*typed, ast::Typed::CoerceToDomain { .. })
                     );
@@ -2707,7 +2707,7 @@ fn reject_change_of_indexed_column_order(
                         index_column.collation
                             != new_column.key_collation(
                                 dialect.typer(Some(schema)),
-                                crate::dialect::KeyNeed::Order,
+                                crate::dialect::KeyRequirement::Order,
                             )?
                     }
                 }

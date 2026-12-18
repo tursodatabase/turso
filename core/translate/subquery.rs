@@ -607,11 +607,11 @@ fn finish_row_value_subquery_plan(
         column: 0,
         row_count_reg,
     };
-    if resolver.catalog.dialect.row_count_evaluation()
-        == crate::dialect::RowCountEvaluation::DialectCode
+    if resolver.catalog.dialect.limit_offset_evaluation()
+        == crate::dialect::LimitOffsetEvaluation::ByDialect
         && limit.is_some()
     {
-        // The dialect's code tests the LIMIT. The counter code lowers it afterwards.
+        // The dialect's function tests the LIMIT. The counter code lowers it afterwards.
         return Ok(query_type);
     }
     // When a second row is an error, the subquery stops after the second row:
@@ -659,7 +659,7 @@ fn finish_row_value_subquery_plan(
     Ok(query_type)
 }
 
-/// Gives a planned `ARRAY(subquery)` its array register and the dialect's code that adds
+/// Gives a planned `ARRAY(subquery)` its array register and the dialect's function that adds
 /// each row. The rows are not limited.
 fn finish_array_subquery_plan(
     program: &mut ProgramBuilder,
@@ -678,7 +678,7 @@ fn finish_array_subquery_plan(
             result: column,
             input_collation: ast::CollationId::NONE,
         },
-        code: typer.aggregate_code(crate::dialect::AggregateRequest::ArraySubLink { column })?,
+        func: typer.agg_func(crate::dialect::AggregateRequest::ArraySubLink { column })?,
     });
     let result_reg = program.alloc_register();
     set_select_plan_destination(
@@ -699,7 +699,7 @@ fn finish_in_subquery_plan(
     plan: &mut Plan,
     subquery_id: TableInternalId,
     lhs: &mut ast::Expr,
-    tests: Vec<ast::InColumnTest>,
+    tests: Vec<ast::InSubqueryColumnTest>,
     referenced_tables: &TableReferences,
     resolver: &Resolver,
 ) -> Result<SubqueryType> {
@@ -721,7 +721,7 @@ fn finish_in_subquery_plan(
         None => {
             resolver
                 .typing
-                .assert_engine_types_results(plan.select_result_columns());
+                .assert_no_untyped_result_columns(plan.select_result_columns());
             None
         }
     };
@@ -830,10 +830,10 @@ fn finish_in_subquery_plan(
 fn check_typed_in_subquery(
     lhs: &ast::Expr,
     referenced_tables: &TableReferences,
-    tests: &[ast::InColumnTest],
+    tests: &[ast::InSubqueryColumnTest],
     resolver: &Resolver,
 ) -> Result<crate::translate::collate::CollationSeq> {
-    let typing = resolver.typing.typed();
+    let typing = resolver.typing.typer();
     let typer = resolver.catalog.typer();
     let [test] = tests else {
         unreachable!("the typer refuses a row on the left side of IN (subquery)");
@@ -901,7 +901,7 @@ pub(super) fn bind_subqueries_from_values(
         query: Some(&query),
         allows_aggregates: true,
         // The VALUES list or the INSERT that reads it gives the types.
-        completion: crate::translate::expr::Completion::ByCaller,
+        completion: crate::translate::expr::FinishMode::ByCaller,
         ..*scope
     };
     for expr in values.iter_mut().flatten() {
@@ -961,7 +961,7 @@ pub(super) fn bind_returning(
         query: Some(&query),
         pseudo_tables: &returned_row,
         // The list is complete when all its terms are bound.
-        completion: crate::translate::expr::Completion::ByCaller,
+        completion: crate::translate::expr::FinishMode::ByCaller,
         ..*scope
     };
     for expr in returning_exprs(returning) {
@@ -2387,7 +2387,7 @@ pub fn emit_non_from_clause_subquery(
             None
         };
 
-        // The dialect's array code gives the array after the last row.
+        // The dialect's array operations give the array after the last row.
         let array_final = match plan.select_query_destination() {
             Some(QueryDestination::ArraySubqueryResult {
                 result_reg,
@@ -2508,7 +2508,7 @@ fn emit_converted_in_subquery(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     mut plan: Plan,
-    tests: &[ast::InColumnTest],
+    tests: &[ast::InSubqueryColumnTest],
 ) -> Result<()> {
     let index_destination = plan
         .select_query_destination()

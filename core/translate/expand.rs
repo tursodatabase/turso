@@ -934,7 +934,7 @@ pub(super) fn typed_using_equality(
     mut left: Expr,
     mut right: Expr,
     table_references: &TableReferences,
-    typing: &crate::translate::typing::StatementTyping,
+    typing: &crate::translate::typing::StatementTypingState,
 ) -> Result<Expr> {
     let is_column = |expr: &Expr| matches!(expr, Expr::Column { .. });
     let tables = Some(table_references);
@@ -954,14 +954,14 @@ pub(super) fn typed_using_equality(
         typing.unify(
             &mut [&mut left, &mut right],
             &[tables, tables],
-            crate::dialect::UnifyPlace::JoinUsing,
+            crate::dialect::UnifyKind::JoinUsing,
         )?;
         is_column(&left) && is_column(&right)
     };
     if !converted {
         // FIXME(pg-typer-hooks): name binding builds the merged USING column without converting
         // it to the common type, so a merge of two types, or of a merged column, would be wrong.
-        return Err(crate::dialect::typer::not_wired(
+        return Err(crate::dialect::typer::typer_gap_error(
             "a JOIN USING of columns of two types, or of a column that an earlier FULL or RIGHT JOIN merged",
         ));
     }
@@ -971,9 +971,9 @@ pub(super) fn typed_using_equality(
         right,
     }));
     typing.type_node(&mut equality, tables)?;
-    typing.finish(
+    typing.finish_expr(
         &mut equality,
-        crate::dialect::ExprPlace::Condition {
+        crate::dialect::ExprClauseKind::Condition {
             clause: "JOIN/USING",
         },
         tables,
@@ -985,7 +985,7 @@ pub(super) fn typed_using_equality(
 /// recursive query reads.
 pub(super) fn declare_recursive_cte_columns(
     initial_query: &mut Plan,
-    typing: &crate::translate::typing::StatementTyping,
+    typing: &crate::translate::typing::StatementTypingState,
 ) -> Result<()> {
     for select in selects_of_recursive_cte_query(initial_query) {
         for column in select.result_columns.iter_mut() {
@@ -1005,10 +1005,10 @@ pub(super) fn unify_recursive_cte_columns(
     initial_query: &mut Plan,
     recursive_query: &mut Plan,
     operator: ast::CompoundOperator,
-    typing: &crate::translate::typing::StatementTyping,
+    typing: &crate::translate::typing::StatementTypingState,
 ) -> Result<()> {
     let Plan::Select(recursive) = recursive_query else {
-        return Err(crate::dialect::typer::not_wired(
+        return Err(crate::dialect::typer::typer_gap_error(
             "a recursive term that is a set operation",
         ));
     };
@@ -1267,8 +1267,8 @@ fn parse_named_table(
             indexed.clone(),
             connection,
         ),
-        // In a typed dialect the typer chooses the function, and the scan runs its code.
-        ast::SelectTable::TableCall(..) if resolver.typing.is_typed() => parse_function_table(
+        // In a typed dialect the typer chooses the function, and the scan calls it.
+        ast::SelectTable::TableCall(..) if resolver.typing.has_typer() => parse_function_table(
             table,
             resolver,
             binder,
@@ -1312,13 +1312,13 @@ fn parse_function_table(
     let ast::SelectTable::TableCall(qualified_name, args, alias, columns) = *table else {
         unreachable!("the table is a function call");
     };
-    let typing = resolver.typing.typed();
+    let typing = resolver.typing.typer();
     // FIXME(pg-range-function): a subquery in an argument belongs to this FROM clause's query,
     // whose lists are not built yet.
     let arguments_query = QueryBindContext::default();
     let argument_scope = BindScope {
         query: Some(&arguments_query),
-        completion: crate::translate::expr::Completion::ByCaller,
+        completion: crate::translate::expr::FinishMode::ByCaller,
         ..*from_scope
     };
     let mut call = Expr::FunctionCall {
@@ -1351,7 +1351,7 @@ fn parse_function_table(
             "a subquery in an argument of a function in FROM is not supported".to_string(),
         ));
     }
-    let shape = crate::dialect::CallShape {
+    let shape = crate::dialect::CallSyntax {
         star: false,
         distinct: false,
         ordered: false,
@@ -1359,7 +1359,7 @@ fn parse_function_table(
         filter: false,
         over: false,
     };
-    let chosen = typing.call(&mut call, shape, Some(&*table_references))?;
+    let chosen = typing.resolve_call(&mut call, shape, Some(&*table_references))?;
     let alias_name = alias
         .as_ref()
         .map(|alias| normalize_ident(resolver.schema().ident_rules(), alias.name().as_str()));
@@ -1383,7 +1383,7 @@ fn parse_function_table(
 #[expect(clippy::too_many_arguments)]
 pub(super) fn function_scan_table(
     call: Expr,
-    chosen: &crate::dialect::ChosenCall,
+    chosen: &crate::dialect::CallResolution,
     name: &str,
     alias_name: Option<String>,
     columns: Option<&ast::TableCallColumns>,
@@ -1391,7 +1391,7 @@ pub(super) fn function_scan_table(
     binder: &mut BindContext<'_>,
     table_references: &TableReferences,
 ) -> Result<JoinedTable> {
-    let typing = resolver.typing.typed();
+    let typing = resolver.typing.typer();
     let tables = Some(table_references);
     let returns_set = match chosen.kind {
         crate::dialect::CallKind::SetReturning => true,
@@ -1429,7 +1429,11 @@ pub(super) fn function_scan_table(
             }
         }
     };
-    typing.finish(&mut call, crate::dialect::ExprPlace::FromFunction, tables)?;
+    typing.finish_expr(
+        &mut call,
+        crate::dialect::ExprClauseKind::FromFunction,
+        tables,
+    )?;
     let (table_name, named_columns) =
         typing.function_columns(&call, name, alias_name.as_deref(), columns, tables)?;
     let Expr::Typed(call) = call else {
@@ -1472,7 +1476,7 @@ pub(super) fn function_scan_table(
     };
     let scan = crate::vtab::FunctionScan {
         site,
-        code: typer.table_function_code(function)?,
+        code: typer.table_func(function)?,
         strict: typer.function_info(function).strict,
         returns_set,
         columns: named_columns[..function_column_count]
@@ -1897,7 +1901,7 @@ fn parenthesized_join_output_columns(
             Table::FromClauseSubquery(_) | Table::RecursiveCteInput(_) => false,
         };
         // A typed dialect has no rowid column.
-        if !has_rowid || resolver.typing.is_typed() {
+        if !has_rowid || resolver.typing.has_typer() {
             continue;
         }
         // SQLite uses the first rowid alias that is not a declared column.
@@ -3104,7 +3108,9 @@ fn expand_result_columns(
     resolver
         .typing
         .check_star_columns_have_types(&expanded, table_references)?;
-    resolver.typing.refuse_merged_columns(&expanded)?;
+    resolver
+        .typing
+        .reject_join_using_merged_columns(&expanded)?;
     Ok(expanded)
 }
 

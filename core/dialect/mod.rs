@@ -21,7 +21,7 @@
 pub(crate) mod cannot_parse;
 pub mod catalog;
 pub mod checks;
-pub mod code;
+pub mod funcs;
 mod refusal;
 pub mod typer;
 
@@ -48,17 +48,18 @@ pub use checks::{
     CollatePlace, DialectChecks, InsertTargets, JoinSide, RecursiveTerm, RowCountColumn,
     UngroupedColumn,
 };
-pub use code::{
-    AggregateCode, AggregateRequest, AggregateState, ArrayCode, CallContext, CallSite,
-    ComparisonCode, DialectAggregate, DialectAggregateState, DialectArray, DialectCall,
-    DialectOrdering, IoCoercion, NodeCode, ScalarCode, ScalarRequest, SetRows, TableFunctionCode,
+pub use funcs::{
+    AggregateRequest, AggregateState, CallContext, CallSite, DialectAggFunc, DialectAggregate,
+    DialectAggregateState, DialectArray, DialectArrayOps, DialectCall, DialectCompareFunc,
+    DialectOrdering, DialectScalarFunc, DialectTableFunc, IoCoercion, NodeOp, ScalarRequest,
+    TableFuncRows,
 };
 pub use refusal::Refusal;
 pub use typer::{
-    AssignKind, AssignTarget, BinaryExprSide, CallKind, CallShape, CallTarget, ChosenCall,
-    DeclaredType, DialectTyper, DomainCheck, DomainConstraints, ExprPlace, FunctionProperties,
-    FunctionVolatility, HashKeys, KeyNeed, KeyOrder, KeySearch, OperatorFamily, ResultListUse,
-    SequenceFunction, SqlBody, StatementTyper, Strategy, UnifyPlace,
+    AssignKind, AssignTarget, BinaryExprSide, CallKind, CallResolution, CallSyntax, CallTarget,
+    DeclaredType, DialectTyper, DomainCheck, DomainConstraints, ExprClauseKind, FunctionProperties,
+    FunctionVolatility, HashKeys, KeyOrder, KeyRequirement, KeySearch, OperatorFamily,
+    ResultListUse, SequenceFunction, SqlFunctionBody, StatementTyper, Strategy, UnifyKind,
 };
 
 use crate::ast::{self, Cmd, CreateTableBody, Expr, IdentityKind, Privilege, QualifiedName, Stmt};
@@ -334,11 +335,7 @@ pub trait Dialect: Send + Sync + 'static {
     /// `statement` (a `CREATE TABLE`, `ALTER TABLE`, `CREATE INDEX` or `CREATE POLICY`) with
     /// each function call in `calls` qualified by its schema. Stored text must not depend
     /// on a session's search path.
-    fn table_statement_with_call_schemas(
-        &self,
-        statement: &str,
-        calls: &[CallSchema],
-    ) -> Result<String>;
+    fn qualify_calls_in_ddl(&self, statement: &str, calls: &[CallQualifier]) -> Result<String>;
 
     /// The text to store for a `CREATE TABLE` whose AST the engine changed.
     ///
@@ -795,7 +792,7 @@ pub trait Dialect: Send + Sync + 'static {
     fn boolean_value_evaluation(&self) -> BooleanEvaluation;
 
     /// How LIMIT and OFFSET are computed, and what NULL or a negative count means.
-    fn row_count_evaluation(&self) -> RowCountEvaluation;
+    fn limit_offset_evaluation(&self) -> LimitOffsetEvaluation;
 
     /// Whether a subquery used as an expression, such as `x = (SELECT ...)`,
     /// raises an error when it returns more than one row.
@@ -1167,14 +1164,14 @@ pub enum BooleanEvaluation {
 }
 
 /// How the counts of LIMIT and OFFSET are computed
-/// ([Dialect::row_count_evaluation]).
+/// ([Dialect::limit_offset_evaluation]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RowCountEvaluation {
+pub enum LimitOffsetEvaluation {
     /// SQLite: LIMIT first, then OFFSET. NULL is an error, and a negative LIMIT is no limit.
     MustBeInteger,
-    /// PostgreSQL: OFFSET first, then LIMIT. The dialect's code ([NodeCode::RowCount]) checks
-    /// each value, and NULL means no limit.
-    DialectCode,
+    /// PostgreSQL: OFFSET first, then LIMIT. The dialect's function
+    /// ([NodeOp::LimitOffsetCheck]) checks each value, and NULL means no limit.
+    ByDialect,
 }
 
 /// Which UPDATE of a child row checks the foreign key of the row when the
@@ -1251,7 +1248,7 @@ pub enum TableChange<'a> {
 /// A call that a statement writes without a schema, and the schema of the
 /// function that the typer chose for it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct CallSchema {
+pub struct CallQualifier {
     /// The name of the function as the statement writes it.
     pub name: String,
     /// The number of arguments that the statement writes.

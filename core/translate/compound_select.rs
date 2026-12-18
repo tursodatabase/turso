@@ -1,6 +1,6 @@
 use crate::alloc::{TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt};
 use crate::ast::{CompoundOperator, Expr, SortOrder};
-use crate::dialect::{KeyNeed, RowCountEvaluation};
+use crate::dialect::{KeyRequirement, LimitOffsetEvaluation};
 use crate::schema::ident::Ident;
 use crate::schema::{Index, IndexColumn, PseudoCursorType};
 use crate::sync::Arc;
@@ -144,7 +144,7 @@ fn prepare_compound_select<'a>(
         None => {
             resolver
                 .typing
-                .assert_engine_types_results(&right_most.result_columns);
+                .assert_no_untyped_result_columns(&right_most.result_columns);
             compound_collations(left, right_most, resolver)?
         }
     };
@@ -939,9 +939,9 @@ fn typed_compound_keys(
         .map(|(column, ty)| {
             let sorts = order_by.is_some_and(|keys| keys.iter().any(|key| key.0 == column));
             let need = if sorts {
-                KeyNeed::Order
+                KeyRequirement::Order
             } else if removes_duplicates {
-                KeyNeed::Equality
+                KeyRequirement::Equality
             } else {
                 // No instruction compares rows by this column, so its type needs no equality.
                 // UNION ALL accepts a json column. With ORDER BY, only the sorter orders the rows.
@@ -1231,8 +1231,8 @@ impl CompoundLimit {
         resolver: &Resolver,
     ) -> crate::Result<Self> {
         let reg_limit = program.alloc_register();
-        let offset = match resolver.catalog.dialect.row_count_evaluation() {
-            RowCountEvaluation::DialectCode => {
+        let offset = match resolver.catalog.dialect.limit_offset_evaluation() {
+            LimitOffsetEvaluation::ByDialect => {
                 let counter = emit_typed_counters(
                     program,
                     &limit,
@@ -1243,7 +1243,7 @@ impl CompoundLimit {
                 )?;
                 offset.zip(counter.map(|counter| counter.offset))
             }
-            RowCountEvaluation::MustBeInteger => {
+            LimitOffsetEvaluation::MustBeInteger => {
                 emit_limit_counter(program, &limit, reg_limit, resolver)?;
                 match offset {
                     Some(offset) => {

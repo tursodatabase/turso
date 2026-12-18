@@ -14,7 +14,9 @@ use crate::functions::error::{
 };
 use crate::functions::session::Session;
 use turso_core::ast::RelationKind;
-use turso_core::dialect::{CallContext, ScalarCode, SequenceFunction, SetRows, TableFunctionCode};
+use turso_core::dialect::{
+    CallContext, DialectScalarFunc, DialectTableFunc, SequenceFunction, TableFuncRows,
+};
 use turso_core::namespace::mangle_name;
 use turso_core::security::permission::{Action, Object, PermissionDenied};
 use turso_core::security::roles::RoleId;
@@ -45,8 +47,8 @@ use turso_pg_catalog::errcodes::{
 /// `name`.
 const NAMEOID: Oid = 19;
 
-/// The code of `function`, if this module has it.
-pub(crate) fn backend_code(function: Oid) -> Option<Arc<dyn ScalarCode>> {
+/// The implementation of `function`, if this module has it.
+pub(crate) fn backend_code(function: Oid) -> Option<Arc<dyn DialectScalarFunc>> {
     let code: BackendFunction = match function {
         89 => version,
         745 => current_user,
@@ -70,7 +72,7 @@ pub(crate) fn backend_code(function: Oid) -> Option<Arc<dyn ScalarCode>> {
         3810 => pg_is_in_recovery,
         _ => return None,
     };
-    Some(Arc::new(BackendCode(code)))
+    Some(Arc::new(BackendFunc(code)))
 }
 
 /// [turso_core::dialect::FunctionProperties::sequence]: nextval and setval, which run the
@@ -159,8 +161,8 @@ fn currval(conn: &Connection, args: &[Register]) -> Result<Value> {
     }
 }
 
-/// The FROM code of `function`, if this module has it and it returns one row.
-pub(crate) fn backend_row_code(function: Oid) -> Option<Arc<dyn TableFunctionCode>> {
+/// The FROM implementation of `function`, if this module has it and it returns one row.
+pub(crate) fn backend_row_code(function: Oid) -> Option<Arc<dyn DialectTableFunc>> {
     match function {
         // pg_get_sequence_data(regclass)
         6427 => Some(Arc::new(SequenceData)),
@@ -173,14 +175,14 @@ pub(crate) fn backend_row_code(function: Oid) -> Option<Arc<dyn TableFunctionCod
 #[derive(Debug)]
 struct SequenceData;
 
-impl TableFunctionCode for SequenceData {
+impl DialectTableFunc for SequenceData {
     fn rows(
         &self,
         context: &CallContext<'_>,
         columns: &[ast::ValueType],
         _definitions: Option<&[String]>,
         args: &[Value],
-    ) -> Result<SetRows> {
+    ) -> Result<TableFuncRows> {
         assert_eq!(columns.len(), 2, "the row is last_value and is_called");
         let conn = context.connection;
         let oid = i64::from(datum::get_oid(&args[0]));
@@ -249,15 +251,15 @@ impl Iterator for SequenceDataRows {
 /// A function of this module. The engine does not call a strict one with a NULL argument.
 type BackendFunction = fn(&Connection, &[Register]) -> Result<Value>;
 
-struct BackendCode(BackendFunction);
+struct BackendFunc(BackendFunction);
 
-impl std::fmt::Debug for BackendCode {
+impl std::fmt::Debug for BackendFunc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("BackendCode")
+        f.write_str("BackendFunc")
     }
 }
 
-impl ScalarCode for BackendCode {
+impl DialectScalarFunc for BackendFunc {
     fn call(&self, context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
         (self.0)(context.connection, args)
     }

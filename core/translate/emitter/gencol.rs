@@ -139,7 +139,7 @@ fn emit_generated_columns(
             if stores_value {
                 emit_virtual_column_store(program, resolver, column, target_reg, table)?;
             } else if table.is_strict {
-                resolver.typing.refuse_engine_assignment()?;
+                resolver.typing.reject_untyped_assignment()?;
             }
             program.emit_column_affinity(target_reg, column.affinity());
         }
@@ -160,7 +160,7 @@ pub(in crate::translate) fn emit_virtual_column_store(
     if !table.is_strict {
         return Ok(());
     }
-    resolver.typing.refuse_engine_assignment()?;
+    resolver.typing.reject_untyped_assignment()?;
     emit_array_encode_columns(
         program,
         resolver,

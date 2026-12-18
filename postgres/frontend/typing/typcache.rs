@@ -3,7 +3,7 @@
 //! Port of typcache.c and related code: a type's default operators and support functions,
 //! from its default btree and hash operator classes.
 
-use turso_ast::typed::{KeyNeed, KeyOrder, OperatorFamily, Strategy};
+use turso_ast::typed::{KeyOrder, KeyRequirement, OperatorFamily, Strategy};
 use turso_ast::{FunctionId, OperatorId, TypeId, ValueType};
 use turso_pg_catalog::errcodes;
 
@@ -95,10 +95,10 @@ impl Typer {
     }
 
     /// How values of `ty` are ordered and compared when the statement names no operator.
-    pub(crate) fn key_order(&self, ty: ValueType, need: KeyNeed) -> Result<KeyOrder> {
+    pub(crate) fn key_order(&self, ty: ValueType, need: KeyRequirement) -> Result<KeyOrder> {
         let argtype = ty.ty.id.0;
         let typentry = self.lookup_type_cache(argtype)?;
-        if need == KeyNeed::Order && !oid_is_valid(typentry.lt_opr) {
+        if need == KeyRequirement::Order && !oid_is_valid(typentry.lt_opr) {
             return Err(Error::new(
                 errcodes::ERRCODE_UNDEFINED_FUNCTION,
                 format!(
@@ -117,7 +117,7 @@ impl Typer {
                 ),
             ));
         }
-        if need == KeyNeed::RecursiveUnion && !oid_is_valid(typentry.hash_proc) {
+        if need == KeyRequirement::RecursiveUnion && !oid_is_valid(typentry.hash_proc) {
             return Err(Error::new(
                 errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
                 "could not implement recursive UNION",
@@ -137,7 +137,7 @@ impl Typer {
             hash: some(typentry.hash_proc).map(FunctionId),
             collation: ty.collation,
             // The frontend decides this from the comparison function.
-            engine_order: false,
+            native_order: false,
         })
     }
 

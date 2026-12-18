@@ -663,7 +663,7 @@ fn bind_update_clauses(
                 let set_scope = BindScope {
                     allows_aggregates: set_computes_aggregates,
                     computes_aggregates: set_computes_aggregates,
-                    completion: crate::translate::expr::Completion::ByCaller,
+                    completion: crate::translate::expr::FinishMode::ByCaller,
                     ..where_scope.in_clause(set_origin)
                 };
                 for set in &mut body.sets {
@@ -907,7 +907,7 @@ fn build_update_from_select(
 pub(super) fn assign_set_values(
     set: &mut ast::Set,
     tables: &TableReferences,
-    typing: &crate::translate::typing::StatementTyping,
+    typing: &crate::translate::typing::StatementTypingState,
 ) -> crate::Result<()> {
     let table = &tables.joined_tables()[0].table;
     let column = |name: &ast::Name| {
@@ -933,7 +933,7 @@ pub(super) fn assign_set_values(
         }
         // FIXME(pg-typer-hooks): PostgreSQL converts each column of a subquery row to its target
         // column. We have no node for one column of that row here.
-        _ => Err(crate::dialect::typer::not_wired(
+        _ => Err(crate::dialect::typer::typer_gap_error(
             "a SET of several columns to one row value",
         )),
     }

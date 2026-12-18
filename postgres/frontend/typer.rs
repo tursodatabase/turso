@@ -9,11 +9,11 @@ use std::sync::{Arc, LazyLock};
 use crate::typing::{Catalog, SearchPath, Typer};
 use turso_core::ast;
 use turso_core::dialect::{
-    AggregateCode, AggregateRequest, ArrayCode, AssignTarget, BinaryExprSide, CallShape,
-    CallTarget, ChosenCall, ComparisonCode, DeclaredType, DialectTyper, DomainConstraints,
-    ExprPlace, ForeignKeyComparison, FunctionProperties, HashKeys, IoCoercion, KeyNeed, KeyOrder,
-    KeySearch, OperatorFamily, ResultListUse, ScalarCode, ScalarRequest, SqlBody, StatementTyper,
-    TableFunctionCode, UnifyPlace,
+    AggregateRequest, AssignTarget, BinaryExprSide, CallResolution, CallSyntax, CallTarget,
+    DeclaredType, DialectAggFunc, DialectArrayOps, DialectCompareFunc, DialectScalarFunc,
+    DialectTableFunc, DialectTyper, DomainConstraints, ExprClauseKind, ForeignKeyComparison,
+    FunctionProperties, HashKeys, IoCoercion, KeyOrder, KeyRequirement, KeySearch, OperatorFamily,
+    ResultListUse, ScalarRequest, SqlFunctionBody, StatementTyper, UnifyKind,
 };
 use turso_core::{NamespaceRef, Result};
 
@@ -179,9 +179,9 @@ impl DialectTyper for PgTyper {
         })
     }
 
-    fn key_order(&self, ty: ast::ValueType, need: KeyNeed) -> Result<KeyOrder> {
+    fn key_order(&self, ty: ast::ValueType, need: KeyRequirement) -> Result<KeyOrder> {
         let mut order = self.typer.key_order(ty, need).map_err(engine_error)?;
-        order.engine_order = match order.compare {
+        order.native_order = match order.compare {
             Some(compare) => engine_orders_as(compare, order.collation)?,
             None => false,
         };
@@ -194,8 +194,8 @@ impl DialectTyper for PgTyper {
         // FIXME(pg-user-types): a domain over int2, int4 or int8 is not the row id, because
         // pg_amproc names only the base types. Look up the base type when a test needs it.
         let int8 = ast::TypeId(crate::functions::lsyscache::INT8OID);
-        let order = self.key_order(ty, KeyNeed::Order)?;
-        Ok(order.engine_order
+        let order = self.key_order(ty, KeyRequirement::Order)?;
+        Ok(order.native_order
             && order.family.is_some_and(|family| {
                 ty.ty.id == int8
                     || self.engine_order_across(family, ty.ty.id, int8, order.collation)
@@ -217,7 +217,7 @@ impl DialectTyper for PgTyper {
         else {
             return Ok(None);
         };
-        let order = self.key_order(key, KeyNeed::Order)?;
+        let order = self.key_order(key, KeyRequirement::Order)?;
         // An index is ordered by its key's collation. An operator with another collation is not.
         if order.collation != ast::CollationId::NONE && order.collation != input_collation {
             return Ok(None);
@@ -226,7 +226,7 @@ impl DialectTyper for PgTyper {
         // when the engine's order matches. An index that keeps the cross-type comparison replaces
         // this.
         if member.key != member.probe
-            && !(order.engine_order
+            && !(order.native_order
                 && self.engine_order_across(
                     member.family,
                     member.key,
@@ -361,11 +361,11 @@ impl DialectTyper for PgTyper {
         }
     }
 
-    fn sql_function_body(&self, function: ast::FunctionId) -> Result<Option<SqlBody>> {
+    fn sql_function_body(&self, function: ast::FunctionId) -> Result<Option<SqlFunctionBody>> {
         crate::function_body::sql_body(&self.catalog, function)
     }
 
-    fn scalar_code(&self, request: ScalarRequest) -> Result<Arc<dyn ScalarCode>> {
+    fn scalar_func(&self, request: ScalarRequest) -> Result<Arc<dyn DialectScalarFunc>> {
         match request {
             ScalarRequest::Function(function) => crate::runtime::scalar_code(self, function),
             ScalarRequest::Node(node) => crate::runtime::node_code(self, node),
@@ -376,22 +376,22 @@ impl DialectTyper for PgTyper {
         crate::backend_functions::sequence_of(self.catalog.classes(), value)
     }
 
-    fn comparison_code(&self, function: ast::FunctionId) -> Result<Arc<dyn ComparisonCode>> {
+    fn compare_func(&self, function: ast::FunctionId) -> Result<Arc<dyn DialectCompareFunc>> {
         crate::runtime::comparison_code(self, function)
     }
 
-    fn aggregate_code(&self, request: AggregateRequest) -> Result<Arc<dyn AggregateCode>> {
+    fn agg_func(&self, request: AggregateRequest) -> Result<Arc<dyn DialectAggFunc>> {
         match request {
             AggregateRequest::Function(function) => crate::runtime::aggregate_code(self, function),
             AggregateRequest::ArraySubLink { column } => crate::runtime::array_sublink_code(column),
         }
     }
 
-    fn table_function_code(&self, function: ast::FunctionId) -> Result<Arc<dyn TableFunctionCode>> {
+    fn table_func(&self, function: ast::FunctionId) -> Result<Arc<dyn DialectTableFunc>> {
         crate::runtime::set_code(self, function)
     }
 
-    fn array_code(&self, array: ast::ValueType) -> Result<Arc<dyn ArrayCode>> {
+    fn array_ops(&self, array: ast::ValueType) -> Result<Arc<dyn DialectArrayOps>> {
         crate::runtime::array_code(self, array)
     }
 
@@ -442,9 +442,9 @@ fn foreign_key_comparison(
         None => {
             let family = OperatorFamily(operators.opfamily);
             let parent_order = (operators.pk_base_type == opcintype)
-                .then(|| typer.key_order(parent, KeyNeed::Order))
+                .then(|| typer.key_order(parent, KeyRequirement::Order))
                 .transpose()?
-                .filter(|order| order.engine_order);
+                .filter(|order| order.native_order);
             if parent_order.is_some_and(|order| {
                 typer.engine_order_across(
                     family,
@@ -547,7 +547,7 @@ fn engine_orders_across(compare: ast::FunctionId, collation: ast::CollationId) -
 }
 
 /// Whether the port of `compare` under `collation` never fails
-/// ([turso_core::dialect::ComparisonCode::total]). Tested in `index-key-order.sqltest`.
+/// ([turso_core::dialect::DialectCompareFunc::infallible]). Tested in `index-key-order.sqltest`.
 // FIXME(pg-catalog): hand-codes "the comparison cannot fail". PostgreSQL has no catalog column
 // for it. A list of MVCC index keys whose comparison can fail replaces this.
 pub(crate) fn comparison_cannot_fail(
@@ -614,24 +614,24 @@ mod comparison_functions {
 struct PgStatementTyper(crate::typing::StatementTyper);
 
 impl StatementTyper for PgStatementTyper {
-    fn type_node(&mut self, node: &mut ast::Expr, context: &dyn ast::BoundTypes) -> Result<()> {
+    fn type_node(&mut self, node: &mut ast::Expr, context: &dyn ast::ColumnTypes) -> Result<()> {
         self.0.type_node(node, context).map_err(engine_error)
     }
 
     fn resolve_call(
         &mut self,
         call: &mut ast::Expr,
-        shape: CallShape,
-        context: &dyn ast::BoundTypes,
-    ) -> Result<ChosenCall> {
+        shape: CallSyntax,
+        context: &dyn ast::ColumnTypes,
+    ) -> Result<CallResolution> {
         self.0.call(call, shape, context).map_err(engine_error)
     }
 
     fn finish_expr(
         &mut self,
         expr: &mut ast::Expr,
-        place: ExprPlace,
-        context: &dyn ast::BoundTypes,
+        place: ExprClauseKind,
+        context: &dyn ast::ColumnTypes,
     ) -> Result<()> {
         self.0.finish(expr, place, context).map_err(engine_error)
     }
@@ -640,7 +640,7 @@ impl StatementTyper for PgStatementTyper {
         &mut self,
         expr: &mut ast::Expr,
         target: &AssignTarget<'_>,
-        context: &dyn ast::BoundTypes,
+        context: &dyn ast::ColumnTypes,
     ) -> Result<()> {
         // FIXME(pg-default-cooking): CREATE TABLE binds defaults before the table is in the
         // catalog, so `c regclass DEFAULT 'r'` in `CREATE TABLE r` fails with 42P01. PostgreSQL
@@ -652,7 +652,7 @@ impl StatementTyper for PgStatementTyper {
         &mut self,
         body: &mut ast::Expr,
         result: ast::ValueType,
-        context: &dyn ast::BoundTypes,
+        context: &dyn ast::ColumnTypes,
     ) -> Result<()> {
         self.0
             .function_result(body, result, context)
@@ -663,7 +663,7 @@ impl StatementTyper for PgStatementTyper {
         &mut self,
         body: &mut ast::Expr,
         parameters: &[ast::DialectType],
-        context: &dyn ast::BoundTypes,
+        context: &dyn ast::ColumnTypes,
     ) -> Result<()> {
         self.0
             .strict_function_body(body, parameters, context)
@@ -673,8 +673,8 @@ impl StatementTyper for PgStatementTyper {
     fn unify(
         &mut self,
         inputs: &mut [&mut ast::Expr],
-        contexts: &[&dyn ast::BoundTypes],
-        place: UnifyPlace,
+        contexts: &[&dyn ast::ColumnTypes],
+        place: UnifyKind,
     ) -> Result<ast::ValueType> {
         self.0.unify(inputs, contexts, place).map_err(engine_error)
     }
@@ -683,7 +683,7 @@ impl StatementTyper for PgStatementTyper {
         &mut self,
         columns: &mut [&mut ast::Expr],
         usage: ResultListUse,
-        context: &dyn ast::BoundTypes,
+        context: &dyn ast::ColumnTypes,
     ) -> Result<()> {
         self.0
             .finish_result_list(columns, usage, context)
@@ -696,14 +696,14 @@ impl StatementTyper for PgStatementTyper {
         name: &str,
         alias: Option<&str>,
         columns: Option<&ast::TableCallColumns>,
-        context: &dyn ast::BoundTypes,
+        context: &dyn ast::ColumnTypes,
     ) -> Result<(String, Vec<(String, ast::ValueType)>)> {
         self.0
             .function_columns(call, name, alias, columns, context)
             .map_err(engine_error)
     }
 
-    fn value_type(&self, expr: &ast::Expr, context: &dyn ast::BoundTypes) -> ast::ValueType {
+    fn value_type(&self, expr: &ast::Expr, context: &dyn ast::ColumnTypes) -> ast::ValueType {
         // FIXME(pg-typer-contract): the typer fails for a node with no type (a window or
         // set-returning call). The engine refuses both before it asks. A Result hook replaces
         // this.

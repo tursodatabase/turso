@@ -4,11 +4,11 @@
 //! decision that PostgreSQL's parse analysis makes at the same point.
 
 use turso_ast::typed::{
-    AssignKind, AssignTarget, CallShape, ChosenCall, ExprPlace, FunctionProperties,
-    FunctionVolatility, ResultListUse, UnifyPlace,
+    AssignKind, AssignTarget, CallResolution, CallSyntax, ExprClauseKind, FunctionProperties,
+    FunctionVolatility, ResultListUse, UnifyKind,
 };
 use turso_ast::{
-    BoundTypes, CoercionForm, DialectType, Expr, FunctionId, TypeId, Typed, ValueType,
+    CoercionForm, ColumnTypes, DialectType, Expr, FunctionId, TypeId, Typed, ValueType,
 };
 use turso_pg_catalog::errcodes;
 
@@ -54,7 +54,7 @@ impl Typer {
 
 impl StatementTyper {
     /// Types one node whose children are typed.
-    pub(crate) fn type_node(&mut self, node: &mut Expr, context: &dyn BoundTypes) -> Result<()> {
+    pub(crate) fn type_node(&mut self, node: &mut Expr, context: &dyn ColumnTypes) -> Result<()> {
         self.parse(context).transform_expr(node)
     }
 
@@ -62,9 +62,9 @@ impl StatementTyper {
     pub(crate) fn call(
         &mut self,
         call: &mut Expr,
-        _shape: CallShape,
-        context: &dyn BoundTypes,
-    ) -> Result<ChosenCall> {
+        _shape: CallSyntax,
+        context: &dyn ColumnTypes,
+    ) -> Result<CallResolution> {
         self.parse(context).transform_func_call(call)
     }
 
@@ -72,22 +72,22 @@ impl StatementTyper {
     pub(crate) fn finish(
         &mut self,
         expr: &mut Expr,
-        place: ExprPlace,
-        context: &dyn BoundTypes,
+        place: ExprClauseKind,
+        context: &dyn ColumnTypes,
     ) -> Result<()> {
         refuse_row_value(expr)?;
         let mut parse = self.parse(context);
         match place {
-            ExprPlace::Condition { clause } => {
+            ExprClauseKind::Condition { clause } => {
                 let node = std::mem::take(expr);
                 *expr = parse.coerce_to_boolean(node, clause)?;
             }
-            ExprPlace::RowCount { clause } => {
+            ExprClauseKind::LimitOffset { clause } => {
                 let node = std::mem::take(expr);
                 *expr = parse.coerce_to_specific_type(node, INT8OID, clause)?;
             }
             // An untyped key is text, and a key needs one collation.
-            ExprPlace::SortOrGroup => {
+            ExprClauseKind::SortOrGroup => {
                 let restype = parse.expr_type(expr)?;
                 if restype == UNKNOWNOID {
                     let node = std::mem::take(expr);
@@ -102,11 +102,11 @@ impl StatementTyper {
                 }
                 return parse.assign_sort_key_collations(expr);
             }
-            ExprPlace::Result
-            | ExprPlace::FromFunction
-            | ExprPlace::IndexKey
-            | ExprPlace::Stored
-            | ExprPlace::ValuesRow => {}
+            ExprClauseKind::Result
+            | ExprClauseKind::FromFunction
+            | ExprClauseKind::IndexKey
+            | ExprClauseKind::Stored
+            | ExprClauseKind::ValuesRow => {}
         }
         parse.assign_expr_collations(expr)
     }
@@ -116,7 +116,7 @@ impl StatementTyper {
         &mut self,
         expr: &mut Expr,
         target: &AssignTarget<'_>,
-        context: &dyn BoundTypes,
+        context: &dyn ColumnTypes,
     ) -> Result<()> {
         // The engine puts the column's default in place of DEFAULT.
         if matches!(expr, Expr::Default) {
@@ -160,7 +160,7 @@ impl StatementTyper {
         &mut self,
         body: &mut Expr,
         result: ValueType,
-        context: &dyn BoundTypes,
+        context: &dyn ColumnTypes,
     ) -> Result<()> {
         let mut parse = self.parse(context);
         let rettype = result.ty.id.0;
@@ -235,7 +235,7 @@ impl StatementTyper {
         &mut self,
         body: &mut Expr,
         parameters: &[DialectType],
-        context: &dyn BoundTypes,
+        context: &dyn ColumnTypes,
     ) -> Result<()> {
         let parse = self.parse(context);
         if parameters.is_empty() {
@@ -291,18 +291,18 @@ impl StatementTyper {
     pub(crate) fn unify(
         &mut self,
         inputs: &mut [&mut Expr],
-        contexts: &[&dyn BoundTypes],
-        place: UnifyPlace,
+        contexts: &[&dyn ColumnTypes],
+        place: UnifyKind,
     ) -> Result<ValueType> {
         assert!(!inputs.is_empty(), "a column has at least one input");
         assert_eq!(inputs.len(), contexts.len());
         match place {
-            UnifyPlace::Values => self.unify_values(inputs, contexts),
-            UnifyPlace::Union => self.unify_set_operation(inputs, contexts, "UNION", false),
-            UnifyPlace::UnionAll => self.unify_set_operation(inputs, contexts, "UNION", true),
-            UnifyPlace::Intersect => self.unify_set_operation(inputs, contexts, "INTERSECT", false),
-            UnifyPlace::Except => self.unify_set_operation(inputs, contexts, "EXCEPT", false),
-            UnifyPlace::JoinUsing => self.unify_join_using(inputs, contexts),
+            UnifyKind::Values => self.unify_values(inputs, contexts),
+            UnifyKind::Union => self.unify_set_operation(inputs, contexts, "UNION", false),
+            UnifyKind::UnionAll => self.unify_set_operation(inputs, contexts, "UNION", true),
+            UnifyKind::Intersect => self.unify_set_operation(inputs, contexts, "INTERSECT", false),
+            UnifyKind::Except => self.unify_set_operation(inputs, contexts, "EXCEPT", false),
+            UnifyKind::JoinUsing => self.unify_join_using(inputs, contexts),
         }
     }
 
@@ -310,7 +310,7 @@ impl StatementTyper {
     fn unify_values(
         &mut self,
         inputs: &mut [&mut Expr],
-        contexts: &[&dyn BoundTypes],
+        contexts: &[&dyn ColumnTypes],
     ) -> Result<ValueType> {
         let types = self.input_types(inputs, contexts)?;
         let coltype = self.typer.select_common_type(&types, Some("VALUES"))?;
@@ -334,7 +334,7 @@ impl StatementTyper {
     fn unify_set_operation(
         &mut self,
         inputs: &mut [&mut Expr],
-        contexts: &[&dyn BoundTypes],
+        contexts: &[&dyn ColumnTypes],
         context_name: &str,
         all: bool,
     ) -> Result<ValueType> {
@@ -427,7 +427,7 @@ impl StatementTyper {
     fn convert_set_operation_input(
         &mut self,
         input: &mut Expr,
-        context: &dyn BoundTypes,
+        context: &dyn ColumnTypes,
         rescoltype: Oid,
         context_name: &str,
     ) -> Result<()> {
@@ -441,7 +441,7 @@ impl StatementTyper {
     fn unify_join_using(
         &mut self,
         inputs: &mut [&mut Expr],
-        contexts: &[&dyn BoundTypes],
+        contexts: &[&dyn ColumnTypes],
     ) -> Result<ValueType> {
         assert_eq!(inputs.len(), 2, "JOIN USING merges two columns");
         let types = self.input_types(inputs, contexts)?;
@@ -486,7 +486,7 @@ impl StatementTyper {
     fn input_types(
         &mut self,
         inputs: &[&mut Expr],
-        contexts: &[&dyn BoundTypes],
+        contexts: &[&dyn ColumnTypes],
     ) -> Result<Vec<Oid>> {
         let mut types = Vec::with_capacity(inputs.len());
         for (input, context) in inputs.iter().zip(contexts) {
@@ -499,7 +499,7 @@ impl StatementTyper {
     fn common_typmod(
         &mut self,
         inputs: &[&mut Expr],
-        contexts: &[&dyn BoundTypes],
+        contexts: &[&dyn ColumnTypes],
         common_type: Oid,
     ) -> Result<i32> {
         let mut result = -1;
@@ -522,7 +522,7 @@ impl StatementTyper {
     fn common_collation(
         &mut self,
         inputs: &mut [&mut Expr],
-        contexts: &[&dyn BoundTypes],
+        contexts: &[&dyn ColumnTypes],
     ) -> Result<CollationState> {
         let mut state = CollationState::new();
         for (input, context) in inputs.iter_mut().zip(contexts) {
@@ -538,7 +538,7 @@ impl StatementTyper {
         &mut self,
         columns: &mut [&mut Expr],
         usage: ResultListUse,
-        context: &dyn BoundTypes,
+        context: &dyn ColumnTypes,
     ) -> Result<()> {
         match usage {
             ResultListUse::Query => {}
@@ -565,7 +565,7 @@ impl StatementTyper {
     }
 
     /// The type and collation of a typed `expr`.
-    pub(crate) fn value_type(&self, expr: &Expr, context: &dyn BoundTypes) -> Result<ValueType> {
+    pub(crate) fn value_type(&self, expr: &Expr, context: &dyn ColumnTypes) -> Result<ValueType> {
         Ok(value_type(
             nodes::expr_type(context, expr)?,
             nodes::expr_typmod(context, expr)?,

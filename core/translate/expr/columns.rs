@@ -215,7 +215,7 @@ pub(crate) fn emit_encoded_default(
                 crate::translate::emitter::new_values::StatementValues::Only(&only_this_column),
             )?;
         }
-        DefaultTarget::Register(_) => resolver.typing.refuse_engine_assignment()?,
+        DefaultTarget::Register(_) => resolver.typing.reject_untyped_assignment()?,
     }
     emit_array_encode_columns(
         program,

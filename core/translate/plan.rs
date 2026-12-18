@@ -3492,7 +3492,9 @@ pub(super) fn query_output_columns(
             names,
         );
     }
-    resolver.typing.assert_engine_types_results(result_columns);
+    resolver
+        .typing
+        .assert_no_untyped_result_columns(result_columns);
 
     let compound_arms = match plan {
         Plan::CompoundSelect {

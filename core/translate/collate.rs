@@ -1,7 +1,7 @@
 use std::{borrow::Borrow, cmp::Ordering, collections::HashMap, hash::Hasher, str::FromStr as _};
 
 use crate::ast::{self, Expr, UnaryOperator};
-use crate::dialect::{DialectOrdering, KeyNeed};
+use crate::dialect::{DialectOrdering, KeyRequirement};
 use icu_collator::{options::CollatorOptions, Collator, CollatorBorrowed};
 use icu_locale::Locale;
 use smallvec::SmallVec;
@@ -449,9 +449,10 @@ pub fn comparison_collation_across_queries(
     rhs: &Expr,
     rhs_context: &ExprContext<'_, '_>,
 ) -> Result<CollationSeq> {
-    if let Some(collation) =
-        engine_order_of_typed_keys([(lhs, lhs_context), (rhs, rhs_context)], KeyNeed::Equality)?
-    {
+    if let Some(collation) = engine_order_of_typed_keys(
+        [(lhs, lhs_context), (rhs, rhs_context)],
+        KeyRequirement::Equality,
+    )? {
         return Ok(collation);
     }
     if let Some(ordering) = common_type_ordering([(lhs, lhs_context), (rhs, rhs_context)])? {
@@ -499,9 +500,10 @@ pub fn in_subquery_collation(
     let rhs = &query.select_result_columns()[column].expr;
     let lhs_context = ExprContext::new(lhs_tables, resolver);
     let rhs_context = ExprContext::new(Some(query.select_table_references()), resolver);
-    if let Some(collation) =
-        engine_order_of_typed_keys([(lhs, lhs_context), (rhs, rhs_context)], KeyNeed::Equality)?
-    {
+    if let Some(collation) = engine_order_of_typed_keys(
+        [(lhs, lhs_context), (rhs, rhs_context)],
+        KeyRequirement::Equality,
+    )? {
         return Ok(collation);
     }
     let types = [
@@ -527,7 +529,7 @@ pub fn in_list_collation(
     let keys = std::iter::once(lhs)
         .chain(rhs.iter().map(|item| item.as_ref()))
         .map(|expr| (expr, context));
-    if let Some(collation) = engine_order_of_typed_keys(keys, KeyNeed::Equality)? {
+    if let Some(collation) = engine_order_of_typed_keys(keys, KeyRequirement::Equality)? {
         return Ok(collation);
     }
     let operands = std::iter::once(lhs)
@@ -543,7 +545,7 @@ pub fn in_list_collation(
 /// DISTINCT, compound select, window partition and index keys use it. An
 /// expression whose type has an order uses that order.
 pub fn expr_collation(expr: &Expr, context: &ExprContext<'_, '_>) -> Result<CollationSeq> {
-    key_collation_for(expr, context, KeyNeed::Equality)
+    key_collation_for(expr, context, KeyRequirement::Equality)
 }
 
 /// [expr_collation] for a sort key. In a typed dialect, the key's type must have an order.
@@ -551,13 +553,13 @@ pub(super) fn sort_key_collation(
     expr: &Expr,
     context: &ExprContext<'_, '_>,
 ) -> Result<CollationSeq> {
-    key_collation_for(expr, context, KeyNeed::Order)
+    key_collation_for(expr, context, KeyRequirement::Order)
 }
 
 fn key_collation_for(
     expr: &Expr,
     context: &ExprContext<'_, '_>,
-    need: KeyNeed,
+    need: KeyRequirement,
 ) -> Result<CollationSeq> {
     if let Some(ty) = context.dialect_type(expr)? {
         return dialect_key_collation(context.catalog().typer(), ty, need);
@@ -591,7 +593,7 @@ pub(crate) fn expr_text_collation(
 pub fn first_collation<'a, 'c, 's: 'c>(
     exprs: impl IntoIterator<Item = (&'a Expr, ExprContext<'c, 's>)> + Clone,
 ) -> Result<CollationSeq> {
-    if let Some(collation) = engine_order_of_typed_keys(exprs.clone(), KeyNeed::Equality)? {
+    if let Some(collation) = engine_order_of_typed_keys(exprs.clone(), KeyRequirement::Equality)? {
         return Ok(collation);
     }
     if let Some(ordering) = common_type_ordering(exprs.clone())? {
@@ -614,7 +616,7 @@ pub fn compound_column_collation(
     resolver: &Resolver,
 ) -> Result<CollationSeq> {
     let values = compound_column_exprs(arms, column, resolver);
-    if let Some(collation) = engine_order_of_typed_keys(values.clone(), KeyNeed::Equality)? {
+    if let Some(collation) = engine_order_of_typed_keys(values.clone(), KeyRequirement::Equality)? {
         return Ok(collation);
     }
     if let Some(ordering) = common_type_ordering(values)? {
@@ -648,7 +650,7 @@ pub fn cast_compound_columns(
 pub(super) fn unify_compound_columns(
     left: &mut [(SelectPlan, ast::CompoundOperator)],
     right_most: &mut SelectPlan,
-    typing: &crate::translate::typing::StatementTyping,
+    typing: &crate::translate::typing::StatementTypingState,
 ) -> Result<()> {
     use crate::dialect::ResultListUse;
     let operators: Vec<ast::CompoundOperator> = left.iter().map(|(_, op)| *op).collect();
@@ -709,13 +711,13 @@ pub(super) fn unify_compound_columns(
 }
 
 /// The [crate::dialect::StatementTyper::unify] place for the inputs of `operator`.
-pub(super) fn unify_place(operator: ast::CompoundOperator) -> crate::dialect::UnifyPlace {
-    use crate::dialect::UnifyPlace;
+pub(super) fn unify_place(operator: ast::CompoundOperator) -> crate::dialect::UnifyKind {
+    use crate::dialect::UnifyKind;
     match operator {
-        ast::CompoundOperator::Union => UnifyPlace::Union,
-        ast::CompoundOperator::UnionAll => UnifyPlace::UnionAll,
-        ast::CompoundOperator::Intersect => UnifyPlace::Intersect,
-        ast::CompoundOperator::Except => UnifyPlace::Except,
+        ast::CompoundOperator::Union => UnifyKind::Union,
+        ast::CompoundOperator::UnionAll => UnifyKind::UnionAll,
+        ast::CompoundOperator::Intersect => UnifyKind::Intersect,
+        ast::CompoundOperator::Except => UnifyKind::Except,
     }
 }
 
@@ -750,7 +752,7 @@ pub(super) fn unify_values_columns(
     values: &mut [Vec<Box<Expr>>],
     result_columns: &mut [crate::translate::plan::ResultSetColumn],
     table_references: &TableReferences,
-    typing: &crate::translate::typing::StatementTyping,
+    typing: &crate::translate::typing::StatementTypingState,
 ) -> Result<()> {
     for (column, result_column) in result_columns.iter_mut().enumerate() {
         let mut inputs: Vec<&mut Expr> = values
@@ -759,11 +761,11 @@ pub(super) fn unify_values_columns(
             .map(|value| &mut **value)
             .collect();
         let tables = vec![Some(table_references); inputs.len()];
-        let common = typing.unify(&mut inputs, &tables, crate::dialect::UnifyPlace::Values)?;
+        let common = typing.unify(&mut inputs, &tables, crate::dialect::UnifyKind::Values)?;
         for value in inputs {
-            typing.finish(
+            typing.finish_expr(
                 value,
-                crate::dialect::ExprPlace::ValuesRow,
+                crate::dialect::ExprClauseKind::ValuesRow,
                 Some(table_references),
             )?;
         }
@@ -835,12 +837,12 @@ pub(crate) fn first_text_collation<'a, 'c, 's: 'c>(
 }
 
 /// How keys of the typed dialect type `ty` compare: as stored values when
-/// [crate::dialect::KeyOrder::engine_order] says so, else with the type's comparison
+/// [crate::dialect::KeyOrder::native_order] says so, else with the type's comparison
 /// function. Fails when the type has no order that `need` asks for.
 pub(crate) fn dialect_key_collation(
     typer: &dyn crate::dialect::DialectTyper,
     ty: ast::ValueType,
-    need: KeyNeed,
+    need: KeyRequirement,
 ) -> Result<CollationSeq> {
     key_order_collation(typer, ty, typer.key_order(ty, need)?)
 }
@@ -851,14 +853,14 @@ pub(super) fn key_order_collation(
     ty: ast::ValueType,
     order: crate::dialect::KeyOrder,
 ) -> Result<CollationSeq> {
-    if order.engine_order {
+    if order.native_order {
         return Ok(CollationSeq::BINARY);
     }
     // FIXME(pg-hash-opclass): PostgreSQL groups a type that has equality but no order (such as
     // xid) with its hash functions. We find equal keys only through an order.
     DialectOrdering::new(typer, ty, order)?
         .map(|ordering| CollationSeq::Dialect(Arc::new(ordering)))
-        .ok_or_else(engine_cannot_compare)
+        .ok_or_else(no_native_comparison_error)
 }
 
 /// The collation for `keys` in a typed dialect, or None in SQLite. Fails unless they order as
@@ -866,7 +868,7 @@ pub(super) fn key_order_collation(
 // FIXME(pg-opfamily): hand-codes PostgreSQL's pg_amop and pg_amproc choice for these keys.
 fn engine_order_of_typed_keys<'a, 'c, 's: 'c, C: Borrow<ExprContext<'c, 's>>>(
     keys: impl IntoIterator<Item = (&'a Expr, C)>,
-    need: KeyNeed,
+    need: KeyRequirement,
 ) -> Result<Option<CollationSeq>> {
     let mut common: Option<(ast::ValueType, &dyn crate::dialect::DialectTyper)> = None;
     for (key, context) in keys {
@@ -875,7 +877,7 @@ fn engine_order_of_typed_keys<'a, 'c, 's: 'c, C: Borrow<ExprContext<'c, 's>>>(
             return Ok(None);
         };
         match common {
-            Some((other, _)) if other != ty => return Err(engine_cannot_compare()),
+            Some((other, _)) if other != ty => return Err(no_native_comparison_error()),
             _ => common = Some((ty, context.catalog().typer())),
         }
     }
@@ -890,16 +892,16 @@ fn engine_order_of_typed_keys<'a, 'c, 's: 'c, C: Borrow<ExprContext<'c, 's>>>(
 pub(super) fn engine_order_collation(
     typer: &dyn crate::dialect::DialectTyper,
     ty: ast::ValueType,
-    need: KeyNeed,
+    need: KeyRequirement,
 ) -> Result<CollationSeq> {
-    if typer.key_order(ty, need)?.engine_order {
+    if typer.key_order(ty, need)?.native_order {
         return Ok(CollationSeq::BINARY);
     }
-    Err(engine_cannot_compare())
+    Err(no_native_comparison_error())
 }
 
-/// The error for a key that the engine cannot compare the way the typed dialect does.
-pub(crate) fn engine_cannot_compare() -> LimboError {
+/// The error for a key that core cannot compare the way the typed dialect does.
+pub(crate) fn no_native_comparison_error() -> LimboError {
     LimboError::NotSupported("a key that the engine cannot compare as the dialect does".to_string())
 }
 
@@ -1210,7 +1212,7 @@ fn for_each_operand<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
         | Expr::Unary(_, expr) => f(expr),
         Expr::FieldAccess { base, .. } => f(base),
         Expr::Typed(_) | Expr::Unresolved(_) => {
-            crate::translate::expr::engine_rule_on_dialect_node("collation rules", expr.into())
+            crate::translate::expr::panic_sqlite_rule_on_typed_node("collation rules", expr.into())
         }
         Expr::FunctionCall { args, .. } => args.iter().for_each(|arg| f(arg)),
         Expr::AggregateOfEnclosingQuery { call, .. } => f(call),

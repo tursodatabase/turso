@@ -448,7 +448,7 @@ pub(crate) fn check_typed_index_key(
     crate::translate::collate::engine_order_collation(
         resolver.catalog.typer(),
         ty,
-        crate::dialect::KeyNeed::Order,
+        crate::dialect::KeyRequirement::Order,
     )?;
     Ok(())
 }
@@ -486,20 +486,20 @@ pub(super) fn check_index_key_column_type(
         // tables have such columns, and no dialect statement can index them.
         resolver
             .typing
-            .assert_untyped("a typed statement makes index keys only on typed columns");
+            .assert_no_typer("a typed statement makes index keys only on typed columns");
         return Ok(());
     }
     // A typed key orders with its type's default btree comparison function
     // ([crate::dialect::DialectTyper::key_order]). A type without one cannot be a key.
     let order = column.key_collation(
         resolver.catalog.typer_if_any(),
-        crate::dialect::KeyNeed::Order,
+        crate::dialect::KeyRequirement::Order,
     )?;
     // FIXME(pg-opfamily): the MVCC index store cannot handle a comparison that fails, so we
-    // refuse a typed key unless its comparison is total ([crate::dialect::ComparisonCode::total]).
+    // refuse a typed key unless its comparison is total ([crate::dialect::DialectCompareFunc::infallible]).
     // PostgreSQL indexes any type with a btree opclass. An MVCC store that can fail fixes this.
-    if mvcc && matches!(&order, CollationSeq::Dialect(ordering) if !ordering.is_total()) {
-        return Err(crate::translate::collate::engine_cannot_compare());
+    if mvcc && matches!(&order, CollationSeq::Dialect(ordering) if !ordering.is_infallible()) {
+        return Err(crate::translate::collate::no_native_comparison_error());
     }
     Ok(())
 }
@@ -1207,8 +1207,10 @@ fn resolve_sorted_columns_with_catalog(
         let index_column = if let Some((pos, column_name, column)) = table_column {
             let ty = column_type(column, table.is_strict);
             let collation = match column.value_type() {
-                Some(_) => column
-                    .key_collation(dialect.typer(Some(schema)), crate::dialect::KeyNeed::Order)?,
+                Some(_) => column.key_collation(
+                    dialect.typer(Some(schema)),
+                    crate::dialect::KeyRequirement::Order,
+                )?,
                 None => {
                     key_collation(explicit_collation, &ty)?.unwrap_or_else(|| column.collation())
                 }

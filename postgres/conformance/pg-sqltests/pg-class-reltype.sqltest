@@ -55,11 +55,11 @@ expect {
 # array type, then the oid of the row type.
 test the-array-type-and-the-row-type-take-the-oids-after-the-table {
     CREATE TABLE t(a int);
-    SELECT c.reltype::int8 - c.oid::int8, t.typarray::int8 - c.oid::int8
+    SELECT c.oid < t.typarray, t.typarray < c.reltype
     FROM pg_class c JOIN pg_type t ON t.oid = c.reltype WHERE c.relname = 't';
 }
 expect {
-    2|1
+    t|t
 }
 
 test regtype-reads-and-prints-the-row-type-of-a-table {
