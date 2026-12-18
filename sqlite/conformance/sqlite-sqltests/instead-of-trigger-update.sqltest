@@ -274,6 +274,20 @@ expect {
     u|2|y|5|y
 }
 
+# The view takes a name that no item of FROM has, also when an item has the
+# name that the statement would give the view first.
+@setup view_with_log
+test update-from-items-with-name-of-view-and-of-hidden-name {
+    CREATE TABLE __turso_view_target(z);
+    INSERT INTO __turso_view_target VALUES (1);
+    UPDATE v SET a = 7 FROM (SELECT * FROM f) AS v, __turso_view_target WHERE k = 2;
+    SELECT * FROM log;
+}
+expect {
+    u|1|x|7|x
+    u|2|y|7|y
+}
+
 @setup view_with_log
 test update-from-names-target {
     UPDATE v SET a = 5 FROM v;

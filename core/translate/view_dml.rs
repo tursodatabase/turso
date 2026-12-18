@@ -575,25 +575,23 @@ fn bind_update_from_rows(
     // SQLite reads the columns of the view by their positions in the row of
     // the join. Here the SELECT names them, so a FROM item with the name of
     // the view, such as `FROM t AS v`, would hide them: the view then takes
-    // a name that no statement writes.
-    let names_view = |select_table: &ast::SelectTable| match select_table {
-        ast::SelectTable::Table(name, alias, _) => {
-            let alias = alias.as_ref().map_or(&name.name, |alias| alias.name());
-            crate::schema::ident::same(rules, alias.as_str(), identifier.as_str())
-        }
-        ast::SelectTable::TableCall(_, _, Some(alias))
-        | ast::SelectTable::Select {
-            alias: Some(alias), ..
-        }
-        | ast::SelectTable::Sub(_, Some(alias)) => {
-            crate::schema::ident::same(rules, alias.name().as_str(), identifier.as_str())
-        }
-        _ => false,
+    // a name that no item of FROM has.
+    let mut from_names = Vec::new();
+    from_item_names(&from, &mut from_names);
+    let has_name = |name: &str| {
+        from_names
+            .iter()
+            .any(|from_name| crate::schema::ident::same(rules, from_name, name))
     };
-    let alias = if tbl_name.alias.is_none()
-        && (names_view(&from.select) || from.joins.iter().any(|join| names_view(&join.table)))
-    {
-        Some(ast::Name::exact("__turso_view_target".to_string()))
+    let alias = if tbl_name.alias.is_none() && has_name(identifier.as_str()) {
+        let hidden = (1..)
+            .map(|n| match n {
+                1 => "__turso_view_target".to_string(),
+                n => format!("__turso_view_target_{n}"),
+            })
+            .find(|name| !has_name(name))
+            .expect("a FROM clause has a finite number of names");
+        Some(ast::Name::exact(hidden))
     } else {
         tbl_name.alias.clone()
     };
@@ -687,6 +685,43 @@ fn from_has_target(
             }
             _ => false,
         })
+}
+
+/// Adds to `names` the name that each item of `from` has in the statement:
+/// its alias, else its table name. The items of the joins in parentheses
+/// count too.
+fn from_item_names(from: &ast::FromClause, names: &mut Vec<String>) {
+    for item in std::iter::once(from.select.as_ref())
+        .chain(from.joins.iter().map(|join| join.table.as_ref()))
+    {
+        match item {
+            ast::SelectTable::Table(name, alias, _)
+            | ast::SelectTable::TableCall(name, _, alias) => {
+                names.push(
+                    alias
+                        .as_ref()
+                        .map_or(&name.name, |alias| alias.name())
+                        .as_str()
+                        .to_string(),
+                );
+            }
+            ast::SelectTable::Select { alias, .. } => {
+                names.extend(
+                    alias
+                        .as_ref()
+                        .map(|alias| alias.name().as_str().to_string()),
+                );
+            }
+            ast::SelectTable::Sub(from, alias) => {
+                names.extend(
+                    alias
+                        .as_ref()
+                        .map(|alias| alias.name().as_str().to_string()),
+                );
+                from_item_names(from, names);
+            }
+        }
+    }
 }
 
 /// The view `view` of `namespace` as a table, which the triggers of the view
