@@ -1181,6 +1181,22 @@ pub fn generate_create_table<C: Capabilities>(
         Some(FkShape::MutualReference) => choose_dropped_parent(generator, ctx, target_db, true),
         Some(_) => None,
     };
+    // A trigger body that was written for the dropped table can insert into
+    // the new table without its new INTEGER PRIMARY KEY, so that the engine
+    // chooses the rowid. A parent that never existed, such as the second
+    // table of a mutual reference, has no such body.
+    let rowid_gap = KnownGap::MvccAssignsOtherRowids;
+    let recreated_parent = match recreated_parent {
+        Some(parent)
+            if !generator.schema().triggers.is_empty()
+                && ctx.trigger_inserts_into(&qualified_table_name(target_db, &parent.name))
+                && generator.policy().avoids(rowid_gap) =>
+        {
+            ctx.record_avoided_gap(rowid_gap);
+            None
+        }
+        recreated_parent => recreated_parent,
+    };
     let reused_name = if recreated_parent.is_none()
         && postgres
         && ctx.gen_bool_with_prob(
@@ -2131,13 +2147,21 @@ fn generate_trigger_body_stmt<C: Capabilities>(
         )
     })?;
 
+    let policy = generator.policy();
     match weights[idx].0 {
         TriggerBodyStmtKind::Insert => match generate_insert(generator, ctx)? {
-            Stmt::Insert(stmt) => Ok(TriggerStmt::Insert(stmt)),
+            Stmt::Insert(mut stmt) => {
+                stmt.conflict = without_replace_in_trigger_body(ctx, policy, stmt.conflict);
+                ctx.remember_trigger_insert_target(stmt.table.clone());
+                Ok(TriggerStmt::Insert(stmt))
+            }
             _ => unreachable!(),
         },
         TriggerBodyStmtKind::Update => match generate_update(generator, ctx)? {
-            Stmt::Update(stmt) => Ok(TriggerStmt::Update(stmt)),
+            Stmt::Update(mut stmt) => {
+                stmt.conflict = without_replace_in_trigger_body(ctx, policy, stmt.conflict);
+                Ok(TriggerStmt::Update(stmt))
+            }
             _ => unreachable!(),
         },
         TriggerBodyStmtKind::Delete => match generate_delete(generator, ctx)? {
@@ -2148,6 +2172,34 @@ fn generate_trigger_body_stmt<C: Capabilities>(
             Stmt::Select(stmt) => Ok(TriggerStmt::Select(Box::new(stmt))),
             _ => unreachable!(),
         },
+    }
+}
+
+/// `conflict`, or no conflict clause in place of OR REPLACE while the policy
+/// avoids [`KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite`].
+/// A trigger body runs after later statements change the schema, for
+/// example a new foreign key with an ON UPDATE action or a new UNIQUE
+/// index, so the check of [`without_conflict_gap`] when the generator
+/// writes the body is not enough.
+pub(super) fn without_replace_in_trigger_body(
+    ctx: &mut Context,
+    policy: &Policy,
+    conflict: Option<ConflictClause>,
+) -> Option<ConflictClause> {
+    let gap = KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite;
+    if matches!(conflict, Some(ConflictClause::Replace)) && policy.avoids(gap) {
+        ctx.record_avoided_gap(gap);
+        return None;
+    }
+    conflict
+}
+
+/// The qualified name of the table `name` in `database`, as
+/// [`Table::qualified_name`] writes it.
+fn qualified_table_name(database: Option<&str>, name: &str) -> String {
+    match database {
+        Some(db) => format!("{db}.{name}"),
+        None => name.to_string(),
     }
 }
 
