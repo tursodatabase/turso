@@ -104,15 +104,17 @@ impl<'a> CmdContext<'a> {
         }
     }
 
-    /// Binds and types a domain CHECK constraint and returns the first error.
-    /// A user function call must name its schema, as in a table CHECK.
+    /// Binds and types a domain CHECK constraint and returns the first error. Example: the
+    /// `VALUE > 0` of `CREATE DOMAIN posint AS int CHECK (VALUE > 0)`. A user function call
+    /// must name its schema, as in a table CHECK.
     pub fn check_domain_constraint(&self, mut check: ast::Expr) -> Result<()> {
         crate::translate::expr::bind_domain_check(&mut check, false, self.resolver)
     }
 
-    /// The stage 1 tree of an expression that the statement will store. Same as
-    /// [Connection::analyze_stored_expression], but bound by the statement's resolver,
-    /// because the schema does not have it yet. Catalogs read it to find dependencies.
+    /// Binds and types an expression that the statement will store, and keeps each SQL
+    /// function call as a call. Catalogs read it to find dependencies, such as `f` in
+    /// `DEFAULT f(1)`. Like [Connection::analyze_stored_expression], but with the statement's
+    /// resolver, because the schema does not have the expression yet.
     pub fn analyze_new_expression(
         &self,
         namespace: NamespaceId,
@@ -608,7 +610,8 @@ pub struct DropFunction<'a> {
     pub functions: &'a [ast::FunctionSignature],
 }
 
-/// A statement about an object that only the dialect's catalog knows.
+/// A statement about an object that only the dialect's catalog knows, such as
+/// PostgreSQL's `CREATE TYPE mood AS ENUM ('sad', 'ok')`.
 #[derive(Debug, Clone, Copy)]
 pub struct DialectCatalog<'a> {
     /// The statement text, in the frontend's syntax.
@@ -753,7 +756,8 @@ pub trait CatalogApply: std::fmt::Debug + Send + Sync {
 }
 
 /// Whether [`Insn::CatalogApply`](crate::Insn::CatalogApply) binds stored expressions
-/// again after the change.
+/// again after the change. Example: `CREATE OR REPLACE FUNCTION f` changes the body that a
+/// bound `DEFAULT f(1)` has inlined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoundExpressions {
     /// The change does not touch what a bound expression reads.

@@ -3201,9 +3201,9 @@ impl Connection {
         self.schema.read().clone()
     }
 
-    /// The stage 1 tree of a stored expression
-    /// ([crate::translate::expr::analyze_stored_expression]), bound as a schema load binds
-    /// it. For printers of stored expressions. No statement runs it.
+    /// Binds and types a stored expression as a schema load does, and keeps each SQL
+    /// function call as a call ([crate::translate::expr::analyze_stored_expression]).
+    /// For code that prints stored expressions. No statement runs the result.
     pub fn analyze_stored_expression(
         &self,
         schema: &Schema,

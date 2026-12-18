@@ -209,9 +209,9 @@ impl<'a> CatalogContext<'a> {
         }
     }
 
-    /// The context for an engine statement that this statement compiles inside itself:
-    /// the engine dialect, all databases searched, no USAGE checks
-    /// ([`crate::statement::StatementOrigin::is_engine`]).
+    /// The context for an internal statement that this statement compiles inside itself,
+    /// such as the `UPDATE sqlite_schema` of an ALTER TABLE: the internal dialect, all
+    /// databases searched, no USAGE checks ([`crate::statement::StatementOrigin::is_engine`]).
     pub(super) fn for_internal_statement(&self) -> Self {
         Self::new(
             self.schema,
@@ -502,9 +502,9 @@ impl<'a> CatalogContext<'a> {
         Ok(found)
     }
 
-    /// Asks the dialect whether the statement may name a table that the engine can own:
-    /// a schema table, or a root namespace table of the main database. Engine statements
-    /// use the engine dialect, which accepts.
+    /// Calls the dialect's check of a table that core can own: a schema table, or a root
+    /// namespace table of the main database. Example: PostgreSQL fails
+    /// `SELECT * FROM sqlite_schema` with 42P01. Internal statements use the internal dialect.
     fn check_names_engine_table(
         &self,
         namespace: NamespaceRef,
@@ -772,8 +772,8 @@ impl<'a> CatalogContext<'a> {
             return self.resolve_namespace_without_usage(qualified_name);
         }
         self.search_order.first().copied().ok_or_else(|| {
-            // FIXME(pg-engine-errors): PostgreSQL's wording in core. A typed `Refusal` that
-            // the dialect words replaces it.
+            // FIXME(pg-engine-errors): PostgreSQL's message text is in core. A typed `Refusal`
+            // would let the dialect write it.
             LimboError::ParseError("no schema has been selected to create in".to_string())
         })
     }

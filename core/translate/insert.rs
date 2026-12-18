@@ -489,7 +489,7 @@ pub(super) fn bind_insert_statement(
     };
     let targets = bind_insert_columns(&table, columns, num_values, &*resolver.catalog.dialect)?;
     if let InsertSource::Query(query) = &mut source {
-        // The typer converts each value to its column, for any table.
+        // The typer casts each value to its column's type, for any table.
         resolver
             .typing
             .assign_insert_source(&mut query.plan, &|position| {

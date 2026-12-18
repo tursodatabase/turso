@@ -196,7 +196,8 @@ impl QueryBindContext {
     }
 
     /// Pairs each scalar subquery outside GROUP BY with a GROUP BY subquery of the same
-    /// text. PostgreSQL treats the two as equal expressions.
+    /// text. PostgreSQL treats the two as equal expressions, so it accepts
+    /// `SELECT (SELECT t.a) FROM t GROUP BY (SELECT t.a)`.
     pub(in crate::translate) fn scalar_subqueries_of_group_by(
         &self,
     ) -> Vec<(TableInternalId, TableInternalId)> {
@@ -814,9 +815,9 @@ pub enum AnalyzedExpression<'a> {
     PolicySubqueryValue(&'a Table),
 }
 
-/// Stage 1 of binding a stored expression: binds and types it, and keeps SQL function
-/// calls as [ast::Typed::InlinableCall]. A printer reads this tree. Stage 2
-/// ([inline_calls]) inlines the calls for execution.
+/// Binds and types a stored expression, and keeps each SQL function call as an
+/// [ast::Typed::InlinableCall], which a printer reads. Stage 2 ([inline_calls]) replaces
+/// each call with the function's body for execution.
 pub(crate) fn analyze_stored_expression(
     expr: &mut Expr,
     what: AnalyzedExpression<'_>,
@@ -855,8 +856,9 @@ pub(crate) fn analyze_stored_expression(
     Ok(())
 }
 
-/// Binds and types the body of a CREATE FUNCTION SQL function, and converts it to the
-/// declared result type. Only checks it: the dialect stores the statement text.
+/// Binds and types the body of a SQL function, and casts it to the declared result type.
+/// Only checks it: the dialect stores the statement text. Example: PostgreSQL rejects
+/// `CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT now()'` at CREATE.
 pub(crate) fn check_typed_sql_function_body(
     body: &Expr,
     types: &ast::FunctionTypes,
@@ -1275,7 +1277,7 @@ fn wrap_as_inlinable_call(
                 .call_schema_qualifier(crate::dialect::CallTarget::Function(function))
                 .is_some()
         })
-        // Stored CHECK, DEFAULT and index text names the function's schema.
+        // Allowed: the stored CHECK, DEFAULT or index text gets the function's schema.
         .filter(|kind| {
             !(typing.keeps_written_calls()
                 && binding.inlined_functions.is_empty()
@@ -1789,7 +1791,8 @@ fn bind_typed_call(
 }
 
 /// Turns a set-returning call in the select list into a function scan after the FROM
-/// tables. Matches PostgreSQL only for one such call that is a whole result column.
+/// tables. Example: `SELECT a, generate_series(1, a) FROM t` scans generate_series for each
+/// row of t. This matches PostgreSQL only for one such call that is a whole result column.
 fn bind_set_returning_call(
     binding: &mut NameBinding<'_, '_, '_>,
     expr: &mut Expr,
@@ -2996,8 +2999,8 @@ fn bind_doubly_qualified(
         }
     }
     if !resolved_as_db_table_col {
-        // db.table.column failed. table.column.field would name a field, and no column
-        // has fields.
+        // `a.b.c` is not db.table.column. If `a.b` is a column, report that it has no
+        // field `c`: no column has fields.
         let normalized_tbl_name = normalize_ident(resolver.schema().ident_rules(), &db_name_str);
         let normalized_col = normalize_ident(resolver.schema().ident_rules(), &tbl_name_str);
         let field_name = normalize_ident(resolver.schema().ident_rules(), &col_name_str);

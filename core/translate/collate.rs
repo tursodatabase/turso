@@ -627,8 +627,9 @@ pub fn compound_column_collation(
         .map(CollationSeq::Text)
 }
 
-/// Gives the result columns of a compound query their types. A typer gives each column
-/// the common type of the SELECTs. An untyped VALUES arm gets the engine types.
+/// Sets the types of a compound query's result columns. A typer casts each column to the
+/// common type of the SELECTs: `SELECT 1 UNION SELECT 1.5` is numeric. An untyped VALUES
+/// arm gets the engine types.
 pub fn cast_compound_columns(
     left: &mut [(SelectPlan, ast::CompoundOperator)],
     right_most: &mut SelectPlan,
@@ -748,7 +749,8 @@ pub(super) fn push_column_inputs<'a>(
     }
 }
 
-/// Gives each VALUES column the common type of its values. For typed dialects.
+/// Casts each VALUES column to the common type of its values, with the typer.
+/// Example: `VALUES (1), (1.5)` has a numeric column.
 #[allow(clippy::vec_box)]
 pub(super) fn unify_values_columns(
     values: &mut [Vec<Box<Expr>>],
@@ -1015,8 +1017,8 @@ fn check_type_accepts_collate(ty: &ExprType) -> Result<()> {
     )))
 }
 
-/// Asks the dialect whether a stored expression may be non-immutable
-/// ([crate::dialect::DialectChecks::check_schema_expression_is_immutable]).
+/// Calls [crate::dialect::DialectChecks::check_schema_expression_is_immutable].
+/// Example: PostgreSQL fails `CREATE INDEX ON t ((random()))` with 42P17.
 ///
 /// The binder of schema expressions calls this for a generated column, so
 /// each statement that binds one does the check. CREATE INDEX calls it for

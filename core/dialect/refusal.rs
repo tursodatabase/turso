@@ -29,7 +29,7 @@ pub enum Refusal<'a> {
         columns: usize,
         compound: bool,
     },
-    /// An aggregate where the clause cannot compute it.
+    /// An aggregate in a clause that cannot compute it, such as `WHERE sum(a) > 1`.
     /// - `clause`: such as `WHERE` or `FILTER`, when the caller knows it.
     AggregateNotAllowed {
         function: &'a str,
@@ -39,7 +39,7 @@ pub enum Refusal<'a> {
     NestedAggregate,
     /// No table in scope has `column`. `table` is the written qualifier, if any.
     /// - `row_of_table`: a table name in scope, when the name is that alone or `table.*`.
-    ///   A dialect with row values reads it as the table's row.
+    ///   PostgreSQL reads `SELECT t FROM t` as the table's row. Turso fails with 0A000.
     MissingColumn {
         table: Option<&'a str>,
         column: &'a str,

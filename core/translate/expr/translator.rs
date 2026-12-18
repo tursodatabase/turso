@@ -607,8 +607,8 @@ fn translate_subquery_result_expr(
                 ));
             }
             if let Some(row_count_reg) = *row_count_reg {
-                // FIXME(pg-engine-errors): 21000 from this text. A Halt with a typed error
-                // replaces it.
+                // FIXME(pg-engine-errors): 21000 comes from this text.
+                // Use a Halt with a typed error.
                 program.emit_insn(Insn::HaltIfNull {
                     constraint_info: None,
                     target_reg: row_count_reg,

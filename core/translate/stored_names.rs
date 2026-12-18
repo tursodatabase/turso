@@ -25,7 +25,8 @@ pub enum StoredNames {
 }
 
 /// Qualifies each unqualified sequence name in the stored expressions of `stmt` with its
-/// current schema. Functions are handled by [statement_with_call_schemas].
+/// current schema: `DEFAULT nextval('s')` becomes `DEFAULT nextval('app.s')`. Functions are
+/// handled by [statement_with_call_schemas].
 pub(crate) fn bind_names_in_stored_expressions(
     stmt: &mut ast::Stmt,
     resolver: &Resolver,
@@ -103,9 +104,10 @@ pub(crate) fn bind_names_in_stored_expressions(
     })
 }
 
-/// The text of a CREATE TABLE, ALTER TABLE, CREATE INDEX or CREATE POLICY with each
-/// unqualified user function or type call qualified by the schema that the typer chose.
-/// Call it after the stored expressions are bound.
+/// Returns the text of a CREATE TABLE, ALTER TABLE, CREATE INDEX or CREATE POLICY with
+/// each unqualified user function or type call qualified by the schema that the typer
+/// chose. Call it after the stored expressions are bound. Example: with search_path `app`,
+/// `CHECK (f(a))` is stored as `CHECK (app.f(a))`.
 pub(super) fn statement_with_call_schemas<'a>(
     statement: &'a str,
     resolver: &Resolver,

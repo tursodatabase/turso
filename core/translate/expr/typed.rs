@@ -846,7 +846,7 @@ pub(super) fn translate_and_or(
 }
 
 /// Emits a LIMIT or OFFSET count into `target_register`: a non-negative integer or NULL.
-/// The dialect refuses a bad count.
+/// The dialect's check rejects a bad count: PostgreSQL fails `LIMIT -1` with 2201W.
 pub(crate) fn translate_row_count(
     program: &mut ProgramBuilder,
     count: &ast::Expr,
@@ -1088,8 +1088,8 @@ pub(crate) fn with_case_test<T>(
 }
 
 /// Converts the values that a constraint error reports to text with each column type's
-/// output function. Emit it right before the instruction that raises the error, so only
-/// failing rows pay for it.
+/// output function, as in PostgreSQL's `Failing row contains (1, null)`. Emit it right
+/// before the instruction that raises the error, so only failing rows pay for it.
 pub(crate) fn emit_typed_constraint_values_output(
     program: &mut ProgramBuilder,
     resolver: &Resolver,

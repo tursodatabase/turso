@@ -173,7 +173,7 @@ pub(in crate::translate) fn emit_virtual_column_store(
 }
 
 /// Whether the statement sets an engine array column. Generated columns computed from
-/// the SET values before ArrayEncode can then differ from what a read of the row gives.
+/// the SET values before ArrayEncode can then differ from what a read of the row returns.
 pub(in crate::translate) fn sets_engine_array_column(
     table: &BTreeTable,
     set_columns: &ColumnMask,

@@ -1736,7 +1736,7 @@ pub fn resolve_unqualified_column(
     })
 }
 
-/// Like [resolve_unqualified_column], but ignores the `excluded` tables. `ambiguous` gives
+/// Like [resolve_unqualified_column], but ignores the `excluded` tables. `ambiguous` returns
 /// the error for a name that several tables have.
 pub(super) fn resolve_unqualified_column_except(
     tables: &[JoinedTable],

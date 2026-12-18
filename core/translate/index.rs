@@ -196,8 +196,8 @@ pub(super) fn translate_create_index(
     let Some(table) = table else {
         // The index's target table always lives in the index's own database,
         // so SQLite qualifies the missing table with that database name.
-        // FIXME(pg-engine-errors): 42P01 here also for a sequence or view. A Refusal
-        // (42809) replaces it.
+        // FIXME(pg-engine-errors): a sequence also gets 42P01 here. PostgreSQL returns
+        // 42809 for `CREATE INDEX ON seq (last_value)`. A typed Refusal replaces it.
         crate::bail_parse_error!("no such table: {}.{}", db_name, original_tbl_name.as_str());
     };
     let Some(tbl) = table.btree() else {
@@ -495,8 +495,8 @@ pub(super) fn check_index_key_column_type(
         resolver.catalog.typer_if_any(),
         crate::dialect::KeyRequirement::Order,
     )?;
-    // FIXME(pg-opfamily): the MVCC index store cannot handle a comparison that fails, so we
-    // refuse a typed key unless its comparison is total ([crate::dialect::DialectCompareFunc::infallible]).
+    // FIXME(pg-opfamily): the MVCC index store cannot handle a comparison that fails, so a
+    // typed key needs a comparison that never fails ([crate::dialect::DialectCompareFunc]).
     // PostgreSQL indexes any type with a btree opclass. An MVCC store that can fail fixes this.
     if mvcc && matches!(&order, CollationSeq::Dialect(ordering) if !ordering.is_infallible()) {
         return Err(crate::translate::collate::no_native_comparison_error());

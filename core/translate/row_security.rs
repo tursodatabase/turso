@@ -661,6 +661,7 @@ fn columns_of_table(expr: &ast::Expr, internal_id: ast::TableInternalId) -> Resu
 }
 
 /// A condition that no row passes, used when no permissive policy applies.
+/// Example: with row security on and no policy, a role that does not own t gets no rows.
 fn no_rows() -> ast::Expr {
     ast::Expr::Literal(ast::Literal::False)
 }
@@ -715,11 +716,11 @@ pub(super) fn translate_create_policy(
             ast::PolicyCommand::Select | ast::PolicyCommand::Delete
         )
     {
-        // FIXME(pg-engine-errors): 42601 by the default rule; a typed Refusal replaces it.
+        // FIXME(pg-engine-errors): 42601 is the default SQLSTATE. A typed Refusal replaces it.
         bail_parse_error!("WITH CHECK cannot be applied to SELECT or DELETE");
     }
     if policy.using_expr.is_some() && policy.command == ast::PolicyCommand::Insert {
-        // FIXME(pg-engine-errors): 42601 by the default rule; a typed Refusal replaces it.
+        // FIXME(pg-engine-errors): 42601 is the default SQLSTATE. A typed Refusal replaces it.
         bail_parse_error!("only WITH CHECK expression allowed for INSERT");
     }
     // The policy name is kept as the parser gives it, as in PostgreSQL,
@@ -847,7 +848,8 @@ pub(crate) fn reject_change_of_policy_column(
                 resolver,
             )?;
             if single_table_column_usage(&expr).is_some_and(|(_, columns)| columns.get(column)) {
-                // FIXME(pg-engine-errors): 2BP01 from this text; a typed Refusal replaces it.
+                // FIXME(pg-engine-errors): 2BP01 comes from this text.
+                // A typed Refusal replaces it.
                 bail_parse_error!(
                     "cannot change column \"{column_name}\" of table \"{table_name}\" because policy \"{}\" uses it",
                     policy.name
@@ -879,16 +881,16 @@ fn row_security_table(
             .get_materialized_view(namespace.id, &table_name)
             .is_some();
     if is_view {
-        // FIXME(pg-engine-errors): 42809 from this text; a typed Refusal replaces it.
+        // FIXME(pg-engine-errors): 42809 comes from this text. A typed Refusal replaces it.
         bail_parse_error!("\"{table_name}\" is not a table");
     }
     match schema.get_btree_table(namespace.id, &table_name) {
         Some(table) => Ok((namespace, table)),
         None if schema.get_table(namespace.id, &table_name).is_some() => {
-            // FIXME(pg-engine-errors): 42809 from this text; a typed Refusal replaces it.
+            // FIXME(pg-engine-errors): 42809 comes from this text. A typed Refusal replaces it.
             bail_parse_error!("\"{table_name}\" is not a table")
         }
-        // FIXME(pg-engine-errors): 42P01 from this text; a typed Refusal replaces it.
+        // FIXME(pg-engine-errors): 42P01 comes from this text. A typed Refusal replaces it.
         None => bail_parse_error!(
             "relation \"{}\" does not exist",
             crate::util::table_name_for_error(qualified_name)
@@ -933,16 +935,16 @@ fn prepare_policy_expr(
         match expr {
             ast::Expr::Subquery(select) => {
                 let Some(value) = single_value_of_mut(select) else {
-                    // FIXME(pg-engine-errors): 0A000 from this text. NotSupported or a
-                    // Refusal replaces it.
+                    // FIXME(pg-engine-errors): 0A000 comes from this text.
+                    // Return NotSupported instead.
                     bail_parse_error!("subqueries in policies are not supported")
                 };
                 prepare_policy_expr(value, namespace, table, resolver)?;
                 return Ok(WalkControl::SkipChildren);
             }
             ast::Expr::Exists(_) | ast::Expr::InSelect { .. } => {
-                // FIXME(pg-engine-errors): 0A000 from this text. NotSupported or a
-                // Refusal replaces it.
+                // FIXME(pg-engine-errors): 0A000 comes from this text.
+                // Return NotSupported instead.
                 bail_parse_error!("subqueries in policies are not supported")
             }
             ast::Expr::Qualified(qualifier, name) => {
@@ -978,7 +980,8 @@ fn prepare_policy_expr(
                 *expr = policy_column(name, table)?;
             }
             ast::Expr::Parameter(_) => {
-                // FIXME(pg-engine-errors): 42P02 from this text; a typed Refusal replaces it.
+                // FIXME(pg-engine-errors): 42P02 comes from this text.
+                // A typed Refusal replaces it.
                 bail_parse_error!("there is no parameter $1")
             }
             _ => {}
@@ -991,7 +994,7 @@ fn prepare_policy_expr(
 /// Column `name` of `table` as a policy stores it: unqualified and quoted.
 fn policy_column(name: &ast::Name, table: &BTreeTable) -> Result<ast::Expr> {
     let Some((_, column)) = table.get_column(name.as_str()) else {
-        // FIXME(pg-engine-errors): 42703 from this text; a typed Refusal replaces it.
+        // FIXME(pg-engine-errors): 42703 comes from this text. A typed Refusal replaces it.
         bail_parse_error!("column \"{}\" does not exist", name.as_str());
     };
     if column.is_virtual_generated() {

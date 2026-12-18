@@ -19,8 +19,10 @@ pub trait DialectChecks {
     /// Checks whether this dialect permits ATTACH and DETACH.
     fn validate_attach(&self) -> Result<()>;
 
-    /// Checks a statement that was prepared again after a schema change. Values the
-    /// client bound before stay bound in the form of the `old` parameter types.
+    /// Checks a statement that was prepared again after a schema change. The values that
+    /// the client bound before keep the `old` parameter types' stored form. Example: `$1`
+    /// of `WHERE a = $1` was int, and `t` was created again with `a text`. PostgreSQL fails
+    /// with 0A000 when a type changed.
     fn check_reprepared_parameters(
         &self,
         old: Option<&[ast::DialectType]>,
@@ -36,7 +38,8 @@ pub trait DialectChecks {
     /// relation catalog.
     fn check_capture_data_changes(&self) -> Result<()>;
 
-    /// Checks the type that a statement declares for a parameter (`PREPARE p (int) AS ...`).
+    /// Checks the type that a statement declares for a parameter, such as the `int` of
+    /// `PREPARE p (int) AS SELECT $1`. Only the PostgreSQL parser writes such types.
     fn check_declared_parameter_type(
         &self,
         schema: &Schema,
@@ -45,7 +48,8 @@ pub trait DialectChecks {
     ) -> Result<()>;
 
     /// Refuses a new object name that uses the engine's reserved prefix
-    /// ([crate::namespace::is_reserved_object_name]). Every dialect refuses it.
+    /// ([crate::namespace::is_reserved_object_name]), such as `CREATE TABLE sqlite_x (a)`.
+    /// Every dialect refuses it, each with its own error.
     fn check_reserved_object_name(&self, name: &str) -> Result<()>;
 
     /// Refuses a foreign key of a new table whose target cannot be its
@@ -63,7 +67,8 @@ pub trait DialectChecks {
     ) -> Result<()>;
 
     /// Checks a grouped query that reads a column outside an aggregate and GROUP BY.
-    /// SQLite reads it from one row of the group. PostgreSQL refuses it.
+    /// Example: `SELECT a, b FROM t GROUP BY a` reads `b` from one row of the group in
+    /// SQLite. PostgreSQL fails with 42803.
     /// - `first_ungrouped`: finds that column. It walks the query, so call it only if needed.
     fn check_ungrouped_columns<'a>(
         &self,
@@ -73,8 +78,8 @@ pub trait DialectChecks {
     /// Checks a JOIN USING or NATURAL JOIN column whose name appears twice on one side.
     /// - `side_with_name_twice`: finds that side. Call it only if needed.
     ///
-    /// SQLite joins on the first column with the name. PostgreSQL refuses
-    /// the join (42702).
+    /// Example: `(t CROSS JOIN (SELECT 1 AS a) x) JOIN u USING (a)` where `t` has `a`.
+    /// SQLite joins on the first `a`. PostgreSQL fails with 42702.
     fn check_join_using_column(
         &self,
         column: &str,
@@ -85,8 +90,9 @@ pub trait DialectChecks {
     /// - `is_stored_root_table`: whether it is a schema table or a root namespace table.
     ///   It looks up the schema, so call it only if needed.
     ///
-    /// SQLite keeps user tables in the root namespace. In PostgreSQL the root namespace
-    /// holds only internal tables, so a statement cannot name them.
+    /// SQLite keeps user tables in the root namespace. In PostgreSQL it holds only
+    /// internal tables. Example: `SELECT * FROM sqlite_schema` works in SQLite and fails
+    /// with 42P01 in PostgreSQL.
     fn check_names_stored_root_table(
         &self,
         namespace: Option<&str>,
@@ -94,8 +100,9 @@ pub trait DialectChecks {
         is_stored_root_table: &dyn Fn() -> bool,
     ) -> Result<()>;
 
-    /// Checks a qualified column name such as `t.a` in an index or generated column
-    /// expression. SQLite refuses it. PostgreSQL accepts it.
+    /// Checks a qualified column name in an index or generated column expression.
+    /// Example: `CREATE INDEX ON t ((t.a + 1))` works in PostgreSQL. SQLite fails with
+    /// "the "." operator prohibited in index expressions".
     fn check_qualified_name_in_schema_expression(&self, place: &str) -> Result<()>;
 
     /// Refuses `TRUNCATE` of `table` in `namespace` because of `dependents`,
@@ -145,8 +152,8 @@ pub trait DialectChecks {
     ) -> Result<()>;
 
     /// Checks an INSERT whose value count differs from its target column count. If it
-    /// accepts, the remaining columns get their defaults. PostgreSQL accepts fewer values
-    /// when there is no column list.
+    /// accepts, the remaining columns get their defaults. Example: `INSERT INTO t VALUES (1)`
+    /// into a table with 3 columns works in PostgreSQL and fails in SQLite.
     fn check_insert_value_count(
         &self,
         table: &Table,
@@ -155,8 +162,8 @@ pub trait DialectChecks {
         values: usize,
     ) -> Result<()>;
 
-    /// Checks a LIMIT or OFFSET that names a column. SQLite refuses any name. PostgreSQL
-    /// allows a column of an enclosing query.
+    /// Checks a LIMIT or OFFSET that names a column. Example: `SELECT (SELECT 1 LIMIT t.a)
+    /// FROM t` works in PostgreSQL. SQLite refuses every column name there.
     /// - `column`: binds the expression in the query's scope and says whose column it names.
     fn check_row_count_column(
         &self,
@@ -164,8 +171,8 @@ pub trait DialectChecks {
         column: &mut dyn FnMut() -> Result<RowCountColumn>,
     ) -> Result<()>;
 
-    /// Checks the column name list of a CTE. SQLite needs an exact count. PostgreSQL
-    /// refuses only too many names.
+    /// Checks the column name list of a CTE. Example: `WITH c(x) AS (SELECT 1, 2)` works in
+    /// PostgreSQL, where the second column keeps its name. SQLite needs one name per column.
     fn check_cte_column_names(
         &self,
         cte: &str,
@@ -175,26 +182,28 @@ pub trait DialectChecks {
     ) -> Result<()>;
 
     /// Checks an ON CONFLICT target that matches a partial unique index only by implication.
-    /// SQLite needs the same WHERE text. PostgreSQL accepts a WHERE that implies the index's.
+    /// Example: with `UNIQUE INDEX ON t (a) WHERE b > 0`, PostgreSQL accepts
+    /// `ON CONFLICT (a) WHERE b > 0 AND b < 5`. SQLite needs the index's WHERE text.
     fn check_conflict_target_predicate(&self) -> Result<()>;
 
-    /// Checks a COLLATE clause whose name the engine reads as one of its own collations.
-    /// A dialect with its own collations refuses it.
+    /// Checks a COLLATE clause whose name core reads as one of its own collations, such as
+    /// `CREATE INDEX i ON t (a COLLATE nocase)`. PostgreSQL refuses it, because its
+    /// collations are pg_collation rows.
     fn check_collate_clause(&self, place: CollatePlace) -> Result<()>;
 
-    /// Checks a WITHOUT ROWID table. Its rows are in the engine's order of the stored keys,
-    /// so a dialect whose types have their own order refuses it.
+    /// Checks a WITHOUT ROWID table. Its rows are in SQLite's order of the stored keys,
+    /// so PostgreSQL, whose types have their own sort order, refuses it.
     fn check_without_rowid_table(&self) -> Result<()>;
 
-    /// Checks a FROM clause that reads a sequence as a table. Its columns have engine
-    /// types, so a typed dialect refuses it.
+    /// Checks a FROM clause that reads a sequence as a table, such as `SELECT * FROM s`.
+    /// The columns have no PostgreSQL types, so PostgreSQL fails with 0A000.
     fn check_reads_sequence_as_relation(&self) -> Result<()>;
 
     /// Checks an array column type such as `INTEGER[]`. SQLite refuses it.
     fn check_array_column_type(&self) -> Result<()>;
 
     /// Checks a column's declared type in CREATE TABLE or ALTER TABLE. SQLite checks STRICT
-    /// tables ([crate::dialect::sqlite_column_type_check]). A typed dialect accepts here,
+    /// tables ([crate::dialect::sqlite_column_type_check]). PostgreSQL accepts here,
     /// because its typer checks the type later.
     fn check_column_type(
         &self,
@@ -203,8 +212,9 @@ pub trait DialectChecks {
         is_strict: bool,
     ) -> Result<()>;
 
-    /// Checks that a stored expression gives the same value each time for the same row.
-    /// PostgreSQL refuses non-immutable generated columns and index expressions (42P17).
+    /// Checks that a stored expression returns the same value each time for the same row.
+    /// Example: `b timestamptz GENERATED ALWAYS AS (now()) STORED` fails with 42P17 in
+    /// PostgreSQL. SQLite refuses only non-deterministic functions, in core.
     /// - `calls_not_immutable`: walks the expression, so call it only if needed.
     fn check_schema_expression_is_immutable(
         &self,
@@ -212,16 +222,22 @@ pub trait DialectChecks {
         calls_not_immutable: &dyn Fn() -> Result<bool>,
     ) -> Result<()>;
 
-    /// Checks the recursive term of a recursive CTE. The engine runs it once per queued row.
-    /// SQLite refuses aggregates, GROUP BY and window functions in it.
+    /// Checks the recursive term of a recursive CTE. Core runs it once per queued row.
+    /// Example: a window function such as `SELECT row_number() OVER () FROM c` in the
+    /// recursive term works in PostgreSQL. SQLite fails with "cannot use window functions
+    /// in recursive queries".
     fn check_recursive_term(&self, term: RecursiveTerm) -> Result<()>;
 
-    /// Checks a RETURNING subquery that reads the table being written. SQLite sees the
-    /// rows written so far. PostgreSQL sees the rows before the statement.
+    /// Checks a RETURNING subquery that reads the table being written. Example: for
+    /// `INSERT INTO t VALUES (1), (2) RETURNING (SELECT count(*) FROM t)` on an empty `t`,
+    /// SQLite returns 1 and 2. PostgreSQL returns 0 and 0, which core cannot compute, so
+    /// the PostgreSQL frontend fails with 0A000.
     fn check_returning_subquery_reads_target(&self, table: &str) -> Result<()>;
 
-    /// Checks an UPDATE ... FROM whose RETURNING names a FROM table. SQLite's RETURNING
-    /// sees only the target table. PostgreSQL's also sees FROM.
+    /// Checks an UPDATE ... FROM whose RETURNING names a FROM table. Example:
+    /// `UPDATE t SET a = 2 FROM u WHERE t.a = u.a RETURNING u.a` works in PostgreSQL.
+    /// SQLite fails with "no such column: u.a". Core keeps only the target row, so the
+    /// PostgreSQL frontend fails with 0A000.
     /// - `binds_with_from`: binds RETURNING with the FROM tables too.
     fn check_returning_names_from_table(
         &self,

@@ -544,7 +544,7 @@ pub(crate) fn type_ordering(ty: &ExprType) -> Option<TypeOrdering> {
     }
 }
 
-/// The type of a column. `is_strict` says whether its table is STRICT.
+/// The type of a column. `is_strict` is true when its table is STRICT.
 pub(crate) fn column_type(column: &Column, is_strict: bool) -> ExprType {
     let scalar = if is_strict && column.ty_str.eq_ignore_ascii_case("blob") {
         // A BLOB column of a STRICT table holds only blobs. In other tables it
@@ -563,7 +563,7 @@ pub(crate) fn column_type(column: &Column, is_strict: bool) -> ExprType {
 pub fn cast_type(type_name: &ast::Type) -> ExprType {
     let name = crate::util::dequote(&type_name.name);
     let scalar = match Affinity::of_written_type(&name) {
-        // A CAST to BLOB always gives a blob.
+        // A CAST to BLOB always returns a blob.
         Affinity::Blob => ExprType::Builtin(BuiltinType::Blob),
         affinity @ (Affinity::Integer
         | Affinity::Real
@@ -644,7 +644,7 @@ pub fn first_and_third_arguments(
 
 /// The type of a value that comes from one of several expressions, such as the
 /// branches of a CASE or the arguments of COALESCE, under SQLite's rules. A
-/// typed dialect's typer gives the common type itself.
+/// typed dialect's typer computes the common type itself.
 ///
 /// NULLs don't count. An array wins over anything else, as main has always decoded
 /// such a value as an array. Two arrays give an array of the common type of

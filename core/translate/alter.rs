@@ -986,6 +986,7 @@ pub(super) fn translate_alter_table(
         }
         ast::AlterTableBody::AddColumn(col_def) => {
             // The stored text qualifies each function that the DEFAULT or a CHECK calls.
+            // Example: `DEFAULT f()` is stored as `DEFAULT app.f()`.
             resolver.typing.keep_written_calls();
             let is_generated = col_def
                 .constraints
@@ -1003,8 +1004,8 @@ pub(super) fn translate_alter_table(
             if is_generated {
                 for c in &col_def.constraints {
                     if let ast::ColumnConstraint::Default(_) = &c.constraint {
-                        // FIXME(pg-engine-errors): 42601 by the default rule. A typed Refusal
-                        // replaces it.
+                        // FIXME(pg-engine-errors): 42601 is the default SQLSTATE. A typed
+                        // Refusal replaces it.
                         return Err(LimboError::ParseError(format!(
                             "generated column \"{}\" cannot have a DEFAULT value",
                             col_def.col_name
@@ -1141,7 +1142,7 @@ pub(super) fn translate_alter_table(
                     .as_ref()
                     .is_some_and(|default| !add_column_leaves_default_unstored(default));
                 // FIXME(pg-attmissingval): older rows have no value for the new column, and
-                // a typed dialect has no typed value for them (PostgreSQL's attmissingval).
+                // core cannot store a typed value for them as PostgreSQL's attmissingval does.
                 // So each row gets the typed default, which costs a table rewrite.
                 let typed_default = column.default.is_some() && column.value_type().is_some();
                 let rewrites_rows = connection
@@ -1155,14 +1156,14 @@ pub(super) fn translate_alter_table(
                     ));
                 }
                 // As PostgreSQL: existing rows get NULL cast to the column's domain, so the
-                // domain constraints run.
+                // domain constraints run. `ADD COLUMN c d` fails when d is NOT NULL.
                 let domain_without_default = column.default.is_none()
                     && matches!(
                         resolver.typing.implicit_null_default(&column, resolver)?,
                         Some(ast::Expr::Typed(typed))
                             if matches!(*typed, ast::Typed::CoerceToDomain { .. })
                     );
-                // As PostgreSQL: a NOT NULL column without default is checked on that NULL.
+                // As PostgreSQL: `ADD COLUMN c int NOT NULL` fails when the table has rows.
                 computes_default_for_existing_rows = rewrites_rows
                     && (has_non_constant_default
                         || typed_default
@@ -1225,7 +1226,8 @@ pub(super) fn translate_alter_table(
             }
 
             if computes_default_for_existing_rows {
-                // A broken constraint is one that existing rows break.
+                // Report errors as errors of existing rows, as PostgreSQL's "check
+                // constraint ... is violated by some row".
                 program.flags.set_checks_existing_rows(true);
             }
             emit_column_constraints_validation(
@@ -1239,8 +1241,8 @@ pub(super) fn translate_alter_table(
                 computes_default_for_existing_rows,
             )?;
 
-            // The dialect adds the column to its own stored text. The binds above chose
-            // each function.
+            // The dialect adds the column to its stored text, with the schema of each
+            // function that the binds above chose.
             let statement = statement_with_call_schemas(input, resolver)?;
             let stored_change = TableChange::Alter {
                 statement: &statement,
@@ -1433,7 +1435,6 @@ pub(super) fn translate_alter_table(
             match body {
                 ast::AlterTableBody::AlterColumn { old, new } => {
                     if btree.dialect_sql.is_some() {
-                        // The dialect owns the stored text and cannot redefine a column.
                         return Err(LimboError::NotSupported(
                             "ALTER COLUMN of a table that the dialect stores in its own syntax"
                                 .to_string(),
@@ -2282,7 +2283,7 @@ fn emit_unique_index_of_added_set(
         .iter()
         .any(|other| other.has_same_columns(set, table.name.rules()))
     {
-        // FIXME(pg-engine-errors): 0A000 from this text; NotSupported or a Refusal replaces it.
+        // FIXME(pg-engine-errors): 0A000 comes from this text. Return NotSupported instead.
         crate::bail_parse_error!("{REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED}");
     }
 
@@ -2553,7 +2554,7 @@ fn translate_alter_owner(
         if if_exists {
             return Ok(());
         }
-        // FIXME(pg-engine-errors): 42P01 from this text; a typed Refusal replaces it.
+        // FIXME(pg-engine-errors): 42P01 comes from this text. A typed Refusal replaces it.
         crate::bail_parse_error!("relation \"{normalized_name}\" does not exist");
     };
     if namespace.database_id != crate::MAIN_DB_ID {
@@ -2656,7 +2657,7 @@ fn reject_alter_of_view(
         // SQLite has no ADD CONSTRAINT. The message is the one that ENABLE
         // ROW LEVEL SECURITY gives for a view.
         ast::AlterTableBody::AddConstraint(_) => {
-            // FIXME(pg-engine-errors): 42809 from this text; a typed Refusal replaces it.
+            // FIXME(pg-engine-errors): 42809 comes from this text. A typed Refusal replaces it.
             crate::bail_parse_error!("\"{view_name}\" is not a table")
         }
         // These are translated before this check runs.

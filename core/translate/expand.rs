@@ -635,7 +635,7 @@ fn bind_cte(
         &visible_outer_query_refs
     };
     // A CTE that does not see itself reads another CTE or a table with its name, so it
-    // is not recursive.
+    // is not recursive. PostgreSQL's `WITH t AS (SELECT a + 1 AS a FROM t)` reads table t.
     let sees_all_ctes = defining_scope.recursive
         || resolver
             .catalog
@@ -1137,6 +1137,7 @@ fn finish_recursive_cte_binding(
 }
 
 /// What the recursive term `query` of a recursive CTE contains, for the dialect's check.
+/// Example: PostgreSQL fails `... UNION ALL SELECT count(*) FROM r` with 42P19.
 fn recursive_term(query: &Plan) -> Result<crate::dialect::RecursiveTerm> {
     type Test = fn(&crate::translate::plan::SelectPlan) -> bool;
     let (set_operation, any): (bool, &dyn Fn(Test) -> bool) = match query {
@@ -2950,7 +2951,7 @@ fn plan_join_constraint(
     Ok(())
 }
 
-/// How many columns named `name` one side of a join gives to the query. Copies merged
+/// How many columns named `name` one side of a join adds to the query. Copies merged
 /// by an earlier USING count as one.
 fn columns_with_name(tables: &[JoinedTable], name: &str) -> usize {
     let rules = crate::translate::plan::rules_of_tables(tables);

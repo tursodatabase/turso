@@ -241,8 +241,8 @@ impl Default for UnbuiltViewsAndIndexes {
     }
 }
 
-/// Tables that wait for dialect state ([StoredTable::Wait]), with the views and indexes
-/// that may name them.
+/// Tables whose user column types are not loaded yet ([StoredTable::Wait]), with the views
+/// and indexes that may name them.
 // FIXME(pg-schema-load): goes with [StoredTable::Wait].
 #[derive(Clone)]
 struct PendingTables {
@@ -313,7 +313,7 @@ impl std::fmt::Debug for PendingTables {
     }
 }
 
-/// A table row that waits for dialect state.
+/// A table row that waits for its user column types ([StoredTable::Wait]).
 #[derive(Clone)]
 struct PendingTable {
     name: String,
@@ -631,7 +631,8 @@ pub struct Schema {
     // field and `namespace_names_loaded`.
     pending_views: Option<UnbuiltViews>,
 
-    /// Tables that wait for dialect state ([StoredTable::Wait]). None when no table waits.
+    /// Tables that wait for their user column types ([StoredTable::Wait]). None when no
+    /// table waits.
     // FIXME(pg-schema-load): goes with [StoredTable::Wait].
     pending_tables: Option<PendingTables>,
 
@@ -2910,8 +2911,9 @@ impl Schema {
         Ok(result)
     }
 
-    /// Binds every stored expression of every table again. A dialect asks for this when
-    /// its state changed ([`crate::dialect::BoundExpressions::BindAgain`]).
+    /// Binds every stored expression of every table again. Example: after
+    /// `CREATE OR REPLACE FUNCTION f`, a bound `DEFAULT f(1)` has the old body inlined
+    /// ([`crate::dialect::BoundExpressions::BindAgain`]).
     pub(crate) fn bind_schema_expressions_again(
         &mut self,
         dialect: &Arc<dyn crate::dialect::Dialect>,
@@ -8248,9 +8250,8 @@ impl Column {
         self.value_affinity = None;
         Ok(())
     }
-    /// The affinity comparisons with the column's values use: BLOB for an
-    /// engine array column. Any other column compares
-    /// by its own affinity, as in SQLite.
+    /// The affinity that comparisons with the column's values use: BLOB for an
+    /// engine array column, else the column's own affinity, as in SQLite.
     #[inline]
     pub fn comparison_affinity(&self) -> Affinity {
         match self.value_affinity {

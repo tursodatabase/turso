@@ -158,7 +158,7 @@ pub struct Resolver<'a> {
     /// operates as a side-channel since limbo rewrites the AST rather than
     /// redirecting column reads at codegen time.
     pub register_columns: HashMap<usize, RegisterColumn>,
-    /// The planned subqueries that give one row.
+    /// The planned subqueries that return one row.
     pub(super) subqueries: Rc<PlannedSubqueries>,
     /// Context and metadata for resolving Expr::Column values that use
     /// [TableInternalId::SELF_TABLE] as a placeholder. It is boxed because
@@ -310,7 +310,7 @@ pub(crate) struct RowValueSubqueryColumn {
     /// Lets comparisons follow SQLite's affinity rules, as in
     /// `(SELECT text_col FROM ...) > some_numeric_expr`.
     pub(crate) affinity: Affinity,
-    /// The column's type, as `type_of` gives it for a read of the column.
+    /// The column's type, as `type_of` returns it for a read of the column.
     pub(crate) expr_type: ExprType,
 }
 

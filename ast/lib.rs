@@ -543,8 +543,8 @@ impl std::fmt::Display for TableInternalId {
     }
 }
 
-/// The types of what a bound expression reads, for the typer. In a typed dialect
-/// everything has a type, so the methods return no Option.
+/// The types of the columns that a bound expression reads, for the typer. In a typed
+/// dialect every column has a type, so the methods return no Option.
 pub trait ColumnTypes {
     /// The type and collation of a column of a table, subquery, CTE or join.
     fn column_type(&self, table: TableInternalId, column: usize) -> ValueType;
@@ -782,8 +782,9 @@ pub enum Expr {
         /// elements of the array
         elements: Vec<Box<Expr>>,
     },
-    /// Syntax that the dialect resolves from its operand types. Name binding replaces
-    /// it with [Expr::Typed].
+    /// Syntax whose meaning depends on its operand types. Example: in PostgreSQL, `a + b`
+    /// is a different operator for int4 and for numeric. Name binding calls the typer, which
+    /// replaces it with [Expr::Typed].
     Unresolved(Box<Unresolved>),
     /// An expression that the typer typed. The parser never writes it.
     Typed(Box<Typed>),
