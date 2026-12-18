@@ -1030,19 +1030,19 @@ fn replace_may_fail_on_later_unique_index(schema: &Schema, table: &Table, write:
 
 /// Whether UPDATE OR REPLACE of `table` can show
 /// [`KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite`]: the
-/// table has two or more UNIQUE indexes, and a foreign key whose ON UPDATE
-/// action is not NO ACTION references it. An INTEGER PRIMARY KEY is the
+/// table has two or more UNIQUE indexes, and it has a foreign key or a
+/// foreign key references it, whatever the actions. This is broader than
+/// the cases that the gap lists, on purpose. An INTEGER PRIMARY KEY is the
 /// rowid, not an index, so it does not count.
 fn later_unique_index_may_fail(schema: &Schema, table: &Table) -> bool {
-    let referenced_with_update_action = schema
+    let referenced = schema
         .tables
         .iter()
         .flat_map(|child| &child.foreign_keys)
         .any(|fk| {
-            fk.on_update != FkAction::NoAction
-                && schema
-                    .parent_of(fk)
-                    .is_some_and(|parent| same_table(parent, table))
+            schema
+                .parent_of(fk)
+                .is_some_and(|parent| same_table(parent, table))
         });
     let rowid = table.rowid_alias();
     let unique_indexes = schema
@@ -1050,7 +1050,7 @@ fn later_unique_index_may_fail(schema: &Schema, table: &Table) -> bool {
         .iter()
         .filter(|key| !matches!((key.as_slice(), rowid), ([name], Some(r)) if *name == r.name))
         .count();
-    referenced_with_update_action && unique_indexes >= 2
+    (referenced || !table.foreign_keys.is_empty()) && unique_indexes >= 2
 }
 
 /// The tables whose rows a write to `table` can change: `table` itself, and
@@ -2178,9 +2178,9 @@ fn generate_trigger_body_stmt<C: Capabilities>(
 /// `conflict`, or no conflict clause in place of OR REPLACE while the policy
 /// avoids [`KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite`].
 /// A trigger body runs after later statements change the schema, for
-/// example a new foreign key with an ON UPDATE action or a new UNIQUE
-/// index, so the check of [`without_conflict_gap`] when the generator
-/// writes the body is not enough.
+/// example a new foreign key or a new UNIQUE index, so the check of
+/// [`without_conflict_gap`] when the generator writes the body is not
+/// enough.
 pub(super) fn without_replace_in_trigger_body(
     ctx: &mut Context,
     policy: &Policy,
