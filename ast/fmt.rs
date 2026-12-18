@@ -2030,8 +2030,18 @@ impl WriteSql for ColumnConstraint {
                 s.keyword("DEFAULT")?;
                 let parses_without_parentheses = match expr.as_ref() {
                     Expr::Literal(_) | Expr::Id(_) | Expr::Parenthesized(_) => true,
+                    // The grammar takes one sign before a number here. The
+                    // PostgreSQL translator writes a negative number as a
+                    // literal with a sign, so a sign before it, as in
+                    // `- -1`, needs parentheses.
                     Expr::Unary(UnaryOperator::Positive | UnaryOperator::Negative, operand) => {
-                        matches!(operand.as_ref(), Expr::Literal(_))
+                        match operand.as_ref() {
+                            Expr::Literal(Literal::Numeric(number)) => {
+                                !number.starts_with(['-', '+'])
+                            }
+                            Expr::Literal(_) => true,
+                            _ => false,
+                        }
                     }
                     _ => false,
                 };
