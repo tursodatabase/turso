@@ -135,12 +135,24 @@ jobs:
           fi
           java -jar "$ELLE_JAR" --model ${{ matrix.elle_model }} $CONSISTENCY_FLAG --verbose --directory elle-results elle-history.edn
 
+      - name: Package Elle results
+        if: always()
+        run: |
+          files=()
+          if [ -f elle-history.edn ]; then
+            files+=(elle-history.edn)
+          fi
+          if [ -d elle-results ]; then
+            files+=(elle-results)
+          fi
+          if [ ${#files[@]} -gt 0 ]; then
+            tar -czf elle-results.tar.gz "${files[@]}"
+          fi
+
       - name: Upload Elle results
         uses: actions/upload-artifact@v4
         if: always()
         with:
           name: elle-results-${{ matrix.elle_model }}-${{ matrix.mode }}
-          path: |
-            elle-history.edn
-            elle-results/
+          path: elle-results.tar.gz
           retention-days: 30
