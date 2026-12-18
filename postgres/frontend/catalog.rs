@@ -3969,6 +3969,22 @@ fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions {
             create: PgGetTableDefTable::new,
         },
     );
+    // FIXME(pg-range-function): This table function is written by hand for
+    // one row of pg_proc, `pg_get_sequence_data` (oid 6427). The engine runs
+    // a function in FROM only as a table function module, so it cannot run
+    // such a function from its row of pg_proc. pg_dump 18 needs this
+    // function: for a server of version 18 it reads the state of all
+    // sequences with `FROM pg_sequence, pg_get_sequence_data(seqrelid)`.
+    // Remove this module when tursopg runs a function in FROM directly from
+    // its row of pg_proc.
+    options = options.native_module(
+        SEQUENCE_DATA_MODULE,
+        VTabKind::TableValuedFunction,
+        CatalogModule {
+            schema: PgGetSequenceDataTable::schema,
+            create: PgGetSequenceDataTable::new,
+        },
+    );
 
     options = options.native_module(
         "pg_input_error_info",
@@ -5039,6 +5055,203 @@ impl VirtualTable for PgInputErrorInfoTable {
             estimated_rows: 1,
             constraint_usages: usages,
         })
+    }
+}
+
+/// The table function `pg_get_sequence_data(sequence_oid regclass)` of
+/// PostgreSQL 18. It returns one row `(last_value, is_called)`. As in
+/// PostgreSQL, the two values are NULL when the oid is not the oid of a
+/// sequence, and when the role does not have SELECT on the sequence.
+///
+/// The translator casts the argument to regclass, so it is an oid or NULL here.
+#[derive(Debug)]
+struct PgGetSequenceDataTable;
+
+/// The oid of the row of `pg_proc` for `pg_get_sequence_data`.
+const PG_GET_SEQUENCE_DATA_OID: u32 = 6427;
+
+/// The name of the table function. It is not the name of the function,
+/// because the engine finds a table function also as a relation: with the
+/// name of the function, `FROM pg_get_sequence_data WHERE sequence_oid = 1`
+/// would read it without a call. PostgreSQL has no such relation.
+const SEQUENCE_DATA_MODULE: &str = "__turso_internal_pg_get_sequence_data";
+
+/// The number of columns in the result of `pg_get_sequence_data`.
+const SEQUENCE_DATA_RESULT_COLUMNS: usize = 2;
+
+impl PgGetSequenceDataTable {
+    fn new() -> Self {
+        Self
+    }
+
+    /// The columns come from the row of `pg_proc`: first the OUT arguments,
+    /// which are the result, then the IN argument as a hidden column.
+    fn schema() -> String {
+        let function = turso_pg_catalog::PgProc::by_oid(PG_GET_SEQUENCE_DATA_OID)
+            .expect("pg_proc has pg_get_sequence_data");
+        let (Some(types), Some(modes), Some(names)) = (
+            function.proallargtypes,
+            function.proargmodes,
+            function.proargnames,
+        ) else {
+            unreachable!("pg_get_sequence_data has OUT arguments");
+        };
+        let column = |index: usize| {
+            let type_name = turso_pg_catalog::PgType::by_oid(types[index])
+                .expect("pg_type has the type of each argument")
+                .typname;
+            format!("{} {type_name}", names[index])
+        };
+        let is_result = |index: &usize| modes[*index] == 'o';
+        let results: Vec<String> = (0..names.len()).filter(is_result).map(column).collect();
+        assert_eq!(results.len(), SEQUENCE_DATA_RESULT_COLUMNS);
+        let arguments = (0..names.len())
+            .filter(|index| !is_result(index))
+            .map(|index| format!("{} HIDDEN", column(index)));
+        let columns: Vec<String> = results.into_iter().chain(arguments).collect();
+        format!(
+            "CREATE TABLE {SEQUENCE_DATA_MODULE} ({})",
+            columns.join(", ")
+        )
+    }
+}
+
+impl VirtualTable for PgGetSequenceDataTable {
+    type Cursor = PgGetSequenceDataCursor;
+
+    fn open(&self, conn: Arc<Connection>) -> Result<Self::Cursor> {
+        Ok(PgGetSequenceDataCursor {
+            conn,
+            statement: None,
+            row: [Value::Null, Value::Null],
+        })
+    }
+
+    fn best_index(
+        &self,
+        constraints: &[ConstraintInfo],
+        _order_by: &[OrderByInfo],
+    ) -> Result<IndexInfo, ResultCode> {
+        use turso_ext::{ConstraintOp, ConstraintUsage};
+
+        let constraint_usages = constraints
+            .iter()
+            .map(|constraint| {
+                let is_argument = constraint.usable
+                    && constraint.op == ConstraintOp::Eq
+                    && constraint.column_index as usize == SEQUENCE_DATA_RESULT_COLUMNS;
+                ConstraintUsage {
+                    argv_index: is_argument.then_some(1),
+                    omit: is_argument,
+                }
+            })
+            .collect();
+        Ok(IndexInfo {
+            idx_num: 0,
+            idx_str: None,
+            order_by_consumed: false,
+            estimated_cost: 1.0,
+            estimated_rows: 1,
+            constraint_usages,
+        })
+    }
+}
+
+struct PgGetSequenceDataCursor {
+    conn: Arc<Connection>,
+    /// The statement that reads the sequence, while it waits for I/O.
+    statement: Option<Statement>,
+    row: [Value; 2],
+}
+
+impl PgGetSequenceDataCursor {
+    /// The statement that reads the state of the sequence that `argument`
+    /// names. None when `argument` names no sequence that the role may read.
+    fn sequence_statement(&self, argument: &Value) -> Result<Option<Statement>> {
+        let Some(oid) = argument.as_int() else {
+            return Ok(None);
+        };
+        let schema = self.conn.current_schema();
+        let Some(class) = crate::classes::class_catalog(&schema)
+            .and_then(|catalog| catalog.get_by_oid(oid))
+            .filter(|class| class.relkind == RelationKind::Sequence)
+        else {
+            return Ok(None);
+        };
+        let may_select = self.conn.current_role_is_superuser()
+            || crate::classes::role_has_relation_privilege(
+                &schema,
+                class.relnamespace,
+                class.relname.as_str(),
+                self.conn.current_role(),
+                ast::Privilege::Select,
+            );
+        if !may_select {
+            return Ok(None);
+        }
+        let sql = format!(
+            "SELECT last_value, is_called FROM {}.{}",
+            quote_identifier(schema_name_of(&schema, class.relnamespace)),
+            quote_identifier(class.relname.as_str())
+        );
+        self.conn.prepare_internal(&sql).map(Some)
+    }
+}
+
+impl VirtualTableCursor for PgGetSequenceDataCursor {
+    fn next(&mut self) -> turso_core::types::IOResultOr<bool> {
+        Ok(IOResult::Done(false))
+    }
+
+    fn rowid(&self) -> i64 {
+        0
+    }
+
+    fn column(&mut self, column: usize) -> turso_core::types::IOResultOr<Value> {
+        Ok(IOResult::Done(
+            self.row.get(column).cloned().unwrap_or(Value::Null),
+        ))
+    }
+
+    fn filter(
+        &mut self,
+        args: &[Value],
+        _idx_str: Option<&str>,
+        _idx_num: i32,
+    ) -> turso_core::types::IOResultOr<bool> {
+        // A call always has the argument. Without it, the statement names
+        // the table function as a relation, and PostgreSQL has no such
+        // relation.
+        let Some(argument) = args.first() else {
+            return Err(sqlstate_error(
+                ERRCODE_UNDEFINED_TABLE,
+                "relation \"pg_get_sequence_data\" does not exist",
+                None,
+            )
+            .into());
+        };
+        // The engine calls filter again with the same arguments after the
+        // statement waited for I/O.
+        if self.statement.is_none() {
+            self.row = [Value::Null, Value::Null];
+            self.statement = self.sequence_statement(argument)?;
+        }
+        if let Some(statement) = &mut self.statement {
+            let cells = &mut self.row;
+            let result = statement.run_with_row_callback_nonblock(|row| {
+                *cells = [row.get_value(0).clone(), row.get_value(1).clone()];
+                Ok(())
+            });
+            match result {
+                Ok(IOResult::IO(completions)) => return Ok(IOResult::IO(completions)),
+                Ok(IOResult::Done(())) => self.statement = None,
+                Err(error) => {
+                    self.statement = None;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(IOResult::Done(true))
     }
 }
 

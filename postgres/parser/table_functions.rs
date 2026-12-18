@@ -16,6 +16,12 @@ pub struct TableFunction {
 pub fn table_function(prosrc: &str) -> Option<TableFunction> {
     let (module, columns): (_, &'static [_]) = match prosrc {
         "pg_partition_ancestors" => ("pg_partition_ancestors", &["relid"]),
+        // The module name is not the name of the function, so that
+        // `FROM pg_get_sequence_data` without a call finds no relation.
+        "pg_get_sequence_data" => (
+            "__turso_internal_pg_get_sequence_data",
+            &["last_value", "is_called"],
+        ),
         _ => return None,
     };
     Some(TableFunction { module, columns })
