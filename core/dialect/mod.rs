@@ -936,6 +936,20 @@ pub trait Dialect: Send + Sync + 'static {
     /// DEFAULT, and rejects a NULL key.
     fn generates_integer_primary_keys(&self) -> bool;
 
+    /// The triggers on table `table` of `namespace`, in the database of
+    /// `schema`. Core filters them by time and event, orders them and fires
+    /// them. Each call gives the same `Arc` for a trigger, because the cache
+    /// of compiled bodies and the check of recursion compare the pointers.
+    /// Code that reads the commands of trigger bodies does not call this
+    /// method, for example ALTER TABLE and the AUTOINCREMENT check of INSERT.
+    /// It reads the triggers of `sqlite_schema` from the schema.
+    fn table_triggers(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &str,
+    ) -> Vec<Arc<Trigger>>;
+
     /// Whether the triggers that a statement fires at the same time run in
     /// the order of their names.
     ///

@@ -3346,7 +3346,8 @@ impl Schema {
         }
     }
 
-    pub(crate) fn get_triggers_for_table(
+    /// The triggers of `sqlite_schema` on table `table_name` of `namespace`.
+    pub fn get_triggers_for_table(
         &self,
         namespace: NamespaceId,
         table_name: &str,

@@ -32,6 +32,18 @@ impl Dialect for DialectThatCannotParse {
         false
     }
 
+    fn table_triggers(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &str,
+    ) -> Vec<Arc<Trigger>> {
+        schema
+            .get_triggers_for_table(namespace, table)
+            .cloned()
+            .collect()
+    }
+
     fn role_has_namespace_privilege(
         &self,
         _schema: &Schema,
