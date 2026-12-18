@@ -855,8 +855,7 @@ pub(super) fn triggers_of_view(
     // object of the temp database if it has one, else this view if the name
     // finds it.
     let finds_this_view = |schema: &Schema| {
-        let has_temp_object = schema.get_table(NamespaceId::ROOT, view_name).is_some()
-            || schema.get_view(NamespaceId::ROOT, view_name).is_some();
+        let has_temp_object = super::trigger_exec::has_temp_object(schema, view_name);
         if database_id == crate::TEMP_DB_ID {
             return has_temp_object;
         }

@@ -624,8 +624,7 @@ fn emit_delete_temp_triggers_on_table(
     //     shadow table of the same name (in which case the
     //     unqualified reference resolves to main).
     let temp_has_shadow = resolver.with_schema(crate::TEMP_DB_ID, |s| {
-        s.get_table(NamespaceId::ROOT, table_name).is_some()
-            || s.get_view(NamespaceId::ROOT, table_name).is_some()
+        crate::translate::trigger_exec::has_temp_object(s, table_name)
     });
     let trigger_names_to_drop: Vec<String> = resolver.with_schema(crate::TEMP_DB_ID, |s| {
         s.get_triggers_for_table(NamespaceId::ROOT, table_name)
