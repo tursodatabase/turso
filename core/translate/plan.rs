@@ -535,7 +535,6 @@ pub enum SubqueryEvalPhase {
     RowOutput,
     GroupedOutput,
     UngroupedAggregateOutput,
-    WindowOutput,
     PreWrite,
     PostWriteReturning,
 }
@@ -2465,17 +2464,6 @@ impl TableReferences {
                     .find(|t| t.internal_id == internal_id)
                     .map(|t| (true, &t.table))
             })
-    }
-
-    /// Returns an immutable reference to the [OuterQueryReference] with the given identifier,
-    /// where identifier is either the literal name of the table or an alias.
-    pub fn find_outer_query_ref_by_identifier(
-        &self,
-        identifier: &str,
-    ) -> Option<&OuterQueryReference> {
-        self.outer_query_refs
-            .iter()
-            .find(|t| t.identifier == identifier)
     }
 
     /// Returns `(internal_id, &Table)` for the table with the given identifier.
