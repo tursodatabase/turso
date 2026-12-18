@@ -411,6 +411,11 @@ impl YieldPointMarker for BTreeWriteYieldPoint {
 /// pages.
 const OVERFLOW_READ_MAX_RESERVE: usize = 16 * 1024 * 1024;
 
+/// The room of a new record buffer of a cursor, which holds the record that
+/// the cursor reads. Most rows are smaller than this, while a page is
+/// usually 4096 bytes. A cursor that reads a larger record grows its buffer.
+const NEW_RECORD_BUF_CAPACITY: usize = 256;
+
 struct ReadPayloadOverflow {
     payload: crate::alloc::Vec<u8>,
     next_page: u32,
@@ -6583,18 +6588,19 @@ impl BTreeCursor {
         Ok(self.reusable_immutable_record.as_mut())
     }
 
+    /// Gives the cursor a record buffer: one that a closed cursor of the pager
+    /// left, or else a new one with room for [NEW_RECORD_BUF_CAPACITY] bytes.
+    /// A larger record grows the buffer, and the buffer keeps its size when a
+    /// later cursor of the pager takes it.
     #[cold]
     #[inline(never)]
     fn allocate_reusable_record(&mut self) -> Result<()> {
         let record = match self.pager.cursors().take_record_buf() {
             Some(buf) => ImmutableRecord::from_buf(buf),
-            None => {
-                let page_size = self.pager.get_page_size_unchecked().get();
-                crate::with_btree_allocation_site!(
-                    RecordPayload,
-                    ImmutableRecord::new(page_size as usize)
-                )?
-            }
+            None => crate::with_btree_allocation_site!(
+                RecordPayload,
+                ImmutableRecord::new(NEW_RECORD_BUF_CAPACITY)
+            )?,
         };
         self.reusable_immutable_record.replace(record);
         Ok(())
