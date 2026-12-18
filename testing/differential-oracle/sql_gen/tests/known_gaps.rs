@@ -771,7 +771,7 @@ fn no_or_replace_in_trigger_bodies_while_the_gap_is_avoided() {
 
 #[test]
 fn no_change_counters_are_read_in_mvcc_runs_while_the_gap_is_avoided() {
-    let gap = KnownGap::MvccCountsCreateTableAsChange;
+    let gap = KnownGap::MvccSwitchCountsAsChange;
     let counters = |avoided| {
         let policy = Policy {
             avoided_gaps: avoided,

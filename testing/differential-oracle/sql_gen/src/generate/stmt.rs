@@ -94,9 +94,9 @@ fn build_stmt_candidates<C: Capabilities>(
 
 /// Whether every statement of `kind` shows a known gap that `policy`
 /// avoids: in MVCC runs the change counters differ
-/// ([`KnownGap::MvccCountsCreateTableAsChange`]).
+/// ([`KnownGap::MvccSwitchCountsAsChange`]).
 fn shows_avoided_gap(kind: StmtKind, policy: &Policy) -> bool {
-    kind == StmtKind::ChangeCounters && policy.avoids(KnownGap::MvccCountsCreateTableAsChange)
+    kind == StmtKind::ChangeCounters && policy.avoids(KnownGap::MvccSwitchCountsAsChange)
 }
 
 /// Collect statement kinds allowed by the capability type parameter.
