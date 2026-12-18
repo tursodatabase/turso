@@ -1060,34 +1060,13 @@ fn pg_bytes_to_value(
         return read(connection, text).map_err(|error| pg_error(error.into()));
     }
 
-    match *pg_type {
-        Type::UNKNOWN => Ok(unknown_parameter_value(text)),
-        // TEXT, VARCHAR, and all other types → text
-        _ => Ok(Value::from_text(text.to_owned())),
-    }
-}
-
-/// FIXME(pg-catalog): PostgreSQL resolves an unknown-type parameter from its context, as an operand of an operator or a function or as a target column. A typed expression tree replaces this guess.
-/// The value of a parameter sent without a type. A text that is exactly how a
-/// number is written is bound as that number, so comparisons with COUNT, SUM
-/// and the like work, and `true`, `t`, `false` and `f` as 1 and 0. Any other
-/// text is kept: reading `007`, `1.50`, `1e3` or `inf` as a number would
-/// change what a text column stores.
-fn unknown_parameter_value(text: &str) -> Value {
-    if let Ok(integer) = text.parse::<i64>() {
-        if integer.to_string() == text {
-            return Value::from_i64(integer);
-        }
-    } else if let Ok(float) = text.parse::<f64>() {
-        if float.is_finite() && format!("{float:?}") == text {
-            return Value::from_f64(float);
-        }
-    } else if text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("t") {
-        return Value::from_i64(1);
-    } else if text.eq_ignore_ascii_case("false") || text.eq_ignore_ascii_case("f") {
-        return Value::from_i64(0);
-    }
-    Value::from_text(text.to_owned())
+    // A parameter of unknown type, and of a type with no input function here,
+    // keeps its text, as PostgreSQL's unknown type does. The statement casts
+    // it to the type that its place gives it: the column it is written to,
+    // the other operand of an operator, the other values of an IN list, a
+    // CASE or a COALESCE, the argument type of a function, or boolean where
+    // a condition is tested.
+    Ok(Value::from_text(text.to_owned()))
 }
 
 fn encode_value(
@@ -1915,11 +1894,10 @@ mod tests {
         );
     }
 
-    /// Known gap: PostgreSQL stores the text 'true' of an untyped parameter in
-    /// a jsonb column as the JSON value true. tursopg binds it as a boolean,
-    /// which the column stores as the number 1.
+    /// PostgreSQL stores the text 'true' of an untyped parameter in a jsonb
+    /// column as the JSON value true.
     #[test]
-    fn untyped_parameter_true_in_jsonb_is_a_known_gap() {
+    fn untyped_parameter_true_in_jsonb_is_json_true() {
         let conn = memory_connection();
         conn.execute("CREATE TABLE w (j jsonb)").unwrap();
         let mut portal = Portal::<String>::default();
@@ -1934,36 +1912,25 @@ mod tests {
         stmt.run_collect_rows().unwrap();
         let mut stmt = conn.prepare("SELECT j::text FROM w").unwrap();
         let rows = stmt.run_collect_rows().unwrap();
-        assert_eq!(rows, [[Value::from_text("1")]]);
+        assert_eq!(rows, [[Value::from_text("true")]]);
     }
 
-    /// An untyped parameter whose text is not exactly how a number is written
-    /// keeps its text in a text column, and is read as the number next to a
-    /// number operand or column.
+    /// An untyped parameter keeps its text in a text column, whatever the
+    /// text looks like.
     #[test]
-    fn untyped_parameter_keeps_a_text_that_a_number_would_change() {
+    fn untyped_parameter_keeps_its_text_in_a_text_column() {
         let conn = memory_connection();
-        conn.execute("CREATE TABLE w (id int PRIMARY KEY, s text, n int, b boolean)")
+        conn.execute("CREATE TABLE w (id int PRIMARY KEY, s text)")
             .unwrap();
-        let bind = |sql: &str, texts: &[&str]| {
-            let mut portal = Portal::<String>::default();
-            portal.statement = Arc::new(StoredStatement::new(
-                String::new(),
-                String::new(),
-                vec![None; texts.len()],
-            ));
-            portal.parameters = texts
-                .iter()
-                .map(|text| Some(text.as_bytes().to_vec().into()))
-                .collect();
-            let mut stmt = conn.prepare(sql).unwrap();
-            bind_portal_parameters(&mut stmt, &portal).unwrap();
-            stmt.run_collect_rows().unwrap()
-        };
         let kept = [
             "007",
+            "10",
+            "true",
+            "f",
             "1.50",
             "1e3",
+            "1e16",
+            "1e-5",
             "+5",
             "-0",
             ".5",
@@ -1973,65 +1940,113 @@ mod tests {
         ];
         for (id, text) in kept.iter().enumerate() {
             let id = id.to_string();
-            let rows = bind(
+            let rows = run_with_untyped_parameters(
+                &conn,
                 "INSERT INTO w (id, s) VALUES ($1, $2) RETURNING s",
                 &[&id, text],
             );
             assert_eq!(rows, [[Value::from_text(text.to_string())]], "{text}");
         }
-        let rows = bind("SELECT count(*) FROM w WHERE s = $1", &["007"]);
+        let rows =
+            run_with_untyped_parameters(&conn, "SELECT count(*) FROM w WHERE s = $1", &["007"]);
         assert_eq!(rows, [[Value::from_i64(1)]]);
-
-        bind(
-            "INSERT INTO w (id, n, b) VALUES ($1, $2, $3)",
-            &["100", "007", "true"],
+        let rows = run_with_untyped_parameters(
+            &conn,
+            "SELECT count(*) FROM w WHERE s IN ($1, $2)",
+            &["007", "true"],
         );
-        let rows = bind("SELECT n FROM w WHERE n = $1 AND b = $2", &["07", "true"]);
-        assert_eq!(rows, [[Value::from_i64(7)]]);
-        let rows = bind("SELECT $1 + 1", &["02"]);
-        assert_eq!(rows, [[Value::from_i64(3)]]);
+        assert_eq!(rows, [[Value::from_i64(2)]]);
     }
 
-    /// An untyped parameter whose text is exactly how a number or a boolean
-    /// is written is that number in a place that gives it no type.
+    /// An untyped parameter is read as the type that its place gives it: the
+    /// other operand of an operator, the other values of an IN list, a CASE,
+    /// a COALESCE, a VALUES or a UNION, the element of an array, the argument
+    /// of a function, and boolean where a condition is tested.
     #[test]
-    fn untyped_parameter_that_is_written_as_a_number_is_a_number() {
+    fn untyped_parameter_is_read_as_the_type_of_its_place() {
         let conn = memory_connection();
-        conn.execute("CREATE TABLE w (id int PRIMARY KEY, a int[])")
+        conn.execute("CREATE TABLE w (id int PRIMARY KEY, n int, b boolean, a int[])")
             .unwrap();
-        conn.execute("INSERT INTO w VALUES (1, '{1,10}')").unwrap();
-        let bind = |sql: &str, texts: &[&str]| {
-            let mut portal = Portal::<String>::default();
-            portal.statement = Arc::new(StoredStatement::new(
-                String::new(),
-                String::new(),
-                vec![None; texts.len()],
-            ));
-            portal.parameters = texts
-                .iter()
-                .map(|text| Some(text.as_bytes().to_vec().into()))
-                .collect();
-            let mut stmt = conn.prepare(sql).unwrap();
-            bind_portal_parameters(&mut stmt, &portal).unwrap();
-            stmt.run_collect_rows().unwrap()
-        };
-        let yes = [[Value::from_i64(1)]];
-        for (sql, texts) in [
-            ("SELECT coalesce(NULL::int, $1) = 10", &["10"][..]),
-            ("SELECT CASE WHEN false THEN 1 ELSE $1 END = 10", &["10"]),
-            ("SELECT max(x) = 10 FROM (VALUES (10), ($1)) v(x)", &["7"]),
-            ("SELECT greatest(10, $1) = 10", &["7"]),
-            ("SELECT $1 IN (1, 10)", &["10"]),
-            ("SELECT 2 IN ($1, $2)", &["1", "2"]),
-            ("SELECT $1 = ANY(a) FROM w", &["10"]),
-            ("SELECT array_position(a, $1) = 2 FROM w", &["10"]),
-            ("SELECT array_length(a, $1) = 2 FROM w", &["1"]),
-            ("SELECT count(*) > $1 FROM w", &["0"]),
-            ("SELECT NOT $1", &["false"]),
-            ("SELECT count(*) = 1 FROM w WHERE $1", &["true"]),
-        ] {
-            assert_eq!(bind(sql, texts), yes, "{sql}");
+        conn.execute("INSERT INTO w VALUES (1, 5, true, '{1,10}')")
+            .unwrap();
+        let integer = |n: i64| vec![vec![Value::from_i64(n)]];
+        let cases: &[(&str, &[&str], i64)] = &[
+            ("SELECT count(*) FROM w WHERE n = $1", &["05"], 1),
+            ("SELECT count(*) FROM w WHERE b = $1", &["true"], 1),
+            ("SELECT count(*) > $1 FROM w", &["00"], 1),
+            ("SELECT $1 + 1", &["02"], 3),
+            ("SELECT n BETWEEN $1 AND $2 FROM w", &["01", "09"], 1),
+            (
+                "SELECT id FROM w ORDER BY id LIMIT $1 OFFSET $2",
+                &["01", "00"],
+                1,
+            ),
+            ("SELECT $1 IN (1, 10)", &["010"], 1),
+            ("SELECT 2 IN ($1, $2)", &["01", "02"], 1),
+            ("SELECT n IN ($1, $2) FROM w", &["05", "9"], 1),
+            ("SELECT coalesce(NULL::int, $1) = 10", &["010"], 1),
+            ("SELECT coalesce(n, $1) = 5 FROM w", &["010"], 1),
+            (
+                "SELECT CASE WHEN false THEN 1 ELSE $1 END = 10",
+                &["010"],
+                1,
+            ),
+            ("SELECT nullif($1, 10) IS NULL", &["010"], 1),
+            ("SELECT greatest(10, $1)", &["007"], 10),
+            ("SELECT least(10, $1)", &["007"], 7),
+            ("SELECT max(x) FROM (VALUES (10), ($1)) v(x)", &["07"], 10),
+            (
+                "SELECT x FROM (SELECT 10 AS x UNION SELECT $1) u ORDER BY x LIMIT 1",
+                &["07"],
+                7,
+            ),
+            ("SELECT $1 = ANY(a) FROM w", &["010"], 1),
+            ("SELECT $1 <> ALL(a) FROM w", &["010"], 0),
+            ("SELECT array_position(a, $1) FROM w", &["010"], 2),
+            ("SELECT array_length(a, $1) FROM w", &["01"], 2),
+            (
+                "SELECT array_length(array_remove(a, $1), 1) FROM w",
+                &["010"],
+                1,
+            ),
+            ("SELECT NOT $1", &["true"], 0),
+            ("SELECT count(*) FROM w WHERE $1", &["true"], 1),
+            ("SELECT count(*) FROM w WHERE b AND $1", &["true"], 1),
+            ("SELECT count(*) FROM w WHERE NOT $1 OR $2", &["t", "f"], 0),
+            ("SELECT count(*) FROM w GROUP BY id HAVING $1", &["true"], 1),
+            ("SELECT CASE WHEN $1 THEN 1 ELSE 2 END", &["true"], 1),
+            ("SELECT CASE WHEN $1 THEN 1 ELSE 2 END", &["false"], 2),
+            ("UPDATE w SET n = n WHERE $1 RETURNING id", &["true"], 1),
+        ];
+        for (sql, texts, expected) in cases {
+            assert_eq!(
+                run_with_untyped_parameters(&conn, sql, texts),
+                integer(*expected),
+                "{sql} {texts:?}"
+            );
         }
+    }
+
+    /// Runs `sql` with `texts` bound as the parameters that a client sends
+    /// without a type.
+    fn run_with_untyped_parameters(
+        conn: &PgConnection,
+        sql: &str,
+        texts: &[&str],
+    ) -> Vec<Vec<Value>> {
+        let mut portal = Portal::<String>::default();
+        portal.statement = Arc::new(StoredStatement::new(
+            String::new(),
+            String::new(),
+            vec![None; texts.len()],
+        ));
+        portal.parameters = texts
+            .iter()
+            .map(|text| Some(text.as_bytes().to_vec().into()))
+            .collect();
+        let mut stmt = conn.prepare(sql).unwrap();
+        bind_portal_parameters(&mut stmt, &portal).unwrap();
+        stmt.run_collect_rows().unwrap()
     }
 
     /// PostgreSQL reads the text '20240101' of an untyped parameter compared
@@ -2842,18 +2857,10 @@ mod tests {
     }
 
     #[test]
-    fn untyped_parameter_is_a_number_only_when_written_as_one() {
-        let value = |text: &str| pg_bytes_to_value(text.as_bytes(), &Type::UNKNOWN, None).unwrap();
-        assert_eq!(value("42"), Value::from_i64(42));
-        assert_eq!(value("-7"), Value::from_i64(-7));
-        assert_eq!(value("3.25"), Value::from_f64(3.25));
-        assert_eq!(value("1.0"), Value::from_f64(1.0));
-        assert_eq!(value("true"), Value::from_i64(1));
-        assert_eq!(value("f"), Value::from_i64(0));
-        for text in [
-            "007", "1.50", "1e3", "+5", "-0", ".5", "inf", "NaN", "hello",
-        ] {
-            assert_eq!(value(text), Value::from_text(text.to_owned()), "{text}");
+    fn untyped_parameter_keeps_its_text() {
+        for text in ["42", "3.25", "007", "1e16", "true", "f", "hello"] {
+            let val = pg_bytes_to_value(text.as_bytes(), &Type::UNKNOWN, None).unwrap();
+            assert_eq!(val, Value::from_text(text.to_owned()), "{text}");
         }
     }
 

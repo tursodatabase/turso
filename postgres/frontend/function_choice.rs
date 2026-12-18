@@ -188,10 +188,21 @@ pub(crate) fn choose_function(
                 &name
             };
             refuse_untyped_next_to_enum(what, &args[..args.len().min(2)], false)?;
-            match untyped_array_of_the_value(&name, &args) {
+            match untyped_array_of_the_value(&name, &args)
+                .or_else(|| parameter_as_the_element(&name, &args))
+            {
                 Some(choice) => choice,
                 None => FunctionChoice::LeftToTheEngine,
             }
+        }
+        "array_length" | "array_lower" | "array_upper"
+            if matches!(args.get(1), Some(OperandType::Untyped)) =>
+        {
+            FunctionChoice::Chosen(ChosenFunction {
+                function: None,
+                cast_args: vec![None, Some(type_named("int4"))],
+                cast_result: None,
+            })
         }
         "sum" | "avg"
             if matches!(
@@ -287,6 +298,45 @@ fn untyped_array_of_the_value(name: &str, args: &[OperandType]) -> Option<Functi
     Some(FunctionChoice::Chosen(ChosenFunction {
         function: None,
         cast_args: vec![Some(array), None],
+        cast_result: None,
+    }))
+}
+
+/// FIXME(pg-catalog): The rows of pg_proc give these arguments the type `anycompatible` next to an `anycompatiblearray`. The rows decide this once the calls are resolved through them.
+/// The choice of a call that takes an array and one value of its element
+/// type, when the value is a parameter: the parameter holds the text it was
+/// sent as, and is cast to the element type. This covers `$1 = ANY(array)`,
+/// which the translator writes as `array_contains(array, $1)`.
+fn parameter_as_the_element(name: &str, args: &[OperandType]) -> Option<FunctionChoice> {
+    let (array, value) = match name {
+        "array_prepend" => (1, 0),
+        "array_contains" | "array_position" | "array_remove" | "array_append" => (0, 1),
+        _ => return None,
+    };
+    if !matches!(args.get(value)?, OperandType::Untyped) {
+        return None;
+    }
+    let element = match args.get(array)? {
+        OperandType::Registered(ty) if ty.array_dimensions == 1 => ast::Type {
+            name: ty.name.clone(),
+            size: ty.size.clone(),
+            array_dimensions: 0,
+        },
+        OperandType::Engine {
+            ty: turso_core::dialect::EngineType::Integer,
+            array_dimensions: 1,
+        } => type_named("int8"),
+        OperandType::Engine {
+            ty: turso_core::dialect::EngineType::Real,
+            array_dimensions: 1,
+        } => type_named("float8"),
+        _ => return None,
+    };
+    let mut cast_args = vec![None; args.len()];
+    cast_args[value] = Some(element);
+    Some(FunctionChoice::Chosen(ChosenFunction {
+        function: None,
+        cast_args,
         cast_result: None,
     }))
 }
@@ -749,7 +799,7 @@ fn common_type_choice(name: &str, args: Vec<OperandType>) -> Result<FunctionChoi
     let casts_to_common = |arg: &OperandType| match common {
         "float4" | "float8" => matches!(registered_number(arg), Some("numeric")),
         _ => {
-            matches!(arg, OperandType::StringLiteral(_))
+            matches!(arg, OperandType::StringLiteral(_) | OperandType::Untyped)
                 || crate::operators::is_string_operand(arg)
                 || matches!(arg, OperandType::Registered(ty)
                     if ty.array_dimensions == 0 && !ty.name.eq_ignore_ascii_case(common))
