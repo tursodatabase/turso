@@ -22,6 +22,8 @@
 //! | `_RETURN` rule of a view | the view | `i` |
 //! | `_RETURN` rule of a view | each relation that the view reads | `n` |
 //! | sequence that a column owns | the column | `a`, or `i` for an identity column |
+//! | trigger | its function | `n` |
+//! | trigger | its table | `a` |
 //!
 //! The load of the schema state reads only the rows of the owned sequences,
 //! and gives each sequence its owner (see [`SequenceOwner`]).
@@ -39,8 +41,8 @@ use turso_core::{
     BranchOffset, CmpInsFlags, CollationSeq, Insn, LimboError, Numeric, ProgramBuilder, Result,
     Value,
 };
-use turso_pg_catalog::{CatalogTable, PgAttrdef, PgConstraint, PgDepend, PgRewrite};
-use turso_pg_parser::translator::{PG_CLASS_OID, PG_NAMESPACE_OID};
+use turso_pg_catalog::{CatalogTable, PgAttrdef, PgConstraint, PgDepend, PgRewrite, PgTrigger};
+use turso_pg_parser::translator::{PG_CLASS_OID, PG_NAMESPACE_OID, PG_PROC_OID};
 
 use crate::catalog_table::catalog;
 use crate::catalog_writer::{CatalogWriter, Duplicates};
@@ -129,6 +131,14 @@ impl ObjectAddress {
 
     pub(crate) fn namespace(oid: i64) -> Self {
         Self::whole(PG_NAMESPACE_OID, Oid::Value(oid))
+    }
+
+    pub(crate) fn function(oid: i64) -> Self {
+        Self::whole(PG_PROC_OID, Oid::Value(oid))
+    }
+
+    pub(crate) fn trigger(oid: Oid) -> Self {
+        Self::whole(i64::from(PgTrigger::OID), oid)
     }
 }
 

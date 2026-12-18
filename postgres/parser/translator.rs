@@ -11775,6 +11775,8 @@ pub enum FrontendStmt {
     DropRelations(PgDropRelationsStmt),
     CreateFunction(Box<PgCreateFunctionStmt>),
     DropFunction(PgDropFunctionStmt),
+    CreateTrigger(crate::triggers::PgCreateTriggerStmt),
+    DropTrigger(crate::triggers::PgDropTriggerStmt),
     Truncate(PgTruncateStmt),
     RefreshMatview(PgRefreshMatviewStmt),
     CommentOn(PgCommentOnStmt),
@@ -11823,6 +11825,12 @@ pub fn frontend_stmt(
     }
     if let Some(stmt) = try_extract_drop_function(parse_result)? {
         return Ok(Some(FrontendStmt::DropFunction(stmt)));
+    }
+    if let Some(stmt) = crate::triggers::try_extract_create_trigger(parse_result)? {
+        return Ok(Some(FrontendStmt::CreateTrigger(stmt)));
+    }
+    if let Some(stmt) = crate::triggers::try_extract_drop_trigger(parse_result)? {
+        return Ok(Some(FrontendStmt::DropTrigger(stmt)));
     }
     if let Some(stmt) = try_extract_drop_relations(parse_result) {
         return Ok(Some(FrontendStmt::DropRelations(stmt)));
@@ -13292,6 +13300,8 @@ mod tests {
                 FrontendStmt::DropRelations(_) => "drop relations",
                 FrontendStmt::CreateFunction(_) => "create function",
                 FrontendStmt::DropFunction(_) => "drop function",
+                FrontendStmt::CreateTrigger(_) => "create trigger",
+                FrontendStmt::DropTrigger(_) => "drop trigger",
                 FrontendStmt::Truncate(_) => "truncate",
                 FrontendStmt::RefreshMatview(_) => "refresh matview",
                 FrontendStmt::CommentOn(_) => "comment on",
@@ -13319,6 +13329,11 @@ mod tests {
                 "create function",
             ),
             ("DROP FUNCTION IF EXISTS app.f(int)", "drop function"),
+            (
+                "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE PROCEDURE f('a')",
+                "create trigger",
+            ),
+            ("DROP TRIGGER IF EXISTS tr ON app.t CASCADE", "drop trigger"),
             ("TRUNCATE a, b", "truncate"),
             ("REFRESH MATERIALIZED VIEW mv", "refresh matview"),
             ("COMMENT ON TABLE t IS 'x'", "comment on"),
