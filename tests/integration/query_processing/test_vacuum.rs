@@ -413,6 +413,131 @@ fn test_auto_vacuum_pragma_on_temp_database_leaves_main_unchanged() -> anyhow::R
     Ok(())
 }
 
+/// A connection opened while the file is empty must use the auto-vacuum mode
+/// that another connection sets later. With a stale NONE, the second
+/// connection put table pages on the second pointer-map page, and the next
+/// root page written to the pointer map overwrote part of one of them. The
+/// page checksums of `--all-features` reserve bytes at the end of each page,
+/// which moves the pointer-map pages, as in SQLite.
+#[test]
+fn test_auto_vacuum_mode_set_by_another_connection_applies_to_inserts() -> anyhow::Result<()> {
+    let opts = DatabaseOpts::new().with_autovacuum(true);
+    let tmp_db = TempDatabase::builder().with_opts(opts).build();
+    let first = tmp_db.connect_limbo();
+    let second = tmp_db.connect_limbo();
+
+    first.execute("PRAGMA auto_vacuum = FULL")?;
+    first.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB)")?;
+    assert_eq!(scalar_i64(&first, "PRAGMA auto_vacuum"), 1);
+    assert_eq!(scalar_i64(&second, "PRAGMA auto_vacuum"), 1);
+
+    second.execute("INSERT INTO t(v) SELECT randomblob(3000) FROM generate_series(1, 900)")?;
+    second.execute("CREATE TABLE u(x)")?;
+    drop(first);
+    drop(second);
+
+    let ptrmap_errors = sqlite_ptrmap_errors(&tmp_db.path)?;
+    assert!(ptrmap_errors.is_empty(), "{ptrmap_errors:?}");
+    Ok(())
+}
+
+/// An INCREMENTAL database also has pointer-map pages, so growing the file
+/// must skip them as in FULL mode. Turso cannot create tables in INCREMENTAL
+/// mode yet, so SQLite creates the file.
+#[test]
+fn test_auto_vacuum_incremental_inserts_skip_pointer_map_pages() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("incremental.db");
+    {
+        let sqlite_conn = SqliteConnection::open(&path)?;
+        sqlite_conn.execute_batch(
+            "PRAGMA auto_vacuum = INCREMENTAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB);",
+        )?;
+    }
+    let opts = DatabaseOpts::new().with_autovacuum(true);
+    let tmp_db = TempDatabase::new_with_existent_with_opts(&path, opts);
+    let conn = tmp_db.connect_limbo();
+    assert_eq!(scalar_i64(&conn, "PRAGMA auto_vacuum"), 2);
+    conn.execute("INSERT INTO t(v) SELECT randomblob(3000) FROM generate_series(1, 900)")?;
+    drop(conn);
+
+    let ptrmap_errors = sqlite_ptrmap_errors(&path)?;
+    assert!(ptrmap_errors.is_empty(), "{ptrmap_errors:?}");
+    Ok(())
+}
+
+/// Runs SQLite's integrity_check on `path` and returns the errors of a b-tree
+/// page on a pointer-map page. SQLite also reports missing pointer-map entries
+/// for non-root pages, which Turso does not write yet, so those are left out.
+fn sqlite_ptrmap_errors(path: &Path) -> anyhow::Result<Vec<String>> {
+    let sqlite_conn = SqliteConnection::open(path)?;
+    let mut stmt = sqlite_conn.prepare("PRAGMA integrity_check(100000)")?;
+    let errors = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(errors
+        .iter()
+        .flat_map(|e| e.lines())
+        .map(str::to_string)
+        .filter(|e| e.contains("Bad ptr map entry") || e.contains("pointer map referenced"))
+        .collect())
+}
+
+/// VACUUM and integrity_check on a connection opened while the file was empty
+/// must use the auto-vacuum mode that another connection set later.
+#[test]
+fn test_auto_vacuum_mode_set_by_another_connection_applies_to_vacuum() -> anyhow::Result<()> {
+    let opts = DatabaseOpts::new().with_autovacuum(true);
+
+    let tmp_db = TempDatabase::builder().with_opts(opts).build();
+    let first = tmp_db.connect_limbo();
+    let second = tmp_db.connect_limbo();
+    first.execute("PRAGMA auto_vacuum = FULL")?;
+    first.execute("CREATE TABLE t(x)")?;
+    first.execute("INSERT INTO t VALUES (1), (2), (3)")?;
+    // Page 2 is a pointer-map page, which no b-tree uses.
+    assert_eq!(run_integrity_check(&second), "ok");
+    let dest_dir = TempDir::new()?;
+    let dest_path = dest_dir.path().join("vacuum-into-autovacuum.db");
+    second.execute(format!("VACUUM INTO '{}'", dest_path.to_str().unwrap()))?;
+    let dest_db = TempDatabase::new_with_existent_with_opts(&dest_path, opts);
+    assert_eq!(
+        scalar_i64(&dest_db.connect_limbo(), "PRAGMA auto_vacuum"),
+        1
+    );
+    second.execute("VACUUM")?;
+    let third = tmp_db.connect_limbo();
+    assert_eq!(scalar_i64(&third, "PRAGMA auto_vacuum"), 1);
+    assert_eq!(run_integrity_check(&third), "ok");
+
+    let tmp_db = TempDatabase::builder().with_opts(opts).build();
+    let first = tmp_db.connect_limbo();
+    let second = tmp_db.connect_limbo();
+    first.execute("PRAGMA auto_vacuum = INCREMENTAL")?;
+    // Turso cannot create tables in an incremental database, so write page 1
+    // with another statement.
+    first.execute("PRAGMA user_version = 1")?;
+    let err = second.execute("VACUUM").unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Incremental auto-vacuum is not supported"),
+        "{err}"
+    );
+    let err = second
+        .execute(format!(
+            "VACUUM INTO '{}'",
+            dest_dir.path().join("incremental.db").to_str().unwrap()
+        ))
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Incremental auto-vacuum is not supported"),
+        "{err}"
+    );
+    assert_eq!(scalar_i64(&first, "PRAGMA auto_vacuum"), 2);
+    Ok(())
+}
+
 fn assert_plain_vacuum_preserves_autovacuum_mode(
     pragma_value: &str,
     expected_mode: i64,
