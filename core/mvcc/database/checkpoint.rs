@@ -3901,7 +3901,7 @@ enum BuildLocalSchemaViewState {
     Done,
 }
 
-pub struct BuildLocalSchemaViewStateMachine<
+struct BuildLocalSchemaViewStateMachine<
     Clock: LogicalClock,
     A: ConcurrentAllocator = TursoAllocator,
 > {
