@@ -2296,7 +2296,7 @@ impl Schema {
     /// column whose type is a custom type of a STRICT table.
     pub fn column_has_custom_type(&self, column: &Column, is_strict: bool) -> bool {
         // Typed columns are not custom types. The typer converts their values.
-        column.is_engine_array()
+        column.is_array()
             || (column.value_type().is_none()
                 && self.get_type_def(&column.ty_str, is_strict).is_some())
     }
@@ -2307,7 +2307,7 @@ impl Schema {
             // The typer reads and writes the values of a typed column.
             return false;
         }
-        column.is_engine_array()
+        column.is_array()
             || self
                 .resolve_type(&column.ty_str, is_strict)
                 .ok()
@@ -4670,7 +4670,7 @@ impl Schema {
             if let Some(column) = btree
                 .columns
                 .iter()
-                .find(|column| column.is_engine_array() || !is_builtin_strict_type(&column.ty_str))
+                .find(|column| column.is_array() || !is_builtin_strict_type(&column.ty_str))
             {
                 return Err(LimboError::ParseError(format!(
                     "column {}.{} has a custom type. {CUSTOM_TYPES_REMOVED_ADVICE}",
@@ -6702,7 +6702,7 @@ impl BTreeTable {
             if only_columns.is_some_and(|only| !only.get(i)) {
                 col.ty_str = "ANY".to_string();
                 col.override_affinity(Affinity::Blob);
-            } else if col.is_engine_array() {
+            } else if col.is_array() {
                 // Arrays are stored as record-format blobs.
                 col.ty_str = "BLOB".to_string();
                 col.override_affinity(Affinity::Blob);
@@ -6739,7 +6739,7 @@ impl BTreeTable {
                     continue;
                 }
             }
-            if col.is_engine_array() {
+            if col.is_array() {
                 // Pre-encode: user input can be text ('[1,2]') or blob (ARRAY[]),
                 // so accept ANY here; the encoder handles conversion.
                 col.ty_str = "ANY".to_string();
@@ -7114,7 +7114,7 @@ impl BTreeTable {
                     }
                     sql.push(')');
                 }
-                if column.is_array() {
+                if column.array_dimensions() > 0 {
                     sql.push_str("[]");
                 }
             }
@@ -9721,7 +9721,7 @@ impl Column {
             self.value_affinity = None;
             return Ok(());
         }
-        if self.is_engine_array() {
+        if self.is_array() {
             // Arrays are stored as record-format blobs regardless of element type.
             self.set_ty(Type::Blob);
             self.override_affinity(Affinity::Blob);
@@ -9808,19 +9808,14 @@ impl Column {
     pub fn set_hidden(&mut self, v: bool) {
         self.info.set_hidden(v)
     }
-    /// Whether the declared type is written as an array, such as `INTEGER[]`.
-    /// For what the column stores, use [Self::is_engine_array].
+    /// Whether the column stores core's own array format (a record blob from ArrayEncode).
+    /// False for a typed column: its dialect type says whether it is an array.
+    /// For the `[]` of the declared type, use [Self::array_dimensions].
     #[inline]
     pub fn is_array(&self) -> bool {
-        self.info.is_array()
-    }
-    /// Whether the column stores core's own array format (a record blob from ArrayEncode).
-    /// Never true for a typed column.
-    #[inline]
-    pub(crate) fn is_engine_array(&self) -> bool {
         self.info.is_array() && self.value_type.is_none()
     }
-    /// Number of array dimensions (0 = scalar, 1 = `[]`, 2 = `[][]`, etc.)
+    /// The number of `[]` in the declared type: 0 for a scalar, 2 for `int[][]`.
     #[inline]
     pub fn array_dimensions(&self) -> u32 {
         self.info.array_dimensions()

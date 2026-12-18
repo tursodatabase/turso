@@ -141,7 +141,7 @@ pub fn emit_stored_column(
             });
             match (unstored_default, custom_type) {
                 (Some(default_expr), Some(_)) => Some((table, column, default_expr)),
-                (Some(default_expr), None) if column.is_engine_array() => {
+                (Some(default_expr), None) if column.is_array() => {
                     Some((table, column, default_expr))
                 }
                 // A plain column's default is stored as written; without a
