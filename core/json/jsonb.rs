@@ -4278,6 +4278,46 @@ pub(super) fn plain_string_payload(element: &[u8]) -> Option<&[u8]> {
     (!payload.iter().any(|&byte| ESCAPED_IN_TEXT[byte as usize])).then_some(payload)
 }
 
+/// Whether the JSON text `text` can have more than `MAX_JSON_DEPTH` levels of
+/// arrays and objects. `text` is JSON text that a JSON function wrote, so each
+/// `[` and `{` that is not in a string starts an array or an object. If the
+/// result is true, the caller must parse `text` to get the correct result.
+pub(super) fn json_text_may_nest_too_deep(text: &[u8]) -> bool {
+    // Text with more levels than the limit has at least
+    // `MAX_JSON_DEPTH + 1` opening and closing brackets. Most text is shorter,
+    // so the loop below does not run for it.
+    if text.len() < 2 * (MAX_JSON_DEPTH + 1) {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &byte in text {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > MAX_JSON_DEPTH {
+                    return true;
+                }
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Whether the JSON text of the string `text` has an escape: `text` has a
 /// control character, a `"` or a `\`.
 pub(super) fn needs_escape(text: &[u8]) -> bool {

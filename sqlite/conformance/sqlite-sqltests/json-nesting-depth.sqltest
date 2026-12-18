@@ -112,3 +112,45 @@ test json-array-wraps-1000-deep-value {
 expect {
     2003|2003
 }
+
+# json_array(), json_object() and json_group_array() can return JSON text
+# nested 1001 levels deep. json() reads that text again like SQLite, so the
+# depth limit applies to it.
+test json-of-json-array-1001-deep-errors {
+    SELECT length(json(json_array(json(printf('%.1000c%.1000c', '[', ']')))));
+}
+expect error {
+    malformed JSON
+}
+
+test json-of-json-object-1001-deep-errors {
+    SELECT length(json(json_object('a', json(printf('%.1000c%.1000c', '[', ']')))));
+}
+expect error {
+    malformed JSON
+}
+
+test json-of-json-group-array-1001-deep-errors {
+    SELECT length(json(json_group_array(json(printf('%.1000c%.1000c', '[', ']')))));
+}
+expect error {
+    malformed JSON
+}
+
+test json-of-nested-json-array-1001-deep-errors {
+    SELECT length(json(json_array(json_array(json(printf('%.999c%.999c', '[', ']'))))));
+}
+expect error {
+    malformed JSON
+}
+
+test json-of-json-array-1000-deep {
+    SELECT
+        length(json(json_array(json(printf('%.999c%.999c', '[', ']'))))),
+        length(json(json_object('a', json(printf('%.999c0%.999c', '[', ']'))))),
+        length(json(json_array(json(printf('%.999c%.999c', '[', ']')), 'x"\' || printf('%.1500c', '[')))),
+        json(json_array(json('[1,"[[[[",{"a":"]]\"[["}]')));
+}
+expect {
+    2000|2005|3508|[[1,"[[[[",{"a":"]]\"[["}]]
+}
