@@ -913,8 +913,11 @@ pub struct BTreeCursor {
     going_upwards: bool,
     /// Information maintained across execution attempts when an operation yields due to I/O.
     state: CursorState,
-    /// State machine for balancing.
-    balance_state: BalanceState,
+    /// State machine for balancing. None until the first balance of the
+    /// cursor, because most cursors only read, and inline the state makes
+    /// each cursor about 300 bytes larger. The cursor then keeps it until it
+    /// is dropped, with the buffers that later balances reuse.
+    balance_state: Option<Box<BalanceState>>,
     /// Information maintained while freeing overflow pages. Maintained separately from cursor state since
     /// any method could require freeing overflow pages
     overflow_state: OverflowState,
@@ -1335,7 +1338,7 @@ impl BTreeCursor {
             null_flag: false,
             going_upwards: false,
             state: CursorState::None,
-            balance_state: BalanceState::default(),
+            balance_state: None,
             overflow_state: OverflowState::Start,
             stack: PageStack {
                 current_page: -1,
@@ -3409,7 +3412,7 @@ impl BTreeCursor {
 
                     if overflows {
                         *write_state = WriteState::Balancing;
-                        turso_assert!(matches!(self.balance_state.sub_state, BalanceSubState::Start), "no balancing operation should be in progress during insert", { "state": self.state, "sub_state": self.balance_state.sub_state });
+                        turso_assert!(Self::balance_is_idle(self.balance_state.as_deref()), "no balancing operation should be in progress during insert", { "state": self.state, "sub_state": self.balance_state.as_deref().map(|balance_state| &balance_state.sub_state) });
                         // If we balance, we must save the cursor position and seek to it later.
                         self.save_context(CursorContext::seek_eq_only(bkey));
                         inject_io_yield!(
@@ -3456,7 +3459,7 @@ impl BTreeCursor {
                     };
                     if overflows || underflows {
                         *write_state = WriteState::Balancing;
-                        turso_assert!(matches!(self.balance_state.sub_state, BalanceSubState::Start), "no balancing operation should be in progress during overwrite", { "state": self.state, "sub_state": self.balance_state.sub_state });
+                        turso_assert!(Self::balance_is_idle(self.balance_state.as_deref()), "no balancing operation should be in progress during overwrite", { "state": self.state, "sub_state": self.balance_state.as_deref().map(|balance_state| &balance_state.sub_state) });
                         // If we balance, we must save the cursor position and seek to it later.
                         self.save_context(CursorContext::seek_eq_only(bkey));
                     } else {
@@ -3569,6 +3572,15 @@ impl BTreeCursor {
         sorted && at_key
     }
 
+    /// Whether no balance is in progress, from the balance state of a cursor:
+    /// the cursor has no balance state, or its balance state is at the start.
+    /// The function takes the state and not the cursor, so that the caller can
+    /// borrow the other fields of the cursor at the same time.
+    fn balance_is_idle(balance_state: Option<&BalanceState>) -> bool {
+        balance_state
+            .is_none_or(|balance_state| matches!(balance_state.sub_state, BalanceSubState::Start))
+    }
+
     /// Balance a leaf page.
     /// Balancing is done when a page overflows.
     /// see e.g. https://en.wikipedia.org/wiki/B-tree
@@ -3584,15 +3596,18 @@ impl BTreeCursor {
     fn balance(&mut self, balance_ancestor_at_depth: Option<usize>) -> IOResultOr<()> {
         loop {
             let usable_space = self.usable_space();
-            let BalanceState {
-                sub_state,
-                balance_info,
-                ..
-            } = &mut self.balance_state;
+            // A cursor without a balance state is at the start. Most writes do not
+            // balance, so the state is made only when a page needs a balance.
+            let sub_state = self
+                .balance_state
+                .as_deref()
+                .map_or(&BalanceSubState::Start, |state| &state.sub_state);
             match sub_state {
                 BalanceSubState::Start => {
                     turso_assert!(
-                        balance_info.is_none(),
+                        self.balance_state
+                            .as_deref()
+                            .is_none_or(|state| state.balance_info.is_none()),
                         "BalanceInfo should be empty on start"
                     );
                     let current_page = self.stack.top_ref();
@@ -3621,21 +3636,23 @@ impl BTreeCursor {
                                 continue;
                             }
                             // Otherwise, we're done.
-                            *sub_state = BalanceSubState::Start;
                             return Ok(IOResult::Done(()));
                         }
                     }
-                    if !self.stack.has_parent() {
-                        *sub_state = BalanceSubState::BalanceRoot;
+                    let next_sub_state = if !self.stack.has_parent() {
+                        BalanceSubState::BalanceRoot
                     } else {
-                        *sub_state = BalanceSubState::Decide;
-                    }
+                        BalanceSubState::Decide
+                    };
+                    self.balance_state
+                        .get_or_insert_with(Box::default)
+                        .sub_state = next_sub_state;
                 }
                 BalanceSubState::BalanceRoot => {
                     return_if_io!(self.balance_root());
 
-                    let BalanceState { sub_state, .. } = &mut self.balance_state;
-                    *sub_state = BalanceSubState::Decide;
+                    Self::balance_in_progress(self.balance_state.as_deref_mut()).sub_state =
+                        BalanceSubState::Decide;
                 }
                 BalanceSubState::Decide => {
                     let cur_page = self.stack.top_ref();
@@ -3676,7 +3693,8 @@ impl BTreeCursor {
                         }
                     }
 
-                    let BalanceState { sub_state, .. } = &mut self.balance_state;
+                    let sub_state =
+                        &mut Self::balance_in_progress(self.balance_state.as_deref_mut()).sub_state;
                     if do_quick {
                         *sub_state = BalanceSubState::Quick;
                     } else {
@@ -3780,8 +3798,8 @@ impl BTreeCursor {
         // Continue balance from the parent page (inserting the new divider cell may have overflowed the parent)
         self.stack.pop();
 
-        let BalanceState { sub_state, .. } = &mut self.balance_state;
-        *sub_state = BalanceSubState::Start;
+        Self::balance_in_progress(self.balance_state.as_deref_mut()).sub_state =
+            BalanceSubState::Start;
         Ok(IOResult::Done(()))
     }
 
@@ -3796,7 +3814,7 @@ impl BTreeCursor {
                 reusable_divider_buffers,
                 reusable_cell_payloads,
                 sibling_load_group,
-            } = &mut self.balance_state;
+            } = Self::balance_in_progress(self.balance_state.as_deref_mut());
             tracing::debug!(?sub_state);
 
             match sub_state {
@@ -5117,6 +5135,14 @@ impl BTreeCursor {
                 }
             }
         }
+    }
+
+    /// The state of the balance in progress, from the balance state of a
+    /// cursor. The first step of a balance makes the state, so the steps after
+    /// it find it. The function takes the state and not the cursor, so that the
+    /// caller can borrow the other fields of the cursor at the same time.
+    fn balance_in_progress(balance_state: Option<&mut BalanceState>) -> &mut BalanceState {
+        balance_state.expect("a balance in progress has its state")
     }
 
     /// Validates that a divider cell was correctly inserted into the parent page
@@ -6920,10 +6946,12 @@ impl BTreeCursor {
         // If the cursor is abandoned after queueing them, cached pages may outlive
         // the cursor and must not carry that scratch into later writes.
         if matches!(self.state, CursorState::None)
-            && matches!(self.balance_state.sub_state, BalanceSubState::Start)
+            && Self::balance_is_idle(self.balance_state.as_deref())
         {
             turso_assert!(
-                self.balance_state.balance_info.is_none(),
+                self.balance_state
+                    .as_deref()
+                    .is_none_or(|balance_state| balance_state.balance_info.is_none()),
                 "idle cursor has balance info"
             );
             // No write or balance operation is in progress, so this cursor has no
@@ -6951,7 +6979,10 @@ impl BTreeCursor {
             | CursorState::None => {}
         }
 
-        if let Some(balance_info) = &self.balance_state.balance_info {
+        let Some(balance_state) = self.balance_state.as_deref() else {
+            return;
+        };
+        if let Some(balance_info) = &balance_state.balance_info {
             for page in balance_info.pages_to_balance.iter().flatten() {
                 page.get().clear_overflow_cells();
             }
@@ -6960,7 +6991,7 @@ impl BTreeCursor {
         // Newly allocated/reused sibling pages are tracked only by BalanceContext until
         // non-root balancing finishes. If the cursor is dropped before then, clear any
         // overflow scratch from those pages explicitly.
-        match &self.balance_state.sub_state {
+        match &balance_state.sub_state {
             BalanceSubState::NonRootDoBalancingAllocate {
                 context: Some(context),
                 ..
@@ -7628,7 +7659,7 @@ impl CursorTrait for BTreeCursor {
                             }
                         }
                         let balance_both = leaf_underflows && interior_overflows_or_underflows;
-                        turso_assert!(matches!(self.balance_state.sub_state, BalanceSubState::Start), "no balancing operation should be in progress during delete", { "sub_state": self.balance_state.sub_state });
+                        turso_assert!(Self::balance_is_idle(self.balance_state.as_deref()), "no balancing operation should be in progress during delete", { "sub_state": self.balance_state.as_deref().map(|balance_state| &balance_state.sub_state) });
                         let post_balancing_seek_key = post_balancing_seek_key
                             .take()
                             .expect("post_balancing_seek_key should be Some");
@@ -7980,8 +8011,10 @@ impl CursorTrait for BTreeCursor {
     /// next; next/prev land on `current_page == -1` and return Done(false).
     fn invalidate_btree_cache(&mut self) {
         self.stack.clear();
-        self.balance_state.sub_state = BalanceSubState::Start;
-        self.balance_state.balance_info = None;
+        if let Some(balance_state) = self.balance_state.as_deref_mut() {
+            balance_state.sub_state = BalanceSubState::Start;
+            balance_state.balance_info = None;
+        }
         self.has_record = false;
         self.noted_payload = NotedPayload::NONE;
         self.move_to_right_state.1 = None;
