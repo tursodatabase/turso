@@ -1005,7 +1005,11 @@ impl Database {
             allocators: options.allocators.clone(),
             path,
             wal_path,
-            schema: Arc::new(Mutex::new(Arc::new(dialect.new_schema()?))),
+            schema: Arc::new(Mutex::new(Arc::new({
+                let mut schema = dialect.new_schema()?;
+                schema.set_dialect(Arc::clone(&dialect));
+                schema
+            }))),
             _shared_page_cache: shared_page_cache,
             shared_wal,
             #[cfg(host_shared_wal)]
@@ -3879,7 +3883,9 @@ impl Database {
     }
 
     pub(crate) fn new_schema(&self) -> Result<Schema> {
-        self.dialect.new_schema()
+        let mut schema = self.dialect.new_schema()?;
+        schema.set_dialect(Arc::clone(&self.dialect));
+        Ok(schema)
     }
 
     pub(crate) fn replace_schema(&self, schema: Arc<Schema>) {
