@@ -460,6 +460,66 @@ fn test_failed_write_sets_changes_to_zero(tmp_db: TempDatabase) {
     conn.set_trigger_depth_limit(1000);
 }
 
+/// SQLite adds the changes of a statement in a trigger, or in a foreign key
+/// action, to total_changes() only when the statement ends. A statement that
+/// fails adds nothing, also for the rows that it changed before the error. The
+/// results are those of sqlite3 3.50.4.
+#[turso_macros::test(mvcc)]
+fn test_failed_trigger_statement_adds_no_total_changes(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    for sql in [
+        "CREATE TABLE d(x)",
+        "CREATE TABLE b(x)",
+        "CREATE TABLE c(x NOT NULL)",
+        "CREATE TRIGGER td AFTER INSERT ON d BEGIN INSERT INTO b VALUES (NULL); END",
+        "CREATE TRIGGER tb AFTER INSERT ON b BEGIN INSERT INTO c VALUES (NEW.x); END",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let total_changes = |conn: &Arc<Connection>| query_single_i64(conn, "SELECT total_changes()");
+    let before = total_changes(&conn);
+    // The INSERT into b changes a row, then the trigger on b fails.
+    let err = conn.execute("INSERT INTO d VALUES (1)").unwrap_err();
+    assert!(
+        err.to_string().contains("NOT NULL constraint failed"),
+        "{err}"
+    );
+    assert_eq!(total_changes(&conn), before);
+
+    // The ON DELETE CASCADE action deletes a row of ch, then the trigger on
+    // ch fails.
+    for sql in [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE p(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE ch(pid REFERENCES p(id) ON DELETE CASCADE)",
+        "CREATE TRIGGER chd AFTER DELETE ON ch BEGIN INSERT INTO c VALUES (NULL); END",
+        "INSERT INTO p VALUES (1)",
+        "INSERT INTO ch VALUES (1)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let before = total_changes(&conn);
+    let err = conn.execute("DELETE FROM p").unwrap_err();
+    assert!(
+        err.to_string().contains("NOT NULL constraint failed"),
+        "{err}"
+    );
+    assert_eq!(total_changes(&conn), before);
+
+    // A trigger that ends, also with RAISE(IGNORE), adds its changes.
+    for sql in [
+        "CREATE TABLE a2(x)",
+        "CREATE TABLE b2(x)",
+        "CREATE TRIGGER ta AFTER INSERT ON a2 BEGIN \
+         INSERT INTO b2 VALUES (1); SELECT RAISE(IGNORE); INSERT INTO b2 VALUES (2); END",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let before = total_changes(&conn);
+    conn.execute("INSERT INTO a2 VALUES (1), (2)").unwrap();
+    assert_eq!(total_changes(&conn), before + 4);
+}
+
 /// A DELETE without WHERE that was prepared before `PRAGMA require_where =
 /// ON` must fail as a DELETE prepared after the PRAGMA does, and it must not
 /// delete rows.
