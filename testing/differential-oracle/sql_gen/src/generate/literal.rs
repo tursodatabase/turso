@@ -241,29 +241,6 @@ fn generate_string_alphanumeric(ctx: &mut Context, len: usize) -> String {
         .collect()
 }
 
-/// Generate a literal suitable for comparison with a column.
-pub fn generate_comparable_literal(
-    ctx: &mut Context,
-    data_type: DataType,
-    config: &LiteralConfig,
-) -> Literal {
-    match data_type {
-        DataType::Integer => generate_integer(ctx, config),
-        DataType::Real => generate_real(ctx, config),
-        DataType::Text => generate_text(ctx, config),
-        DataType::Blob => generate_blob(ctx, config),
-        DataType::Null => Literal::Null,
-        DataType::Boolean => Literal::Boolean(ctx.gen_bool()),
-        DataType::Numeric | DataType::Any => {
-            let data_type = choose_stored_type(ctx, data_type);
-            generate_comparable_literal(ctx, data_type, config)
-        }
-        DataType::IntegerArray | DataType::RealArray | DataType::TextArray => {
-            generate_array_literal(ctx, data_type, config)
-        }
-    }
-}
-
 /// The limit that a PostgreSQL type name puts on the values of a column.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PgValueLimit {
