@@ -40,15 +40,15 @@ pub struct MultiIndexBranchParams {
     /// The index to use for this branch, or None for rowid access.
     pub index: Option<Arc<Index>>,
     /// How this branch probes the table/index.
-    pub access: MultiIndexBranchAccessParams,
+    pub(super) access: MultiIndexBranchAccessParams,
     /// Estimated number of rows from this branch.
-    pub estimated_rows: f64,
+    estimated_rows: f64,
     /// Residual filters for union (OR) branches. `None` for intersection branches.
-    pub residuals: Option<UnionBranchPrePostFilters>,
+    pub(super) residuals: Option<UnionBranchPrePostFilters>,
 }
 
 #[derive(Debug, Clone)]
-pub enum MultiIndexBranchAccessParams {
+pub(super) enum MultiIndexBranchAccessParams {
     Seek {
         constraints: Vec<Constraint>,
         constraint_refs: Vec<RangeConstraintRef>,
@@ -87,7 +87,7 @@ struct AndBranchSummary {
 /// tables that can come before it. It keeps one `MultiIndexTableWork` for each
 /// table, so that it does these parts only once for each table.
 #[derive(Default)]
-pub(crate) struct MultiIndexTableWork<'a> {
+pub(super) struct MultiIndexTableWork<'a> {
     /// The AND terms that an intersection scan of the table can use.
     and_terms: OnceCell<Option<AndClauseDecomposition>>,
     /// The OR terms that a union scan of the table can use.
@@ -887,7 +887,10 @@ impl<'p> AccessMethodSearch<'_, 'p> {
     /// Returns a `MultiIndexScan` access method when every disjunct can be planned
     /// as an individual lookup branch and the combined cost beats `best_cost`, the
     /// cost of the best non-multi-index alternative.
-    pub fn consider_multi_index_union(&self, best_cost: Cost) -> Result<Option<AccessMethod>> {
+    pub(super) fn consider_multi_index_union(
+        &self,
+        best_cost: Cost,
+    ) -> Result<Option<AccessMethod>> {
         let Self {
             planning_context,
             lhs_mask,
@@ -1044,7 +1047,7 @@ impl<'p> AccessMethodSearch<'_, 'p> {
     /// This is more restrictive than OR-by-union because every branch must be a
     /// local term on the current table, and the final plan only survives if it
     /// beats `best_cost`, the cost of the best ordinary access path.
-    pub fn consider_multi_index_intersection(
+    pub(super) fn consider_multi_index_intersection(
         &self,
         best_cost: Cost,
     ) -> Result<Option<AccessMethod>> {
