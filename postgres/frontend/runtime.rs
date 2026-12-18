@@ -29,8 +29,8 @@ use crate::functions::{
 };
 use crate::typing::{Oid, Typer};
 use turso_core::dialect::{
-    AggregateCode, AggregateState, ArrayCode, CallContext, CallSite, ComparisonCode,
-    FromFunctionCode, IoCoercion, NodeCode, ScalarCode, SetRows,
+    AggregateCode, AggregateState, ArrayCode, CallContext, CallSite, ComparisonCode, IoCoercion,
+    NodeCode, ScalarCode, SetRows, TableFunctionCode,
 };
 use turso_core::{ast, Connection, IOResult, LimboError, Register, Result, Value, ValueRef};
 use turso_pg_catalog::{PgAggregate, PgProc, PgType};
@@ -198,14 +198,14 @@ pub(crate) fn scalar_code(
     Ok(Arc::new(PortCode { row, port }))
 }
 
-/// [turso_core::dialect::DialectTyper::from_function_code] for the PostgreSQL
+/// [turso_core::dialect::DialectTyper::table_function_code] for the PostgreSQL
 /// frontend: the port of the function `function` as a call in FROM runs it.
 /// A function that returns one value gives one row
 /// (ExecMakeTableFunctionResult).
 pub(crate) fn set_code(
     typer: &PgTyper,
     function: ast::FunctionId,
-) -> Result<Arc<dyn FromFunctionCode>> {
+) -> Result<Arc<dyn TableFunctionCode>> {
     let oid = function.0;
     if typer.catalog().sql_function(oid).is_some() {
         // FIXME(pg-sql-functions): PostgreSQL runs an SQL function in FROM
@@ -271,7 +271,7 @@ impl std::fmt::Debug for SetPortCode {
     }
 }
 
-impl FromFunctionCode for SetPortCode {
+impl TableFunctionCode for SetPortCode {
     fn rows(
         &self,
         context: &CallContext<'_>,
@@ -302,7 +302,7 @@ impl std::fmt::Debug for RowPortCode {
     }
 }
 
-impl FromFunctionCode for RowPortCode {
+impl TableFunctionCode for RowPortCode {
     fn rows(
         &self,
         context: &CallContext<'_>,
@@ -325,7 +325,7 @@ impl FromFunctionCode for RowPortCode {
 #[derive(Debug)]
 struct OneValue(Arc<dyn ScalarCode>);
 
-impl FromFunctionCode for OneValue {
+impl TableFunctionCode for OneValue {
     fn rows(
         &self,
         context: &CallContext<'_>,

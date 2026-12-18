@@ -17,7 +17,7 @@ use crate::functions::error::{
 };
 use crate::functions::session::Session;
 use turso_core::ast::RelationKind;
-use turso_core::dialect::{CallContext, FromFunctionCode, ScalarCode, SequenceFunction, SetRows};
+use turso_core::dialect::{CallContext, ScalarCode, SequenceFunction, SetRows, TableFunctionCode};
 use turso_core::namespace::mangle_name;
 use turso_core::security::permission::{Action, Object, PermissionDenied};
 use turso_core::security::roles::RoleId;
@@ -171,7 +171,7 @@ fn currval(conn: &Connection, args: &[Register]) -> Result<Value> {
 
 /// The code of the pg_proc row `function` in FROM, when it is a function of
 /// this module that returns one row (a function that returns `record`).
-pub(crate) fn backend_row_code(function: Oid) -> Option<Arc<dyn FromFunctionCode>> {
+pub(crate) fn backend_row_code(function: Oid) -> Option<Arc<dyn TableFunctionCode>> {
     match function {
         // pg_get_sequence_data(regclass)
         6427 => Some(Arc::new(SequenceData)),
@@ -188,7 +188,7 @@ pub(crate) fn backend_row_code(function: Oid) -> Option<Arc<dyn FromFunctionCode
 #[derive(Debug)]
 struct SequenceData;
 
-impl FromFunctionCode for SequenceData {
+impl TableFunctionCode for SequenceData {
     fn rows(
         &self,
         context: &CallContext<'_>,

@@ -3636,7 +3636,7 @@ mod typing {
             }
         }
 
-        fn from_function_code(&self, function: FunctionId) -> Result<Arc<dyn FromFunctionCode>> {
+        fn table_function_code(&self, function: FunctionId) -> Result<Arc<dyn TableFunctionCode>> {
             Err(LimboError::NotSupported(format!(
                 "the test dialect has no code for function {} in FROM",
                 function.0
