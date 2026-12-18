@@ -1,7 +1,10 @@
 //! Each avoided known gap keeps its construct out of the generated SQL, and
 //! the construct comes back when nothing is avoided.
 
-use sql_gen::ast::{AlterTableAction, CreateTableStmt, ForeignKeyClause, Stmt, TableConstraint};
+use sql_gen::ast::{
+    AlterTableAction, CreateTableStmt, ForeignKeyClause, Stmt, TableConstraint, UpsertAction,
+    UpsertClause,
+};
 use sql_gen::generate::stmt::{
     PG_MAX_IDENTIFIER_BYTES, generate_alter_table, generate_create_index, generate_create_table,
     generate_create_trigger, generate_drop_table, generate_statement,
@@ -579,6 +582,56 @@ fn upserts_do_nothing_where_sqlite_skips_a_set_null_check_while_the_gap_is_avoid
     assert_eq!(written, 0);
     assert!(count > 0);
     assert!(do_updates(AvoidedGaps::none()).0 > 0);
+}
+
+#[test]
+fn no_multi_row_do_update_in_a_transaction_while_the_gap_is_avoided() {
+    let schema = SchemaBuilder::new()
+        .table(Table::new(
+            "t",
+            vec![
+                ColumnDef::new("a", DataType::Integer).primary_key(),
+                ColumnDef::new("b", DataType::Integer),
+            ],
+        ))
+        .build();
+    let gap = KnownGap::UpsertKeepsEarlierRowsAfterErrorInBundledSqlite;
+    let multi_row_do_updates = |avoided| {
+        let mut policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default()
+        };
+        policy.insert_config.upsert_probability = 1.0;
+        policy.insert_config.upsert_do_nothing_probability = 0.0;
+        policy.insert_config.cte_probability = 0.0;
+        let generator: SqlGen<Full> = SqlGen::new(schema.clone(), policy);
+        let mut count = 0;
+        let mut written = 0;
+        for seed in SEEDS {
+            let mut ctx = Context::new_with_seed(seed);
+            ctx.transaction_mut().apply(&Stmt::Begin);
+            let stmt = sql_gen::generate::stmt::generate_insert(&generator, &mut ctx)
+                .expect("the statement is generated");
+            count += ctx.avoided_gap_count(gap);
+            if let Stmt::Insert(insert) = stmt
+                && insert.values.len() > 1
+                && matches!(
+                    insert.upsert,
+                    Some(UpsertClause {
+                        action: UpsertAction::Update { .. },
+                        ..
+                    })
+                )
+            {
+                written += 1;
+            }
+        }
+        (written, count)
+    };
+    let (written, count) = multi_row_do_updates(AvoidedGaps::all());
+    assert_eq!(written, 0);
+    assert!(count > 0);
+    assert!(multi_row_do_updates(AvoidedGaps::none()).0 > 0);
 }
 
 #[test]
