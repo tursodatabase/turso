@@ -741,6 +741,11 @@ fn update_pragma(
             connection.set_pragma_flag(program, CompiledSetting::CountChanges, enabled);
             Ok(TransactionMode::None)
         }
+        PragmaName::RecursiveTriggers => {
+            let enabled = pragma_flag_value(&value);
+            connection.set_pragma_flag(program, CompiledSetting::RecursiveTriggers, enabled);
+            Ok(TransactionMode::None)
+        }
         PragmaName::DeferForeignKeys => {
             let enabled = pragma_flag_value(&value);
             connection.set_pragma_flag(program, CompiledSetting::DeferForeignKeys, enabled);
@@ -1793,6 +1798,14 @@ fn query_pragma(
         PragmaName::CountChanges => {
             let register = program.alloc_register();
             let enabled = connection.get_count_changes();
+            program.emit_int(enabled as i64, register);
+            program.emit_result_row(register, 1);
+            program.add_pragma_result_column(pragma.to_string());
+            Ok(TransactionMode::None)
+        }
+        PragmaName::RecursiveTriggers => {
+            let register = program.alloc_register();
+            let enabled = connection.recursive_triggers_enabled();
             program.emit_int(enabled as i64, register);
             program.emit_result_row(register, 1);
             program.add_pragma_result_column(pragma.to_string());

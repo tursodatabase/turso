@@ -494,6 +494,7 @@ pub(crate) enum CompiledSetting {
     FullColumnNames,
     ShortColumnNames,
     TriggersEnabled,
+    RecursiveTriggers,
     WritesStoredValues,
 }
 
@@ -690,6 +691,10 @@ pub struct Connection {
     /// for its own rules. Only a Rust API caller (the sync engine's row
     /// replay) can set it.
     triggers_enabled: CompiledFlag,
+    /// PRAGMA recursive_triggers: when ON, a trigger can fire again while it
+    /// runs, directly or through other triggers, and the rows that REPLACE
+    /// deletes fire the DELETE triggers of their table.
+    recursive_triggers: CompiledFlag,
     /// The most trigger and foreign key action programs that run one inside
     /// the other: SQLite's SQLITE_LIMIT_TRIGGER_DEPTH.
     trigger_depth_limit: AtomicUsize,
@@ -940,6 +945,7 @@ impl Connection {
             fk_deferred_violations_of_deferred_keys: AtomicIsize::new(0),
             fk_deferred_violations_of_immediate_keys: AtomicIsize::new(0),
             triggers_enabled: CompiledFlag::new(true),
+            recursive_triggers: CompiledFlag::new(false),
             trigger_depth_limit: AtomicUsize::new(crate::vdbe::MAX_TRIGGER_DEPTH),
             writes_stored_values: CompiledFlag::new(false),
             n_active_writes: AtomicI32::new(0),
@@ -1969,6 +1975,12 @@ impl Connection {
 
     pub fn triggers_enabled(&self) -> bool {
         self.triggers_enabled.get()
+    }
+
+    /// Whether PRAGMA recursive_triggers is ON for statements prepared from
+    /// now on.
+    pub(crate) fn recursive_triggers_enabled(&self) -> bool {
+        self.recursive_triggers.get()
     }
 
     /// The most trigger and foreign key action programs that run one inside
@@ -4062,6 +4074,7 @@ impl Connection {
             CompiledSetting::FullColumnNames => &self.full_column_names,
             CompiledSetting::ShortColumnNames => &self.short_column_names,
             CompiledSetting::TriggersEnabled => &self.triggers_enabled,
+            CompiledSetting::RecursiveTriggers => &self.recursive_triggers,
             CompiledSetting::WritesStoredValues => &self.writes_stored_values,
         }
     }
