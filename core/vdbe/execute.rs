@@ -226,11 +226,11 @@ macro_rules! return_if_io {
 /// is 40 bytes and would otherwise be copied through memory on every executed
 /// instruction. `?` boxes automatically via `From`; explicit `Err` sites box
 /// at the point the error is created.
-pub type InsnResult = Result<InsnFunctionStepResult, Box<LimboError>>;
+pub(super) type InsnResult = Result<InsnFunctionStepResult, Box<LimboError>>;
 /// The signature of every opcode function. An opcode function that does not
 /// use the database is generic over the connection and pager types, so that a
 /// unit test can call it without opening a database.
-pub type InsnFunction =
+pub(super) type InsnFunction =
     fn(&Program, &mut ProgramState, &Insn, &Arc<Connection>, &Arc<Pager>) -> InsnResult;
 
 #[cold]
@@ -284,7 +284,7 @@ pub enum InsnFunctionStepResult {
     Interrupt,
 }
 
-pub fn op_init(
+pub(super) fn op_init(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -306,7 +306,7 @@ pub fn op_init(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_add(
+pub(super) fn op_add(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -322,7 +322,7 @@ pub fn op_add(
     op_arithmetic_slow(state, *lhs, *rhs, *dest, Value::exec_add)
 }
 
-pub fn op_subtract(
+pub(super) fn op_subtract(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -338,7 +338,7 @@ pub fn op_subtract(
     op_arithmetic_slow(state, *lhs, *rhs, *dest, Value::exec_subtract)
 }
 
-pub fn op_multiply(
+pub(super) fn op_multiply(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -398,7 +398,7 @@ fn integer_operands(state: &ProgramState, lhs: usize, rhs: usize) -> Option<(i64
     }
 }
 
-pub fn op_divide(
+pub(super) fn op_divide(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -417,7 +417,7 @@ pub fn op_divide(
     op_arithmetic_slow(state, *lhs, *rhs, *dest, Value::exec_divide)
 }
 
-pub fn op_drop_index(
+pub(super) fn op_drop_index(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -447,7 +447,7 @@ pub fn op_drop_index(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_remainder(
+pub(super) fn op_remainder(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -491,7 +491,7 @@ fn check_divisor(
     Ok(())
 }
 
-pub fn op_bit_and(
+pub(super) fn op_bit_and(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -507,7 +507,7 @@ pub fn op_bit_and(
     op_arithmetic_slow(state, *lhs, *rhs, *dest, Value::exec_bit_and)
 }
 
-pub fn op_bit_or(
+pub(super) fn op_bit_or(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -523,7 +523,7 @@ pub fn op_bit_or(
     op_arithmetic_slow(state, *lhs, *rhs, *dest, Value::exec_bit_or)
 }
 
-pub fn op_bit_not(
+pub(super) fn op_bit_not(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -538,7 +538,7 @@ pub fn op_bit_not(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_checkpoint(
+pub(super) fn op_checkpoint(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -687,7 +687,7 @@ pub fn op_checkpoint(
     }
 }
 
-pub fn op_null(
+pub(super) fn op_null(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -726,7 +726,7 @@ pub fn op_null(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_null_row(
+pub(super) fn op_null_row(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -759,7 +759,7 @@ pub fn op_null_row(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_if_null_row<C, P>(
+pub(super) fn op_if_null_row<C, P>(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -792,7 +792,7 @@ pub fn op_if_null_row<C, P>(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_compare(
+pub(super) fn op_compare(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -873,7 +873,7 @@ pub fn op_compare(
     }
 }
 
-pub fn op_jump(
+pub(super) fn op_jump(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -904,7 +904,7 @@ pub fn op_jump(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_move(
+pub(super) fn op_move(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -930,7 +930,7 @@ pub fn op_move(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_if_pos(
+pub(super) fn op_if_pos(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -971,7 +971,7 @@ pub fn op_if_pos(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_not_null(
+pub(super) fn op_not_null(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -1213,7 +1213,7 @@ fn op_comparison_slow(
 }
 
 #[inline(always)]
-pub fn op_if(
+pub(super) fn op_if(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -1243,7 +1243,7 @@ pub fn op_if(
 }
 
 #[inline(always)]
-pub fn op_if_not(
+pub(super) fn op_if_not(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -1294,7 +1294,7 @@ fn ensure_index_method_context(
     Ok(context)
 }
 
-pub fn op_open_read(
+pub(super) fn op_open_read(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -1535,7 +1535,7 @@ fn open_read_can_reuse_cursor(
     is_btree_cursor_on_root_page(state.cursors[cursor_id].as_ref(), root_page)
 }
 
-pub fn op_vopen(
+pub(super) fn op_vopen(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -1571,7 +1571,7 @@ pub fn op_vopen(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_vcreate(
+pub(super) fn op_vcreate(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -1617,7 +1617,7 @@ pub fn op_vcreate(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_vfilter(
+pub(super) fn op_vfilter(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -1666,7 +1666,7 @@ pub fn op_vfilter(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_vcolumn(
+pub(super) fn op_vcolumn(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -1693,7 +1693,7 @@ pub fn op_vcolumn(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_vupdate(
+pub(super) fn op_vupdate(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -1792,7 +1792,7 @@ pub fn op_vupdate(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_vnext(
+pub(super) fn op_vnext(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -1821,7 +1821,7 @@ pub fn op_vnext(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_vdestroy(
+pub(super) fn op_vdestroy(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -1845,7 +1845,7 @@ pub fn op_vdestroy(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_vbegin(
+pub(super) fn op_vbegin(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -1872,7 +1872,7 @@ pub fn op_vbegin(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_vrename(
+pub(super) fn op_vrename(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -1903,7 +1903,7 @@ pub fn op_vrename(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_open_pseudo(
+pub(super) fn op_open_pseudo(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -1931,7 +1931,7 @@ pub fn op_open_pseudo(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_rewind(
+pub(super) fn op_rewind(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -1975,7 +1975,7 @@ pub fn op_rewind(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_last(
+pub(super) fn op_last(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -2009,14 +2009,14 @@ pub fn op_last(
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum OpColumnState {
+pub(super) enum OpColumnState {
     Start,
     Seek { rowid: i64, table_cursor_id: usize },
     GetColumn,
 }
 
 #[cfg_attr(not(test), inline(always))]
-pub fn op_column(
+pub(super) fn op_column(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -2057,7 +2057,7 @@ pub fn op_column(
 // per-site copies in debug, breaking test_make_sure_correct_insn_table's
 // pointer-identity check.
 #[cfg_attr(not(test), inline(always))]
-pub fn op_column_range(
+pub(super) fn op_column_range(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -2655,7 +2655,7 @@ fn op_column_range_fetch_other(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_column_has_field(
+pub(super) fn op_column_has_field(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -2711,7 +2711,7 @@ pub fn op_column_has_field(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_type_check(
+pub(super) fn op_type_check(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -2766,7 +2766,7 @@ pub fn op_type_check(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_convert_to_type(
+pub(super) fn op_convert_to_type(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -2793,7 +2793,7 @@ pub fn op_convert_to_type(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_type_conversion(
+pub(super) fn op_type_conversion(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -2845,7 +2845,7 @@ fn raised_in_trigger(error: LimboError) -> LimboError {
     LimboError::Raise(action, Box::new(raised))
 }
 
-pub fn op_is_type(
+pub(super) fn op_is_type(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -2889,7 +2889,7 @@ pub fn op_is_type(
 /// Parse an array input (JSON text or record blob), validate/coerce each element
 /// against the declared element type using STRICT type-checking logic, then
 /// serialize to a native record-format BLOB for storage.
-pub fn op_array_encode(
+pub(super) fn op_array_encode(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -3070,7 +3070,7 @@ fn datatype_violation(message: String) -> LimboError {
 }
 
 /// Convert a native record-format array BLOB to PG text representation for display.
-pub fn op_array_decode(
+pub(super) fn op_array_decode(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -3109,7 +3109,7 @@ fn decode_array_register(
     Ok(())
 }
 
-pub fn op_value_output(
+pub(super) fn op_value_output(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -3129,7 +3129,7 @@ pub fn op_value_output(
 }
 
 /// Access element at index from a record-format array BLOB.
-pub fn op_array_element(
+pub(super) fn op_array_element(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -3189,7 +3189,7 @@ pub fn op_array_element(
 }
 
 /// Get the number of leaves of an array, whatever its dimensions.
-pub fn op_array_leaf_count(
+pub(super) fn op_array_leaf_count(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -3210,7 +3210,7 @@ pub fn op_array_leaf_count(
 }
 
 /// Get the leaf of an array that is number `index_reg`, counted from 1.
-pub fn op_array_leaf(
+pub(super) fn op_array_leaf(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -3245,7 +3245,7 @@ pub fn op_array_leaf(
 }
 
 /// Give an array the leaves in another array, in order.
-pub fn op_array_set_leaves(
+pub(super) fn op_array_set_leaves(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -3269,7 +3269,7 @@ pub fn op_array_set_leaves(
 }
 
 /// Get the number of elements in a record-format array BLOB.
-pub fn op_array_length(
+pub(super) fn op_array_length(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -3288,7 +3288,7 @@ pub fn op_array_length(
 }
 
 /// Create an array from contiguous registers as a record-format BLOB.
-pub fn op_make_array(
+pub(super) fn op_make_array(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -3328,7 +3328,7 @@ pub fn op_make_array(
 
 /// Extract a field from a struct blob by field index.
 #[inline]
-pub fn op_struct_field(
+pub(super) fn op_struct_field(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -3355,7 +3355,7 @@ pub fn op_struct_field(
 /// Pack a tag name and a value into a union blob.
 /// Format: [tag_name_len: 1 byte][tag_name: N bytes][record-format value]
 /// The tag name is embedded directly in the instruction as a String.
-pub fn op_union_pack(
+pub(super) fn op_union_pack(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -3388,7 +3388,7 @@ pub fn op_union_pack(
 /// Extract the tag name from a union blob as text.
 /// Format: [tag_index: 1 byte][record-format value]
 /// Looks up tag_index in tag_names to return the variant name.
-pub fn op_union_tag(
+pub(super) fn op_union_tag(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -3432,7 +3432,7 @@ pub fn op_union_tag(
 }
 
 /// Extract the value from a union blob if the tag name matches.
-pub fn op_union_extract(
+pub(super) fn op_union_extract(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -3480,7 +3480,7 @@ pub fn op_union_extract(
 }
 
 /// Concatenate/append/prepend arrays. Runtime dispatch based on operand types.
-pub fn op_array_concat(
+pub(super) fn op_array_concat(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -3510,7 +3510,7 @@ pub fn op_array_concat(
 }
 
 /// Set element at index in a record-format array BLOB.
-pub fn op_array_set_element(
+pub(super) fn op_array_set_element(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -3566,7 +3566,7 @@ pub fn op_array_set_element(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_make_record<C, P>(
+pub(super) fn op_make_record<C, P>(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -3631,7 +3631,7 @@ pub fn op_make_record<C, P>(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_mem_max(
+pub(super) fn op_mem_max(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -3691,7 +3691,7 @@ fn blob_expired_ack(state: &mut ProgramState, dest: usize) -> InsnFunctionStepRe
     InsnFunctionStepResult::Step
 }
 
-pub fn op_blob_read(
+pub(super) fn op_blob_read(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -3731,7 +3731,7 @@ pub fn op_blob_read(
 /// Store the byte length of a column's value on the cursor's current row, validating
 /// that the value is byte-addressable (TEXT or BLOB) — the VDBE backing for
 /// sqlite3_blob_open's length and type check.
-pub fn op_blob_len(
+pub(super) fn op_blob_len(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -3761,7 +3761,7 @@ pub fn op_blob_len(
 
 /// Write a blob's bytes into a column's value at an offset, in place — the VDBE
 /// backing for sqlite3_blob_write.
-pub fn op_blob_write(
+pub(super) fn op_blob_write(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -3807,7 +3807,7 @@ pub fn op_blob_write(
 // per-site copies in debug, breaking test_make_sure_correct_insn_table's
 // pointer-identity check.
 #[cfg_attr(not(test), inline(always))]
-pub fn op_result_row(
+pub(super) fn op_result_row(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -3833,7 +3833,7 @@ pub fn op_result_row(
 // per-site copies in debug, breaking test_make_sure_correct_insn_table's
 // pointer-identity check.
 #[cfg_attr(not(test), inline(always))]
-pub fn op_next(
+pub(super) fn op_next(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -3895,7 +3895,7 @@ pub fn op_next(
     }
 }
 
-pub fn op_prev(
+pub(super) fn op_prev(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -4204,7 +4204,7 @@ fn build_constraint_violation_error(
 }
 
 /// Call xCommit on all virtual tables that participated in the current transaction.
-pub(crate) fn vtab_commit_all(conn: &Connection) -> crate::Result<()> {
+pub(super) fn vtab_commit_all(conn: &Connection) -> crate::Result<()> {
     let mut set = conn.vtab_txn_states.write();
     if set.is_empty() {
         return Ok(());
@@ -4443,7 +4443,7 @@ fn has_index_method_work(state: &ProgramState) -> bool {
 }
 
 /// Rollback all virtual tables that are part of the current transaction.
-pub(crate) fn vtab_rollback_all(conn: &Connection) -> crate::Result<()> {
+pub(super) fn vtab_rollback_all(conn: &Connection) -> crate::Result<()> {
     let mut set = conn.vtab_txn_states.write();
     if set.is_empty() {
         return Ok(());
@@ -4459,7 +4459,7 @@ pub(crate) fn vtab_rollback_all(conn: &Connection) -> crate::Result<()> {
     Ok(())
 }
 
-pub fn op_halt(
+pub(super) fn op_halt(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -4496,7 +4496,7 @@ pub fn op_halt(
     )
 }
 
-pub fn op_halt_if_null(
+pub(super) fn op_halt_if_null(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -4530,7 +4530,7 @@ pub fn op_halt_if_null(
     }
 }
 
-pub fn op_row_security_violation(
+pub(super) fn op_row_security_violation(
     _program: &Program,
     _state: &mut ProgramState,
     insn: &Insn,
@@ -4541,7 +4541,7 @@ pub fn op_row_security_violation(
     Err(LimboError::PermissionDenied(denial.clone()).into())
 }
 
-pub fn op_check_permissions(
+pub(super) fn op_check_permissions(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -4566,7 +4566,7 @@ pub(super) fn op_not_supported(
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum OpTransactionState {
+pub(super) enum OpTransactionState {
     Start,
     AttachedBeginWriteTx,
     BeginNamedSavepoints,
@@ -4593,7 +4593,7 @@ impl crate::mvcc::yield_hooks::YieldPointMarker for TransactionYieldPoint {
     }
 }
 
-pub fn op_transaction(
+pub(super) fn op_transaction(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -4854,7 +4854,7 @@ fn mirror_named_savepoint_to_active_non_main_databases(
     })
 }
 
-pub fn op_transaction_inner(
+fn op_transaction_inner(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -5540,7 +5540,7 @@ fn pager_for_db(
     }
 }
 
-pub fn op_auto_commit(
+pub(super) fn op_auto_commit(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -5745,7 +5745,7 @@ pub fn op_auto_commit(
     Ok(res)
 }
 
-pub fn op_savepoint(
+pub(super) fn op_savepoint(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -6059,7 +6059,7 @@ fn check_deferred_fk_on_commit(conn: &Connection) -> Result<()> {
 }
 
 #[inline(always)]
-pub fn op_goto(
+pub(super) fn op_goto(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -6075,7 +6075,7 @@ pub fn op_goto(
 }
 
 #[inline(always)]
-pub fn op_gosub(
+pub(super) fn op_gosub(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -6098,7 +6098,7 @@ pub fn op_gosub(
 }
 
 #[inline(always)]
-pub fn op_return(
+pub(super) fn op_return(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -6136,7 +6136,7 @@ fn return_register_not_an_integer() -> Box<LimboError> {
 }
 
 #[cfg_attr(not(test), inline(always))]
-pub fn op_integer(
+pub(super) fn op_integer(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -6149,7 +6149,7 @@ pub fn op_integer(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub enum OpProgramState {
+pub(super) enum OpProgramState {
     Start,
     /// Step state tracks whether we're executing a trigger subprogram (vs FK action subprogram)
     Step {
@@ -6212,7 +6212,7 @@ fn finish_subprogram(
     }
 }
 
-pub fn op_reset_count(
+pub(super) fn op_reset_count(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -6231,7 +6231,7 @@ pub fn op_reset_count(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_expire(
+pub(super) fn op_expire(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -6247,7 +6247,7 @@ pub fn op_expire(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_change_count(
+pub(super) fn op_change_count(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -6505,7 +6505,7 @@ pub(super) fn abort_active_subprogram(
     }
 }
 
-pub fn op_real(
+pub(super) fn op_real(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -6521,7 +6521,7 @@ pub fn op_real(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_real_affinity(
+pub(super) fn op_real_affinity(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -6540,7 +6540,7 @@ pub fn op_real_affinity(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_string8(
+pub(super) fn op_string8(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -6558,7 +6558,7 @@ pub fn op_string8(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_blob(
+pub(super) fn op_blob(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -6571,7 +6571,7 @@ pub fn op_blob(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_row_data(
+pub(super) fn op_row_data(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -6604,7 +6604,7 @@ pub fn op_row_data(
 // per-site copies in debug, breaking test_make_sure_correct_insn_table's
 // pointer-identity check.
 #[cfg_attr(not(test), inline(always))]
-pub fn op_row_id(
+pub(super) fn op_row_id(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -6670,7 +6670,7 @@ fn op_row_id_read(state: &mut ProgramState, cursor_id: usize, dest: usize) -> In
     }
 }
 
-pub fn op_idx_row_id(
+pub(super) fn op_idx_row_id(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -6700,7 +6700,7 @@ pub fn op_idx_row_id(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_seek_rowid(
+pub(super) fn op_seek_rowid(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -6774,7 +6774,7 @@ pub fn op_seek_rowid(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_deferred_seek(
+pub(super) fn op_deferred_seek(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -6817,7 +6817,7 @@ pub fn op_deferred_seek(
 ///
 /// SQLite emits this before a write when no Column instruction had to move
 /// the table cursor.
-pub fn op_finish_seek(
+pub(super) fn op_finish_seek(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -6863,14 +6863,14 @@ fn count_deferred_seek(state: &mut ProgramState) {
 /// unless it's [OpSeekKey::IndexKeyFromRegister] in which case the record
 /// is owned by the program state's registers and we store the register number.
 #[derive(Debug)]
-pub enum OpSeekKey {
+pub(super) enum OpSeekKey {
     TableRowId(i64),
     IndexKeyFromRegister(usize),
     IndexKeyUnpacked { start_reg: usize, num_regs: usize },
 }
 
 #[derive(Debug)]
-pub enum OpSeekState {
+pub(super) enum OpSeekState {
     /// Initial state
     Start,
     /// Position cursor with seek operation with (rowid, op) search parameters
@@ -6882,7 +6882,7 @@ pub enum OpSeekState {
     MoveLast,
 }
 
-pub fn op_seek(
+pub(super) fn op_seek(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -7006,13 +7006,13 @@ pub fn op_seek(
 }
 
 #[derive(Debug)]
-pub enum SeekInternalResult {
+enum SeekInternalResult {
     Found,
     NotFound,
     IO(IOCompletions),
 }
 #[derive(Clone, Copy)]
-pub enum RecordSource {
+pub(super) enum RecordSource {
     Unpacked { start_reg: usize, num_regs: usize },
     Packed { record_reg: usize },
 }
@@ -7025,7 +7025,7 @@ pub enum RecordSource {
 /// - `is_index`: true if the cursor is an index, false if it is a table
 /// - `op`: the [SeekOp] to perform
 #[expect(clippy::too_many_arguments)]
-pub fn seek_internal(
+fn seek_internal(
     program: &Program,
     state: &mut ProgramState,
     connection: &Arc<Connection>,
@@ -7379,7 +7379,7 @@ fn get_tie_breaker_from_idx_comp_op(insn: &Insn) -> std::cmp::Ordering {
     }
 }
 
-pub fn op_idx_ge(
+pub(super) fn op_idx_ge(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -7405,7 +7405,7 @@ pub fn op_idx_ge(
     )
 }
 
-pub fn op_seek_end(
+pub(super) fn op_seek_end(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -7422,7 +7422,7 @@ pub fn op_seek_end(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_idx_le(
+pub(super) fn op_idx_le(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -7448,7 +7448,7 @@ pub fn op_idx_le(
     )
 }
 
-pub fn op_idx_gt(
+pub(super) fn op_idx_gt(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -7474,7 +7474,7 @@ pub fn op_idx_gt(
     )
 }
 
-pub fn op_idx_lt(
+pub(super) fn op_idx_lt(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -7538,7 +7538,7 @@ fn op_idx_compare(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_decr_jump_zero<C, P>(
+pub(super) fn op_decr_jump_zero<C, P>(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -8163,7 +8163,7 @@ fn update_agg_payload(
 /// strategy, but it works well for now.
 const SPARE_AGG_PAYLOADS: usize = 8;
 
-pub fn op_ivm_sum_step(
+pub(super) fn op_ivm_sum_step(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -8266,7 +8266,7 @@ fn ivm_sum_add_weighted_int(
     Ok((new_wrapped, new_wrap_count))
 }
 
-pub fn op_ivm_sum_finalize(
+pub(super) fn op_ivm_sum_finalize(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -9246,7 +9246,7 @@ fn op_window_inverse(
     }
 }
 
-pub fn op_agg_inverse(
+pub(super) fn op_agg_inverse(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -9647,7 +9647,7 @@ fn sum_of_infinite_inputs(pos_inf: &Value, neg_inf: &Value) -> Option<Value> {
     }
 }
 
-pub fn op_agg_step(
+pub(super) fn op_agg_step(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -10025,7 +10025,7 @@ fn kbn_step_finite(sum: Double, r_err: Double, value: f64) -> Option<(Double, Do
     Some((Double::non_nan(t)?, Double::non_nan(err)?))
 }
 
-pub fn op_agg_final(
+pub(super) fn op_agg_final(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -10158,7 +10158,7 @@ pub fn op_agg_final(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_sorter_open(
+pub(super) fn op_sorter_open(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -10215,7 +10215,7 @@ pub fn op_sorter_open(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_sorter_data<C, P>(
+pub(super) fn op_sorter_data<C, P>(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -10265,7 +10265,7 @@ pub fn op_sorter_data<C, P>(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_sorter_insert(
+pub(super) fn op_sorter_insert(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -10292,7 +10292,7 @@ pub fn op_sorter_insert(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_sorter_sort(
+pub(super) fn op_sorter_sort(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -10328,7 +10328,7 @@ pub fn op_sorter_sort(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_sorter_next(
+pub(super) fn op_sorter_next(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -10358,7 +10358,7 @@ pub fn op_sorter_next(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_sorter_compare(
+pub(super) fn op_sorter_compare(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -10421,7 +10421,7 @@ pub fn op_sorter_compare(
 /// Insert the integer value held by register P2 into a RowSet object held in register P1.
 ///
 /// An assertion fails if P2 is not an integer.
-pub fn op_rowset_add(
+pub(super) fn op_rowset_add(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -10461,7 +10461,7 @@ pub fn op_rowset_add(
 
 /// Extract the smallest value from the RowSet object in P1 and put that value into register P3.
 /// Or, if RowSet object P1 is initially empty, leave P3 unchanged and jump to instruction P2.
-pub fn op_rowset_read(
+pub(super) fn op_rowset_read(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -10516,7 +10516,7 @@ pub fn op_rowset_read(
 /// as it will never be tested for, and (c) when a value that is part of set X is inserted, there
 /// is no need to search to see if the same value was previously inserted as part of set X (only
 /// if it was previously inserted as part of some other set).
-pub fn op_rowset_test(
+pub(super) fn op_rowset_test(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -10590,7 +10590,7 @@ fn parse_schema_sql_for_alter(
     dialect.parse_internal(sql).map(|(cmd, _)| cmd)
 }
 
-pub fn op_function(
+pub(super) fn op_function(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -11925,9 +11925,9 @@ impl Clock for StatementClock<'_> {
     }
 }
 
-pub(crate) type OpAttachState = crate::attach::AttachDatabaseState;
+pub(super) type OpAttachState = crate::attach::AttachDatabaseState;
 
-pub fn op_sequence(
+pub(super) fn op_sequence(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -11949,7 +11949,7 @@ pub fn op_sequence(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_sequence_test(
+pub(super) fn op_sequence_test(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -11975,7 +11975,7 @@ pub fn op_sequence_test(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_init_coroutine(
+pub(super) fn op_init_coroutine(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -12003,7 +12003,7 @@ pub fn op_init_coroutine(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_end_coroutine(
+pub(super) fn op_end_coroutine(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -12024,7 +12024,7 @@ pub fn op_end_coroutine(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_yield(
+pub(super) fn op_yield(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -12081,20 +12081,20 @@ pub fn op_yield(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub struct OpInsertState {
-    pub sub_state: OpInsertSubState,
+pub(super) struct OpInsertState {
+    pub(super) sub_state: OpInsertSubState,
     /// Change-log routing for the written table, resolved once per row in
     /// MaybeCaptureRecord and reused by every later sub-state. Avoids
     /// re-acquiring the schema read lock and re-walking the dependent-view
     /// list on every sub-state transition.
-    pub(crate) route: Option<ChangeLogRoute>,
-    pub old_record: Option<(i64, crate::alloc::Vec<Value>)>,
+    pub(super) route: Option<ChangeLogRoute>,
+    pub(super) old_record: Option<(i64, crate::alloc::Vec<Value>)>,
     /// Set by the NoopCheck sub-state to indicate the row already has the exact
     /// same payload, so the physical write can be skipped.
-    pub is_noop_update: bool,
+    pub(super) is_noop_update: bool,
 }
 
-pub(crate) struct ChangeLogRoute {
+pub(super) struct ChangeLogRoute {
     table: Arc<crate::schema::BTreeTable>,
     dependent_views: crate::alloc::Vec<String>,
     is_materialized_view: bool,
@@ -12154,7 +12154,7 @@ fn change_log_route(
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
-pub enum OpInsertSubState {
+pub(super) enum OpInsertSubState {
     /// If this insert overwrites a record, capture the old record for incremental view maintenance.
     /// If cursor is already positioned (no REQUIRE_SEEK), capture directly.
     /// If REQUIRE_SEEK is set, transition to Seek first.
@@ -12305,7 +12305,7 @@ fn check_db_write_allowed(
     Err(Box::new(LimboError::ReadOnly))
 }
 
-pub fn op_insert(
+pub(super) fn op_insert(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -12733,7 +12733,7 @@ pub fn op_insert(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_int_64(
+pub(super) fn op_int_64(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -12754,18 +12754,18 @@ pub fn op_int_64(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub struct OpDeleteState {
-    pub sub_state: OpDeleteSubState,
+pub(super) struct OpDeleteState {
+    pub(super) sub_state: OpDeleteSubState,
     /// Change-log routing for the deleted table, resolved once per row in
     /// MaybeCaptureRecord and reused by every later sub-state. Avoids
     /// re-acquiring the schema read lock and re-walking the dependent-view
     /// list on every sub-state transition.
-    pub(crate) route: Option<ChangeLogRoute>,
-    pub deleted_record: Option<(i64, crate::alloc::Vec<Value>)>,
+    pub(super) route: Option<ChangeLogRoute>,
+    pub(super) deleted_record: Option<(i64, crate::alloc::Vec<Value>)>,
 }
 
 #[derive(Clone, Copy)]
-pub enum OpDeleteSubState {
+pub(super) enum OpDeleteSubState {
     /// Capture the record before deletion, if the are dependent views.
     MaybeCaptureRecord,
     /// Delete the record.
@@ -12777,7 +12777,7 @@ pub enum OpDeleteSubState {
     WaitForSpill,
 }
 
-pub fn op_delete(
+pub(super) fn op_delete(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -12924,12 +12924,12 @@ pub fn op_delete(
 }
 
 #[derive(Debug)]
-pub enum OpIdxDeleteState {
+pub(super) enum OpIdxDeleteState {
     Seeking,
     Verifying,
     Deleting,
 }
-pub fn op_idx_delete(
+pub(super) fn op_idx_delete(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -13045,7 +13045,7 @@ pub fn op_idx_delete(
 }
 
 #[derive(Debug, PartialEq, Copy, Clone)]
-pub enum OpIdxInsertState {
+pub(super) enum OpIdxInsertState {
     /// Optional seek step done before an unique constraint check or if the caller indicates a seek is required.
     MaybeSeek,
     /// Optional unique constraint check done before an insert.
@@ -13054,7 +13054,7 @@ pub enum OpIdxInsertState {
     Insert,
 }
 
-pub fn op_idx_insert(
+pub(super) fn op_idx_insert(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -13216,7 +13216,7 @@ pub fn op_idx_insert(
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum OpNewRowidState {
+pub(super) enum OpNewRowidState {
     Start,
     SeekingToLast {
         mvcc_already_initialized: bool,
@@ -13235,7 +13235,7 @@ pub enum OpNewRowidState {
     GoNext,
 }
 
-pub fn op_new_rowid(
+pub(super) fn op_new_rowid(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -13527,7 +13527,7 @@ fn convert_register_to_integer(state: &mut ProgramState, reg: usize) -> bool {
     true
 }
 
-pub fn op_must_be_int(
+pub(super) fn op_must_be_int(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -13546,7 +13546,7 @@ pub fn op_must_be_int(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_get_subtype(
+pub(super) fn op_get_subtype(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -13560,7 +13560,7 @@ pub fn op_get_subtype(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_set_subtype<C, P>(
+pub(super) fn op_set_subtype<C, P>(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -13587,7 +13587,7 @@ pub fn op_set_subtype<C, P>(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_soft_null(
+pub(super) fn op_soft_null(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -13601,14 +13601,14 @@ pub fn op_soft_null(
 }
 
 #[derive(Clone, Copy)]
-pub enum OpNoConflictState {
+pub(super) enum OpNoConflictState {
     Start,
     Seeking(RecordSource),
 }
 
 /// If a matching record is not found in the btree ("no conflict"), jump to the target PC.
 /// Otherwise, continue execution.
-pub fn op_no_conflict(
+pub(super) fn op_no_conflict(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -13698,7 +13698,7 @@ pub fn op_no_conflict(
     }
 }
 
-pub fn op_not_exists(
+pub(super) fn op_not_exists(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -13728,7 +13728,7 @@ pub fn op_not_exists(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_offset_limit(
+pub(super) fn op_offset_limit(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -13775,7 +13775,7 @@ pub fn op_offset_limit(
 // this cursor may be reused for next insert
 // Update: tablemoveto is used to travers on not exists, on insert depending on flags if nonseek it traverses again.
 // If not there might be some optimizations obviously.
-pub fn op_open_write(
+pub(super) fn op_open_write(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -13977,7 +13977,7 @@ fn is_btree_cursor_on_root_page(cursor: Option<&Cursor>, root_page: i64) -> bool
     }
 }
 
-pub fn op_copy(
+pub(super) fn op_copy(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -14020,7 +14020,7 @@ fn invalidate_deferred_seeks_for_cursor(state: &mut ProgramState, cursor_id: usi
     }
 }
 
-pub fn op_create_btree(
+pub(super) fn op_create_btree(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -14055,7 +14055,7 @@ pub fn op_create_btree(
 /// Runs IndexMethodCreate, IndexMethodDestroy and IndexMethodOptimize: checks
 /// that the database can be written, opens the index method cursor if it is
 /// not open, and calls the method of the cursor that the opcode names.
-pub fn op_index_method_run(
+pub(super) fn op_index_method_run(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -14099,7 +14099,7 @@ pub fn op_index_method_run(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_index_method_query(
+pub(super) fn op_index_method_query(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -14132,13 +14132,13 @@ pub fn op_index_method_query(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub enum OpDestroyState {
+pub(super) enum OpDestroyState {
     CreateCursor,
     DestroyBtree(Arc<RwLock<BTreeCursor>>),
 }
 
 /// State carried across asynchronous steps while clearing an existing b-tree.
-pub enum OpClearBtreeState {
+pub(super) enum OpClearBtreeState {
     CreateCursor,
     ClearBtree {
         pager: Arc<Pager>,
@@ -14146,7 +14146,7 @@ pub enum OpClearBtreeState {
     },
 }
 
-pub fn op_destroy(
+pub(super) fn op_destroy(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -14205,7 +14205,7 @@ pub fn op_destroy(
 /// refilling the existing root page. The operation invalidates other b-tree
 /// cursors on the same pager because page contents and cursor positions may no
 /// longer be valid after the clear.
-pub fn op_clear_btree(
+pub(super) fn op_clear_btree(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -14289,7 +14289,7 @@ fn op_clear_btree_inner(
     }
 }
 
-pub fn op_reset_sorter(
+pub(super) fn op_reset_sorter(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -14327,7 +14327,7 @@ pub fn op_reset_sorter(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_drop_table(
+pub(super) fn op_drop_table(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -14396,7 +14396,7 @@ pub fn op_drop_table(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_drop_view(
+pub(super) fn op_drop_view(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -14420,7 +14420,7 @@ pub fn op_drop_view(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_drop_type(
+pub(super) fn op_drop_type(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -14436,7 +14436,7 @@ pub fn op_drop_type(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_add_sequence(
+pub(super) fn op_add_sequence(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -14457,7 +14457,7 @@ pub fn op_add_sequence(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_drop_sequence(
+pub(super) fn op_drop_sequence(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -14503,7 +14503,7 @@ pub fn op_drop_sequence(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_add_namespace(
+pub(super) fn op_add_namespace(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -14536,7 +14536,7 @@ pub fn op_add_namespace(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_drop_namespace(
+pub(super) fn op_drop_namespace(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -14552,7 +14552,7 @@ pub fn op_drop_namespace(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_add_type(
+pub(super) fn op_add_type(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -14580,7 +14580,7 @@ pub fn op_add_type(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_catalog_apply(
+pub(super) fn op_catalog_apply(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -14617,7 +14617,7 @@ pub fn op_catalog_apply(
 /// to the opposite bound when `cycle` is set, or returning
 /// `LimboError::SequenceExhausted` on exhaustion (`DatabaseFull` for the
 /// implicit AUTOINCREMENT sequence).
-pub fn op_sequence_compute_next(
+pub(super) fn op_sequence_compute_next(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -14720,7 +14720,7 @@ pub fn op_sequence_compute_next(
 /// AUTOINCREMENT sequences are emitted as inline bytecode by the translator
 /// (see `core/translate/sequence.rs::emit_backing_table_compaction` and
 /// `emit_autoincrement_sqlite_sequence_sync`).
-pub fn op_set_sequence_currval(
+pub(super) fn op_set_sequence_currval(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -14757,7 +14757,7 @@ pub fn op_set_sequence_currval(
 /// committed successfully. At that point `SequenceCommitInnerTx` has restored
 /// the connection's MVCC transaction to the outer tx, so any active allocation
 /// is attributed to the transaction whose row changes may become visible later.
-pub fn op_sequence_track_allocation(
+pub(super) fn op_sequence_track_allocation(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -14832,7 +14832,7 @@ pub fn op_sequence_track_allocation(
 /// re-registers the same `(tx, value)` (an idempotent `min`) and additionally
 /// covers the skipped-inner-tx (exclusive outer / WAL) and autocommit paths,
 /// where the outer tx is not encoded in `saved_outer_reg`.
-pub fn op_sequence_register_allocation(
+pub(super) fn op_sequence_register_allocation(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -14961,7 +14961,7 @@ const SEQUENCE_INNER_TX_RETRY_BUDGET: u32 = 100;
 /// contract, exclusive blocks all other writers (in-process and
 /// cross-process), so any value emitted-then-rolled-back was never
 /// observed by a live reader; re-emission after rollback is acceptable.
-pub fn op_sequence_begin_inner_tx(
+pub(super) fn op_sequence_begin_inner_tx(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -15057,7 +15057,7 @@ pub fn op_sequence_begin_inner_tx(
 /// STATUS_CONFLICT_RETRY`, advances pc. The translator emits a
 /// conditional jump back to the retry-top label so the RMW retries
 /// under a fresh inner tx.
-pub fn op_sequence_commit_inner_tx(
+pub(super) fn op_sequence_commit_inner_tx(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -15219,7 +15219,7 @@ pub fn op_sequence_commit_inner_tx(
     }
 }
 
-pub fn op_drop_trigger(
+pub(super) fn op_drop_trigger(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -15243,7 +15243,7 @@ pub fn op_drop_trigger(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_close(
+pub(super) fn op_close(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -15286,7 +15286,7 @@ pub fn op_close(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_is_null(
+pub(super) fn op_is_null(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -15302,7 +15302,7 @@ pub fn op_is_null(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_page_count(
+pub(super) fn op_page_count(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -15328,7 +15328,7 @@ pub fn op_page_count(
 /// Stored in the active opcode state slot so that when the inner
 /// schema query yields IO, we can return control to the outer caller and
 /// resume later without losing intermediate parsing state.
-pub struct OpParseSchemaInner {
+pub(super) struct OpParseSchemaInner {
     stmt: crate::Statement,
     rows: crate::alloc::Vec<SchemaRow>,
     trigger_target_database_id: Option<usize>,
@@ -15345,17 +15345,17 @@ struct SchemaRow {
     sql: Option<String>,
 }
 
-pub type OpParseSchemaState = Option<Box<OpParseSchemaInner>>;
+pub(super) type OpParseSchemaState = Option<Box<OpParseSchemaInner>>;
 
 impl OpParseSchemaInner {
     /// The connection's `auto_commit` value saved at ParseSchema entry, so
     /// abort paths can restore it when the op never reached its Done arm.
-    pub(crate) fn previous_auto_commit(&self) -> bool {
+    pub(super) fn previous_auto_commit(&self) -> bool {
         self.previous_auto_commit
     }
 }
 
-pub fn op_parse_schema(
+pub(super) fn op_parse_schema(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -15592,7 +15592,7 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
 /// transitioning to the next phase, yielding `IO` to the outer VDBE loop instead
 /// of blocking the executor thread on `pager.io.step()`.
 #[derive(Debug)]
-pub enum OpInitCdcVersionPhase {
+enum OpInitCdcVersionPhase {
     /// `SELECT 1 FROM sqlite_schema WHERE ... AND name=cdc_table` — used to detect
     /// a legacy v1 CDC table (one that pre-dates version tracking).
     CheckTable,
@@ -15606,14 +15606,14 @@ pub enum OpInitCdcVersionPhase {
     ReadVersion,
 }
 
-pub struct OpInitCdcVersionInner {
+pub(super) struct OpInitCdcVersionInner {
     phase: OpInitCdcVersionPhase,
     stmt: crate::Statement,
     cdc_table_exists: bool,
     actual_version: Option<CdcVersion>,
 }
 
-pub type OpInitCdcVersionState = Option<Box<OpInitCdcVersionInner>>;
+pub(super) type OpInitCdcVersionState = Option<Box<OpInitCdcVersionInner>>;
 
 fn prepare_cdc_internal(conn: &Arc<Connection>, sql: String) -> Result<crate::Statement> {
     // CDC must not capture the creation of its own tables, also when switching
@@ -15630,7 +15630,7 @@ fn prepare_cdc_internal(conn: &Arc<Connection>, sql: String) -> Result<crate::St
     Ok(stmt)
 }
 
-pub fn op_init_cdc_version(
+pub(super) fn op_init_cdc_version(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -15816,7 +15816,7 @@ fn drive_init_cdc_version(
     }
 }
 
-pub fn op_populate_materialized_views(
+pub(super) fn op_populate_materialized_views(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -15942,7 +15942,7 @@ pub fn op_populate_materialized_views(
     }
 }
 
-pub fn op_read_cookie(
+pub(super) fn op_read_cookie(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -15988,7 +15988,7 @@ pub fn op_read_cookie(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_set_cookie(
+pub(super) fn op_set_cookie(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -16121,7 +16121,7 @@ fn upgrade_mv_tx_to_exclusive(
     Ok(())
 }
 
-pub fn op_shift_right(
+pub(super) fn op_shift_right(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -16139,7 +16139,7 @@ pub fn op_shift_right(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_shift_left(
+pub(super) fn op_shift_left(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -16157,7 +16157,7 @@ pub fn op_shift_left(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_add_imm(
+pub(super) fn op_add_imm(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -16190,7 +16190,7 @@ pub fn op_add_imm(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_variable(
+pub(super) fn op_variable(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -16205,7 +16205,7 @@ pub fn op_variable(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_param(
+pub(super) fn op_param(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -16223,7 +16223,7 @@ pub fn op_param(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_set_param(
+pub(super) fn op_set_param(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -16241,7 +16241,7 @@ pub fn op_set_param(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_zero_or_null(
+pub(super) fn op_zero_or_null(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -16258,7 +16258,7 @@ pub fn op_zero_or_null(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_not(
+pub(super) fn op_not(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -16278,7 +16278,7 @@ pub fn op_not(
 /// A value is "true" only if it's a non-zero number.
 /// Text and blobs are parsed as numbers; if not parseable, treated as 0 (falsy).
 /// NULL is handled specially with the null_value parameter.
-pub fn op_is_true(
+pub(super) fn op_is_true(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -16320,7 +16320,7 @@ pub fn op_is_true(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_concat(
+pub(super) fn op_concat(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -16350,7 +16350,7 @@ pub fn op_concat(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_and(
+pub(super) fn op_and(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -16368,7 +16368,7 @@ pub fn op_and(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_or(
+pub(super) fn op_or(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -16386,7 +16386,7 @@ pub fn op_or(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_noop(
+pub(super) fn op_noop(
     _program: &Program,
     state: &mut ProgramState,
     _insn: &Insn,
@@ -16400,7 +16400,7 @@ pub fn op_noop(
 }
 
 #[derive(Default)]
-pub enum OpOpenEphemeralState {
+pub(super) enum OpOpenEphemeralState {
     #[default]
     Start,
     // Fast path states for reusing existing ephemeral cursor
@@ -16422,7 +16422,7 @@ pub enum OpOpenEphemeralState {
         temp_file: Option<TempFile>,
     },
 }
-pub fn op_open_ephemeral(
+pub(super) fn op_open_ephemeral(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -16619,7 +16619,7 @@ pub fn op_open_ephemeral(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_open_dup(
+pub(super) fn op_open_dup(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -16727,7 +16727,7 @@ pub fn op_open_dup(
 ///
 /// This instruction is used to execute a block of code only once.
 /// If the instruction is executed again, it will jump to the target program counter.
-pub fn op_once(
+pub(super) fn op_once(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -16756,7 +16756,7 @@ pub fn op_once(
 /// Forgets that any [Insn::Once] between this instruction and `region_end` has
 /// run, so a re-executed inlined trigger body re-evaluates its run-once blocks
 /// instead of reusing a value cached during an earlier firing.
-pub fn op_reset_once(
+pub(super) fn op_reset_once(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -16772,7 +16772,7 @@ pub fn op_reset_once(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_found(
+pub(super) fn op_found(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -16834,7 +16834,7 @@ pub fn op_found(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_affinity(
+pub(super) fn op_affinity(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -17127,7 +17127,7 @@ pub fn op_integrity_check(
 
     Ok(InsnFunctionStepResult::Step)
 }
-pub fn op_cast(
+pub(super) fn op_cast(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -17215,7 +17215,7 @@ fn rewrite_trigger_for_table_rename(
     }
 }
 
-pub fn op_rename_table(
+pub(super) fn op_rename_table(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -17568,7 +17568,7 @@ fn table_qualifiers(schema: &Schema, namespace: NamespaceId) -> Option<Vec<Strin
     Some(name.into_iter().map(str::to_string).collect())
 }
 
-pub fn op_drop_column(
+pub(super) fn op_drop_column(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -17755,7 +17755,7 @@ fn select_from_view_sql(
     )
 }
 
-pub fn op_add_column(
+pub(super) fn op_add_column(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -17792,7 +17792,7 @@ pub fn op_add_column(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_alter_column(
+pub(super) fn op_alter_column(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -18207,7 +18207,7 @@ fn replace_trigger_sql(
     Ok(())
 }
 
-pub fn op_add_constraint(
+pub(super) fn op_add_constraint(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -18259,7 +18259,7 @@ pub fn op_add_constraint(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_if_neg(
+pub(super) fn op_if_neg(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -18364,7 +18364,7 @@ fn handle_text_sum(
     }
 }
 
-pub fn op_fk_counter(
+pub(super) fn op_fk_counter(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -18391,7 +18391,7 @@ pub fn op_fk_counter(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_fk_if_zero(
+pub(super) fn op_fk_if_zero(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -18429,7 +18429,7 @@ pub fn op_fk_if_zero(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_fk_check(
+pub(super) fn op_fk_check(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -18455,7 +18455,7 @@ pub fn op_fk_check(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_fk_restrict(
+pub(super) fn op_fk_restrict(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -18488,7 +18488,7 @@ pub fn op_fk_restrict(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_hash_build(
+pub(super) fn op_hash_build(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -18616,7 +18616,7 @@ pub fn op_hash_build(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_hash_distinct(
+pub(super) fn op_hash_distinct(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -18679,7 +18679,7 @@ pub fn op_hash_distinct(
     }
 }
 
-pub fn op_hash_build_finalize(
+pub(super) fn op_hash_build_finalize(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -18721,7 +18721,7 @@ fn write_hash_payload_to_registers(
     Ok(())
 }
 
-pub fn op_hash_probe<C, P>(
+pub(super) fn op_hash_probe<C, P>(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -18917,7 +18917,7 @@ fn refill_from_registers(
     Ok(())
 }
 
-pub fn op_hash_next(
+pub(super) fn op_hash_next(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -18960,7 +18960,7 @@ pub fn op_hash_next(
     }
 }
 
-pub fn op_hash_close(
+pub(super) fn op_hash_close(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -18975,7 +18975,7 @@ pub fn op_hash_close(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_hash_clear(
+pub(super) fn op_hash_clear(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -18990,7 +18990,7 @@ pub fn op_hash_clear(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_hash_probe_init(
+pub(super) fn op_hash_probe_init(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -19005,7 +19005,7 @@ pub fn op_hash_probe_init(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_hash_mark_matched(
+pub(super) fn op_hash_mark_matched(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -19020,7 +19020,7 @@ pub fn op_hash_mark_matched(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_hash_scan_unmatched(
+pub(super) fn op_hash_scan_unmatched(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -19057,7 +19057,7 @@ pub fn op_hash_scan_unmatched(
     )
 }
 
-pub fn op_hash_next_unmatched(
+pub(super) fn op_hash_next_unmatched(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -19156,7 +19156,7 @@ fn advance_unmatched_scan(
     }
 }
 
-pub fn op_hash_grace_init(
+pub(super) fn op_hash_grace_init(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -19201,7 +19201,7 @@ pub fn op_hash_grace_init(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_hash_grace_load_partition(
+pub(super) fn op_hash_grace_load_partition(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -19234,7 +19234,7 @@ pub fn op_hash_grace_load_partition(
     }
 }
 
-pub fn op_hash_grace_next_probe(
+pub(super) fn op_hash_grace_next_probe(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -19282,7 +19282,7 @@ pub fn op_hash_grace_next_probe(
     }
 }
 
-pub fn op_hash_grace_advance_partition(
+pub(super) fn op_hash_grace_advance_partition(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -19485,7 +19485,7 @@ fn execute_turso_version(version_integer: i64) -> String {
 
 /// Coerce a value to i64 using the same non-NULL conversion rules as
 /// SQLite's OP_AddImm.
-pub fn extract_int_value<V: AsValueRef>(value: V) -> i64 {
+pub(crate) fn extract_int_value<V: AsValueRef>(value: V) -> i64 {
     let value = value.as_value_ref();
     match value {
         ValueRef::Numeric(Numeric::Integer(i)) => i,
@@ -19498,7 +19498,7 @@ pub fn extract_int_value<V: AsValueRef>(value: V) -> i64 {
     }
 }
 
-pub fn op_max_pgcnt(
+pub(super) fn op_max_pgcnt(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -19546,22 +19546,22 @@ pub enum OpJournalModeSubState {
 /// Holds the state for the journal mode change operation
 #[derive(Default)]
 pub struct OpJournalModeState {
-    pub sub_state: OpJournalModeSubState,
+    sub_state: OpJournalModeSubState,
     /// The previous journal mode (before the change)
     pub prev_mode: Option<journal_mode::JournalMode>,
     /// The new journal mode we're changing to
-    pub new_mode: Option<journal_mode::JournalMode>,
+    new_mode: Option<journal_mode::JournalMode>,
     /// Checkpoint state machine for MVCC mode
-    pub checkpoint_sm: Option<StateMachine<Box<MvccCheckpointStateMachine>>>,
+    checkpoint_sm: Option<StateMachine<Box<MvccCheckpointStateMachine>>>,
     /// Bootstrap state machine when switching into MVCC mode
-    pub bootstrap_state: BootstrapState,
+    bootstrap_state: BootstrapState,
     /// Page reference for writing header
-    pub page_ref: Option<PageRef>,
+    page_ref: Option<PageRef>,
     /// Abandonment guard for the WAL→MVCC switch. Armed in `Finalize` once the
     /// store is installed and the connection demoted; disarmed only on
     /// successful bootstrap. If the statement is reset/dropped while parked at a
     /// bootstrap yield, dropping this guard restores in-memory state.
-    pub bootstrap_guard: Option<MvccBootstrapGuard>,
+    bootstrap_guard: Option<MvccBootstrapGuard>,
 }
 
 impl OpJournalModeState {
@@ -19586,7 +19586,7 @@ impl OpJournalModeState {
 /// and the DB-wide `mv_store` installed but un-bootstrapped (`global_header =
 /// None`), which other connections can trip an assertion on at commit. Mirrors
 /// `MvccVacuumGuard` in `vacuum.rs`.
-pub struct MvccBootstrapGuard {
+struct MvccBootstrapGuard {
     connection: Arc<Connection>,
     completed: bool,
 }
@@ -19622,7 +19622,7 @@ impl Drop for MvccBootstrapGuard {
     }
 }
 
-pub fn op_journal_mode(
+pub(super) fn op_journal_mode(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -19967,7 +19967,7 @@ fn op_journal_mode_inner(
     }
 }
 
-pub fn op_filter(
+pub(super) fn op_filter(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -20018,7 +20018,7 @@ pub fn op_filter(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_filter_add(
+pub(super) fn op_filter_add(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -20069,7 +20069,7 @@ where
 
 /// Phases for the VACUUM INTO opcode wrapper.
 #[derive(Default)]
-pub(crate) enum VacuumIntoOpPhase {
+enum VacuumIntoOpPhase {
     /// Initial state - validate preconditions and create output database.
     #[default]
     Init,
@@ -20083,7 +20083,7 @@ pub(crate) enum VacuumIntoOpPhase {
 
 /// Holds the state for the VACUUM INTO opcode operation.
 #[derive(Default)]
-pub(crate) struct VacuumIntoOpContext {
+pub(super) struct VacuumIntoOpContext {
     phase: VacuumIntoOpPhase,
     /// Database index for the source schema.
     source_db_id: usize,
@@ -20114,7 +20114,7 @@ pub(crate) struct VacuumIntoOpContext {
 /// 7. Creates triggers, views, and rootpage = 0 objects last (after data copy).
 ///    Custom index methods (FTS, vector) recreate and backfill their backing
 ///    indexes from the copied table data in this phase.
-pub fn op_vacuum_into(
+pub(super) fn op_vacuum_into(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -20155,7 +20155,7 @@ pub fn op_vacuum_into(
 }
 
 /// Clean up any VACUUM or VACUUM INTO state on error or abort.
-pub(crate) fn cleanup_vacuum_state(
+pub(super) fn cleanup_vacuum_state(
     connection: &Arc<Connection>,
     state: &mut ProgramState,
 ) -> Result<()> {
@@ -20464,7 +20464,7 @@ fn op_vacuum_into_inner(
 
 /// In-place VACUUM - compact the database via target build + direct-WAL
 /// copy-back. The opcode owns the source transaction lifecycle.
-pub fn op_vacuum(
+pub(super) fn op_vacuum(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
