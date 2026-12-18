@@ -81,6 +81,9 @@ expect {
     2
 }
 
+# The left side is evaluated once. The counter values in each row follow
+# the evaluate-once order, which gives 2 rows. SQLite evaluates the lower
+# bound before the left side and skips the upper bound, so its count is 0.
 @backend cli
 @skip-if sqlite "uses the Turso test-only counter"
 test between-subquery-lhs-and-bounds {
@@ -92,7 +95,7 @@ test between-subquery-lhs-and-bounds {
         AND (SELECT test_nondet_counter() % 2 + t.a * 0);
 }
 expect {
-    0
+    2
 }
 
 @backend cli

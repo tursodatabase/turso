@@ -858,17 +858,39 @@ fn exprs_match(
                 subquery_id: id1,
                 lhs: lhs1,
                 not_in: not_in1,
-                ..
+                query_type: query_type1,
             },
             Expr::SubqueryResult {
                 subquery_id: id2,
                 lhs: lhs2,
                 not_in: not_in2,
-                ..
+                query_type: query_type2,
             },
         ) => {
+            // Planning gives the registers of a subquery to the copies of its
+            // expression that it walks, so register fields do not distinguish
+            // copies. The kind does, and for a row value so do its width and
+            // column: different columns are different values.
+            let query_type_matches = match (query_type1, query_type2) {
+                (ast::SubqueryType::Exists { .. }, ast::SubqueryType::Exists { .. }) => true,
+                (ast::SubqueryType::In { .. }, ast::SubqueryType::In { .. }) => true,
+                (
+                    ast::SubqueryType::RowValue {
+                        num_regs: num_regs1,
+                        column: column1,
+                        ..
+                    },
+                    ast::SubqueryType::RowValue {
+                        num_regs: num_regs2,
+                        column: column2,
+                        ..
+                    },
+                ) => num_regs1 == num_regs2 && column1 == column2,
+                _ => false,
+            };
             id1 == id2
                 && not_in1 == not_in2
+                && query_type_matches
                 && match (lhs1, lhs2) {
                     (Some(lhs1), Some(lhs2)) => {
                         exprs_match(lhs1, lhs2, operands_can_swap, self_table)
@@ -3162,6 +3184,33 @@ pub mod tests {
             end: Box::new(Expr::Literal(Literal::Numeric("65".to_string()))),
         };
         assert!(!exprs_are_equivalent(&expr1, &expr3));
+    }
+    #[test]
+    fn test_subquery_result_equivalence_distinguishes_columns() {
+        let row_value = |column: usize, result_reg_start: usize| Expr::SubqueryResult {
+            subquery_id: TableInternalId::from(7),
+            lhs: None,
+            not_in: false,
+            query_type: ast::SubqueryType::RowValue {
+                result_reg_start,
+                num_regs: 2,
+                column,
+                row_count_reg: None,
+            },
+        };
+        // Different columns of one row subquery are different values.
+        assert!(!exprs_are_equivalent(&row_value(0, 10), &row_value(1, 10)));
+        // Copies of the same column in different registers still match:
+        // planning replans a subquery copy into other registers.
+        assert!(exprs_are_equivalent(&row_value(1, 10), &row_value(1, 20)));
+        // A row value is not an EXISTS result of the same subquery.
+        let exists = Expr::SubqueryResult {
+            subquery_id: TableInternalId::from(7),
+            lhs: None,
+            not_in: false,
+            query_type: ast::SubqueryType::Exists { result_reg: 10 },
+        };
+        assert!(!exprs_are_equivalent(&row_value(0, 10), &exists));
     }
     #[test]
     fn test_cast_exprs_equivalent() {

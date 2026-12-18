@@ -804,8 +804,12 @@ fn rewrite_as_semi_or_anti_join(
         .take_scalar_subquery_affinities_from(&mut inner_plan.table_references);
 
     // The terms now run in the outer plan, so prior access choices do not apply.
+    // A virtual term stays consumed: it is a planning hint for its BETWEEN
+    // term, which runs in the outer plan.
     for mut term in inner_plan.where_clause {
-        term.consumed = false;
+        if term.origin != WhereTermOrigin::Virtual {
+            term.consumed = false;
+        }
         plan.where_clause.push(term);
     }
 
@@ -925,7 +929,11 @@ fn try_rewrite_single_value_aggregate(
         let tables = collect_table_refs(&term.expr);
         if !tables.iter().any(|table| outer_table_ids.contains(table)) {
             let mut term = term.clone();
-            term.consumed = false;
+            // A virtual term stays consumed: the BETWEEN term in `inner_where`
+            // evaluates the same condition.
+            if term.origin != WhereTermOrigin::Virtual {
+                term.consumed = false;
+            }
             inner_where.push(term);
             continue;
         }
@@ -1152,6 +1160,10 @@ fn rewrite_aggregate_as_join_then_group(
 
     for mut term in inner_plan.where_clause {
         term.origin = match term.origin {
+            // A virtual term is a planning hint for its BETWEEN term. The
+            // BETWEEN term moves to the outer join and evaluates the same
+            // condition, so the hint is dropped.
+            WhereTermOrigin::Virtual => continue,
             WhereTermOrigin::TableFunction(_) => {
                 WhereTermOrigin::TableFunction(JoinOrigin::Outer(inner_table_id))
             }

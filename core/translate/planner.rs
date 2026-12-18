@@ -13,7 +13,11 @@ use crate::translate::plan::BitSet;
 use crate::translate::plan::{Window, WindowFunction};
 use crate::translate::{
     emitter::Resolver,
-    expr::{expr_is_nondeterministic, expr_is_volatile, expr_vector_size, BindScope, WalkControl},
+    expr::{
+        between_comparison_casts, cast_expression, expr_is_nondeterministic, expr_is_volatile,
+        expr_vector_size, BindScope, WalkControl,
+    },
+    expr_context::ExprContext,
     plan::{NonFromClauseSubquery, SubqueryOrigin, SubqueryState},
     select::{bare_name, clause_visibility},
 };
@@ -609,8 +613,75 @@ pub(super) fn parse_where(
             binder,
             connection,
         )?;
+        let first_where_term = out_where_clause.len();
         break_predicate_at_and_boundaries(*where_expr, out_where_clause);
+        add_virtual_between_terms(
+            out_where_clause,
+            first_where_term,
+            table_references,
+            resolver,
+        )?;
     }
+    Ok(())
+}
+
+/// Add the planner-only comparison terms for each plain BETWEEN term that
+/// [rewrite_between_exprs] kept in `where_clause[first_term..]`.
+///
+/// The BETWEEN term stays in the WHERE clause, so its left side is evaluated
+/// once. The comparison terms give constraint extraction and range planning
+/// the range of each bound, so an index on either side can still be used, as
+/// SQLite's virtual BETWEEN terms do. Each term is consumed because the
+/// BETWEEN term checks the same condition.
+fn add_virtual_between_terms(
+    where_clause: &mut Vec<WhereTerm>,
+    first_term: usize,
+    table_references: &TableReferences,
+    resolver: &Resolver,
+) -> Result<()> {
+    let mut virtual_terms = Vec::new();
+    for term in &where_clause[first_term..] {
+        let Expr::Between {
+            lhs,
+            not: false,
+            start,
+            end,
+        } = &term.expr
+        else {
+            continue;
+        };
+        // The bounds already have the casts that the dialect chooses for a
+        // bound. The dialect can cast the left side differently for each
+        // comparison, so cast it here as the BETWEEN translation does.
+        let (lower_lhs, upper_lhs) = if resolver.schema().type_registry().is_empty() {
+            (lhs.as_ref().clone(), lhs.as_ref().clone())
+        } else {
+            let context = ExprContext::new(Some(table_references), resolver);
+            let env = context.type_env();
+            let dialect = resolver.catalog.dialect.as_ref();
+            let [lower_types, upper_types] =
+                between_comparison_casts(lhs, start, end, false, &env, dialect)?;
+            (
+                cast_expression(lhs.as_ref().clone(), lower_types[0].clone()),
+                cast_expression(lhs.as_ref().clone(), upper_types[0].clone()),
+            )
+        };
+        virtual_terms.push(WhereTerm {
+            expr: Expr::Binary(
+                Box::new(lower_lhs),
+                ast::Operator::GreaterEquals,
+                start.clone(),
+            ),
+            origin: WhereTermOrigin::Virtual,
+            consumed: true,
+        });
+        virtual_terms.push(WhereTerm {
+            expr: Expr::Binary(Box::new(upper_lhs), ast::Operator::LessEquals, end.clone()),
+            origin: WhereTermOrigin::Virtual,
+            consumed: true,
+        });
+    }
+    where_clause.extend(virtual_terms);
     Ok(())
 }
 
@@ -716,28 +787,31 @@ pub fn rewrite_between_exprs(expr: &mut Expr, resolver: Option<&Resolver<'_>>) -
             end,
         } = e
         {
-            if is_literal_between_bound(start) && is_literal_between_bound(end) {
-                let mut lhs_has_subquery = false;
-                walk_expr(lhs, &mut |expr| {
-                    if matches!(
-                        expr,
-                        Expr::Subquery(_)
-                            | Expr::Exists(_)
-                            | Expr::InSelect { .. }
-                            | Expr::SubqueryResult { .. }
-                    ) {
-                        lhs_has_subquery = true;
-                        return Ok(WalkControl::SkipChildren);
-                    }
-                    Ok(WalkControl::Continue)
-                })?;
-                let lhs_is_nondeterministic = match resolver {
-                    Some(resolver) => expr_is_nondeterministic(lhs, resolver)?,
-                    None => false,
-                };
-                if lhs_has_subquery || lhs_is_nondeterministic {
-                    return Ok(WalkControl::Continue);
+            // A left side that contains a subquery or a nondeterministic
+            // function must not be rewritten into two comparisons: each
+            // comparison would evaluate the left side again, per row.
+            // Keeping the BETWEEN node lets its translation evaluate the
+            // left side once into a register and reuse it for both bounds.
+            let mut lhs_has_subquery = false;
+            walk_expr(lhs, &mut |expr| {
+                if matches!(
+                    expr,
+                    Expr::Subquery(_)
+                        | Expr::Exists(_)
+                        | Expr::InSelect { .. }
+                        | Expr::SubqueryResult { .. }
+                ) {
+                    lhs_has_subquery = true;
+                    return Ok(WalkControl::SkipChildren);
                 }
+                Ok(WalkControl::Continue)
+            })?;
+            let lhs_is_nondeterministic = match resolver {
+                Some(resolver) => expr_is_nondeterministic(lhs, resolver)?,
+                None => false,
+            };
+            if lhs_has_subquery || lhs_is_nondeterministic {
+                return Ok(WalkControl::Continue);
             }
 
             let lhs_expr = std::mem::take(lhs.as_mut());
@@ -778,15 +852,6 @@ pub fn rewrite_between_exprs(expr: &mut Expr, resolver: Option<&Resolver<'_>>) -
         Ok(WalkControl::Continue)
     })?;
     Ok(())
-}
-
-fn is_literal_between_bound(expr: &Expr) -> bool {
-    match expr {
-        Expr::Literal(_) => true,
-        Expr::Unary(_, inner) => is_literal_between_bound(inner),
-        Expr::Parenthesized(exprs) if exprs.len() == 1 => is_literal_between_bound(&exprs[0]),
-        _ => false,
-    }
 }
 
 /**

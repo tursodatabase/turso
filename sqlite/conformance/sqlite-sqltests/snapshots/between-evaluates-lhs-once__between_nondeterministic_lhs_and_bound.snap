@@ -1,0 +1,30 @@
+---
+source: between-evaluates-lhs-once.sqltest
+expression: SELECT id FROM t WHERE random() BETWEEN lo AND random();
+info:
+  statement_type: SELECT
+  tables:
+  - t
+  setup_blocks:
+  - between_schema
+  database: ':memory:'
+---
+QUERY PLAN
+`--SCAN t
+
+BYTECODE
+addr  opcode       p1  p2  p3  p4          p5  comment
+   0  Init          0  12   0               0  Start at 12
+   1  OpenRead      0   2   0  k(3,B,B,B)   0  table=t, root=2, iDb=0
+   2  Rewind        0  11   0               0  Rewind table t
+   3    Function    0   3   2  random       0  r[2]=func()
+   4    Column      0   1   5               0  r[5]=t.lo
+   5    Lt          2   5  10  Binary       0  if r[2]<r[5] goto 10
+   6    Function    0   8   7  random       0  r[7]=func()
+   7    Gt          2   7  10  Binary       0  if r[2]>r[7] goto 10
+   8    RowId       0   1   0               0  r[1]=t.rowid
+   9    ResultRow   1   1   0               0  output=r[1]
+  10  Next          0   3   0               1
+  11  Halt          0   0   0               0
+  12  Transaction   0   1   1               0  iDb=0 tx_mode=Read
+  13  Goto          0   1   0               0

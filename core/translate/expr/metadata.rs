@@ -30,21 +30,78 @@ pub(super) fn translate_between_expr(
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
-    let mut between_expr = between_expr.clone();
+    let ast::Expr::Between { not, .. } = between_expr else {
+        unreachable!("translate_between_expr expects Expr::Between");
+    };
+    let (between_resolver, lower, upper) =
+        between_comparison_exprs(program, referenced_tables, between_expr, resolver)?;
+
+    let lower_reg = program.alloc_register();
+    binary_expr_shared(
+        program,
+        referenced_tables,
+        &lower,
+        lower_reg,
+        resolver,
+        &between_resolver,
+        BinaryEmitMode::Value,
+    )?;
+    let upper_reg = program.alloc_register();
+    binary_expr_shared(
+        program,
+        referenced_tables,
+        &upper,
+        upper_reg,
+        resolver,
+        &between_resolver,
+        BinaryEmitMode::Value,
+    )?;
+
+    program.emit_insn(if *not {
+        Insn::Or {
+            lhs: lower_reg,
+            rhs: upper_reg,
+            dest: target_register,
+        }
+    } else {
+        Insn::And {
+            lhs: lower_reg,
+            rhs: upper_reg,
+            dest: target_register,
+        }
+    });
+
+    Ok(target_register)
+}
+
+/// Translates the left side of a BETWEEN once, and returns the two
+/// comparisons that make up the BETWEEN together with the resolver that
+/// holds the left-side registers. Both comparisons use that resolver for the
+/// left side, so the left side does not run again.
+pub(super) fn between_comparison_exprs<'a>(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    between_expr: &ast::Expr,
+    resolver: &Resolver<'a>,
+) -> Result<(Resolver<'a>, ast::Expr, ast::Expr)> {
     let ast::Expr::Between {
-        ref mut lhs,
+        lhs,
         not,
-        ref mut start,
-        ref mut end,
+        start,
+        end,
     } = between_expr
     else {
-        unreachable!("translate_between_expr expects Expr::Between");
+        unreachable!("between_comparison_exprs expects Expr::Between");
     };
 
     let lhs_len = expr_vector_size(lhs)?;
     let lhs_reg = program.alloc_registers(lhs_len);
     translate_row_value(program, referenced_tables, lhs, lhs_len, lhs_reg, resolver)?;
 
+    // Cache the left-side components so each comparison reuses the registers
+    // above instead of evaluating the left side again. Bounds are translated
+    // with the plain resolver: a bound that equals the left side is a
+    // separate evaluation and must not reuse a cached register.
     let mut between_resolver = resolver.fork_with_expr_cache();
     between_resolver.enable_expr_to_reg_cache();
     for idx in 0..lhs_len {
@@ -52,68 +109,30 @@ pub(super) fn translate_between_expr(
         between_resolver.cache_expr_reg(std::borrow::Cow::Owned(component), lhs_reg + idx);
     }
 
-    let (lower_expr, upper_expr, combine_op) = build_between_terms(
-        std::mem::take(lhs),
-        not,
-        std::mem::take(start),
-        std::mem::take(end),
-    );
-    let lower_reg = program.alloc_register();
-    translate_expr(
-        program,
-        referenced_tables,
-        &lower_expr,
-        lower_reg,
-        &between_resolver,
-    )?;
-    let upper_reg = program.alloc_register();
-    translate_expr(
-        program,
-        referenced_tables,
-        &upper_expr,
-        upper_reg,
-        &between_resolver,
-    )?;
-
-    program.emit_insn(match combine_op {
-        ast::Operator::And => Insn::And {
-            lhs: lower_reg,
-            rhs: upper_reg,
-            dest: target_register,
-        },
-        ast::Operator::Or => Insn::Or {
-            lhs: lower_reg,
-            rhs: upper_reg,
-            dest: target_register,
-        },
-        _ => unreachable!("BETWEEN combine operator must be AND/OR"),
-    });
-
-    Ok(target_register)
-}
-
-pub(super) fn build_between_terms(
-    lhs: ast::Expr,
-    not: bool,
-    start: ast::Expr,
-    end: ast::Expr,
-) -> (ast::Expr, ast::Expr, ast::Operator) {
-    let (lower_op, upper_op, combine_op) = if not {
-        (
-            ast::Operator::Less,
-            ast::Operator::Greater,
-            ast::Operator::Or,
-        )
+    let (lower_op, upper_op) = if *not {
+        (ast::Operator::Less, ast::Operator::Greater)
     } else {
+        (ast::Operator::GreaterEquals, ast::Operator::LessEquals)
+    };
+    // The dialect can cast the left side differently for each comparison.
+    // Build each comparison with that cast; the left side still comes from
+    // the registers above through `between_resolver`.
+    let (lower_lhs, upper_lhs) = if resolver.schema().type_registry().is_empty() {
+        (lhs.as_ref().clone(), lhs.as_ref().clone())
+    } else {
+        let context = ExprContext::new(referenced_tables, resolver);
+        let env = context.type_env();
+        let dialect = resolver.catalog.dialect.as_ref();
+        let [lower_types, upper_types] =
+            between_comparison_casts(lhs, start, end, *not, &env, dialect)?;
         (
-            ast::Operator::GreaterEquals,
-            ast::Operator::LessEquals,
-            ast::Operator::And,
+            cast_expression(lhs.as_ref().clone(), lower_types[0].clone()),
+            cast_expression(lhs.as_ref().clone(), upper_types[0].clone()),
         )
     };
-    let lower_expr = ast::Expr::Binary(Box::new(lhs.clone()), lower_op, Box::new(start));
-    let upper_expr = ast::Expr::Binary(Box::new(lhs), upper_op, Box::new(end));
-    (lower_expr, upper_expr, combine_op)
+    let lower = ast::Expr::Binary(Box::new(lower_lhs), lower_op, start.clone());
+    let upper = ast::Expr::Binary(Box::new(upper_lhs), upper_op, end.clone());
+    Ok((between_resolver, lower, upper))
 }
 
 #[instrument(skip_all, level = Level::DEBUG)]

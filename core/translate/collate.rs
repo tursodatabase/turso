@@ -15,7 +15,7 @@ use crate::{
         catalog::CatalogContext,
         emitter::Resolver,
         expr::{
-            common_type_input, expr_dialect_type,
+            between_comparison_casts, cast_expression, common_type_input, expr_dialect_type,
             expr_type::{
                 first_and_third_arguments, iif_values, query_column_type, same_type_def, type_of,
                 type_ordering, ExprType,
@@ -1084,12 +1084,22 @@ pub(crate) fn check_expr_collation(expr: &Expr, context: &ExprContext<'_, '_>) -
                 Ok(())
             }
         }
-        // Compiled as `lhs >= start AND lhs <= end`.
+        // Compiled as `lhs >= start AND lhs <= end`. Each comparison casts the
+        // left side by its own operator, so check it with that cast.
         Expr::Between {
-            lhs, start, end, ..
+            lhs,
+            not,
+            start,
+            end,
         } => {
-            check_comparison(lhs, start, context)?;
-            check_comparison(lhs, end, context)
+            let env = context.type_env();
+            let dialect = context.catalog().dialect.as_ref();
+            let [lower_types, upper_types] =
+                between_comparison_casts(lhs, start, end, *not, &env, dialect)?;
+            let lower_lhs = cast_expression(lhs.as_ref().clone(), lower_types[0].clone());
+            check_comparison(&lower_lhs, start, context)?;
+            let upper_lhs = cast_expression(lhs.as_ref().clone(), upper_types[0].clone());
+            check_comparison(&upper_lhs, end, context)
         }
         Expr::InList { lhs, rhs, .. } => {
             let operands =

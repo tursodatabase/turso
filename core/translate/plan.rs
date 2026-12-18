@@ -397,13 +397,19 @@ pub(crate) enum WhereTermOrigin {
     /// This term also has a join origin. The separate variant lets the
     /// unmatched-right read rebuild the argument instead of treating it as an ON term.
     TableFunction(JoinOrigin),
+    /// A comparison that the planner derives from a BETWEEN term.
+    ///
+    /// The BETWEEN term stays in the WHERE clause and evaluates its left side
+    /// once. This term only gives the optimizer the range of one bound, so an
+    /// index on either side can be used. It is consumed and never evaluated.
+    Virtual,
 }
 
 impl WhereTermOrigin {
     /// Get the join origin when the term belongs to a join source.
     pub(crate) fn join_origin(self) -> Option<JoinOrigin> {
         match self {
-            Self::Where => None,
+            Self::Where | Self::Virtual => None,
             Self::Join(origin) | Self::TableFunction(origin) => Some(origin),
         }
     }
@@ -416,7 +422,7 @@ impl WhereTermOrigin {
     pub(super) fn table_function_table(self) -> Option<TableInternalId> {
         match self {
             Self::TableFunction(origin) => Some(origin.right_table()),
-            Self::Where | Self::Join(_) => None,
+            Self::Where | Self::Join(_) | Self::Virtual => None,
         }
     }
 }

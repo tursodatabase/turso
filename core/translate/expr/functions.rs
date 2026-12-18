@@ -26,7 +26,8 @@ pub(super) fn translate_like_base(
     else {
         crate::bail_parse_error!("expected Like expression");
     };
-    if let Some(result_reg) = emit_custom_type_operator(program, referenced_tables, expr, resolver)?
+    if let Some(result_reg) =
+        emit_custom_type_operator(program, referenced_tables, expr, resolver, resolver)?
     {
         if result_reg != target_register {
             program.emit_insn(Insn::Copy {
