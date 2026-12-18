@@ -703,25 +703,39 @@ pub(super) fn bind_view_table(
     binder: &mut BindContext<'_>,
     connection: &Arc<Connection>,
 ) -> Result<Arc<BTreeTable>> {
-    let columns =
-        crate::translate::expand::view_columns(resolver, binder, view, namespace, connection)?
-            .iter()
-            .map(|column| {
-                let mut plain = Column::new(
-                    column.name.clone(),
-                    column.ty_str.clone(),
-                    None,
-                    None,
-                    column.ty(),
-                    column.text_collation(),
-                    ColDef::default(),
-                );
-                if plain.affinity() != column.affinity() {
-                    plain.override_affinity(column.affinity());
-                }
-                plain
-            })
-            .try_collect()?;
+    // The columns of the view as a query that reads the view sees them: the
+    // result columns of the SELECT of the view, with the names of its column
+    // list.
+    let mut references = TableReferences::new_empty();
+    crate::translate::expand::parse_view_table(
+        &mut references,
+        resolver,
+        binder,
+        view,
+        namespace,
+        &ast::Name::exact(view.name.clone()),
+        None,
+        connection,
+    )?;
+    let columns = references.joined_tables()[0]
+        .columns()
+        .iter()
+        .map(|column| {
+            let mut plain = Column::new(
+                column.name.clone(),
+                column.ty_str.clone(),
+                None,
+                None,
+                column.ty(),
+                column.text_collation(),
+                ColDef::default(),
+            );
+            if plain.affinity() != column.affinity() {
+                plain.override_affinity(column.affinity());
+            }
+            plain
+        })
+        .try_collect()?;
     Ok(Arc::new(BTreeTable::new(
         resolver.schema().ident_rules(),
         0,
