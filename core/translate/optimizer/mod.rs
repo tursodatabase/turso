@@ -5195,7 +5195,7 @@ mod tests {
     fn empty_resolver<'a>(
         schema: &'a Schema,
         database_schemas: &'a RwLock<HashMap<usize, crate::sync::Arc<Schema>>>,
-        temp_database: &'a RwLock<Option<crate::connection::TempDatabase>>,
+        temp_database: &'a RwLock<Option<Box<crate::connection::TempDatabase>>>,
         attached_databases: &'a RwLock<DatabaseCatalog>,
         namespaces: &'a crate::Qualifiers,
         syms: &'a SymbolTable,

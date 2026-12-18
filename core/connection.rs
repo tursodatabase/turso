@@ -125,8 +125,10 @@ pub(crate) struct TempDatabase {
 /// boundaries, and `schema_did_change` is flipped from inside `SetCookie`.
 pub(crate) struct TempDbContext {
     /// Per-connection temp database (`TEMP_DB_ID`/schema `temp`).
-    /// Lazily initialized on first temp DDL.
-    pub(crate) database: RwLock<Option<TempDatabase>>,
+    /// Lazily initialized on first temp DDL. Boxed, because most
+    /// connections make no temp database, and each connection keeps this
+    /// field.
+    pub(crate) database: RwLock<Option<Box<TempDatabase>>>,
     /// Last committed snapshot of `database.read().as_ref().unwrap().db.schema`.
     /// Updated on successful commit and consulted on full-txn rollback
     /// to restore the in-memory temp schema (there is no shared
@@ -1121,7 +1123,7 @@ impl Connection {
         let mut guard = self.temp.database.write();
         if guard.is_none() {
             self.has_non_main_pagers.store(true, Ordering::Release);
-            *guard = Some(temp_db);
+            *guard = Some(Box::new(temp_db));
         }
         Ok(())
     }
