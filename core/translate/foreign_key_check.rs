@@ -19,7 +19,7 @@ struct ChildToCheck {
     items: Vec<FkCheckItem>,
 }
 
-pub fn translate_foreign_key_check(
+pub(super) fn translate_foreign_key_check(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     database_id: usize,
@@ -128,7 +128,7 @@ enum OpenParent<'a> {
 /// row breaks a foreign key when its key has no NULL and no parent row has that
 /// key. `on_violation` gets the foreign key, the registers of the columns of
 /// the row and the register of its rowid.
-pub(crate) fn emit_check_of_child(
+pub(super) fn emit_check_of_child(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     database_id: usize,

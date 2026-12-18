@@ -27,7 +27,7 @@ use compact_str::CompactString;
 
 /// Maximum number of errors to report with integrity check. If we exceed this number we will
 /// short circuit the procedure and return early to not waste time. SQLite uses 100 as default.
-pub const MAX_INTEGRITY_CHECK_ERRORS: usize = 100;
+pub(super) const MAX_INTEGRITY_CHECK_ERRORS: usize = 100;
 
 enum BoundIndexColumn {
     Column(usize),
@@ -44,7 +44,7 @@ struct BoundIntegrityIndex {
 }
 
 /// Translate PRAGMA integrity_check.
-pub fn translate_integrity_check(
+pub(super) fn translate_integrity_check(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     database_id: usize,
@@ -62,7 +62,7 @@ pub fn translate_integrity_check(
 }
 
 /// Translate PRAGMA quick_check.
-pub fn translate_quick_check(
+pub(super) fn translate_quick_check(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     database_id: usize,
