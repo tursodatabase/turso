@@ -5,15 +5,32 @@ use turso_core::ast;
 use turso_core::schema::{SqliteTriggerData, Trigger};
 use turso_core::trigger_body::TriggerBodyBuilder;
 use turso_core::Result;
+use turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED;
+
+use crate::error::sqlstate_error;
+use crate::triggers::PgTriggerData;
 
 /// Writes the commands of `trigger` into `builder`, in their order. The parser
-/// of tursopg falls back to the parser of core, so a trigger can have
-/// commands in the syntax of core. Such a command runs as in a SQLite
-/// trigger.
+/// of tursopg falls back to the parser of core, so a trigger of
+/// `sqlite_schema` can have commands in the syntax of core. Such a command
+/// runs as in a SQLite trigger.
 pub(crate) fn compile_trigger_body(
     trigger: &Trigger,
     builder: &mut TriggerBodyBuilder<'_>,
 ) -> Result<()> {
+    // FIXME(pg-plpgsql): The body of a trigger of pg_trigger calls its
+    // trigger function, and tursopg cannot run one. A compiled PL/pgSQL
+    // function replaces this refusal.
+    if PgTriggerData::of(trigger).is_some() {
+        return Err(sqlstate_error(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            format!(
+                "the statement fires trigger \"{}\", and tursopg cannot run a trigger function yet",
+                trigger.name
+            ),
+            None,
+        ));
+    }
     for command in &SqliteTriggerData::of(trigger).commands {
         // FIXME(pg-plpgsql): tursopg cannot run a trigger function. In a test
         // build, the parser makes the trigger `EXECUTE FUNCTION
