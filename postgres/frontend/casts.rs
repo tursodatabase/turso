@@ -29,9 +29,9 @@ use turso_core::{
     numeric_function, stored_numeric_from_text, stored_numeric_text, Connection, LimboError,
     Numeric, NumericFunction, Result, Value,
 };
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_CANNOT_COERCE, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_FEATURE_NOT_SUPPORTED,
-    SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_CANNOT_COERCE, ERRCODE_DATATYPE_MISMATCH, ERRCODE_FEATURE_NOT_SUPPORTED,
+    ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -420,7 +420,7 @@ pub(crate) fn resolve(
     }
     let (sqlstate, message) = match context {
         CastContext::Assignment => (
-            SQLSTATE_DATATYPE_MISMATCH,
+            ERRCODE_DATATYPE_MISMATCH,
             format!(
                 "a value of type {} cannot be assigned to type {}",
                 source.name(),
@@ -428,7 +428,7 @@ pub(crate) fn resolve(
             ),
         ),
         _ => (
-            SQLSTATE_CANNOT_COERCE,
+            ERRCODE_CANNOT_COERCE,
             format!(
                 "cannot cast type {} to {}",
                 source.formatted_name(),
@@ -620,7 +620,7 @@ fn from_jsonb(connection: &Arc<Connection>, value: &Value, target: CastType) -> 
         _ => return Ok(value.clone()),
     };
     Err(sqlstate_error(
-        SQLSTATE_INVALID_PARAMETER_VALUE,
+        ERRCODE_INVALID_PARAMETER_VALUE,
         format!(
             "cannot cast jsonb {kind} to type {}",
             target.formatted_name()
@@ -697,7 +697,7 @@ fn out_of_range(target: CastType) -> LimboError {
         Int4 => "integer out of range",
         _ => "bigint out of range",
     };
-    sqlstate_error(SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE, message, None)
+    sqlstate_error(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, message, None)
 }
 
 fn to_float(value: &Value, source: CastType, target: CastType) -> Result<Value> {
@@ -757,7 +757,7 @@ pub(crate) fn numeric_text_to_i64(text: &str, target: CastType) -> Result<i64> {
             _ => "bigint",
         };
         return Err(sqlstate_error(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            ERRCODE_FEATURE_NOT_SUPPORTED,
             format!("{message}{kind}"),
             None,
         ));

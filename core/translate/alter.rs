@@ -303,7 +303,7 @@ fn emit_halt_if_table_has_rows(
             constraint_info: None,
             err_code: 1,
             description: message.to_string(),
-            on_error: None,
+            on_error: crate::vdbe::insn::HaltAction::ABORT,
             description_reg: None,
         });
         Ok(())
@@ -443,7 +443,7 @@ fn emit_column_constraints_validation(
                         constraint_info: None,
                         err_code: 1,
                         description: "type mismatch on DEFAULT".to_string(),
-                        on_error: None,
+                        on_error: crate::vdbe::insn::HaltAction::ABORT,
                         description_reg: None,
                     });
                     program.preassign_label_to_next_insn(type_passed);
@@ -493,7 +493,7 @@ fn emit_column_constraints_validation(
                     constraint_info: None,
                     err_code: 1,
                     description: "NOT NULL constraint failed".to_string(),
-                    on_error: None,
+                    on_error: crate::vdbe::insn::HaltAction::ABORT,
                     description_reg: None,
                 });
                 program.preassign_label_to_next_insn(notnull_passed);
@@ -1125,8 +1125,11 @@ pub fn translate_alter_table(
             // Propagate domain CHECK and NOT NULL constraints to the newly
             // added column. Without this, columns typed with a domain would
             // silently skip domain-level enforcement after ALTER TABLE.
+            // The other columns already have the constraints of their
+            // domains.
+            let new_column_index = btree.columns().len() - 1;
             resolver.with_schema(database_id, |schema| {
-                btree.propagate_domain_constraints(schema)
+                btree.propagate_domain_constraints_of_column(schema, new_column_index)
             })?;
             // Refresh local `column` from btree so that domain NOT NULL is
             // visible to the empty-table check below.
@@ -2446,7 +2449,6 @@ fn emit_check_of_row(
     );
     let mut check_resolver = resolver.fork();
     let skip_row_label = program.allocate_label();
-    let check_halt_on_error = program.constraint_halt_on_error(ast::ResolveType::Abort);
     emit_check_constraints(
         program,
         checks,
@@ -2460,7 +2462,6 @@ fn emit_check_of_row(
             .map(|(idx, col)| (col, columns.to_column_reg(idx))),
         connection,
         ast::ResolveType::Abort,
-        check_halt_on_error,
         skip_row_label,
         &table_references,
     )

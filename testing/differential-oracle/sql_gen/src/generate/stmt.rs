@@ -117,6 +117,7 @@ fn collect_capability_allowed_stmts<C: Capabilities>() -> Vec<StmtKind> {
     }
     if C::PRAGMA {
         candidates.push(StmtKind::PragmaForeignKeyList);
+        candidates.push(StmtKind::PragmaDeferForeignKeys);
     }
     if C::BEGIN {
         candidates.push(StmtKind::Begin);
@@ -216,6 +217,8 @@ fn is_stmt_valid_for_schema(
         | StmtKind::Rollback
         | StmtKind::Savepoint
         | StmtKind::Release => true,
+        // A connection setting, valid with any schema.
+        StmtKind::PragmaDeferForeignKeys => true,
         // Stubs — always valid (would require tables for views but weight is 0 anyway)
         StmtKind::CreateView => has_tables,
         StmtKind::DropView => true,
@@ -246,6 +249,7 @@ fn is_stmt_valid_for_dialect(kind: StmtKind, dialect: Dialect) -> bool {
             | StmtKind::Savepoint
             | StmtKind::Release => true,
             StmtKind::PragmaForeignKeyList
+            | StmtKind::PragmaDeferForeignKeys
             | StmtKind::CreateTrigger
             | StmtKind::DropTrigger
             | StmtKind::CreateView
@@ -291,9 +295,12 @@ fn dispatch_stmt_generation<C: Capabilities>(
         StmtKind::CreateIndex => generate_create_index(generator, ctx),
         StmtKind::DropIndex => generate_drop_index(generator, ctx),
         StmtKind::PragmaForeignKeyList => generate_pragma_foreign_key_list(generator, ctx),
+        StmtKind::PragmaDeferForeignKeys => {
+            Ok(generate_pragma_defer_foreign_keys(generator.policy(), ctx))
+        }
         StmtKind::Begin => Ok(Stmt::Begin),
         StmtKind::Commit => Ok(Stmt::Commit),
-        StmtKind::Rollback => Ok(generate_rollback(ctx)),
+        StmtKind::Rollback => Ok(generate_rollback(generator.policy(), ctx)),
         StmtKind::Savepoint => Ok(Stmt::Savepoint(ctx.transaction_mut().new_savepoint_name())),
         StmtKind::Release => generate_release(ctx),
         StmtKind::CreateTrigger => generate_create_trigger(generator, ctx),
@@ -309,11 +316,25 @@ fn dispatch_stmt_generation<C: Capabilities>(
 
 /// Generate `ROLLBACK`, or, when a savepoint is open, `ROLLBACK TO` one of the
 /// open savepoints half of the time.
-fn generate_rollback(ctx: &mut Context) -> Stmt {
-    let open_savepoints = ctx.transaction().savepoints().len();
+fn generate_rollback(policy: &Policy, ctx: &mut Context) -> Stmt {
+    let gap = KnownGap::RollbackToRestoresPragmaDeferredViolationsInSqlite;
+    let transaction = ctx.transaction();
+    let avoid_deferring = policy.avoids(gap) && !transaction.defers_foreign_keys();
+    let savepoints = transaction.savepoints();
+    let mut targets: Vec<String> = savepoints
+        .iter()
+        .filter(|savepoint| !(avoid_deferring && savepoint.started_while_deferring))
+        .map(|savepoint| savepoint.name.clone())
+        .collect();
+    let open_savepoints = savepoints.len();
     if open_savepoints > 0 && ctx.gen_bool() {
-        let index = ctx.gen_range(open_savepoints);
-        return Stmt::Rollback(Some(ctx.transaction().savepoints()[index].clone()));
+        if targets.len() < open_savepoints {
+            ctx.record_avoided_gap(gap);
+        }
+        if !targets.is_empty() {
+            let index = ctx.gen_range(targets.len());
+            return Stmt::Rollback(Some(targets.swap_remove(index)));
+        }
     }
     Stmt::Rollback(None)
 }
@@ -325,7 +346,9 @@ fn generate_release(ctx: &mut Context) -> Result<Stmt, GenError> {
         return Err(GenError::exhausted("release", "no savepoint is open"));
     }
     let index = ctx.gen_range(open_savepoints);
-    Ok(Stmt::Release(ctx.transaction().savepoints()[index].clone()))
+    Ok(Stmt::Release(
+        ctx.transaction().savepoints()[index].name.clone(),
+    ))
 }
 
 /// Generate an INSERT statement.
@@ -503,9 +526,9 @@ pub(super) fn with_rowid_value(
     lit: Literal,
 ) -> Literal {
     let gap = KnownGap::MvccAssignsOtherRowids;
-    let is_rowid = column.primary_key
-        && column.data_type == DataType::Integer
-        && table.primary_key_columns().len() == 1;
+    let is_rowid = table
+        .rowid_alias()
+        .is_some_and(|rowid| rowid.name == column.name);
     if !matches!(lit, Literal::Null) || !is_rowid || !policy.avoids(gap) {
         return lit;
     }
@@ -936,10 +959,7 @@ pub(super) enum Write {
 }
 
 /// `conflict`, or no conflict clause when it would show on `table` a known
-/// gap that the policy avoids. UPDATE OR ROLLBACK on a STRICT table shows
-/// [`KnownGap::OrRollbackRollsBackOnTypeError`] too, but every profile has
-/// generated it since before this gap was found, so only INSERT avoids it:
-/// avoiding it in UPDATE would change the SQL of the other profiles.
+/// gap that the policy avoids.
 pub(super) fn without_conflict_gap(
     ctx: &mut Context,
     policy: &Policy,
@@ -952,11 +972,11 @@ pub(super) fn without_conflict_gap(
         ConflictClause::Replace if sqlite_may_keep_orphan(schema, table) => {
             KnownGap::ReplaceOrUpsertSkipsCheckInSqlite
         }
+        ConflictClause::Replace if replace_may_fail_on_later_unique_index(schema, table, write) => {
+            KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite
+        }
         ConflictClause::Ignore if table.strict && write == Write::Insert => {
             KnownGap::StrictTypeCheckBeforeRowidConflict
-        }
-        ConflictClause::Rollback if table.strict && write == Write::Insert => {
-            KnownGap::OrRollbackRollsBackOnTypeError
         }
         ConflictClause::Replace
         | ConflictClause::Ignore
@@ -989,6 +1009,48 @@ pub(super) fn sqlite_may_keep_orphan(schema: &Schema, table: &Table) -> bool {
         .iter()
         .any(|fk| fk.on_delete == FkAction::SetNull || fk.on_update == FkAction::SetNull);
     references_changed || (sets_null && changed.iter().any(|t| schema.has_trigger(t)))
+}
+
+/// Whether a REPLACE write to `table` can show
+/// [`KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite`]: the
+/// write is an UPDATE of a table that can show the gap, or a table whose
+/// rows the write can change has a trigger and some table can show the gap.
+/// An UPDATE in the body of a trigger uses the conflict clause of the outer
+/// statement, and the schema does not record which tables a trigger writes.
+fn replace_may_fail_on_later_unique_index(schema: &Schema, table: &Table, write: Write) -> bool {
+    (write == Write::Update && later_unique_index_may_fail(schema, table))
+        || (tables_changed_by_write(schema, table)
+            .iter()
+            .any(|t| schema.has_trigger(t))
+            && schema
+                .tables
+                .iter()
+                .any(|t| later_unique_index_may_fail(schema, t)))
+}
+
+/// Whether UPDATE OR REPLACE of `table` can show
+/// [`KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite`]: the
+/// table has two or more UNIQUE indexes, and a foreign key whose ON UPDATE
+/// action is not NO ACTION references it. An INTEGER PRIMARY KEY is the
+/// rowid, not an index, so it does not count.
+fn later_unique_index_may_fail(schema: &Schema, table: &Table) -> bool {
+    let referenced_with_update_action = schema
+        .tables
+        .iter()
+        .flat_map(|child| &child.foreign_keys)
+        .any(|fk| {
+            fk.on_update != FkAction::NoAction
+                && schema
+                    .parent_of(fk)
+                    .is_some_and(|parent| same_table(parent, table))
+        });
+    let rowid = table.rowid_alias();
+    let unique_indexes = schema
+        .candidate_keys(table)
+        .iter()
+        .filter(|key| !matches!((key.as_slice(), rowid), ([name], Some(r)) if *name == r.name))
+        .count();
+    referenced_with_update_action && unique_indexes >= 2
 }
 
 /// The tables whose rows a write to `table` can change: `table` itself, and
@@ -1433,7 +1495,7 @@ pub fn generate_drop_table<C: Capabilities>(
 ) -> Result<Stmt, GenError> {
     let policy = generator.policy();
     let schema = generator.schema();
-    let unreferenced: Vec<&Table> = match policy.dialect {
+    let mut candidates: Vec<&Table> = match policy.dialect {
         Dialect::Sqlite => Vec::new(),
         Dialect::Postgres => schema
             .tables
@@ -1441,17 +1503,61 @@ pub fn generate_drop_table<C: Capabilities>(
             .filter(|table| !is_referenced_by_another_table(schema, table))
             .collect(),
     };
-    let table = if unreferenced.is_empty() {
-        ctx.choose(&schema.tables)
-    } else {
-        ctx.choose(&unreferenced).copied()
+    if candidates.is_empty() {
+        candidates = schema.tables.iter().collect();
     }
-    .ok_or_else(|| GenError::schema_empty("tables"))?;
+    if candidates.is_empty() {
+        return Err(GenError::schema_empty("tables"));
+    }
+    let gap = KnownGap::DropTableUndercountsMissingParentInSqlite;
+    if policy.avoids(gap) {
+        let in_transaction = ctx.transaction().is_open();
+        let before = candidates.len();
+        candidates
+            .retain(|table| !drop_can_undercount_missing_parent(schema, table, in_transaction));
+        if candidates.len() < before {
+            ctx.record_avoided_gap(gap);
+        }
+    }
+    let Some(table) = ctx.choose(&candidates).copied() else {
+        // Every table would show the gap: write DROP TABLE IF EXISTS of a
+        // new name, which drops nothing.
+        let names = schema.tables.iter().map(|t| t.name.clone()).collect();
+        return Ok(Stmt::DropTable(DropTableStmt {
+            table: ctx.gen_unique_name("tbl", &names),
+            if_exists: true,
+        }));
+    };
 
     Ok(Stmt::DropTable(DropTableStmt {
         table: table.qualified_name(),
         if_exists: ctx.gen_bool_with_prob(policy.drop_table_config.if_exists_probability),
     }))
+}
+
+/// Whether DROP TABLE of `table` can show
+/// [`KnownGap::DropTableUndercountsMissingParentInSqlite`]: a foreign key of
+/// `table` has no parent table, and SQLite deletes the rows of `table`
+/// before it drops it. SQLite does that when a foreign key references
+/// `table`, or when deferred violations are open, which needs an open
+/// transaction.
+fn drop_can_undercount_missing_parent(
+    schema: &Schema,
+    table: &Table,
+    in_transaction: bool,
+) -> bool {
+    let has_missing_parent = table
+        .foreign_keys
+        .iter()
+        .any(|fk| schema.parent_of(fk).is_none());
+    let is_referenced = || {
+        schema
+            .tables
+            .iter()
+            .flat_map(|t| &t.foreign_keys)
+            .any(|fk| fk.parent_table == table.name && fk.parent_database == table.database)
+    };
+    has_missing_parent && (in_transaction || is_referenced())
 }
 
 /// Generate an ALTER TABLE statement.
@@ -1816,6 +1922,26 @@ pub fn generate_pragma_foreign_key_list<C: Capabilities>(
         database: table.database.clone(),
         table: table.unqualified_name().to_string(),
     }))
+}
+
+/// Generate `PRAGMA defer_foreign_keys`. Half of the statements set it ON,
+/// because ON defers every foreign key until COMMIT. A quarter set it OFF,
+/// and a quarter read it, which shows whether both engines reset the flag at
+/// the end of a transaction. To avoid
+/// [`KnownGap::RemovedForgottenOrphanUndercountsInSqlite`], a statement
+/// that would set it OFF in an open transaction reads it instead.
+fn generate_pragma_defer_foreign_keys(policy: &Policy, ctx: &mut Context) -> Stmt {
+    let value = match ctx.gen_range(4) {
+        0 => None,
+        1 => Some(false),
+        _ => Some(true),
+    };
+    let gap = KnownGap::RemovedForgottenOrphanUndercountsInSqlite;
+    if value == Some(false) && ctx.transaction().is_open() && policy.avoids(gap) {
+        ctx.record_avoided_gap(gap);
+        return Stmt::PragmaDeferForeignKeys(None);
+    }
+    Stmt::PragmaDeferForeignKeys(value)
 }
 
 /// Generate a CREATE TRIGGER statement. In foreign key runs it is often a

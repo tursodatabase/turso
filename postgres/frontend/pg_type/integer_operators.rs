@@ -10,7 +10,7 @@ use crate::error::sqlstate_error;
 use crate::operators::integer_type;
 use std::sync::Arc;
 use turso_core::{LimboError, OpenOptions, Result};
-use turso_pg_parser::sqlstate::SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE;
+use turso_pg_catalog::errcodes::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE;
 
 /// An operator on integers, and the types of its operands and of its result.
 /// A prefix operator has only a right operand.
@@ -148,7 +148,7 @@ impl IntegerOperator {
         };
         let out_of_range = || {
             sqlstate_error(
-                SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+                ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
                 format!("{} out of range", result_type.sql_name()),
                 None,
             )

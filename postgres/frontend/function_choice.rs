@@ -17,8 +17,8 @@ use crate::procs::procs_named;
 use turso_core::ast;
 use turso_core::dialect::{ChosenFunction, EngineType, FunctionChoice, OperandType};
 use turso_core::{Register, Result, Value};
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_AMBIGUOUS_FUNCTION, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_UNDEFINED_FUNCTION,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_AMBIGUOUS_FUNCTION, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_UNDEFINED_FUNCTION,
 };
 
 /// What a call of a function does when an argument is a numeric.
@@ -124,7 +124,7 @@ pub(crate) fn reject_stored_numeric(name: &str, args: &[Register]) -> Result<()>
 
 fn refused_numeric(name: &str) -> turso_core::LimboError {
     sqlstate_error(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        ERRCODE_FEATURE_NOT_SUPPORTED,
         format!("function {name}(numeric) is not supported"),
         None,
     )
@@ -202,7 +202,7 @@ pub(crate) fn choose_function(
             // FIXME(pg-catalog): A native aggregate cannot be a window function yet, as for numeric.
             if windowed {
                 return Err(sqlstate_error(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
                     format!("{name} of an interval as a window function is not supported"),
                     None,
                 ));
@@ -592,7 +592,7 @@ fn choose_age(args: &[OperandType]) -> Result<FunctionChoice> {
     | OperandType::Null] = args
     {
         return Err(sqlstate_error_with_hint(
-            SQLSTATE_AMBIGUOUS_FUNCTION,
+            ERRCODE_AMBIGUOUS_FUNCTION,
             "function age(unknown) is not unique",
             "Could not choose a best candidate function. You might need to add explicit type casts.",
         ));
@@ -658,7 +658,7 @@ fn choose_row_to_json(args: &[OperandType]) -> Result<FunctionChoice> {
         // PostgreSQL reads the literal as the text of a record, and it has
         // no input for a record whose type is not declared.
         return Err(sqlstate_error(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            ERRCODE_FEATURE_NOT_SUPPORTED,
             "input of anonymous composite types is not implemented",
             None,
         ));
@@ -784,7 +784,7 @@ fn refuse_numbers(name: &str, args: &[OperandType]) -> turso_core::LimboError {
         .collect();
     types.truncate(args.len());
     sqlstate_error(
-        SQLSTATE_UNDEFINED_FUNCTION,
+        ERRCODE_UNDEFINED_FUNCTION,
         format!("function {name}({}) does not exist", types.join(", ")),
         None,
     )
@@ -817,7 +817,7 @@ pub(crate) fn refuse_untyped_next_to_enum(
     });
     if has_enum && has_untyped {
         return Err(sqlstate_error_with_hint(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            ERRCODE_FEATURE_NOT_SUPPORTED,
             format!("{what} of an enum array and a value of unknown type is not supported"),
             "Cast the value to the enum type or to the enum array type.",
         ));

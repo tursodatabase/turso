@@ -47,6 +47,9 @@ impl NamespaceId {
     }
 }
 
+/// The namespaces that a name without a qualifier is looked up in, in order.
+pub(crate) type SearchOrder = smallvec::SmallVec<[NamespaceRef; 1]>;
+
 /// A namespace of one of the connection's databases: the place a name
 /// resolves to, where the object is looked up by its name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -285,8 +288,10 @@ impl Qualifiers {
 
     /// The targets of [`Self::search_order`]. Without a search path, this
     /// does not copy the names of the databases, which the order of each
-    /// compiled statement does not need.
-    pub fn search_order_targets(&self, search_path: Option<&[String]>) -> Vec<NamespaceRef> {
+    /// compiled statement does not need. The list keeps one target inline,
+    /// because each statement makes one and most connections have only the
+    /// main database.
+    pub(crate) fn search_order_targets(&self, search_path: Option<&[String]>) -> SearchOrder {
         if search_path.is_some() {
             return self
                 .search_order(search_path)
@@ -294,7 +299,7 @@ impl Qualifiers {
                 .map(|namespace| namespace.target)
                 .collect();
         }
-        let mut order = vec![NamespaceRef::root_of(MAIN_DB_ID)];
+        let mut order: SearchOrder = smallvec::smallvec![NamespaceRef::root_of(MAIN_DB_ID)];
         order.extend(
             self.attached_databases()
                 .into_iter()
@@ -399,7 +404,10 @@ mod tests {
                 .into_iter()
                 .map(|namespace| namespace.target)
                 .collect();
-            assert_eq!(namespaces.search_order_targets(search_path), targets);
+            assert_eq!(
+                namespaces.search_order_targets(search_path).as_slice(),
+                targets.as_slice()
+            );
         }
     }
 

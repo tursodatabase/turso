@@ -5,8 +5,8 @@ use crate::error::sqlstate_error;
 use turso_core::ast;
 use turso_core::types::{Order, TextInput, Type};
 use turso_core::{LimboError, Result, Value};
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_INVALID_TEXT_REPRESENTATION,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_INVALID_TEXT_REPRESENTATION,
 };
 
 /// PostgreSQL's bytea: bytes, stored as a blob. The bytes compare one by one
@@ -76,7 +76,7 @@ fn read_hex(hex: &str) -> Result<Vec<u8>> {
         at += 1;
         if at == bytes.len() {
             return Err(sqlstate_error(
-                SQLSTATE_INVALID_PARAMETER_VALUE,
+                ERRCODE_INVALID_PARAMETER_VALUE,
                 "invalid hexadecimal data: odd number of digits",
                 None,
             ));
@@ -95,7 +95,7 @@ fn hex_digit(hex: &str, at: usize) -> Result<u8> {
         _ => {
             let bad = hex[at..].chars().next().unwrap_or_default();
             Err(sqlstate_error(
-                SQLSTATE_INVALID_PARAMETER_VALUE,
+                ERRCODE_INVALID_PARAMETER_VALUE,
                 format!("invalid hexadecimal digit: \"{bad}\""),
                 None,
             ))
@@ -130,7 +130,7 @@ fn read_escape_format(text: &str) -> Result<Vec<u8>> {
 
 fn invalid_escape_format() -> LimboError {
     sqlstate_error(
-        SQLSTATE_INVALID_TEXT_REPRESENTATION,
+        ERRCODE_INVALID_TEXT_REPRESENTATION,
         "invalid input syntax for type bytea",
         None,
     )

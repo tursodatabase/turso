@@ -16,10 +16,10 @@ use turso_core::dialect::{
 };
 use turso_core::types::Type as _;
 use turso_core::{LimboError, Result};
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_AMBIGUOUS_FUNCTION, SQLSTATE_CANNOT_COERCE, SQLSTATE_DATATYPE_MISMATCH,
-    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_TEXT_REPRESENTATION,
-    SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_AMBIGUOUS_FUNCTION, ERRCODE_CANNOT_COERCE, ERRCODE_DATATYPE_MISMATCH,
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_TEXT_REPRESENTATION,
+    ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
 };
 
 /// A row of `pg_operator`. A type is the `oid` of its `pg_type` row, and
@@ -184,7 +184,7 @@ fn read_string_literals(operands: &[OperandType], chosen: &ChosenOperator) -> Re
         let input = pg_type_oid(&wanted.name).and_then(crate::pg_type::type_input);
         if let Some(input) = input {
             match input(None, literal) {
-                Err(error) if crate::error::sqlstate(&error) != SQLSTATE_FEATURE_NOT_SUPPORTED => {
+                Err(error) if crate::error::sqlstate(&error) != ERRCODE_FEATURE_NOT_SUPPORTED => {
                     return Err(error)
                 }
                 _ => {}
@@ -1027,7 +1027,7 @@ fn keep_the_category_of_unknown_operands(
 fn operator_is_not_unique(op: &str, given: [Option<i64>; 2]) -> LimboError {
     let name = |oid: Option<i64>| oid.map_or("unknown".to_string(), |oid| format_type(oid, None));
     sqlstate_error_with_hint(
-        SQLSTATE_AMBIGUOUS_FUNCTION,
+        ERRCODE_AMBIGUOUS_FUNCTION,
         format!(
             "operator is not unique: {} {op} {}",
             name(given[0]),
@@ -1414,7 +1414,7 @@ pub(crate) fn common_type_name(
         Ok(chosen) => chosen,
         Err([first, second]) if types.iter().flatten().all(|ty| ty.engine.is_none()) => {
             return Err(sqlstate_error(
-                SQLSTATE_DATATYPE_MISMATCH,
+                ERRCODE_DATATYPE_MISMATCH,
                 format!(
                     "{construct} types {} and {} cannot be matched",
                     format_type(first, None),
@@ -1439,7 +1439,7 @@ pub(crate) fn common_type_name(
         .find(|ty| all_registered && !implicitly_casts(ty.oid, chosen))
     {
         return Err(sqlstate_error(
-            SQLSTATE_CANNOT_COERCE,
+            ERRCODE_CANNOT_COERCE,
             format!(
                 "{construct} could not convert type {} to {}",
                 format_type(unconvertible.oid, None),
@@ -1484,7 +1484,7 @@ fn refuse_enum_next_to_another_type(construct: &str, operands: &[OperandType]) -
     });
     match mismatch {
         Some(other) => Err(sqlstate_error(
-            SQLSTATE_DATATYPE_MISMATCH,
+            ERRCODE_DATATYPE_MISMATCH,
             format!(
                 "{construct} types {} and {} cannot be matched",
                 operand_type_name(first),
@@ -1612,7 +1612,7 @@ fn check_a_double_keeps(literal: &str, ty: &Checked) -> Result<()> {
         return Ok(());
     }
     Err(sqlstate_error(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        ERRCODE_FEATURE_NOT_SUPPORTED,
         format!("the number \"{literal}\" has more digits than a double keeps, and the engine stores a numeric and a double precision as a double"),
         None,
     ))
@@ -1648,15 +1648,15 @@ fn check_number_literal(literal: &str, ty: &Checked) -> Result<()> {
     let Some((message, sqlstate)) = built_in_input_error(type_name, literal) else {
         return check_a_double_keeps(literal, ty);
     };
-    let out_of_range = sqlstate == SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE;
+    let out_of_range = sqlstate == ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE;
     let is_engine_integer = ty.engine == Some(EngineType::Integer);
     if out_of_range && is_engine_integer && built_in_input_error("int8", literal).is_none() {
         return Ok(());
     }
     let sqlstate = if out_of_range {
-        SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE
+        ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE
     } else {
-        SQLSTATE_INVALID_TEXT_REPRESENTATION
+        ERRCODE_INVALID_TEXT_REPRESENTATION
     };
     Err(sqlstate_error(sqlstate, message, None))
 }

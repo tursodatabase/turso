@@ -39,6 +39,7 @@ use turso_pg_catalog::{CatalogTable, PgAttrdef};
 use crate::catalog_table::catalog;
 use crate::catalog_writer::{emit_oid_reference, CatalogWriter, Duplicates, RowRegs};
 use crate::classes::{class_catalog, ClassCatalog};
+use crate::depends::{self, Dependency, DependencyKind, ObjectAddress, Oid};
 use crate::oids::FIRST_NORMAL_OBJECT_ID;
 use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
 
@@ -227,7 +228,7 @@ pub(crate) fn emit_new_table_defaults(
     }
     let writer = CatalogWriter::open_existing(program, ctx.schema, catalog::<PgAttrdef>())?;
     for column_number in column_numbers {
-        emit_new_default(program, ctx, &writer, table_oid_reg, column_number)?;
+        emit_new_default(program, ctx, &writer, table_oid_reg, table, column_number)?;
     }
     Ok(())
 }
@@ -248,7 +249,7 @@ pub(crate) fn emit_added_column_default(
     let writer = CatalogWriter::open_existing(program, ctx.schema, catalog::<PgAttrdef>())?;
     let table_oid_reg = program.alloc_register();
     program.emit_int(table_oid, table_oid_reg);
-    emit_new_default(program, ctx, &writer, table_oid_reg, column_number)
+    emit_new_default(program, ctx, &writer, table_oid_reg, table, column_number)
 }
 
 /// Emits the deletion of the rows of the defaults of the table with the
@@ -265,10 +266,12 @@ pub(crate) fn emit_drop_table_defaults(
         return Ok(());
     }
     let writer = CatalogWriter::open_existing(program, schema, catalog::<PgAttrdef>())?;
+    let oids: Vec<i64> = defaults.iter().map(|default| default.oid).collect();
     for default in defaults {
         let row = seek_default(program, &writer, default.oid);
         writer.delete(program, &row);
     }
+    emit_delete_default_dependencies(program, schema, &oids)?;
     emit_catalog_apply(program, DefaultsChange::TableDropped { table_oid }, vec![]);
     Ok(())
 }
@@ -309,6 +312,7 @@ pub(crate) fn emit_dropped_column_defaults(
         let row = seek_default(program, &writer, default.oid);
         if default.column_number == column_number {
             writer.delete(program, &row);
+            emit_delete_default_dependencies(program, schema, &[default.oid])?;
             continue;
         }
         writer.update(
@@ -411,14 +415,26 @@ fn stored_default(column: &Column) -> Option<&ast::Expr> {
     }
 }
 
+/// Emits the deletion of the rows of pg_depend of the defaults with the
+/// oids `oids`.
+fn emit_delete_default_dependencies(
+    program: &mut ProgramBuilder,
+    schema: &Schema,
+    oids: &[i64],
+) -> Result<()> {
+    depends::emit_delete_dependencies_of(program, schema, i64::from(PgAttrdef::OID), oids)
+}
+
 /// Emits the insert of the row of the default of column `column_number`
-/// of the table whose oid is in `table_oid_reg`, with the next oid of the
-/// database.
+/// of `table`, whose oid is in `table_oid_reg`, with the next oid of the
+/// database, and of the rows of the default in pg_depend: the default
+/// depends on its column and on each relation that it names.
 fn emit_new_default(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     writer: &CatalogWriter,
     table_oid_reg: usize,
+    table: &BTreeTable,
     column_number: i64,
 ) -> Result<()> {
     let row = writer.alloc_row_with_oid(program, ctx)?;
@@ -431,6 +447,22 @@ fn emit_new_default(
     // The text is the JSON of a `StoredDefault`.
     emit_oid_reference(program, "adbin", row.rowid, row.column(ADBIN_COLUMN));
     writer.insert(program, &row);
+    let address = ObjectAddress::column_default(Oid::Register(row.rowid));
+    let of_column = Dependency {
+        dependent: address,
+        referenced: ObjectAddress::column(Oid::Register(table_oid_reg), column_number),
+        kind: DependencyKind::Auto,
+    };
+    let expression = default_expression(table, column_number)
+        .expect("a column with a row in pg_attrdef has an expression");
+    let names = crate::deparse::relations_referenced(ctx.connection, expression)
+        .into_iter()
+        .map(|relation_oid| Dependency {
+            dependent: address,
+            referenced: ObjectAddress::relation(Oid::Value(relation_oid)),
+            kind: DependencyKind::Normal,
+        });
+    depends::emit_dependencies(program, ctx.schema, std::iter::once(of_column).chain(names))?;
     emit_catalog_apply(
         program,
         DefaultsChange::Created { column_number },

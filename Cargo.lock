@@ -7454,6 +7454,7 @@ dependencies = [
  "anodized",
  "bitflags 2.13.2",
  "chrono",
+ "getrandom 0.4.2",
  "hex",
  "parking_lot",
  "pg_query",
@@ -7559,6 +7560,7 @@ dependencies = [
  "turso_core",
  "turso_macros",
  "turso_pg",
+ "turso_pg_catalog",
  "turso_pg_client",
  "turso_pg_parser",
 ]

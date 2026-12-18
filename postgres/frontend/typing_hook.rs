@@ -1,7 +1,7 @@
 //! `DialectTyping::type_expr` for PostgreSQL.
 
 use turso_core::{ast, walk_expr_mut, Result, WalkControl};
-use turso_pg_parser::sqlstate::SQLSTATE_DATATYPE_MISMATCH;
+use turso_pg_catalog::errcodes::ERRCODE_DATATYPE_MISMATCH;
 use turso_pg_typing::resolve::Catalog as ResolverCatalog;
 use turso_pg_typing::{Builtins, CastRow, Catalog, Error, FunctionRow, OperatorRow};
 
@@ -67,7 +67,7 @@ pub(crate) fn type_expr(
 /// `construct` has type `found`, which PostgreSQL can't convert to boolean.
 fn not_boolean(construct: &str, found: ast::DialectType) -> turso_core::LimboError {
     crate::error::sqlstate_error(
-        SQLSTATE_DATATYPE_MISMATCH,
+        ERRCODE_DATATYPE_MISMATCH,
         format!(
             "argument of {construct} must be type boolean, not type {}",
             crate::functions::format_type(i64::from(found.id.0), None)

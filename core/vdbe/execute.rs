@@ -4,7 +4,7 @@ use crate::alloc::{
 };
 use crate::cdc::TURSO_CDC_VERSION_TABLE_NAME;
 use crate::dialect::{DependentObject, ScalarFuncContext, StatementTimes};
-use crate::error::SQLITE_CONSTRAINT_UNIQUE;
+use crate::error::{ErrorAction, SQLITE_CONSTRAINT_UNIQUE};
 use crate::function::{AccumulatorFunc, AlterTableFunc, WindowFunc};
 use crate::io::TempFile;
 use crate::mvcc::cursor::{MvccCursorType, NextRowidResult};
@@ -52,7 +52,7 @@ use crate::vdbe::affinity::{
 use crate::vdbe::hash_table::{
     HashEntry, HashInsertResult, HashTable, HashTableConfig, PendingHashInsert, DEFAULT_MEM_BUDGET,
 };
-use crate::vdbe::insn::{AlterColumnData, ConstraintInfo, InsertFlags, TypeText};
+use crate::vdbe::insn::{AlterColumnData, ConstraintInfo, HaltAction, InsertFlags, TypeText};
 use crate::vdbe::metrics::HashJoinMetrics;
 use crate::vdbe::vacuum::VacuumInPlaceOpContext;
 use crate::vdbe::value::ComparisonOp;
@@ -159,7 +159,7 @@ use super::{
     },
     CommitState,
 };
-use crate::ast::{self, ForeignKeyClause, Name, QualifiedName, ResolveType};
+use crate::ast::{self, ForeignKeyClause, Name, QualifiedName};
 use crate::sync::RwLock;
 
 use super::sorter::Sorter;
@@ -698,8 +698,8 @@ pub fn op_null(
         Insn::Null { dest, dest_end } | Insn::BeginSubrtn { dest, dest_end } => {
             let Some(dest_end) = *dest_end else {
                 state.registers.set_null(*dest);
-                if !state.rowsets.is_empty() {
-                    state.rowsets.remove(dest);
+                if let Some(rowsets) = state.rowsets.as_deref_mut() {
+                    rowsets.remove(dest);
                 }
                 state.pc += 1;
                 return Ok(InsnFunctionStepResult::Step);
@@ -711,9 +711,9 @@ pub fn op_null(
             // state. In SQLite the RowSet lives inside the register and is
             // destroyed by OP_Null; we keep RowSets in a side map, so we must
             // remove them explicitly.
-            if !state.rowsets.is_empty() {
+            if let Some(rowsets) = state.rowsets.as_deref_mut() {
                 for i in *dest..=dest_end {
-                    state.rowsets.remove(&i);
+                    rowsets.remove(&i);
                 }
             }
         }
@@ -1282,7 +1282,7 @@ fn ensure_index_method_context(
     // Arc, not a deep clone: an opcode that yields on IO re-enters and calls
     // this again — a cold FTS open does that hundreds of times per megabyte,
     // and cloning the context's four heap strings each time adds up.
-    if let Some(context) = state.index_method_contexts[cursor_id].as_ref() {
+    if let Some(context) = state.index_method_context(cursor_id) {
         return Ok(Arc::clone(context));
     }
     let context = Arc::new(crate::index_method::IndexMethodContext::new(
@@ -1290,7 +1290,7 @@ fn ensure_index_method_context(
         database_id,
         &attachment.definition(),
     )?);
-    state.index_method_contexts[cursor_id] = Some(Arc::clone(&context));
+    state.set_index_method_context(cursor_id, Arc::clone(&context));
     Ok(context)
 }
 
@@ -1947,7 +1947,7 @@ pub fn op_rewind(
     );
     assert!(pc_if_empty.is_offset());
     // Like SQLite, positioning the cursor cancels a DeferredSeek still pending on it.
-    state.deferred_seeks[*cursor_id] = None;
+    state.take_deferred_seek(*cursor_id);
     // Clear any bloom filter associated with this cursor so stale filter data
     // does not incorrectly reject valid matches in subsequent iterations.
     if let Some(filter) = state.get_bloom_filter_mut(*cursor_id) {
@@ -1991,7 +1991,7 @@ pub fn op_last(
     );
     assert!(pc_if_empty.is_offset());
     // Like SQLite, positioning the cursor cancels a DeferredSeek still pending on it.
-    state.deferred_seeks[*cursor_id] = None;
+    state.take_deferred_seek(*cursor_id);
     let is_empty = {
         let cursor = must_be_btree_cursor!(*cursor_id, program.cursor_ref, state, "Last");
         let cursor = cursor.as_btree_mut();
@@ -2032,7 +2032,7 @@ pub fn op_column(
         },
         insn
     );
-    let result = if state.active_op_state.is_idle() && state.deferred_seeks[*cursor_id].is_none() {
+    let result = if state.active_op_state.is_idle() && state.deferred_seek(*cursor_id).is_none() {
         let result = op_column_fetch(program, state, *cursor_id, *column, *dest, default)?;
         if matches!(result, InsnFunctionStepResult::Step) {
             state.pc += 1;
@@ -2073,7 +2073,7 @@ pub fn op_column_range(
         },
         insn
     );
-    let result = if state.active_op_state.is_idle() && state.deferred_seeks[*cursor_id].is_none() {
+    let result = if state.active_op_state.is_idle() && state.deferred_seek(*cursor_id).is_none() {
         let result =
             op_column_range_fetch(program, state, *cursor_id, *start_column, *dest, defaults)?;
         if matches!(result, InsnFunctionStepResult::Step) {
@@ -2157,7 +2157,7 @@ fn op_column_deferred(
                 if state.get_cursor(cursor_id).get_null_flag() {
                     fetch.write_null_regs(state);
                     break 'outer;
-                } else if let Some(deferred) = state.deferred_seeks[cursor_id].take() {
+                } else if let Some(deferred) = state.take_deferred_seek(cursor_id) {
                     *state.active_op_state.column() = OpColumnState::Seek {
                         rowid: deferred.rowid,
                         table_cursor_id: deferred.table_cursor_id,
@@ -2833,7 +2833,7 @@ pub fn op_type_conversion(
 /// outside a trigger: a plain error. Inside a trigger RAISE(ABORT) is a
 /// trigger constraint error, so `error` becomes one.
 fn raised_in_trigger(error: LimboError) -> LimboError {
-    let LimboError::Raise(resolve_type, raised) = error else {
+    let LimboError::Raise(action, raised) = error else {
         return error;
     };
     let raised = match *raised {
@@ -2842,7 +2842,7 @@ fn raised_in_trigger(error: LimboError) -> LimboError {
         )),
         other => other,
     };
-    LimboError::Raise(resolve_type, Box::new(raised))
+    LimboError::Raise(action, Box::new(raised))
 }
 
 pub fn op_is_type(
@@ -3941,14 +3941,14 @@ pub fn op_prev(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub fn halt(
+pub(crate) fn halt(
     program: &Program,
     state: &mut ProgramState,
     connection: &Arc<Connection>,
     pager: &Arc<Pager>,
     err_code: usize,
     description: &str,
-    on_error: Option<ResolveType>,
+    on_error: HaltAction,
     constraint_info: Option<&ConstraintInfo>,
 ) -> InsnResult {
     state.halt_in_progress = true;
@@ -3963,7 +3963,7 @@ pub fn halt(
     }
 
     // RAISE(IGNORE) signals the parent to skip the current row
-    if on_error == Some(ResolveType::Ignore) {
+    if on_error == HaltAction::Ignore {
         // RAISE(IGNORE) is not an error: the frame unwinds, but everything
         // the trigger wrote before the RAISE is kept. Stage index-method
         // writes now, exactly like the normal trigger-subprogram halt
@@ -3971,6 +3971,7 @@ pub fn halt(
         if program.is_trigger_subprogram() {
             return_if_io!(state, index_method_stage_statement_all(state));
         }
+
         return Err(LimboError::RaiseIgnore.into());
     }
 
@@ -3998,18 +3999,32 @@ pub fn halt(
         ))),
     };
 
-    // Handle constraint errors
     if let Some(error) = constraint_error {
-        // The instruction's own resolve type (RAISE, a constraint-level ON
-        // CONFLICT clause, or a trigger step's OR clause) is embedded in the
-        // error, so whichever program aborts applies it instead of its own.
-        if let Some(resolve_type) = on_error {
-            return Err(LimboError::Raise(resolve_type, Box::new(error)).into());
-        }
-        // abort() applies the resolve type. A FAIL error keeps the changes
-        // made before it, unless a foreign key violation replaces it, and the
-        // dispatch loop commits them in autocommit mode (see
-        // `Program::finish_pending_fail`).
+        // The error carries the action of the Halt, and the program that
+        // aborts applies it (see `LimboError::error_action`). A FAIL error
+        // keeps the changes made before it, unless a foreign key violation
+        // replaces it, and the dispatch loop commits them in autocommit mode
+        // (see `Program::finish_pending_fail`).
+        let error = match (on_error, error) {
+            // A failed constraint keeps its action in the violation, so that
+            // the caller sees the same error whatever the conflict resolution
+            // is.
+            (HaltAction::Error(action), LimboError::ConstraintViolation(mut violation)) => {
+                violation.error_action = action;
+                LimboError::ConstraintViolation(violation)
+            }
+            (HaltAction::Error(action), error) => {
+                turso_assert!(
+                    action == ErrorAction::Abort,
+                    "only a constraint halt carries FAIL or ROLLBACK"
+                );
+                error
+            }
+            // A RAISE error (a trigger constraint, or an error outside a
+            // trigger).
+            (HaltAction::Raise(action), error) => LimboError::Raise(action, Box::new(error)),
+            (HaltAction::Ignore, _) => unreachable!("RAISE(IGNORE) returns above"),
+        };
         return Err(error.into());
     }
 
@@ -4166,17 +4181,21 @@ fn build_constraint_violation_error(
     let mut violation = ConstraintViolation::new(kind, message);
     if let Some(info) = info {
         violation.kind = info.kind;
-        violation.table_name = Some(info.table_name.clone());
+        violation.table_name = Some(info.table_name.as_str().to_string());
         violation.constraint_name.clone_from(&info.constraint_name);
         violation.index_name.clone_from(&info.index_name);
-        violation.column_names.clone_from(&info.column_names);
+        violation.column_names = info
+            .column_names
+            .iter()
+            .map(|name| name.as_str().to_string())
+            .collect();
         if !program.hides_constraint_values {
             violation.values = info
                 .violation_regs
                 .iter()
                 .map(|&reg| state.registers[reg].get_value().clone())
                 .collect();
-            violation.row_values = !info.row_col_names.is_empty();
+            violation.row_values = info.row_values;
         }
         violation.foreign_key.clone_from(&info.foreign_key);
         violation.existing_row = program.checks_existing_rows;
@@ -4219,7 +4238,7 @@ pub(crate) fn index_method_stage_statement_all(state: &mut ProgramState) -> IORe
                 state.cursors[cursor_id].as_ref(),
                 Some(Cursor::IndexMethod(_))
             ) {
-                let Some(context) = state.index_method_contexts[cursor_id].clone() else {
+                let Some(context) = state.index_method_context(cursor_id).cloned() else {
                     return Err(LimboError::InternalError(format!(
                         "index-method cursor {cursor_id} has no execution context"
                     ))
@@ -4282,7 +4301,11 @@ pub(crate) fn index_method_abort_statement_all(state: &mut ProgramState) {
         let Some(Cursor::IndexMethod(cursor)) = cursor_opt else {
             continue;
         };
-        let Some(context) = state.index_method_contexts[cursor_id].as_ref() else {
+        let Some(context) = state
+            .index_method_contexts
+            .get(cursor_id)
+            .and_then(Option::as_ref)
+        else {
             // Every opcode that installs an index-method cursor builds its
             // context first, so this cursor cannot have pending work.
             debug_assert!(
@@ -4328,7 +4351,11 @@ pub(crate) fn index_method_on_transaction_committed_all(
         let Some(Cursor::IndexMethod(cursor)) = cursor_opt else {
             continue;
         };
-        let Some(context) = state.index_method_contexts[cursor_id].as_ref() else {
+        let Some(context) = state
+            .index_method_contexts
+            .get(cursor_id)
+            .and_then(Option::as_ref)
+        else {
             // Every opcode that installs an index-method cursor builds its
             // context first, so this cursor cannot have pending work.
             debug_assert!(
@@ -4376,13 +4403,11 @@ fn register_index_method_transactions(
         let Some(Cursor::IndexMethod(cursor)) = state.cursors[cursor_id].take() else {
             unreachable!("cursor kind checked above")
         };
-        let context = state.index_method_contexts[cursor_id]
-            .take()
-            .ok_or_else(|| {
-                LimboError::InternalError(format!(
-                    "index-method cursor {cursor_id} has no execution context"
-                ))
-            })?;
+        let context = state.take_index_method_context(cursor_id).ok_or_else(|| {
+            LimboError::InternalError(format!(
+                "index-method cursor {cursor_id} has no execution context"
+            ))
+        })?;
         connection.register_index_method_transaction_cursor(
             crate::index_method::TransactionIndexMethodCursor { cursor, context },
         );
@@ -4496,7 +4521,7 @@ pub fn op_halt_if_null(
             pager,
             *err_code,
             description,
-            *on_error,
+            HaltAction::Error(*on_error),
             constraint_info.as_deref(),
         )
     } else {
@@ -6238,8 +6263,8 @@ pub fn op_change_count(
 
 /// Execute a subprogram (Program opcode).
 /// Used for both triggers and FK actions (CASCADE, SET NULL, etc.)
-pub fn op_program(
-    program: &Program,
+pub(super) fn op_program(
+    _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
@@ -6368,26 +6393,6 @@ pub fn op_program(
                                 return Err(LimboError::Busy.into());
                             }
                         },
-                        Err(error)
-                            if error.is_constraint_failure()
-                                && !error.is_foreign_key_constraint() =>
-                        {
-                            if program.resolve_type != ResolveType::Ignore {
-                                subprogram_aborted = true;
-                                finish_subprogram(
-                                    connection,
-                                    state,
-                                    &mut statement,
-                                    is_trigger,
-                                    subprogram_aborted,
-                                    saved_last_insert_rowid,
-                                    saved_last_changes_value,
-                                );
-                                return Err(error.into());
-                            }
-                            subprogram_aborted = true;
-                            break;
-                        }
                         Err(LimboError::RaiseIgnore) => {
                             raise_ignore = true;
                             subprogram_aborted = true;
@@ -6607,7 +6612,7 @@ pub fn op_row_id(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(RowId { cursor_id, dest }, insn);
-    if let Some(deferred) = &state.deferred_seeks[*cursor_id] {
+    if let Some(deferred) = state.deferred_seek(*cursor_id) {
         let rowid = deferred.rowid;
         // SQLite gives a null row priority over a pending deferred seek.
         // A later outer join can leave both states set on one cursor.
@@ -6796,11 +6801,14 @@ pub fn op_deferred_seek(
     // SQLite clears the table's null row when the index identifies a row.
     // The table read stays deferred until a later instruction needs it.
     state.get_cursor(*table_cursor_id).set_null_flag(false);
-    state.deferred_seeks[*table_cursor_id] = Some(DeferredSeekState {
-        index_cursor_id: *index_cursor_id,
-        table_cursor_id: *table_cursor_id,
-        rowid,
-    });
+    state.set_deferred_seek(
+        *table_cursor_id,
+        DeferredSeekState {
+            index_cursor_id: *index_cursor_id,
+            table_cursor_id: *table_cursor_id,
+            rowid,
+        },
+    );
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -6817,15 +6825,15 @@ pub fn op_finish_seek(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(FinishSeek { cursor_id }, insn);
-    let Some(rowid) = state.deferred_seeks[*cursor_id]
-        .as_ref()
+    let Some(rowid) = state
+        .deferred_seek(*cursor_id)
         .map(|deferred| deferred.rowid)
     else {
         state.pc += 1;
         return Ok(InsnFunctionStepResult::Step);
     };
     return_if_io!(state, seek_deferred_row(state, *cursor_id, rowid));
-    state.deferred_seeks[*cursor_id] = None;
+    state.take_deferred_seek(*cursor_id);
     count_deferred_seek(state);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -6922,7 +6930,7 @@ pub fn op_seek(
     );
     // Like SQLite, positioning the cursor cancels a DeferredSeek still pending on it.
     // Otherwise RowId and Column would keep reading the row that seek saved.
-    state.deferred_seeks[*cursor_id] = None;
+    state.take_deferred_seek(*cursor_id);
     let has_null_that_cannot_match = match insn {
         Insn::SeekGE {
             eq_only: true,
@@ -10439,7 +10447,11 @@ pub fn op_rowset_add(
         }
     };
 
-    let rowset = state.rowsets.entry(*rowset_reg).or_default();
+    let rowset = state
+        .rowsets
+        .get_or_insert_with(Box::default)
+        .entry(*rowset_reg)
+        .or_default();
 
     rowset.insert(rowid)?;
 
@@ -10466,7 +10478,10 @@ pub fn op_rowset_read(
     );
     assert!(pc_if_empty.is_offset());
 
-    let rowset = state.rowsets.get_mut(rowset_reg);
+    let rowset = state
+        .rowsets
+        .as_deref_mut()
+        .and_then(|rowsets| rowsets.get_mut(rowset_reg));
 
     match rowset {
         Some(rowset) => {
@@ -10530,7 +10545,11 @@ pub fn op_rowset_test(
         }
     };
 
-    let rowset = state.rowsets.entry(*rowset_reg).or_default();
+    let rowset = state
+        .rowsets
+        .get_or_insert_with(Box::default)
+        .entry(*rowset_reg)
+        .or_default();
 
     let found = if *batch == 0 {
         // SQLite rowsets assume that in each batch, the caller makes sure no
@@ -15232,21 +15251,24 @@ pub fn op_close(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Close { cursor_id }, insn);
-    if let Some(Cursor::IndexMethod(cursor)) = state.cursors[*cursor_id].as_mut() {
-        let context = state.index_method_contexts[*cursor_id]
-            .as_ref()
+    if matches!(state.cursors[*cursor_id], Some(Cursor::IndexMethod(_))) {
+        let context = state
+            .index_method_context(*cursor_id)
+            .cloned()
             .ok_or_else(|| {
                 LimboError::InternalError(format!(
                     "index-method cursor {cursor_id} closed without an execution context"
                 ))
-            })?
-            .clone();
+            })?;
+        let Some(Cursor::IndexMethod(cursor)) = state.cursors[*cursor_id].as_mut() else {
+            unreachable!("cursor variant checked above");
+        };
         return_if_io!(state, cursor.stage_statement_commit(&context));
         let Some(Cursor::IndexMethod(cursor)) = state.cursors[*cursor_id].take() else {
             unreachable!("cursor variant checked above");
         };
-        let context = state.index_method_contexts[*cursor_id]
-            .take()
+        let context = state
+            .take_index_method_context(*cursor_id)
             .expect("index-method context checked above");
         state.closed_index_method_cursors.push((cursor, context));
     }

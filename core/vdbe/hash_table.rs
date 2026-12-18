@@ -40,9 +40,9 @@ const MAX_ENTRIES_PER_BUCKET: usize = 16;
 /// chain costs less than the move of the entries into more buckets.
 const MIN_ENTRIES_TO_GROW: usize = DEFAULT_BUCKETS * MAX_ENTRIES_PER_BUCKET;
 /// Minimum number of partitions for grace hash join.
-pub const MIN_PARTITIONS: usize = 16;
+const MIN_PARTITIONS: usize = 16;
 /// Maximum number of partitions for adaptive partitioning.
-pub const MAX_PARTITIONS: usize = 128;
+const MAX_PARTITIONS: usize = 128;
 const NULL_HASH: u8 = 0;
 const INT_HASH: u8 = 1;
 const FLOAT_HASH: u8 = 2;
@@ -112,7 +112,7 @@ fn keys_equal_distinct(key1: &[Value], key2: &[ValueRef], collations: &[Collatio
 
 /// State machine states for hash table operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HashTableState {
+enum HashTableState {
     Building,
     Probing,
     Spilled,
@@ -123,9 +123,9 @@ pub enum HashTableState {
 /// A probe entry returned by `grace_next_probe_entry()`.
 /// The VDBE writes these to registers for HashProbe to use.
 #[derive(Debug)]
-pub struct GraceProbeEntry {
-    pub key_values: Vec<Value>,
-    pub probe_rowid: i64,
+pub(super) struct GraceProbeEntry {
+    pub(super) key_values: Vec<Value>,
+    pub(super) probe_rowid: i64,
 }
 
 /// A single entry in a hash table bucket.
@@ -159,7 +159,7 @@ pub(crate) struct PendingHashInsert {
 }
 
 #[derive(Debug)]
-pub(crate) enum HashInsertResult {
+pub(super) enum HashInsertResult {
     Done,
     IO {
         io: IOCompletions,
@@ -456,7 +456,7 @@ impl Partitioning {
 
 /// A bucket in the hash table. Uses chaining for collision resolution.
 #[derive(Debug, Clone)]
-pub struct HashBucket {
+struct HashBucket {
     entries: Vec<HashEntry>,
 }
 
@@ -492,7 +492,7 @@ pub enum SpillIOState {
 
 /// State of a partition in a spilled hash table
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PartitionState {
+enum PartitionState {
     /// data is in partition_buffers
     InMemory,
     /// Has been written to disk, not yet loaded
@@ -518,7 +518,7 @@ struct SpillChunk {
 /// Tracks a partition that has been spilled to disk during grace hash join.
 pub struct SpilledPartition {
     /// Partition index (0 to partition_count - 1)
-    pub partition_idx: usize,
+    partition_idx: usize,
     /// Chunks of data belonging to this partition (may have multiple spills)
     chunks: Vec<SpillChunk>,
     /// Current state of the partition
@@ -1174,7 +1174,7 @@ impl HashTable {
     }
 
     /// Get the current state of the hash table.
-    pub fn get_state(&self) -> &HashTableState {
+    fn get_state(&self) -> &HashTableState {
         &self.state
     }
 
@@ -1246,7 +1246,7 @@ impl HashTable {
         }
     }
 
-    pub(crate) fn insert_pending(
+    pub(super) fn insert_pending(
         &mut self,
         pending: PendingHashInsert,
         metrics: Option<&mut HashJoinMetrics>,
@@ -2118,7 +2118,7 @@ impl HashTable {
 
     /// Mark the current matched entry as "matched" for outer join tracking.
     /// Must be called after a successful probe/next_match.
-    pub fn mark_current_matched(&mut self) {
+    pub(super) fn mark_current_matched(&mut self) {
         if !self.track_matched {
             return;
         }
@@ -2141,7 +2141,7 @@ impl HashTable {
     /// Reset all matched_bits to false. Called at the start of each outer-loop
     /// iteration so that marks from a previous iteration don't suppress NULL-fill
     /// rows in the current one.
-    pub fn reset_matched_bits(&mut self) {
+    fn reset_matched_bits(&mut self) {
         if let Some(spill_state) = self.spill_state.as_mut() {
             for partition in &mut spill_state.partitions {
                 for bits in &mut partition.matched_bits {
@@ -2161,7 +2161,7 @@ impl HashTable {
     /// back from disk, the probe cursor and the matched marks. Build partitions
     /// that never spilled stay resident, since there is no copy on disk to
     /// reload them from.
-    pub fn begin_probe_pass(&mut self) {
+    pub(super) fn begin_probe_pass(&mut self) {
         turso_assert!(
             matches!(
                 self.state,
@@ -2184,7 +2184,7 @@ impl HashTable {
     }
 
     /// Reset the unmatched scan state to the beginning.
-    pub fn begin_unmatched_scan(&mut self) {
+    pub(super) fn begin_unmatched_scan(&mut self) {
         self.unmatched_scan_bucket = 0;
         self.unmatched_scan_entry = 0;
         self.unmatched_scan_partition = 0;
@@ -2193,7 +2193,7 @@ impl HashTable {
     /// Advance to the next unmatched entry in the hash table.
     /// Returns the entry if found, or None when the scan is complete
     /// (or a spilled partition needs loading).
-    pub fn next_unmatched(&mut self) -> Option<&HashEntry> {
+    pub(super) fn next_unmatched(&mut self) -> Option<&HashEntry> {
         let has_spill_state = self.spill_state.is_some();
         let in_grace = self.grace_state.is_some();
         let has_pending_grace = !in_grace && self.has_grace_partitions();
@@ -2333,7 +2333,7 @@ impl HashTable {
     }
 
     /// Get the current partition index for unmatched scan (for spilled partition loading).
-    pub fn unmatched_scan_current_partition(&self) -> Option<usize> {
+    pub(super) fn unmatched_scan_current_partition(&self) -> Option<usize> {
         if let Some(grace_state) = self.grace_state.as_ref() {
             return grace_state.current_partition_idx();
         }
@@ -2349,7 +2349,7 @@ impl HashTable {
     }
 
     /// Get the number of spilled partitions.
-    pub fn num_partitions(&self) -> usize {
+    fn num_partitions(&self) -> usize {
         self.spill_state
             .as_ref()
             .map(|s| s.partitions.len())
@@ -2747,7 +2747,7 @@ impl HashTable {
     /// Buffer a probe row whose target build partition is on disk.
     /// Called from op_hash_probe when `probe_rowid_reg` is Some and the
     /// partition is OnDisk.
-    pub fn buffer_probe_row(
+    pub(super) fn buffer_probe_row(
         &mut self,
         key_values: Vec<Value>,
         probe_rowid: i64,
@@ -2861,7 +2861,7 @@ impl HashTable {
     /// Finalize probe-side spilling after the probe cursor is exhausted.
     /// Flushes remaining in-memory probe buffers for partitions that have spill
     /// chunks, keeps purely in-memory probe buffers as-is.
-    pub fn finalize_probe_spill(
+    pub(super) fn finalize_probe_spill(
         &mut self,
         metrics: Option<&mut HashJoinMetrics>,
     ) -> IOResultOr<()> {
@@ -2904,7 +2904,7 @@ impl HashTable {
     /// Build partitions that never spilled stay resident: the main probe loop already
     /// probed them, and the next probe pass over this table needs them again.
     /// Returns true if there are partitions to process. No IO.
-    pub fn grace_begin(&mut self) -> Result<bool> {
+    pub(super) fn grace_begin(&mut self) -> Result<bool> {
         if self.probe_spill_state.is_none() || self.spill_state.is_none() {
             return Ok(false);
         }
@@ -2944,7 +2944,7 @@ impl HashTable {
 
     /// Load build partition at current index + first probe chunk. IO-blocking.
     /// Returns true if loaded, false if partition list exhausted.
-    pub fn grace_load_current_partition(
+    pub(super) fn grace_load_current_partition(
         &mut self,
         mut metrics: Option<&mut HashJoinMetrics>,
     ) -> IOResultOr<bool> {
@@ -2984,7 +2984,7 @@ impl HashTable {
     }
 
     /// Advance to next probe entry. Returns keys+rowid or None when exhausted.
-    pub fn grace_next_probe_entry(&mut self) -> IOResultOr<Option<GraceProbeEntry>> {
+    pub(super) fn grace_next_probe_entry(&mut self) -> IOResultOr<Option<GraceProbeEntry>> {
         loop {
             let grace = self.grace_state.as_ref().expect("grace state must exist");
             if grace.probe_entry_cursor < grace.probe_entries.len() {
@@ -3037,7 +3037,7 @@ impl HashTable {
     }
 
     /// Evict current partition, advance to next. Returns true if more partitions. No IO.
-    pub fn grace_advance_partition(&mut self) -> bool {
+    pub(super) fn grace_advance_partition(&mut self) -> bool {
         self.evict_all_loaded_partitions();
         let grace = self.grace_state.as_mut().expect("grace state must exist");
         grace.partition_list_idx += 1;
@@ -3204,12 +3204,12 @@ impl HashTable {
     }
 
     /// Returns true if grace processing has any spilled partitions to process.
-    pub fn has_grace_partitions(&self) -> bool {
+    pub(super) fn has_grace_partitions(&self) -> bool {
         self.probe_spill_state.is_some()
     }
 
     /// Close the hash table and free resources.
-    pub fn close(&mut self) {
+    pub(super) fn close(&mut self) {
         self.state = HashTableState::Closed;
         self.buckets.clear();
         self.num_entries = 0;

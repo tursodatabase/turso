@@ -3,14 +3,14 @@
 
 use crate::error::sqlstate_error;
 use turso_core::Result;
-use turso_pg_parser::sqlstate::SQLSTATE_INVALID_TEXT_REPRESENTATION;
+use turso_pg_catalog::errcodes::ERRCODE_INVALID_TEXT_REPRESENTATION;
 
 /// `get_th`: `ST`, `ND`, `RD` or `TH` for the digits of `number`.
 pub(super) fn ordinal_suffix(number: &[u8], upper: bool) -> Result<&'static str> {
     let last = number.last().copied().unwrap_or(0);
     if !last.is_ascii_digit() {
         return Err(sqlstate_error(
-            SQLSTATE_INVALID_TEXT_REPRESENTATION,
+            ERRCODE_INVALID_TEXT_REPRESENTATION,
             format!("\"{}\" is not a number", String::from_utf8_lossy(number)),
             None,
         ));

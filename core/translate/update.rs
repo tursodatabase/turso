@@ -1,5 +1,7 @@
 use crate::sync::Arc;
 use rustc_hash::FxHashMap as HashMap;
+use smallvec::SmallVec;
+use std::borrow::Cow;
 
 use crate::alloc::TursoIteratorExt;
 use crate::ast::{self, Expr, TriggerEvent, TriggerTime};
@@ -18,7 +20,6 @@ use crate::translate::{roles, row_security};
 use crate::{
     bail_parse_error,
     schema::Table,
-    util::normalize_ident,
     vdbe::builder::{ProgramBuilder, ProgramBuilderOpts},
     CaptureDataChangesExt, Connection,
 };
@@ -103,12 +104,12 @@ pub(super) fn plan_update(
 /// i.e. one per each SET assignment.
 ///
 /// Each value keeps the box of its parsed expression, so that a value is not
-/// moved out of its box and boxed again.
-#[allow(clippy::vec_box)]
+/// moved out of its box and boxed again. Most SET items assign one column, so
+/// the list keeps one value inline.
 pub(super) fn split_update_set_values(
     mut expr: Box<Expr>,
     target_count: usize,
-) -> crate::Result<Vec<Box<Expr>>> {
+) -> crate::Result<SmallVec<[Box<Expr>; 1]>> {
     while let Expr::Parenthesized(exprs) = expr.as_mut() {
         if exprs.len() != 1 {
             break;
@@ -121,7 +122,7 @@ pub(super) fn split_update_set_values(
             if vals.len() != target_count {
                 bail_parse_error!("{} columns assigned {} values", target_count, vals.len());
             }
-            Ok(vals)
+            Ok(SmallVec::from_vec(vals))
         }
         Expr::SubqueryResult {
             subquery_id,
@@ -161,7 +162,7 @@ pub(super) fn split_update_set_values(
             if target_count != 1 {
                 bail_parse_error!("{} columns assigned 1 values", target_count);
             }
-            Ok(vec![expr])
+            Ok(smallvec::smallvec![expr])
         }
     }
 }
@@ -355,18 +356,19 @@ pub(super) fn bind_update(
                 &returning.subqueries,
             )?)?;
         }
-        let written: Vec<usize> = bound
-            .set_clauses
-            .iter()
-            .map(|set| set.column_index)
-            .collect();
         roles::require_write_privileges(
             resolver,
             namespace,
             &table.legacy_name_ref(),
             table.columns(),
             ast::Privilege::Update,
-            &written,
+            || {
+                bound
+                    .set_clauses
+                    .iter()
+                    .map(|set| set.column_index)
+                    .collect()
+            },
             &reads,
         );
         bound.row_checks =
@@ -703,8 +705,14 @@ fn bind_update_clauses(
     let set_aggregates = query.aggregates.take();
     let set_queries = query.subqueries.take();
     let target = &read_scope_tables.joined_tables()[0].table;
-    let set_clauses =
-        collect_update_set_clauses(&mut body.sets, target, &target.legacy_name_ref(), resolver)?;
+    // Nothing reads the SET items of the statement after this, so their
+    // expressions and names move into the SET clauses.
+    let set_clauses = collect_update_set_clauses(
+        std::mem::take(&mut body.sets),
+        target,
+        &target.legacy_name_ref(),
+        resolver,
+    )?;
     let returning = if body.returning.is_empty() {
         None
     } else {
@@ -902,28 +910,29 @@ pub(super) fn bind_set_expr(
 }
 
 fn collect_update_set_clauses(
-    sets: &mut [ast::Set],
+    sets: Vec<ast::Set>,
     table: &Table,
     table_name: &str,
     resolver: &Resolver,
 ) -> crate::Result<Vec<UpdateSetClause>> {
     let rules = resolver.schema().ident_rules();
-    let column_lookup: HashMap<String, usize> = table
+    // A key borrows the name when the name is already in key form, which
+    // most names are, so the lookup copies no names.
+    let column_lookup: HashMap<Cow<'_, str>, usize> = table
         .columns()
         .iter()
         .enumerate()
-        .map(|(i, col)| (rules.key(&col.name).into_owned(), i))
+        .map(|(i, col)| (rules.key(&col.name), i))
         .collect();
     let mut set_clauses: Vec<UpdateSetClause> = Vec::with_capacity(sets.len());
 
-    for set in sets {
-        let expr = std::mem::replace(&mut set.expr, Box::new(Expr::Literal(ast::Literal::Null)));
-        let values = split_update_set_values(expr, set.col_names.len())?;
+    for ast::Set { col_names, expr } in sets {
+        let values = split_update_set_values(expr, col_names.len())?;
 
-        for (col_name, mut expr) in set.col_names.iter().zip(values) {
-            let ident = normalize_ident(resolver.schema().ident_rules(), col_name.as_str());
+        for (col_name, mut expr) in col_names.into_iter().zip(values) {
+            let ident = rules.key(col_name.as_str());
 
-            let col_index = match column_lookup.get(&ident) {
+            let col_index = match column_lookup.get(ident.as_ref()) {
                 Some(idx) => {
                     let col = &table.columns()[*idx];
                     col.ensure_not_generated("UPDATE", col_name.as_str())?;
@@ -941,7 +950,7 @@ fn collect_update_set_clauses(
                 },
             };
 
-            set_clauses.push(UpdateSetClause::new(col_index, col_name.clone(), expr));
+            set_clauses.push(UpdateSetClause::new(col_index, col_name, expr));
         }
     }
 

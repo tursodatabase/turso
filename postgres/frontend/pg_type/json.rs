@@ -6,7 +6,7 @@ use crate::functions::{invalid_json, jsonb_text, skip_json_whitespace};
 use turso_core::ast;
 use turso_core::types::{Conversion, Order, TextInput, Type};
 use turso_core::{LimboError, Result, Value};
-use turso_pg_parser::sqlstate::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE};
+use turso_pg_catalog::errcodes::{ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_PARAMETER_VALUE};
 
 /// PostgreSQL's json: JSON text, stored exactly as it is written, with its
 /// spaces, the order of its fields and fields with the same name. Only the
@@ -168,7 +168,7 @@ pub(crate) fn json_array_length(args: &[Value]) -> Result<Value> {
     skip_json_whitespace(json.as_bytes(), &mut start);
     let not_an_array = |kind: &str| {
         sqlstate_error(
-            SQLSTATE_INVALID_PARAMETER_VALUE,
+            ERRCODE_INVALID_PARAMETER_VALUE,
             format!("cannot get array length of a {kind}"),
             None,
         )
@@ -188,7 +188,7 @@ pub(crate) fn json_array_length(args: &[Value]) -> Result<Value> {
 /// older version stored in a jsonb column.
 fn binary_jsonb() -> LimboError {
     sqlstate_error(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        ERRCODE_FEATURE_NOT_SUPPORTED,
         "a jsonb value in the binary form of an older version is not supported",
         None,
     )

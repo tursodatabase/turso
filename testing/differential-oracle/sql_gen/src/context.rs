@@ -30,10 +30,28 @@ pub struct TransactionState {
     /// Whether SAVEPOINT, not BEGIN, opened the transaction. Then releasing
     /// the outermost savepoint commits the transaction.
     opened_by_savepoint: bool,
-    /// The names of the open savepoints, outermost first.
-    savepoints: Vec<String>,
+    /// The open savepoints, outermost first.
+    savepoints: Vec<OpenSavepoint>,
     /// The number used in the next savepoint name, so that names are unique.
     next_savepoint_number: usize,
+    /// Whether `PRAGMA defer_foreign_keys` can be ON. The engines turn it off
+    /// when a transaction ends, and also after a statement in autocommit
+    /// mode, which this state does not see. So outside a transaction the
+    /// value can be ON when the engines have it OFF. In a transaction, only
+    /// a generated PRAGMA changes it. A COMMIT or RELEASE that fails leaves
+    /// the transaction and the pragma as they were, though `apply` took the
+    /// statement as the end of the transaction; [`Self::set_open`] then sets
+    /// the value to ON.
+    defers_foreign_keys: bool,
+}
+
+/// A savepoint that the transaction has open.
+#[derive(Debug, Clone)]
+pub(crate) struct OpenSavepoint {
+    pub(crate) name: String,
+    /// Whether `PRAGMA defer_foreign_keys` could be ON when the savepoint
+    /// started (see [`KnownGap::RollbackToRestoresPragmaDeferredViolationsInSqlite`]).
+    pub(crate) started_while_deferring: bool,
 }
 
 impl TransactionState {
@@ -41,8 +59,12 @@ impl TransactionState {
         self.open
     }
 
-    pub fn savepoints(&self) -> &[String] {
+    pub(crate) fn savepoints(&self) -> &[OpenSavepoint] {
         &self.savepoints
+    }
+
+    pub(crate) fn defers_foreign_keys(&self) -> bool {
+        self.defers_foreign_keys
     }
 
     /// A savepoint name that no earlier SAVEPOINT used.
@@ -62,8 +84,8 @@ impl TransactionState {
             Stmt::Commit | Stmt::Rollback(None) => self.close(),
             Stmt::Rollback(Some(name)) => {
                 // ROLLBACK TO keeps the named savepoint open and removes the
-                // newer ones.
-                if let Some(position) = self.savepoints.iter().rposition(|s| s == name) {
+                // newer ones. It does not change PRAGMA defer_foreign_keys.
+                if let Some(position) = self.savepoints.iter().rposition(|s| s.name == *name) {
                     self.savepoints.truncate(position + 1);
                 }
             }
@@ -72,16 +94,20 @@ impl TransactionState {
                     self.open = true;
                     self.opened_by_savepoint = true;
                 }
-                self.savepoints.push(name.clone());
+                self.savepoints.push(OpenSavepoint {
+                    name: name.clone(),
+                    started_while_deferring: self.defers_foreign_keys,
+                });
             }
             Stmt::Release(name) => {
-                if let Some(position) = self.savepoints.iter().rposition(|s| s == name) {
+                if let Some(position) = self.savepoints.iter().rposition(|s| s.name == *name) {
                     self.savepoints.truncate(position);
                 }
                 if self.savepoints.is_empty() && self.opened_by_savepoint {
                     self.close();
                 }
             }
+            Stmt::PragmaDeferForeignKeys(Some(on)) => self.defers_foreign_keys = *on,
             _ => {}
         }
     }
@@ -94,12 +120,19 @@ impl TransactionState {
         if !open {
             self.close();
         } else if !self.open {
+            // A COMMIT or RELEASE failed, for example on deferred foreign key
+            // violations. The engines kept the transaction, and the pragma
+            // can still be ON.
             self.open = true;
             self.opened_by_savepoint = false;
+            self.defers_foreign_keys = true;
         }
     }
 
     fn close(&mut self) {
+        if self.open {
+            self.defers_foreign_keys = false;
+        }
         self.open = false;
         self.opened_by_savepoint = false;
         self.savepoints.clear();

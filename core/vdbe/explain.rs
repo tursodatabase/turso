@@ -2,7 +2,9 @@ use crate::ast::SortOrder;
 use crate::translate::collate::CollationSeq;
 use crate::vdbe::{
     builder::CursorType,
-    insn::{ClearBtreeCount, IntegrityCkData, RegisterOrLiteral, SorterOpenData, TypeText},
+    insn::{
+        ClearBtreeCount, HaltAction, IntegrityCkData, RegisterOrLiteral, SorterOpenData, TypeText,
+    },
 };
 use crate::HashSet;
 
@@ -11,36 +13,37 @@ use crate::function::{Func, ScalarFunc};
 use crate::translate::eqp::EqpCteMaterialization;
 
 pub const EXPLAIN_COLUMNS: [&str; 8] = ["addr", "opcode", "p1", "p2", "p3", "p4", "p5", "comment"];
-pub const EXPLAIN_COLUMNS_TYPE: [&str; 8] = [
+pub(crate) const EXPLAIN_COLUMNS_TYPE: [&str; 8] = [
     "INTEGER", "TEXT", "INTEGER", "INTEGER", "INTEGER", "TEXT", "INTEGER", "TEXT",
 ];
 
 pub const EXPLAIN_QUERY_PLAN_COLUMNS: [&str; 4] = ["id", "parent", "notused", "detail"];
-pub const EXPLAIN_QUERY_PLAN_COLUMNS_TYPE: [&str; 4] = ["INTEGER", "INTEGER", "INTEGER", "TEXT"];
+pub(crate) const EXPLAIN_QUERY_PLAN_COLUMNS_TYPE: [&str; 4] =
+    ["INTEGER", "INTEGER", "INTEGER", "TEXT"];
 
 pub const EXPLAIN_QUERY_PLAN_JSON_COLUMNS: [&str; 1] = ["plan_json"];
-pub const EXPLAIN_QUERY_PLAN_JSON_COLUMNS_TYPE: [&str; 1] = ["TEXT"];
+pub(crate) const EXPLAIN_QUERY_PLAN_JSON_COLUMNS_TYPE: [&str; 1] = ["TEXT"];
 
 #[derive(Debug, Clone, Default)]
 pub struct ExplainInfo {
     /// map of instruction index to manual comment
-    pub comments: Vec<(InsnReference, &'static str)>,
+    pub(super) comments: Vec<(InsnReference, &'static str)>,
     /// Shared CTEs materialized before the main query, for `EXPLAIN QUERY PLAN`
     /// consumers. Empty outside `EXPLAIN QUERY PLAN` mode.
-    pub cte_materializations: Vec<EqpCteMaterialization>,
+    pub(crate) cte_materializations: Vec<EqpCteMaterialization>,
     /// Cursor IDs opened as ephemeral (OpenEphemeral / OpenAutoindex / OpenDup).
-    pub ephemeral_cursors: HashSet<usize>,
+    pub(super) ephemeral_cursors: HashSet<usize>,
 }
 
 impl ExplainInfo {
-    pub fn comment_at(&self, insn_index: InsnReference) -> Option<&'static str> {
+    pub(super) fn comment_at(&self, insn_index: InsnReference) -> Option<&'static str> {
         self.comments
             .iter()
             .find(|(offset, _)| *offset == insn_index)
             .map(|(_, comment)| *comment)
     }
 
-    pub(crate) fn build_ephemeral_cursors(&mut self, insns: &[Insn]) {
+    pub(super) fn build_ephemeral_cursors(&mut self, insns: &[Insn]) {
         self.ephemeral_cursors.clear();
         for insn in insns {
             match insn {
@@ -58,7 +61,7 @@ impl ExplainInfo {
         }
     }
 
-    pub(crate) fn remap_insn_indices(&mut self, old_to_new: &[usize]) {
+    pub(super) fn remap_insn_indices(&mut self, old_to_new: &[usize]) {
         for (offset, _) in self.comments.iter_mut() {
             *offset = old_to_new[*offset as usize] as InsnReference;
         }
@@ -70,7 +73,7 @@ impl ExplainInfo {
     }
 }
 
-pub fn insn_to_row(
+fn insn_to_row(
     program: &PreparedProgram,
     insn: &Insn,
 ) -> (&'static str, i64, i64, i64, Value, i64, String) {
@@ -1064,11 +1067,15 @@ pub fn insn_to_row(
                 (
                     "Halt",
                     *err_code as i64,
-                    on_error.map_or(0, |rt| rt.bit_value() as i64),
+                    0,
                     p3,
                     Value::build_text(description.clone()),
                     0,
-                    "".to_string(),
+                    if *err_code != 0 || *on_error == HaltAction::Ignore {
+                        on_error.to_string()
+                    } else {
+                        String::new()
+                    },
                 )
             }
             Insn::HaltIfNull {
@@ -1080,11 +1087,11 @@ pub fn insn_to_row(
             } => (
                 "HaltIfNull",
                 *err_code as i64,
-                on_error.map_or(0, |rt| rt.bit_value() as i64),
+                0,
                 *target_reg as i64,
                 Value::build_text(description.clone()),
                 0,
-                "".to_string(),
+                on_error.to_string(),
             ),
             Insn::RowSecurityViolation { denial } => (
                 "RowSecurityViolation",
@@ -3004,7 +3011,7 @@ pub fn insn_to_row(
     }
 }
 
-pub fn insn_to_row_with_comment(
+pub(super) fn insn_to_row_with_comment(
     program: &PreparedProgram,
     insn: &Insn,
     manual_comment: Option<&str>,
@@ -3021,7 +3028,7 @@ pub fn insn_to_row_with_comment(
     )
 }
 
-pub fn insn_to_str(
+pub(super) fn insn_to_str(
     program: &PreparedProgram,
     addr: InsnReference,
     insn: &Insn,

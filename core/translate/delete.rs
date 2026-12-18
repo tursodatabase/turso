@@ -167,7 +167,7 @@ pub(super) fn bind_delete(
         &lowercase_name,
         target.table.columns(),
         privilege,
-        &[],
+        Vec::new,
         &reads_target_columns,
     );
 

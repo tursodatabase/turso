@@ -7636,9 +7636,9 @@ pub struct PgDatabase {
 
 /// The built-in rows of `pg_database`, in the order of `oid`.
 pub static PG_DATABASE: [PgDatabase; 3] = [
-    PgDatabase { oid: 1, datname: "template1", datdba: 10, encoding: 6, datlocprovider: 'c', datistemplate: true, datallowconn: true, dathasloginevt: false, datconnlimit: -1, datfrozenxid: 744, datminmxid: 1, dattablespace: 1663, datcollate: "en_US.utf8", datctype: "en_US.utf8", datlocale: None, daticurules: None, datcollversion: Some("2.41"), datacl: Some(&["=c/postgres", "postgres=CTc/postgres"]) },
-    PgDatabase { oid: 4, datname: "template0", datdba: 10, encoding: 6, datlocprovider: 'c', datistemplate: true, datallowconn: false, dathasloginevt: false, datconnlimit: -1, datfrozenxid: 744, datminmxid: 1, dattablespace: 1663, datcollate: "en_US.utf8", datctype: "en_US.utf8", datlocale: None, daticurules: None, datcollversion: None, datacl: Some(&["=c/postgres", "postgres=CTc/postgres"]) },
-    PgDatabase { oid: 5, datname: "postgres", datdba: 10, encoding: 6, datlocprovider: 'c', datistemplate: false, datallowconn: true, dathasloginevt: false, datconnlimit: -1, datfrozenxid: 744, datminmxid: 1, dattablespace: 1663, datcollate: "en_US.utf8", datctype: "en_US.utf8", datlocale: None, daticurules: None, datcollversion: Some("2.41"), datacl: None },
+    PgDatabase { oid: 1, datname: "template1", datdba: 10, encoding: 6, datlocprovider: 'b', datistemplate: true, datallowconn: true, dathasloginevt: false, datconnlimit: -1, datfrozenxid: 744, datminmxid: 1, dattablespace: 1663, datcollate: "C", datctype: "C", datlocale: Some("C.UTF-8"), daticurules: None, datcollversion: Some("1"), datacl: Some(&["=c/postgres", "postgres=CTc/postgres"]) },
+    PgDatabase { oid: 4, datname: "template0", datdba: 10, encoding: 6, datlocprovider: 'b', datistemplate: true, datallowconn: false, dathasloginevt: false, datconnlimit: -1, datfrozenxid: 744, datminmxid: 1, dattablespace: 1663, datcollate: "C", datctype: "C", datlocale: Some("C.UTF-8"), daticurules: None, datcollversion: None, datacl: Some(&["=c/postgres", "postgres=CTc/postgres"]) },
+    PgDatabase { oid: 5, datname: "postgres", datdba: 10, encoding: 6, datlocprovider: 'b', datistemplate: false, datallowconn: true, dathasloginevt: false, datconnlimit: -1, datfrozenxid: 744, datminmxid: 1, dattablespace: 1663, datcollate: "C", datctype: "C", datlocale: Some("C.UTF-8"), daticurules: None, datcollversion: Some("1"), datacl: None },
 ];
 
 impl PgDatabase {
@@ -7661,7 +7661,7 @@ pub const PG_DATABASE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 1262,
     create_sql: <PgDatabase as CatalogTable>::CREATE_SQL,
     index_sql: <PgDatabase as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_DATABASE, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgDatabase as CatalogTable>::OID, row.oid)), 0xfcdcba96),
+    rows: &CatalogRows::new(&PG_DATABASE, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgDatabase as CatalogTable>::OID, row.oid)), 0x7d2a2b7b),
 };
 
 impl CatalogTable for PgDatabase {

@@ -1,9 +1,9 @@
 //! A type name written as text, such as the second argument of
 //! `pg_input_is_valid`, read with PostgreSQL's grammar.
 
-use crate::sqlstate::SQLSTATE_SYNTAX_ERROR;
 use crate::ParseError;
 use pg_query::protobuf::{a_const, node::Node, Token, TypeName};
+use turso_pg_catalog::errcodes::ERRCODE_SYNTAX_ERROR;
 
 /// A type name as PostgreSQL's grammar reads it. The grammar turns the SQL
 /// spellings into the name of the pg_type row: `integer` is `int4`,
@@ -35,7 +35,7 @@ impl WrittenTypeName {
 pub fn parse_type_name(text: &str) -> Result<WrittenTypeName, ParseError> {
     let invalid = || {
         ParseError::sqlstate(
-            SQLSTATE_SYNTAX_ERROR,
+            ERRCODE_SYNTAX_ERROR,
             format!("invalid type name \"{text}\""),
         )
     };

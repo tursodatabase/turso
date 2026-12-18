@@ -1476,8 +1476,9 @@ pub struct UpdateSetClause {
     pub column_index: usize,
     /// Names the SET list used for this column, as written. UPDATE OF triggers
     /// match against these, so `SET rowid` and `SET id` differ even when `id` is
-    /// the INTEGER PRIMARY KEY.
-    pub column_names: Vec<ast::Name>,
+    /// the INTEGER PRIMARY KEY. Most columns are named once, so the list keeps
+    /// one name inline.
+    pub(super) column_names: smallvec::SmallVec<[ast::Name; 1]>,
     /// The SET value. In UPDATE ... FROM, this reads the column of the
     /// scratch table that the write-set SELECT fills with the value.
     pub expr: Box<ast::Expr>,
@@ -1487,7 +1488,7 @@ impl UpdateSetClause {
     pub fn new(column_index: usize, column_name: ast::Name, expr: Box<ast::Expr>) -> Self {
         Self {
             column_index,
-            column_names: vec![column_name],
+            column_names: smallvec::smallvec![column_name],
             expr,
         }
     }
@@ -2183,7 +2184,21 @@ impl TableReferences {
     }
 
     /// Add a new [JoinedTable] to the query plan.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the plan already has a table with the same internal ID.
+    /// Lookups by internal ID find only the first such table, so the second
+    /// table would get no conditions and give wrong rows.
     pub fn add_joined_table(&mut self, joined_table: JoinedTable) {
+        assert!(
+            !self
+                .joined_tables
+                .iter()
+                .any(|table| table.internal_id == joined_table.internal_id),
+            "the plan already has a table with internal ID {}",
+            joined_table.internal_id
+        );
         self.joined_tables.push(joined_table);
     }
 

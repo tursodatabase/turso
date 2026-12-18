@@ -24,17 +24,17 @@ use turso_core::{
     Connection, Decimal, ExternalFunc, IOResult, LimboError, Numeric, OpenOptions, Register,
     Result, Value, WallClockInstant,
 };
+use turso_pg_catalog::errcodes::{
+    ERRCODE_ARRAY_SUBSCRIPT_ERROR, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INTERNAL_ERROR,
+    ERRCODE_INVALID_ESCAPE_SEQUENCE, ERRCODE_INVALID_PARAMETER_VALUE,
+    ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE, ERRCODE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE,
+    ERRCODE_INVALID_TEXT_REPRESENTATION, ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+    ERRCODE_STATEMENT_TOO_COMPLEX, ERRCODE_UNDEFINED_FUNCTION, ERRCODE_UNDEFINED_OBJECT,
+    ERRCODE_UNTRANSLATABLE_CHARACTER,
+};
 pub(crate) use turso_pg_catalog::{float4_text, float8_text, float_numeric_text};
 use turso_pg_parser::datetime_unit::DatetimeUnit;
 use turso_pg_parser::role_keyword::RoleKeyword;
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_ARRAY_SUBSCRIPT_ERROR, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR,
-    SQLSTATE_INVALID_ESCAPE_SEQUENCE, SQLSTATE_INVALID_PARAMETER_VALUE,
-    SQLSTATE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE, SQLSTATE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE,
-    SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
-    SQLSTATE_STATEMENT_TOO_COMPLEX, SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT,
-    SQLSTATE_UNTRANSLATABLE_CHARACTER,
-};
 
 /// Registers one native scalar function per name. Each body is a Rust
 /// expression that can use `?`. The planner reads the SQL return type from the
@@ -257,7 +257,7 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
         "format_type"(FunctionArity::OneOf(&[1, 2]), true) => oid_arg(args, 0)?
             .map(|type_oid| format_type_in(connection, type_oid, typmod_arg(args, 1))),
         "pg_get_constraintdef"(FunctionArity::OneOf(&[1, 2]), false) => oid_arg(args, 0)?
-            .and_then(|oid| crate::catalog::pg_get_constraintdef(connection, oid)),
+            .and_then(|oid| crate::constraints::constraint_definition(connection, oid)),
         "pg_get_indexdef"(FunctionArity::OneOf(&[1, 3]), false) => {
             exec_pg_get_indexdef(connection, args)?
         },
@@ -270,7 +270,7 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
             exec_pg_input_is_valid(connection, args[0].get_value(), args[1].get_value())?
         },
         "int8_out_of_range"(FunctionArity::Exact(0), false) => Err::<i64, _>(sqlstate_error(
-            SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+            ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
             "bigint out of range", None,
         ))?,
         "pg_cast"(FunctionArity::OneOf(&[3, 5]), true) => crate::cast_planning::exec_pg_cast(connection, args)?,
@@ -619,7 +619,7 @@ fn role_oid_of_argument(conn: &Connection, value: &Value) -> Result<i64> {
     }
     role_oid_by_name(&connection_roles(conn), name.as_str()).ok_or_else(|| {
         sqlstate_error(
-            SQLSTATE_UNDEFINED_OBJECT,
+            ERRCODE_UNDEFINED_OBJECT,
             format!("role \"{}\" does not exist", name.as_str()),
             None,
         )
@@ -637,7 +637,7 @@ fn exec_current_schemas(conn: &Connection, argument: &Value) -> Result<Option<St
         Value::Null => return Ok(None),
         Value::Text(text) => parse_pg_bool(text.as_str()).ok_or_else(|| {
             sqlstate_error(
-                SQLSTATE_INVALID_TEXT_REPRESENTATION,
+                ERRCODE_INVALID_TEXT_REPRESENTATION,
                 format!(
                     "invalid input syntax for type boolean: \"{}\"",
                     text.as_str()
@@ -711,7 +711,7 @@ fn exec_acl_default(conn: &Connection, args: &[Register]) -> Result<Option<Strin
         // PostgreSQL raises this error with elog(), which gives SQLSTATE XX000.
         .map_err(|_| {
             sqlstate_error(
-                SQLSTATE_INTERNAL_ERROR,
+                ERRCODE_INTERNAL_ERROR,
                 format!("unrecognized object type abbreviation: {kind_code}"),
                 None,
             )
@@ -882,7 +882,7 @@ fn exec_current_setting(conn: &Connection, args: &[Register]) -> Result<Option<S
         None => false,
         Some(Value::Text(text)) => parse_pg_bool(text.as_str()).ok_or_else(|| {
             sqlstate_error(
-                SQLSTATE_INVALID_TEXT_REPRESENTATION,
+                ERRCODE_INVALID_TEXT_REPRESENTATION,
                 format!(
                     "invalid input syntax for type boolean: \"{}\"",
                     text.as_str()
@@ -914,7 +914,7 @@ fn exec_current_setting(conn: &Connection, args: &[Register]) -> Result<Option<S
 
 fn unrecognized_parameter(name: &str) -> LimboError {
     sqlstate_error(
-        SQLSTATE_UNDEFINED_OBJECT,
+        ERRCODE_UNDEFINED_OBJECT,
         format!("unrecognized configuration parameter \"{name}\""),
         None,
     )
@@ -937,7 +937,7 @@ fn exec_pg_limit_value(args: &[Register]) -> Result<Option<i64>> {
             let rounded = f64::from(*value).round();
             if !(i64::MIN as f64..i64::MAX as f64).contains(&rounded) {
                 return Err(sqlstate_error(
-                    SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+                    ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
                     "bigint out of range",
                     None,
                 ));
@@ -946,7 +946,7 @@ fn exec_pg_limit_value(args: &[Register]) -> Result<Option<i64>> {
         }
         Value::Text(text) => text.as_str().trim().parse().map_err(|_| {
             sqlstate_error(
-                SQLSTATE_INVALID_TEXT_REPRESENTATION,
+                ERRCODE_INVALID_TEXT_REPRESENTATION,
                 format!(
                     "invalid input syntax for type bigint: \"{}\"",
                     text.as_str()
@@ -959,9 +959,9 @@ fn exec_pg_limit_value(args: &[Register]) -> Result<Option<i64>> {
     if value < 0 {
         let clause = text_arg(args, 1);
         let sqlstate = if clause == "OFFSET" {
-            SQLSTATE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE
+            ERRCODE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE
         } else {
-            SQLSTATE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE
+            ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE
         };
         return Err(sqlstate_error(
             sqlstate,
@@ -994,7 +994,7 @@ pub(crate) fn role_name_in(roles: &RoleCatalog, role: RoleId) -> Result<String> 
     match crate::catalog::postgres_roles(roles).find(|found| found.id == role) {
         Some(role) => Ok(role.name),
         None => Err(sqlstate_error(
-            SQLSTATE_UNDEFINED_OBJECT,
+            ERRCODE_UNDEFINED_OBJECT,
             format!("invalid role OID: {}", role_oid(role)),
             None,
         )),
@@ -1115,14 +1115,14 @@ pub(crate) fn exec_json_each(value: &Value, rows: &mut Vec<Vec<Value>>) -> Resul
         b'{' => {}
         b'[' => {
             return Err(sqlstate_error(
-                SQLSTATE_INVALID_PARAMETER_VALUE,
+                ERRCODE_INVALID_PARAMETER_VALUE,
                 "cannot deconstruct an array as an object",
                 None,
             ))
         }
         _ => {
             return Err(sqlstate_error(
-                SQLSTATE_INVALID_PARAMETER_VALUE,
+                ERRCODE_INVALID_PARAMETER_VALUE,
                 "cannot deconstruct a scalar",
                 None,
             ))
@@ -1175,14 +1175,14 @@ fn exec_jsonb_delete(json: &Register, name: &Register) -> Result<Option<Jsonb>> 
     match (&mut document, deletion) {
         (JsonNode::Null | JsonNode::Bool(_) | JsonNode::Number(_) | JsonNode::String(_), _) => {
             return Err(sqlstate_error(
-                SQLSTATE_INVALID_PARAMETER_VALUE,
+                ERRCODE_INVALID_PARAMETER_VALUE,
                 "cannot delete from scalar",
                 None,
             ));
         }
         (JsonNode::Object(_), JsonDeletion::Index(_)) => {
             return Err(sqlstate_error(
-                SQLSTATE_INVALID_PARAMETER_VALUE,
+                ERRCODE_INVALID_PARAMETER_VALUE,
                 "cannot delete from object using integer index",
                 None,
             ));
@@ -1237,7 +1237,7 @@ fn json_deletion(name: &Value) -> Result<Option<JsonDeletion>> {
                     // dimension.
                     Value::Blob(_) => {
                         return Err(sqlstate_error(
-                            SQLSTATE_ARRAY_SUBSCRIPT_ERROR,
+                            ERRCODE_ARRAY_SUBSCRIPT_ERROR,
                             "wrong number of array subscripts",
                             None,
                         ));
@@ -1371,7 +1371,7 @@ fn json_value_text(value: &str) -> Result<Option<String>> {
             .map(Some)
             .map_err(|_| {
                 sqlstate_error(
-                    SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+                    ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
                     "value overflows numeric format",
                     None,
                 )
@@ -1729,7 +1729,7 @@ fn read_json_document(json: &str) -> Result<JsonNode> {
             b'{' | b'[' => {
                 if open.len() == MAX_JSON_DEPTH {
                     return Err(sqlstate_error(
-                        SQLSTATE_STATEMENT_TOO_COMPLEX,
+                        ERRCODE_STATEMENT_TOO_COMPLEX,
                         "stack depth limit exceeded",
                         None,
                     ));
@@ -1785,7 +1785,7 @@ fn read_json_document(json: &str) -> Result<JsonNode> {
                 // stores its numbers as numeric, so PostgreSQL fails then too.
                 let number = json[start..pos].parse::<Decimal>().map_err(|_| {
                     sqlstate_error(
-                        SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+                        ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
                         "value overflows numeric format",
                         None,
                     )
@@ -1916,7 +1916,7 @@ fn pretty_argument(pretty: Option<&Value>) -> Result<Option<bool>> {
         Some(Value::Null) => return Ok(None),
         Some(Value::Text(text)) => parse_pg_bool(text.as_str()).ok_or_else(|| {
             sqlstate_error(
-                SQLSTATE_INVALID_TEXT_REPRESENTATION,
+                ERRCODE_INVALID_TEXT_REPRESENTATION,
                 format!(
                     "invalid input syntax for type boolean: \"{}\"",
                     text.as_str()
@@ -2418,7 +2418,7 @@ const MAX_JSON_DEPTH: usize = 1000;
 
 pub(crate) fn invalid_json() -> LimboError {
     sqlstate_error(
-        SQLSTATE_INVALID_TEXT_REPRESENTATION,
+        ERRCODE_INVALID_TEXT_REPRESENTATION,
         "invalid input syntax for type json",
         None,
     )
@@ -2426,7 +2426,7 @@ pub(crate) fn invalid_json() -> LimboError {
 
 pub(crate) fn unsupported_unicode_escape() -> LimboError {
     sqlstate_error(
-        SQLSTATE_UNTRANSLATABLE_CHARACTER,
+        ERRCODE_UNTRANSLATABLE_CHARACTER,
         "unsupported Unicode escape sequence",
         None,
     )
@@ -2444,7 +2444,7 @@ fn copy_without_null_fields(
     skip_json_whitespace(bytes, pos);
     if matches!(bytes[*pos], b'{' | b'[') && depth == MAX_JSON_DEPTH {
         return Err(sqlstate_error(
-            SQLSTATE_STATEMENT_TOO_COMPLEX,
+            ERRCODE_STATEMENT_TOO_COMPLEX,
             "stack depth limit exceeded",
             None,
         ));
@@ -2625,7 +2625,7 @@ pub(crate) fn like_matches(
     let next_char = |t: usize| t + char_len(text, t);
     let trailing_escape = || {
         sqlstate_error(
-            SQLSTATE_INVALID_ESCAPE_SEQUENCE,
+            ERRCODE_INVALID_ESCAPE_SEQUENCE,
             "LIKE pattern must not end with escape character",
             None,
         )
@@ -2732,7 +2732,7 @@ fn exec_like_escape(args: &[Register]) -> Result<Option<String>> {
         }
         _ => {
             return Err(sqlstate_error(
-                SQLSTATE_INVALID_ESCAPE_SEQUENCE,
+                ERRCODE_INVALID_ESCAPE_SEQUENCE,
                 "invalid escape string: Escape string must be empty or one character.",
                 None,
             ));
@@ -2866,6 +2866,16 @@ fn exec_pg_get_expr(conn: &Connection, args: &[Register]) -> Result<Option<Strin
             if let Some(oid) = crate::attrdefs::default_reference(expression.as_str()) {
                 return Ok(crate::catalog::column_default_text(conn, oid));
             }
+            // The expression of a CHECK is stored as the oid of its
+            // constraint, and belongs to the table of that constraint.
+            if let Some(oid) = crate::constraints::check_expression(expression.as_str()) {
+                let Some(relation) = oid_arg(args, 1)? else {
+                    return Ok(None);
+                };
+                return Ok(crate::constraints::check_expression_text(
+                    conn, oid, relation,
+                ));
+            }
             // A condition of a policy is stored in a form that only the
             // frontend reads, as a pg_node_tree is. The form names the
             // table of the policy, so the relation argument is not used.
@@ -2873,7 +2883,7 @@ fn exec_pg_get_expr(conn: &Connection, args: &[Register]) -> Result<Option<Strin
                 return Ok(Some(text));
             }
 
-            // TursoPG stores conbin as rendered SQL, so the relation OID and pretty flag do not change the output.
+            // Any other text is shown as it is.
             Ok(Some(expression.as_str().to_string()))
         }
         Some(Value::Null) => Ok(None),
@@ -2889,7 +2899,7 @@ fn exec_pg_get_expr(conn: &Connection, args: &[Register]) -> Result<Option<Strin
 /// function of this name accepts.
 pub(crate) fn undefined_function(name: &str, arg_types: &[&str]) -> LimboError {
     sqlstate_error_with_hint(
-        SQLSTATE_UNDEFINED_FUNCTION,
+        ERRCODE_UNDEFINED_FUNCTION,
         format!("function {name}({}) does not exist", arg_types.join(", ")),
         "No function matches the given name and argument types. You might need to add explicit type casts.",
     )
@@ -2907,7 +2917,7 @@ pub(crate) fn undefined_operator_of(op: &str, operand_types: &[&str]) -> LimboEr
         _ => unreachable!("an operator has one or two operands"),
     };
     sqlstate_error(
-        SQLSTATE_UNDEFINED_FUNCTION,
+        ERRCODE_UNDEFINED_FUNCTION,
         format!("operator does not exist: {signature}"),
         None,
     )
@@ -2946,7 +2956,7 @@ pub(crate) fn validate_pg_input(
     };
     let not_supported = || {
         sqlstate_error(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            ERRCODE_FEATURE_NOT_SUPPORTED,
             format!(
                 "checking the input of type {element_name}{} is not supported",
                 "[]".repeat(ty.array_dimensions as usize)
@@ -2995,7 +3005,7 @@ fn input_error_of(read: Result<Value>) -> Option<InputError> {
         Err(LimboError::Dialect(error)) => Some((error.message, error.code.to_string())),
         Err(other) => Some((
             other.to_string(),
-            SQLSTATE_INVALID_TEXT_REPRESENTATION.to_string(),
+            ERRCODE_INVALID_TEXT_REPRESENTATION.to_string(),
         )),
     }
 }
@@ -3158,6 +3168,352 @@ fn validate_json_braces(s: &str) -> bool {
     stack.is_empty() && !in_string
 }
 
+mod call;
+mod datum;
+mod error;
+mod numutils;
+mod session;
+
+// src/backend/utils/adt, src/backend/access/nbtree/nbtcompare.c,
+// src/backend/access/hash/hashfunc.c and src/common/hashfn.c.
+mod acl;
+mod array_userfuncs;
+mod arrayfuncs;
+mod arrayutils;
+mod ascii;
+mod bool;
+mod cash;
+mod char;
+mod cryptohashfuncs;
+mod date;
+mod datetime;
+mod dbsize;
+mod domains;
+mod encode;
+mod enum_funcs;
+mod float;
+mod foreign;
+mod format_type;
+mod formatting;
+mod geo_ops;
+mod hashfn;
+mod hashfunc;
+mod int;
+mod int8;
+mod json;
+mod jsonb;
+mod jsonb_op;
+mod jsonfuncs;
+mod like;
+mod lsyscache;
+mod mac;
+mod mac8;
+mod mbutils;
+mod misc;
+mod multirangetypes;
+mod name;
+mod namespace;
+mod nbtcompare;
+mod network;
+mod numeric;
+mod oid;
+mod oracle_compat;
+mod orderedsetaggs;
+mod partitionfuncs;
+mod pg_crc;
+mod pg_locale;
+mod pg_lsn;
+mod pg_publication;
+mod pg_strong_random;
+mod pqformat;
+mod pseudorandomfuncs;
+mod pseudotypes;
+mod quote;
+mod rangetypes;
+mod regex;
+mod regexp;
+mod regproc;
+mod rowtypes;
+mod ruleutils;
+mod tid;
+mod timestamp;
+mod uuid;
+mod varbit;
+mod varchar;
+mod varlena;
+mod version;
+mod windowfuncs;
+mod xid;
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+use turso_pg_catalog::{Oid, PgProc};
+
+pub(crate) use call::{oid_function_call, Call, Internal, ResultColumn, Site, INVALID_OID};
+pub(crate) use session::{EnumLabel, EnumType, FixedSession, ProcDescription, Session};
+
+/// A port of one C function of PostgreSQL that returns one value.
+type PgFunction = fn(&Call<'_>) -> Result<Value>;
+
+/// A port of one C function of PostgreSQL that returns a set: all the rows
+/// of one call, in order. A row has one value, or one value for each column
+/// when the function returns rows of several columns. The engine reads only
+/// the rows that the statement needs.
+type PgSetFunction = fn(&Call<'_>) -> Result<Rows>;
+
+/// The rows of one call of a function that returns a set.
+type Rows = Box<dyn Iterator<Item = Result<Vec<Value>>> + Send>;
+
+/// A port and the name of the C function that it ports (pg_proc.prosrc).
+struct Port {
+    symbol: &'static str,
+    function: PgFunction,
+}
+
+/// A port of a function that returns a set, and the name of its C function.
+struct SetPort {
+    symbol: &'static str,
+    function: PgSetFunction,
+}
+
+/// A port of one C function of PostgreSQL that returns one composite value
+/// (a function that returns `record`, with or without OUT parameters): the
+/// value of each column, or None for a NULL row. The module has no stored
+/// form of a composite value, so only a call in FROM, which gives each
+/// column of the row as a column of the scan, runs such a port.
+type PgRowFunction = fn(&Call<'_>) -> Result<Option<Vec<Value>>>;
+
+/// A port of a function that returns one row, and the name of its C
+/// function.
+struct RowPort {
+    symbol: &'static str,
+    function: PgRowFunction,
+}
+
+/// Lists ports by the names of their Rust functions, which are the names of
+/// the C functions.
+macro_rules! ports {
+    ($($name:ident),* $(,)?) => {
+        &[$($crate::functions::Port { symbol: stringify!($name), function: $name }),*]
+    };
+}
+pub(crate) use ports;
+
+/// [ports] for functions that return a set.
+macro_rules! set_ports {
+    ($($name:ident),* $(,)?) => {
+        &[$($crate::functions::SetPort { symbol: stringify!($name), function: $name }),*]
+    };
+}
+pub(crate) use set_ports;
+
+/// [ports] for functions that return one row.
+macro_rules! row_ports {
+    ($($name:ident),* $(,)?) => {
+        &[$($crate::functions::RowPort { symbol: stringify!($name), function: $name }),*]
+    };
+}
+pub(crate) use row_ports;
+
+/// The ports of each source file of PostgreSQL.
+const FAMILIES: &[&[Port]] = &[
+    acl::PORTS,
+    array_userfuncs::PORTS,
+    arrayfuncs::PORTS,
+    ascii::PORTS,
+    bool::PORTS,
+    cash::PORTS,
+    char::PORTS,
+    cryptohashfuncs::PORTS,
+    date::PORTS,
+    dbsize::PORTS,
+    domains::PORTS,
+    encode::PORTS,
+    enum_funcs::PORTS,
+    float::PORTS,
+    foreign::PORTS,
+    format_type::PORTS,
+    formatting::PORTS,
+    geo_ops::PORTS,
+    hashfunc::PORTS,
+    int8::PORTS,
+    int::PORTS,
+    json::PORTS,
+    jsonb::PORTS,
+    jsonb_op::PORTS,
+    jsonfuncs::PORTS,
+    like::PORTS,
+    mac8::PORTS,
+    mac::PORTS,
+    mbutils::PORTS,
+    misc::PORTS,
+    multirangetypes::PORTS,
+    name::PORTS,
+    namespace::PORTS,
+    nbtcompare::PORTS,
+    network::PORTS,
+    numeric::PORTS,
+    oid::PORTS,
+    oracle_compat::PORTS,
+    orderedsetaggs::PORTS,
+    partitionfuncs::PORTS,
+    pg_crc::PORTS,
+    pg_lsn::PORTS,
+    pseudorandomfuncs::PORTS,
+    pseudotypes::PORTS,
+    quote::PORTS,
+    rangetypes::PORTS,
+    regexp::PORTS,
+    regproc::PORTS,
+    rowtypes::PORTS,
+    tid::PORTS,
+    timestamp::PORTS,
+    uuid::PORTS,
+    varbit::PORTS,
+    varchar::PORTS,
+    varlena::PORTS,
+    pg_publication::PORTS,
+    ruleutils::PORTS,
+    version::PORTS,
+    windowfuncs::PORTS,
+    xid::PORTS,
+];
+
+/// The ports of the functions that return a set, of each source file.
+const SET_FAMILIES: &[&[SetPort]] = &[
+    acl::SET_PORTS,
+    array_userfuncs::SET_PORTS,
+    arrayfuncs::SET_PORTS,
+    ascii::SET_PORTS,
+    bool::SET_PORTS,
+    cash::SET_PORTS,
+    char::SET_PORTS,
+    cryptohashfuncs::SET_PORTS,
+    date::SET_PORTS,
+    dbsize::SET_PORTS,
+    domains::SET_PORTS,
+    encode::SET_PORTS,
+    enum_funcs::SET_PORTS,
+    float::SET_PORTS,
+    foreign::SET_PORTS,
+    format_type::SET_PORTS,
+    formatting::SET_PORTS,
+    geo_ops::SET_PORTS,
+    hashfunc::SET_PORTS,
+    int8::SET_PORTS,
+    int::SET_PORTS,
+    json::SET_PORTS,
+    jsonb::SET_PORTS,
+    jsonb_op::SET_PORTS,
+    jsonfuncs::SET_PORTS,
+    like::SET_PORTS,
+    mac8::SET_PORTS,
+    mac::SET_PORTS,
+    mbutils::SET_PORTS,
+    misc::SET_PORTS,
+    multirangetypes::SET_PORTS,
+    name::SET_PORTS,
+    namespace::SET_PORTS,
+    nbtcompare::SET_PORTS,
+    network::SET_PORTS,
+    numeric::SET_PORTS,
+    oid::SET_PORTS,
+    oracle_compat::SET_PORTS,
+    orderedsetaggs::SET_PORTS,
+    partitionfuncs::SET_PORTS,
+    pg_crc::SET_PORTS,
+    pg_lsn::SET_PORTS,
+    pseudorandomfuncs::SET_PORTS,
+    pseudotypes::SET_PORTS,
+    quote::SET_PORTS,
+    rangetypes::SET_PORTS,
+    regexp::SET_PORTS,
+    regproc::SET_PORTS,
+    rowtypes::SET_PORTS,
+    tid::SET_PORTS,
+    timestamp::SET_PORTS,
+    uuid::SET_PORTS,
+    varbit::SET_PORTS,
+    varchar::SET_PORTS,
+    varlena::SET_PORTS,
+    pg_publication::SET_PORTS,
+    ruleutils::SET_PORTS,
+    version::SET_PORTS,
+    windowfuncs::SET_PORTS,
+    xid::SET_PORTS,
+];
+
+/// The ports of the functions that return one row, of each source file
+/// that has one.
+const ROW_FAMILIES: &[&[RowPort]] = &[jsonfuncs::ROW_PORTS, misc::ROW_PORTS];
+
+/// The language of a pg_proc row whose `prosrc` names a C function of the
+/// server (pg_language row `internal`).
+const INTERNAL_LANGUAGE: Oid = 12;
+
+/// The port that runs the pg_proc row with the oid `function`, or None when
+/// the row's C function has no port or returns a set. The typer refuses a
+/// call of a function with no port (SQLSTATE 0A000). A built-in row written
+/// in SQL (prolang `sql`) has no port, because it has no C function: name
+/// binding puts its body in place of the call, as for a function of a user.
+fn implementation(function: Oid) -> Option<PgFunction> {
+    static PORTS: OnceLock<HashMap<&'static str, PgFunction>> = OnceLock::new();
+    let ports = PORTS.get_or_init(|| {
+        by_symbol(
+            FAMILIES
+                .iter()
+                .flat_map(|family| family.iter())
+                .map(|port| (port.symbol, port.function)),
+        )
+    });
+    ports.get(internal_symbol(function)?).copied()
+}
+
+/// [implementation] for a row that returns a set (`proretset`).
+fn set_implementation(function: Oid) -> Option<PgSetFunction> {
+    static PORTS: OnceLock<HashMap<&'static str, PgSetFunction>> = OnceLock::new();
+    let ports = PORTS.get_or_init(|| {
+        by_symbol(
+            SET_FAMILIES
+                .iter()
+                .flat_map(|family| family.iter())
+                .map(|port| (port.symbol, port.function)),
+        )
+    });
+    ports.get(internal_symbol(function)?).copied()
+}
+
+/// [implementation] for a row that returns one row of the type `record`
+/// and no set.
+fn row_implementation(function: Oid) -> Option<PgRowFunction> {
+    static PORTS: OnceLock<HashMap<&'static str, PgRowFunction>> = OnceLock::new();
+    let ports = PORTS.get_or_init(|| {
+        by_symbol(
+            ROW_FAMILIES
+                .iter()
+                .flat_map(|family| family.iter())
+                .map(|port| (port.symbol, port.function)),
+        )
+    });
+    ports.get(internal_symbol(function)?).copied()
+}
+
+/// The name of the C function of the pg_proc row with the oid `function`,
+/// or None when the row is not of the language `internal`.
+fn internal_symbol(function: Oid) -> Option<&'static str> {
+    let row = PgProc::by_oid(function)?;
+    (row.prolang == INTERNAL_LANGUAGE).then_some(row.prosrc)
+}
+
+fn by_symbol<F>(ports: impl Iterator<Item = (&'static str, F)>) -> HashMap<&'static str, F> {
+    let mut by_symbol = HashMap::new();
+    for (symbol, function) in ports {
+        let previous = by_symbol.insert(symbol, function);
+        assert!(previous.is_none(), "two ports of {symbol}");
+    }
+    by_symbol
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3223,5 +3579,137 @@ mod tests {
         )
         .unwrap();
         assert_eq!(json, r#"["Infinity","-Infinity","NaN",1.5]"#);
+    }
+
+    use std::collections::HashSet;
+    use turso_core::LimboError;
+    use turso_pg_catalog::PG_PROC;
+
+    /// A port must be the C function of some pg_proc row, or nothing can
+    /// call it. A port in `PORTS` is of rows that return one value, and a
+    /// port in `SET_PORTS` of rows that return a set.
+    #[test]
+    fn every_port_is_the_function_of_a_pg_proc_row() {
+        let symbols = |set: bool| -> HashSet<&str> {
+            PG_PROC
+                .iter()
+                .filter(|row| row.prolang == INTERNAL_LANGUAGE && row.proretset == set)
+                .map(|row| row.prosrc)
+                .collect()
+        };
+        let scalar = symbols(false);
+        for port in FAMILIES.iter().flat_map(|family| family.iter()) {
+            let symbol = port.symbol;
+            assert!(scalar.contains(symbol), "no pg_proc row runs {symbol}");
+        }
+        let set = symbols(true);
+        for port in SET_FAMILIES.iter().flat_map(|family| family.iter()) {
+            let symbol = port.symbol;
+            assert!(
+                set.contains(symbol),
+                "no pg_proc row that returns a set runs {symbol}"
+            );
+        }
+        let row: HashSet<&str> = PG_PROC
+            .iter()
+            .filter(|row| {
+                row.prolang == INTERNAL_LANGUAGE
+                    && !row.proretset
+                    && row.prorettype == lsyscache::RECORDOID
+            })
+            .map(|row| row.prosrc)
+            .collect();
+        for port in ROW_FAMILIES.iter().flat_map(|family| family.iter()) {
+            let symbol = port.symbol;
+            assert!(
+                row.contains(symbol),
+                "no pg_proc row that returns one record runs {symbol}"
+            );
+        }
+    }
+
+    /// Prints how many pg_proc rows have a port. Run with `--nocapture`.
+    #[test]
+    fn coverage() {
+        let ported = PG_PROC
+            .iter()
+            .filter(|row| {
+                implementation(row.oid).is_some()
+                    || set_implementation(row.oid).is_some()
+                    || row_implementation(row.oid).is_some()
+            })
+            .count();
+        println!("{ported} of {} pg_proc rows have a port", PG_PROC.len());
+    }
+
+    /// The first pg_proc row that the C function `symbol` runs.
+    pub(super) fn row_of(symbol: &str) -> &'static PgProc {
+        PG_PROC
+            .iter()
+            .find(|row| row.prolang == INTERNAL_LANGUAGE && row.prosrc == symbol)
+            .unwrap_or_else(|| panic!("no pg_proc row runs {symbol}"))
+    }
+
+    /// The result of the port of the C function `symbol` on `args`, in a
+    /// [FixedSession] with its first settings, with no collation and no
+    /// expression. A test that needs a collation, the types of an expression
+    /// or other settings calls [oid_function_call] with them.
+    pub(super) fn call(symbol: &str, args: &[Value]) -> Result<Value> {
+        oid_function_call(
+            row_of(symbol).oid,
+            &Site::DIRECT,
+            &FixedSession::default(),
+            args,
+        )
+    }
+
+    pub(super) fn run(symbol: &str, args: &[Value]) -> Value {
+        call(symbol, args).unwrap()
+    }
+
+    /// The SQLSTATE and the message of the error of a call.
+    pub(super) fn error_of(symbol: &str, args: &[Value]) -> (&'static str, String) {
+        match call(symbol, args).unwrap_err() {
+            LimboError::Dialect(error) => (error.code, error.message),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The rows of the port of the C function `symbol`, which returns a
+    /// set, on `args`. The session and the expression are those of [call].
+    pub(super) fn call_set(symbol: &str, args: &[Value]) -> Result<Vec<Vec<Value>>> {
+        let row = PG_PROC
+            .iter()
+            .find(|row| row.prolang == INTERNAL_LANGUAGE && row.prosrc == symbol && row.proretset)
+            .unwrap_or_else(|| panic!("no pg_proc row that returns a set runs {symbol}"));
+        let port = set_implementation(row.oid).unwrap_or_else(|| panic!("no port of {symbol}"));
+        let session = FixedSession::default();
+        port(&Call::new(&Site::DIRECT, &session, args))?.collect()
+    }
+
+    pub(super) fn run_set(symbol: &str, args: &[Value]) -> Vec<Vec<Value>> {
+        call_set(symbol, args).unwrap()
+    }
+
+    /// The SQLSTATE and the message of the error of a call of a function
+    /// that returns a set.
+    pub(super) fn set_error_of(symbol: &str, args: &[Value]) -> (&'static str, String) {
+        match call_set(symbol, args).unwrap_err() {
+            LimboError::Dialect(error) => (error.code, error.message),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// An integer datum.
+    pub(super) fn i(value: impl Into<i64>) -> Value {
+        Value::from_i64(value.into())
+    }
+
+    pub(super) fn int16(value: Value) -> i16 {
+        datum::get_int16(&value)
+    }
+
+    pub(super) fn int32(value: Value) -> i32 {
+        datum::get_int32(&value)
     }
 }

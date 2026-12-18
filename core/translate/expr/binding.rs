@@ -1225,9 +1225,18 @@ fn bind_window_call(
     let query = scope
         .query
         .expect("a clause that allows window functions belongs to a query");
-    let (parts, over) = function_call_parts(expr);
-    bind_list(binding, parts.arguments, &components_scope, resolver)?;
-    bind_list(binding, parts.order_by, &components_scope, resolver)?;
+    // The parts are taken apart at once, so the borrow of `expr` ends when
+    // each list is bound.
+    let (
+        CallParts {
+            arguments,
+            order_by,
+            filter,
+        },
+        over,
+    ) = function_call_parts(expr);
+    bind_list(binding, arguments, &components_scope, resolver)?;
+    bind_list(binding, order_by, &components_scope, resolver)?;
     let mut frame = None;
     if binding.error.is_none() {
         let named_window = match over.as_deref() {
@@ -1254,12 +1263,7 @@ fn bind_window_call(
             frame = window.frame_clause.as_mut();
         }
     }
-    bind_list(
-        binding,
-        parts.filter.into_iter(),
-        &components_scope,
-        resolver,
-    )?;
+    bind_list(binding, filter.into_iter(), &components_scope, resolver)?;
     if let Some(frame) = frame {
         for bound in std::iter::once(&mut frame.start).chain(frame.end.as_mut()) {
             if let ast::FrameBound::Preceding(e) | ast::FrameBound::Following(e) = bound {
@@ -1360,15 +1364,19 @@ fn bind_aggregate_call(
     let subqueries_before = scope
         .query
         .map_or(0, |query| query.subqueries.borrow().len());
-    let (parts, _) = function_call_parts(expr);
-    bind_list(binding, parts.arguments, &arguments_scope, resolver)?;
-    bind_list(binding, parts.order_by, &arguments_scope, resolver)?;
-    bind_list(
-        binding,
-        parts.filter.into_iter(),
-        &arguments_scope,
-        resolver,
-    )?;
+    // The parts are taken apart at once, so the borrow of `expr` ends when
+    // each list is bound.
+    let (
+        CallParts {
+            arguments,
+            order_by,
+            filter,
+        },
+        _,
+    ) = function_call_parts(expr);
+    bind_list(binding, arguments, &arguments_scope, resolver)?;
+    bind_list(binding, order_by, &arguments_scope, resolver)?;
+    bind_list(binding, filter.into_iter(), &arguments_scope, resolver)?;
     if binding.error.is_some() {
         return Ok(());
     }
@@ -1603,7 +1611,8 @@ fn bind_id(
     let Some(referenced_tables) = referenced_tables else {
         crate::bail_parse_error!("no such column: {}", id.as_str());
     };
-    let normalized_id = normalize_ident(resolver.schema().ident_rules(), id.as_str());
+    // The key borrows the name when the name is already in key form.
+    let normalized_id = resolver.schema().ident_rules().key(id.as_str());
 
     let alias = find_result_column_by_alias(
         resolver.schema().ident_rules(),
@@ -1770,8 +1779,10 @@ fn bind_qualified(
     let Some(referenced_tables) = referenced_tables else {
         crate::bail_parse_error!("no such column: {}.{}", tbl.as_str(), id.as_str());
     };
-    let normalized_table_name = normalize_ident(resolver.schema().ident_rules(), tbl.as_str());
-    let normalized_id = normalize_ident(resolver.schema().ident_rules(), id.as_str());
+    // A key borrows the name when the name is already in key form.
+    let rules = resolver.schema().ident_rules();
+    let normalized_table_name = rules.key(tbl.as_str());
+    let normalized_id = rules.key(id.as_str());
 
     let qualified_match = resolve_qualified_name(
         referenced_tables,
@@ -2333,7 +2344,9 @@ pub(crate) fn is_window_function_call(expr: &Expr, resolver: &Resolver<'_>) -> b
 /// The expressions of a function call, which [bind_call] binds in the order
 /// of SQLite's resolveExprStep.
 struct CallParts<'e> {
-    arguments: Vec<&'e mut Expr>,
+    /// The arguments. Most calls have one or two, which the list keeps
+    /// inline. It takes 24 bytes, as a Vec does.
+    arguments: smallvec::SmallVec<[&'e mut Expr; 2]>,
     /// The ORDER BY and WITHIN GROUP expressions.
     order_by: Vec<&'e mut Expr>,
     /// The FILTER expression, if any.
@@ -2609,7 +2622,7 @@ fn bind_subquery(
     let query_type = if is_exists {
         SubqueryType::Exists { result_reg: 0 }
     } else if lhs.is_some() {
-        resolver.in_subquery_column_types.insert(
+        resolver.subqueries.insert_in_column_types(
             subquery_id,
             (0..column_count)
                 .map(|i| super::expr_type::query_column_type(&plan, i, resolver))
@@ -2638,7 +2651,7 @@ fn bind_subquery(
         if let ([column], Some(tables)) = (columns.as_slice(), referenced_tables) {
             tables.add_scalar_subquery_affinity(subquery_id, column.affinity);
         }
-        resolver.row_value_subqueries.insert(
+        resolver.subqueries.insert_row_value(
             subquery_id,
             crate::translate::emitter::RowValueSubquery { columns },
         );
@@ -2705,22 +2718,22 @@ fn copy_subqueries_of_alias_value(
             .clone();
         let copy_id = binder.table_reference_counter.next();
         if let Some(columns) = resolver
-            .row_value_subqueries
-            .get(*subquery_id)
+            .subqueries
+            .row_value(*subquery_id)
             .map(|subquery| subquery.columns.clone())
         {
             if let ([column], Some(tables)) = (columns.as_slice(), referenced_tables.as_deref_mut())
             {
                 tables.add_scalar_subquery_affinity(copy_id, column.affinity);
             }
-            resolver.row_value_subqueries.insert(
+            resolver.subqueries.insert_row_value(
                 copy_id,
                 crate::translate::emitter::RowValueSubquery { columns },
             );
         }
-        if let Some(types) = resolver.in_subquery_column_types.get(*subquery_id) {
+        if let Some(types) = resolver.subqueries.in_column_types(*subquery_id) {
             let types = types.to_vec();
-            resolver.in_subquery_column_types.insert(copy_id, types);
+            resolver.subqueries.insert_in_column_types(copy_id, types);
         }
         copy.internal_id = copy_id;
         copy.same_query = None;

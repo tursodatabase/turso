@@ -16,7 +16,7 @@ pub(crate) mod words;
 use crate::error::sqlstate_error;
 use input_output::FRACTION_DIGITS;
 use turso_core::LimboError;
-use turso_pg_parser::sqlstate::SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE;
+use turso_pg_catalog::errcodes::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE;
 
 /// The `Cash` of PostgreSQL: an amount of money in cents.
 pub(crate) type Cash = i64;
@@ -26,7 +26,7 @@ const SCALE: i64 = 10_i64.pow(FRACTION_DIGITS as u32);
 
 fn money_out_of_range() -> LimboError {
     sqlstate_error(
-        SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+        ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
         "money out of range",
         None,
     )

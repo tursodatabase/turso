@@ -458,9 +458,11 @@ pub fn expr_references_outer_query(expr: &ast::Expr, table_references: &TableRef
 /// Return whether evaluating an expression may fail for a particular input.
 ///
 /// This is deliberately conservative. Extension functions can fail, `LIKE`
-/// can call a user-defined function, and JSON or array operators can reject
-/// their input. Callers use this when an optimization would evaluate an
-/// expression for more rows than the original plan.
+/// can call a user-defined function, JSON or array operators can reject
+/// their input, and a CAST can reject its operand, such as `'abc'::int` in
+/// PostgreSQL. Callers use this when an optimization would evaluate an
+/// expression for other rows than the original plan: more rows, or fewer
+/// rows when it stops at the first match.
 ///
 /// An operator can fail when a custom type's function runs it: `date + 1`
 /// rejects text that is not a date. `env` gives the operands' types.
@@ -470,6 +472,18 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> b
         can_fail |= runs_custom_type_function(expr, env);
         if let ast::Expr::TypedCall { function, .. } = expr {
             can_fail |= !env.dialect().typing().function(*function).leakproof;
+        }
+        // A CAST without a type name is SQLite's cast to NUMERIC, which
+        // cannot fail.
+        if let ast::Expr::Cast {
+            expr: operand,
+            type_name: Some(type_name),
+        } = expr
+        {
+            can_fail |= super::translator::cast_can_fail(operand, type_name, env);
+        }
+        if let ast::Expr::Column { table, column, .. } = expr {
+            can_fail |= virtual_column_read_can_fail(*table, *column, env);
         }
         if matches!(
             expr,
@@ -496,6 +510,43 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> b
     })
     .expect("walking an expression cannot fail");
     can_fail
+}
+
+/// Return whether reading a column can fail. A virtual generated column
+/// computes its expression on each read. In a STRICT table the read then also
+/// converts the value to the type of the column and runs the ENCODE of a
+/// custom type, which can fail.
+fn virtual_column_read_can_fail(
+    table_id: ast::TableInternalId,
+    column: usize,
+    env: &TypeEnv,
+) -> bool {
+    let can_fail = |table: &BTreeTable| {
+        let column = table
+            .columns()
+            .get(column)
+            .expect("a column reference names a column of its table");
+        if !column.is_virtual_generated() {
+            return false;
+        }
+        let expr = column
+            .bound_generated_expr()
+            .expect("a virtual column is generated");
+        // The expression reads the other columns of the table as SELF_TABLE.
+        let column_env = TypeEnv::over_table(table, env.schema(), env.syms(), env.dialect());
+        table.is_strict || expression_can_fail_on_input(expr, &column_env)
+    };
+    match env {
+        TypeEnv::Statement { tables, resolver } => {
+            if let Some((_, Table::BTree(table))) =
+                tables.and_then(|tables| tables.find_table_by_internal_id(table_id))
+            {
+                return can_fail(table);
+            }
+            table_id.is_self_table() && resolver.self_table().is_some_and(|table| can_fail(&table))
+        }
+        TypeEnv::Table { table, .. } => table_id.is_self_table() && can_fail(table),
+    }
 }
 
 /// Whether `expr` is nondeterministic: it calls a scalar function that is not

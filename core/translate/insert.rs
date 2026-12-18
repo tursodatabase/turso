@@ -290,7 +290,7 @@ pub(super) fn bind_insert_statement(
         &lowercase_name,
         table.columns(),
         ast::Privilege::Insert,
-        &inserted_columns(&table, &columns, &default_columns, &body),
+        || inserted_columns(&table, &columns, &default_columns, &body),
         &roles::ColumnsRead::default(),
     );
     let allow_dbpage_write = if let Some(virtual_table) = table.virtual_table() {
@@ -576,7 +576,6 @@ pub(super) fn compile_insert(
         &lowercase_name,
     );
 
-    program.set_resolve_type(on_conflict.unwrap_or(ResolveType::Abort));
     let mut upsert_actions: Vec<_> = upsert_actions
         .into_iter()
         .map(|(target, action)| (target, program.allocate_label(), action))
@@ -683,9 +682,6 @@ pub(super) fn compile_insert(
         None,
         namespace,
     )?;
-    program
-        .flags
-        .set_has_statement_conflict(on_conflict.is_some());
 
     // Open an ephemeral table for buffering RETURNING results.
     // All DML completes before any RETURNING rows are yielded to the caller.
@@ -1033,8 +1029,8 @@ pub(super) fn compile_insert(
         insertion.row_registers(),
     )?;
 
-    // Evaluate CHECK constraints after NOT NULL default substitution and before index mutations.
-    let check_halt_on_error = program.constraint_halt_on_error(ctx.on_conflict);
+    // Evaluate CHECK constraints after NOT NULL default substitution and before
+    // index mutations.
     emit_check_constraints(
         program,
         &ctx.table.check_constraints,
@@ -1044,7 +1040,6 @@ pub(super) fn compile_insert(
         insertion.row_registers(),
         connection,
         ctx.on_conflict,
-        check_halt_on_error,
         ctx.loop_labels.row_done,
         &table_references,
     )?;
@@ -1878,7 +1873,7 @@ fn emit_rowid_generation(
             constraint_info: None,
             err_code: crate::error::SQLITE_FULL,
             description: "database or disk is full".to_string(),
-            on_error: None,
+            on_error: crate::vdbe::insn::HaltAction::ABORT,
             description_reg: None,
         });
 
@@ -2178,26 +2173,21 @@ fn emit_notnulls(
                 target_pc: ctx.loop_labels.row_done,
             });
         } else {
-            let all_regs: Vec<usize> = insertion
+            let all_regs: smallvec::SmallVec<[usize; 2]> = insertion
                 .row_registers()
                 .filter(|(column, _)| !column.is_virtual_generated())
                 .map(|(_, reg)| reg)
                 .collect();
-            let all_names: Vec<String> = insertion
-                .col_mappings
-                .iter()
-                .filter(|m| !m.column.is_virtual_generated())
-                .map(|m| m.column.name.clone())
-                .collect();
-            let col_name = column_mapping.column.name.clone();
             let mut constraint_info = ConstraintInfo {
                 kind: crate::ConstraintKind::NotNull,
                 constraint_name: None,
                 index_name: None,
-                table_name: ctx.table.name.as_str().to_string(),
-                column_names: vec![col_name],
+                table_name: ast::Name::exact_str(ctx.table.name.as_str()),
+                column_names: smallvec::smallvec![ast::Name::exact_str(
+                    &column_mapping.column.name
+                )],
+                row_values: !all_regs.is_empty(),
                 violation_regs: all_regs,
-                row_col_names: all_names,
                 foreign_key: None,
             };
             // HaltIfNull runs for every row, so jump over the decode of the
@@ -2216,7 +2206,19 @@ fn emit_notnulls(
                     reg: check_reg,
                     target_pc: value_not_null,
                 });
-                emit_constraint_values_output(program, resolver, ctx.table, &mut constraint_info)?;
+                let row_names: Vec<&str> = insertion
+                    .col_mappings
+                    .iter()
+                    .filter(|m| !m.column.is_virtual_generated())
+                    .map(|m| m.column.name.as_str())
+                    .collect();
+                emit_constraint_values_output(
+                    program,
+                    resolver,
+                    ctx.table,
+                    &mut constraint_info,
+                    &row_names,
+                )?;
             }
             program.emit_insn(Insn::HaltIfNull {
                 constraint_info: Some(Box::new(constraint_info)),
@@ -2231,7 +2233,7 @@ fn emit_notnulls(
                     description.push_str(&column_mapping.column.name);
                     description
                 },
-                on_error: program.constraint_halt_on_error(effective),
+                on_error: crate::error::ErrorAction::from_resolve_type(effective),
             });
             program.preassign_label_to_next_insn(value_not_null);
         }
@@ -2310,7 +2312,7 @@ fn require_upsert_privileges(
             &target.table.legacy_name_ref(),
             target.table.columns(),
             ast::Privilege::Update,
-            &updated,
+            || updated,
             &roles::ColumnsRead::default(),
         );
     }
@@ -3639,18 +3641,17 @@ fn emit_pk_uniqueness_check(
                 ctx.table
                     .primary_key_columns
                     .iter()
-                    .map(|(n, _)| n.clone())
-                    .collect(),
-                (0..ctx.table.primary_key_columns.len())
-                    .map(|i| pk_regs + i)
-                    .collect(),
+                    .map(|(n, _)| n.as_str()),
+                pk_regs..pk_regs + ctx.table.primary_key_columns.len(),
             );
-            emit_constraint_values_output(program, resolver, ctx.table, &mut constraint_info)?;
+            emit_constraint_values_output(program, resolver, ctx.table, &mut constraint_info, &[])?;
             program.emit_insn(Insn::Halt {
                 constraint_info: Some(Box::new(constraint_info)),
                 err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
                 description: raw_desc,
-                on_error: program.constraint_halt_on_error(preflight.effective_on_conflict),
+                on_error: crate::vdbe::insn::HaltAction::Error(
+                    crate::error::ErrorAction::from_resolve_type(preflight.effective_on_conflict),
+                ),
                 description_reg: None,
             });
         }
@@ -3707,12 +3708,14 @@ fn emit_pk_uniqueness_check(
             constraint_info: Some(Box::new(ConstraintInfo::primary_key(
                 ctx.table.name.as_str(),
                 ctx.table.primary_key_constraint_name.clone(),
-                vec![rowid_column_name.to_string()],
-                vec![insertion.key_register()],
+                [rowid_column_name],
+                [insertion.key_register()],
             ))),
             err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
             description: raw_desc,
-            on_error: program.constraint_halt_on_error(preflight.effective_on_conflict),
+            on_error: crate::vdbe::insn::HaltAction::Error(
+                crate::error::ErrorAction::from_resolve_type(preflight.effective_on_conflict),
+            ),
             description_reg: None,
         });
     }
@@ -3865,18 +3868,17 @@ fn emit_unique_index_check(
     } else {
         // ABORT/FAIL/ROLLBACK: halt on conflict.
         let raw_desc = format_unique_violation_desc(ctx.table, index);
-        let mut constraint_info = ConstraintInfo::unique_index(
-            ctx.table,
-            index,
-            (0..num_cols).map(|i| idx_start_reg + i).collect(),
-        );
-        emit_constraint_values_output(program, resolver, ctx.table, &mut constraint_info)?;
+        let mut constraint_info =
+            ConstraintInfo::unique_index(ctx.table, index, idx_start_reg..idx_start_reg + num_cols);
+        emit_constraint_values_output(program, resolver, ctx.table, &mut constraint_info, &[])?;
         let err_code = constraint_info.kind.sqlite_extended_result_code();
         program.emit_insn(Insn::Halt {
             constraint_info: Some(Box::new(constraint_info)),
             err_code,
             description: raw_desc,
-            on_error: program.constraint_halt_on_error(preflight.effective_on_conflict),
+            on_error: crate::vdbe::insn::HaltAction::Error(
+                crate::error::ErrorAction::from_resolve_type(preflight.effective_on_conflict),
+            ),
             description_reg: None,
         });
     }

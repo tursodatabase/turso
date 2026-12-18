@@ -2,10 +2,10 @@ use crate::storage::sqlite3_ondisk::{read_varint, write_varint_to_vec};
 use crate::types::{AsValueRef, ImmutableRecord, RecordBuf, Value, ValueIterator};
 use crate::{LimboError, Result};
 
-pub const DEFAULT_LOWER_BOUND: i32 = 1;
+pub(crate) const DEFAULT_LOWER_BOUND: i32 = 1;
 
 /// The most dimensions an array has, as in PostgreSQL.
-pub const MAX_DIMENSIONS: u32 = crate::ast::MAX_ARRAY_VALUE_DIMENSIONS;
+pub(crate) const MAX_DIMENSIONS: u32 = crate::ast::MAX_ARRAY_VALUE_DIMENSIONS;
 
 const FRAME_MARK: u64 = 1 << 63;
 const FRAME_LEN: usize = 9;
@@ -64,7 +64,7 @@ pub fn leaf_count(blob: &[u8]) -> Result<usize> {
 
 /// The leaf of the array `blob` at `index` (counted from 0, in the order the array is written), or
 /// None past the last.
-pub fn leaf_at(blob: &[u8], mut index: usize) -> Result<Option<Value>> {
+pub(super) fn leaf_at(blob: &[u8], mut index: usize) -> Result<Option<Value>> {
     let view = ArrayView::parse(blob)?;
     if view.dimensions() == 1 {
         let Some(element) = view.elements().nth(index) else {
@@ -94,7 +94,7 @@ pub(crate) fn inner_array<'a>(element: &crate::ValueRef<'a>) -> Result<&'a [u8]>
 
 impl ArrayValue {
     /// This array with the lower bound 1 in every dimension.
-    pub fn with_default_lower_bounds(mut self) -> Result<ArrayValue> {
+    pub(super) fn with_default_lower_bounds(mut self) -> Result<ArrayValue> {
         self.lower_bound = DEFAULT_LOWER_BOUND;
         if self.dimensions > 1 {
             for element in &mut self.elements {
@@ -110,7 +110,7 @@ impl ArrayValue {
 
     /// The lower bound and the length of each dimension, outermost first. The inner dimensions are
     /// read from the first element, as all elements have the same shape.
-    pub fn shape(&self) -> Result<Vec<(i32, usize)>> {
+    pub(crate) fn shape(&self) -> Result<Vec<(i32, usize)>> {
         let mut shape = vec![(self.lower_bound, self.elements.len())];
         if let (2.., Some(Value::Blob(first))) = (self.dimensions, self.elements.first()) {
             shape.extend(ArrayValue::decode(first)?.shape()?);
@@ -131,7 +131,10 @@ impl ArrayValue {
     }
 
     /// This array with its leaves replaced, in order, by `leaves`, which has as many.
-    pub fn with_leaves(&self, leaves: &mut impl Iterator<Item = Value>) -> Result<ArrayValue> {
+    pub(super) fn with_leaves(
+        &self,
+        leaves: &mut impl Iterator<Item = Value>,
+    ) -> Result<ArrayValue> {
         let mut elements = Vec::with_capacity(self.elements.len());
         for element in &self.elements {
             elements.push(match (self.dimensions, element) {
@@ -152,7 +155,7 @@ impl ArrayValue {
 }
 
 /// Stores `elements` as an array of one dimension whose first element has subscript `lower_bound`.
-pub fn encode_array<'a>(
+pub(crate) fn encode_array<'a>(
     lower_bound: i32,
     elements: impl IntoIterator<Item = impl AsValueRef + 'a> + Clone,
 ) -> Result<Value> {
@@ -161,7 +164,7 @@ pub fn encode_array<'a>(
 
 /// Stores `elements` as an array of `dimensions` dimensions whose first element has subscript
 /// `lower_bound`.
-pub fn encode_array_of<'a>(
+pub(super) fn encode_array_of<'a>(
     dimensions: u32,
     lower_bound: i32,
     elements: impl IntoIterator<Item = impl AsValueRef + 'a> + Clone,
@@ -216,7 +219,7 @@ fn check_header_size(header_size: u64, record_len: usize) -> Result<()> {
 }
 
 /// Whether `blob` has a frame, which a blob of one dimension with the default lower bound does not.
-pub fn is_framed(blob: &[u8]) -> bool {
+pub(super) fn is_framed(blob: &[u8]) -> bool {
     read_varint(blob).is_ok_and(|(first, _)| first >= FRAME_MARK)
 }
 
@@ -263,7 +266,7 @@ impl<'a> ArrayView<'a> {
         })
     }
 
-    pub fn dimensions(&self) -> u32 {
+    pub(crate) fn dimensions(&self) -> u32 {
         self.dimensions
     }
 
@@ -271,17 +274,17 @@ impl<'a> ArrayView<'a> {
         self.lower_bound
     }
 
-    pub fn elements(&self) -> ValueIterator<'a> {
+    pub(crate) fn elements(&self) -> ValueIterator<'a> {
         self.elements.clone()
     }
 
-    pub fn position_of(&self, subscript: i64) -> Option<usize> {
+    pub(super) fn position_of(&self, subscript: i64) -> Option<usize> {
         position_of(self.lower_bound, subscript)
     }
 }
 
 /// The index of the element with `subscript`, or None before the first element.
-pub fn position_of(lower_bound: i32, subscript: i64) -> Option<usize> {
+pub(super) fn position_of(lower_bound: i32, subscript: i64) -> Option<usize> {
     usize::try_from(subscript.checked_sub(i64::from(lower_bound))?).ok()
 }
 
