@@ -24,11 +24,14 @@ pub fn json_patch(
     output: OutputVariant,
 ) -> crate::Result<Value> {
     let (target, patch) = (target.as_value_ref(), patch.as_value_ref());
-    if matches!(target, ValueRef::Null) || matches!(patch, ValueRef::Null) {
+    if matches!(target, ValueRef::Null) {
         return Ok(Value::Null);
     }
     let make_jsonb = curry_convert_dbtype_to_jsonb(Conv::Strict);
     let mut target = cache.get_or_insert_with(target, make_jsonb)?;
+    if matches!(patch, ValueRef::Null) {
+        return Ok(Value::Null);
+    }
     let make_jsonb = curry_convert_dbtype_to_jsonb(Conv::Strict);
     let patch = cache.get_or_insert_with(patch, make_jsonb)?;
 
@@ -502,6 +505,26 @@ mod tests {
             let cache = JsonCacheCell::new();
             assert_eq!(
                 json_remove(&[create_json("[1]"), root.clone()], &cache, output).unwrap(),
+                Value::Null
+            );
+        }
+    }
+
+    #[test]
+    fn test_json_patch_malformed_target_with_null_patch() {
+        for output in [OutputVariant::String, OutputVariant::Binary] {
+            let cache = JsonCacheCell::new();
+            let err = json_patch(create_text("abc"), Value::Null, &cache, output).unwrap_err();
+            assert!(
+                err.to_string().contains("malformed JSON"),
+                "unexpected error: {err}"
+            );
+            assert_eq!(
+                json_patch(create_json("{}"), Value::Null, &cache, output).unwrap(),
+                Value::Null
+            );
+            assert_eq!(
+                json_patch(Value::Null, create_text("abc"), &cache, output).unwrap(),
                 Value::Null
             );
         }
