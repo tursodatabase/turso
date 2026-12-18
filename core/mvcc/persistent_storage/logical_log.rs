@@ -585,7 +585,7 @@ fn derive_initial_crc(salt: u64) -> u32 {
 
 /// A file operation that changes the log header, issued but not yet published
 /// to the in-memory log state.
-struct PendingHeaderChange {
+pub(super) struct PendingHeaderChange {
     /// Becomes `LogicalLog::header` once `completion` succeeded.
     header: LogHeader,
     /// The header write, or the truncate that empties the file.
@@ -613,7 +613,7 @@ pub struct LogicalLog {
     pending_running_crc: Option<u32>,
     /// A header write or truncate whose result has not been looked at yet; see
     /// `publish_finished_header_change`.
-    pending_header_change: Option<PendingHeaderChange>,
+    pub(super) pending_header_change: Option<PendingHeaderChange>,
     encryption_ctx: Option<EncryptionContext>,
     /// Plaintext bytes per encrypted payload chunk. Production uses the fixed format constant;
     /// tests may override via `new_with_encrypted_payload_chunk_size_for_test`.
@@ -935,15 +935,6 @@ impl LogicalLog {
     }
 
     pub fn upgrade_header_for_log_tx(&mut self, tx: &LogRecord) -> Result<Option<Completion>> {
-        #[cfg(feature = "conn_raw_api")]
-        let portable_changes_enabled =
-            tx.portable_changes_enabled || !tx.portable_changes.is_empty();
-        #[cfg(not(feature = "conn_raw_api"))]
-        let portable_changes_enabled = {
-            let _ = tx;
-            false
-        };
-
         // A frame must not be written while a header write or truncate is in
         // flight: its offset and CRC chain depend on whether that operation
         // succeeds, and a truncate could cut it.
@@ -952,7 +943,7 @@ impl LogicalLog {
             return Ok(Some(pending.completion.clone()));
         }
 
-        if !portable_changes_enabled || self.offset == 0 {
+        if !tx.needs_portable_header() || self.offset == 0 {
             return Ok(None);
         }
 

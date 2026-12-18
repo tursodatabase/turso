@@ -3,12 +3,13 @@ use crate::io::Completion;
 use crate::storage::wal::TursoRwLock;
 #[cfg(any(test, feature = "test_helper"))]
 use crate::sync::atomic::AtomicUsize;
-use crate::sync::atomic::{AtomicBool, Ordering};
+use crate::sync::atomic::{fence, AtomicBool, Ordering};
 use crate::sync::Arc;
-use crate::sync::Mutex;
+use crate::sync::{Mutex, MutexGuard};
 use crate::SyncMode;
 use rustc_hash::FxHashSet as HashSet;
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::{Deref, DerefMut};
 
 #[derive(Debug)]
 pub(crate) struct QueuedCommit {
@@ -58,6 +59,28 @@ struct GroupState {
     parked: BTreeMap<u64, Completion>,
 }
 
+impl GroupState {
+    fn enqueue(&mut self, tx_id: TxID, log_record: LogRecord, sync_mode: SyncMode) -> u64 {
+        self.next_ticket += 1;
+        let ticket = self.next_ticket;
+        self.pending.push_back(QueuedCommit {
+            ticket,
+            tx_id,
+            log_record,
+            sync_mode,
+        });
+        ticket
+    }
+
+    fn note_written(&mut self, ticket: u64) {
+        self.dropped_claimed.remove(&ticket);
+        if self.retry.iter().any(|&hole| hole <= ticket) {
+            return;
+        }
+        self.written_through = self.written_through.max(ticket);
+    }
+}
+
 pub(crate) enum GroupWork {
     Lead {
         writing: QueuedCommit,
@@ -72,6 +95,11 @@ pub(crate) struct CommitCoordinator {
     pub pager_commit_lock: Arc<TursoRwLock>,
     group_commit_enabled: AtomicBool,
     group: Mutex<GroupState>,
+    /// Shadowed from GroupState::parked so that an unlock with no waiters skips the group lock.
+    has_parked: AtomicBool,
+    /// Whether a commit that needs a full fsync is in the log but not yet durable. Shadowed from
+    /// GroupState so that a leader that does not need a full fsync itself skips the group lock.
+    has_unsynced_full_sync: AtomicBool,
     #[cfg(any(test, feature = "test_helper"))]
     last_group_size: AtomicUsize,
     #[cfg(any(test, feature = "test_helper"))]
@@ -95,6 +123,8 @@ impl CommitCoordinator {
                 dropped_claimed: HashSet::default(),
                 parked: BTreeMap::new(),
             }),
+            has_parked: AtomicBool::new(false),
+            has_unsynced_full_sync: AtomicBool::new(false),
             #[cfg(any(test, feature = "test_helper"))]
             last_group_size: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test_helper"))]
@@ -104,16 +134,20 @@ impl CommitCoordinator {
 
     /// The completion a waiter sleeps on while another transaction holds the
     /// commit lock. Returns a plain yield when the waiter can already make
-    /// progress, so the lock check and the registration happen under one
-    /// lock and a release cannot slip in between them.
+    /// progress.
     pub(crate) fn park(&self, ticket: u64) -> Completion {
         #[cfg(any(test, feature = "test_helper"))]
         self.park_calls.fetch_add(1, Ordering::Relaxed);
-        let mut group = self.group.lock();
-        let can_progress = group.durable_through >= ticket
-            || group.retry.contains(&ticket)
-            || !self.pager_commit_lock.is_write_locked();
-        if can_progress {
+        let mut group = self.lock_group();
+        if group.durable_through >= ticket || group.retry.contains(&ticket) {
+            return Completion::new_yield();
+        }
+        // `unlock_pager_commit_lock` clears the commit lock and then reads `has_parked`. Here the
+        // order is the opposite, and both sides have a fence in between. Thus either the unlock
+        // sees this waiter, or this waiter sees that the commit lock is free.
+        self.has_parked.store(true, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+        if !self.pager_commit_lock.is_write_locked() {
             return Completion::new_yield();
         }
         group
@@ -125,8 +159,12 @@ impl CommitCoordinator {
 
     pub(crate) fn unlock_pager_commit_lock(&self) {
         self.pager_commit_lock.unlock();
+        fence(Ordering::SeqCst);
+        if !self.has_parked.load(Ordering::Relaxed) {
+            return;
+        }
         let woken = {
-            let mut group = self.group.lock();
+            let mut group = self.lock_group();
             take_parked_through(&mut group, u64::MAX)
         };
         wake(woken);
@@ -140,22 +178,36 @@ impl CommitCoordinator {
         self.group_commit_enabled.store(enabled, Ordering::Release);
     }
 
+    #[cfg(test)]
     pub(crate) fn enqueue(&self, tx_id: TxID, log_record: LogRecord, sync_mode: SyncMode) -> u64 {
-        let mut group = self.group.lock();
-        group.next_ticket += 1;
-        let ticket = group.next_ticket;
-        group.pending.push_back(QueuedCommit {
-            ticket,
-            tx_id,
-            log_record,
-            sync_mode,
-        });
-        ticket
+        self.lock_group().enqueue(tx_id, log_record, sync_mode)
+    }
+
+    /// Queues a commit and returns its ticket. If the commit lock is free, also takes it and
+    /// claims the work of the leader. With `GroupWork::None` the caller does not hold the lock.
+    pub(crate) fn enqueue_and_try_lead(
+        &self,
+        tx_id: TxID,
+        log_record: LogRecord,
+        sync_mode: SyncMode,
+    ) -> (u64, GroupWork) {
+        let locked = self.pager_commit_lock.write();
+        let mut group = self.lock_group();
+        let ticket = group.enqueue(tx_id, log_record, sync_mode);
+        if !locked {
+            return (ticket, GroupWork::None);
+        }
+        let work = self.claim_work(&mut group);
+        drop(group);
+        if matches!(work, GroupWork::None) {
+            self.unlock_pager_commit_lock();
+        }
+        (ticket, work)
     }
 
     #[cfg(test)]
     pub(crate) fn take_pending(&self) -> VecDeque<QueuedCommit> {
-        let mut group = self.group.lock();
+        let mut group = self.lock_group();
         let batch = std::mem::take(&mut group.pending);
         #[cfg(test)]
         if !batch.is_empty() {
@@ -165,7 +217,10 @@ impl CommitCoordinator {
     }
 
     pub(crate) fn take_work(&self) -> GroupWork {
-        let mut group = self.group.lock();
+        self.claim_work(&mut self.lock_group())
+    }
+
+    fn claim_work(&self, group: &mut GroupState) -> GroupWork {
         if !group.retry.is_empty() {
             return if group.written_through > group.durable_through {
                 GroupWork::SyncPrefix
@@ -175,7 +230,12 @@ impl CommitCoordinator {
         }
         match group.pending.pop_front() {
             Some(writing) => {
-                let rest = std::mem::take(&mut group.pending);
+                // An empty queue stays in place, so that the next commit reuses its allocation.
+                let rest = if group.pending.is_empty() {
+                    VecDeque::new()
+                } else {
+                    std::mem::take(&mut group.pending)
+                };
                 #[cfg(any(test, feature = "test_helper"))]
                 {
                     self.last_group_size
@@ -189,16 +249,17 @@ impl CommitCoordinator {
     }
 
     pub(crate) fn requeue(&self, records: impl DoubleEndedIterator<Item = QueuedCommit>) {
-        let mut group = self.group.lock();
+        let mut group = self.lock_group();
         for entry in records.rev() {
             group.pending.push_front(entry);
         }
     }
 
-    pub(crate) fn mark_durable(&self, ticket: u64) {
+    /// Marks every written commit before the first retry hole as durable.
+    pub(crate) fn mark_written_durable(&self) {
         let woken = {
-            let mut group = self.group.lock();
-            let ticket = dense_prefix_cap(ticket, group.written_through, &group.retry);
+            let mut group = self.lock_group();
+            let ticket = dense_prefix_cap(group.written_through, &group.retry);
             group.durable_through = group.durable_through.max(ticket);
             let durable_through = group.durable_through;
             // request_retry runs before a later commit is marked durable.
@@ -211,35 +272,35 @@ impl CommitCoordinator {
     }
 
     pub(crate) fn durable_through(&self) -> u64 {
-        self.group.lock().durable_through
+        self.lock_group().durable_through
     }
 
     pub(crate) fn note_written(&self, ticket: u64) {
-        let mut group = self.group.lock();
-        group.dropped_claimed.remove(&ticket);
-        if group.retry.iter().any(|&hole| hole <= ticket) {
-            return;
-        }
-        group.written_through = group.written_through.max(ticket);
+        self.lock_group().note_written(ticket);
     }
 
-    pub(crate) fn note_full_sync_written(&self, ticket: u64) {
-        let mut group = self.group.lock();
-        group.full_sync_written_through = group.full_sync_written_through.max(ticket);
+    /// Records that the write that `note_write_issued` announced is in the log.
+    pub(crate) fn finish_write(&self, ticket: u64, sync_mode: SyncMode) {
+        let mut group = self.lock_group();
+        group.note_written(ticket);
+        if sync_mode == SyncMode::Full {
+            group.full_sync_written_through = group.full_sync_written_through.max(ticket);
+        }
+        group.issued = None;
     }
 
     pub(crate) fn needs_full_sync(&self) -> bool {
-        let group = self.group.lock();
-        group.full_sync_written_through > group.durable_through
+        self.has_unsynced_full_sync.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     pub(crate) fn written_through(&self) -> u64 {
-        self.group.lock().written_through
+        self.lock_group().written_through
     }
 
     /// Removes `ticket` from the queue. Returns whether it was still waiting.
     pub(crate) fn drop_pending(&self, ticket: u64) -> bool {
-        let mut group = self.group.lock();
+        let mut group = self.lock_group();
         group.retry.remove(&ticket);
         group.parked.remove(&ticket);
         if let Some(index) = group
@@ -259,7 +320,7 @@ impl CommitCoordinator {
 
     pub(crate) fn request_retry(&self, ticket: u64) {
         let woken = {
-            let mut group = self.group.lock();
+            let mut group = self.lock_group();
             if group.dropped_claimed.remove(&ticket) {
                 None
             } else {
@@ -277,19 +338,19 @@ impl CommitCoordinator {
     }
 
     pub(crate) fn take_retry(&self, ticket: u64) -> bool {
-        self.group.lock().retry.remove(&ticket)
+        self.lock_group().retry.remove(&ticket)
     }
 
     pub(crate) fn note_write_issued(&self, tx_id: TxID) {
-        self.group.lock().issued = Some(tx_id);
+        self.lock_group().issued = Some(tx_id);
     }
 
     pub(crate) fn clear_issued(&self) {
-        self.group.lock().issued = None;
+        self.lock_group().issued = None;
     }
 
     pub(crate) fn abandon_if_issued(&self, tx_id: TxID) -> bool {
-        let mut group = self.group.lock();
+        let mut group = self.lock_group();
         if group.issued == Some(tx_id) {
             group.abandoned.insert(tx_id);
             true
@@ -299,11 +360,11 @@ impl CommitCoordinator {
     }
 
     pub(crate) fn is_abandoned(&self, tx_id: TxID) -> bool {
-        self.group.lock().abandoned.contains(&tx_id)
+        self.lock_group().abandoned.contains(&tx_id)
     }
 
     pub(crate) fn take_abandoned(&self, tx_id: TxID) -> bool {
-        self.group.lock().abandoned.remove(&tx_id)
+        self.lock_group().abandoned.remove(&tx_id)
     }
 
     #[cfg(any(test, feature = "test_helper"))]
@@ -313,12 +374,51 @@ impl CommitCoordinator {
 
     #[cfg(any(test, feature = "test_helper"))]
     pub(crate) fn parked_tickets(&self) -> Vec<u64> {
-        self.group.lock().parked.keys().copied().collect()
+        self.lock_group().parked.keys().copied().collect()
     }
 
     #[cfg(any(test, feature = "test_helper"))]
     pub(crate) fn park_calls(&self) -> usize {
         self.park_calls.load(Ordering::Relaxed)
+    }
+
+    fn lock_group(&self) -> GroupGuard<'_> {
+        GroupGuard {
+            group: self.group.lock(),
+            coordinator: self,
+        }
+    }
+}
+
+/// The locked group state. Its drop updates the shadow flags before it releases the lock.
+struct GroupGuard<'a> {
+    group: MutexGuard<'a, GroupState>,
+    coordinator: &'a CommitCoordinator,
+}
+
+impl Drop for GroupGuard<'_> {
+    fn drop(&mut self) {
+        self.coordinator
+            .has_parked
+            .store(!self.group.parked.is_empty(), Ordering::Relaxed);
+        self.coordinator.has_unsynced_full_sync.store(
+            self.group.full_sync_written_through > self.group.durable_through,
+            Ordering::Release,
+        );
+    }
+}
+
+impl Deref for GroupGuard<'_> {
+    type Target = GroupState;
+
+    fn deref(&self) -> &GroupState {
+        &self.group
+    }
+}
+
+impl DerefMut for GroupGuard<'_> {
+    fn deref_mut(&mut self) -> &mut GroupState {
+        &mut self.group
     }
 }
 
@@ -335,8 +435,8 @@ fn wake(parked: impl IntoIterator<Item = Completion>) {
     }
 }
 
-fn dense_prefix_cap(ticket: u64, written_through: u64, retry: &HashSet<u64>) -> u64 {
-    let mut cap = ticket.min(written_through);
+fn dense_prefix_cap(written_through: u64, retry: &HashSet<u64>) -> u64 {
+    let mut cap = written_through;
     if let Some(hole) = retry.iter().copied().filter(|&t| t <= cap).min() {
         cap = hole.saturating_sub(1);
     }
