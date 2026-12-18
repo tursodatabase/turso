@@ -69,14 +69,14 @@ impl TyperHandle {
         }
     }
 
-    /// [StatementTypingState::keep_written_calls].
+    /// Calls [StatementTypingState::keep_written_calls].
     pub(super) fn keep_written_calls(&self) {
         if let Some(typing) = &self.0 {
             typing.keep_written_calls();
         }
     }
 
-    /// [StatementTypingState::written_calls].
+    /// Returns [StatementTypingState::written_calls], or an empty list without a typer.
     pub(super) fn written_calls(&self) -> Vec<WrittenCall> {
         match &self.0 {
             Some(typing) => typing.written_calls(),
@@ -84,7 +84,7 @@ impl TyperHandle {
         }
     }
 
-    /// [StatementTypingState::finish_expr].
+    /// Calls [StatementTypingState::finish_expr].
     pub(crate) fn finish(
         &self,
         expr: &mut Expr,
