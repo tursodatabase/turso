@@ -1343,28 +1343,7 @@ impl Value {
         }
 
         if let (Value::Blob(lhs), Value::Blob(rhs)) = (self, rhs) {
-            if lhs.len() + rhs.len() > Self::MAX_BLOB_LENGTH as usize {
-                return Err(LimboError::TooBig);
-            }
-            // Fast path: when both BLOBs are valid UTF-8, join directly into TEXT
-            // in a single allocation.
-            if let (Ok(lhs), Ok(rhs)) = (std::str::from_utf8(lhs), std::str::from_utf8(rhs)) {
-                return join_text(lhs, rhs);
-            }
-            // Join raw bytes first so a multi-byte UTF-8 sequence split across the
-            // two BLOBs (e.g. x'E282' || x'AC') is preserved. Return TEXT when the
-            // joined bytes are valid UTF-8, or keep BLOB when they are not (since
-            // Value::Text requires valid UTF-8).
-            let mut blob =
-                <crate::ValueBlob as crate::alloc::TursoTryWithCapacityExt>::try_with_capacity_ext(
-                    lhs.len() + rhs.len(),
-                )?;
-            blob.extend_from_slice(lhs);
-            blob.extend_from_slice(rhs);
-            return Ok(match std::str::from_utf8(&blob) {
-                Ok(text) => Value::build_text(text.to_owned()),
-                Err(_) => Value::Blob(blob),
-            });
+            return concat_blobs(lhs, rhs);
         }
 
         let mut lhs_integer = None;
@@ -1378,8 +1357,7 @@ impl Value {
 
     /// The TEXT result of `self || rhs`, written into `dest`, which keeps its
     /// buffer when the buffer is large enough. Returns false, and leaves
-    /// `dest` as it was, when either operand is NULL or when two BLOB operands
-    /// require raw-byte joining (non-UTF-8 or split multi-byte UTF-8).
+    /// `dest` as it was, when either operand is NULL or both are BLOBs.
     #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::Concat)]
     pub(super) fn exec_concat_into(&self, rhs: &Value, dest: &mut Text) -> Result<bool> {
         let mut lhs_integer = None;
@@ -1393,11 +1371,10 @@ impl Value {
         Ok(true)
     }
 
-    /// The operands of `self || rhs` as text, or `None` when the result is
-    /// NULL or when two BLOB operands need raw-byte joining in [Self::exec_concat].
-    /// The text of an integer operand goes into `lhs_integer` or `rhs_integer`.
-    /// [Self::exec_concat] and [Self::exec_concat_into] get their operands
-    /// from this function, so the rules for the operands of `||` are here.
+    /// The operands of `self || rhs` as text. `None` when either operand is
+    /// NULL, or when both are BLOBs, because [Self::exec_concat] joins the
+    /// bytes of two BLOBs in [concat_blobs]. The text of an integer operand
+    /// goes into `lhs_integer` or `rhs_integer`.
     #[inline(always)]
     fn concat_text_operands<'a>(
         &'a self,
@@ -1405,11 +1382,8 @@ impl Value {
         lhs_integer: &'a mut Option<IntegerText>,
         rhs_integer: &'a mut Option<IntegerText>,
     ) -> Option<(Cow<'a, str>, Cow<'a, str>)> {
-        if let (Value::Blob(lhs), Value::Blob(rhs)) = (self, rhs) {
-            return match (std::str::from_utf8(lhs), std::str::from_utf8(rhs)) {
-                (Ok(lhs), Ok(rhs)) => Some((Cow::Borrowed(lhs), Cow::Borrowed(rhs))),
-                _ => None,
-            };
+        if let (Value::Blob(_), Value::Blob(_)) = (self, rhs) {
+            return None;
         }
         let lhs = text_of_operand(self, lhs_integer)?;
         let rhs = text_of_operand(rhs, rhs_integer)?;
@@ -1966,6 +1940,32 @@ const SHORT_TEXT_BYTES: usize = 64;
 /// it switches to `memchr`.
 const FIRST_NUL_SHORT_BYTES: usize = 64;
 
+/// `lhs || rhs` for two BLOBs. SQLite joins the bytes and gives TEXT, even
+/// when the bytes are not valid UTF-8. A [Value::Text] must hold valid UTF-8,
+/// so the result is TEXT when the joined bytes are valid UTF-8, and a BLOB
+/// with the same bytes when they are not. In both cases no byte changes, also
+/// when a character is split across operands, as in `x'E282' || x'AC'`. For
+/// bytes that are not valid UTF-8, `typeof`, comparisons and ordering
+/// therefore see a BLOB where SQLite sees TEXT.
+///
+/// A TEXT and a BLOB operand do not come here. The BLOB becomes text through
+/// `cast_text_ref`, with U+FFFD for bytes that are not valid UTF-8, so that
+/// the result stays TEXT and a STRICT TEXT column accepts it.
+fn concat_blobs(lhs: &[u8], rhs: &[u8]) -> Result<Value> {
+    let len = lhs.len() + rhs.len();
+    if len > Value::MAX_BLOB_LENGTH as usize {
+        return Err(LimboError::TooBig);
+    }
+    let mut joined = Vec::new();
+    joined.try_reserve_exact(len)?;
+    joined.extend_from_slice(lhs);
+    joined.extend_from_slice(rhs);
+    Ok(match crate::types::utf8_string_from_vec(joined) {
+        Ok(text) => Value::build_text(text),
+        Err(not_utf8) => Value::from_slice(&not_utf8)?,
+    })
+}
+
 /// `lhs` followed by `rhs`, as a TEXT value.
 #[inline]
 fn join_text(lhs: &str, rhs: &str) -> Result<Value> {
@@ -2509,7 +2509,7 @@ mod tests {
     }
 
     #[test]
-    fn exec_concat_joins_blobs_as_text_when_utf8_and_preserves_non_utf8_bytes() {
+    fn exec_concat_of_two_blobs_is_text_when_joined_bytes_are_utf8_else_blob() {
         assert_eq!(
             blob(b"ab").exec_concat(&blob(b"cd")).unwrap(),
             Value::build_text("abcd")
@@ -2523,7 +2523,8 @@ mod tests {
             blob(&[0xC3]).exec_concat(&blob(&[0xA9])).unwrap(),
             Value::build_text("é")
         );
-        // Non-UTF-8 byte sequences stay BLOB so raw bytes are not corrupted.
+        // Joined bytes that are not valid UTF-8 give a BLOB, so that no byte
+        // changes.
         assert_eq!(
             blob(&[0xC3]).exec_concat(&blob(&[0xA9, 0xFF])).unwrap(),
             blob(&[0xC3, 0xA9, 0xFF])
@@ -2531,6 +2532,12 @@ mod tests {
         assert_eq!(
             blob(&[0xFF]).exec_concat(&blob(&[0xFE])).unwrap(),
             blob(&[0xFF, 0xFE])
+        );
+        // A TEXT operand makes the BLOB text, with U+FFFD for bytes that are
+        // not valid UTF-8, so that the result stays TEXT.
+        assert_eq!(
+            Value::build_text("AB").exec_concat(&blob(&[0xFF])).unwrap(),
+            Value::build_text("AB\u{FFFD}")
         );
     }
 
