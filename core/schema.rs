@@ -1273,6 +1273,16 @@ pub enum SchemaObjectType {
     Index,
 }
 
+/// The dialect of a schema's database. `Debug` prints the dialect's name.
+#[derive(Clone)]
+struct SchemaDialect(Arc<dyn crate::dialect::Dialect>);
+
+impl std::fmt::Debug for SchemaDialect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.name())
+    }
+}
+
 /// The objects of one database: the root namespace, which every database
 /// has, and the namespaces stored in it, each with its own objects.
 #[derive(Debug)]
@@ -1325,6 +1335,10 @@ pub struct Schema {
     /// Decides how a foreign key compares the values of two key columns, as
     /// the dialect of the database says.
     foreign_key_comparison_lookup: ForeignKeyComparisonLookup,
+
+    /// The dialect of the database. [crate::Database] sets it on each schema that it creates.
+    /// The schema reads only the typer of its typed columns from it ([Schema::typer]).
+    dialect: Option<SchemaDialect>,
 
     /// The views met before the names of the namespaces were
     /// loaded, built once they are. A view body names tables by their
@@ -1437,6 +1451,7 @@ impl SchemaBuilder {
                 last_table_schema_order: 0,
                 foreign_key_order: ForeignKeyOrder::NewestFirst,
                 foreign_key_comparison_lookup: |_, _| ForeignKeyComparison::StoredValues,
+                dialect: None,
                 pending_views: None,
                 dialect_schema: None,
                 enum_ranks: Arc::default(),
@@ -1628,6 +1643,17 @@ impl Schema {
     /// database.
     pub(crate) fn set_enum_ranks(&mut self, enum_ranks: Arc<crate::type_ordering::EnumRanks>) {
         self.enum_ranks = enum_ranks;
+    }
+
+    /// Sets the dialect of the database that the schema belongs to.
+    pub(crate) fn set_dialect(&mut self, dialect: Arc<dyn crate::dialect::Dialect>) {
+        self.dialect = Some(SchemaDialect(dialect));
+    }
+
+    /// The typer of the schema's typed columns, or None when the dialect has no typer.
+    /// Example: a foreign key from an int4 column to an int8 key gets its comparison from it.
+    fn typer(&self) -> Option<&dyn crate::dialect::DialectTyper> {
+        self.dialect.as_ref()?.0.typer(Some(self))
     }
 
     /// The ids of the namespaces of the schema.
@@ -5112,7 +5138,6 @@ impl Schema {
         &self,
         namespace: NamespaceId,
         table_name: &str,
-        typer: Option<&dyn crate::dialect::DialectTyper>,
     ) -> Result<Vec<ResolvedFkRef>> {
         self.fks_referencing(
             namespace,
@@ -5124,7 +5149,6 @@ impl Schema {
                     child,
                     parent,
                     /*require_unique=*/ false,
-                    typer,
                 )
                 .map(Some)
             },
@@ -5139,7 +5163,6 @@ impl Schema {
         &self,
         namespace: NamespaceId,
         table_name: &str,
-        typer: Option<&dyn crate::dialect::DialectTyper>,
     ) -> Result<Vec<ResolvedFkRef>> {
         self.fks_referencing(
             namespace,
@@ -5151,7 +5174,6 @@ impl Schema {
                     child,
                     parent,
                     /*require_unique=*/ true,
-                    typer,
                 ) {
                     Ok(fk_ref) => Ok(Some(fk_ref)),
                     Err(LimboError::ForeignKeyConstraint(_)) => Ok(None),
@@ -5170,12 +5192,11 @@ impl Schema {
         &self,
         namespace: NamespaceId,
         child_tbl: &Arc<BTreeTable>,
-        typer: Option<&dyn crate::dialect::DialectTyper>,
     ) -> Result<Vec<(Arc<ForeignKey>, Option<ResolvedFkRef>)>> {
         let mut out = Vec::try_with_capacity_ext(child_tbl.foreign_keys.len())?;
 
         for fk in &child_tbl.foreign_keys {
-            match self.resolve_child_fk(namespace, fk, child_tbl, typer) {
+            match self.resolve_child_fk(namespace, fk, child_tbl) {
                 Ok(resolved) => {
                     out.push_within_capacity((Arc::clone(fk), resolved))
                         .expect("dropped child FK vector was preallocated");
@@ -5252,7 +5273,6 @@ impl Schema {
         namespace: NamespaceId,
         child_table: &str,
         updated_cols: Option<&ColumnMask>,
-        typer: Option<&dyn crate::dialect::DialectTyper>,
     ) -> crate::Result<Vec<ResolvedFkRef>> {
         let child = self
             .get_btree_table(namespace, child_table)
@@ -5271,7 +5291,7 @@ impl Schema {
             }
 
             let resolved = self
-                .resolve_child_fk(namespace, fk, &child, typer)?
+                .resolve_child_fk(namespace, fk, &child)?
                 .ok_or_else(|| {
                     fk_mismatch_err(
                         &child.name.key(),
@@ -5292,7 +5312,6 @@ impl Schema {
         namespace: NamespaceId,
         fk: &Arc<ForeignKey>,
         child: &Arc<BTreeTable>,
-        typer: Option<&dyn crate::dialect::DialectTyper>,
     ) -> crate::Result<Option<ResolvedFkRef>> {
         let parent_name = fk.parent_table.as_str();
         let Some(parent_tbl) = self.get_btree_table(fk.parent_namespace, parent_name) else {
@@ -5315,7 +5334,6 @@ impl Schema {
             child,
             &parent_tbl,
             /*require_unique=*/ true,
-            typer,
         )?;
 
         Ok(Some(resolved))
@@ -5325,14 +5343,13 @@ impl Schema {
         &self,
         namespace: NamespaceId,
         child: &Arc<BTreeTable>,
-        typer: Option<&dyn crate::dialect::DialectTyper>,
     ) -> Result<Vec<FkCheckItem>> {
         let mut foreign_keys: Vec<&Arc<ForeignKey>> = child.foreign_keys.iter().try_collect()?;
         foreign_keys.sort_by_key(|fk| std::cmp::Reverse(fk.decl_order));
 
         let mut out = Vec::try_with_capacity_ext(foreign_keys.len())?;
         for (fkid, fk) in foreign_keys.into_iter().enumerate() {
-            let Some(resolved) = self.resolve_child_fk(namespace, fk, child, typer)? else {
+            let Some(resolved) = self.resolve_child_fk(namespace, fk, child)? else {
                 let mut child_pos = Vec::try_with_capacity_ext(fk.child_columns.len())?;
                 for column_name in fk.child_columns.iter() {
                     let (pos, _) = child.get_column(column_name).ok_or_else(|| {
@@ -5389,8 +5406,8 @@ impl Schema {
         child: &Arc<BTreeTable>,
         parent_tbl: &Arc<BTreeTable>,
         require_unique: bool,
-        typer: Option<&dyn crate::dialect::DialectTyper>,
     ) -> Result<ResolvedFkRef> {
+        let typer = self.typer();
         // child_columns is validated non-empty at parse time, but keep a defensive check
         // because schema can be loaded from user-provided sqlite files.
         if fk.child_columns.is_empty() {
@@ -5924,6 +5941,7 @@ impl TryClone for Schema {
             last_table_schema_order: self.last_table_schema_order,
             foreign_key_order: self.foreign_key_order,
             foreign_key_comparison_lookup: self.foreign_key_comparison_lookup,
+            dialect: self.dialect.clone(),
             pending_views: self.pending_views.clone(),
             dialect_schema: self.dialect_schema.clone(),
             dropped_root_pages: self.dropped_root_pages.try_clone()?,

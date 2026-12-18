@@ -383,11 +383,7 @@ fn dropped_table_indexes(
 ) -> Result<DroppedTableIndexes> {
     resolver.with_schema(namespace.database_id, |s| {
         let read_as_parent = s
-            .resolved_fks_referencing_dropped_table(
-                namespace.id,
-                table.name.as_str(),
-                resolver.catalog.dialect.typer(Some(s)),
-            )?
+            .resolved_fks_referencing_dropped_table(namespace.id, table.name.as_str())?
             .iter()
             .any(|fk_ref| {
                 fk_ref.is_self_referencing()
@@ -397,11 +393,7 @@ fn dropped_table_indexes(
                     }
             });
         let read_as_child = s
-            .resolved_fks_for_dropped_child(
-                namespace.id,
-                table,
-                resolver.catalog.dialect.typer(Some(s)),
-            )?
+            .resolved_fks_for_dropped_child(namespace.id, table)?
             .iter()
             .any(|(_, fk_ref)| {
                 fk_ref
@@ -689,11 +681,7 @@ fn record_delete_optimizer_safety(plan: &mut DeletePlan, resolver: &Resolver) ->
                 .expect("checks_fks is only set for a B-tree table");
             let has_fk_actions = resolver
                 .with_schema(table.namespace.database_id, |s| {
-                    s.resolved_fks_referencing(
-                        table.namespace.id,
-                        bt.name.as_str(),
-                        resolver.catalog.dialect.typer(Some(s)),
-                    )
+                    s.resolved_fks_referencing(table.namespace.id, bt.name.as_str())
                 })?
                 .iter()
                 .any(|fk_ref| !matches!(fk_ref.fk.on_delete, RefAct::NoAction | RefAct::Restrict));
