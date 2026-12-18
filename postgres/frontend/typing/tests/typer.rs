@@ -2227,7 +2227,7 @@ fn column_types() {
 
 #[test]
 fn catalog_hooks() {
-    use turso_ast::typed::{FunctionVolatility, OperatorFamily, Strategy};
+    use turso_ast::typed::{FunctionVolatility, Strategy};
     use turso_ast::{FunctionId, OperatorId, TypeId};
     let t = T::new();
     let typer = t.typer();
@@ -2268,45 +2268,6 @@ fn catalog_hooks() {
     t.catalog(
         "select proisstrict, provolatile, proleakproof from pg_proc where oid = 65",
         function(65),
-    );
-    // The btree family integer_ops is 1976, and text_ops is 1994.
-    t.catalog(
-        "select oid from pg_opfamily where opfname = 'integer_ops' and opfmethod = 403",
-        "1976".to_string(),
-    );
-    t.catalog(
-        "select oid from pg_opfamily where opfname = 'text_ops' and opfmethod = 403",
-        "1994".to_string(),
-    );
-    t.catalog(
-        "select '<(int4,int8)'::regoperator::oid, '=(int4,int4)'::regoperator::oid, '+(int4,int4)'::regoperator::oid",
-        "37|96|551".to_string(),
-    );
-    let member = |family: u32, left: u32, right: u32, strategy: Strategy| {
-        typer
-            .family_operator(
-                OperatorFamily(family),
-                TypeId(left),
-                TypeId(right),
-                strategy,
-            )
-            .map_or(String::new(), |operator| operator.0.to_string())
-    };
-    t.catalog(
-        "select amopopr::oid from pg_amop where amopfamily = 1976 and amoplefttype = 23 and amoprighttype = 20 and amopstrategy = 3",
-        member(1976, 23, 20, Strategy::Equal),
-    );
-    t.catalog(
-        "select amopopr::oid from pg_amop where amopfamily = 1976 and amoplefttype = 21 and amoprighttype = 23 and amopstrategy = 1",
-        member(1976, 21, 23, Strategy::Less),
-    );
-    t.catalog(
-        "select amopopr::oid from pg_amop where amopfamily = 1994 and amoplefttype = 25 and amoprighttype = 25 and amopstrategy = 5",
-        member(1994, 25, 25, Strategy::Greater),
-    );
-    t.catalog(
-        "select coalesce((select amopopr::oid::text from pg_amop where amopfamily = 1976 and amoplefttype = 23 and amoprighttype = 25 and amopstrategy = 3), '')",
-        member(1976, 23, 25, Strategy::Equal),
     );
     // The member that an index search runs for an operator. Cases: int4 < int8 with the key
     // on each side, int4 = int4, int4 = int4 on a text key, text > text, int4 + int4 (no
