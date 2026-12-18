@@ -1,0 +1,23 @@
+@database :memory:
+@skip-file-if mvcc "attach is not supported for mvcc"
+
+# The body of a TEMP trigger finds a table without a database name in the
+# temp database, then in the main database, then in the attached databases,
+# also when the trigger is on a table of an attached database. Turso finds
+# the tables of such a body in the database of the table of the trigger
+# only, so the INSERT fails with "no such table: aux.m". The differential
+# fuzzer accepts this difference as the known gap
+# TempTriggerBodyResolvedInOtherDatabase.
+@skip "TempTriggerBodyResolvedInOtherDatabase: Turso finds the tables of the body in aux only"
+test temp-trigger-on-attached-table-writes-main-table {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE m (x);
+    CREATE TABLE aux.a (y);
+    CREATE TEMP TRIGGER tt BEFORE INSERT ON a BEGIN DELETE FROM m; END;
+    INSERT INTO m VALUES (1), (2);
+    INSERT INTO aux.a VALUES (3);
+    SELECT (SELECT count(*) FROM m), (SELECT count(*) FROM aux.a);
+}
+expect {
+    0|1
+}

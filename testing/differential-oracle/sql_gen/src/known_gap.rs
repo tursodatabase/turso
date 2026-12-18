@@ -355,15 +355,19 @@ pub enum KnownGap {
     /// snapshots and of `PRAGMA foreign_key_check`, and compares the rows as
     /// a multiset.
     MvccAssignsOtherRowids,
-    /// No issue yet, found by this fuzzer: after a DROP TABLE of a table
-    /// that a view reads, `PRAGMA table_info` of the view gives the columns
+    /// Skipped test `table-info-of-view-whose-table-is-dropped` in
+    /// `sqlite/conformance/sqlite-sqltests/pragma/table_info_view.sqltest`,
+    /// found by this fuzzer: after a DROP TABLE of a table that a view
+    /// reads, `PRAGMA table_info` of the view gives the columns
     /// that the view had on Turso, where SQLite fails with "no such table:
     /// main.t". A query of the view fails on both. Accepted by the schema
     /// comparison: a view whose columns SQLite cannot read has no columns on
     /// both engines, so the generator does not use it.
     BrokenViewKeepsColumnsInTableInfo,
-    /// No issue yet, found by this fuzzer: the body of a TEMP trigger on a
-    /// table of an attached database finds its tables in that database
+    /// Skipped test `temp-trigger-on-attached-table-writes-main-table` in
+    /// `sqlite/conformance/sqlite-sqltests/temp-trigger-on-attached-table.sqltest`,
+    /// found by this fuzzer: the body of a TEMP trigger on a table of an
+    /// attached database finds its tables in that database
     /// only, so a table of the main database fails with "no such table:
     /// aux.m". SQLite looks for the table in the temp database, then in the
     /// main database, then in the attached databases. Example: `ATTACH
@@ -373,9 +377,11 @@ pub enum KnownGap {
     /// only Turso refuses with this error is skipped, as statements without
     /// a prepare check are.
     TempTriggerBodyResolvedInOtherDatabase,
-    /// No issue yet, found by this fuzzer: SQLite fires the TEMP triggers on
-    /// a table or view of another database in the order of the hash table
-    /// of the temp schema. Turso fires them oldest first, which is that
+    /// Skipped test `temp-triggers-on-main-view-fire-in-hash-order` in
+    /// `sqlite/conformance/sqlite-sqltests/temp-trigger-fire-order.sqltest`,
+    /// found by this fuzzer: SQLite fires the TEMP triggers on a table or
+    /// view of another database in the order of the hash table of the temp
+    /// schema. Turso fires them oldest first, which is that
     /// order while the hash table is a plain list. When the temp schema
     /// holds five triggers, for example four TEMP triggers and the one that
     /// a RETURNING clause adds for the time of its statement, SQLite puts
@@ -388,14 +394,16 @@ pub enum KnownGap {
     /// creating a TEMP trigger on a table or view of another database that
     /// has a TEMP trigger for the same timing and event.
     TempTriggersFireInHashOrderInSqlite,
-    /// No issue yet, found by this fuzzer: in MVCC mode, a CREATE TABLE in
-    /// the temp database or in an attached database adds 1 to `changes()`
-    /// and `total_changes()` on Turso. SQLite counts only the rows that
-    /// INSERT, UPDATE and DELETE change. Example, in MVCC mode: `ATTACH
-    /// ':memory:' AS aux; CREATE TABLE aux.t(a); SELECT changes(),
-    /// total_changes();` gives 1|1 on Turso and 0|0 on SQLite. Avoided by
-    /// not reading the change counters in MVCC runs.
-    MvccCountsCreateTableAsChange,
+    /// Skipped test `journal-mode-switch-to-mvcc-changes-no-row` in
+    /// `sqlite/conformance/turso-sqltests/mvcc_journal_mode_switch_changes.sqltest`,
+    /// found by this fuzzer: on a database file, `PRAGMA journal_mode =
+    /// 'mvcc'` adds 1 to `changes()` and `total_changes()` on Turso. A
+    /// switch of the journal mode changes no row, and SQLite keeps the
+    /// counters, for example after `PRAGMA journal_mode = 'wal'`. The fuzzer
+    /// switches its Turso database to MVCC with this pragma, so in MVCC runs
+    /// `total_changes()` is 1 more on Turso, and `changes()` is 1 until the
+    /// first write. Avoided by not reading the change counters in MVCC runs.
+    MvccSwitchCountsAsChange,
 }
 
 impl KnownGap {
@@ -421,7 +429,7 @@ impl KnownGap {
             | KnownGap::BrokenViewKeepsColumnsInTableInfo
             | KnownGap::TempTriggerBodyResolvedInOtherDatabase
             | KnownGap::TempTriggersFireInHashOrderInSqlite
-            | KnownGap::MvccCountsCreateTableAsChange => dialect == Dialect::Sqlite,
+            | KnownGap::MvccSwitchCountsAsChange => dialect == Dialect::Sqlite,
             KnownGap::TursopgRefusesAddColumnNotNull
             | KnownGap::TursopgRefusesDropConstrainedColumn
             | KnownGap::TursopgKeepsLongIdentifiers
@@ -440,7 +448,7 @@ impl KnownGap {
     /// Whether the gap shows only when Turso runs in MVCC mode.
     fn needs_mvcc(self) -> bool {
         match self {
-            KnownGap::MvccAssignsOtherRowids | KnownGap::MvccCountsCreateTableAsChange => true,
+            KnownGap::MvccAssignsOtherRowids | KnownGap::MvccSwitchCountsAsChange => true,
             KnownGap::FailedStatementKeepsDeferredViolations
             | KnownGap::TursopgRefusesAddColumnNotNull
             | KnownGap::TursopgRefusesDropConstrainedColumn
