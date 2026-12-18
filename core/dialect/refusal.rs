@@ -35,6 +35,12 @@ pub enum Refusal<'a> {
         function: &'a str,
         clause: Option<&'static str>,
     },
+    /// An aggregate or window call in a schema expression, such as `CHECK (sum(a) > 0)`.
+    AggregateOrWindowInSchemaExpr {
+        function: &'a str,
+        window: bool,
+        kind: super::SelfReference,
+    },
     /// An aggregate inside an aggregate of the same query.
     NestedAggregate,
     /// No table in scope has `column`. `table` is the written qualifier, if any.
@@ -101,6 +107,14 @@ impl Refusal<'_> {
             Self::AggregateNotAllowed { function, .. } => {
                 format!("misuse of aggregate function {function}()")
             }
+            Self::AggregateOrWindowInSchemaExpr {
+                function,
+                window,
+                ..
+            } => format!(
+                "misuse of {} function {function}()",
+                if *window { "window" } else { "aggregate" }
+            ),
             Self::NestedAggregate => "aggregate function calls cannot be nested".to_string(),
             Self::MissingColumn {
                 table: Some(table),

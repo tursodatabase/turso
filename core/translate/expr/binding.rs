@@ -268,18 +268,6 @@ impl SelfReference {
         }
     }
 
-    /// The place's name in PostgreSQL's errors for an aggregate or window call.
-    /// Example: `aggregate functions are not allowed in check constraints`.
-    fn pg_error_clause_name(self) -> &'static str {
-        match self {
-            Self::Check => "check constraints",
-            Self::PartialIndexWhere => "index predicates",
-            Self::IndexExpression => "index expressions",
-            Self::GeneratedColumn => "column generation expressions",
-            Self::RowSecurityPolicy => "policy expressions",
-        }
-    }
-
     /// Whether the expression can name the rowid. As in SQLite's lookupName,
     /// an index expression and a generated column cannot.
     fn names_rowid(self) -> bool {
@@ -1712,6 +1700,13 @@ fn bind_typed_call(
         } => (name.as_str().to_string(), 0),
         _ => unreachable!("bind_typed_call binds a function call"),
     });
+    // The typer can rewrite the call, so the error below takes the name now.
+    let name_in_schema_expr = scope.self_reference.is_some().then(|| match &*expr {
+        Expr::FunctionCall { name, .. } | Expr::FunctionCallStar { name, .. } => {
+            name.as_str().to_string()
+        }
+        _ => unreachable!("bind_typed_call binds a function call"),
+    });
     let chosen = typing.resolve_call(expr, shape, binding.tables.as_deref())?;
     if let Some((name, args)) = written {
         typing.add_written_call(crate::translate::typing::WrittenCall {
@@ -1730,18 +1725,20 @@ fn bind_typed_call(
                 .to_string(),
         ));
     }
-    if let Some(place) = scope.self_reference {
-        // PostgreSQL names the place: `aggregate functions are not allowed in check constraints`.
-        let what = match chosen.kind {
-            crate::dialect::CallKind::Window => Some("window"),
-            crate::dialect::CallKind::Aggregate => Some("aggregate"),
+    if let (Some(kind), Some(function)) = (scope.self_reference, &name_in_schema_expr) {
+        let window = match chosen.kind {
+            crate::dialect::CallKind::Window => Some(true),
+            crate::dialect::CallKind::Aggregate => Some(false),
             crate::dialect::CallKind::Scalar | crate::dialect::CallKind::SetReturning => None,
         };
-        if let Some(what) = what {
-            crate::bail_parse_error!(
-                "{what} functions are not allowed in {}",
-                place.pg_error_clause_name()
-            );
+        if let Some(window) = window {
+            return Err(resolver.catalog.dialect.refusal_error(
+                crate::dialect::Refusal::AggregateOrWindowInSchemaExpr {
+                    function,
+                    window,
+                    kind,
+                },
+            ));
         }
     }
     match chosen.kind {
