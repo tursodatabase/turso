@@ -536,7 +536,7 @@ impl SqlGenerator for SqlGenBackend {
             unordered_limit_reason,
             check_unnesting_invariant,
             written_table: stmt.written_table().map(str::to_string),
-            prepare_agreement: false,
+            prepare_agreement: self.ctx.take_prepare_agreement(),
         })
     }
 
@@ -742,6 +742,10 @@ fn to_prop_schema(schema: &sql_gen::Schema) -> sql_gen_prop::Schema {
             prop_trigger = prop_trigger.in_database(db.clone());
         }
         builder = builder.add_trigger(prop_trigger);
+    }
+    // The prop generator uses only the names of views.
+    for view in &schema.views {
+        builder = builder.add_view(sql_gen_prop::View::new(view.qualified_name(), ""));
     }
     builder.build()
 }

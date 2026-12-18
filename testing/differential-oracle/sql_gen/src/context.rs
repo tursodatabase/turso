@@ -173,6 +173,10 @@ pub struct Context {
     /// How often avoiding each known gap changed what the generator wrote,
     /// so that a run shows what each avoidance costs in coverage.
     avoided_gaps: BTreeMap<KnownGap, usize>,
+    /// Whether the statement being generated is one that both engines must
+    /// prepare alike: both accept it, or both refuse it with the same error.
+    /// See [`Self::require_prepare_agreement`].
+    prepare_agreement: bool,
 }
 
 /// How many stored literals the context keeps for each column.
@@ -200,6 +204,7 @@ impl Context {
             stored_literals: HashMap::new(),
             column_type_names: HashMap::new(),
             avoided_gaps: BTreeMap::new(),
+            prepare_agreement: false,
         }
     }
 
@@ -390,6 +395,21 @@ impl Context {
 
     pub fn take_generated_correlated_subquery(&mut self) -> bool {
         std::mem::take(&mut self.generated_correlated_subquery)
+    }
+
+    /// Mark the statement being generated as one that both engines must
+    /// prepare alike. The generator writes such a statement so that its
+    /// expressions cannot fail in a part that never runs, so an engine that
+    /// refuses it alone has a bug. Other statements are skipped when one
+    /// engine refuses them.
+    pub(crate) fn require_prepare_agreement(&mut self) {
+        self.prepare_agreement = true;
+    }
+
+    /// Whether the statement generated last must be prepared alike by both
+    /// engines (see [`Self::require_prepare_agreement`]). Resets the mark.
+    pub fn take_prepare_agreement(&mut self) -> bool {
+        std::mem::take(&mut self.prepare_agreement)
     }
 
     pub(crate) fn transaction(&self) -> &TransactionState {

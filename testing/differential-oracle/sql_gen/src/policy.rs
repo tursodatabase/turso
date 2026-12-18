@@ -109,6 +109,9 @@ pub struct Policy {
     /// Configuration for trigger generation.
     pub trigger_config: TriggerConfig,
 
+    /// Configuration for views and the statements that write them.
+    pub view_config: ViewConfig,
+
     /// Configuration for function call generation.
     pub function_config: FunctionConfig,
 
@@ -173,6 +176,7 @@ impl Default for Policy {
             create_index_config: CreateIndexConfig::default(),
             drop_index_config: DropIndexConfig::default(),
             trigger_config: TriggerConfig::default(),
+            view_config: ViewConfig::default(),
             function_config: FunctionConfig::default(),
             max_expr_depth: 6,
             max_subquery_depth: 3,
@@ -527,6 +531,10 @@ pub struct StmtWeights {
     pub pragma_defer_foreign_keys: u32,
     pub create_trigger: u32,
     pub drop_trigger: u32,
+    /// CREATE VIEW. Zero by default.
+    pub create_view: u32,
+    /// DROP VIEW. Zero by default.
+    pub drop_view: u32,
 
     // Transactions
     pub begin: u32,
@@ -537,8 +545,6 @@ pub struct StmtWeights {
     pub release: u32,
 
     // Stubs (not yet implemented, weight 0)
-    pub create_view: u32,
-    pub drop_view: u32,
     pub vacuum: u32,
     pub reindex: u32,
     pub analyze: u32,
@@ -562,6 +568,8 @@ impl Default for StmtWeights {
             pragma_defer_foreign_keys: 0,
             create_trigger: 1,
             drop_trigger: 1,
+            create_view: 0,
+            drop_view: 0,
             // Transactions. The generator emits only the ones that are valid
             // in the current transaction state, so these weights apply among
             // the valid ones.
@@ -571,8 +579,6 @@ impl Default for StmtWeights {
             savepoint: 1,
             release: 1,
             // Stubs (not yet implemented)
-            create_view: 0,
-            drop_view: 0,
             vacuum: 0,
             reindex: 0,
             analyze: 0,
@@ -648,9 +654,9 @@ impl StmtWeights {
             StmtKind::Begin => self.begin,
             StmtKind::Commit => self.commit,
             StmtKind::Rollback => self.rollback,
-            // Stubs
             StmtKind::CreateView => self.create_view,
             StmtKind::DropView => self.drop_view,
+            // Stubs
             StmtKind::Vacuum => self.vacuum,
             StmtKind::Reindex => self.reindex,
             StmtKind::Analyze => self.analyze,
@@ -681,9 +687,9 @@ impl StmtWeights {
             (StmtKind::Begin, self.begin),
             (StmtKind::Commit, self.commit),
             (StmtKind::Rollback, self.rollback),
-            // Stubs
             (StmtKind::CreateView, self.create_view),
             (StmtKind::DropView, self.drop_view),
+            // Stubs
             (StmtKind::Vacuum, self.vacuum),
             (StmtKind::Reindex, self.reindex),
             (StmtKind::Analyze, self.analyze),
@@ -2286,6 +2292,66 @@ impl Default for TriggerBodyStmtWeights {
             update: 25,
             delete: 20,
             select: 25,
+        }
+    }
+}
+
+// =============================================================================
+// View Configuration
+// =============================================================================
+
+/// Configuration for CREATE VIEW and DROP VIEW. It has an effect only when
+/// the statement weights create or drop views (`StmtWeights::create_view`).
+#[derive(Debug, Clone)]
+pub struct ViewConfig {
+    /// Probability that a CREATE VIEW reads a join of two tables.
+    pub(crate) join_probability: f64,
+
+    /// Probability that a CREATE VIEW reads another view.
+    pub(crate) view_source_probability: f64,
+
+    /// Probability that a CREATE VIEW has a WHERE clause.
+    pub(crate) where_probability: f64,
+
+    /// Probability that a CREATE VIEW names its columns after the view
+    /// name, instead of with aliases in the query.
+    pub(crate) column_list_probability: f64,
+
+    /// Probability that the first result column of a CREATE VIEW is the
+    /// primary key of the first table it reads, so that a trigger of the
+    /// view can find the row of the table that a row of the view shows.
+    pub(crate) key_column_probability: f64,
+
+    /// The most result columns of a CREATE VIEW besides that key.
+    pub(crate) max_columns: usize,
+
+    /// Probability that a result column of a CREATE VIEW is an expression
+    /// of a column instead of the column.
+    pub(crate) expression_column_probability: f64,
+
+    /// Probability of CREATE TEMP VIEW.
+    pub(crate) temporary_probability: f64,
+
+    /// Probability of IF NOT EXISTS in CREATE VIEW.
+    pub(crate) if_not_exists_probability: f64,
+
+    /// Probability of IF EXISTS in DROP VIEW.
+    pub(crate) if_exists_probability: f64,
+}
+
+impl Default for ViewConfig {
+    fn default() -> Self {
+        Self {
+            join_probability: 0.3,
+            view_source_probability: 0.1,
+            where_probability: 0.4,
+            column_list_probability: 0.3,
+            key_column_probability: 0.8,
+            max_columns: 4,
+            expression_column_probability: 0.2,
+            temporary_probability: 0.1,
+            if_not_exists_probability: 0.2,
+            if_exists_probability: 0.5,
         }
     }
 }

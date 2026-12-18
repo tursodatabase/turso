@@ -351,6 +351,13 @@ pub enum KnownGap {
     /// snapshots and of `PRAGMA foreign_key_check`, and compares the rows as
     /// a multiset.
     MvccAssignsOtherRowids,
+    /// No issue yet, found by this fuzzer: after a DROP TABLE of a table
+    /// that a view reads, `PRAGMA table_info` of the view gives the columns
+    /// that the view had on Turso, where SQLite fails with "no such table:
+    /// main.t". A query of the view fails on both. Accepted by the schema
+    /// comparison: a view whose columns SQLite cannot read has no columns on
+    /// both engines, so the generator does not use it.
+    BrokenViewKeepsColumnsInTableInfo,
 }
 
 impl KnownGap {
@@ -372,7 +379,8 @@ impl KnownGap {
             | KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite
             | KnownGap::PermutedParentKeyIsMismatch
             | KnownGap::StrictTypeCheckBeforeRowidConflict
-            | KnownGap::MvccAssignsOtherRowids => dialect == Dialect::Sqlite,
+            | KnownGap::MvccAssignsOtherRowids
+            | KnownGap::BrokenViewKeepsColumnsInTableInfo => dialect == Dialect::Sqlite,
             KnownGap::TursopgRefusesAddColumnNotNull
             | KnownGap::TursopgRefusesDropConstrainedColumn
             | KnownGap::TursopgKeepsLongIdentifiers
@@ -412,7 +420,8 @@ impl KnownGap {
             | KnownGap::RemovedForgottenOrphanUndercountsInSqlite
             | KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite
             | KnownGap::PermutedParentKeyIsMismatch
-            | KnownGap::StrictTypeCheckBeforeRowidConflict => false,
+            | KnownGap::StrictTypeCheckBeforeRowidConflict
+            | KnownGap::BrokenViewKeepsColumnsInTableInfo => false,
         }
     }
 }

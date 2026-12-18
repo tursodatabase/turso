@@ -407,12 +407,88 @@ impl Trigger {
     }
 }
 
+/// A view in a schema.
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct View {
+    pub name: String,
+    /// The database of the view, with the convention of `Table::database`:
+    /// "temp" for a TEMP view, `None` for the main database.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub database: Option<String>,
+    /// The columns of the view, as `PRAGMA table_info` reports them. A
+    /// column of a view has no constraint. Empty when the engine cannot read
+    /// the view, for example after a DROP TABLE of a table that it reads.
+    pub columns: Vec<ColumnDef>,
+    /// The tables and views that the view reads, by the name that its
+    /// SELECT gives them, in FROM order.
+    pub sources: Vec<String>,
+    /// For each column of the view, the column of a source that the view
+    /// shows unchanged, as (source, column), if there is one.
+    pub column_sources: Vec<Option<(String, String)>>,
+}
+
+impl View {
+    /// A view with the given columns and no known sources.
+    pub fn new(name: impl Into<String>, columns: Vec<ColumnDef>) -> Self {
+        let column_sources = vec![None; columns.len()];
+        Self {
+            name: name.into(),
+            database: None,
+            columns,
+            sources: Vec::new(),
+            column_sources,
+        }
+    }
+
+    /// Set the database of the view.
+    pub fn in_database(mut self, db: impl Into<String>) -> Self {
+        self.database = Some(db.into());
+        self
+    }
+
+    /// Set the sources of the view and the source column of each column.
+    pub fn with_sources(
+        mut self,
+        sources: Vec<String>,
+        column_sources: Vec<Option<(String, String)>>,
+    ) -> Self {
+        assert_eq!(
+            column_sources.len(),
+            self.columns.len(),
+            "a view has one column source entry per column"
+        );
+        self.sources = sources;
+        self.column_sources = column_sources;
+        self
+    }
+
+    /// Returns the qualified view name (e.g. "temp.v" or just "v").
+    pub fn qualified_name(&self) -> String {
+        match &self.database {
+            Some(db) => format!("{}.{}", db, self.name),
+            None => self.name.clone(),
+        }
+    }
+
+    /// The view as a table that a query reads: the columns of the view, no
+    /// keys.
+    pub(crate) fn as_table(&self) -> Table {
+        let table = Table::new(self.name.clone(), self.columns.clone());
+        match &self.database {
+            Some(db) => table.in_database(db.clone()),
+            None => table,
+        }
+    }
+}
+
 /// Builder for constructing a schema.
 #[derive(Debug, Default)]
 pub struct SchemaBuilder {
     tables: Vec<Table>,
     indexes: Vec<Index>,
     triggers: Vec<Trigger>,
+    views: Vec<View>,
     attached_databases: Vec<String>,
 }
 
@@ -424,6 +500,16 @@ impl SchemaBuilder {
     pub fn table(mut self, table: Table) -> Self {
         self.tables.push(table);
         self
+    }
+
+    pub fn view(mut self, view: View) -> Self {
+        self.views.push(view);
+        self
+    }
+
+    /// The tables added so far.
+    pub fn tables_so_far(&self) -> &[Table] {
+        &self.tables
     }
 
     pub fn index(mut self, index: Index) -> Self {
@@ -449,18 +535,23 @@ impl SchemaBuilder {
             tables: self.tables,
             indexes: self.indexes,
             triggers: self.triggers,
+            views: self.views,
             attached_databases: self.attached_databases,
         }
     }
 }
 
-/// A schema containing tables, indexes, and triggers.
+/// A schema containing tables, indexes, triggers and views.
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Schema {
     pub tables: Vec<Table>,
     pub indexes: Vec<Index>,
     pub triggers: Vec<Trigger>,
+    /// The views. A view is not in `tables`: only statements that can read
+    /// or write a view see it.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Vec::is_empty"))]
+    pub views: Vec<View>,
     /// Names of attached databases (e.g. ["aux"]).
     /// Empty means only the main database is available.
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Vec::is_empty"))]
@@ -468,6 +559,61 @@ pub struct Schema {
 }
 
 impl Schema {
+    /// The views whose columns the engine can read and whose tables and
+    /// views exist, so that a statement can read or write them. A TEMP view
+    /// keeps its columns after a DROP TABLE of a table of the main database
+    /// that it reads, but a statement on it fails.
+    pub fn readable_views(&self) -> impl Iterator<Item = &View> {
+        self.views.iter().filter(|view| {
+            !view.columns.is_empty()
+                && view.sources.iter().all(|source| {
+                    self.tables.iter().any(|t| t.name == *source)
+                        || self.views.iter().any(|v| v.name == *source)
+                })
+        })
+    }
+
+    /// This schema with each readable view also in `tables`, as a table
+    /// without keys (`View::as_table`), so that a query can read it like a
+    /// table. A view needs a column that a condition can test, as every
+    /// table has. Without readable views this is a plain copy.
+    pub(crate) fn with_views_as_tables(&self) -> Schema {
+        let mut schema = self.clone();
+        schema.tables.extend(
+            self.readable_views()
+                .map(View::as_table)
+                .filter(|table| table.filterable_columns().next().is_some()),
+        );
+        schema
+    }
+
+    /// Whether `table` is a view that `with_views_as_tables` added.
+    pub(crate) fn is_view(&self, table: &Table) -> bool {
+        self.views
+            .iter()
+            .any(|view| view.name == table.name && view.database == table.database)
+    }
+
+    /// Returns the view `name` in `database`.
+    pub fn view_in_database(&self, name: &str, database: Option<&str>) -> Option<&View> {
+        self.views
+            .iter()
+            .find(|v| v.name == name && v.database.as_deref() == database)
+    }
+
+    /// The names of every table, view, index and trigger in every database.
+    /// SQLite looks an unqualified name up in the temp database first, so a
+    /// new object whose name is none of these cannot hide another one.
+    pub(crate) fn object_names(&self) -> HashSet<String> {
+        self.tables
+            .iter()
+            .map(|t| t.name.clone())
+            .chain(self.views.iter().map(|v| v.name.clone()))
+            .chain(self.indexes.iter().map(|i| i.name.clone()))
+            .chain(self.triggers.iter().map(|t| t.name.clone()))
+            .collect()
+    }
+
     /// Returns all table names in the schema.
     pub(crate) fn table_names(&self) -> HashSet<String> {
         self.tables.iter().map(|t| t.name.clone()).collect()
@@ -654,6 +800,39 @@ mod tests {
         assert_eq!(schema.indexes.len(), 1);
         assert!(schema.table_names().contains("users"));
         assert!(schema.index_names().contains("idx_users_id"));
+    }
+
+    fn view_of(name: &str, source: &str) -> View {
+        View::new(name, vec![ColumnDef::new("x", DataType::Integer)]).with_sources(
+            vec![source.to_string()],
+            vec![Some((source.to_string(), "x".to_string()))],
+        )
+    }
+
+    #[test]
+    fn readable_views_have_columns_and_existing_sources() {
+        let schema = SchemaBuilder::new()
+            .table(Table::new(
+                "t",
+                vec![ColumnDef::new("x", DataType::Integer)],
+            ))
+            .view(view_of("v", "t"))
+            .view(view_of("w", "v"))
+            .view(view_of("gone", "dropped"))
+            .view(View::new("broken", Vec::new()))
+            .build();
+        let readable: Vec<&str> = schema.readable_views().map(|v| v.name.as_str()).collect();
+        assert_eq!(readable, ["v", "w"]);
+        let tables: Vec<String> = schema
+            .with_views_as_tables()
+            .tables
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
+        assert_eq!(tables, ["t", "v", "w"]);
+        assert!(schema.is_view(&schema.views[0].as_table()));
+        assert!(!schema.is_view(&schema.tables[0]));
+        assert!(schema.object_names().contains("broken"));
     }
 
     #[test]

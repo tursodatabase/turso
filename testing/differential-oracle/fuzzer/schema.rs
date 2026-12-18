@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use sql_gen::schema::Trigger;
-use sql_gen::{ColumnDef, DataType, FkAction, ForeignKey, Index, Schema, SchemaBuilder, Table};
+use sql_gen::{
+    ColumnDef, DataType, FkAction, ForeignKey, Index, Schema, SchemaBuilder, Table, View,
+};
 
 /// Query rows with every value as text, NULL as `None`.
 pub(crate) type TextRows = Vec<Vec<Option<String>>>;
@@ -371,6 +373,12 @@ impl SchemaIntrospector {
             builder = builder.trigger(trigger);
         }
 
+        let query = |sql: &str| Self::turso_text_query(conn, sql);
+        let tables = builder.tables_so_far().to_vec();
+        for view in Self::get_views(&query, db_name, &tables)? {
+            builder = builder.view(view);
+        }
+
         Ok(builder)
     }
 
@@ -417,7 +425,55 @@ impl SchemaIntrospector {
             builder = builder.trigger(trigger);
         }
 
+        let query = |sql: &str| Self::sqlite_text_query(conn, sql);
+        let tables = builder.tables_so_far().to_vec();
+        for view in Self::get_views(&query, db_name, &tables)? {
+            builder = builder.view(view);
+        }
+
         Ok(builder)
+    }
+
+    /// The views of the database `db_name`, read with `query`. The views
+    /// that IVM mode creates on Turso only are left out: their names start
+    /// with `ivm_`, and a materialized view is one of them.
+    fn get_views(
+        query: &dyn Fn(&str) -> Result<TextRows>,
+        db_name: Option<&str>,
+        tables: &[Table],
+    ) -> Result<Vec<View>> {
+        let prefix = db_name.map_or_else(String::new, |db| format!("{db}."));
+        let rows = query(&format!(
+            "SELECT name, sql FROM {prefix}sqlite_master WHERE type='view' \
+             AND name NOT LIKE 'ivm\\_%' ESCAPE '\\' ORDER BY name"
+        ))?;
+        let mut views = Vec::new();
+        for row in rows {
+            let Some(name) = row.first().cloned().flatten() else {
+                continue;
+            };
+            let sql = row.get(1).cloned().flatten();
+            // A view whose query no longer resolves, for example after a
+            // DROP TABLE of a table it reads, has no columns that a
+            // statement can use.
+            let columns = query(&format!("PRAGMA {prefix}table_info(\"{name}\")"))
+                .map(|rows| rows.iter().filter_map(|row| view_column(row)).collect())
+                .unwrap_or_default();
+            let view = View::new(name, columns);
+            let view = match sql.as_deref() {
+                Some(sql) => {
+                    let (sources, column_sources) =
+                        view_sources(sql, view.columns.len(), db_name, tables);
+                    view.with_sources(sources, column_sources)
+                }
+                None => view,
+            };
+            views.push(match db_name {
+                Some(db_name) => view.in_database(db_name),
+                None => view,
+            });
+        }
+        Ok(views)
     }
 
     /// Run `sql` on Turso and return its rows as text.
@@ -842,6 +898,117 @@ impl SchemaIntrospector {
     }
 }
 
+/// A column of a view from a row of `PRAGMA table_info`. A name that is not
+/// a plain identifier, such as the text of an expression that SQLite takes
+/// as the name of a result column without an alias, is quoted, so that the
+/// generator can write it as it is.
+fn view_column(row: &[Option<String>]) -> Option<ColumnDef> {
+    let name = row.get(1).cloned().flatten()?;
+    let declared_type = row.get(2).cloned().flatten();
+    let data_type = SchemaIntrospector::parse_type(&declared_type.clone().unwrap_or_default());
+    let plain = name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let name = if plain {
+        name
+    } else {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    };
+    Some(SchemaIntrospector::new_column(
+        name,
+        data_type,
+        declared_type,
+    ))
+}
+
+/// The relations that a stored CREATE VIEW statement reads, by name, and for
+/// each of its `column_count` columns the column of a table of the view's
+/// FROM clause that the column shows unchanged, as (table, column). A view
+/// of the database `db_name` reads the tables of `tables` in that database,
+/// and a TEMP view also those of the main database. `*` shows the columns of
+/// a FROM clause with one table. Without a known source, a column has
+/// `None`; every column has `None` when the statement cannot be read.
+fn view_sources(
+    sql: &str,
+    column_count: usize,
+    db_name: Option<&str>,
+    tables: &[Table],
+) -> (Vec<String>, Vec<Option<(String, String)>>) {
+    use turso_core::ast::{Cmd, Expr, OneSelect, ResultColumn, SelectTable, Stmt};
+    let unknown = || (Vec::new(), vec![None; column_count]);
+    let mut parser = turso_parser::parser::Parser::new(sql.as_bytes());
+    let Some(Ok(Cmd::Stmt(Stmt::CreateView { select, .. }))) = parser.next() else {
+        return unknown();
+    };
+    let OneSelect::Select { columns, from, .. } = &select.body.select else {
+        return unknown();
+    };
+    // (name, alias) of each table of the FROM clause.
+    let mut items: Vec<(String, Option<String>)> = Vec::new();
+    if let Some(from) = from {
+        let tables = std::iter::once(from.select.as_ref())
+            .chain(from.joins.iter().map(|j| j.table.as_ref()));
+        for table in tables {
+            if let SelectTable::Table(name, alias, _) = table {
+                let alias = alias.as_ref().map(|alias| match alias {
+                    turso_core::ast::As::As(name) | turso_core::ast::As::Elided(name) => {
+                        name.as_str().to_string()
+                    }
+                    other => format!("{other:?}"),
+                });
+                items.push((name.name.as_str().to_string(), alias));
+            }
+        }
+    }
+    let sources: Vec<String> = items.iter().map(|(name, _)| name.clone()).collect();
+    let table_columns = |name: &str| -> Option<Vec<String>> {
+        tables
+            .iter()
+            .find(|t| {
+                t.name == name
+                    && (t.database.as_deref() == db_name
+                        || (db_name == Some("temp") && t.database.is_none()))
+            })
+            .map(|t| t.columns.iter().map(|c| c.name.clone()).collect())
+    };
+    let mut column_sources: Vec<Option<(String, String)>> = Vec::new();
+    for column in columns {
+        match column {
+            ResultColumn::Star => match items.as_slice() {
+                [(name, _)] => match table_columns(name) {
+                    Some(names) => {
+                        column_sources.extend(names.into_iter().map(|c| Some((name.clone(), c))))
+                    }
+                    None => return (sources, vec![None; column_count]),
+                },
+                _ => return (sources, vec![None; column_count]),
+            },
+            ResultColumn::TableStar(_) => return (sources, vec![None; column_count]),
+            ResultColumn::Expr(expr, _) => column_sources.push(match expr.as_ref() {
+                Expr::Id(column) if items.len() == 1 => {
+                    Some((items[0].0.clone(), column.as_str().to_string()))
+                }
+                Expr::Qualified(qualifier, column) => items
+                    .iter()
+                    .find(|(name, alias)| {
+                        alias
+                            .as_deref()
+                            .unwrap_or(name)
+                            .eq_ignore_ascii_case(qualifier.as_str())
+                    })
+                    .map(|(name, _)| (name.clone(), column.as_str().to_string())),
+                _ => None,
+            }),
+        }
+    }
+    if column_sources.len() != column_count {
+        return (sources, vec![None; column_count]);
+    }
+    (sources, column_sources)
+}
+
 /// The child columns of every DEFERRABLE INITIALLY DEFERRED foreign key of
 /// a stored CREATE TABLE statement, parsed with the SQLite parser.
 /// `DEFERRABLE` alone, or with `INITIALLY IMMEDIATE`, is checked at once.
@@ -1129,5 +1296,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn both_engines_report_views_with_their_columns_and_sources() {
+        let statements = [
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b REAL)",
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, t_id INTEGER)",
+            "CREATE VIEW v (k, x) AS SELECT id, a || 'x' FROM t WHERE b > 0",
+            "CREATE VIEW w AS SELECT s0.id, s1.t_id AS tid, upper(s0.a) AS up \
+             FROM t AS s0 JOIN u AS s1 ON s0.id = s1.t_id",
+            "CREATE TEMP VIEW tv AS SELECT id, a, b FROM t",
+            "CREATE VIEW sv AS SELECT * FROM t",
+            "CREATE VIEW unnamed AS SELECT a || 'x' FROM t",
+        ];
+        let pair = crate::shrink::EnginePair::build_strict(&statements.join("\n")).unwrap();
+        let (turso, sqlite) = pair.connections();
+        let turso = SchemaIntrospector::from_turso_with_attached(turso, Keys::Skip).unwrap();
+        let sqlite = SchemaIntrospector::from_sqlite_with_attached(sqlite, Keys::Skip).unwrap();
+        for schema in [&turso, &sqlite] {
+            let v = schema.view_in_database("v", None).unwrap();
+            let names: Vec<&str> = v.columns.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(names, ["k", "x"]);
+            assert_eq!(v.sources, ["t"]);
+            assert_eq!(
+                v.column_sources,
+                [Some(("t".to_string(), "id".to_string())), None]
+            );
+            let w = schema.view_in_database("w", None).unwrap();
+            assert_eq!(w.sources, ["t", "u"]);
+            assert_eq!(
+                w.column_sources,
+                [
+                    Some(("t".to_string(), "id".to_string())),
+                    Some(("u".to_string(), "t_id".to_string())),
+                    None
+                ]
+            );
+            let tv = schema.view_in_database("tv", Some("temp")).unwrap();
+            assert_eq!(tv.columns.len(), 3);
+            assert_eq!(
+                tv.column_sources[2],
+                Some(("t".to_string(), "b".to_string()))
+            );
+            let sv = schema.view_in_database("sv", None).unwrap();
+            assert_eq!(sv.columns.len(), 3);
+            assert_eq!(
+                sv.column_sources[1],
+                Some(("t".to_string(), "a".to_string()))
+            );
+            // A column named by the text of an expression is quoted.
+            let unnamed = schema.view_in_database("unnamed", None).unwrap();
+            assert!(unnamed.columns[0].name.starts_with('"'));
+        }
+    }
+
+    #[test]
+    fn a_view_whose_table_is_gone_has_no_columns_in_sqlite() {
+        let sqlite = rusqlite::Connection::open_in_memory().unwrap();
+        sqlite
+            .execute_batch(
+                "CREATE TABLE t (a INTEGER); CREATE VIEW v AS SELECT a FROM t; DROP TABLE t;",
+            )
+            .unwrap();
+        let schema = SchemaIntrospector::from_sqlite_with_attached(&sqlite, Keys::Skip).unwrap();
+        let view = schema.view_in_database("v", None).unwrap();
+        assert!(view.columns.is_empty());
+        assert_eq!(view.sources, ["t"]);
+        assert_eq!(schema.readable_views().count(), 0);
     }
 }
