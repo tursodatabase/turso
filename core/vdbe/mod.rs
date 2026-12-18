@@ -3212,6 +3212,14 @@ impl Program {
                     // Every other opcode goes through the function table.
                     // A finished instruction needs no metrics write: the
                     // countdown step counted it.
+                    //
+                    // An unoptimized build does not reuse stack slots, so the
+                    // inlined opcodes would put all their values in the frame of
+                    // this loop: about 17 KiB. Each nested trigger or foreign key
+                    // action program adds one such frame. Thus an unoptimized build
+                    // calls each opcode through the function table, so that the
+                    // programs at the trigger depth limit fit in a stack of 8 MiB.
+                    #[cfg(not(unoptimized))]
                     macro_rules! step_inline {
                         ($op:path) => {
                             match $op(program, state, insn, connection, pager) {
@@ -3221,6 +3229,9 @@ impl Program {
                             }
                         };
                     }
+                    #[cfg(unoptimized)]
+                    let result = insn.to_function()(program, state, insn, connection, pager);
+                    #[cfg(not(unoptimized))]
                     let result = match insn {
                         Insn::Next { .. } => step_inline!(execute::op_next),
                         Insn::ResultRow { .. } => step_inline!(execute::op_result_row),
