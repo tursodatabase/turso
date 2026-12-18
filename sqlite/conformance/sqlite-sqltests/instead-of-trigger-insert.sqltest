@@ -137,6 +137,10 @@ test insert-new-real-column-reads-as-real-in-trigger {
 expect {
     3.0|real|real|real|4|integer|text
 }
+# JS Number omits .0 for whole numbers
+expect @js {
+    3|real|real|real|4|integer|text
+}
 
 # RETURNING reads NEW as the statement gives it, but a RETURNING expression
 # of REAL affinity gives a floating point value, as in SQLite's
@@ -158,6 +162,13 @@ expect {
     3.0|real
     6.0|real
 }
+# JS Number omits .0 for whole numbers
+expect @js {
+    2|3|4|5
+    6|integer|6|6|6|6|6
+    3|real
+    6|real
+}
 
 # Without a trigger that fires, RETURNING gives the same values.
 test insert-returning-real-column-of-view-with-trigger-for-other-event {
@@ -168,6 +179,10 @@ test insert-returning-real-column-of-view-with-trigger-for-other-event {
 }
 expect {
     7.0|integer|8
+}
+# JS Number omits .0 for whole numbers
+expect @js {
+    7|integer|8
 }
 
 @setup view_with_log
@@ -517,6 +532,11 @@ test insert-into-compound-view {
 expect {
     3|text
     4.0|real
+}
+# JS Number omits .0 for whole numbers
+expect @js {
+    3|text
+    4|real
 }
 
 test insert-into-values-view {

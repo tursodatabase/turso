@@ -229,6 +229,11 @@ expect {
     2.0|real
     7.0|real
 }
+# JS Number omits .0 for whole numbers
+expect @js {
+    2|real
+    7|real
+}
 
 test delete-trigger-deletes-from-other-view {
     CREATE TABLE t(a);
@@ -333,6 +338,14 @@ expect {
     1|1.0|real
     2|2.5|real
     1|1.0
+    2|2.5
+    0
+}
+# JS Number omits .0 for whole numbers
+expect @js {
+    1|1|real
+    2|2.5|real
+    1|1
     2|2.5
     0
 }
