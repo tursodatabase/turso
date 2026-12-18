@@ -233,6 +233,11 @@ struct HookArgs {
 
 impl Drop for sqlite3Inner {
     fn drop(&mut self) {
+        // The handle is being freed, so a rollback hook must not get it.
+        // sqlite3_close, sqlite3_close_v2 and sqlite3_finalize close the
+        // connection before the last reference to the handle goes away, while
+        // the hook can still use the handle.
+        self.conn.set_rollback_hook(None);
         // Run the engine's close so the last connection on a database
         // checkpoints its WAL, as SQLite does when a connection closes.
         let _ = self.conn.close();
@@ -885,7 +890,9 @@ pub unsafe extern "C" fn sqlite3_close(db: *mut sqlite3) -> ffi::c_int {
             );
             return SQLITE_BUSY;
         }
+        inner.e_open_state = SQLITE_STATE_ZOMBIE;
     }
+    close_zombie_connection(&*db);
     drop(Arc::from_raw(db));
     SQLITE_OK
 }
@@ -896,17 +903,36 @@ pub unsafe extern "C" fn sqlite3_close_v2(db: *mut sqlite3) -> ffi::c_int {
     if db.is_null() {
         return SQLITE_OK;
     }
-    {
+    let has_statements = {
         let mut inner = (*db).inner.lock().unwrap();
         if inner.e_open_state == SQLITE_STATE_ZOMBIE {
             return SQLITE_MISUSE;
         }
-        if !inner.stmt_list.is_null() {
-            inner.e_open_state = SQLITE_STATE_ZOMBIE;
-        }
+        inner.e_open_state = SQLITE_STATE_ZOMBIE;
+        !inner.stmt_list.is_null()
+    };
+    // With unfinalized statements, sqlite3_finalize of the last statement
+    // closes the connection.
+    if !has_statements {
+        close_zombie_connection(&*db);
     }
     drop(Arc::from_raw(db));
     SQLITE_OK
+}
+
+/// Closes the connection of `db`, which sqlite3_close or sqlite3_close_v2
+/// made a zombie, while a reference to `db` keeps the handle valid. As in
+/// SQLite, the close rolls back an open transaction and calls the rollback
+/// hook, and the API calls that the hook makes on the handle fail with
+/// SQLITE_MISUSE.
+fn close_zombie_connection(db: &sqlite3) {
+    let conn = {
+        let inner = db.inner.lock().unwrap();
+        assert_eq!(inner.e_open_state, SQLITE_STATE_ZOMBIE);
+        inner.conn.clone()
+    };
+    // The lock is not held, because the rollback hook can call the API.
+    let _ = conn.close();
 }
 
 #[no_mangle]
@@ -1446,6 +1472,8 @@ pub unsafe extern "C" fn sqlite3_prepare_v2(
     if raw_db.is_null() || sql.is_null() || out_stmt.is_null() {
         return SQLITE_MISUSE;
     }
+    // As in SQLite, an error leaves no statement.
+    *out_stmt = std::ptr::null_mut();
     let db_handle = sqlite3::clone_from_raw(raw_db);
     let mut db = db_handle.inner.lock().unwrap();
     if db.e_open_state == SQLITE_STATE_ZOMBIE {
@@ -1556,7 +1584,7 @@ pub unsafe extern "C" fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> ffi::c_int
     // (this is necessary because queries like INSERT INTO t VALUES (1), (2), (3) RETURNING id return values within a transaction)
     let result = stmt_run_to_completion(stmt);
 
-    {
+    let closes_zombie = {
         let mut db_inner = stmt_ref.db.inner.lock().unwrap();
 
         if db_inner.stmt_list == stmt {
@@ -1572,7 +1600,8 @@ pub unsafe extern "C" fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> ffi::c_int
                 current = current_ref.next;
             }
         }
-    }
+        db_inner.e_open_state == SQLITE_STATE_ZOMBIE && db_inner.stmt_list.is_null()
+    };
 
     for (_idx, destructor_opt, ptr) in stmt_ref.destructors.drain(..) {
         if let Some(destructor_fn) = destructor_opt {
@@ -1580,7 +1609,13 @@ pub unsafe extern "C" fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> ffi::c_int
         }
     }
     stmt_ref.clear_text_cache();
+    // The last statement of a zombie handle closes the connection. This
+    // reference keeps the handle valid for the rollback hook.
+    let db = Arc::clone(&stmt_ref.db);
     let _ = Box::from_raw(stmt);
+    if closes_zombie {
+        close_zombie_connection(&db);
+    }
     result
 }
 
@@ -1657,7 +1692,14 @@ pub unsafe extern "C" fn sqlite3_exec(
         return SQLITE_MISUSE;
     }
     trace!("sqlite3_exec(sql={:?})", CStr::from_ptr(sql));
-    set_db_err_code(&mut (*db).inner.lock().unwrap(), SQLITE_OK);
+    {
+        let mut inner = (*db).inner.lock().unwrap();
+        // As in SQLite, a handle that is closing runs no SQL.
+        if inner.e_open_state == SQLITE_STATE_ZOMBIE {
+            return SQLITE_MISUSE;
+        }
+        set_db_err_code(&mut inner, SQLITE_OK);
+    }
 
     let mut rc = SQLITE_OK;
     let mut sql = sql;

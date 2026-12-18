@@ -36,6 +36,7 @@ extern "C" {
     fn sqlite3_libversion() -> *const libc::c_char;
     fn sqlite3_libversion_number() -> i32;
     fn sqlite3_close(db: *mut sqlite3) -> i32;
+    fn sqlite3_close_v2(db: *mut sqlite3) -> i32;
     fn sqlite3_open(filename: *const libc::c_char, db: *mut *mut sqlite3) -> i32;
     fn sqlite3_db_filename(db: *mut sqlite3, db_name: *const libc::c_char) -> *const libc::c_char;
     fn sqlite3_exec(
@@ -4499,6 +4500,104 @@ mod tests {
             assert_eq!(exec(db, c"INSERT INTO t VALUES(1, 2, 'x')"), SQLITE_OK);
             assert_eq!(calls.take(), Vec::<String>::new());
             assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    /// A handle that is closing, and the results of the API calls that its
+    /// rollback hook made on it.
+    struct ClosingHandle {
+        db: *mut sqlite3,
+        results: std::sync::Mutex<Vec<String>>,
+    }
+
+    /// A rollback hook that uses the handle that called it.
+    unsafe extern "C" fn use_the_closing_handle(arg: *mut libc::c_void) {
+        let closing = &*(arg as *const ClosingHandle);
+        let db = closing.db;
+        let mut results = closing.results.lock().unwrap();
+        results.push(format!("exec {}", exec(db, c"SELECT 1")));
+        let mut stmt = ptr::NonNull::<sqlite3_stmt>::dangling().as_ptr();
+        let rc = sqlite3_prepare_v2(db, c"SELECT 1".as_ptr(), -1, &mut stmt, ptr::null_mut());
+        results.push(format!(
+            "prepare {rc}, statement is null: {}",
+            stmt.is_null()
+        ));
+        results.push(format!("errcode {}", sqlite3_errcode(db)));
+        let errmsg = std::ffi::CStr::from_ptr(sqlite3_errmsg(db));
+        results.push(format!("errmsg {}", errmsg.to_str().unwrap()));
+        results.push(format!("close {}", sqlite3_close(db)));
+    }
+
+    /// The results of [use_the_closing_handle] in SQLite 3.50.4: each call
+    /// that runs SQL or closes the handle fails with SQLITE_MISUSE.
+    const CALLS_ON_A_CLOSING_HANDLE: [&str; 5] = [
+        "exec 21",
+        "prepare 21, statement is null: true",
+        "errcode 21",
+        "errmsg bad parameter or other API misuse",
+        "close 21",
+    ];
+
+    /// Opens a handle with an open transaction, and sets a rollback hook that
+    /// uses the handle.
+    unsafe fn open_with_transaction_and_hook(closing: &mut ClosingHandle) {
+        assert_eq!(
+            sqlite3_open(c":memory:".as_ptr(), &mut closing.db),
+            SQLITE_OK
+        );
+        assert_eq!(
+            exec(
+                closing.db,
+                c"CREATE TABLE t(a); BEGIN; INSERT INTO t VALUES(1);"
+            ),
+            SQLITE_OK
+        );
+        let arg = closing as *mut ClosingHandle as *mut libc::c_void;
+        sqlite3_rollback_hook(closing.db, Some(use_the_closing_handle), arg);
+    }
+
+    #[test]
+    fn test_rollback_hook_of_close_gets_a_handle_that_refuses_calls() {
+        unsafe {
+            let mut closing = ClosingHandle {
+                db: ptr::null_mut(),
+                results: Default::default(),
+            };
+            open_with_transaction_and_hook(&mut closing);
+            assert_eq!(sqlite3_close(closing.db), SQLITE_OK);
+            assert_eq!(*closing.results.lock().unwrap(), CALLS_ON_A_CLOSING_HANDLE);
+
+            open_with_transaction_and_hook(&mut closing);
+            closing.results.lock().unwrap().clear();
+            assert_eq!(sqlite3_close_v2(closing.db), SQLITE_OK);
+            assert_eq!(*closing.results.lock().unwrap(), CALLS_ON_A_CLOSING_HANDLE);
+        }
+    }
+
+    #[test]
+    fn test_rollback_hook_of_the_last_finalize_after_close_v2_gets_a_handle_that_refuses_calls() {
+        unsafe {
+            let mut closing = ClosingHandle {
+                db: ptr::null_mut(),
+                results: Default::default(),
+            };
+            open_with_transaction_and_hook(&mut closing);
+            let mut stmt: *mut sqlite3_stmt = ptr::null_mut();
+            assert_eq!(
+                sqlite3_prepare_v2(
+                    closing.db,
+                    c"SELECT a FROM t".as_ptr(),
+                    -1,
+                    &mut stmt,
+                    ptr::null_mut()
+                ),
+                SQLITE_OK
+            );
+            // The statement keeps the connection open.
+            assert_eq!(sqlite3_close_v2(closing.db), SQLITE_OK);
+            assert!(closing.results.lock().unwrap().is_empty());
+            assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+            assert_eq!(*closing.results.lock().unwrap(), CALLS_ON_A_CLOSING_HANDLE);
         }
     }
 }
