@@ -1370,6 +1370,7 @@ fn new_tx_in<A: super::RowVersionAllocator>(
         tx_id,
         begin_ts,
         write_set: Mutex::new(WriteSet::new()),
+        row_locks: Mutex::new(Vec::new()),
         header: RwLock::new(DatabaseHeader::default()),
         header_dirty: AtomicBool::new(false),
         savepoint_stack: RwLock::new(Vec::new()),
@@ -2535,6 +2536,7 @@ fn transaction_display() {
         tx_id,
         begin_ts,
         write_set,
+        row_locks: Mutex::new(Vec::new()),
         header: RwLock::new(DatabaseHeader::default()),
         header_dirty: AtomicBool::new(false),
         savepoint_stack: RwLock::new(Vec::new()),
@@ -4203,6 +4205,84 @@ fn commit_validation_reports_conflict_for_evicted_tombstone_writer() {
         commit_tx(db.mvcc_store.clone(), &conn2, tx2),
         Err(LimboError::WriteWriteConflict)
     ));
+}
+
+/// What this test checks: a garbage collection pass of the row locks that
+/// sampled its horizon while no transaction was open keeps a lock whose holder
+/// committed after the sample, for a transaction that began after the sample.
+/// Why this matters: with no open transaction the low-water mark is
+/// `u64::MAX`. A pass that used it would forget the lock, and the transaction
+/// with the older snapshot could then delete the parent row of the holder's
+/// child row and commit, leaving the child row without its parent.
+#[test]
+fn row_lock_gc_keeps_a_lock_committed_after_an_idle_horizon_sample() {
+    let db = MvccTestDb::new();
+    let parent = RowID::new((-2).into(), RowKey::Int(1));
+    let setup = db
+        .mvcc_store
+        .begin_tx(db.conn.pager.load().clone())
+        .unwrap();
+    db.mvcc_store
+        .insert(setup, generate_simple_string_row((-2).into(), 1, "parent"))
+        .unwrap();
+    commit_tx(db.mvcc_store.clone(), &db.conn, setup).unwrap();
+
+    let horizon = db.mvcc_store.row_lock_gc_horizon();
+
+    let deleter_conn = db
+        .db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let deleter = db
+        .mvcc_store
+        .begin_tx(deleter_conn.pager.load().clone())
+        .unwrap();
+    let holder = db
+        .mvcc_store
+        .begin_tx(db.conn.pager.load().clone())
+        .unwrap();
+    db.mvcc_store
+        .lock_row(holder, parent.clone(), RowLockMode::KeyShare)
+        .unwrap();
+    db.mvcc_store
+        .insert(holder, generate_simple_string_row((-3).into(), 10, "child"))
+        .unwrap();
+    commit_tx(db.mvcc_store.clone(), &db.conn, holder).unwrap();
+
+    db.mvcc_store
+        .gc_row_locks_from(horizon, std::ops::Bound::Unbounded, usize::MAX);
+    assert_eq!(db.mvcc_store.debug_gc_snapshot().locked_rows, 1);
+
+    assert!(db.mvcc_store.delete(deleter, parent).unwrap());
+    assert!(matches!(
+        commit_tx(db.mvcc_store, &deleter_conn, deleter),
+        Err(LimboError::RowLockConflict)
+    ));
+}
+
+#[test]
+fn row_lock_gc_incremental_with_zero_budget_does_not_report_completion() {
+    let db = MvccTestDb::new();
+    let parent = RowID::new((-2).into(), RowKey::Int(1));
+    let tx = db
+        .mvcc_store
+        .begin_tx(db.conn.pager.load().clone())
+        .unwrap();
+    db.mvcc_store
+        .lock_row(tx, parent, RowLockMode::KeyShare)
+        .unwrap();
+    db.mvcc_store
+        .insert(tx, generate_simple_string_row((-3).into(), 10, "child"))
+        .unwrap();
+    commit_tx(db.mvcc_store.clone(), &db.conn, tx).unwrap();
+
+    assert!(
+        !db.mvcc_store.gc_row_locks_incremental(0),
+        "a zero-entry pass must not claim it swept the lock map"
+    );
+    assert_eq!(db.mvcc_store.debug_gc_snapshot().locked_rows, 1);
+    assert!(db.mvcc_store.gc_row_locks_incremental(1));
+    assert_eq!(db.mvcc_store.debug_gc_snapshot().locked_rows, 0);
 }
 
 #[path = "group_commit_tests.rs"]

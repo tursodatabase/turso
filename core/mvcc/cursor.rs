@@ -7,7 +7,7 @@ use turso_macros::spec;
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::database::{
     create_seek_range, ChainView, IndexKeyProbe, MVTableId, MvStore, MvccReadSnapshot, Row, RowID,
-    RowKey, RowVersions, SortableIndexKey, TxSharedState,
+    RowKey, RowLockMode, RowVersions, SortableIndexKey, TxSharedState,
 };
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
@@ -967,6 +967,15 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             allocator.unlock();
             self.creating_new_rowid = false;
         }
+    }
+
+    /// Locks the row or index entry that the cursor is on, for the transaction
+    /// of the cursor. See [`MvStore::lock_row`].
+    pub(crate) fn lock_current_row(&self, mode: RowLockMode) -> Result<()> {
+        let CursorPosition::Loaded { row_id, .. } = &self.current_pos else {
+            unreachable!("the translator locks a row only after a seek that found it");
+        };
+        self.db.lock_row(self.tx_id, row_id.clone(), mode)
     }
 
     fn get_current_pos(&self) -> CursorPosition<A> {

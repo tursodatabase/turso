@@ -1,0 +1,570 @@
+//! Foreign key checks in concurrent transactions (#5955).
+//!
+//! A child row that one transaction writes depends on its parent row. The
+//! foreign key check locks the parent key, so a concurrent transaction cannot
+//! delete the parent row or change its key. One of the two transactions fails
+//! with `RowLockConflict`, in either commit order, and no child row is left
+//! without a parent row.
+
+use super::checkpoint::FixedYieldInjector;
+use super::test_db::MvccTestDbNoConn;
+use super::transactions::step_until_done;
+use std::sync::Arc;
+use turso_core::mvcc::database::CommitYieldPoint;
+use turso_core::mvcc::yield_hooks::YieldPointMarker;
+use turso_core::{Connection, LimboError, StepResult};
+
+/// A database with parents 1 and 2, and child 10 of parent 1. `on_delete` is
+/// the action of the foreign key, for example `ON DELETE CASCADE`.
+fn parents_and_children(on_delete: &str) -> MvccTestDbNoConn {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = connect(&db);
+    conn.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY, code TEXT UNIQUE, name TEXT)")
+        .unwrap();
+    conn.execute(format!(
+        "CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) {on_delete}, \
+         parent_code TEXT REFERENCES parent(code))"
+    ))
+    .unwrap();
+    conn.execute("INSERT INTO parent VALUES (1, 'a', 'one'), (2, 'b', 'two')")
+        .unwrap();
+    conn.execute("INSERT INTO child VALUES (10, 1, 'a')")
+        .unwrap();
+    db
+}
+
+fn connect(db: &MvccTestDbNoConn) -> Arc<Connection> {
+    let conn = db.connect();
+    conn.execute("PRAGMA foreign_keys = ON").unwrap();
+    conn
+}
+
+/// A connection with an open concurrent transaction that has taken its
+/// snapshot: the transaction begins at its first statement, not at `BEGIN`.
+fn begin(db: &MvccTestDbNoConn) -> Arc<Connection> {
+    let conn = connect(db);
+    conn.execute("BEGIN CONCURRENT").unwrap();
+    let mut stmt = conn.prepare("SELECT count(*) FROM parent").unwrap();
+    stmt.run_with_row_callback(|_| Ok(())).unwrap();
+    drop(stmt);
+    conn
+}
+
+fn assert_row_lock_conflict(result: turso_core::Result<()>) {
+    assert!(
+        matches!(result, Err(LimboError::RowLockConflict)),
+        "expected RowLockConflict, got {result:?}"
+    );
+}
+
+/// The ids of the child rows whose parent row does not exist.
+fn orphans(db: &MvccTestDbNoConn) -> Vec<i64> {
+    let conn = connect(db);
+    let mut stmt = conn
+        .prepare(
+            "SELECT id FROM child WHERE \
+             (parent_id IS NOT NULL AND parent_id NOT IN (SELECT id FROM parent)) \
+             OR (parent_code IS NOT NULL AND parent_code NOT IN (SELECT code FROM parent)) \
+             ORDER BY id",
+        )
+        .unwrap();
+    let mut ids = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        ids.push(row.get_values().next().unwrap().as_int().unwrap());
+        Ok(())
+    })
+    .unwrap();
+    ids
+}
+
+fn count(db: &MvccTestDbNoConn, sql: &str) -> i64 {
+    let conn = connect(db);
+    let mut stmt = conn.prepare(sql).unwrap();
+    let mut value = None;
+    stmt.run_with_row_callback(|row| {
+        value = row.get_values().next().unwrap().as_int();
+        Ok(())
+    })
+    .unwrap();
+    value.unwrap()
+}
+
+#[test]
+fn child_insert_fails_when_a_concurrent_transaction_deleted_the_parent() {
+    let db = parents_and_children("");
+    let child_writer = begin(&db);
+    connect(&db)
+        .execute("DELETE FROM parent WHERE id = 2")
+        .unwrap();
+
+    // The snapshot of the child writer still has parent 2.
+    assert_row_lock_conflict(child_writer.execute("INSERT INTO child VALUES (20, 2, NULL)"));
+    assert_eq!(orphans(&db), Vec::<i64>::new());
+}
+
+#[test]
+fn parent_delete_fails_when_a_concurrent_transaction_inserted_a_child() {
+    let db = parents_and_children("");
+    let parent_deleter = begin(&db);
+    connect(&db)
+        .execute("INSERT INTO child VALUES (20, 2, NULL)")
+        .unwrap();
+
+    // The snapshot of the parent deleter has no child of parent 2.
+    parent_deleter
+        .execute("DELETE FROM parent WHERE id = 2")
+        .unwrap();
+    assert_row_lock_conflict(parent_deleter.execute("COMMIT"));
+    assert_eq!(orphans(&db), Vec::<i64>::new());
+    assert_eq!(count(&db, "SELECT count(*) FROM parent WHERE id = 2"), 1);
+}
+
+#[test]
+fn second_commit_fails_when_both_transactions_are_open() {
+    for child_commits_first in [true, false] {
+        let db = parents_and_children("");
+        let child_writer = begin(&db);
+        let parent_deleter = begin(&db);
+        child_writer
+            .execute("INSERT INTO child VALUES (20, 2, NULL)")
+            .unwrap();
+        parent_deleter
+            .execute("DELETE FROM parent WHERE id = 2")
+            .unwrap();
+
+        let (first, second) = if child_commits_first {
+            (&child_writer, &parent_deleter)
+        } else {
+            (&parent_deleter, &child_writer)
+        };
+        first.execute("COMMIT").unwrap();
+        assert_row_lock_conflict(second.execute("COMMIT"));
+        assert_eq!(
+            orphans(&db),
+            Vec::<i64>::new(),
+            "child commits first: {child_commits_first}"
+        );
+    }
+}
+
+#[test]
+fn cascading_parent_delete_fails_when_a_concurrent_transaction_inserted_a_child() {
+    let db = parents_and_children("ON DELETE CASCADE");
+    let parent_deleter = begin(&db);
+    connect(&db)
+        .execute("INSERT INTO child VALUES (20, 2, NULL)")
+        .unwrap();
+
+    // The cascade does not see child 20, so without the lock it would stay.
+    parent_deleter
+        .execute("DELETE FROM parent WHERE id = 2")
+        .unwrap();
+    assert_row_lock_conflict(parent_deleter.execute("COMMIT"));
+    assert_eq!(orphans(&db), Vec::<i64>::new());
+    assert_eq!(count(&db, "SELECT count(*) FROM child WHERE id = 20"), 1);
+}
+
+#[test]
+fn cascading_delete_of_every_parent_fails_when_a_concurrent_transaction_inserted_a_child() {
+    let db = parents_and_children("ON DELETE CASCADE");
+    let parent_deleter = begin(&db);
+    connect(&db)
+        .execute("INSERT INTO child VALUES (20, 2, NULL)")
+        .unwrap();
+
+    parent_deleter.execute("DELETE FROM child").unwrap();
+    parent_deleter.execute("DELETE FROM parent").unwrap();
+    assert_row_lock_conflict(parent_deleter.execute("COMMIT"));
+    assert_eq!(orphans(&db), Vec::<i64>::new());
+}
+
+#[test]
+fn parent_rowid_change_fails_when_a_concurrent_transaction_inserted_a_child() {
+    let db = parents_and_children("");
+    let key_changer = begin(&db);
+    connect(&db)
+        .execute("INSERT INTO child VALUES (20, 2, NULL)")
+        .unwrap();
+
+    key_changer
+        .execute("UPDATE parent SET id = 3 WHERE id = 2")
+        .unwrap();
+    assert_row_lock_conflict(key_changer.execute("COMMIT"));
+    assert_eq!(orphans(&db), Vec::<i64>::new());
+}
+
+#[test]
+fn child_key_change_fails_when_a_concurrent_transaction_deleted_the_new_parent() {
+    let db = parents_and_children("");
+    let child_writer = begin(&db);
+    let parent_deleter = begin(&db);
+    child_writer
+        .execute("UPDATE child SET parent_id = 2 WHERE id = 10")
+        .unwrap();
+    parent_deleter
+        .execute("DELETE FROM parent WHERE id = 2")
+        .unwrap();
+
+    parent_deleter.execute("COMMIT").unwrap();
+    assert_row_lock_conflict(child_writer.execute("COMMIT"));
+    assert_eq!(orphans(&db), Vec::<i64>::new());
+}
+
+#[test]
+fn parent_key_change_fails_when_a_concurrent_transaction_inserted_a_child() {
+    let db = parents_and_children("");
+    let key_changer = begin(&db);
+    connect(&db)
+        .execute("INSERT INTO child VALUES (20, NULL, 'b')")
+        .unwrap();
+
+    key_changer
+        .execute("UPDATE parent SET code = 'c' WHERE id = 2")
+        .unwrap();
+    assert_row_lock_conflict(key_changer.execute("COMMIT"));
+    assert_eq!(orphans(&db), Vec::<i64>::new());
+}
+
+#[test]
+fn child_insert_by_unique_key_fails_when_a_concurrent_transaction_deleted_the_parent() {
+    let db = parents_and_children("");
+    let child_writer = begin(&db);
+    connect(&db)
+        .execute("DELETE FROM parent WHERE id = 2")
+        .unwrap();
+
+    assert_row_lock_conflict(child_writer.execute("INSERT INTO child VALUES (20, NULL, 'b')"));
+    assert_eq!(orphans(&db), Vec::<i64>::new());
+}
+
+#[test]
+fn parent_update_that_keeps_the_key_does_not_conflict_with_a_child_insert() {
+    let db = parents_and_children("");
+    let child_writer = begin(&db);
+    child_writer
+        .execute("INSERT INTO child VALUES (20, 2, 'b')")
+        .unwrap();
+    connect(&db)
+        .execute("UPDATE parent SET name = 'zwei' WHERE id = 2")
+        .unwrap();
+
+    child_writer.execute("COMMIT").unwrap();
+    assert_eq!(count(&db, "SELECT count(*) FROM child WHERE id = 20"), 1);
+}
+
+#[test]
+fn child_inserts_of_the_same_parent_do_not_conflict() {
+    let db = parents_and_children("");
+    let first = begin(&db);
+    let second = begin(&db);
+    first
+        .execute("INSERT INTO child VALUES (20, 2, 'b')")
+        .unwrap();
+    second
+        .execute("INSERT INTO child VALUES (21, 2, 'b')")
+        .unwrap();
+
+    first.execute("COMMIT").unwrap();
+    second.execute("COMMIT").unwrap();
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM child WHERE parent_id = 2"),
+        2
+    );
+}
+
+#[test]
+fn rows_that_the_transaction_wrote_are_not_locked() {
+    let db = parents_and_children("");
+    // An older snapshot keeps every lock that a later commit leaves.
+    let _older = begin(&db);
+    let store = db.get_mvcc_store();
+    let locked_before = store.debug_gc_snapshot().locked_rows;
+
+    let writer = connect(&db);
+    writer.execute("BEGIN CONCURRENT").unwrap();
+    writer
+        .execute("INSERT INTO parent VALUES (3, 'c', 'three')")
+        .unwrap();
+    writer
+        .execute("INSERT INTO child VALUES (30, 3, 'c'), (31, 3, 'c')")
+        .unwrap();
+    writer.execute("COMMIT").unwrap();
+
+    assert_eq!(store.debug_gc_snapshot().locked_rows, locked_before);
+}
+
+#[test]
+fn child_insert_under_a_parent_that_the_transaction_updated_conflicts_with_an_older_parent_delete()
+{
+    let db = parents_and_children("");
+    let parent_deleter = begin(&db);
+    // The child insert takes no lock on parent 2, which its own UPDATE wrote.
+    let child_writer = connect(&db);
+    child_writer.execute("BEGIN CONCURRENT").unwrap();
+    child_writer
+        .execute("UPDATE parent SET name = 'zwei' WHERE id = 2")
+        .unwrap();
+    child_writer
+        .execute("INSERT INTO child VALUES (20, 2, NULL)")
+        .unwrap();
+    child_writer.execute("COMMIT").unwrap();
+
+    let result = parent_deleter
+        .execute("DELETE FROM parent WHERE id = 2")
+        .and_then(|()| parent_deleter.execute("COMMIT"));
+    assert!(
+        matches!(result, Err(LimboError::WriteWriteConflict)),
+        "expected WriteWriteConflict, got {result:?}"
+    );
+    assert_eq!(orphans(&db), Vec::<i64>::new());
+}
+
+#[test]
+fn rolled_back_child_insert_does_not_block_a_parent_delete() {
+    let db = parents_and_children("");
+    let child_writer = begin(&db);
+    let parent_deleter = begin(&db);
+    child_writer
+        .execute("INSERT INTO child VALUES (20, 2, NULL)")
+        .unwrap();
+    child_writer.execute("ROLLBACK").unwrap();
+
+    parent_deleter
+        .execute("DELETE FROM parent WHERE id = 2")
+        .unwrap();
+    parent_deleter.execute("COMMIT").unwrap();
+    assert_eq!(count(&db, "SELECT count(*) FROM parent WHERE id = 2"), 0);
+}
+
+#[test]
+fn failed_child_insert_statement_does_not_block_a_parent_delete() {
+    let db = parents_and_children("");
+    let parent_deleter = begin(&db);
+    let child_writer = begin(&db);
+    // A write that stays, so that the commit of `child_writer` is not
+    // read-only and keeps its locks.
+    child_writer
+        .execute("INSERT INTO child VALUES (30, 1, NULL)")
+        .unwrap();
+    // The second row fails the primary key, so the statement takes back the
+    // first row and its lock on parent 2.
+    assert!(child_writer
+        .execute("INSERT INTO child VALUES (20, 2, NULL), (10, 1, NULL)")
+        .is_err());
+    child_writer.execute("COMMIT").unwrap();
+
+    parent_deleter
+        .execute("DELETE FROM parent WHERE id = 2")
+        .unwrap();
+    parent_deleter.execute("COMMIT").unwrap();
+    assert_eq!(orphans(&db), Vec::<i64>::new());
+}
+
+#[test]
+fn rollback_to_a_savepoint_releases_only_the_locks_taken_after_it() {
+    let db = parents_and_children("ON DELETE CASCADE");
+    let deleter_of_1 = begin(&db);
+    let deleter_of_2 = begin(&db);
+    let child_writer = begin(&db);
+    child_writer
+        .execute("INSERT INTO child VALUES (20, 1, NULL)")
+        .unwrap();
+    child_writer.execute("SAVEPOINT s").unwrap();
+    child_writer
+        .execute("INSERT INTO child VALUES (21, 2, NULL)")
+        .unwrap();
+    child_writer.execute("ROLLBACK TO s").unwrap();
+    // ROLLBACK TO keeps the savepoint, so this round rolls back to the
+    // savepoint that the first round put back.
+    child_writer
+        .execute("INSERT INTO child VALUES (22, 2, NULL)")
+        .unwrap();
+    child_writer.execute("ROLLBACK TO s").unwrap();
+    child_writer.execute("COMMIT").unwrap();
+
+    deleter_of_2
+        .execute("DELETE FROM parent WHERE id = 2")
+        .unwrap();
+    deleter_of_2.execute("COMMIT").unwrap();
+    deleter_of_1
+        .execute("DELETE FROM parent WHERE id = 1")
+        .unwrap();
+    assert_row_lock_conflict(deleter_of_1.execute("COMMIT"));
+    assert_eq!(orphans(&db), Vec::<i64>::new());
+}
+
+#[test]
+fn parent_update_that_keeps_the_key_does_not_conflict_with_a_committed_child_insert() {
+    let db = parents_and_children("");
+    let updater = begin(&db);
+    connect(&db)
+        .execute("INSERT INTO child VALUES (20, 2, 'b')")
+        .unwrap();
+
+    updater
+        .execute("UPDATE parent SET name = 'zwei' WHERE id = 2")
+        .unwrap();
+    updater.execute("COMMIT").unwrap();
+    assert_eq!(count(&db, "SELECT count(*) FROM child WHERE id = 20"), 1);
+}
+
+#[test]
+fn parent_delete_after_the_child_writer_and_its_contemporaries_ended_checks_the_child_itself() {
+    let db = parents_and_children("");
+    connect(&db)
+        .execute("INSERT INTO child VALUES (20, 2, NULL)")
+        .unwrap();
+
+    // A transaction that began after the child commit sees the child, so it
+    // gets the foreign key error and not a lock conflict.
+    let result = connect(&db).execute("DELETE FROM parent WHERE id = 2");
+    assert!(
+        matches!(
+            result,
+            Err(LimboError::ForeignKeyConstraint(_) | LimboError::ConstraintViolation(_))
+        ),
+        "expected a foreign key error, got {result:?}"
+    );
+    let conn = connect(&db);
+    conn.execute("DELETE FROM child WHERE id = 20").unwrap();
+    conn.execute("DELETE FROM parent WHERE id = 2").unwrap();
+}
+
+#[test]
+fn locks_on_parents_in_the_btree_conflict_like_locks_on_new_parents() {
+    // A child row of the rowid key, then one of the unique key alone, so that
+    // each kind of lock is the only one that can catch the conflict.
+    for (child_of_deleted_parent, child_of_kept_parent) in [
+        ("(20, 2, NULL)", "(21, 1, NULL)"),
+        ("(20, NULL, 'b')", "(21, NULL, 'a')"),
+    ] {
+        let db = parents_and_children("");
+        connect(&db)
+            .execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+
+        let child_writer = begin(&db);
+        connect(&db)
+            .execute("DELETE FROM parent WHERE id = 2")
+            .unwrap();
+        assert_row_lock_conflict(child_writer.execute(format!(
+            "INSERT INTO child VALUES {child_of_deleted_parent}"
+        )));
+
+        let parent_deleter = begin(&db);
+        connect(&db)
+            .execute(format!("INSERT INTO child VALUES {child_of_kept_parent}"))
+            .unwrap();
+        parent_deleter
+            .execute("DELETE FROM child WHERE id = 10")
+            .unwrap();
+        parent_deleter
+            .execute("DELETE FROM parent WHERE id = 1")
+            .unwrap();
+        assert_row_lock_conflict(parent_deleter.execute("COMMIT"));
+        assert_eq!(
+            orphans(&db),
+            Vec::<i64>::new(),
+            "child of the kept parent: {child_of_kept_parent}"
+        );
+    }
+}
+
+#[test]
+fn garbage_collection_keeps_a_lock_until_every_older_snapshot_ended() {
+    let db = parents_and_children("");
+    let older = begin(&db);
+    connect(&db)
+        .execute("INSERT INTO child VALUES (20, 2, NULL)")
+        .unwrap();
+    let store = db.get_mvcc_store();
+
+    // `older` cannot see child 20, so the lock on parent 2 must stay. The locks
+    // of the setup are older than every snapshot, so they go.
+    store.drop_unused_row_versions();
+    assert_eq!(store.debug_gc_snapshot().locked_rows, 1);
+
+    older.execute("COMMIT").unwrap();
+    store.drop_unused_row_versions();
+    assert_eq!(store.debug_gc_snapshot().locked_rows, 0);
+}
+
+#[test]
+fn of_two_preparing_transactions_the_one_with_the_later_commit_timestamp_fails() {
+    for child_prepares_first in [true, false] {
+        let db = parents_and_children("");
+        let child_writer = begin(&db);
+        let parent_deleter = begin(&db);
+        child_writer
+            .execute("INSERT INTO child VALUES (20, 2, NULL)")
+            .unwrap();
+        parent_deleter
+            .execute("DELETE FROM parent WHERE id = 2")
+            .unwrap();
+        let (first, second) = if child_prepares_first {
+            (&child_writer, &parent_deleter)
+        } else {
+            (&parent_deleter, &child_writer)
+        };
+
+        // The first transaction gets its commit timestamp and stops before
+        // its checks, so both are preparing when the second one checks.
+        first.set_yield_injector(Some(FixedYieldInjector::new([
+            CommitYieldPoint::CommitValidation.point(),
+        ])));
+        let mut first_commit = first.prepare("COMMIT").unwrap();
+        assert!(matches!(first_commit.step().unwrap(), StepResult::Yield));
+
+        assert_row_lock_conflict(second.execute("COMMIT"));
+        step_until_done(&mut first_commit).unwrap();
+        drop(first_commit);
+        first.set_yield_injector(None);
+        assert_eq!(
+            orphans(&db),
+            Vec::<i64>::new(),
+            "child prepares first: {child_prepares_first}"
+        );
+    }
+}
+
+#[test]
+fn cascading_parent_delete_after_preparing_child_insert_commits_without_conflict() {
+    let db = parents_and_children("ON DELETE CASCADE");
+    let child_writer = begin(&db);
+    child_writer
+        .execute("INSERT INTO child VALUES (20, 2, NULL)")
+        .unwrap();
+
+    // Pause the child writer in Preparing(end_ts) before it validates or
+    // rewrites its row locks to its commit timestamp.
+    child_writer.set_yield_injector(Some(FixedYieldInjector::new([
+        CommitYieldPoint::CommitValidation.point(),
+    ])));
+    let mut child_commit = child_writer.prepare("COMMIT").unwrap();
+    assert!(matches!(child_commit.step().unwrap(), StepResult::Yield));
+
+    // A deleter that begins after the child writer's commit timestamp
+    // speculatively sees child 20, cascades its delete, and registers a commit
+    // dependency on the child writer. Its validation must not report a spurious
+    // row lock conflict against the preparing child writer.
+    let parent_deleter = begin(&db);
+    parent_deleter
+        .execute("DELETE FROM parent WHERE id = 2")
+        .unwrap();
+    let mut parent_commit = parent_deleter.prepare("COMMIT").unwrap();
+    let step = parent_commit.step();
+    assert!(
+        matches!(step, Ok(StepResult::Yield)),
+        "parent deleter should wait for its commit dependency instead of conflicting, got {step:?}"
+    );
+
+    step_until_done(&mut child_commit).unwrap();
+    drop(child_commit);
+    child_writer.set_yield_injector(None);
+
+    step_until_done(&mut parent_commit).unwrap();
+    drop(parent_commit);
+    assert_eq!(orphans(&db), Vec::<i64>::new());
+    assert_eq!(count(&db, "SELECT count(*) FROM parent WHERE id = 2"), 0);
+    assert_eq!(count(&db, "SELECT count(*) FROM child WHERE id = 20"), 0);
+}

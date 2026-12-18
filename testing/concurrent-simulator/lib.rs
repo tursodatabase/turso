@@ -574,6 +574,10 @@ pub struct Stats {
     pub checkpoint_probes: usize,
     /// Completed comparisons between the access paths of `scan_sim`
     pub scan_checks: usize,
+    /// Completed checks for child rows without a parent row
+    pub fk_checks: usize,
+    /// Statements and commits that failed with `RowLockConflict`
+    pub row_lock_conflicts: usize,
 }
 
 /// Result of a single simulation step.
@@ -1132,6 +1136,7 @@ impl Whopper {
                 Err(turso_core::LimboError::Busy
                     | turso_core::LimboError::BusySnapshot
                     | turso_core::LimboError::WriteWriteConflict
+                    | turso_core::LimboError::RowLockConflict
                     | turso_core::LimboError::CommitDependencyAborted
                     | turso_core::LimboError::OutOfMemory)
             ) && ctx.fiber.connection.get_auto_commit()
@@ -1747,6 +1752,8 @@ impl Whopper {
                     ),
                 )
                 .map_err(|e| anyhow::anyhow!("Failed to create fiber connection {}: {}", i, e))?;
+            // The foreign key workload needs enforced foreign keys. No other table has one.
+            conn.set_foreign_keys_enabled(true);
             self.context.fibers.push(SimulatorFiber {
                 connection: conn,
                 yield_injector: Arc::new(SimulatorYieldInjector::new(fiber_yield_seed(
