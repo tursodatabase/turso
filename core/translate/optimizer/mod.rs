@@ -90,13 +90,13 @@ pub(crate) mod constraints;
 pub(crate) mod cost;
 mod cost_params;
 pub(crate) mod join;
-pub(crate) mod lift_common_subexpressions;
+mod lift_common_subexpressions;
 pub(crate) mod multi_index;
 pub(crate) mod order;
 pub(crate) mod unnest;
 
 #[derive(Debug, Default)]
-pub(crate) struct AvailableIndexes {
+pub(super) struct AvailableIndexes {
     indexes_by_table_id: HashMap<TableInternalId, VecDeque<Arc<Index>>>,
 }
 
@@ -133,14 +133,14 @@ impl AvailableIndexes {
             && table.btree().is_none_or(|btree| btree.has_rowid)
     }
 
-    pub(crate) fn indexes_for_table(
+    pub(super) fn indexes_for_table(
         &self,
         table_id: TableInternalId,
     ) -> Option<&VecDeque<Arc<Index>>> {
         self.indexes_by_table_id.get(&table_id)
     }
 
-    pub(crate) fn btree_indexes_for_column(
+    fn btree_indexes_for_column(
         &self,
         table_id: TableInternalId,
         column_pos: usize,
@@ -171,7 +171,7 @@ impl AvailableIndexes {
     }
 
     #[cfg(test)]
-    pub(crate) fn insert_for_table_name(
+    fn insert_for_table_name(
         &mut self,
         joined_tables: &[JoinedTable],
         table_name: &str,
@@ -186,7 +186,7 @@ impl AvailableIndexes {
     }
 
     #[cfg(test)]
-    pub(crate) fn push_front_for_table_name(
+    fn push_front_for_table_name(
         &mut self,
         joined_tables: &[JoinedTable],
         table_name: &str,
@@ -210,24 +210,24 @@ impl AvailableIndexes {
 #[derive(Debug, Clone)]
 pub struct IndexMethodCandidate {
     /// Index of the table in the joined_tables list
-    pub table_idx: usize,
+    table_idx: usize,
     /// The index that defines this index method
     pub index: Arc<Index>,
     /// Pattern index from the index method definition that matched
-    pub pattern_idx: usize,
+    pattern_idx: usize,
     /// Arguments captured from pattern matching
-    pub arguments: Vec<ast::Expr>,
+    arguments: Vec<ast::Expr>,
     /// Mapping from synthetic column IDs to pattern column IDs for covered columns
-    pub covered_columns: HashMap<usize, usize>,
+    covered_columns: HashMap<usize, usize>,
     /// Index in WHERE clause that was covered by this pattern (if any)
-    pub where_covered: Option<usize>,
+    where_covered: Option<usize>,
     /// Cost estimate from the index method
-    pub cost_estimate: Option<IndexMethodCostEstimate>,
+    cost_estimate: Option<IndexMethodCostEstimate>,
 }
 
 impl IndexMethodCandidate {
     /// Build the IndexMethodQuery operation from this candidate
-    pub fn to_query(&self) -> IndexMethodQuery {
+    fn to_query(&self) -> IndexMethodQuery {
         IndexMethodQuery {
             index: self.index.clone(),
             pattern_idx: self.pattern_idx,
@@ -256,7 +256,7 @@ struct IndexMethodPatternMatch {
     pattern_columns: Vec<ast::ResultColumn>,
 }
 
-pub(crate) fn plan_index_method_predicate<'a>(
+pub(super) fn plan_index_method_predicate<'a>(
     term: &WhereTerm,
     table_references: &'a TableReferences,
     resolver: &Resolver,
@@ -304,7 +304,7 @@ pub(crate) fn plan_index_method_predicate<'a>(
 
 /// Whether a table of `table_references` has an index that
 /// [plan_index_method_predicate] can use.
-pub(crate) fn any_table_has_index_method(
+pub(super) fn any_table_has_index_method(
     table_references: &TableReferences,
     resolver: &Resolver,
 ) -> bool {
@@ -677,7 +677,7 @@ fn collect_index_method_candidates(
 
 #[tracing::instrument(skip_all, level = tracing::Level::DEBUG)]
 #[turso_macros::trace_stack]
-pub fn optimize_plan(
+pub(crate) fn optimize_plan(
     program: &mut ProgramBuilder,
     plan: &mut Plan,
     resolver: &Resolver,
@@ -1101,7 +1101,7 @@ struct SubqueryPlanCache {
  * but having them separate makes them easier to understand
  */
 #[turso_macros::trace_stack]
-pub fn optimize_select_plan(plan: &mut SelectPlan, resolver: &Resolver) -> Result<()> {
+pub(super) fn optimize_select_plan(plan: &mut SelectPlan, resolver: &Resolver) -> Result<()> {
     let mut cache = SubqueryPlanCache::default();
     optimize_select_plan_with_cache(plan, resolver, &mut cache)
 }
@@ -1992,7 +1992,7 @@ fn update_write_set_reason(
     Ok(reason)
 }
 
-pub(crate) fn collect_subquery_ids_from_exprs<'a>(
+pub(super) fn collect_subquery_ids_from_exprs<'a>(
     exprs: impl IntoIterator<Item = &'a ast::Expr>,
 ) -> Result<BitSet<crate::ast::TableInternalId>> {
     use crate::translate::expr::walk_expr;
@@ -2042,7 +2042,7 @@ fn build_update_write_set_plan(program: &mut ProgramBuilder, plan: &mut UpdatePl
 /// `columns` for each row that `where_clause` keeps, with the rowid of
 /// `target` as the key. `skip_null_key` skips a row whose key is NULL.
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn write_set_plan(
+pub(super) fn write_set_plan(
     program: &mut ProgramBuilder,
     scratch_table_id: TableInternalId,
     columns: crate::alloc::Vec<Column>,
@@ -4311,7 +4311,7 @@ fn mark_seek_constraints_consumed(
     }
 }
 
-pub(crate) fn mark_partial_index_predicate_terms_consumed(
+pub(super) fn mark_partial_index_predicate_terms_consumed(
     index: &Index,
     table_reference: &JoinedTable,
     where_clause: &mut [WhereTerm],
@@ -4379,7 +4379,7 @@ fn eliminate_constant_conditions(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AlwaysTrueOrFalse {
+pub(super) enum AlwaysTrueOrFalse {
     AlwaysTrue,
     AlwaysFalse,
 }
@@ -4388,7 +4388,7 @@ pub enum AlwaysTrueOrFalse {
   Helper trait for expressions that can be optimized
   Implemented for ast::Expr
 */
-pub trait Optimizable {
+pub(super) trait Optimizable {
     // if the expression is a constant expression that, when evaluated as a condition, is always true or false
     // return a [ConstantPredicate].
     fn check_always_true_or_false(&self) -> Result<Option<AlwaysTrueOrFalse>>;
@@ -4942,7 +4942,7 @@ fn autoindex_prefilter(
 }
 
 /// Build a [SeekDef] for a given list of [Constraint]s
-pub fn build_seek_def_from_constraints(
+fn build_seek_def_from_constraints(
     constraints: &[Constraint],
     constraint_refs: &[RangeConstraintRef],
     iter_dir: IterationDirection,
