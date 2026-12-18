@@ -1166,27 +1166,66 @@ fn optimize_correlated_select_plan(
     // TODO: Let join search run a correlated subquery as soon as all columns
     // that it needs are ready. It can then compare that step with the added
     // join tables in one search. Until then, both forms need their own search.
-    let Some(mut rewritten) = unnested_select_plan_form(plan, resolver)? else {
-        return optimize_select_plan_form(plan, resolver, cache);
-    };
+
+    // Planning changes the query, so copy it for the rewrite first.
+    let unplanned = Box::new(plan.clone());
 
     #[cfg(feature = "simulator")]
     if resolver.subquery_unnesting_mode() == crate::SubqueryUnnestingMode::Forced {
+        let Some(mut rewritten) = unnested_select_plan_form(unplanned, resolver, &[])? else {
+            return optimize_select_plan_form(plan, resolver, cache);
+        };
         let rewritten_table_plan =
             find_select_plan_form(&mut rewritten, resolver, cache, false, None)?;
         if !rewritten_form_is_emittable(&rewritten) {
             return optimize_select_plan_form(plan, resolver, cache);
         }
         std::mem::swap(plan, &mut rewritten);
-        apply_select_table_plan(plan, rewritten_table_plan, resolver)?;
-        return Ok(());
+        return apply_select_table_plan(plan, rewritten_table_plan, resolver);
     }
 
+    if unnest::may_skip_aggregate_rewrites(plan, resolver) {
+        // The subqueries whose aggregate rewrites are skipped are known only
+        // after `plan` is planned.
+        let original_table_plan = find_select_plan_form(plan, resolver, cache, true, None)?;
+        let skip_aggregate_rewrites = unnest::subqueries_without_aggregate_rewrite(plan, resolver)?;
+        let Some(rewritten) =
+            unnested_select_plan_form(unplanned, resolver, &skip_aggregate_rewrites)?
+        else {
+            return apply_select_table_plan(plan, original_table_plan, resolver);
+        };
+        return keep_cheaper_select_plan_form(
+            plan,
+            original_table_plan,
+            rewritten,
+            resolver,
+            cache,
+        );
+    }
+
+    // Rewrite first: a query that no rewrite applies to is then planned
+    // without saving the plans of its subqueries for the comparison.
+    let Some(rewritten) = unnested_select_plan_form(unplanned, resolver, &[])? else {
+        return optimize_select_plan_form(plan, resolver, cache);
+    };
     let original_table_plan = find_select_plan_form(plan, resolver, cache, true, None)?;
+    keep_cheaper_select_plan_form(plan, original_table_plan, rewritten, resolver, cache)
+}
+
+/// Plans `rewritten`, the form of the query in which correlated subqueries are
+/// joins, and keeps it in `plan` when it costs no more than `plan`. `plan` is
+/// planned already, and `original_table_plan` holds its table reads.
+#[inline(never)]
+fn keep_cheaper_select_plan_form(
+    plan: &mut SelectPlan,
+    original_table_plan: Option<Box<TableAccessPlan>>,
+    mut rewritten: Box<SelectPlan>,
+    resolver: &Resolver,
+    cache: &mut SubqueryPlanCache,
+) -> Result<()> {
     // The query already returns no rows, so a cheaper form cannot be found.
     if plan.contains_constant_false_condition {
-        apply_select_table_plan(plan, original_table_plan, resolver)?;
-        return Ok(());
+        return apply_select_table_plan(plan, original_table_plan, resolver);
     }
     let cost_limit = plan.estimated_cost.map(Cost);
     let rewritten_table_plan =
@@ -1194,32 +1233,35 @@ fn optimize_correlated_select_plan(
     if use_unnested_form(plan, &rewritten) {
         // Equal work is better without one subquery call per outer row.
         std::mem::swap(plan, &mut rewritten);
-        apply_select_table_plan(plan, rewritten_table_plan, resolver)?;
+        apply_select_table_plan(plan, rewritten_table_plan, resolver)
     } else {
-        apply_select_table_plan(plan, original_table_plan, resolver)?;
+        apply_select_table_plan(plan, original_table_plan, resolver)
     }
-
-    Ok(())
 }
 
-/// Returns a copy of a query in which correlated subqueries are joins, or
-/// `None` if the rewrite does not apply.
+/// Rewrites the correlated subqueries of `unplanned`, a copy of the query made
+/// before planning, into joins. Returns `None` if no rewrite applies. The
+/// one-value subqueries in `skip_aggregate_rewrites` get no group-first or
+/// join-first rewrite.
 #[inline(never)]
 fn unnested_select_plan_form(
-    plan: &SelectPlan,
+    mut unplanned: Box<SelectPlan>,
     resolver: &Resolver,
+    skip_aggregate_rewrites: &[TableInternalId],
 ) -> Result<Option<Box<SelectPlan>>> {
-    let mut rewritten = Box::new(plan.clone());
-    if !unnest::rewrite_correlated_subqueries(&mut rewritten, resolver)? {
+    let mode = unnest::UnnestMode::Planning {
+        skip_aggregate_rewrites,
+    };
+    if !unnest::rewrite_correlated_subqueries(&mut unplanned, resolver, mode)? {
         return Ok(None);
     }
     // The join limit counts only the tables of the FROM clause, as in SQLite.
     // When the rewrite moves subquery tables into the join past that limit,
     // run the subqueries in their correlated form instead.
-    if rewritten.table_references.joined_tables().len() > TableReferences::MAX_JOINED_TABLES {
+    if unplanned.table_references.joined_tables().len() > TableReferences::MAX_JOINED_TABLES {
         return Ok(None);
     }
-    Ok(Some(rewritten))
+    Ok(Some(unplanned))
 }
 
 /// Whether the form of a query in which correlated subqueries are joins costs
@@ -1273,11 +1315,42 @@ fn distinct_is_redundant(plan: &SelectPlan, resolver: &Resolver) -> Result<bool>
     let [table] = plan.table_references.joined_tables() else {
         return Ok(false);
     };
+    exprs_hold_unique_key(
+        &plan.table_references,
+        resolver,
+        table,
+        exprs,
+        NullKeys::AreDuplicates,
+    )
+}
+
+/// How rows whose key holds NULL compare with each other.
+#[derive(Clone, Copy)]
+enum NullKeys {
+    /// They are duplicates, as for DISTINCT. A unique index can hold many NULL
+    /// keys, so each key column must be NOT NULL.
+    AreDuplicates,
+    /// They match nothing, as for `=`. A key column can hold NULL.
+    MatchNothing,
+}
+
+/// Return whether the values of `exprs` identify at most one row of `table`:
+/// an expression is the rowid of `table`, or the expressions hold every column
+/// of a unique index of `table` that has no WHERE clause, each in the
+/// collation of that index column. Expressions that are not columns of `table`
+/// do not count.
+fn exprs_hold_unique_key<'e>(
+    table_references: &TableReferences,
+    resolver: &Resolver,
+    table: &JoinedTable,
+    exprs: impl IntoIterator<Item = &'e ast::Expr>,
+    nulls: NullKeys,
+) -> Result<bool> {
     let Some(btree) = table.btree() else {
         return Ok(false);
     };
-    let ctx = ExprContext::new(Some(&plan.table_references), resolver);
-    let mut selected = Vec::new();
+    let ctx = ExprContext::new(Some(table_references), resolver);
+    let mut columns = Vec::new();
     for expr in exprs {
         match expr {
             ast::Expr::RowId {
@@ -1293,7 +1366,7 @@ fn distinct_is_redundant(plan: &SelectPlan, resolver: &Resolver) -> Result<bool>
                 if *is_rowid_alias {
                     return Ok(true);
                 }
-                selected.push((*column, ctx.expr_collation(expr)?));
+                columns.push((*column, ctx.expr_collation(expr)?));
             }
             _ => {}
         }
@@ -1305,9 +1378,16 @@ fn distinct_is_redundant(plan: &SelectPlan, resolver: &Resolver) -> Result<bool>
                 index.unique
                     && index.where_clause.is_none()
                     && index.columns.iter().all(|ic| {
-                        ic.expr.is_none()
-                            && btree.columns()[ic.pos_in_table].notnull()
-                            && selected.iter().any(|(pos, collation)| {
+                        // An expression column has no position in the table.
+                        if ic.expr.is_some() {
+                            return false;
+                        }
+                        let null_keys_are_harmless = match nulls {
+                            NullKeys::AreDuplicates => btree.columns()[ic.pos_in_table].notnull(),
+                            NullKeys::MatchNothing => true,
+                        };
+                        null_keys_are_harmless
+                            && columns.iter().any(|(pos, collation)| {
                                 *pos == ic.pos_in_table && *collation == ic.collation
                             })
                     })
@@ -2381,22 +2461,10 @@ fn base_row_estimate(
     params: &cost_params::CostModelParams,
 ) -> RowCountEstimate {
     match &table.table {
-        Table::BTree(btree) => {
-            if let Some(stats) = schema
-                .analyze_stats
-                .table_stats(table.namespace.id, btree.name.as_str())
-            {
-                if let Some(rows) = stats.row_count.or_else(|| {
-                    stats
-                        .index_stats
-                        .values()
-                        .find_map(|idx_stat| idx_stat.total_rows)
-                }) {
-                    return RowCountEstimate::AnalyzeStats(rows as f64);
-                }
-            }
-            RowCountEstimate::hardcoded_fallback(params)
-        }
+        Table::BTree(_) => analyze_row_count(schema, table).map_or_else(
+            || RowCountEstimate::hardcoded_fallback(params),
+            RowCountEstimate::AnalyzeStats,
+        ),
         Table::FromClauseSubquery(subquery) => match subquery.plan.as_ref() {
             Plan::Select(plan) => {
                 if let Some(rows) = plan.estimated_output_rows {
@@ -2438,6 +2506,25 @@ fn base_row_estimate(
         },
         _ => RowCountEstimate::hardcoded_fallback(params),
     }
+}
+
+/// Return the row count that ANALYZE stored for a B-tree table, if any.
+fn analyze_row_count(schema: &Schema, table: &JoinedTable) -> Option<f64> {
+    let Table::BTree(btree) = &table.table else {
+        return None;
+    };
+    let stats = schema
+        .analyze_stats
+        .table_stats(table.namespace.id, btree.name.as_str())?;
+    stats
+        .row_count
+        .or_else(|| {
+            stats
+                .index_stats
+                .values()
+                .find_map(|idx_stat| idx_stat.total_rows)
+        })
+        .map(|rows| rows as f64)
 }
 
 /// Read a group count from ANALYZE for a simple list of table columns.

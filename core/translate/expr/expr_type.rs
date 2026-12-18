@@ -305,6 +305,13 @@ impl<'a> TypeEnv<'a> {
         }
     }
 
+    pub(super) fn syms(&self) -> &SymbolTable {
+        match self {
+            Self::Statement { resolver, .. } => resolver.catalog.symbol_table,
+            Self::Table { syms, .. } => syms,
+        }
+    }
+
     /// The function a custom type's operator calls.
     pub(crate) fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
         match self {
