@@ -175,7 +175,7 @@ pub(crate) fn rewrite_correlated_subqueries(
 ) -> Result<bool> {
     if resolver.typing.is_typed() {
         // FIXME(pg-opfamily): the rewrite reads only SQLite comparisons. A typed column equality
-        // needs one operator family (DialectTyper::family_operator).
+        // needs an operator family lookup, and no hook gives one yet.
         return Ok(false);
     }
     if plan.table_references.has_right_or_full_join() {

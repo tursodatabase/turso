@@ -186,25 +186,6 @@ impl Typer {
             .filter(|amop| amop.amopmethod == BTREE_AM_OID)
     }
 
-    /// Port of `get_opfamily_member`.
-    pub(crate) fn family_operator(
-        &self,
-        family: OperatorFamily,
-        left: TypeId,
-        right: TypeId,
-        strategy: Strategy,
-    ) -> Option<OperatorId> {
-        let strategy = match strategy {
-            Strategy::Less => BT_LESS_STRATEGY,
-            Strategy::LessEqual => BT_LESS_EQUAL_STRATEGY,
-            Strategy::Equal => BT_EQUAL_STRATEGY,
-            Strategy::GreaterEqual => BT_GREATER_EQUAL_STRATEGY,
-            Strategy::Greater => BT_GREATER_STRATEGY,
-        };
-        let operator = self.get_opfamily_member(family.0, left.0, right.0, strategy);
-        oid_is_valid(operator).then_some(OperatorId(operator))
-    }
-
     /// The btree comparison function of `family` for `left` and `right`, if any.
     pub(crate) fn family_compare(
         &self,

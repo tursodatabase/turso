@@ -707,6 +707,39 @@ impl FkCount {
     }
 }
 
+/// The counter that an `FkCounter` or `FkIfZero` instruction uses. The
+/// statement chooses it from the kind of the key and from `PRAGMA
+/// defer_foreign_keys` when it is prepared, and a change of the pragma
+/// prepares the statement again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FkCounterKind {
+    /// The counter of the statement, for an immediate key while the pragma is
+    /// OFF. The end of the statement fails while it is above zero.
+    Statement,
+    /// A counter of the transaction. COMMIT fails while the sum of the two
+    /// counters of the transaction is above zero.
+    Transaction(DeferredFkCounter),
+}
+
+/// A foreign key counter of the transaction.
+///
+/// A decrement changes only the counter of its key, and its guard reads only
+/// that counter. So a repair of one kind of key cannot take back a violation
+/// of the other kind. SQLite (3.54) counts all violations in its second
+/// counter while the pragma is ON, so in SQLite a statement that removes a
+/// row that no statement counted can take back the count of a deferred key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferredFkCounter {
+    /// For DEFERRABLE INITIALLY DEFERRED keys, also while the pragma is ON.
+    /// SQLite's `nDeferredCons`.
+    DeferredKeys,
+    /// For immediate keys whose check `PRAGMA defer_foreign_keys` defers to
+    /// COMMIT. SQLite calls these deferred immediate constraints
+    /// (`nDeferredImmCons`), but SQLite also counts deferred keys there while
+    /// the pragma is ON.
+    ImmediateKeys,
+}
+
 // The opcodes the dispatch loop matches directly come first.
 #[repr(u8)]
 #[derive(Description, Debug, Clone, EnumDiscriminants)]
@@ -2357,22 +2390,22 @@ pub enum Insn {
         detail: Box<crate::translate::eqp::EqpDetail>, // P4: structured plan that `Display`s to the detail text
     },
     // Add one to a foreign key counter, or take one back (P1 is +1 or -1).
-    // If P2 is non-zero, the database counter changes (deferred foreign keys).
-    // Otherwise the statement counter changes (immediate foreign keys).
+    // P2 names the counter: 0 is the statement counter, 1 is the counter of
+    // deferred keys and 2 is the counter of immediate keys that `PRAGMA
+    // defer_foreign_keys` defers.
     FkCounter {
         count: FkCount,
-        deferred: bool,
+        counter: FkCounterKind,
     },
-    // This opcode tests if a foreign key constraint-counter is currently zero. If so, jump to instruction P2. Otherwise, fall through to the next instruction.
-    // If P1 is non-zero, then the jump is taken if the database constraint-counter is zero (the one that counts deferred constraint violations).
-    // If P1 is zero, the jump is taken if the statement constraint-counter is zero (immediate foreign key constraint violations).
+    // Jump to P1 if the foreign key counter that P2 names (as for FkCounter)
+    // is zero. Otherwise, fall through to the next instruction.
     FkIfZero {
-        deferred: bool,
+        counter: FkCounterKind,
         target_pc: BranchOffset,
     },
     // Check if there are any unresolved foreign key constraint violations.
     // If P1 is zero, check the statement constraint-counter (immediate FK violations).
-    // If P1 is non-zero, check the database constraint-counter (deferred FK violations).
+    // If P1 is non-zero, check the counters of the transaction (deferred FK violations).
     // If violations exist, throw SQLITE_CONSTRAINT_FOREIGNKEY.
     FkCheck {
         deferred: bool,

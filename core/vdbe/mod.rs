@@ -107,7 +107,7 @@ use std::{
     num::NonZero,
     ops::Deref,
     sync::{
-        atomic::{AtomicI64, AtomicIsize, Ordering},
+        atomic::{AtomicI64, Ordering},
         Arc,
     },
     task::Waker,
@@ -1300,10 +1300,10 @@ pub struct ProgramState {
     /// None until the first bloom filter is made, because most programs have
     /// none.
     bloom_filters: Option<Box<FxHashMap<usize, BloomFilter>>>,
-    /// Number of deferred foreign key violations when the statement started.
-    /// When a statement subtransaction rolls back, the connection's deferred foreign key violations counter
-    /// is reset to this value.
-    fk_deferred_violations_when_stmt_started: AtomicIsize,
+    /// The deferred foreign key violations when the statement started.
+    /// When a statement subtransaction rolls back, the connection's deferred foreign key violations
+    /// are reset to this value.
+    fk_deferred_violations_when_stmt_started: crate::connection::DeferredFkViolations,
     /// Immediate foreign key violations tracked during the active statement.
     /// If non-empty at statement end, the statement subtransaction rolls back.
     fk_violations: StmtFkViolations,
@@ -1435,7 +1435,7 @@ impl ProgramState {
             view_delta_state: ViewDeltaApplyState::NotStarted,
             populate_matviews_state: None,
             auto_txn_cleanup: TxnCleanup::None,
-            fk_deferred_violations_when_stmt_started: AtomicIsize::new(0),
+            fk_deferred_violations_when_stmt_started: Default::default(),
             fk_violations: StmtFkViolations::default(),
             rowsets: None,
             dialect_array_loops: FxHashMap::default(),
@@ -1660,7 +1660,7 @@ impl ProgramState {
         self.populate_matviews_state = None;
         self.auto_txn_cleanup = TxnCleanup::None;
         self.fk_violations.clear();
-        *self.fk_deferred_violations_when_stmt_started.get_mut() = 0;
+        self.fk_deferred_violations_when_stmt_started = Default::default();
         if let Some(rowsets) = self.rowsets.as_deref_mut() {
             rowsets.clear();
         }
@@ -2091,13 +2091,10 @@ impl ProgramState {
 
         self.has_stmt_transaction = true;
 
-        // Store the deferred foreign key violations counter at the start of the statement.
+        // Store the deferred foreign key violations at the start of the statement.
         // This is used to ensure that if an interactive transaction had deferred FK violations and a statement subtransaction rolls back,
         // the deferred FK violations are not lost.
-        self.fk_deferred_violations_when_stmt_started.store(
-            connection.fk_deferred_violations.load(Ordering::Acquire),
-            Ordering::SeqCst,
-        );
+        self.fk_deferred_violations_when_stmt_started = connection.deferred_fk_violations();
         // Reset immediate foreign key violations for this statement. If any
         // remain when the statement completes, the statement rolls back.
         self.fk_violations.clear();
@@ -2237,11 +2234,8 @@ impl ProgramState {
                 // Always restore FK violation counters on statement rollback,
                 // regardless of whether a pager savepoint was opened.
                 // Mirrors SQLite's vdbeCloseStatement (vdbeaux.c:3243-3246).
-                connection.fk_deferred_violations.store(
-                    self.fk_deferred_violations_when_stmt_started
-                        .load(Ordering::Acquire),
-                    Ordering::SeqCst,
-                );
+                connection
+                    .restore_deferred_fk_violations(self.fk_deferred_violations_when_stmt_started);
 
                 match pager_err {
                     Some(e) => Err(e),
@@ -3365,7 +3359,7 @@ impl Program {
         if connection.foreign_keys_enabled() {
             let fk_error = if let Some(err) = state.immediate_foreign_key_error() {
                 Some(err)
-            } else if can_autocommit_now && connection.get_deferred_foreign_key_violations() > 0 {
+            } else if can_autocommit_now && connection.deferred_fk_violations().total() > 0 {
                 Some(LimboError::ForeignKeyConstraint(
                     "FOREIGN KEY constraint failed".to_string(),
                 ))
@@ -4436,7 +4430,7 @@ impl Program {
                             self.rollback_current_txn(connection, pager);
                             // All deferred FK violations are undone by the
                             // full rollback.
-                            connection.clear_deferred_foreign_key_violations();
+                            connection.clear_deferred_fk_violations();
                         }
                         ErrorAction::Fail => {
                             // FAIL: Don't rollback the transaction.
