@@ -666,45 +666,25 @@ impl<'a> Resolver<'a> {
             .and_then(|scope| scope.column_type_str(column))
     }
 
-    /// Like `CatalogContext::with_database_scope`, but for callers that hold `&mut Resolver`
-    /// and need to pass it on mutably to `f` (trigger subprogram compilation
-    /// calls `translate_inner`, which takes `&mut Resolver`, once per trigger
-    /// command). `f` receives the same `&mut Resolver` back so it can keep
-    /// reborrowing it, instead of capturing it from the environment, which
-    /// would fight the mutable borrow this method itself takes.
-    pub(crate) fn with_database_scope_mut<T>(
-        &mut self,
-        namespace: NamespaceRef,
-        kind: &'static str,
-        object_name: String,
-        f: impl FnOnce(&mut Self) -> Result<T>,
-    ) -> Result<T> {
-        let previous = self
-            .catalog
-            .database_scope
-            .borrow_mut()
-            .replace(DatabaseScopeContext {
-                namespace,
-                kind,
-                object_name,
-            });
-        let result = f(self);
-        *self.catalog.database_scope.borrow_mut() = previous;
-        result
-    }
-
-    /// Restrict table resolution to the trigger's own database while `f` runs.
-    pub(crate) fn with_trigger_scope<T>(
-        &mut self,
+    /// A fork that compiles the body of the trigger `trigger_name`. It
+    /// restricts table resolution to the trigger's own database, in
+    /// `namespace`, as long as it lives.
+    pub(super) fn fork_for_trigger_body(
+        &self,
         namespace: NamespaceRef,
         trigger_name: String,
-        f: impl FnOnce(&mut Self) -> Result<T>,
-    ) -> Result<T> {
-        self.with_database_scope_mut(namespace, "trigger", trigger_name, f)
+    ) -> Resolver<'a> {
+        let fork = self.fork();
+        *fork.catalog.database_scope.borrow_mut() = Some(DatabaseScopeContext {
+            namespace,
+            kind: "trigger",
+            object_name: trigger_name,
+        });
+        fork
     }
 
     /// Restrict table resolution to the view's own database while `f` runs,
-    /// the same way `with_trigger_scope` does for triggers: a persistent
+    /// the same way `fork_for_trigger_body` does for triggers: a persistent
     /// view's unqualified table names resolve within the database the view
     /// lives in, never through a TEMP table that happens to share a source
     /// table's name, matching SQLite's view schema fixer.

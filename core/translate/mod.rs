@@ -45,6 +45,7 @@ pub(crate) mod select;
 pub(crate) mod sequence;
 pub(crate) mod stmt_journal;
 pub(crate) mod stored_names;
+mod subprogram;
 pub(crate) mod subquery;
 pub(crate) mod transaction;
 pub(crate) mod trigger;
