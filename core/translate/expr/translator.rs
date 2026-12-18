@@ -196,11 +196,9 @@ fn translate_expr_by_kind(
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
-    // No rule of the engine computes a value of a statement with a typer.
     resolver.typing.assert_no_engine_code(expr);
     match expr {
-        // The typer of the statement wrote the node, and its dialect gives
-        // the code.
+        // The typer wrote the node, and the dialect gives its code.
         ast::Expr::Typed(typed) => typed::translate_typed_node(
             program,
             referenced_tables,

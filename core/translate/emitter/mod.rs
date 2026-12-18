@@ -191,8 +191,7 @@ pub struct Resolver<'a> {
     /// Who prepared the statement being compiled: the connection's user or
     /// the engine. Every caller of [`Resolver::new`] says which.
     pub(crate) origin: StatementOrigin,
-    /// The typer of the statement. Forks share it, because they compile
-    /// parts of the same statement.
+    /// The statement's typer. Forks share it, because they compile parts of the same statement.
     pub(super) typing: crate::translate::typing::Typing,
 }
 
@@ -499,10 +498,8 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// Makes the lookups of the statement need USAGE of `role` on the
-    /// namespaces ([CatalogContext::limit_to_usable_namespaces]). The typing
-    /// of the statement starts again, so that the typer looks names up in
-    /// the same namespaces. Nothing of the statement is typed yet.
+    /// Makes the statement's lookups need USAGE of `role`. Restarts typing so that the typer
+    /// uses the same namespaces. Nothing is typed yet.
     pub(super) fn limit_to_usable_namespaces(&mut self, role: RoleId) {
         self.catalog.limit_to_usable_namespaces(role);
         self.typing = crate::translate::typing::Typing::start(&self.catalog);
@@ -607,13 +604,8 @@ impl<'a> Resolver<'a> {
         })
     }
 
-    /// Forks the resolver to compile a statement that the engine writes
-    /// about its own tables inside the statement of this resolver, such as
-    /// the `UPDATE sqlite_schema` of an `ALTER TABLE`. The statement of the
-    /// engine has the rules of the engine, as a statement that the engine
-    /// prepares has (see [`StatementOrigin::is_engine`]): the dialect of the
-    /// database does not resolve it, and the typer of that dialect does not
-    /// type it. The tables of the engine have no types of the dialect.
+    /// Forks the resolver for an internal statement about SQLite tables, such as the
+    /// `UPDATE sqlite_schema` of an `ALTER TABLE`. The fork has no typer.
     pub(super) fn fork_for_engine_statement(&self) -> Resolver<'a> {
         let catalog = self.catalog.for_engine_statement();
         let typing = crate::translate::typing::Typing::start(&catalog);
@@ -2180,18 +2172,14 @@ fn emit_limit_offset_sum(
     combined_reg
 }
 
-/// The registers of an OFFSET: its counter, and the sum of the OFFSET and
-/// the LIMIT.
+/// The registers of an OFFSET: its counter, and the sum of OFFSET and LIMIT.
 pub(crate) struct OffsetCounter {
     pub(crate) offset: usize,
     pub(crate) sum: usize,
 }
 
-/// [emit_limit_counter] and [emit_offset_counter] for a dialect whose code
-/// tests each count ([RowCountEvaluation::DialectCode]). It computes the
-/// OFFSET before the LIMIT, and the dialect refuses a count
-/// ([crate::dialect::NodeCode::RowCount]). `destination` is the one of the
-/// query that the counters limit.
+/// [emit_limit_counter] and [emit_offset_counter] when the dialect's code tests each count
+/// ([RowCountEvaluation::DialectCode]). Computes OFFSET before LIMIT.
 pub(super) fn emit_typed_counters(
     program: &mut ProgramBuilder,
     limit: &Expr,
@@ -2213,14 +2201,14 @@ pub(super) fn emit_typed_counters(
         None => None,
     };
     if matches!(limit, Expr::Literal(_)) {
-        // The engine wrote the count, for a scalar subquery with no LIMIT.
+        // The engine wrote this count, for a scalar subquery with no LIMIT.
         emit_limit_counter(program, limit, reg_limit, resolver)?;
     } else {
         program.add_comment(program.offset(), "LIMIT counter");
         crate::translate::expr::translate_row_count(program, limit, "LIMIT", reg_limit, resolver)?;
         match destination {
-            // A scalar subquery stops when its result is known: after its
-            // first row, or after the second row when that one is an error.
+            // A scalar subquery stops after its first row, or after the second
+            // when a second row is an error.
             QueryDestination::RowValueSubqueryResult { row_count_reg, .. } => {
                 let most = if row_count_reg.is_some() { 2 } else { 1 };
                 emit_count_for_null(program, reg_limit, most);
@@ -2251,8 +2239,8 @@ fn emit_at_most(program: &mut ProgramBuilder, reg: usize, most: i64) {
     program.preassign_label_to_next_insn(done);
 }
 
-/// Sets the row count in `reg` to `count` when it is NULL, which is no LIMIT
-/// (a negative counter) and no OFFSET (0).
+/// Sets the row count in `reg` to `count` when it is NULL. NULL means no LIMIT (a negative
+/// counter) and no OFFSET (0).
 fn emit_count_for_null(program: &mut ProgramBuilder, reg: usize, count: i64) {
     let has_count = program.allocate_label();
     program.emit_insn(Insn::NotNull {

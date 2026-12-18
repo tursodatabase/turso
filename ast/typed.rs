@@ -1,19 +1,13 @@
-//! Expression nodes for a dialect that has its own type system.
+//! Expression nodes for a typed dialect.
 //!
-//! A parser of such a dialect writes [Unresolved] nodes for the syntax whose
-//! meaning depends on types: an operator is only a name until the types of
-//! its operands choose the function that runs it. Name binding gives each
-//! node to the dialect when the children of the node are bound and typed, and
-//! the dialect writes a [Typed] node in its place.
-//!
-//! The typed nodes are those of PostgreSQL's analyzed expression tree
-//! (`src/include/nodes/primnodes.h`). Each one says which function the engine
-//! runs and what type the result has. The engine does not choose either.
+//! The parser writes [Unresolved] nodes for syntax whose meaning depends on types, such as an
+//! operator. During binding the dialect replaces each one with a [Typed] node, which says
+//! which function runs and what type the result has. The typed nodes follow PostgreSQL's
+//! `primnodes.h`.
 
 use crate::{Expr, Parameter, Select, SortedColumn};
 
-/// A dialect's type id (a pg_type oid in PostgreSQL). The engine only stores
-/// and compares it.
+/// A dialect's type id (a pg_type oid in PostgreSQL).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TypeId(pub u32);
@@ -52,19 +46,16 @@ impl DialectType {
 pub struct CollationId(pub u32);
 
 impl CollationId {
-    /// No collation: the type of the value is not collatable (InvalidOid in
-    /// PostgreSQL).
+    /// The value's type is not collatable.
     pub const NONE: CollationId = CollationId(0);
 }
 
-/// A dialect's function id (a pg_proc oid in PostgreSQL). A typed node runs
-/// the function that the dialect registered under this id.
+/// A dialect's function id (a pg_proc oid in PostgreSQL).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FunctionId(pub u32);
 
-/// A dialect's operator id (a pg_operator oid in PostgreSQL). The planner
-/// asks the dialect what an operator means for an index (pg_amop).
+/// A dialect's operator id (a pg_operator oid in PostgreSQL).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct OperatorId(pub u32);
@@ -77,33 +68,24 @@ pub struct ValueType {
     pub collation: CollationId,
 }
 
-/// How `left IN (subquery)` compares its left side with one column of the
-/// subquery in a dialect that types: the part of the test expression of
-/// PostgreSQL's SubLink for that column.
+/// How `left IN (subquery)` compares its left side with one column of the subquery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InColumnTest {
-    /// The `=` operator that compares the left side with `value`.
+    /// The `=` operator.
     pub operator: OperatorId,
-    /// The collation that the function of the operator uses.
     pub input_collation: CollationId,
-    /// The value that the subquery stores for the column. It reads the
-    /// column as a [Typed::CaseTest] (PostgreSQL's Param of the kind
-    /// PARAM_SUBLINK). It is that node alone, or that node with the
-    /// conversion that the operator needs around it.
+    /// The subquery's column, read as a [Typed::CaseTest], with any conversion around it.
     pub value: Expr,
 }
 
-/// A value of a dialect type in the form that the engine stores (PostgreSQL's
-/// Datum). The dialect defines the form of each type, and only functions of
-/// the dialect read it.
+/// A value in stored form (PostgreSQL's Datum). Only the dialect's functions read it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Datum {
     Null,
     Integer(i64),
-    /// The bits of an f64, so that NaN and -0 keep their identity and the
-    /// node has an equality.
+    /// The bits of an f64, so that NaN and -0 compare as themselves.
     Float(u64),
     Text(String),
     Blob(Vec<u8>),
@@ -132,26 +114,21 @@ impl OperatorName {
     }
 }
 
-/// How a printer of the tree shows a call, a cast or a row (CoercionForm in
-/// PostgreSQL). A dialect that prints its stored expressions reads it; the
-/// engine does not.
+/// How a printer shows a call, a cast or a row (PostgreSQL's CoercionForm). The engine ignores it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum CoercionForm {
-    /// A call written as a call: `f(x)` (COERCE_EXPLICIT_CALL).
+    /// `f(x)`.
     ExplicitCall,
-    /// A cast written as a cast: `x::t` or `CAST(x AS t)`
-    /// (COERCE_EXPLICIT_CAST).
+    /// `x::t` or `CAST(x AS t)`.
     ExplicitCast,
     /// A cast that the typer added (COERCE_IMPLICIT_CAST).
     ImplicitCast,
-    /// A call written in the special syntax of SQL, such as
-    /// `EXTRACT(x FROM y)` (COERCE_SQL_SYNTAX).
+    /// SQL's special syntax, such as `EXTRACT(x FROM y)`.
     SqlSyntax,
 }
 
-/// The truth value that `IS [NOT] TRUE | FALSE | UNKNOWN` tests for
-/// (BoolTestType in PostgreSQL).
+/// What `IS [NOT] TRUE | FALSE | UNKNOWN` tests for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum BooleanTest {
@@ -163,8 +140,7 @@ pub enum BooleanTest {
     IsNotUnknown,
 }
 
-/// A function that SQL writes as a keyword (SQLValueFunctionOp in
-/// PostgreSQL).
+/// A function that SQL writes as a keyword, such as CURRENT_DATE.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SqlValueFunction {
@@ -184,8 +160,7 @@ pub enum SqlValueFunction {
 // What name binding and the dialect's typer say to each other. The engine's
 // hook traits are in `core/dialect/typer.rs`.
 
-/// The parts of a call besides its name and its arguments, which decide
-/// which functions can be the call.
+/// The syntax of a call besides its name and arguments. It limits which functions match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CallShape {
     /// `f(*)`.
@@ -208,46 +183,38 @@ pub struct ChosenCall {
     pub target: CallTarget,
     pub kind: CallKind,
     pub result: ValueType,
-    /// The collation that the function uses.
     pub input_collation: CollationId,
 }
 
-/// What the name of a call resolved to (func_get_detail in PostgreSQL).
+/// What the name of a call resolved to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallTarget {
-    /// A function (FUNCDETAIL_NORMAL, FUNCDETAIL_AGGREGATE and
-    /// FUNCDETAIL_WINDOW).
     Function(FunctionId),
-    /// A type: the call is the function-call form of a cast to this type
-    /// (FUNCDETAIL_COERCION), such as `int4(x)`. The typed node is the
-    /// coercion, which calls no function by the name of the call.
+    /// A type: the call is a cast written as a call, such as `int4(x)`.
     Cast(TypeId),
 }
 
-/// What kind of function a call runs (pg_proc.prokind, and proretset).
+/// What kind of function a call runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallKind {
-    /// One value for each call. The dialect wrote the [Typed::Func]
-    /// node; the engine has nothing more to do.
+    /// One value per call.
     Scalar,
-    /// One value for each group of rows.
+    /// One value per group.
     Aggregate,
-    /// One value for each row of a window.
+    /// One value per row of a window.
     Window,
     /// A set of rows.
     SetReturning,
 }
 
-/// The place of an expression in a statement (ParseExprKind in PostgreSQL).
+/// Where an expression is in a statement (PostgreSQL's ParseExprKind).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExprPlace {
-    /// A condition: WHERE, HAVING, JOIN ON, FILTER, a CHECK constraint, the
-    /// WHERE of a partial index or of a policy. `clause` names it in the
-    /// error for a value that is not a boolean.
+    /// WHERE, HAVING, JOIN ON, FILTER, CHECK and so on. `clause` names it in the error.
     Condition { clause: &'static str },
-    /// LIMIT or OFFSET, or the offset of a window frame in ROWS mode.
+    /// LIMIT, OFFSET, or a ROWS frame offset.
     RowCount { clause: &'static str },
-    /// A column of the result list of a query, or of RETURNING.
+    /// A result column of a query, or of RETURNING.
     Result,
     /// A term of GROUP BY, ORDER BY, DISTINCT ON or PARTITION BY.
     SortOrGroup,
@@ -255,11 +222,9 @@ pub enum ExprPlace {
     FromFunction,
     /// The expression of an index key.
     IndexKey,
-    /// A value that a column stores: [AssignTarget] says which. The typer
-    /// converted the value to the type of the column before.
+    /// A value that a column stores, already converted to the column's type.
     Stored,
-    /// A value of a row of a VALUES list, after the typer gave the values of
-    /// each column their common type.
+    /// A value in a VALUES row, after its column got a common type.
     ValuesRow,
 }
 
@@ -271,8 +236,7 @@ pub struct AssignTarget<'a> {
     pub kind: AssignKind,
 }
 
-/// The statement part that stores a value in a column. The error of a
-/// failed assignment names it.
+/// Which statement part stores the value. The error names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssignKind {
     Insert,
@@ -283,19 +247,12 @@ pub enum AssignKind {
     Generated,
 }
 
-/// What kind of inputs [StatementTyper::unify] unifies. The error for inputs
-/// with no common type names it.
-///
-/// For a set operation of more than two queries the engine calls the hook
-/// one time for each operation, from the left, with the inputs up to that
-/// operation. The place is the operation of the last input: the calls before
-/// it checked the other inputs with their operations.
+/// What [StatementTyper::unify] unifies. The error names it.
+/// A chain of set operations calls the hook once per operation, from the left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnifyPlace {
-    /// UNION, which removes duplicates.
     Union,
-    /// UNION ALL. It compares no rows, so in PostgreSQL its inputs can have
-    /// different collations, and the column then has none.
+    /// Its inputs can have different collations, and the column then has none.
     UnionAll,
     Intersect,
     Except,
@@ -314,50 +271,31 @@ pub enum ResultListUse {
     InsertSource,
 }
 
-/// What the planner and the code generator know of a function.
+/// What the planner needs to know about a function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FunctionProperties {
-    /// The function returns NULL when any of its arguments is NULL
-    /// (pg_proc.proisstrict in PostgreSQL). The code generator then does not
-    /// call it with a NULL argument.
+    /// Returns NULL when an argument is NULL. The engine then skips the call.
     pub strict: bool,
     pub volatility: FunctionVolatility,
-    /// The function fails on no argument values (pg_proc.proleakproof in
-    /// PostgreSQL), so the engine may run it on rows that the original plan
-    /// does not read.
+    /// Never fails for any argument (pg_proc.proleakproof), so the planner can run it early.
     pub leakproof: bool,
-    /// The type of the result of the function (pg_proc.prorettype in
-    /// PostgreSQL). A node can have another type: a cast by a function has
-    /// the type of the cast.
+    /// The declared result type. A node can differ: a cast function has the cast's type.
     pub result: DialectType,
-    /// The engine's code for the function when it is a function of a
-    /// sequence that the engine runs itself, or None. The code generator
-    /// reads it for each call before it asks the dialect for the code of
-    /// the function.
+    /// Set for a sequence function that the engine runs itself.
     pub sequence: Option<SequenceFunction>,
 }
 
-/// A function of a sequence that the engine runs with its own code, because
-/// the state of a sequence is in the engine's storage. The dialect names it
-/// in [FunctionProperties::sequence]. The first argument of a call is a constant
-/// that names the sequence ([DialectTyper::sequence_of]). The engine reads
-/// the other arguments and gives the result in these stored forms: a 64-bit
-/// integer is an integer, and a boolean is 0 or 1. A call with a NULL
-/// argument gives NULL and does nothing.
+/// A sequence function that the engine runs itself, because sequence state is in engine storage.
+/// The first argument is a constant that names the sequence ([DialectTyper::sequence_of]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SequenceFunction {
-    /// Advances the sequence and gives its new value (nextval in
-    /// PostgreSQL).
+    /// nextval.
     NextVal,
-    /// Sets the value of the sequence to the second argument and gives that
-    /// value (setval in PostgreSQL). A third argument that is false says
-    /// that the next [SequenceFunction::NextVal] gives the value itself, and the
-    /// call then does not change the current value of the session.
+    /// setval. With a false third argument, the next nextval gives this value.
     SetVal,
 }
 
-/// For how long calls of a function with the same arguments return the same
-/// value (pg_proc.provolatile in PostgreSQL).
+/// How long a call with the same arguments gives the same value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FunctionVolatility {
     /// Always.
@@ -368,14 +306,11 @@ pub enum FunctionVolatility {
     Volatile,
 }
 
-/// A btree operator family (a pg_opfamily oid in PostgreSQL): a set of
-/// operators and comparison functions that agree on one order of the values
-/// of its types.
+/// A btree operator family (a pg_opfamily oid): operators that agree on one order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OperatorFamily(pub u32);
 
-/// What an operator tests in the order of a btree operator family
-/// (pg_amop.amopstrategy).
+/// What an operator tests in a btree family's order (pg_amop.amopstrategy).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Strategy {
     Less,
@@ -390,60 +325,45 @@ pub enum Strategy {
 pub enum KeyNeed {
     /// An order: ORDER BY, an index key, MIN and MAX.
     Order,
-    /// Only equality: GROUP BY, DISTINCT, a set operation. A type with no
-    /// order can still have it, through a hash operator class.
+    /// Only equality: GROUP BY, DISTINCT, set operations. A type with no order can have it.
     Equality,
-    /// Equality for the rows that a recursive UNION saw. PostgreSQL finds
-    /// them only in a hash table, so the type must have a hash function too
-    /// (generate_recursion_path in PostgreSQL).
+    /// Equality for a recursive UNION. The type needs a hash function too.
     RecursiveUnion,
 }
 
-/// How the engine orders and compares the values of a key: an index column,
-/// a sort key, a grouping key or a hash key.
+/// How the engine orders and compares a key: index, sort, group or hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyOrder {
-    /// The btree operator family that gives the order, or None when the type
-    /// has only equality.
+    /// None when the type has only equality.
     pub family: Option<OperatorFamily>,
-    /// The `=` operator of the type in that family, or in its hash operator
-    /// family.
+    /// The type's `=` operator.
     pub equal: OperatorId,
-    /// The `<` operator of the type in the family.
+    /// The type's `<` operator.
     pub less: Option<OperatorId>,
-    /// The comparison function of the family for the type (pg_amproc support
-    /// function 1): negative, zero or positive.
+    /// The comparison function. It returns negative, zero or positive.
     pub compare: Option<FunctionId>,
-    /// The hash function of the type's hash operator class (pg_amproc
-    /// support function 1 of a hash family), when it has one. Two values
-    /// that `equal` accepts have the same hash.
+    /// The hash function, if the type has one. Equal values have the same hash.
     pub hash: Option<FunctionId>,
     /// The collation that `compare` and `hash` use.
     pub collation: CollationId,
-    /// The engine's own comparison of two stored values gives the same
-    /// result as `compare`, and equal values have the same stored bytes. The
-    /// engine then compares without a call. The dialect states it for a
-    /// family only when a test proves it against `compare`.
+    /// True when the engine's own comparison of stored values agrees with `compare`.
+    /// The engine then compares without a call. Claim it only when a test proves it.
     pub engine_order: bool,
 }
 
-/// Syntax that the dialect resolves from the types of its parts. A parser
-/// writes these nodes and name binding replaces every one of them by a
-/// [Typed] node, so the planner and the code generator never see one.
+/// Syntax that needs types to resolve. Binding replaces each one with a [Typed] node,
+/// so the planner never sees one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Unresolved {
-    /// `left name right`, or the prefix operator `name right` (A_Expr with
-    /// AEXPR_OP). LIKE, ILIKE and SIMILAR TO are operators too (`~~`, `~~*`,
-    /// `~`), as PostgreSQL's grammar writes them.
+    /// `left name right`, or the prefix operator `name right`.
+    /// LIKE, ILIKE and SIMILAR TO are operators too.
     Operator {
         name: OperatorName,
         left: Option<Expr>,
         right: Expr,
     },
-    /// `left name ANY (right)` or `left name ALL (right)` (AEXPR_OP_ANY,
-    /// AEXPR_OP_ALL, and a SubLink of ANY or ALL). `right` is an array, or an
-    /// [Expr::Subquery].
+    /// `left name ANY (right)` or `left name ALL (right)`. `right` is an array or a subquery.
     Quantified {
         name: OperatorName,
         all: bool,
@@ -468,37 +388,26 @@ pub enum Unresolved {
     },
     /// `ROW(args)` or `(a, b)`.
     Row(Vec<Expr>),
-    /// A bit-string constant: `B'0101'` is `b0101` and `X'1F'` is `x1F`, as
-    /// PostgreSQL's scanner passes them on.
+    /// A bit-string constant: `B'0101'` is `b0101` and `X'1F'` is `x1F`.
     BitString(String),
-    /// `CURRENT_DATE` and the other keyword functions, with the precision of
-    /// `CURRENT_TIME(n)`.
+    /// `CURRENT_DATE` and the other keyword functions.
     SqlValueFunction {
         function: SqlValueFunction,
         precision: Option<i32>,
     },
-    /// `base[..][..]`: one list of subscripts (the indirection list of an
-    /// A_Indirection in PostgreSQL). PostgreSQL reads a list as one
-    /// subscript operation of several dimensions, so `a[1][2]` is one node
-    /// and not two. Parentheses end a list: `(a[1])[2]` is two nodes.
+    /// `base[..][..]`. `a[1][2]` is one node, and `(a[1])[2]` is two.
     Subscript {
         base: Expr,
         indices: Vec<SubscriptIndex>,
     },
-    /// `ARRAY(subquery)` (a SubLink of the kind ARRAY_SUBLINK). Name binding
-    /// binds the subquery as one whose rows build an array
-    /// ([crate::SubqueryType::Array]).
+    /// `ARRAY(subquery)`.
     ArraySubLink(Box<Select>),
-    /// A call that SQL writes in its own syntax, such as `EXTRACT(f FROM x)`
-    /// or `TRIM(BOTH FROM x)` (a FuncCall with COERCE_SQL_SYNTAX). The
-    /// expression is the [Expr::FunctionCall] of the function that the
-    /// grammar names. The typer marks the [Typed::Func] of the call with
-    /// [CoercionForm::SqlSyntax], so that a printer writes the syntax again.
+    /// A call in SQL's own syntax, such as `EXTRACT(f FROM x)`. It wraps the plain call. The typed
+    /// node gets [CoercionForm::SqlSyntax], so that a printer writes the syntax again.
     SqlSyntaxCall(Expr),
 }
 
-/// One item of a list of subscripts: `[upper]` or `[lower:upper]` (A_Indices
-/// in PostgreSQL).
+/// One subscript: `[upper]` or `[lower:upper]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SubscriptIndex {
@@ -506,21 +415,16 @@ pub struct SubscriptIndex {
     pub lower: Option<Expr>,
     /// The subscript, or the written upper bound of a slice.
     pub upper: Option<Expr>,
-    /// The item has a colon.
+    /// The subscript has a colon.
     pub slice: bool,
 }
 
 /// An expression that the dialect typed. Not SQL syntax.
-///
-/// The children of a typed node are typed nodes, or nodes that mean the same
-/// in every dialect: a column, `AND`, `OR`, `NOT` on booleans, a NULL test of
-/// a value that is not a row, and the result of a subquery.
+/// Its children are typed nodes, or nodes that mean the same in every dialect, such as a column.
 #[derive(Debug, Clone, PartialEq, Eq, strum::IntoStaticStr)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Typed {
-    /// A constant (Const). `value` is in the stored form of `ty`: the
-    /// dialect read the written constant with the input function of the type
-    /// when it typed the statement.
+    /// A constant (Const). `value` is in the stored form of `ty`.
     Const {
         value: Datum,
         ty: DialectType,
@@ -532,8 +436,7 @@ pub enum Typed {
         ty: DialectType,
         collation: CollationId,
     },
-    /// A value that the statement computes once before its rows and keeps
-    /// in `register` (Param of kind PARAM_EXEC, the output of an InitPlan).
+    /// A value that the statement computes once and keeps in `register` (an InitPlan output).
     ExecParam {
         register: usize,
         ty: DialectType,
@@ -549,12 +452,10 @@ pub enum Typed {
         collation: CollationId,
         /// The collation that the function uses.
         input_collation: CollationId,
-        /// How a printer shows the node.
         format: CoercionForm,
     },
-    /// An operator (OpExpr): a call of the function of the operator
-    /// (pg_operator.oprcode). It keeps the operator, because the planner
-    /// finds what the operator means for an index from it (pg_amop).
+    /// An operator (OpExpr). It keeps the operator id, because the planner asks what the
+    /// operator means for an index.
     Op {
         operator: OperatorId,
         function: FunctionId,
@@ -564,9 +465,7 @@ pub enum Typed {
         collation: CollationId,
         input_collation: CollationId,
     },
-    /// `left IS DISTINCT FROM right` (DistinctExpr). `operator` is the `=` of
-    /// the operand types. NULL operands are compared here and never reach the
-    /// function.
+    /// `left IS DISTINCT FROM right` (DistinctExpr). `operator` is the `=` of the operand types.
     DistinctFrom {
         operator: OperatorId,
         function: FunctionId,
@@ -596,24 +495,20 @@ pub enum Typed {
         array: Expr,
         input_collation: CollationId,
     },
-    /// The same stored value as another type (RelabelType): a cast between
-    /// binary-compatible types.
+    /// A cast between binary-compatible types (RelabelType). The stored value does not change.
     Relabel {
         arg: Expr,
         ty: DialectType,
         collation: CollationId,
-        /// How a printer shows the node.
         format: CoercionForm,
     },
-    /// A cast through the output function of the source type and the input
-    /// function of `ty` (CoerceViaIO). `source` is the type of `arg`
-    /// (exprType(arg) in PostgreSQL), which names the output function.
+    /// A cast through text (CoerceViaIO): the output function of `source`, then the input
+    /// function of `ty`.
     CoerceViaIo {
         arg: Expr,
         source: TypeId,
         ty: TypeId,
         collation: CollationId,
-        /// How a printer shows the node.
         format: CoercionForm,
     },
     /// A cast of each element of an array (ArrayCoerceExpr). `element`
@@ -623,7 +518,6 @@ pub enum Typed {
         element: Expr,
         ty: DialectType,
         collation: CollationId,
-        /// How a printer shows the node.
         format: CoercionForm,
     },
     /// `arg COLLATE collation` (CollateExpr). `ty` is the type of `arg`.
@@ -648,20 +542,15 @@ pub enum Typed {
         ty: DialectType,
         collation: CollationId,
     },
-    /// A value of the domain `ty` (CoerceToDomain). `arg` has the base type
-    /// of the domain. When the statement runs, the value must pass the
-    /// constraints of the domain, which the typer of the dialect gives, and
-    /// then is the value of the node without change.
+    /// A value of the domain `ty` (CoerceToDomain). `arg` has the base type. The node checks
+    /// the domain's constraints when the statement runs.
     CoerceToDomain {
         arg: Expr,
         ty: TypeId,
         collation: CollationId,
-        /// How a printer shows the node.
         format: CoercionForm,
     },
-    /// The value that a CHECK constraint of a domain tests (`VALUE`,
-    /// CoerceToDomainValue). The [Typed::CoerceToDomain] node that checks
-    /// the constraint supplies it. `ty` is the base type of the domain.
+    /// `VALUE` in a domain's CHECK (CoerceToDomainValue). `ty` is the domain's base type.
     CoerceToDomainValue {
         ty: DialectType,
         collation: CollationId,
@@ -670,7 +559,7 @@ pub enum Typed {
     Array {
         /// The array type.
         ty: TypeId,
-        /// The type of the elements of the array type.
+        /// The element type.
         element: TypeId,
         elements: Vec<Expr>,
         /// The elements are arrays, and the result has one more dimension.
@@ -681,7 +570,6 @@ pub enum Typed {
     Row {
         args: Vec<Expr>,
         ty: TypeId,
-        /// `ROW(..)` is an explicit call; `(a, b)` is an implicit cast.
         format: CoercionForm,
     },
     /// `COALESCE(args)` (CoalesceExpr). The arguments have type `ty`.
@@ -690,9 +578,7 @@ pub enum Typed {
         collation: CollationId,
         args: Vec<Expr>,
     },
-    /// `GREATEST(args)` or `LEAST(args)` (MinMaxExpr). `compare` is the
-    /// comparison function of the default btree operator class of `ty`
-    /// (pg_amproc support function 1).
+    /// `GREATEST(args)` or `LEAST(args)` (MinMaxExpr). `compare` compares two values of `ty`.
     MinMax {
         greatest: bool,
         ty: TypeId,
@@ -701,20 +587,16 @@ pub enum Typed {
         collation: CollationId,
         input_collation: CollationId,
     },
-    /// `arg IS [NOT] TRUE | FALSE | UNKNOWN` (BooleanTest). `arg` is a
-    /// boolean.
+    /// `arg IS [NOT] TRUE | FALSE | UNKNOWN` (BooleanTest).
     BooleanTest { arg: Expr, test: BooleanTest },
-    /// `arg IS [NOT] NULL` of a row value (NullTest with argisrow): true when
-    /// every field is NULL, or when every field is not NULL.
+    /// `row IS [NOT] NULL`: true when every field is NULL, or when every field is not NULL.
     RowNullTest { arg: Expr, is_null: bool },
     /// A keyword function (SQLValueFunction).
     SqlValueFunction {
         function: SqlValueFunction,
         ty: DialectType,
     },
-    /// A call of an aggregate function (Aggref). Name binding writes it from
-    /// the call that the typer chose an aggregate function for
-    /// ([CallKind::Aggregate]), and lists it in the query that computes it.
+    /// An aggregate call (Aggref). Binding writes it from the call that the typer chose.
     Aggregate {
         function: FunctionId,
         /// `f(*)`.
@@ -724,59 +606,43 @@ pub enum Typed {
         args: Vec<Expr>,
         /// The ORDER BY inside the call, or of WITHIN GROUP.
         order_by: Vec<SortedColumn>,
-        /// `order_by` is the ORDER BY of WITHIN GROUP, and `args` are the
-        /// direct arguments (Aggref.aggdirectargs).
+        /// `order_by` is from WITHIN GROUP, and `args` are the direct arguments.
         within_group: bool,
         /// The condition of FILTER, a boolean.
         filter: Option<Expr>,
-        /// The number of queries between the call and the query that
-        /// computes it (Aggref.agglevelsup).
+        /// How many queries up the aggregate is computed (Aggref.agglevelsup).
         levels_up: usize,
         result: DialectType,
         collation: CollationId,
         input_collation: CollationId,
     },
-    /// An element or a slice of a container value (SubscriptingRef): of an
-    /// array, or of a type that the subscript handler of its type reads
-    /// (pg_type.typsubscript). There is one item of `upper` for each
-    /// subscript. A slice has one item of `lower` for each subscript too; an
-    /// element has no `lower`. A None item is a bound that the slice omits.
+    /// An element or a slice of a container (SubscriptingRef). `upper` has one item per subscript.
+    /// `lower` is empty for an element. A None item is a bound that the slice omits.
     SubscriptingRef {
         container: Expr,
-        /// The type of `container`, with a domain replaced by its base type
-        /// (refcontainertype).
+        /// The container's type, with a domain replaced by its base type.
         container_type: TypeId,
-        /// The type of an element of the container (refelemtype).
+        /// The element type.
         element: TypeId,
-        /// The type of the value: the element type for an element, the
-        /// container type for a slice (refrestype and reftypmod).
+        /// The element type for an element, the container type for a slice.
         result: DialectType,
         collation: CollationId,
         upper: Vec<Option<Expr>>,
         lower: Vec<Option<Expr>>,
     },
-    /// `ARRAY(subquery)` (a SubLink of the kind ARRAY_SUBLINK). `subquery`
-    /// is the [Expr::SubqueryResult] of the subquery, whose value is the
-    /// array of the values of its one column. `ty` is the array type over
-    /// the type of that column.
+    /// `ARRAY(subquery)`. `subquery` is its [Expr::SubqueryResult], and `ty` is the array type.
     ArraySubLink {
         subquery: Expr,
         ty: TypeId,
         collation: CollationId,
     },
-    /// A call of a function written in SQL, after parse analysis and before
-    /// the planner inlines it (inline_function in PostgreSQL). `call` is
-    /// the [Typed::Func] or [Typed::Op] node of the call, which a printer
-    /// shows. `body` is the bound body of the function with the arguments
-    /// in it, converted to the type of the call. It takes the place of the
-    /// node before the engine reads the expression, so `body` is the one
-    /// sub-expression of the node.
+    /// A call of an SQL function before it is inlined. `call` is the [Typed::Func] or [Typed::Op],
+    /// which a printer shows. `body` is the bound function body, which replaces the node.
     InlinableCall { call: Expr, body: Expr },
 }
 
 impl Typed {
-    /// The type of the value of the node (exprType and exprTypmod in
-    /// PostgreSQL's nodeFuncs.c). `boolean` is the dialect's boolean type.
+    /// The node's type and collation. `boolean` is the dialect's boolean type.
     pub fn value_type(&self, boolean: TypeId) -> ValueType {
         let plain = |id: TypeId, collation: CollationId| ValueType {
             ty: DialectType::plain(id),
@@ -835,9 +701,7 @@ impl Typed {
         }
     }
 
-    /// The function that the node runs on its sub-expressions, when it runs
-    /// one. A cast through input and output functions runs functions that
-    /// the node does not name.
+    /// The function that the node runs, if it names one.
     pub fn function(&self) -> Option<FunctionId> {
         match self {
             Typed::Func { function, .. }
@@ -870,8 +734,7 @@ impl Typed {
         }
     }
 
-    /// Whether `self` and `other` are the same node when their
-    /// sub-expressions are the same: every other part of the two is equal.
+    /// True when the two nodes are equal except for their sub-expressions.
     pub fn same_apart_from_children(&self, other: &Typed) -> bool {
         use Typed::*;
         match (self, other) {

@@ -87,8 +87,7 @@ pub enum AccessMethodParams {
     /// Boxed, as the query of `IndexMethod`: these two variants are the
     /// largest, and the planner moves many access methods of other tables.
     VirtualTable(Box<VirtualTableAccess>),
-    /// A call of a function of a dialect that types, in FROM. The scan keeps
-    /// the arguments that name binding gave it.
+    /// A typed dialect's function call in FROM. The scan keeps the arguments from name binding.
     FunctionScan,
     /// FROM-subquery scan. Coroutine-backed scans run forwards; materialized
     /// subqueries may also be scanned backwards when their intrinsic order
@@ -859,8 +858,8 @@ impl AccessMethodSearch<'_, '_> {
         }
     }
 
-    /// The scan of a function in FROM, or None when an argument reads a
-    /// table that is not on its left in the join order.
+    /// The scan of a function in FROM, or None when an argument reads a table that is not on its
+    /// left in the join order.
     fn find_best_access_method_for_function_scan(&self) -> Result<Option<AccessMethod>> {
         let crate::translate::plan::Operation::Scan(crate::translate::plan::Scan::VirtualTable {
             constraints,
@@ -883,9 +882,8 @@ impl AccessMethodSearch<'_, '_> {
                 return Ok(None);
             }
         }
-        // FIXME(pg-range-function): PostgreSQL estimates the rows of the
-        // call from pg_proc.prorows (1000 for most functions that return a
-        // set). The dialect does not give the estimate to the engine yet.
+        // FIXME(pg-range-function): PostgreSQL estimates the rows from pg_proc.prorows (1000 for
+        // most set-returning functions). The dialect does not give us the estimate yet.
         let rows = RowCountEstimate::HardcodedFallback(1000.0);
         Ok(Some(AccessMethod {
             cost: estimate_cost_for_scan_or_seek(
@@ -1578,10 +1576,8 @@ pub(super) fn tables_in_hashable_equal_test(
     let Some(hash_use) = comparison.hash_use(BinaryExprSide::Lhs, &context)? else {
         return Ok(None);
     };
-    // When equal keys do not prove the term, the join computes the keys of
-    // each row and then the term for each pair of rows that the hash table
-    // gives. A term that can give another value each time it runs has no
-    // such second run.
+    // When equal keys do not prove the term, the join runs the term again on each pair. A volatile
+    // term cannot run twice.
     if !hash_use.exact && expr_is_volatile(expr, resolver)? {
         return Ok(None);
     }

@@ -1410,10 +1410,8 @@ impl DialectChecks for PostgresDialect {
         Err(LimboError::dependent_objects(target, dependents))
     }
 
-    // cookDefault (heap.c) for a generated column, ComputeIndexAttrs and
-    // CheckPredicate (indexcmds.c) for an index. The typer gives the
-    // volatility of each function that it chose (pg_proc.provolatile).
-    // PostgreSQL accepts a CHECK and a policy that are not immutable.
+    // Generated columns and index expressions must be immutable. PostgreSQL accepts a CHECK or a
+    // policy that is not immutable.
     fn check_schema_expression_is_immutable(
         &self,
         kind: turso_core::dialect::SelfReference,
@@ -1440,7 +1438,7 @@ impl DialectChecks for PostgresDialect {
         Ok(())
     }
 
-    // The typer gives a column its array type (a row of pg_type).
+    // The typer gives a column its array type.
     fn check_array_column_type(&self) -> Result<()> {
         Ok(())
     }
@@ -1458,7 +1456,7 @@ fn is_only_index_checking_key(
     index: &Index,
     key: &ReferencingKey,
 ) -> Result<bool> {
-    // This dialect has no typer, so the columns of the key have no type of one.
+    // This dialect has no typer, so the key columns are untyped.
     let resolved = match schema.resolve_child_fk(key.child_namespace, key.fk, key.child, None) {
         Ok(Some(resolved)) if !resolved.parent_uses_rowid => resolved,
         // No index checks a key on the rowid, or a key whose parent key has

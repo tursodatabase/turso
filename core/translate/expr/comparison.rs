@@ -27,8 +27,7 @@ use crate::{turso_assert_eq, Result};
 pub(crate) struct Comparison<'a> {
     pub(in crate::translate) lhs: &'a ast::Expr,
     pub(in crate::translate) rhs: Rhs<'a>,
-    /// The rule that compares the operands. It is private, so that no
-    /// planner step decides from the kind of the node.
+    /// How the operands are compared. Private, so that no planner step decides by node kind.
     rule: Rule,
 }
 
@@ -73,16 +72,14 @@ impl<'a> Values<'a> {
 
 #[derive(Clone, Copy)]
 enum Rule {
-    /// An operator of the engine: [ast::Expr::Binary], [ast::Expr::Like],
-    /// or [ast::Expr::InList], which tests `=` with each value of its list,
-    /// or `<>` for NOT IN.
+    /// A SQLite operator: [ast::Expr::Binary], [ast::Expr::Like], or [ast::Expr::InList], which
+    /// tests `=` with each list value, or `<>` for NOT IN.
     Engine(ConstraintOperator),
-    /// An operator that the typer of the dialect chose ([ast::Typed::Op] or
-    /// [ast::Typed::ScalarArrayOp] with ANY). The dialect says what it tests
-    /// ([DialectTyper::key_search]).
+    /// An operator that the typer chose ([ast::Typed::Op], or [ast::Typed::ScalarArrayOp] with
+    /// ANY). [DialectTyper::key_search] says what it tests.
     Dialect {
         operator: ast::OperatorId,
-        /// The collation that the function of the operator uses.
+        /// The collation that the operator's function uses.
         input_collation: ast::CollationId,
     },
 }
@@ -115,14 +112,11 @@ pub(crate) struct HashUse<'a> {
     /// How the hash table hashes and compares two keys. It can hash
     /// ([CollationSeq::can_hash]).
     pub(in crate::translate) collation: CollationSeq,
-    /// The term is true for each pair of rows whose keys are equal. When
-    /// false, equal keys only say that the term can be true, and the term
-    /// tests each pair of rows that the hash table gives.
+    /// Whether equal keys prove the term. When false, the term also tests each pair that the hash
+    /// table gives.
     pub(in crate::translate) exact: bool,
-    /// The affinity that the engine applies to each key before the hash
-    /// table reads it (SQLite's `comparisonAffinity`). [Affinity::Blob],
-    /// which changes no value, for an operator of a dialect: its typer
-    /// wrote each conversion as a node.
+    /// The affinity that the engine applies to each key before the hash table reads it (SQLite's
+    /// `comparisonAffinity`). [Affinity::Blob], which changes nothing, for a typed operator.
     pub(in crate::translate) affinity: Affinity,
 }
 
@@ -233,9 +227,8 @@ impl<'a> Comparison<'a> {
                 operator,
                 input_collation,
             } => {
-                // FIXME(pg-typer-hooks): a register that stands for a value
-                // has no type (see dialect_value_type), so the term gives
-                // no search for the value.
+                // FIXME(pg-typer-hooks): a register has no type (see dialect_value_type), so the
+                // term gives no search.
                 if matches!(probe, Some(ast::Expr::Register { .. })) {
                     return Ok(None);
                 }
@@ -259,23 +252,17 @@ impl<'a> Comparison<'a> {
                 Ok(Some(KeyUse {
                     operator: operator.into(),
                     collation: Some(key_order_collation(typer, key_type, search.order)?),
-                    // The engine applies no affinity to an operand of a
-                    // typed operator: the typer wrote each conversion as a
-                    // node.
+                    // The typer wrote each conversion as a node.
                     affinity: None,
-                    // A search runs only an operator that is true for no
-                    // NULL ([DialectTyper::key_search]).
+                    // A search runs only an operator that is never true for NULL.
                     null_matching: false,
                 }))
             }
         }
     }
 
-    /// The two operands, when a hash table can serve the term: `=` of two
-    /// values of the engine, or an operator that the typer of the dialect
-    /// chose, of which [Comparison::hash_use] asks the dialect. None for
-    /// each other term. It costs less than [Comparison::hash_use] for a
-    /// caller that needs only the operands.
+    /// The two operands when a hash table can serve the term: SQLite `=`, or a typed operator that
+    /// [Comparison::hash_use] asks the dialect about. Cheaper than [Comparison::hash_use].
     pub(in crate::translate) fn equality_operands(&self) -> Option<(&'a ast::Expr, &'a ast::Expr)> {
         let Rhs::Value(rhs) = self.rhs else {
             return None;
@@ -302,9 +289,8 @@ impl<'a> Comparison<'a> {
         };
         let (lhs_key, rhs_key, collation, affinity, exact) = match self.rule {
             Rule::Engine(_) => {
-                // The operands are the keys, and the hash table compares two
-                // keys as the term compares its operands. So values that the
-                // collation calls equal must get the same hash.
+                // The hash table compares keys as the term compares its operands, so values that
+                // the collation calls equal must hash the same.
                 let collation = comparison_collation(lhs, rhs, context)?;
                 let affinity = comparison_affinity(lhs, rhs, context);
                 (
@@ -335,10 +321,8 @@ impl<'a> Comparison<'a> {
                 else {
                     return Ok(None);
                 };
-                // The keys of a pair for which the operator is true are
-                // equal as keys of their type ([DialectTyper::hash_keys]),
-                // so the hash table compares them as such keys. Equal keys
-                // do not prove the term.
+                // Operands for which the operator is true are equal keys of their type, so the
+                // hash table compares them as such. Equal keys do not prove the term.
                 let key_type = type_of(&keys.lhs)?;
                 turso_assert_eq!(
                     key_type,
@@ -371,17 +355,9 @@ impl<'a> Comparison<'a> {
         }))
     }
 
-    /// The collation that the term compares with, or None for a term that
-    /// does not collate. Fails when the two operands cannot be compared,
-    /// which the engine finds while it decides the collation. None also for
-    /// an operator that the typer of the dialect chose: the typer already
-    /// checked its operands, and [Comparison::key_use] asks the dialect for
-    /// the order of a key.
-    ///
-    /// `slot` is where the caller keeps the collation of the term, and it
-    /// holds it after the first call. The collation is the same for each
-    /// table that the term constrains, so a caller gives the same slot each
-    /// time it reads the term.
+    /// The collation that the term compares with, or None for a term that does not collate. Fails
+    /// when the operands cannot be compared. None for a typed operator.
+    /// - `slot`: the caller's cache for the collation. Pass the same slot each time.
     pub(in crate::translate) fn collation(
         &self,
         context: &ExprContext<'_, '_>,
@@ -406,11 +382,8 @@ impl<'a> Comparison<'a> {
         }
     }
 
-    /// The comparison affinity of the term, per SQLite's
-    /// `comparisonAffinity`. None for a term that is no comparison of the
-    /// engine, such as LIKE, and for an operator that the typer of the
-    /// dialect chose: the code of the dialect gives each value in the type
-    /// that the operator takes.
+    /// The comparison affinity of the term, per SQLite's `comparisonAffinity`. None for a term
+    /// that is no SQLite comparison, such as LIKE, and for a typed operator.
     pub(in crate::translate) fn affinity(
         &self,
         metadata: &impl ExprProperties,
@@ -430,12 +403,8 @@ impl<'a> Comparison<'a> {
     }
 }
 
-/// The operand `expr` of a comparison as a search reads it for a key: the
-/// value under each [ast::Typed::Relabel] node that changes no stored value.
-/// A key of an index holds the stored value, so the node does not change
-/// which key the operand is (match_index_to_operand in PostgreSQL). An
-/// expression of the engine has no such node. `typer` is the typer of the
-/// dialect of the statement, which a typed node has.
+/// The operand as an index search reads it: the value under each [ast::Typed::Relabel] that does
+/// not change the stored value, because an index key holds the stored value.
 pub(crate) fn key_operand<'a>(
     expr: &'a ast::Expr,
     typer: Option<&dyn DialectTyper>,

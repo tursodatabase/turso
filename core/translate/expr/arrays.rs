@@ -3,11 +3,8 @@ use crate::function::{AccumulatorFunc, AggFunc};
 use crate::types::StrictType;
 use crate::vdbe::insn::{AggStepData, ArrayEncodeData, ArrayEncodeTarget};
 
-/// Asserts that the statement has no typer. The engine's array code serves
-/// the SQLite dialect, which reaches it with `CAST(x AS T[])` and
-/// `ALTER TABLE ... ADD COLUMN a T[]`. A statement with a typer has the
-/// array code of its dialect ([crate::dialect::ArrayCode] and the functions
-/// of the dialect), so it must not get a value from this code.
+/// Asserts that the statement has no typer. This array code is for SQLite, which reaches it with
+/// `CAST(x AS T[])` and `ADD COLUMN a T[]`. Typed dialects have their own array code.
 pub(crate) fn assert_engine_arrays(resolver: &Resolver) {
     resolver
         .typing
@@ -342,8 +339,7 @@ pub(crate) fn emit_custom_type_encode_columns(
             emit_array_encode(program, reg, col, resolver, table_name)?;
             continue;
         }
-        // The typer converted the value to the type that it gave the
-        // column, so the column has no ENCODE of a custom type.
+        // The typer already converted the value to the column's type, so no custom type ENCODE.
         if col.value_type().is_some() {
             continue;
         }

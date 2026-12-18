@@ -15,11 +15,8 @@ use crate::{
     Connection, Result, MAIN_DB_ID,
 };
 
-/// `CREATE [OR REPLACE] FUNCTION`. With `types`, the body is bound and
-/// typed with the declared types first, as PostgreSQL's validator of SQL
-/// functions analyzes it with check_function_bodies on. With no types, it
-/// fails when the engine cannot compile `body` in place of a call, so the
-/// catalog stores no function that every call of would fail.
+/// `CREATE [OR REPLACE] FUNCTION`. With `types`, binds and types the body first, as PostgreSQL
+/// validates SQL functions. Without types, fails when `body` cannot compile in place of a call.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn translate_create_function(
     or_replace: bool,

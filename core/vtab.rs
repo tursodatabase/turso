@@ -16,7 +16,7 @@ pub(crate) enum VirtualTableType {
     Pragma(PragmaVirtualTable),
     External(crate::ext::ExtensionTable),
     Internal(Arc<RwLock<dyn InternalVirtualTable>>),
-    /// A call of a function of a dialect that types, in FROM.
+    /// A typed dialect's function call in FROM.
     Function(Arc<FunctionScan>),
 }
 
@@ -215,10 +215,8 @@ impl VirtualTable {
         }
     }
 
-    /// The columns that `definitions` of the table `table` declare. `typer`
-    /// gives each column its type when the dialect has a typer. A module of the
-    /// engine declares its columns with the type names of SQLite, which
-    /// another dialect may not have: such a column is an error.
+    /// The columns that `definitions` of the table `table` declare. With a typer, a column with
+    /// a SQLite type name that the dialect does not have is an error.
     pub(crate) fn columns_from_definitions(
         table: &str,
         definitions: &[ast::ColumnDefinition],
@@ -231,18 +229,15 @@ impl VirtualTable {
         columns.try_reserve_exact(definitions.len())?;
         for definition in definitions {
             // The room is reserved, so the push does not allocate.
-            // The declared type of a column of a virtual table is a type
-            // that is built in, so no search order is needed.
+            // A virtual table column has a built-in type, so no search path is needed.
             let typing = crate::schema::ColumnTyping {
                 typer,
                 search_order: &[],
                 usage_role: &crate::UsageRole::none(),
             };
             let mut column = if typer.is_some() {
-                // HIDDEN is a word of the declared type that marks the
-                // column. It is not part of the name of the type, so the
-                // typer gets the declared type without it, and the flag is
-                // set here.
+                // HIDDEN marks the column and is not part of the type name, so strip it before
+                // the typer sees it.
                 let hidden = definition.col_type.as_ref().is_some_and(|col_type| {
                     col_type
                         .name
@@ -273,12 +268,10 @@ impl VirtualTable {
                 column.set_hidden(hidden);
                 column
             } else {
-                // SQLite reads the affinity from the declared type with
-                // HIDDEN in it.
+                // SQLite reads the affinity from the declared type with HIDDEN in it.
                 Column::from_definition(definition, FromDefinitionFlags::empty(), false, typing)?
             };
-            // The module gives the rowid of each row, so no column of a
-            // virtual table is the rowid alias.
+            // The module gives each rowid, so no virtual table column is a rowid alias.
             column.set_rowid_alias(false);
             columns.push(column);
         }
@@ -855,37 +848,30 @@ impl Drop for ExtVirtualTableCursor {
     }
 }
 
-/// A call in FROM of a function that the typer of the dialect chose
-/// (FunctionScan in PostgreSQL). The arguments are the expressions of the
-/// scan of the table ([crate::translate::plan::Scan::VirtualTable]), which
-/// the main loop evaluates for each row of the tables before it.
+/// A FROM call of a function that the typer chose. The main loop evaluates the arguments
+/// ([crate::translate::plan::Scan::VirtualTable]) for each row of the tables before it.
 #[derive(Debug)]
 pub(crate) struct FunctionScan {
     pub(crate) site: crate::dialect::CallSite,
     pub(crate) code: Arc<dyn crate::dialect::TableFunctionCode>,
     pub(crate) strict: bool,
-    /// The function returns a set (pg_proc.proretset). A function that does
-    /// not returns one row.
+    /// The function returns a set. Otherwise it returns one row.
     pub(crate) returns_set: bool,
-    /// The type of each column that the function gives, without the
-    /// ordinality column.
+    /// The type of each column, without the ordinality column.
     pub(crate) columns: Vec<ast::ValueType>,
-    /// The name of each column of the column definition list of the call,
-    /// when it has one.
+    /// The column names from the call's column definition list, if it has one.
     pub(crate) definitions: Option<Vec<String>>,
-    /// WITH ORDINALITY: one more column, the number of the row from 1.
+    /// WITH ORDINALITY: one more column with the row number from 1.
     pub(crate) ordinality: bool,
 }
 
-/// The cursor of a [FunctionScan].
 struct FunctionScanCursor {
     scan: Arc<FunctionScan>,
     conn: Arc<Connection>,
-    /// The rows that are left. A cursor must be Sync, and the rows are
-    /// read only through `&mut self`, so the lock is never contended.
+    /// The rows that are left. A cursor must be Sync. The lock is never contended.
     rows: Option<std::sync::Mutex<crate::dialect::SetRows>>,
     row: Vec<Value>,
-    /// The number of the current row, from 1.
+    /// The current row number, from 1.
     ordinal: i64,
 }
 
@@ -912,8 +898,8 @@ impl InternalVirtualTableCursor for FunctionScanCursor {
         self.rows = None;
         let scan = &self.scan;
         if scan.strict && args.iter().any(|arg| matches!(arg, Value::Null)) {
-            // ExecMakeTableFunctionResult does not call a strict function
-            // with a NULL argument: a set is empty, and one row is NULL.
+            // A strict function is not called with a NULL argument.
+            // A set is then empty, and a single row is NULL.
             if !scan.returns_set {
                 let nulls = vec![Value::Null; scan.columns.len()];
                 self.rows = Some(std::sync::Mutex::new(Box::new(std::iter::once(Ok(nulls)))));

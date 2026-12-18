@@ -380,8 +380,7 @@ fn plan_subquery_result(
     }
     if let Some(index) = bound.iter().position(|s| s.internal_id == *subquery_id) {
         let mut subquery = bound.remove(index);
-        // The typer of a dialect that types wrote the comparison of an IN
-        // subquery into the node, after name binding listed the subquery.
+        // The typer wrote the IN comparison into the node after name binding listed the subquery.
         if let (SubqueryType::In { tests, .. }, SubqueryType::In { tests: bound, .. }) =
             (&mut *query_type, &mut subquery.query_type)
         {
@@ -612,9 +611,7 @@ fn finish_row_value_subquery_plan(
         == crate::dialect::RowCountEvaluation::DialectCode
         && limit.is_some()
     {
-        // The code of the dialect tests the LIMIT of the statement, and the
-        // code that sets the counter lowers it afterwards
-        // (emit_typed_counters).
+        // The dialect's code tests the LIMIT. The counter code lowers it afterwards.
         return Ok(query_type);
     }
     // When a second row is an error, the subquery stops after the second row:
@@ -662,9 +659,8 @@ fn finish_row_value_subquery_plan(
     Ok(query_type)
 }
 
-/// Gives a planned `ARRAY(subquery)` the register of its array, and the
-/// code of the dialect that adds each row to the array. Its rows are not
-/// limited: each one is an element.
+/// Gives a planned `ARRAY(subquery)` its array register and the dialect's code that adds
+/// each row. The rows are not limited.
 fn finish_array_subquery_plan(
     program: &mut ProgramBuilder,
     plan: &mut Plan,
@@ -674,8 +670,7 @@ fn finish_array_subquery_plan(
     let [column] = crate::translate::typing::result_value_types(plan)[..] else {
         unreachable!("the typer refuses an ARRAY subquery that has more than one column")
     };
-    // The code builds an array of the type of the column; the call site
-    // names no array type, which only the dialect knows.
+    // The array has the column's type. Only the dialect knows that array type.
     let aggregate = Arc::new(crate::dialect::DialectAggregate {
         site: crate::dialect::CallSite {
             function: None,
@@ -697,9 +692,8 @@ fn finish_array_subquery_plan(
 }
 
 /// Gives a planned IN subquery the ephemeral index that its rows go into.
-/// Before that, a dialect that types checks the comparison of the operands.
-/// `tests` is the comparison of each column that the typer wrote, and is
-/// empty in a dialect with no typer.
+/// Before that, a typed dialect checks the comparison.
+/// - `tests`: the comparison for each column. Empty without a typer.
 fn finish_in_subquery_plan(
     program: &mut ProgramBuilder,
     plan: &mut Plan,
@@ -709,8 +703,7 @@ fn finish_in_subquery_plan(
     referenced_tables: &TableReferences,
     resolver: &Resolver,
 ) -> Result<SubqueryType> {
-    // The typer of the statement gave each column of the subquery its type,
-    // or the columns have none and the engine has the rules.
+    // The column types come from the typer. Without a typer they are None.
     let types = plan.result_value_types();
     let typed_key_collation = match &types {
         Some(types) => {
@@ -758,7 +751,7 @@ fn finish_in_subquery_plan(
     for (i, lhs_expr) in lhs_columns.enumerate() {
         lhs_exprs.push(lhs_expr);
         if typed {
-            // The engine converts no value of a dialect that types.
+            // Typed values get no SQLite affinity.
             affinity_chars.push(crate::vdbe::affinity::Affinity::Blob.aff_mask());
             continue;
         }
@@ -781,8 +774,7 @@ fn finish_in_subquery_plan(
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            // The typer refuses a row on the left side, so a typed IN has
-            // one column.
+            // The typer refuses a row on the left side, so a typed IN has one column.
             let collation = if let Some(collation) = &typed_key_collation {
                 collation.clone()
             } else {
@@ -832,30 +824,10 @@ fn finish_in_subquery_plan(
     })
 }
 
-/// The collation of the ephemeral index of `lhs IN (subquery)` in a dialect
-/// that types: the order of the comparison function of the operator family
-/// of the `=` operator that the typer chose for the column (`tests`). The
-/// probe searches the stored values with the left value in that order, so
-/// two values that the function finds equal match. Refuses the test when no
-/// search in the stored values can run the operator.
-///
-/// The dialect gives a search in an order that is not the engine's only for
-/// an operator of one type on both sides
-/// ([crate::dialect::DialectTyper::key_search]). So the left value has the
-/// type of the stored values, and the function of that type compares the
-/// two.
-// FIXME(pg-opfamily): PostgreSQL runs the test expression of the SubLink for
-// each row of the subquery when no hash table can run it (ExecScanSubPlan),
-// and it hashes with the functions of the two types when one can
-// (ExecHashSubPlan). The engine runs IN only as a search in the ephemeral
-// index of the stored values, which has one comparison function for its
-// keys. An operator between two types whose stored values the engine does
-// not order as their family does (timestamp = timestamptz) has no such
-// function. A test whose input collation is not the collation of the stored
-// values has none either: the index of a table is in the order of its
-// collation, and so the search refuses the test for both directions. A
-// probe that runs the function of the operator for each stored row
-// replaces this refusal.
+/// The ephemeral index collation for a typed `lhs IN (subquery)`. Refuses the test when no search
+/// can run the typer's `=`.
+// FIXME(pg-opfamily): we only search an index with one comparison function, so `timestamp =
+// timestamptz` and other collations are refused. Run the operator per stored row instead.
 fn check_typed_in_subquery(
     lhs: &ast::Expr,
     referenced_tables: &TableReferences,
@@ -873,11 +845,8 @@ fn check_typed_in_subquery(
             .filter(|search| search.strategy == Strategy::Equal)
             .map(|search| search.order))
     };
-    // The probe of IN searches the stored values with the left value. The
-    // optimizer can also search an index of the left side with each stored
-    // value. It uses the index only when the index compares with the
-    // collation of the ephemeral index, so a search with the left side as
-    // the key must run the operator too.
+    // The optimizer can also search an index on the left side with each stored value,
+    // so a search keyed on the left side must run the operator too.
     let stored = typing.value_type(&test.value, None);
     let left = typing.value_type(lhs, Some(referenced_tables));
     let (Some(order), Some(_)) = (
@@ -990,9 +959,7 @@ pub(super) fn bind_subqueries_from_values(
         clause: SubqueryOrigin::SelectList,
         query: Some(&query),
         allows_aggregates: true,
-        // The VALUES list gives the values of each column their common
-        // type, or the INSERT that reads the list converts each value to
-        // its column.
+        // The VALUES list or the INSERT that reads it gives the types.
         completion: crate::translate::expr::Completion::ByCaller,
         ..*scope
     };
@@ -1052,7 +1019,7 @@ pub(super) fn bind_returning(
         clause: SubqueryOrigin::DmlReturning,
         query: Some(&query),
         pseudo_tables: &returned_row,
-        // The list is complete when all of its terms are bound.
+        // The list is complete when all its terms are bound.
         completion: crate::translate::expr::Completion::ByCaller,
         ..*scope
     };
@@ -2081,8 +2048,8 @@ fn allocate_cursors_read_by_lateral_subquery(
     }
     let subquery = match &table.table {
         Table::FromClauseSubquery(subquery) => subquery,
-        // The main loop evaluates the arguments of a function in FROM, where
-        // the cursors of the tables on its left are open.
+        // The main loop evaluates the arguments of a FROM function, where the cursors of the
+        // tables on its left are open.
         Table::Virtual(table)
             if matches!(table.vtab_type, crate::vtab::VirtualTableType::Function(_)) =>
         {
@@ -2429,9 +2396,8 @@ pub fn emit_non_from_clause_subquery(
     query_type: &SubqueryType,
     is_correlated: bool,
 ) -> Result<Option<Subroutine>> {
-    // The comparison of a dialect that types can convert a column of an IN
-    // subquery. The rows then go through the conversion before they go into
-    // the ephemeral index.
+    // A typed IN comparison can convert a subquery column. The rows then go through the
+    // conversion before they go into the ephemeral index.
     let converted_columns = match query_type {
         SubqueryType::In { tests, .. } => Some(tests.as_slice()).filter(|tests| {
             tests.iter().any(|test| {
@@ -2480,8 +2446,7 @@ pub fn emit_non_from_clause_subquery(
             None
         };
 
-        // The code of the dialect that builds the array of an ARRAY subquery
-        // gives the array after the last row.
+        // The dialect's array code gives the array after the last row.
         let array_final = match plan.select_query_destination() {
             Some(QueryDestination::ArraySubqueryResult {
                 result_reg,
@@ -2547,8 +2512,7 @@ pub fn emit_non_from_clause_subquery(
                     is_table: false,
                 });
             }
-            // Each evaluation starts with no rows: AggFinal of a NULL state
-            // gives the array of no elements.
+            // Each evaluation starts empty. AggFinal of a NULL state gives an empty array.
             SubqueryType::Array { result_reg } => {
                 program.emit_insn(Insn::Null {
                     dest: *result_reg,
@@ -2596,12 +2560,9 @@ pub fn emit_non_from_clause_subquery(
     })
 }
 
-/// Emits the plan of an IN subquery of a dialect that types, whose
-/// comparison converts a column: `tests` has the value that the subquery
-/// stores for each column. The plan runs as a coroutine, and each row goes
-/// into the ephemeral index of the plan after the conversion. A hashed
-/// SubPlan of PostgreSQL computes the right side of its test expression for
-/// each row of the subquery in the same way (projRight in ExecInitSubPlan).
+/// Emits a typed IN subquery whose comparison converts a column. The plan runs as a
+/// coroutine, and each row is converted before it goes into the ephemeral index.
+/// - `tests`: the value that the subquery stores for each column.
 fn emit_converted_in_subquery(
     program: &mut ProgramBuilder,
     resolver: &Resolver,

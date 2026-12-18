@@ -62,24 +62,19 @@ impl RoleId {
     }
 }
 
-/// The role whose USAGE on a namespace of the main database a lookup of a
-/// name with a namespace needs, or none. The catalog context of a statement
-/// and the dialect's typer of the statement share one value, so the names
-/// that the engine looks up and the names that the typer looks up need the
-/// same privileges. A clone shares the value.
+/// The role that needs USAGE on a main database namespace for a qualified name lookup.
+/// The catalog and the typer share one value, so their lookups need the same privileges.
 #[derive(Debug, Clone)]
 pub struct UsageRole(Arc<Mutex<UsageState>>);
 
 /// The roles of a [UsageRole].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct UsageState {
-    /// The role of the statement, when the statement is a user's and its
-    /// role is not a superuser. The body of an SQL function is looked up as
-    /// this role, as PostgreSQL parses the body as the caller at each call.
+    /// The statement's role, when it is a user's role and not a superuser. SQL function
+    /// bodies are looked up as this role, as PostgreSQL binds them as the caller.
     statement: Option<RoleId>,
-    /// The role that a lookup needs now: the role of the statement, or None
-    /// in a definition that is stored, such as a policy, or while the
-    /// statement compiles something as the superuser.
+    /// The role that a lookup needs now: the statement's role, or None in a stored
+    /// definition (such as a policy) or while compiling something as the superuser.
     current: Option<RoleId>,
 }
 
@@ -97,13 +92,12 @@ impl UsageRole {
         Self(Arc::new(Mutex::new(UsageState::NONE)))
     }
 
-    /// The role whose USAGE a lookup of a name with a namespace needs now,
-    /// or None when no role needs it.
+    /// The role that a qualified name lookup needs now, or None.
     pub fn get(&self) -> Option<RoleId> {
         self.0.lock().current
     }
 
-    /// Makes the lookups need USAGE of `role`, the role of the statement.
+    /// Makes lookups need USAGE of `role`, the statement's role.
     pub(crate) fn set_statement_role(&self, role: RoleId) {
         *self.0.lock() = UsageState {
             statement: Some(role),
@@ -111,17 +105,17 @@ impl UsageRole {
         };
     }
 
-    /// Sets the role that a lookup needs now, and returns the one before.
+    /// Sets the role that a lookup needs now, and returns the old one.
     pub(crate) fn replace(&self, role: Option<RoleId>) -> Option<RoleId> {
         std::mem::replace(&mut self.0.lock().current, role)
     }
 
-    /// The role of the statement, or None.
+    /// The statement's role, or None.
     pub(crate) fn statement_role(&self) -> Option<RoleId> {
         self.0.lock().statement
     }
 
-    /// Sets both roles, and returns the ones before.
+    /// Sets both roles, and returns the old ones.
     pub(crate) fn replace_state(&self, state: UsageState) -> UsageState {
         std::mem::replace(&mut *self.0.lock(), state)
     }

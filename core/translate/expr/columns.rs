@@ -121,8 +121,7 @@ pub fn emit_stored_column(
         Some(table) => {
             let column = &table.columns()[column_index];
             let custom_type = match column.value_type() {
-                // The typer gave the column its type, so it has no custom
-                // type of the engine.
+                // The typer gave the column its type, so it has no SQLite custom type.
                 Some(_) => None,
                 None => resolver
                     .schema()

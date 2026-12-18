@@ -615,7 +615,7 @@ fn validate_check_types_in_expr(
                 validate_check_types_in_expr(arg, columns, resolver)?;
             }
         }
-        // The dialect typed the expression, so it checked the types.
+        // The typer already checked the types.
         ast::Expr::Typed(_) => {}
         ast::Expr::Unresolved(_) => unreachable!("name binding replaces each unresolved node"),
         // The child expressions of these variants are not checked. SQLite accepts
@@ -699,8 +699,7 @@ fn validate(
                     ast::ColumnConstraint::Default(expr) => {
                         validate_default_expr(expr, col_i)?;
                     }
-                    // In a dialect that types, the typer reads the collation
-                    // with the type of the column.
+                    // In a typed dialect, the typer reads the collation with the column's type.
                     ast::ColumnConstraint::Collate { .. } if binder.typing.is_typed() => {}
                     ast::ColumnConstraint::Collate { collation_name } => {
                         let collation = resolver.resolve_collation(collation_name.as_str())?;
@@ -850,16 +849,12 @@ fn validate(
                     check_index_key_column_type(column, &table, binder, connection.mvcc_enabled())?;
                 }
             }
-            // The row id of a table orders the values of its alias column
-            // as the engine orders integers.
+            // The table's rows are in rowid order, which orders alias values as integers.
             if let Some((_, column)) = table.get_rowid_alias_column() {
                 if let Some(ty) = column.value_type() {
                     check_index_key_column_type(column, &table, binder, connection.mvcc_enabled())?;
-                    // FIXME(pg-opfamily): the tree of a table is in the
-                    // order of its row ids, and no comparison function of a
-                    // dialect can change that order. PostgreSQL keeps a
-                    // primary key in an index, in the order of the operator
-                    // class of its column.
+                    // FIXME(pg-opfamily): a table's rows are in rowid order, and no typed
+                    // comparison can change it. PostgreSQL keeps a primary key in an index.
                     crate::translate::collate::engine_order_collation(
                         resolver.typer(),
                         ty,
@@ -909,14 +904,9 @@ fn check_foreign_key_targets(
     Ok(())
 }
 
-/// Fails with the error of the dialect that types with `typer` when a column
-/// of the foreign key `fk` of the table `child` has a type that cannot be
-/// compared with the type of the column of `parent` that it references, as
-/// PostgreSQL's ATAddForeignKeyConstraint fails. `parent` is `child` when
-/// the key references its own table. A column that the key names and the
-/// table does not have is not checked here: a later check reports it. Two
-/// columns with no type of a dialect are not checked: the engine compares
-/// their stored values, whatever they are.
+/// Fails when a column of the foreign key `fk` cannot be compared with the parent column it
+/// references, as in PostgreSQL. Skips missing columns (a later check reports them) and pairs
+/// of untyped columns.
 pub(super) fn check_foreign_key_column_types(
     typer: Option<&dyn crate::dialect::DialectTyper>,
     fk: &ForeignKey,
@@ -1303,9 +1293,7 @@ pub(crate) fn check_column_type(
     is_strict: bool,
     catalog: &CatalogContext,
 ) -> Result<()> {
-    // The typer refuses a type that the dialect does not have when the
-    // column is built ([crate::dialect::DialectTyper::type_of_declaration]). The
-    // rules below are the rules of the engine for the types that it knows.
+    // The typer already refused unknown types when it built the column. These are SQLite's rules.
     if catalog.typer_if_any().is_some() {
         return Ok(());
     }
@@ -1387,9 +1375,8 @@ struct CtasInfo {
     schema_sql: String,
     column_names: Vec<String>,
     strict: bool,
-    /// Whether `schema_sql` is in the syntax of the dialect of the
-    /// statement, for columns with the types of its typer
-    /// ([typed_ctas_columns]). If not, it is the text of the engine.
+    /// Whether `schema_sql` is in the dialect's syntax ([typed_ctas_columns]). If not, it is
+    /// SQLite text.
     dialect_text: bool,
 }
 
@@ -1442,8 +1429,7 @@ fn derive_ctas_schema(
         .collect();
     crate::translate::plan::make_column_names_unique(resolver.schema().ident_rules(), &mut names);
 
-    // The typer of the statement gave each result column its type, or the
-    // columns have none and the engine has the rules.
+    // Typed result columns come from the typer. Without a typer they are None.
     if let Some(types) = plan.result_value_types() {
         let (sql_parts, col_defs) = typed_ctas_columns(types, &names, resolver)?;
         let info = CtasInfo {
@@ -1523,13 +1509,9 @@ fn derive_ctas_schema(
     Ok((info, col_defs))
 }
 
-/// The definitions of the columns `names` that CREATE TABLE AS makes for
-/// result columns with `types`, the types that the typer of the statement
-/// gave them, with the SQL text of each. A column gets
-/// the type and the collation of its result column, as in PostgreSQL's
-/// intorel_startup. The stored text names each type with a quoted name, so
-/// that reading it back gives the same type: a bare `char` or `bit` is read
-/// with a type modifier in PostgreSQL.
+/// The column definitions and SQL text that CREATE TABLE AS makes for typed result columns.
+/// Each type name is quoted, so that it reads back as the same type: in PostgreSQL a bare
+/// `char` or `bit` gets a type modifier.
 fn typed_ctas_columns(
     types: Vec<ast::ValueType>,
     names: &[String],
@@ -1554,8 +1536,7 @@ fn typed_ctas_columns(
             read_back == ty,
             "the declared type of a column of CREATE TABLE AS reads back as the type of the column"
         );
-        // Each name is in double quotes, so that a dialect that folds the
-        // case of a name without quotes, as PostgreSQL does, reads it as it is.
+        // Quote each name so that a dialect that folds unquoted names, like PostgreSQL, keeps it.
         let quoted = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
         let mut text = format!("{} {}", quoted(name), quoted(&declared.ty.name));
         if let Some(size) = &declared.ty.size {
@@ -1848,8 +1829,7 @@ pub fn translate_create_table(
         normalize_ident(resolver.schema().ident_rules(), tbl_name.name.as_str());
     let mangled_tbl_name = resolver.mangle_name(namespace, &normalized_tbl_name);
 
-    // The custom types of the engine have arrays. With no custom types, the
-    // dialect decides whether a column can have an array type.
+    // SQLite custom types have arrays. Without them, the dialect decides about array columns.
     if !connection.experimental_custom_types_enabled() {
         if let ast::CreateTableBody::ColumnsAndConstraints { columns, .. } = &body {
             for col in columns {
@@ -2062,8 +2042,7 @@ pub fn translate_create_table(
         column.bind_default(resolver)?;
     }
     for column in table.columns() {
-        // The typer converted the DEFAULT of a column with a type of the
-        // dialect when it bound the DEFAULT.
+        // The typer already converted the DEFAULT of a typed column.
         if column.value_type().is_none() {
             check_default_type(column, resolver)?;
         }
@@ -2118,8 +2097,8 @@ pub fn translate_create_table(
         })
         .collect();
     let text = if let Some(ref info) = ctas_info {
-        // The dialect stores a text in its own syntax as it stores the text
-        // of a CREATE TABLE statement, so that it reads the types back.
+        // The dialect stores the text in its own syntax, like a CREATE TABLE,
+        // so that it reads the types back.
         match info.dialect_text {
             true => TableText::Statement(&info.schema_sql),
             false => TableText::FromSelect(&info.schema_sql),

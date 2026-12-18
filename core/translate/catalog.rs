@@ -49,11 +49,8 @@ pub(crate) struct CatalogContext<'a> {
     /// The first one is where CREATE puts an object whose name has no
     /// qualifier.
     search_order: crate::namespace::SearchOrder,
-    /// The role that needs USAGE on a namespace of the main database to look
-    /// an object up in it, or none: the statement is the engine's, or its
-    /// role is a superuser. See
-    /// [`CatalogContext::limit_to_usable_namespaces`]. The typer of the
-    /// statement shares it, and a fork shares it.
+    /// The role that needs USAGE on a main database namespace to look an object up in it.
+    /// None for an internal statement or a superuser. The typer shares it.
     usage_role: UsageRole,
 }
 
@@ -154,8 +151,7 @@ impl<'a> CatalogContext<'a> {
         self.usage_role.set_statement_role(role);
     }
 
-    /// The namespaces in which the statement looks up a name without a
-    /// namespace, in order.
+    /// The search path: where the statement looks up an unqualified name, in order.
     pub(super) fn search_order(&self) -> &[NamespaceRef] {
         &self.search_order
     }
@@ -170,11 +166,8 @@ impl<'a> CatalogContext<'a> {
         result
     }
 
-    /// Runs `f` with the USAGE checks of the role of the statement, for the
-    /// body of an SQL function. PostgreSQL parses the body as the caller at
-    /// each call, also when a definition that is stored calls the function.
-    /// tursopg refuses SECURITY DEFINER, so the caller is always the role
-    /// that a lookup in the body needs.
+    /// Runs `f` with the statement role's USAGE checks, for an SQL function body. PostgreSQL
+    /// binds the body as the caller, and tursopg refuses SECURITY DEFINER.
     pub(super) fn as_caller_of_function_body<T>(&self, f: impl FnOnce() -> T) -> T {
         let role = self.usage_role.replace(self.usage_role.statement_role());
         let result = f();
@@ -182,15 +175,13 @@ impl<'a> CatalogContext<'a> {
         result
     }
 
-    /// Sets the roles whose USAGE on a namespace a lookup needs, and returns
-    /// the ones before. [UsageState::NONE] while the statement compiles
-    /// something as the superuser.
+    /// Sets the roles that need USAGE for a lookup and returns the old ones.
+    /// [UsageState::NONE] while the statement compiles something as the superuser.
     pub(super) fn replace_usage_state(&self, state: UsageState) -> UsageState {
         self.usage_role.replace_state(state)
     }
 
-    /// The role whose USAGE a lookup needs, shared with the typer of the
-    /// statement.
+    /// The role that needs USAGE for a lookup, shared with the typer.
     pub(super) fn usage_role(&self) -> &UsageRole {
         &self.usage_role
     }
@@ -241,11 +232,8 @@ impl<'a> CatalogContext<'a> {
         self.schema
     }
 
-    /// The context of a statement that the engine writes about its own
-    /// tables while it compiles the statement of this context. It has the
-    /// rules of every statement of the engine (see
-    /// [`crate::statement::StatementOrigin::is_engine`]): the dialect of the
-    /// engine, names looked up in every database, and no USAGE checks.
+    /// The context for an internal statement about SQLite tables that the engine writes while
+    /// it compiles this statement. No search path and no USAGE checks.
     pub(super) fn for_engine_statement(&self) -> Self {
         Self::new(
             self.schema,
@@ -260,18 +248,16 @@ impl<'a> CatalogContext<'a> {
         )
     }
 
-    /// The typer of the dialect for the schema of the statement, which
-    /// holds the types and functions of users. For code that holds a typed
-    /// node or a typed column: only a dialect with a typer makes them.
+    /// The typer for the statement's schema. For code that holds a typed node or column,
+    /// which only a typed dialect makes.
     #[track_caller]
     pub(super) fn typer(&self) -> &dyn crate::dialect::DialectTyper {
         self.typer_if_any()
             .expect("only a dialect with a typer has typed nodes and typed columns")
     }
 
-    /// [Self::typer] for code that holds no typed node and no typed column,
-    /// and hands the typer on to code that reads one. None when the dialect
-    /// has no typer.
+    /// [Self::typer] for code that holds nothing typed but passes the typer on.
+    /// None without a typer.
     pub(super) fn typer_if_any(&self) -> Option<&dyn crate::dialect::DialectTyper> {
         self.dialect.typer(Some(self.schema))
     }

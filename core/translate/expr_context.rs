@@ -100,15 +100,14 @@ impl<'a, 'schema> ExprContext<'a, 'schema> {
         expr_collation(expr, self)
     }
 
-    /// [Self::expr_collation] for a key that the statement sorts.
+    /// [Self::expr_collation] for a sort key.
     pub(super) fn sort_key_collation(&self, expr: &Expr) -> Result<CollationSeq> {
         sort_key_collation(expr, self)
     }
 
-    /// The type that the typer of the statement gave `expr`, a bound
-    /// expression, or None when the statement has no typer.
+    /// The typer's type of the bound expression `expr`, or None without a typer.
     pub(super) fn dialect_type(&self, expr: &Expr) -> Result<Option<crate::ast::ValueType>> {
-        // An expression of the schema reads the columns of its own table.
+        // A schema expression reads the columns of its own table.
         if let Some(schema_table) = self.schema_table {
             return Ok(self.resolver.typing.schema_value_type(
                 expr,

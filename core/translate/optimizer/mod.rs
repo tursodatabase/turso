@@ -2718,8 +2718,7 @@ fn where_term_rejects_null_row(
             ast::Typed::Relabel { arg, .. }
             | ast::Typed::CoerceViaIo { arg, .. }
             | ast::Typed::Collate { arg, .. } => rejects(arg),
-            // The other typed nodes can give a value that is not NULL for
-            // NULL inputs, or the check is not written for them yet.
+            // Other typed nodes can return non-NULL for NULL input, or are not handled yet.
             _ => false,
         },
         ast::Expr::Unresolved(_) => {
@@ -3555,8 +3554,8 @@ fn operation_for_unmatched_right_rows(
                 resolver,
             )
         }
-        // The arguments read no table on the left: a LATERAL reference is
-        // refused for a join that keeps unmatched right rows.
+        // The arguments read no table on the left. A LATERAL reference is refused for a join
+        // that keeps unmatched right rows.
         AccessMethodParams::FunctionScan => Ok(unmatched_table.op.clone()),
         AccessMethodParams::VirtualTable(access) => build_vtab_scan_op(
             where_clause_for_unmatched_rows,
@@ -3877,7 +3876,7 @@ fn apply_table_access_plan(
                 table_references.joined_tables_mut()[table_idx].op =
                     Operation::Scan(Scan::RecursiveCteInput);
             }
-            // The scan that name binding made has the arguments.
+            // Name binding already put the arguments in the scan.
             AccessMethodParams::FunctionScan => {}
             AccessMethodParams::MaterializedSubquery {
                 index,
@@ -4626,18 +4625,12 @@ impl Optimizable for ast::Expr {
                 same_for_whole_statement && args.iter().all(|arg| arg.is_constant(resolver))
             }
             Expr::FunctionCallStar { .. } => false,
-            // The typer gives each call its volatility. Only an immutable
-            // call is computed once, as PostgreSQL's eval_const_expressions
-            // folds only immutable functions: a stable call such as
-            // current_setting() runs for each row, so that it sees what a
-            // volatile call such as set_config() did before it in the row.
+            // Only an immutable call is computed once. A stable call such as current_setting()
+            // runs for each row, to see what a volatile set_config() did before it.
             Expr::Typed(typed) => {
-                // The node around a CaseTest or a CoerceToDomainValue
-                // supplies its value, and the query of an aggregate computes
-                // its value from the rows. PostgreSQL does not compute a
-                // CoerceToDomain before the statement runs
-                // (eval_const_expressions), so that its checks fail only when
-                // a row needs the value.
+                // A CaseTest or CoerceToDomainValue node gets its value from the node around it,
+                // and an aggregate from the rows. PostgreSQL never folds CoerceToDomain, so its
+                // checks fail only when a row needs the value.
                 let mut constant = !matches!(
                     typed.as_ref(),
                     ast::Typed::CaseTest { .. }

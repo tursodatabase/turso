@@ -41,17 +41,9 @@ pub trait DialectChecks {
         array_dimensions: u32,
     ) -> Result<()>;
 
-    /// Checks that a bound expression of the schema of kind `kind` gives the
-    /// same value each time it runs with the same row. `calls_not_immutable`
-    /// finds whether the expression calls a function that is not immutable.
-    /// It walks the expression, so a dialect that accepts every expression
-    /// here does not call it.
-    ///
-    /// SQLite has no check of the whole expression: the engine refuses a
-    /// function that is not deterministic where it binds the call.
-    /// PostgreSQL refuses a generated column, an index expression and an
-    /// index predicate that are not immutable (42P17), and accepts a CHECK
-    /// and a policy.
+    /// Checks that a stored expression of kind `kind` is immutable. SQLite accepts everything
+    /// here. PostgreSQL refuses a generated column, an index expression and an index predicate
+    /// that are not immutable (42P17).
     fn check_schema_expression_is_immutable(
         &self,
         kind: SelfReference,
@@ -200,10 +192,6 @@ pub trait DialectChecks {
         column_index: usize,
     ) -> Result<()>;
 
-    /// Checks a column of CREATE TABLE whose declared type is an array
-    /// (`INTEGER[]`).
-    ///
-    /// SQLite refuses the column: its CREATE TABLE makes no array column.
-    /// A dialect whose typer gives the column its type accepts it.
+    /// Checks a CREATE TABLE column with an array type (`INTEGER[]`). SQLite refuses it.
     fn check_array_column_type(&self) -> Result<()>;
 }

@@ -3143,23 +3143,9 @@ fn a_declared_parameter_of_an_unregistered_type_is_refused() {
     }
 }
 
-/// A dialect that types, for the tests of the typer hooks of name binding and
-/// of the code that a dialect gives for its values. It parses SQL as SQLite
-/// does. Its typer has a few types with different stored forms, a few
-/// operators and functions, and one assignment cast, from integer to text.
-/// The typer keeps a log of the hooks that name binding calls, and each code
-/// counts its calls.
-///
-/// The rules of the dialect are not the rules of the engine, so that a test
-/// sees when the engine computes a value with a rule of its own:
-///
-/// - `text = text` ignores the case of ASCII letters, except with the
-///   collation `exact`.
-/// - `integer % integer` is `left * 10 + right`.
-/// - The cast from integer to text writes `#` before the digits.
-/// - `integer + integer` fails outside the range of 4 bytes.
-/// - Each code fails the test when an argument is not in the stored form of
-///   its type, or when its call site does not have the types of its function.
+/// A typed test dialect whose rules differ from SQLite's, so a test sees when the engine
+/// falls back to a SQLite rule. Each code fails the test when it gets a value that is not
+/// in its type's stored form.
 mod typing {
     use super::*;
     use std::collections::HashMap;
@@ -3191,8 +3177,7 @@ mod typing {
     const CSTRING: TypeId = TypeId(2275);
     /// Stored as a float, which can be NaN.
     const FLOAT: TypeId = TypeId(701);
-    /// Stored as an integer in the range of 4 bytes. Two values compare by
-    /// their absolute values, which is no order of the engine.
+    /// Stored as an integer. Values compare by absolute value, which no SQLite order does.
     const ABS: TypeId = TypeId(9200);
 
     /// The collation with which `text = text` compares every byte.
@@ -3236,10 +3221,7 @@ mod typing {
     const ABS_CMP: FunctionId = FunctionId(9203);
     const ABS_OUT: FunctionId = FunctionId(9204);
     const ABS_FAMILY: OperatorFamily = OperatorFamily(9200);
-    /// An integer of another type than INT. The two types are in one
-    /// operator family, which has operators between them, and the engine
-    /// orders a stored value of one against a stored value of the other as
-    /// the family does.
+    /// A second integer type, in one operator family with INT.
     const BIG: TypeId = TypeId(20);
     const BIG_EQ: (OperatorId, FunctionId) = (OperatorId(410), FunctionId(467));
     const BIG_LT: (OperatorId, FunctionId) = (OperatorId(412), FunctionId(469));
@@ -3276,10 +3258,8 @@ mod typing {
         }
     }
 
-    /// The type that a type name of a statement names. The last four names
-    /// are names for which SQLite's rules give a column an affinity that
-    /// would change the stored form of the type: NUMERIC and INTEGER for a
-    /// text, TEXT for a boolean, and REAL for an integer.
+    /// The type for a type name. For the last four names, SQLite's affinity would change the
+    /// stored value.
     fn named_type(name: &str) -> Option<TypeId> {
         match name.to_ascii_uppercase().as_str() {
             "INTEGER" | "INT" => Some(INT),
@@ -3310,7 +3290,6 @@ mod typing {
         LimboError::ParseError(message)
     }
 
-    /// An error that the code of the dialect raises when it runs.
     fn dialect_error(code: &'static str, message: String) -> LimboError {
         LimboError::Dialect(Box::new(DialectError {
             code,
@@ -3332,8 +3311,7 @@ mod typing {
         Value::build_text(value.into())
     }
 
-    /// Fails the test when `value` is not NULL and not in the stored form of
-    /// `ty`. The engine must not convert a value of the dialect.
+    /// Fails the test when a non-NULL value is not in the stored form of `ty`.
     #[track_caller]
     fn assert_stored(value: &Value, ty: TypeId) {
         let stored = match (value, ty) {
@@ -3382,9 +3360,8 @@ mod typing {
         )
     }
 
-    /// The stored form of an array of `element`: for each element, a byte
-    /// that is 0 for NULL and 1 for a value, and then the value: 4 bytes of
-    /// an integer, or the length in 4 bytes and the bytes of a text.
+    /// For each element: a byte that is 0 for NULL and 1 for a value, then 4 bytes for an
+    /// integer, or a 4-byte length and the bytes for a text.
     fn encode_array(element: TypeId, values: &[Value]) -> Value {
         let mut bytes = Vec::new();
         for value in values {
@@ -3428,8 +3405,7 @@ mod typing {
         values
     }
 
-    /// The text of `value` of type `ty`, as the output function of the type
-    /// writes it.
+    /// The text that the output function of `ty` writes for `value`.
     fn render(ty: TypeId, value: &Value) -> String {
         let list = |element, value: &Value, null: &str| {
             decode_array(element, value)
@@ -3453,10 +3429,8 @@ mod typing {
         }
     }
 
-    /// The order of two texts of the test dialect, which is no order of the
-    /// engine: the order of the letters is reversed, and the case of ASCII
-    /// letters does not count. With the collation `exact`, the case counts,
-    /// and the order is still reversed.
+    /// Reversed order that ignores ASCII case, except with the collation `exact`.
+    /// SQLite has no such order.
     fn text_order(collation: CollationId, left: &str, right: &str) -> std::cmp::Ordering {
         if collation == EXACT {
             right.cmp(left)
@@ -3465,8 +3439,7 @@ mod typing {
         }
     }
 
-    /// The order of two keys of the test dialect, as the comparison function
-    /// `function` gives it. A text `'!'` has no order: the function fails.
+    /// Compares two keys with `function`. Fails for the text `'!'`, which has no order.
     fn compare_keys(
         function: FunctionId,
         collation: CollationId,
@@ -3496,8 +3469,7 @@ mod typing {
         *count
     }
 
-    /// The code of a function: the call site, the arguments, and the count of
-    /// calls of the function, which includes this call.
+    /// A function's code. The last argument is the call count, this call included.
     type Run = fn(&CallContext<'_>, &[&Value], usize) -> Result<Value>;
 
     /// A function of the test dialect that gives one value for each call.
@@ -3514,8 +3486,7 @@ mod typing {
         run: Run,
     }
 
-    /// A strict and immutable function that a statement does not call by its
-    /// name.
+    /// A strict, immutable function that SQL cannot call by name.
     const fn function(
         id: FunctionId,
         name: &'static str,
@@ -3577,8 +3548,7 @@ mod typing {
                 Ok(boolean(args[0] == args[1]))
             })
         },
-        // The result is the order of the two values, which is of no type of
-        // the statement. The call site has the type of the values for it.
+        // Returns -1, 0 or 1.
         function(INT_CMP, "int_cmp", &[INT, INT], INT, |_, args, _| {
             Ok(integer(int(args[0]).cmp(&int(args[1])) as i64))
         }),
@@ -3734,8 +3704,7 @@ mod typing {
                 "none"
             }))
         }),
-        // Functions written in SQL, with the bodies of [sql_function_body].
-        // The binder puts the body in place of each call, so none runs.
+        // Written in SQL ([sql_function_body]). The binder inlines each call, so none runs.
         callable(9301, "add_one", &[INT], INT, run_sql_function),
         callable(9302, "add_self", &[INT], INT, run_sql_function),
         callable(9303, "forever", &[INT], INT, run_sql_function),
@@ -3793,7 +3762,6 @@ mod typing {
         unreachable!("a call of a function written in SQL is inlined")
     }
 
-    /// The body of the function `id` when it is written in SQL.
     fn sql_function_body(id: FunctionId) -> Option<Expr> {
         let parameter = || {
             Box::new(Expr::Parameter(ast::Parameter::indexed(
@@ -3888,8 +3856,7 @@ mod typing {
         }
     }
 
-    /// The comparison of two keys with a comparison function. It counts its
-    /// calls under the name of the function, with `.keys` after it.
+    /// A key comparison function. It counts its calls as `<function>.keys`.
     #[derive(Debug)]
     struct MockComparison {
         function: FunctionId,
@@ -4075,8 +4042,7 @@ mod typing {
         }
     }
 
-    /// The state of one group: the count of the rows, the sum of the values,
-    /// and the texts of the values, of which each aggregate uses its part.
+    /// The state of one group. Each aggregate uses only its part.
     #[derive(Debug)]
     struct MockAggregateState {
         aggregate: MockAggregate,
@@ -4097,8 +4063,7 @@ mod typing {
             }
             match (aggregate.function, values.as_slice()) {
                 (COUNT_STAR, []) => self.count += 1,
-                // The aggregates skip a NULL argument, as an aggregate with a
-                // strict transition function does in PostgreSQL.
+                // Skip a NULL argument, like a strict transition function in PostgreSQL.
                 (_, [Value::Null]) => {}
                 (COUNT, [_]) => self.count += 1,
                 (SUM, [value]) => self.sum = Some(self.sum.unwrap_or(0) + int(value)),
@@ -4128,22 +4093,19 @@ mod typing {
     }
 
     impl TypingDialect {
-        /// Takes the log of the hooks that name binding called since the
-        /// last call.
+        /// Takes the log of typer hooks called since the last call.
         pub(super) fn take_log(&self) -> Vec<String> {
             std::mem::take(&mut self.typer.log.lock().unwrap())
         }
 
-        /// Makes the typer leave each literal as the parser wrote it, which
-        /// a typer must not do.
+        /// Makes the typer keep each literal as parsed, which a real typer must not do.
         pub(super) fn keep_literals(&self) {
             self.typer
                 .keeps_literals
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
 
-        /// The count of the calls of the code `name` since the last call of
-        /// [Self::reset_calls].
+        /// How many times the code `name` ran since [Self::reset_calls].
         pub(super) fn calls(&self, name: &str) -> usize {
             self.typer
                 .calls
@@ -4170,7 +4132,7 @@ mod typing {
             "typing-test"
         }
 
-        // The code of the typer tests each count (NodeCode::RowCount).
+        // The typer's code tests each count (NodeCode::RowCount).
         fn row_count_evaluation(&self) -> turso_core::dialect::RowCountEvaluation {
             turso_core::dialect::RowCountEvaluation::DialectCode
         }
@@ -4182,8 +4144,7 @@ mod typing {
             Some(&self.typer)
         }
 
-        // The typer gives each expression its type, so the engine has no
-        // question about a type for this dialect.
+        // The typer types every expression, so the engine never asks.
         fn type_of(
             &self,
             _expr: &Expr,
@@ -4206,13 +4167,9 @@ mod typing {
             true
         }
 
-        // The table of a stored definition gets its column types from this
-        // dialect, and not from the dialect that the other methods forward
-        // to. A table of the engine keeps the types of the engine: the
-        // statements of the engine read it, and they have no typer. Only
-        // the name is read before the choice, because a table of this
-        // dialect can have what the engine does not know, such as a
-        // collation of the typer.
+        // A stored table gets its column types from this dialect. A SQLite table keeps SQLite
+        // types, because SQLite statements have no typer. Read only the name first, because
+        // SQLite does not know everything in a typed table, such as a typer's collation.
         fn parse_table_sql(&self, sql: &str, root_page: i64) -> Result<BTreeTable> {
             let Stmt::CreateTable { tbl_name, .. } = SqliteDialect.parse_table_sql_ast(sql)? else {
                 unreachable!("parse_table_sql_ast gives only CREATE TABLE");
@@ -4235,8 +4192,7 @@ mod typing {
             Ok(())
         }
 
-        // As PostgreSQL: the typer gives the volatility of each function,
-        // and a generated column or an index reads only immutable ones.
+        // As in PostgreSQL: a generated column or an index can call only immutable functions.
         fn check_schema_expression_is_immutable(
             &self,
             kind: SelfReference,
@@ -4380,9 +4336,7 @@ mod typing {
                 compare: Some(compare),
                 hash: None,
                 collation: ty.collation,
-                // The engine orders two stored integers as int_cmp does. It
-                // does not order two texts as text_cmp does, nor two
-                // integers as abs_cmp does.
+                // SQLite orders integers as int_cmp does, but not as abs_cmp or text_cmp do.
                 engine_order: matches!(ty.ty.id, INT | BIG),
             })
         }
@@ -4394,8 +4348,7 @@ mod typing {
             key: ValueType,
             key_side: BinaryExprSide,
         ) -> Result<Option<KeySearch>> {
-            // The types of the operands of each operator of an operator
-            // family, and what the operator tests.
+            // Each operator of a family: its operand types and what it tests.
             let members = [
                 (INT_EQ.0, INT, INT, Strategy::Equal),
                 (INT_LT.0, INT, INT, Strategy::Less),
@@ -4428,8 +4381,7 @@ mod typing {
                     },
                 ),
             };
-            // The operator is in the family of the key only when it takes
-            // the type of the key.
+            // An operator is in the key's family only when it takes the key's type.
             if key.ty.id != key_type {
                 return Ok(None);
             }
@@ -4437,18 +4389,15 @@ mod typing {
             if order.collation != input_collation {
                 return Ok(None);
             }
-            // The dialect states the engine's order across two types for a
-            // search on a BIGINT key with an INTEGER value, and not for the
-            // other pair, so that a test sees which answer the planner
-            // reads.
+            // Cross-type search works only for a BIGINT key and an INTEGER value, so a test sees
+            // which answer the planner reads.
             if key_type != probe_type && (key_type, probe_type) != (BIG, INT) {
                 return Ok(None);
             }
             Ok(Some(KeySearch { strategy, order }))
         }
 
-        // The test dialect has no function that gives the hash key of a
-        // value, so a join tests each pair of rows with the operator.
+        // The test dialect has no hash functions.
         fn hash_keys(
             &self,
             _operator: OperatorId,
@@ -4474,15 +4423,11 @@ mod typing {
         }
 
         fn call_schema_qualifier(&self, _target: CallTarget) -> Option<String> {
-            // Each function and type of the test dialect is found by its
-            // name alone.
             None
         }
 
         fn primary_key_is_row_id(&self, ty: ValueType) -> Result<bool> {
-            // An INTEGER and a BIGINT store an integer, in the order of
-            // integers. An ABSINT stores an integer too, but its order is
-            // not the order of the row ids.
+            // ABSINT stores an integer too, but its order is not the row id order.
             Ok(matches!(ty.ty.id, INT | BIG))
         }
 
@@ -4501,8 +4446,7 @@ mod typing {
             )
         }
 
-        // The mock compares the stored values of two key columns of one
-        // type, and refuses a key of two types.
+        // Compares stored values of two columns of the same type, and refuses two types.
         fn foreign_key_comparison(
             &self,
             _fk: &turso_core::schema::ForeignKey,
@@ -4658,8 +4602,7 @@ mod typing {
         }
 
         fn relabel_changes_stored_form(&self, _ty: TypeId) -> bool {
-            // The relabeled types of the test dialect are text types with
-            // the same stored form.
+            // The relabeled types of the test dialect are text types with the same stored form.
             false
         }
 
@@ -4738,9 +4681,8 @@ mod typing {
             self.type_of(expr, context)
         }
 
-        /// Gives the type that is common to `exprs` to each of them that is
-        /// a constant with no type, and returns it. Fails when two of them
-        /// have different types.
+        /// Gives the common type of `exprs` to each untyped constant among them, and returns it.
+        /// Fails when two of them have different types.
         fn settle_all(
             &mut self,
             exprs: &mut [Expr],
@@ -4771,8 +4713,7 @@ mod typing {
             Ok(common)
         }
 
-        /// The operator `name` on the types of `left` and `right`, after a
-        /// constant with no type took the type of the other operand.
+        /// The operator `name` for `left` and `right`. An untyped constant takes the other's type.
         fn choose_operator(
             &mut self,
             name: &str,
@@ -4820,8 +4761,7 @@ mod typing {
             }
         }
 
-        /// The collation that a function uses on `args`: the one collation
-        /// that an argument has.
+        /// The collation a function uses: the one collation that an argument has.
         fn input_collation(&self, args: &[&Expr], context: &dyn BoundTypes) -> CollationId {
             args.iter()
                 .map(|arg| self.value_type(arg, context).collation)
@@ -4849,10 +4789,8 @@ mod typing {
             }))
         }
 
-        /// Converts `expr` to `target` as an assignment does: a constant with
-        /// no type takes the type, an integer becomes text through the one
-        /// cast function of the dialect, and text and varchar have the same
-        /// stored form.
+        /// Converts `expr` to `target` as an assignment does. The only cast is integer to text,
+        /// and text and varchar have the same stored form.
         fn convert(
             &mut self,
             expr: &mut Expr,
@@ -4913,8 +4851,7 @@ mod typing {
                     collation: CollationId::NONE,
                     format: turso_core::ast::CoercionForm::ImplicitCast,
                 }),
-                // An array cast converts each element, which the node reads
-                // as a CaseTest.
+                // An array cast converts each element, which the node reads as a CaseTest.
                 (INT_ARRAY, TEXT_ARRAY) => typed(Typed::ArrayCoerce {
                     arg: expr,
                     element: typed(Typed::CoerceViaIo {
@@ -4931,8 +4868,7 @@ mod typing {
                     collation: CollationId::NONE,
                     format: turso_core::ast::CoercionForm::ImplicitCast,
                 }),
-                // The dialect has no cast function but the one of
-                // assignment, so each other cast goes through text.
+                // The only cast function is the assignment cast, so other casts go through text.
                 (_, INT | TEXT | PAIR) => typed(Typed::CoerceViaIo {
                     arg: expr,
                     source,
@@ -4950,9 +4886,8 @@ mod typing {
             })
         }
 
-        /// The typed node of a call that is no call of a function with a
-        /// pg_proc row: a node of its own in PostgreSQL's grammar. None when
-        /// `name` is not such a call.
+        /// The typed node for a call that is not a function call, such as `nan()`.
+        /// None for any other name.
         fn special_call(
             &mut self,
             name: &str,
@@ -5100,8 +5035,7 @@ mod typing {
                     };
                     (Typed::BooleanTest { arg, test }, BOOL)
                 }
-                // `scalar = ANY (array)` and the like. `same` is an equality
-                // that is not strict.
+                // `scalar = ANY (array)` and similar. `same` is an equality that is not strict.
                 ("eq_any" | "eq_all" | "same_any" | "same_all", [INT | UNKNOWN, INT_ARRAY]) => {
                     let mut args = take_arguments(call);
                     let (array, mut scalar) = (args.pop().unwrap(), args.pop().unwrap());
@@ -5226,8 +5160,7 @@ mod typing {
                         )))
                     }
                 },
-                // The dialect has no `<=`, so `x BETWEEN a AND b` is
-                // `NOT x < a AND NOT b < x`.
+                // The dialect has no `<=`, so `x BETWEEN a AND b` is `NOT x < a AND NOT b < x`.
                 Expr::Between {
                     lhs,
                     not,
@@ -5269,8 +5202,7 @@ mod typing {
                     let mut results = Vec::new();
                     for (when, then) in when_then_pairs {
                         conditions.push(match base_type {
-                            // The condition compares the operand, which the
-                            // CASE computes one time, with the value.
+                            // Compare the CASE operand, computed once, with the value.
                             Some(ty) => {
                                 let operand = typed(Typed::CaseTest {
                                     ty: DialectType::plain(ty),
@@ -5325,9 +5257,7 @@ mod typing {
                         collation: EXACT,
                     });
                 }
-                // The comparison of the left side of IN with the column of
-                // the subquery, as the test expression of PostgreSQL's
-                // SubLink: the column is a CaseTest node.
+                // Compares the left side of IN with the subquery column, which is a CaseTest node.
                 Expr::SubqueryResult {
                     subquery_id,
                     lhs: Some(lhs),
@@ -5428,16 +5358,14 @@ mod typing {
                     ""
                 },
             ));
-            // A call with OVER is a window call, also when its function is
-            // an aggregate (PostgreSQL's ParseFuncOrColumn).
+            // A call with OVER is a window call, even for an aggregate function.
             let chosen = |function, kind, result| ChosenCall {
                 target: CallTarget::Function(function),
                 kind: if shape.over { CallKind::Window } else { kind },
                 result: plain(result),
                 input_collation: CollationId::NONE,
             };
-            // Gives the one argument of the call the type `ty`, when it is
-            // a constant with no type.
+            // Gives the call's one argument the type `ty` when it is an untyped constant.
             let settle_argument = |typer: &mut Self, call: &mut Expr, ty: TypeId| {
                 if let Expr::FunctionCall { args, .. } = call {
                     typer.settle(&mut args[0], ty, context);
@@ -5466,9 +5394,7 @@ mod typing {
             }
             if let Some((node, result)) = self.special_call(&name, &types, call, context)? {
                 *call = typed(node);
-                // The node calls no function. The test dialect reads the
-                // name as the name of the type of the node, as PostgreSQL
-                // reads the call form of a cast.
+                // A cast in call form: the name is the type name. It calls no function.
                 return Ok(ChosenCall {
                     target: CallTarget::Cast(result),
                     kind: CallKind::Scalar,
@@ -5476,9 +5402,8 @@ mod typing {
                     input_collation: CollationId::NONE,
                 });
             }
-            // A function is the call when it has the name and the count of
-            // arguments, and each argument has the type of the function or
-            // is a constant with no type.
+            // A function matches by name and argument count, and each argument has its type or is
+            // an untyped constant.
             let function = FUNCTIONS.iter().find(|function| {
                 function.callable
                     && function.name == name
@@ -5584,9 +5509,8 @@ mod typing {
             Ok(())
         }
 
-        // As PostgreSQL does not call a strict function with a NULL
-        // argument: a body that calls a function that is not strict gives
-        // its value only when no parameter is NULL.
+        // A strict function gives NULL for any NULL argument, so a body that calls a non-strict
+        // function gives its value only when no parameter is NULL.
         fn make_sql_body_strict(
             &mut self,
             body: &mut Expr,
@@ -5706,9 +5630,7 @@ mod typing {
 
         fn value_type(&self, expr: &Expr, context: &dyn BoundTypes) -> ValueType {
             match expr {
-                // The type of GREATEST and LEAST is the type of the
-                // arguments, which the typer reads from them, as
-                // PostgreSQL's exprTypmod reads the modifier.
+                // GREATEST and LEAST have the type of their arguments.
                 Expr::Typed(typed) => match &**typed {
                     Typed::MinMax { args, .. } => self.value_type(&args[0], context),
                     _ => typed.value_type(BOOL),
@@ -5774,10 +5696,8 @@ mod typing {
     }
 }
 
-/// Makes a database with the tables `t(a INTEGER, b TEXT)`, with a unique
-/// index on `a`, `u(a INTEGER, c TEXT)` and `d(a INTEGER, b TEXT DEFAULT 8)`.
-/// SQLite's dialect creates the tables, because the code generator does not
-/// make code for typed nodes yet. Returns the dialect that types.
+/// Creates `t(a INTEGER, b TEXT)` with a unique index on `a`, `u(a INTEGER, c TEXT)` and
+/// `d(a INTEGER, b TEXT DEFAULT 8)` with the SQLite dialect. Returns the typed dialect.
 fn typing_schema(io: &Arc<dyn IO>, path: &str) -> Arc<typing::TypingDialect> {
     let db = open_db(io, path, Arc::new(SqliteDialect)).unwrap();
     let conn = db
@@ -5792,7 +5712,7 @@ fn typing_schema(io: &Arc<dyn IO>, path: &str) -> Arc<typing::TypingDialect> {
     Arc::new(typing::TypingDialect::default())
 }
 
-/// The database of [typing_schema], opened with the dialect that types.
+/// The database of [typing_schema], opened with the typed dialect.
 fn typing_db(path: &str) -> (Arc<typing::TypingDialect>, Arc<Database>, Arc<Connection>) {
     let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
     let dialect = typing_schema(&io, path);
@@ -5804,12 +5724,10 @@ fn typing_db(path: &str) -> (Arc<typing::TypingDialect>, Arc<Database>, Arc<Conn
     (dialect, db, conn)
 }
 
-/// The error of a statement that needs a comparison of keys whose order is
-/// not the engine's order of their stored values.
+/// The error when a key's order is not SQLite's order of its stored values.
 const NO_ENGINE_ORDER: &str = "a key that the engine cannot compare as the dialect does";
 
-/// Prepares `sql` and checks the hooks that name binding called, and that
-/// the error of the statement has the text `error`.
+/// Prepares `sql`, checks the typer hooks that were called, and checks the error text.
 #[track_caller]
 fn assert_typer_hooks(
     dialect: &typing::TypingDialect,
@@ -5831,9 +5749,7 @@ fn assert_typer_hooks(
     }
 }
 
-/// The typer converts the DEFAULT of a column to the type of the column when
-/// the schema is loaded, and the statement that prepares has the parameter
-/// types of the typer.
+/// The typer converts a DEFAULT to the column's type when the schema loads.
 #[test]
 fn typer_converts_defaults_and_ends_the_statement() {
     let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
@@ -5855,9 +5771,7 @@ fn typer_converts_defaults_and_ends_the_statement() {
     assert_eq!(statement.parameters().dialect_types(), Some(&[][..]));
 }
 
-/// Name binding gives each node to the typer after the children of the node, and
-/// completes each clause with its place. The result list is complete last, as
-/// PostgreSQL's transformSelectStmt completes it.
+/// The result list is completed last, as in PostgreSQL.
 #[test]
 fn typer_types_each_node_after_its_children_and_completes_each_clause() {
     let (dialect, _db, conn) =
@@ -5995,8 +5909,7 @@ fn typer_types_each_node_after_its_children_and_completes_each_clause() {
     );
 }
 
-/// An error of the typer is the error of the statement, and name binding calls
-/// no hook after it.
+/// No hook is called after a typer error.
 #[test]
 fn typer_errors_end_the_statement() {
     let (dialect, _db, conn) = typing_db("typer_errors_end_the_statement.db");
@@ -6066,9 +5979,7 @@ fn typer_errors_end_the_statement() {
     );
 }
 
-/// The arms of a set operation and the rows of a VALUES list get their common
-/// types from the typer. A set operation of three arms is two operations, the
-/// first one on the left, as in PostgreSQL's transformSetOperationTree.
+/// A set operation with three arms is two operations, left first, as in PostgreSQL.
 #[test]
 fn typer_unifies_set_operations_and_values() {
     let (dialect, _db, conn) = typing_db("typer_unifies_set_operations_and_values.db");
@@ -6210,7 +6121,6 @@ fn typer_unifies_set_operations_and_values() {
     );
 }
 
-/// The typer converts each value of an INSERT to its column.
 #[test]
 fn typer_converts_the_values_of_insert() {
     let (dialect, _db, conn) = typing_db("typer_converts_the_values_of_insert.db");
@@ -6228,9 +6138,8 @@ fn typer_converts_the_values_of_insert() {
         ],
         None,
     );
-    // The column `a` that the INSERT leaves out has no DEFAULT. The typer
-    // gets the NULL that the column stores, so that it can check the NULL
-    // against the type of the column.
+    // `a` has no DEFAULT. The typer gets the NULL that the column stores, to check it against
+    // the column's type.
     check(
         "INSERT INTO t (b) VALUES ('x')",
         &[
@@ -6366,8 +6275,7 @@ fn typer_converts_the_values_of_insert() {
     );
 }
 
-/// The typer converts each value of a SET to its column, in UPDATE and in ON
-/// CONFLICT DO UPDATE, and completes the conflict target as an index key.
+/// Also in ON CONFLICT DO UPDATE, where the conflict target is completed as an index key.
 #[test]
 fn typer_converts_the_values_of_update() {
     let (dialect, _db, conn) = typing_db("typer_converts_the_values_of_update.db");
@@ -6459,7 +6367,7 @@ fn typer_converts_the_values_of_update() {
     );
 }
 
-/// A RETURNING list is complete as the result list of a query is.
+/// A RETURNING list is completed like a query's result list.
 #[test]
 fn typer_completes_returning() {
     let (dialect, _db, conn) = typing_db("typer_completes_returning.db");
@@ -6516,8 +6424,7 @@ fn typer_completes_returning() {
     );
 }
 
-/// The typer chooses the equality of the columns that JOIN USING names, and
-/// types the condition of JOIN ON.
+/// Covers the equality of JOIN USING columns and the JOIN ON condition.
 #[test]
 fn typer_types_join_conditions() {
     let (dialect, _db, conn) = typing_db("typer_types_join_conditions.db");
@@ -6566,9 +6473,7 @@ fn typer_types_join_conditions() {
     );
 }
 
-/// The two queries of a recursive CTE are the arms of a set operation. The
-/// recursive query reads the type that the typer declares for each column of
-/// the first query, and the typer checks that type against the common type.
+/// The typer checks the type of each column of the first query against the common type.
 #[test]
 fn typer_checks_the_columns_of_a_recursive_cte() {
     let (dialect, _db, conn) = typing_db("typer_checks_the_columns_of_a_recursive_cte.db");
@@ -6638,8 +6543,7 @@ fn typer_checks_the_columns_of_a_recursive_cte() {
     );
 }
 
-/// A subquery is complete before the typer gets its result, and a query that
-/// reads a subquery in FROM or a CTE reads the types of its columns.
+/// A subquery is complete before the typer gets its result.
 #[test]
 fn typer_types_subqueries_in_every_clause() {
     let (dialect, _db, conn) = typing_db("typer_types_subqueries_in_every_clause.db");
@@ -6827,8 +6731,7 @@ fn typer_types_subqueries_in_every_clause() {
     );
 }
 
-/// The typer chooses an aggregate after the arguments, the ORDER BY and the
-/// FILTER of the call are typed and complete.
+/// The typer chooses an aggregate after its arguments, ORDER BY and FILTER are complete.
 #[test]
 fn typer_chooses_aggregates() {
     let (dialect, _db, conn) = typing_db("typer_chooses_aggregates.db");
@@ -6920,8 +6823,7 @@ fn typer_chooses_aggregates() {
     );
 }
 
-/// The typer chooses the function of a window call. The engine has no typed
-/// node for the call yet, so the statement fails after that.
+/// The statement then fails, because the engine has no typed node for a window call yet.
 #[test]
 fn typer_chooses_window_calls() {
     let (dialect, _db, conn) = typing_db("typer_chooses_window_calls.db");
@@ -6938,7 +6840,6 @@ fn typer_chooses_window_calls() {
     );
 }
 
-/// The typer types each parameter.
 #[test]
 fn typer_types_parameters() {
     let (dialect, _db, conn) = typing_db("typer_types_parameters.db");
@@ -6969,8 +6870,7 @@ fn typer_types_parameters() {
     );
 }
 
-/// Name binding checks each complete expression. A node that the typer did
-/// not replace is an error in the typer, so the check panics.
+/// A node that the typer did not replace is a typer bug, so binding panics.
 #[test]
 #[should_panic(expected = "the typer of the dialect left the Literal node in a bound expression")]
 fn typer_must_replace_each_node() {
@@ -6979,7 +6879,7 @@ fn typer_must_replace_each_node() {
     let _ = conn.prepare("SELECT 'x'");
 }
 
-/// A new database of the dialect that types, with no table.
+/// A new empty database with the typed dialect.
 fn typed_db(path: &str) -> (Arc<typing::TypingDialect>, Arc<Database>, Arc<Connection>) {
     let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
     let dialect = Arc::new(typing::TypingDialect::default());
@@ -6990,9 +6890,7 @@ fn typed_db(path: &str) -> (Arc<typing::TypingDialect>, Arc<Database>, Arc<Conne
     (dialect, db, conn)
 }
 
-/// A new database of the dialect that types, with the table
-/// `t(a INTEGER, b TEXT)` and its rows `(1, 'x')`, `(2, 'Y')` and
-/// `(3, NULL)`. The dialect creates and fills the table.
+/// A typed database with `t(a INTEGER, b TEXT)` and rows `(1, 'x')`, `(2, 'Y')`, `(3, NULL)`.
 fn typed_table_db(path: &str) -> (Arc<typing::TypingDialect>, Arc<Database>, Arc<Connection>) {
     let (dialect, db, conn) = typed_db(path);
     conn.execute("CREATE TABLE t (a INTEGER, b TEXT)").unwrap();
@@ -7003,10 +6901,8 @@ fn typed_table_db(path: &str) -> (Arc<typing::TypingDialect>, Arc<Database>, Arc
     (dialect, db, conn)
 }
 
-/// Each row of `rows` as a text: `|` is between the columns, NULL is `NULL`,
-/// a text is in quotes, and a blob is `x'..'` in hexadecimal. The text shows
-/// the stored form of each value, which is what a statement of a dialect
-/// that types returns.
+/// Each row as text: `|` between columns, `NULL`, texts in quotes, blobs as `x'..'`.
+/// It shows stored values, which is what a typed dialect returns.
 fn rows_as_text(rows: &[Vec<Value>]) -> Vec<String> {
     rows.iter()
         .map(|row| {
@@ -7053,8 +6949,7 @@ fn typed_error(conn: &Arc<Connection>, sql: &str) -> LimboError {
     }
 }
 
-/// Checks that `sql` fails when it is prepared, with SQLSTATE 0A000 and a
-/// message that has the text `message`.
+/// Checks that preparing `sql` fails with SQLSTATE 0A000 and a message that has `message`.
 #[track_caller]
 fn assert_not_supported(conn: &Arc<Connection>, sql: &str, message: &str) {
     match conn.prepare(sql).err() {
@@ -7063,10 +6958,7 @@ fn assert_not_supported(conn: &Arc<Connection>, sql: &str, message: &str) {
     }
 }
 
-/// The code of the dialect computes each value, and the engine computes none
-/// with a rule of its own. The rules of the test dialect are not the rules
-/// of the engine: the engine says that `3 % 4` is 3, that `'ab' = 'AB'` is
-/// false, and that the integer 5 in a text column is `'5'`.
+/// SQLite would say `3 % 4` is 3, `'ab' = 'AB'` is false, and 5 in a text column is `'5'`.
 #[test]
 fn typer_runs_the_code_of_the_dialect_and_no_engine_rule() {
     let (dialect, _db, conn) = typed_table_db("typer_runs_the_code_of_the_dialect.db");
@@ -7084,32 +6976,26 @@ fn typer_runs_the_code_of_the_dialect_and_no_engine_rule() {
     // A condition runs the same code.
     assert_eq!(typed_rows(&conn, "SELECT a FROM t WHERE b = 'X'"), ["1"]);
     assert_eq!(typed_rows(&conn, "SELECT a FROM t WHERE a % 1 = 21"), ["2"]);
-    // The assignment cast of the dialect writes the stored value.
+    // The dialect's assignment cast writes the stored value.
     conn.execute("INSERT INTO t VALUES (4, 5)").unwrap();
     assert_eq!(typed_rows(&conn, "SELECT b FROM t WHERE a = 4"), ["'#5'"]);
     assert_eq!(dialect.calls("int_to_text"), 1);
 }
 
-/// CREATE TABLE AS declares each column with the type name that the typer
-/// gives for the type of its values, and the typer reads the column back
-/// with that type. Before the typer gave the names, the engine asked for the
-/// affinity of a typed node and panicked.
+/// The typer reads each column back with the type it was declared with.
 #[test]
 fn typer_declares_the_columns_of_create_table_as() {
     let (_dialect, _db, conn) = typed_table_db("typer_declares_create_table_as.db");
     conn.execute("CREATE TABLE u AS SELECT a, b, a < 2 AS c, a + a AS d FROM t")
         .unwrap();
-    // The typer types the new columns: `+` takes integers only, `||` takes
-    // text only, and WHERE takes a boolean only.
+    // `+` takes only integers, `||` only text, and WHERE only a boolean.
     assert_eq!(
         typed_rows(&conn, "SELECT a + d, b || 'z' FROM u WHERE c"),
         ["3|'xz'"]
     );
 }
 
-/// The typer reads the collation of a column, so a collation that the engine
-/// does not have is no error. Before, the engine looked up the name in its
-/// own collations and failed.
+/// A collation that SQLite does not have is no error.
 #[test]
 fn typer_reads_the_collation_of_a_column() {
     let (_dialect, _db, conn) = typed_db("typer_reads_the_collation_of_a_column.db");
@@ -7119,11 +7005,8 @@ fn typer_reads_the_collation_of_a_column() {
     assert_eq!(typed_rows(&conn, "SELECT v || 'y' FROM c"), ["'xy'"]);
 }
 
-/// The instruction that calls a function does not call a strict function
-/// with a NULL argument, and calls each other function.
-/// A call of a function written in SQL is replaced with the body of the
-/// function, with the arguments in place of the parameters, as PostgreSQL
-/// inlines it. The function itself has no code to run.
+/// A call is replaced with the function's body, with the arguments in place of the
+/// parameters. A strict function is not called with a NULL argument.
 #[test]
 fn typer_inlines_a_function_written_in_sql() {
     let (dialect, _db, conn) = typed_table_db("typer_inlines_a_function_written_in_sql.db");
@@ -7154,9 +7037,8 @@ fn typer_inlines_a_function_written_in_sql() {
         let err = conn.prepare(sql).unwrap_err();
         assert!(err.to_string().contains(message), "{sql}: {err}");
     }
-    // A strict function gives NULL for a NULL argument, also when its body
-    // calls a function that is not strict: the typer makes the body so, and
-    // the argument takes the place of the parameter that the typer wrote.
+    // A strict function gives NULL for a NULL argument, even when its body calls a
+    // non-strict function.
     dialect.reset_calls();
     assert_eq!(
         typed_rows(&conn, "SELECT strict_nz(nullif(a, 1)) FROM t"),
@@ -7166,10 +7048,8 @@ fn typer_inlines_a_function_written_in_sql() {
     conn.close().unwrap();
 }
 
-/// The body of a function written in SQL can have a subquery that reads a
-/// table. The arguments of each call go into the subquery before it is
-/// planned, so the subquery reads the row of the call, and two calls do not
-/// share one result.
+/// The arguments go into the subquery before it is planned, so each call reads its own
+/// row and two calls do not share a result.
 #[test]
 fn typer_puts_the_arguments_in_a_subquery_of_a_function_body() {
     let (_dialect, _db, conn) =
@@ -7185,8 +7065,8 @@ fn typer_puts_the_arguments_in_a_subquery_of_a_function_body() {
     );
     check("SELECT a FROM t WHERE c_of(a) = 'three'", &["3"]);
     check("SELECT c_of(a + 2) FROM t WHERE a = 1", &["'three'"]);
-    // The subquery computes the argument for each row that it reads, so an
-    // argument that the query of the call must compute one time is refused.
+    // The subquery computes the argument for each row it reads, so an argument that must
+    // run only once is refused.
     for (sql, message) in [
         (
             "SELECT c_of(tick(a)) FROM t",
@@ -7211,10 +7091,8 @@ fn typer_puts_the_arguments_in_a_subquery_of_a_function_body() {
     conn.close().unwrap();
 }
 
-/// A level of an expression that is a function call takes the most stack to
-/// compile. The body of `deep` has 40 such levels. A call of it 40 such
-/// levels below the top of an expression makes 80 levels, which do not fit
-/// in a stack of 2 MiB, so the call is refused and not compiled.
+/// The body of `deep` has 40 call levels. Calling it 40 levels deep makes 80 levels,
+/// which do not fit in a 2 MiB stack, so the call is refused.
 #[test]
 fn typer_refuses_a_deep_inlined_call() {
     let run = || {
@@ -7258,9 +7136,8 @@ fn typer_runs_a_strict_function_on_no_null() {
     assert_eq!(dialect.calls("int_add"), 0);
 }
 
-/// A volatile function and a stable function run for each row. An immutable
-/// function on constants runs one time for the statement. PostgreSQL does
-/// the same: it computes ahead only an immutable function.
+/// Volatile and stable functions run for each row. An immutable function on constants
+/// runs once, as in PostgreSQL.
 #[test]
 fn typer_runs_a_function_as_often_as_its_volatility_says() {
     let (dialect, _db, conn) = typed_table_db("typer_runs_a_function_as_often.db");
@@ -7300,8 +7177,6 @@ fn typer_runs_a_function_as_often_as_its_volatility_says() {
     assert_eq!(dialect.calls("sql_value"), 3);
 }
 
-/// An error of the code of the dialect is the error of the statement, with
-/// no change.
 #[test]
 fn typer_passes_the_errors_of_the_code_on() {
     let (_dialect, _db, conn) = typed_table_db("typer_passes_the_errors_of_the_code_on.db");
@@ -7325,8 +7200,7 @@ fn typer_passes_the_errors_of_the_code_on() {
     );
 }
 
-/// A statement that needs code that the dialect does not have fails when it
-/// is prepared, with the error of the dialect.
+/// The statement fails when it is prepared, with the dialect's error.
 #[test]
 fn typer_refuses_a_statement_whose_code_the_dialect_does_not_have() {
     let (_dialect, _db, conn) = typed_table_db("typer_refuses_a_statement_with_no_code.db");
@@ -7350,8 +7224,7 @@ fn typer_refuses_a_statement_whose_code_the_dialect_does_not_have() {
     );
 }
 
-/// IS DISTINCT FROM and NULLIF call the equality function only on two values
-/// that are not NULL.
+/// IS DISTINCT FROM and NULLIF call the equality function only on two non-NULL values.
 #[test]
 fn typer_runs_distinct_and_nullif() {
     let (dialect, _db, conn) = typed_table_db("typer_runs_distinct_and_nullif.db");
@@ -7377,9 +7250,8 @@ fn typer_runs_distinct_and_nullif() {
     assert_eq!(dialect.calls("int_eq"), 3);
 }
 
-/// `x = ANY (array)` and `x = ALL (array)` stop at the element that decides
-/// the result, and follow the NULL rules of PostgreSQL's
-/// ExecEvalScalarArrayOp.
+/// `x = ANY (array)` and `x = ALL (array)` stop at the element that decides the result,
+/// and follow PostgreSQL's NULL rules.
 #[test]
 fn typer_runs_scalar_array_operators() {
     let (dialect, _db, conn) = typed_table_db("typer_runs_scalar_array_operators.db");
@@ -7391,8 +7263,7 @@ fn typer_runs_scalar_array_operators() {
     // ANY is true at the first true element.
     check("SELECT eq_any(2, arr(1, 2, 3))", &["1"], "int_eq", 2);
     check("SELECT eq_any(5, arr(1, 2))", &["0"], "int_eq", 2);
-    // A NULL element gives NULL when no element is true. The strict function
-    // does not run for it.
+    // A NULL element gives NULL when no element is true. The strict function skips it.
     check("SELECT eq_any(5, arr(1, NULL, 2))", &["NULL"], "int_eq", 2);
     check("SELECT eq_any(2, arr(1, NULL, 2))", &["1"], "int_eq", 2);
     // ALL is false at the first false element.
@@ -7402,8 +7273,7 @@ fn typer_runs_scalar_array_operators() {
     check("SELECT eq_all(1, arr(NULL, 2))", &["0"], "int_eq", 1);
     // A NULL scalar gives NULL for a strict function, with no call.
     check("SELECT eq_any(NULL, arr(1, 2))", &["NULL"], "int_eq", 0);
-    // An array with no element gives false for ANY and true for ALL, also
-    // for a NULL scalar.
+    // An empty array gives false for ANY and true for ALL, even for a NULL scalar.
     check(
         "SELECT eq_any(1, arr0()), eq_all(1, arr0())",
         &["0|1"],
@@ -7423,8 +7293,7 @@ fn typer_runs_scalar_array_operators() {
         "int_eq",
         0,
     );
-    // A function that is not strict runs on a NULL scalar and on a NULL
-    // element.
+    // A non-strict function runs on a NULL scalar and on a NULL element.
     check(
         "SELECT same_any(NULL, arr(1, NULL, 2))",
         &["1"],
@@ -7443,13 +7312,12 @@ fn typer_runs_scalar_array_operators() {
         "int_eq",
         5,
     );
-    // The dialect gives the elements one time for each row.
+    // The dialect gives the elements once per row.
     assert_eq!(dialect.calls("array_elements"), 3);
 }
 
-/// A cast that keeps the stored value runs no code. A cast through text runs
-/// the output function of the source type and the input function of the
-/// target type, as PostgreSQL's ExecEvalCoerceViaIO does.
+/// A cast that keeps the stored value runs no code. A cast through text runs the source
+/// type's output function and the target type's input function.
 #[test]
 fn typer_runs_casts() {
     let (dialect, _db, conn) = typed_table_db("typer_runs_casts.db");
@@ -7465,8 +7333,7 @@ fn typer_runs_casts() {
         ["13"]
     );
     assert_eq!((dialect.calls("text_out"), dialect.calls("int_in")), (1, 1));
-    // The output function does not run on NULL. The input function runs on
-    // a NULL text only when it is not strict.
+    // The output function skips NULL. The input function runs on NULL only when not strict.
     dialect.reset_calls();
     assert_eq!(
         typed_rows(
@@ -7477,7 +7344,7 @@ fn typer_runs_casts() {
     );
     assert_eq!((dialect.calls("int_out"), dialect.calls("text_in")), (0, 1));
     assert_eq!((dialect.calls("text_out"), dialect.calls("int_in")), (0, 0));
-    // The collation of an expression is the collation of the call site.
+    // An expression's collation is the collation of the call site.
     assert_eq!(
         typed_rows(
             &conn,
@@ -7492,9 +7359,8 @@ fn typer_runs_casts() {
     );
 }
 
-/// The dialect builds each array, row and value of a type that is stored as
-/// a blob, and the engine reads no byte of them. An array cast runs the cast
-/// of the element for each element, also for a NULL element.
+/// The dialect builds arrays, rows and blob values, and the engine reads none of their
+/// bytes. An array cast casts each element, NULL too.
 #[test]
 fn typer_runs_arrays_rows_and_blob_values() {
     let (dialect, _db, conn) = typed_table_db("typer_runs_arrays_rows_and_blob_values.db");
@@ -7527,10 +7393,8 @@ fn typer_runs_arrays_rows_and_blob_values() {
     );
     assert_eq!(dialect.calls("array_elements"), 1);
     assert_eq!(dialect.calls("array_with_elements"), 1);
-    // The cast of the element runs for each of the three elements: the
-    // output function for the two that are not NULL, and the input
-    // function, which is not strict, for each. The two casts to text run
-    // the input function too.
+    // The output function runs for the two non-NULL elements, and the input function, which
+    // is not strict, for all three. The two casts to text run the input function too.
     assert_eq!((dialect.calls("int_out"), dialect.calls("text_in")), (2, 5));
     assert_eq!(dialect.calls("text_array_out"), 1);
     assert_eq!(
@@ -7551,8 +7415,7 @@ fn typer_runs_arrays_rows_and_blob_values() {
     );
 }
 
-/// CASE computes its operand one time, and computes only the conditions up
-/// to the first true one and the result of that one.
+/// CASE computes its operand once, and stops at the first true condition.
 #[test]
 fn typer_runs_case() {
     let (dialect, _db, conn) = typed_table_db("typer_runs_case.db");
@@ -7602,8 +7465,7 @@ fn typer_runs_case() {
     );
 }
 
-/// COALESCE stops at the first argument that is not NULL. GREATEST and LEAST
-/// skip NULL arguments and call the comparison function of the type.
+/// COALESCE stops at the first non-NULL argument. GREATEST and LEAST skip NULLs.
 #[test]
 fn typer_runs_coalesce_greatest_and_least() {
     let (dialect, _db, conn) = typed_table_db("typer_runs_coalesce_greatest_and_least.db");
@@ -7638,8 +7500,7 @@ fn typer_runs_coalesce_greatest_and_least() {
     );
 }
 
-/// A statement reads the value of a parameter in the stored form of the type
-/// that the typer gave the parameter.
+/// A parameter's value is in the stored form of the type that the typer gave it.
 #[test]
 fn typer_runs_parameters() {
     let (dialect, _db, conn) = typed_table_db("typer_runs_parameters.db");
@@ -7664,8 +7525,7 @@ fn typer_runs_parameters() {
     assert_eq!((dialect.calls("int_add"), dialect.calls("length")), (1, 1));
 }
 
-/// A constant is in the stored form of its type, also the float NaN of a
-/// dialect whose floats have NaN.
+/// The float NaN too.
 #[test]
 fn typer_runs_constants_in_stored_form() {
     let (_dialect, _db, conn) = typed_table_db("typer_runs_constants_in_stored_form.db");
@@ -7675,8 +7535,7 @@ fn typer_runs_constants_in_stored_form() {
     );
 }
 
-/// A prepared statement reports the type that the typer gave each result
-/// column. PostgreSQL describes the columns to the client with them.
+/// PostgreSQL sends these types to the client.
 #[test]
 fn typer_gives_the_type_of_each_result_column() {
     let (_dialect, _db, conn) = typed_tables_db("typer_gives_result_column_types.db");
@@ -7711,8 +7570,8 @@ fn typer_gives_the_type_of_each_result_column() {
     check("DELETE FROM t", &[]);
 }
 
-/// As [typed_table_db], with the table `u(a INTEGER, c TEXT)` and its rows
-/// `(1, 'one')`, `(3, 'three')` and `(NULL, 'none')` too.
+/// As [typed_table_db], plus the table `u(a INTEGER, c TEXT)` with the rows `(1, 'one')`,
+/// `(3, 'three')` and `(NULL, 'none')`.
 fn typed_tables_db(path: &str) -> (Arc<typing::TypingDialect>, Arc<Database>, Arc<Connection>) {
     let (dialect, db, conn) = typed_table_db(path);
     conn.execute("CREATE TABLE u (a INTEGER, c TEXT)").unwrap();
@@ -7723,8 +7582,7 @@ fn typed_tables_db(path: &str) -> (Arc<typing::TypingDialect>, Arc<Database>, Ar
     (dialect, db, conn)
 }
 
-/// A condition keeps a row only when its value is true: not when it is
-/// false, and not when it is NULL.
+/// A condition keeps a row only when it is true, not when it is false or NULL.
 #[test]
 fn typer_runs_conditions() {
     let (_dialect, _db, conn) = typed_tables_db("typer_runs_conditions.db");
@@ -7774,7 +7632,7 @@ fn typer_runs_conditions() {
     );
 }
 
-/// LIMIT and OFFSET read a count that the code of the dialect computed.
+/// LIMIT and OFFSET read a count that the dialect's code computed.
 #[test]
 fn typer_runs_limit_and_offset() {
     let (_dialect, _db, conn) = typed_tables_db("typer_runs_limit_and_offset.db");
@@ -7829,15 +7687,14 @@ fn typer_runs_subqueries() {
     );
 }
 
-/// INSERT, UPDATE and DELETE store and read each value through the code of
-/// the dialect.
+/// INSERT, UPDATE and DELETE store and read each value through the dialect's code.
 #[test]
 fn typer_runs_insert_update_and_delete() {
     let (dialect, _db, conn) = typed_tables_db("typer_runs_insert_update_and_delete.db");
     let check = |sql: &str, rows: &[&str]| assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
     conn.execute("CREATE TABLE d (a INTEGER, b TEXT DEFAULT 8, c INTEGER DEFAULT (2 % 3))")
         .unwrap();
-    // The cast of the dialect converts the DEFAULT of a text column.
+    // The dialect's cast converts the DEFAULT of a text column.
     conn.execute("INSERT INTO d (a) VALUES (1)").unwrap();
     conn.execute("INSERT INTO d VALUES (2, 7, 5 + 1), (3, 'k', NULL)")
         .unwrap();
@@ -7846,8 +7703,7 @@ fn typer_runs_insert_update_and_delete() {
         "SELECT a, b, c FROM d",
         &["1|'#8'|23", "2|'#7'|6", "3|'k'|NULL", "NULL|'#8'|23"],
     );
-    // INSERT from a query: an integer of the query becomes text with the
-    // cast of the dialect.
+    // INSERT from a query: the dialect's cast converts an integer to text.
     conn.execute("DELETE FROM d").unwrap();
     conn.execute("INSERT INTO d (a, b) SELECT a % 2, a FROM t WHERE b = 'X' OR a = 3")
         .unwrap();
@@ -7892,8 +7748,7 @@ fn typer_runs_insert_update_and_delete() {
     check("SELECT a FROM d", &["13", "33", "NULL"]);
 }
 
-/// RETURNING computes its values with the code of the dialect, from the row
-/// that the statement wrote or deleted.
+/// RETURNING uses the dialect's code, on the row that was written or deleted.
 #[test]
 fn typer_runs_returning() {
     let (_dialect, _db, conn) = typed_tables_db("typer_runs_returning.db");
@@ -7917,8 +7772,7 @@ fn typer_runs_returning() {
     check("SELECT a FROM t", &["3", "4", "15", "1"]);
 }
 
-/// A CHECK constraint and the condition of a partial index are conditions
-/// of the dialect.
+/// CHECK constraints and partial index conditions use the dialect's rules.
 #[test]
 fn typer_runs_check_constraints_and_partial_indexes() {
     let (_dialect, _db, conn) = typed_db("typer_runs_check_constraints.db");
@@ -7927,8 +7781,7 @@ fn typer_runs_check_constraints_and_partial_indexes() {
         "CREATE TABLE c (a INTEGER CHECK (a < 10), b TEXT, CHECK (b = 'ok' OR a % 1 = 11))",
     )
     .unwrap();
-    // The equality of the dialect ignores the case, and a CHECK accepts a
-    // NULL condition.
+    // The dialect's equality ignores case, and a CHECK accepts a NULL condition.
     conn.execute("INSERT INTO c VALUES (2, 'OK'), (1, 'no'), (NULL, NULL), (3, NULL)")
         .unwrap();
     for sql in [
@@ -7961,10 +7814,7 @@ fn typer_runs_check_constraints_and_partial_indexes() {
     check("PRAGMA integrity_check", &["'ok'"]);
 }
 
-/// A table keeps each value in the stored form that the code of the dialect
-/// gave it. The affinity that SQLite's rules give a column from the name of
-/// its type converts no value: with it, the four values of the first row
-/// would be `12|'1'|7|5.0`.
+/// SQLite's affinity converts no value. With it, the first row would be `12|'1'|7|5.0`.
 #[test]
 fn typer_stores_each_value_in_the_stored_form_of_the_dialect() {
     let (_dialect, _db, conn) = typed_table_db("typer_stores_each_value.db");
@@ -7984,8 +7834,7 @@ fn typer_stores_each_value_in_the_stored_form_of_the_dialect() {
         "'34'|NULL|'x5'|1|NULL|NULL",
     ];
     check("SELECT x, y, z, r, p, q FROM s", &rows);
-    // The code reads the stored form from the table: each code of the test
-    // dialect fails on a value that is not in the stored form of its type.
+    // Each code fails on a value that is not in its type's stored form.
     check(
         "SELECT length(x), is_true(y), z || '!', r + 1, pair_first(p), eq_any(2, q) FROM s",
         &[
@@ -8006,8 +7855,7 @@ fn typer_stores_each_value_in_the_stored_form_of_the_dialect() {
     );
 }
 
-/// A NULL LIMIT is no LIMIT and a NULL OFFSET is no OFFSET. A scalar
-/// subquery keeps its constant LIMIT.
+/// A NULL LIMIT or OFFSET means none. A scalar subquery keeps its constant LIMIT.
 #[test]
 fn typer_runs_null_and_subquery_limits() {
     let (_dialect, _db, conn) = typed_tables_db("typer_runs_null_and_subquery_limits.db");
@@ -8029,8 +7877,7 @@ fn typer_runs_null_and_subquery_limits() {
     );
 }
 
-/// The dialect tests each LIMIT and each OFFSET, the OFFSET first, wherever
-/// the query is.
+/// The dialect tests each LIMIT and OFFSET, OFFSET first, wherever the query is.
 #[test]
 fn typer_tests_the_count_of_limit_and_offset() {
     let (dialect, _db, conn) = typed_tables_db("typer_tests_the_count_of_limit.db");
@@ -8077,15 +7924,9 @@ fn typer_tests_the_count_of_limit_and_offset() {
     assert_eq!((dialect.calls("LIMIT"), dialect.calls("OFFSET")), (1, 1));
 }
 
-/// `x IN (subquery)` compares with the `=` operator that the typer chooses
-/// for the left side and the column of the subquery. It runs when a search
-/// in the stored values runs that operator: in the engine's order for the
-/// integers of the test dialect, and in the order of text_cmp for two
-/// texts, which finds 'x' equal to 'X'. A search in an order that is not
-/// the engine's runs only an operator of one type. The statement is refused
-/// when no search runs the operator in both directions, as for an INTEGER
-/// and a BIGINT. A pair of types with no `=` operator is the error of the
-/// dialect.
+/// `x IN (subquery)` uses the typer's `=`. It runs only when an index search can run that
+/// operator in both directions, so INTEGER against BIGINT is refused. Two types with no `=`
+/// get the dialect's error.
 #[test]
 fn typer_runs_in_subquery_only_with_the_equality_of_the_dialect() {
     let (dialect, _db, conn) = typed_tables_db("typer_runs_in_subquery.db");
@@ -8110,9 +7951,8 @@ fn typer_runs_in_subquery_only_with_the_equality_of_the_dialect() {
         "SELECT a, b NOT IN (SELECT 'y' UNION ALL SELECT c FROM u) FROM t",
         &["1|1", "2|0", "3|NULL"],
     );
-    // The dialect states the engine's order for a BIGINT key and an INTEGER
-    // value only, and the optimizer could search an index of `a` with each
-    // stored BIGINT.
+    // SQLite's order is stated only for a BIGINT key and an INTEGER value, but the optimizer
+    // could search an index on `a` with each stored BIGINT.
     conn.execute("CREATE TABLE big (b BIGINT)").unwrap();
     let message = "IN (subquery) on values that the engine cannot compare as the dialect does";
     assert_not_supported(
@@ -8131,7 +7971,7 @@ fn typer_runs_in_subquery_only_with_the_equality_of_the_dialect() {
     }
 }
 
-/// The column of a VALUES list in IN has the type that the typer gave it.
+/// A VALUES column in IN has the type that the typer gave it.
 #[test]
 fn typer_runs_in_of_values() {
     let (_dialect, _db, conn) = typed_tables_db("typer_runs_in_of_values.db");
@@ -8141,9 +7981,8 @@ fn typer_runs_in_of_values() {
     );
 }
 
-/// A call in FROM goes to the typer, which chooses the function. The test
-/// dialect has no generate_series, so the call is an error, and the
-/// generate_series module of the engine does not run.
+/// The test dialect has no generate_series, so the call fails, and SQLite's
+/// generate_series module does not run.
 #[test]
 fn typer_chooses_a_function_in_from() {
     let (_dialect, _db, conn) = typed_tables_db("typer_chooses_a_function_in_from.db");
@@ -8156,8 +7995,7 @@ fn typer_chooses_a_function_in_from() {
     }
 }
 
-/// A module that declares its columns with `schema` and returns the rows of
-/// [TestCatalogTable].
+/// A module with the columns of `schema` and the rows of [TestCatalogTable].
 #[derive(Debug)]
 struct DeclaredColumns(&'static str);
 
@@ -8173,8 +8011,7 @@ impl VirtualTableModule for DeclaredColumns {
     }
 }
 
-/// A database of the dialect that types, with the module `declared` that
-/// declares its columns with `schema`.
+/// A typed database with the module `declared`, whose columns `schema` declares.
 fn typed_db_with_module(schema: &'static str) -> Arc<Connection> {
     let options = OpenOptions::new(Arc::new(typing::TypingDialect::default())).native_module(
         "declared",
@@ -8186,9 +8023,7 @@ fn typed_db_with_module(schema: &'static str) -> Arc<Connection> {
         .unwrap()
 }
 
-/// In a dialect that types, a column of a virtual table whose declared type
-/// the dialect does not have is an error that names the table and the
-/// column. The table does not get a column without a type.
+/// The error names the table and the column. The table does not get an untyped column.
 #[test]
 fn typer_refuses_a_virtual_table_column_with_a_type_it_does_not_have() {
     let conn = typed_db_with_module("CREATE TABLE x (value INTEGER, other REAL)");
@@ -8201,8 +8036,7 @@ fn typer_refuses_a_virtual_table_column_with_a_type_it_does_not_have() {
     }
 }
 
-/// HIDDEN in the declared type of a column of a virtual table marks the
-/// column, and the typer types the rest of the declared type.
+/// HIDDEN marks the column, and the typer types the rest of the declared type.
 #[test]
 fn typer_types_a_hidden_column_of_a_virtual_table() {
     let conn = typed_db_with_module("CREATE TABLE x (value INTEGER, arg INTEGER HIDDEN)");
@@ -8211,9 +8045,7 @@ fn typer_types_a_hidden_column_of_a_virtual_table() {
     assert_eq!(typed_rows(&conn, "SELECT value, arg FROM v"), ["42|NULL"]);
 }
 
-/// The typer looks up a name without a namespace in the namespaces where the
-/// statement looks up a table: a statement and a column definition get the
-/// search order of the connection.
+/// A statement and a column definition get the connection's search order.
 #[test]
 fn typer_gets_the_search_order_of_the_statement() {
     let (dialect, _db, conn) = typed_tables_db("typer_gets_the_search_order.db");
@@ -8232,9 +8064,8 @@ fn typer_gets_the_search_order_of_the_statement() {
     assert_eq!(dialect.search_order(), Vec::new());
 }
 
-/// The code of the dialect keeps the state of each aggregate call: the
-/// engine starts a state for each group, gives it each row that FILTER and
-/// DISTINCT keep, and asks it for the value one time.
+/// The engine starts a state for each group, gives it each row that FILTER and DISTINCT
+/// keep, and asks for the value once.
 #[test]
 fn typer_runs_aggregates() {
     let (dialect, _db, conn) = typed_tables_db("typer_runs_aggregates.db");
@@ -8247,7 +8078,7 @@ fn typer_runs_aggregates() {
         ("count_star.start", 1),
         ("count_star.step", 3),
         ("count_star.finish", 1),
-        // The code gets a NULL argument too, and decides what it does.
+        // The code gets a NULL argument too, and decides what to do with it.
         ("count.step", 3),
         ("list.step", 3),
         ("sum.finish", 1),
@@ -8264,7 +8095,7 @@ fn typer_runs_aggregates() {
         (dialect.calls("sum.start"), dialect.calls("sum.step")),
         (1, 0)
     );
-    // The value of an aggregate is an operand of the code of the dialect.
+    // The value of an aggregate is an operand of the dialect's code.
     check("SELECT sum(a) % 1, length(list(b)) + 1 FROM t", &["61|4"]);
     check(
         "SELECT sum(a) FILTER (WHERE b = 'X'), count(*) FILTER (WHERE a < 3), \
@@ -8276,8 +8107,7 @@ fn typer_runs_aggregates() {
         "SELECT a, (SELECT sum(u.a) FROM u WHERE u.a < t.a + 1) FROM t",
         &["1|1", "2|1", "3|4"],
     );
-    // Groups. The engine's order of two stored integers is the order of the
-    // dialect.
+    // Groups. SQLite's order of stored integers is the dialect's order.
     conn.execute("INSERT INTO t VALUES (1, 'z'), (2, NULL)")
         .unwrap();
     dialect.reset_calls();
@@ -8297,15 +8127,13 @@ fn typer_runs_aggregates() {
         "SELECT a, sum(a) FROM t GROUP BY a HAVING count(b) = 1 AND sum(a) < 5",
         &["2|4"],
     );
-    // DISTINCT in a call, on a type whose equality is the engine's.
+    // DISTINCT in a call, on a type whose equality is SQLite's.
     check(
         "SELECT count(DISTINCT a), sum(DISTINCT a), count(a) FROM t",
         &["3|6|5"],
     );
 }
 
-/// An aggregate call that the engine cannot run as the dialect says is
-/// refused when the statement is prepared.
 #[test]
 fn typer_refuses_aggregate_calls_that_the_engine_cannot_run() {
     let (_dialect, _db, conn) = typed_tables_db("typer_refuses_aggregate_calls.db");
@@ -8318,9 +8146,8 @@ fn typer_refuses_aggregate_calls_that_the_engine_cannot_run() {
     assert!(error.to_string().contains("misuse of aggregate"), "{error}");
 }
 
-/// The table `k(a INTEGER, n ABSINT, b TEXT)` of the test dialect. The engine
-/// orders no key of `n` and `b` as the dialect does: the dialect orders `n` by
-/// the absolute value, and `b` in reverse and without case.
+/// The table `k(a INTEGER, n ABSINT, b TEXT)`. SQLite cannot order `n` (by absolute value)
+/// or `b` (reversed, case ignored) as the dialect does.
 fn typed_keys_db(path: &str) -> (Arc<typing::TypingDialect>, Arc<Database>, Arc<Connection>) {
     let (dialect, db, conn) = typed_db(path);
     conn.execute("CREATE TABLE k (a INTEGER, n ABSINT, b TEXT)")
@@ -8334,8 +8161,7 @@ fn typed_keys_db(path: &str) -> (Arc<typing::TypingDialect>, Arc<Database>, Arc<
     (dialect, db, conn)
 }
 
-/// ORDER BY uses the comparison function of the type of each key. The engine
-/// decides only the place of a NULL.
+/// SQLite decides only where NULLs go.
 #[test]
 fn typer_sorts_with_the_comparison_of_the_dialect() {
     let (dialect, _db, conn) = typed_keys_db("typer_sorts_with_the_comparison.db");
@@ -8370,7 +8196,7 @@ fn typer_sorts_with_the_comparison_of_the_dialect() {
         "SELECT a FROM k ORDER BY n, b, a DESC",
         &["4", "5", "6", "2", "3", "1"],
     );
-    // The engine's order of an integer key together with a key of the dialect.
+    // SQLite's order for an integer key together with a dialect key.
     check(
         "SELECT a FROM k ORDER BY n DESC, a DESC",
         &["3", "1", "6", "2", "5", "4"],
@@ -8395,8 +8221,7 @@ fn typer_sorts_with_the_comparison_of_the_dialect() {
         "SELECT a, b AS x FROM k WHERE a < 4 ORDER BY x DESC",
         &["1|'b'", "3|'B'", "2|'C'"],
     );
-    // The collation of the key reaches the comparison: with it, the case of a
-    // letter counts.
+    // The key's collation reaches the comparison: with `exact`, case counts.
     check(
         "SELECT b FROM k ORDER BY b COLLATE exact NULLS LAST",
         &["'c'", "'b'", "'a'", "'C'", "'B'", "NULL"],
@@ -8412,9 +8237,7 @@ fn typer_sorts_with_the_comparison_of_the_dialect() {
     );
 }
 
-/// GROUP BY, DISTINCT and the DISTINCT of an aggregate call find equal keys
-/// with the comparison function of their type. The group has the values of the
-/// first of its rows in the order of the scan.
+/// A group has the values of its first row in scan order.
 #[test]
 fn typer_groups_and_deduplicates_with_the_comparison_of_the_dialect() {
     let (dialect, _db, conn) = typed_keys_db("typer_groups_and_deduplicates.db");
@@ -8471,8 +8294,7 @@ fn typer_groups_and_deduplicates_with_the_comparison_of_the_dialect() {
         "SELECT DISTINCT b COLLATE exact FROM k WHERE a < 4",
         &["'b'", "'C'", "'B'"],
     );
-    // A DISTINCT aggregate gets its values in the order of their type, and
-    // the first of the values that are equal.
+    // A DISTINCT aggregate gets its values in the type's order, and the first of equal values.
     check(
         "SELECT count(DISTINCT n), count(DISTINCT b), list(DISTINCT b) FROM k",
         &["3|3|'C,b,a'"],
@@ -8496,7 +8318,7 @@ fn typer_groups_and_deduplicates_with_the_comparison_of_the_dialect() {
         ["2|'c,a'"]
     );
     conn.execute("DELETE FROM k WHERE a = 8").unwrap();
-    // The keys of one group are no duplicates of the keys of another group.
+    // Keys in one group are not duplicates of keys in another group.
     conn.execute("CREATE TABLE g (id INTEGER, n ABSINT)")
         .unwrap();
     conn.execute("INSERT INTO g VALUES (1, 5), (2, '-5'), (1, '-5'), (2, 6)")
@@ -8512,10 +8334,7 @@ fn typer_groups_and_deduplicates_with_the_comparison_of_the_dialect() {
     );
 }
 
-/// UNION ALL gives the rows of each arm, converted to the common type that
-/// the typer chose. It compares no rows, so a column can have a type with no
-/// equality. ORDER BY sorts with the comparison function of the type of the
-/// column.
+/// UNION ALL compares no rows, so a column can have a type with no equality.
 #[test]
 fn typer_runs_union_all() {
     let (dialect, _db, conn) = typed_keys_db("typer_runs_union_all.db");
@@ -8531,8 +8350,7 @@ fn typer_runs_union_all() {
         "SELECT b FROM k WHERE a < 3 UNION ALL SELECT 'x' UNION ALL SELECT NULL",
         &["'b'", "'C'", "'x'", "NULL"],
     );
-    // The typer converts the constant with no type and the integer arm to
-    // the type of the other arm.
+    // The typer converts the untyped constant and the integer arm to the other arm's type.
     check(
         "SELECT n FROM k WHERE a = 1 UNION ALL SELECT '-7' UNION ALL SELECT a FROM k WHERE a = 2",
         &["-3", "-7", "2"],
@@ -8550,9 +8368,8 @@ fn typer_runs_union_all() {
         "SELECT a FROM k WHERE a < 3 UNION ALL SELECT a FROM k WHERE 4 < a LIMIT 2 OFFSET 1",
         &["2", "5"],
     );
-    // ORDER BY: the order of ABSINT is by the absolute value, and the order
-    // of TEXT is in reverse and without case. Equal keys keep the order of
-    // the arms.
+    // ORDER BY: ABSINT by absolute value, TEXT reversed and case ignored. Equal keys keep the
+    // order of the arms.
     check(
         "SELECT n, a FROM k WHERE a < 3 UNION ALL SELECT n, a FROM k WHERE 4 < a ORDER BY n",
         &["-1|5", "2|2", "-2|6", "-3|1"],
@@ -8567,7 +8384,7 @@ fn typer_runs_union_all() {
         "SELECT n, a FROM k WHERE a < 3 UNION ALL SELECT n, a FROM k WHERE 4 < a ORDER BY 1 DESC, 2 DESC LIMIT 3",
         &["-3|1", "-2|6", "2|2"],
     );
-    // A sort key of a type with no order has the error of the dialect.
+    // A sort key of a type with no order gets the dialect's error.
     let error = typed_error(
         &conn,
         "SELECT pair(a, a) FROM k UNION ALL SELECT pair(1, 2) ORDER BY 1",
@@ -8580,10 +8397,8 @@ fn typer_runs_union_all() {
     );
 }
 
-/// UNION, INTERSECT and EXCEPT find equal rows with the comparison function
-/// of the type of each column: `3` and `-3` are one value of ABSINT, and `b`
-/// and `B` are one text. Two NULLs are one value. The journal mode does not
-/// change it: the rows are in temporary indexes.
+/// `3` and `-3` are one ABSINT value, `b` and `B` are one text, and two NULLs are one value.
+/// Both journal modes are tested, because the rows go in temporary indexes.
 #[test]
 fn typer_removes_duplicates_of_set_operations_with_the_comparison_of_the_dialect() {
     for mvcc in [false, true] {
@@ -8604,8 +8419,7 @@ fn typer_removes_duplicates_of_set_operations_with_the_comparison_of_the_dialect
             let calls = dialect.calls("abs_cmp.keys") + dialect.calls("text_cmp.keys");
             assert!(calls > 0, "{sql} calls no comparison of the dialect");
         };
-        // The rows come from the index in the order of the dialect, and the
-        // index keeps the first of the rows that are equal.
+        // Rows come out in the dialect's order, and the first of equal rows is kept.
         check(
             "SELECT n FROM k WHERE a < 4 UNION SELECT n FROM k WHERE 3 < a",
             &["NULL", "-1", "2", "-3"],
@@ -8669,7 +8483,7 @@ fn typer_removes_duplicates_of_set_operations_with_the_comparison_of_the_dialect
             "SELECT a FROM k WHERE EXISTS (SELECT n FROM k AS i WHERE i.a = k.a EXCEPT SELECT '3') ORDER BY a",
             &["2", "4", "5", "6"],
         );
-        // The engine's order of integers needs no call.
+        // SQLite's integer order needs no call.
         dialect.reset_calls();
         assert_eq!(
             typed_rows(
@@ -8680,8 +8494,7 @@ fn typer_removes_duplicates_of_set_operations_with_the_comparison_of_the_dialect
             "mvcc {mvcc}"
         );
         assert_eq!(dialect.calls("int_cmp.keys"), 0);
-        // The typer converts the integer arm to ABSINT, so `-3` of that arm
-        // is a duplicate of `3`.
+        // The typer converts the integer arm to ABSINT, so its `-3` is a duplicate of `3`.
         conn.execute("CREATE TABLE m (i INTEGER)").unwrap();
         conn.execute("INSERT INTO m VALUES ('-3'), ('-1'), (7)")
             .unwrap();
@@ -8689,9 +8502,8 @@ fn typer_removes_duplicates_of_set_operations_with_the_comparison_of_the_dialect
             "SELECT n FROM k WHERE a = 3 UNION SELECT i FROM m",
             &["-1", "3", "7"],
         );
-        // The first operator removes duplicates of integers, and the second
-        // operator makes the column an ABSINT: the engine would remove the
-        // duplicates of the ABSINT values.
+        // The first operator removes integer duplicates, but the second makes the column ABSINT,
+        // and the engine would then remove duplicates as ABSINT values.
         assert_not_supported(
             &conn,
             "SELECT i FROM m UNION SELECT i FROM m UNION ALL SELECT n FROM k",
@@ -8705,7 +8517,7 @@ fn typer_removes_duplicates_of_set_operations_with_the_comparison_of_the_dialect
             ["1", "2"],
             "mvcc {mvcc}"
         );
-        // A type with no equality has the error of the dialect.
+        // A type with no equality gets the dialect's error.
         let error = typed_error(&conn, "SELECT pair(a, a) FROM k UNION SELECT pair(1, 2)");
         assert!(
             error
@@ -8716,10 +8528,8 @@ fn typer_removes_duplicates_of_set_operations_with_the_comparison_of_the_dialect
     }
 }
 
-/// A recursive CTE runs its recursive query on each row that it gave before.
-/// UNION ALL compares no rows. UNION gives a row one time, and finds a row
-/// that it gave with the comparison function of the type of each column: `b`
-/// and `B` are one text. The journal mode does not change it.
+/// UNION ALL compares no rows. UNION finds rows that it gave before with the type's
+/// comparison, so `b` and `B` are one text. Both journal modes are tested.
 #[test]
 fn typer_runs_recursive_ctes() {
     for mvcc in [false, true] {
@@ -8782,8 +8592,7 @@ fn typer_runs_recursive_ctes() {
             "SELECT a FROM e WHERE a IN (WITH RECURSIVE r(n) AS (SELECT 2 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r) ORDER BY a",
             &["2", "3"],
         );
-        // PostgreSQL finds the rows of a recursive UNION in a hash table,
-        // and ABSINT has no hash function: the dialect refuses it.
+        // A recursive UNION needs a hash function, and ABSINT has none.
         let error = typed_error(
             &conn,
             "WITH RECURSIVE r(n) AS (SELECT n FROM e UNION SELECT r.n FROM r) SELECT n FROM r",
@@ -8810,10 +8619,8 @@ fn typer_runs_recursive_ctes() {
     }
 }
 
-/// The engine makes the result list of a join in parentheses again after the
-/// plan of the join completed its own list, so that the query around the join
-/// can read each column of each table. A dialect that types completes this
-/// list too, and it has no column for a row id, which has no type.
+/// The engine builds the result list of a parenthesized join again for the outer query.
+/// A typed dialect completes it too, with no row id column, which has no type.
 #[test]
 fn typer_completes_the_result_list_of_a_parenthesized_join() {
     let (_dialect, _db, conn) =
@@ -8848,8 +8655,7 @@ fn typer_completes_the_result_list_of_a_parenthesized_join() {
         "SELECT b.rowid FROM a JOIN (b JOIN c ON b.y < c.z) ON true",
     );
     assert!(error.to_string().contains("no such column"), "{error}");
-    // FIXME(pg-typer-hooks): the column that a FULL JOIN USING merges needs
-    // a typed COALESCE, so the star of the join refuses it.
+    // FIXME(pg-typer-hooks): a FULL JOIN USING column needs a typed COALESCE, so `*` refuses it.
     for sql in [
         "SELECT * FROM a FULL JOIN c USING (x)",
         "SELECT b.y FROM b JOIN (a FULL JOIN c USING (x)) ON true",
@@ -8862,10 +8668,8 @@ fn typer_completes_the_result_list_of_a_parenthesized_join() {
     }
 }
 
-/// A GROUP BY or ORDER BY term that names the alias of a result column with
-/// a subquery. In this dialect the term is a copy of the value of the column,
-/// and the subquery of the copy has a new id. The typer reads the types of
-/// the columns of the copy by that id.
+/// A GROUP BY or ORDER BY alias of a column with a subquery copies the value, and the
+/// copy's subquery gets a new id. The typer must read the copy's column types by that id.
 #[test]
 fn typer_types_a_copy_of_an_alias_with_a_subquery() {
     let (_dialect, _db, conn) = typed_table_db("typer_types_a_copy_of_an_alias_with_a_subquery.db");
@@ -8887,8 +8691,7 @@ fn typer_types_a_copy_of_an_alias_with_a_subquery() {
     );
 }
 
-/// ORDER BY in an aggregate call gives the rows of each group to the code of
-/// the aggregate in the order of the dialect.
+/// The aggregate gets each group's rows in the dialect's order.
 #[test]
 fn typer_runs_ordered_aggregates() {
     let (_dialect, _db, conn) = typed_keys_db("typer_runs_ordered_aggregates.db");
@@ -8920,7 +8723,6 @@ fn typer_runs_ordered_aggregates() {
     check("SELECT list(b ORDER BY b) FROM k WHERE a = 9", &["NULL"]);
 }
 
-/// An error of the comparison function is the error of the statement.
 #[test]
 fn typer_passes_the_errors_of_the_comparison_on() {
     let (_dialect, _db, conn) = typed_keys_db("typer_passes_the_errors_of_the_comparison_on.db");
@@ -8947,9 +8749,8 @@ fn typer_passes_the_errors_of_the_comparison_on() {
     assert_eq!(typed_rows(&conn, "SELECT count(*) FROM k"), ["7"]);
 }
 
-/// A sort that does not fit in memory writes sorted chunks to a file and
-/// merges them. The merge uses the comparison function of the dialect too, and
-/// an error that the function raises in the merge ends the statement.
+/// A sort that spills to disk merges its chunks with the dialect's comparison too, and a
+/// comparison error in the merge ends the statement.
 #[test]
 fn typer_merges_sorted_chunks_with_the_comparison_of_the_dialect() {
     let (dialect, _db, conn) = typed_keys_db("typer_merges_sorted_chunks.db");
@@ -8958,8 +8759,7 @@ fn typer_merges_sorted_chunks_with_the_comparison_of_the_dialect() {
     const ROWS: i64 = 600;
     let filler = "x".repeat(1000);
     for first in (0..ROWS).step_by(100) {
-        // Each value of `n` from 0 to 599 one time, half of them negative, in
-        // an order that is not sorted.
+        // Each `n` from 0 to 599 once, half of them negative, not sorted.
         let rows: Vec<String> = (first..first + 100)
             .map(|a| {
                 let n = (a * 7) % ROWS;
@@ -8988,8 +8788,7 @@ fn typer_merges_sorted_chunks_with_the_comparison_of_the_dialect() {
     let reversed: Vec<i64> = (0..ROWS).rev().collect();
     assert_eq!(values("SELECT n FROM big ORDER BY b"), reversed);
     assert_eq!(values("SELECT n FROM big ORDER BY n DESC, b"), reversed);
-    // The last row to come is alone in its chunk, or with few others, so the
-    // merge compares it too.
+    // The last row is alone or nearly alone in its chunk, so the merge compares it.
     conn.execute("INSERT INTO big VALUES (600, 600, '!')")
         .unwrap();
     let error = typed_error(&conn, "SELECT n FROM big ORDER BY b");
@@ -8999,7 +8798,7 @@ fn typer_merges_sorted_chunks_with_the_comparison_of_the_dialect() {
     );
 }
 
-/// A type with no order and no equality has the error of the dialect.
+/// A type with no order and no equality gets the dialect's error.
 #[test]
 fn typer_refuses_keys_of_a_type_with_no_order() {
     let (_dialect, _db, conn) = typed_tables_db("typer_refuses_keys_with_no_order.db");
@@ -9027,9 +8826,8 @@ fn typer_refuses_keys_of_a_type_with_no_order() {
     }
 }
 
-/// A sort, group or DISTINCT key that is an expression of the dialect runs
-/// when the engine's comparison is the order of its type. The engine then
-/// calls no comparison code of the dialect.
+/// Such a key works when SQLite's comparison is its type's order, and then no comparison
+/// code of the dialect runs.
 #[test]
 fn typer_runs_keys_of_expressions_with_the_engine_order_of_their_type() {
     let (dialect, _db, conn) = typed_tables_db("typer_runs_keys_of_expressions.db");
@@ -9056,10 +8854,7 @@ fn typer_runs_keys_of_expressions_with_the_engine_order_of_their_type() {
     }
 }
 
-/// The typer alone decides which type a column can have. The engine has rules
-/// for the types that it knows, such as an array only in a STRICT table. A
-/// table with the types of the typer is not STRICT
-/// ([typer_refuses_a_strict_table]).
+/// SQLite's own column type rules, such as arrays only in STRICT tables, do not apply.
 #[test]
 fn typer_decides_the_types_of_columns() {
     let (_dialect, _db, conn) = typed_tables_db("typer_decides_the_types_of_columns.db");
@@ -9087,10 +8882,8 @@ fn typer_decides_the_types_of_columns() {
     }
 }
 
-/// A table whose columns have the types of the typer is not STRICT. STRICT
-/// is the type check of the engine, and a typed column has the type check of
-/// its typer. CREATE TABLE AS has no STRICT in its syntax, and its table is
-/// not STRICT.
+/// STRICT tables are a SQLite feature. Typed dialects cannot have STRICT tables.
+/// A table from CREATE TABLE AS is not STRICT either.
 #[test]
 fn typer_refuses_a_strict_table() {
     let (_dialect, _db, conn) = typed_tables_db("typer_refuses_a_strict_table.db");
@@ -9117,11 +8910,8 @@ fn typer_refuses_a_strict_table() {
     );
 }
 
-/// The engine orders the keys of an index with the comparison function of
-/// the type of each key column, so a UNIQUE or PRIMARY KEY constraint finds
-/// the keys that the dialect calls equal. In the test dialect `'b'` and `'B'`
-/// are equal texts, and `3` and `-3` are equal values of ABSINT. The engine's
-/// own comparison of the stored values calls them different.
+/// UNIQUE and PRIMARY KEY find the keys that the dialect calls equal, such as `'b'` and
+/// `'B'`, or `3` and `-3` as ABSINT. SQLite's comparison calls them different.
 #[test]
 fn typer_keeps_index_keys_in_the_order_of_the_dialect() {
     let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
@@ -9157,8 +8947,7 @@ fn typer_keeps_index_keys_in_the_order_of_the_dialect() {
         // The key of a deleted row is free.
         conn.execute("DELETE FROM k WHERE a = 1").unwrap();
         conn.execute("INSERT INTO k VALUES (5, 3, 'B')").unwrap();
-        // The row that a conflict clause replaces or updates is the row with
-        // the equal key of the dialect.
+        // A conflict clause replaces or updates the row whose key the dialect calls equal.
         conn.execute("INSERT OR REPLACE INTO k VALUES (6, '-3', 'q')")
             .unwrap();
         conn.execute("INSERT INTO k VALUES (7, 7, 'Q') ON CONFLICT (b) DO UPDATE SET a = 60")
@@ -9170,8 +8959,7 @@ fn typer_keeps_index_keys_in_the_order_of_the_dialect() {
             ["2|-2|'c'", "3|NULL|'a'", "4|NULL|'x'", "60|-3|'q'"]
         );
         conn.execute("REINDEX").unwrap();
-        // An index on rows that the table has already is in the same order,
-        // and a unique one finds the equal keys of those rows.
+        // An index on existing rows is in the same order, and a unique one finds their equal keys.
         conn.execute("CREATE TABLE d (n ABSINT)").unwrap();
         conn.execute("INSERT INTO d VALUES (4), ('-5'), (1), ('-4')")
             .unwrap();
@@ -9182,7 +8970,7 @@ fn typer_keeps_index_keys_in_the_order_of_the_dialect() {
             ["'ok'"],
             "integrity_check"
         );
-        // The error of a comparison function is the error of the statement.
+        // A comparison function's error is the statement's error.
         let error = typed_error(&conn, "INSERT INTO k VALUES (6, 6, '!')");
         assert!(
             matches!(&error, LimboError::Dialect(error) if error.code == "22000"),
@@ -9194,8 +8982,8 @@ fn typer_keeps_index_keys_in_the_order_of_the_dialect() {
         );
         conn.close().unwrap();
     }
-    // A database that is opened again asks the dialect for the order of each
-    // index, and gets the order that the index was written in.
+    // A reopened database asks the dialect for each index's order, and gets the order that
+    // the index was written in.
     let dialect = Arc::new(typing::TypingDialect::default());
     let db = open_db(&io, path, dialect.clone()).unwrap();
     let conn = db
@@ -9214,7 +9002,7 @@ fn typer_keeps_index_keys_in_the_order_of_the_dialect() {
     );
 }
 
-/// The text of each step of the plan of `sql`.
+/// The text of each plan step of `sql`.
 #[track_caller]
 fn typed_plan(conn: &Arc<Connection>, sql: &str) -> Vec<String> {
     let mut statement = conn
@@ -9231,12 +9019,8 @@ fn typed_plan(conn: &Arc<Connection>, sql: &str) -> Vec<String> {
         .collect()
 }
 
-/// A comparison with an operator of the operator family of an index column
-/// is a search in the index, and the search compares the keys with the
-/// comparison function of the family. The order of ABSINT is the order of
-/// the absolute values, and the order of TEXT is the reverse order without
-/// case, so a search with the engine's order of the stored values would find
-/// other rows.
+/// A comparison with an operator in an index column's family is an index search, and the
+/// search uses the family's comparison function. SQLite's order would find other rows.
 #[test]
 fn typer_searches_an_index_with_the_operators_of_its_family() {
     let (dialect, _db, conn) = typed_db("typer_searches_an_index.db");
@@ -9304,7 +9088,7 @@ fn typer_searches_an_index_with_the_operators_of_its_family() {
         &["1", "3"],
     );
     assert!(dialect.calls("text_cmp.keys") > 0);
-    // A key whose order is the engine's order, and the row id.
+    // A key in SQLite's order, and the row id.
     check(
         "SELECT a FROM k WHERE a = 3",
         &[&format!("{A} (a=?)")],
@@ -9330,8 +9114,8 @@ fn typer_searches_an_index_with_the_operators_of_its_family() {
         &[&format!("{R} (rowid<?)")],
         &["'one'", "'two'"],
     );
-    // A list of values is one search for each value. The dialect writes
-    // `a IN (3, 1)` as the equality of `a` and ANY element of an array.
+    // A list of values is one search per value. The dialect writes `a IN (3, 1)` as
+    // `a = ANY (array)`.
     check(
         "SELECT a FROM k WHERE eq_any(a, arr(3, 1, 3, NULL))",
         &[&format!("{A} (a=?)")],
@@ -9395,7 +9179,7 @@ fn typer_searches_an_index_with_the_operators_of_its_family() {
     );
     // - the operand is no column
     check("SELECT a FROM k WHERE b || '' = 'c'", &["SCAN k"], &["2"]);
-    // - the operator is no member of the operator family of the column
+    // - the operator is not in the column's operator family
     check(
         "SELECT a FROM k WHERE same_any(a, arr(3, 1))",
         &["SCAN k USING COVERING INDEX k_a"],
@@ -9403,15 +9187,14 @@ fn typer_searches_an_index_with_the_operators_of_its_family() {
     );
     // - the column has no index
     check("SELECT a FROM k WHERE c = 3", &["SCAN k"], &["3"]);
-    // - the operator compares values of another type than the column. Here
-    //   the dialect casts `r.id` to ABSINT, so the row id of `r` is no key,
-    //   and the cast value is the key of a search in `k`.
+    // - the operator compares another type than the column. Here the dialect casts `r.id` to
+    //   ABSINT, so `r`'s row id is no key, and the cast value is the key for `k`.
     check(
         "SELECT r.id FROM k JOIN r ON r.id = k.n WHERE k.a = 1",
         &["SCAN r", "SEARCH k USING INDEX sqlite_autoindex_k_1 (n=?)"],
         &["3"],
     );
-    // The error of the comparison function is the error of the statement.
+    // A comparison function's error is the statement's error.
     let error = typed_error(&conn, "SELECT a FROM k WHERE b = '!'");
     assert!(
         matches!(&error, LimboError::Dialect(error) if error.code == "22000"),
@@ -9419,10 +9202,8 @@ fn typer_searches_an_index_with_the_operators_of_its_family() {
     );
 }
 
-/// A database in the MVCC journal mode keeps a key whose comparison function
-/// the dialect calls total, and its statements read and write the index as
-/// the statements of a database in the WAL journal mode do. The comparison of
-/// two ABSINT values is total: it orders them by the absolute value.
+/// An MVCC database keeps a key whose comparison is total, and uses the index as a WAL
+/// database does. ABSINT's comparison (by absolute value) is total.
 #[test]
 fn typer_keeps_keys_with_a_total_comparison_in_each_journal_mode() {
     for mvcc in [false, true] {
@@ -9449,8 +9230,7 @@ fn typer_keeps_keys_with_a_total_comparison_in_each_journal_mode() {
         dialect.reset_calls();
         constraint("INSERT INTO m VALUES (9, 3, 0)");
         constraint("INSERT INTO m VALUES (9, '-5', 0)");
-        // The rows of the checkpoint are in the tree of each index, and the
-        // rows after it are not yet.
+        // Rows before the checkpoint are in each index's tree, and rows after it are not yet.
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
         conn.execute("INSERT INTO m VALUES (5, '-4', 8), (6, 1, NULL)")
             .unwrap();
@@ -9511,11 +9291,8 @@ fn typer_keeps_keys_with_a_total_comparison_in_each_journal_mode() {
     }
 }
 
-/// An operator between two types of one operator family is a search in an
-/// index on a column of the first type with a key of the second type, when
-/// the dialect says that the engine orders the stored values of the two
-/// types as the family does. The test dialect says so for a BIGINT column
-/// and an INTEGER key, and not for an INTEGER column and a BIGINT key.
+/// Only when the dialect says SQLite orders both types as the family does. The test
+/// dialect says so for a BIGINT column with an INTEGER key, and not the other way round.
 #[test]
 fn typer_searches_an_index_with_an_operator_between_two_types() {
     let (_dialect, _db, conn) = typed_db("typer_searches_between_two_types.db");
@@ -9533,7 +9310,7 @@ fn typer_searches_an_index_with_an_operator_between_two_types() {
         assert_eq!(typed_plan(&conn, sql), plan, "{sql}");
         assert_eq!(typed_rows(&conn, sql), rows, "{sql}");
     };
-    // A constant with no type takes the type of the column.
+    // An untyped constant takes the column's type.
     check(
         "SELECT v FROM g WHERE id = 5000000000",
         &["SEARCH g USING INDEX g_id (id=?)"],
@@ -9568,8 +9345,7 @@ fn typer_searches_an_index_with_an_operator_between_two_types() {
         ],
         &["2|200", "3|300"],
     );
-    // The dialect does not say it for an INTEGER column and a BIGINT key:
-    // `h.b` is no key of a search in the index on `k.a`.
+    // Not for an INTEGER column and a BIGINT key: `h.b` is no key for the index on `k.a`.
     conn.execute("CREATE TABLE h (b BIGINT)").unwrap();
     conn.execute("INSERT INTO h VALUES (3), (1)").unwrap();
     let sql = "SELECT k.c FROM h JOIN k ON k.a = h.b";
@@ -9585,9 +9361,8 @@ fn typer_searches_an_index_with_an_operator_between_two_types() {
     assert_eq!(rows, ["10", "30"]);
 }
 
-/// The statements of a database in the WAL journal mode and of one in the
-/// MVCC journal mode read and write an index on keys in the engine's order
-/// in the same way: the unique checks, the order of a scan and the searches.
+/// WAL and MVCC databases use an index with keys in SQLite's order the same way: unique
+/// checks, scan order and searches.
 #[test]
 fn typer_reads_engine_order_keys_in_each_journal_mode() {
     for mvcc in [false, true] {
@@ -9623,8 +9398,7 @@ fn typer_reads_engine_order_keys_in_each_journal_mode() {
             &["SCAN m USING COVERING INDEX sqlite_autoindex_m_1"],
             &["10", "20", "30", "40"],
         );
-        // The rows of the checkpoint are in the tree of each index, and the
-        // rows after it are not yet.
+        // Rows before the checkpoint are in each index's tree, and rows after it are not yet.
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
         conn.execute("INSERT INTO m VALUES (5, 50, 30, 'five'), (6, 5, 7, 'six')")
             .unwrap();
@@ -9701,25 +9475,20 @@ fn typer_reads_engine_order_keys_in_each_journal_mode() {
     }
 }
 
-/// The keys that the engine cannot keep in the order of the dialect. Each is
-/// refused with SQLSTATE 0A000 when the table or the index is made, so no
+/// Each key is refused with SQLSTATE 0A000 when the table or index is created, so no
 /// index is in an order that the dialect does not have.
 #[test]
 fn typer_refuses_index_keys_that_the_engine_cannot_compare() {
     let (_dialect, _db, conn) = typed_tables_db("typer_refuses_index_keys.db");
-    // A key that is an expression of the dialect has no column that keeps
-    // its type.
+    // An expression key of the dialect has no column that keeps its type.
     for sql in [
         "CREATE INDEX t_e ON t (b || 'x')",
         "CREATE INDEX t_e ON t (a, length(b) + 1, b || 'x')",
     ] {
         assert_not_supported(&conn, sql, NO_ENGINE_ORDER);
     }
-    // A database in the MVCC journal mode keeps the new keys of an index in
-    // a list that it orders with a comparison that cannot fail. The
-    // comparison of two texts of the test dialect can fail, so the
-    // statement that defines a text key fails, and no table accepts a key
-    // and then refuses each row.
+    // An MVCC database orders new index keys with a comparison that cannot fail. Text
+    // comparison can fail here, so a text key is refused when it is defined, not on each row.
     let (_dialect, _mvcc_db, mvcc) = typed_db("typer_refuses_index_keys_mvcc.db");
     mvcc.execute("PRAGMA journal_mode = mvcc").unwrap();
     mvcc.execute("CREATE TABLE k (a INTEGER, n ABSINT, b TEXT)")
@@ -9734,7 +9503,7 @@ fn typer_refuses_index_keys_that_the_engine_cannot_compare() {
     }
     mvcc.execute("CREATE INDEX k_a ON k (a)").unwrap();
     mvcc.execute("INSERT INTO k VALUES (1, 1, 'x')").unwrap();
-    // A type with no order has the error of the dialect.
+    // A type with no order gets the dialect's error.
     for sql in [
         "CREATE TABLE k (p PAIR PRIMARY KEY)",
         "CREATE TABLE k (a INTEGER, p PAIR, UNIQUE (a, p))",
@@ -9755,7 +9524,7 @@ fn typer_refuses_index_keys_that_the_engine_cannot_compare() {
             .contains("foreign key columns a and a have other types"),
         "{error}"
     );
-    // Keys whose order is the engine's.
+    // Keys in SQLite's order.
     conn.execute("CREATE TABLE k (a INTEGER PRIMARY KEY, b TEXT, c INTEGER UNIQUE)")
         .unwrap();
     conn.execute("CREATE INDEX k_e ON k (c + 1, length(b))")
@@ -9776,11 +9545,8 @@ fn typer_refuses_index_keys_that_the_engine_cannot_compare() {
     );
 }
 
-/// An index key that is an expression has the type that the typer gives the
-/// bound expression, and the engine asks no rule of its own for it: not when
-/// the index is made, not when a column of the expression gets another type,
-/// and not when the schema is read again. A key whose type the engine orders
-/// as the dialect does is in that order.
+/// SQLite applies no type rule of its own: not at CREATE INDEX, not when a column of the
+/// expression changes type, and not when the schema is read again.
 #[test]
 fn typer_decides_the_type_of_an_expression_key() {
     for mvcc in [false, true] {
@@ -9823,8 +9589,7 @@ fn typer_decides_the_type_of_an_expression_key() {
             &["2|1", "3|2", "4|1", "13|1"],
         );
 
-        // The typer reads the type of GREATEST from its arguments, which
-        // are columns of the table of the key.
+        // The type of GREATEST comes from its arguments, which are columns of the key's table.
         conn.execute("CREATE TABLE g (a INTEGER, b INTEGER)")
             .unwrap();
         conn.execute("CREATE INDEX g_g ON g (greatest(a, b))")
@@ -9873,9 +9638,8 @@ fn typer_decides_the_type_of_an_expression_key() {
         );
         conn.close().unwrap();
         if mvcc {
-            // The test dialect cannot read the schema of an MVCC database
-            // again: the engine reads the row ids of the schema table, which
-            // have no type in the dialect.
+            // The test dialect cannot reopen an MVCC database, because the row ids of the schema
+            // table have no type in it.
             continue;
         }
         let db = open_db(&io, &path, Arc::new(typing::TypingDialect::default())).unwrap();
@@ -9897,11 +9661,8 @@ fn typer_decides_the_type_of_an_expression_key() {
     }
 }
 
-/// The typer says which type of a single-column PRIMARY KEY is the row id of
-/// its table, and the engine asks no rule about the name of the type. A
-/// BIGINT is the row id, though SQLite's rule accepts only the name INTEGER.
-/// An ABSINT is not, because its order is not the order of the row ids: its
-/// key has an index in the order of the dialect.
+/// A BIGINT key is the row id, though SQLite accepts only the name INTEGER. An ABSINT key
+/// is not, because its order is not the row id order, so it gets an index.
 #[test]
 fn typer_decides_which_primary_key_is_the_row_id() {
     const ROW_ID: &str = "USING INTEGER PRIMARY KEY (rowid=?)";
@@ -9926,8 +9687,7 @@ fn typer_decides_which_primary_key_is_the_row_id() {
             .unwrap();
         conn.execute("CREATE TABLE two (id BIGINT, n INTEGER, v TEXT, PRIMARY KEY (id, n))")
             .unwrap();
-        // As in SQLite, a key that is written with DESC in the definition of
-        // its column is not the row id.
+        // As in SQLite, a key written with DESC in its column definition is not the row id.
         conn.execute("CREATE TABLE down (id BIGINT PRIMARY KEY DESC, v TEXT)")
             .unwrap();
         for table in ["b", "c", "down"] {
@@ -9945,7 +9705,7 @@ fn typer_decides_which_primary_key_is_the_row_id() {
                 &search(table, ROW_ID),
                 &["2|'b'"],
             );
-            // The tree of the table is in the order of the key.
+            // The table's tree is in key order.
             check(
                 &conn,
                 &format!("SELECT id FROM {table} ORDER BY id"),
@@ -9971,8 +9731,8 @@ fn typer_decides_which_primary_key_is_the_row_id() {
             &["2|'b'"],
         );
 
-        // ALTER COLUMN asks the typer about the new type. A key cannot start
-        // or stop being the row id, because that makes or drops an index.
+        // ALTER COLUMN asks the typer about the new type. A key cannot become or stop being the
+        // row id, because that would add or drop an index.
         for ty in ["INTEGER", "BIGINT"] {
             conn.execute(format!("ALTER TABLE c ALTER COLUMN id TO id {ty}"))
                 .unwrap();
@@ -9996,9 +9756,8 @@ fn typer_decides_which_primary_key_is_the_row_id() {
             "mvcc {mvcc}"
         );
         if mvcc {
-            // FIXME(pg-opfamily): an MVCC database keeps no key that only a
-            // comparison function of the dialect can order, and the test
-            // dialect cannot read the schema of an MVCC database again.
+            // FIXME(pg-opfamily): an MVCC database keeps no key that only a dialect comparison can
+            // order, and the test dialect cannot reopen an MVCC database.
             continue;
         }
 
@@ -10020,7 +9779,7 @@ fn typer_decides_which_primary_key_is_the_row_id() {
         );
         conn.close().unwrap();
 
-        // The schema that is read again asks the typer too.
+        // The reopened schema asks the typer too.
         let db = open_db(&io, &path, Arc::new(typing::TypingDialect::default())).unwrap();
         let conn = db
             .connect(ConnectOpts::new(SessionRole::Superuser))
@@ -10043,10 +9802,8 @@ fn typer_decides_which_primary_key_is_the_row_id() {
     }
 }
 
-/// A subquery, a VALUES list, a common table expression or a view in FROM
-/// gives its columns the types of the dialect. The statement that reads it
-/// compares these columns in the order of their types. It sorts again only
-/// when the rows of the subquery are not already in that order.
+/// Columns of a subquery, VALUES, CTE or view in FROM have dialect types. The outer
+/// statement sorts again only when the rows are not already in that order.
 #[test]
 fn typer_orders_the_rows_of_a_subquery_in_from() {
     for mvcc in [false, true] {
@@ -10071,8 +9828,7 @@ fn typer_orders_the_rows_of_a_subquery_in_from() {
         let by_a = ["1", "2", "3", "4", "5", "6"];
         let by_n = ["NULL", "-1", "2", "-2", "-3", "3"];
 
-        // The subquery has no order of its own, and its rows are in the
-        // order of the scan that it runs.
+        // The subquery has no order of its own: its rows are in its scan order.
         check(
             "SELECT a FROM (SELECT a FROM k) s ORDER BY a",
             &["SCAN s", "SCAN k USING COVERING INDEX k_a"],
@@ -10094,8 +9850,7 @@ fn typer_orders_the_rows_of_a_subquery_in_from() {
             &by_a,
         );
 
-        // The subquery sorts its rows. The statement sorts them again only
-        // for another order.
+        // The subquery sorts its rows. The statement sorts again only for another order.
         check(
             "SELECT a FROM (SELECT a FROM k ORDER BY a) s ORDER BY a",
             &["SCAN s", "SCAN k USING COVERING INDEX k_a"],
@@ -10140,8 +9895,7 @@ fn typer_orders_the_rows_of_a_subquery_in_from() {
             ],
             &["4|NULL", "5|-1", "2|2", "6|-2", "1|-3", "3|3"],
         );
-        // The order of TEXT with the collation `exact` is not the order of
-        // TEXT, so rows in one of them are not in the other.
+        // TEXT with `exact` has another order than plain TEXT.
         check(
             "SELECT x FROM (SELECT b COLLATE exact AS x FROM k ORDER BY 1) s ORDER BY x",
             &["SCAN s", "SCAN k", "USE SORTER FOR ORDER BY"],
@@ -10168,8 +9922,7 @@ fn typer_orders_the_rows_of_a_subquery_in_from() {
             &["NULL", "'c'", "'b'", "'a'", "'C'", "'B'"],
         );
 
-        // The rows of a GROUP BY are in the order of its keys, and rows in
-        // the order of a key have equal keys next to each other.
+        // GROUP BY rows are in key order, so equal keys are next to each other.
         check(
             "SELECT n FROM (SELECT n FROM k GROUP BY n) s ORDER BY n",
             &["SCAN s", "SCAN k", "USE SORTER FOR GROUP BY"],
@@ -10224,8 +9977,7 @@ fn typer_orders_the_rows_of_a_subquery_in_from() {
             ],
             &["1|1", "2|2", "3|3", "4|NULL", "5|NULL", "6|NULL"],
         );
-        // The statement reads the rows of the second subquery from a
-        // temporary table, and searches no temporary index for the join.
+        // The second subquery is read from a temp table. No temp index is searched for the join.
         check(
             "SELECT s.a, r.a FROM (SELECT a, n FROM k LIMIT 5) s \
              JOIN (SELECT a, n FROM k LIMIT 6) r ON s.n = r.n ORDER BY s.a, r.a",
@@ -10303,10 +10055,8 @@ fn typer_orders_the_rows_of_a_subquery_in_from() {
     }
 }
 
-/// The rows of a subquery that scans an index are in the order of the index
-/// key: the order of the comparison function of its type. A statement that
-/// asks for this order does not sort, and a statement that asks for another
-/// order of the same column does.
+/// A subquery that scans an index gives rows in the index key's order. Asking for that
+/// order needs no sort, and another order of the same column does.
 #[test]
 fn typer_orders_the_rows_of_a_subquery_with_an_index_of_the_dialect() {
     let (_dialect, _db, conn) = typed_keys_db("typer_orders_the_rows_of_a_subquery_index.db");
@@ -10374,26 +10124,20 @@ fn typer_orders_the_rows_of_a_subquery_with_an_index_of_the_dialect() {
     );
 }
 
-/// RENAME COLUMN keeps the column and the type that the dialect gave it. The
-/// statement has only the new name, and a name is not the definition of a
-/// column: the dialect refuses a column that has no type.
+/// RENAME has only the new name, so the column must keep the type that the dialect gave it.
 #[test]
 fn typer_keeps_the_type_of_a_renamed_column() {
     let (_dialect, _db, conn) = typed_table_db("typer_keeps_the_type_of_a_renamed_column.db");
     conn.execute("ALTER TABLE t RENAME COLUMN a TO n").unwrap();
-    // `%` of the test dialect puts the digits of two integers one after the
-    // other.
+    // The test dialect's `%` joins the digits of two integers.
     assert_eq!(
         typed_rows(&conn, "SELECT n % 7, b FROM t"),
         ["17|'x'", "27|'Y'", "37|NULL"]
     );
 }
 
-/// ALTER TABLE changes a row of `sqlite_schema` with an `UPDATE` that the
-/// engine writes. `sqlite_schema` is a table of the engine, and its columns
-/// have no type of the dialect, so the engine types that `UPDATE`, and the
-/// typer of the dialect gets only what the user wrote. The new definitions
-/// are in the file: the database opens again with them.
+/// ALTER TABLE updates `sqlite_schema`, a SQLite table, with its own UPDATE, so the typer
+/// gets only what the user wrote. The database opens again with the new definitions.
 #[test]
 fn typer_does_not_get_the_update_of_sqlite_schema_of_alter_table() {
     let open = |builder: crate::common::TempDatabaseBuilder| {
@@ -10408,11 +10152,8 @@ fn typer_does_not_get_the_update_of_sqlite_schema_of_alter_table() {
     conn.execute("INSERT INTO t VALUES (1, 'x'), (2, 'Y')")
         .unwrap();
     dialect.take_log();
-    // The row of the table gets the new text of the table, and the typer
-    // gets nothing for that update of sqlite_schema. A new column with no
-    // DEFAULT stores a NULL in the rows that exist. The typer gets only that
-    // NULL, so that it can check the NULL against the type of the column.
-    // DROP COLUMN has nothing to type.
+    // The typer gets nothing for the sqlite_schema update. For a new column with no DEFAULT
+    // it gets only the NULL that existing rows store, to check it against the column's type.
     for (sql, hooks) in [
         (
             "ALTER TABLE t ADD COLUMN z INTEGER",
@@ -10438,8 +10179,7 @@ fn typer_does_not_get_the_update_of_sqlite_schema_of_alter_table() {
             .unwrap_or_else(|error| panic!("{sql}: {error}"));
         assert_eq!(dialect.take_log(), hooks, "{sql}");
     }
-    // The row of the view gets the new text of the view too. The typer of
-    // the dialect types the query of the view, which the user wrote.
+    // The view's text changes too. The typer types the view's query, which the user wrote.
     conn.execute("CREATE VIEW v AS SELECT a, b FROM t").unwrap();
     for sql in [
         "ALTER TABLE t RENAME COLUMN b TO c",
@@ -10459,17 +10199,12 @@ fn typer_does_not_get_the_update_of_sqlite_schema_of_alter_table() {
     let conn = db.connect_limbo();
     assert_eq!(typed_rows(&conn, "SELECT a, c, d FROM u ORDER BY a"), rows);
     assert_eq!(typed_rows(&conn, "SELECT c FROM v"), ["'x'", "'Y'", "'z'"]);
-    // The typer of the dialect types the new column: `%` of the test
-    // dialect puts the digits of its operands one after the other.
+    // The typer types the new column. `%` joins the digits of its operands.
     assert_eq!(typed_rows(&conn, "SELECT d % 2 FROM u WHERE a = 3"), ["42"]);
 }
 
-/// A statement that the engine writes for itself has the rules of the
-/// engine, whatever the dialect of the database is: the typer of the dialect
-/// does not get it. A database file in the MVCC journal mode runs such
-/// statements when it opens. They make and read the table of the MVCC
-/// metadata, and they read `sqlite_schema` with its `rowid`, which has no
-/// type in a dialect that types.
+/// The typer does not get statements that the engine writes for itself. An MVCC database
+/// runs some when it opens, and they read `sqlite_schema` with its untyped `rowid`.
 #[test]
 fn typer_does_not_get_the_statements_of_the_engine() {
     let open = |builder: crate::common::TempDatabaseBuilder| {
@@ -10492,8 +10227,7 @@ fn typer_does_not_get_the_statements_of_the_engine() {
     drop(conn);
     drop(db);
 
-    // The rows are in the logical log, so the open reads `sqlite_schema` to
-    // replay the log.
+    // The rows are in the logical log, so the open reads `sqlite_schema` to replay it.
     let (dialect, db) = open(crate::common::TempDatabase::builder().with_db_path(&path));
     let conn = db.connect_limbo();
     assert_eq!(dialect.take_log(), [""; 0], "a file that is opened again");

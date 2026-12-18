@@ -160,7 +160,6 @@ pub struct Sorter {
     current: Option<ImmutableRecord>,
     /// The number of values in the key.
     key_len: usize,
-    /// The description of the keys.
     keys: Rc<SorterKeys>,
     /// Sorted chunks stored on disk.
     chunks: Vec<SortedChunk>,
@@ -195,14 +194,13 @@ pub struct Sorter {
     temp_store: crate::TempStore,
 }
 
-/// The keys of one sorter, which the records of its chunk heap share.
+/// The keys of one sorter, shared by the records of its chunk heap.
 struct SorterKeys {
     key_info: Vec<KeyInfo>,
-    /// A key has the order of a dialect, whose comparison code can fail.
+    /// A key has a typed dialect's order, whose comparison can fail.
     dialect: bool,
-    /// The first error of the comparison code of a dialect while the chunk
-    /// heap ordered its records. The order of a heap cannot return an error,
-    /// so the sorter reads it after each change of the heap.
+    /// The first comparison error while the chunk heap ordered its records. The heap cannot
+    /// return an error, so the sorter checks this after each heap change.
     heap_error: RefCell<Option<LimboError>>,
 }
 
@@ -262,13 +260,11 @@ impl Sorter {
         self.records.is_empty() && self.chunks.is_empty()
     }
 
-    /// The description of the keys.
     pub fn key_info(&self) -> &[KeyInfo] {
         &self.keys.key_info
     }
 
-    /// Fails with the error that the comparison code of a dialect raised
-    /// while the heap of the chunks ordered its records.
+    /// Fails with the comparison error from when the chunk heap ordered its records.
     fn check_heap_comparisons(&self) -> Result<()> {
         match self.keys.dialect.then(|| self.keys.heap_error.take()) {
             Some(Some(error)) => Err(error),
@@ -676,8 +672,7 @@ impl Sorter {
     fn sort_records(&mut self) -> Result<()> {
         let key_info: &[KeyInfo] = &self.keys.key_info;
         if self.keys.dialect {
-            // The comparison code of a dialect can fail, and the standard
-            // sort has no way out of a comparison.
+            // A typed comparison can fail, and the standard sort cannot handle that.
             let mut spare = Vec::try_with_capacity_ext(self.records.len())?;
             // SAFETY: All pointers in records are valid (arena hasn't been reset).
             return try_merge_sort(&mut self.records, &mut spare, &mut |a, b| unsafe {
@@ -1128,7 +1123,7 @@ impl ArenaSortableRecord {
 }
 
 impl ArenaSortableRecord {
-    /// The comparison of the full keys, for keys whose comparison can fail.
+    /// Compares the full keys, for keys whose comparison can fail.
     fn try_full_cmp(&self, other: &Self, key_info: &[KeyInfo]) -> Result<Ordering> {
         for ((self_val, other_val), key_info) in self
             .key_values()
@@ -1145,9 +1140,8 @@ impl ArenaSortableRecord {
     }
 }
 
-/// Sorts `items` with a comparison that can fail. Items that compare equal
-/// keep their order. `spare` is working space. After an error, `items` has
-/// the same items in an order that is not defined.
+/// A stable sort with a comparison that can fail. `spare` is working space.
+/// After an error, the order of `items` is undefined.
 fn try_merge_sort<T: Copy>(
     items: &mut [T],
     spare: &mut Vec<T>,
@@ -1163,8 +1157,7 @@ fn try_merge_sort<T: Copy>(
     spare.try_reserve(items.len())?;
     let (mut left, mut right) = (0, middle);
     while left < middle && right < items.len() {
-        // An item of the right half goes first only when it is less: equal
-        // items keep their order.
+        // Take from the right only when it is less, so equal items keep their order.
         if compare(&items[right], &items[left])? == Ordering::Less {
             spare.push(items[right]);
             right += 1;
