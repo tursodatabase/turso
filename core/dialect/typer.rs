@@ -1,4 +1,4 @@
-//! The typing hooks of a dialect that has its own type system.
+//! The typing hooks for a dialect with its own type system.
 //!
 //! The engine binds the names of a statement. While it binds, it calls
 //! [StatementTyper], which replaces each node of SQL syntax with an
