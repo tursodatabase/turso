@@ -53,7 +53,7 @@ pub use typer::{
     FunctionVolatility, HashKeys, KeyOrder, KeyRequirement, KeySearch, OperatorFamily,
     ResultListUse, SequenceFunction, SqlFunctionBody, StatementTyper, Strategy, UnifyKind,
 };
-pub use typing::{DialectTyping, FunctionInfo, Untyped, Volatility};
+pub use typing::{DialectTyping, FunctionInfo, Untyped};
 
 use crate::ast::{self, Cmd, CreateTableBody, Expr, IdentityKind, Privilege, QualifiedName, Stmt};
 use crate::{

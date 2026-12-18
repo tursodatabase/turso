@@ -18,8 +18,8 @@ use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
         ClauseKind, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
-        ForeignKeyComparisonLookup, ForeignKeyOrder, FunctionInfo, ResultAliases,
-        ScalarFuncContext, Visibility, Volatility, POSTGRES_TABLE_SQL_PREFIX,
+        ForeignKeyComparisonLookup, ForeignKeyOrder, FunctionInfo, FunctionVolatility,
+        ResultAliases, ScalarFuncContext, Visibility, POSTGRES_TABLE_SQL_PREFIX,
     },
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
@@ -959,9 +959,9 @@ impl<C: turso_pg_typing::Catalog> DialectTyping for PostgresTyping<C> {
             strict: row.proisstrict,
             leakproof: row.proleakproof,
             volatility: match row.provolatile {
-                'i' => Volatility::Immutable,
-                's' => Volatility::Stable,
-                'v' => Volatility::Volatile,
+                'i' => FunctionVolatility::Immutable,
+                's' => FunctionVolatility::Stable,
+                'v' => FunctionVolatility::Volatile,
                 other => unreachable!("pg_proc.provolatile is i, s or v, not {other}"),
             },
         }

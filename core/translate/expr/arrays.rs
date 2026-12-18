@@ -335,7 +335,7 @@ pub(crate) fn emit_custom_type_encode_columns(
         let reg = layout.to_register(start_reg, i);
 
         // Handle array columns: encode input (text or blob) -> record blob for storage
-        if col.is_engine_array() {
+        if col.is_array() {
             emit_array_encode(program, reg, col, resolver, table_name)?;
             continue;
         }
