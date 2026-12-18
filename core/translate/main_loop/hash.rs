@@ -5,7 +5,6 @@ use crate::translate::emitter::HashLabels;
 use crate::translate::expr::{emit_table_column, maybe_apply_affinity, HashUse};
 use crate::translate::expr_context::ExprContext;
 use crate::translate::plan::ColumnUsedMask;
-use crate::vdbe::affinity::Affinity;
 
 #[derive(Debug, Clone)]
 /// Payload layout metadata recorded during hash-build planning or reuse.
@@ -99,16 +98,8 @@ impl<'a, 'plan> HashBuildPlanner<'a, 'plan> {
         let num_keys = self.hash_join_op.join_keys.len();
 
         let mut key_affinities = String::new();
-        for join_key in &self.hash_join_op.join_keys {
-            let affinity = join_key
-                .comparison(self.predicates)
-                .affinity(&ExprContext::new(
-                    Some(self.table_references),
-                    &self.t_ctx.resolver,
-                ))
-                // No affinity: the hash table reads each key as it is.
-                .unwrap_or(Affinity::Blob);
-            key_affinities.push(affinity.aff_mask());
+        for key_use in self.key_uses {
+            key_affinities.push(key_use.affinity.aff_mask());
         }
 
         let collations = self
@@ -333,7 +324,7 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
                 translate_expr(
                     planner.program,
                     Some(planner.table_references),
-                    &key_use.build_key,
+                    key_use.build_key,
                     build_key_start_reg + idx,
                     &planner.t_ctx.resolver,
                 )?;
@@ -669,7 +660,7 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
             translate_expr(
                 self.program,
                 Some(self.table_references),
-                &key_use.probe_key,
+                key_use.probe_key,
                 probe_key_start_reg + idx,
                 &self.t_ctx.resolver,
             )?;

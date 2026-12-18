@@ -1,8 +1,8 @@
 //! The one reader of a term that compares two values. Each planner step
 //! that asks what a term compares, or how a search on a key can use the
-//! term, asks it here.
-
-use std::borrow::Cow;
+//! term, asks it here. The lint rule `funnel-comparison-read` refuses a
+//! planner step that reads the operands, the collation or the affinity of a
+//! comparison itself.
 
 use super::{as_binary_components, comparison_affinity, get_expr_affinity, truth_test_rhs};
 use crate::ast;
@@ -58,15 +58,32 @@ pub(in crate::translate) struct KeyUse {
 /// true. The table keeps `build_key` of each row of one operand, and the
 /// statement looks up `probe_key` of each row of the other operand.
 pub(crate) struct HashUse<'a> {
-    pub(in crate::translate) build_key: Cow<'a, ast::Expr>,
-    pub(in crate::translate) probe_key: Cow<'a, ast::Expr>,
+    pub(in crate::translate) build_key: &'a ast::Expr,
+    pub(in crate::translate) probe_key: &'a ast::Expr,
     /// How the hash table hashes and compares two keys. It can hash
     /// ([CollationSeq::can_hash]).
     pub(in crate::translate) collation: CollationSeq,
+    /// The affinity that the engine applies to each key before the hash
+    /// table reads it (SQLite's `comparisonAffinity`).
+    pub(in crate::translate) affinity: Affinity,
 }
 
 /// The comparison that `expr` is, or None when it is no comparison of a
 /// value with a value or with each value of a list.
+#[turso_macros::funnel(
+    id = "comparison-read",
+    bans = [
+        "as_binary_components($$$)",
+        "comparison_collation($$$)",
+        "in_list_collation($$$)",
+        "comparison_affinity($$$)",
+    ],
+    scope = [
+        "core/translate/optimizer/**/*.rs",
+        "core/translate/main_loop/**/*.rs",
+        "core/translate/plan.rs",
+    ],
+)]
 pub(crate) fn comparison_of(expr: &ast::Expr) -> Result<Option<Comparison<'_>>> {
     let Some((lhs, operator, rhs)) = as_binary_components(expr)? else {
         return Ok(match expr {
@@ -146,8 +163,7 @@ impl<'a> Comparison<'a> {
 
     /// How a hash table that keeps the rows of the operand on `build_side`
     /// finds the pairs of rows for which the term is true, or None when a
-    /// hash table cannot find them. The engine applies
-    /// [Comparison::affinity] to each key before the hash table reads it.
+    /// hash table cannot find them.
     pub(in crate::translate) fn hash_use(
         &self,
         build_side: BinaryExprSide,
@@ -168,9 +184,10 @@ impl<'a> Comparison<'a> {
             BinaryExprSide::Rhs => (rhs, lhs),
         };
         Ok(Some(HashUse {
-            build_key: Cow::Borrowed(build_key),
-            probe_key: Cow::Borrowed(probe_key),
+            build_key,
+            probe_key,
             collation,
+            affinity: comparison_affinity(lhs, rhs, context),
         }))
     }
 
@@ -222,7 +239,7 @@ impl<'a> Comparison<'a> {
 
 /// The operator that tests the same as `op` when its operands change
 /// places: `a < b` is `b > a`.
-pub(crate) fn opposite_cmp_op(op: ConstraintOperator) -> ConstraintOperator {
+fn opposite_cmp_op(op: ConstraintOperator) -> ConstraintOperator {
     let ConstraintOperator::AstNativeOperator(op_inner) = &op else {
         return op;
     };
