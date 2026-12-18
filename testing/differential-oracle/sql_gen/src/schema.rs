@@ -290,6 +290,16 @@ impl Table {
             .collect()
     }
 
+    /// The INTEGER PRIMARY KEY column of the table, which is its rowid, if
+    /// it has one.
+    pub(crate) fn rowid_alias(&self) -> Option<&ColumnDef> {
+        let mut primary_key = self.columns.iter().filter(|c| c.primary_key);
+        match (primary_key.next(), primary_key.next()) {
+            (Some(column), None) if column.data_type == DataType::Integer => Some(column),
+            _ => None,
+        }
+    }
+
     /// The foreign key that `column` is a child column of, with the position
     /// of `column` in it, if any.
     pub fn foreign_key_of_column(&self, column: &str) -> Option<(&ForeignKey, usize)> {
