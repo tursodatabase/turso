@@ -931,7 +931,7 @@ pub fn table_constraints_from_where_clause(
             // The engine decides the collation of the term here, also when
             // the term constrains no column of this table. The collation is
             // the same for each constraint of the term.
-            comparison.check_operands(&context, &mut term_collations[i])?;
+            comparison.collation(&context, &mut term_collations[i])?;
             let is_volatile =
                 |constraining_expr: &ast::Expr| expr_is_volatile(constraining_expr, resolver);
             // A side of the term that is a column of the table, its rowid, or
@@ -1071,7 +1071,7 @@ pub fn table_constraints_from_where_clause(
                 as f64;
             // The engine decides the collation of the term here, also when
             // the term constrains no column of this table.
-            comparison.check_operands(&context, &mut term_collations[i])?;
+            comparison.collation(&context, &mut term_collations[i])?;
 
             if let Some((table_col_pos, is_rowid)) = in_operand_column(
                 comparison.lhs,
@@ -1083,10 +1083,10 @@ pub fn table_constraints_from_where_clause(
                 // search for each value uses the first.
                 let in_test = comparison
                     .key_use(BinaryExprSide::Lhs, &context, &mut term_collations[i])?
-                    .and_then(|key_use| match key_use.operator.as_ast_operator() {
-                        Some(ast::Operator::Equals) => Some((key_use, false)),
-                        Some(ast::Operator::NotEquals) => Some((key_use, true)),
-                        _ => None,
+                    .map(|key_use| match key_use.operator.as_ast_operator() {
+                        Some(ast::Operator::Equals) => (key_use, false),
+                        Some(ast::Operator::NotEquals) => (key_use, true),
+                        _ => unreachable!("a list of values tests `=` or `<>` with each value"),
                     });
                 if let Some((key_use, not)) = in_test {
                     let value_selectivity = in_value_selectivity(

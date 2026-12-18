@@ -18,9 +18,11 @@ use crate::Result;
 pub(crate) struct Comparison<'a> {
     pub(in crate::translate) lhs: &'a ast::Expr,
     pub(in crate::translate) rhs: Rhs<'a>,
-    /// The rule that compares the operands. It is private, so that no
-    /// planner step decides from the kind of the node.
-    rule: Rule,
+    /// The operator of the term: the one of [ast::Expr::Binary] or
+    /// [ast::Expr::Like], or for [ast::Expr::InList] `=` with each value of
+    /// the list, or `<>` for NOT IN. It is private, so that no planner step
+    /// decides from the kind of the node.
+    operator: ConstraintOperator,
 }
 
 /// The right operand of a [Comparison].
@@ -30,40 +32,7 @@ pub(crate) enum Rhs<'a> {
     Value(&'a ast::Expr),
     /// A list of values, as in `a IN (1, 2)`. The term compares the left
     /// operand with each value.
-    List(Values<'a>),
-}
-
-/// The values of the list of a [Comparison].
-#[derive(Clone, Copy)]
-pub(crate) struct Values<'a>(ValueList<'a>);
-
-#[derive(Clone, Copy)]
-enum ValueList<'a> {
-    /// The list of [ast::Expr::InList].
-    Engine(&'a [Box<ast::Expr>]),
-}
-
-impl<'a> Values<'a> {
-    pub(crate) fn len(&self) -> usize {
-        match self.0 {
-            ValueList::Engine(values) => values.len(),
-        }
-    }
-
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &'a ast::Expr> + 'a {
-        let values = self.0;
-        (0..self.len()).map(move |position| match values {
-            ValueList::Engine(values) => values[position].as_ref(),
-        })
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Rule {
-    /// An operator of the engine: [ast::Expr::Binary], [ast::Expr::Like],
-    /// or [ast::Expr::InList], which tests `=` with each value of its list,
-    /// or `<>` for NOT IN.
-    Engine(ConstraintOperator),
+    List(&'a [Box<ast::Expr>]),
 }
 
 /// What a [Comparison] tests about one of its operands, the key. The other
@@ -108,8 +77,8 @@ pub(crate) fn comparison_of(expr: &ast::Expr) -> Result<Option<Comparison<'_>>> 
                 };
                 Some(Comparison {
                     lhs,
-                    rhs: Rhs::List(Values(ValueList::Engine(rhs))),
-                    rule: Rule::Engine(operator.into()),
+                    rhs: Rhs::List(rhs),
+                    operator: operator.into(),
                 })
             }
             _ => None,
@@ -128,31 +97,17 @@ pub(crate) fn comparison_of(expr: &ast::Expr) -> Result<Option<Comparison<'_>>> 
     Ok(Some(Comparison {
         lhs,
         rhs: Rhs::Value(rhs),
-        rule: Rule::Engine(operator),
+        operator,
     }))
 }
 
 impl<'a> Comparison<'a> {
-    /// Fails when the two operands cannot be compared. The engine finds it
-    /// while it decides the collation of the term.
-    ///
-    /// `slot` is where the caller keeps that collation. The collation is
-    /// the same for each table that the term constrains, so a caller gives
-    /// the same slot each time it reads the term.
-    pub(in crate::translate) fn check_operands(
-        &self,
-        context: &ExprContext<'_, '_>,
-        slot: &mut Option<CollationSeq>,
-    ) -> Result<()> {
-        self.collation(context, slot).map(|_| ())
-    }
-
     /// What the term tests about its operand on `key_side`, when that
     /// operand is the key of a search and the other operand is the probe.
     /// For the right operand the operator is mirrored: `5 > t.b` tests
     /// `t.b < 5`. None when a search on that operand cannot use the term. A
     /// list of values is no key. `slot` is the one of
-    /// [Comparison::check_operands].
+    /// [Comparison::collation].
     pub(in crate::translate) fn key_use(
         &self,
         key_side: BinaryExprSide,
@@ -166,20 +121,16 @@ impl<'a> Comparison<'a> {
             (BinaryExprSide::Rhs, Rhs::Value(_)) => Some(self.lhs),
             (BinaryExprSide::Rhs, Rhs::List(_)) => return Ok(None),
         };
-        match self.rule {
-            Rule::Engine(operator) => {
-                let is_op = matches!(operator.as_ast_operator(), Some(ast::Operator::Is));
-                Ok(Some(KeyUse {
-                    operator: match key_side {
-                        BinaryExprSide::Lhs => operator,
-                        BinaryExprSide::Rhs => opposite_cmp_op(operator),
-                    },
-                    collation: self.collation(context, slot)?,
-                    affinity: self.affinity(context),
-                    null_matching: is_op && probe.is_some_and(|probe| !is_non_null_literal(probe)),
-                }))
-            }
-        }
+        let is_op = matches!(self.operator.as_ast_operator(), Some(ast::Operator::Is));
+        Ok(Some(KeyUse {
+            operator: match key_side {
+                BinaryExprSide::Lhs => self.operator,
+                BinaryExprSide::Rhs => opposite_cmp_op(self.operator),
+            },
+            collation: self.collation(context, slot)?,
+            affinity: self.affinity(context),
+            null_matching: is_op && probe.is_some_and(|probe| !is_non_null_literal(probe)),
+        }))
     }
 
     /// The two operands, when a hash table can serve the term: `=` of two
@@ -189,12 +140,8 @@ impl<'a> Comparison<'a> {
         let Rhs::Value(rhs) = self.rhs else {
             return None;
         };
-        match self.rule {
-            Rule::Engine(operator) => {
-                matches!(operator.as_ast_operator(), Some(ast::Operator::Equals))
-                    .then_some((self.lhs, rhs))
-            }
-        }
+        matches!(self.operator.as_ast_operator(), Some(ast::Operator::Equals))
+            .then_some((self.lhs, rhs))
     }
 
     /// How a hash table that keeps the rows of the operand on `build_side`
@@ -209,45 +156,45 @@ impl<'a> Comparison<'a> {
         let Some((lhs, rhs)) = self.equality_operands() else {
             return Ok(None);
         };
-        let (lhs_key, rhs_key, collation) = match self.rule {
-            Rule::Engine(_) => {
-                // The operands are the keys, and the hash table compares two
-                // keys as the term compares its operands. So values that the
-                // collation calls equal must get the same hash.
-                let collation = comparison_collation(lhs, rhs, context)?;
-                (Cow::Borrowed(lhs), Cow::Borrowed(rhs), collation)
-            }
-        };
+        // The operands are the keys, and the hash table compares two keys
+        // as the term compares its operands. So values that the collation
+        // calls equal must get the same hash.
+        let collation = comparison_collation(lhs, rhs, context)?;
         if !collation.can_hash() {
             return Ok(None);
         }
         let (build_key, probe_key) = match build_side {
-            BinaryExprSide::Lhs => (lhs_key, rhs_key),
-            BinaryExprSide::Rhs => (rhs_key, lhs_key),
+            BinaryExprSide::Lhs => (lhs, rhs),
+            BinaryExprSide::Rhs => (rhs, lhs),
         };
         Ok(Some(HashUse {
-            build_key,
-            probe_key,
+            build_key: Cow::Borrowed(build_key),
+            probe_key: Cow::Borrowed(probe_key),
             collation,
         }))
     }
 
     /// The collation that the term compares with, or None for a term that
-    /// does not collate. `slot` holds it after the first call.
-    fn collation(
+    /// does not collate. Fails when the two operands cannot be compared,
+    /// which the engine finds while it decides the collation.
+    ///
+    /// `slot` is where the caller keeps the collation of the term, and it
+    /// holds it after the first call. The collation is the same for each
+    /// table that the term constrains, so a caller gives the same slot each
+    /// time it reads the term.
+    pub(in crate::translate) fn collation(
         &self,
         context: &ExprContext<'_, '_>,
         slot: &mut Option<CollationSeq>,
     ) -> Result<Option<CollationSeq>> {
-        let Rule::Engine(operator) = self.rule;
         match self.rhs {
-            Rhs::Value(rhs) => match operator.as_ast_operator() {
+            Rhs::Value(rhs) => match self.operator.as_ast_operator() {
                 Some(op) if op.is_comparison() => Ok(Some(decide_once(slot, || {
                     comparison_collation(self.lhs, rhs, context)
                 })?)),
                 _ => Ok(None),
             },
-            Rhs::List(Values(ValueList::Engine(values))) => Ok(Some(decide_once(slot, || {
+            Rhs::List(values) => Ok(Some(decide_once(slot, || {
                 in_list_collation(self.lhs, values, context)
             })?)),
         }
@@ -260,9 +207,9 @@ impl<'a> Comparison<'a> {
         &self,
         metadata: &impl ExprProperties,
     ) -> Option<Affinity> {
-        let Rule::Engine(operator) = self.rule;
         match self.rhs {
-            Rhs::Value(rhs) => operator
+            Rhs::Value(rhs) => self
+                .operator
                 .as_ast_operator()
                 .filter(|op| op.is_comparison())
                 .map(|_| comparison_affinity(self.lhs, rhs, metadata)),
@@ -367,11 +314,7 @@ mod tests {
                 panic!("an IN list has a list of values");
             };
             assert_eq!(comparison.lhs, text("a").as_ref());
-            assert_eq!(values.len(), 2);
-            assert_eq!(
-                values.iter().collect::<Vec<_>>(),
-                [text("b").as_ref(), number("2").as_ref()]
-            );
+            assert_eq!(values, [text("b"), number("2")].as_slice());
             // The affinity is the one of the left operand alone, which is
             // a literal here and has none. The collation is the one of
             // the list.
@@ -499,7 +442,7 @@ mod tests {
         let comparison = comparison_of(&expr).unwrap().unwrap();
 
         let mut slot = None;
-        comparison.check_operands(&context, &mut slot).unwrap();
+        comparison.collation(&context, &mut slot).unwrap();
         assert_eq!(slot, Some(CollationSeq::BINARY));
 
         // A later reader of the term gets what the slot holds.
