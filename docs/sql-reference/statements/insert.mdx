@@ -247,7 +247,7 @@ END;
 INSERT INTO names VALUES ('Alice'), ('Bob');
 ```
 
-- `NEW` holds the values of the statement for the columns of the view. A column that the statement does not give is NULL, because a column of a view has no default. The values keep their types: no affinity is applied.
+- `NEW` holds the values of the statement for the columns of the view. A column that the statement does not give is NULL, because a column of a view has no default. The values keep their types: no affinity is applied. One exception, as in SQLite: an integer in a column of `REAL` affinity reads as a floating point value in a trigger, and in a `RETURNING` expression of `REAL` affinity. For example, `RETURNING x, typeof(x)` gives `3.0` and `integer` for 3.
 - The OR clause, such as `INSERT OR REPLACE`, applies to the statements of the triggers.
 - `ON CONFLICT` (UPSERT) on a view fails with `cannot UPSERT a view`.
 - `RETURNING` reads `NEW` after the triggers ran.

@@ -20,11 +20,13 @@ use crate::translate::bind::BindContext;
 use crate::translate::compound_select::set_select_plan_destination;
 use crate::translate::emitter::Resolver;
 use crate::translate::expand::CteScope;
+use crate::translate::expr::get_expr_affinity;
 use crate::translate::expr::{
     bind_names_and_subqueries, emit_returning_scan_back, restore_returning_row_image_in_cache,
     seed_returning_row_image_in_cache, translate_expr_no_constant_opt, BindScope,
     NoConstantOptReason, QueryBindContext, ReturningBufferCtx,
 };
+use crate::translate::expr_context::ExprContext;
 use crate::translate::insert::{emit_insert_returning_row, emit_returning_subqueries};
 use crate::translate::plan::{
     ColumnUsedMask, EphemeralRowidMode, JoinedTable, NonFromClauseSubquery, Operation,
@@ -35,7 +37,7 @@ use crate::translate::select::{bind_query, compile_query, BoundQuery};
 use crate::translate::subquery::{bind_returning, plan_clause_subqueries, BoundReturning};
 use crate::translate::trigger_exec::{
     fire_triggers, has_any_trigger_including_temp, has_triggers_including_temp, FiringEvent,
-    FiringRow, FiringStatement, UpdatedColumns,
+    FiringRow, FiringStatement, FiringTriggers, UpdatedColumns,
 };
 use crate::translate::update::{bind_set_expr, split_update_set_values};
 use crate::util::normalize_ident;
@@ -1033,7 +1035,8 @@ fn compile_insert(
         });
         program.preassign_label_to_next_insn(not_given);
     }
-    let row = FiringRow::new(Some((new_start..=rowid_reg).collect()), None, row_done);
+    let trigger_new = trigger_new_row(program, table, new_start, &triggers);
+    let row = FiringRow::new(Some(trigger_new), None, row_done);
     fire_triggers(program, resolver, &firing, &triggers, &row)?;
     row_end.count_row(program);
     row_end.emit_returning_row(program, resolver, table, new_start, rowid_reg)?;
@@ -1049,6 +1052,39 @@ fn compile_insert(
     program.preassign_label_to_next_insn(end_label);
     row_end.finish(program, "rows inserted");
     Ok(())
+}
+
+/// The registers of NEW that the triggers of an INSERT on the view `table`
+/// read, for the row at `new_start`: one for each column of the view, and
+/// then the rowid. An INSERT applies no affinity to NEW, but a trigger reads
+/// an integer in a column of REAL affinity as a floating point value, as
+/// SQLite's code for a column of NEW does (TK_TRIGGER in expr.c). The triggers
+/// read a copy of such a column, because RETURNING reads the value that the
+/// statement gives.
+fn trigger_new_row(
+    program: &mut ProgramBuilder,
+    table: &BTreeTable,
+    new_start: usize,
+    triggers: &FiringTriggers,
+) -> Vec<usize> {
+    let column_count = table.columns().len();
+    let mut registers: Vec<usize> = (new_start..=new_start + column_count).collect();
+    if triggers.is_empty() {
+        return registers;
+    }
+    for (index, column) in table.columns().iter().enumerate() {
+        if column.affinity() == Affinity::Real {
+            let copy = program.alloc_register();
+            program.emit_insn(Insn::Copy {
+                src_reg: new_start + index,
+                dst_reg: copy,
+                extra_amount: 0,
+            });
+            program.emit_insn(Insn::RealAffinity { register: copy });
+            registers[index] = copy;
+        }
+    }
+    registers
 }
 
 /// Compiles `DELETE FROM view ...`: the rows of the view that the WHERE
@@ -1328,12 +1364,25 @@ impl RowEnd {
         let returning = match returning {
             Some((mut table_references, mut bound)) => {
                 bound.plan(program, &mut table_references, resolver)?;
-                let buffer = ReturningBufferCtx::open(
+                let mut buffer = ReturningBufferCtx::open(
                     program,
                     &table.name.key(),
                     &bound.columns,
                     &table_references,
                 )?;
+                // An INSERT, or an UPDATE without an UPDATE trigger, does
+                // not apply the affinities of the view to the row that
+                // RETURNING reads.
+                let context = ExprContext::new(Some(&table_references), resolver);
+                buffer.real_affinity_columns = bound
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, column)| {
+                        get_expr_affinity(&column.expr, &context) == Affinity::Real
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
                 program.result_columns.clone_from(&bound.columns);
                 Some(ViewReturning {
                     table_references,
