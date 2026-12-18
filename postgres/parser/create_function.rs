@@ -85,12 +85,7 @@ pub(crate) fn check_create_function(
         Some(_) => return Err(ParseError::not_supported("a BEGIN ATOMIC function body")),
         None => {}
     }
-    if options.contains_key("transform") {
-        return Err(ParseError::not_supported("TRANSFORM in CREATE FUNCTION"));
-    }
-    if options.contains_key("window") {
-        return Err(ParseError::not_supported("WINDOW in CREATE FUNCTION"));
-    }
+    check_transform_and_window(&options)?;
     if let Some(statements) = &body_statements {
         check_body_statements(statements)?;
     }
@@ -105,7 +100,9 @@ pub(crate) fn check_create_function(
 
 /// Refuses a function in PL/pgSQL that tursopg cannot define: tursopg
 /// defines a trigger function whose body returns NEW, OLD or NULL. `sql` is
-/// the text of the statement, which the PL/pgSQL compiler reads.
+/// the text of the statement, which the PL/pgSQL compiler reads. This
+/// function checks the parts of the statement around the body, and
+/// [`crate::plpgsql::check_trigger_function_body`] checks the body.
 fn check_plpgsql_function(
     stmt: &CreateFunctionStmt,
     sql: &str,
@@ -121,16 +118,23 @@ fn check_plpgsql_function(
     if stmt.return_type.as_ref().is_some_and(|t| t.setof) {
         return Err(ParseError::not_supported("RETURNS SETOF"));
     }
-    // check_option_features takes these two options as refused.
+    check_transform_and_window(options)?;
+    crate::plpgsql::check_trigger_function_body(&function)?;
+    // The compiler refuses a trigger function with parameters.
+    check_option_features(&stmt.options, false)
+}
+
+/// Refuses the options TRANSFORM and WINDOW, which tursopg does not support
+/// in a function of any language. [`check_option_features`] expects that
+/// these options are refused before it.
+fn check_transform_and_window(options: &HashMap<&str, &DefElem>) -> Result<(), ParseError> {
     if options.contains_key("transform") {
         return Err(ParseError::not_supported("TRANSFORM in CREATE FUNCTION"));
     }
     if options.contains_key("window") {
         return Err(ParseError::not_supported("WINDOW in CREATE FUNCTION"));
     }
-    crate::plpgsql::check_trigger_function_features(&function)?;
-    // The compiler refuses a trigger function with parameters.
-    check_option_features(&stmt.options, false)
+    Ok(())
 }
 
 /// The options of CREATE FUNCTION by name, such as `language` or

@@ -45,9 +45,9 @@ pub(crate) fn compile(sql: &str) -> Result<PLpgSqlFunction, ParseError> {
 /// Refuses a trigger function whose body tursopg cannot run. tursopg runs
 /// a body that is one block of `RETURN NEW`, `RETURN OLD` and `RETURN NULL`
 /// statements, without variables and without an EXCEPTION section.
-pub(crate) fn check_trigger_function_features(
-    function: &PLpgSqlFunction,
-) -> Result<(), ParseError> {
+/// [`crate::create_function`] checks the parts of the CREATE FUNCTION
+/// statement around the body.
+pub(crate) fn check_trigger_function_body(function: &PLpgSqlFunction) -> Result<(), ParseError> {
     let not_supported =
         |what: &str| ParseError::not_supported(format!("{what} in a PL/pgSQL function"));
     let block = function
