@@ -141,6 +141,7 @@ pub fn translate(
         origin,
         crate::statement::StatementOrigin::InternalHelper
     ));
+    program.flags.set_is_engine_statement(origin.is_engine());
     program
         .flags
         .set_writes_stored_values(connection.writes_stored_values());

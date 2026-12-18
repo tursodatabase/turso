@@ -917,6 +917,7 @@ impl ActiveOpStateSlot {
             sub_state: OpDeleteSubState::MaybeCaptureRecord,
             route: None,
             deleted_record: None,
+            update_hook_rowid: None,
         }
     );
     active_state_accessor!(

@@ -3261,6 +3261,7 @@ fn emit_window_op(
             cursor_id: cursor_for_op,
             table_name: buffer_table_name.into(),
             is_part_of_update: false,
+            update_hook: false,
         });
     }
 
@@ -3721,6 +3722,7 @@ fn emit_function_inverse(
                 cursor_id: state.cursor,
                 table_name: CompactString::default(),
                 is_part_of_update: false,
+                update_hook: false,
             });
             program.preassign_label_to_next_insn(label_skip);
         } else {

@@ -2769,6 +2769,7 @@ pub(super) fn translate_drop_table(
             cursor_id: sqlite_schema_cursor_id_1,
             table_name: SQLITE_TABLEID.into(),
             is_part_of_update: false,
+            update_hook: false,
         });
         program.emit_insn(Insn::Insert {
             cursor: sqlite_schema_cursor_id_1,
@@ -2838,6 +2839,7 @@ pub(super) fn translate_drop_table(
             cursor_id: seq_cursor_id,
             table_name: SQLITE_SEQUENCE_TABLE_NAME.into(),
             is_part_of_update: false,
+            update_hook: false,
         });
 
         program.preassign_label_to_next_insn(continue_loop_label);
@@ -2941,6 +2943,7 @@ pub(super) fn translate_drop_table(
             cursor_id: ver_cursor_id,
             table_name: crate::cdc::TURSO_CDC_VERSION_TABLE_NAME.into(),
             is_part_of_update: false,
+            update_hook: false,
         });
 
         program.preassign_label_to_next_insn(continue_ver_label);

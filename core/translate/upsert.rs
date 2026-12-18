@@ -1374,12 +1374,16 @@ pub(super) fn emit_upsert(
             cursor_id: ctx.cursor_id,
             table_name: table_name.as_str().into(),
             is_part_of_update: true,
+            update_hook: false,
         });
         program.emit_insn(Insn::Insert {
             cursor: ctx.cursor_id,
             key_reg: rnew,
             record_reg,
-            flag: InsertFlags::new().require_seek().update_rowid_change(),
+            flag: upsert_update_hook(
+                program,
+                InsertFlags::new().require_seek().update_rowid_change(),
+            ),
             table_name: table_name.as_str().into(),
         });
 
@@ -1435,7 +1439,7 @@ pub(super) fn emit_upsert(
             cursor: ctx.cursor_id,
             key_reg: ctx.conflict_rowid_reg,
             record_reg,
-            flag: InsertFlags::new(),
+            flag: upsert_update_hook(program, InsertFlags::new()),
             table_name: table_name.as_str().into(),
         });
         cdc_before_rec
@@ -1564,6 +1568,17 @@ pub(super) fn emit_upsert(
         target_pc: ctx.loop_labels.row_done,
     });
     Ok(())
+}
+
+/// `flags` for the insert of the new version of the row that an upsert
+/// changes, with the call of the update hook as SQLITE_UPDATE, unless the
+/// engine made the statement.
+fn upsert_update_hook(program: &ProgramBuilder, flags: InsertFlags) -> InsertFlags {
+    if program.flags.is_engine_statement() {
+        flags
+    } else {
+        flags.update_hook_update()
+    }
 }
 
 /// The DO UPDATE of an UPSERT as the statement that fires the UPDATE triggers

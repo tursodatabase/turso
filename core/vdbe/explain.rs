@@ -1795,7 +1795,7 @@ fn insn_to_row(
                 *record_reg as i64,
                 *key_reg as i64,
                 Value::build_text(table_name.clone()),
-                flag.0 as i64,
+                flag.explain_p5() as i64,
                 format!("intkey=r[{key_reg}] data=r[{record_reg}]"),
             ),
             Insn::Delete { cursor_id, table_name, .. } => (

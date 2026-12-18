@@ -1156,6 +1156,9 @@ pub(super) fn compile_insert(
     resolver.release_register_columns();
 
     let mut insert_flags = InsertFlags::new().set_last_rowid();
+    if btree_table.has_rowid && !program.flags.is_engine_statement() {
+        insert_flags = insert_flags.update_hook_insert();
+    }
 
     // For REPLACE (statement-level or constraint-level), we need to force a seek on the
     // insert, as we may have already deleted the conflicting row and the cursor is not

@@ -2018,20 +2018,25 @@ fn emit_update_insns<'a>(
                     cursor_id: target_table_cursor_id,
                     table_name: CompactString::from(&*table_name),
                     is_part_of_update: true,
+                    update_hook: false,
                 });
             }
 
+            let mut insert_flags = if not_exists_check_required {
+                // The previous Insn::NotExists and Insn::Delete seek to the old rowid,
+                // so to insert a new user-provided rowid, we need to seek to the correct place.
+                InsertFlags::new().require_seek().update_rowid_change()
+            } else {
+                InsertFlags::new()
+            };
+            if !program.flags.is_engine_statement() {
+                insert_flags = insert_flags.update_hook_update();
+            }
             program.emit_insn(Insn::Insert {
                 cursor: target_table_cursor_id,
                 key_reg: effective_rowid_reg,
                 record_reg,
-                flag: if not_exists_check_required {
-                    // The previous Insn::NotExists and Insn::Delete seek to the old rowid,
-                    // so to insert a new user-provided rowid, we need to seek to the correct place.
-                    InsertFlags::new().require_seek().update_rowid_change()
-                } else {
-                    InsertFlags::new()
-                },
+                flag: insert_flags,
                 table_name: target_table.identifier.as_str().into(),
             });
 

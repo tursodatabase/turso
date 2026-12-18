@@ -3,6 +3,7 @@ use crate::alloc::{
     TursoTryWithCapacityExt, TursoVecExt,
 };
 use crate::cdc::TURSO_CDC_VERSION_TABLE_NAME;
+use crate::data_change_hooks::RowChange;
 use crate::dialect::{DependentObject, ScalarFuncContext, StatementTimes};
 use crate::error::{ErrorAction, SQLITE_CONSTRAINT_UNIQUE};
 use crate::function::{AccumulatorFunc, AlterTableFunc, WindowFunc};
@@ -12655,6 +12656,20 @@ pub(super) fn op_insert(
                             state.record_statement_change();
                         }
                     }
+                    // The insert is done, and this sub-state does not wait for
+                    // IO, so the hook is called once for the row.
+                    if flag.has(InsertFlags::UPDATE_HOOK) && connection.has_update_hook() {
+                        let rowid = match &state.registers[*key_reg].get_value() {
+                            Value::Numeric(Numeric::Integer(i)) => *i,
+                            _ => unreachable!("expected integer key"),
+                        };
+                        let change = if flag.has(InsertFlags::IS_UPDATE) {
+                            RowChange::Update
+                        } else {
+                            RowChange::Insert
+                        };
+                        call_update_hook(program, state, connection, *cursor_id, change, rowid);
+                    }
                 } else if !flag.has(InsertFlags::SKIP_ALL_CHANGE_COUNTS) {
                     if flag.has(InsertFlags::SKIP_STATEMENT_CHANGE_COUNT) {
                         state.record_total_change();
@@ -12835,6 +12850,10 @@ pub(super) struct OpDeleteState {
     /// list on every sub-state transition.
     pub(super) route: Option<ChangeLogRoute>,
     pub(super) deleted_record: Option<(i64, crate::alloc::Vec<Value>)>,
+    /// The rowid of the row, read before the delete when the update hook
+    /// must be called for it. The hook is called, and the value taken, when
+    /// the delete is done.
+    pub(super) update_hook_rowid: Option<i64>,
 }
 
 #[derive(Clone, Copy)]
@@ -12862,6 +12881,7 @@ pub(super) fn op_delete(
             cursor_id,
             table_name,
             is_part_of_update,
+            update_hook,
         },
         insn
     );
@@ -12870,6 +12890,15 @@ pub(super) fn op_delete(
     loop {
         match state.active_op_state.delete().sub_state {
             OpDeleteSubState::MaybeCaptureRecord => {
+                // The cursor is on the row to delete. After the delete it is
+                // not, so the rowid for the hook is read now. A second run of
+                // this sub-state after IO reads it again.
+                if *update_hook && connection.has_update_hook() {
+                    let cursor = state.get_cursor(*cursor_id);
+                    let cursor = cursor.as_btree_mut();
+                    let rowid = return_if_io!(state, cursor.rowid());
+                    state.active_op_state.delete().update_hook_rowid = rowid;
+                }
                 let route = if program.prepared().has_materialized_views {
                     change_log_route(program, state, connection, *cursor_id)?
                 } else {
@@ -12920,6 +12949,16 @@ pub(super) fn op_delete(
                 }
                 // Increment metrics for row write (DELETE is a write operation)
                 state.record_rows_written(1);
+                if let Some(rowid) = state.active_op_state.delete().update_hook_rowid.take() {
+                    call_update_hook(
+                        program,
+                        state,
+                        connection,
+                        *cursor_id,
+                        RowChange::Delete,
+                        rowid,
+                    );
+                }
                 let has_change_log_subscribers = state
                     .active_op_state
                     .delete()
@@ -12988,6 +13027,27 @@ pub(super) fn op_delete(
     }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
+}
+
+/// Calls the update hook of the connection for row `rowid` of the table of
+/// cursor `cursor_id`. As in SQLite, the hook gets the name of the table as
+/// its CREATE TABLE statement wrote it.
+#[cold]
+#[inline(never)]
+fn call_update_hook(
+    program: &Program,
+    state: &ProgramState,
+    connection: &Connection,
+    cursor_id: usize,
+    change: RowChange,
+    rowid: i64,
+) {
+    let Some((_, CursorType::BTreeTable(table))) = program.cursor_ref.get(cursor_id) else {
+        unreachable!("only a write to a rowid table calls the update hook")
+    };
+    let database_id =
+        state.cursor_databases[cursor_id].expect("the cursor of a write was opened on a database");
+    connection.call_update_hook(change, database_id, table.name.as_str(), rowid);
 }
 
 #[derive(Debug)]

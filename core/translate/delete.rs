@@ -567,6 +567,14 @@ fn prepare_delete_plan(
         }
     }
 
+    // As in SQLite, a DELETE that erases the whole table calls no update
+    // hook, also when Turso deletes the rows one by one.
+    let update_hook = !sqlite_erases_table_without_scan
+        && !program.flags.is_engine_statement()
+        && btree_table_for_triggers
+            .as_ref()
+            .is_some_and(|table| table.has_rowid);
+
     let mut safety = DmlSafety::default();
     if has_delete_triggers {
         safety.require(DmlSafetyReason::Trigger);
@@ -586,6 +594,7 @@ fn prepare_delete_plan(
         non_from_clause_subqueries,
         safety,
         checks_fks,
+        update_hook,
     };
 
     if delete_plan.safety.requires_stable_write_set() {

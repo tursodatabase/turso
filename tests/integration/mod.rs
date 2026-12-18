@@ -14,6 +14,7 @@ mod common;
 mod conflict_resolution;
 mod connection;
 mod custom_types_removed;
+mod data_change_hooks;
 mod database;
 mod database_leak;
 mod database_open;

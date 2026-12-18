@@ -355,6 +355,7 @@ pub(super) fn translate_analyze(
                 cursor_id: stat_cursor,
                 table_name: "sqlite_stat1".into(),
                 is_part_of_update: false,
+                update_hook: false,
             });
             program.emit_insn(Insn::Next {
                 cursor_id: stat_cursor,
@@ -372,6 +373,7 @@ pub(super) fn translate_analyze(
                 cursor_id: stat_cursor,
                 table_name: "sqlite_stat1".into(),
                 is_part_of_update: false,
+                update_hook: false,
             });
             program.emit_insn(Insn::Next {
                 cursor_id: stat_cursor,

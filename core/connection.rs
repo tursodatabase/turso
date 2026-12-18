@@ -1,6 +1,7 @@
 #[cfg(feature = "conn_raw_api")]
 use crate::alloc::TryClone;
 use crate::connection_hooks::{ConnectionContext, ConnectionHooks, SavepointMemo};
+use crate::data_change_hooks::{DataChangeHooks, RowChange, UpdateHook};
 use crate::error::io_error;
 use crate::incremental::view::TransactionChanges;
 #[cfg(any(test, injected_yields))]
@@ -658,6 +659,8 @@ pub struct Connection {
     busy_handler: RwLock<BusyHandler>,
     /// Step-based progress callback for SQLite-compatible cancellation hooks.
     progress_handler: ProgressHandler,
+    /// The update hook (sqlite3_update_hook).
+    data_change_hooks: DataChangeHooks,
     /// Maximum execution time for a single statement on this connection.
     /// `Duration::ZERO` means disabled.
     query_timeout_ms: AtomicU64,
@@ -913,6 +916,7 @@ impl Connection {
             data_sync_retry: AtomicBool::new(false),
             busy_handler: RwLock::new(BusyHandler::None),
             progress_handler: ProgressHandler::new(),
+            data_change_hooks: DataChangeHooks::default(),
             query_timeout_ms: AtomicU64::new(0),
             interrupt_requested: AtomicBool::new(false),
             is_mvcc_bootstrap_connection: AtomicBool::new(is_mvcc_bootstrap_connection),
@@ -5000,6 +5004,43 @@ impl Connection {
     /// for the VM steps executed in `(prev_steps, vm_steps]`.
     pub(crate) fn should_interrupt_for_progress(&self, prev_steps: u64, vm_steps: u64) -> bool {
         self.progress_handler.should_interrupt(prev_steps, vm_steps)
+    }
+
+    /// Sets the hook that is called after a row of a rowid table is inserted,
+    /// updated or deleted, or removes the hook with `None`. Like SQLite's
+    /// `sqlite3_update_hook`, the hook is also called for the rows that
+    /// triggers and foreign key actions change. It is not called for WITHOUT
+    /// ROWID tables, for the rows that the engine writes for its own
+    /// bookkeeping (the schema table, AUTOINCREMENT counters, ANALYZE), for
+    /// the rows that REPLACE deletes and for a DELETE that erases a whole
+    /// table (a DELETE with no WHERE clause, no RETURNING, no triggers and no
+    /// foreign keys).
+    pub fn set_update_hook(&self, hook: Option<UpdateHook>) {
+        self.data_change_hooks.set_update_hook(hook);
+    }
+
+    /// Whether an update hook is set. The code that writes a row tests this
+    /// before it does any work for the hook.
+    #[inline(always)]
+    pub(crate) fn has_update_hook(&self) -> bool {
+        self.data_change_hooks.has_update_hook()
+    }
+
+    /// Calls the update hook for a row of table `table` of database
+    /// `database_id`.
+    #[cold]
+    pub(crate) fn call_update_hook(
+        &self,
+        change: RowChange,
+        database_id: usize,
+        table: &str,
+        rowid: i64,
+    ) {
+        let database = self
+            .namespace_name(database_id)
+            .expect("a database that a statement writes has a name");
+        self.data_change_hooks
+            .call_update_hook(change, &database, table, rowid);
     }
 
     /// Request interruption of currently running root statements on this connection.
