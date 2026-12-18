@@ -146,7 +146,7 @@ pub(crate) enum Completion {
     // becomes complete. Remove this variant when each one does.
     #[default]
     NotWired,
-    /// [crate::dialect::StatementTyper::finish] completes it for this place.
+    /// [crate::dialect::StatementTyper::finish_expr] completes it for this place.
     Place(crate::dialect::ExprPlace),
     /// The code that binds the clause completes it: it gives the expression
     /// to the typer with the other expressions of a result list, of a
@@ -1292,11 +1292,11 @@ fn bind_and_type(
 /// an SQL function, or an operator whose function it is: the call, with the
 /// expression that stands for it. Stage 2 of the bind puts that expression
 /// there ([inline_calls]). The dialect gives the body of the function
-/// ([crate::dialect::DialectTyper::sql_body]). It is bound and typed here,
+/// ([crate::dialect::DialectTyper::sql_function_body]). It is bound and typed here,
 /// with the arguments in its subqueries and with the types of the
 /// arguments, because the scope and the state of this bind decide what it
 /// can call. The dialect then makes it the value of a call
-/// ([crate::dialect::StatementTyper::function_result]), and the arguments
+/// ([crate::dialect::StatementTyper::coerce_sql_body_to_result]), and the arguments
 /// take the place of the parameters that are left. The engine has no
 /// executor of SQL functions (functions.c in PostgreSQL), so a call that
 /// this expression cannot stand for is refused.
@@ -1334,7 +1334,7 @@ fn keep_inlinable_call(
         _ => return Ok(()),
     };
     let typer = resolver.catalog.typer();
-    let Some(sql) = typer.sql_body(function)? else {
+    let Some(sql) = typer.sql_function_body(function)? else {
         return Ok(());
     };
     let not_inlined = |why: &str| {
@@ -1359,7 +1359,7 @@ fn keep_inlinable_call(
         .filter(|_| !scope.stored_schema && !written_with_schema)
         .filter(|_| {
             typer
-                .written_name_schema(crate::dialect::CallTarget::Function(function))
+                .call_schema_qualifier(crate::dialect::CallTarget::Function(function))
                 .is_some()
         })
         // The statement stores the schema of the function with the text of
@@ -1399,7 +1399,7 @@ fn keep_inlinable_call(
         )));
     }
     let call_type = typing.value_type(expr, binding.tables.as_deref());
-    let info = typer.function(function);
+    let info = typer.function_info(function);
     // Each parameter of the body is a Param node of the type of its
     // argument (sql_fn_make_param). PostgreSQL inlines after it assigned the
     // collations, and gives the parameter the input collation of the call.
@@ -2215,7 +2215,7 @@ fn keep_aggregate_code(
         site: crate::dialect::CallSite {
             function: Some(*function),
             arguments,
-            result: typed.value_type(typer.boolean()),
+            result: typed.value_type(typer.boolean_type()),
             input_collation: *input_collation,
         },
         code: typer.aggregate_code(crate::dialect::AggregateRequest::Function(*function))?,

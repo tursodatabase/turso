@@ -338,7 +338,7 @@ pub struct FunctionProperties {
     /// sequence that the engine runs itself, or None. The code generator
     /// reads it for each call before it asks the dialect for the code of
     /// the function.
-    pub sequence: Option<SequenceCode>,
+    pub sequence: Option<SequenceFunction>,
 }
 
 /// A function of a sequence that the engine runs with its own code, because
@@ -349,13 +349,13 @@ pub struct FunctionProperties {
 /// integer is an integer, and a boolean is 0 or 1. A call with a NULL
 /// argument gives NULL and does nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SequenceCode {
+pub enum SequenceFunction {
     /// Advances the sequence and gives its new value (nextval in
     /// PostgreSQL).
     NextVal,
     /// Sets the value of the sequence to the second argument and gives that
     /// value (setval in PostgreSQL). A third argument that is false says
-    /// that the next [SequenceCode::NextVal] gives the value itself, and the
+    /// that the next [SequenceFunction::NextVal] gives the value itself, and the
     /// call then does not change the current value of the session.
     SetVal,
 }
@@ -477,7 +477,7 @@ pub enum Unresolved {
     BitString(String),
     /// `CURRENT_DATE` and the other keyword functions, with the precision of
     /// `CURRENT_TIME(n)`.
-    SqlValue {
+    SqlValueFunction {
         function: SqlValueFunction,
         precision: Option<i32>,
     },
@@ -571,7 +571,7 @@ pub enum Typed {
     /// `left IS DISTINCT FROM right` (DistinctExpr). `operator` is the `=` of
     /// the operand types. NULL operands are compared here and never reach the
     /// function.
-    Distinct {
+    DistinctFrom {
         operator: OperatorId,
         function: FunctionId,
         left: Expr,
@@ -712,7 +712,7 @@ pub enum Typed {
     /// every field is NULL, or when every field is not NULL.
     RowNullTest { arg: Expr, is_null: bool },
     /// A keyword function (SQLValueFunction).
-    SqlValue {
+    SqlValueFunction {
         function: SqlValueFunction,
         ty: DialectType,
     },
@@ -824,11 +824,11 @@ impl Typed {
             | Typed::MinMax { ty, collation, .. }
             | Typed::ArraySubLink { ty, collation, .. } => plain(*ty, *collation),
             Typed::Row { ty, .. } => plain(*ty, CollationId::NONE),
-            Typed::SqlValue { ty, .. } => ValueType {
+            Typed::SqlValueFunction { ty, .. } => ValueType {
                 ty: *ty,
                 collation: CollationId::NONE,
             },
-            Typed::Distinct { .. }
+            Typed::DistinctFrom { .. }
             | Typed::ScalarArrayOp { .. }
             | Typed::BooleanTest { .. }
             | Typed::RowNullTest { .. } => plain(boolean, CollationId::NONE),
@@ -846,7 +846,7 @@ impl Typed {
         match self {
             Typed::Func { function, .. }
             | Typed::Op { function, .. }
-            | Typed::Distinct { function, .. }
+            | Typed::DistinctFrom { function, .. }
             | Typed::NullIf { function, .. }
             | Typed::Aggregate { function, .. }
             | Typed::ScalarArrayOp { function, .. } => Some(*function),
@@ -867,7 +867,7 @@ impl Typed {
             | Typed::Coalesce { .. }
             | Typed::BooleanTest { .. }
             | Typed::RowNullTest { .. }
-            | Typed::SqlValue { .. }
+            | Typed::SqlValueFunction { .. }
             | Typed::SubscriptingRef { .. }
             | Typed::ArraySubLink { .. }
             | Typed::InlinableCall { .. } => None,
@@ -982,14 +982,14 @@ impl Typed {
                 },
             ) => o1 == o2 && f1 == f2 && a1.len() == a2.len() && r1 == r2 && c1 == c2 && i1 == i2,
             (
-                Distinct {
+                DistinctFrom {
                     operator: o1,
                     function: f1,
                     left: _,
                     right: _,
                     input_collation: i1,
                 },
-                Distinct {
+                DistinctFrom {
                     operator: o2,
                     function: f2,
                     left: _,
@@ -1227,11 +1227,11 @@ impl Typed {
                 },
             ) => n1 == n2,
             (
-                SqlValue {
+                SqlValueFunction {
                     function: f1,
                     ty: t1,
                 },
-                SqlValue {
+                SqlValueFunction {
                     function: f2,
                     ty: t2,
                 },
@@ -1286,7 +1286,7 @@ impl Typed {
                 | ExecParam { .. }
                 | Func { .. }
                 | Op { .. }
-                | Distinct { .. }
+                | DistinctFrom { .. }
                 | NullIf { .. }
                 | ScalarArrayOp { .. }
                 | Relabel { .. }
@@ -1303,7 +1303,7 @@ impl Typed {
                 | MinMax { .. }
                 | BooleanTest { .. }
                 | RowNullTest { .. }
-                | SqlValue { .. }
+                | SqlValueFunction { .. }
                 | Aggregate { .. }
                 | SubscriptingRef { .. }
                 | ArraySubLink { .. }
@@ -1322,7 +1322,7 @@ impl Typed {
             | Typed::ExecParam { .. }
             | Typed::CaseTest { .. }
             | Typed::CoerceToDomainValue { .. }
-            | Typed::SqlValue { .. } => {}
+            | Typed::SqlValueFunction { .. } => {}
             Typed::Func { args, .. }
             | Typed::Op { args, .. }
             | Typed::Row { args, .. }
@@ -1343,7 +1343,7 @@ impl Typed {
                     visit(filter);
                 }
             }
-            Typed::Distinct { left, right, .. } | Typed::NullIf { left, right, .. } => {
+            Typed::DistinctFrom { left, right, .. } | Typed::NullIf { left, right, .. } => {
                 visit(left);
                 visit(right);
             }
@@ -1406,7 +1406,7 @@ impl Typed {
             | Typed::ExecParam { .. }
             | Typed::CaseTest { .. }
             | Typed::CoerceToDomainValue { .. }
-            | Typed::SqlValue { .. } => {}
+            | Typed::SqlValueFunction { .. } => {}
             Typed::Func { args, .. }
             | Typed::Op { args, .. }
             | Typed::Row { args, .. }
@@ -1437,7 +1437,7 @@ impl Typed {
                     visit(filter)?;
                 }
             }
-            Typed::Distinct { left, right, .. } | Typed::NullIf { left, right, .. } => {
+            Typed::DistinctFrom { left, right, .. } | Typed::NullIf { left, right, .. } => {
                 visit(left)?;
                 visit(right)?;
             }
@@ -1518,7 +1518,7 @@ impl Unresolved {
             }
             // The binder binds the subquery as a query of its own.
             Unresolved::BitString(_)
-            | Unresolved::SqlValue { .. }
+            | Unresolved::SqlValueFunction { .. }
             | Unresolved::ArraySubLink(_) => {}
             Unresolved::Subscript { base, indices } => {
                 visit(base);
@@ -1566,7 +1566,7 @@ impl Unresolved {
                 visit(end)?;
             }
             Unresolved::BitString(_)
-            | Unresolved::SqlValue { .. }
+            | Unresolved::SqlValueFunction { .. }
             | Unresolved::ArraySubLink(_) => {}
             Unresolved::Subscript { base, indices } => {
                 visit(base)?;

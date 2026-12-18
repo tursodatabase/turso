@@ -250,7 +250,7 @@ impl Parse<'_> {
                 }))
             }
             Unresolved::BitString(text) => self.make_bit_string_const(&text),
-            Unresolved::SqlValue {
+            Unresolved::SqlValueFunction {
                 function,
                 precision,
             } => transform_sql_value_function(function, precision),
@@ -441,7 +441,7 @@ impl Parse<'_> {
                 "IS DISTINCT FROM requires = operator to yield boolean",
             ));
         }
-        Ok(typed(Typed::Distinct {
+        Ok(typed(Typed::DistinctFrom {
             operator,
             function,
             left,
@@ -1265,7 +1265,7 @@ fn transform_sql_value_function(
             ))
         }
     };
-    Ok(typed(Typed::SqlValue {
+    Ok(typed(Typed::SqlValueFunction {
         function,
         ty: dialect_type(type_oid, typmod),
     }))
@@ -1387,7 +1387,7 @@ fn can_drop_arm(expr: &Expr) -> bool {
                 Typed::Const { .. }
                     | Typed::Func { .. }
                     | Typed::Op { .. }
-                    | Typed::Distinct { .. }
+                    | Typed::DistinctFrom { .. }
                     | Typed::NullIf { .. }
                     | Typed::ScalarArrayOp { .. }
                     | Typed::Relabel { .. }

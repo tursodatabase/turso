@@ -451,7 +451,7 @@ pub(crate) fn key_operand<'a>(
             format: _format,
         } if !typer
             .expect("a typed node has the typer of its dialect")
-            .relabel_converts(ty.id) =>
+            .relabel_changes_stored_form(ty.id) =>
         {
             key_operand(arg, typer)
         }

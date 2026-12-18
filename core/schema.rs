@@ -7745,7 +7745,7 @@ pub struct Column {
 /// What the dialect decides for a declared column. The typer of the dialect
 /// gives the column its type, and `search_order` is the order of the
 /// namespaces in which the typer looks up a type name without a namespace
-/// ([crate::dialect::DialectTyper::column_type]).
+/// ([crate::dialect::DialectTyper::type_of_declaration]).
 #[derive(Clone, Copy)]
 pub struct ColumnTyping<'a> {
     /// None for a dialect with no typer: its columns get no type of a
@@ -7810,7 +7810,7 @@ fn declared_value_type(
             _ => None,
         });
     typer
-        .column_type(col_type, collation, typing.search_order, typing.usage_role)
+        .type_of_declaration(col_type, collation, typing.search_order, typing.usage_role)
         .map(Some)
 }
 
