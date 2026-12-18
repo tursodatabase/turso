@@ -304,7 +304,8 @@ pub(crate) enum ColumnUse {
 /// range table entry.
 #[derive(Debug, Clone)]
 pub(crate) struct RecordedPermissions {
-    permissions: RequiredPermissions,
+    /// The list of [`RequiredPermissions`] that has the record.
+    permissions: Arc<Mutex<RequiredPermissionsState>>,
     /// The position of the record in the list. Records keep their positions
     /// until the statement takes them out.
     record: usize,
@@ -319,7 +320,7 @@ impl RecordedPermissions {
     /// (`markRTEForSelectPriv`): an UPDATE or DELETE needs SELECT on its
     /// table only when it reads a column of it.
     pub(crate) fn use_column(&self, column_use: ColumnUse, name: Option<&str>) {
-        let mut state = self.permissions.0.lock();
+        let mut state = self.permissions.lock();
         let permissions = &mut state
             .relations
             .get_mut(self.record)
@@ -353,8 +354,14 @@ impl RecordedPermissions {
 /// plans, which add the columns that the statement reads. A plan can go to
 /// another thread, so the list is behind a mutex. Only the thread that
 /// translates the statement uses it.
+///
+/// Only a statement that a role that is not a superuser compiles needs
+/// privileges, so the list is `None` until
+/// [`RequiredPermissions::start_recording`] makes it. Without the list, the
+/// statement records nothing, and the translation of each statement of a
+/// superuser does not allocate a list.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct RequiredPermissions(Arc<Mutex<RequiredPermissionsState>>);
+pub(crate) struct RequiredPermissions(Option<Arc<Mutex<RequiredPermissionsState>>>);
 
 #[derive(Debug, Default)]
 struct RequiredPermissionsState {
@@ -378,6 +385,16 @@ struct RecordedRelation {
 }
 
 impl RequiredPermissions {
+    /// Makes the list, if it is not made, so that the statement records the
+    /// privileges that it needs. The resolver of a statement calls this
+    /// before it records a privilege, when the role that compiles the
+    /// statement is not a superuser.
+    pub(crate) fn start_recording(&mut self) {
+        if self.0.is_none() {
+            self.0 = Some(Arc::default());
+        }
+    }
+
     /// Records that the statement needs `privilege` on relation `name` of
     /// `namespace` for the role that `check_as_user` says. `is_target` says
     /// that the relation is the table that the statement writes. Returns the
@@ -391,7 +408,11 @@ impl RequiredPermissions {
         privilege: Privilege,
         is_target: bool,
     ) -> RecordedPermissions {
-        let mut state = self.0.lock();
+        let list = self
+            .0
+            .as_ref()
+            .expect("a statement records privileges only after start_recording");
+        let mut state = list.lock();
         let query_path = if is_target {
             smallvec::SmallVec::new()
         } else {
@@ -431,7 +452,7 @@ impl RequiredPermissions {
             }
         };
         RecordedPermissions {
-            permissions: self.clone(),
+            permissions: list.clone(),
             record,
         }
     }
@@ -447,7 +468,10 @@ impl RequiredPermissions {
     /// Starts the planning of a query inside the query that is being
     /// planned. [`RequiredPermissions::leave_query`] ends it.
     pub(crate) fn enter_query(&self) {
-        let mut state = self.0.lock();
+        let Some(list) = &self.0 else {
+            return;
+        };
+        let mut state = list.lock();
         state.queries += 1;
         let query = state.queries;
         state.query_path.push(query);
@@ -456,7 +480,9 @@ impl RequiredPermissions {
     /// Ends the planning of the query that the last
     /// [`RequiredPermissions::enter_query`] started.
     pub(crate) fn leave_query(&self) {
-        self.0.lock().query_path.pop();
+        if let Some(list) = &self.0 {
+            list.lock().query_path.pop();
+        }
     }
 
     /// Takes the records out, in the order that the statement checks them.
@@ -469,7 +495,10 @@ impl RequiredPermissions {
     /// a path comes before the paths that it starts, and queries have
     /// numbers in the order that they were planned.
     pub(crate) fn take(&self) -> Vec<RelationPermissions> {
-        let mut relations = std::mem::take(&mut self.0.lock().relations);
+        let Some(list) = &self.0 else {
+            return Vec::new();
+        };
+        let mut relations = std::mem::take(&mut list.lock().relations);
         relations.sort_by(|a, b| {
             b.is_target
                 .cmp(&a.is_target)
@@ -520,7 +549,7 @@ mod tests {
 
     #[test]
     fn relations_of_a_query_come_before_the_relations_of_the_queries_inside_it() {
-        let permissions = RequiredPermissions::default();
+        let permissions = recording();
         // SELECT ... FROM (SELECT ... FROM (SELECT ... FROM a), b), c
         permissions.enter_query();
         permissions.enter_query();
@@ -537,7 +566,7 @@ mod tests {
 
     #[test]
     fn queries_of_one_query_keep_the_order_that_they_were_planned_in() {
-        let permissions = RequiredPermissions::default();
+        let permissions = recording();
         // SELECT ... FROM (SELECT ... FROM (SELECT ... FROM a), b), (SELECT ... FROM c)
         permissions.enter_query();
         permissions.enter_query();
@@ -552,7 +581,7 @@ mod tests {
 
     #[test]
     fn table_that_the_statement_writes_comes_first_with_all_its_privileges() {
-        let permissions = RequiredPermissions::default();
+        let permissions = recording();
         let target = |privilege| {
             let is_target = true;
             permissions.require(
@@ -581,7 +610,7 @@ mod tests {
 
     #[test]
     fn read_of_a_column_makes_the_statement_need_select_on_the_column() {
-        let permissions = RequiredPermissions::default();
+        let permissions = recording();
         let is_target = true;
         let target = permissions.require(
             NamespaceId::ROOT,
@@ -608,7 +637,7 @@ mod tests {
 
     #[test]
     fn read_of_the_rowid_is_a_value_that_no_column_covers() {
-        let permissions = RequiredPermissions::default();
+        let permissions = recording();
         let is_target = false;
         let table = permissions.require(
             NamespaceId::ROOT,
@@ -623,5 +652,13 @@ mod tests {
         let relations = permissions.take();
         assert!(relations[0].selected_columns.has_other_values());
         assert!(relations[0].selected_columns.names().is_empty());
+    }
+
+    /// A list that records privileges, as the list of a statement that a
+    /// role that is not a superuser compiles.
+    fn recording() -> RequiredPermissions {
+        let mut permissions = RequiredPermissions::default();
+        permissions.start_recording();
+        permissions
     }
 }
