@@ -8892,11 +8892,7 @@ fn typer_refuses_a_strict_table() {
         "CREATE TABLE s (a INTEGER PRIMARY KEY, b TEXT) STRICT",
         "CREATE TABLE s (a nosuch) STRICT",
     ] {
-        assert_not_supported(
-            &conn,
-            sql,
-            "a STRICT table with columns that have the types of the dialect",
-        );
+        assert_not_supported(&conn, sql, "a STRICT table with typed columns");
     }
     let sql = "CREATE TABLE s STRICT AS SELECT a FROM t";
     let error = typed_error(&conn, sql);
