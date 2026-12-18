@@ -12,7 +12,7 @@ use crate::types::IOResult;
 use crate::types::IOResultOr;
 use crate::IO;
 use crate::{
-    schema::{Column, Index, Schema, Table, Trigger, Type},
+    schema::{Column, Index, Schema, SqliteTriggerData, Table, Trigger, Type},
     types::{Value, ValueType},
     EncryptionOpts, LimboError, OpenFlags, Result,
 };
@@ -2162,7 +2162,7 @@ pub fn visit_trigger<V: AstVisitor>(trigger: &Trigger, visitor: &mut V) -> Resul
     if let Some(when_clause) = &trigger.when_clause {
         visit_expr_with_subqueries(when_clause, visitor)?;
     }
-    for command in &trigger.commands {
+    for command in &SqliteTriggerData::of(trigger).commands {
         visit_trigger_cmd(command, visitor)?;
     }
     Ok(())

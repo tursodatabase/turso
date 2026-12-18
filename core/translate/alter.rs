@@ -25,8 +25,8 @@ use crate::{
     },
     schema::{
         collect_column_dependencies_of_expr, BTreeTable, CheckConstraint, Column, ColumnLayout,
-        ConstraintPlacement, ForeignKey, FromDefinitionFlags, Index, Schema, Table, UniqueSet,
-        EXPR_INDEX_SENTINEL,
+        ConstraintPlacement, ForeignKey, FromDefinitionFlags, Index, Schema, SqliteTriggerData,
+        Table, UniqueSet, EXPR_INDEX_SENTINEL,
     },
     storage::pager::CreateBTreeFlags,
     translate::{
@@ -1333,14 +1333,15 @@ pub fn translate_alter_table(
                     let renamed_db_name = resolver
                         .namespace_name(database_id)
                         .unwrap_or_else(|| "main".to_string());
+                    let old_sql = &SqliteTriggerData::of(&trigger_entry.trigger).sql;
                     let new_sql = rewrite_trigger_sql_for_table_rename(
                         connection.dialect().as_ref(),
-                        &trigger_entry.trigger.sql,
+                        old_sql,
                         table_name,
                         new_name,
                         &renamed_db_name,
                     )?;
-                    if new_sql != trigger_entry.trigger.sql {
+                    if new_sql != *old_sql {
                         temp_triggers_to_rewrite.push(TempTriggerOfRenamedTable {
                             name: trigger_entry.trigger.name.clone(),
                             sql: new_sql,
@@ -1723,9 +1724,10 @@ pub fn translate_alter_table(
                             trigger_entry.trigger.name, missing_table
                         )));
                     }
+                    let old_sql = &SqliteTriggerData::of(&trigger_entry.trigger).sql;
                     match rewrite_trigger_sql_for_column_rename(
                         connection.dialect().as_ref(),
-                        &trigger_entry.trigger.sql,
+                        old_sql,
                         table_name,
                         from,
                         col_name,
@@ -1734,7 +1736,7 @@ pub fn translate_alter_table(
                         resolver,
                     ) {
                         Ok(new_sql) => {
-                            if new_sql != trigger_entry.trigger.sql {
+                            if new_sql != *old_sql {
                                 triggers_to_rewrite.push((
                                     trigger_entry.namespace,
                                     trigger_entry.trigger.name.clone(),
@@ -3478,15 +3480,17 @@ fn rewrite_trigger_sql_for_column_rename(
     if trigger_database_id == crate::TEMP_DB_ID && is_renaming_trigger_table {
         let rewritten_trigger = crate::schema::Trigger::new(
             trigger_name.name.as_str().to_string(),
-            new_sql.clone(),
             tbl_name.name.as_str().to_string(),
             time,
             new_event,
             for_each_row,
             new_when_clause.as_deref().cloned(),
-            new_commands.clone(),
             temporary,
             Some(target_database_id),
+            Arc::new(SqliteTriggerData {
+                sql: new_sql.clone(),
+                commands: new_commands.clone(),
+            }),
         );
         if let Some(bad_column) = validate_trigger_columns_after_drop(
             &rewritten_trigger,
@@ -4487,7 +4491,7 @@ fn validate_trigger_columns_after_drop(
         }
     }
 
-    for cmd in &trigger.commands {
+    for cmd in &SqliteTriggerData::of(trigger).commands {
         match cmd {
             ast::TriggerCmd::Update {
                 tbl_name,
