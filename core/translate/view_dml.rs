@@ -437,34 +437,12 @@ fn bind_update_rows(
     sets: Vec<ast::Set>,
     where_clause: Option<Box<ast::Expr>>,
 ) -> Result<ViewUpdate> {
-    let rules = resolver.schema().ident_rules();
-    let view = Table::BTree(table.clone());
-    let mut set_scope = TableReferences::new(
-        vec![JoinedTable {
-            identifier: normalize_ident(
-                rules,
-                tbl_name
-                    .alias
-                    .as_ref()
-                    .map_or(table.name.as_str(), |alias| alias.as_str()),
-            )
-            .into(),
-            has_alias: tbl_name.alias.is_some(),
-            internal_id: binder.table_reference_counter.next(),
-            op: Operation::default_scan_for(&view),
-            table: view,
-            unmatched_right_rows_plan: None,
-            join_info: None,
-            col_used_mask: ColumnUsedMask::default(),
-            column_use_counts: Vec::new(),
-            expression_index_usages: Vec::new(),
-            namespace: target.namespace,
-            indexed: None,
-            plan_estimate: None,
-            row_filter: None,
-            permissions: None,
-        }],
-        vec![],
+    let mut set_scope = view_references(
+        resolver,
+        binder,
+        table,
+        target.namespace,
+        tbl_name.alias.as_ref(),
     );
     let query = QueryBindContext::default();
     let set_bind_scope = BindScope {
@@ -929,11 +907,34 @@ fn bind_view_returning(
     if returning.is_empty() {
         return Ok(None);
     }
+    let mut table_references = view_references(resolver, binder, table, namespace, None);
+    let bound = bind_returning(
+        binder,
+        &mut table_references,
+        returning,
+        scope,
+        resolver,
+        connection,
+    )?;
+    Ok(Some((table_references, bound)))
+}
+
+/// The view `table` of `namespace`, with the alias `alias`, as the only
+/// table of the clauses that read the row of the view: the SET values of an
+/// UPDATE, which read OLD, and RETURNING.
+fn view_references(
+    resolver: &Resolver,
+    binder: &mut BindContext<'_>,
+    table: &Arc<BTreeTable>,
+    namespace: NamespaceRef,
+    alias: Option<&ast::Name>,
+) -> TableReferences {
+    let name = alias.map_or(table.name.as_str(), |alias| alias.as_str());
     let table = Table::BTree(table.clone());
-    let mut table_references = TableReferences::new(
+    TableReferences::new(
         vec![JoinedTable {
-            identifier: normalize_ident(resolver.schema().ident_rules(), table.name()).into(),
-            has_alias: false,
+            identifier: normalize_ident(resolver.schema().ident_rules(), name).into(),
+            has_alias: alias.is_some(),
             internal_id: binder.table_reference_counter.next(),
             op: Operation::default_scan_for(&table),
             table,
@@ -949,16 +950,7 @@ fn bind_view_returning(
             permissions: None,
         }],
         vec![],
-    );
-    let bound = bind_returning(
-        binder,
-        &mut table_references,
-        returning,
-        scope,
-        resolver,
-        connection,
-    )?;
-    Ok(Some((table_references, bound)))
+    )
 }
 
 /// Compiles an INSERT, UPDATE or DELETE on a view.
