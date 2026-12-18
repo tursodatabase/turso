@@ -192,11 +192,7 @@ pub fn affected_parent_fks_for_update(
     namespace: NamespaceRef,
 ) -> Result<crate::alloc::Vec<ResolvedFkRef>> {
     let mut affected_fks = resolver.with_schema(namespace.database_id, |s| {
-        s.resolved_fks_referencing(
-            namespace.id,
-            table_btree.name.as_str(),
-            resolver.catalog.dialect.typer(Some(s)),
-        )
+        s.resolved_fks_referencing(namespace.id, table_btree.name.as_str())
     })?;
     let affected_positions = if affected_fks.iter().any(|fk| !fk.parent_uses_rowid) {
         table_btree.columns_affected_by_update(updated_positions)?
@@ -620,12 +616,7 @@ pub fn emit_fk_update_checks(
         // columns it does not change: `resolved_fks_for_child` returns them.
         if child_key_changed || !affected_parent_fks.is_empty() {
             resolver.with_schema(database_id, |s| {
-                s.resolved_fks_for_child(
-                    namespace.id,
-                    table_name,
-                    Some(updated_cols),
-                    resolver.catalog.dialect.typer(Some(s)),
-                )
+                s.resolved_fks_for_child(namespace.id, table_name, Some(updated_cols))
             })?
         } else {
             crate::alloc::vec![]
@@ -2575,17 +2566,9 @@ pub fn fks_referencing_deleted_table(
 ) -> Result<crate::alloc::Vec<ResolvedFkRef>> {
     resolver.with_schema(namespace.database_id, |s| {
         if program.flags.deletes_rows_of_dropped_table() {
-            s.resolved_fks_referencing_dropped_table(
-                namespace.id,
-                table_name,
-                resolver.catalog.dialect.typer(Some(s)),
-            )
+            s.resolved_fks_referencing_dropped_table(namespace.id, table_name)
         } else {
-            s.resolved_fks_referencing(
-                namespace.id,
-                table_name,
-                resolver.catalog.dialect.typer(Some(s)),
-            )
+            s.resolved_fks_referencing(namespace.id, table_name)
         }
     })
 }
