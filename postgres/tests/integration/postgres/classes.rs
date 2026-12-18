@@ -11,7 +11,7 @@ use turso_core::{Connection, Numeric, SessionRole, Value};
 /// ordered by oid.
 fn class_rows(conn: &Arc<Connection>) -> Vec<(i64, String, i64, String, i64)> {
     let rows = conn
-        .prepare_engine_schema_statement("SELECT oid, relname, relenginenamespace, relkind, CASE WHEN relowner=10 THEN 0 ELSE relowner-16384 END FROM __turso_internal_classes WHERE oid >= 16384 ORDER BY oid")
+        .prepare_engine_schema_statement("SELECT oid, relname, relenginenamespace, relkind, CASE WHEN relowner=10 THEN 0 ELSE relowner END FROM __turso_internal_classes WHERE oid >= 16384 ORDER BY oid")
         .unwrap()
         .run_collect_rows()
         .unwrap();
@@ -598,8 +598,8 @@ fn relacl(conn: &turso_pg::Connection, relname: &str) -> Option<String> {
 }
 
 /// The stored access control list of `relname`, read from the catalog
-/// table, where roles are oids: 10 is the superuser and the first created
-/// role is 16385.
+/// table, where roles are oids: 10 is the superuser, and a created role has
+/// the next oid of the database, 16384 for the first object.
 fn stored_relacl(conn: &Arc<Connection>, relname: &str) -> Option<String> {
     let rows = conn
         .prepare(format!(
@@ -790,7 +790,7 @@ fn grant_select_stores_the_list_in_the_file_and_it_survives_a_reopen(db: TempDat
     assert_eq!(stored_relacl(&conn, "t"), None);
 
     pg.execute("GRANT SELECT ON t TO reader").unwrap();
-    let stored = "{10=arwdDxtm/10,16385=r/10}";
+    let stored = "{10=arwdDxtm/10,16384=r/10}";
     let list = "{postgres=arwdDxtm/postgres,reader=r/postgres}";
     assert_eq!(stored_relacl(&conn, "t").as_deref(), Some(stored));
     assert_eq!(relacl(&pg, "t").as_deref(), Some(list));
@@ -857,7 +857,7 @@ fn a_revoke_is_stored_in_the_file_and_survives_a_reopen(db: TempDatabase) {
     pg.execute("GRANT SELECT, INSERT ON t TO reader").unwrap();
 
     pg.execute("REVOKE INSERT ON t FROM reader").unwrap();
-    let stored = "{10=arwdDxtm/10,16385=r/10}";
+    let stored = "{10=arwdDxtm/10,16384=r/10}";
     let list = "{postgres=arwdDxtm/postgres,reader=r/postgres}";
     assert_eq!(stored_relacl(&conn, "t").as_deref(), Some(stored));
     assert_eq!(relacl(&pg, "t").as_deref(), Some(list));
@@ -946,7 +946,7 @@ fn a_rolled_back_revoke_leaves_the_list_as_it_was(db: TempDatabase) {
     pg.execute("CREATE ROLE reader").unwrap();
     pg.execute("CREATE TABLE t (x INTEGER)").unwrap();
     pg.execute("GRANT SELECT ON t TO reader").unwrap();
-    let stored = "{10=arwdDxtm/10,16385=r/10}";
+    let stored = "{10=arwdDxtm/10,16384=r/10}";
 
     pg.execute("BEGIN").unwrap();
     pg.execute("REVOKE SELECT ON t FROM reader").unwrap();
@@ -1600,6 +1600,7 @@ fn assert_implemented_catalog_rows(conn: &Arc<Connection>) {
         "pg_attrdef",
         "pg_attribute",
         "pg_auth_members",
+        "pg_authid",
         "pg_cast",
         "pg_class",
         "pg_constraint",

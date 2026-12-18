@@ -113,6 +113,12 @@ The public schema reports `pg_database_owner` as its owner, with `CREATE` and
 The catalogs and role-name lookup expose this built-in role alongside `turso`.
 This metadata does not implement role management or permission enforcement.
 
+`pg_roles` has the columns of PostgreSQL 18, in its order, and shows the rows of
+the `pg_authid` catalog: `rolpassword` is always `********` and `rolconfig` is
+always NULL. Only a superuser reads `pg_authid`, as in PostgreSQL. The oid of a
+role from `CREATE ROLE` comes from the counter that gives tables and other
+objects their oids.
+
 `pg_roles` lists the predefined roles of PostgreSQL 18, such as
 `pg_read_all_data` and `pg_monitor`, with their PostgreSQL oids. They cannot be
 dropped. `GRANT pg_read_all_data TO role` gives the role `SELECT` on every

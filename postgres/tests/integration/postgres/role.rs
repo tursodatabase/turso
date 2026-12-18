@@ -175,7 +175,7 @@ fn stored_roles_table_keeps_role_names_unique() {
     let conn = db.connect_limbo();
     let has_unique_name_index = conn.with_schema(MAIN_DB_ID, |schema| {
         schema
-            .get_indices(NamespaceId::ROOT, "__turso_internal_authid")
+            .get_indices(NamespaceId::ROOT, "pg_authid")
             .any(|index| {
                 index.unique
                     && index
@@ -1154,7 +1154,7 @@ fn database_without_the_roles_table_opens_read_only_without_roles() {
 fn drop_roles_table(db: &TempDatabase) {
     let conn = db.connect_postgres();
     conn.inner()
-        .prepare_engine_schema_statement("DROP TABLE __turso_internal_authid")
+        .prepare_engine_schema_statement("DROP TABLE pg_authid")
         .unwrap()
         .run_ignore_rows()
         .unwrap();
@@ -1532,7 +1532,7 @@ fn superuser_session_cannot_drop_its_session_role_or_the_built_in_superuser() {
     conn.execute("CREATE ROLE other").unwrap();
     conn.inner()
         .prepare_engine_schema_statement(
-            "UPDATE __turso_internal_authid SET rolsuper = 1 WHERE rolname = 'admin'",
+            "UPDATE pg_authid SET rolsuper = 1 WHERE rolname = 'admin'",
         )
         .unwrap()
         .run_ignore_rows()
@@ -1583,4 +1583,136 @@ fn session_of_a_dropped_role_keeps_running_without_privileges() {
         panic!("the session of a dropped role read table t");
     };
     assert_eq!(error.to_string(), "permission denied for table t");
+}
+
+/// `pg_roles` and `pg_authid` have the columns of PostgreSQL, in its order:
+/// the result of `SELECT *` and the rows of `pg_attribute` name the columns
+/// that the built-in rows of PostgreSQL's `pg_attribute` give each relation.
+#[test]
+fn pg_roles_and_pg_authid_have_the_columns_of_postgresql() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    for (name, relkind) in [("pg_roles", 'v'), ("pg_authid", 'r')] {
+        let class = turso_pg_catalog::PG_CLASS
+            .iter()
+            .find(|class| class.relname == name)
+            .unwrap();
+        assert_eq!(class.relkind, relkind, "{name}");
+        let mut attributes: Vec<_> = turso_pg_catalog::PG_ATTRIBUTE
+            .iter()
+            .filter(|attribute| attribute.attrelid == class.oid && attribute.attnum > 0)
+            .collect();
+        attributes.sort_by_key(|attribute| attribute.attnum);
+        let expected: Vec<(String, i64)> = attributes
+            .iter()
+            .map(|attribute| (attribute.attname.to_string(), i64::from(attribute.atttypid)))
+            .collect();
+        assert_eq!(expected.len(), usize::from(class.relnatts.unsigned_abs()));
+
+        let stmt = conn
+            .query(format!("SELECT * FROM {name}"))
+            .unwrap()
+            .unwrap();
+        let selected: Vec<String> = (0..stmt.num_columns())
+            .map(|column| stmt.get_column_name(column).to_string())
+            .collect();
+        let names: Vec<String> = expected.iter().map(|(name, _)| name.clone()).collect();
+        assert_eq!(selected, names, "{name}");
+
+        let mut stmt = conn
+            .query(format!(
+                "SELECT attname, atttypid FROM pg_attribute \
+                 WHERE attrelid = {} AND attnum > 0 ORDER BY attnum",
+                class.oid
+            ))
+            .unwrap()
+            .unwrap();
+        let listed: Vec<(String, i64)> = stmt
+            .run_collect_rows()
+            .unwrap()
+            .into_iter()
+            .map(|row| (row[0].to_string(), row[1].as_int().unwrap()))
+            .collect();
+        assert_eq!(listed, expected, "{name}");
+    }
+}
+
+/// A role takes its oid from the counter that gives every object of the
+/// database its oid, so a role and a table never have the same oid.
+#[test]
+fn role_and_table_do_not_share_an_oid() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE ROLE alice").unwrap();
+    conn.execute("CREATE TABLE t (x INT)").unwrap();
+    conn.execute("CREATE ROLE bob").unwrap();
+
+    let mut stmt = conn
+        .query(
+            "SELECT oid FROM pg_roles WHERE rolname IN ('alice', 'bob') \
+             UNION ALL SELECT oid FROM pg_class WHERE relname = 't' ORDER BY 1",
+        )
+        .unwrap()
+        .unwrap();
+    let oids: Vec<i64> = stmt
+        .run_collect_rows()
+        .unwrap()
+        .into_iter()
+        .map(|row| row[0].as_int().unwrap())
+        .collect();
+    assert_eq!(oids, vec![16384, 16385, 16386]);
+}
+
+/// The roles, their attributes and their memberships are stored: another
+/// open of the file shows the same rows of `pg_roles`, and the roles still
+/// drop.
+#[test]
+fn role_ddl_survives_a_reopen() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE ROLE readers NOINHERIT").unwrap();
+    conn.execute("CREATE ROLE alice BYPASSRLS").unwrap();
+    conn.execute("CREATE ROLE gone").unwrap();
+    conn.execute("GRANT readers TO alice").unwrap();
+    conn.execute("DROP ROLE gone").unwrap();
+    let before = created_roles(&conn);
+    conn.close().unwrap();
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+
+    assert_eq!(created_roles(&conn), before);
+    assert_eq!(
+        before,
+        vec![
+            "readers|false|false|false|-1|********".to_string(),
+            "alice|false|true|true|-1|********".to_string()
+        ]
+    );
+    assert_eq!(
+        memberships(&conn),
+        vec![("readers".to_string(), "alice".to_string())]
+    );
+    conn.execute("DROP ROLE alice").unwrap();
+    conn.execute("DROP ROLE readers").unwrap();
+    assert_eq!(created_roles(&conn), Vec::<String>::new());
+}
+
+/// The rows of `pg_roles` of the roles that CREATE ROLE made, in the order
+/// of their oids.
+fn created_roles(conn: &PgConnection) -> Vec<String> {
+    let mut stmt = conn
+        .query(
+            "SELECT rolname || '|' || rolsuper || '|' || rolinherit || '|' || rolbypassrls \
+             || '|' || rolconnlimit || '|' || rolpassword \
+             FROM pg_roles WHERE oid >= 16384 ORDER BY oid",
+        )
+        .unwrap()
+        .unwrap();
+    stmt.run_collect_rows()
+        .unwrap()
+        .into_iter()
+        .map(|row| row[0].to_string())
+        .collect()
 }

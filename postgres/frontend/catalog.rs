@@ -41,8 +41,8 @@ use turso_pg_catalog::errcodes::{
     ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_catalog::{
-    CatalogTable, PgAttrdef, PgConstraint, PgDepend, PgDescription, PgEnum, PgIndex, PgInitPrivs,
-    PgNamespace, PgPolicy, PgSequence,
+    CatalogTable, PgAttrdef, PgAuthid, PgConstraint, PgDepend, PgDescription, PgEnum, PgIndex,
+    PgInitPrivs, PgNamespace, PgPolicy, PgSequence,
 };
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::role_keyword::RoleKeyword;
@@ -1712,8 +1712,16 @@ macro_rules! builtin_catalogs {
         pub(crate) const BUILTIN_CATALOGS: &[(i64, &str, RelationKind, bool)] = &[
             $(($table::CATALOG_OID, $name, RelationKind::$kind, $shared),)*
             // catalog_table registers the virtual tables for pg_attrdef,
-            // pg_constraint, pg_depend, pg_description, pg_enum, pg_index,
-            // pg_init_privs, pg_namespace, pg_policy and pg_sequence.
+            // pg_authid, pg_constraint, pg_depend, pg_description, pg_enum,
+            // pg_index, pg_init_privs, pg_namespace, pg_policy, pg_sequence
+            // and the view pg_roles.
+            (PgAuthid::OID as i64, PgAuthid::NAME, RelationKind::Table, true),
+            (
+                crate::catalog_table::PG_ROLES_OID,
+                crate::catalog_table::PG_ROLES_NAME,
+                RelationKind::View,
+                false,
+            ),
             (PgDepend::OID as i64, PgDepend::NAME, RelationKind::Table, false),
             (PgAttrdef::OID as i64, PgAttrdef::NAME, RelationKind::Table, false),
             (PgConstraint::OID as i64, PgConstraint::NAME, RelationKind::Table, false),
@@ -1748,7 +1756,6 @@ builtin_catalogs! {
     (12018, "pg_policies", PgPoliciesTable, View, false),
     (1255, "pg_proc", PgProcTable, Table, false),
     (PG_REWRITE_OID, "pg_rewrite", PgRewriteTable, Table, false),
-    (12000, "pg_roles", PgRolesTable, View, false),
     (12048, "pg_sequences", PgSequencesTable, View, false),
     (12104, "pg_settings", PgSettingsTable, View, false),
     (12033, "pg_tables", PgTablesTable, View, false),
@@ -2848,11 +2855,14 @@ pub(crate) fn element_type_oid(ty: &turso_core::dialect::TypeRef) -> Option<i64>
 }
 
 pub(crate) const SUPERUSER_OID: i64 = 10;
-const USER_ROLE_OID_START: i64 = 16384;
+/// The oids of the memberships start where the oids of PostgreSQL's own
+/// objects end.
+const USER_MEMBERSHIP_OID_START: i64 = 16384;
 
 /// Returns the PostgreSQL OID of a role. The built-in superuser has the OID
 /// of the PostgreSQL bootstrap superuser, a predefined role has its own
 /// oid, and `public` has OID 0, as in PostgreSQL's access control lists.
+/// The id of a stored role is the oid of its row of `pg_authid`.
 pub(crate) fn role_oid(id: RoleId) -> i64 {
     match id {
         RoleId::SUPERUSER => SUPERUSER_OID,
@@ -2863,7 +2873,7 @@ pub(crate) fn role_oid(id: RoleId) -> i64 {
                 "a role with a negative id must be a predefined role, got {}",
                 id.get()
             );
-            USER_ROLE_OID_START + id.get()
+            id.get()
         }),
     }
 }
@@ -2873,7 +2883,7 @@ pub(crate) fn role_id_from_oid(oid: i64) -> Option<RoleId> {
     match oid {
         SUPERUSER_OID => Some(RoleId::SUPERUSER),
         0 => Some(RoleId::PUBLIC),
-        oid if oid > USER_ROLE_OID_START => Some(RoleId::from_stored(oid - USER_ROLE_OID_START)),
+        oid if oid >= crate::oids::FIRST_NORMAL_OBJECT_ID => Some(RoleId::from_stored(oid)),
         oid => predefined_role_by_oid(oid),
     }
 }
@@ -2943,75 +2953,6 @@ pub(crate) fn postgres_roles(roles: &RoleCatalog) -> impl Iterator<Item = Role> 
         .chain(roles.iter().cloned())
 }
 
-/// Virtual table implementation for pg_catalog.pg_roles.
-#[derive(Debug)]
-struct PgRolesTable;
-
-impl SnapshotRows for PgRolesTable {
-    const SCHEMA: &'static str = "CREATE TABLE pg_roles (
-            oid INTEGER,
-            rolname name,
-            rolsuper INTEGER,
-            rolinherit INTEGER,
-            rolcreaterole INTEGER,
-            rolcreatedb INTEGER,
-            rolcanlogin INTEGER,
-            rolreplication INTEGER,
-            rolconnlimit INTEGER,
-            rolpassword TEXT,
-            rolvaliduntil TEXT,
-            rolbypassrls INTEGER,
-            rolconfig TEXT
-        ) STRICT";
-    const TABLE_OID: Option<i64> = None;
-    const ESTIMATED_COST: f64 = 10.0;
-    const ESTIMATED_ROWS: u32 = 2;
-
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
-        let mut rows: Vec<_> = postgres_roles(&connection_roles(conn))
-            .map(|role| role_row(&role))
-            .collect();
-        rows.push(vec![
-            Value::from_i64(PG_DATABASE_OWNER_OID),
-            Value::build_text(PG_DATABASE_OWNER_NAME),
-            Value::from_i64(0),
-            Value::from_i64(1),
-            Value::from_i64(0),
-            Value::from_i64(0),
-            Value::from_i64(0),
-            Value::from_i64(0),
-            Value::from_i64(-1),
-            Value::Null,
-            Value::Null,
-            Value::from_i64(0),
-            Value::Null,
-        ]);
-        rows
-    }
-}
-
-/// `CREATE ROLE` creates roles that cannot log in, so only the built-in
-/// superuser can.
-fn role_row(role: &Role) -> Vec<Value> {
-    let superuser = Value::from_i64(role.superuser as i64);
-    let can_login = role.id == RoleId::SUPERUSER;
-    vec![
-        Value::from_i64(role_oid(role.id)),     // oid
-        Value::build_text(role.name.clone()),   // rolname
-        superuser.clone(),                      // rolsuper
-        Value::from_i64(role.inherit as i64),   // rolinherit
-        superuser.clone(),                      // rolcreaterole
-        superuser.clone(),                      // rolcreatedb
-        Value::from_i64(can_login as i64),      // rolcanlogin
-        superuser,                              // rolreplication
-        Value::from_i64(-1),                    // rolconnlimit (-1 = no limit)
-        Value::Null,                            // rolpassword (never exposed)
-        Value::Null,                            // rolvaliduntil
-        Value::from_i64(role.bypassrls as i64), // rolbypassrls
-        Value::Null,                            // rolconfig
-    ]
-}
-
 /// Virtual table implementation for pg_catalog.pg_auth_members: the
 /// memberships that `GRANT role TO role` made.
 #[derive(Debug)]
@@ -3039,7 +2980,7 @@ impl SnapshotRows for PgAuthMembersTable {
                 vec![
                     // Membership oids start where PostgreSQL's own objects
                     // end, as role oids do.
-                    Value::from_i64(USER_ROLE_OID_START + membership.id),
+                    Value::from_i64(USER_MEMBERSHIP_OID_START + membership.id),
                     Value::from_i64(role_oid(membership.role)),
                     Value::from_i64(role_oid(membership.member)),
                     Value::from_i64(role_oid(membership.grantor)),
