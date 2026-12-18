@@ -891,7 +891,7 @@ impl Drop for ExtVirtualTableCursor {
 #[derive(Debug)]
 pub(crate) struct FunctionScan {
     pub(crate) site: crate::dialect::CallSite,
-    pub(crate) code: Arc<dyn crate::dialect::FromFunctionCode>,
+    pub(crate) code: Arc<dyn crate::dialect::TableFunctionCode>,
     pub(crate) strict: bool,
     /// The function returns a set (pg_proc.proretset). A function that does
     /// not returns one row.

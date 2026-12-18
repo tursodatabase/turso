@@ -158,7 +158,7 @@ pub type SetRows = Box<dyn Iterator<Item = Result<IOResult<Vec<Value>>>> + Send>
 
 /// The code of a function that a statement calls in FROM (FunctionScan in
 /// PostgreSQL): a function that returns a set of rows, or one row.
-pub trait FromFunctionCode: Debug + Send + Sync {
+pub trait TableFunctionCode: Debug + Send + Sync {
     /// Runs the code on `args`, which are in the stored form of the types
     /// of [CallSite::arguments]. `columns` has the type of each column of a
     /// row (the expected tuple descriptor of the call in PostgreSQL).

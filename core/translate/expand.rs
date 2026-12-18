@@ -1503,7 +1503,7 @@ pub(super) fn function_scan_table(
     };
     let scan = crate::vtab::FunctionScan {
         site,
-        code: typer.from_function_code(function)?,
+        code: typer.table_function_code(function)?,
         strict: typer.function_info(function).strict,
         returns_set,
         columns: named_columns[..function_column_count]
