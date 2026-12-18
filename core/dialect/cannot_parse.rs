@@ -49,6 +49,7 @@ impl Dialect for DialectThatCannotParse {
 
     fn compile_trigger_body(
         &self,
+        _schema: &Schema,
         trigger: &Trigger,
         _builder: &mut TriggerBodyBuilder<'_>,
     ) -> Result<()> {

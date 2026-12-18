@@ -9843,10 +9843,11 @@ struct AssignsNewDialect(typing::TypingDialect);
 impl Dialect for AssignsNewDialect {
     fn compile_trigger_body(
         &self,
+        schema: &turso_core::schema::Schema,
         trigger: &turso_core::schema::Trigger,
         builder: &mut turso_core::trigger_body::TriggerBodyBuilder<'_>,
     ) -> Result<()> {
-        SqliteDialect.compile_trigger_body(trigger, builder)?;
+        SqliteDialect.compile_trigger_body(schema, trigger, builder)?;
         builder.append_new_row_assignment(
             &turso_core::ast::Name::exact("a".to_string()),
             text_literal_7(),

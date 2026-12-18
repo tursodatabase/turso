@@ -7,7 +7,7 @@ use crate::common::{limbo_exec_rows, TempDatabase};
 use std::sync::Arc;
 use turso_core::ast;
 use turso_core::dialect::Dialect;
-use turso_core::schema::{SqliteTriggerData, Trigger};
+use turso_core::schema::{Schema, SqliteTriggerData, Trigger};
 use turso_core::trigger_body::TriggerBodyBuilder;
 use turso_core::{Connection, Result};
 
@@ -23,6 +23,7 @@ impl Dialect for AssignDialect {
 
     fn compile_trigger_body(
         &self,
+        _schema: &Schema,
         trigger: &Trigger,
         builder: &mut TriggerBodyBuilder<'_>,
     ) -> Result<()> {
