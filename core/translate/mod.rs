@@ -725,7 +725,7 @@ fn translate_statement(
         None => {
             resolver
                 .typing
-                .assert_engine_types_results(&program.result_columns);
+                .assert_no_untyped_result_columns(&program.result_columns);
             if !program.flags.reads_stored_values() {
                 // Only a compound SELECT has branches.
                 program.result_array_decode = if program.result_column_branches.is_empty() {

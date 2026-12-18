@@ -1441,7 +1441,9 @@ fn derive_ctas_schema(
         };
         return Ok((info, col_defs));
     }
-    resolver.typing.assert_engine_types_results(result_columns);
+    resolver
+        .typing
+        .assert_no_untyped_result_columns(result_columns);
 
     let mut sql_parts = Vec::with_capacity(result_columns.len());
     let mut col_defs = Vec::with_capacity(result_columns.len());

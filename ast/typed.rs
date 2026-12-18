@@ -353,7 +353,7 @@ pub struct KeyOrder {
     /// True when core's own comparison of stored values agrees with `compare`, so core
     /// compares without a call. Example: int4 is stored as an integer.
     /// Claim it only when a test proves it.
-    pub engine_order: bool,
+    pub native_order: bool,
 }
 
 /// Syntax that needs types to resolve. Binding replaces each one with a [Typed] node,

@@ -188,9 +188,9 @@ fn open_recursive_cte_cursors(
     let collations = match recursive_cte.initial_query.result_value_types() {
         Some(types) => typed_recursive_cte_keys(recursive_cte, &types, resolver)?,
         None => {
-            resolver
-                .typing
-                .assert_engine_types_results(recursive_cte.initial_query.select_result_columns());
+            resolver.typing.assert_no_untyped_result_columns(
+                recursive_cte.initial_query.select_result_columns(),
+            );
             (0..num_result_columns)
                 .map(|column| {
                     recursive_cte_result_column_collation(recursive_cte, column, resolver)

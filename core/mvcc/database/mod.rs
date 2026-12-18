@@ -236,7 +236,7 @@ impl SortableIndexKey {
                 // list whose comparison can fail.
                 CollationSeq::Dialect(ordering) if ordering.is_total() => {}
                 CollationSeq::Dialect(_) => {
-                    return Err(crate::translate::collate::engine_cannot_compare());
+                    return Err(crate::translate::collate::no_native_comparison_error());
                 }
             }
         }

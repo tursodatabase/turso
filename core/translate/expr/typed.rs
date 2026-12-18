@@ -7,7 +7,7 @@ use super::*;
 use crate::dialect::{CallSite, DialectArray, DialectCall, NodeOp, ScalarRequest};
 
 /// Panics when `expr` is a node that the typer must replace, because only SQLite has code for it.
-pub(crate) fn assert_no_engine_code(expr: &ast::Expr) {
+pub(crate) fn assert_no_untyped_nodes(expr: &ast::Expr) {
     match expr {
         // AND, OR and NOT have three-valued logic in every dialect.
         ast::Expr::Binary(_, ast::Operator::And | ast::Operator::Or, _)
@@ -46,7 +46,7 @@ pub(crate) fn assert_no_engine_code(expr: &ast::Expr) {
         | ast::Expr::InSelect { .. }
         | ast::Expr::Subquery(_)
         | ast::Expr::Unresolved(_) => {
-            engine_rule_on_dialect_node("code generation rules", expr.into())
+            panic_sqlite_rule_on_typed_node("code generation rules", expr.into())
         }
         ast::Expr::Typed(_)
         | ast::Expr::Column { .. }

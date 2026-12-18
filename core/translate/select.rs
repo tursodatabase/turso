@@ -2034,7 +2034,7 @@ pub(crate) fn set_values_types(plan: &mut SelectPlan, resolver: &Resolver) {
     }
     resolver
         .typing
-        .assert_engine_types_results(&plan.result_columns);
+        .assert_no_untyped_result_columns(&plan.result_columns);
     for column in 0..plan.result_columns.len() {
         let ty = select_column_type(plan, column, resolver);
         let is_condition = resolver.schema().type_of_conditions().is_some() && ty.is_condition();

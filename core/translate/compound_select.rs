@@ -144,7 +144,7 @@ fn prepare_compound_select<'a>(
         None => {
             resolver
                 .typing
-                .assert_engine_types_results(&right_most.result_columns);
+                .assert_no_untyped_result_columns(&right_most.result_columns);
             compound_collations(left, right_most, resolver)?
         }
     };

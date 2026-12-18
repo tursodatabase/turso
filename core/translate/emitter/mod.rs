@@ -615,8 +615,8 @@ impl<'a> Resolver<'a> {
 
     /// Forks the resolver for an internal statement about SQLite tables, such as the
     /// `UPDATE sqlite_schema` of an `ALTER TABLE`. The fork has no typer.
-    pub(super) fn fork_for_engine_statement(&self) -> Resolver<'a> {
-        let catalog = self.catalog.for_engine_statement();
+    pub(super) fn fork_for_internal_statement(&self) -> Resolver<'a> {
+        let catalog = self.catalog.for_internal_statement();
         let typing = crate::translate::typing::TyperHandle::start(&catalog);
         Resolver {
             catalog,

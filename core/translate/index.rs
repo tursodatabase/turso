@@ -529,7 +529,7 @@ pub(super) fn check_index_key_column_type(
     // refuse a typed key unless its comparison is total ([crate::dialect::DialectCompareFunc::total]).
     // PostgreSQL indexes any type with a btree opclass. An MVCC store that can fail fixes this.
     if mvcc && matches!(&order, CollationSeq::Dialect(ordering) if !ordering.is_total()) {
-        return Err(crate::translate::collate::engine_cannot_compare());
+        return Err(crate::translate::collate::no_native_comparison_error());
     }
     Ok(())
 }

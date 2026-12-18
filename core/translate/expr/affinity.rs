@@ -63,7 +63,7 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
             table: _table,
         } => Affinity::Integer,
         ast::Expr::Typed(_) | ast::Expr::Unresolved(_) => {
-            crate::translate::expr::engine_rule_on_dialect_node("affinity rules", expr.into())
+            crate::translate::expr::panic_sqlite_rule_on_typed_node("affinity rules", expr.into())
         }
         ast::Expr::Parameter(ast::Parameter {
             kind: ast::ParameterKind::CallerColumn { is_rowid: true, .. },
@@ -156,7 +156,10 @@ pub(crate) fn expr_data_type(expr: &ast::Expr, metadata: &impl ExprProperties) -
             expr_data_type(exprs.first().unwrap(), metadata)
         }
         ast::Expr::Typed(_) | ast::Expr::Unresolved(_) => {
-            crate::translate::expr::engine_rule_on_dialect_node("storage class rules", expr.into())
+            crate::translate::expr::panic_sqlite_rule_on_typed_node(
+                "storage class rules",
+                expr.into(),
+            )
         }
         // A literal's storage class is its data type; reuse the literal->Value
         // inference rather than re-deriving the class from the AST here.

@@ -234,7 +234,7 @@ impl<'a> CatalogContext<'a> {
 
     /// The context for an internal statement about SQLite tables that the engine writes while
     /// it compiles this statement. No search path and no USAGE checks.
-    pub(super) fn for_engine_statement(&self) -> Self {
+    pub(super) fn for_internal_statement(&self) -> Self {
         Self::new(
             self.schema,
             self.database_schemas,

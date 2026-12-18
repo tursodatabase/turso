@@ -4337,7 +4337,7 @@ mod typing {
                 hash: None,
                 collation: ty.collation,
                 // SQLite orders integers as int_cmp does, but not as abs_cmp or text_cmp do.
-                engine_order: matches!(ty.ty.id, INT | BIG),
+                native_order: matches!(ty.ty.id, INT | BIG),
             })
         }
 

@@ -52,14 +52,14 @@ impl TyperHandle {
     }
 
     /// Panics when the statement has a typer and `expr` needs SQLite code.
-    pub(super) fn assert_no_engine_code(&self, expr: &Expr) {
+    pub(super) fn assert_no_untyped_nodes(&self, expr: &Expr) {
         if self.0.is_some() {
-            crate::translate::expr::assert_no_engine_code(expr);
+            crate::translate::expr::assert_no_untyped_nodes(expr);
         }
     }
 
     /// Fails with a typer: a stored value must go through [StatementTypingState::coerce_to_column].
-    pub(super) fn refuse_engine_assignment(&self) -> Result<()> {
+    pub(super) fn reject_untyped_assignment(&self) -> Result<()> {
         match &self.0 {
             Some(_) => Err(crate::dialect::typer::not_wired(
                 "a value that a column stores",
@@ -273,7 +273,7 @@ impl TyperHandle {
 
     /// Panics when the statement has a typer and `columns`, the result columns with no type,
     /// is not empty.
-    pub(super) fn assert_engine_types_results(&self, columns: &[ResultSetColumn]) {
+    pub(super) fn assert_no_untyped_result_columns(&self, columns: &[ResultSetColumn]) {
         assert!(
             self.0.is_none() || columns.is_empty(),
             "a typed statement's result column has no type"

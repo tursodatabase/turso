@@ -1180,7 +1180,7 @@ pub(crate) fn first_text_collation<'a, 'c, 's: 'c>(
 }
 
 /// How keys of the typed dialect type `ty` compare: as stored values when
-/// [crate::dialect::KeyOrder::engine_order] says so, else with the type's comparison
+/// [crate::dialect::KeyOrder::native_order] says so, else with the type's comparison
 /// function. Fails when the type has no order that `need` asks for.
 pub(crate) fn dialect_key_collation(
     typer: &dyn crate::dialect::DialectTyper,
@@ -1196,14 +1196,14 @@ pub(super) fn key_order_collation(
     ty: ast::ValueType,
     order: crate::dialect::KeyOrder,
 ) -> Result<CollationSeq> {
-    if order.engine_order {
+    if order.native_order {
         return Ok(CollationSeq::BINARY);
     }
     // FIXME(pg-hash-opclass): PostgreSQL groups a type that has equality but no order (such as
     // xid) with its hash functions. We find equal keys only through an order.
     DialectOrdering::new(typer, ty, order)?
         .map(|ordering| CollationSeq::Dialect(Arc::new(ordering)))
-        .ok_or_else(engine_cannot_compare)
+        .ok_or_else(no_native_comparison_error)
 }
 
 /// The collation for `keys` in a typed dialect, or None in SQLite. Fails unless they order as
@@ -1220,7 +1220,7 @@ fn engine_order_of_typed_keys<'a, 'c, 's: 'c, C: Borrow<ExprContext<'c, 's>>>(
             return Ok(None);
         };
         match common {
-            Some((other, _)) if other != ty => return Err(engine_cannot_compare()),
+            Some((other, _)) if other != ty => return Err(no_native_comparison_error()),
             _ => common = Some((ty, context.catalog().typer())),
         }
     }
@@ -1237,14 +1237,14 @@ pub(super) fn engine_order_collation(
     ty: ast::ValueType,
     need: KeyNeed,
 ) -> Result<CollationSeq> {
-    if typer.key_order(ty, need)?.engine_order {
+    if typer.key_order(ty, need)?.native_order {
         return Ok(CollationSeq::BINARY);
     }
-    Err(engine_cannot_compare())
+    Err(no_native_comparison_error())
 }
 
-/// The error for a key that the engine cannot compare the way the typed dialect does.
-pub(crate) fn engine_cannot_compare() -> LimboError {
+/// The error for a key that core cannot compare the way the typed dialect does.
+pub(crate) fn no_native_comparison_error() -> LimboError {
     LimboError::NotSupported("a key that the engine cannot compare as the dialect does".to_string())
 }
 
@@ -1990,7 +1990,7 @@ fn for_each_operand<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
         | Expr::Unary(_, expr) => f(expr),
         Expr::FieldAccess { base, .. } => f(base),
         Expr::Typed(_) | Expr::Unresolved(_) => {
-            crate::translate::expr::engine_rule_on_dialect_node("collation rules", expr.into())
+            crate::translate::expr::panic_sqlite_rule_on_typed_node("collation rules", expr.into())
         }
         Expr::FunctionCall { args, .. } | Expr::TypedCall { args, .. } => {
             args.iter().for_each(|arg| f(arg))
