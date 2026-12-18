@@ -24,8 +24,25 @@ use crate::schema::{ColumnDef, DataType, Table};
 use crate::trace::Origin;
 use sql_gen_macros::trace_gen;
 
-/// Generate a SELECT statement.
+/// Generate a SELECT statement. When the schema has views, the query reads
+/// them like tables.
 pub(crate) fn generate_select<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+) -> Result<crate::ast::Stmt, GenError> {
+    if generator.schema().readable_views().next().is_some() {
+        let reads_views = SqlGen::<C>::new(
+            generator.schema().with_views_as_tables(),
+            generator.policy().clone(),
+        );
+        return generate_select_of_relations(&reads_views, ctx);
+    }
+    generate_select_of_relations(generator, ctx)
+}
+
+/// Generate a SELECT statement that reads the tables of the schema of
+/// `generator`.
+fn generate_select_of_relations<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<crate::ast::Stmt, GenError> {
@@ -604,12 +621,14 @@ fn generate_select_impl_inner<C: Capabilities>(
                     .iter()
                     .find(|c| c.primary_key)
                     .map(|c| c.name.clone());
-                // PostgreSQL has no rowid. Without a primary key, ordering by
-                // every column leaves ties only between equal rows.
+                // PostgreSQL has no rowid, and neither has a view. Without a
+                // primary key, ordering by every column leaves ties only
+                // between equal rows.
+                let has_rowid = !generator.schema().is_view(&scoped.table);
                 let tiebreak = match (pk, generator.policy().dialect) {
                     (Some(pk), _) => vec![pk],
-                    (None, Dialect::Sqlite) => vec!["rowid".to_string()],
-                    (None, Dialect::Postgres) => scoped
+                    (None, Dialect::Sqlite) if has_rowid => vec!["rowid".to_string()],
+                    (None, Dialect::Sqlite | Dialect::Postgres) => scoped
                         .table
                         .columns
                         .iter()
@@ -2545,6 +2564,43 @@ mod tests {
             .build();
 
         SqlGen::new(schema, Policy::default())
+    }
+
+    #[test]
+    fn queries_read_views_and_break_ties_without_a_rowid() {
+        use crate::schema::View;
+        let schema = SchemaBuilder::new()
+            .table(Table::new(
+                "users",
+                vec![
+                    ColumnDef::new("id", DataType::Integer).primary_key(),
+                    ColumnDef::new("name", DataType::Text),
+                ],
+            ))
+            .view(
+                View::new(
+                    "names",
+                    vec![
+                        ColumnDef::new("id", DataType::Integer),
+                        ColumnDef::new("name", DataType::Text),
+                    ],
+                )
+                .with_sources(vec!["users".to_string()], vec![None, None]),
+            )
+            .build();
+        let generator: SqlGen<Full> = SqlGen::new(schema, Policy::default());
+        let mut reads_view = 0;
+        for seed in 0..300 {
+            let mut ctx = Context::new_with_seed(seed);
+            let sql = generate_select(&generator, &mut ctx).unwrap().to_string();
+            if sql.contains("FROM names") || sql.contains("JOIN names") {
+                reads_view += 1;
+            }
+            // A view has no rowid, so a scalar subquery of it orders by its
+            // columns.
+            assert!(!sql.contains("names.rowid"), "seed {seed}: {sql}");
+        }
+        assert!(reads_view > 50, "{reads_view}");
     }
 
     #[test]

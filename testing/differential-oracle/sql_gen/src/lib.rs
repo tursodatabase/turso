@@ -70,9 +70,12 @@ pub use policy::{
     ForeignKeyConfig, FunctionConfig, IdentifierConfig, InsertConfig, LiteralConfig,
     LiteralTypeWeights, NullsOrderWeights, OrderDirectionWeights, Policy, PostgresConfig,
     SelectConfig, StmtWeights, StringCharset, TriggerBodyStmtWeights, TriggerConfig,
-    TriggerEventWeights, TriggerTimingWeights, UnaryOpWeights, UpdateConfig, WindowFramePolicy,
+    TriggerEventWeights, TriggerTimingWeights, UnaryOpWeights, UpdateConfig, ViewConfig,
+    WindowFramePolicy,
 };
-pub use schema::{ColumnDef, DataType, FkAction, ForeignKey, Index, Schema, SchemaBuilder, Table};
+pub use schema::{
+    ColumnDef, DataType, FkAction, ForeignKey, Index, Schema, SchemaBuilder, Table, View,
+};
 pub use strategy::{GeneratedSql, SqlStrategy};
 pub use trace::{Coverage, CoverageReport, ExprKind, Origin, OriginPath, StmtKind, TreeMode};
 

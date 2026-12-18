@@ -26,3 +26,4 @@ pub(crate) mod select;
 pub mod stmt;
 pub mod typed;
 mod upsert;
+mod view;

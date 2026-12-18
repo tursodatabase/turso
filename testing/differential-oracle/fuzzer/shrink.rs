@@ -170,6 +170,12 @@ impl EnginePair {
         })
     }
 
+    /// The connections of both engines (turso, sqlite).
+    #[cfg(test)]
+    pub(crate) fn connections(&self) -> (&Arc<turso_core::Connection>, &rusqlite::Connection) {
+        (&self.turso, &self.sqlite)
+    }
+
     /// Run `sql` on both engines and return both raw results (turso, sqlite).
     pub fn run_both(&self, sql: &str) -> (QueryResult, QueryResult) {
         (

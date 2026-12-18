@@ -37,9 +37,9 @@ pub enum Stmt {
     Rollback(Option<String>),
     Savepoint(String),
     Release(String),
+    CreateView(CreateViewStmt),
+    DropView(DropViewStmt),
     // Stubs: not yet generated (weight 0), shown in coverage report
-    CreateView,
-    DropView,
     Vacuum,
     Reindex,
     Analyze,
@@ -71,9 +71,9 @@ impl fmt::Display for Stmt {
             Stmt::Rollback(Some(name)) => write!(f, "ROLLBACK TO {name}"),
             Stmt::Savepoint(name) => write!(f, "SAVEPOINT {name}"),
             Stmt::Release(name) => write!(f, "RELEASE {name}"),
+            Stmt::CreateView(s) => write!(f, "{s}"),
+            Stmt::DropView(s) => write!(f, "{s}"),
             // Stubs
-            Stmt::CreateView => todo!("CREATE VIEW generation"),
-            Stmt::DropView => todo!("DROP VIEW generation"),
             Stmt::Vacuum => todo!("VACUUM generation"),
             Stmt::Reindex => todo!("REINDEX generation"),
             Stmt::Analyze => todo!("ANALYZE generation"),
@@ -108,8 +108,8 @@ impl Stmt {
             | Stmt::Begin
             | Stmt::Commit
             | Stmt::Rollback(_)
-            | Stmt::CreateView
-            | Stmt::DropView
+            | Stmt::CreateView(_)
+            | Stmt::DropView(_)
             | Stmt::Vacuum
             | Stmt::Reindex
             | Stmt::Analyze
@@ -152,8 +152,8 @@ impl Stmt {
             | Stmt::Rollback(_)
             | Stmt::Savepoint(_)
             | Stmt::Release(_)
-            | Stmt::CreateView
-            | Stmt::DropView
+            | Stmt::CreateView(_)
+            | Stmt::DropView(_)
             | Stmt::Vacuum
             | Stmt::Reindex
             | Stmt::Analyze => None,
@@ -1774,6 +1774,58 @@ pub struct DropTriggerStmt {
 impl fmt::Display for DropTriggerStmt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "DROP TRIGGER ")?;
+        if self.if_exists {
+            write!(f, "IF EXISTS ")?;
+        }
+        write!(f, "{}", self.name)
+    }
+}
+
+/// A CREATE VIEW statement.
+#[derive(Debug, Clone)]
+pub struct CreateViewStmt {
+    /// The view name. A view in `aux` has `aux.` before its name. A TEMP
+    /// view has no `temp.` before its name: `temporary` makes it a TEMP view.
+    pub(crate) name: String,
+    /// `CREATE TEMP VIEW`.
+    pub(crate) temporary: bool,
+    pub(crate) if_not_exists: bool,
+    /// The column names after the view name. Empty: the columns take the
+    /// names of the result columns of the query.
+    pub(crate) columns: Vec<String>,
+    pub(crate) select: SelectStmt,
+}
+
+impl fmt::Display for CreateViewStmt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CREATE ")?;
+        if self.temporary {
+            write!(f, "TEMP ")?;
+        }
+        write!(f, "VIEW ")?;
+        if self.if_not_exists {
+            write!(f, "IF NOT EXISTS ")?;
+        }
+        write!(f, "{}", self.name)?;
+        if !self.columns.is_empty() {
+            write!(f, " ({})", self.columns.join(", "))?;
+        }
+        write!(f, " AS {}", self.select)
+    }
+}
+
+/// A DROP VIEW statement.
+#[derive(Debug, Clone)]
+pub struct DropViewStmt {
+    /// The view name, with the database before it when it is not the main
+    /// database.
+    pub(crate) name: String,
+    pub(crate) if_exists: bool,
+}
+
+impl fmt::Display for DropViewStmt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "DROP VIEW ")?;
         if self.if_exists {
             write!(f, "IF EXISTS ")?;
         }
@@ -3622,6 +3674,7 @@ mod tests {
             )],
             indexes: vec![],
             triggers: vec![],
+            views: vec![],
             attached_databases: vec![],
         };
 
@@ -3694,6 +3747,7 @@ mod tests {
             )],
             indexes: vec![],
             triggers: vec![],
+            views: vec![],
             attached_databases: vec![],
         };
 
@@ -3739,6 +3793,7 @@ mod tests {
             )],
             indexes: vec![],
             triggers: vec![],
+            views: vec![],
             attached_databases: vec![],
         };
         let column = |name: &str| {
@@ -3827,6 +3882,7 @@ mod tests {
             )],
             indexes: vec![],
             triggers: vec![],
+            views: vec![],
             attached_databases: vec![],
         };
 

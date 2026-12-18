@@ -29,6 +29,7 @@ use crate::generate::typed::{
     typed_literal_expr,
 };
 use crate::generate::upsert::generate_upsert;
+use crate::generate::view::{generate_create_view, generate_drop_view};
 use crate::known_gap::KnownGap;
 use crate::policy::{AlterTableConfig, Dialect, Policy};
 use crate::schema::{ColumnDef, DataType, FkAction, ForeignKey, Index, Schema, Table};
@@ -219,17 +220,19 @@ fn is_stmt_valid_for_schema(
         | StmtKind::Release => true,
         // A connection setting, valid with any schema.
         StmtKind::PragmaDeferForeignKeys => true,
-        // Stubs — always valid (would require tables for views but weight is 0 anyway)
+        // A view reads a table. DROP VIEW IF EXISTS is valid without a view.
         StmtKind::CreateView => has_tables,
         StmtKind::DropView => true,
+        // Stubs — always valid
         StmtKind::Vacuum | StmtKind::Analyze => true,
         StmtKind::Reindex => has_tables || has_indexes,
     }
 }
 
 /// Check if a statement kind exists in the dialect. PostgreSQL has no PRAGMA
-/// and no SQLite trigger syntax (its triggers call functions). Views, VACUUM,
-/// REINDEX and ANALYZE are not generated in either dialect.
+/// and no SQLite trigger syntax (its triggers call functions), and the
+/// PostgreSQL frontend has no views. VACUUM, REINDEX and ANALYZE are not
+/// generated in either dialect.
 fn is_stmt_valid_for_dialect(kind: StmtKind, dialect: Dialect) -> bool {
     match dialect {
         Dialect::Sqlite => true,
@@ -305,9 +308,9 @@ fn dispatch_stmt_generation<C: Capabilities>(
         StmtKind::Release => generate_release(ctx),
         StmtKind::CreateTrigger => generate_create_trigger(generator, ctx),
         StmtKind::DropTrigger => generate_drop_trigger(generator, ctx),
+        StmtKind::CreateView => generate_create_view(generator, ctx),
+        StmtKind::DropView => generate_drop_view(generator, ctx),
         // Stubs
-        StmtKind::CreateView => todo!("CREATE VIEW generation"),
-        StmtKind::DropView => todo!("DROP VIEW generation"),
         StmtKind::Vacuum => todo!("VACUUM generation"),
         StmtKind::Reindex => todo!("REINDEX generation"),
         StmtKind::Analyze => todo!("ANALYZE generation"),

@@ -57,8 +57,9 @@ fn state_ddl_query(db: &str, kind: &str) -> String {
 }
 
 /// Rewrite a stored CREATE statement so it recreates the object in the same
-/// database it came from: temp tables and triggers get the TEMP keyword, temp
-/// indexes and aux objects get a `temp.` or `aux.` prefix on the object name.
+/// database it came from: temp tables, views and triggers get the TEMP
+/// keyword, temp indexes and aux objects get a `temp.` or `aux.` prefix on
+/// the object name.
 /// Generated names are simple unquoted identifiers, so a single textual
 /// replacement is enough.
 fn rewrite_state_ddl(db: &str, name: &str, sql: &str, keyword: &str) -> String {
@@ -126,7 +127,18 @@ fn build_state_dump(
         out.push_str("PRAGMA foreign_keys=ON;\n");
     }
 
-    // Indexes and triggers last, so inserting the data above did not fire them.
+    // Views after the tables they read, in the order of creation, so that a
+    // view that reads another view comes after it.
+    out.push_str("\n-- views\n");
+    for db in ["main", "temp", "aux"] {
+        for row in query(&state_ddl_query(db, "view")) {
+            out.push_str(&rewrite_state_ddl(db, &row[0], &row[1], "VIEW"));
+            out.push_str(";\n");
+        }
+    }
+
+    // Indexes and triggers last, so inserting the data above did not fire
+    // them.
     out.push_str("\n-- indexes and triggers\n");
     for db in ["main", "temp", "aux"] {
         for (kind, keyword) in [("index", "INDEX"), ("trigger", "TRIGGER")] {
@@ -748,7 +760,7 @@ impl Fuzzer {
             executed_sql.push(FOREIGN_KEYS_ON.to_string());
             stats.fk_coverage = Some(FkCoverage::new(sql_gen::Dialect::Sqlite));
         }
-        let mut schema = self.introspect_and_verify_schemas()?;
+        let mut schema = self.introspect_and_verify_schemas(stats)?;
         let mut ivm_state = self.config.ivm.then(IvmState::new);
 
         // Bootstrap the collation/mixed-type probe table on both engines, up
@@ -767,7 +779,7 @@ impl Fuzzer {
                     executed_sql,
                 )?;
             }
-            schema = self.introspect_and_verify_schemas()?;
+            schema = self.introspect_and_verify_schemas(stats)?;
             for sql in &insert_sql {
                 self.run_ivm_statement(
                     ivm,
@@ -1048,7 +1060,7 @@ impl Fuzzer {
                 self.run_integrity_check(stats, executed_sql, &format!("statement {i}"))?;
             }
             if stmt.is_ddl || rollback_ended_transaction {
-                schema = match self.introspect_and_verify_schemas() {
+                schema = match self.introspect_and_verify_schemas(stats) {
                     Ok(schema) => schema,
                     Err(e) => {
                         let reason = format!(
@@ -1134,9 +1146,10 @@ impl Fuzzer {
         Ok(())
     }
 
-    /// Introspect schemas from both databases and verify they match.
-    fn introspect_and_verify_schemas(&self) -> Result<sql_gen::Schema> {
-        let (turso_schema, sqlite_schema) = (
+    /// Introspect schemas from both databases and verify they match. The
+    /// accepted differences of known gaps are counted in `stats`.
+    fn introspect_and_verify_schemas(&self, stats: &mut SimStats) -> Result<sql_gen::Schema> {
+        let (mut turso_schema, sqlite_schema) = (
             SchemaIntrospector::from_turso_with_attached(&self.turso_conn, self.schema_keys())
                 .context("Failed to introspect Turso schema (with attached)")?,
             SchemaIntrospector::from_sqlite_with_attached(&self.sqlite_conn, self.schema_keys())
@@ -1209,6 +1222,39 @@ impl Fuzzer {
                 turso_triggers,
                 sqlite_triggers
             );
+        }
+
+        let gap = KnownGap::BrokenViewKeepsColumnsInTableInfo;
+        if self.config.avoided_gaps.contains(gap) {
+            for view in &mut turso_schema.views {
+                let unreadable_in_sqlite = sqlite_schema
+                    .view_in_database(&view.name, view.database.as_deref())
+                    .is_some_and(|sqlite_view| sqlite_view.columns.is_empty());
+                if unreadable_in_sqlite && !view.columns.is_empty() {
+                    view.columns.clear();
+                    view.column_sources.clear();
+                    *stats.accepted_gap_differences.entry(gap).or_default() += 1;
+                }
+            }
+        }
+
+        // Each view with the names of its columns. A view that an engine
+        // cannot read has no columns.
+        let views = |schema: &sql_gen::Schema| -> std::collections::BTreeMap<String, Vec<String>> {
+            schema
+                .views
+                .iter()
+                .map(|view| {
+                    (
+                        view.qualified_name(),
+                        view.columns.iter().map(|c| c.name.clone()).collect(),
+                    )
+                })
+                .collect()
+        };
+        let (turso_views, sqlite_views) = (views(&turso_schema), views(&sqlite_schema));
+        if turso_views != sqlite_views {
+            bail!("View mismatch: Turso has {turso_views:?}, SQLite has {sqlite_views:?}");
         }
 
         // Verify each table's columns and strict flags match
@@ -1442,6 +1488,41 @@ mod tests {
             turso.is_error() && sqlite.is_error(),
             "the replay must enforce foreign keys: turso {turso:?}, sqlite {sqlite:?}"
         );
+    }
+
+    #[test]
+    fn state_dump_replays_views() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER);
+             CREATE VIEW v AS SELECT id, a FROM t;
+             CREATE VIEW w AS SELECT id FROM v;
+             CREATE TEMP VIEW tv AS SELECT a FROM t;
+             INSERT INTO t VALUES (10, 0);",
+        )
+        .unwrap();
+        let schema = SchemaIntrospector::from_sqlite_with_attached(&conn, Keys::Skip).unwrap();
+        let query = |sql: &str| dump_rows(SchemaIntrospector::sqlite_text_query(&conn, sql));
+        let dump = build_state_dump(&schema, "SELECT 1", &query, false);
+        // The views come after the tables.
+        let pair = crate::shrink::EnginePair::build_strict(&dump).unwrap();
+        for sql in ["SELECT * FROM w", "SELECT * FROM tv"] {
+            let (turso, sqlite) = pair.run_both(sql);
+            assert!(
+                !turso.is_error() && !sqlite.is_error(),
+                "{sql}: {turso:?} {sqlite:?}"
+            );
+        }
+        let (turso, sqlite) = pair.run_both("SELECT count(*) FROM w");
+        let expected = QueryResult::Rows(
+            query_result_oracle::ResultSet::new(
+                1,
+                vec![query_result_oracle::Row(vec![QueryValue::Integer(1)])],
+            )
+            .unwrap(),
+        );
+        assert_eq!(sqlite, expected);
+        assert_eq!(turso, expected);
     }
 
     #[test]
