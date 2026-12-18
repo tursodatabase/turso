@@ -1,6 +1,5 @@
 @database :memory:
 @requires-file trigger "trigger tests require trigger support"
-@skip-file-if mvcc "views not supported in MVCC mode"
 
 # INSERT on a view fires the INSTEAD OF INSERT triggers of the view, as in
 # SQLite's sqlite3Insert for a view.
