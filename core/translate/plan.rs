@@ -3280,10 +3280,6 @@ pub enum SetOperation {
 pub struct MultiIndexScanOp {
     /// Each branch represents one term with its own index access
     pub branches: Vec<MultiIndexBranch>,
-    /// Index of the primary WHERE term.
-    /// For Union: the index of the OR expression.
-    /// For Intersection: the index of the first AND term consumed.
-    pub where_term_idx: usize,
     /// The set operation to perform when combining branches
     pub set_op: SetOperation,
 }
@@ -3313,8 +3309,6 @@ pub struct MultiIndexBranch {
     pub index: Option<Arc<Index>>,
     /// How this branch probes the table/index.
     pub access: MultiIndexBranchAccess,
-    /// Estimated number of rows from this branch
-    pub estimated_rows: f64,
     /// Residual filters for union (OR) branches. `None` for intersection branches.
     pub union_residuals: Option<UnionBranchPrePostFilters>,
 }

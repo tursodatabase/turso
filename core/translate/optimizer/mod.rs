@@ -3515,7 +3515,6 @@ fn operation_for_unmatched_right_rows(
             }
             build_multi_index_scan_operation(
                 branches,
-                where_term_idx,
                 set_op,
                 original_where_clause,
                 table_references,
@@ -3932,7 +3931,6 @@ fn apply_table_access_plan(
                 table_references.joined_tables_mut()[table_idx].op =
                     build_multi_index_scan_operation(
                         std::mem::take(branches),
-                        *where_term_idx,
                         set_op.clone(),
                         where_clause,
                         table_references,
@@ -4084,7 +4082,6 @@ fn apply_table_access_plan(
 /// Build a multi-index operation for the main loop or an unmatched-right read.
 fn build_multi_index_scan_operation(
     branches: Vec<MultiIndexBranchParams>,
-    where_term_idx: usize,
     set_op: SetOperation,
     where_clause: &[WhereTerm],
     table_references: &TableReferences,
@@ -4114,14 +4111,12 @@ fn build_multi_index_scan_operation(
         planned_branches.push(MultiIndexBranch {
             index: branch.index,
             access,
-            estimated_rows: branch.estimated_rows,
             union_residuals: branch.residuals,
         });
     }
 
     Ok(Operation::MultiIndexScan(MultiIndexScanOp {
         branches: planned_branches,
-        where_term_idx,
         set_op,
     }))
 }
