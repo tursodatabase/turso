@@ -2580,7 +2580,7 @@ mod typing {
         },
         // The typer chooses the function, and the dialect has no implementation for it.
         callable(NOCODE.0, "nocode", &[INT], INT, |_, _, _| {
-            unreachable!("the function has no code")
+            unreachable!("the function has no implementation")
         }),
         callable(9109, "fail", &[INT], INT, |_, args, _| {
             Err(dialect_error("P0001", format!("fail({})", int(args[0]))))
@@ -2851,7 +2851,7 @@ mod typing {
                     unreachable!("the test dialect has no domains")
                 }
                 NodeOp::Subscript { .. } => {
-                    unreachable!("the test dialect gives no code for a subscript")
+                    unreachable!("the test dialect gives no implementation for a subscript")
                 }
             }
         }
@@ -6205,23 +6205,31 @@ fn typer_passes_the_errors_of_the_code_on() {
 #[test]
 fn typer_refuses_a_statement_whose_code_the_dialect_does_not_have() {
     let (_dialect, _db, conn) = typed_table_db("typer_refuses_a_statement_with_no_code.db");
-    assert_not_supported(&conn, "SELECT nocode(1)", "no code for function 9108");
+    assert_not_supported(
+        &conn,
+        "SELECT nocode(1)",
+        "no implementation for function 9108",
+    );
     assert_not_supported(
         &conn,
         "SELECT a FROM t WHERE nocode(a) = 1",
-        "no code for function",
+        "no implementation for function",
     );
-    assert_not_supported(&conn, "SELECT current_time", "no code for SqlValue");
-    assert_not_supported(&conn, "SELECT arr2(arr(1))", "no code for Array");
+    assert_not_supported(
+        &conn,
+        "SELECT current_time",
+        "no implementation for SqlValue",
+    );
+    assert_not_supported(&conn, "SELECT arr2(arr(1))", "no implementation for Array");
     assert_not_supported(
         &conn,
         "SELECT CAST(a AS PAIR) FROM t",
-        "no code for function 9124",
+        "no implementation for function 9124",
     );
     assert_not_supported(
         &conn,
         "SELECT CAST(CAST(b AS VARCHAR) AS INTEGER) FROM t",
-        "no code for function 9125",
+        "no implementation for function 9125",
     );
 }
 
@@ -7179,7 +7187,7 @@ fn typer_refuses_aggregate_calls_that_the_engine_cannot_run() {
     assert_not_supported(
         &conn,
         "SELECT nocode_agg(a) FROM t",
-        "no code for aggregate 9131",
+        "no implementation for aggregate 9131",
     );
     let error = typed_error(&conn, "SELECT a FROM t WHERE sum(a) = 1");
     assert!(error.to_string().contains("misuse of aggregate"), "{error}");
