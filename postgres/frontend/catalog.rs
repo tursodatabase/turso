@@ -106,6 +106,7 @@ impl Dialect for PostgresDialect {
 
     fn compile_trigger_body(
         &self,
+        _schema: &Schema,
         trigger: &turso_core::schema::Trigger,
         _builder: &mut turso_core::trigger_body::TriggerBodyBuilder<'_>,
     ) -> Result<()> {
