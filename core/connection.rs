@@ -1656,16 +1656,10 @@ impl Connection {
     /// (see [`Self::prepare_engine_metadata_read`]). It is built as a
     /// statement so that reading the schema parses no SQL.
     pub(crate) fn prepare_schema_table_read(self: &Arc<Connection>) -> Result<Statement> {
-        let stmt = select_all_from(crate::schema::SCHEMA_TABLE_NAME);
-        let sql = stmt.to_string();
-        let cmd = ast::Cmd::Stmt(stmt);
-        let mut statement = self.prepare_cmd_with_input_and_origin(
-            cmd.clone(),
-            &sql,
+        self.prepare_ast_stmt_with_origin(
+            select_all_from(crate::schema::SCHEMA_TABLE_NAME),
             StatementOrigin::EngineMetadataRead,
-        )?;
-        statement.reprepare_from(cmd);
-        Ok(statement)
+        )
     }
 
     /// Prepares a schema statement of the engine's own: SQLite text whatever

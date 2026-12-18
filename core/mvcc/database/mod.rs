@@ -9884,12 +9884,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                             )
                             .is_some_and(|table| table.root_page > 0);
                     let stmt = if types_table_in_btree {
-                        connection
-                            .query(format!(
+                        Some(Box::new(connection.prepare_engine_metadata_read(
+                            &format!(
                                 "SELECT rowid, sql FROM {}",
                                 crate::schema::TURSO_TYPES_TABLE_NAME
-                            ))?
-                            .map(Box::new)
+                            ),
+                        )?))
                     } else {
                         None
                     };
