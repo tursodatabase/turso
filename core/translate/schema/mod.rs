@@ -700,7 +700,7 @@ fn validate(
                         validate_default_expr(expr, col_i)?;
                     }
                     // In a typed dialect, the typer reads the collation with the column's type.
-                    ast::ColumnConstraint::Collate { .. } if binder.typing.is_typed() => {}
+                    ast::ColumnConstraint::Collate { .. } if binder.typing.has_typer() => {}
                     ast::ColumnConstraint::Collate { collation_name } => {
                         let collation = resolver.resolve_collation(collation_name.as_str())?;
                         if collation.is_custom() {

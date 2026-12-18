@@ -194,7 +194,7 @@ pub struct Resolver<'a> {
     /// the engine. Every caller of [`Resolver::new`] says which.
     pub(crate) origin: StatementOrigin,
     /// The statement's typer. Forks share it, because they compile parts of the same statement.
-    pub(super) typing: crate::translate::typing::Typing,
+    pub(super) typing: crate::translate::typing::TyperHandle,
 }
 
 /// The state that a resolver shares with its forks, which compile parts of
@@ -477,7 +477,7 @@ impl<'a> Resolver<'a> {
             dialect,
             search_path,
         );
-        let typing = crate::translate::typing::Typing::start(&catalog);
+        let typing = crate::translate::typing::TyperHandle::start(&catalog);
         Self {
             catalog,
             expr_to_reg_cache_enabled: false,
@@ -504,7 +504,7 @@ impl<'a> Resolver<'a> {
     /// uses the same namespaces. Nothing is typed yet.
     pub(super) fn limit_to_usable_namespaces(&mut self, role: RoleId) {
         self.catalog.limit_to_usable_namespaces(role);
-        self.typing = crate::translate::typing::Typing::start(&self.catalog);
+        self.typing = crate::translate::typing::TyperHandle::start(&self.catalog);
     }
 
     pub fn schema(&self) -> &Schema {
@@ -617,7 +617,7 @@ impl<'a> Resolver<'a> {
     /// `UPDATE sqlite_schema` of an `ALTER TABLE`. The fork has no typer.
     pub(super) fn fork_for_engine_statement(&self) -> Resolver<'a> {
         let catalog = self.catalog.for_engine_statement();
-        let typing = crate::translate::typing::Typing::start(&catalog);
+        let typing = crate::translate::typing::TyperHandle::start(&catalog);
         Resolver {
             catalog,
             role_is_not_superuser: false,

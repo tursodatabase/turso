@@ -189,7 +189,7 @@ fn cast_values_rows_to_columns(
 pub(super) fn assign_insert_source(
     plan: &mut Plan,
     target_column: InsertTargetColumn<'_, '_>,
-    typing: &crate::translate::typing::StatementTyping,
+    typing: &crate::translate::typing::StatementTypingState,
 ) -> Result<()> {
     let Plan::Select(select) = plan else {
         // FIXME(pg-typer-hooks): PostgreSQL converts the source columns in a subquery above the

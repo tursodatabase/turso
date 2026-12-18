@@ -252,7 +252,7 @@ pub fn translate_create_index(
         .iter()
         .map(|expr| (expr, SelfReference::IndexExpression));
     for (expr, kind) in predicate.chain(terms) {
-        if resolver.typing.is_typed() {
+        if resolver.typing.has_typer() {
             crate::translate::collate::check_schema_expr_is_immutable(expr, kind, resolver)?;
         } else {
             crate::translate::collate::refuse_timestamp_timestamptz_comparison_in_schema_expr(
@@ -506,7 +506,7 @@ pub(super) fn check_index_key_column_type(
         // Only SQLite tables have untyped columns, and a typed dialect cannot index them.
         resolver
             .typing
-            .assert_untyped("a typed statement makes index keys only on typed columns");
+            .assert_no_typer("a typed statement makes index keys only on typed columns");
         // A column without a declared type holds values of any type.
         let Some((column_type, base_type)) =
             column_type_refs(column, table.is_strict, resolver.schema())

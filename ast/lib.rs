@@ -551,7 +551,7 @@ pub trait TypingContext {
 }
 
 /// The types of what a bound expression reads. The typer asks the engine through this.
-pub trait BoundTypes {
+pub trait ColumnTypes {
     /// The type and collation of a column of a table, subquery, CTE or join.
     fn column_type(&self, table: TableInternalId, column: usize) -> ValueType;
 

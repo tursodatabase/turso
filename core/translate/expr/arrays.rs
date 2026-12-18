@@ -8,7 +8,7 @@ use crate::vdbe::insn::{AggStepData, ArrayEncodeData, ArrayEncodeTarget};
 pub(crate) fn assert_engine_arrays(resolver: &Resolver) {
     resolver
         .typing
-        .assert_untyped("a typed statement reached the engine's array code");
+        .assert_no_typer("a typed statement reached the engine's array code");
 }
 
 /// What an array leaf loop accepts in place of an array blob.

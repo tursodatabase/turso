@@ -218,7 +218,7 @@ pub trait StatementTyper {
     /// Replaces `node` with an [ast::Typed] node. Its children are already typed.
     /// Example: `a + 1` with an int4 column `a` becomes a call of `int4pl` that returns int4.
     /// Aggregate and window calls go to [StatementTyper::resolve_call] instead.
-    fn type_node(&mut self, node: &mut ast::Expr, context: &dyn ast::BoundTypes) -> Result<()>;
+    fn type_node(&mut self, node: &mut ast::Expr, context: &dyn ast::ColumnTypes) -> Result<()>;
 
     /// Picks the function that a call means from its argument types, and casts the arguments.
     /// Example: `round(2.5)` means `round(numeric)`, not `round(float8)`.
@@ -227,7 +227,7 @@ pub trait StatementTyper {
         &mut self,
         call: &mut ast::Expr,
         shape: CallShape,
-        context: &dyn ast::BoundTypes,
+        context: &dyn ast::ColumnTypes,
     ) -> Result<ChosenCall>;
 
     /// Applies the rule of the clause that the expression is in (`place`).
@@ -237,7 +237,7 @@ pub trait StatementTyper {
         &mut self,
         expr: &mut ast::Expr,
         place: ExprPlace,
-        context: &dyn ast::BoundTypes,
+        context: &dyn ast::ColumnTypes,
     ) -> Result<()>;
 
     /// Casts `expr` to the type of the column that stores it.
@@ -246,7 +246,7 @@ pub trait StatementTyper {
         &mut self,
         expr: &mut ast::Expr,
         target: &AssignTarget<'_>,
-        context: &dyn ast::BoundTypes,
+        context: &dyn ast::ColumnTypes,
     ) -> Result<()>;
 
     /// Casts the inlined body of an SQL function to the function's return type.
@@ -255,7 +255,7 @@ pub trait StatementTyper {
         &mut self,
         body: &mut ast::Expr,
         result: ast::ValueType,
-        context: &dyn ast::BoundTypes,
+        context: &dyn ast::ColumnTypes,
     ) -> Result<()>;
 
     /// Makes the inlined body of a STRICT SQL function return NULL when an argument is NULL.
@@ -265,7 +265,7 @@ pub trait StatementTyper {
         &mut self,
         body: &mut ast::Expr,
         parameters: &[ast::DialectType],
-        context: &dyn ast::BoundTypes,
+        context: &dyn ast::ColumnTypes,
     ) -> Result<()>;
 
     /// Finds one common type for `inputs` and casts each to it.
@@ -274,7 +274,7 @@ pub trait StatementTyper {
     fn unify(
         &mut self,
         inputs: &mut [&mut ast::Expr],
-        contexts: &[&dyn ast::BoundTypes],
+        contexts: &[&dyn ast::ColumnTypes],
         place: UnifyPlace,
     ) -> Result<ast::ValueType>;
 
@@ -284,7 +284,7 @@ pub trait StatementTyper {
         &mut self,
         columns: &mut [&mut ast::Expr],
         usage: ResultListUse,
-        context: &dyn ast::BoundTypes,
+        context: &dyn ast::ColumnTypes,
     ) -> Result<()>;
 
     /// The table name and the columns of a function call in FROM.
@@ -295,12 +295,12 @@ pub trait StatementTyper {
         name: &str,
         alias: Option<&str>,
         columns: Option<&ast::TableCallColumns>,
-        context: &dyn ast::BoundTypes,
+        context: &dyn ast::ColumnTypes,
     ) -> Result<(String, Vec<(String, ast::ValueType)>)>;
 
     /// The type and the collation of a typed expression.
     /// Example: int4 for `a + 1` when `a` is an int4 column.
-    fn value_type(&self, expr: &ast::Expr, context: &dyn ast::BoundTypes) -> ast::ValueType;
+    fn value_type(&self, expr: &ast::Expr, context: &dyn ast::ColumnTypes) -> ast::ValueType;
 
     /// The type that the recursive term of a CTE sees for a column of the non-recursive term.
     /// Example: in `WITH RECURSIVE r(x) AS (SELECT 'a' UNION ALL ..)`, `x` is text.

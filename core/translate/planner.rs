@@ -56,7 +56,7 @@ pub(crate) fn add_aggregate(
         {
             aggs.push(Aggregate {
                 order_cursor: None,
-                func: AggFunc::Dialect(resolver.typing.typed().aggregate(expr)),
+                func: AggFunc::Dialect(resolver.typing.typer().aggregate(expr)),
                 args: args.clone(),
                 original_expr: expr.clone(),
                 distinctness: if *distinct {
@@ -631,7 +631,7 @@ pub(super) fn parse_where(
         // BETWEEN is rewritten to binary terms here so each side can be
         // considered independently by constraint extraction and range planning.
         // A typed dialect's typer writes the two BETWEEN comparisons itself.
-        if !resolver.typing.is_typed() {
+        if !resolver.typing.has_typer() {
             rewrite_between_exprs(&mut where_expr, Some(resolver))?;
         }
         // SQLite resolves the names of the whole WHERE expression in one walk

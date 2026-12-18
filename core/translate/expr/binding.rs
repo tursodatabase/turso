@@ -19,7 +19,7 @@ use crate::translate::plan::{
 use crate::translate::planner::{add_aggregate, link_window_function};
 use crate::translate::select::aggregate_call_name;
 use crate::translate::sequence::is_sequence_function;
-use crate::translate::typing::StatementTyping;
+use crate::translate::typing::StatementTypingState;
 use crate::util::dequote;
 use crate::AggregateClause;
 
@@ -707,7 +707,7 @@ fn analyze_column_default(
     resolver: &Resolver<'_>,
 ) -> Result<Analyzed> {
     if !resolver.catalog.dialect.binds_names_at_create() {
-        resolver.typing.assert_untyped(
+        resolver.typing.assert_no_typer(
             "a typed dialect binds a column DEFAULT to convert it to the column's type",
         );
         return Ok(Analyzed::default());
@@ -747,7 +747,7 @@ fn analyze_domain_check(
     stored_schema: bool,
     resolver: &Resolver<'_>,
 ) -> Result<Analyzed> {
-    resolver.typing.typed();
+    resolver.typing.typer();
     let scope = BindScope {
         self_reference: Some(SelfReference::Check),
         stored_schema,
@@ -765,7 +765,7 @@ pub(crate) fn check_typed_sql_function_body(
     types: &ast::FunctionTypes,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    let typing = resolver.typing.typed();
+    let typing = resolver.typing.typer();
     let mut body = body.clone();
     type_parameters(&mut body, &types.parameters)?;
     let scope = BindScope {
@@ -787,7 +787,7 @@ pub(crate) fn check_typed_sql_function_body(
         checks_function_body: true,
     };
     bind_and_type(&mut binding, &mut body, &scope, resolver, typing)?;
-    typing.function_result(
+    typing.coerce_sql_body_to_result(
         &mut body,
         ast::ValueType {
             ty: types.result,
@@ -874,7 +874,7 @@ fn analyze_self_reference(
     // PostgreSQL checks a generated column right after it binds it. CREATE INDEX checks index
     // expressions only after it binds all of them.
     if matches!(kind, SelfReference::GeneratedColumn) {
-        if resolver.typing.is_typed() {
+        if resolver.typing.has_typer() {
             crate::translate::collate::check_schema_expr_is_immutable(expr, kind, resolver)?;
         } else if let Some(table) = table.btree() {
             crate::translate::collate::refuse_timestamp_timestamptz_comparison_in_schema_expr(
@@ -1009,8 +1009,8 @@ fn analyze_names(
         inlined_expressions: 0,
         checks_function_body: false,
     };
-    if resolver.typing.is_typed() {
-        let typing = resolver.typing.typed();
+    if resolver.typing.has_typer() {
+        let typing = resolver.typing.typer();
         crate::turso_assert!(
             resolver.catalog.dialect.binding_stops_at_first_error(),
             "a typed dialect stops name binding at the first error"
@@ -1021,7 +1021,7 @@ fn analyze_names(
         };
         return match scope.completion {
             Completion::Place(place) => {
-                typing.finish(top_level_expr, place, binding.tables.as_deref())
+                typing.finish_expr(top_level_expr, place, binding.tables.as_deref())
             }
             Completion::ByCaller => Ok(()),
             Completion::NotWired => Err(crate::dialect::typer::not_wired(
@@ -1058,7 +1058,7 @@ fn bind_and_type(
     expr: &mut Expr,
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
-    typing: &StatementTyping,
+    typing: &StatementTypingState,
 ) -> Result<()> {
     let in_function_body = !scope.inlined_functions.is_empty();
     if matches!(expr, Expr::Typed(_)) || (in_function_body && matches!(expr, Expr::Column { .. })) {
@@ -1167,7 +1167,7 @@ fn keep_inlinable_call(
     written_with_schema: bool,
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
-    typing: &StatementTyping,
+    typing: &StatementTypingState,
 ) -> Result<()> {
     let Expr::Typed(typed) = &*expr else {
         return Ok(());
@@ -1291,9 +1291,9 @@ fn keep_inlinable_call(
         // Inline the body's own calls, so that the checks below see what the engine computes.
         put_bodies_in_place_of_calls(&mut body)?;
     }
-    typing.function_result(&mut body, call_type, binding.tables.as_deref())?;
+    typing.coerce_sql_body_to_result(&mut body, call_type, binding.tables.as_deref())?;
     if info.strict {
-        typing.strict_function_body(&mut body, &parameters, binding.tables.as_deref())?;
+        typing.make_sql_body_strict(&mut body, &parameters, binding.tables.as_deref())?;
     }
     // PostgreSQL does not inline a body more volatile than the function, so the call keeps the
     // function's volatility.
@@ -1497,7 +1497,7 @@ fn bind_array_elements(
     elements: &mut [Box<Expr>],
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
-    typing: &StatementTyping,
+    typing: &StatementTypingState,
 ) -> Result<()> {
     for element in elements {
         match &mut **element {
@@ -1517,7 +1517,7 @@ fn bind_typed_call(
     expr: &mut Expr,
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
-    typing: &StatementTyping,
+    typing: &StatementTypingState,
 ) -> Result<()> {
     // The arguments are not bound yet, so a table name is still an Id.
     bind_row_arguments(expr, binding.tables.as_deref_mut(), scope, resolver)?;
@@ -1588,7 +1588,7 @@ fn bind_typed_call(
     }
     for term in order_by {
         bind_and_type(binding, term, &parts_scope, resolver, typing)?;
-        typing.finish(
+        typing.finish_expr(
             term,
             crate::dialect::ExprPlace::SortOrGroup,
             binding.tables.as_deref(),
@@ -1596,7 +1596,7 @@ fn bind_typed_call(
     }
     if let Some(filter) = filter {
         bind_and_type(binding, filter, &parts_scope, resolver, typing)?;
-        typing.finish(
+        typing.finish_expr(
             filter,
             crate::dialect::ExprPlace::Condition { clause: "FILTER" },
             binding.tables.as_deref(),
@@ -1606,7 +1606,7 @@ fn bind_typed_call(
     // schema field on the call replaces this test.
     let written_with_schema =
         matches!(&*expr, Expr::FunctionCall { name, .. } if name.as_str().contains('.'));
-    let chosen = typing.call(expr, shape, binding.tables.as_deref())?;
+    let chosen = typing.resolve_call(expr, shape, binding.tables.as_deref())?;
     let reads = reads.into_inner();
     if (binding.checks_function_body || !binding.inlined_functions.is_empty())
         && !matches!(chosen.kind, crate::dialect::CallKind::Scalar)
@@ -1849,7 +1849,7 @@ fn bind_typed_aggregate(
     }
     // The query copies the call for the planner now, so it gets its collations here. They come
     // only from the arguments, so completing the clause later gives the same ones.
-    resolver.typing.typed().finish(
+    resolver.typing.typer().finish_expr(
         expr,
         crate::dialect::ExprPlace::Result,
         binding.tables.as_deref(),
@@ -1869,7 +1869,7 @@ fn resolve_agg_func(
     call: &Expr,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    let typing = resolver.typing.typed();
+    let typing = resolver.typing.typer();
     let typer = resolver.catalog.typer();
     let Expr::Typed(typed) = call else {
         unreachable!("the caller wrote the Aggregate node");
@@ -3903,7 +3903,7 @@ fn bind_subquery(
     let query_type = if is_exists {
         SubqueryType::Exists { result_reg: 0 }
     } else if is_array {
-        resolver.typing.typed();
+        resolver.typing.typer();
         SubqueryType::Array { result_reg: 0 }
     } else if plan.result_value_types().is_some() {
         // The typer gave the columns their types, so no engine rule gives a type or an affinity.

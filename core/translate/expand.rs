@@ -919,7 +919,7 @@ pub(super) fn typed_using_equality(
     mut left: Expr,
     mut right: Expr,
     table_references: &TableReferences,
-    typing: &crate::translate::typing::StatementTyping,
+    typing: &crate::translate::typing::StatementTypingState,
 ) -> Result<Expr> {
     let is_column = |expr: &Expr| matches!(expr, Expr::Column { .. });
     let tables = Some(table_references);
@@ -956,7 +956,7 @@ pub(super) fn typed_using_equality(
         right,
     }));
     typing.type_node(&mut equality, tables)?;
-    typing.finish(
+    typing.finish_expr(
         &mut equality,
         crate::dialect::ExprPlace::Condition {
             clause: "JOIN/USING",
@@ -970,7 +970,7 @@ pub(super) fn typed_using_equality(
 /// recursive query reads.
 pub(super) fn declare_recursive_cte_columns(
     initial_query: &mut Plan,
-    typing: &crate::translate::typing::StatementTyping,
+    typing: &crate::translate::typing::StatementTypingState,
 ) -> Result<()> {
     for select in selects_of_recursive_cte_query(initial_query) {
         for column in select.result_columns.iter_mut() {
@@ -990,7 +990,7 @@ pub(super) fn unify_recursive_cte_columns(
     initial_query: &mut Plan,
     recursive_query: &mut Plan,
     operator: ast::CompoundOperator,
-    typing: &crate::translate::typing::StatementTyping,
+    typing: &crate::translate::typing::StatementTypingState,
 ) -> Result<()> {
     let Plan::Select(recursive) = recursive_query else {
         return Err(crate::dialect::typer::not_wired(
@@ -1246,7 +1246,7 @@ fn parse_named_table(
             connection,
         ),
         // In a typed dialect the typer chooses the function, and the scan calls it.
-        ast::SelectTable::TableCall(..) if resolver.typing.is_typed() => parse_function_table(
+        ast::SelectTable::TableCall(..) if resolver.typing.has_typer() => parse_function_table(
             table,
             resolver,
             binder,
@@ -1290,7 +1290,7 @@ fn parse_function_table(
     let ast::SelectTable::TableCall(qualified_name, args, alias, columns) = *table else {
         unreachable!("the table is a function call");
     };
-    let typing = resolver.typing.typed();
+    let typing = resolver.typing.typer();
     // FIXME(pg-range-function): a subquery in an argument belongs to this FROM clause's query,
     // whose lists are not built yet.
     let arguments_query = QueryBindContext::default();
@@ -1337,7 +1337,7 @@ fn parse_function_table(
         filter: false,
         over: false,
     };
-    let chosen = typing.call(&mut call, shape, Some(&*table_references))?;
+    let chosen = typing.resolve_call(&mut call, shape, Some(&*table_references))?;
     let alias_name = alias
         .as_ref()
         .map(|alias| normalize_ident(resolver.schema().ident_rules(), alias.name().as_str()));
@@ -1369,7 +1369,7 @@ pub(super) fn function_scan_table(
     binder: &mut BindContext<'_>,
     table_references: &TableReferences,
 ) -> Result<JoinedTable> {
-    let typing = resolver.typing.typed();
+    let typing = resolver.typing.typer();
     let tables = Some(table_references);
     let returns_set = match chosen.kind {
         crate::dialect::CallKind::SetReturning => true,
@@ -1407,7 +1407,7 @@ pub(super) fn function_scan_table(
             }
         }
     };
-    typing.finish(&mut call, crate::dialect::ExprPlace::FromFunction, tables)?;
+    typing.finish_expr(&mut call, crate::dialect::ExprPlace::FromFunction, tables)?;
     let (table_name, named_columns) =
         typing.function_columns(&call, name, alias_name.as_deref(), columns, tables)?;
     let Expr::Typed(call) = call else {
@@ -1878,7 +1878,7 @@ fn parenthesized_join_output_columns(
             Table::FromClauseSubquery(_) | Table::RecursiveCteInput(_) => false,
         };
         // A typed dialect has no rowid column.
-        if !has_rowid || resolver.typing.is_typed() {
+        if !has_rowid || resolver.typing.has_typer() {
             continue;
         }
         // SQLite uses the first rowid alias that is not a declared column.
@@ -2858,7 +2858,7 @@ fn plan_join_constraint(
                         is_rowid_alias: right_col.is_rowid_alias(),
                     };
 
-                    if !resolver.typing.is_typed() {
+                    if !resolver.typing.has_typer() {
                         // USING makes one merged column with a type from both sides, so the
                         // pair must pass the result check even where a comparison is allowed.
                         check_comparable_results(

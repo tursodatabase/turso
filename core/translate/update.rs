@@ -897,7 +897,7 @@ fn build_update_from_select(
 pub(super) fn assign_set_values(
     set: &mut ast::Set,
     tables: &TableReferences,
-    typing: &crate::translate::typing::StatementTyping,
+    typing: &crate::translate::typing::StatementTypingState,
 ) -> crate::Result<()> {
     let table = &tables.joined_tables()[0].table;
     let column = |name: &ast::Name| {

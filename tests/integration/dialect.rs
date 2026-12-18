@@ -3151,7 +3151,7 @@ mod typing {
     use std::collections::HashMap;
     use std::sync::Mutex;
     use turso_core::ast::{
-        self, BoundTypes, CollationId, Datum, DialectType, FunctionId, Literal, Operator,
+        self, CollationId, ColumnTypes, Datum, DialectType, FunctionId, Literal, Operator,
         OperatorId, TypeId, Typed, ValueType,
     };
     use turso_core::DialectError;
@@ -4624,13 +4624,13 @@ mod typing {
             self.log.lock().unwrap().push(entry);
         }
 
-        fn type_of(&self, expr: &Expr, context: &dyn BoundTypes) -> TypeId {
+        fn type_of(&self, expr: &Expr, context: &dyn ColumnTypes) -> TypeId {
             self.value_type(expr, context).ty.id
         }
 
         /// Gives `expr` the type `ty`, when it is a constant or a parameter
         /// with no type yet. Returns the type that `expr` then has.
-        fn settle(&mut self, expr: &mut Expr, ty: TypeId, context: &dyn BoundTypes) -> TypeId {
+        fn settle(&mut self, expr: &mut Expr, ty: TypeId, context: &dyn ColumnTypes) -> TypeId {
             if let Expr::Typed(typed) = expr {
                 match &mut **typed {
                     Typed::Const {
@@ -4673,7 +4673,7 @@ mod typing {
             &mut self,
             exprs: &mut [Expr],
             what: &str,
-            context: &dyn BoundTypes,
+            context: &dyn ColumnTypes,
         ) -> Result<TypeId> {
             let mut common = UNKNOWN;
             for expr in exprs.iter() {
@@ -4705,7 +4705,7 @@ mod typing {
             name: &str,
             left: &mut Expr,
             right: &mut Expr,
-            context: &dyn BoundTypes,
+            context: &dyn ColumnTypes,
         ) -> Result<((OperatorId, FunctionId), TypeId)> {
             let (left_type, right_type) =
                 (self.type_of(left, context), self.type_of(right, context));
@@ -4748,7 +4748,7 @@ mod typing {
         }
 
         /// The collation a function uses: the one collation that an argument has.
-        fn input_collation(&self, args: &[&Expr], context: &dyn BoundTypes) -> CollationId {
+        fn input_collation(&self, args: &[&Expr], context: &dyn ColumnTypes) -> CollationId {
             args.iter()
                 .map(|arg| self.value_type(arg, context).collation)
                 .find(|collation| *collation != CollationId::NONE)
@@ -4760,7 +4760,7 @@ mod typing {
             name: &str,
             left: Expr,
             right: Expr,
-            context: &dyn BoundTypes,
+            context: &dyn ColumnTypes,
         ) -> Result<Expr> {
             let (mut left, mut right) = (left, right);
             let (ids, result) = self.choose_operator(name, &mut left, &mut right, context)?;
@@ -4781,7 +4781,7 @@ mod typing {
             &mut self,
             expr: &mut Expr,
             target: TypeId,
-            context: &dyn BoundTypes,
+            context: &dyn ColumnTypes,
         ) -> Option<()> {
             match self.settle(expr, target, context) {
                 ty if ty == target => Some(()),
@@ -4826,7 +4826,7 @@ mod typing {
             &mut self,
             mut expr: Expr,
             target: TypeId,
-            context: &dyn BoundTypes,
+            context: &dyn ColumnTypes,
         ) -> Result<Expr> {
             let source = self.settle(&mut expr, target, context);
             Ok(match (source, target) {
@@ -4879,7 +4879,7 @@ mod typing {
             name: &str,
             types: &[TypeId],
             call: &mut Expr,
-            context: &dyn BoundTypes,
+            context: &dyn ColumnTypes,
         ) -> Result<Option<(Typed, TypeId)>> {
             let node = match (name, types) {
                 ("arr", [_, ..]) => {
@@ -5048,7 +5048,7 @@ mod typing {
     }
 
     impl StatementTyper for MockStatement {
-        fn type_node(&mut self, node: &mut Expr, context: &dyn BoundTypes) -> Result<()> {
+        fn type_node(&mut self, node: &mut Expr, context: &dyn ColumnTypes) -> Result<()> {
             let name: &'static str = (&*node).into();
             self.log(format!("type_node {name}"));
             if self.keeps_literals && matches!(node, Expr::Literal(_)) {
@@ -5312,7 +5312,7 @@ mod typing {
             &mut self,
             call: &mut Expr,
             shape: CallShape,
-            context: &dyn BoundTypes,
+            context: &dyn ColumnTypes,
         ) -> Result<ChosenCall> {
             let name = match &*call {
                 Expr::FunctionCall { name, .. } | Expr::FunctionCallStar { name, .. } => {
@@ -5432,7 +5432,7 @@ mod typing {
             &mut self,
             expr: &mut Expr,
             place: ExprPlace,
-            context: &dyn BoundTypes,
+            context: &dyn ColumnTypes,
         ) -> Result<()> {
             self.log(format!("finish {place:?}"));
             let wanted = match place {
@@ -5459,7 +5459,7 @@ mod typing {
             &mut self,
             expr: &mut Expr,
             target: &AssignTarget<'_>,
-            context: &dyn BoundTypes,
+            context: &dyn ColumnTypes,
         ) -> Result<()> {
             self.log(format!(
                 "assign {} {} {:?}",
@@ -5482,7 +5482,7 @@ mod typing {
             &mut self,
             body: &mut Expr,
             result: ValueType,
-            context: &dyn BoundTypes,
+            context: &dyn ColumnTypes,
         ) -> Result<()> {
             let source = self.type_of(body, context);
             self.convert(body, result.ty.id, context).ok_or_else(|| {
@@ -5501,7 +5501,7 @@ mod typing {
             &mut self,
             body: &mut Expr,
             parameters: &[DialectType],
-            context: &dyn BoundTypes,
+            context: &dyn ColumnTypes,
         ) -> Result<()> {
             let mut strict = true;
             turso_core::walk_expr(body, &mut |node: &Expr| {
@@ -5545,7 +5545,7 @@ mod typing {
         fn unify(
             &mut self,
             inputs: &mut [&mut Expr],
-            contexts: &[&dyn BoundTypes],
+            contexts: &[&dyn ColumnTypes],
             place: UnifyPlace,
         ) -> Result<ValueType> {
             assert_eq!(inputs.len(), contexts.len());
@@ -5592,7 +5592,7 @@ mod typing {
             &mut self,
             columns: &mut [&mut Expr],
             usage: ResultListUse,
-            context: &dyn BoundTypes,
+            context: &dyn ColumnTypes,
         ) -> Result<()> {
             self.log(format!("finish_result_list {usage:?} {}", columns.len()));
             if usage == ResultListUse::Query {
@@ -5609,12 +5609,12 @@ mod typing {
             _name: &str,
             _alias: Option<&str>,
             _columns: Option<&turso_core::ast::TableCallColumns>,
-            _context: &dyn BoundTypes,
+            _context: &dyn ColumnTypes,
         ) -> Result<(String, Vec<(String, ValueType)>)> {
             unreachable!("the test dialect chooses no function in FROM")
         }
 
-        fn value_type(&self, expr: &Expr, context: &dyn BoundTypes) -> ValueType {
+        fn value_type(&self, expr: &Expr, context: &dyn ColumnTypes) -> ValueType {
             match expr {
                 // GREATEST and LEAST have the type of their arguments.
                 Expr::Typed(typed) => match &**typed {

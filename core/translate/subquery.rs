@@ -834,7 +834,7 @@ fn check_typed_in_subquery(
     tests: &[ast::InColumnTest],
     resolver: &Resolver,
 ) -> Result<crate::translate::collate::CollationSeq> {
-    let typing = resolver.typing.typed();
+    let typing = resolver.typing.typer();
     let typer = resolver.catalog.typer();
     let [test] = tests else {
         unreachable!("the typer refuses a row on the left side of IN (subquery)");

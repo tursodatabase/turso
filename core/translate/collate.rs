@@ -789,7 +789,7 @@ pub fn cast_compound_columns(
 pub(super) fn unify_compound_columns(
     left: &mut [(SelectPlan, ast::CompoundOperator)],
     right_most: &mut SelectPlan,
-    typing: &crate::translate::typing::StatementTyping,
+    typing: &crate::translate::typing::StatementTypingState,
 ) -> Result<()> {
     use crate::dialect::ResultListUse;
     let operators: Vec<ast::CompoundOperator> = left.iter().map(|(_, op)| *op).collect();
@@ -1100,7 +1100,7 @@ pub(super) fn unify_values_columns(
     values: &mut [Vec<Box<Expr>>],
     result_columns: &mut [crate::translate::plan::ResultSetColumn],
     table_references: &TableReferences,
-    typing: &crate::translate::typing::StatementTyping,
+    typing: &crate::translate::typing::StatementTypingState,
 ) -> Result<()> {
     for (column, result_column) in result_columns.iter_mut().enumerate() {
         let mut inputs: Vec<&mut Expr> = values
@@ -1111,7 +1111,7 @@ pub(super) fn unify_values_columns(
         let tables = vec![Some(table_references); inputs.len()];
         let common = typing.unify(&mut inputs, &tables, crate::dialect::UnifyPlace::Values)?;
         for value in inputs {
-            typing.finish(
+            typing.finish_expr(
                 value,
                 crate::dialect::ExprPlace::ValuesRow,
                 Some(table_references),

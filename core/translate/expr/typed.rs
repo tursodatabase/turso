@@ -1138,7 +1138,7 @@ fn value_type(
 ) -> Result<ast::ValueType> {
     resolver
         .typing
-        .typed()
+        .typer()
         .bound_value_type(expr, referenced_tables, resolver.self_table())
 }
 
