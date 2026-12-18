@@ -1,0 +1,208 @@
+@database :memory:
+@requires-file trigger "trigger tests require trigger support"
+@skip-file-if mvcc "views not supported in MVCC mode"
+
+# CREATE TRIGGER ... INSTEAD OF on a view, and DROP VIEW, as in SQLite's
+# sqlite3BeginTrigger and sqlite3CodeDropTable (trigger.c, build.c).
+
+test instead-of-triggers-on-view-are-stored {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER v_ins INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+    CREATE TRIGGER v_upd INSTEAD OF UPDATE ON v BEGIN SELECT 1; END;
+    CREATE TRIGGER v_upd_b INSTEAD OF UPDATE OF b ON v BEGIN SELECT 1; END;
+    CREATE TRIGGER v_del INSTEAD OF DELETE ON v FOR EACH ROW WHEN old.a > 1 BEGIN SELECT 1; END;
+    SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE type = 'trigger' ORDER BY name;
+}
+expect {
+    trigger|v_del|v|CREATE TRIGGER v_del INSTEAD OF DELETE ON v FOR EACH ROW WHEN old.a > 1 BEGIN SELECT 1; END
+    trigger|v_ins|v|CREATE TRIGGER v_ins INSTEAD OF INSERT ON v BEGIN SELECT 1; END
+    trigger|v_upd|v|CREATE TRIGGER v_upd INSTEAD OF UPDATE ON v BEGIN SELECT 1; END
+    trigger|v_upd_b|v|CREATE TRIGGER v_upd_b INSTEAD OF UPDATE OF b ON v BEGIN SELECT 1; END
+}
+
+test instead-of-trigger-on-table-is-refused {
+    CREATE TABLE t(a);
+    CREATE TRIGGER tr INSTEAD OF INSERT ON t BEGIN SELECT 1; END;
+}
+expect error {
+    ^cannot create INSTEAD OF trigger on table: t$
+}
+
+# A trigger that is not TEMP loses the qualifier of its table in SQLite.
+test instead-of-trigger-on-qualified-table-is-refused {
+    CREATE TABLE t(a);
+    CREATE TRIGGER tr INSTEAD OF DELETE ON main.t BEGIN SELECT 1; END;
+}
+expect error {
+    ^cannot create INSTEAD OF trigger on table: t$
+}
+
+test temp-instead-of-trigger-on-qualified-table-is-refused {
+    CREATE TABLE t(a);
+    CREATE TEMP TRIGGER tr INSTEAD OF UPDATE ON main.t BEGIN SELECT 1; END;
+}
+expect error {
+    ^cannot create INSTEAD OF trigger on table: main\.t$
+}
+
+test temp-after-trigger-on-qualified-view-is-refused {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TEMP TRIGGER tr AFTER INSERT ON main.v BEGIN SELECT 1; END;
+}
+expect error {
+    ^cannot create AFTER trigger on view: main\.v$
+}
+
+test instead-of-trigger-on-missing-view {
+    CREATE TRIGGER tr INSTEAD OF INSERT ON nosuch BEGIN SELECT 1; END;
+}
+expect error {
+    ^no such table: main\.nosuch$
+}
+
+test instead-of-trigger-on-system-table-is-refused {
+    CREATE TRIGGER tr INSTEAD OF INSERT ON sqlite_schema BEGIN SELECT 1; END;
+}
+expect error {
+    ^cannot create trigger on system table$
+}
+
+test instead-of-trigger-that-exists {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+    CREATE TRIGGER IF NOT EXISTS tr INSTEAD OF DELETE ON v BEGIN SELECT 2; END;
+    SELECT sql FROM sqlite_schema WHERE type = 'trigger';
+    CREATE TRIGGER tr INSTEAD OF DELETE ON v BEGIN SELECT 2; END;
+}
+expect error {
+    ^trigger tr already exists$
+}
+
+test temp-trigger-on-view-of-main {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TEMP TRIGGER tr INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+    SELECT 'main', count(*) FROM sqlite_schema WHERE type = 'trigger';
+    SELECT 'temp', type, name, tbl_name FROM sqlite_temp_schema;
+}
+expect {
+    main|0
+    temp|trigger|tr|v
+}
+
+# A trigger whose name has no qualifier goes into the database of its view.
+test trigger-on-temp-view-goes-into-temp {
+    CREATE TEMP VIEW tv AS SELECT 1 AS x;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON tv BEGIN SELECT 1; END;
+    SELECT 'main', count(*) FROM sqlite_schema WHERE type = 'trigger';
+    SELECT 'temp', type, name, tbl_name FROM sqlite_temp_schema ORDER BY name;
+}
+expect {
+    main|0
+    temp|trigger|tr|tv
+    temp|view|tv|tv
+}
+
+test drop-view-drops-its-triggers {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE VIEW w AS SELECT a FROM t;
+    CREATE TRIGGER v_ins INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+    CREATE TRIGGER v_del INSTEAD OF DELETE ON v BEGIN SELECT 1; END;
+    CREATE TRIGGER w_ins INSTEAD OF INSERT ON w BEGIN SELECT 1; END;
+    CREATE TEMP TRIGGER v_tmp INSTEAD OF UPDATE ON v BEGIN SELECT 1; END;
+    DROP VIEW v;
+    SELECT 'main', type, name, tbl_name FROM sqlite_schema ORDER BY name;
+    SELECT 'temp', count(*) FROM sqlite_temp_schema;
+}
+expect {
+    main|table|t|t
+    main|view|w|w
+    main|trigger|w_ins|w
+    temp|0
+}
+
+# A TEMP trigger on main.v stays when DROP VIEW drops a TEMP view with the
+# same name.
+test drop-temp-view-keeps-temp-trigger-on-main-view {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TEMP TRIGGER tr INSTEAD OF INSERT ON main.v BEGIN SELECT 1; END;
+    CREATE TEMP VIEW v AS SELECT 2 AS a;
+    CREATE TRIGGER tr2 INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+    DROP VIEW temp.v;
+    SELECT type, name, tbl_name FROM sqlite_temp_schema ORDER BY name;
+}
+expect {
+    trigger|tr|v
+}
+
+test drop-view-rollback-keeps-triggers {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TRIGGER v_ins INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+    CREATE TEMP TRIGGER v_tmp INSTEAD OF DELETE ON v BEGIN SELECT 1; END;
+    BEGIN;
+    DROP VIEW v;
+    SELECT 'dropped', count(*) FROM sqlite_schema WHERE type = 'trigger';
+    ROLLBACK;
+    SELECT 'main', type, name FROM sqlite_schema WHERE type = 'trigger';
+    SELECT 'temp', type, name FROM sqlite_temp_schema;
+}
+expect {
+    dropped|0
+    main|trigger|v_ins
+    temp|trigger|v_tmp
+}
+
+# A new view with the name of a dropped one has no trigger.
+test drop-view-then-create-view-has-no-trigger {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+    DROP VIEW v;
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN SELECT 2; END;
+    SELECT name, sql FROM sqlite_schema WHERE type = 'trigger';
+}
+expect {
+    tr|CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN SELECT 2; END
+}
+
+@skip-if mvcc "attach is not supported for mvcc"
+test instead-of-triggers-on-view-of-attached-database {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t(a);
+    CREATE VIEW aux.v AS SELECT a FROM t;
+    CREATE TRIGGER aux.tr1 INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+    CREATE TRIGGER aux.tr2 INSTEAD OF DELETE ON aux.v BEGIN SELECT 1; END;
+    CREATE TEMP TRIGGER tr3 INSTEAD OF UPDATE ON aux.v BEGIN SELECT 1; END;
+    SELECT 'aux', type, name, tbl_name FROM aux.sqlite_schema ORDER BY name;
+    SELECT 'temp', type, name, tbl_name FROM sqlite_temp_schema ORDER BY name;
+    DROP VIEW aux.v;
+    SELECT 'aux', type, name, tbl_name FROM aux.sqlite_schema ORDER BY name;
+    SELECT 'temp', count(*) FROM sqlite_temp_schema;
+}
+expect {
+    aux|table|t|t
+    aux|trigger|tr1|v
+    aux|trigger|tr2|v
+    aux|view|v|v
+    temp|trigger|tr3|v
+    aux|table|t|t
+    temp|0
+}
+
+@skip-if mvcc "attach is not supported for mvcc"
+test instead-of-trigger-in-main-on-view-of-attached-database {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t(a);
+    CREATE VIEW aux.v AS SELECT a FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON aux.v BEGIN SELECT 1; END;
+}
+expect error {
+    ^trigger tr cannot reference objects in database aux$
+}
