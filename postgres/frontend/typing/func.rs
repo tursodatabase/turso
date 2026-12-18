@@ -3,7 +3,7 @@
 //! Port of parse_func.c and parse_agg.c: picks the pg_proc row of a call from its argument
 //! types, and builds the node that runs it.
 
-use turso_ast::typed::{CallKind, CallTarget, ChosenCall};
+use turso_ast::typed::{CallKind, CallResolution, CallTarget};
 use turso_ast::{
     self as ast, CoercionForm, CollationId, Distinctness, Expr, FunctionId, SortOrder, TypeId,
     Typed, ValueType,
@@ -499,7 +499,7 @@ impl Parse<'_> {
     /// Port of `transformFuncCall` for a call whose arguments are typed.
     /// Aggregate, window and set-returning calls keep the call node, because the binder
     /// writes their node. Collations are set later by `assign_expr_collations`.
-    pub(super) fn transform_func_call(&mut self, node: &mut Expr) -> Result<ChosenCall> {
+    pub(super) fn transform_func_call(&mut self, node: &mut Expr) -> Result<CallResolution> {
         let (
             name,
             distinctness,
@@ -577,7 +577,7 @@ impl Parse<'_> {
                     collation: CollationId::NONE,
                 };
                 *node = expr;
-                return Ok(ChosenCall {
+                return Ok(CallResolution {
                     target: CallTarget::Cast(TypeId(target)),
                     kind: CallKind::Scalar,
                     result,
@@ -592,7 +592,7 @@ impl Parse<'_> {
             } => (funcid, kind, rettype, fargs),
         };
         let result = dialect_type(rettype, -1);
-        let chosen = ChosenCall {
+        let chosen = CallResolution {
             target: CallTarget::Function(FunctionId(funcid)),
             kind,
             result: ValueType {

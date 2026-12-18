@@ -3,7 +3,7 @@
 //! Port of `addRangeTableEntryForFunction`: the columns of a function call in FROM.
 
 use turso_ast::{
-    BoundTypes, CollationId, ColumnConstraint, DialectType, Expr, TableCallColumns, Typed,
+    CollationId, ColumnConstraint, ColumnTypes, DialectType, Expr, TableCallColumns, Typed,
     ValueType,
 };
 use turso_pg_catalog::errcodes;
@@ -38,7 +38,7 @@ impl StatementTyper {
         name: &str,
         alias: Option<&str>,
         columns: Option<&TableCallColumns>,
-        context: &dyn BoundTypes,
+        context: &dyn ColumnTypes,
     ) -> Result<(String, Vec<(String, ValueType)>)> {
         let Some(Typed::Func { function, .. }) = as_typed(call) else {
             unreachable!("a function in FROM is the node of a call");
