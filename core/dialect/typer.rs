@@ -95,16 +95,6 @@ pub trait DialectTyper {
         rhs: (&ast::Expr, ast::ValueType),
     ) -> Result<Option<HashKeys>>;
 
-    /// The operator of `family` for `strategy` on these two types.
-    /// The planner needs it to write a comparison that it derives.
-    fn family_operator(
-        &self,
-        family: OperatorFamily,
-        left: ast::TypeId,
-        right: ast::TypeId,
-        strategy: Strategy,
-    ) -> Option<ast::OperatorId>;
-
     /// How a foreign key compares a child column with its parent column.
     /// Example: an int4 column that references an int8 key is compared with `int8 = int4`.
     fn foreign_key_comparison(
