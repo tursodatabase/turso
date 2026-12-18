@@ -267,6 +267,51 @@ fn error_in_instead_of_trigger_keeps_the_rows_that_sqlite_keeps() {
     );
 }
 
+/// SQLite codes RETURNING as a trigger of the statement, and only its
+/// expressions that can fail, such as a function call, make the statement
+/// able to abort. So RETURNING alone does not make a write on a view undo
+/// the rows that its triggers wrote before an error. With OR ABORT or no
+/// conflict clause, the constraints of the table that the trigger writes
+/// can abort.
+#[test]
+fn returning_of_a_view_write_keeps_the_rows_that_sqlite_keeps() {
+    assert_same_as_sqlite(
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b BLOB NOT NULL UNIQUE, c REAL);
+         CREATE TABLE log(x);
+         CREATE TABLE st(x INTEGER) STRICT;
+         CREATE VIEW v(a, b) AS SELECT a, b FROM t;
+         CREATE TRIGGER ti INSTEAD OF INSERT ON v BEGIN
+             INSERT INTO t(a, b) VALUES (new.a, new.b);
+             INSERT INTO t(a, b, c) VALUES (new.b, new.b, new.b);
+         END;
+         CREATE TRIGGER tu INSTEAD OF UPDATE ON v BEGIN
+             INSERT INTO log VALUES (new.a);
+             INSERT INTO st VALUES (new.b);
+         END;
+         CREATE TRIGGER td INSTEAD OF DELETE ON v BEGIN
+             INSERT INTO log VALUES (old.a);
+             INSERT INTO st VALUES (old.b);
+         END",
+        &[
+            "BEGIN",
+            "INSERT OR ROLLBACK INTO v VALUES (1, 'b1') RETURNING 1",
+            "INSERT OR FAIL INTO v VALUES (2, 'b2') RETURNING a, b",
+            "INSERT OR IGNORE INTO v VALUES (3, 'b3') RETURNING 1",
+            "UPDATE v SET b = b WHERE a = 1 RETURNING a",
+            "DELETE FROM v WHERE a = 2 RETURNING a",
+            "INSERT OR ABORT INTO v VALUES (4, 'b4') RETURNING 1",
+            "INSERT INTO v VALUES (5, 'b5') RETURNING 1",
+            // A function call can abort, so the statement undoes its rows.
+            "INSERT OR ROLLBACK INTO v VALUES (6, 'b6') RETURNING abs(1)",
+            "COMMIT",
+        ],
+        &[
+            "SELECT a, b FROM t ORDER BY a",
+            "SELECT x FROM log ORDER BY rowid",
+        ],
+    );
+}
+
 /// A database file that SQLite wrote with INSTEAD OF triggers opens, and the
 /// triggers fire.
 #[test]
