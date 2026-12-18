@@ -58,12 +58,12 @@ pub struct CursorKey {
     /// because it might be ambiguous, e.g. this silly example:
     /// `SELECT * FROM t WHERE EXISTS (SELECT * from t)` <-- two different cursors, which 't' should we use as key?
     ///  TableInternalIds are unique within a program, since there is one id per table reference.
-    pub table_reference_id: TableInternalId,
+    table_reference_id: TableInternalId,
     /// The index, in case of an index cursor.
     /// The table reference and index identify one logical index read.
     pub index: Option<Arc<Index>>,
     /// Whether this cursor is an special case build cursor.
-    pub is_build: bool,
+    is_build: bool,
 }
 
 impl CursorKey {
@@ -85,7 +85,7 @@ impl CursorKey {
 
     /// Create a cursor key for hash join build operations.
     /// This creates a separate cursor from the regular table cursor.
-    pub fn hash_build(table_reference_id: TableInternalId) -> Self {
+    pub(crate) fn hash_build(table_reference_id: TableInternalId) -> Self {
         Self {
             table_reference_id,
             index: None,
@@ -93,7 +93,7 @@ impl CursorKey {
         }
     }
 
-    pub fn equals(&self, other: &CursorKey) -> bool {
+    fn equals(&self, other: &CursorKey) -> bool {
         if self.table_reference_id != other.table_reference_id {
             return false;
         }
@@ -110,7 +110,7 @@ impl CursorKey {
 
 /// Context for resolving `Expr::Column` that has a `TableInternalId::SELF_TABLE` placeholder.
 #[derive(Clone)]
-pub enum SelfTableContext {
+pub(crate) enum SelfTableContext {
     ForSelect {
         table_ref_id: TableInternalId,
         referenced_tables: TableReferences,
@@ -152,7 +152,7 @@ pub enum DmlRowForm {
 impl DmlRowForm {
     /// Whether column `col_idx` holds the value ENCODE stored rather than the
     /// user's value.
-    pub fn holds_stored_value(&self, col_idx: usize) -> bool {
+    fn holds_stored_value(&self, col_idx: usize) -> bool {
         match self {
             DmlRowForm::UserFacing => false,
             DmlRowForm::Stored => true,
@@ -189,7 +189,7 @@ impl DmlColumnContext {
         }
     }
 
-    pub fn from_column_reg_mapping<'a>(
+    pub(crate) fn from_column_reg_mapping<'a>(
         pairs: impl Iterator<Item = (&'a Column, usize)>,
         rowid_reg: Option<usize>,
         form: DmlRowForm,
@@ -213,7 +213,7 @@ impl DmlColumnContext {
     }
 
     /// The same registers after a step such as ENCODE changed their form.
-    pub fn with_form(&self, form: DmlRowForm) -> Self {
+    pub(crate) fn with_form(&self, form: DmlRowForm) -> Self {
         Self {
             form,
             ..self.clone()
@@ -224,11 +224,11 @@ impl DmlColumnContext {
     /// stored rather than the user's value. A virtual generated column
     /// follows the row's form like any other column: in a row of stored
     /// values, its expression's value is ENCODEd too.
-    pub fn holds_stored_value(&self, col_idx: usize) -> bool {
+    pub(crate) fn holds_stored_value(&self, col_idx: usize) -> bool {
         self.rowid_alias_col != Some(col_idx) && self.form.holds_stored_value(col_idx)
     }
 
-    pub fn to_column_reg(&self, col_idx: usize) -> usize {
+    pub(crate) fn to_column_reg(&self, col_idx: usize) -> usize {
         match &self.registers {
             DmlColumnRegisters::Layout {
                 base_reg,
@@ -246,7 +246,7 @@ impl DmlColumnContext {
     }
 
     /// The register of the row's rowid, when the statement gave one.
-    pub fn rowid_reg(&self) -> Option<usize> {
+    pub(crate) fn rowid_reg(&self) -> Option<usize> {
         match &self.registers {
             DmlColumnRegisters::Layout { rowid_reg, .. } => Some(*rowid_reg),
             DmlColumnRegisters::Indexed { rowid_reg, .. } => *rowid_reg,
@@ -296,7 +296,7 @@ pub struct ProgramBuilder {
     /// so that they get evaluated only once at the start of the program.
     /// The list keeps four spans inline: a statement with a few parameters or
     /// literals, such as a one-row INSERT, then needs no allocation for it.
-    pub constant_spans: smallvec::SmallVec<[(usize, usize); 4]>,
+    constant_spans: smallvec::SmallVec<[(usize, usize); 4]>,
     /// Constant expressions that `resolve_expr` moved to the init section, with
     /// the register that holds the value of each. An equal constant reads that
     /// register instead of loading the value again, as SQLite's
@@ -331,24 +331,24 @@ pub struct ProgramBuilder {
     max_label_anchor: Option<InsnReference>,
     explain: ExplainInfo,
     pub parameters: Parameters,
-    pub result_columns: Vec<ResultSetColumn>,
+    pub(crate) result_columns: Vec<ResultSetColumn>,
     /// What `Statement::get_column_type_info` reports for each result column. Only
     /// filled in when custom types are enabled.
-    pub result_column_types: Vec<Option<crate::statement::ColumnTypeInfo>>,
+    pub(crate) result_column_types: Vec<Option<crate::statement::ColumnTypeInfo>>,
     /// The result columns of each SELECT of a compound query, which give the type of each column
     /// together. Empty for a query that is not compound.
-    pub result_column_branches: Vec<Vec<ResultSetColumn>>,
+    pub(crate) result_column_branches: Vec<Vec<ResultSetColumn>>,
     /// For each result column that is an array, how ResultRow writes it as text. Empty when no
     /// column is an array.
-    pub result_array_decode: Vec<Option<Option<crate::types::TextOutput>>>,
+    pub(crate) result_array_decode: Vec<Option<Option<crate::types::TextOutput>>>,
     /// Bytecode instructions emitted so far.
-    pub insns: Vec<Insn>,
+    pub(crate) insns: Vec<Insn>,
     /// Registry of materialized CTEs, keyed by cte_id.
     /// Used to share materialized data across multiple CTE references via OpenDup.
     materialized_ctes: HashMap<usize, MaterializedCteInfo>,
     /// If this ProgramBuilder is building trigger subprogram, a ref to the trigger is stored here.
-    pub trigger: Option<Arc<Trigger>>,
-    pub table_reference_counter: TableRefIdCounter,
+    pub(crate) trigger: Option<Arc<Trigger>>,
+    pub(crate) table_reference_counter: TableRefIdCounter,
     capture_data_changes_info: Option<CaptureDataChangesInfo>,
     /// Whether the main database uses MVCC journal mode, set once at translation time from the connection.
     mvcc_enabled: bool,
@@ -372,7 +372,7 @@ pub struct ProgramBuilder {
     /// Maps identifier names to registers for custom type encode expressions.
     /// When set, `Expr::Id("value")` resolves to the register holding the input value,
     /// and type parameter names resolve to registers holding their concrete values.
-    pub id_register_overrides: HashMap<String, usize>,
+    pub(crate) id_register_overrides: HashMap<String, usize>,
     /// Hash join build signatures keyed by hash table id.
     hash_build_signatures: HashMap<usize, HashBuildSignature>,
     /// Hash tables to keep open across subplans (e.g. materialization).
@@ -394,17 +394,17 @@ pub struct ProgramBuilder {
     next_free_cursor_id: usize,
     free_cursor_ids: Vec<usize>,
     next_hash_table_id: usize,
-    pub table_references: TableReferences,
+    pub(crate) table_references: TableReferences,
     /// Current parsing nesting level
     nested_level: usize,
     init_label: BranchOffset,
     start_offset: BranchOffset,
     pub(crate) reg_result_cols_start: Option<usize>,
-    pub resolve_type: ResolveType,
+    pub(crate) resolve_type: ResolveType,
     /// When set, all triggers fired from this program should use this conflict resolution.
     /// This is used in UPSERT DO UPDATE context to ensure nested trigger's OR IGNORE/REPLACE
     /// clauses don't suppress errors.
-    pub trigger_conflict_override: Option<ResolveType>,
+    pub(crate) trigger_conflict_override: Option<ResolveType>,
     /// Counter for CTE identity tracking. Each CTE definition gets a unique ID
     /// so that multiple references to the same CTE can share materialized data.
     pub(crate) next_cte_id: usize,
@@ -482,11 +482,11 @@ impl ProgramBuilderFlags {
     }
 
     #[inline]
-    pub const fn rollback(self) -> bool {
+    const fn rollback(self) -> bool {
         self.get(Self::ROLLBACK)
     }
     #[inline]
-    pub const fn set_rollback(&mut self, v: bool) {
+    const fn set_rollback(&mut self, v: bool) {
         self.set(Self::ROLLBACK, v)
     }
 
@@ -496,11 +496,11 @@ impl ProgramBuilderFlags {
     /// required for proper cleanup on abort. If only one row can be modified, then journaling is not
     /// necessary because on abort there is nothing to clean up.
     /// Defaults to true for safety; specific translate paths (e.g., single-row INSERT) set false.
-    pub const fn is_multi_write(self) -> bool {
+    const fn is_multi_write(self) -> bool {
         self.get(Self::IS_MULTI_WRITE)
     }
     #[inline]
-    pub const fn set_is_multi_write(&mut self, v: bool) {
+    const fn set_is_multi_write(&mut self, v: bool) {
         self.set(Self::IS_MULTI_WRITE, v)
     }
 
@@ -508,11 +508,11 @@ impl ProgramBuilderFlags {
     /// Mirrors SQLite's mayAbort: true if the statement may throw an ABORT exception.
     /// This flag is used in combination with is_multi_write to determine if statement subjournaling is required.
     /// Defaults to true for safety; specific translate paths (e.g., INSERT with no constraints) set false.
-    pub const fn may_abort(self) -> bool {
+    const fn may_abort(self) -> bool {
         self.get(Self::MAY_ABORT)
     }
     #[inline]
-    pub const fn set_may_abort(&mut self, v: bool) {
+    const fn set_may_abort(&mut self, v: bool) {
         self.set(Self::MAY_ABORT, v)
     }
 
@@ -520,22 +520,22 @@ impl ProgramBuilderFlags {
     /// True until the builder emits an opcode that may directly modify persistent
     /// database contents, mirroring sqlite3_stmt_readonly() classification over
     /// compiled bytecode.
-    pub const fn readonly(self) -> bool {
+    const fn readonly(self) -> bool {
         self.get(Self::READONLY)
     }
     #[inline]
-    pub const fn set_readonly(&mut self, v: bool) {
+    const fn set_readonly(&mut self, v: bool) {
         self.set(Self::READONLY, v)
     }
 
     #[inline]
     /// Whether the builder emitted an opcode that reads or writes a database
     /// file, mirroring SQLite's `Vdbe.bIsReader`.
-    pub const fn reads_database_file(self) -> bool {
+    const fn reads_database_file(self) -> bool {
         self.get(Self::READS_DATABASE_FILE)
     }
     #[inline]
-    pub const fn set_reads_database_file(&mut self, v: bool) {
+    const fn set_reads_database_file(&mut self, v: bool) {
         self.set(Self::READS_DATABASE_FILE, v)
     }
 
@@ -568,22 +568,22 @@ impl ProgramBuilderFlags {
 
     #[inline]
     /// Whether this is a subprogram (trigger or FK action). Subprograms skip Transaction instructions.
-    pub const fn is_subprogram(self) -> bool {
+    pub(crate) const fn is_subprogram(self) -> bool {
         self.get(Self::IS_SUBPROGRAM)
     }
     #[inline]
-    pub const fn set_is_subprogram(&mut self, v: bool) {
+    const fn set_is_subprogram(&mut self, v: bool) {
         self.set(Self::IS_SUBPROGRAM, v)
     }
 
     #[inline]
     /// Whether the resolve_type was explicitly set from a statement-level OR clause.
     /// When false, per-constraint ON CONFLICT clauses from CREATE TABLE should be used.
-    pub fn has_statement_conflict(self) -> bool {
+    pub(crate) fn has_statement_conflict(self) -> bool {
         self.get(Self::HAS_STATEMENT_CONFLICT)
     }
     #[inline]
-    pub fn set_has_statement_conflict(&mut self, v: bool) {
+    pub(crate) fn set_has_statement_conflict(&mut self, v: bool) {
         self.set(Self::HAS_STATEMENT_CONFLICT, v)
     }
 
@@ -591,11 +591,11 @@ impl ProgramBuilderFlags {
     /// When set, an array result stays a record blob instead of becoming
     /// display text. Engine-internal statements (e.g. VACUUM's table copy)
     /// write these values back to storage as they are.
-    pub const fn reads_stored_values(self) -> bool {
+    pub(crate) const fn reads_stored_values(self) -> bool {
         self.get(Self::READS_STORED_VALUES)
     }
     #[inline]
-    pub const fn set_reads_stored_values(&mut self, v: bool) {
+    pub(crate) const fn set_reads_stored_values(&mut self, v: bool) {
         self.set(Self::READS_STORED_VALUES, v)
     }
 
@@ -603,11 +603,11 @@ impl ProgramBuilderFlags {
     /// When set, the errors of the statement's constraints do not show the
     /// values of the row that broke them. Set for a statement that writes a
     /// table for a role that may not read it.
-    pub const fn hides_constraint_values(self) -> bool {
+    const fn hides_constraint_values(self) -> bool {
         self.get(Self::HIDES_CONSTRAINT_VALUES)
     }
     #[inline]
-    pub const fn set_hides_constraint_values(&mut self, v: bool) {
+    pub(crate) const fn set_hides_constraint_values(&mut self, v: bool) {
         self.set(Self::HIDES_CONSTRAINT_VALUES, v)
     }
 
@@ -616,11 +616,11 @@ impl ProgramBuilderFlags {
     /// that a table already has. ALTER TABLE ADD CONSTRAINT, CREATE INDEX and
     /// REINDEX do this. Such a statement writes no new row, so a row that
     /// breaks a constraint was in the table before the statement.
-    pub const fn checks_existing_rows(self) -> bool {
+    const fn checks_existing_rows(self) -> bool {
         self.get(Self::CHECKS_EXISTING_ROWS)
     }
     #[inline]
-    pub const fn set_checks_existing_rows(&mut self, v: bool) {
+    pub(crate) const fn set_checks_existing_rows(&mut self, v: bool) {
         self.set(Self::CHECKS_EXISTING_ROWS, v)
     }
 
@@ -629,11 +629,11 @@ impl ProgramBuilderFlags {
     /// are already stored values, so they are written without ENCODE. Set
     /// for statements that copy rows, such as VACUUM's table copy and an
     /// ON UPDATE CASCADE action.
-    pub const fn writes_stored_values(self) -> bool {
+    pub(crate) const fn writes_stored_values(self) -> bool {
         self.get(Self::WRITES_STORED_VALUES)
     }
     #[inline]
-    pub const fn set_writes_stored_values(&mut self, v: bool) {
+    pub(crate) const fn set_writes_stored_values(&mut self, v: bool) {
         self.set(Self::WRITES_STORED_VALUES, v)
     }
 
@@ -641,22 +641,22 @@ impl ProgramBuilderFlags {
     /// When true, the next `emit_column` call will not bake the default value
     /// into the Column instruction. Used for custom type columns where the default
     /// needs to be encoded before use.
-    pub const fn suppress_column_default(self) -> bool {
+    const fn suppress_column_default(self) -> bool {
         self.get(Self::SUPPRESS_COLUMN_DEFAULT)
     }
     #[inline]
-    pub const fn set_suppress_column_default(&mut self, v: bool) {
+    pub(crate) const fn set_suppress_column_default(&mut self, v: bool) {
         self.set(Self::SUPPRESS_COLUMN_DEFAULT, v)
     }
 
     /// Whether expression translation must ignore selected expression indexes.
-    pub const fn skip_expression_index_values(self) -> bool {
+    pub(crate) const fn skip_expression_index_values(self) -> bool {
         self.get(Self::SKIP_EXPRESSION_INDEX_VALUES)
     }
 
     /// Set this while an `IfNullRow` fallback computes the original expression,
     /// as SQLite clears `pIdxEpr`, so the same index match does not recur.
-    pub const fn set_skip_expression_index_values(&mut self, value: bool) {
+    pub(crate) const fn set_skip_expression_index_values(&mut self, value: bool) {
         self.set(Self::SKIP_EXPRESSION_INDEX_VALUES, value)
     }
 }
@@ -664,7 +664,7 @@ impl ProgramBuilderFlags {
 /// Whether a program can read the indexes of a table while the DELETE that
 /// DROP TABLE runs deletes the rows of the table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DroppedTableIndexes {
+pub(crate) enum DroppedTableIndexes {
     /// A program can read the indexes, so the DELETE writes them.
     MayBeRead,
     /// No program reads the indexes before DROP TABLE destroys them, so the
@@ -675,17 +675,17 @@ pub enum DroppedTableIndexes {
 #[derive(Debug, Clone, PartialEq, Eq)]
 /// Signature of a hash build to allow reuse when inputs are unchanged.
 /// TODO: this is very heavy... we might consider hashing instead of storing full data.
-pub struct HashBuildSignature {
+pub(crate) struct HashBuildSignature {
     /// WHERE term indices used as hash join keys.
-    pub join_key_indices: Vec<usize>,
+    pub(crate) join_key_indices: Vec<usize>,
     /// Build-table columns stored as payload.
-    pub payload_refs: Vec<MaterializedColumnRef>,
+    pub(crate) payload_refs: Vec<MaterializedColumnRef>,
     /// Affinity string applied to join keys.
-    pub key_affinities: String,
+    pub(crate) key_affinities: String,
     /// Whether a bloom filter is enabled for this build.
-    pub use_bloom_filter: bool,
+    pub(crate) use_bloom_filter: bool,
     /// Rowid input cursor when the build side is materialized.
-    pub materialized_input_cursor: Option<CursorID>,
+    pub(crate) materialized_input_cursor: Option<CursorID>,
 }
 
 /// Information about a materialized CTE, used for sharing data across multiple references.
@@ -696,18 +696,18 @@ pub struct MaterializedCteInfo {
     /// The table definition, needed for allocating dup cursors with the same CursorType.
     pub table: Arc<BTreeTable>,
     /// Number of result columns.
-    pub num_columns: usize,
+    pub(crate) num_columns: usize,
     /// Subroutine that fills the table the first time it runs. A later reference
     /// calls it before `OpenDup`, because the first reference can be on a path
     /// that never runs. A CTE that reads an outer row is never shared, so each of
     /// its references fills its own table.
-    pub fill_subroutine: Subroutine,
+    pub(crate) fill_subroutine: Subroutine,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct Subroutine {
     pub label: BranchOffset,
-    pub return_reg: usize,
+    pub(crate) return_reg: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -736,7 +736,7 @@ impl CursorType {
         matches!(self, CursorType::BTreeIndex(_))
     }
 
-    pub fn get_explain_description(&self) -> String {
+    pub(super) fn get_explain_description(&self) -> String {
         let out = match self {
             CursorType::BTreeTable(btree_table) => {
                 let mut col_count = btree_table.columns().len();
@@ -814,8 +814,8 @@ impl QueryMode {
 
 pub struct ProgramBuilderOpts {
     pub num_cursors: usize,
-    pub approx_num_insns: usize,
-    pub approx_num_labels: usize,
+    pub(crate) approx_num_insns: usize,
+    pub(crate) approx_num_labels: usize,
 }
 
 impl ProgramBuilderOpts {
@@ -847,7 +847,7 @@ macro_rules! emit_explain {
 impl ProgramBuilder {
     /// Run a nested emission scope without leaking its result-column register base
     /// into the surrounding builder state.
-    pub fn with_scoped_result_cols_start<T>(
+    pub(crate) fn with_scoped_result_cols_start<T>(
         &mut self,
         f: impl FnOnce(&mut Self) -> crate::Result<T>,
     ) -> crate::Result<T> {
@@ -881,7 +881,7 @@ impl ProgramBuilder {
     ///
     /// `subprogram_depth` is the nesting level of the trigger program: one more
     /// than the level of the program that fires the trigger.
-    pub fn new_for_trigger(
+    pub(crate) fn new_for_trigger(
         query_mode: QueryMode,
         ident_rules: &'static dyn crate::schema::ident::IdentRules,
         capture_data_changes_info: Option<CaptureDataChangesInfo>,
@@ -912,7 +912,7 @@ impl ProgramBuilder {
     /// `subprogram_depth` is the nesting level of the subprogram: one more than the
     /// level of the program that executes it, or 0 for a program that no other
     /// program executes.
-    pub fn new_for_subprogram(
+    pub(crate) fn new_for_subprogram(
         query_mode: QueryMode,
         ident_rules: &'static dyn crate::schema::ident::IdentRules,
         capture_data_changes_info: Option<CaptureDataChangesInfo>,
@@ -1001,13 +1001,13 @@ impl ProgramBuilder {
         }
     }
 
-    pub const fn next_subquery_eqp_id(&mut self) -> usize {
+    pub(crate) const fn next_subquery_eqp_id(&mut self) -> usize {
         let id = self.next_subquery_eqp_id;
         self.next_subquery_eqp_id += 1;
         id
     }
 
-    pub const fn alloc_hash_table_id(&mut self) -> usize {
+    pub(crate) const fn alloc_hash_table_id(&mut self) -> usize {
         let id = self.next_hash_table_id;
         self.next_hash_table_id = self
             .next_hash_table_id
@@ -1027,12 +1027,12 @@ impl ProgramBuilder {
 
     /// Check if a CTE has already been materialized.
     /// Returns the materialization info if the CTE cursor can be shared via OpenDup.
-    pub fn get_materialized_cte(&self, cte_id: usize) -> Option<&MaterializedCteInfo> {
+    pub(crate) fn get_materialized_cte(&self, cte_id: usize) -> Option<&MaterializedCteInfo> {
         self.materialized_ctes.get(&cte_id)
     }
 
     /// Register a materialized CTE so that subsequent references can share it via OpenDup.
-    pub fn register_materialized_cte(&mut self, cte_id: usize, info: MaterializedCteInfo) {
+    pub(crate) fn register_materialized_cte(&mut self, cte_id: usize, info: MaterializedCteInfo) {
         self.materialized_ctes.insert(cte_id, info);
     }
 
@@ -1062,7 +1062,7 @@ impl ProgramBuilder {
         result
     }
 
-    pub const fn set_resolve_type(&mut self, resolve_type: ResolveType) {
+    pub(crate) const fn set_resolve_type(&mut self, resolve_type: ResolveType) {
         self.resolve_type = resolve_type;
     }
 
@@ -1074,7 +1074,7 @@ impl ProgramBuilder {
     /// A trigger fired with an ABORT override (by an UPSERT's DO UPDATE, or
     /// by an explicit OR ABORT) carries ABORT too, or under DO UPDATE the
     /// error would take the outer statement's OR clause.
-    pub fn constraint_halt_on_error(&self, effective: ResolveType) -> Option<ResolveType> {
+    pub(crate) fn constraint_halt_on_error(&self, effective: ResolveType) -> Option<ResolveType> {
         if self.flags.has_statement_conflict() && self.trigger.is_none() {
             return None;
         }
@@ -1089,27 +1089,27 @@ impl ProgramBuilder {
 
     /// Set the trigger conflict override. When set, all triggers fired from this program
     /// should use this conflict resolution instead of their own OR clauses.
-    pub const fn set_trigger_conflict_override(&mut self, resolve_type: ResolveType) {
+    pub(crate) const fn set_trigger_conflict_override(&mut self, resolve_type: ResolveType) {
         self.trigger_conflict_override = Some(resolve_type);
     }
 
     /// Returns true if the given hash table id should be kept open across subplans.
-    pub fn should_keep_hash_table_open(&self, hash_table_id: usize) -> bool {
+    pub(crate) fn should_keep_hash_table_open(&self, hash_table_id: usize) -> bool {
         self.hash_tables_to_keep_open.get(hash_table_id)
     }
 
     /// Set the set of hash tables to keep open across subplans.
-    pub fn set_hash_tables_to_keep_open(&mut self, tables: &BitSet) {
+    pub(crate) fn set_hash_tables_to_keep_open(&mut self, tables: &BitSet) {
         self.hash_tables_to_keep_open.clone_from(tables);
     }
 
     /// Reset the set of hash tables to keep open.
-    pub fn clear_hash_tables_to_keep_open(&mut self) {
+    pub(crate) fn clear_hash_tables_to_keep_open(&mut self) {
         self.hash_tables_to_keep_open = BitSet::default();
     }
 
     /// Returns true if the given hash build signature matches the recorded one for the given hash table id.
-    pub fn hash_build_signature_matches(
+    pub(crate) fn hash_build_signature_matches(
         &self,
         hash_table_id: usize,
         signature: &HashBuildSignature,
@@ -1120,12 +1120,12 @@ impl ProgramBuilder {
     }
 
     /// Returns true if there is a recorded hash build signature for the given hash table id.
-    pub fn has_hash_build_signature(&self, hash_table_id: usize) -> bool {
+    pub(crate) fn has_hash_build_signature(&self, hash_table_id: usize) -> bool {
         self.hash_build_signatures.contains_key(&hash_table_id)
     }
 
     /// Insert or update the hash build signature for the given hash table id.
-    pub fn record_hash_build_signature(
+    pub(crate) fn record_hash_build_signature(
         &mut self,
         hash_table_id: usize,
         signature: HashBuildSignature,
@@ -1134,30 +1134,34 @@ impl ProgramBuilder {
     }
 
     /// Clear the hash build signature for the given hash table id.
-    pub fn clear_hash_build_signature(&mut self, hash_table_id: usize) {
+    pub(crate) fn clear_hash_build_signature(&mut self, hash_table_id: usize) {
         self.hash_build_signatures.remove(&hash_table_id);
     }
 
     /// Store the result_columns_start_reg for a FROM clause subquery by its internal_id.
     /// Used so nested subqueries can access columns from outer query subqueries.
-    pub fn set_subquery_result_reg(&mut self, internal_id: TableInternalId, result_reg: usize) {
+    pub(crate) fn set_subquery_result_reg(
+        &mut self,
+        internal_id: TableInternalId,
+        result_reg: usize,
+    ) {
         self.subquery_result_regs.insert(internal_id, result_reg);
     }
 
     /// Look up the result_columns_start_reg for a FROM clause subquery by its internal_id.
     /// Returns None if the subquery hasn't been emitted yet.
-    pub fn get_subquery_result_reg(&self, internal_id: TableInternalId) -> Option<usize> {
+    pub(crate) fn get_subquery_result_reg(&self, internal_id: TableInternalId) -> Option<usize> {
         self.subquery_result_regs.get(&internal_id).copied()
     }
 
     /// Mark that this statement may modify/insert multiple rows (mirrors SQLite's sqlite3MultiWrite).
     /// When false, statement journals are skipped since single-write statements are atomic.
-    pub const fn set_multi_write(&mut self, is_multi_write: bool) {
+    pub(crate) const fn set_multi_write(&mut self, is_multi_write: bool) {
         self.flags.set_is_multi_write(is_multi_write);
     }
 
     /// Mark that this statement may throw an ABORT exception (mirrors SQLite's sqlite3MayAbort).
-    pub const fn set_may_abort(&mut self, may_abort: bool) {
+    pub(crate) const fn set_may_abort(&mut self, may_abort: bool) {
         self.flags.set_may_abort(may_abort);
     }
 
@@ -1168,7 +1172,7 @@ impl ProgramBuilder {
     /// that [`Self::mark_may_abort`] records. The taint is a separate
     /// monotonic bit (not folded into the flag) because the analysis assigns
     /// the flag mid-translation and would clobber it.
-    pub const fn may_abort(&self) -> bool {
+    pub(crate) const fn may_abort(&self) -> bool {
         self.flags.may_abort() || self.emitted_function_call || self.emitted_abort
     }
 
@@ -1179,11 +1183,11 @@ impl ProgramBuilder {
     /// [`Self::halt_may_abort`]). Mirrors the sqlite3MayAbort() calls that
     /// SQLite makes while it codes these, which set the flag on the top-level
     /// statement.
-    pub const fn mark_may_abort(&mut self) {
+    pub(crate) const fn mark_may_abort(&mut self) {
         self.emitted_abort = true;
     }
 
-    pub const fn capture_data_changes_info(&self) -> &Option<CaptureDataChangesInfo> {
+    pub(crate) const fn capture_data_changes_info(&self) -> &Option<CaptureDataChangesInfo> {
         &self.capture_data_changes_info
     }
 
@@ -1200,7 +1204,7 @@ impl ProgramBuilder {
     /// method emits a `Halt` with the error of SQLite instead of the program.
     /// Thus, as in SQLite, the error occurs only if the statement gets to that
     /// level.
-    pub fn nested_subprogram_depth(&mut self) -> Option<usize> {
+    pub(crate) fn nested_subprogram_depth(&mut self) -> Option<usize> {
         let depth = self.subprogram_depth + 1;
         if depth > crate::vdbe::MAX_TRIGGER_DEPTH {
             self.emit_halt_err(
@@ -1213,15 +1217,15 @@ impl ProgramBuilder {
     }
 
     /// Whether the main database uses MVCC journal mode. See `Self::mvcc_enabled`.
-    pub const fn is_mvcc_enabled(&self) -> bool {
+    pub(crate) const fn is_mvcc_enabled(&self) -> bool {
         self.mvcc_enabled
     }
 
-    pub fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
+    pub(crate) fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
         self.ident_rules
     }
 
-    pub fn set_mvcc_enabled(&mut self, enabled: bool) {
+    pub(crate) fn set_mvcc_enabled(&mut self, enabled: bool) {
         self.mvcc_enabled = enabled;
     }
 
@@ -1229,7 +1233,7 @@ impl ProgramBuilder {
     /// subprogram (an `Insn::Program`). Used to tell whether a trigger or FK action fired
     /// during the statement, which may have captured a CDC row even when this program's own
     /// target table was not captured (e.g. a TEMP table).
-    pub fn has_emitted_program_call(&self) -> bool {
+    pub(crate) fn has_emitted_program_call(&self) -> bool {
         self.insns
             .iter()
             .any(|insn| matches!(insn, Insn::Program { .. }))
@@ -1252,7 +1256,7 @@ impl ProgramBuilder {
     /// Make room for at least `additional` more instructions. The capacity
     /// grows to a power of two, as repeated doubling of the `Vec` would make
     /// it, but the instructions are copied only once.
-    pub fn reserve_insns(&mut self, additional: usize) {
+    pub(crate) fn reserve_insns(&mut self, additional: usize) {
         let needed = self.insns.len() + additional;
         if needed > self.insns.capacity() {
             self.move_insns_to_capacity(needed.next_power_of_two());
@@ -1272,7 +1276,7 @@ impl ProgramBuilder {
 
     /// Start a new constant span. The next instruction to be emitted will be the first
     /// instruction in the span.
-    pub fn constant_span_start(&mut self) -> usize {
+    pub(crate) fn constant_span_start(&mut self) -> usize {
         let span = self.constant_spans.len();
         let start = self.insns.len();
         self.constant_spans.push((start, usize::MAX));
@@ -1281,7 +1285,7 @@ impl ProgramBuilder {
 
     /// End the current constant span. The last instruction that was emitted is the last
     /// instruction in the span.
-    pub fn constant_span_end(&mut self, span_idx: usize) {
+    pub(crate) fn constant_span_end(&mut self, span_idx: usize) {
         let span = &mut self.constant_spans[span_idx];
         if span.1 == usize::MAX {
             span.1 = self.insns.len().saturating_sub(1);
@@ -1291,7 +1295,7 @@ impl ProgramBuilder {
     /// End all constant spans that are currently open. This is used to handle edge cases
     /// where we think a parent expression is constant, but we decide during the evaluation
     /// of one of its children that it is not.
-    pub fn constant_span_end_all(&mut self) {
+    pub(crate) fn constant_span_end_all(&mut self) {
         for span in self.constant_spans.iter_mut() {
             if span.1 == usize::MAX {
                 span.1 = self.insns.len().saturating_sub(1);
@@ -1304,7 +1308,7 @@ impl ProgramBuilder {
     /// statement. Unlike a constant expression, they do not have to be
     /// constant: `random()` emitted here is called once and every row sees
     /// the same value. They must not read a cursor, because none is open yet.
-    pub fn emit_once_per_statement<T>(
+    pub(crate) fn emit_once_per_statement<T>(
         &mut self,
         emit: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
@@ -1348,21 +1352,21 @@ impl ProgramBuilder {
     }
 
     /// Check if there is a constant span that is currently open.
-    pub fn constant_span_is_open(&self) -> bool {
+    pub(crate) fn constant_span_is_open(&self) -> bool {
         self.constant_spans
             .last()
             .is_some_and(|(_, end)| *end == usize::MAX)
     }
 
     /// Get the index of the next constant span.
-    pub fn constant_spans_next_idx(&self) -> usize {
+    pub(crate) fn constant_spans_next_idx(&self) -> usize {
         self.constant_spans.len()
     }
 
     /// Starts code whose constant expressions stay where they are emitted,
     /// and returns the index of the next constant span. The code ends with
     /// [Self::constant_spans_invalidate_after] called with that index.
-    pub fn constants_in_place_start(&mut self) -> usize {
+    pub(crate) fn constants_in_place_start(&mut self) -> usize {
         self.constants_in_place_depth += 1;
         self.constant_spans.len()
     }
@@ -1370,14 +1374,14 @@ impl ProgramBuilder {
     /// Invalidate all constant spans after the given index. This is used when we want to
     /// be sure that constant optimization is never used for translating a given expression.
     /// See `crate::translate::expr::translate_expr_no_constant_opt()` for more details.
-    pub fn constant_spans_invalidate_after(&mut self, idx: usize) {
+    pub(crate) fn constant_spans_invalidate_after(&mut self, idx: usize) {
         self.constants_in_place_depth -= 1;
         self.constant_spans.truncate(idx);
     }
 
     /// Whether constant expressions stay where they are emitted, see
     /// [Self::constants_in_place_start].
-    pub const fn constants_in_place(&self) -> bool {
+    pub(crate) const fn constants_in_place(&self) -> bool {
         self.constants_in_place_depth > 0
     }
 
@@ -1392,7 +1396,7 @@ impl ProgramBuilder {
 
     /// The register of a constant equal to `expr` that
     /// [Self::add_reusable_constant] recorded.
-    pub fn reusable_constant_register(&self, expr: &ast::Expr) -> Option<usize> {
+    pub(crate) fn reusable_constant_register(&self, expr: &ast::Expr) -> Option<usize> {
         if !self.constants_are_reusable() {
             return None;
         }
@@ -1407,7 +1411,7 @@ impl ProgramBuilder {
     /// instruction load. It records nothing unless all of those instructions
     /// are in that span: only then do they move to the init section, which
     /// runs before any instruction that can read `reg`.
-    pub fn add_reusable_constant(&mut self, expr: &ast::Expr, reg: usize, span_idx: usize) {
+    pub(crate) fn add_reusable_constant(&mut self, expr: &ast::Expr, reg: usize, span_idx: usize) {
         if !self.constants_are_reusable() || self.constant_spans.len() != span_idx + 1 {
             return;
         }
@@ -1484,7 +1488,7 @@ impl ProgramBuilder {
         self.next_free_register
     }
 
-    pub fn alloc_registers_and_init_w_null(&mut self, amount: usize) -> usize {
+    pub(crate) fn alloc_registers_and_init_w_null(&mut self, amount: usize) -> usize {
         let reg = self.alloc_registers(amount);
         self.emit_insn(Insn::Null {
             dest: reg,
@@ -1497,7 +1501,11 @@ impl ProgramBuilder {
         reg
     }
 
-    pub fn alloc_cursor_id_keyed(&mut self, key: CursorKey, cursor_type: CursorType) -> usize {
+    pub(crate) fn alloc_cursor_id_keyed(
+        &mut self,
+        key: CursorKey,
+        cursor_type: CursorType,
+    ) -> usize {
         turso_assert!(
             !self
                 .cursor_ref
@@ -1508,7 +1516,7 @@ impl ProgramBuilder {
         self._alloc_cursor_id(Some(key), cursor_type)
     }
 
-    pub fn alloc_cursor_id_keyed_if_not_exists(
+    pub(crate) fn alloc_cursor_id_keyed_if_not_exists(
         &mut self,
         key: CursorKey,
         cursor_type: CursorType,
@@ -1536,7 +1544,7 @@ impl ProgramBuilder {
         Ok(self._alloc_cursor_id(key, CursorType::BTreeIndex(index.clone())))
     }
 
-    pub fn alloc_cursor_index_if_not_exists(
+    pub(crate) fn alloc_cursor_index_if_not_exists(
         &mut self,
         key: CursorKey,
         index: &Arc<Index>,
@@ -1671,7 +1679,11 @@ impl ProgramBuilder {
     }
 
     /// Emit a deferred table seek when the index can identify a table row.
-    pub fn emit_deferred_seek(&mut self, index_cursor_id: CursorID, table_cursor_id: CursorID) {
+    pub(crate) fn emit_deferred_seek(
+        &mut self,
+        index_cursor_id: CursorID,
+        table_cursor_id: CursorID,
+    ) {
         let cursor_type = self.get_cursor_type(index_cursor_id);
         // A rowid-free index cannot identify a base-table row. Such a plan must
         // read all required values from the index. SQLite emits no DeferredSeek.
@@ -1771,20 +1783,20 @@ impl ProgramBuilder {
     /// If a parent constant span is already open, the instruction is emitted normally
     /// within that span (the parent's `is_constant` classification takes precedence).
     #[instrument(skip(self), level = Level::DEBUG)]
-    pub fn emit_no_constant_insn(&mut self, insn: Insn) {
+    pub(crate) fn emit_no_constant_insn(&mut self, insn: Insn) {
         if !self.constant_span_is_open() {
             self.constant_span_end_all();
         }
         self.emit_insn(insn);
     }
 
-    pub fn close_cursors(&mut self, cursors: &[CursorID]) {
+    pub(crate) fn close_cursors(&mut self, cursors: &[CursorID]) {
         for cursor in cursors {
             self.emit_insn(Insn::Close { cursor_id: *cursor });
         }
     }
 
-    pub fn emit_string8(&mut self, value: String, dest: usize) {
+    pub(crate) fn emit_string8(&mut self, value: String, dest: usize) {
         self.emit_insn(Insn::String8 { value, dest });
     }
 
@@ -1798,14 +1810,14 @@ impl ProgramBuilder {
         self.emit_insn(Insn::Integer { value, dest });
     }
 
-    pub fn emit_bool(&mut self, value: bool, dest: usize) {
+    pub(crate) fn emit_bool(&mut self, value: bool, dest: usize) {
         self.emit_insn(Insn::Integer {
             value: if value { 1 } else { 0 },
             dest,
         });
     }
 
-    pub fn emit_null(&mut self, dest: usize, dest_end: Option<usize>) {
+    pub(crate) fn emit_null(&mut self, dest: usize, dest_end: Option<usize>) {
         self.emit_insn(Insn::Null { dest, dest_end });
     }
 
@@ -1837,7 +1849,7 @@ impl ProgramBuilder {
         });
     }
 
-    pub fn add_comment(&mut self, insn_index: BranchOffset, comment: &'static str) {
+    pub(crate) fn add_comment(&mut self, insn_index: BranchOffset, comment: &'static str) {
         if let BuilderQueryMode::Explain | BuilderQueryMode::ExplainQueryPlan { .. } = self.mode {
             self.explain
                 .comments
@@ -1871,7 +1883,7 @@ impl ProgramBuilder {
     /// Runs `emit`, which fills the table of a FROM clause subquery or CTE,
     /// under a `MATERIALIZE <name>` step of the query plan. For a CTE, the
     /// plan steps of the body are also listed in `cte_materializations`.
-    pub fn with_materialization_eqp<T>(
+    pub(crate) fn with_materialization_eqp<T>(
         &mut self,
         cte_id: Option<usize>,
         name: &str,
@@ -1905,7 +1917,7 @@ impl ProgramBuilder {
         Ok(emitted)
     }
 
-    pub fn pop_current_parent_explain(&mut self) {
+    pub(crate) fn pop_current_parent_explain(&mut self) {
         let BuilderQueryMode::ExplainQueryPlan {
             current_parent_idx: Some(current),
             ..
@@ -1932,7 +1944,7 @@ impl ProgramBuilder {
         }
     }
 
-    pub fn mark_last_insn_constant(&mut self) {
+    pub(crate) fn mark_last_insn_constant(&mut self) {
         if self.constant_span_is_open() {
             // no need to mark this insn as constant as the surrounding parent expression is already constant
             return;
@@ -2076,7 +2088,7 @@ impl ProgramBuilder {
     /// hoists compile-time constants — raw offsets don't get remapped, but
     /// label resolutions do.
     #[inline]
-    pub fn link_label_to_other_label(&mut self, dest: BranchOffset, anchor: BranchOffset) {
+    pub(crate) fn link_label_to_other_label(&mut self, dest: BranchOffset, anchor: BranchOffset) {
         let BranchOffset::Label(dest_n) = dest else {
             unreachable!("link_label_to_other_label dest must be a Label, got {dest:?}");
         };
@@ -2101,7 +2113,7 @@ impl ProgramBuilder {
     /// This function scans all instructions and resolves any labels to their corresponding offsets.
     /// It ensures that all labels are resolved correctly and updates the target program counter (PC)
     /// of each instruction that references a label.
-    pub fn resolve_labels(&mut self) -> crate::Result<()> {
+    fn resolve_labels(&mut self) -> crate::Result<()> {
         let resolve = |pc: &mut BranchOffset, insn_name: &str| -> crate::Result<()> {
             if let BranchOffset::Label(label) = pc {
                 let Some(Some(anchor)) = self.label_to_resolved_offset.get(*label as usize) else {
@@ -2349,7 +2361,7 @@ impl ProgramBuilder {
     }
 
     /// Use a different table cursor until [`Self::clear_table_cursor_override`] removes it.
-    pub fn set_table_cursor_override(
+    pub(crate) fn set_table_cursor_override(
         &mut self,
         table_ref_id: TableInternalId,
         cursor_id: CursorID,
@@ -2359,7 +2371,7 @@ impl ProgramBuilder {
     }
 
     /// Remove the newest table-cursor mapping for this table reference.
-    pub fn clear_table_cursor_override(&mut self, table_ref_id: TableInternalId) {
+    pub(crate) fn clear_table_cursor_override(&mut self, table_ref_id: TableInternalId) {
         let key = CursorKey::table(table_ref_id);
         if let Some(position) = self
             .cursor_overrides
@@ -2376,7 +2388,7 @@ impl ProgramBuilder {
     }
 
     /// Return true if this table reference has a temporary table cursor.
-    pub fn has_table_cursor_override(&self, table_ref_id: TableInternalId) -> bool {
+    pub(crate) fn has_table_cursor_override(&self, table_ref_id: TableInternalId) -> bool {
         let key = CursorKey::table(table_ref_id);
         self.cursor_overrides
             .iter()
@@ -2385,7 +2397,7 @@ impl ProgramBuilder {
 
     /// Emit code with temporary cursor mappings, then restore the prior mappings.
     /// The mappings are also restored when code generation returns an error.
-    pub fn with_cursor_overrides<T>(
+    pub(crate) fn with_cursor_overrides<T>(
         &mut self,
         overrides: &[(CursorKey, CursorID)],
         emit: impl FnOnce(&mut Self) -> Result<T>,
@@ -2398,7 +2410,7 @@ impl ProgramBuilder {
     }
 
     // translate [CursorKey] to cursor id
-    pub fn resolve_cursor_id_safe(&self, key: &CursorKey) -> Option<CursorID> {
+    pub(crate) fn resolve_cursor_id_safe(&self, key: &CursorKey) -> Option<CursorID> {
         if let Some((_, cursor_id)) = self
             .cursor_overrides
             .iter()
@@ -2412,7 +2424,7 @@ impl ProgramBuilder {
             .position(|(k, _)| k.as_ref().is_some_and(|k| k.equals(key)))
     }
 
-    pub fn resolve_cursor_id(&self, key: &CursorKey) -> CursorID {
+    pub(crate) fn resolve_cursor_id(&self, key: &CursorKey) -> CursorID {
         self.resolve_cursor_id_safe(key)
             .unwrap_or_else(|| panic!("Cursor not found: {key:?}"))
     }
@@ -2423,12 +2435,15 @@ impl ProgramBuilder {
     /// table cursor, index cursor, or both were opened for that table reference.
     /// Hence: currently we first try to resolve a table cursor, and if that fails,
     /// we resolve an index cursor via this method.
-    pub fn resolve_any_index_cursor_id_for_table(&self, table_ref_id: TableInternalId) -> CursorID {
+    pub(crate) fn resolve_any_index_cursor_id_for_table(
+        &self,
+        table_ref_id: TableInternalId,
+    ) -> CursorID {
         self.resolve_any_index_cursor_id_for_table_safe(table_ref_id)
             .unwrap_or_else(|| panic!("No index cursor found for table {table_ref_id}"))
     }
 
-    pub fn resolve_any_index_cursor_id_for_table_safe(
+    pub(crate) fn resolve_any_index_cursor_id_for_table_safe(
         &self,
         table_ref_id: TableInternalId,
     ) -> Option<CursorID> {
@@ -2439,7 +2454,7 @@ impl ProgramBuilder {
     }
 
     /// Resolve the [Index] that a given cursor is associated with.
-    pub fn resolve_index_for_cursor_id(&self, cursor_id: CursorID) -> Arc<Index> {
+    pub(crate) fn resolve_index_for_cursor_id(&self, cursor_id: CursorID) -> Arc<Index> {
         let cursor_ref = &self
             .cursor_ref
             .get(cursor_id)
@@ -2452,14 +2467,14 @@ impl ProgramBuilder {
     }
 
     /// Get the [CursorType] of a given cursor.
-    pub fn get_cursor_type(&self, cursor_id: CursorID) -> Option<&CursorType> {
+    pub(crate) fn get_cursor_type(&self, cursor_id: CursorID) -> Option<&CursorType> {
         self.cursor_ref
             .get(cursor_id)
             .map(|(_, cursor_type)| cursor_type)
     }
 
     #[inline]
-    pub fn nested<T>(&mut self, body: impl FnOnce(&mut Self) -> T) -> T {
+    pub(crate) fn nested<T>(&mut self, body: impl FnOnce(&mut Self) -> T) -> T {
         self.incr_nesting();
         let res = body(self);
         self.decr_nesting();
@@ -2470,7 +2485,7 @@ impl ProgramBuilder {
     /// set, and with [ProgramBuilderFlags::skips_indexes_of_dropped_table]
     /// set when `indexes` is [DroppedTableIndexes::Unread]. Restores the
     /// previous values afterward.
-    pub fn with_deletes_rows_of_dropped_table<T>(
+    pub(crate) fn with_deletes_rows_of_dropped_table<T>(
         &mut self,
         indexes: DroppedTableIndexes,
         body: impl FnOnce(&mut Self) -> T,
@@ -2501,7 +2516,7 @@ impl ProgramBuilder {
 
     /// Returns true if we are inside a nested subquery context.
     #[inline]
-    pub const fn is_nested(&self) -> bool {
+    pub(crate) const fn is_nested(&self) -> bool {
         self.nested_level > 0
     }
 
@@ -2537,7 +2552,7 @@ impl ProgramBuilder {
     /// Starts a write on `database_id`. Returns the schema cookie of the database
     /// at prepare time. The `Transaction` instruction of the epilogue compares
     /// this cookie with the cookie in the database file.
-    pub fn begin_write_on_database(
+    pub(crate) fn begin_write_on_database(
         &mut self,
         database_id: usize,
         resolver: &Resolver,
@@ -2553,7 +2568,7 @@ impl ProgramBuilder {
         Ok(schema_cookie)
     }
 
-    pub fn begin_read_operation(&mut self) -> Result<(), alloc::TryReserveError> {
+    pub(crate) fn begin_read_operation(&mut self) -> Result<(), alloc::TryReserveError> {
         // Just override the transaction mode when it is None
         if matches!(self.txn_mode, TransactionMode::None) {
             self.txn_mode = TransactionMode::Read;
@@ -2565,7 +2580,7 @@ impl ProgramBuilder {
     /// instruction for the pager of this database, so that the read gets a WAL
     /// read lock. Returns the schema cookie of the database at prepare time,
     /// which that instruction compares with the cookie in the database file.
-    pub fn begin_read_on_database(
+    pub(crate) fn begin_read_on_database(
         &mut self,
         database_id: usize,
         resolver: &Resolver,
@@ -2583,12 +2598,12 @@ impl ProgramBuilder {
         Ok(schema_cookie)
     }
 
-    pub const fn begin_concurrent_operation(&mut self) {
+    pub(crate) const fn begin_concurrent_operation(&mut self) {
         self.txn_mode = TransactionMode::Concurrent;
     }
 
     /// Indicates the rollback behvaiour for the halt instruction in epilogue
-    pub const fn rollback(&mut self) {
+    pub(crate) const fn rollback(&mut self) {
         self.flags.set_rollback(true);
     }
 
@@ -2681,12 +2696,12 @@ impl ProgramBuilder {
     }
 
     /// Checks whether `table` or any of its indices has been opened in the program
-    pub fn is_table_open(&self, table: &Table) -> bool {
+    pub(crate) fn is_table_open(&self, table: &Table) -> bool {
         self.table_references.contains_table(table)
     }
 
     /// Returns true if the cursor is backed by a table or index B-tree.
-    pub fn cursor_is_btree(&self, cursor_id: CursorID) -> bool {
+    pub(crate) fn cursor_is_btree(&self, cursor_id: CursorID) -> bool {
         matches!(
             self.cursor_ref[cursor_id].1,
             CursorType::BTreeTable(_) | CursorType::BTreeIndex(_)
@@ -2694,7 +2709,7 @@ impl ProgramBuilder {
     }
 
     /// Returns the BTreeTable for the given cursor, if it is a BTreeTable cursor.
-    pub fn btree_table_from_cursor(&self, cursor_id: CursorID) -> Option<&Arc<BTreeTable>> {
+    pub(crate) fn btree_table_from_cursor(&self, cursor_id: CursorID) -> Option<&Arc<BTreeTable>> {
         match &self.cursor_ref[cursor_id].1 {
             CursorType::BTreeTable(t) => Some(t),
             _ => None,
@@ -2702,7 +2717,7 @@ impl ProgramBuilder {
     }
 
     #[inline]
-    pub fn cursor_loop<R>(
+    pub(crate) fn cursor_loop<R>(
         &mut self,
         cursor_id: CursorID,
         f: impl FnOnce(&mut ProgramBuilder, usize) -> R,
@@ -2768,7 +2783,7 @@ impl ProgramBuilder {
     /// Also jumps on a NULL row (the unmatched side of a LEFT JOIN), so the
     /// column stays NULL. Falls through if the record is short (ALTER TABLE
     /// ADD COLUMN).
-    pub fn emit_column_has_field(
+    pub(crate) fn emit_column_has_field(
         &mut self,
         cursor_id: CursorID,
         column: usize,
@@ -2787,7 +2802,7 @@ impl ProgramBuilder {
     }
 
     /// Emit an Affinity instruction for a single register with the given column affinity.
-    pub fn emit_column_affinity(&mut self, register: usize, affinity: Affinity) {
+    pub(crate) fn emit_column_affinity(&mut self, register: usize, affinity: Affinity) {
         if matches!(affinity, Affinity::Blob | Affinity::None) {
             return;
         }
@@ -2887,7 +2902,7 @@ impl ProgramBuilder {
         });
     }
 
-    pub fn build_prepared_program(
+    pub(super) fn build_prepared_program(
         mut self,
         prepare_context: PrepareContext,
         custom_collations: Vec<Arc<crate::function::ExternalCollation>>,
@@ -3012,7 +3027,7 @@ impl ProgramBuilder {
     }
 }
 
-pub(crate) trait CursorTypeExt {
+pub(super) trait CursorTypeExt {
     fn accepts_column_range_fusing(&self) -> bool;
 }
 
