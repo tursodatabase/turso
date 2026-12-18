@@ -1068,9 +1068,8 @@ fn sequence_data(pg: &PgConnection) -> Vec<Vec<Option<String>>> {
     )
 }
 
-/// `pg_get_sequence_data` reads the stored state of a sequence with a
-/// statement of the engine, inside the statement that calls it. The state
-/// is in the file, so the read can wait for IO.
+/// `pg_get_sequence_data` reads the sequence state with an engine statement inside the
+/// calling statement. The state is in the file, so the read can wait for IO.
 #[turso_macros::test(mvcc)]
 fn pg_get_sequence_data_reads_the_stored_state_of_each_sequence(db: TempDatabase) {
     let pg = db.connect_postgres();
@@ -1092,9 +1091,8 @@ fn pg_get_sequence_data_reads_the_stored_state_of_each_sequence(db: TempDatabase
     assert_eq!(sequence_data(&pg), expected);
 }
 
-/// A statement that is dropped before the scan of the function is done
-/// drops the statement of the engine with it: the connection then runs and
-/// commits other statements.
+/// Dropping the statement mid-scan drops the engine statement too, so the connection
+/// still works.
 #[turso_macros::test(mvcc)]
 fn a_dropped_scan_of_pg_get_sequence_data_leaves_the_connection_usable(db: TempDatabase) {
     let pg = db.connect_postgres();

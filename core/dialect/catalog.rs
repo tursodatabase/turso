@@ -104,21 +104,15 @@ impl<'a> CmdContext<'a> {
         }
     }
 
-    /// Binds and types `check`, a CHECK constraint that a statement of the
-    /// dialect gives a domain, as a statement that converts a value to the
-    /// domain binds it ([super::DialectTyper::domain_constraints]), and
-    /// returns the first error. A call of a function of a user must name
-    /// the schema of the function, as in the CHECK constraint of a table.
+    /// Binds and types a domain CHECK constraint and returns the first error.
+    /// A user function call must name its schema, as in a table CHECK.
     pub fn check_domain_constraint(&self, mut check: ast::Expr) -> Result<()> {
         crate::translate::expr::bind_domain_check(&mut check, false, self.resolver)
     }
 
-    /// The tree of stage 1 of the bind of `expr`, an expression that the
-    /// statement stores in the namespace `namespace` of its database. It is
-    /// the tree that [Connection::analyze_stored_expression] gives for an
-    /// expression that the schema has. The schema does not have this
-    /// expression yet, so the resolver of the statement binds it. A catalog
-    /// reads the tree to find the objects that the expression depends on.
+    /// The stage 1 tree of an expression that the statement will store. Same as
+    /// [Connection::analyze_stored_expression], but bound by the statement's resolver,
+    /// because the schema does not have it yet. Catalogs read it to find dependencies.
     pub fn analyze_new_expression(
         &self,
         namespace: NamespaceId,
@@ -351,8 +345,7 @@ pub struct CreateIndex<'a> {
     /// the index stores it in tbl_name, as in SQLite.
     pub declared_table: &'a str,
     pub statement: &'a ast::Stmt,
-    /// The text of the statement, in the syntax of the dialect that parsed
-    /// it.
+    /// The statement text, in the dialect's syntax.
     pub input: &'a str,
     /// The index as the engine resolved the statement: which key is a
     /// column of the table and which is an expression. Its root page is not
@@ -615,12 +608,10 @@ pub struct DropFunction<'a> {
     pub functions: &'a [ast::FunctionSignature],
 }
 
-/// A statement about an object that only the dialect's catalog knows. A
-/// catalog that knows no such objects never gets one, because its dialect
-/// does not write the statement.
+/// A statement about an object that only the dialect's catalog knows.
 #[derive(Debug, Clone, Copy)]
 pub struct DialectCatalog<'a> {
-    /// The text of the statement in the frontend's syntax.
+    /// The statement text, in the frontend's syntax.
     pub sql: &'a str,
 }
 
@@ -761,17 +752,14 @@ pub trait CatalogApply: std::fmt::Debug + Send + Sync {
     fn apply(&self, schema: &mut Schema, values: &[Value]) -> Result<()>;
 }
 
-/// What [`Insn::CatalogApply`](crate::Insn::CatalogApply) does with the
-/// bound forms of the stored expressions of the schema after its change.
+/// Whether [`Insn::CatalogApply`](crate::Insn::CatalogApply) binds stored expressions
+/// again after the change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoundExpressions {
-    /// The change does not touch what a bound form reads.
+    /// The change does not touch what a bound expression reads.
     Keep,
-    /// A bound form reads what the change touches, so the instruction binds
-    /// each stored expression again
-    /// ([`Schema::bind_schema_expressions_again`]). When an expression
-    /// cannot be bound after the change, the instruction fails and the
-    /// schema stays as it was before the instruction.
+    /// Bind every stored expression again ([`Schema::bind_schema_expressions_again`]).
+    /// If one fails, the instruction fails and the schema stays as it was.
     BindAgain,
 }
 

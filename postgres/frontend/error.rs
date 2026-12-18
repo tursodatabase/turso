@@ -24,10 +24,8 @@ impl Error {
         self.0.source
     }
 
-    /// The error of a statement that the engine stopped with
-    /// `LimboError::Interrupt` because its timeout ran out, as
-    /// ProcessInterrupts (postgres.c) words it. A cancel gets the message of
-    /// [`ErrorReport::from`].
+    /// The error of a statement that hit its timeout (`LimboError::Interrupt`), as PostgreSQL
+    /// words it. A cancel gets the message of [`ErrorReport::from`].
     pub(crate) fn statement_timeout() -> Self {
         let mut error = Self::from(LimboError::Interrupt);
         error.0.report.message = "canceling statement due to statement timeout".into();
@@ -150,8 +148,7 @@ pub fn sql_parse_error(error: turso_pg_parser::ParseError) -> LimboError {
             detail: None,
             hint,
         })),
-        // pg_query itself failed, for example on a protobuf it cannot
-        // decode. That is not an error of PostgreSQL.
+        // pg_query itself failed, for example on a protobuf. That is not a PostgreSQL error.
         error @ turso_pg_parser::ParseError::PgQuery(_) => {
             sqlstate_error(ERRCODE_INTERNAL_ERROR, error.to_string(), None)
         }
@@ -182,10 +179,8 @@ pub struct ErrorReport {
 
 impl From<&LimboError> for ErrorReport {
     fn from(error: &LimboError) -> Self {
-        // FIXME(pg-engine-errors): every variant that the code below does not
-        // word sends the engine's own text to the client. A typed error that
-        // the dialect words (a `Refusal` variant or a `DialectChecks` method)
-        // replaces it, variant by variant.
+        // FIXME(pg-engine-errors): unhandled variants send the engine's text. Typed errors that
+        // the dialect words replace this, variant by variant.
         let mut report = Self {
             sqlstate: sqlstate(error),
             message: error.to_string(),
@@ -241,9 +236,7 @@ impl From<&LimboError> for ErrorReport {
             report.detail = permission_denied_detail(denial);
         }
         if let LimboError::Interrupt = error {
-            // The frontend interrupts a statement for a cancel request. A
-            // statement that its timeout stopped gets
-            // `Error::statement_timeout` in place of this message.
+            // A cancel request. A timeout gets `Error::statement_timeout` instead.
             report.message = "canceling statement due to user request".into();
         }
         if let LimboError::Dialect(error) = error {
@@ -276,7 +269,6 @@ fn constraint_message(violation: &ConstraintViolation, report: &ErrorReport) -> 
         ConstraintKind::ForeignKey => format!(
             "insert or update on table \"{table}\" violates foreign key constraint \"{constraint}\""
         ),
-        // ATRewriteTable of tablecmds.c.
         ConstraintKind::NotNull if violation.existing_row => {
             let column = report.column_name.as_deref().unwrap_or("");
             format!("column \"{column}\" of relation \"{table}\" contains null values")
@@ -368,9 +360,7 @@ impl ErrorReport {
     }
 }
 
-/// The name of the constraint that `violation` breaks, as pg_constraint
-/// has it. The translator names each CHECK constraint, and
-/// `name_violated_key` names each key from the class row of its index.
+/// The pg_constraint name of the constraint that `violation` breaks.
 fn constraint_name(violation: &ConstraintViolation) -> Option<String> {
     match violation.kind {
         ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Check => Some(
@@ -392,13 +382,10 @@ fn constraint_name(violation: &ConstraintViolation) -> Option<String> {
     }
 }
 
-/// The most bytes of one value that the row of "Failing row contains"
-/// shows (maxfieldlen of ExecBuildSlotValueDescription in PostgreSQL).
+/// The most bytes of one value that "Failing row contains" shows, as in PostgreSQL.
 const ROW_VALUE_MAX_LEN: usize = 64;
 
-/// `text` as the row of "Failing row contains" shows it: a text longer than
-/// [ROW_VALUE_MAX_LEN] bytes is cut to the longest start of whole characters
-/// that fits, and gets "..." (pg_mbcliplen in PostgreSQL).
+/// `text` clipped to [ROW_VALUE_MAX_LEN] bytes on a character boundary, plus "...".
 fn clip_row_value(mut text: String) -> String {
     if text.len() <= ROW_VALUE_MAX_LEN {
         return text;
@@ -470,26 +457,20 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
             }
         },
         LimboError::ForeignKeyConstraint(_) => ERRCODE_FOREIGN_KEY_VIOLATION,
-        // FIXME(pg-engine-errors): the SQLSTATE of this engine error is chosen
-        // from its text. A typed error of the boolean input
-        // (core/functions/builtin.rs exec_boolean_to_int) replaces the rule.
+        // FIXME(pg-engine-errors): SQLSTATE chosen from the text. A typed boolean input error
+        // replaces this.
         LimboError::Constraint(msg) if msg.starts_with("invalid input for type boolean") => {
             ERRCODE_INVALID_TEXT_REPRESENTATION
         }
         LimboError::Constraint(_) => ERRCODE_INTEGRITY_CONSTRAINT_VIOLATION,
         LimboError::LexerError(_) => ERRCODE_SYNTAX_ERROR,
-        // FIXME(pg-engine-errors): the SQLSTATE of the next five variants is
-        // chosen from the text of the engine error (parse_error_sqlstate,
-        // sql_error_sqlstate, invalid_argument_sqlstate, tx_error_sqlstate,
-        // raise_sqlstate). Each site in core that raises such a text raises a
-        // typed `Refusal` variant or calls a `DialectChecks` method that the
-        // dialect words; then these functions go.
+        // FIXME(pg-engine-errors): the next five variants get a SQLSTATE from their text. Typed
+        // `Refusal` variants or `DialectChecks` methods at each site in core replace these
+        // functions.
         LimboError::ParseError(msg) => parse_error_sqlstate(msg),
         LimboError::UndefinedColumn(_) => ERRCODE_UNDEFINED_COLUMN,
         LimboError::SqlError(msg) => sql_error_sqlstate(msg),
-        // FIXME(pg-engine-errors): a planning error gets 42000 and the
-        // engine's text, whatever the error is. A typed error that the
-        // dialect words replaces this default.
+        // FIXME(pg-engine-errors): every planning error gets 42000. A typed error replaces this.
         LimboError::PlanningError(_) => ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION,
         LimboError::DivisionByZero => ERRCODE_DIVISION_BY_ZERO,
         LimboError::InvalidTextRepresentation(_) | LimboError::InvalidEnumLabel(_) => {
@@ -548,9 +529,8 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::WrongObjectType(_) | LimboError::InvalidFunctionType { .. } => {
             ERRCODE_WRONG_OBJECT_TYPE
         }
-        // FIXME(pg-engine-errors): every variant that no arm names gets
-        // XX000 and the engine's text. One arm for each variant of
-        // `LimboError`, with no default, replaces this arm.
+        // FIXME(pg-engine-errors): unnamed variants get XX000. One arm per variant, with no
+        // default, replaces this.
         _ => ERRCODE_INTERNAL_ERROR,
     }
 }
@@ -562,9 +542,8 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
 /// object gives, for example "no such column". A duplicate object is checked
 /// before the "no such ..." rules, because its name sits inside the message, for
 /// example a table named "no such table".
-// FIXME(pg-engine-errors): this function chooses the SQLSTATE of an engine
-// parse error from its text. A typed `Refusal` variant or a `DialectChecks`
-// method at each site in core that raises one of these texts replaces it.
+// FIXME(pg-engine-errors): chooses the SQLSTATE from the text. Typed errors at each site in
+// core replace this.
 fn parse_error_sqlstate(msg: &str) -> &'static str {
     if msg == turso_core::REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED {
         ERRCODE_FEATURE_NOT_SUPPORTED
@@ -648,9 +627,8 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
     } else if msg.contains("query_only mode") {
         ERRCODE_READ_ONLY_SQL_TRANSACTION
     } else {
-        // FIXME(pg-engine-errors): a parse error that no rule matches gets
-        // 42601 and the engine's text. When every site in core raises a
-        // typed error, such an error gets 0A000 with the engine's text.
+        // FIXME(pg-engine-errors): no rule matched. When core raises typed errors, this gets
+        // 0A000.
         ERRCODE_SYNTAX_ERROR
     }
 }
@@ -687,9 +665,8 @@ fn is_invalid_sequence_parameter(msg: &str) -> bool {
         || (msg.starts_with("START value (") && msg.contains(") cannot be "))
 }
 
-// FIXME(pg-engine-errors): the SQLSTATE of a missing database is chosen from
-// the text. A typed `Refusal::MissingNamespace { name }`, raised where core
-// resolves a namespace, replaces this function.
+// FIXME(pg-engine-errors): chooses the SQLSTATE from the text. A typed
+// `Refusal::MissingNamespace { name }` replaces this.
 fn invalid_argument_sqlstate(msg: &str) -> &'static str {
     if msg.starts_with("no such database") {
         ERRCODE_INVALID_SCHEMA_NAME
@@ -699,9 +676,8 @@ fn invalid_argument_sqlstate(msg: &str) -> &'static str {
 }
 
 /// The SQLSTATE of an error that a statement of the engine raised when it ran.
-// FIXME(pg-engine-errors): the SQLSTATE is chosen from the text of the error
-// of a Halt instruction. A Halt that raises the error that the dialect gave at
-// translate time replaces this function.
+// FIXME(pg-engine-errors): chooses the SQLSTATE from a Halt's text. A Halt that raises the
+// dialect's error replaces this.
 fn sql_error_sqlstate(msg: &str) -> &'static str {
     if msg.contains("ON CONFLICT DO UPDATE command cannot affect row a second time")
         || msg.contains("more than one row returned by a subquery used as an expression")
@@ -710,17 +686,15 @@ fn sql_error_sqlstate(msg: &str) -> &'static str {
     } else if msg == "NOT NULL constraint failed" {
         ERRCODE_NOT_NULL_VIOLATION
     } else {
-        // FIXME(pg-engine-errors): an error that no rule matches gets 42000
-        // and the engine's text.
+        // FIXME(pg-engine-errors): no rule matched, so 42000 with the engine's text.
         ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION
     }
 }
 
 /// The SQLSTATE of a RAISE. The translator and the types of the engine check
 /// values with RAISE, and PostgreSQL gives these checks their own SQLSTATE.
-// FIXME(pg-engine-errors): the SQLSTATE is chosen from the text of the error
-// that the RAISE carries. The SQLSTATE of the carried error itself (a typed
-// error that the dialect words) replaces this function.
+// FIXME(pg-engine-errors): chooses the SQLSTATE from the RAISE text. Carrying the typed error
+// replaces this.
 fn raise_sqlstate(msg: &str) -> &'static str {
     if msg.starts_with("cannot call ") || msg.ends_with(" must be an array of objects") {
         ERRCODE_INVALID_PARAMETER_VALUE
@@ -729,9 +703,8 @@ fn raise_sqlstate(msg: &str) -> &'static str {
     }
 }
 
-// FIXME(pg-engine-errors): the SQLSTATE of a missing savepoint is chosen from
-// the text. A typed `Refusal` variant for a missing savepoint, raised in
-// core/vdbe/execute.rs, replaces this function.
+// FIXME(pg-engine-errors): chooses the SQLSTATE from the text. A typed `Refusal` for a
+// missing savepoint replaces this.
 fn tx_error_sqlstate(msg: &str) -> &'static str {
     if msg.contains("no such savepoint") {
         ERRCODE_S_E_INVALID_SPECIFICATION

@@ -144,7 +144,7 @@ impl Dialect for DialectThatCannotParse {
         crate::dialect::format_rewritten_table_sql(self, stmt)
     }
 
-    // The stored text of every table is the text of the engine.
+    // Every stored table is engine text.
     fn rewrite_stored_table_sql(
         &self,
         _sql: &str,
@@ -167,7 +167,7 @@ impl Dialect for DialectThatCannotParse {
         crate::dialect::parse_statement(self, sql)
     }
 
-    // The stored text of every index is the text of the engine.
+    // Every stored index is engine text.
     fn rewrite_stored_index_sql(
         &self,
         _sql: &str,
@@ -570,8 +570,7 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
-    // Only the PostgreSQL parser makes a declared parameter, and this
-    // dialect has no type that a parameter can declare.
+    // Only the PostgreSQL parser makes declared parameters.
     fn check_declared_parameter_type(
         &self,
         _schema: &Schema,

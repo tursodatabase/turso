@@ -368,10 +368,8 @@ impl Generator {
         format!("CREATE {temp}TABLE ty ({})", columns.join(", "))
     }
 
-    /// `INSERT INTO ty` of one row: the first literal of each column's type,
-    /// and for an array column an array of one such element. The value test
-    /// needs a row, else every `FROM ty` case returns no value. A value that
-    /// `keep` refuses is NULL instead.
+    /// `INSERT INTO ty` of one row: each column type's first literal (in a one-element array for
+    /// an array column). Without a row, `FROM ty` cases return nothing. `keep` can force NULL.
     pub(super) fn insert_row_sql(&self, keep: impl Fn(&str) -> bool) -> String {
         let literal = |type_id: i64| {
             self.types

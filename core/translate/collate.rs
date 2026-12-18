@@ -128,8 +128,7 @@ impl CollationSeq {
         }
     }
 
-    /// [Self::compare] that fails with the error of the comparison function
-    /// of a dialect.
+    /// [Self::compare] that returns the error of a dialect's comparison function.
     #[inline(always)]
     pub(crate) fn try_compare(&self, lhs: ValueRef, rhs: ValueRef) -> Result<Ordering> {
         match self {
@@ -625,11 +624,8 @@ pub fn compound_column_collation(
         .map(CollationSeq::Text)
 }
 
-/// Gives the result columns of the SELECTs of a compound query their types.
-/// The typer of the statement, when it has one, gives each column the common
-/// type of the SELECTs, as PostgreSQL does for the columns of a UNION,
-/// INTERSECT and EXCEPT. A VALUES list among the SELECTs whose columns have
-/// no type of a typer gets the engine's types of its values.
+/// Gives the result columns of a compound query their types. A typer gives each column
+/// the common type of the SELECTs. An untyped VALUES arm gets the engine types.
 pub fn cast_compound_columns(
     left: &mut [(SelectPlan, ast::CompoundOperator)],
     right_most: &mut SelectPlan,
@@ -748,10 +744,7 @@ pub(super) fn push_column_inputs<'a>(
     }
 }
 
-/// Gives the columns of a VALUES list their types in a dialect that types:
-/// the typer gives the values of each column their common type
-/// (transformValuesClause in PostgreSQL), and `result_columns`, the columns
-/// of the list, get that type.
+/// Gives each VALUES column the common type of its values. For typed dialects.
 #[allow(clippy::vec_box)]
 pub(super) fn unify_values_columns(
     values: &mut [Vec<Box<Expr>>],
@@ -914,9 +907,8 @@ pub(crate) fn engine_cannot_compare() -> LimboError {
 /// type with an order. Text collations do not apply to such types, so an
 /// explicit COLLATE among them is an error, and so are two different orders:
 /// PostgreSQL has no operator that compares numeric with an array. An
-/// explicit COLLATE is also an error when any of the values has a type of
-/// the dialect that takes no COLLATE, such as `d = '2024-01-02' COLLATE nocase`
-/// for a date column d.
+/// explicit COLLATE is also an error on a dialect type that takes none, such as
+/// `d = '2024-01-02' COLLATE nocase` for a date column d.
 fn common_type_ordering<'a, 'c, 's: 'c, C: Borrow<ExprContext<'c, 's>>>(
     exprs: impl IntoIterator<Item = (&'a Expr, C)> + Clone,
 ) -> Result<Option<TypeOrdering>> {
@@ -976,8 +968,7 @@ fn common_ordering(types: &[ExprType], has_collate: bool) -> Result<Option<TypeO
 
 /// How the values of a table or index column of type `ty` compare: the order
 /// of its type when it has one, otherwise the explicit COLLATE, if any. A type
-/// with its own order doesn't accept a COLLATE, and neither does a type of
-/// the dialect that isn't text.
+/// with its own order doesn't accept a COLLATE, and neither does a non-text dialect type.
 pub(crate) fn key_collation(
     explicit_collation: Option<TextCollation>,
     ty: &ExprType,
@@ -1021,10 +1012,8 @@ fn check_type_accepts_collate(ty: &ExprType) -> Result<()> {
     )))
 }
 
-/// Asks the dialect whether `expr`, a bound expression of the schema of kind
-/// `kind`, may be what it is when it is not immutable
+/// Asks the dialect whether a stored expression may be non-immutable
 /// ([crate::dialect::DialectChecks::check_schema_expression_is_immutable]).
-/// The typer gives the volatility of each function that it chose.
 ///
 /// The binder of schema expressions calls this for a generated column, so
 /// each statement that binds one does the check. CREATE INDEX calls it for

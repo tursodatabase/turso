@@ -61,10 +61,8 @@ const PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX: &str = "sqlite_autoindex_";
 
 /// The PostgreSQL dialect of the engine.
 ///
-/// A value that a caller binds on a statement of the engine in this dialect
-/// must already be the datum of the type of the parameter.
-/// [crate::Statement::bind_at] is the place that converts a value of the
-/// client to that datum.
+/// A bound value must already be the stored form of the parameter's type.
+/// [crate::Statement::bind_at] converts client values.
 #[derive(Debug, Default)]
 pub struct PostgresDialect;
 
@@ -86,9 +84,8 @@ impl Dialect for PostgresDialect {
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<turso_core::ast::Cmd>, usize)> {
-        // Only text of a user or of the frontend comes here. The engine sends
-        // its own SQLite text through `parse_internal`, so a statement that
-        // PostgreSQL cannot parse gets PostgreSQL's error.
+        // Only user and frontend text comes here. The engine sends its own SQLite text
+        // through `parse_internal`.
         let parse_result = turso_pg_parser::parse(sql).map_err(sql_parse_error)?;
         let stmts = &parse_result.protobuf.stmts;
         if stmts.is_empty() {
@@ -102,8 +99,7 @@ impl Dialect for PostgresDialect {
             Some(next) => next.stmt_location as usize,
             None => sql.len(),
         };
-        // The text is a statement, and not the stored text of a table, so
-        // its CREATE TABLE has the constraints of one statement.
+        // The text is a statement, not stored table text.
         let translator = turso_pg_parser::translator::PostgreSQLTranslator::new()
             .with_unique_merged_into_primary_key();
         match translator.translate_with_prereqs(&parse_result) {
@@ -131,15 +127,9 @@ impl Dialect for PostgresDialect {
         Ok(column)
     }
 
-    // The SQLite dialect plans only statements of the engine about tables of
-    // the engine, which have no PostgreSQL types: the schema table, the
-    // stored catalog tables of this frontend (`__turso_internal_*`, which
-    // `open.rs`, `schema_state.rs`, `namespace`, `catalog_table.rs` and
-    // `descriptions.rs` read and write), the rows that core rewrites for
-    // ALTER TABLE, and the stored state of a sequence (pg_sequences). A
-    // statement of a user, and a statement that the frontend builds for a
-    // user, is never one of them: the frontend builds those as trees or as
-    // PostgreSQL text, and they are planned with this dialect.
+    // The SQLite dialect plans only the engine's own statements on SQLite tables:
+    // the schema table, the `__turso_internal_*` tables, ALTER TABLE rewrites and
+    // sequence state. User statements always use this dialect.
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(turso_sqlite::SqliteDialect)
     }
@@ -182,11 +172,8 @@ impl Dialect for PostgresDialect {
         if tbl_name.namespace.is_none() {
             return Ok(raw_sql.to_string());
         }
-        // FIXME(pg-vacuum): only VACUUM replays a table, and the translator
-        // refuses VACUUM. Engine text of a schema-qualified table has no
-        // PostgreSQL types, and a reopen refuses it, so refuse here. A
-        // replay that writes the PostgreSQL text without the qualifier
-        // replaces this.
+        // FIXME(pg-vacuum): a reopen refuses engine text of a schema-qualified table. Only
+        // VACUUM replays a table, and VACUUM is refused. Replaying PostgreSQL text would fix it.
         Err(sqlstate_error(
             ERRCODE_FEATURE_NOT_SUPPORTED,
             "replay of a schema-qualified table is not supported",
@@ -212,19 +199,9 @@ impl Dialect for PostgresDialect {
             ));
         };
         if is_engine_name_of_user_table(tbl_name.name.as_str()) {
-            // FIXME(pg-search-path): PostgreSQL resolves the name of a
-            // sequence with the search path when it creates the table, and
-            // stores the default or the CHECK constraint as an expression
-            // tree that names the sequence by oid (pg_attrdef.adbin,
-            // pg_constraint.conbin). The stored text of a table of a user
-            // is the text of the statement, which does not have the schema
-            // that the search path gave, and a later open reads it without
-            // the search path of the session. The session writes the oid
-            // of the sequence into the text of the statement before the
-            // engine gets it (`resolve_reg_constants`), so the engine binds
-            // no name of a sequence in a statement that the session read.
-            // This refuses a statement in which the engine still bound one,
-            // because its stored text would not say which sequence it is.
+            // FIXME(pg-search-path): PostgreSQL stores a sequence by oid. Stored text keeps the
+            // name, which a later open reads without the session's search_path. The session
+            // writes sequence oids into the text first, so an engine-bound name is refused here.
             return Err(sqlstate_error(
                 ERRCODE_FEATURE_NOT_SUPPORTED,
                 "a table definition that names a sequence without its schema is not supported",
@@ -239,13 +216,8 @@ impl Dialect for PostgresDialect {
         statement: &str,
         calls: &[turso_core::dialect::CallSchema],
     ) -> Result<String> {
-        // FIXME(pg-catalog): PostgreSQL stores the oid of each function in
-        // the expression tree of pg_attrdef.adbin or pg_constraint.conbin,
-        // and prints the schema from the oid (generate_function_name in
-        // ruleutils.c). The stored text of a table here is the text of the
-        // statement, so the schema goes before the name in that text, at
-        // the place that the parser gives for the call. A stored expression
-        // tree with the oid of each function replaces this.
+        // FIXME(pg-catalog): PostgreSQL stores function oids in the expression tree. Here
+        // the schema is spliced into the stored statement text instead.
         let written = turso_pg_parser::unqualified_calls_of_table_statement(statement)
             .map_err(sql_parse_error)?;
         let mut splices = Vec::new();
@@ -262,8 +234,7 @@ impl Dialect for PostgresDialect {
                 call.name
             );
         }
-        // From the end of the text, so that a splice does not move a place
-        // that is before it.
+        // Splice from the end, so earlier locations stay valid.
         splices.sort_unstable_by_key(|(location, _)| std::cmp::Reverse(*location));
         Ok(splices
             .into_iter()
@@ -291,11 +262,8 @@ impl Dialect for PostgresDialect {
                 names: StoredNames::Bound,
                 ..
             } => {
-                // FIXME(pg-search-path): as in `format_rewritten_table_sql`,
-                // the stored text does not have the schema that the search
-                // path gave the name of a sequence. PostgreSQL stores the
-                // oid of the sequence in pg_attrdef.adbin or
-                // pg_constraint.conbin.
+                // FIXME(pg-search-path): as in `format_rewritten_table_sql`, the stored text
+                // lacks the sequence's schema. PostgreSQL stores its oid.
                 return Err(sqlstate_error(
                     ERRCODE_FEATURE_NOT_SUPPORTED,
                     "ALTER TABLE with an expression that names a sequence without its schema \
@@ -303,9 +271,8 @@ impl Dialect for PostgresDialect {
                     None,
                 ));
             }
-            // The session wrote `statement`: a type name of a user in it has
-            // its schema already, so the column that it adds goes into the
-            // stored text as it is.
+            // The session wrote `statement` with qualified user types, so the column goes into
+            // the stored text as it is.
             TableChange::Alter {
                 statement,
                 names: StoredNames::AsWritten,
@@ -342,14 +309,9 @@ impl Dialect for PostgresDialect {
         idx_name: &ast::Name,
         tbl_name: &ast::Name,
     ) -> Result<String> {
-        // FIXME(pg-catalog): PostgreSQL stores the expressions and the
-        // predicate of an index as trees in pg_index.indexprs and
-        // pg_index.indpred, and has no text of the statement. The schema
-        // table holds text, and the engine prints an expression in a syntax
-        // that the PostgreSQL parser does not read back as the same
-        // expression. So an index with an expression or a predicate keeps
-        // the text of its statement. A stored expression tree that carries
-        // PostgreSQL types replaces both forms of the text.
+        // FIXME(pg-catalog): an index with an expression or predicate keeps its statement
+        // text, because the PostgreSQL parser cannot read back the engine's printed form.
+        // A stored typed expression tree would replace both text forms.
         if !index.index.has_expressions() {
             return Ok(engine_sql);
         }
@@ -369,9 +331,8 @@ impl Dialect for PostgresDialect {
                 ..
             })) = &cmd
             {
-                // The parser of the engine read `sql`. It reads the name of
-                // a column, with or without the name of its table, as
-                // PostgreSQL does, and no other expression.
+                // The SQLite parser read `sql`. It reads column names as PostgreSQL does, and no
+                // other expression.
                 let has_expressions = where_clause.is_some()
                     || columns.iter().any(|column| {
                         !matches!(
@@ -387,17 +348,9 @@ impl Dialect for PostgresDialect {
             }
             return Ok(cmd);
         };
-        // FIXME(pg-catalog): PostgreSQL stores the analyzed tree of each
-        // expression and of the predicate of an index, with the oid of each
-        // function and operator (pg_index.indexprs and pg_index.indpred).
-        // This gives the text to the engine, which binds it again at each
-        // load of the schema. A function that matches the arguments better
-        // and is created after the index would then change the function of
-        // the expression, while the index keeps the keys of the old one.
-        // No statement can make such a function: CREATE FUNCTION
-        // refuses a second function with the name and the number of
-        // parameters of a function of the same schema or of pg_catalog. A
-        // stored `ast::Typed` tree replaces this text and that reliance.
+        // FIXME(pg-catalog): PostgreSQL stores the analyzed index expressions with oids.
+        // Here each load binds the text again, so a better-matching function created later
+        // could change it. CREATE FUNCTION refuses such overloads, so this cannot happen yet.
         let parsed = turso_pg_parser::parse_stored_index(stored).map_err(sql_parse_error)?;
         turso_pg_parser::translator::PostgreSQLTranslator::new()
             .translate(&parsed)
@@ -410,17 +363,13 @@ impl Dialect for PostgresDialect {
         sql: &str,
         change: &TableChange<'_>,
     ) -> Result<StoredRewrite> {
-        // Text of the engine has only names of columns
-        // ([`Dialect::parse_index_sql`]), which the engine renames.
+        // SQLite text has only column names ([`Dialect::parse_index_sql`]), which the
+        // engine renames.
         let Some(stored) = decode_stored_pg_schema_sql(sql) else {
             return Ok(StoredRewrite::ByEngine);
         };
-        // FIXME(pg-catalog): PostgreSQL stores the expressions of an index
-        // as trees that name a column by its number (pg_index.indexprs and
-        // pg_index.indpred), so a rename changes no expression. The stored
-        // text names the table and its columns, so a rename edits the tree
-        // that pg_query parses from the text. A stored expression tree with
-        // column numbers replaces this.
+        // FIXME(pg-catalog): PostgreSQL names columns by number, so a rename changes no
+        // expression. Here a rename edits the parsed tree of the stored text.
         let rewritten = match *change {
             TableChange::RenameTable { from, to } => {
                 turso_pg_parser::rename_table_in_stored_index(stored, from, to)
@@ -436,15 +385,13 @@ impl Dialect for PostgresDialect {
             return Ok(StoredRewrite::Unchanged);
         };
         let rewritten = encode_pg_schema_sql(&rewritten);
-        // A later open reads the index from this text. If the read fails,
-        // the statement fails and the row keeps its old text.
+        // A later open reads the index from this text. If it fails, the statement fails.
         self.parse_index_sql(&rewritten)?;
         Ok(StoredRewrite::Text(rewritten))
     }
 
     fn schema_builder(&self) -> Result<turso_core::schema::SchemaBuilder> {
-        // The types of PostgreSQL are rows of pg_type, which the typer
-        // reads. The schema of the engine holds none of them.
+        // PostgreSQL types are pg_type rows, which the typer reads.
         turso_core::schema::builtin::schema_builder(self.ident_rules())
     }
 
@@ -453,8 +400,7 @@ impl Dialect for PostgresDialect {
     }
 
     fn engine_table_modules(&self) -> turso_core::dialect::EngineTableModules {
-        // The functions in FROM are the rows of pg_proc, which the typer
-        // chooses. The modules of the engine declare SQLite types.
+        // Functions in FROM come from pg_proc. The engine's modules declare SQLite types.
         turso_core::dialect::EngineTableModules::None
     }
 
@@ -479,16 +425,12 @@ impl Dialect for PostgresDialect {
         RoleKeyword::from_word(word).is_some()
     }
 
-    /// The typer makes the constant of a literal when it analyzes the
-    /// statement, so no expression that the translator writes is a cast
-    /// that cannot fail.
+    /// False: the typer makes literal constants, so the translator writes no cast.
     fn is_constant_that_cannot_fail(&self, _expr: &ast::Expr) -> bool {
         false
     }
 
-    /// PostgreSQL has no function that the engine finds by its name and the
-    /// number of its arguments: the typer chooses the function of each call
-    /// from pg_proc.
+    /// None: the typer chooses each call's function from pg_proc.
     fn resolve_function(&self, _name: &str, _arg_count: usize) -> Result<Option<Func>> {
         Ok(None)
     }
@@ -509,9 +451,7 @@ impl Dialect for PostgresDialect {
         args: &[Register],
     ) -> Result<Value> {
         match func {
-            // The engine's code for a typed call of setval
-            // ([turso_core::dialect::SequenceFunction::SetVal]) checks the value
-            // with this function.
+            // The engine's typed setval code checks the value with this function.
             ScalarFunc::SetVal => turso_core::dialect::call_builtin_scalar(context, func, args),
             _ => unreachable!(
                 "the typer decides the function of a call, and the code of its pg_proc row runs it"
@@ -551,12 +491,8 @@ impl Dialect for PostgresDialect {
         let name_from =
             |expr: &ast::Expr| self.result_column_name_from_subquery(expr, first_column_name);
         match expr {
-            // In a typed statement the chain is typed nodes. A cast is a
-            // Relabel, a CoerceViaIo, an ArrayCoerce, a CoerceToDomain, or a
-            // Func that runs the cast function on its first argument. A Func on the chain is
-            // always a cast, because the translator names a function call
-            // after the function. The typer can also add a cast of its own,
-            // such as the cast of the ELSE to the type of the CASE.
+            // In a typed statement, a cast is a Relabel, CoerceViaIo, ArrayCoerce,
+            // CoerceToDomain, or a Func on its first argument. The typer can add casts too.
             ast::Expr::Typed(typed) => match typed.as_ref() {
                 ast::Typed::Relabel { arg, .. }
                 | ast::Typed::CoerceViaIo { arg, .. }
@@ -663,32 +599,22 @@ impl Dialect for PostgresDialect {
         true
     }
 
-    // A stored expression can name a function, a type or a relation of a
-    // user. The typer reads them from the state of the frontend, which the
-    // load steps of the catalog make (`schema_state::load_steps`).
+    // Stored expressions can name user functions, types and relations, which the
+    // typer reads from the frontend state.
     fn binds_stored_expressions_after_load_steps(&self) -> bool {
         true
     }
 
-    // FIXME(pg-search-path): the schema stores the text of an expression,
-    // and a load binds the text with no search path of a session. So a name
-    // without a schema that the statement found on its search path, such as
-    // a sequence in the body of a function that a DEFAULT calls, is not
-    // found at a load. PostgreSQL stores each object of an expression by
-    // its oid (pg_attrdef.adbin, pg_constraint.conbin), and reads the body
-    // of a function with the search path of the session that calls it.
-    // Stored oids, and an executor of SQL functions, replace this refusal.
-    // An internal error is not such a name: it stays the error of a schema
-    // that cannot be loaded.
+    // FIXME(pg-search-path): a load binds stored text without a session's search_path,
+    // so an unqualified name that the statement found is missing (for example a
+    // sequence in a function body). Internal errors stay schema load errors.
     fn stored_expression_bind_failure(
         &self,
         cause: &LimboError,
         malformed: LimboError,
     ) -> LimboError {
-        // FIXME(pg-engine-errors): this test reads the SQLSTATE that
-        // `sqlstate` chose, which for some variants comes from the text or
-        // from the XX000 default. A match on the internal variants of
-        // `LimboError` replaces it when `sqlstate` has no default.
+        // FIXME(pg-engine-errors): `sqlstate` falls back to XX000 for some variants. Match
+        // on `LimboError` variants once it has no default.
         if crate::error::sqlstate(cause).starts_with("XX") {
             return malformed;
         }
@@ -706,10 +632,8 @@ impl Dialect for PostgresDialect {
         crate::refusal::refusal_error(refusal)
     }
 
-    // A name such as `rowid` or `oid` is an ordinary name, so a table
-    // without such a column gives 42703 (errorMissingColumn in
-    // parse_relation.c). Since PostgreSQL 12 a user table has no `oid`
-    // column, and no system column is the row id.
+    // `rowid` and `oid` are ordinary names (42703 when missing). Since PostgreSQL 12
+    // user tables have no `oid` column.
     fn row_id_names(&self) -> &'static [&'static str] {
         &[]
     }
@@ -750,14 +674,9 @@ impl Dialect for PostgresDialect {
         ForeignKeyOrder::OldestFirst
     }
 
-    // FIXME(pg-triggers): PostgreSQL decides this in the code of its foreign
-    // key triggers. An UPDATE queues the trigger of a key of the referenced
-    // table only when RI_FKey_pk_upd_check_required says so: no old key
-    // column is NULL, and ri_KeysEqual finds, with datum_image_eq, that the
-    // stored bytes of a key column changed. Turso has no such triggers. The
-    // foreign key code of the engine asks this method, and compares the two
-    // keys as records, which hold the stored form of each value. A port of
-    // those triggers would replace this.
+    // FIXME(pg-triggers): PostgreSQL's FK triggers act only when the key's stored bytes
+    // change (RI_FKey_pk_upd_check_required). The engine compares the keys as records.
+    // A port of those triggers would replace this.
     fn referenced_key_change(&self) -> turso_core::dialect::ReferencedKeyChange {
         turso_core::dialect::ReferencedKeyChange::OtherStoredBytes
     }
@@ -907,12 +826,8 @@ impl Dialect for PostgresDialect {
         true
     }
 
-    // FIXME(pg-catalog): the engine gives an expression as written or as
-    // stored, which the typer has not typed, so this finds the regclass
-    // constant by its form. PostgreSQL records the dependency on the
-    // sequence from the regclass constant of the typed expression
-    // (recordDependencyOnExpr). A stored expression that keeps its types
-    // would replace this.
+    // FIXME(pg-catalog): the expression is untyped, so the regclass constant is found by
+    // its form. PostgreSQL uses the typed expression (recordDependencyOnExpr).
     fn sequence_named_by<'a>(
         &self,
         argument: &'a ast::Expr,
@@ -920,9 +835,7 @@ impl Dialect for PostgresDialect {
         use turso_core::dialect::SequenceArgument;
         match argument {
             ast::Expr::Literal(ast::Literal::String(text)) => Some(SequenceArgument::Name(text)),
-            // `'name'::regclass` is the regclass constant that the call
-            // takes. A stored definition holds the oid of the relation in
-            // place of its name.
+            // `'name'::regclass`. A stored definition holds the oid instead of the name.
             ast::Expr::Cast {
                 expr,
                 type_name: Some(type_name),
@@ -930,8 +843,7 @@ impl Dialect for PostgresDialect {
                 let ast::Expr::Literal(ast::Literal::String(text)) = expr.as_ref() else {
                     return None;
                 };
-                // The AST keeps the quotes of a string constant. The text of
-                // an oid has no quote in it.
+                // The AST keeps the string's quotes. An oid's text has none.
                 let oid = text
                     .strip_prefix('\'')
                     .and_then(|text| text.strip_suffix('\''))
@@ -994,8 +906,7 @@ impl Dialect for PostgresDialect {
         true
     }
 
-    /// CREATE TABLE AS gives each column the type of its result column, as
-    /// PostgreSQL does.
+    /// CREATE TABLE AS gives each column its result column's type, as PostgreSQL does.
     fn ctas_declares_registered_types(&self) -> bool {
         true
     }
@@ -1027,24 +938,9 @@ impl Dialect for PostgresDialect {
         self
     }
 
-    /// The typer of the frontend's schema state of `schema`: the built-in
-    /// rows and the rows that statements stored. Without a schema, or for a
-    /// schema that has no state, it is the typer of the built-in rows.
-    ///
-    /// A schema of a database that the frontend opened has no state only
-    /// while the database opens, before the load step of the state has run
-    /// (see [crate::schema_state::load_steps]): the engine then reads the
-    /// stored tables and binds their CHECK constraints, defaults and index
-    /// expressions, and the frontend runs the statements that create its own
-    /// tables. A database that the engine opened without the frontend's open
-    /// functions has no state at all.
-    // Part of the workaround at StoredTable::Wait: the engine reads the
-    // stored tables and binds their expressions before the load step of the
-    // schema state, so this gives the built-in typer, and a stored definition
-    // that names a type, a schema or a function of a user fails to load.
-    // FIXME(pg-schema-load): a fixed load order (schema rows, then the state
-    // tables of the dialect, then the tables, then the stored expressions)
-    // loads the state first; then the `None` arm and `of_no_database()` go.
+    /// The typer of `schema`'s frontend state. The built-in typer while the database opens.
+    // Workaround: part of StoredTable::Wait, so user objects in stored text fail to load.
+    // FIXME(pg-schema-load): a fixed load order would load the state first.
     fn typer<'a>(&'a self, schema: Option<&'a Schema>) -> Option<&'a dyn DialectTyper> {
         Some(match schema.and_then(crate::schema_state::schema_state) {
             Some(state) => state.typer(),
@@ -1054,18 +950,15 @@ impl Dialect for PostgresDialect {
 }
 
 impl PostgresDialect {
-    /// The table of the stored text `sql`, with the types of `state`, the
-    /// state that the frontend loaded from its tables. Without the state, a
-    /// table with a column type of a user gives [StoredTable::Wait], the
-    /// workaround for the order of the schema load.
+    /// The table of stored text `sql`. Without `state`, a table with a user column
+    /// type gives [StoredTable::Wait].
     fn read_stored_table(
         &self,
         state: Option<&crate::schema_state::SchemaState>,
         sql: &str,
         root_page: i64,
     ) -> Result<StoredTable> {
-        // Schema rows written by internal SQLite paths (e.g. sqlite_sequence)
-        // carry no frontend marker and are plain SQLite SQL.
+        // Rows that internal SQLite paths write (sqlite_sequence) have no marker.
         let Some(raw_sql) = decode_stored_pg_schema_sql(sql) else {
             let turso_core::ast::Stmt::CreateTable { tbl_name, body, .. } =
                 turso_core::dialect::parse_table_sql_ast(self, sql)?
@@ -1073,7 +966,7 @@ impl PostgresDialect {
                 unreachable!("parse_table_sql_ast returned a non-CREATE TABLE statement");
             };
             reject_engine_text_of_user_table(tbl_name.name.as_str(), sql)?;
-            // The table is one of the engine, with the types of the engine.
+            // A SQLite table, with SQLite types.
             let table = BTreeTable::from_create_table_ast(
                 &tbl_name,
                 &body,
@@ -1108,20 +1001,13 @@ impl PostgresDialect {
             turso_core::ast::Stmt::CreateTable { tbl_name, body, .. } => {
                 let typer: &dyn DialectTyper = match state {
                     Some(state) => state.typer(),
-                    // The stored text names each type of a user with its
-                    // schema (qualify_stored_type_names), so a table whose
-                    // types are all in pg_catalog does not need the catalog
-                    // tables. An MVCC recovery parses tables before the
-                    // frontend loads its state (build_schema_from_rows).
-                    // Part of the workaround at StoredTable::Wait: the
-                    // built-in typer, because the state is not loaded yet.
-                    // FIXME(pg-schema-load): deleted with StoredTable::Wait.
+                    // Workaround: part of StoredTable::Wait. A table with only pg_catalog
+                    // types can use the built-in typer. FIXME(pg-schema-load): deleted with it.
                     None if !names_a_type_of_a_user(&body) => {
                         crate::typer::PgTyper::of_no_database()
                     }
-                    // The workaround at StoredTable::Wait: the types of users
-                    // are in the catalog tables, which the frontend reads
-                    // after the schema rows. FIXME(pg-schema-load): deleted with it.
+                    // Workaround: StoredTable::Wait. User types are in catalog tables that
+                    // load later. FIXME(pg-schema-load): deleted with it.
                     None => return Ok(StoredTable::Wait),
                 };
                 let mut table = BTreeTable::from_create_table_ast(
@@ -1130,8 +1016,8 @@ impl PostgresDialect {
                     root_page,
                     true,
                     self.ident_rules(),
-                    // The stored definition has no session. It names each
-                    // type that is not in pg_catalog with its schema.
+                    // The stored definition has no session. It qualifies every type
+                    // outside pg_catalog.
                     ColumnTyping {
                         typer: Some(typer),
                         search_order: &[],
@@ -1139,7 +1025,7 @@ impl PostgresDialect {
                         primary_key_implies_not_null: self.primary_key_implies_not_null(),
                     },
                 )?;
-                // ALTER TABLE changes this text, and not a print of the table.
+                // ALTER TABLE edits this text, not a print of the table.
                 table.dialect_sql = Some(sql.into());
                 Ok(StoredTable::Table(Box::new(table)))
             }
@@ -1157,13 +1043,8 @@ impl DialectChecks for PostgresDialect {
         let not_supported =
             |what: &str| Err(turso_core::LimboError::NotSupported(what.to_string()));
         if term.set_operation {
-            // FIXME(pg-recursive-union): the engine reads a recursive term
-            // that is a set operation as SQLite does: each of its SELECTs
-            // runs for each row of the queue. PostgreSQL permits the
-            // reference to the CTE only in the last SELECT
-            // (checkWellFormedRecursion), and runs the set operation on all
-            // rows of a step. A recursive query that the engine runs for
-            // each step replaces this.
+            // FIXME(pg-recursive-union): the engine runs each SELECT of a set-operation
+            // recursive term per queued row. PostgreSQL runs the set operation on the whole step.
             return not_supported("a recursive query whose recursive term is a set operation");
         }
         if term.aggregates {
@@ -1175,17 +1056,12 @@ impl DialectChecks for PostgresDialect {
             ));
         }
         if term.distinct {
-            // FIXME(pg-recursive-union): the engine runs the recursive term
-            // one time for each row of the queue, so its DISTINCT sees one
-            // row of the step. PostgreSQL runs the term one time for all
-            // rows of a step (ExecRecursiveUnion), and its DISTINCT sees
-            // them all.
+            // FIXME(pg-recursive-union): the engine runs the recursive term once per queued
+            // row, so DISTINCT sees one row. PostgreSQL's sees the whole step.
             return not_supported("DISTINCT in the recursive term of a recursive query");
         }
         if term.group_by || term.window {
-            // FIXME(pg-recursive-union): for the same cause, GROUP BY and a
-            // window function see one row of the step. PostgreSQL runs them
-            // on all rows of a step.
+            // FIXME(pg-recursive-union): same cause for GROUP BY and window functions.
             return not_supported(
                 "GROUP BY or a window function in the recursive term of a recursive query",
             );
@@ -1193,10 +1069,8 @@ impl DialectChecks for PostgresDialect {
         Ok(())
     }
 
-    // cookDefault (heap.c) for a generated column, ComputeIndexAttrs and
-    // CheckPredicate (indexcmds.c) for an index. The typer gives the
-    // volatility of each function that it chose (pg_proc.provolatile).
-    // PostgreSQL accepts a CHECK and a policy that are not immutable.
+    // cookDefault for a generated column, ComputeIndexAttrs and CheckPredicate for an
+    // index. PostgreSQL accepts a CHECK or policy that is not immutable.
     fn check_schema_expression_is_immutable(
         &self,
         kind: turso_core::dialect::SelfReference,
@@ -1223,13 +1097,12 @@ impl DialectChecks for PostgresDialect {
         Ok(())
     }
 
-    // The typer gives a column its array type (a row of pg_type).
+    // The typer gives a column its array type.
     fn check_array_column_type(&self) -> Result<()> {
         Ok(())
     }
 
-    // The typer gives a column its type when the column is built, and
-    // refuses a type name that pg_type does not have (42704).
+    // The typer refuses a type name that pg_type does not have (42704).
     fn check_column_type(
         &self,
         _column: &ast::ColumnDefinition,
@@ -1239,51 +1112,35 @@ impl DialectChecks for PostgresDialect {
         Ok(())
     }
 
-    // FIXME(pg-typer-hooks): the engine reads the state of the sequence
-    // from registers, and a register that stands for a value has no type
-    // (see `value_type` in core/translate/expr/typed.rs). In PostgreSQL a
-    // sequence is a relation with one row and the columns last_value
-    // bigint, log_cnt bigint and is_called boolean. Typed constants for
-    // the state, or a scan of the sequence as a relation, would replace
-    // this refusal.
+    // FIXME(pg-typer-hooks): the engine reads sequence state from untyped registers.
+    // Typed constants, or scanning the sequence as a relation, would replace this.
     fn check_reads_sequence_as_relation(&self) -> Result<()> {
         Err(turso_core::LimboError::NotSupported(
             "reading a sequence as a relation is not supported".to_string(),
         ))
     }
 
-    // FIXME(pg-opfamily): the tree of a WITHOUT ROWID table orders its rows
-    // as the engine compares the stored values of the primary key.
-    // PostgreSQL has no such table: its primary key is an index, which is
-    // in the order of the operator class of each key column. The parser of
-    // this frontend writes no such table.
+    // FIXME(pg-opfamily): a WITHOUT ROWID table orders rows by SQLite comparison, not
+    // by opclass. PostgreSQL has no such tables, and the parser writes none.
     fn check_without_rowid_table(&self) -> Result<()> {
         Err(turso_core::LimboError::NotSupported(
             "a WITHOUT ROWID table".to_string(),
         ))
     }
 
-    // The engine reads the name of the clause as the name of one of its own
-    // collations. A collation of PostgreSQL is a row of pg_collation, so the
-    // engine must not read the name.
+    // The engine would read the name as one of its own collations. PostgreSQL
+    // collations are pg_collation rows.
     fn check_collate_clause(&self, place: turso_core::dialect::CollatePlace) -> Result<()> {
         use turso_core::dialect::CollatePlace;
         Err(turso_core::LimboError::NotSupported(
             match place {
-                // FIXME(pg-collation): PostgreSQL stores the collation of
-                // each key column in pg_index.indcollation and gives it to
-                // the comparison function of the key. An index key here has
-                // the collation of its column or of its expression only.
+                // FIXME(pg-collation): PostgreSQL keeps a key collation in pg_index.indcollation.
+                // Here a key has only its column's or expression's collation.
                 CollatePlace::IndexKey => "COLLATE in an index key",
-                // The grammar of PostgreSQL has no COLLATE in the key of a
-                // PRIMARY KEY or UNIQUE constraint (a syntax error), so the
-                // parser of this frontend gives the engine no such key.
+                // PostgreSQL's grammar has no COLLATE in a constraint key, so this cannot happen.
                 CollatePlace::ConstraintKey => "COLLATE in the key of a constraint",
-                // PostgreSQL accepts only the name or the position of a
-                // result column as an ORDER BY term of a set operation
-                // (transformSetOperationStmt), and this dialect says so
-                // (CompoundOrderByTerms::FirstArmName), so no term with a
-                // COLLATE reaches the place.
+                // A set operation's ORDER BY takes only result column names or positions
+                // (CompoundOrderByTerms::FirstArmName), so this cannot happen.
                 CollatePlace::CompoundOrderBy => "COLLATE in the ORDER BY of a set operation",
             }
             .to_string(),
@@ -1305,12 +1162,8 @@ impl DialectChecks for PostgresDialect {
             return Ok(());
         };
         if primary_key_is_grouped {
-            // FIXME(pg-functional-dependency): PostgreSQL accepts a column
-            // of a table whose primary key the query groups by
-            // (check_functional_grouping), and records a dependency of a
-            // view on the key. The engine has no such dependency. The
-            // check of pg_constraint and the dependency replace this
-            // refusal.
+            // FIXME(pg-functional-dependency): PostgreSQL accepts a column of a table grouped
+            // by its primary key (check_functional_grouping). That needs a view dependency.
             return Err(turso_core::LimboError::NotSupported(
                 "a column that depends on the grouped primary key of its table is not supported"
                     .to_string(),
@@ -1342,16 +1195,8 @@ impl DialectChecks for PostgresDialect {
         if old == new {
             return Ok(());
         }
-        // FIXME(pg-plancache): PostgreSQL keeps the types that Parse found
-        // for the parameters of a prepared statement. When a change of the
-        // schema makes it plan the statement again, it analyzes the
-        // statement with these types fixed (RevalidateCachedQuery in
-        // plancache.c calls pg_analyze_and_rewrite_fixedparams), so a
-        // parameter never changes its type, and a statement that does not
-        // type with them fails with the error of the parser. The engine
-        // types the statement again from nothing, and the values bound
-        // before are in the stored form of the old types. A typer that
-        // takes fixed types for the parameters would replace this refusal.
+        // FIXME(pg-plancache): PostgreSQL replans with the parameter types fixed. The engine
+        // retypes from scratch, and old bound values have the old types' stored form.
         Err(sqlstate_error(
             ERRCODE_FEATURE_NOT_SUPPORTED,
             "a change of the schema gives a parameter of a prepared statement another type, which is not supported",
@@ -1363,11 +1208,8 @@ impl DialectChecks for PostgresDialect {
         Err(crate::error::not_supported("capture_data_changes"))
     }
 
-    // FIXME(pg-storage-names): PostgreSQL accepts a name that starts with
-    // sqlite_ or __turso_. The engine keeps these prefixes for its own
-    // tables and for the stored names of the objects of a schema. Stored
-    // names that cannot meet the names of the engine would let tursopg
-    // accept them.
+    // FIXME(pg-storage-names): the engine reserves sqlite_ and __turso_ for its own
+    // names. PostgreSQL accepts them.
     fn check_reserved_object_name(&self, name: &str) -> Result<()> {
         Err(sqlstate_error(
             ERRCODE_FEATURE_NOT_SUPPORTED,
@@ -1379,8 +1221,7 @@ impl DialectChecks for PostgresDialect {
         ))
     }
 
-    // The typer finds a declared type in pg_type when it types the
-    // parameter, and refuses a name that is not there.
+    // The typer refuses a declared type that pg_type does not have.
     fn check_declared_parameter_type(
         &self,
         _schema: &Schema,
@@ -1490,11 +1331,8 @@ impl DialectChecks for PostgresDialect {
     }
 
     fn check_conflict_target_predicate(&self) -> Result<()> {
-        // FIXME(pg-predtest): PostgreSQL matches a partial unique index when
-        // the WHERE of the target implies the WHERE of the index
-        // (predicate_implied_by in predtest.c). tursopg compares the two as
-        // written, so it cannot tell whether such an index matches. A port
-        // of predtest.c would replace this refusal.
+        // FIXME(pg-predtest): PostgreSQL matches a partial unique index when the target's
+        // WHERE implies it (predtest.c). tursopg can only compare them as written.
         Err(sqlstate_error(
             ERRCODE_FEATURE_NOT_SUPPORTED,
             "an ON CONFLICT target whose WHERE is not the WHERE of a partial unique index with its keys is not supported",
@@ -1503,11 +1341,8 @@ impl DialectChecks for PostgresDialect {
     }
 
     fn check_returning_subquery_reads_target(&self, table: &str) -> Result<()> {
-        // FIXME(pg-snapshot): PostgreSQL computes a subquery of RETURNING on
-        // the snapshot of the statement, so it does not see the rows that
-        // the statement writes. The engine computes it after each write and
-        // reads the table as it is then. Reading the table as it was before
-        // the statement would replace this refusal.
+        // FIXME(pg-snapshot): PostgreSQL's RETURNING subquery sees the table before the
+        // statement. The engine's sees each write.
         Err(sqlstate_error(
             ERRCODE_FEATURE_NOT_SUPPORTED,
             format!("a subquery in RETURNING that reads the table \"{table}\" of the statement is not supported"),
@@ -1519,14 +1354,10 @@ impl DialectChecks for PostgresDialect {
         &self,
         binds_with_from: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
-        // A list that does not bind with the tables of FROM either gets
-        // the error of that bind, as transformReturningList gives it.
+        // A list that does not bind with the FROM tables either gets that bind's error.
         binds_with_from()?;
-        // FIXME(pg-update-from-returning): PostgreSQL's RETURNING reads the
-        // row of each table of FROM that joined the updated row. The engine
-        // keeps only the row of the target table for RETURNING. Keeping the
-        // rows of the FROM tables for the RETURNING list would replace this
-        // refusal.
+        // FIXME(pg-update-from-returning): the engine keeps only the target row for
+        // RETURNING, not the joined FROM rows.
         Err(sqlstate_error(
             ERRCODE_FEATURE_NOT_SUPPORTED,
             "RETURNING a column of a table of FROM in UPDATE is not supported",
@@ -1541,8 +1372,7 @@ impl DialectChecks for PostgresDialect {
         names: usize,
         _recursive: bool,
     ) -> Result<()> {
-        // analyzeCTETargetList (parse_cte.c). The columns that have no name
-        // in the list keep the names of the query.
+        // analyzeCTETargetList. Unnamed columns keep the query's names.
         if names <= columns {
             return Ok(());
         }
@@ -1564,13 +1394,8 @@ impl DialectChecks for PostgresDialect {
                 format!("argument of {clause} must not contain variables"),
                 None,
             )),
-            // FIXME(pg-correlated-limit): PostgreSQL binds LIMIT and OFFSET in
-            // the scope of the query, so they can read a column of an
-            // enclosing query, and computes them again for each row of the
-            // enclosing query. Core binds them with no tables, as SQLite
-            // does, and computes them once. Binding them with the enclosing
-            // queries and computing them in the loop of the subquery would
-            // replace this refusal.
+            // FIXME(pg-correlated-limit): PostgreSQL's LIMIT and OFFSET can read an outer
+            // column and are computed per outer row. Core binds them with no tables, once.
             turso_core::dialect::RowCountColumn::OfEnclosingQuery => Err(sqlstate_error(
                 ERRCODE_FEATURE_NOT_SUPPORTED,
                 format!("a column of an enclosing query in {clause} is not supported"),
@@ -1768,22 +1593,12 @@ impl DialectChecks for PostgresDialect {
         if !is_stored_root_table() {
             return Ok(());
         }
-        // FIXME(pg-catalog): PostgreSQL finds a relation by its row of
-        // pg_class (RangeVarGetRelidExtended), and answers 42P01 when no
-        // schema of the lookup has a row with the name. The schema table of
-        // the engine and the tables that the engine and the frontend keep
-        // for themselves, such as `__turso_internal_authid`, are not
-        // relations of PostgreSQL. tursopg finds a table in the schema of
-        // the engine, which has them in its root namespace, so this code
-        // refuses each stored table of that namespace that is not behind the
-        // overlay of a catalog. A lookup of the relation in pg_class would
-        // replace it.
+        // FIXME(pg-catalog): the engine's schema table and internal tables are not
+        // PostgreSQL relations, so a stored table in the root namespace without a catalog
+        // overlay is refused. A pg_class lookup would replace this.
         let relation = match namespace {
-            // The parser of the frontend gives `main`, the name of the
-            // engine for the main database, to the qualifiers pg_catalog
-            // and information_schema (`schema_qualifier`), and refuses a
-            // statement that writes `main`. So the error names pg_catalog
-            // for a statement that wrote information_schema too.
+            // The parser maps pg_catalog and information_schema to `main` and refuses `main`,
+            // so the error says pg_catalog.
             Some("main") => format!("pg_catalog.{table}"),
             Some(namespace) => format!("{namespace}.{table}"),
             None => table.to_owned(),
@@ -1859,11 +1674,8 @@ pub fn decode_stored_pg_schema_sql(sql: &str) -> Option<&str> {
     sql.strip_prefix(POSTGRES_TABLE_SQL_PREFIX)
 }
 
-/// Refuses `sql`, text of the engine, as the stored text of the table with
-/// the engine name `name` when the table is one of a user. The dialect
-/// writes each table of a user as PostgreSQL text with its marker. Text
-/// without the marker has no PostgreSQL types, and to read it with the
-/// types of the engine would give a table that no statement can use.
+/// Refuses SQLite text as the stored text of a user table. User tables are always
+/// stored as marked PostgreSQL text.
 fn reject_engine_text_of_user_table(name: &str, sql: &str) -> Result<()> {
     if is_engine_name_of_user_table(name) {
         return Err(LimboError::Corrupt(format!(
@@ -1873,18 +1685,14 @@ fn reject_engine_text_of_user_table(name: &str, sql: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether the engine name `name` is the name of a table of a user: a table
-/// in a namespace, which is a schema of PostgreSQL. A table that the engine
-/// makes for itself is in no namespace.
-// FIXME(pg-catalog): a temporary table is in no namespace of the engine
-// (PostgreSQL has it in the schema pg_temp_N of pg_class.relnamespace), so
-// its name does not say that a user made it.
+/// Whether engine name `name` is a user table: one in a namespace.
+// FIXME(pg-catalog): a temporary table is in no engine namespace, so its name does
+// not say that a user made it.
 fn is_engine_name_of_user_table(name: &str) -> bool {
     turso_core::namespace::demangle_name(true, name).0 != NamespaceId::ROOT
 }
 
-/// Whether a column of the stored table `body` has a type in a schema
-/// other than pg_catalog.
+/// Whether a column of `body` has a type outside pg_catalog.
 fn names_a_type_of_a_user(body: &ast::CreateTableBody) -> bool {
     table_columns(body).iter().any(|column| {
         column
@@ -1947,8 +1755,7 @@ pub(crate) fn is_system_table_name(name: &str) -> bool {
         .any(|prefix| name.starts_with(prefix))
 }
 
-/// The oid of relation `name` of `namespace`, from its stored class row,
-/// or None when `name` is not a relation of `namespace`.
+/// The oid from the stored class row. None when `name` is not a relation of `namespace`.
 pub(crate) fn stored_relation_oid(
     schema: &Schema,
     namespace: NamespaceId,
@@ -1961,9 +1768,8 @@ pub(crate) fn stored_relation_oid(
     )
 }
 
-/// The oid of relation `name` of `namespace`, a relation that the engine's
-/// schema has. Every such relation has a class row: the frontend refuses a
-/// database whose relations predate the catalog.
+/// The oid of a relation in the engine's schema. Every such relation has a class
+/// row, because a database whose relations predate the catalog is refused.
 fn relation_oid(schema: &Schema, namespace: NamespaceId, name: &str) -> i64 {
     stored_relation_oid(schema, namespace, name).expect("each relation has a class row")
 }
@@ -2015,9 +1821,8 @@ pub(crate) fn catalog_name_by_oid(oid: i64) -> Option<&'static str> {
         .map(|catalog| catalog.name)
 }
 
-// Each catalog and system view whose rows the frontend makes on each read
-// is registered and given its pg_class identity here. The oids and kinds
-// were checked against PostgreSQL 18 after initdb.
+// The catalogs and system views whose rows are built on each read, with their
+// pg_class identity. Checked against PostgreSQL 18 after initdb.
 macro_rules! snapshot_catalogs {
     ($(($oid:expr, $name:literal, $table:ident, $kind:ident, $shared:expr)),* $(,)?) => {
         $(impl $table {
@@ -2052,16 +1857,13 @@ snapshot_catalogs! {
     (12033, "pg_tables", PgTablesTable, View, false),
 }
 
-/// The catalogs of PostgreSQL that the frontend does not serve.
 const UNSERVED_CATALOGS: &[&str] = &[
-    // The engine holds the roles of a database, and the view pg_roles
-    // shows them. The built-in rows alone would not have the roles that
-    // statements created.
+    // The engine holds the roles, and pg_roles shows them. Built-in rows would miss
+    // the roles that statements created.
     "pg_authid",
 ];
 
-/// The catalogs of PostgreSQL that no statement of tursopg writes. Their
-/// rows are the built-in rows of the binary.
+/// The catalogs that no statement writes. Their rows are the built-in rows.
 fn builtin_row_catalogs() -> impl Iterator<Item = &'static turso_pg_catalog::BuiltinCatalog> {
     turso_pg_catalog::BUILTIN_CATALOGS.iter().filter(|catalog| {
         !SNAPSHOT_CATALOGS
@@ -2072,8 +1874,7 @@ fn builtin_row_catalogs() -> impl Iterator<Item = &'static turso_pg_catalog::Bui
     })
 }
 
-/// The pg_class identity of each catalog and system view that the frontend
-/// serves: its oid, its name, its kind and whether all databases share it.
+/// The pg_class oid, name, kind and shared flag of each served catalog and system view.
 pub(crate) static BUILTIN_CATALOGS: LazyLock<Vec<(i64, &'static str, RelationKind, bool)>> =
     LazyLock::new(|| {
         let mut catalogs = SNAPSHOT_CATALOGS.to_vec();
@@ -2564,11 +2365,8 @@ struct TypeFacts {
     datetime_precision: Option<i64>,
 }
 
-/// FIXME(pg-information-schema): This ports the helpers `_pg_char_max_length`,
-/// `_pg_char_octet_length`, `_pg_numeric_precision`, `_pg_numeric_precision_radix`,
-/// `_pg_numeric_scale` and `_pg_datetime_precision` of PostgreSQL's
-/// `information_schema.sql`, which name each type by its oid as this does. The FIXME
-/// on `InformationSchemaColumnsTable` says what removes it.
+/// FIXME(pg-information-schema): port of the `_pg_char_max_length` family of
+/// helpers of `information_schema.sql`. See the FIXME on `InformationSchemaColumnsTable`.
 fn type_facts(type_oid: Oid, typmod: i64) -> TypeFacts {
     const BPCHAR: Oid = 1042;
     const VARCHAR: Oid = 1043;
@@ -2587,7 +2385,7 @@ fn type_facts(type_oid: Oid, typmod: i64) -> TypeFacts {
     const TIMESTAMPTZ: Oid = 1184;
     const TIMETZ: Oid = 1266;
     const INTERVAL: Oid = 1186;
-    // pg_encoding_max_length of UTF8, the encoding of a database of tursopg.
+    // pg_encoding_max_length of UTF8, the only tursopg encoding.
     const UTF8_MAXIMUM_OCTETS: i64 = 4;
 
     let character_maximum_length = match type_oid {
@@ -2647,20 +2445,15 @@ struct ColumnType {
     data_type: String,
     udt_schema: String,
     udt_name: String,
-    /// For a column of a domain: the schema and the name of the domain,
-    /// typnotnull and typtypmod.
+    /// For a domain: its schema, name, typnotnull and typtypmod.
     domain: Option<(String, String, bool, i32)>,
-    /// The type that the facts of the column come from: the base type of a
-    /// domain, else the type of the column (`_pg_truetypid`).
+    /// `_pg_truetypid`: a domain's base type, else the column's type.
     true_type: Oid,
 }
 
-/// FIXME(pg-information-schema): This ports the `data_type`, `domain_schema`,
-/// `domain_name` and `udt_name` parts of the `columns` view of PostgreSQL's
-/// `information_schema.sql`: for a domain, the parts of its base type and the name of
-/// the domain; ARRAY for an array, `format_type` for a type of `pg_catalog`, and
-/// USER-DEFINED for any other type. Like the view, it reads `pg_type`. The FIXME on
-/// `InformationSchemaColumnsTable` says what removes it.
+/// FIXME(pg-information-schema): port of `data_type`, `domain_schema`, `domain_name`
+/// and `udt_name` of the `information_schema.columns` view. See the FIXME on
+/// `InformationSchemaColumnsTable`.
 fn column_type(
     namespaces: &HashMap<i64, String>,
     user_types: Option<&crate::user_types::TypeCatalog>,
@@ -2707,7 +2500,7 @@ fn column_type(
     }
 }
 
-/// The columns of a row of pg_type that information_schema.columns reads.
+/// The pg_type columns that information_schema.columns reads.
 struct InformationSchemaType {
     typname: String,
     typnamespace: Oid,
@@ -2719,8 +2512,7 @@ struct InformationSchemaType {
     typtypmod: i32,
 }
 
-/// The row of pg_type of `type_oid`: a built-in type, or a type of a user in
-/// `user_types`.
+/// A built-in type, or a user type from `user_types`.
 fn information_schema_type(
     user_types: Option<&crate::user_types::TypeCatalog>,
     type_oid: Oid,
@@ -2846,18 +2638,16 @@ impl SnapshotRows for InformationSchemaColumnsTable {
 
         let catalog = current_database_name(conn);
         let namespaces = namespace_names(conn);
-        // Without the state of the frontend, the database has no types of
-        // users.
+        // Without the frontend state, there are no user types.
         let schema = conn.current_schema();
         let state = crate::schema_state::schema_state(&schema);
         let user_types = state.map(|state| state.types.clone());
-        // format_type names the type with the search path of the session.
+        // format_type uses the session's search_path.
         let typer = crate::sql_functions::schema_typer(&schema)
             .typer()
             .searching(crate::typer::session_search_path(conn));
 
-        // PostgreSQL's view prints each default with pg_get_expr, so a
-        // default that cannot be printed makes its cell fail.
+        // PostgreSQL's view uses pg_get_expr, so an unprintable default fails its cell.
         let defaults: HashMap<(i64, i64), Value> = attrdef_entries(conn)
             .iter()
             .map(|entry| {
@@ -3011,8 +2801,7 @@ impl SnapshotRows for PgAttributeTable {
     fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
         let schema = conn.current_schema();
         let mut rows = Vec::new();
-        // Without the state of the frontend, the database has no types of
-        // users.
+        // Without the frontend state, there are no user types.
         let user_types =
             crate::schema_state::schema_state(&schema).map(|state| state.types.clone());
         let attribute_row = |relation_oid: i64,
@@ -3030,8 +2819,7 @@ impl SnapshotRows for PgAttributeTable {
 
         let roles = schema_roles(&schema);
         let classes = crate::classes::class_catalog(&schema);
-        // attacl of the column `column` of a relation whose columns have
-        // the lists `acls`.
+        // The attacl of `column`, given its relation's column ACLs.
         let column_acl = |acls: Option<&crate::acl::ColumnAcls>, column: &str| {
             acls.and_then(|acls| acls.get(column))
                 .map_or(Value::Null, |acl| {
@@ -3085,11 +2873,8 @@ impl SnapshotRows for PgAttributeTable {
                 .expect("an index has a table");
             for (position, indexed) in index.columns.iter().enumerate() {
                 let column = match &indexed.bound_expression {
-                    // ConstructTupleDescriptor gives the column of an
-                    // expression the type, the typmod and the collation of
-                    // the expression, and no dimensions.
-                    // The name comes from the stored text of the index
-                    // (PgAttributeTable::row_queries).
+                    // ConstructTupleDescriptor: an expression column gets the expression's type,
+                    // typmod and collation, and no dimensions. Its name comes later (row_queries).
                     Some(expression) => AttributeColumn {
                         name: None,
                         value_type: Some(index_expression_type(&schema, &table, expression)),
@@ -3140,8 +2925,7 @@ impl SnapshotRows for PgAttributeTable {
         rows
     }
 
-    /// The name of each column of an index that is an expression. The
-    /// stored text of the index gives it ([index_expression_column_name]).
+    /// Names the expression columns of indexes from the index's stored text.
     fn row_queries(conn: &Connection, rows: &[Vec<Value>]) -> Vec<RowQuery> {
         let schema = conn.current_schema();
         let Some(classes) = crate::classes::class_catalog(&schema) else {
@@ -3177,23 +2961,18 @@ impl SnapshotRows for PgAttributeTable {
     }
 }
 
-/// The positions of the columns of pg_attribute that
-/// [PgAttributeTable::row_queries] reads.
+/// pg_attribute column positions that [PgAttributeTable::row_queries] reads.
 const ATTRIBUTE_ATTRELID: usize = 0;
 const ATTRIBUTE_ATTNAME: usize = 1;
 const ATTRIBUTE_ATTNUM: usize = 4;
 
-/// The attname cell of a column of an index that is an expression, before
-/// [PgAttributeTable::row_queries] gives it the name.
+/// Placeholder until [PgAttributeTable::row_queries] fills the name.
 fn expression_column_name_cell() -> Value {
     crate::catalog_columns::unsupported_cell("the name of an expression column of an index")
 }
 
-/// Fills attname of a column of an index from `row`: the stored text of the
-/// index and the number of the column. PostgreSQL names the column when it
-/// makes the index, from the parse tree of the statement
-/// (ChooseIndexColumnNames), and the stored text of an index with an
-/// expression is the text of its statement.
+/// Fills an index expression column's attname from the index's stored text, as
+/// ChooseIndexColumnNames does from the statement.
 fn index_expression_column_name(row: &turso_core::Row, cells: &mut [Value]) -> Result<()> {
     let sql = row.get::<&str>(0)?;
     let attnum = row.get::<i64>(1)?;
@@ -3208,19 +2987,17 @@ fn index_expression_column_name(row: &turso_core::Row, cells: &mut [Value]) -> R
     Ok(())
 }
 
-/// The values of a pg_attribute row that the type of the column does not
-/// give and that only a column of a table can have.
+/// pg_attribute values that only a table column can have.
 struct AttributeExtras {
     has_default: bool,
     identity: &'static str,
     generated: &'static str,
-    /// attacl: the privileges on the column, as text. Null when no role has
-    /// a privilege on the column alone.
+    /// attacl as text. Null when no role has a privilege on the column alone.
     acl: Value,
 }
 
 impl AttributeExtras {
-    /// A column of a catalog, of a view, of an index or of a sequence.
+    /// For columns of catalogs, views, indexes and sequences.
     const NONE: Self = Self {
         has_default: false,
         identity: "",
@@ -3229,14 +3006,10 @@ impl AttributeExtras {
     };
 }
 
-/// The pg_attribute row of `column`, the column at `position` of the
-/// relation `relation_oid`. The type of the column gives atttypid, attlen,
-/// atttypmod, attbyval, attalign, attstorage and attcollation, as its row of
-/// pg_type has them.
-/// What a row of pg_attribute shows of a column of a relation.
+/// What a pg_attribute row shows of a relation's column.
 struct AttributeColumn<'a> {
-    /// None for a column of an index that is an expression, whose name a
-    /// query fills later ([PgAttributeTable::row_queries]).
+    /// None for an index expression column. A query fills it later
+    /// ([PgAttributeTable::row_queries]).
     name: Option<&'a str>,
     /// None when the engine gives the column no type.
     value_type: Option<ast::ValueType>,
@@ -3255,8 +3028,7 @@ impl<'a> From<&'a turso_core::schema::Column> for AttributeColumn<'a> {
     }
 }
 
-/// The type of `expression`, a key of an index on `table` that the load of
-/// the schema bound (exprType, exprTypmod and exprCollation).
+/// exprType, exprTypmod and exprCollation of a bound index key.
 fn index_expression_type(
     schema: &Schema,
     table: &BTreeTable,
@@ -3264,8 +3036,8 @@ fn index_expression_type(
 ) -> ast::ValueType {
     let typer = match crate::schema_state::schema_state(schema) {
         Some(state) => state.typer(),
-        // Part of the workaround at StoredTable::Wait: the load binds index
-        // expressions before the state is loaded. FIXME(pg-schema-load): deleted with it.
+        // Workaround: part of StoredTable::Wait. The load binds index expressions before
+        // the state loads. FIXME(pg-schema-load): deleted with it.
         None => crate::typer::PgTyper::of_no_database(),
     };
     typer
@@ -3275,8 +3047,7 @@ fn index_expression_type(
         .unwrap_or_else(|error| panic!("a bound key of an index has a type: {error}"))
 }
 
-/// The table of the columns of a bound key of an index: the columns that
-/// are bound to [ast::TableInternalId::SELF_TABLE].
+/// The columns of a bound index key: those bound to [ast::TableInternalId::SELF_TABLE].
 struct IndexedTable<'a>(&'a BTreeTable);
 
 impl ast::BoundTypes for IndexedTable<'_> {
@@ -3324,11 +3095,8 @@ fn attribute_row(
                 Value::from_i64(i64::from(ty.collation.0)),
             ]
         }
-        // FIXME(pg-typer-contract): The engine gives no type to a column of
-        // a view, to an expression of an index and to a column of a virtual
-        // table whose type the typer refuses. PostgreSQL has the type of
-        // each of them. A read of one of these cells fails until the engine
-        // types these columns.
+        // FIXME(pg-typer-contract): the engine does not type view columns, index
+        // expressions, or virtual table columns that the typer refuses. Reading them fails.
         None => std::array::from_fn(|_| {
             crate::catalog_columns::unsupported_cell(
                 "the type of a column that is not a column of a table",
@@ -3573,8 +3341,7 @@ impl SnapshotRows for PgAuthMembersTable {
     }
 }
 
-/// Virtual table implementation for pg_catalog.pg_proc: the built-in rows
-/// of the binary and the rows of the functions that users created.
+/// pg_proc: the built-in rows and the user functions.
 #[derive(Debug)]
 struct PgProcTable;
 
@@ -3706,10 +3473,8 @@ fn sql_function_rows(conn: &Connection) -> Vec<Vec<Value>> {
         })
         .collect()
 }
-/// The name of the database that `conn` is connected to: the stem of the
-/// name of its file, or `:memory:`. Each place that names the database
-/// reads it here, and pg_database gives it to the row of
-/// [`turso_pg_catalog::MY_DATABASE_ID`].
+/// The current database's name: its file stem, or `:memory:`. Every place that
+/// names the database uses this.
 pub(crate) fn current_database_name(conn: &Connection) -> String {
     let path = conn.db_file_path();
     std::path::Path::new(path)
@@ -3719,8 +3484,7 @@ pub(crate) fn current_database_name(conn: &Connection) -> String {
         .to_string()
 }
 
-/// `pg_database`: the built-in rows of PostgreSQL, where the row of
-/// `postgres` is the database of the connection and has its name.
+/// `pg_database`: the built-in rows, with `postgres` renamed to the current database.
 #[derive(Debug)]
 struct PgDatabaseTable;
 
@@ -3763,9 +3527,8 @@ impl SnapshotRows for PgDatabaseTable {
                     row[datname] = Value::build_text(name.clone());
                     return Some(row);
                 }
-                // A file named after a template database, such as
-                // `template1.db`: the database of the connection has the
-                // name, and the unique index of datname allows one row.
+                // A file named like a template database (`template1.db`): the current database
+                // takes the name, and datname is unique.
                 (row[datname].to_text() != Some(name.as_str())).then_some(row)
             })
             .collect()
@@ -3959,10 +3722,9 @@ struct CatalogPolicy<'a> {
     namespace: NamespaceId,
     table_name: &'a str,
     policy: &'a RowPolicy,
-    /// The `USING` condition as PostgreSQL prints it, or the cell of a
-    /// condition that cannot be printed.
+    /// The `USING` condition as PostgreSQL prints it, or an unprintable cell.
     qual: Option<Value>,
-    /// The `WITH CHECK` condition, as `qual` has it.
+    /// The `WITH CHECK` condition, like `qual`.
     with_check: Option<Value>,
 }
 
@@ -3979,8 +3741,7 @@ fn catalog_policies<'a>(conn: &Connection, schema: &'a Schema) -> Vec<CatalogPol
         let Some(table) = schema.get_table(class.relnamespace, &class.relname) else {
             continue;
         };
-        // PostgreSQL's view prints each condition with pg_get_expr, so a
-        // condition that cannot be printed makes its cell fail.
+        // PostgreSQL's view uses pg_get_expr, so an unprintable condition fails its cell.
         let condition_text = |sql: &Option<String>| {
             let text = crate::policies::condition_text(
                 conn,
@@ -4029,9 +3790,7 @@ impl SnapshotRows for PgIndexesTable {
                 Value::build_text(index.table.name.as_str().to_string()),
                 Value::build_text(index.name.clone()),
                 Value::Null,
-                // PostgreSQL's view prints the definition with
-                // pg_get_indexdef, so an index that cannot be printed makes
-                // its cell fail.
+                // PostgreSQL's view uses pg_get_indexdef, so an unprintable index fails its cell.
                 index_definition(
                     conn,
                     &index,
@@ -4050,14 +3809,11 @@ impl SnapshotRows for PgIndexesTable {
 // pg_constraint
 // ──────────────────────────────────────────────────────────────────────
 
-/// The names of the constraints of a namespace. Each name has the oids of
-/// the tables that have a constraint with the name. The name of a CHECK of
-/// a domain has no table.
+/// Constraint names of a namespace, each with the oids of the tables that use it.
+/// A domain CHECK has no table.
 pub(crate) type ConstraintNames = HashMap<String, Vec<i64>>;
 
-/// The names of the constraints of the namespace `namespace` of the main
-/// database, as pg_constraint lists them: the constraints of its tables and
-/// of its domains.
+/// The constraint names of `namespace`, of its tables and its domains.
 pub(crate) fn constraint_names(schema: &Schema, namespace: NamespaceId) -> ConstraintNames {
     let mut names = ConstraintNames::default();
     let namespace_oid = namespace_oid(namespace);
@@ -4070,16 +3826,14 @@ pub(crate) fn constraint_names(schema: &Schema, namespace: NamespaceId) -> Const
                 .push(constraint.table_oid);
         }
     }
-    // The stored table of pg_constraint has no rows for the constraints of
-    // a domain and for the NOT NULL constraints (see crate::constraints),
-    // so their names come from the stored types and from the tables.
-    // Without the state of the frontend, the database has no domains.
+    // Domain and NOT NULL constraints have no stored pg_constraint row, so their names
+    // come from the types and tables. Without the frontend state, there are no domains.
     if let Some(state) = crate::schema_state::schema_state(schema) {
         for (domain, constraints) in state.types.domains_with_constraints() {
             if i64::from(domain.typnamespace) != namespace_oid {
                 continue;
             }
-            // The constraint of a domain belongs to no table.
+            // A domain constraint belongs to no table.
             for constraint in constraints {
                 names.entry(constraint.name.clone()).or_default();
             }
@@ -4106,20 +3860,15 @@ pub(crate) fn constraint_names(schema: &Schema, namespace: NamespaceId) -> Const
 // pg_attrdef
 // ──────────────────────────────────────────────────────────────────────
 
-/// The stored form of `pg_attrdef.adbin` and of `pg_constraint.conbin` of a
-/// CHECK constraint of a table. PostgreSQL stores a node tree there, of the
-/// type `pg_node_tree`, which only the server reads and which `pg_get_expr`
-/// prints. Here the form only names the expression: `{"adbin":<oid of the
-/// default>}` or `{"conbin":<oid of the constraint>}`. So a scan of the
-/// catalog prints nothing, and only the printing functions print, as
-/// `crate::indexes` does for `indexprs` and `indpred`.
+/// The stored form of `pg_attrdef.adbin` and a table CHECK's `pg_constraint.conbin`.
+/// It only names the expression (`{"adbin":<oid>}` or `{"conbin":<oid>}`), so only
+/// the printing functions print it, as for `indexprs` and `indpred`.
 #[derive(Serialize, Deserialize)]
 enum StoredExpression {
-    /// The default or generation expression of a column: the oid of its
-    /// row in pg_attrdef ([crate::attrdefs]).
+    /// A column's default or generation expression: its pg_attrdef oid.
     #[serde(rename = "adbin")]
     Default(i64),
-    /// The condition of a CHECK constraint of a table.
+    /// A table CHECK's condition.
     #[serde(rename = "conbin")]
     Check(i64),
 }
@@ -4130,20 +3879,16 @@ impl StoredExpression {
     }
 }
 
-/// PostgreSQL's text of the expression that `stored` names, a value of
-/// `adbin` or `conbin`, printed in the mode `mode`. None when `stored` is
-/// not that form. Fails with SQLSTATE 0A000 when the expression cannot be
-/// printed as PostgreSQL prints it, or when it does not exist now.
+/// The `adbin` or `conbin` expression as pg_get_expr prints it. None when `stored` is
+/// not that form. Fails with 0A000 when it cannot be printed or no longer exists.
 pub(crate) fn stored_expression_text(
     conn: &Connection,
     stored: &str,
     mode: PrintMode,
 ) -> Option<Result<String>> {
     let stored: StoredExpression = serde_json::from_str(stored).ok()?;
-    // FIXME(pg-ruleutils): PostgreSQL prints the node tree of the value,
-    // which stays valid after the expression is dropped. The stored form
-    // here only names the expression, so a value of an expression that
-    // does not exist now is refused.
+    // FIXME(pg-ruleutils): PostgreSQL prints the node tree, which outlives the
+    // expression. The stored form only names it, so a dropped one is refused.
     let gone =
         || crate::environment::unsupported("pg_get_expr of a dropped expression is not supported");
     Some(match stored {
@@ -4166,14 +3911,13 @@ pub(crate) fn stored_expression_text(
     })
 }
 
-/// The stored form of `conbin` of the CHECK constraint with the oid `oid`.
+/// The stored `conbin` of the CHECK constraint `oid`.
 pub(crate) fn stored_check_text(oid: i64) -> String {
     StoredExpression::Check(oid).to_text()
 }
 
-/// The constraint `oid` of a domain: Some(None) for its NOT NULL
-/// constraint, and PostgreSQL's text of the condition of a CHECK
-/// constraint. None when no domain has the constraint.
+/// A domain constraint: Some(None) for NOT NULL, the CHECK condition text for a
+/// CHECK. None when no domain has it.
 pub(crate) fn domain_check_text(
     conn: &Connection,
     oid: i64,
@@ -4212,20 +3956,18 @@ struct AttrdefEntry {
     table_oid: i64,
     column_number: i64,
     default: ast::Expr,
-    /// The table of the column, and its namespace.
     table: Arc<Table>,
     namespace: NamespaceId,
-    /// The expression generates the column.
+    /// True for a generation expression.
     generated: bool,
 }
 
 impl AttrdefEntry {
-    /// PostgreSQL's text of the expression, as pg_get_expr prints it.
+    /// The expression as pg_get_expr prints it.
     fn text(&self, conn: &Connection, mode: PrintMode) -> Result<String> {
         print_stored_expression(conn, self.namespace, self.what(), &self.default, mode)
     }
 
-    /// What the expression is, for its analysis.
     fn what(&self) -> AnalyzedExpression<'_> {
         let position =
             usize::try_from(self.column_number - 1).expect("a column number is positive");
@@ -4237,13 +3979,9 @@ impl AttrdefEntry {
     }
 }
 
-/// The oids of the relations that the default or the generation expression
-/// of the column with the number `column_number` of `table` names by a
-/// constant of type regclass, each once, in the order of the expression.
-/// The default depends on them in pg_depend (find_expr_references_walker).
-/// `table` is the new form of a table of `namespace`, which the statement
-/// of `ctx` makes or changes, so the schema does not have the expression
-/// yet.
+/// The relations that a column's default names through regclass constants, each
+/// once, in order. pg_depend records them. `table` is the new form, which the
+/// schema does not have yet.
 pub(crate) fn default_relations_referenced(
     ctx: &turso_core::CmdContext<'_>,
     namespace: NamespaceId,
@@ -4258,9 +3996,8 @@ pub(crate) fn default_relations_referenced(
     };
     let table_of_column;
     let what = if column.default.is_none() {
-        // The table of a statement that creates it still has the prefix of
-        // its namespace in its name (CreateTable::table). The expression
-        // names the table as the schema will have it.
+        // A table being created still has its namespace prefix (CreateTable::table). The
+        // expression names the table as the schema will have it.
         let mut named = table.clone();
         let name = turso_core::namespace::demangle_name(true, table.name.as_str()).1;
         named.name =
@@ -4419,8 +4156,7 @@ impl SnapshotRows for PgSequencesTable {
                         "SELECT seqtypid, seqstart, seqmin, seqmax, seqincrement, \
                          seqcycle, seqcache FROM pg_sequence WHERE seqrelid = {oid}"
                     ),
-                    // data_type is of type regtype, which holds the oid
-                    // of the type.
+                    // data_type is regtype, which holds the type oid.
                     fill: |row, cells| {
                         cells[SEQUENCES_DATA_TYPE] = Value::from_i64(row.get::<i64>(0)?);
                         for (cell, column) in [
@@ -4445,10 +4181,8 @@ impl SnapshotRows for PgSequencesTable {
                 sequence.as_str(),
             );
             if readable {
-                // The stored state of the sequence, which PostgreSQL's view
-                // reads with pg_sequence_last_value. The engine statement
-                // reads the table that holds it, and the frontend takes the
-                // two integers.
+                // The sequence's stored state, which PostgreSQL reads with
+                // pg_sequence_last_value.
                 queries.push(RowQuery {
                     row: position,
                     sql: sequence_state_query(schema_name.as_str(), sequence.as_str()),
@@ -4465,9 +4199,8 @@ impl SnapshotRows for PgSequencesTable {
     }
 }
 
-/// The engine statement that reads the stored state of the sequence
-/// `sequence` of the schema `schema_name`: one row with `last_value` and
-/// `is_called`, as integers.
+/// The SQLite query that reads a sequence's state: one row with `last_value` and
+/// `is_called` as integers.
 pub(crate) fn sequence_state_query(schema_name: &str, sequence: &str) -> String {
     format!(
         "SELECT last_value, is_called FROM {}.{}",
@@ -4776,10 +4509,8 @@ impl SnapshotRows for PgRewriteTable {
     const ESTIMATED_ROWS: u32 = 10;
 
     fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
-        // FIXME(pg-rewrite): PostgreSQL has the _RETURN rule of each view
-        // here, with the query tree of the view in ev_action. tursopg
-        // refuses CREATE VIEW, and refuses a database with a view in no
-        // schema, so a database has no view and this table has no row.
+        // FIXME(pg-rewrite): PostgreSQL has each view's _RETURN rule here. tursopg refuses
+        // views, so this table is empty.
         assert!(
             view_rules(&conn.current_schema()).is_empty(),
             "a database of tursopg has no view"
@@ -4847,10 +4578,7 @@ struct RowQuery {
     fill: fn(&turso_core::Row, &mut [Value]) -> turso_core::Result<()>,
 }
 
-/// A catalog whose rows a cursor makes in memory when it reads them (see
-/// `SnapshotCursor::keeps_rows`). The rows hold each value as a built-in row
-/// of a catalog holds it, and the table gives the engine the form that the
-/// type of the column stores.
+/// A catalog whose rows a cursor builds in memory (see `SnapshotCursor::keeps_rows`).
 #[derive(Debug)]
 struct SnapshotCatalog<T> {
     inputs: Arc<[ColumnInput]>,
@@ -4941,14 +4669,9 @@ struct SnapshotCursor {
     next_query: usize,
     statement: Option<turso_core::Statement>,
     filled: bool,
-    /// Whether the next filters read `rows` again instead of loading them.
-    /// The cursor of the inner side of a join or of a correlated subquery is
-    /// filtered once for each outer row, and a load reads the whole schema.
-    /// The engine opens a new cursor for each run of a statement, so a
-    /// statement sees the schema as its first read saw it, as a PostgreSQL
-    /// statement sees its snapshot. The cells that row queries fill are not
-    /// kept: they read state that the statement can change, such as the last
-    /// value of a sequence, which PostgreSQL reads again on each scan.
+    /// Whether later filters reuse `rows` instead of loading again. The inner side of a
+    /// join is filtered once per outer row, and a load reads the whole schema. Row
+    /// query cells are not kept, because the statement can change them.
     keeps_rows: bool,
 }
 
@@ -5216,7 +4939,6 @@ fn is_named(class: &crate::classes::RelationClass, name: &str) -> bool {
 
 /// What pg_get_indexdef prints of an index.
 pub(crate) enum IndexDefinitionPart {
-    /// The CREATE INDEX statement.
     Statement,
     /// The key at this position, counted from 1, without its order. A
     /// position that has no key gives an empty text.
@@ -5225,9 +4947,8 @@ pub(crate) enum IndexDefinitionPart {
 
 /// Look up an index by OID and return its definition (CREATE INDEX ...).
 /// Uses the same OID assignment as [PgClassTable].
-/// None when no index has the oid. With `pretty`, the name of a table that
-/// the search path finds has no schema (PRETTYFLAG_SCHEMA), and the
-/// expressions are printed in the pretty mode.
+/// None when no index has the oid. With `pretty`, a table that the search_path finds
+/// is unqualified (PRETTYFLAG_SCHEMA), and expressions print in pretty mode.
 pub(crate) fn pg_get_indexdef(
     conn: &Connection,
     target_oid: i64,
@@ -5260,10 +4981,8 @@ pub(crate) fn pg_get_indexdef(
     }))
 }
 
-/// PostgreSQL's text of the expressions or of the predicate that `stored`
-/// names, a value of `pg_index.indexprs` or `pg_index.indpred`
-/// ([crate::indexes::StoredExpression]), printed in the mode `mode`. None
-/// when `stored` is not that form.
+/// `pg_index.indexprs` or `indpred` as pg_get_expr prints it. None when `stored`
+/// is not that form ([crate::indexes::StoredExpression]).
 pub(crate) fn index_expression_text(
     conn: &Connection,
     stored: &str,
@@ -5273,10 +4992,8 @@ pub(crate) fn index_expression_text(
     let stored = StoredExpression::parse(stored)?;
     let (StoredExpression::Expressions(oid) | StoredExpression::Predicate(oid)) = stored;
     let schema = conn.current_schema();
-    // FIXME(pg-ruleutils): PostgreSQL prints the node tree of the value,
-    // which stays valid after the index is dropped. The stored form here
-    // only names the index, so a value of an index that does not exist now
-    // is refused.
+    // FIXME(pg-ruleutils): PostgreSQL prints the node tree, which outlives the index.
+    // The stored form only names the index, so a dropped one is refused.
     let Some(index) = catalog_index_by_oid(&schema, oid) else {
         return Some(Err(crate::environment::unsupported(
             "pg_get_expr of an expression of a dropped index is not supported",
@@ -5325,7 +5042,7 @@ fn index_definition(
     .to_string())
 }
 
-/// The text of the key `column` of `index`, without its order.
+/// The text of key `column`, without its order.
 fn index_key(
     conn: &Connection,
     index: &CatalogIndex,
@@ -5420,8 +5137,7 @@ impl CatalogIndex {
             .map(|column| column.expression.is_none().then_some(column.position))
     }
 
-    /// PostgreSQL's text of the predicate of this index, as pg_get_expr
-    /// prints it. None for an index that is not partial.
+    /// The predicate as pg_get_expr prints it. None when the index is not partial.
     fn predicate_text(&self, conn: &Connection, mode: PrintMode) -> Result<Option<String>> {
         let Some(predicate) = self.where_clause.as_deref() else {
             return Ok(None);
@@ -5432,11 +5148,8 @@ impl CatalogIndex {
     }
 }
 
-/// `error` with the name of the PRIMARY KEY or UNIQUE constraint that it
-/// breaks, when core does not know the name. A constraint that the
-/// statement did not name has the name of its index, which the class row of
-/// the index keeps: PostgreSQL chose it with a number suffix when the plain
-/// name was taken.
+/// Adds the name of the PRIMARY KEY or UNIQUE constraint to `error` when core does
+/// not know it. An unnamed constraint has its index's name from the class row.
 pub(crate) fn name_violated_key(conn: &Connection, mut error: LimboError) -> LimboError {
     let LimboError::ConstraintViolation(violation) = &mut error else {
         return error;
@@ -5449,7 +5162,7 @@ pub(crate) fn name_violated_key(conn: &Connection, mut error: LimboError) -> Lim
     {
         return error;
     }
-    // The error of a violation that names no table names no constraint.
+    // A violation that names no table names no constraint.
     let Some(table) = violation.table_name.as_deref() else {
         return error;
     };
@@ -5464,7 +5177,7 @@ pub(crate) fn name_violated_key(conn: &Connection, mut error: LimboError) -> Lim
         .indexes_of(table_class.oid)
         .find(|index| match &violation.index_name {
             Some(name) => index.engine_name.as_deref() == Some(name.as_str()),
-            // The key of a rowid table has no index in the engine's schema.
+            // A rowid table's key has no index in the engine's schema.
             None => index.engine_name.is_none(),
         })
         .expect("the index of a key has a class row");
@@ -5631,7 +5344,7 @@ struct CatalogIndexColumn {
     position: usize,
     /// The expression of the key, as the engine keeps it. None for a column.
     expression: Option<Box<ast::Expr>>,
-    /// `expression` as the load of the schema bound it.
+    /// `expression` as the schema load bound it.
     bound_expression: Option<ast::Expr>,
     order: SortOrder,
     nulls_order: NullsOrder,
@@ -5654,9 +5367,8 @@ mod tests {
     use super::*;
     use crate::{Database, Numeric, PlatformIO, StepResult};
 
-    /// The dialect changes only stored text that it wrote. Text of the
-    /// engine is the engine's to change when the engine made the table, and
-    /// is a corrupt row when the table is one of a user.
+    /// The dialect changes only text that it wrote. SQLite text belongs to the engine
+    /// for an engine table, and is corrupt for a user table.
     #[test]
     fn stored_text_of_a_table_of_a_user_is_postgresql_text_or_it_is_corrupt() {
         let rename = TableChange::RenameTable {
@@ -5693,7 +5405,7 @@ mod tests {
             Some(own.as_str())
         );
 
-        // Text of the engine for a table that the engine made.
+        // SQLite text of an engine table.
         for engine_table in [
             "CREATE TABLE sqlite_sequence (name, seq)",
             "CREATE TABLE __turso_internal_seq___turso_ns2200_s (value INTEGER PRIMARY KEY)",
@@ -5713,8 +5425,7 @@ mod tests {
             assert_eq!(table.dialect_sql, None, "{engine_table}");
         }
 
-        // Text of the engine for a table of a user: the text that ALTER
-        // TABLE stored before the dialect changed its own text.
+        // SQLite text of a user table, as old ALTER TABLE code stored it.
         let engine_text = "CREATE TABLE __turso_ns2200_t (id int4, d date)";
         assert!(is_corrupt(
             PostgresDialect
@@ -5727,7 +5438,7 @@ mod tests {
                 .map(drop)
         ));
 
-        // The dialect has no text for a syntax tree of the engine.
+        // The dialect has no text for an engine syntax tree.
         let table = |name: &str| {
             turso_core::dialect::parse_table_sql_ast(
                 &PostgresDialect,
@@ -5750,9 +5461,8 @@ mod tests {
             "CREATE TABLE sqlite_sequence (id)"
         );
 
-        // The text of a CREATE TABLE statement of PostgreSQL is the stored
-        // text, with the name of the engine. Other text gets no marker of
-        // PostgreSQL.
+        // A PostgreSQL CREATE TABLE is stored as is, with the engine name. Other text gets
+        // no marker.
         let turso_core::ast::Stmt::CreateTable { tbl_name, body, .. } = table("__turso_ns2200_t")
         else {
             unreachable!("the text is CREATE TABLE");
@@ -5885,9 +5595,8 @@ mod tests {
 
     #[test]
     fn nan_survives_postgres_registers_and_sorting() {
-        // The test binds through the frontend's Statement, which converts
-        // a bound value to the datum of the type of its parameter. Each
-        // parameter is float8, so the float is that datum as it is.
+        // The frontend's Statement converts bound values. Every parameter is float8, so
+        // the float stays as it is.
         let db = crate::session::open_database_with_io(
             Arc::new(turso_core::MemoryIO::new()),
             "nan-registers.db",
@@ -6031,10 +5740,8 @@ mod tests {
         }
     }
 
-    /// A sort of an array column gives the order of the arrays, before and
-    /// after the schema is read again from the file. The statement that
-    /// defines an index on the column fails each time, and the table has no
-    /// index.
+    /// Sorting an array column gives PostgreSQL's order before and after a reload.
+    /// CREATE INDEX on the column fails each time.
     #[test]
     fn array_orderings_survive_postgres_schema_reload() {
         let dir = tempdir().unwrap();
@@ -6061,12 +5768,10 @@ mod tests {
                 .unwrap()
                 .run_collect_rows()
                 .unwrap();
-            // The order is PostgreSQL 18's: a NULL element is above each
-            // other element.
+            // PostgreSQL 18's order: a NULL element sorts after every other element.
             let texts: Vec<String> = sorted.iter().map(|row| row[0].to_string()).collect();
             assert_eq!(texts, ["{1}", "{1,5}", "{2}", "{NULL}"], "reopen {reopen}");
-            // FIXME(pg-opfamily): an MVCC database keeps no key that
-            // btarraycmp orders, because that function can fail
+            // FIXME(pg-opfamily): MVCC refuses btarraycmp keys, because the function can fail
             // (ComparisonCode::total). PostgreSQL makes the index.
             let error = conn.execute("CREATE INDEX u_a ON u(a)").unwrap_err();
             assert_eq!(
@@ -6128,8 +5833,7 @@ mod tests {
             "pg_publication_namespace",
             "pg_publication_rel",
         ];
-        // The kind of relation that the schema has for each catalog: the
-        // frontend serves some as virtual tables and some as stored tables.
+        // The frontend serves some catalogs as virtual tables and some as stored tables.
         let kinds = |conn: &crate::session::PgConnection| {
             let schema = conn.inner().current_schema();
             catalog_names.map(

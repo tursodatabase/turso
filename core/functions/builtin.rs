@@ -373,7 +373,7 @@ pub(crate) fn resolve_builtin_function_name(
         "fts_match" => Ok(Some(Func::Fts(FtsFunc::Match))),
         #[cfg(all(feature = "fts", not(target_family = "wasm")))]
         "fts_highlight" => Ok(Some(Func::Fts(FtsFunc::Highlight))),
-        // A test function that the SQLite dialect can still call
+        // A test function that the SQLite dialect can still call.
         "test_uint_encode" => Ok(Some(Func::Scalar(ScalarFunc::TestUintEncode))),
         #[cfg(feature = "test_helper")]
         "test_nondet_counter" => Ok(Some(Func::Scalar(ScalarFunc::TestNondetCounter))),
@@ -1167,9 +1167,8 @@ pub fn call_builtin_scalar(
 
 /// The stored form of a boolean: 1 or 0 for an integer or a text that is a
 /// boolean, and an error for another value.
-// FIXME(pg-engine-errors): the error text is close to PostgreSQL's wording and
-// the PostgreSQL frontend chooses its SQLSTATE from the text. A typed error
-// that the dialect words replaces the text.
+// FIXME(pg-engine-errors): the PostgreSQL frontend picks the SQLSTATE from this text.
+// A typed error that the dialect words replaces it.
 pub(crate) fn exec_boolean_to_int(value: &Value) -> crate::Result<Value> {
     Ok(match value {
         Value::Null => Value::Null,

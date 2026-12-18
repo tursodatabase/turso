@@ -125,11 +125,8 @@ fn a_policy_limits_the_same_rows_before_and_after_reopening() {
     assert_eq!(rows(&conn, "SELECT n FROM numbers"), visible);
 }
 
-/// The stored condition of a policy is PostgreSQL text, which a load of the
-/// schema reads with the PostgreSQL parser. Each condition here has a form
-/// that the parser of the engine reads in another way: an operator, a role
-/// keyword, a cast and `greatest`. The policy applies in the session that
-/// created it and after a reopen, in both journal modes.
+/// Policy conditions that the SQLite parser reads differently (an operator, a role keyword,
+/// a cast, `greatest`) apply in the session and after a reopen, in both journal modes.
 #[test]
 fn policy_conditions_in_postgres_syntax_apply_after_reopening() {
     for mvcc in [false, true] {
@@ -188,10 +185,8 @@ fn policy_conditions_in_postgres_syntax_apply_after_reopening() {
     }
 }
 
-/// The form of a policy that Supabase recommends: the condition calls a
-/// function of the schema `auth` in a subquery, so that the function runs
-/// one time for a statement. The definition of `auth.uid` is the one of
-/// `conformance/pg-sqltests/auth.sqltest`.
+/// Supabase's recommended form: `auth.uid()` in a subquery, so it runs once per statement.
+/// `auth.uid` is defined as in `conformance/pg-sqltests/auth.sqltest`.
 #[test]
 fn policy_that_calls_auth_uid_in_a_subquery_applies_after_reopening() {
     const MINE: &str = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
@@ -260,10 +255,8 @@ fn policy_that_calls_auth_uid_in_a_subquery_applies_after_reopening() {
     }
 }
 
-/// CREATE POLICY chooses the function of a call with the search path of its
-/// session, and the stored condition names that function with its schema.
-/// So a later session with another search path, which finds another
-/// function of the name first, applies the policy with the first function.
+/// The stored condition names the schema of the function that CREATE POLICY found, so
+/// another search path later does not change the function.
 #[test]
 fn policy_keeps_the_function_that_create_policy_found_after_reopening() {
     for mvcc in [false, true] {
@@ -567,9 +560,7 @@ fn role_cannot_read_a_superuser_only_virtual_table() {
             .register_internal_vtab(PageReader { superuser_only })
             .unwrap();
     }
-    // The column of the table has no PostgreSQL type, so the statements read
-    // no column. column_without_a_postgres_type_is_refused_without_its_name
-    // shows the refusal of a statement that reads it.
+    // The column has no PostgreSQL type, so these statements read no column.
     assert_eq!(
         rows(&conn, "SELECT count(*) FROM raw_page_reader"),
         vec![vec!["0"]]
@@ -590,9 +581,7 @@ fn role_cannot_read_a_superuser_only_virtual_table() {
     );
 }
 
-/// A star and a JOIN USING read columns that no name was bound to. When such
-/// a column has a type that PostgreSQL does not have, the statement fails as
-/// the name of the column fails.
+/// A star or JOIN USING column with a non-PostgreSQL type fails as its name would.
 #[test]
 fn column_without_a_postgres_type_is_refused_without_its_name() {
     let db = TempDatabase::builder().build();
@@ -642,8 +631,7 @@ fn connect_with_documents(db: &TempDatabase) -> PgConnection {
     conn
 }
 
-/// A connection to `db`, which is in the MVCC journal mode when `mvcc` is
-/// set.
+/// A connection to `db`, in MVCC mode when `mvcc` is set.
 fn connect(db: &TempDatabase, mvcc: bool) -> PgConnection {
     if mvcc {
         switch_to_mvcc_journal_mode(db);

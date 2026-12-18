@@ -97,10 +97,8 @@ fn a_renamed_table_keeps_the_type_of_a_long_name_after_a_reopen(db: TempDatabase
         .is_err());
 }
 
-/// The types of a schema that DROP SCHEMA ... CASCADE drops stay dropped
-/// after a reopen. The schema has no type with the name of a type of
-/// `public`: tursopg refuses DROP SCHEMA ... CASCADE then, and
-/// schema-types.sqltest has that case as a gap test.
+/// Types that DROP SCHEMA ... CASCADE drops stay dropped after a reopen. (A clash with a
+/// `public` type name is a gap test in schema-types.sqltest.)
 #[turso_macros::test]
 fn dropping_a_schema_with_cascade_drops_its_types_for_good(db: TempDatabase) {
     let conn = db.connect_postgres();

@@ -590,8 +590,8 @@ pub fn emit_offset(program: &mut ProgramBuilder, jump_to: BranchOffset, reg_offs
     });
 }
 
-/// Whether each result column is an array: arrays are stored as record blobs, and ResultRow writes
-/// them as text. The SELECTs of a compound query give one type to each column together, so a
+/// Whether each result column is an array: arrays are stored as record blobs, and
+/// ResultRow writes them as text. A compound query's SELECTs share one type per column, so a
 /// column is an array when any of them says so, as a NULL in one of them does not.
 pub(super) fn array_decode_for_results(
     branches: &[&[ResultSetColumn]],

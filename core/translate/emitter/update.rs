@@ -949,7 +949,7 @@ fn notnull_conflict_resolution(
 /// The checks run in passes, as in INSERT: first the columns the SET clauses
 /// change, because OR REPLACE puts a column's DEFAULT in place of a NULL there,
 /// then the generated columns, once they are computed again from those values.
-/// When a SET column stores an array of the engine, the virtual columns are
+/// When a SET column is an engine array column, the virtual columns are
 /// checked after ArrayEncode instead, once they are computed from the encoded row.
 /// `include_column` picks the columns of the pass.
 fn emit_deferred_notnull_checks<'a>(
@@ -1588,7 +1588,7 @@ fn emit_update_insns<'a>(
         }
     }
 
-    // When a SET column stores an array of the engine, the generated columns are computed
+    // When a SET column is an engine array column, the generated columns are computed
     // again after ArrayEncode, below, and their NOT NULL checks wait for these values.
     let computes_generated_columns_after_encode = target_table.table.btree().is_some_and(|btree| {
         btree.is_strict && sets_engine_array_column(&btree, &user_value_columns)
@@ -1685,9 +1685,7 @@ fn emit_update_insns<'a>(
             )?;
 
             // The generated columns were computed from the SET values before ArrayEncode.
-            // When a SET column stores an array of the engine, a read of the row can give
-            // other values, so compute them again from the encoded row, as a read of the
-            // row gives them.
+            // Compute them again from the encoded row, so they match a read of the row.
             if computes_generated_columns_after_encode {
                 let dml_ctx = DmlColumnContext::layout(
                     btree_table.columns(),

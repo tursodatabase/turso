@@ -38,8 +38,7 @@ impl CopyTextEncoder {
         }
     }
 
-    /// Append one COPY text record, including its trailing newline. Fails
-    /// when the output function of the type of a column fails.
+    /// Appends one COPY text record with its newline. Fails when a column's output function fails.
     pub fn encode_row(&self, row: &Row, output: &mut Vec<u8>) -> Result<()> {
         assert_eq!(row.len(), self.columns.len());
         for (index, (value, text_type)) in row.get_values().zip(&self.columns).enumerate() {
@@ -88,28 +87,23 @@ pub(crate) fn prepare_copy_to_stdout(
         .map(|column| quote_identifier(column))
         .collect::<Vec<_>>()
         .join(", ");
-    // PostgreSQL text, which the PostgreSQL parser reads, so that the query
-    // has PostgreSQL's names, types and errors.
+    // PostgreSQL text, so that the query has PostgreSQL's names, types and errors.
     conn.prepare(format!("SELECT {columns} FROM {}", target.relation))
 }
 
-/// The direction of a COPY.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CopyDirection {
     From,
     To,
 }
 
-/// The table and the columns of a COPY, found as PostgreSQL's CopyGetAttnums
-/// finds them, with its errors.
+/// The table and columns of a COPY, found as PostgreSQL finds them, with its errors.
 pub(crate) struct CopyTarget {
-    /// The table as PostgreSQL text, with its schema when it has one.
+    /// Schema-qualified when it has a schema.
     pub(crate) relation: String,
-    /// The columns that COPY reads or writes, in order.
     pub(crate) columns: Vec<String>,
-    /// The name of the view that COPY FROM names. PostgreSQL refuses it
-    /// only after it opens the file, so the caller raises
-    /// [view_copy_from_error] then.
+    /// The view that COPY FROM names. PostgreSQL refuses it only after it opens the file, so the
+    /// caller raises [view_copy_from_error] then.
     pub(crate) view: Option<String>,
 }
 
@@ -131,8 +125,8 @@ impl CopyTarget {
             let relation = conn.with_schema(namespace.database_id(), |catalog| {
                 let ns = namespace.target.id;
                 if let Some(view) = catalog.get_view(ns, table_name) {
-                    // As in PostgreSQL, COPY TO refuses a view before it
-                    // checks the columns, and COPY FROM after.
+                    // As in PostgreSQL, COPY TO refuses a view before it checks the columns, COPY
+                    // FROM after.
                     if direction == CopyDirection::To {
                         return Err(sqlstate_error_with_hint(
                             ERRCODE_WRONG_OBJECT_TYPE,
@@ -143,18 +137,17 @@ impl CopyTarget {
                     return Ok(Some((true, view.columns.clone())));
                 }
                 if catalog.is_materialized_view(ns, table_name) {
-                    // FIXME(pg-copy): PostgreSQL copies the rows of a
-                    // materialized view to a file, and refuses COPY FROM
-                    // after it checks the columns. tursopg does not have the
-                    // columns of a materialized view here.
+                    // FIXME(pg-copy): PostgreSQL copies a materialized view to a file and refuses
+                    // COPY FROM after the column checks. We do not have a materialized view's
+                    // columns here.
                     return Err(not_supported("COPY of a materialized view"));
                 }
                 catalog
                     .get_table(ns, table_name)
                     .map(|table| match table.btree() {
                         Some(table) => Ok((false, table.columns().try_to_vec()?)),
-                        // FIXME(pg-copy): PostgreSQL copies a catalog table
-                        // too; tursopg copies only a stored table.
+                        // FIXME(pg-copy): PostgreSQL copies a catalog table too. We copy only
+                        // stored tables.
                         None => Err(not_supported("COPY of a catalog table")),
                     })
                     .transpose()
@@ -212,8 +205,7 @@ impl CopyTarget {
             }
             listed
         };
-        // A temporary table is found first by a name without a schema, as
-        // the lookup above found it.
+        // An unqualified name finds a temporary table first, as the lookup above did.
         let relation = if namespace.database_id() == turso_core::TEMP_DB_ID {
             quote_identifier(table_name)
         } else {
@@ -269,8 +261,8 @@ pub(crate) fn parse_copy_text_format(
         }
 
         let fields: Vec<&str> = line.split(delimiter).collect();
-        // FIXME(pg-copy): PostgreSQL adds the CONTEXT "COPY t, line N: ..."
-        // to these errors; the frontend has no CONTEXT field.
+        // FIXME(pg-copy): PostgreSQL adds the CONTEXT "COPY t, line N: ...". We have no CONTEXT
+        // field.
         if let Some(column) = columns.get(fields.len()) {
             return Err(sqlstate_error(
                 ERRCODE_BAD_COPY_FILE_FORMAT,

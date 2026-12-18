@@ -95,9 +95,8 @@ fn functions_are_stored_in_the_database_file() {
     .unwrap();
     conn.execute("INSERT INTO t VALUES (7)").unwrap();
     let oid = query(&conn, "SELECT oid FROM pg_proc WHERE proname = 'label'");
-    // The schema, the table, the array type and the row type of the table,
-    // the index of its primary key and the constraint of that index took
-    // the first six oids.
+    // The schema, table, array type, row type, primary key index and its constraint took the
+    // first six oids.
     assert_eq!(oid, [[Value::from_i64(16390)]]);
     drop(conn);
 
@@ -119,9 +118,8 @@ fn functions_are_stored_in_the_database_file() {
     );
 }
 
-/// pg_proc keeps the oids of the types of a function, so a function whose
-/// parameter has a type of a user in another schema calls the same type
-/// after a reopen, with another search path. PostgreSQL 18.7 gives true, false.
+/// pg_proc keeps type oids, so a parameter of a user type in another schema keeps its type
+/// after a reopen with another search path. PostgreSQL 18.7 gives true, false.
 #[test]
 fn a_function_keeps_the_type_of_a_user_of_its_parameter_after_a_reopen() {
     let db = TempDatabase::builder().build();
@@ -170,9 +168,7 @@ fn a_database_made_before_functions_gets_the_functions_table_when_opened() {
 
 /// A call finds a function by the name and the number of parameters of
 /// its row, and the engine inlines the body of the stored statement. A row
-/// that disagrees with its statement is damaged: the open of the database
-/// reads the functions and fails with XX001, so no call reaches the
-/// engine's assertion on the parameters that a body reads.
+/// that disagrees with its statement is corrupt: opening the database fails with XX001.
 #[test]
 fn a_function_row_that_disagrees_with_its_statement_is_corrupt() {
     for damage in ["SET pronargs = 1", "SET proname = 'plus'"] {
@@ -240,8 +236,7 @@ fn what_tursopg_cannot_define_is_refused_as_not_supported() {
     ] {
         assert_eq!(sqlstate_of(&conn, sql), "0A000", "{sql}");
     }
-    // pg_proc has built-in functions of language SQL too (61 rows in
-    // PostgreSQL 18.7). A user function has an oid from 16384 up.
+    // pg_proc has built-in SQL functions too. A user function has an oid from 16384 up.
     assert_eq!(
         query(
             &conn,
@@ -262,8 +257,7 @@ fn what_tursopg_cannot_define_is_refused_as_not_supported() {
     }
     assert_eq!(query(&conn, "SELECT f(5)"), [[Value::from_i64(5)]]);
 
-    // A polymorphic parameter, and a function with the name of a built-in
-    // function but another number of parameters, work as in PostgreSQL 18.7.
+    // A polymorphic parameter, and an overload of a built-in name, work as in PostgreSQL 18.7.
     for sql in [
         "CREATE FUNCTION g(a anyelement) RETURNS int LANGUAGE sql AS 'SELECT 1'",
         "CREATE FUNCTION hex(a int) RETURNS text LANGUAGE sql AS 'SELECT ''h'''",
@@ -304,8 +298,7 @@ fn a_call_stands_for_an_expression_of_a_limited_depth() {
         conn.execute(create(i)).unwrap();
     }
     assert_eq!(query(&conn, "SELECT g11(1)"), [[Value::from_i64(12)]]);
-    // A call in an argument is a part of the expression too. PostgreSQL
-    // 18.7 gives these values.
+    // A call in an argument is part of the expression too. PostgreSQL 18.7 gives these values.
     assert_eq!(query(&conn, "SELECT g11(g11(1))"), [[Value::from_i64(23)]]);
     assert_eq!(
         query(&conn, "SELECT g3(g3(g3(g3(1))))"),
@@ -315,9 +308,8 @@ fn a_call_stands_for_an_expression_of_a_limited_depth() {
         query(&conn, "SELECT g3(g3(g3(1)))"),
         [[Value::from_i64(10)]]
     );
-    // CREATE FUNCTION does not compile a call of the function, so each
-    // function is created. A call that stands for too deep an expression is
-    // refused. PostgreSQL has no such limit.
+    // CREATE FUNCTION does not compile calls, so each function is created. A call that expands
+    // too deep is refused. PostgreSQL has no such limit.
     for i in 12..100 {
         conn.execute(create(i)).unwrap();
     }
@@ -346,9 +338,8 @@ fn a_call_stands_for_a_limited_number_of_expressions() {
     };
 
     // The body reads x 100 times, so a call has 100 copies of its argument,
-    // and a call of a call has 10,000. concat is stable in pg_proc, so the
-    // function is stable: a body that is more volatile than its function is
-    // not inlined.
+    // and a call of a call has 10,000. concat is stable, and a body more volatile than its
+    // function is not inlined.
     let parameters = vec!["x"; 100].join(", ");
     conn.execute(format!(
         "CREATE FUNCTION many(x text) RETURNS text LANGUAGE sql STABLE \
@@ -380,9 +371,7 @@ fn a_call_stands_for_a_limited_number_of_expressions() {
         .unwrap();
     }
     assert_eq!(query(&conn, "SELECT d8(1)"), [[Value::from_i64(256)]]);
-    // CREATE FUNCTION does not compile a call of the function, so each
-    // function is created. A call that stands for too many expressions is
-    // refused.
+    // CREATE FUNCTION does not compile calls. A call that expands too far is refused.
     for i in 9..16 {
         conn.execute(format!(
             "CREATE FUNCTION d{i}(x int) RETURNS int LANGUAGE sql AS 'SELECT d{0}(x) + d{0}(x)'",

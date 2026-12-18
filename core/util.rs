@@ -176,8 +176,8 @@ pub fn strip_type_name_quotes(type_name: &str) -> Option<&str> {
     None
 }
 
-/// Returns true when the written type name is one of the types of a STRICT
-/// table of SQLite. Like SQLite, quotes are only removed when they wrap the whole
+/// Returns true when the written type name is a SQLite STRICT type. Like SQLite, quotes
+/// are only removed when they wrap the whole
 /// name, so `"INT"` is built in but `"INT" X` is not.
 pub fn is_builtin_strict_type(written_type_name: &str) -> bool {
     crate::types::StrictType::named(written_type_name).is_some()
@@ -756,9 +756,7 @@ fn exprs_match(
             exprs_match(expr1, expr2, operands_can_swap, self_table)
         }
         (Expr::Literal(lit1), Expr::Literal(lit2)) => check_literal_equivalency(lit1, lit2),
-        // Two typed nodes are the same expression when they are the same
-        // node. Typed nodes have no spelling that varies: the dialect wrote
-        // them from the catalog.
+        // Typed nodes match only when they are the same node. Their spelling never varies.
         (Expr::Typed(typed1), Expr::Typed(typed2)) => {
             typed_nodes_match(typed1, typed2, operands_can_swap, self_table)
         }
@@ -1002,14 +1000,9 @@ pub(crate) fn type_from_name(type_name: &str) -> (Type, bool) {
     (Type::Numeric, false)
 }
 
-/// Older Turso versions kept the quotes of `"INTEGER"`, `'INTEGER'` and
-/// `` `INTEGER` `` when deciding whether an INTEGER PRIMARY KEY column is a
-/// rowid alias, and only removed the brackets of `[INTEGER]`. Existing
-/// databases depend on that, because a column that is not a rowid alias is
-/// stored in the record and has an automatic index.
-///
-/// An array type such as `INTEGER[]` is never a rowid alias, even though its
-/// element type name is `INTEGER`.
+/// Older Turso versions kept the quotes of `"INTEGER"`, `'INTEGER'` and `` `INTEGER` ``
+/// here, and removed only `[INTEGER]` brackets. Existing databases depend on that.
+/// An array type such as `INTEGER[]` is never a rowid alias.
 pub(crate) fn is_rowid_alias_type(written_type: &ast::Type) -> bool {
     !written_type.is_array()
         && (written_type.name.eq_ignore_ascii_case("INTEGER")

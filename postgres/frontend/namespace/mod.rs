@@ -53,8 +53,7 @@ pub(crate) fn namespace_oid(namespace: NamespaceId) -> i64 {
     i64::from(namespace.as_u32())
 }
 
-/// The namespace of the schema with the oid `oid`: the inverse of
-/// [namespace_oid].
+/// The namespace of schema `oid`. The inverse of [namespace_oid].
 pub(crate) fn namespace_of_oid(oid: u32) -> NamespaceId {
     if oid == turso_pg_catalog::PG_CATALOG_NAMESPACE {
         return NamespaceId::ROOT;
@@ -164,8 +163,8 @@ pub(crate) fn emit_create_schema(
     Ok(())
 }
 
-/// A schema that CREATE SCHEMA inserted. The value of the instruction is its
-/// oid. The typer must find the new schema by its name.
+/// A schema that CREATE SCHEMA inserted. The instruction's value is its oid. The typer must
+/// find the new schema by name.
 #[derive(Debug)]
 struct NamespaceCreated {
     name: String,

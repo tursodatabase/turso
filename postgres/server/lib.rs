@@ -239,8 +239,7 @@ impl StartupHandler for UtcOnlyStartupHandler {
                 return Err(PgWireError::UserError(Box::new(info)));
             }
         }
-        // As `NoopHandler` does, but with the server version of the catalog
-        // in place of pgwire's default version.
+        // Like `NoopHandler`, but with the catalog's server version instead of pgwire's default.
         if let PgWireFrontendMessage::Startup(startup) = &message {
             protocol_negotiation(client, startup).await?;
             save_startup_parameters_to_metadata(client, startup);
@@ -345,17 +344,13 @@ impl TursoPgHandler {
 
 /// What the server sends for one statement of a Query message.
 enum SimpleResponse {
-    /// The row description and the rows of a result set.
     Rows(RowDescription, QueryResponse),
-    /// The tag of a command.
     Command(Tag),
 }
 
-/// Runs the statements of `query`, which is one statement of a Query
-/// message.
+/// Runs the statements of one Query message string.
 fn run_simple_statements(conn: &PgConnection, query: &str) -> PgWireResult<Vec<SimpleResponse>> {
-    // Per the PostgreSQL simple query protocol, a query string may contain
-    // multiple semicolon-separated statements. Split and execute each one.
+    // A simple query string can hold several statements separated by semicolons.
     let statements = split_statements(query).map_err(pg_error)?;
 
     let mut responses = Vec::new();
@@ -382,8 +377,7 @@ fn run_simple_statements(conn: &PgConnection, query: &str) -> PgWireResult<Vec<S
     Ok(responses)
 }
 
-/// Sends each warning that the statements of `conn` raised as a
-/// NoticeResponse.
+/// Sends each warning of the statements of `conn` as a NoticeResponse.
 async fn send_warnings<C>(client: &mut C, conn: &PgConnection) -> PgWireResult<()>
 where
     C: Sink<PgWireBackendMessage> + Unpin,
@@ -463,9 +457,8 @@ impl ExtendedQueryHandler for TursoPgHandler {
         if in_transaction_block && self.conn.inner().get_auto_commit() {
             self.message_times.transaction_ended();
         }
-        // PostgreSQL sends a warning before CommandComplete. pgwire's
-        // _on_execute sends CommandComplete itself, so here the warning
-        // comes after it, before the next ReadyForQuery.
+        // PostgreSQL sends a warning before CommandComplete. pgwire sends CommandComplete itself,
+        // so the warning comes after it, before ReadyForQuery.
         send_warnings(client, &self.conn).await?;
         finish_query(client, result, true, &self.conn).await
     }
@@ -575,9 +568,8 @@ impl ExtendedQueryHandler for TursoPgHandler {
     }
 }
 
-/// Answers Describe of a prepared statement or of a portal. pgwire's
-/// answer cannot carry the length and the modifier of a result column, so
-/// the server sends the messages itself.
+/// Answers Describe of a statement or portal. pgwire's answer cannot carry a column's
+/// length and modifier, so the server sends the messages itself.
 async fn describe<C>(client: &mut C, conn: &PgConnection, message: Describe) -> PgWireResult<()>
 where
     C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
@@ -611,10 +603,8 @@ where
     }
 }
 
-/// Sends the answer to Describe of `sql`: ParameterDescription when
-/// `with_parameters` is true (Describe of a statement), then the row
-/// description of the result in `format`, or NoData when the statement
-/// returns no rows.
+/// Answers Describe of `sql`: ParameterDescription when `with_parameters` is true, then the
+/// row description, or NoData when there are no rows.
 async fn send_description<C>(
     client: &mut C,
     conn: &PgConnection,
@@ -633,8 +623,7 @@ where
         Some(conn.prepare(sql).map_err(pg_error)?)
     };
     if with_parameters {
-        // The types of the parameters are the types that the typer gave
-        // them, as in PostgreSQL's Describe.
+        // The parameter types are the typer's, as in PostgreSQL.
         let types = match &stmt {
             Some(stmt) => turso_pg::TextType::of_parameters(stmt)
                 .into_iter()
@@ -764,8 +753,7 @@ fn has_no_statements(sql: &str) -> PgWireResult<bool> {
     Ok(statements.is_empty())
 }
 
-/// The fields of an ordinary result set, or None for commands and COPY,
-/// which have no row description.
+/// The fields of an ordinary result set. None for commands and COPY.
 fn describe_fields(
     stmt: &turso_pg::Statement,
     format: &Format,
@@ -780,9 +768,8 @@ fn parse_statement(sql: &str) -> PgWireResult<ParseResult> {
     turso_pg_parser::parse(sql).map_err(|error| pg_error(sql_parse_error(error).into()))
 }
 
-/// The fields of the result of `stmt` that pgwire encodes the rows with:
-/// each column has the type that the typer gave it, or the base type of it
-/// for a domain.
+/// The result fields that pgwire encodes rows with: the typer's type of each column, or its
+/// base type for a domain.
 fn build_field_info(stmt: &turso_pg::Statement, format: &Format) -> PgWireResult<Vec<FieldInfo>> {
     let binary = binary_formats(format, stmt.num_columns(), "result column")?;
     let connection = stmt.connection();
@@ -803,11 +790,8 @@ fn build_field_info(stmt: &turso_pg::Statement, format: &Format) -> PgWireResult
         .collect()
 }
 
-/// The RowDescription message of the result of `stmt`, whose columns are
-/// `fields`. PostgreSQL sends the length of the type (pg_type.typlen) and
-/// the modifier of each column, which [turso_pg::TextType::described]
-/// gives. A [FieldInfo] of pgwire has neither, so the server builds the
-/// message itself.
+/// The RowDescription of `stmt`. pgwire's [FieldInfo] has no type length or modifier, so
+/// the server builds the message itself.
 fn row_description(
     stmt: &turso_pg::Statement,
     fields: &[FieldInfo],
@@ -839,8 +823,7 @@ fn row_description(
     Ok(RowDescription::new(columns))
 }
 
-/// The type of the wire protocol for the type `oid` of pg_type. pgwire
-/// sends only the oid of it.
+/// The wire type for a pg_type oid.
 fn wire_type(oid: u32, connection: &turso_core::Connection) -> PgWireResult<Type> {
     turso_pg::client_type(oid, connection).map_err(|error| pg_error(error.into()))
 }
@@ -1001,10 +984,8 @@ fn wire_transaction_status(conn: &PgConnection) -> TransactionStatus {
     }
 }
 
-/// Binds the parameters of a portal to a prepared statement, as
-/// exec_bind_message of PostgreSQL does: the input function of the type of
-/// a parameter reads a value in text format, and its receive function reads
-/// a value in binary format.
+/// Binds a portal's parameters to a prepared statement, as PostgreSQL's Bind does: text
+/// values go through the type's input function, binary values through its receive function.
 ///
 /// PostgreSQL parameters ($1, $2, ...) map to portal parameters 0, 1, ...
 /// The bytecode compiler may allocate internal parameter indices in a different
@@ -1028,10 +1009,8 @@ fn bind_portal_parameters(
             .parameter_index(&pg_param_name)
             .unwrap_or_else(|| NonZero::new(i + 1).expect("parameter index must be non-zero"));
         let ty = types.get(idx.get() - 1).copied();
-        // FIXME(pg-typer-contract): PostgreSQL types the statement with the
-        // types that Parse declares for its parameters. The engine has no
-        // way to give them to the typer, so a declared type that is not the
-        // type that the typer gave the parameter is refused.
+        // FIXME(pg-typer-contract): PostgreSQL types the statement with the types that Parse
+        // declares. The typer cannot take them, so a different declared type is refused.
         let declared = portal
             .statement
             .parameter_types
@@ -1068,9 +1047,7 @@ fn bind_portal_parameters(
     Ok(())
 }
 
-/// Writes `val` in the format that the client asked for: the output
-/// function of the type of the column writes the text format, and its send
-/// function writes the binary format.
+/// Writes `val` in the client's format, with the type's output or send function.
 fn encode_value(
     encoder: &mut DataRowEncoder,
     val: &Value,
@@ -1081,7 +1058,7 @@ fn encode_value(
     let written = match format {
         FieldFormat::Text => {
             let text = turso_pg::value_text(val, text_type, connection)?;
-            // pgwire writes a string as it is for Type::TEXT.
+            // pgwire writes a string as is for Type::TEXT.
             encoder.encode_field_with_type_and_format(
                 &text.as_deref(),
                 &Type::TEXT,
@@ -1212,8 +1189,7 @@ mod tests {
             error_field_value("unrecognized configuration parameter \"nodot\0Dinjected"),
             "unrecognized configuration parameter \"nodot"
         );
-        // SQL cannot put a NUL in an error message: chr(0) fails, as in
-        // PostgreSQL 18.7, where text cannot hold a NUL.
+        // SQL cannot put a NUL in an error message: chr(0) fails, as in PostgreSQL 18.7.
         let (mut client, _conn) = copy_test_client();
         let events = client
             .simple_query("SELECT set_config('nodot' || chr(0) || 'Dinjected detail', 'x', false)")
@@ -1338,9 +1314,8 @@ mod tests {
         client
             .simple_query("CREATE TABLE items (id INT); INSERT INTO items VALUES (7)")
             .unwrap();
-        // FIXME(pg-views): tursopg refuses CREATE VIEW, so the COPY of a view
-        // cannot be tested. PostgreSQL 18.7 creates the view, and then
-        // `COPY item_view TO STDOUT` fails with 42809 "cannot copy from view".
+        // FIXME(pg-views): tursopg refuses CREATE VIEW. In PostgreSQL 18.7 the COPY of a view
+        // fails with 42809 "cannot copy from view".
         let messages = query_messages(&mut client, "CREATE VIEW item_view AS SELECT id FROM items");
         assert_eq!(
             messages.iter().map(|m| m.0).collect::<Vec<_>>(),
@@ -1393,9 +1368,8 @@ mod tests {
         let messages = query_messages(&mut client, "COPY public.items TO STDOUT");
         assert_eq!(messages[1].1, b"7\n");
         conn.execute("DROP TABLE other.items").unwrap();
-        // FIXME(pg-views): tursopg refuses CREATE VIEW. In PostgreSQL 18.7 a
-        // view other.items comes first in the search path, and then
-        // `COPY items TO STDOUT` fails with 42809 "cannot copy from view".
+        // FIXME(pg-views): tursopg refuses CREATE VIEW. In PostgreSQL 18.7 a view other.items
+        // first in the search path makes COPY fail with 42809 "cannot copy from view".
         let messages = query_messages(&mut client, "CREATE VIEW other.items AS SELECT 23 AS id");
         assert_eq!(messages.iter().map(|m| m.0).collect::<Vec<_>>(), b"EZ");
         assert!(
@@ -1633,9 +1607,7 @@ mod tests {
                 b"\0\0\0\x08\x40\x19\xec\x47\x4a\x26\x12\x64",
                 b"\0\0\0\x106.48074069840786",
             ),
-            // sum(int8) and the union of int4 and numeric give numeric, and
-            // the binary format of numeric is its digits in base 10000
-            // (numeric_send of PostgreSQL 18.7).
+            // sum(int8) and int4 UNION numeric give numeric. Binary numeric is base-10000 digits.
             (
                 "SELECT sum(9007199254740993::int8)",
                 Type::NUMERIC,
@@ -1648,8 +1620,7 @@ mod tests {
                 b"\0\0\0\x0a\0\x01\0\0\0\0\0\0\0\x01",
                 b"\0\0\0\x011",
             ),
-            // The binary format of timestamptz is the microseconds since
-            // 2000-01-01 00:00 UTC (timestamptz_send of PostgreSQL 18.7).
+            // Binary timestamptz is microseconds since 2000-01-01 00:00 UTC.
             (
                 "SELECT CAST('2024-01-05 10:00+00' AS timestamptz)",
                 Type::TIMESTAMPTZ,
@@ -1662,8 +1633,7 @@ mod tests {
                 b"\0\0\0\x10\xa0\xee\xbc\x99\x9c\x0b\x4e\xf8\xbb\x6d\x6b\xb9\xbd\x38\x0a\x11",
                 b"\0\0\0\x24a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
             ),
-            // The column value of json_each() has the type json, as in
-            // PostgreSQL 18.7, and the binary format of json is its text.
+            // json_each() gives a json value column. Binary json is its text.
             (
                 "SELECT value FROM json_each('{\"a\":\"s\"}')",
                 Type::JSON,
@@ -1739,13 +1709,10 @@ mod tests {
                 &b"42"[..],
                 Ok(Value::from_text("42")),
             ),
-            // Type OID 0: the parameter of `SELECT $1` has the type text, and
-            // textrecv refuses the NUL bytes.
+            // OID 0: `SELECT $1` types the parameter as text, and textrecv refuses the NUL bytes.
             (vec![None], b"\0\0\0\x2a", Err("22021")),
-            // FIXME(pg-typer-contract): PostgreSQL types `SELECT $1` with the
-            // type that Parse declares, and gives the bytea \x5c783431, the
-            // int8 42 and the timestamptz 2000-01-01 00:00:00+00. tursopg
-            // refuses a declared type that is not the type of the typer.
+            // FIXME(pg-typer-contract): PostgreSQL types `SELECT $1` with the declared type.
+            // tursopg refuses a declared type that differs from the typer's.
             (vec![Some(Type::BYTEA)], b"\\x41", Err("0A000")),
             (vec![Some(Type::INT8)], b"\0\0\0\0\0\0\0\x2a", Err("0A000")),
             (
@@ -1806,8 +1773,7 @@ mod tests {
         );
     }
 
-    /// PostgreSQL 18.7 reads the text 'true' of an untyped parameter in a
-    /// jsonb column as jsonb input, so the column stores the JSON value true.
+    /// PostgreSQL 18.7 reads an untyped 'true' for a jsonb column as the JSON value true.
     #[test]
     fn untyped_parameter_true_in_jsonb_is_the_json_value_true() {
         let conn = memory_connection();
@@ -1861,8 +1827,7 @@ mod tests {
             ));
             portal.parameters = vec![Some(text.as_bytes().to_vec().into())];
             let mut stmt = conn.prepare(sql).unwrap();
-            // PostgreSQL reads the text of a parameter at Bind, so an input
-            // error comes from Bind and not from Execute.
+            // PostgreSQL reads parameter text at Bind, so an input error comes from Bind.
             bind_portal_parameters(&mut stmt, &portal).map_err(|error| error.to_string())?;
             stmt.run_collect_rows().map_err(|error| error.to_string())
         };
@@ -1912,8 +1877,7 @@ mod tests {
         assert_eq!(rows, [[Value::from_text(r#"["b"]"#)]]);
     }
 
-    /// PostgreSQL 18.7 sends uuid in binary format (uuid_send), so the
-    /// transaction block stays open and COMMIT commits it.
+    /// PostgreSQL 18.7 sends uuid in binary, so the transaction block stays open.
     #[test]
     fn a_binary_uuid_result_keeps_the_transaction_block() {
         let (mut client, _conn) = copy_test_client();
@@ -1937,8 +1901,7 @@ mod tests {
         assert_row_count(&mut client, "u", "1");
     }
 
-    /// A BEGIN in a transaction block and a COMMIT or ROLLBACK outside one
-    /// succeed with a WARNING before CommandComplete, as in PostgreSQL.
+    /// A BEGIN inside a block, or COMMIT or ROLLBACK outside one, succeeds with a WARNING.
     #[test]
     fn a_misplaced_transaction_command_sends_a_warning() {
         let (mut client, _conn) = copy_test_client();
@@ -2232,9 +2195,8 @@ mod tests {
         error.downcast::<turso_pg::Error>().unwrap().sqlstate
     }
 
-    /// pg_is_in_recovery() is false on a primary, as in PostgreSQL 18.7, and
-    /// goes out as a bool in both formats. A column with the same name is
-    /// not a call.
+    /// pg_is_in_recovery() is false on a primary and is a bool in both formats. A column with
+    /// the same name is not a call.
     #[test]
     fn test_pg_is_in_recovery_returns_false_bool_on_wire() {
         let (_io, db) = turso_pg::open_database(
@@ -2420,7 +2382,6 @@ mod tests {
         );
     }
 
-    /// A row description names the type of pg_type of each column.
     #[test]
     fn a_result_column_has_the_oid_of_its_type() {
         let (mut client, _conn) = copy_test_client();
@@ -2437,10 +2398,8 @@ mod tests {
         assert_eq!(oids, [Type::INT2.oid(), Type::NUMERIC.oid()]);
     }
 
-    /// PostgreSQL 18.7 describes a column of an enum with the oid of the
-    /// enum, a column of a domain with the oid of the base type of the
-    /// domain, and an array of an enum or a domain with the oid of the
-    /// array type.
+    /// PostgreSQL 18.7 sends an enum's oid, a domain's base type oid, and the array type oid
+    /// for arrays of them.
     #[test]
     fn a_column_of_a_type_of_a_user_has_the_oid_that_postgres_sends() {
         let (mut client, _conn) = copy_test_client();

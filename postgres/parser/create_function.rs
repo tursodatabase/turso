@@ -204,9 +204,7 @@ fn function_parameters(stmt: &CreateFunctionStmt) -> Result<Vec<&FunctionParamet
         .collect()
 }
 
-/// PostgreSQL's error for a function without a result type. A function with
-/// OUT parameters can leave out its result type. The typer checks the type
-/// that the statement names: only pg_type says what a type name is.
+/// PostgreSQL's error for a function without a result type (allowed with OUT parameters).
 fn check_result_type(
     stmt: &CreateFunctionStmt,
     parameters: &[&FunctionParameter],

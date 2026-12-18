@@ -42,9 +42,8 @@ pub(crate) const FUNCTIONS_TABLE_NAME: &str = "__turso_internal_functions";
 
 /// `sql` is the text of the CREATE FUNCTION statement. `pronargs` is the
 /// number of parameters: a schema has one function of a name for each
-/// number of parameters, which [`FunctionCatalog`] checks. `proargtypes`
-/// (the oids with a space between two) and `prorettype` are the types that
-/// the statement found with its search path, as pg_proc keeps them.
+/// number of parameters. A schema has one function per name and parameter count.
+/// `proargtypes` (space-separated oids) and `prorettype` are as pg_proc keeps them.
 const CREATE_FUNCTIONS_TABLE_SQL: &str = "CREATE TABLE __turso_internal_functions (\
     oid INTEGER PRIMARY KEY, \
     proname TEXT NOT NULL, \
@@ -114,7 +113,6 @@ impl FunctionCatalog {
             .and_then(|oid| self.by_oid.get(oid))
     }
 
-    /// The function with the pg_proc oid `oid`.
     pub(crate) fn by_oid(&self, oid: crate::typing::Oid) -> Option<&Arc<SqlFunction>> {
         self.by_oid.get(&i64::from(oid))
     }
@@ -230,13 +228,9 @@ pub(crate) fn emit_create_function(
                 Duplicates::Refuse,
                 |program| emit_definition_columns(program, &row, create.sql, &definition),
             );
-            // FIXME(pg-search-path): the new body can call a function
-            // without a schema. A stored DEFAULT or CHECK constraint that
-            // calls this function then cannot be bound, because the bind of
-            // the stored schema has no search path, and the statement fails
-            // with 0A000. PostgreSQL accepts the statement and finds the
-            // function of the body with the search path of the session
-            // that computes the expression.
+            // FIXME(pg-search-path): a stored DEFAULT or CHECK that calls this function
+            // fails with 0A000 if the body has an unqualified call. PostgreSQL uses the
+            // session's search_path.
             emit_function_catalog_apply(
                 program,
                 FunctionReplaced {
@@ -265,12 +259,8 @@ pub(crate) fn emit_create_function(
             program.emit_int(owner.get(), row.column(PROOWNER_COLUMN));
             emit_definition_columns(program, &row, create.sql, &definition);
             writer.insert(program, &row);
-            // FIXME(pg-catalog): the stored text of a table names a
-            // function and not its oid, so a new function can change which
-            // function a stored call finds at the next open. The second
-            // bind makes the same choice now. PostgreSQL keeps the oid in
-            // pg_attrdef.adbin and pg_constraint.conbin, where a new
-            // function changes nothing.
+            // FIXME(pg-catalog): stored table text names a function, not its oid, so a new
+            // function can change which one a stored call finds. PostgreSQL stores the oid.
             emit_function_catalog_apply(
                 program,
                 FunctionCreated {
@@ -286,8 +276,7 @@ pub(crate) fn emit_create_function(
     }
 }
 
-/// Emits the columns of `row` that the statement `sql` defines: its text,
-/// and the oids of the types of `definition`.
+/// Emits the statement text and the type oids of `definition`.
 fn emit_definition_columns(
     program: &mut ProgramBuilder,
     row: &RowRegs,
@@ -388,17 +377,10 @@ fn emit_delete_functions(
             emit_catalog_apply(program, FunctionDropped { oid }, vec![]);
             continue;
         }
-        // The last change binds the stored expressions again, without each
-        // dropped function.
-        // FIXME(pg-depend): the body of another function can call a dropped
-        // function. A stored DEFAULT or CHECK constraint that calls that
-        // other function then cannot be bound, and the statement fails with
-        // 0A000. PostgreSQL has no row of pg_depend for a call in a body
-        // that is text, so it drops the function, and the DEFAULT fails with
-        // 42883 when a statement computes it. A DEFAULT or a CHECK
-        // constraint that calls the dropped function itself has a row of
-        // pg_depend, and DROP FUNCTION fails with 2BP01 before it comes
-        // here.
+        // The last change binds the stored expressions again, without the dropped function.
+        // FIXME(pg-depend): a DEFAULT or CHECK that calls a function whose body calls the
+        // dropped one fails with 0A000. PostgreSQL drops it, and the DEFAULT later fails
+        // with 42883.
         emit_function_catalog_apply(program, FunctionDropped { oid }, vec![]);
     }
     Ok(())

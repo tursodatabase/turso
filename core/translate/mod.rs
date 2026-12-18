@@ -302,9 +302,8 @@ impl Connection {
             QueryMode::Normal,
             crate::statement::StatementOrigin::Root,
         )?;
-        // A typer gives each result column its type when binding completes
-        // the result list. A statement of a dialect that does not type has
-        // no types.
+        // A typer types each result column when binding completes the list. Untyped
+        // statements have no types.
         let types = |columns: &[plan::ResultSetColumn]| -> Vec<Option<ast::DialectType>> {
             columns
                 .iter()

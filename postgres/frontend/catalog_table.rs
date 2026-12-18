@@ -26,10 +26,8 @@
 //! `pg_depend`, has no key. A statement cannot delete or replace a built-in
 //! row of such a catalog, and every query reads all its rows.
 //!
-//! A catalog can also have derived rows (see [`Catalog::derived`]): rows
-//! that no statement stored in its table, which the frontend makes from
-//! the schema when a statement reads the catalog. The overlay returns them
-//! before the stored rows.
+//! A catalog can also have derived rows ([`Catalog::derived`]), made from the
+//! schema on each read. They come before the stored rows.
 //!
 //! Only some rows can be written (see [`Catalog::is_writable`]): a row of a
 //! pinned object cannot, and neither can a built-in row whose oid is that of
@@ -100,16 +98,12 @@ static CATALOG_TABLES: LazyLock<[Catalog; 11]> = LazyLock::new(|| {
         // COMMENT ON and the statements that drop an object with a comment
         // write it.
         Catalog::of::<PgDescription>(),
-        // CREATE TYPE ... AS ENUM, CREATE DOMAIN, DROP TYPE and the
-        // statements that create, drop, rename or give away a table write
-        // it, and the load of the schema state reads the rows of the types
-        // of users.
+        // Written by CREATE TYPE, CREATE DOMAIN, DROP TYPE and table DDL.
         Catalog {
             unpublished: Some(crate::user_types::is_type_of_unpublished_relation),
             ..Catalog::of::<PgType>()
         },
-        // CREATE TYPE ... AS ENUM and DROP TYPE write it, and the load of
-        // the schema state reads it.
+        // Written by CREATE TYPE ... AS ENUM and DROP TYPE.
         Catalog::of::<PgEnum>(),
         // No statement writes it yet. pg_dump compares the ACL of an object
         // with its row here.
@@ -198,8 +192,7 @@ pub(crate) struct Catalog {
     /// The catalog as core reads its `CREATE TABLE`: its name and its
     /// columns.
     table: BTreeTable,
-    /// For each column, how the overlay gives a value of a row the form
-    /// that the type of the column stores.
+    /// For each column, how the overlay converts a value to the stored form.
     inputs: Vec<ColumnInput>,
     /// The oid of the catalog in `pg_class`, the `tableoid` of its rows.
     table_oid: i64,
@@ -218,23 +211,19 @@ pub(crate) struct Catalog {
     /// `n` key columns are equal to the parameters. Position 0 reads all
     /// rows.
     select_sql: Vec<String>,
-    /// Whether a stored row belongs to a relation that the schema does not
-    /// have yet, so that the overlay does not return it. None for a catalog
-    /// with no such rows.
+    /// Whether a stored row belongs to a relation that the schema does not have
+    /// yet. The overlay hides such rows. None when a catalog has none.
     unpublished: Option<fn(&Schema, &[Value]) -> bool>,
-    /// Makes the rows of the catalog that its stored table does not have.
-    /// None for a catalog with no such rows.
+    /// None when the catalog has no derived rows.
     derived: Option<DerivedRows>,
 }
 
-/// Makes the rows of a catalog that its stored table does not have, from
-/// the schema of the connection. A row holds each value as a stored row
-/// holds it.
+/// Makes the rows that are not in the stored table, from the connection's schema.
 type DerivedRows = fn(&Connection) -> Vec<Vec<Value>>;
 
 impl Catalog {
     fn of<C: CatalogTable>() -> Self {
-        // The stored table is a table of the engine.
+        // The stored table is a SQLite table.
         let table = BTreeTable::from_stored_sql(&SqliteDialect, &stored_table_sql::<C>(), 0, false)
             .unwrap_or_else(|error| {
                 panic!("the CREATE TABLE of {} is malformed: {error}", C::NAME)
@@ -512,13 +501,9 @@ impl Catalog {
 /// The statement `sql`, a `CREATE TABLE` or `CREATE INDEX` statement that
 /// the generator writes for a catalog.
 ///
-/// FIXME(registered-types): The generator writes the SQL of a catalog in
-/// the syntax of the engine, as the engine stores the SQL of an internal
-/// table, so it is parsed with the SQLite dialect. Each column has a type
-/// of PostgreSQL that the frontend registers, but not always the type of
-/// the column in PostgreSQL: a `regproc` is an `int4`. The stored table
-/// does not take these types (see `stored_table_sql`). Once each column
-/// has its type, the generator writes PostgreSQL syntax.
+/// FIXME(registered-types): the generator writes SQLite syntax, and some columns
+/// get a registered type that is not PostgreSQL's (`regproc` is `int4`). Once each
+/// column has its real type, the generator writes PostgreSQL syntax.
 fn parse_catalog_sql(sql: &str) -> ast::Stmt {
     match parse_statement(&SqliteDialect, sql) {
         Ok(Some(ast::Cmd::Stmt(stmt))) => stmt,
@@ -563,9 +548,7 @@ impl std::fmt::Debug for CatalogVTab {
 impl VirtualTableModule for CatalogVTab {
     type Table = Self;
 
-    /// The `CREATE TABLE` statement of the overlay: the columns of the
-    /// catalog with their types of PostgreSQL, and the column `tableoid`
-    /// after them.
+    /// The overlay's columns with their PostgreSQL types, then `tableoid`.
     fn schema(&self, _args: &[Value]) -> Result<String> {
         Ok(catalog_schema(self.0.name()))
     }
@@ -650,8 +633,7 @@ impl VirtualTable for CatalogVTab {
     }
 }
 
-/// The rowid of the first derived row of a catalog. The rowids of the
-/// derived rows go down from it.
+/// The rowid of the first derived row. Derived rowids go down from it.
 const DERIVED_ROWID_START: i64 = -(1 << 48);
 
 /// The step that `filter` of a [`CatalogCursor`] is at.
@@ -673,7 +655,7 @@ enum Current {
     Builtin(usize),
     /// The stored row with this rowid.
     Stored(i64),
-    /// The derived row with this index in the derived rows of the catalog.
+    /// Index into the catalog's derived rows.
     Derived(usize),
     /// After the last row.
     Done,
@@ -704,12 +686,9 @@ impl RowSink for ValueRow<'_> {
     }
 }
 
-/// A cursor over the rows of a catalog: first the matching built-in rows
-/// without a tombstone, then the matching derived rows, then the matching
-/// stored rows. It reads one row at a time. The derived rows of
-/// `pg_constraint` are the NOT NULL constraints, which PostgreSQL makes
-/// before the constraints of the keys of a table, so a statement without
-/// ORDER BY gets the constraints of a table in that order.
+/// A cursor over a catalog: built-in rows without a tombstone, then derived rows,
+/// then stored rows. So unordered queries list NOT NULL constraints first, as
+/// PostgreSQL does.
 pub(crate) struct CatalogCursor {
     conn: Arc<Connection>,
     catalog: &'static Catalog,
@@ -729,14 +708,13 @@ pub(crate) struct CatalogCursor {
     /// The position in `statements` of the statement of the filter, while
     /// the cursor reads the stored rows.
     active: Option<usize>,
-    /// The derived rows of the filter that the cursor did not read yet,
-    /// each with its index in the derived rows of the catalog.
+    /// Derived rows not read yet, with their index.
     derived: std::iter::Enumerate<std::vec::IntoIter<Vec<Value>>>,
     /// The step of `filter` that continues when VDBE calls it again after
     /// it returned IO.
     filter: Filter,
     current: Current,
-    /// The values of the current row, without `tableoid`.
+    /// The current row, without `tableoid`.
     row: Vec<Value>,
 }
 
@@ -788,11 +766,8 @@ impl VirtualTableCursor for CatalogCursor {
         self.advance()
     }
 
-    /// The rowid of the current row: the index of a built-in row in the
-    /// built-in rows plus 1, and minus the rowid of a stored row, so that
-    /// no two rows have the same rowid. A derived row has a rowid below
-    /// that of each stored row, whose rowid is an oid or the count of the
-    /// rows that statements inserted.
+    /// Built-in rows get their index + 1, and stored rows minus their rowid, so
+    /// rowids never clash. Derived rows are below every stored row.
     fn rowid(&self) -> i64 {
         match self.current {
             Current::Builtin(index) => index as i64 + 1,
@@ -807,7 +782,6 @@ impl VirtualTableCursor for CatalogCursor {
             Current::Done => Value::Null,
             // `tableoid` is the column after the columns of the catalog.
             _ if column == self.catalog.column_count() => Value::from_i64(self.catalog.table_oid),
-            // A built-in row and a stored row hold a value in the same form.
             _ => self.catalog.inputs[column].stored(&self.conn, &self.row[column])?,
         };
         Ok(IOResult::Done(value))
@@ -825,8 +799,7 @@ impl CatalogCursor {
             .catalog
             .derived
             .map_or_else(Vec::new, |derived| derived(&self.conn));
-        // A derived row has an integer in each key column, as a stored row
-        // has.
+        // Derived rows have integer keys, like stored rows.
         let key = self.catalog.key();
         derived.retain(|row| {
             prefix
@@ -914,10 +887,8 @@ impl CatalogCursor {
         }
     }
 
-    /// Moves to the next row: the next built-in row without a tombstone,
-    /// after the last one the next derived row, and after the last one of
-    /// those the next stored row. Calling it again after it returned I/O
-    /// continues the read of the stored row.
+    /// Moves to the next row. Calling it again after it returned I/O continues
+    /// the read of the stored row.
     fn advance(&mut self) -> IOResultOr<bool> {
         let deleted = &self.deleted;
         if let Some(index) = self.builtin.find(|index| !deleted.contains(index)) {
@@ -1048,8 +1019,7 @@ mod tests {
             "SELECT objoid, classoid, objsubid, description, rowid \
              FROM pg_description WHERE objoid = ?1 AND classoid = ?2"
         );
-        // A catalog whose key is its oid has the oid as its INTEGER PRIMARY
-        // KEY, which is the rowid of the stored table, and no index on it.
+        // An oid key is the stored table's INTEGER PRIMARY KEY, so it needs no index.
         // pg_collation is not on the list, but its stored table would have
         // this SQL.
         let collation = Catalog::of::<PgCollation>();
@@ -1069,8 +1039,7 @@ mod tests {
         );
     }
 
-    /// The overlay declares the types that the columns have in PostgreSQL,
-    /// and the stored table the form in which a built-in row holds a value.
+    /// The overlay has PostgreSQL types. The stored table has the built-in row form.
     #[test]
     fn the_overlay_declares_the_types_of_the_columns() {
         let overlay_sql = |catalog| CatalogVTab(catalog).schema(&[]).unwrap();
@@ -1099,10 +1068,9 @@ mod tests {
         assert!(overlay_columns("pg_proc").is_none());
     }
 
-    /// The overlay gives a `"char"` and a boolean as the type stores it.
     #[test]
     fn the_overlay_gives_the_values_that_its_types_store() {
-        // A cell reads its text with the session of a connection.
+        // A cell reads its text through a connection's session.
         let (_io, db) = crate::open_database(
             ":memory:",
             None,
@@ -1122,7 +1090,7 @@ mod tests {
             inputs[0].stored(conn, &Value::from_i64(1259)).unwrap(),
             Value::from_i64(1259)
         );
-        // pg_sequence: seqcycle is a boolean, which a row holds as 0 or 1.
+        // pg_sequence.seqcycle is a boolean, stored as 0 or 1.
         let sequence = catalog::<PgSequence>();
         let seqcycle = sequence
             .columns()

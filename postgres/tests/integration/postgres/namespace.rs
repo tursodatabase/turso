@@ -22,9 +22,8 @@ fn query_i64(conn: &Arc<Connection>, sql: &str) -> i64 {
     }
 }
 
-/// Runs `sql`, a statement of the engine on its own tables (such as
-/// `sqlite_schema`), which a statement of a user cannot name, and returns
-/// the integer it returns.
+/// Runs an engine statement on internal tables such as `sqlite_schema` and returns its
+/// integer.
 fn engine_query_i64(conn: &Arc<Connection>, sql: &str) -> i64 {
     let rows = conn
         .prepare_engine_schema_statement(sql)
@@ -89,8 +88,7 @@ fn a_namespace_keeps_the_objects_stored_under_its_id(db: TempDatabase) {
     conn.execute("CREATE TABLE public.t(x INTEGER); INSERT INTO public.t VALUES(1)")
         .unwrap();
     let app = conn.create_namespace("app").unwrap();
-    // The table public.t took the first three oids: its own, then the oid of
-    // its array type and the oid of its row type.
+    // public.t took the first three oids: its own, its array type's and its row type's.
     assert_eq!(app, Qualifier::in_main("app", NamespaceId::new(16387)));
     assert_eq!(conn.qualifier("app"), Some(app));
     assert!(conn.create_namespace("app").is_err());
@@ -235,8 +233,7 @@ fn objects_of_a_namespace_survive_reopening_and_renaming(db: TempDatabase) {
     conn.execute("DROP INDEX app.t_y").unwrap();
     conn.execute("DROP TABLE app.u").unwrap();
     assert_eq!(
-        // The engine statement cannot call a scalar function such as LIKE,
-        // so the check names the table of the dropped table and index.
+        // An engine statement cannot call LIKE, so the check names the dropped table and index.
         engine_query_i64(
             &conn,
             "SELECT count(*) FROM sqlite_schema WHERE tbl_name = '__turso_ns16384_u'"
@@ -429,9 +426,7 @@ fn core_drops_public_with_a_tombstone(db: TempDatabase) {
     assert_eq!(conn.inner().qualifier("public"), None);
 }
 
-/// tursopg refuses CREATE MATERIALIZED VIEW with 0A000 (views are not
-/// supported). PostgreSQL 18.7 makes the view; it does not change until
-/// REFRESH MATERIALIZED VIEW.
+/// tursopg refuses CREATE MATERIALIZED VIEW with 0A000. PostgreSQL 18.7 makes the view.
 #[test]
 fn a_materialized_view_of_a_namespace_is_refused() {
     let dir = tempfile::TempDir::new().unwrap();

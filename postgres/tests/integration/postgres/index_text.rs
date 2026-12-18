@@ -1,16 +1,12 @@
-//! The stored text of an index with an expression key or a predicate is the
-//! PostgreSQL statement, which a load of the schema reads with the
-//! PostgreSQL parser.
+//! An index with an expression key or a predicate is stored as its PostgreSQL statement,
+//! which the schema load parses again.
 
 use super::cross_schema_foreign_keys::switch_to_mvcc_journal_mode;
 use crate::common::TempDatabase;
 use turso_pg::Connection;
 
-/// Each index here has an expression that the parser of the engine reads in
-/// another way than PostgreSQL: an operator, a cast and `greatest`. The
-/// index is made, is read again after a reopen, and holds the right entries
-/// after UPDATE and DELETE, in both journal modes. `IF NOT EXISTS` and
-/// `CONCURRENTLY` stay in the stored text, and the reader ignores them.
+/// Expressions that the SQLite parser reads differently (an operator, a cast, `greatest`)
+/// survive a reopen and stay correct after UPDATE and DELETE, in both journal modes.
 #[test]
 fn expression_and_partial_indexes_are_kept_after_reopening() {
     for mvcc in [false, true] {
@@ -26,8 +22,7 @@ fn expression_and_partial_indexes_are_kept_after_reopening() {
         ] {
             conn.execute(sql).unwrap();
         }
-        // The planner reads the index of the expression for the order of
-        // the expression, and the partial index for its key.
+        // The planner uses the expression index for ORDER BY and the partial index for its key.
         let ordered = "SELECT id FROM t ORDER BY lower(name)";
         let partial = "SELECT id FROM t WHERE a = 2 AND b > 1";
         let check = |conn: &Connection, when: &str| {
@@ -98,10 +93,8 @@ fn expression_and_partial_indexes_are_kept_after_reopening() {
     }
 }
 
-/// The stored text of an index is read with the search path of no session.
-/// So it has the schema of each type of a user that the search path of
-/// CREATE INDEX found, and the oid of a relation that a string names at a
-/// regclass parameter.
+/// The stored index text is read with no search path, so it names the schema of each user
+/// type, and the oid of each regclass string.
 #[test]
 fn index_expression_keeps_the_type_that_the_search_path_found() {
     for mvcc in [false, true] {
@@ -154,11 +147,8 @@ fn index_expression_keeps_the_type_that_the_search_path_found() {
     }
 }
 
-/// CREATE INDEX finds a function of a user on the search path of its
-/// session. A load of the schema has no search path, so the stored text has
-/// the schema of the function before each call that the statement wrote
-/// without it. The index then checks its keys after the search path changed
-/// and after a reopen.
+/// The stored index text names the schema of each user function that the search path found,
+/// so the index still works after the search path changes and after a reopen.
 #[test]
 fn index_expression_keeps_the_function_that_the_search_path_found() {
     for mvcc in [false, true] {
@@ -209,10 +199,7 @@ fn index_expression_keeps_the_function_that_the_search_path_found() {
     }
 }
 
-/// PostgreSQL reads a string in an index key as a constant of the type
-/// unknown, and refuses it with 42704. The engine reads a string as the name
-/// of a column, which is the rule of SQLite, so the frontend refuses the key
-/// before the engine sees it.
+/// PostgreSQL refuses a string index key with 42704. SQLite would read it as a column name.
 #[test]
 fn string_constant_in_an_index_key_is_not_the_name_of_a_column() {
     let db = TempDatabase::builder().build();
@@ -235,8 +222,6 @@ fn string_constant_in_an_index_key_is_not_the_name_of_a_column() {
     );
 }
 
-/// A rename of a table or of a column changes the stored text of each index
-/// that names it, and the index holds the same entries after it.
 #[test]
 fn index_text_follows_a_rename_of_its_table_and_of_a_column() {
     for mvcc in [false, true] {
@@ -301,9 +286,7 @@ fn rows(conn: &Connection, sql: &str) -> Vec<String> {
     )
 }
 
-/// Whether the program of `sql` opens a cursor on the index `index`. EXPLAIN
-/// of the frontend does not print PostgreSQL's plan, so the test reads the
-/// program of the engine.
+/// Whether the program of `sql` opens a cursor on `index`.
 fn reads_index(conn: &Connection, sql: &str, index: &str) -> bool {
     let stmt = conn.inner().prepare(sql).unwrap();
     stmt.get_program().cursor_ref.iter().any(|(key, _)| {
@@ -313,8 +296,7 @@ fn reads_index(conn: &Connection, sql: &str, index: &str) -> bool {
     })
 }
 
-/// The rows of `sql`, a statement of the engine. A statement of the session
-/// after this read can fail, so a test makes it last.
+/// The rows of an engine statement `sql`. Later session statements can fail, so call it last.
 fn engine_rows(conn: &Connection, sql: &str) -> Vec<String> {
     let mut stmt = conn.inner().prepare_internal(sql).unwrap();
     joined(stmt.run_collect_rows().unwrap())

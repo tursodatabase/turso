@@ -3905,15 +3905,14 @@ pub struct BuildLocalSchemaViewStateMachine<
     Clock: LogicalClock,
     A: ConcurrentAllocator = TursoAllocator,
 > {
-    /// Cursor over the B-tree of sqlite_schema.
     cursor: BTreeCursor,
-    /// The table being scanned: sqlite_schema.
+    /// The table id of sqlite_schema.
     table_id: MVTableId,
     mvstore: Arc<MvStore<Clock, A>>,
     connection: Arc<Connection>,
     snapshot_ts: u64,
     state: BuildLocalSchemaViewState,
-    /// Rows of sqlite_schema, by rowid.
+    /// sqlite_schema rows, by rowid.
     rows: HashMap<i64, ImmutableRecordRef<'static>>,
     finalized: bool,
 }
@@ -4069,10 +4068,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition
                     self.rows
                         .iter()
                         .map(|(rowid, record)| (*rowid, record.get_payload())),
-                    // FIXME(pg-catalog): the state of the dialect is the one
-                    // of the connection, not the one of the rows of this
-                    // snapshot. A scan of the state tables of the dialect
-                    // at the snapshot would give the rows to pass here.
+                    // FIXME(pg-catalog): this uses the connection's dialect state, not the
+                    // snapshot's. Scanning the dialect's state tables at the snapshot fixes it.
                     &[],
                     schema_cookie,
                     &tvfs,

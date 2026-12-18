@@ -3,77 +3,64 @@
 use crate::schema::Table;
 use crate::LimboError;
 
-/// A reason for which every dialect refuses a statement. Each dialect gives
-/// the error its own message and code, through
-/// [super::Dialect::refusal_error].
+/// A statement that every dialect refuses. Each dialect picks the message and code
+/// ([super::Dialect::refusal_error]).
 #[derive(Debug, Clone, Copy)]
 pub enum Refusal<'a> {
-    /// The column list of an INSERT names the column `column`, which
-    /// `table` does not have.
+    /// An INSERT column list names a column that `table` does not have.
     MissingInsertColumn { table: &'a Table, column: &'a str },
-    /// The SET clause of an UPDATE names the column `column`, which `table`
-    /// does not have. `written_table` is the name of the table as the
-    /// statement wrote it.
+    /// An UPDATE SET names a column that `table` does not have.
+    /// - `written_table`: the table name as written.
     MissingUpdateColumn {
         table: &'a Table,
         written_table: &'a str,
         column: &'a str,
     },
-    /// The SET clause of an ON CONFLICT DO UPDATE names the column
-    /// `column`, which `table` does not have.
+    /// An ON CONFLICT DO UPDATE SET names a column that `table` does not have.
     MissingUpsertColumn { table: &'a Table, column: &'a str },
-    /// The arms of a set operation give different counts of columns.
-    /// `operator` is the operator as the statement wrote it, such as
-    /// `UNION ALL`.
+    /// The arms of a set operation have different column counts.
+    /// - `operator`: as written, such as `UNION ALL`.
     CompoundColumnCount { operator: &'a str },
-    /// A term of ORDER BY or GROUP BY (`clause`) is the position
-    /// `position`, and the result list has `columns` columns. `compound` is
-    /// true for the ORDER BY of a set operation.
+    /// An ORDER BY or GROUP BY position is out of range.
+    /// - `compound`: the ORDER BY of a set operation.
     PositionNotInSelectList {
         clause: &'a str,
         position: i64,
         columns: usize,
         compound: bool,
     },
-    /// A call of the aggregate `function` where the clause cannot compute
-    /// it. `clause` is the clause, when the caller knows it: `WHERE`,
-    /// `JOIN/USING`, `FILTER`, `LIMIT`, `OFFSET`, `VALUES`, `UPDATE` or
-    /// `RETURNING`.
+    /// An aggregate where the clause cannot compute it.
+    /// - `clause`: such as `WHERE` or `FILTER`, when the caller knows it.
     AggregateNotAllowed {
         function: &'a str,
         clause: Option<&'static str>,
     },
-    /// An aggregate call in the arguments of an aggregate call of the same
-    /// query.
+    /// An aggregate inside an aggregate of the same query.
     NestedAggregate,
-    /// No table of the scope has the column `column`. `table` is the
-    /// qualifier of the name, when it has one, as the statement wrote it.
-    /// `row_of_table` is the name of a table of the scope, as the statement
-    /// wrote it, when the name is that name alone or `table.*`. A dialect
-    /// with row values reads such a name as the row of the table.
+    /// No table in scope has `column`. `table` is the written qualifier, if any.
+    /// - `row_of_table`: a table name in scope, when the name is that alone or `table.*`.
+    ///   A dialect with row values reads it as the table's row.
     MissingColumn {
         table: Option<&'a str>,
         column: &'a str,
         row_of_table: Option<&'a str>,
     },
-    /// No table of the scope has the name `table`, which qualifies the
-    /// column `column`.
+    /// No table in scope has the qualifier `table`.
     UnknownQualifier { table: &'a str, column: &'a str },
-    /// More than one table of the scope has the column `column`. `table` is
-    /// the qualifier of the name, when it has one.
+    /// More than one table in scope has `column`. `table` is the qualifier, if any.
     AmbiguousColumn {
         table: Option<&'a str>,
         column: &'a str,
     },
-    /// No relation has the name `name`, as the statement wrote it.
+    /// No relation has the written name `name`.
     MissingRelation { name: &'a str },
-    /// A subquery that gives one value gives `columns` columns. `in_result_list`
-    /// is true when the subquery is a result column.
+    /// A scalar subquery has `columns` columns instead of one.
+    /// - `in_result_list`: the subquery is a result column.
     ScalarSubqueryColumnCount {
         columns: usize,
         in_result_list: bool,
     },
-    /// No unique index matches the conflict target of an ON CONFLICT.
+    /// No unique index matches the ON CONFLICT target.
     NoConflictTarget,
 }
 

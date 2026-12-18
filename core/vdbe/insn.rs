@@ -335,8 +335,7 @@ pub struct DropColumnData {
     pub(crate) namespace: NamespaceId,
     pub table: String,
     pub(crate) column_index: usize,
-    /// The stored text of the table without the column, when the dialect
-    /// wrote it ([`crate::schema::BTreeTable::dialect_sql`]).
+    /// The dialect's stored text without the column ([`crate::schema::BTreeTable::dialect_sql`]).
     pub(crate) dialect_sql: Option<Arc<str>>,
 }
 
@@ -349,8 +348,7 @@ pub struct AddColumnData {
     pub column: Column,
     pub(crate) check_constraints: Vec<CheckConstraint>,
     pub(crate) foreign_keys: Vec<Arc<ForeignKey>>,
-    /// The stored text of the table with the column, when the dialect wrote
-    /// it ([`crate::schema::BTreeTable::dialect_sql`]).
+    /// The dialect's stored text with the column ([`crate::schema::BTreeTable::dialect_sql`]).
     pub(crate) dialect_sql: Option<Arc<str>>,
 }
 
@@ -368,8 +366,8 @@ pub struct AddConstraintData {
     /// The automatic index of an added UNIQUE constraint, without its root
     /// page, and the register that has the root page.
     pub(crate) automatic_index: Option<(Arc<Index>, usize)>,
-    /// The stored text of the table with the constraint, when the dialect
-    /// wrote it ([`crate::schema::BTreeTable::dialect_sql`]).
+    /// The dialect's stored text with the constraint
+    /// ([`crate::schema::BTreeTable::dialect_sql`]).
     pub(crate) dialect_sql: Option<Arc<str>>,
 }
 
@@ -582,9 +580,8 @@ pub struct ConstraintInfo {
 }
 
 impl ConstraintInfo {
-    /// `namespace` is the namespace of `table`. The violation names the
-    /// table by its mangled name, so that a dialect with namespaces can find
-    /// the table of the key.
+    /// The violation names the table by its mangled name, so that a dialect with
+    /// namespaces can find it.
     pub(crate) fn primary_key<'a>(
         namespace: crate::namespace::NamespaceId,
         table: &str,
@@ -604,7 +601,7 @@ impl ConstraintInfo {
         }
     }
 
-    /// `namespace` is the namespace of `table`, as for [Self::primary_key].
+    /// As [Self::primary_key].
     pub(crate) fn unique_index(
         namespace: crate::namespace::NamespaceId,
         table: &BTreeTable,
@@ -1119,10 +1116,8 @@ pub enum Insn {
     /// rewrites the entire table (for volatile ones).  This lets Postgres
     /// accept `ALTER TABLE ADD COLUMN x DEFAULT now()`.
     ///
-    /// We want the same flexibility as Postgres.  A column that stores an
-    /// array of the engine needs it already: even when the DEFAULT is a
-    /// constant (which SQLite requires), the stored value is the record blob
-    /// that ArrayEncode makes from that constant, which is not a P4 value.
+    /// We want the same flexibility as Postgres. An engine array column needs it already:
+    /// its stored default is the ArrayEncode blob, not a P4 value.
     ///
     /// `ColumnHasField` lets us detect short records at runtime and branch to
     /// bytecode that computes the encoded default dynamically.
@@ -2068,8 +2063,7 @@ pub enum Insn {
     /// schema of database `db`, after the statement wrote the same change to
     /// the dialect's own tables. `value_regs` name the registers whose
     /// values `apply` gets, such as the id a created relation was stored
-    /// under. `bound_expressions` says whether the instruction then binds
-    /// the stored expressions of the schema again.
+    /// under. `bound_expressions` says whether stored expressions are bound again.
     CatalogApply {
         db: usize,
         apply: Arc<dyn crate::dialect::CatalogApply>,

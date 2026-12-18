@@ -1,5 +1,5 @@
-//! Rounding of the `numeric` type. The code follows PostgreSQL's numeric.c
-//! (see licenses/postgres-license.md).
+//! Rounding of `numeric`. Ported from PostgreSQL's numeric.c (see
+//! licenses/postgres-license.md).
 
 use super::value::{Decimal, DEC_DIGITS, NBASE};
 

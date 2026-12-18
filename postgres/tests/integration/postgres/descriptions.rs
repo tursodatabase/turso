@@ -645,8 +645,7 @@ fn a_scan_reads_a_stored_table_of_many_pages(db: TempDatabase) {
     let db = db.reopen();
     let conn = db.connect_postgres();
     assert_eq!(comment_count(&conn), builtin_count() + COMMENTS as usize);
-    // PostgreSQL 18.7 has no operator oid - integer, so the query casts
-    // objoid to int8 first.
+    // PostgreSQL 18.7 has no oid - integer operator, so the query casts objoid to int8.
     assert_eq!(
         texts(
             &conn,

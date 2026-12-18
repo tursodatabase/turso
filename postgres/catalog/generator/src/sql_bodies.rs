@@ -1,13 +1,5 @@
-//! The bodies of the built-in functions that are written in SQL, from
-//! `system_functions.sql`.
-//!
-//! A function of `pg_catalog` in the language `sql` has its body in
-//! `prosqlbody`, as a query tree that PostgreSQL made when `initdb` ran the
-//! file. The tree is PostgreSQL's internal form, which a reader outside
-//! PostgreSQL cannot read. The file has the same body as SQL text:
-//! `RETURN` and an expression, or `BEGIN ATOMIC`, statements and `END`.
-//! This module takes that text for each such row of `pg_proc`. The rows
-//! keep the tree.
+//! The SQL text bodies of the built-in SQL functions, read from `system_functions.sql`.
+//! pg_proc's `prosqlbody` is a query tree that only PostgreSQL can read.
 
 use crate::bki::Catalog;
 use crate::defaults::{
@@ -20,16 +12,14 @@ const SQL_LANGUAGE: &str = "14";
 /// `pg_namespace.oid` of `pg_catalog`.
 const PG_CATALOG: &str = "11";
 
-/// The body of the row of `pg_proc` with the oid `oid`, as the file writes
-/// it.
+/// The body of the pg_proc row `oid`, as the file writes it.
 pub(crate) struct SqlBody {
     pub(crate) oid: u32,
     pub(crate) body: String,
 }
 
-/// The body of each function of `pg_catalog` in the language `sql` that
-/// has a `prosqlbody`, in the order of the oid. Fails when the file gives
-/// no body for such a row, or a body for another row.
+/// The body of each pg_catalog SQL function with a `prosqlbody`, by oid. Fails when the file
+/// misses a body or has one for another row.
 pub(crate) fn read(catalogs: &[Catalog], system_functions: &str) -> Result<Vec<SqlBody>, String> {
     let type_oids = type_oids(catalogs)?;
     let proc = catalogs
@@ -57,8 +47,7 @@ pub(crate) fn read(catalogs: &[Catalog], system_functions: &str) -> Result<Vec<S
     };
 
     let mut bodies = Vec::new();
-    // `initdb` reads the file in single-user mode, where a semicolon at the
-    // end of a line before an empty line ends a statement.
+    // initdb's single-user mode ends a statement at a semicolon before an empty line.
     for statement in without_comments(system_functions).split(";\n\n") {
         let Some((signature, body)) = sql_function(statement)? else {
             continue;
@@ -110,8 +99,7 @@ pub(crate) fn read(catalogs: &[Catalog], system_functions: &str) -> Result<Vec<S
     Ok(bodies)
 }
 
-/// The signature and the body of `statement` when it creates a function in
-/// the language `sql` with a body of the SQL standard, else None.
+/// The signature and body of a CREATE FUNCTION in SQL with a standard SQL body, else None.
 fn sql_function(statement: &str) -> Result<Option<(Signature, String)>, String> {
     let Some(start) = statement.find(CREATE) else {
         return Ok(None);
@@ -205,8 +193,7 @@ CREATE OR REPLACE FUNCTION
         let upstream = crate::tests::UPSTREAM;
         let catalogs = crate::catalogs(&upstream).unwrap();
         let bodies = read(&catalogs, upstream.system_functions).unwrap();
-        // PostgreSQL 18 has 50 functions of pg_catalog in SQL. Four of them
-        // have their body as text in prosrc and no prosqlbody.
+        // PostgreSQL 18 has 50 SQL functions in pg_catalog. Four keep their body in prosrc.
         assert_eq!(bodies.len(), 46);
         let date_part = bodies.iter().find(|body| body.oid == 1384).unwrap();
         assert_eq!(

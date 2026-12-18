@@ -1,11 +1,8 @@
-//! The code that the engine runs for the typed nodes of a statement: the
-//! ports of `crate::functions` behind the hooks of
-//! [turso_core::dialect::DialectTyper].
+//! The code that the engine runs for typed PostgreSQL nodes: the ports in `crate::functions`
+//! behind [turso_core::dialect::DialectTyper]'s code hooks.
 //!
-//! A function is its pg_proc row. Its code is the port of the C function
-//! that the row names. An aggregate is its pg_aggregate row: one executor
-//! runs the transition function and the final function of every aggregate,
-//! as nodeAgg.c does.
+//! A function's code is the port of the C function that its pg_proc row names. One executor
+//! runs every aggregate's transition and final functions, as nodeAgg.c does.
 
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
@@ -42,24 +39,22 @@ use crate::settings::PgSessionState;
 use crate::type_catalog::PgCatalog;
 use crate::typer::{session_search_path, PgTyper};
 
-/// The oid of the pseudo-type `internal` in pg_type.
+/// `internal`.
 const INTERNALOID: Oid = 2281;
-/// The oid of the type `cstring` in pg_type.
+/// `cstring`.
 const CSTRINGOID: Oid = 2275;
-/// The oid of the type `oid` in pg_type.
+/// `oid`.
 const OIDOID: Oid = 26;
-/// The oid of the type `int4` in pg_type.
+/// `int4`.
 const INT4OID: Oid = 23;
 
-/// The session of a connection, as the ports read it.
+/// The connection's session, as the ports read it.
 pub(crate) struct ConnectionSession<'a> {
     state: &'a PgSessionState,
     connection: &'a Connection,
-    /// When the statement and its transaction started. None outside a
-    /// statement: a conversion of a value of a client.
+    /// None outside a statement, such as when converting a client value.
     times: Option<turso_core::StatementTimes>,
-    /// The lookups in the catalog, made at the first lookup: most ports do
-    /// none, and the search path costs a read of the settings.
+    /// Built at the first lookup, because most ports do none.
     lookups: std::cell::OnceCell<CatalogSession>,
 }
 
@@ -73,7 +68,6 @@ impl<'a> ConnectionSession<'a> {
         })
     }
 
-    /// The session of the call `context` in a statement.
     fn of_call(context: &'a CallContext<'a>) -> Result<Self> {
         Ok(Self {
             times: Some(context.times),
@@ -81,13 +75,12 @@ impl<'a> ConnectionSession<'a> {
         })
     }
 
-    /// The time of the clock of the connection, as a `timestamptz` stores it.
+    /// The connection's clock, as a `timestamptz`.
     fn now(&self) -> i64 {
         timestamptz_of(self.connection.current_time_wall_clock())
     }
 
-    /// The lookups in the catalog of the schema of the connection, through
-    /// the search path of the session.
+    /// Catalog lookups through the session's search path.
     fn lookups(&self) -> &CatalogSession {
         self.lookups.get_or_init(|| {
             let typer = self
@@ -108,8 +101,7 @@ impl<'a> ConnectionSession<'a> {
 
 #[turso_macros::delegate(to = *self.lookups())]
 impl Session for ConnectionSession<'_> {
-    /// GetConfigOption: a port reads a setting as SHOW gives it, which
-    /// includes the settings that a session cannot change.
+    /// A setting as SHOW gives it, including the ones that a session cannot change.
     fn setting(&self, name: &str) -> Option<String> {
         crate::backend_functions::setting(self.connection, name)
     }
@@ -118,11 +110,8 @@ impl Session for ConnectionSession<'_> {
         self.state.time_zone()
     }
 
-    // FIXME(pg-typer-contract): outside a statement (the conversion of a
-    // value that a client sends or receives) the engine has no
-    // `StatementTimes`, so the input of the special date strings such as
-    // `now` there gets the time of the clock. PostgreSQL gives the start of
-    // the transaction of the Bind message.
+    // FIXME(pg-typer-contract): outside a statement there are no `StatementTimes`, so `now` in a
+    // client value gets the clock. PostgreSQL uses the start of the Bind's transaction.
     fn transaction_timestamp(&self) -> i64 {
         self.times
             .map_or_else(|| self.now(), |times| timestamptz_of(times.transaction))
@@ -155,10 +144,8 @@ impl Session for ConnectionSession<'_> {
 }
 
 impl ConnectionSession<'_> {
-    /// The typer of the schema of the connection. A port searches it with
-    /// the search path of the session, so that the name of a type is the
-    /// one PostgreSQL gives in a message. None while the frontend's schema
-    /// state is not loaded.
+    /// The schema's typer, searched with the session's search path so that type names match
+    /// PostgreSQL's messages. None while the frontend's schema state is not loaded.
     fn typer(&self) -> Option<PgTyper> {
         self.connection
             .with_schema(turso_core::MAIN_DB_ID, |schema| {
@@ -167,26 +154,21 @@ impl ConnectionSession<'_> {
     }
 }
 
-/// The instant `time` in microseconds since 2000-01-01 00:00:00 UTC, as a
-/// `timestamptz` stores it.
+/// `time` as a `timestamptz`: microseconds since 2000-01-01 00:00:00 UTC.
 fn timestamptz_of(time: turso_core::WallClockInstant) -> i64 {
-    /// The seconds from 1970-01-01 to 2000-01-01.
     const POSTGRES_EPOCH_SECONDS: i64 = 946_684_800;
     (time.secs - POSTGRES_EPOCH_SECONDS) * 1_000_000 + i64::from(time.micros)
 }
 
-/// [turso_core::dialect::DialectTyper::scalar_code] for the function
-/// `function` in the PostgreSQL frontend.
+/// [turso_core::dialect::DialectTyper::scalar_code] for `function`.
 pub(crate) fn scalar_code(
     typer: &PgTyper,
     function: ast::FunctionId,
 ) -> Result<Arc<dyn ScalarCode>> {
     let oid = function.0;
     if typer.catalog().sql_function(oid).is_some() {
-        // FIXME(pg-sql-functions): PostgreSQL puts the body of an SQL
-        // function in place of the call (inline_function) or runs it with
-        // the executor of functions.c. The engine has no hook that takes
-        // the body of the function that the typer chose.
+        // FIXME(pg-sql-functions): PostgreSQL inlines or runs an SQL function's body. The engine
+        // has no hook that takes the body of the chosen function.
         return Err(unsupported("a call of an SQL function is not supported"));
     }
     let row = PgProc::by_oid(oid)
@@ -198,20 +180,16 @@ pub(crate) fn scalar_code(
     Ok(Arc::new(PortCode { row, port }))
 }
 
-/// [turso_core::dialect::DialectTyper::table_function_code] for the PostgreSQL
-/// frontend: the port of the function `function` as a call in FROM runs it.
-/// A function that returns one value gives one row
-/// (ExecMakeTableFunctionResult).
+/// [turso_core::dialect::DialectTyper::table_function_code] for `function`.
+/// A function that returns one value gives one row.
 pub(crate) fn set_code(
     typer: &PgTyper,
     function: ast::FunctionId,
 ) -> Result<Arc<dyn TableFunctionCode>> {
     let oid = function.0;
     if typer.catalog().sql_function(oid).is_some() {
-        // FIXME(pg-sql-functions): PostgreSQL runs an SQL function in FROM
-        // with the executor of functions.c, or puts its body in place of
-        // the call (inline_set_returning_function). The engine has no hook
-        // that takes the body of the function that the typer chose.
+        // FIXME(pg-sql-functions): PostgreSQL inlines or runs an SQL function's body. The engine
+        // has no hook that takes the body of the chosen function.
         return Err(unsupported(
             "a call of an SQL function in FROM is not supported",
         ));
@@ -220,8 +198,7 @@ pub(crate) fn set_code(
         .unwrap_or_else(|| panic!("a function in FROM names the function {oid}, which has no row"));
     if !row.proretset {
         if row.prorettype == crate::functions::lsyscache::RECORDOID {
-            // A function that returns one row: its OUT parameters or the
-            // column definition list of the call give the columns.
+            // One row: its OUT parameters or the call's column definition list give the columns.
             if let Some(code) = crate::backend_functions::backend_row_code(oid) {
                 return Ok(code);
             }
@@ -236,8 +213,7 @@ pub(crate) fn set_code(
     Ok(Arc::new(SetPortCode { row, port }))
 }
 
-/// The columns that a call in FROM expects (`ReturnSetInfo.expectedDesc`):
-/// `columns` with the names of the column definition list `definitions`.
+/// The columns that a call in FROM expects: `columns`, named by `definitions` if given.
 fn expected_desc(columns: &[ast::ValueType], definitions: Option<&[String]>) -> Vec<ResultColumn> {
     if let Some(definitions) = definitions {
         assert_eq!(
@@ -257,7 +233,7 @@ fn expected_desc(columns: &[ast::ValueType], definitions: Option<&[String]>) -> 
         .collect()
 }
 
-/// The code of a function with a port that returns a set.
+/// A port that returns a set.
 struct SetPortCode {
     row: &'static PgProc,
     port: PgSetFunction,
@@ -283,12 +259,12 @@ impl TableFunctionCode for SetPortCode {
         let site = site_of(context.site);
         let desc = expected_desc(columns, definitions);
         let rows = (self.port)(&Call::new(&site, &session, args).with_expected_desc(&desc))?;
-        // A port has all its rows when it returns: it does not wait for IO.
+        // A port has all its rows when it returns. It does not wait for IO.
         Ok(Box::new(rows.map(|row| row.map(IOResult::Done))))
     }
 }
 
-/// The code of a function with a port that returns one row.
+/// A port that returns one row.
 struct RowPortCode {
     row: &'static PgProc,
     port: PgRowFunction,
@@ -314,14 +290,13 @@ impl TableFunctionCode for RowPortCode {
         let site = site_of(context.site);
         let desc = expected_desc(columns, definitions);
         let call = Call::new(&site, &session, args).with_expected_desc(&desc);
-        // ExecMakeTableFunctionResult: a NULL row is one row of NULLs.
+        // A NULL row is one row of NULLs, as in PostgreSQL.
         let row = (self.port)(&call)?.unwrap_or_else(|| vec![Value::Null; columns.len()]);
         Ok(Box::new(std::iter::once(Ok(IOResult::Done(row)))))
     }
 }
 
-/// The code of a function in FROM that returns one value: one row with the
-/// value of the scalar code.
+/// A function in FROM that returns one value: one row with that value.
 #[derive(Debug)]
 struct OneValue(Arc<dyn ScalarCode>);
 
@@ -348,7 +323,7 @@ fn not_supported_function(row: &PgProc) -> turso_core::LimboError {
     unsupported(format!("function {} is not supported", row.proname))
 }
 
-/// The code of a function with a port.
+/// A function with a port.
 struct PortCode {
     row: &'static PgProc,
     port: PgFunction,
@@ -366,16 +341,10 @@ impl ScalarCode for PortCode {
     fn call(&self, context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
         let session = ConnectionSession::of_call(context)?;
         let site = site_of(context.site);
-        // The engine tests the strictness of the function, one time for
-        // each call.
+        // The engine already checked strictness.
         let result = (self.port)(&Call::of_registers(&site, &session, args))?;
-        // FIXME(pg-stored-form): a cast by a function gives a FuncExpr of
-        // the target type (build_coercion_expression), and the function can
-        // return another type with the same 4-byte Datum, such as
-        // int4(smallint) for the cast of smallint to oid. PostgreSQL keeps
-        // the bits. Here int4 and oid store different integers, so the
-        // value gets the form of the type of the call. One stored form for
-        // the two types replaces this.
+        // FIXME(pg-stored-form): a function cast can return another type with the same Datum, such
+        // as int4(smallint) for smallint to oid. int4 and oid store differently, so convert here.
         let returned = datum::int32_form(self.row.prorettype);
         let called = datum::int32_form(site.return_type);
         Ok(match (returned, called, &result) {
@@ -388,10 +357,9 @@ impl ScalarCode for PortCode {
     }
 }
 
-/// What a port reads of the call site `site` of the engine.
-// FIXME(pg-typer-contract): a `CallSite` of the engine does not say whether
-// the last argument is the array of a VARIADIC call (get_fn_expr_variadic),
-// so a port sees every call as one without VARIADIC.
+/// What a port reads of the engine's `site`.
+// FIXME(pg-typer-contract): `CallSite` does not say whether the call is VARIADIC, so ports
+// see every call as not VARIADIC.
 fn site_of(site: &CallSite) -> Site {
     Site {
         arg_types: site.arguments.iter().map(|ty| ty.ty.id.0).collect(),
@@ -401,9 +369,8 @@ fn site_of(site: &CallSite) -> Site {
     }
 }
 
-/// [turso_core::dialect::DialectTyper::comparison_code] for the PostgreSQL
-/// frontend: the port of the btree comparison function `function`
-/// (BTORDER_PROC), which returns an int4 below, at or above zero.
+/// [turso_core::dialect::DialectTyper::comparison_code]: the port of the btree comparison
+/// function `function`, which returns an int4 below, at or above zero.
 pub(crate) fn comparison_code(
     typer: &PgTyper,
     function: ast::FunctionId,
@@ -416,13 +383,8 @@ pub(crate) fn comparison_code(
         row.prorettype, INT4OID,
         "a btree comparison function returns int4"
     );
-    // FIXME(pg-typer-contract): a comparison of keys gets no connection, so
-    // it has no session settings. Only an immutable function does not read
-    // them. The stable comparison functions of btree families compare a
-    // timestamp or a date with a timestamptz in the time zone of the
-    // session. PostgreSQL uses them to search an index with a key of the
-    // other type, in a sort that has the session. A `ComparisonCode` that
-    // gets the session of the statement replaces this refusal.
+    // FIXME(pg-typer-contract): a key comparison gets no session, so only immutable functions
+    // work. A `ComparisonCode` that gets the session replaces this refusal.
     if row.provolatile != 'i' {
         return Err(unsupported(format!(
             "a comparison of keys with the function {}, which reads the session, is not supported",
@@ -437,12 +399,12 @@ pub(crate) fn comparison_code(
     }))
 }
 
-/// The code of an immutable btree comparison function with a port.
+/// An immutable btree comparison function with a port.
 struct PortComparison {
     row: &'static PgProc,
     port: PgFunction,
-    /// The typer of the statement that made the code, whose catalog the
-    /// comparison reads, such as the sort orders of the labels of an enum.
+    /// The typer of the statement that made the code. The comparison reads its catalog,
+    /// for example an enum's label order.
     typer: PgTyper,
 }
 
@@ -476,11 +438,8 @@ impl ComparisonCode for PortComparison {
     }
 }
 
-/// The session of a call of the immutable function `row`, which has no
-/// session settings. An immutable function does not read the settings or
-/// the clock, so a read is a bug of its port. A read of the catalog does not
-/// depend on the settings: the session answers it from the catalog of
-/// `typer`, the typer of the statement that made the code.
+/// The session of an immutable function. Reading a setting or the clock is a bug in the port.
+/// Catalog reads go to `typer`.
 struct ImmutableSession<'a> {
     row: &'static PgProc,
     typer: &'a PgTyper,
@@ -522,9 +481,8 @@ impl Session for ImmutableSession<'_> {
         )
     }
 
-    // The name of the enum is in the search path of the typer, which has
-    // only pg_catalog, so it has its schema. A comparison reads the name
-    // only for the message of a label that its enum does not have.
+    // The typer's search path is only pg_catalog, so the name is qualified. The name is only for
+    // the error about a missing label.
     fn enum_type(&self, type_oid: Oid) -> Option<Arc<crate::functions::EnumType>> {
         crate::user_types::enum_type(
             self.typer.typer(),
@@ -541,9 +499,7 @@ impl Session for ImmutableSession<'_> {
         )
     }
 
-    // A comparison of arrays reads the pg_type rows of the elements
-    // (lookup_type_cache), and the message of an error names a type. These
-    // lookups by oid read the catalog of the typer.
+    // Array comparison reads element types, and errors name types. Both read the typer's catalog.
     fn type_row(&self, typid: Oid) -> Result<Option<crate::typing::TypeRow>> {
         Ok(crate::typing::Catalog::type_by_oid(
             self.typer.catalog(),
@@ -551,14 +507,8 @@ impl Session for ImmutableSession<'_> {
         ))
     }
 
-    // The search path of the typer has only pg_catalog, as for the name of
-    // an enum above, so a type of a user gets its schema.
-    // FIXME(pg-search-path): PostgreSQL names the type in the message of a
-    // comparison with format_type_be in the search path of the session, so
-    // `mood` of the schema public is `mood`, not `public.mood`. A key
-    // comparison has no session here. A session given to the comparison
-    // functions would replace the path of pg_catalog alone, here and in
-    // enum_type above.
+    // FIXME(pg-search-path): PostgreSQL names the type with the session's search path, so
+    // `public.mood` prints as `mood`. Key comparisons have no session here.
     fn type_is_visible(&self, typid: Oid) -> Result<bool> {
         self.typer
             .typer()
@@ -573,11 +523,8 @@ impl Session for ImmutableSession<'_> {
         ))
     }
 
-    // A key comparison calls a btree comparison function. None of them
-    // reads the catalog: the reg types compare as oids (btoidcmp). The
-    // lookups by name need a search path, which a comparison of keys does
-    // not have, and this session captured no catalog for the lookups by
-    // oid. So a lookup is a bug of the port of the comparison function.
+    // No btree comparison function reads the catalog by name (reg types compare as oids), so
+    // each lookup below is a bug in the port.
 
     fn parse_type_string(&self, _str: &str, _soft: bool) -> Result<SoftResult<(Oid, i32)>> {
         self.lookup("parseTypeString")
@@ -669,8 +616,7 @@ impl Session for ImmutableSession<'_> {
 }
 
 impl ImmutableSession<'_> {
-    /// The answer to the lookup `function` in the catalog, which a key
-    /// comparison never makes (see [Session] for [ImmutableSession]).
+    /// A lookup that a key comparison never makes.
     fn lookup<T>(&self, function: &str) -> T {
         panic!(
             "the comparison function {} calls {function}",
@@ -679,8 +625,7 @@ impl ImmutableSession<'_> {
     }
 }
 
-/// [turso_core::dialect::DialectTyper::aggregate_code] for the aggregate
-/// function `function` in the PostgreSQL frontend.
+/// [turso_core::dialect::DialectTyper::aggregate_code] for `function`.
 pub(crate) fn aggregate_code(
     typer: &PgTyper,
     function: ast::FunctionId,
@@ -690,10 +635,8 @@ pub(crate) fn aggregate_code(
         .unwrap_or_else(|| panic!("a typed node names the aggregate {oid}, which has no row"));
     let aggregate = PgAggregate::by_aggfnoid(oid)
         .unwrap_or_else(|| panic!("the aggregate {} has no row in pg_aggregate", row.proname));
-    // FIXME(pg-ordered-set): an ordered-set or hypothetical-set aggregate
-    // (aggkind `o` or `h`) gets its direct arguments and its sorted input
-    // from the executor (nodeAgg.c with orderedsetaggs.c). The engine gives
-    // an aggregate of the dialect only the arguments of each row.
+    // FIXME(pg-ordered-set): ordered-set and hypothetical-set aggregates need their direct
+    // arguments and sorted input. The engine gives only each row's arguments.
     if aggregate.aggkind != 'n' {
         return Err(not_supported_function(row));
     }
@@ -715,11 +658,10 @@ pub(crate) fn aggregate_code(
     }))
 }
 
-/// The executor of an aggregate: nodeAgg.c for one aggregate call without
-/// DISTINCT, ORDER BY and FILTER, which the engine does.
+/// The executor of one aggregate call, as in nodeAgg.c.
+/// The engine does DISTINCT, ORDER BY and FILTER.
 struct PgAggregateCode {
-    /// The typer of the statement, whose catalog has the types of users
-    /// that a polymorphic transition type can resolve to.
+    /// Has the user types that a polymorphic transition type can resolve to.
     typer: Typer,
     aggregate: &'static PgAggregate,
     transition: (&'static PgProc, PgFunction),
@@ -741,8 +683,7 @@ impl AggregateCode for PgAggregateCode {
             .typer
             .resolve_aggregate_transtype(self.aggregate.aggfnoid, &argument_types)
             .map_err(engine_error)?;
-        // GetAggInitVal: the input function of the transition type reads
-        // `agginitval`.
+        // The transition type's input function reads `agginitval`.
         let value = match self.aggregate.agginitval {
             None => Value::Null,
             Some(text) => {
@@ -763,7 +704,6 @@ impl AggregateCode for PgAggregateCode {
         Ok(Box::new(PgAggregateState {
             transition: self.transition,
             finish: self.finish,
-            // build_aggregate_transfn_expr and build_aggregate_finalfn_expr.
             transition_site: Site {
                 arg_types: transition_arguments,
                 return_type: transition_type,
@@ -785,27 +725,20 @@ impl AggregateCode for PgAggregateCode {
     }
 }
 
-/// The transition state of one aggregate call for one group
-/// (AggStatePerGroupData).
+/// The transition state of one aggregate call for one group.
 struct PgAggregateState {
     transition: (&'static PgProc, PgFunction),
     finish: Option<(&'static PgProc, PgFunction)>,
     transition_site: Site,
     final_site: Site,
-    /// The transition type is `internal`: the state is in `internal`, and
-    /// `value` stays NULL.
+    /// The transition type is `internal`. The state is in `internal` and `value` stays NULL.
     is_internal: bool,
-    /// The transition value. NULL is the NULL value (transValueIsNull).
     value: Value,
-    /// No row gave the transition value yet (noTransValue): the initial
-    /// value is NULL and the transition function has not run.
+    /// No row set the value yet: the initial value is NULL and the transition has not run.
     no_value: bool,
-    /// The state of a transition type `internal`. Only the thread that
-    /// runs the statement reads it. The lock makes the state `Sync`, which
-    /// the engine asks of a state.
+    /// Only the statement's thread reads it. The lock makes the state `Sync`, as the engine needs.
     internal: Mutex<Internal>,
-    /// The arguments of the transition function, kept between rows so that
-    /// a row does not allocate the list.
+    /// Kept between rows to avoid an allocation per row.
     arguments: Vec<Value>,
 }
 
@@ -819,7 +752,6 @@ impl std::fmt::Debug for PgAggregateState {
 }
 
 impl PgAggregateState {
-    /// Whether the transition value is NULL (transValueIsNull).
     fn value_is_null(&self) -> bool {
         if self.is_internal {
             self.internal.lock().unwrap().is_none()
@@ -830,8 +762,7 @@ impl PgAggregateState {
 }
 
 impl PgAggregateState {
-    /// Calls the transition function or the final function `port` on
-    /// `self.arguments`, with the state of a transition type `internal`.
+    /// Calls `port` on `self.arguments` with the `internal` state.
     fn call(&self, port: PgFunction, site: &Site, session: &dyn Session) -> Result<Value> {
         let mut internal = self.internal.lock().unwrap();
         let state = RefCell::new(internal.take());
@@ -842,11 +773,10 @@ impl PgAggregateState {
 }
 
 impl AggregateState for PgAggregateState {
-    /// advance_transition_function of nodeAgg.c.
+    /// Port of `advance_transition_function` (nodeAgg.c).
     fn step(&mut self, context: &CallContext<'_>, args: &[Register]) -> Result<()> {
         let (row, port) = self.transition;
         if row.proisstrict {
-            // A strict transition function is not called on a NULL input.
             if args
                 .iter()
                 .any(|arg| matches!(arg.get_value(), Value::Null))
@@ -854,16 +784,13 @@ impl AggregateState for PgAggregateState {
                 return Ok(());
             }
             if self.no_value {
-                // The first input that is not NULL is the transition value.
-                // The types are binary compatible: CREATE AGGREGATE checks
-                // that when the function is strict and the initial value is
-                // NULL.
+                // The first non-NULL input becomes the value. CREATE AGGREGATE checks that the
+                // types are binary compatible in this case.
                 self.value = args[0].get_value().clone();
                 self.no_value = false;
                 return Ok(());
             }
             if self.value_is_null() {
-                // A strict function that returned NULL keeps NULL.
                 return Ok(());
             }
         }
@@ -881,7 +808,7 @@ impl AggregateState for PgAggregateState {
         Ok(())
     }
 
-    /// finalize_aggregate of nodeAgg.c.
+    /// Port of `finalize_aggregate` (nodeAgg.c).
     fn finish(&mut self, context: &CallContext<'_>) -> Result<Value> {
         let Some((row, port)) = self.finish else {
             return Ok(std::mem::replace(&mut self.value, Value::Null));
@@ -889,8 +816,7 @@ impl AggregateState for PgAggregateState {
         if row.proisstrict && self.value_is_null() {
             return Ok(Value::Null);
         }
-        // The arguments after the transition value are NULL: they only give
-        // the final function the types of the arguments of the aggregate.
+        // The extra arguments are NULL. They only carry the aggregate's argument types.
         let extra = self.final_site.arg_types.len() - 1;
         if row.proisstrict && extra > 0 {
             return Ok(Value::Null);
@@ -904,8 +830,7 @@ impl AggregateState for PgAggregateState {
     }
 }
 
-/// [turso_core::dialect::DialectTyper::scalar_code] for the node `node`,
-/// which names no function, in the PostgreSQL frontend.
+/// [turso_core::dialect::DialectTyper::scalar_code] for a node that names no function.
 pub(crate) fn node_code(typer: &PgTyper, node: NodeCode) -> Result<Arc<dyn ScalarCode>> {
     match node {
         NodeCode::Array {
@@ -920,10 +845,7 @@ pub(crate) fn node_code(typer: &PgTyper, node: NodeCode) -> Result<Arc<dyn Scala
             upper,
             lower,
         } => subscript_code(typer, container, element, upper, lower),
-        // FIXME(pg-rowtypes): ExecEvalRow builds the row with
-        // heap_form_tuple, and ExecEvalRowNull reads its fields.
-        // `crate::functions` has no row family yet, so the stored form of
-        // a row is not defined.
+        // FIXME(pg-rowtypes): `crate::functions` has no row type yet, so a row has no stored form.
         NodeCode::Row { .. } => Err(unsupported("a ROW constructor is not supported")),
         NodeCode::RowNullTest { .. } => Err(unsupported("IS NULL of a row value is not supported")),
         NodeCode::SqlValue { function, ty } => {
@@ -971,14 +893,12 @@ pub(crate) fn node_code(typer: &PgTyper, node: NodeCode) -> Result<Arc<dyn Scala
     }
 }
 
-/// The test of one constraint of a domain (ExecEvalConstraintNotNull and
-/// ExecEvalConstraintCheck).
+/// The test of one domain constraint.
 #[derive(Debug)]
 struct DomainTest {
     typer: PgTyper,
     domain: Oid,
-    /// The name of the CHECK constraint, whose result is the argument.
-    /// None for the NOT NULL constraint, whose value is the argument.
+    /// The CHECK constraint's name. None for NOT NULL.
     check: Option<String>,
 }
 
@@ -987,14 +907,13 @@ impl ScalarCode for DomainTest {
         let value = args[0].get_value();
         let fails = match &self.check {
             None => matches!(value, Value::Null),
-            // A NULL result passes, as in a CHECK constraint of a table.
+            // A NULL result passes, as in a table's CHECK constraint.
             Some(_) => !matches!(value, Value::Null) && !datum::get_bool(value),
         };
         if !fails {
             return Ok(Value::Null);
         }
-        // The message names the domain as the search path of the session
-        // finds it when the statement runs (format_type_be).
+        // The message names the domain as the session's search path finds it at run time.
         let domain = self
             .typer
             .typer()
@@ -1014,16 +933,14 @@ impl ScalarCode for DomainTest {
     }
 }
 
-/// [turso_core::dialect::DialectTyper::relabel_changes_stored_form]: a relabel
-/// between int4 and an oid type copies the 32 bits of PostgreSQL's Datum,
-/// which the two types store in different forms.
+/// [turso_core::dialect::DialectTyper::relabel_changes_stored_form]: int4 and the oid types
+/// share a Datum in PostgreSQL but store differently here.
 pub(crate) fn relabel_converts(ty: ast::TypeId) -> bool {
     datum::int32_form(ty.0).is_some()
 }
 
-/// A binary-coercible cast to a type of an [datum::Int32Form]. The argument
-/// can already have the form of the target, for example in a cast between
-/// two oid types.
+/// A binary-coercible cast to an [datum::Int32Form] type. The argument can already have the
+/// target's form, as in a cast between two oid types.
 #[derive(Debug)]
 struct Int32Relabel(datum::Int32Form);
 
@@ -1036,8 +953,7 @@ impl ScalarCode for Int32Relabel {
     }
 }
 
-/// The code of a SubscriptingRef that reads an element or a slice: the
-/// fetch methods of the subscript handler of `container`.
+/// The code of a SubscriptingRef that reads an element or a slice.
 fn subscript_code(
     typer: &PgTyper,
     container: ast::TypeId,
@@ -1049,9 +965,7 @@ fn subscript_code(
     let raw = match row.typsubscript {
         F_ARRAY_SUBSCRIPT_HANDLER => None,
         F_RAW_ARRAY_SUBSCRIPT_HANDLER if container.0 == NAMEOID => {
-            // array_get_slice of arrayfuncs.c refuses a slice of a
-            // fixed-length array, because the parser gives the slice the
-            // fixed-length type.
+            // PostgreSQL refuses a slice of a fixed-length array.
             if !lower.is_empty() {
                 return Err(unsupported("slices of fixed-length arrays not implemented"));
             }
@@ -1063,10 +977,8 @@ fn subscript_code(
             );
             Some(row.typlen as usize)
         }
-        // FIXME(pg-subscript): point, lseg, box and line are raw arrays of
-        // float8 or of point too (raw_array_subscript_handler). Their stored
-        // form in `crate::functions` is not an array of fixed-length
-        // elements, so their elements cannot be read here yet.
+        // FIXME(pg-subscript): point, lseg, box and line are raw arrays too, but their stored form
+        // is not an array of fixed-length elements, so they cannot be read here yet.
         F_RAW_ARRAY_SUBSCRIPT_HANDLER => {
             return Err(unsupported(format!(
                 "subscripts of type {} are not supported",
@@ -1081,35 +993,28 @@ fn subscript_code(
     Ok(Arc::new(SubscriptFetch { raw, upper, lower }))
 }
 
-/// The subscript handler of the array types (array_subscript_handler).
+/// array_subscript_handler.
 const F_ARRAY_SUBSCRIPT_HANDLER: Oid = 6179;
-/// The subscript handler of the fixed-length types that hold a fixed number
-/// of elements, such as name (raw_array_subscript_handler).
+/// raw_array_subscript_handler: fixed-length types with a fixed element count, such as name.
 const F_RAW_ARRAY_SUBSCRIPT_HANDLER: Oid = 6180;
 
-/// The fetch of an element or a slice of an array: ExecEvalSubscriptingRef
-/// with array_subscript_check_subscripts, array_subscript_fetch and
-/// array_subscript_fetch_slice of arraysubs.c.
+/// Reads an element or a slice of an array. Port of the fetch path of arraysubs.c.
 #[derive(Debug)]
 struct SubscriptFetch {
-    /// The length in bytes of a fixed-length container whose elements are
-    /// single bytes (a name), or None for an array.
+    /// The byte length of a fixed-length container of single bytes (a name). None for an array.
     raw: Option<usize>,
-    /// Which upper bounds are given, one for each subscript.
     upper: Vec<bool>,
-    /// Which lower bounds are given; empty for an element.
+    /// Empty for an element.
     lower: Vec<bool>,
 }
 
 impl ScalarCode for SubscriptFetch {
     fn call(&self, _context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
         let container = args[0].get_value();
-        // A fetch from a NULL container is NULL.
         if matches!(container, Value::Null) {
             return Ok(Value::Null);
         }
-        // array_subscript_check_subscripts: a NULL subscript makes the
-        // fetch NULL. The bounds that are not given stay 0 and are not read.
+        // A NULL subscript makes the fetch NULL. Bounds that are not given stay 0.
         let mut given = args[1..].iter().map(|arg| arg.get_value());
         let mut read = |provided: &[bool], bounds: &mut [i32]| -> bool {
             for (bound, provided) in bounds.iter_mut().zip(provided) {
@@ -1144,9 +1049,7 @@ impl ScalarCode for SubscriptFetch {
     }
 }
 
-/// array_get_element of arrayfuncs.c for a fixed-length container of
-/// `length` single-byte elements (a name): one subscript that counts from
-/// 0. The bytes after the text of a name are 0.
+/// array_get_element for a name: one subscript that counts from 0. Bytes after the text are 0.
 fn raw_get_element(name: &str, length: usize, indx: &[i32]) -> Value {
     let [index] = indx else {
         return Value::Null;
@@ -1159,21 +1062,16 @@ fn raw_get_element(name: &str, length: usize, indx: &[i32]) -> Value {
     }
 }
 
-/// [turso_core::dialect::DialectTyper::aggregate_code] for an
-/// `ARRAY(subquery)` in the PostgreSQL frontend: the array of the rows of
-/// an ARRAY sublink whose column has the type `column`.
+/// [turso_core::dialect::DialectTyper::aggregate_code] for `ARRAY(subquery)`.
 pub(crate) fn array_sublink_code(column: ast::ValueType) -> Result<Arc<dyn AggregateCode>> {
     Ok(Arc::new(ArraySublink {
         input_type: column.ty.id.0,
     }))
 }
 
-/// The ARRAY_SUBLINK case of ExecScanSubPlan of nodeSubplan.c: each row
-/// adds its value with accumArrayResultAny, and makeArrayResultAny gives the
-/// array, which is empty when the subquery has no row.
+/// Builds the array of an ARRAY sublink. With no rows, the array is empty.
 #[derive(Debug)]
 struct ArraySublink {
-    /// The type of the column of the subquery (SubPlan.firstColType).
     input_type: Oid,
 }
 
@@ -1187,10 +1085,8 @@ impl AggregateCode for ArraySublink {
     }
 }
 
-/// The rows of one evaluation of an ARRAY sublink.
 struct ArraySublinkState {
     input_type: Oid,
-    /// None only while [accum_array_result_any] has the state.
     state: Option<ArrayBuildStateAny>,
 }
 
@@ -1225,10 +1121,9 @@ impl AggregateState for ArraySublinkState {
     }
 }
 
-/// The test of recompute_limits of nodeLimit.c for one of the two counts.
+/// Checks one LIMIT or OFFSET count, as nodeLimit.c does.
 #[derive(Debug)]
 struct RowCount {
-    /// The error for a negative count.
     negative: LimboError,
 }
 
@@ -1242,8 +1137,7 @@ impl ScalarCode for RowCount {
     }
 }
 
-/// An SQL value function whose value is a name of the session
-/// (ExecEvalSQLValueFunction for the functions of type `name`).
+/// An SQL value function that returns a session name, such as `current_user`.
 #[derive(Debug)]
 struct SessionName(ast::SqlValueFunction);
 
@@ -1271,12 +1165,11 @@ impl ScalarCode for SessionName {
     }
 }
 
-/// An SQL value function of the date and time: ExecEvalSQLValueFunction
-/// for the functions that read the start of the transaction.
+/// An SQL value function that reads the transaction start, such as `current_timestamp`.
 #[derive(Debug)]
 struct SqlDateTime {
     function: ast::SqlValueFunction,
-    /// The precision that the call gives, or -1.
+    /// The precision of the call, or -1.
     typmod: i32,
 }
 
@@ -1289,7 +1182,6 @@ impl ScalarCode for SqlDateTime {
             CurrentDate => datum::int32(date::get_sql_current_date(&session)?),
             CurrentTime => date::timetz_datum(&date::get_sql_current_time(&session, self.typmod)?),
             LocalTime => datum::int64(date::get_sql_local_time(&session, self.typmod)?),
-            // GetSQLCurrentTimestamp
             CurrentTimestamp => {
                 let mut ts = session.transaction_timestamp();
                 if self.typmod >= 0 {
@@ -1297,7 +1189,6 @@ impl ScalarCode for SqlDateTime {
                 }
                 datum::int64(ts)
             }
-            // GetSQLLocalTimestamp
             LocalTimestamp => {
                 let zone = session.time_zone();
                 let mut ts =
@@ -1314,32 +1205,27 @@ impl ScalarCode for SqlDateTime {
     }
 }
 
-/// The code of an ARRAY constructor: ExecEvalArrayExpr of
-/// execExprInterp.c.
+/// The code of an ARRAY constructor.
 #[derive(Debug)]
 struct ArrayConstructor {
-    /// The type of an element of the result (ArrayExpr.element_typeid).
     element: Oid,
-    /// The arguments are arrays, and the result has one more dimension.
+    /// The arguments are arrays and the result has one more dimension.
     multidims: bool,
 }
 
 impl ScalarCode for ArrayConstructor {
     fn call(&self, context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
         if !self.multidims {
-            // The elements are scalars: the result has one dimension.
             let elements: Vec<Value> = args.iter().map(|arg| arg.get_value().clone()).collect();
             let length = i32::try_from(elements.len()).expect("a statement has few arguments");
             return construct_md_array(&elements, &[length], &[1], self.element);
         }
-        // The elements are arrays: the result has the dimensions of the
-        // arrays after its own.
+        // The elements are arrays. The result has their dimensions after its own.
         let mut dims: Vec<i32> = Vec::new();
         let mut lower_bounds: Vec<i32> = Vec::new();
         let mut elements: Vec<Value> = Vec::new();
         let mut outer_length = 0;
         let mut first = true;
-        // An argument is NULL or an array of no elements.
         let mut have_empty = false;
         for arg in args {
             let value = arg.get_value();
@@ -1385,8 +1271,7 @@ impl ScalarCode for ArrayConstructor {
             elements.extend(deconstruct_array(array));
             outer_length += 1;
         }
-        // When every argument is NULL or empty, the result is the empty
-        // array. When only some are, the dimensions do not match.
+        // All NULL or empty gives an empty array. Only some means the dimensions do not match.
         if first {
             return Ok(construct_empty_array(self.element));
         }
@@ -1406,14 +1291,10 @@ fn mismatched_dimensions() -> turso_core::LimboError {
     )
 }
 
-/// [turso_core::dialect::DialectTyper::array_code] for the PostgreSQL
-/// frontend: the array functions that ExecEvalScalarArrayOp and
-/// ExecEvalArrayCoerce use.
+/// [turso_core::dialect::DialectTyper::array_code], for ScalarArrayOp and ArrayCoerce.
 pub(crate) fn array_code(typer: &PgTyper, array: ast::ValueType) -> Result<Arc<dyn ArrayCode>> {
     let row = type_of_node(typer, array.ty.id.0);
-    // get_element_type: an array type has an element type and a variable
-    // length. A type with a fixed length and an element type, such as
-    // `name`, is not an array.
+    // An array type has an element type and a variable length. `name` is not an array.
     if row.typelem == 0 || row.typlen != -1 {
         return Err(ereport(
             ERRCODE_DATATYPE_MISMATCH,
@@ -1438,11 +1319,10 @@ pub(crate) fn array_code(typer: &PgTyper, array: ast::ValueType) -> Result<Arc<d
     }))
 }
 
-/// The code that reads and builds the arrays of one type.
+/// Reads and builds the arrays of one type.
 #[derive(Debug)]
 struct ArrayElements {
-    /// The catalog of the statement, which has the result type of
-    /// [ArrayCode::with_elements] also when a user made it.
+    /// The statement's catalog, which has the result type even when a user made it.
     catalog: PgCatalog,
     element: ast::ValueType,
 }
@@ -1456,8 +1336,7 @@ impl ArrayCode for ArrayElements {
         Ok(deconstruct_array(ArrayType::from_datum(array)))
     }
 
-    /// array_map of arrayfuncs.c, with the elements that the engine
-    /// converted.
+    /// Port of `array_map` (arrayfuncs.c), with elements that the engine converted.
     fn with_elements(
         &self,
         context: &CallContext<'_>,
@@ -1475,10 +1354,8 @@ impl ArrayCode for ArrayElements {
     }
 }
 
-/// [turso_core::dialect::DialectTyper::io_coercion] for the PostgreSQL
-/// frontend: getTypeOutputInfo of the source type and getTypeInputInfo of
-/// the target type, with the arguments that ExecEvalCoerceViaIO gives the
-/// input function.
+/// [turso_core::dialect::DialectTyper::io_coercion]: the source's output function and the
+/// target's input function.
 pub(crate) fn io_coercion(typer: &PgTyper, source: ast::TypeId, target: ast::TypeId) -> IoCoercion {
     let target_row = type_of_node(typer, target.0);
     let plain = |id: Oid| ast::ValueType {
@@ -1494,9 +1371,8 @@ pub(crate) fn io_coercion(typer: &PgTyper, source: ast::TypeId, target: ast::Typ
         target_row.oid
     };
     let input = PgProc::by_oid(target_row.typinput).expect("pg_type names an input function");
-    // An input function takes the text, then the type that its elements
-    // have (an enum: the enum itself), then the type modifier, which a cast
-    // through text gives as -1. A function reads only the first ones.
+    // An input function takes the text, the element type (an enum: itself) and the typmod (-1
+    // for a cast through text). A function reads only the first ones.
     let input_arguments = match input.pronargs {
         1 => Vec::new(),
         2 => vec![(ast::Datum::Integer(i64::from(ioparam)), plain(OIDOID))],
@@ -1515,8 +1391,7 @@ pub(crate) fn io_coercion(typer: &PgTyper, source: ast::TypeId, target: ast::Typ
     }
 }
 
-/// The output function of the type `ty` (pg_type.typoutput) and the type
-/// of the text that it returns, cstring.
+/// The output function of `ty` and its return type, cstring.
 pub(crate) fn output_function(
     typer: &PgTyper,
     ty: ast::TypeId,
@@ -1532,9 +1407,8 @@ pub(crate) fn output_function(
     (ast::FunctionId(row.typoutput), cstring)
 }
 
-/// The pg_type row of `oid`, the type of a node that `typer` typed. The
-/// catalog of the typer has the types of users too, which the generated
-/// table [PgType] does not have.
+/// The pg_type row of a type that `typer` typed. Its catalog has user types, which the
+/// generated [PgType] table lacks.
 fn type_of_node(typer: &PgTyper, oid: Oid) -> crate::typing::TypeRow {
     crate::typing::Catalog::type_by_oid(typer.catalog(), oid)
         .expect("the type of a typed node is in pg_type")
@@ -1546,10 +1420,9 @@ mod tests {
 
     use super::*;
 
-    /// The oid of the type `float8` in pg_type.
     const FLOAT8OID: Oid = 701;
 
-    /// The call site of a comparison of two keys of type `ty`.
+    /// The call site of a comparison of two `ty` keys.
     fn key_site(ty: Oid) -> CallSite {
         let value_type = ast::ValueType {
             ty: ast::DialectType::plain(ast::TypeId(ty)),
@@ -1568,7 +1441,6 @@ mod tests {
 
     #[test]
     fn an_immutable_comparison_function_runs_with_no_session() {
-        /// btfloat8cmp, which is immutable.
         const BTFLOAT8CMP: Oid = 355;
         let code =
             comparison_code(PgTyper::of_no_database(), ast::FunctionId(BTFLOAT8CMP)).unwrap();
@@ -1584,7 +1456,7 @@ mod tests {
 
     #[test]
     fn a_comparison_function_that_reads_the_session_is_refused() {
-        /// timestamp_cmp_timestamptz, which is stable: it reads TimeZone.
+        /// Stable, because it reads TimeZone.
         const TIMESTAMP_CMP_TIMESTAMPTZ: Oid = 2526;
         let error = comparison_code(
             PgTyper::of_no_database(),

@@ -1,17 +1,13 @@
-//! The planner joins two tables on keys of a PostgreSQL type with a hash
-//! table, by the rule of PostgreSQL: the operator can be hashed
-//! (pg_operator.oprcanhash), and the key of each row is the result of the
-//! hash support function of its type (pg_amop, pg_amproc). EXPLAIN of the
-//! PostgreSQL frontend does not print PostgreSQL's plan, so these tests read
-//! the engine's program of the prepared statement.
+//! The planner hash-joins on PostgreSQL types when the operator has oprcanhash, using the
+//! type's hash support function. EXPLAIN does not print PostgreSQL's plan, so these tests
+//! read the engine's program.
 
 use crate::common::TempDatabase;
 use turso_core::Insn;
 use turso_core::Value;
 use turso_pg::Connection;
 
-/// Whether the program of `sql` builds a hash table and looks keys up in it,
-/// and the rows of the statement.
+/// Whether the program of `sql` builds and probes a hash table, and the rows.
 fn hash_joins(conn: &Connection, sql: &str) -> (bool, Vec<Vec<Value>>) {
     let mut stmt = conn.inner().prepare(sql).unwrap();
     let program = stmt.get_program();
@@ -21,8 +17,7 @@ fn hash_joins(conn: &Connection, sql: &str) -> (bool, Vec<Vec<Value>>) {
     (hash_joins, stmt.run_collect_rows().unwrap())
 }
 
-/// Asserts that the program of `sql` joins with a hash table, and returns
-/// the rows of the statement.
+/// Asserts that the program of `sql` hash-joins, and returns the rows.
 fn assert_hash_joins(conn: &Connection, sql: &str) -> Vec<Vec<Value>> {
     let (hash_joins, rows) = hash_joins(conn, sql);
     assert!(hash_joins, "{sql} must join with a hash table");
@@ -57,8 +52,7 @@ fn connect_with_two_tables() -> (TempDatabase, Connection) {
     (db, conn)
 }
 
-/// EXPLAIN of PostgreSQL 18.7 gives a Hash Join with the term as its Hash
-/// Cond for each of these joins. The rows are those of PostgreSQL 18.7.
+/// PostgreSQL 18.7 plans a Hash Join for each of these, with the same rows.
 #[test]
 fn an_equality_of_two_columns_with_no_index_joins_with_a_hash_table() {
     let (_db, conn) = connect_with_two_tables();
@@ -77,11 +71,8 @@ fn an_equality_of_two_columns_with_no_index_joins_with_a_hash_table() {
     }
 }
 
-/// The hash table gives each pair of rows whose keys have the same hash. The
-/// operator then tests the pair, as the executor of PostgreSQL does for each
-/// tuple of a bucket. PostgreSQL 18.7 gives the same hash for the two values
-/// of each pair below (hashint4, hashtext, hash_numeric), and no row for
-/// each join.
+/// Rows with the same hash but different keys do not join: the operator tests each pair.
+/// The pairs below have the same hash in PostgreSQL 18.7.
 #[test]
 fn rows_with_the_same_hash_and_other_keys_do_not_join() {
     let db = TempDatabase::builder().build();
@@ -99,8 +90,7 @@ fn rows_with_the_same_hash_and_other_keys_do_not_join() {
             .unwrap();
         conn.execute(format!("INSERT INTO cb_{ty} VALUES (2, {right})"))
             .unwrap();
-        // The two values do have one hash key: without it this test would
-        // not reach the test of the operator.
+        // The two values do hash the same, so the operator test is reached.
         let hashes = conn
             .inner()
             .prepare(format!(
@@ -120,8 +110,7 @@ fn rows_with_the_same_hash_and_other_keys_do_not_join() {
     }
 }
 
-/// The hash join of the engine keeps each left row of a LEFT JOIN. The rows
-/// are those of PostgreSQL 18.7.
+/// The rows are PostgreSQL 18.7's.
 #[test]
 fn a_left_join_joins_with_a_hash_table() {
     let (_db, conn) = connect_with_two_tables();
@@ -136,11 +125,8 @@ fn a_left_join_joins_with_a_hash_table() {
     );
 }
 
-/// PostgreSQL runs no hash join for an operator without oprcanhash: the `=`
-/// of bit is in no hash operator family, and `<` is no equality. It runs
-/// none for a term with a volatile function (check_hashjoinable). With
-/// enable_nestloop and enable_mergejoin off, EXPLAIN of PostgreSQL 18.7
-/// gives a disabled Nested Loop for each of these joins.
+/// No hash join without oprcanhash (bit `=`, `<`) or with a volatile function, as in
+/// PostgreSQL 18.7, which plans a Nested Loop for each.
 #[test]
 fn a_term_that_postgresql_cannot_hash_joins_with_no_hash_table() {
     let (_db, conn) = connect_with_two_tables();

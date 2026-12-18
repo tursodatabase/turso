@@ -170,12 +170,7 @@ fn restore_engine_name(
 }
 
 /// The error for SQL that pg_query refuses. pg_query gives only the message
-/// of PostgreSQL's error, not its SQLSTATE. The raw parser (gram.y, scan.l
-/// and parser.c) reports every error as a syntax error (42601), except the
-/// errors of [GRAMMAR_ERRORS], so the SQLSTATE comes from that list. A
-/// parse tree that pg_query cannot decode is a statement that tursopg does
-/// not support. Another error of pg_query itself is not an error of
-/// PostgreSQL and keeps its own form.
+/// of PostgreSQL's error, so the SQLSTATE is 42601 unless [GRAMMAR_ERRORS] lists the message.
 fn parse_error(error: pg_query::Error) -> ParseError {
     match error {
         pg_query::Error::Parse(message) | pg_query::Error::Scan(message) => {
@@ -188,10 +183,8 @@ fn parse_error(error: pg_query::Error) -> ParseError {
                 );
             ParseError::sqlstate(sqlstate, message)
         }
-        // FIXME(pg-parse-tree): pg_query gives the parse tree as a protobuf
-        // message, and prost refuses a message that nests more than 100
-        // levels. PostgreSQL parses such a statement; a parse tree that
-        // does not go through protobuf would let tursopg parse it too.
+        // FIXME(pg-parse-tree): prost refuses a protobuf message nested more than 100 levels.
+        // A parse tree that skips protobuf would let tursopg parse such a statement.
         pg_query::Error::Decode(_) => ParseError::sqlstate(
             turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
             "statement nests more deeply than the parser of tursopg accepts".to_string(),
@@ -200,10 +193,8 @@ fn parse_error(error: pg_query::Error) -> ParseError {
     }
 }
 
-/// The messages of the errors of PostgreSQL 18's raw parser that are not
-/// syntax errors, with their SQLSTATE: each `ereport(ERROR, ...)` of gram.y
-/// and scan.l with another errcode than ERRCODE_SYNTAX_ERROR. `%s` and `%d`
-/// stand for any text.
+/// PostgreSQL 18 raw parser errors that are not syntax errors, with their SQLSTATE.
+/// `%s` and `%d` match any text.
 const GRAMMAR_ERRORS: &[(&str, &str)] = {
     use turso_pg_catalog::errcodes::*;
     &[
@@ -247,8 +238,7 @@ const GRAMMAR_ERRORS: &[(&str, &str)] = {
     ]
 };
 
-/// Whether `message` is a message of the printf format `format`, in which
-/// `%s` and `%d` stand for any text.
+/// Whether `message` matches the printf `format`, where `%s` and `%d` match any text.
 fn matches_format(format: &str, message: &str) -> bool {
     let mut parts = format.split("%s").flat_map(|part| part.split("%d"));
     let Some(first) = parts.next() else {
@@ -364,14 +354,9 @@ pub fn sequence_name_text(parts: &[&str]) -> String {
         .join(".")
 }
 
-/// The type names with no schema of the statement of `parse_result` when
-/// it is CREATE TABLE, ALTER TABLE, CREATE POLICY, CREATE INDEX or SELECT,
-/// each as its byte offset in the statement and its name. It is every type
-/// name of the statement: column types, and casts in its expressions. Empty
-/// for another statement. The text of the first two goes into the stored
-/// text of a table, the conditions of a policy and the text of an index
-/// with an expression are stored as text, and a SELECT holds the CHECK
-/// condition of a domain.
+/// The unqualified type names (byte offset and name) of a CREATE TABLE, ALTER TABLE, CREATE
+/// POLICY, CREATE INDEX or SELECT statement. These statements store their text. Empty for
+/// other statements.
 pub fn unqualified_type_names_of_table_statement(
     parse_result: &ParseResult,
 ) -> Vec<(usize, String)> {
@@ -385,15 +370,13 @@ pub fn unqualified_type_names_of_table_statement(
         Some(Node::AlterTableStmt(alter)) => serde_json::to_value(alter),
         Some(Node::CreatePolicyStmt(policy)) => serde_json::to_value(policy),
         Some(Node::IndexStmt(index)) => serde_json::to_value(index),
-        // The CHECK condition of a domain, which goes into the stored
-        // constraint as the condition of a SELECT.
+        // A domain's CHECK condition, stored as the condition of a SELECT.
         Some(Node::SelectStmt(select)) => serde_json::to_value(select),
         _ => return Vec::new(),
     }
     .expect("a parse tree serializes");
-    // pg_query has no walk of every node of a tree. Its nodes serialize
-    // with serde, so the walk goes over the serialized tree, and finds a
-    // TypeName by its fields, which no other node has.
+    // pg_query cannot walk every node, so walk the serde tree and find each TypeName by its
+    // fields.
     let mut names = Vec::new();
     collect_unqualified_type_names(&tree, &mut names);
     names
@@ -434,7 +417,7 @@ fn collect_unqualified_type_names(value: &serde_json::Value, names: &mut Vec<(us
     }
 }
 
-/// The location and the name of a serialized `TypeName` with one name.
+/// The location and name of a serialized `TypeName` with one name.
 fn unqualified_type_name(
     type_name: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<(usize, String)> {
@@ -561,11 +544,8 @@ pub fn write_out_serial_column(
 }
 
 /// `sql`, a CREATE TABLE statement, with its table named `name` and no
-/// schema, as the text that the schema stores for the table. The rest of
-/// `sql` is as it was, but a statement with a UNIQUE constraint on the
-/// columns of its PRIMARY KEY is printed again without that constraint
-/// (see `stored_table::merge_unique_with_primary_key`). It is an error when
-/// `sql` is not one CREATE TABLE statement of PostgreSQL.
+/// schema, as the text that the schema stores. A UNIQUE constraint that repeats the
+/// PRIMARY KEY is dropped.
 pub fn name_create_table(sql: &str, name: &str) -> Result<String, ParseError> {
     let mut parse_result = parse(sql)?;
     let create = parse_result
@@ -873,30 +853,22 @@ pub fn reg_constants_to_resolve(parse_result: &ParseResult) -> Vec<RegConstant> 
     constants
 }
 
-/// A string constant that a function call takes as an argument, with no
-/// cast: the `'s'` of `nextval('s')`.
+/// An uncast string constant argument of a function call: the `'s'` of `nextval('s')`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct StringArgument {
-    /// The parts of the name of the function, as the call writes them.
+    /// The function name parts, as written.
     pub function: Vec<String>,
-    /// The number of arguments that the call writes.
+    /// The number of arguments of the call.
     pub arguments: usize,
-    /// The place of the constant in the arguments, from 0.
+    /// The argument position of the constant, from 0.
     pub position: usize,
-    /// The byte offset of the string constant.
+    /// Byte offset of the string constant.
     pub location: usize,
     pub text: String,
 }
 
-/// The string constants that the function calls of a CREATE TABLE, ALTER
-/// TABLE, CREATE POLICY or CREATE INDEX statement take as arguments, in the
-/// expressions that the statement stores: each DEFAULT, each CHECK and the
-/// expression of each generated column of a table, the conditions of a
-/// policy, and the key expressions and the predicate of an index.
-/// Another statement gives none. PostgreSQL reads such a constant as the
-/// type of the parameter when it analyzes the statement, so the caller
-/// knows from the function whether the constant is one of
-/// [reg_constants_to_resolve].
+/// The string constant arguments of the function calls in the stored expressions of a
+/// CREATE TABLE, ALTER TABLE, CREATE POLICY or CREATE INDEX statement. None for others.
 pub fn string_arguments_of_table_statement(parse_result: &ParseResult) -> Vec<StringArgument> {
     let mut stored = StoredExpressions::default();
     for stmt in &parse_result.protobuf.stmts {
@@ -945,9 +917,8 @@ pub fn string_arguments_of_table_statement(parse_result: &ParseResult) -> Vec<St
     arguments
 }
 
-/// What a statement stores: the expressions it keeps, the string
-/// constants that a column of type regclass takes as its default, and the
-/// string constants that a column of another type takes as its default.
+/// What a statement stores: its expressions, and the string defaults of regclass columns
+/// and of other columns.
 #[derive(Default)]
 struct StoredExpressions<'a> {
     expressions: Vec<&'a NodeEnum>,
@@ -955,22 +926,17 @@ struct StoredExpressions<'a> {
     other_defaults: Vec<NamedTypeConstant>,
 }
 
-/// A string constant that a statement stores with a type whose name is not
-/// regclass or regtype: `'t'::d`, or `'t'` as the default of a column of
-/// type `d`.
+/// A stored string constant of a type other than regclass or regtype: `'t'::d`, or `'t'`
+/// as the default of a column of type `d`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct NamedTypeConstant {
-    /// The name of the type, with each part in double quotes and `[]` for
-    /// an array, as a cast can write it.
+    /// The type name as a cast writes it: each part double-quoted, `[]` for an array.
     pub type_name: String,
-    /// The byte offset of the string constant.
+    /// Byte offset of the string constant.
     location: usize,
 }
 
-/// The string constants that a statement stores with a type that is not
-/// named regclass or regtype, in the order they are written. Each one is
-/// the default of a column, or a constant cast to a type, in the
-/// expressions that [reg_constants_to_resolve] reads.
+/// The stored string constants of a type other than regclass or regtype, in written order.
 pub fn named_type_constants(parse_result: &ParseResult) -> Vec<NamedTypeConstant> {
     let mut stored = StoredExpressions::default();
     for stmt in &parse_result.protobuf.stmts {
@@ -997,8 +963,7 @@ pub fn named_type_constants(parse_result: &ParseResult) -> Vec<NamedTypeConstant
     constants
 }
 
-/// The constant of `node` when it is a string constant, read as the type
-/// `type_name`. None for a name with `%TYPE`.
+/// `node` when it is a string constant, read as `type_name`. None for a name with `%TYPE`.
 fn named_type_constant(
     type_name: &pg_query::protobuf::TypeName,
     node: &NodeEnum,
@@ -1087,8 +1052,7 @@ fn policy_conditions<'a>(
         .filter_map(|condition| condition.as_deref()?.node.as_ref())
 }
 
-/// The string constants that `constraints` give as the default of a column
-/// of type `type_name`. A string constant is read as that type.
+/// The string constants that `constraints` give as defaults of a column of `type_name`.
 fn collect_default_constants(
     type_name: Option<&pg_query::protobuf::TypeName>,
     constraints: &[pg_query::protobuf::Node],
@@ -1461,8 +1425,7 @@ mod tests {
             [RegKind::Type, RegKind::Class]
         );
         let sequence = "CREATE TABLE r (c bigint DEFAULT nextval('s'::regclass), d regclass DEFAULT 't', e bigint DEFAULT setval('s'::regclass, 1) + abs('u'::regclass::oid))";
-        // The name of a sequence is a regclass constant like any other:
-        // PostgreSQL stores the oid of the sequence in the default.
+        // A sequence name is a regclass constant like any other.
         assert_eq!(
             constants(sequence),
             [

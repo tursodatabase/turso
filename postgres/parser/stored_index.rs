@@ -1,8 +1,5 @@
-//! The stored text of an index that has an expression key or a predicate.
-//! It is the PostgreSQL `CREATE INDEX` statement, with the engine names of
-//! the index and of its table. PostgreSQL has no such text: it keeps the
-//! expressions of an index as trees in pg_index.indexprs and
-//! pg_index.indpred.
+//! The stored text of an index with an expression key or a predicate: its PostgreSQL
+//! `CREATE INDEX` statement, with the engine names of the index and its table.
 
 use pg_query::protobuf::{IndexStmt, RangeVar, ScanToken};
 use pg_query::NodeEnum;
@@ -12,14 +9,13 @@ use crate::stored_table::rename_it;
 use crate::translator::{bare_table_name, on_keyword_of_create_index};
 use crate::{name_at, names, parse, quote_identifier, ParseError, ParseResult};
 
-/// `sql`, one CREATE INDEX statement, with its index named `index` and its
-/// table named `table` with no schema. The rest of `sql` is as it was.
+/// `sql`, one CREATE INDEX statement, with the index named `index` and the table named
+/// `table` with no schema. The rest of `sql` stays as it was.
 pub fn name_stored_index(sql: &str, index: &str, table: &str) -> Result<String, ParseError> {
     let parsed = parse(sql)?;
     let statement = index_statement(&parsed, sql)?;
     let name = index_name_token(sql, statement)?;
-    // The table is after the index name, so its change does not move the
-    // place of the index name.
+    // The table comes after the index name, so changing it does not move the index name.
     let sql = name_at(sql, relation_location(statement)?, table)?;
     Ok(format!(
         "{}{}{}",
@@ -29,8 +25,7 @@ pub fn name_stored_index(sql: &str, index: &str, table: &str) -> Result<String, 
     ))
 }
 
-/// Parses the stored text of an index, but does not truncate the engine
-/// names of the index and of its table.
+/// Parses the stored text of an index, without truncating the engine names in it.
 pub fn parse_stored_index(sql: &str) -> Result<ParseResult, ParseError> {
     let mut parsed = parse(sql)?;
     let name = index_name_token(sql, index_statement(&parsed, sql)?)?;
@@ -54,8 +49,7 @@ pub fn parse_stored_index(sql: &str) -> Result<ParseResult, ParseError> {
     Ok(parsed)
 }
 
-/// The names of the columns of the index whose stored text is `sql`, as
-/// PostgreSQL gives them when it makes the index
+/// The column names of a stored index, as PostgreSQL chooses them
 /// ([crate::translator::index_column_names]).
 pub fn stored_index_column_names(sql: &str) -> Result<Vec<String>, ParseError> {
     let parsed = parse(sql)?;
@@ -64,9 +58,8 @@ pub fn stored_index_column_names(sql: &str) -> Result<Vec<String>, ParseError> {
     )?))
 }
 
-/// The stored text `stored` of an index after the table with the engine
-/// name `from` got the engine name `to`, or None when the index is not an
-/// index of that table. The index keeps its name, as in PostgreSQL.
+/// The stored index text after the table `from` is renamed to `to`. None when the index is
+/// on another table. The index keeps its name, as in PostgreSQL.
 pub fn rename_table_in_stored_index(
     stored: &str,
     from: &str,
@@ -77,8 +70,7 @@ pub fn rename_table_in_stored_index(
         return Ok(None);
     };
     relation.relname = to.to_string();
-    // An expression of the index can name a column with the name of the
-    // table before it: `t.a`.
+    // An expression can qualify a column with the old table name: `t.a`.
     let (from, to) = (bare_table_name(from), bare_table_name(to));
     for_each_column_ref(&mut index, &mut |fields| {
         if let [.., table, _column] = fields {
@@ -88,9 +80,8 @@ pub fn rename_table_in_stored_index(
     print_index(index).map(Some)
 }
 
-/// The stored text `stored` of an index after column `from` of the table
-/// with the engine name `table` got the name `to`, or None when `stored`
-/// does not name the column.
+/// The stored index text after column `from` of `table` is renamed to `to`. None when
+/// `stored` does not name the column.
 pub fn rename_column_in_stored_index(
     stored: &str,
     table: &str,
@@ -109,8 +100,7 @@ pub fn rename_column_in_stored_index(
             }
         }
     }
-    // An expression of an index reads no other table, so each column name
-    // in it is a column of this table.
+    // An index expression reads no other table, so each column is of this table.
     for_each_column_ref(&mut index, &mut |fields| {
         if let Some(column) = fields.last_mut() {
             rename_it(column, from, to);
@@ -127,10 +117,8 @@ fn table_named<'a>(index: &'a mut IndexStmt, name: &str) -> Option<&'a mut Range
         .filter(|relation| relation.schemaname.is_empty() && relation.relname == name)
 }
 
-/// Calls `visit` with the name parts of each column that an expression of
-/// `index` names: a key that is not the name of a column, and the predicate.
-/// An expression with a node that the walk does not know is refused,
-/// because a name in it would keep its old value.
+/// Calls `visit` with the name parts of each column ref in an expression key or the
+/// predicate. Refuses an unknown node, because a name in it would not be renamed.
 fn for_each_column_ref(
     index: &mut IndexStmt,
     visit: &mut impl FnMut(&mut [pg_query::protobuf::Node]),
@@ -152,8 +140,7 @@ fn for_each_column_ref(
     Ok(())
 }
 
-/// The `CREATE INDEX` statement that `stored`, the stored text of an index,
-/// is.
+/// Parses the stored text of an index as its `CREATE INDEX` statement.
 fn stored_index(stored: &str) -> Result<IndexStmt, ParseError> {
     let mut parsed = parse_stored_index(stored)?;
     match parsed.protobuf.stmts[0]
@@ -169,11 +156,10 @@ fn stored_index(stored: &str) -> Result<IndexStmt, ParseError> {
 fn print_index(index: IndexStmt) -> Result<String, ParseError> {
     NodeEnum::IndexStmt(Box::new(index))
         .deparse(pg_query::DeparseOptions::default())
-        // pg_query fails to deparse only a node that it does not support.
         .map_err(|error| ParseError::not_supported(format!("this index definition: {error}")))
 }
 
-/// The one CREATE INDEX statement that `parsed`, the parse of `sql`, is.
+/// The one CREATE INDEX statement of `parsed`.
 fn index_statement<'a>(parsed: &'a ParseResult, sql: &str) -> Result<&'a IndexStmt, ParseError> {
     match parsed.protobuf.stmts.as_slice() {
         [raw] => match raw.stmt.as_ref().and_then(|stmt| stmt.node.as_ref()) {
@@ -197,8 +183,7 @@ fn relation_location(statement: &IndexStmt) -> Result<usize, ParseError> {
         .ok_or_else(|| ParseError::internal_error("CREATE INDEX without the place of its table"))
 }
 
-/// The token of the name of the index of `statement`, the parse of `sql`:
-/// the token before the `ON` keyword of the table.
+/// The token of the index name: the token before the `ON` of the table.
 fn index_name_token(sql: &str, statement: &IndexStmt) -> Result<ScanToken, ParseError> {
     if statement.idxname.is_empty() {
         return Err(ParseError::internal_error(
@@ -216,8 +201,7 @@ fn index_name_token(sql: &str, statement: &IndexStmt) -> Result<ScanToken, Parse
 mod tests {
     use super::*;
 
-    /// An engine name that is longer than the 63 bytes that pg_query keeps
-    /// of an identifier.
+    /// An engine name longer than the 63 bytes that pg_query keeps of an identifier.
     fn long_name(name: &str) -> String {
         format!("__turso_ns2200_{name}_{}", "x".repeat(60))
     }

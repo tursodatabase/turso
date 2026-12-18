@@ -131,8 +131,7 @@ fn test_postgres_access_share_lock_is_noop(db: TempDatabase) {
             vec![Value::from_i64(43)],
         ]
     );
-    // As in PostgreSQL, LOCK fails outside a transaction block before it
-    // looks the tables up.
+    // As in PostgreSQL, LOCK fails outside a transaction block before it looks up tables.
     for sql in [
         "LOCK TABLE lock_items IN ACCESS SHARE MODE",
         "LOCK TABLE missing_lock_table IN ACCESS SHARE MODE",
@@ -249,9 +248,7 @@ fn test_postgres_frontend_rejects_pragma(db: TempDatabase) {
     );
 }
 
-/// A PostgreSQL database does not get the generate_series module of the
-/// engine. Its columns have SQLite types, which the typer refuses, so the
-/// module was registered but its table was not.
+/// A PostgreSQL database has no generate_series module: its SQLite column types fail the typer.
 #[test]
 fn postgres_has_no_table_module_of_the_engine() {
     use std::sync::Arc;
@@ -1724,10 +1721,8 @@ fn test_postgres_check_constraint(db: TempDatabase) {
 
 // ==================== WINDOW FUNCTIONS ====================
 //
-// tursopg refuses a window function call with 0A000 until the typer types
-// window calls (FIXME(pg-typer-hooks)). Each test keeps its statement and the
-// answer of PostgreSQL 18.7, so that it fails when window calls are built:
-// then assert the answer in place of the refusal.
+// FIXME(pg-typer-hooks): window calls fail with 0A000 until the typer types them. Each test
+// keeps PostgreSQL 18.7's answer, to assert in place of the refusal then.
 
 /// The SQLSTATE of the error of `sql`, from its prepare or from its run.
 fn sqlstate_of(conn: &turso_pg::Connection, sql: &str) -> String {
@@ -2109,8 +2104,7 @@ fn test_postgres_array_integer(db: TempDatabase) {
     )
     .unwrap();
 
-    // The embedded API returns the datum of an array; its text is what the
-    // output function of the column's type writes.
+    // The embedded API returns the array's stored value. Its text is the type's output.
     assert_eq!(
         query_output_texts(&conn, "SELECT name, pay_by_quarter FROM sal_emp"),
         [[
@@ -2411,9 +2405,8 @@ fn test_postgres_enum_if_not_exists(db: TempDatabase) {
     assert!(result.is_err(), "duplicate type creation should fail");
 }
 
-/// A parameter next to an array of an enum takes the type that PostgreSQL
-/// 18.7 gives it: the array type for `=`, the enum for `ANY` and for the
-/// element of array_append.
+/// A parameter next to an enum array gets PostgreSQL 18.7's type: the array type for `=`,
+/// the enum for `ANY` and for array_append's element.
 #[turso_macros::test(mvcc)]
 fn test_postgres_enum_array_next_to_a_parameter(db: TempDatabase) {
     let conn = db.connect_postgres();
@@ -4173,9 +4166,7 @@ fn test_pg_input_error_info_extended_types(db: TempDatabase) {
     assert_eq!(rows.row().unwrap().get_value(0).to_string(), "0");
 }
 
-/// tursopg does not write the rows of a catalog with DML. PostgreSQL 18.7
-/// lets a superuser do it: the INSERT fails on a NOT NULL column of
-/// pg_class (23502), the DELETE and the UPDATE change no row.
+/// tursopg refuses DML on catalog tables. (PostgreSQL 18.7 lets a superuser try.)
 #[turso_macros::test(mvcc)]
 fn test_pg_catalog_dml_rejection(db: TempDatabase) {
     let conn = db.connect_postgres();
@@ -4296,8 +4287,7 @@ fn test_postgres_catalog_conkey_any_matches_the_key_columns(db: TempDatabase) {
         "pkey constraint row must be present"
     );
 
-    // conkey is an int2 array: the primary key lists both columns and each
-    // NOT NULL row lists one, 4 matches in PostgreSQL 18.7.
+    // conkey is an int2 array: the primary key lists both columns, each NOT NULL row one.
     let mut stmt = conn
         .prepare(
             "SELECT count(*) FROM pg_attribute a, pg_constraint c \
@@ -4455,10 +4445,8 @@ fn stored_create_table_text_names_the_table_without_its_database(db: TempDatabas
     while let StepResult::Row = rows.step().unwrap() {
         let row = rows.row().unwrap();
         let name = row.get_value(0).to_string();
-        // Only the tables of schemas, whose stored names start with
-        // `__turso_ns`. Rust selects them because an internal statement of
-        // a PostgreSQL connection has no scalar functions of the engine,
-        // such as GLOB.
+        // Only schema tables (`__turso_ns`). Filtered in Rust because a PostgreSQL internal
+        // statement has no GLOB.
         if name.starts_with("__turso_ns") {
             stored.push((name, row.get_value(1).to_string()));
         }
@@ -4482,8 +4470,7 @@ fn stored_create_table_text_names_the_table_without_its_database(db: TempDatabas
     );
 }
 
-/// The text of the one value of `sql` with `value` bound to $1, or the
-/// SQLSTATE of the error of the bind or of the run.
+/// The text of the one value of `sql` with `value` bound to $1, or the error's SQLSTATE.
 fn bound_result(conn: &turso_pg::Connection, sql: &str, value: Value) -> String {
     let mut stmt = conn.prepare(sql).unwrap();
     let rows = stmt
@@ -4501,12 +4488,8 @@ fn bound_result(conn: &turso_pg::Connection, sql: &str, value: Value) -> String 
     }
 }
 
-/// A float that a client binds is the text format of the float: the input
-/// function of the type of the parameter reads its shortest text. The
-/// answers are those of PostgreSQL 18.7 for EXECUTE of a statement with a
-/// parameter of each type and the argument '12.5':
-/// numeric 12.5, real 12.5, text 12.5, and integer
-/// `invalid input syntax for type integer: "12.5"` (22P02).
+/// A bound float is read as its shortest text by the parameter type's input function.
+/// PostgreSQL 18.7 with '12.5': numeric, real and text give 12.5, integer gives 22P02.
 #[turso_macros::test(mvcc)]
 fn test_postgres_float_param_is_read_as_text(db: TempDatabase) {
     let conn = db.connect_postgres();
@@ -4525,8 +4508,7 @@ fn test_postgres_float_param_is_read_as_text(db: TempDatabase) {
         bound_result(&conn, "SELECT ($1::numeric)::text", Value::from_f64(0.1)),
         "0.1"
     );
-    // PostgreSQL 18.7: SELECT 'NaN'::float4, 'Infinity'::numeric gives
-    // NaN | Infinity, and '1e300'::float4 fails with 22003.
+    // PostgreSQL 18.7: 'NaN'::float4 and 'Infinity'::numeric work, '1e300'::float4 gives 22003.
     assert_eq!(
         bound_result(
             &conn,
@@ -4547,20 +4529,15 @@ fn test_postgres_float_param_is_read_as_text(db: TempDatabase) {
         bound_result(&conn, "SELECT ($1::float4)::text", Value::from_f64(1e300)),
         "ERROR 22003"
     );
-    // A float8 parameter takes the float as it is: the shortest text reads
-    // back as the same float.
+    // The shortest text of a float8 reads back as the same float.
     assert_eq!(
         bound_result(&conn, "SELECT ($1::float8)::text", Value::from_f64(1e300)),
         "1e+300"
     );
 }
 
-/// An integer that a client binds is the text format of its decimal digits.
-/// A value in the range of int2, int4 and int8 skips the text, and a value
-/// out of the range gets the error of the input function. PostgreSQL 18.7:
-/// EXECUTE of a smallint parameter with '32767' gives 32767, with '32768'
-/// `value "32768" is out of range for type smallint` (22003); an integer
-/// parameter with '2147483648' fails with 22003 too.
+/// A bound integer is read as its decimal text. Out of range gives the input function's
+/// error, as in PostgreSQL 18.7 (smallint '32768' gives 22003).
 #[turso_macros::test(mvcc)]
 fn test_postgres_integer_param_is_read_as_text(db: TempDatabase) {
     let conn = db.connect_postgres();
@@ -4592,9 +4569,8 @@ fn test_postgres_integer_param_is_read_as_text(db: TempDatabase) {
     }
 }
 
-/// A blob is the value of bytea. A blob bound to a parameter of another
-/// type is refused, because the embedded API has no binary format with a
-/// type. Text that the input function refuses gets its error at bind.
+/// A blob is a bytea value. A blob for another type is refused: the embedded API has no typed
+/// binary format. Text that the input function refuses fails at bind.
 #[turso_macros::test(mvcc)]
 fn test_postgres_blob_and_bad_text_params(db: TempDatabase) {
     let conn = db.connect_postgres();
@@ -4611,10 +4587,8 @@ fn test_postgres_blob_and_bad_text_params(db: TempDatabase) {
         bound_result(&conn, "SELECT $1::text", blob()),
         "ERROR 0A000"
     );
-    // A parameter of a domain type is refused until tursopg checks the
-    // constraints of the domain. PostgreSQL 18.7 checks them: EXECUTE of a
-    // parameter of information_schema.cardinal_number with '-1' fails with
-    // 23514.
+    // A domain parameter is refused until tursopg checks domain constraints. PostgreSQL 18.7
+    // gives 23514 for cardinal_number '-1'.
     for value in [Value::build_text("-1"), Value::from_i64(1), Value::Null] {
         assert_eq!(
             bound_result(
@@ -4625,17 +4599,14 @@ fn test_postgres_blob_and_bad_text_params(db: TempDatabase) {
             "ERROR 0A000"
         );
     }
-    // PostgreSQL 18.7: EXECUTE of an integer parameter with 'abc' fails
-    // with `invalid input syntax for type integer: "abc"` (22P02).
+    // PostgreSQL 18.7: an integer parameter with 'abc' gives 22P02.
     assert_eq!(
         bound_result(&conn, "SELECT ($1::int4)::text", Value::build_text("abc")),
         "ERROR 22P02"
     );
 }
 
-/// A bind of a parameter that the statement does not have fails with the
-/// SQLSTATE of PostgreSQL for a Bind message with too many parameters
-/// (08P01, exec_bind_message).
+/// Binding a parameter that the statement lacks gives 08P01, as in PostgreSQL.
 #[turso_macros::test(mvcc)]
 fn test_postgres_bind_of_a_missing_param_fails(db: TempDatabase) {
     let conn = db.connect_postgres();
@@ -4646,11 +4617,8 @@ fn test_postgres_bind_of_a_missing_param_fails(db: TempDatabase) {
     assert_eq!(error.sqlstate, "08P01");
 }
 
-/// A prepared statement that a change of the schema makes the engine
-/// prepare again keeps its bound values. When the new program gives a
-/// parameter another type, the statement is refused. PostgreSQL keeps the
-/// types of the parameters fixed when it plans the statement again
-/// (RevalidateCachedQuery). When the types stay, the statement runs.
+/// A reprepare after a schema change keeps the bound values. If a parameter's type changes,
+/// the statement is refused, because PostgreSQL keeps parameter types fixed.
 #[turso_macros::test(mvcc)]
 fn test_postgres_reprepare_that_changes_a_param_type_is_refused(db: TempDatabase) {
     let conn = db.connect_postgres();
@@ -4685,8 +4653,7 @@ fn test_postgres_oid_param_is_read_as_oid(db: TempDatabase) {
 
     let count = |sql: &str, value: Value| {
         let mut stmt = conn.prepare(sql).unwrap();
-        // As in PostgreSQL, the input function of oid reads the value at
-        // Bind, so a value out of range fails there.
+        // As in PostgreSQL, oid's input runs at Bind, so an out-of-range value fails there.
         stmt.bind_at(std::num::NonZero::new(1).unwrap(), value)?;
         stmt.run_collect_rows()
     };

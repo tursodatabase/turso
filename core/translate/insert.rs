@@ -486,8 +486,7 @@ pub(super) fn bind_insert_statement(
     };
     let targets = bind_insert_columns(&table, columns, num_values, &*resolver.catalog.dialect)?;
     if let InsertSource::Query(query) = &mut source {
-        // The typer of a statement converts each value to its column,
-        // whatever the table is.
+        // The typer converts each value to its column, for any table.
         resolver
             .typing
             .assign_insert_source(&mut query.plan, &|position| {
@@ -894,9 +893,8 @@ pub(super) fn compile_insert(
     // SQLite checks NOT NULL before the STRICT types, unless the table has generated columns:
     // then the row is type checked first, before computing the generated columns. With BEFORE
     // triggers, the row was converted before the triggers, so NOT NULL comes after the
-    // conversion too, as in SQLite. Columns that store an array of the engine are always
-    // checked for NOT NULL after ArrayEncode: another order would change which error a
-    // statement reports first.
+    // conversion too, as in SQLite. Engine array columns are always checked for NOT NULL
+    // after ArrayEncode. Another order would change which error a statement reports first.
     //TODO building the type-check table is expensive, we should cache it somehow.
     let maybe_type_check_table = ctx
         .table
@@ -923,7 +921,7 @@ pub(super) fn compile_insert(
     }
     if let Some(type_check_table) = &maybe_type_check_table {
         if !program.flags.writes_stored_values() {
-            // Encode the values of the columns that store an array of the engine.
+            // Encode the engine array columns.
             emit_row_array_encode(program, resolver, &insertion, &ctx.table.name.key())?;
         }
 
@@ -2136,10 +2134,8 @@ fn emit_notnulls(
                 violation_regs: all_regs,
                 foreign_key: None,
             };
-            // HaltIfNull runs for every row, so jump over the output
-            // functions of the reported row unless the value is NULL. An
-            // output function takes a value of the type of its column, so
-            // the row must be converted first.
+            // HaltIfNull runs for every row, so skip the output functions unless the value
+            // is NULL. Output functions need the converted row.
             let value_not_null = program.allocate_label();
             if row_is_converted && resolver.catalog.dialect.constraint_errors_show_values() {
                 program.emit_insn(Insn::NotNull {
@@ -2357,8 +2353,8 @@ struct BoundInsertValues {
     inserting_multiple_rows: bool,
 }
 
-/// Check if an expression contains a subquery (Subquery, InSelect, Exists, or
-/// the ARRAY sublink of a dialect that types).
+/// Check if an expression contains a subquery (Subquery, InSelect, Exists, or a typed
+/// dialect's ARRAY sublink).
 /// This is used to detect when single-row VALUES should be routed through the
 /// multi-row path which has proper subquery handling.
 pub(crate) fn expr_contains_subquery(expr: &Expr) -> bool {
@@ -2451,9 +2447,8 @@ fn resolve_defaults_in_row(
         if !matches!(expr.as_ref(), Expr::Default) {
             continue;
         }
-        // The DEFAULT as the schema binds it, the value that an omitted
-        // column gets. PostgreSQL keeps the objects that a DEFAULT names, so
-        // a statement that writes it needs no USAGE on their namespaces.
+        // An omitted column gets the DEFAULT as the schema bound it. Like PostgreSQL,
+        // the statement needs no USAGE on what the DEFAULT names.
         *expr = match insert_target_column(table, columns, i) {
             Some(col) => column_default_expr(col, resolver)?,
             None => Box::new(ast::Expr::Literal(ast::Literal::Null)),
@@ -2932,8 +2927,7 @@ impl InsertColumns {
         mut rowid: BoundRowid,
         resolver: &Resolver,
     ) -> Result<Self> {
-        // With fewer values than columns, the rowid alias can be a column
-        // that gets its default.
+        // With fewer values than columns, the rowid alias can get its default.
         if let BoundRowid::Alias { value_index, .. } = &mut rowid {
             *value_index = value_index.filter(|index| *index < targets.len());
         }
@@ -3008,8 +3002,7 @@ fn bind_insert_columns(
             .check_insert_value_count(table, targets, expected, num_values)?;
     }
     if names.is_empty() {
-        // When the dialect accepts fewer values than columns, the columns
-        // after the last value get their defaults.
+        // With fewer values than columns, the remaining columns get their defaults.
         return Ok(storable
             .take(num_values)
             .map(|(index, _)| InsertTarget::Column(index))
@@ -4650,7 +4643,7 @@ pub fn emit_parent_side_fk_decrement_on_insert(
     Ok(())
 }
 
-/// Emit ArrayEncode for each column that stores an array of the engine.
+/// Emit ArrayEncode for each engine array column.
 /// Generated columns are skipped: their registers are not computed yet, and
 /// `compute_generated_columns` encodes them when it computes them.
 fn emit_row_array_encode(

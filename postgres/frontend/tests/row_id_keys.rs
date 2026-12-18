@@ -1,5 +1,4 @@
-//! Which PRIMARY KEY is the row id of its table, and what the table then
-//! does with the values of the key.
+//! Which PRIMARY KEY is its table's row id, and how the table then treats the key values.
 
 use turso_core::Value;
 use turso_pg::{Connection, DatabaseOpts, OpenFlags};
@@ -11,8 +10,7 @@ fn pg_connection() -> Connection {
     Connection::connect(&db).unwrap()
 }
 
-/// Whether the key of the table `table` is the row id of the table. Each
-/// test gives its tables names that no other schema has.
+/// Whether `table`'s key is the row id. Each test uses table names that no other test has.
 fn key_is_row_id(conn: &Connection, table: &str) -> bool {
     conn.inner().with_schema(turso_core::MAIN_DB_ID, |schema| {
         schema
@@ -38,12 +36,8 @@ fn rows(conn: &Connection, sql: &str) -> Vec<Vec<Value>> {
         .unwrap_or_else(|error| panic!("{sql}: {error}"))
 }
 
-/// pg_amproc has a btree comparison function with int8 for int2, int4 and
-/// int8 only (operator family integer_ops), and the engine orders the stored
-/// values of these types as integers. So a key of one of them is the row id.
-/// A key of another type has an index: an oid has the stored form of an
-/// integer but no comparison with int8, and the stored form of a numeric or
-/// of a text is not an integer.
+/// Only int2, int4 and int8 compare with int8 in integer_ops and store as integers. An oid
+/// has no int8 comparison, and numeric or text is not stored as an integer.
 #[test]
 fn a_key_of_an_integer_type_is_the_row_id() {
     let conn = pg_connection();
@@ -55,9 +49,8 @@ fn a_key_of_an_integer_type_is_the_row_id() {
         ("date", false, Some(("'2024-01-01'", "'2024-01-02'"))),
         ("boolean", false, Some(("false", "true"))),
         ("text", false, Some(("'a'", "'b'"))),
-        // FIXME(pg-opfamily): an MVCC database keeps no key that only a
-        // comparison function of the dialect can order, so this table
-        // takes no row.
+        // FIXME(pg-opfamily): MVCC keeps no key that only a dialect comparison can order, so this
+        // table takes no row.
         ("numeric", false, None),
     ] {
         let table = format!("k_{ty}");
@@ -69,7 +62,7 @@ fn a_key_of_an_integer_type_is_the_row_id() {
         let Some((first, second)) = values else {
             continue;
         };
-        // The table keeps the rule of a primary key in both forms.
+        // The table enforces the primary key in both forms.
         conn.execute(format!(
             "INSERT INTO {table} VALUES ({second}, 'second'), ({first}, 'first')"
         ))
@@ -110,8 +103,7 @@ fn a_key_of_an_integer_type_is_the_row_id() {
     }
 }
 
-/// The key of a table constraint and the key of a serial column follow the
-/// same rule, and a key of two columns is never the row id.
+/// A key of two columns is never the row id.
 #[test]
 fn the_form_of_the_key_does_not_change_the_rule() {
     let conn = pg_connection();
@@ -135,8 +127,7 @@ fn the_form_of_the_key_does_not_change_the_rule() {
     }
 }
 
-/// A value that is out of the range of the type of the key fails in the
-/// conversion to that type, before the table takes it as a row id.
+/// An out-of-range value fails in the conversion, before it becomes a row id.
 #[test]
 fn a_row_id_key_keeps_the_range_and_the_type_of_its_column() {
     let conn = pg_connection();
@@ -158,8 +149,7 @@ fn a_row_id_key_keeps_the_range_and_the_type_of_its_column() {
     ] {
         assert_eq!(sqlstate(&conn, sql), "22003", "{sql}");
     }
-    // The value that is read is a value of the type of the column: the sum
-    // of two smallint values is a smallint, and it is out of range.
+    // The value read has the column's type: smallint + smallint is a smallint, out of range here.
     assert_eq!(
         sqlstate(&conn, "SELECT id + id FROM s WHERE id = 32767"),
         "22003"

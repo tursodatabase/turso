@@ -926,9 +926,7 @@ fn prepare_parent_update_keys<'a>(
 /// `old_key_start`. For a self-referencing key, the table scan skips the
 /// current row (which still holds its OLD child key on disk) and a direct
 /// comparison checks whether this row's NEW child key references `old_key_start`.
-/// When the row's new parent key in `new_key_start` is equal to the old one,
-/// the row still has the key that its new child key references, and that
-/// comparison runs only for a RESTRICT key.
+/// When the new parent key equals the old one, that comparison runs only for RESTRICT.
 #[expect(clippy::too_many_arguments)]
 fn emit_fk_parent_old_probes(
     program: &mut ProgramBuilder,
@@ -958,17 +956,14 @@ fn emit_fk_parent_old_probes(
         if is_self_ref {
             let own_key_is_equal = program.allocate_label();
             match resolver.catalog.dialect.referenced_key_change() {
-                // The test of the caller has shown that the new key is not
-                // equal to the old one.
+                // The caller already found that the new key differs.
                 ReferencedKeyChange::UnequalValue => {}
-                // A RESTRICT key that fails at once fails for each row that
-                // references the old key, also for the row itself, as
-                // PostgreSQL's RI_FKey_restrict_upd does.
+                // As PostgreSQL: a RESTRICT key that fails at once fails for every row that
+                // references the old key, the row itself included.
                 ReferencedKeyChange::OtherStoredBytes
                     if restrict_fails_at_once(resolver, fk_ref.fk.on_update) => {}
-                // A new key with other stored bytes can be equal to the old
-                // one. The row then still has the key that its new child key
-                // references, and no later step takes back a count of it.
+                // The new key can be equal to the old one with other bytes. Then the row
+                // still has the key that its new child key references.
                 ReferencedKeyChange::OtherStoredBytes => {
                     let own_key_is_unequal = program.allocate_label();
                     emit_unequal_key_check(
@@ -1000,9 +995,8 @@ fn emit_fk_parent_old_probes(
 
 /// Checks whether a self-referencing row's NEW child key references its own
 /// OLD parent key in `old_key_start`. Runs inside the `ParentProbePass::Old`
-/// key-changed block, where the new parent key is not equal to the old one, so
-/// the violation is reported as a parent-side violation before this row's
-/// child-side NEW checks run.
+/// key-changed block, so the violation is reported as a parent-side violation before
+/// this row's child-side NEW checks run.
 #[expect(clippy::too_many_arguments)]
 fn emit_fk_self_ref_old_key_check(
     program: &mut ProgramBuilder,
@@ -1494,11 +1488,8 @@ pub(crate) fn emit_fk_child_new_key_check(
                 new_reg(column.child_pos),
             )?;
             let parent_reg = new_reg(column.parent.pos);
-            // The order of the parent key type of a dialect that types is
-            // the order of the operator class of the parent key. Under it, a
-            // child value that the typer lets the checks compare as stored
-            // ([ForeignKeyComparison::StoredValues]) is equal to the parent
-            // value when pfeqop says that they are equal.
+            // In a typed dialect, the parent key type's operator class orders the key. A
+            // child value compared as stored then equals the parent when pfeqop says so.
             let collation = match (write, &column.parent.collation) {
                 (_, collation @ (CollationSeq::Type(_) | CollationSeq::Dialect(_)))
                 | (ChildRowWrite::Update { .. }, collation) => collation.clone(),
@@ -1808,10 +1799,8 @@ fn copy_key_from_values(
     Ok(())
 }
 
-/// Emit instructions to detect if the key of a parent row has changed between
-/// the old and new registers, as `rule` defines a change (see
-/// [crate::dialect::Dialect::referenced_key_change]). Jumps to `skip_label` if
-/// the key has not changed, and to `changed_label` if it has.
+/// Emit instructions that jump to `skip_label` when the parent key did not change and to
+/// `changed_label` when it did ([crate::dialect::Dialect::referenced_key_change]).
 fn emit_key_change_check<'a>(
     program: &mut ProgramBuilder,
     rule: ReferencedKeyChange,
@@ -1831,9 +1820,8 @@ fn emit_key_change_check<'a>(
             changed_label,
         ),
         ReferencedKeyChange::OtherStoredBytes => {
-            // A record has the bytes that a row stores for each value, so
-            // two keys have the same record only when each key column has
-            // the same stored bytes. Two NULLs have the same bytes.
+            // Two keys have the same record only when every column has the same stored
+            // bytes. Two NULLs have the same bytes.
             let records = program.alloc_registers(2);
             for (key_start, record) in [(old_key_start, records), (new_key_start, records + 1)] {
                 program.emit_insn(Insn::MakeRecord {
@@ -2018,8 +2006,7 @@ fn qualified_table_name(table_name: &str, db_name: Option<&str>) -> QualifiedNam
 ///
 /// Parameters `?1..?n` hold the old parent key, and `?n+1..?2n` the new
 /// parent key. Each parameter has the type of the key value that it holds,
-/// as a trigger's OLD and NEW parameters do: the type of the parent key
-/// column, as PostgreSQL gives each parameter of its foreign key queries. A
+/// which is the parent key column's type, like a trigger's OLD and NEW. A
 /// column without a default gets NULL for SET DEFAULT. Also returns the description
 /// of the action program.
 ///
@@ -2138,8 +2125,7 @@ fn generate_fk_action_stmt(
 }
 
 /// The parameter of the OLD key value of key column `i` of `fk_ref` in the
-/// WHERE clause of an action. It has the type of the parent column, as a
-/// trigger's OLD and NEW have the types of their columns.
+/// WHERE clause of an action, typed as the parent column.
 fn action_old_key_parameter(column: &ForeignKeyColumn, i: usize) -> Result<ast::Parameter> {
     // SQL can name only a text collation, such as BINARY or NOCASE. A type
     // that has its own order, such as numeric, compares in that order, so
@@ -2738,12 +2724,8 @@ where
 
 /// Whether the parent's stored key is also the child's stored key, so ON UPDATE
 /// CASCADE can copy it. Holds when every child key column has the type of its
-/// parent key column. Columns that are not arrays always qualify: their
-/// stored form is their value. Two array columns qualify when their declared
-/// types are the same. A child column with a type of a dialect does not
-/// qualify: the action assigns the value with the typer of its statement,
-/// as PostgreSQL's UPDATE of the action does, so that the checks of a domain
-/// of the child column run.
+/// parent key column. Non-array columns always qualify. Array columns qualify when
+/// their declared types match. A typed column never does, so its domain checks run.
 fn child_key_takes_parent_stored_key(fk_ref: &ResolvedFkRef) -> bool {
     let child_bt = &fk_ref.child_table;
     let parent_bt = &fk_ref.parent_table;
@@ -2830,8 +2812,7 @@ fn emit_child_value_in_search_form(
 }
 
 /// Casts the child key value of `column` in `src` into `dest`, which can be
-/// `src`, to the type `to` with the cast of the typer (see
-/// [ForeignKeyComparison::CastChildToType]).
+/// `src`, to `to` with the typer's cast ([ForeignKeyComparison::CastChildToType]).
 fn emit_typed_child_value_cast(
     program: &mut ProgramBuilder,
     resolver: &Resolver,

@@ -239,11 +239,9 @@ fn parse_joins(
 #[derive(Debug)]
 pub(crate) struct CteScope<'a> {
     definitions: Vec<CteDefinition>,
-    /// How many of the definitions, from the first, a name finds: all of
-    /// them, or fewer while [plan_cte] plans the body of a CTE that does not
-    /// see all CTEs of its WITH clause.
+    /// How many definitions, from the first, a name can find. Fewer than all while
+    /// [plan_cte] plans a CTE that does not see the whole WITH clause.
     visible: Cell<usize>,
-    /// The WITH clause has the keyword RECURSIVE.
     recursive: bool,
     outer: Option<&'a CteScope<'a>>,
     /// The tables of the queries around the query that has the WITH clause.
@@ -636,8 +634,8 @@ fn bind_cte(
             .collect();
         &visible_outer_query_refs
     };
-    // A CTE that does not see itself reads another CTE or a table by its
-    // own name, so it is not recursive.
+    // A CTE that does not see itself reads another CTE or a table with its name, so it
+    // is not recursive.
     let sees_all_ctes = defining_scope.recursive
         || resolver
             .catalog
@@ -1136,8 +1134,7 @@ fn finish_recursive_cte_binding(
     )))
 }
 
-/// What `query`, the recursive term of a recursive CTE, has, for the check
-/// of the dialect.
+/// What the recursive term `query` of a recursive CTE contains, for the dialect's check.
 fn recursive_term(query: &Plan) -> Result<crate::dialect::RecursiveTerm> {
     type Test = fn(&crate::translate::plan::SelectPlan) -> bool;
     let (set_operation, any): (bool, &dyn Fn(Test) -> bool) = match query {
@@ -2899,10 +2896,8 @@ fn plan_join_constraint(
                         is_rowid_alias: right_col.is_rowid_alias(),
                     };
 
-                    // USING compares the two columns. This is the comparison
-                    // as SQLite's parser writes `left = right`. The typer of
-                    // the statement, when it has one, writes the comparison
-                    // of its dialect in its place.
+                    // USING compares the two columns as SQLite's `left = right`. A typer
+                    // replaces it with its dialect's comparison.
                     let mut expr = Expr::Binary(
                         Box::new(left_column.expr),
                         ast::Operator::Equals,
@@ -2949,9 +2944,8 @@ fn plan_join_constraint(
     Ok(())
 }
 
-/// The number of columns with the name `name` that `tables`, the tables of
-/// one side of a join, give to the query. The copies of a column that an
-/// earlier USING merged count as one column.
+/// How many columns named `name` one side of a join gives to the query. Copies merged
+/// by an earlier USING count as one.
 fn columns_with_name(tables: &[JoinedTable], name: &str) -> usize {
     let rules = crate::translate::plan::rules_of_tables(tables);
     let merged_by_using = |table: &&JoinedTable| {
@@ -2961,8 +2955,8 @@ fn columns_with_name(tables: &[JoinedTable], name: &str) -> usize {
             .is_some_and(|join| join.merges_column(rules, name))
     };
     let columns_of = |table: &JoinedTable| match table.table.parenthesized_join_columns() {
-        // A join in parentheses keeps the names of its columns here, and a
-        // column that its own USING merged is not visible by its name.
+        // A parenthesized join keeps its column names here. A column that its own USING
+        // merged is not visible by name.
         Some(columns) => columns
             .iter()
             .filter(|column| {

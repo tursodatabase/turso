@@ -876,9 +876,8 @@ fn assign_new_subquery_output(
             )
         }
     };
-    // Each SELECT of a compound subquery writes to the new storage. A SELECT
-    // that kept the storage of the original would change the value that the
-    // main loop computed, and leave the storage of the copy empty.
+    // Each SELECT of a compound subquery writes to the new storage. Otherwise a SELECT
+    // would write the original's storage and leave the copy empty.
     crate::translate::compound_select::set_select_plan_destination(plan, &destination);
     subquery.query_type = query_type.clone();
     query_type

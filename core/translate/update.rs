@@ -682,8 +682,7 @@ fn bind_update_clauses(
                 set_aggregates = query.aggregates.take();
                 set_queries = query.subqueries.take();
                 let target = &read_scope_tables.joined_tables()[0].table;
-                // Nothing reads the SET items of the statement after this, so
-                // their expressions and names move into the SET clauses.
+                // Nothing reads the SET items after this, so move them into the SET clauses.
                 set_clauses = Some(collect_update_set_clauses(
                     std::mem::take(&mut body.sets),
                     target,
@@ -696,10 +695,9 @@ fn bind_update_clauses(
                     continue;
                 }
                 let mut returning_target = read_scope_tables.joined_tables()[0].clone();
-                // SQLite resolves RETURNING columns for an aliased UPDATE target through the
-                // base table name, not the UPDATE alias. Keep the target table in scope, but
-                // under its schema name so `RETURNING t.col` works while `RETURNING alias.col`
-                // still fails. PostgreSQL keeps the alias.
+                // SQLite resolves RETURNING of an aliased target by the table name, so
+                // `RETURNING t.col` works and `RETURNING alias.col` fails. PostgreSQL uses
+                // the alias.
                 if resolver.catalog.dialect.returning_uses_table_name() {
                     returning_target.identifier = returning_target.table.name().to_string();
                     returning_target.has_alias = false;
@@ -708,8 +706,8 @@ fn bind_update_clauses(
                     vec![returning_target],
                     read_scope_tables.outer_query_refs().to_vec(),
                 );
-                // Binding can leave the list half bound, so the check
-                // below binds a copy of the list as it was written.
+                // Binding can leave the list half bound, so the check below binds a copy
+                // as written.
                 let written = is_update_from.then(|| body.returning.clone());
                 let bound = match bind_returning(
                     binder,

@@ -209,11 +209,9 @@ impl<'a> CatalogContext<'a> {
         }
     }
 
-    /// The context of a statement that the engine writes about its own
-    /// tables while it compiles the statement of this context. It has the
-    /// rules of every statement of the engine (see
-    /// [`crate::statement::StatementOrigin::is_engine`]): the dialect of the
-    /// engine, names looked up in every database, and no USAGE checks.
+    /// The context for an engine statement that this statement compiles inside itself:
+    /// the engine dialect, all databases searched, no USAGE checks
+    /// ([`crate::statement::StatementOrigin::is_engine`]).
     pub(super) fn for_engine_statement(&self) -> Self {
         Self::new(
             self.schema,
@@ -231,9 +229,8 @@ impl<'a> CatalogContext<'a> {
         self.schema
     }
 
-    /// The typer of the dialect for the schema of the statement, which
-    /// holds the types and functions of users. For code that holds a typed
-    /// node or a typed column: only a dialect with a typer makes them.
+    /// The statement's typer. Only for code that has a typed node or column, which only
+    /// typed dialects make.
     #[track_caller]
     pub(super) fn typer(&self) -> &dyn crate::dialect::DialectTyper {
         self.typer_if_any()
@@ -265,9 +262,8 @@ impl<'a> CatalogContext<'a> {
                 kind,
                 object_name,
             });
-        // The definition is stored, so its lookups need no USAGE
-        // ([CatalogContext::lookup_usage_role]). The typer reads the shared
-        // role, so it is None here too.
+        // A stored definition's lookups need no USAGE. The typer reads the shared role,
+        // so clear it too.
         let role = self.usage_role.replace(None);
         let result = f();
         self.usage_role.replace(role);
@@ -506,12 +502,9 @@ impl<'a> CatalogContext<'a> {
         Ok(found)
     }
 
-    /// Asks the dialect of the statement whether the statement may name the
-    /// table `table_name`, which a lookup found in `namespace`. The dialect
-    /// decides only for a table that the engine can keep for itself: the
-    /// schema table of a database, or a stored table of the root namespace of
-    /// the main database that has no overlay. A statement of the engine has
-    /// the dialect of the engine, which accepts.
+    /// Asks the dialect whether the statement may name a table that the engine can own:
+    /// a schema table, or a root namespace table of the main database. Engine statements
+    /// use the engine dialect, which accepts.
     fn check_names_engine_table(
         &self,
         namespace: NamespaceRef,
@@ -779,8 +772,8 @@ impl<'a> CatalogContext<'a> {
             return self.resolve_namespace_without_usage(qualified_name);
         }
         self.search_order.first().copied().ok_or_else(|| {
-            // FIXME(pg-engine-errors): PostgreSQL's wording, written in core; a typed
-            // `Refusal` variant that the dialect words replaces it.
+            // FIXME(pg-engine-errors): PostgreSQL's wording in core. A typed `Refusal` that
+            // the dialect words replaces it.
             LimboError::ParseError("no schema has been selected to create in".to_string())
         })
     }

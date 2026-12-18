@@ -198,12 +198,8 @@ impl PgConnection {
         })
     }
 
-    /// The connection of the engine under this session.
-    ///
-    /// A value that a caller binds on a statement of this connection must
-    /// already be the datum of the type of the parameter.
-    /// [crate::Statement::bind_at] is the place that converts a value of the
-    /// client to that datum.
+    /// The engine connection. A value bound on its statements must already be a stored value.
+    /// [crate::Statement::bind_at] converts a client value.
     pub fn inner(&self) -> &Arc<Connection> {
         &self.inner.conn
     }
@@ -218,8 +214,7 @@ impl PgConnection {
         }
     }
 
-    /// The warnings that the statements of this session raised since the
-    /// last call, oldest first.
+    /// Takes the warnings raised since the last call, oldest first.
     pub fn take_warnings(&self) -> Vec<Warning> {
         self.inner.tx.take_warnings()
     }
@@ -430,8 +425,7 @@ fn prepare_statement(pg_conn: &Arc<PgConnectionInner>, sql: &str) -> Result<crat
             "The supplied SQL string contains no statements".to_string(),
         ));
     }
-    // A warning belongs to the statement that raised it. A caller that did
-    // not take it before the next statement does not get it.
+    // Warnings belong to one statement. Drop those that the caller did not take.
     pg_conn.tx.take_warnings();
     let was_aborted = pg_conn.tx.is_aborted();
     let result = prepare_statement_inner(pg_conn, sql, &[]);
@@ -453,8 +447,7 @@ fn prepare_statement(pg_conn: &Arc<PgConnectionInner>, sql: &str) -> Result<crat
     result
 }
 
-/// Prepares `sql`, whose `$1`, `$2` and so on have the types
-/// `parameter_types` when PREPARE declares them.
+/// Prepares `sql`. `parameter_types` are the types that PREPARE declares for `$1`, `$2`, ...
 fn prepare_statement_inner(
     pg_conn: &Arc<PgConnectionInner>,
     sql: &str,
@@ -487,14 +480,8 @@ fn prepare_statement_inner(
             .with_post_run(post_run));
     }
 
-    // Validate the prerequisites during prepare without executing any
-    // writes. The command names what its prerequisites create (the default
-    // of a serial column reads its sequence as a regclass constant), so,
-    // like what follows the command, it can only be prepared once they have
-    // run. PostgreSQL also analyzes a utility statement only when it runs
-    // it. Side-effecting prerequisites run atomically with the command only
-    // when the returned Statement is actually executed, in the savepoint of
-    // the statement, which an error of the command rolls back.
+    // Prepare the prerequisites without running them. The command names what they create, so it
+    // can only be prepared after they run. They run in the statement's savepoint.
     let mut validated = None;
     for prereq in &translated.prereqs {
         let input = prereq.to_string();
@@ -506,8 +493,7 @@ fn prepare_statement_inner(
         );
     }
     let cmd = translated.cmd;
-    // The statement that stands for the command until the command runs
-    // (DeferredWork::finish_statement puts the command in its place).
+    // Stands for the command until it runs (DeferredWork::finish_statement swaps it in).
     let inner = match validated {
         Some(prereq) => prereq,
         None => pg_conn
@@ -769,12 +755,8 @@ fn translate_parsed<'a>(
         .translate_with_prereqs(&parse_result)
         .map_err(|e| translation_error(&pg_conn.conn, e))?;
     let sql = name_added_constraints(sql, &translated.chosen_constraint_names);
-    // FIXME(pg-sequence-functions): ALTER TABLE keeps the text of the
-    // column that it adds in the stored text of the table, and only the
-    // text of a CREATE TABLE can name the sequence of a serial or identity
-    // column (`write_out_serial_columns`). PostgreSQL stores the default as
-    // an expression tree that names the sequence by its oid
-    // (pg_attrdef.adbin).
+    // FIXME(pg-sequence-functions): only CREATE TABLE text can name a serial column's sequence.
+    // A stored default tree that names the sequence by oid replaces this refusal.
     if !translated.serial_sequences.is_empty()
         && !matches!(translated.cmd.stmt(), ast::Stmt::CreateTable { .. })
     {
@@ -811,16 +793,11 @@ fn translate_parsed<'a>(
     })))
 }
 
-/// `error` as PostgreSQL reports a write of the statement `command` in a
-/// read-only transaction (PreventCommandIfReadOnly in utility.c, and
-/// ExecCheckXactReadOnly in execMain.c), when `error` is the engine's
-/// refusal of such a write. Core refuses each write statement in a
-/// read-only transaction when it prepares the statement.
+/// Turns the engine's read-only refusal of `command` into PostgreSQL's error.
 fn read_only_transaction_error(error: LimboError, command: CommandTag) -> LimboError {
     match error {
-        // FIXME(pg-command-tag): a statement that the tag table does not
-        // know keeps the engine's error. CreateCommandName names every
-        // statement; a complete tag table replaces this case.
+        // FIXME(pg-command-tag): an unknown tag keeps the engine's error. A complete tag table
+        // replaces this case.
         LimboError::ReadOnly if command != CommandTag::Unknown => sqlstate_error(
             ERRCODE_READ_ONLY_SQL_TRANSACTION,
             format!(
@@ -867,8 +844,7 @@ fn check_statement_target(
     }
 }
 
-/// The query that `PREPARE` kept, with the value of each argument of
-/// `execute` bound to its parameter.
+/// The query that PREPARE kept, with EXECUTE's arguments bound.
 fn execute_prepared(
     pg_conn: &Arc<PgConnectionInner>,
     execute: &PgExecuteStmt,
@@ -894,15 +870,11 @@ fn execute_prepared(
     Ok(stmt.with_executed_tag(tag))
 }
 
-/// The oid of the type `unknown`, the type of a string constant or NULL
-/// before its context gives it a type.
+/// The type `unknown`: a string literal or NULL before its context types it.
 const UNKNOWNOID: crate::typing::Oid = 705;
 
-/// EvaluateParams (prepare.c): the value of each argument of `execute`,
-/// converted to the type of its parameter in `parameter_types` as an
-/// assignment converts a value. Each argument is computed once, when
-/// EXECUTE is prepared, with a blocking run of a query without FROM, so an
-/// argument that is not immutable is refused.
+/// Port of `EvaluateParams` (prepare.c): converts each EXECUTE argument to its parameter type.
+/// Differs: computes the arguments once, at prepare, so it refuses one that is not immutable.
 fn execute_argument_values(
     pg_conn: &Arc<PgConnectionInner>,
     execute: &PgExecuteStmt,
@@ -932,8 +904,6 @@ fn execute_argument_values(
     check_execute_argument_functions(schema_typer, &functions)?;
     let typer = sql_functions::searching_typer(conn, &schema);
     let typer_error = |error: crate::typing::Error| crate::environment::engine_error(error);
-    // The typer types each argument as a column of a query without FROM,
-    // which is what transformExpr does for EXPR_KIND_EXECUTE_PARAMETER.
     let typing_sql = turso_pg_parser::prepared::arguments_query(args, None)
         .map_err(|e| translation_error(conn, e))?;
     let typing = prepare_statement_inner(pg_conn, &typing_sql, &[])?.without_tx_tracking();
@@ -975,20 +945,14 @@ fn execute_argument_values(
             target,
         );
     }
-    // FIXME(pg-execute-arguments): PostgreSQL computes the arguments of
-    // EXECUTE in ExecuteQuery each time the statement runs. tursopg computes
-    // them when it prepares EXECUTE, which gives the same values only when
-    // each argument is immutable. So any other argument is refused. A
-    // nonblocking step of crate::Statement that runs the query of the
-    // arguments before the prepared query would replace this refusal.
+    // FIXME(pg-execute-arguments): PostgreSQL computes the arguments on each run. We compute them
+    // at prepare, so only immutable ones are correct. A nonblocking pre-run replaces this.
     if !immutable {
         return Err(not_supported(
             "an argument of EXECUTE that is not an immutable constant",
         ));
     }
-    // An assignment and a CAST convert with the same function when an
-    // assignment can convert at all, which the check above made sure of. A
-    // parameter has no type modifier, so no length coercion differs.
+    // A CAST converts as an assignment does here (checked above). Parameters have no typmod.
     let sql = turso_pg_parser::prepared::arguments_query(args, Some(&target_names))
         .map_err(|e| translation_error(conn, e))?;
     let mut evaluation = prepare_statement_inner(pg_conn, &sql, &[])?.without_tx_tracking();
@@ -1004,11 +968,8 @@ fn execute_argument_values(
     Ok(rows.pop().expect("the query gives one row"))
 }
 
-/// Whether an argument of EXECUTE, of type `given`, gives the same
-/// value of the type `target` of its parameter whenever it is computed: a
-/// `constant`, or a cast of a constant, whose conversions run only immutable
-/// functions. A string constant or NULL is read by the input function of its
-/// type when the statement is parsed (coerce_type), so it is a constant.
+/// Whether an EXECUTE argument always gives the same value: a constant, or a cast of one
+/// whose conversions are immutable.
 fn argument_is_immutable(
     catalog: &crate::type_catalog::PgCatalog,
     constant: Option<turso_pg_parser::prepared::ConstantArgument>,
@@ -1030,10 +991,8 @@ fn argument_is_immutable(
         && conversion_is_immutable(catalog, given, target)
 }
 
-/// Whether the conversion of a value of the type `source` to the type
-/// `target` runs only immutable functions: the function of its pg_cast row,
-/// or the output function of `source` and the input function of `target`
-/// for a conversion through text. A domain converts as its base type.
+/// Whether converting `source` to `target` runs only immutable functions.
+/// A domain converts as its base type.
 fn conversion_is_immutable(
     catalog: &crate::type_catalog::PgCatalog,
     source: crate::typing::Oid,
@@ -1076,17 +1035,9 @@ fn conversion_is_immutable(
     }
 }
 
-/// Refuses a call of an aggregate or a set-returning function in an
-/// argument of EXECUTE, with the errors of transformExpr for
-/// EXPR_KIND_EXECUTE_PARAMETER. `functions` are the names that the
-/// arguments call.
-// FIXME(pg-catalog): PostgreSQL resolves each call (ParseFuncOrColumn) and
-// then checks the kind of the function that it chose. This looks at every
-// function of pg_proc with the name, because the engine's typer has no
-// place for an argument of EXECUTE that refuses these calls. When some of
-// those functions are aggregates or set-returning and others are not, the
-// call is refused with 0A000. A place of the typer for an argument of
-// EXECUTE would replace this.
+/// Refuses an aggregate or set-returning call in an EXECUTE argument.
+// FIXME(pg-catalog): checks every pg_proc row with the name, not the chosen one, so a mixed
+// name fails with 0A000. A typer check for EXECUTE arguments replaces this.
 fn check_execute_argument_functions(
     typer: &crate::typer::PgTyper,
     functions: &[String],
@@ -1162,8 +1113,7 @@ fn tx_state_post_run(
                     tx.transaction_began();
                     Ok(())
                 }
-                // BeginTransactionBlock (xact.c) warns and keeps the open
-                // transaction.
+                // Warn and keep the open transaction, as PostgreSQL does.
                 Err(ref e) if is_nested_begin_error(e) => {
                     tx.warn(Warning {
                         sqlstate: "25001",
@@ -1177,8 +1127,7 @@ fn tx_state_post_run(
                 other => other,
             })
         }
-        // EndTransactionBlock and UserAbortTransactionBlock (xact.c) warn
-        // when no transaction block is open.
+        // PostgreSQL warns when no transaction block is open.
         TxRole::Commit | TxRole::Rollback => {
             Arc::new(move |result: crate::Result<()>| match result {
                 Err(ref e) if is_no_active_tx_error(e) => {
@@ -1556,8 +1505,7 @@ impl DeferredExecution {
         Ok(())
     }
 
-    /// The statement of a savepoint phase, built as a tree so that no
-    /// parser reads it.
+    /// The savepoint statement, built as a tree so that no parser reads it.
     fn savepoint_statement(&self) -> ast::Stmt {
         use DeferredPhase::*;
 
@@ -1648,8 +1596,7 @@ impl DeferredExecution {
             DeferredPhase::Rollback | DeferredPhase::RollbackRelease
         );
         self.active = None;
-        // The engine refuses a write of a statement that the frontend
-        // prepares only when it runs it, so its ReadOnly comes here.
+        // A statement that is prepared only when it runs gets the engine's ReadOnly here.
         self.error = Some(read_only_transaction_error(error, self.command));
         if self.pg_conn.conn.get_auto_commit() {
             self.savepoint_open = false;
@@ -1871,13 +1818,8 @@ impl DeferredOperation {
                         if conn.is_tx_read_only() {
                             return Err(LimboError::ReadOnly);
                         }
-                        // FIXME(pg-user-types): PostgreSQL adds a label in a
-                        // transaction block too, and refuses a use of the label
-                        // before the transaction commits (55P04 "unsafe use of
-                        // new value", check_safe_enum_use of enum.c over the
-                        // lists of uncommitted enums of pg_enum.c). A list of
-                        // the labels that the transaction added, which enum_in
-                        // and enum_cmp check, would replace this refusal.
+                        // FIXME(pg-user-types): PostgreSQL allows ADD VALUE in a transaction
+                        // block, but not a use of the label before commit (55P04).
                         if matches!(stmt.stmt, PgTypeStmt::AddEnumValue { .. })
                             && !conn.get_auto_commit()
                         {
@@ -2134,10 +2076,7 @@ fn prepare_create_table_target_check(
     let name_collation = conn.with_schema(namespace.database_id(), |schema| {
         schema.ident_rules().collation().name()
     });
-    // An engine statement: a statement of the session would look
-    // sqlite_schema up as a relation of pg_catalog. Its one value is a
-    // boolean that the frontend reads; no value, name or type of it reaches
-    // the user.
+    // An engine statement, because a session statement would look up sqlite_schema in pg_catalog.
     let mut stmt = conn.prepare_internal(format!(
         "SELECT EXISTS (SELECT 1 FROM \"{database}\".sqlite_schema \
          WHERE type IN ('table', 'view') AND name COLLATE {name_collation} = ?1)"
@@ -2279,18 +2218,8 @@ fn resolve_reg_constants<'a>(
         if constant.kind == RegKind::Class
             && names_created_sequence(conn, &constant.text, &created_sequences)
         {
-            // FIXME(pg-sequence-order): PostgreSQL puts the CREATE SEQUENCE
-            // of a serial or identity column before the CREATE TABLE or
-            // ALTER TABLE statement (generateSerialExtraStmts adds it to
-            // `blist` in parse_utilcmd.c, and transformCreateStmt returns
-            // `blist` first). So the sequence has an oid when the defaults
-            // and the CHECK constraints of the table are cooked
-            // (AddRelationNewConstraints), and they can name it. Here the
-            // constants of the statement are read before any part of the
-            // statement runs, when the sequence does not exist: the lookup
-            // would fail with 42P01, or find a relation of another schema
-            // that has the name. To create the sequences first, and to read
-            // the constants after that, replaces this refusal.
+            // FIXME(pg-sequence-order): PostgreSQL creates a serial's sequence before the table,
+            // so the table's expressions can name it. Creating it first replaces this refusal.
             return Err(sqlstate_error(
                 ERRCODE_FEATURE_NOT_SUPPORTED,
                 format!(
@@ -2308,10 +2237,7 @@ fn resolve_reg_constants<'a>(
         sql = turso_pg_parser::replace_string_constant(&sql, constant.location, &oid)
             .map_err(sql_parse_error)?;
         if argument_locations.contains(&constant.location) {
-            // The argument becomes the regclass constant that PostgreSQL
-            // stores for it, written as the statement can write it:
-            // `nextval('16385'::regclass)`. The new constant is the oid
-            // between two quotes.
+            // Store the constant as PostgreSQL does: `nextval('16385'::regclass)`.
             sql.insert_str(constant.location + oid.len() + 2, "::regclass");
         }
     }
@@ -2319,16 +2245,9 @@ fn resolve_reg_constants<'a>(
     Ok((Cow::Owned(sql), parse_result))
 }
 
-/// Fails with 0A000 when the statement stores a string constant of a domain
-/// over regclass or regtype, or of an array of such a domain: `'t'::d`, or
-/// `'t'` as the default of a column of type `d`.
-// FIXME(pg-stored-text): PostgreSQL reads such a constant as the oid of its
-// relation or type when it analyzes the statement, and stores the oid.
-// [resolve_reg_constants] replaces only a constant that the statement casts
-// to regclass or regtype by name, so the stored text of this constant keeps
-// the name. A load of the schema reads the stored text with no search path,
-// where the name finds another relation or none. A stored expression tree
-// that holds the oid replaces this refusal.
+/// Fails with 0A000 for a string constant of a domain over regclass or regtype.
+// FIXME(pg-stored-text): the stored text keeps the name, not the oid, and a schema load has
+// no search path. A stored expression tree with the oid replaces this refusal.
 fn refuse_reg_constants_of_domains(
     conn: &Arc<Connection>,
     parse_result: &turso_pg_parser::ParseResult,
@@ -2341,9 +2260,7 @@ fn refuse_reg_constants_of_domains(
     }
     let session = crate::runtime::ConnectionSession::of(conn)?;
     for constant in constants {
-        // A name that the lookup cannot read, such as the name of no type,
-        // is not refused here: the typer reads the name later and fails
-        // with the error of PostgreSQL.
+        // Leave a bad name to the typer, which gives PostgreSQL's error.
         let Ok(oid) = regtype_oid_of_text(conn, &constant.type_name) else {
             continue;
         };
@@ -2380,30 +2297,9 @@ fn refuse_reg_constants_of_domains(
     Ok(())
 }
 
-/// The string constants that the calls of the CREATE TABLE, ALTER TABLE,
-/// CREATE POLICY or CREATE INDEX statement of `parse_result` take at a regclass parameter,
-/// with no cast: the `'s'` of `DEFAULT nextval('s')`. PostgreSQL reads such
-/// a constant as a regclass when it analyzes the statement, as it reads
-/// `'s'::regclass`.
-// FIXME(pg-catalog): PostgreSQL chooses the function of a call from the
-// types of its arguments (func_get_detail) and then reads a string constant
-// with the input function of the type of the parameter. The text of the
-// statement is changed here, before the typer chooses, so a constant is
-// taken only where the choice cannot differ: the call has no schema or the
-// schema pg_catalog, one row of pg_proc can take the call, and no function
-// of a user in any schema has the name. With a function `nextval(text)` of
-// a user, PostgreSQL chooses that function for `nextval('s')`, because it
-// prefers the string category for a string constant. Another call keeps its
-// constant, and the statement fails with 0A000 if a load cannot find the
-// name (`stored_expression_bind_failure`). A condition of a policy has no
-// such check: each statement that applies the policy binds the condition
-// with its own search path, which can find another relation for the name.
-// So CREATE POLICY fails with 0A000 for a constant that it cannot take and
-// that the function of pg_catalog would read as a regclass. On PostgreSQL
-// 18.7 no function of pg_catalog with a regclass parameter has the name and
-// the number of arguments of another function of pg_catalog, so a call that
-// more than one row of pg_proc can take reads no constant as a regclass. A
-// stored expression tree that holds the oid of the relation replaces this.
+/// String constants passed uncast to a regclass parameter, such as `'s'` in `nextval('s')`.
+// FIXME(pg-catalog): rewrites the text before the typer picks the function, so only calls
+// with one possible pg_catalog candidate qualify. A stored tree with the oid replaces this.
 fn regclass_arguments(
     conn: &Arc<Connection>,
     parse_result: &turso_pg_parser::ParseResult,
@@ -2447,11 +2343,8 @@ fn regclass_arguments(
     Ok(constants)
 }
 
-/// Whether a call of the name `name` of pg_catalog with `argument_count`
-/// arguments has only one candidate, as func_get_detail finds the
-/// candidates of a call (FuncnameGetCandidates with the expansion of
-/// VARIADIC and of defaults), and that candidate has a regclass parameter at
-/// `position` that the call does not expand from VARIADIC.
+/// Whether the pg_catalog function `name` with `argument_count` arguments has exactly one
+/// candidate, with a regclass parameter at `position` that is not VARIADIC.
 fn only_builtin_candidate_takes_regclass(
     conn: &Connection,
     name: &str,
@@ -2492,9 +2385,7 @@ fn names_created_table(
         }
 }
 
-/// Whether `text`, the text of a regclass constant, names a sequence of
-/// `created`. A name without a schema counts: the search path can find the
-/// sequence when the statement has created it.
+/// Whether `text` names a sequence in `created`. An unqualified name counts.
 fn names_created_sequence(conn: &Arc<Connection>, text: &str, created: &[SerialSequence]) -> bool {
     let Ok(RegClassInput::Name { schema, name }) = parse_regclass(text) else {
         return false;
@@ -2511,14 +2402,8 @@ fn names_created_sequence(conn: &Arc<Connection>, text: &str, created: &[SerialS
     })
 }
 
-/// The sequences that the CREATE TABLE or ALTER TABLE statement of
-/// `parse_result` creates for its serial and identity columns. Another
-/// statement creates none. The translation chooses the names of the
-/// sequences, so this fails when the statement cannot be translated. The
-/// session translates the statement after it has read its constants, so the
-/// statement fails with that error in any case. PostgreSQL also analyzes
-/// the statement (transformCreateStmt) before it looks up a name in a
-/// DEFAULT or a CHECK.
+/// The sequences that a CREATE or ALTER TABLE creates for serial and identity columns.
+/// Fails when the statement cannot be translated.
 fn created_sequences(
     conn: &Arc<Connection>,
     parse_result: &turso_pg_parser::ParseResult,
@@ -2617,9 +2502,8 @@ fn information_schema_view_error(name: &str) -> LimboError {
 
 /// Core reports a name whose namespace does not exist as a missing
 /// database; in PostgreSQL that is a missing schema.
-// FIXME(pg-engine-errors): the missing namespace is found from the text of
-// the engine error. A typed `Refusal::MissingNamespace { name }` that the
-// dialect words replaces this function.
+// FIXME(pg-engine-errors): parses the missing schema from the error text. A typed
+// `Refusal::MissingNamespace { name }` replaces this.
 fn schema_error(error: LimboError) -> LimboError {
     let LimboError::InvalidArgument(message) = &error else {
         return error;
@@ -2727,9 +2611,8 @@ fn class_name_is_taken(conn: &Arc<Connection>, namespace: &Qualifier, name: &str
     })
 }
 
-/// `sql` with `CONSTRAINT name` before each constraint of `constraint_names`.
-/// All the byte offsets are in `sql` as it is now, so the names go in from
-/// the last offset to the first.
+/// Inserts `CONSTRAINT name` before each constraint. Goes from the last offset to the first,
+/// so the earlier offsets stay valid.
 fn name_added_constraints<'a>(
     sql: Cow<'a, str>,
     constraint_names: &[(usize, String)],
@@ -2746,10 +2629,8 @@ fn name_added_constraints<'a>(
     Cow::Owned(sql)
 }
 
-/// `sql`, a CREATE TABLE statement, with each serial or identity column
-/// written out with its sequence. The table is loaded from its stored text,
-/// which names the table by its mangled name and is typed with no search
-/// path, so the text must name the schema and the sequence of the default.
+/// Writes out each serial or identity column with its schema-qualified sequence, because the
+/// stored text is loaded with no search path.
 fn write_out_serial_columns<'a>(
     conn: &Arc<Connection>,
     sql: Cow<'a, str>,
@@ -2767,11 +2648,9 @@ fn write_out_serial_columns<'a>(
 }
 
 /// The name the stored text of a table calls sequence `name` of schema
-/// `schema` by: the schema and the name, which the typer reads with no
-/// search path. The result is the parts of the name.
-// FIXME(pg-catalog): PostgreSQL names the sequence by its oid in the stored
-// default (pg_attrdef.adbin), so a later rename of the sequence or of its
-// schema does not break the default. The stored text names it by name.
+/// `schema` by, as the parts of the qualified name.
+// FIXME(pg-catalog): PostgreSQL stores the sequence oid, so a rename does not break the
+// default. The stored text names it by name.
 fn stored_sequence_name(conn: &Arc<Connection>, schema: &str, name: &str) -> Result<Vec<String>> {
     let namespace = relation_lookup_namespaces(conn, Some(schema))
         .into_iter()
@@ -2877,9 +2756,7 @@ pub(crate) fn current_schemas(conn: &Connection, include_implicit: bool) -> Vec<
     schemas
 }
 
-/// Refuses an INSERT, UPDATE or DELETE of a catalog table or view. As in
-/// PostgreSQL, a view of the catalog cannot be changed (55000), and a role
-/// that is not a superuser has no privilege to change a catalog table.
+/// Refuses INSERT, UPDATE or DELETE on a catalog table (no privilege) or view (55000).
 fn reject_catalog_dml(conn: &Arc<Connection>, stmt: &ast::Stmt) -> Result<()> {
     let table_name = match stmt {
         ast::Stmt::Insert { tbl_name, .. } => Some(tbl_name.name.as_str()),
@@ -2914,12 +2791,8 @@ fn reject_catalog_dml(conn: &Arc<Connection>, stmt: &ast::Stmt) -> Result<()> {
             PermissionDenied::privilege(Action::Write, Object::Table(table_name.to_string())),
         )));
     }
-    // FIXME(pg-catalog-dml): PostgreSQL lets a superuser change the rows of
-    // a catalog table, with the constraints of the table. The frontend
-    // builds the catalogs from the schema of the engine and writes their
-    // rows itself, so a change of a row here would not change the object
-    // that it describes. A catalog that is the store of its objects would
-    // remove this.
+    // FIXME(pg-catalog-dml): PostgreSQL lets a superuser write catalog rows. Ours are built from
+    // the schema, so a write would change nothing. Catalogs that store objects replace this.
     Err(not_supported(format!(
         "{verb} pg_catalog table \"{table_name}\""
     )))
@@ -3011,11 +2884,9 @@ fn translation_error(_conn: &Arc<Connection>, error: ParseError) -> LimboError {
     sql_parse_error(error)
 }
 
-/// Refuses a statement that creates, changes or drops a type.
-// FIXME(pg-catalog): the frontend runs CREATE TYPE ... AS ENUM, CREATE
-// DOMAIN, DROP TYPE and ALTER TYPE ... VALUE itself. The other forms write
-// rows of pg_type, pg_attribute or pg_range that the frontend does not store.
-// Statements that write those rows replace this refusal.
+/// Refuses a CREATE, ALTER or DROP TYPE form that the frontend does not run.
+// FIXME(pg-catalog): only ENUM, DOMAIN, DROP TYPE and ALTER TYPE ... VALUE run. The others
+// write pg_type, pg_attribute or pg_range rows that we do not store.
 fn refuse_type_statement(stmt: &ast::Stmt) -> Result<()> {
     let what = match stmt {
         ast::Stmt::CreateType { .. } => "CREATE TYPE",
@@ -3049,20 +2920,16 @@ fn prepare_set_transaction(
     Ok(crate::Statement::new_with_post_run(inner, post_run))
 }
 
-/// LOCK TABLE of the tables `names`. As in standard_ProcessUtility, the
-/// statement makes its checks when it runs: first that a transaction block
-/// is open (25P01), then, for each table in order, USAGE on the schema that
-/// the name writes, that the table exists, and LockTableAclCheck. It takes
-/// no snapshot, as PostgreSQL's LOCK takes none.
+/// LOCK TABLE. Checks run when it executes, in PostgreSQL's order: 25P01 outside a
+/// transaction block, then per table: schema USAGE, existence, lock privilege.
 fn prepare_lock_table(
     pg_conn: &Arc<PgConnectionInner>,
     sql: &str,
     parse_result: &turso_pg_parser::ParseResult,
     names: Vec<Vec<String>>,
 ) -> Result<crate::Statement> {
-    // The translation refuses a lock mode other than ACCESS SHARE when the
-    // statement is prepared. Its `SELECT 0 FROM t1, t2 LIMIT 0` reports a
-    // table that does not exist as a SELECT does.
+    // The translation refuses modes other than ACCESS SHARE. `SELECT 0 FROM t1, t2 LIMIT 0`
+    // reports a missing table as SELECT does.
     let check = PostgreSQLTranslator::new()
         .translate_with_prereqs(parse_result)
         .map_err(|e| translation_error(&pg_conn.conn, e))?
@@ -3107,9 +2974,7 @@ fn prepare_lock_table(
     ))
 }
 
-/// Whether the current role may take an ACCESS SHARE lock on relation
-/// `name` of `namespace`. As in LockTableAclCheck of PostgreSQL, any of
-/// these privileges lets it.
+/// Whether the current role may lock `name` in ACCESS SHARE mode.
 fn may_lock_in_access_share_mode(
     conn: &Arc<Connection>,
     namespace: NamespaceId,
@@ -3194,9 +3059,8 @@ fn check_create_function_in(conn: &Connection, schema: Option<&str>) -> Result<(
     check_schema_privilege(conn, &schema, ast::Privilege::Create)
 }
 
-/// Fails unless the current role has CREATE on the schema that CREATE
-/// TYPE makes a type in. Who may drop or alter a type is decided when the
-/// type is found.
+/// Fails unless the current role has CREATE on the new type's schema.
+/// DROP and ALTER check ownership when they find the type.
 fn check_type_statement_privileges(conn: &Connection, stmt: &PgTypeStmt) -> Result<()> {
     match stmt {
         PgTypeStmt::CreateEnum { name, .. } | PgTypeStmt::CreateDomain { name, .. } => {
@@ -3463,11 +3327,8 @@ pub(crate) fn set_search_path(
 ) -> Result<String> {
     let mut path = parse_search_path(value.unwrap_or(DEFAULT_SEARCH_PATH))?;
     path.retain(|name| name != "$user" && !is_core_database_name(name));
-    // FIXME(pg-search-path): PostgreSQL searches pg_catalog at the place
-    // where the search path names it, and first only when the path does not
-    // name it (recomputeNamespacePath). The lookups of tursopg always search
-    // pg_catalog first. A search order that keeps pg_catalog at its place
-    // would replace this refusal.
+    // FIXME(pg-search-path): lookups always search pg_catalog first. PostgreSQL searches it
+    // where the path names it. A search order that keeps that place replaces this refusal.
     if path.iter().skip(1).any(|name| name == "pg_catalog") {
         return Err(crate::error::not_supported(
             "a search_path that names pg_catalog after another schema",
@@ -4125,7 +3986,7 @@ enum SchemaObject {
     View(String),
     Table(String),
     Sequence(String),
-    /// A type of a user, by its name.
+    /// A user type, by name.
     Type(String),
 }
 
@@ -4156,8 +4017,7 @@ impl SchemaObject {
     }
 }
 
-/// The PostgreSQL statement that drops a relation, named with its schema so
-/// that the search path does not change what it names.
+/// The DROP for a relation, schema-qualified so that the search path cannot change it.
 fn drop_relation_sql(kind: &str, schema: &str, name: &str) -> String {
     format!(
         "DROP {kind} \"{}\".\"{}\"",
@@ -4166,8 +4026,7 @@ fn drop_relation_sql(kind: &str, schema: &str, name: &str) -> String {
     )
 }
 
-/// The name of relation `name` of schema `schema`, which a DROP names with
-/// its schema so that the search path does not change what it names.
+/// The schema-qualified name of a relation, for a DROP.
 fn relation_name(schema: &str, name: &str) -> ast::QualifiedName {
     ast::QualifiedName::fullname(
         ast::Name::exact(schema.to_string()),
@@ -4210,8 +4069,7 @@ fn schema_objects(conn: &Arc<Connection>, schema: &str) -> Result<Vec<SchemaObje
     views.sort();
     tables.sort();
     sequences.sort();
-    // Without the state of the frontend, the database has no types of
-    // users.
+    // Without frontend state, the database has no user types.
     let types = match crate::schema_state::schema_state(&current) {
         Some(state) => state.types.names_in_schema(
             crate::typing::Oid::try_from(crate::namespace::namespace_oid(namespace))
@@ -4235,9 +4093,8 @@ fn schema_exists(conn: &Connection, schema_name: &str) -> bool {
         .is_some_and(|namespace| !namespace.is_database())
 }
 
-/// The INSERT of COPY FROM, as PostgreSQL text, and the rows of the file.
-/// As in PostgreSQL, the table and its columns are checked before the file
-/// is read.
+/// The INSERT of COPY FROM and the file's rows. Checks the table and columns before it
+/// reads the file, as PostgreSQL does.
 fn prepare_copy_rows(
     conn: &Arc<Connection>,
     stmt: &PgCopyFromStmt,
@@ -4264,8 +4121,7 @@ fn prepare_copy_rows(
         .map(|index| format!("${index}"))
         .collect::<Vec<_>>()
         .join(", ");
-    // COPY writes the values of identity columns as they are, as OVERRIDING
-    // SYSTEM VALUE does.
+    // COPY writes identity columns as given, like OVERRIDING SYSTEM VALUE.
     let insert_sql = format!(
         "INSERT INTO {} ({columns}) OVERRIDING SYSTEM VALUE VALUES ({placeholders})",
         target.relation
@@ -4287,8 +4143,7 @@ fn copy_file_error(filename: &str, error: &std::io::Error) -> LimboError {
         std::io::ErrorKind::PermissionDenied => {
             (ERRCODE_INSUFFICIENT_PRIVILEGE, "Permission denied")
         }
-        // FIXME(pg-copy): PostgreSQL gives the strerror() text of the
-        // failure; Rust gives its own text for the other kinds.
+        // FIXME(pg-copy): PostgreSQL gives the strerror() text. Rust has its own text for these.
         _ => {
             return sqlstate_error(
                 ERRCODE_IO_ERROR,
@@ -4356,11 +4211,8 @@ mod tests {
         PgConnection::connect(&db).unwrap()
     }
 
-    /// Creates the objects of `ddl` in the new database file `path`, and
-    /// gives atttypid, atttypmod and attcollation of each column of the
-    /// table `t` before the database is closed and after it is opened
-    /// again. The process keeps the open databases by path, so each test
-    /// has its own path.
+    /// The atttypid, atttypmod and attcollation of each column of `t`, before and after a reopen.
+    /// Each test needs its own `path`, because the process keeps open databases by path.
     fn column_types_before_and_after_reopen(path: &str, ddl: &str) -> [Vec<String>; 2] {
         let io: Arc<dyn turso_core::IO> = Arc::new(MemoryIO::new());
         // Without MVCC: see `connect_without_mvcc`.
@@ -4418,9 +4270,6 @@ mod tests {
         [before, column_types(&conn)]
     }
 
-    /// The stored text of a table keeps the name and the modifier of each
-    /// type, so the typer gives the columns the same types after the
-    /// database is opened again.
     #[test]
     fn column_types_and_modifiers_survive_a_reopen() {
         let expected = [
@@ -4439,7 +4288,6 @@ mod tests {
         assert_eq!(after, expected);
     }
 
-    /// The stored text of a table keeps the collation of each column.
     #[test]
     fn column_collations_survive_a_reopen() {
         // 950 is the collation "C" in pg_collation.
@@ -4452,18 +4300,14 @@ mod tests {
         assert_eq!(after, expected);
     }
 
-    /// A database file opens, and opens again, with the open of the
-    /// frontend, which turns MVCC on. At each open the engine makes or reads
-    /// its own tables with statements in SQLite syntax, whose type names are
-    /// no types of PostgreSQL. The rows that the first open wrote are in the
-    /// logical log, and the second open replays it.
+    /// The engine's own tables use SQLite type names, which are not PostgreSQL types.
+    /// The second open replays the MVCC log of the first.
     #[test]
     fn a_database_file_opens_and_opens_again() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("opens-again.db");
         let open = || connect_to_file(&path);
-        // The rows of `sql`. `sql` orders its rows by `name` and does not
-        // sort them, so it reads them through the index on `name`.
+        // `sql` orders by `name` without a sort, so it reads through the index on `name`.
         let rows_in_index_order = |conn: &PgConnection, sql: &str| {
             let (rows, sorts) = rows_and_sorts(conn, sql);
             assert_eq!(sorts, 0, "{sql}");
@@ -4505,11 +4349,8 @@ mod tests {
         );
     }
 
-    /// ALTER TABLE changes the row of its table in `sqlite_schema` with an
-    /// `UPDATE` that the engine writes. `sqlite_schema` is a table of the
-    /// engine and has no types of PostgreSQL, so the engine types that
-    /// `UPDATE`. The new column has its type of PostgreSQL in the session
-    /// that added it.
+    /// The engine types its own UPDATE of `sqlite_schema`, a SQLite table. The new column keeps
+    /// its PostgreSQL type in the session that added it.
     #[test]
     fn alter_table_changes_the_row_of_its_table() {
         let dir = tempfile::tempdir().unwrap();
@@ -4547,10 +4388,7 @@ mod tests {
         );
     }
 
-    /// The stored text of a table is PostgreSQL text after each ALTER TABLE,
-    /// so a later open reads the table with its types of PostgreSQL. Text
-    /// that the engine prints from its own syntax tree has the type names
-    /// of the engine, and an open reads from it a table with no types.
+    /// Text printed from the engine's own tree would have SQLite type names and lose the types.
     #[test]
     fn alter_table_stores_postgresql_text_that_a_later_open_reads() {
         let dir = tempfile::tempdir().unwrap();
@@ -4624,7 +4462,7 @@ mod tests {
             ] {
                 assert_eq!(conn.execute(insert).unwrap_err().to_string(), error);
             }
-            // The text that an open read is changed again.
+            // Alter the text that the reopen read.
             conn.execute(
                 "ALTER TABLE u ADD COLUMN weight numeric(6,3); \
                  ALTER TABLE u RENAME COLUMN qty TO amount; \
@@ -4649,10 +4487,8 @@ mod tests {
         );
     }
 
-    /// A row that is older than a column reads the default of the column
-    /// with the type of the column. ALTER TABLE ADD COLUMN writes the typed
-    /// default into each row, because the engine has no typed value for an
-    /// older row to read (`FIXME(pg-attmissingval)` in `translate/alter.rs`).
+    /// ADD COLUMN writes the typed default into each existing row, because the engine has no
+    /// typed value for old rows (`FIXME(pg-attmissingval)` in `translate/alter.rs`).
     #[test]
     fn add_column_gives_the_rows_that_exist_the_typed_default() {
         let dir = tempfile::tempdir().unwrap();
@@ -4702,12 +4538,8 @@ mod tests {
         );
     }
 
-    /// The stored text of a table gets the schema of each function of a
-    /// user that a DEFAULT or a CHECK constraint of CREATE TABLE or of ALTER
-    /// TABLE calls without a schema. The schema is the one of the function
-    /// that the typer chose with the search path of the statement. A later
-    /// open reads the text with the search path of no session, and finds
-    /// the same function. A function of pg_catalog gets no schema.
+    /// The stored text qualifies each user function that a DEFAULT or CHECK calls, with the
+    /// schema that the typer chose. A reopen has no search path. pg_catalog functions stay bare.
     #[test]
     fn table_text_gets_the_schema_of_each_function_of_a_user_that_it_calls() {
         for mvcc in [false, true] {
@@ -4780,12 +4612,8 @@ mod tests {
         }
     }
 
-    /// The stored text names a function, and one name with one schema
-    /// cannot name functions of two schemas. A statement that calls
-    /// functions of more than one schema by one name without a schema is
-    /// refused, also when one of them is a function of pg_catalog, and the
-    /// schema table does not get the table. With the schema at one of the
-    /// two calls, the other call has one choice.
+    /// The stored text can name only one schema per function name, so unqualified calls of one
+    /// name that resolve to two schemas are refused.
     #[test]
     fn table_text_that_calls_functions_of_two_schemas_by_one_name_is_refused() {
         let refused = |name: &str| {
@@ -4851,11 +4679,8 @@ mod tests {
         );
     }
 
-    /// The stored text of a table gets the schema of a function that a
-    /// DEFAULT or a CHECK constraint calls. The body of that function is
-    /// text of pg_proc, and a call in it without a schema gets none. A later
-    /// open binds the body with the search path of no session and does not
-    /// find the function of that call, so the definition is refused.
+    /// A reopen binds a called function's body with no search path, so an unqualified call in the
+    /// body would fail. The definition is refused up front.
     #[test]
     fn stored_expression_with_a_body_that_calls_a_function_without_a_schema_is_refused() {
         let conn = test_connection();
@@ -4904,12 +4729,8 @@ mod tests {
         );
     }
 
-    /// A DEFAULT and a CHECK constraint compute the body that the function
-    /// has when a statement computes them, as PostgreSQL does: it stores
-    /// the oid of the function in the expression and reads the body from
-    /// pg_proc. The schema binds the stored expressions of its tables again
-    /// after CREATE OR REPLACE FUNCTION. A second connection reads the
-    /// schema again after the change.
+    /// DEFAULT and CHECK use the function's current body, as in PostgreSQL. The schema rebinds
+    /// its stored expressions after CREATE OR REPLACE FUNCTION.
     #[test]
     fn default_and_check_compute_the_body_of_a_replaced_function() {
         let (io, db) = super::open_database(
@@ -4972,10 +4793,7 @@ mod tests {
         );
     }
 
-    /// A change of the functions after which a stored DEFAULT cannot be
-    /// bound is refused: a later open binds the same DEFAULT and would
-    /// fail. The functions and the tables stay as they were, in the
-    /// session and in the file.
+    /// A reopen binds the same DEFAULT and would fail. Functions and tables stay unchanged.
     #[test]
     fn function_change_that_a_stored_default_cannot_be_bound_after_is_refused() {
         const REFUSED: &str = "a change after which a stored expression of a table cannot be \
@@ -5013,8 +4831,7 @@ mod tests {
                      CREATE TABLE r (id int, b int DEFAULT f(1), c int DEFAULT f2(1))",
                 )
                 .unwrap();
-                // The new body calls g without a schema, and the bind of the
-                // stored schema has no search path.
+                // The new body calls g unqualified, and the schema binds with no search path.
                 let error = conn
                     .execute(
                         "CREATE OR REPLACE FUNCTION f(x int) RETURNS int LANGUAGE sql \
@@ -5027,8 +4844,7 @@ mod tests {
                     "mvcc {mvcc}"
                 );
                 old_results(&conn, 1);
-                // The body of f2 calls g, and PostgreSQL has no dependency
-                // for a call in a body.
+                // f2's body calls g, and PostgreSQL tracks no dependency for a call in a body.
                 let error = conn.execute("DROP FUNCTION g(int)").unwrap_err();
                 assert_eq!(error.sqlstate, "0A000", "mvcc {mvcc}: {error}");
                 old_results(&conn, 2);
@@ -5041,12 +4857,8 @@ mod tests {
         }
     }
 
-    /// A statement that stores an expression which a load of the schema
-    /// cannot bind is refused, and changes nothing. The body of `nv` names
-    /// a sequence without its schema. The statement finds the sequence on
-    /// the search path of the session, and a load has no search path.
-    /// Without the refusal, ALTER TABLE ADD COLUMN stored the DEFAULT and
-    /// the next open of the file failed.
+    /// `nv`'s body names a sequence unqualified. The session finds it on its search path, a load
+    /// does not. Without the refusal, ADD COLUMN stored the DEFAULT and the next open failed.
     #[test]
     fn statement_whose_stored_expression_a_load_cannot_bind_is_refused() {
         const REFUSED: &str = "a change after which a stored expression of a table cannot be \
@@ -5103,8 +4915,7 @@ mod tests {
             }
             let conn = connect();
             conn.execute("INSERT INTO t (v) VALUES ('c')").unwrap();
-            // The DEFAULT of the column draws from the sequence after the
-            // open too.
+            // The column's DEFAULT still uses the sequence after the reopen.
             assert_eq!(
                 rows_and_sorts(
                     &conn,
@@ -5117,13 +4928,8 @@ mod tests {
         }
     }
 
-    /// A DEFAULT and a CHECK keep the sequence that the statement found
-    /// for a name with no schema, after the search path changes and after
-    /// the file is opened again. PostgreSQL reads the string constant of
-    /// `nextval('q')` as a regclass when it analyzes the statement, and
-    /// stores the oid of the sequence. The stored text of the table has the
-    /// oid in place of the name. The values and the printed expressions are
-    /// those of PostgreSQL 18.
+    /// PostgreSQL stores the sequence oid of `nextval('q')`, so the stored text has the oid in
+    /// place of the name. Values and printed expressions match PostgreSQL 18.
     #[test]
     fn default_and_check_keep_the_sequence_that_the_statement_found() {
         for mvcc in [false, true] {
@@ -5153,8 +4959,7 @@ mod tests {
                 .unwrap();
                 let error = conn.execute("DROP SEQUENCE a.q").unwrap_err();
                 assert_eq!(error.sqlstate, "2BP01", "mvcc {mvcc}: {error}");
-                // A function that changes makes the schema bind the stored
-                // expressions again.
+                // A function change makes the schema rebind its stored expressions.
                 conn.execute("CREATE FUNCTION other() RETURNS int LANGUAGE sql AS 'SELECT 1'")
                     .unwrap();
             }
@@ -5192,12 +4997,9 @@ mod tests {
             let error = conn.execute("DROP SEQUENCE a.q").unwrap_err();
             assert_eq!(error.sqlstate, "2BP01", "mvcc {mvcc}: {error}");
 
-            // PostgreSQL 18 chooses a function `nextval(text)` or
-            // `nextval(text, integer DEFAULT 0)` of a user for the call
-            // `nextval('q2')`, and then the constant is a text. The
-            // frontend refuses both functions, so the call always chooses
-            // the built-in function. When one of the refusals goes, test
-            // here that the constant of such a call stays a text.
+            // PostgreSQL 18 picks a user `nextval(text)` for `nextval('q2')`, so the constant
+            // stays text. We refuse such functions. When that refusal goes, test that the constant
+            // stays text.
             for parameters in ["text", "text, int DEFAULT 0"] {
                 let error = conn
                     .execute(format!(
@@ -5210,9 +5012,6 @@ mod tests {
         }
     }
 
-    /// The name of a sequence in a DEFAULT is looked up with the role of
-    /// the statement: a schema that the role has no USAGE on is refused, as
-    /// PostgreSQL 18 refuses it in LookupExplicitNamespace.
     #[test]
     fn default_that_names_a_sequence_needs_usage_on_its_schema() {
         let conn = connect_without_mvcc();
@@ -5244,12 +5043,8 @@ mod tests {
             .unwrap();
     }
 
-    /// PostgreSQL creates the sequence of a serial or identity column before
-    /// the table, so an expression of the same statement can name it. The
-    /// session reads the names before the sequence exists, so it refuses
-    /// the statement. It does not answer that the sequence does not exist,
-    /// and it does not take a sequence of a later schema of the search path
-    /// that has the name.
+    /// PostgreSQL creates a serial's sequence before the table, so the statement can name it. We
+    /// refuse, and do not say it is missing or take another schema's sequence of that name.
     #[test]
     fn expression_that_names_a_sequence_of_its_own_statement_is_refused() {
         let conn = connect_without_mvcc();
@@ -5293,9 +5088,7 @@ mod tests {
                 "{sql}"
             );
         }
-        // ALTER TABLE cannot add a serial column yet. The statement fails
-        // with that error, and not with the error that the sequence does
-        // not exist.
+        // ALTER TABLE cannot add a serial column yet. That is the error, not a missing sequence.
         let error = conn
             .execute("ALTER TABLE a ADD COLUMN id serial CHECK (id <= nextval('a_id_seq'))")
             .unwrap_err();
@@ -5303,9 +5096,8 @@ mod tests {
             (error.sqlstate, error.message.as_str()),
             ("0A000", "serial in ALTER TABLE is not supported")
         );
-        // PostgreSQL 18 gives the serial column of `u` the sequence
-        // u_id_seq1, because u_id_seq exists. The DEFAULT of `x` names the
-        // sequence that exists, which the statement does not create.
+        // PostgreSQL 18 names u's serial sequence u_id_seq1, since u_id_seq exists. x's DEFAULT
+        // names the existing one.
         conn.execute(
             "CREATE SEQUENCE u_id_seq; \
              CREATE TABLE u (id serial, x bigint DEFAULT nextval('u_id_seq')); \
@@ -5331,11 +5123,8 @@ mod tests {
         );
     }
 
-    /// pg_get_constraintdef and pg_get_expr print the CHECK conditions and
-    /// the defaults of a table as PostgreSQL 18 prints them. The table has
-    /// the text that the PostgreSQL parser reads, with the schema of each
-    /// function of a user. PostgreSQL prints that schema only when the
-    /// search path does not find the function (generate_function_name).
+    /// The table text qualifies user functions. PostgreSQL prints the schema only when the
+    /// search path does not find the function.
     #[test]
     fn checks_and_defaults_of_a_table_print_as_postgres_prints_them() {
         let conn = test_connection();
@@ -5411,9 +5200,7 @@ mod tests {
         );
     }
 
-    /// pg_get_constraintdef and pg_get_expr print the constraints of a
-    /// domain as PostgreSQL 18 prints them. A CHECK of a domain reads no
-    /// column, so pg_get_expr prints it with the relation 0 too.
+    /// A domain CHECK reads no column, so pg_get_expr prints it with relation 0 too.
     #[test]
     fn constraints_of_a_domain_print_as_postgres_prints_them() {
         let conn = test_connection();
@@ -5436,11 +5223,8 @@ mod tests {
         );
     }
 
-    /// A statement runs a DEFAULT that calls an SQL function with the body
-    /// of the function in place of the call: the bind has two stages, and
-    /// the second one puts the body there. The first stage alone, which a
-    /// printer reads, keeps the call, as PostgreSQL's parse analysis does,
-    /// because PostgreSQL prints `dep(1)` and not `(1 + 1)`.
+    /// The bound DEFAULT inlines an SQL function's body. The analyzed form keeps the call,
+    /// because PostgreSQL prints `dep(1)`, not `(1 + 1)`.
     #[test]
     fn analysis_keeps_the_call_that_the_bind_of_a_statement_inlines() {
         use turso_core::ast;
@@ -5491,12 +5275,8 @@ mod tests {
         assert_eq!(calls(&analyzed), ["call with its body"]);
     }
 
-    /// A DEFAULT and a CHECK constraint that call a function of a user are
-    /// bound when a database is opened, after the frontend read its
-    /// functions from its tables. Without MVCC, the open reads the tables
-    /// from the file. With MVCC, which the open of the frontend turns on,
-    /// the statements of the session before are in the log, and the open
-    /// reads them in a recovery.
+    /// Stored expressions that call user functions bind at open, after the functions load.
+    /// With MVCC (the frontend's default), the open replays them from the log.
     #[test]
     fn stored_expressions_with_a_function_of_a_user_are_bound_at_an_open() {
         for mvcc in [false, true] {
@@ -5542,8 +5322,7 @@ mod tests {
                         "mvcc={mvcc}"
                     );
                 }
-                // The next open reads the function `k` from the session
-                // before this one, and the function `m` from this one.
+                // The next open reads `k` from the previous session and `m` from this one.
                 conn.execute(
                     "CREATE FUNCTION m() RETURNS int LANGUAGE sql AS 'SELECT 3'; \
                      CREATE TABLE u (id int, v int DEFAULT public.k() * public.m())",
@@ -5560,9 +5339,7 @@ mod tests {
         }
     }
 
-    /// ALTER TABLE changes the stored text of a table with a column of a
-    /// type of a user. The text names the type with its schema, also for a
-    /// column that ALTER TABLE adds, and a later open reads the table.
+    /// The stored text qualifies a user type, also in a column that ALTER TABLE adds.
     #[test]
     fn alter_table_keeps_the_schema_of_a_type_of_a_user_in_the_stored_text() {
         for mvcc in [false, true] {
@@ -5608,8 +5385,7 @@ mod tests {
         }
     }
 
-    /// The `sql` column of each row that the schema table of the engine has
-    /// for a table of the schema public, in the order of the table names.
+    /// The stored `sql` of each table in schema public, ordered by name.
     fn stored_sql_of_tables(conn: &PgConnection) -> Vec<String> {
         let prefix = turso_core::namespace::mangle_name(turso_core::NamespaceId::new(2200), "");
         let mut stmt = conn
@@ -5627,8 +5403,7 @@ mod tests {
             .collect()
     }
 
-    /// The `sql` column of the row that the schema table of the engine has
-    /// for table `name` of the schema public.
+    /// The stored `sql` of table `name` in schema public.
     fn stored_table_sql(conn: &PgConnection, name: &str) -> String {
         let mut stmt = conn
             .inner
@@ -5644,8 +5419,7 @@ mod tests {
         }
     }
 
-    /// A connection of a new session to the database file `path`, which the
-    /// open of the frontend makes or opens.
+    /// A new session on the file `path`, which the frontend's open creates or opens.
     fn connect_to_file(path: &std::path::Path) -> PgConnection {
         let (_io, db) = super::open_database(
             path.to_str().unwrap(),
@@ -5657,8 +5431,7 @@ mod tests {
         PgConnection::connect(&db).unwrap()
     }
 
-    /// As [`connect_to_file`], but without MVCC, which the open of the
-    /// frontend turns on.
+    /// As [`connect_to_file`], but without MVCC.
     fn connect_to_file_without_mvcc(path: &std::path::Path) -> PgConnection {
         let path = path.to_str().unwrap();
         let io = Database::io_for_path(path).unwrap();
@@ -5686,9 +5459,7 @@ mod tests {
         PgConnection::connect(&db).unwrap()
     }
 
-    /// The rows of `sql`, each as a text with a space between its values
-    /// and `NULL` for a null value, and the number of sorts that the
-    /// statement ran.
+    /// The rows of `sql` (values joined by spaces, NULL as `NULL`) and the number of sorts.
     fn rows_and_sorts(conn: &PgConnection, sql: &str) -> (Vec<String>, u64) {
         let mut stmt = conn.query(sql).unwrap().unwrap();
         let rows = stmt.run_collect_rows().unwrap();
@@ -5727,9 +5498,8 @@ mod tests {
             let error = conn
                 .execute(format!("CREATE MATERIALIZED VIEW mv AS {query}"))
                 .unwrap_err();
-            // FIXME(pg-matview): PostgreSQL analyzes the query first and
-            // fails with 42501 "permission denied for schema su". The
-            // parser refuses the statement before the query is bound.
+            // FIXME(pg-matview): PostgreSQL analyzes the query first and fails with 42501. Our
+            // parser refuses the statement before it binds.
             assert_eq!(
                 error.to_string(),
                 "CREATE MATERIALIZED VIEW is not supported",
@@ -5738,9 +5508,7 @@ mod tests {
         }
     }
 
-    /// The typer of a statement sees the schemas that the transaction
-    /// created or dropped, and after a rollback it sees them as they were.
-    /// PostgreSQL gives these errors (reference server, 18.7).
+    /// PostgreSQL 18.7 gives these errors.
     #[test]
     fn the_typer_sees_the_schemas_of_the_transaction_until_a_rollback() {
         let conn = test_connection();
@@ -5785,10 +5553,7 @@ mod tests {
         assert_eq!(sqlstate("CREATE TYPE mood AS ENUM ()"), "42710");
     }
 
-    /// A column of an enum type of a schema that is on the search path:
-    /// the stored text names the type with its schema, so the table reads
-    /// the same type after the database is opened again. The open turns
-    /// MVCC on.
+    /// The stored text qualifies an enum type from the search path, so a reopen finds it.
     #[test]
     fn a_column_of_an_enum_type_survives_a_reopen() {
         let io: Arc<dyn turso_core::IO> = Arc::new(MemoryIO::new());
@@ -5848,9 +5613,6 @@ mod tests {
         );
     }
 
-    /// The stored text of a table names each type that is not in pg_catalog
-    /// with the schema that the search path of the statement found it in.
-    /// Its tree is the tree of the statement with those schemas written.
     #[test]
     fn the_stored_text_of_a_table_names_the_schema_of_each_type_of_a_user() {
         let conn = test_connection();
@@ -6369,8 +6131,7 @@ mod tests {
         );
     }
 
-    /// PostgreSQL plans a write under EXPLAIN in a read-only transaction,
-    /// because EXPLAIN does not run the statement.
+    /// EXPLAIN does not run the statement, so PostgreSQL allows it.
     #[test]
     fn explain_of_a_write_is_allowed_in_a_read_only_transaction() {
         let conn = test_connection();

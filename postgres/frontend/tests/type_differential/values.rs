@@ -1,6 +1,5 @@
-//! Runs generated `SELECT <expression>` statements on a table with one row
-//! in tursopg and in PostgreSQL, and compares the text of the value or the
-//! SQLSTATE of the error.
+//! Runs generated `SELECT <expression>` statements on a one-row table in tursopg and in
+//! PostgreSQL, and compares the value text or the error SQLSTATE.
 
 use super::generator::Generator;
 use super::live_pg::{LivePg, ServerError};
@@ -15,9 +14,7 @@ enum Expected {
     Skip,
 }
 
-/// pg_query's grammar differs from the server's: it accepts some parameters the
-/// server rejects, and fails at a different token for others. Statements where
-/// they differ are skipped.
+/// Skips statements where pg_query's grammar and the server's differ.
 fn skip_where_the_parser_differs(statement: &str, expected: Expected) -> Expected {
     let cut = |message: &str| {
         message
@@ -59,9 +56,8 @@ fn skip_where_the_parser_differs(statement: &str, expected: Expected) -> Expecte
     }
 }
 
-/// Runs when PG_DSN names a PostgreSQL server and COMPARE_VALUES=1. It
-/// writes each difference as a JSON line to the file that DIFF_OUT names.
-/// It does not fail: it reports counts per class.
+/// Runs when PG_DSN names a server and COMPARE_VALUES=1. Writes each difference as a JSON line
+/// to DIFF_OUT. Does not fail: it reports counts per class.
 #[test]
 fn result_values_agree_with_postgres() {
     if std::env::var("COMPARE_VALUES").as_deref() != Ok("1") {
@@ -76,10 +72,8 @@ fn result_values_agree_with_postgres() {
     let mut out = out_path
         .as_ref()
         .map(|path| std::fs::File::create(path).expect("DIFF_OUT can be created"));
-    // A statement that tursopg runs for longer than HANG_SECS is a hang. A
-    // statement timeout does not stop a long call of one function, so a
-    // watchdog writes the statement and ends the process. A rerun with the
-    // statement in the file that SKIP_SQL names goes on past it.
+    // A statement timeout cannot stop one long function call, so a watchdog writes the statement
+    // and exits after HANG_SECS. Put the statement in SKIP_SQL to get past it on a rerun.
     let skip: std::collections::HashSet<String> = std::env::var("SKIP_SQL")
         .map(|path| {
             std::fs::read_to_string(path)
@@ -132,8 +126,7 @@ fn result_values_agree_with_postgres() {
         let case = generator.begin_case(true);
         let expression = generator.expression();
         let select = format!("SELECT {expression} AS c{} LIMIT 1", case.from);
-        // An error ends the transaction of the fixture, so each statement
-        // runs in a savepoint.
+        // An error ends the fixture's transaction, so each statement runs in a savepoint.
         pg.query("SAVEPOINT probe").expect("the savepoint is set");
         let answer = pg.query(&select);
         pg.query("ROLLBACK TO probe; RELEASE probe")
@@ -205,7 +198,7 @@ fn result_values_agree_with_postgres() {
     println!("value classes: {counts:#?}");
 }
 
-/// The text of a value as the test compares it. NULL has its own text.
+/// The value text that the test compares. NULL has its own text.
 fn first_value(value: Option<Option<String>>) -> String {
     match value {
         None => "<no row>".to_string(),
@@ -220,7 +213,7 @@ enum ValueAnswer {
     Panic(String),
 }
 
-/// A tursopg database with the table `ty` and its one row.
+/// A tursopg database with table `ty` and its one row.
 struct TursoSide {
     _io: std::sync::Arc<dyn turso_core::IO>,
     _db: std::sync::Arc<turso_core::Database>,
@@ -228,7 +221,7 @@ struct TursoSide {
 }
 
 impl TursoSide {
-    /// Opens the database and returns it with the INSERT of its row.
+    /// Opens the database. Also returns the INSERT of its row.
     fn open(generator: &mut Generator) -> (TursoSide, String) {
         let (io, db) =
             crate::open_database(":memory:", None, OpenFlags::default(), DatabaseOpts::new())

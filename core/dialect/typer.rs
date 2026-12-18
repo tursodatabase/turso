@@ -159,9 +159,9 @@ pub struct HashKeys {
 /// The answer of [DialectTyper::domain_constraints].
 #[derive(Debug, Clone)]
 pub struct DomainConstraints {
-    /// The value must not be NULL. The engine checks it before the checks.
+    /// Checked before the CHECK constraints.
     pub not_null: bool,
-    /// The CHECK constraints, in the order in which the engine runs them.
+    /// The CHECK constraints, in run order.
     pub checks: Vec<DomainCheck>,
 }
 

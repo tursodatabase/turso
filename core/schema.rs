@@ -241,16 +241,14 @@ impl Default for UnbuiltViewsAndIndexes {
     }
 }
 
-/// Part of the workaround at [StoredTable::Wait]: the tables put aside while
-/// the schema rows were read. The views and indexes of the schema rows are
-/// put aside with them, because they can name the tables.
-// FIXME(pg-schema-load): deleted with [StoredTable::Wait].
+/// Tables that wait for dialect state ([StoredTable::Wait]), with the views and indexes
+/// that may name them.
+// FIXME(pg-schema-load): goes with [StoredTable::Wait].
 #[derive(Clone)]
 struct PendingTables {
     tables: Vec<PendingTable>,
-    /// The views and indexes of the schema rows, and the arguments that
-    /// [Schema::populate_views_then_indices] got for them. None
-    /// until the loader asks to build them.
+    /// The views and indexes, with the other arguments of
+    /// [Schema::populate_views_then_indices]. None until the loader builds them.
     unbuilt: Option<(UnbuiltViewsAndIndexes, bool, StoredExpressionBind)>,
 }
 
@@ -263,8 +261,7 @@ impl Default for PendingTables {
     }
 }
 
-/// What a resolver of the stored schema reads besides the schema
-/// ([Schema::stored_schema_resolver]).
+/// What [Schema::stored_schema_resolver] reads besides the schema.
 pub(crate) struct StoredSchemaScope {
     database_schemas: RwLock<HashMap<usize, Arc<Schema>>>,
     temp_database: RwLock<Option<crate::connection::TempDatabase>>,
@@ -272,41 +269,33 @@ pub(crate) struct StoredSchemaScope {
     qualifiers: crate::Qualifiers,
 }
 
-/// Who gets the error when [Schema::bind_schema_expressions] cannot bind an
-/// expression.
+/// Who gets the error when [Schema::bind_schema_expressions] fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StoredBindFailure {
-    /// A load of the schema: the schema is malformed.
+    /// A schema load. The schema is malformed.
     OfLoad,
-    /// A statement that changed the schema. The dialect gives the error of
-    /// the statement
+    /// A schema change. The dialect picks the error
     /// ([crate::dialect::Dialect::stored_expression_bind_failure]).
     OfStatement,
 }
 
-/// When [Schema::populate_views_then_indices] binds the expressions
-/// that the schema stores ([Schema::bind_schema_expressions]).
+/// When [Schema::populate_views_then_indices] binds stored expressions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StoredExpressionBind {
-    /// At its end. The schema has all that the expressions can name.
+    /// At its end.
     Now,
-    /// At its end, for a statement that changed the schema
-    /// ([StoredBindFailure::OfStatement]).
+    /// At its end, for a schema change ([StoredBindFailure::OfStatement]).
     InStatement,
-    /// Workaround for the order of the schema load (see
-    /// [crate::dialect::Dialect::binds_stored_expressions_after_load_steps]):
-    /// not at all, because the last step of the load binds them
-    /// ([load::StoredExpressions]), after the load steps of the catalog.
-    // FIXME(pg-schema-load): deleted with that method.
+    /// Workaround: not here. The last load step binds them ([load::StoredExpressions]).
+    /// See [crate::dialect::Dialect::binds_stored_expressions_after_load_steps].
+    // FIXME(pg-schema-load): goes with that method.
     InLastLoadStep,
 }
 
 impl StoredExpressionBind {
-    /// Workaround for the order of the schema load: the bind of a load of the
-    /// schema, as
-    /// [crate::dialect::Dialect::binds_stored_expressions_after_load_steps]
-    /// says.
-    // FIXME(pg-schema-load): deleted with that method.
+    /// Workaround: the bind mode of a schema load for `dialect`.
+    // FIXME(pg-schema-load): goes with
+    // [crate::dialect::Dialect::binds_stored_expressions_after_load_steps].
     pub(crate) fn of_load(dialect: &dyn crate::dialect::Dialect) -> Self {
         if dialect.binds_stored_expressions_after_load_steps() {
             Self::InLastLoadStep
@@ -324,13 +313,13 @@ impl std::fmt::Debug for PendingTables {
     }
 }
 
-/// A row of a table that waits for the state of the dialect.
+/// A table row that waits for dialect state.
 #[derive(Clone)]
 struct PendingTable {
     name: String,
     sql: String,
     root_page: i64,
-    /// The place of the row in the schema rows, which the table keeps.
+    /// The row's position in the schema rows. The table keeps it.
     schema_order: NonZeroU64,
 }
 
@@ -636,21 +625,14 @@ pub struct Schema {
     /// as the dialect of the database says.
     foreign_key_order: ForeignKeyOrder,
 
-    /// Workaround for the order of the schema load: the views met before the
-    /// names of the namespaces were loaded, built once they are. A view body
-    /// names tables by their namespace, and the PostgreSQL frontend loads the
-    /// names in a load step of its catalog, after the schema rows. The SQLite
-    /// dialect has no namespaces, so no view of it is put here.
-    // FIXME(pg-schema-load): in the fixed load order (see [StoredTable::Wait])
-    // the names of the namespaces are loaded with the state of the dialect,
-    // before the views. Then this field and `namespace_names_loaded` are
-    // deleted.
+    /// Workaround: views seen before the namespace names were loaded. A view body names
+    /// tables by namespace, and PostgreSQL loads the names late. Always None for SQLite.
+    // FIXME(pg-schema-load): load the namespace names before the views. Then delete this
+    // field and `namespace_names_loaded`.
     pending_views: Option<UnbuiltViews>,
 
-    /// Part of the workaround at [StoredTable::Wait]: the tables put aside while the schema
-    /// rows were read, and the views and indexes put aside with them. None
-    /// when no table was put aside.
-    // FIXME(pg-schema-load): deleted with [StoredTable::Wait].
+    /// Tables that wait for dialect state ([StoredTable::Wait]). None when no table waits.
+    // FIXME(pg-schema-load): goes with [StoredTable::Wait].
     pending_tables: Option<PendingTables>,
 
     /// What the dialect loaded from its own tables, such as the classes and
@@ -1415,12 +1397,9 @@ impl Schema {
     {
         let rules = self.ident_rules;
         let objects = self.namespace_mut(NamespaceId::ROOT);
-        // FIXME(pg-catalog): the columns get no type of the dialect, because
-        // the engine declares them with its own type names, such as BLOB.
-        // A typing dialect then refuses a statement that reads such a column
-        // (0A000), and a statement that reads no column works. A pg_type row
-        // for each declared type of the engine would give the columns a
-        // PostgreSQL type.
+        // FIXME(pg-catalog): the columns get no dialect type, because they use engine type
+        // names like BLOB. A typed dialect refuses to read them (0A000). pg_type rows for
+        // the engine's type names would fix this.
         let vtab = crate::vtab::VirtualTable::wrap_internal_table(table, rules)?;
         let name = vtab.name.clone();
         let lookup_name = normalize_ident(rules, &name);
@@ -2208,8 +2187,7 @@ impl Schema {
                 }
 
                 MakeFromBtreePhase::PopulatingSequencesRewind => {
-                    // Either no sources left → build the indexes, or pop
-                    // the next source and rewind its cursor.
+                    // Build the indexes when no source is left, else rewind the next source.
                     if state.sequence_sources.is_empty() {
                         state.cursor = None;
                         state.phase = MakeFromBtreePhase::BuildingIndexes;
@@ -2779,8 +2757,7 @@ impl Schema {
     }
 
     /// Populate materialized views and then indices from rows collected while
-    /// loading or reparsing `sqlite_schema`. First refuse a schema with custom
-    /// types, which Turso does not read.
+    /// loading or reparsing `sqlite_schema`. Refuses a schema with custom types.
     ///
     /// Materialized views must be populated before indices: a materialized
     /// view's backing btree is only registered as a table here, and CREATE
@@ -2796,8 +2773,7 @@ impl Schema {
         bind: StoredExpressionBind,
     ) -> Result<()> {
         if let Some(pending) = self.pending_tables.as_mut() {
-            // The views and indexes can name a table that waits, so they
-            // wait too. Schema::load_pending_tables builds them.
+            // The views and indexes can name a waiting table, so they wait too.
             turso_assert!(
                 pending.unbuilt.is_none(),
                 "the views and indexes of a load are built once"
@@ -2849,16 +2825,14 @@ impl Schema {
         }
     }
 
-    /// Part of the workaround at [StoredTable::Wait]: whether tables were put aside.
-    // FIXME(pg-schema-load): deleted with [StoredTable::Wait].
+    // FIXME(pg-schema-load): goes with [StoredTable::Wait].
     fn has_pending_tables(&self) -> bool {
         self.pending_tables.is_some()
     }
 
-    /// Part of the workaround at [StoredTable::Wait]: fails when a table was put aside. A
-    /// caller that reads schema rows outside of a load calls it, because no
-    /// later load step builds the table there, and the schema would miss it.
-    // FIXME(pg-schema-load): deleted with [StoredTable::Wait].
+    /// Fails when a table waits. For callers that read schema rows outside a load,
+    /// where no later step would build the table.
+    // FIXME(pg-schema-load): goes with [StoredTable::Wait].
     pub(crate) fn check_no_pending_tables(&self) -> Result<()> {
         match &self.pending_tables {
             None => Ok(()),
@@ -2868,12 +2842,9 @@ impl Schema {
         }
     }
 
-    /// Part of the workaround at [StoredTable::Wait]: adds the tables that were put aside,
-    /// then builds the views and indexes put aside with them. The PostgreSQL
-    /// frontend calls it, through [crate::SchemaLoad::load_pending_tables],
-    /// after it put its state in the schema. An error of the parse here is
-    /// the error of the load.
-    // FIXME(pg-schema-load): deleted with [StoredTable::Wait].
+    /// Builds the waiting tables, then their views and indexes. Called through
+    /// [crate::SchemaLoad::load_pending_tables] after the dialect loaded its state.
+    // FIXME(pg-schema-load): goes with [StoredTable::Wait].
     fn load_pending_tables(
         &mut self,
         dialect: &Arc<dyn crate::dialect::Dialect>,
@@ -2882,8 +2853,6 @@ impl Schema {
         let Some(PendingTables { tables, unbuilt }) = self.pending_tables.take() else {
             return Ok(());
         };
-        // The loader builds the views and indexes of the schema rows before
-        // the steps of the dialect run.
         let (mut unbuilt, mvcc_enabled, bind) =
             unbuilt.expect("the views and indexes wait when the dialect loads its state");
         for table in tables {
@@ -2907,8 +2876,7 @@ impl Schema {
     /// this method, so a statement never sees a schema expression of the
     /// table that is not bound, or that is bound to the old columns. RENAME
     /// TO does not use it: a bound expression names its table as SELF_TABLE,
-    /// so a new table name does not change it. When an expression cannot be
-    /// bound, the statement fails ([StoredBindFailure::OfStatement]).
+    /// so a new table name does not change it.
     pub fn alter_table<T>(
         &mut self,
         namespace: NamespaceId,
@@ -2942,12 +2910,8 @@ impl Schema {
         Ok(result)
     }
 
-    /// Binds again each CHECK constraint, DEFAULT, generated column and
-    /// index expression of each table. A dialect asks for this after a
-    /// change of its own state that the bound forms read
-    /// ([`crate::dialect::BoundExpressions::BindAgain`]). The pass is the
-    /// one of a schema load, over each table: the schema has no record of
-    /// which expression reads which part of the state of the dialect.
+    /// Binds every stored expression of every table again. A dialect asks for this when
+    /// its state changed ([`crate::dialect::BoundExpressions::BindAgain`]).
     pub(crate) fn bind_schema_expressions_again(
         &mut self,
         dialect: &Arc<dyn crate::dialect::Dialect>,
@@ -2956,8 +2920,7 @@ impl Schema {
         for objects in self.namespaces.values_mut() {
             for (name, table) in &mut objects.tables {
                 let indexes = objects.indexes.of_table_mut(name).unwrap_or_default();
-                // A table without a stored expression stays shared with
-                // the other schemas that hold it.
+                // A table without stored expressions stays shared with other schemas.
                 let has_expressions = table.btree().is_some_and(|btree| {
                     !btree.check_constraints.is_empty()
                         || btree.has_generated_columns()
@@ -2987,8 +2950,7 @@ impl Schema {
     /// an error. Each other error fails the pass with SQLite's "malformed
     /// database schema" message, because SQLite does not load such a schema.
     /// When `only` names a table, the pass looks only at that table and its
-    /// indexes, so one ALTER TABLE does not walk the whole schema. `failure`
-    /// says who gets the error.
+    /// indexes, so one ALTER TABLE does not walk the whole schema.
     fn bind_schema_expressions(
         &mut self,
         dialect: &Arc<dyn crate::dialect::Dialect>,
@@ -3260,18 +3222,13 @@ impl Schema {
             database_schemas: RwLock::new(HashMap::default()),
             temp_database: RwLock::new(None),
             attached_databases: RwLock::new(crate::DatabaseCatalog::new()),
-            // A stored expression can name a column with its namespace, as
-            // `s.t.a`, so the namespaces of the schema qualify names here,
-            // as they do in a connection (Connection::qualifiers).
+            // A stored expression can name a column as `s.t.a`.
             qualifiers: crate::Qualifiers::default().with_namespaces(self.namespaces()),
         }
     }
 
-    /// The resolver that binds the expressions of the stored schema: with
-    /// no other database, no search path and the rights of the superuser.
-    /// The load of the schema and the analysis of a stored expression for a
-    /// printer ([crate::Connection::analyze_stored_expression]) both use it,
-    /// so that both bind by the same rules.
+    /// The resolver for stored expressions: no other database, no search path, superuser.
+    /// The schema load and [crate::Connection::analyze_stored_expression] share it.
     pub(crate) fn stored_schema_resolver<'a>(
         &'a self,
         scope: &'a StoredSchemaScope,
@@ -3293,11 +3250,8 @@ impl Schema {
         )
     }
 
-    /// Refuse a schema with custom types. A database that an older version
-    /// of Turso wrote can have them, and Turso does not read them. Without
-    /// this, a custom-type column would be read as its stored bytes, and an
-    /// index on it would be read and written in a different order than the
-    /// one it was built in.
+    /// Refuse a schema with custom types, which older Turso versions wrote. Reading them
+    /// as raw bytes would break the order of indexes on them.
     fn refuse_custom_types(&self) -> Result<()> {
         if self.has_table(NamespaceId::ROOT, TURSO_TYPES_TABLE_NAME) {
             return Err(LimboError::ParseError(format!(
@@ -3473,10 +3427,8 @@ impl Schema {
                             self.add_stored_table(*table, name, root_page, None, unbuilt)?;
                         }
                         StoredTable::Wait => {
-                            // Part of the workaround at [StoredTable::Wait]: the row is
-                            // put aside. FIXME(pg-schema-load): deleted with that variant.
-                            // The table keeps the place of its row in the
-                            // order of the tables.
+                            // Workaround: the row waits. The table keeps its row's position.
+                            // FIXME(pg-schema-load): goes with [StoredTable::Wait].
                             self.last_table_schema_order += 1;
                             let schema_order = NonZeroU64::new(self.last_table_schema_order)
                                 .expect("the order of a table is above zero");
@@ -3680,10 +3632,8 @@ impl Schema {
         Ok(())
     }
 
-    /// Adds the table of a `sqlite_schema` row, which the dialect parsed.
-    /// `schema_order` is the place of the row in the order of the tables,
-    /// when the row waited (see [StoredTable::Wait]), and None when the
-    /// table is added at the place of its row.
+    /// Adds the table of a `sqlite_schema` row.
+    /// - `schema_order`: the row's position, for a row that waited. None otherwise.
     fn add_stored_table(
         &mut self,
         mut table: BTreeTable,
@@ -3698,8 +3648,7 @@ impl Schema {
             (namespace, table_name.len())
         };
         if !namespace.is_root() {
-            // The written name ends with the name of the table, in
-            // the case that CREATE TABLE wrote.
+            // The written name ends with the table name, in its CREATE TABLE case.
             let written = table.name.as_str();
             table.name = Ident::with_rules(
                 written[written.len() - table_name_len..].to_string(),
@@ -3708,29 +3657,22 @@ impl Schema {
             self.add_namespace_of_object(namespace);
         }
         let table_name = table.name.key();
-        // Detect sequence-backing tables by name prefix.
-        // Just add the table (for B-tree access); sequences are created by
-        // AddSequence at CREATE time or initialize_sequences at open time.
+        // Sequence backing table. Sequences are created by AddSequence at CREATE time
+        // or by initialize_sequences at open time.
         if table_name.starts_with(SEQ_BACKING_TABLE_PREFIX) {
             self.add_btree_table(NamespaceId::ROOT, Arc::new(table))?;
             return Ok(());
         }
 
-        // Check if this is a DBSP state table
         if let Some(suffix) = table_name.strip_prefix(DBSP_TABLE_PREFIX) {
-            // Extract version and view name from __turso_internal_dbsp_state_v<version>_<viewname>
+            // Name format: __turso_internal_dbsp_state_v<version>_<viewname>
 
-            // Parse version and view name (format: "<version>_<viewname>")
             if let Some(underscore_pos) = suffix.find('_') {
                 let version_str = &suffix[..underscore_pos];
                 let view_name = &suffix[underscore_pos + 1..];
 
-                // Record the root regardless of version. A mismatched
-                // version still owns a real btree that integrity_check
-                // and DROP VIEW must be able to find; incompatibility
-                // is tracked separately (dbsp_storage_version_mismatch)
-                // and still makes populate_views refuse to
-                // wire the view up for live maintenance.
+                // Record the root for any version. integrity_check and DROP VIEW must
+                // find it. A mismatched version still stops live maintenance.
                 if let Ok(stored_version) = version_str.parse::<u32>() {
                     unbuilt
                         .views
@@ -3751,9 +3693,7 @@ impl Schema {
         table.resolve_array_storage()?;
         let has_autoinc = table.has_autoincrement;
         let tbl_name = name.to_string();
-        // The rows of `sqlite_schema` come in the order in which
-        // the tables were created, when the schema is loaded and
-        // when a statement creates a table.
+        // Schema rows come in table creation order.
         let schema_order = match schema_order {
             Some(schema_order) => schema_order,
             None => {
@@ -3765,11 +3705,8 @@ impl Schema {
         table.schema_order = Some(schema_order);
         self.add_btree_table(namespace, Arc::new(table))?;
 
-        // Create the hidden sequence object owned by this
-        // AUTOINCREMENT table. The `__turso_internal_autoincrement_`
-        // prefix is a sequence namespace marker, not a table name;
-        // the physical table is the corresponding
-        // `__turso_internal_seq_<sequence-name>` backing table.
+        // Create the hidden sequence of an AUTOINCREMENT table. Its backing table is
+        // `__turso_internal_seq_<sequence-name>`.
         if has_autoinc {
             let seq_name = autoincrement_sequence_name(&tbl_name);
             let key = normalize_ident(self.ident_rules, &seq_name);
@@ -4397,8 +4334,7 @@ where
 
 /// Type and domain names are stored as written, so `"my domain"` keeps its
 /// quotes, while a column's declared type is dequoted like SQLite does.
-/// Fails when `element_type` is not a STRICT type name, so an array cannot
-/// have elements of it.
+/// Fails when `element_type` is not a STRICT type name.
 pub(crate) fn check_array_element_type(element_type: &str) -> crate::Result<()> {
     match StrictType::named(element_type) {
         Some(StrictType::Stores(_) | StrictType::Any) => Ok(()),
@@ -4434,8 +4370,7 @@ crate::alloc::impl_try_clone_via_clone!(
 // fallible impls when their fields become allocator-aware.
 crate::alloc::impl_try_clone_via_clone!(Column, IndexColumn, CheckConstraint, UniqueSetColumn);
 
-/// Forgets the bound form of each CHECK constraint and generated column of
-/// `btree`, and of each index of `indexes`, the indexes of `btree`.
+/// Clears the bound CHECK constraints, generated columns and index expressions, so that
 /// [Schema::bind_schema_expressions] binds them again.
 fn forget_bound_expressions(btree: &mut BTreeTable, indexes: &mut [Arc<Index>]) {
     for check in &mut btree.check_constraints {
@@ -5269,21 +5204,11 @@ pub struct BTreeTable {
     /// table (see [Schema::resolved_fks_referencing]). `None` for a table that
     /// has no row in `sqlite_schema`.
     pub schema_order: Option<NonZeroU64>,
-    /// Workaround for core, which can print a table only as SQLite text
-    /// ([`BTreeTable::to_sql_as`]). The PostgreSQL frontend stores a table as
-    /// PostgreSQL text, so `ALTER TABLE` changes the old text, and the table
-    /// keeps that text here. The frontend sets it when it reads the row
-    /// ([`crate::dialect::Dialect::parse_table_sql`]), and each `ALTER TABLE`
-    /// gives it the text that the statement stores. `None` for a table whose
-    /// stored text is the text of the engine. The SQLite dialect never sets
-    /// it.
-    // FIXME(pg-stored-text): the PostgreSQL frontend keeps the text in its own
-    // schema state, next to the row of the class, and changes it at each
-    // ALTER TABLE. This needs the fixed load order of FIXME(pg-schema-load)
-    // first, so that the frontend sees the text when it loads its state. Then
-    // this field, `stored_sql_as`, `rewrite_dialect_sql` and the `dialect_sql`
-    // fields of `DropColumnData`, `AddColumnData` and `AddConstraintData` are
-    // deleted.
+    /// Workaround: the PostgreSQL text of the table, because core can print only SQLite
+    /// text ([`BTreeTable::to_sql_as`]). `ALTER TABLE` edits this text. None for SQLite.
+    // FIXME(pg-stored-text): keep the text in the frontend's own state (needs the
+    // FIXME(pg-schema-load) order). Then delete this field, `stored_sql_as`,
+    // `rewrite_dialect_sql` and the `dialect_sql` fields of the ALTER data types.
     pub dialect_sql: Option<Arc<str>>,
     column_dependencies: ResetOnClone<OnceLock<GeneratedColGraph>>,
 }
@@ -5389,11 +5314,8 @@ impl BTreeTable {
         ColumnsMut { table: self }
     }
 
-    /// Create a table reference for TypeCheck where the columns that store
-    /// an array of the engine have their `ty_str` replaced with BLOB, the type
-    /// ArrayEncode writes.
-    /// This ensures TypeCheck validates the encoded value against BLOB
-    /// rather than accepting any STRICT type via the wildcard arm.
+    /// A table reference for TypeCheck where engine array columns have type BLOB, the
+    /// type that ArrayEncode writes. Otherwise TypeCheck would accept any STRICT type.
     /// `only_columns`, when given, limits the check to these columns: the
     /// other columns get ANY. As in [Self::input_type_check_table_ref], this
     /// applies only to a table with such a column.
@@ -5509,9 +5431,7 @@ impl BTreeTable {
         }
     }
 
-    /// Fill in what the columns that store an array of the engine get from
-    /// that: the type and affinity of a blob, and the order of arrays for keys
-    /// on the column. Only a STRICT table has such columns.
+    /// Sets up the engine array columns: blob type and affinity, and array key order.
     pub(crate) fn resolve_array_storage(&mut self) -> Result<()> {
         if !self.is_strict {
             return Ok(());
@@ -5631,8 +5551,7 @@ impl BTreeTable {
                     root_page,
                     supports_namespaces,
                     dialect.ident_rules(),
-                    // A stored definition names each type that is not built
-                    // in with its namespace.
+                    // Stored text qualifies each non-builtin type with its namespace.
                     ColumnTyping {
                         typer: dialect.typer(None),
                         search_order: &[],
@@ -5684,9 +5603,7 @@ impl BTreeTable {
         self.to_sql_as(&self.name.key())
     }
 
-    /// The text that the row of the table stores: the text that the dialect
-    /// wrote, or else the text that the engine prints for the table under
-    /// `name` ([`BTreeTable::to_sql_as`]).
+    /// The table's stored text: the dialect's text, or else the engine's text under `name`.
     pub(crate) fn stored_sql_as(&self, name: &str) -> String {
         match &self.dialect_sql {
             Some(sql) => sql.to_string(),
@@ -5694,12 +5611,8 @@ impl BTreeTable {
         }
     }
 
-    /// Part of the workaround at [`BTreeTable::dialect_sql`]: changes the
-    /// stored text of the table as `change` says, when `dialect` wrote the
-    /// text. The table of a statement that alters it gets the text that the
-    /// statement stores, and the table of the schema gets the same text when
-    /// the statement runs.
-    // FIXME(pg-stored-text): deleted with [`BTreeTable::dialect_sql`].
+    /// Applies `change` to [`BTreeTable::dialect_sql`] when `dialect` wrote it.
+    // FIXME(pg-stored-text): goes with [`BTreeTable::dialect_sql`].
     pub(crate) fn rewrite_dialect_sql(
         &mut self,
         dialect: &dyn crate::dialect::Dialect,
@@ -5800,7 +5713,6 @@ impl BTreeTable {
 
             push_generated_clause(&mut sql, column);
 
-            // Add column-level CHECK constraints inline
             for check_constraint in &self.check_constraints {
                 if check_constraint.column.as_deref() == Some(column_name) {
                     sql.push(' ');
@@ -7032,8 +6944,8 @@ pub fn create_table(
                         );
                     }
                     if default.is_some() {
-                        // FIXME(pg-engine-errors): 42601 by the default rule;
-                        // a typed Refusal replaces it.
+                        // FIXME(pg-engine-errors): 42601 by the default rule. A typed Refusal
+                        // replaces it.
                         bail_parse_error!(
                             "generated column \"{}\" cannot have a DEFAULT value",
                             name
@@ -7716,8 +7628,7 @@ pub struct Column {
     /// Keys on the column use it instead of `collation`. Set from the schema's
     /// types by `BTreeTable::resolve_array_storage`, never stored in the SQL.
     type_ordering: Option<TypeOrdering>,
-    /// The affinity that comparisons use for a column that stores an array
-    /// of the engine. None for any other column, which compares by `affinity()`.
+    /// The comparison affinity of an engine array column. None for other columns.
     value_affinity: Option<Affinity>,
     explicit_notnull: bool,
     /// ON CONFLICT clause for NOT NULL constraint on this column.
@@ -7735,16 +7646,12 @@ pub struct ColumnTyping<'a> {
     pub search_order: &'a [NamespaceRef],
     /// The role that needs USAGE on the schema of a qualified type name.
     pub usage_role: &'a crate::UsageRole,
-    /// [crate::dialect::Dialect::primary_key_implies_not_null] of the
-    /// dialect that the definition is written in. False for a table of the
-    /// engine, which is written in SQLite's dialect.
+    /// [crate::dialect::Dialect::primary_key_implies_not_null]. False for SQLite tables.
     pub primary_key_implies_not_null: bool,
 }
 
-/// Whether a column that is alone the PRIMARY KEY of a table with row ids is
-/// the row id of the table. The typer decides for the type that it gave the
-/// column. A column with no type of a dialect follows SQLite's rule for the
-/// type name that the definition writes ([is_rowid_alias_type]).
+/// Whether a single-column PRIMARY KEY is the rowid. The typer decides for typed columns.
+/// Untyped columns follow SQLite ([is_rowid_alias_type]).
 fn primary_key_is_row_id(
     written_type: Option<&ast::Type>,
     value_type: Option<ast::ValueType>,
@@ -7958,8 +7865,7 @@ impl Column {
         self.override_affinity(Affinity::Blob);
     }
 
-    /// The column that `value` defines. `typing` gives the column its type
-    /// when the dialect types.
+    /// The column that `value` defines.
     pub fn from_definition(
         value: &ColumnDefinition,
         flags: FromDefinitionFlags,
@@ -8326,11 +8232,8 @@ impl Column {
     pub fn type_ordering(&self) -> Option<TypeOrdering> {
         self.type_ordering.clone()
     }
-    /// Fill in what a column of a STRICT table gets when it stores an array
-    /// of the engine: the type and affinity of a blob, and the key order of
-    /// arrays. Every path that adds a column to a STRICT table calls this, so
-    /// a column added by ALTER TABLE matches the same column read back from
-    /// the schema.
+    /// Sets up an engine array column of a STRICT table: blob type and affinity, and array
+    /// key order. Every path that adds a column calls it, so ALTER TABLE matches a reload.
     pub(crate) fn resolve_array_storage(&mut self) -> Result<()> {
         if self.is_engine_array() {
             // Arrays are stored as record-format blobs regardless of element type.
@@ -8345,16 +8248,15 @@ impl Column {
         self.value_affinity = None;
         Ok(())
     }
-    /// The affinity comparisons with the column's values use: BLOB for a
-    /// column that stores an array of the engine. Any other column compares
+    /// The affinity comparisons with the column's values use: BLOB for an
+    /// engine array column. Any other column compares
     /// by its own affinity, as in SQLite.
     #[inline]
     pub fn comparison_affinity(&self) -> Affinity {
         match self.value_affinity {
             Some(affinity) => affinity,
-            // #11380: also reached by an array column that
-            // `resolve_array_storage` never saw, which this can't tell from a
-            // column that stores no array.
+            // #11380: also reached by an array column that `resolve_array_storage` never
+            // saw. This cannot tell it from a column without an array.
             None => self.affinity(),
         }
     }

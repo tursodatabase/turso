@@ -60,7 +60,8 @@ use crate::ast;
 use crate::ast::{ColumnDefinition, TableInternalId};
 use turso_ext::VTabKind;
 
-// FIXME(pg-engine-errors): SQLite's text, 42601 by the default rule; a typed Refusal replaces it.
+// FIXME(pg-engine-errors): SQLite's text, 42601 by the default rule. A typed Refusal
+// replaces it.
 pub(crate) fn validate_default_expr(expr: &ast::Expr, col: &ColumnDefinition) -> Result<()> {
     let expr = translate_ident_to_string_literal(expr).unwrap_or_else(|| Box::new(expr.clone()));
     walk_expr(&expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
@@ -785,11 +786,9 @@ fn validate(
             if let Some((_, column)) = table.get_rowid_alias_column() {
                 check_index_key_column_type(column, binder, connection.mvcc_enabled())?;
                 if let Some(ty) = column.value_type() {
-                    // FIXME(pg-opfamily): the tree of a table is in the
-                    // order of its row ids, and no comparison function of a
-                    // dialect can change that order. PostgreSQL keeps a
-                    // primary key in an index, in the order of the operator
-                    // class of its column.
+                    // FIXME(pg-opfamily): a table is in rowid order, which no dialect
+                    // comparison can change. PostgreSQL keeps a primary key in an index
+                    // ordered by the column's operator class.
                     crate::translate::collate::engine_order_collation(
                         resolver.typer(),
                         ty,
@@ -1130,8 +1129,7 @@ fn key_column_positions<'a>(
 
 /// Refuses a column type that a table cannot have. CREATE TABLE, ADD COLUMN
 /// and ALTER COLUMN all call this, so ALTER cannot give a column a type that
-/// CREATE TABLE refuses. The dialect decides
-/// ([crate::dialect::DialectChecks::check_column_type]).
+/// CREATE TABLE refuses ([crate::dialect::DialectChecks::check_column_type]).
 pub(crate) fn check_column_type(
     column: &ast::ColumnDefinition,
     table_name: &str,
@@ -1144,9 +1142,8 @@ pub(crate) fn check_column_type(
         .check_column_type(column, table_name, is_strict)
 }
 
-/// SQLite's check of the declared type of a column of the table
-/// `table_name`: any type name in a table that is not STRICT, and in a
-/// STRICT table one of the type names of SQLite or an array of one.
+/// SQLite's column type check: any name in a non-STRICT table, and in a STRICT table a
+/// SQLite type name or an array of one.
 pub fn sqlite_column_type_check(
     column: &ast::ColumnDefinition,
     table_name: &str,
@@ -1589,9 +1586,8 @@ pub fn translate_create_table(
         }
         other => (other, None),
     };
-    // The stored text of the table is the text of the statement, with the
-    // schema of each function that a DEFAULT or a CHECK calls. A table from
-    // a query stores no expression.
+    // The stored text is the statement text with each DEFAULT and CHECK function
+    // qualified. CREATE TABLE AS stores no expression.
     if ctas_info.is_none() {
         resolver.typing.keep_written_calls();
     }

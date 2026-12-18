@@ -259,8 +259,7 @@ impl Acl {
         }
     }
 
-    /// The list `items` of a built-in row of pg_class or pg_attribute. The
-    /// items name the roles of the built-in rows of pg_authid.
+    /// The list `items` of a built-in pg_class or pg_attribute row. Items name built-in roles.
     fn of_builtin_row(items: &[&str]) -> Self {
         let role_oid = |name: &str| {
             PG_AUTHID
@@ -277,8 +276,7 @@ impl Acl {
         }
     }
 
-    /// `relacl` of the built-in relation `relation`: the list that initdb
-    /// gives it. None for a relation with no list.
+    /// `relacl` of the built-in `relation`, as initdb sets it. None when it has no list.
     pub(crate) fn of_builtin_relation(relation: Oid) -> Option<Self> {
         PgClass::by_oid(relation)
             .expect("a built-in relation has a built-in row of pg_class")
@@ -447,8 +445,7 @@ pub(crate) struct ColumnAcls {
 }
 
 impl ColumnAcls {
-    /// `attacl` of each column of the built-in relation `relation`: the
-    /// lists that initdb gives its columns.
+    /// `attacl` of each column of the built-in `relation`, as initdb sets it.
     pub(crate) fn of_builtin_relation(relation: Oid) -> Self {
         let by_column = PG_ATTRIBUTE
             .iter()

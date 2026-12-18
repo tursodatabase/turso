@@ -192,9 +192,8 @@ impl QueryBindContext {
         }
     }
 
-    /// Each scalar subquery of the query outside of GROUP BY that has the
-    /// text of a scalar subquery of GROUP BY, with the id of that GROUP BY
-    /// subquery. PostgreSQL compares the two as equal expressions.
+    /// Pairs each scalar subquery outside GROUP BY with a GROUP BY subquery of the same
+    /// text. PostgreSQL treats the two as equal expressions.
     pub(in crate::translate) fn scalar_subqueries_of_group_by(
         &self,
     ) -> Vec<(TableInternalId, TableInternalId)> {
@@ -330,10 +329,8 @@ impl SubqueryOuterReads {
 impl BindScope<'_> {
     /// The scope of the clause without its clause-specific fields: what a
     /// name in any clause of a query here can find besides the tables of the
-    /// query. These are the CTEs of the WITH clauses around it, and the SQL
-    /// functions whose bodies it is in. A statement entry point takes such a
-    /// scope, and a scope that starts again in the middle of a statement
-    /// starts from it.
+    /// query: the CTEs of the enclosing WITH clauses and the SQL functions whose
+    /// bodies it is in.
     pub(crate) fn root(&self) -> BindScope<'_> {
         BindScope {
             ctes: self.ctes,
@@ -793,37 +790,25 @@ fn analyze_domain_check(
 /// A stored expression that [analyze_stored_expression] binds.
 #[derive(Clone, Copy)]
 pub enum AnalyzedExpression<'a> {
-    /// A CHECK constraint of the table.
     Check(&'a Table),
-    /// The DEFAULT of the column.
     Default(&'a Column),
-    /// The expression of the generated column at this position of the
-    /// table.
+    /// The generated column at this position.
     Generated(&'a Table, usize),
-    /// A CHECK constraint of a domain.
     DomainCheck,
-    /// An expression key of an index of the table.
+    /// An index expression key.
     IndexKey(&'a Table),
-    /// The predicate of a partial index of the table.
+    /// A partial index predicate.
     IndexPredicate(&'a Table),
-    /// A condition of a row security policy of the table. The caller puts
-    /// a typed node of the value in place of each subquery first: binding
-    /// of a schema expression plans no subquery.
+    /// A row security policy condition. The caller first replaces each subquery with a
+    /// typed value, because this bind plans no subquery.
     Policy(&'a Table),
-    /// The value of a `(SELECT value)` with no FROM in a condition of a
-    /// policy of the table, as [bind_policy_subquery_value] binds it.
+    /// A `(SELECT value)` without FROM in a policy condition ([bind_policy_subquery_value]).
     PolicySubqueryValue(&'a Table),
 }
 
-/// Stage 1 of the bind of `expr`, an expression of the stored schema: the
-/// stage that [bind_stored_self_reference], [bind_stored_generated_column],
-/// [bind_column_default], [bind_domain_check] and
-/// [bind_policy_subquery_value] run first. It binds and types the
-/// expression, and a call of an SQL function stays a call
-/// ([ast::Typed::InlinableCall]). This is the tree of PostgreSQL's parse
-/// analysis, which its catalogs keep and its printer reads (ruleutils.c).
-/// Stage 2 ([inline_calls]) is PostgreSQL's planner step. A reader that
-/// runs no code for the expression, as a printer, does not run it.
+/// Stage 1 of binding a stored expression: binds and types it, and keeps SQL function
+/// calls as [ast::Typed::InlinableCall]. A printer reads this tree. Stage 2
+/// ([inline_calls]) inlines the calls for execution.
 pub(crate) fn analyze_stored_expression(
     expr: &mut Expr,
     what: AnalyzedExpression<'_>,
@@ -836,7 +821,7 @@ pub(crate) fn analyze_stored_expression(
         analyze_self_reference(expr, table, id, namespace, scope, resolver)
             .map(|(_, analyzed)| analyzed)
     };
-    // The count of the calls is for stage 2, which the caller does not run.
+    // The call count is for stage 2, which the caller does not run.
     let Analyzed { inlinable_calls: _ } = match what {
         AnalyzedExpression::Check(table) => self_reference(expr, table, SelfReference::Check)?,
         AnalyzedExpression::Generated(table, column) => {
@@ -862,11 +847,8 @@ pub(crate) fn analyze_stored_expression(
     Ok(())
 }
 
-/// Binds and types `body`, the body of an SQL function that CREATE FUNCTION
-/// makes, with the declared `types`, as PostgreSQL's fmgr_sql_validator
-/// analyzes the body when check_function_bodies is on. Then converts it to
-/// the declared result type (check_sql_fn_retval). The body itself is not
-/// kept: the dialect stores the text of the statement.
+/// Binds and types the body of a CREATE FUNCTION SQL function, and converts it to the
+/// declared result type. Only checks it: the dialect stores the statement text.
 pub(crate) fn check_typed_sql_function_body(
     body: &Expr,
     types: &ast::FunctionTypes,
@@ -952,10 +934,7 @@ fn analyze_self_reference(
         }],
         vec![],
     );
-    // The dialect checks the "." operator in an index expression and in a
-    // generated column after name binding: SQLite's resolveExprStep refuses
-    // it but goes on, so that any other error in the expression is the one
-    // it reports.
+    // Check "." after name binding, so that SQLite reports any other error first.
     let place = match kind {
         SelfReference::IndexExpression => Some("index expressions"),
         SelfReference::GeneratedColumn => Some("generated columns"),
@@ -1287,8 +1266,7 @@ fn keep_inlinable_call(
                 .call_schema_qualifier(crate::dialect::CallTarget::Function(function))
                 .is_some()
         })
-        // The statement stores the schema of the function with the text of
-        // a CHECK constraint or a DEFAULT of a table, and of an index.
+        // Stored CHECK, DEFAULT and index text names the function's schema.
         .filter(|kind| {
             !(typing.keeps_written_calls()
                 && binding.inlined_functions.is_empty()
@@ -1699,9 +1677,8 @@ fn bind_typed_call(
     // schema field on the call replaces this test.
     let written_with_schema =
         matches!(&*expr, Expr::FunctionCall { name, .. } if name.as_str().contains('.'));
-    // The text of the statement has the call when the statement wrote it:
-    // not a call of a definition that the schema stores, and not a call in
-    // the body of a function.
+    // The statement text has the call only when the statement wrote it, not when it
+    // comes from a stored definition or a function body.
     let written = (typing.keeps_written_calls()
         && !written_with_schema
         && !scope.stored_schema
@@ -1801,16 +1778,8 @@ fn bind_typed_call(
     }
 }
 
-/// Makes the set-returning call `expr`, for which the typer chose `chosen`,
-/// the column of a scan of its function, and adds the scan to the tables of
-/// the query, after the tables of FROM. PostgreSQL runs such a call in a
-/// ProjectSet node above the join of FROM: each row of the join gives one
-/// row for each row of the function (ExecProjectSet). The scan as the last
-/// loop of the join gives the same rows in the same order when the query has
-/// one such call, the call is a whole result column, and no step of the
-/// query runs between the join and the result columns. `subqueries_before`
-/// is the number of subqueries that the query of `scope` had before the
-/// arguments of the call were bound.
+/// Turns a set-returning call in the select list into a function scan after the FROM
+/// tables. Matches PostgreSQL only for one such call that is a whole result column.
 fn bind_set_returning_call(
     binding: &mut NameBinding<'_, '_, '_>,
     expr: &mut Expr,
@@ -1838,13 +1807,9 @@ fn bind_set_returning_call(
         ));
     }
     if query.subqueries.borrow().len() > subqueries_before {
-        // FIXME(pg-project-set): PostgreSQL computes a subquery of an
-        // argument as a plan of the ProjectSet node (an InitPlan or a
-        // SubPlan). The engine computes a subquery with the clause that
-        // holds it, and the arguments of a scan are in no clause: the main
-        // loop computes them when it opens the scan, and finds no subquery
-        // for them. A step as ProjectSet would compute the argument with
-        // the result columns, where the subquery is.
+        // FIXME(pg-project-set): scan arguments belong to no clause, so the main loop
+        // finds no subquery for them. A ProjectSet step would compute them with the
+        // result columns.
         return Err(LimboError::NotSupported(
             "a subquery in an argument of a set-returning function in a select list is not \
              supported"
@@ -1855,10 +1820,8 @@ fn bind_set_returning_call(
         unreachable!("the typer keeps the node of a call that returns a set");
     };
     let name = name.as_str().to_string();
-    // The scan takes the arguments out of the expression that stage 2 of
-    // the bind walks. So stage 2 runs for each argument here, as it runs for
-    // each argument of a call in FROM. The main loop compiles each argument
-    // as an expression of its own.
+    // The scan takes the arguments out of the expression, so run stage 2 on each one
+    // here, as for a call in FROM.
     for argument in args.iter_mut() {
         let analyzed = Analyzed {
             inlinable_calls: binding.inlinable_calls,
@@ -2082,8 +2045,7 @@ struct NameBinding<'t, 'p, 'b> {
     /// The last error, as SQLite's pParse->zErrMsg: each sqlite3ErrorMsg
     /// replaces the message before it.
     error: Option<LimboError>,
-    /// The count of the [ast::Typed::InlinableCall] nodes that the bind
-    /// wrote, for stage 2 ([inline_calls]).
+    /// The number of [ast::Typed::InlinableCall] nodes, for stage 2 ([inline_calls]).
     inlinable_calls: usize,
     /// In a typed dialect, the SQL functions whose bodies are being bound, innermost last.
     inlined_functions: Vec<ast::FunctionId>,
@@ -2590,7 +2552,6 @@ fn bind_node(
     Ok(WalkControl::Continue)
 }
 
-/// Lets the dialect check the type of a declared parameter.
 fn check_declared_parameter_type(
     parameter: &ast::Parameter,
     resolver: &Resolver<'_>,
@@ -2804,8 +2765,7 @@ fn bind_id(
     }
 }
 
-/// Whether `name` is the name of a table of the query, except the tables
-/// `excluded`, or of a query around it.
+/// Whether `name` names a table of the query or of an enclosing query, except `excluded`.
 fn names_a_table(tables: &TableReferences, name: &str, excluded: &[TableInternalId]) -> bool {
     tables
         .joined_tables()
@@ -3025,8 +2985,8 @@ fn bind_doubly_qualified(
         }
     }
     if !resolved_as_db_table_col {
-        // db.table.column failed. table.column.field names a field, and no
-        // column has fields.
+        // db.table.column failed. table.column.field would name a field, and no column
+        // has fields.
         let normalized_tbl_name = normalize_ident(resolver.schema().ident_rules(), &db_name_str);
         let normalized_col = normalize_ident(resolver.schema().ident_rules(), &tbl_name_str);
         let field_name = normalize_ident(resolver.schema().ident_rules(), &col_name_str);
@@ -3164,8 +3124,7 @@ fn function_call_error(
     ) {
         return Some(error);
     }
-    // The array, struct and union functions are refused before the generic
-    // arity check below.
+    // Refuse the removed array, struct and union functions before the arity check.
     if matches!(expr, Expr::FunctionCall { .. }) {
         if let Err(error) = refuse_removed_function_call(name.as_str(), resolver) {
             return Some(error);
@@ -4723,9 +4682,7 @@ pub(super) fn extract_string_literal(expr: &ast::Expr) -> crate::Result<String> 
     }
 }
 
-/// Refuses a call of a function of arrays, records or structs, which were
-/// removed from SQLite mode, at bind time, before the call reaches the code
-/// that would run it.
+/// Refuses a call of the array, record and struct functions that SQLite mode removed.
 fn refuse_removed_function_call(name: &str, resolver: &Resolver<'_>) -> Result<()> {
     // The key borrows the name when the name is already in its key form.
     let normalized = resolver.schema().ident_rules().key(name);

@@ -229,10 +229,8 @@ impl VirtualTable {
         columns.try_reserve_exact(definitions.len())?;
         for definition in definitions {
             // The room is reserved, so the push does not allocate.
-            // The declared type of a column of a virtual table is a type
-            // that is built in, so no search order is needed. The engine cannot
-            // check the rows that a module gives, so a PRIMARY KEY in the
-            // declaration makes no column NOT NULL.
+            // Virtual table column types are built in, so no search order is needed. The
+            // engine cannot check module rows, so PRIMARY KEY makes no column NOT NULL.
             let typing = crate::schema::ColumnTyping {
                 typer,
                 search_order: &[],
@@ -268,8 +266,7 @@ impl VirtualTable {
                 column.set_hidden(hidden);
                 column
             } else {
-                // SQLite reads the affinity from the declared type with
-                // HIDDEN in it.
+                // SQLite reads the affinity from the declared type with HIDDEN in it.
                 Column::from_definition(definition, FromDefinitionFlags::empty(), typing)?
             };
             // The module gives each rowid, so no virtual table column is a rowid alias.
@@ -288,9 +285,8 @@ impl VirtualTable {
         Ok(columns)
     }
 
-    /// Opens a cursor. `times` gives the start times of the statement that
-    /// opens it. Only the cursor of a call in FROM reads them, so that a
-    /// function there sees the same `now()` as the rest of the statement.
+    /// Opens a cursor. `times` are the statement's start times, so that `now()` in a
+    /// function in FROM matches the rest of the statement.
     pub fn open(
         &self,
         conn: Arc<Connection>,
@@ -410,8 +406,8 @@ enum VirtualTableCursorInner {
     Pragma(Box<PragmaVirtualTableCursor>),
     External(crate::ext::ExtensionCursor),
     Internal(Arc<RwLock<dyn InternalVirtualTableCursor>>),
-    /// A call of a function in FROM. Its code can wait for IO, so its
-    /// cursor is not an [InternalVirtualTableCursor], which cannot.
+    /// A function in FROM. Its code can wait for IO, which an
+    /// [InternalVirtualTableCursor] cannot.
     Function(Box<FunctionScanCursor>),
 }
 
@@ -528,10 +524,8 @@ impl VirtualTableCursor {
 
     /// Starts a scan with the values of `arg_registers` as the arguments.
     ///
-    /// An internal cursor and the cursor of a function in FROM read their
-    /// arguments only during the call, so the values move out of their
-    /// registers into a vector that this cursor keeps, and they move back
-    /// after the call, also after an error or when the call waits for IO. The
+    /// Internal and function cursors read their arguments only during the call, so the
+    /// values move out of their registers and back after it, even on error or IO. The
     /// registers must get their values back, because a constant argument,
     /// such as the path of `json_each(doc, '$.a')`, is loaded once for each
     /// statement. Pragma and extension cursors keep their arguments, so they
@@ -899,16 +893,12 @@ pub(crate) struct FunctionScan {
 struct FunctionScanCursor {
     scan: Arc<FunctionScan>,
     conn: Arc<Connection>,
-    /// The start times of the statement that opened the cursor. A cursor
-    /// lives for one run of its statement.
+    /// The start times of the statement that opened the cursor.
     times: crate::dialect::StatementTimes,
-    /// The rows that are left. A cursor must be Sync, and the rows are
-    /// read only through `&mut self`, so the lock is never contended.
+    /// The remaining rows. The lock is never contended. It only makes the cursor Sync.
     rows: Option<std::sync::Mutex<crate::dialect::SetRows>>,
-    /// The rows wait for IO. The statement enters the instruction of the
-    /// cursor again after the IO, and the cursor then asks the same rows
-    /// again: a filter does not start a new scan. A reset of the statement
-    /// drops the cursor, so a wait does not stay for the next run.
+    /// The rows wait for IO. After the IO, the next filter call continues the same scan.
+    /// A statement reset drops the cursor.
     waits: bool,
     row: Vec<Value>,
     /// The current row number, from 1.
@@ -932,9 +922,8 @@ impl FunctionScanCursor {
         }
     }
 
-    /// Starts a new scan with `args`, and goes to its first row. Returns
-    /// whether the scan has one. When the rows wait for IO, the next call
-    /// goes on with the same scan.
+    /// Starts a scan with `args` and goes to its first row. Returns whether there is one.
+    /// After an IO wait, the next call continues the same scan.
     fn filter(&mut self, args: &[Value]) -> IOResultOr<bool> {
         if self.waits {
             return self.next();
@@ -967,7 +956,7 @@ impl FunctionScanCursor {
         self.next()
     }
 
-    /// Goes to the next row. Returns whether the scan has one.
+    /// Goes to the next row. Returns whether there is one.
     fn next(&mut self) -> IOResultOr<bool> {
         self.waits = false;
         let Some(rows) = self.rows.as_mut() else {
@@ -1163,9 +1152,8 @@ mod tests {
         }
     }
 
-    /// The code of a function in FROM that waits for IO one time before
-    /// each of its rows. A row has the argument of the call and the number
-    /// of the row.
+    /// A function in FROM that waits for IO before each row. A row is the argument and
+    /// the row number.
     #[derive(Debug)]
     struct WaitingCode {
         calls: std::sync::atomic::AtomicUsize,
@@ -1245,14 +1233,14 @@ mod tests {
         for round in 1..=2 {
             let argument = Value::from_i64(10 * round);
             let mut registers = [Register::Value(argument.clone())];
-            // The rows wait before the first row. The registers have their
-            // values again, so the instruction can run again.
+            // The rows wait before the first row. The registers get their values back, so
+            // the instruction can run again.
             assert!(matches!(
                 cursor.filter(0, None, &mut registers).unwrap(),
                 IOResult::IO(_)
             ));
             assert_eq!(registers[0].get_value(), &argument);
-            // The filter that runs again goes on with the same call.
+            // Running the filter again continues the same call.
             assert!(matches!(
                 cursor.filter(0, None, &mut registers).unwrap(),
                 IOResult::Done(true)

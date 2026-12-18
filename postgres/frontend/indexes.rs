@@ -20,9 +20,8 @@
 //! engine keeps the expressions and the predicate of an index in the SQL of
 //! the index, and changes that SQL when a column gets a new name. So the
 //! stored form here only names the index: `{"indexprs":<oid>}` and
-//! `{"indpred":<oid>}`. `pg_get_expr` reads the form and prints the
-//! expressions or the predicate that the index has now
-//! (`crate::catalog::index_expression_text`).
+//! `{"indpred":<oid>}`. `pg_get_expr` reads it and prints what the index
+//! has now (`crate::catalog::index_expression_text`).
 
 use serde::{Deserialize, Serialize};
 use turso_core::schema::Schema;
@@ -76,12 +75,11 @@ pub(crate) struct NewIndexColumn {
     pub(crate) position: Option<usize>,
     pub(crate) descending: bool,
     pub(crate) nulls_first: bool,
-    /// The type and the collation of the key, None for an expression.
+    /// None for an expression.
     pub(crate) key_type: Option<KeyType>,
 }
 
-/// The pg_type oid and the pg_collation oid of a key column of an index:
-/// those of its column in the table (atttypid and attcollation).
+/// A key column's type and collation oids: those of its table column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct KeyType {
     type_oid: u32,
@@ -89,7 +87,6 @@ pub(crate) struct KeyType {
 }
 
 impl KeyType {
-    /// The key type of the table column `column`.
     pub(crate) fn of_column(column: &turso_core::schema::Column) -> KeyType {
         let ty = column
             .value_type()
@@ -112,7 +109,7 @@ pub(crate) enum StoredExpression {
 }
 
 impl StoredExpression {
-    /// The form that the text `stored` is, None when it is not one.
+    /// None when `stored` is not this form.
     pub(crate) fn parse(stored: &str) -> Option<StoredExpression> {
         serde_json::from_str(stored).ok()
     }
@@ -213,10 +210,8 @@ pub(crate) fn emit_new_index(
                 row.column(INDCLASS_COLUMN),
             );
         }
-        // FIXME(pg-typer-contract): the engine gives no type to an
-        // expression of an index, so the collation and the operator class
-        // of its key are not known. A read of these cells fails with 0A000
-        // until the engine types the expressions of an index.
+        // FIXME(pg-typer-contract): the engine does not type index expressions, so their
+        // collation and opclass are unknown. Reading these cells fails with 0A000.
         None => {
             for column in [INDCOLLATION_COLUMN, INDCLASS_COLUMN] {
                 let Value::Blob(value) = crate::catalog_columns::unsupported_cell(
@@ -298,10 +293,8 @@ pub(crate) fn indkey(positions: impl Iterator<Item = Option<usize>>) -> Vec<i64>
 
 /// Emits `value`, the stored value of an `int2vector` or an `oidvector`,
 /// into the register `dest`.
-/// The collation and the default btree operator class of each key column
-/// of `index` (`ResolveOpClass` of `indexcmds.c`), or None when a key is
-/// an expression. Fails with 42704 when the type of a key has no default
-/// btree operator class, as CREATE INDEX does in PostgreSQL.
+/// Each key column's collation and default btree opclass (`ResolveOpClass`).
+/// None when a key is an expression. Fails with 42704 when a type has no default opclass.
 fn key_classes(schema: &Schema, index: &NewIndex) -> Result<Option<(Vec<i64>, Vec<i64>)>> {
     let state = crate::schema_state::schema_state(schema)
         .expect("a database with pg_index has the schema state of the frontend");
@@ -325,10 +318,8 @@ fn emit_vector(program: &mut ProgramBuilder, value: String, dest: usize) {
     program.emit_insn(Insn::String8 { value, dest });
 }
 
-/// The text of an `int2vector` or an `oidvector` with the numbers `values`,
-/// as PostgreSQL prints it. The stored table of a catalog holds each value
-/// as a built-in row holds it, and a built-in row holds a vector as its
-/// text.
+/// An `int2vector` or `oidvector` as PostgreSQL prints it. Stored catalog rows
+/// keep vectors as text, like the built-in rows.
 fn vector_text(values: &[i64]) -> String {
     values
         .iter()

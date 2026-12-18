@@ -50,16 +50,9 @@ fn texts(conn: &Connection, sql: &str) -> Vec<String> {
         .collect()
 }
 
-/// Runs `sql`, which creates a foreign key from a date column to a timestamp
-/// or timestamptz key, or the other way. Returns false when tursopg refuses
-/// the key with 0A000, which it does now: the test that calls this is then a
-/// gap test, and the rest of it is the answer of PostgreSQL 18.7, which runs
-/// when the refusal goes.
-///
-/// FIXME(pg-catalog): PostgreSQL compares such a key with the cross-type
-/// btree operator that pg_constraint.conpfeqop holds, such as
-/// =(date,timestamp). tursopg seeks the index of the parent key only with
-/// values of the parent key type, so it refuses the key.
+/// Runs `sql`, a date to timestamp(tz) foreign key or the reverse. Returns false when
+/// tursopg refuses it with 0A000. The caller then skips PostgreSQL 18.7's answer.
+/// FIXME(pg-catalog): needs the cross-type `=` of conpfeqop to seek the parent index.
 fn create_cross_type_key(conn: &Connection, sql: &str) -> bool {
     match conn.execute(sql) {
         Ok(_) => true,
@@ -862,10 +855,8 @@ fn set_default_to_the_removed_parent_key_violates_the_key(db: TempDatabase) {
     );
 }
 
-/// PostgreSQL compares a text key with a name key with `=(text, name)` or
-/// `=(name, text)` of the btree family text_ops. A name and a text have the
-/// same stored form, and under a C collation the comparison function of the
-/// two types compares the bytes, as the engine does.
+/// A text key and a name key compare with text_ops. They have the same stored form, and
+/// under C collation the comparison compares bytes, as the engine does.
 #[turso_macros::test]
 fn name_child_row_finds_its_text_parent_row(db: TempDatabase) {
     // GIVEN: text parent keys and a name child key.
@@ -907,8 +898,7 @@ fn cascades_from_a_name_parent_row_reach_its_text_child_rows(db: TempDatabase) {
     conn.execute("UPDATE p SET k = 'c' WHERE k = 'b'").unwrap();
     let error = conn.execute("INSERT INTO c VALUES ('zz')").unwrap_err();
 
-    // THEN: the child row of the deleted row is gone, and the other has
-    // the new key.
+    // THEN: the deleted row's child is gone, and the other child has the new key.
     assert_eq!(texts(&conn, "SELECT k FROM c"), ["c"]);
     assert_eq!(error.sqlstate, "23503");
 }

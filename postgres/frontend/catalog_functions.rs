@@ -1,6 +1,5 @@
-//! What the statements of the frontend and the catalog tables share to read
-//! the catalogs: the name of a role, of a type and of a relation, as the
-//! functions of PostgreSQL that read a catalog give them.
+//! Catalog lookups that statements and catalog tables share: names of roles,
+//! types and relations.
 
 use crate::functions::FixedSession;
 use crate::typing::Oid;
@@ -17,13 +16,10 @@ use crate::environment::input_function_call;
 use crate::error::sqlstate_error;
 use crate::roles::{connection_roles, RoleCatalog};
 
-/// pg_proc row `oidin`.
 const OIDIN: Oid = 1798;
-/// pg_proc row `regclassin`.
 const REGCLASSIN: Oid = 2218;
 
-/// The name of the role that `keyword` stands for. CURRENT_USER, CURRENT_ROLE
-/// and USER are the same role in PostgreSQL.
+/// CURRENT_USER, CURRENT_ROLE and USER are the same role in PostgreSQL.
 pub(crate) fn role_keyword_name(conn: &Connection, keyword: RoleKeyword) -> Result<String> {
     let role = match keyword {
         RoleKeyword::CurrentUser | RoleKeyword::CurrentRole | RoleKeyword::User => {
@@ -34,8 +30,7 @@ pub(crate) fn role_keyword_name(conn: &Connection, keyword: RoleKeyword) -> Resu
     role_name_in(&connection_roles(conn), role)
 }
 
-/// The role of a connection is normally in the catalog, but it may have been
-/// dropped by another connection since the connection was opened.
+/// Fails when another connection dropped the role.
 pub(crate) fn role_name_in(roles: &RoleCatalog, role: RoleId) -> Result<String> {
     match postgres_roles(roles).find(|found| found.id == role) {
         Some(role) => Ok(role.name),
@@ -47,8 +42,7 @@ pub(crate) fn role_name_in(roles: &RoleCatalog, role: RoleId) -> Result<String> 
     }
 }
 
-/// Whether the search path finds the relation with this oid by its name
-/// alone (`pg_table_is_visible`). None when no relation has this oid.
+/// `pg_table_is_visible`. None when no relation has this oid.
 pub(crate) fn table_is_visible(conn: &Connection, oid: i64) -> Option<bool> {
     let schema = conn.current_schema();
     let catalog = crate::classes::class_catalog(&schema)?;
@@ -65,8 +59,7 @@ pub(crate) fn table_is_visible(conn: &Connection, oid: i64) -> Option<bool> {
         if namespace == relation.relnamespace {
             return Some(true);
         }
-        // Any earlier relation with the same SQL name hides this one, even
-        // when the earlier relation has a different kind.
+        // An earlier relation of the same name hides this one, even of another kind.
         if catalog.name_is_taken(namespace, &relation.relname) {
             return Some(false);
         }
@@ -74,7 +67,6 @@ pub(crate) fn table_is_visible(conn: &Connection, oid: i64) -> Option<bool> {
     Some(false)
 }
 
-/// What the text of a regclass says.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RegClassInput {
     Oid(i64),
@@ -84,9 +76,8 @@ pub(crate) enum RegClassInput {
     },
 }
 
-/// Reads `text` as PostgreSQL's `regclassin` does: digits only are an oid,
-/// and anything else is a relation name with an optional schema, where an
-/// unquoted part is lowercase and a quoted part keeps its case.
+/// Port of `regclassin`: digits are an oid, anything else is a possibly
+/// qualified relation name.
 pub(crate) fn parse_regclass(text: &str) -> Result<RegClassInput> {
     if text == "-" {
         return Ok(RegClassInput::Oid(0));
@@ -97,8 +88,6 @@ pub(crate) fn parse_regclass(text: &str) -> Result<RegClassInput> {
             other => unreachable!("oidin gives an integer, not {other:?}"),
         };
     }
-    // The identifiers of a dotted name, as PostgreSQL's
-    // SplitIdentifierString reads them.
     let mut parts = match turso_pg_parser::split_identifier_string(text, '.') {
         Some(names) if !names.is_empty() => names,
         _ => {
@@ -134,27 +123,21 @@ pub(crate) fn parse_regclass(text: &str) -> Result<RegClassInput> {
     }
 }
 
-/// The oid of the relation that `text`, a regclass constant of a statement,
-/// names. It is `regclassin` with the lookups of the session, which the
-/// typer of the statement also uses for a constant that it reads
-/// ([`crate::catalog_session::CatalogSession`]): the search path of the
-/// session, and USAGE of the current role on a schema that `text` names.
+/// `regclassin` for a regclass constant, with the session's search_path and USAGE checks.
 pub(crate) fn regclass_oid_of_text(conn: &Connection, text: &str) -> Result<i64> {
     let session = crate::runtime::ConnectionSession::of(conn)?;
     let oid = input_function_call(&session, REGCLASSIN, text, 0, -1)?;
     Ok(oid.as_int().expect("regclassin gives an oid"))
 }
 
-/// The oid of the type that the text of a regtype names: digits are an oid,
-/// and anything else is the name of a type, as a cast names it.
+/// Digits are an oid. Anything else is a type name, as in a cast.
 pub(crate) fn regtype_oid_of_text(conn: &Connection, text: &str) -> Result<i64> {
     let trimmed = text.trim();
     if !trimmed.is_empty() && trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
         let oid = input_function_call(&FixedSession::default(), OIDIN, trimmed, 0, -1)?;
         return Ok(oid.as_int().expect("oidin gives an integer"));
     }
-    // parseTypeString of PostgreSQL also parses the name as the type of a
-    // cast.
+    // Like `parseTypeString`, parse the name as a cast's type.
     let statement = format!("SELECT NULL::{text}");
     let parsed = turso_pg_parser::parse(&statement).map_err(crate::error::sql_parse_error)?;
     let statement = turso_pg_parser::translator::PostgreSQLTranslator::new()
@@ -183,7 +166,7 @@ pub(crate) fn regtype_oid_of_text(conn: &Connection, text: &str) -> Result<i64> 
             None,
         )
     })?;
-    // The name can be a type of a user, which the schema state has.
+    // The name can be a user type, which only the schema state has.
     let schema = conn.current_schema();
     let ty = crate::sql_functions::schema_typer(&schema)
         .typer()

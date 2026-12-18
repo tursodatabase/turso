@@ -342,9 +342,8 @@ fn emit_if_table_has_rows(
 
 /// Validate NOT NULL and CHECK constraints for a new or altered column by
 /// scanning each existing row, computing virtual generated columns as needed.
-/// `computed_for_each_row` is true when the statement gave the column of each
-/// row its value, so that a NULL is a violation of the NOT NULL constraint
-/// of the column.
+/// - `computed_for_each_row`: the statement computed the column for each row, so NULL
+///   is a NOT NULL violation.
 #[expect(clippy::too_many_arguments)]
 fn emit_column_constraints_validation(
     program: &mut ProgramBuilder,
@@ -931,8 +930,7 @@ pub(super) fn translate_alter_table(
                     vec![usage],
                 ));
             }
-            // The dialect takes the column out of the stored text that it
-            // wrote.
+            // The dialect removes the column from its own stored text.
             let stored_change = TableChange::Alter {
                 statement: input,
                 names: stored_names,
@@ -987,8 +985,7 @@ pub(super) fn translate_alter_table(
             });
         }
         ast::AlterTableBody::AddColumn(col_def) => {
-            // The stored text gets the schema of each function that the
-            // DEFAULT or a CHECK of the column calls.
+            // The stored text qualifies each function that the DEFAULT or a CHECK calls.
             resolver.typing.keep_written_calls();
             let is_generated = col_def
                 .constraints
@@ -1006,8 +1003,8 @@ pub(super) fn translate_alter_table(
             if is_generated {
                 for c in &col_def.constraints {
                     if let ast::ColumnConstraint::Default(_) = &c.constraint {
-                        // FIXME(pg-engine-errors): 42601 by the default rule;
-                        // a typed Refusal replaces it.
+                        // FIXME(pg-engine-errors): 42601 by the default rule. A typed Refusal
+                        // replaces it.
                         return Err(LimboError::ParseError(format!(
                             "generated column \"{}\" cannot have a DEFAULT value",
                             col_def.col_name
@@ -1107,13 +1104,9 @@ pub(super) fn translate_alter_table(
                     .dialect()
                     .add_column_computes_default_for_existing_rows()
                 {
-                    // FIXME(pg-table-rewrite): PostgreSQL computes the stored
-                    // column for each row that the table has (ATRewriteTable
-                    // of tablecmds.c). The rewrite of the rows here copies
-                    // the old values and does not compute generated columns.
-                    // A rewrite that computes them, with the conversion and
-                    // the constraints of the column, would replace this
-                    // refusal.
+                    // FIXME(pg-table-rewrite): PostgreSQL computes the stored column for
+                    // each existing row. This rewrite only copies old values. A rewrite
+                    // that computes generated columns would replace this refusal.
                     emit_if_table_has_rows(program, &original_btree, database_id, |program| {
                         program.emit_insn(Insn::NotSupported {
                             message: "ADD COLUMN of a stored generated column on a table \
@@ -1147,13 +1140,9 @@ pub(super) fn translate_alter_table(
                     .default
                     .as_ref()
                     .is_some_and(|default| !add_column_leaves_default_unstored(default));
-                // FIXME(pg-attmissingval): a row that is older than the
-                // column has no value for it. The engine gives such a row the
-                // literal of the DEFAULT clause, by its own rules. A dialect
-                // that types has no typed value for the row to read there:
-                // PostgreSQL keeps one in pg_attribute.attmissingval. Until a
-                // column holds such a value, each row gets the typed default,
-                // which reads the same and costs a rewrite of the table.
+                // FIXME(pg-attmissingval): older rows have no value for the new column, and
+                // a typed dialect has no typed value for them (PostgreSQL's attmissingval).
+                // So each row gets the typed default, which costs a table rewrite.
                 let typed_default = column.default.is_some() && column.value_type().is_some();
                 let rewrites_rows = connection
                     .dialect()
@@ -1165,17 +1154,15 @@ pub(super) fn translate_alter_table(
                             .to_string(),
                     ));
                 }
-                // PostgreSQL gives the rows that exist a NULL converted to
-                // the domain of a column with no DEFAULT, so that the
-                // constraints of the domain run on it (ATExecAddColumn).
+                // As PostgreSQL: existing rows get NULL cast to the column's domain, so the
+                // domain constraints run.
                 let domain_without_default = column.default.is_none()
                     && matches!(
                         resolver.typing.null_of_column(&column, resolver)?,
                         Some(ast::Expr::Typed(typed))
                             if matches!(*typed, ast::Typed::CoerceToDomain { .. })
                     );
-                // A NOT NULL column with no default is checked on the NULL
-                // that each row gets, as PostgreSQL does (ATRewriteTable).
+                // As PostgreSQL: a NOT NULL column without default is checked on that NULL.
                 computes_default_for_existing_rows = rewrites_rows
                     && (has_non_constant_default
                         || typed_default
@@ -1238,8 +1225,7 @@ pub(super) fn translate_alter_table(
             }
 
             if computes_default_for_existing_rows {
-                // A constraint that a row breaks is a constraint that a row
-                // of the table had before the statement.
+                // A broken constraint is one that existing rows break.
                 program.flags.set_checks_existing_rows(true);
             }
             emit_column_constraints_validation(
@@ -1253,8 +1239,8 @@ pub(super) fn translate_alter_table(
                 computes_default_for_existing_rows,
             )?;
 
-            // The dialect puts the column of the statement into the stored
-            // text that it wrote. The binds above chose each function.
+            // The dialect adds the column to its own stored text. The binds above chose
+            // each function.
             let statement = statement_with_call_schemas(input, resolver)?;
             let stored_change = TableChange::Alter {
                 statement: &statement,
@@ -1263,10 +1249,8 @@ pub(super) fn translate_alter_table(
             if let Some(read) =
                 rewrite_stored_sql(&mut btree, resolver, database_id, &stored_change)?
             {
-                // The schema gets the DEFAULT as a load of the new text
-                // reads it: with the schema of each function that the
-                // statement wrote without one. Then the schema binds the
-                // same expression now and after the next load.
+                // Use the DEFAULT as a reload of the new text reads it, so that the schema
+                // binds the same expression now and after a reload.
                 let read_default = read
                     .columns()
                     .last()
@@ -1274,11 +1258,8 @@ pub(super) fn translate_alter_table(
                     .default
                     .clone();
                 column.default.clone_from(&read_default);
-                // The instruction carries the column with no bound DEFAULT,
-                // so the schema binds the DEFAULT as a load binds it, and
-                // the statement fails when a load cannot bind it. The bind
-                // of the statement found each name with the search path of
-                // the session, which a load does not have.
+                // Leave the DEFAULT unbound, so the schema binds it as a load does, without
+                // the session's search path. The statement fails if that bind fails.
                 column.default_bound = None;
                 btree
                     .columns_mut()
@@ -1452,8 +1433,7 @@ pub(super) fn translate_alter_table(
             match body {
                 ast::AlterTableBody::AlterColumn { old, new } => {
                     if btree.dialect_sql.is_some() {
-                        // The dialect holds the stored text of the table and
-                        // has no change that gives a column a new definition.
+                        // The dialect owns the stored text and cannot redefine a column.
                         return Err(LimboError::NotSupported(
                             "ALTER COLUMN of a table that the dialect stores in its own syntax"
                                 .to_string(),
@@ -2007,11 +1987,8 @@ pub(super) fn translate_alter_table(
     Ok(())
 }
 
-/// Changes the stored text of `btree` as `change` says. When the dialect
-/// wrote the text, this also reads the new text as a later open reads it,
-/// with the state of the dialect that the schema has, and gives the table
-/// of that read. Text that an open cannot read fails the statement before a
-/// row stores it.
+/// Applies `change` to the stored text of `btree`. For dialect text, also parses the
+/// new text as a reopen would, and fails the statement if that fails.
 fn rewrite_stored_sql(
     btree: &mut BTreeTable,
     resolver: &Resolver,
@@ -2054,7 +2031,7 @@ fn translate_add_constraint(
 ) -> Result<()> {
     program.flags.set_checks_existing_rows(true);
     let database_id = namespace.database_id;
-    // The stored text gets the schema of each function that a CHECK calls.
+    // The stored text qualifies each function that a CHECK calls.
     resolver.typing.keep_written_calls();
     let mut automatic_index = None;
     let mut automatic_index_data = None;
@@ -2950,8 +2927,8 @@ fn strict_column_type_changed(old: &Column, new: &Column) -> bool {
         StrictType::named(&new.ty_str),
     ) {
         (Some(old_type), Some(new_type)) => old_type != new_type,
-        // Rewriting re-checks every row, so a name that isn't a STRICT
-        // type never skips the check.
+        // Rewriting re-checks every row, so a name that is not a STRICT type never skips
+        // the check.
         (None, _) | (_, None) => true,
     }
 }
@@ -3098,8 +3075,8 @@ fn emit_rewrite_table_rows(
 
 /// Convert the stored value of the altered column the same way INSERT
 /// converts a new value: check it
-/// against the new type, encode it when the new type is an array of the
-/// engine, and check the encoded value against the storage type.
+/// against the new type, encode it when the new type is an engine array, and check the
+/// encoded value against the storage type.
 fn emit_strict_column_conversion(
     program: &mut ProgramBuilder,
     resolver: &Resolver,

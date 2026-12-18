@@ -196,8 +196,8 @@ pub(super) fn translate_create_index(
     let Some(table) = table else {
         // The index's target table always lives in the index's own database,
         // so SQLite qualifies the missing table with that database name.
-        // FIXME(pg-engine-errors): 42P01 here also for a sequence or view;
-        // a Refusal (42809) replaces it.
+        // FIXME(pg-engine-errors): 42P01 here also for a sequence or view. A Refusal
+        // (42809) replaces it.
         crate::bail_parse_error!("no such table: {}.{}", db_name, original_tbl_name.as_str());
     };
     let Some(tbl) = table.btree() else {
@@ -210,8 +210,7 @@ pub(super) fn translate_create_index(
     // indexed terms. The terms are not checked when a nested statement such as
     // VACUUM replays the stored schema, so databases where older Turso versions
     // stored an index with a qualified column keep working.
-    // The typer chooses the function of each call in the binds below, and
-    // the stored text of the index keeps that choice.
+    // The stored index text keeps the typer's function choices from the binds below.
     resolver.typing.keep_written_calls();
     let bind = |expr: &Expr, kind: SelfReference| {
         let mut expr = expr.clone();
@@ -370,9 +369,7 @@ pub(super) fn translate_create_index(
         });
     }
 
-    // A load of the schema reads the text of an expression with the search
-    // path of no session, so the text names each function of a user with
-    // its schema.
+    // A schema load has no search path, so the text qualifies each user function.
     let input = statement_with_call_schemas(input, resolver)?;
     resolver.catalog.dialect.catalog().emit(
         program,
@@ -444,7 +441,7 @@ pub(crate) fn check_typed_index_key(
         return Ok(());
     };
     let context = crate::translate::expr_context::ExprContext::over_schema_table(table, resolver);
-    // A key with no type of a dialect is in the order of the engine's rules.
+    // An untyped key uses the engine's order.
     let Some(ty) = context.dialect_type(bound)? else {
         return Ok(());
     };
@@ -485,10 +482,8 @@ pub(super) fn check_index_key_column_type(
     mvcc: bool,
 ) -> crate::Result<()> {
     if column.value_type().is_none() {
-        // The engine orders the key of such a column by its stored values.
-        // Only a table of the engine has such a column in a database of a
-        // dialect that types, and no statement of the dialect can name one
-        // as the table of an index or of a constraint.
+        // The engine orders such a key by stored value. In a typed dialect only SQLite
+        // tables have such columns, and no dialect statement can index them.
         resolver
             .typing
             .assert_untyped("a typed statement makes index keys only on typed columns");
@@ -1314,8 +1309,8 @@ pub(crate) fn expression_type(
 /// Given the example: `col1 COLLATE NOCASE` / Expr::Collation(Expr::Id(col1), CollationSeq)
 /// returns (Some(CollationSeq), Expr::Id(col1))
 ///
-/// The dialect checks the COLLATE first (`checks`), because the name is read
-/// here as the name of a collation of the engine.
+/// The dialect checks the COLLATE first (`checks`), because the name is read as an
+/// engine collation.
 fn extract_collation<'a>(
     expr: &'a Expr,
     resolver: Option<&CatalogContext>,

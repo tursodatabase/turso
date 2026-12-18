@@ -1,16 +1,8 @@
-//! The lookups in the catalog that a port asks of its session
-//! ([Session::parse_type_string], [Session::range_var_get_relid] and the
-//! others): the functions of `namespace.c`, `lsyscache.c` and
-//! `parse_type.c` that regclass, regtype, regproc and their relatives call.
+//! The catalog lookups that the ports of regclass, regtype, regproc and their
+//! relatives ask of their [Session].
 //!
-//! [CatalogSession] answers them from the catalog rows of one schema
-//! version ([PgCatalog]) and one search path. The session of a connection
-//! ([crate::runtime::ConnectionSession]) gives it the search path of the
-//! session ([crate::typer::session_search_path]). The typer of a statement
-//! gives it the search path of the statement, for a constant such as
-//! `'t'::regclass`, which PostgreSQL reads while it types the statement.
-//! A name is found by the searches of the typer (types and functions) and
-//! by [CatalogSession::relname_get_relid] (relations).
+//! [CatalogSession] answers them from one schema version ([PgCatalog]) and one
+//! search_path: the session's, or the statement's for a constant like `'t'::regclass`.
 
 use std::sync::Arc;
 
@@ -35,29 +27,22 @@ use crate::namespace::acl::UsageCheck;
 use crate::namespace::namespace_of_oid;
 use crate::type_catalog::{pg_namespace_oid, PgCatalog};
 
-/// `InvalidOid`.
 const INVALID_OID: Oid = 0;
 
-/// The catalog lookups of [Session] over the rows of a [PgCatalog] and a
-/// search path. Its settings and its clock are those of a new session
-/// ([FixedSession]): the session of a connection writes its own.
+/// [Session] catalog lookups over a [PgCatalog] and a search_path. Settings and
+/// clock are those of a new session ([FixedSession]).
 pub(crate) struct CatalogSession {
     settings: FixedSession,
     catalog: PgCatalog,
-    /// The typer of `catalog` with the search path of the lookups. Its
-    /// environment reads type modifiers only, which read no catalog.
+    /// Typer with the lookups' search_path. Used only for type modifiers.
     typer: Typer,
-    /// The name of the current database, None when the caller does not
-    /// know it.
+    /// None when the caller does not know the current database.
     database: Option<String>,
-    /// Whose USAGE a name with a schema needs.
+    /// Whose USAGE a qualified name needs.
     usage: UsageCheck,
 }
 
 impl CatalogSession {
-    /// The lookups of the rows of `catalog` through the search path
-    /// `path`, in the database `database`. A name with a schema needs the
-    /// USAGE of `usage`.
     pub(crate) fn new(
         catalog: PgCatalog,
         path: SearchPath,
@@ -74,15 +59,10 @@ impl CatalogSession {
         }
     }
 
-    /// The typer of a statement: a typer of the rows of `catalog` with the
-    /// search path `path`, whose environment reads a constant with the
-    /// lookups of a [CatalogSession] through the same path. A name with a
-    /// schema needs the USAGE of the role that the engine gives the
-    /// statement in `usage_role`.
-    // FIXME(pg-typer-contract): a statement does not know the name of its
-    // database, so a constant that names a database (`'db.s.t'::regclass`)
-    // is refused. A typer that gets the database of the statement replaces
-    // the None here.
+    /// A statement's typer. It reads constants such as `'t'::regclass` with a
+    /// [CatalogSession] on the same search_path.
+    // FIXME(pg-typer-contract): the statement does not know its database, so a
+    // constant that names one (`'db.s.t'::regclass`) is refused.
     pub(crate) fn statement_typer(
         catalog: &PgCatalog,
         path: SearchPath,
@@ -98,9 +78,7 @@ impl CatalogSession {
         self.typer.search_path()
     }
 
-    /// The check of `DeconstructQualifiedName` for a name with the database
-    /// `catalog`: it must be the current database. `names` is the whole
-    /// name, for the message.
+    /// Fails unless `catalog` is the current database. `names` is for the message.
     fn check_database(&self, catalog: &str, names: &str) -> Result<()> {
         match &self.database {
             Some(database) if database == catalog => Ok(()),
@@ -115,9 +93,8 @@ impl CatalogSession {
         }
     }
 
-    /// The schema `nspname`: `LookupExplicitNamespace` (and
-    /// `get_namespace_oid`), which the role of the lookups must have USAGE
-    /// on. With `missing_ok`, None when no schema has the name.
+    /// Port of `LookupExplicitNamespace`. Checks USAGE. With `missing_ok`, None
+    /// when no schema has the name.
     fn explicit_namespace(&self, nspname: &str, missing_ok: bool) -> Result<Option<Oid>> {
         let oid = match self.catalog.namespace_by_name(nspname) {
             Some(oid) => oid,
@@ -138,8 +115,6 @@ impl CatalogSession {
         Ok(Some(oid))
     }
 
-    /// The relation `relname` of the schema `namespace`
-    /// (`get_relname_relid`), or None.
     fn get_relname_relid(&self, relname: &str, namespace: Oid) -> Option<Oid> {
         let class = self
             .catalog
@@ -147,16 +122,13 @@ impl CatalogSession {
             .get_by_relname(namespace_of_oid(namespace), relname);
         let oid = match class {
             Some(class) => class.oid,
-            // A catalog that pg_class does not list has its oid of
-            // PostgreSQL.
+            // A catalog that pg_class does not list keeps its PostgreSQL oid.
             None if namespace == PG_CATALOG_NAMESPACE => catalog_oid_by_name(relname)?,
             None => return None,
         };
         Some(Oid::try_from(oid).expect("the oid of a relation is an oid"))
     }
 
-    /// `RelnameGetRelid`: the first relation `relname` of the search path,
-    /// or `InvalidOid`.
     fn relname_get_relid(&self, relname: &str) -> Oid {
         self.path()
             .schemas()
@@ -165,7 +137,6 @@ impl CatalogSession {
             .unwrap_or(INVALID_OID)
     }
 
-    /// The name and the schema of the relation `relid`, or None.
     fn relation(&self, relid: Oid) -> Option<(String, Oid)> {
         match self.catalog.classes().get_by_oid(i64::from(relid)) {
             Some(class) => Some((class.relname.clone(), pg_namespace_oid(class.relnamespace))),
@@ -174,8 +145,6 @@ impl CatalogSession {
         }
     }
 
-    /// The schema and the name of a list of one, two or three names
-    /// (`DeconstructQualifiedName`).
     fn deconstruct_qualified_name<'a>(
         &self,
         names: &'a [String],
@@ -232,8 +201,8 @@ impl Session for CatalogSession {
             [] => None,
             [first] => Some(ast::TypeSize::MaxSize(modifier(first))),
             [first, second] => Some(ast::TypeSize::TypeSize(modifier(first), modifier(second))),
-            // FIXME(pg-type-name): typenameTypeMod passes any number of
-            // modifiers to the typmodin function. `ast::Type` holds two.
+            // FIXME(pg-type-name): typenameTypeMod passes any number of modifiers.
+            // `ast::Type` holds two.
             _ => {
                 return Err(ereport(
                     ERRCODE_FEATURE_NOT_SUPPORTED,
@@ -298,8 +267,6 @@ impl Session for CatalogSession {
             .map_or(INVALID_OID, |(_, namespace)| namespace))
     }
 
-    /// The kind of a relation of the schema, or of a catalog, as pg_class
-    /// gives it.
     fn get_rel_relkind(&self, relid: Oid) -> Result<Option<char>> {
         let kind = match self.catalog.classes().get_by_oid(i64::from(relid)) {
             Some(class) => Some(class.relkind),
@@ -314,38 +281,30 @@ impl Session for CatalogSession {
         }))
     }
 
-    /// Each row of pg_class has relispartition false: the translator
-    /// refuses `PARTITION OF` and `PARTITION BY`, so no relation is a
-    /// partition.
+    /// Always false: partitions are refused.
     fn get_rel_relispartition(&self, relid: Oid) -> Result<bool> {
         self.get_rel_relkind(relid)?
             .ok_or_else(|| cache_lookup_failed("relation", relid))?;
         Ok(false)
     }
 
-    /// Each row of pg_class has relpersistence `p`: the translator refuses
-    /// a temporary and an unlogged relation, and each catalog of
-    /// PostgreSQL is permanent.
+    /// Always `p`: temporary and unlogged relations are refused.
     fn get_rel_persistence(&self, relid: Oid) -> Result<char> {
         self.get_rel_relkind(relid)?
             .ok_or_else(|| cache_lookup_failed("relation", relid))?;
         Ok('p')
     }
 
-    /// pg_statistic_ext has no rows: the translator refuses CREATE
-    /// STATISTICS.
+    /// Always false: CREATE STATISTICS is refused.
     fn statistics_object_exists(&self, _statextid: Oid) -> Result<bool> {
         Ok(false)
     }
 
-    /// pg_trigger has no rows: the translator refuses CREATE TRIGGER, and
-    /// tursopg checks a foreign key with no trigger.
+    /// Always false: CREATE TRIGGER is refused, and foreign keys use no triggers.
     fn trigger_exists(&self, _trigid: Oid) -> Result<bool> {
         Ok(false)
     }
 
-    /// `RelationIsVisible`: the relation is in a schema of the search path,
-    /// and no relation of the same name in an earlier schema hides it.
     fn relation_is_visible(&self, relid: Oid) -> Result<bool> {
         let (relname, namespace) = self
             .relation(relid)
@@ -399,9 +358,6 @@ impl Session for CatalogSession {
             .collect())
     }
 
-    /// `FunctionIsVisible`: the function is in a schema of the search path,
-    /// and no function with the same name and arguments in an earlier
-    /// schema hides it.
     fn function_is_visible(&self, funcid: Oid) -> Result<bool> {
         let procform = self
             .catalog
@@ -453,9 +409,8 @@ impl Session for CatalogSession {
         };
         let mut description =
             crate::functions::ProcDescription::of_row(&row, self.catalog.aggregate(funcid));
-        // FIXME(pg-sql-functions): the pg_proc row of a function of a user
-        // has no names of its arguments for the typer (user_proc_row), so
-        // they come from the definition. A row that has them replaces this.
+        // FIXME(pg-sql-functions): a user function's pg_proc row has no argument
+        // names, so they come from the definition.
         if let Some(function) = self.catalog.sql_function(funcid) {
             let parameters = &function.definition.parameters;
             if parameters.iter().any(|parameter| parameter.name.is_some()) {
@@ -477,19 +432,9 @@ impl Session for CatalogSession {
     }
 
     fn get_role_oid(&self, rolname: &str, missing_ok: bool) -> Result<Oid> {
-        // FIXME(pg-predefined-roles): PostgreSQL's pg_authid has 16
-        // predefined roles as rows of the catalog data (oids 3373 to 6392,
-        // for example pg_monitor and pg_read_all_stats). Of these, tursopg
-        // finds only pg_database_owner, next to the bootstrap superuser and
-        // the roles that CREATE ROLE stored. So an access control list that
-        // names another predefined role, such as the proacl
-        // `pg_read_all_stats=X/postgres` of pg_ls_waldir in pg_proc, fails
-        // here with 42704. Adding
-        // the rows is not enough: membership of a predefined role gives
-        // privileges (pg_read_all_data reads every table, pg_write_all_data
-        // writes it, pg_maintain maintains it), which the privilege checks
-        // do not implement. The rows of PG_AUTHID of turso_pg_catalog, with
-        // privilege checks that know these roles, replace this lookup.
+        // FIXME(pg-predefined-roles): only pg_database_owner of PostgreSQL's predefined
+        // roles exists. An ACL that names another one fails with 42704. Adding the rows
+        // also needs privilege checks that know these roles.
         match role_oid_by_name(self.catalog.roles(), rolname) {
             Some(oid) => Ok(Oid::try_from(oid).expect("the oid of a role is an oid")),
             None if missing_ok => Ok(INVALID_OID),
@@ -505,9 +450,8 @@ impl Session for CatalogSession {
     }
 }
 
-/// PostgreSQL's `elog(ERROR, "cache lookup failed for ...")` for an oid
-/// that no row of the catalog `what` has: an oid that a user passes, or
-/// an object that another transaction dropped.
+/// PostgreSQL's "cache lookup failed" error, for an oid that a user passed or
+/// that another transaction dropped.
 fn cache_lookup_failed(what: &str, oid: Oid) -> turso_core::LimboError {
     ereport(
         ERRCODE_INTERNAL_ERROR,

@@ -8,8 +8,7 @@ const WORKER_STACK: usize = 2 << 20;
 /// each level adds two levels of expression.
 const DEEPEST_ARITHMETIC: usize = 49;
 
-/// The deepest `1+(1+(...))` that the protobuf decoder of pg_query reads.
-/// PostgreSQL parses deeper sums; tursopg refuses them with 0A000.
+/// The deepest `1+(1+(...))` that pg_query's protobuf decoder reads. Deeper gives 0A000.
 const DEEPEST_DECODED_ARITHMETIC: usize = 46;
 
 /// The translator of the PostgreSQL parse tree recurses one time for each

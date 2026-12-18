@@ -18,8 +18,7 @@ use crate::type_ordering::TypeOrdering;
 use crate::vdbe::affinity::Affinity;
 use crate::{Result, SymbolTable};
 
-/// The type of an expression, as the rules of SQLite and the arrays of the
-/// engine know it.
+/// The type of an expression under SQLite's rules and engine arrays.
 #[derive(Debug, Clone)]
 pub enum ExprType {
     /// An array. `element` is never itself an array: `integer[][]` is an array of
@@ -51,8 +50,8 @@ pub enum BuiltinType {
     Integer,
     Real,
     /// A decimal number written in the statement, such as `0.5` or `1e3`. SQLite
-    /// stores it as a REAL. It is apart from `Real` so that the common type of
-    /// a decimal and an integer stays a decimal, see [`common_type`].
+    /// stores it as a REAL. It is separate from `Real` so that a decimal mixed with an
+    /// integer stays a decimal, see [`common_type`].
     Decimal,
     /// A number that may be an integer or a real.
     Numeric,
@@ -401,8 +400,7 @@ pub(crate) fn type_of_for_tests(expr: &ast::Expr, typer: &ExprTyper) -> ExprType
 }
 
 /// The type of a register that stands for a column (see
-/// `Resolver::register_columns`). Such a register holds the stored form of
-/// the column, so its type is the type the column is stored as.
+/// `Resolver::register_columns`). The register holds the column's stored form.
 fn register_column_type(expr: &ast::Expr, env: &TypeEnv) -> Option<ExprType> {
     let ast::Expr::Register { register, .. } = expr else {
         return None;
@@ -576,8 +574,8 @@ pub fn cast_type(type_name: &ast::Type) -> ExprType {
     ExprType::array(scalar, type_name.array_dimensions)
 }
 
-/// The type an operand has for SQLite's own arithmetic. A decimal written in
-/// the statement is a REAL to SQLite, and a condition is an INTEGER.
+/// The type an operand has for SQLite's arithmetic: a written decimal is REAL, and a
+/// condition is INTEGER.
 fn sqlite_operand_type(ty: ExprType) -> ExprType {
     match &ty {
         ExprType::Builtin(BuiltinType::Decimal) => ExprType::Builtin(BuiltinType::Real),
@@ -646,7 +644,7 @@ pub fn first_and_third_arguments(
 
 /// The type of a value that comes from one of several expressions, such as the
 /// branches of a CASE or the arguments of COALESCE, under SQLite's rules. A
-/// dialect that types gives the common type in its typer.
+/// typed dialect's typer gives the common type itself.
 ///
 /// NULLs don't count. An array wins over anything else, as main has always decoded
 /// such a value as an array. Two arrays give an array of the common type of

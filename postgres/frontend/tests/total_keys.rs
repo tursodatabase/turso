@@ -1,5 +1,4 @@
-//! The keys of an index whose type only a comparison function orders, in a
-//! database file that is closed and opened again.
+//! Index keys that only a comparison function can order, across a close and reopen.
 
 use turso_core::Value;
 use turso_pg::{Connection, DatabaseOpts, OpenFlags};
@@ -35,10 +34,8 @@ fn integers(conn: &Connection, sql: &str) -> Vec<i64> {
         .collect()
 }
 
-/// A numeric key and a float8 key keep the order and the equality of their
-/// comparison functions when the database is opened again. The test runs no
-/// checkpoint of its own. The last open reads keys that two earlier opens
-/// wrote.
+/// numeric and float8 keys keep their order and equality after a reopen. No explicit
+/// checkpoint. The last open reads keys that two earlier opens wrote.
 #[test]
 fn keys_of_a_comparison_function_survive_a_reopen() {
     let dir = tempfile::tempdir().unwrap();

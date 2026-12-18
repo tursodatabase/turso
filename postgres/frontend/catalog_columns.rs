@@ -1,11 +1,6 @@
-//! The PostgreSQL types of the columns of the catalog tables that the
-//! frontend serves, and the stored form of their values.
-//!
-//! A catalog of `turso_pg_catalog` names the type of each column
-//! ([CatalogTable::COLUMN_TYPES]). The code that makes the rows of a catalog
-//! writes each value as PostgreSQL prints it, and the input function of the
-//! type of the column (pg_type.typinput) gives the stored form, as it does
-//! for a constant of a statement.
+//! The PostgreSQL types of the catalog columns, and the stored form of their
+//! values. Catalog code writes each value as PostgreSQL prints it. The column
+//! type's input function turns it into the stored form, as for a constant.
 
 use std::sync::Arc;
 
@@ -22,10 +17,8 @@ use crate::environment::input_function_call;
 use crate::runtime::ConnectionSession;
 use crate::typer::PgTyper;
 
-/// The `CREATE TABLE` statement of a virtual table with the columns of
-/// `sql`, which names a catalog table or a system view of PostgreSQL. A
-/// column gets the type that PostgreSQL has for it, whatever type `sql`
-/// writes. The system column `tableoid` is hidden.
+/// `CREATE TABLE` for a virtual table with the columns of the catalog or system
+/// view `sql`. Each column gets its PostgreSQL type. `tableoid` is hidden.
 pub(crate) fn typed_schema(sql: &str) -> String {
     let (name, columns) = split_create_table(sql);
     let catalog = catalog_columns(name);
@@ -35,7 +28,6 @@ pub(crate) fn typed_schema(sql: &str) -> String {
         .map(|column| {
             let mut words = column.split_whitespace();
             let column_name = words.next().expect("a column has a name");
-            // The type that `sql` writes.
             words.next().expect("a column has a type");
             let hidden = words.any(|word| word == "HIDDEN");
             let ty = if column_name == "tableoid" && hidden {
@@ -63,9 +55,7 @@ pub(crate) fn typed_schema(sql: &str) -> String {
     format!("CREATE TABLE {name} ({})", columns.join(", "))
 }
 
-/// The `CREATE TABLE` statement of the virtual table of the catalog `name`
-/// of PostgreSQL: its columns with their types, and the hidden system
-/// column `tableoid`.
+/// `CREATE TABLE` for the virtual table of catalog `name`, with a hidden `tableoid`.
 pub(crate) fn catalog_schema(name: &str) -> String {
     let columns =
         catalog_columns(name).unwrap_or_else(|| panic!("{name} is not a catalog of PostgreSQL"));
@@ -79,12 +69,9 @@ pub(crate) fn catalog_schema(name: &str) -> String {
     format!("CREATE TABLE {name} ({})", list.join(", "))
 }
 
-/// The `CREATE TABLE` statement of the table of the engine that holds the
-/// rows that statements wrote to the catalog `C`. The statements of the
-/// frontend that read and write it are statements of the engine, which has
-/// no types of PostgreSQL. A column thus holds a value as a built-in row of
-/// the catalog holds it (see [BuiltinRows::row]): an integer, a real or a
-/// text. The constraints of each column are those of `C::CREATE_SQL`.
+/// `CREATE TABLE` for the SQLite table that holds the rows that statements wrote
+/// to `C`. SQLite has no PostgreSQL types, so values are stored as in the built-in
+/// rows ([BuiltinRows::row]): integer, real or text.
 pub(crate) fn stored_table_sql<C: CatalogTable>() -> String {
     let (name, columns) = split_create_table(C::CREATE_SQL);
     let columns: Vec<String> = columns
@@ -93,7 +80,6 @@ pub(crate) fn stored_table_sql<C: CatalogTable>() -> String {
         .map(|(column, ty)| {
             let mut words = column.split_whitespace();
             let column_name = words.next().expect("a column has a name");
-            // The type that the generator wrote.
             words.next().expect("a column has a type");
             let constraints: Vec<&str> = words.collect();
             let held = match *ty {
@@ -111,11 +97,8 @@ pub(crate) fn stored_table_sql<C: CatalogTable>() -> String {
     format!("CREATE TABLE {name} ({}) STRICT", columns.join(", "))
 }
 
-/// The values of the type that `postgres.bki` names `ty`, as the lowest and
-/// the highest integer, when a built-in row holds a value of the type as an
-/// integer: a number, a boolean as 0 or 1, and the oid of an object for an
-/// oid and for a type that names an object by its oid. `None` when a row
-/// holds the value as a real or as a text.
+/// The integer range of `ty` when a built-in row stores it as an integer
+/// (numbers, booleans and oids). None when it is stored as real or text.
 fn integer_range(ty: &str) -> Option<(i64, i64)> {
     let unsigned32 = (0, i64::from(u32::MAX));
     match ty {
@@ -129,8 +112,7 @@ fn integer_range(ty: &str) -> Option<(i64, i64)> {
     }
 }
 
-/// Whether `ty` is a type whose value is the oid of an object, which the
-/// type prints as the name of the object.
+/// Whether `ty` is an oid type that prints as the object's name (`regclass` and so on).
 fn is_reg_type(ty: &str) -> bool {
     matches!(
         ty,
@@ -148,22 +130,19 @@ fn is_reg_type(ty: &str) -> bool {
     )
 }
 
-/// The cell of a row of a catalog for a value that tursopg cannot give.
-/// `what` names the value. A read of the cell fails with SQLSTATE 0A000,
-/// and a statement that does not read the cell is not affected. The code of
-/// a catalog writes no bytes as a value, so bytes mark the cell.
+/// A cell that tursopg cannot fill. Reading it fails with 0A000, and a statement
+/// that does not read it works. Catalog code never writes a blob, so a blob marks it.
 pub(crate) fn unsupported_cell(what: &str) -> Value {
     Value::from_slice(what.as_bytes()).expect(turso_core::alloc::ALLOC_ERR_MSG)
 }
 
-/// The columns of the `CREATE TABLE` statement `schema` of a virtual table
-/// that are not hidden, with the types that the typer of the dialect gives.
+/// The visible columns of a virtual table's `CREATE TABLE`, typed by the typer.
 pub(crate) fn typed_columns(schema: &str) -> Vec<Column> {
     let typer = PgTyper::of_no_database();
     visible_definitions(schema)
         .iter()
         .map(|definition| {
-            // A column of a catalog has a type of pg_catalog.
+            // Catalog columns have pg_catalog types, so no USAGE check is needed.
             let usage_role = turso_core::UsageRole::none();
             // The engine does not check the rows of a virtual table.
             let typing = ColumnTyping {
@@ -183,8 +162,6 @@ pub(crate) fn typed_columns(schema: &str) -> Vec<Column> {
         .collect()
 }
 
-/// The definitions of the columns of the `CREATE TABLE` statement `schema`
-/// of a virtual table that are not hidden.
 fn visible_definitions(schema: &str) -> Vec<ast::ColumnDefinition> {
     let Ok(Some(ast::Cmd::Stmt(ast::Stmt::CreateTable {
         body: ast::CreateTableBody::ColumnsAndConstraints { columns, .. },
@@ -196,7 +173,7 @@ fn visible_definitions(schema: &str) -> Vec<ast::ColumnDefinition> {
     columns
         .into_iter()
         .filter(|column| {
-            // The engine reads HIDDEN as a word of the type name.
+            // The SQLite parser reads HIDDEN as part of the type name.
             !column.col_type.as_ref().is_some_and(|ty| {
                 ty.name
                     .split(' ')
@@ -206,10 +183,8 @@ fn visible_definitions(schema: &str) -> Vec<ast::ColumnDefinition> {
         .collect()
 }
 
-/// The type that `postgres.bki` names `bki`, as the schema of a virtual
-/// table names it: `_oid` is `oid[]`. The parser of the engine reads that
-/// schema, and the typer finds a type by its name in pg_type, so `char` is
-/// the type `"char"` and not `character`.
+/// The type name for a virtual table schema: `_oid` becomes `oid[]`, and `char`
+/// becomes `"char"`, because the typer looks names up in pg_type.
 fn type_name(bki: &str) -> String {
     match bki.strip_prefix('_') {
         Some(element) => format!("{element}[]"),
@@ -217,8 +192,7 @@ fn type_name(bki: &str) -> String {
     }
 }
 
-/// The name of the table and the text of each column of the `CREATE TABLE`
-/// statement `sql`, which has no table constraints.
+/// The table name and the column texts of `sql`, which has no table constraints.
 fn split_create_table(sql: &str) -> (&str, Vec<&str>) {
     let rest = sql
         .trim_start()
@@ -237,18 +211,11 @@ fn split_create_table(sql: &str) -> (&str, Vec<&str>) {
     (name, columns)
 }
 
-/// The names and the types of the columns of the system view of PostgreSQL
-/// that the frontend serves as the table `name`, in the order of the view.
-/// A type is written as `postgres.bki` names it. None for a name of no
-/// system view.
-// FIXME(pg-views): PostgreSQL defines each of these relations as a view in
-// `system_views.sql` or `information_schema.sql`, and the query of the view
-// gives each column its type. tursopg cannot run those files, so the types
-// are written here as PostgreSQL 18 reports them in pg_attribute.
-// FIXME(pg-information-schema): a column of information_schema has a domain
-// as its type (sql_identifier, character_data, cardinal_number, yes_or_no).
-// tursopg has no domains, so the column has the base type of the domain,
-// and `yes_or_no` loses its length of 3.
+/// The columns of system view `name`, with `postgres.bki` type names.
+// FIXME(pg-views): tursopg cannot run `system_views.sql`, so the types are copied
+// from PostgreSQL 18's pg_attribute.
+// FIXME(pg-information-schema): tursopg has no domains, so information_schema
+// columns have the domain's base type, and `yes_or_no` loses its length of 3.
 fn view_columns(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
     Some(match name {
         "pg_information_schema_columns" => &[
@@ -418,7 +385,6 @@ fn view_columns(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
     })
 }
 
-/// The names and the types of the columns of a catalog of PostgreSQL.
 struct CatalogColumns {
     names: Vec<&'static str>,
     types: &'static [&'static str],
@@ -444,8 +410,7 @@ impl CatalogColumns {
     }
 }
 
-/// The columns of the catalog `name` of PostgreSQL. None for a name of no
-/// catalog, such as a system view.
+/// None when `name` is not a catalog, for example a system view.
 fn catalog_columns(name: &str) -> Option<CatalogColumns> {
     use turso_pg_catalog::*;
     macro_rules! catalogs {
@@ -524,29 +489,22 @@ fn catalog_columns(name: &str) -> Option<CatalogColumns> {
     None
 }
 
-/// The oid of the type `oid` in pg_type.
 const OIDOID: Oid = 26;
-/// The oid of the type `text` in pg_type.
 const TEXTOID: Oid = 25;
-/// The oid of the type `pg_node_tree` in pg_type.
 const PG_NODE_TREEOID: Oid = 194;
 
-/// How the value of one column gets its stored form: the input function of
-/// the type of the column and the type that the function gets
-/// (getTypeInputInfo).
+/// How one column's value gets its stored form: the type's input function and
+/// its type argument (getTypeInputInfo).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ColumnInput {
     input: Oid,
     ioparam: Oid,
-    /// The values of the type when the stored form is an integer (see
-    /// [integer_range]).
+    /// Set when the stored form is an integer (see [integer_range]).
     integer: Option<(i64, i64)>,
 }
 
 impl ColumnInput {
-    /// The input of each column of the `CREATE TABLE` statement `schema` of
-    /// a virtual table that is not hidden. Each column names a type of
-    /// pg_type.
+    /// The input of each visible column of a virtual table's `CREATE TABLE`.
     pub(crate) fn of_schema(schema: &str) -> Vec<Self> {
         let typer = PgTyper::of_no_database().typer();
         visible_definitions(schema)
@@ -563,9 +521,8 @@ impl ColumnInput {
                 let row = PgType::by_oid(ty.ty.id.0).expect("a column type is a pg_type row");
                 let integer = integer_range(row.typname);
                 if is_reg_type(row.typname) {
-                    // The code of a catalog writes the oid of the object,
-                    // which is what the type stores, and not the name that
-                    // the input function of the type reads.
+                    // Catalog code writes the oid, which is the stored form, not the name that the
+                    // input function reads.
                     let oid = PgType::by_oid(OIDOID).expect("pg_type has oid");
                     return Self {
                         input: oid.typinput,
@@ -574,9 +531,7 @@ impl ColumnInput {
                     };
                 }
                 if row.oid == PG_NODE_TREEOID {
-                    // pg_node_tree has no input function, and its stored
-                    // form is that of text. The code of a catalog writes
-                    // the text of the expression.
+                    // pg_node_tree has no input function. Its stored form is text.
                     let text = PgType::by_oid(TEXTOID).expect("pg_type has text");
                     return Self {
                         input: text.typinput,
@@ -597,19 +552,12 @@ impl ColumnInput {
             .collect()
     }
 
-    /// The stored form of `value`, which the code of a catalog wrote as
-    /// PostgreSQL prints it: a number as itself, a boolean as 0 or 1, and
-    /// every other value as its text. Fails with SQLSTATE 0A000 when the
-    /// input function of the type has no port. The input function reads the
-    /// catalog of the connection `conn`: the text of an aclitem names roles.
+    /// The stored form of a value that catalog code wrote as PostgreSQL prints it.
+    /// Fails with 0A000 when the input function has no port.
     pub(crate) fn stored(self, conn: &Connection, value: &Value) -> Result<Value> {
         match (self.integer, value) {
-            // The input function of the type gives back each integer of
-            // this range unchanged, so the integer is already the stored
-            // form. A catalog read gets each cell of a scan here, and the
-            // call of the input function made the scans of the catalogs
-            // several times slower. The input function decides for an
-            // integer outside the range: it fails or gives another value.
+            // The input function returns these integers unchanged. Skipping the call made
+            // catalog scans several times faster.
             (Some((low, high)), Value::Numeric(Numeric::Integer(integer)))
                 if (low..=high).contains(integer) =>
             {
@@ -640,8 +588,7 @@ impl ColumnInput {
     }
 }
 
-/// A catalog of PostgreSQL whose rows are the built-in rows of the binary:
-/// no statement of tursopg writes it.
+/// A catalog whose rows are only the built-in rows. No statement writes it.
 #[derive(Clone)]
 pub(crate) struct BuiltinCatalogTable {
     catalog: &'static BuiltinCatalog,
@@ -720,7 +667,7 @@ pub(crate) struct BuiltinCatalogCursor {
     conn: Arc<Connection>,
     table: BuiltinCatalogTable,
     position: usize,
-    /// The values of the row at `position`, as PostgreSQL prints them.
+    /// The row at `position`, as PostgreSQL prints it.
     row: Vec<Value>,
 }
 
@@ -761,7 +708,7 @@ impl VirtualTableCursor for BuiltinCatalogCursor {
     fn column(&mut self, column: usize) -> IOResultOr<Value> {
         let value = match self.row.get(column) {
             Some(value) => self.table.inputs[column].stored(&self.conn, value)?,
-            // The column after the columns of the catalog is `tableoid`.
+            // The column after the catalog's columns is `tableoid`.
             None if column == self.table.inputs.len() => {
                 Value::from_i64(i64::from(self.table.catalog.oid))
             }
@@ -771,7 +718,7 @@ impl VirtualTableCursor for BuiltinCatalogCursor {
     }
 }
 
-/// The values of a built-in row, as the catalog holds them.
+/// A built-in row's values, as the catalog holds them.
 pub(crate) struct PrintedRow<'a>(pub(crate) &'a mut Vec<Value>);
 
 impl RowSink for PrintedRow<'_> {

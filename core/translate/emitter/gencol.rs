@@ -148,10 +148,8 @@ fn emit_generated_columns(
 }
 
 /// Turns the value of a virtual generated column's expression in `reg` into
-/// the value storing it in the column would store: the record blob of an
-/// array of the engine. Every other column is read in that form, so a virtual
-/// column is read the same way. Only a STRICT table stores arrays of the
-/// engine; elsewhere a type name is just an affinity.
+/// the value that storing it would store: the ArrayEncode blob for an engine array
+/// column. Stored columns are read in that form, so virtual columns match.
 pub(in crate::translate) fn emit_virtual_column_store(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -174,11 +172,8 @@ pub(in crate::translate) fn emit_virtual_column_store(
     )
 }
 
-/// Whether the statement sets a column that stores an array of the engine. ArrayEncode
-/// can make a read of the written row give another value than the SET value: it writes
-/// a record blob. UPDATE and UPSERT compute the generated columns from the SET values
-/// before ArrayEncode, so these can then differ from the values that a read of the row
-/// gives.
+/// Whether the statement sets an engine array column. Generated columns computed from
+/// the SET values before ArrayEncode can then differ from what a read of the row gives.
 pub(in crate::translate) fn sets_engine_array_column(
     table: &BTreeTable,
     set_columns: &ColumnMask,

@@ -171,8 +171,7 @@ pub(crate) enum DefaultTarget<'a> {
     },
 }
 
-/// Evaluates the DEFAULT of a column that stores an array of the engine into
-/// `target` and encodes it as the column stores it.
+/// Evaluates the DEFAULT of an engine array column into `target`, encoded as stored.
 pub(crate) fn emit_encoded_default(
     program: &mut ProgramBuilder,
     column: &Column,

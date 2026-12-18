@@ -75,10 +75,8 @@ fn test_pg_create_domain_not_null(db: TempDatabase) {
 fn test_pg_create_domain_default(db: TempDatabase) {
     let conn = db.connect_postgres();
 
-    // A known gap: PostgreSQL makes the domain, and `INSERT INTO t (val)
-    // VALUES (DEFAULT)` into a column of it stores 42. tursopg does not
-    // give a column the DEFAULT of its domain yet, so it refuses the DEFAULT
-    // clause of CREATE DOMAIN.
+    // Known gap: tursopg cannot give a column its domain's DEFAULT yet, so it refuses DEFAULT
+    // in CREATE DOMAIN. PostgreSQL stores 42 for `VALUES (DEFAULT)`.
     let err = conn
         .execute("CREATE DOMAIN d AS integer DEFAULT 42")
         .unwrap_err();
@@ -201,12 +199,11 @@ fn domain_checks_bind_after_reopen_in_mvcc(db: TempDatabase) {
     check_domain_checks_after_reopen(db, true);
 }
 
-/// A domain stores the text of its checks, and each statement binds that
-/// text again. After a reopen, the text must still bind, with the functions
-/// and the types that it names.
+/// Each statement binds a domain's stored check text again, so it must still bind after a
+/// reopen.
 fn check_domain_checks_after_reopen(db: TempDatabase, mvcc: bool) {
-    // GIVEN: domains whose checks call a function of a user, compare with a
-    // label of an enum, and cast to another domain, and a table of them.
+    // GIVEN: domain checks that call a user function, compare with an enum label, and cast to
+    // another domain, and a table of them.
     if mvcc {
         let conn = db.connect_postgres();
         conn.pragma_update("journal_mode", "'mvcc'").unwrap();
@@ -275,8 +272,7 @@ fn alter_table_does_not_store_the_checks_of_a_domain_in_the_table() {
         .unwrap();
     conn.execute("ALTER TABLE t RENAME COLUMN b TO bb").unwrap();
 
-    // THEN: the table stores only its own CHECK, also after the database is
-    // opened again. The CHECK of the domain stays with the domain.
+    // THEN: the table stores only its own CHECK, also after a reopen.
     let expected = [None];
     assert_eq!(stored_check_columns(&conn), expected);
     drop(conn);
@@ -327,8 +323,7 @@ fn add_column_stores_no_check_of_a_domain_in_the_table() {
     conn.execute("INSERT INTO t VALUES (1, 1, 1)").unwrap();
 }
 
-/// The column of each CHECK that the schema keeps for the table `public.t`,
-/// in order. A CHECK of the table itself has no column.
+/// The column of each CHECK of `public.t`, in order. None for a table CHECK.
 fn stored_check_columns(conn: &turso_pg::PgConnection) -> Vec<Option<String>> {
     let schema = conn.inner().current_schema();
     let public = conn.inner().qualifier("public").unwrap().target.id;

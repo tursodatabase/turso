@@ -111,22 +111,19 @@ fn time_zone_that_does_not_exist_is_refused_at_connection() {
     }
 }
 
-/// A refusal reaches the client with the HINT field of the ErrorResponse,
-/// whether the translator or the typer refused the statement.
+/// The client gets the HINT of a refusal from the translator or from the typer.
 #[test]
 fn refusal_hint_reaches_the_client() {
     let server = TestServer::start();
     let mut client = server.connect();
     for (sql, hint) in [
         (
-            // Refused by the translator. FIXME(pg-views): PostgreSQL 18.7
-            // creates the view.
+            // Refused by the translator. FIXME(pg-views): PostgreSQL 18.7 creates the view.
             "CREATE VIEW v AS SELECT 1 AS a",
             "Write the query out where you would use the view.",
         ),
         (
-            // Refused by the typer, after translation, with the SQLSTATE and
-            // the hint of PostgreSQL 18.7 (make_row_comparison_op).
+            // Refused by the typer, with PostgreSQL 18.7's SQLSTATE and hint.
             "SELECT ROW('a', 'b') ~~ ROW('a', 'b')",
             "Row comparison operators must be associated with btree operator families.",
         ),
@@ -228,10 +225,8 @@ fn char_values_are_described_as_char() {
     );
 }
 
-/// A RowDescription gives the type length (pg_type.typlen) and the type
-/// modifier of each column, as PostgreSQL 18.7 sends them: -1 for a column
-/// with no modifier. The answer to a Query message, to Describe of a
-/// statement and to Describe of a portal are the same.
+/// Each RowDescription column has typlen and the type modifier (-1 for none), as in
+/// PostgreSQL 18.7. Query, Describe statement and Describe portal agree.
 #[test]
 fn row_description_has_the_length_and_the_modifier_of_each_column() {
     let server = TestServer::start();
@@ -284,8 +279,7 @@ fn row_description_has_the_length_and_the_modifier_of_each_column() {
     }
 }
 
-/// Describe of a statement that returns no rows gives its parameters and
-/// then NoData, as in PostgreSQL 18.7, also when it has parameters.
+/// Describe of a statement without rows gives its parameters and then NoData.
 #[test]
 fn describe_of_a_statement_without_rows_sends_no_data() {
     let server = TestServer::start();
@@ -514,12 +508,10 @@ fn column_type_oids(client: &mut PgConn, sql: &str) -> Vec<u32> {
     panic!("{sql}: no RowDescription");
 }
 
-/// The type oid, the typlen and the type modifier of a column of a
-/// RowDescription.
+/// The type oid, typlen and type modifier of a RowDescription column.
 type Column = (u32, i16, i32);
 
-/// Reads the messages up to ReadyForQuery, and returns the columns of each
-/// RowDescription.
+/// Reads messages up to ReadyForQuery and returns the columns of each RowDescription.
 fn row_descriptions(client: &mut PgConn) -> Vec<Vec<Column>> {
     let mut descriptions = Vec::new();
     for (tag, body) in messages_up_to_ready(client) {

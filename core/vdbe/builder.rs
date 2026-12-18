@@ -135,9 +135,8 @@ enum DmlColumnRegisters {
     },
 }
 
-/// Which form the registers of a row being written hold. A column that
-/// stores an array of the engine holds either the value the user wrote or the
-/// value ArrayEncode produced.
+/// Which form the registers of a row being written hold. An engine array column holds
+/// either the written value or the ArrayEncode result.
 #[derive(Clone, Debug)]
 pub enum DmlRowForm {
     /// Every column holds the user's value, as before ENCODE in INSERT.
@@ -334,8 +333,7 @@ pub struct ProgramBuilder {
     pub parameters: Parameters,
     pub(crate) result_columns: Vec<ResultSetColumn>,
     /// What `Statement::get_column_type_info` reports for each result column.
-    /// None until the types are worked out: the typer of the statement gave
-    /// each result column a type.
+    /// None when the statement has no typer.
     pub(crate) result_column_types: Option<Vec<Option<crate::statement::ColumnTypeInfo>>>,
     /// The result columns of each SELECT of a compound query, which give the type of each column
     /// together. Empty for a query that is not compound.
