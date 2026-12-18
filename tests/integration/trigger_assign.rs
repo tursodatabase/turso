@@ -7,7 +7,7 @@ use crate::common::{limbo_exec_rows, TempDatabase};
 use std::sync::Arc;
 use turso_core::ast::{self, TypeParam};
 use turso_core::dialect::Dialect;
-use turso_core::schema::{SchemaBuilder, Trigger};
+use turso_core::schema::{SchemaBuilder, SqliteTriggerData, Trigger};
 use turso_core::trigger_body::TriggerBodyBuilder;
 use turso_core::types::{Conversion, Order, Type};
 use turso_core::{Connection, Result, Value};
@@ -48,7 +48,7 @@ impl Dialect for AssignDialect {
         trigger: &Trigger,
         builder: &mut TriggerBodyBuilder<'_>,
     ) -> Result<()> {
-        for command in &trigger.commands {
+        for command in &SqliteTriggerData::of(trigger).commands {
             if let Some((column, value)) = test_assignment(command) {
                 builder.append_new_row_assignment(&column, value.clone())?;
                 continue;

@@ -18,7 +18,8 @@ use turso_core::dialect::{
     OperatorChoice, ResultAliases, ScalarFuncContext, SqliteCatalog, TypeRef, Visibility,
 };
 use turso_core::schema::{
-    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder, Trigger, TypeDef,
+    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder,
+    SqliteTriggerData, Trigger, TypeDef,
 };
 use turso_core::security::{policy::RowPolicy, roles::RoleId};
 use turso_core::trigger_body::TriggerBodyBuilder;
@@ -58,7 +59,7 @@ impl Dialect for SqliteDialect {
         builder: &mut TriggerBodyBuilder<'_>,
     ) -> Result<()> {
         // A SQLite trigger runs its commands in their order.
-        for command in &trigger.commands {
+        for command in &SqliteTriggerData::of(trigger).commands {
             let statement = trigger_cmd_to_stmt(command, builder);
             builder.append_statement(statement)?;
         }
