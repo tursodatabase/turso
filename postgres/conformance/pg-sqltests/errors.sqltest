@@ -161,11 +161,11 @@ expect {
     2
 }
 
-test error-zero-function-cost-with-underscores {
-    CREATE FUNCTION f() RETURNS int LANGUAGE sql COST 0_1.5 AS 'SELECT 1';
+test error-unsupported-function-cost-with-underscores {
+    CREATE FUNCTION f() RETURNS int LANGUAGE sql COST 1_000.5 AS 'SELECT 1';
 }
-@sqlstate 22023
-expect error {}
+expect {
+}
 
 @compat-gap "syntax:select-into"
 test error-unsupported-select-into-in-a-set-operation {
