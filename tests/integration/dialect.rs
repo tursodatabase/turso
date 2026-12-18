@@ -407,7 +407,7 @@ impl DialectTyping for TestDialect {
         assert_eq!(function, TestDialect::MAX);
         FunctionInfo {
             strict: true,
-            volatility: Volatility::Immutable,
+            volatility: FunctionVolatility::Immutable,
             leakproof: false,
         }
     }

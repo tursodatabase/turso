@@ -12,7 +12,7 @@ use super::{
 use crate::alloc::{TursoIteratorExt, TursoVecExt};
 use crate::ast::{self, Expr, SortOrder, SubqueryType, TableInternalId, TriggerEvent};
 use crate::ast::{RefAct, ResolveType};
-use crate::dialect::{ClauseKind, DialectTyper, DialectTyping, Volatility};
+use crate::dialect::{ClauseKind, DialectTyper, DialectTyping, FunctionVolatility};
 use crate::schema::ident::Ident;
 use crate::schema::GeneratedType;
 use crate::translate::plan::{BitSet, ColumnMask, MultiIndexBranchAccess};
@@ -4656,7 +4656,7 @@ impl Optimizable for ast::Expr {
                     .typing()
                     .function(*function)
                     .volatility
-                    != Volatility::Volatile
+                    != FunctionVolatility::Volatile
                     && args.iter().all(|arg| arg.is_constant(resolver))
             }
             // A merged USING column reads table columns, so its value changes from row to row.
