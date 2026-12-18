@@ -52,7 +52,7 @@ use crate::{
     },
     types::SeekOp,
     util::{
-        count_fts_column_args, exprs_are_equivalent, normalize_ident, try_capture_parameters,
+        count_fts_column_args, exprs_are_equivalent, try_capture_parameters,
         try_capture_parameters_column_agnostic,
     },
     vdbe::{
@@ -431,10 +431,7 @@ fn try_match_index_method_pattern(
             if let Some(ast::As::As(alias)) = alias {
                 result_columns.push(ResultSetColumn {
                     expr: (**e).clone(),
-                    alias: Some(normalize_ident(
-                        resolver.schema().ident_rules(),
-                        alias.as_str(),
-                    )),
+                    alias: Some(resolver.schema().ident_rules().key(alias.as_str()).into()),
                     implicit_column_name: None,
                     written_name: None,
                     contains_aggregates: false,

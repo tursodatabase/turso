@@ -1712,6 +1712,12 @@ impl Name {
         self.value.into_string()
     }
 
+    /// Return the string value of the name without a copy. A name of up to
+    /// 24 bytes stays inline.
+    pub fn into_compact_string(self) -> compact_str::CompactString {
+        self.value
+    }
+
     /// Convert value to the string literal (e.g. single-quoted string with escaped single quotes)
     pub fn as_literal(&self) -> String {
         format!("'{}'", self.as_str().replace("'", "''"))

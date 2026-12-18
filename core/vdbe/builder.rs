@@ -1553,7 +1553,7 @@ impl ProgramBuilder {
         let expr = ast::Expr::Id(ast::Name::empty());
         self.result_columns.push(ResultSetColumn {
             expr,
-            alias: Some(col_name),
+            alias: Some(col_name.into()),
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,

@@ -1567,7 +1567,7 @@ fn parenthesized_join_output_columns(
 fn parenthesized_join_result_column(expr: Expr, column_name: &str) -> ResultSetColumn {
     ResultSetColumn {
         expr,
-        alias: Some(column_name.to_string()),
+        alias: Some(column_name.into()),
         implicit_column_name: None,
         written_name: None,
         contains_aggregates: false,

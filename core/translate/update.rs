@@ -880,7 +880,7 @@ fn build_update_from_select(
         result_columns.push(ResultSetColumn {
             contains_aggregates: first_aggregate_without_over_clause(&expr, resolver)?.is_some(),
             expr,
-            alias: Some(format!("__update_from_{idx}")),
+            alias: Some(compact_str::format_compact!("__update_from_{idx}")),
             implicit_column_name: None,
             written_name: None,
             values_type: None,

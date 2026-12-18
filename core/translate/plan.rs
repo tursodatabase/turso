@@ -131,16 +131,16 @@ pub struct ResultSetColumn {
     /// `a + 1` in `SELECT a + 1 FROM t`
     pub expr: ast::Expr,
     /// `col` in `SELECT a AS col FROM t`
-    pub(crate) alias: Option<String>,
+    pub(crate) alias: Option<CompactString>,
     /// Original SQL expression text for display as column name.
     /// Only used when there is no explicit alias and the expression is not
     /// a simple column reference. This preserves the verbatim SQL text
     /// (e.g. "f1+F2") as the column name, matching SQLite behavior.
-    pub(crate) implicit_column_name: Option<String>,
+    pub(crate) implicit_column_name: Option<CompactString>,
     /// The name of a column reference without an alias, as written and
     /// without its table: `X` in `SELECT t.X`, `rowid` in `SELECT rowid`.
     /// It names the column in a FROM subquery or a CTE.
-    pub(crate) written_name: Option<String>,
+    pub(crate) written_name: Option<CompactString>,
     // TODO: encode which aggregates (e.g. index bitmask of plan.aggregates) are present in this column
     pub(crate) contains_aggregates: bool,
     /// The type of this column of a VALUES list, when it is the schema's type
