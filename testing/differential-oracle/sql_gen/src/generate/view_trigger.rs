@@ -20,7 +20,7 @@ use crate::capabilities::Capabilities;
 use crate::context::Context;
 use crate::generate::fk_trigger::row_value;
 use crate::generate::foreign_key::generate_column_value;
-use crate::generate::literal::generate_literal;
+use crate::generate::literal::{generate_integer, generate_literal};
 use crate::generate::stmt::avoids_second_temp_trigger;
 use crate::generate::typed::{stored_literal_table_key, table_literal_key};
 use crate::known_gap::KnownGap;
@@ -824,7 +824,9 @@ fn log_insert<C: Capabilities>(
 
 /// Give a value to each column of `table` that needs one and is not in
 /// `columns`: a NOT NULL column without a default, and a primary key that is
-/// not the rowid.
+/// not the rowid. While the policy avoids
+/// [`KnownGap::MvccAssignsOtherRowids`], the rowid gets one too (see
+/// [`give_the_rowid_a_value`]).
 pub(super) fn add_required_values<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
@@ -845,6 +847,43 @@ pub(super) fn add_required_values<C: Capabilities>(
             let lit = generate_column_value(generator, ctx, table, column);
             columns.push(column.name.clone());
             row.push(Expr::literal(ctx, lit));
+        }
+    }
+    give_the_rowid_a_value(generator, ctx, table, columns, row);
+}
+
+/// While the policy avoids [`KnownGap::MvccAssignsOtherRowids`], gives the
+/// rowid of `table` a value that is never NULL, so that the engine never
+/// chooses the rowid: in MVCC mode, Turso chooses other rowids than SQLite.
+/// A rowid that `columns` does not name gets a generated integer. A value of
+/// the row for it, such as `NEW.id`, can be NULL, so it becomes
+/// `coalesce(value, integer)`.
+fn give_the_rowid_a_value<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+    table: &Table,
+    columns: &mut Vec<String>,
+    row: &mut Vec<Expr>,
+) {
+    let gap = KnownGap::MvccAssignsOtherRowids;
+    let policy = generator.policy();
+    let Some(rowid) = table.rowid_alias() else {
+        return;
+    };
+    if !policy.avoids(gap) {
+        return;
+    }
+    ctx.record_avoided_gap(gap);
+    let integer = generate_integer(ctx, &policy.literal_config);
+    let integer = Expr::literal(ctx, integer);
+    match columns.iter().position(|name| *name == rowid.name) {
+        Some(index) => {
+            let value = row[index].clone();
+            row[index] = Expr::function_call(ctx, "coalesce".to_string(), vec![value, integer]);
+        }
+        None => {
+            columns.push(rowid.name.clone());
+            row.push(integer);
         }
     }
 }
@@ -958,6 +997,42 @@ mod tests {
             // A trigger body names tables without their database.
             assert!(!sql.contains("main.") && !sql.contains("temp."), "{sql}");
         }
+    }
+
+    #[test]
+    fn inserts_of_mvcc_trigger_bodies_give_the_rowid_a_value() {
+        // In MVCC mode Turso chooses other rowids than SQLite, so a body
+        // never lets the engine choose one: the rowid `id` of `t` and `log`
+        // gets an integer, or `coalesce(value, integer)` for a value of the
+        // row that can be NULL.
+        let policy = Policy {
+            mvcc: true,
+            ..Policy::default()
+        };
+        assert!(policy.avoids(KnownGap::MvccAssignsOtherRowids));
+        let mut inserts = 0;
+        for trigger in triggers(schema_with_view(None), policy) {
+            for stmt in &trigger.body {
+                let TriggerStmt::Insert(insert) = stmt else {
+                    continue;
+                };
+                if insert.table == "v" {
+                    continue;
+                }
+                inserts += 1;
+                let index = insert
+                    .columns
+                    .iter()
+                    .position(|column| column == "id")
+                    .unwrap_or_else(|| panic!("no rowid in {insert}"));
+                let value = insert.values[0][index].to_string();
+                assert!(
+                    value.starts_with("coalesce(") || value.parse::<i64>().is_ok(),
+                    "{insert}"
+                );
+            }
+        }
+        assert!(inserts > 50, "{inserts}");
     }
 
     #[test]
