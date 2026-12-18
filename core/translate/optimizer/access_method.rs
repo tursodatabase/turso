@@ -1025,7 +1025,8 @@ impl AccessMethodSearch<'_, '_> {
         // as a range seek. A selective seek keeps its plan.
         // SQLite does not build this temporary index for the right table of a RIGHT or FULL JOIN.
         // The unmatched-row pass must scan the preserved source after the main loop.
-        if rhs_table.indexed.is_none()
+        if best_read != InnerBtreeRead::SelectiveSeek
+            && rhs_table.indexed.is_none()
             && !lhs_mask.is_empty()
             && !keeps_right_rows
             && allow_automatic_index
@@ -1048,7 +1049,9 @@ impl AccessMethodSearch<'_, '_> {
                         !best_access_method.consumed_where_terms.get(where_term_idx)
                     })
                 }),
-                InnerBtreeRead::SelectiveSeek => false,
+                InnerBtreeRead::SelectiveSeek => {
+                    unreachable!("the condition above excludes a selective seek")
+                }
             };
             tracing::debug!(
                 table = rhs_table.table.name(),
