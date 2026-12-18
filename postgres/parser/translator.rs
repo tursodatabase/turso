@@ -2889,7 +2889,7 @@ impl PostgreSQLTranslator {
 
         // Translate WHERE clause
         let where_clause = if let Some(where_node) = &update.where_clause {
-            Some(Box::new(self.translate_expr(where_node)?))
+            Some(Box::new(self.translate_condition(where_node)?))
         } else {
             None
         };
@@ -2949,7 +2949,7 @@ impl PostgreSQLTranslator {
 
         // Translate WHERE clause
         let where_clause = if let Some(where_node) = &delete.where_clause {
-            Some(Box::new(self.translate_expr(where_node)?))
+            Some(Box::new(self.translate_condition(where_node)?))
         } else {
             None
         };
@@ -3030,7 +3030,7 @@ impl PostgreSQLTranslator {
         let result_columns = self.translate_target_list(target_list)?;
 
         let where_clause = if let Some(where_clause) = &select.where_clause {
-            Some(self.translate_expr(where_clause)?)
+            Some(self.translate_condition(where_clause)?)
         } else {
             None
         };
@@ -3254,7 +3254,7 @@ impl PostgreSQLTranslator {
         let result_columns = self.translate_target_list(target_list)?;
 
         let where_clause = if let Some(where_clause) = &select.where_clause {
-            Some(self.translate_expr(where_clause)?)
+            Some(self.translate_condition(where_clause)?)
         } else {
             None
         };
@@ -4241,7 +4241,7 @@ impl PostgreSQLTranslator {
         // Translate join constraint (ON / USING)
         let constraint = if let Some(quals) = &join_expr.quals {
             Some(ast::JoinConstraint::On(Box::new(
-                self.translate_expr(quals)?,
+                self.translate_condition(quals)?,
             )))
         } else if !join_expr.using_clause.is_empty() {
             let names = extract_key_columns(&join_expr.using_clause)?
@@ -4653,7 +4653,7 @@ impl PostgreSQLTranslator {
             .arg
             .as_ref()
             .ok_or_else(|| ParseError::internal_error("BooleanTest missing arg"))?;
-        let expr = self.translate_operand(arg)?;
+        let expr = self.translate_condition_operand(arg)?;
         // Map IS TRUE / IS FALSE / IS NOT TRUE / IS NOT FALSE / IS UNKNOWN / IS NOT UNKNOWN
         match BoolTestType::try_from(bt.booltesttype) {
             Ok(BoolTestType::IsTrue) => Ok(ast::Expr::Binary(
@@ -5861,7 +5861,7 @@ impl PostgreSQLTranslator {
 
         // Translate FILTER clause
         let filter_clause = if let Some(ref filter) = func_call.agg_filter {
-            Some(Box::new(self.translate_expr(filter)?))
+            Some(Box::new(self.translate_condition(filter)?))
         } else {
             None
         };
@@ -6284,7 +6284,12 @@ impl PostgreSQLTranslator {
             match &arg.node {
                 Some(pg_query::protobuf::node::Node::CaseWhen(case_when)) => {
                     let when_expr = if let Some(expr) = &case_when.expr {
-                        Box::new(self.translate_expr(expr)?)
+                        // The WHEN of a CASE with no base is a condition.
+                        Box::new(if base.is_none() {
+                            self.translate_condition(expr)?
+                        } else {
+                            self.translate_expr(expr)?
+                        })
                     } else {
                         return Err(ParseError::internal_error(
                             "CASE WHEN missing condition".to_string(),
@@ -6336,7 +6341,7 @@ impl PostgreSQLTranslator {
             .collect::<Result<Vec<_>, ParseError>>()?;
 
         let having = if let Some(having_node) = having_clause {
-            Some(Box::new(self.translate_expr(having_node)?))
+            Some(Box::new(self.translate_condition(having_node)?))
         } else {
             None
         };
@@ -6806,7 +6811,7 @@ impl PostgreSQLTranslator {
                     ERRCODE_SYNTAX_ERROR,
                 )?;
                 let where_clause = if let Some(wc) = &clause.where_clause {
-                    Some(Box::new(self.translate_expr(wc)?))
+                    Some(Box::new(self.translate_condition(wc)?))
                 } else {
                     None
                 };
@@ -6852,7 +6857,7 @@ impl PostgreSQLTranslator {
                     .collect::<Result<_, _>>()?;
 
                 let where_clause = if let Some(wc) = &infer.where_clause {
-                    Some(Box::new(self.translate_expr(wc)?))
+                    Some(Box::new(self.translate_condition(wc)?))
                 } else {
                     None
                 };
@@ -7088,7 +7093,7 @@ impl PostgreSQLTranslator {
                         "NOT expression must have exactly 1 argument".to_string(),
                     ));
                 }
-                let operand = Box::new(self.translate_operand(&bool_expr.args[0])?);
+                let operand = Box::new(self.translate_condition_operand(&bool_expr.args[0])?);
                 Ok(ast::Expr::Unary(ast::UnaryOperator::Not, operand))
             }
             BoolExprType::AndExpr => {
@@ -7098,9 +7103,9 @@ impl PostgreSQLTranslator {
                     ));
                 }
                 // Combine all arguments into a binary tree with AND
-                let mut result = self.translate_operand(&bool_expr.args[0])?;
+                let mut result = self.translate_condition_operand(&bool_expr.args[0])?;
                 for arg in &bool_expr.args[1..] {
-                    let right = self.translate_operand(arg)?;
+                    let right = self.translate_condition_operand(arg)?;
                     result =
                         ast::Expr::Binary(Box::new(result), ast::Operator::And, Box::new(right));
                 }
@@ -7113,9 +7118,9 @@ impl PostgreSQLTranslator {
                     ));
                 }
                 // Combine all arguments into a binary tree with OR
-                let mut result = self.translate_operand(&bool_expr.args[0])?;
+                let mut result = self.translate_condition_operand(&bool_expr.args[0])?;
                 for arg in &bool_expr.args[1..] {
-                    let right = self.translate_operand(arg)?;
+                    let right = self.translate_condition_operand(arg)?;
                     result =
                         ast::Expr::Binary(Box::new(result), ast::Operator::Or, Box::new(right));
                 }
@@ -7126,6 +7131,24 @@ impl PostgreSQLTranslator {
                 format!("Unsupported BoolExpr type: {:?}", bool_expr.boolop()),
             )),
         }
+    }
+
+    /// An operand of NOT, AND or OR. A parameter there is a boolean, as
+    /// PostgreSQL types a parameter that is tested.
+    fn translate_condition_operand(
+        &self,
+        node: &pg_query::protobuf::Node,
+    ) -> Result<ast::Expr, ParseError> {
+        Ok(parameter_as_boolean(self.translate_operand(node)?))
+    }
+
+    /// The condition of a WHERE, a HAVING or a WHEN. A parameter that is the
+    /// whole condition is a boolean.
+    fn translate_condition(
+        &self,
+        node: &pg_query::protobuf::Node,
+    ) -> Result<ast::Expr, ParseError> {
+        Ok(parameter_as_boolean(self.translate_expr(node)?))
     }
 
     /// PostgreSQL's parse tree has no nodes for parentheses, so an operand that
@@ -10400,6 +10423,23 @@ pub fn is_discard_all(parse_result: &ParseResult) -> bool {
         parse_result.protobuf.nodes().first().map(|node| &node.0),
         Some(NodeRef::DiscardStmt(stmt)) if stmt.target == DiscardMode::DiscardAll as i32
     )
+}
+
+/// FIXME(pg-catalog): PostgreSQL gives a parameter the type of its context. This hand-codes the boolean context of a condition. A typed expression tree replaces it.
+/// `expr` cast to boolean when it is a parameter, which holds the text it was
+/// sent as when the client gave it no type.
+fn parameter_as_boolean(expr: ast::Expr) -> ast::Expr {
+    match expr {
+        parameter @ ast::Expr::Parameter(_) => ast::Expr::Cast {
+            expr: Box::new(parameter),
+            type_name: Some(ast::Type {
+                name: "boolean".to_string(),
+                size: None,
+                array_dimensions: 0,
+            }),
+        },
+        other => other,
+    }
 }
 
 fn check_transaction_options(

@@ -1155,7 +1155,13 @@ pub(super) fn dialect_operand_type(expr: &ast::Expr, ty: ExprType, env: &TypeEnv
         },
         // PostgreSQL resolves a CASE, coalesce or nullif of only NULLs to text.
         ExprType::Null => engine(EngineType::Text),
-        ExprType::Builtin(BuiltinType::Any) => OperandType::Untyped,
+        // Only a parameter takes its type from where it is used. Another value
+        // with the engine's type ANY, such as a scalar subquery or a column of a
+        // table function, has a type that nothing declares.
+        ExprType::Builtin(BuiltinType::Any) => match without_wrappers(expr) {
+            ast::Expr::Parameter(_) => OperandType::Untyped,
+            _ => OperandType::Unnamed,
+        },
         ExprType::Custom { type_def, .. } if type_def.enum_values().is_some() => {
             OperandType::Enum(ast::Type {
                 name: type_def.stored_name().to_string(),

@@ -124,9 +124,15 @@ fn choose_operator_for(op: &str, operands: &[OperandType]) -> Result<OperatorCho
     if has_network(&types) && is_operator_of_inet {
         return network_operator_choice(op, &types);
     }
+    // A parameter holds the text it was sent as, and is read as the type of
+    // the other operand, as a string literal is.
+    // FIXME(pg-catalog): This hand-codes PostgreSQL's rule for an unknown-type parameter next to a typed operand. `choose_list_operator`, `common_type_name`, `parameter_as_the_element` and the translator's `parameter_as_boolean` hand-code the other places, and a typed expression tree replaces all of them.
     let (literal, ty) = match (operands, types.as_slice()) {
         ([OperandType::StringLiteral(literal), _], [_, Some(ty)])
-        | ([_, OperandType::StringLiteral(literal)], [Some(ty), _]) => (literal, ty),
+        | ([_, OperandType::StringLiteral(literal)], [Some(ty), _]) => (Some(literal), ty),
+        ([OperandType::Untyped, _], [_, Some(ty)]) | ([_, OperandType::Untyped], [Some(ty), _]) => {
+            (None, ty)
+        }
         _ => {
             let choice = implicit_cast_choice(op, &types)?;
             return Ok(choice.unwrap_or_else(|| operator_function_choice(op, &types)));
@@ -156,14 +162,26 @@ fn choose_operator_for(op: &str, operands: &[OperandType]) -> Result<OperatorCho
     let Some(row) = OPERATORS.iter().find(takes_two) else {
         return Ok(implicit_cast_choice(op, &types)?.unwrap_or(OperatorChoice::LeftToTheEngine));
     };
-    if is_spelling_left_to_the_engine(literal, ty) {
-        return Ok(OperatorChoice::LeftToTheEngine);
+    if let Some(literal) = literal {
+        if is_spelling_left_to_the_engine(literal, ty) {
+            return Ok(OperatorChoice::LeftToTheEngine);
+        }
+        check_number_literal(literal, ty)?;
     }
-    check_number_literal(literal, ty)?;
+    // The engine reads a string literal as the type of its operand; a
+    // parameter holds the text it was sent as, and is cast.
+    let cast_operands = if literal.is_some() {
+        vec![]
+    } else {
+        operands
+            .iter()
+            .map(|operand| matches!(operand, OperandType::Untyped))
+            .collect()
+    };
     Ok(OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
         operands: vec![ty.cast_to.clone(), ty.cast_to.clone()],
-        cast_operands: vec![],
+        cast_operands,
         function: operator_function(op, &[ty, ty]),
     }))
 }
@@ -1299,7 +1317,13 @@ pub(crate) fn choose_list_operator(
         .iter()
         .map(|operand| casts_to_float(operand.as_ref(), common))
         .collect();
-    let mut left_to_the_engine = literals.is_empty() && !casts_to_float.contains(&true);
+    // A parameter holds the text it was sent as, and is cast to the common
+    // type, as a string literal is read as it.
+    let has_parameter = operands
+        .iter()
+        .any(|operand| matches!(operand, OperandType::Untyped));
+    let mut left_to_the_engine =
+        literals.is_empty() && !casts_to_float.contains(&true) && !has_parameter;
     for literal in literals.iter().filter(|_| is_number) {
         if is_oid_alias(common) {
             continue;
@@ -1319,7 +1343,12 @@ pub(crate) fn choose_list_operator(
         cast_operands: types
             .iter()
             .zip(&casts_to_float)
-            .map(|(operand, to_float)| *to_float || casts_wrapping(operand.as_ref(), common))
+            .zip(operands)
+            .map(|((operand, to_float), written)| {
+                *to_float
+                    || casts_wrapping(operand.as_ref(), common)
+                    || matches!(written, OperandType::Untyped)
+            })
             .collect(),
         function: None,
     })))
@@ -1403,8 +1432,13 @@ pub(crate) fn common_type_name(
     let Some(types) = checked_operand_types(operands) else {
         return Ok(None);
     };
+    let has_parameter = operands
+        .iter()
+        .any(|operand| matches!(operand, OperandType::Untyped));
     if !types.iter().flatten().any(|ty| ty.engine.is_none()) {
-        return Ok(None);
+        return Ok(has_parameter
+            .then(|| number_type_of_engine_inputs(&types))
+            .flatten());
     }
     let oids: Vec<Option<i64>> = types
         .iter()
@@ -1425,9 +1459,12 @@ pub(crate) fn common_type_name(
         }
         Err(_) => return Ok(None),
     };
-    let has_literal = operands
-        .iter()
-        .any(|operand| matches!(operand, OperandType::StringLiteral(_)));
+    // A parameter holds the text it was sent as, so it needs the type as a
+    // string literal does.
+    let has_literal = has_parameter
+        || operands
+            .iter()
+            .any(|operand| matches!(operand, OperandType::StringLiteral(_)));
     let literal_needs_type = has_literal && pg_type_category(chosen) != Some("S");
     if types.iter().flatten().all(|ty| ty.oid == chosen) && !literal_needs_type {
         return Ok(None);
@@ -1449,6 +1486,26 @@ pub(crate) fn common_type_name(
         ));
     }
     Ok(pg_type_name(chosen))
+}
+
+/// FIXME(registered-types): The engine type of a number stands for several PostgreSQL types, so this takes the widest of its kind. A type for each value replaces this.
+/// The number type that a parameter next to numbers of the engine's own types
+/// is cast to: every typed input is an integer, or every one is a real.
+fn number_type_of_engine_inputs(types: &[Option<Checked>]) -> Option<&'static str> {
+    let mut engine_types = types.iter().flatten().map(|ty| ty.engine);
+    let first = engine_types.next()??;
+    if !engine_types.all(|ty| ty == Some(first)) {
+        return None;
+    }
+    let is_scalar = types
+        .iter()
+        .flatten()
+        .all(|ty| ty.cast_to.array_dimensions == 0);
+    match first {
+        EngineType::Integer if is_scalar => Some("int8"),
+        EngineType::Real if is_scalar => Some("float8"),
+        _ => None,
+    }
 }
 
 /// Fails as `select_common_type` does when an input is an enum and another

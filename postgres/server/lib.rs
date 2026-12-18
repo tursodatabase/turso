@@ -1060,26 +1060,13 @@ fn pg_bytes_to_value(
         return read(connection, text).map_err(|error| pg_error(error.into()));
     }
 
-    match *pg_type {
-        // FIXME(pg-catalog): PostgreSQL resolves an unknown-type parameter from its context, as an operand of an operator or a function or as a target column. A typed expression tree replaces this guess.
-        // UNKNOWN: try to infer type from text content (numeric-looking values
-        // should be bound as numbers so comparisons with COUNT/SUM etc. work)
-        Type::UNKNOWN => {
-            if let Ok(i) = text.parse::<i64>() {
-                Ok(Value::from_i64(i))
-            } else if let Ok(f) = text.parse::<f64>() {
-                Ok(Value::from_f64(f))
-            } else if text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("t") {
-                Ok(Value::from_i64(1))
-            } else if text.eq_ignore_ascii_case("false") || text.eq_ignore_ascii_case("f") {
-                Ok(Value::from_i64(0))
-            } else {
-                Ok(Value::from_text(text.to_owned()))
-            }
-        }
-        // TEXT, VARCHAR, and all other types → text
-        _ => Ok(Value::from_text(text.to_owned())),
-    }
+    // A parameter of unknown type, and of a type with no input function here,
+    // keeps its text, as PostgreSQL's unknown type does. The statement casts
+    // it to the type that its place gives it: the column it is written to,
+    // the other operand of an operator, the other values of an IN list, a
+    // CASE or a COALESCE, the argument type of a function, or boolean where
+    // a condition is tested.
+    Ok(Value::from_text(text.to_owned()))
 }
 
 fn encode_value(
@@ -1907,11 +1894,10 @@ mod tests {
         );
     }
 
-    /// Known gap: PostgreSQL stores the text 'true' of an untyped parameter in
-    /// a jsonb column as the JSON value true. tursopg binds it as a boolean,
-    /// which the column stores as the number 1.
+    /// PostgreSQL stores the text 'true' of an untyped parameter in a jsonb
+    /// column as the JSON value true.
     #[test]
-    fn untyped_parameter_true_in_jsonb_is_a_known_gap() {
+    fn untyped_parameter_true_in_jsonb_is_json_true() {
         let conn = memory_connection();
         conn.execute("CREATE TABLE w (j jsonb)").unwrap();
         let mut portal = Portal::<String>::default();
@@ -1926,7 +1912,179 @@ mod tests {
         stmt.run_collect_rows().unwrap();
         let mut stmt = conn.prepare("SELECT j::text FROM w").unwrap();
         let rows = stmt.run_collect_rows().unwrap();
-        assert_eq!(rows, [[Value::from_text("1")]]);
+        assert_eq!(rows, [[Value::from_text("true")]]);
+    }
+
+    /// An untyped parameter keeps its text in a text column, whatever the
+    /// text looks like.
+    #[test]
+    fn untyped_parameter_keeps_its_text_in_a_text_column() {
+        let conn = memory_connection();
+        conn.execute("CREATE TABLE w (id int PRIMARY KEY, s text)")
+            .unwrap();
+        let kept = [
+            "007",
+            "10",
+            "true",
+            "f",
+            "1.50",
+            "1e3",
+            "1e16",
+            "1e-5",
+            "+5",
+            "-0",
+            ".5",
+            "inf",
+            "NaN",
+            "12345678901234567890",
+        ];
+        for (id, text) in kept.iter().enumerate() {
+            let id = id.to_string();
+            let rows = run_with_untyped_parameters(
+                &conn,
+                "INSERT INTO w (id, s) VALUES ($1, $2) RETURNING s",
+                &[&id, text],
+            );
+            assert_eq!(rows, [[Value::from_text(text.to_string())]], "{text}");
+        }
+        let rows =
+            run_with_untyped_parameters(&conn, "SELECT count(*) FROM w WHERE s = $1", &["007"]);
+        assert_eq!(rows, [[Value::from_i64(1)]]);
+        let rows = run_with_untyped_parameters(
+            &conn,
+            "SELECT count(*) FROM w WHERE s IN ($1, $2)",
+            &["007", "true"],
+        );
+        assert_eq!(rows, [[Value::from_i64(2)]]);
+    }
+
+    /// An untyped parameter is read as the type that its place gives it: the
+    /// other operand of an operator, the other values of an IN list, a CASE,
+    /// a COALESCE, a VALUES or a UNION, the element of an array, the argument
+    /// of a function, and boolean where a condition is tested.
+    #[test]
+    fn untyped_parameter_is_read_as_the_type_of_its_place() {
+        let conn = memory_connection();
+        conn.execute("CREATE TABLE w (id int PRIMARY KEY, n int, b boolean, a int[])")
+            .unwrap();
+        conn.execute("INSERT INTO w VALUES (1, 5, true, '{1,10}')")
+            .unwrap();
+        conn.execute("CREATE SEQUENCE sq").unwrap();
+        let integer = |n: i64| vec![vec![Value::from_i64(n)]];
+        let cases: &[(&str, &[&str], i64)] = &[
+            ("SELECT count(*) FROM w WHERE n = $1", &["05"], 1),
+            ("SELECT count(*) FROM w WHERE b = $1", &["true"], 1),
+            ("SELECT count(*) > $1 FROM w", &["00"], 1),
+            ("SELECT $1 + 1", &["02"], 3),
+            ("SELECT n BETWEEN $1 AND $2 FROM w", &["01", "09"], 1),
+            (
+                "SELECT id FROM w ORDER BY id LIMIT $1 OFFSET $2",
+                &["01", "00"],
+                1,
+            ),
+            ("SELECT $1 IN (1, 10)", &["010"], 1),
+            ("SELECT 2 IN ($1, $2)", &["01", "02"], 1),
+            ("SELECT n IN ($1, $2) FROM w", &["05", "9"], 1),
+            ("SELECT coalesce(NULL::int, $1) = 10", &["010"], 1),
+            ("SELECT coalesce(n, $1) = 5 FROM w", &["010"], 1),
+            (
+                "SELECT CASE WHEN false THEN 1 ELSE $1 END = 10",
+                &["010"],
+                1,
+            ),
+            ("SELECT nullif($1, 10) IS NULL", &["010"], 1),
+            ("SELECT greatest(10, $1)", &["007"], 10),
+            ("SELECT least(10, $1)", &["007"], 7),
+            ("SELECT max(x) FROM (VALUES (10), ($1)) v(x)", &["07"], 10),
+            (
+                "SELECT x FROM (SELECT 10 AS x UNION SELECT $1) u ORDER BY x LIMIT 1",
+                &["07"],
+                7,
+            ),
+            ("SELECT $1 = ANY(a) FROM w", &["010"], 1),
+            ("SELECT $1 <> ALL(a) FROM w", &["010"], 0),
+            ("SELECT array_position(a, $1) FROM w", &["010"], 2),
+            ("SELECT array_length(a, $1) FROM w", &["01"], 2),
+            (
+                "SELECT array_length(array_remove(a, $1), 1) FROM w",
+                &["010"],
+                1,
+            ),
+            ("SELECT NOT $1", &["true"], 0),
+            ("SELECT count(*) FROM w WHERE $1", &["true"], 1),
+            ("SELECT count(*) FROM w WHERE b AND $1", &["true"], 1),
+            ("SELECT count(*) FROM w WHERE NOT $1 OR $2", &["t", "f"], 0),
+            ("SELECT count(*) FROM w GROUP BY id HAVING $1", &["true"], 1),
+            ("SELECT CASE WHEN $1 THEN 1 ELSE 2 END", &["true"], 1),
+            ("SELECT CASE WHEN $1 THEN 1 ELSE 2 END", &["false"], 2),
+            ("UPDATE w SET n = n WHERE $1 RETURNING id", &["true"], 1),
+            (
+                "INSERT INTO w (id, n) VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET n = 8 WHERE $1 RETURNING n",
+                &["true"],
+                8,
+            ),
+            ("UPDATE w SET n = 5 WHERE id = 1 RETURNING n", &[], 5),
+            ("SELECT count(*) FROM w JOIN w v ON $1", &["true"], 1),
+            ("SELECT count(*) FILTER (WHERE $1) FROM w", &["true"], 1),
+            ("SELECT $1 IS TRUE", &["true"], 1),
+            ("SELECT $1 IS NOT TRUE", &["true"], 0),
+            ("SELECT $1 IS FALSE", &["f"], 1),
+            ("SELECT round(1.2345, $1) = 1.23", &["2"], 1),
+            ("SELECT trunc(1.2395, $1) = 1.23", &["2"], 1),
+            ("SELECT mod(n, $1) FROM w", &["03"], 2),
+            ("SELECT length(repeat('a', $1))", &["03"], 3),
+            ("SELECT length(substr('abcdef', $1, $2))", &["02", "03"], 3),
+            ("SELECT count(*) FROM generate_series(1, $1)", &["03"], 3),
+            ("SELECT count(*) FROM w WHERE n = ANY($1)", &["{5,6}"], 1),
+            ("SELECT a[$1] FROM w", &["02"], 10),
+            ("SELECT a[1 + $1] FROM w", &["01"], 10),
+            ("SELECT (ARRAY[5, 6, 7])[$1]", &["02"], 6),
+            ("SELECT array_length(a[$1:$2], 1) FROM w", &["01", "02"], 2),
+            ("SELECT (a[$1:$2])[1] FROM w", &["02", "02"], 10),
+            ("SELECT setval('sq', $1)", &["010"], 10),
+            ("SELECT setval('sq', $1, $2)", &["011", "true"], 11),
+            ("SELECT count(*) FROM w WHERE $1 IN (SELECT n FROM w)", &["05"], 1),
+            ("SELECT count(*) FROM w WHERE $1 = (SELECT n FROM w)", &["05"], 1),
+            ("SELECT n = -$1 FROM w", &["-05"], 1),
+            ("SELECT (ARRAY[1, $1])[2]", &["07"], 7),
+            ("SELECT n & $1 FROM w", &["04"], 4),
+            ("SELECT CASE n WHEN $1 THEN 1 ELSE 2 END FROM w", &["05"], 1),
+            ("SELECT coalesce(NULL::bigint, $1) = 5000000000", &["5000000000"], 1),
+            ("SELECT coalesce(NULL::numeric, $1) = 9", &["09"], 1),
+            ("SELECT coalesce(NULL::float8, $1) = 2.5", &["2.5"], 1),
+            ("SELECT coalesce(NULL::boolean, $1)", &["true"], 1),
+            ("SELECT greatest(DATE '2024-01-15', $1) = DATE '2024-02-01'", &["2024-02-01"], 1),
+            ("SELECT count(*) FROM (SELECT n FROM w UNION ALL SELECT $1) u WHERE n = 5", &["05"], 2),
+        ];
+        for (sql, texts, expected) in cases {
+            assert_eq!(
+                run_with_untyped_parameters(&conn, sql, texts),
+                integer(*expected),
+                "{sql} {texts:?}"
+            );
+        }
+    }
+
+    /// Runs `sql` with `texts` bound as the parameters that a client sends
+    /// without a type.
+    fn run_with_untyped_parameters(
+        conn: &PgConnection,
+        sql: &str,
+        texts: &[&str],
+    ) -> Vec<Vec<Value>> {
+        let mut portal = Portal::<String>::default();
+        portal.statement = Arc::new(StoredStatement::new(
+            String::new(),
+            String::new(),
+            vec![None; texts.len()],
+        ));
+        portal.parameters = texts
+            .iter()
+            .map(|text| Some(text.as_bytes().to_vec().into()))
+            .collect();
+        let mut stmt = conn.prepare(sql).unwrap();
+        bind_portal_parameters(&mut stmt, &portal).unwrap();
+        stmt.run_collect_rows().unwrap()
     }
 
     /// PostgreSQL reads the text '20240101' of an untyped parameter compared
@@ -2733,27 +2891,11 @@ mod tests {
     }
 
     #[test]
-    fn test_unknown_type_inference() {
-        // UNKNOWN type should infer integers from numeric-looking strings
-        let val = pg_bytes_to_value(b"42", &Type::UNKNOWN, None).unwrap();
-        assert!(matches!(
-            val,
-            Value::Numeric(turso_core::Numeric::Integer(42))
-        ));
-
-        // UNKNOWN type should infer floats
-        let val = pg_bytes_to_value(b"3.14", &Type::UNKNOWN, None).unwrap();
-        if let Value::Numeric(turso_core::Numeric::Float(f)) = val {
-            #[allow(clippy::approx_constant)]
-            let expected = 3.14;
-            assert!((f64::from(f) - expected).abs() < 0.001);
-        } else {
-            panic!("Expected Float");
+    fn untyped_parameter_keeps_its_text() {
+        for text in ["42", "3.25", "007", "1e16", "true", "f", "hello"] {
+            let val = pg_bytes_to_value(text.as_bytes(), &Type::UNKNOWN, None).unwrap();
+            assert_eq!(val, Value::from_text(text.to_owned()), "{text}");
         }
-
-        // UNKNOWN type should keep text for non-numeric strings
-        let val = pg_bytes_to_value(b"hello", &Type::UNKNOWN, None).unwrap();
-        assert!(matches!(val, Value::Text(_)));
     }
 
     /// Known gap: PostgreSQL 18 describes `1.5::numeric` as numeric (oid
