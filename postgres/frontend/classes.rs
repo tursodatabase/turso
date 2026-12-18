@@ -768,7 +768,11 @@ fn public_class_row(
         // FIXME(pg-rewrite): Views have an INSTEAD SELECT _RETURN rule in
         // PostgreSQL. A stored rule catalog should supply relhasrules.
         Value::from_i64(i64::from(class.relkind == RelationKind::View)),
-        Value::from_i64(0), // relhastriggers
+        // FIXME(pg-vacuum): PostgreSQL sets relhastriggers at CREATE TRIGGER,
+        // and clears it only when VACUUM finds no trigger. tursopg shows
+        // whether the table has a trigger now. A VACUUM that updates pg_class
+        // would replace this.
+        Value::from_i64(i64::from(!class.reltriggers.is_empty())),
         Value::from_i64(0), // relhassubclass
         Value::from_i64(i64::from(class.relrowsecurity)),
         Value::from_i64(0), // relforcerowsecurity
