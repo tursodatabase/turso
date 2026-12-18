@@ -274,7 +274,7 @@ impl Ord for DialectOrdering {
     }
 }
 
-/// One aggregate call of the dialect, as its instructions store it.
+/// One dialect aggregate call, as its instructions store it.
 #[derive(Debug)]
 pub struct DialectAggregate {
     pub site: CallSite,
