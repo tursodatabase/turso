@@ -29,6 +29,8 @@
 
 #define SQLITE_ABORT_ROLLBACK (SQLITE_ABORT | (2 << 8))
 
+#define SQLITE_CONSTRAINT_COMMITHOOK (SQLITE_CONSTRAINT | (2 << 8))
+
 #define SQLITE_STATE_OPEN 118
 
 #define SQLITE_STATE_SICK 186
@@ -198,6 +200,14 @@ int sqlite3_serialize(sqlite3 *_db, const char *_schema, void **_out, int *_out_
 int sqlite3_deserialize(sqlite3 *_db, const char *_schema, const void *_in_, int _in_bytes, unsigned int _flags);
 
 int sqlite3_get_autocommit(sqlite3 *_db);
+
+void *sqlite3_update_hook(sqlite3 *db,
+                          void (*xCallback)(void *, int, const char *, const char *, sqlite3_int64),
+                          void *pArg);
+
+void *sqlite3_commit_hook(sqlite3 *db, int (*xCallback)(void *), void *pArg);
+
+void *sqlite3_rollback_hook(sqlite3 *db, void (*xCallback)(void *), void *pArg);
 
 int sqlite3_total_changes(sqlite3 *_db);
 

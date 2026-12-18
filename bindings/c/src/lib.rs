@@ -108,6 +108,7 @@ pub const SQLITE_DONE: ffi::c_int = 101; /* sqlite3_step() has finished executin
 
 /* extended error-codes */
 pub const SQLITE_ABORT_ROLLBACK: ffi::c_int = SQLITE_ABORT | (2 << 8);
+const SQLITE_CONSTRAINT_COMMITHOOK: ffi::c_int = SQLITE_CONSTRAINT | (2 << 8);
 
 pub const SQLITE_STATE_OPEN: u8 = 0x76;
 pub const SQLITE_STATE_SICK: u8 = 0xba;
@@ -215,6 +216,18 @@ struct sqlite3Inner {
     /// Set when the caller opened "" and we created a private on-disk
     /// database for it; the file is removed when the handle goes away.
     pub(crate) temp_path: Option<std::path::PathBuf>,
+    /// The pArg of the last sqlite3_update_hook, sqlite3_commit_hook and
+    /// sqlite3_rollback_hook calls. Each call returns the pArg of the call
+    /// before it, as in SQLite.
+    hook_args: HookArgs,
+}
+
+/// The pArg values of the hooks of a handle, kept as addresses.
+#[derive(Default)]
+struct HookArgs {
+    update: usize,
+    commit: usize,
+    rollback: usize,
 }
 
 impl Drop for sqlite3Inner {
@@ -254,6 +267,7 @@ impl sqlite3 {
             filename,
             stmt_list: std::ptr::null_mut(),
             temp_path: None,
+            hook_args: HookArgs::default(),
         };
         Self {
             inner: Mutex::new(inner),
@@ -957,6 +971,105 @@ pub unsafe extern "C" fn sqlite3_progress_handler(
     }
 }
 
+/// The callback of sqlite3_update_hook: pArg, the operation (SQLITE_INSERT,
+/// SQLITE_UPDATE or SQLITE_DELETE), the database name, the table name and
+/// the rowid.
+type UpdateHookFn =
+    unsafe extern "C" fn(*mut ffi::c_void, ffi::c_int, *const ffi::c_char, *const ffi::c_char, i64);
+
+/// Registers a callback that is called after a row of a rowid table is
+/// inserted, updated or deleted, or removes it when `callback` is NULL.
+/// Returns the pArg of the previous call, or NULL for the first call.
+#[no_mangle]
+unsafe extern "C" fn sqlite3_update_hook(
+    db: *mut sqlite3,
+    callback: Option<UpdateHookFn>,
+    p_arg: *mut ffi::c_void,
+) -> *mut ffi::c_void {
+    if db.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mut inner = (*db).inner.lock().unwrap();
+    let previous = std::mem::replace(&mut inner.hook_args.update, p_arg as usize);
+    let hook: Option<turso_core::UpdateHook> = callback.map(|callback| {
+        let arg = p_arg as usize;
+        Box::new(
+            move |change: turso_core::RowChange, database: &str, table: &str, rowid: i64| {
+                let op = match change {
+                    turso_core::RowChange::Insert => SQLITE_INSERT,
+                    turso_core::RowChange::Update => SQLITE_UPDATE,
+                    turso_core::RowChange::Delete => SQLITE_DELETE,
+                };
+                // Names cannot hold a NUL, because SQL text ends at the first one.
+                let database = CString::new(database).unwrap_or_default();
+                let table = CString::new(table).unwrap_or_default();
+                // SAFETY: the caller keeps pArg valid while the hook is set,
+                // as SQLite requires.
+                unsafe {
+                    callback(
+                        arg as *mut ffi::c_void,
+                        op,
+                        database.as_ptr(),
+                        table.as_ptr(),
+                        rowid,
+                    )
+                }
+            },
+        ) as turso_core::UpdateHook
+    });
+    inner.conn.set_update_hook(hook);
+    previous as *mut ffi::c_void
+}
+
+/// Registers a callback that is called before a transaction commits, or
+/// removes it when `callback` is NULL. When the callback returns non-zero,
+/// the commit becomes a rollback and the statement fails with
+/// SQLITE_CONSTRAINT_COMMITHOOK. Returns the pArg of the previous call, or
+/// NULL for the first call.
+#[no_mangle]
+unsafe extern "C" fn sqlite3_commit_hook(
+    db: *mut sqlite3,
+    callback: Option<unsafe extern "C" fn(*mut ffi::c_void) -> ffi::c_int>,
+    p_arg: *mut ffi::c_void,
+) -> *mut ffi::c_void {
+    if db.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mut inner = (*db).inner.lock().unwrap();
+    let previous = std::mem::replace(&mut inner.hook_args.commit, p_arg as usize);
+    let hook: Option<turso_core::CommitHook> = callback.map(|callback| {
+        let arg = p_arg as usize;
+        // SAFETY: the caller keeps pArg valid while the hook is set.
+        Box::new(move || unsafe { callback(arg as *mut ffi::c_void) != 0 })
+            as turso_core::CommitHook
+    });
+    inner.conn.set_commit_hook(hook);
+    previous as *mut ffi::c_void
+}
+
+/// Registers a callback that is called after a transaction rolls back, or
+/// removes it when `callback` is NULL. Returns the pArg of the previous call,
+/// or NULL for the first call.
+#[no_mangle]
+unsafe extern "C" fn sqlite3_rollback_hook(
+    db: *mut sqlite3,
+    callback: Option<unsafe extern "C" fn(*mut ffi::c_void)>,
+    p_arg: *mut ffi::c_void,
+) -> *mut ffi::c_void {
+    if db.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mut inner = (*db).inner.lock().unwrap();
+    let previous = std::mem::replace(&mut inner.hook_args.rollback, p_arg as usize);
+    let hook: Option<turso_core::RollbackHook> = callback.map(|callback| {
+        let arg = p_arg as usize;
+        // SAFETY: the caller keeps pArg valid while the hook is set.
+        Box::new(move || unsafe { callback(arg as *mut ffi::c_void) }) as turso_core::RollbackHook
+    });
+    inner.conn.set_rollback_hook(hook);
+    previous as *mut ffi::c_void
+}
+
 /// Type for C busy handler callback function.
 type BusyHandlerFn = unsafe extern "C" fn(*mut ffi::c_void, ffi::c_int) -> ffi::c_int;
 
@@ -1307,7 +1420,9 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> ffi::c_int {
         }
         Err(err) => {
             let mut db_inner = db.inner.lock().unwrap();
-            set_db_err(&mut db_inner, err)
+            // Like SQLite, return the primary code unless the caller asked
+            // for extended result codes.
+            set_db_err(&mut db_inner, err) & db_inner.err_mask
         }
     };
     let current = stmt.stmt.metrics().search_count;
@@ -3793,6 +3908,7 @@ fn limbo_err_code(err: &LimboError) -> i32 {
         // A Raise is a RAISE(ABORT | FAIL | ROLLBACK) error, and SQLite
         // reports it as SQLITE_CONSTRAINT.
         LimboError::ForeignKeyConstraint(_) | LimboError::Raise(..) => SQLITE_CONSTRAINT,
+        LimboError::CommitHookRollback => SQLITE_CONSTRAINT_COMMITHOOK,
         err if err.is_constraint_failure() => SQLITE_CONSTRAINT,
         LimboError::DatatypeMismatch => SQLITE_MISMATCH,
         LimboError::DatabaseFull | LimboError::SequenceExhausted(_) => SQLITE_FULL,

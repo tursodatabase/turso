@@ -71,7 +71,78 @@ typedef struct TursoDb {
     int             progress_nops;
     int             in_progress_cb;   /* the script above is running */
     int             progress_pending; /* [db progress] changed inside it */
+    Tcl_Obj        *commit_hook;      /* [db commit_hook SCRIPT] */
+    Tcl_Obj        *update_hook;      /* [db update_hook SCRIPT] */
+    Tcl_Obj        *rollback_hook;    /* [db rollback_hook SCRIPT] */
 } TursoDb;
+
+/* The commit hook runs its script. As in the upstream binding, an error or
+ * a non-zero result turns the commit into a rollback. */
+static int tcl_commit_hook(void *cd)
+{
+    TursoDb *tdb = (TursoDb *)cd;
+    int rc = Tcl_EvalObjEx(tdb->interp, tdb->commit_hook, 0);
+    if (rc != TCL_OK || atoi(Tcl_GetStringResult(tdb->interp))) {
+        return 1;
+    }
+    return 0;
+}
+
+static void tcl_rollback_hook(void *cd)
+{
+    TursoDb *tdb = (TursoDb *)cd;
+    if (Tcl_EvalObjEx(tdb->interp, tdb->rollback_hook, 0) != TCL_OK) {
+        Tcl_BackgroundError(tdb->interp);
+    }
+}
+
+/* The update hook runs its script with four more arguments: the operation
+ * (INSERT, UPDATE or DELETE), the database, the table and the rowid. */
+static void tcl_update_hook(void *cd, int op, const char *db_name,
+                            const char *table, sqlite_int64 rowid)
+{
+    TursoDb *tdb = (TursoDb *)cd;
+    /* SQLITE_DELETE is 9, SQLITE_INSERT 18 and SQLITE_UPDATE 23. */
+    static const char *ops[] = {"DELETE", "INSERT", "UPDATE"};
+    Tcl_Obj *cmd = Tcl_DuplicateObj(tdb->update_hook);
+    Tcl_IncrRefCount(cmd);
+    Tcl_ListObjAppendElement(NULL, cmd, Tcl_NewStringObj(ops[(op - 1) / 9], -1));
+    Tcl_ListObjAppendElement(NULL, cmd, Tcl_NewStringObj(db_name, -1));
+    Tcl_ListObjAppendElement(NULL, cmd, Tcl_NewStringObj(table, -1));
+    Tcl_ListObjAppendElement(NULL, cmd, Tcl_NewWideIntObj(rowid));
+    Tcl_EvalObjEx(tdb->interp, cmd, TCL_EVAL_DIRECT);
+    Tcl_DecrRefCount(cmd);
+}
+
+/* [db update_hook ?SCRIPT?] and [db rollback_hook ?SCRIPT?], as DbHookCmd
+ * of the upstream binding: the result is the script that was set, and an
+ * empty SCRIPT removes the hook. */
+static void set_hook_script(Tcl_Interp *interp, TursoDb *tdb, Tcl_Obj *arg,
+                            Tcl_Obj **hook)
+{
+    if (*hook) {
+        Tcl_SetObjResult(interp, *hook);
+        if (arg) {
+            Tcl_DecrRefCount(*hook);
+            *hook = NULL;
+        }
+    }
+    if (arg && Tcl_GetString(arg)[0]) {
+        *hook = arg;
+        Tcl_IncrRefCount(*hook);
+    }
+    sqlite3_update_hook(tdb->db, tdb->update_hook ? tcl_update_hook : NULL, tdb);
+    sqlite3_rollback_hook(tdb->db, tdb->rollback_hook ? tcl_rollback_hook : NULL, tdb);
+}
+
+/* Removes the hooks from the connection, which keeps living after TDB is
+ * freed, so that it cannot call them with a freed TDB. */
+static void clear_hooks(TursoDb *tdb)
+{
+    sqlite3_commit_hook(tdb->db, NULL, NULL);
+    sqlite3_update_hook(tdb->db, NULL, NULL);
+    sqlite3_rollback_hook(tdb->db, NULL, NULL);
+}
 
 /* The engine calls this every N virtual machine steps; a non-zero result
  * from the script interrupts the statement, as in the upstream binding.
@@ -542,11 +613,17 @@ static void TursoDbFree(ClientData cd)
          * finalized; closing it again would be misuse. */
         zombie_unlink(tdb);
         free(tdb->zombie_name);
+        if (tdb->db) clear_hooks(tdb);
     } else if (tdb->db) {
-        sqlite3_close(tdb->db);
+        /* The rollback hook can run while the connection closes, as in
+         * SQLite, so the hooks are removed only when it stays open. */
+        if (sqlite3_close(tdb->db) != SQLITE_OK) clear_hooks(tdb);
     }
     if (tdb->null_obj) Tcl_DecrRefCount(tdb->null_obj);
     if (tdb->progress_script) Tcl_DecrRefCount(tdb->progress_script);
+    if (tdb->commit_hook) Tcl_DecrRefCount(tdb->commit_hook);
+    if (tdb->update_hook) Tcl_DecrRefCount(tdb->update_hook);
+    if (tdb->rollback_hook) Tcl_DecrRefCount(tdb->rollback_hook);
     Tcl_Free((char *)tdb);
 }
 
@@ -868,12 +945,47 @@ static int TursoDbCmd(ClientData cd, Tcl_Interp *interp,
         return TCL_OK;
     }
 
+    /* ---- commit_hook ?SCRIPT? ---- */
+
+    case CMD_COMMIT_HOOK: {
+        if (objc > 3) {
+            Tcl_WrongNumArgs(interp, 2, objv, "?CALLBACK?");
+            return TCL_ERROR;
+        }
+        if (objc == 2) {
+            if (tdb->commit_hook) Tcl_SetObjResult(interp, tdb->commit_hook);
+            return TCL_OK;
+        }
+        if (tdb->commit_hook) {
+            Tcl_DecrRefCount(tdb->commit_hook);
+            tdb->commit_hook = NULL;
+        }
+        if (Tcl_GetString(objv[2])[0]) {
+            tdb->commit_hook = objv[2];
+            Tcl_IncrRefCount(tdb->commit_hook);
+            sqlite3_commit_hook(tdb->db, tcl_commit_hook, tdb);
+        } else {
+            sqlite3_commit_hook(tdb->db, NULL, NULL);
+        }
+        return TCL_OK;
+    }
+
+    /* ---- update_hook ?SCRIPT? / rollback_hook ?SCRIPT? ---- */
+
+    case CMD_UPDATE_HOOK:
+    case CMD_ROLLBACK_HOOK:
+        if (objc > 3) {
+            Tcl_WrongNumArgs(interp, 2, objv, "?SCRIPT?");
+            return TCL_ERROR;
+        }
+        set_hook_script(interp, tdb, objc == 3 ? objv[2] : NULL,
+                        cmdIdx == CMD_UPDATE_HOOK ? &tdb->update_hook
+                                                  : &tdb->rollback_hook);
+        return TCL_OK;
+
     case CMD_BUSY:
     case CMD_AUTH:
     case CMD_AUTHORIZER:
-    case CMD_COMMIT_HOOK:
-    case CMD_UPDATE_HOOK:
-    case CMD_ROLLBACK_HOOK:
     case CMD_WAL_HOOK:
     case CMD_PREUPDATE:
     case CMD_TRACE:
@@ -1329,7 +1441,11 @@ static const char *turso_err_name(int rc)
     case 14:  return "SQLITE_CANTOPEN";
     case 17:  return "SQLITE_SCHEMA";
     case 18:  return "SQLITE_TOOBIG";
-    case 19:  return "SQLITE_CONSTRAINT";
+    case 19:
+        if (rc == SQLITE_CONSTRAINT_COMMITHOOK) {
+            return "SQLITE_CONSTRAINT_COMMITHOOK";
+        }
+        return "SQLITE_CONSTRAINT";
     case 20:  return "SQLITE_MISMATCH";
     case 21:  return "SQLITE_MISUSE";
     case 25:  return "SQLITE_RANGE";

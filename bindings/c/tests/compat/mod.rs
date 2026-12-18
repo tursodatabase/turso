@@ -53,6 +53,30 @@ extern "C" {
         errmsg: *mut *mut libc::c_char,
     ) -> i32;
     fn sqlite3_errcode(db: *mut sqlite3) -> i32;
+    fn sqlite3_extended_errcode(db: *mut sqlite3) -> i32;
+    fn sqlite3_update_hook(
+        db: *mut sqlite3,
+        callback: Option<
+            unsafe extern "C" fn(
+                *mut libc::c_void,
+                i32,
+                *const libc::c_char,
+                *const libc::c_char,
+                i64,
+            ),
+        >,
+        arg: *mut libc::c_void,
+    ) -> *mut libc::c_void;
+    fn sqlite3_commit_hook(
+        db: *mut sqlite3,
+        callback: Option<unsafe extern "C" fn(*mut libc::c_void) -> i32>,
+        arg: *mut libc::c_void,
+    ) -> *mut libc::c_void;
+    fn sqlite3_rollback_hook(
+        db: *mut sqlite3,
+        callback: Option<unsafe extern "C" fn(*mut libc::c_void)>,
+        arg: *mut libc::c_void,
+    ) -> *mut libc::c_void;
     fn sqlite3_errmsg(db: *mut sqlite3) -> *const libc::c_char;
     fn sqlite3_free(ptr: *mut libc::c_void);
     fn sqlite3_prepare_v2(
@@ -198,6 +222,8 @@ extern "C" {
 
 const SQLITE_OK: i32 = 0;
 const SQLITE_ERROR: i32 = 1;
+const SQLITE_CONSTRAINT: i32 = 19;
+const SQLITE_CONSTRAINT_COMMITHOOK: i32 = SQLITE_CONSTRAINT | (2 << 8);
 const SQLITE_MISUSE: i32 = 21;
 const SQLITE_RANGE: i32 = 25;
 const SQLITE_CANTOPEN: i32 = 14;
@@ -4129,6 +4155,224 @@ mod tests {
                 sqlite3_strnicmp(c"\xc3\xa9".as_ptr(), c"\xc3\x89".as_ptr(), 2),
                 (0xa9_i32) - (0x89_i32)
             );
+        }
+    }
+
+    /// The calls of the update, commit and rollback hooks, as text, and the
+    /// value that the commit hook returns.
+    #[derive(Default)]
+    struct HookCalls {
+        calls: std::sync::Mutex<Vec<String>>,
+        commit_result: std::sync::atomic::AtomicI32,
+    }
+
+    impl HookCalls {
+        fn take(&self) -> Vec<String> {
+            std::mem::take(&mut *self.calls.lock().unwrap())
+        }
+    }
+
+    unsafe extern "C" fn record_update(
+        arg: *mut libc::c_void,
+        op: i32,
+        db_name: *const libc::c_char,
+        table: *const libc::c_char,
+        rowid: i64,
+    ) {
+        let calls = &*(arg as *const HookCalls);
+        let op = match op {
+            9 => "DELETE",
+            18 => "INSERT",
+            23 => "UPDATE",
+            other => panic!("unexpected operation {other}"),
+        };
+        let db_name = std::ffi::CStr::from_ptr(db_name).to_str().unwrap();
+        let table = std::ffi::CStr::from_ptr(table).to_str().unwrap();
+        calls
+            .calls
+            .lock()
+            .unwrap()
+            .push(format!("{op} {db_name} {table} {rowid}"));
+    }
+
+    unsafe extern "C" fn record_commit(arg: *mut libc::c_void) -> i32 {
+        let calls = &*(arg as *const HookCalls);
+        calls.calls.lock().unwrap().push("COMMIT".to_string());
+        calls
+            .commit_result
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    unsafe extern "C" fn record_rollback(arg: *mut libc::c_void) {
+        let calls = &*(arg as *const HookCalls);
+        calls.calls.lock().unwrap().push("ROLLBACK".to_string());
+    }
+
+    unsafe fn exec(db: *mut sqlite3, sql: &std::ffi::CStr) -> i32 {
+        sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), ptr::null_mut())
+    }
+
+    #[test]
+    fn test_hooks_return_the_previous_argument() {
+        unsafe {
+            let mut db: *mut sqlite3 = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let first = HookCalls::default();
+            let second = HookCalls::default();
+            let first_arg = &first as *const HookCalls as *mut libc::c_void;
+            let second_arg = &second as *const HookCalls as *mut libc::c_void;
+
+            assert!(sqlite3_update_hook(db, Some(record_update), first_arg).is_null());
+            assert_eq!(
+                sqlite3_update_hook(db, Some(record_update), second_arg),
+                first_arg
+            );
+            assert!(sqlite3_commit_hook(db, Some(record_commit), first_arg).is_null());
+            assert_eq!(
+                sqlite3_commit_hook(db, Some(record_commit), second_arg),
+                first_arg
+            );
+            assert!(sqlite3_rollback_hook(db, Some(record_rollback), first_arg).is_null());
+            assert_eq!(
+                sqlite3_rollback_hook(db, Some(record_rollback), second_arg),
+                first_arg
+            );
+
+            assert_eq!(
+                exec(db, c"CREATE TABLE t(a INTEGER PRIMARY KEY, b)"),
+                SQLITE_OK
+            );
+            assert_eq!(exec(db, c"INSERT INTO t VALUES(1, 2)"), SQLITE_OK);
+            assert_eq!(first.take(), Vec::<String>::new());
+            assert_eq!(second.take(), ["COMMIT", "INSERT main t 1", "COMMIT"]);
+
+            // A NULL callback removes the hook and keeps its argument.
+            assert_eq!(sqlite3_update_hook(db, None, first_arg), second_arg);
+            assert_eq!(exec(db, c"INSERT INTO t VALUES(2, 2)"), SQLITE_OK);
+            assert_eq!(second.take(), ["COMMIT"]);
+            assert_eq!(sqlite3_update_hook(db, None, ptr::null_mut()), first_arg);
+            assert_eq!(sqlite3_commit_hook(db, None, ptr::null_mut()), second_arg);
+            assert_eq!(sqlite3_rollback_hook(db, None, ptr::null_mut()), second_arg);
+            assert_eq!(exec(db, c"INSERT INTO t VALUES(3, 2)"), SQLITE_OK);
+            assert_eq!(second.take(), Vec::<String>::new());
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    #[test]
+    fn test_update_hook_reports_row_changes() {
+        unsafe {
+            let mut db: *mut sqlite3 = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert_eq!(
+                exec(
+                    db,
+                    c"CREATE TABLE MyTab(a INTEGER PRIMARY KEY, b UNIQUE); CREATE TEMP TABLE tt(x);"
+                ),
+                SQLITE_OK
+            );
+            let calls = HookCalls::default();
+            let arg = &calls as *const HookCalls as *mut libc::c_void;
+            sqlite3_update_hook(db, Some(record_update), arg);
+            assert_eq!(
+                exec(
+                    db,
+                    c"INSERT INTO mytab VALUES(1, 1), (2, 2);
+                      UPDATE mytab SET a = 10 WHERE a = 1;
+                      REPLACE INTO mytab VALUES(3, 2);
+                      DELETE FROM mytab WHERE a = 10;
+                      INSERT INTO tt VALUES(5);"
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(
+                calls.take(),
+                [
+                    "INSERT main MyTab 1",
+                    "INSERT main MyTab 2",
+                    "UPDATE main MyTab 10",
+                    "INSERT main MyTab 3",
+                    "DELETE main MyTab 10",
+                    "INSERT temp tt 1",
+                ]
+            );
+            sqlite3_update_hook(db, None, ptr::null_mut());
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    #[test]
+    fn test_commit_hook_that_refuses_rolls_back() {
+        unsafe {
+            let mut db: *mut sqlite3 = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert_eq!(exec(db, c"CREATE TABLE t(a)"), SQLITE_OK);
+            let calls = HookCalls::default();
+            let arg = &calls as *const HookCalls as *mut libc::c_void;
+            sqlite3_commit_hook(db, Some(record_commit), arg);
+            sqlite3_rollback_hook(db, Some(record_rollback), arg);
+            calls
+                .commit_result
+                .store(1, std::sync::atomic::Ordering::SeqCst);
+
+            let mut stmt: *mut sqlite3_stmt = ptr::null_mut();
+            assert_eq!(
+                sqlite3_prepare_v2(
+                    db,
+                    c"INSERT INTO t VALUES(1)".as_ptr(),
+                    -1,
+                    &mut stmt,
+                    ptr::null_mut()
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(sqlite3_step(stmt), SQLITE_CONSTRAINT);
+            assert_eq!(sqlite3_errcode(db), SQLITE_CONSTRAINT);
+            assert_eq!(sqlite3_extended_errcode(db), SQLITE_CONSTRAINT_COMMITHOOK);
+            assert_eq!(
+                std::ffi::CStr::from_ptr(sqlite3_errmsg(db)),
+                c"constraint failed"
+            );
+            sqlite3_finalize(stmt);
+            assert_eq!(calls.take(), ["COMMIT", "ROLLBACK"]);
+            assert_eq!(sqlite3_get_autocommit(db), 1);
+
+            assert_eq!(exec(db, c"BEGIN; INSERT INTO t VALUES(2);"), SQLITE_OK);
+            assert_eq!(exec(db, c"COMMIT"), SQLITE_CONSTRAINT);
+            assert_eq!(calls.take(), ["COMMIT", "ROLLBACK"]);
+            assert_eq!(sqlite3_get_autocommit(db), 1);
+
+            calls
+                .commit_result
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(exec(db, c"INSERT INTO t VALUES(3)"), SQLITE_OK);
+            assert_eq!(calls.take(), ["COMMIT"]);
+            assert_eq!(
+                exec(db, c"BEGIN; INSERT INTO t VALUES(4); ROLLBACK;"),
+                SQLITE_OK
+            );
+            assert_eq!(calls.take(), ["ROLLBACK"]);
+
+            let mut stmt: *mut sqlite3_stmt = ptr::null_mut();
+            assert_eq!(
+                sqlite3_prepare_v2(
+                    db,
+                    c"SELECT count(*) FROM t".as_ptr(),
+                    -1,
+                    &mut stmt,
+                    ptr::null_mut()
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+            assert_eq!(sqlite3_column_int64(stmt, 0), 1);
+            assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+
+            // Closing the connection rolls back the open transaction and
+            // calls the rollback hook, as SQLite does.
+            assert_eq!(exec(db, c"BEGIN; INSERT INTO t VALUES(5);"), SQLITE_OK);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+            assert_eq!(calls.take(), ["ROLLBACK"]);
         }
     }
 }

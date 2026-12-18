@@ -544,6 +544,30 @@ int sqlite3_column_bytes(sqlite3_stmt *_stmt, int _idx);
 const unsigned char *sqlite3_column_text(sqlite3_stmt *stmt, int idx);
 ```
 
+#### `sqlite3_update_hook`, `sqlite3_commit_hook` and `sqlite3_rollback_hook`
+
+Set the callbacks that Turso calls when a row changes, before a transaction commits and after a transaction rolls back.
+
+**Synopsis:**
+
+```c
+void *sqlite3_update_hook(sqlite3 *db,
+                          void (*xCallback)(void *, int, const char *, const char *, sqlite3_int64),
+                          void *pArg);
+void *sqlite3_commit_hook(sqlite3 *db, int (*xCallback)(void *), void *pArg);
+void *sqlite3_rollback_hook(sqlite3 *db, void (*xCallback)(void *), void *pArg);
+```
+
+**Description:**
+
+The hooks work as in SQLite. Each function returns the `pArg` of the previous call for the same connection. A NULL callback removes the hook.
+
+* The update hook gets `SQLITE_INSERT`, `SQLITE_UPDATE` or `SQLITE_DELETE`, the database name, the table name and the rowid. Turso calls it after each row of a rowid table that a statement, a trigger or a foreign key action changes. Turso does not call it for WITHOUT ROWID tables, for rows that `REPLACE` deletes, or for a `DELETE` with no `WHERE` clause that erases a whole table.
+* Turso calls the commit hook before a transaction that writes commits. If the callback returns non-zero, the transaction rolls back and the statement fails with `SQLITE_CONSTRAINT_COMMITHOOK`.
+* Turso calls the rollback hook after `ROLLBACK`, after an error that rolls back the transaction, after a commit that the commit hook refuses, and when `sqlite3_close()` rolls back an open transaction. `ROLLBACK TO` does not call it.
+
+A callback can read the database with its connection. While a callback runs, a statement of the connection that writes, or that begins or ends a transaction, fails with `SQLITE_BUSY`.
+
 ### WAL manipulation
 
 #### `libsql_wal_frame_count`
