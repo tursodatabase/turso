@@ -11,7 +11,7 @@ use crate::schema::RelationKind;
 use crate::sync::Arc;
 use crate::translate::row_security;
 use crate::types::StrictType;
-use crate::{turso_assert, turso_assert_eq, turso_assert_ne, SymbolTable};
+use crate::{turso_assert, turso_assert_eq, SymbolTable};
 
 use super::{
     index::emit_refill_index,
@@ -641,16 +641,17 @@ pub fn translate_alter_table(
                 column_name,
             )?;
 
-            // Tables always have at least one column.
-            turso_assert_ne!(btree.columns().len(), 0);
-
+            // A PostgreSQL table can have no columns at all, so the lookup comes
+            // before every check that counts the columns: on such a table it
+            // reports the missing column.
             let (dropped_index, column) = btree.get_column(column_name).ok_or_else(|| {
                 LimboError::ParseError(format!("no such column: \"{column_name}\""))
             })?;
 
             // PostgreSQL can drop the only column of a table, but it refuses
             // to drop a column that a foreign key references. That refusal
-            // must come before the refusal below.
+            // must come before the PRIMARY KEY, UNIQUE and column count
+            // refusals below.
             resolver.with_schema(database_id, |schema| {
                 connection.dialect().checks().check_column_removal(
                     connection,
@@ -660,12 +661,6 @@ pub fn translate_alter_table(
                     dropped_index,
                 )
             })?;
-
-            if btree.columns().len() == 1 {
-                return Err(LimboError::ParseError(format!(
-                    "cannot drop column \"{column_name}\": no other columns exist"
-                )));
-            }
 
             // Column cannot be dropped if:
             // - The column is a PRIMARY KEY or part of one.
@@ -685,13 +680,26 @@ pub fn translate_alter_table(
                 )));
             }
 
-            if column.unique()
-                || btree.unique_sets.iter().any(|set| {
-                    set.columns.iter().any(|c| {
-                        c.name == normalize_ident(resolver.schema().ident_rules(), column_name)
-                    })
+            if column.unique() {
+                return Err(LimboError::ParseError(format!(
+                    "cannot drop column \"{column_name}\": UNIQUE"
+                )));
+            }
+
+            // SQLite refuses a column with its own PRIMARY KEY or UNIQUE before it
+            // checks that another column would remain, and a column named in a
+            // UNIQUE table constraint after.
+            if btree.columns().len() == 1 {
+                return Err(LimboError::ParseError(format!(
+                    "cannot drop column \"{column_name}\": no other columns exist"
+                )));
+            }
+
+            if btree.unique_sets.iter().any(|set| {
+                set.columns.iter().any(|c| {
+                    c.name == normalize_ident(resolver.schema().ident_rules(), column_name)
                 })
-            {
+            }) {
                 return Err(LimboError::ParseError(format!(
                     "cannot drop column \"{column_name}\": UNIQUE"
                 )));

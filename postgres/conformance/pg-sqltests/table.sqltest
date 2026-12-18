@@ -1800,3 +1800,20 @@ expect {
 expect @tursopg error {
     cannot drop column "b": UNIQUE
 }
+
+# PostgreSQL allows a table without columns. Dropping a column that isn't
+# there reports the missing column, also when the table has no columns or
+# one (#11402).
+test drop-missing-column-from-a-table-without-columns {
+    CREATE TABLE t_no_columns (CONSTRAINT x CHECK (1 > 0));
+    ALTER TABLE t_no_columns DROP COLUMN c;
+}
+@sqlstate 42703
+expect error {}
+
+test drop-missing-column-from-a-one-column-table {
+    CREATE TABLE t_one_column (a int);
+    ALTER TABLE t_one_column DROP COLUMN c;
+}
+@sqlstate 42703
+expect error {}
