@@ -1,8 +1,7 @@
 // Translated from PostgreSQL 18.4, src/backend/parser/analyze.c, parse_clause.c, parse_target.c, parse_cte.c, src/backend/catalog/heap.c and src/backend/optimizer/util/clauses.c. See licenses/postgres-license.md.
 
-//! The hooks that the engine's name binding calls
-//! (`core/dialect/typer.rs`). Each one is the type decision that PostgreSQL
-//! makes at the same point of parse analysis.
+//! The typer hooks that the binder calls (`core/dialect/typer.rs`). Each one makes the type
+//! decision that PostgreSQL's parse analysis makes at the same point.
 
 use turso_ast::typed::{
     AssignKind, AssignTarget, CallShape, ChosenCall, ExprPlace, FunctionProperties,
@@ -84,18 +83,15 @@ impl StatementTyper {
         refuse_row_value(expr)?;
         let mut parse = self.parse(context);
         match place {
-            // transformWhereClause and its siblings.
             ExprPlace::Condition { clause } => {
                 let node = std::mem::take(expr);
                 *expr = parse.coerce_to_boolean(node, clause)?;
             }
-            // transformLimitClause.
             ExprPlace::RowCount { clause } => {
                 let node = std::mem::take(expr);
                 *expr = parse.coerce_to_specific_type(node, INT8OID, clause)?;
             }
-            // addTargetToSortList and addTargetToGroupList: a key with no
-            // type is text, and a key needs one collation.
+            // An untyped key is text, and a key needs one collation.
             ExprPlace::SortOrGroup => {
                 let restype = parse.expr_type(expr)?;
                 if restype == UNKNOWNOID {
@@ -129,9 +125,7 @@ impl StatementTyper {
         target: &AssignTarget<'_>,
         context: &dyn BoundTypes,
     ) -> Result<()> {
-        // DEFAULT takes the type of the column (SetToDefault). The node of
-        // the engine has no type, and the engine puts the default of the
-        // column in its place.
+        // The engine puts the column's default in place of DEFAULT.
         if matches!(expr, Expr::Default) {
             return Ok(());
         }
@@ -150,7 +144,6 @@ impl StatementTyper {
         let Some(coerced) = coerced else {
             let what = match target.kind {
                 AssignKind::Insert | AssignKind::Update => "expression",
-                // cookDefault has one message for both.
                 AssignKind::Default | AssignKind::Generated => "default expression",
             };
             return Err(Error::new(
@@ -195,12 +188,9 @@ impl StatementTyper {
             restype = TEXTOID;
         }
         if rettype == VOIDOID {
-            // check_sql_fn_retval does not look at the body of a function
-            // that returns void, and inline_function puts only a body of
-            // type void in place of the call.
-            // FIXME(pg-fmgr-sql): PostgreSQL runs such a function with the
-            // executor of functions.c and discards the value of the body.
-            // The engine has no such executor.
+            // PostgreSQL ignores the body of a void function and inlines only a void body.
+            // FIXME(pg-fmgr-sql): PostgreSQL runs such a function in an SQL function executor and
+            // discards the value. The engine has no such executor.
             if restype != VOIDOID {
                 return Err(Error::unsupported(format!(
                     "a call of a function that returns void, whose body is of type {}, is not supported",
@@ -213,14 +203,13 @@ impl StatementTyper {
             parse.get_typtype(rettype),
             TYPTYPE_BASE | TYPTYPE_DOMAIN | TYPTYPE_ENUM | TYPTYPE_RANGE | TYPTYPE_MULTIRANGE
         ) {
-            // FIXME(pg-composite): check_sql_fn_retval converts each column
-            // of a row result, and inline_function does not inline it.
+            // FIXME(pg-composite): a row result needs each column converted, and PostgreSQL
+            // does not inline it.
             return Err(Error::unsupported(format!(
                 "a call of an SQL function that returns type {} is not supported",
                 parse.format_type_be(rettype)?
             )));
         }
-        // coerce_fn_result_column, with the type modifier -1.
         let node = std::mem::take(body);
         let Some(coerced) = parse.coerce_to_target_type(
             node,
@@ -281,10 +270,8 @@ impl StatementTyper {
         let mut condition = None;
         for (position, ty) in parameters.iter().enumerate() {
             if parse.type_is_rowtype(ty.id.0)? {
-                // FIXME(pg-composite): a row whose fields are all NULL is
-                // not a NULL argument, but `IS NOT NULL` of a row tests
-                // each field (NullTest with argisrow). A test of the row
-                // value itself replaces this refusal.
+                // FIXME(pg-composite): a row of all NULLs is not a NULL argument, but `IS NOT NULL`
+                // tests each field. A test of the row value itself replaces this refusal.
                 return Err(Error::unsupported(
                     "a call of a strict SQL function with a parameter of a row type, whose body is not strict, is not supported",
                 ));
@@ -340,7 +327,7 @@ impl StatementTyper {
         }
     }
 
-    /// The part of `transformValuesClause` for one column of a VALUES list.
+    /// The `transformValuesClause` part for one column of a VALUES list.
     fn unify_values(
         &mut self,
         inputs: &mut [&mut Expr],
@@ -355,21 +342,16 @@ impl StatementTyper {
                 .coerce_to_common_type(node, coltype, "VALUES")?;
         }
         let coltypmod = self.common_typmod(inputs, contexts, coltype)?;
-        // The values of a column can have different collations: the column
-        // has no collation then.
+        // Values with different collations give a column with no collation.
         let colcoll = self
             .common_collation(inputs, contexts)?
             .common_collation(&self.typer, true)?;
         Ok(value_type(coltype, coltypmod, colcoll))
     }
 
-    /// The part of `transformSetOperationTree` for one column of a set
-    /// operation. PostgreSQL types a set operation of more than two queries
-    /// as a tree of operations of two inputs, from the left: so does this
-    /// function, with a placeholder for the column of the operations to the
-    /// left. `all` says whether the last operation is UNION ALL. The engine
-    /// called the hook for each operation to the left before, with the
-    /// operation that it is.
+    /// The `transformSetOperationTree` part for one column of a set operation.
+    /// Types it as a left-deep tree of two-input operations, as PostgreSQL does.
+    /// - `all`: whether the last operation is UNION ALL.
     fn unify_set_operation(
         &mut self,
         inputs: &mut [&mut Expr],
@@ -378,7 +360,6 @@ impl StatementTyper {
         all: bool,
     ) -> Result<ValueType> {
         if inputs.len() == 1 {
-            // One input: the column has its type.
             let parse = self.parse(contexts[0]);
             parse.assign_expr_collations(inputs[0])?;
             return Ok(value_type(
@@ -387,8 +368,7 @@ impl StatementTyper {
                 parse.expr_collation(inputs[0])?,
             ));
         }
-        // The column of the operations so far (the SetToDefault node of
-        // PostgreSQL's dummy target list).
+        // The column of the operations so far.
         let mut left: Option<ValueType> = None;
         for index in 1..inputs.len() {
             let (done, rest) = inputs.split_at_mut(index);
@@ -409,11 +389,8 @@ impl StatementTyper {
                 .typer
                 .select_common_type(&[lcoltype, rcoltype], Some(context_name))?;
 
-            // PostgreSQL checks here that each input can be converted, and
-            // converts a constant or a parameter with no type. Its planner
-            // converts the other inputs to the type of the column when it
-            // builds the target lists (generate_setop_tlist). The engine
-            // has no such step, so every input is converted here.
+            // PostgreSQL's planner converts the other inputs later (generate_setop_tlist).
+            // The engine has no such step, so convert every input here.
             match &mut placeholder {
                 None => self.convert_set_operation_input(
                     done[0],
@@ -443,8 +420,6 @@ impl StatementTyper {
             }
             self.convert_set_operation_input(rcolnode, rcontext, rescoltype, context_name)?;
 
-            // select_common_typmod and select_common_collation on the two
-            // converted inputs.
             let lcolnode: &mut Expr = match &mut placeholder {
                 Some(placeholder) => placeholder,
                 None => &mut *done[0],
@@ -461,10 +436,8 @@ impl StatementTyper {
             } else {
                 -1
             };
-            // Only UNION ALL accepts inputs of different implicit
-            // collations, and its column then has no collation. An earlier
-            // call checked an operation to the left of the last one, so it
-            // gives its collation here and no error.
+            // Only UNION ALL accepts different implicit collations, and then the column has none.
+            // An earlier call already checked the operations to the left, so they do not fail.
             let none_ok = all || index + 1 < inputs.len();
             let rescolcoll = state.common_collation(&self.typer, none_ok)?;
             left = Some(value_type(rescoltype, rescoltypmod, rescolcoll));
@@ -472,7 +445,6 @@ impl StatementTyper {
         Ok(left.expect("the loop ran for two or more inputs"))
     }
 
-    /// Converts one input of a set operation to the type of its column.
     fn convert_set_operation_input(
         &mut self,
         input: &mut Expr,
@@ -486,9 +458,7 @@ impl StatementTyper {
         Ok(())
     }
 
-    /// `buildMergedJoinVar` without the choice of the output: the two
-    /// columns that JOIN USING merges, each converted to the type of the
-    /// merged column.
+    /// Port of `buildMergedJoinVar`: converts the two JOIN USING columns to the merged type.
     fn unify_join_using(
         &mut self,
         inputs: &mut [&mut Expr],
@@ -525,11 +495,8 @@ impl StatementTyper {
         let left = self.parse(contexts[0]).expr_collation(inputs[0])?;
         let right = self.parse(contexts[1]).expr_collation(inputs[1])?;
         if left != right {
-            // FIXME(pg-typer-contract): the merged column is the left
-            // column, the right column or a COALESCE of both, which the kind
-            // of the join decides. The hook does not say the kind of the
-            // join, so it cannot give the collation of the merged column
-            // when the two columns differ in it.
+            // FIXME(pg-typer-contract): the join kind decides the merged column's collation.
+            // The hook does not get the join kind, so refuse when the collations differ.
             return Err(Error::unsupported(
                 "JOIN USING of columns with different collations is not supported",
             ));
@@ -537,7 +504,6 @@ impl StatementTyper {
         Ok(value_type(outcoltype, outcoltypmod, left))
     }
 
-    /// The type of each input, in its own context.
     fn input_types(
         &mut self,
         inputs: &[&mut Expr],
@@ -573,8 +539,7 @@ impl StatementTyper {
         Ok(result)
     }
 
-    /// The walk of `select_common_collation` for inputs of different
-    /// contexts.
+    /// `select_common_collation` for inputs of different contexts.
     fn common_collation(
         &mut self,
         inputs: &mut [&mut Expr],
@@ -599,8 +564,7 @@ impl StatementTyper {
     ) -> Result<()> {
         match usage {
             ResultListUse::Query => {}
-            // The set operation or the assignment gives the column the type
-            // of its target.
+            // The target gives the column its type.
             ResultListUse::SetOperationArm | ResultListUse::InsertSource => return Ok(()),
         }
         let mut parse = self.parse(context);
@@ -616,8 +580,6 @@ impl StatementTyper {
                     CoercionContext::Implicit,
                     CoercionForm::ImplicitCast,
                 )?;
-                // The engine completed the column before, so the new node
-                // gets its collation here.
                 parse.assign_expr_collations(column)?;
             }
         }
@@ -717,16 +679,14 @@ impl StatementTyper {
 }
 
 impl crate::typing::typer::Parse<'_> {
-    /// `contain_nonstrict_functions` of clauses.c: whether `expr` has a
-    /// node that can give a value that is not NULL for a NULL input. An
-    /// answer of false means that `expr` is NULL when a parameter that it
-    /// reads is NULL.
+    /// Port of `contain_nonstrict_functions`. False means `expr` is NULL when a parameter
+    /// that it reads is NULL.
     fn contain_nonstrict_functions(&self, expr: &Expr) -> Result<bool> {
         let mut args_only: Option<&Expr> = None;
         match expr {
-            // BoolExpr: AND and OR are not strict, NOT is.
+            // AND and OR are not strict, NOT is.
             Expr::Unary(turso_ast::UnaryOperator::Not, _) => {}
-            // A Var. The body of a function has none.
+            // A function body has no columns.
             Expr::Column { .. } => {}
             Expr::Typed(node) => match node.as_ref() {
                 Typed::Func { function, .. }
@@ -736,14 +696,11 @@ impl crate::typing::typer::Parse<'_> {
                         return Ok(true);
                     }
                 }
-                // CoerceViaIO and ArrayCoerceExpr are strict whatever the
-                // functions that they call are, so only `arg` counts.
+                // CoerceViaIO and ArrayCoerceExpr are strict whatever they call.
                 Typed::CoerceViaIo { arg, .. } | Typed::ArrayCoerce { arg, .. } => {
                     args_only = Some(arg);
                 }
-                // The fetch of each subscript handler of pg_catalog is
-                // strict (fetch_strict in arraysubs.c and jsonbsubs.c), and
-                // the node of an assignment is not a value of a body.
+                // Every pg_catalog subscript fetch is strict.
                 Typed::SubscriptingRef { .. }
                 | Typed::Const { .. }
                 | Typed::Param { .. }
@@ -765,12 +722,9 @@ impl crate::typing::typer::Parse<'_> {
                 | Typed::RowNullTest { .. }
                 | Typed::Aggregate { .. }
                 | Typed::ArraySubLink { .. }
-                // Name binding puts the body in place of such a call
-                // before it gives the expression to this function.
+                // The binder inlines such a call before this runs.
                 | Typed::InlinableCall { .. } => return Ok(true),
             },
-            // AND, OR, a NullTest, a SubLink, and each node of SQL syntax
-            // that the typer gives no typed node.
             _ => return Ok(true),
         }
         if let Some(arg) = args_only {
@@ -786,8 +740,7 @@ impl crate::typing::typer::Parse<'_> {
     }
 }
 
-/// Sets `read[n - 1]` for each parameter n that `expr`, the typed body of
-/// an SQL function, reads outside of a subquery.
+/// Sets `read[n - 1]` for each parameter n that an SQL function body reads outside a subquery.
 fn mark_parameters_read(expr: &Expr, read: &mut [bool]) {
     if let Some(Typed::Param { parameter, .. }) = nodes::as_typed(expr) {
         if let Some(read) = read.get_mut(parameter.index.get() as usize - 1) {
@@ -804,14 +757,9 @@ fn value_type(typid: Oid, typmod: i32, collation: Oid) -> ValueType {
     }
 }
 
-/// Refuses a row constructor that `expr` uses as a value. A row comparison,
-/// an IN list of rows and a multi-column assignment take the fields of the
-/// row before this place, so a row that is left is a value of the type
-/// record.
-// FIXME(pg-composite): PostgreSQL computes a RowExpr to a record value,
-// which a result column, a function argument or an aggregate can take. The
-// engine has no stored form for a record, and its code fails with SQLite's
-// "row value misused". A record value in the engine replaces this refusal.
+/// Refuses a row constructor used as a value.
+// FIXME(pg-composite): PostgreSQL computes a record value. The engine has no stored
+// form for a record and fails with "row value misused".
 fn refuse_row_value(expr: &Expr) -> Result<()> {
     let Expr::Typed(node) = expr else {
         return Ok(());
@@ -822,7 +770,6 @@ fn refuse_row_value(expr: &Expr) -> Result<()> {
                 "a row value as a value is not supported",
             ));
         }
-        // The engine refuses a null test of a row with its own message.
         Typed::RowNullTest { .. } => return Ok(()),
         _ => {}
     }

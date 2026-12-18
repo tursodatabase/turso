@@ -1,8 +1,6 @@
-//! The typed tree of each case, against the tree that PostgreSQL 18 makes of
-//! the same SQL (`expected/pg18.tsv`, written by `expected/generate.py`).
-//!
-//! The first argument of a case is the SQL text that PostgreSQL gets. The
-//! AST after it is that SQL as the PostgreSQL parser of Turso translates it.
+//! Compares the typed tree of each case with PostgreSQL 18's tree for the same SQL
+//! (`expected/pg18.tsv`, written by `expected/generate.py`). A case's first argument is the
+//! SQL that PostgreSQL gets, and the AST after it is that SQL as Turso's parser writes it.
 
 use super::common;
 
@@ -824,9 +822,8 @@ fn function_calls() {
         "pg_catalog.int4(t)",
         call("pg_catalog.int4", vec![col("t")]),
     );
-    // PostgreSQL adds the defaults of a call in its planner, and the typer
-    // adds them to the node. So the arguments that the typer adds are
-    // compared with the defaults that the catalog of PostgreSQL stores.
+    // The typer adds the defaults to the call node, so compare them with the defaults that
+    // PostgreSQL's catalog stores.
     t.funcdefaults(
         "make_interval(int4,int4,int4,int4,int4,int4,float8)",
         0,
@@ -1764,8 +1761,8 @@ fn set_operations_and_values() {
         UnifyPlace::Except,
         vec![col("tc"), col("tp")],
     );
-    // Only UNION ALL accepts two implicit collations, and its column has
-    // none. A later operation then takes the collation of its other input.
+    // Only UNION ALL accepts two implicit collations, and then its column has none.
+    // A later operation takes the collation of its other input.
     t.query(
         "SELECT tc FROM t UNION SELECT tp FROM t",
         UnifyPlace::Union,
@@ -2052,8 +2049,7 @@ fn assignment_conversions() {
     t.done();
 }
 
-/// What PostgreSQL accepts and the typer refuses with 0A000, because the
-/// typed tree or a hook has no place for it.
+/// What PostgreSQL accepts and the typer refuses with 0A000.
 #[test]
 fn refusals() {
     let t = T::new();
@@ -2312,14 +2308,9 @@ fn catalog_hooks() {
         "select coalesce((select amopopr::oid::text from pg_amop where amopfamily = 1976 and amoplefttype = 23 and amoprighttype = 25 and amopstrategy = 3), '')",
         member(1976, 23, 25, Strategy::Equal),
     );
-    // The member that a search on a key runs for an operator
-    // (match_opclause_to_indexcol): the operator, or its commutator when the
-    // key is the right operand, in the family of the default btree operator
-    // class of the type of the key. The cases are int4 < int8 with the key
-    // on each side, int4 = int4, which is its own commutator, int4 = int4 on
-    // a text key, text > text, int4 + int4, which is no member, int4 - int4,
-    // which has no commutator, and xid = xid, whose type has no btree
-    // operator class.
+    // The member that an index search runs for an operator. Cases: int4 < int8 with the key
+    // on each side, int4 = int4, int4 = int4 on a text key, text > text, int4 + int4 (no
+    // member), int4 - int4 (no commutator) and xid = xid (no btree operator class).
     let key_member = |operator: u32, key: u32, key_is_right: bool| {
         typer
             .key_member(OperatorId(operator), TypeId(key), key_is_right)
@@ -2375,14 +2366,8 @@ fn catalog_hooks() {
         "select coalesce((select amopstrategy || ' ' || amoplefttype::oid || ' ' || amoprighttype::oid from pg_amop where amopfamily = (select opcfamily from pg_opclass where opcmethod = 403 and opcdefault and opcintype = 28) and amoppurpose = 's' and amopopr = 352), '')",
         key_member(352, 28, false),
     );
-    // The hash support functions with which a hash join runs an operator
-    // (op_hashjoinable and get_op_hash_functions): the operator has
-    // oprcanhash, and it is the `=` of a hash operator family, which has a
-    // hash function for the type of each operand. The cases are the `=` of
-    // int4, of int4 with int8, of text, which is in two hash families with
-    // the same function, of numeric, of bpchar and of float8. Then three
-    // operators that no hash join runs: the `=` of bit and of date with
-    // timestamp, which have no hash family, and int4 < int8.
+    // The hash functions for a hash join. Cases: `=` of int4, int4 with int8, text, numeric,
+    // bpchar and float8. Not hashable: `=` of bit and of date with timestamp, and int4 < int8.
     let hash_functions = |operator: u32, left: u32| {
         typer
             .hash_functions(OperatorId(operator), TypeId(left))
@@ -2431,10 +2416,8 @@ fn catalog_hooks() {
         "select coalesce((select l.amproc::oid || ' ' || r.amproc::oid from pg_operator o join pg_amop a on a.amopopr = o.oid and a.amopmethod = 405 and a.amopstrategy = 1 join pg_amproc l on l.amprocfamily = a.amopfamily and l.amproclefttype = a.amoplefttype and l.amprocrighttype = a.amoplefttype and l.amprocnum = 1 join pg_amproc r on r.amprocfamily = a.amopfamily and r.amproclefttype = a.amoprighttype and r.amprocrighttype = a.amoprighttype and r.amprocnum = 1 where o.oid = 2347 and o.oprcanhash order by a.amopfamily limit 1), '')",
         hash_functions(2347, 1082),
     );
-    // The `=` of arrays has oprcanhash for every array. The type cache
-    // says whether the element type can be hashed. With enable_nestloop and
-    // enable_mergejoin off, EXPLAIN of PostgreSQL 18.7 gives a Hash Join for
-    // `int4[] = int4[]` and a disabled Nested Loop for `bit(3)[] = bit(3)[]`.
+    // Array `=` hashes only when the element type does. PostgreSQL 18.7 picks a Hash Join for
+    // `int4[] = int4[]` and not for `bit(3)[] = bit(3)[]`.
     assert_eq!(hash_functions(1070, 1007), "626 626");
     assert_eq!(hash_functions(1070, 1561), "");
     t.done();

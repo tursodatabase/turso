@@ -1,5 +1,5 @@
-//! The checks of the declared types of a function that PostgreSQL makes when
-//! it creates the function (catalog/pg_proc.c).
+//! The checks that PostgreSQL makes on a function's declared types when it creates the
+//! function (catalog/pg_proc.c).
 
 use turso_pg_catalog::errcodes;
 
@@ -24,7 +24,6 @@ impl Typer {
             )
             .with_detail(detail));
         }
-        // check_valid_internal_signature
         if return_type == INTERNALOID && !argument_types.contains(&INTERNALOID) {
             return Err(Error::new(
                 errcodes::ERRCODE_INVALID_FUNCTION_DEFINITION,
@@ -78,9 +77,7 @@ impl Typer {
         Ok(has_polymorphic_argument)
     }
 
-    /// `check_valid_polymorphic_signature` of parse_coerce.c: the detail of
-    /// the error when the parameters do not decide the polymorphic result
-    /// type.
+    /// Port of `check_valid_polymorphic_signature`.
     fn check_valid_polymorphic_signature(
         &self,
         return_type: Oid,

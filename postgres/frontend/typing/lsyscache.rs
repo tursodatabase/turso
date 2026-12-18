@@ -1,6 +1,6 @@
 // Translated from PostgreSQL 18.4, src/backend/utils/cache/lsyscache.c, src/backend/parser/parse_type.c and src/backend/utils/adt/format_type.c. See licenses/postgres-license.md.
 
-//! The convenience lookups of `lsyscache.c`, and `format_type`.
+//! Port of the lookup helpers of lsyscache.c, and of `format_type`.
 
 use crate::typing::catalog::{Oid, OperatorRow, ProcRow, TypeRow};
 use crate::typing::error::{Error, Result};
@@ -10,8 +10,7 @@ use crate::typing::oids::*;
 use crate::typing::typer::Typer;
 
 impl Typer {
-    /// The pg_type row `typid`. A missing row is PostgreSQL's
-    /// "cache lookup failed for type".
+    /// The pg_type row `typid`, or "cache lookup failed for type".
     pub(super) fn type_row(&self, typid: Oid) -> Result<TypeRow> {
         self.catalog
             .type_by_oid(typid)
@@ -45,8 +44,7 @@ impl Typer {
         self.get_base_type_and_typmod(typid, &mut typmod)
     }
 
-    /// `getBaseTypeAndTypmod`: the type under a domain and the modifier that
-    /// the domain gives it.
+    /// Port of `getBaseTypeAndTypmod`.
     pub(super) fn get_base_type_and_typmod(&self, mut typid: Oid, typmod: &mut i32) -> Result<Oid> {
         loop {
             let typ_tup = self.type_row(typid)?;
@@ -87,8 +85,7 @@ impl Typer {
             .map_or(INVALID_OID, |row| row.typarray)
     }
 
-    /// `get_promoted_array_type`: the array type over `typid`, or `typid`
-    /// itself when it is an array type, else 0.
+    /// Port of `get_promoted_array_type`: the array type over `typid`, or `typid` if it is one.
     pub(super) fn get_promoted_array_type(&self, typid: Oid) -> Oid {
         let array_type = self.get_array_type(typid);
         if oid_is_valid(array_type) {
@@ -100,8 +97,7 @@ impl Typer {
         INVALID_OID
     }
 
-    /// `get_base_element_type`: the element type of an array type or of a
-    /// domain over an array type, else 0.
+    /// Port of `get_base_element_type`. Also looks through a domain over an array.
     pub(super) fn get_base_element_type(&self, mut typid: Oid) -> Oid {
         loop {
             let Some(typ_tup) = self.catalog.type_by_oid(typid) else {
@@ -188,8 +184,7 @@ impl Typer {
             .map_or(INVALID_OID, |row| row.rngmultitypid)
     }
 
-    /// `typeOrDomainTypeRelid`: the relation of a composite type or of a
-    /// domain over one, else 0.
+    /// Port of `typeOrDomainTypeRelid`.
     fn type_or_domain_type_relid(&self, mut type_id: Oid) -> Result<Oid> {
         loop {
             let type_tup = self.type_row(type_id)?;
@@ -205,15 +200,10 @@ impl Typer {
         Ok(oid_is_valid(self.type_or_domain_type_relid(type_id)?))
     }
 
-    /// `typeInheritsFrom` and `typeIsOfTypedTable` of parse_coerce.c:
-    /// whether a value of the row type `input` is a value of the row type
-    /// `target` too.
+    /// `typeInheritsFrom` and `typeIsOfTypedTable`: whether an `input` row is also a `target` row.
     pub(super) fn row_type_is_a(&self, _input: Oid, _target: Oid) -> bool {
-        // FIXME(pg-inherits): PostgreSQL reads pg_inherits (a table that
-        // inherits from the table of `target`) and pg_class.reloftype (a
-        // table of the composite type `target`). Turso has neither table
-        // inheritance nor typed tables, so no row type is another. Lookups
-        // in pg_inherits and pg_class replace this.
+        // FIXME(pg-inherits): Turso has no table inheritance and no typed tables, so no row
+        // type is another. Lookups in pg_inherits and pg_class.reloftype replace this.
         false
     }
 
@@ -227,8 +217,7 @@ impl Typer {
         Ok(self.proc_row(funcid)?.provariadic)
     }
 
-    /// `get_opfamily_member`: the operator of `opfamily` for these operand
-    /// types and this strategy, else 0.
+    /// Port of `get_opfamily_member`. 0 when there is none.
     pub(super) fn get_opfamily_member(
         &self,
         opfamily: Oid,
@@ -254,15 +243,14 @@ impl Typer {
             .unwrap_or(INVALID_OID)
     }
 
-    /// `stringTypeDatum` of parse_type.c: reads `text` as a value of the
-    /// type `typ` with the input function of the type.
+    /// Port of `stringTypeDatum`: reads `text` with the type's input function.
     pub(super) fn string_type_datum(
         &self,
         typ: &TypeRow,
         text: &str,
         atttypmod: i32,
     ) -> Result<turso_ast::Datum> {
-        // getTypeIOParam: an array type passes its element type.
+        // An array type passes its element type (getTypeIOParam).
         let typioparam = if oid_is_valid(typ.typelem) {
             typ.typelem
         } else {
@@ -281,8 +269,7 @@ impl Typer {
         self.format_type_extended(type_oid, Some(typemod))
     }
 
-    /// `format_type_extended`. `typemod` None is a call without
-    /// `FORMAT_TYPE_TYPEMOD_GIVEN`.
+    /// Port of `format_type_extended`. `typemod` None means no `FORMAT_TYPE_TYPEMOD_GIVEN`.
     fn format_type_extended(&self, mut type_oid: Oid, typemod: Option<i32>) -> Result<String> {
         let mut typeform = self.type_row(type_oid)?;
         let array_base_type = typeform.typelem;
@@ -294,15 +281,12 @@ impl Typer {
         let typemod_given = typemod.is_some();
         let with_typemod = typemod.filter(|typemod| *typemod >= 0);
         let print = |name: &str, typemod: i32| self.print_typmod(name, typemod, typeform.typmodout);
-        // For a type with both names, the name with the modifier and the
-        // name without it differ.
         let either = |short: &str, long: &str| match with_typemod {
             Some(typemod) => print(short, typemod),
             None => long.to_string(),
         };
         let buf = match type_oid {
-            // bit and character with a modifier of -1 take the catalog name
-            // (bit, bpchar), because the SQL name alone means length 1.
+            // With typmod -1, use bit and bpchar: the SQL name alone means length 1.
             BITOID => match with_typemod {
                 Some(typemod) => Some(print("bit", typemod)),
                 None if typemod_given => None,
@@ -376,8 +360,7 @@ pub(super) fn is_true_array_type(typeform: &TypeRow) -> bool {
     oid_is_valid(typeform.typelem) && typeform.typsubscript == F_ARRAY_SUBSCRIPT_HANDLER
 }
 
-/// `quote_identifier` of ruleutils.c with `quote_all_identifiers` off: quotes
-/// a name that the scanner would not read back as the same identifier.
+/// Port of `quote_identifier` with `quote_all_identifiers` off.
 pub(super) fn quote_identifier(ident: &str) -> String {
     let mut chars = ident.chars();
     let first_ok = matches!(chars.next(), Some('a'..='z' | '_'));

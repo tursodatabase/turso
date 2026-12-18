@@ -1,8 +1,7 @@
 // Translated from PostgreSQL 18.4, src/backend/commands/tablecmds.c. See licenses/postgres-license.md.
 
-//! The equality operators with which a foreign key compares its columns with
-//! the columns of the parent key (the type loop of
-//! `ATAddForeignKeyConstraint`).
+//! Port of the type loop of `ATAddForeignKeyConstraint`: the equality operators that a
+//! foreign key uses to compare its columns with the parent key.
 
 use turso_pg_catalog::errcodes;
 
@@ -12,8 +11,8 @@ use crate::typing::error::{Error, Result};
 use crate::typing::oids::*;
 use crate::typing::typer::Typer;
 
-/// The equality operators of one column of a foreign key: the columns
-/// conpfeqop, conppeqop and conffeqop of pg_constraint.
+/// The equality operators of one foreign key column (pg_constraint's conpfeqop,
+/// conppeqop and conffeqop).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ForeignKeyOperators {
     /// Compares a value of the parent key column (left) with a value of the
@@ -67,15 +66,12 @@ impl Typer {
         );
         let eqstrategy = BT_EQUAL_STRATEGY;
 
-        // There had better be a primary equality operator for the index.
         let ppeqop = self.get_opfamily_member(opfamily, opcintype, opcintype, eqstrategy);
         assert!(
             oid_is_valid(ppeqop),
             "missing operator {eqstrategy}({opcintype},{opcintype}) in opfamily {opfamily}"
         );
 
-        // Are there equality operators that take exactly the FK type? Look
-        // through any domain.
         let fktyped = self.get_base_type(fktype)?;
         let mut pfeqop = self.get_opfamily_member(opfamily, opcintype, fktyped, eqstrategy);
         let mut ffeqop = if oid_is_valid(pfeqop) {
@@ -86,9 +82,8 @@ impl Typer {
         let mut child_cast = None;
 
         if !(oid_is_valid(pfeqop) && oid_is_valid(ffeqop)) {
-            // An implicit cast of both column types to opcintype, which can
-            // be polymorphic (anyarray, anyenum): both types must cast to it
-            // together, so int[] and point[] do not pass.
+            // Both types must cast to opcintype together, because it can be polymorphic. So int[]
+            // and point[] do not pass.
             if self.can_coerce_type(
                 &[pktype, fktype],
                 &[opcintype, opcintype],
@@ -112,10 +107,8 @@ impl Typer {
             )));
         }
 
-        // PostgreSQL 18 then refuses two different collations of the key
-        // columns when either is nondeterministic (42P21). Every collation of
-        // tursopg is deterministic (pg_collation has only the built-in rows,
-        // and CREATE COLLATION is refused), so that check cannot fail here.
+        // PostgreSQL 18 then refuses mixed collations when one is nondeterministic (42P21).
+        // Turso has only deterministic collations, so that check cannot fail.
 
         Ok(ForeignKeyOperators {
             pfeqop,
@@ -137,11 +130,9 @@ impl Typer {
     pub(crate) fn foreign_key_cast_type(&self, typid: Oid) -> Result<turso_ast::Type> {
         let row = self.type_row(typid)?;
         if row.typtype == TYPTYPE_PSEUDO {
-            // FIXME(pg-catalog): PostgreSQL writes the cast to the input
-            // type of the operator class, which can be polymorphic, such as
-            // anyarray, and the parser takes such a cast for no cast. The
-            // typer has no cast to a polymorphic type. A comparison with
-            // the operator of conpfeqop and no cast replaces this refusal.
+            // FIXME(pg-catalog): PostgreSQL casts to the opclass input type, which can be
+            // polymorphic. The typer cannot cast to a polymorphic type. Comparing with conpfeqop
+            // and no cast replaces this refusal.
             return Err(Error::unsupported(format!(
                 "a foreign key whose child values PostgreSQL casts to the type {} is not supported",
                 self.format_type_be(typid)?

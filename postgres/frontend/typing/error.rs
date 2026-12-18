@@ -1,12 +1,10 @@
-//! The error that typing a statement gives: the fields of PostgreSQL's
-//! `ereport` that a client reads.
+//! The typer's error: the fields of PostgreSQL's `ereport` that a client reads.
 
 use std::fmt;
 
 use turso_pg_catalog::errcodes;
 
-/// An error of parse analysis, with the SQLSTATE, the message, the detail and
-/// the hint that PostgreSQL 18 gives for it.
+/// A parse analysis error, with PostgreSQL 18's SQLSTATE, message, detail and hint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Error {
     /// The SQLSTATE code (five characters).
@@ -38,8 +36,7 @@ impl Error {
         self
     }
 
-    /// An `elog(ERROR, ...)` of PostgreSQL: a state that the catalog or the
-    /// caller must not produce.
+    /// PostgreSQL's `elog(ERROR, ...)`: a state that the catalog or the caller must not produce.
     pub(super) fn internal(message: impl Into<String>) -> Self {
         Self::new(errcodes::ERRCODE_INTERNAL_ERROR, message)
     }

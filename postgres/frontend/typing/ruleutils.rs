@@ -1,9 +1,8 @@
 // Translated from PostgreSQL 18.4, src/backend/utils/adt/ruleutils.c and
 // src/backend/catalog/namespace.c. See licenses/postgres-license.md.
 
-//! The names that PostgreSQL's printer of expressions (ruleutils.c) writes
-//! for a function, an operator and a collation: bare when the search path
-//! finds the same catalog row by the bare name, else with the schema.
+//! The names that PostgreSQL's expression printer (ruleutils.c) writes for functions,
+//! operators and collations: bare when the search path finds the same row, else qualified.
 
 use crate::typing::catalog::Oid;
 use crate::typing::error::{Error, Result};
@@ -27,8 +26,7 @@ impl Typer {
     ) -> Result<(String, bool)> {
         let procform = self.proc_row(funcid)?;
         let proname = &procform.proname;
-        // "any" variadics are not treated as variadics for listing: their
-        // arguments are not put in an array.
+        // VARIADIC "any" arguments are not put in an array, so they do not count.
         let use_variadic = if oid_is_valid(procform.provariadic) && procform.provariadic != ANYOID {
             true
         } else {
@@ -107,8 +105,7 @@ impl Typer {
         ))
     }
 
-    /// `CollationIsVisible`: whether the bare name of the collation finds
-    /// it (`CollationGetCollid`).
+    /// Port of `CollationIsVisible`.
     fn collation_is_visible(&self, collid: Oid, collname: &str, collnamespace: Oid) -> bool {
         if collnamespace != PG_CATALOG_NAMESPACE && !self.path.schemas().contains(&collnamespace) {
             return false;
@@ -121,7 +118,7 @@ impl Typer {
             == Some(collid)
     }
 
-    /// `get_namespace_name_or_temp`, for a schema that a catalog row names.
+    /// Port of `get_namespace_name_or_temp`.
     fn namespace_name(&self, namespace: Oid) -> Result<String> {
         self.catalog
             .namespace_name(namespace)
@@ -149,7 +146,7 @@ impl Typer {
     }
 }
 
-/// `quote_qualified_identifier`.
+/// Port of `quote_qualified_identifier`.
 fn quote_qualified_identifier(qualifier: Option<&str>, ident: &str) -> String {
     match qualifier {
         Some(qualifier) => format!(

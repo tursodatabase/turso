@@ -1,5 +1,4 @@
-// The keywords of PostgreSQL 18 that are not unreserved (src/include/parser/kwlist.h),
-// in the order of that file, which is sorted.
+// The PostgreSQL 18 keywords that are not unreserved (kwlist.h), sorted as in that file.
 pub(super) const QUOTED_KEYWORDS: [&str; 164] = [
     "all",
     "analyse",
