@@ -1861,6 +1861,22 @@ test pg-publication-dump-discovery-is-empty {
 }
 expect {}
 
+# pg_dump 18 sends these queries to a server of version 18.
+test pg-publication-and-pg-subscription-have-the-columns-of-postgresql-18 {
+    SELECT p.tableoid, p.oid, p.pubname, p.pubowner, p.puballtables,
+           p.pubinsert, p.pubupdate, p.pubdelete, p.pubtruncate, p.pubviaroot,
+           p.pubgencols
+    FROM pg_publication p;
+    SELECT s.subname, s.subrunasowner, s.subfailover, s.suborigin FROM pg_subscription s;
+}
+expect {}
+
+# psql 18 reads this column for `\dO` from a server of version 17 or later.
+test pg-collation-has-the-locale-column-of-postgresql-18 {
+    SELECT collname, colllocale FROM pg_collation WHERE collname = 'no_such_collation';
+}
+expect {}
+
 test pg-publication-rel-tableoid-is-selectable {
     SET search_path TO '';
     SELECT tableoid, oid, prpubid, prrelid,
