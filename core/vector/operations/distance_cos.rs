@@ -147,9 +147,14 @@ fn vector_f32_sparse_distance_cos(v1: VectorSparse<f32>, v2: VectorSparse<f32>) 
         v2_pos += 1;
     }
 
-    // Check for zero norms
-    if norm1 == 0.0 || norm2 == 0.0 {
-        return f64::NAN;
+    // Same zero-vector rule as the dense paths (and simsimd): two zero
+    // vectors are identical, and a zero vector is maximally distant from any
+    // other vector.
+    if norm1 == 0.0 && norm2 == 0.0 {
+        return 0.0;
+    }
+    if dot == 0.0 {
+        return 1.0;
     }
 
     1.0 - dot / (norm1 * norm2).sqrt()
@@ -215,6 +220,25 @@ mod tests {
             ) - vector_f32_distance_cos_simsimd(&[1.0, 2.0, 0.0], &[0.0, 1.0, 3.0]))
             .abs()
                 < 1e-7
+        );
+    }
+
+    #[test]
+    fn test_vector_distance_cos_f32_sparse_zero_vectors() {
+        fn sparse<'a>(idx: &'a [u32], values: &'a [f32]) -> VectorSparse<'a, f32> {
+            VectorSparse { idx, values }
+        }
+        assert_eq!(
+            vector_f32_sparse_distance_cos(sparse(&[], &[]), sparse(&[], &[])),
+            0.0
+        );
+        assert_eq!(
+            vector_f32_sparse_distance_cos(sparse(&[], &[]), sparse(&[0], &[1.0])),
+            1.0
+        );
+        assert_eq!(
+            vector_f32_sparse_distance_cos(sparse(&[0], &[1.0]), sparse(&[], &[])),
+            1.0
         );
     }
 
