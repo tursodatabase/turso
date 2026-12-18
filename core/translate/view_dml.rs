@@ -987,14 +987,15 @@ pub(super) fn compile(
             returning,
         ),
     }?;
-    // The statement writes no row itself, and a view has no constraint, so
-    // only RETURNING can make it abort after a trigger wrote a row, as for a
-    // table (see stmt_journal.rs). A trigger body or a function that can
-    // abort marks the program when it is emitted. Without these, a statement
-    // in a transaction keeps the rows that its triggers wrote before an
-    // error, as in SQLite (usesStmtJournal = isMultiWrite && mayAbort).
+    // The statement writes no row itself, and a view has no constraint. As
+    // SQLite, which codes RETURNING as a trigger of the statement, only the
+    // code that can fail makes the statement able to abort, and that code
+    // marks the program when it is emitted: a trigger body that can abort,
+    // and a function call, also in RETURNING. Without these, a statement in
+    // a transaction keeps the rows that its triggers wrote before an error,
+    // as in SQLite (usesStmtJournal = isMultiWrite && mayAbort).
     program.set_multi_write(true);
-    program.set_may_abort(has_returning);
+    program.set_may_abort(false);
     Ok(())
 }
 
