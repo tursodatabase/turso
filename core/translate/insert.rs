@@ -903,7 +903,7 @@ pub(super) fn compile_insert(
         .table
         .is_strict
         .then(|| BTreeTable::type_check_table_ref(ctx.table, None));
-    let stores_array = |column: &Column| column.is_engine_array();
+    let stores_array = |column: &Column| column.is_array();
     let types_checked_first = insertion.has_generated_columns()
         || has_before_triggers
         || resolver.catalog.dialect.converts_values_before_not_null();

@@ -122,7 +122,7 @@ fn emit_generated_columns(
             };
             let target_reg = dml_ctx.to_column_reg(idx);
             let stores_value = dml_ctx.holds_stored_value(idx);
-            if stores_value && column.is_engine_array() {
+            if stores_value && column.is_array() {
                 // ArrayEncode changes the register in place below, so the expression must
                 // write the register again for each row.
                 translate_expr_no_constant_opt(
@@ -182,5 +182,5 @@ pub(in crate::translate) fn sets_engine_array_column(
         .columns()
         .iter()
         .enumerate()
-        .any(|(idx, column)| set_columns.get(idx) && column.is_engine_array())
+        .any(|(idx, column)| set_columns.get(idx) && column.is_array())
 }

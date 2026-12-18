@@ -4940,7 +4940,7 @@ fn autoindex_prefilter(
             let column = &table_reference.columns()[column_pos];
             let depends_on_another_table = !constraint.lhs_mask.is_empty();
             let is_virtual_column = column.is_virtual_generated();
-            let is_array = column.is_array();
+            let is_array = column.array_dimensions() > 0;
             if depends_on_another_table || is_virtual_column || is_array {
                 continue;
             }

@@ -127,9 +127,7 @@ pub fn emit_stored_column(
                     .is_some_and(|default| add_column_leaves_default_unstored(default))
             });
             match unstored_default {
-                Some(default_expr) if column.is_engine_array() => {
-                    Some((table, column, default_expr))
-                }
+                Some(default_expr) if column.is_array() => Some((table, column, default_expr)),
                 // A plain column's default is stored as written; without a
                 // DEFAULT, a row written before ADD COLUMN reads NULL.
                 Some(_) | None => None,

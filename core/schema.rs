@@ -3267,7 +3267,7 @@ impl Schema {
             if let Some(column) = btree
                 .columns
                 .iter()
-                .find(|column| column.is_engine_array() || !is_builtin_strict_type(&column.ty_str))
+                .find(|column| column.is_array() || !is_builtin_strict_type(&column.ty_str))
             {
                 return Err(LimboError::ParseError(format!(
                     "column {}.{} has a custom type. {CUSTOM_TYPES_REMOVED_ADVICE}",
@@ -5326,7 +5326,7 @@ impl BTreeTable {
         table: &Arc<BTreeTable>,
         only_columns: Option<&ColumnMask>,
     ) -> Arc<BTreeTable> {
-        if !table.columns.iter().any(Column::is_engine_array) {
+        if !table.columns.iter().any(Column::is_array) {
             return Arc::clone(table);
         }
         let mut modified = (**table).clone();
@@ -5334,7 +5334,7 @@ impl BTreeTable {
             if only_columns.is_some_and(|only| !only.get(i)) {
                 col.ty_str = "ANY".to_string();
                 col.override_affinity(Affinity::Blob);
-            } else if col.is_engine_array() {
+            } else if col.is_array() {
                 // Arrays are stored as record-format blobs.
                 col.ty_str = "BLOB".to_string();
                 col.override_affinity(Affinity::Blob);
@@ -5351,7 +5351,7 @@ impl BTreeTable {
         table: &Arc<BTreeTable>,
         only_columns: Option<&ColumnMask>,
     ) -> Result<Arc<BTreeTable>> {
-        if !table.columns.iter().any(Column::is_engine_array) {
+        if !table.columns.iter().any(Column::is_array) {
             return Ok(Arc::clone(table));
         }
         let mut modified = (**table).clone();
@@ -5363,7 +5363,7 @@ impl BTreeTable {
                     continue;
                 }
             }
-            if col.is_engine_array() {
+            if col.is_array() {
                 // Pre-encode: user input can be text ('[1,2]') or blob (ARRAY[]),
                 // so accept ANY here; the encoder handles conversion.
                 col.ty_str = "ANY".to_string();
@@ -5399,7 +5399,7 @@ impl BTreeTable {
             }
             let uses_array = std::iter::once(idx)
                 .chain(graph.dependencies[idx].iter())
-                .any(|i| self.columns[i].is_engine_array());
+                .any(|i| self.columns[i].is_array());
             if uses_array {
                 bail_parse_error!(
                     "stored generated columns cannot use array, STRUCT, or UNION types"
@@ -5676,7 +5676,7 @@ impl BTreeTable {
                     }
                     sql.push(')');
                 }
-                if column.is_array() {
+                if column.array_dimensions() > 0 {
                     sql.push_str("[]");
                 }
             }
@@ -8237,7 +8237,7 @@ impl Column {
     /// Sets up an engine array column of a STRICT table: blob type and affinity, and array
     /// key order. Every path that adds a column calls it, so ALTER TABLE matches a reload.
     pub(crate) fn resolve_array_storage(&mut self) -> Result<()> {
-        if self.is_engine_array() {
+        if self.is_array() {
             // Arrays are stored as record-format blobs regardless of element type.
             self.set_ty(Type::Blob);
             self.override_affinity(Affinity::Blob);
@@ -8311,19 +8311,14 @@ impl Column {
     pub fn set_hidden(&mut self, v: bool) {
         self.info.set_hidden(v)
     }
-    /// Whether the declared type is written as an array, such as `INTEGER[]`.
-    /// For what the column stores, use [Self::is_engine_array].
+    /// Whether the column stores core's own array format (a record blob from ArrayEncode).
+    /// False for a typed column: its dialect type says whether it is an array.
+    /// For the `[]` of the declared type, use [Self::array_dimensions].
     #[inline]
     pub fn is_array(&self) -> bool {
-        self.info.is_array()
-    }
-    /// Whether the column stores core's own array format (a record blob from ArrayEncode).
-    /// Never true for a typed column.
-    #[inline]
-    pub(crate) fn is_engine_array(&self) -> bool {
         self.info.is_array() && self.value_type.is_none()
     }
-    /// Number of array dimensions (0 = scalar, 1 = `[]`, 2 = `[][]`, etc.)
+    /// The number of `[]` in the declared type: 0 for a scalar, 2 for `int[][]`.
     #[inline]
     pub fn array_dimensions(&self) -> u32 {
         self.info.array_dimensions()
