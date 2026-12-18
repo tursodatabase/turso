@@ -263,11 +263,11 @@ impl FromClause {
         deps
     }
 
-    pub fn into_join_table(&self, tables: &[Table]) -> JoinTable {
+    pub fn to_join_table(&self, tables: &[Table]) -> JoinTable {
         let self_table = if let SelectTable::Table(table) = &self.table {
             table.clone()
         } else {
-            unimplemented!("into_join_table is only implemented for Table");
+            unimplemented!("to_join_table is only implemented for Table");
         };
 
         let first_table = tables
