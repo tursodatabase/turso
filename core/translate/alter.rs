@@ -1195,7 +1195,7 @@ pub fn translate_alter_table(
                     // that the domain's constraints run on it.
                     let domain_without_default = column.default.is_none()
                         && matches!(
-                            resolver.typing.null_of_column(&column, resolver)?,
+                            resolver.typing.implicit_null_default(&column, resolver)?,
                             Some(ast::Expr::Typed(typed))
                                 if matches!(*typed, ast::Typed::CoerceToDomain { .. })
                         );

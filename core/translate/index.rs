@@ -526,9 +526,9 @@ pub(super) fn check_index_key_column_type(
         crate::dialect::KeyRequirement::Order,
     )?;
     // FIXME(pg-opfamily): the MVCC index store cannot handle a comparison that fails, so we
-    // refuse a typed key unless its comparison is total ([crate::dialect::DialectCompareFunc::total]).
+    // refuse a typed key unless its comparison is infallible ([crate::dialect::DialectCompareFunc::infallible]).
     // PostgreSQL indexes any type with a btree opclass. An MVCC store that can fail fixes this.
-    if mvcc && matches!(&order, CollationSeq::Dialect(ordering) if !ordering.is_total()) {
+    if mvcc && matches!(&order, CollationSeq::Dialect(ordering) if !ordering.is_infallible()) {
         return Err(crate::translate::collate::no_native_comparison_error());
     }
     Ok(())

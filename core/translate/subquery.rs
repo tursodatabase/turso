@@ -699,7 +699,7 @@ fn finish_in_subquery_plan(
     plan: &mut Plan,
     subquery_id: TableInternalId,
     lhs: &mut ast::Expr,
-    tests: Vec<ast::InColumnTest>,
+    tests: Vec<ast::InSubqueryColumnTest>,
     referenced_tables: &TableReferences,
     resolver: &Resolver,
 ) -> Result<SubqueryType> {
@@ -831,7 +831,7 @@ fn finish_in_subquery_plan(
 fn check_typed_in_subquery(
     lhs: &ast::Expr,
     referenced_tables: &TableReferences,
-    tests: &[ast::InColumnTest],
+    tests: &[ast::InSubqueryColumnTest],
     resolver: &Resolver,
 ) -> Result<crate::translate::collate::CollationSeq> {
     let typing = resolver.typing.typer();
@@ -2567,7 +2567,7 @@ fn emit_converted_in_subquery(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     mut plan: Plan,
-    tests: &[ast::InColumnTest],
+    tests: &[ast::InSubqueryColumnTest],
 ) -> Result<()> {
     let index_destination = plan
         .select_query_destination()

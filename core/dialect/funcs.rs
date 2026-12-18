@@ -48,7 +48,7 @@ pub trait DialectCompareFunc: Debug + Send + Sync {
 
     /// True when [Self::compare] never fails. An MVCC index needs this, because it compares
     /// keys through `Ord`. False is always safe: MVCC then refuses the key.
-    fn total(&self, site: &CallSite) -> bool;
+    fn infallible(&self, site: &CallSite) -> bool;
 }
 
 /// An aggregate function, such as `sum(x)`.
@@ -192,7 +192,7 @@ pub struct DialectOrdering {
     pub(crate) order: super::KeyOrder,
     site: CallSite,
     func: Arc<dyn DialectCompareFunc>,
-    /// The answer of [DialectCompareFunc::total].
+    /// The answer of [DialectCompareFunc::infallible].
     total: bool,
 }
 
@@ -214,7 +214,7 @@ impl DialectOrdering {
             input_collation: order.collation,
         };
         let code = typer.compare_func(function)?;
-        let total = code.total(&site);
+        let total = code.infallible(&site);
         Ok(Some(Self {
             ty,
             order,
@@ -224,8 +224,8 @@ impl DialectOrdering {
         }))
     }
 
-    /// See [DialectCompareFunc::total].
-    pub(crate) fn is_total(&self) -> bool {
+    /// See [DialectCompareFunc::infallible].
+    pub(crate) fn is_infallible(&self) -> bool {
         self.total
     }
 

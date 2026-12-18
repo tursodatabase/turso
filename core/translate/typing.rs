@@ -320,7 +320,7 @@ impl TyperHandle {
 
     /// The value of a column with no DEFAULT when the statement gives none. None with no typer.
     /// It is a NULL converted to the column type, so that a domain checks its constraints.
-    pub(super) fn null_of_column(
+    pub(super) fn implicit_null_default(
         &self,
         column: &Column,
         resolver: &crate::translate::emitter::Resolver,
@@ -463,7 +463,7 @@ impl StatementTypingState {
     ) {
         self.aggregates
             .borrow_mut()
-            .push((query_free_aggregate(call), aggregate));
+            .push((aggregate_at_level_zero(call), aggregate));
     }
 
     /// The function that [Self::add_aggregate] kept for `call`.
@@ -471,7 +471,7 @@ impl StatementTypingState {
         &self,
         call: &Expr,
     ) -> crate::sync::Arc<crate::dialect::DialectAggregate> {
-        let call = query_free_aggregate(call);
+        let call = aggregate_at_level_zero(call);
         self.aggregates
             .borrow()
             .iter()
@@ -853,7 +853,7 @@ fn assert_typed(expr: &Expr) {
 }
 
 /// `call` with `levels_up` 0, so that a copy of the call in another query matches it.
-fn query_free_aggregate(call: &Expr) -> Expr {
+fn aggregate_at_level_zero(call: &Expr) -> Expr {
     let mut call = call.clone();
     let Expr::Typed(typed) = &mut call else {
         unreachable!("a typed aggregate call is an Aggregate node");

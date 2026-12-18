@@ -150,10 +150,10 @@ impl Dialect for DialectThatCannotParse {
         format_table_sql(tbl_name, body)
     }
 
-    fn table_statement_with_call_schemas(
+    fn qualify_calls_in_ddl(
         &self,
         _statement: &str,
-        _calls: &[crate::dialect::CallSchema],
+        _calls: &[crate::dialect::CallQualifier],
     ) -> Result<String> {
         unreachable!("the typer of this dialect gives no schema for a function")
     }

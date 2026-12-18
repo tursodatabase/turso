@@ -3883,7 +3883,7 @@ mod typing {
             compare_keys(function.id, site.input_collation, &lhs, &rhs)
         }
 
-        fn total(&self, site: &CallSite) -> bool {
+        fn infallible(&self, site: &CallSite) -> bool {
             // The comparison of two texts fails for the text `!`.
             site.function != Some(TEXT_CMP)
         }
@@ -4420,9 +4420,9 @@ mod typing {
         fn sql_function_body(
             &self,
             function: FunctionId,
-        ) -> Result<Option<turso_core::dialect::SqlBody>> {
+        ) -> Result<Option<turso_core::dialect::SqlFunctionBody>> {
             Ok(
-                sql_function_body(function).map(|body| turso_core::dialect::SqlBody {
+                sql_function_body(function).map(|body| turso_core::dialect::SqlFunctionBody {
                     name: find_function(function)
                         .expect("a function written in SQL is in FUNCTIONS")
                         .name
@@ -5285,7 +5285,7 @@ mod typing {
                         query_type: ast::SubqueryType::In {
                             cursor_id,
                             affinity_str,
-                            tests: vec![ast::InColumnTest {
+                            tests: vec![ast::InSubqueryColumnTest {
                                 operator,
                                 input_collation,
                                 value,

@@ -5,7 +5,7 @@ pub mod keyword;
 pub mod typed;
 
 pub use typed::{
-    BooleanTest, CoercionForm, CollationId, Datum, DialectType, FunctionId, InColumnTest,
+    BooleanTest, CoercionForm, CollationId, Datum, DialectType, FunctionId, InSubqueryColumnTest,
     OperatorId, OperatorName, SqlValueFunction, SubscriptIndex, TypeId, TypeMod, Typed, Unresolved,
     ValueType,
 };
@@ -995,7 +995,7 @@ pub enum SubqueryType {
         affinity_str: Arc<String>,
         /// The comparison for each subquery column, from the typer. Empty for an untyped dialect,
         /// which compares by `affinity_str`.
-        tests: Vec<InColumnTest>,
+        tests: Vec<InSubqueryColumnTest>,
     },
 }
 

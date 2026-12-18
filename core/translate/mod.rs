@@ -459,7 +459,7 @@ fn new_resolver<'a>(
             .dialect
             .role_is_superuser(schema, connection.current_role())
     {
-        resolver.limit_to_usable_namespaces(connection.current_role());
+        resolver.require_usage_for(connection.current_role());
     }
     resolver.automatic_index = connection.automatic_index();
     resolver.defer_foreign_keys = connection.defer_foreign_keys();

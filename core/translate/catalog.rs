@@ -144,7 +144,7 @@ impl<'a> CatalogContext<'a> {
     /// qualifier is not looked up in a namespace without it, so the search
     /// order leaves those out, and a name qualified with one fails with
     /// `permission denied` (see [`CatalogContext::check_namespace_usage`]).
-    pub(crate) fn limit_to_usable_namespaces(&mut self, role: RoleId) {
+    pub(crate) fn require_usage_for(&mut self, role: RoleId) {
         let (schema, dialect) = (self.schema, self.dialect.clone());
         self.search_order
             .retain(|namespace| role_may_use_namespace(&*dialect, schema, *namespace, role));

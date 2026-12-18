@@ -71,7 +71,7 @@ pub struct ValueType {
 /// How `left IN (subquery)` compares its left side with one column of the subquery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct InColumnTest {
+pub struct InSubqueryColumnTest {
     /// The `=` operator.
     pub operator: OperatorId,
     pub input_collation: CollationId,

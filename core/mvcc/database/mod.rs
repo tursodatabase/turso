@@ -234,7 +234,7 @@ impl SortableIndexKey {
                 // FIXME(pg-opfamily): the index skip list compares keys with `Ord`, which cannot
                 // fail. So it takes only typed keys with a total comparison. Other keys need a
                 // list whose comparison can fail.
-                CollationSeq::Dialect(ordering) if ordering.is_total() => {}
+                CollationSeq::Dialect(ordering) if ordering.is_infallible() => {}
                 CollationSeq::Dialect(_) => {
                     return Err(crate::translate::collate::no_native_comparison_error());
                 }

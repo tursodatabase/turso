@@ -502,8 +502,8 @@ impl<'a> Resolver<'a> {
 
     /// Makes the statement's lookups need USAGE of `role`. Restarts typing so that the typer
     /// uses the same namespaces. Nothing is typed yet.
-    pub(super) fn limit_to_usable_namespaces(&mut self, role: RoleId) {
-        self.catalog.limit_to_usable_namespaces(role);
+    pub(super) fn require_usage_for(&mut self, role: RoleId) {
+        self.catalog.require_usage_for(role);
         self.typing = crate::translate::typing::TyperHandle::start(&self.catalog);
     }
 
@@ -2204,7 +2204,7 @@ pub(super) fn emit_typed_counters(
             crate::translate::expr::translate_row_count(
                 program, offset, "OFFSET", reg_offset, resolver,
             )?;
-            emit_count_for_null(program, reg_offset, 0);
+            emit_default_for_null_count(program, reg_offset, 0);
             Some(reg_offset)
         }
         None => None,
@@ -2220,10 +2220,10 @@ pub(super) fn emit_typed_counters(
             // when a second row is an error.
             QueryDestination::RowValueSubqueryResult { row_count_reg, .. } => {
                 let most = if row_count_reg.is_some() { 2 } else { 1 };
-                emit_count_for_null(program, reg_limit, most);
-                emit_at_most(program, reg_limit, most);
+                emit_default_for_null_count(program, reg_limit, most);
+                emit_clamp_max(program, reg_limit, most);
             }
-            _ => emit_count_for_null(program, reg_limit, -1),
+            _ => emit_default_for_null_count(program, reg_limit, -1),
         }
     }
     Ok(reg_offset.map(|offset| OffsetCounter {
@@ -2233,7 +2233,7 @@ pub(super) fn emit_typed_counters(
 }
 
 /// Sets the integer in `reg` to `most` when it is more than `most`.
-fn emit_at_most(program: &mut ProgramBuilder, reg: usize, most: i64) {
+fn emit_clamp_max(program: &mut ProgramBuilder, reg: usize, most: i64) {
     let most_reg = program.alloc_register();
     program.emit_int(most, most_reg);
     let done = program.allocate_label();
@@ -2250,7 +2250,7 @@ fn emit_at_most(program: &mut ProgramBuilder, reg: usize, most: i64) {
 
 /// Sets the row count in `reg` to `count` when it is NULL. NULL means no LIMIT (a negative
 /// counter) and no OFFSET (0).
-fn emit_count_for_null(program: &mut ProgramBuilder, reg: usize, count: i64) {
+fn emit_default_for_null_count(program: &mut ProgramBuilder, reg: usize, count: i64) {
     let has_count = program.allocate_label();
     program.emit_insn(Insn::NotNull {
         reg,

@@ -110,7 +110,7 @@ pub trait DialectTyper {
     /// The body of a function written in SQL, or None for any other function. Core inlines it.
     /// Example: `CREATE FUNCTION add1(int) RETURNS int LANGUAGE sql AS 'SELECT $1 + 1'` gives
     /// `$1 + 1`, where `$1` is the first parameter.
-    fn sql_function_body(&self, function: ast::FunctionId) -> Result<Option<SqlBody>>;
+    fn sql_function_body(&self, function: ast::FunctionId) -> Result<Option<SqlFunctionBody>>;
 
     /// Returns the function that computes a scalar value.
     /// Example: `lower(x)` is a function. `ARRAY[1, 2]` and `a[1]` are operations that have no
@@ -200,7 +200,7 @@ pub struct DeclaredType {
 
 /// The result of [DialectTyper::sql_function_body].
 #[derive(Debug, Clone)]
-pub struct SqlBody {
+pub struct SqlFunctionBody {
     /// Used in error messages.
     pub name: String,
     pub body: ast::Expr,

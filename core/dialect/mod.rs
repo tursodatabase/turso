@@ -51,7 +51,7 @@ pub use typer::{
     AssignKind, AssignTarget, BinaryExprSide, CallKind, CallResolution, CallSyntax, CallTarget,
     DeclaredType, DialectTyper, DomainCheck, DomainConstraints, ExprClauseKind, FunctionProperties,
     FunctionVolatility, HashKeys, KeyOrder, KeyRequirement, KeySearch, OperatorFamily,
-    ResultListUse, SequenceFunction, SqlBody, StatementTyper, Strategy, UnifyKind,
+    ResultListUse, SequenceFunction, SqlFunctionBody, StatementTyper, Strategy, UnifyKind,
 };
 pub use typing::{DialectTyping, FunctionInfo, Untyped, Volatility};
 
@@ -306,11 +306,7 @@ pub trait Dialect: Send + Sync + 'static {
 
     /// Returns the text of a DDL `statement` with a schema name before each call in `calls`.
     /// A stored definition is read with no search path, so its calls must be qualified.
-    fn table_statement_with_call_schemas(
-        &self,
-        statement: &str,
-        calls: &[CallSchema],
-    ) -> Result<String>;
+    fn qualify_calls_in_ddl(&self, statement: &str, calls: &[CallQualifier]) -> Result<String>;
 
     /// Produce stored SQL after the engine rewrites a `CREATE TABLE` AST.
     ///
@@ -1482,7 +1478,7 @@ pub enum ForeignKeyColumnCountCheck {
 /// A call that a statement writes without a schema, and the schema of the
 /// function that the typer chose for it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct CallSchema {
+pub struct CallQualifier {
     /// The name of the function as the statement writes it.
     pub name: String,
     /// The number of arguments that the statement writes.
