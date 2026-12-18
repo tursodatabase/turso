@@ -128,6 +128,7 @@ pub extern "C" fn turso_connection_set_busy_timeout_ms(
 
 #[no_mangle]
 #[signature(c)]
+#[turso_macros::keep_visibility("C API, declared in turso.h")]
 pub extern "C" fn turso_connection_interrupt(connection: *const c::turso_connection_t) {
     if let Ok(connection) = unsafe { TursoConnection::ref_from_capi(connection) } {
         connection.interrupt();
@@ -149,6 +150,7 @@ impl Drop for CallbackContext {
 
 #[no_mangle]
 #[signature(c)]
+#[turso_macros::keep_visibility("C API, declared in turso.h")]
 pub extern "C" fn turso_connection_set_progress_handler(
     connection: *const c::turso_connection_t,
     n: u64,
@@ -606,6 +608,7 @@ pub extern "C" fn turso_statement_n_change(statement: *const c::turso_statement_
 
 #[no_mangle]
 #[signature(c)]
+#[turso_macros::keep_visibility("C API, declared in turso.h")]
 pub extern "C" fn turso_statement_status(
     statement: *const c::turso_statement_t,
     counter: c::turso_statement_status_t,
