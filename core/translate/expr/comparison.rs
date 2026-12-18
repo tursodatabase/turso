@@ -1,8 +1,6 @@
-//! The one reader of a term that compares two values.
-//!
-//! A planner step that asks what a term compares, and how a search on a key
-//! can use the term, asks it here. So each step reads every kind of
-//! comparison node in the same way.
+//! The one reader of a term that compares two values. Each planner step
+//! that asks what a term compares, or how a search on a key can use the
+//! term, asks it here.
 
 use std::borrow::Cow;
 
@@ -18,9 +16,7 @@ use crate::Result;
 /// A term that compares two values, or a value with each value of a list.
 #[derive(Clone, Copy)]
 pub(crate) struct Comparison<'a> {
-    /// The left operand.
     pub(in crate::translate) lhs: &'a ast::Expr,
-    /// The right operand.
     pub(in crate::translate) rhs: Rhs<'a>,
     /// The rule that compares the operands. It is private, so that no
     /// planner step decides from the kind of the node.
@@ -73,30 +69,27 @@ enum Rule {
 /// What a [Comparison] tests about one of its operands, the key. The other
 /// operand is the probe.
 #[derive(Debug, PartialEq)]
-pub(crate) struct KeyUse {
-    /// What the term tests, read as `key <test> probe`.
-    pub test: ConstraintOperator,
-    /// The order in which the term compares. An index key serves the term
-    /// when the collation of the key column is equal to it. None for a term
-    /// that does not compare in an order, such as LIKE.
-    pub(in crate::translate) ordering: Option<CollationSeq>,
-    /// The conversion that the engine applies to the operands before it
+pub(in crate::translate) struct KeyUse {
+    /// The operator of the term, read as `key <operator> probe`.
+    pub(in crate::translate) operator: ConstraintOperator,
+    /// The collation of the term. An index key serves the term when the
+    /// collation of the key column is equal to it. None for a term that
+    /// does not collate, such as LIKE.
+    pub(in crate::translate) collation: Option<CollationSeq>,
+    /// The affinity that the engine applies to the operands before it
     /// compares them (SQLite's `comparisonAffinity`). None when the engine
-    /// converts nothing.
-    pub(in crate::translate) conversion: Option<Affinity>,
+    /// applies none.
+    pub(in crate::translate) affinity: Option<Affinity>,
     /// The term can be true when the probe is NULL. See
     /// [crate::translate::optimizer::constraints::Constraint::null_matching].
     pub(in crate::translate) null_matching: bool,
 }
 
 /// How a hash table finds the pairs of rows for which a [Comparison] is
-/// true. The table keeps the key of each row of one operand, the build
-/// operand, and the statement looks up the key of each row of the other
-/// operand, the probe operand.
+/// true. The table keeps `build_key` of each row of one operand, and the
+/// statement looks up `probe_key` of each row of the other operand.
 pub(crate) struct HashUse<'a> {
-    /// The key of a row of the build operand.
     pub(in crate::translate) build_key: Cow<'a, ast::Expr>,
-    /// The key of a row of the probe operand.
     pub(in crate::translate) probe_key: Cow<'a, ast::Expr>,
     /// How the hash table hashes and compares two keys. It can hash
     /// ([CollationSeq::can_hash]).
@@ -140,35 +133,31 @@ pub(crate) fn comparison_of(expr: &ast::Expr) -> Result<Option<Comparison<'_>>> 
 }
 
 impl<'a> Comparison<'a> {
-    /// Fails when the two operands cannot be compared. A comparison of the
-    /// engine finds it while it decides its collation, which `ordering` then
-    /// holds for [Comparison::key_use].
+    /// Fails when the two operands cannot be compared. The engine finds it
+    /// while it decides the collation of the term.
     ///
-    /// `ordering` is the place where the caller keeps the collation of this
-    /// term. The collation of a term is the same for each table that the
-    /// term constrains, so a caller that reads the term for several tables
-    /// gives the same place each time.
+    /// `slot` is where the caller keeps that collation. The collation is
+    /// the same for each table that the term constrains, so a caller gives
+    /// the same slot each time it reads the term.
     pub(in crate::translate) fn check_operands(
         &self,
         context: &ExprContext<'_, '_>,
-        ordering: &mut Option<CollationSeq>,
+        slot: &mut Option<CollationSeq>,
     ) -> Result<()> {
-        self.ordering(context, ordering).map(|_| ())
+        self.collation(context, slot).map(|_| ())
     }
 
     /// What the term tests about its operand on `key_side`, when that
     /// operand is the key of a search and the other operand is the probe.
-    /// For the right operand the test is the mirror of the operator:
-    /// `5 > t.b` tests `t.b < 5`. None when a search on that operand cannot
-    /// use the term. For a list of values the test is the one of the left
-    /// operand with each value, and the list is no key.
-    ///
-    /// `ordering` is the place of [Comparison::check_operands].
+    /// For the right operand the operator is mirrored: `5 > t.b` tests
+    /// `t.b < 5`. None when a search on that operand cannot use the term. A
+    /// list of values is no key. `slot` is the one of
+    /// [Comparison::check_operands].
     pub(in crate::translate) fn key_use(
         &self,
         key_side: BinaryExprSide,
         context: &ExprContext<'_, '_>,
-        ordering: &mut Option<CollationSeq>,
+        slot: &mut Option<CollationSeq>,
     ) -> Result<Option<KeyUse>> {
         // The probe is None for a list of values.
         let probe = match (key_side, self.rhs) {
@@ -179,25 +168,23 @@ impl<'a> Comparison<'a> {
         };
         match self.rule {
             Rule::Engine(operator) => {
-                let test = match key_side {
-                    BinaryExprSide::Lhs => operator,
-                    BinaryExprSide::Rhs => opposite_cmp_op(operator),
-                };
                 let is_op = matches!(operator.as_ast_operator(), Some(ast::Operator::Is));
                 Ok(Some(KeyUse {
-                    test,
-                    ordering: self.ordering(context, ordering)?,
-                    conversion: self.conversion(context),
+                    operator: match key_side {
+                        BinaryExprSide::Lhs => operator,
+                        BinaryExprSide::Rhs => opposite_cmp_op(operator),
+                    },
+                    collation: self.collation(context, slot)?,
+                    affinity: self.affinity(context),
                     null_matching: is_op && probe.is_some_and(|probe| !is_non_null_literal(probe)),
                 }))
             }
         }
     }
 
-    /// The two operands, when the term can be a test that two values are
-    /// equal, which a hash table can serve: `=` of the engine. None for each
-    /// other term. A caller reads the operands to decide that it has no use
-    /// for [Comparison::hash_use], which costs more.
+    /// The two operands, when a hash table can serve the term: `=` of two
+    /// values. None for each other term. It costs less than
+    /// [Comparison::hash_use] for a caller that needs only the operands.
     pub(in crate::translate) fn equality_operands(&self) -> Option<(&'a ast::Expr, &'a ast::Expr)> {
         let Rhs::Value(rhs) = self.rhs else {
             return None;
@@ -213,7 +200,7 @@ impl<'a> Comparison<'a> {
     /// How a hash table that keeps the rows of the operand on `build_side`
     /// finds the pairs of rows for which the term is true, or None when a
     /// hash table cannot find them. The engine applies
-    /// [Comparison::conversion] to each key before the hash table reads it.
+    /// [Comparison::affinity] to each key before the hash table reads it.
     pub(in crate::translate) fn hash_use(
         &self,
         build_side: BinaryExprSide,
@@ -246,8 +233,8 @@ impl<'a> Comparison<'a> {
     }
 
     /// The collation that the term compares with, or None for a term that
-    /// is not a collating comparison. `slot` holds it after the first call.
-    fn ordering(
+    /// does not collate. `slot` holds it after the first call.
+    fn collation(
         &self,
         context: &ExprContext<'_, '_>,
         slot: &mut Option<CollationSeq>,
@@ -269,7 +256,7 @@ impl<'a> Comparison<'a> {
     /// The comparison affinity of the term, per SQLite's
     /// `comparisonAffinity`. None for a term that is no comparison of the
     /// engine, such as LIKE.
-    pub(in crate::translate) fn conversion(
+    pub(in crate::translate) fn affinity(
         &self,
         metadata: &impl ExprProperties,
     ) -> Option<Affinity> {
@@ -339,16 +326,18 @@ mod tests {
         ast::Expr::Binary(lhs, operator, rhs)
     }
 
-    /// The use of the operand of `expr` on `key_side` as the key.
-    fn key_use_of(expr: &ast::Expr, key_side: BinaryExprSide) -> KeyUse {
+    /// The use of the operand of `expr` on `key_side` as the key, or None
+    /// when that operand is no key.
+    fn try_key_use_of(expr: &ast::Expr, key_side: BinaryExprSide) -> Option<KeyUse> {
         let tables = TableReferences::new_empty();
         let resolver = Resolver::empty_for_tests();
         let context = ExprContext::new(Some(&tables), &resolver);
         let comparison = comparison_of(expr).unwrap().unwrap();
-        comparison
-            .key_use(key_side, &context, &mut None)
-            .unwrap()
-            .unwrap()
+        comparison.key_use(key_side, &context, &mut None).unwrap()
+    }
+
+    fn key_use_of(expr: &ast::Expr, key_side: BinaryExprSide) -> KeyUse {
+        try_key_use_of(expr, key_side).unwrap()
     }
 
     #[test]
@@ -364,7 +353,7 @@ mod tests {
 
     #[test]
     fn an_in_list_gives_its_values_and_tests_equality_with_each() {
-        for (not, test) in [
+        for (not, operator) in [
             (false, ast::Operator::Equals),
             (true, ast::Operator::NotEquals),
         ] {
@@ -389,22 +378,14 @@ mod tests {
             assert_eq!(
                 key_use_of(&expr, BinaryExprSide::Lhs),
                 KeyUse {
-                    test: test.into(),
-                    ordering: Some(CollationSeq::BINARY),
-                    conversion: Some(Affinity::None),
+                    operator: operator.into(),
+                    collation: Some(CollationSeq::BINARY),
+                    affinity: Some(Affinity::None),
                     null_matching: false,
                 }
             );
             // The list is no key.
-            let tables = TableReferences::new_empty();
-            let resolver = Resolver::empty_for_tests();
-            let context = ExprContext::new(Some(&tables), &resolver);
-            assert_eq!(
-                comparison
-                    .key_use(BinaryExprSide::Rhs, &context, &mut None)
-                    .unwrap(),
-                None
-            );
+            assert_eq!(try_key_use_of(&expr, BinaryExprSide::Rhs), None);
         }
     }
 
@@ -437,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn the_right_operand_as_the_key_gets_the_mirrored_test() {
+    fn the_right_operand_as_the_key_gets_the_mirrored_operator() {
         for (operator, mirrored) in [
             (ast::Operator::Equals, ast::Operator::Equals),
             (ast::Operator::NotEquals, ast::Operator::NotEquals),
@@ -449,8 +430,14 @@ mod tests {
             (ast::Operator::IsNot, ast::Operator::IsNot),
         ] {
             let expr = binary(number("1"), operator, number("2"));
-            assert_eq!(key_use_of(&expr, BinaryExprSide::Lhs).test, operator.into());
-            assert_eq!(key_use_of(&expr, BinaryExprSide::Rhs).test, mirrored.into());
+            assert_eq!(
+                key_use_of(&expr, BinaryExprSide::Lhs).operator,
+                operator.into()
+            );
+            assert_eq!(
+                key_use_of(&expr, BinaryExprSide::Rhs).operator,
+                mirrored.into()
+            );
         }
     }
 
@@ -463,8 +450,8 @@ mod tests {
         let expr = binary(text("a"), ast::Operator::Equals, collated);
         for key_side in [BinaryExprSide::Lhs, BinaryExprSide::Rhs] {
             let key_use = key_use_of(&expr, key_side);
-            assert_eq!(key_use.ordering, Some(CollationSeq::NOCASE));
-            assert_eq!(key_use.conversion, Some(Affinity::Blob));
+            assert_eq!(key_use.collation, Some(CollationSeq::NOCASE));
+            assert_eq!(key_use.affinity, Some(Affinity::Blob));
             assert!(!key_use.null_matching);
         }
     }
@@ -482,9 +469,9 @@ mod tests {
             assert_eq!(
                 key_use_of(&expr, key_side),
                 KeyUse {
-                    test: ConstraintOperator::Like { not: false },
-                    ordering: None,
-                    conversion: None,
+                    operator: ConstraintOperator::Like { not: false },
+                    collation: None,
+                    affinity: None,
                     null_matching: false,
                 }
             );
@@ -515,12 +502,12 @@ mod tests {
         comparison.check_operands(&context, &mut slot).unwrap();
         assert_eq!(slot, Some(CollationSeq::BINARY));
 
-        // A later reader of the term gets what the place holds.
+        // A later reader of the term gets what the slot holds.
         let mut slot = Some(CollationSeq::RTRIM);
         let key_use = comparison
             .key_use(BinaryExprSide::Lhs, &context, &mut slot)
             .unwrap()
             .unwrap();
-        assert_eq!(key_use.ordering, Some(CollationSeq::RTRIM));
+        assert_eq!(key_use.collation, Some(CollationSeq::RTRIM));
     }
 }

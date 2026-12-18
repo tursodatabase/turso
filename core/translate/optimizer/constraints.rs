@@ -195,8 +195,8 @@ impl Constraint {
         // affinity. With the TEXT side's affinity alone, the seek would
         // compare the integer as text.
         let mut affinity = match resolver {
-            Some(resolver) => comparison.conversion(&ExprContext::new(referenced_tables, resolver)),
-            None => comparison.conversion(&TableMetadata::new(referenced_tables)),
+            Some(resolver) => comparison.affinity(&ExprContext::new(referenced_tables, resolver)),
+            None => comparison.affinity(&TableMetadata::new(referenced_tables)),
         }
         .unwrap_or(Affinity::Blob);
         let constraining = match side {
@@ -1000,13 +1000,13 @@ pub fn table_constraints_from_where_clause(
                 else {
                     continue;
                 };
-                let is_op = matches!(key_use.test.as_ast_operator(), Some(ast::Operator::Is));
+                let is_op = matches!(key_use.operator.as_ast_operator(), Some(ast::Operator::Is));
                 let lhs_mask = table_mask_from_expr(constraining, table_references, subqueries)?;
                 let selectivity = estimate_constraint_selectivity(
                     schema,
                     table_reference,
                     table_column,
-                    key_use.test,
+                    key_use.operator,
                     key_use.null_matching,
                     index,
                     params,
@@ -1020,7 +1020,7 @@ pub fn table_constraints_from_where_clause(
                     tracing::debug!(
                         table = table_reference.table.name(),
                         where_clause_pos = i,
-                        operator = ?key_use.test,
+                        operator = ?key_use.operator,
                         lhs_mask = ?lhs_mask,
                         selectivity,
                         "expr constraint ({matching_side} matches table)"
@@ -1028,7 +1028,7 @@ pub fn table_constraints_from_where_clause(
                 }
                 cs.constraints.push(Constraint {
                     where_clause_pos: (i, side),
-                    operator: key_use.test,
+                    operator: key_use.operator,
                     table_col_pos,
                     expr,
                     constraining_expr: None,
@@ -1037,9 +1037,9 @@ pub fn table_constraints_from_where_clause(
                     usable: true,
                     outer_join_compatible: can_use_before_null_extension(is_op),
                     is_rowid,
-                    comparison_affinity: key_use.conversion,
+                    comparison_affinity: key_use.affinity,
                     null_matching: key_use.null_matching,
-                    collation: key_use.ordering,
+                    collation: key_use.collation,
                     constraining_expr_is_volatile: is_volatile(constraining)?,
                 });
             }
@@ -1083,7 +1083,7 @@ pub fn table_constraints_from_where_clause(
                 // search for each value uses the first.
                 let in_test = comparison
                     .key_use(BinaryExprSide::Lhs, &context, &mut term_collations[i])?
-                    .and_then(|key_use| match key_use.test.as_ast_operator() {
+                    .and_then(|key_use| match key_use.operator.as_ast_operator() {
                         Some(ast::Operator::Equals) => Some((key_use, false)),
                         Some(ast::Operator::NotEquals) => Some((key_use, true)),
                         _ => None,
@@ -1112,9 +1112,9 @@ pub fn table_constraints_from_where_clause(
                         usable: false, // `is_in_list_seek_key` decides if an IN is a seek key column
                         outer_join_compatible: can_use_before_null_extension(false),
                         is_rowid,
-                        comparison_affinity: key_use.conversion,
+                        comparison_affinity: key_use.affinity,
                         null_matching: false,
-                        collation: key_use.ordering,
+                        collation: key_use.collation,
                         constraining_expr_is_volatile: rhs_is_volatile,
                     });
                 }

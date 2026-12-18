@@ -102,11 +102,11 @@ impl<'a, 'plan> HashBuildPlanner<'a, 'plan> {
         for join_key in &self.hash_join_op.join_keys {
             let affinity = join_key
                 .comparison(self.predicates)
-                .conversion(&ExprContext::new(
+                .affinity(&ExprContext::new(
                     Some(self.table_references),
                     &self.t_ctx.resolver,
                 ))
-                // No conversion: the hash table reads each key as it is.
+                // No affinity: the hash table reads each key as it is.
                 .unwrap_or(Affinity::Blob);
             key_affinities.push(affinity.aff_mask());
         }
