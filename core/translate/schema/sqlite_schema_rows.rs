@@ -482,7 +482,7 @@ fn emit_drop_table_rows(
     table: &DropTable<'_>,
 ) -> Result<()> {
     emit_delete_rows_of_table(program, ctx, table)?;
-    emit_delete_temp_triggers_on_table(program, ctx, table.name)?;
+    emit_delete_temp_triggers_on_table(program, ctx, table)?;
     Ok(())
 }
 
@@ -597,12 +597,10 @@ fn emit_delete_rows_of_table(
 
 /// Deletes the rows of the triggers in the temp database that are on the
 /// table, when the table is in another database.
-/// Deletes the rows of the TEMP triggers on the table `table_name` of the
-/// database of `ctx`, which the statement drops.
 fn emit_delete_temp_triggers_on_table(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
-    table_name: &str,
+    table: &DropTable<'_>,
 ) -> Result<()> {
     // SQLite removes temp triggers targeting the dropped table.
     // Enumerate the temp schema triggers at translate time (which is
@@ -624,10 +622,10 @@ fn emit_delete_temp_triggers_on_table(
     //     shadow table of the same name (in which case the
     //     unqualified reference resolves to main).
     let temp_has_shadow = resolver.with_schema(crate::TEMP_DB_ID, |s| {
-        crate::translate::trigger_exec::has_temp_object(s, table_name)
+        crate::translate::trigger_exec::has_temp_object(s, table.name)
     });
     let trigger_names_to_drop: Vec<String> = resolver.with_schema(crate::TEMP_DB_ID, |s| {
-        s.get_triggers_for_table(NamespaceId::ROOT, table_name)
+        s.get_triggers_for_table(NamespaceId::ROOT, table.name)
             .filter(|trigger| match trigger.target_database_id {
                 Some(db_id) => db_id == database_id,
                 None => !temp_has_shadow && database_id == crate::MAIN_DB_ID,
