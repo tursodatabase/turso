@@ -20,7 +20,7 @@ use crate::translate::subquery::{bind_returning, plan_select_arm, BoundReturning
 use crate::translate::{roles, row_security};
 use crate::util::normalize_ident;
 use crate::vdbe::builder::{DroppedTableIndexes, ProgramBuilder, ProgramBuilderOpts};
-use crate::vdbe::insn::Insn;
+use crate::vdbe::insn::{DeferredFkCounter, FkCounterKind, Insn};
 use crate::Result;
 
 use super::plan::{ColumnUsedMask, JoinedTable, TableReferences};
@@ -271,12 +271,13 @@ pub fn emit_delete_of_dropped_table(
     });
 
     // When no key references the table, its rows matter only for the
-    // violations of its own keys, which go away with the rows. Only a deferred
-    // key can have violations when a statement starts.
+    // violations of its own keys, which go away with the rows. Only a key
+    // that counts in a counter of the transaction can have violations when a
+    // statement starts.
     let has_deferred_key = btree
         .foreign_keys
         .iter()
-        .any(|fk| resolver.fk_is_deferred(fk));
+        .any(|fk| matches!(resolver.fk_counter(fk), FkCounterKind::Transaction(_)));
 
     if !is_referenced && !has_deferred_key {
         return Ok(());
@@ -307,10 +308,22 @@ pub fn emit_delete_of_dropped_table(
 
     let after_delete = program.allocate_label();
     if !is_referenced {
+        // Skip the DELETE when both counters of the transaction are zero.
+        let deferred_keys_zero = program.allocate_label();
+        let run_delete = program.allocate_label();
         program.emit_insn(Insn::FkIfZero {
-            deferred: true,
+            counter: FkCounterKind::Transaction(DeferredFkCounter::DeferredKeys),
+            target_pc: deferred_keys_zero,
+        });
+        program.emit_insn(Insn::Goto {
+            target_pc: run_delete,
+        });
+        program.preassign_label_to_next_insn(deferred_keys_zero);
+        program.emit_insn(Insn::FkIfZero {
+            counter: FkCounterKind::Transaction(DeferredFkCounter::ImmediateKeys),
             target_pc: after_delete,
         });
+        program.preassign_label_to_next_insn(run_delete);
     }
 
     let indexes = dropped_table_indexes(resolver, namespace, &btree)?;
@@ -337,7 +350,7 @@ pub fn emit_delete_of_dropped_table(
     if !resolver.defer_foreign_keys {
         let no_violations = program.allocate_label();
         program.emit_insn(Insn::FkIfZero {
-            deferred: false,
+            counter: FkCounterKind::Statement,
             target_pc: no_violations,
         });
         emit_fk_restrict_halt(program, None)?;
