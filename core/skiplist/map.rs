@@ -373,6 +373,17 @@ where
         try_pin_loop(|| self.inner.get(key, guard)).map(Entry::new)
     }
 
+    /// The value of `key`, which stays valid while `guard` is pinned. Unlike [`SkipMap::get`],
+    /// it counts no reference to the entry, so threads that read the same entry do not write
+    /// to one shared counter.
+    pub(crate) fn get_in<'g, Q>(&'g self, key: &Q, guard: &'g epoch::Guard) -> Option<&'g V>
+    where
+        C: Comparator<K, Q>,
+        Q: ?Sized,
+    {
+        self.inner.get(key, guard).map(|entry| entry.value())
+    }
+
     /// Returns an `Entry` pointing to the lowest element whose key is above
     /// the given bound. If no such element is found then `None` is
     /// returned.
@@ -406,6 +417,22 @@ where
     {
         let guard = &epoch::pin();
         try_pin_loop(|| self.inner.lower_bound(bound, guard)).map(Entry::new)
+    }
+
+    /// The value of the highest element whose key is below the given bound. Like
+    /// [`SkipMap::get_in`], it counts no reference to the entry.
+    pub(crate) fn upper_bound_in<'g, Q>(
+        &'g self,
+        bound: Bound<&Q>,
+        guard: &'g epoch::Guard,
+    ) -> Option<&'g V>
+    where
+        C: Comparator<K, Q>,
+        Q: ?Sized,
+    {
+        self.inner
+            .upper_bound(bound, guard)
+            .map(|entry| entry.value())
     }
 
     /// Returns an `Entry` pointing to the highest element whose key is below
