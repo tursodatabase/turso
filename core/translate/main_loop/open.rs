@@ -613,6 +613,7 @@ pub(super) fn emit_table_read_start(
                                     table_columns,
                                     table_ref_id: table.internal_id,
                                     table_references,
+                                    database_id: table.namespace.database_id,
                                     t_ctx,
                                 },
                             )?;

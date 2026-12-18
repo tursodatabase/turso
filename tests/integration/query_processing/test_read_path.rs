@@ -1657,6 +1657,54 @@ fn nth_value_reads_from_saved_rows_without_an_accumulator() {
 /// first rowid after 10 instead of reading the table from its first row.
 #[test]
 fn temporary_index_build_seeks_to_constant_rowid_bound() {
+    let first_read = temporary_index_build_first_read(
+        &[],
+        "SELECT count(e.id) FROM customers c
+         LEFT JOIN events e ON e.region = c.region AND e.id > 10",
+    );
+    assert!(
+        matches!(first_read, Insn::SeekGT { is_index: false, .. }),
+        "the build must seek to the rowid bound, not read events from its first row: {first_read:?}"
+    );
+}
+
+/// A constant bound on an indexed column of the inner table limits the rows
+/// that the build of its temporary index reads. With `e.created_at > 10`, the
+/// build seeks in the index on `(created_at, region)`, which has each column
+/// that the temporary index needs.
+#[test]
+fn temporary_index_build_seeks_to_constant_bound_in_index() {
+    let first_read = temporary_index_build_first_read(
+        &["CREATE INDEX events_created_at ON events(created_at, region)"],
+        "SELECT count(e.id) FROM customers c
+         LEFT JOIN events e ON e.region = c.region AND e.created_at > 10",
+    );
+    assert!(
+        matches!(first_read, Insn::SeekGT { is_index: true, .. }),
+        "the build must seek in the index to the bound, not read events from its first row: {first_read:?}"
+    );
+}
+
+/// An index that does not have `region` would make the build seek each row
+/// of the range in the table. For a wide range that costs more than one read
+/// of the whole table, so the build reads the table.
+#[test]
+fn temporary_index_build_reads_table_when_index_lacks_a_column() {
+    let first_read = temporary_index_build_first_read(
+        &["CREATE INDEX events_created_at ON events(created_at)"],
+        "SELECT count(e.id) FROM customers c
+         LEFT JOIN events e ON e.region = c.region AND e.created_at > 10",
+    );
+    assert!(
+        matches!(first_read, Insn::Rewind { .. }),
+        "the build must read events from its first row: {first_read:?}"
+    );
+}
+
+/// The first instruction that positions a cursor in the build of the
+/// temporary index of `sql`, on the tables `customers` and `events` and the
+/// extra `schema`.
+fn temporary_index_build_first_read(schema: &[&str], sql: &str) -> Insn {
     let io = Arc::new(MemoryIO::new());
     let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
     let conn = db
@@ -1664,22 +1712,19 @@ fn temporary_index_build_seeks_to_constant_rowid_bound() {
         .unwrap();
     conn.execute("CREATE TABLE customers(id INTEGER PRIMARY KEY, region INT)")
         .unwrap();
-    conn.execute("CREATE TABLE events(id INTEGER PRIMARY KEY, region INT)")
+    conn.execute("CREATE TABLE events(id INTEGER PRIMARY KEY, region INT, created_at INT)")
         .unwrap();
+    for statement in schema {
+        conn.execute(statement).unwrap();
+    }
 
-    let statement = conn
-        .prepare(
-            "SELECT count(e.id) FROM customers c
-             LEFT JOIN events e ON e.region = c.region AND e.id > 10",
-        )
-        .unwrap();
+    let statement = conn.prepare(sql).unwrap();
     let instructions = &statement.get_program().insns;
-
     let build_start = instructions
         .iter()
         .position(|instruction| matches!(instruction, Insn::OpenAutoindex { .. }))
         .expect("the join must build a temporary index on events");
-    let first_read = instructions[build_start..]
+    instructions[build_start..]
         .iter()
         .find(|instruction| {
             matches!(
@@ -1687,9 +1732,6 @@ fn temporary_index_build_seeks_to_constant_rowid_bound() {
                 Insn::Rewind { .. } | Insn::SeekGT { .. } | Insn::SeekGE { .. }
             )
         })
-        .expect("the build must read events");
-    assert!(
-        matches!(first_read, Insn::SeekGT { is_index: false, .. }),
-        "the build must seek to the rowid bound, not read events from its first row: {first_read:?}"
-    );
+        .expect("the build must read events")
+        .clone()
 }
