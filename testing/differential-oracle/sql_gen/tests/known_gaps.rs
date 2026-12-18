@@ -453,14 +453,6 @@ fn inserts_with_clause(
     table: &str,
     clause: &str,
 ) -> (usize, usize) {
-    let mut strict = Table::new(
-        "strict_table",
-        vec![
-            ColumnDef::new("id", DataType::Integer).primary_key(),
-            ColumnDef::new("v", DataType::Integer),
-        ],
-    );
-    strict.strict = true;
     let self_reference = Table::new(
         "tree",
         vec![
@@ -477,10 +469,7 @@ fn inserts_with_clause(
         on_update: FkAction::NoAction,
         deferred: false,
     });
-    let schema = SchemaBuilder::new()
-        .table(strict)
-        .table(self_reference)
-        .build();
+    let schema = SchemaBuilder::new().table(self_reference).build();
     let mut policy = Policy {
         avoided_gaps: avoided,
         ..Policy::default().with_foreign_keys()
@@ -504,18 +493,11 @@ fn inserts_with_clause(
 
 #[test]
 fn conflict_clauses_that_show_a_gap_are_not_written_while_it_is_avoided() {
-    let cases = [
-        (
-            KnownGap::ReplaceOrUpsertSkipsCheckInSqlite,
-            "tree",
-            "OR REPLACE",
-        ),
-        (
-            KnownGap::StrictTypeCheckBeforeRowidConflict,
-            "strict_table",
-            "OR IGNORE",
-        ),
-    ];
+    let cases = [(
+        KnownGap::ReplaceOrUpsertSkipsCheckInSqlite,
+        "tree",
+        "OR REPLACE",
+    )];
     for (gap, table, clause) in cases {
         let (written, count) = inserts_with_clause(AvoidedGaps::all(), gap, table, clause);
         assert_eq!(written, 0, "{gap:?}");
@@ -579,6 +561,42 @@ fn upserts_do_nothing_where_sqlite_skips_a_set_null_check_while_the_gap_is_avoid
     assert_eq!(written, 0);
     assert!(count > 0);
     assert!(do_updates(AvoidedGaps::none()).0 > 0);
+}
+
+#[test]
+fn no_update_or_ignore_of_a_strict_table_while_the_gap_is_avoided() {
+    let mut table = Table::new(
+        "strict_table",
+        vec![
+            ColumnDef::new("id", DataType::Integer).primary_key(),
+            ColumnDef::new("v", DataType::Integer),
+        ],
+    );
+    table.strict = true;
+    let schema = SchemaBuilder::new().table(table).build();
+    let gap = KnownGap::StrictTypeCheckBeforeRowidConflict;
+    let ignores = |avoided| {
+        let mut policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default()
+        };
+        policy.update_config.or_ignore_probability = 1.0;
+        let (statements, count) = generate_all(
+            &schema,
+            policy,
+            gap,
+            sql_gen::generate::stmt::generate_update,
+        );
+        let written = statements
+            .iter()
+            .filter(|stmt| stmt.to_string().starts_with("UPDATE OR IGNORE "))
+            .count();
+        (written, count)
+    };
+    let (written, count) = ignores(AvoidedGaps::all());
+    assert_eq!(written, 0);
+    assert!(count > 0);
+    assert!(ignores(AvoidedGaps::none()).0 > 0);
 }
 
 #[test]

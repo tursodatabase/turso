@@ -975,7 +975,7 @@ pub(super) fn without_conflict_gap(
         ConflictClause::Replace if replace_may_fail_on_later_unique_index(schema, table, write) => {
             KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite
         }
-        ConflictClause::Ignore if table.strict && write == Write::Insert => {
+        ConflictClause::Ignore if table.strict && write == Write::Update => {
             KnownGap::StrictTypeCheckBeforeRowidConflict
         }
         ConflictClause::Replace
