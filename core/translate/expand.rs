@@ -323,6 +323,12 @@ impl<'a> CteScope<'a> {
         })
     }
 
+    /// Whether this scope or a scope around it defines a CTE named `name`,
+    /// which is normalized.
+    pub(super) fn defines(&self, name: &str) -> bool {
+        self.find(name).is_some()
+    }
+
     /// The nearest CTE named `name`, and the scope that defines it. Like
     /// SQLite's `searchWith`.
     fn find(&self, name: &str) -> Option<(&CteDefinition, &CteScope<'a>)> {
