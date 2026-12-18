@@ -30,9 +30,9 @@ use turso_core::security::roles::RoleId;
 use turso_core::{
     CatalogApply, Connection, Insn, LimboError, Numeric, ProgramBuilder, Value, MAIN_DB_ID,
 };
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST, SQLSTATE_DUPLICATE_OBJECT,
-    SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_OBJECT_IN_USE, SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST, ERRCODE_DUPLICATE_OBJECT,
+    ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_OBJECT_IN_USE, ERRCODE_READ_ONLY_SQL_TRANSACTION,
 };
 
 use crate::auth_members::{emit_memberships_delete, Membership, Memberships};
@@ -309,7 +309,7 @@ pub(crate) fn translate_create_role(
 ) -> turso_core::Result<()> {
     if schema_roles(schema).get_by_name(name).is_some() {
         return Err(sqlstate_error(
-            SQLSTATE_DUPLICATE_OBJECT,
+            ERRCODE_DUPLICATE_OBJECT,
             format!("role \"{name}\" already exists"),
             None,
         ));
@@ -414,7 +414,7 @@ pub(crate) fn translate_drop_role(
     for role_name in role_names {
         let ast::Grantee::Role(ast::RoleSpec::Name(name)) = role_name else {
             return Err(sqlstate_error(
-                SQLSTATE_INVALID_PARAMETER_VALUE,
+                ERRCODE_INVALID_PARAMETER_VALUE,
                 "cannot use special role specifier in DROP ROLE",
                 None,
             ));
@@ -423,14 +423,14 @@ pub(crate) fn translate_drop_role(
             Some(PgRole::Engine(id)) => {
                 if id == connection.current_role() {
                     return Err(sqlstate_error(
-                        SQLSTATE_OBJECT_IN_USE,
+                        ERRCODE_OBJECT_IN_USE,
                         "current user cannot be dropped",
                         None,
                     ));
                 }
                 if id == connection.session_role() {
                     return Err(sqlstate_error(
-                        SQLSTATE_OBJECT_IN_USE,
+                        ERRCODE_OBJECT_IN_USE,
                         "session user cannot be dropped",
                         None,
                     ));
@@ -452,7 +452,7 @@ pub(crate) fn translate_drop_role(
     for (name, role) in named {
         let Some(role) = role else {
             return Err(sqlstate_error(
-                SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
+                ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
                 format!("cannot drop role {name} because it is required by the database system"),
                 None,
             ));
@@ -460,7 +460,7 @@ pub(crate) fn translate_drop_role(
         let dependents = role_dependents(schema, connection, role.id);
         if !dependents.is_empty() {
             return Err(sqlstate_error(
-                SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
+                ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
                 format!("role \"{name}\" cannot be dropped because some objects depend on it"),
                 Some(dependents_detail(dependents)),
             ));
@@ -577,7 +577,7 @@ fn open_authid_writer(
 ) -> turso_core::Result<CatalogWriter> {
     CatalogWriter::open_table(program, schema, AUTHID_TABLE_NAME, 1)?.ok_or_else(|| {
         sqlstate_error(
-            SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+            ERRCODE_READ_ONLY_SQL_TRANSACTION,
             "the database has no roles table",
             None,
         )

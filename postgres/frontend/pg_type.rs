@@ -103,8 +103,8 @@ use std::sync::Arc;
 use turso_core::schema::SchemaBuilder;
 use turso_core::types::{Order, TextInput, Type};
 use turso_core::{Connection, LimboError, Result};
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SYNTAX_ERROR,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_SYNTAX_ERROR,
 };
 use turso_pg_parser::{ParseError, WrittenTypeName};
 
@@ -276,13 +276,13 @@ pub(crate) struct InvalidModifier(pub(crate) String);
 
 impl From<InvalidModifier> for LimboError {
     fn from(error: InvalidModifier) -> Self {
-        sqlstate_error(SQLSTATE_INVALID_PARAMETER_VALUE, error.0, None)
+        sqlstate_error(ERRCODE_INVALID_PARAMETER_VALUE, error.0, None)
     }
 }
 
 impl From<InvalidModifier> for ParseError {
     fn from(error: InvalidModifier) -> Self {
-        ParseError::sqlstate(SQLSTATE_INVALID_PARAMETER_VALUE, error.0)
+        ParseError::sqlstate(ERRCODE_INVALID_PARAMETER_VALUE, error.0)
     }
 }
 
@@ -507,7 +507,7 @@ pub(crate) fn lookup_written_type_name(
             (array_of_array, resolve_type(conn, schema, &written.name))
         {
             return Err(sqlstate_error(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 format!("type \"{written_name}\" is not supported"),
                 None,
             ));
@@ -525,7 +525,7 @@ pub(crate) fn lookup_written_type_name(
     };
     if !written.modifiers.is_empty() && !takes_modifiers {
         return Err(sqlstate_error(
-            SQLSTATE_SYNTAX_ERROR,
+            ERRCODE_SYNTAX_ERROR,
             format!("type modifier is not allowed for type \"{written_name}\""),
             None,
         ));
@@ -584,7 +584,7 @@ pub(crate) fn check_written_modifiers(name: &str, modifiers: &[i64]) -> Result<(
     };
     if type_modifier_input(i64::from(row.oid)).is_none() {
         return Err(ParseError::sqlstate(
-            SQLSTATE_SYNTAX_ERROR,
+            ERRCODE_SYNTAX_ERROR,
             format!(
                 "type modifier is not allowed for type \"{element}{}\"",
                 if is_array { "[]" } else { "" }

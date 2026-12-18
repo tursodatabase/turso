@@ -10,9 +10,9 @@ use turso_core::namespace::has_mangled_prefix;
 use turso_core::schema::type_key::TypeKey;
 use turso_core::schema::{RelationKind, TypeDef};
 use turso_core::{Connection, MAIN_DB_ID};
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INVALID_SCHEMA_NAME,
-    SQLSTATE_UNDEFINED_OBJECT,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INVALID_SCHEMA_NAME,
+    ERRCODE_UNDEFINED_OBJECT,
 };
 use turso_pg_parser::translator::TypeResolution;
 use turso_pg_parser::ParseError;
@@ -106,7 +106,7 @@ pub(crate) fn resolve_user_type(
 ) -> Result<Option<String>, ParseError> {
     if has_mangled_prefix(name) {
         return Err(ParseError::sqlstate(
-            SQLSTATE_UNDEFINED_OBJECT,
+            ERRCODE_UNDEFINED_OBJECT,
             format!("type \"{name}\" does not exist"),
         ));
     }
@@ -124,7 +124,7 @@ pub(crate) fn resolve_user_type(
             if let Some(schema) = schema {
                 if namespace_exists(conn, schema) && !has_schema_usage(conn, schema) {
                     return Err(ParseError::sqlstate(
-                        SQLSTATE_INSUFFICIENT_PRIVILEGE,
+                        ERRCODE_INSUFFICIENT_PRIVILEGE,
                         format!("permission denied for schema {schema}"),
                     ));
                 }
@@ -195,7 +195,7 @@ pub(crate) fn is_array_of_array(
 
 fn unsupported_cast_target(written_name: &str) -> ParseError {
     ParseError::sqlstate(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        ERRCODE_FEATURE_NOT_SUPPORTED,
         format!("casts of type {written_name} are not supported"),
     )
 }
@@ -224,15 +224,15 @@ pub(crate) fn missing_type(
 ) -> (&'static str, String) {
     match schema {
         Some(schema) if !namespace_exists(conn, schema) => (
-            SQLSTATE_INVALID_SCHEMA_NAME,
+            ERRCODE_INVALID_SCHEMA_NAME,
             format!("schema \"{schema}\" does not exist"),
         ),
         Some(schema) if !has_schema_usage(conn, schema) => (
-            SQLSTATE_INSUFFICIENT_PRIVILEGE,
+            ERRCODE_INSUFFICIENT_PRIVILEGE,
             format!("permission denied for schema {schema}"),
         ),
         _ => (
-            SQLSTATE_UNDEFINED_OBJECT,
+            ERRCODE_UNDEFINED_OBJECT,
             format!("type \"{written_name}\" does not exist"),
         ),
     }
@@ -255,7 +255,7 @@ fn created_type_key(
         Some(schema) => schema.to_string(),
         None => current_schema(conn).ok_or_else(|| {
             ParseError::sqlstate(
-                SQLSTATE_INVALID_SCHEMA_NAME,
+                ERRCODE_INVALID_SCHEMA_NAME,
                 "no schema has been selected to create in",
             )
         })?,
@@ -263,19 +263,19 @@ fn created_type_key(
     // FIXME(pg-namespace): pg_catalog and information_schema are refused by name. The privileges of their pg_namespace rows replace this.
     if matches!(schema_name.as_str(), "pg_catalog" | "information_schema") {
         return Err(ParseError::sqlstate(
-            SQLSTATE_INSUFFICIENT_PRIVILEGE,
+            ERRCODE_INSUFFICIENT_PRIVILEGE,
             format!("permission denied to create \"{schema_name}.{name}\""),
         ));
     }
     let namespace = conn.qualifier(&schema_name).ok_or_else(|| {
         ParseError::sqlstate(
-            SQLSTATE_INVALID_SCHEMA_NAME,
+            ERRCODE_INVALID_SCHEMA_NAME,
             format!("schema \"{schema_name}\" does not exist"),
         )
     })?;
     if namespace.database_id() != MAIN_DB_ID {
         return Err(ParseError::sqlstate(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            ERRCODE_FEATURE_NOT_SUPPORTED,
             format!("a type in schema \"{schema_name}\" is not supported"),
         ));
     }

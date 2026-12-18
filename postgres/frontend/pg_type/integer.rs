@@ -9,8 +9,8 @@ use turso_core::schema::{
 };
 use turso_core::types::{Conversion, Order, TextInput, Type};
 use turso_core::{Numeric, Result, Value};
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_INVALID_TEXT_REPRESENTATION, ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
 };
 
 /// One of PostgreSQL's integer types. A value is stored as an integer.
@@ -63,7 +63,7 @@ impl IntegerType {
 
     pub(super) fn out_of_range(self) -> turso_core::LimboError {
         sqlstate_error(
-            SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+            ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
             format!("{} out of range", self.sql_name()),
             None,
         )
@@ -138,7 +138,7 @@ pub(super) fn read_integer_text(
 ) -> Result<IntegerText> {
     let invalid = || {
         sqlstate_error(
-            SQLSTATE_INVALID_TEXT_REPRESENTATION,
+            ERRCODE_INVALID_TEXT_REPRESENTATION,
             format!("invalid input syntax for type {type_name}: \"{text}\""),
             None,
         )
@@ -195,7 +195,7 @@ pub(super) fn read_integer_text(
 
 pub(super) fn integer_text_out_of_range(text: &str, type_name: &str) -> turso_core::LimboError {
     sqlstate_error(
-        SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+        ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
         format!("value \"{text}\" is out of range for type {type_name}"),
         None,
     )

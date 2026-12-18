@@ -6,7 +6,7 @@ use crate::functions::parse_pg_bool;
 use turso_core::ast;
 use turso_core::types::{Conversion, Order, TextInput, TextOutput, Type};
 use turso_core::{Numeric, Result, Value};
-use turso_pg_parser::sqlstate::{SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_TEXT_REPRESENTATION};
+use turso_pg_catalog::errcodes::{ERRCODE_DATATYPE_MISMATCH, ERRCODE_INVALID_TEXT_REPRESENTATION};
 
 /// PostgreSQL's boolean. A value is stored as the integer 1 for true and 0
 /// for false, as the boolean of core stores it. It differs from that type in
@@ -67,7 +67,7 @@ fn bool_input(text: &str) -> Result<Value> {
     match parse_pg_bool(text) {
         Some(truth) => Ok(Value::from_i64(i64::from(truth))),
         None => Err(sqlstate_error(
-            SQLSTATE_INVALID_TEXT_REPRESENTATION,
+            ERRCODE_INVALID_TEXT_REPRESENTATION,
             format!("invalid input syntax for type boolean: \"{text}\""),
             None,
         )),
@@ -81,7 +81,7 @@ fn bool_output(value: &Value) -> Result<String> {
             Ok(if *integer != 0 { "t" } else { "f" }.to_string())
         }
         other => Err(sqlstate_error(
-            SQLSTATE_DATATYPE_MISMATCH,
+            ERRCODE_DATATYPE_MISMATCH,
             format!("the value {other} is not of type boolean"),
             None,
         )),
@@ -95,7 +95,7 @@ fn bool_encode(value: &Value, _params: &[Value]) -> Result<Value> {
         Value::Numeric(Numeric::Integer(0 | 1)) => Ok(value.clone()),
         Value::Text(text) => bool_input(text.as_str()),
         other => Err(sqlstate_error(
-            SQLSTATE_DATATYPE_MISMATCH,
+            ERRCODE_DATATYPE_MISMATCH,
             format!("the value {other} is not of type boolean"),
             None,
         )),

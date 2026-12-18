@@ -119,6 +119,7 @@ mod bki;
 mod column;
 mod defaults;
 mod emit;
+pub mod errcodes;
 #[allow(dead_code)]
 #[path = "../../src/float_out.rs"]
 mod float_out;

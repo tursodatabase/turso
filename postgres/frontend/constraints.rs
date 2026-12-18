@@ -37,9 +37,9 @@ use turso_core::{
     ArrayValue, CatalogApply, CmdContext, Connection, Insn, LimboError, NamespaceId, Numeric,
     ProgramBuilder, Result, Value,
 };
+use turso_pg_catalog::errcodes::ERRCODE_DUPLICATE_OBJECT;
 use turso_pg_catalog::{CatalogTable, PgConstraint};
 use turso_pg_parser::quote_identifier;
-use turso_pg_parser::sqlstate::SQLSTATE_DUPLICATE_OBJECT;
 
 use crate::catalog_table::catalog;
 use crate::catalog_writer::{CatalogWriter, Duplicates};
@@ -268,7 +268,7 @@ pub(crate) fn emit_new_table_checks(
         // one of `refuse_repeated_name` for the other kinds.
         if names.contains(&constraint.name.as_str()) {
             return Err(sqlstate_error(
-                SQLSTATE_DUPLICATE_OBJECT,
+                ERRCODE_DUPLICATE_OBJECT,
                 format!("check constraint \"{}\" already exists", constraint.name),
                 None,
             ));
@@ -1021,7 +1021,7 @@ fn foreign_key_name(fk: &ForeignKey) -> &str {
 fn refuse_repeated_name(names: &[&str], name: &str, table: &str) -> Result<()> {
     if names.contains(&name) {
         return Err(sqlstate_error(
-            SQLSTATE_DUPLICATE_OBJECT,
+            ERRCODE_DUPLICATE_OBJECT,
             format!("constraint \"{name}\" for relation \"{table}\" already exists"),
             None,
         ));

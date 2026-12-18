@@ -57,12 +57,12 @@ use turso_core::{
 use turso_ext::{
     ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode,
 };
+use turso_pg_catalog::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
 use turso_pg_catalog::{
     is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgConstraint,
     PgDepend, PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace, PgPolicy, PgSequence,
     RowObject, RowSink,
 };
-use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
 
 use crate::casts::CastType;
 use crate::catalog::{PostgresDialect, TypingMode};
@@ -417,7 +417,7 @@ impl Catalog {
         let writer = CatalogWriter::open_table(program, schema, TOMBSTONE_TABLE_NAME, 1)?
             .ok_or_else(|| {
                 sqlstate_error(
-                    SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+                    ERRCODE_READ_ONLY_SQL_TRANSACTION,
                     format!("the database has no {TOMBSTONE_TABLE_NAME} table"),
                     None,
                 )

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use turso_core::{Connection, LimboError};
-use turso_pg_parser::sqlstate::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE};
+use turso_pg_catalog::errcodes::{ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_PARAMETER_VALUE};
 use turso_pg_tz::FoundZone;
 
 use crate::error::sqlstate_error;
@@ -42,7 +42,7 @@ pub(crate) fn checked_setting(value: Option<&str>) -> turso_core::Result<Option<
     };
     let invalid = || {
         sqlstate_error(
-            SQLSTATE_INVALID_PARAMETER_VALUE,
+            ERRCODE_INVALID_PARAMETER_VALUE,
             format!("invalid value for parameter \"TimeZone\": \"{value}\""),
             None,
         )
@@ -61,7 +61,7 @@ pub(crate) fn checked_setting(value: Option<&str>) -> turso_core::Result<Option<
             let found = turso_pg_tz::lookup(value).ok_or_else(invalid)?;
             if has_seconds_in_offset(found.zone()) {
                 return Err(sqlstate_error(
-                    SQLSTATE_INVALID_PARAMETER_VALUE,
+                    ERRCODE_INVALID_PARAMETER_VALUE,
                     format!("time zone \"{value}\" appears to use leap seconds"),
                     None,
                 ));
@@ -83,7 +83,7 @@ fn has_seconds_in_offset(zone: &turso_pg_tz::Zone) -> bool {
 
 fn unsupported(name: &str) -> LimboError {
     sqlstate_error(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        ERRCODE_FEATURE_NOT_SUPPORTED,
         format!("time zone \"{name}\" is not supported; tursopg supports only UTC"),
         None,
     )

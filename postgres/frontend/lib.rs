@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod acl;
 mod attrdefs;
@@ -20,6 +20,11 @@ mod foreign_keys;
 mod function_catalog;
 mod function_choice;
 mod function_resolution;
+#[allow(
+    dead_code,
+    unused_imports,
+    reason = "the ports of PostgreSQL's functions have no caller until a later pull request of the stack wires them into the frontend"
+)]
 mod functions;
 mod identifiers;
 mod indexes;

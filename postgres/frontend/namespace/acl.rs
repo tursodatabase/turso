@@ -209,7 +209,7 @@ impl SchemaPrivilegeQuery {
                 "create with grant option" => (Privileges::CREATE, true),
                 _ => {
                     return Err(sqlstate_error(
-                        turso_pg_parser::sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
+                        turso_pg_catalog::errcodes::ERRCODE_INVALID_PARAMETER_VALUE,
                         format!("unrecognized privilege type: \"{chunk}\""),
                         None,
                     ))
