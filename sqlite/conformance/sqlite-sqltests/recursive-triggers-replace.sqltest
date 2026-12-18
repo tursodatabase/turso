@@ -241,8 +241,8 @@ expect {
 
 # As SQLite, the UPDATE pins its cursor while the DELETE triggers of a REPLACE
 # run, so a trigger that writes the table of the UPDATE fails. Else the UPDATE
-# would write index entries for a row that the trigger changed under it.
-@skip-if mvcc "an MVCC cursor is not pinned, and the UPDATE does not fail"
+# would write index entries for a row that the trigger changed under it. This
+# is also true in MVCC mode.
 test update-or-replace-delete-trigger-writes-same-table {
     PRAGMA recursive_triggers = true;
     CREATE TABLE t1(a UNIQUE ON CONFLICT REPLACE, b);
@@ -257,13 +257,27 @@ expect error {
     constraint failed
 }
 
-@skip-if mvcc "an MVCC cursor is not pinned, and the UPDATE does not fail"
 test update-or-replace-after-delete-trigger-writes-same-table {
     PRAGMA recursive_triggers = ON;
     CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE);
     INSERT INTO t VALUES(1, 'x'), (2, 'y'), (3, 'z');
     CREATE TRIGGER td AFTER DELETE ON t BEGIN INSERT INTO t VALUES(100 + old.a, 'del' || old.b); END;
     UPDATE OR REPLACE t SET b = 'x' WHERE a = 2;
+}
+expect error {
+    constraint failed
+}
+
+# A trigger that updates the row that the UPDATE updates. Without the pin, the
+# index on b would keep the value that the trigger wrote, and the row the value
+# that the UPDATE read before the trigger ran.
+test update-or-replace-after-delete-trigger-updates-same-row {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t1(a UNIQUE, b);
+    INSERT INTO t1 VALUES(4, 12), (9, 13);
+    CREATE INDEX i0 ON t1(b);
+    CREATE TRIGGER tr0 AFTER DELETE ON t1 BEGIN UPDATE t1 SET b = b + 100; END;
+    UPDATE OR REPLACE t1 SET a = 9 WHERE a = 4;
 }
 expect error {
     constraint failed
@@ -281,12 +295,15 @@ test update-or-replace-rowid-delete-trigger-writes-same-table {
     END;
     UPDATE OR REPLACE t1 SET a = 3 WHERE a = 2;
     PRAGMA integrity_check;
-    SELECT * FROM t1;
+    SELECT * FROM t1 NOT INDEXED ORDER BY a;
+    SELECT a, b FROM t1 INDEXED BY i0 ORDER BY b;
 }
 expect {
     ok
     1|110
     3|20
+    3|20
+    1|110
 }
 
 # The row that REPLACE deletes is the root of an ON DELETE CASCADE chain in

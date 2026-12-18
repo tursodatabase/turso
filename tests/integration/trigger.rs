@@ -2295,3 +2295,62 @@ fn test_trigger_compile_error_does_not_poison_future_insert_compilation() {
         "expected missing-table error, got: {err}"
     );
 }
+
+/// As in SQLite, an UPDATE pins its cursor while a REPLACE on a UNIQUE index
+/// fires DELETE triggers, so a trigger that writes the table of the UPDATE
+/// fails with "constraint failed", and the statement changes nothing. Without
+/// the pin, the UPDATE would write the values and the index keys of a row
+/// that the trigger changed: the index would then not match the table. The
+/// test compares a read through the index with a read of the table.
+#[turso_macros::test(mvcc)]
+fn test_update_or_replace_trigger_cannot_write_pinned_table(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("PRAGMA recursive_triggers = ON").unwrap();
+    for (table, trigger, update) in [
+        (
+            "CREATE TABLE t1(a UNIQUE ON CONFLICT REPLACE, b)",
+            "CREATE TRIGGER tr1 DELETE ON t1 BEGIN UPDATE t1 SET b = a; END",
+            "UPDATE t1 SET a = 0",
+        ),
+        (
+            "CREATE TABLE t2(a UNIQUE, b)",
+            "CREATE TRIGGER tr2 AFTER DELETE ON t2 BEGIN UPDATE t2 SET b = b + 100; END",
+            "UPDATE OR REPLACE t2 SET a = 9 WHERE a = 4",
+        ),
+    ] {
+        let name = &table[13..15];
+        for sql in [
+            table,
+            &format!("INSERT INTO {name}(a, b) VALUES (4, 12), (9, 13)"),
+            &format!("CREATE INDEX {name}_b ON {name}(b)"),
+            trigger,
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        let err = conn.execute(update).unwrap_err();
+        assert!(
+            err.to_string().contains("constraint failed"),
+            "{update}: {err}"
+        );
+
+        let rows: Vec<(i64, i64)> =
+            conn.exec_rows(&format!("SELECT a, b FROM {name} NOT INDEXED ORDER BY b"));
+        assert_eq!(rows, vec![(4, 12), (9, 13)], "{update}");
+        let index: Vec<(i64,)> = conn.exec_rows(&format!(
+            "SELECT b FROM {name} INDEXED BY {name}_b ORDER BY b"
+        ));
+        assert_eq!(index, vec![(12,), (13,)], "{update}");
+
+        // The failed statement unpins its cursor: a later write of the same
+        // transaction to the table succeeds.
+        conn.execute("BEGIN").unwrap();
+        conn.execute(update).unwrap_err();
+        conn.execute(format!("UPDATE {name} SET b = b + 1"))
+            .unwrap();
+        conn.execute("COMMIT").unwrap();
+        let index: Vec<(i64,)> = conn.exec_rows(&format!(
+            "SELECT b FROM {name} INDEXED BY {name}_b ORDER BY b"
+        ));
+        assert_eq!(index, vec![(13,), (14,)], "{update}");
+    }
+}
