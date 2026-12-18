@@ -695,7 +695,7 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
-    // The collations of SQLite are the collations of the engine.
+    // SQLite's collations are the engine's collations.
     fn check_collate_clause(&self, _place: turso_core::dialect::CollatePlace) -> Result<()> {
         Ok(())
     }

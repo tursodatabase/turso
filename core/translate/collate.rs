@@ -128,7 +128,7 @@ impl CollationSeq {
         }
     }
 
-    /// [Self::compare] that returns the error of a dialect's comparison function.
+    /// [Self::compare] that returns a dialect comparison function's error.
     #[inline(always)]
     pub(crate) fn try_compare(&self, lhs: ValueRef, rhs: ValueRef) -> Result<Ordering> {
         match self {
