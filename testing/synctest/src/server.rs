@@ -24,7 +24,7 @@ pub struct SyncServer {
 impl SyncServer {
     /// Starts a server for the database at `db_path`. The server writes its log to
     /// `<db_path>.log`.
-    pub fn start(tursodb: &Path, db_path: &Path) -> Result<Self> {
+    pub(crate) fn start(tursodb: &Path, db_path: &Path) -> Result<Self> {
         let log_path = db_path.with_extension("log");
         let mut last_failure = String::new();
         for attempt in 1..=START_ATTEMPTS {
@@ -84,7 +84,7 @@ impl SyncServer {
         )
     }
 
-    pub fn port(&self) -> u16 {
+    pub(crate) fn port(&self) -> u16 {
         self.port
     }
 

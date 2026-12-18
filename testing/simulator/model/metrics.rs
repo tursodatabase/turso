@@ -12,22 +12,22 @@ use crate::{
 
 #[derive(Debug)]
 pub struct Remaining {
-    pub select: u32,
-    pub insert: u32,
-    pub create: u32,
-    pub create_index: u32,
-    pub create_trigger: u32,
-    pub delete: u32,
-    pub update: u32,
-    pub drop: u32,
-    pub alter_table: u32,
-    pub drop_index: u32,
-    pub pragma_count: u32,
-    pub create_sequence: u32,
-    pub drop_sequence: u32,
-    pub nextval: u32,
-    pub setval: u32,
-    pub sequence_info: Vec<(String, i64, i64)>,
+    pub(crate) select: u32,
+    pub(crate) insert: u32,
+    pub(crate) create: u32,
+    pub(crate) create_index: u32,
+    pub(crate) create_trigger: u32,
+    pub(crate) delete: u32,
+    pub(crate) update: u32,
+    pub(crate) drop: u32,
+    pub(crate) alter_table: u32,
+    pub(crate) drop_index: u32,
+    pub(crate) pragma_count: u32,
+    pub(crate) create_sequence: u32,
+    pub(crate) drop_sequence: u32,
+    pub(crate) nextval: u32,
+    pub(crate) setval: u32,
+    pub(crate) sequence_info: Vec<(String, i64, i64)>,
 }
 
 impl Remaining {
@@ -149,28 +149,28 @@ impl Remaining {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct InteractionStats {
-    pub select_count: u32,
-    pub insert_count: u32,
-    pub delete_count: u32,
-    pub update_count: u32,
-    pub create_count: u32,
-    pub create_index_count: u32,
-    pub create_trigger_count: u32,
-    pub drop_count: u32,
-    pub begin_count: u32,
-    pub commit_count: u32,
-    pub rollback_count: u32,
-    pub alter_table_count: u32,
-    pub drop_index_count: u32,
-    pub pragma_count: u32,
-    pub create_sequence_count: u32,
-    pub drop_sequence_count: u32,
-    pub nextval_count: u32,
-    pub setval_count: u32,
+    select_count: u32,
+    insert_count: u32,
+    delete_count: u32,
+    update_count: u32,
+    create_count: u32,
+    create_index_count: u32,
+    create_trigger_count: u32,
+    drop_count: u32,
+    begin_count: u32,
+    commit_count: u32,
+    rollback_count: u32,
+    alter_table_count: u32,
+    drop_index_count: u32,
+    pragma_count: u32,
+    create_sequence_count: u32,
+    drop_sequence_count: u32,
+    nextval_count: u32,
+    setval_count: u32,
 }
 
 impl InteractionStats {
-    pub fn update(&mut self, interaction: &Interaction) {
+    pub(crate) fn update(&mut self, interaction: &Interaction) {
         match &interaction.interaction {
             InteractionType::Query(query)
             | InteractionType::FsyncQuery(query)

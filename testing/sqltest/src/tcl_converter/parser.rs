@@ -22,9 +22,9 @@ macro_rules! text_parser {
 #[derive(Debug, Clone)]
 pub struct ConversionResult {
     /// Successfully parsed tests
-    pub tests: Vec<TclTest>,
+    pub(crate) tests: Vec<TclTest>,
     /// Warnings about skipped or problematic content
-    pub warnings: Vec<ConversionWarning>,
+    pub(crate) warnings: Vec<ConversionWarning>,
     /// Source file name for reporting
     pub source_file: String,
     /// Comments that were left at the end of the file
@@ -35,16 +35,16 @@ pub struct ConversionResult {
 #[derive(Debug, Clone)]
 pub struct ConversionWarning {
     /// Kind of warning
-    pub kind: WarningKind,
+    kind: WarningKind,
     /// Description of what was skipped or problematic
-    pub message: String,
+    message: String,
     /// The source span
-    pub span: Option<SimpleSpan>,
+    span: Option<SimpleSpan>,
 }
 
 impl ConversionWarning {
     /// Convert this warning into a miette Report for display
-    pub fn to_report(&self, source_name: &str, source_code: Arc<String>) -> miette::Report {
+    pub(crate) fn to_report(&self, source_name: &str, source_code: Arc<String>) -> miette::Report {
         use miette::{LabeledSpan, NamedSource, Severity};
 
         let labels: Vec<LabeledSpan> = self
@@ -88,28 +88,28 @@ pub enum WarningKind {
 #[derive(Debug, Clone)]
 pub struct TclTest {
     /// Test name
-    pub name: String,
+    pub(super) name: String,
     /// SQL to execute (including any DDL statements)
-    pub sql: String,
+    pub(super) sql: String,
     /// Type of test and expected output
-    pub kind: TclTestKind,
+    pub(super) kind: TclTestKind,
     /// Database specifier if specific
-    pub db: Option<String>,
+    pub(super) db: Option<String>,
     /// Whether the test contains DDL statements (CREATE, DROP, etc.)
-    pub has_ddl: bool,
+    pub(super) has_ddl: bool,
     /// Comments that appeared before this test
-    pub comments: Vec<String>,
+    pub(super) comments: Vec<String>,
     /// Skip condition if this test should be conditionally skipped
-    pub skip: Option<TclSkip>,
+    pub(super) skip: Option<TclSkip>,
 }
 
 /// Skip configuration for a test
 #[derive(Debug, Clone)]
 pub struct TclSkip {
     /// The reason for skipping
-    pub reason: String,
+    pub(super) reason: String,
     /// Condition for skipping
-    pub condition: TclSkipCondition,
+    pub(super) condition: TclSkipCondition,
 }
 
 /// Conditions for skipping a test
@@ -230,7 +230,7 @@ pub struct TclParser<'a> {
 }
 
 impl<'a> TclParser<'a> {
-    pub fn new(content: &'a str, source_file: &'a str) -> Self {
+    pub(super) fn new(content: &'a str, source_file: &'a str) -> Self {
         Self {
             source_file,
             content,
@@ -238,7 +238,7 @@ impl<'a> TclParser<'a> {
     }
 
     /// Parse the entire file using the chumsky-based parser
-    pub fn parse(self) -> ConversionResult {
+    pub(super) fn parse(self) -> ConversionResult {
         parse_tcl_file(self.content, self.source_file)
     }
 }
@@ -721,7 +721,7 @@ impl std::fmt::Display for WarningKind {
 
 impl WarningKind {
     /// Returns a unique error code for this warning kind
-    pub fn code(&self) -> &'static str {
+    fn code(&self) -> &'static str {
         match self {
             WarningKind::ForeachSkipped => "foreach_skipped",
             WarningKind::IfBlockSkipped => "if_block_skipped",
@@ -735,7 +735,7 @@ impl WarningKind {
     }
 
     /// Returns a help message for this warning kind
-    pub fn help(&self) -> &'static str {
+    fn help(&self) -> &'static str {
         match self {
             WarningKind::ForeachSkipped => {
                 "foreach loops generate parameterized tests - convert manually"
