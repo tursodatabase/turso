@@ -1,0 +1,39 @@
+@database :memory:
+
+# A single-quoted JSON5 string that holds a raw double quote is TEXT5 in
+# JSONB, with or without other escapes, so json() escapes the quote and
+# jsonb() matches SQLite byte for byte.
+test json5_single_quoted_raw_double_quote {
+    SELECT json('''a"b'''), json_valid(json('''a"b'''));
+}
+expect {
+    "a\"b"|1
+}
+
+test json5_single_quoted_raw_double_quote_with_escape {
+    SELECT json('''a\n"b'''), json_valid(json('''a\n"b'''));
+}
+expect {
+    "a\n\"b"|1
+}
+
+test jsonb_single_quoted_raw_double_quote_hex {
+    SELECT hex(jsonb('''a"b'''));
+}
+expect {
+    39612262
+}
+
+test jsonb_single_quoted_raw_double_quote_with_escape_hex {
+    SELECT hex(jsonb('''a\n"b'''));
+}
+expect {
+    59615C6E2262
+}
+
+test jsonb_array_single_quoted_raw_double_quote_hex {
+    SELECT hex(jsonb('[''s"q'']'));
+}
+expect {
+    4B39732271
+}
