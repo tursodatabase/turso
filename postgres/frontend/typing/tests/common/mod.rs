@@ -332,7 +332,7 @@ pub(super) fn bits(text: &str) -> Expr {
 }
 
 pub(super) fn sql_value(function: SqlValueFunction, precision: Option<i32>) -> Expr {
-    unresolved(Unresolved::SqlValue {
+    unresolved(Unresolved::SqlValueFunction {
         function,
         precision,
     })
@@ -789,7 +789,7 @@ fn render_typed(node: &Typed) -> String {
             input_collation.0,
             render_list(args)
         ),
-        Typed::Distinct {
+        Typed::DistinctFrom {
             operator,
             function,
             left,
@@ -950,7 +950,7 @@ fn render_typed(node: &Typed) -> String {
             if *is_null { "isnull" } else { "notnull" },
             render(arg)
         ),
-        Typed::SqlValue { function, ty } => {
+        Typed::SqlValueFunction { function, ty } => {
             format!("(sqlvalue {function:?} {} {})", ty.id.0, ty.modifier.0)
         }
         Typed::SubscriptingRef {

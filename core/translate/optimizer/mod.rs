@@ -2708,7 +2708,7 @@ fn where_term_rejects_null_row(
             ast::Typed::Func { function, args, .. } | ast::Typed::Op { function, args, .. } => {
                 typer
                     .expect("a typed node has the typer of its dialect")
-                    .function(*function)
+                    .function_info(*function)
                     .strict
                     && args.iter().any(&rejects)
             }

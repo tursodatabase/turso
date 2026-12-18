@@ -54,7 +54,7 @@ pub(in crate::translate) fn emit_input_conversion(
 ) -> Result<()> {
     if table.is_strict {
         // The typer of a statement converts each value to the type of its
-        // column when the statement is bound (StatementTyper::assign). It
+        // column when the statement is bound (StatementTyper::coerce_to_column). It
         // has no rule for the cast and the type check of a STRICT table.
         // What holds this: core refuses a STRICT table whose columns get
         // their types from a typer (declared_value_type in core/schema.rs),

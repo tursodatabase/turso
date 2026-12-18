@@ -1350,9 +1350,9 @@ fn typed_ctas_columns(
     let mut sql_parts = Vec::with_capacity(names.len());
     let mut col_defs = Vec::with_capacity(names.len());
     for (name, ty) in names.iter().zip(types) {
-        let declared = typer.declared_type(name, ty)?;
+        let declared = typer.declaration_of_type(name, ty)?;
         let read_back = typer
-            .column_type(
+            .type_of_declaration(
                 &declared.ty,
                 declared.collation.as_ref(),
                 &[],

@@ -10,7 +10,7 @@
 //! only facts that it knows about the stored form of a value:
 //!
 //! - A NULL of every type is [Value::Null].
-//! - A value of the boolean type ([super::DialectTyper::boolean]) is the
+//! - A value of the boolean type ([super::DialectTyper::boolean_type]) is the
 //!   integer 0 or 1. The engine branches on it, and computes `AND`, `OR` and
 //!   `NOT` on it.
 //! - The comparison function of an [ast::Typed::MinMax] returns an integer.
@@ -158,7 +158,7 @@ pub type SetRows = Box<dyn Iterator<Item = Result<IOResult<Vec<Value>>>> + Send>
 
 /// The code of a function that a statement calls in FROM (FunctionScan in
 /// PostgreSQL): a function that returns a set of rows, or one row.
-pub trait SetCode: Debug + Send + Sync {
+pub trait FromFunctionCode: Debug + Send + Sync {
     /// Runs the code on `args`, which are in the stored form of the types
     /// of [CallSite::arguments]. `columns` has the type of each column of a
     /// row (the expected tuple descriptor of the call in PostgreSQL).
@@ -253,7 +253,7 @@ pub enum NodeCode {
     /// the value is a boolean (ExecEvalRowNull and ExecEvalRowNotNull in
     /// PostgreSQL). The code runs also when the argument is NULL.
     RowNullTest { is_null: bool },
-    /// [ast::Typed::SqlValue]: no argument (ExecEvalSQLValueFunction in
+    /// [ast::Typed::SqlValueFunction]: no argument (ExecEvalSQLValueFunction in
     /// PostgreSQL). The value is the same for the whole statement.
     SqlValue {
         function: ast::SqlValueFunction,
@@ -267,7 +267,7 @@ pub enum NodeCode {
     /// the argument is NULL, and fails for a count that the dialect refuses.
     RowCount { clause: &'static str },
     /// [ast::Typed::Relabel] to the type `ty`, when
-    /// [super::DialectTyper::relabel_converts] says that the stored form of
+    /// [super::DialectTyper::relabel_changes_stored_form] says that the stored form of
     /// the argument can differ from the stored form of `ty`. The argument is
     /// the value before the cast, and the value is the same datum in the
     /// stored form of `ty`. The code runs also when the argument is NULL.

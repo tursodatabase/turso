@@ -29,8 +29,8 @@ use crate::functions::{
 };
 use crate::typing::{Oid, Typer};
 use turso_core::dialect::{
-    AggregateCode, AggregateState, ArrayCode, CallContext, CallSite, ComparisonCode, IoCoercion,
-    NodeCode, ScalarCode, SetCode, SetRows,
+    AggregateCode, AggregateState, ArrayCode, CallContext, CallSite, ComparisonCode,
+    FromFunctionCode, IoCoercion, NodeCode, ScalarCode, SetRows,
 };
 use turso_core::{ast, Connection, IOResult, LimboError, Register, Result, Value, ValueRef};
 use turso_pg_catalog::{PgAggregate, PgProc, PgType};
@@ -198,11 +198,14 @@ pub(crate) fn scalar_code(
     Ok(Arc::new(PortCode { row, port }))
 }
 
-/// [turso_core::dialect::DialectTyper::set_code] for the PostgreSQL
+/// [turso_core::dialect::DialectTyper::from_function_code] for the PostgreSQL
 /// frontend: the port of the function `function` as a call in FROM runs it.
 /// A function that returns one value gives one row
 /// (ExecMakeTableFunctionResult).
-pub(crate) fn set_code(typer: &PgTyper, function: ast::FunctionId) -> Result<Arc<dyn SetCode>> {
+pub(crate) fn set_code(
+    typer: &PgTyper,
+    function: ast::FunctionId,
+) -> Result<Arc<dyn FromFunctionCode>> {
     let oid = function.0;
     if typer.catalog().sql_function(oid).is_some() {
         // FIXME(pg-sql-functions): PostgreSQL runs an SQL function in FROM
@@ -268,7 +271,7 @@ impl std::fmt::Debug for SetPortCode {
     }
 }
 
-impl SetCode for SetPortCode {
+impl FromFunctionCode for SetPortCode {
     fn rows(
         &self,
         context: &CallContext<'_>,
@@ -299,7 +302,7 @@ impl std::fmt::Debug for RowPortCode {
     }
 }
 
-impl SetCode for RowPortCode {
+impl FromFunctionCode for RowPortCode {
     fn rows(
         &self,
         context: &CallContext<'_>,
@@ -322,7 +325,7 @@ impl SetCode for RowPortCode {
 #[derive(Debug)]
 struct OneValue(Arc<dyn ScalarCode>);
 
-impl SetCode for OneValue {
+impl FromFunctionCode for OneValue {
     fn rows(
         &self,
         context: &CallContext<'_>,
@@ -1011,7 +1014,7 @@ impl ScalarCode for DomainTest {
     }
 }
 
-/// [turso_core::dialect::DialectTyper::relabel_converts]: a relabel
+/// [turso_core::dialect::DialectTyper::relabel_changes_stored_form]: a relabel
 /// between int4 and an oid type copies the 32 bits of PostgreSQL's Datum,
 /// which the two types store in different forms.
 pub(crate) fn relabel_converts(ty: ast::TypeId) -> bool {

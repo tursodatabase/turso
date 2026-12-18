@@ -510,7 +510,7 @@ impl Dialect for PostgresDialect {
     ) -> Result<Value> {
         match func {
             // The engine's code for a typed call of setval
-            // ([turso_core::dialect::SequenceCode::SetVal]) checks the value
+            // ([turso_core::dialect::SequenceFunction::SetVal]) checks the value
             // with this function.
             ScalarFunc::SetVal => turso_core::dialect::call_builtin_scalar(context, func, args),
             _ => unreachable!(

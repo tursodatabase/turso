@@ -37,7 +37,7 @@ impl Typing {
     pub(crate) fn start(catalog: &crate::translate::catalog::CatalogContext<'_>) -> Self {
         Self(catalog.typer_if_any().map(|typer| {
             Rc::new(StatementTyping::new(
-                typer.statement(catalog.search_order(), catalog.usage_role()),
+                typer.statement_typer(catalog.search_order(), catalog.usage_role()),
             ))
         }))
     }
@@ -605,7 +605,7 @@ impl StatementTyping {
             .type_node(node, &self.bound_names(tables))
     }
 
-    /// [StatementTyper::call] for `call`.
+    /// [StatementTyper::resolve_call] for `call`.
     pub(super) fn call(
         &self,
         call: &mut Expr,
@@ -614,10 +614,10 @@ impl StatementTyping {
     ) -> Result<ChosenCall> {
         self.typer
             .borrow_mut()
-            .call(call, shape, &self.bound_names(tables))
+            .resolve_call(call, shape, &self.bound_names(tables))
     }
 
-    /// [StatementTyper::finish] for `expr`, then checks that `expr` has only
+    /// [StatementTyper::finish_expr] for `expr`, then checks that `expr` has only
     /// the nodes that a bound expression of a dialect that types can have.
     pub(crate) fn finish(
         &self,
@@ -627,12 +627,12 @@ impl StatementTyping {
     ) -> Result<()> {
         self.typer
             .borrow_mut()
-            .finish(expr, place, &self.bound_names(tables))?;
+            .finish_expr(expr, place, &self.bound_names(tables))?;
         assert_typed(expr);
         Ok(())
     }
 
-    /// [StatementTyper::assign] for `expr`, then completes it as a stored
+    /// [StatementTyper::coerce_to_column] for `expr`, then completes it as a stored
     /// value.
     fn assign(
         &self,
@@ -642,11 +642,11 @@ impl StatementTyping {
     ) -> Result<()> {
         self.typer
             .borrow_mut()
-            .assign(expr, target, &self.bound_names(tables))?;
+            .coerce_to_column(expr, target, &self.bound_names(tables))?;
         self.finish(expr, ExprPlace::Stored, tables)
     }
 
-    /// [StatementTyper::function_result] for `body`, the body of an SQL
+    /// [StatementTyper::coerce_sql_body_to_result] for `body`, the body of an SQL
     /// function that takes the place of a call whose type is `result`.
     pub(super) fn function_result(
         &self,
@@ -654,14 +654,16 @@ impl StatementTyping {
         result: ast::ValueType,
         tables: Option<&TableReferences>,
     ) -> Result<()> {
-        self.typer
-            .borrow_mut()
-            .function_result(body, result, &self.bound_names(tables))?;
+        self.typer.borrow_mut().coerce_sql_body_to_result(
+            body,
+            result,
+            &self.bound_names(tables),
+        )?;
         assert_typed(body);
         Ok(())
     }
 
-    /// [StatementTyper::strict_function_body] for `body`, the body of a
+    /// [StatementTyper::make_sql_body_strict] for `body`, the body of a
     /// strict SQL function that takes the place of a call. `parameters` has
     /// the types of the Param nodes of `body`.
     pub(super) fn strict_function_body(
@@ -670,7 +672,7 @@ impl StatementTyping {
         parameters: &[ast::DialectType],
         tables: Option<&TableReferences>,
     ) -> Result<()> {
-        self.typer.borrow_mut().strict_function_body(
+        self.typer.borrow_mut().make_sql_body_strict(
             body,
             parameters,
             &self.bound_names(tables),
@@ -739,7 +741,7 @@ impl StatementTyping {
     }
 
     /// Completes the result list `columns` of a query whose tables are
-    /// `tables`: [StatementTyper::finish] for each column, then
+    /// `tables`: [StatementTyper::finish_expr] for each column, then
     /// [StatementTyper::finish_result_list], and gives each column its type.
     pub(super) fn finish_result_list(
         &self,

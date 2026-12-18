@@ -272,7 +272,7 @@ pub trait DialectChecks {
     /// ([crate::dialect::sqlite_column_type_check]). A dialect whose typer
     /// gives the column its type accepts the column here: the typer refuses
     /// a type that the dialect does not have when the column is built
-    /// ([crate::dialect::DialectTyper::column_type]).
+    /// ([crate::dialect::DialectTyper::type_of_declaration]).
     fn check_column_type(
         &self,
         column: &crate::ast::ColumnDefinition,

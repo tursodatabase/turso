@@ -154,7 +154,7 @@ fn looks_like_function(node: &Expr) -> bool {
         Typed::NullIf { .. }
         | Typed::Coalesce { .. }
         | Typed::MinMax { .. }
-        | Typed::SqlValue { .. } => true,
+        | Typed::SqlValueFunction { .. } => true,
         _ => false,
     }
 }
@@ -599,7 +599,7 @@ impl<'a> Printer<'a> {
                 ..
             } => self.get_func_expr(node, function.0, args, *result, *format, showimplicit),
             Typed::Op { operator, args, .. } => self.get_oper_expr(node, operator.0, args),
-            Typed::Distinct { left, right, .. } => {
+            Typed::DistinctFrom { left, right, .. } => {
                 self.open_paren();
                 self.get_rule_expr_paren(left, true, node)?;
                 self.buf.push_str(" IS DISTINCT FROM ");
@@ -750,7 +750,7 @@ impl<'a> Printer<'a> {
                 self.close_paren();
                 Ok(())
             }
-            Typed::SqlValue { function, ty } => {
+            Typed::SqlValueFunction { function, ty } => {
                 let (keyword, takes_precision) = match function {
                     ast::SqlValueFunction::CurrentDate => ("CURRENT_DATE", false),
                     ast::SqlValueFunction::CurrentTime => ("CURRENT_TIME", true),
@@ -896,7 +896,7 @@ impl<'a> Printer<'a> {
             | Typed::Row { .. }
             | Typed::Coalesce { .. }
             | Typed::MinMax { .. }
-            | Typed::SqlValue { .. }
+            | Typed::SqlValueFunction { .. }
             | Typed::NullIf { .. }
             | Typed::Aggregate { .. }
             | Typed::Func { .. }
@@ -921,7 +921,7 @@ impl<'a> Printer<'a> {
             | Typed::ArraySubLink { .. }
             | Typed::BooleanTest { .. }
             | Typed::RowNullTest { .. }
-            | Typed::Distinct { .. } => Ok(self.is_simple_test(parent)),
+            | Typed::DistinctFrom { .. } => Ok(self.is_simple_test(parent)),
             // "Those we don't know: in dubio complexo."
             Typed::ScalarArrayOp { .. } | Typed::Collate { .. } | Typed::CaseTest { .. } => {
                 Ok(false)
