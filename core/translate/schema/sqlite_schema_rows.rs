@@ -616,19 +616,14 @@ fn emit_delete_temp_triggers_on_table(
     if database_id == crate::TEMP_DB_ID || !resolver.has_temp_database() {
         return Ok(());
     }
-    // A temp schema trigger targets the dropped db iff:
-    //   - it explicitly qualifies with the dropped db, or
-    //   - it is unqualified AND dropping from main AND temp has no
-    //     shadow table of the same name (in which case the
-    //     unqualified reference resolves to main).
-    let temp_has_shadow = resolver.with_schema(crate::TEMP_DB_ID, |s| {
-        crate::translate::trigger_exec::has_temp_object(s, table.name)
-    });
+    let namespace = NamespaceRef {
+        database_id,
+        id: table.namespace,
+    };
     let trigger_names_to_drop: Vec<String> = resolver.with_schema(crate::TEMP_DB_ID, |s| {
         s.get_triggers_for_table(NamespaceId::ROOT, table.name)
-            .filter(|trigger| match trigger.target_database_id {
-                Some(db_id) => db_id == database_id,
-                None => !temp_has_shadow && database_id == crate::MAIN_DB_ID,
+            .filter(|trigger| {
+                crate::translate::trigger_exec::temp_trigger_is_on(resolver, trigger, namespace)
             })
             .map(|trigger| trigger.name.clone())
             .collect()

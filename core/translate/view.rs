@@ -851,32 +851,13 @@ pub(super) fn triggers_of_view(
     view_name: &str,
 ) -> Vec<TriggerOfView> {
     let database_id = namespace.database_id;
-    // An unqualified TEMP trigger is on the object that its name finds: the
-    // object of the temp database if it has one, else this view if the name
-    // finds it.
-    let finds_this_view = |schema: &Schema| {
-        let has_temp_object = super::trigger_exec::has_temp_object(schema, view_name);
-        if database_id == crate::TEMP_DB_ID {
-            return has_temp_object;
-        }
-        let unqualified = ast::QualifiedName::single(ast::Name::exact(view_name.to_string()));
-        !has_temp_object
-            && resolver
-                .find_existing_table(&unqualified)
-                .ok()
-                .flatten()
-                .is_some_and(|found| found == namespace)
+    let is_on_view = |trigger: &crate::schema::Trigger| {
+        super::trigger_exec::temp_trigger_is_on(resolver, trigger, namespace)
     };
     let mut triggers: Vec<TriggerOfView> = resolver.with_schema(database_id, |schema| {
         schema
             .get_triggers_for_table(namespace.id, view_name)
-            .filter(|trigger| {
-                database_id != crate::TEMP_DB_ID
-                    || match trigger.target_database_id {
-                        Some(target) => target == crate::TEMP_DB_ID,
-                        None => finds_this_view(schema),
-                    }
-            })
+            .filter(|trigger| database_id != crate::TEMP_DB_ID || is_on_view(trigger))
             .map(|trigger| TriggerOfView {
                 database_id,
                 namespace: namespace.id,
@@ -889,10 +870,7 @@ pub(super) fn triggers_of_view(
             triggers.extend(
                 schema
                     .get_triggers_for_table(NamespaceId::ROOT, view_name)
-                    .filter(|trigger| match trigger.target_database_id {
-                        Some(target) => target == database_id,
-                        None => finds_this_view(schema),
-                    })
+                    .filter(|trigger| is_on_view(trigger))
                     .map(|trigger| TriggerOfView {
                         database_id: crate::TEMP_DB_ID,
                         namespace: NamespaceId::ROOT,
