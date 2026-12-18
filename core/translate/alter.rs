@@ -5331,8 +5331,7 @@ fn trigger_table_namespace(
             .ok()
     } else if trigger_database_id == crate::TEMP_DB_ID {
         if resolver.with_schema(crate::TEMP_DB_ID, |s| {
-            s.get_table(NamespaceId::ROOT, table_name).is_some()
-                || s.get_view(NamespaceId::ROOT, table_name).is_some()
+            super::trigger_exec::has_temp_object(s, table_name)
         }) {
             Some(NamespaceRef::root_of(crate::TEMP_DB_ID))
         } else {

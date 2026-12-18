@@ -952,7 +952,7 @@ pub(super) fn has_any_trigger_including_temp(
 
 /// Whether the temp schema `temp_schema` has a table or a view named `name`,
 /// which an unqualified TEMP trigger on `name` is on.
-fn has_temp_object(temp_schema: &crate::schema::Schema, name: &str) -> bool {
+pub(super) fn has_temp_object(temp_schema: &crate::schema::Schema, name: &str) -> bool {
     temp_schema.get_table(NamespaceId::ROOT, name).is_some()
         || temp_schema.get_view(NamespaceId::ROOT, name).is_some()
 }
