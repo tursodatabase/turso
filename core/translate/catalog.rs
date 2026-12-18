@@ -49,7 +49,7 @@ pub(crate) struct CatalogContext<'a> {
     /// The first one is where CREATE puts an object whose name has no
     /// qualifier.
     search_order: crate::namespace::SearchOrder,
-    /// The role that needs USAGE on a main database namespace to look an object up in it.
+    /// The role that needs USAGE on a schema to look up an object in it, as in `app.t`.
     /// None for an internal statement or a superuser. The typer shares it.
     usage_role: UsageRole,
 }
@@ -232,7 +232,7 @@ impl<'a> CatalogContext<'a> {
         self.schema
     }
 
-    /// The context for an internal statement about SQLite tables that the engine writes while
+    /// The context for an internal statement about SQLite tables that core writes while
     /// it compiles this statement. No search path and no USAGE checks.
     pub(super) fn for_internal_statement(&self) -> Self {
         Self::new(

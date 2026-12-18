@@ -500,8 +500,8 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// Makes the statement's lookups need USAGE of `role`. Restarts typing so that the typer
-    /// uses the same namespaces. Nothing is typed yet.
+    /// Makes the statement's schema lookups need USAGE of `role`. Restarts the typer so that
+    /// its lookups check the same role. Nothing is typed yet.
     pub(super) fn require_usage_for(&mut self, role: RoleId) {
         self.catalog.require_usage_for(role);
         self.typing = crate::translate::typing::TyperHandle::start(&self.catalog);
@@ -2187,7 +2187,7 @@ pub(crate) struct OffsetCounter {
     pub(crate) sum: usize,
 }
 
-/// [emit_limit_counter] and [emit_offset_counter] when the dialect's function tests each count
+/// [emit_limit_counter] and [emit_offset_counter] when a dialect function checks each count
 /// ([LimitOffsetEvaluation::ByDialect]). Computes OFFSET before LIMIT.
 pub(super) fn emit_typed_counters(
     program: &mut ProgramBuilder,
@@ -2210,7 +2210,7 @@ pub(super) fn emit_typed_counters(
         None => None,
     };
     if matches!(limit, Expr::Literal(_)) {
-        // The engine wrote this count, for a scalar subquery with no LIMIT.
+        // Core wrote this count, for a scalar subquery with no LIMIT.
         emit_limit_counter(program, limit, reg_limit, resolver)?;
     } else {
         program.add_comment(program.offset(), "LIMIT counter");

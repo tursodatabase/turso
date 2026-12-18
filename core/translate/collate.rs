@@ -43,8 +43,8 @@ pub enum CollationSeq {
     /// decides how every pair of values compares. A comparison gets it when an
     /// operand's type has an order.
     Type(TypeOrdering),
-    /// A typed dialect's order. The dialect's comparison function compares two non-NULL keys.
-    /// The comparison can fail, so use [Self::try_compare].
+    /// Compares two non-NULL keys with the typed dialect's comparison function.
+    /// The call can fail, so use [Self::try_compare].
     Dialect(Arc<DialectOrdering>),
 }
 
@@ -161,8 +161,8 @@ impl CollationSeq {
         }
     }
 
-    /// [Self::compare] of two stored keys. Fails for a stored value that the order cannot read,
-    /// and when a typed dialect's comparison function fails.
+    /// Compares two stored keys. Fails for a stored value that the type's order cannot read,
+    /// and when the typed dialect's comparison function fails.
     #[inline(always)]
     pub(crate) fn try_compare(&self, lhs: ValueRef, rhs: ValueRef) -> Result<Ordering> {
         match self {
@@ -599,6 +599,7 @@ pub fn expr_collation(expr: &Expr, context: &ExprContext<'_, '_>) -> Result<Coll
 }
 
 /// [expr_collation] for a sort key. In a typed dialect, the key's type must have an order.
+/// Example: PostgreSQL rejects `ORDER BY x` when `x` is of type xml.
 pub(super) fn sort_key_collation(
     expr: &Expr,
     context: &ExprContext<'_, '_>,
@@ -737,7 +738,7 @@ pub fn cast_compound_columns(
     resolver: &Resolver,
 ) -> Result<()> {
     resolver.typing.unify_compound_columns(left, right_most)?;
-    // The typer already gave each column the common type. Without a typer, the dialect does.
+    // With a typer, unify_compound_columns above already cast the columns. Skip the loop.
     let columns = match crate::translate::plan::result_value_types(&right_most.result_columns) {
         Some(_) => 0,
         None => right_most.result_columns.len(),
@@ -788,6 +789,7 @@ pub fn cast_compound_columns(
 
 /// [cast_compound_columns] for a typed dialect. Resolves the common type left to right:
 /// the first two arms, then that type and the third arm, and so on.
+/// Example: `SELECT 1::int8 UNION SELECT 2.5::float8` has a double precision column.
 pub(super) fn unify_compound_columns(
     left: &mut [(SelectPlan, ast::CompoundOperator)],
     right_most: &mut SelectPlan,
@@ -816,7 +818,7 @@ pub(super) fn unify_compound_columns(
     let columns = arms[0].result_columns.len();
     for column in 0..columns {
         let mut common = None;
-        // The column types at the operators that remove duplicates.
+        // The column type at each UNION, INTERSECT or EXCEPT that removes duplicates.
         let mut key_types: Vec<ast::ValueType> = Vec::new();
         for last in 1..arms.len() {
             let place = unify_place(operators[last - 1]);
@@ -851,7 +853,7 @@ pub(super) fn unify_compound_columns(
     Ok(())
 }
 
-/// The [crate::dialect::StatementTyper::unify] place for the inputs of `operator`.
+/// Returns the [crate::dialect::StatementTyper::unify] kind for the inputs of `operator`.
 pub(super) fn unify_place(operator: ast::CompoundOperator) -> crate::dialect::UnifyKind {
     use crate::dialect::UnifyKind;
     match operator {
@@ -1095,8 +1097,8 @@ fn cast_values_column_to_dialect_type(
     Ok(true)
 }
 
-/// Gives the columns of a VALUES list their types in a typed dialect: the common type of
-/// each column's values.
+/// Sets the type of each column of a VALUES list to the common type of its values.
+/// Example: `VALUES (1), (2.5)` has one numeric column.
 #[allow(clippy::vec_box)]
 pub(super) fn unify_values_columns(
     values: &mut [Vec<Box<Expr>>],
@@ -1181,9 +1183,9 @@ pub(crate) fn first_text_collation<'a, 'c, 's: 'c>(
     Ok(TextCollation::Binary)
 }
 
-/// How keys of the typed dialect type `ty` compare: as stored values when
-/// [crate::dialect::KeyOrder::native_order] says so, else with the type's comparison
-/// function. Fails when the type has no order that `need` asks for.
+/// Returns the collation for keys of the dialect type `ty`: BINARY when
+/// [crate::dialect::KeyOrder::native_order] is true, else the type's comparison function.
+/// Fails when the type has no order of kind `need`. Example: `ORDER BY` on an xml column.
 pub(crate) fn dialect_key_collation(
     typer: &dyn crate::dialect::DialectTyper,
     ty: ast::ValueType,
@@ -1192,7 +1194,7 @@ pub(crate) fn dialect_key_collation(
     key_order_collation(typer, ty, typer.key_order(ty, need)?)
 }
 
-/// [dialect_key_collation] for a type whose order the dialect already gave as `order`.
+/// [dialect_key_collation] for a caller that already has the type's `order`.
 pub(super) fn key_order_collation(
     typer: &dyn crate::dialect::DialectTyper,
     ty: ast::ValueType,
@@ -1208,8 +1210,8 @@ pub(super) fn key_order_collation(
         .ok_or_else(no_native_comparison_error)
 }
 
-/// The collation for `keys` in a typed dialect, or None in SQLite. Fails unless they order as
-/// stored values.
+/// Returns BINARY when all `keys` have one dialect type that sorts by its stored value,
+/// and None in SQLite. Fails for any other typed keys.
 // FIXME(pg-opfamily): hand-codes PostgreSQL's pg_amop and pg_amproc choice for these keys.
 fn engine_order_of_typed_keys<'a, 'c, 's: 'c, C: Borrow<ExprContext<'c, 's>>>(
     keys: impl IntoIterator<Item = (&'a Expr, C)>,
@@ -1232,8 +1234,8 @@ fn engine_order_of_typed_keys<'a, 'c, 's: 'c, C: Borrow<ExprContext<'c, 's>>>(
     }
 }
 
-/// The collation for keys of the typed dialect type `ty` when they order as stored values
-/// (text byte by byte). Fails for other types and when the type has no order.
+/// Returns BINARY when keys of the dialect type `ty` sort by their stored values, for
+/// example int4. Fails for any other type and when the type has no order.
 pub(super) fn engine_order_collation(
     typer: &dyn crate::dialect::DialectTyper,
     ty: ast::ValueType,
@@ -1245,7 +1247,6 @@ pub(super) fn engine_order_collation(
     Err(no_native_comparison_error())
 }
 
-/// The error for a key that core cannot compare the way the typed dialect does.
 pub(crate) fn no_native_comparison_error() -> LimboError {
     LimboError::NotSupported("a key that the engine cannot compare as the dialect does".to_string())
 }
@@ -1684,9 +1685,9 @@ pub(crate) fn refuse_timestamp_timestamptz_comparison_in_schema_expr(
     Ok(())
 }
 
-/// Asks the dialect whether `expr`, a schema expression of kind `kind`, must be immutable.
-/// CREATE INDEX calls this after it binds all its expressions, because PostgreSQL reports
-/// an unknown name first.
+/// Calls the dialect's check that `expr`, a schema expression of kind `kind`, is immutable.
+/// CREATE INDEX calls this after it binds all its expressions, because PostgreSQL reports an
+/// unknown column first: `CREATE INDEX ON t ((random() + a)) WHERE nosuch > 0`.
 pub(super) fn check_schema_expr_is_immutable(
     expr: &Expr,
     kind: crate::translate::expr::SelfReference,

@@ -185,15 +185,16 @@ fn cast_values_rows_to_columns(
     Ok(())
 }
 
-/// In a typed dialect, converts each value of an INSERT source to its target column's type.
+/// In a typed dialect, casts each value of an INSERT source to its target column's type.
+/// Example: `INSERT INTO t (a) SELECT 1.4` stores 1 when `a` is an int4 column.
 pub(super) fn assign_insert_source(
     plan: &mut Plan,
     target_column: InsertTargetColumn<'_, '_>,
     typing: &crate::translate::typing::StatementTypingState,
 ) -> Result<()> {
     let Plan::Select(select) = plan else {
-        // FIXME(pg-typer-hooks): PostgreSQL converts the source columns in a subquery above the
-        // set operation. We read the source rows as they are, so this needs that subquery.
+        // FIXME(pg-typer-hooks): PostgreSQL casts the source columns after the set operation, so
+        // `SELECT 1.4 UNION SELECT 1.2` inserts 1 twice into int4. Needs a subquery above it.
         return Err(crate::dialect::typer::typer_gap_error(
             "an INSERT whose source is a set operation",
         ));
@@ -220,7 +221,7 @@ pub(super) fn assign_insert_source(
         .as_ref()
         .is_some_and(|clauses| clauses.is_distinct())
     {
-        // FIXME(pg-typer-hooks): as for a set operation. Converting here runs before DISTINCT.
+        // FIXME(pg-typer-hooks): as above, a cast here runs before DISTINCT, not after it.
         return Err(crate::dialect::typer::typer_gap_error(
             "an INSERT whose source is a SELECT DISTINCT",
         ));
@@ -933,7 +934,7 @@ fn bind_select_clauses(
         exists_query,
     } = clauses;
     let set_returning_scan = query.set_returning_scan.get();
-    // No name can read the scan of a set-returning call.
+    // Hide the scan that core adds for `SELECT generate_series(1, 3)` from name lookup.
     let hidden_tables: Vec<ast::TableInternalId> = scope
         .hidden_tables
         .iter()
@@ -1616,7 +1617,7 @@ fn bind_result_columns(
                 let written_name =
                     column_reference_name(&expr).map(|name| name.as_str().to_string());
                 let scan_before = scope.query.and_then(|query| query.set_returning_scan.get());
-                // No name can read the scan of a set-returning call.
+                // Hide the scan that core adds for a set-returning call from name lookup.
                 let hidden_tables: Vec<ast::TableInternalId> = scope
                     .hidden_tables
                     .iter()
@@ -1643,8 +1644,8 @@ fn bind_result_columns(
                 )?;
                 let scan = scope.query.and_then(|query| query.set_returning_scan.get());
                 if let Some(scan) = scan.filter(|_| scan_before.is_none()) {
-                    // FIXME(pg-project-set): see bind_set_returning_call. A call inside an
-                    // expression needs the call's value for each row it returns.
+                    // FIXME(pg-project-set): see bind_set_returning_call.
+                    // `SELECT generate_series(1, 3) + 1` needs the call's value for each row.
                     if !matches!(&*expr, ast::Expr::Column { table, .. } if *table == scan) {
                         return Err(crate::LimboError::NotSupported(
                             "a set-returning function inside an expression of a select list is not supported"
@@ -1812,7 +1813,8 @@ fn bind_window_clause(
     Ok(named_windows)
 }
 
-/// Asks the dialect whether the EXISTS query `exists_query` drops its result columns.
+/// True when the dialect never runs the select list of the EXISTS query `exists_query`.
+/// Example: `EXISTS (SELECT 1/x FROM (VALUES (0)) v(x))` is true in PostgreSQL.
 fn exists_drops_result_columns(
     plan: &SelectPlan,
     windows: &[crate::translate::plan::Window],
@@ -2102,7 +2104,7 @@ pub(crate) fn aggregate_call_name<'a>(expr: &'a ast::Expr, resolver: &Resolver) 
 /// generally this only applies to parenthesized lists and subqueries.
 fn validate_expr_correct_column_counts(plan: &SelectPlan) -> Result<()> {
     for result_column in plan.result_columns.iter() {
-        // In a typed dialect a row is one value of a row type. The typer checks it later.
+        // In a typed dialect `SELECT (1, 2)` returns one value of a row type.
         if let ast::Expr::Typed(typed) = &result_column.expr {
             if let ast::Typed::Row { .. } = typed.as_ref() {
                 continue;

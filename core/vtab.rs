@@ -16,7 +16,7 @@ pub(crate) enum VirtualTableType {
     Pragma(PragmaVirtualTable),
     External(crate::ext::ExtensionTable),
     Internal(Arc<RwLock<dyn InternalVirtualTable>>),
-    /// A typed dialect's function call in FROM.
+    /// A typed dialect's function call in FROM, such as `SELECT * FROM generate_series(1, 3)`.
     Function(Arc<FunctionScan>),
 }
 
@@ -271,7 +271,7 @@ impl VirtualTable {
                 // SQLite reads the affinity from the declared type with HIDDEN in it.
                 Column::from_definition(definition, FromDefinitionFlags::empty(), false, typing)?
             };
-            // The module gives each rowid, so no virtual table column is a rowid alias.
+            // The module sets each rowid, so no virtual table column is a rowid alias.
             column.set_rowid_alias(false);
             columns.push(column);
         }
@@ -855,7 +855,7 @@ pub(crate) struct FunctionScan {
     pub(crate) site: crate::dialect::CallSite,
     pub(crate) code: Arc<dyn crate::dialect::DialectTableFunc>,
     pub(crate) strict: bool,
-    /// The function returns a set. Otherwise it returns one row.
+    /// True when the function returns a set, as generate_series does. Else it returns one row.
     pub(crate) returns_set: bool,
     /// The type of each column, without the ordinality column.
     pub(crate) columns: Vec<ast::ValueType>,
@@ -898,8 +898,8 @@ impl InternalVirtualTableCursor for FunctionScanCursor {
         self.rows = None;
         let scan = &self.scan;
         if scan.strict && args.iter().any(|arg| matches!(arg, Value::Null)) {
-            // A strict function is not called with a NULL argument.
-            // A set is then empty, and a single row is NULL.
+            // A strict function is not called with a NULL argument. A set is then empty, and a
+            // single row is NULL: `FROM generate_series(1, NULL)` returns no rows.
             if !scan.returns_set {
                 let nulls = vec![Value::Null; scan.columns.len()];
                 self.rows = Some(std::sync::Mutex::new(Box::new(std::iter::once(Ok(nulls)))));

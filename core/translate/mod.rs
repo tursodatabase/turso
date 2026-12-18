@@ -717,7 +717,7 @@ fn translate_statement(
 
     match plan::result_value_types(&program.result_columns) {
         // Typed result columns leave in their type's stored form, and the frontend converts them
-        // for the client. The engine does not decode their arrays.
+        // for the client. Core does not decode their arrays.
         Some(types) => {
             program.result_column_types =
                 Some(result_column_types::typed_result_column_types(&types));

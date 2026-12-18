@@ -611,7 +611,8 @@ fn finish_row_value_subquery_plan(
         == crate::dialect::LimitOffsetEvaluation::ByDialect
         && limit.is_some()
     {
-        // The dialect's function tests the LIMIT. The counter code lowers it afterwards.
+        // The dialect evaluates the LIMIT, because PostgreSQL rejects `LIMIT -1`. The row
+        // counter code lowers it afterwards.
         return Ok(query_type);
     }
     // When a second row is an error, the subquery stops after the second row:
@@ -659,8 +660,8 @@ fn finish_row_value_subquery_plan(
     Ok(query_type)
 }
 
-/// Gives a planned `ARRAY(subquery)` its array register and the dialect's function that adds
-/// each row. The rows are not limited.
+/// Sets the array register of a planned `ARRAY(subquery)` and the dialect aggregate that adds
+/// each row to the array. Unlike a scalar subquery, the rows are not limited.
 fn finish_array_subquery_plan(
     program: &mut ProgramBuilder,
     plan: &mut Plan,
@@ -824,8 +825,8 @@ fn finish_in_subquery_plan(
     })
 }
 
-/// The ephemeral index collation for a typed `lhs IN (subquery)`. Refuses the test when no search
-/// can run the typer's `=`.
+/// Returns the ephemeral index collation for a typed `lhs IN (subquery)`. Fails when an index
+/// search cannot run the typer's `=`.
 // FIXME(pg-opfamily): we only search an index with one comparison function, so `timestamp =
 // timestamptz` and other collations are refused. Run the operator per stored row instead.
 fn check_typed_in_subquery(
@@ -959,7 +960,7 @@ pub(super) fn bind_subqueries_from_values(
         clause: SubqueryOrigin::SelectList,
         query: Some(&query),
         allows_aggregates: true,
-        // The VALUES list or the INSERT that reads it gives the types.
+        // The VALUES list or the INSERT that reads it sets the types.
         completion: crate::translate::expr::FinishMode::ByCaller,
         ..*scope
     };
@@ -2446,7 +2447,7 @@ pub fn emit_non_from_clause_subquery(
             None
         };
 
-        // The dialect's array operations give the array after the last row.
+        // AggFinal calls the dialect aggregate to build the array after the last row.
         let array_final = match plan.select_query_destination() {
             Some(QueryDestination::ArraySubqueryResult {
                 result_reg,
@@ -2512,7 +2513,7 @@ pub fn emit_non_from_clause_subquery(
                     is_table: false,
                 });
             }
-            // Each evaluation starts empty. AggFinal of a NULL state gives an empty array.
+            // Each evaluation starts empty. AggFinal of a NULL state returns an empty array.
             SubqueryType::Array { result_reg } => {
                 program.emit_insn(Insn::Null {
                     dest: *result_reg,

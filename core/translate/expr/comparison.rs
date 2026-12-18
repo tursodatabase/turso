@@ -41,7 +41,7 @@ pub(crate) enum Rhs<'a> {
     List(Values<'a>),
 }
 
-/// The values of the list of a [Comparison].
+/// The values on the right of a [Comparison]: `x IN (1, 2)`, or `x = ANY (ARRAY[1, 2])`.
 #[derive(Clone, Copy)]
 pub(crate) struct Values<'a>(ValueList<'a>);
 
@@ -76,7 +76,7 @@ enum Rule {
     /// tests `=` with each list value, or `<>` for NOT IN.
     Engine(ConstraintOperator),
     /// An operator that the typer chose ([ast::Typed::Op], or [ast::Typed::ScalarArrayOp] with
-    /// ANY). [DialectTyper::key_search] says what it tests.
+    /// ANY). [DialectTyper::key_search] returns how an index can serve it.
     Dialect {
         operator: ast::OperatorId,
         /// The collation that the operator's function uses.
@@ -112,10 +112,10 @@ pub(crate) struct HashUse<'a> {
     /// How the hash table hashes and compares two keys. It can hash
     /// ([CollationSeq::can_hash]).
     pub(in crate::translate) collation: CollationSeq,
-    /// Whether equal keys prove the term. When false, the term also tests each pair that the hash
-    /// table gives.
+    /// True when equal hash keys prove the term. When false, the term also runs on each pair that
+    /// the hash table returns.
     pub(in crate::translate) exact: bool,
-    /// The affinity that the engine applies to each key before the hash table reads it (SQLite's
+    /// The affinity that core applies to each key before the hash table reads it (SQLite's
     /// `comparisonAffinity`). [Affinity::Blob], which changes nothing, for a typed operator.
     pub(in crate::translate) affinity: Affinity,
 }
@@ -228,7 +228,7 @@ impl<'a> Comparison<'a> {
                 input_collation,
             } => {
                 // FIXME(pg-typer-hooks): a register has no type (see dialect_value_type), so the
-                // term gives no search.
+                // term cannot use an index search.
                 if matches!(probe, Some(ast::Expr::Register { .. })) {
                     return Ok(None);
                 }
@@ -261,8 +261,8 @@ impl<'a> Comparison<'a> {
         }
     }
 
-    /// The two operands when a hash table can serve the term: SQLite `=`, or a typed operator that
-    /// [Comparison::hash_use] asks the dialect about. Cheaper than [Comparison::hash_use].
+    /// Returns the two operands when a hash table may serve the term: SQLite `=`, or a typed
+    /// operator that [Comparison::hash_use] checks with the dialect. Cheaper than that check.
     pub(in crate::translate) fn equality_operands(&self) -> Option<(&'a ast::Expr, &'a ast::Expr)> {
         let Rhs::Value(rhs) = self.rhs else {
             return None;
@@ -383,7 +383,7 @@ impl<'a> Comparison<'a> {
     }
 
     /// The comparison affinity of the term, per SQLite's `comparisonAffinity`. None for a term
-    /// that is no SQLite comparison, such as LIKE, and for a typed operator.
+    /// that is not a SQLite comparison, such as LIKE, and for a typed operator.
     pub(in crate::translate) fn affinity(
         &self,
         metadata: &impl ExprProperties,
