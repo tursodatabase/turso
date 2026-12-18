@@ -984,7 +984,8 @@ fn check_new_type_name(
     if let Some(stored) = state.types.by_name(typnamespace, type_name) {
         if is_array_of_its_element(state, stored) {
             // FIXME(pg-user-types): PostgreSQL renames the old array type
-            // (`moveArrayTypeName`). Renaming its row would replace this refusal.
+            // (`moveArrayTypeName`). After `CREATE TYPE mood ...`, `CREATE TABLE _mood (x int)`
+            // renames the array `_mood` to `__mood`. Renaming its row would replace this refusal.
             return Err(sqlstate_error(
                 ERRCODE_FEATURE_NOT_SUPPORTED,
                 format!("{kind} with the name of the array type \"{type_name}\" is not supported"),
@@ -1000,8 +1001,9 @@ fn check_new_type_name(
     }
     let array_name = array_type_name(type_name);
     if state.types.by_name(typnamespace, &array_name).is_some() {
-        // FIXME(pg-user-types): `makeArrayTypeName` tries `_mood_1`, `_mood_2` and so on
-        // when `_mood` is taken.
+        // FIXME(pg-user-types): after `CREATE TABLE _mood (x int)`, PostgreSQL accepts
+        // `CREATE TYPE mood ...` and names its array `_mood_1` (`makeArrayTypeName`). Taking the
+        // next free name replaces this refusal.
         return Err(sqlstate_error(
             ERRCODE_FEATURE_NOT_SUPPORTED,
             format!(
@@ -1344,7 +1346,9 @@ fn emit_create_domain(
         ));
     }
     if collate {
-        // FIXME(pg-domains): a domain collation needs typcollation, which the typer reads.
+        // FIXME(pg-domains): PostgreSQL accepts `CREATE DOMAIN d AS text COLLATE "C"`. This
+        // frontend fails with 0A000, because the domain's typcollation, which the typer reads,
+        // is always the base type's.
         return Err(sqlstate_error(
             ERRCODE_FEATURE_NOT_SUPPORTED,
             "CREATE DOMAIN with COLLATE is not supported",
@@ -1407,8 +1411,8 @@ fn emit_create_domain(
         }
     }
     if saw_default {
-        // FIXME(pg-domains): the engine cannot ask the dialect for a type's default, so
-        // a column of the domain could not use it.
+        // FIXME(pg-domains): PostgreSQL accepts `CREATE DOMAIN d AS int DEFAULT 0`. Core has no
+        // hook that returns a type's default, so a column of the domain could not use it.
         return Err(sqlstate_error(
             ERRCODE_FEATURE_NOT_SUPPORTED,
             "CREATE DOMAIN with DEFAULT is not supported",

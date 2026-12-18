@@ -279,7 +279,7 @@ fn row_description_has_the_length_and_the_modifier_of_each_column() {
     }
 }
 
-/// Describe of a statement without rows gives its parameters and then NoData.
+/// Describe of a statement without rows sends its parameters and then NoData.
 #[test]
 fn describe_of_a_statement_without_rows_sends_no_data() {
     let server = TestServer::start();

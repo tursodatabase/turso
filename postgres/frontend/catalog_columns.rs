@@ -130,7 +130,7 @@ fn is_reg_type(ty: &str) -> bool {
     )
 }
 
-/// A cell that tursopg cannot fill. Reading it fails with 0A000, and a statement
+/// A cell that this frontend cannot fill. Reading it fails with 0A000, and a statement
 /// that does not read it works. Catalog code never writes a blob, so a blob marks it.
 pub(crate) fn unsupported_cell(what: &str) -> Value {
     Value::from_slice(what.as_bytes()).expect(turso_core::alloc::ALLOC_ERR_MSG)
@@ -144,7 +144,7 @@ pub(crate) fn typed_columns(schema: &str) -> Vec<Column> {
         .map(|definition| {
             // Catalog columns have pg_catalog types, so no USAGE check is needed.
             let usage_role = turso_core::UsageRole::none();
-            // The engine does not check the rows of a virtual table.
+            // Core does not check the rows of a virtual table.
             let typing = ColumnTyping {
                 typer: Some(typer),
                 search_order: &[],
@@ -212,10 +212,10 @@ fn split_create_table(sql: &str) -> (&str, Vec<&str>) {
 }
 
 /// The columns of system view `name`, with `postgres.bki` type names.
-// FIXME(pg-views): tursopg cannot run `system_views.sql`, so the types are copied
+// FIXME(pg-views): this frontend cannot run `system_views.sql`, so the types are copied
 // from PostgreSQL 18's pg_attribute.
-// FIXME(pg-information-schema): tursopg has no domains, so information_schema
-// columns have the domain's base type, and `yes_or_no` loses its length of 3.
+// FIXME(pg-information-schema): the information_schema domains do not exist, so a column
+// has the base type. `is_nullable` is `yes_or_no`, varchar(3) in PostgreSQL, here varchar.
 fn view_columns(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
     Some(match name {
         "pg_information_schema_columns" => &[

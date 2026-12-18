@@ -87,7 +87,7 @@ pub(crate) fn prepare_copy_to_stdout(
         .map(|column| quote_identifier(column))
         .collect::<Vec<_>>()
         .join(", ");
-    // PostgreSQL text, so that the query has PostgreSQL's names, types and errors.
+    // A query in PostgreSQL syntax, so that COPY TO gets PostgreSQL's names, types and errors.
     conn.prepare(format!("SELECT {columns} FROM {}", target.relation))
 }
 

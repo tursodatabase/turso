@@ -42,7 +42,7 @@ pub(crate) const FUNCTIONS_TABLE_NAME: &str = "__turso_internal_functions";
 
 /// `sql` is the text of the CREATE FUNCTION statement. `pronargs` is the
 /// number of parameters: a schema has one function of a name for each
-/// number of parameters. A schema has one function per name and parameter count.
+/// number of parameters.
 /// `proargtypes` (space-separated oids) and `prorettype` are as pg_proc keeps them.
 const CREATE_FUNCTIONS_TABLE_SQL: &str = "CREATE TABLE __turso_internal_functions (\
     oid INTEGER PRIMARY KEY, \

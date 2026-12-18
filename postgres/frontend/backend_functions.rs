@@ -44,7 +44,7 @@ use turso_pg_catalog::errcodes::{
     ERRCODE_INTERNAL_ERROR, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_WRONG_OBJECT_TYPE,
 };
 
-/// `name`.
+/// The oid of the `name` type.
 const NAMEOID: Oid = 19;
 
 /// The implementation of `function`, if this module has it.
@@ -75,8 +75,8 @@ pub(crate) fn backend_code(function: Oid) -> Option<Arc<dyn DialectScalarFunc>> 
     Some(Arc::new(BackendFunc(code)))
 }
 
-/// [turso_core::dialect::FunctionProperties::sequence]: nextval and setval, which run the
-/// engine's sequence code.
+/// [turso_core::dialect::FunctionProperties::sequence]: returns which of nextval and setval
+/// the pg_proc row `function` is. Core runs both with its own sequence code.
 // FIXME(pg-sequence-functions): lastval() has no code, because the session does not keep the
 // last sequence that nextval used. The typer refuses it with 0A000.
 pub(crate) fn sequence_code(function: Oid) -> Option<SequenceFunction> {
@@ -111,7 +111,7 @@ fn sequence_of_oid(classes: &ClassCatalog, oid: i64) -> Result<(NamespaceRef, St
                 "a sequence function on the catalog \"{name}\""
             )));
         }
-        // PostgreSQL's error for an oid of no relation.
+        // PostgreSQL's error when no relation has the oid: `SELECT currval(12345)`.
         return Err(sqlstate_error(
             ERRCODE_INTERNAL_ERROR,
             format!("could not open relation with OID {oid}"),
@@ -140,7 +140,7 @@ fn sequence_of_oid(classes: &ClassCatalog, oid: i64) -> Result<(NamespaceRef, St
     ))
 }
 
-/// `currval(regclass)`: the value that the session's last nextval gave for the sequence.
+/// `currval(regclass)`: the value that the session's last nextval returned for the sequence.
 fn currval(conn: &Connection, args: &[Register]) -> Result<Value> {
     let oid = i64::from(datum::get_oid(args[0].get_value()));
     let schema = conn.current_schema();
@@ -219,7 +219,7 @@ impl DialectTableFunc for SequenceData {
 struct SequenceDataRows {
     /// None when the row is NULL, and after the statement is done.
     statement: Option<Statement>,
-    /// None after the iterator gave it.
+    /// None after the iterator returned it.
     row: Option<Vec<Value>>,
 }
 
@@ -248,7 +248,7 @@ impl Iterator for SequenceDataRows {
     }
 }
 
-/// A function of this module. The engine does not call a strict one with a NULL argument.
+/// A function of this module. Core does not call a strict one with a NULL argument.
 type BackendFunction = fn(&Connection, &[Register]) -> Result<Value>;
 
 struct BackendFunc(BackendFunction);
@@ -347,7 +347,7 @@ fn get_indexdef(conn: &Connection, args: &[Register]) -> Result<Value> {
     Ok(pg_get_indexdef(conn, oid, part, false)?.map_or(Value::Null, datum::text))
 }
 
-/// `pg_get_indexdef(oid, column, pretty)`. Column 0 asks for the whole statement.
+/// `pg_get_indexdef(oid, column, pretty)`. Column 0 returns the whole CREATE INDEX statement.
 fn get_indexdef_ext(conn: &Connection, args: &[Register]) -> Result<Value> {
     let oid = i64::from(datum::get_oid(args[0].get_value()));
     let pretty = datum::get_bool(args[2].get_value());
@@ -377,7 +377,7 @@ fn show_config_by_name_missing_ok(conn: &Connection, args: &[Register]) -> Resul
     }
 }
 
-/// The setting `name` as SHOW gives it, or None if there is no such setting.
+/// The setting `name` as SHOW prints it, or None if there is no such setting.
 pub(crate) fn setting(conn: &Connection, name: &str) -> Option<String> {
     match find_parameter(name) {
         Some(Parameter::BuiltIn(parameter)) => Some(parameter.get(conn)),
@@ -483,8 +483,9 @@ fn get_expr_ext(conn: &Connection, args: &[Register]) -> Result<Value> {
     get_expr_worker(conn, args[0].get_value(), args[1].get_value(), pretty)
 }
 
-/// Port of `pg_get_expr_worker`. PostgreSQL deparses a stored node tree. We store a form
-/// that names the expression and print it here. NULL when `relid` is not 0 and is missing.
+/// Port of `pg_get_expr_worker`. PostgreSQL stores a node tree in `adbin` and prints it.
+/// This frontend stores a JSON reference to the expression, such as a column's DEFAULT,
+/// and prints that expression. NULL when `relid` is not 0 and no relation has that oid.
 fn get_expr_worker(conn: &Connection, expr: &Value, relid: &Value, pretty: bool) -> Result<Value> {
     let stored = datum::get_text(expr);
     let relid = datum::get_oid(relid);

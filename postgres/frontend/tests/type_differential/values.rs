@@ -7,7 +7,7 @@ use super::{pg_fixture, settings};
 use crate::{Connection, DatabaseOpts, OpenFlags};
 use turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED;
 
-/// PostgreSQL's answer for a statement.
+/// The result that PostgreSQL returns for a statement.
 enum Expected {
     Value(String),
     Error(ServerError),

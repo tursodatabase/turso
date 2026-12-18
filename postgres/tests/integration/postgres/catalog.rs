@@ -624,7 +624,7 @@ fn statement_cannot_name_a_table_that_the_engine_keeps_for_itself() {
                 "{role}: {sql}"
             );
         }
-        // The engine's schema table fails the same way.
+        // Core's schema table fails the same way.
         for (sql, relation) in [
             ("SELECT * FROM sqlite_master", "sqlite_master"),
             ("SELECT name FROM sqlite_schema", "sqlite_schema"),

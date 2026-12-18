@@ -1,8 +1,8 @@
-//! The code that the engine runs for typed PostgreSQL nodes: the ports in `crate::functions`
-//! behind [turso_core::dialect::DialectTyper]'s code hooks.
+//! The functions that core runs for typed PostgreSQL nodes. The `*_func` and `array_ops` hooks
+//! of [turso_core::dialect::DialectTyper] return the ports in `crate::functions`.
 //!
-//! A function's code is the port of the C function that its pg_proc row names. One executor
-//! runs every aggregate's transition and final functions, as nodeAgg.c does.
+//! Each function runs the port of the C function that its pg_proc row names. Example: `lower(x)`
+//! runs the port of `lower`. One executor runs every aggregate, as nodeAgg.c does.
 
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
@@ -110,8 +110,8 @@ impl Session for ConnectionSession<'_> {
         self.state.time_zone()
     }
 
-    // FIXME(pg-typer-contract): outside a statement there are no `StatementTimes`, so `now` in a
-    // client value gets the clock. PostgreSQL uses the start of the Bind's transaction.
+    // FIXME(pg-typer-contract): outside a statement there are no `StatementTimes`, so a bound
+    // parameter value 'now' reads the clock. PostgreSQL uses the start of the Bind's transaction.
     fn transaction_timestamp(&self) -> i64 {
         self.times
             .map_or_else(|| self.now(), |times| timestamptz_of(times.transaction))
@@ -167,8 +167,8 @@ pub(crate) fn scalar_code(
 ) -> Result<Arc<dyn DialectScalarFunc>> {
     let oid = function.0;
     if typer.catalog().sql_function(oid).is_some() {
-        // FIXME(pg-sql-functions): PostgreSQL inlines or runs an SQL function's body. The engine
-        // has no hook that takes the body of the chosen function.
+        // FIXME(pg-sql-functions): PostgreSQL inlines or runs an SQL function's body. Core has
+        // no hook that takes the body of the chosen function.
         return Err(unsupported("a call of an SQL function is not supported"));
     }
     let row = PgProc::by_oid(oid)
@@ -188,8 +188,8 @@ pub(crate) fn set_code(
 ) -> Result<Arc<dyn DialectTableFunc>> {
     let oid = function.0;
     if typer.catalog().sql_function(oid).is_some() {
-        // FIXME(pg-sql-functions): PostgreSQL inlines or runs an SQL function's body. The engine
-        // has no hook that takes the body of the chosen function.
+        // FIXME(pg-sql-functions): PostgreSQL inlines or runs an SQL function's body. Core has
+        // no hook that takes the body of the chosen function.
         return Err(unsupported(
             "a call of an SQL function in FROM is not supported",
         ));
@@ -341,7 +341,7 @@ impl DialectScalarFunc for PortFunc {
     fn call(&self, context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
         let session = ConnectionSession::of_call(context)?;
         let site = site_of(context.site);
-        // The engine already checked strictness.
+        // Core already checked strictness.
         let result = (self.port)(&Call::of_registers(&site, &session, args))?;
         // FIXME(pg-stored-form): a function cast can return another type with the same Datum, such
         // as int4(smallint) for smallint to oid. int4 and oid store differently, so convert here.
@@ -383,8 +383,9 @@ pub(crate) fn comparison_code(
         row.prorettype, INT4OID,
         "a btree comparison function returns int4"
     );
-    // FIXME(pg-typer-contract): a key comparison gets no session, so only immutable functions
-    // work. A `DialectCompareFunc` that gets the session replaces this refusal.
+    // FIXME(pg-typer-contract): a key comparison gets no session, so it fails with 0A000 for a
+    // stable function such as timestamp_cmp_timestamptz, which reads TimeZone. A
+    // `DialectCompareFunc` that gets the session replaces this refusal.
     if row.provolatile != 'i' {
         return Err(unsupported(format!(
             "a comparison of keys with the function {}, which reads the session, is not supported",
@@ -635,8 +636,9 @@ pub(crate) fn aggregate_code(
         .unwrap_or_else(|| panic!("a typed node names the aggregate {oid}, which has no row"));
     let aggregate = PgAggregate::by_aggfnoid(oid)
         .unwrap_or_else(|| panic!("the aggregate {} has no row in pg_aggregate", row.proname));
-    // FIXME(pg-ordered-set): ordered-set and hypothetical-set aggregates need their direct
-    // arguments and sorted input. The engine gives only each row's arguments.
+    // FIXME(pg-ordered-set): an ordered-set aggregate such as `percentile_disc(0.5) WITHIN GROUP
+    // (ORDER BY x)` needs its direct argument 0.5 and sorted input. Core passes only each row's
+    // arguments.
     if aggregate.aggkind != 'n' {
         return Err(not_supported_function(row));
     }
@@ -658,10 +660,11 @@ pub(crate) fn aggregate_code(
     }))
 }
 
-/// The executor of one aggregate call, as in nodeAgg.c.
-/// The engine does DISTINCT, ORDER BY and FILTER.
+/// Runs one aggregate call, as nodeAgg.c does. Core applies DISTINCT, ORDER BY and FILTER
+/// before a row gets here, as in `sum(DISTINCT x) FILTER (WHERE x > 0)`.
 struct PgAggregateCode {
-    /// Has the user types that a polymorphic transition type can resolve to.
+    /// Its catalog has the user types that a polymorphic transition type can resolve to.
+    /// Example: the transition type of `max(mood_column)` is `anyenum`, which resolves to `mood`.
     typer: Typer,
     aggregate: &'static PgAggregate,
     transition: (&'static PgProc, PgFunction),
@@ -736,7 +739,7 @@ struct PgAggregateState {
     value: Value,
     /// No row set the value yet: the initial value is NULL and the transition has not run.
     no_value: bool,
-    /// Only the statement's thread reads it. The lock makes the state `Sync`, as the engine needs.
+    /// Only the statement's thread reads it. The lock makes the state `Sync`, as core needs.
     internal: Mutex<Internal>,
     /// Kept between rows to avoid an allocation per row.
     arguments: Vec<Value>,
@@ -830,7 +833,8 @@ impl AggregateState for PgAggregateState {
     }
 }
 
-/// [turso_core::dialect::DialectTyper::scalar_func] for a node that names no function.
+/// [turso_core::dialect::DialectTyper::scalar_func] for an operation that has no pg_proc row.
+/// Example: `ARRAY[1, 2]`, `a[1]` or `current_user`.
 pub(crate) fn node_code(typer: &PgTyper, node: NodeOp) -> Result<Arc<dyn DialectScalarFunc>> {
     match node {
         NodeOp::Array {
@@ -845,7 +849,8 @@ pub(crate) fn node_code(typer: &PgTyper, node: NodeOp) -> Result<Arc<dyn Dialect
             upper,
             lower,
         } => subscript_code(typer, container, element, upper, lower),
-        // FIXME(pg-rowtypes): `crate::functions` has no row type yet, so a row has no stored form.
+        // FIXME(pg-rowtypes): PostgreSQL accepts `SELECT ROW(1, 'a')`. This frontend fails with
+        // 0A000, because `crate::functions` has no row type, so a row has no stored form.
         NodeOp::Row { .. } => Err(unsupported("a ROW constructor is not supported")),
         NodeOp::RowNullTest { .. } => Err(unsupported("IS NULL of a row value is not supported")),
         NodeOp::SqlValue { function, ty } => {
@@ -893,7 +898,8 @@ pub(crate) fn node_code(typer: &PgTyper, node: NodeOp) -> Result<Arc<dyn Dialect
     }
 }
 
-/// The test of one domain constraint.
+/// Checks one domain constraint. Example: `SELECT 0::posint` fails with 23514 for
+/// `CREATE DOMAIN posint AS int CHECK (VALUE > 0)`.
 #[derive(Debug)]
 struct DomainTest {
     typer: PgTyper,
@@ -907,7 +913,7 @@ impl DialectScalarFunc for DomainTest {
         let value = args[0].get_value();
         let fails = match &self.check {
             None => matches!(value, Value::Null),
-            // A NULL result passes, as in a table's CHECK constraint.
+            // A NULL result passes, as in a table's CHECK: `SELECT NULL::posint` returns NULL.
             Some(_) => !matches!(value, Value::Null) && !datum::get_bool(value),
         };
         if !fails {
@@ -977,8 +983,9 @@ fn subscript_code(
             );
             Some(row.typlen as usize)
         }
-        // FIXME(pg-subscript): point, lseg, box and line are raw arrays too, but their stored form
-        // is not an array of fixed-length elements, so they cannot be read here yet.
+        // FIXME(pg-subscript): PostgreSQL accepts `SELECT (point(1, 2))[0]`. This frontend fails
+        // with 0A000, because the stored form of point, lseg, box and line is not an array of
+        // fixed-length elements.
         F_RAW_ARRAY_SUBSCRIPT_HANDLER => {
             return Err(unsupported(format!(
                 "subscripts of type {} are not supported",
@@ -1339,7 +1346,7 @@ impl DialectArrayOps for ArrayElements {
         Ok(deconstruct_array(ArrayType::from_datum(array)))
     }
 
-    /// Port of `array_map` (arrayfuncs.c), with elements that the engine converted.
+    /// Port of `array_map` (arrayfuncs.c), with elements that core converted.
     fn with_elements(
         &self,
         context: &CallContext<'_>,

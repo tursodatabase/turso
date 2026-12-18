@@ -1,8 +1,7 @@
-//! The PostgreSQL typer as the engine sees it: [turso_core::DialectTyper] and
-//! [turso_core::StatementTyper] over `crate::typing`.
+//! [turso_core::DialectTyper] and [turso_core::StatementTyper] for PostgreSQL.
 //!
-//! `crate::typing` makes every typing decision from the catalog. This module passes its answers
-//! and errors to the engine.
+//! `crate::typing`, the port of PostgreSQL's parse analysis, makes each typing decision from the
+//! catalog. This module converts its results and errors for core.
 
 use std::sync::{Arc, LazyLock};
 
@@ -35,7 +34,7 @@ impl std::fmt::Debug for PgTyper {
 
 impl PgTyper {
     /// The typer with only the built-in catalog and a new session's settings and search path.
-    /// Types unqualified reads with no schema and the catalog columns.
+    /// Core uses it before a database's frontend state loads, and tests use it.
     pub(crate) fn of_no_database() -> &'static PgTyper {
         static TYPER: LazyLock<PgTyper> = LazyLock::new(|| PgTyper::new(PgCatalog::default()));
         &TYPER
@@ -57,7 +56,7 @@ impl PgTyper {
         }
     }
 
-    /// The inner typer, for frontend questions that are not engine hooks.
+    /// The wrapped [Typer]. Frontend code that is not a core hook calls it directly.
     pub(crate) fn typer(&self) -> &Typer {
         &self.typer
     }
@@ -67,7 +66,7 @@ impl PgTyper {
     }
 
     /// A typer with search path `path` whose schema lookups need `role` to have USAGE.
-    /// For statements that the frontend checks without the engine.
+    /// For statements that the frontend checks without core, such as CREATE FUNCTION.
     pub(crate) fn role_typer(
         &self,
         role: turso_core::security::roles::RoleId,
@@ -82,9 +81,9 @@ impl PgTyper {
 }
 
 impl PgTyper {
-    /// Whether the engine's comparison of a stored `left` with a stored `right` gives the result
-    /// of `family`'s comparison function for the two types under `collation`.
-    /// If true, an index on a `left` key can be searched with a `right` value.
+    /// True when core's comparison of a stored `left` with a stored `right` gives the result of
+    /// `family`'s comparison function under `collation`. Then an index on a `left` key can be
+    /// searched with a `right` value. Example: an int4 index serves `x < 5::int8`.
     fn engine_order_across(
         &self,
         family: OperatorFamily,
@@ -189,7 +188,7 @@ impl DialectTyper for PgTyper {
     }
 
     fn primary_key_is_row_id(&self, ty: ast::ValueType) -> Result<bool> {
-        // A row id is stored as an int8, so a key can be the row id only when the engine orders it
+        // A row id is stored as an int8, so a key can be the row id only when core orders it
         // as its family does, also against int8. Only integer_ops (int2, int4, int8) has that.
         // FIXME(pg-user-types): a domain over int2, int4 or int8 is not the row id, because
         // pg_amproc names only the base types. Look up the base type when a test needs it.
@@ -223,7 +222,7 @@ impl DialectTyper for PgTyper {
             return Ok(None);
         }
         // FIXME(pg-opfamily): a cross-type member such as int8 = int4 gets an index search only
-        // when the engine's order matches. An index that keeps the cross-type comparison replaces
+        // when core's order matches. An index that keeps the cross-type comparison replaces
         // this.
         if member.key != member.probe
             && !(order.native_order
@@ -257,7 +256,7 @@ impl DialectTyper for PgTyper {
         else {
             return Ok(None);
         };
-        // Workaround: the engine's hash table matches no NULL key, which is right only for a
+        // Workaround: core's hash table matches no NULL key, which is right only for a
         // strict operator. All built-in hash operators are strict.
         // FIXME(pg-hash-join): a hash table that can keep a NULL key replaces this test.
         let operator_function = self
@@ -412,7 +411,7 @@ impl DialectTyper for PgTyper {
     }
 }
 
-/// How the engine compares a child value with a parent key value of a foreign key.
+/// How core compares a child value with a parent key value of a foreign key.
 /// The checks seek the parent key's index, so the index order must give pfeqop's result.
 fn foreign_key_comparison(
     typer: &PgTyper,
@@ -437,7 +436,7 @@ fn foreign_key_comparison(
         return Ok(ForeignKeyComparison::StoredValues);
     }
     match operators.child_cast {
-        // pfeqop is cross-type. The stored values compare correctly when the engine orders the
+        // pfeqop is cross-type. The stored values compare correctly when core orders the
         // parent type as the class does, and the two types against each other as the family does.
         None => {
             let family = OperatorFamily(operators.opfamily);
@@ -508,8 +507,9 @@ fn search_path(search_order: &[NamespaceRef]) -> SearchPath {
     SearchPath::new(&schemas)
 }
 
-/// Whether the engine's order of stored keys (integers, or bytes) is `compare`'s order under
-/// `collation`. Each function listed here has a test in [tests].
+/// True when core's order of stored keys (integers or bytes) is `compare`'s order under
+/// `collation`. Example: true for btint4cmp, false for numeric_cmp, whose stored form is a blob.
+/// Each function listed here has a test in [tests].
 // FIXME(pg-catalog): hand-codes "the stored form orders as the operator class does".
 // PostgreSQL has no catalog column for it.
 fn engine_orders_as(compare: ast::FunctionId, collation: ast::CollationId) -> Result<bool> {
@@ -705,8 +705,8 @@ impl StatementTyper for PgStatementTyper {
 
     fn value_type(&self, expr: &ast::Expr, context: &dyn ast::ColumnTypes) -> ast::ValueType {
         // FIXME(pg-typer-contract): the typer fails for a node with no type (a window or
-        // set-returning call). The engine refuses both before it asks. A Result hook replaces
-        // this.
+        // set-returning call). Core rejects both before it calls this. A hook that returns a
+        // Result replaces this.
         self.0.value_type(expr, context).unwrap_or_else(|error| {
             panic!("the engine asked for the type of a node that has none: {error}")
         })
@@ -1032,7 +1032,7 @@ mod tests {
     }
 
     /// Asserts that `family` has `compare` for `left` and `right`, that [engine_orders_across]
-    /// says yes under `collation`, and that the engine compares each pair as the port does.
+    /// says yes under `collation`, and that core compares each pair as the port does.
     fn assert_engine_orders_family_across(
         family: Oid,
         compare: Oid,

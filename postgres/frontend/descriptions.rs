@@ -34,7 +34,7 @@ use turso_pg_catalog::errcodes::{
 };
 use turso_pg_parser::translator::{is_catalog_table_name, PgCommentObject, PgCommentOnStmt};
 
-/// The oids of the catalogs of the objects that a comment can be on.
+/// The oids of the catalog tables whose objects can have a comment, such as pg_class.
 const PG_CLASS_OID: i64 = <turso_pg_catalog::PgClass as turso_pg_catalog::CatalogTable>::OID as i64;
 const PG_NAMESPACE_OID: i64 =
     <turso_pg_catalog::PgNamespace as turso_pg_catalog::CatalogTable>::OID as i64;

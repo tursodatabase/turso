@@ -1,4 +1,4 @@
-//! Compares the result column types that binding gives with PostgreSQL's PREPARE.
+//! Compares tursopg's result column types with the types that PostgreSQL's PREPARE reports.
 //! ORACLE_MODE=relaxed (default) reports Turso 0A000 separately. In strict
 //! mode every Turso 0A000 fails, even when PostgreSQL also returns 0A000.
 //! PG_DSN=postgresql://localhost/postgres cargo test -p turso_pg --lib type_differential::generated -- --ignored --nocapture

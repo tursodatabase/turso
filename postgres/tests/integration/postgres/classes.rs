@@ -1008,7 +1008,7 @@ fn stored_policy_oids(conn: &Arc<Connection>, relname: &str) -> Vec<(String, i64
     .collect()
 }
 
-/// A table without a pg_class row is internal to the engine. Users get 42P01 for it.
+/// A table without a pg_class row is internal to core. Users get 42P01 for it.
 #[test]
 fn a_table_without_a_class_row_is_not_a_relation_of_users() {
     let db = TempDatabase::builder().build();
@@ -2015,7 +2015,7 @@ fn alter_type_changes_the_rows_of_pg_enum_and_keeps_their_oids(db: TempDatabase)
             "SELECT enumsortorder::int4 FROM pg_enum WHERE enumtypid = 'mood'::regtype \
              ORDER BY enumsortorder"
         ),
-        // PostgreSQL 18.7 gives a label before the first one the first's sort order minus one.
+        // PostgreSQL 18.7: a label added BEFORE the first label gets that label's sort order - 1.
         [0, 1, 2]
     );
     assert_eq!(super::descriptions::integrity_check(&conn), ["ok"]);

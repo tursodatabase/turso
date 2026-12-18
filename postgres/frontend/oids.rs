@@ -41,7 +41,7 @@ pub(crate) fn emit_allocate_oid(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
 ) -> Result<usize> {
-    // FIXME(pg-oid-counter): a rollback resets the engine sequence, so a new object can reuse an
+    // FIXME(pg-oid-counter): a rollback resets the oid sequence, so a new object can reuse an
     // oid that a client saw. PostgreSQL's counter is not transactional.
     ctx.emit_sequence_nextval(program, NamespaceId::ROOT, OID_SEQUENCE_NAME)
 }

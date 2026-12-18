@@ -210,7 +210,7 @@ pub(crate) fn emit_new_index(
                 row.column(INDCLASS_COLUMN),
             );
         }
-        // FIXME(pg-typer-contract): the engine does not type index expressions, so their
+        // FIXME(pg-typer-contract): core does not type index expressions, so their
         // collation and opclass are unknown. Reading these cells fails with 0A000.
         None => {
             for column in [INDCOLLATION_COLUMN, INDCLASS_COLUMN] {

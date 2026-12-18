@@ -96,7 +96,7 @@ fn recovery_reads_a_table_of_a_type_that_the_log_drops_again() {
     );
 }
 
-/// The log drops types of the file and reuses one name for a new type.
+/// The log drops types that the database file has, and reuses one name for a new type.
 #[test]
 fn recovery_drops_a_type_of_the_file() {
     check_reopen(

@@ -1,6 +1,6 @@
 //! The planner hash-joins on PostgreSQL types when the operator has oprcanhash, using the
 //! type's hash support function. EXPLAIN does not print PostgreSQL's plan, so these tests
-//! read the engine's program.
+//! read core's program.
 
 use crate::common::TempDatabase;
 use turso_core::Insn;

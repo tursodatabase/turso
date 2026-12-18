@@ -172,7 +172,7 @@ pub(crate) fn deparse_expr(expr: &Node) -> Result<String, ParseError> {
 }
 
 /// Rewrites `x IN (SELECT v)` with no FROM or other clause to `x = (SELECT v)`, which the
-/// engine computes once per statement. The two are equal, also for NULL. Stored text keeps IN.
+/// core computes once per statement. The two are equal, also for NULL. Stored text keeps IN.
 pub(crate) fn applied_condition(condition: &mut Node) -> Result<(), ParseError> {
     use pg_query::protobuf::{AExpr, AExprKind, SubLink, SubLinkType};
 

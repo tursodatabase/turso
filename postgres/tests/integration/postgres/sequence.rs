@@ -1091,7 +1091,7 @@ fn pg_get_sequence_data_reads_the_stored_state_of_each_sequence(db: TempDatabase
     assert_eq!(sequence_data(&pg), expected);
 }
 
-/// Dropping the statement mid-scan drops the engine statement too, so the connection
+/// Dropping the statement mid-scan drops core's statement too, so the connection
 /// still works.
 #[turso_macros::test(mvcc)]
 fn a_dropped_scan_of_pg_get_sequence_data_leaves_the_connection_usable(db: TempDatabase) {

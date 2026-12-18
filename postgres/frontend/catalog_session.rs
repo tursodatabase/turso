@@ -1,8 +1,8 @@
-//! The catalog lookups that the ports of regclass, regtype, regproc and their
-//! relatives ask of their [Session].
+//! The catalog lookups that the ports of regclass, regtype, regproc and related types
+//! call on their [Session].
 //!
-//! [CatalogSession] answers them from one schema version ([PgCatalog]) and one
-//! search_path: the session's, or the statement's for a constant like `'t'::regclass`.
+//! [CatalogSession] does them on one schema version ([PgCatalog]) and one search_path:
+//! the session's, or the statement's for a constant like `'t'::regclass`.
 
 use std::sync::Arc;
 

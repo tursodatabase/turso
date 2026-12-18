@@ -204,7 +204,8 @@ fn function_parameters(stmt: &CreateFunctionStmt) -> Result<Vec<&FunctionParamet
         .collect()
 }
 
-/// PostgreSQL's error for a function without a result type (allowed with OUT parameters).
+/// Rejects a function with no RETURNS clause and no OUT parameter, as PostgreSQL does.
+/// Example: `CREATE FUNCTION f() LANGUAGE sql AS 'SELECT 1'` fails with 42P13.
 fn check_result_type(
     stmt: &CreateFunctionStmt,
     parameters: &[&FunctionParameter],

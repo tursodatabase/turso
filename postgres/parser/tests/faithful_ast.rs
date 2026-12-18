@@ -1,5 +1,6 @@
-//! The translator writes what the statement says and decides nothing about types. Names of
-//! operators, functions and types are as PostgreSQL's grammar gives them.
+//! Tests that the translator writes what the statement says and decides nothing about types.
+//! Names of operators, functions and types are as PostgreSQL's grammar writes them.
+//! Example: `a::int` becomes a cast to `pg_catalog.int4`, and `a + b` an unresolved `+`.
 
 use turso_ast as ast;
 use turso_ast::{Expr, Literal, OperatorName, SqlValueFunction, Unresolved};
@@ -11,7 +12,7 @@ fn translate(sql: &str) -> Result<ast::Stmt, ParseError> {
     PostgreSQLTranslator::new().translate(&parse(sql).unwrap_or_else(|e| panic!("{sql}: {e}")))
 }
 
-/// The SQLSTATE and message of the error that translating `sql` gives.
+/// The SQLSTATE and message of the error that the translation of `sql` returns.
 fn error(sql: &str) -> (String, String) {
     let parsed = parse(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     match PostgreSQLTranslator::new().translate_with_prereqs(&parsed) {
@@ -481,7 +482,7 @@ fn null_tests_and_boolean_tests_are_their_nodes() {
     assert_eq!(expr("a IS NULL"), Expr::IsNull(Box::new(id("a"))));
     assert_eq!(expr("a IS NOT NULL"), Expr::NotNull(Box::new(id("a"))));
     assert_eq!(expr("a ISNULL"), Expr::IsNull(Box::new(id("a"))));
-    // The typer tells a row from another value.
+    // `ROW(a, b) IS NULL` is the same node. The typer decides that it tests each field.
     assert_eq!(
         expr("ROW(a, b) IS NULL"),
         Expr::IsNull(Box::new(unresolved(Unresolved::Row(vec![
@@ -924,7 +925,7 @@ fn a_parameter_has_its_number_and_no_type() {
         |number: u32| Expr::Parameter(ast::Parameter::numbered(number.try_into().unwrap()));
     assert_eq!(expr("$1"), parameter(1));
     assert_eq!(expr("$3"), parameter(3));
-    // A cast is a cast: the typer gives the parameter the type.
+    // `$2::int` stays a cast of an untyped parameter. The typer assigns the type to `$2`.
     assert_eq!(expr("$2::int"), cast(parameter(2), sys("int4")));
 }
 

@@ -74,14 +74,14 @@ pub(crate) struct Definition {
     /// The body as written.
     pub(crate) source: String,
     /// The body, with `$n` wherever it reads parameter n by number or name. The typer adds the
-    /// conversions to the parameter and return types.
+    /// casts to the parameter and return types.
     body: ast::Expr,
     pub(crate) hints: FunctionPlannerHints,
 }
 
 /// [`turso_core::Dialect::resolve_sql_function`] for the PostgreSQL
-/// frontend: the user function with the call's name and argument count.
-// FIXME(pg-typer-contract): the engine looks up an SQL function by name and argument count
+/// frontend: returns the user function with the call's name and argument count.
+// FIXME(pg-typer-contract): core looks up an SQL function by name and argument count
 // before the typer picks a pg_proc row. A hook that compiles the chosen body replaces this.
 pub(crate) fn resolve_sql_function(
     scope: &FunctionScope<'_>,
@@ -340,8 +340,8 @@ pub(crate) fn creation_schema_name(
     creation_namespace(conn, schema, "a function").map(|(name, _)| name)
 }
 
-/// The schema that a statement creates `what` (such as "a function") in: the named one, or
-/// the first schema of the search path.
+/// Returns the schema to create an object in: the schema that the statement names, or the
+/// first schema of the search path. `what` names the object in errors, such as "a function".
 pub(crate) fn creation_namespace(
     conn: &Connection,
     schema: Option<&str>,
@@ -373,7 +373,7 @@ pub(crate) fn creation_namespace(
 }
 
 /// Fails when pg_catalog has a function `name` that takes `argument_count` arguments.
-// FIXME(pg-typer-contract): the engine finds SQL functions by name and argument count, so a
+// FIXME(pg-typer-contract): core finds SQL functions by name and argument count, so a
 // user `left(int, int)` would take every call of the built-in. Typer-chosen calls replace this.
 fn check_name_is_not_built_in(name: &str, argument_count: usize) -> turso_core::Result<()> {
     let is_built_in = turso_pg_catalog::PG_PROC.iter().any(|function| {
@@ -752,10 +752,9 @@ pub(crate) fn schema_has_functions(conn: &Connection, namespace: NamespaceId) ->
 }
 
 impl SqlFunction {
-    /// The function with `oid` that a row of the functions table stores,
-    /// whose CREATE FUNCTION statement is `sql`. `name` and
-    /// `argument_count` are the name and the number of parameters that the
-    /// row has. Fails when `sql` cannot be read or does not match the row.
+    /// Rebuilds the stored function `oid` from its row in the functions table. `sql` is its
+    /// CREATE FUNCTION statement. Fails when `sql` does not parse or does not match the row's
+    /// `name` and `argument_count`.
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn from_stored(
         oid: i64,

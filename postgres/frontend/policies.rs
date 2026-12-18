@@ -16,7 +16,7 @@
 //!
 //! | key   | value                                                        |
 //! |-------|--------------------------------------------------------------|
-//! | `rel` | the oid of the table of the policy                           |
+//! | `rel` | the oid of the policy's table                                |
 //! | `sql` | the condition as PostgreSQL SQL, as `CREATE POLICY` wrote it |
 //!
 //! `sql` has unqualified columns, schema-qualified functions and types outside
@@ -267,7 +267,7 @@ pub(crate) fn stored_condition_text(
 }
 
 /// A policy condition as pg_get_expr prints it. `sql` is the stored text. It is
-/// printed as written, not in the engine's form, which has no IN subquery.
+/// printed as written, not in core's form, which has no IN subquery.
 pub(crate) fn condition_text(
     conn: &turso_core::Connection,
     namespace: turso_core::NamespaceId,

@@ -623,7 +623,7 @@ where
         Some(conn.prepare(sql).map_err(pg_error)?)
     };
     if with_parameters {
-        // The parameter types are the typer's, as in PostgreSQL.
+        // The typer infers each parameter's type, as PostgreSQL does: `$1 + 1` makes `$1` int4.
         let types = match &stmt {
             Some(stmt) => turso_pg::TextType::of_parameters(stmt)
                 .into_iter()
@@ -1607,7 +1607,7 @@ mod tests {
                 b"\0\0\0\x08\x40\x19\xec\x47\x4a\x26\x12\x64",
                 b"\0\0\0\x106.48074069840786",
             ),
-            // sum(int8) and int4 UNION numeric give numeric. Binary numeric is base-10000 digits.
+            // sum(int8) and int4 UNION numeric return numeric. Binary numeric is base-10000 digits.
             (
                 "SELECT sum(9007199254740993::int8)",
                 Type::NUMERIC,
@@ -1633,7 +1633,7 @@ mod tests {
                 b"\0\0\0\x10\xa0\xee\xbc\x99\x9c\x0b\x4e\xf8\xbb\x6d\x6b\xb9\xbd\x38\x0a\x11",
                 b"\0\0\0\x24a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
             ),
-            // json_each() gives a json value column. Binary json is its text.
+            // json_each() returns a json value column. Binary json is its text.
             (
                 "SELECT value FROM json_each('{\"a\":\"s\"}')",
                 Type::JSON,
@@ -1701,7 +1701,7 @@ mod tests {
         assert_eq!(sqlstate(error), ERRCODE_INVALID_PARAMETER_VALUE);
 
         // Parameter types declared in Parse, the binary bytes, and the value
-        // bound or the SQLSTATE of the error, as PostgreSQL 18.7 gives them
+        // bound or the SQLSTATE of the error, as PostgreSQL 18.7 returns them
         // for `SELECT $1`, or 0A000 where tursopg refuses.
         for (declared, bytes, expected) in [
             (
@@ -1871,7 +1871,7 @@ mod tests {
             .unwrap();
         bind_portal_parameters(&mut stmt, &portal).unwrap();
         // The parameter is text, as in PostgreSQL, so it deletes the string
-        // "1" and not the element at index 1. The cast to text gives the
+        // "1" and not the element at index 1. The cast to text returns the
         // output of jsonb and not its stored form.
         let rows = stmt.run_collect_rows().unwrap();
         assert_eq!(rows, [[Value::from_text(r#"["b"]"#)]]);

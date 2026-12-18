@@ -1,5 +1,6 @@
-//! The body of an SQL function, which name binding puts in place of a call: an inlined
-//! expression, or a scalar subquery for a body that reads tables.
+//! Returns the body of an SQL function, which core puts in place of each call.
+//! Example: `bit_length('ab'::text)` runs the body `RETURN (octet_length($1) * 8)`.
+//! A body that reads tables becomes a scalar subquery.
 
 use crate::typing::Oid;
 use turso_core::dialect::SqlFunctionBody;
@@ -12,8 +13,8 @@ use crate::type_catalog::PgCatalog;
 /// The `sql` language.
 const SQLLANGUAGE_ID: Oid = 14;
 
-/// [turso_core::dialect::DialectTyper::sql_function_body]: the expression that `function`'s
-/// body selects, with parameter n as numbered parameter n.
+/// [turso_core::dialect::DialectTyper::sql_function_body]: returns the expression that the
+/// body of `function` selects, with `$n` for parameter n.
 pub(crate) fn sql_body(
     catalog: &PgCatalog,
     function: ast::FunctionId,
