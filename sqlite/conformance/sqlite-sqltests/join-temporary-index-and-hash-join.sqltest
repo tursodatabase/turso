@@ -1,10 +1,9 @@
 # When the best read of the inner table of a join is an index scan, or a range
-# seek with one bound from an earlier table, it reads a part of the table that
-# grows with the table. Then the planner also tries a temporary index with an
-# equality term that the best read does not use, and a hash join. Without
-# them, the work grows with the square of the rows. An equality seek, and a
-# range seek with constant bounds or with two bounds from earlier tables, keep
-# their plans.
+# seek with one bound, it reads a part of the table that grows with the table.
+# Then the planner also tries a temporary index with an equality term that the
+# best read does not use, and a hash join. Without them, the work grows with
+# the square of the rows. An equality seek, and a range seek with two constant
+# bounds or with two bounds from earlier tables, keep their plans.
 
 @database :memory:
 
@@ -94,6 +93,29 @@ test left-join-earlier-rows-with-same-key {
 }
 expect {
     246|237|10087671
+}
+
+# The best real read is `rowid > 10`. Its bound is a constant, but it reads a
+# part of the table that grows with the table.
+@setup tables
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test left-join-later-rows-than-constant-gets-temporary-index-plan {
+    EXPLAIN QUERY PLAN
+    SELECT count(*), count(b.id)
+    FROM logs a LEFT JOIN logs b ON b.user_id = a.user_id AND b.id > 10;
+}
+expect {
+    1|0|0|SCAN logs AS a
+    2|0|0|SEARCH b USING COVERING INDEX ephemeral_logs_t2 (user_id=? AND id>?) LEFT-JOIN
+}
+
+@setup tables
+test left-join-later-rows-than-constant {
+    SELECT count(*), count(b.id), sum(a.id * 1000 + b.id)
+    FROM logs a LEFT JOIN logs b ON b.user_id = a.user_id AND b.id > 10;
+}
+expect {
+    448|446|13897157
 }
 
 @setup tables
