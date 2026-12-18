@@ -3546,3 +3546,14 @@ expect {
     dc_pos|c
     1
 }
+
+# pg_roles is a virtual table of tursopg. Its columns are the columns of
+# PostgreSQL 18, in its order.
+test pg-roles-has-the-columns-of-postgresql {
+    SELECT string_agg(a.attname::text, ',' ORDER BY a.attnum)
+        FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+        WHERE c.relnamespace = 11 AND a.attnum > 0 AND c.relname = 'pg_roles';
+}
+expect {
+    rolname,rolsuper,rolinherit,rolcreaterole,rolcreatedb,rolcanlogin,rolreplication,rolconnlimit,rolpassword,rolvaliduntil,rolbypassrls,rolconfig,oid
+}

@@ -2949,7 +2949,6 @@ struct PgRolesTable;
 
 impl SnapshotRows for PgRolesTable {
     const SCHEMA: &'static str = "CREATE TABLE pg_roles (
-            oid INTEGER,
             rolname name,
             rolsuper INTEGER,
             rolinherit INTEGER,
@@ -2961,7 +2960,8 @@ impl SnapshotRows for PgRolesTable {
             rolpassword TEXT,
             rolvaliduntil TEXT,
             rolbypassrls INTEGER,
-            rolconfig TEXT
+            rolconfig TEXT,
+            oid INTEGER
         ) STRICT";
     const TABLE_OID: Option<i64> = None;
     const ESTIMATED_COST: f64 = 10.0;
@@ -2972,7 +2972,6 @@ impl SnapshotRows for PgRolesTable {
             .map(|role| role_row(&role))
             .collect();
         rows.push(vec![
-            Value::from_i64(PG_DATABASE_OWNER_OID),
             Value::build_text(PG_DATABASE_OWNER_NAME),
             Value::from_i64(0),
             Value::from_i64(1),
@@ -2985,6 +2984,7 @@ impl SnapshotRows for PgRolesTable {
             Value::Null,
             Value::from_i64(0),
             Value::Null,
+            Value::from_i64(PG_DATABASE_OWNER_OID),
         ]);
         rows
     }
@@ -2996,7 +2996,6 @@ fn role_row(role: &Role) -> Vec<Value> {
     let superuser = Value::from_i64(role.superuser as i64);
     let can_login = role.id == RoleId::SUPERUSER;
     vec![
-        Value::from_i64(role_oid(role.id)),     // oid
         Value::build_text(role.name.clone()),   // rolname
         superuser.clone(),                      // rolsuper
         Value::from_i64(role.inherit as i64),   // rolinherit
@@ -3009,6 +3008,7 @@ fn role_row(role: &Role) -> Vec<Value> {
         Value::Null,                            // rolvaliduntil
         Value::from_i64(role.bypassrls as i64), // rolbypassrls
         Value::Null,                            // rolconfig
+        Value::from_i64(role_oid(role.id)),     // oid
     ]
 }
 
@@ -4249,12 +4249,12 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
     options = options.native_module(
         "pg_trigger",
         VTabKind::TableValuedFunction,
-        EmptyPgCatalogTable { create_sql: "CREATE TABLE pg_trigger (oid INTEGER, tgrelid INTEGER, tgname name, tgfoid INTEGER, tgtype INTEGER, tgenabled \"char\", tgisinternal INTEGER, tgconstrrelid INTEGER, tgconstrindid INTEGER, tgconstraint INTEGER, tgdeferrable INTEGER, tginitdeferred INTEGER, tgnargs INTEGER, tgattr INT2VECTOR, tgargs TEXT, tgqual TEXT, tgoldtable name, tgnewtable name, tgparentid INTEGER, tableoid INTEGER HIDDEN) STRICT".to_string() },
+        EmptyPgCatalogTable { create_sql: "CREATE TABLE pg_trigger (oid INTEGER, tgrelid INTEGER, tgparentid INTEGER, tgname name, tgfoid INTEGER, tgtype INTEGER, tgenabled \"char\", tgisinternal INTEGER, tgconstrrelid INTEGER, tgconstrindid INTEGER, tgconstraint INTEGER, tgdeferrable INTEGER, tginitdeferred INTEGER, tgnargs INTEGER, tgattr INT2VECTOR, tgargs TEXT, tgqual TEXT, tgoldtable name, tgnewtable name, tableoid INTEGER HIDDEN) STRICT".to_string() },
     );
     options = options.native_module(
         "pg_statistic_ext",
         VTabKind::TableValuedFunction,
-        EmptyPgCatalogTable { create_sql: "CREATE TABLE pg_statistic_ext (oid INTEGER, stxrelid INTEGER, stxname name, stxnamespace INTEGER, stxowner INTEGER, stxstattarget INTEGER, stxkeys TEXT, stxkind TEXT, stxexprs TEXT, tableoid INTEGER HIDDEN) STRICT".to_string() },
+        EmptyPgCatalogTable { create_sql: "CREATE TABLE pg_statistic_ext (oid INTEGER, stxrelid INTEGER, stxname name, stxnamespace INTEGER, stxowner INTEGER, stxkeys TEXT, stxstattarget INTEGER, stxkind TEXT, stxexprs TEXT, tableoid INTEGER HIDDEN) STRICT".to_string() },
     );
     options = options.native_module(
         "pg_inherits",
@@ -4283,7 +4283,7 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
             create_sql: "CREATE TABLE pg_collation (
                 oid INTEGER, collname name, collnamespace INTEGER, collowner INTEGER,
                 collprovider \"char\", collisdeterministic INTEGER, collencoding INTEGER,
-                collcollate TEXT, collctype TEXT, colliculocale TEXT, collicurules TEXT,
+                collcollate TEXT, collctype TEXT, colllocale TEXT, collicurules TEXT,
                 collversion TEXT, tableoid INTEGER HIDDEN
             ) STRICT"
                 .to_string(),

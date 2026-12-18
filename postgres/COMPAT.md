@@ -99,6 +99,7 @@ The pg_catalog tables emulated (live, reflecting real schema): `pg_class`,
 always empty: `pg_trigger`, `pg_statistic_ext`, `pg_inherits`,
 `pg_foreign_table`, `pg_partitioned_table`, `pg_collation`,
 `pg_publication*`, `pg_seclabels` (security labels are not supported).
+`pg_roles`, `pg_trigger`, `pg_statistic_ext` and `pg_collation` have the columns of PostgreSQL 18, in its order.
 `pg_namespace` lists `pg_toast`, but `CREATE TYPE pg_toast.e AS ENUM ('a')` fails with
 `schema "pg_toast" does not exist`, where PostgreSQL creates the type.
 `pg_class` is a virtual table with all 34 PostgreSQL 18 columns and a hidden

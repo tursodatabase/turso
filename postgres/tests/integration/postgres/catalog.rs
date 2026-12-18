@@ -644,3 +644,38 @@ fn the_engine_creates_the_stored_table_of_every_catalog() {
             .unwrap_or_else(|error| panic!("{}: {error}", catalog.name));
     }
 }
+
+/// These catalogs are virtual tables with hand-written columns. `SELECT *`
+/// gives the columns of PostgreSQL 18, in its order.
+#[turso_macros::test]
+fn hand_written_catalogs_have_the_columns_of_postgresql(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    for (table, columns) in [
+        (
+            "pg_roles",
+            "rolname,rolsuper,rolinherit,rolcreaterole,rolcreatedb,rolcanlogin,rolreplication,\
+             rolconnlimit,rolpassword,rolvaliduntil,rolbypassrls,rolconfig,oid",
+        ),
+        (
+            "pg_trigger",
+            "oid,tgrelid,tgparentid,tgname,tgfoid,tgtype,tgenabled,tgisinternal,tgconstrrelid,\
+             tgconstrindid,tgconstraint,tgdeferrable,tginitdeferred,tgnargs,tgattr,tgargs,tgqual,\
+             tgoldtable,tgnewtable",
+        ),
+        (
+            "pg_statistic_ext",
+            "oid,stxrelid,stxname,stxnamespace,stxowner,stxkeys,stxstattarget,stxkind,stxexprs",
+        ),
+        (
+            "pg_collation",
+            "oid,collname,collnamespace,collowner,collprovider,collisdeterministic,collencoding,\
+             collcollate,collctype,colllocale,collicurules,collversion",
+        ),
+    ] {
+        let statement = conn.prepare(format!("SELECT * FROM {table}")).unwrap();
+        let names: Vec<String> = (0..statement.num_columns())
+            .map(|column| statement.get_column_name(column).to_string())
+            .collect();
+        assert_eq!(names.join(","), columns, "{table}");
+    }
+}
