@@ -278,51 +278,15 @@ fn emit_loop_source<'a>(
                 .reg_nonagg_emit_once_flag
                 .map(|flag| BareColumnRowCheck::new(program, &plan.aggregates, flag, false));
             for (i, agg) in plan.aggregates.iter().enumerate() {
-                let reg = start_reg + i;
-                let minmax_keeps_best_reg = bare_column_row_check
-                    .as_ref()
-                    .and_then(|check| check.emit_before_step(program, agg));
-
-                // FILTER: skip AggStep if filter condition is false
-                let filter_skip_label = if let Some(filter_expr) = &agg.filter_expr {
-                    let label = program.allocate_label();
-                    let filter_reg = program.alloc_register();
-                    translate_expr(
-                        program,
-                        Some(&plan.table_references),
-                        filter_expr,
-                        filter_reg,
-                        &t_ctx.resolver,
-                    )?;
-                    program.emit_insn(Insn::IfNot {
-                        reg: filter_reg,
-                        target_pc: label,
-                        jump_if_null: true,
-                    });
-                    Some(label)
-                } else {
-                    None
-                };
-
                 emit_aggregate_step(
                     program,
                     &plan.table_references,
                     agg,
                     AggArgumentSource::new_from_expression(&agg.func, &agg.args, &agg.distinctness),
-                    reg,
+                    start_reg + i,
                     &t_ctx.resolver,
-                    minmax_keeps_best_reg,
+                    bare_column_row_check.as_ref(),
                 )?;
-                if let Distinctness::Distinct { ctx, .. } = &agg.distinctness {
-                    let ctx = ctx
-                        .as_ref()
-                        .expect("distinct aggregate context not populated");
-                    program.preassign_label_to_next_insn(ctx.label_on_conflict);
-                }
-
-                if let Some(label) = filter_skip_label {
-                    program.preassign_label_to_next_insn(label);
-                }
             }
 
             let label_emit_nonagg_only_once = if let Some(check) = &bare_column_row_check {

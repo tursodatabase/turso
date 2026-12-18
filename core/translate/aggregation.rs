@@ -327,11 +327,7 @@ impl BareColumnRowCheck {
 
     /// Emits what comes before the FILTER of `agg` and returns the register to
     /// pass to its step.
-    pub(super) fn emit_before_step(
-        &self,
-        program: &mut ProgramBuilder,
-        agg: &Aggregate,
-    ) -> Option<usize> {
+    fn emit_before_step(&self, program: &mut ProgramBuilder, agg: &Aggregate) -> Option<usize> {
         let reg = self
             .minmax_keeps_best_reg
             .filter(|_| matches!(agg.func, AggFunc::Min | AggFunc::Max))?;
@@ -452,7 +448,60 @@ impl<'a> AggArgumentSource<'a> {
     }
 }
 
+/// Emits the step of `aggregate` for the current row: the instructions that
+/// `bare_column_row_check` puts before it, the FILTER test, the step itself,
+/// and after it the label that a repeated DISTINCT value and a false FILTER
+/// jump to.
 pub(super) fn emit_aggregate_step(
+    program: &mut ProgramBuilder,
+    tables: &TableReferences,
+    aggregate: &Aggregate,
+    source: AggArgumentSource,
+    target_register: usize,
+    resolver: &Resolver,
+    bare_column_row_check: Option<&BareColumnRowCheck>,
+) -> Result<()> {
+    let minmax_keeps_best_reg =
+        bare_column_row_check.and_then(|check| check.emit_before_step(program, aggregate));
+    let filter_skip_label = match &aggregate.filter_expr {
+        Some(filter_expr) => {
+            let label = program.allocate_label();
+            let filter_reg = program.alloc_register();
+            translate_expr(program, Some(tables), filter_expr, filter_reg, resolver)?;
+            program.emit_insn(Insn::IfNot {
+                reg: filter_reg,
+                target_pc: label,
+                jump_if_null: true,
+            });
+            Some(label)
+        }
+        None => None,
+    };
+    emit_step_or_sorter_insert(
+        program,
+        tables,
+        aggregate,
+        source,
+        target_register,
+        resolver,
+        minmax_keeps_best_reg,
+    )?;
+    if let Distinctness::Distinct { ctx, .. } = &aggregate.distinctness {
+        let ctx = ctx
+            .as_ref()
+            .expect("distinct aggregate context not populated");
+        program.preassign_label_to_next_insn(ctx.label_on_conflict);
+    }
+    if let Some(label) = filter_skip_label {
+        program.preassign_label_to_next_insn(label);
+    }
+    Ok(())
+}
+
+/// Steps `aggregate` on the arguments of the current row. An aggregate with
+/// ORDER BY puts the row into its sorter instead, and [emit_aggregate_final]
+/// steps on the rows in order.
+fn emit_step_or_sorter_insert(
     program: &mut ProgramBuilder,
     tables: &TableReferences,
     aggregate: &Aggregate,
