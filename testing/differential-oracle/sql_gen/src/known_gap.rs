@@ -388,6 +388,14 @@ pub enum KnownGap {
     /// creating a TEMP trigger on a table or view of another database that
     /// has a TEMP trigger for the same timing and event.
     TempTriggersFireInHashOrderInSqlite,
+    /// No issue yet, found by this fuzzer: in MVCC mode, a CREATE TABLE in
+    /// the temp database or in an attached database adds 1 to `changes()`
+    /// and `total_changes()` on Turso. SQLite counts only the rows that
+    /// INSERT, UPDATE and DELETE change. Example, in MVCC mode: `ATTACH
+    /// ':memory:' AS aux; CREATE TABLE aux.t(a); SELECT changes(),
+    /// total_changes();` gives 1|1 on Turso and 0|0 on SQLite. Avoided by
+    /// not reading the change counters in MVCC runs.
+    MvccCountsCreateTableAsChange,
 }
 
 impl KnownGap {
@@ -412,7 +420,8 @@ impl KnownGap {
             | KnownGap::MvccAssignsOtherRowids
             | KnownGap::BrokenViewKeepsColumnsInTableInfo
             | KnownGap::TempTriggerBodyResolvedInOtherDatabase
-            | KnownGap::TempTriggersFireInHashOrderInSqlite => dialect == Dialect::Sqlite,
+            | KnownGap::TempTriggersFireInHashOrderInSqlite
+            | KnownGap::MvccCountsCreateTableAsChange => dialect == Dialect::Sqlite,
             KnownGap::TursopgRefusesAddColumnNotNull
             | KnownGap::TursopgRefusesDropConstrainedColumn
             | KnownGap::TursopgKeepsLongIdentifiers
@@ -431,7 +440,7 @@ impl KnownGap {
     /// Whether the gap shows only when Turso runs in MVCC mode.
     fn needs_mvcc(self) -> bool {
         match self {
-            KnownGap::MvccAssignsOtherRowids => true,
+            KnownGap::MvccAssignsOtherRowids | KnownGap::MvccCountsCreateTableAsChange => true,
             KnownGap::FailedStatementKeepsDeferredViolations
             | KnownGap::TursopgRefusesAddColumnNotNull
             | KnownGap::TursopgRefusesDropConstrainedColumn

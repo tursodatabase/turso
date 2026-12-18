@@ -149,6 +149,16 @@ fn build_state_dump(
         }
     }
 
+    // The connection setting that decides whether triggers fire
+    // recursively, as the engine has it when the statement fails.
+    if query("PRAGMA recursive_triggers")
+        .first()
+        .and_then(|row| row.first())
+        .is_some_and(|value| value == "1")
+    {
+        out.push_str("PRAGMA recursive_triggers=ON;\n");
+    }
+
     out.push_str("\n-- FAILING STATEMENT:\n-- ");
     out.push_str(failing_sql);
     out.push('\n');
@@ -1508,7 +1518,7 @@ mod tests {
     }
 
     #[test]
-    fn state_dump_replays_views_and_their_triggers() {
+    fn state_dump_replays_views_their_triggers_and_recursive_triggers() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER);
@@ -1516,14 +1526,17 @@ mod tests {
              CREATE VIEW w AS SELECT id FROM v;
              CREATE TEMP VIEW tv AS SELECT a FROM t;
              CREATE TRIGGER trg INSTEAD OF INSERT ON v BEGIN INSERT INTO t VALUES (NEW.id, NEW.a); END;
-             INSERT INTO t VALUES (10, 0);",
+             CREATE TRIGGER rec AFTER INSERT ON t WHEN NEW.a BETWEEN 1 AND 3 \
+                 BEGIN INSERT INTO t (a) VALUES (NEW.a + 1); END;
+             INSERT INTO t VALUES (10, 0);
+             PRAGMA recursive_triggers = ON;",
         )
         .unwrap();
         let schema = SchemaIntrospector::from_sqlite_with_attached(&conn, Keys::Skip).unwrap();
         let query = |sql: &str| dump_rows(SchemaIntrospector::sqlite_text_query(&conn, sql));
         let dump = build_state_dump(&schema, "SELECT 1", &query, false);
-        // The views come after the tables and the INSTEAD OF trigger after
-        // its view.
+        // The data is inserted before the triggers exist, so the replay has
+        // the rows of the run, and then fires the triggers as the run did.
         let pair = crate::shrink::EnginePair::build_strict(&dump).unwrap();
         for sql in [
             "INSERT INTO v VALUES (20, 1)",
@@ -1537,11 +1550,11 @@ mod tests {
             );
         }
         let (turso, sqlite) = pair.run_both("SELECT count(*) FROM t");
-        // 10, and 20, which the INSTEAD OF trigger inserts.
+        // 10, 20, and the rows that the recursive trigger adds: a = 2, 3, 4.
         let expected = QueryResult::Rows(
             query_result_oracle::ResultSet::new(
                 1,
-                vec![query_result_oracle::Row(vec![QueryValue::Integer(2)])],
+                vec![query_result_oracle::Row(vec![QueryValue::Integer(5)])],
             )
             .unwrap(),
         );

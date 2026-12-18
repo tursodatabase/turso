@@ -640,12 +640,17 @@ fn check_differential_inner(
     // Generated SQL can contain an error in a branch that never runs. SQLite
     // may remove that branch before checking it, while Turso may reject it.
     // If the accepted statement writes data, running it in only one database
-    // would spoil every comparison that follows. EXPLAIN asks each engine to
-    // prepare the statement without changing data. Run it only if both agree
-    // that it can run.
+    // would spoil every comparison that follows. EXPLAIN asks Turso to
+    // prepare the statement without changing data, and SQLite prepares it
+    // without running it: a run of EXPLAIN of an INSERT, UPDATE or DELETE
+    // sets changes() to 0 in SQLite, which would differ from Turso when the
+    // statement is skipped. Run it only if both agree that it can run.
     let explain_sql = format!("EXPLAIN {}", stmt.sql);
     let turso_explain = DifferentialOracle::execute_turso(turso_conn, &explain_sql);
-    let sqlite_explain = DifferentialOracle::execute_sqlite(sqlite_conn, &explain_sql);
+    let sqlite_explain = match sqlite_conn.prepare(&stmt.sql) {
+        Ok(_) => QueryResult::Ok,
+        Err(error) => QueryResult::Error(error.to_string()),
+    };
     match (&turso_explain, &sqlite_explain) {
         (QueryResult::Error(turso_error), QueryResult::Error(sqlite_error)) => {
             if let Some(mismatch) = stmt
@@ -2005,6 +2010,45 @@ mod tests {
         assert_eq!(
             error_message_mismatch("UNIQUE constraint failed", "constraint failed"),
             None
+        );
+    }
+
+    #[test]
+    fn a_skipped_write_leaves_changes_as_it_was() {
+        let (turso_conn, sqlite_conn) = engine_pair("skipped-write.db");
+        for sql in ["CREATE TABLE t (a)", "INSERT INTO t VALUES (1), (2), (3)"] {
+            DifferentialOracle::execute_turso(&turso_conn, sql);
+            DifferentialOracle::execute_sqlite(&sqlite_conn, sql);
+        }
+        // Only SQLite has the table, so Turso refuses the UPDATE.
+        DifferentialOracle::execute_sqlite(&sqlite_conn, "CREATE TABLE only_sqlite (a)");
+        let write = GeneratedStatement {
+            mutates_data: true,
+            ..select_stmt("UPDATE only_sqlite SET a = 1")
+        };
+        let result = check_differential(
+            &turso_conn,
+            &sqlite_conn,
+            &Schema::default(),
+            &write,
+            true,
+            HiddenRowids::Compare,
+        );
+        assert!(result.is_skipped(), "{result:?}");
+        let changes = QueryResult::Rows(
+            query_result_oracle::ResultSet::new(
+                1,
+                vec![query_result_oracle::Row(vec![QueryValue::Integer(3)])],
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            DifferentialOracle::execute_sqlite(&sqlite_conn, "SELECT changes()"),
+            changes
+        );
+        assert_eq!(
+            DifferentialOracle::execute_turso(&turso_conn, "SELECT changes()"),
+            changes
         );
     }
 

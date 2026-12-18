@@ -770,6 +770,30 @@ fn no_or_replace_in_trigger_bodies_while_the_gap_is_avoided() {
 }
 
 #[test]
+fn no_change_counters_are_read_in_mvcc_runs_while_the_gap_is_avoided() {
+    let gap = KnownGap::MvccCountsCreateTableAsChange;
+    let counters = |avoided| {
+        let policy = Policy {
+            avoided_gaps: avoided,
+            mvcc: true,
+            ..Policy::default().with_stmt_weights(StmtWeights {
+                change_counters: 1,
+                ..StmtWeights::select_only()
+            })
+        };
+        let (statements, _) = generate_all(&parent_and_child(), policy, gap, generate_statement);
+        statements
+            .iter()
+            .filter(|stmt| matches!(stmt, Stmt::ChangeCounters { .. }))
+            .count()
+    };
+    assert_eq!(counters(AvoidedGaps::all()), 0);
+    let mut all_but_gap = AvoidedGaps::all();
+    all_but_gap.remove(gap);
+    assert!(counters(all_but_gap) > 0);
+}
+
+#[test]
 fn no_second_temp_trigger_for_an_event_while_the_gap_is_avoided() {
     let schema =
         SchemaBuilder::new()
