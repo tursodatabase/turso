@@ -1242,7 +1242,7 @@ impl Database {
         let probe_flags = (flags | OpenFlags::Create) & !OpenFlags::NoLock & !OpenFlags::ReadOnly;
         match io.open_file(path, probe_flags, true) {
             Ok(_probe_file) => Ok(()),
-            Err(LimboError::LockingError(_)) => Err(LimboError::LockingError(format!(
+            Err(LimboError::Busy | LimboError::LockingError(_)) => Err(LimboError::LockingError(format!(
                 "Failed opening database '{path}'. Database is already open without experimental multiprocess WAL in another process"
             ))),
             Err(err) => Err(err),

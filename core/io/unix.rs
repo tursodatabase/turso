@@ -276,30 +276,7 @@ pub(crate) fn unix_shared_wal_map(
 
 impl File for UnixFile {
     fn lock_file(&self, exclusive: bool) -> Result<()> {
-        let fd = self.file.as_fd();
-        // F_SETLK is a non-blocking lock. The lock will be released when the file is closed
-        // or the process exits or after an explicit unlock.
-        fs::fcntl_lock(
-            fd,
-            if exclusive {
-                FlockOperation::NonBlockingLockExclusive
-            } else {
-                FlockOperation::NonBlockingLockShared
-            },
-        )
-        .map_err(|e| {
-            let io_error = std::io::Error::from(e);
-            let message = match io_error.kind() {
-                ErrorKind::WouldBlock => format!(
-                    "Failed locking file '{}'. File is locked by another process",
-                    self.path
-                ),
-                _ => format!("Failed locking file '{}', {io_error}", self.path),
-            };
-            LimboError::LockingError(message)
-        })?;
-
-        Ok(())
+        unix_lock_file(&self.file, exclusive, Some(&self.path))
     }
 
     fn unlock_file(&self) -> Result<()> {
@@ -544,6 +521,30 @@ impl File for UnixFile {
     fn shared_wal_map(&self, offset: u64, len: usize) -> Result<Box<dyn SharedWalMappedRegion>> {
         unix_shared_wal_map(offset, len, self.file.as_raw_fd())
     }
+}
+
+pub(super) fn unix_lock_file(
+    file: &std::fs::File,
+    exclusive: bool,
+    path: Option<&str>,
+) -> Result<()> {
+    // F_SETLK is a non-blocking lock. The lock will be released when the file is closed
+    // or the process exits or after an explicit unlock.
+    let operation = if exclusive {
+        FlockOperation::NonBlockingLockExclusive
+    } else {
+        FlockOperation::NonBlockingLockShared
+    };
+    fs::fcntl_lock(file, operation).map_err(|e| {
+        let error = std::io::Error::from(e);
+        if error.kind() == ErrorKind::WouldBlock {
+            return LimboError::Busy;
+        }
+        LimboError::LockingError(match path {
+            Some(path) => format!("Failed locking file '{path}', {error}"),
+            None => format!("Failed locking file, {error}"),
+        })
+    })
 }
 
 /// Append iovec entries for `buf` to `iovecs`, splitting `buf` into chunks of
