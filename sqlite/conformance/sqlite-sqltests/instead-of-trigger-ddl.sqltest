@@ -295,6 +295,27 @@ expect {
     5
 }
 
+# The rename reads the columns of a view as a statement on the view sees
+# them now. A view over * has the column that ADD COLUMN gave its table
+# after the view was created.
+test rename-column-with-instead-of-trigger-on-star-view-after-add-column {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT * FROM t;
+    ALTER TABLE t ADD COLUMN c;
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN INSERT INTO log VALUES (new.c); END;
+    ALTER TABLE t RENAME COLUMN a TO z;
+    INSERT INTO v VALUES (1, 2, 3);
+    SELECT * FROM log;
+    SELECT name FROM pragma_table_info('v');
+}
+expect {
+    3
+    z
+    b
+    c
+}
+
 test rename-column-with-instead-of-trigger-that-is-already-wrong {
     CREATE TABLE t(a, b);
     CREATE VIEW v AS SELECT * FROM t;

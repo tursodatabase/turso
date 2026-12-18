@@ -196,7 +196,7 @@ pub(super) fn bind_insert(
         ctes: cte_scope.as_ref(),
         ..*root
     };
-    let table = bind_view_table(&target, resolver, binder, connection)?;
+    let table = bind_view_table(&target.view, target.namespace, resolver, binder, connection)?;
     check_writable(
         resolver,
         &target,
@@ -305,7 +305,7 @@ pub(super) fn bind_delete(
         ctes: cte_scope.as_ref(),
         ..*root
     };
-    let table = bind_view_table(&target, resolver, binder, connection)?;
+    let table = bind_view_table(&target.view, target.namespace, resolver, binder, connection)?;
     check_writable(
         resolver,
         &target,
@@ -361,7 +361,7 @@ pub(super) fn bind_update(
         ctes: cte_scope.as_ref(),
         ..*root
     };
-    let table = bind_view_table(&target, resolver, binder, connection)?;
+    let table = bind_view_table(&target.view, target.namespace, resolver, binder, connection)?;
     let set_names: Vec<ast::Name> = update
         .sets
         .iter()
@@ -680,46 +680,43 @@ fn bind_update_from_rows(
     })
 }
 
-/// The view of `target` as a table, which the triggers of the view and the
-/// clauses of the statement read: a table with the columns of the view, as a
-/// query that reads the view sees them, and with no rowid, because the
-/// rows of a view have none (SQLite's sqlite3ViewGetColumnNames). Only
-/// the names, the affinities and the collations of the columns are kept:
-/// a column of a view has no constraint and no default.
-fn bind_view_table(
-    target: &ViewTarget,
+/// The view `view` of `namespace` as a table, which the triggers of the view
+/// and the clauses of a statement on the view read: a table with the columns
+/// of the view, as a query that reads the view sees them now, and with no
+/// rowid, because the rows of a view have none (SQLite's
+/// sqlite3ViewGetColumnNames). Only the names, the affinities and the
+/// collations of the columns are kept: a column of a view has no constraint
+/// and no default. ALTER TABLE reads the triggers of a view through it too.
+pub(super) fn bind_view_table(
+    view: &View,
+    namespace: NamespaceRef,
     resolver: &Resolver,
     binder: &mut BindContext<'_>,
     connection: &Arc<Connection>,
 ) -> Result<Arc<BTreeTable>> {
-    let columns = crate::translate::expand::view_columns(
-        resolver,
-        binder,
-        &target.view,
-        target.namespace,
-        connection,
-    )?
-    .iter()
-    .map(|column| {
-        let mut plain = Column::new(
-            column.name.clone(),
-            column.ty_str.clone(),
-            None,
-            None,
-            column.ty(),
-            column.text_collation(),
-            ColDef::default(),
-        );
-        if plain.affinity() != column.affinity() {
-            plain.override_affinity(column.affinity());
-        }
-        plain
-    })
-    .try_collect()?;
+    let columns =
+        crate::translate::expand::view_columns(resolver, binder, view, namespace, connection)?
+            .iter()
+            .map(|column| {
+                let mut plain = Column::new(
+                    column.name.clone(),
+                    column.ty_str.clone(),
+                    None,
+                    None,
+                    column.ty(),
+                    column.text_collation(),
+                    ColDef::default(),
+                );
+                if plain.affinity() != column.affinity() {
+                    plain.override_affinity(column.affinity());
+                }
+                plain
+            })
+            .try_collect()?;
     Ok(Arc::new(BTreeTable::new(
         resolver.schema().ident_rules(),
         0,
-        target.view.name.clone(),
+        view.name.clone(),
         crate::alloc::vec![],
         columns,
         BTreeCharacteristics::empty(),
