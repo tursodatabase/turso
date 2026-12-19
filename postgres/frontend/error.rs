@@ -540,7 +540,21 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::WrongObjectType(_)
         | LimboError::WrongObjectKind(_)
         | LimboError::InvalidFunctionType { .. } => ERRCODE_WRONG_OBJECT_TYPE,
-        _ => ERRCODE_INTERNAL_ERROR,
+        // The errors below come from the engine itself, not from the
+        // statement. The match has no catch-all arm, so that a new variant
+        // does not compile until it has a SQLSTATE here.
+        LimboError::InternalError(_)
+        | LimboError::IoBackendUnavailable(_)
+        | LimboError::CacheError(_)
+        | LimboError::EnvVarError(_)
+        | LimboError::CompletionError(_)
+        | LimboError::LockingError(_)
+        | LimboError::ExtensionError(_)
+        | LimboError::Page1NotAlloc
+        | LimboError::NoSuchTransactionID(_)
+        | LimboError::BlobHandleExpired
+        | LimboError::CheckpointFailed(_)
+        | LimboError::UnsupportedEncoding(_) => ERRCODE_INTERNAL_ERROR,
     }
 }
 
