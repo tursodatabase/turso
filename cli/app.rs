@@ -534,10 +534,17 @@ impl Limbo {
             "a VFS argument cannot be used with a database URI"
         );
         self.conn.close()?;
+        // The process shares one database object for each file, so the old
+        // connection must not keep it while the new open runs. For example, a
+        // read-write open of a file that is open read-only fails. If the open
+        // fails, the shell continues with an empty in-memory database.
+        let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::MemoryIO::new());
+        let empty = Database::open_file(io.clone(), ":memory:", Arc::new(SqliteDialect))?;
+        self.set_connection(io, empty.connect(ConnectOpts::new(SessionRole::Superuser))?);
+        self.opts.db_file = ":memory:".to_string();
         if let Some(uri) = uri {
             let (io, conn) = Connection::from_uri(&uri, self.db_opts, Arc::new(SqliteDialect))?;
-            self.io = io;
-            self.conn = conn;
+            self.set_connection(io, conn);
             self.opts.db_file = path.to_string();
             return Ok(());
         }
@@ -563,10 +570,22 @@ impl Limbo {
                 )?,
             )
         };
-        self.io = io;
-        self.conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+        self.set_connection(io, db.connect(ConnectOpts::new(SessionRole::Superuser))?);
         self.opts.db_file = path.to_string();
         Ok(())
+    }
+
+    /// Makes `conn` the connection of the shell and of its line-editor helper,
+    /// which uses it for completions.
+    fn set_connection(&mut self, io: Arc<dyn turso_core::IO>, conn: Arc<Connection>) {
+        if let Some(rl) = self.rl.as_mut() {
+            rl.set_helper(Some(LimboHelper::new(
+                conn.clone(),
+                self.config.as_ref().map(|c| c.highlight.clone()),
+            )));
+        }
+        self.io = io;
+        self.conn = conn;
     }
 
     fn set_output_file(&mut self, path: &str) -> Result<(), String> {

@@ -35,7 +35,7 @@ tursodb> .open mydata.db memory
 tursodb> .open 'file:secret.db?cipher=aegis256&hexkey=YOUR_HEX_KEY'
 ```
 
-If the shell already has the file open, for example when you open the current database again, `.open` uses that database, and the `mode` and `vfs` parameters have no effect. `.open` does not use the `--readonly` option. For a URI, it does not use the `--vfs` option either.
+`.open` closes the current database before it opens the new one. So when you open the current database again, the `mode` and `vfs` parameters apply, as in sqlite3. For example, `.open x.db` after `tursodb --readonly x.db` opens the file read-write, and `.open 'file:x.db?mode=ro'` opens it read-only. `.open` does not use the `--readonly` option. For a URI, it does not use the `--vfs` option either. If the open fails, the shell continues with an empty in-memory database.
 
 The interactive shell saves each line that you type in `~/.limbo_history`. It writes `***` in place of the value of a `hexkey` parameter, so the history file does not keep the key.
 
