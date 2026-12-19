@@ -148,14 +148,20 @@ pub(crate) type MvccCommitStateMachine = CommitStateMachine<MvccClock, DynAlloca
 #[derive(Debug)]
 pub(crate) enum ViewDeltaApplyState {
     NotStarted,
-    Processing {
-        views: crate::alloc::Vec<String>, // view names (all materialized views have storage)
-        current_index: usize,
-        /// The maintenance statement currently being stepped for
-        /// `views[current_index]`, parked across I/O yields.
-        stmt: Option<Box<crate::statement::Statement>>,
-    },
+    /// Boxed because each statement keeps this state, and few statements
+    /// maintain a materialized view.
+    Processing(Box<ViewDeltaProcessing>),
     Done,
+}
+
+/// The progress of [ViewDeltaApplyState::Processing].
+#[derive(Debug)]
+pub(crate) struct ViewDeltaProcessing {
+    views: crate::alloc::Vec<String>, // view names (all materialized views have storage)
+    current_index: usize,
+    /// The maintenance statement currently being stepped for
+    /// `views[current_index]`, parked across I/O yields.
+    stmt: Option<Box<crate::statement::Statement>>,
 }
 
 /// Advance one transaction change-log batch through every subscribed
@@ -202,18 +208,19 @@ pub(crate) fn step_view_delta_batch(
                     }
                 }
 
-                *state = ViewDeltaApplyState::Processing {
+                *state = ViewDeltaApplyState::Processing(Box::new(ViewDeltaProcessing {
                     views,
                     current_index: 0,
                     stmt: None,
-                };
+                }));
             }
 
-            ViewDeltaApplyState::Processing {
-                views,
-                current_index,
-                stmt,
-            } => {
+            ViewDeltaApplyState::Processing(processing) => {
+                let ViewDeltaProcessing {
+                    views,
+                    current_index,
+                    stmt,
+                } = &mut **processing;
                 if *current_index >= views.len() {
                     connection.transaction_changes.clear();
                     *state = ViewDeltaApplyState::Done;
@@ -1280,7 +1287,8 @@ pub struct ProgramState {
     view_delta_state: ViewDeltaApplyState,
     /// Parked state for Insn::PopulateMaterializedViews: the population
     /// statement currently being stepped, re-entrant across I/O yields.
-    populate_matviews_state: Option<PopulateMatViewsState>,
+    /// Boxed because few statements populate a materialized view.
+    populate_matviews_state: Option<Box<PopulateMatViewsState>>,
     /// Marker which tells about auto transaction cleanup necessary for that connection in case of reset
     /// This is used when statement in auto-commit mode reseted after previous uncomplete execution - in which case we may need to rollback transaction started on previous attempt
     pub(crate) auto_txn_cleanup: TxnCleanup,
