@@ -24,7 +24,9 @@ impl Rows {
     /// Serverless buffers the result before returning it, so time spent
     /// consuming rows already has no effect on the query timeout. This method
     /// does nothing and exists for parity with the embedded driver.
-    #[turso_macros::keep_visibility("public API, mirrors bindings/rust Rows::pause_timeout_between_rows")]
+    #[turso_macros::keep_visibility(
+        "public API, mirrors bindings/rust Rows::pause_timeout_between_rows"
+    )]
     pub fn pause_timeout_between_rows(&mut self) -> Result<()> {
         Ok(())
     }
