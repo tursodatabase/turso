@@ -906,8 +906,8 @@ pub(crate) fn owned_sequences(
 /// it, and the predefined roles `pg_read_all_data` and `pg_write_all_data`
 /// give their privileges on every relation, whatever its list says. A table
 /// without a class row is one of the engine's own, such as
-/// `__turso_internal_authid`, and only a superuser uses it, because nothing
-/// says who else may.
+/// `__turso_internal_auth_members`, and only a superuser uses it, because
+/// nothing says who else may.
 pub(crate) fn role_has_relation_privilege(
     schema: &Schema,
     namespace: NamespaceId,
@@ -916,7 +916,13 @@ pub(crate) fn role_has_relation_privilege(
     privilege: ast::Privilege,
 ) -> bool {
     if is_stored_catalog_table(namespace, name) {
-        return privilege == ast::Privilege::Select;
+        // FIXME(pg-catalog): This hand-codes the relacl of the catalogs
+        // in pg_class: PUBLIC has SELECT on each catalog but pg_authid,
+        // which only its owner, a superuser, reads, because it holds the
+        // passwords. A lookup of the relacl of the built-in row of
+        // pg_class would replace it.
+        return privilege == ast::Privilege::Select
+            && !name.eq_ignore_ascii_case(turso_pg_catalog::PgAuthid::NAME);
     }
     let Some(class) =
         class_catalog(schema).and_then(|catalog| catalog.get_by_name(namespace, name))
@@ -1359,7 +1365,7 @@ impl Catalog for PostgresCatalog {
     ) -> turso_core::Result<()> {
         match statement {
             AccessStatement::CreateRole { name, options } => {
-                crate::roles::translate_create_role(program, ctx.schema, name, options)
+                crate::roles::translate_create_role(program, ctx, name, options)
             }
             AccessStatement::DropRole { if_exists, roles } => crate::roles::translate_drop_role(
                 program,

@@ -47,7 +47,7 @@ use std::sync::{Arc, LazyLock};
 
 use turso_core::ast;
 use turso_core::dialect::{parse_statement, Dialect};
-use turso_core::native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule};
+use turso_core::native_ext::{VTabKind, VirtualTable, VirtualTableCursor, VirtualTableModule};
 use turso_core::schema::{BTreeTable, Column, Schema};
 use turso_core::types::{IOCompletions, IOResultOr, TextInput};
 use turso_core::{
@@ -59,9 +59,9 @@ use turso_ext::{
 };
 use turso_pg_catalog::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
 use turso_pg_catalog::{
-    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgConstraint,
-    PgDepend, PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace, PgPolicy, PgSequence,
-    PgType, RowObject, RowSink,
+    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgAuthid, PgClass,
+    PgConstraint, PgDepend, PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace, PgPolicy,
+    PgSequence, PgType, RowObject, RowSink, PG_ATTRIBUTE,
 };
 
 use crate::casts::CastType;
@@ -87,7 +87,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 11]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 12]> = LazyLock::new(|| {
     [
         // CREATE SCHEMA and DROP SCHEMA write it, and the schema loader
         // reads it.
@@ -122,16 +122,45 @@ static CATALOG_TABLES: LazyLock<[Catalog; 11]> = LazyLock::new(|| {
         // it, and the load of the schema state reads the owner of each
         // sequence.
         Catalog::of::<PgDepend>(),
+        // CREATE ROLE and DROP ROLE write it, and the load of the schema
+        // state reads the roles. The view `pg_roles` reads it.
+        Catalog::of::<PgAuthid>(),
     ]
 });
 
+/// The name of the view `pg_roles` of PostgreSQL.
+pub(crate) const PG_ROLES_NAME: &str = "pg_roles";
+
+/// The oid of the view `pg_roles` in `pg_class`.
+pub(crate) const PG_ROLES_OID: i64 = 12000;
+
+/// The view `pg_roles`, which shows the rows of `pg_authid`.
+static PG_ROLES: LazyLock<CatalogView> = LazyLock::new(|| {
+    // FIXME(pg-rewrite): This hand-codes the query of the view pg_roles,
+    // which pg_rewrite holds in PostgreSQL: each column is the column of
+    // pg_authid with the same name, but rolpassword is the text ********
+    // and rolconfig is the setconfig of pg_db_role_setting for the role in
+    // all databases. A role has no settings in tursopg, so rolconfig is
+    // NULL. A view that the rewriter expands from pg_rewrite would replace
+    // this.
+    CatalogView::of::<PgAuthid>(PG_ROLES_OID, PG_ROLES_NAME, |column| match column {
+        "rolpassword" => Some(Value::build_text("********")),
+        "rolconfig" => Some(Value::Null),
+        _ => None,
+    })
+});
+
 /// Registers the virtual table of each catalog of [`CATALOG_TABLES`] as
-/// the overlay of its stored table.
+/// the overlay of its stored table, and the virtual table of `pg_roles`.
 pub(crate) fn register_catalog_tables(mut options: OpenOptions) -> OpenOptions {
     for catalog in CATALOG_TABLES.iter() {
         options = options.table_overlay(catalog.name(), CatalogVTab(catalog));
     }
-    options
+    options.native_module(
+        PG_ROLES_NAME,
+        VTabKind::TableValuedFunction,
+        CatalogViewVTab(&PG_ROLES),
+    )
 }
 
 /// The columns of the overlay of the catalog `name` of [`CATALOG_TABLES`],
@@ -697,6 +726,189 @@ impl VirtualTable for CatalogVTab {
     }
 }
 
+/// A view of `pg_catalog` that shows the rows of one catalog of
+/// [`CATALOG_TABLES`]. Its columns are the columns that the built-in rows
+/// of `pg_attribute` give the view, in their order.
+struct CatalogView {
+    /// The name of the view.
+    name: &'static str,
+    /// The catalog whose rows the view shows.
+    catalog: &'static Catalog,
+    /// Where the value of each column of the view comes from.
+    sources: Vec<ViewSource>,
+    /// The `CREATE TABLE` statement of the virtual table of the view.
+    create_sql: String,
+}
+
+/// Where the value of a column of a [`CatalogView`] comes from.
+enum ViewSource {
+    /// The column at this position in the catalog.
+    Column(usize),
+    /// The same value in each row.
+    Constant(Value),
+}
+
+impl CatalogView {
+    /// The view `name` of `pg_catalog` on the catalog `C`, with the oid
+    /// `oid` in `pg_class`. A column for which `constant` gives a value has
+    /// that value in each row. Each other column is the column of `C` with
+    /// the same name.
+    fn of<C: CatalogTable>(
+        oid: i64,
+        name: &'static str,
+        constant: impl Fn(&str) -> Option<Value>,
+    ) -> Self {
+        let class = u32::try_from(oid)
+            .ok()
+            .and_then(PgClass::by_oid)
+            .filter(|class| class.relname == name && class.relkind == 'v')
+            .unwrap_or_else(|| panic!("pg_class has no view {name} with the oid {oid}"));
+        let catalog = catalog::<C>();
+        let catalog_columns = catalog.columns();
+        let mut attributes: Vec<_> = PG_ATTRIBUTE
+            .iter()
+            .filter(|attribute| attribute.attrelid == class.oid && attribute.attnum > 0)
+            .collect();
+        attributes.sort_by_key(|attribute| attribute.attnum);
+        let mut sources = Vec::new();
+        let mut columns = Vec::new();
+        for attribute in attributes {
+            sources.push(match constant(attribute.attname) {
+                Some(value) => ViewSource::Constant(value),
+                None => ViewSource::Column(
+                    catalog_columns
+                        .iter()
+                        .position(|column| *column == attribute.attname)
+                        .unwrap_or_else(|| {
+                            panic!("{} has no column {}", C::NAME, attribute.attname)
+                        }),
+                ),
+            });
+            columns.push(format!(
+                "{} {}",
+                attribute.attname,
+                type_sql(attribute.atttypid)
+            ));
+        }
+        Self {
+            name,
+            catalog,
+            sources,
+            create_sql: format!("CREATE TABLE {name}({}) STRICT", columns.join(", ")),
+        }
+    }
+}
+
+/// The name of the built-in type with the oid `oid` as the SQL of a
+/// catalog writes it: an array type is the name of its element and `[]`.
+fn type_sql(oid: u32) -> String {
+    let ty = PgType::by_oid(oid).unwrap_or_else(|| panic!("pg_type has no type {oid}"));
+    if ty.typcategory == 'A' {
+        return format!("{}[]", type_sql(ty.typelem));
+    }
+    if ty.typname == "char" {
+        return "\"char\"".to_string();
+    }
+    ty.typname.to_string()
+}
+
+/// The virtual table of a [`CatalogView`].
+#[derive(Clone, Copy)]
+struct CatalogViewVTab(&'static CatalogView);
+
+impl std::fmt::Debug for CatalogViewVTab {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CatalogViewVTab")
+            .field("name", &self.0.name)
+            .finish()
+    }
+}
+
+impl VirtualTableModule for CatalogViewVTab {
+    type Table = Self;
+
+    fn schema(&self, _args: &[Value]) -> Result<String> {
+        Ok(self.0.create_sql.clone())
+    }
+
+    fn create(&self, _args: &[Value]) -> Result<Self::Table> {
+        Ok(*self)
+    }
+
+    fn innocuous(&self) -> bool {
+        true
+    }
+}
+
+impl VirtualTable for CatalogViewVTab {
+    type Cursor = CatalogViewCursor;
+
+    fn open(&self, conn: Arc<Connection>) -> Result<Self::Cursor> {
+        Ok(CatalogViewCursor {
+            view: self.0,
+            rows: CatalogVTab(self.0.catalog).open(conn)?,
+        })
+    }
+
+    /// The plan of the catalog for the constraints on the columns of the
+    /// view that are columns of the catalog.
+    fn best_index(
+        &self,
+        constraints: &[ConstraintInfo],
+        order_by: &[OrderByInfo],
+    ) -> std::result::Result<IndexInfo, ResultCode> {
+        let constraints: Vec<ConstraintInfo> = constraints
+            .iter()
+            .map(
+                |constraint| match self.0.sources[constraint.column_index as usize] {
+                    ViewSource::Column(column) => ConstraintInfo {
+                        column_index: column as u32,
+                        ..*constraint
+                    },
+                    // The catalog has no such column, so it does not use
+                    // the constraint, whatever column the index names.
+                    ViewSource::Constant(_) => ConstraintInfo {
+                        usable: false,
+                        ..*constraint
+                    },
+                },
+            )
+            .collect();
+        // The plan of the catalog consumes no order, so it does not read
+        // `order_by`, whose columns are columns of the view.
+        let _ = order_by;
+        CatalogVTab(self.0.catalog).best_index(&constraints, &[])
+    }
+}
+
+/// A cursor over the rows of a [`CatalogView`]: the cursor of its catalog,
+/// with the columns of the view.
+struct CatalogViewCursor {
+    view: &'static CatalogView,
+    rows: CatalogCursor,
+}
+
+impl VirtualTableCursor for CatalogViewCursor {
+    fn filter(&mut self, args: &[Value], idx_str: Option<&str>, idx_num: i32) -> IOResultOr<bool> {
+        self.rows.filter(args, idx_str, idx_num)
+    }
+
+    fn next(&mut self) -> IOResultOr<bool> {
+        self.rows.next()
+    }
+
+    fn rowid(&self) -> i64 {
+        self.rows.rowid()
+    }
+
+    fn column(&mut self, column: usize) -> IOResultOr<Value> {
+        match &self.view.sources[column] {
+            ViewSource::Column(column) => self.rows.column(*column),
+            ViewSource::Constant(value) => Ok(IOResult::Done(value.clone())),
+        }
+    }
+}
+
 /// The step that `filter` of a [`CatalogCursor`] is at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Filter {
@@ -901,7 +1113,17 @@ impl CatalogCursor {
             }
         }
         // Core reads the overlay only while the stored table exists, so
-        // the statement finds it.
+        // the statement finds it. A view of the catalog has no stored
+        // table of its own, so it is read when the catalog has none too,
+        // and then it has only the built-in rows.
+        if self
+            .conn
+            .current_schema()
+            .get_btree_table(NamespaceId::ROOT, self.catalog.name())
+            .is_none()
+        {
+            return Ok(Filter::ReadingFirstRow);
+        }
         let slot = &mut self.statements[prefix.len()];
         let statement = match slot {
             Some(statement) => {
