@@ -306,6 +306,42 @@ expect {
     1|110
 }
 
+# The REPLACE of the INTEGER PRIMARY KEY comes from the table definition, so it
+# runs after the checks of the indexes. Its trigger moves the row under update
+# into a partial index. As in SQLite, the UPDATE evaluates the WHERE of the
+# index for the old row when it deletes the old index entry, after the
+# trigger. Else the entry that the trigger wrote stays in the index.
+test update-rowid-replace-of-table-delete-trigger-moves-row-into-partial-index {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b, c UNIQUE);
+    CREATE INDEX i ON t(b) WHERE b > 10;
+    INSERT INTO t VALUES(1, 5, 'x'), (2, 6, 'y');
+    CREATE TRIGGER d AFTER DELETE ON t BEGIN UPDATE t SET b = b + 100 WHERE a = 1; END;
+    UPDATE t SET a = 2 WHERE a = 1;
+    SELECT * FROM t;
+    SELECT a, b FROM t INDEXED BY i WHERE b > 10;
+}
+expect {
+    2|5|x
+}
+
+# The trigger moves the row under update out of the partial index. The UPDATE
+# does not delete an index entry that the trigger already deleted.
+test update-rowid-replace-of-table-delete-trigger-moves-row-out-of-partial-index {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b, c UNIQUE);
+    CREATE INDEX i ON t(b) WHERE b > 10;
+    INSERT INTO t VALUES(1, 50, 'x'), (2, 6, 'y');
+    CREATE TRIGGER d AFTER DELETE ON t BEGIN UPDATE t SET b = 5 WHERE a = 1; END;
+    UPDATE t SET a = 2 WHERE a = 1;
+    SELECT * FROM t;
+    SELECT a, b FROM t INDEXED BY i WHERE b > 10;
+}
+expect {
+    2|50|x
+    2|50
+}
+
 # Known difference: a DELETE trigger that REPLACE fires deletes the row that
 # the UPDATE changes, and writes a row whose UNIQUE value is the new value of
 # that row. SQLite then deletes the row of the trigger too, and the table has

@@ -2353,10 +2353,10 @@ fn emit_update_index_and_fk_checks(
     let or_conflict = statement_or_conflict.unwrap_or(ResolveType::Abort);
     // =========================================================================
     // Three-phase index update — matches SQLite's separated architecture.
-    // Phase 1: Evaluate partial WHERE predicates, build new index keys,
-    //          and check unique constraints (with inline REPLACE deletion;
-    //          REPLACE indexes are ordered last, after all other indexes,
-    //          because they are the only mutative ones).
+    // Phase 1: Evaluate partial WHERE predicates of the new row, build new
+    //          index keys, and check unique constraints (with inline REPLACE
+    //          deletion; REPLACE indexes are ordered last, after all other
+    //          indexes, because they are the only mutative ones).
     // Phase 2: Delete old index entries from ALL indexes.
     // Phase 3: Insert new index entries into ALL indexes.
     // This ensures no index mutations happen until ALL constraint checks pass.
@@ -2368,7 +2368,6 @@ fn emit_update_index_and_fk_checks(
         record_reg: usize,
         idx_start_reg: usize,
         num_cols: usize,
-        old_satisfies_where: Option<usize>,
         new_satisfies_where: Option<usize>,
     }
 
@@ -2439,17 +2438,7 @@ fn emit_update_index_and_fk_checks(
     // ---- Phase 1: Constraint checks + new key build ----
     let mut seen_replace = false;
     for (index, (idx_cursor_id, record_reg)) in indexes_to_update.iter().zip(index_cursors) {
-        let (old_satisfies_where, new_satisfies_where) = if index.where_clause.is_some() {
-            let old_satisfied_reg = emit_partial_index_where_old_image(
-                program,
-                &t_ctx.resolver,
-                table_references,
-                target_table_cursor_id,
-                internal_id,
-                index,
-            )?
-            .expect("index.where_clause was checked to be Some above");
-
+        let new_satisfies_where = if index.where_clause.is_some() {
             // Evaluate the partial index predicate against the NEW row image.
             // We use emit_dml_partial_index_where which properly sets up SelfTableContext::ForDML,
             // allowing resolve_union_from_column to find type definitions for custom type
@@ -2468,13 +2457,9 @@ fn emit_update_index_and_fk_checks(
                 &bt,
                 new_satisfied_reg,
             )?;
-
-            // now we have two registers that tell us whether or not the old and new values satisfy
-            // the partial index predicate, and we can use those to decide whether or not to
-            // delete/insert a new index entry for this partial index.
-            (Some(old_satisfied_reg), Some(new_satisfied_reg))
+            Some(new_satisfied_reg)
         } else {
-            (None, None)
+            None
         };
 
         // Build new index key for constraint checking and later insertion (Phase 3).
@@ -2677,7 +2662,6 @@ fn emit_update_index_and_fk_checks(
             record_reg: *record_reg,
             idx_start_reg,
             num_cols,
-            old_satisfies_where,
             new_satisfies_where,
         });
     }
@@ -2830,16 +2814,26 @@ fn emit_update_index_and_fk_checks(
     // ---- Phase 2: Delete old index entries ----
     // All constraint checks passed. Now safe to mutate indexes.
     for (index, ctx) in indexes_to_update.iter().zip(idx_phase_ctxs.iter()) {
-        let mut skip_delete_label = None;
-
-        if let Some(old_satisfied) = ctx.old_satisfies_where {
-            skip_delete_label = Some(program.allocate_label());
+        // As in SQLite (sqlite3GenerateRowIndexDelete), the WHERE of a partial
+        // index is evaluated for the old row here, where the table cursor is
+        // on the row under update.
+        let skip_delete_label = emit_partial_index_where_old_image(
+            program,
+            &t_ctx.resolver,
+            table_references,
+            target_table_cursor_id,
+            internal_id,
+            index,
+        )?
+        .map(|where_reg| {
+            let label = program.allocate_label();
             program.emit_insn(Insn::IfNot {
-                reg: old_satisfied,
-                target_pc: skip_delete_label.unwrap(),
+                reg: where_reg,
+                target_pc: label,
                 jump_if_null: true,
             });
-        }
+            label
+        });
 
         let num_regs = index.columns.len() + 1;
         let delete_start_reg = program.alloc_registers(num_regs);
