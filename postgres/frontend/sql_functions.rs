@@ -732,7 +732,7 @@ impl Definition {
     pub(crate) fn sql_body(&self) -> Option<&ast::Expr> {
         match &self.body {
             FunctionBody::Sql(body) => Some(body),
-            FunctionBody::Plpgsql => None,
+            FunctionBody::Plpgsql(_) => None,
         }
     }
 
@@ -740,12 +740,13 @@ impl Definition {
     pub(crate) fn language(&self) -> Oid {
         match self.body {
             FunctionBody::Sql(_) => crate::type_catalog::SQL_LANGUAGE_OID,
-            FunctionBody::Plpgsql => crate::type_catalog::plpgsql_language_oid(),
+            FunctionBody::Plpgsql(_) => crate::type_catalog::plpgsql_language_oid(),
         }
     }
 
-    /// Checks a CREATE FUNCTION definition, looks up its types with `typer`, and numbers the
-    /// parameters that the body reads by name.
+    /// Checks the definition `parsed` of a CREATE FUNCTION statement, looks up its types with
+    /// `typer`, and numbers the parameters that the body of a function in SQL reads by name. The
+    /// body of a trigger function in PL/pgSQL is refused when tursopg cannot run it.
     fn new(parsed: FunctionDefinition, typer: &TyperState) -> turso_core::Result<Self> {
         let argument_types = parsed
             .parameters
@@ -754,7 +755,7 @@ impl Definition {
             .collect::<turso_core::Result<Vec<Oid>>>()?;
         let return_type = type_oids(typer, std::slice::from_ref(&parsed.return_type))?[0];
         // PostgreSQL defines any function in PL/pgSQL, and tursopg only a trigger function.
-        if matches!(parsed.body, FunctionBody::Plpgsql) && return_type != TRIGGEROID {
+        if matches!(parsed.body, FunctionBody::Plpgsql(_)) && return_type != TRIGGEROID {
             return Err(not_supported(
                 "a PL/pgSQL function that does not return trigger",
             ));
@@ -792,19 +793,32 @@ impl Definition {
         source: String,
         hints: FunctionPlannerHints,
     ) -> turso_core::Result<Self> {
-        let body = if language == crate::type_catalog::plpgsql_language_oid() {
-            FunctionBody::Plpgsql
-        } else {
-            FunctionBody::Sql(
-                PostgreSQLTranslator::new()
-                    .translate_function_body(&source)
-                    .map_err(|error| {
-                        LimboError::Corrupt(format!(
-                            "the stored body of a function cannot be read: {error}"
-                        ))
-                    })?,
-            )
+        let corrupt = |error: &dyn std::fmt::Display| {
+            LimboError::Corrupt(format!(
+                "the stored body of a function cannot be read: {error}"
+            ))
         };
+        let is_plpgsql = language == crate::type_catalog::plpgsql_language_oid();
+        // CREATE FUNCTION defines only trigger functions in PL/pgSQL, so only a damaged row
+        // of pg_proc has another one.
+        if is_plpgsql && (return_type != TRIGGEROID || !parameter_names.is_empty()) {
+            return Err(LimboError::Corrupt(
+                "the stored definition of a function is in PL/pgSQL, and the function is \
+                 not a trigger function"
+                    .to_string(),
+            ));
+        }
+        let body = if is_plpgsql {
+            turso_pg_parser::plpgsql::compile_stored_trigger_function(&source)
+                .map(|function| FunctionBody::Plpgsql(Box::new(function)))
+        } else {
+            PostgreSQLTranslator::new()
+                .translate_function_body(&source)
+                .map(FunctionBody::Sql)
+        }
+        .map_err(|error| corrupt(&error))?;
+        // CREATE FUNCTION accepted the function, so only a damaged row has a definition that
+        // fails.
         Self::with_body(
             parameter_names,
             argument_types,
@@ -814,6 +828,10 @@ impl Definition {
             body,
             hints,
         )
+        .map_err(|error| match error {
+            LimboError::Corrupt(_) => error,
+            error => corrupt(&error),
+        })
     }
 
     fn with_body(
@@ -834,17 +852,13 @@ impl Definition {
             FunctionBody::Sql(body) => {
                 FunctionBody::Sql(numbered_parameters(body, &parameter_names)?)
             }
-            FunctionBody::Plpgsql if return_type == TRIGGEROID && parameter_names.is_empty() => {
-                FunctionBody::Plpgsql
-            }
-            // CREATE FUNCTION defines only trigger functions in PL/pgSQL, so only a damaged row
-            // of pg_proc has another one.
-            FunctionBody::Plpgsql => {
-                return Err(LimboError::Corrupt(
-                    "the stored definition of a function is in PL/pgSQL, and the function is \
-                     not a trigger function"
-                        .to_string(),
-                ));
+            FunctionBody::Plpgsql(function) => {
+                assert!(
+                    return_type == TRIGGEROID && parameter_names.is_empty(),
+                    "only a trigger function is in PL/pgSQL"
+                );
+                crate::plpgsql::check_trigger_function(&function)?;
+                FunctionBody::Plpgsql(function)
             }
         };
         Ok(Self {
