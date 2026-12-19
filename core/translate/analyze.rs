@@ -453,7 +453,6 @@ pub(super) fn translate_analyze(
                 dest_reg: to_u32(record_reg),
                 index_name: None,
                 affinity_str: None,
-                returning: false,
             });
             let rowid_reg = program.alloc_register();
             program.emit_insn(Insn::NewRowid {
@@ -671,7 +670,6 @@ fn emit_index_stats(
         dest_reg: to_u32(idx_record_reg),
         index_name: None,
         affinity_str: None,
-        returning: false,
     });
 
     let idx_rowid_reg = program.alloc_register();

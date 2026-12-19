@@ -3004,7 +3004,6 @@ fn emit_rewrite_table_rows(
             dest_reg: to_u32(record),
             index_name: None,
             affinity_str: Some(affinity_str.clone()),
-            returning: false,
         });
 
         if database_uses_mvcc(connection, database_id) {

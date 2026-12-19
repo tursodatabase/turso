@@ -257,7 +257,6 @@ fn emit_group_aggregate_rows(
             dest_reg: to_u32(index_record_reg),
             index_name: Some(state_index.name.as_str().into()),
             affinity_str: None,
-            returning: false,
         });
         program.emit_insn(Insn::IdxInsert {
             cursor_id: state_index_cursor_id,
@@ -276,7 +275,6 @@ fn emit_group_aggregate_rows(
             dest_reg: to_u32(state_record_reg),
             index_name: None,
             affinity_str: None,
-            returning: false,
         });
         program.emit_insn(Insn::Insert {
             cursor: state_cursor_id,
@@ -319,7 +317,6 @@ fn emit_group_aggregate_rows(
         dest_reg: to_u32(touched_group_record_reg),
         index_name: None,
         affinity_str: None,
-        returning: false,
     });
 
     let finalize_label = program.allocate_label();

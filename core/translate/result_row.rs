@@ -247,7 +247,6 @@ pub(super) fn emit_columns_to_destination(
                     affinity_str: affinity_str
                         .as_ref()
                         .map(|s| CompactString::from(s.as_str())),
-                    returning: false,
                 });
                 program.emit_insn(Insn::IdxInsert {
                     cursor_id: *index_cursor_id,
@@ -288,7 +287,6 @@ pub(super) fn emit_columns_to_destination(
                             dest_reg: to_u32(record_reg),
                             index_name: Some(table.name.compact_key()),
                             affinity_str: None,
-                            returning: false,
                         });
                     } else if num_columns > 1 {
                         program.emit_insn(Insn::MakeRecord {
@@ -297,7 +295,6 @@ pub(super) fn emit_columns_to_destination(
                             dest_reg: to_u32(record_reg),
                             index_name: Some(table.name.compact_key()),
                             affinity_str: None,
-                            returning: false,
                         });
                     }
                     program.emit_insn(Insn::Insert {
@@ -321,7 +318,6 @@ pub(super) fn emit_columns_to_destination(
                             dest_reg: to_u32(record_reg),
                             index_name: Some(table.name.compact_key()),
                             affinity_str: None,
-                            returning: false,
                         });
                     }
                     let rowid_reg = program.alloc_register();
@@ -359,7 +355,6 @@ pub(super) fn emit_columns_to_destination(
                     dest_reg: to_u32(record_reg),
                     index_name: Some(index.name.as_str().into()),
                     affinity_str: None,
-                    returning: false,
                 });
                 program.emit_insn(Insn::Found {
                     cursor_id: *cursor_id,
@@ -389,7 +384,6 @@ pub(super) fn emit_columns_to_destination(
                                 dest_reg: to_u32(record_reg),
                                 index_name: Some(table.name.compact_key()),
                                 affinity_str: None,
-                                returning: false,
                             });
                             record_reg
                         }
@@ -458,7 +452,6 @@ pub(super) fn emit_columns_to_destination(
                         dest_reg: to_u32(record_reg),
                         index_name: Some(index.name.as_str().into()),
                         affinity_str: None,
-                        returning: false,
                     });
                     program.emit_insn(Insn::IdxInsert {
                         cursor_id: *cursor_id,

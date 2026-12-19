@@ -113,7 +113,6 @@ pub(super) fn consolidate_delta(
         dest_reg: to_u32(entry_start + identity_width),
         index_name: None,
         affinity_str: None,
-        returning: false,
     });
     program.emit_insn(Insn::MakeRecord {
         start_reg: to_u32(entry_start),
@@ -121,7 +120,6 @@ pub(super) fn consolidate_delta(
         dest_reg: to_u32(entry_record_reg),
         index_name: None,
         affinity_str: None,
-        returning: false,
     });
     program.emit_insn(Insn::SorterInsert {
         cursor_id: sorter_cursor,

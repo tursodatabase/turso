@@ -3597,21 +3597,33 @@ pub(super) fn op_make_record<C, P>(
     _connection: &C,
     _pager: &P,
 ) -> InsnResult {
-    load_insn!(
-        MakeRecord {
+    let (start_reg, count, dest_reg, affinity_str, returning) = match insn {
+        Insn::MakeRecord {
             start_reg,
             count,
             dest_reg,
             affinity_str,
-            returning,
             ..
-        },
-        insn
-    );
-
-    let start_reg = *start_reg as usize;
-    let count = *count as usize;
-    let dest_reg = *dest_reg as usize;
+        } => (
+            *start_reg as usize,
+            *count as usize,
+            *dest_reg as usize,
+            affinity_str.as_ref(),
+            false,
+        ),
+        Insn::MakeReturningRecord {
+            start_reg,
+            count,
+            dest_reg,
+        } => (
+            *start_reg as usize,
+            *count as usize,
+            *dest_reg as usize,
+            None,
+            true,
+        ),
+        _ => unreachable!("unexpected Insn {:?}", insn),
+    };
 
     if let Some(affinity_str) = affinity_str {
         if unlikely(affinity_str.len() != count) {
@@ -3660,7 +3672,7 @@ pub(super) fn op_make_record<C, P>(
         "a NaN is about to be written to a record in a dialect that has no NaN"
     );
     const RECORD_MAX_BYTES: usize = crate::Value::MAX_BLOB_LENGTH as usize;
-    let record_limit = if *returning {
+    let record_limit = if returning {
         match state.sql_limits.returning_bytes() {
             Some(returning_limit) => {
                 let used = usize::try_from(state.returning_bytes).unwrap_or(usize::MAX);
@@ -3672,7 +3684,7 @@ pub(super) fn op_make_record<C, P>(
         RECORD_MAX_BYTES
     };
     let record = ImmutableRecord::build_from_registers_with_limit(regs, buf, record_limit)?;
-    if *returning && state.sql_limits.returning_bytes().is_some() {
+    if returning && state.sql_limits.returning_bytes().is_some() {
         let bytes = u64::try_from(record.get_payload().len()).unwrap_or(u64::MAX);
         state.returning_bytes = state.returning_bytes.checked_add(bytes).unwrap_or(u64::MAX);
     }
@@ -21105,7 +21117,6 @@ mod tests {
             dest_reg: 1,
             index_name: None,
             affinity_str: None,
-            returning: false,
         };
 
         let err = match op_make_record(&program, &mut state, &insn, &NO_CONNECTION, &NO_PAGER) {

@@ -1496,7 +1496,6 @@ pub(super) fn emit_make_record<'a>(
         dest_reg: to_u32(dest_reg),
         index_name: None,
         affinity_str: Some(affinity_str),
-        returning: false,
     });
 }
 
@@ -1756,7 +1755,6 @@ pub(super) fn emit_cdc_insns(
         dest_reg: to_u32(record_reg),
         index_name: None,
         affinity_str: None,
-        returning: false,
     });
 
     program.emit_insn(Insn::Insert {
@@ -1832,7 +1830,6 @@ fn emit_cdc_commit_insns(
         dest_reg: to_u32(record_reg),
         index_name: None,
         affinity_str: None,
-        returning: false,
     });
 
     program.emit_insn(Insn::Insert {

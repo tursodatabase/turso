@@ -2254,7 +2254,6 @@ fn emit_insert_row_into_buffer(
         dest_reg: to_u32(reg_record),
         index_name: None,
         affinity_str: None,
-        returning: false,
     });
     program.emit_insn(Insn::NewRowid {
         cursor: cursors.csr_write,
@@ -3569,7 +3568,6 @@ fn emit_function_step(
                         dest_reg: to_u32(state.registers + 2),
                         index_name: None,
                         affinity_str: None,
-                        returning: false,
                     });
                     program.emit_insn(Insn::IdxInsert {
                         cursor_id: state.cursor,

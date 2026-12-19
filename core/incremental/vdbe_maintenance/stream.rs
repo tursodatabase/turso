@@ -57,7 +57,6 @@ impl EphemeralDelta {
             dest_reg: to_u32(record_reg),
             index_name: None,
             affinity_str: None,
-            returning: false,
         });
         let rowid_reg = program.alloc_register();
         program.emit_insn(Insn::NewRowid {

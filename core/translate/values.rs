@@ -318,7 +318,6 @@ fn emit_values_to_index(
             affinity_str: affinity_str
                 .as_ref()
                 .map(|s| CompactString::from(s.as_str())),
-            returning: false,
         });
         program.emit_insn(Insn::IdxInsert {
             cursor_id: *cursor_id,
@@ -351,7 +350,6 @@ fn emit_values_to_table(
         dest_reg: to_u32(record_reg),
         index_name: Some(table.name.compact_key()),
         affinity_str: None,
-        returning: false,
     });
     program.emit_insn(Insn::NewRowid {
         cursor: *cursor_id,

@@ -1181,7 +1181,6 @@ pub(super) fn emit_upsert(
                 dest_reg: to_u32(rec),
                 index_name: Some(idx_meta.name.as_str().into()),
                 affinity_str: None,
-                returning: false,
             });
 
             if idx_meta.unique {

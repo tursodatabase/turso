@@ -162,7 +162,6 @@ pub(super) fn emit_terminal_delta(
         dest_reg: to_u32(expected_record_reg),
         index_name: None,
         affinity_str: None,
-        returning: false,
     });
     program.emit_insn(Insn::RowData {
         cursor_id: view_cursor_id,
@@ -224,7 +223,6 @@ pub(super) fn emit_terminal_delta(
         dest_reg: to_u32(record_reg),
         index_name: None,
         affinity_str: None,
-        returning: false,
     });
     program.emit_insn(Insn::Insert {
         cursor: view_cursor_id,

@@ -122,7 +122,6 @@ fn append_union_all_branch(
         dest_reg: to_u32(record_start + 1),
         index_name: None,
         affinity_str: None,
-        returning: false,
     });
     // The planner publishes a binding's rowid only when every branch has it.
     for (binding, output_column) in output.binding_rowid_columns.iter().enumerate() {
@@ -480,7 +479,6 @@ fn emit_deduplicating_set_op(
             dest_reg: to_u32(c_index_record_reg),
             index_name: Some(state_index.name.as_str().into()),
             affinity_str: None,
-            returning: false,
         });
         program.emit_insn(Insn::IdxInsert {
             cursor_id: state_index_cursor_id,
@@ -672,7 +670,6 @@ fn emit_deduplicating_set_op(
                 dest_reg: to_u32(c_index_record_reg),
                 index_name: Some(state_index.name.as_str().into()),
                 affinity_str: None,
-                returning: false,
             });
             program.emit_insn(Insn::IdxInsert {
                 cursor_id: state_index_cursor_id,
@@ -694,7 +691,6 @@ fn emit_deduplicating_set_op(
             dest_reg: to_u32(c_state_record_reg),
             index_name: None,
             affinity_str: None,
-            returning: false,
         });
         program.emit_insn(Insn::Insert {
             cursor: state_cursor_id,
@@ -819,7 +815,6 @@ fn emit_deduplicating_set_op(
             dest_reg: to_u32(a_state_record_reg),
             index_name: None,
             affinity_str: None,
-            returning: false,
         });
         program.emit_insn(Insn::Insert {
             cursor: append_cursor_id,
@@ -834,7 +829,6 @@ fn emit_deduplicating_set_op(
             dest_reg: to_u32(a_index_record_reg),
             index_name: Some(append_index.name.as_str().into()),
             affinity_str: None,
-            returning: false,
         });
         program.emit_insn(Insn::IdxInsert {
             cursor_id: append_index_cursor_id,
@@ -915,7 +909,6 @@ fn emit_deduplicating_set_op(
             dest_reg: to_u32(a_state_record_reg),
             index_name: None,
             affinity_str: None,
-            returning: false,
         });
         program.emit_insn(Insn::Insert {
             cursor: append_cursor_id,
@@ -1003,7 +996,6 @@ fn emit_deduplicating_set_op(
                 dest_reg: to_u32(akey_start + 1),
                 index_name: None,
                 affinity_str: None,
-                returning: false,
             });
             program.emit_insn(Insn::Gosub {
                 target_pc: append_merge_label

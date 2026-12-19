@@ -1367,9 +1367,15 @@ pub enum Insn {
         /// One affinity character for each column. Most tables have few
         /// columns, so the string is kept inline.
         affinity_str: Option<CompactString>,
-        /// True when this record is one buffered `RETURNING` row, so its size
-        /// counts toward the returning byte limit before the record allocates.
-        returning: bool,
+    },
+
+    /// Make the record of one buffered `RETURNING` row. Its own variant, not a
+    /// flag of [`Self::MakeRecord`], keeps `Insn` at 64 bytes: the flag would
+    /// not fit in the largest variant.
+    MakeReturningRecord {
+        start_reg: u32, // P1
+        count: u32,     // P2
+        dest_reg: u32,  // P3
     },
 
     /// Halt the program.
@@ -2764,6 +2770,7 @@ impl InsnVariants {
             InsnVariants::ArrayConcat => execute::op_array_concat,
             InsnVariants::ArraySetElement => execute::op_array_set_element,
             InsnVariants::MakeRecord => execute::op_make_record,
+            InsnVariants::MakeReturningRecord => execute::op_make_record,
             InsnVariants::ResultRow => execute::op_result_row,
             InsnVariants::Next => execute::op_next,
             InsnVariants::Prev => execute::op_prev,

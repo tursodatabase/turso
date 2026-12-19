@@ -315,7 +315,6 @@ fn emit_rewrite_of_every_row(
             dest_reg: to_u32(record),
             index_name: None,
             affinity_str: None,
-            returning: false,
         });
 
         // In MVCC mode, we need to delete before insert to properly
@@ -423,7 +422,6 @@ fn emit_rename_autoincrement_backing_table_entry(
             dest_reg: to_u32(record_reg),
             index_name: None,
             affinity_str: None,
-            returning: false,
         });
 
         // MVCC: end the old version before writing the new one
@@ -527,7 +525,6 @@ fn emit_rename_sqlite_sequence_entry(
             dest_reg: to_u32(record_reg),
             index_name: None,
             affinity_str: Some(affinity_str.clone()),
-            returning: false,
         });
 
         // In MVCC mode, we need to delete before insert to properly

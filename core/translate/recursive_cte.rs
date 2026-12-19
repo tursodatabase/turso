@@ -115,7 +115,6 @@ pub(super) fn emit_recursive_cte(
                 dest_reg: to_u32(input_record_reg),
                 index_name: None,
                 affinity_str: None,
-                returning: false,
             });
             result_row_regs
         }

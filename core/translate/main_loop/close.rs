@@ -1165,7 +1165,6 @@ pub(super) fn emit_autoindex(
         dest_reg: to_u32(record_reg),
         index_name: Some(index.name.as_str().into()),
         affinity_str: affinity_str.map(|s| CompactString::from(s.as_str())),
-        returning: false,
     });
     // Skip bloom filter for non-binary collations since it uses binary hashing.
     // Also skip it when any seek key component comes from a NULL-matching `IS`:

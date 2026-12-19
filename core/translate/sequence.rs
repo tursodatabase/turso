@@ -978,7 +978,6 @@ fn emit_sqlite_sequence_row_write_of_table(
         dest_reg: to_u32(record_reg),
         index_name: None,
         affinity_str: None,
-        returning: false,
     });
     let rowid_reg = program.alloc_register();
     program.emit_insn(Insn::NewRowid {
@@ -1036,7 +1035,6 @@ pub(super) fn emit_backing_table_row_insert(
         dest_reg: to_u32(record_reg),
         index_name: None,
         affinity_str: None,
-        returning: false,
     });
     program.emit_insn(Insn::Insert {
         cursor: cursor_id,

@@ -2066,7 +2066,7 @@ mod tests {
         let nul_after_limit = Value::from_slice(&[b'a', b'a', 0, b'b']).unwrap();
         let result = exec_printf_values_with_limit(&format, &[&nul_after_limit], 2).unwrap();
         assert_eq!(result, Value::build_text("aa"));
-        let too_long = Value::from_slice(&[b'a', b'a', b'a']).unwrap();
+        let too_long = Value::from_slice(b"aaa").unwrap();
         let result = exec_printf_values_with_limit(&format, &[&too_long], 2);
         assert!(matches!(result, Err(crate::LimboError::TooBig)));
     }

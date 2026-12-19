@@ -580,7 +580,6 @@ impl EmitOrderBy {
                 dest_reg: to_u32(*reg_sorter_data),
                 index_name: None,
                 affinity_str: None,
-                returning: false,
             });
             program.emit_insn(Insn::IdxInsert {
                 cursor_id: *sort_cursor,
@@ -640,7 +639,6 @@ pub(super) fn sorter_insert(
         dest_reg: to_u32(record_reg),
         index_name: None,
         affinity_str: None,
-        returning: false,
     });
     program.emit_insn(Insn::SorterInsert {
         cursor_id,

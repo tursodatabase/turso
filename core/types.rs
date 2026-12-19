@@ -2047,16 +2047,7 @@ mod immutable_record {
             Self::from_values(registers.into_iter().map(|x| x.get_value()), len)
         }
 
-        /// Like [Self::from_registers], but serializes into `buf`; see [Self::build].
-        #[inline]
-        pub(crate) fn build_from_registers<'a, I: Iterator<Item = &'a Register> + Clone>(
-            registers: impl IntoIterator<Item = &'a Register, IntoIter = I>,
-            buf: RecordBuf,
-        ) -> Result<Self> {
-            Self::build(registers.into_iter().map(|x| x.get_value()), buf)
-        }
-
-        /// [Self::build_from_registers] with an explicit maximum record size.
+        /// [Self::build] for registers, with an explicit maximum record size.
         #[inline]
         pub(crate) fn build_from_registers_with_limit<
             'a,
