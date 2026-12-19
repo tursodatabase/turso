@@ -1,6 +1,7 @@
 //! A type name written as text, such as the second argument of
 //! `pg_input_is_valid`, read with PostgreSQL's grammar.
 
+use crate::pg_query;
 use crate::ParseError;
 use pg_query::protobuf::{a_const, node::Node, Token, TypeName};
 use turso_pg_catalog::errcodes::ERRCODE_SYNTAX_ERROR;
