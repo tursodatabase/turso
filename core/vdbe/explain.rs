@@ -26,7 +26,7 @@ pub const EXPLAIN_QUERY_PLAN_JSON_COLUMNS: [&str; 1] = ["plan_json"];
 pub(crate) const EXPLAIN_QUERY_PLAN_JSON_COLUMNS_TYPE: [&str; 1] = ["TEXT"];
 
 #[derive(Debug, Clone, Default)]
-pub struct ExplainInfo {
+pub(crate) struct ExplainInfo {
     /// The notes that only EXPLAIN and EXPLAIN QUERY PLAN make. None in the
     /// programs of other statements, which thus keep 8 bytes and not 48.
     notes: Option<Box<ExplainNotes>>,

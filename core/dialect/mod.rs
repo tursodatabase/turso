@@ -32,10 +32,10 @@ pub use catalog::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, Catalog, CatalogApply,
     CatalogCmd, CmdContext, CmdOrigin, CreateFunction, CreateIndex, CreateMaterializedView,
     CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView,
-    CreateVirtualTable, Dependent, DependentObject, DropColumn, DropFunction, DropIndex,
-    DropSchema, DropSequence, DropTable, DropTrigger, DropType, DropView, EnumLabelChange,
-    GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable,
-    RewrittenTrigger, RewrittenView, TableText, TempTriggerOfRenamedTable,
+    CreateVirtualTable, Dependent, DependentObject, DomainDefinition, DropColumn, DropFunction,
+    DropIndex, DropSchema, DropSequence, DropTable, DropTrigger, DropType, DropView,
+    EnumLabelChange, GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn,
+    RenameTable, RewrittenTrigger, RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
 pub use checks::DialectChecks;
 pub use typing::{DialectTyping, FunctionInfo, Untyped, Volatility};
@@ -176,7 +176,7 @@ impl StatementTimes {
 /// of its identity columns, as in `/* turso_identity 0:always 2:default */ `.
 // FIXME: temporary. Remove the marker once the real PostgreSQL catalog is
 // adopted (pedrocarlo is working on it) and stores the identity kind itself.
-pub const IDENTITY_TABLE_SQL_MARKER: &str = "/* turso_identity";
+const IDENTITY_TABLE_SQL_MARKER: &str = "/* turso_identity";
 
 impl dyn Dialect {
     /// The schema a database of this dialect has before its objects are
@@ -1359,8 +1359,11 @@ pub enum UnchangedChildKeyCheck {
 /// value of the parent key column that it references, from the types of the
 /// two columns. The schema calls it when it resolves a foreign key, for two
 /// columns of STRICT tables whose declared types differ.
-pub type ForeignKeyComparisonLookup =
-    fn(child: &KeyColumnTypes, parent: &KeyColumnTypes) -> ForeignKeyComparison;
+pub type ForeignKeyComparisonLookup = fn(
+    schema: &crate::schema::Schema,
+    child: &KeyColumnTypes,
+    parent: &KeyColumnTypes,
+) -> ForeignKeyComparison;
 
 /// The types of a key column of a foreign key (see [column_type_refs]).
 #[derive(Debug)]

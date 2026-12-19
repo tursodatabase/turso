@@ -9,10 +9,10 @@ use crate::translate::subquery::emit_non_from_clause_subquery;
 use compact_str::CompactString;
 
 /// Represents final step of Loop emission
-pub struct CloseLoop;
+pub(crate) struct CloseLoop;
 
 impl CloseLoop {
-    pub fn emit<'a>(
+    pub(in crate::translate) fn emit<'a>(
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx<'a>,
         tables: &TableReferences,
@@ -566,7 +566,7 @@ fn emit_unmatched_right_rows(
 ///
 /// The main loop and the unmatched-row pass of a RIGHT or FULL JOIN both use
 /// this. A hash join advances its reads in [HashProbeCloseEmitter] instead.
-pub(super) fn emit_table_read_advance(
+fn emit_table_read_advance(
     program: &mut ProgramBuilder,
     t_ctx: &TranslateCtx,
     table: &JoinedTable,

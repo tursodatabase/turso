@@ -34,37 +34,37 @@ const PRODUCT_LIST: &[&str] = &[
     "accessories",
 ];
 
-pub const INTEGRITY_FIXTURE_MISSING_INDEX_ENTRY_REL_PATH: &str =
+const INTEGRITY_FIXTURE_MISSING_INDEX_ENTRY_REL_PATH: &str =
     "database/integrity_missing_index_entry.db";
-pub const INTEGRITY_FIXTURE_MISSING_EXPRESSION_INDEX_ENTRY_REL_PATH: &str =
+const INTEGRITY_FIXTURE_MISSING_EXPRESSION_INDEX_ENTRY_REL_PATH: &str =
     "database/integrity_missing_expression_index_entry.db";
-pub const INTEGRITY_FIXTURE_MISSING_PARTIAL_INDEX_ENTRY_REL_PATH: &str =
+const INTEGRITY_FIXTURE_MISSING_PARTIAL_INDEX_ENTRY_REL_PATH: &str =
     "database/integrity_missing_partial_index_entry.db";
-pub const INTEGRITY_FIXTURE_CHECK_CONSTRAINT_VIOLATION_REL_PATH: &str =
+const INTEGRITY_FIXTURE_CHECK_CONSTRAINT_VIOLATION_REL_PATH: &str =
     "database/integrity_check_constraint_violation.db";
-pub const INTEGRITY_FIXTURE_CHECK_CONSTRAINT_VIOLATION_QUICK_REL_PATH: &str =
+const INTEGRITY_FIXTURE_CHECK_CONSTRAINT_VIOLATION_QUICK_REL_PATH: &str =
     "database/integrity_check_constraint_violation_quick.db";
-pub const INTEGRITY_FIXTURE_NOT_NULL_VIOLATION_REL_PATH: &str =
+const INTEGRITY_FIXTURE_NOT_NULL_VIOLATION_REL_PATH: &str =
     "database/integrity_not_null_violation.db";
-pub const INTEGRITY_FIXTURE_NON_UNIQUE_INDEX_ENTRY_REL_PATH: &str =
+const INTEGRITY_FIXTURE_NON_UNIQUE_INDEX_ENTRY_REL_PATH: &str =
     "database/integrity_non_unique_index_entry.db";
-pub const INTEGRITY_FIXTURE_MISSING_UNIQUE_INDEX_ENTRY_REL_PATH: &str =
+const INTEGRITY_FIXTURE_MISSING_UNIQUE_INDEX_ENTRY_REL_PATH: &str =
     "database/integrity_missing_unique_index_entry.db";
-pub const INTEGRITY_FIXTURE_FREELIST_COUNT_MISMATCH_REL_PATH: &str =
+const INTEGRITY_FIXTURE_FREELIST_COUNT_MISMATCH_REL_PATH: &str =
     "database/integrity_freelist_count_mismatch.db";
-pub const INTEGRITY_FIXTURE_FREELIST_TRUNK_CORRUPT_REL_PATH: &str =
+const INTEGRITY_FIXTURE_FREELIST_TRUNK_CORRUPT_REL_PATH: &str =
     "database/integrity_freelist_trunk_corrupt.db";
-pub const INTEGRITY_FIXTURE_OVERFLOW_LIST_LENGTH_MISMATCH_REL_PATH: &str =
+const INTEGRITY_FIXTURE_OVERFLOW_LIST_LENGTH_MISMATCH_REL_PATH: &str =
     "database/integrity_overflow_list_length_mismatch.db";
-pub const INTEGRITY_FIXTURE_GENCOL_NOT_NULL_VIOLATION_REL_PATH: &str =
+const INTEGRITY_FIXTURE_GENCOL_NOT_NULL_VIOLATION_REL_PATH: &str =
     "database/integrity_gencol_not_null_violation.db";
-pub const INTEGRITY_FIXTURE_STRICT_TYPE_VIOLATION_REL_PATH: &str =
+const INTEGRITY_FIXTURE_STRICT_TYPE_VIOLATION_REL_PATH: &str =
     "database/integrity_strict_type_violation.db";
-pub const INTEGRITY_FIXTURE_STRICT_GENCOL_TYPE_VIOLATION_REL_PATH: &str =
+const INTEGRITY_FIXTURE_STRICT_GENCOL_TYPE_VIOLATION_REL_PATH: &str =
     "database/integrity_strict_gencol_type_violation.db";
-pub const INTEGRITY_FIXTURE_STRICT_NOT_NULL_VIOLATION_REL_PATH: &str =
+const INTEGRITY_FIXTURE_STRICT_NOT_NULL_VIOLATION_REL_PATH: &str =
     "database/integrity_strict_not_null_violation.db";
-pub const INTEGRITY_FIXTURE_STRICT_REAL_INTEGER_SERIAL_REL_PATH: &str =
+const INTEGRITY_FIXTURE_STRICT_REAL_INTEGER_SERIAL_REL_PATH: &str =
     "database/integrity_strict_real_integer_serial.db";
 
 pub const INTEGRITY_FIXTURE_RELATIVE_PATHS: &[&str] = &[
@@ -88,32 +88,32 @@ pub const INTEGRITY_FIXTURE_RELATIVE_PATHS: &[&str] = &[
 
 /// A fake user record
 #[derive(Debug, Dummy)]
-pub struct User {
+struct User {
     #[dummy(faker = "FirstName()")]
-    pub first_name: String,
+    first_name: String,
     #[dummy(faker = "LastName()")]
-    pub last_name: String,
+    last_name: String,
     #[dummy(faker = "SafeEmail()")]
-    pub email: String,
+    email: String,
     #[dummy(faker = "PhoneNumber()")]
-    pub phone_number: String,
+    phone_number: String,
     #[dummy(faker = "StreetName()")]
-    pub address: String,
+    address: String,
     #[dummy(faker = "CityName()")]
-    pub city: String,
+    city: String,
     #[dummy(faker = "StateAbbr()")]
-    pub state: String,
+    state: String,
     #[dummy(faker = "ZipCode()")]
-    pub zipcode: String,
+    zipcode: String,
     #[dummy(faker = "1..=100")]
-    pub age: i64,
+    age: i64,
 }
 
 /// A product record
 #[derive(Debug)]
-pub struct Product {
-    pub name: String,
-    pub price: f64,
+struct Product {
+    name: String,
+    price: f64,
 }
 
 impl Product {
@@ -1592,9 +1592,9 @@ async fn insert_products(
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DefaultDatabaseNeeds {
     /// Need the default database with INTEGER PRIMARY KEY (rowid alias)
-    pub default: bool,
+    default: bool,
     /// Need the default database with INT PRIMARY KEY (no rowid alias)
-    pub no_rowid_alias: bool,
+    no_rowid_alias: bool,
 }
 
 impl DefaultDatabaseNeeds {

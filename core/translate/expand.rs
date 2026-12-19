@@ -2758,7 +2758,7 @@ fn expand_table_star(
 /// Appends the columns of `<table_name>.*` to `out_columns`, as
 /// [expand_table_star] does, and returns false when no table of the query
 /// has that name.
-pub(crate) fn append_table_star(
+pub(super) fn append_table_star(
     rules: &dyn crate::schema::ident::IdentRules,
     table_references: &mut TableReferences,
     out_columns: &mut Vec<ResultColumn>,
@@ -2954,7 +2954,7 @@ fn resolve_star_column(
 ///
 /// A later USING clause and a later RIGHT or FULL JOIN are both required.
 /// They can belong to different joins.
-pub fn star_column_uses_merged_value<'a>(
+pub(crate) fn star_column_uses_merged_value<'a>(
     rules: &dyn crate::schema::ident::IdentRules,
     later_joins: impl Iterator<Item = &'a JoinInfo>,
     column_name: &str,

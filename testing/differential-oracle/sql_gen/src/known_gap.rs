@@ -389,7 +389,7 @@ impl KnownGap {
     }
 
     /// Whether the gap shows only when Turso runs in MVCC mode.
-    pub fn needs_mvcc(self) -> bool {
+    fn needs_mvcc(self) -> bool {
         match self {
             KnownGap::MvccAssignsOtherRowids => true,
             KnownGap::FailedStatementKeepsDeferredViolations

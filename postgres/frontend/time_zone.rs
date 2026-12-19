@@ -18,7 +18,7 @@ pub(crate) fn session_zone(connection: Option<&Connection>) -> Arc<FoundZone> {
         .map_or_else(default_zone, PgSessionState::time_zone)
 }
 
-pub(crate) fn default_zone() -> Arc<FoundZone> {
+fn default_zone() -> Arc<FoundZone> {
     static DEFAULT: std::sync::OnceLock<Arc<FoundZone>> = std::sync::OnceLock::new();
     DEFAULT
         .get_or_init(|| {

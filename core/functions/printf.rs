@@ -1053,7 +1053,7 @@ pub fn exec_printf_values(format: &Value, args: &[&Value]) -> crate::Result<Valu
 }
 
 /// Append `value` as `printf('%.<precision>g', value)` writes it.
-pub(crate) fn push_general_format(output: &mut String, value: &Value, precision: usize) {
+pub(super) fn push_general_format(output: &mut String, value: &Value, precision: usize) {
     let spec = FormatSpec {
         flags: FormatFlags::default(),
         width: None,

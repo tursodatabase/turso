@@ -29,7 +29,7 @@ use super::{
 /// - result row (or if a subquery, yields to the parent query)
 /// - limit
 #[expect(clippy::too_many_arguments)]
-pub fn emit_select_result(
+pub(super) fn emit_select_result(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     plan: &SelectPlan,
@@ -155,7 +155,7 @@ pub fn emit_select_result(
 /// - `start_reg`: First register containing column values
 /// - `num_columns`: Number of columns to emit
 /// - `destination`: Where to send the columns (ResultRow, EphemeralIndex, etc.)
-pub fn emit_columns_to_destination(
+pub(super) fn emit_columns_to_destination(
     program: &mut ProgramBuilder,
     destination: &QueryDestination,
     start_reg: usize,
@@ -536,7 +536,7 @@ pub fn emit_columns_to_destination(
 /// Emits the bytecode for:
 /// - result row (or if a subquery, yields to the parent query)
 /// - limit
-pub fn emit_result_row_and_limit(
+pub(super) fn emit_result_row_and_limit(
     program: &mut ProgramBuilder,
     plan: &SelectPlan,
     result_columns_start_reg: usize,
@@ -564,7 +564,11 @@ pub fn emit_result_row_and_limit(
     Ok(())
 }
 
-pub fn emit_offset(program: &mut ProgramBuilder, jump_to: BranchOffset, reg_offset: Option<usize>) {
+pub(super) fn emit_offset(
+    program: &mut ProgramBuilder,
+    jump_to: BranchOffset,
+    reg_offset: Option<usize>,
+) {
     let Some(reg_offset) = &reg_offset else {
         return;
     };
@@ -579,7 +583,7 @@ pub fn emit_offset(program: &mut ProgramBuilder, jump_to: BranchOffset, reg_offs
 /// blobs, and ResultRow writes them as text with the OUTPUT of the element type. A column that is not
 /// an array has None. The SELECTs of a compound query give one type to each column together, so a
 /// column is an array when any of them says so, as a NULL in one of them does not.
-pub(crate) fn array_decode_for_results(
+pub(super) fn array_decode_for_results(
     branches: &[&[ResultSetColumn]],
     table_references: &TableReferences,
     resolver: &Resolver,

@@ -244,7 +244,7 @@ pub(super) fn plan_delete(
 ///
 /// The DELETE needs no privilege on the table and no row-level security
 /// policy limits it, because the rows go away with the table.
-pub fn emit_delete_of_dropped_table(
+pub(super) fn emit_delete_of_dropped_table(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     connection: &Arc<crate::Connection>,

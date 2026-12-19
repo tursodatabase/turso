@@ -213,7 +213,7 @@ impl RoleCatalog {
 
     /// `role` and every role whose privileges it has without `SET ROLE`:
     /// the roles it reaches through memberships that inherit privileges.
-    pub(crate) fn roles_used_by(&self, role: RoleId) -> Vec<RoleId> {
+    fn roles_used_by(&self, role: RoleId) -> Vec<RoleId> {
         self.memberships
             .reached_from(role, |membership| membership.inherit_option)
     }

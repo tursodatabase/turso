@@ -287,13 +287,13 @@ pub struct UserType {
     pub name: String,
     pub params: Vec<ast::TypeParam>,
     pub base: String,
-    pub encode: Option<Box<ast::Expr>>,
-    pub coerce: Option<Box<ast::Expr>>,
-    pub operators: Vec<ast::TypeOperator>,
+    encode: Option<Box<ast::Expr>>,
+    coerce: Option<Box<ast::Expr>>,
+    operators: Vec<ast::TypeOperator>,
     pub default: Option<Box<ast::Expr>>,
-    pub ordering: Option<TypeOrdering>,
-    pub enum_values: Option<Vec<EnumValue>>,
-    pub enum_identity: Option<u64>,
+    ordering: Option<TypeOrdering>,
+    enum_values: Option<Vec<EnumValue>>,
+    enum_identity: Option<u64>,
 }
 
 impl UserType {
@@ -301,7 +301,7 @@ impl UserType {
     /// id of a label, reads the label back and sorts by the order of `values`.
     /// `identity` tells the type from every other enum type and stays the same
     /// when its labels change.
-    pub fn enumeration(
+    pub(crate) fn enumeration(
         name: &str,
         identity: u64,
         enum_ranks: &crate::type_ordering::EnumRanks,

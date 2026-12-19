@@ -13899,6 +13899,36 @@ mod tests {
         assert_eq!(cmd, again);
     }
 
+    /// The PostgreSQL translator writes -1 as a literal with a sign. A sign
+    /// before such a literal after DEFAULT must be written so that it parses
+    /// again.
+    #[test]
+    fn test_default_of_a_sign_before_a_signed_number_parses_again() {
+        let mut cmd = Parser::new(b"ALTER TABLE t ADD COLUMN n DEFAULT -1")
+            .next()
+            .unwrap()
+            .unwrap();
+        let Cmd::Stmt(Stmt::AlterTable(AlterTable {
+            body: AlterTableBody::AddColumn(definition),
+            ..
+        })) = &mut cmd
+        else {
+            panic!("ALTER TABLE ADD COLUMN parses as such");
+        };
+        let ColumnConstraint::Default(default) = &mut definition.constraints[0].constraint else {
+            panic!("the constraint is the DEFAULT");
+        };
+        **default = Expr::Unary(
+            UnaryOperator::Negative,
+            Box::new(Expr::Literal(Literal::Numeric("-1".to_owned()))),
+        );
+        let written = cmd.to_string();
+        assert!(
+            Parser::new(written.as_bytes()).next().unwrap().is_ok(),
+            "{written}"
+        );
+    }
+
     #[test]
     fn test_create_type_as_enum_round_trips_through_sql() {
         let sql = "CREATE TYPE mood AS ENUM ('sad' = 3, 'ok', 'it''s' = -7)";

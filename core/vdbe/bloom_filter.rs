@@ -48,7 +48,7 @@ impl BloomFilter {
     #[cfg(test)]
     #[inline]
     /// Inserts an i64 value into the bloom filter.
-    pub fn insert_i64(&mut self, value: i64) {
+    fn insert_i64(&mut self, value: i64) {
         self.inner.insert(&value);
         self.count += 1;
     }
@@ -56,7 +56,7 @@ impl BloomFilter {
     #[cfg(test)]
     #[inline]
     /// Checks if an i64 value might be in the bloom filter.
-    pub fn contains_i64(&self, value: i64) -> bool {
+    fn contains_i64(&self, value: i64) -> bool {
         self.inner.contains(&value)
     }
 

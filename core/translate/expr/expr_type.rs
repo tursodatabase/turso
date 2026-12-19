@@ -99,7 +99,7 @@ impl BuiltinType {
     /// The name SQLite gives the type, so that SQLite's NUMERIC, whose values are
     /// integers or reals, isn't mistaken for the custom numeric type. A decimal
     /// written in the statement is a REAL to SQLite.
-    pub(crate) fn sqlite_name(self) -> &'static str {
+    pub(in crate::translate) fn sqlite_name(self) -> &'static str {
         match self {
             Self::Integer | Self::Boolean => "INTEGER",
             Self::Real | Self::Decimal => "REAL",
@@ -132,7 +132,7 @@ impl ExprType {
     /// The OUTPUT of the element type of an array. A condition is a value of
     /// the schema's type for conditions, and a domain has the OUTPUT of its
     /// base type.
-    pub(crate) fn element_output(&self, schema: &Schema) -> Option<TextOutput> {
+    pub(in crate::translate) fn element_output(&self, schema: &Schema) -> Option<TextOutput> {
         let Self::Array { element, .. } = self else {
             return None;
         };
@@ -140,7 +140,7 @@ impl ExprType {
     }
 
     /// The OUTPUT of a value of this type, when the type is not an array.
-    pub(crate) fn output(&self, schema: &Schema) -> Option<TextOutput> {
+    pub(super) fn output(&self, schema: &Schema) -> Option<TextOutput> {
         match self {
             Self::Custom { type_def, .. } => schema.type_output(type_def.stored_name(), true),
             Self::Builtin(BuiltinType::Boolean) => {
@@ -156,7 +156,7 @@ impl ExprType {
 
     /// Whether this is an array whose element type nothing declares, such as
     /// `ARRAY[x]` over a column without a type, or `ARRAY[]`.
-    pub(crate) fn is_array_of_unknown_elements(&self) -> bool {
+    pub(in crate::translate) fn is_array_of_unknown_elements(&self) -> bool {
         matches!(self, Self::Array { element, .. } if element.is_unknown_element())
     }
 
@@ -172,7 +172,7 @@ impl ExprType {
         )
     }
 
-    pub(crate) fn array_dimensions(&self) -> u32 {
+    pub(in crate::translate) fn array_dimensions(&self) -> u32 {
         match self {
             Self::Array { dimensions, .. } => *dimensions,
             _ => 0,
@@ -183,7 +183,7 @@ impl ExprType {
 impl ExprType {
     /// Whether the value is a condition: a comparison, or a value of the
     /// schema's type for conditions.
-    pub(crate) fn is_condition(&self) -> bool {
+    pub(in crate::translate) fn is_condition(&self) -> bool {
         match self {
             Self::Builtin(BuiltinType::Boolean) => true,
             Self::Custom { type_def, .. } => type_def.is_type_of_conditions,
@@ -203,7 +203,7 @@ impl std::fmt::Display for ExprType {
 
 impl ExprType {
     /// The name that the schema stores the type under, which a lookup by name finds again.
-    pub(crate) fn stored_name_text(&self) -> String {
+    fn stored_name_text(&self) -> String {
         struct Stored<'a>(&'a ExprType);
         impl std::fmt::Display for Stored<'_> {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -277,7 +277,7 @@ impl<'a> TypeEnv<'a> {
         Self::Statement { tables, resolver }
     }
 
-    pub(crate) fn over_table(
+    pub(in crate::translate) fn over_table(
         table: &'a BTreeTable,
         schema: &'a Schema,
         syms: &'a SymbolTable,
@@ -313,7 +313,7 @@ impl<'a> TypeEnv<'a> {
     }
 
     /// The function a custom type's operator calls.
-    pub(crate) fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
+    pub(super) fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
         match self {
             Self::Statement { resolver, .. } => resolver.resolve_function(name, arg_count),
             // The schema is read without the connection's dialect. Both
@@ -378,7 +378,7 @@ impl<'a> TypeEnv<'a> {
 /// expression read without a statement, such as an index expression or the body
 /// of a type, is typed by the rules of SQLite: the schema is read without a
 /// dialect.
-pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
+pub(in crate::translate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
     let expr = without_wrappers(expr);
     // A call of an SQL function has the return type of the function. A
     // dialect types a call by the built-in or extension function of that
@@ -579,7 +579,7 @@ pub(crate) fn type_of_for_tests(expr: &ast::Expr, typer: &ExprTyper) -> ExprType
 /// and other expressions aren't tracked. A register or parameter that holds a
 /// decoded column value counts as a column read. Once registers always hold the stored form,
 /// `type_of` is enough and this goes away.
-pub(crate) fn column_custom_type(expr: &ast::Expr, env: &TypeEnv) -> Option<ColumnCustomType> {
+fn column_custom_type(expr: &ast::Expr, env: &TypeEnv) -> Option<ColumnCustomType> {
     match without_wrappers(expr) {
         ast::Expr::Column {
             table,
@@ -619,7 +619,7 @@ fn register_column_type(expr: &ast::Expr, env: &TypeEnv) -> Option<ExprType> {
 
 /// The expression inside parentheses, COLLATE and unary `+`, which give their
 /// operand's value unchanged: `(d)`, `d COLLATE NOCASE` and `+d` are all `d`.
-pub(crate) fn without_wrappers(mut expr: &ast::Expr) -> &ast::Expr {
+pub(in crate::translate) fn without_wrappers(mut expr: &ast::Expr) -> &ast::Expr {
     loop {
         expr = match expr {
             ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => &exprs[0],
@@ -632,7 +632,7 @@ pub(crate) fn without_wrappers(mut expr: &ast::Expr) -> &ast::Expr {
 
 /// The custom type of a column of a table, for a register that holds its
 /// decoded value.
-pub(crate) fn column_custom_type_of(
+pub(in crate::translate) fn column_custom_type_of(
     column: &Column,
     is_strict: bool,
     schema: &Schema,
@@ -646,7 +646,7 @@ pub(crate) fn column_custom_type_of(
 /// The custom type of each column, written the way a CAST names it, e.g.
 /// `numeric(10, 2)`, for registers or parameters that hold the decoded values.
 #[allow(clippy::vec_box)]
-pub(crate) fn column_custom_type_names(
+pub(in crate::translate) fn column_custom_type_names(
     columns: &[Column],
     is_strict: bool,
     schema: &Schema,
@@ -662,13 +662,13 @@ pub(crate) fn column_custom_type_names(
 #[allow(clippy::vec_box)]
 #[derive(Clone)]
 pub(crate) struct ColumnCustomType {
-    pub(crate) type_def: Arc<TypeDef>,
+    pub(super) type_def: Arc<TypeDef>,
     pub(crate) params: Vec<Box<ast::Expr>>,
 }
 
 impl ColumnCustomType {
     /// The type written the way a CAST names it, e.g. `numeric(10, 2)`.
-    pub(crate) fn type_name(&self) -> ast::Type {
+    pub(in crate::translate) fn type_name(&self) -> ast::Type {
         let size = match self.params.as_slice() {
             [] => None,
             [max] => Some(ast::TypeSize::MaxSize(max.clone())),
@@ -718,7 +718,11 @@ fn column_reference_type(
 /// The type of column `column` of a query's result. In a compound SELECT it is
 /// [compound_column_type], and in a recursive CTE the type the first SELECT
 /// gives it, as in PostgreSQL.
-pub(crate) fn query_column_type(plan: &Plan, column: usize, resolver: &Resolver) -> ExprType {
+pub(in crate::translate) fn query_column_type(
+    plan: &Plan,
+    column: usize,
+    resolver: &Resolver,
+) -> ExprType {
     match plan {
         Plan::Select(select) => select_column_type(select, column, resolver),
         Plan::CompoundSelect {
@@ -740,7 +744,7 @@ pub(crate) fn query_column_type(plan: &Plan, column: usize, resolver: &Resolver)
 /// The type of column `column` of a compound SELECT whose SELECTs are `arms`:
 /// the common type of the column in each SELECT. The compound removes
 /// duplicates with the order of this type, and an outer query sees this type.
-pub(crate) fn compound_column_type<'p>(
+fn compound_column_type<'p>(
     arms: impl IntoIterator<Item = &'p SelectPlan>,
     column: usize,
     resolver: &Resolver,
@@ -755,7 +759,7 @@ pub(crate) fn compound_column_type<'p>(
 /// The type of column `column` of one SELECT or VALUES list. The result
 /// columns of a VALUES list only hold its column names, so its type is the
 /// common type of the column in every row.
-pub(crate) fn select_column_type(
+pub(in crate::translate) fn select_column_type(
     select: &SelectPlan,
     column: usize,
     resolver: &Resolver,
@@ -927,7 +931,7 @@ fn custom_cast_target(name: &str, type_name: &ast::Type, schema: &Schema) -> Opt
 
 /// The arguments written after a type name: `10, 2` in `numeric(10, 2)`.
 #[allow(clippy::vec_box)]
-pub(crate) fn written_type_params(type_name: &ast::Type) -> Vec<Box<ast::Expr>> {
+pub(super) fn written_type_params(type_name: &ast::Type) -> Vec<Box<ast::Expr>> {
     match &type_name.size {
         Some(ast::TypeSize::MaxSize(e)) => vec![e.clone()],
         Some(ast::TypeSize::TypeSize(e1, e2)) => vec![e1.clone(), e2.clone()],
@@ -1087,7 +1091,7 @@ pub fn first_and_third_arguments(
 /// exact numbers, such as numeric, mixed with an integer or a decimal is that
 /// type without parameters. A custom type mixed with any other type counts as
 /// the type it is stored as. Any other mix is `Any`.
-pub(crate) fn common_type<'e>(
+pub(super) fn common_type<'e>(
     exprs: impl Iterator<Item = &'e ast::Expr>,
     env: &TypeEnv,
 ) -> ExprType {
@@ -1215,7 +1219,10 @@ fn reads_only_declared_types(expr: &ast::Expr, env: &TypeEnv) -> bool {
 }
 
 /// The source of a value read from `column`.
-pub(crate) fn cast_source_of_column_type(column: &Column, schema: &Schema) -> CastSource {
+pub(in crate::translate) fn cast_source_of_column_type(
+    column: &Column,
+    schema: &Schema,
+) -> CastSource {
     if column.ty_str.is_empty() {
         return CastSource::Unnamed;
     }
@@ -1232,7 +1239,11 @@ pub(crate) fn cast_source_of_column_type(column: &Column, schema: &Schema) -> Ca
 
 /// The source of a value that is the result of `expr`, as a dialect sees it.
 /// A parameter has no type of its own, as a string literal has none.
-pub(crate) fn cast_source_of(expr: &ast::Expr, env: &TypeEnv, schema: &Schema) -> CastSource {
+pub(in crate::translate) fn cast_source_of(
+    expr: &ast::Expr,
+    env: &TypeEnv,
+    schema: &Schema,
+) -> CastSource {
     let ty = type_of(expr, env);
     let is_parameter = matches!(without_wrappers(expr), ast::Expr::Parameter(_));
     if is_parameter && matches!(ty, ExprType::Builtin(BuiltinType::Any)) {
@@ -1248,7 +1259,7 @@ pub(crate) fn cast_source_of(expr: &ast::Expr, env: &TypeEnv, schema: &Schema) -
 }
 
 /// The type of a cast operand as a dialect sees it.
-pub(crate) fn dialect_cast_source(ty: ExprType, schema: &Schema) -> CastSource {
+pub(in crate::translate) fn dialect_cast_source(ty: ExprType, schema: &Schema) -> CastSource {
     let typed = |identity, array_dimensions| {
         CastSource::Typed(
             TypeRef {
@@ -1285,7 +1296,7 @@ pub(crate) fn dialect_cast_source(ty: ExprType, schema: &Schema) -> CastSource {
 }
 
 /// The modifiers that `column` is declared with.
-pub(crate) fn column_modifiers(column: &crate::schema::Column) -> Vec<ast::Expr> {
+pub(in crate::translate) fn column_modifiers(column: &crate::schema::Column) -> Vec<ast::Expr> {
     column
         .ty_params
         .iter()
@@ -1522,7 +1533,7 @@ pub fn is_domain(ty: &ExprType) -> bool {
 /// The type's name with each domain replaced by its base type: `boolean[]`
 /// for an array of a domain over boolean. A condition, such as `1 = 1`, has
 /// the name of the schema's type of conditions when the schema has one.
-pub(crate) fn name_without_domains(ty: ExprType, schema: &Schema) -> String {
+fn name_without_domains(ty: ExprType, schema: &Schema) -> String {
     let scalar = |ty: ExprType| match (without_domain(ty, schema), schema.type_of_conditions()) {
         (ExprType::Builtin(BuiltinType::Boolean), Some(type_def)) => ExprType::Custom {
             type_def: Arc::clone(type_def),
@@ -1543,7 +1554,7 @@ pub(crate) fn name_without_domains(ty: ExprType, schema: &Schema) -> String {
 /// the name that [name_without_domains] gives, and for a record also its
 /// fields, as `record("id" integer, "s" text)`. The name `record` alone does
 /// not say what a record value holds.
-pub(crate) fn argument_type_text(ty: ExprType, schema: &Schema) -> String {
+pub(super) fn argument_type_text(ty: ExprType, schema: &Schema) -> String {
     match ty {
         ExprType::Record { fields } => {
             let fields: Vec<String> = fields

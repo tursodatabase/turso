@@ -459,11 +459,11 @@ fn oid_without_casts(arg: &OperandType) -> Option<i64> {
     if ty.array_dimensions > 0 {
         return None;
     }
-    pg_type_oid(&ty.name).filter(|&oid| pg_type_category(oid) == Some("U"))
+    pg_type_oid(&ty.name).filter(|&oid| pg_type_category(oid) == Some('U'))
 }
 
 /// The registered float type of an operand, as `float4` or `float8`.
-pub(crate) fn registered_float(arg: &OperandType) -> Option<&'static str> {
+fn registered_float(arg: &OperandType) -> Option<&'static str> {
     let OperandType::Registered(ty) = arg else {
         return None;
     };
@@ -479,7 +479,7 @@ pub(crate) fn registered_float(arg: &OperandType) -> Option<&'static str> {
 
 /// The name PostgreSQL gives the type of an operand that is a number the
 /// engine cannot write as text by itself.
-pub(crate) fn registered_number(arg: &OperandType) -> Option<&'static str> {
+fn registered_number(arg: &OperandType) -> Option<&'static str> {
     match registered_float(arg) {
         Some("float4") => Some("real"),
         Some(_) => Some("double precision"),

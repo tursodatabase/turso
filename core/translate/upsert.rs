@@ -154,7 +154,7 @@ fn upsert_index_is_affected(
 }
 
 #[derive(Clone, Debug)]
-pub enum ResolvedUpsertTarget {
+pub(super) enum ResolvedUpsertTarget {
     // ON CONFLICT DO
     CatchAll,
     // ON CONFLICT(pk) DO
@@ -305,7 +305,7 @@ pub(super) fn resolve_upsert_target(
 
 /// A DO UPDATE arm whose SET values and WHERE are bound, as SQLite's Upsert
 /// with its pUpsertSrc.
-pub struct BoundDoUpdate {
+pub(super) struct BoundDoUpdate {
     /// The target, named by the INSERT's alias when it has one, and the
     /// `excluded` row.
     tables: TableReferences,

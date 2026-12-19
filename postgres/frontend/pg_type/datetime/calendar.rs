@@ -42,7 +42,7 @@ pub(super) struct Tm {
     pub(super) yday: i32,
 }
 
-pub(super) fn is_leap(year: i32) -> bool {
+fn is_leap(year: i32) -> bool {
     year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
 }
 

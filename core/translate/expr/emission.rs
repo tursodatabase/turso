@@ -223,9 +223,9 @@ pub fn process_returning_clause(
 /// and a scan-back loop after the DML loop yields them to the caller.
 pub struct ReturningBufferCtx {
     /// Cursor ID of the ephemeral table to buffer results into
-    pub cursor_id: usize,
+    cursor_id: usize,
     /// Number of RETURNING columns (used for scan-back)
-    pub num_columns: usize,
+    num_columns: usize,
 }
 
 impl ReturningBufferCtx {

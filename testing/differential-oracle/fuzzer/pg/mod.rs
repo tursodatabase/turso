@@ -23,9 +23,9 @@
 //! database. There is no shrinker in PostgreSQL mode: reduce the history by
 //! hand.
 
-pub mod engine;
-pub mod introspect;
-pub mod oracle;
+mod engine;
+mod introspect;
+mod oracle;
 pub mod runner;
 
 pub use engine::{Engine, Outcome, PostgresEngine, Row, StepResult, TursoEngine, TxState};

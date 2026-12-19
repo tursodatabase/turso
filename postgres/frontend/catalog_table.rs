@@ -87,7 +87,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 11]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 12]> = LazyLock::new(|| {
     [
         // CREATE SCHEMA and DROP SCHEMA write it, and the schema loader
         // reads it.
@@ -97,6 +97,7 @@ static CATALOG_TABLES: LazyLock<[Catalog; 11]> = LazyLock::new(|| {
         Catalog::of::<PgDescription>(),
         // CREATE TYPE ... AS ENUM and DROP TYPE write it.
         Catalog::of::<PgEnum>(),
+        Catalog::of::<PgType>(),
         // No statement writes it yet. pg_dump compares the ACL of an object
         // with its row here.
         Catalog::of::<PgInitPrivs>(),
@@ -169,6 +170,16 @@ pub(crate) fn overlay_columns(name: &str) -> Option<Vec<Column>> {
         .iter()
         .find(|catalog| catalog.name() == name)?;
     Some(catalog.table.columns().to_vec())
+}
+
+/// The stored table uses int4 for regproc. The generated column types
+/// distinguish procedure references from ordinary integers for output.
+pub(crate) fn is_type_procedure(table: &str, column: &str) -> bool {
+    table == PgType::NAME
+        && catalog::<PgType>()
+            .table
+            .get_column(column)
+            .is_some_and(|(index, _)| PgType::COLUMN_TYPES[index] == "regproc")
 }
 
 /// Whether `name` is the name of a catalog of [`CATALOG_TABLES`].
@@ -572,9 +583,6 @@ impl BuiltinReader {
 /// FIXME(registered-types): The generator writes the SQL of a catalog in
 /// the syntax of the engine, as the engine stores the SQL of an internal
 /// table, so the internal dialect of the PostgreSQL dialect parses it.
-/// Each column has a type of PostgreSQL that the frontend registers, but
-/// not always the type of the column in PostgreSQL: a `regproc` is an
-/// `int4`.
 /// Once each column has its type, the generator writes PostgreSQL syntax.
 fn parse_catalog_sql(sql: &str) -> ast::Stmt {
     match parse_statement(catalog_dialect().get_internal_dialect().as_ref(), sql) {
@@ -612,7 +620,7 @@ fn column_names(table: &BTreeTable) -> Vec<&str> {
 /// The virtual table of a catalog of [`CATALOG_TABLES`]. It has the columns
 /// of the catalog and the hidden system column `tableoid` after them.
 #[derive(Clone, Copy)]
-pub(crate) struct CatalogVTab(&'static Catalog);
+struct CatalogVTab(&'static Catalog);
 
 impl std::fmt::Debug for CatalogVTab {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -952,7 +960,7 @@ impl RowSink for ValueRow<'_> {
 /// A cursor over the rows of a catalog: first the matching built-in rows
 /// without a tombstone, then the matching stored rows. It reads one row at a
 /// time.
-pub(crate) struct CatalogCursor {
+struct CatalogCursor {
     conn: Arc<Connection>,
     catalog: &'static Catalog,
     /// The built-in rows of the filter that the cursor did not read yet.
@@ -1356,7 +1364,7 @@ mod tests {
             .map(|column| column.ty_str.clone())
             .collect();
         assert_eq!(types, ["oid", "name", "oid", "text"]);
-        assert!(overlay_columns("pg_type").is_none());
+        assert!(overlay_columns("pg_type").is_some());
     }
 
     /// The overlay gives a `"char"` and a vector as the type stores it,

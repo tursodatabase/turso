@@ -96,7 +96,7 @@ impl IntervalOperator {
             .any(|operator| operator.function_name() == name)
     }
 
-    pub(crate) fn function_name(self) -> &'static str {
+    fn function_name(self) -> &'static str {
         use IntervalOperator::*;
         match self {
             IntervalPlus => "interval_pl",

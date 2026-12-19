@@ -13,14 +13,14 @@ use syn::{
 };
 
 /// A single key-value pair from a details block: `"key": expr`
-pub(crate) struct DetailPair {
-    pub key: LitStr,
-    pub value: Expr,
+struct DetailPair {
+    key: LitStr,
+    value: Expr,
 }
 
 /// Parsed details block: `{ "key1": expr1, "key2": expr2 }`
 pub(crate) struct DetailsList {
-    pub pairs: Vec<DetailPair>,
+    pairs: Vec<DetailPair>,
 }
 
 impl DetailsList {
@@ -48,8 +48,8 @@ impl DetailsList {
 /// - `(cond, "msg")`
 /// - `(cond, "msg", { ... })` - Antithesis details
 pub(crate) struct ConditionAssertInput {
-    pub condition: Expr,
-    pub message: Option<LitStr>,
+    pub(crate) condition: Expr,
+    pub(crate) message: Option<LitStr>,
     pub details: Option<DetailsList>,
 }
 
@@ -112,7 +112,7 @@ impl Parse for ConditionAssertInput {
 /// - `("msg")`
 /// - `("msg", { ... })`
 pub(crate) struct MessageAssertInput {
-    pub message: LitStr,
+    pub(crate) message: LitStr,
     pub details: Option<DetailsList>,
 }
 
@@ -145,7 +145,7 @@ impl Parse for MessageAssertInput {
 pub(crate) struct ComparisonAssertInput {
     pub left: Expr,
     pub right: Expr,
-    pub message: Option<LitStr>,
+    pub(crate) message: Option<LitStr>,
     pub details: Option<DetailsList>,
 }
 
@@ -269,7 +269,7 @@ pub(crate) fn details_format_args(msg: &LitStr, details: &Option<DetailsList>) -
 
 /// A named condition: `field_name: condition_expr`
 pub(crate) struct NamedCondition {
-    pub condition: Expr,
+    pub(crate) condition: Expr,
 }
 
 /// Input for boolean guidance assertions: turso_assert_some!, turso_assert_all!
@@ -277,8 +277,8 @@ pub(crate) struct NamedCondition {
 /// - `({field1: cond1, field2: cond2}, "message")`
 /// - `({field1: cond1, field2: cond2}, "message", { ... })`
 pub(crate) struct BooleanGuidanceInput {
-    pub conditions: Vec<NamedCondition>,
-    pub message: LitStr,
+    pub(crate) conditions: Vec<NamedCondition>,
+    pub(crate) message: LitStr,
     pub details: Option<DetailsList>,
 }
 

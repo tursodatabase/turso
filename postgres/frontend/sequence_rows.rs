@@ -106,7 +106,7 @@ fn sequence_type_oid(data_type: Option<&ast::Type>) -> i64 {
         )
     });
     assert!(
-        matches!(data_type.name.as_str(), "smallint" | "integer" | "bigint"),
+        matches!(data_type.name.as_str(), "int2" | "int4" | "int8"),
         "a sequence has one of the three integer types, not {}",
         data_type.name
     );

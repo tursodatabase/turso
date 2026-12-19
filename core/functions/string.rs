@@ -10,7 +10,7 @@ use crate::{LimboError, Result};
 /// `repeat(string, n)` — return `string` concatenated `n` times. Returns NULL
 /// for NULL input or NULL count. `n <= 0` produces an empty string (matches
 /// PG; SQLite's analogue isn't built-in).
-pub fn exec_repeat(input: &Value, count: &Value) -> Result<Value> {
+pub(super) fn exec_repeat(input: &Value, count: &Value) -> Result<Value> {
     let s = match input {
         Value::Null => return Ok(Value::Null),
         Value::Text(t) => t.as_str().to_owned(),
@@ -40,14 +40,14 @@ pub fn exec_repeat(input: &Value, count: &Value) -> Result<Value> {
 /// `lpad(string, length [, fill])` — left-pad `string` with `fill` (default
 /// space) so the result is exactly `length` characters. If `string` already
 /// has `length` or more characters, it is truncated from the right.
-pub fn exec_lpad(input: &Value, length: &Value, fill: Option<&Value>) -> Result<Value> {
+pub(super) fn exec_lpad(input: &Value, length: &Value, fill: Option<&Value>) -> Result<Value> {
     pad(input, length, fill, /* on_left */ true)
 }
 
 /// `rpad(string, length [, fill])` — right-pad `string` with `fill` (default
 /// space) to exactly `length` characters. Same truncation behaviour as
 /// [`exec_lpad`].
-pub fn exec_rpad(input: &Value, length: &Value, fill: Option<&Value>) -> Result<Value> {
+pub(super) fn exec_rpad(input: &Value, length: &Value, fill: Option<&Value>) -> Result<Value> {
     pad(input, length, fill, /* on_left */ false)
 }
 

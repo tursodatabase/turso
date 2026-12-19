@@ -42,7 +42,7 @@ use tracing::{instrument, Level};
 use turso_macros::turso_assert;
 
 #[instrument(skip_all, level = Level::DEBUG)]
-pub fn emit_program_for_delete(
+pub(super) fn emit_program_for_delete(
     connection: &Arc<Connection>,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
@@ -446,7 +446,7 @@ fn emit_clear_btree_delete(
 
 /// Subtracts from the FK counters the violations of the foreign keys of
 /// `child_tbl` that go away with the current row, which is being deleted.
-pub fn emit_fk_child_decrement_on_delete(
+pub(in crate::translate) fn emit_fk_child_decrement_on_delete(
     program: &mut ProgramBuilder,
     child_tbl: &Arc<BTreeTable>,
     child_table_name: &str,
@@ -1173,7 +1173,7 @@ fn delete_firing_statement(
 
 /// Whether a DELETE of a row of `table` fires triggers. The DELETE that DROP
 /// TABLE runs does not fire them.
-pub fn delete_fires_triggers(
+pub(in crate::translate) fn delete_fires_triggers(
     program: &ProgramBuilder,
     resolver: &Resolver,
     namespace: NamespaceRef,
@@ -1199,7 +1199,7 @@ pub fn delete_fires_triggers(
 /// that DELETE still leaves out the index methods. An index method permits one
 /// writer per statement, and the program of a foreign key action of the table
 /// on itself must be that writer.
-pub fn indexes_written_by_delete(
+pub(in crate::translate) fn indexes_written_by_delete(
     program: &ProgramBuilder,
     resolver: &Resolver,
     namespace: NamespaceRef,
@@ -1263,7 +1263,7 @@ fn emit_deleted_row(
 /// decrements. `recheck_after_replace_reg`, when provided, is set to 1 after
 /// the delete.
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn emit_replace_delete(
+pub(in crate::translate) fn emit_replace_delete(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
     connection: &Arc<Connection>,

@@ -1,5 +1,5 @@
-pub mod json;
-pub mod pretty;
+mod json;
+mod pretty;
 
 use crate::runner::{FileResult, RunSummary, TestOutcome, TestResult};
 
@@ -46,7 +46,7 @@ pub fn create_output(format: Format) -> Box<dyn OutputFormat> {
 }
 
 /// Helper to get outcome symbol for display
-pub fn outcome_symbol(outcome: &TestOutcome) -> &'static str {
+fn outcome_symbol(outcome: &TestOutcome) -> &'static str {
     match outcome {
         TestOutcome::Passed => "PASS",
         TestOutcome::Failed { .. } => "FAIL",

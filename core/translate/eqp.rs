@@ -21,11 +21,11 @@ use crate::{
 pub struct EqpTable {
     pub name: String,
     /// `u` in `users AS u`
-    pub alias: Option<String>,
+    alias: Option<String>,
 }
 
 impl EqpTable {
-    pub(crate) fn from_joined(table: &JoinedTable) -> Self {
+    pub(super) fn from_joined(table: &JoinedTable) -> Self {
         let name = table.table.legacy_name();
         Self {
             alias: (name != table.identifier).then(|| table.identifier.to_string()),
@@ -51,8 +51,8 @@ impl EqpTable {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EqpIndex {
     pub name: String,
-    pub covering: bool,
-    pub ephemeral: bool,
+    covering: bool,
+    ephemeral: bool,
 }
 
 /// How a table participates in the final join order (not necessarily how the query is written down).
@@ -69,7 +69,10 @@ pub enum EqpJoin {
 }
 
 impl EqpJoin {
-    pub fn from_join_info(join_info: Option<&JoinInfo>, in_outer_join_order: bool) -> Option<Self> {
+    pub(super) fn from_join_info(
+        join_info: Option<&JoinInfo>,
+        in_outer_join_order: bool,
+    ) -> Option<Self> {
         let info = join_info?;
         if in_outer_join_order && info.keeps_left_rows() {
             return Some(if info.is_full_outer() {
@@ -128,7 +131,7 @@ impl EqpRowSource {
 
 /// How a FROM-clause subquery (or CTE reference) is executed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EqpSubqueryExec {
+pub(super) enum EqpSubqueryExec {
     /// Runs interleaved with the outer query, yielding one row at a time.
     Coroutine,
     /// Fully evaluated into an in-memory table before the outer query runs.
@@ -154,11 +157,11 @@ impl EqpSubqueryExec {
 /// FROM-clause subquery or CTE reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EqpSubquery {
-    pub exec: EqpSubqueryExec,
+    pub(super) exec: EqpSubqueryExec,
     /// Storing the id of the CTE here allows us to link together reads of the same CTE.
-    pub cte_id: Option<usize>,
+    pub(super) cte_id: Option<usize>,
     /// Is this a recursive CTE
-    pub recursive: bool,
+    pub(super) recursive: bool,
 }
 
 /// Which seek shape a SEARCH step uses.
@@ -416,7 +419,7 @@ impl Display for EqpDetail {
 
 /// Build the human-readable key constraints for an index seek,
 /// e.g. `["label=?", "fromId>?"]`.
-pub(crate) fn seek_constraint_parts(index: Option<&Index>, seek_def: &SeekDef) -> Vec<String> {
+pub(super) fn seek_constraint_parts(index: Option<&Index>, seek_def: &SeekDef) -> Vec<String> {
     let mut parts = Vec::new();
     // Equality prefix constraints
     for (i, _constraint) in seek_def.prefix.iter().enumerate() {
@@ -487,7 +490,7 @@ fn eqp_index(index: &Index, covering: bool) -> EqpIndex {
 }
 
 /// Build the [EqpDetail] for a joined table.
-pub(crate) fn eqp_detail_for_table_op(
+pub(super) fn eqp_detail_for_table_op(
     table: &JoinedTable,
     join: Option<EqpJoin>,
     subquery: Option<EqpSubquery>,
@@ -596,7 +599,7 @@ pub(crate) fn eqp_detail_for_table_op(
     }
 }
 
-pub(crate) fn eqp_detail_for_rowid_search(
+pub(super) fn eqp_detail_for_rowid_search(
     table: &JoinedTable,
     join: Option<EqpJoin>,
     subquery: Option<EqpSubquery>,
@@ -616,10 +619,10 @@ pub(crate) fn eqp_detail_for_rowid_search(
 /// A CTE materialized before the main query runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EqpCteMaterialization {
-    pub cte_id: usize,
+    pub(crate) cte_id: usize,
     pub name: String,
     /// Ids of the plan nodes (including nested ones) emitted while materializing this CTE.
-    pub node_ids: Vec<usize>,
+    pub(crate) node_ids: Vec<usize>,
 }
 
 fn json_escape_into(out: &mut String, s: &str) {
@@ -893,7 +896,7 @@ impl EqpDetail {
 }
 
 /// Build the RIGHT-JOIN EQP row and the child row for its unmatched-row scan.
-pub(crate) fn eqp_details_for_right_join(table: &JoinedTable) -> (EqpDetail, EqpDetail) {
+pub(super) fn eqp_details_for_right_join(table: &JoinedTable) -> (EqpDetail, EqpDetail) {
     let eqp_table = EqpTable::from_joined(table);
     // The shared EQP formatter reads `JoinedTable::op`, so format a copy that
     // has the unmatched-row operation.
@@ -927,7 +930,7 @@ pub(crate) fn eqp_details_for_right_join(table: &JoinedTable) -> (EqpDetail, Eqp
 /// }
 /// ```
 /// `parent` refers to another node's `id`; `null` marks a root node.
-pub fn program_plan_json(program: &Program) -> String {
+pub(crate) fn program_plan_json(program: &Program) -> String {
     let mut out = String::with_capacity(1024);
     let mut top = JsonBuilder::new(&mut out);
     top.num("version", 1);

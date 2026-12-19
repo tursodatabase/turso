@@ -39,7 +39,7 @@ use crate::schema_init::TableInit;
 use crate::schema_state::{change_schema_state, emit_catalog_apply};
 
 /// The table that stores the memberships that `GRANT role TO role` makes.
-pub(crate) const AUTH_MEMBERS_TABLE_NAME: &str = "__turso_internal_auth_members";
+const AUTH_MEMBERS_TABLE_NAME: &str = "__turso_internal_auth_members";
 
 /// Creates [`AUTH_MEMBERS_TABLE_NAME`]. The rowid of a row is the id of its
 /// membership.
@@ -144,7 +144,7 @@ impl Memberships {
     }
 
     /// The membership of `member` in `role`, if it is one.
-    pub(crate) fn get(&self, role: RoleId, member: RoleId) -> Option<&Membership> {
+    fn get(&self, role: RoleId, member: RoleId) -> Option<&Membership> {
         self.by_id
             .values()
             .find(|membership| membership.role == role && membership.member == member)

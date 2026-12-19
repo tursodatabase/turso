@@ -530,7 +530,7 @@ impl Ord for EvalAt {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SubqueryEvalPhase {
+pub(super) enum SubqueryEvalPhase {
     BeforeLoop,
     Loop(usize),
     /// Evaluate inside the row body so an unmatched-right scan runs it again.
@@ -542,7 +542,7 @@ pub(crate) enum SubqueryEvalPhase {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum SubqueryOrigin {
+pub(super) enum SubqueryOrigin {
     #[default]
     SelectList,
     SelectWhere,
@@ -602,7 +602,7 @@ pub(super) type CompoundOrderByKey = (
 /// move rather than ~880 B on the stack.
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
-pub enum Plan {
+pub(crate) enum Plan {
     Select(Box<SelectPlan>),
     CompoundSelect {
         left: Vec<(SelectPlan, ast::CompoundOperator)>,
@@ -967,7 +967,7 @@ pub struct JoinOrderMember {
 #[derive(Debug, Clone, PartialEq)]
 
 /// Whether a column is DISTINCT or not.
-pub enum Distinctness {
+pub(crate) enum Distinctness {
     /// The column is not a DISTINCT column.
     NonDistinct,
     /// The column is a DISTINCT column,
@@ -1232,7 +1232,7 @@ pub struct MinMaxDef {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum SimpleAggregate {
+pub(super) enum SimpleAggregate {
     /// `SELECT count(*) FROM <tbl>` — uses the `Insn::Count` opcode directly.
     Count,
     /// `SELECT min(expr) FROM …` or `SELECT max(expr) FROM …` — the optimizer
@@ -1257,7 +1257,7 @@ pub struct SelectPlan {
     /// order by clause
     pub(crate) order_by: Vec<(Box<ast::Expr>, SortOrder, Option<ast::NullsOrder>)>,
     /// all the aggregates collected from the result columns, order by, and (TODO) having clauses
-    pub aggregates: Vec<Aggregate>,
+    pub(crate) aggregates: Vec<Aggregate>,
     /// limit clause
     pub limit: Option<Box<Expr>>,
     /// offset clause
@@ -1445,7 +1445,7 @@ impl DmlSafety {
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
-pub struct DeletePlan {
+pub(crate) struct DeletePlan {
     pub(super) table_references: TableReferences,
     /// the columns inside SELECT ... FROM
     pub(super) result_columns: Vec<ResultSetColumn>,
@@ -1498,13 +1498,13 @@ impl UpdateSetClause {
 /// The SELECT plan that is used for either a) UPDATE...FROM or b) a normal UPDATE where the write set must be prematerialized;
 /// see [crate::translate::plan::DmlSafety].
 #[derive(Debug, Clone)]
-pub(crate) struct WriteSetPlan {
+pub(super) struct WriteSetPlan {
     pub(super) select: SelectPlan,
     pub(super) scratch_table_id: TableInternalId,
 }
 
 #[derive(Debug, Clone)]
-pub struct UpdatePlan {
+pub(crate) struct UpdatePlan {
     /// The table whose rows this UPDATE mutates.
     pub(super) target_table: JoinedTable,
     /// The read-side FROM graph for `UPDATE ... FROM`.
@@ -1629,7 +1629,7 @@ impl JoinType {
 
 /// Join information for a table reference.
 #[derive(Debug, Clone)]
-pub struct JoinInfo {
+pub(crate) struct JoinInfo {
     /// The type of join.
     pub(crate) join_type: JoinType,
     /// The USING clause for the join, if any. NATURAL JOIN is transformed into USING (col1, col2, ...).
@@ -3296,7 +3296,7 @@ pub(crate) struct MultiIndexScanOp {
 /// after the index seek satisfies the indexable part, these residuals filter
 /// the remaining conditions.
 #[derive(Debug, Clone)]
-pub(crate) struct UnionBranchPrePostFilters {
+pub(super) struct UnionBranchPrePostFilters {
     /// Outer-table-only residuals evaluated before the branch's index seek.
     /// These reference only tables from earlier (outer) loops, so they can
     /// short-circuit the entire branch without touching the index.
@@ -4561,7 +4561,7 @@ pub struct IndexMethodQuery {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Aggregate {
     pub(super) order_cursor: Option<usize>,
-    pub func: AggFunc,
+    pub(crate) func: AggFunc,
     pub args: Vec<ast::Expr>,
     pub(crate) original_expr: ast::Expr,
     pub(crate) distinctness: Distinctness,
@@ -4870,7 +4870,7 @@ pub(super) struct NamedWindowBound {
 /// Example: `<mode: RANGE> <start: UNBOUNDED PRECEDING> TO <end: CURRENT ROW>`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
-    pub mode: ast::FrameMode,
+    pub(crate) mode: ast::FrameMode,
     pub start: FrameBound,
     pub end: FrameBound,
     /// The EXCLUDE clause the user wrote, or `None` if they wrote none.

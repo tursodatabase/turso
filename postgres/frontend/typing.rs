@@ -13,7 +13,7 @@ use turso_core::{Numeric, Value};
 use turso_pg_parser::role_keyword::RoleKeyword;
 
 /// The type of `expr`. `expr` has no parentheses, unary plus or COLLATE around it.
-pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
+pub(crate) fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
     match expr {
         ast::Expr::Literal(literal) => literal_type(literal, typer),
         ast::Expr::TypedConst { ty, .. } => registered_type_of(ty.id, typer),
@@ -347,12 +347,12 @@ fn pg_proc_argument_type(arg: &ast::Expr, typer: &ExprTyper) -> Option<ArgType> 
     match argument_without_domain(arg, typer) {
         ExprType::Untyped | ExprType::Null => Some(ArgType::Unknown),
         ExprType::Custom { type_def, .. } => {
-            crate::catalog::registered_type_oid(type_def.stored_name()).map(ArgType::Known)
+            crate::catalog::builtin_type_oid(type_def.stored_name()).map(ArgType::Known)
         }
         ExprType::Array { element, .. } => match element.as_ref() {
             ExprType::Custom { type_def, .. } => {
-                let element = crate::catalog::registered_type_oid(type_def.stored_name())?;
-                let array = crate::pg_type::built_in_type(element)?.array_oid;
+                let element = crate::catalog::builtin_type_oid(type_def.stored_name())?;
+                let array = i64::from(crate::pg_type::built_in_type(element)?.catalog().typarray);
                 (array != 0).then_some(ArgType::Known(array))
             }
             _ => None,

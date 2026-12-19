@@ -366,7 +366,7 @@ fn operand_type(expr: &ast::Expr, env: &TypeEnv, null: OperandType) -> OperandTy
 
 /// The types of the bound arguments `args` of a function call, as the dialect
 /// sees them.
-pub(crate) fn argument_types(
+pub(super) fn argument_types(
     args: &[Box<ast::Expr>],
     tables: Option<&TableReferences>,
     resolver: &Resolver<'_>,

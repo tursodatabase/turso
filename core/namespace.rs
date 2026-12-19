@@ -59,7 +59,7 @@ pub struct NamespaceRef {
 }
 
 impl NamespaceRef {
-    pub const fn root_of(database_id: usize) -> Self {
+    pub(crate) const fn root_of(database_id: usize) -> Self {
         Self {
             database_id,
             id: NamespaceId::ROOT,
@@ -69,7 +69,7 @@ impl NamespaceRef {
 
 /// What the mangled names of the objects of a namespace start with,
 /// before the namespace's id and an underscore.
-pub const MANGLED_NAME_PREFIX: &str = "__turso_ns";
+pub(crate) const MANGLED_NAME_PREFIX: &str = "__turso_ns";
 
 /// The name that object `name` of namespace `namespace` is stored under in
 /// the schema rows of its database.
@@ -112,7 +112,7 @@ pub fn has_mangled_prefix(name: &str) -> bool {
 /// Whether the engine stores an object under `name` for its own use or, in
 /// a database that supports namespaces, for a namespace, so that a
 /// user may not name an object so.
-pub fn is_reserved_object_name(supports_namespaces: bool, name: &str) -> bool {
+pub(crate) fn is_reserved_object_name(supports_namespaces: bool, name: &str) -> bool {
     crate::schema::RESERVED_TABLE_PREFIXES
         .iter()
         .any(|prefix| name.starts_with(prefix))
@@ -183,7 +183,7 @@ impl Clone for Qualifiers {
 impl Qualifiers {
     /// These names together with the namespaces of the main database, with
     /// their ids; a database added here under the same name hides one.
-    pub fn with_namespaces<'a>(
+    pub(crate) fn with_namespaces<'a>(
         &self,
         namespaces: impl IntoIterator<Item = (NamespaceId, &'a str)>,
     ) -> Qualifiers {
@@ -208,13 +208,13 @@ impl Qualifiers {
     }
 
     /// The database that namespace `name` refers to. `name` is normalized.
-    pub fn database_id(&self, name: &str) -> Option<usize> {
+    pub(crate) fn database_id(&self, name: &str) -> Option<usize> {
         self.get(name).map(|namespace| namespace.database_id())
     }
 
     /// The namespace that is the whole of database `database_id`: main,
     /// temp or an attached database.
-    pub fn of_database(&self, database_id: usize) -> Option<Qualifier> {
+    pub(crate) fn of_database(&self, database_id: usize) -> Option<Qualifier> {
         match database_id {
             MAIN_DB_ID => Some(Qualifier::database("main", MAIN_DB_ID)),
             TEMP_DB_ID => Some(Qualifier::database("temp", TEMP_DB_ID)),
@@ -229,7 +229,7 @@ impl Qualifiers {
 
     /// The name of namespace `target`: the database's own name for a root,
     /// else the first name added for the namespace.
-    pub fn name_of(&self, target: NamespaceRef) -> Option<String> {
+    pub(crate) fn name_of(&self, target: NamespaceRef) -> Option<String> {
         if target.id.is_root() {
             return self
                 .of_database(target.database_id)
@@ -248,7 +248,7 @@ impl Qualifiers {
 
     /// The namespaces of the attached databases: the databases other than
     /// main and temp, ordered by database.
-    pub fn attached_databases(&self) -> Vec<Qualifier> {
+    pub(crate) fn attached_databases(&self) -> Vec<Qualifier> {
         let mut namespaces: Vec<_> = self
             .name_to_namespace
             .read()
@@ -319,7 +319,7 @@ impl Qualifiers {
     /// `public` for `main`, is skipped. The names are normalized: the
     /// caller has already lowercased the unquoted ones and kept the quoted
     /// ones as written.
-    pub fn search_order(&self, search_path: Option<&[String]>) -> Vec<Qualifier> {
+    pub(crate) fn search_order(&self, search_path: Option<&[String]>) -> Vec<Qualifier> {
         let Some(search_path) = search_path else {
             let mut order = vec![Qualifier::database("main", MAIN_DB_ID)];
             order.extend(self.attached_databases());

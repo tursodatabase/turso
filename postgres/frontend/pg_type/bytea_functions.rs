@@ -11,7 +11,7 @@ use turso_core::{OpenOptions, Register, Result, Value, ValueBlob};
 use turso_pg_catalog::errcodes::{ERRCODE_DATATYPE_MISMATCH, ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE};
 
 /// A bytea value. Returning one gives the function the type `bytea`.
-pub(crate) struct Bytea(pub(crate) ValueBlob);
+struct Bytea(ValueBlob);
 
 impl ScalarReturn for Bytea {
     const TYPE: Option<ReturnType> = Some(ReturnType::Custom("bytea"));
@@ -72,7 +72,7 @@ fn byteas(args: &[Register]) -> Result<Option<(&[u8], &[u8])>> {
 
 /// PostgreSQL's `byteacat`: the bytes of `left` followed by those of `right`.
 /// A failed allocation returns an error.
-pub(crate) fn byteacat(left: &[u8], right: &[u8]) -> Result<ValueBlob> {
+fn byteacat(left: &[u8], right: &[u8]) -> Result<ValueBlob> {
     let mut bytes = ValueBlob::try_with_capacity_ext(left.len() + right.len())?;
     bytes.extend_from_slice(left);
     bytes.extend_from_slice(right);
@@ -82,7 +82,7 @@ pub(crate) fn byteacat(left: &[u8], right: &[u8]) -> Result<ValueBlob> {
 /// PostgreSQL's `bytealike`: whether `text` matches the LIKE `pattern`, byte
 /// by byte. `%` matches any bytes, `_` one byte and a backslash makes the
 /// next byte literal.
-pub(crate) fn bytealike(text: &[u8], pattern: &[u8]) -> Result<bool> {
+fn bytealike(text: &[u8], pattern: &[u8]) -> Result<bool> {
     like_matches(text, pattern, |_, _| 1)
 }
 

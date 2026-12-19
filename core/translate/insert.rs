@@ -119,71 +119,71 @@ fn validate(
     }))
 }
 
-pub struct TempTableCtx {
+struct TempTableCtx {
     cursor_id: usize,
     loop_start_label: BranchOffset,
     loop_end_label: BranchOffset,
 }
 
 /// Labels for INSERT loop control flow
-pub struct InsertLoopLabels {
+pub(super) struct InsertLoopLabels {
     /// Beginning of the loop for multiple-row inserts
-    pub loop_start: BranchOffset,
+    loop_start: BranchOffset,
     /// Label to jump to when a row is done processing (either inserted or upserted)
-    pub row_done: BranchOffset,
+    pub(super) row_done: BranchOffset,
     /// Jump here at the complete end of the statement
-    pub stmt_epilogue: BranchOffset,
+    stmt_epilogue: BranchOffset,
     /// Jump here when the insert value SELECT source has been fully exhausted
-    pub select_exhausted: Option<BranchOffset>,
+    select_exhausted: Option<BranchOffset>,
 }
 
 /// Labels for rowid/key generation flow
-pub struct InsertKeyLabels {
+struct InsertKeyLabels {
     /// Label to jump to when a generated key is ready for uniqueness check
-    pub key_ready_for_check: BranchOffset,
+    key_ready_for_check: BranchOffset,
     /// Label to jump to when no key is provided and one must be generated
-    pub key_generation: BranchOffset,
+    key_generation: BranchOffset,
 }
 
 #[allow(dead_code)]
-pub struct InsertEmitCtx<'a> {
+pub(super) struct InsertEmitCtx<'a> {
     /// Parent table being inserted into
-    pub table: &'a Arc<BTreeTable>,
+    pub(super) table: &'a Arc<BTreeTable>,
 
     /// Each index of the table, with the cursor that writes it.
-    pub idx_cursors: Vec<(Arc<Index>, usize)>,
+    pub(super) idx_cursors: Vec<(Arc<Index>, usize)>,
 
     /// Context for if the insert values are materialized first
     /// into a temporary table
-    pub temp_table_ctx: Option<TempTableCtx>,
+    temp_table_ctx: Option<TempTableCtx>,
     /// on conflict, default to ABORT
-    pub on_conflict: ResolveType,
+    on_conflict: ResolveType,
     /// The original statement-level ON CONFLICT clause (None = no explicit clause)
     statement_on_conflict: Option<ResolveType>,
     /// The yield register, if a coroutine is used to yield multiple rows
-    pub yield_reg_opt: Option<usize>,
+    yield_reg_opt: Option<usize>,
     /// The register to hold the rowid of a conflicting row
-    pub conflict_rowid_reg: usize,
+    pub(super) conflict_rowid_reg: usize,
     /// The cursor id of the table being inserted into
-    pub cursor_id: usize,
+    pub(super) cursor_id: usize,
 
     /// Label to jump to on HALT
-    pub halt_label: BranchOffset,
+    halt_label: BranchOffset,
     /// Labels for loop control flow
-    pub loop_labels: InsertLoopLabels,
+    pub(super) loop_labels: InsertLoopLabels,
     /// Labels for key generation flow
-    pub key_labels: InsertKeyLabels,
+    key_labels: InsertKeyLabels,
 
     /// CDC table info
-    pub cdc_table: Option<(usize, Arc<BTreeTable>)>,
+    pub(super) cdc_table: Option<(usize, Arc<BTreeTable>)>,
     /// Autoincrement sequence table info
-    pub autoincrement_meta: Option<AutoincMeta>,
+    autoincrement_meta: Option<AutoincMeta>,
     /// The namespace of the table.
-    pub namespace: NamespaceRef,
+    pub(super) namespace: NamespaceRef,
     /// Ephemeral table for buffering RETURNING results.
     /// When present, RETURNING rows are buffered into an ephemeral table during the DML loop,
     /// then scanned back and yielded to the caller after all DML is complete.
-    pub returning_buffer: Option<ReturningBufferCtx>,
+    pub(super) returning_buffer: Option<ReturningBufferCtx>,
     /// Ephemeral table of the rowids this statement inserted or updated, used
     /// when a DO UPDATE must fail on such a row (see
     /// [crate::Dialect::upsert_rejects_row_written_by_same_statement]).
@@ -1376,7 +1376,7 @@ fn emit_row_for_before_triggers(
 
 /// Emits the RETURNING subqueries of an INSERT against the row whose column
 /// values start at `reg_columns_start` and whose rowid is in `rowid_reg`.
-pub(crate) fn emit_returning_subqueries(
+fn emit_returning_subqueries(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
     table_references: &TableReferences,
@@ -1418,7 +1418,7 @@ pub(crate) fn emit_returning_subqueries(
     result
 }
 
-pub(crate) fn emit_remember_written_rowid(
+pub(super) fn emit_remember_written_rowid(
     program: &mut ProgramBuilder,
     ctx: &InsertEmitCtx,
     rowid_reg: usize,
@@ -2359,7 +2359,7 @@ struct BoundInsertValues {
 /// Check if an expression contains a subquery (Subquery, InSelect, or Exists).
 /// This is used to detect when single-row VALUES should be routed through the
 /// multi-row path which has proper subquery handling.
-pub(crate) fn expr_contains_subquery(expr: &Expr) -> bool {
+pub(super) fn expr_contains_subquery(expr: &Expr) -> bool {
     let mut found_subquery = false;
     let _ = walk_expr(expr, &mut |e| {
         if matches!(
@@ -2533,7 +2533,7 @@ fn insert_target_column<'a>(
 /// The value a column takes when a statement writes DEFAULT to it, for a
 /// statement that has bound its expressions already. The expression is the
 /// bound DEFAULT of the schema, so it is not bound again.
-pub(crate) fn column_default_expr(
+pub(super) fn column_default_expr(
     column: &Column,
     is_strict: bool,
     resolver: &Resolver,
@@ -2810,7 +2810,7 @@ fn init_source_emission<'a>(
 }
 
 #[derive(Clone, Copy)]
-pub struct AutoincMeta {
+struct AutoincMeta {
     seq_cursor_id: usize,
     r_seq: usize,
     r_seq_rowid: usize,
@@ -2826,7 +2826,7 @@ pub struct AutoincMeta {
     trigger_inserts_into_table: bool,
 }
 
-pub static ROWID_COLUMN: std::sync::LazyLock<Column> = std::sync::LazyLock::new(|| {
+pub(super) static ROWID_COLUMN: std::sync::LazyLock<Column> = std::sync::LazyLock::new(|| {
     Column::new(
         "rowid".to_string(),
         String::new(), // type string
@@ -2843,7 +2843,7 @@ pub static ROWID_COLUMN: std::sync::LazyLock<Column> = std::sync::LazyLock::new(
 
 /// Represents how a table should be populated during an INSERT.
 #[derive(Debug)]
-pub struct Insertion<'a> {
+pub(super) struct Insertion<'a> {
     /// The integer key ("rowid") provided to the VDBE.
     key: InsertionKey<'a>,
     /// Whether a missing or NULL key gets a generated rowid.
@@ -2863,7 +2863,7 @@ pub struct Insertion<'a> {
 
 impl<'a> Insertion<'a> {
     /// Return the register that contains the rowid.
-    pub fn key_register(&self) -> usize {
+    pub(super) fn key_register(&self) -> usize {
         self.key.register()
     }
 
@@ -2886,12 +2886,12 @@ impl<'a> Insertion<'a> {
             .map(|mapping| (mapping.column, self.column_register(mapping)))
     }
 
-    pub fn first_col_register(&self) -> usize {
+    pub(super) fn first_col_register(&self) -> usize {
         self.base_reg
     }
 
     /// Return the register that contains the record built using the MakeRecord instruction.
-    pub fn record_register(&self) -> usize {
+    fn record_register(&self) -> usize {
         self.record_reg
     }
 
@@ -2900,7 +2900,7 @@ impl<'a> Insertion<'a> {
     }
 
     /// Returns the column mapping for a given column name.
-    pub fn get_col_mapping_by_name(
+    fn get_col_mapping_by_name(
         &self,
         rules: &dyn crate::schema::ident::IdentRules,
         name: &str,
@@ -2953,14 +2953,14 @@ impl InsertionKey<'_> {
 #[derive(Debug)]
 pub struct ColMapping<'a> {
     /// Column definition
-    pub column: &'a Column,
+    column: &'a Column,
     /// Index of the value to use from a tuple in the insert statement.
     /// This is needed because the values in the insert statement are not necessarily
     /// in the same order as the columns in the table, nor do they necessarily contain
     /// all of the columns in the table.
     /// If None, a NULL will be emitted for the column, unless it has a default value.
     /// The dialect decides whether a NULL rowid alias gets a generated key.
-    pub value_index: Option<usize>,
+    value_index: Option<usize>,
     type_default: Option<&'a Expr>,
     /// Register where the value will be stored for insertion into the table.
     pub register: usize,
@@ -4213,7 +4213,7 @@ fn bind_insert_returning(
 /// inserted row: the subqueries of the RETURNING clause that read the row,
 /// then the result columns.
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn emit_insert_returning_row(
+pub(super) fn emit_insert_returning_row(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
     table_references: &TableReferences,
@@ -4652,7 +4652,7 @@ fn emit_update_sqlite_sequence(
 /// so neither OPFLAG_NCHANGE nor OPFLAG_LASTROWID), it changes neither
 /// changes(), total_changes() nor last_insert_rowid(). A user's INSERT into
 /// sqlite_sequence has none of these flags and counts as usual.
-pub(crate) fn autoincrement_bookkeeping_insert_flags() -> InsertFlags {
+pub(super) fn autoincrement_bookkeeping_insert_flags() -> InsertFlags {
     InsertFlags::new().skip_all_change_counts()
 }
 
@@ -4689,7 +4689,7 @@ fn emit_replace_delete_conflicting_row(
 /// Emits the child-side foreign key checks of one inserted row: the check of
 /// [emit_fk_child_new_key_check] for each foreign key of `child_tbl`.
 #[expect(clippy::too_many_arguments)]
-pub fn emit_fk_child_insert_checks(
+fn emit_fk_child_insert_checks(
     program: &mut ProgramBuilder,
     child_tbl: &BTreeTable,
     new_start_reg: usize,
@@ -4789,7 +4789,7 @@ fn build_parent_key_image_for_insert(
 /// The scan runs before the row is inserted, as in SQLite, so a
 /// self-referencing row does not find itself as its own child. Whether it
 /// references itself was checked when its child key was checked.
-pub fn emit_parent_side_fk_decrement_on_insert(
+fn emit_parent_side_fk_decrement_on_insert(
     program: &mut ProgramBuilder,
     parent_table: &BTreeTable,
     insertion: &Insertion,

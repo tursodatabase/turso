@@ -10,7 +10,7 @@ use crate::vdbe::BranchOffset;
 use crate::Result;
 use compact_str::CompactString;
 
-pub fn emit_values(
+pub(super) fn emit_values(
     program: &mut ProgramBuilder,
     plan: &SelectPlan,
     t_ctx: &mut TranslateCtx,

@@ -8,7 +8,7 @@ use turso_sync_engine::errors::Error;
 use turso_sync_engine::Result;
 
 /// How long [retry_on_busy] retries an operation.
-pub const BUSY_LIMIT: Duration = Duration::from_secs(10);
+const BUSY_LIMIT: Duration = Duration::from_secs(10);
 
 /// Runs `operation` again while it fails with Busy, for up to [BUSY_LIMIT].
 pub fn retry_on_busy(mut operation: impl FnMut() -> Result<()>) -> Result<()> {
