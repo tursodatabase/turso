@@ -101,6 +101,14 @@ pub(crate) fn vector_distance_cos(args: &[Register]) -> Result<Value> {
     )
 }
 
+pub(crate) fn vector_distance_l1(args: &[Register]) -> Result<Value> {
+    distance_of_args(
+        args,
+        "vector_distance_l1",
+        operations::distance_l1::vector_distance_l1,
+    )
+}
+
 pub(crate) fn vector_distance_l2(args: &[Register]) -> Result<Value> {
     distance_of_args(
         args,
@@ -191,4 +199,49 @@ pub(crate) fn vector_slice(args: &[Register]) -> Result<Value> {
         operations::slice::vector_slice(&vector, start_index as usize, end_index as usize)?;
 
     Ok(operations::serialize::vector_serialize(result)?)
+}
+
+pub(crate) fn vector_dims(args: &[Register]) -> Result<Value> {
+    if args.len() != 1 {
+        return Err(LimboError::InvalidArgument(
+            "vector_dims requires exactly one argument".into(),
+        ));
+    }
+    let value = args[0].get_value();
+    if value.value_type() == ValueType::Null {
+        return Ok(Value::Null);
+    }
+    let vector = parse_vector(value, None)?;
+    Ok(Value::from_i64(vector.dims as i64))
+}
+
+pub(crate) fn vector_norm(args: &[Register]) -> Result<Value> {
+    if args.len() != 1 {
+        return Err(LimboError::InvalidArgument(
+            "vector_norm requires exactly one argument".into(),
+        ));
+    }
+    let value = args[0].get_value();
+    if value.value_type() == ValueType::Null {
+        return Ok(Value::Null);
+    }
+    let vector = parse_vector(value, None)?;
+    Ok(Value::from_f64(operations::norm::vector_norm(&vector)))
+}
+
+pub(crate) fn vector_normalize(args: &[Register]) -> Result<Value> {
+    if args.len() != 1 {
+        return Err(LimboError::InvalidArgument(
+            "vector_normalize requires exactly one argument".into(),
+        ));
+    }
+    let value = args[0].get_value();
+    if value.value_type() == ValueType::Null {
+        return Ok(Value::Null);
+    }
+    let vector = parse_vector(value, None)?;
+    match operations::norm::vector_normalize(&vector)? {
+        Some(normalized) => Ok(operations::serialize::vector_serialize(normalized)?),
+        None => Ok(Value::Null),
+    }
 }
