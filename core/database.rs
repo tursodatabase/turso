@@ -615,6 +615,7 @@ pub struct ConnectOpts {
     role: SessionRole,
     encryption_key: Option<EncryptionKey>,
     page_codec: Option<Arc<dyn PageCodec>>,
+    readonly: bool,
 }
 
 impl ConnectOpts {
@@ -625,6 +626,7 @@ impl ConnectOpts {
             role,
             encryption_key: None,
             page_codec: None,
+            readonly: false,
         }
     }
 
@@ -640,6 +642,15 @@ impl ConnectOpts {
     /// for this connection and is not cached on the shared `Database`.
     pub fn with_page_codec(mut self, page_codec: Arc<dyn PageCodec>) -> Self {
         self.page_codec = Some(page_codec);
+        self
+    }
+
+    /// Makes the connection read-only. The database can be writable and
+    /// shared with writable connections of the same process; this
+    /// connection still cannot write to the main database or to an
+    /// attached database. The temp database stays writable, as in SQLite.
+    pub fn with_readonly(mut self, readonly: bool) -> Self {
+        self.readonly = readonly;
         self
     }
 }
@@ -1774,6 +1785,7 @@ impl Database {
                             role: SessionRole::Superuser,
                             encryption_key: state.encryption_key.clone(),
                             page_codec: options.page_codec.clone(),
+                            readonly: false,
                         },
                         ConnectionContext::default(),
                         false,
@@ -1905,6 +1917,7 @@ impl Database {
                                     role: SessionRole::Superuser,
                                     encryption_key: state.encryption_key.clone(),
                                     page_codec: options.page_codec.clone(),
+                                    readonly: false,
                                 },
                                 ConnectionContext::default(),
                                 true,
@@ -2872,6 +2885,7 @@ impl Database {
         let ConnectOpts {
             encryption_key,
             page_codec,
+            readonly,
             ..
         } = opts;
         if self.page_codec_id.is_some() && page_codec.is_none() {
@@ -2910,6 +2924,7 @@ impl Database {
             pager,
             encryption_key,
             default_cache_size,
+            readonly,
             context,
         )?;
         if stats == StatsRefresh::Blocking {
@@ -2949,6 +2964,7 @@ impl Database {
             pager,
             encryption_key,
             default_cache_size,
+            false,
             ConnectionContext::default(),
         )?;
         refresh_analyze_stats(&conn);
@@ -2957,6 +2973,7 @@ impl Database {
 
     /// Build the `Connection` object. Does not touch the database: the
     /// ANALYZE stats refresh is the caller's job, blocking or not.
+    #[expect(clippy::too_many_arguments)]
     fn new_connection(
         self: &Arc<Database>,
         role: RoleId,
@@ -2964,6 +2981,7 @@ impl Database {
         pager: Arc<Pager>,
         encryption_key: Option<EncryptionKey>,
         default_cache_size: i32,
+        readonly: bool,
         context: ConnectionContext,
     ) -> Result<Arc<Connection>> {
         if !pager.shares_database_state(&self.pager_state) {
@@ -2983,6 +3001,7 @@ impl Database {
             pager,
             encryption_key,
             default_cache_size,
+            readonly,
             context,
         );
         Ok(conn)
@@ -4226,6 +4245,7 @@ mod database_tests {
                     Arc::new(pager),
                     key.clone(),
                     0,
+                    false,
                     super::ConnectionContext::default()
                 )
                 .is_err());
@@ -4241,6 +4261,7 @@ mod database_tests {
                         pager,
                         key,
                         0,
+                        false,
                         super::ConnectionContext::default()
                     )
                     .is_ok());
