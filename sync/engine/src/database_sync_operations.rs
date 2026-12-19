@@ -3098,8 +3098,7 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                 let mut replay_info = generator.replay_info(ctx.coro, change).await?;
                 // for now we try to support DDL statements which "extends" the schema (CREATE INDEX, CREATE TABLE, ALTER TABLE ADD COLUMN) and they have `IF NOT EXISTS` semantic
                 // as ALTER TABLE has no such syntax - we ignore error for such statements from remote for now
-                let is_alter_add_column =
-                    replay_info.is_ddl_replay && is_alter_table_add_column(&replay_info.query);
+                let mut is_alter_add_column = false;
                 if replay_info.is_ddl_replay {
                     // the remote may already have this schema object because another
                     // client pushed its own version of the DDL first - replay CREATE
@@ -3113,10 +3112,11 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
                     // /v2/pipeline round trip - there is no way to inspect the
                     // remote schema before choosing what to send, so rewriting the
                     // SQL text (or ignoring specific step errors, as done for ALTER
-                    // TABLE ADD COLUMN above) is the only available lever
-                    if let Some(rewritten) = rewrite_create_ddl_as_if_not_exists(&replay_info.query)
-                    {
-                        replay_info.query = rewritten;
+                    // TABLE ADD COLUMN) is the only available lever
+                    match parse_pushed_ddl(&replay_info.query) {
+                        PushedDdl::Create { if_not_exists } => replay_info.query = if_not_exists,
+                        PushedDdl::AddColumn => is_alter_add_column = true,
+                        PushedDdl::Other => {}
                     }
                 }
                 match &change.change {
@@ -3921,32 +3921,26 @@ async fn sql_execute_http<IO: SyncEngineIo, Ctx>(
     Ok(results)
 }
 
-fn is_alter_table_add_column(sql: &str) -> bool {
-    let mut parser = turso_parser::parser::Parser::new(sql.as_bytes());
-    let Some(Ok(ast)) = parser.next() else {
-        return false;
-    };
-    matches!(
-        ast,
-        turso_core::ast::Cmd::Stmt(turso_core::ast::Stmt::AlterTable(
-            turso_core::ast::AlterTable {
-                body: turso_core::ast::AlterTableBody::AddColumn(_),
-                ..
-            }
-        ))
-    )
+/// How the push replays a captured schema change on the remote.
+enum PushedDdl {
+    /// A CREATE statement, rewritten with `IF NOT EXISTS`.
+    Create { if_not_exists: String },
+    /// `ALTER TABLE ... ADD COLUMN`. The push ignores its error.
+    AddColumn,
+    /// Any other statement. The push sends it as it is.
+    Other,
 }
 
-/// Rewrite a CREATE statement with `IF NOT EXISTS` so it can be replayed on a
-/// remote which may already have the object (e.g. another client pushed its
-/// own version of the DDL first). Returns None for non-CREATE statements.
-fn rewrite_create_ddl_as_if_not_exists(sql: &str) -> Option<String> {
+/// Parses a captured schema change one time and returns how the push must
+/// replay it on a remote which may already have the change (e.g. another
+/// client pushed the same DDL first).
+fn parse_pushed_ddl(sql: &str) -> PushedDdl {
     let mut parser = turso_parser::parser::Parser::new(sql.as_bytes());
     let Some(Ok(mut ast)) = parser.next() else {
-        return None;
+        return PushedDdl::Other;
     };
     let turso_core::ast::Cmd::Stmt(stmt) = &mut ast else {
-        return None;
+        return PushedDdl::Other;
     };
     match stmt {
         turso_core::ast::Stmt::CreateTable { if_not_exists, .. }
@@ -3955,9 +3949,15 @@ fn rewrite_create_ddl_as_if_not_exists(sql: &str) -> Option<String> {
         | turso_core::ast::Stmt::CreateMaterializedView { if_not_exists, .. }
         | turso_core::ast::Stmt::CreateView { if_not_exists, .. } => {
             *if_not_exists = true;
-            Some(ast.to_string())
+            PushedDdl::Create {
+                if_not_exists: ast.to_string(),
+            }
         }
-        _ => None,
+        turso_core::ast::Stmt::AlterTable(turso_core::ast::AlterTable {
+            body: turso_core::ast::AlterTableBody::AddColumn(_),
+            ..
+        }) => PushedDdl::AddColumn,
+        _ => PushedDdl::Other,
     }
 }
 
@@ -6999,25 +6999,31 @@ mod tests {
     /// remote replay stays idempotent instead of failing with "already exists".
     #[test]
     fn test_pushed_create_ddl_is_rewritten_as_if_not_exists() {
-        let rewritten =
-            super::rewrite_create_ddl_as_if_not_exists("CREATE TABLE q (x, y, z)").unwrap();
-        assert!(
-            rewritten.contains("IF NOT EXISTS"),
-            "unexpected rewrite: {rewritten}"
-        );
-        let rewritten =
-            super::rewrite_create_ddl_as_if_not_exists("CREATE INDEX q_x ON q (x)").unwrap();
-        assert!(
-            rewritten.contains("IF NOT EXISTS"),
-            "unexpected rewrite: {rewritten}"
-        );
+        for sql in ["CREATE TABLE q (x, y, z)", "CREATE INDEX q_x ON q (x)"] {
+            let super::PushedDdl::Create { if_not_exists } = super::parse_pushed_ddl(sql) else {
+                panic!("not parsed as CREATE: {sql}");
+            };
+            assert!(
+                if_not_exists.contains("IF NOT EXISTS"),
+                "unexpected rewrite: {if_not_exists}"
+            );
+        }
     }
 
     #[test]
     fn test_non_create_ddl_is_not_rewritten() {
-        assert!(super::rewrite_create_ddl_as_if_not_exists("ALTER TABLE q ADD COLUMN w").is_none());
-        assert!(super::rewrite_create_ddl_as_if_not_exists("DROP TABLE q").is_none());
-        assert!(super::rewrite_create_ddl_as_if_not_exists("not valid sql").is_none());
+        assert!(matches!(
+            super::parse_pushed_ddl("ALTER TABLE q ADD COLUMN w"),
+            super::PushedDdl::AddColumn
+        ));
+        assert!(matches!(
+            super::parse_pushed_ddl("DROP TABLE q"),
+            super::PushedDdl::Other
+        ));
+        assert!(matches!(
+            super::parse_pushed_ddl("not valid sql"),
+            super::PushedDdl::Other
+        ));
     }
 
     #[test]
