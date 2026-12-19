@@ -148,7 +148,7 @@ UPDATE names SET name = upper(name) WHERE id = 1;
 - The statement reads all rows that it updates before the first trigger runs.
 - `OLD` holds the columns of the view, and `NEW` holds them with the values of the `SET` clauses. `NEW` takes the affinities of the columns of the view. A view has no rowid.
 - Without `FROM`, the `SET` values of a row are computed after the triggers of the rows before it. With `FROM`, they are computed for all rows first, and a row of the view that joins several rows of the `FROM` clause runs the triggers once for each of them, as in SQLite.
-- The `SET` values can name the view by the alias of the statement. The `WHERE` clause of an `UPDATE` without `FROM` names the view only by its name, as in SQLite.
+- The `SET` values can name the view by the alias of the statement. Without an alias, the `WHERE` clause of an `UPDATE` without `FROM` can name the view by its name. With an alias, the `WHERE` clause names a column only without a qualifier, as in SQLite: `UPDATE v AS x SET a = 1 WHERE x.a = 1` fails with `no such column: x.a`, and `... WHERE v.a = 1` fails with `no such column: v.a`.
 - In `UPDATE ... FROM`, the view keeps its name or its alias. So when a `FROM` item has the same name, a column such as `v.a` is ambiguous, as in SQLite.
 - The OR clause, such as `UPDATE OR REPLACE`, applies to the statements of the triggers.
 - `RETURNING` reads `NEW` after the triggers ran.
