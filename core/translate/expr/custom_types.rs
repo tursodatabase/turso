@@ -64,7 +64,7 @@ pub(super) fn emit_custom_type_operator(
 /// with '2024-01-05 09:31:00', and a text the type does not accept is an
 /// error. In a row value such as `(tm, id) = ('10:00', 2)`, each element is
 /// compared with the element of `other` at its position.
-pub(crate) fn translate_compared_operand(
+pub(super) fn translate_compared_operand(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
     operand: &ast::Expr,
@@ -119,7 +119,7 @@ fn translate_compared_value(
 /// Like [translate_compared_value], but returns the register that holds
 /// `operand`. [resolve_expr()] chooses it, unless `operand` is read as a value
 /// of a custom type.
-pub(crate) fn resolve_compared_value(
+pub(super) fn resolve_compared_value(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
     operand: &ast::Expr,
@@ -144,7 +144,7 @@ pub(crate) fn resolve_compared_value(
 
 /// Translates the two operands of a comparison into `lhs_reg` and `rhs_reg`.
 /// See [translate_compared_operand].
-pub(crate) fn translate_compared_pair(
+pub(super) fn translate_compared_pair(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
     lhs: &ast::Expr,
@@ -164,7 +164,7 @@ pub(crate) fn translate_compared_pair(
 /// type of each element it is compared with. `lhs_reg` holds `lhs` as written
 /// in `lhs_arity` registers; it is returned when nothing in `lhs` is read as a
 /// custom type, and otherwise a copy with those components converted.
-pub(crate) fn translate_in_lhs_for_element(
+pub(super) fn translate_in_lhs_for_element(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
     lhs: &ast::Expr,
@@ -229,7 +229,7 @@ pub(crate) fn translate_in_lhs_for_element(
 /// Translates the arguments of a scalar min or max into `start_reg..`. Their
 /// string literals and parameters are read as described in
 /// [untyped_values_type].
-pub(crate) fn translate_compared_args(
+pub(super) fn translate_compared_args(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
     args: &[Box<ast::Expr>],
@@ -265,7 +265,7 @@ pub(crate) fn translate_compared_args(
 /// in `coalesce(tm, '00:00')` on a time column, '00:00' is the time 00:00:00.
 /// Values of two custom types leave no single type to read a string literal
 /// as, which is an error. None when nothing is read as a custom type.
-pub(crate) fn untyped_values_type<'e>(
+pub(super) fn untyped_values_type<'e>(
     values: impl Iterator<Item = &'e ast::Expr> + Clone,
     referenced_tables: Option<&TableReferences>,
     resolver: &Resolver,
@@ -334,7 +334,7 @@ fn refuse_two_custom_types<'e>(
 
 /// Translates `value`, one of the values an expression returns one of (see
 /// [untyped_values_type]), into `reg`, which the other values write too.
-pub(crate) fn translate_returned_value(
+pub(super) fn translate_returned_value(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
     value: &ast::Expr,
@@ -366,7 +366,7 @@ pub(crate) fn translate_returned_value(
 /// as `values_type` (see [untyped_values_type]), and returns whether it did.
 /// The conversion is computed once in a register of its own and copied into
 /// `reg`, so the other values may write `reg` too.
-pub(crate) fn translate_untyped_value(
+fn translate_untyped_value(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
     value: &ast::Expr,
@@ -399,7 +399,7 @@ pub(crate) fn translate_untyped_value(
 
 /// Translates the string literal or parameter `operand` into `reg` as a value
 /// of `resolved`: stored as a column of the type stores it, then read back.
-pub(crate) fn translate_untyped_operand_as(
+pub(super) fn translate_untyped_operand_as(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
     operand: &ast::Expr,
@@ -419,7 +419,7 @@ pub(crate) fn translate_untyped_operand_as(
 
 /// The type a string literal or parameter compared with `other` is read as,
 /// or None when it is compared as written.
-pub(crate) fn untyped_operand_type(
+pub(super) fn untyped_operand_type(
     operand: &ast::Expr,
     other: &ast::Expr,
     referenced_tables: Option<&TableReferences>,
@@ -717,11 +717,11 @@ pub(super) fn emit_domain_cast_constraints(
             constraint_info: None,
             target_reg: reg,
             err_code: SQLITE_CONSTRAINT_NOTNULL,
-            description: format!(
+            description: compact_str::format_compact!(
                 "domain {} does not allow null values",
                 resolved.leaf().display_name()
             ),
-            on_error: None,
+            on_error: crate::error::ErrorAction::Abort,
         });
     }
 
@@ -770,12 +770,12 @@ pub(super) fn emit_domain_cast_constraints(
             program.emit_insn(Insn::Halt {
                 constraint_info: None,
                 err_code: SQLITE_CONSTRAINT_CHECK,
-                description: format!(
+                description: compact_str::format_compact!(
                     "value for domain {} violates check constraint \"{}\"",
                     td.display_name(),
                     constraint_name
                 ),
-                on_error: None,
+                on_error: crate::vdbe::insn::HaltAction::ABORT,
                 description_reg: None,
             });
 
@@ -876,7 +876,7 @@ pub(crate) fn emit_coerce_rowid(
 /// type written as `target_name`, would read the text of `source` as another
 /// kind: `date '2020-01-01'::int` is 2020 in SQLite. Only a target that reads
 /// text takes the text of such a source.
-pub(crate) fn check_cast_from_text_input_type(
+pub(super) fn check_cast_from_text_input_type(
     source: &ExprType,
     target: Option<&ResolvedType>,
     target_name: &ast::Type,
@@ -936,7 +936,7 @@ pub(crate) fn emit_encode_for_comparison(
     program.emit_insn(Insn::Affinity {
         start_reg: reg,
         count: std::num::NonZeroUsize::MIN,
-        affinities: storage_class.affinity().aff_mask().to_string(),
+        affinities: std::iter::once(storage_class.affinity().aff_mask()).collect(),
     });
     Ok(())
 }
@@ -945,7 +945,7 @@ pub(crate) fn emit_encode_for_comparison(
 /// `type_def` as `clause` says, on the value in `reg`. A SQL expression is
 /// compiled with `value` referencing `reg`. A Rust function is called, unless
 /// the value is NULL.
-pub(crate) fn emit_conversion(
+fn emit_conversion(
     program: &mut ProgramBuilder,
     type_def: &TypeDef,
     clause: &str,
@@ -1075,7 +1075,10 @@ fn emit_expr_with_bindings(
 }
 
 /// Writes the array and typed values a constraint error reports with their
-/// OUTPUT, so the error shows text instead of the stored form.
+/// OUTPUT, so the error shows text instead of the stored form. When the
+/// registers of `info` hold the whole row ([ConstraintInfo::row_values]),
+/// `row_names` names the column of each register. Otherwise the registers
+/// hold the key of `info.column_names`, and `row_names` is empty.
 ///
 /// Emit this right before the instruction that raises the error, so only rows
 /// that fail the constraint run the OUTPUT.
@@ -1084,16 +1087,21 @@ pub(crate) fn emit_constraint_values_output(
     resolver: &Resolver,
     table: &BTreeTable,
     info: &mut ConstraintInfo,
+    row_names: &[&str],
 ) -> Result<()> {
     if !resolver.catalog.dialect.constraint_errors_show_values() {
         return Ok(());
     }
-    let names = if info.row_col_names.is_empty() {
-        &info.column_names
+    turso_assert!(
+        info.row_values || row_names.is_empty(),
+        "the registers of a key have no row names"
+    );
+    let names = if info.row_values {
+        either::Either::Left(row_names.iter().copied())
     } else {
-        &info.row_col_names
+        either::Either::Right(info.column_names.iter().map(ast::Name::as_str))
     };
-    for (i, name) in names.iter().enumerate() {
+    for (i, name) in names.enumerate() {
         let Some((_, column)) = table.get_column(name) else {
             continue;
         };

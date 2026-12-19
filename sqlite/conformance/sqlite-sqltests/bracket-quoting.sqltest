@@ -127,6 +127,22 @@ expect {
 }
 
 @cross-check-integrity
+test bracket-table-star-column {
+    CREATE TABLE t10(a, b);
+    INSERT INTO t10 VALUES (1, 2);
+    CREATE TABLE [t eleven](a, b);
+    INSERT INTO [t eleven] VALUES (3, 4);
+    SELECT [t10].* FROM t10;
+    SELECT [t10] . * FROM t10;
+    SELECT [t eleven].*, [t10].a FROM [t eleven], t10;
+}
+expect {
+    1|2
+    1|2
+    3|4|1
+}
+
+@cross-check-integrity
 test bracket-function-names {
     SELECT [upper]('a'), [count](*) FROM (SELECT 1);
 }

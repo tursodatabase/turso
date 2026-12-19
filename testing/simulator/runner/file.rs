@@ -10,45 +10,45 @@ use tracing::{Level, instrument};
 use turso_core::{File, Result};
 
 use crate::runner::{FAULT_ERROR_MSG, clock::SimulatorClock};
-pub(crate) struct SimulatorFile {
-    pub path: String,
-    pub(crate) inner: Arc<dyn File>,
-    pub(crate) fault: Cell<bool>,
+pub(super) struct SimulatorFile {
+    pub(super) path: String,
+    pub(super) inner: Arc<dyn File>,
+    pub(super) fault: Cell<bool>,
 
     /// Number of `pread` function calls (both success and failures).
-    pub(crate) nr_pread_calls: Cell<usize>,
+    pub(super) nr_pread_calls: Cell<usize>,
 
     /// Number of `pread` function calls with injected fault.
-    pub(crate) nr_pread_faults: Cell<usize>,
+    pub(super) nr_pread_faults: Cell<usize>,
 
     /// Number of `pwrite` function calls (both success and failures).
-    pub(crate) nr_pwrite_calls: Cell<usize>,
+    pub(super) nr_pwrite_calls: Cell<usize>,
 
     /// Number of `pwrite` function calls with injected fault.
-    pub(crate) nr_pwrite_faults: Cell<usize>,
+    pub(super) nr_pwrite_faults: Cell<usize>,
 
     /// Number of `sync` function calls (both success and failures).
-    pub(crate) nr_sync_calls: Cell<usize>,
+    pub(super) nr_sync_calls: Cell<usize>,
 
     /// Number of `sync` function calls with injected fault.
-    pub(crate) nr_sync_faults: Cell<usize>,
+    pub(super) nr_sync_faults: Cell<usize>,
 
-    pub(crate) page_size: usize,
+    pub(super) page_size: usize,
 
-    pub(crate) rng: RefCell<ChaCha8Rng>,
+    pub(super) rng: RefCell<ChaCha8Rng>,
 
-    pub latency_probability: u8,
+    pub(super) latency_probability: u8,
 
-    pub sync_completion: RefCell<Option<turso_core::Completion>>,
-    pub queued_io: RefCell<Vec<DelayedIo>>,
-    pub clock: Arc<SimulatorClock>,
+    pub(super) sync_completion: RefCell<Option<turso_core::Completion>>,
+    pub(super) queued_io: RefCell<Vec<DelayedIo>>,
+    pub(super) clock: Arc<SimulatorClock>,
 }
 
 type IoOperation = Box<dyn FnOnce(&SimulatorFile) -> Result<turso_core::Completion>>;
 
-pub struct DelayedIo {
-    pub time: turso_core::WallClockInstant,
-    pub op: IoOperation,
+pub(super) struct DelayedIo {
+    time: turso_core::WallClockInstant,
+    op: IoOperation,
 }
 
 impl Debug for DelayedIo {
@@ -63,11 +63,11 @@ unsafe impl Send for SimulatorFile {}
 unsafe impl Sync for SimulatorFile {}
 
 impl SimulatorFile {
-    pub(crate) fn inject_fault(&self, fault: bool) {
+    pub(super) fn inject_fault(&self, fault: bool) {
         self.fault.replace(fault);
     }
 
-    pub(crate) fn stats_table(&self) -> String {
+    pub(super) fn stats_table(&self) -> String {
         let sum_calls =
             self.nr_pread_calls.get() + self.nr_pwrite_calls.get() + self.nr_sync_calls.get();
         let sum_faults = self.nr_pread_faults.get() + self.nr_pwrite_faults.get();
@@ -109,7 +109,7 @@ impl SimulatorFile {
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
-    pub fn run_queued_io(&self, now: turso_core::WallClockInstant) -> Result<()> {
+    pub(super) fn run_queued_io(&self, now: turso_core::WallClockInstant) -> Result<()> {
         let mut queued_io = self.queued_io.borrow_mut();
         for io in queued_io.extract_if(.., |item| item.time <= now) {
             let _c = (io.op)(self)?;

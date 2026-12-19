@@ -38,13 +38,13 @@ addr  opcode           p1  p2  p3  p4            p5  comment
   21    Column          2   1  13                 0  r[13]=ephemeral(w).y
   22    Column          2   0  11                 0  r[11]=ephemeral(w).z
   23    Affinity       11   3   0                 0  r[11..14] = D, D, D
-  24    HaltIfNull   1299   0  11  w.z            0
+  24    HaltIfNull   1299   0  11  w.z            0  ABORT
   25    Copy           12  16   0                 0  r[16]=r[12]
   26    Add            16  17  14                 0  r[14]=r[16]+r[17]
   27    Copy           11  18   0                 0  r[18]=r[11]
   28    Affinity       18   1   0                 0  r[18..19] = D
   29    NoConflict      1  31  18  1              0  key=r[18..18]
-  30    Halt         1555   0   0  w.z            0
+  30    Halt         1555   0   0  w.z            0  ABORT
   31    MakeRecord     11   3  15                 0  r[15]=mkrec(r[11..13])
   32    Insert          1  15  10  w              8  intkey=r[10] data=r[15]
   33    Goto            0  34   0                 0

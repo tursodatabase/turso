@@ -1,4 +1,5 @@
 use crate::ast::{self, Expr, Literal, Name, QualifiedName, RefAct};
+use compact_str::CompactString;
 
 use super::{
     build_program, new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts,
@@ -10,7 +11,7 @@ use crate::translate::emitter::{
     delete::{
         emit_fk_child_decrement_for_key, emit_fk_child_decrement_on_delete, MissingParentOfOldKey,
     },
-    emit_columns_and_dependencies,
+    emit_columns_and_dependencies, ForkShared,
 };
 use crate::translate::expr::expr_type::column_custom_type_of;
 use crate::translate::expr::{
@@ -29,7 +30,7 @@ use crate::{
     translate::{collate::CollationSeq, emitter::Resolver},
     vdbe::{
         builder::{CursorType, QueryMode},
-        insn::{CmpInsFlags, ConstraintInfo, FkCount, Insn, Subprogram},
+        insn::{CmpInsFlags, ConstraintInfo, FkCount, FkCounterKind, Insn, Subprogram},
         BranchOffset, PreparedProgram,
     },
     Connection, LimboError, Result,
@@ -49,8 +50,8 @@ use std::{cell::RefCell, num::NonZeroUsize, rc::Rc};
 ///
 /// A two-table cycle needs the same mechanism: table `a` cascades to `b`, and
 /// `b` cascades back to `a`.
-#[derive(Clone, Default)]
-pub(super) struct FkActionCompileStack(Rc<RefCell<Vec<FkActionCompileStackEntry>>>);
+#[derive(Default)]
+pub(super) struct FkActionCompileStack(RefCell<Vec<FkActionCompileStackEntry>>);
 
 /// One foreign-key action program that is currently being compiled.
 struct FkActionCompileStackEntry {
@@ -84,23 +85,29 @@ impl FkActionCompileStack {
             .map(|entry| entry.slot.clone())
     }
 
-    /// Remember that a foreign-key action program is being compiled.
+    /// Remember that a foreign-key action program is being compiled, in the
+    /// stack of `shared`.
     ///
     /// The returned guard removes the entry from the stack when compilation
     /// ends, including when compilation returns an error.
     fn push(
-        &self,
+        shared: &Rc<ForkShared>,
         foreign_key: Arc<ForeignKey>,
         parent_change: FkActionParentChange,
     ) -> FkActionCompileStackGuard {
         let slot = Arc::new(OnceLock::new());
-        self.0.borrow_mut().push(FkActionCompileStackEntry {
-            foreign_key,
-            parent_change,
-            slot: slot.clone(),
-        });
+        shared
+            .fk_action_compile_stack
+            .0
+            .borrow_mut()
+            .push(FkActionCompileStackEntry {
+                foreign_key,
+                parent_change,
+                slot: slot.clone(),
+            });
+        shared.trigger_bodies.start_fk_action();
         FkActionCompileStackGuard {
-            stack: self.clone(),
+            shared: Rc::clone(shared),
             slot,
         }
     }
@@ -130,19 +137,21 @@ impl FkActionCompileStack {
 
 /// Removes a foreign-key action program from the compile stack when compilation ends.
 struct FkActionCompileStackGuard {
-    stack: FkActionCompileStack,
+    shared: Rc<ForkShared>,
     slot: Arc<OnceLock<Weak<PreparedProgram>>>,
 }
 
 impl Drop for FkActionCompileStackGuard {
     fn drop(&mut self) {
         let ended = self
-            .stack
+            .shared
+            .fk_action_compile_stack
             .0
             .borrow_mut()
             .pop()
             .expect("foreign-key action compilation stack underflow");
         debug_assert!(Arc::ptr_eq(&ended.slot, &self.slot));
+        self.shared.trigger_bodies.end_fk_action();
     }
 }
 
@@ -159,23 +168,26 @@ enum FkActionParentChange {
     Update,
 }
 
+/// Takes back one count of `counter` when it is above zero. The guard reads
+/// only the counter that the decrement changes, so that the decrement never
+/// takes back a violation that another counter counted.
 #[inline]
-pub fn emit_guarded_fk_decrement(
+pub(super) fn emit_guarded_fk_decrement(
     program: &mut ProgramBuilder,
     label: BranchOffset,
-    deferred: bool,
+    counter: FkCounterKind,
 ) {
     program.emit_insn(Insn::FkIfZero {
-        deferred,
+        counter,
         target_pc: label,
     });
     program.emit_insn(Insn::FkCounter {
         count: FkCount::Repair,
-        deferred,
+        counter,
     });
 }
 
-pub fn affected_parent_fks_for_update(
+pub(super) fn affected_parent_fks_for_update(
     resolver: &Resolver,
     table_btree: &BTreeTable,
     updated_positions: &ColumnMask,
@@ -201,7 +213,7 @@ pub fn affected_parent_fks_for_update(
 
 /// Open a read cursor on an index and return its cursor id.
 #[inline]
-pub fn open_read_index(program: &mut ProgramBuilder, idx: &Arc<Index>, db: usize) -> usize {
+pub(super) fn open_read_index(program: &mut ProgramBuilder, idx: &Arc<Index>, db: usize) -> usize {
     let icur = program.alloc_cursor_id(CursorType::BTreeIndex(idx.clone()));
     program.emit_insn(Insn::OpenRead {
         cursor_id: icur,
@@ -213,7 +225,11 @@ pub fn open_read_index(program: &mut ProgramBuilder, idx: &Arc<Index>, db: usize
 
 /// Open a read cursor on a table and return its cursor id.
 #[inline]
-pub fn open_read_table(program: &mut ProgramBuilder, tbl: &Arc<BTreeTable>, db: usize) -> usize {
+pub(super) fn open_read_table(
+    program: &mut ProgramBuilder,
+    tbl: &Arc<BTreeTable>,
+    db: usize,
+) -> usize {
     let tcur = program.alloc_cursor_id(CursorType::BTreeTable(tbl.clone()));
     program.emit_insn(Insn::OpenRead {
         cursor_id: tcur,
@@ -298,7 +314,7 @@ where
 ///
 /// Used when an FK parent-side probe needs the matching child rowid, for
 /// example to ignore the row currently being updated in a self-referential FK.
-pub(super) fn index_scan_match_any<F>(
+fn index_scan_match_any<F>(
     program: &mut ProgramBuilder,
     icur: usize,
     probe_start: usize,
@@ -360,7 +376,7 @@ where
     Ok(())
 }
 
-pub(super) fn emit_skip_if_any_null(
+fn emit_skip_if_any_null(
     program: &mut ProgramBuilder,
     reg_start: usize,
     nregs: usize,
@@ -385,7 +401,7 @@ pub(super) fn emit_skip_if_any_null(
 /// this register: the row that the statement deletes or updates. A deleted row
 /// needs no parent, and the child-side checks of an UPDATE decide about the
 /// row's own references.
-pub fn table_scan_match_any<F>(
+fn table_scan_match_any<F>(
     program: &mut ProgramBuilder,
     fk_ref: &ResolvedFkRef,
     parent_key_start: usize,
@@ -500,41 +516,41 @@ where
 
 /// Build the index affinity mask string (one char per indexed column).
 #[inline]
-pub fn build_index_affinity_string(idx: &Index, table: &BTreeTable) -> String {
+pub(super) fn build_index_affinity_string(idx: &Index, table: &BTreeTable) -> CompactString {
     idx.columns
         .iter()
         .map(|ic| table.columns()[ic.pos_in_table].affinity().aff_mask())
         .collect()
 }
 
-/// Counts a foreign key violation; for deferred FKs, this is a global counter
-/// on the connection; for immediate FKs, this is a per-statement counter in the program state.
+/// Counts a foreign key violation in `counter`: a counter of the transaction
+/// for a key that COMMIT checks, or the counter of the statement.
 /// Used for NO ACTION behavior where violation is checked at statement/transaction end.
 /// `constraint_info` names the key in the error, when the error can report it.
-pub fn emit_fk_violation(
+fn emit_fk_violation(
     program: &mut ProgramBuilder,
-    deferred: bool,
+    counter: FkCounterKind,
     constraint_info: Option<Box<ConstraintInfo>>,
 ) -> Result<()> {
     program.emit_insn(Insn::FkCounter {
         count: FkCount::Violation {
             info: constraint_info,
         },
-        deferred,
+        counter,
     });
     Ok(())
 }
 
 /// Emit an immediate HALT for FK violations.
-pub fn emit_fk_restrict_halt(
+pub(super) fn emit_fk_restrict_halt(
     program: &mut ProgramBuilder,
     constraint_info: Option<Box<ConstraintInfo>>,
 ) -> Result<()> {
     program.emit_insn(Insn::Halt {
         constraint_info,
         err_code: SQLITE_CONSTRAINT_FOREIGNKEY,
-        description: "FOREIGN KEY constraint failed".to_string(),
-        on_error: None,
+        description: CompactString::const_new("FOREIGN KEY constraint failed"),
+        on_error: crate::vdbe::insn::HaltAction::ABORT,
         description_reg: None,
     });
     Ok(())
@@ -578,7 +594,7 @@ struct ParentKeyRun<'a> {
 /// and PostgreSQL (parent-side `RI_ConstraintTrigger_a_*` before child-side
 /// `RI_ConstraintTrigger_c_*` on each updated row).
 #[expect(clippy::too_many_arguments)]
-pub fn emit_fk_update_checks(
+pub(super) fn emit_fk_update_checks(
     program: &mut ProgramBuilder,
     table_btree: &BTreeTable,
     affected_parent_fks: &[ResolvedFkRef],
@@ -650,6 +666,7 @@ pub fn emit_fk_update_checks(
         };
         if !refuses_kept_keys
             || resolver
+                .fork_shared
                 .fk_action_compile_stack
                 .compiles_an_action_of(&fk_ref.fk)
         {
@@ -665,7 +682,7 @@ pub fn emit_fk_update_checks(
         let changed = program.allocate_label();
         let done = program.allocate_label();
         program.emit_insn(Insn::FkIfZero {
-            deferred: resolver.fk_is_deferred(&fk_ref.fk),
+            counter: resolver.fk_counter(&fk_ref.fk),
             target_pc: done,
         });
         emit_kept_key_check(
@@ -751,13 +768,16 @@ pub fn emit_fk_update_checks(
     for &ParentKeyRun { key_idx, fks } in &prepared.runs {
         let key = &prepared.keys[key_idx];
         let skip = program.allocate_label();
-        let all_immediate = fks.iter().all(|fk| !resolver.fk_is_deferred(&fk.fk));
-        let all_deferred = fks.iter().all(|fk| resolver.fk_is_deferred(&fk.fk));
-        if all_immediate || all_deferred {
-            program.emit_insn(Insn::FkIfZero {
-                deferred: all_deferred,
-                target_pc: skip,
-            });
+        // The run skips its probes only when all its keys count in one
+        // counter, and that counter is zero.
+        let mut counters = fks.iter().map(|fk| resolver.fk_counter(&fk.fk));
+        if let Some(counter) = counters.next() {
+            if counters.all(|other| other == counter) {
+                program.emit_insn(Insn::FkIfZero {
+                    counter,
+                    target_pc: skip,
+                });
+            }
         }
 
         let changed = program.allocate_label();
@@ -1040,7 +1060,7 @@ fn emit_fk_self_ref_old_key_check(
         )?;
 
         if let Some(cnt) = NonZeroUsize::new(ncols) {
-            let affinities: String = fk_ref
+            let affinities: CompactString = fk_ref
                 .parent_key()
                 .map(|parent| table_btree.columns()[parent.pos].affinity().aff_mask())
                 .collect();
@@ -1120,14 +1140,14 @@ fn emit_fk_parent_key_probe(
     database_id: usize,
     resolver: &Resolver,
 ) -> Result<()> {
-    let is_deferred = resolver.fk_is_deferred(&fk_ref.fk);
+    let counter = resolver.fk_counter(&fk_ref.fk);
     let skip_probe = matches!(pass, ParentProbePass::New).then(|| {
         // A NEW key can only repair a violation that is already counted, so
         // skip the scan of the child rows when there is none, like SQLite's
         // `fkScanChildren`.
         let label = program.allocate_label();
         program.emit_insn(Insn::FkIfZero {
-            deferred: is_deferred,
+            counter,
             target_pc: label,
         });
         label
@@ -1159,7 +1179,7 @@ fn emit_fk_parent_key_probe(
             // know which key originally incremented it.
             ParentProbePass::New => {
                 let skip = p.allocate_label();
-                emit_guarded_fk_decrement(p, skip, is_deferred);
+                emit_guarded_fk_decrement(p, skip, counter);
                 p.preassign_label_to_next_insn(skip);
                 Ok(())
             }
@@ -1181,7 +1201,7 @@ fn emit_fk_parent_key_probe(
 /// child row has no index of the cast values. A partial index cannot find
 /// the rows, because it has no entries for the child rows that fail its WHERE
 /// clause. An index method, such as an FTS index, has no B-tree to seek.
-pub(super) fn child_index_for_fk(
+fn child_index_for_fk(
     resolver: &Resolver,
     database_id: usize,
     fk_ref: &ResolvedFkRef,
@@ -1273,7 +1293,7 @@ fn build_parent_key(
 /// The statement that writes the row whose NEW child key
 /// [emit_fk_child_new_key_check] checks.
 #[derive(Clone, Copy)]
-pub(crate) enum ChildRowWrite {
+pub(super) enum ChildRowWrite {
     /// An INSERT. A missing parent of an immediate key halts the statement,
     /// unless `parent_may_come_later` (a multi-row insert, an AFTER trigger or
     /// a nested trigger program): then it counts a violation with the error
@@ -1307,7 +1327,7 @@ pub(crate) enum ChildRowWrite {
 /// key. If the parent key changed, phase 2 of [emit_fk_update_checks] already
 /// counted that violation.
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn emit_fk_child_new_key_check(
+pub(super) fn emit_fk_child_new_key_check(
     program: &mut ProgramBuilder,
     child_tbl: &BTreeTable,
     fk_ref: &ResolvedFkRef,
@@ -1319,7 +1339,7 @@ pub(crate) fn emit_fk_child_new_key_check(
     resolver: &Resolver,
 ) -> Result<()> {
     let ncols = fk_ref.fk.child_columns.len();
-    let is_deferred = resolver.fk_is_deferred(&fk_ref.fk);
+    let counter = resolver.fk_counter(&fk_ref.fk);
     let fk_ok = program.allocate_label();
     let is_self_ref = fk_ref.is_self_referencing();
     let parent_tbl = &fk_ref.parent_table;
@@ -1340,6 +1360,7 @@ pub(crate) fn emit_fk_child_new_key_check(
     // key leaves the child key unchanged. So that check does not depend on the
     // transaction that inserted the row, and a missing parent fails with 23503.
     let unchanged_key_check = if resolver
+        .fork_shared
         .fk_action_compile_stack
         .compiles_set_default_of(&fk_ref.fk)
     {
@@ -1387,8 +1408,8 @@ pub(crate) fn emit_fk_child_new_key_check(
             }
         }
 
-        if is_deferred {
-            return emit_fk_violation(p, true, None);
+        if let FkCounterKind::Transaction(_) = counter {
+            return emit_fk_violation(p, counter, None);
         }
         let regs = fk_ref
             .columns
@@ -1405,7 +1426,9 @@ pub(crate) fn emit_fk_child_new_key_check(
             ChildRowWrite::Insert {
                 parent_may_come_later: true,
             }
-            | ChildRowWrite::Update { .. } => emit_fk_violation(p, false, Some(constraint_info)),
+            | ChildRowWrite::Update { .. } => {
+                emit_fk_violation(p, FkCounterKind::Statement, Some(constraint_info))
+            }
         }
     };
 
@@ -1578,7 +1601,7 @@ pub(crate) fn emit_fk_child_new_key_check(
             target_pc: done,
             jump_if_null: false,
         });
-        emit_guarded_fk_decrement(program, done, is_deferred);
+        emit_guarded_fk_decrement(program, done, counter);
     }
     program.preassign_label_to_next_insn(done);
     Ok(())
@@ -1677,40 +1700,39 @@ fn emit_kept_key_check(
 
 /// Builds the error info for a missing parent row, and emits the OUTPUT of the
 /// child key values it reports. Emit it on the violation path only.
-pub(crate) fn fk_constraint_info(
+pub(super) fn fk_constraint_info(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     child_table: &BTreeTable,
     fk: &ForeignKey,
     regs: Vec<usize>,
 ) -> Result<ConstraintInfo> {
-    let columns = fk.child_columns.to_vec();
     let name = fk.constraint_name.clone();
     let mut info = ConstraintInfo::fk(
         child_table.name.as_str(),
         name,
-        columns,
+        fk.child_columns.iter().map(String::as_str),
         regs,
         fk.parent_table.as_str().to_string(),
     );
-    emit_constraint_values_output(program, resolver, child_table, &mut info)?;
+    emit_constraint_values_output(program, resolver, child_table, &mut info, &[])?;
     Ok(info)
 }
 
 /// Context for FK action execution: holds register info for OLD/NEW parent key values
 #[derive(Debug)]
-pub struct FkActionContext {
+pub(super) struct FkActionContext {
     /// Registers containing OLD parent key values (for DELETE and UPDATE)
-    pub old_key_registers: Vec<usize>,
+    old_key_registers: Vec<usize>,
     /// Registers containing NEW parent key values (for UPDATE only)
-    pub new_key_registers: Option<Vec<usize>>,
+    new_key_registers: Option<Vec<usize>>,
     /// Whether the NEW key registers hold the parent's stored key, which the
     /// action writes into the child without ENCODE.
-    pub new_key_is_stored: bool,
+    new_key_is_stored: bool,
 }
 
 impl FkActionContext {
-    pub fn new_for_delete(old_key_registers: Vec<usize>) -> Self {
+    fn new_for_delete(old_key_registers: Vec<usize>) -> Self {
         Self {
             old_key_registers,
             new_key_registers: None,
@@ -1718,7 +1740,7 @@ impl FkActionContext {
         }
     }
 
-    pub fn new_for_update(
+    fn new_for_update(
         old_key_registers: Vec<usize>,
         new_key_registers: Vec<usize>,
         new_key_is_stored: bool,
@@ -1829,18 +1851,19 @@ fn emit_fk_action_subprogram(
     description: &'static str,
 ) -> Result<()> {
     let parent_change = ctx.parent_change();
-    let compile_stack = resolver.fk_action_compile_stack.clone();
+    let shared = Rc::clone(&resolver.fork_shared);
 
-    let subprogram = if let Some(slot) = compile_stack.find(&foreign_key, parent_change) {
+    let subprogram = if let Some(slot) = shared
+        .fk_action_compile_stack
+        .find(&foreign_key, parent_change)
+    {
         assert!(
             program.flags.is_subprogram(),
             "recursive foreign-key action calls must be emitted from a foreign-key action subprogram"
         );
         Subprogram::Pending(slot)
     } else {
-        let Some(depth) = program.nested_subprogram_depth() else {
-            return Ok(());
-        };
+        let depth = crate::vdbe::nested_program_depth(program.subprogram_depth())?;
         // new_program_builder makes the large builder in its own stack frame,
         // and not in this frame, which is on the recursive path of nested
         // programs (see translate_inner).
@@ -1861,7 +1884,7 @@ fn emit_fk_action_subprogram(
         subprogram_builder
             .flags
             .set_writes_stored_values(ctx.new_key_is_stored);
-        let entry = compile_stack.push(foreign_key, parent_change);
+        let entry = FkActionCompileStack::push(&shared, foreign_key, parent_change);
         subprogram_builder.prologue();
         // Foreign-key actions see every row and need no privileges, as in
         // PostgreSQL, so a cascading delete also removes the rows that
@@ -2202,7 +2225,7 @@ fn fire_fk_action(
 /// A prepared foreign key step to run after a parent row is deleted: either
 /// an `ON DELETE` action subprogram (`CASCADE`, `SET NULL`, `SET DEFAULT`), or
 /// an `ON DELETE RESTRICT` check at its turn in key order.
-pub enum PreparedFkDeleteStep {
+pub(super) enum PreparedFkDeleteStep {
     Action {
         fk_ref: ResolvedFkRef,
         ctx: FkActionContext,
@@ -2213,7 +2236,7 @@ pub enum PreparedFkDeleteStep {
     },
 }
 
-pub struct ForeignKeyActions<T>(Vec<T>);
+pub(super) struct ForeignKeyActions<T>(Vec<T>);
 
 impl<T> Default for ForeignKeyActions<T> {
     fn default() -> Self {
@@ -2244,7 +2267,7 @@ impl ForeignKeyActions<PreparedFkDeleteStep> {
     /// [crate::schema::Schema::resolved_fks_referencing]). The order decides
     /// the result when two keys reference the row from one child row: a
     /// RESTRICT fails only if no earlier action deleted or changed that row.
-    pub fn prepare_fk_delete_actions(
+    pub(super) fn prepare_fk_delete_actions(
         program: &mut ProgramBuilder,
         resolver: &mut Resolver,
         parent_table_name: &str,
@@ -2331,7 +2354,7 @@ impl ForeignKeyActions<PreparedFkDeleteStep> {
     /// Phase 2 of FK delete actions: fire the CASCADE/SetNull/SetDefault
     /// sub-programs and the RESTRICT checks, in their order.
     /// Must be called AFTER the parent row is deleted from the B-tree.
-    pub fn fire_prepared_fk_delete_actions(
+    pub(super) fn fire_prepared_fk_delete_actions(
         self,
         program: &mut ProgramBuilder,
         resolver: &mut Resolver,
@@ -2431,7 +2454,7 @@ fn emit_fk_referenced_parent_violation(
     let fails_at_once = restrict_fails_at_once(resolver, action);
 
     if !fails_at_once {
-        let deferred = resolver.fk_is_deferred(&fk_ref.fk);
+        let counter = resolver.fk_counter(&fk_ref.fk);
         let action_removes_reference = match action {
             RefAct::Cascade | RefAct::SetNull | RefAct::SetDefault => true,
             RefAct::NoAction | RefAct::Restrict => false,
@@ -2442,13 +2465,13 @@ fn emit_fk_referenced_parent_violation(
             // back for each child row that it deletes or changes.
             program.emit_insn(Insn::FkCounter {
                 count: FkCount::PendingAction,
-                deferred,
+                counter,
             });
             return Ok(());
         }
-        if deferred {
+        if let FkCounterKind::Transaction(_) = counter {
             // COMMIT reports a deferred violation without the key.
-            return emit_fk_violation(program, true, None);
+            return emit_fk_violation(program, counter, None);
         }
     }
 
@@ -2456,17 +2479,21 @@ fn emit_fk_referenced_parent_violation(
         kind: crate::ConstraintKind::ForeignKey,
         constraint_name: fk_ref.fk.constraint_name.clone(),
         index_name: None,
-        table_name: fk_ref.parent_table.name.as_str().to_string(),
-        column_names: fk_ref.parent_cols.to_vec(),
-        violation_regs: parent_key_regs,
-        row_col_names: vec![],
+        table_name: Name::exact_str(fk_ref.parent_table.name.as_str()),
+        column_names: fk_ref
+            .parent_cols
+            .iter()
+            .map(|col| Name::exact_str(col))
+            .collect(),
+        violation_regs: parent_key_regs.into(),
+        row_values: false,
         foreign_key: Some(crate::ForeignKeyViolation::ReferencedParent {
             child_table: fk_ref.child_table.name.as_str().to_string(),
             child_columns: fk_ref.fk.child_columns.to_vec(),
             restrict: fails_at_once,
         }),
     };
-    emit_constraint_values_output(program, resolver, &fk_ref.parent_table, &mut info)?;
+    emit_constraint_values_output(program, resolver, &fk_ref.parent_table, &mut info, &[])?;
 
     if fails_at_once {
         program.emit_insn(Insn::FkRestrict {
@@ -2474,7 +2501,7 @@ fn emit_fk_referenced_parent_violation(
         });
         Ok(())
     } else {
-        emit_fk_violation(program, false, Some(Box::new(info)))
+        emit_fk_violation(program, FkCounterKind::Statement, Some(Box::new(info)))
     }
 }
 
@@ -2491,7 +2518,7 @@ fn restrict_fails_at_once(resolver: &Resolver, action: RefAct) -> bool {
 /// The foreign keys that reference `table_name`, for a DELETE of its rows.
 /// When DROP TABLE runs the DELETE, the keys that have a mismatch are left
 /// out (see [crate::schema::Schema::resolved_fks_referencing_dropped_table]).
-pub fn fks_referencing_deleted_table(
+fn fks_referencing_deleted_table(
     program: &ProgramBuilder,
     resolver: &Resolver,
     namespace: NamespaceRef,
@@ -2508,7 +2535,7 @@ pub fn fks_referencing_deleted_table(
 
 /// Whether any foreign key in `affected_parent_fks` needs
 /// [fire_fk_update_actions] to run after a parent row is updated.
-pub fn has_post_update_fk_steps(
+pub(super) fn has_post_update_fk_steps(
     resolver: &Resolver,
     affected_parent_fks: &[ResolvedFkRef],
 ) -> bool {
@@ -2524,7 +2551,7 @@ pub fn has_post_update_fk_steps(
 /// `old_values_start` is the register where OLD column values are stored (loaded before Delete+Insert),
 /// in the order that `old_image_layout` gives.
 #[expect(clippy::too_many_arguments)]
-pub fn fire_fk_update_actions(
+pub(super) fn fire_fk_update_actions(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
     parent_table_name: &str,
@@ -2649,7 +2676,7 @@ fn restrict_is_checked_at_its_turn(resolver: &Resolver) -> bool {
 /// registers starting at `parent_key_start`, emitting `on_match` for each
 /// match. A key that has a NULL matches no row. `skip_child_rowid` leaves out
 /// the child row whose rowid is in that register.
-pub(crate) fn emit_scan_fk_children<F>(
+pub(super) fn emit_scan_fk_children<F>(
     program: &mut ProgramBuilder,
     fk_ref: &ResolvedFkRef,
     parent_key_start: usize,

@@ -22,13 +22,13 @@ use std::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum Engine {
+enum Engine {
     Sqlite,
     Turso,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum TxnMode {
+enum TxnMode {
     /// WAL journal, one writer at a time, started with `BEGIN IMMEDIATE`.
     Immediate,
     /// MVCC journal with `BEGIN CONCURRENT` and passive checkpointing.
@@ -45,7 +45,7 @@ impl TxnMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum CheckpointMode {
+enum CheckpointMode {
     /// Checkpoint without blocking other connections. Row versions already
     /// written to the B-tree stay in memory until a later GC pass.
     Passive,
@@ -174,35 +174,35 @@ const DEFAULT_IO: &str = "io_uring";
 const DEFAULT_IO: &str = "syscall";
 
 /// One transaction, as its connection saw it.
-pub struct Sample {
+struct Sample {
     /// When it started, from the start of the run.
-    pub started_ns: u64,
+    started_ns: u64,
     /// True during warmup. Kept so the start of a run can be looked at; left
     /// out of every summary and plot.
-    pub warmup: bool,
+    warmup: bool,
     /// How many times it had to start over on a stale snapshot.
-    pub restarts: u32,
-    pub begin_ns: u64,
-    pub work_ns: u64,
-    pub commit_ns: u64,
+    restarts: u32,
+    begin_ns: u64,
+    work_ns: u64,
+    commit_ns: u64,
     /// `BEGIN` to successful `COMMIT`, restarts included.
-    pub total_ns: u64,
+    total_ns: u64,
 }
 
-pub struct Config {
-    pub db_path: String,
-    pub run: usize,
-    pub connections: usize,
-    pub batch_size: usize,
-    pub warmup: Duration,
-    pub duration: Duration,
-    pub timeout: Duration,
-    pub mode: TxnMode,
-    pub io: String,
-    pub checkpoint_mode: CheckpointMode,
-    pub mvcc_checkpoint_threshold: Option<i64>,
-    pub checkpointer: Option<Duration>,
-    pub group_commit: bool,
+struct Config {
+    db_path: String,
+    run: usize,
+    connections: usize,
+    batch_size: usize,
+    warmup: Duration,
+    duration: Duration,
+    timeout: Duration,
+    mode: TxnMode,
+    io: String,
+    checkpoint_mode: CheckpointMode,
+    mvcc_checkpoint_threshold: Option<i64>,
+    checkpointer: Option<Duration>,
+    group_commit: bool,
 }
 
 impl Config {
@@ -211,40 +211,40 @@ impl Config {
     }
 }
 
-pub struct Checkpoint {
+struct Checkpoint {
     /// When it started, from the start of the run.
-    pub at: Duration,
-    pub took: Duration,
+    at: Duration,
+    took: Duration,
 }
 
-pub struct Run {
-    pub per_connection: Vec<Vec<Sample>>,
-    pub checkpoints: Vec<Checkpoint>,
+struct Run {
+    per_connection: Vec<Vec<Sample>>,
+    checkpoints: Vec<Checkpoint>,
     /// Wall time from the first transaction to the last commit.
-    pub elapsed: Duration,
+    elapsed: Duration,
     /// What the table held when the connections were done, read back through
     /// a fresh connection.
-    pub rows_in_table: u64,
+    rows_in_table: u64,
 }
 
 /// The run's clock, shared by every connection. It starts when the first
 /// one asks for work, after every connection is open and prepared, so setup
 /// does not eat into the measured time.
-pub struct Clock {
+struct Clock {
     start: OnceLock<Instant>,
     stop_at: Duration,
     warmup: Duration,
 }
 
-pub struct Start {
-    pub at: Instant,
+struct Start {
+    at: Instant,
     /// The same, from the start of the run.
-    pub offset: Duration,
-    pub warmup: bool,
+    offset: Duration,
+    warmup: bool,
 }
 
 impl Clock {
-    pub fn new(config: &Config) -> Self {
+    fn new(config: &Config) -> Self {
         Self {
             start: OnceLock::new(),
             stop_at: config.stop_at(),
@@ -252,16 +252,16 @@ impl Clock {
         }
     }
 
-    pub fn started_at(&self) -> Instant {
+    fn started_at(&self) -> Instant {
         *self.start.get_or_init(Instant::now)
     }
 
-    pub fn elapsed(&self) -> Duration {
+    fn elapsed(&self) -> Duration {
         self.start.get().map(Instant::elapsed).unwrap_or_default()
     }
 
     /// The start of the next transaction, or `None` once the run is over.
-    pub fn next(&self) -> Option<Start> {
+    fn next(&self) -> Option<Start> {
         let offset = self.started_at().elapsed();
         if offset >= self.stop_at {
             return None;
@@ -275,11 +275,11 @@ impl Clock {
 }
 
 /// Row ids, unique across connections and transactions within a run.
-pub static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Transactions committed so far, over every connection. The sampler reads it
 /// once a second.
-pub static COMMITTED: AtomicU64 = AtomicU64::new(0);
+static COMMITTED: AtomicU64 = AtomicU64::new(0);
 
 /// One second of the run, as the sampler saw it.
 struct Tick {

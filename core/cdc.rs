@@ -7,8 +7,8 @@
 
 use crate::{LimboError, Result};
 
-pub const TURSO_CDC_DEFAULT_TABLE_NAME: &str = "turso_cdc";
-pub const TURSO_CDC_VERSION_TABLE_NAME: &str = "turso_cdc_version";
+pub(crate) const TURSO_CDC_DEFAULT_TABLE_NAME: &str = "turso_cdc";
+pub(crate) const TURSO_CDC_VERSION_TABLE_NAME: &str = "turso_cdc_version";
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum CaptureDataChangesMode {
@@ -33,7 +33,7 @@ pub const CDC_VERSION_CURRENT: CdcVersion = CdcVersion::V2;
 
 impl CdcVersion {
     /// Whether this version emits COMMIT records (change_type=2)
-    pub fn has_commit_record(self) -> bool {
+    pub(crate) fn has_commit_record(self) -> bool {
         self >= CdcVersion::V2
     }
 }
@@ -86,22 +86,22 @@ impl CaptureDataChangesInfo {
             ))
         }
     }
-    pub fn has_updates(&self) -> bool {
+    fn has_updates(&self) -> bool {
         self.mode == CaptureDataChangesMode::Full
     }
-    pub fn has_after(&self) -> bool {
+    fn has_after(&self) -> bool {
         matches!(
             self.mode,
             CaptureDataChangesMode::After | CaptureDataChangesMode::Full
         )
     }
-    pub fn has_before(&self) -> bool {
+    fn has_before(&self) -> bool {
         matches!(
             self.mode,
             CaptureDataChangesMode::Before | CaptureDataChangesMode::Full
         )
     }
-    pub fn mode_name(&self) -> &str {
+    pub(crate) fn mode_name(&self) -> &str {
         match self.mode {
             CaptureDataChangesMode::Id => "id",
             CaptureDataChangesMode::Before => "before",

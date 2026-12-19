@@ -119,6 +119,7 @@ mod bki;
 mod column;
 mod defaults;
 mod emit;
+pub mod errcodes;
 #[allow(dead_code)]
 #[path = "../../src/float_out.rs"]
 mod float_out;
@@ -211,7 +212,7 @@ fn catalogs(upstream: &Upstream) -> Result<Vec<bki::Catalog>, String> {
 }
 
 /// The built-in rows of a catalog: the values of each row, in the order of the table.
-pub type BuiltinValues = Vec<Vec<SqlValue>>;
+type BuiltinValues = Vec<Vec<SqlValue>>;
 
 /// The SQL values of the rows of each catalog of the file, under the name
 /// of the catalog, in the order of its table: what its built-in rows

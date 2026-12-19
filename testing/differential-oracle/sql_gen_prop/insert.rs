@@ -16,9 +16,9 @@ use crate::schema::{Schema, TableRef};
 #[derive(Debug, Clone)]
 pub struct InsertProfile {
     /// Maximum depth for expressions in VALUES.
-    pub expression_max_depth: u32,
+    expression_max_depth: u32,
     /// Whether to allow aggregate functions (usually false for INSERT).
-    pub allow_aggregates: bool,
+    allow_aggregates: bool,
     /// Expression profile for value expressions.
     pub expression_profile: ExpressionProfile,
 }
@@ -56,10 +56,10 @@ impl InsertProfile {
 /// An INSERT statement.
 #[derive(Debug, Clone)]
 pub struct InsertStatement {
-    pub table: String,
-    pub columns: Vec<String>,
+    table: String,
+    columns: Vec<String>,
     /// The values to insert. These can be literals, function calls, or other expressions.
-    pub values: Vec<Expression>,
+    values: Vec<Expression>,
 }
 
 impl fmt::Display for InsertStatement {

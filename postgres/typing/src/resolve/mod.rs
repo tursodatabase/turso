@@ -43,7 +43,7 @@ pub struct ResolvedCall {
     pub oid: i64,
     pub parameter_types: Vec<i64>,
     pub coercions: Vec<ArgCoercion>,
-    pub result_type: i64,
+    result_type: i64,
     /// The arguments that the variadic parameter of the row takes, none for a
     /// row that is not variadic.
     pub variadic: Option<Variadic>,
@@ -123,7 +123,13 @@ mod tests {
 
     #[test]
     fn abs_of_a_domain_uses_the_integer_overload() {
-        let domain = Builtins.pg_type_oid("cardinal_number").unwrap();
+        assert_eq!(Builtins.pg_type_oid("cardinal_number"), None);
+        let namespace = turso_pg_catalog::PG_NAMESPACE
+            .iter()
+            .find(|row| row.nspname == "information_schema")
+            .unwrap();
+        let domain = turso_pg_catalog::PgType::by_name(namespace.oid, "cardinal_number").unwrap();
+        let domain = i64::from(domain.oid);
         let int4 = Builtins.pg_type_oid("int4").unwrap();
         let call = resolve_function(
             &Builtins,

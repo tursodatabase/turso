@@ -4,28 +4,28 @@ use super::Reason;
 use crate::Coercion;
 
 pub const INVALID_OID: i64 = 0;
-pub const PG_CATALOG_NAMESPACE: i64 = 11;
-pub const INT2VECTOROID: i64 = 22;
-pub const OIDVECTOROID: i64 = 30;
-pub const UNKNOWNOID: i64 = 705;
-pub const RECORDOID: i64 = 2249;
-pub const ANYOID: i64 = 2276;
+pub(super) const PG_CATALOG_NAMESPACE: i64 = 11;
+pub(super) const INT2VECTOROID: i64 = 22;
+pub(super) const OIDVECTOROID: i64 = 30;
+pub(super) const UNKNOWNOID: i64 = 705;
+pub(super) const RECORDOID: i64 = 2249;
+pub(super) const ANYOID: i64 = 2276;
 pub const ANYARRAYOID: i64 = 2277;
-pub const INTERNALOID: i64 = 2281;
-pub const ANYELEMENTOID: i64 = 2283;
-pub const RECORDARRAYOID: i64 = 2287;
-pub const ANYNONARRAYOID: i64 = 2776;
+pub(super) const INTERNALOID: i64 = 2281;
+pub(super) const ANYELEMENTOID: i64 = 2283;
+pub(super) const RECORDARRAYOID: i64 = 2287;
+pub(super) const ANYNONARRAYOID: i64 = 2776;
 pub const ANYENUMOID: i64 = 3500;
-pub const ANYRANGEOID: i64 = 3831;
-pub const ANYMULTIRANGEOID: i64 = 4537;
-pub const ANYCOMPATIBLEMULTIRANGEOID: i64 = 4538;
-pub const ANYCOMPATIBLEOID: i64 = 5077;
-pub const ANYCOMPATIBLEARRAYOID: i64 = 5078;
-pub const ANYCOMPATIBLENONARRAYOID: i64 = 5079;
-pub const ANYCOMPATIBLERANGEOID: i64 = 5080;
+pub(super) const ANYRANGEOID: i64 = 3831;
+pub(super) const ANYMULTIRANGEOID: i64 = 4537;
+pub(super) const ANYCOMPATIBLEMULTIRANGEOID: i64 = 4538;
+pub(super) const ANYCOMPATIBLEOID: i64 = 5077;
+pub(super) const ANYCOMPATIBLEARRAYOID: i64 = 5078;
+pub(super) const ANYCOMPATIBLENONARRAYOID: i64 = 5079;
+pub(super) const ANYCOMPATIBLERANGEOID: i64 = 5080;
 
-pub const TYPCATEGORY_INVALID: char = '\0';
-pub const TYPCATEGORY_STRING: char = 'S';
+pub(super) const TYPCATEGORY_INVALID: char = '\0';
+pub(super) const TYPCATEGORY_STRING: char = 'S';
 
 #[turso_macros::delegatable(module = crate::resolve::catalog)]
 pub trait Catalog {
@@ -98,7 +98,7 @@ pub struct ProcRow<'a> {
     pub default_count: usize,
 }
 
-pub fn get_base_type(catalog: &dyn Catalog, typid: i64) -> Result<i64, Reason> {
+pub(super) fn get_base_type(catalog: &dyn Catalog, typid: i64) -> Result<i64, Reason> {
     let typ_tup = catalog.pg_type(typid).ok_or(Reason::MissingType)?;
     if typ_tup.kind != TypeKind::Domain {
         return Ok(typid);
@@ -106,7 +106,7 @@ pub fn get_base_type(catalog: &dyn Catalog, typid: i64) -> Result<i64, Reason> {
     get_base_type(catalog, typ_tup.base)
 }
 
-pub fn get_type_category_preferred(
+pub(super) fn get_type_category_preferred(
     catalog: &dyn Catalog,
     typid: i64,
 ) -> Result<(char, bool), Reason> {
@@ -126,11 +126,11 @@ pub(super) fn is_complex(catalog: &dyn Catalog, type_id: i64) -> Result<bool, Re
     Ok(type_tuple.kind == TypeKind::Composite)
 }
 
-pub fn is_polymorphic_type(typid: i64) -> bool {
+pub(super) fn is_polymorphic_type(typid: i64) -> bool {
     is_polymorphic_type_family1(typid) || is_polymorphic_type_family2(typid)
 }
 
-pub fn is_polymorphic_type_family1(typid: i64) -> bool {
+pub(super) fn is_polymorphic_type_family1(typid: i64) -> bool {
     typid == ANYELEMENTOID
         || typid == ANYARRAYOID
         || typid == ANYNONARRAYOID

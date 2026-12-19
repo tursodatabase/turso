@@ -15,7 +15,7 @@ fn val_to_string(sim_val: &SimValue) -> String {
     }
 }
 
-pub fn print_diff(
+pub(crate) fn print_diff(
     left: &[Vec<SimValue>],
     right: &[Vec<SimValue>],
     left_label: &str,

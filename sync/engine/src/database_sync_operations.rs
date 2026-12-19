@@ -46,10 +46,10 @@ use crate::{
     Result,
 };
 
-pub const WAL_HEADER: usize = 32;
-pub const WAL_FRAME_HEADER: usize = 24;
+const WAL_HEADER: usize = 32;
+pub(crate) const WAL_FRAME_HEADER: usize = 24;
 pub const PAGE_SIZE: usize = 4096;
-pub const WAL_FRAME_SIZE: usize = WAL_FRAME_HEADER + PAGE_SIZE;
+pub(crate) const WAL_FRAME_SIZE: usize = WAL_FRAME_HEADER + PAGE_SIZE;
 const MVCC_LOG_MAGIC: u32 = 0x4C4D4C32;
 const MVCC_LOG_VERSION: u8 = 3;
 const MVCC_LOG_HEADER_SIZE: usize = 56;
@@ -572,7 +572,7 @@ fn logical_txn_to_tape_operations_with_table_map(
 
 #[derive(Debug, Default)]
 pub struct LogicalReplayApplyStats {
-    pub touched_rows: std::collections::BTreeSet<(String, i64)>,
+    pub(crate) touched_rows: std::collections::BTreeSet<(String, i64)>,
 }
 
 fn logical_operations_touched_rows(
@@ -776,11 +776,11 @@ pub async fn apply_logical_transactions_file_without_commit_excluding_client_txn
 
 pub struct MutexSlot<T> {
     pub value: Option<T>,
-    pub slot: Arc<Mutex<Option<T>>>,
+    pub(crate) slot: Arc<Mutex<Option<T>>>,
 }
 
 impl<T> MutexSlot<T> {
-    pub fn value_mut(&mut self) -> &mut T {
+    pub(crate) fn value_mut(&mut self) -> &mut T {
         self.value.as_mut().expect("acquired slot has a value")
     }
 }
@@ -805,7 +805,7 @@ pub(crate) fn acquire_slot<T>(slot: &Arc<Mutex<Option<T>>>) -> Result<MutexSlot<
 
 pub struct SyncEngineIoStats<IO: SyncEngineIo> {
     pub io: Arc<IO>,
-    pub network_stats: Arc<DataStats>,
+    pub(crate) network_stats: Arc<DataStats>,
 }
 
 impl<IO: SyncEngineIo> SyncEngineIoStats<IO> {
@@ -850,7 +850,7 @@ pub enum PullUpdatesV1Result {
     Logical { txns: usize, ops: usize },
 }
 
-pub fn connect_untracked(tape: &DatabaseTape) -> Result<Arc<turso_core::Connection>> {
+pub(crate) fn connect_untracked(tape: &DatabaseTape) -> Result<Arc<turso_core::Connection>> {
     let conn = tape.connect_untracked()?;
     assert_eq!(
         conn.wal_auto_actions(),
@@ -861,14 +861,14 @@ pub fn connect_untracked(tape: &DatabaseTape) -> Result<Arc<turso_core::Connecti
 }
 
 /// HTTP header key for the encryption key, for the encrypted Turso Cloud databases
-pub const ENCRYPTION_KEY_HEADER: &str = "x-turso-encryption-key";
-pub const ENCRYPTION_CIPHER_HEADER: &str = "x-turso-encryption-cipher";
+const ENCRYPTION_KEY_HEADER: &str = "x-turso-encryption-key";
+const ENCRYPTION_CIPHER_HEADER: &str = "x-turso-encryption-cipher";
 
 pub struct SyncOperationCtx<'a, IO: SyncEngineIo, Ctx> {
-    pub coro: &'a Coro<Ctx>,
+    pub(crate) coro: &'a Coro<Ctx>,
     pub io: &'a SyncEngineIoStats<IO>,
     // optional remote url set in the saved configuration section of metadata file
-    pub remote_url: Option<String>,
+    remote_url: Option<String>,
     // optional remote encryption key for the encrypted Turso Cloud databases, base64 encoded
     remote_encryption_key: Option<Secret>,
     encryption_cipher: Option<turso_core::CipherMode>,
@@ -890,7 +890,7 @@ impl<'a, IO: SyncEngineIo, Ctx> SyncOperationCtx<'a, IO, Ctx> {
             encryption_cipher: encryption.map(|config| config.cipher()),
         }
     }
-    pub fn http(
+    fn http(
         &self,
         method: &str,
         path: &str,
@@ -1814,7 +1814,7 @@ async fn decode_raw_mvcc_logical_log_to_staging<Ctx>(
 }
 
 /// Bootstrap multiple DB files from latest generation from remote
-pub async fn db_bootstrap<IO: SyncEngineIo, Ctx>(
+async fn db_bootstrap<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     db: Arc<dyn turso_core::File>,
 ) -> Result<DbSyncInfo> {
@@ -1859,7 +1859,7 @@ pub async fn db_bootstrap<IO: SyncEngineIo, Ctx>(
     Ok(db_info)
 }
 
-pub async fn wal_apply_from_file<Ctx>(
+pub(crate) async fn wal_apply_from_file<Ctx>(
     coro: &Coro<Ctx>,
     frames_file: &Arc<dyn turso_core::File>,
     session: &mut DatabaseWalSession,
@@ -1949,7 +1949,7 @@ pub(crate) async fn wal_pull_to_staging<IO: SyncEngineIo, Ctx>(
     }
 }
 
-pub async fn wal_pull_to_file<IO: SyncEngineIo, Ctx>(
+async fn wal_pull_to_file<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     frames_file: &Arc<dyn turso_core::File>,
     revision: &Option<DatabasePullRevision>,
@@ -2124,7 +2124,7 @@ pub(crate) async fn pull_updates_to_staging<IO: SyncEngineIo, Ctx>(
 }
 
 /// Pull updates from remote to the separate file
-pub async fn wal_pull_to_file_v1<IO: SyncEngineIo, Ctx>(
+async fn wal_pull_to_file_v1<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     frames_file: &Arc<dyn turso_core::File>,
     revision: &str,
@@ -2264,18 +2264,18 @@ fn pulled_page_frame_info(
 
 #[derive(Debug)]
 pub struct PulledPage {
-    pub page_id: u64,
+    pub(crate) page_id: u64,
     pub page: Vec<u8>,
 }
 
 #[derive(Debug)]
-pub struct PulledPages {
-    pub db_pages: u64,
-    pub pages: Vec<PulledPage>,
+pub(crate) struct PulledPages {
+    pub(crate) db_pages: u64,
+    pub(crate) pages: Vec<PulledPage>,
 }
 
 /// Pull pages from remote, pages slice must be non-empty
-pub async fn pull_pages_v1<IO: SyncEngineIo, Ctx>(
+pub(crate) async fn pull_pages_v1<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     server_revision: &str,
     pages: &[u32],
@@ -2334,7 +2334,7 @@ pub async fn pull_pages_v1<IO: SyncEngineIo, Ctx>(
 }
 
 /// Pull updates from remote to the separate file
-pub async fn wal_pull_to_file_legacy<IO: SyncEngineIo, Ctx>(
+async fn wal_pull_to_file_legacy<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     frames_file: &Arc<dyn turso_core::File>,
     mut generation: u64,
@@ -2495,14 +2495,14 @@ pub async fn wal_push<IO: SyncEngineIo, Ctx>(
     }
 }
 
-pub const TURSO_SYNC_TABLE_NAME: &str = "turso_sync_last_change_id";
-pub const TURSO_SYNC_CREATE_TABLE: &str =
+const TURSO_SYNC_TABLE_NAME: &str = "turso_sync_last_change_id";
+const TURSO_SYNC_CREATE_TABLE: &str =
     "CREATE TABLE IF NOT EXISTS turso_sync_last_change_id (client_id TEXT PRIMARY KEY, pull_gen INTEGER, change_id INTEGER)";
-pub const TURSO_SYNC_INSERT_LAST_CHANGE_ID: &str =
+const TURSO_SYNC_INSERT_LAST_CHANGE_ID: &str =
     "INSERT INTO turso_sync_last_change_id(client_id, pull_gen, change_id) VALUES (?, ?, ?)";
-pub const TURSO_SYNC_UPSERT_LAST_CHANGE_ID: &str =
+const TURSO_SYNC_UPSERT_LAST_CHANGE_ID: &str =
     "INSERT INTO turso_sync_last_change_id(client_id, pull_gen, change_id) VALUES (?, ?, ?) ON CONFLICT(client_id) DO UPDATE SET pull_gen=excluded.pull_gen, change_id=excluded.change_id";
-pub const TURSO_SYNC_UPDATE_LAST_CHANGE_ID: &str =
+const TURSO_SYNC_UPDATE_LAST_CHANGE_ID: &str =
     "UPDATE turso_sync_last_change_id SET pull_gen = ?, change_id = ? WHERE client_id = ?";
 const TURSO_SYNC_SELECT_LAST_CHANGE_ID: &str =
     "SELECT pull_gen, change_id FROM turso_sync_last_change_id WHERE client_id = ?";
@@ -2533,7 +2533,7 @@ fn convert_to_args(
 /// Lists user-created tables (i.e. anything beyond sqlite/turso internals).
 /// Used to decide whether local data exists that a replace-base apply would
 /// need to preserve.
-pub async fn list_user_tables<Ctx>(
+pub(crate) async fn list_user_tables<Ctx>(
     coro: &Coro<Ctx>,
     conn: &Arc<turso_core::Connection>,
 ) -> Result<Vec<String>> {
@@ -2552,7 +2552,7 @@ pub async fn list_user_tables<Ctx>(
     Ok(names)
 }
 
-pub async fn has_table<Ctx>(
+pub(crate) async fn has_table<Ctx>(
     coro: &Coro<Ctx>,
     conn: &Arc<turso_core::Connection>,
     table_name: &str,
@@ -2582,7 +2582,7 @@ pub async fn has_table<Ctx>(
 /// records that store a NULL change type. `sqlite_schema` rows are always counted even
 /// though push drops the ones which describe internal objects: telling those apart needs
 /// the row payload decoded, so this can overcount DDL on internal tables.
-pub async fn count_local_changes<Ctx>(
+pub(crate) async fn count_local_changes<Ctx>(
     coro: &Coro<Ctx>,
     conn: &Arc<turso_core::Connection>,
     opts: &DatabaseSyncEngineOpts,
@@ -2622,7 +2622,7 @@ pub async fn count_local_changes<Ctx>(
 /// local schema. This is used after page-based apply paths, where no logical
 /// schema identity operations are decoded but future logical pulls may depend
 /// on an existing map.
-pub async fn read_logical_replay_table_map<Ctx>(
+pub(crate) async fn read_logical_replay_table_map<Ctx>(
     coro: &Coro<Ctx>,
     conn: &Arc<turso_core::Connection>,
 ) -> Result<BTreeMap<u64, String>> {
@@ -2652,7 +2652,7 @@ pub async fn read_logical_replay_table_map<Ctx>(
     Ok(map)
 }
 
-pub async fn max_local_change_id<Ctx>(
+pub(crate) async fn max_local_change_id<Ctx>(
     coro: &Coro<Ctx>,
     conn: &Arc<turso_core::Connection>,
 ) -> Result<Option<i64>> {
@@ -2677,7 +2677,7 @@ pub async fn max_local_change_id<Ctx>(
 
 /// Read the CDC change-id sequence watermark: the first change id that is NOT
 /// yet safe for the push loop to consume.
-pub async fn read_cdc_sequence_watermark<Ctx>(
+pub(crate) async fn read_cdc_sequence_watermark<Ctx>(
     coro: &Coro<Ctx>,
     conn: &Arc<turso_core::Connection>,
     cdc_table: &str,
@@ -2706,7 +2706,7 @@ pub async fn read_cdc_sequence_watermark<Ctx>(
 /// publish it to the schema cache shared by all connections: when the caller is inside a
 /// transaction, the table is not committed yet and other connections must not compile statements
 /// against it.
-pub async fn update_last_change_id<Ctx>(
+pub(crate) async fn update_last_change_id<Ctx>(
     coro: &Coro<Ctx>,
     conn: &Arc<turso_core::Connection>,
     client_id: &str,
@@ -2762,7 +2762,7 @@ pub async fn update_last_change_id<Ctx>(
 }
 
 /// Ensures the local high-water mark table exists and publishes schema changes.
-pub fn ensure_sync_last_change_id_table(conn: &Arc<turso_core::Connection>) -> Result<()> {
+pub(crate) fn ensure_sync_last_change_id_table(conn: &Arc<turso_core::Connection>) -> Result<()> {
     create_sync_last_change_id_table(conn)?;
     conn.publish_schema_if_newer();
     Ok(())
@@ -2775,7 +2775,7 @@ fn create_sync_last_change_id_table(conn: &Arc<turso_core::Connection>) -> Resul
     Ok(())
 }
 
-pub async fn read_last_change_id<Ctx>(
+pub(crate) async fn read_last_change_id<Ctx>(
     coro: &Coro<Ctx>,
     conn: &Arc<turso_core::Connection>,
     client_id: &str,
@@ -2811,7 +2811,7 @@ pub async fn read_last_change_id<Ctx>(
     }
 }
 
-pub async fn fetch_last_change_id<IO: SyncEngineIo, Ctx>(
+async fn fetch_last_change_id<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     source_conn: &Arc<turso_core::Connection>,
     client_id: &str,
@@ -2898,7 +2898,7 @@ pub async fn fetch_last_change_id<IO: SyncEngineIo, Ctx>(
     Ok((source_pull_gen, last_change_id))
 }
 
-pub async fn push_logical_changes<IO: SyncEngineIo, Ctx>(
+pub(crate) async fn push_logical_changes<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     source: &DatabaseTape,
     client_id: &str,
@@ -3238,7 +3238,7 @@ async fn send_push_batch<IO: SyncEngineIo, Ctx>(
     Ok((rows_changed, last_change_id.unwrap_or(0)))
 }
 
-pub async fn apply_transformation<IO: SyncEngineIo, Ctx>(
+pub(crate) async fn apply_transformation<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     changes: &[DatabaseTapeRowChange],
     generator: &DatabaseReplayGenerator,
@@ -3298,7 +3298,7 @@ pub async fn apply_transformation<IO: SyncEngineIo, Ctx>(
     Ok(transformed)
 }
 
-pub async fn read_wal_salt<Ctx>(
+pub(crate) async fn read_wal_salt<Ctx>(
     coro: &Coro<Ctx>,
     wal: &Arc<dyn turso_core::File>,
 ) -> Result<Option<Vec<u32>>> {
@@ -3347,7 +3347,7 @@ pub async fn checkpoint_wal_file<Ctx>(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub async fn bootstrap_db_file<IO: SyncEngineIo, Ctx>(
+pub(crate) async fn bootstrap_db_file<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     io: &Arc<dyn turso_core::IO>,
     main_db_path: &str,
@@ -3628,7 +3628,7 @@ async fn pull_chunks_into_file<IO: SyncEngineIo, Ctx>(
     }
 }
 
-pub async fn bootstrap_db_file_v1<IO: SyncEngineIo, Ctx>(
+async fn bootstrap_db_file_v1<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     io: &Arc<dyn turso_core::IO>,
     main_db_path: &str,
@@ -3777,7 +3777,7 @@ fn decode_page(header: &PullUpdatesRespProtoBody, page_data: PageData) -> Result
     Ok(page)
 }
 
-pub async fn bootstrap_db_file_legacy<IO: SyncEngineIo, Ctx>(
+async fn bootstrap_db_file_legacy<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     io: &Arc<dyn turso_core::IO>,
     main_db_path: &str,
@@ -3814,7 +3814,10 @@ pub async fn bootstrap_db_file_legacy<IO: SyncEngineIo, Ctx>(
 }
 
 /// fsync the given file, yielding on the coro until the sync completion finishes.
-pub async fn sync_file<Ctx>(coro: &Coro<Ctx>, file: &Arc<dyn turso_core::File>) -> Result<()> {
+pub(crate) async fn sync_file<Ctx>(
+    coro: &Coro<Ctx>,
+    file: &Arc<dyn turso_core::File>,
+) -> Result<()> {
     let c = file.sync(Completion::new_sync(|_| {}), FileSyncType::Fsync)?;
     wait_file_completion(coro, &c).await
 }
@@ -3832,7 +3835,7 @@ pub(crate) async fn wait_file_completion<Ctx>(
     Ok(())
 }
 
-pub async fn reset_wal_file<Ctx>(
+pub(crate) async fn reset_wal_file<Ctx>(
     coro: &Coro<Ctx>,
     wal: Arc<dyn turso_core::File>,
     frames_count: u64,
@@ -4031,7 +4034,7 @@ async fn db_bootstrap_http<IO: SyncEngineIo, Ctx>(
     Ok(completion)
 }
 
-pub async fn wait_ok_status<Ctx>(
+async fn wait_ok_status<Ctx>(
     coro: &Coro<Ctx>,
     completion: &impl DataCompletion<u8>,
     operation: &'static str,
@@ -4051,10 +4054,7 @@ pub async fn wait_ok_status<Ctx>(
     }
 }
 
-pub async fn wait_status<Ctx, T>(
-    coro: &Coro<Ctx>,
-    completion: &impl DataCompletion<T>,
-) -> Result<u16> {
+async fn wait_status<Ctx, T>(coro: &Coro<Ctx>, completion: &impl DataCompletion<T>) -> Result<u16> {
     while completion.status()?.is_none() {
         coro.yield_(SyncEngineIoResult::IO).await?;
     }
@@ -4062,7 +4062,7 @@ pub async fn wait_status<Ctx, T>(
 }
 
 #[inline(always)]
-pub fn read_varint(buf: &[u8]) -> Result<Option<(usize, usize)>> {
+fn read_varint(buf: &[u8]) -> Result<Option<(usize, usize)>> {
     let mut v: u64 = 0;
     for i in 0..9 {
         match buf.get(i) {
@@ -4081,7 +4081,7 @@ pub fn read_varint(buf: &[u8]) -> Result<Option<(usize, usize)>> {
     )))
 }
 
-pub async fn wait_proto_message<Ctx, T: prost::Message + Default>(
+async fn wait_proto_message<Ctx, T: prost::Message + Default>(
     coro: &Coro<Ctx>,
     completion: &impl DataCompletion<u8>,
     network_stats: &DataStats,
@@ -4165,7 +4165,7 @@ fn poll_proto_message<T: prost::Message + Default>(
     }
 }
 
-pub async fn wait_all_results<Ctx, T: Clone>(
+pub(crate) async fn wait_all_results<Ctx, T: Clone>(
     coro: &Coro<Ctx>,
     completion: &impl DataCompletion<T>,
     stats: Option<&DataStats>,
@@ -4348,7 +4348,7 @@ mod tests {
     }
 
     #[test]
-    pub fn wait_proto_message_test() {
+    fn wait_proto_message_test() {
         let mut data = Vec::new();
         for i in 0..1024 {
             let page = PageData {
@@ -6998,7 +6998,7 @@ mod tests {
     /// first. CREATE statements must be rewritten with IF NOT EXISTS so the
     /// remote replay stays idempotent instead of failing with "already exists".
     #[test]
-    pub fn test_pushed_create_ddl_is_rewritten_as_if_not_exists() {
+    fn test_pushed_create_ddl_is_rewritten_as_if_not_exists() {
         let rewritten =
             super::rewrite_create_ddl_as_if_not_exists("CREATE TABLE q (x, y, z)").unwrap();
         assert!(
@@ -7014,7 +7014,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_non_create_ddl_is_not_rewritten() {
+    fn test_non_create_ddl_is_not_rewritten() {
         assert!(super::rewrite_create_ddl_as_if_not_exists("ALTER TABLE q ADD COLUMN w").is_none());
         assert!(super::rewrite_create_ddl_as_if_not_exists("DROP TABLE q").is_none());
         assert!(super::rewrite_create_ddl_as_if_not_exists("not valid sql").is_none());

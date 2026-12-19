@@ -2,6 +2,7 @@ use super::*;
 use crate::dialect::CastDecision;
 use crate::translate::catalog::{AggregateClauses, WrittenCall};
 use crate::types::StrictType;
+use compact_str::CompactString;
 
 /// Reason why [translate_expr_no_constant_opt()] was called.
 #[derive(Debug)]
@@ -428,8 +429,8 @@ fn translate_subquery_result_expr(
             for (i, lhs_column) in lhs_columns.iter().enumerate() {
                 let read_as = read_untyped_operand_as(lhs_column, resolver.schema(), || {
                     let column_types = resolver
-                        .in_subquery_column_types
-                        .get(*subquery_id)
+                        .subqueries
+                        .in_column_types(*subquery_id)
                         .ok_or_else(|| {
                             LimboError::InternalError(format!(
                                 "IN subquery {subquery_id} has no result column types"
@@ -491,7 +492,7 @@ fn translate_subquery_result_expr(
                     program.emit_insn(Insn::Affinity {
                         start_reg: lhs_column_regs_start,
                         count,
-                        affinities: affinity_str.as_ref().clone(),
+                        affinities: CompactString::from(affinity_str.as_str()),
                     });
                 }
             }
@@ -638,9 +639,10 @@ fn translate_subquery_result_expr(
                     constraint_info: None,
                     target_reg: row_count_reg,
                     err_code: SQLITE_ERROR,
-                    description: "more than one row returned by a subquery used as an expression"
-                        .to_string(),
-                    on_error: None,
+                    description: CompactString::const_new(
+                        "more than one row returned by a subquery used as an expression",
+                    ),
+                    on_error: crate::error::ErrorAction::Abort,
                 });
             }
             program.emit_insn(Insn::Copy {
@@ -885,12 +887,14 @@ fn translate_cast_expr(
     let ast::Expr::Cast { expr, type_name } = expr else {
         unreachable!("translate_cast_expr expects Expr::Cast");
     };
+    // A new step that can fail must also make `cast_can_fail` answer "can
+    // fail", or a plan that stops at the first matching row hides its error.
+    let env = TypeEnv::new(referenced_tables, resolver);
     let applied = apply_dialect_cast(
-        referenced_tables,
         expr,
         type_name.as_ref(),
         crate::dialect::CastContext::Explicit,
-        resolver,
+        &env,
     )?;
     let operand = match &applied {
         CastDecision::Applied(operand) => operand,
@@ -910,7 +914,7 @@ fn translate_cast_expr(
     )?;
 
     if let (CastDecision::EngineRules, Some(tn)) = (&applied, type_name) {
-        let source = type_of(expr, &TypeEnv::new(referenced_tables, resolver));
+        let source = type_of(expr, &env);
         let target = custom_type_cast_chain(tn, resolver.schema())?;
         check_cast_from_text_input_type(&source, target.as_ref(), tn, resolver)?;
         emit_output_before_cast(program, &source, tn, target_register, resolver)?;
@@ -1115,27 +1119,66 @@ fn subscript_of_type(
     }
 }
 
+/// Whether the CAST of `operand` to `type_name` can fail for some value of
+/// `operand`. Only the engine's affinity cast, with no custom type at either
+/// end, never fails. Each other step of [translate_cast_expr] can reject a
+/// value, so this answers "can fail" for all of them, also where a step
+/// happens to accept every value.
+pub(super) fn cast_can_fail(operand: &ast::Expr, type_name: &ast::Type, env: &TypeEnv) -> bool {
+    // Every check before the last returns "can fail", so the order does not
+    // change the answer. The cheap checks come first: the dialect's decision
+    // can copy the operand.
+    if type_name.array_dimensions > 0 {
+        return true;
+    }
+    // An error here also fails the translation of the CAST, so the answer
+    // only picks a plan; "can fail" keeps the plan the query had.
+    if !matches!(custom_type_cast_chain(type_name, env.schema()), Ok(None)) {
+        return true;
+    }
+    let source = type_of(operand, env);
+    let source_element = match &source {
+        ExprType::Array { element, .. } => &**element,
+        source => source,
+    };
+    if matches!(source_element, ExprType::Custom { .. }) {
+        return true;
+    }
+    match apply_dialect_cast(
+        operand,
+        Some(type_name),
+        crate::dialect::CastContext::Explicit,
+        env,
+    ) {
+        Ok(CastDecision::EngineRules) => false,
+        // The dialect's conversion can reject a value, such as `'abc'::int`
+        // in PostgreSQL.
+        // FIXME(pg-catalog): This counts every cast that the dialect applies
+        // as one that can fail, also casts that cannot, such as int4 to int8.
+        // A lookup in pg_cast and pg_proc replaces this: the pg_cast entry of
+        // int4 to int8 uses the function int8(integer), which pg_proc marks
+        // proleakproof, so it raises no error. text to int4 has no pg_cast
+        // entry; it uses the input function of int4, which can fail.
+        Ok(CastDecision::Applied(_)) => true,
+        // The translation of the CAST raises the same error.
+        Err(_) => true,
+    }
+}
+
 /// What the dialect decides about the CAST of `operand`. A CAST without a
 /// type name is SQLite's, and goes by the rules of the engine.
-pub(crate) fn apply_dialect_cast(
-    referenced_tables: Option<&TableReferences>,
+fn apply_dialect_cast(
     operand: &ast::Expr,
     type_name: Option<&ast::Type>,
     context: crate::dialect::CastContext,
-    resolver: &Resolver,
+    env: &TypeEnv,
 ) -> Result<CastDecision> {
     let Some(type_name) = type_name else {
         return Ok(CastDecision::EngineRules);
     };
 
     use super::expr_type::{cast_source_of, cast_target_of, type_ref_of_name, written_type_params};
-    let source = || {
-        cast_source_of(
-            operand,
-            &TypeEnv::new(referenced_tables, resolver),
-            resolver.schema(),
-        )
-    };
+    let source = || cast_source_of(operand, env, env.schema());
     let target = cast_target_of(
         type_ref_of_name(
             &crate::util::dequote(&type_name.name),
@@ -1144,15 +1187,12 @@ pub(crate) fn apply_dialect_cast(
                 .into_iter()
                 .map(|param| *param)
                 .collect(),
-            resolver.schema(),
+            env.schema(),
         ),
-        resolver.schema(),
+        env.schema(),
     )?;
 
-    resolver
-        .catalog
-        .dialect
-        .apply_cast(operand, &source, &target, context)
+    env.dialect().apply_cast(operand, &source, &target, context)
 }
 
 /// Emits a CAST of the value in `reg` to the custom type `type_name`, whose
@@ -3125,8 +3165,8 @@ fn translate_raise_expr(
             program.emit_insn(Insn::Halt {
                 constraint_info: None,
                 err_code: 0,
-                description: String::new(),
-                on_error: Some(ResolveType::Ignore),
+                description: CompactString::default(),
+                on_error: crate::vdbe::insn::HaltAction::Ignore,
                 description_reg: None,
             });
         }
@@ -3134,6 +3174,8 @@ fn translate_raise_expr(
             if !in_trigger && *resolve_type != ResolveType::Abort {
                 crate::bail_parse_error!("RAISE() may only be used within a trigger-program");
             }
+
+            let action = crate::error::ErrorAction::from_resolve_type(*resolve_type);
             let err_code = if in_trigger {
                 SQLITE_CONSTRAINT_TRIGGER
             } else {
@@ -3145,8 +3187,8 @@ fn translate_raise_expr(
                         program.emit_insn(Insn::Halt {
                             constraint_info: None,
                             err_code,
-                            description: sanitize_string(s),
-                            on_error: Some(*resolve_type),
+                            description: sanitize_string(s).into(),
+                            on_error: crate::vdbe::insn::HaltAction::Raise(action),
                             description_reg: None,
                         });
                     }
@@ -3157,8 +3199,8 @@ fn translate_raise_expr(
                         program.emit_insn(Insn::Halt {
                             constraint_info: None,
                             err_code,
-                            description: String::new(),
-                            on_error: Some(*resolve_type),
+                            description: CompactString::default(),
+                            on_error: crate::vdbe::insn::HaltAction::Raise(action),
                             description_reg: Some(crate::vdbe::insn::to_u32(reg)),
                         });
                     }
@@ -3310,7 +3352,7 @@ fn translate_parameter_expr(
         | ast::ParameterKind::Numbered
         | ast::ParameterKind::Declared(_)
         | ast::ParameterKind::Named(_) => {
-            let index = program.parameters.register_parameter(parameter);
+            let index = program.parameters.register_parameter(parameter)?;
             program.emit_insn(Insn::Variable {
                 index,
                 dest: target_register,

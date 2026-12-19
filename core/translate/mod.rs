@@ -14,45 +14,46 @@ pub(crate) mod bind;
 pub(crate) mod catalog;
 pub(crate) mod collate;
 mod compound_select;
-pub(crate) mod delete;
+mod delete;
 pub(crate) mod display;
 pub(crate) mod emitter;
 pub mod eqp;
 pub(crate) mod expand;
 pub(crate) mod expr;
 pub(crate) mod expr_context;
-pub(crate) mod expression_index;
-pub(crate) mod fkeys;
-pub(crate) mod foreign_key_check;
+mod expression_index;
+mod fkeys;
+mod foreign_key_check;
 pub(crate) mod group_by;
 pub(crate) mod index;
 pub(crate) mod insert;
 pub(crate) mod integrity_check;
 pub(crate) mod main_loop;
 pub(crate) mod optimizer;
-pub(crate) mod order_by;
+mod order_by;
 pub(crate) mod plan;
 pub(crate) mod planner;
 pub(crate) mod pragma;
-pub(crate) mod recursive_cte;
-pub(crate) mod result_column_types;
+mod recursive_cte;
+mod result_column_types;
 pub(crate) mod result_row;
 pub(crate) mod roles;
-pub(crate) mod rollback;
+mod rollback;
 pub(crate) mod row_security;
 pub(crate) mod schema;
 pub(crate) mod select;
 pub(crate) mod sequence;
-pub(crate) mod stmt_journal;
-pub(crate) mod stored_names;
-pub(crate) mod subquery;
-pub(crate) mod transaction;
+mod stmt_journal;
+mod stored_names;
+mod subprogram;
+mod subquery;
+mod transaction;
 pub(crate) mod trigger;
 pub(crate) mod trigger_exec;
-pub(crate) mod update;
-pub(crate) mod upsert;
-pub(crate) mod user_function;
-pub(crate) mod vacuum;
+mod update;
+mod upsert;
+mod user_function;
+mod vacuum;
 mod values;
 pub(crate) mod view;
 mod window;
@@ -148,6 +149,10 @@ pub fn translate(
     program.next_cte_id = next_cte;
     program.parameters = parameters;
     program.prologue();
+    resolver
+        .fork_shared
+        .trigger_bodies
+        .compile_for(&connection, &program);
     match stmt {
         Statement::Other { stmt, .. } if matches!(*stmt, ast::Stmt::Pragma { .. }) => {
             let ast::Stmt::Pragma { name, body } = *stmt else {
@@ -355,7 +360,7 @@ fn analyze_top_level<'a>(
     let mut parameters = crate::parameters::Parameters::new();
     walk_stmt_expressions(&stmt, &mut |expr| {
         if let ast::Expr::Parameter(parameter) = expr {
-            parameters.register_parameter(parameter);
+            parameters.register_parameter(parameter)?;
         }
         Ok(WalkControl::Continue)
     })?;
@@ -539,7 +544,7 @@ pub(crate) fn build_program(
 ///
 /// `root` is the scope that the statement starts from.
 #[turso_macros::trace_stack(detail = stmt_kind(&stmt))]
-pub fn translate_inner(
+fn translate_inner(
     stmt: Box<ast::Stmt>,
     resolver: &mut Resolver,
     program: &mut ProgramBuilder,
@@ -553,18 +558,25 @@ pub fn translate_inner(
     // each, and the statement's row-value and IN subqueries are set aside while
     // another statement is compiled. Only such a subprogram has a caller. The
     // resolver of each other statement is new and has nothing to set aside,
-    // and a set-aside for it allocates two empty maps for each prepare.
-    let callers_subqueries = program.flags.is_subprogram().then(|| {
-        (
-            std::mem::take(&mut resolver.row_value_subqueries),
-            std::mem::take(&mut resolver.in_subquery_column_types),
-        )
-    });
-    let result = analyze_statement(stmt, resolver, &mut program.binding(), connection, root)
-        .and_then(|stmt| translate_statement(stmt, resolver, program, connection, input));
-    if let Some((row_value_subqueries, in_subquery_column_types)) = callers_subqueries {
-        resolver.row_value_subqueries = row_value_subqueries;
-        resolver.in_subquery_column_types = in_subquery_column_types;
+    // and a set-aside for it allocates an empty layer for each prepare.
+    let callers_subqueries = program
+        .flags
+        .is_subprogram()
+        .then(|| std::mem::take(&mut resolver.subqueries));
+    // A trigger body that the statement fires is a program one level deeper.
+    // The closure borrows the resolver, so the call goes through a clone of
+    // the state that the resolver shares with its forks.
+    let shared = std::rc::Rc::clone(&resolver.fork_shared);
+    let result = shared.trigger_bodies.with_program_depth(
+        program.subprogram_depth(),
+        #[inline(always)]
+        || {
+            analyze_statement(stmt, resolver, &mut program.binding(), connection, root)
+                .and_then(|stmt| translate_statement(stmt, resolver, program, connection, input))
+        },
+    );
+    if let Some(subqueries) = callers_subqueries {
+        resolver.subqueries = subqueries;
     }
     result
 }
@@ -717,17 +729,22 @@ fn translate_statement(
     }
 
     if !program.flags.reads_stored_values() {
-        let branches: Vec<&[plan::ResultSetColumn]> = if program.result_column_branches.is_empty() {
-            vec![&program.result_columns]
+        // Only a compound SELECT has branches. The result columns of any other
+        // statement are its only branch, which needs no list.
+        program.result_array_decode = if program.result_column_branches.is_empty() {
+            result_row::array_decode_for_results(
+                &[program.result_columns.as_slice()],
+                &program.table_references,
+                resolver,
+            )
         } else {
-            program
+            let branches: Vec<&[plan::ResultSetColumn]> = program
                 .result_column_branches
                 .iter()
                 .map(Vec::as_slice)
-                .collect()
+                .collect();
+            result_row::array_decode_for_results(&branches, &program.table_references, resolver)
         };
-        program.result_array_decode =
-            result_row::array_decode_for_results(&branches, &program.table_references, resolver);
     }
 
     if connection.experimental_custom_types_enabled() {

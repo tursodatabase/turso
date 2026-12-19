@@ -16,10 +16,11 @@ use crate::dialect::{
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
 use crate::schema::{
-    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder, TypeDef,
+    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder, Trigger, TypeDef,
 };
 use crate::security::{policy::RowPolicy, roles::RoleId};
 use crate::sync::Arc;
+use crate::trigger_body::TriggerBodyBuilder;
 use crate::vdbe::Register;
 use crate::{Connection, Func, LimboError, OpenOptions, Result, Value};
 
@@ -40,12 +41,17 @@ impl Dialect for DialectThatCannotParse {
         true
     }
 
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
+    fn compile_trigger_body(
+        &self,
+        trigger: &Trigger,
+        _builder: &mut TriggerBodyBuilder<'_>,
+    ) -> Result<()> {
+        // A trigger comes from SQL, which this dialect cannot parse.
+        Err(asked_to_parse(&trigger.sql))
     }
 
     fn foreign_key_comparison_lookup(&self) -> super::ForeignKeyComparisonLookup {
-        |_, _| super::ForeignKeyComparison::StoredValues
+        |_, _, _| super::ForeignKeyComparison::StoredValues
     }
 
     fn unchanged_child_key_check(&self) -> super::UnchangedChildKeyCheck {

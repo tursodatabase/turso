@@ -125,7 +125,7 @@ impl IO for MemoryYieldIO {
     }
 }
 
-pub struct MemoryYieldFile {
+struct MemoryYieldFile {
     path: String,
     store: MemStore,
     pending: Arc<Mutex<VecDeque<Deferred>>>,

@@ -2,10 +2,10 @@ use super::*;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ConditionMetadata {
-    pub jump_if_condition_is_true: bool,
-    pub jump_target_when_true: BranchOffset,
-    pub jump_target_when_false: BranchOffset,
-    pub jump_target_when_null: BranchOffset,
+    pub(crate) jump_if_condition_is_true: bool,
+    pub(crate) jump_target_when_true: BranchOffset,
+    pub(crate) jump_target_when_false: BranchOffset,
+    pub(crate) jump_target_when_null: BranchOffset,
 }
 
 impl ConditionMetadata {
@@ -92,7 +92,7 @@ pub(super) fn translate_between_expr(
     Ok(target_register)
 }
 
-pub(super) fn build_between_terms(
+fn build_between_terms(
     lhs: ast::Expr,
     not: bool,
     start: ast::Expr,

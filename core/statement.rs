@@ -114,7 +114,7 @@ impl StatementOrigin {
 
     /// Whether the statement counts toward
     /// `Connection::n_active_root_statements`.
-    pub(crate) const fn is_top_level(self) -> bool {
+    const fn is_top_level(self) -> bool {
         matches!(
             self,
             Self::Root | Self::EngineMetadataRead | Self::EngineSchemaWrite
@@ -189,7 +189,7 @@ pub struct ColumnTypeInfo {
     pub kind: ColumnTypeKind,
     /// The type that the dialect assigned to the column, such as a pg_type
     /// oid and type modifier. `None` when the dialect assigned none.
-    pub dialect_type: Option<crate::ast::DialectType>,
+    pub(crate) dialect_type: Option<crate::ast::DialectType>,
 }
 
 /// Classification of a result column's declared type.
@@ -244,8 +244,9 @@ pub struct Statement {
     query_mode: QueryMode,
     /// Flag to show if the statement was busy
     busy: bool,
-    /// Busy handler state for tracking invocations and timeouts
-    busy_handler_state: Option<BusyHandlerState>,
+    /// Busy handler state for tracking invocations and timeouts. Boxed,
+    /// because few steps are busy and the state is 48 bytes.
+    busy_handler_state: Option<Box<BusyHandlerState>>,
     /// Per-execution timeout override for this statement.
     /// - `None`: use connection default
     /// - `Some(Some(duration))`: override with a query-specific timeout
@@ -266,7 +267,8 @@ pub struct Statement {
     counted_as_active_root: bool,
     /// Post-ANALYZE stats refresh still in flight. `_step` drives it, handing
     /// its waits to the caller, and reports `Done` only once it has finished.
-    analyze_refresh: Option<RefreshAnalyzeStatsState>,
+    /// Boxed, because only ANALYZE has one and the state is 72 bytes.
+    analyze_refresh: Option<Box<RefreshAnalyzeStatsState>>,
     /// True for the parked statement backing an incremental blob handle.
     /// Counted separately in `Connection::n_active_blob_statements` so
     /// explicit checkpoints can subtract it — an open blob handle must not
@@ -404,7 +406,7 @@ impl Statement {
         self.tail_offset
     }
 
-    pub fn get_trigger(&self) -> Option<Arc<Trigger>> {
+    pub(crate) fn get_trigger(&self) -> Option<Arc<Trigger>> {
         self.program.trigger.clone()
     }
 
@@ -490,13 +492,13 @@ impl Statement {
             .store(n, crate::sync::atomic::Ordering::SeqCst);
     }
 
-    pub fn n_total_change(&self) -> i64 {
+    pub(crate) fn n_total_change(&self) -> i64 {
         self.state
             .n_total_change
             .load(crate::sync::atomic::Ordering::SeqCst)
     }
 
-    pub fn set_mv_tx(&mut self, mv_tx: Option<(u64, TransactionMode)>) {
+    pub(crate) fn set_mv_tx(&mut self, mv_tx: Option<(u64, TransactionMode)>) {
         self.connection.set_mv_tx(mv_tx);
     }
 
@@ -684,7 +686,7 @@ impl Statement {
     /// `sqlite_stat1` scan waits and `Done` once it finished or gave up; the
     /// refresh is best-effort, so its errors are logged, not surfaced.
     fn drive_analyze_refresh(&mut self, waker: Option<&Waker>) -> Result<StepResult> {
-        let Some(refresh) = self.analyze_refresh.as_mut() else {
+        let Some(refresh) = self.analyze_refresh.as_deref_mut() else {
             return Ok(StepResult::Done);
         };
         match refresh_analyze_stats_nonblock(&self.connection, refresh) {
@@ -843,7 +845,7 @@ impl Statement {
                 // for another transaction, and only the caller's scheduler can
                 // let that transaction run. Until it finishes this statement
                 // keeps reporting IO/Yield, then Done.
-                self.analyze_refresh = Some(RefreshAnalyzeStatsState::Start);
+                self.analyze_refresh = Some(Box::new(RefreshAnalyzeStatsState::Start));
                 return self.drive_analyze_refresh(waker);
             }
         } else {
@@ -858,7 +860,7 @@ impl Statement {
             // Initialize or get existing busy handler state
             let busy_state = self
                 .busy_handler_state
-                .get_or_insert_with(|| BusyHandlerState::new(now));
+                .get_or_insert_with(|| Box::new(BusyHandlerState::new(now)));
 
             // Invoke the busy handler to determine if we should retry
             if busy_state.invoke(&handler, now) {
@@ -988,7 +990,7 @@ impl Statement {
     /// arming, busy handler, metrics recording, and schema retry.
     /// The parent statement handles all of those concerns.
     #[inline]
-    pub fn step_subprogram(&mut self) -> Result<StepResult> {
+    pub(crate) fn step_subprogram(&mut self) -> Result<StepResult> {
         self.stepped = true;
         self.program
             .step(
@@ -1723,7 +1725,7 @@ impl Statement {
         self.state.sequence_inner_commit = None;
     }
 
-    pub fn reset_best_effort(&mut self) {
+    pub(crate) fn reset_best_effort(&mut self) {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.reset())) {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
@@ -1745,7 +1747,7 @@ impl Statement {
     /// Skips transaction handling and abort(): the caller (op_program) has
     /// already handled trigger execution tracking. Only resets ProgramState
     /// fields so the subprogram can run again from the beginning.
-    pub fn reset_for_subprogram_reuse(&mut self) {
+    pub(crate) fn reset_for_subprogram_reuse(&mut self) {
         self.cleanup_orphaned_seq_inner_tx();
         self.state.reset(None, None);
         self.state
@@ -1812,7 +1814,7 @@ impl Statement {
                         &self.pager,
                         0,
                         "",
-                        None,
+                        crate::vdbe::insn::HaltAction::ABORT,
                         None,
                     ) {
                         Ok(vdbe::execute::InsnFunctionStepResult::Done) => {

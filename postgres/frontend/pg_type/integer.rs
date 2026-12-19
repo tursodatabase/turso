@@ -9,8 +9,8 @@ use turso_core::schema::{
 };
 use turso_core::types::{Conversion, Order, TextInput, Type};
 use turso_core::{Numeric, Result, Value};
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_INVALID_TEXT_REPRESENTATION, ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
 };
 
 /// One of PostgreSQL's integer types. A value is stored as an integer.
@@ -24,7 +24,7 @@ pub enum IntegerType {
 
 impl IntegerType {
     /// The name PostgreSQL gives the type in its messages.
-    pub fn sql_name(self) -> &'static str {
+    pub(super) fn sql_name(self) -> &'static str {
         match self {
             IntegerType::Int2 => "smallint",
             IntegerType::Int4 => "integer",
@@ -33,7 +33,7 @@ impl IntegerType {
     }
 
     /// The number in the type's name in pg_type: 2, 4 or 8.
-    pub(crate) fn digits(self) -> u8 {
+    pub(super) fn digits(self) -> u8 {
         match self {
             IntegerType::Int2 => 2,
             IntegerType::Int4 => 4,
@@ -41,7 +41,7 @@ impl IntegerType {
         }
     }
 
-    pub(crate) fn contains(self, integer: i64) -> bool {
+    pub(super) fn contains(self, integer: i64) -> bool {
         (self.min()..=self.max()).contains(&integer)
     }
 
@@ -63,7 +63,7 @@ impl IntegerType {
 
     pub(super) fn out_of_range(self) -> turso_core::LimboError {
         sqlstate_error(
-            SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+            ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
             format!("{} out of range", self.sql_name()),
             None,
         )
@@ -81,7 +81,7 @@ impl IntegerType {
     /// The integer that `text` is as input of the type, with the rules of
     /// PostgreSQL's integer input: white space around the number, a sign,
     /// decimal digits or `0x`, `0o` or `0b` digits, and `_` between digits.
-    pub fn parse(self, text: &str) -> Result<i64> {
+    pub(crate) fn parse(self, text: &str) -> Result<i64> {
         let number = read_integer_text(
             text,
             self.sql_name(),
@@ -138,7 +138,7 @@ pub(super) fn read_integer_text(
 ) -> Result<IntegerText> {
     let invalid = || {
         sqlstate_error(
-            SQLSTATE_INVALID_TEXT_REPRESENTATION,
+            ERRCODE_INVALID_TEXT_REPRESENTATION,
             format!("invalid input syntax for type {type_name}: \"{text}\""),
             None,
         )
@@ -195,7 +195,7 @@ pub(super) fn read_integer_text(
 
 pub(super) fn integer_text_out_of_range(text: &str, type_name: &str) -> turso_core::LimboError {
     sqlstate_error(
-        SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+        ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
         format!("value \"{text}\" is out of range for type {type_name}"),
         None,
     )

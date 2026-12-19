@@ -18,7 +18,7 @@ mod commands {
 mod input {
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     #[allow(dead_code)]
-    pub enum OutputMode {
+    pub(crate) enum OutputMode {
         List,
         Pretty,
         Line,
@@ -50,10 +50,10 @@ use turso_pg_server::TursoPgServer;
 // Statics
 // ---------------------------------------------------------------------------
 
-pub static HOME_DIR: LazyLock<PathBuf> =
+static HOME_DIR: LazyLock<PathBuf> =
     LazyLock::new(|| dirs::home_dir().expect("Could not determine home directory"));
 
-pub static HISTORY_FILE: LazyLock<PathBuf> = LazyLock::new(|| HOME_DIR.join(".tursopg_history"));
+static HISTORY_FILE: LazyLock<PathBuf> = LazyLock::new(|| HOME_DIR.join(".tursopg_history"));
 
 const PROMPT: &str = "tursopg> ";
 const PROMPT_CONT: &str = "tursopg-> ";

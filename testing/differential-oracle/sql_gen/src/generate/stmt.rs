@@ -295,7 +295,9 @@ fn dispatch_stmt_generation<C: Capabilities>(
         StmtKind::CreateIndex => generate_create_index(generator, ctx),
         StmtKind::DropIndex => generate_drop_index(generator, ctx),
         StmtKind::PragmaForeignKeyList => generate_pragma_foreign_key_list(generator, ctx),
-        StmtKind::PragmaDeferForeignKeys => Ok(generate_pragma_defer_foreign_keys(ctx)),
+        StmtKind::PragmaDeferForeignKeys => {
+            Ok(generate_pragma_defer_foreign_keys(generator.policy(), ctx))
+        }
         StmtKind::Begin => Ok(Stmt::Begin),
         StmtKind::Commit => Ok(Stmt::Commit),
         StmtKind::Rollback => Ok(generate_rollback(generator.policy(), ctx)),
@@ -524,9 +526,9 @@ pub(super) fn with_rowid_value(
     lit: Literal,
 ) -> Literal {
     let gap = KnownGap::MvccAssignsOtherRowids;
-    let is_rowid = column.primary_key
-        && column.data_type == DataType::Integer
-        && table.primary_key_columns().len() == 1;
+    let is_rowid = table
+        .rowid_alias()
+        .is_some_and(|rowid| rowid.name == column.name);
     if !matches!(lit, Literal::Null) || !is_rowid || !policy.avoids(gap) {
         return lit;
     }
@@ -957,10 +959,7 @@ pub(super) enum Write {
 }
 
 /// `conflict`, or no conflict clause when it would show on `table` a known
-/// gap that the policy avoids. UPDATE OR ROLLBACK on a STRICT table shows
-/// [`KnownGap::OrRollbackRollsBackOnTypeError`] too, but every profile has
-/// generated it since before this gap was found, so only INSERT avoids it:
-/// avoiding it in UPDATE would change the SQL of the other profiles.
+/// gap that the policy avoids.
 pub(super) fn without_conflict_gap(
     ctx: &mut Context,
     policy: &Policy,
@@ -973,11 +972,11 @@ pub(super) fn without_conflict_gap(
         ConflictClause::Replace if sqlite_may_keep_orphan(schema, table) => {
             KnownGap::ReplaceOrUpsertSkipsCheckInSqlite
         }
+        ConflictClause::Replace if replace_may_fail_on_later_unique_index(schema, table, write) => {
+            KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite
+        }
         ConflictClause::Ignore if table.strict && write == Write::Insert => {
             KnownGap::StrictTypeCheckBeforeRowidConflict
-        }
-        ConflictClause::Rollback if table.strict && write == Write::Insert => {
-            KnownGap::OrRollbackRollsBackOnTypeError
         }
         ConflictClause::Replace
         | ConflictClause::Ignore
@@ -1010,6 +1009,48 @@ pub(super) fn sqlite_may_keep_orphan(schema: &Schema, table: &Table) -> bool {
         .iter()
         .any(|fk| fk.on_delete == FkAction::SetNull || fk.on_update == FkAction::SetNull);
     references_changed || (sets_null && changed.iter().any(|t| schema.has_trigger(t)))
+}
+
+/// Whether a REPLACE write to `table` can show
+/// [`KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite`]: the
+/// write is an UPDATE of a table that can show the gap, or a table whose
+/// rows the write can change has a trigger and some table can show the gap.
+/// An UPDATE in the body of a trigger uses the conflict clause of the outer
+/// statement, and the schema does not record which tables a trigger writes.
+fn replace_may_fail_on_later_unique_index(schema: &Schema, table: &Table, write: Write) -> bool {
+    (write == Write::Update && later_unique_index_may_fail(schema, table))
+        || (tables_changed_by_write(schema, table)
+            .iter()
+            .any(|t| schema.has_trigger(t))
+            && schema
+                .tables
+                .iter()
+                .any(|t| later_unique_index_may_fail(schema, t)))
+}
+
+/// Whether UPDATE OR REPLACE of `table` can show
+/// [`KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite`]: the
+/// table has two or more UNIQUE indexes, and it has a foreign key or a
+/// foreign key references it, whatever the actions. This is broader than
+/// the cases that the gap lists, on purpose. An INTEGER PRIMARY KEY is the
+/// rowid, not an index, so it does not count.
+fn later_unique_index_may_fail(schema: &Schema, table: &Table) -> bool {
+    let referenced = schema
+        .tables
+        .iter()
+        .flat_map(|child| &child.foreign_keys)
+        .any(|fk| {
+            schema
+                .parent_of(fk)
+                .is_some_and(|parent| same_table(parent, table))
+        });
+    let rowid = table.rowid_alias();
+    let unique_indexes = schema
+        .candidate_keys(table)
+        .iter()
+        .filter(|key| !matches!((key.as_slice(), rowid), ([name], Some(r)) if *name == r.name))
+        .count();
+    (referenced || !table.foreign_keys.is_empty()) && unique_indexes >= 2
 }
 
 /// The tables whose rows a write to `table` can change: `table` itself, and
@@ -1055,7 +1096,7 @@ fn same_table(a: &Table, b: &Table) -> bool {
 
 /// Generate a DELETE statement.
 #[trace_gen(Origin::Delete)]
-pub fn generate_delete<C: Capabilities>(
+pub(crate) fn generate_delete<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Stmt, GenError> {
@@ -1139,6 +1180,22 @@ pub fn generate_create_table<C: Capabilities>(
         None => choose_dropped_parent(generator, ctx, target_db, false),
         Some(FkShape::MutualReference) => choose_dropped_parent(generator, ctx, target_db, true),
         Some(_) => None,
+    };
+    // A trigger body that was written for the dropped table can insert into
+    // the new table without its new INTEGER PRIMARY KEY, so that the engine
+    // chooses the rowid. A parent that never existed, such as the second
+    // table of a mutual reference, has no such body.
+    let rowid_gap = KnownGap::MvccAssignsOtherRowids;
+    let recreated_parent = match recreated_parent {
+        Some(parent)
+            if !generator.schema().triggers.is_empty()
+                && ctx.trigger_inserts_into(&qualified_table_name(target_db, &parent.name))
+                && generator.policy().avoids(rowid_gap) =>
+        {
+            ctx.record_avoided_gap(rowid_gap);
+            None
+        }
+        recreated_parent => recreated_parent,
     };
     let reused_name = if recreated_parent.is_none()
         && postgres
@@ -1868,7 +1925,7 @@ fn leaves_permuted_parent_key(schema: &Schema, index: &Index) -> bool {
 }
 
 /// Generate a PRAGMA foreign_key_list statement.
-pub fn generate_pragma_foreign_key_list<C: Capabilities>(
+fn generate_pragma_foreign_key_list<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Stmt, GenError> {
@@ -1886,13 +1943,20 @@ pub fn generate_pragma_foreign_key_list<C: Capabilities>(
 /// Generate `PRAGMA defer_foreign_keys`. Half of the statements set it ON,
 /// because ON defers every foreign key until COMMIT. A quarter set it OFF,
 /// and a quarter read it, which shows whether both engines reset the flag at
-/// the end of a transaction.
-fn generate_pragma_defer_foreign_keys(ctx: &mut Context) -> Stmt {
+/// the end of a transaction. To avoid
+/// [`KnownGap::RemovedForgottenOrphanUndercountsInSqlite`], a statement
+/// that would set it OFF in an open transaction reads it instead.
+fn generate_pragma_defer_foreign_keys(policy: &Policy, ctx: &mut Context) -> Stmt {
     let value = match ctx.gen_range(4) {
         0 => None,
         1 => Some(false),
         _ => Some(true),
     };
+    let gap = KnownGap::RemovedForgottenOrphanUndercountsInSqlite;
+    if value == Some(false) && ctx.transaction().is_open() && policy.avoids(gap) {
+        ctx.record_avoided_gap(gap);
+        return Stmt::PragmaDeferForeignKeys(None);
+    }
     Stmt::PragmaDeferForeignKeys(value)
 }
 
@@ -2083,13 +2147,21 @@ fn generate_trigger_body_stmt<C: Capabilities>(
         )
     })?;
 
+    let policy = generator.policy();
     match weights[idx].0 {
         TriggerBodyStmtKind::Insert => match generate_insert(generator, ctx)? {
-            Stmt::Insert(stmt) => Ok(TriggerStmt::Insert(stmt)),
+            Stmt::Insert(mut stmt) => {
+                stmt.conflict = without_replace_in_trigger_body(ctx, policy, stmt.conflict);
+                ctx.remember_trigger_insert_target(stmt.table.clone());
+                Ok(TriggerStmt::Insert(stmt))
+            }
             _ => unreachable!(),
         },
         TriggerBodyStmtKind::Update => match generate_update(generator, ctx)? {
-            Stmt::Update(stmt) => Ok(TriggerStmt::Update(stmt)),
+            Stmt::Update(mut stmt) => {
+                stmt.conflict = without_replace_in_trigger_body(ctx, policy, stmt.conflict);
+                Ok(TriggerStmt::Update(stmt))
+            }
             _ => unreachable!(),
         },
         TriggerBodyStmtKind::Delete => match generate_delete(generator, ctx)? {
@@ -2103,8 +2175,36 @@ fn generate_trigger_body_stmt<C: Capabilities>(
     }
 }
 
+/// `conflict`, or no conflict clause in place of OR REPLACE while the policy
+/// avoids [`KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite`].
+/// A trigger body runs after later statements change the schema, for
+/// example a new foreign key or a new UNIQUE index, so the check of
+/// [`without_conflict_gap`] when the generator writes the body is not
+/// enough.
+pub(super) fn without_replace_in_trigger_body(
+    ctx: &mut Context,
+    policy: &Policy,
+    conflict: Option<ConflictClause>,
+) -> Option<ConflictClause> {
+    let gap = KnownGap::UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite;
+    if matches!(conflict, Some(ConflictClause::Replace)) && policy.avoids(gap) {
+        ctx.record_avoided_gap(gap);
+        return None;
+    }
+    conflict
+}
+
+/// The qualified name of the table `name` in `database`, as
+/// [`Table::qualified_name`] writes it.
+fn qualified_table_name(database: Option<&str>, name: &str) -> String {
+    match database {
+        Some(db) => format!("{db}.{name}"),
+        None => name.to_string(),
+    }
+}
+
 /// Generate a DROP TRIGGER statement.
-pub fn generate_drop_trigger<C: Capabilities>(
+fn generate_drop_trigger<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Stmt, GenError> {

@@ -58,7 +58,7 @@ pub enum NewLabelId {
 /// that the catalog gives.
 pub struct AlteredEnum {
     pub values: Vec<EnumValue>,
-    pub provided_at: Option<usize>,
+    pub(crate) provided_at: Option<usize>,
 }
 
 /// The labels of an enum type after `ALTER TYPE` applies `body`, or None when
@@ -156,7 +156,7 @@ pub fn enum_identity_of(name: &str, values: &[EnumValue]) -> u64 {
 
 /// The ENCODE of an enum type: the id of a label, the id of a value that is
 /// stored already, or an error for any other value. `type_name` is the name of the type without quotes.
-pub(crate) fn enum_encode(type_name: &str, values: &[EnumValue]) -> ast::Expr {
+pub(super) fn enum_encode(type_name: &str, values: &[EnumValue]) -> ast::Expr {
     let invalid = ast::Expr::FunctionCall {
         name: ast::Name::exact("enum_invalid_label".to_string()),
         distinctness: None,
@@ -179,7 +179,7 @@ pub(crate) fn enum_encode(type_name: &str, values: &[EnumValue]) -> ast::Expr {
 }
 
 /// The OUTPUT of an enum type: the label of an id.
-pub(crate) fn enum_output(values: &[EnumValue]) -> TextOutput {
+pub(super) fn enum_output(values: &[EnumValue]) -> TextOutput {
     let values: Arc<[EnumValue]> = values.into();
     TextOutput::new(move |value| {
         let label = match value {

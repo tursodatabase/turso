@@ -22,6 +22,10 @@
 //! of the engine that read that table, and its unique indexes, thus see only
 //! rows that exist.
 //!
+//! A catalog without a unique index on integer columns, such as
+//! `pg_depend`, has no key. A statement cannot delete or replace a built-in
+//! row of such a catalog, and every query reads all its rows.
+//!
 //! Only some rows can be written (see [`Catalog::is_writable`]): a row of a
 //! pinned object cannot, and neither can a built-in row whose oid is that of
 //! another object in another release of PostgreSQL. A tombstone therefore
@@ -53,11 +57,12 @@ use turso_core::{
 use turso_ext::{
     ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode,
 };
+use turso_pg_catalog::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
 use turso_pg_catalog::{
-    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgDescription, PgEnum,
-    PgIndex, PgInitPrivs, PgNamespace, PgPolicy, PgSequence, RowObject, RowSink,
+    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgConstraint,
+    PgDepend, PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace, PgPolicy, PgSequence,
+    PgType, RowObject, RowSink,
 };
-use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
 
 use crate::casts::CastType;
 use crate::catalog::{PostgresDialect, TypingMode};
@@ -82,7 +87,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 8]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 11]> = LazyLock::new(|| {
     [
         // CREATE SCHEMA and DROP SCHEMA write it, and the schema loader
         // reads it.
@@ -92,6 +97,7 @@ static CATALOG_TABLES: LazyLock<[Catalog; 8]> = LazyLock::new(|| {
         Catalog::of::<PgDescription>(),
         // CREATE TYPE ... AS ENUM and DROP TYPE write it.
         Catalog::of::<PgEnum>(),
+        Catalog::of::<PgType>(),
         // No statement writes it yet. pg_dump compares the ACL of an object
         // with its row here.
         Catalog::of::<PgInitPrivs>(),
@@ -108,6 +114,14 @@ static CATALOG_TABLES: LazyLock<[Catalog; 8]> = LazyLock::new(|| {
         // the column or its table write it, and the load of the schema
         // state reads it.
         Catalog::of::<PgAttrdef>(),
+        // The statements that create and drop a table, add a constraint or
+        // drop a column write it, and the load of the schema state reads it.
+        Catalog::of::<PgConstraint>(),
+        // The statements that create and drop a table, an index, a
+        // constraint, a column default, a view or an owned sequence write
+        // it, and the load of the schema state reads the owner of each
+        // sequence.
+        Catalog::of::<PgDepend>(),
     ]
 });
 
@@ -127,6 +141,16 @@ pub(crate) fn overlay_columns(name: &str) -> Option<Vec<Column>> {
         .iter()
         .find(|catalog| catalog.name() == name)?;
     Some(catalog.table.columns().to_vec())
+}
+
+/// The stored table uses int4 for regproc. The generated column types
+/// distinguish procedure references from ordinary integers for output.
+pub(crate) fn is_type_procedure(table: &str, column: &str) -> bool {
+    table == PgType::NAME
+        && catalog::<PgType>()
+            .table
+            .get_column(column)
+            .is_some_and(|(index, _)| PgType::COLUMN_TYPES[index] == "regproc")
 }
 
 /// Whether `name` is the name of a catalog of [`CATALOG_TABLES`].
@@ -208,7 +232,7 @@ impl Catalog {
         let readers = table.columns().iter().map(BuiltinReader::of).collect();
         let key = C::ROWS.key_columns();
         assert!(
-            (1..=TOMBSTONE_KEY_COLUMNS).contains(&key.len()),
+            key.len() <= TOMBSTONE_KEY_COLUMNS,
             "a tombstone holds the key of a row of {}",
             C::NAME
         );
@@ -219,7 +243,7 @@ impl Catalog {
             ObjectCatalog::Column(column) => vec![object.oid_column, column],
         };
         assert!(
-            object_columns.iter().all(|column| key.contains(column)),
+            key.is_empty() || object_columns.iter().all(|column| key.contains(column)),
             "the key of {} has the columns of the object of a row",
             C::NAME
         );
@@ -252,7 +276,10 @@ impl Catalog {
             create_sql,
             select_sql,
         };
-        catalog.deletable = (0..C::ROWS.len())
+        // A tombstone names a built-in row by its key, so a catalog without
+        // a key has none.
+        let deletable = if key.is_empty() { 0 } else { C::ROWS.len() };
+        catalog.deletable = (0..deletable)
             .filter(|&index| {
                 let mut row = Vec::new();
                 C::ROWS.row(index, &mut ValueRow(&mut row));
@@ -401,7 +428,7 @@ impl Catalog {
         let writer = CatalogWriter::open_table(program, schema, TOMBSTONE_TABLE_NAME, 1)?
             .ok_or_else(|| {
                 sqlstate_error(
-                    SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+                    ERRCODE_READ_ONLY_SQL_TRANSACTION,
                     format!("the database has no {TOMBSTONE_TABLE_NAME} table"),
                     None,
                 )
@@ -527,9 +554,6 @@ impl BuiltinReader {
 /// FIXME(registered-types): The generator writes the SQL of a catalog in
 /// the syntax of the engine, as the engine stores the SQL of an internal
 /// table, so the internal dialect of the PostgreSQL dialect parses it.
-/// Each column has a type of PostgreSQL that the frontend registers, but
-/// not always the type of the column in PostgreSQL: a `regproc` is an
-/// `int4`.
 /// Once each column has its type, the generator writes PostgreSQL syntax.
 fn parse_catalog_sql(sql: &str) -> ast::Stmt {
     match parse_statement(catalog_dialect().get_internal_dialect().as_ref(), sql) {
@@ -567,7 +591,7 @@ fn column_names(table: &BTreeTable) -> Vec<&str> {
 /// The virtual table of a catalog of [`CATALOG_TABLES`]. It has the columns
 /// of the catalog and the hidden system column `tableoid` after them.
 #[derive(Clone, Copy)]
-pub(crate) struct CatalogVTab(&'static Catalog);
+struct CatalogVTab(&'static Catalog);
 
 impl std::fmt::Debug for CatalogVTab {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -724,7 +748,7 @@ impl RowSink for ValueRow<'_> {
 /// A cursor over the rows of a catalog: first the matching built-in rows
 /// without a tombstone, then the matching stored rows. It reads one row at a
 /// time.
-pub(crate) struct CatalogCursor {
+struct CatalogCursor {
     conn: Arc<Connection>,
     catalog: &'static Catalog,
     /// The built-in rows of the filter that the cursor did not read yet.
@@ -1118,7 +1142,7 @@ mod tests {
             .map(|column| column.ty_str.clone())
             .collect();
         assert_eq!(types, ["oid", "name", "oid", "text"]);
-        assert!(overlay_columns("pg_type").is_none());
+        assert!(overlay_columns("pg_type").is_some());
     }
 
     /// The overlay gives a `"char"` and a vector as the type stores it,

@@ -217,7 +217,7 @@ impl Policy {
     ///   columns: PostgreSQL has no such syntax;
     /// - generated columns: PostgreSQL requires an immutable expression that
     ///   does not read another generated column.
-    pub fn restrict_to_dialect(mut self) -> Self {
+    pub(crate) fn restrict_to_dialect(mut self) -> Self {
         match self.dialect {
             Dialect::Sqlite => {}
             Dialect::Postgres => {
@@ -428,7 +428,7 @@ impl Policy {
     // =========================================================================
 
     /// Select a statement kind from candidates based on weights.
-    pub fn select_stmt_kind(
+    pub(crate) fn select_stmt_kind(
         &self,
         ctx: &mut Context,
         candidates: &[StmtKind],
@@ -463,7 +463,7 @@ impl Policy {
     }
 
     /// Select from weighted items.
-    pub fn select_weighted<T: Clone>(
+    pub(crate) fn select_weighted<T: Clone>(
         &self,
         ctx: &mut Context,
         items: &[(T, u32)],
@@ -630,7 +630,7 @@ impl StmtWeights {
     }
 
     /// Get the weight for a statement kind.
-    pub fn weight_for(&self, kind: StmtKind) -> u32 {
+    pub(crate) fn weight_for(&self, kind: StmtKind) -> u32 {
         match kind {
             StmtKind::Select => self.select,
             StmtKind::Insert => self.insert,
@@ -702,26 +702,26 @@ impl StmtWeights {
 /// Weights for expression types.
 #[derive(Debug, Clone)]
 pub struct ExprWeights {
-    pub column_ref: u32,
-    pub literal: u32,
-    pub binary_op: u32,
+    pub(crate) column_ref: u32,
+    pub(crate) literal: u32,
+    pub(crate) binary_op: u32,
     pub unary_op: u32,
     pub function_call: u32,
     pub subquery: u32,
     pub case_expr: u32,
     pub cast: u32,
-    pub between: u32,
-    pub in_list: u32,
+    pub(crate) between: u32,
+    pub(crate) in_list: u32,
     pub in_subquery: u32,
-    pub is_null: u32,
+    pub(crate) is_null: u32,
     pub exists: u32,
     // Array expressions (default 0 — only enabled for array fuzzer)
-    pub array_literal: u32,
-    pub array_subscript: u32,
+    pub(crate) array_literal: u32,
+    pub(crate) array_subscript: u32,
     // Stubs (not yet implemented, weight 0)
     pub window_function: u32,
-    pub collate: u32,
-    pub raise: u32,
+    pub(crate) collate: u32,
+    pub(crate) raise: u32,
 }
 
 impl Default for ExprWeights {
@@ -753,7 +753,7 @@ impl Default for ExprWeights {
 
 impl ExprWeights {
     /// Get the weight for an expression kind.
-    pub fn weight_for(&self, kind: crate::trace::ExprKind) -> u32 {
+    pub(crate) fn weight_for(&self, kind: crate::trace::ExprKind) -> u32 {
         use crate::trace::ExprKind;
         match kind {
             ExprKind::ColumnRef => self.column_ref,
@@ -854,8 +854,8 @@ pub struct BinOpWeights {
     pub ge: u32,
 
     // Logical
-    pub and: u32,
-    pub or: u32,
+    pub(crate) and: u32,
+    pub(crate) or: u32,
 
     // Arithmetic
     pub add: u32,
@@ -865,14 +865,14 @@ pub struct BinOpWeights {
     pub modulo: u32,
 
     // Bitwise
-    pub bit_and: u32,
-    pub bit_or: u32,
-    pub left_shift: u32,
-    pub right_shift: u32,
+    pub(crate) bit_and: u32,
+    pub(crate) bit_or: u32,
+    pub(crate) left_shift: u32,
+    pub(crate) right_shift: u32,
 
     // String
-    pub concat: u32,
-    pub like: u32,
+    pub(crate) concat: u32,
+    pub(crate) like: u32,
     pub glob: u32,
 
     // Array (default 0 — only enabled for array fuzzer)
@@ -966,9 +966,9 @@ impl BinOpWeights {
 /// Weights for unary operators.
 #[derive(Debug, Clone)]
 pub struct UnaryOpWeights {
-    pub neg: u32,
+    pub(crate) neg: u32,
     pub not: u32,
-    pub bit_not: u32,
+    pub(crate) bit_not: u32,
     pub plus: u32,
 }
 
@@ -994,44 +994,44 @@ pub struct LiteralConfig {
     pub null_probability: f64,
 
     /// Minimum integer value.
-    pub int_min: i64,
+    pub(crate) int_min: i64,
 
     /// Maximum integer value.
-    pub int_max: i64,
+    pub(crate) int_max: i64,
 
     /// Minimum real value.
-    pub real_min: f64,
+    pub(crate) real_min: f64,
 
     /// Maximum real value.
-    pub real_max: f64,
+    pub(crate) real_max: f64,
 
     /// Minimum string length.
-    pub string_min_len: usize,
+    pub(crate) string_min_len: usize,
 
     /// Maximum string length.
     pub string_max_len: usize,
 
     /// Minimum blob size.
-    pub blob_min_size: usize,
+    pub(crate) blob_min_size: usize,
 
     /// Maximum blob size.
     pub blob_max_size: usize,
 
     /// Character set for generated strings.
-    pub string_charset: StringCharset,
+    pub(crate) string_charset: StringCharset,
 
     /// Weights for literal types.
     pub type_weights: LiteralTypeWeights,
 
     /// Minimum array size for array literal generation.
-    pub array_min_size: usize,
+    pub(crate) array_min_size: usize,
 
     /// Maximum array size for array literal generation.
-    pub array_max_size: usize,
+    pub(crate) array_max_size: usize,
 
     /// Probability [0.0, 1.0] of generating a boundary value (empty string,
     /// 1e308, -0.0, multibyte text, ...) instead of a random one.
-    pub edge_probability: f64,
+    pub(crate) edge_probability: f64,
 }
 
 impl Default for LiteralConfig {
@@ -1209,13 +1209,13 @@ impl Default for JoinTypeWeights {
 #[derive(Debug, Clone)]
 pub struct CteConfig {
     /// Maximum number of CTEs in a single WITH clause.
-    pub max_ctes: usize,
+    pub(crate) max_ctes: usize,
 
     /// Probability of generating column aliases for a CTE.
-    pub column_aliases_probability: f64,
+    pub(crate) column_aliases_probability: f64,
 
     /// Weights for CTE materialization hints.
-    pub materialization_weights: CteMaterializationWeights,
+    pub(crate) materialization_weights: CteMaterializationWeights,
 }
 
 impl Default for CteConfig {
@@ -1232,8 +1232,8 @@ impl Default for CteConfig {
 #[derive(Debug, Clone)]
 pub struct CteMaterializationWeights {
     pub default: u32,
-    pub materialized: u32,
-    pub not_materialized: u32,
+    pub(crate) materialized: u32,
+    pub(crate) not_materialized: u32,
 }
 
 impl Default for CteMaterializationWeights {
@@ -1275,16 +1275,16 @@ pub enum WindowFramePolicy {
 #[derive(Debug, Clone)]
 pub struct SelectConfig {
     /// Minimum number of columns in SELECT (0 means SELECT * is possible).
-    pub min_columns: usize,
+    pub(crate) min_columns: usize,
 
     /// Maximum number of columns in SELECT.
-    pub max_columns: usize,
+    pub(crate) max_columns: usize,
 
     /// Weight for SELECT * strategy.
-    pub select_star_weight: u32,
+    pub(crate) select_star_weight: u32,
 
     /// Weight for selecting a subset of table columns.
-    pub column_list_weight: u32,
+    pub(crate) column_list_weight: u32,
 
     /// Weight for selecting generated expressions.
     pub expression_list_weight: u32,
@@ -1296,7 +1296,7 @@ pub struct SelectConfig {
     pub where_probability: f64,
 
     /// Probability of generating ORDER BY clause.
-    pub order_by_probability: f64,
+    pub(crate) order_by_probability: f64,
 
     /// Probability of generating LIMIT clause.
     pub limit_probability: f64,
@@ -1306,7 +1306,7 @@ pub struct SelectConfig {
     pub require_order_by_with_limit: bool,
 
     /// Probability of generating OFFSET clause (only if LIMIT exists).
-    pub offset_probability: f64,
+    pub(crate) offset_probability: f64,
 
     /// Probability of generating GROUP BY clause.
     pub group_by_probability: f64,
@@ -1318,13 +1318,13 @@ pub struct SelectConfig {
     pub distinct_probability: f64,
 
     /// Probability of generating table alias.
-    pub table_alias_probability: f64,
+    pub(crate) table_alias_probability: f64,
 
     /// Probability of generating column alias.
     pub column_alias_probability: f64,
 
     /// Maximum offset value.
-    pub max_offset: u64,
+    pub(crate) max_offset: u64,
 
     /// Probability of WHERE clause in simple/subquery SELECT.
     pub subquery_where_probability: f64,
@@ -1338,13 +1338,13 @@ pub struct SelectConfig {
     pub subquery_aggregate_probability: f64,
 
     /// Order direction weights.
-    pub order_direction_weights: OrderDirectionWeights,
+    pub(crate) order_direction_weights: OrderDirectionWeights,
 
     /// Nulls ordering weights.
-    pub nulls_order_weights: NullsOrderWeights,
+    pub(crate) nulls_order_weights: NullsOrderWeights,
 
     /// Weight for ORDER BY using column references.
-    pub order_by_column_weight: u32,
+    pub(crate) order_by_column_weight: u32,
 
     /// Weight for ORDER BY using full expressions.
     pub order_by_expr_weight: u32,
@@ -1362,13 +1362,13 @@ pub struct SelectConfig {
     /// functions with bare column references.  For example, this prevents
     /// generating `SELECT COUNT(a) + b FROM t` which requires `b` to appear
     /// in a GROUP BY clause.  Default: `true`.
-    pub restrict_mixed_aggregates: bool,
+    pub(crate) restrict_mixed_aggregates: bool,
 
     /// Configuration for JOIN generation.
     pub join_config: JoinConfig,
 
     /// Configuration for CTE generation.
-    pub cte_config: CteConfig,
+    pub(crate) cte_config: CteConfig,
 
     /// Probability of generating a CTE (WITH clause).
     pub cte_probability: f64,
@@ -1377,19 +1377,19 @@ pub struct SelectConfig {
     pub compound_probability: f64,
 
     /// Maximum number of compound arms (each arm is a UNION/INTERSECT/EXCEPT SELECT).
-    pub compound_max_arms: usize,
+    pub(crate) compound_max_arms: usize,
 
     /// Probability of generating ORDER BY on a compound SELECT.
-    pub compound_order_by_probability: f64,
+    pub(crate) compound_order_by_probability: f64,
 
     /// Probability of generating LIMIT on a compound SELECT.
-    pub compound_limit_probability: f64,
+    pub(crate) compound_limit_probability: f64,
 
     /// Probability of generating WHERE on each compound arm.
-    pub compound_where_probability: f64,
+    pub(crate) compound_where_probability: f64,
 
     /// Weights for compound operator selection.
-    pub compound_operator_weights: CompoundOperatorWeights,
+    pub(crate) compound_operator_weights: CompoundOperatorWeights,
 
     /// Probability that each expression-list result column is generated
     /// as a window function (`func(...) OVER (...)`) rather than a
@@ -1403,10 +1403,10 @@ pub struct SelectConfig {
     pub window_frame_policy: WindowFramePolicy,
 
     /// Probability that a top-level SELECT has no FROM clause.
-    pub tableless_probability: f64,
+    pub(crate) tableless_probability: f64,
 
     /// Probability that a SELECT without FROM has a WHERE clause.
-    pub tableless_where_probability: f64,
+    pub(crate) tableless_where_probability: f64,
 
     /// Probability that a top-level SELECT reads from a subquery in FROM
     /// instead of a table.
@@ -1510,8 +1510,8 @@ impl SelectConfig {
 /// Weights for ORDER BY direction.
 #[derive(Debug, Clone)]
 pub struct OrderDirectionWeights {
-    pub asc: u32,
-    pub desc: u32,
+    pub(crate) asc: u32,
+    pub(crate) desc: u32,
     pub unspecified: u32,
 }
 
@@ -1528,9 +1528,9 @@ impl Default for OrderDirectionWeights {
 /// Weights for NULLS ordering.
 #[derive(Debug, Clone)]
 pub struct NullsOrderWeights {
-    pub first: u32,
-    pub last: u32,
-    pub unspecified: u32,
+    pub(crate) first: u32,
+    pub(crate) last: u32,
+    pub(crate) unspecified: u32,
 }
 
 impl Default for NullsOrderWeights {
@@ -1546,10 +1546,10 @@ impl Default for NullsOrderWeights {
 /// Weights for compound SELECT operator selection (UNION/INTERSECT/EXCEPT).
 #[derive(Debug, Clone)]
 pub struct CompoundOperatorWeights {
-    pub union: u32,
-    pub union_all: u32,
-    pub intersect: u32,
-    pub except: u32,
+    pub(crate) union: u32,
+    pub(crate) union_all: u32,
+    pub(crate) intersect: u32,
+    pub(crate) except: u32,
 }
 
 impl Default for CompoundOperatorWeights {
@@ -1571,13 +1571,13 @@ impl Default for CompoundOperatorWeights {
 #[derive(Debug, Clone)]
 pub struct InsertConfig {
     /// Minimum number of rows to insert.
-    pub min_rows: usize,
+    pub(crate) min_rows: usize,
 
     /// Maximum number of rows to insert.
     pub max_rows: usize,
 
     /// Probability of specifying all columns explicitly.
-    pub explicit_columns_probability: f64,
+    pub(crate) explicit_columns_probability: f64,
 
     /// Probability of using DEFAULT for a nullable column.
     pub default_probability: f64,
@@ -1592,36 +1592,36 @@ pub struct InsertConfig {
     pub expression_value_probability: f64,
 
     /// Maximum expression nesting depth for VALUES expressions.
-    pub expression_value_max_depth: usize,
+    pub(crate) expression_value_max_depth: usize,
 
     /// Probability of generating a CTE (WITH clause) for INSERT.
     pub cte_probability: f64,
 
     // Stubs (not yet implemented, probability 0.0)
     /// Probability of INSERT ... SELECT instead of VALUES.
-    pub insert_select_probability: f64,
+    pub(crate) insert_select_probability: f64,
 
     /// Probability of ON CONFLICT clause.
     pub upsert_probability: f64,
 
     /// Probability of DEFAULT VALUES.
-    pub default_values_probability: f64,
+    pub(crate) default_values_probability: f64,
 
     /// Probability of RETURNING clause.
-    pub returning_probability: f64,
+    pub(crate) returning_probability: f64,
 
     /// Probability that an upsert is `DO NOTHING` instead of `DO UPDATE`.
     pub upsert_do_nothing_probability: f64,
 
     /// Probability that a `DO UPDATE` assignment takes the value from
     /// `excluded` instead of a literal.
-    pub upsert_excluded_probability: f64,
+    pub(crate) upsert_excluded_probability: f64,
 
     /// Probability that a `DO UPDATE` has a WHERE clause.
-    pub upsert_where_probability: f64,
+    pub(crate) upsert_where_probability: f64,
 
     /// Maximum number of `DO UPDATE` assignments.
-    pub upsert_max_set_clauses: usize,
+    pub(crate) upsert_max_set_clauses: usize,
 }
 
 impl Default for InsertConfig {
@@ -1677,13 +1677,13 @@ impl InsertConfig {
 #[derive(Debug, Clone)]
 pub struct UpdateConfig {
     /// Minimum number of SET clauses.
-    pub min_set_clauses: usize,
+    pub(crate) min_set_clauses: usize,
 
     /// Maximum number of SET clauses.
-    pub max_set_clauses: usize,
+    pub(crate) max_set_clauses: usize,
 
     /// Probability of generating WHERE clause.
-    pub where_probability: f64,
+    pub(crate) where_probability: f64,
 
     /// Probability of using UPDATE OR REPLACE.
     pub or_replace_probability: f64,
@@ -1698,10 +1698,10 @@ pub struct UpdateConfig {
     pub expression_value_probability: f64,
 
     /// Maximum expression nesting depth for SET expressions.
-    pub expression_value_max_depth: usize,
+    pub(crate) expression_value_max_depth: usize,
 
     /// Probability of generating a CTE (WITH clause) for UPDATE.
-    pub cte_probability: f64,
+    pub(crate) cte_probability: f64,
 
     /// Probability of UPDATE ... FROM.
     pub from_probability: f64,
@@ -1756,7 +1756,7 @@ impl Default for UpdateConfig {
 #[derive(Debug, Clone)]
 pub struct DeleteConfig {
     /// Probability of generating WHERE clause (high by default to avoid deleting everything).
-    pub where_probability: f64,
+    pub(crate) where_probability: f64,
 
     /// Probability of generating LIMIT clause.
     pub limit_probability: f64,
@@ -1765,11 +1765,11 @@ pub struct DeleteConfig {
     pub max_limit: u64,
 
     /// Probability of generating a CTE (WITH clause) for DELETE.
-    pub cte_probability: f64,
+    pub(crate) cte_probability: f64,
 
     // Stubs (not yet implemented, probability 0.0)
     /// Probability of RETURNING clause.
-    pub returning_probability: f64,
+    pub(crate) returning_probability: f64,
 }
 
 impl Default for DeleteConfig {
@@ -1846,25 +1846,25 @@ impl Default for AlterTableActionWeights {
 #[derive(Debug, Clone)]
 pub struct CreateTableConfig {
     /// Minimum number of columns (excluding the primary key).
-    pub min_columns: usize,
+    pub(crate) min_columns: usize,
 
     /// Maximum number of columns (excluding the primary key).
-    pub max_columns: usize,
+    pub(crate) max_columns: usize,
 
     /// Probability of NOT NULL constraint on a column.
-    pub not_null_probability: f64,
+    pub(crate) not_null_probability: f64,
 
     /// Probability of UNIQUE constraint on a column.
-    pub unique_probability: f64,
+    pub(crate) unique_probability: f64,
 
     /// Probability of DEFAULT value on a column.
-    pub default_probability: f64,
+    pub(crate) default_probability: f64,
 
     /// Probability of IF NOT EXISTS clause.
-    pub if_not_exists_probability: f64,
+    pub(crate) if_not_exists_probability: f64,
 
     /// Probability of CHECK constraint on a column.
-    pub check_constraint_probability: f64,
+    pub(crate) check_constraint_probability: f64,
 
     /// Probability of generating a STRICT table.
     pub strict_probability: f64,
@@ -1880,11 +1880,11 @@ pub struct CreateTableConfig {
     pub generated_column_probability: f64,
 
     /// Probability of CREATE TABLE ... AS SELECT.
-    pub as_select_probability: f64,
+    pub(crate) as_select_probability: f64,
 
     /// Probability of an array column type (INTEGER[], REAL[], TEXT[]).
     /// Default 0.0 — only enabled for array fuzzer.
-    pub array_column_probability: f64,
+    pub(crate) array_column_probability: f64,
 }
 
 impl Default for CreateTableConfig {
@@ -1916,7 +1916,7 @@ impl Default for CreateTableConfig {
 #[derive(Debug, Clone)]
 pub struct DropTableConfig {
     /// Probability of IF EXISTS clause.
-    pub if_exists_probability: f64,
+    pub(crate) if_exists_probability: f64,
 }
 
 impl Default for DropTableConfig {
@@ -1950,21 +1950,21 @@ pub struct ForeignKeyConfig {
 
     /// Probability that a foreign key prefers a composite parent key when
     /// the parent has one.
-    pub composite_key_probability: f64,
+    pub(crate) composite_key_probability: f64,
 
     /// Probability that a CREATE TABLE declares a composite UNIQUE
     /// constraint, so that composite parent keys exist.
-    pub composite_unique_probability: f64,
+    pub(crate) composite_unique_probability: f64,
 
     /// Probability that a reference to the parent's primary key omits the
     /// parent column list.
-    pub omit_parent_columns_probability: f64,
+    pub(crate) omit_parent_columns_probability: f64,
 
     /// Probability that ON DELETE or ON UPDATE is omitted (NO ACTION).
-    pub omit_action_probability: f64,
+    pub(crate) omit_action_probability: f64,
 
     /// Weights of the actions when ON DELETE or ON UPDATE is written.
-    pub action_weights: FkActionWeights,
+    pub(crate) action_weights: FkActionWeights,
 
     /// Probability that a foreign key to a parent that already has a
     /// CASCADE child gets RESTRICT, and the reverse. Both actions on one
@@ -1979,11 +1979,11 @@ pub struct ForeignKeyConfig {
     /// column (TEXT or REAL against INTEGER, and the reverse). Only the
     /// SQLite dialect uses it: in PostgreSQL a child column keeps the type
     /// family of its parent column.
-    pub cross_type_probability: f64,
+    pub(crate) cross_type_probability: f64,
 
     /// Probability that a SET DEFAULT child column gets a DEFAULT that the
     /// parent key holds.
-    pub set_default_parent_value_probability: f64,
+    pub(crate) set_default_parent_value_probability: f64,
 
     /// Probability that a CREATE TABLE creates again a dropped parent that a
     /// foreign key still references.
@@ -1991,28 +1991,28 @@ pub struct ForeignKeyConfig {
 
     /// Probability that a value for a child column is a value the parent key
     /// is known to hold.
-    pub parent_value_probability: f64,
+    pub(crate) parent_value_probability: f64,
 
     /// Probability that a value for a child column is NULL.
-    pub null_value_probability: f64,
+    pub(crate) null_value_probability: f64,
 
     /// Probability that a value for a key column (a parent key or a child
     /// column) comes from the small range `1..=max_key_value`, so that keys
     /// collide and parent writes hit referenced rows.
-    pub key_value_probability: f64,
+    pub(crate) key_value_probability: f64,
 
     /// The largest value of the small key range.
-    pub max_key_value: i64,
+    pub(crate) max_key_value: i64,
 
     /// Probability that a key value is written in another form of the same
     /// number, such as '01', ' 1', '+1', '1.0' or 1.0 for 1, or 1 for '1' in
     /// a TEXT column, so that the affinity conversions of foreign key
     /// checks run. Only the SQLite dialect uses it.
-    pub number_like_key_probability: f64,
+    pub(crate) number_like_key_probability: f64,
 
     /// Probability that the WHERE clause of a DELETE or UPDATE compares a
     /// key column with a key value.
-    pub key_where_probability: f64,
+    pub(crate) key_where_probability: f64,
 
     /// Probability that a CREATE TRIGGER targets the parent or the child
     /// of a foreign key and its body writes to the other table of it (see
@@ -2028,7 +2028,7 @@ pub struct ForeignKeyConfig {
 
     /// With `build_missing_shapes`, the factor by which the weight of the
     /// statement that builds a missing shape grows while it is missing.
-    pub missing_shape_weight_factor: u32,
+    missing_shape_weight_factor: u32,
 }
 
 impl Default for ForeignKeyConfig {
@@ -2063,7 +2063,7 @@ impl Default for ForeignKeyConfig {
 impl ForeignKeyConfig {
     /// Settings tuned for foreign key coverage: several foreign keys per
     /// table, all actions, and key values in a small range.
-    pub fn enabled() -> Self {
+    fn enabled() -> Self {
         Self {
             max_per_table: 3,
             column_constraint_probability: 0.5,
@@ -2100,11 +2100,11 @@ impl ForeignKeyConfig {
 /// Weights of the foreign key actions.
 #[derive(Debug, Clone)]
 pub struct FkActionWeights {
-    pub no_action: u32,
-    pub restrict: u32,
-    pub set_null: u32,
-    pub set_default: u32,
-    pub cascade: u32,
+    pub(crate) no_action: u32,
+    pub(crate) restrict: u32,
+    pub(crate) set_null: u32,
+    pub(crate) set_default: u32,
+    pub(crate) cascade: u32,
 }
 
 impl Default for FkActionWeights {
@@ -2127,20 +2127,20 @@ impl Default for FkActionWeights {
 #[derive(Debug, Clone)]
 pub struct CreateIndexConfig {
     /// Maximum number of columns in the index.
-    pub max_columns: usize,
+    pub(crate) max_columns: usize,
 
     /// Probability of UNIQUE index.
-    pub unique_probability: f64,
+    pub(crate) unique_probability: f64,
 
     /// Probability of IF NOT EXISTS clause.
-    pub if_not_exists_probability: f64,
+    pub(crate) if_not_exists_probability: f64,
 
     // Stubs (not yet implemented, probability 0.0)
     /// Probability of WHERE clause on index.
-    pub partial_index_probability: f64,
+    pub(crate) partial_index_probability: f64,
 
     /// Probability of expression in index columns.
-    pub expression_index_probability: f64,
+    pub(crate) expression_index_probability: f64,
 }
 
 impl Default for CreateIndexConfig {
@@ -2164,7 +2164,7 @@ impl Default for CreateIndexConfig {
 #[derive(Debug, Clone)]
 pub struct DropIndexConfig {
     /// Probability of IF EXISTS clause.
-    pub if_exists_probability: f64,
+    pub(crate) if_exists_probability: f64,
 }
 
 impl Default for DropIndexConfig {
@@ -2183,37 +2183,37 @@ impl Default for DropIndexConfig {
 #[derive(Debug, Clone)]
 pub struct TriggerConfig {
     /// Minimum number of statements in trigger body.
-    pub min_body_statements: usize,
+    pub(crate) min_body_statements: usize,
 
     /// Maximum number of statements in trigger body.
-    pub max_body_statements: usize,
+    pub(crate) max_body_statements: usize,
 
     /// Probability of generating WHEN clause.
-    pub when_probability: f64,
+    pub(crate) when_probability: f64,
 
     /// Probability of using FOR EACH ROW.
-    pub for_each_row_probability: f64,
+    pub(crate) for_each_row_probability: f64,
 
     /// Probability of using IF NOT EXISTS.
-    pub if_not_exists_probability: f64,
+    pub(crate) if_not_exists_probability: f64,
 
     /// Probability of using IF EXISTS in DROP TRIGGER.
-    pub if_exists_probability: f64,
+    pub(crate) if_exists_probability: f64,
 
     /// Weights for trigger timing (BEFORE, AFTER, INSTEAD OF).
-    pub timing_weights: TriggerTimingWeights,
+    pub(crate) timing_weights: TriggerTimingWeights,
 
     /// Weights for trigger events (INSERT, UPDATE, DELETE).
-    pub event_weights: TriggerEventWeights,
+    pub(crate) event_weights: TriggerEventWeights,
 
     /// Weights for statement types in trigger body.
     pub body_stmt_weights: TriggerBodyStmtWeights,
 
     /// Probability of UPDATE OF specifying columns.
-    pub update_of_columns_probability: f64,
+    pub(crate) update_of_columns_probability: f64,
 
     /// Maximum number of columns in UPDATE OF clause.
-    pub max_update_of_columns: usize,
+    pub(crate) max_update_of_columns: usize,
 }
 
 impl Default for TriggerConfig {
@@ -2237,9 +2237,9 @@ impl Default for TriggerConfig {
 /// Weights for trigger timing.
 #[derive(Debug, Clone)]
 pub struct TriggerTimingWeights {
-    pub before: u32,
-    pub after: u32,
-    pub instead_of: u32,
+    pub(crate) before: u32,
+    pub(crate) after: u32,
+    pub(crate) instead_of: u32,
 }
 
 impl Default for TriggerTimingWeights {
@@ -2255,9 +2255,9 @@ impl Default for TriggerTimingWeights {
 /// Weights for trigger events.
 #[derive(Debug, Clone)]
 pub struct TriggerEventWeights {
-    pub insert: u32,
-    pub update: u32,
-    pub delete: u32,
+    pub(crate) insert: u32,
+    pub(crate) update: u32,
+    pub(crate) delete: u32,
 }
 
 impl Default for TriggerEventWeights {
@@ -2273,7 +2273,7 @@ impl Default for TriggerEventWeights {
 /// Weights for statement types in trigger body.
 #[derive(Debug, Clone)]
 pub struct TriggerBodyStmtWeights {
-    pub insert: u32,
+    pub(crate) insert: u32,
     pub update: u32,
     pub delete: u32,
     pub select: u32,
@@ -2298,28 +2298,28 @@ impl Default for TriggerBodyStmtWeights {
 #[derive(Debug, Clone)]
 pub struct IdentifierConfig {
     /// Whether to generate table aliases.
-    pub generate_table_aliases: bool,
+    pub(crate) generate_table_aliases: bool,
 
     /// Whether to generate column aliases.
-    pub generate_column_aliases: bool,
+    pub(crate) generate_column_aliases: bool,
 
     /// Prefix for generated table aliases.
-    pub table_alias_prefix: String,
+    pub(crate) table_alias_prefix: String,
 
     /// Prefix for generated column aliases.
     pub column_alias_prefix: String,
 
     /// Prefix for generated expression aliases.
-    pub expr_alias_prefix: String,
+    pub(crate) expr_alias_prefix: String,
 
     /// Maximum length for generated identifiers.
     pub max_identifier_length: usize,
 
     /// Range for alias suffix numbers (e.g., t0-t999 with range 1000).
-    pub alias_suffix_range: usize,
+    pub(crate) alias_suffix_range: usize,
 
     /// Range for generated name suffix numbers (e.g., trg_users_0 to trg_users_9999 with range 10000).
-    pub name_suffix_range: usize,
+    pub(crate) name_suffix_range: usize,
 }
 
 impl Default for IdentifierConfig {
@@ -2356,13 +2356,13 @@ impl IdentifierConfig {
 #[derive(Debug, Clone)]
 pub struct ExprConfig {
     /// Probability of negating IS NULL expressions (IS NOT NULL).
-    pub is_null_negation_probability: f64,
+    pub(crate) is_null_negation_probability: f64,
 
     /// Probability of negating BETWEEN expressions (NOT BETWEEN).
-    pub between_negation_probability: f64,
+    pub(crate) between_negation_probability: f64,
 
     /// Probability of negating IN expressions (NOT IN).
-    pub in_list_negation_probability: f64,
+    pub(crate) in_list_negation_probability: f64,
 
     /// Probability of negating IN subquery expressions (NOT IN (SELECT ...)).
     pub in_subquery_negation_probability: f64,
@@ -2371,10 +2371,10 @@ pub struct ExprConfig {
     pub exists_negation_probability: f64,
 
     /// Probability of generating ELSE clause in CASE expressions.
-    pub case_else_probability: f64,
+    pub(crate) case_else_probability: f64,
 
     /// Minimum number of WHEN clauses in CASE expression.
-    pub case_min_branches: usize,
+    pub(crate) case_min_branches: usize,
 
     /// Maximum depth for compound conditions (AND/OR nesting).
     pub max_compound_condition_depth: usize,
@@ -2388,19 +2388,19 @@ pub struct ExprConfig {
     /// Probability that a WHERE condition compares indexed columns with
     /// literals (`col = lit AND col2 > lit`, BETWEEN, IN list, IS NULL)
     /// instead of being a random expression, so that index seeks are tested.
-    pub indexed_column_condition_probability: f64,
+    pub(crate) indexed_column_condition_probability: f64,
 
     /// Probability that a LIKE expression has an ESCAPE clause.
-    pub like_escape_probability: f64,
+    pub(crate) like_escape_probability: f64,
 
     /// Probability that a LIKE or GLOB expression compares a column in scope
     /// with a pattern built from a value stored in that column, instead of
     /// comparing two random expressions.
-    pub pattern_from_column_probability: f64,
+    pub(crate) pattern_from_column_probability: f64,
 
     /// Probability that an aggregate call is `COUNT(*)` instead of an
     /// aggregate function over a column.
-    pub count_star_probability: f64,
+    pub(crate) count_star_probability: f64,
 
     /// Probability of COUNT(DISTINCT ...).
     pub aggregate_distinct_probability: f64,
@@ -2459,14 +2459,14 @@ impl ExprConfig {
 /// Weights for binary operator categories.
 #[derive(Debug, Clone)]
 pub struct BinOpCategoryWeights {
-    pub comparison: u32,
-    pub logical: u32,
+    pub(crate) comparison: u32,
+    pub(crate) logical: u32,
     pub arithmetic: u32,
     /// `||`, LIKE and GLOB; `BinOpWeights` picks among them.
-    pub string: u32,
+    pub(crate) string: u32,
     /// `&`, `|`, `<<` and `>>`; `BinOpWeights` picks among them.
     pub bitwise: u32,
-    pub array: u32,
+    pub(crate) array: u32,
 }
 
 impl Default for BinOpCategoryWeights {
@@ -2517,11 +2517,11 @@ impl Default for CompoundOpWeights {
 #[derive(Debug, Clone)]
 pub struct FunctionConfig {
     /// Available scalar functions with their weights. A weight of 0 disables a function.
-    pub function_weights: Vec<(&'static FunctionDef, u32)>,
+    function_weights: Vec<(&'static FunctionDef, u32)>,
     /// Available aggregate functions with their weights.
     pub aggregate_function_weights: Vec<(&'static FunctionDef, u32)>,
     /// Whether to only use deterministic functions.
-    pub deterministic_only: bool,
+    deterministic_only: bool,
     pub allow_order_dependent_aggregates: bool,
     /// Category weights for selecting function categories.
     pub category_weights: FunctionCategoryWeights,
@@ -2636,7 +2636,7 @@ impl FunctionConfig {
     }
 
     /// Enable all functions in a category (sets their weight to 10).
-    pub fn enable_category(mut self, category: FunctionCategory) -> Self {
+    fn enable_category(mut self, category: FunctionCategory) -> Self {
         let all_weights = self
             .function_weights
             .iter_mut()
@@ -2650,7 +2650,10 @@ impl FunctionConfig {
     }
 
     /// Select a function based on weights.
-    pub fn select_function(&self, ctx: &mut Context) -> Result<&'static FunctionDef, GenError> {
+    pub(crate) fn select_function(
+        &self,
+        ctx: &mut Context,
+    ) -> Result<&'static FunctionDef, GenError> {
         let eligible: Vec<_> = self
             .function_weights
             .iter()
@@ -2665,7 +2668,7 @@ impl FunctionConfig {
     }
 
     /// Select an aggregate function based on weights.
-    pub fn select_aggregate_function(
+    pub(crate) fn select_aggregate_function(
         &self,
         ctx: &mut Context,
     ) -> Result<&'static FunctionDef, GenError> {
