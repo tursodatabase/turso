@@ -3433,3 +3433,62 @@ setup update-from-returning-subquery-schema {
 snapshot update-from-returning-subquery-column-not-in-select {
     UPDATE t SET b = 1 FROM s WHERE t.a > 0 RETURNING (SELECT t.c || 'z');
 }
+
+# The FROM clause cannot have the target again with the same alias, or both
+# without an alias, as SQLite's sameSrcAlias finds it. The same table with
+# another alias, or with an alias on one side only, is allowed. So is a CTE
+# with the name of the target. A join in parentheses is searched too.
+setup update-from-target-schema {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 0), (2, 0);
+    CREATE TABLE u(c);
+    INSERT INTO u VALUES (1);
+}
+
+@setup update-from-target-schema
+test update-from-target-with-alias-on-one-side {
+    UPDATE t SET b = 1 FROM t AS t;
+    SELECT a, b FROM t ORDER BY a;
+    UPDATE t AS t SET b = 2 FROM t;
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    1|1
+    2|1
+    1|2
+    2|2
+}
+
+@setup update-from-target-schema
+test update-from-cte-with-name-of-target {
+    WITH t AS (SELECT 1 AS z) UPDATE main.t SET b = 3 FROM t WHERE z = 1;
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    1|3
+    2|3
+}
+
+@setup update-from-target-schema
+test update-from-target-without-alias-fails {
+    UPDATE t SET b = 4 FROM t;
+}
+expect error {
+    ^target object/alias may not appear in FROM clause: t$
+}
+
+@setup update-from-target-schema
+test update-from-target-with-same-alias-fails {
+    UPDATE t AS x SET b = 5 FROM t AS X;
+}
+expect error {
+    ^target object/alias may not appear in FROM clause: x$
+}
+
+@setup update-from-target-schema
+test update-from-target-in-join-in-parentheses-fails {
+    UPDATE t SET b = 6 FROM (u JOIN t ON 1);
+}
+expect error {
+    ^target object/alias may not appear in FROM clause: t$
+}

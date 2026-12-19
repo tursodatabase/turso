@@ -40,7 +40,7 @@ use crate::translate::trigger_exec::{
     fire_triggers, has_any_trigger_including_temp, has_triggers_including_temp, FiringEvent,
     FiringRow, FiringStatement, FiringTriggers, UpdatedColumns,
 };
-use crate::translate::update::{bind_set_expr, split_update_set_values};
+use crate::translate::update::{bind_set_expr, from_has_update_target, split_update_set_values};
 use crate::util::normalize_ident;
 use crate::vdbe::affinity::Affinity;
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
@@ -515,7 +515,14 @@ fn bind_update_from_rows(
     where_clause: Option<Box<ast::Expr>>,
 ) -> Result<ViewUpdate> {
     let identifier = tbl_name.alias.as_ref().unwrap_or(&tbl_name.name);
-    if from_has_target(resolver, scope, target, tbl_name.alias.as_ref(), &from) {
+    if from_has_update_target(
+        resolver,
+        scope,
+        target.namespace,
+        &target.view.name,
+        tbl_name.alias.as_ref(),
+        &from,
+    ) {
         bail_parse_error!(
             "target object/alias may not appear in FROM clause: {}",
             identifier.as_str()
@@ -649,46 +656,6 @@ fn bind_update_from_rows(
         set_scope: TableReferences::new_empty(),
         set_subqueries: Vec::new(),
     })
-}
-
-/// Whether `from`, the FROM clause of `UPDATE view ... FROM`, has the view
-/// of `target` again, with the alias `target_alias`, as SQLite's sameSrcAlias
-/// finds it: the same view, and the same alias or no alias on both. It looks
-/// in the joins in parentheses too. A view of another database, or a CTE
-/// with the name of the view, is another object.
-fn from_has_target(
-    resolver: &Resolver,
-    scope: &BindScope,
-    target: &ViewTarget,
-    target_alias: Option<&ast::Name>,
-    from: &ast::FromClause,
-) -> bool {
-    std::iter::once(from.select.as_ref())
-        .chain(from.joins.iter().map(|join| join.table.as_ref()))
-        .any(|item| match item {
-            ast::SelectTable::Table(name, alias, _) => {
-                let rules = resolver.schema().ident_rules();
-                let is_cte = name.namespace.is_none()
-                    && scope
-                        .ctes
-                        .is_some_and(|ctes| ctes.defines(&rules.key(name.name.as_str())));
-                let same_alias = match (alias.as_ref().map(|alias| alias.name()), target_alias) {
-                    (None, None) => true,
-                    (Some(alias), Some(target_alias)) => {
-                        crate::schema::ident::same(rules, alias.as_str(), target_alias.as_str())
-                    }
-                    _ => false,
-                };
-                same_alias
-                    && !is_cte
-                    && ViewTarget::find(resolver, name)
-                        .is_some_and(|found| Arc::ptr_eq(&found.view, &target.view))
-            }
-            ast::SelectTable::Sub(from, _) => {
-                from_has_target(resolver, scope, target, target_alias, from)
-            }
-            _ => false,
-        })
 }
 
 /// The view `view` of `namespace` as a table, which the triggers of the view
