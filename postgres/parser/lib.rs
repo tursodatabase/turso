@@ -319,7 +319,7 @@ pub fn quote_identifier(ident: &str) -> String {
 /// The name of a sequence, as its `parts` (`[name]` or `[schema, name]`),
 /// written so that `regclass` reads it back: each part is quoted where it
 /// needs quotes. A dot inside a part stays inside it.
-pub fn sequence_name_text(parts: &[&str]) -> String {
+fn sequence_name_text(parts: &[&str]) -> String {
     parts
         .iter()
         .map(|part| quote_identifier(part))

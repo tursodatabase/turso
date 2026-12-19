@@ -5,7 +5,7 @@ use super::{ArgCoercion, Reason};
 use crate::Coercion as CoercionContext;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CoercionPathType {
+pub(super) enum CoercionPathType {
     None,
     Func(i64),
     RelabelType,
@@ -13,7 +13,7 @@ pub enum CoercionPathType {
     Array,
 }
 
-pub fn coerce_type(
+pub(super) fn coerce_type(
     catalog: &dyn Catalog,
     input_type_id: i64,
     target_type_id: i64,
@@ -155,7 +155,7 @@ pub fn can_coerce_type(
     Ok(true)
 }
 
-pub fn is_element_polymorphic_type(type_id: i64) -> bool {
+pub(super) fn is_element_polymorphic_type(type_id: i64) -> bool {
     [ANYELEMENTOID, ANYNONARRAYOID, ANYENUMOID].contains(&type_id)
 }
 
@@ -264,7 +264,7 @@ pub fn is_preferred_type(
     }
 }
 
-pub fn find_coercion_pathway(
+pub(super) fn find_coercion_pathway(
     catalog: &dyn Catalog,
     target_type_id: i64,
     source_type_id: i64,

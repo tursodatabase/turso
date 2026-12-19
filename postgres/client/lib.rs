@@ -288,7 +288,7 @@ impl PgConn {
 }
 
 /// Parses a `RowDescription` message body.
-pub fn parse_row_description(body: &[u8]) -> Result<Vec<Column>> {
+fn parse_row_description(body: &[u8]) -> Result<Vec<Column>> {
     let mut r = Reader::new(body);
     let nfields = r.u16()? as usize;
     let mut columns = Vec::with_capacity(nfields);
@@ -321,7 +321,7 @@ pub fn parse_data_row(body: &[u8]) -> Result<Vec<Option<String>>> {
 }
 
 /// Parses an `ErrorResponse` or `NoticeResponse` message body.
-pub fn parse_error_fields(body: &[u8]) -> Result<ErrorFields> {
+fn parse_error_fields(body: &[u8]) -> Result<ErrorFields> {
     let mut r = Reader::new(body);
     let mut fields = HashMap::new();
     loop {
