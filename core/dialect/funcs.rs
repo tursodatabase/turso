@@ -48,8 +48,9 @@ pub trait DialectCompareFunc: Debug + Send + Sync {
     /// Compares two keys. Neither is NULL.
     fn compare(&self, site: &CallSite, lhs: ValueRef<'_>, rhs: ValueRef<'_>) -> Result<Ordering>;
 
-    /// True when [Self::compare] never fails. An MVCC index needs this, because it compares
-    /// keys through `Ord`. False is always safe: MVCC then refuses the key.
+    /// True when [Self::compare] never fails. Workaround for the MVCC index, which compares
+    /// keys through `Ord` and cannot return an error. False is always safe: MVCC then refuses
+    /// the key.
     fn infallible(&self, site: &CallSite) -> bool;
 }
 
