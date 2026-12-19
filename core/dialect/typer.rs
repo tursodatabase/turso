@@ -62,6 +62,7 @@ pub trait DialectTyper {
     /// The schema to write in front of a function name when core stores an expression as SQL
     /// text. Stored SQL is parsed later with an empty search path.
     /// Example: `DEFAULT f(1)` is stored as `DEFAULT app.f(1)` when `f` is in the schema `app`.
+    /// FIXME(pg-search-path): workaround. PostgreSQL stores the function's oid, not its name.
     fn call_schema_qualifier(&self, target: CallTarget) -> Option<String>;
 
     /// The default sort order and equality of a type.
@@ -148,6 +149,8 @@ pub trait DialectTyper {
     /// Whether an [ast::Typed::Relabel] to `ty` must convert the value.
     /// Example: PostgreSQL casts int4 to oid without code, but the stored forms of -1 and
     /// 4294967295 differ, so this cast converts.
+    /// FIXME(pg-stored-form): workaround. In PostgreSQL both types have the same 4 bytes, so a
+    /// relabel never converts. Storing them in one form replaces this.
     fn relabel_changes_stored_form(&self, ty: ast::TypeId) -> bool;
 
     /// The NOT NULL and CHECK constraints of a domain. Core emits the checks.
