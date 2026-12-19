@@ -508,7 +508,7 @@ fn extract_view_columns_inner(
     schema: &Schema,
     outer_ctes: &HashMap<String, ViewColumnSchema>,
 ) -> Result<ViewColumnSchema> {
-    let ctes = extract_cte_columns(namespace, &select_stmt.with, schema, outer_ctes)?;
+    let ctes = extract_cte_columns(namespace, select_stmt.with.as_ref(), schema, outer_ctes)?;
 
     let mut tables = Vec::new();
     let mut columns = Vec::new();
@@ -582,7 +582,7 @@ fn extract_view_columns_inner(
 
 pub(crate) fn extract_cte_columns(
     namespace: NamespaceId,
-    with: &Option<ast::With>,
+    with: Option<&ast::With>,
     schema: &Schema,
     outer_ctes: &HashMap<String, ViewColumnSchema>,
 ) -> Result<HashMap<String, ViewColumnSchema>> {

@@ -1604,6 +1604,17 @@ pub(crate) fn extract_column_name_from_expr(
     }
 }
 
+/// Whether the expressions of a FROM scope can name the FROM items of the
+/// enclosing queries (see [AstVisitor::enter_from_scope]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EnclosingScopes {
+    Visible,
+    /// SQLite resolves the terms of ORDER BY and GROUP BY without the FROM
+    /// items of the enclosing queries, and LIMIT and OFFSET without any FROM
+    /// item (resolveSelectStep).
+    Hidden,
+}
+
 /// What a walk over a statement, a SELECT or a trigger reports. A closure
 /// over `&ast::Expr` is a visitor that only looks at expressions.
 pub trait AstVisitor {
@@ -1623,6 +1634,20 @@ pub trait AstVisitor {
 
     /// Before the CTEs and the body of a SELECT that has a WITH clause.
     fn enter_with(&mut self, _with: &ast::With) {}
+
+    /// Before the expressions that can name the items of the FROM clause
+    /// `from`: those of a SELECT core, of its GROUP BY, of the ORDER BY of the
+    /// SELECT, or of an UPDATE. Until the matching `leave_from_scope`, a
+    /// qualified name, also in a subquery, can name an item of this clause,
+    /// and with `enclosing`, an item of the scopes around it. The walk leaves
+    /// the scope before a subquery of the FROM clause and enters it again
+    /// after it, because SQLite resolves such a subquery in the scope of the
+    /// enclosing query: it does not see the other items of its FROM clause
+    /// (resolveSelectStep).
+    fn enter_from_scope(&mut self, _from: Option<&ast::FromClause>, _enclosing: EnclosingScopes) {}
+
+    /// After the expressions that `enter_from_scope` began.
+    fn leave_from_scope(&mut self) {}
 
     /// After the SELECT whose WITH clause `enter_with` reported.
     fn leave_with(&mut self) {}
@@ -1855,6 +1880,7 @@ fn visit_stmt<V: AstVisitor>(stmt: &ast::Stmt, visitor: &mut V) -> Result<()> {
         }
         ast::Stmt::Update(update) => {
             visit_with(update.with.as_ref(), visitor)?;
+            visitor.enter_from_scope(update.from.as_ref(), EnclosingScopes::Visible);
             for set in &update.sets {
                 visit_expr_with_subqueries(&set.expr, visitor)?;
             }
@@ -1864,6 +1890,7 @@ fn visit_stmt<V: AstVisitor>(stmt: &ast::Stmt, visitor: &mut V) -> Result<()> {
             if let Some(where_clause) = &update.where_clause {
                 visit_expr_with_subqueries(where_clause, visitor)?;
             }
+            visitor.leave_from_scope();
             visit_result_columns(&update.returning, visitor)?;
         }
         ast::Stmt::Delete {
@@ -2190,6 +2217,7 @@ fn visit_trigger_cmd<V: AstVisitor>(cmd: &ast::TriggerCmd, visitor: &mut V) -> R
             if visitor.report_target_tables() {
                 visitor.table(&ast::QualifiedName::single(tbl_name.clone()))?;
             }
+            visitor.enter_from_scope(from.as_ref(), EnclosingScopes::Visible);
             // Name resolution sees the FROM clause before the SET expressions.
             if visitor.resolve_from_before_columns() {
                 if let Some(from_clause) = from {
@@ -2207,6 +2235,7 @@ fn visit_trigger_cmd<V: AstVisitor>(cmd: &ast::TriggerCmd, visitor: &mut V) -> R
             if let Some(where_clause) = where_clause {
                 visit_expr_with_subqueries(where_clause, visitor)?;
             }
+            visitor.leave_from_scope();
         }
         ast::TriggerCmd::Insert {
             tbl_name,
@@ -2301,15 +2330,39 @@ pub(crate) fn visit_select<V: AstVisitor>(select: &ast::Select, visitor: &mut V)
         visit_one_select(&compound.select, visitor)?;
     }
 
+    // A term of the ORDER BY can name the items of the FROM clause of a
+    // SELECT core, but not those of an enclosing query. In a compound SELECT,
+    // SQLite resolves the term in the first core, then in the next ones
+    // (resolveCompoundOrderBy).
+    visitor.enter_from_scope(None, EnclosingScopes::Hidden);
+    let mut order_by_scopes = 1;
+    let cores = std::iter::once(&select.body.select).chain(
+        select
+            .body
+            .compounds
+            .iter()
+            .map(|compound| &compound.select),
+    );
+    for core in cores {
+        if let ast::OneSelect::Select { from, .. } = core {
+            visitor.enter_from_scope(from.as_ref(), EnclosingScopes::Visible);
+            order_by_scopes += 1;
+        }
+    }
     for sorted_col in &select.order_by {
         visit_expr_with_subqueries(&sorted_col.expr, visitor)?;
     }
+    for _ in 0..order_by_scopes {
+        visitor.leave_from_scope();
+    }
 
     if let Some(limit) = &select.limit {
+        visitor.enter_from_scope(None, EnclosingScopes::Hidden);
         visit_expr_with_subqueries(&limit.expr, visitor)?;
         if let Some(offset) = &limit.offset {
             visit_expr_with_subqueries(offset, visitor)?;
         }
+        visitor.leave_from_scope();
     }
 
     if select.with.is_some() {
@@ -2329,6 +2382,7 @@ fn visit_one_select<V: AstVisitor>(one_select: &ast::OneSelect, visitor: &mut V)
             window_clause,
             distinctness,
         } => {
+            visitor.enter_from_scope(from.as_ref(), EnclosingScopes::Visible);
             // Source order is SELECT list then FROM; name resolution is the
             // reverse, which a visitor can ask for.
             if visitor.resolve_from_before_columns() {
@@ -2348,9 +2402,11 @@ fn visit_one_select<V: AstVisitor>(one_select: &ast::OneSelect, visitor: &mut V)
             }
 
             if let Some(group_by) = group_by {
+                visitor.enter_from_scope(from.as_ref(), EnclosingScopes::Hidden);
                 for expr in &group_by.exprs {
                     visit_expr_with_subqueries(expr, visitor)?;
                 }
+                visitor.leave_from_scope();
                 if let Some(having_expr) = &group_by.having {
                     visit_expr_with_subqueries(having_expr, visitor)?;
                 }
@@ -2366,6 +2422,7 @@ fn visit_one_select<V: AstVisitor>(one_select: &ast::OneSelect, visitor: &mut V)
             {
                 visit_expr_with_subqueries(expr, visitor)?;
             }
+            visitor.leave_from_scope();
         }
         ast::OneSelect::Values(values) => {
             for row in values {
@@ -2379,35 +2436,126 @@ fn visit_one_select<V: AstVisitor>(one_select: &ast::OneSelect, visitor: &mut V)
     Ok(())
 }
 
+/// Walk `from_clause`, whose scope is the innermost one (see
+/// [AstVisitor::enter_from_scope]).
 fn visit_from_clause<V: AstVisitor>(from_clause: &ast::FromClause, visitor: &mut V) -> Result<()> {
-    visit_select_table(&from_clause.select, visitor)?;
-
-    for join in &from_clause.joins {
-        visit_select_table(&join.table, visitor)?;
-
-        if let Some(ast::JoinConstraint::On(expr)) = &join.constraint {
+    for item in sqlite_from_items(from_clause) {
+        match item.table {
+            ast::SelectTable::Table(name, _, _) => visitor.table(name)?,
+            ast::SelectTable::TableCall(name, args, _) => {
+                visitor.table_function(name)?;
+                for arg in args {
+                    visit_expr_with_subqueries(arg, visitor)?;
+                }
+            }
+            ast::SelectTable::Select { select, .. } => {
+                visitor.leave_from_scope();
+                visit_select(select, visitor)?;
+                visitor.enter_from_scope(Some(from_clause), EnclosingScopes::Visible);
+            }
+            // A join that SQLite reads as a subquery has its own scope.
+            ast::SelectTable::Sub(join, _) => {
+                visitor.leave_from_scope();
+                visitor.enter_from_scope(Some(join), EnclosingScopes::Visible);
+                visit_from_clause(join, visitor)?;
+                visitor.leave_from_scope();
+                visitor.enter_from_scope(Some(from_clause), EnclosingScopes::Visible);
+            }
+        }
+        if let Some(ast::JoinConstraint::On(expr)) = item.constraint {
             visit_expr_with_subqueries(expr, visitor)?;
         }
     }
-
     Ok(())
 }
 
-fn visit_select_table<V: AstVisitor>(
-    select_table: &ast::SelectTable,
-    visitor: &mut V,
-) -> Result<()> {
-    match select_table {
-        ast::SelectTable::Table(name, _, _) => visitor.table(name),
-        ast::SelectTable::Select { select, .. } => visit_select(select, visitor),
-        ast::SelectTable::Sub(from_clause, _) => visit_from_clause(from_clause, visitor),
-        ast::SelectTable::TableCall(name, args, _) => {
-            visitor.table_function(name)?;
-            for arg in args {
-                visit_expr_with_subqueries(arg, visitor)?;
-            }
-            Ok(())
+/// An item of a FROM clause as SQLite's parser keeps it (see
+/// [sqlite_from_items]).
+pub(crate) struct SqliteFromItem<'a> {
+    /// A table, a subquery, a table-valued function, or a join in
+    /// parentheses that SQLite reads as a subquery.
+    pub(crate) table: &'a ast::SelectTable,
+    pub(crate) alias: Option<&'a ast::Name>,
+    /// The ON or USING clause of the join that adds the item.
+    constraint: Option<&'a ast::JoinConstraint>,
+}
+
+/// The items of the FROM clause `from` as SQLite's parser keeps them, after
+/// it removes the parentheses of some joins (see [sqlite_from_group]).
+pub(crate) fn sqlite_from_items(from: &ast::FromClause) -> Vec<SqliteFromItem<'_>> {
+    let mut items = match from.select.as_ref() {
+        ast::SelectTable::Sub(group, alias)
+            if sqlite_from_group(group, alias.as_ref(), true) == FromGroup::Splice =>
+        {
+            sqlite_from_items(group)
         }
+        first => vec![sqlite_from_item(first, None)],
+    };
+    items.extend(
+        from.joins
+            .iter()
+            .map(|join| sqlite_from_item(&join.table, join.constraint.as_ref())),
+    );
+    items
+}
+
+/// `table`, which a join with `constraint` adds to a FROM clause, as SQLite's
+/// parser keeps it (see [sqlite_from_items]). `table` is not a join in
+/// parentheses whose items the parser puts in the FROM clause.
+fn sqlite_from_item<'a>(
+    table: &'a ast::SelectTable,
+    constraint: Option<&'a ast::JoinConstraint>,
+) -> SqliteFromItem<'a> {
+    let (ast::SelectTable::Table(_, alias, _)
+    | ast::SelectTable::TableCall(_, _, alias)
+    | ast::SelectTable::Select { alias, .. }
+    | ast::SelectTable::Sub(_, alias)) = table;
+    match table {
+        ast::SelectTable::Sub(group, _)
+            if sqlite_from_group(group, alias.as_ref(), false) == FromGroup::Lift =>
+        {
+            SqliteFromItem {
+                alias: alias.as_ref().map(|alias| alias.name()),
+                constraint,
+                ..sqlite_from_item(&group.select, None)
+            }
+        }
+        _ => SqliteFromItem {
+            table,
+            alias: alias.as_ref().map(|alias| alias.name()),
+            constraint,
+        },
+    }
+}
+
+/// What SQLite's parser does with a join in parentheses in a FROM clause
+/// (parse.y, `seltablist ::= stl_prefix LP seltablist RP as on_using`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FromGroup {
+    /// The parentheses go away, and the items of the join are items of the
+    /// FROM clause.
+    Splice,
+    /// The parentheses go away, and the one item of the join gets the alias
+    /// of the parentheses, or no alias.
+    Lift,
+    /// The join stays one item, which SQLite reads as a subquery.
+    Subquery,
+}
+
+/// What SQLite's parser does with `group`, a join in parentheses with the
+/// alias `alias`. `first` tells whether the join starts its FROM clause. The
+/// planner and [sqlite_from_items] follow this rule.
+pub(crate) fn sqlite_from_group(
+    group: &ast::FromClause,
+    alias: Option<&ast::As>,
+    first: bool,
+) -> FromGroup {
+    if first && alias.is_none() {
+        FromGroup::Splice
+    } else if group.joins.is_empty() {
+        FromGroup::Lift
+    } else {
+        FromGroup::Subquery
     }
 }
 

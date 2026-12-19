@@ -11,6 +11,7 @@ use crate::schema::RelationKind;
 use crate::sync::Arc;
 use crate::translate::row_security;
 use crate::types::StrictType;
+use crate::util::EnclosingScopes;
 use crate::{turso_assert, turso_assert_eq, turso_assert_ne, SymbolTable};
 use compact_str::CompactString;
 
@@ -3603,9 +3604,10 @@ fn check_view_triggers_after_rename(
             // SQLite reads each trigger before the rename too, and reports a
             // trigger that is wrong already without "after rename".
             if let Some(table_before) = &table_before {
-                if let Some(missing) =
-                    missing_row_column(trigger, table_before.columns(), &schema_after)?
-                {
+                let missing = resolver.with_schema(namespace.database_id, |schema_before| {
+                    missing_row_column(trigger, table_before.columns(), schema_before)
+                })?;
+                if let Some(missing) = missing {
                     return Err(LimboError::ParseError(format!(
                         "error in trigger {}: no such column: {missing}",
                         trigger.name
@@ -3631,8 +3633,10 @@ fn missing_row_column(
     schema: &crate::schema::Schema,
 ) -> Result<Option<String>> {
     let mut finder = MissingRowColumn {
-        rules: schema.ident_rules(),
+        schema,
         columns,
+        ctes: Vec::new(),
+        scopes: Vec::new(),
         missing: None,
     };
     crate::util::visit_trigger(trigger, &mut finder)?;
@@ -3640,10 +3644,17 @@ fn missing_row_column(
 }
 
 /// Finds the first reference to a column of NEW or OLD, such as `new.a`,
-/// that is not one of `columns`.
+/// that is not one of `columns`, as SQLite's name resolution finds it.
 struct MissingRowColumn<'a> {
-    rules: &'static dyn IdentRules,
+    /// The schema where a FROM item finds its table.
+    schema: &'a crate::schema::Schema,
     columns: &'a [crate::schema::Column],
+    /// The columns of the CTEs of each enclosing WITH clause, with the CTEs of
+    /// the outer clauses, or None when the check cannot find them.
+    ctes: Vec<Option<rustc_hash::FxHashMap<String, crate::schema::view::ViewColumnSchema>>>,
+    /// The FROM scopes around the expression that the walk visits, innermost
+    /// last (see [crate::util::AstVisitor::enter_from_scope]).
+    scopes: Vec<RowItemScope>,
     /// The first such reference, as the trigger writes it.
     missing: Option<String>,
 }
@@ -3654,18 +3665,124 @@ impl crate::util::AstVisitor for MissingRowColumn<'_> {
             return Ok(WalkControl::SkipChildren);
         }
         if let ast::Expr::Qualified(row, column) = expr {
-            let is_row = ["new", "old"]
+            let rules = self.schema.ident_rules();
+            let has_column = |columns: &[String]| {
+                columns
+                    .iter()
+                    .any(|name| crate::schema::ident::same(rules, name, column.as_str()))
+            };
+            let is_row = is_row_name(rules, row.as_str());
+            let visible = self
+                .scopes
                 .iter()
-                .any(|name| crate::schema::ident::same(self.rules, name, row.as_str()));
+                .rposition(|scope| scope.enclosing == EnclosingScopes::Hidden)
+                .unwrap_or(0);
+            let item_has_column = self.scopes[visible..]
+                .iter()
+                .flat_map(|scope| &scope.items)
+                .filter(|(name, _)| crate::schema::ident::same(rules, name, row.as_str()))
+                .any(|(_, columns)| columns.as_deref().is_none_or(has_column));
             let is_column = self.columns.iter().any(|candidate| {
-                crate::schema::ident::same(self.rules, &candidate.name, column.as_str())
+                crate::schema::ident::same(rules, &candidate.name, column.as_str())
             });
-            if is_row && !is_column {
+            if is_row && !item_has_column && !is_column {
                 self.missing = Some(format!("{}.{}", row.as_str(), column.as_str()));
             }
         }
         Ok(WalkControl::Continue)
     }
+
+    fn enter_with(&mut self, with: &ast::With) {
+        let no_ctes = Default::default();
+        let outer = match self.ctes.last() {
+            Some(None) => None,
+            Some(Some(ctes)) => Some(ctes),
+            None => Some(&no_ctes),
+        };
+        let ctes = outer.and_then(|outer| {
+            crate::schema::view::extract_cte_columns(
+                NamespaceId::ROOT,
+                Some(with),
+                self.schema,
+                outer,
+            )
+            .ok()
+        });
+        self.ctes.push(ctes);
+    }
+
+    fn leave_with(&mut self) {
+        self.ctes.pop();
+    }
+
+    fn enter_from_scope(&mut self, from: Option<&ast::FromClause>, enclosing: EnclosingScopes) {
+        let rules = self.schema.ident_rules();
+        let items = from
+            .map(crate::util::sqlite_from_items)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|item| {
+                let name = match (item.alias, item.table) {
+                    (Some(alias), _) => alias.as_str(),
+                    (
+                        None,
+                        ast::SelectTable::Table(table, ..) | ast::SelectTable::TableCall(table, ..),
+                    ) => table.name.as_str(),
+                    (None, ast::SelectTable::Select { .. } | ast::SelectTable::Sub(..)) => {
+                        return None
+                    }
+                };
+                is_row_name(rules, name).then(|| (name.to_owned(), self.item_columns(item.table)))
+            })
+            .collect();
+        self.scopes.push(RowItemScope { items, enclosing });
+    }
+
+    fn leave_from_scope(&mut self) {
+        self.scopes.pop();
+    }
+}
+
+/// The FROM items of a scope of [MissingRowColumn].
+struct RowItemScope {
+    /// The items named `new` or `old`, with the names of their columns, or
+    /// None where the check cannot list them, such as for a table of another
+    /// database. SQLite looks for a qualifier in these items before NEW and
+    /// OLD, so in `SELECT new.zz FROM x AS new`, `new.zz` is a column of `x`
+    /// when `x` has the column.
+    items: Vec<(String, Option<Vec<String>>)>,
+    enclosing: EnclosingScopes,
+}
+
+impl MissingRowColumn<'_> {
+    /// The names of the columns of `item`, a FROM item, which can be a table,
+    /// a view, a subquery or a CTE. None when the check cannot list them: a
+    /// table that the schema does not have, such as a table of another
+    /// database, or a CTE of a WITH clause whose columns it cannot find.
+    fn item_columns(&self, item: &ast::SelectTable) -> Option<Vec<String>> {
+        let no_ctes = Default::default();
+        let ctes = match self.ctes.last() {
+            Some(None) => return None,
+            Some(Some(ctes)) => ctes,
+            None => &no_ctes,
+        };
+        let columns = crate::schema::view::select_table_column_names(
+            NamespaceId::ROOT,
+            item,
+            self.schema,
+            ctes,
+        )
+        .ok()?;
+        // A table that the schema does not have gives no column.
+        (!columns.is_empty()).then_some(columns)
+    }
+}
+
+/// Whether `name` is `new` or `old`, the rows of a trigger.
+fn is_row_name(rules: &dyn IdentRules, name: &str) -> bool {
+    ["new", "old"]
+        .into_iter()
+        .any(|row| crate::schema::ident::same(rules, row, name))
 }
 
 /// The view `view` of `namespace` as the table of its INSTEAD OF triggers,
@@ -3912,8 +4029,8 @@ impl TriggerColumnRename<'_> {
                     tbl_name.as_str(),
                     target_table_name,
                 );
-                let from_target_qualifiers =
-                    TargetQualifiers::default().with_from_tables(from_clause_tables(from), self)?;
+                let from_target_qualifiers = TargetQualifiers::default()
+                    .with_from_tables(from_clause_tables(from.as_ref()), self)?;
 
                 if is_renaming_update_table {
                     for set in sets.iter_mut() {
@@ -4127,7 +4244,7 @@ impl TriggerColumnRename<'_> {
             ctes: self.resolver.with_schema(self.database_id, |schema| {
                 crate::schema::view::extract_cte_columns(
                     NamespaceId::ROOT,
-                    &select.with,
+                    select.with.as_ref(),
                     schema,
                     &outer_target_qualifiers.ctes,
                 )
@@ -4148,7 +4265,7 @@ impl TriggerColumnRename<'_> {
 
         let body_target_qualifiers = match &select.body.select {
             ast::OneSelect::Select { from, .. } => {
-                outer_target_qualifiers.with_from_tables(from_clause_tables(from), self)?
+                outer_target_qualifiers.with_from_tables(from_clause_tables(from.as_ref()), self)?
             }
             ast::OneSelect::Values(_) => outer_target_qualifiers.clone(),
         };
@@ -4209,8 +4326,8 @@ impl TriggerColumnRename<'_> {
                 window_clause,
                 distinctness,
             } => {
-                let visible_target_qualifiers =
-                    outer_target_qualifiers.with_from_tables(from_clause_tables(from), self)?;
+                let visible_target_qualifiers = outer_target_qualifiers
+                    .with_from_tables(from_clause_tables(from.as_ref()), self)?;
 
                 for col in columns {
                     if let ast::ResultColumn::Expr(expr, _) = col {
@@ -4596,8 +4713,8 @@ impl TriggerColumnRename<'_> {
     }
 }
 
-fn from_clause_tables(from: &Option<ast::FromClause>) -> impl Iterator<Item = &ast::SelectTable> {
-    from.iter().flat_map(|from| {
+fn from_clause_tables(from: Option<&ast::FromClause>) -> impl Iterator<Item = &ast::SelectTable> {
+    from.into_iter().flat_map(|from| {
         std::iter::once(from.select.as_ref())
             .chain(from.joins.iter().map(|join| join.table.as_ref()))
     })

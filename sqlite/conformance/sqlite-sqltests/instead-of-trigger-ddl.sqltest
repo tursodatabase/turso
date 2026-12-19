@@ -294,6 +294,225 @@ expect error {
     ^error in trigger tr after rename: no such column: NEW\.b$
 }
 
+# A FROM item named new or old hides the row of that name in its query and
+# in the subqueries of the query, when the item has the column. SQLite looks
+# for a qualifier in the FROM clauses before NEW and OLD.
+test rename-column-with-from-item-named-new-in-instead-of-trigger {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(zz);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t(a) SELECT new.zz FROM x AS new;
+        UPDATE t SET a = old.zz FROM x AS old;
+        INSERT INTO t(a) SELECT 1 WHERE EXISTS (SELECT new.zz FROM x AS new);
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+    SELECT name FROM pragma_table_info('v');
+}
+expect {
+    a
+    c
+}
+
+test rename-column-with-from-item-named-new-in-subquery-only {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(zz);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t(a) SELECT new.zz WHERE EXISTS (SELECT 1 FROM x AS new);
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+}
+expect error {
+    ^error in trigger tr: no such column: new\.zz$
+}
+
+# In a compound SELECT, a term of the ORDER BY can name the items of the
+# FROM clauses of the SELECT cores, as SQLite's resolveCompoundOrderBy
+# resolves it.
+test rename-column-with-from-item-named-new-in-compound-order-by {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(zz);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t(a) SELECT zz FROM x AS new UNION SELECT 1 ORDER BY new.zz;
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+    SELECT name FROM pragma_table_info('v');
+}
+expect {
+    a
+    c
+}
+
+# A subquery named new hides the row only when it has the column, as a table
+# does.
+test rename-column-with-subquery-named-new-without-the-column {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t(a) SELECT new.zz FROM (SELECT 1 AS q) AS new;
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+}
+expect error {
+    ^error in trigger tr: no such column: new\.zz$
+}
+
+test rename-column-with-subquery-named-new-with-the-column {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t(a) SELECT new.q FROM (SELECT 1 AS q) AS new;
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+    SELECT name FROM pragma_table_info('v');
+}
+expect {
+    a
+    c
+}
+
+# The item named new has no column b, so new.b is a column of the row NEW,
+# which the rename takes away.
+test rename-column-with-from-item-named-new-without-the-column {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(zz);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t(a) SELECT new.b FROM x AS new;
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+}
+expect error {
+    ^error in trigger tr after rename: no such column: new\.b$
+}
+
+# SQLite finds a FROM item named new in these places: in an ON clause, in
+# the arguments of a table-valued function, in a correlated subquery, and in
+# the HAVING clause of a subquery. The parentheses of a join that starts the
+# FROM clause without an alias, or of one item, do not hide the items in
+# them (parse.y, seltablist).
+test rename-column-with-from-items-named-new-that-sqlite-finds {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(zz);
+    CREATE TABLE y(w);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t(a) SELECT 1 FROM x AS new JOIN y ON new.zz = y.w;
+        INSERT INTO t(a) SELECT j.value FROM x AS new, json_each(new.zz) AS j;
+        INSERT INTO t(a) SELECT (SELECT new.zz) FROM x AS new;
+        INSERT INTO t(a) SELECT 1 FROM x AS new WHERE EXISTS (SELECT 1 FROM y GROUP BY w HAVING new.zz);
+        INSERT INTO t(a) SELECT new.zz FROM (x AS new JOIN y);
+        INSERT INTO t(a) SELECT new.zz FROM (x AS new);
+        INSERT INTO t(a) SELECT 1 FROM y, (x AS new JOIN y AS y2 ON new.zz = y2.w);
+        UPDATE t SET a = new.zz FROM (x AS new JOIN y);
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+    SELECT name FROM pragma_table_info('v');
+}
+expect {
+    a
+    c
+}
+
+# SQLite resolves a subquery of the FROM clause, and a join in parentheses
+# that it reads as a subquery, in the scope of the enclosing query. So they
+# do not see the other items of their FROM clause (resolveSelectStep).
+test rename-column-with-from-subquery-that-names-other-item-named-new {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(zz);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t(a) SELECT 1 FROM x AS new, (SELECT new.zz);
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+}
+expect error {
+    ^error in trigger tr: no such column: new\.zz$
+}
+
+test rename-column-with-join-in-parentheses-that-names-other-item-named-new {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(zz);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t(a) SELECT 1 FROM x AS new, (t AS t2 JOIN x ON new.zz);
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+}
+expect error {
+    ^error in trigger tr: no such column: new\.zz$
+}
+
+test rename-column-with-update-from-subquery-that-names-other-item-named-new {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(zz);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF UPDATE ON v BEGIN
+        UPDATE t SET a = 1 FROM x AS new, (SELECT new.zz);
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+}
+expect error {
+    ^error in trigger tr: no such column: new\.zz$
+}
+
+# The parentheses of one item that is not first take its alias away.
+test rename-column-with-item-in-parentheses-that-loses-alias-new {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(zz);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t(a) SELECT new.zz FROM t, (x AS new);
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+}
+expect error {
+    ^error in trigger tr: no such column: new\.zz$
+}
+
+# SQLite resolves the ORDER BY and the GROUP BY of a query without the FROM
+# items of the enclosing queries, and LIMIT without any FROM item.
+test rename-column-with-subquery-order-by-that-names-outer-item-named-new {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(zz);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t(a) SELECT 1 FROM x AS new WHERE EXISTS (SELECT 1 FROM t ORDER BY new.zz);
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+}
+expect error {
+    ^error in trigger tr: no such column: new\.zz$
+}
+
+test rename-column-with-subquery-group-by-that-names-outer-item-named-new {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(zz);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t(a) SELECT 1 FROM x AS new WHERE EXISTS (SELECT 1 FROM t GROUP BY new.zz);
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+}
+expect error {
+    ^error in trigger tr: no such column: new\.zz$
+}
+
+test rename-column-with-subquery-limit-that-names-outer-item-named-new {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(zz);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t(a) SELECT 1 FROM x AS new WHERE EXISTS (SELECT 1 FROM t LIMIT new.zz);
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+}
+expect error {
+    ^error in trigger tr: no such column: new\.zz$
+}
+
 test rename-column-keeps-view-column-of-alias {
     CREATE TABLE t(a, b);
     CREATE TABLE log(x);
