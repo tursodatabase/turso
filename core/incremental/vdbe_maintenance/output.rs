@@ -97,7 +97,7 @@ impl DeltaSource {
         }
     }
 
-    pub(super) fn binding_rowids(&self) -> Arc<[bool]> {
+    fn binding_rowids(&self) -> Arc<[bool]> {
         match self {
             Self::BaseTable { table, .. } => vec![table.has_rowid].into(),
             Self::Ephemeral(channel) => channel
@@ -154,7 +154,7 @@ pub(super) struct EmittedNodeOutput {
 }
 
 impl EmittedNodeOutput {
-    pub(super) fn from_ephemeral(
+    fn from_ephemeral(
         node_id: dag::NodeId,
         delta: EphemeralDelta,
         contract: &NodeOutputContract,

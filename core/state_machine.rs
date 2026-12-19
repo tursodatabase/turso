@@ -84,7 +84,7 @@ impl<State: StateTransition> StateMachine<State> {
         }
     }
 
-    pub fn finalize(&mut self, context: &State::Context) -> Result<()> {
+    pub(crate) fn finalize(&mut self, context: &State::Context) -> Result<()> {
         self.state.finalize(context)?;
         self.is_finalized = true;
         Ok(())

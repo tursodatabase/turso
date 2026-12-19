@@ -20,7 +20,7 @@ pub(super) fn abbreviation(word: &str) -> Option<Abbreviation> {
 }
 
 /// An abbreviation that PostgreSQL resolves with the rules of a zone, such as `MSK`.
-pub(crate) struct AbbreviationZone {
+pub(super) struct AbbreviationZone {
     zone: &'static Zone,
     abbreviation: String,
 }

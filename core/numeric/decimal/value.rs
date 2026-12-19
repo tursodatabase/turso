@@ -53,7 +53,7 @@ impl std::str::FromStr for Decimal {
 impl Decimal {
     /// Reads the text of a number. With `allow_special`, also `NaN`,
     /// `Infinity` and `-Infinity`.
-    pub(crate) fn parse(text: &str, allow_special: bool) -> crate::Result<Self> {
+    pub(super) fn parse(text: &str, allow_special: bool) -> crate::Result<Self> {
         let invalid = || LimboError::InvalidTextRepresentation(text.to_string());
         let bytes = text.as_bytes();
         let start = skip_spaces(bytes, 0);
@@ -187,7 +187,7 @@ impl Decimal {
     /// The numeric value of an integer, a real, text such as `1.5`, or a
     /// stored numeric. With `postgres`, text may be `NaN` or an infinity, and a
     /// blob is a stored numeric.
-    pub(crate) fn from_value_with(value: &Value, postgres: bool) -> crate::Result<Self> {
+    pub(super) fn from_value_with(value: &Value, postgres: bool) -> crate::Result<Self> {
         let (allow_special, stored_form) = (postgres, postgres);
         match value {
             Value::Numeric(Numeric::Integer(i)) => Ok(Self::from_i64(*i)),
@@ -321,7 +321,7 @@ impl Decimal {
 pub(super) struct StoredNumeric<'a> {
     pub(super) sign: Sign,
     pub(super) weight: i16,
-    pub(super) dscale: u16,
+    dscale: u16,
     /// The digits, each a big-endian u16, with no zero digit at either end.
     pub(super) digit_bytes: &'a [u8],
 }
@@ -385,7 +385,7 @@ impl<'a> StoredNumeric<'a> {
         Ok(stored)
     }
 
-    pub(super) fn digits(&self) -> impl DoubleEndedIterator<Item = u16> + 'a {
+    fn digits(&self) -> impl DoubleEndedIterator<Item = u16> + 'a {
         self.digit_bytes
             .chunks_exact(2)
             .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
@@ -409,7 +409,7 @@ impl Sign {
     }
 }
 
-pub(super) fn numeric_overflow() -> LimboError {
+fn numeric_overflow() -> LimboError {
     LimboError::NumberOutOfRange("value overflows numeric format".to_string())
 }
 

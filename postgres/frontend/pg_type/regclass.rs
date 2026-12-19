@@ -3,8 +3,8 @@
 use super::oid::oid_input;
 use crate::error::sqlstate_error;
 use turso_core::{Numeric, Result, Value};
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_NAME, SQLSTATE_SYNTAX_ERROR,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_NAME, ERRCODE_SYNTAX_ERROR,
 };
 
 /// What the text of a regclass says.
@@ -44,12 +44,12 @@ pub(crate) fn parse_regclass(text: &str) -> Result<RegClassInput> {
             })
         }
         3 => Err(sqlstate_error(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            ERRCODE_FEATURE_NOT_SUPPORTED,
             format!("cross-database references are not implemented: \"{text}\""),
             None,
         )),
         _ => Err(sqlstate_error(
-            SQLSTATE_SYNTAX_ERROR,
+            ERRCODE_SYNTAX_ERROR,
             format!("improper relation name (too many dotted names): {text}"),
             None,
         )),
@@ -62,7 +62,7 @@ fn split_name(text: &str) -> Result<Vec<String>> {
     match turso_pg_parser::split_identifier_string(text, '.') {
         Some(names) if !names.is_empty() => Ok(names),
         _ => Err(sqlstate_error(
-            SQLSTATE_INVALID_NAME,
+            ERRCODE_INVALID_NAME,
             "invalid name syntax",
             None,
         )),

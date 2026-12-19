@@ -20,7 +20,7 @@ use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 
 #[derive(Clone, Debug)]
-pub enum SymbolType {
+pub(crate) enum SymbolType {
     Str {
         fixed_prefix: String,
         random_length: usize,
@@ -48,7 +48,7 @@ pub enum SymbolType {
     },
 }
 
-pub fn const_str(s: &str) -> SymbolType {
+pub(crate) fn const_str(s: &str) -> SymbolType {
     SymbolType::Str {
         fixed_prefix: s.to_string(),
         random_length: 0,
@@ -56,19 +56,19 @@ pub fn const_str(s: &str) -> SymbolType {
 }
 
 #[allow(dead_code)]
-pub fn rand_str(fixed_prefix: &str, random_length: usize) -> SymbolType {
+pub(crate) fn rand_str(fixed_prefix: &str, random_length: usize) -> SymbolType {
     SymbolType::Str {
         fixed_prefix: fixed_prefix.to_string(),
         random_length,
     }
 }
 
-pub fn rand_int(range: Range<i64>) -> SymbolType {
+pub(crate) fn rand_int(range: Range<i64>) -> SymbolType {
     SymbolType::Int { range }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct SymbolHandle(i32);
+pub(crate) struct SymbolHandle(i32);
 pub struct SymbolDefinitionBuilder {
     generator: GrammarGenerator,
     handle: SymbolHandle,
@@ -102,7 +102,7 @@ impl GrammarGenerator {
             symbols: HashMap::default(),
         })))
     }
-    pub fn create_handle(&self) -> (SymbolHandle, SymbolDefinitionBuilder) {
+    pub(crate) fn create_handle(&self) -> (SymbolHandle, SymbolDefinitionBuilder) {
         let handle = SymbolHandle(self.0.borrow().last_symbol_id);
         self.0.borrow_mut().last_symbol_id += 1;
 
@@ -113,11 +113,11 @@ impl GrammarGenerator {
         };
         (handle, builder)
     }
-    pub fn create(&self) -> SymbolDefinitionBuilder {
+    pub(crate) fn create(&self) -> SymbolDefinitionBuilder {
         let (_, builder) = self.create_handle();
         builder
     }
-    pub fn register(&self, handle: SymbolHandle, value: SymbolType) {
+    fn register(&self, handle: SymbolHandle, value: SymbolType) {
         let result = self.0.borrow_mut().symbols.insert(handle, value);
         assert!(result.is_none(), "handle can be registered only once");
     }
@@ -163,7 +163,7 @@ impl GrammarGenerator {
     // the problem with probabilistic grammar, is that it's recursive rules can have infinite (or very large) average length of expanded terminals
     // in order to fight with this problem, we provide length_limit_hint which will change logic of generation and start using only non-recursive rules (if this is possible) in case
     // when "frontier" of the generation already have >= length_limit_hint nodes
-    pub fn generate(
+    pub(crate) fn generate(
         &self,
         rng: &mut ChaCha8Rng,
         root: SymbolHandle,
@@ -276,14 +276,14 @@ impl GrammarGenerator {
 }
 
 impl SymbolDefinitionBuilder {
-    pub fn use_symbol(self, symbol: SymbolType) -> Self {
+    fn use_symbol(self, symbol: SymbolType) -> Self {
         assert!(self.symbol.is_none(), "symbol must be unset");
         Self {
             symbol: Some(symbol),
             ..self
         }
     }
-    pub fn concat(self, separator: &str) -> Self {
+    pub(crate) fn concat(self, separator: &str) -> Self {
         assert!(self.symbol.is_none(), "symbol must be unset");
         Self {
             symbol: Some(SymbolType::Concat {
@@ -293,7 +293,7 @@ impl SymbolDefinitionBuilder {
             ..self
         }
     }
-    pub fn push(mut self, handle: SymbolHandle) -> Self {
+    pub(crate) fn push(mut self, handle: SymbolHandle) -> Self {
         let Some(SymbolType::Concat {
             mut values,
             separator,
@@ -307,22 +307,22 @@ impl SymbolDefinitionBuilder {
             ..self
         }
     }
-    pub fn push_symbol(self, symbol: SymbolType) -> Self {
+    pub(crate) fn push_symbol(self, symbol: SymbolType) -> Self {
         let (handle, builder) = self.generator.create_handle();
         builder.use_symbol(symbol).build();
         self.push(handle)
     }
-    pub fn push_str(self, s: &str) -> Self {
+    pub(crate) fn push_str(self, s: &str) -> Self {
         self.push_symbol(const_str(s))
     }
-    pub fn choice(self) -> Self {
+    pub(crate) fn choice(self) -> Self {
         assert!(self.symbol.is_none(), "symbol must be unset");
         Self {
             symbol: Some(SymbolType::Choice { values: vec![] }),
             ..self
         }
     }
-    pub fn option_w(mut self, handle: SymbolHandle, weight: f64) -> Self {
+    pub(crate) fn option_w(mut self, handle: SymbolHandle, weight: f64) -> Self {
         let Some(SymbolType::Choice { mut values }) = self.symbol.take() else {
             panic!("symbol must be set to Choice type");
         };
@@ -333,28 +333,28 @@ impl SymbolDefinitionBuilder {
         }
     }
     #[allow(dead_code)]
-    pub fn option(self, handle: SymbolHandle) -> Self {
+    pub(crate) fn option(self, handle: SymbolHandle) -> Self {
         self.option_w(handle, 1.0)
     }
-    pub fn option_symbol_w(self, symbol: SymbolType, weight: f64) -> Self {
+    pub(crate) fn option_symbol_w(self, symbol: SymbolType, weight: f64) -> Self {
         let (handle, builder) = self.generator.create_handle();
         builder.use_symbol(symbol).build();
         self.option_w(handle, weight)
     }
-    pub fn option_symbol(self, symbol: SymbolType) -> Self {
+    pub(crate) fn option_symbol(self, symbol: SymbolType) -> Self {
         self.option_symbol_w(symbol, 1.0)
     }
-    pub fn option_str(self, s: &str) -> Self {
+    pub(crate) fn option_str(self, s: &str) -> Self {
         self.option_symbol(const_str(s))
     }
     #[allow(dead_code)]
-    pub fn options_symbol<const N: usize>(mut self, symbols: [SymbolType; N]) -> Self {
+    fn options_symbol<const N: usize>(mut self, symbols: [SymbolType; N]) -> Self {
         for symbol in symbols {
             self = self.option_symbol(symbol)
         }
         self
     }
-    pub fn options_str<const N: usize>(mut self, strs: [&str; N]) -> Self {
+    pub(crate) fn options_str<const N: usize>(mut self, strs: [&str; N]) -> Self {
         for s in strs {
             self = self.option_str(s)
         }
@@ -375,7 +375,7 @@ impl SymbolDefinitionBuilder {
         }
     }
     #[allow(dead_code)]
-    pub fn optional(self, prob: f64) -> Self {
+    fn optional(self, prob: f64) -> Self {
         let symbol = self.symbol.expect("symbol must be set");
         let (handle, builder) = self.generator.create_handle();
         builder.use_symbol(symbol).build();
@@ -388,7 +388,7 @@ impl SymbolDefinitionBuilder {
         }
     }
 
-    pub fn build(self) -> SymbolHandle {
+    pub(crate) fn build(self) -> SymbolHandle {
         let symbol = self.symbol.expect("symbol must be set");
         self.generator.register(self.handle, symbol);
         self.handle

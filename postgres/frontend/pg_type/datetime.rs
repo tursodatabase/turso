@@ -41,10 +41,10 @@ use std::sync::Arc;
 use turso_core::ast;
 use turso_core::types::{Conversion, Order, TextInput, TextOutput, TextOutputFn, Type};
 use turso_core::{Connection, LimboError, Numeric, Result, Value};
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_DATETIME_FIELD_OVERFLOW, SQLSTATE_FEATURE_NOT_SUPPORTED,
-    SQLSTATE_INVALID_DATETIME_FORMAT, SQLSTATE_INVALID_PARAMETER_VALUE,
-    SQLSTATE_INVALID_TIME_ZONE_DISPLACEMENT_VALUE,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_DATATYPE_MISMATCH, ERRCODE_DATETIME_FIELD_OVERFLOW, ERRCODE_FEATURE_NOT_SUPPORTED,
+    ERRCODE_INVALID_DATETIME_FORMAT, ERRCODE_INVALID_PARAMETER_VALUE,
+    ERRCODE_INVALID_TIME_ZONE_DISPLACEMENT_VALUE,
 };
 pub(crate) use zone_argument::{timestamp_at_zone, timestamptz_at_zone};
 
@@ -207,7 +207,7 @@ fn clock(connection: Option<&Arc<Connection>>) -> Option<i64> {
 
 fn out_of_range(type_name: &str, text: &str) -> turso_core::LimboError {
     sqlstate_error(
-        SQLSTATE_DATETIME_FIELD_OVERFLOW,
+        ERRCODE_DATETIME_FIELD_OVERFLOW,
         format!("{type_name} out of range: \"{text}\""),
         None,
     )
@@ -216,30 +216,30 @@ fn out_of_range(type_name: &str, text: &str) -> turso_core::LimboError {
 fn parse_error(error: DateTimeError, text: &str, kind: DateTime) -> turso_core::LimboError {
     match error {
         DateTimeError::FieldOverflow => sqlstate_error(
-            SQLSTATE_DATETIME_FIELD_OVERFLOW,
+            ERRCODE_DATETIME_FIELD_OVERFLOW,
             format!("date/time field value out of range: \"{text}\""),
             None,
         ),
         DateTimeError::MonthDayFieldOverflow => sqlstate_error_with_hint(
-            SQLSTATE_DATETIME_FIELD_OVERFLOW,
+            ERRCODE_DATETIME_FIELD_OVERFLOW,
             format!("date/time field value out of range: \"{text}\""),
             "Perhaps you need a different \"DateStyle\" setting.",
         ),
         DateTimeError::TimeZoneDisplacementOverflow => sqlstate_error(
-            SQLSTATE_INVALID_TIME_ZONE_DISPLACEMENT_VALUE,
+            ERRCODE_INVALID_TIME_ZONE_DISPLACEMENT_VALUE,
             format!("time zone displacement out of range: \"{text}\""),
             None,
         ),
         DateTimeError::BadTimeZone(zone) => sqlstate_error(
-            SQLSTATE_INVALID_PARAMETER_VALUE,
+            ERRCODE_INVALID_PARAMETER_VALUE,
             format!("time zone \"{zone}\" not recognized"),
             None,
         ),
         DateTimeError::NotSupported(message) => {
-            sqlstate_error(SQLSTATE_FEATURE_NOT_SUPPORTED, message, None)
+            sqlstate_error(ERRCODE_FEATURE_NOT_SUPPORTED, message, None)
         }
         DateTimeError::BadFormat => sqlstate_error(
-            SQLSTATE_INVALID_DATETIME_FORMAT,
+            ERRCODE_INVALID_DATETIME_FORMAT,
             format!(
                 "invalid input syntax for type {}: \"{text}\"",
                 kind.message_name()
@@ -256,7 +256,7 @@ fn encode_value(kind: DateTime, value: &Value) -> Result<Value> {
         Value::Text(text) => kind.read(None, text.as_str()),
         Value::Numeric(Numeric::Integer(_)) => Ok(value.clone()),
         other => Err(sqlstate_error(
-            SQLSTATE_DATATYPE_MISMATCH,
+            ERRCODE_DATATYPE_MISMATCH,
             format!("the value {other} is not of type {}", kind.type_name()),
             None,
         )),
@@ -280,7 +280,7 @@ fn encode_timestamptz(value: &Value, _params: &[Value]) -> Result<Value> {
 }
 
 /// The integer that a stored date, time or timestamp holds.
-pub(super) fn stored_integer(value: &Value) -> Result<i64> {
+fn stored_integer(value: &Value) -> Result<i64> {
     match value {
         Value::Numeric(Numeric::Integer(number)) => Ok(*number),
         other => Err(LimboError::InternalError(format!(
@@ -293,7 +293,7 @@ fn stored_integer_of(value: &Value, kind: DateTime) -> Result<i64> {
     match value {
         Value::Numeric(Numeric::Integer(number)) => Ok(*number),
         other => Err(sqlstate_error(
-            SQLSTATE_DATATYPE_MISMATCH,
+            ERRCODE_DATATYPE_MISMATCH,
             format!("the value {other} is not of type {}", kind.type_name()),
             None,
         )),
@@ -412,7 +412,7 @@ fn timestamptz_output(value: &Value) -> Result<String> {
 
 fn not_stored(value: &Value, kind: DateTime) -> turso_core::LimboError {
     sqlstate_error(
-        SQLSTATE_DATATYPE_MISMATCH,
+        ERRCODE_DATATYPE_MISMATCH,
         format!("the value {value} is not a stored {}", kind.type_name()),
         None,
     )

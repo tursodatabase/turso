@@ -59,7 +59,7 @@ impl<'a> SqlWriter<'a> {
     }
 
     /// Writes a keyword, such as `SELECT`.
-    pub fn keyword(&mut self, keyword: &'static str) -> fmt::Result {
+    fn keyword(&mut self, keyword: &'static str) -> fmt::Result {
         if !self.spaced {
             self.write.write_char(' ')?;
         }
@@ -68,7 +68,7 @@ impl<'a> SqlWriter<'a> {
     }
 
     /// Writes an operator or a punctuation mark, such as `=` or `(`.
-    pub fn punct(&mut self, punct: &'static str) -> fmt::Result {
+    fn punct(&mut self, punct: &'static str) -> fmt::Result {
         if !self.spaced && !matches!(punct, "," | ";" | ")" | "." | "[" | "]") {
             self.write.write_char(' ')?;
         }
@@ -88,7 +88,7 @@ impl<'a> SqlWriter<'a> {
 
     /// Writes a blob literal, such as `X'CAFE'`. The piece after it gets no
     /// space before it: `X'CAFE'AS b`.
-    pub fn blob_literal(&mut self, literal: &str) -> fmt::Result {
+    fn blob_literal(&mut self, literal: &str) -> fmt::Result {
         if !self.spaced {
             self.write.write_char(' ')?;
         }
@@ -97,13 +97,13 @@ impl<'a> SqlWriter<'a> {
     }
 
     /// Ends the line. The next piece starts the new line.
-    pub fn newline(&mut self) -> fmt::Result {
+    fn newline(&mut self) -> fmt::Result {
         self.spaced = true;
         self.write.write_char('\n')
     }
 
     /// Writes `items` with a comma between each two of them.
-    pub fn comma<I, C: ToSqlContext>(&mut self, items: I, context: &C) -> fmt::Result
+    fn comma<I, C: ToSqlContext>(&mut self, items: I, context: &C) -> fmt::Result
     where
         I: IntoIterator,
         I::Item: WriteSql,
@@ -1821,6 +1821,19 @@ impl WriteSql for Privilege {
     }
 }
 
+impl_display_for_write_sql!(AccessPrivilege);
+impl WriteSql for AccessPrivilege {
+    fn write_sql<C: ToSqlContext>(&self, s: &mut SqlWriter<'_>, context: &C) -> fmt::Result {
+        self.privilege.write_sql(s, context)?;
+        if self.columns.is_empty() {
+            return Ok(());
+        }
+        s.punct("(")?;
+        s.comma(&self.columns, context)?;
+        s.punct(")")
+    }
+}
+
 impl_display_for_write_sql!(Grantee);
 impl WriteSql for Grantee {
     fn write_sql<C: ToSqlContext>(&self, s: &mut SqlWriter<'_>, context: &C) -> fmt::Result {
@@ -2017,8 +2030,18 @@ impl WriteSql for ColumnConstraint {
                 s.keyword("DEFAULT")?;
                 let parses_without_parentheses = match expr.as_ref() {
                     Expr::Literal(_) | Expr::Id(_) | Expr::Parenthesized(_) => true,
+                    // The grammar takes one sign before a number here. The
+                    // PostgreSQL translator writes a negative number as a
+                    // literal with a sign, so a sign before it, as in
+                    // `- -1`, needs parentheses.
                     Expr::Unary(UnaryOperator::Positive | UnaryOperator::Negative, operand) => {
-                        matches!(operand.as_ref(), Expr::Literal(_))
+                        match operand.as_ref() {
+                            Expr::Literal(Literal::Numeric(number)) => {
+                                !number.starts_with(['-', '+'])
+                            }
+                            Expr::Literal(_) => true,
+                            _ => false,
+                        }
                     }
                     _ => false,
                 };

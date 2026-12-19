@@ -7,13 +7,12 @@
 //! [`Display`](fmt::Display) implementation gives a generic message for
 //! frontends that have no wording of their own.
 
-use std::cell::RefCell;
 use std::fmt;
-use std::rc::Rc;
 
 use crate::ast::Privilege;
 use crate::namespace::NamespaceId;
 use crate::security::roles::RoleId;
+use crate::sync::{Arc, Mutex};
 
 /// A role tried to do `action` on `object` and was refused for `reason`.
 ///
@@ -57,7 +56,7 @@ impl PermissionDenied {
     /// or of the permissive policies together when it is None. The condition
     /// is a USING condition checked on the existing row when
     /// `using_condition` is set, and otherwise one checked on the new row.
-    pub fn policy(table: Object, policy: Option<String>, using_condition: bool) -> Self {
+    pub(crate) fn policy(table: Object, policy: Option<String>, using_condition: bool) -> Self {
         Self {
             action: Action::Write,
             object: table,
@@ -228,17 +227,115 @@ impl fmt::Display for Object {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelationPermissions {
     /// The namespace of the relation.
-    pub namespace: NamespaceId,
+    pub(crate) namespace: NamespaceId,
     /// The name that the dialect stores the privileges of the relation under.
     pub name: String,
     /// The relation as a denial names it.
-    pub object: Object,
+    pub(crate) object: Object,
     /// The role to check the privileges of, when it is not the current role
     /// of the connection: the owner of the view that reads the relation.
-    pub check_as_user: Option<RoleId>,
+    pub(crate) check_as_user: Option<RoleId>,
     /// The privileges that the role must have, all of them, in the order that
     /// the statement asked for them.
-    pub required: Vec<Privilege>,
+    pub(crate) required: Vec<Privilege>,
+    /// The columns that the statement reads. A role without SELECT on the
+    /// relation needs SELECT on each of them.
+    pub(crate) selected_columns: ColumnSet,
+    /// The columns that the statement gives a value to in a new row. A role
+    /// without INSERT on the relation needs INSERT on each of them.
+    pub(crate) inserted_columns: ColumnSet,
+    /// The columns that the statement gives a new value to in a row that
+    /// exists. A role without UPDATE on the relation needs UPDATE on each of
+    /// them.
+    pub(crate) updated_columns: ColumnSet,
+}
+
+/// The columns of a relation that a statement uses in one way: the columns
+/// that it reads, inserts or updates. These are `selectedCols`,
+/// `insertedCols` and `updatedCols` of PostgreSQL's `RTEPermissionInfo`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ColumnSet {
+    /// The names of the columns, each one time.
+    names: Vec<String>,
+    /// The statement also uses a value that no privilege on a column covers:
+    /// the rowid, or a column without a name.
+    other_values: bool,
+}
+
+impl ColumnSet {
+    /// The names of the columns.
+    pub(crate) fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// Whether the statement also uses a value that no privilege on a column
+    /// covers, so that only the privilege on the relation allows it.
+    pub(crate) fn has_other_values(&self) -> bool {
+        self.other_values
+    }
+
+    /// Adds column `name`, or a value that is not a column when it is None.
+    fn add(&mut self, name: Option<&str>) {
+        match name {
+            Some(name) => {
+                if !self.names.iter().any(|known| known == name) {
+                    self.names.push(name.to_string());
+                }
+            }
+            None => self.other_values = true,
+        }
+    }
+}
+
+/// How a statement uses a column of a relation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColumnUse {
+    /// The statement reads the column.
+    Select,
+    /// The statement gives the column a value in a new row.
+    Insert,
+    /// The statement gives the column a new value in a row that exists.
+    Update,
+}
+
+/// One record of [`RequiredPermissions`], for the code that learns which
+/// columns of the relation the statement uses after the relation is recorded,
+/// as PostgreSQL's parser marks the columns in the `RTEPermissionInfo` of a
+/// range table entry.
+#[derive(Debug, Clone)]
+pub(crate) struct RecordedPermissions {
+    permissions: RequiredPermissions,
+    /// The position of the record in the list. Records keep their positions
+    /// until the statement takes them out.
+    record: usize,
+}
+
+impl RecordedPermissions {
+    /// Records that the statement uses column `name` of the relation in the
+    /// way that `column_use` says. None stands for a value that no privilege
+    /// on a column covers, such as the rowid.
+    ///
+    /// A read also makes the statement need SELECT, as in PostgreSQL
+    /// (`markRTEForSelectPriv`): an UPDATE or DELETE needs SELECT on its
+    /// table only when it reads a column of it.
+    pub(crate) fn use_column(&self, column_use: ColumnUse, name: Option<&str>) {
+        let mut state = self.permissions.0.lock();
+        let permissions = &mut state
+            .relations
+            .get_mut(self.record)
+            .expect("a statement uses the columns of a relation before it takes the records out")
+            .permissions;
+        match column_use {
+            ColumnUse::Select => {
+                if !permissions.required.contains(&Privilege::Select) {
+                    permissions.required.push(Privilege::Select);
+                }
+                permissions.selected_columns.add(name);
+            }
+            ColumnUse::Insert => permissions.inserted_columns.add(name),
+            ColumnUse::Update => permissions.updated_columns.add(name),
+        }
+    }
 }
 
 /// The [`RelationPermissions`] of the statement that is being translated.
@@ -250,16 +347,22 @@ pub struct RelationPermissions {
 ///
 /// PostgreSQL keeps one record for each reference to a relation. One record
 /// for each relation of a query gives the same answer, because a statement
-/// needs every privilege of every record.
+/// needs every privilege of every record, on every column of every record.
+///
+/// The forks of a resolver share the list, and so do the tables of the
+/// plans, which add the columns that the statement reads. A plan can go to
+/// another thread, so the list is behind a mutex. Only the thread that
+/// translates the statement uses it.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct RequiredPermissions(Rc<RefCell<RequiredPermissionsState>>);
+pub(crate) struct RequiredPermissions(Arc<Mutex<RequiredPermissionsState>>);
 
 #[derive(Debug, Default)]
 struct RequiredPermissionsState {
     relations: Vec<RecordedRelation>,
     /// The queries that are being planned one inside the other, outermost
-    /// first, each by its number.
-    query_path: Vec<u32>,
+    /// first, each by its number. Each SELECT plans at least one query, and
+    /// few nest more than four, so the path keeps four queries inline.
+    query_path: smallvec::SmallVec<[u32; 4]>,
     /// How many queries were planned.
     queries: u32,
 }
@@ -270,14 +373,15 @@ struct RecordedRelation {
     is_target: bool,
     /// The [`RequiredPermissionsState::query_path`] of the query that uses
     /// the relation. Empty for the table that the statement writes.
-    query_path: Vec<u32>,
+    query_path: smallvec::SmallVec<[u32; 4]>,
     permissions: RelationPermissions,
 }
 
 impl RequiredPermissions {
     /// Records that the statement needs `privilege` on relation `name` of
     /// `namespace` for the role that `check_as_user` says. `is_target` says
-    /// that the relation is the table that the statement writes.
+    /// that the relation is the table that the statement writes. Returns the
+    /// record, to which the statement adds the columns that it uses.
     pub(crate) fn require(
         &self,
         namespace: NamespaceId,
@@ -286,37 +390,49 @@ impl RequiredPermissions {
         check_as_user: Option<RoleId>,
         privilege: Privilege,
         is_target: bool,
-    ) {
-        let mut state = self.0.borrow_mut();
+    ) -> RecordedPermissions {
+        let mut state = self.0.lock();
         let query_path = if is_target {
-            Vec::new()
+            smallvec::SmallVec::new()
         } else {
             state.query_path.clone()
         };
-        let known = state.relations.iter_mut().find(|relation| {
+        let known = state.relations.iter().position(|relation| {
             relation.is_target == is_target
                 && relation.query_path == query_path
                 && relation.permissions.namespace == namespace
                 && relation.permissions.name == name
                 && relation.permissions.check_as_user == check_as_user
         });
-        match known {
-            Some(relation) => {
-                if !relation.permissions.required.contains(&privilege) {
-                    relation.permissions.required.push(privilege);
+        let record = match known {
+            Some(record) => {
+                let permissions = &mut state.relations[record].permissions;
+                if !permissions.required.contains(&privilege) {
+                    permissions.required.push(privilege);
                 }
+                record
             }
-            None => state.relations.push(RecordedRelation {
-                is_target,
-                query_path,
-                permissions: RelationPermissions {
-                    namespace,
-                    name: name.to_string(),
-                    object: object(),
-                    check_as_user,
-                    required: vec![privilege],
-                },
-            }),
+            None => {
+                state.relations.push(RecordedRelation {
+                    is_target,
+                    query_path,
+                    permissions: RelationPermissions {
+                        namespace,
+                        name: name.to_string(),
+                        object: object(),
+                        check_as_user,
+                        required: vec![privilege],
+                        selected_columns: ColumnSet::default(),
+                        inserted_columns: ColumnSet::default(),
+                        updated_columns: ColumnSet::default(),
+                    },
+                });
+                state.relations.len() - 1
+            }
+        };
+        RecordedPermissions {
+            permissions: self.clone(),
+            record,
         }
     }
 
@@ -331,7 +447,7 @@ impl RequiredPermissions {
     /// Starts the planning of a query inside the query that is being
     /// planned. [`RequiredPermissions::leave_query`] ends it.
     pub(crate) fn enter_query(&self) {
-        let mut state = self.0.borrow_mut();
+        let mut state = self.0.lock();
         state.queries += 1;
         let query = state.queries;
         state.query_path.push(query);
@@ -340,7 +456,7 @@ impl RequiredPermissions {
     /// Ends the planning of the query that the last
     /// [`RequiredPermissions::enter_query`] started.
     pub(crate) fn leave_query(&self) {
-        self.0.borrow_mut().query_path.pop();
+        self.0.lock().query_path.pop();
     }
 
     /// Takes the records out, in the order that the statement checks them.
@@ -353,7 +469,7 @@ impl RequiredPermissions {
     /// a path comes before the paths that it starts, and queries have
     /// numbers in the order that they were planned.
     pub(crate) fn take(&self) -> Vec<RelationPermissions> {
-        let mut relations = std::mem::take(&mut self.0.borrow_mut().relations);
+        let mut relations = std::mem::take(&mut self.0.lock().relations);
         relations.sort_by(|a, b| {
             b.is_target
                 .cmp(&a.is_target)
@@ -461,5 +577,51 @@ mod tests {
             [Privilege::Update, Privilege::Select]
         );
         assert_eq!(relations[1].name, "source");
+    }
+
+    #[test]
+    fn read_of_a_column_makes_the_statement_need_select_on_the_column() {
+        let permissions = RequiredPermissions::default();
+        let is_target = true;
+        let target = permissions.require(
+            NamespaceId::ROOT,
+            "t",
+            || Object::Table("t".to_string()),
+            None,
+            Privilege::Update,
+            is_target,
+        );
+        target.use_column(ColumnUse::Update, Some("a"));
+        target.use_column(ColumnUse::Select, Some("b"));
+        target.use_column(ColumnUse::Select, Some("b"));
+
+        let relations = permissions.take();
+        assert_eq!(
+            relations[0].required,
+            [Privilege::Update, Privilege::Select]
+        );
+        assert_eq!(relations[0].updated_columns.names(), ["a"]);
+        assert_eq!(relations[0].selected_columns.names(), ["b"]);
+        assert!(!relations[0].selected_columns.has_other_values());
+        assert!(relations[0].inserted_columns.names().is_empty());
+    }
+
+    #[test]
+    fn read_of_the_rowid_is_a_value_that_no_column_covers() {
+        let permissions = RequiredPermissions::default();
+        let is_target = false;
+        let table = permissions.require(
+            NamespaceId::ROOT,
+            "t",
+            || Object::Table("t".to_string()),
+            None,
+            Privilege::Select,
+            is_target,
+        );
+        table.use_column(ColumnUse::Select, None);
+
+        let relations = permissions.take();
+        assert!(relations[0].selected_columns.has_other_values());
+        assert!(relations[0].selected_columns.names().is_empty());
     }
 }

@@ -5,12 +5,12 @@ use turso_core::CollationSeq;
 /// PostgreSQL's rules: two names are the same name only when they are equal.
 /// The parser has already put an unquoted name in lower case.
 #[derive(Debug)]
-pub struct PostgresIdentRules;
+pub(crate) struct PostgresIdentRules;
 
 static POSTGRES_IDENT_RULES: PostgresIdentRules = PostgresIdentRules;
 
 impl PostgresIdentRules {
-    pub fn get() -> &'static dyn IdentRules {
+    pub(crate) fn get() -> &'static dyn IdentRules {
         &POSTGRES_IDENT_RULES
     }
 }

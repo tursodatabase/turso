@@ -702,6 +702,223 @@ fn test_datatype_mismatch_ignores_conflict_clause(tmp_db: TempDatabase) -> anyho
     Ok(())
 }
 
+/// The conflict clause does not handle the error for a value that a STRICT
+/// column refuses. SQLite raises it from OP_TypeCheck with the default error
+/// action, ABORT, whatever the OR clause says. So OR IGNORE does not skip the
+/// row or a row whose trigger fails this way, OR ROLLBACK does not end the
+/// transaction, and in autocommit mode OR FAIL does not keep the rows written
+/// before the error. But, as for a datatype mismatch (see
+/// `test_datatype_mismatch_ignores_conflict_clause`), ABORT does not undo
+/// these rows in an explicit transaction when the statement opened no
+/// statement journal. SQLite 3.50.2, which rusqlite bundles, does the same.
+/// SQLite 3.54 undoes them when the statement writes an INTEGER PRIMARY KEY
+/// value, as the INSERT cases here do, and keeps them for the UPDATE cases.
+#[turso_macros::test(mvcc)]
+fn test_strict_type_error_ignores_conflict_clause(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let mvcc = tmp_db.enable_mvcc;
+    drop(tmp_db);
+
+    struct Case {
+        setup: &'static [&'static str],
+        failing_sql: fn(&str) -> Vec<String>,
+        verify_sql: &'static [&'static str],
+    }
+    fn own_row_errors(clause: &str) -> Vec<String> {
+        vec![
+            format!("INSERT OR {clause} INTO t VALUES (10, x'0a'), (11, 5)"),
+            format!(
+                "INSERT OR {clause} INTO t SELECT id + 10, CASE WHEN id = 2 THEN 5 ELSE v END FROM t"
+            ),
+            format!("UPDATE OR {clause} t SET v = CASE WHEN id = 2 THEN 5 ELSE x'09' END"),
+        ]
+    }
+    let cases = [
+        Case {
+            setup: &[
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB) STRICT",
+                "INSERT INTO t VALUES (1, x'01'), (2, x'02')",
+            ],
+            failing_sql: own_row_errors,
+            verify_sql: &["SELECT id, v FROM t ORDER BY id"],
+        },
+        // RAISE(ABORT) in a trigger body makes the statement may-abort, so it
+        // opens a statement journal.
+        Case {
+            setup: &[
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB) STRICT",
+                "INSERT INTO t VALUES (1, x'01'), (2, x'02')",
+                "CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN \
+                 SELECT RAISE(ABORT, 'never') WHERE new.v = x'ff'; END",
+                "CREATE TRIGGER t_au AFTER UPDATE ON t BEGIN \
+                 SELECT RAISE(ABORT, 'never') WHERE new.v = x'ff'; END",
+            ],
+            failing_sql: own_row_errors,
+            verify_sql: &["SELECT id, v FROM t ORDER BY id"],
+        },
+        // The trigger that fires for the second row stores a value that s
+        // refuses.
+        Case {
+            setup: &[
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB) STRICT",
+                "CREATE TABLE s(id INTEGER PRIMARY KEY, v BLOB) STRICT",
+                "INSERT INTO t VALUES (1, x'01'), (2, x'02')",
+                "CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN \
+                 INSERT INTO s VALUES (new.id, CASE WHEN new.id = 11 THEN 5 ELSE new.v END); END",
+            ],
+            failing_sql: |clause| {
+                vec![format!(
+                    "INSERT OR {clause} INTO t VALUES (10, x'0a'), (11, x'0b')"
+                )]
+            },
+            verify_sql: &[
+                "SELECT id, v FROM t ORDER BY id",
+                "SELECT id, v FROM s ORDER BY id",
+            ],
+        },
+        // The trigger that fires for the second updated row stores a value
+        // that s refuses.
+        Case {
+            setup: &[
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB) STRICT",
+                "CREATE TABLE s(id INTEGER PRIMARY KEY, v BLOB) STRICT",
+                "INSERT INTO t VALUES (1, x'01'), (2, x'02')",
+                "CREATE TRIGGER t_au AFTER UPDATE ON t BEGIN \
+                 INSERT INTO s VALUES (new.id, CASE WHEN new.id = 2 THEN 5 ELSE new.v END); END",
+            ],
+            failing_sql: |clause| vec![format!("UPDATE OR {clause} t SET v = x'09'")],
+            verify_sql: &[
+                "SELECT id, v FROM t ORDER BY id",
+                "SELECT id, v FROM s ORDER BY id",
+            ],
+        },
+        // The DO UPDATE of the second row stores a value that t refuses.
+        // Turso opens a statement journal for an UPSERT where SQLite 3.50
+        // does not, so RAISE(ABORT) makes SQLite open one too.
+        Case {
+            setup: &[
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB) STRICT",
+                "INSERT INTO t VALUES (1, x'01'), (2, x'02')",
+                "CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN \
+                 SELECT RAISE(ABORT, 'never') WHERE new.v = x'ff'; END",
+            ],
+            failing_sql: |clause| {
+                vec![format!(
+                    "INSERT OR {clause} INTO t VALUES (10, x'0a'), (1, x'0b') \
+                     ON CONFLICT (id) DO UPDATE SET v = 5"
+                )]
+            },
+            verify_sql: &["SELECT id, v FROM t ORDER BY id"],
+        },
+        // Reduced from differential fuzzer seed 9463631971342339458. The
+        // trigger and the foreign keys make the statement may-abort, so it
+        // opens a statement journal.
+        Case {
+            setup: &[
+                "PRAGMA foreign_keys = ON",
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT NOT NULL, b BLOB, \
+                 c TEXT, d BLOB, e INTEGER, f BLOB, UNIQUE (a, b), \
+                 FOREIGN KEY (c, d) REFERENCES t(a, b) ON DELETE RESTRICT ON UPDATE RESTRICT \
+                 DEFERRABLE INITIALLY DEFERRED, \
+                 FOREIGN KEY (e, f) REFERENCES t(a, b) ON DELETE CASCADE ON UPDATE CASCADE \
+                 DEFERRABLE INITIALLY DEFERRED) STRICT",
+                "CREATE TRIGGER t_ai AFTER INSERT ON t FOR EACH ROW \
+                 WHEN new.e IS NOT NULL AND new.f IS NOT NULL BEGIN \
+                 UPDATE t SET b = x'ff' WHERE a = new.e AND b = new.f; END",
+            ],
+            failing_sql: |clause| {
+                vec![format!(
+                    "INSERT OR {clause} INTO t VALUES \
+                     (1, 1, x'01', 1, x'02', 1, x'03'), (-1, 1, 1, 1, 1, 1, 1)"
+                )]
+            },
+            verify_sql: &["SELECT id, a, b FROM t ORDER BY id"],
+        },
+    ];
+
+    let mut failures: Vec<String> = Vec::new();
+    for case in &cases {
+        for clause in ["ROLLBACK", "FAIL", "ABORT", "IGNORE", "REPLACE"] {
+            for failing_sql in (case.failing_sql)(clause) {
+                for explicit_transaction in [false, true] {
+                    let label = format!(
+                        "{failing_sql} after {:?} (explicit transaction: {explicit_transaction})",
+                        case.setup
+                    );
+                    let label = label.as_str();
+
+                    let limbo_db = TempDatabase::builder()
+                        .with_db_name("strict_type_error.db")
+                        .with_mvcc(mvcc)
+                        .build();
+                    let limbo_conn = limbo_db.connect_limbo();
+                    let sqlite_conn = rusqlite::Connection::open_in_memory().unwrap();
+
+                    let transaction: &[&str] = if explicit_transaction {
+                        &["BEGIN"]
+                    } else {
+                        &[]
+                    };
+                    for sql in case.setup.iter().chain(transaction) {
+                        limbo_conn.execute(sql).unwrap();
+                        sqlite_conn.execute_batch(sql).unwrap();
+                    }
+
+                    let mut statements = vec![failing_sql.as_str()];
+                    if explicit_transaction {
+                        statements.push("COMMIT");
+                    }
+                    for sql in statements {
+                        let limbo_result = limbo_try_exec(&limbo_conn, sql);
+                        let sqlite_result = sqlite_try_exec(&sqlite_conn, sql);
+                        if limbo_result != sqlite_result {
+                            failures.push(format!(
+                                "[{label}] {sql}: sqlite={sqlite_result:?}, limbo={limbo_result:?}"
+                            ));
+                        }
+
+                        let limbo_autocommit = limbo_conn.get_auto_commit();
+                        let sqlite_autocommit = sqlite_conn.is_autocommit();
+                        if limbo_autocommit != sqlite_autocommit {
+                            failures.push(format!(
+                                "[{label}] autocommit after {sql}: \
+                                 sqlite={sqlite_autocommit}, limbo={limbo_autocommit}"
+                            ));
+                        }
+
+                        for verify_sql in case.verify_sql {
+                            if let Some(e) =
+                                compare_tables(label, &sqlite_conn, &limbo_conn, verify_sql)
+                            {
+                                failures.push(format!("{e} (after {sql})"));
+                            }
+                        }
+                    }
+
+                    if !mvcc {
+                        let db_path = limbo_db.path.clone();
+                        drop(limbo_conn);
+                        drop(limbo_db);
+                        let integrity = sqlite_integrity_check(&db_path);
+                        if integrity != "ok" {
+                            failures.push(format!("[{label}] integrity check: {integrity}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !failures.is_empty() {
+        panic!(
+            "{} failure(s) in STRICT type error test:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    Ok(())
+}
+
 /// A trigger body that halts with an error at runtime makes the firing
 /// statement may-abort, so the statement opens a savepoint and the error
 /// undoes the rows it wrote before, whatever its conflict clause. SQLite

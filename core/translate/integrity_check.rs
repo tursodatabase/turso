@@ -23,10 +23,11 @@ use crate::{
     HashSet,
 };
 use crate::{types::StrictType, Result};
+use compact_str::CompactString;
 
 /// Maximum number of errors to report with integrity check. If we exceed this number we will
 /// short circuit the procedure and return early to not waste time. SQLite uses 100 as default.
-pub const MAX_INTEGRITY_CHECK_ERRORS: usize = 100;
+pub(super) const MAX_INTEGRITY_CHECK_ERRORS: usize = 100;
 
 enum BoundIndexColumn {
     Column(usize),
@@ -43,7 +44,7 @@ struct BoundIntegrityIndex {
 }
 
 /// Translate PRAGMA integrity_check.
-pub fn translate_integrity_check(
+pub(super) fn translate_integrity_check(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     database_id: usize,
@@ -61,7 +62,7 @@ pub fn translate_integrity_check(
 }
 
 /// Translate PRAGMA quick_check.
-pub fn translate_quick_check(
+pub(super) fn translate_quick_check(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     database_id: usize,
@@ -127,9 +128,9 @@ fn emit_integrity_result_row(program: &mut ProgramBuilder, registers: &Registers
     program.emit_insn(Insn::Halt {
         constraint_info: None,
         err_code: 0,
-        on_error: None,
+        on_error: crate::vdbe::insn::HaltAction::ABORT,
         description_reg: None,
-        description: String::new(),
+        description: CompactString::default(),
     });
     program.preassign_label_to_next_insn(continue_label);
 }
@@ -269,7 +270,7 @@ fn translate_integrity_check_for_schema(
                 }),
                 unmatched_right_rows_plan: None,
                 table: Table::BTree(btree_table.clone()),
-                identifier: btree_table.name.key(),
+                identifier: btree_table.name.compact_key(),
                 has_alias: false,
                 internal_id: table_ref_id,
                 join_info: None,
@@ -280,6 +281,7 @@ fn translate_integrity_check_for_schema(
                 indexed: None,
                 plan_estimate: None,
                 row_filter: None,
+                permissions: None,
             }],
             vec![],
         );

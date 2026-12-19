@@ -104,7 +104,7 @@ impl JsonCache {
     }
 
     #[cfg(test)]
-    pub fn lookup(
+    fn lookup(
         &mut self,
         key: impl AsValueRef,
     ) -> std::result::Result<Option<Jsonb>, TryReserveError> {
@@ -300,7 +300,7 @@ impl JsonCacheCell {
     /// Whether the cache holds a document. A JSON function that converts its
     /// argument through the cache fills it, so after the first call the cache
     /// holds documents until the statement resets.
-    pub fn has_documents(&self) -> bool {
+    pub(super) fn has_documents(&self) -> bool {
         let _guard = self.access_guard();
         // SAFETY: the access guard makes a second access to the cache panic
         // while this reference lives.
@@ -315,7 +315,7 @@ impl JsonCacheCell {
     }
 
     #[cfg(test)]
-    pub fn lookup(&self, key: impl AsValueRef) -> Option<Jsonb> {
+    fn lookup(&self, key: impl AsValueRef) -> Option<Jsonb> {
         let _guard = self.access_guard();
 
         unsafe {
@@ -338,7 +338,7 @@ impl JsonCacheCell {
     /// has one. The document is not copied, so this is for a caller that only
     /// reads it.
     #[inline]
-    pub fn with_jsonb<R>(
+    pub(super) fn with_jsonb<R>(
         &self,
         key: impl AsValueRef,
         convert: impl FnOnce(ValueRef, &mut Jsonb) -> crate::Result<()>,

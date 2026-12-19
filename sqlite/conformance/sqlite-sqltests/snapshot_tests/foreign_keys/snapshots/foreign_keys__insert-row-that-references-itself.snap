@@ -28,12 +28,12 @@ addr  opcode         p1  p2  p3  p4                             p5  comment
   11  NewRowid        1   2   0                                  0  r[2]=rowid
   12  Affinity        3   3   0                                  0  r[3..6] = D, B, B
   13  NotExists       1  15   2                                  0
-  14  Halt         1555   0   0  tree.id                         0
+  14  Halt         1555   0   0  tree.id                         0  ABORT
   15  Copy            4   7   0                                  0  r[7]=r[4]
   16  Copy            2   8   0                                  0  r[8]=r[2]
   17  Affinity        7   1   0                                  0  r[7..8] = B
   18  NoConflict      0  20   7  1                               0  key=r[7..7]
-  19  Halt         2067   0   0  tree.k                          0
+  19  Halt         2067   0   0  tree.k                          0  ABORT
   20  MakeRecord      3   3   6                                  0  r[6]=mkrec(r[3..5])
   21  IsNull          5  32   0                                  0  if (r[5]==NULL) goto 32
   22  Ne              5   4  24  Binary                          0  if r[5]!=r[4] goto 24
@@ -42,7 +42,7 @@ addr  opcode         p1  p2  p3  p4                             p5  comment
   25  Copy            5   9   0                                  0  r[9]=r[5]
   26  Affinity        9   1   0                                  0  r[9..10] = B
   27  Found           2  30   9                                  0  if found goto 30
-  28  Halt          787   0   0  FOREIGN KEY constraint failed   0
+  28  Halt          787   0   0  FOREIGN KEY constraint failed   0  ABORT
   29  Goto            0  30   0                                  0
   30  Close           2   0   0                                  0
   31  Goto            0  32   0                                  0

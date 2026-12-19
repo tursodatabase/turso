@@ -368,7 +368,7 @@ impl TokenType {
     pub fn unwrap_or(self, default: TokenType) -> TokenType {
         if self.is_none() {
             #[cold]
-            pub const fn cold() {}
+            const fn cold() {}
             cold();
             default
         } else {
@@ -597,7 +597,7 @@ impl TokenType {
     }
 
     /// Get user-friendly display name for error messages
-    pub fn user_friendly_name(&self) -> &'static str {
+    fn user_friendly_name(&self) -> &'static str {
         match self.as_str() {
             Some(s) => s,
             None => match self {
@@ -622,7 +622,7 @@ impl TokenType {
     }
 
     /// Format multiple tokens for error messages
-    pub fn format_expected_tokens(tokens: &[TokenType]) -> String {
+    pub(crate) fn format_expected_tokens(tokens: &[TokenType]) -> String {
         if tokens.is_empty() {
             return "nothing".to_string();
         }

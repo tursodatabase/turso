@@ -1,0 +1,80 @@
+# Deletes, updates and truncates of a parent table whose child table is in
+# another schema, through the PostgreSQL frontend. The foreign keys here have
+# no ON DELETE or ON UPDATE action.
+
+@database :memory:
+
+setup users_and_profiles {
+    CREATE SCHEMA auth;
+    CREATE TABLE auth.users (id int PRIMARY KEY, email text);
+    CREATE TABLE profiles (id int PRIMARY KEY, user_id int REFERENCES auth.users (id));
+    INSERT INTO auth.users VALUES (1, 'ada@example.com'), (2, 'bob@example.com');
+    INSERT INTO profiles VALUES (10, 1);
+}
+
+@setup users_and_profiles
+test delete-of-a-row-that-no-row-references-is-accepted {
+    DELETE FROM auth.users WHERE id = 2;
+    SELECT id FROM auth.users;
+}
+expect {
+    1
+}
+
+@setup users_and_profiles
+test delete-of-a-parent-is-accepted-after-truncate-of-the-child-table {
+    TRUNCATE profiles;
+    DELETE FROM auth.users WHERE id = 1;
+    SELECT id FROM auth.users;
+}
+expect {
+    2
+}
+
+@setup users_and_profiles
+test update-of-a-key-that-no-row-references-is-accepted {
+    UPDATE auth.users SET id = 6 WHERE id = 2;
+    SELECT id FROM auth.users ORDER BY id;
+}
+expect {
+    1
+    6
+}
+
+# The update sets the key of a referenced row to the value that it has, so
+# the foreign key is not violated.
+@setup users_and_profiles
+test update-that-keeps-the-key-of-a-referenced-row-is-accepted {
+    UPDATE auth.users SET id = 1, email = 'ada@new.example' WHERE id = 1;
+    SELECT id, email FROM auth.users WHERE id = 1;
+    SELECT id, user_id FROM profiles;
+}
+expect {
+    1|ada@new.example
+    10|1
+}
+
+@setup users_and_profiles
+test upsert-of-a-referenced-row-that-keeps-its-key-is-accepted {
+    INSERT INTO auth.users VALUES (1, 'ada@new.example')
+    ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email;
+    SELECT id, email FROM auth.users WHERE id = 1;
+    SELECT id, user_id FROM profiles;
+}
+expect {
+    1|ada@new.example
+    10|1
+}
+
+# A truncate of a referenced table is accepted when the same statement
+# truncates the child table too. Here the statement names the parent first.
+@setup users_and_profiles
+test truncate-of-parent-and-child-in-one-statement {
+    TRUNCATE auth.users, profiles;
+    SELECT count(*) FROM auth.users;
+    SELECT count(*) FROM profiles;
+}
+expect {
+    0
+    0
+}

@@ -158,7 +158,13 @@ fn bench_hash_sql(c: &mut Criterion) {
             "result of {}",
             case.name
         );
-        let metrics = &stmt.metrics().hash_join;
+        // A statement that ran no hash join has no hash join metrics.
+        let metrics = stmt
+            .metrics()
+            .hash_join
+            .as_deref()
+            .cloned()
+            .unwrap_or_default();
         eprintln!("{}: {metrics:?}", case.name);
         if let Some(spills) = case.spills {
             assert_eq!(

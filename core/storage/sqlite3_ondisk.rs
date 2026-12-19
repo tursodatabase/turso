@@ -81,20 +81,20 @@ use std::pin::Pin;
 /// The minimum size of a cell in bytes.
 pub const MINIMUM_CELL_SIZE: usize = 4;
 
-pub const CELL_PTR_SIZE_BYTES: usize = 2;
-pub const INTERIOR_PAGE_HEADER_SIZE_BYTES: usize = 12;
-pub const LEAF_PAGE_HEADER_SIZE_BYTES: usize = 8;
-pub const LEFT_CHILD_PTR_SIZE_BYTES: usize = 4;
+pub(super) const CELL_PTR_SIZE_BYTES: usize = 2;
+pub(super) const INTERIOR_PAGE_HEADER_SIZE_BYTES: usize = 12;
+pub(super) const LEAF_PAGE_HEADER_SIZE_BYTES: usize = 8;
+pub(super) const LEFT_CHILD_PTR_SIZE_BYTES: usize = 4;
 
 // Freelist trunk page layout:
 // - Bytes 0-3: Page number of next freelist trunk page (0 if none)
 // - Bytes 4-7: Number of leaf page pointers on this trunk page
 // - Bytes 8+: Array of 4-byte leaf page pointers
-pub const FREELIST_TRUNK_OFFSET_NEXT_TRUNK_PTR: usize = 0;
-pub const FREELIST_TRUNK_OFFSET_LEAF_COUNT: usize = 4;
-pub const FREELIST_TRUNK_OFFSET_FIRST_LEAF_PTR: usize = 8;
-pub const FREELIST_TRUNK_HEADER_SIZE: usize = 8;
-pub const FREELIST_LEAF_PTR_SIZE: usize = 4;
+pub(super) const FREELIST_TRUNK_OFFSET_NEXT_TRUNK_PTR: usize = 0;
+pub(super) const FREELIST_TRUNK_OFFSET_LEAF_COUNT: usize = 4;
+pub(super) const FREELIST_TRUNK_OFFSET_FIRST_LEAF_PTR: usize = 8;
+pub(super) const FREELIST_TRUNK_HEADER_SIZE: usize = 8;
+pub(super) const FREELIST_LEAF_PTR_SIZE: usize = 4;
 
 #[derive(PartialEq, Eq, Zeroable, Pod, Clone, Copy, Debug)]
 #[repr(transparent)]
@@ -104,7 +104,7 @@ pub struct PageSize(U16BE);
 impl PageSize {
     pub const MIN: u32 = 512;
     pub const MAX: u32 = 65536;
-    pub const DEFAULT: u16 = 4096;
+    pub(crate) const DEFAULT: u16 = 4096;
     pub(crate) const MIN_USABLE_SPACE: u32 = 480;
 
     /// Interpret a user-provided u32 as either a valid page size or None.
@@ -119,7 +119,7 @@ impl PageSize {
 
     /// Interpret a u16 on disk (DB file header) as either a valid page size or
     /// return a corrupt error.
-    pub fn new_from_header_u16(value: u16) -> Result<Self> {
+    pub(crate) fn new_from_header_u16(value: u16) -> Result<Self> {
         match value {
             1 => Ok(Self(U16BE::new(1))),
             n => {
@@ -163,13 +163,13 @@ pub struct CacheSize(I32BE);
 impl CacheSize {
     // The negative value means that we store the amount of pages a XKiB of memory can hold.
     // We can calculate "real" cache size by diving by page size.
-    pub const DEFAULT: i32 = -2000;
+    const DEFAULT: i32 = -2000;
 
     // Minimum number of pages that cache can hold.
-    pub const MIN: i64 = super::page_cache::MINIMUM_PAGE_CACHE_SIZE_IN_PAGES as i64;
+    pub(crate) const MIN: i64 = super::page_cache::MINIMUM_PAGE_CACHE_SIZE_IN_PAGES as i64;
 
     // SQLite uses this value as threshold for maximum cache size
-    pub const MAX_SAFE: i64 = 2147450880;
+    pub(crate) const MAX_SAFE: i64 = 2147450880;
 
     pub const fn new(size: i32) -> Self {
         match size {
@@ -238,7 +238,7 @@ impl TryFrom<u8> for Version {
 pub struct RawVersion(pub u8);
 
 impl RawVersion {
-    pub fn to_version(self) -> std::result::Result<Version, u8> {
+    pub(crate) fn to_version(self) -> std::result::Result<Version, u8> {
         Version::try_from(self.0)
     }
 }
@@ -261,18 +261,18 @@ impl std::fmt::Debug for RawVersion {
 #[derive(PartialEq, Eq, Zeroable, Pod, Clone, Copy)]
 #[repr(transparent)]
 /// Text encoding.
-pub struct TextEncoding(U32BE);
+pub(crate) struct TextEncoding(U32BE);
 
 impl TextEncoding {
     #![allow(non_upper_case_globals)]
     // SQLite doesn't write the text encoding bytes until the first table is written, so when
     // opening an empty SQLite file, the encoding bytes will be 0. SQLite considers this to mean UTF-8.
-    pub const Unset: Self = Self(U32BE::new(0));
-    pub const Utf8: Self = Self(U32BE::new(1));
-    pub const Utf16Le: Self = Self(U32BE::new(2));
-    pub const Utf16Be: Self = Self(U32BE::new(3));
+    pub(crate) const Unset: Self = Self(U32BE::new(0));
+    pub(crate) const Utf8: Self = Self(U32BE::new(1));
+    pub(crate) const Utf16Le: Self = Self(U32BE::new(2));
+    pub(crate) const Utf16Be: Self = Self(U32BE::new(3));
 
-    pub fn is_utf8(&self) -> bool {
+    pub(crate) fn is_utf8(&self) -> bool {
         self == &Self::Utf8 || self == &Self::Unset
     }
 }
@@ -315,21 +315,21 @@ pub struct DatabaseHeader {
     /// Page size in bytes. Must be a power of two between 512 and 32768 inclusive, or the value 1 representing a page size of 65536.
     pub page_size: PageSize,
     /// File format write version. 1 for legacy; 2 for WAL.
-    pub write_version: RawVersion,
+    pub(crate) write_version: RawVersion,
     /// File format read version. 1 for legacy; 2 for WAL.
-    pub read_version: RawVersion,
+    pub(crate) read_version: RawVersion,
     /// Bytes of unused "reserved" space at the end of each page. Usually 0.
     pub reserved_space: u8,
     /// Maximum embedded payload fraction. Must be 64.
-    pub max_embed_frac: u8,
+    pub(crate) max_embed_frac: u8,
     /// Minimum embedded payload fraction. Must be 32.
-    pub min_embed_frac: u8,
+    pub(crate) min_embed_frac: u8,
     /// Leaf payload fraction. Must be 32.
-    pub leaf_frac: u8,
+    pub(crate) leaf_frac: u8,
     /// File change counter.
     pub change_counter: U32BE,
     /// Size of the database file in pages. The "in-header database size".
-    pub database_size: U32BE,
+    pub(crate) database_size: U32BE,
     /// Page number of the first freelist trunk page.
     pub freelist_trunk_page: U32BE,
     /// Total number of freelist pages.
@@ -337,30 +337,30 @@ pub struct DatabaseHeader {
     /// The schema cookie.
     pub schema_cookie: U32BE,
     /// The schema format number. Supported schema formats are 1, 2, 3, and 4.
-    pub schema_format: U32BE,
+    pub(crate) schema_format: U32BE,
     /// Default page cache size.
-    pub default_page_cache_size: CacheSize,
+    pub(crate) default_page_cache_size: CacheSize,
     /// The page number of the largest root b-tree page when in auto-vacuum or incremental-vacuum modes, or zero otherwise.
-    pub vacuum_mode_largest_root_page: U32BE,
+    pub(crate) vacuum_mode_largest_root_page: U32BE,
     /// Text encoding.
-    pub text_encoding: TextEncoding,
+    pub(crate) text_encoding: TextEncoding,
     /// The "user version" as read and set by the user_version pragma.
     pub user_version: I32BE,
     /// True (non-zero) for incremental-vacuum mode. False (zero) otherwise.
-    pub incremental_vacuum_enabled: U32BE,
+    pub(crate) incremental_vacuum_enabled: U32BE,
     /// The "Application ID" set by PRAGMA application_id.
-    pub application_id: I32BE,
+    pub(crate) application_id: I32BE,
     /// Reserved for expansion. Must be zero.
     _padding: [u8; 20],
     /// The version-valid-for number.
     pub version_valid_for: U32BE,
     /// SQLITE_VERSION_NUMBER
-    pub version_number: U32BE,
+    pub(crate) version_number: U32BE,
 }
 
 impl DatabaseHeader {
     pub const PAGE_ID: usize = 1;
-    pub const SIZE: usize = size_of::<Self>();
+    pub(crate) const SIZE: usize = size_of::<Self>();
 
     const _CHECK: () = {
         assert!(Self::SIZE == 100);
@@ -474,7 +474,7 @@ impl Default for WalHeader {
 /// The frame-header is six big-endian 32-bit unsigned integer values, as follows:
 #[allow(dead_code)]
 #[derive(Debug, Default, Copy, Clone)]
-pub struct WalFrameHeader {
+pub(crate) struct WalFrameHeader {
     /// Page number
     pub(crate) page_number: u32,
 
@@ -483,20 +483,20 @@ pub struct WalFrameHeader {
     pub(crate) db_size: u32,
 
     /// Salt-1 copied from the WAL header
-    pub(crate) salt_1: u32,
+    pub(super) salt_1: u32,
 
     /// Salt-2 copied from the WAL header
-    pub(crate) salt_2: u32,
+    pub(super) salt_2: u32,
 
     /// Checksum-1: Cumulative checksum up through and including this page
-    pub(crate) checksum_1: u32,
+    pub(super) checksum_1: u32,
 
     /// Checksum-2: Second half of the cumulative checksum
-    pub(crate) checksum_2: u32,
+    pub(super) checksum_2: u32,
 }
 
 impl WalFrameHeader {
-    pub fn is_commit_frame(&self) -> bool {
+    pub(super) fn is_commit_frame(&self) -> bool {
         self.db_size > 0
     }
 }
@@ -511,7 +511,7 @@ pub enum PageType {
 }
 
 impl PageType {
-    pub fn is_table(&self) -> bool {
+    pub(super) fn is_table(&self) -> bool {
         match self {
             PageType::IndexInterior | PageType::IndexLeaf => false,
             PageType::TableInterior | PageType::TableLeaf => true,
@@ -547,7 +547,7 @@ pub struct OverflowCell {
 #[instrument(skip_all, level = Level::DEBUG)]
 /// Reads one page from the database file. The read is added to `group`,
 /// when given, before it is submitted.
-pub fn begin_read_page(
+pub(super) fn begin_read_page(
     db_file: &dyn DatabaseStorage,
     buffer_pool: Arc<BufferPool>,
     page: PageRef,
@@ -603,7 +603,7 @@ pub fn begin_read_page(
 }
 
 #[instrument(skip_all, level = Level::DEBUG)]
-pub fn finish_read_page(page_idx: usize, buffer: Arc<Buffer>, page: PageRef) {
+pub(super) fn finish_read_page(page_idx: usize, buffer: Arc<Buffer>, page: PageRef) {
     tracing::trace!("finish_read_page(page_idx = {page_idx})");
     {
         let inner = page.get();
@@ -619,7 +619,7 @@ pub fn finish_read_page(page_idx: usize, buffer: Arc<Buffer>, page: PageRef) {
 #[instrument(skip_all, level = Level::DEBUG)]
 /// Writes one page to the database file. The write is added to `group`,
 /// when given, before it is submitted.
-pub fn begin_write_btree_page(
+pub(crate) fn begin_write_btree_page(
     pager: &Pager,
     page: &PageRef,
     group: Option<&mut CompletionGroup>,
@@ -669,7 +669,7 @@ pub fn begin_write_btree_page(
 ///
 /// Each run's write is added to `group` before it is submitted. Returns
 /// the number of runs submitted.
-pub fn write_pages_vectored(
+pub(super) fn write_pages_vectored(
     pager: &Pager,
     batch: BTreeMap<usize, Arc<Buffer>>,
     done_flag: Arc<AtomicBool>,
@@ -766,7 +766,7 @@ pub fn write_pages_vectored(
 }
 
 #[instrument(skip_all, level = Level::DEBUG)]
-pub fn begin_sync(
+pub(super) fn begin_sync(
     db_file: &dyn DatabaseStorage,
     syncing: Arc<AtomicBool>,
     sync_type: FileSyncType,
@@ -840,7 +840,7 @@ pub struct IndexLeafCell {
 
 /// read_btree_cell contructs a BTreeCell which is basically a wrapper around pointer to the payload of a cell.
 /// buffer input "page" is static because we want the cell to point to the data in the page in case it has any payload.
-pub fn read_btree_cell(
+pub(super) fn read_btree_cell(
     page: &'static [u8],
     page_content: &PageContent,
     pos: usize,
@@ -999,7 +999,7 @@ fn read_payload(
 
 #[inline(always)]
 #[allow(dead_code)]
-pub fn validate_serial_type(value: u64) -> Result<()> {
+fn validate_serial_type(value: u64) -> Result<()> {
     if !SerialType::u64_is_valid_serial_type(value) {
         crate::bail_corrupt_error!("Invalid serial type: {}", value);
     }
@@ -1009,7 +1009,10 @@ pub fn validate_serial_type(value: u64) -> Result<()> {
 /// Reads a value that might reference the buffer it is reading from. Be sure to store RefValue with the buffer
 /// always.
 #[inline(always)]
-pub fn read_value<'a>(buf: &'a [u8], serial_type: SerialType) -> Result<(ValueRef<'a>, usize)> {
+pub(crate) fn read_value<'a>(
+    buf: &'a [u8],
+    serial_type: SerialType,
+) -> Result<(ValueRef<'a>, usize)> {
     match serial_type.kind() {
         SerialTypeKind::Null => Ok((ValueRef::Null, 0)),
         SerialTypeKind::I8 => {
@@ -1136,7 +1139,7 @@ pub fn read_value<'a>(buf: &'a [u8], serial_type: SerialType) -> Result<(ValueRe
     }
 }
 
-pub fn read_value_serial_type<'a>(
+pub(crate) fn read_value_serial_type<'a>(
     buf: &'a [u8],
     serial_type: u64,
 ) -> Result<(ValueRef<'a>, usize)> {
@@ -1278,7 +1281,7 @@ pub fn read_text(payload: &[u8]) -> Result<&str> {
 }
 
 #[inline(always)]
-pub fn read_integer(buf: &[u8], serial_type: u8) -> Result<i64> {
+pub(crate) fn read_integer(buf: &[u8], serial_type: u8) -> Result<i64> {
     match try_read_integer(buf, serial_type) {
         Some((value, _)) => Ok(value),
         None => invalid_integer(serial_type),
@@ -1292,7 +1295,7 @@ pub fn read_integer(buf: &[u8], serial_type: u8) -> Result<i64> {
 /// loop, as the comparison of two MVCC index keys, gets no error code where
 /// it is inlined.
 #[inline(always)]
-pub fn try_read_integer(buf: &[u8], serial_type: u8) -> Option<(i64, usize)> {
+pub(crate) fn try_read_integer(buf: &[u8], serial_type: u8) -> Option<(i64, usize)> {
     // The arithmetic shifts give the sign of the 3-byte and the 6-byte
     // integers.
     Some(match serial_type {
@@ -1395,7 +1398,7 @@ pub(crate) fn split_varint(buf: &[u8]) -> Result<(u64, &[u8])> {
 }
 
 #[inline(always)]
-pub fn read_varint_len(buf: &[u8]) -> Result<usize> {
+pub(super) fn read_varint_len(buf: &[u8]) -> Result<usize> {
     match buf {
         [b0, ..] if *b0 < 0x80 => Ok(1),
         [_, b1, ..] if *b1 < 0x80 => Ok(2),
@@ -1411,7 +1414,7 @@ fn read_varint_len_long(buf: &[u8]) -> Result<usize> {
 
 #[inline(always)]
 /// Reads a varint from the buffer, returning None if more data is needed.
-pub fn read_varint_partial(buf: &[u8]) -> Result<Option<(u64, usize)>> {
+pub(crate) fn read_varint_partial(buf: &[u8]) -> Result<Option<(u64, usize)>> {
     let mut v: u64 = 0;
     for i in 0..8 {
         let Some(&c) = buf.get(i) else {
@@ -1438,7 +1441,7 @@ pub fn read_varint_partial(buf: &[u8]) -> Result<Option<(u64, usize)>> {
 /// The optional 9th byte carries a full 8 bits (no continuation bit),
 /// giving 64 bits total.  So values needing >56 bits always take 9 bytes.
 #[inline(always)]
-pub fn varint_len(value: u64) -> usize {
+pub(crate) fn varint_len(value: u64) -> usize {
     if value <= 0x7f {
         1
     } else if value > (1u64 << 56) - 1 {
@@ -1692,7 +1695,7 @@ pub fn build_shared_wal(
     io.block(|| driver.poll())
 }
 
-pub(super) struct StreamingWalReader {
+struct StreamingWalReader {
     file: Arc<dyn File>,
     wal_shared: Arc<RwLock<WalFileShared>>,
     header: Arc<SpinLock<WalHeader>>,
@@ -1700,7 +1703,7 @@ pub(super) struct StreamingWalReader {
     state: RwLock<StreamingState>,
     off_atomic: AtomicU64,
     page_atomic: AtomicU64,
-    pub(super) done: AtomicBool,
+    done: AtomicBool,
 }
 
 /// Mutable state for streaming reader
@@ -2055,7 +2058,7 @@ impl StreamingWalReader {
     }
 }
 
-pub fn begin_read_wal_frame_raw<F: File + ?Sized>(
+pub(super) fn begin_read_wal_frame_raw<F: File + ?Sized>(
     buffer_pool: &Arc<BufferPool>,
     io: &F,
     offset: u64,
@@ -2070,7 +2073,7 @@ pub fn begin_read_wal_frame_raw<F: File + ?Sized>(
 
 /// Reads one WAL frame's page body. The read is added to `group`, when
 /// given, before it is submitted.
-pub fn begin_read_wal_frame<F: File + ?Sized>(
+pub(super) fn begin_read_wal_frame<F: File + ?Sized>(
     io: &F,
     offset: u64,
     buffer_pool: Arc<BufferPool>,
@@ -2157,7 +2160,7 @@ pub fn begin_read_wal_frame<F: File + ?Sized>(
     start_in_group(group, c, |c| io.pread(offset, c))
 }
 
-pub fn parse_wal_frame_header(frame: &[u8]) -> (WalFrameHeader, &[u8]) {
+pub(crate) fn parse_wal_frame_header(frame: &[u8]) -> (WalFrameHeader, &[u8]) {
     let page_number = u32::from_be_bytes(frame[0..4].try_into().unwrap());
     let db_size = u32::from_be_bytes(frame[4..8].try_into().unwrap());
     let salt_1 = u32::from_be_bytes(frame[8..12].try_into().unwrap());
@@ -2197,7 +2200,7 @@ pub fn prepare_wal_frame(
 /// Prepares a WAL frame with a copy of `page` as its body. The checksum in the
 /// header is not set. The caller can change the body, and then must compute the
 /// frame checksum before it submits the frame to storage.
-pub(crate) fn prepare_wal_frame_with_page(
+pub(super) fn prepare_wal_frame_with_page(
     buffer_pool: &Arc<BufferPool>,
     wal_header: &WalHeader,
     page_number: u32,
@@ -2212,7 +2215,7 @@ pub(crate) fn prepare_wal_frame_with_page(
 ///
 /// The caller must write every byte after [`WAL_FRAME_HEADER_SIZE`] before computing
 /// the frame checksum or submitting the frame to storage.
-pub(crate) fn prepare_wal_frame_header(
+pub(super) fn prepare_wal_frame_header(
     buffer_pool: &Arc<BufferPool>,
     wal_header: &WalHeader,
     page_number: u32,
@@ -2239,7 +2242,7 @@ fn wal_frame_header(
 }
 
 /// Recompute a frame checksum after transforming its page body in place.
-pub(crate) fn recompute_wal_frame_checksum(
+pub(super) fn recompute_wal_frame_checksum(
     frame: &mut [u8],
     wal_header: &WalHeader,
     prev_checksums: (u32, u32),
@@ -2259,7 +2262,7 @@ pub(crate) fn recompute_wal_frame_checksum(
 }
 /// Writes the WAL header. The write is added to `group`, when given,
 /// before it is submitted.
-pub fn begin_write_wal_header<F: File + ?Sized>(
+pub(super) fn begin_write_wal_header<F: File + ?Sized>(
     io: &F,
     header: &WalHeader,
     group: Option<&mut CompletionGroup>,
@@ -2301,7 +2304,7 @@ pub fn begin_write_wal_header<F: File + ?Sized>(
 ///
 /// Otherwise, returns `None`.
 #[inline]
-pub fn payload_overflows(
+pub(super) fn payload_overflows(
     payload_size: usize,
     max_local_bytes: usize,
     min_local_bytes: usize,
@@ -2372,7 +2375,7 @@ impl WalHeader {
 }
 
 #[inline]
-pub fn read_u32(buf: &[u8], pos: usize) -> u32 {
+pub(super) fn read_u32(buf: &[u8], pos: usize) -> u32 {
     u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]])
 }
 

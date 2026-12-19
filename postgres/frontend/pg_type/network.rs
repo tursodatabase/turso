@@ -13,9 +13,9 @@ use turso_core::ast;
 use turso_core::type_ordering::{OrderingDef, TypeOrdering};
 use turso_core::types::{Conversion, Order, TextInput, TextOutput, TextOutputFn, Type};
 use turso_core::{Result, Value, ValueRef};
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_BINARY_REPRESENTATION,
-    SQLSTATE_INVALID_TEXT_REPRESENTATION,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_DATATYPE_MISMATCH, ERRCODE_INVALID_BINARY_REPRESENTATION,
+    ERRCODE_INVALID_TEXT_REPRESENTATION,
 };
 
 pub(super) const PGSQL_AF_INET: u8 = 2;
@@ -95,10 +95,10 @@ impl RegisteredType for Network {
 
 /// The `inet_struct` of PostgreSQL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct InetStruct {
-    pub(crate) family: u8,
-    pub(crate) bits: u8,
-    pub(crate) ipaddr: [u8; 16],
+pub(super) struct InetStruct {
+    pub(super) family: u8,
+    pub(super) bits: u8,
+    pub(super) ipaddr: [u8; 16],
 }
 
 impl InetStruct {
@@ -136,7 +136,7 @@ impl InetStruct {
 
     /// The value that the stored bytes hold, or None for bytes that are not
     /// an address.
-    pub(crate) fn from_stored(stored: &[u8]) -> Option<Self> {
+    pub(super) fn from_stored(stored: &[u8]) -> Option<Self> {
         let [family, bits, address @ ..] = stored else {
             return None;
         };
@@ -155,7 +155,7 @@ impl InetStruct {
 
 fn invalid_syntax(type_name: &str, text: &str) -> turso_core::LimboError {
     sqlstate_error(
-        SQLSTATE_INVALID_TEXT_REPRESENTATION,
+        ERRCODE_INVALID_TEXT_REPRESENTATION,
         format!("invalid input syntax for type {type_name}: \"{text}\""),
         None,
     )
@@ -180,7 +180,7 @@ pub(super) fn network_in(src: &str, is_cidr: bool) -> Result<Value> {
 
     if is_cidr && !address_ok(&dst.ipaddr, bits, dst.family) {
         return Err(sqlstate_error(
-            SQLSTATE_INVALID_TEXT_REPRESENTATION,
+            ERRCODE_INVALID_TEXT_REPRESENTATION,
             format!("invalid cidr value: \"{src}\""),
             Some("Value has bits set to right of mask.".to_string()),
         ));
@@ -194,7 +194,7 @@ pub(super) fn network_in(src: &str, is_cidr: bool) -> Result<Value> {
 pub(super) fn network_out(src: &InetStruct, is_cidr: bool) -> Result<String> {
     let Some(mut tmp) = pg_inet_net_ntop(src.family, &src.ipaddr, i32::from(src.bits)) else {
         return Err(sqlstate_error(
-            SQLSTATE_INVALID_BINARY_REPRESENTATION,
+            ERRCODE_INVALID_BINARY_REPRESENTATION,
             "could not format inet value",
             None,
         ));
@@ -268,7 +268,7 @@ fn network_output(value: &Value, is_cidr: bool) -> Result<String> {
 
 fn not_a_network(value: &Value) -> turso_core::LimboError {
     sqlstate_error(
-        SQLSTATE_DATATYPE_MISMATCH,
+        ERRCODE_DATATYPE_MISMATCH,
         format!("the value {value} is not an inet or a cidr"),
         None,
     )
@@ -282,7 +282,7 @@ fn encode_network(kind: Network, value: &Value) -> Result<Value> {
         Value::Text(text) => network_in(text.as_str(), kind.is_cidr()),
         Value::Blob(stored) if InetStruct::from_stored(stored).is_some() => Ok(value.clone()),
         other => Err(sqlstate_error(
-            SQLSTATE_DATATYPE_MISMATCH,
+            ERRCODE_DATATYPE_MISMATCH,
             format!("the value {other} is not of type {}", kind.type_name()),
             None,
         )),
@@ -330,7 +330,7 @@ fn address_of(value: ValueRef) -> Option<InetStruct> {
 ///
 /// Comparison is first on the common bits of the network part, then on the
 /// length of the network part, and then on the whole unmasked address.
-pub(crate) fn network_cmp_internal(a1: &InetStruct, a2: &InetStruct) -> i32 {
+fn network_cmp_internal(a1: &InetStruct, a2: &InetStruct) -> i32 {
     if a1.family == a2.family {
         let order = bitncmp(&a1.ipaddr, &a2.ipaddr, i32::from(a1.bits.min(a2.bits)));
         if order != 0 {

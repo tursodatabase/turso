@@ -178,12 +178,12 @@ keywords! {
 }
 
 #[inline(always)]
-pub const fn is_identifier_start(b: u8) -> bool {
+const fn is_identifier_start(b: u8) -> bool {
     b.is_ascii_uppercase() || b == b'_' || b.is_ascii_lowercase() || b > b'\x7F'
 }
 
 #[inline(always)]
-pub const fn is_identifier_continue(b: u8) -> bool {
+pub(crate) const fn is_identifier_continue(b: u8) -> bool {
     IDENTIFIER_CONTINUE[b as usize]
 }
 
@@ -216,7 +216,7 @@ impl<'a> Token<'a> {
         Token { value, token_type }
     }
     #[inline]
-    pub fn to_utf8(&self) -> String {
+    pub(crate) fn to_utf8(&self) -> String {
         String::from_utf8_lossy(self.as_bytes()).to_string()
     }
     /// # Safety
@@ -324,7 +324,7 @@ impl<'a> Lexer<'a> {
     }
 
     #[inline]
-    pub fn mark<F, R>(&mut self, exc: F) -> Result<R>
+    fn mark<F, R>(&mut self, exc: F) -> Result<R>
     where
         F: FnOnce(&mut Self) -> Result<R>,
     {
@@ -338,7 +338,7 @@ impl<'a> Lexer<'a> {
 
     /// Returns the current offset in the input without consuming.
     #[inline(always)]
-    pub const fn peek(&self) -> Option<u8> {
+    const fn peek(&self) -> Option<u8> {
         if self.offset < self.input.len() {
             Some(self.input[self.offset])
         } else {

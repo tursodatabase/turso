@@ -15,7 +15,7 @@ const MAX_DISPLAY_SCALE: i32 = 1000;
 
 impl Decimal {
     /// The difference, with the larger dscale of the two.
-    pub(crate) fn sub(&self, other: &Self) -> crate::Result<Self> {
+    pub(super) fn sub(&self, other: &Self) -> crate::Result<Self> {
         self.add(&other.neg())
     }
 
@@ -34,7 +34,7 @@ impl Decimal {
     }
 
     /// The product, with the sum of the two dscales, at most 16383.
-    pub(crate) fn mul(&self, other: &Self) -> crate::Result<Self> {
+    pub(super) fn mul(&self, other: &Self) -> crate::Result<Self> {
         if self.sign.is_special() || other.sign.is_special() {
             if self.sign == Sign::NaN || other.sign == Sign::NaN {
                 return Ok(Self::special(Sign::NaN));
@@ -54,7 +54,7 @@ impl Decimal {
 
     /// The quotient, rounded half away from zero to the scale that
     /// [`select_div_scale`] gives.
-    pub(crate) fn div(&self, other: &Self) -> crate::Result<Self> {
+    pub(super) fn div(&self, other: &Self) -> crate::Result<Self> {
         if self.sign.is_special() || other.sign.is_special() {
             if self.sign == Sign::NaN || other.sign == Sign::NaN {
                 return Ok(Self::special(Sign::NaN));
@@ -79,7 +79,7 @@ impl Decimal {
 
     /// The remainder of the division truncated toward zero. It has the sign
     /// of `self` and the larger dscale of the two.
-    pub(crate) fn rem(&self, other: &Self) -> crate::Result<Self> {
+    pub(super) fn rem(&self, other: &Self) -> crate::Result<Self> {
         if self.sign.is_special() || other.sign.is_special() {
             if self.sign == Sign::NaN || other.sign == Sign::NaN {
                 return Ok(Self::special(Sign::NaN));
@@ -101,7 +101,7 @@ impl Decimal {
     }
 
     /// The value with the opposite sign and the same dscale.
-    pub(crate) fn neg(&self) -> Self {
+    pub(super) fn neg(&self) -> Self {
         let mut negated = self.clone();
         if !self.is_zero() {
             negated.sign = self.sign.negated();

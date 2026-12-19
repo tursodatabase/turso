@@ -5,7 +5,7 @@ use crate::error::sqlstate_error;
 use turso_core::ast;
 use turso_core::types::{Conversion, Order, TextInput, TextOutput, Type};
 use turso_core::{Result, Value};
-use turso_pg_parser::sqlstate::{SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_TEXT_REPRESENTATION};
+use turso_pg_catalog::errcodes::{ERRCODE_DATATYPE_MISMATCH, ERRCODE_INVALID_TEXT_REPRESENTATION};
 
 const UUID_LEN: usize = 16;
 
@@ -75,7 +75,7 @@ pub(crate) fn uuid_output(value: &Value) -> Result<String> {
 
 fn not_a_uuid(value: &Value) -> turso_core::LimboError {
     sqlstate_error(
-        SQLSTATE_DATATYPE_MISMATCH,
+        ERRCODE_DATATYPE_MISMATCH,
         format!("the value {value} is not of type uuid"),
         None,
     )
@@ -99,7 +99,7 @@ pub(crate) fn random_uuid(high: i64, low: i64) -> [u8; UUID_LEN] {
 
 fn invalid_uuid(text: &str) -> turso_core::LimboError {
     sqlstate_error(
-        SQLSTATE_INVALID_TEXT_REPRESENTATION,
+        ERRCODE_INVALID_TEXT_REPRESENTATION,
         format!("invalid input syntax for type uuid: \"{text}\""),
         None,
     )
