@@ -89,7 +89,7 @@ A column rename fails if:
 - The new column name conflicts with an existing column in the same table.
 - A trigger on the table uses a qualified reference (e.g., `table_name.column_name`) to the column in its body.
 - A trigger's WHEN clause references the column.
-- An `INSTEAD OF` trigger reads a column of `NEW` or `OLD` that its view does not have after the rename, for example because the view is `SELECT * FROM` the table. The error is `error in trigger tr after rename: no such column: NEW.b`.
+- An `INSTEAD OF` trigger reads a column of `NEW` or `OLD` that its view does not have after the rename, for example because the view is `SELECT * FROM` the table, or reads the table through another view. The error is `error in trigger tr after rename: no such column: NEW.b`.
 - An FTS index lists the column in its `weights` option and the new name cannot be written there, for example because it contains a comma or an equals sign.
 - The column is in an FTS index and the new name is one that an FTS index cannot include (see [FTS limitations](/docs/sql-reference/functions/fts#current-limitations)).
 
@@ -215,6 +215,8 @@ A column cannot be dropped if any of the following conditions are true:
 | The column appears in a trigger or view | Cannot drop column referenced by trigger or view |
 
 When more than one view reads the column, the error names the first of them in the order of their rows in `sqlite_schema`.
+
+The drop also fails when an `INSTEAD OF` trigger reads a column of `NEW` or `OLD` that its view does not have after the drop, for example because the view is `SELECT * FROM` the table, or reads the table through another view. The error is `error in trigger tr after drop column: no such column: new.c`.
 
 A `CHECK` or `REFERENCES` constraint in the definition of the dropped column is dropped with the column.
 

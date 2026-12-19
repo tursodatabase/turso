@@ -895,6 +895,17 @@ pub(super) fn translate_alter_table(
                     )));
                 }
             }
+            check_view_triggers_after_alter(
+                &ViewTriggerCheck {
+                    resolver,
+                    connection,
+                    views: &[],
+                    triggers: &[],
+                    after: "after drop column",
+                },
+                namespace,
+                post_drop_btree,
+            )?;
 
             btree.columns_mut().remove(dropped_index);
 
@@ -1825,15 +1836,19 @@ pub(super) fn translate_alter_table(
                 }
             }
             if rename {
-                check_view_triggers_after_rename(
-                    resolver,
-                    connection,
+                let mut renamed = btree.clone();
+                renamed.rename_column_in_keys(old_column_name, col_name);
+                renamed.columns_mut()[column_index].name = col_name.to_string();
+                check_view_triggers_after_alter(
+                    &ViewTriggerCheck {
+                        resolver,
+                        connection,
+                        views: &views_to_rewrite,
+                        triggers: &triggers_to_rewrite,
+                        after: "after rename",
+                    },
                     namespace,
-                    &btree,
-                    column_index,
-                    col_name,
-                    &views_to_rewrite,
-                    &triggers_to_rewrite,
+                    renamed,
                 )?;
             }
             let has_temp_rewrites = triggers_to_rewrite
@@ -3530,113 +3545,250 @@ fn rewrite_trigger_sql_for_column_rename(
     Ok(new_sql)
 }
 
-/// Refuses a RENAME COLUMN of the column at `column_index` of `table`, in
-/// `namespace`, to `new_name`, when an INSTEAD OF trigger of a view in
-/// `views`, which the rename rewrites, then reads a column of NEW or OLD that
-/// the view no longer has. SQLite checks the whole schema after a rename
-/// (renameTestSchema in alter.c) and fails with "error in trigger tr after
-/// rename: no such column: new.a". This check looks only at the views of the
-/// database of the table, and at their triggers, TEMP triggers included. It
-/// reads each trigger with the text that `triggers` gives it, when the rename
-/// rewrites the trigger.
-#[expect(clippy::too_many_arguments)]
-fn check_view_triggers_after_rename(
-    resolver: &Resolver,
-    connection: &Arc<crate::Connection>,
+/// Refuses an ALTER TABLE that gives a table of `namespace` the columns of
+/// `table_after`, when an INSTEAD OF trigger of a view whose columns the
+/// change changes then reads a column of NEW or OLD that the view does not
+/// have. SQLite reads each trigger before and after such a change
+/// (renameTestSchema in alter.c). It fails with "error in trigger tr: no
+/// such column: new.a" for a trigger that is wrong already, and with
+/// "error in trigger tr after rename: no such column: new.a" for a trigger
+/// that the change makes wrong.
+///
+/// The check reads the views of the database of the table. A view can read
+/// the table through other views, and a view over `*` reads all of its
+/// columns.
+fn check_view_triggers_after_alter(
+    check: &ViewTriggerCheck,
     namespace: NamespaceRef,
-    table: &BTreeTable,
-    column_index: usize,
-    new_name: &str,
-    views: &[RewrittenView],
-    triggers: &[(NamespaceRef, String, String)],
+    table_after: BTreeTable,
 ) -> Result<()> {
-    // The triggers of each view, as DROP VIEW finds them: the triggers of the
-    // database of the view and the TEMP triggers on the view. SQLite checks
-    // the triggers of the temp schema too after a rename (renameTestSchema in
-    // alter.c).
-    let views: Vec<(&RewrittenView, Vec<TriggerOfView>)> = views
-        .iter()
-        .filter(|view| view.namespace == namespace)
-        .map(|view| {
-            let view_triggers = super::view::triggers_of_view(resolver, namespace, &view.name);
-            (view, view_triggers)
-        })
-        .filter(|(_, view_triggers)| !view_triggers.is_empty())
-        .collect();
-    if views.is_empty() {
+    let views_with_triggers = check.views_with_triggers(namespace);
+    if views_with_triggers.is_empty() {
         return Ok(());
     }
-    // The view columns after the rename come from the rewritten views over
-    // the table with its new column name.
-    let mut renamed = table.clone();
-    let old_name = renamed.columns()[column_index].name.clone();
-    renamed.rename_column_in_keys(&old_name, new_name);
-    renamed.columns_mut()[column_index].name = new_name.to_string();
-    let schema_after = resolver.with_schema(namespace.database_id, |schema| -> Result<_> {
-        let mut schema = crate::alloc::TryClone::try_clone(schema)?;
-        schema.remove_table(namespace.id, table.name.as_str());
-        schema.add_btree_table(namespace.id, Arc::new(renamed))?;
-        Ok(schema)
-    })?;
-    for (view, view_triggers) in views {
-        let Ok(Some(ast::Cmd::Stmt(ast::Stmt::CreateView {
-            columns: column_names,
-            select,
-            ..
-        }))) = crate::dialect::parse_statement(connection.dialect().as_ref(), &view.sql)
-        else {
-            continue;
-        };
-        let mut columns =
-            crate::schema::view::extract_view_columns(namespace.id, &select, &schema_after)?;
-        columns.rename_columns(&column_names);
-        let columns = columns.flat_columns()?;
-        // The columns of a view that this extraction cannot find, such as the
-        // columns of a VALUES view, are empty: the check skips such a view.
-        if columns.is_empty() {
-            continue;
-        }
-        // The columns of the view before the rename, as a statement on the
-        // view sees them now. A view over `*` has the columns that its table
-        // has now, and the stored columns of the view can be older.
-        let table_before = resolver
+    // The schema of the database before and after the change, where each
+    // view has the columns that a statement on the view sees.
+    let (schema_before, schema_after) =
+        check
+            .resolver
+            .with_schema(namespace.database_id, |schema| -> Result<_> {
+                let mut schema_before = crate::alloc::TryClone::try_clone(schema)?;
+                let mut schema_after = crate::alloc::TryClone::try_clone(schema)?;
+                schema_after.remove_table(namespace.id, table_after.name.as_str());
+                schema_after.add_btree_table(namespace.id, Arc::new(table_after))?;
+                check.set_rewritten_views(&mut schema_after, namespace);
+                let names: Vec<String> = schema
+                    .views(namespace.id)
+                    .map(|(name, _)| name.to_string())
+                    .collect();
+                set_view_columns(&mut schema_before, namespace.id, &names)?;
+                set_view_columns(&mut schema_after, namespace.id, &names)?;
+                Ok((schema_before, schema_after))
+            })?;
+    check.triggers_of_views(
+        namespace,
+        &views_with_triggers,
+        &schema_before,
+        &schema_after,
+    )
+}
+
+/// What [check_view_triggers_after_alter] reads of an ALTER TABLE, besides
+/// the new columns of the table.
+struct ViewTriggerCheck<'a> {
+    resolver: &'a Resolver<'a>,
+    connection: &'a Arc<crate::Connection>,
+    /// The views whose text a RENAME COLUMN rewrites. The check reads them
+    /// with their new text, and reads their triggers also when the names of
+    /// their columns stay.
+    views: &'a [RewrittenView],
+    /// The namespace, the name and the new text of each trigger that a
+    /// RENAME COLUMN rewrites. The check reads such a trigger after the
+    /// change with its new text.
+    triggers: &'a [(NamespaceRef, String, String)],
+    /// The words of the error for a trigger that the change makes wrong,
+    /// such as "after rename".
+    after: &'a str,
+}
+
+impl ViewTriggerCheck<'_> {
+    /// The views of `namespace` that have INSTEAD OF triggers, with these
+    /// triggers as DROP VIEW finds them, TEMP triggers included.
+    fn views_with_triggers(&self, namespace: NamespaceRef) -> Vec<(String, Vec<TriggerOfView>)> {
+        self.resolver
             .with_schema(namespace.database_id, |schema| {
-                schema.get_view(namespace.id, &view.name)
+                schema
+                    .views(namespace.id)
+                    .map(|(name, _)| name.to_string())
+                    .collect::<Vec<_>>()
             })
-            .map(|view| view_trigger_table(resolver, &view, namespace, connection))
-            .transpose()?;
-        for TriggerOfView {
-            database_id,
-            trigger,
-            ..
-        } in &view_triggers
-        {
-            // SQLite reads each trigger before the rename too, and reports a
-            // trigger that is wrong already without "after rename".
-            if let Some(table_before) = &table_before {
-                let missing = resolver.with_schema(namespace.database_id, |schema_before| {
-                    missing_row_column(trigger, table_before.columns(), schema_before)
-                })?;
-                if let Some(missing) = missing {
+            .into_iter()
+            .map(|name| {
+                let view_triggers = super::view::triggers_of_view(self.resolver, namespace, &name);
+                (name, view_triggers)
+            })
+            .filter(|(_, view_triggers)| !view_triggers.is_empty())
+            .collect()
+    }
+
+    /// Gives each view of `namespace` in `schema` the text that a RENAME
+    /// COLUMN gives it.
+    fn set_rewritten_views(&self, schema: &mut crate::schema::Schema, namespace: NamespaceRef) {
+        for view in self.views.iter().filter(|view| view.namespace == namespace) {
+            let Ok(Some(ast::Cmd::Stmt(ast::Stmt::CreateView { select, .. }))) =
+                crate::dialect::parse_statement(self.connection.dialect().as_ref(), &view.sql)
+            else {
+                continue;
+            };
+            if let Some(stored) = schema.view_mut(namespace.id, &view.name) {
+                let stored = Arc::make_mut(stored);
+                stored.sql.clone_from(&view.sql);
+                stored.select_stmt = select;
+            }
+        }
+    }
+
+    /// Checks the triggers of each view of `views_with_triggers`, the views
+    /// of `namespace` with their triggers, when the change changes the
+    /// columns of the view or rewrites the view. `schema_before` and
+    /// `schema_after` have the columns of the views before and after the
+    /// change, and the FROM items of the triggers find their tables there.
+    fn triggers_of_views(
+        &self,
+        namespace: NamespaceRef,
+        views_with_triggers: &[(String, Vec<TriggerOfView>)],
+        schema_before: &crate::schema::Schema,
+        schema_after: &crate::schema::Schema,
+    ) -> Result<()> {
+        let rules = schema_after.ident_rules();
+        for (name, view_triggers) in views_with_triggers {
+            let (Some(view_before), Some(view_after)) = (
+                schema_before.get_view(namespace.id, name),
+                schema_after.get_view(namespace.id, name),
+            ) else {
+                continue;
+            };
+            let rewritten = self
+                .views
+                .iter()
+                .any(|view| view.namespace == namespace && view.name == *name);
+            if !rewritten
+                && crate::schema::alter_table::columns_equivalent(
+                    rules,
+                    &view_before.columns,
+                    &view_after.columns,
+                )
+            {
+                continue;
+            }
+            // The columns of a view that the extraction cannot find, such as
+            // the columns of a VALUES view, are empty: the check skips such
+            // a view.
+            if view_after.columns.is_empty() {
+                continue;
+            }
+            // The columns of the view before the change, as a statement on
+            // the view sees them now.
+            let table_before = self
+                .resolver
+                .with_schema(namespace.database_id, |schema| {
+                    schema.get_view(namespace.id, name)
+                })
+                .map(|view| view_trigger_table(self.resolver, &view, namespace, self.connection))
+                .transpose()?;
+            for TriggerOfView {
+                database_id,
+                trigger,
+                ..
+            } in view_triggers
+            {
+                // SQLite reads each trigger before the change too, and reports
+                // a trigger that is wrong already without "after rename".
+                if let Some(table_before) = &table_before {
+                    if let Some(missing) =
+                        missing_row_column(trigger, table_before.columns(), schema_before)?
+                    {
+                        return Err(LimboError::ParseError(format!(
+                            "error in trigger {}: no such column: {missing}",
+                            trigger.name
+                        )));
+                    }
+                }
+                let rewritten = rewritten_trigger(
+                    self.connection.dialect().as_ref(),
+                    self.triggers,
+                    *database_id,
+                    trigger,
+                );
+                let trigger_after = rewritten.as_ref().unwrap_or(trigger);
+                if let Some(missing) =
+                    missing_row_column(trigger_after, &view_after.columns, schema_after)?
+                {
                     return Err(LimboError::ParseError(format!(
-                        "error in trigger {}: no such column: {missing}",
-                        trigger.name
+                        "error in trigger {} {}: no such column: {missing}",
+                        trigger.name, self.after
                     )));
                 }
             }
-            let rewritten = rewritten_trigger(
-                connection.dialect().as_ref(),
-                triggers,
-                *database_id,
-                trigger,
-            );
-            let trigger_after = rewritten.as_ref().unwrap_or(trigger);
-            if let Some(missing) = missing_row_column(trigger_after, &columns, &schema_after)? {
-                return Err(LimboError::ParseError(format!(
-                    "error in trigger {} after rename: no such column: {missing}",
-                    trigger.name
-                )));
+        }
+        Ok(())
+    }
+}
+
+/// Sets the stored columns of the views `names` of `namespace` in `schema`
+/// from the SELECT of each view, as a statement on the view sees them. A
+/// view takes the stored columns of the views that it reads, so this repeats
+/// until no view changes. Each round sets the columns of at least one more
+/// view of a chain of views, so there are not more rounds than views. A view
+/// that the extraction cannot read keeps its columns.
+fn set_view_columns(
+    schema: &mut crate::schema::Schema,
+    namespace: NamespaceId,
+    names: &[String],
+) -> Result<()> {
+    for _ in 0..=names.len() {
+        let mut changed = false;
+        for name in names {
+            let view = schema
+                .get_view(namespace, name)
+                .expect("the schema has the views to set");
+            let Ok(columns) =
+                crate::schema::view::extract_view_columns(namespace, &view.select_stmt, schema)
+            else {
+                continue;
+            };
+            let mut columns = columns.flat_columns()?;
+            // A view with a column list has one column for each name of the
+            // list, whatever the number of columns of its SELECT
+            // (sqlite3ViewGetColumnNames).
+            if !view.explicit_columns.is_empty() {
+                columns.truncate(view.explicit_columns.len());
+                for (index, name) in view.explicit_columns.iter().enumerate() {
+                    match columns.get_mut(index) {
+                        Some(column) => column.name.clone_from(name),
+                        None => columns.try_push(crate::schema::Column::new_default_text(
+                            name.clone(),
+                            String::new(),
+                            None,
+                        ))?,
+                    }
+                }
             }
+            if crate::schema::alter_table::columns_equivalent(
+                schema.ident_rules(),
+                &view.columns,
+                &columns,
+            ) {
+                continue;
+            }
+            let stored = schema
+                .view_mut(namespace, name)
+                .expect("the schema has the views to set");
+            Arc::make_mut(stored).columns = columns;
+            changed = true;
+        }
+        if !changed {
+            break;
         }
     }
     Ok(())

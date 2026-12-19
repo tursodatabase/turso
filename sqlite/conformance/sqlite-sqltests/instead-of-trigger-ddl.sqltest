@@ -294,6 +294,137 @@ expect error {
     ^error in trigger tr after rename: no such column: NEW\.b$
 }
 
+# DROP COLUMN reads the INSTEAD OF triggers of each view whose columns it
+# changes, before and after the change, as SQLite's renameTestSchema does. A
+# view over `*` loses the column, also through another view.
+test drop-column-that-instead-of-trigger-reads-through-view {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE TRIGGER z INSTEAD OF INSERT ON v BEGIN INSERT INTO t(a) VALUES(new.c); END;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    ^error in trigger z after drop column: no such column: new\.c$
+}
+
+test drop-column-that-instead-of-trigger-reads-through-view-of-view {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE VIEW w AS SELECT * FROM v;
+    CREATE TRIGGER z INSTEAD OF INSERT ON w BEGIN INSERT INTO t(a) VALUES(new.c); END;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    ^error in trigger z after drop column: no such column: new\.c$
+}
+
+test drop-column-that-temp-instead-of-trigger-reads-through-main-view {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE TEMP TRIGGER z INSTEAD OF INSERT ON main.v BEGIN INSERT INTO t(a) VALUES(new.c); END;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    ^error in trigger z after drop column: no such column: new\.c$
+}
+
+test drop-column-of-temp-table-that-instead-of-trigger-reads-through-view {
+    CREATE TEMP TABLE t(a, b, c);
+    CREATE TEMP VIEW v AS SELECT * FROM t;
+    CREATE TRIGGER z INSTEAD OF INSERT ON v BEGIN INSERT INTO t(a) VALUES(new.c); END;
+    ALTER TABLE temp.t DROP COLUMN c;
+}
+expect error {
+    ^error in trigger z after drop column: no such column: new\.c$
+}
+
+test drop-column-with-instead-of-trigger-that-is-already-wrong {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE TRIGGER z INSTEAD OF DELETE ON v BEGIN SELECT old.zz; END;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    ^error in trigger z: no such column: old\.zz$
+}
+
+# new.c is the column c of the FROM item x named new, which the drop keeps.
+test drop-column-with-instead-of-trigger-that-reads-from-item-named-new {
+    CREATE TABLE t(a, b, c);
+    CREATE TABLE x(c);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE TRIGGER z INSTEAD OF INSERT ON v BEGIN INSERT INTO t(a) SELECT new.c FROM x AS new; END;
+    ALTER TABLE t DROP COLUMN c;
+    SELECT name FROM pragma_table_info('t');
+}
+expect {
+    a
+    b
+}
+
+# A view with a column list has a column for each name of the list, also
+# when its SELECT gives fewer columns (sqlite3ViewGetColumnNames).
+test drop-column-under-view-with-column-list {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v(x, y, z) AS SELECT * FROM t;
+    CREATE TRIGGER z INSTEAD OF INSERT ON v BEGIN INSERT INTO t(a) VALUES(new.z); END;
+    ALTER TABLE t DROP COLUMN c;
+    SELECT name FROM pragma_table_info('t');
+}
+expect {
+    a
+    b
+}
+
+@skip-if mvcc "attach is not supported for mvcc"
+test drop-column-that-instead-of-trigger-reads-through-attached-view {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t(a, b, c);
+    CREATE VIEW aux.v AS SELECT * FROM t;
+    CREATE TRIGGER aux.z INSTEAD OF INSERT ON v BEGIN INSERT INTO t(a) VALUES(new.c); END;
+    ALTER TABLE aux.t DROP COLUMN c;
+}
+expect error {
+    ^error in trigger z after drop column: no such column: new\.c$
+}
+
+# A view over `*` that reads the table through another view gets the new
+# name of the column, so a trigger on it that reads the old name fails.
+test rename-column-that-instead-of-trigger-reads-through-view-of-view {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE VIEW w AS SELECT * FROM v;
+    CREATE TRIGGER z INSTEAD OF DELETE ON w BEGIN SELECT old.b; END;
+    ALTER TABLE t RENAME COLUMN b TO bb;
+}
+expect error {
+    ^error in trigger z after rename: no such column: old\.b$
+}
+
+test rename-column-with-instead-of-trigger-on-view-of-view-that-reads-from-item-named-old {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE VIEW w AS SELECT * FROM v;
+    CREATE TRIGGER z INSTEAD OF DELETE ON w BEGIN SELECT old.b FROM t AS old; END;
+    ALTER TABLE t RENAME COLUMN b TO bb;
+    SELECT sql FROM sqlite_schema WHERE name = 'z';
+}
+expect {
+    CREATE TRIGGER z INSTEAD OF DELETE ON w BEGIN SELECT old.bb FROM t AS old; END
+}
+
+@skip-if mvcc "attach is not supported for mvcc"
+test rename-column-that-instead-of-trigger-reads-through-attached-view {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t(a, b);
+    CREATE VIEW aux.v AS SELECT * FROM t;
+    CREATE TRIGGER aux.z INSTEAD OF INSERT ON v BEGIN INSERT INTO t(a) VALUES(new.b); END;
+    ALTER TABLE aux.t RENAME COLUMN b TO bb;
+}
+expect error {
+    ^error in trigger z after rename: no such column: new\.b$
+}
+
 # A FROM item named new or old hides the row of that name in its query and
 # in the subqueries of the query, when the item has the column. SQLite looks
 # for a qualifier in the FROM clauses before NEW and OLD.
