@@ -22,6 +22,7 @@ use crate::{
 
 pub(crate) mod backing_btree;
 pub mod backing_store;
+pub(crate) mod diskann;
 #[cfg(all(feature = "fts", not(target_family = "wasm")))]
 pub mod fts;
 pub mod toy_vector_sparse_ivf;
@@ -31,6 +32,7 @@ pub use backing_store::{
 };
 
 pub(crate) const BACKING_BTREE_INDEX_METHOD_NAME: &str = "backing_btree";
+pub(crate) const DISKANN_INDEX_METHOD_NAME: &str = diskann::DISKANN_INDEX_METHOD_NAME;
 pub(crate) const TOY_VECTOR_SPARSE_IVF_INDEX_METHOD_NAME: &str = "toy_vector_sparse_ivf";
 
 /// Default for `PRAGMA fts_merge_threshold`: the number of visible FTS
@@ -498,6 +500,25 @@ pub struct IndexMethodCostEstimate {
     pub(crate) estimated_rows: u64,
 }
 
+/// Wrapper that gives `f64` a total order via `f64::total_cmp` for priority
+/// queues and sorted distance lists in vector index methods.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FloatOrd(f64);
+
+impl Eq for FloatOrd {}
+
+impl PartialOrd for FloatOrd {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for FloatOrd {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
 /// Planning-time inputs available to an index method's cost model.
 ///
 /// `arguments` are the query expressions captured from the selected pattern,
@@ -505,21 +526,13 @@ pub struct IndexMethodCostEstimate {
 /// implementations must treat unknown values conservatively.
 #[derive(Debug, Clone, Copy)]
 pub struct IndexMethodCostContext<'a> {
-    // Only the FTS cost model reads these fields.
+    // Only the FTS cost model reads pattern_idx.
     #[cfg_attr(
         not(all(feature = "fts", not(target_family = "wasm"))),
         expect(dead_code)
     )]
     pub(crate) pattern_idx: usize,
-    #[cfg_attr(
-        not(all(feature = "fts", not(target_family = "wasm"))),
-        expect(dead_code)
-    )]
     pub(crate) base_table_rows: f64,
-    #[cfg_attr(
-        not(all(feature = "fts", not(target_family = "wasm"))),
-        expect(dead_code)
-    )]
     pub(crate) arguments: &'a [ast::Expr],
 }
 

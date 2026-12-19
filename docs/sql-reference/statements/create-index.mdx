@@ -174,6 +174,35 @@ Once an FTS index exists, use the `search()` function to query it:
 SELECT * FROM articles WHERE search(articles, 'database performance');
 ```
 
+### Dense Vector Search with `USING diskann`
+
+The `diskann` index method creates a persistent Vamana approximate nearest neighbor (ANN) graph index for dense vector columns (`vector32`, `vector64`, `vector8`, or `vector1bit`).
+
+```sql
+CREATE INDEX idx_docs_embedding ON docs USING diskann (embedding)
+    WITH (metric = 'cosine', max_degree = 32, search_list_size = 64, alpha = 1.2);
+
+SELECT id, vector_distance_cos(embedding, vector32('[0.1, 0.2, 0.3]')) AS d
+FROM docs
+ORDER BY d
+LIMIT 10;
+```
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `metric` | `'cosine'` | Distance metric: `'cosine'`, `'l2'`, or `'dot'`. Must match the distance function in `ORDER BY`. |
+| `max_degree` | `32` | Maximum outgoing graph edges per node (`2` to `256`). Higher values improve recall and increase storage. |
+| `search_list_size` | `64` | Beam search frontier size (`1` to `4096`). Higher values improve recall and increase query work. |
+| `alpha` | `1.2` | Vamana pruning diversity factor (`1.0` to `2.0`). |
+| `compress` | `'none'` | Graph vector encoding: `'none'`, `'f8'`, or `'1bit'`. Compressed indexes rerank top candidates against exact table vectors. |
+
+Constraints and maintenance:
+
+- Indexed vectors must be non-empty dense vectors with finite components. All indexed rows in one index must share the same vector type and dimension count.
+- `NULL` vector values are skipped during indexing.
+- `metric = 'l2'` does not support `vector1bit` columns or `compress = '1bit'`.
+- Deletes mark graph nodes as tombstones to preserve graph connectivity. Run `OPTIMIZE INDEX idx_docs_embedding` after heavy deletes to repair edges across tombstones and remove deleted nodes.
+
 ## Examples
 
 ### Index for a Common Lookup Pattern
