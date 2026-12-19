@@ -625,17 +625,33 @@ pub struct Schema {
 
 impl Schema {
     /// The views whose columns the engine can read and whose tables and
-    /// views exist, so that a statement can read or write them. A TEMP view
-    /// keeps its columns after a DROP TABLE of a table of the main database
-    /// that it reads, but a statement on it fails.
+    /// views exist, also through the views that they read, so that a
+    /// statement can read or write them. A TEMP view keeps its columns after
+    /// a DROP TABLE of a table of the main database that it reads, directly
+    /// or through a view, but a statement on it fails. In SQLite, a TEMP view
+    /// that a statement read before the DROP TABLE even keeps the names of
+    /// its columns, so a write of it fails with "cannot modify" where Turso
+    /// fails with "no such table".
     pub fn readable_views(&self) -> impl Iterator<Item = &View> {
-        self.views.iter().filter(|view| {
-            !view.columns.is_empty()
-                && view.sources.iter().all(|source| {
-                    self.tables.iter().any(|t| t.name == *source)
-                        || self.views.iter().any(|v| v.name == *source)
-                })
-        })
+        self.views
+            .iter()
+            .filter(|view| self.view_is_readable(view, 0))
+    }
+
+    /// Whether `view` has columns, and each table and view that it reads
+    /// exists, with each such view readable too. `depth` counts the views
+    /// that read `view` in the chain: a chain longer than the number of
+    /// views has a cycle, and SQLite refuses a view that reads itself.
+    fn view_is_readable(&self, view: &View, depth: usize) -> bool {
+        depth <= self.views.len()
+            && !view.columns.is_empty()
+            && view.sources.iter().all(|source| {
+                self.tables.iter().any(|t| t.name == *source)
+                    || self
+                        .views
+                        .iter()
+                        .any(|v| v.name == *source && self.view_is_readable(v, depth + 1))
+            })
     }
 
     /// This schema with each readable view also in `tables`, as a table
@@ -914,7 +930,11 @@ mod tests {
             .view(view_of("v", "t"))
             .view(view_of("w", "v"))
             .view(view_of("gone", "dropped"))
+            .view(view_of("over_gone", "gone"))
             .view(View::new("broken", Vec::new()))
+            .view(view_of("over_broken", "broken"))
+            .view(view_of("cycle_a", "cycle_b"))
+            .view(view_of("cycle_b", "cycle_a"))
             .build();
         let readable: Vec<&str> = schema.readable_views().map(|v| v.name.as_str()).collect();
         assert_eq!(readable, ["v", "w"]);
