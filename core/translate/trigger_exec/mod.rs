@@ -19,7 +19,7 @@ use crate::sync::{Arc, OnceLock, Weak};
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::expr::WalkControl;
 use crate::translate::plan::ColumnMask;
-use crate::translate::subprogram::emit_subprogram_call;
+use crate::translate::subprogram::{emit_recursive_subprogram_call, emit_subprogram_call};
 use crate::translate::subquery::{
     emit_non_from_clause_subquery, plan_subqueries_in_expr_without_from_clause,
 };
@@ -31,7 +31,7 @@ use crate::translate::{
 };
 use crate::turso_assert;
 use crate::util::rewrite_select_expressions;
-use crate::vdbe::insn::{Insn, Subprogram};
+use crate::vdbe::insn::Insn;
 use crate::vdbe::{BranchOffset, PreparedProgram};
 use crate::{bail_parse_error, CaptureDataChangesInfo, Connection, Result};
 use std::cell::RefCell;
@@ -976,11 +976,12 @@ fn emit_trigger_call(
         // The call does not run (see FiringBody::BeingCompiled), so it gives
         // no parameter, starts no transaction, and adds no needs.
         FiringBody::BeingCompiled(being_compiled) => {
-            program.emit_insn(Insn::Program {
-                param_registers: Vec::new().into(),
-                program: Subprogram::Pending(being_compiled.clone()),
-                ignore_jump_target: row.ignore_jump_target,
-            });
+            emit_recursive_subprogram_call(
+                program,
+                being_compiled.clone(),
+                Vec::new(),
+                row.ignore_jump_target,
+            );
             return Ok(());
         }
         FiringBody::Failed(error) => return Err(error.clone()),
