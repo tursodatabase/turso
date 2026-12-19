@@ -17,7 +17,7 @@
 use crate::SqlGen;
 use crate::ast::{
     BinOp, ConflictClause, CreateTriggerStmt, DeleteStmt, Expr, InsertStmt, Literal, Stmt,
-    TriggerEvent, TriggerStmt, TriggerTiming, UpdateStmt,
+    TriggerEvent, TriggerEventKind, TriggerStmt, TriggerTiming, UpdateStmt,
 };
 use crate::capabilities::Capabilities;
 use crate::context::Context;
@@ -45,6 +45,12 @@ enum Recursion {
     /// being deleted.
     DeleteForReplace,
 }
+
+/// The most triggers of a table for one event whose bodies write the same
+/// table. A write fires each of them, and each of their writes fires them
+/// again, so the number of writes of a chain grows as a power of this
+/// number. With 7 such triggers, one INSERT ran 29 s in sqlite3.
+const MAX_TRIGGERS_OF_A_CHAIN: usize = 2;
 
 impl Recursion {
     const ALL: [(Recursion, u32); 5] = [
@@ -85,7 +91,6 @@ pub(super) fn generate_recursive_trigger<C: Capabilities>(
     let kind = Recursion::ALL[ctx.weighted_index(&weights)?].0;
     let unbounded = matches!(kind, Recursion::SelfInsert | Recursion::SelfUpdate)
         && ctx.gen_bool_with_prob(policy.trigger_config.unbounded_recursion_probability);
-    ctx.require_prepare_agreement();
     let builder = Builder {
         generator,
         schema,
@@ -99,6 +104,12 @@ pub(super) fn generate_recursive_trigger<C: Capabilities>(
         Recursion::Mutual => builder.mutual(ctx),
         Recursion::DeleteForReplace => builder.delete_for_replace(ctx),
     };
+    if triggers_of_chain(schema, table, &event, &body) >= MAX_TRIGGERS_OF_A_CHAIN {
+        return None;
+    }
+    // Only a trigger that the generator gives marks the statement, because
+    // the caller generates another trigger when it gets none.
+    ctx.require_prepare_agreement();
     let config = &policy.trigger_config;
     Some(CreateTriggerStmt {
         name: format!(
@@ -115,6 +126,39 @@ pub(super) fn generate_recursive_trigger<C: Capabilities>(
         if_not_exists: ctx.gen_bool_with_prob(config.if_not_exists_probability),
         temporary: table.database.as_deref() == Some("temp"),
     })
+}
+
+/// The number of triggers of `table` for the event of `event` whose bodies
+/// write a table that `body` writes (see [MAX_TRIGGERS_OF_A_CHAIN]).
+fn triggers_of_chain(
+    schema: &Schema,
+    table: &Table,
+    event: &TriggerEvent,
+    body: &[TriggerStmt],
+) -> usize {
+    let event = TriggerEventKind::from(event);
+    let written: Vec<&str> = body
+        .iter()
+        .filter_map(|stmt| match stmt {
+            TriggerStmt::Insert(insert) => Some(insert.table.as_str()),
+            TriggerStmt::Update(update) => Some(update.table.as_str()),
+            TriggerStmt::Delete(delete) => Some(delete.table.as_str()),
+            TriggerStmt::Select(_) => None,
+        })
+        .collect();
+    schema
+        .triggers_on(&table.name, table.database.as_deref())
+        .iter()
+        .filter(|trigger| {
+            trigger.definition.as_ref().is_some_and(|definition| {
+                definition.event == event
+                    && definition
+                        .writes
+                        .iter()
+                        .any(|name| written.contains(&name.as_str()))
+            })
+        })
+        .count()
 }
 
 /// The parts of a CREATE TRIGGER that a builder makes.
@@ -634,6 +678,46 @@ mod tests {
             }
         }
         assert!(writes_b > 10, "{writes_b}");
+    }
+
+    #[test]
+    fn no_third_trigger_of_a_table_and_event_that_writes_the_same_table() {
+        use crate::schema::{Trigger, TriggerDefinition};
+        let mut schema = schema();
+        for name in ["trg_a_1", "trg_a_2"] {
+            schema
+                .triggers
+                .push(Trigger::new(name, "a").with_definition(TriggerDefinition {
+                    timing: TriggerTiming::After,
+                    event: TriggerEventKind::Insert,
+                    update_of: Vec::new(),
+                    writes: vec!["a".to_string()],
+                }));
+        }
+        let mut policy = Policy::default();
+        policy.trigger_config.recursive_probability = 1.0;
+        let generator: SqlGen<Full> = SqlGen::new(schema, policy);
+        let (mut refused, mut other) = (0, 0);
+        for seed in 0..300 {
+            let mut ctx = Context::new_with_seed(seed);
+            match generate_recursive_trigger(&generator, &mut ctx) {
+                Some(trigger) => {
+                    let sql = trigger.to_string();
+                    assert!(
+                        !(trigger.table == "a"
+                            && trigger.event == TriggerEvent::Insert
+                            && sql.contains("INSERT INTO a ")),
+                        "{sql}"
+                    );
+                    other += 1;
+                }
+                None => {
+                    assert!(!ctx.take_prepare_agreement());
+                    refused += 1;
+                }
+            }
+        }
+        assert!(refused > 10 && other > 100, "{refused} {other}");
     }
 
     #[test]
