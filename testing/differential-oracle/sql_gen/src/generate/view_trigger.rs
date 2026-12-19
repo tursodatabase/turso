@@ -338,7 +338,14 @@ fn body_statement<C: Capabilities>(
         }
         BodyKind::Log => {
             let table = *ctx.choose(&tables).expect("not empty");
-            TriggerStmt::Insert(log_insert(generator, ctx, scope, table))
+            TriggerStmt::Insert(log_insert(
+                generator,
+                ctx,
+                table,
+                "NEW",
+                &scope.view.columns,
+                |ctx| body_conflict(ctx, generator.policy(), table),
+            ))
         }
     }
 }
@@ -763,36 +770,41 @@ fn other_view_filter(ctx: &mut Context, scope: &BodyScope, view: &View) -> Expr 
     Expr::binary_op(ctx, left, BinOp::Eq, right)
 }
 
-/// `INSERT INTO table (columns) VALUES (NEW.column, ...)`: a log of the new
-/// rows of the view in any table. Each column takes a new value or a
-/// generated one.
-fn log_insert<C: Capabilities>(
+/// `INSERT INTO table (columns) VALUES (row.column, ...)`: a log of the rows
+/// of a trigger in any table. `row` is `NEW` or `OLD`, and the values come
+/// from `sources`, the columns of the table or view of the trigger. Each
+/// column takes a value of the row or a generated one. `conflict` gives the
+/// conflict clause last, so that the random choices come in the same order
+/// for each caller.
+pub(super) fn log_insert<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
-    scope: &BodyScope,
     table: &Table,
+    row: &str,
+    sources: &[ColumnDef],
+    conflict: impl FnOnce(&mut Context) -> Option<ConflictClause>,
 ) -> InsertStmt {
     let names: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
     let mut columns = ctx.subsequence(&names, 1..=names.len());
-    let mut row: Vec<Expr> = columns
+    let mut values: Vec<Expr> = columns
         .iter()
         .map(|_| {
             let source = ctx
-                .choose(&scope.view.columns)
-                .expect("a view has columns")
+                .choose(sources)
+                .expect("a trigger is on a table or view with columns")
                 .name
                 .clone();
-            row_value(ctx, "NEW", &source)
+            row_value(ctx, row, &source)
         })
         .collect();
-    add_required_values(generator, ctx, table, &mut columns, &mut row);
+    add_required_values(generator, ctx, table, &mut columns, &mut values);
     InsertStmt {
         with_clause: None,
         table: table.name.clone(),
         columns,
-        values: vec![row],
+        values: vec![values],
         select: None,
-        conflict: body_conflict(ctx, generator.policy(), table),
+        conflict: conflict(ctx),
         upsert: None,
         returning: None,
     }
