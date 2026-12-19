@@ -20,7 +20,7 @@ mod names;
 )]
 #[rustfmt::skip]
 pub mod pg_query;
-mod plpgsql;
+pub mod plpgsql;
 mod policy_condition;
 pub mod prepared;
 pub mod role_keyword;

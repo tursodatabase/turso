@@ -101,15 +101,16 @@ pub(crate) fn check_create_function(
 /// Refuses a function in PL/pgSQL that tursopg cannot define: tursopg
 /// defines a trigger function whose body returns NEW, OLD or NULL. `sql` is
 /// the text of the statement, which the PL/pgSQL compiler reads. This
-/// function checks the parts of the statement around the body, and
-/// [`crate::plpgsql::check_trigger_function_body`] checks the body.
+/// function refuses a body that does not compile, and checks the parts of
+/// the statement around the body. The frontend checks the statements of the
+/// body when it defines the function.
 fn check_plpgsql_function(
     stmt: &CreateFunctionStmt,
     sql: &str,
     options: &HashMap<&str, &DefElem>,
     result_type: Option<&TypeClass>,
 ) -> Result<(), ParseError> {
-    let function = crate::plpgsql::compile(sql)?;
+    crate::plpgsql::compile(sql)?;
     if !matches!(result_type, Some(TypeClass::Pseudo(name)) if name == "trigger") {
         return Err(ParseError::not_supported(
             "a PL/pgSQL function that does not return trigger",
@@ -119,7 +120,6 @@ fn check_plpgsql_function(
         return Err(ParseError::not_supported("RETURNS SETOF"));
     }
     check_transform_and_window(options)?;
-    crate::plpgsql::check_trigger_function_body(&function)?;
     // The compiler refuses a trigger function with parameters.
     check_option_features(&stmt.options, false)
 }
