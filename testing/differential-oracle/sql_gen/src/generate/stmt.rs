@@ -2073,7 +2073,7 @@ pub fn generate_create_trigger<C: Capabilities>(
     // An INSTEAD OF trigger is on a view. Without a view, it stays on the
     // table, which both engines refuse. A policy that creates views usually
     // gives the trigger another timing until a view exists.
-    let creates_views = generator.policy().stmt_weights.create_view > 0;
+    let creates_views = generator.policy().stmt_weights.creates_views();
     if timing == TriggerTiming::InsteadOf
         && creates_views
         && generator.schema().readable_views().next().is_none()
