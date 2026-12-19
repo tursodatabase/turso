@@ -448,6 +448,55 @@ fn test_trigger_depth_limit_stops_chain_of_triggers(tmp_db: TempDatabase) {
     assert_eq!(query_single_i64(&conn, "SELECT count(*) FROM c"), 1);
 }
 
+/// As in SQLite, a trigger program that would run past the limit fails also
+/// when its WHEN condition is false: SQLite checks the depth before it
+/// evaluates the condition in the program of the trigger. A statement that is
+/// already prepared uses the new limit. The results are those of sqlite3
+/// 3.50.4 with `.limit trigger_depth N`.
+#[turso_macros::test(mvcc)]
+fn test_trigger_depth_limit_counts_calls_whose_when_is_false(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("PRAGMA recursive_triggers = ON").unwrap();
+    conn.execute("CREATE TABLE t(x)").unwrap();
+    conn.execute(
+        "CREATE TRIGGER tr AFTER INSERT ON t WHEN new.x < 10 BEGIN \
+         INSERT INTO t VALUES (new.x + 1); END",
+    )
+    .unwrap();
+    let mut insert = conn.prepare("INSERT INTO t VALUES (?)").unwrap();
+    // (limit, first value, rows after the INSERT, or None if it fails)
+    let cases = [
+        (1, 9, None),
+        (1, 10, Some(1)),
+        (2, 8, None),
+        (2, 9, Some(2)),
+        (3, 8, Some(3)),
+    ];
+    for (limit, first, rows) in cases {
+        conn.set_trigger_depth_limit(limit);
+        conn.execute("DELETE FROM t").unwrap();
+        insert.reset().unwrap();
+        insert
+            .bind_at(std::num::NonZero::new(1).unwrap(), Value::from_i64(first))
+            .unwrap();
+        let result = insert.run_ignore_rows();
+        match rows {
+            Some(rows) => {
+                result.unwrap();
+                assert_eq!(query_single_i64(&conn, "SELECT count(*) FROM t"), rows);
+            }
+            None => {
+                let err = result.unwrap_err().to_string();
+                assert!(
+                    err.contains("too many levels of trigger recursion"),
+                    "limit {limit}, first value {first}: {err}"
+                );
+                assert_eq!(query_single_i64(&conn, "SELECT count(*) FROM t"), 0);
+            }
+        }
+    }
+}
+
 /// A statement that a schema change makes prepare again keeps the changes()
 /// of the statement before it, as in SQLite, where the expired statement does
 /// not run before it prepares again (upstream changes2.test).
@@ -520,6 +569,23 @@ fn test_failed_write_sets_changes_to_zero(tmp_db: TempDatabase) {
     );
     assert_eq!(conn.changes(), 0);
     conn.set_trigger_depth_limit(1000);
+
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    assert_eq!(conn.changes(), 1);
+    conn.execute(
+        "CREATE TRIGGER tr BEFORE INSERT ON t BEGIN INSERT INTO t VALUES (NEW.a + 1); END",
+    )
+    .unwrap();
+    conn.execute("PRAGMA recursive_triggers = ON").unwrap();
+    // A low limit keeps the recursion within the stack of a test thread.
+    conn.set_trigger_depth_limit(5);
+    let err = conn.execute("INSERT INTO t VALUES (1)").unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("too many levels of trigger recursion"),
+        "{err}"
+    );
+    assert_eq!(conn.changes(), 0);
 }
 
 /// SQLite adds the changes of a statement in a trigger, or in a foreign key

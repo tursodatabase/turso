@@ -1247,11 +1247,31 @@ fn update_and_delete_journal_decisions(tmp_db: TempDatabase) -> anyhow::Result<(
 /// As in SQLite, a statement whose RETURNING expressions cannot fail opens no
 /// statement journal. So in an explicit transaction, an error that the
 /// analysis does not expect keeps the rows that the statement changed before
-/// it, also with RETURNING: here a STRICT type error. The results are those of
-/// sqlite3 3.50.4.
+/// it, also with RETURNING: the trigger depth limit, or a STRICT type error.
+/// The results are those of sqlite3 3.50.4.
 #[turso_macros::test(mvcc)]
 fn returning_keeps_rows_after_error_without_journal(tmp_db: TempDatabase) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE f(pk INTEGER PRIMARY KEY, r REAL)")?;
+    conn.execute(
+        "CREATE TRIGGER tr AFTER UPDATE ON f BEGIN UPDATE f SET r = 2.5 WHERE pk = 6; END",
+    )?;
+    conn.execute("INSERT INTO f VALUES (6, 6.5), (8, 8.5)")?;
+    conn.execute("PRAGMA recursive_triggers = ON")?;
+    // A low limit keeps the recursion within the stack of a test thread.
+    conn.set_trigger_depth_limit(5);
+    conn.execute("BEGIN")?;
+    let err = conn
+        .execute("UPDATE f SET r = 1 WHERE pk = 8 RETURNING 1")
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("too many levels of trigger recursion"),
+        "{err}"
+    );
+    assert_eq!(query_rows(&conn, "SELECT * FROM f"), vec!["6|2.5", "8|1.0"]);
+    conn.execute("COMMIT")?;
+
     conn.execute("CREATE TABLE s(a INTEGER PRIMARY KEY, b INTEGER) STRICT")?;
     conn.execute("INSERT INTO s VALUES (1, 1), (2, 2)")?;
     conn.execute("BEGIN")?;

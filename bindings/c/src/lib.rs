@@ -4296,12 +4296,9 @@ mod tests {
             assert_eq!(
                 sqlite3_exec(
                     db,
-                    c"CREATE TABLE t(x); CREATE TABLE u(x); CREATE TABLE v(x);
-                      CREATE TRIGGER tt AFTER INSERT ON t BEGIN
-                        INSERT INTO u VALUES (new.x);
-                      END;
-                      CREATE TRIGGER tu AFTER INSERT ON u BEGIN
-                        INSERT INTO v VALUES (new.x);
+                    c"PRAGMA recursive_triggers = ON; CREATE TABLE t(x);
+                      CREATE TRIGGER tr AFTER INSERT ON t WHEN new.x < 10 BEGIN
+                        INSERT INTO t VALUES (new.x + 1);
                       END;"
                         .as_ptr(),
                     None,
