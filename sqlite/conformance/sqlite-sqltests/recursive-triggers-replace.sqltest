@@ -185,6 +185,21 @@ expect {
     2|q
 }
 
+# The INSERT does not give the rowid, so the table generates it. A DELETE
+# trigger of REPLACE writes a row with this rowid. The check of the rowid after
+# the triggers fails, and as in SQLite, the error names the INTEGER PRIMARY KEY
+# column.
+test replace-delete-trigger-inserts-row-with-generated-rowid {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE);
+    INSERT INTO t VALUES(1, 'x');
+    CREATE TRIGGER d AFTER DELETE ON t BEGIN INSERT INTO t VALUES(2, 'y'); END;
+    INSERT OR REPLACE INTO t(b) VALUES('x');
+}
+expect error {
+    ^UNIQUE constraint failed: t\.a$
+}
+
 # With foreign keys, the BEFORE trigger sees the child rows, the ON DELETE
 # CASCADE action deletes them, and the AFTER trigger sees that they are gone.
 test replace-delete-triggers-and-foreign-key-actions {
