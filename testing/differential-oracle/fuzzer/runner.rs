@@ -501,7 +501,7 @@ impl Fuzzer {
     /// triggers leave the unique keys of a table as they are when the order
     /// of the rows that fire them is not fixed.
     fn schema_keys(&self) -> Keys {
-        if self.config.foreign_keys || self.config.weight_profile.creates_views() {
+        if self.config.foreign_keys || self.config.weight_profile.stmt_weights().creates_views() {
             Keys::Read
         } else {
             Keys::Skip

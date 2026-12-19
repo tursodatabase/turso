@@ -594,6 +594,11 @@ impl Default for StmtWeights {
 }
 
 impl StmtWeights {
+    /// Whether these weights create views.
+    pub fn creates_views(&self) -> bool {
+        self.create_view > 0
+    }
+
     /// Create weights for DML-only generation.
     pub fn dml_only() -> Self {
         Self {
