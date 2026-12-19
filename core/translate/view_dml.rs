@@ -536,18 +536,9 @@ fn bind_update_from_rows(
     let mut values = Vec::new();
     for ast::Set { col_names, expr } in sets {
         let targets = set_targets(table, &col_names)?;
-        let exprs = match *expr {
-            ast::Expr::Parenthesized(exprs) if col_names.len() > 1 => {
-                if exprs.len() != col_names.len() {
-                    bail_parse_error!(
-                        "{} columns assigned {} values",
-                        col_names.len(),
-                        exprs.len()
-                    );
-                }
-                exprs
-            }
-            expr if col_names.len() > 1 => {
+        let expr = super::update::without_single_item_parentheses(expr);
+        let exprs = if matches!(*expr, ast::Expr::Subquery(_)) {
+            if col_names.len() > 1 {
                 // FIXME: a row value subquery would need one SELECT result
                 // column for each of its columns, which the binding of a
                 // SELECT cannot give.
@@ -556,7 +547,9 @@ fn bind_update_from_rows(
                     col_names.len()
                 )
             }
-            expr => vec![Box::new(expr)],
+            smallvec::smallvec![expr]
+        } else {
+            super::update::split_update_set_values(expr, col_names.len())?
         };
         for (target, expr) in targets.into_iter().zip(exprs) {
             let value = SetValue::InRow(column_count + values.len());

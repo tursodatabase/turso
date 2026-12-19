@@ -113,16 +113,10 @@ pub(super) fn plan_update(
 /// moved out of its box and boxed again. Most SET items assign one column, so
 /// the list keeps one value inline.
 pub(super) fn split_update_set_values(
-    mut expr: Box<Expr>,
+    expr: Box<Expr>,
     target_count: usize,
 ) -> crate::Result<SmallVec<[Box<Expr>; 1]>> {
-    while let Expr::Parenthesized(exprs) = expr.as_mut() {
-        if exprs.len() != 1 {
-            break;
-        }
-        expr = exprs.pop().expect("single parenthesized expr");
-    }
-
+    let expr = without_single_item_parentheses(expr);
     match *expr {
         Expr::Parenthesized(vals) => {
             if vals.len() != target_count {
@@ -171,6 +165,19 @@ pub(super) fn split_update_set_values(
             Ok(smallvec::smallvec![expr])
         }
     }
+}
+
+/// `expr`, the value of a SET item, without the parentheses around a single
+/// item. As in SQLite, `SET (a, b) = ((x, y))` assigns `x` and `y`, as
+/// `SET (a, b) = (x, y)` does.
+pub(super) fn without_single_item_parentheses(mut expr: Box<Expr>) -> Box<Expr> {
+    while let Expr::Parenthesized(exprs) = expr.as_mut() {
+        if exprs.len() != 1 {
+            break;
+        }
+        expr = exprs.pop().expect("single parenthesized expr");
+    }
+    expr
 }
 
 pub(super) fn translate_update_for_schema_change(

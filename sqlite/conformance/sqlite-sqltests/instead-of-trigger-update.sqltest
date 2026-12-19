@@ -263,6 +263,35 @@ expect {
     u|2|y|2|f2!
 }
 
+# As for a table, a row value in two pairs of parentheses assigns its items.
+@setup view_with_log
+test update-from-row-value-in-two-pairs-of-parentheses {
+    UPDATE v SET (a, b) = ((f.k + 10, f.v)) FROM f WHERE f.k = v.a AND f.v <> 'f1b';
+    SELECT * FROM log;
+}
+expect {
+    u|1|x|11|f1
+    u|2|y|12|f2
+}
+
+# As for a table, a row value whose number of values is not the number of
+# columns fails.
+@setup view_with_log
+test update-from-row-value-with-other-number-of-values-fails {
+    UPDATE v SET (b) = (1, 2) FROM f WHERE f.k = v.a;
+}
+expect error {
+    ^1 columns assigned 2 values$
+}
+
+@setup view_with_log
+test update-from-one-value-for-two-columns-fails {
+    UPDATE v SET (a, b) = 5 FROM f WHERE f.k = v.a;
+}
+expect error {
+    ^2 columns assigned 1 values$
+}
+
 # The FROM clause can have a table with the name of the view as its alias.
 @setup view_with_log
 test update-from-alias-with-name-of-view {
