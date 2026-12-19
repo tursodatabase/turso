@@ -413,3 +413,79 @@ test build-key-scalar-subquery-reads-later-table {
 expect {
     1|1|1
 }
+
+setup seek {
+    CREATE TABLE l(x INTEGER);
+    INSERT INTO l VALUES (1);
+    CREATE TABLE r(a INTEGER, b INTEGER);
+    CREATE INDEX r_ab ON r(a, b);
+    INSERT INTO r VALUES (1, 1);
+    CREATE TABLE q(f INTEGER);
+    INSERT INTO q VALUES (1);
+}
+
+# The build and probe must share the result of an uncorrelated subquery.
+@setup seek
+@skip-if sqlite "test_nondet_counter is a Turso test helper"
+test uncorrelated-seek-subquery-runs-once {
+    SELECT count(*) FROM l CROSS JOIN r JOIN q ON r.b = q.f
+    WHERE l.rowid = 1 AND r.a = l.x + (SELECT test_nondet_counter()) AND r.b = 1;
+    SELECT test_nondet_counter();
+}
+expect {
+    1
+    1
+}
+
+@setup seek
+@skip-if sqlite "test_nondet_counter is a Turso test helper"
+test uncorrelated-in-prefix-subquery-runs-once {
+    SELECT count(*) FROM l CROSS JOIN r JOIN q ON r.b = q.f
+    WHERE l.rowid = 1 AND r.a = l.x + (SELECT test_nondet_counter()) AND r.b IN (1, 2);
+    SELECT test_nondet_counter();
+}
+expect {
+    1
+    1
+}
+
+# The build already checked the filter for this row. The probe must not run it again.
+@setup seek
+@skip-if sqlite "test_nondet_counter is a Turso test helper"
+test correlated-build-filter-runs-once {
+    SELECT count(*) FROM l CROSS JOIN r JOIN q ON r.b = q.f
+    WHERE l.rowid = 1 AND r.a = 1 AND r.b = 1
+      AND r.b + 0 = (SELECT l.x + test_nondet_counter());
+    SELECT test_nondet_counter();
+}
+expect {
+    1
+    1
+}
+
+# The build contains l, but only the probe needs this subquery's result.
+@setup seek
+@skip-if sqlite "test_nondet_counter is a Turso test helper"
+test correlated-probe-filter-runs-once {
+    SELECT count(*) FROM l CROSS JOIN r JOIN q ON r.b = q.f
+    WHERE l.rowid = 1 AND r.a = 1 AND r.b = 1
+      AND q.f = (SELECT l.x + test_nondet_counter());
+    SELECT test_nondet_counter();
+}
+expect {
+    1
+    1
+}
+
+@setup seek
+@skip-if sqlite "test_nondet_counter is a Turso test helper"
+test correlated-probe-output-runs-once {
+    SELECT (SELECT l.x + test_nondet_counter())
+    FROM l CROSS JOIN r JOIN q ON r.b = q.f
+    WHERE l.rowid = 1 AND r.a = 1 AND r.b = 1;
+    SELECT test_nondet_counter();
+}
+expect {
+    1
+    1
+}
