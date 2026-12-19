@@ -387,8 +387,8 @@ pub struct ProgramBuilder {
     /// The mode in which the query is being executed.
     mode: BuilderQueryMode,
     pub flags: ProgramBuilderFlags,
-    /// True once any `Insn::Function` or `Insn::TypeConversion` has been
-    /// emitted. See [`Self::may_abort`].
+    /// True once any `Insn::Function`, `Insn::TypeConversion` or
+    /// `Insn::SequenceComputeNext` has been emitted. See [`Self::may_abort`].
     emitted_function_call: bool,
     /// True once code that may raise an ABORT was emitted. See
     /// [`Self::mark_may_abort`].
@@ -1574,8 +1574,11 @@ impl ProgramBuilder {
         self.flags
             .set_reads_database_file(self.flags.reads_database_file() | insn.reads_database_file());
         // Any function can raise at runtime, and so can the conversion of a
-        // type; see Self::may_abort.
-        if matches!(insn, Insn::Function { .. } | Insn::TypeConversion { .. }) {
+        // type or a sequence next-value check; see Self::may_abort.
+        if matches!(
+            insn,
+            Insn::Function { .. } | Insn::TypeConversion { .. } | Insn::SequenceComputeNext { .. }
+        ) {
             self.emitted_function_call = true;
         }
 

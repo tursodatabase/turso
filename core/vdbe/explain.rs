@@ -1991,7 +1991,7 @@ fn insn_to_row(
                 "ClearBtree",
                 *root,
                 *db as i64,
-                i64::from(*count == ClearBtreeCount::ChangesAndRowsWritten),
+                i64::from(matches!(count, ClearBtreeCount::ChangesAndRowsWritten)),
                 Value::build_text(""),
                 0,
                 format!("root={root} iDb={db}"),

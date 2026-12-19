@@ -74,7 +74,7 @@ impl VirtualTable {
     /// implementation. Schema dialects use this to construct catalog tables
     /// (e.g. a `pg_catalog` surface) with a non-table-valued-function kind
     /// and install them through [`crate::dialect::Dialect::schema_builder`].
-    fn new_internal(
+    pub(crate) fn new_internal(
         name: String,
         columns: &[ast::ColumnDefinition],
         kind: VTabKind,

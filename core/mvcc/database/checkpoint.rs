@@ -2134,17 +2134,19 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             .dropped_root_pages
             .extend(std::mem::take(&mut self.ended_created_roots));
         drop(schema_ref);
-        let schema = self.database.clone_schema();
         if self.database_id == crate::MAIN_DB_ID {
+            let schema = self.database.clone_schema();
             *self.connection.schema.write() = schema;
-        } else {
-            self.connection
-                .database_schemas()
-                .write()
-                .insert(self.database_id, schema);
         }
+        // Attached databases read the shared attached schema through
+        // `cached_non_main_schema` when no DDL is staged. Physical root
+        // publication is not staged DDL, so it must not enter
+        // `database_schemas`; a later commit would publish it as a logical
+        // schema change and invalidate exact row filters.
         self.connection.bump_prepare_context_generation();
         self.mvstore.bump_schema_generation();
+        // Physical root pages replace negative placeholders here. The logical
+        // key definitions are unchanged, so row filters stay exact.
         Ok(())
     }
 

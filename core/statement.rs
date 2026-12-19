@@ -930,6 +930,7 @@ impl Statement {
                         .n_active_writes
                         .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                     debug_assert_eq!(prev, 1, "writer count mismatch before statement restart");
+                    self.connection.pending_changes.end_statement(true);
                 }
                 self.state.stop_counting_as_reader(&self.connection);
                 self.state.reset(None, None);
@@ -1698,6 +1699,7 @@ impl Statement {
     }
 
     fn cleanup_orphaned_seq_inner_tx(&mut self) {
+        self.state.sequence_outer_savepoint_rolled_back = None;
         let Some(pending) = self.state.sequence_inner_tx_pending.take() else {
             return;
         };
@@ -1922,6 +1924,9 @@ impl Statement {
                 previous == 1,
                 "resetting a writer with {previous} active writer(s)"
             );
+            // Reset aborts an unfinished statement. Storage rolled back or never
+            // kept its changes, so discard its capture instead of merging it.
+            self.connection.pending_changes.end_statement(true);
             self.state.is_active_write = false;
         }
         if self.counted_as_active_root && !preserve_active_root_count {

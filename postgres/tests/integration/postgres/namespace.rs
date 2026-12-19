@@ -837,3 +837,91 @@ fn pg_namespace_stores_the_schemas_and_their_oids(db: TempDatabase) {
     conn.execute("INSERT INTO app.t VALUES (1)").unwrap();
     assert_eq!(pg_query_i64(&conn, "SELECT count(*) FROM app.t"), 1);
 }
+
+#[turso_macros::test]
+fn subscription_separates_namespaces(db: TempDatabase) {
+    use std::collections::BTreeMap;
+    use turso_core::{ChangeBatch, ChangeFilter, ChangedKeys, TableId};
+    let conn = db.connect_limbo();
+    conn.create_namespace("app").unwrap();
+    conn.execute("CREATE TABLE public.t(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("CREATE TABLE app.t(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    let all = conn.db.subscribe_changes(ChangeFilter::All).unwrap();
+    let app = conn
+        .db
+        .subscribe_changes(ChangeFilter::Table {
+            table: "app.t".into(),
+        })
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO public.t VALUES(1)").unwrap();
+    conn.execute("INSERT INTO app.t VALUES(2)").unwrap();
+    conn.execute("COMMIT").unwrap();
+    let keys = |n| ChangedKeys::Keys([vec![Value::from_i64(n)]].into());
+    assert_eq!(
+        all.try_recv(),
+        Some(ChangeBatch::Tables(
+            [("public.t".into(), keys(1)), ("app.t".into(), keys(2))].into()
+        ))
+    );
+    assert_eq!(
+        app.try_recv(),
+        Some(ChangeBatch::Tables([("app.t".into(), keys(2))].into()))
+    );
+
+    conn.execute("DELETE FROM app.t").unwrap();
+    let deleted = ChangeBatch::Tables([("app.t".into(), keys(2))].into());
+    assert_eq!(all.try_recv(), Some(deleted.clone()));
+    assert_eq!(app.try_recv(), Some(deleted));
+
+    conn.execute("CREATE TABLE public.\"Docs\"(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("CREATE TABLE public.\"docs\"(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    let upper = conn
+        .db
+        .subscribe_changes(ChangeFilter::Table {
+            table: TableId::new(Some("public"), "Docs"),
+        })
+        .unwrap();
+    let lower = conn
+        .db
+        .subscribe_changes(ChangeFilter::Table {
+            table: TableId::new(Some("public"), "docs"),
+        })
+        .unwrap();
+    // The two DDL commits above refreshed the database-wide subscriber.
+    assert_eq!(all.try_recv(), Some(ChangeBatch::Refresh));
+    assert_eq!(all.try_recv(), Some(ChangeBatch::Refresh));
+    assert_eq!(all.try_recv(), None);
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO public.\"Docs\" VALUES(1)")
+        .unwrap();
+    conn.execute("INSERT INTO public.\"docs\" VALUES(2)")
+        .unwrap();
+    conn.execute("COMMIT").unwrap();
+    assert_eq!(
+        upper.try_recv(),
+        Some(ChangeBatch::Tables(
+            [(TableId::new(Some("public"), "Docs"), keys(1))].into()
+        ))
+    );
+    assert_eq!(
+        lower.try_recv(),
+        Some(ChangeBatch::Tables(
+            [(TableId::new(Some("public"), "docs"), keys(2))].into()
+        ))
+    );
+    assert_eq!(upper.try_recv(), None);
+    assert_eq!(lower.try_recv(), None);
+    assert_eq!(
+        all.try_recv(),
+        Some(ChangeBatch::Tables(BTreeMap::from([
+            (TableId::new(Some("public"), "Docs"), keys(1)),
+            (TableId::new(Some("public"), "docs"), keys(2)),
+        ])))
+    );
+    assert_eq!(all.try_recv(), None);
+}

@@ -1271,6 +1271,31 @@ impl<A: RowVersionAllocator> WriteSet<A> {
     }
 }
 
+#[derive(Debug, Default)]
+enum SubscriptionCommit {
+    #[default]
+    Unprepared,
+    Prepared(Option<crate::subscription::CommitNotification>),
+}
+
+impl SubscriptionCommit {
+    fn prepare(
+        &mut self,
+        prepare: impl FnOnce() -> Option<crate::subscription::CommitNotification>,
+    ) {
+        if matches!(self, Self::Unprepared) {
+            *self = Self::Prepared(prepare());
+        }
+    }
+
+    fn take(&mut self) -> Option<Option<crate::subscription::CommitNotification>> {
+        match std::mem::replace(self, Self::Unprepared) {
+            Self::Unprepared => None,
+            Self::Prepared(notification) => Some(notification),
+        }
+    }
+}
+
 /// Transaction
 #[derive(Debug)]
 pub(crate) struct Transaction<A: RowVersionAllocator = TursoAllocator> {
@@ -1278,6 +1303,7 @@ pub(crate) struct Transaction<A: RowVersionAllocator = TursoAllocator> {
     state: AtomicTransactionState,
     /// The transaction ID.
     tx_id: u64,
+    subscription_notification: Mutex<SubscriptionCommit>,
     /// The transaction begin timestamp.
     begin_ts: u64,
     /// The transaction write set. Only writer is the [Transaction]'s own connection.
@@ -1362,6 +1388,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
             begin_ts,
             read_mark,
             portable_logical_changes,
+            subscription_notification: Mutex::new(SubscriptionCommit::Unprepared),
             write_set: Mutex::new(WriteSet::new()),
             header: RwLock::new(header),
             header_dirty: AtomicBool::new(false),
@@ -2303,7 +2330,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         tx.value().state.store(TransactionState::Committed(end_ts));
         drop(tx);
         mvcc_store.rewrite_live_versions_for_committed_tx(owner_tx, end_ts);
-        if let Some(tx) = mvcc_store.txs.get(&owner_tx) {
+        let notification = if let Some(tx) = mvcc_store.txs.get(&owner_tx) {
             // Release transactions that read this waiter speculatively while
             // it was Preparing, as `FinalizeCommit` and
             // `cleanup_dropped_commit` do. Without this, `remove_tx` drops a
@@ -2311,8 +2338,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
             mvcc_store.notify_committed_dependents(tx.value());
             mvcc_store.unlock_commit_lock_if_held(tx.value());
             mvcc_store.publish_committed_tx(tx.value(), end_ts);
-        }
+            tx.value().subscription_notification.lock().take().flatten()
+        } else {
+            None
+        };
         crate::without_allocation_faults!(mvcc_store.remove_tx(owner_tx));
+        if let Some(notification) = notification {
+            notification.publish();
+        }
         Ok(())
     }
 
@@ -3103,6 +3136,19 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         let log_record = log_record
             .take()
             .expect("MarkDirtyKeys owns the log record until it hands it on");
+        if self.db_id == crate::MAIN_DB_ID {
+            let wrote = !log_record.is_empty()
+                || !tx.value().write_set.lock().is_empty()
+                || tx.value().header_dirty.load(Ordering::Acquire);
+            let connection = &self.connection;
+            tx.value().subscription_notification.lock().prepare(|| {
+                connection.pending_changes.take_for_mvcc_commit(
+                    self.tx_id,
+                    wrote,
+                    &connection.db.subscriptions,
+                )
+            });
+        }
         if log_record.is_empty() {
             // Nothing to log. We still need to release the commit lock here
             // if this is an exclusive tx, mirroring the pre-chunk path
@@ -5007,7 +5053,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         connection.with_schema_mut(|schema| {
             Self::rehydrate_table_valued_functions(schema, table_valued_functions);
         })?;
-        *connection.db.schema.lock() = connection.schema.read().clone();
+        connection
+            .db
+            .replace_schema(connection.schema.read().clone());
         Ok(())
     }
 
@@ -5674,7 +5722,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     // and skipped inside the sync, as WAL mode does.
                     return_if_io!(bootstrap_conn
                         .sync_autoincrement_backing_tables_from_sqlite_sequence_nonblock(sync_st));
-                    *bootstrap_conn.db.schema.lock() = bootstrap_conn.schema.read().clone();
+                    bootstrap_conn
+                        .db
+                        .replace_schema(bootstrap_conn.schema.read().clone());
                     *st = BootstrapState::AwaitingGlobalHeader;
                 }
                 BootstrapState::AwaitingGlobalHeader => {
@@ -7217,8 +7267,29 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// `remove_tx` directly. Other call sites that don't have a connection
     /// context (e.g. tests poking internal state) keep using `remove_tx`.
     fn finish_committed_tx(&self, tx_id: TxID, conn: &Connection, db_id: usize) {
+        let prepared = if db_id == crate::MAIN_DB_ID {
+            self.txs
+                .get(&tx_id)
+                .and_then(|tx| tx.value().subscription_notification.lock().take())
+        } else {
+            None
+        };
+        let notification = if db_id == crate::MAIN_DB_ID {
+            match prepared {
+                Some(notification) => notification,
+                None => {
+                    conn.pending_changes
+                        .take_for_mvcc_commit(tx_id, false, &conn.db.subscriptions)
+                }
+            }
+        } else {
+            None
+        };
         conn.set_mv_tx_for_db(db_id, None);
         self.remove_tx(tx_id);
+        if let Some(notification) = notification {
+            notification.publish();
+        }
     }
 
     fn get_new_transaction_database_header(&self, pager: &Arc<Pager>) -> DatabaseHeader {
@@ -7405,6 +7476,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .expect("transaction should exist in txs map");
         let tx = tx_unlocked.value();
         if let Some(connection) = connection {
+            if db == crate::MAIN_DB_ID {
+                connection
+                    .pending_changes
+                    .discard(crate::subscription::TransactionId::Mvcc(tx_id));
+            }
             connection.set_mv_tx_for_db(db, None);
         }
         let dirty_stamp = match tx.state.load() {
@@ -7570,6 +7646,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         match tx_state {
             Some(TransactionState::Active | TransactionState::Preparing(_)) => {
                 if self.commit_coordinator.abandon_if_issued(tx_id) {
+                    if db_id == crate::MAIN_DB_ID {
+                        connection
+                            .pending_changes
+                            .discard(crate::subscription::TransactionId::Mvcc(tx_id));
+                    }
                     if connection.get_mv_tx_id_for_db(db_id) == Some(tx_id) {
                         connection.set_mv_tx_for_db(db_id, None);
                     }
@@ -9971,7 +10052,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                             schema.schema_version = header.schema_cookie.get();
                         })?;
                     }
-                    *connection.db.schema.lock() = connection.schema.read().clone();
+                    connection
+                        .db
+                        .replace_schema(connection.schema.read().clone());
                     self.clock.reset(max_commit_ts_seen + 1);
                     self.last_committed_tx_ts
                         .store(max_commit_ts_seen, Ordering::SeqCst);
@@ -10056,7 +10139,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
         let install_schema = |schema: Arc<Schema>| {
             *connection.schema.write() = schema.clone();
-            *connection.db.schema.lock() = schema;
+            connection.db.replace_schema(schema);
         };
 
         let root_page_for_index = |index_id: MVTableId| -> i64 {

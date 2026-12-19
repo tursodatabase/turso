@@ -633,6 +633,8 @@ pub struct Connection {
     /// Ordered row changes captured once per connection transaction, with
     /// consumer indexes for materialized-view maintenance.
     pub(crate) transaction_changes: crate::incremental::view::TransactionChanges,
+    /// Changes to publish to subscribers when this transaction commits.
+    pub(crate) pending_changes: crate::subscription::PendingChanges,
     /// Prepared IVM bytecode keyed by schema epoch and physical view layout.
     pub(crate) maintenance_program_cache:
         crate::incremental::vdbe_maintenance::MaintenanceProgramCache,
@@ -779,6 +781,8 @@ impl Drop for Connection {
                     if mv_store.is_tx_rollbackable(tx_id) {
                         mv_store.rollback_tx(tx_id, pager.clone(), self, MAIN_DB_ID);
                     } else {
+                        self.pending_changes
+                            .discard(crate::subscription::TransactionId::Mvcc(tx_id));
                         self.set_mv_tx(None);
                     }
                     pager.end_read_tx();
@@ -901,6 +905,7 @@ impl Connection {
             failure_injector: RwLock::new(None),
             #[cfg(any(test, injected_yields))]
             yield_instance_id_counter: AtomicU64::new(1),
+            pending_changes: Default::default(),
             transaction_changes: TransactionChanges::with_io(db.io.clone()),
             maintenance_program_cache:
                 crate::incremental::vdbe_maintenance::MaintenanceProgramCache::new(),
@@ -1658,9 +1663,13 @@ impl Connection {
             if mv_store.is_tx_rollbackable(tx_id) {
                 mv_store.rollback_tx(tx_id, pager.clone(), self, MAIN_DB_ID);
             } else {
+                self.pending_changes
+                    .discard(crate::subscription::TransactionId::Mvcc(tx_id));
                 self.set_mv_tx(None);
             }
         } else {
+            self.pending_changes
+                .discard(crate::subscription::TransactionId::Mvcc(tx_id));
             self.set_mv_tx(None);
         }
         pager.cleanup_read_tx();
@@ -2347,7 +2356,16 @@ impl Connection {
     /// If attempt to write frame at the position `frame_no` will create gap in the WAL - method will return error
     #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
     pub fn wal_insert_frame(&self, frame_no: u64, frame: &[u8]) -> Result<WalFrameInfo> {
-        self.pager.load().wal_insert_frame(frame_no, frame)
+        self.pager
+            .load()
+            .wal_insert_frame_with_hook(frame_no, frame, |info| {
+                // Imported pages can replace dirty SQL pages without describing their row keys.
+                if info.is_commit_frame() {
+                    self.publish_wal_import_commit();
+                } else {
+                    self.pending_changes.record_refresh(self);
+                }
+            })
     }
 
     /// Start WAL session by initiating read+write transaction for this connection
@@ -2390,11 +2408,12 @@ impl Connection {
                 ));
             };
 
+            let mut committed = false;
             let commit_err = if force_commit {
                 pager
                     .io
                     .block(|| {
-                        return_if_io!(pager.commit_wal(
+                        committed = return_if_io!(pager.commit_wal_pages(
                             WalAutoActions::empty(),
                             self.get_wal_autocheckpoint(),
                             self.get_sync_mode(),
@@ -2433,6 +2452,12 @@ impl Connection {
             }
             wal.end_write_tx();
             wal.end_read_tx();
+            if force_commit && committed {
+                self.publish_wal_commit(true);
+            } else {
+                self.pending_changes
+                    .discard(crate::subscription::TransactionId::Wal);
+            }
             if let Some(err) = commit_err {
                 return Err(err);
             }
@@ -3548,11 +3573,17 @@ impl Connection {
         if database_id == crate::TEMP_DB_ID {
             return;
         }
-        let mut schemas = self.database_schemas.write();
-        if let Some(local_schema) = schemas.remove(&database_id) {
-            let attached_dbs = self.attached_databases.read();
-            if let Some(entry) = attached_dbs.index_to_data.get(&database_id) {
-                *entry.db.schema.lock() = local_schema;
+        let local_schema = self.database_schemas.write().remove(&database_id);
+        if let Some(local_schema) = local_schema {
+            let db = {
+                let attached_dbs = self.attached_databases.read();
+                attached_dbs
+                    .index_to_data
+                    .get(&database_id)
+                    .map(|entry| entry.db.clone())
+            };
+            if let Some(db) = db {
+                db.replace_schema(local_schema);
             }
             self.bump_prepare_context_generation();
         }
@@ -5241,7 +5272,10 @@ impl Connection {
     }
 
     pub(crate) fn push_named_savepoint(&self, frame: NamedSavepointFrame) {
-        self.named_savepoints.write().push(frame);
+        let transaction = crate::subscription::TransactionId::of(self);
+        let mut frames = self.named_savepoints.write();
+        self.pending_changes.open_savepoint(transaction);
+        frames.push(frame);
     }
 
     /// Snapshot the in-memory schemas (main, temp, attached) for a
@@ -5269,6 +5303,7 @@ impl Connection {
     }
 
     pub(crate) fn release_named_savepoint_frame(&self, name: &str) -> SavepointResult {
+        let transaction = crate::subscription::TransactionId::of(self);
         let mut savepoints = self.named_savepoints.write();
         let Some(target_idx) = savepoints
             .iter()
@@ -5279,16 +5314,21 @@ impl Connection {
         if savepoints[target_idx].starts_transaction && target_idx == 0 {
             return SavepointResult::Commit;
         }
+        self.pending_changes
+            .release_savepoints(transaction, target_idx);
         savepoints.truncate(target_idx);
         SavepointResult::Release
     }
 
     pub(crate) fn rollback_named_savepoint_frame(&self, name: &str) -> Option<RollbackFrameInfo> {
+        let transaction = crate::subscription::TransactionId::of(self);
         let mut savepoints = self.named_savepoints.write();
         let target_idx = savepoints
             .iter()
             .rposition(|savepoint| savepoint.name == name)?;
         let frame = &savepoints[target_idx];
+        self.pending_changes
+            .rollback_to_savepoint(transaction, target_idx);
         let info = RollbackFrameInfo {
             main_schema_snapshot: frame.main_schema_snapshot.clone(),
             temp_schema_snapshot: frame.temp_schema_snapshot.clone(),
@@ -5302,7 +5342,12 @@ impl Connection {
     }
 
     fn clear_named_savepoints(&self) {
-        self.named_savepoints.write().clear();
+        let transaction = crate::subscription::TransactionId::of(self);
+        let mut frames = self.named_savepoints.write();
+        if !frames.is_empty() {
+            self.pending_changes.release_savepoints(transaction, 0);
+            frames.clear();
+        }
     }
 
     /// Remove every savepoint of the ended transaction: the connection's
@@ -5441,6 +5486,8 @@ impl Connection {
                 if mv_store.is_tx_rollbackable(tx_id) {
                     mv_store.rollback_tx(tx_id, pager.clone(), self, crate::MAIN_DB_ID);
                 } else {
+                    self.pending_changes
+                        .discard(crate::subscription::TransactionId::Mvcc(tx_id));
                     self.set_mv_tx(None);
                 }
             }
