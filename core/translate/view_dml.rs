@@ -208,9 +208,9 @@ pub(super) fn bind_insert(
         !returning.is_empty(),
         connection,
     )?;
-    // The number of names of the column list, None without a list.
-    let value_count = (!columns.is_empty()).then_some(columns.len());
-    let (column_values, rowid_value) = insert_value_positions(&table, columns)?;
+    let targets = insert::bind_insert_columns(&Table::BTree(table.clone()), &columns)?;
+    let target_count = targets.len();
+    let (column_values, rowid_value) = insert_value_positions(&table, targets);
     let (source, upsert) = match body {
         InsertBody::DefaultValues => (InsertSource::DefaultValues, None),
         InsertBody::Select(mut select, upsert) => {
@@ -240,18 +240,12 @@ pub(super) fn bind_insert(
         InsertSource::DefaultValues => 0,
         InsertSource::Query(query) => query.plan.select_result_columns().len(),
     };
-    match value_count {
-        None if supplied != 0 && supplied != table.columns().len() => bail_parse_error!(
-            "table {} has {} columns but {} values were supplied",
-            tbl_name.name.as_str(),
-            table.columns().len(),
-            supplied
-        ),
-        Some(named) if named != supplied => {
-            bail_parse_error!("{supplied} values for {named} columns")
-        }
-        _ => {}
-    }
+    insert::check_insert_value_count(
+        tbl_name.name.as_str(),
+        !columns.is_empty(),
+        target_count,
+        supplied,
+    )?;
     if let InsertSource::Query(query) = &source {
         super::select::validate_insert_source(&query.plan)?;
     }
@@ -843,15 +837,14 @@ fn check_writable(
 }
 
 /// The position in a source row of the value of each column of the view, and
-/// the position of the value of the rowid, for the column list `names`, as
-/// INSERT on a table binds it (see [insert::bind_insert_columns]). A name
-/// that is in the list twice takes the first value, as in SQLite. The caller
-/// checks the number of the values after it binds them.
+/// the position of the value of the rowid, for `targets`, the columns of the
+/// column list as INSERT on a table binds them (see
+/// [insert::bind_insert_columns]). A name that is in the list twice takes the
+/// first value, as in SQLite.
 fn insert_value_positions(
-    table: &Arc<BTreeTable>,
-    names: Vec<ast::Name>,
-) -> Result<(Vec<Option<usize>>, Option<usize>)> {
-    let targets = insert::bind_insert_columns(&Table::BTree(table.clone()), names, None)?;
+    table: &BTreeTable,
+    targets: Vec<InsertTarget>,
+) -> (Vec<Option<usize>>, Option<usize>) {
     let mut column_values = vec![None; table.columns().len()];
     let mut rowid_value = None;
     for (position, target) in targets.into_iter().enumerate() {
@@ -864,7 +857,7 @@ fn insert_value_positions(
             }
         }
     }
-    Ok((column_values, rowid_value))
+    (column_values, rowid_value)
 }
 
 /// Binds the RETURNING clause of a statement on a view against the columns

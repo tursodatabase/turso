@@ -331,8 +331,11 @@ pub(super) fn bind_insert_statement(
         }
         false
     };
+    // SQLite checks the names of the column list before it binds the source
+    // (sqlite3Insert), so that a statement with both errors reports the name.
+    let targets = bind_insert_columns(&table, &columns)?;
     // DEFAULT VALUES supplies no value, so with a column list it fails as
-    // in SQLite, after the names of the list are checked.
+    // in SQLite.
     let default_values = matches!(body, InsertBody::DefaultValues);
     let BoundInsertValues {
         values,
@@ -480,10 +483,15 @@ pub(super) fn bind_insert_statement(
     )?;
     let num_values = match &source {
         InsertSource::Query(query) => query.plan.select_result_columns().len(),
-        _ if default_values && !columns.is_empty() => 0,
+        _ if default_values => 0,
         _ => values.len(),
     };
-    let targets = bind_insert_columns(&table, columns, Some(num_values))?;
+    check_insert_value_count(
+        &table.legacy_name(),
+        !columns.is_empty(),
+        targets.len(),
+        num_values,
+    )?;
     if let InsertSource::Query(query) = &source {
         super::select::validate_insert_source(&query.plan)?;
     }
@@ -3083,37 +3091,19 @@ impl InsertTarget {
 
 /// The column or the rowid that each value of an INSERT into `table` with
 /// the column list `names` goes to, in the order of the values. Without a
-/// list, the values go to the columns that store a value. With
-/// `num_values`, the number of the values, it checks that they fit, after
-/// the names of the list, as SQLite does; a caller that checks this itself
-/// gives None.
-pub(super) fn bind_insert_columns(
-    table: &Table,
-    names: Vec<ast::Name>,
-    num_values: Option<usize>,
-) -> Result<Vec<InsertTarget>> {
-    let storable = table
-        .columns()
-        .iter()
-        .enumerate()
-        .filter(|(_, col)| !col.hidden() && !col.is_generated());
+/// list, the values go to the columns that store a value.
+pub(super) fn bind_insert_columns(table: &Table, names: &[ast::Name]) -> Result<Vec<InsertTarget>> {
     if names.is_empty() {
-        let expected = storable.clone().count();
-        if let Some(num_values) = num_values.filter(|num_values| *num_values != expected) {
-            crate::bail_parse_error!(
-                "table {} has {} columns but {} values were supplied",
-                &table.legacy_name(),
-                expected,
-                num_values
-            );
-        }
-        return Ok(storable
+        return Ok(table
+            .columns()
+            .iter()
+            .enumerate()
+            .filter(|(_, col)| !col.hidden() && !col.is_generated())
             .map(|(index, _)| InsertTarget::Column(index))
             .collect());
     }
-    let named = names.len();
-    let targets = names
-        .into_iter()
+    names
+        .iter()
         .map(|name| {
             let key = table.ident_rules().key(name.as_str());
             if let Some((index, column)) = table.get_column_by_name(&key) {
@@ -3123,7 +3113,7 @@ pub(super) fn bind_insert_columns(
                 .iter()
                 .any(|s| crate::schema::ident::same(table.ident_rules(), s, &key))
             {
-                Ok(InsertTarget::Rowid(name))
+                Ok(InsertTarget::Rowid(name.clone()))
             } else {
                 // SQLite names the column as the statement writes it.
                 crate::bail_parse_error!(
@@ -3133,11 +3123,28 @@ pub(super) fn bind_insert_columns(
                 )
             }
         })
-        .collect::<Result<Vec<_>>>()?;
-    if let Some(num_values) = num_values.filter(|num_values| *num_values != named) {
-        crate::bail_parse_error!("{num_values} values for {named} columns");
+        .collect()
+}
+
+/// Checks that an INSERT into the table `table_name` supplies one value for
+/// each of the `columns` columns that its values go to, with the errors of
+/// SQLite's sqlite3Insert. Without a column list, DEFAULT VALUES supplies no
+/// value and passes.
+pub(super) fn check_insert_value_count(
+    table_name: &str,
+    has_column_list: bool,
+    columns: usize,
+    supplied: usize,
+) -> Result<()> {
+    if has_column_list && supplied != columns {
+        crate::bail_parse_error!("{supplied} values for {columns} columns");
     }
-    Ok(targets)
+    if !has_column_list && supplied != 0 && supplied != columns {
+        crate::bail_parse_error!(
+            "table {table_name} has {columns} columns but {supplied} values were supplied"
+        );
+    }
+    Ok(())
 }
 
 /// Assign registers to the columns of a bound INSERT.
