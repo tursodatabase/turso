@@ -502,6 +502,23 @@ pub(super) fn bind_insert_statement(
     } else {
         Vec::new()
     };
+    let upserts = if upsert_actions.is_empty() {
+        turso_assert!(
+            do_updates.is_empty()
+                && reachable_upserts.is_empty()
+                && upsert_row_checks.conflicting_row.is_empty()
+                && upsert_row_checks.updated_row.is_empty(),
+            "an INSERT without ON CONFLICT clauses has no upsert state"
+        );
+        None
+    } else {
+        Some(Box::new(BoundUpserts {
+            upsert_actions,
+            do_updates,
+            reachable_upserts,
+            upsert_row_checks,
+        }))
+    };
     Ok(BoundInsert {
         value_sources,
         table_name: tbl_name.name,
@@ -512,12 +529,9 @@ pub(super) fn bind_insert_statement(
         table_references,
         returning,
         allow_dbpage_write,
-        upsert_actions,
-        do_updates,
-        reachable_upserts,
+        upserts,
         constraints,
         row_checks,
-        upsert_row_checks,
     })
 }
 
@@ -532,11 +546,21 @@ pub(super) struct BoundInsert {
     pub(super) table_references: TableReferences,
     pub(super) returning: BoundReturning,
     allow_dbpage_write: bool,
+    /// The bound ON CONFLICT clauses. None for an INSERT without one, which
+    /// is most INSERTs: see [BoundUpserts].
+    upserts: Option<Box<BoundUpserts>>,
+    constraints: ConstraintsToCheck,
+    row_checks: Vec<row_security::RowCheck>,
+}
+
+/// The ON CONFLICT clauses of an INSERT, bound. Each INSERT is bound into a
+/// boxed [BoundInsert], and the four lists take 120 bytes, so an INSERT
+/// without the clauses keeps none of them.
+#[derive(Default)]
+struct BoundUpserts {
     upsert_actions: Vec<(ResolvedUpsertTarget, Box<Upsert>)>,
     do_updates: Vec<Option<BoundDoUpdate>>,
     reachable_upserts: Vec<bool>,
-    constraints: ConstraintsToCheck,
-    row_checks: Vec<row_security::RowCheck>,
     upsert_row_checks: row_security::UpsertRowChecks,
 }
 
@@ -557,13 +581,16 @@ pub(super) fn compile_insert(
         mut table_references,
         mut returning,
         allow_dbpage_write,
+        upserts,
+        constraints,
+        row_checks,
+    } = bound;
+    let BoundUpserts {
         upsert_actions,
         mut do_updates,
         reachable_upserts,
-        constraints,
-        row_checks,
         upsert_row_checks,
-    } = bound;
+    } = upserts.map(|upserts| *upserts).unwrap_or_default();
     let target = &table_references.joined_tables()[0];
     let table = target.table.clone();
     let namespace = target.namespace;
