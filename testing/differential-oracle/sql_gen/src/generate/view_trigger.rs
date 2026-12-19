@@ -19,10 +19,10 @@ use crate::ast::{
 use crate::capabilities::Capabilities;
 use crate::context::Context;
 use crate::generate::fk_trigger::{add_required_column_values, row_value};
-use crate::generate::recursive_trigger::{chain_bound, next_value};
 use crate::generate::foreign_key::generate_column_value;
-use crate::generate::literal::{generate_integer, generate_literal};
-use crate::generate::stmt::avoids_second_temp_trigger;
+use crate::generate::literal::generate_literal;
+use crate::generate::recursive_trigger::{chain_bound, next_value};
+use crate::generate::stmt::{avoids_second_temp_trigger, with_rowid_never_null};
 use crate::generate::typed::{stored_literal_table_key, table_literal_key};
 use crate::known_gap::KnownGap;
 use crate::policy::Policy;
@@ -809,10 +809,11 @@ fn log_insert<C: Capabilities>(
 }
 
 /// Give a value to each column of `table` that needs one and is not in
-/// `columns`: a NOT NULL column without a default, and a primary key that is
-/// not the rowid. While the policy avoids
-/// [`KnownGap::MvccAssignsOtherRowids`], the rowid gets one too (see
-/// [`give_the_rowid_a_value`]).
+/// `columns`: a NOT NULL column without a default, and a primary key. The
+/// engine chooses the rowid, except while the policy avoids
+/// [`KnownGap::MvccAssignsOtherRowids`]: then the rowid gets a value that is
+/// never NULL, also when `columns` names it with a value of a row (see
+/// [`with_rowid_never_null`]).
 pub(super) fn add_required_values<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
@@ -820,44 +821,10 @@ pub(super) fn add_required_values<C: Capabilities>(
     columns: &mut Vec<String>,
     row: &mut Vec<Expr>,
 ) {
-    add_required_column_values(generator, ctx, table, columns, row, true);
-    give_the_rowid_a_value(generator, ctx, table, columns, row);
-}
-
-/// While the policy avoids [`KnownGap::MvccAssignsOtherRowids`], gives the
-/// rowid of `table` a value that is never NULL, so that the engine never
-/// chooses the rowid: in MVCC mode, Turso chooses other rowids than SQLite.
-/// A rowid that `columns` does not name gets a generated integer. A value of
-/// the row for it, such as `NEW.id`, can be NULL, so it becomes
-/// `coalesce(value, integer)`.
-fn give_the_rowid_a_value<C: Capabilities>(
-    generator: &SqlGen<C>,
-    ctx: &mut Context,
-    table: &Table,
-    columns: &mut Vec<String>,
-    row: &mut Vec<Expr>,
-) {
-    let gap = KnownGap::MvccAssignsOtherRowids;
     let policy = generator.policy();
-    let Some(rowid) = table.rowid_alias() else {
-        return;
-    };
-    if !policy.avoids(gap) {
-        return;
-    }
-    ctx.record_avoided_gap(gap);
-    let integer = generate_integer(ctx, &policy.literal_config);
-    let integer = Expr::literal(ctx, integer);
-    match columns.iter().position(|name| *name == rowid.name) {
-        Some(index) => {
-            let value = row[index].clone();
-            row[index] = Expr::function_call(ctx, "coalesce".to_string(), vec![value, integer]);
-        }
-        None => {
-            columns.push(rowid.name.clone());
-            row.push(integer);
-        }
-    }
+    with_rowid_never_null(ctx, policy, table, columns, row);
+    let engine_chooses_rowid = !policy.avoids(KnownGap::MvccAssignsOtherRowids);
+    add_required_column_values(generator, ctx, table, columns, row, engine_chooses_rowid);
 }
 
 /// Sometimes OR IGNORE or OR REPLACE for a statement of the body that writes
