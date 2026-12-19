@@ -1546,6 +1546,9 @@ pub(crate) struct UpdatePlan {
     /// Whether the WHERE clause is always false.
     pub(super) contains_constant_false_condition: bool,
     pub(super) indexes_to_update: Vec<Arc<Index>>,
+    /// The columns that the BEFORE UPDATE triggers of the statement set in
+    /// NEW. The statement writes them as it writes the SET columns.
+    pub(super) columns_modified_by_triggers: ColumnMask,
     /// Prebuilt write-set SELECT for Halloween protection / UPDATE FROM.
     pub(super) write_set_plan: Option<WriteSetPlan>,
     /// For ALTER TABLE turso-db emits appropriate DDL statement in the "updates"
