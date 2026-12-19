@@ -500,6 +500,9 @@ type AttachedMvTxs = HashMap<usize, (crate::mvcc::database::TxID, TransactionMod
 /// and the normalized name of the sequence.
 type SequenceCurrvals = HashMap<(usize, String), i64>;
 
+/// The virtual tables in the transaction of a connection, by id.
+type VtabTxns = HashMap<u64, Arc<VirtualTable>>;
+
 /// Database connection handle.
 ///
 /// If you add a setting that affects SQL compilation or execution, make it a
@@ -722,10 +725,15 @@ pub struct Connection {
     /// Whether pragma ignore_check_constraints=ON for this connection
     check_constraints_pragma: CompiledFlag,
     automatic_index_pragma: CompiledFlag,
-    /// Track when each virtual table instance is currently in transaction.
+    /// The virtual table objects in the current transaction, by id. The
+    /// transaction keeps each one until COMMIT or ROLLBACK, even when ALTER
+    /// TABLE loads the schema again. DROP TABLE removes the one it destroys.
     /// None until the first virtual table transaction, because most
     /// connections use no virtual table module with transactions.
-    pub(crate) vtab_txn_states: RwLock<Option<Box<HashSet<u64>>>>,
+    pub(crate) vtab_txn_states: RwLock<Option<Box<VtabTxns>>>,
+    /// The number that identifies this connection in the list of table
+    /// objects of each virtual table. See [VirtualTable::connected].
+    pub(crate) vtab_owner_id: u64,
     /// One prepared cursor per index-method attachment touched by the active
     /// database transaction. Statement reset transfers cursors here so the
     /// eventual transaction outcome is delivered exactly once per attachment.
@@ -764,6 +772,7 @@ crate::assert::assert_send_sync!(Connection);
 impl Drop for Connection {
     fn drop(&mut self) {
         if !self.is_closed() {
+            self.disconnect_virtual_tables();
             // A handle dropped mid-transaction rolls that transaction back
             // below, so parked index-method cursors must receive the same
             // rollback outcome they would get from an explicit close().
@@ -942,6 +951,7 @@ impl Connection {
             check_constraints_pragma: CompiledFlag::new(false),
             automatic_index_pragma: CompiledFlag::new(true),
             vtab_txn_states: RwLock::new(None),
+            vtab_owner_id: crate::vtab::next_vtab_id(),
             index_method_tx_cursors: crate::sync::Mutex::new(Vec::new()),
             has_index_method_tx_cursors: crate::sync::atomic::AtomicBool::new(false),
             named_savepoints: RwLock::new(Vec::new()),
@@ -1207,6 +1217,21 @@ impl Connection {
             }
         }
         self.temp.schema_did_change.store(false, Ordering::Release);
+        self.bump_prepare_context_generation();
+    }
+
+    /// Gives the connection the committed schema of the main database again,
+    /// after a rollback of a transaction that changed the schema.
+    pub(crate) fn install_committed_schema(&self) {
+        *self.schema.write() = self.db.clone_schema();
+        // SQLite loads the schema again after such a rollback, which
+        // connects each virtual table again.
+        self.schema
+            .read()
+            .disconnect_virtual_tables(self.vtab_owner_id);
+        // Programs prepared against the rolled-back schema may use btrees
+        // that no longer exist, and later DDL can bring the schema version
+        // back to the number they were prepared with.
         self.bump_prepare_context_generation();
     }
 
@@ -2524,6 +2549,7 @@ impl Connection {
             ));
         }
         self.closed.store(true, Ordering::SeqCst);
+        self.disconnect_virtual_tables();
         let pager = self.pager.load();
 
         match self.get_tx_state() {
@@ -2569,6 +2595,19 @@ impl Connection {
                 .checkpoint_shutdown(self.wal_auto_actions(), self.get_sync_mode())?;
         };
         Ok(())
+    }
+
+    /// Drops the virtual table objects of this connection, as sqlite3_close
+    /// does with disconnectAllVtab. They are in the tables of the schema of
+    /// the connection and of the shared schema.
+    fn disconnect_virtual_tables(&self) {
+        self.schema
+            .read()
+            .disconnect_virtual_tables(self.vtab_owner_id);
+        self.db
+            .schema
+            .lock()
+            .disconnect_virtual_tables(self.vtab_owner_id);
     }
 
     /// Disable every automatic WAL maintenance action for this connection
@@ -5268,6 +5307,18 @@ impl Connection {
         )
     }
 
+    /// Forgets the cached schema cookie of `main_pager` and of the temp and
+    /// attached pagers, after a rollback of their pages. The next read of
+    /// each header caches the cookie again.
+    pub(crate) fn forget_cached_schema_cookies(&self, main_pager: &Pager) {
+        self.with_all_attached_pagers_with_index(|pagers| {
+            for (_db_id, attached_pager) in pagers {
+                attached_pager.set_schema_cookie(None);
+            }
+        });
+        main_pager.set_schema_cookie(None);
+    }
+
     pub(crate) fn release_named_savepoint_frame(&self, name: &str) -> SavepointResult {
         let mut savepoints = self.named_savepoints.write();
         let Some(target_idx) = savepoints
@@ -5671,13 +5722,16 @@ pub struct SymbolTable {
     pub(crate) functions_by_id: Arc<HashMap<ast::FunctionId, Arc<function::ExternalFunc>>>,
     /// Custom collations by normalized name.
     collations: Arc<HashMap<String, Arc<function::ExternalCollation>>>,
-    pub(crate) vtabs: Arc<HashMap<String, Arc<VirtualTable>>>,
     pub vtab_modules: Arc<HashMap<String, Arc<crate::ext::VTabImpl>>>,
     pub index_methods: Arc<HashMap<String, Arc<dyn IndexMethod>>>,
     /// The overlay of each stored table of the root namespace of the main
     /// database that has one, by the normalized name of the table. See
     /// [`crate::OpenOptions::table_overlay`].
     pub(crate) table_overlays: Arc<HashMap<String, Arc<VirtualTable>>>,
+    /// For a load of schema rows, the virtual tables that a module made in
+    /// the schema that the load replaces, by normalized name. See
+    /// [`Self::with_virtual_tables_of`].
+    replaced_virtual_tables: Arc<HashMap<Arc<str>, Arc<VirtualTable>>>,
 }
 
 impl std::fmt::Debug for SymbolTable {
@@ -5715,6 +5769,45 @@ pub fn resolve_ext_path(extpath: &str) -> Result<std::path::PathBuf> {
 impl SymbolTable {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// These symbols, for a load of schema rows that replaces `schema`,
+    /// with the virtual tables that a module made in `schema`. A connection
+    /// uses a virtual table of its schema with the module that made the
+    /// table, also when the connection did not load the module itself. So
+    /// the symbols get each such module that they do not have, and the load
+    /// finds it too. The load also keeps a table of `schema` that its module
+    /// refuses to connect again, see [`VirtualTable::table`].
+    pub(crate) fn with_virtual_tables_of(&self, schema: &Schema) -> SymbolTable {
+        let mut syms = self.clone();
+        let mut replaced_tables = HashMap::default();
+        for (name, vtab) in schema.virtual_tables() {
+            let Some((module_name, module)) = vtab.module() else {
+                continue;
+            };
+            if !syms.vtab_modules.contains_key(module_name) {
+                Arc::make_mut(&mut syms.vtab_modules)
+                    .insert(module_name.to_string(), module.clone());
+            }
+            replaced_tables.insert(name.clone(), vtab.clone());
+        }
+        syms.replaced_virtual_tables = Arc::new(replaced_tables);
+        syms
+    }
+
+    /// The virtual table with the normalized name `name` of the schema that
+    /// a load of schema rows replaces, if the module `module_name` made it
+    /// from the arguments `args`.
+    pub(crate) fn replaced_virtual_table(
+        &self,
+        name: &str,
+        module_name: &str,
+        args: &[Value],
+    ) -> Option<Arc<VirtualTable>> {
+        self.replaced_virtual_tables
+            .get(name)
+            .filter(|vtab| vtab.is_made_by(module_name, args))
+            .cloned()
     }
     pub fn resolve_function(
         &self,
@@ -5757,7 +5850,6 @@ impl SymbolTable {
         extend_symbol_map(&mut self.functions, &other.functions);
         extend_symbol_map(&mut self.functions_by_id, &other.functions_by_id);
         extend_symbol_map(&mut self.collations, &other.collations);
-        extend_symbol_map(&mut self.vtabs, &other.vtabs);
         extend_symbol_map(&mut self.vtab_modules, &other.vtab_modules);
         extend_symbol_map(&mut self.index_methods, &other.index_methods);
         extend_symbol_map(&mut self.table_overlays, &other.table_overlays);

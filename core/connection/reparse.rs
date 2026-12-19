@@ -46,6 +46,69 @@ impl Connection {
         io.block(|| self.reparse_schema_nonblock(&mut state))
     }
 
+    /// Loads the schemas of the main, temp and attached databases again from
+    /// their pages, after the rollback of a statement that changed a schema
+    /// inside an explicit transaction. The rollback put back the pages and
+    /// their schema cookies, but not the schemas in memory. Only a failed
+    /// statement pays for the load: a copy of the schemas from before each
+    /// statement would make each DDL statement copy the whole schema.
+    ///
+    /// If a load fails, the whole transaction rolls back, and the connection
+    /// gets the committed schemas again.
+    pub(crate) fn reload_schemas_after_statement_rollback(
+        self: &Arc<Connection>,
+        main_pager: &Arc<crate::Pager>,
+    ) -> Result<()> {
+        // The loads are part of the statement that failed, which can still
+        // hold the table locks of a DROP. As nested statements, the loads
+        // skip those locks, as the nested scan of ParseSchema does.
+        self.start_nested();
+        let result = self.reload_schemas(main_pager);
+        self.end_nested();
+        if result.is_err() {
+            // A load that fails can leave a schema with only a part of the
+            // objects, such as tables without their indexes, and the schema
+            // from before the load does not match the pages. A statement that
+            // used either one could write a table and not its indexes. So, as
+            // SQLite's sqlite3VdbeHalt does when it cannot roll back a
+            // statement, the whole transaction rolls back.
+            self.rollback_current_txn_state(main_pager, true);
+            self.set_cdc_transaction_id(-1);
+            self.clear_deferred_fk_violations();
+            // The rollback gives back the committed schema only when the
+            // transaction changed it, but the load replaced the schema anyway.
+            self.install_committed_schema();
+        }
+        result
+    }
+
+    /// The loads of [`Self::reload_schemas_after_statement_rollback`].
+    fn reload_schemas(self: &Arc<Connection>, main_pager: &crate::Pager) -> Result<()> {
+        self.forget_cached_schema_cookies(main_pager);
+        // SQLite connects each virtual table again when it loads the schema.
+        let dropped_root_pages = {
+            let schema = self.schema.read();
+            schema.disconnect_virtual_tables(self.vtab_owner_id);
+            schema.dropped_root_pages.try_clone()?
+        };
+        self.reparse_schema()?;
+        self.with_schema_mut(|schema| {
+            schema.dropped_root_pages = dropped_root_pages;
+            schema.forget_dropped_root_pages_in_use();
+        })?;
+        // An attached database has a schema of the connection only when the
+        // transaction changed it.
+        let mut databases: Vec<usize> = self.database_schemas().read().keys().copied().collect();
+        if self.temp.database.read().is_some() {
+            databases.push(crate::TEMP_DB_ID);
+        }
+        for database_id in databases {
+            crate::vdbe::execute::reload_schema_from_rows(self, database_id)?;
+            self.with_database_schema_mut(database_id, Schema::forget_dropped_root_pages_in_use)?;
+        }
+        Ok(())
+    }
+
     /// VACUUM-only reparse that grafts a caller-supplied sequence-
     /// descriptor map onto the freshly parsed schema rather than re-
     /// reading the backing tables from disk. VACUUM preserves every
