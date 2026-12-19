@@ -36,6 +36,18 @@ pub enum turso_status_code_t {
     TURSO_IOERR = 134,
     TURSO_MISMATCH = 135,
 }
+pub(super) const turso_statement_status_t_TURSO_STATEMENT_STATUS_FULLSCAN_STEP: turso_statement_status_t =
+    1;
+pub(super) const turso_statement_status_t_TURSO_STATEMENT_STATUS_SORT: turso_statement_status_t = 2;
+pub(super) const turso_statement_status_t_TURSO_STATEMENT_STATUS_VM_STEP: turso_statement_status_t = 4;
+pub(super) const turso_statement_status_t_TURSO_STATEMENT_STATUS_REPREPARE: turso_statement_status_t = 5;
+pub(super) const turso_statement_status_t_TURSO_STATEMENT_STATUS_RUN: turso_statement_status_t = 6;
+pub(super) const turso_statement_status_t_TURSO_STATEMENT_STATUS_ROWS_READ: turso_statement_status_t =
+    1025;
+pub(super) const turso_statement_status_t_TURSO_STATEMENT_STATUS_ROWS_WRITTEN: turso_statement_status_t =
+    1026;
+#[doc = " Statement status counters. Values match SQLITE_STMTSTATUS_* and LIBSQL_STMTSTATUS_*."]
+pub(super) type turso_statement_status_t = ::std::os::raw::c_uint;
 #[repr(u32)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub enum turso_type_t {
@@ -439,6 +451,24 @@ unsafe extern "C" {
     pub fn turso_connection_last_insert_rowid(self_: *const turso_connection_t) -> i64;
 }
 unsafe extern "C" {
+    #[doc = " Interrupt the statement running on the connection; its turso_statement_step/execute call then returns TURSO_INTERRUPT\n Does nothing if no statement is running\n Safe to call from another thread while a statement is running"]
+    pub(super) fn turso_connection_interrupt(self_: *const turso_connection_t);
+}
+#[doc = " Progress callback. Return non-zero to interrupt the running statement. Must not use the connection that invoked it."]
+pub(super) type turso_progress_function_t =
+    ::std::option::Option<unsafe extern "C" fn(context: usize) -> i32>;
+unsafe extern "C" {
+    #[doc = " Set or replace the progress handler of the connection, invoked about every `n` VM steps\n A NULL callback or n == 0 removes the handler\n If the result is TURSO_OK, turso owns the context and calls context_destructor (can be null) once it no longer needs it"]
+    pub(super) fn turso_connection_set_progress_handler(
+        self_: *const turso_connection_t,
+        n: u64,
+        context: usize,
+        callback: turso_progress_function_t,
+        context_destructor: turso_context_destructor_t,
+        error_opt_out: *mut *const ::std::os::raw::c_char,
+    ) -> turso_status_code_t;
+}
+unsafe extern "C" {
     #[doc = " Register or replace a per-connection managed scalar function."]
     pub fn turso_connection_register_scalar_function(
         self_: *const turso_connection_t,
@@ -576,6 +606,14 @@ unsafe extern "C" {
 unsafe extern "C" {
     #[doc = " return amount of row modifications (insert/delete operations) made by the most recent executed statement"]
     pub fn turso_statement_n_change(self_: *const turso_statement_t) -> i64;
+}
+unsafe extern "C" {
+    #[doc = " Get the value of a statement status counter, or 0 if the counter is unknown\n The counter is set to zero after the read if `reset` is true"]
+    pub(super) fn turso_statement_status(
+        self_: *const turso_statement_t,
+        counter: turso_statement_status_t,
+        reset: bool,
+    ) -> i64;
 }
 unsafe extern "C" {
     #[doc = " Get column count"]
