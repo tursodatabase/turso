@@ -16,7 +16,7 @@ use crate::translate::planner::ROWID_STRS;
 use crate::translate::trigger_exec::UpdatedColumns;
 use crate::translate::{roles, row_security};
 use crate::{
-    bail_parse_error,
+    bail_error, bail_parse_error,
     schema::Table,
     vdbe::builder::{ProgramBuilder, ProgramBuilderOpts},
     CaptureDataChangesExt, Connection,
@@ -324,7 +324,8 @@ pub(super) fn bind_update(
         s.get_table(namespace.id, target_name.as_str())
     }) {
         Some(table) => table,
-        None => bail_parse_error!(
+        None => bail_error!(
+            UndefinedTable,
             "no such table: {}",
             crate::util::table_name_for_error(&body.tbl_name)
         ),
@@ -973,7 +974,12 @@ fn collect_update_set_clauses(
                 None => match rowid_name_column_index(table, &ident) {
                     Some(idx) => idx,
                     None => {
-                        crate::bail_parse_error!("no such column: {}.{}", table_name, col_name)
+                        crate::bail_error!(
+                            UndefinedColumn,
+                            "no such column: {}.{}",
+                            table_name,
+                            col_name
+                        )
                     }
                 },
             };
@@ -1157,7 +1163,8 @@ fn check_update_from_column_ambiguity(
             let db_name = connection
                 .namespace_name(table.namespace.database_id)
                 .unwrap_or_else(|| "main".to_string());
-            bail_parse_error!(
+            bail_error!(
+                AmbiguousColumn,
                 "ambiguous column name: {db_name}.{}._ROWID_",
                 table.identifier
             );
@@ -1206,7 +1213,11 @@ fn check_update_from_column_ambiguity(
                 }
             }
             if found_count > 1 {
-                bail_parse_error!("ambiguous column name: {}", using_col.as_str());
+                bail_error!(
+                    AmbiguousColumn,
+                    "ambiguous column name: {}",
+                    using_col.as_str()
+                );
             }
         }
     }

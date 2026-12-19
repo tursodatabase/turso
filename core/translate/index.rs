@@ -27,7 +27,7 @@ use crate::translate::{
 use crate::type_ordering::TypeOrdering;
 use crate::util::escape_sql_string_literal;
 use crate::vdbe::builder::{CursorKey, ProgramBuilderOpts, SelfTableContext};
-use crate::vdbe::insn::{to_u32, ClearBtreeCount, ConstraintInfo, Cookie};
+use crate::vdbe::insn::{to_u32, ClearBtreeCount, ConstraintInfo, Cookie, HaltErrorInfo};
 use crate::{bail_parse_error, LimboError, SymbolTable, MAIN_DB_ID, TEMP_DB_ID};
 use crate::{
     schema::{
@@ -171,7 +171,11 @@ pub(super) fn translate_create_index(
         if if_not_exists {
             return Ok(());
         }
-        crate::bail_parse_error!("index {} already exists", original_idx_name.name.as_str());
+        crate::bail_error!(
+            DuplicateTable,
+            "index {} already exists",
+            original_idx_name.name.as_str()
+        );
     }
     // Materialized views store their rows in a real table btree (so plain
     // reads can use get_table() below like any other table), but writes to
@@ -194,7 +198,12 @@ pub(super) fn translate_create_index(
     let Some(table) = table else {
         // The index's target table always lives in the index's own database,
         // so SQLite qualifies the missing table with that database name.
-        crate::bail_parse_error!("no such table: {}.{}", db_name, original_tbl_name.as_str());
+        crate::bail_error!(
+            UndefinedTable,
+            "no such table: {}.{}",
+            db_name,
+            original_tbl_name.as_str()
+        );
     };
     let Some(tbl) = table.btree() else {
         crate::bail_parse_error!("virtual tables may not be indexed");
@@ -776,7 +785,7 @@ pub(super) fn emit_refill_index(
             });
             // SQLite's message names only the columns, so the program reads the
             // key only for a dialect that shows the values.
-            let constraint_info = if resolver.catalog.dialect.constraint_errors_show_values() {
+            let error_info = if resolver.catalog.dialect.constraint_errors_show_values() {
                 // The pseudo cursor still reads the previous record, which has
                 // the same key as the current record.
                 let key_start = program.alloc_registers(columns.len());
@@ -786,12 +795,12 @@ pub(super) fn emit_refill_index(
                 let mut info =
                     ConstraintInfo::unique_index(tbl, idx, key_start..key_start + columns.len());
                 emit_constraint_values_output(program, resolver, tbl, &mut info, &[])?;
-                Some(Box::new(info))
+                HaltErrorInfo::constraint(info)
             } else {
                 None
             };
             program.emit_insn(Insn::Halt {
-                constraint_info,
+                error_info,
                 err_code: SQLITE_CONSTRAINT_UNIQUE,
                 description: format_unique_violation_desc(tbl, idx),
                 on_error: crate::vdbe::insn::HaltAction::ABORT,
@@ -856,7 +865,7 @@ pub(super) fn translate_reindex(
         return Ok(());
     }
     if connection.get_query_only() {
-        bail_parse_error!("Cannot execute write statement in query_only mode");
+        return Err(LimboError::QueryOnly("write statement"));
     }
 
     let mut write_databases = Vec::new();
@@ -1200,7 +1209,7 @@ fn resolve_sorted_columns_with_catalog(
             if resolver.is_some() {
                 if let ExprType::Custom { type_def, .. } = &ty {
                     if schema.type_is_enum(type_def) {
-                        crate::bail_parse_error!(
+                        crate::bail_error!(NotSupported,
                             "cannot index an expression of enum type {}: the index would sort its ids as integers, not in the order of the enum",
                             type_def.display_name()
                         );
@@ -1423,10 +1432,9 @@ pub(super) fn translate_drop_index(
         if if_exists {
             return Ok(());
         }
-        return Err(crate::error::LimboError::InvalidArgument(format!(
-            "No such index: {}",
-            &idx_name
-        )));
+        return Err(crate::error::LimboError::UndefinedIndex {
+            name: idx_name.to_string(),
+        });
     };
     let database_id = namespace.database_id;
     program.begin_write_on_database(database_id, resolver)?;
@@ -1442,10 +1450,9 @@ pub(super) fn translate_drop_index(
         if if_exists {
             return Ok(());
         } else {
-            return Err(crate::error::LimboError::InvalidArgument(format!(
-                "No such index: {}",
-                &idx_name
-            )));
+            return Err(crate::error::LimboError::UndefinedIndex {
+                name: idx_name.to_string(),
+            });
         }
     }
     // Return an error if the index is an auto-generated constraint-backing index.
@@ -1558,9 +1565,7 @@ pub(super) fn translate_optimize(
         });
 
         if !found {
-            return Err(LimboError::InvalidArgument(format!(
-                "No such index: {idx_name}"
-            )));
+            return Err(LimboError::UndefinedIndex { name: idx_name });
         }
     } else {
         // Optimize all index method indexes across all visible databases.

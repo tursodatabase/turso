@@ -1781,7 +1781,7 @@ impl ProgramBuilder {
 
     fn emit_halt(&mut self, rollback: bool) {
         self.emit_insn(Insn::Halt {
-            constraint_info: None,
+            error_info: None,
             err_code: 0,
             description: if rollback {
                 CompactString::const_new("rollback")
@@ -1795,7 +1795,7 @@ impl ProgramBuilder {
 
     pub fn emit_halt_err(&mut self, err_code: usize, description: CompactString) {
         self.emit_insn(Insn::Halt {
-            constraint_info: None,
+            error_info: None,
             err_code,
             description,
             on_error: crate::vdbe::insn::HaltAction::ABORT,
@@ -2582,7 +2582,7 @@ impl ProgramBuilder {
                 "fk action"
             };
             self.emit_insn(Insn::Halt {
-                constraint_info: None,
+                error_info: None,
                 err_code: 0,
                 description: description.into(),
                 on_error: crate::vdbe::insn::HaltAction::ABORT,

@@ -1263,7 +1263,8 @@ fn bind_lateral_subquery(
         connection,
     )?;
     if !tables_on_the_left.aggregates.borrow().is_empty() {
-        crate::bail_parse_error!(
+        crate::bail_error!(
+            MisusedAggregate,
             "aggregate functions are not allowed in FROM clause of their own query level"
         );
     }
@@ -2261,7 +2262,8 @@ fn unknown_table_error(
         );
     }
 
-    crate::bail_parse_error!(
+    crate::bail_error!(
+        UndefinedTable,
         "no such table: {}",
         crate::util::table_name_for_error(qualified_name)
     );
@@ -2337,7 +2339,8 @@ fn plan_join_constraint(
         .as_ref()
         .filter(|_| plan_join_type.keeps_right_rows())
     {
-        crate::bail_parse_error!(
+        crate::bail_error!(
+            InvalidColumnReference,
             "invalid reference to FROM-clause entry for table \"{table}\": \
              the combining JOIN type must be INNER or LEFT for a LATERAL reference"
         );
@@ -2446,7 +2449,8 @@ fn plan_join_constraint(
                             )
                         })
                     else {
-                        crate::bail_parse_error!(
+                        crate::bail_error!(
+                            UndefinedColumn,
                             "cannot join using column {} - column not present in both tables",
                             distinct_name.as_str()
                         );
@@ -2459,7 +2463,8 @@ fn plan_join_constraint(
                         has_right_or_full_join,
                     )?
                     else {
-                        crate::bail_parse_error!(
+                        crate::bail_error!(
+                            UndefinedColumn,
                             "cannot join using column {} - column not present in both tables",
                             distinct_name.as_str()
                         );
@@ -2677,7 +2682,8 @@ pub(super) fn expand_star(
                     })
                     .count();
                 if !in_using && matching_columns > 1 {
-                    crate::bail_parse_error!(
+                    crate::bail_error!(
+                        AmbiguousColumn,
                         "ambiguous column name: {}.{}",
                         table.identifier,
                         col_name
@@ -2711,14 +2717,16 @@ pub(super) fn expand_star(
                     let database_name = resolver
                         .namespace_name(table.namespace.database_id)
                         .expect("the table database must exist while compiling a query");
-                    crate::bail_parse_error!(
+                    crate::bail_error!(
+                        AmbiguousColumn,
                         "ambiguous column name: {}.{}.{}",
                         database_name,
                         table.identifier,
                         column_name
                     );
                 }
-                crate::bail_parse_error!(
+                crate::bail_error!(
+                    AmbiguousColumn,
                     "ambiguous column name: {}.{}",
                     table.identifier,
                     column_name
@@ -2750,7 +2758,7 @@ fn expand_table_star(
     long_names: bool,
 ) -> crate::Result<()> {
     if !append_table_star(rules, table_references, out_columns, table_name, long_names)? {
-        crate::bail_parse_error!("no such table: {}", table_name);
+        crate::bail_error!(UndefinedTable, "no such table: {}", table_name);
     }
     Ok(())
 }
@@ -2779,7 +2787,12 @@ pub(super) fn append_table_star(
             .iter()
             .find(|column| !column.hidden())
             .map_or("?", |column| column.name.as_str());
-        crate::bail_parse_error!("ambiguous column name: {}.{}", table_name, column_name);
+        crate::bail_error!(
+            AmbiguousColumn,
+            "ambiguous column name: {}.{}",
+            table_name,
+            column_name
+        );
     }
 
     // SQLite binds each column after it expands `<table>.*`. A table outside
@@ -2793,7 +2806,12 @@ pub(super) fn append_table_star(
                     == StarSourceMatch::Ambiguous
             })
     }) {
-        crate::bail_parse_error!("ambiguous column name: {}.{}", table_name, column_name);
+        crate::bail_error!(
+            AmbiguousColumn,
+            "ambiguous column name: {}.{}",
+            table_name,
+            column_name
+        );
     }
 
     let mut matching_columns = Vec::new();
@@ -2918,7 +2936,7 @@ fn parenthesized_star_source_match(
 
 fn rebind_parenthesized_star_column(table: &JoinedTable, column_name: &str) -> Result<usize> {
     let Some(column_index) = find_unqualified_column(&table.table, column_name)? else {
-        crate::bail_parse_error!("no such column: {}", column_name);
+        crate::bail_error!(UndefinedColumn, "no such column: {}", column_name);
     };
     Ok(column_index)
 }

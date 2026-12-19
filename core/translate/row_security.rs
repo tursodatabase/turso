@@ -17,7 +17,7 @@ use crate::ast::{self, TableInternalId};
 use crate::translate::catalog::{AggregateClauses, WrittenCall};
 
 use crate::{
-    bail_parse_error,
+    bail_error, bail_parse_error,
     dialect::{AccessStatement, CmdContext},
     function::Func,
     namespace::{NamespaceId, NamespaceRef},
@@ -747,7 +747,7 @@ pub(super) fn reject_change_of_policy_column(
                 resolver,
             )?;
             if single_table_column_usage(&expr).is_some_and(|(_, columns)| columns.get(column)) {
-                bail_parse_error!(
+                bail_error!(UsedByOtherObject,
                     "cannot change column \"{column_name}\" of table \"{table_name}\" because policy \"{}\" uses it",
                     policy.name
                 );
@@ -778,14 +778,15 @@ fn row_security_table(
             .get_materialized_view(namespace.id, &table_name)
             .is_some();
     if is_view {
-        bail_parse_error!("\"{table_name}\" is not a table");
+        bail_error!(WrongObjectKind, "\"{table_name}\" is not a table");
     }
     match schema.get_btree_table(namespace.id, &table_name) {
         Some(table) => Ok((namespace, table)),
         None if schema.get_table(namespace.id, &table_name).is_some() => {
-            bail_parse_error!("\"{table_name}\" is not a table")
+            bail_error!(WrongObjectKind, "\"{table_name}\" is not a table")
         }
-        None => bail_parse_error!(
+        None => bail_error!(
+            UndefinedTable,
             "relation \"{}\" does not exist",
             crate::util::table_name_for_error(qualified_name)
         ),
@@ -829,13 +830,13 @@ fn prepare_policy_expr(
         match expr {
             ast::Expr::Subquery(select) => {
                 let Some(value) = single_value_of_mut(select) else {
-                    bail_parse_error!("subqueries in policies are not supported")
+                    bail_error!(NotSupported, "subqueries in policies are not supported")
                 };
                 prepare_policy_expr(value, namespace, table, resolver)?;
                 return Ok(WalkControl::SkipChildren);
             }
             ast::Expr::Exists(_) | ast::Expr::InSelect { .. } => {
-                bail_parse_error!("subqueries in policies are not supported")
+                bail_error!(NotSupported, "subqueries in policies are not supported")
             }
             ast::Expr::Qualified(qualifier, name) => {
                 if !crate::schema::ident::same(
@@ -870,7 +871,7 @@ fn prepare_policy_expr(
                 *expr = policy_column(name, table)?;
             }
             ast::Expr::Parameter(_) => {
-                bail_parse_error!("there is no parameter $1")
+                return Err(LimboError::UndefinedParameter(1));
             }
             ast::Expr::FunctionCall {
                 name,
@@ -926,7 +927,11 @@ fn prepare_policy_expr(
 /// Column `name` of `table` as a policy stores it: unqualified and quoted.
 fn policy_column(name: &ast::Name, table: &BTreeTable) -> Result<ast::Expr> {
     let Some((_, column)) = table.get_column(name.as_str()) else {
-        bail_parse_error!("column \"{}\" does not exist", name.as_str());
+        bail_error!(
+            UndefinedColumn,
+            "column \"{}\" does not exist",
+            name.as_str()
+        );
     };
     if column.is_virtual_generated() {
         bail_parse_error!("policies cannot use generated column \"{}\"", name.as_str());
@@ -941,12 +946,18 @@ fn policy_column(name: &ast::Name, table: &BTreeTable) -> Result<ast::Expr> {
 /// scalar functions, as in PostgreSQL.
 fn check_policy_function(name: &str, arg_count: usize, resolver: &Resolver) -> Result<()> {
     match resolver.resolve_function(name, arg_count)? {
-        None => bail_parse_error!("function {name} does not exist"),
+        None => bail_error!(UndefinedFunction, "function {name} does not exist"),
         Some(func) if func.is_aggregate() => {
-            bail_parse_error!("aggregate functions are not allowed in policy expressions")
+            bail_error!(
+                MisusedAggregate,
+                "aggregate functions are not allowed in policy expressions"
+            )
         }
         Some(Func::Window(_)) => {
-            bail_parse_error!("window functions are not allowed in policy expressions")
+            bail_error!(
+                MisusedWindowFunction,
+                "window functions are not allowed in policy expressions"
+            )
         }
         Some(_) => Ok(()),
     }

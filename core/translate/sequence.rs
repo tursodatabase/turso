@@ -19,7 +19,6 @@ use crate::translate::collate::CollationSeq;
 use std::sync::Arc;
 
 use crate::ast;
-use crate::bail_parse_error;
 use crate::namespace::{NamespaceId, NamespaceRef, MANGLED_NAME_PREFIX};
 use crate::schema::{
     BTreeTable, Sequence, AUTOINCREMENT_SEQ_PREFIX, SEQ_BACKING_TABLE_PREFIX,
@@ -41,6 +40,7 @@ use crate::vdbe::insn::{
 use crate::vdbe::BranchOffset;
 use crate::Connection;
 use crate::Result;
+use crate::{bail_error, bail_parse_error, LimboError};
 
 pub(crate) fn sequence_backing_table_name(seq_name: &str) -> String {
     String::from(SEQ_BACKING_TABLE_PREFIX) + seq_name
@@ -1111,7 +1111,11 @@ pub(super) fn translate_create_sequence(
         if if_not_exists {
             return Ok(());
         }
-        bail_parse_error!("sequence \"{}\" already exists", normalized_name);
+        bail_error!(
+            DuplicateTable,
+            "sequence \"{}\" already exists",
+            normalized_name
+        );
     }
 
     // Validate parameters early (gives immediate error instead of deferred)
@@ -1257,7 +1261,9 @@ pub(super) fn translate_drop_sequence(
         if if_exists {
             return Ok(());
         }
-        bail_parse_error!("sequence \"{}\" does not exist", normalized_name);
+        return Err(LimboError::UndefinedSequence {
+            name: normalized_name,
+        });
     };
     if let Some(usage) = schema::find_object_using_sequence(
         resolver,
@@ -1289,7 +1295,9 @@ pub(super) fn translate_drop_sequence(
         if if_exists {
             return Ok(());
         }
-        bail_parse_error!("sequence \"{}\" does not exist", normalized_name);
+        return Err(LimboError::UndefinedSequence {
+            name: normalized_name,
+        });
     }
 
     // Bump schema version so other connections detect the change
@@ -1387,10 +1395,12 @@ pub(super) fn translate_alter_sequence_owned_by(
 ) -> Result<()> {
     let normalized_name = normalize_ident(resolver.schema().ident_rules(), seq_name.name.as_str());
     let Some(namespace) = sequence_namespace(seq_name, resolver)? else {
-        bail_parse_error!("sequence \"{normalized_name}\" does not exist");
+        return Err(LimboError::UndefinedSequence {
+            name: normalized_name,
+        });
     };
     if is_identity_sequence(resolver, namespace, &normalized_name) {
-        bail_parse_error!("cannot change ownership of identity sequence");
+        bail_error!(NotSupported, "cannot change ownership of identity sequence");
     }
     let owner_column = match owner {
         Some((table_name, column)) => {
@@ -1405,7 +1415,10 @@ pub(super) fn translate_alter_sequence_owned_by(
                 })
             });
             let (Some(table_namespace), Some(table)) = (table_namespace, table) else {
-                bail_parse_error!("relation \"{normalized_table}\" does not exist");
+                bail_error!(
+                    UndefinedTable,
+                    "relation \"{normalized_table}\" does not exist"
+                );
             };
             if table_namespace.database_id != namespace.database_id
                 || table_namespace.id != namespace.id
@@ -1416,7 +1429,8 @@ pub(super) fn translate_alter_sequence_owned_by(
                 .get_column(column.as_str())
                 .map(|(_, column)| column.name.clone())
             else {
-                bail_parse_error!(
+                bail_error!(
+                    UndefinedColumn,
                     "column \"{}\" of relation \"{normalized_table}\" does not exist",
                     column.as_str()
                 );
@@ -1430,7 +1444,10 @@ pub(super) fn translate_alter_sequence_owned_by(
                     )
                 });
             if sequence_owner.is_some() && table_owner.is_some() && sequence_owner != table_owner {
-                bail_parse_error!("sequence must have same owner as table it is linked to");
+                bail_error!(
+                    WrongObjectState,
+                    "sequence must have same owner as table it is linked to"
+                );
             }
             Some(OwnerColumn {
                 table: normalized_table,

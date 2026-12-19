@@ -327,7 +327,9 @@ impl Property for FtsResultComparisonProperty {
             Ok(rows) => rows,
             // This valid SQL must not fail with a parse or argument error.
             // Otherwise, the driver keeps retrying a broken query.
-            Err(err @ (LimboError::ParseError(_) | LimboError::InvalidArgument(_))) => {
+            Err(err)
+                if err.is_statement_error() || matches!(err, LimboError::InvalidArgument(_)) =>
+            {
                 bail!("step {step} fiber {fiber_id}: the FTS comparison query was rejected: {err}")
             }
             // The driver handles failed operations. There are no rows to compare.
@@ -381,7 +383,9 @@ impl Property for ScanConsistencyProperty {
         }
         let rows = match result {
             Ok(rows) => rows,
-            Err(err @ (LimboError::ParseError(_) | LimboError::InvalidArgument(_))) => {
+            Err(err)
+                if err.is_statement_error() || matches!(err, LimboError::InvalidArgument(_)) =>
+            {
                 bail!("step {step} fiber {fiber_id}: the scan_sim query was rejected: {err}")
             }
             // The driver handles failed operations. There are no rows to examine.

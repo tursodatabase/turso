@@ -229,10 +229,99 @@ pub enum LimboError {
     SequenceExhausted(Box<SequenceExhausted>),
     #[error("{0}")]
     ParseError(String),
+    /// A statement names a table, a view or an index that does not exist, or
+    /// a table that its FROM clause does not have.
+    #[error("{0}")]
+    UndefinedTable(String),
+    #[error("sequence \"{name}\" does not exist")]
+    UndefinedSequence { name: String },
     /// A statement names a column that its table does not have. The message
     /// is the one that SQLite gives.
     #[error("{0}")]
     UndefinedColumn(String),
+    #[error("{0}")]
+    UndefinedFunction(String),
+    /// An expression reads a parameter in a place that has none.
+    #[error("there is no parameter ${0}")]
+    UndefinedParameter(u32),
+    /// A name refers to a database, or to a namespace of one, that the
+    /// connection does not have.
+    #[error("no such database: {name}")]
+    UndefinedDatabase { name: String },
+    #[error("No such index: {name}")]
+    UndefinedIndex { name: String },
+    /// The search path has no namespace to create an object in.
+    #[error("no schema has been selected to create in")]
+    NoSchemaToCreateIn,
+    /// A column name without its table, or a name in ORDER BY, can mean more
+    /// than one column.
+    #[error("{0}")]
+    AmbiguousColumn(String),
+    /// A statement creates a table, a view, an index or a sequence whose name
+    /// another one has.
+    #[error("{0}")]
+    DuplicateTable(String),
+    #[error("{0}")]
+    DuplicateColumn(String),
+    #[error("{0}")]
+    DuplicateSchema(String),
+    /// A statement creates an object that exists and that is none of the
+    /// other duplicates, such as a type, an enum label or a trigger.
+    #[error("{0}")]
+    DuplicateObject(String),
+    /// An aggregate function in a place that cannot have one.
+    #[error("{0}")]
+    MisusedAggregate(String),
+    /// A window function in a place that cannot have one.
+    #[error("{0}")]
+    MisusedWindowFunction(String),
+    /// A clause refers to a column that exists, but not for that clause, such
+    /// as ORDER BY with a position after the last result column.
+    #[error("{0}")]
+    InvalidColumnReference(String),
+    /// A statement writes a column whose values only the engine makes: a
+    /// generated column or an identity column.
+    #[error("{0}")]
+    GeneratedColumnWrite(String),
+    /// A setting of an object or an argument of a function has a value that
+    /// it cannot have, such as a sequence with an increment of zero.
+    #[error("{0}")]
+    InvalidParameterValue(String),
+    /// No cast between two types exists.
+    #[error("{0}")]
+    UndefinedCast(String),
+    /// A stored expression, such as the one of an index, must give the same
+    /// value each time, but does not.
+    #[error("{0}")]
+    NotImmutable(&'static str),
+    /// A change to an object was refused because another object uses it. It
+    /// has the message of a place whose message does not have the form of
+    /// `DependentObjects`.
+    #[error("{0}")]
+    UsedByOtherObject(String),
+    /// An object is not of the kind that a statement needs, such as a view
+    /// where the statement needs a table. It has the message of a place whose
+    /// message does not have the form of `WrongObjectType`.
+    #[error("{0}")]
+    WrongObjectKind(String),
+    /// An object exists, but is not in the state that an operation needs.
+    #[error("{0}")]
+    WrongObjectState(String),
+    /// PRAGMA query_only refuses a statement that writes.
+    #[error("Cannot execute {0} in query_only mode")]
+    QueryOnly(&'static str),
+    #[error("malformed JSON")]
+    MalformedJson,
+    /// A query that must give at most one row for a place gave more.
+    /// `Insn::Halt` raises it when the statement runs. Like `SqlError`, it
+    /// is not a constraint violation.
+    #[error("{0}")]
+    CardinalityViolation(String),
+    /// ALTER TABLE adds a NOT NULL column or makes a column NOT NULL, but a
+    /// row of the table would have a NULL in it. SQLite reports SQLITE_ERROR
+    /// for it, so it is not a constraint violation, as with `SqlError`.
+    #[error("{0}")]
+    ColumnContainsNulls(String),
     /// A statement uses something the engine does not support, such as a
     /// feature in a place where the engine cannot run it.
     #[error("{0}")]
@@ -256,6 +345,10 @@ pub enum LimboError {
     EnvVarError(#[from] std::env::VarError),
     #[error("{0}")]
     TxError(String),
+    /// ROLLBACK TO or RELEASE names a savepoint that does not exist. Like
+    /// `TxError`, it does not roll back the transaction.
+    #[error("no such savepoint: {name}")]
+    UndefinedSavepoint { name: String },
     #[error("cannot {op} - no transaction is active")]
     NoActiveTransaction { op: &'static str },
     #[error("cannot start a transaction within a transaction")]
@@ -312,6 +405,9 @@ pub enum LimboError {
     DivisionByZero,
     #[error("invalid input syntax for type numeric: \"{0}\"")]
     InvalidTextRepresentation(String),
+    /// A value that is not the text or the number of a boolean.
+    #[error("invalid input for type boolean: \"{0}\"")]
+    InvalidBoolean(String),
     /// A text that is not a label of an enum type.
     #[error("invalid input value for enum {}: \"{}\"", crate::util::quote_identifier(&.0.type_name), .0.label)]
     InvalidEnumLabel(Box<InvalidEnumLabel>),
@@ -626,23 +722,38 @@ pub(crate) const fn cold_return<T>(v: T) -> T {
     v
 }
 
-/// Builds the error for [bail_parse_error!]. The message is formatted here, out
-/// of line, so that the many functions that can fail with a parse error do not
+#[macro_export]
+macro_rules! bail_parse_error {
+    ($($arg:tt)*) => {
+        $crate::error::bail_error!(ParseError, $($arg)*)
+    };
+}
+
+/// Returns an error of a variant of [LimboError] that holds only a message:
+/// `bail_error!(UndefinedTable, "no such table: {name}")`.
+macro_rules! bail_error {
+    ($variant:ident, $($arg:tt)*) => {
+        return $crate::error::cold_return(Err($crate::error::error_with_message(
+            $crate::LimboError::$variant,
+            format_args!($($arg)*),
+        ).into()))
+    };
+}
+pub(crate) use bail_error;
+
+/// Builds the error for [bail_error!]. The message is formatted here, out of
+/// line, so that the many functions that can fail with such an error do not
 /// each hold the formatting temporaries in their stack frames. This matters
 /// for the functions that translate expressions, which recurse once per level
 /// of an expression.
 #[doc(hidden)]
 #[cold]
 #[inline(never)]
-pub(crate) fn parse_error(message: std::fmt::Arguments<'_>) -> LimboError {
-    LimboError::ParseError(std::fmt::format(message))
-}
-
-#[macro_export]
-macro_rules! bail_parse_error {
-    ($($arg:tt)*) => {
-        return $crate::error::cold_return(Err($crate::error::parse_error(format_args!($($arg)*)).into()))
-    };
+pub(crate) fn error_with_message(
+    variant: fn(String) -> LimboError,
+    message: std::fmt::Arguments<'_>,
+) -> LimboError {
+    variant(std::fmt::format(message))
 }
 
 #[macro_export]
@@ -748,6 +859,7 @@ impl LimboError {
             Self::Constraint(_)
                 | Self::ConstraintViolation(_)
                 | Self::InvalidTextRepresentation(_)
+                | Self::InvalidBoolean(_)
                 | Self::NumberOutOfRange(_)
                 | Self::DivisionByZero
         )
@@ -764,6 +876,46 @@ impl LimboError {
             Self::ConstraintViolation(violation) => violation.error_action,
             _ => ErrorAction::Abort,
         }
+    }
+
+    /// Whether the statement itself is wrong: its SQL names what does not
+    /// exist or asks for what core refuses, or a text in it is not valid JSON.
+    /// The database and the transaction are not the cause of the error.
+    pub fn is_statement_error(&self) -> bool {
+        matches!(
+            self,
+            Self::ParseError(_)
+                | Self::UndefinedTable(_)
+                | Self::UndefinedSequence { .. }
+                | Self::UndefinedColumn(_)
+                | Self::UndefinedFunction(_)
+                | Self::UndefinedParameter(_)
+                | Self::UndefinedDatabase { .. }
+                | Self::UndefinedIndex { .. }
+                | Self::UndefinedObject { .. }
+                | Self::UndefinedCast(_)
+                | Self::NoSchemaToCreateIn
+                | Self::AmbiguousColumn(_)
+                | Self::DuplicateTable(_)
+                | Self::DuplicateColumn(_)
+                | Self::DuplicateSchema(_)
+                | Self::DuplicateObject(_)
+                | Self::MisusedAggregate(_)
+                | Self::MisusedWindowFunction(_)
+                | Self::InvalidColumnReference(_)
+                | Self::InvalidFunctionType { .. }
+                | Self::GeneratedColumnWrite(_)
+                | Self::InvalidParameterValue(_)
+                | Self::NotImmutable(_)
+                | Self::NotSupported(_)
+                | Self::DependentObjects(_)
+                | Self::UsedByOtherObject(_)
+                | Self::WrongObjectType(_)
+                | Self::WrongObjectKind(_)
+                | Self::WrongObjectState(_)
+                | Self::QueryOnly(_)
+                | Self::MalformedJson
+        )
     }
 
     pub(crate) fn is_foreign_key_constraint(&self) -> bool {

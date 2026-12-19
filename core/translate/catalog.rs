@@ -417,7 +417,7 @@ impl<'a> CatalogContext<'a> {
                 .resolve_sql_function_as(name, args.len(), usage_role)?
                 .is_some()
             {
-                crate::bail_parse_error!("no such function: {name}");
+                crate::bail_error!(UndefinedFunction, "no such function: {name}");
             }
             return Ok(None);
         }
@@ -771,7 +771,7 @@ impl<'a> CatalogContext<'a> {
         F: Fn(&Schema, NamespaceId, &str) -> bool,
     {
         self.find_unqualified_existing(object_name, namespace_has_object)
-            .ok_or_else(|| LimboError::ParseError(format!("no such object: {object_name}")))
+            .ok_or_else(|| LimboError::UndefinedTable(format!("no such object: {object_name}")))
     }
 
     /// The namespace of an object named without a qualifier: temp when it
@@ -816,7 +816,7 @@ impl<'a> CatalogContext<'a> {
         qualified_name: &ast::QualifiedName,
     ) -> Result<NamespaceRef> {
         self.find_existing_table(qualified_name)?.ok_or_else(|| {
-            LimboError::ParseError(format!("no such object: {}", qualified_name.name.as_str()))
+            LimboError::UndefinedTable(format!("no such object: {}", qualified_name.name.as_str()))
         })
     }
 
@@ -835,7 +835,7 @@ impl<'a> CatalogContext<'a> {
                 ))
                 .is_none()
             {
-                return Err(LimboError::ParseError(format!(
+                return Err(LimboError::UndefinedTable(format!(
                     "no such table: {}",
                     crate::util::table_name_for_error(qualified_name)
                 )));
@@ -846,7 +846,7 @@ impl<'a> CatalogContext<'a> {
 
     pub(super) fn resolve_existing_table_named(&self, table_name: &str) -> Result<NamespaceRef> {
         self.find_existing_table_named(table_name)
-            .ok_or_else(|| LimboError::ParseError(format!("no such object: {table_name}")))
+            .ok_or_else(|| LimboError::UndefinedTable(format!("no such object: {table_name}")))
     }
 
     pub(super) fn find_existing_table(
@@ -951,7 +951,7 @@ impl<'a> CatalogContext<'a> {
         qualified_name: &ast::QualifiedName,
     ) -> Result<NamespaceRef> {
         self.find_existing_index(qualified_name)?.ok_or_else(|| {
-            LimboError::ParseError(format!(
+            LimboError::UndefinedTable(format!(
                 "no such object: {}",
                 normalize_ident(self.schema().ident_rules(), qualified_name.name.as_str())
             ))
@@ -1049,9 +1049,10 @@ impl<'a> CatalogContext<'a> {
     ) -> Result<NamespaceRef> {
         let resolved = if let Some(db_name) = &qualified_name.namespace {
             let db_name_normalized = normalize_ident(self.schema().ident_rules(), db_name.as_str());
-            self.namespace_named(&db_name_normalized).ok_or_else(|| {
-                LimboError::InvalidArgument(format!("no such database: {db_name_normalized}"))
-            })
+            self.namespace_named(&db_name_normalized)
+                .ok_or(LimboError::UndefinedDatabase {
+                    name: db_name_normalized,
+                })
         } else if let Some(ctx) = self.database_scope.borrow().as_ref() {
             if ctx.restricts_db_references() {
                 Ok(ctx.namespace)
@@ -1095,9 +1096,10 @@ impl<'a> CatalogContext<'a> {
         if qualified_name.namespace.is_some() {
             return self.resolve_namespace_without_usage(qualified_name);
         }
-        self.search_order.first().copied().ok_or_else(|| {
-            LimboError::ParseError("no schema has been selected to create in".to_string())
-        })
+        self.search_order
+            .first()
+            .copied()
+            .ok_or(LimboError::NoSchemaToCreateIn)
     }
 
     /// The database that namespace `name` refers to. `name` is normalized.

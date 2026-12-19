@@ -79,7 +79,7 @@ pub(super) fn translate_like_base(
             }
             let func = resolver.resolve_function("regexp", 2)?;
             let Some(func) = func else {
-                crate::bail_parse_error!("no such function: regexp");
+                crate::bail_error!(UndefinedFunction, "no such function: regexp");
             };
             let arg_count = 2;
             let start_reg = program.alloc_registers(arg_count);
@@ -204,7 +204,9 @@ pub(super) fn translate_sequence_function(
     let seq_name_raw = extract_string_literal(&args[0])?;
     let (namespace, normalized_name) =
         crate::translate::sequence::resolve_sequence_name(&seq_name_raw, resolver).ok_or_else(
-            || LimboError::ParseError(format!("sequence \"{seq_name_raw}\" does not exist")),
+            || LimboError::UndefinedSequence {
+                name: seq_name_raw.to_string(),
+            },
         )?;
     roles::check_sequence_change(resolver, namespace, &normalized_name, is_nextval)?;
     let database_id = namespace.database_id;
@@ -218,7 +220,7 @@ pub(super) fn translate_sequence_function(
         s.get_btree_table(NamespaceId::ROOT, &backing_table_name)
     });
     if backing_table.is_none() {
-        crate::bail_parse_error!("sequence \"{}\" does not exist", seq_name_raw);
+        return Err(LimboError::UndefinedSequence { name: seq_name_raw });
     }
 
     // Fetch the immutable sequence descriptor — start/inc/min/max/cycle are
@@ -228,8 +230,8 @@ pub(super) fn translate_sequence_function(
         .with_schema(database_id, |s| {
             s.get_sequence(namespace.id, &normalized_name).cloned()
         })
-        .ok_or_else(|| {
-            LimboError::ParseError(format!("sequence \"{seq_name_raw}\" does not exist"))
+        .ok_or_else(|| LimboError::UndefinedSequence {
+            name: seq_name_raw.to_string(),
         })?;
 
     let start_reg = program.alloc_registers(args.len());

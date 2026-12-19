@@ -149,7 +149,7 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
         Expr::Parenthesized(exprs) => exprs.len(),
         Expr::Qualified(..) => 1,
         Expr::FieldAccess { .. } => 1,
-        Expr::Raise(..) => 1,
+        Expr::Raise(..) | Expr::InvalidParameterValue(_) => 1,
         Expr::Subquery(_) => {
             crate::bail_parse_error!("Scalar subquery is not supported in this context")
         }

@@ -74,7 +74,9 @@ pub fn alter_enum_values(
             .iter()
             .position(|value| value.label == label)
             .ok_or_else(|| {
-                LimboError::ParseError(format!("\"{label}\" is not an existing enum label"))
+                LimboError::InvalidParameterValue(format!(
+                    "\"{label}\" is not an existing enum label"
+                ))
             })
     };
     let mut altered = values.to_vec();
@@ -138,7 +140,7 @@ pub fn alter_enum_values(
 }
 
 fn already_exists(label: &str) -> LimboError {
-    LimboError::ParseError(format!("enum label \"{label}\" already exists"))
+    LimboError::DuplicateObject(format!("enum label \"{label}\" already exists"))
 }
 
 /// An identity for an enum type whose stored statement has none: the same

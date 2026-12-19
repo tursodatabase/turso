@@ -9282,12 +9282,7 @@ fn json_type_or_raise(
             "'{text}'"
         ))))
     };
-    let raise = |message: &str| {
-        Box::new(ast::Expr::Raise(
-            ast::ResolveType::Abort,
-            Some(string(message)),
-        ))
-    };
+    let raise = |message: &str| Box::new(ast::Expr::InvalidParameterValue(message.to_string()));
     let expected_type = string(expected_type);
     ast::Expr::Case {
         base: Some(Box::new(ast::Expr::FunctionCall {

@@ -979,7 +979,8 @@ fn bind_select_clauses(
                         Ok(WalkControl::Continue)
                     })?;
                     if reads_aggregate {
-                        crate::bail_parse_error!(
+                        crate::bail_error!(
+                            MisusedAggregate,
                             "aggregate functions are not allowed in the GROUP BY clause"
                         );
                     }
@@ -1289,7 +1290,7 @@ pub(super) fn plan_bound_select(
         if !is_aggregate_query {
             for (expr, _, _) in key.iter().take(distinct_on_expr_count) {
                 if first_aggregate_without_over_clause(expr, resolver)?.is_some() {
-                    crate::bail_parse_error!(
+                    crate::bail_error!(NotSupported,
                         "an aggregate in a SELECT DISTINCT ON expression of a query with no other aggregate is not supported"
                     );
                 }
@@ -1319,7 +1320,7 @@ pub(super) fn plan_bound_select(
             .take(distinct_on_expr_count)
             .all(|(expr, _, _)| aggregate_call_name(expr, resolver).is_some());
         if !keys_are_aggregate_calls {
-            crate::bail_parse_error!(
+            crate::bail_error!(NotSupported,
                 "a SELECT DISTINCT ON expression that computes on an aggregate in a query without GROUP BY is not supported"
             );
         }
@@ -1612,7 +1613,10 @@ fn bind_window_clause(
             if !named_windows.is_empty() {
                 let base_name = normalize_ident(resolver.schema().ident_rules(), base.as_str());
                 let Some(base_def) = named_windows.iter().rfind(|d| d.name == base_name) else {
-                    crate::bail_parse_error!("no such window: {}", base_name);
+                    return Err(crate::LimboError::UndefinedObject {
+                        kind: "window",
+                        name: base_name.to_string(),
+                    });
                 };
                 if !window_def.window.partition_by.is_empty() {
                     crate::bail_parse_error!(
@@ -2166,7 +2170,8 @@ fn sort_by_distinct_on_exprs(
         .take(distinct_exprs.len())
         .all(|(expr, _, _)| is_distinct_expr(expr))
     {
-        crate::bail_parse_error!(
+        crate::bail_error!(
+            InvalidColumnReference,
             "SELECT DISTINCT ON expressions must match initial ORDER BY expressions"
         );
     }
@@ -2192,7 +2197,8 @@ fn check_distinct_on_can_run_after_the_sort(
 ) -> Result<()> {
     for result_column in plan.result_columns.iter() {
         if expr_is_volatile(&result_column.expr, resolver)? {
-            crate::bail_parse_error!(
+            crate::bail_error!(
+                NotSupported,
                 "SELECT DISTINCT ON with a volatile function in the select list is not supported"
             );
         }
@@ -2204,7 +2210,7 @@ fn check_distinct_on_can_run_after_the_sort(
     };
     for (expr, _, _) in plan.order_by.iter().take(key_count) {
         if !expr_reads_only_grouped_values(expr, group_exprs, resolver)? {
-            crate::bail_parse_error!(
+            crate::bail_error!(NotSupported,
                 "a DISTINCT ON expression that is neither a GROUP BY expression nor an aggregate is not supported"
             );
         }
@@ -2258,7 +2264,8 @@ fn check_order_by_of_distinct_is_in_select_list(
             .any(|column| exprs_are_equivalent_as_written(&column.expr, expr))
     };
     if !order_by.iter().all(|(expr, _, _)| is_in_select_list(expr)) {
-        crate::bail_parse_error!(
+        crate::bail_error!(
+            InvalidColumnReference,
             "for SELECT DISTINCT, ORDER BY expressions must appear in select list"
         );
     }
@@ -2286,7 +2293,7 @@ fn check_sort_name_is_one_output_column(
         .filter(|column| column.name(&plan.table_references) == Some(name.as_str()));
     if let Some(first) = columns_with_name.next() {
         if columns_with_name.any(|other| !exprs_are_equivalent(&first.expr, &other.expr)) {
-            crate::bail_parse_error!("{clause} \"{name}\" is ambiguous");
+            crate::bail_error!(AmbiguousColumn, "{clause} \"{name}\" is ambiguous");
         }
     }
     Ok(())
@@ -2341,7 +2348,8 @@ fn replace_column_number_with_copy_of_column_expr(
         ast::Expr::Unary(ast::UnaryOperator::Negative, inner) => {
             if let ast::Expr::Literal(ast::Literal::Numeric(num)) = inner.as_ref() {
                 if num.parse::<i32>().is_ok() {
-                    crate::bail_parse_error!(
+                    crate::bail_error!(
+                        InvalidColumnReference,
                         "1st {} term out of range - should be between 1 and {}",
                         clause_name,
                         columns.len()
@@ -2359,7 +2367,8 @@ fn replace_column_number_with_copy_of_column_expr(
         // constant expressions, not column references.
         if let Ok(column_number) = num.parse::<i32>() {
             if column_number <= 0 || column_number as usize > columns.len() {
-                crate::bail_parse_error!(
+                crate::bail_error!(
+                    InvalidColumnReference,
                     "1st {} term out of range - should be between 1 and {}",
                     clause_name,
                     columns.len()
@@ -2405,7 +2414,8 @@ fn resolve_compound_order_by_expr(
         ast::Expr::Literal(ast::Literal::Numeric(num)) => {
             if let Ok(column_number) = num.parse::<i32>() {
                 if column_number <= 0 || column_number as usize > num_result_columns {
-                    crate::bail_parse_error!(
+                    crate::bail_error!(
+                        InvalidColumnReference,
                         "{} ORDER BY term out of range - should be between 1 and {}",
                         column_number,
                         num_result_columns

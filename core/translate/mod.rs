@@ -72,7 +72,7 @@ use crate::translate::stored_names::{bind_names_in_stored_expressions, StoredNam
 use crate::util::walk_stmt_expressions;
 use crate::vdbe::builder::{ProgramBuilder, ProgramBuilderOpts, QueryMode};
 use crate::vdbe::Program;
-use crate::{bail_parse_error, Connection, Result, SymbolTable};
+use crate::{bail_parse_error, Connection, LimboError, Result, SymbolTable};
 use alter::translate_alter_table;
 use analyze::translate_analyze;
 use index::{translate_create_index, translate_drop_index, translate_optimize, translate_reindex};
@@ -639,7 +639,7 @@ fn analyze_statement(
     let is_vacuum = matches!(*stmt, ast::Stmt::Vacuum { .. });
 
     if is_vacuum && connection.get_query_only() {
-        bail_parse_error!("Cannot execute VACUUM in query_only mode")
+        return Err(LimboError::QueryOnly("VACUUM"));
     }
 
     if is_write {
@@ -768,7 +768,7 @@ fn translate_statement(
 /// Refuses a write statement on a connection in query_only mode.
 fn check_query_only(connection: &Connection) -> Result<()> {
     if connection.get_query_only() {
-        bail_parse_error!("Cannot execute write statement in query_only mode")
+        return Err(LimboError::QueryOnly("write statement"));
     }
     Ok(())
 }

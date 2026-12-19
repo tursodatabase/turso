@@ -219,7 +219,7 @@ impl SelfReference {
     /// expression cannot name it, as SQLite's lookupName does.
     fn refuse_qualified(self, column: QualifiedMatch, name: &str) -> Result<()> {
         if !self.names_rowid() && matches!(column, QualifiedMatch::RowId) {
-            crate::bail_parse_error!("no such column: {name}");
+            crate::bail_error!(UndefinedColumn, "no such column: {name}");
         }
         Ok(())
     }
@@ -385,7 +385,7 @@ fn resolve_qualified_on_ref(
         Table::BTree(btree) => {
             if parse_row_id(normalized_id, internal_id, || false)?.is_some() {
                 if !btree.has_rowid {
-                    crate::bail_parse_error!("no such column: {}", normalized_id);
+                    crate::bail_error!(UndefinedColumn, "no such column: {}", normalized_id);
                 }
                 return Ok(Some(QualifiedMatch::RowId));
             }
@@ -1047,9 +1047,7 @@ pub(crate) fn check_sequence_namespace_usage(expr: &Expr, resolver: &Resolver<'_
         Some([name]) => {
             let name = normalize_ident(rules, name);
             if resolver.sequence_of_mangled_name(&name).is_some() {
-                return Err(LimboError::ParseError(format!(
-                    "sequence \"{written}\" does not exist"
-                )));
+                return Err(LimboError::UndefinedSequence { name: written });
             }
             return Ok(());
         }
@@ -1134,12 +1132,12 @@ fn bind_call(
             if filter_over.over_clause.is_some()
     );
     if window && (!has_over_clause || !scope.allows_windows) {
-        error = Some(LimboError::ParseError(format!(
+        error = Some(LimboError::MisusedWindowFunction(format!(
             "misuse of window function {}()",
             name.as_str()
         )));
     } else if aggregate.is_some() && !scope.allows_aggregates {
-        error = Some(LimboError::ParseError(format!(
+        error = Some(LimboError::MisusedAggregate(format!(
             "misuse of aggregate function {}()",
             name.as_str()
         )));
@@ -1576,7 +1574,7 @@ fn bind_id(
     };
     crate::stack::trace_stack!("bind_id");
     let Some(referenced_tables) = referenced_tables else {
-        crate::bail_parse_error!("no such column: {}", id.as_str());
+        crate::bail_error!(UndefinedColumn, "no such column: {}", id.as_str());
     };
     // The key borrows the name when the name is already in key form.
     let normalized_id = resolver.schema().ident_rules().key(id.as_str());
@@ -1610,7 +1608,7 @@ fn bind_id(
                     })?
                 {
                     if !btree.has_rowid {
-                        crate::bail_parse_error!("no such column: {}", id.as_str());
+                        crate::bail_error!(UndefinedColumn, "no such column: {}", id.as_str());
                     }
                     referenced_tables.select_rowid(joined_tables[0].internal_id);
                     *expr = row_id_expr;
@@ -1723,7 +1721,7 @@ fn bind_id(
         *expr = Expr::Literal(ast::Literal::String(id.as_literal()));
         Ok(WalkControl::Continue)
     } else {
-        crate::bail_parse_error!("no such column: {}", id.as_str())
+        crate::bail_error!(UndefinedColumn, "no such column: {}", id.as_str())
     }
 }
 
@@ -1744,7 +1742,12 @@ fn bind_qualified(
     // not hide a matching column in an outer scope.
     tracing::debug!("bind_and_rewrite_expr({:?}, {:?})", tbl, id);
     let Some(referenced_tables) = referenced_tables else {
-        crate::bail_parse_error!("no such column: {}.{}", tbl.as_str(), id.as_str());
+        crate::bail_error!(
+            UndefinedColumn,
+            "no such column: {}.{}",
+            tbl.as_str(),
+            id.as_str()
+        );
     };
     // A key borrows the name when the name is already in key form.
     let rules = resolver.schema().ident_rules();
@@ -1797,9 +1800,14 @@ fn bind_qualified(
             .dialect
             .unknown_qualifier_is_missing_table()
         {
-            crate::bail_parse_error!("no such table: {}", normalized_table_name);
+            crate::bail_error!(UndefinedTable, "no such table: {}", normalized_table_name);
         }
-        crate::bail_parse_error!("no such column: {}.{}", tbl.as_str(), id.as_str());
+        crate::bail_error!(
+            UndefinedColumn,
+            "no such column: {}.{}",
+            tbl.as_str(),
+            id.as_str()
+        );
     }
     match qualified_match {
         QualifiedNameMatch::Found(table_id, column) => {
@@ -1809,10 +1817,20 @@ fn bind_qualified(
             bind_qualified_name(expr, referenced_tables, table_id, column)
         }
         QualifiedNameMatch::Ambiguous => {
-            crate::bail_parse_error!("ambiguous column name: {}.{}", tbl.as_str(), id.as_str())
+            crate::bail_error!(
+                AmbiguousColumn,
+                "ambiguous column name: {}.{}",
+                tbl.as_str(),
+                id.as_str()
+            )
         }
         QualifiedNameMatch::NoColumn => {
-            crate::bail_parse_error!("no such column: {}.{}", tbl.as_str(), id.as_str())
+            crate::bail_error!(
+                UndefinedColumn,
+                "no such column: {}.{}",
+                tbl.as_str(),
+                id.as_str()
+            )
         }
         QualifiedNameMatch::NoTable => unreachable!("handled above"),
     }
@@ -1841,7 +1859,8 @@ fn bind_doubly_qualified(
     let db_name_clone = db_name.clone();
 
     let Some(referenced_tables) = referenced_tables else {
-        crate::bail_parse_error!(
+        crate::bail_error!(
+            UndefinedColumn,
             "no such column: {}.{}.{}",
             db_name_str,
             tbl_name_str,
@@ -1887,14 +1906,16 @@ fn bind_doubly_qualified(
                 return Ok(WalkControl::Continue);
             }
             QualifiedNameMatch::Found(..) | QualifiedNameMatch::NoColumn => {
-                crate::bail_parse_error!(
+                crate::bail_error!(
+                    UndefinedColumn,
                     "no such column: {}.{}.{}",
                     db_name_str,
                     tbl_name_str,
                     col_name_str
                 )
             }
-            QualifiedNameMatch::Ambiguous => crate::bail_parse_error!(
+            QualifiedNameMatch::Ambiguous => crate::bail_error!(
+                AmbiguousColumn,
                 "ambiguous column name: {}.{}.{}",
                 db_name_str,
                 tbl_name_str,
@@ -1942,7 +1963,7 @@ fn bind_doubly_qualified(
                     resolved_as_db_table_col = true;
                 } else {
                     // Table exists in database but not in FROM clause
-                    return Err(LimboError::ParseError(format!(
+                    return Err(LimboError::UndefinedTable(format!(
                         "table {normalized_tbl_name} is not in FROM clause — \
                          cross-database column references require the table to be explicitly joined"
                     )));
@@ -2009,7 +2030,7 @@ fn bind_doubly_qualified(
             *expr = nested_expr;
             referenced_tables.mark_column_used(tbl_id, col_idx);
         } else {
-            return Err(LimboError::ParseError(format!(
+            return Err(LimboError::UndefinedColumn(format!(
                 "no such column: {db_name_str}.{tbl_name_str}.{col_name_str}"
             )));
         }
@@ -2154,7 +2175,7 @@ fn function_call_error(
             name: name.as_str().to_string(),
             clause,
         }),
-        Ok(None) => Some(LimboError::ParseError(format!(
+        Ok(None) => Some(LimboError::UndefinedFunction(format!(
             "no such function: {}",
             name.as_str()
         ))),
@@ -2209,7 +2230,7 @@ fn check_schema_expr_node(
     not_valid_in_schema(expr, kind, &|name, argc| {
         let func = resolver.catalog.resolve_function(name, argc)?;
         if func.is_none() && !stored_schema {
-            crate::bail_parse_error!("no such function: {name}");
+            crate::bail_error!(UndefinedFunction, "no such function: {name}");
         }
         Ok(func)
     })
@@ -2396,7 +2417,10 @@ fn add_aggregate_of_query<'s>(
     // code that reads another one reports the misuse.
     match owner_clause.clause {
         SubqueryOrigin::SelectGroupBy => {
-            crate::bail_parse_error!("aggregate functions are not allowed in the GROUP BY clause")
+            crate::bail_error!(
+                MisusedAggregate,
+                "aggregate functions are not allowed in the GROUP BY clause"
+            )
         }
         _ if owner_clause.computes_aggregates => {}
         // DISTINCT ON terms are bound with the ORDER BY clause.
@@ -2409,7 +2433,7 @@ fn add_aggregate_of_query<'s>(
             return Ok(owner_clause);
         }
         _ if resolver.catalog.dialect.binding_stops_at_first_error() => {
-            crate::bail_parse_error!("misuse of aggregate: {}()", name)
+            crate::bail_error!(MisusedAggregate, "misuse of aggregate: {}()", name)
         }
         _ => {
             hold_misused_aggregate(scope, name);
@@ -2459,7 +2483,7 @@ fn hold_misused_aggregate(scope: &BindScope<'_>, name: &str) {
         .held_error
         .or_else(|| scope.query.map(|query| &query.codegen_error));
     if let Some(held) = held {
-        *held.borrow_mut() = Some(LimboError::ParseError(format!(
+        *held.borrow_mut() = Some(LimboError::MisusedAggregate(format!(
             "misuse of aggregate: {name}()"
         )));
     }
@@ -2711,7 +2735,10 @@ fn copy_subqueries_of_alias_value(
         if let (0, Some((0, _)), SubqueryOrigin::SelectGroupBy) =
             (depth, &copy.reads_aggregate, scope.clause)
         {
-            crate::bail_parse_error!("aggregate functions are not allowed in the GROUP BY clause");
+            crate::bail_error!(
+                MisusedAggregate,
+                "aggregate functions are not allowed in the GROUP BY clause"
+            );
         }
         if let (true, Some(_)) = (depth > 0, &copy.reads_aggregate) {
             // As sqlite3ReferencesSrcList sees the columns that the copy
@@ -2876,7 +2903,8 @@ fn record_of_named_row(
             .iter()
             .find(|table| alias_or_stored_name(table) == identifier)
         else {
-            crate::bail_parse_error!(
+            crate::bail_error!(
+                NotSupported,
                 "the row of a table inside a parenthesized join is not supported"
             );
         };
@@ -2903,7 +2931,7 @@ fn record_of_named_row(
         .find(|table| table.identifier == identifier)
     else {
         if is_star {
-            crate::bail_parse_error!("no such table: {}", identifier);
+            crate::bail_error!(UndefinedTable, "no such table: {}", identifier);
         }
         return Ok(None);
     };
@@ -2953,7 +2981,8 @@ fn missing_row_marker(table: &Table, internal_id: TableInternalId) -> Result<ast
             database: None,
             table: internal_id,
         }),
-        _ => crate::bail_parse_error!(
+        _ => crate::bail_error!(
+            NotSupported,
             "the row of a subquery, a view or a table without a rowid that an outer join can \
              leave out is not supported"
         ),
@@ -3158,7 +3187,7 @@ fn resolve_unqualified_outer_name<'s>(
             },
         );
         if found.ambiguous {
-            crate::bail_parse_error!("ambiguous column name: {}", column_name);
+            crate::bail_error!(AmbiguousColumn, "ambiguous column name: {}", column_name);
         }
         if !found.sources.is_empty() {
             let column = merge_columns(found.sources.into_iter().map(
@@ -3232,7 +3261,7 @@ fn outer_result_column_value(
         Ok(WalkControl::Continue)
     })?;
     if !can_compute {
-        crate::bail_parse_error!("no such column: {}", column_name);
+        crate::bail_error!(UndefinedColumn, "no such column: {}", column_name);
     }
     // An alias of an enclosing query can stand for that query's rowid.
     for table in rowids {
@@ -3278,7 +3307,7 @@ fn find_unqualified_column_with_rowid(
         ColumnLookup::Found(column_index) => Ok(Some(column_index)),
         ColumnLookup::Missing => Ok(None),
         ColumnLookup::Ambiguous => {
-            crate::bail_parse_error!("ambiguous column name: {}", column_name)
+            crate::bail_error!(AmbiguousColumn, "ambiguous column name: {}", column_name)
         }
     }
 }

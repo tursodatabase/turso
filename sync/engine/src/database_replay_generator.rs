@@ -993,10 +993,10 @@ impl DatabaseReplayGenerator {
     fn execute_ddl_if_core_accepts(&self, ddl: &str) -> Result<()> {
         let mut statement = match self.conn.prepare(ddl) {
             Ok(statement) => statement,
-            Err(
-                error @ (turso_core::LimboError::ParseError(_)
-                | turso_core::LimboError::LexerError(_)),
-            ) => {
+            Err(error)
+                if error.is_statement_error()
+                    || matches!(error, turso_core::LimboError::LexerError(_)) =>
+            {
                 tracing::warn!("skip DDL `{ddl}` that core refuses: {error}");
                 return Ok(());
             }
@@ -1010,7 +1010,10 @@ impl DatabaseReplayGenerator {
             Ok(()) => Ok(()),
             Err(
                 error @ (turso_core::LimboError::SqlError(_)
+                | turso_core::LimboError::ColumnContainsNulls(_)
+                | turso_core::LimboError::CardinalityViolation(_)
                 | turso_core::LimboError::Constraint(_)
+                | turso_core::LimboError::InvalidBoolean(_)
                 | turso_core::LimboError::ConstraintViolation(_)),
             ) => {
                 tracing::warn!("skip DDL `{ddl}` that core refuses for the rows: {error}");
@@ -1611,6 +1614,31 @@ mod tests {
     /// The remote drops `k` and renames the generated column `g` to `k`. The
     /// match must rename `g`, and not drop `g` and give the name `k` to the
     /// regular column `z` after it.
+    #[test]
+    fn ddl_that_core_refuses_for_the_rows_is_skipped() {
+        for new_definition in ["a TEXT NOT NULL", "a TEXT CHECK (boolean_to_int('maybe'))"] {
+            let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::MemoryIO::new());
+            let db =
+                turso_core::Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+            let conn = db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap();
+            conn.execute("CREATE TABLE t(a TEXT)").unwrap();
+            conn.execute("INSERT INTO t VALUES (NULL)").unwrap();
+            let generator = DatabaseReplayGenerator::new(
+                conn,
+                DatabaseReplaySessionOpts {
+                    use_implicit_rowid: false,
+                },
+            );
+            generator
+                .execute_ddl_if_core_accepts(&format!(
+                    "ALTER TABLE t ALTER COLUMN a TO {new_definition}"
+                ))
+                .unwrap();
+        }
+    }
+
     #[test]
     fn match_renames_generated_column_that_a_regular_column_follows() {
         let local = column_definitions(

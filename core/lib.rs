@@ -118,11 +118,6 @@ use schema::Schema;
 use std::time::Duration;
 use storage::sqlite3_ondisk::PageSize;
 use tracing::instrument;
-pub use translate::alter::REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED;
-pub use translate::collate::{
-    GENERATION_EXPRESSION_NOT_IMMUTABLE, INDEX_EXPRESSION_NOT_IMMUTABLE,
-    INDEX_PREDICATE_NOT_IMMUTABLE,
-};
 pub use translate::emitter::TransactionMode;
 use turso_macros::AtomicEnum;
 
@@ -161,6 +156,7 @@ pub use dialect::{
     SqlFunction, SqlFunctionLookup, SqliteCatalog, StatementTimes, TableText,
     TempTriggerOfRenamedTable,
 };
+pub(crate) use error::bail_error;
 pub use error::{
     io_error, AggregateClause, CompletionError, ConstraintKind, ConstraintViolation, DialectError,
     ErrorAction, ForeignKeyViolation, LimboError, SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,

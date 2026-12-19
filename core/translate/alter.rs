@@ -52,7 +52,10 @@ use crate::{
     vdbe::{
         affinity::Affinity,
         builder::{CursorType, DmlColumnContext, DmlRowForm, ProgramBuilder},
-        insn::{to_u32, AddColumnData, AddConstraintData, Cookie, Insn, RegisterOrLiteral},
+        insn::{
+            to_u32, AddColumnData, AddConstraintData, Cookie, HaltErrorInfo, Insn,
+            RegisterOrLiteral,
+        },
     },
     vtab::VirtualTable,
     LimboError, Numeric, Result, Value, ValueRef,
@@ -297,11 +300,12 @@ fn emit_halt_if_table_has_rows(
     program: &mut ProgramBuilder,
     original_btree: &Arc<BTreeTable>,
     database_id: usize,
+    error_info: Option<Box<HaltErrorInfo>>,
     message: &str,
 ) -> Result<()> {
     emit_if_table_has_rows(program, original_btree, database_id, |program| {
         program.emit_insn(Insn::Halt {
-            constraint_info: None,
+            error_info,
             err_code: 1,
             description: message.into(),
             on_error: crate::vdbe::insn::HaltAction::ABORT,
@@ -441,7 +445,7 @@ fn emit_column_constraints_validation(
                         value_type,
                     });
                     program.emit_insn(Insn::Halt {
-                        constraint_info: None,
+                        error_info: None,
                         err_code: 1,
                         description: CompactString::const_new("type mismatch on DEFAULT"),
                         on_error: crate::vdbe::insn::HaltAction::ABORT,
@@ -491,7 +495,7 @@ fn emit_column_constraints_validation(
                     target_pc: notnull_passed,
                 });
                 program.emit_insn(Insn::Halt {
-                    constraint_info: None,
+                    error_info: Some(Box::new(HaltErrorInfo::ColumnContainsNulls)),
                     err_code: 1,
                     description: CompactString::const_new("NOT NULL constraint failed"),
                     on_error: crate::vdbe::insn::HaltAction::ABORT,
@@ -578,7 +582,7 @@ pub(super) fn translate_alter_table(
 
     let Some(table) = resolver.with_schema(database_id, |s| s.get_table(namespace.id, table_name))
     else {
-        return Err(LimboError::ParseError(format!(
+        return Err(LimboError::UndefinedTable(format!(
             "no such table: {}",
             crate::util::table_name_for_error(&qualified_name)
         )));
@@ -646,7 +650,7 @@ pub(super) fn translate_alter_table(
             turso_assert_ne!(btree.columns().len(), 0);
 
             let (dropped_index, column) = btree.get_column(column_name).ok_or_else(|| {
-                LimboError::ParseError(format!("no such column: \"{column_name}\""))
+                LimboError::UndefinedColumn(format!("no such column: \"{column_name}\""))
             })?;
 
             // PostgreSQL can drop the only column of a table, but it refuses
@@ -721,7 +725,7 @@ pub(super) fn translate_alter_table(
                 for pos in 0..index.columns.len() {
                     if let Some(expr) = index.index_column_expr(pos, btree.columns()) {
                         if reads_dropped_column(expr) {
-                            return Err(LimboError::ParseError(format!(
+                            return Err(LimboError::UndefinedColumn(format!(
                                 "error in index {} after drop column: no such column: {column_name}",
                                 index.name.as_str()
                             )));
@@ -815,7 +819,7 @@ pub(super) fn translate_alter_table(
                     continue;
                 }
                 if !name_means_rowid_after_drop && reads_dropped_column(check.bound_expr()) {
-                    return Err(LimboError::ParseError(format!(
+                    return Err(LimboError::UsedByOtherObject(format!(
                         "error in table {table_name} after drop column: no such column: {column_name}"
                     )));
                 }
@@ -832,7 +836,7 @@ pub(super) fn translate_alter_table(
                 let affected = btree.columns_affected_by_update([dropped_index])?;
                 for idx in &affected {
                     if idx != dropped_index && btree.columns()[idx].is_generated() {
-                        return Err(LimboError::ParseError(format!(
+                        return Err(LimboError::UsedByOtherObject(format!(
                             "error in table {table_name} after drop column: no such column: {column_name}"
                         )));
                     }
@@ -860,7 +864,7 @@ pub(super) fn translate_alter_table(
                     trigger_entry.namespace.database_id,
                     database_id,
                 )? {
-                    return Err(LimboError::ParseError(format!(
+                    return Err(LimboError::UndefinedTable(format!(
                         "error in trigger {}: no such table: {}",
                         trigger_entry.trigger.name, missing_table
                     )));
@@ -873,7 +877,7 @@ pub(super) fn translate_alter_table(
                     trigger_entry.namespace.database_id,
                     database_id,
                 )? {
-                    return Err(LimboError::ParseError(format!(
+                    return Err(LimboError::UndefinedColumn(format!(
                         "error in trigger {}: no such column: {}",
                         trigger_entry.trigger.name, bad_col
                     )));
@@ -886,7 +890,7 @@ pub(super) fn translate_alter_table(
                     trigger_entry.namespace.database_id,
                     database_id,
                 )? {
-                    return Err(LimboError::ParseError(format!(
+                    return Err(LimboError::UndefinedColumn(format!(
                         "error in trigger {} after drop column: no such column: {}",
                         trigger_entry.trigger.name, bad_col
                     )));
@@ -1046,9 +1050,9 @@ pub(super) fn translate_alter_table(
 
             let new_column_name = column.name.clone();
             if btree.get_column(&new_column_name).is_some() {
-                return Err(LimboError::ParseError(
-                    "duplicate column name: ".to_string() + &new_column_name,
-                ));
+                return Err(LimboError::DuplicateColumn(format!(
+                    "duplicate column name: {new_column_name}"
+                )));
             }
 
             check_column_type(&col_def, table_name, btree.is_strict, &resolver.catalog)?;
@@ -1142,6 +1146,7 @@ pub(super) fn translate_alter_table(
                     program,
                     &original_btree,
                     database_id,
+                    None,
                     "cannot add a STORED column",
                 )?;
             }
@@ -1178,20 +1183,24 @@ pub(super) fn translate_alter_table(
                     && !computes_default_for_existing_rows
                     && effective_default.is_none_or(crate::util::expr_contains_null);
 
-                let (needs_empty_table_check, error_message) = if needs_notnull_check {
-                    (true, "Cannot add a NOT NULL column with default value NULL")
+                let rejection = if needs_notnull_check {
+                    Some((
+                        Some(Box::new(HaltErrorInfo::ColumnContainsNulls)),
+                        "Cannot add a NOT NULL column with default value NULL",
+                    ))
                 } else if has_non_constant_default && !computes_default_for_existing_rows {
-                    (true, "Cannot add a column with non-constant default")
+                    Some((None, "Cannot add a column with non-constant default"))
                 } else {
-                    (false, "")
+                    None
                 };
 
-                if needs_empty_table_check {
+                if let Some((error_info, message)) = rejection {
                     emit_halt_if_table_has_rows(
                         program,
                         &original_btree,
                         database_id,
-                        error_message,
+                        error_info,
+                        message,
                     )?;
                 }
 
@@ -1200,6 +1209,7 @@ pub(super) fn translate_alter_table(
                         program,
                         &original_btree,
                         database_id,
+                        None,
                         "type mismatch on DEFAULT",
                     )?;
                 }
@@ -1306,7 +1316,7 @@ pub(super) fn translate_alter_table(
                     trigger_entry.namespace.database_id,
                     database_id,
                 )? {
-                    return Err(LimboError::ParseError(format!(
+                    return Err(LimboError::UndefinedTable(format!(
                         "error in trigger {}: no such table: {}",
                         trigger_entry.trigger.name, missing_table
                     )));
@@ -1434,7 +1444,7 @@ pub(super) fn translate_alter_table(
             row_security::reject_change_of_policy_column(resolver, namespace, table_name, from)?;
 
             let Some((column_index, _)) = btree.get_column(from) else {
-                return Err(LimboError::ParseError(format!(
+                return Err(LimboError::UndefinedColumn(format!(
                     "no such column: \"{from}\""
                 )));
             };
@@ -1442,7 +1452,7 @@ pub(super) fn translate_alter_table(
             if !crate::schema::ident::same(resolver.schema().ident_rules(), col_name, from)
                 && btree.get_column(col_name).is_some()
             {
-                return Err(LimboError::ParseError(format!(
+                return Err(LimboError::DuplicateColumn(format!(
                     "duplicate column name: \"{col_name}\""
                 )));
             };
@@ -1719,7 +1729,7 @@ pub(super) fn translate_alter_table(
                         trigger_entry.namespace.database_id,
                         database_id,
                     )? {
-                        return Err(LimboError::ParseError(format!(
+                        return Err(LimboError::UndefinedTable(format!(
                             "error in trigger {}: no such table: {}",
                             trigger_entry.trigger.name, missing_table
                         )));
@@ -1743,26 +1753,23 @@ pub(super) fn translate_alter_table(
                                 ));
                             }
                         }
-                        Err(LimboError::ParseError(message)) => {
-                            let error =
-                                if let Some(column) = message.strip_prefix("no such column: ") {
-                                    format!(
-                                        "error in trigger {} after rename: no such column: {}",
-                                        trigger_entry.trigger.name, column
-                                    )
-                                } else {
-                                    format!(
-                                        "error in trigger {} after rename column: {}",
-                                        trigger_entry.trigger.name, message
-                                    )
-                                };
-                            return Err(LimboError::ParseError(error));
+                        // If we can't rewrite the trigger, fail the ALTER TABLE operation
+                        Err(LimboError::UndefinedColumn(message)) => {
+                            return Err(LimboError::UndefinedColumn(format!(
+                                "error in trigger {} after rename: {message}",
+                                trigger_entry.trigger.name
+                            )));
+                        }
+                        Err(LimboError::UndefinedTable(message)) => {
+                            return Err(LimboError::UndefinedTable(format!(
+                                "error in trigger {} after rename column: {message}",
+                                trigger_entry.trigger.name
+                            )));
                         }
                         Err(e) => {
-                            // If we can't rewrite the trigger, fail the ALTER TABLE operation
-                            return Err(LimboError::ParseError(format!(
-                                "error in trigger {} after rename column: {}",
-                                trigger_entry.trigger.name, e
+                            return Err(LimboError::UsedByOtherObject(format!(
+                                "error in trigger {} after rename column: {e}",
+                                trigger_entry.trigger.name
                             )));
                         }
                     }
@@ -2181,7 +2188,7 @@ fn translate_add_constraint(
 /// The error of ALTER TABLE ADD CONSTRAINT UNIQUE on the columns of another
 /// UNIQUE or PRIMARY KEY constraint of the table. The PostgreSQL frontend
 /// reports it as 0A000.
-pub const REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED: &str = "a UNIQUE constraint with the columns of another UNIQUE or PRIMARY KEY constraint of the table is not supported";
+const REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED: &str = "a UNIQUE constraint with the columns of another UNIQUE or PRIMARY KEY constraint of the table is not supported";
 
 /// Creates the automatic index of the UNIQUE constraint `set` that ALTER
 /// TABLE adds to `table`, and fills it from the rows of the table. Two rows
@@ -2204,7 +2211,7 @@ fn emit_unique_index_of_added_set(
     let mut columns = crate::alloc::Vec::try_with_capacity_ext(set.columns.len())?;
     for key in &set.columns {
         let Some((position, column)) = table.get_column(&key.name) else {
-            crate::bail_parse_error!("no such column: {}", key.name);
+            crate::bail_error!(UndefinedColumn, "no such column: {}", key.name);
         };
         let ty = column_type(column, table.is_strict, schema);
         key_collation(key.collation, &ty, schema)?;
@@ -2229,7 +2236,9 @@ fn emit_unique_index_of_added_set(
         .iter()
         .any(|other| other.has_same_columns(set, table.name.rules()))
     {
-        crate::bail_parse_error!("{REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED}");
+        return Err(LimboError::NotSupported(
+            REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED.to_string(),
+        ));
     }
 
     // SQLite numbers the automatic indexes of a table from 1, in the order
@@ -2516,7 +2525,10 @@ fn translate_alter_owner(
         if if_exists {
             return Ok(());
         }
-        crate::bail_parse_error!("relation \"{normalized_name}\" does not exist");
+        crate::bail_error!(
+            UndefinedTable,
+            "relation \"{normalized_name}\" does not exist"
+        );
     };
     if namespace.database_id != crate::MAIN_DB_ID {
         crate::bail_parse_error!("permission denied: \"{normalized_name}\" is a system catalog");
@@ -2524,7 +2536,11 @@ fn translate_alter_owner(
     // ALTER TABLE accepts every relation kind, as in PostgreSQL; the other
     // forms want their own.
     if kind != RelationKind::Table && existing_kind != kind {
-        crate::bail_parse_error!("\"{normalized_name}\" is not {}", kind.with_article());
+        crate::bail_error!(
+            WrongObjectKind,
+            "\"{normalized_name}\" is not {}",
+            kind.with_article()
+        );
     }
     // The dialect decides what goes with the relation, such as a table's
     // indexes, and whose an index's owner is.
@@ -2618,7 +2634,7 @@ fn reject_alter_of_view(
         // SQLite has no ADD CONSTRAINT. The message is the one that ENABLE
         // ROW LEVEL SECURITY gives for a view.
         ast::AlterTableBody::AddConstraint(_) => {
-            crate::bail_parse_error!("\"{view_name}\" is not a table")
+            crate::bail_error!(WrongObjectKind, "\"{view_name}\" is not a table")
         }
         // These are translated before this check runs.
         ast::AlterTableBody::OwnerTo { .. }
@@ -3325,7 +3341,7 @@ fn rewrite_trigger_sql_for_column_rename(
             })
         })
         .ok_or_else(|| {
-            LimboError::ParseError(format!("trigger table not found: {trigger_table_name}"))
+            LimboError::UndefinedTable(format!("trigger table not found: {trigger_table_name}"))
         })?;
 
     // Check if this trigger references the column being renamed
@@ -3337,7 +3353,7 @@ fn rewrite_trigger_sql_for_column_rename(
         })
         .is_none()
     {
-        return Err(LimboError::ParseError(format!(
+        return Err(LimboError::UndefinedTable(format!(
             "target table not found: {target_table_name}"
         )));
     }
@@ -3416,7 +3432,7 @@ fn rewrite_trigger_sql_for_column_rename(
             },
         );
         if has_bare_old_col {
-            return Err(LimboError::ParseError(format!(
+            return Err(LimboError::UsedByOtherObject(format!(
                 "error in trigger {}: no such column: {}",
                 trigger_name.name.as_str(),
                 old_col_norm
@@ -3497,7 +3513,7 @@ fn rewrite_trigger_sql_for_column_rename(
             trigger_database_id,
             target_database_id,
         )? {
-            return Err(LimboError::ParseError(format!(
+            return Err(LimboError::UsedByOtherObject(format!(
                 "error in trigger {}: no such column: {}",
                 trigger_name.name.as_str(),
                 bad_column
@@ -3650,7 +3666,7 @@ enum ColumnRenameExprTraversal {
 }
 
 fn no_such_column_error(column_ref: &str) -> LimboError {
-    LimboError::ParseError(format!("no such column: {column_ref}"))
+    LimboError::UndefinedColumn(format!("no such column: {column_ref}"))
 }
 
 /// The trigger and the column that a walk of a trigger's commands renames, or
@@ -4227,7 +4243,7 @@ impl TriggerColumnRename<'_> {
                     &ctx_name_norm,
                 )
                 .ok_or_else(|| {
-                    LimboError::ParseError(format!("context table not found: {ctx_name_norm}"))
+                    LimboError::UndefinedTable(format!("context table not found: {ctx_name_norm}"))
                 })?;
                 Some((table, ctx_name_norm, is_renaming))
             } else {

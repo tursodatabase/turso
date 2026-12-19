@@ -1188,6 +1188,7 @@ pub(super) fn check_expr_collation(expr: &Expr, context: &ExprContext<'_, '_>) -
         | Expr::Parenthesized(_)
         | Expr::Qualified(..)
         | Expr::Raise(..)
+        | Expr::InvalidParameterValue(_)
         | Expr::Register { .. }
         | Expr::AggregateOfEnclosingQuery { .. }
         | Expr::RowId { .. }
@@ -1336,16 +1337,6 @@ fn timestamp_compared_with_timestamptz(x: &TypeDef, y: &TypeDef) -> bool {
     (is(x, "timestamp") && is(y, "timestamptz")) || (is(x, "timestamptz") && is(y, "timestamp"))
 }
 
-/// The errors of [refuse_timestamp_timestamptz_comparison_in_schema_expr], as
-/// PostgreSQL words them. The PostgreSQL frontend reports them as 42P17.
-///
-/// FIXME(pg-catalog): HACK. Delete together with [timestamp_compared_with_timestamptz].
-pub const GENERATION_EXPRESSION_NOT_IMMUTABLE: &str = "generation expression is not immutable";
-pub const INDEX_EXPRESSION_NOT_IMMUTABLE: &str =
-    "functions in index expression must be marked IMMUTABLE";
-pub const INDEX_PREDICATE_NOT_IMMUTABLE: &str =
-    "functions in index predicate must be marked IMMUTABLE";
-
 /// Fails when `expr` compares a timestamp with a timestamptz. `expr` is a bound
 /// generated column, index expression or partial index WHERE of `table`, as
 /// `kind` says. PostgreSQL refuses the comparison there, because its comparison
@@ -1370,9 +1361,9 @@ pub(super) fn refuse_timestamp_timestamptz_comparison_in_schema_expr(
 ) -> Result<()> {
     use crate::translate::expr::SelfReference;
     let message = match kind {
-        SelfReference::GeneratedColumn => GENERATION_EXPRESSION_NOT_IMMUTABLE,
-        SelfReference::IndexExpression => INDEX_EXPRESSION_NOT_IMMUTABLE,
-        SelfReference::PartialIndexWhere => INDEX_PREDICATE_NOT_IMMUTABLE,
+        SelfReference::GeneratedColumn => "generation expression is not immutable",
+        SelfReference::IndexExpression => "functions in index expression must be marked IMMUTABLE",
+        SelfReference::PartialIndexWhere => "functions in index predicate must be marked IMMUTABLE",
         SelfReference::Check | SelfReference::RowSecurityPolicy => return Ok(()),
     };
     if !resolver
@@ -1392,7 +1383,7 @@ pub(super) fn refuse_timestamp_timestamptz_comparison_in_schema_expr(
     crate::translate::expr::walk_expr(expr, &mut |e: &Expr| {
         if check_expr_collation(e, &refusing).is_err() && check_expr_collation(e, &allowing).is_ok()
         {
-            return Err(LimboError::ParseError(message.to_string()));
+            return Err(LimboError::NotImmutable(message));
         }
         Ok(crate::translate::expr::WalkControl::Continue)
     })?;
@@ -1511,7 +1502,7 @@ fn custom_type_of(ty: &ExprType) -> Option<&Arc<TypeDef>> {
 }
 
 fn cannot_compare(a: &ExprType, b: &ExprType) -> LimboError {
-    LimboError::ParseError(format!("cannot compare type {a} with type {b}"))
+    LimboError::NotSupported(format!("cannot compare type {a} with type {b}"))
 }
 
 /// The order a value brings to a comparison with other values.
@@ -1738,7 +1729,8 @@ fn for_each_operand<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
         | Expr::Qualified(..)
         | Expr::Subquery(_)
         | Expr::Parameter(_)
-        | Expr::Default => {}
+        | Expr::Default
+        | Expr::InvalidParameterValue(_) => {}
     }
 }
 

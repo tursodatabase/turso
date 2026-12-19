@@ -131,6 +131,7 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
         | ast::Expr::Parenthesized(_)
         | ast::Expr::Qualified(..)
         | ast::Expr::Raise(..)
+        | ast::Expr::InvalidParameterValue(_)
         | ast::Expr::Subquery(_)
         | ast::Expr::Unary(..)
         | ast::Expr::Parameter(_)
@@ -222,6 +223,7 @@ pub(crate) fn expr_data_type(expr: &ast::Expr, metadata: &impl ExprProperties) -
         | ast::Expr::Parenthesized(_)
         | ast::Expr::Qualified(..)
         | ast::Expr::Raise(..)
+        | ast::Expr::InvalidParameterValue(_)
         | ast::Expr::Unary(..)
         | ast::Expr::SubqueryResult { .. }
         | ast::Expr::Default

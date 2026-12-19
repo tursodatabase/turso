@@ -546,7 +546,7 @@ pub fn call_builtin_scalar(
                 &mangle_name(namespace.id, &sequence.name),
             ) {
                 Some(val) => Ok(Value::from_i64(val)),
-                None => Err(LimboError::ParseError(format!(
+                None => Err(LimboError::WrongObjectState(format!(
                     "currval of sequence \"{}\" is not yet defined in this session",
                     sequence.name
                 ))),
@@ -1182,9 +1182,7 @@ fn exec_boolean_to_int(value: &Value) -> crate::Result<Value> {
             0 => Value::from_i64(0),
             1 => Value::from_i64(1),
             _ => {
-                return Err(LimboError::Constraint(format!(
-                    "invalid input for type boolean: \"{i}\""
-                )));
+                return Err(LimboError::InvalidBoolean(i.to_string()));
             }
         },
         Value::Text(t) => {
@@ -1193,16 +1191,12 @@ fn exec_boolean_to_int(value: &Value) -> crate::Result<Value> {
                 "true" | "t" | "yes" | "on" | "1" => Value::from_i64(1),
                 "false" | "f" | "no" | "off" | "0" => Value::from_i64(0),
                 _ => {
-                    return Err(LimboError::Constraint(format!(
-                        "invalid input for type boolean: \"{v}\""
-                    )));
+                    return Err(LimboError::InvalidBoolean(v.to_string()));
                 }
             }
         }
         other => {
-            return Err(LimboError::Constraint(format!(
-                "invalid input for type boolean: \"{other}\""
-            )));
+            return Err(LimboError::InvalidBoolean(other.to_string()));
         }
     })
 }

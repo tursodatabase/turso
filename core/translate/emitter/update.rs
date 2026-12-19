@@ -57,8 +57,8 @@ use crate::{
         affinity::Affinity,
         builder::{CursorKey, DmlColumnContext, DmlRowForm},
         insn::{
-            to_u32, CmpInsFlags, ConstraintInfo, HaltAction, IdxInsertFlags, InsertFlags, Insn,
-            RegisterOrLiteral,
+            to_u32, CmpInsFlags, ConstraintInfo, HaltAction, HaltErrorInfo, IdxInsertFlags,
+            InsertFlags, Insn, RegisterOrLiteral,
         },
         BranchOffset,
     },
@@ -699,10 +699,10 @@ fn emit_notnull_constraint_check(
         // DEFAULT (NULL), so substituting the default does not resolve the
         // violation and SQLite aborts.
         program.emit_insn(Insn::HaltIfNull {
-            constraint_info: Some(Box::new(ConstraintInfo::not_null(
+            error_info: HaltErrorInfo::constraint(ConstraintInfo::not_null(
                 table_name,
                 &table_column.name,
-            ))),
+            )),
             target_reg,
             err_code: SQLITE_CONSTRAINT_NOTNULL,
             description: description(),
@@ -2929,7 +2929,7 @@ fn emit_rowid_conflict_halt(
         compact_str::format_compact!("{table_name}.rowid")
     };
     program.emit_insn(Insn::Halt {
-        constraint_info: Some(Box::new(ConstraintInfo::primary_key(
+        error_info: HaltErrorInfo::constraint(ConstraintInfo::primary_key(
             table_name,
             target_table
                 .table
@@ -2941,7 +2941,7 @@ fn emit_rowid_conflict_halt(
                 target_table.table.columns()[idx].name.as_str()
             })],
             [target_reg],
-        ))),
+        )),
         err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
         description: raw_desc,
         on_error: HaltAction::Error(crate::error::ErrorAction::from_resolve_type(on_conflict)),
@@ -2964,7 +2964,7 @@ fn emit_unique_conflict_halt(
     emit_constraint_values_output(program, resolver, btree_table, &mut constraint_info, &[])?;
     let err_code = constraint_info.kind.sqlite_extended_result_code();
     program.emit_insn(Insn::Halt {
-        constraint_info: Some(Box::new(constraint_info)),
+        error_info: HaltErrorInfo::constraint(constraint_info),
         err_code,
         description: format_unique_violation_desc(btree_table, index),
         on_error: HaltAction::Error(crate::error::ErrorAction::from_resolve_type(on_conflict)),

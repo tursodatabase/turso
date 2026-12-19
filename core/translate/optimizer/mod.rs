@@ -4506,7 +4506,7 @@ impl Optimizable for ast::Expr {
                 panic!("Do not call is_nonnull before Qualified has been rewritten as Column")
             }
             Expr::FieldAccess { .. } => false, // struct/union field extraction can return NULL
-            Expr::Raise(..) => false,
+            Expr::Raise(..) | Expr::InvalidParameterValue(_) => false,
             Expr::Subquery(..) => false,
             Expr::Unary(_, expr) => {
                 !runs_custom_type_function(self, types) && expr.is_nonnull(properties, types)
@@ -4622,6 +4622,7 @@ impl Optimizable for ast::Expr {
             // contain Qualified nodes.
             Expr::Qualified(_, _) | Expr::FieldAccess { .. } => false,
             Expr::Raise(_, expr) => expr.as_ref().is_none_or(|expr| expr.is_constant(resolver)),
+            Expr::InvalidParameterValue(_) => true,
             Expr::Subquery(_) => false,
             Expr::Unary(_, expr) => expr.is_constant(resolver),
             Expr::Parameter(_) => true,

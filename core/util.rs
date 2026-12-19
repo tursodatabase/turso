@@ -935,6 +935,9 @@ fn exprs_match(
         (Expr::Raise(type1, message1), Expr::Raise(type2, message2)) => {
             type1 == type2 && options_match(message1, message2)
         }
+        (Expr::InvalidParameterValue(message1), Expr::InvalidParameterValue(message2)) => {
+            message1 == message2
+        }
         // The other kinds of the first expression hold no column, or only the
         // binder and the planner of a statement make them. The parser makes
         // function calls of Array and Subscript.

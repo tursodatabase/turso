@@ -352,7 +352,7 @@ fn view_sources_from_clause(
                         has_right_or_full_join,
                     )?
                 {
-                    return Err(LimboError::ParseError(format!(
+                    return Err(LimboError::UndefinedColumn(format!(
                         "cannot join using column {} - column not present in both tables",
                         name.as_str()
                     )));

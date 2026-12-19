@@ -148,7 +148,7 @@ use crate::translate::expr::expr_type::{
 use crate::translate::plan::{BitSet, ColumnMask, Plan};
 use crate::util::{column_declared_type, type_from_name, UnparsedFromSqlIndex};
 use crate::Result;
-use crate::{bail_parse_error, LimboError, Pager, SymbolTable, ValueRef, VirtualTable};
+use crate::{bail_error, bail_parse_error, LimboError, Pager, SymbolTable, ValueRef, VirtualTable};
 use bitflags::bitflags;
 use column_info::{ColumnInfo, NewColumnInfoParams};
 use core::fmt;
@@ -1218,25 +1218,25 @@ impl Sequence {
     ) -> crate::Result<Self> {
         let increment_by = increment.unwrap_or(1);
         if increment_by == 0 {
-            return Err(crate::LimboError::ParseError(
+            return Err(crate::LimboError::InvalidParameterValue(
                 "INCREMENT must not be zero".to_string(),
             ));
         }
         let min_val = min_value.unwrap_or(if increment_by > 0 { 1 } else { i64::MIN });
         let max_val = max_value.unwrap_or(if increment_by > 0 { i64::MAX } else { -1 });
         if min_val >= max_val {
-            return Err(crate::LimboError::ParseError(format!(
+            return Err(crate::LimboError::InvalidParameterValue(format!(
                 "MINVALUE ({min_val}) must be less than MAXVALUE ({max_val})"
             )));
         }
         let start_val = start.unwrap_or(if increment_by > 0 { min_val } else { max_val });
         if start_val < min_val {
-            return Err(crate::LimboError::ParseError(format!(
+            return Err(crate::LimboError::InvalidParameterValue(format!(
                 "START value ({start_val}) cannot be less than MINVALUE ({min_val})"
             )));
         }
         if start_val > max_val {
-            return Err(crate::LimboError::ParseError(format!(
+            return Err(crate::LimboError::InvalidParameterValue(format!(
                 "START value ({start_val}) cannot be greater than MAXVALUE ({max_val})"
             )));
         }
@@ -2336,7 +2336,7 @@ impl Schema {
                 .get_type_def(&column.ty_str, is_strict)
                 .is_some_and(|type_def| self.type_is_enum(type_def))
         {
-            crate::bail_parse_error!(
+            crate::bail_error!(NotSupported,
                 "column '{}' of type '{}[]' cannot be a key: the elements of an array of an enum type compare as their ids, not in the order of the enum",
                 column.name.as_str(),
                 type_key::display_name_of_key(&column.ty_str)
@@ -3035,7 +3035,7 @@ impl Schema {
 
             Ok(())
         } else {
-            Err(crate::LimboError::ParseError(format!(
+            Err(crate::LimboError::UndefinedTable(format!(
                 "no such view: {name}"
             )))
         }
@@ -3833,7 +3833,7 @@ impl Schema {
                     if unique_set.columns.len() == 1 {
                         let col_name = &unique_set.columns.first().unwrap().name;
                         let Some((_, column)) = table.get_column(col_name) else {
-                            return Err(LimboError::ParseError(format!(
+                            return Err(LimboError::UndefinedColumn(format!(
                                 "Column {col_name} not found in table {}",
                                 table.name.key()
                             )));
@@ -3872,7 +3872,7 @@ impl Schema {
                         Vec::try_with_capacity_ext(unique_set.columns.len())?;
                     for unique_column in unique_set.columns.iter() {
                         let Some((pos_in_table, _)) = table.get_column(&unique_column.name) else {
-                            return Err(crate::LimboError::ParseError(format!(
+                            return Err(crate::LimboError::UndefinedColumn(format!(
                                 "Column {} not found in table {}",
                                 unique_column.name,
                                 table.name.key()
@@ -4068,7 +4068,7 @@ impl Schema {
                     index.name =
                         Ident::internal(format!("sqlite_autoindex_{}_1", state_table.name.key()));
                     if let Err(e) = self.add_index(NamespaceId::ROOT, std::sync::Arc::new(index)) {
-                        if !e.to_string().contains("already exists") {
+                        if !matches!(e, LimboError::DuplicateTable(_)) {
                             return Err(e);
                         }
                     }
@@ -5511,18 +5511,23 @@ impl Schema {
             // Match SQLite's message shapes: indexes and tables/views live in
             // different namespaces, so a cross-namespace clash names the other
             // side ("there is already a ...") instead of "already exists".
-            let msg = match (creating, existing) {
+            return Err(match (creating, existing) {
                 (SchemaObjectType::Index, SchemaObjectType::Index) => {
-                    format!("index {name} already exists")
+                    LimboError::DuplicateTable(format!("index {name} already exists"))
                 }
-                (SchemaObjectType::Index, _) => format!("there is already a table named {name}"),
+                (SchemaObjectType::Index, _) => {
+                    LimboError::ParseError(format!("there is already a table named {name}"))
+                }
                 (_, SchemaObjectType::Index) => {
-                    format!("there is already an index named {name}")
+                    LimboError::ParseError(format!("there is already an index named {name}"))
                 }
-                (_, SchemaObjectType::Table) => format!("table {name} already exists"),
-                (_, SchemaObjectType::View) => format!("view {name} already exists"),
-            };
-            return Err(crate::LimboError::ParseError(msg));
+                (_, SchemaObjectType::Table) => {
+                    LimboError::DuplicateTable(format!("table {name} already exists"))
+                }
+                (_, SchemaObjectType::View) => {
+                    LimboError::DuplicateTable(format!("view {name} already exists"))
+                }
+            });
         }
         Ok(())
     }
@@ -9294,7 +9299,12 @@ impl Column {
     /// `verb_phrase` should describe the operation, e.g. "INSERT into" or "UPDATE".
     pub fn ensure_not_generated(&self, verb_phrase: &str, col_name: &str) -> Result<()> {
         if !matches!(self.generated_type, GeneratedType::NotGenerated) {
-            bail_parse_error!("cannot {} generated column \"{}\"", verb_phrase, col_name);
+            bail_error!(
+                GeneratedColumnWrite,
+                "cannot {} generated column \"{}\"",
+                verb_phrase,
+                col_name
+            );
         }
         Ok(())
     }
@@ -9302,7 +9312,8 @@ impl Column {
     /// Returns an error if this is a `GENERATED ALWAYS AS IDENTITY` column.
     pub(crate) fn ensure_insert_value_allowed(&self) -> Result<()> {
         if self.identity == Some(ast::IdentityKind::Always) {
-            bail_parse_error!(
+            bail_error!(
+                GeneratedColumnWrite,
                 "cannot insert a non-DEFAULT value into column \"{}\"",
                 self.name.as_str()
             );
@@ -9318,7 +9329,11 @@ impl Column {
     ) -> Result<()> {
         if self.identity == Some(ast::IdentityKind::Always) && !matches!(value, ast::Expr::Default)
         {
-            bail_parse_error!("column \"{}\" can only be updated to DEFAULT", col_name);
+            bail_error!(
+                GeneratedColumnWrite,
+                "column \"{}\" can only be updated to DEFAULT",
+                col_name
+            );
         }
         Ok(())
     }
@@ -10028,7 +10043,7 @@ impl Index {
         let mut primary_keys = Vec::try_with_capacity_ext(column_count)?;
         for (i, (col_name, order)) in table.primary_key_columns.iter().enumerate() {
             let Some((pos_in_table, _)) = table.get_column(col_name) else {
-                return Err(crate::LimboError::ParseError(format!(
+                return Err(crate::LimboError::UndefinedColumn(format!(
                     "Column {} not found in table {}",
                     col_name,
                     table.name.key()
@@ -10091,7 +10106,7 @@ impl Index {
                 .enumerate()
                 .find(|(pos_in_table, _)| pos == pos_in_table)
             else {
-                return Err(crate::LimboError::ParseError(format!(
+                return Err(crate::LimboError::UndefinedColumn(format!(
                     "Unique constraint column not found in table {}",
                     table.name.key()
                 )));

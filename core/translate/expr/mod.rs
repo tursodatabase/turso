@@ -32,7 +32,7 @@ use crate::vdbe::affinity::Affinity;
 use crate::vdbe::builder::{CursorKey, DmlColumnContext, DmlRowForm, SelfTableContext};
 use crate::vdbe::{
     builder::ProgramBuilder,
-    insn::{CmpInsFlags, ConstraintInfo, InsertFlags, Insn},
+    insn::{CmpInsFlags, ConstraintInfo, HaltErrorInfo, InsertFlags, Insn},
     BranchOffset, CursorID,
 };
 use crate::{LimboError, Numeric, Result, Value};

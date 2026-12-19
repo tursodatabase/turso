@@ -58,7 +58,7 @@ use crate::vdbe::builder::CursorType;
 use crate::vdbe::insn::{
     to_u32, {CmpInsFlags, Cookie, InsertFlags, Insn, RegisterOrLiteral, TypeText},
 };
-use crate::{bail_parse_error, turso_assert, turso_assert_eq, Result};
+use crate::{bail_error, bail_parse_error, turso_assert, turso_assert_eq, Result};
 use crate::{Connection, Value, MAIN_DB_ID};
 
 use crate::ast;
@@ -76,6 +76,7 @@ pub(super) fn validate_default_expr(expr: &ast::Expr, col: &ColumnDefinition) ->
             | ast::Expr::DoublyQualified(_, _, _)
             | ast::Expr::Parameter(_)
             | ast::Expr::Raise(_, _)
+            | ast::Expr::InvalidParameterValue(_)
             | ast::Expr::Exists(_)
             | ast::Expr::InSelect { .. }
             | ast::Expr::InTable { .. }
@@ -358,7 +359,7 @@ fn resolve_func_return_type(
     resolver: &CatalogContext,
 ) -> Result<CheckExprType> {
     if func.is_aggregate() {
-        bail_parse_error!("misuse of aggregate function {}()", name);
+        bail_error!(MisusedAggregate, "misuse of aggregate function {}()", name);
     }
     let type_of = |arg: &ast::Expr| resolve_check_expr_type(arg, columns, resolver);
     // A call with the wrong number of arguments is reported when it is translated.
@@ -643,6 +644,7 @@ fn validate_check_types_in_expr(
         | ast::Expr::Default
         | ast::Expr::FunctionCallStar { .. }
         | ast::Expr::Raise(_, _)
+        | ast::Expr::InvalidParameterValue(_)
         | ast::Expr::Exists(_)
         | ast::Expr::Subquery(_)
         | ast::Expr::SubqueryResult { .. } => {}
@@ -712,7 +714,11 @@ fn validate(
                     col_i.col_name.as_str(),
                     j.col_name.as_str(),
                 ) {
-                    bail_parse_error!("duplicate column name: {}", j.col_name.as_str());
+                    bail_error!(
+                        DuplicateColumn,
+                        "duplicate column name: {}",
+                        j.col_name.as_str()
+                    );
                 }
             }
         }
@@ -2083,10 +2089,10 @@ pub(super) fn table_name_is_taken(
             let token = crate::util::identifier_token_for_error(&tbl_name.name);
             match object_type {
                 SchemaObjectType::Table => {
-                    bail_parse_error!("table {} already exists", token)
+                    bail_error!(DuplicateTable, "table {} already exists", token)
                 }
                 SchemaObjectType::View => {
-                    bail_parse_error!("view {} already exists", token)
+                    bail_error!(DuplicateTable, "view {} already exists", token)
                 }
                 SchemaObjectType::Index => {
                     bail_parse_error!("there is already an index named {}", tbl_name.name.as_str())
@@ -2148,7 +2154,7 @@ pub(super) fn translate_create_schema(
         .namespace_database_id(&normalized_name)
         .is_some()
     {
-        bail_parse_error!("schema {normalized_name} already exists");
+        bail_error!(DuplicateSchema, "schema {normalized_name} already exists");
     }
     let schema_version = program.begin_write_on_database(MAIN_DB_ID, resolver)?;
 
@@ -2241,7 +2247,11 @@ fn collect_autoindexes(
         }
         let col_name = &us.columns.first().unwrap().name;
         let Some((_pos, col)) = table.get_column(col_name) else {
-            bail_parse_error!("Column {col_name} not found in table {}", table.name.key());
+            bail_error!(
+                UndefinedColumn,
+                "Column {col_name} not found in table {}",
+                table.name.key()
+            );
         };
 
         let needs_index = if us.is_primary_key {
@@ -2275,7 +2285,11 @@ fn collect_autoindexes(
 fn check_key_columns_exist(table: &BTreeTable, name: &str) -> Result<()> {
     for column in table.unique_sets.iter().flat_map(|set| &set.columns) {
         if table.get_column(&column.name).is_none() {
-            bail_parse_error!("Column {} not found in table {name}", column.name);
+            bail_error!(
+                UndefinedColumn,
+                "Column {} not found in table {name}",
+                column.name
+            );
         }
     }
     Ok(())
@@ -2361,7 +2375,8 @@ pub(super) fn translate_create_virtual_table(
         if *if_not_exists {
             return Ok(());
         }
-        bail_parse_error!(
+        bail_error!(
+            DuplicateTable,
             "table {} already exists",
             crate::util::identifier_token_for_error(&tbl_name.name)
         );
@@ -2477,7 +2492,8 @@ pub(super) fn translate_drop_table(
         if if_exists {
             return Ok(());
         }
-        bail_parse_error!(
+        bail_error!(
+            UndefinedTable,
             "no such table: {}",
             crate::util::table_name_for_error(&tbl_name)
         );
@@ -2492,7 +2508,8 @@ pub(super) fn translate_drop_table(
         if if_exists {
             return Ok(());
         }
-        bail_parse_error!(
+        bail_error!(
+            UndefinedTable,
             "no such table: {}",
             crate::util::table_name_for_error(&tbl_name)
         );
@@ -3282,7 +3299,7 @@ pub(super) fn relation_name_is_taken(
     if if_not_exists {
         return Ok(true);
     }
-    bail_parse_error!("relation \"{name}\" already exists")
+    bail_error!(DuplicateTable, "relation \"{name}\" already exists")
 }
 
 pub(super) fn translate_create_type(
@@ -3314,7 +3331,7 @@ pub(super) fn translate_create_type(
         if if_not_exists {
             return Ok(());
         }
-        bail_parse_error!("type {shown} already exists");
+        bail_error!(DuplicateObject, "type {shown} already exists");
     }
     check_name_not_cast_to("type", &normalized_name, resolver)?;
 
@@ -3572,7 +3589,7 @@ pub(super) fn translate_create_domain(
         if if_not_exists {
             return Ok(());
         }
-        bail_parse_error!("type {shown} already exists");
+        bail_error!(DuplicateObject, "type {shown} already exists");
     }
     check_name_not_cast_to("domain", &normalized_name, resolver)?;
 
@@ -3725,13 +3742,16 @@ pub(super) fn translate_alter_type(
     let normalized_name = normalize_ident(resolver.schema().ident_rules(), type_name);
     let shown = display_name_of_key(&normalized_name);
     let Some(type_def) = resolver.schema().get_type_def_unchecked(&normalized_name) else {
-        bail_parse_error!("no such type: {shown}");
+        return Err(LimboError::UndefinedObject {
+            kind: "type",
+            name: shown,
+        });
     };
     if type_def.is_builtin {
-        bail_parse_error!("cannot alter built-in type: {shown}");
+        bail_error!(WrongObjectKind, "cannot alter built-in type: {shown}");
     }
     let (Some(values), Some(identity)) = (type_def.enum_values(), type_def.enum_identity()) else {
-        bail_parse_error!("type {shown} is not an enum");
+        bail_error!(WrongObjectKind, "type {shown} is not an enum");
     };
     if let ast::AlterTypeBody::RenameValue { from, .. } = body {
         let registry_key = type_registry_key(&normalized_name);
@@ -3743,7 +3763,8 @@ pub(super) fn translate_alter_type(
                 from,
             )
         })? {
-            bail_parse_error!(
+            bail_error!(
+                NotSupported,
                 "cannot rename value '{from}' of type {shown}: {owner} depends on it"
             );
         }
@@ -3840,7 +3861,7 @@ pub(super) fn translate_drop_type(
 
     // Check if built-in type
     if type_def.is_builtin {
-        bail_parse_error!("cannot drop built-in type: {shown}");
+        bail_error!(UsedByOtherObject, "cannot drop built-in type: {shown}");
     }
 
     // Check if anything in any database uses this type
@@ -3853,7 +3874,10 @@ pub(super) fn translate_drop_type(
             None,
         )
     })? {
-        bail_parse_error!("cannot drop type {shown}: used by {type_use}");
+        bail_error!(
+            UsedByOtherObject,
+            "cannot drop type {shown}: used by {type_use}"
+        );
     }
 
     // Check if any other type/domain depends on this type
@@ -3861,7 +3885,10 @@ pub(super) fn translate_drop_type(
         find_type_using(schema, &registry_key, None)
     })? {
         let name = display_name_of_key(&name);
-        bail_parse_error!("cannot drop type {shown}: type {name} depends on it");
+        bail_error!(
+            UsedByOtherObject,
+            "cannot drop type {shown}: type {name} depends on it"
+        );
     }
 
     let cmd_context = CmdContext::new(connection, resolver, MAIN_DB_ID);

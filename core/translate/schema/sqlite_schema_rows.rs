@@ -27,7 +27,7 @@ use crate::translate::ProgramBuilder;
 use crate::util::{renamed_automatic_index_name, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX};
 use crate::vdbe::builder::CursorType;
 use crate::vdbe::insn::{
-    to_u32, CmpInsFlags, ConstraintInfo, Cookie, IdxInsertFlags, InsertFlags, Insn,
+    to_u32, CmpInsFlags, ConstraintInfo, Cookie, HaltErrorInfo, IdxInsertFlags, InsertFlags, Insn,
     RegisterOrLiteral, TypeText,
 };
 use crate::{turso_assert, CaptureDataChangesExt, Result, MAIN_DB_ID};
@@ -1126,7 +1126,7 @@ fn emit_create_type_row(
         program.emit_insn(Insn::Halt {
             err_code: constraint_info.kind.sqlite_extended_result_code(),
             description: format_unique_violation_desc(&types_table, index),
-            constraint_info: Some(Box::new(constraint_info)),
+            error_info: HaltErrorInfo::constraint(constraint_info),
             on_error: crate::vdbe::insn::HaltAction::ABORT,
             description_reg: None,
         });
@@ -1176,7 +1176,10 @@ fn emit_delete_type_row(
     let schema = ctx.resolver.schema();
     let types_table = schema
         .get_btree_table(NamespaceId::ROOT, TURSO_TYPES_TABLE_NAME)
-        .ok_or_else(|| crate::LimboError::ParseError(format!("no such type: {}", ty.name)))?;
+        .ok_or_else(|| crate::LimboError::UndefinedObject {
+            kind: "type",
+            name: ty.name.to_string(),
+        })?;
     let types_cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(types_table.clone()));
     program.emit_insn(Insn::OpenWrite {
         cursor_id: types_cursor_id,

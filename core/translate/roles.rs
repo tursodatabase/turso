@@ -30,8 +30,7 @@ use crate::translate::plan::{ColumnUsedMask, NonFromClauseSubquery, SubqueryStat
 use crate::translate::row_security::translate_access_statement;
 use crate::vdbe::builder::ProgramBuilder;
 use crate::{
-    bail_parse_error, AccessStatement, GrantedPrivilege, LimboError, RelationName, Result,
-    MAIN_DB_ID,
+    bail_error, AccessStatement, GrantedPrivilege, LimboError, RelationName, Result, MAIN_DB_ID,
 };
 
 const MAIN_SCHEMA_NAME: &str = "main";
@@ -1094,16 +1093,17 @@ pub(super) fn translate_grant(
         let Some((namespace, kind)) =
             crate::translate::alter::owned_relation(resolver, qualified_name, &normalized_name)
         else {
-            bail_parse_error!(
+            bail_error!(
+                UndefinedTable,
                 "relation \"{}\" does not exist",
                 crate::util::table_name_for_error(qualified_name)
             );
         };
         if kind == ast::RelationKind::Index {
-            bail_parse_error!("\"{normalized_name}\" is an index");
+            bail_error!(WrongObjectKind, "\"{normalized_name}\" is an index");
         }
         if *on_sequences && kind != ast::RelationKind::Sequence {
-            bail_parse_error!("\"{normalized_name}\" is not a sequence");
+            bail_error!(WrongObjectKind, "\"{normalized_name}\" is not a sequence");
         }
         // Only the main database has dialect schema state to store the
         // privileges in; a temp table has none, and nothing to store.

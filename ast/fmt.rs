@@ -1240,6 +1240,16 @@ impl WriteSql for Expr {
                 }
                 s.punct(")")
             }
+            // The closest SQL text. The parser makes a RAISE from it.
+            Self::InvalidParameterValue(message) => {
+                s.keyword("RAISE")?;
+                s.punct("(")?;
+                ResolveType::Abort.write_sql(s, context)?;
+                s.punct(",")?;
+                Literal::String(format!("'{}'", message.replace('\'', "''")))
+                    .write_sql(s, context)?;
+                s.punct(")")
+            }
             Self::RowId { .. } => Ok(()),
             Self::Subquery(query) => {
                 s.punct("(")?;

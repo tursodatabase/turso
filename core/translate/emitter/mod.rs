@@ -47,7 +47,8 @@ use crate::vdbe::{
         CursorKey, CursorType, DmlColumnContext, DmlRowForm, ProgramBuilder, SelfTableContext,
     },
     insn::{
-        to_u32, CmpInsFlags, ConstraintInfo, DeferredFkCounter, FkCounterKind, InsertFlags, Insn,
+        to_u32, CmpInsFlags, ConstraintInfo, DeferredFkCounter, FkCounterKind, HaltErrorInfo,
+        InsertFlags, Insn,
     },
     BranchOffset, CursorID,
 };
@@ -1423,10 +1424,10 @@ pub(super) fn prepare_cdc_if_necessary(
         }
     }
     let Some(turso_cdc_table) = schema.get_table(NamespaceId::ROOT, cdc_table) else {
-        crate::bail_parse_error!("no such table: {}", cdc_table);
+        crate::bail_error!(UndefinedTable, "no such table: {}", cdc_table);
     };
     let Some(cdc_btree) = turso_cdc_table.btree() else {
-        crate::bail_parse_error!("no such table: {}", cdc_table);
+        crate::bail_error!(UndefinedTable, "no such table: {}", cdc_table);
     };
     // A change to a table of an attached database writes its CDC row to the
     // main database too, so the statement needs a write transaction there. A
@@ -2507,7 +2508,7 @@ fn emit_check_constraint_bytecode(
                     }
                 }
                 program.emit_insn(Insn::Halt {
-                    constraint_info: Some(Box::new(constraint_info)),
+                    error_info: HaltErrorInfo::constraint(constraint_info),
                     err_code: SQLITE_CONSTRAINT_CHECK,
                     description: constraint_name.into(),
                     on_error: crate::vdbe::insn::HaltAction::Error(

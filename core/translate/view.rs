@@ -22,7 +22,7 @@ use crate::util::{
 };
 use crate::vdbe::builder::ProgramBuilder;
 use crate::vdbe::insn::{CmpInsFlags, Cookie, Insn, RegisterOrLiteral};
-use crate::{bail_parse_error, Connection, Result};
+use crate::{bail_error, bail_parse_error, Connection, Result};
 
 fn validate_materialized(
     connection: &Arc<crate::Connection>,
@@ -58,7 +58,7 @@ fn validate_materialized(
         s.materialized_view_exists(namespace.id, normalized_view_name)
             || s.is_broken_view(namespace.id, normalized_view_name)
     }) {
-        return Err(crate::LimboError::ParseError(format!(
+        return Err(crate::LimboError::DuplicateTable(format!(
             "View {normalized_view_name} already exists"
         )));
     }
@@ -75,7 +75,10 @@ pub(super) fn translate_create_materialized_view(
     program: &mut ProgramBuilder,
 ) -> Result<()> {
     if connection.mvcc_enabled() {
-        bail_parse_error!("Materialized views are not supported in MVCC mode");
+        bail_error!(
+            NotSupported,
+            "Materialized views are not supported in MVCC mode"
+        );
     }
     let namespace = resolver.resolve_namespace_for_create(view_name)?;
     let database_id = namespace.database_id;
@@ -335,7 +338,7 @@ fn validate_create_view(
             || s.materialized_view_exists(namespace.id, normalized_view_name)
             || s.is_broken_view(namespace.id, normalized_view_name)
     }) {
-        return Err(crate::LimboError::ParseError(format!(
+        return Err(crate::LimboError::DuplicateTable(format!(
             "view {} already exists",
             crate::util::identifier_token_for_error(view_name)
         )));
@@ -411,7 +414,7 @@ pub(super) fn translate_create_view(
         // SQLite echoes the new view's name token as written, except when the
         // name clashes with an index, which gets its own message shape.
         let token = crate::util::identifier_token_for_error(&view_name.name);
-        return Err(crate::LimboError::ParseError(match object_type {
+        return Err(crate::LimboError::DuplicateTable(match object_type {
             SchemaObjectType::Table => format!("table {token} already exists"),
             SchemaObjectType::View => format!("view {token} already exists"),
             SchemaObjectType::Index => format!(
@@ -511,7 +514,7 @@ pub(super) fn translate_drop_view(
         if if_exists {
             return Ok(());
         }
-        return Err(crate::LimboError::ParseError(format!(
+        return Err(crate::LimboError::UndefinedTable(format!(
             "no such view: {normalized_view_name}"
         )));
     };
@@ -533,7 +536,7 @@ pub(super) fn translate_drop_view(
     let view_exists = is_regular_view || is_materialized_view || is_broken_view;
 
     if !view_exists && !if_exists {
-        return Err(crate::LimboError::ParseError(format!(
+        return Err(crate::LimboError::UndefinedTable(format!(
             "no such view: {normalized_view_name}"
         )));
     }
