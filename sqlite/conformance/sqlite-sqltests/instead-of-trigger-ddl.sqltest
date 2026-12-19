@@ -425,6 +425,56 @@ expect error {
     ^error in trigger z after rename: no such column: new\.b$
 }
 
+# A TEMP view reads the tables of main, so the check reads the INSTEAD OF
+# triggers of the TEMP views too. A name in a TEMP view finds an object of
+# temp before an object of main (sqlite3LocateTable).
+test drop-column-that-instead-of-trigger-reads-through-temp-view {
+    CREATE TABLE t(a, b, c);
+    CREATE TEMP VIEW v AS SELECT * FROM t;
+    CREATE TRIGGER z INSTEAD OF INSERT ON v BEGIN INSERT INTO t(a) VALUES(new.c); END;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    ^error in trigger z after drop column: no such column: new\.c$
+}
+
+test drop-column-that-instead-of-trigger-reads-through-temp-view-of-main-view {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW mv AS SELECT * FROM t;
+    CREATE TEMP VIEW v AS SELECT * FROM mv;
+    CREATE TRIGGER z INSTEAD OF INSERT ON v BEGIN INSERT INTO t(a) VALUES(new.c); END;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    ^error in trigger z after drop column: no such column: new\.c$
+}
+
+test rename-column-that-instead-of-trigger-reads-through-temp-view {
+    CREATE TABLE t(a, b);
+    CREATE TEMP VIEW v AS SELECT * FROM t;
+    CREATE TRIGGER z INSTEAD OF INSERT ON v BEGIN INSERT INTO t(a) VALUES(new.b); END;
+    ALTER TABLE t RENAME COLUMN b TO bb;
+}
+expect error {
+    ^error in trigger z after rename: no such column: new\.b$
+}
+
+test drop-column-of-main-table-under-temp-view-of-temp-table {
+    CREATE TABLE t(a, b, c);
+    CREATE TEMP TABLE t(p, q);
+    CREATE TEMP VIEW v AS SELECT * FROM t;
+    CREATE TRIGGER z INSTEAD OF INSERT ON v BEGIN SELECT new.q; END;
+    ALTER TABLE main.t DROP COLUMN c;
+    ALTER TABLE main.t RENAME COLUMN b TO q;
+    SELECT name FROM main.sqlite_schema WHERE type = 'table';
+    SELECT name FROM pragma_table_info('v');
+}
+expect {
+    t
+    p
+    q
+}
+
 # A FROM item named new or old hides the row of that name in its query and
 # in the subqueries of the query, when the item has the column. SQLite looks
 # for a qualifier in the FROM clauses before NEW and OLD.

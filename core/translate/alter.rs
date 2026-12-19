@@ -3554,16 +3554,23 @@ fn rewrite_trigger_sql_for_column_rename(
 /// "error in trigger tr after rename: no such column: new.a" for a trigger
 /// that the change makes wrong.
 ///
-/// The check reads the views of the database of the table. A view can read
-/// the table through other views, and a view over `*` reads all of its
-/// columns.
+/// The check reads the views of the database of the table, and the TEMP
+/// views. A view can read the table through other views, and a view over
+/// `*` reads all of its columns.
 fn check_view_triggers_after_alter(
     check: &ViewTriggerCheck,
     namespace: NamespaceRef,
     table_after: BTreeTable,
 ) -> Result<()> {
+    let temp = NamespaceRef::root_of(crate::TEMP_DB_ID);
     let views_with_triggers = check.views_with_triggers(namespace);
-    if views_with_triggers.is_empty() {
+    let temp_views_with_triggers =
+        if namespace.database_id != crate::TEMP_DB_ID && check.resolver.has_temp_database() {
+            check.views_with_triggers(temp)
+        } else {
+            Vec::new()
+        };
+    if views_with_triggers.is_empty() && temp_views_with_triggers.is_empty() {
         return Ok(());
     }
     // The schema of the database before and after the change, where each
@@ -3590,7 +3597,39 @@ fn check_view_triggers_after_alter(
         &views_with_triggers,
         &schema_before,
         &schema_after,
-    )
+    )?;
+    if temp_views_with_triggers.is_empty() {
+        return Ok(());
+    }
+    // A name without a database in a TEMP view finds an object of temp
+    // first, then one of main, then one of an attached database
+    // (sqlite3LocateTable). So the TEMP views read copies of the schemas of
+    // the database of the table with the objects of main and temp over them.
+    let mut temp_before = crate::alloc::TryClone::try_clone(&schema_before)?;
+    let mut temp_after = crate::alloc::TryClone::try_clone(&schema_after)?;
+    let databases_over: &[usize] = if namespace.database_id == crate::MAIN_DB_ID {
+        &[crate::TEMP_DB_ID]
+    } else {
+        &[crate::MAIN_DB_ID, crate::TEMP_DB_ID]
+    };
+    for database_id in databases_over {
+        check
+            .resolver
+            .with_schema(*database_id, |schema| -> Result<()> {
+                temp_before.put_relations_of(schema)?;
+                temp_after.put_relations_of(schema)
+            })?;
+    }
+    check.set_rewritten_views(&mut temp_after, temp);
+    let names: Vec<String> = check.resolver.with_schema(crate::TEMP_DB_ID, |schema| {
+        schema
+            .views(NamespaceId::ROOT)
+            .map(|(name, _)| name.to_string())
+            .collect()
+    });
+    set_view_columns(&mut temp_before, NamespaceId::ROOT, &names)?;
+    set_view_columns(&mut temp_after, NamespaceId::ROOT, &names)?;
+    check.triggers_of_views(temp, &temp_views_with_triggers, &temp_before, &temp_after)
 }
 
 /// What [check_view_triggers_after_alter] reads of an ALTER TABLE, besides
