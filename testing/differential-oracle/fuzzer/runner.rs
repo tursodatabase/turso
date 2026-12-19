@@ -249,7 +249,7 @@ impl Default for SimConfig {
 pub struct SimStats {
     /// Number of statements executed.
     pub statements_executed: usize,
-    /// Number of statements skipped because EXPLAIN failed in at least one engine.
+    /// Number of statements skipped because they failed to prepare in at least one engine.
     pub(crate) statements_skipped: usize,
     /// Number of oracle warnings (e.g., LIMIT without ORDER BY mismatches).
     pub warnings: usize,

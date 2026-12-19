@@ -34,7 +34,8 @@ pub enum OracleResult {
     Pass,
     /// The oracle passed after comparing distinct forced and disabled plans.
     PassWithUnnestingInvariant,
-    /// EXPLAIN failed in at least one engine, so neither engine ran the statement.
+    /// The statement failed to prepare in at least one engine, so neither
+    /// engine ran it.
     Skipped(String),
     /// The oracle check passed but with a warning (e.g., LIMIT without ORDER BY).
     Warning(String),
@@ -275,7 +276,7 @@ fn format_skipped_statement(
     let turso_error = turso_error.map(error_prefix);
     let sqlite_error = sqlite_error.map(error_prefix);
     format!(
-        "Statement skipped because EXPLAIN failed: sql_hash={:016x} Turso error={turso_error:?} SQLite error={sqlite_error:?}\n  SQL: {}",
+        "Statement skipped because prepare failed: sql_hash={:016x} Turso error={turso_error:?} SQLite error={sqlite_error:?}\n  SQL: {}",
         sql_hash(&stmt.sql),
         short_sql(&stmt.sql, 240),
     )
@@ -640,18 +641,20 @@ fn check_differential_inner(
     // Generated SQL can contain an error in a branch that never runs. SQLite
     // may remove that branch before checking it, while Turso may reject it.
     // If the accepted statement writes data, running it in only one database
-    // would spoil every comparison that follows. EXPLAIN asks Turso to
-    // prepare the statement without changing data, and SQLite prepares it
-    // without running it: a run of EXPLAIN of an INSERT, UPDATE or DELETE
-    // sets changes() to 0 in SQLite, which would differ from Turso when the
-    // statement is skipped. Run it only if both agree that it can run.
-    let explain_sql = format!("EXPLAIN {}", stmt.sql);
-    let turso_explain = DifferentialOracle::execute_turso(turso_conn, &explain_sql);
-    let sqlite_explain = match sqlite_conn.prepare(&stmt.sql) {
+    // would spoil every comparison that follows. Both engines prepare the
+    // statement without running it, the same way: a run of EXPLAIN of an
+    // INSERT, UPDATE or DELETE sets changes() to 0 in SQLite, which would
+    // differ from Turso when the statement is skipped. Run it only if both
+    // agree that it can run.
+    let turso_prepare = match turso_conn.prepare(&stmt.sql) {
         Ok(_) => QueryResult::Ok,
         Err(error) => QueryResult::Error(error.to_string()),
     };
-    match (&turso_explain, &sqlite_explain) {
+    let sqlite_prepare = match sqlite_conn.prepare(&stmt.sql) {
+        Ok(_) => QueryResult::Ok,
+        Err(error) => QueryResult::Error(error.to_string()),
+    };
+    match (&turso_prepare, &sqlite_prepare) {
         (QueryResult::Error(turso_error), QueryResult::Error(sqlite_error)) => {
             if let Some(mismatch) = stmt
                 .prepare_agreement
@@ -2789,7 +2792,7 @@ mod tests {
         );
         match result {
             OracleResult::Skipped(reason) => {
-                assert!(reason.contains("Statement skipped because EXPLAIN failed"));
+                assert!(reason.contains("Statement skipped because prepare failed"));
                 assert!(reason.contains("Turso error=Some"));
                 assert!(reason.contains("SQLite error=None"));
             }
