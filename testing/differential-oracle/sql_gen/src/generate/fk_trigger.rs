@@ -221,15 +221,7 @@ fn insert_parent<C: Capabilities>(
         .iter()
         .map(|child_column| row_value(ctx, "NEW", child_column))
         .collect();
-    for column in &link.parent.columns {
-        let required = (!column.nullable || column.primary_key) && column.default.is_none();
-        if required && !columns.contains(&column.name) {
-            let lit = generate_column_value(generator, ctx, link.parent, column);
-            let lit = with_rowid_value(ctx, generator.policy(), link.parent, column, lit);
-            columns.push(column.name.clone());
-            row.push(Expr::literal(ctx, lit));
-        }
-    }
+    add_required_column_values(generator, ctx, link.parent, &mut columns, &mut row, false);
     let conflicts = [
         None,
         Some(ConflictClause::Ignore),
@@ -249,6 +241,34 @@ fn insert_parent<C: Capabilities>(
         upsert: None,
         select: None,
         returning: None,
+    }
+}
+
+/// Give a value to each column of `table` that needs one and is not in
+/// `columns`: a NOT NULL column without a default, and a primary key. With
+/// `engine_chooses_rowid`, the rowid gets no value, so that the engine
+/// chooses it. A rowid that gets a value never gets NULL while the policy
+/// avoids [`KnownGap::MvccAssignsOtherRowids`] (see [`with_rowid_value`]).
+///
+/// [`KnownGap::MvccAssignsOtherRowids`]: crate::known_gap::KnownGap::MvccAssignsOtherRowids
+pub(super) fn add_required_column_values<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+    table: &Table,
+    columns: &mut Vec<String>,
+    row: &mut Vec<Expr>,
+    engine_chooses_rowid: bool,
+) {
+    let rowid = table.rowid_alias().map(|column| column.name.as_str());
+    for column in &table.columns {
+        let required = (!column.nullable || column.primary_key) && column.default.is_none();
+        let engine_rowid = engine_chooses_rowid && rowid == Some(column.name.as_str());
+        if required && !engine_rowid && !columns.contains(&column.name) {
+            let lit = generate_column_value(generator, ctx, table, column);
+            let lit = with_rowid_value(ctx, generator.policy(), table, column, lit);
+            columns.push(column.name.clone());
+            row.push(Expr::literal(ctx, lit));
+        }
     }
 }
 

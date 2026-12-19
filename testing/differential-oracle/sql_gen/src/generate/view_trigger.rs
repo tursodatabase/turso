@@ -18,7 +18,7 @@ use crate::ast::{
 };
 use crate::capabilities::Capabilities;
 use crate::context::Context;
-use crate::generate::fk_trigger::row_value;
+use crate::generate::fk_trigger::{add_required_column_values, row_value};
 use crate::generate::foreign_key::generate_column_value;
 use crate::generate::literal::{generate_integer, generate_literal};
 use crate::generate::stmt::avoids_second_temp_trigger;
@@ -834,21 +834,7 @@ pub(super) fn add_required_values<C: Capabilities>(
     columns: &mut Vec<String>,
     row: &mut Vec<Expr>,
 ) {
-    let rowid = table.columns.iter().filter(|c| c.primary_key).count() == 1
-        && table
-            .columns
-            .iter()
-            .any(|c| c.primary_key && c.data_type == DataType::Integer);
-    for column in &table.columns {
-        let required = (!column.nullable || column.primary_key)
-            && column.default.is_none()
-            && !(column.primary_key && rowid);
-        if required && !columns.contains(&column.name) {
-            let lit = generate_column_value(generator, ctx, table, column);
-            columns.push(column.name.clone());
-            row.push(Expr::literal(ctx, lit));
-        }
-    }
+    add_required_column_values(generator, ctx, table, columns, row, true);
     give_the_rowid_a_value(generator, ctx, table, columns, row);
 }
 
