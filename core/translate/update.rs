@@ -356,6 +356,7 @@ pub(super) fn bind_update(
                 &returning.subqueries,
             )?)?;
         }
+        roles::bind_stored_expressions_as_caller(resolver, namespace, &table)?;
         roles::require_write_privileges(
             resolver,
             namespace,

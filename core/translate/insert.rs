@@ -287,6 +287,7 @@ pub(super) fn bind_insert_statement(
         crate::bail_parse_error!("unsafe use of virtual table \"{}\"", tbl_name.name.as_str());
     }
     validate(table_name.as_str(), resolver, &table, namespace, connection)?;
+    roles::bind_stored_expressions_as_caller(resolver, namespace, &table)?;
     let lowercase_name = table.legacy_name_ref();
     roles::require_write_privileges(
         resolver,
