@@ -90,7 +90,7 @@ pub(crate) use vector::{int2vector_value, oidvector_value, vector_text};
 
 /// Whether `byte` is white space as C's `isspace` says in the C locale.
 /// PostgreSQL's FLOAT8_FITS_IN_INT64: whether `value` converts to an `i64`.
-pub(crate) fn fits_in_i64(value: f64) -> bool {
+fn fits_in_i64(value: f64) -> bool {
     value >= i64::MIN as f64 && value < -(i64::MIN as f64)
 }
 
@@ -141,7 +141,7 @@ pub(crate) struct BuiltInType {
     /// The type that the frontend registers in the schema, in place of the
     /// type that core registers under the same name. A pseudo-type is
     /// registered too, and says so with `Type::is_pseudo`.
-    pub(crate) support: &'static dyn RegisteredType,
+    support: &'static dyn RegisteredType,
     pub(crate) information_schema: InformationSchemaFacts,
 }
 
@@ -200,7 +200,7 @@ fn type_param(name: &str, ty: &str) -> turso_core::ast::TypeParam {
 
 /// A type that the frontend registers. It says how PostgreSQL prints its
 /// name, because it is the one place that knows the type.
-pub(crate) trait RegisteredType: Type {
+trait RegisteredType: Type {
     fn format_name(&self) -> FormatName;
 
     /// The type modifier that the modifiers written after the name of the type
@@ -216,7 +216,7 @@ pub(crate) trait RegisteredType: Type {
 
 /// The size in bytes of the header of a value (`VARHDRSZ`), which the type
 /// modifier of a string type adds to its length.
-pub(crate) const VARHDRSZ: i64 = 4;
+const VARHDRSZ: i64 = 4;
 
 /// The longest value of a string type (`MaxAttrSize`), which limits the length
 /// that `varchar(n)` and `char(n)` take.
@@ -224,7 +224,7 @@ const MAX_STRING_LENGTH: i64 = 10_485_760;
 
 /// The type modifier of a string type, as `anychar_typmodin` makes it, where
 /// `type_name` is the name PostgreSQL gives in its error.
-pub(crate) fn string_length_modifier(
+fn string_length_modifier(
     type_name: &str,
     modifiers: &[i64],
 ) -> Result<Option<i64>, InvalidModifier> {
@@ -247,7 +247,7 @@ pub(crate) fn string_length_modifier(
 /// The message of the error that a `typmodin` function gives for modifiers
 /// that its type does not allow, with SQLSTATE 22023.
 #[derive(Debug)]
-pub(crate) struct InvalidModifier(pub(crate) String);
+pub(crate) struct InvalidModifier(String);
 
 impl From<InvalidModifier> for LimboError {
     fn from(error: InvalidModifier) -> Self {
@@ -496,10 +496,7 @@ pub(crate) fn lookup_type_name(conn: &Arc<Connection>, text: &str) -> Result<Nam
 
 /// The type that a name already read from a statement stands for, found as
 /// `lookup_type_name` finds the type of a name written as text.
-pub(crate) fn lookup_written_type_name(
-    conn: &Arc<Connection>,
-    written: WrittenTypeName,
-) -> Result<NamedType> {
+fn lookup_written_type_name(conn: &Arc<Connection>, written: WrittenTypeName) -> Result<NamedType> {
     let written_name = written.qualified_name();
     let Some((kind, array_dimensions)) = lookup_type(conn, &written) else {
         let schema = written.schema.as_deref();
@@ -537,7 +534,7 @@ pub(crate) fn lookup_written_type_name(
 /// `typmodin` of the pg_type row `oid` in PostgreSQL 18: the name of the
 /// function that reads the modifiers written after the name of the type, such
 /// as the 10 of `varchar(10)`. None for a type that takes no modifier.
-pub(crate) fn type_modifier_input(oid: i64) -> Option<&'static str> {
+fn type_modifier_input(oid: i64) -> Option<&'static str> {
     let row = turso_pg_catalog::PgType::by_oid(u32::try_from(oid).ok()?)?;
     turso_pg_catalog::PgProc::by_oid(row.typmodin).map(|function| function.proname)
 }

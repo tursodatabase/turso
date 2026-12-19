@@ -90,7 +90,7 @@ pub enum TypingMode {
 }
 
 impl PostgresDialect {
-    pub fn with_typing(typing: TypingMode) -> Self {
+    pub(crate) fn with_typing(typing: TypingMode) -> Self {
         PostgresDialect {
             typing: PostgresTyping {
                 mode: typing,
@@ -1429,11 +1429,11 @@ fn foreign_key_detail_lines(
         .collect()
 }
 
-pub fn encode_pg_schema_sql(sql: &str) -> String {
+fn encode_pg_schema_sql(sql: &str) -> String {
     format!("{POSTGRES_TABLE_SQL_PREFIX}{sql}")
 }
 
-pub fn decode_stored_pg_schema_sql(sql: &str) -> Option<&str> {
+fn decode_stored_pg_schema_sql(sql: &str) -> Option<&str> {
     sql.strip_prefix(POSTGRES_TABLE_SQL_PREFIX)
 }
 
@@ -1607,11 +1607,7 @@ fn user_tables_with_oids(schema: &Schema) -> Vec<(NamespaceId, String, &Arc<Tabl
 /// a table, view, index, sequence or catalog. A catalog table that pg_class
 /// does not list has its PostgreSQL oid. Fails with 42P01 when there is no such
 /// relation, as it does for a catalog view that this frontend does not have.
-pub(crate) fn regclass_oid(
-    conn: &Arc<Connection>,
-    schema: Option<&str>,
-    name: &str,
-) -> Result<i64> {
+fn regclass_oid(conn: &Arc<Connection>, schema: Option<&str>, name: &str) -> Result<i64> {
     if let Some(schema) = schema {
         check_schema_usage(conn, schema)?;
     }
@@ -3784,7 +3780,7 @@ const SEQUENCES_CYCLE: usize = 8;
 const SEQUENCES_CACHE_SIZE: usize = 9;
 const SEQUENCES_LAST_VALUE: usize = 10;
 
-pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions {
+fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions {
     options = register_builtin_catalogs(options);
     options = options.native_module(
         "unnest",

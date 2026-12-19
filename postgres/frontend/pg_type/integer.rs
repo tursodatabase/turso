@@ -24,7 +24,7 @@ pub enum IntegerType {
 
 impl IntegerType {
     /// The name PostgreSQL gives the type in its messages.
-    pub fn sql_name(self) -> &'static str {
+    pub(super) fn sql_name(self) -> &'static str {
         match self {
             IntegerType::Int2 => "smallint",
             IntegerType::Int4 => "integer",
@@ -33,7 +33,7 @@ impl IntegerType {
     }
 
     /// The number in the type's name in pg_type: 2, 4 or 8.
-    pub(crate) fn digits(self) -> u8 {
+    pub(super) fn digits(self) -> u8 {
         match self {
             IntegerType::Int2 => 2,
             IntegerType::Int4 => 4,
@@ -41,7 +41,7 @@ impl IntegerType {
         }
     }
 
-    pub(crate) fn contains(self, integer: i64) -> bool {
+    pub(super) fn contains(self, integer: i64) -> bool {
         (self.min()..=self.max()).contains(&integer)
     }
 
@@ -81,7 +81,7 @@ impl IntegerType {
     /// The integer that `text` is as input of the type, with the rules of
     /// PostgreSQL's integer input: white space around the number, a sign,
     /// decimal digits or `0x`, `0o` or `0b` digits, and `_` between digits.
-    pub fn parse(self, text: &str) -> Result<i64> {
+    pub(crate) fn parse(self, text: &str) -> Result<i64> {
         let number = read_integer_text(
             text,
             self.sql_name(),
