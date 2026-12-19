@@ -794,6 +794,44 @@ fn no_change_counters_are_read_in_mvcc_runs_while_the_gap_is_avoided() {
 }
 
 #[test]
+fn no_temp_trigger_on_an_attached_table_names_a_main_table_while_the_gap_is_avoided() {
+    let columns = || {
+        vec![
+            ColumnDef::new("id", DataType::Integer).primary_key(),
+            ColumnDef::new("x", DataType::Integer),
+        ]
+    };
+    let schema = SchemaBuilder::new()
+        .database("aux")
+        .table(Table::new("main_t", columns()))
+        .table(Table::new("aux_t", columns()).in_database("aux"))
+        .build();
+    let gap = KnownGap::TempTriggerBodyResolvedInOtherDatabase;
+    // (TEMP triggers on the aux table, those that name the main table)
+    let temp_triggers = |avoided| {
+        let policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default()
+        };
+        let (statements, _) = generate_all(&schema, policy, gap, generate_create_trigger);
+        let on_aux: Vec<String> = statements
+            .iter()
+            .map(ToString::to_string)
+            .filter(|sql| sql.starts_with("CREATE TEMP TRIGGER") && sql.contains(" ON aux_t "))
+            .collect();
+        let naming_main = on_aux.iter().filter(|sql| sql.contains("main_t")).count();
+        (on_aux.len(), naming_main)
+    };
+
+    let (on_aux, naming_main) = temp_triggers(AvoidedGaps::all());
+    assert!(on_aux > 0);
+    assert_eq!(naming_main, 0);
+    let mut all_but_gap = AvoidedGaps::all();
+    all_but_gap.remove(gap);
+    assert!(temp_triggers(all_but_gap).1 > 0);
+}
+
+#[test]
 fn no_second_temp_trigger_for_an_event_while_the_gap_is_avoided() {
     let schema =
         SchemaBuilder::new()

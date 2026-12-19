@@ -2100,7 +2100,14 @@ pub fn generate_create_trigger<C: Capabilities>(
     };
     let temporary = target_is_temp
         || (ctx.gen_bool_with_prob(0.2)
-            && !avoids_second_temp_trigger(generator, ctx, &table.name, timing, event_kind));
+            && !avoids_second_temp_trigger(generator, ctx, &table.name, timing, event_kind)
+            && !avoids_temp_trigger_on_attached_table(
+                generator,
+                ctx,
+                &table,
+                when_clause.as_ref(),
+                &body,
+            ));
 
     Ok(Stmt::CreateTrigger(CreateTriggerStmt {
         name: trigger_name,
@@ -2137,6 +2144,61 @@ pub(super) fn avoids_second_temp_trigger<C: Capabilities>(
         ctx.record_avoided_gap(gap);
     }
     avoided
+}
+
+/// Whether the generator must not make a TEMP trigger on `table` with
+/// `when_clause` and `body`: `table` is in an attached database, the
+/// trigger names a table or view of the temp or the main database, and the
+/// policy avoids [`KnownGap::TempTriggerBodyResolvedInOtherDatabase`]. An
+/// object counts as named when its name is a word of the SQL of the WHEN
+/// clause or of a statement of the body.
+fn avoids_temp_trigger_on_attached_table<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+    table: &Table,
+    when_clause: Option<&Expr>,
+    body: &[TriggerStmt],
+) -> bool {
+    let gap = KnownGap::TempTriggerBodyResolvedInOtherDatabase;
+    let attached = !matches!(table.database.as_deref(), None | Some("temp"));
+    if !attached || !generator.policy().avoids(gap) {
+        return false;
+    }
+    let schema = generator.schema();
+    let in_temp_or_main = |database: Option<&str>| matches!(database, None | Some("temp"));
+    let names: Vec<&str> = schema
+        .tables
+        .iter()
+        .filter(|t| in_temp_or_main(t.database.as_deref()))
+        .map(|t| t.name.as_str())
+        .chain(
+            schema
+                .views
+                .iter()
+                .filter(|v| in_temp_or_main(v.database.as_deref()))
+                .map(|v| v.name.as_str()),
+        )
+        .collect();
+    let mut texts = when_clause
+        .map(ToString::to_string)
+        .into_iter()
+        .chain(body.iter().map(ToString::to_string));
+    let names_other = texts.any(|sql| names.iter().any(|name| names_identifier(&sql, name)));
+    if names_other {
+        ctx.record_avoided_gap(gap);
+    }
+    names_other
+}
+
+/// Whether `name` is a word of `sql`: an occurrence that is not a part of
+/// a longer identifier.
+fn names_identifier(sql: &str, name: &str) -> bool {
+    let is_identifier_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    sql.match_indices(name).any(|(start, _)| {
+        let before = sql[..start].chars().next_back();
+        let after = sql[start + name.len()..].chars().next();
+        !before.is_some_and(is_identifier_char) && !after.is_some_and(is_identifier_char)
+    })
 }
 
 /// Generate trigger timing (BEFORE, AFTER, INSTEAD OF).

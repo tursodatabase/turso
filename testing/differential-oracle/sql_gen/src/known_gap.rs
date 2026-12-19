@@ -373,9 +373,9 @@ pub enum KnownGap {
     /// main database, then in the attached databases. Example: `ATTACH
     /// ':memory:' AS aux; CREATE TABLE m(x); CREATE TABLE aux.a(y); CREATE
     /// TEMP TRIGGER tt BEFORE INSERT ON a BEGIN DELETE FROM m; END; INSERT
-    /// INTO aux.a VALUES (2);`. Accepted by the comparison: a statement that
-    /// only Turso refuses with this error is skipped, as statements without
-    /// a prepare check are.
+    /// INTO aux.a VALUES (2);`. Avoided by making no TEMP trigger on a
+    /// table of an attached database whose WHEN clause or body names a
+    /// table or view of the temp or the main database.
     TempTriggerBodyResolvedInOtherDatabase,
     /// Skipped test `temp-triggers-on-main-view-fire-in-hash-order` in
     /// `sqlite/conformance/sqlite-sqltests/temp-trigger-fire-order.sqltest`,

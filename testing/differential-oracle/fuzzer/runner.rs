@@ -33,8 +33,8 @@ use crate::generate::{
 use crate::ivm::{IvmCreateOutcome, IvmState, collation_probe_bootstrap_sql};
 use crate::memory::{MemorySimIO, SimIO};
 use crate::oracle::{
-    DifferentialOracle, HiddenRowids, OracleResult, QueryResult, QueryValue,
-    TURSO_REFUSED_TO_PREPARE, check_differential, foreign_key_violations_differ, transaction_ended,
+    DifferentialOracle, HiddenRowids, OracleResult, QueryResult, QueryValue, check_differential,
+    foreign_key_violations_differ, transaction_ended,
 };
 use crate::schema::{Keys, SchemaIntrospector, TextRows, foreign_key_mismatch};
 pub use sql_gen::TreeMode;
@@ -984,7 +984,7 @@ impl Fuzzer {
             std::panic::set_hook(prev_hook);
 
             let oracle_result = match oracle_result {
-                Ok(result) => self.accept_known_differences(result, stats),
+                Ok(result) => result,
                 Err(panic) => {
                     let msg = panic
                         .downcast_ref::<&str>()
@@ -1103,23 +1103,6 @@ impl Fuzzer {
         *coverage_out = generator.take_coverage();
 
         Ok(())
-    }
-
-    /// `result`, or a skip in place of a failure that a known gap that the
-    /// run avoids explains. The accepted difference is counted in `stats`.
-    fn accept_known_differences(&self, result: OracleResult, stats: &mut SimStats) -> OracleResult {
-        let gap = KnownGap::TempTriggerBodyResolvedInOtherDatabase;
-        match result {
-            OracleResult::Fail(reason)
-                if self.config.avoided_gaps.contains(gap)
-                    && reason.starts_with(TURSO_REFUSED_TO_PREPARE)
-                    && reason.contains("no such table: aux.") =>
-            {
-                *stats.accepted_gap_differences.entry(gap).or_default() += 1;
-                OracleResult::Skipped(reason)
-            }
-            result => result,
-        }
     }
 
     /// Run `PRAGMA integrity_check` on both databases and fail if either
