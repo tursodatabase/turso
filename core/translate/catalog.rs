@@ -22,12 +22,12 @@ use super::plan::BitSet;
 pub(crate) struct CatalogContext<'a> {
     schema: &'a Schema,
     database_schemas: &'a RwLock<HashMap<usize, Arc<Schema>>>,
-    temp_database: &'a RwLock<Option<crate::connection::TempDatabase>>,
+    temp_database: &'a RwLock<Option<Box<crate::connection::TempDatabase>>>,
     attached_databases: &'a RwLock<DatabaseCatalog>,
     qualifiers: &'a crate::Qualifiers,
     non_main_schema_cache: RefCell<HashMap<usize, Arc<Schema>>>,
-    pub symbol_table: &'a SymbolTable,
-    pub enable_custom_types: bool,
+    pub(super) symbol_table: &'a SymbolTable,
+    enable_custom_types: bool,
     /// Schema dialect of the database being compiled against; used when a
     /// fresh placeholder schema must be constructed during resolution.
     pub dialect: Arc<dyn crate::dialect::Dialect>,
@@ -48,7 +48,7 @@ pub(crate) struct CatalogContext<'a> {
     /// order, from the connection's search path. Temp comes before them.
     /// The first one is where CREATE puts an object whose name has no
     /// qualifier.
-    search_order: Vec<NamespaceRef>,
+    search_order: crate::namespace::SearchOrder,
     /// The role that needs USAGE on a namespace of the main database to look
     /// an object up in it, or None when no role does: the statement is the
     /// engine's, or its role is a superuser. See
@@ -81,12 +81,12 @@ const MAX_INLINED_EXPRESSIONS: usize = 10_000;
 /// function takes.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct AggregateClauses {
-    pub distinct: bool,
-    pub order_by: bool,
+    distinct: bool,
+    order_by: bool,
     /// The number of sort terms of WITHIN GROUP.
-    pub within_group: usize,
+    pub(super) within_group: usize,
     pub filter: bool,
-    pub over: bool,
+    over: bool,
 }
 
 /// Context for restricting table resolution while compiling the body of a
@@ -97,11 +97,11 @@ pub(crate) struct AggregateClauses {
 #[derive(Debug, Clone)]
 pub(super) struct DatabaseScopeContext {
     /// The namespace the object belongs to.
-    pub namespace: NamespaceRef,
+    pub(super) namespace: NamespaceRef,
     /// "trigger" or "view" (for error messages).
     pub kind: &'static str,
     /// The object's own name (for error messages).
-    pub object_name: String,
+    pub(super) object_name: String,
 }
 
 impl DatabaseScopeContext {
@@ -115,7 +115,7 @@ impl<'a> CatalogContext<'a> {
     pub(crate) fn new(
         schema: &'a Schema,
         database_schemas: &'a RwLock<HashMap<usize, Arc<Schema>>>,
-        temp_database: &'a RwLock<Option<crate::connection::TempDatabase>>,
+        temp_database: &'a RwLock<Option<Box<crate::connection::TempDatabase>>>,
         attached_databases: &'a RwLock<DatabaseCatalog>,
         qualifiers: &'a crate::Qualifiers,
         symbol_table: &'a SymbolTable,
@@ -146,17 +146,17 @@ impl<'a> CatalogContext<'a> {
     /// qualifier is not looked up in a namespace without it, so the search
     /// order leaves those out, and a name qualified with one fails with
     /// `permission denied` (see [`CatalogContext::check_namespace_usage`]).
-    pub(crate) fn limit_to_usable_namespaces(&mut self, role: RoleId) {
+    pub(super) fn limit_to_usable_namespaces(&mut self, role: RoleId) {
         let (schema, dialect) = (self.schema, self.dialect.clone());
         self.search_order
-            .retain(|&namespace| role_may_use_namespace(&*dialect, schema, namespace, role));
+            .retain(|namespace| role_may_use_namespace(&*dialect, schema, *namespace, role));
         self.usage_role.set(Some(role));
     }
 
     /// Runs `f` with no USAGE checks, for an expression of a definition that
     /// is stored. PostgreSQL keeps the objects that such a definition names,
     /// so using it needs no USAGE on their namespaces.
-    pub(crate) fn without_usage_checks<T>(&self, f: impl FnOnce() -> T) -> T {
+    pub(super) fn without_usage_checks<T>(&self, f: impl FnOnce() -> T) -> T {
         let role = self.usage_role.replace(None);
         let result = f();
         self.usage_role.set(role);
@@ -165,7 +165,7 @@ impl<'a> CatalogContext<'a> {
 
     /// The role whose USAGE on a namespace a lookup needs, None for none.
     /// Replaced while the statement compiles something as the superuser.
-    pub(crate) fn replace_usage_role(&self, role: Option<RoleId>) -> Option<RoleId> {
+    pub(super) fn replace_usage_role(&self, role: Option<RoleId>) -> Option<RoleId> {
         self.usage_role.replace(role)
     }
 
@@ -174,7 +174,7 @@ impl<'a> CatalogContext<'a> {
     /// that is stored, such as the body of a view, needs none: it was checked
     /// when it was created, and PostgreSQL keeps the objects it names rather
     /// than their names.
-    pub(crate) fn lookup_usage_role(&self) -> Option<RoleId> {
+    pub(super) fn lookup_usage_role(&self) -> Option<RoleId> {
         self.usage_role
             .get()
             .filter(|_| self.database_scope.borrow().is_none())
@@ -183,7 +183,7 @@ impl<'a> CatalogContext<'a> {
     /// Fails with `permission denied for schema` when the statement looks an
     /// object up in `namespace`, which a qualifier `name` names, and its role
     /// lacks USAGE on it.
-    pub(crate) fn check_namespace_usage(&self, namespace: NamespaceRef, name: &str) -> Result<()> {
+    pub(super) fn check_namespace_usage(&self, namespace: NamespaceRef, name: &str) -> Result<()> {
         let Some(role) = self.lookup_usage_role() else {
             return Ok(());
         };
@@ -193,7 +193,7 @@ impl<'a> CatalogContext<'a> {
         Err(namespace_usage_denied(name))
     }
 
-    pub(crate) fn fork(&self) -> Self {
+    pub(super) fn fork(&self) -> Self {
         Self {
             schema: self.schema,
             database_schemas: self.database_schemas,
@@ -215,18 +215,18 @@ impl<'a> CatalogContext<'a> {
         self.schema
     }
 
-    pub fn has_temp_database(&self) -> bool {
+    pub(super) fn has_temp_database(&self) -> bool {
         self.has_temp_schema
     }
 
-    pub fn require_custom_types(&self, feature: &str) -> Result<()> {
+    pub(super) fn require_custom_types(&self, feature: &str) -> Result<()> {
         if !self.enable_custom_types {
             crate::bail_parse_error!("{} are not supported in SQLite mode", feature);
         }
         Ok(())
     }
 
-    pub(crate) fn with_database_scope<T>(
+    fn with_database_scope<T>(
         &self,
         namespace: NamespaceRef,
         kind: &'static str,
@@ -246,7 +246,7 @@ impl<'a> CatalogContext<'a> {
         result
     }
 
-    pub(crate) fn with_view_scope<T>(
+    pub(super) fn with_view_scope<T>(
         &self,
         namespace: NamespaceRef,
         view_name: String,
@@ -257,13 +257,13 @@ impl<'a> CatalogContext<'a> {
 
     /// The view whose query is being planned, innermost first, or None
     /// outside any view.
-    pub(crate) fn enclosing_view(&self) -> Option<(NamespaceRef, String)> {
+    pub(super) fn enclosing_view(&self) -> Option<(NamespaceRef, String)> {
         let scope = self.database_scope.borrow();
         let scope = scope.as_ref()?;
         (scope.kind == "view").then(|| (scope.namespace, scope.object_name.clone()))
     }
 
-    pub fn resolve_function(
+    pub(super) fn resolve_function(
         &self,
         func_name: &str,
         arg_count: usize,
@@ -272,7 +272,7 @@ impl<'a> CatalogContext<'a> {
     }
 
     /// The function a typed call runs.
-    pub fn resolve_function_id(
+    pub(super) fn resolve_function_id(
         &self,
         function: ast::FunctionId,
         arg_count: usize,
@@ -300,7 +300,7 @@ impl<'a> CatalogContext<'a> {
     /// `depth` expressions hold the call in the expression that it is a
     /// part of: the top has 0. A caller that does not know the depth gives
     /// 0 and checks the whole expression with [check_inlined_depth].
-    pub(crate) fn inline_function_call(
+    pub(super) fn inline_function_call(
         &self,
         name: &str,
         args: &[Box<ast::Expr>],
@@ -538,7 +538,7 @@ impl<'a> CatalogContext<'a> {
     /// SQL function, for `place`, such as "an index", which keeps the values
     /// that the call computes. They would be computed with the function as
     /// it is defined now, and would not match a later definition of it.
-    pub(crate) fn refuse_sql_function_call(
+    pub(super) fn refuse_sql_function_call(
         &self,
         name: &str,
         argument_count: usize,
@@ -555,7 +555,7 @@ impl<'a> CatalogContext<'a> {
     /// The SQL function that a call of `name` with `argument_count`
     /// arguments calls, or None when the call is of a built-in function, an
     /// extension function, or no function at all.
-    pub(crate) fn resolve_sql_function(
+    pub(super) fn resolve_sql_function(
         &self,
         name: &str,
         argument_count: usize,
@@ -565,7 +565,7 @@ impl<'a> CatalogContext<'a> {
 
     /// [`CatalogContext::resolve_sql_function`] for a call that needs USAGE
     /// of `usage_role` on the namespace that qualifies `name`.
-    pub(crate) fn resolve_sql_function_as(
+    pub(super) fn resolve_sql_function_as(
         &self,
         name: &str,
         argument_count: usize,
@@ -585,7 +585,7 @@ impl<'a> CatalogContext<'a> {
     /// What a call of `name` with `argument_count` arguments finds, before
     /// the types of the arguments are known. `written` says who wrote the
     /// call.
-    pub(crate) fn find_sql_function(
+    pub(super) fn find_sql_function(
         &self,
         name: &str,
         argument_count: usize,
@@ -605,7 +605,7 @@ impl<'a> CatalogContext<'a> {
     /// the place of its parameters, so each argument is bound only once.
     /// `added` counts the expressions that the body adds, and comes with the
     /// expressions that the bodies of the calls in `args` added.
-    pub(crate) fn choose_sql_function(
+    pub(super) fn choose_sql_function(
         &self,
         name: &str,
         args: &[Box<ast::Expr>],
@@ -679,7 +679,7 @@ impl<'a> CatalogContext<'a> {
         }
     }
 
-    pub fn resolve_collation(&self, name: &str) -> Result<TextCollation> {
+    pub(super) fn resolve_collation(&self, name: &str) -> Result<TextCollation> {
         if let Some(collation) = self.symbol_table.resolve_collation(name) {
             return Ok(collation);
         }
@@ -687,7 +687,7 @@ impl<'a> CatalogContext<'a> {
     }
 
     /// Access schema for a database using a closure pattern to avoid cloning
-    pub(crate) fn with_schema<T>(&self, database_id: usize, f: impl FnOnce(&Schema) -> T) -> T {
+    pub(super) fn with_schema<T>(&self, database_id: usize, f: impl FnOnce(&Schema) -> T) -> T {
         match database_id {
             crate::MAIN_DB_ID => f(self.schema),
             _ => {
@@ -752,7 +752,7 @@ impl<'a> CatalogContext<'a> {
         loaded_schema
     }
 
-    pub(crate) fn attached_database_ids_in_search_order(&self) -> Result<BitSet> {
+    pub(super) fn attached_database_ids_in_search_order(&self) -> Result<BitSet> {
         Ok(self
             .attached_databases
             .read()
@@ -762,7 +762,7 @@ impl<'a> CatalogContext<'a> {
             .try_collect()?)
     }
 
-    pub(crate) fn resolve_unqualified_existing<F>(
+    pub(super) fn resolve_unqualified_existing<F>(
         &self,
         object_name: &str,
         namespace_has_object: F,
@@ -811,7 +811,7 @@ impl<'a> CatalogContext<'a> {
 
     /// The namespace of the table, view or materialized view named
     /// `qualified_name`.
-    pub(crate) fn resolve_existing_table(
+    pub(super) fn resolve_existing_table(
         &self,
         qualified_name: &ast::QualifiedName,
     ) -> Result<NamespaceRef> {
@@ -823,7 +823,7 @@ impl<'a> CatalogContext<'a> {
     /// Like `resolve_existing_table`, for a table that a statement reads or
     /// writes. A table in a database that does not exist is a missing table
     /// here, as in SQLite's sqlite3LocateTable.
-    pub(crate) fn resolve_queried_table(
+    pub(super) fn resolve_queried_table(
         &self,
         qualified_name: &ast::QualifiedName,
     ) -> Result<NamespaceRef> {
@@ -844,12 +844,12 @@ impl<'a> CatalogContext<'a> {
         self.resolve_existing_table(qualified_name)
     }
 
-    pub(crate) fn resolve_existing_table_named(&self, table_name: &str) -> Result<NamespaceRef> {
+    pub(super) fn resolve_existing_table_named(&self, table_name: &str) -> Result<NamespaceRef> {
         self.find_existing_table_named(table_name)
             .ok_or_else(|| LimboError::ParseError(format!("no such object: {table_name}")))
     }
 
-    pub(crate) fn find_existing_table(
+    pub(super) fn find_existing_table(
         &self,
         qualified_name: &ast::QualifiedName,
     ) -> Result<Option<NamespaceRef>> {
@@ -946,7 +946,7 @@ impl<'a> CatalogContext<'a> {
             || schema.get_sequence(namespace, table_name).is_some()
     }
 
-    pub(crate) fn resolve_existing_index(
+    pub(super) fn resolve_existing_index(
         &self,
         qualified_name: &ast::QualifiedName,
     ) -> Result<NamespaceRef> {
@@ -958,7 +958,7 @@ impl<'a> CatalogContext<'a> {
         })
     }
 
-    pub(crate) fn find_existing_index(
+    pub(super) fn find_existing_index(
         &self,
         qualified_name: &ast::QualifiedName,
     ) -> Result<Option<NamespaceRef>> {
@@ -973,7 +973,7 @@ impl<'a> CatalogContext<'a> {
         schema.get_index_by_name(namespace, index_name).is_some()
     }
 
-    pub(crate) fn resolve_existing_trigger(
+    pub(super) fn resolve_existing_trigger(
         &self,
         qualified_name: &ast::QualifiedName,
     ) -> Result<NamespaceRef> {
@@ -989,7 +989,7 @@ impl<'a> CatalogContext<'a> {
         schema.get_trigger(namespace, trigger_name).is_some()
     }
 
-    pub(crate) fn find_existing_sequence(&self, seq_name: &str) -> Option<NamespaceRef> {
+    pub(super) fn find_existing_sequence(&self, seq_name: &str) -> Option<NamespaceRef> {
         self.find_unqualified_existing(seq_name, |schema, namespace, seq_name| {
             schema.get_sequence(namespace, seq_name).is_some()
         })
@@ -999,7 +999,7 @@ impl<'a> CatalogContext<'a> {
     /// `mangled`. A column default read from the stored text of a table of
     /// a namespace names its serial sequence so, since that text names the
     /// table by its mangled name too.
-    pub(crate) fn sequence_of_mangled_name(&self, mangled: &str) -> Option<(NamespaceRef, String)> {
+    pub(super) fn sequence_of_mangled_name(&self, mangled: &str) -> Option<(NamespaceRef, String)> {
         self.with_schema(crate::MAIN_DB_ID, |schema| {
             let (id, name) = schema.demangle_name(mangled);
             (!id.is_root() && schema.has_sequence(id, name)).then(|| {
@@ -1017,7 +1017,7 @@ impl<'a> CatalogContext<'a> {
     /// `seq_name` qualified with the namespace it resolved to, for the
     /// opcodes that look a sequence up again by its name when the statement
     /// runs.
-    pub(crate) fn runtime_sequence_name(&self, namespace: NamespaceRef, seq_name: &str) -> String {
+    pub(super) fn runtime_sequence_name(&self, namespace: NamespaceRef, seq_name: &str) -> String {
         let namespace_name = self
             .name_of_namespace(namespace)
             .expect("the namespace of a sequence has a name");
@@ -1029,7 +1029,7 @@ impl<'a> CatalogContext<'a> {
     /// The namespace that the qualifier of `qualified_name` refers to, or
     /// the one an unqualified name is in: the scope's own namespace inside
     /// the body of a trigger or a view, else the root of main.
-    pub(crate) fn resolve_namespace(
+    pub(super) fn resolve_namespace(
         &self,
         qualified_name: &ast::QualifiedName,
     ) -> Result<NamespaceRef> {
@@ -1088,7 +1088,7 @@ impl<'a> CatalogContext<'a> {
 
     /// Resolve the namespace that CREATE puts an object named
     /// `qualified_name` in.
-    pub(crate) fn resolve_namespace_for_create(
+    pub(super) fn resolve_namespace_for_create(
         &self,
         qualified_name: &ast::QualifiedName,
     ) -> Result<NamespaceRef> {
@@ -1107,13 +1107,13 @@ impl<'a> CatalogContext<'a> {
 
     /// The namespace called `name`, whatever the statement is being
     /// compiled for. `name` is normalized.
-    pub(crate) fn namespace_named(&self, name: &str) -> Option<NamespaceRef> {
+    pub(super) fn namespace_named(&self, name: &str) -> Option<NamespaceRef> {
         self.qualifiers.get(name).map(|namespace| namespace.target)
     }
 
     /// Get the database name for a given database index.
     /// Returns "main" for index 0, "temp" for index 1, and the alias for attached databases.
-    pub(crate) fn namespace_name(&self, index: usize) -> Option<String> {
+    pub(super) fn namespace_name(&self, index: usize) -> Option<String> {
         self.qualifiers
             .of_database(index)
             .map(|namespace| namespace.name)
@@ -1121,7 +1121,7 @@ impl<'a> CatalogContext<'a> {
 
     /// The name of `namespace`: the database's name for a root namespace,
     /// else the name the namespace was added under.
-    pub(crate) fn name_of_namespace(&self, namespace: NamespaceRef) -> Option<String> {
+    pub(super) fn name_of_namespace(&self, namespace: NamespaceRef) -> Option<String> {
         self.qualifiers.name_of(namespace)
     }
 }
@@ -1172,7 +1172,7 @@ impl AggregateClauses {
 /// more than [MAX_INLINE_DEPTH] levels deep. `expr` is the top of an
 /// expression. A subquery in it is compiled on its own, so its depth is
 /// not counted.
-pub(crate) fn check_inlined_depth(expr: &ast::Expr) -> Result<()> {
+pub(super) fn check_inlined_depth(expr: &ast::Expr) -> Result<()> {
     if is_deeper_than(expr, MAX_INLINE_DEPTH)? {
         return Err(LimboError::NotSupported(format!(
             "an expression that is nested more than {MAX_INLINE_DEPTH} levels deep after the \
@@ -1210,7 +1210,7 @@ fn is_deeper_than(expr: &ast::Expr, levels: usize) -> Result<bool> {
 /// place of a call of a scalar function. An aggregate in it would compute
 /// one value for the rows of the query that has the call. `dialect` and
 /// `symbol_table` find the functions, as for a statement.
-pub(crate) fn check_sql_function_body(
+pub(super) fn check_sql_function_body(
     name: &str,
     body: &ast::Expr,
     dialect: &dyn crate::dialect::Dialect,
@@ -1340,7 +1340,7 @@ fn substitute_arguments(body: &mut ast::Expr, args: &[Cow<'_, ast::Expr>]) -> Re
 /// Who wrote a call of an SQL function, which decides whether the call
 /// needs USAGE on the namespace that qualifies the name of the function.
 #[derive(Clone, Copy)]
-pub(crate) enum WrittenCall {
+pub(super) enum WrittenCall {
     /// The statement wrote the call, so it needs USAGE, as PostgreSQL's
     /// LookupExplicitNamespace decides when it analyzes the statement.
     ByStatement,

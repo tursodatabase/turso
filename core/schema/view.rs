@@ -69,7 +69,7 @@ impl ViewColumnSchema {
     }
 
     /// Name the view's columns from the column list of `CREATE VIEW v(x, y)`.
-    pub fn rename_columns(&mut self, names: &[ast::IndexedColumn]) {
+    pub(crate) fn rename_columns(&mut self, names: &[ast::IndexedColumn]) {
         for (view_column, name) in self.columns.iter_mut().zip(names) {
             // as_str: Display would render the quoted form, embedding literal
             // quote characters in the name

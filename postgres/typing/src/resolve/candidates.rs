@@ -24,20 +24,20 @@ impl<'a> FunctionName<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FuncCandidate {
+pub(super) struct FuncCandidate {
     /// 0 when several rows take these argument types.
-    pub oid: i64,
+    pub(super) oid: i64,
     /// The argument types of the call. A variadic parameter appears once for
     /// each argument that it takes, as its element type.
-    pub args: Vec<i64>,
+    pub(super) args: Vec<i64>,
     /// How many of the arguments the variadic parameter takes, 0 for a row
     /// that is not variadic.
-    pub nvargs: usize,
+    pub(super) nvargs: usize,
     /// The place of the namespace of the row in the namespaces of the name.
-    pub pathpos: usize,
+    pathpos: usize,
 }
 
-pub fn funcname_get_candidates(
+pub(super) fn funcname_get_candidates(
     catalog: &dyn Catalog,
     funcname: FunctionName<'_>,
     nargs: usize,

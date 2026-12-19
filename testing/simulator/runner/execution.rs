@@ -69,8 +69,8 @@ use super::env::{SimConnection, SimulatorEnv};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Execution {
-    pub connection_index: usize,
-    pub interaction_index: usize,
+    pub(crate) connection_index: usize,
+    pub(crate) interaction_index: usize,
 }
 
 impl Execution {
@@ -84,7 +84,7 @@ impl Execution {
 
 #[derive(Debug, Clone)]
 pub struct ExecutionHistory {
-    pub history: Vec<Execution>,
+    pub(crate) history: Vec<Execution>,
 }
 
 impl ExecutionHistory {
@@ -97,8 +97,8 @@ impl ExecutionHistory {
 
 pub struct ExecutionResult {
     #[expect(dead_code)]
-    pub history: ExecutionHistory,
-    pub error: Option<LimboError>,
+    history: ExecutionHistory,
+    pub(crate) error: Option<LimboError>,
 }
 
 impl ExecutionResult {
@@ -181,7 +181,7 @@ pub(crate) fn execute_interactions(
     ExecutionResult::new(history, None)
 }
 
-pub fn execute_plan(
+pub(super) fn execute_plan(
     env: &mut SimulatorEnv,
     interaction: &Interaction,
     conn_state: &mut ConnectionState,
@@ -212,7 +212,7 @@ pub(crate) enum ExecutionContinuation {
     NextInteractionOutsideThisProperty,
 }
 
-pub fn execute_interaction(
+pub(crate) fn execute_interaction(
     env: &mut SimulatorEnv,
     interaction: &Interaction,
     stack: &mut Vec<ResultSet>,
@@ -228,7 +228,7 @@ pub fn execute_interaction(
 }
 
 #[instrument(skip(env, interaction, stack), fields(conn_index = interaction.connection_index, interaction = %interaction))]
-pub fn execute_interaction_turso(
+fn execute_interaction_turso(
     env: &mut SimulatorEnv,
     interaction: &Interaction,
     stack: &mut Vec<ResultSet>,

@@ -23,10 +23,9 @@ use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
 use turso_core::security::roles::RoleId;
 use turso_core::{CatalogApply, Connection, Insn, LimboError, Numeric, ProgramBuilder, Value};
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
-    SQLSTATE_INVALID_GRANT_OPERATION, SQLSTATE_READ_ONLY_SQL_TRANSACTION,
-    SQLSTATE_UNDEFINED_OBJECT,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INVALID_GRANT_OPERATION,
+    ERRCODE_READ_ONLY_SQL_TRANSACTION, ERRCODE_UNDEFINED_OBJECT,
 };
 
 use crate::catalog::{pg_role_by_name, PgRole, PG_DATABASE_OWNER_NAME};
@@ -39,7 +38,7 @@ use crate::schema_init::TableInit;
 use crate::schema_state::{change_schema_state, emit_catalog_apply};
 
 /// The table that stores the memberships that `GRANT role TO role` makes.
-pub(crate) const AUTH_MEMBERS_TABLE_NAME: &str = "__turso_internal_auth_members";
+const AUTH_MEMBERS_TABLE_NAME: &str = "__turso_internal_auth_members";
 
 /// Creates [`AUTH_MEMBERS_TABLE_NAME`]. The rowid of a row is the id of its
 /// membership.
@@ -144,7 +143,7 @@ impl Memberships {
     }
 
     /// The membership of `member` in `role`, if it is one.
-    pub(crate) fn get(&self, role: RoleId, member: RoleId) -> Option<&Membership> {
+    fn get(&self, role: RoleId, member: RoleId) -> Option<&Membership> {
         self.by_id
             .values()
             .find(|membership| membership.role == role && membership.member == member)
@@ -258,14 +257,14 @@ pub(crate) fn translate_grant_role(
         let role = resolve_role_name(roles, role_name)?;
         if role.id.is_none() && !revoke {
             return Err(sqlstate_error(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 format!("role \"{PG_DATABASE_OWNER_NAME}\" cannot have explicit members"),
                 None,
             ));
         }
         if !roles.is_superuser(connection.current_role()) {
             return Err(sqlstate_error(
-                SQLSTATE_INSUFFICIENT_PRIVILEGE,
+                ERRCODE_INSUFFICIENT_PRIVILEGE,
                 format!("permission denied to {statement} role \"{}\"", role.name),
                 None,
             ));
@@ -276,7 +275,7 @@ pub(crate) fn translate_grant_role(
         };
         if !revoke && predefined_role_oid(role_id).is_some() && !gives_privileges(role_id) {
             return Err(sqlstate_error(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 format!(
                     "GRANT of predefined role \"{}\" is not supported",
                     role.name
@@ -299,7 +298,7 @@ pub(crate) fn translate_grant_role(
             }
             let Some(member_id) = grantee.id else {
                 return Err(sqlstate_error(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
                     format!("role \"{PG_DATABASE_OWNER_NAME}\" cannot be a member of any role"),
                     None,
                 ));
@@ -311,7 +310,7 @@ pub(crate) fn translate_grant_role(
                 .contains(&member_id)
             {
                 return Err(sqlstate_error(
-                    SQLSTATE_INVALID_GRANT_OPERATION,
+                    ERRCODE_INVALID_GRANT_OPERATION,
                     format!(
                         "role \"{}\" is a member of role \"{}\"",
                         role.name, grantee.name
@@ -372,7 +371,7 @@ fn resolve_role_name(roles: &RoleCatalog, name: &str) -> turso_core::Result<Name
 
 pub(crate) fn role_does_not_exist(name: &str) -> LimboError {
     sqlstate_error(
-        SQLSTATE_UNDEFINED_OBJECT,
+        ERRCODE_UNDEFINED_OBJECT,
         format!("role \"{name}\" does not exist"),
         None,
     )
@@ -402,7 +401,7 @@ fn open_cursors(
 ) -> turso_core::Result<CatalogWriter> {
     CatalogWriter::open_table(program, schema, AUTH_MEMBERS_TABLE_NAME, 1)?.ok_or_else(|| {
         sqlstate_error(
-            SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+            ERRCODE_READ_ONLY_SQL_TRANSACTION,
             "the database has no role membership table",
             None,
         )

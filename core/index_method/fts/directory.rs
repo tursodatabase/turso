@@ -61,7 +61,7 @@ impl Deref for FileByteSlice {
 unsafe impl StableDeref for FileByteSlice {}
 
 /// In-memory file handle over resident bytes.
-pub(super) struct InMemoryFileHandle {
+struct InMemoryFileHandle {
     data: OwnedBytes,
 }
 
@@ -244,7 +244,11 @@ impl BuildDirectory {
         self.inner.read().files.clone()
     }
 
-    pub fn write_error(&self, error: tantivy::TantivyError, context: &str) -> crate::LimboError {
+    pub(super) fn write_error(
+        &self,
+        error: tantivy::TantivyError,
+        context: &str,
+    ) -> crate::LimboError {
         if self.inner.read().allocation_failed {
             crate::LimboError::OutOfMemory
         } else {

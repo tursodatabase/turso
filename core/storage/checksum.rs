@@ -82,7 +82,7 @@ impl ChecksumContext {
         twox_hash::XxHash3_64::oneshot(data)
     }
 
-    pub fn required_reserved_bytes(&self) -> u8 {
+    pub(super) fn required_reserved_bytes(&self) -> u8 {
         CHECKSUM_REQUIRED_RESERVED_BYTES
     }
 }

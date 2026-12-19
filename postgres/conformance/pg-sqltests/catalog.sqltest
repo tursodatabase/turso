@@ -1351,9 +1351,6 @@ expect {
     3807|_jsonb|b|A|f|-1|f|i|x|0|,|3802
 }
 
-# tursopg has date, timestamp and timestamptz but not their arrays, so the
-# three types have no array row and their typarray is 0.
-@compat-gap "type:arrays of date, timestamp and timestamptz"
 test pg-type-rows-of-date-and-timestamp-types {
     SELECT oid, typname, typtype, typcategory, typispreferred, typlen, typbyval, typalign, typstorage,
         typarray, typdelim, typelem
@@ -1369,15 +1366,7 @@ expect {
     1184|timestamptz|b|D|t|8|t|d|p|1185|,|0
     1185|_timestamptz|b|A|f|-1|f|d|x|0|,|1184
 }
-expect @tursopg {
-    1082|date|b|D|f|4|t|i|p|0|,|0
-    1114|timestamp|b|D|f|8|t|d|p|0|,|0
-    1184|timestamptz|b|D|t|8|t|d|p|0|,|0
-}
 
-# A type that tursopg does not support has no row, so pg_type says which
-# types tursopg has.
-@compat-gap "type:pg_type rows of types tursopg does not support"
 test pg-type-has-no-row-for-a-type-tursopg-does-not-support {
     SELECT count(*) FROM pg_type
     WHERE typname IN ('_time', 'timetz', 'point', 'box', 'xml', 'money', 'tsvector', 'jsonpath');
@@ -1385,10 +1374,33 @@ test pg-type-has-no-row-for-a-type-tursopg-does-not-support {
 expect {
     8
 }
-expect @tursopg {
-    0
+
+test pg-type-user-types-have-distinct-oids-and-array-links {
+    CREATE TYPE aaaa AS ENUM ('ok');
+    CREATE DOMAIN akms AS text NOT NULL;
+    SELECT t.typname, t.typtype, t.typbasetype, t.typnotnull, t.typcollation,
+           a.typname, a.typelem = t.oid
+    FROM pg_type t JOIN pg_type a ON a.oid = t.typarray
+    WHERE t.typname IN ('aaaa', 'akms') ORDER BY t.typname;
+}
+expect {
+    aaaa|e|0|f|0|_aaaa|t
+    akms|d|25|t|100|_akms|t
 }
 
+test pg-type-drop-and-recreate-replaces-enum-identity {
+    CREATE TYPE mood AS ENUM ('ok');
+    CREATE TABLE saved (old_oid oid);
+    INSERT INTO saved SELECT oid FROM pg_type WHERE typname = 'mood';
+    DROP TYPE mood;
+    CREATE TYPE mood AS ENUM ('fine');
+    SELECT t.oid <> saved.old_oid, e.enumlabel
+    FROM saved, pg_type t JOIN pg_enum e ON e.enumtypid = t.oid
+    WHERE t.typname = 'mood';
+}
+expect {
+    t|fine
+}
 
 test pg-indexes-lists-index-definitions {
     CREATE TABLE items (id INT, name TEXT, price INT);
@@ -3482,4 +3494,115 @@ expect {
     1|1|1
     2|2|2
     3|3|3
+}
+
+test unique-on-the-primary-key-column-has-no-second-index {
+    CREATE TABLE w (id int PRIMARY KEY UNIQUE);
+    SELECT indexname FROM pg_indexes WHERE tablename = 'w' ORDER BY 1;
+}
+expect {
+    w_pkey
+}
+
+test unique-table-constraint-on-the-primary-key-has-no-second-index {
+    CREATE TABLE w2 (id int, PRIMARY KEY (id), UNIQUE (id));
+    SELECT indexname FROM pg_indexes WHERE tablename = 'w2' ORDER BY 1;
+}
+expect {
+    w2_pkey
+}
+
+test unique-on-another-column-keeps-its-index {
+    CREATE TABLE w3 (id int, name text, PRIMARY KEY (id), UNIQUE (name));
+    SELECT indexname FROM pg_indexes WHERE tablename = 'w3' ORDER BY 1;
+}
+expect {
+    w3_name_key
+    w3_pkey
+}
+
+test unique-name-passes-to-the-primary-key {
+    CREATE TABLE w (a int8 PRIMARY KEY CONSTRAINT uq UNIQUE);
+    SELECT conname FROM pg_constraint WHERE conrelid = 'w'::regclass AND contype = 'p';
+}
+expect {
+    uq
+}
+
+# A CHECK of a domain belongs to the domain. A table with a column of the
+# domain has no constraint for it, also when a constraint of the table has
+# the same name.
+test pg-constraint-has-no-row-of-a-table-for-the-check-of-a-domain {
+    CREATE DOMAIN dc_small AS int CONSTRAINT dc_limit CHECK (VALUE < 10);
+    CREATE TABLE dc_u (a dc_small, b int, CONSTRAINT dc_limit CHECK (a > b));
+    ALTER TABLE dc_u ADD COLUMN c dc_small;
+    SELECT conname, contype FROM pg_constraint WHERE conrelid = 'dc_u'::regclass;
+    SELECT relchecks FROM pg_class WHERE relname = 'dc_u';
+}
+expect {
+    dc_limit|c
+    1
+}
+
+# ALTER TABLE writes the definition of the table again. The CHECK of the
+# domain of a column is not a part of it.
+test pg-constraint-has-no-row-of-a-table-for-the-check-of-a-domain-after-alter-table {
+    CREATE DOMAIN dc_low AS int CONSTRAINT dc_low_limit CHECK (VALUE < 10);
+    CREATE TABLE dc_v (a dc_low, b int);
+    ALTER TABLE dc_v ADD CONSTRAINT dc_pos CHECK (a > 0);
+    ALTER TABLE dc_v RENAME COLUMN b TO bb;
+    SELECT conname, contype FROM pg_constraint WHERE conrelid = 'dc_v'::regclass;
+    SELECT relchecks FROM pg_class WHERE relname = 'dc_v';
+}
+expect {
+    dc_pos|c
+    1
+}
+
+test pg-type-uses-catalog-functions-and-collations {
+    SELECT typname, typinput, typoutput, typsubscript, typcollation
+    FROM pg_type WHERE typname IN ('int4','text','_int4','_text','jsonb')
+    ORDER BY typname;
+}
+expect {
+    _int4|array_in|array_out|array_subscript_handler|0
+    _text|array_in|array_out|array_subscript_handler|100
+    int4|int4in|int4out|-|0
+    jsonb|jsonb_in|jsonb_out|jsonb_subscript_handler|0
+    text|textin|textout|-|100
+}
+
+test pg-type-domain-and-array-inherit-collation {
+    CREATE DOMAIN catalogue_label AS text;
+    SELECT typname, typinput, typoutput, typlen, typcollation
+    FROM pg_type WHERE typname IN ('catalogue_label', '_catalogue_label')
+    ORDER BY typname;
+}
+expect {
+    _catalogue_label|array_in|array_out|-1|100
+    catalogue_label|domain_in|textout|-1|100
+}
+
+test pg-type-regtype-follows-the-stored-array-name {
+    CREATE TYPE _colour AS ENUM ('first');
+    CREATE TYPE colour AS ENUM ('red');
+    SELECT typname, oid = 'colour[]'::regtype::oid, oid = '_colour_1'::regtype::oid
+    FROM pg_type WHERE typname = '_colour_1';
+}
+expect {
+    _colour_1|t|t
+}
+
+test pg-type-moves-a-generated-array-when-a-domain-takes-its-name {
+    CREATE TYPE colour AS ENUM ('red');
+    CREATE DOMAIN _colour AS text;
+    SELECT typname, oid = 'colour[]'::regtype::oid,
+           oid = '_colour[]'::regtype::oid
+    FROM pg_type WHERE typname IN ('__colour', '_colour', '__colour_1')
+    ORDER BY typname;
+}
+expect {
+    __colour|t|f
+    __colour_1|f|t
+    _colour|f|f
 }

@@ -96,6 +96,14 @@ pub fn zone(name: &str) -> Option<NamedZone> {
     })
 }
 
+/// Each zone and each link of the database under its name: what PostgreSQL's `pg_tzenumerate_next` gives for the files of its time zone directory. PostgreSQL gives them in the order of the file system. This order is that of `zones.bin`: the zones and then the links.
+pub fn zones() -> impl Iterator<Item = NamedZone> {
+    database()
+        .entries
+        .iter()
+        .map(|entry| zone(entry.name).expect("the database finds each of its names"))
+}
+
 fn database() -> &'static Database {
     static DATABASE: OnceLock<Database> = OnceLock::new();
     DATABASE.get_or_init(|| load(crate::ZONES))

@@ -4,9 +4,9 @@ use super::Cash;
 use crate::error::sqlstate_error;
 use crate::pg_type::is_c_space;
 use turso_core::Result;
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_INVALID_BINARY_REPRESENTATION, SQLSTATE_INVALID_TEXT_REPRESENTATION,
-    SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE, SQLSTATE_PROTOCOL_VIOLATION,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_INVALID_BINARY_REPRESENTATION, ERRCODE_INVALID_TEXT_REPRESENTATION,
+    ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, ERRCODE_PROTOCOL_VIOLATION,
 };
 
 pub(super) const FRACTION_DIGITS: i32 = 2;
@@ -19,7 +19,7 @@ const NEGATIVE_SIGN: &[u8] = b"-";
 
 fn value_out_of_range(text: &str) -> turso_core::LimboError {
     sqlstate_error(
-        SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+        ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
         format!("value \"{text}\" is out of range for type money"),
         None,
     )
@@ -42,7 +42,7 @@ fn skip_prefix(bytes: &[u8], index: usize, prefix: &[u8]) -> usize {
 
 /// `cash_in`: reads `[$]###[,]###[.##]` with an optional sign, parentheses
 /// for a negative amount, and a trailing sign or currency symbol.
-pub(crate) fn cash_in(text: &str) -> Result<Cash> {
+fn cash_in(text: &str) -> Result<Cash> {
     let bytes = text.as_bytes();
     let mut index = skip_spaces(bytes, 0);
     index = skip_prefix(bytes, index, CURRENCY_SYMBOL);
@@ -116,7 +116,7 @@ pub(crate) fn cash_in(text: &str) -> Result<Cash> {
             index += CURRENCY_SYMBOL.len();
         } else {
             return Err(sqlstate_error(
-                SQLSTATE_INVALID_TEXT_REPRESENTATION,
+                ERRCODE_INVALID_TEXT_REPRESENTATION,
                 format!("invalid input syntax for type money: \"{text}\""),
                 None,
             ));
@@ -132,7 +132,7 @@ pub(crate) fn cash_in(text: &str) -> Result<Cash> {
 
 /// `cash_out`: the amount with the currency symbol, groups of three digits
 /// and two fraction digits, as `-$1,234.56`.
-pub(crate) fn cash_out(cents: Cash) -> String {
+fn cash_out(cents: Cash) -> String {
     let mut remaining = cents.unsigned_abs();
     let mut reversed = Vec::new();
     let mut position = FRACTION_DIGITS;
@@ -159,17 +159,17 @@ pub(crate) fn cash_out(cents: Cash) -> String {
 }
 
 /// `cash_recv`: the amount in the binary format, eight bytes in network order.
-pub(crate) fn cash_recv(message: &[u8]) -> Result<Cash> {
+fn cash_recv(message: &[u8]) -> Result<Cash> {
     if message.len() < 8 {
         return Err(sqlstate_error(
-            SQLSTATE_PROTOCOL_VIOLATION,
+            ERRCODE_PROTOCOL_VIOLATION,
             "insufficient data left in message",
             None,
         ));
     }
     let bytes: [u8; 8] = message.try_into().map_err(|_| {
         sqlstate_error(
-            SQLSTATE_INVALID_BINARY_REPRESENTATION,
+            ERRCODE_INVALID_BINARY_REPRESENTATION,
             "incorrect binary data format",
             None,
         )
@@ -178,7 +178,7 @@ pub(crate) fn cash_recv(message: &[u8]) -> Result<Cash> {
 }
 
 /// `cash_send`: the amount in the binary format.
-pub(crate) fn cash_send(amount: Cash) -> [u8; 8] {
+fn cash_send(amount: Cash) -> [u8; 8] {
     amount.to_be_bytes()
 }
 

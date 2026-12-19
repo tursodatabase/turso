@@ -86,11 +86,11 @@ impl TableSql {
 /// An array has the column type of its element and `[]`.
 fn column_type(bki_type: &str) -> Option<&'static str> {
     Some(match bki_type {
-        // FIXME(registered-types): The `oid` of the frontend has no
-        // arithmetic and cannot be the rowid of a table. `int4` stores an oid
-        // up to 2^31 - 1, and an oid goes up to 2^32 - 1. The column gets
-        // the type `oid` when the frontend can use it here.
-        "oid" | "regproc" => "int4",
+        "oid" => "oid",
+        // FIXME(registered-types): The frontend does not register
+        // `regproc`, the oid of a function, which `int4` stores up to
+        // 2^31 - 1. It gets its name here when the frontend has it.
+        "regproc" => "int4",
         "bool" => "bool",
         // Without the quotes, `char` is the type `character(1)`.
         "char" => "\"char\"",
@@ -108,7 +108,7 @@ fn column_type(bki_type: &str) -> Option<&'static str> {
         // the number of a transaction, which `int4` stores up to 2^31 - 1.
         // It gets its name here when the frontend has it.
         "xid" => "int4",
-        "_oid" => "int4[]",
+        "_oid" => "oid[]",
         "_int2" => "int2[]",
         "_float4" => "float4[]",
         "_char" => "\"char\"[]",
@@ -162,8 +162,8 @@ declare index pg_cast_func_index 9999 on pg_cast using btree(castfunc oid_ops)
         let sql = table_sql(PG_CAST).unwrap();
         assert_eq!(
             sql.create_sql,
-            "CREATE TABLE pg_cast(oid int4 PRIMARY KEY, castsource int4 NOT NULL, \
-             casttarget int4 NOT NULL, castfunc int4 NOT NULL, castcontext \"char\" NOT NULL, \
+            "CREATE TABLE pg_cast(oid oid PRIMARY KEY, castsource oid NOT NULL, \
+             casttarget oid NOT NULL, castfunc oid NOT NULL, castcontext \"char\" NOT NULL, \
              castmethod \"char\" NOT NULL) STRICT"
         );
         assert_eq!(
@@ -184,7 +184,7 @@ declare index pg_cast_func_index 9999 on pg_cast using btree(castfunc oid_ops)
         let sql = table_sql(bki).unwrap();
         assert_eq!(
             sql.create_sql,
-            "CREATE TABLE pg_proc(oid int4 NOT NULL, proname name NOT NULL, \
+            "CREATE TABLE pg_proc(oid oid NOT NULL, proname name NOT NULL, \
              procost float4 NOT NULL, prosecdef bool NOT NULL, proargtypes oidvector NOT NULL, \
              proargnames text[], proargdefaults text, probin text) STRICT"
         );
@@ -207,7 +207,7 @@ declare index pg_cast_func_index 9999 on pg_cast using btree(castfunc oid_ops)
     #[test]
     fn each_known_type_has_a_column_type() {
         let types = [
-            ("oid", "int4"),
+            ("oid", "oid"),
             ("regproc", "int4"),
             ("xid", "int4"),
             ("int2", "int2"),
@@ -221,7 +221,7 @@ declare index pg_cast_func_index 9999 on pg_cast using btree(castfunc oid_ops)
             ("pg_node_tree", "text"),
             ("oidvector", "oidvector"),
             ("int2vector", "int2vector"),
-            ("_oid", "int4[]"),
+            ("_oid", "oid[]"),
             ("_int2", "int2[]"),
             ("_float4", "float4[]"),
             ("_char", "\"char\"[]"),

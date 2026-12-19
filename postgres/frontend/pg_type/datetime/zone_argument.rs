@@ -7,12 +7,12 @@ use super::calendar::{
 use super::zones::{abbreviation, Abbreviation, AbbreviationZone};
 use crate::error::sqlstate_error;
 use turso_core::Result;
+use turso_pg_catalog::errcodes::ERRCODE_INVALID_PARAMETER_VALUE;
 use turso_pg_parser::datetime_unit::DatetimeUnit;
-use turso_pg_parser::sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE;
 use turso_pg_tz::FoundZone;
 
 /// A zone as a function argument names it.
-pub(crate) enum ZoneArgument {
+pub(super) enum ZoneArgument {
     /// An abbreviation of a fixed offset, in seconds east of UTC.
     Fixed(i32),
     /// An abbreviation that PostgreSQL resolves with the rules of a zone.
@@ -21,7 +21,7 @@ pub(crate) enum ZoneArgument {
 }
 
 /// The zone that `name` stands for: an abbreviation first, because the database has a few zone names that are also abbreviations, and then a zone.
-pub(crate) fn zone_argument(name: &str) -> Result<ZoneArgument> {
+fn zone_argument(name: &str) -> Result<ZoneArgument> {
     match abbreviation(&name.to_ascii_lowercase()) {
         Some(Abbreviation::Fixed { offset, .. }) => return Ok(ZoneArgument::Fixed(offset)),
         Some(Abbreviation::Zone(zone_name)) => {
@@ -35,7 +35,7 @@ pub(crate) fn zone_argument(name: &str) -> Result<ZoneArgument> {
         .map(ZoneArgument::Zone)
         .ok_or_else(|| {
             sqlstate_error(
-                SQLSTATE_INVALID_PARAMETER_VALUE,
+                ERRCODE_INVALID_PARAMETER_VALUE,
                 format!("time zone \"{name}\" not recognized"),
                 None,
             )
@@ -43,7 +43,7 @@ pub(crate) fn zone_argument(name: &str) -> Result<ZoneArgument> {
 }
 
 /// The zone that `date_trunc` cuts in: an abbreviation of the rules of a zone stands for the whole zone, as `DecodeTimezoneNameToTz` reads it.
-pub(crate) fn truncation_zone_argument(name: &str) -> Result<ZoneArgument> {
+pub(super) fn truncation_zone_argument(name: &str) -> Result<ZoneArgument> {
     if let Some(Abbreviation::Zone(zone_name)) = abbreviation(&name.to_ascii_lowercase()) {
         if let Some(found) = turso_pg_tz::lookup(zone_name) {
             return Ok(ZoneArgument::Zone(found));
@@ -107,7 +107,7 @@ pub(crate) fn timestamp_at_zone(local: i64, name: &str) -> Result<i64> {
 }
 
 /// The timestamptz `instant` cut down to `unit` in the zone, or `None` for a unit that is not one of truncation: `timestamptz_trunc_zone`.
-pub(crate) fn truncate_timestamptz_in_zone(
+pub(super) fn truncate_timestamptz_in_zone(
     unit: DatetimeUnit,
     instant: i64,
     zone: &ZoneArgument,

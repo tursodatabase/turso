@@ -66,7 +66,7 @@ impl Default for Io {
 }
 
 #[derive(ValueEnum, Copy, Clone, Debug, PartialEq, Eq)]
-pub enum OutputMode {
+pub(crate) enum OutputMode {
     List,
     Pretty,
     Line,
@@ -82,26 +82,26 @@ impl std::fmt::Display for OutputMode {
 }
 
 pub struct Settings {
-    pub output_filename: String,
-    pub db_file: String,
-    pub null_value: String,
-    pub output_mode: OutputMode,
-    pub echo: bool,
-    pub is_stdout: bool,
+    pub(crate) output_filename: String,
+    pub(crate) db_file: String,
+    pub(crate) null_value: String,
+    pub(crate) output_mode: OutputMode,
+    pub(crate) echo: bool,
+    pub(crate) is_stdout: bool,
     pub io: Io,
-    pub timer: bool,
-    pub headers: bool,
-    pub mcp: bool,
-    pub sync_server_address: Option<String>,
-    pub sync_dir: Option<PathBuf>,
-    pub sync_max_databases: usize,
-    pub sync_workers: usize,
-    pub vfs: Option<String>,
-    pub flags: OpenFlags,
-    pub stats: bool,
+    pub(crate) timer: bool,
+    pub(crate) headers: bool,
+    pub(crate) mcp: bool,
+    pub(crate) sync_server_address: Option<String>,
+    pub(crate) sync_dir: Option<PathBuf>,
+    pub(crate) sync_max_databases: usize,
+    pub(crate) sync_workers: usize,
+    pub(crate) vfs: Option<String>,
+    pub(crate) flags: OpenFlags,
+    pub(crate) stats: bool,
 }
 
-pub fn open_flags(readonly: bool) -> OpenFlags {
+pub(crate) fn open_flags(readonly: bool) -> OpenFlags {
     let mut flags = OpenFlags::default();
     flags.set(OpenFlags::ReadOnly, readonly);
     flags
@@ -168,7 +168,7 @@ impl std::fmt::Display for Settings {
     }
 }
 
-pub fn get_writer(output: &str) -> Box<dyn Write> {
+pub(crate) fn get_writer(output: &str) -> Box<dyn Write> {
     match output {
         "" => Box::new(io::stdout()),
         _ => match std::fs::File::create(output) {
@@ -263,7 +263,7 @@ impl<'a> ApplyWriter<'a> {
         None
     }
 
-    pub fn flush_complete_statements(&mut self) -> io::Result<()> {
+    fn flush_complete_statements(&mut self) -> io::Result<()> {
         while let Some((end_inclusive, drain_len)) = Self::find_stmt_end(&self.buf) {
             // Copy stmt bytes [0..=end_inclusive]
             let stmt_bytes = self.buf[..=end_inclusive].to_vec();
@@ -275,7 +275,7 @@ impl<'a> ApplyWriter<'a> {
     }
 
     // Handle final trailing statement that ends with ';' followed only by ASCII whitespace.
-    pub fn finish(mut self) -> io::Result<()> {
+    pub(crate) fn finish(mut self) -> io::Result<()> {
         // Skip if buffer empty or no ';'
         if let Some(semicolon_pos) = self.buf.iter().rposition(|&b| b == b';') {
             // Are all bytes after ';' ASCII whitespace?
@@ -323,14 +323,14 @@ impl<'a> Write for ApplyWriter<'a> {
     }
 }
 
-pub trait ProgressSink {
+pub(crate) trait ProgressSink {
     fn on<S: Display>(&mut self, _p: S) {}
 }
 
-pub struct NoopProgress;
+pub(crate) struct NoopProgress;
 impl ProgressSink for NoopProgress {}
 
-pub struct StderrProgress;
+pub(crate) struct StderrProgress;
 
 impl ProgressSink for StderrProgress {
     fn on<S: Display>(&mut self, s: S) {
@@ -338,13 +338,13 @@ impl ProgressSink for StderrProgress {
     }
 }
 
-pub const BEFORE_HELP_MSG: &str = r#"
+pub(crate) const BEFORE_HELP_MSG: &str = r#"
 
 Turso SQL Shell Help
 ==============
 Welcome to the Turso SQL Shell! You can execute any standard SQL command here.
 In addition to standard SQL commands, the following special commands are available:"#;
-pub const AFTER_HELP_MSG: &str = r#"Usage Examples:
+pub(crate) const AFTER_HELP_MSG: &str = r#"Usage Examples:
 ---------------
 1. To quit the Turso SQL Shell:
    .quit

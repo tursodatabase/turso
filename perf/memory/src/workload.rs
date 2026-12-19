@@ -86,7 +86,7 @@ pub trait WorkloadObserver {
 /// No-op observer for callers that only need the workload executed.
 impl WorkloadObserver for () {}
 
-pub fn create_profile(
+fn create_profile(
     workload: WorkloadProfile,
     iterations: usize,
     batch_size: usize,

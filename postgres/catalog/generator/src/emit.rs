@@ -33,16 +33,49 @@ pub(crate) fn emit_catalog(code: &mut String, table: &Table) -> Result<(), Strin
     let table_name = Ident::new(&name.to_uppercase(), Span::call_site());
     let field_names: Vec<Ident> = fields.iter().map(Field::ident).collect();
 
-    let field_types = fields.iter().map(Field::rust_type);
+    // The schema owns the names and defaults of stored types. Keep the
+    // built-in rows static so a lookup does not have to copy their text.
+    let stored = name == "pg_type";
+    let generic = stored.then(|| quote! { <S = &'static str> });
+    let text = |field: &Field<'_>| stored && matches!(field.kind, crate::column::ColumnKind::Text);
+    let field_types = fields.iter().map(|field| {
+        if !text(field) {
+            field.rust_type()
+        } else if field.nullable {
+            quote! { Option<S> }
+        } else {
+            quote! { S }
+        }
+    });
     let struct_doc = format!(" A row of `{name}`.");
     code.push('\n');
     code.push_str(&formatted(quote! {
         #[doc = #struct_doc]
         #[derive(Debug, Clone, Copy, PartialEq)]
-        pub struct #struct_name {
+        pub struct #struct_name #generic {
             #(pub #field_names: #field_types,)*
         }
     }));
+
+    if stored {
+        let borrowed = fields.iter().zip(&field_names).map(|(field, ident)| {
+            if !text(field) {
+                quote! { self.#ident }
+            } else if field.nullable {
+                quote! { self.#ident.as_deref() }
+            } else {
+                quote! { self.#ident.as_str() }
+            }
+        });
+        code.push_str(&formatted(quote! {
+            impl #struct_name<String> {
+                /// Borrow the text of a stored catalog row.
+                pub fn as_ref(&self) -> #struct_name<&str> {
+                    #struct_name { #(#field_names: #borrowed,)* }
+                }
+            }
+        }));
+    }
 
     let mut rows = Vec::with_capacity(table.rows.len());
     for row in &table.rows {
@@ -493,7 +526,7 @@ declare unique index pg_namespace_oid_index 2685 on pg_namespace using btree(oid
         let mut code = String::new();
         emit_catalog(&mut code, &catalogs[0]).unwrap();
         assert!(code.contains(
-            "const CREATE_SQL: &'static str = \"CREATE TABLE pg_namespace(oid int4 PRIMARY KEY, \
+            "const CREATE_SQL: &'static str = \"CREATE TABLE pg_namespace(oid oid PRIMARY KEY, \
              nspname name NOT NULL, nspacl text) STRICT\";"
         ));
         assert!(!code.contains("pg_namespace_oid_index"));

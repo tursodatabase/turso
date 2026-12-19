@@ -14,7 +14,7 @@ use crate::Result;
 /// What a statement that makes an object stores for the names in the
 /// expressions of the object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StoredNames {
+pub(super) enum StoredNames {
     /// The names as the statement wrote them, so the text of the statement
     /// says what is stored.
     AsWritten,
@@ -28,7 +28,7 @@ pub enum StoredNames {
 /// schema with the schema it resolves to now, so the expressions keep that
 /// sequence or function after the search path changes. A dialect that does
 /// not bind names when an object is made keeps them as written.
-pub(crate) fn bind_names_in_stored_expressions(
+pub(super) fn bind_names_in_stored_expressions(
     stmt: &mut ast::Stmt,
     resolver: &Resolver,
 ) -> Result<StoredNames> {

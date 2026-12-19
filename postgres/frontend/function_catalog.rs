@@ -23,8 +23,8 @@ use turso_core::{
     CatalogApply, CmdContext, CreateFunction, DropFunction, Insn, LimboError, Numeric,
     ProgramBuilder, Value,
 };
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_DUPLICATE_FUNCTION, SQLSTATE_READ_ONLY_SQL_TRANSACTION, SQLSTATE_UNDEFINED_FUNCTION,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_DUPLICATE_FUNCTION, ERRCODE_READ_ONLY_SQL_TRANSACTION, ERRCODE_UNDEFINED_FUNCTION,
 };
 
 use crate::catalog_writer::{CatalogWriter, Duplicates, RowRegs};
@@ -36,7 +36,7 @@ use crate::schema_init::TableInit;
 use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
 use crate::sql_functions::{created_definition, function_namespace, Definition, SqlFunction};
 
-pub(crate) const FUNCTIONS_TABLE_NAME: &str = "__turso_internal_functions";
+const FUNCTIONS_TABLE_NAME: &str = "__turso_internal_functions";
 
 /// `sql` is the text of the CREATE FUNCTION statement. `pronargs` is the
 /// number of parameters: a schema has one function of a name for each
@@ -196,7 +196,7 @@ pub(crate) fn emit_create_function(
     );
     match existing {
         Some(_) if !create.or_replace => Err(sqlstate_error(
-            SQLSTATE_DUPLICATE_FUNCTION,
+            ERRCODE_DUPLICATE_FUNCTION,
             format!("function \"{name}\" already exists with same argument types"),
             None,
         )),
@@ -289,7 +289,7 @@ pub(crate) fn emit_drop_function(
             None if drop.if_exists => {}
             None => {
                 return Err(sqlstate_error(
-                    SQLSTATE_UNDEFINED_FUNCTION,
+                    ERRCODE_UNDEFINED_FUNCTION,
                     format!("function {name} does not exist"),
                     None,
                 ))
@@ -345,7 +345,7 @@ fn open_functions_writer(
 ) -> turso_core::Result<CatalogWriter> {
     CatalogWriter::open_table(program, schema, FUNCTIONS_TABLE_NAME, 0)?.ok_or_else(|| {
         sqlstate_error(
-            SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+            ERRCODE_READ_ONLY_SQL_TRANSACTION,
             "the database has no functions table",
             None,
         )

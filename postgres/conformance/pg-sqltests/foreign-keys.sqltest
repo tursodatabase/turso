@@ -1670,6 +1670,135 @@ expect error {
     insert or update on table "c" violates foreign key constraint "c_k_fkey"
 }
 
+# The UPDATE removes the parent key 1 of row 2 first, and then keeps the
+# child key of row 2. PostgreSQL checks the kept key of row 2 only when the
+# current transaction inserted the row, but its parent-side check fails in
+# either case, so it fails with 23503. tursopg refused the update with 0A000.
+test fk-self-reference-update-removes-the-parent-of-a-kept-key {
+    CREATE TABLE t (id int PRIMARY KEY, pid int REFERENCES t (id));
+    INSERT INTO t VALUES (1, NULL), (2, 1);
+    UPDATE t SET id = id + 10;
+}
+@sqlstate 23503
+expect error {
+    update or delete on table "t" violates foreign key constraint "t_pid_fkey" on table "t"
+}
+
+# The SET DEFAULT action of row 1 writes the key (6, '6'), which has no parent
+# row, into row 2. Then the UPDATE keeps that key in row 2. The action wrote
+# row 2 in the current transaction, so PostgreSQL checks the key and fails
+# with 23503. tursopg refused the update with 0A000.
+test fk-self-reference-update-keeps-a-key-that-set-default-wrote {
+    CREATE TABLE t (id int, k text, pid int DEFAULT 6, pk text DEFAULT '6', PRIMARY KEY (id, k), FOREIGN KEY (pid, pk) REFERENCES t (id, k) ON UPDATE SET DEFAULT);
+    INSERT INTO t VALUES (1, 'a', NULL, NULL), (2, 'b', 1, 'a');
+    UPDATE t SET id = 5;
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "t" violates foreign key constraint "t_pid_pk_fkey"
+}
+
+# One UPDATE moves the parent key 1 from row 1 to row 3, and keeps the key of
+# row 2, which references 1. PostgreSQL does not check row 2, because its key
+# did not change. It checks the NO ACTION key for the old parent key 1 at the
+# end of the statement, when row 3 has the key 1. tursopg checks row 2 when
+# the scan reaches it, and no row has the key 1 then. The change of row 1
+# counted that missing parent, so tursopg leaves the count, and row 3 takes
+# it back.
+test fk-self-reference-update-moves-parent-key-of-unchanged-child {
+    CREATE TABLE t (id int PRIMARY KEY, pid int REFERENCES t (id), v int);
+    INSERT INTO t VALUES (1, NULL, 0), (2, 1, 0), (3, NULL, 0);
+    UPDATE t SET id = CASE id WHEN 1 THEN 5 WHEN 3 THEN 1 ELSE id END;
+    SELECT id, pid, v FROM t ORDER BY id;
+}
+expect {
+    1||0
+    2|1|0
+    5||0
+}
+
+# The CASCADE action of p updates t, and that UPDATE removes the parent key 1
+# of row 2 of t before it keeps the key of row 2. As for an UPDATE of t,
+# PostgreSQL fails with 23503. The key pid is not the key whose action runs.
+# The messages differ: the action takes back its counts while the statement
+# runs, so tursopg does not know which violation came first.
+test fk-cascade-removes-the-parent-of-a-kept-self-reference-key {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE t (id int PRIMARY KEY REFERENCES p (id) ON UPDATE CASCADE, pid int REFERENCES t (id));
+    INSERT INTO p VALUES (1), (2);
+    INSERT INTO t VALUES (1, NULL), (2, 1);
+    UPDATE p SET id = id + 10;
+}
+@sqlstate 23503
+expect error {}
+
+# The SET NULL action of key a writes row 2 and keeps its key b, whose parent
+# key 1 the UPDATE removed. Row 3 then gives the key 1 back, so PostgreSQL
+# accepts the update.
+test fk-set-null-action-keeps-another-key-whose-parent-comes-back {
+    CREATE TABLE t (id int PRIMARY KEY, a int REFERENCES t (id) ON UPDATE SET NULL, b int REFERENCES t (id));
+    INSERT INTO t VALUES (1, NULL, NULL), (2, 1, 1), (3, NULL, NULL);
+    UPDATE t SET id = CASE id WHEN 1 THEN 10 WHEN 3 THEN 1 ELSE id END;
+    SELECT id, a, b FROM t ORDER BY id;
+}
+expect {
+    1||
+    2||1
+    10||
+}
+
+# INSERT ... ON CONFLICT DO UPDATE checks the keys as UPDATE does.
+test fk-self-reference-upsert-keeps-a-key-whose-parent-comes-back {
+    CREATE TABLE t (id int PRIMARY KEY, pid int REFERENCES t (id));
+    INSERT INTO t VALUES (1, NULL), (2, 1), (3, NULL);
+    INSERT INTO t VALUES (1, NULL), (2, 1), (3, NULL) ON CONFLICT (id) DO UPDATE SET id = CASE t.id WHEN 1 THEN 10 WHEN 3 THEN 1 ELSE t.id END, pid = t.pid;
+    SELECT id, pid FROM t ORDER BY id;
+}
+expect {
+    1|
+    2|1
+    10|
+}
+
+# Rows 2 and 3 both keep the key 1, whose parent row the UPDATE removes. The
+# error reports the first violation, the parent-side check of key 1, as in
+# PostgreSQL.
+test fk-self-reference-update-removes-the-parent-of-two-kept-keys {
+    CREATE TABLE t (id int PRIMARY KEY, pid int REFERENCES t (id));
+    INSERT INTO t VALUES (1, NULL), (2, 1), (3, 1);
+    UPDATE t SET id = id + 10;
+}
+@sqlstate 23503
+expect error {
+    update or delete on table "t" violates foreign key constraint "t_pid_fkey" on table "t"
+}
+
+# Row 3 keeps the key b = 1, whose parent row the UPDATE removed, and row 4
+# keeps the RESTRICT key a = 2, whose parent row the UPDATE also removed.
+# PostgreSQL reports the NO ACTION key b with 23503. A kept key does not
+# take back the count of key b, so the count still reports it first.
+test fk-self-reference-update-keeps-a-no-action-key-and-a-restrict-key {
+    CREATE TABLE t (id int PRIMARY KEY, a int REFERENCES t (id) ON UPDATE RESTRICT, b int REFERENCES t (id));
+    INSERT INTO t VALUES (1, NULL, NULL), (2, NULL, NULL), (3, NULL, 1), (4, 2, NULL);
+    UPDATE t SET id = id + 10;
+}
+@sqlstate 23503
+expect error {
+    update or delete on table "t" violates foreign key constraint "t_b_fkey" on table "t"
+}
+
+# The SET NULL action of key a, which the DELETE starts, writes row 2 and
+# keeps its key b, whose parent row the DELETE removed. PostgreSQL fails with
+# 23503 (differential fuzzer, seed 2771374633641765295 of the foreign-keys
+# profile). The messages differ: PostgreSQL reports the parent-side check.
+test fk-delete-set-null-action-keeps-another-key-whose-parent-it-removed {
+    CREATE TABLE t (id int PRIMARY KEY, a int REFERENCES t (id) ON DELETE SET NULL, b int REFERENCES t (id));
+    INSERT INTO t VALUES (1, NULL, NULL), (2, 1, 1);
+    DELETE FROM t WHERE id = 1;
+}
+@sqlstate 23503
+expect error {}
+
 # The key (d, d2) has an unconverted column, d (a date child of a date
 # parent), and a converted column, d2 (a date child of a timestamp parent).
 # The action gets the OLD value of d with the parent type, and the OLD value

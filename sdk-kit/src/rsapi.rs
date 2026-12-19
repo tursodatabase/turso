@@ -743,11 +743,11 @@ impl From<Box<LimboError>> for TursoError {
 impl From<LimboError> for TursoError {
     fn from(value: LimboError) -> Self {
         match value {
-            // A Raise is a constraint error that carries its own conflict
-            // resolution, and SQLite reports it as SQLITE_CONSTRAINT.
             LimboError::ForeignKeyConstraint(e) | LimboError::Constraint(e) => {
                 TursoError::Constraint(e)
             }
+            // A Raise is a RAISE(ABORT | FAIL | ROLLBACK) error, and SQLite
+            // reports it as SQLITE_CONSTRAINT.
             LimboError::Raise(_, e) => TursoError::Constraint(e.to_string()),
             LimboError::ConstraintViolation(violation) => TursoError::Constraint(violation.message),
             e if e.is_constraint_failure() => TursoError::Constraint(e.to_string()),

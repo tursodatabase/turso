@@ -79,10 +79,10 @@
 //!
 //! | bki type                                          | column type |
 //! |---------------------------------------------------|-------------|
-//! | `bool`, `name`, `text`, `int2`, `int4`, `int8`, `float4`, `int2vector`, `oidvector`, `timestamptz`, `bytea` | the bki type |
+//! | `bool`, `name`, `text`, `oid`, `int2`, `int4`, `int8`, `float4`, `int2vector`, `oidvector`, `timestamptz`, `bytea` | the bki type |
 //! | `char`                                            | `"char"`    |
-//! | `oid`, `regproc`, `xid`                           | `int4`      |
-//! | `_oid`, `_int2`, `_float4`, `_char`, `_text`      | the column type of the element and `[]`, such as `int4[]` and `"char"[]` |
+//! | `regproc`, `xid`                                  | `int4`      |
+//! | `_oid`, `_int2`, `_float4`, `_char`, `_text`      | the column type of the element and `[]`, such as `oid[]` and `"char"[]` |
 //! | `pg_node_tree`, `_aclitem`, `pg_lsn`, `anyarray`, `_pg_statistic`, `pg_ndistinct`, `pg_dependencies`, `pg_mcv_list` | `text` |
 //!
 //! The table is STRICT, so a column has the type that it names, and holds
@@ -119,6 +119,7 @@ mod bki;
 mod column;
 mod defaults;
 mod emit;
+pub mod errcodes;
 #[allow(dead_code)]
 #[path = "../../src/float_out.rs"]
 mod float_out;
@@ -211,7 +212,7 @@ fn catalogs(upstream: &Upstream) -> Result<Vec<bki::Catalog>, String> {
 }
 
 /// The built-in rows of a catalog: the values of each row, in the order of the table.
-pub type BuiltinValues = Vec<Vec<SqlValue>>;
+type BuiltinValues = Vec<Vec<SqlValue>>;
 
 /// The SQL values of the rows of each catalog of the file, under the name
 /// of the catalog, in the order of its table: what its built-in rows

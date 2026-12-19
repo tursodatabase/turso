@@ -6,31 +6,31 @@ use crate::pg_type::fits_in_i64;
 use crate::pg_type::float_operators::{float8_div, float8_mul};
 use turso_core::Result;
 
-pub(crate) fn cash_eq(c1: Cash, c2: Cash) -> bool {
+fn cash_eq(c1: Cash, c2: Cash) -> bool {
     c1 == c2
 }
 
-pub(crate) fn cash_ne(c1: Cash, c2: Cash) -> bool {
+fn cash_ne(c1: Cash, c2: Cash) -> bool {
     c1 != c2
 }
 
-pub(crate) fn cash_lt(c1: Cash, c2: Cash) -> bool {
+fn cash_lt(c1: Cash, c2: Cash) -> bool {
     c1 < c2
 }
 
-pub(crate) fn cash_le(c1: Cash, c2: Cash) -> bool {
+fn cash_le(c1: Cash, c2: Cash) -> bool {
     c1 <= c2
 }
 
-pub(crate) fn cash_gt(c1: Cash, c2: Cash) -> bool {
+fn cash_gt(c1: Cash, c2: Cash) -> bool {
     c1 > c2
 }
 
-pub(crate) fn cash_ge(c1: Cash, c2: Cash) -> bool {
+fn cash_ge(c1: Cash, c2: Cash) -> bool {
     c1 >= c2
 }
 
-pub(crate) fn cash_cmp(c1: Cash, c2: Cash) -> i32 {
+fn cash_cmp(c1: Cash, c2: Cash) -> i32 {
     match c1.cmp(&c2) {
         std::cmp::Ordering::Less => -1,
         std::cmp::Ordering::Equal => 0,
@@ -76,82 +76,82 @@ fn cash_div_int64(c: Cash, i: i64) -> Result<Cash> {
     Ok(c / i)
 }
 
-pub(crate) fn cash_pl(c1: Cash, c2: Cash) -> Result<Cash> {
+fn cash_pl(c1: Cash, c2: Cash) -> Result<Cash> {
     cash_pl_cash(c1, c2)
 }
 
-pub(crate) fn cash_mi(c1: Cash, c2: Cash) -> Result<Cash> {
+fn cash_mi(c1: Cash, c2: Cash) -> Result<Cash> {
     cash_mi_cash(c1, c2)
 }
 
-pub(crate) fn cash_div_cash(dividend: Cash, divisor: Cash) -> Result<f64> {
+fn cash_div_cash(dividend: Cash, divisor: Cash) -> Result<f64> {
     if divisor == 0 {
         return Err(division_by_zero());
     }
     Ok(dividend as f64 / divisor as f64)
 }
 
-pub(crate) fn cash_mul_flt8(c: Cash, f: f64) -> Result<Cash> {
+fn cash_mul_flt8(c: Cash, f: f64) -> Result<Cash> {
     cash_mul_float8(c, f)
 }
 
-pub(crate) fn flt8_mul_cash(f: f64, c: Cash) -> Result<Cash> {
+fn flt8_mul_cash(f: f64, c: Cash) -> Result<Cash> {
     cash_mul_float8(c, f)
 }
 
-pub(crate) fn cash_div_flt8(c: Cash, f: f64) -> Result<Cash> {
+fn cash_div_flt8(c: Cash, f: f64) -> Result<Cash> {
     cash_div_float8(c, f)
 }
 
-pub(crate) fn cash_mul_flt4(c: Cash, f: f32) -> Result<Cash> {
+fn cash_mul_flt4(c: Cash, f: f32) -> Result<Cash> {
     cash_mul_float8(c, f64::from(f))
 }
 
-pub(crate) fn flt4_mul_cash(f: f32, c: Cash) -> Result<Cash> {
+fn flt4_mul_cash(f: f32, c: Cash) -> Result<Cash> {
     cash_mul_float8(c, f64::from(f))
 }
 
-pub(crate) fn cash_div_flt4(c: Cash, f: f32) -> Result<Cash> {
+fn cash_div_flt4(c: Cash, f: f32) -> Result<Cash> {
     cash_div_float8(c, f64::from(f))
 }
 
-pub(crate) fn cash_mul_int8(c: Cash, i: i64) -> Result<Cash> {
+fn cash_mul_int8(c: Cash, i: i64) -> Result<Cash> {
     cash_mul_int64(c, i)
 }
 
-pub(crate) fn int8_mul_cash(i: i64, c: Cash) -> Result<Cash> {
+fn int8_mul_cash(i: i64, c: Cash) -> Result<Cash> {
     cash_mul_int64(c, i)
 }
 
-pub(crate) fn cash_div_int8(c: Cash, i: i64) -> Result<Cash> {
+fn cash_div_int8(c: Cash, i: i64) -> Result<Cash> {
     cash_div_int64(c, i)
 }
 
-pub(crate) fn cash_mul_int4(c: Cash, i: i32) -> Result<Cash> {
+fn cash_mul_int4(c: Cash, i: i32) -> Result<Cash> {
     cash_mul_int64(c, i64::from(i))
 }
 
-pub(crate) fn int4_mul_cash(i: i32, c: Cash) -> Result<Cash> {
+fn int4_mul_cash(i: i32, c: Cash) -> Result<Cash> {
     cash_mul_int64(c, i64::from(i))
 }
 
-pub(crate) fn cash_div_int4(c: Cash, i: i32) -> Result<Cash> {
+fn cash_div_int4(c: Cash, i: i32) -> Result<Cash> {
     cash_div_int64(c, i64::from(i))
 }
 
-pub(crate) fn cash_mul_int2(c: Cash, s: i16) -> Result<Cash> {
+fn cash_mul_int2(c: Cash, s: i16) -> Result<Cash> {
     cash_mul_int64(c, i64::from(s))
 }
 
-pub(crate) fn int2_mul_cash(s: i16, c: Cash) -> Result<Cash> {
+fn int2_mul_cash(s: i16, c: Cash) -> Result<Cash> {
     cash_mul_int64(c, i64::from(s))
 }
 
-pub(crate) fn cash_div_int2(c: Cash, s: i16) -> Result<Cash> {
+fn cash_div_int2(c: Cash, s: i16) -> Result<Cash> {
     cash_div_int64(c, i64::from(s))
 }
 
-pub(crate) fn cashlarger(c1: Cash, c2: Cash) -> Cash {
+fn cashlarger(c1: Cash, c2: Cash) -> Cash {
     if c1 > c2 {
         c1
     } else {
@@ -159,7 +159,7 @@ pub(crate) fn cashlarger(c1: Cash, c2: Cash) -> Cash {
     }
 }
 
-pub(crate) fn cashsmaller(c1: Cash, c2: Cash) -> Cash {
+fn cashsmaller(c1: Cash, c2: Cash) -> Cash {
     if c1 < c2 {
         c1
     } else {

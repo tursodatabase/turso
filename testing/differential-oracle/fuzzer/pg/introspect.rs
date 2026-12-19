@@ -32,72 +32,72 @@ use super::engine::{Engine, Row};
 
 /// The schemas that the PostgreSQL mode uses. `public` is the default; the
 /// others are the extra schemas of the generator's [`Schema`].
-pub const SCHEMAS: [&str; 3] = ["public", "auth", "billing"];
+pub(super) const SCHEMAS: [&str; 3] = ["public", "auth", "billing"];
 
 /// The default schema, which [`sql_gen::Table::database`] writes as `None`.
-pub const DEFAULT_SCHEMA: &str = "public";
+pub(super) const DEFAULT_SCHEMA: &str = "public";
 
 /// One engine's catalog, sorted by names so that it does not depend on the
 /// collation of either engine.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Catalog {
-    pub tables: Vec<CatalogTable>,
-    pub indexes: Vec<CatalogIndex>,
-    pub foreign_keys: Vec<CatalogForeignKey>,
+pub(super) struct Catalog {
+    pub(super) tables: Vec<CatalogTable>,
+    indexes: Vec<CatalogIndex>,
+    pub(super) foreign_keys: Vec<CatalogForeignKey>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CatalogTable {
-    pub schema: String,
-    pub name: String,
+pub(super) struct CatalogTable {
+    pub(super) schema: String,
+    pub(super) name: String,
     /// The columns in table order.
-    pub columns: Vec<CatalogColumn>,
+    pub(super) columns: Vec<CatalogColumn>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CatalogColumn {
-    pub name: String,
+pub(super) struct CatalogColumn {
+    pub(super) name: String,
     /// The type as `format_type` prints it, e.g. `character varying(16)`.
-    pub type_name: String,
-    pub not_null: bool,
+    type_name: String,
+    not_null: bool,
     /// The default expression as `pg_get_expr` prints it.
-    pub default: Option<String>,
+    default: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CatalogIndex {
-    pub schema: String,
-    pub table: String,
-    pub name: String,
-    pub unique: bool,
-    pub primary: bool,
-    pub partial: bool,
+struct CatalogIndex {
+    schema: String,
+    table: String,
+    name: String,
+    unique: bool,
+    primary: bool,
+    partial: bool,
     /// The index belongs to a PRIMARY KEY or UNIQUE constraint.
-    pub backs_constraint: bool,
+    backs_constraint: bool,
     /// The key columns in key order. `None` is an expression.
-    pub columns: Vec<Option<String>>,
+    columns: Vec<Option<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CatalogForeignKey {
-    pub schema: String,
-    pub table: String,
-    pub name: String,
-    pub columns: Vec<String>,
-    pub parent_schema: String,
-    pub parent_table: String,
-    pub parent_columns: Vec<String>,
-    pub on_update: FkAction,
-    pub on_delete: FkAction,
+pub(super) struct CatalogForeignKey {
+    schema: String,
+    table: String,
+    name: String,
+    columns: Vec<String>,
+    parent_schema: String,
+    parent_table: String,
+    parent_columns: Vec<String>,
+    on_update: FkAction,
+    on_delete: FkAction,
     /// `pg_constraint.condeferred`: DEFERRABLE INITIALLY DEFERRED.
-    pub deferred: bool,
+    deferred: bool,
 }
 
 impl Catalog {
     /// The declared type of every column, as the generator writes the
     /// qualified table name (`schema.table`, or `table` in the default
     /// schema) and the type name (`varchar(8)` for `character varying(8)`).
-    pub fn column_type_names(&self) -> impl Iterator<Item = (String, &str, String)> + '_ {
+    pub(super) fn column_type_names(&self) -> impl Iterator<Item = (String, &str, String)> + '_ {
         self.tables.iter().flat_map(|table| {
             let key = match database_of(&table.schema) {
                 Some(schema) => format!("{schema}.{}", table.name),
@@ -116,14 +116,14 @@ impl Catalog {
 
 impl CatalogTable {
     /// The schema-qualified, quoted name to use in SQL.
-    pub fn sql_name(&self) -> String {
+    pub(super) fn sql_name(&self) -> String {
         qualified_sql_name(&self.schema, &self.name)
     }
 }
 
 impl CatalogForeignKey {
     /// A label for messages, e.g. `billing.seats(org, code) -> auth.tenants(org, code)`.
-    pub fn label(&self) -> String {
+    pub(super) fn label(&self) -> String {
         format!(
             "{}.{} {} ({}) -> {}.{}({})",
             self.schema,
@@ -139,7 +139,7 @@ impl CatalogForeignKey {
     /// A query that counts the child rows whose key has no NULL and no
     /// parent row. PostgreSQL's default MATCH SIMPLE does not check a key
     /// with a NULL.
-    pub fn orphan_count_query(&self) -> String {
+    pub(super) fn orphan_count_query(&self) -> String {
         let join = self
             .columns
             .iter()
@@ -163,7 +163,7 @@ impl CatalogForeignKey {
 }
 
 /// A quoted identifier.
-pub fn quote(name: &str) -> String {
+pub(super) fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
@@ -181,7 +181,7 @@ fn schema_list() -> String {
 
 /// Read the catalog of one engine. `avoided` are the known gaps that the
 /// reading works around.
-pub fn read_catalog(engine: &mut dyn Engine, avoided: &AvoidedGaps) -> Result<Catalog> {
+pub(super) fn read_catalog(engine: &mut dyn Engine, avoided: &AvoidedGaps) -> Result<Catalog> {
     let schemas = schema_list();
     let name = engine.name();
 
@@ -421,7 +421,7 @@ fn parse_fk_action(code: &str, engine: &str) -> Result<FkAction> {
 ///   indexes of PRIMARY KEY and UNIQUE constraints, are matched by their
 ///   columns, not by name. PostgreSQL makes up their names and cuts them at
 ///   63 bytes, and the generator never uses these names.
-pub fn compare_catalogs(
+pub(super) fn compare_catalogs(
     postgres: &Catalog,
     turso: &Catalog,
     avoided: &AvoidedGaps,
@@ -539,7 +539,7 @@ fn diff_items<T: PartialEq + std::fmt::Debug>(
 }
 
 /// Build the generator's schema from a catalog.
-pub fn catalog_to_schema(catalog: &Catalog) -> Result<Schema> {
+pub(super) fn catalog_to_schema(catalog: &Catalog) -> Result<Schema> {
     let mut schema = Schema {
         attached_databases: SCHEMAS
             .iter()

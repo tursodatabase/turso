@@ -209,7 +209,7 @@ impl SchemaPrivilegeQuery {
                 "create with grant option" => (Privileges::CREATE, true),
                 _ => {
                     return Err(sqlstate_error(
-                        turso_pg_parser::sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
+                        turso_pg_catalog::errcodes::ERRCODE_INVALID_PARAMETER_VALUE,
                         format!("unrecognized privilege type: \"{chunk}\""),
                         None,
                     ))
@@ -512,7 +512,7 @@ pub(crate) fn schemas_naming_role(schema: &Schema, oid: i64) -> Vec<(i64, String
 
 /// Whether DROP SCHEMA of the built-in schema `namespace` deletes a stored
 /// row that replaced its built-in row, which has a tombstone already.
-pub(crate) fn replaces_builtin_row(schema: &Schema, namespace: NamespaceId) -> bool {
+pub(super) fn replaces_builtin_row(schema: &Schema, namespace: NamespaceId) -> bool {
     builtin_row(namespace).is_some()
         && schema_state(schema)
             .is_some_and(|state| state.namespace_acls.stored.contains_key(&namespace))
@@ -520,7 +520,7 @@ pub(crate) fn replaces_builtin_row(schema: &Schema, namespace: NamespaceId) -> b
 
 /// Emits the instruction that forgets the privileges of `namespace`, which
 /// the statement drops.
-pub(crate) fn emit_forget(program: &mut ProgramBuilder, namespace: NamespaceId) {
+pub(super) fn emit_forget(program: &mut ProgramBuilder, namespace: NamespaceId) {
     emit_catalog_apply(program, NamespaceAclDropped { namespace }, vec![]);
 }
 

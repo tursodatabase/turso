@@ -140,6 +140,21 @@ tursopg reads, as a `pg_node_tree` is a form that only PostgreSQL reads.
 condition that it cannot print in that form, it prints the text that
 `CREATE POLICY` wrote. A policy that names `PUBLIC` and other roles has
 `polroles = '{0}'`, as in PostgreSQL.
+`pg_constraint` is a stored table with one row for each PRIMARY KEY, UNIQUE,
+FOREIGN KEY and CHECK constraint of a table. A constraint gets its oid when it
+is made and keeps it. It also shows the rows of the constraints of
+PostgreSQL's system catalogs, which come from the running binary. `conkey` and
+`confkey` are arrays of column numbers, and `conindid` is the index that
+PostgreSQL chooses when it makes the constraint. `ALTER TABLE ... DROP COLUMN`
+gives the later columns new numbers in `pg_attribute`, and `conkey` and
+`confkey` follow them. `conbin` holds the expression of a CHECK in a form that
+only tursopg reads, and `pg_get_expr(conbin, conrelid)` prints it.
+`conpfeqop`, `conppeqop` and `conffeqop` of a foreign key are NULL. The oids
+are in the order in which PostgreSQL makes the constraints of a table, but
+the CHECK constraints of a table come before those of its columns. Two
+constraints of a new table with the same name are refused with 42710. A
+table has no rows for its NOT NULL constraints (`contype` `n` in
+PostgreSQL 18), and a domain has no rows for its CHECK constraints.
 `pg_description` has the 3,675 built-in comments of PostgreSQL 18 and the
 comments that `COMMENT ON` stored. The built-in comments come from the running
 binary and are not stored in the database file, so a newer binary shows its own
@@ -159,6 +174,20 @@ lists. Dropping a relation, a
 column, a function or a schema deletes its comments. The public schema reports
 `pg_database_owner` as its owner, with CREATE and USAGE for that role and USAGE
 for PUBLIC. These are catalog defaults; role management is not implemented.
+`pg_depend` is a stored table. The statement that makes an object writes the
+rows of its dependencies, and the statement that drops it deletes them. It
+has these rows: a table depends on its schema; an index depends on its key
+columns, or on its PRIMARY KEY or UNIQUE constraint; a constraint depends on
+its columns, and a foreign key on the referenced columns and their index; a
+column default depends on its column and on each relation that it names; a
+sequence that a column owns depends on the column, with `deptype` `i` for the
+sequence of an identity column and `a` for the sequence of a serial column or
+of `ALTER SEQUENCE ... OWNED BY`. `pg_depend` also shows the rows of the
+objects of PostgreSQL itself, which come from the running binary.
+`refobjsubid` is the number of a column. `ALTER TABLE ... DROP COLUMN` gives
+the later columns new numbers in `pg_attribute`, and `refobjsubid` follows
+them. PostgreSQL has rows that tursopg does not have, such as the row of the
+row type of a table and the row of a sequence on its schema.
 `pg_depend` has the rows of each view's `_RETURN` rule: the rule is part of
 the view, and depends on each table and view that the view reads, as whole
 relations and not column by column. The rule is in `pg_rewrite` and the
@@ -344,8 +373,8 @@ Type mapping: serial, smallserial and bigserial (and serial2/4/8) become
 `int4`, `smallint` and `bigint` with `NOT NULL DEFAULT nextval(...)` and an
 implicit sequence named `<table>_<column>_seq`, or, when a relation of the
 schema has that name, the first of `<table>_<column>_seq1`, `..._seq2`, ...
-that none has. A primary key of one smallint, integer or bigint column is the
-rowid of its table and has no index of its own. boolean, smallint, integer, bigint, uuid, date, time, timestamp[tz], bytea, json, jsonb, inet,
+that none has. A primary key of one smallint, integer, bigint or oid column is the
+rowid of its table and has no index of its own. A negative integer that a single-row INSERT, an INSERT ... SELECT, an UPDATE or an upsert gives to an oid key fails with 22003, where PostgreSQL wraps it around, so that -1 is 4294967295 (`gaps/oid-primary-key.sqltest`). boolean, smallint, integer, bigint, uuid, date, time, timestamp[tz], bytea, json, jsonb, inet,
 cidr, macaddr, macaddr8 map to Turso custom types. varchar(n), char(n) and
 numeric(p,s) keep their type modifiers; type modifiers on any other type,
 including time(p), timestamp(p) and bit(n), are rejected. xml, tsvector/tsquery,
@@ -660,6 +689,7 @@ that pair, so Turso accepts a comparison that PostgreSQL rejects.
 | JSONB subscripting | ❌ Not supported | |
 | JSON data type | ✅ Supported | A value is stored as it is written, with its spaces, and only its syntax is checked, as in PostgreSQL. A cast to `json[]` checks each element so, and gives an array of json. Casts follow PostgreSQL's pg_cast rows. A json column, or a column of a domain over json, cannot be a column of an index, a UNIQUE constraint or a PRIMARY KEY: the statement fails with 42704, as in PostgreSQL |
 | array_to_json | ✅ Supported | |
+| json_array_length / jsonb_array_length | ✅ Supported | |
 | to_json / to_jsonb / row_to_json | 🟡 Partial | A value is written by its type, as PostgreSQL writes it; to_jsonb uses the jsonb output format. The row of a table, as `to_json(t)`, `to_json(t.*)` or `row_to_json(t [, pretty])`, is written as a JSON object, and is NULL when an outer join left it out. The row of a subquery, a view or a table without a rowid that an outer join can leave out fails with `0A000` |
 | json_strip_nulls | 🟡 Partial | Input nested deeper than 1000 levels errors with `stack depth limit exceeded`, where PostgreSQL's limit depends on `max_stack_depth`; a text or jsonb argument is accepted, where PostgreSQL only takes json; `jsonb_strip_nulls` is not supported |
 | json_each | 🟡 Partial | Returns `key` (text) and `value` (json), accepts WITH ORDINALITY and column aliases. The wire protocol describes `value` as `text` (OID 25), where PostgreSQL describes it as `json` (OID 114). Input nested deeper than 1000 levels errors with `stack depth limit exceeded`, where PostgreSQL's limit depends on `max_stack_depth`; a text or jsonb argument is accepted, where PostgreSQL only takes json. `jsonb_each`, `json_each_text`, `jsonb_each_text` and the other functions that return members are not supported |

@@ -19,10 +19,10 @@ use crate::functions::{
 };
 use turso_core::native_ext::FunctionArity;
 use turso_core::{LimboError, Numeric, OpenOptions, Register, Result, Value};
-use turso_pg_catalog::printf_g;
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_DATETIME_FIELD_OVERFLOW, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_DATETIME_FIELD_OVERFLOW, ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
 };
+use turso_pg_catalog::printf_g;
 
 pub(crate) fn register_datetime_functions(options: OpenOptions) -> OpenOptions {
     options
@@ -209,7 +209,7 @@ fn make_timestamp(args: &[Register]) -> Result<Option<i64>> {
             .expect("make_timestamp returns early on a null argument");
         i32::try_from(value).map_err(|_| {
             sqlstate_error(
-                SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+                ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
                 "integer out of range",
                 None,
             )
@@ -240,8 +240,7 @@ fn make_timestamp_internal(
     let date_text = format!("{year}-{month:02}-{day:02}");
     let seconds_text = printf_g(sec, 2);
     let time_text = format!("{hour}:{min:02}:{seconds_text}");
-    let overflow =
-        |message: String| sqlstate_error(SQLSTATE_DATETIME_FIELD_OVERFLOW, message, None);
+    let overflow = |message: String| sqlstate_error(ERRCODE_DATETIME_FIELD_OVERFLOW, message, None);
     let bc = year < 0;
     let mut tm = Tm {
         year: if bc { year.wrapping_neg() } else { year },
@@ -361,14 +360,14 @@ fn float8_timestamptz(args: &[Register]) -> Result<Option<i64>> {
     };
     let out_of_range = || {
         sqlstate_error(
-            SQLSTATE_DATETIME_FIELD_OVERFLOW,
+            ERRCODE_DATETIME_FIELD_OVERFLOW,
             format!("timestamp out of range: \"{}\"", printf_g(seconds, 0)),
             None,
         )
     };
     if seconds.is_nan() {
         return Err(sqlstate_error(
-            SQLSTATE_DATETIME_FIELD_OVERFLOW,
+            ERRCODE_DATETIME_FIELD_OVERFLOW,
             "timestamp cannot be NaN",
             None,
         ));
