@@ -11,7 +11,7 @@ use crate::schema::{Column, ColumnLayout, GeneratedType, Table};
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::plan::ColumnMask;
-use crate::translate::stmt_journal::any_effective_replace;
+use crate::translate::stmt_journal::{any_effective_replace, check_reads_changed_column};
 use crate::{
     ast, emit_explain,
     error::{SQLITE_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_PRIMARYKEY},
@@ -34,7 +34,7 @@ use crate::{
             emit_constraint_values_output, emit_dml_partial_index_where, emit_returning_results,
             emit_returning_scan_back, emit_table_column, restore_returning_row_image_in_cache,
             seed_returning_row_image_in_cache, translate_expr, translate_expr_no_constant_opt,
-            walk_expr, NoConstantOptReason, ReturningBufferCtx, WalkControl,
+            NoConstantOptReason, ReturningBufferCtx,
         },
         fkeys::{
             affected_parent_fks_for_update, emit_fk_update_checks, fire_fk_update_actions,
@@ -1873,34 +1873,9 @@ fn emit_update_insns<'a>(
         }
 
         if !btree_table.check_constraints.is_empty() {
-            // As SQLite's checkConstraintUnchanged, a CHECK runs when it reads
-            // a column that the UPDATE changes, or the rowid when the UPDATE
-            // changes the rowid.
             let mut relevant_checks: Vec<CheckConstraint> = Vec::new();
             for check in &btree_table.check_constraints {
-                let mut reads_changed = false;
-                walk_expr(
-                    check.bound_expr(),
-                    &mut |e: &ast::Expr| -> Result<WalkControl> {
-                        reads_changed |= match e {
-                            ast::Expr::Column {
-                                column,
-                                is_rowid_alias,
-                                table: _table,
-                                database: _database,
-                            } => {
-                                affected_columns.get(*column) || (*is_rowid_alias && updates_rowid)
-                            }
-                            ast::Expr::RowId {
-                                table: _table,
-                                database: _database,
-                            } => updates_rowid,
-                            _ => false,
-                        };
-                        Ok(WalkControl::Continue)
-                    },
-                )?;
-                if reads_changed {
+                if check_reads_changed_column(check, &affected_columns, updates_rowid)? {
                     relevant_checks.push(check.clone());
                 }
             }

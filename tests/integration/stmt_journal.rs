@@ -1244,6 +1244,40 @@ fn update_and_delete_journal_decisions(tmp_db: TempDatabase) -> anyhow::Result<(
     Ok(())
 }
 
+/// An UPDATE tests only the constraints of the columns that it changes, so
+/// only these can make it abort. A UNIQUE index or a CHECK constraint of
+/// other columns does not need a statement journal. A CHECK of a generated
+/// column needs one when the UPDATE changes a column that the generated
+/// column reads. The decisions are those of sqlite3 3.50.4 (usesStmtJournal
+/// in EXPLAIN).
+#[turso_macros::test]
+fn update_journal_decisions_of_unchanged_constraints(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE w (a INTEGER PRIMARY KEY, b, c UNIQUE, d CHECK (d > 0), e, CHECK (e <> a));
+         CREATE TABLE g (x, y AS (x * 2), z, CHECK (y < 100));
+         CREATE TABLE r (a INTEGER PRIMARY KEY, b, CHECK (a > 0));",
+    )?;
+    assert_journal_decisions(
+        &conn,
+        &[
+            ("UPDATE w SET b = 1", false),
+            ("UPDATE w SET c = 1", true),
+            ("UPDATE w SET d = 1", true),
+            ("UPDATE w SET e = 1", true),
+            ("UPDATE w SET a = a + 1", true),
+            ("UPDATE g SET z = 1", false),
+            ("UPDATE g SET x = 1", true),
+            ("UPDATE r SET b = 1", false),
+            ("UPDATE r SET a = 5", true),
+            ("UPDATE OR ABORT w SET b = 1", false),
+            ("UPDATE OR REPLACE w SET d = 1", true),
+            ("UPDATE OR IGNORE w SET c = 1", false),
+        ],
+    );
+    Ok(())
+}
+
 /// As in SQLite, a statement whose RETURNING expressions cannot fail opens no
 /// statement journal. So in an explicit transaction, an error that the
 /// analysis does not expect keeps the rows that the statement changed before
@@ -1281,6 +1315,47 @@ fn returning_keeps_rows_after_error_without_journal(tmp_db: TempDatabase) -> any
     assert!(err.to_string().contains("cannot store TEXT value"), "{err}");
     assert_eq!(query_rows(&conn, "SELECT * FROM s"), vec!["1|10", "2|2"]);
     conn.execute("COMMIT")?;
+    Ok(())
+}
+
+/// The trigger depth limit in an explicit transaction, after an UPDATE of a
+/// table with UNIQUE and CHECK constraints. An UPDATE of a column without a
+/// constraint opens no statement journal, so it keeps the rows that it
+/// changed before the error. An UPDATE of a column with a CHECK opens one,
+/// and the error undoes its changes. The results are those of sqlite3 3.50.4
+/// with `.limit trigger_depth 5`.
+#[turso_macros::test(mvcc)]
+fn depth_limit_keeps_rows_of_update_without_constrained_column(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t (a INTEGER PRIMARY KEY, b, c UNIQUE, d CHECK (d > 0))")?;
+    conn.execute(
+        "CREATE TRIGGER tr AFTER UPDATE ON t BEGIN UPDATE t SET b = new.b + 1 WHERE a = new.a; END",
+    )?;
+    conn.execute("INSERT INTO t VALUES (2, 0, 3, 4), (5, 0, 6, 7)")?;
+    conn.execute("PRAGMA recursive_triggers = ON")?;
+    // A low limit keeps the recursion within the stack of a test thread.
+    conn.set_trigger_depth_limit(5);
+    conn.execute("BEGIN")?;
+    for sql in ["UPDATE t SET b = 1", "UPDATE t SET d = 1"] {
+        let err = conn.execute(sql).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("too many levels of trigger recursion"),
+            "{sql}: {err}"
+        );
+        assert_eq!(
+            query_rows(&conn, "SELECT * FROM t"),
+            vec!["2|6|3|4", "5|0|6|7"],
+            "{sql}"
+        );
+    }
+    conn.execute("COMMIT")?;
+    assert_eq!(
+        query_rows(&conn, "SELECT * FROM t"),
+        vec!["2|6|3|4", "5|0|6|7"]
+    );
     Ok(())
 }
 

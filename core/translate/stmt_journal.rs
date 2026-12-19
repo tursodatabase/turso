@@ -25,9 +25,11 @@
 //! Both flags default to `true` (conservative). Each DML translate path calls
 //! into this module to set them to `false` when safe.
 
-use crate::ast::{ResolveType, TriggerEvent};
+use crate::ast::{self, ResolveType, TriggerEvent};
 use crate::namespace::NamespaceRef;
+use crate::schema::CheckConstraint;
 use crate::translate::emitter::Resolver;
+use crate::translate::expr::{walk_expr, WalkControl};
 use crate::translate::plan::{ColumnMask, DeletePlan, DmlSafetyReason, UpdatePlan};
 use crate::translate::trigger_exec::{has_triggers_including_temp, UpdatedColumns};
 use crate::vdbe::builder::ProgramBuilder;
@@ -256,7 +258,7 @@ pub(super) fn set_update_stmt_journal_flags(
     };
     let namespace = target_table.namespace;
 
-    let updated_cols: ColumnMask = plan
+    let mut updated_cols: ColumnMask = plan
         .set_clauses
         .iter()
         .map(|set_clause| set_clause.column_index)
@@ -299,6 +301,11 @@ pub(super) fn set_update_stmt_journal_flags(
         program.set_multi_write(false);
     }
 
+    // The constraints that the emitter tests: those of the columns that the
+    // SET clauses and the BEFORE triggers change, and of the generated
+    // columns that read them. As in SQLite, a constraint of other columns
+    // cannot fail, so it does not make the statement abort.
+    updated_cols.union_with(&plan.columns_modified_by_triggers)?;
     let affected_cols = btree_table.columns_affected_by_update(&updated_cols)?;
     let has_notnull_cols = affected_cols.iter().any(|column_index| {
         btree_table
@@ -306,7 +313,6 @@ pub(super) fn set_update_stmt_journal_flags(
             .get(column_index)
             .is_some_and(|c| c.notnull() && !c.is_rowid_alias())
     });
-    let has_check = !btree_table.check_constraints.is_empty();
     let updates_rowid = affected_cols.iter().any(|column_index| {
         column_index == crate::schema::ROWID_SENTINEL
             || btree_table
@@ -314,9 +320,16 @@ pub(super) fn set_update_stmt_journal_flags(
                 .get(column_index)
                 .is_some_and(|c| c.is_rowid_alias())
     });
-    let has_unique = updates_rowid
-        || !btree_table.unique_sets.is_empty()
-        || plan.indexes_to_update.iter().any(|idx| idx.unique);
+    let mut has_check = false;
+    for check in btree_table.check_constraints.iter() {
+        if check_reads_changed_column(check, &affected_cols, updates_rowid)? {
+            has_check = true;
+            break;
+        }
+    }
+    // The UNIQUE constraints of the indexes that the UPDATE does not change
+    // are not tested, as in SQLite.
+    let has_unique = updates_rowid || plan.indexes_to_update.iter().any(|idx| idx.unique);
 
     // The RETURNING expressions and the triggers that may abort mark the
     // builder themselves; see set_insert_stmt_journal_flags.
@@ -336,6 +349,38 @@ pub(super) fn set_update_stmt_journal_flags(
         );
     program.set_may_abort(may_abort);
     Ok(())
+}
+
+/// Whether an UPDATE tests the CHECK constraint `check`. As SQLite's
+/// sqlite3ExprReferencesUpdatedColumn, it tests a CHECK that reads a column
+/// that it changes (`affected_columns`), or that reads the rowid when it
+/// changes the rowid (`updates_rowid`).
+pub(super) fn check_reads_changed_column(
+    check: &CheckConstraint,
+    affected_columns: &ColumnMask,
+    updates_rowid: bool,
+) -> Result<bool> {
+    let mut reads_changed = false;
+    walk_expr(
+        check.bound_expr(),
+        &mut |e: &ast::Expr| -> Result<WalkControl> {
+            reads_changed |= match e {
+                ast::Expr::Column {
+                    column,
+                    is_rowid_alias,
+                    table: _table,
+                    database: _database,
+                } => affected_columns.get(*column) || (*is_rowid_alias && updates_rowid),
+                ast::Expr::RowId {
+                    table: _table,
+                    database: _database,
+                } => updates_rowid,
+                _ => false,
+            };
+            Ok(WalkControl::Continue)
+        },
+    )?;
+    Ok(reads_changed)
 }
 
 /// Whether an UPDATE checks a foreign key: it assigns a child key column of the table,
