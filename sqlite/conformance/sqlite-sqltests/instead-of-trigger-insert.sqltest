@@ -787,3 +787,19 @@ test insert-into-view-with-trigger-for-other-event-fails {
 expect error {
     ^cannot modify v because it is a view$
 }
+
+# new.zz is the column zz of the FROM item x named new, as in SQLite.
+test insert-into-view-fires-trigger-that-reads-from-item-named-new {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TABLE x(zz);
+    INSERT INTO x VALUES (9);
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t SELECT new.zz FROM x AS new;
+    END;
+    INSERT INTO v VALUES (1);
+    SELECT * FROM t;
+}
+expect {
+    9
+}

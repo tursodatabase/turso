@@ -904,6 +904,17 @@ pub trait Dialect: Send + Sync + 'static {
     /// DEFAULT, and rejects a NULL key.
     fn generates_integer_primary_keys(&self) -> bool;
 
+    /// Whether the rows of a trigger come after the FROM items named `new`
+    /// or `old`. In the body and the WHEN clause of a trigger, SQLite looks
+    /// for the qualifier of `new.x` in the FROM items of the query of the
+    /// name first, which include the table that an UPDATE or a DELETE
+    /// writes, and in the rows of the trigger after them. If neither has the
+    /// column, it does the same in the enclosing query, and so on outward
+    /// (lookupName in resolve.c). So in `SELECT new.x FROM t AS new`,
+    /// `new.x` is the column x of t. When this is false, `new.x` always
+    /// reads the row NEW.
+    fn trigger_rows_after_from_items(&self) -> bool;
+
     /// Whether the triggers that a statement fires at the same time run in
     /// the order of their names.
     ///

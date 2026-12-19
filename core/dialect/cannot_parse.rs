@@ -31,6 +31,10 @@ impl Dialect for DialectThatCannotParse {
         false
     }
 
+    fn trigger_rows_after_from_items(&self) -> bool {
+        true
+    }
+
     fn role_has_namespace_privilege(
         &self,
         _schema: &Schema,

@@ -852,6 +852,18 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    /// FIXME(pg-triggers): a trigger body here always reads the row NEW for
+    /// `new.x`, also when a table of the statement is named new. In
+    /// PostgreSQL, NEW and OLD are variables of the PL/pgSQL trigger
+    /// function, which the column reference hooks of its parser resolve
+    /// (plpgsql_pre_column_ref and plpgsql_post_column_ref in pl_comp.c). By
+    /// default (plpgsql.variable_conflict = error), a name that can be the
+    /// variable and a column is an error. A method of the binder that each
+    /// dialect implements will decide this, when tursopg compiles PL/pgSQL.
+    fn trigger_rows_after_from_items(&self) -> bool {
+        false
+    }
+
     /// FIXME(registered-types): Core types the columns of the new table with the storage types of the engine. A column of a type that converts values is refused here. A copy of a smallint, integer, bigint or varchar(n) column is accepted, because its values stay what they are, but it is a plain column: it loses the range or length check, and a copied key is not described as its type. A CREATE TABLE AS that gives each column the registered type of its expression replaces this.
     fn ctas_declares_registered_types(&self) -> bool {
         true

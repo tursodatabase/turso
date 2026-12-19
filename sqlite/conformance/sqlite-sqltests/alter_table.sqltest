@@ -2308,6 +2308,40 @@ expect {
     CREATE TRIGGER tr2 AFTER UPDATE ON t BEGIN UPDATE log SET v = old.yy FROM x AS old; END
 }
 
+# The trigger reads new.zz from the FROM item x named new, before and after
+# a RENAME COLUMN of the table of the trigger keeps new.zz.
+test alter-table-rename-column-keeps-trigger-that-reads-from-item-named-new {
+    CREATE TABLE t(a, zz);
+    CREATE TABLE x(zz);
+    INSERT INTO x VALUES (9);
+    CREATE TABLE log(v);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log SELECT new.zz FROM x AS new; END;
+    INSERT INTO t VALUES (1, 2);
+    ALTER TABLE t RENAME COLUMN zz TO yy;
+    INSERT INTO t VALUES (3, 4);
+    SELECT * FROM log;
+}
+expect {
+    9
+    9
+}
+
+# The table that an UPDATE or a DELETE of a trigger writes is a FROM item of
+# the statement, so new.x names its column x when it is named new.
+test alter-table-rename-column-of-update-target-named-new-in-trigger {
+    CREATE TABLE t(a, x);
+    CREATE TABLE new(x);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE new SET x = new.x + 1 WHERE new.x > 0; DELETE FROM new WHERE new.x = 5; END;
+    ALTER TABLE t RENAME COLUMN x TO xx;
+    SELECT sql FROM sqlite_schema WHERE name = 'tr';
+    ALTER TABLE new RENAME COLUMN x TO y;
+    SELECT sql FROM sqlite_schema WHERE name = 'tr';
+}
+expect {
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE new SET x = new.x + 1 WHERE new.x > 0; DELETE FROM new WHERE new.x = 5; END
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE new SET y = new.y + 1 WHERE new.y > 0; DELETE FROM new WHERE new.y = 5; END
+}
+
 # A FROM item named new that has the column hides the row NEW in its query,
 # so a RENAME COLUMN of the table of the trigger keeps new.zz there. In a
 # subquery without a FROM clause, the row NEW comes before the FROM items of

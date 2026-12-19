@@ -19,7 +19,7 @@ use super::{
     planner::ROWID_STRS,
     schema::{self, check_column_type, validate_default_expr},
     trigger_exec::{
-        row_lookup::{AlteredTable, RowReference, RowReferenceWalk},
+        row_lookup::{RowItemTables, RowReference, RowReferenceWalk},
         trigger_table_namespace, triggers_on_object, TriggerOnObject, TriggerRow,
     },
 };
@@ -3596,8 +3596,8 @@ fn check_view_triggers_after_alter(
     check.triggers_of_views(
         namespace,
         &views_with_triggers,
-        &schema_before,
-        &schema_after,
+        &[(namespace.database_id, &schema_before)],
+        &[(namespace.database_id, &schema_after)],
     )?;
     if temp_views_with_triggers.is_empty() {
         return Ok(());
@@ -3630,7 +3630,18 @@ fn check_view_triggers_after_alter(
     });
     set_view_columns(&mut temp_before, NamespaceId::ROOT, &names)?;
     set_view_columns(&mut temp_after, NamespaceId::ROOT, &names)?;
-    check.triggers_of_views(temp, &temp_views_with_triggers, &temp_before, &temp_after)
+    check.triggers_of_views(
+        temp,
+        &temp_views_with_triggers,
+        &[
+            (crate::TEMP_DB_ID, &temp_before),
+            (namespace.database_id, &schema_before),
+        ],
+        &[
+            (crate::TEMP_DB_ID, &temp_after),
+            (namespace.database_id, &schema_after),
+        ],
+    )
 }
 
 /// What [check_view_triggers_after_alter] reads of an ALTER TABLE, besides
@@ -3690,16 +3701,27 @@ impl ViewTriggerCheck<'_> {
 
     /// Checks the triggers of each view of `views_with_triggers`, the views
     /// of `namespace` with their triggers, when the change changes the
-    /// columns of the view or rewrites the view. `schema_before` and
-    /// `schema_after` have the columns of the views before and after the
-    /// change, and the FROM items of the triggers find their tables there.
+    /// columns of the view or rewrites the view. `schemas_before` and
+    /// `schemas_after` are copies of schemas before and after the change,
+    /// each with its database. The first is the schema of the views, with
+    /// their columns. The FROM items of the triggers find their tables in
+    /// these copies, and in the schemas of the other databases.
     fn triggers_of_views(
         &self,
         namespace: NamespaceRef,
         views_with_triggers: &[(String, Vec<TriggerOnObject>)],
-        schema_before: &crate::schema::Schema,
-        schema_after: &crate::schema::Schema,
+        schemas_before: &[(usize, &crate::schema::Schema)],
+        schemas_after: &[(usize, &crate::schema::Schema)],
     ) -> Result<()> {
+        let (Some(&(before_id, schema_before)), Some(&(after_id, schema_after))) =
+            (schemas_before.first(), schemas_after.first())
+        else {
+            unreachable!("the check has the schemas of the views");
+        };
+        turso_assert!(
+            before_id == namespace.database_id && after_id == namespace.database_id,
+            "the first schemas are those of the database of the views"
+        );
         let rules = schema_after.ident_rules();
         for (name, view_triggers) in views_with_triggers {
             let (Some(view_before), Some(view_after)) = (
@@ -3742,11 +3764,16 @@ impl ViewTriggerCheck<'_> {
                 ..
             } in view_triggers
             {
+                let tables = |schemas| RowItemTables {
+                    resolver: self.resolver,
+                    trigger_database_id: *database_id,
+                    schemas,
+                };
                 // SQLite reads each trigger before the change too, and reports
                 // a trigger that is wrong already without "after rename".
                 if let Some(table_before) = &table_before {
                     if let Some(missing) =
-                        missing_row_column(trigger, table_before.columns(), schema_before)?
+                        missing_row_column(trigger, table_before.columns(), tables(schemas_before))?
                     {
                         return Err(LimboError::ParseError(format!(
                             "error in trigger {}: no such column: {missing}",
@@ -3762,7 +3789,7 @@ impl ViewTriggerCheck<'_> {
                 );
                 let trigger_after = rewritten.as_ref().unwrap_or(trigger);
                 if let Some(missing) =
-                    missing_row_column(trigger_after, &view_after.columns, schema_after)?
+                    missing_row_column(trigger_after, &view_after.columns, tables(schemas_after))?
                 {
                     return Err(LimboError::ParseError(format!(
                         "error in trigger {} {}: no such column: {missing}",
@@ -3792,28 +3819,10 @@ fn set_view_columns(
             let view = schema
                 .get_view(namespace, name)
                 .expect("the schema has the views to set");
-            let Ok(columns) =
-                crate::schema::view::extract_view_columns(namespace, &view.select_stmt, schema)
+            let Ok(columns) = crate::schema::view::current_view_columns(namespace, &view, schema)
             else {
                 continue;
             };
-            let mut columns = columns.flat_columns()?;
-            // A view with a column list has one column for each name of the
-            // list, whatever the number of columns of its SELECT
-            // (sqlite3ViewGetColumnNames).
-            if !view.explicit_columns.is_empty() {
-                columns.truncate(view.explicit_columns.len());
-                for (index, name) in view.explicit_columns.iter().enumerate() {
-                    match columns.get_mut(index) {
-                        Some(column) => column.name.clone_from(name),
-                        None => columns.try_push(crate::schema::Column::new_default_text(
-                            name.clone(),
-                            String::new(),
-                            None,
-                        ))?,
-                    }
-                }
-            }
             if crate::schema::alter_table::columns_equivalent(
                 schema.ident_rules(),
                 &view.columns,
@@ -3866,17 +3875,17 @@ fn rewritten_trigger(
 /// The first reference of `trigger` to a column of NEW or OLD, such as
 /// `new.a`, that names no column when the rows of the trigger have
 /// `columns`, as the trigger writes it. The FROM items of the trigger find
-/// their tables in `schema`.
+/// their tables through `tables`.
 fn missing_row_column(
     trigger: &crate::schema::Trigger,
     columns: &[crate::schema::Column],
-    schema: &crate::schema::Schema,
+    tables: RowItemTables,
 ) -> Result<Option<String>> {
     let mut missing = None;
     crate::util::visit_trigger(
         trigger,
         &mut RowReferenceWalk::new(
-            schema,
+            tables,
             columns,
             &trigger.event,
             None,
@@ -4143,44 +4152,40 @@ impl TriggerColumnRename<'_> {
         commands: &[ast::TriggerCmd],
     ) -> Result<HashSet<*const ast::Expr>> {
         let rules = self.resolver.schema().ident_rules();
-        let altered_table = AlteredTable {
+        let tables = RowItemTables {
             resolver: self.resolver,
             trigger_database_id: self.database_id,
-            namespace: NamespaceRef::root_of(self.target_database_id),
-            name: self.target_table_name,
+            schemas: &[],
         };
+        let altered_table = (
+            NamespaceRef::root_of(self.target_database_id),
+            self.target_table_name,
+        );
         let mut references = HashSet::default();
-        self.resolver
-            .with_schema(self.target_database_id, |schema| {
-                crate::util::visit_trigger_body(
-                    when_clause,
-                    commands,
-                    &mut RowReferenceWalk::new(
-                        schema,
-                        self.trigger_table.columns(),
-                        event,
-                        Some(altered_table),
-                        |expr: &ast::Expr, reference: RowReference| {
-                            let renamed = match reference {
-                                RowReference::FromItem { altered } => altered,
-                                RowReference::TriggerRow => self.is_renaming_trigger_table,
-                                RowReference::Missing => false,
-                            };
-                            if let ast::Expr::Qualified(_, column) = expr {
-                                if renamed
-                                    && crate::schema::ident::same(
-                                        rules,
-                                        column.as_str(),
-                                        self.old_col_norm,
-                                    )
-                                {
-                                    references.insert(std::ptr::from_ref(expr));
-                                }
-                            }
-                        },
-                    ),
-                )
-            })?;
+        crate::util::visit_trigger_body(
+            when_clause,
+            commands,
+            &mut RowReferenceWalk::new(
+                tables,
+                self.trigger_table.columns(),
+                event,
+                Some(altered_table),
+                |expr: &ast::Expr, reference: RowReference| {
+                    let renamed = match reference {
+                        RowReference::FromItem { altered } => altered,
+                        RowReference::TriggerRow => self.is_renaming_trigger_table,
+                        RowReference::Missing => false,
+                    };
+                    if let ast::Expr::Qualified(_, column) = expr {
+                        if renamed
+                            && crate::schema::ident::same(rules, column.as_str(), self.old_col_norm)
+                        {
+                            references.insert(std::ptr::from_ref(expr));
+                        }
+                    }
+                },
+            ),
+        )?;
         Ok(references)
     }
 

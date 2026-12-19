@@ -79,7 +79,7 @@ Renaming a column updates all references to the column in:
 - CHECK constraints that reference the column
 - Foreign key constraint definitions
 
-When the rename rewrites a trigger body, it reads `new.x` and `old.x` as SQLite does: as a column of a FROM item named `new` or `old` when the item has the column. So in `SELECT new.x FROM t AS new`, a rename of the column `x` of `t` changes `new.x`.
+In a trigger body, `new.x` and `old.x` are columns of a FROM item named `new` or `old` when the item has the column, as in SQLite (see [Row References](/docs/sql-reference/statements/create-trigger#row-references)). So in `SELECT new.x FROM t AS new`, `new.x` is a column of `t`, and a rename of that column of `t` changes it.
 
 ### Restrictions
 

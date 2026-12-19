@@ -1,4 +1,4 @@
-use crate::alloc::TursoIteratorExt;
+use crate::alloc::{TursoIteratorExt, TursoVecExt};
 use crate::ast;
 use crate::namespace::NamespaceId;
 use crate::schema::ident::{same, IdentRules, SqliteIdentRules};
@@ -761,6 +761,32 @@ pub fn extract_view_columns(
     schema: &Schema,
 ) -> Result<ViewColumnSchema> {
     extract_view_columns_inner(namespace, select_stmt, schema, &HashMap::default())
+}
+
+/// The columns of `view`, a view of `namespace`, as a statement on the view
+/// sees them in `schema`: the columns of its SELECT, with the names of its
+/// column list. A view with a column list has one column for each name of
+/// the list, whatever the number of columns of its SELECT
+/// (sqlite3ViewGetColumnNames). The stored columns of a view can be older:
+/// a view over `*` gets the column that ADD COLUMN adds to its table.
+pub(crate) fn current_view_columns(
+    namespace: NamespaceId,
+    view: &crate::schema::View,
+    schema: &Schema,
+) -> Result<crate::alloc::Vec<Column>> {
+    let mut columns = extract_view_columns(namespace, &view.select_stmt, schema)?.flat_columns()?;
+    if !view.explicit_columns.is_empty() {
+        columns.truncate(view.explicit_columns.len());
+        for (index, name) in view.explicit_columns.iter().enumerate() {
+            match columns.get_mut(index) {
+                Some(column) => column.name.clone_from(name),
+                None => {
+                    columns.try_push(Column::new_default_text(name.clone(), String::new(), None))?
+                }
+            }
+        }
+    }
+    Ok(columns)
 }
 
 /// The tables `select` reads, each with the namespace it is written

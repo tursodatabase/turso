@@ -84,6 +84,15 @@ NEW.email
 OLD.status
 ```
 
+As in SQLite, a FROM item named `new` or `old` comes before the row, in the body and in the subqueries of the `WHEN` clause. In each query, from the innermost one outward, `new.x` is the column `x` of a FROM item named `new` when the item has a column `x`, else the column `x` of the row `NEW` when the row has it. The table that an `UPDATE` or a `DELETE` writes is a FROM item of the statement, and so is the table of the `DO UPDATE` of an `ON CONFLICT` clause.
+
+```sql
+-- new.b is the column b of x, not of the inserted row.
+INSERT INTO log SELECT new.b FROM x AS new;
+-- new.x is the column x of the table named new.
+UPDATE new SET x = new.x + 1;
+```
+
 ## WHEN Clause
 
 The optional `WHEN` clause filters which rows cause the trigger body to execute. The expression can reference `NEW` and `OLD` columns. As in the body, an unqualified table name in the expression names a table of the database of the trigger, also when a `TEMP` table has the same name. A `TEMP` trigger finds a table as a statement does, and can name a table of any database.

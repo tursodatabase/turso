@@ -42,6 +42,8 @@ mod builder;
 pub(super) mod row_lookup;
 use builder::CompiledTriggerBody;
 pub use builder::TriggerBodyBuilder;
+use row_lookup::{RowItemTables, TriggerPart};
+use rustc_hash::FxHashSet;
 
 /// A statement that fires triggers.
 pub(crate) struct FiringStatement<'a> {
@@ -1162,27 +1164,50 @@ fn emit_trigger_when_clause(
         resolver
             .catalog
             .enter_database_scope(trigger_namespace, "trigger", trigger.name.clone());
-    let when = emit_when_condition(program, resolver, statement.table, rows, when_clause);
+    let when = emit_when_condition(
+        program,
+        resolver,
+        statement.table,
+        rows,
+        &trigger.event,
+        trigger_namespace.database_id,
+        when_clause,
+    );
     resolver.catalog.leave_database_scope(previous);
     when
 }
 
 /// Emits the WHEN clause of [emit_trigger_when_clause], with the names of the
-/// clause in the database of the trigger.
+/// clause in the database of the trigger, `trigger_database_id`. The trigger
+/// fires for `event`.
 fn emit_when_condition(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
     table: &BTreeTable,
     rows: &FiringRow,
+    event: &TriggerEvent,
+    trigger_database_id: usize,
     when_clause: &ast::Expr,
 ) -> Result<usize> {
     let mut when_expr = when_clause.clone();
+    // A name such as new.x in a subquery of the clause can name a FROM item,
+    // which the binding of the subquery finds.
+    let tables = RowItemTables {
+        resolver,
+        trigger_database_id,
+        schemas: &[],
+    };
+    let from_items = tables.references_to_from_items(
+        table.columns(),
+        event,
+        TriggerPart::Expression(&when_expr),
+    )?;
     // Rewrite NEW/OLD references in WHEN clause to use registers
     // NEW and OLD registers hold decoded values, so they say which
     // custom type they hold.
     let column_types =
         column_custom_type_names(table.columns(), table.is_strict, resolver.schema());
-    rewrite_trigger_expr_for_when_clause(&mut when_expr, table, rows, &column_types)?;
+    rewrite_trigger_expr_for_when_clause(&mut when_expr, table, rows, &column_types, &from_items)?;
 
     // Plan and emit any subqueries in the WHEN clause (e.g. IN (SELECT ...), EXISTS, scalar subqueries).
     // This transforms InSelect/Exists/Subquery nodes into SubqueryResult nodes that translate_expr can handle.
@@ -1268,16 +1293,26 @@ fn populate_trigger_row_register_columns(
         .insert(rowid_register, RegisterColumn::rowid());
 }
 
-/// Rewrite NEW/OLD references in WHEN clause expressions (uses Register expressions, not parameters)
+/// Rewrite NEW/OLD references in WHEN clause expressions (uses Register
+/// expressions, not parameters). The references of `from_items` name a FROM
+/// item of a subquery, and stay.
 #[turso_macros::trace_stack]
 fn rewrite_trigger_expr_for_when_clause(
     expr: &mut ast::Expr,
     table: &BTreeTable,
     rows: &FiringRow,
     column_types: &[Option<Box<ast::Type>>],
+    from_items: &FxHashSet<*const ast::Expr>,
 ) -> Result<()> {
     walk_expr_mut(expr, &mut |e: &mut ast::Expr| -> Result<WalkControl> {
-        rewrite_trigger_expr_single_for_when_clause(e, table, rows, column_types, false)?;
+        rewrite_trigger_expr_single_for_when_clause(
+            e,
+            table,
+            rows,
+            column_types,
+            false,
+            from_items,
+        )?;
         Ok(WalkControl::Continue)
     })?;
     Ok(())
@@ -1289,9 +1324,10 @@ fn rewrite_expressions_in_select_for_when_clause(
     table: &BTreeTable,
     rows: &FiringRow,
     column_types: &[Option<Box<ast::Type>>],
+    from_items: &FxHashSet<*const ast::Expr>,
 ) -> Result<()> {
     rewrite_select_expressions(select, &mut |e: &mut ast::Expr| {
-        rewrite_trigger_expr_single_for_when_clause(e, table, rows, column_types, true)
+        rewrite_trigger_expr_single_for_when_clause(e, table, rows, column_types, true, from_items)
     })
 }
 
@@ -1301,7 +1337,9 @@ fn rewrite_trigger_expr_single_for_when_clause(
     rows: &FiringRow,
     column_types: &[Option<Box<ast::Type>>],
     allow_non_trigger_qualified: bool,
+    from_items: &FxHashSet<*const ast::Expr>,
 ) -> Result<()> {
+    let address = std::ptr::from_ref::<ast::Expr>(expr);
     let decoded_column = |register: usize, column: usize| Expr::Register {
         register,
         custom_type: column_types[column].clone(),
@@ -1321,7 +1359,13 @@ fn rewrite_trigger_expr_single_for_when_clause(
             return Ok(());
         }
         Expr::Exists(select) | Expr::Subquery(select) => {
-            rewrite_expressions_in_select_for_when_clause(select, table, rows, column_types)?;
+            rewrite_expressions_in_select_for_when_clause(
+                select,
+                table,
+                rows,
+                column_types,
+                from_items,
+            )?;
             return Ok(());
         }
         Expr::InSelect {
@@ -1329,9 +1373,18 @@ fn rewrite_trigger_expr_single_for_when_clause(
             lhs: _lhs,
             not: _not,
         } => {
-            rewrite_expressions_in_select_for_when_clause(rhs, table, rows, column_types)?;
+            rewrite_expressions_in_select_for_when_clause(
+                rhs,
+                table,
+                rows,
+                column_types,
+                from_items,
+            )?;
             return Ok(());
         }
+        // A FROM item of the subquery has the column, and the binding of the
+        // subquery finds it.
+        Expr::Qualified(..) if from_items.contains(&address) => {}
         Expr::Qualified(ns, col) | Expr::DoublyQualified(_, ns, col) => {
             let reference =
                 resolve_row_reference(table, ns, col, |row| rows.registers(row).is_some())?;

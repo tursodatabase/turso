@@ -405,6 +405,147 @@ expect {
     min=10
 }
 
+# SQLite looks for the qualifier of new.x in the FROM items of the query
+# first, then in the rows of the trigger, and then does the same in each
+# enclosing query (lookupName in resolve.c). So a FROM item named new or old
+# that has the column hides the row of the trigger.
+@cross-check-integrity
+test trigger-from-item-named-new-hides-row {
+    CREATE TABLE t(a, b);
+    CREATE TABLE s(a, b);
+    CREATE TABLE log(x);
+    INSERT INTO t VALUES (7, 8);
+    CREATE TRIGGER z1 AFTER INSERT ON s BEGIN
+        INSERT INTO log SELECT new.a FROM t AS new;
+    END;
+    INSERT INTO s VALUES (1, 2);
+    SELECT * FROM log;
+}
+expect {
+    7
+}
+
+# The row NEW hides the FROM items of the enclosing queries when it has the
+# column. An item named new without the column does not hide the row.
+@cross-check-integrity
+test trigger-from-item-named-new-in-subqueries {
+    CREATE TABLE t(a);
+    CREATE TABLE x(b);
+    CREATE TABLE log(v);
+    INSERT INTO x VALUES (7);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+        INSERT INTO log SELECT (SELECT new.b) FROM x AS new;
+        INSERT INTO log SELECT (SELECT new.a) FROM x AS new;
+        INSERT INTO log SELECT new.a FROM x AS new;
+    END;
+    INSERT INTO t VALUES (1);
+    SELECT * FROM log;
+}
+expect {
+    7
+    1
+    1
+}
+
+@cross-check-integrity
+test trigger-from-item-named-old-in-delete-trigger {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(b);
+    CREATE TABLE log(v);
+    INSERT INTO x VALUES (7);
+    INSERT INTO t VALUES (1, 2);
+    CREATE TRIGGER tr AFTER DELETE ON t BEGIN
+        INSERT INTO log SELECT old.b FROM x AS old;
+        INSERT INTO log VALUES (old.b);
+    END;
+    DELETE FROM t;
+    SELECT * FROM log;
+}
+expect {
+    7
+    2
+}
+
+@cross-check-integrity
+test trigger-from-item-named-new-in-when-subquery {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(b);
+    CREATE TABLE log(v);
+    INSERT INTO x VALUES (7);
+    CREATE TRIGGER tr AFTER INSERT ON t WHEN EXISTS (SELECT 1 FROM x AS new WHERE new.b = 7) BEGIN
+        INSERT INTO log VALUES (new.b);
+    END;
+    INSERT INTO t VALUES (1, 2);
+    SELECT * FROM log;
+}
+expect {
+    2
+}
+
+# SQLite puts the table that an UPDATE or a DELETE writes in the FROM items
+# of the statement (sqlite3Update, sqlite3DeleteFrom), and the table of an
+# UPSERT in the FROM items of its DO UPDATE (sqlite3UpsertAnalyzeTarget).
+@cross-check-integrity
+test trigger-update-of-table-named-new {
+    CREATE TABLE t(a, x);
+    CREATE TABLE new(x);
+    INSERT INTO new VALUES (10);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+        UPDATE new SET x = new.x + 1;
+    END;
+    INSERT INTO t VALUES (1, 100);
+    SELECT * FROM new;
+}
+expect {
+    11
+}
+
+@cross-check-integrity
+test trigger-delete-of-table-named-new {
+    CREATE TABLE t(a, x);
+    CREATE TABLE new(x);
+    INSERT INTO new VALUES (10), (100);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+        DELETE FROM new WHERE new.x = 100;
+    END;
+    INSERT INTO t VALUES (1, 10);
+    SELECT * FROM new;
+}
+expect {
+    10
+}
+
+@cross-check-integrity
+test trigger-upsert-of-table-named-new {
+    CREATE TABLE t(a, x);
+    CREATE TABLE new(id INTEGER PRIMARY KEY, x);
+    INSERT INTO new VALUES (1, 10);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+        INSERT INTO new VALUES (1, 0) ON CONFLICT(id) DO UPDATE SET x = new.x + 1 WHERE new.x > 5;
+    END;
+    INSERT INTO t VALUES (1, 100);
+    SELECT * FROM new;
+}
+expect {
+    1|11
+}
+
+@cross-check-integrity
+test trigger-update-of-table-named-old {
+    CREATE TABLE t(a, x);
+    CREATE TABLE old(x);
+    INSERT INTO old VALUES (5);
+    INSERT INTO t VALUES (1, 100);
+    CREATE TRIGGER tr AFTER UPDATE ON t BEGIN
+        UPDATE old SET x = old.x * 2 WHERE old.x < 50;
+    END;
+    UPDATE t SET a = 2;
+    SELECT * FROM old;
+}
+expect {
+    10
+}
+
 # Trigger with UPDATE OF clause
 @cross-check-integrity
 test trigger-update-of {
