@@ -60,6 +60,7 @@ fn test_column_definition_matches_create_table() -> Result<()> {
             false,
             turso_core::schema::ident::SqliteIdentRules::get(),
             ForeignKeyColumnCountCheck::WhenParsed,
+            turso_core::schema::TableDefinitionSource::New,
             &SqliteDialect,
         )?;
         let CreateTableBody::ColumnsAndConstraints { columns, .. } = body else {
@@ -73,6 +74,7 @@ fn test_column_definition_matches_create_table() -> Result<()> {
                 turso_core::dialect::DialectTyping::can_be_rowid_alias(
                     turso_core::dialect::Dialect::typing(&SqliteDialect),
                     ty,
+                    turso_core::schema::TableDefinitionSource::New,
                 )
             });
             let actual = Column::from_definition(definition, flags, can_be_rowid_alias)?;

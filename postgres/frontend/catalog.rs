@@ -950,7 +950,11 @@ impl<C: turso_pg_typing::Catalog> DialectTyping for PostgresTyping<C> {
         })
     }
 
-    fn can_be_rowid_alias(&self, ty: &turso_core::ast::Type) -> bool {
+    fn can_be_rowid_alias(
+        &self,
+        ty: &turso_core::ast::Type,
+        _source: turso_core::schema::TableDefinitionSource,
+    ) -> bool {
         !ty.is_array()
             && pg_type_oid(&ty.name)
                 .and_then(|oid| u32::try_from(oid).ok())

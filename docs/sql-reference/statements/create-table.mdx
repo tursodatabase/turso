@@ -87,7 +87,11 @@ CREATE TABLE users (
 );
 ```
 
-When a column is declared as `INTEGER PRIMARY KEY`, it becomes an alias for the internal `rowid`, and inserted integer values are used as the row identifier directly. This is the most efficient primary key form.
+When a column is declared as `INTEGER PRIMARY KEY`, it becomes an alias for the internal `rowid`, and inserted integer values are used as the row identifier directly. This is the most efficient primary key form. As in SQLite, the type name can be quoted as `"INTEGER"`, `'INTEGER'`, `` `INTEGER` `` or `[INTEGER]`.
+
+If you also declare `UNIQUE` on the same column, Turso stores the key separately from `rowid` for double-quoted, single-quoted and backtick-quoted type names. This applies even to newly created tables. For example, in `CREATE TABLE t(a "INTEGER" PRIMARY KEY UNIQUE, b)`, inserting `5` into `a` can give the row a `rowid` of `1`. Omit the redundant `UNIQUE` constraint to keep the rowid alias.
+
+Older Turso databases can store an integer key declared with double quotes, single quotes, or backticks in a separate column. Turso uses the automatic indexes in the database to recognize that layout. If a `UNIQUE` constraint repeats the primary key on the same quoted column, the two layouts can have the same number of indexes, and Turso keeps the older layout in that case.
 
 The PostgreSQL frontend exposes primary keys through its system catalogs, including an index entry for `INTEGER PRIMARY KEY`. This lets `pg_dump` include the primary key constraint without creating a separate physical index for the rowid. These catalog-only indexes use `__turso_internal_pk_index_<table>` names, adding leading underscores when a name is taken. Primary-key constraint names are independent of these internal index names. The PostgreSQL frontend rejects databases containing `WITHOUT ROWID` tables with an error when loading their schema.
 

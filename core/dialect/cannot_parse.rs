@@ -550,7 +550,11 @@ impl DialectTyping for DialectThatCannotParse {
         None
     }
 
-    fn can_be_rowid_alias(&self, _ty: &crate::ast::Type) -> bool {
+    fn can_be_rowid_alias(
+        &self,
+        _ty: &crate::ast::Type,
+        _source: crate::schema::TableDefinitionSource,
+    ) -> bool {
         false
     }
 

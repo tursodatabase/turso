@@ -382,7 +382,7 @@ fn analyze_top_level<'a>(
         check_tx_read_only(connection)?;
     }
 
-    if matches!(origin, crate::statement::StatementOrigin::Root) {
+    if origin.is_root() {
         check_privileges(&stmt, &mut resolver, connection)?;
     }
 
@@ -428,7 +428,7 @@ fn new_resolver<'a>(
     };
     // Only a statement of the connection's user is limited by row-level
     // security. The engine's own statements read every row.
-    let row_security_role = if matches!(origin, crate::statement::StatementOrigin::Root) {
+    let row_security_role = if origin.is_root() {
         connection.current_role()
     } else {
         crate::security::roles::RoleId::SUPERUSER
@@ -454,7 +454,7 @@ fn new_resolver<'a>(
     // As in PostgreSQL, a role that is not a superuser looks names up only
     // in the namespaces it has USAGE on. The engine's statements look names
     // up in every namespace.
-    if matches!(origin, crate::statement::StatementOrigin::Root)
+    if origin.is_root()
         && !resolver
             .catalog
             .dialect

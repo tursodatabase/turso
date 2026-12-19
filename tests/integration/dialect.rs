@@ -419,7 +419,11 @@ impl DialectTyping for TestDialect {
             .then_some(TestDialect::TYPED)
     }
 
-    fn can_be_rowid_alias(&self, ty: &turso_core::ast::Type) -> bool {
+    fn can_be_rowid_alias(
+        &self,
+        ty: &turso_core::ast::Type,
+        _source: turso_core::schema::TableDefinitionSource,
+    ) -> bool {
         !ty.is_array() && ty.name.eq_ignore_ascii_case("INTEGER")
     }
 

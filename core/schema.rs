@@ -991,7 +991,15 @@ pub struct UnbuiltViewsAndIndexes {
     from_sql_indexes: Vec<UnparsedFromSqlIndex>,
     /// Automatic indexes, by table name: index name and root page.
     automatic_indices: HashMap<String, Vec<(String, i64)>>,
+    /// Quoted integer keys of tables read in this batch.
+    quoted_integer_keys: Vec<UnbuiltQuotedIntegerKey>,
     views: UnbuiltViews,
+}
+
+struct UnbuiltQuotedIntegerKey {
+    namespace: NamespaceId,
+    table_key: String,
+    stored_name: String,
 }
 
 impl Default for UnbuiltViewsAndIndexes {
@@ -999,6 +1007,7 @@ impl Default for UnbuiltViewsAndIndexes {
         Self {
             from_sql_indexes: crate::alloc::vec![],
             automatic_indices: HashMap::default(),
+            quoted_integer_keys: crate::alloc::vec![],
             views: UnbuiltViews::default(),
         }
     }
@@ -3947,6 +3956,45 @@ impl Schema {
         Ok(())
     }
 
+    /// SQLite makes a PRIMARY KEY column with the type `"INTEGER"`, `'INTEGER'`
+    /// or `` `INTEGER` `` a rowid alias, so the file has no automatic index for
+    /// it. Older Turso versions did not and wrote an automatic index. A table
+    /// that was read from a file starts as the older versions saw it, and the
+    /// automatic indexes of the file say which of the two wrote it.
+    fn recover_quoted_integer_rowid_aliases(
+        &mut self,
+        keys: Vec<UnbuiltQuotedIntegerKey>,
+        automatic_indices: &HashMap<String, Vec<(String, i64)>>,
+    ) {
+        // An incremental reparse has no index rows for old tables. Only
+        // compare counts for the tables read in the same batch as the indexes.
+        for key in keys {
+            let autoindex_count = automatic_indices.get(&key.stored_name).map_or(0, Vec::len);
+            let table = self
+                .namespace_mut(key.namespace)
+                .tables
+                .get_mut(key.table_key.as_str())
+                .expect("quoted integer key table was added in this schema batch");
+            let Table::BTree(btree) = table.as_ref() else {
+                unreachable!("quoted integer key belongs to a B-tree table");
+            };
+            // Loading type definitions may already have resolved this key.
+            let Some((column, primary_key_set)) = btree.quoted_integer_key() else {
+                continue;
+            };
+            // When UNIQUE repeats the primary key columns, SQLite and older
+            // Turso can write the same index count. Keep the legacy layout
+            // when the schema rows do not distinguish the two layouts.
+            if btree.unique_sets.len() != autoindex_count + 1 {
+                continue;
+            }
+            let Table::BTree(btree) = Arc::make_mut(table) else {
+                unreachable!("quoted integer key belongs to a B-tree table");
+            };
+            Arc::make_mut(btree).promote_rowid_alias(column, Some(primary_key_set));
+        }
+    }
+
     fn order_persisted_views(
         &self,
         dialect: &dyn crate::dialect::Dialect,
@@ -4287,6 +4335,7 @@ impl Schema {
         let UnbuiltViewsAndIndexes {
             from_sql_indexes,
             automatic_indices,
+            quoted_integer_keys,
             views,
         } = unbuilt;
         if !self.custom_types_enabled {
@@ -4295,6 +4344,7 @@ impl Schema {
         if !type_sqls.is_empty() {
             self.load_type_definitions(&**dialect, type_sqls)?;
         }
+        self.recover_quoted_integer_rowid_aliases(quoted_integer_keys, &automatic_indices);
         if !self.namespace_names_loaded && !views.view_info.is_empty() {
             // A view body names tables by their namespace, so the views wait
             // for the names of the namespaces. No index is on a view: CREATE
@@ -4850,6 +4900,12 @@ impl Schema {
                     }
 
                     table.resolve_types_and_domains(self)?;
+                    let quoted_integer_key =
+                        table.quoted_integer_key().map(|_| UnbuiltQuotedIntegerKey {
+                            namespace,
+                            table_key: table_name,
+                            stored_name: name.to_string(),
+                        });
                     let has_autoinc = table.has_autoincrement;
                     let tbl_name = name.to_string();
                     // The rows of `sqlite_schema` come in the order in which
@@ -4858,6 +4914,9 @@ impl Schema {
                     self.last_table_schema_order += 1;
                     table.schema_order = NonZeroU64::new(self.last_table_schema_order);
                     self.add_btree_table(namespace, Arc::new(table))?;
+                    if let Some(key) = quoted_integer_key {
+                        unbuilt.quoted_integer_keys.push(key);
+                    }
 
                     // Create the hidden sequence object owned by this
                     // AUTOINCREMENT table. The `__turso_internal_autoincrement_`
@@ -6793,6 +6852,38 @@ impl BTreeTable {
         Ok(())
     }
 
+    fn rowid_alias_candidate(
+        &self,
+        type_allows: impl FnOnce(&Column) -> bool,
+    ) -> Option<(usize, Option<usize>)> {
+        let [(name, order)] = self.primary_key_columns.as_slice() else {
+            return None;
+        };
+        if !self.has_rowid
+            || (self.primary_key_placement == Some(ConstraintPlacement::Column)
+                && *order == SortOrder::Desc)
+        {
+            return None;
+        }
+        let (index, column) = self.get_column(name)?;
+        if column.is_rowid_alias() || column.is_array() || !type_allows(column) {
+            return None;
+        }
+        let key_set = self.unique_sets.iter().position(|set| {
+            set.is_primary_key
+                && set.columns.len() == 1
+                && crate::schema::ident::same(self.name.rules(), &set.columns[0].name, name)
+        });
+        Some((index, key_set))
+    }
+
+    fn promote_rowid_alias(&mut self, column: usize, key_set: Option<usize>) {
+        self.columns_mut()[column].set_rowid_alias(true);
+        if let Some(index) = key_set {
+            self.rowid_alias_conflict_clause = self.unique_sets.remove(index).conflict_clause;
+        }
+    }
+
     /// Propagate domain NOT NULL and CHECK constraints to table columns.
     /// The table must not have the constraints of its domains yet.
     fn propagate_domain_constraints(&mut self, schema: &Schema) -> Result<()> {
@@ -6842,10 +6933,11 @@ impl BTreeTable {
         schema: &Schema,
         dialect: &(impl crate::dialect::Dialect + ?Sized),
     ) -> Result<Column> {
-        let can_be_rowid_alias = definition
-            .col_type
-            .as_ref()
-            .is_some_and(|ty| dialect.typing().can_be_rowid_alias(ty));
+        let can_be_rowid_alias = definition.col_type.as_ref().is_some_and(|ty| {
+            dialect
+                .typing()
+                .can_be_rowid_alias(ty, TableDefinitionSource::New)
+        });
         let mut column = Column::from_definition(
             definition,
             FromDefinitionFlags::empty().with(FromDefinitionFlags::InStrictTable, self.is_strict),
@@ -6919,6 +7011,19 @@ impl BTreeTable {
             .find(|(_, column)| crate::schema::ident::same(self.name.rules(), &column.name, name))
     }
 
+    /// Finds the column and unique set for a stored quoted integer key whose
+    /// rowid alias status depends on the automatic indexes in the file.
+    pub(crate) fn quoted_integer_key(&self) -> Option<(usize, usize)> {
+        let (column, key_set) = self.rowid_alias_candidate(|column| {
+            column.ty_params.is_empty()
+                && column
+                    .written_ty_str
+                    .as_deref()
+                    .is_some_and(is_quoted_integer_type_name)
+        })?;
+        Some((column, key_set?))
+    }
+
     /// Builds a table from the SQLite text of its `CREATE TABLE`.
     /// `supports_namespaces` says whether the database supports namespaces, so
     /// that a foreign key may name the mangled name of a table of one.
@@ -6950,9 +7055,7 @@ impl BTreeTable {
         }
     }
 
-    /// Build a table definition from an already-parsed `CREATE TABLE`
-    /// statement. This is the single AST-to-table lowering path shared by
-    /// [`BTreeTable::from_stored_sql`] and callers that hold a translated AST.
+    /// Build a table from a stored `CREATE TABLE` parsed by the database frontend.
     pub fn from_create_table_ast(
         tbl_name: &ast::QualifiedName,
         body: &CreateTableBody,
@@ -6961,8 +7064,6 @@ impl BTreeTable {
         rules: &'static dyn IdentRules,
         dialect: &(impl crate::dialect::Dialect + ?Sized),
     ) -> Result<BTreeTable> {
-        // CREATE TABLE refused a stored table whose foreign key columns do
-        // not match, so checking them when parsed finds nothing new.
         create_table(
             tbl_name.name.as_str(),
             body,
@@ -6970,6 +7071,7 @@ impl BTreeTable {
             supports_namespaces,
             rules,
             ForeignKeyColumnCountCheck::WhenParsed,
+            TableDefinitionSource::Stored,
             dialect,
         )
     }
@@ -8005,10 +8107,28 @@ fn constraint_column_collation(expr: &Expr) -> Result<(&Expr, Option<TextCollati
     }
 }
 
+/// Whether `type_name` is `"INTEGER"`, `'INTEGER'` or `` `INTEGER` ``.
+/// SQLite removes the quotes of a type name, so these make a rowid alias, but
+/// a table that an older Turso version wrote has an automatic index for them.
+pub fn is_quoted_integer_type_name(type_name: &str) -> bool {
+    ["\"INTEGER\"", "'INTEGER'", "`INTEGER`"]
+        .iter()
+        .any(|quoted| type_name.eq_ignore_ascii_case(quoted))
+}
+
+/// Stored definitions defer quoted INTEGER key promotion until the
+/// automatic indexes in the file establish the actual layout.
+#[derive(Clone, Copy, Debug)]
+pub enum TableDefinitionSource {
+    New,
+    Stored,
+}
+
 /// `supports_namespaces` says whether the database supports namespaces, so that
 /// a foreign key may name the mangled name of a table of one.
 /// `fk_column_count_check` says when a foreign key whose column lists differ
 /// in length is refused.
+#[expect(clippy::too_many_arguments)]
 pub fn create_table(
     tbl_name: &str,
     body: &CreateTableBody,
@@ -8016,6 +8136,7 @@ pub fn create_table(
     supports_namespaces: bool,
     rules: &'static dyn IdentRules,
     fk_column_count_check: ForeignKeyColumnCountCheck,
+    source: TableDefinitionSource,
     dialect: &(impl crate::dialect::Dialect + ?Sized),
 ) -> Result<BTreeTable> {
     trace!("Creating table {}", tbl_name);
@@ -8159,7 +8280,7 @@ pub fn create_table(
                 let ty = match col_type {
                     Some(written_type) => {
                         typename_exactly_integer =
-                            dialect.typing().can_be_rowid_alias(written_type);
+                            dialect.typing().can_be_rowid_alias(written_type, source);
                         type_from_name(&ty_str).0
                     }
                     None => Type::Null,

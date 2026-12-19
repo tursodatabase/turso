@@ -40,6 +40,7 @@ mod pragma;
 mod query_processing;
 mod query_timeout;
 mod queued_io;
+mod quoted_integer_rowid_alias;
 mod reindex;
 mod schema;
 mod security;

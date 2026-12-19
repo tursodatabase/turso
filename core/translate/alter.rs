@@ -1026,10 +1026,11 @@ pub(super) fn translate_alter_table(
             }
             let constraints = col_def.constraints.clone();
             let rowid_alias_dialect = connection.dialect();
-            let can_be_rowid_alias = col_def
-                .col_type
-                .as_ref()
-                .is_some_and(|ty| rowid_alias_dialect.typing().can_be_rowid_alias(ty));
+            let can_be_rowid_alias = col_def.col_type.as_ref().is_some_and(|ty| {
+                rowid_alias_dialect
+                    .typing()
+                    .can_be_rowid_alias(ty, crate::schema::TableDefinitionSource::New)
+            });
             let mut column = Column::from_definition(
                 &col_def,
                 FromDefinitionFlags::empty()
