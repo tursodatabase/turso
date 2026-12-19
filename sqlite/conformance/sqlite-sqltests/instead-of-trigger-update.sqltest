@@ -351,6 +351,32 @@ expect error {
     ^target object/alias may not appear in FROM clause: v$
 }
 
+# FIXME: SQLite fails with "ambiguous column name: v.a", because the target
+# view and the FROM item have the same name v. Turso reads the rows of the
+# view through a SELECT that gives the view a hidden name, so v.a reads the
+# FROM item. This test records the difference.
+@skip-if sqlite "SQLite refuses v.a as ambiguous"
+@skip-if mvcc "attach is not supported for mvcc"
+test update-from-other-view-with-name-of-target-reads-from-item {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 'x'), (2, 'y');
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TABLE aux.t(a, b);
+    INSERT INTO aux.t VALUES (1, 'p'), (3, 'q');
+    CREATE VIEW aux.v AS SELECT a, b FROM t;
+    CREATE TABLE log(x);
+    CREATE TRIGGER tu INSTEAD OF UPDATE ON main.v BEGIN
+        INSERT INTO log VALUES (old.a || ':' || new.b);
+    END;
+    UPDATE main.v SET b = 'A' FROM aux.v WHERE v.a = 1;
+    SELECT * FROM log;
+}
+expect {
+    1:A
+    2:A
+}
+
 # The SET values of UPDATE ... FROM are computed for all rows before the
 # first trigger fires.
 test update-from-computes-values-first {
