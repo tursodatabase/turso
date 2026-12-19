@@ -136,7 +136,8 @@ expect @tursopg error {
 }
 
 # PostgreSQL finds the missing RETURN when the function runs, not when
-# CREATE FUNCTION compiles it.
+# CREATE FUNCTION compiles it. tursopg refuses the body when CREATE FUNCTION
+# runs, so the `expect @tursopg` blocks of the two tests give the message.
 @compat-gap "syntax:plpgsql-return"
 test trigger-function-without-return {
     CREATE TABLE t (a int);
@@ -150,6 +151,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
+    a body without RETURN in a PL/pgSQL function is not supported
 }
 
 # A statement that changes no row does not run the function.
@@ -166,6 +168,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
+    a body without RETURN in a PL/pgSQL function is not supported
 }
 
 # CREATE TRIGGER
