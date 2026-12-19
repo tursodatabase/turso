@@ -312,6 +312,29 @@ fn returning_of_a_view_write_keeps_the_rows_that_sqlite_keeps() {
     );
 }
 
+/// INSERT on a table or a view names an unknown column of its column list as
+/// the statement writes it, as SQLite does. The error patterns of the
+/// .sqltest files ignore the letter case, so this test checks the message.
+#[test]
+fn insert_column_list_error_names_the_column_as_written() {
+    let setup = "CREATE TABLE t(a, b);
+         CREATE VIEW v AS SELECT a, b FROM t;
+         CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN SELECT 1; END";
+    let tmp_db = TempDatabase::new_empty();
+    let turso = tmp_db.connect_limbo();
+    let sqlite = rusqlite::Connection::open_in_memory().unwrap();
+    turso.prepare_execute_batch(setup).unwrap();
+    sqlite.execute_batch(setup).unwrap();
+    for statement in ["INSERT INTO t(Z) VALUES (1)", "INSERT INTO v(Z) VALUES (1)"] {
+        let turso_error = turso.execute(statement).unwrap_err().to_string();
+        let sqlite_error = sqlite.execute_batch(statement).unwrap_err().to_string();
+        assert!(
+            turso_error.contains(&sqlite_error),
+            "{statement}: turso {turso_error:?}, sqlite {sqlite_error:?}"
+        );
+    }
+}
+
 /// A database file that SQLite wrote with INSTEAD OF triggers opens, and the
 /// triggers fire.
 #[test]
