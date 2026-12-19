@@ -561,3 +561,71 @@ expect {
     1|1
     2|3
 }
+
+# SQLite finds the tables of a view in the database of the view, and an
+# error names that database.
+test view-over-dropped-table-names-database-in-error {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    DROP TABLE t;
+    SELECT * FROM v;
+}
+expect error {
+    ^no such table: main\.t$
+}
+
+test view-over-view-over-missing-table-names-database-in-error {
+    CREATE VIEW w AS SELECT * FROM nosuch;
+    CREATE VIEW w2 AS SELECT * FROM w;
+    SELECT * FROM w2;
+}
+expect error {
+    ^no such table: main\.nosuch$
+}
+
+# SQLite does not fix the tables of a TEMP view in a database.
+test temp-view-over-missing-table-error {
+    CREATE TEMP VIEW tw AS SELECT * FROM nosuch;
+    SELECT * FROM tw;
+}
+expect error {
+    ^no such table: nosuch$
+}
+
+@skip-if mvcc "attach is not supported for mvcc"
+test view-of-attached-database-over-dropped-table-error {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.x(a);
+    CREATE VIEW aux.av AS SELECT * FROM x;
+    DROP TABLE aux.x;
+    SELECT * FROM aux.av;
+}
+expect error {
+    ^no such table: aux\.x$
+}
+
+# As SQLite's parser, the columns of a view take away the parentheses of a
+# join that starts the FROM clause without an alias, so that its items are
+# items of the FROM clause: x.* lists the columns of x. The parentheses of
+# one item go away too, and the item keeps its own alias at the start.
+test view-columns-of-join-in-parentheses-at-start-of-from {
+    CREATE TABLE x(a, b);
+    CREATE TABLE y(c);
+    CREATE VIEW v1 AS SELECT x.* FROM (x JOIN y);
+    CREATE VIEW v2 AS SELECT q.a FROM (x AS q);
+    CREATE VIEW v3 AS SELECT * FROM ((x JOIN y) JOIN y AS y2 USING (c));
+    CREATE VIEW v4 AS SELECT y.* FROM ((x)) JOIN y;
+    SELECT 'v1', name FROM pragma_table_info('v1');
+    SELECT 'v2', name FROM pragma_table_info('v2');
+    SELECT 'v3', name FROM pragma_table_info('v3');
+    SELECT 'v4', name FROM pragma_table_info('v4');
+}
+expect {
+    v1|a
+    v1|b
+    v2|a
+    v3|a
+    v3|b
+    v3|c
+    v4|c
+}

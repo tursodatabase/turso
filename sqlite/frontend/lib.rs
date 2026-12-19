@@ -41,6 +41,10 @@ impl Dialect for SqliteDialect {
         false
     }
 
+    fn trigger_rows_after_from_items(&self) -> bool {
+        true
+    }
+
     fn role_has_namespace_privilege(
         &self,
         _schema: &Schema,
@@ -696,6 +700,11 @@ impl DialectChecks for SqliteDialect {
         _table: &BTreeTable,
         _column_index: usize,
     ) -> Result<()> {
+        Ok(())
+    }
+
+    /// The INSTEAD OF triggers of the view run the statement.
+    fn check_view_write(&self, _statement: &str, _view: &str) -> Result<()> {
         Ok(())
     }
 }

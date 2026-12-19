@@ -50,7 +50,7 @@ use crate::{
         ParenthesizedJoinColumnVisibility, Table, View,
     },
     security::policy::Command,
-    util::normalize_ident,
+    util::{normalize_ident, sqlite_from_group, FromGroup},
     vtab::VirtualTableType,
     Result,
 };
@@ -177,9 +177,15 @@ pub(super) fn parse_from(
 fn unwrap_leading_from_groups(from: FromClause) -> FromClause {
     let mut select_owned = from.select;
     let mut joins_owned = from.joins;
-    // SQLite removes an unaliased group when it starts the FROM clause.
     // Keep the inner joins before the joins that follow the group.
-    while let ast::SelectTable::Sub(inner, None) = *select_owned {
+    while matches!(
+        select_owned.as_ref(),
+        ast::SelectTable::Sub(group, alias)
+            if sqlite_from_group(group, alias.as_ref(), true) == FromGroup::Splice
+    ) {
+        let ast::SelectTable::Sub(inner, _) = *select_owned else {
+            unreachable!("the first item is a group that SQLite removes");
+        };
         select_owned = inner.select;
         joins_owned.splice(0..0, inner.joins);
     }
@@ -321,6 +327,12 @@ impl<'a> CteScope<'a> {
             outer,
             outer_tables: outer_query_refs.iter().map(|r| r.internal_id).collect(),
         })
+    }
+
+    /// Whether this scope or a scope around it defines a CTE named `name`,
+    /// which is normalized.
+    pub(super) fn defines(&self, name: &str) -> bool {
+        self.find(name).is_some()
     }
 
     /// The nearest CTE named `name`, and the scope that defines it. Like
@@ -1045,7 +1057,11 @@ fn parse_from_clause_table(
             from_scope,
             connection,
         ),
-        ast::SelectTable::Sub(from_clause, _) if from_clause.joins.is_empty() => {
+        // unwrap_leading_from_groups removed a group that starts the FROM
+        // clause without an alias, so this group is not one.
+        ast::SelectTable::Sub(group, alias)
+            if sqlite_from_group(group, alias.as_ref(), false) == FromGroup::Lift =>
+        {
             parse_one_source_group(
                 table,
                 resolver,
@@ -2047,7 +2063,7 @@ fn transform_args_into_where_terms(
 /// view is bound.
 #[inline(never)]
 #[expect(clippy::too_many_arguments)]
-fn parse_view_table(
+pub(super) fn parse_view_table(
     table_references: &mut TableReferences,
     resolver: &Resolver,
     binder: &mut BindContext<'_>,
@@ -2261,6 +2277,19 @@ fn unknown_table_error(
         );
     }
 
+    // SQLite fixes the tables of a view in the database of the view, and its
+    // error names that database (sqlite3LocateTableItem). It does not fix the
+    // tables of a TEMP view.
+    if let Some((view_namespace, _)) = resolver.catalog.enclosing_view() {
+        if qualified_name.namespace.is_none() && view_namespace.database_id != crate::TEMP_DB_ID {
+            if let Some(database) = resolver.namespace_name(view_namespace.database_id) {
+                crate::bail_parse_error!(
+                    "no such table: {database}.{}",
+                    qualified_name.name.as_str()
+                );
+            }
+        }
+    }
     crate::bail_parse_error!(
         "no such table: {}",
         crate::util::table_name_for_error(qualified_name)

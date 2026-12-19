@@ -15,6 +15,7 @@ use crate::translate::expr::{check_sequence_namespace_usage, WalkControl};
 use crate::translate::{
     emitter::Resolver,
     schema::{self, emit_schema_entry, SchemaEntryType},
+    trigger_exec::triggers_on_object,
 };
 use crate::util::{
     escape_sql_string_literal, normalize_ident, visit_select, AstVisitor,
@@ -795,6 +796,16 @@ pub(super) fn translate_drop_view(
         program.preassign_label_to_next_insn(dbsp_end_loop_label);
     }
 
+    // The triggers of the view go with it, as in SQLite's sqlite3CodeDropTable,
+    // also when triggers are off. The catalog deleted their rows above.
+    for trigger in triggers_on_object(resolver, namespace, &normalized_view_name, true) {
+        program.emit_insn(Insn::DropTrigger {
+            db: trigger.database_id,
+            namespace: trigger.namespace,
+            trigger_name: trigger.trigger.name.clone(),
+        });
+    }
+
     // Remove the view from the in-memory schema
     program.emit_insn(Insn::DropView {
         db: database_id,
@@ -816,7 +827,9 @@ pub(super) fn translate_drop_view(
         p5: 1, // update version
     });
 
-    program.epilogue(resolver.schema());
+    // The caller emits the epilogue. A second epilogue would move the
+    // constant instructions of the statement again, which the first one
+    // already moved.
     Ok(())
 }
 

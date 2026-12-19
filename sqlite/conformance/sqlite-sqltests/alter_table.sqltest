@@ -2290,6 +2290,154 @@ expect pattern {
     CREATE TRIGGER trig1 AFTER INSERT ON t1\s+BEGIN\s+INSERT INTO log VALUES\s*\(NEW\.b\);?\s+END
 }
 
+# SQLite looks for the qualifier of new.x in the FROM items of the query
+# before the rows of the trigger (lookupName in resolve.c). So in
+# `SELECT new.zz FROM x AS new`, new.zz is the column zz of x, and a RENAME
+# COLUMN of x renames it.
+test alter-table-rename-column-renames-from-item-named-new-in-trigger {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(zz);
+    CREATE TABLE log(v);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log SELECT new.zz FROM x AS new; INSERT INTO log SELECT 1 WHERE EXISTS (SELECT new.zz FROM x AS new); END;
+    CREATE TRIGGER tr2 AFTER UPDATE ON t BEGIN UPDATE log SET v = old.zz FROM x AS old; END;
+    ALTER TABLE x RENAME COLUMN zz TO yy;
+    SELECT sql FROM sqlite_schema WHERE type = 'trigger' ORDER BY name;
+}
+expect {
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log SELECT new.yy FROM x AS new; INSERT INTO log SELECT 1 WHERE EXISTS (SELECT new.yy FROM x AS new); END
+    CREATE TRIGGER tr2 AFTER UPDATE ON t BEGIN UPDATE log SET v = old.yy FROM x AS old; END
+}
+
+# The trigger reads new.zz from the FROM item x named new, before and after
+# a RENAME COLUMN of the table of the trigger keeps new.zz.
+test alter-table-rename-column-keeps-trigger-that-reads-from-item-named-new {
+    CREATE TABLE t(a, zz);
+    CREATE TABLE x(zz);
+    INSERT INTO x VALUES (9);
+    CREATE TABLE log(v);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log SELECT new.zz FROM x AS new; END;
+    INSERT INTO t VALUES (1, 2);
+    ALTER TABLE t RENAME COLUMN zz TO yy;
+    INSERT INTO t VALUES (3, 4);
+    SELECT * FROM log;
+}
+expect {
+    9
+    9
+}
+
+# The table that an UPDATE or a DELETE of a trigger writes is a FROM item of
+# the statement, so new.x names its column x when it is named new.
+test alter-table-rename-column-of-update-target-named-new-in-trigger {
+    CREATE TABLE t(a, x);
+    CREATE TABLE new(x);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE new SET x = new.x + 1 WHERE new.x > 0; DELETE FROM new WHERE new.x = 5; END;
+    ALTER TABLE t RENAME COLUMN x TO xx;
+    SELECT sql FROM sqlite_schema WHERE name = 'tr';
+    ALTER TABLE new RENAME COLUMN x TO y;
+    SELECT sql FROM sqlite_schema WHERE name = 'tr';
+}
+expect {
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE new SET x = new.x + 1 WHERE new.x > 0; DELETE FROM new WHERE new.x = 5; END
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE new SET y = new.y + 1 WHERE new.y > 0; DELETE FROM new WHERE new.y = 5; END
+}
+
+# A FROM item named new that has the column hides the row NEW in its query,
+# so a RENAME COLUMN of the table of the trigger keeps new.zz there. In a
+# subquery without a FROM clause, the row NEW comes before the FROM items of
+# the enclosing query, so the rename renames new.zz there.
+test alter-table-rename-column-keeps-from-item-named-new-in-trigger {
+    CREATE TABLE t(a, zz);
+    CREATE TABLE x(zz);
+    CREATE TABLE log(v);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log SELECT new.zz FROM x AS new; INSERT INTO log SELECT (SELECT new.zz) FROM x AS new; END;
+    ALTER TABLE t RENAME COLUMN zz TO ww;
+    SELECT sql FROM sqlite_schema WHERE name = 'tr';
+}
+expect {
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log SELECT new.zz FROM x AS new; INSERT INTO log SELECT (SELECT new.ww) FROM x AS new; END
+}
+
+# The row NEW has no column b, so new.b in the subquery is the column b of
+# the FROM item named new of the enclosing query.
+test alter-table-rename-column-renames-new-of-enclosing-from-item-in-trigger {
+    CREATE TABLE t(a);
+    CREATE TABLE x(b);
+    CREATE TABLE log(v);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log SELECT (SELECT new.b) FROM x AS new; END;
+    ALTER TABLE x RENAME COLUMN b TO xb;
+    SELECT sql FROM sqlite_schema WHERE name = 'tr';
+}
+expect {
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log SELECT (SELECT new.xb) FROM x AS new; END
+}
+
+# A term of the ORDER BY of a compound SELECT names the FROM items of the
+# first SELECT core before the row NEW (resolveCompoundOrderBy).
+test alter-table-rename-column-renames-from-item-named-new-in-compound-order-by {
+    CREATE TABLE t(a, zz);
+    CREATE TABLE x(zz);
+    CREATE TABLE log(v);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log SELECT zz FROM x AS new UNION SELECT 2 ORDER BY new.zz; END;
+    ALTER TABLE x RENAME COLUMN zz TO yy;
+    SELECT sql FROM sqlite_schema WHERE name = 'tr';
+}
+expect {
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log SELECT yy FROM x AS new UNION SELECT 2 ORDER BY new.yy; END
+}
+
+# The rename reads the subqueries of the WHEN clause too.
+test alter-table-rename-column-renames-new-in-when-subquery {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(c);
+    CREATE TABLE log(v);
+    INSERT INTO x VALUES (5);
+    CREATE TRIGGER tr AFTER INSERT ON t WHEN EXISTS (SELECT 1 FROM x WHERE x.c = new.a) BEGIN INSERT INTO log VALUES (new.b); END;
+    ALTER TABLE t RENAME COLUMN a TO aa;
+    INSERT INTO t VALUES (5, 6);
+    SELECT * FROM log;
+}
+expect {
+    6
+}
+
+test alter-table-rename-column-renames-from-item-named-new-in-when-subquery {
+    CREATE TABLE t(a);
+    CREATE TABLE x(c);
+    CREATE TRIGGER tr AFTER INSERT ON t WHEN EXISTS (SELECT 1 FROM x AS new WHERE new.c = 5) BEGIN SELECT 1; END;
+    ALTER TABLE x RENAME COLUMN c TO cc;
+    SELECT sql FROM sqlite_schema WHERE name = 'tr';
+}
+expect {
+    CREATE TRIGGER tr AFTER INSERT ON t WHEN EXISTS (SELECT 1 FROM x AS new WHERE new.cc = 5) BEGIN SELECT 1; END
+}
+
+# The rename renames NEW and OLD in an EXISTS of a result column too, as
+# SQLite does.
+test alter-table-rename-column-renames-new-in-exists-of-result-column {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(v);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log SELECT EXISTS (SELECT new.b WHERE new.b > 1); END;
+    ALTER TABLE t RENAME COLUMN b TO bb;
+    INSERT INTO t VALUES (1, 2);
+    SELECT * FROM log;
+}
+expect {
+    1
+}
+
+test alter-table-rename-column-renames-from-item-named-new-in-exists-of-result-column {
+    CREATE TABLE t(a);
+    CREATE TABLE x(zz);
+    CREATE TABLE log(v);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log SELECT EXISTS (SELECT 1 FROM x AS new WHERE new.zz = 7); END;
+    ALTER TABLE x RENAME COLUMN zz TO yy;
+    SELECT sql FROM sqlite_schema WHERE name = 'tr';
+}
+expect {
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log SELECT EXISTS (SELECT 1 FROM x AS new WHERE new.yy = 7); END
+}
+
 test alter-table-rename-column-temp-trigger-main-cross-table {
     CREATE TABLE src_temp_main (a INTEGER PRIMARY KEY, b);
     CREATE TABLE log_temp_main (v);

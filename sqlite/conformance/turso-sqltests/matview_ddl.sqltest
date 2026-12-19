@@ -166,3 +166,14 @@ test matview-default-time-trigger-rejected {
 expect error {
     cannot create BEFORE trigger on view: v
 }
+
+# INSERT, UPDATE and DELETE on a materialized view fail, so an INSTEAD OF
+# trigger on it could not fire.
+test matview-instead-of-trigger-rejected {
+    CREATE TABLE t(a);
+    CREATE MATERIALIZED VIEW v AS SELECT a FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+}
+expect error {
+    ^cannot create INSTEAD OF trigger on materialized view: v$
+}

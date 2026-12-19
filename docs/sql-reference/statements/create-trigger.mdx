@@ -35,7 +35,7 @@ A trigger defines a set of SQL statements that run automatically when a specifie
 | `IF NOT EXISTS` | Prevents an error if a trigger with the same name already exists. |
 | `schema-name` | The name of the attached database containing the trigger. Defaults to the main database if omitted. Cannot be used with `TEMPORARY`. |
 | `trigger-name` | A unique name for the trigger within the database. |
-| `BEFORE` / `AFTER` / `INSTEAD OF` | When the trigger fires relative to the triggering event. Default is `BEFORE`. `INSTEAD OF` triggers are not yet supported. |
+| `BEFORE` / `AFTER` / `INSTEAD OF` | When the trigger fires relative to the triggering event. Default is `BEFORE`. A view takes only `INSTEAD OF` triggers, and an `INSTEAD OF` trigger goes only on a view. |
 | `INSERT` / `UPDATE` / `DELETE` | The data modification event that fires the trigger. |
 | `OF column-name, ...` | For UPDATE triggers only. Restricts the trigger to fire only when the specified columns are modified. |
 | `table-name` | The table (or view, for INSTEAD OF triggers) that the trigger monitors. |
@@ -61,11 +61,13 @@ An `AFTER` trigger fires after the triggering statement has modified the row. Us
 
 ### INSTEAD OF Triggers
 
-<Warning>
-`INSTEAD OF` triggers are not yet supported in Turso. `CREATE TRIGGER ... INSTEAD OF ...` returns an error.
-</Warning>
+An `INSTEAD OF` trigger can only be created on a view. It fires in place of the INSERT, UPDATE or DELETE on the view, so that the trigger body can write the tables of the view. A statement on a view that has no `INSTEAD OF` trigger for it fails with `cannot modify v because it is a view`. See [INSERT on a view](/docs/sql-reference/statements/insert#insert-on-a-view), [UPDATE on a view](/docs/sql-reference/statements/update#update-on-a-view) and [DELETE on a view](/docs/sql-reference/statements/delete#delete-on-a-view).
 
-In SQLite, an `INSTEAD OF` trigger can only be created on a view and fires in place of the triggering INSERT, UPDATE, or DELETE, allowing you to make views writable. Turso parses this syntax but does not yet execute it.
+- `NEW` and `OLD` hold the columns of the view. A view has no rowid, so `NEW.rowid` fails with `no such column`.
+- `CREATE TRIGGER ... INSTEAD OF ... ON` a table fails with `cannot create INSTEAD OF trigger on table`.
+- `BEFORE` and `AFTER` triggers on a view fail with `cannot create BEFORE trigger on view` and `cannot create AFTER trigger on view`.
+- A materialized view takes no trigger.
+- `DROP VIEW` also drops the triggers on the view, also the `TEMP` triggers.
 
 ## Row References
 
@@ -82,9 +84,18 @@ NEW.email
 OLD.status
 ```
 
+As in SQLite, a FROM item named `new` or `old` comes before the row, in the body and in the subqueries of the `WHEN` clause. In each query, from the innermost one outward, `new.x` is the column `x` of a FROM item named `new` when the item has a column `x`, else the column `x` of the row `NEW` when the row has it. The table that an `UPDATE` or a `DELETE` writes is a FROM item of the statement, and so is the table of the `DO UPDATE` of an `ON CONFLICT` clause.
+
+```sql
+-- new.b is the column b of x, not of the inserted row.
+INSERT INTO log SELECT new.b FROM x AS new;
+-- new.x is the column x of the table named new.
+UPDATE new SET x = new.x + 1;
+```
+
 ## WHEN Clause
 
-The optional `WHEN` clause filters which rows cause the trigger body to execute. The expression can reference `NEW` and `OLD` columns.
+The optional `WHEN` clause filters which rows cause the trigger body to execute. The expression can reference `NEW` and `OLD` columns. As in the body, an unqualified table name in the expression names a table of the database of the trigger, also when a `TEMP` table has the same name. A `TEMP` trigger finds a table as a statement does, and can name a table of any database.
 
 ```sql
 -- Only fire when the status column actually changes

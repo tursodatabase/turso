@@ -1,4 +1,4 @@
-use crate::alloc::TursoIteratorExt;
+use crate::alloc::{TursoIteratorExt, TursoVecExt};
 use crate::ast;
 use crate::namespace::NamespaceId;
 use crate::schema::ident::{same, IdentRules, SqliteIdentRules};
@@ -9,7 +9,8 @@ use crate::translate::plan::{
     left_using_column_sources, unqualified_column_sources, ColumnLookup, JoinInfo, JoinType,
 };
 use crate::util::{
-    extract_column_name_from_expr, normalize_ident, type_from_name, visit_select, AstVisitor,
+    extract_column_name_from_expr, normalize_ident, sqlite_from_group, type_from_name,
+    visit_select, AstVisitor, FromGroup,
 };
 use crate::vdbe::affinity::Affinity;
 use crate::{
@@ -191,7 +192,11 @@ fn view_source_from_select_table(
                 join_info: None,
             })
         }
-        ast::SelectTable::Sub(from, alias) if from.joins.is_empty() => {
+        // view_sources_from_clause took away the parentheses of a join that
+        // starts the FROM clause without an alias, so this join is not one.
+        ast::SelectTable::Sub(from, alias)
+            if sqlite_from_group(from, alias.as_ref(), false) == FromGroup::Lift =>
+        {
             let mut source_table = from.select.as_ref().clone();
             match &mut source_table {
                 ast::SelectTable::Table(_, source_alias, _)
@@ -299,15 +304,32 @@ fn view_sources_from_clause(
     ctes: &HashMap<String, ViewColumnSchema>,
     tables: &mut Vec<ViewTable>,
 ) -> Result<Vec<ViewSource>> {
-    let first = view_source_from_select_table(namespace, &from.select, schema, ctes, tables)?;
+    // As SQLite's parser, take away the parentheses of the joins that start
+    // the FROM clause without an alias: their items are items of the FROM
+    // clause, before the joins that follow them.
+    let mut first = from.select.as_ref();
+    let mut groups = Vec::new();
+    while let ast::SelectTable::Sub(group, alias) = first {
+        if sqlite_from_group(group, alias.as_ref(), true) != FromGroup::Splice {
+            break;
+        }
+        groups.push(group);
+        first = group.select.as_ref();
+    }
+    let joins: Vec<&ast::JoinedSelectTable> = groups
+        .iter()
+        .rev()
+        .flat_map(|group| &group.joins)
+        .chain(&from.joins)
+        .collect();
+    let first = view_source_from_select_table(namespace, first, schema, ctes, tables)?;
     let mut sources = vec![first];
     // SQLite enables strict USING checks for the full list when any join keeps right rows.
-    let has_right_or_full_join = from
-        .joins
+    let has_right_or_full_join = joins
         .iter()
         .any(|join| JoinType::from_join_operator(&join.operator).keeps_right_rows());
 
-    for join in &from.joins {
+    for join in joins {
         let right = view_source_from_select_table(namespace, &join.table, schema, ctes, tables)?;
         let natural = matches!(
             join.operator,
@@ -508,7 +530,7 @@ fn extract_view_columns_inner(
     schema: &Schema,
     outer_ctes: &HashMap<String, ViewColumnSchema>,
 ) -> Result<ViewColumnSchema> {
-    let ctes = extract_cte_columns(namespace, &select_stmt.with, schema, outer_ctes)?;
+    let ctes = extract_cte_columns(namespace, select_stmt.with.as_ref(), schema, outer_ctes)?;
 
     let mut tables = Vec::new();
     let mut columns = Vec::new();
@@ -582,7 +604,7 @@ fn extract_view_columns_inner(
 
 pub(crate) fn extract_cte_columns(
     namespace: NamespaceId,
-    with: &Option<ast::With>,
+    with: Option<&ast::With>,
     schema: &Schema,
     outer_ctes: &HashMap<String, ViewColumnSchema>,
 ) -> Result<HashMap<String, ViewColumnSchema>> {
@@ -739,6 +761,32 @@ pub fn extract_view_columns(
     schema: &Schema,
 ) -> Result<ViewColumnSchema> {
     extract_view_columns_inner(namespace, select_stmt, schema, &HashMap::default())
+}
+
+/// The columns of `view`, a view of `namespace`, as a statement on the view
+/// sees them in `schema`: the columns of its SELECT, with the names of its
+/// column list. A view with a column list has one column for each name of
+/// the list, whatever the number of columns of its SELECT
+/// (sqlite3ViewGetColumnNames). The stored columns of a view can be older:
+/// a view over `*` gets the column that ADD COLUMN adds to its table.
+pub(crate) fn current_view_columns(
+    namespace: NamespaceId,
+    view: &crate::schema::View,
+    schema: &Schema,
+) -> Result<crate::alloc::Vec<Column>> {
+    let mut columns = extract_view_columns(namespace, &view.select_stmt, schema)?.flat_columns()?;
+    if !view.explicit_columns.is_empty() {
+        columns.truncate(view.explicit_columns.len());
+        for (index, name) in view.explicit_columns.iter().enumerate() {
+            match columns.get_mut(index) {
+                Some(column) => column.name.clone_from(name),
+                None => {
+                    columns.try_push(Column::new_default_text(name.clone(), String::new(), None))?
+                }
+            }
+        }
+    }
+    Ok(columns)
 }
 
 /// The tables `select` reads, each with the namespace it is written

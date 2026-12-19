@@ -1,0 +1,814 @@
+@database :memory:
+@requires-file trigger "trigger tests require trigger support"
+
+# CREATE TRIGGER ... INSTEAD OF on a view, and DROP VIEW, as in SQLite's
+# sqlite3BeginTrigger and sqlite3CodeDropTable (trigger.c, build.c).
+
+test instead-of-triggers-on-view-are-stored {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER v_ins INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+    CREATE TRIGGER v_upd INSTEAD OF UPDATE ON v BEGIN SELECT 1; END;
+    CREATE TRIGGER v_upd_b INSTEAD OF UPDATE OF b ON v BEGIN SELECT 1; END;
+    CREATE TRIGGER v_del INSTEAD OF DELETE ON v FOR EACH ROW WHEN old.a > 1 BEGIN SELECT 1; END;
+    SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE type = 'trigger' ORDER BY name;
+}
+expect {
+    trigger|v_del|v|CREATE TRIGGER v_del INSTEAD OF DELETE ON v FOR EACH ROW WHEN old.a > 1 BEGIN SELECT 1; END
+    trigger|v_ins|v|CREATE TRIGGER v_ins INSTEAD OF INSERT ON v BEGIN SELECT 1; END
+    trigger|v_upd|v|CREATE TRIGGER v_upd INSTEAD OF UPDATE ON v BEGIN SELECT 1; END
+    trigger|v_upd_b|v|CREATE TRIGGER v_upd_b INSTEAD OF UPDATE OF b ON v BEGIN SELECT 1; END
+}
+
+test instead-of-trigger-on-table-is-refused {
+    CREATE TABLE t(a);
+    CREATE TRIGGER tr INSTEAD OF INSERT ON t BEGIN SELECT 1; END;
+}
+expect error {
+    ^cannot create INSTEAD OF trigger on table: t$
+}
+
+# A trigger that is not TEMP loses the qualifier of its table in SQLite.
+test instead-of-trigger-on-qualified-table-is-refused {
+    CREATE TABLE t(a);
+    CREATE TRIGGER tr INSTEAD OF DELETE ON main.t BEGIN SELECT 1; END;
+}
+expect error {
+    ^cannot create INSTEAD OF trigger on table: t$
+}
+
+test temp-instead-of-trigger-on-qualified-table-is-refused {
+    CREATE TABLE t(a);
+    CREATE TEMP TRIGGER tr INSTEAD OF UPDATE ON main.t BEGIN SELECT 1; END;
+}
+expect error {
+    ^cannot create INSTEAD OF trigger on table: main\.t$
+}
+
+test temp-after-trigger-on-qualified-view-is-refused {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TEMP TRIGGER tr AFTER INSERT ON main.v BEGIN SELECT 1; END;
+}
+expect error {
+    ^cannot create AFTER trigger on view: main\.v$
+}
+
+test instead-of-trigger-on-missing-view {
+    CREATE TRIGGER tr INSTEAD OF INSERT ON nosuch BEGIN SELECT 1; END;
+}
+expect error {
+    ^no such table: main\.nosuch$
+}
+
+test instead-of-trigger-on-system-table-is-refused {
+    CREATE TRIGGER tr INSTEAD OF INSERT ON sqlite_schema BEGIN SELECT 1; END;
+}
+expect error {
+    ^cannot create trigger on system table$
+}
+
+test instead-of-trigger-that-exists {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+    CREATE TRIGGER IF NOT EXISTS tr INSTEAD OF DELETE ON v BEGIN SELECT 2; END;
+    SELECT sql FROM sqlite_schema WHERE type = 'trigger';
+    CREATE TRIGGER tr INSTEAD OF DELETE ON v BEGIN SELECT 2; END;
+}
+expect error {
+    ^trigger tr already exists$
+}
+
+test temp-trigger-on-view-of-main {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TEMP TRIGGER tr INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+    SELECT 'main', count(*) FROM sqlite_schema WHERE type = 'trigger';
+    SELECT 'temp', type, name, tbl_name FROM sqlite_temp_schema;
+}
+expect {
+    main|0
+    temp|trigger|tr|v
+}
+
+# A trigger whose name has no qualifier goes into the database of its view.
+test trigger-on-temp-view-goes-into-temp {
+    CREATE TEMP VIEW tv AS SELECT 1 AS x;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON tv BEGIN SELECT 1; END;
+    SELECT 'main', count(*) FROM sqlite_schema WHERE type = 'trigger';
+    SELECT 'temp', type, name, tbl_name FROM sqlite_temp_schema ORDER BY name;
+}
+expect {
+    main|0
+    temp|trigger|tr|tv
+    temp|view|tv|tv
+}
+
+test drop-view-drops-its-triggers {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE VIEW w AS SELECT a FROM t;
+    CREATE TRIGGER v_ins INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+    CREATE TRIGGER v_del INSTEAD OF DELETE ON v BEGIN SELECT 1; END;
+    CREATE TRIGGER w_ins INSTEAD OF INSERT ON w BEGIN SELECT 1; END;
+    CREATE TEMP TRIGGER v_tmp INSTEAD OF UPDATE ON v BEGIN SELECT 1; END;
+    DROP VIEW v;
+    SELECT 'main', type, name, tbl_name FROM sqlite_schema ORDER BY name;
+    SELECT 'temp', count(*) FROM sqlite_temp_schema;
+}
+expect {
+    main|table|t|t
+    main|view|w|w
+    main|trigger|w_ins|w
+    temp|0
+}
+
+# A TEMP trigger on main.v stays when DROP VIEW drops a TEMP view with the
+# same name.
+test drop-temp-view-keeps-temp-trigger-on-main-view {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TEMP TRIGGER tr INSTEAD OF INSERT ON main.v BEGIN SELECT 1; END;
+    CREATE TEMP VIEW v AS SELECT 2 AS a;
+    CREATE TRIGGER tr2 INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+    DROP VIEW temp.v;
+    SELECT type, name, tbl_name FROM sqlite_temp_schema ORDER BY name;
+}
+expect {
+    trigger|tr|v
+}
+
+test drop-view-rollback-keeps-triggers {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TRIGGER v_ins INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+    CREATE TEMP TRIGGER v_tmp INSTEAD OF DELETE ON v BEGIN SELECT 1; END;
+    BEGIN;
+    DROP VIEW v;
+    SELECT 'dropped', count(*) FROM sqlite_schema WHERE type = 'trigger';
+    ROLLBACK;
+    SELECT 'main', type, name FROM sqlite_schema WHERE type = 'trigger';
+    SELECT 'temp', type, name FROM sqlite_temp_schema;
+}
+expect {
+    dropped|0
+    main|trigger|v_ins
+    temp|trigger|v_tmp
+}
+
+# A new view with the name of a dropped one has no trigger.
+test drop-view-then-create-view-has-no-trigger {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+    DROP VIEW v;
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN SELECT 2; END;
+    SELECT name, sql FROM sqlite_schema WHERE type = 'trigger';
+}
+expect {
+    tr|CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN SELECT 2; END
+}
+
+@skip-if mvcc "attach is not supported for mvcc"
+test instead-of-triggers-on-view-of-attached-database {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t(a);
+    CREATE VIEW aux.v AS SELECT a FROM t;
+    CREATE TRIGGER aux.tr1 INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+    CREATE TRIGGER aux.tr2 INSTEAD OF DELETE ON aux.v BEGIN SELECT 1; END;
+    CREATE TEMP TRIGGER tr3 INSTEAD OF UPDATE ON aux.v BEGIN SELECT 1; END;
+    SELECT 'aux', type, name, tbl_name FROM aux.sqlite_schema ORDER BY name;
+    SELECT 'temp', type, name, tbl_name FROM sqlite_temp_schema ORDER BY name;
+    DROP VIEW aux.v;
+    SELECT 'aux', type, name, tbl_name FROM aux.sqlite_schema ORDER BY name;
+    SELECT 'temp', count(*) FROM sqlite_temp_schema;
+}
+expect {
+    aux|table|t|t
+    aux|trigger|tr1|v
+    aux|trigger|tr2|v
+    aux|view|v|v
+    temp|trigger|tr3|v
+    aux|table|t|t
+    temp|0
+}
+
+@skip-if mvcc "attach is not supported for mvcc"
+test instead-of-trigger-in-main-on-view-of-attached-database {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t(a);
+    CREATE VIEW aux.v AS SELECT a FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON aux.v BEGIN SELECT 1; END;
+}
+expect error {
+    ^trigger tr cannot reference objects in database aux$
+}
+
+# ALTER TABLE ... RENAME rewrites the INSTEAD OF triggers whose bodies use
+# the table, as it rewrites the other triggers.
+test rename-table-used-by-instead-of-trigger {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x, y);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO log VALUES(new.a, new.b);
+        INSERT INTO t(a, b) VALUES(new.a, new.b);
+    END;
+    ALTER TABLE log RENAME TO log2;
+    ALTER TABLE t RENAME TO t2;
+    INSERT INTO v VALUES(1, 2);
+    SELECT * FROM log2;
+    SELECT * FROM t2;
+}
+expect {
+    1|2
+    1|2
+}
+
+# From altertab.test 15.x: the rename of a column of the table changes the
+# SET target in the trigger body, and NEW keeps the column of the view.
+test rename-column-used-by-instead-of-trigger {
+    CREATE TABLE x(f1 integer NOT NULL);
+    CREATE VIEW y AS SELECT f1 AS f1 FROM x;
+    CREATE TRIGGER t INSTEAD OF UPDATE OF f1 ON y BEGIN
+        UPDATE x SET f1 = NEW.f1;
+    END;
+    INSERT INTO x VALUES(1), (2), (3);
+    ALTER TABLE x RENAME f1 TO f2;
+    UPDATE y SET f1 = 'x' WHERE f1 = 1;
+    SELECT * FROM x;
+    SELECT sql FROM sqlite_master WHERE name = 'y';
+}
+expect {
+    x
+    x
+    x
+    CREATE VIEW y AS SELECT f2 AS f1 FROM x
+}
+
+test rename-column-of-other-table-with-instead-of-trigger {
+    CREATE TABLE t(a, b);
+    CREATE TABLE other(x, y);
+    CREATE TABLE log(x, y);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO log VALUES(new.a, new.b);
+    END;
+    ALTER TABLE other RENAME COLUMN x TO xx;
+    ALTER TABLE log RENAME COLUMN x TO xx;
+    INSERT INTO v VALUES(1, 2);
+    SELECT xx, y FROM log;
+}
+expect {
+    1|2
+}
+
+# The rename would leave the trigger reading a column that the view does
+# not have any more, so it fails, as in SQLite.
+test rename-column-that-instead-of-trigger-reads-through-view {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO log VALUES(NEW.b);
+    END;
+    ALTER TABLE t RENAME COLUMN b TO bb;
+}
+expect error {
+    ^error in trigger tr after rename: no such column: NEW\.b$
+}
+
+# The check after a rename also reads the TEMP triggers on a view of the
+# main database, as SQLite's renameTestSchema reads the temp schema.
+test rename-column-that-temp-instead-of-trigger-reads-through-main-view {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TEMP TRIGGER tr INSTEAD OF INSERT ON main.v BEGIN
+        INSERT INTO t VALUES(NEW.a, NEW.b);
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+}
+expect error {
+    ^error in trigger tr after rename: no such column: NEW\.b$
+}
+
+# DROP COLUMN reads the INSTEAD OF triggers of each view whose columns it
+# changes, before and after the change, as SQLite's renameTestSchema does. A
+# view over `*` loses the column, also through another view.
+test drop-column-that-instead-of-trigger-reads-through-view {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE TRIGGER z INSTEAD OF INSERT ON v BEGIN INSERT INTO t(a) VALUES(new.c); END;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    ^error in trigger z after drop column: no such column: new\.c$
+}
+
+test drop-column-that-instead-of-trigger-reads-through-view-of-view {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE VIEW w AS SELECT * FROM v;
+    CREATE TRIGGER z INSTEAD OF INSERT ON w BEGIN INSERT INTO t(a) VALUES(new.c); END;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    ^error in trigger z after drop column: no such column: new\.c$
+}
+
+test drop-column-that-temp-instead-of-trigger-reads-through-main-view {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE TEMP TRIGGER z INSTEAD OF INSERT ON main.v BEGIN INSERT INTO t(a) VALUES(new.c); END;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    ^error in trigger z after drop column: no such column: new\.c$
+}
+
+test drop-column-of-temp-table-that-instead-of-trigger-reads-through-view {
+    CREATE TEMP TABLE t(a, b, c);
+    CREATE TEMP VIEW v AS SELECT * FROM t;
+    CREATE TRIGGER z INSTEAD OF INSERT ON v BEGIN INSERT INTO t(a) VALUES(new.c); END;
+    ALTER TABLE temp.t DROP COLUMN c;
+}
+expect error {
+    ^error in trigger z after drop column: no such column: new\.c$
+}
+
+test drop-column-with-instead-of-trigger-that-is-already-wrong {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE TRIGGER z INSTEAD OF DELETE ON v BEGIN SELECT old.zz; END;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    ^error in trigger z: no such column: old\.zz$
+}
+
+# new.c is the column c of the FROM item x named new, which the drop keeps.
+test drop-column-with-instead-of-trigger-that-reads-from-item-named-new {
+    CREATE TABLE t(a, b, c);
+    CREATE TABLE x(c);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE TRIGGER z INSTEAD OF INSERT ON v BEGIN INSERT INTO t(a) SELECT new.c FROM x AS new; END;
+    ALTER TABLE t DROP COLUMN c;
+    SELECT name FROM pragma_table_info('t');
+}
+expect {
+    a
+    b
+}
+
+# A view with a column list has a column for each name of the list, also
+# when its SELECT gives fewer columns (sqlite3ViewGetColumnNames).
+test drop-column-under-view-with-column-list {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v(x, y, z) AS SELECT * FROM t;
+    CREATE TRIGGER z INSTEAD OF INSERT ON v BEGIN INSERT INTO t(a) VALUES(new.z); END;
+    ALTER TABLE t DROP COLUMN c;
+    SELECT name FROM pragma_table_info('t');
+}
+expect {
+    a
+    b
+}
+
+@skip-if mvcc "attach is not supported for mvcc"
+test drop-column-that-instead-of-trigger-reads-through-attached-view {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t(a, b, c);
+    CREATE VIEW aux.v AS SELECT * FROM t;
+    CREATE TRIGGER aux.z INSTEAD OF INSERT ON v BEGIN INSERT INTO t(a) VALUES(new.c); END;
+    ALTER TABLE aux.t DROP COLUMN c;
+}
+expect error {
+    ^error in trigger z after drop column: no such column: new\.c$
+}
+
+# A view over `*` that reads the table through another view gets the new
+# name of the column, so a trigger on it that reads the old name fails.
+test rename-column-that-instead-of-trigger-reads-through-view-of-view {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE VIEW w AS SELECT * FROM v;
+    CREATE TRIGGER z INSTEAD OF DELETE ON w BEGIN SELECT old.b; END;
+    ALTER TABLE t RENAME COLUMN b TO bb;
+}
+expect error {
+    ^error in trigger z after rename: no such column: old\.b$
+}
+
+test rename-column-with-instead-of-trigger-on-view-of-view-that-reads-from-item-named-old {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE VIEW w AS SELECT * FROM v;
+    CREATE TRIGGER z INSTEAD OF DELETE ON w BEGIN SELECT old.b FROM t AS old; END;
+    ALTER TABLE t RENAME COLUMN b TO bb;
+    SELECT sql FROM sqlite_schema WHERE name = 'z';
+}
+expect {
+    CREATE TRIGGER z INSTEAD OF DELETE ON w BEGIN SELECT old.bb FROM t AS old; END
+}
+
+@skip-if mvcc "attach is not supported for mvcc"
+test rename-column-that-instead-of-trigger-reads-through-attached-view {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t(a, b);
+    CREATE VIEW aux.v AS SELECT * FROM t;
+    CREATE TRIGGER aux.z INSTEAD OF INSERT ON v BEGIN INSERT INTO t(a) VALUES(new.b); END;
+    ALTER TABLE aux.t RENAME COLUMN b TO bb;
+}
+expect error {
+    ^error in trigger z after rename: no such column: new\.b$
+}
+
+# A TEMP view reads the tables of main, so the check reads the INSTEAD OF
+# triggers of the TEMP views too. A name in a TEMP view finds an object of
+# temp before an object of main (sqlite3LocateTable).
+test drop-column-that-instead-of-trigger-reads-through-temp-view {
+    CREATE TABLE t(a, b, c);
+    CREATE TEMP VIEW v AS SELECT * FROM t;
+    CREATE TRIGGER z INSTEAD OF INSERT ON v BEGIN INSERT INTO t(a) VALUES(new.c); END;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    ^error in trigger z after drop column: no such column: new\.c$
+}
+
+test drop-column-that-instead-of-trigger-reads-through-temp-view-of-main-view {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW mv AS SELECT * FROM t;
+    CREATE TEMP VIEW v AS SELECT * FROM mv;
+    CREATE TRIGGER z INSTEAD OF INSERT ON v BEGIN INSERT INTO t(a) VALUES(new.c); END;
+    ALTER TABLE t DROP COLUMN c;
+}
+expect error {
+    ^error in trigger z after drop column: no such column: new\.c$
+}
+
+test rename-column-that-instead-of-trigger-reads-through-temp-view {
+    CREATE TABLE t(a, b);
+    CREATE TEMP VIEW v AS SELECT * FROM t;
+    CREATE TRIGGER z INSTEAD OF INSERT ON v BEGIN INSERT INTO t(a) VALUES(new.b); END;
+    ALTER TABLE t RENAME COLUMN b TO bb;
+}
+expect error {
+    ^error in trigger z after rename: no such column: new\.b$
+}
+
+test drop-column-of-main-table-under-temp-view-of-temp-table {
+    CREATE TABLE t(a, b, c);
+    CREATE TEMP TABLE t(p, q);
+    CREATE TEMP VIEW v AS SELECT * FROM t;
+    CREATE TRIGGER z INSTEAD OF INSERT ON v BEGIN SELECT new.q; END;
+    ALTER TABLE main.t DROP COLUMN c;
+    ALTER TABLE main.t RENAME COLUMN b TO q;
+    SELECT name FROM main.sqlite_schema WHERE type = 'table';
+    SELECT name FROM pragma_table_info('v');
+}
+expect {
+    t
+    p
+    q
+}
+
+# A FROM item named new or old hides the row of that name in its query and
+# in the subqueries of the query, when the item has the column. SQLite looks
+# for a qualifier in the FROM clauses before NEW and OLD.
+test rename-column-with-from-item-named-new-in-instead-of-trigger {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(zz);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t(a) SELECT new.zz FROM x AS new;
+        UPDATE t SET a = old.zz FROM x AS old;
+        INSERT INTO t(a) SELECT 1 WHERE EXISTS (SELECT new.zz FROM x AS new);
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+    SELECT name FROM pragma_table_info('v');
+}
+expect {
+    a
+    c
+}
+
+test rename-column-with-from-item-named-new-in-subquery-only {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(zz);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t(a) SELECT new.zz WHERE EXISTS (SELECT 1 FROM x AS new);
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+}
+expect error {
+    ^error in trigger tr: no such column: new\.zz$
+}
+
+# In a compound SELECT, a term of the ORDER BY can name the items of the
+# FROM clauses of the SELECT cores, as SQLite's resolveCompoundOrderBy
+# resolves it.
+test rename-column-with-from-item-named-new-in-compound-order-by {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(zz);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t(a) SELECT zz FROM x AS new UNION SELECT 1 ORDER BY new.zz;
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+    SELECT name FROM pragma_table_info('v');
+}
+expect {
+    a
+    c
+}
+
+# A subquery named new hides the row only when it has the column, as a table
+# does.
+test rename-column-with-subquery-named-new-without-the-column {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t(a) SELECT new.zz FROM (SELECT 1 AS q) AS new;
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+}
+expect error {
+    ^error in trigger tr: no such column: new\.zz$
+}
+
+test rename-column-with-subquery-named-new-with-the-column {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t(a) SELECT new.q FROM (SELECT 1 AS q) AS new;
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+    SELECT name FROM pragma_table_info('v');
+}
+expect {
+    a
+    c
+}
+
+# The item named new has no column b, so new.b is a column of the row NEW,
+# which the rename takes away.
+test rename-column-with-from-item-named-new-without-the-column {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(zz);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t(a) SELECT new.b FROM x AS new;
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+}
+expect error {
+    ^error in trigger tr after rename: no such column: new\.b$
+}
+
+# new.a is the column a of the FROM item t named new, so the rename of t.a
+# renames it, and the trigger reads a column that t has after the rename.
+test rename-column-renames-from-item-named-new-in-instead-of-trigger {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER z1 INSTEAD OF INSERT ON v BEGIN SELECT new.a FROM t AS new; END;
+    ALTER TABLE t RENAME COLUMN a TO aa;
+    SELECT sql FROM sqlite_schema WHERE name = 'z1';
+}
+expect {
+    CREATE TRIGGER z1 INSTEAD OF INSERT ON v BEGIN SELECT new.aa FROM t AS new; END
+}
+
+# A DELETE trigger has no row NEW, so new.a names no column (lookupName).
+test rename-column-with-instead-of-delete-trigger-that-reads-new {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE TRIGGER tr INSTEAD OF DELETE ON v BEGIN SELECT new.a; END;
+    ALTER TABLE t RENAME COLUMN b TO bb;
+}
+expect error {
+    ^error in trigger tr: no such column: new\.a$
+}
+
+# SQLite finds a FROM item named new in these places: in an ON clause, in
+# the arguments of a table-valued function, in a correlated subquery, and in
+# the HAVING clause of a subquery. The parentheses of a join that starts the
+# FROM clause without an alias, or of one item, do not hide the items in
+# them (parse.y, seltablist).
+test rename-column-with-from-items-named-new-that-sqlite-finds {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(zz);
+    CREATE TABLE y(w);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t(a) SELECT 1 FROM x AS new JOIN y ON new.zz = y.w;
+        INSERT INTO t(a) SELECT j.value FROM x AS new, json_each(new.zz) AS j;
+        INSERT INTO t(a) SELECT (SELECT new.zz) FROM x AS new;
+        INSERT INTO t(a) SELECT 1 FROM x AS new WHERE EXISTS (SELECT 1 FROM y GROUP BY w HAVING new.zz);
+        INSERT INTO t(a) SELECT new.zz FROM (x AS new JOIN y);
+        INSERT INTO t(a) SELECT new.zz FROM (x AS new);
+        INSERT INTO t(a) SELECT 1 FROM y, (x AS new JOIN y AS y2 ON new.zz = y2.w);
+        UPDATE t SET a = new.zz FROM (x AS new JOIN y);
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+    SELECT name FROM pragma_table_info('v');
+}
+expect {
+    a
+    c
+}
+
+# SQLite resolves a subquery of the FROM clause, and a join in parentheses
+# that it reads as a subquery, in the scope of the enclosing query. So they
+# do not see the other items of their FROM clause (resolveSelectStep).
+test rename-column-with-from-subquery-that-names-other-item-named-new {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(zz);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t(a) SELECT 1 FROM x AS new, (SELECT new.zz);
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+}
+expect error {
+    ^error in trigger tr: no such column: new\.zz$
+}
+
+test rename-column-with-join-in-parentheses-that-names-other-item-named-new {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(zz);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t(a) SELECT 1 FROM x AS new, (t AS t2 JOIN x ON new.zz);
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+}
+expect error {
+    ^error in trigger tr: no such column: new\.zz$
+}
+
+test rename-column-with-update-from-subquery-that-names-other-item-named-new {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(zz);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF UPDATE ON v BEGIN
+        UPDATE t SET a = 1 FROM x AS new, (SELECT new.zz);
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+}
+expect error {
+    ^error in trigger tr: no such column: new\.zz$
+}
+
+# The parentheses of one item that is not first take its alias away.
+test rename-column-with-item-in-parentheses-that-loses-alias-new {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(zz);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t(a) SELECT new.zz FROM t, (x AS new);
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+}
+expect error {
+    ^error in trigger tr: no such column: new\.zz$
+}
+
+# SQLite resolves the ORDER BY and the GROUP BY of a query without the FROM
+# items of the enclosing queries, and LIMIT without any FROM item.
+test rename-column-with-subquery-order-by-that-names-outer-item-named-new {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(zz);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t(a) SELECT 1 FROM x AS new WHERE EXISTS (SELECT 1 FROM t ORDER BY new.zz);
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+}
+expect error {
+    ^error in trigger tr: no such column: new\.zz$
+}
+
+test rename-column-with-subquery-group-by-that-names-outer-item-named-new {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(zz);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t(a) SELECT 1 FROM x AS new WHERE EXISTS (SELECT 1 FROM t GROUP BY new.zz);
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+}
+expect error {
+    ^error in trigger tr: no such column: new\.zz$
+}
+
+test rename-column-with-subquery-limit-that-names-outer-item-named-new {
+    CREATE TABLE t(a, b);
+    CREATE TABLE x(zz);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t(a) SELECT 1 FROM x AS new WHERE EXISTS (SELECT 1 FROM t LIMIT new.zz);
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+}
+expect error {
+    ^error in trigger tr: no such column: new\.zz$
+}
+
+test rename-column-keeps-view-column-of-alias {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE VIEW v AS SELECT a AS a, b FROM t;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO log VALUES(new.a);
+    END;
+    ALTER TABLE t RENAME COLUMN a TO aa;
+    INSERT INTO v VALUES(5, 6);
+    SELECT * FROM log;
+}
+expect {
+    5
+}
+
+# The rename reads the columns of a view as a statement on the view sees
+# them now. A view over * has the column that ADD COLUMN gave its table
+# after the view was created.
+test rename-column-with-instead-of-trigger-on-star-view-after-add-column {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT * FROM t;
+    ALTER TABLE t ADD COLUMN c;
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN INSERT INTO log VALUES (new.c); END;
+    ALTER TABLE t RENAME COLUMN a TO z;
+    INSERT INTO v VALUES (1, 2, 3);
+    SELECT * FROM log;
+    SELECT name FROM pragma_table_info('v');
+}
+expect {
+    3
+    z
+    b
+    c
+}
+
+# An unqualified TEMP trigger on a view of an attached database is on that
+# view, as the name finds it in the search order. RENAME COLUMN and RENAME
+# TO of the table of the view keep the trigger.
+@skip-if mvcc "attach is not supported for mvcc"
+test rename-table-of-attached-view-with-unqualified-temp-trigger {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t(a, b);
+    CREATE VIEW aux.v AS SELECT a, b FROM t;
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER tr INSTEAD OF INSERT ON v BEGIN INSERT INTO log VALUES (new.b); END;
+    ALTER TABLE aux.t RENAME COLUMN a TO z;
+    SELECT sql FROM aux.sqlite_schema WHERE name = 'v';
+    ALTER TABLE aux.t RENAME TO t2;
+    SELECT name, tbl_name FROM sqlite_temp_schema;
+}
+expect {
+    CREATE VIEW v AS SELECT z, b FROM t
+    tr|v
+}
+
+# An unqualified TEMP trigger on a table of an attached database is on that
+# table, as the name finds it in the search order. RENAME TO of the table
+# rewrites the trigger, and the trigger fires on the renamed table. The text
+# of a TEMP trigger in sqlite_temp_schema has another form in Turso, so the
+# tests read tbl_name.
+@skip-if mvcc "attach is not supported for mvcc"
+test rename-table-of-attached-table-with-unqualified-temp-trigger {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t(a);
+    CREATE TEMP TRIGGER tr AFTER INSERT ON t BEGIN SELECT RAISE(ABORT, 'tr fired'); END;
+    ALTER TABLE aux.t RENAME TO t2;
+    SELECT name, tbl_name FROM sqlite_temp_schema WHERE type = 'trigger';
+}
+expect {
+    tr|t2
+}
+
+@skip-if mvcc "attach is not supported for mvcc"
+test renamed-attached-table-fires-unqualified-temp-trigger {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t(a);
+    CREATE TEMP TRIGGER tr AFTER INSERT ON t BEGIN SELECT RAISE(ABORT, 'tr fired'); END;
+    ALTER TABLE aux.t RENAME TO t2;
+    INSERT INTO aux.t2 VALUES (1);
+}
+expect error {
+    ^tr fired$
+}
+
+test rename-column-with-instead-of-trigger-that-is-already-wrong {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE TRIGGER tr INSTEAD OF DELETE ON v WHEN OLD.c IS NULL BEGIN SELECT 1; END;
+    ALTER TABLE t RENAME COLUMN a TO aa;
+}
+expect error {
+    ^error in trigger tr: no such column: OLD\.c$
+}

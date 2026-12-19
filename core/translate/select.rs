@@ -1854,7 +1854,13 @@ fn bind_values(
         bound_clauses: None,
     };
 
-    validate_expr_correct_column_counts(&plan)?;
+    // SQLite codes the row of a single-row VALUES of an INSERT after it checks
+    // the number of the values (sqlite3Insert), so the INSERT checks that row
+    // (see validate_insert_source). SQLite codes the rows of a VALUES of
+    // several rows before.
+    if !is_insert_source || plan.values.len() > 1 {
+        validate_expr_correct_column_counts(&plan)?;
+    }
     if !is_insert_source {
         set_values_types(&mut plan, resolver);
     }
@@ -1923,6 +1929,24 @@ pub(super) fn aggregate_call_name<'a>(expr: &'a ast::Expr, resolver: &Resolver) 
             Ok(Some(func)) if func.is_aggregate()
         ))
     .then_some(name.as_str())
+}
+
+/// Checks that each value of a single-row VALUES, the source of an INSERT,
+/// is one value, as [validate_expr_correct_column_counts] checks the other
+/// plans. [bind_values] leaves this check to the INSERT, which calls it
+/// after it checks the number of the values.
+pub(super) fn validate_insert_source(plan: &Plan) -> Result<()> {
+    match plan {
+        Plan::Select(select) if select.values.len() == 1 => {
+            validate_expr_correct_column_counts(select)
+        }
+        // The planner checks a SELECT, and bind_values checks a VALUES of
+        // several rows.
+        Plan::Select(_) | Plan::CompoundSelect { .. } | Plan::RecursiveCte(_) => Ok(()),
+        Plan::Delete(_) | Plan::Update(_) => {
+            unreachable!("the source of an INSERT is a query")
+        }
+    }
 }
 
 /// Validate that all expressions in the plan return the correct number of values;

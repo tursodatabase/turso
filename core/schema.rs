@@ -1948,6 +1948,33 @@ impl Schema {
         self.namespace_mut(namespace).views.get_mut(&name)
     }
 
+    /// Puts the tables and the views of the root namespace of `top` in the
+    /// root namespace of this schema, in the place of the tables and the
+    /// views that have the same names. A name without a database in a TEMP
+    /// view finds an object of temp before an object of main, so a copy of
+    /// main with the objects of temp over it finds what such a name finds.
+    pub(crate) fn put_relations_of(&mut self, top: &Schema) -> Result<()> {
+        let top = top.namespace(NamespaceId::ROOT);
+        let objects = self.namespace_mut(NamespaceId::ROOT);
+        for (name, table) in &top.tables {
+            if objects.views.remove(&**name).is_some() {
+                objects.view_order.retain(|view| **view != **name);
+            }
+            objects.tables.insert(name.clone(), table.clone());
+        }
+        for name in &top.view_order {
+            let view = top
+                .views
+                .get(name)
+                .expect("each name in view_order is in views");
+            objects.tables.remove(name.as_str());
+            if objects.views.insert(name.clone(), view.clone()).is_none() {
+                objects.view_order.try_push_back(name.clone())?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn is_incompatible_view(&self, namespace: NamespaceId, name: &str) -> bool {
         self.namespace(namespace)
             .incompatible_views

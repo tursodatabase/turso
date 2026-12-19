@@ -765,7 +765,13 @@ mod rename_column_view {
             .unwrap_or_default()
     }
 
-    fn columns_equivalent(rules: &dyn IdentRules, left: &[Column], right: &[Column]) -> bool {
+    /// Whether `left` and `right` have the same column names, in the same
+    /// order.
+    pub(crate) fn columns_equivalent(
+        rules: &dyn IdentRules,
+        left: &[Column],
+        right: &[Column],
+    ) -> bool {
         if left.len() != right.len() {
             return false;
         }
@@ -825,6 +831,7 @@ mod rename_column_view {
     }
 }
 
+pub(crate) use rename_column_view::columns_equivalent;
 pub use rename_column_view::{rewrite_view_sql_for_column_rename, RewrittenView};
 
 /// Rewrite table-qualified column references in a CHECK constraint expression,

@@ -14,6 +14,8 @@
 
 use std::num::NonZero;
 
+use rustc_hash::FxHashSet;
+
 use crate::alloc::{DynBox, StatementAllocationSite};
 use crate::ast::{self, Expr, TriggerTime};
 use crate::namespace::NamespaceRef;
@@ -32,6 +34,7 @@ use crate::util::{visit_expr_with_subqueries_mut, visit_stmt_mut};
 use crate::vdbe::insn::Insn;
 use crate::{bail_parse_error, Connection, QueryMode, Result};
 
+use super::row_lookup::{RowItemTables, TriggerPart};
 use super::{assigned_column, resolve_row_reference, BodyKey, BodySettings, TriggerRow};
 
 /// Writes the body of one trigger into a subprogram. The dialect of the
@@ -48,6 +51,8 @@ pub struct TriggerBodyBuilder<'a> {
     resolver: Resolver<'a>,
     connection: &'a Arc<Connection>,
     trigger: &'a Trigger,
+    /// The database of the trigger, where the body finds its tables.
+    trigger_database_id: usize,
     /// The table of the trigger.
     table: &'a Arc<BTreeTable>,
     /// The custom type of each column of the table. NEW and OLD parameters
@@ -141,6 +146,7 @@ impl<'a> TriggerBodyBuilder<'a> {
             resolver: resolver.fork_for_trigger_body(trigger_namespace, trigger.name.clone()),
             connection: &settings.connection,
             trigger,
+            trigger_database_id: trigger_namespace.database_id,
             table,
             column_types: column_custom_type_names(
                 table.columns(),
@@ -207,7 +213,8 @@ impl<'a> TriggerBodyBuilder<'a> {
                 "a trigger body can run only INSERT, UPDATE, DELETE and SELECT statements"
             ),
         };
-        visit_stmt_mut(statement, &mut self.row_references())?;
+        let from_items = self.references_to_from_items(TriggerPart::Statement(statement))?;
+        visit_stmt_mut(statement, &mut self.row_references(&from_items))?;
         Ok(changes_rows)
     }
 
@@ -247,7 +254,8 @@ impl<'a> TriggerBodyBuilder<'a> {
             bail_parse_error!("a trigger cannot set the rowid NEW.{}", column.as_str());
         }
         let parameter = self.inputs.param(TriggerRow::New, Some(index));
-        visit_expr_with_subqueries_mut(&mut value, &mut self.row_references())?;
+        let from_items = self.references_to_from_items(TriggerPart::Expression(&value))?;
+        visit_expr_with_subqueries_mut(&mut value, &mut self.row_references(&from_items))?;
         let select = ast::Select {
             with: None,
             body: ast::SelectBody {
@@ -308,26 +316,48 @@ impl<'a> TriggerBodyBuilder<'a> {
         Ok(())
     }
 
+    /// The references `new.x` and `old.x` in `part` of the body that name a
+    /// FROM item (see [RowItemTables::references_to_from_items]).
+    fn references_to_from_items(
+        &self,
+        part: TriggerPart<'_>,
+    ) -> Result<FxHashSet<*const ast::Expr>> {
+        let tables = RowItemTables {
+            resolver: &self.resolver,
+            trigger_database_id: self.trigger_database_id,
+            schemas: &[],
+        };
+        tables.references_to_from_items(self.table.columns(), &self.trigger.event, part)
+    }
+
     /// The rewrite of NEW and OLD in a statement or an expression of the body,
     /// for [visit_stmt_mut] and [visit_expr_with_subqueries_mut]: each
     /// expression that the walk visits, also in the WITH and RETURNING clauses
     /// and in subqueries, but not the conflict targets of an UPSERT. SQLite
     /// resolves a conflict target against the table that the INSERT writes
     /// before NEW and OLD, so `ON CONFLICT(new.x)` of an INSERT into a table
-    /// named "new" names the column x of that table.
+    /// named "new" names the column x of that table. The rewrite leaves the
+    /// references of `from_items` to the binder of the statement, because
+    /// they name a FROM item: in `UPDATE new SET x = new.x + 1`, `new.x` is
+    /// the column x of the table named new, as in SQLite.
     ///
-    /// FIXME(pg-triggers): core decides here which names read NEW and OLD,
-    /// and rewrites them before the binder resolves the names of the
-    /// statement. So a table of the statement that is named new or old does
-    /// not come first: in `UPDATE new SET x = new.x + 1`, `new.x` reads the
-    /// NEW row, where SQLite reads the column x of the table named new. In
-    /// PostgreSQL, NEW and OLD of a PL/pgSQL trigger function are variables,
-    /// which the column reference hooks of the parser resolve
-    /// (plpgsql_pre_column_ref and plpgsql_post_column_ref in pl_comp.c). A
-    /// method of the binder that each dialect implements will decide this.
-    fn row_references(&mut self) -> impl FnMut(&mut ast::Expr) -> Result<()> + '_ {
+    /// FIXME(pg-triggers): core decides here, before the binder resolves the
+    /// names of the statement, which names read NEW and OLD. A walk finds
+    /// the FROM items that the binder will find. A method of the binder that
+    /// each dialect implements will decide this when it resolves a name. For
+    /// PostgreSQL, a name always reads the row (see
+    /// [crate::Dialect::trigger_rows_after_from_items]).
+    fn row_references<'s>(
+        &'s mut self,
+        from_items: &'s FxHashSet<*const ast::Expr>,
+    ) -> impl FnMut(&mut ast::Expr) -> Result<()> + 's {
         let (inputs, table, column_types) = (&mut self.inputs, self.table, &self.column_types);
-        move |expr| inputs.rewrite_row_reference(expr, table, column_types)
+        move |expr| {
+            if from_items.contains(&std::ptr::from_ref::<ast::Expr>(expr)) {
+                return Ok(());
+            }
+            inputs.rewrite_row_reference(expr, table, column_types)
+        }
     }
 
     /// The conflict resolution that the statements of the body take in place

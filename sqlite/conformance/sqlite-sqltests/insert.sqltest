@@ -2281,6 +2281,172 @@ expect error {
     table test1 has 3 columns but 4 values were supplied
 }
 
+# As in SQLite, the names of the column list and the values come before the
+# check of the number of values.
+test insert-unknown-column-before-number-of-values {
+    CREATE TABLE t(a, b);
+    INSERT INTO t(nosuch) VALUES(1, 2);
+}
+expect error {
+    ^table t has no column named nosuch$
+}
+
+test insert-unknown-name-in-values-before-number-of-values {
+    CREATE TABLE t(a, b);
+    INSERT INTO t(a) VALUES(nosuch, 2);
+}
+expect error {
+    ^no such column: nosuch$
+}
+
+test insert-default-values-with-column-list {
+    CREATE TABLE t(a, b);
+    INSERT INTO t(a) DEFAULT VALUES;
+}
+expect error {
+    ^0 values for 1 columns$
+}
+
+test insert-column-list-with-other-number-of-values {
+    CREATE TABLE t(a, b);
+    INSERT INTO t(a) VALUES(1, 2), (3, 4);
+}
+expect error {
+    ^2 values for 1 columns$
+}
+
+# SQLite codes a VALUES of one row after it checks the number of values, also
+# when a value is a subquery. It codes the rows of a VALUES of several rows
+# before.
+test insert-row-subquery-in-one-row-with-other-number-of-values {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b, c);
+    INSERT INTO t(a, b) VALUES((SELECT 1, 2));
+}
+expect error {
+    ^1 values for 2 columns$
+}
+
+test insert-row-subquery-in-one-row-without-column-list {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b, c);
+    INSERT INTO t VALUES((SELECT 1, 2));
+}
+expect error {
+    ^table t has 3 columns but 1 values were supplied$
+}
+
+test insert-row-value-in-several-rows-with-other-number-of-values {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b, c);
+    INSERT INTO t(a, b) VALUES((1, 2)), ((3, 4));
+}
+expect error {
+    ^row value misused$
+}
+
+# The names of the column list come before the source.
+test insert-unknown-column-before-unknown-name-in-values {
+    CREATE TABLE t(a, b);
+    INSERT INTO t(nosuch) VALUES(nosuch2);
+}
+expect error {
+    ^table t has no column named nosuch$
+}
+
+test insert-unknown-column-before-row-subquery-in-values {
+    CREATE TABLE t(a, b);
+    INSERT INTO t(nosuch) VALUES((SELECT 1, 2));
+}
+expect error {
+    ^table t has no column named nosuch$
+}
+
+# SQLite writes the table as the statement names it: the alias, or the name
+# after the database when the statement names one.
+test insert-number-of-values-error-names-the-database {
+    CREATE TABLE t(a, b);
+    INSERT INTO main.t VALUES(1);
+}
+expect error {
+    ^table main\.t has 2 columns but 1 values were supplied$
+}
+
+test insert-number-of-values-error-names-the-alias {
+    CREATE TABLE t(a, b);
+    INSERT INTO T AS x VALUES(1);
+}
+expect error {
+    ^table x has 2 columns but 1 values were supplied$
+}
+
+test insert-unknown-column-error-names-the-table-as-written {
+    CREATE TABLE t(a, b);
+    INSERT INTO MAIN.T(nosuch) VALUES(1);
+}
+expect error {
+    ^table MAIN\.T has no column named nosuch$
+}
+
+# SQLite binds the source and checks the number of values before it binds
+# the ON CONFLICT clauses and RETURNING.
+test insert-number-of-values-before-returning {
+    CREATE TABLE u(a, b);
+    INSERT INTO u(a) VALUES(1, 2) RETURNING zz;
+}
+expect error {
+    ^2 values for 1 columns$
+}
+
+test insert-number-of-values-before-conflict-target {
+    CREATE TABLE u(a, b);
+    INSERT INTO u(a, b) VALUES(1) ON CONFLICT(zz) DO NOTHING;
+}
+expect error {
+    ^1 values for 2 columns$
+}
+
+test insert-number-of-values-before-do-update {
+    CREATE TABLE u(a, b);
+    CREATE UNIQUE INDEX ua ON u(a);
+    INSERT INTO u(a) VALUES(1, 2) ON CONFLICT(a) DO UPDATE SET b = yy;
+}
+expect error {
+    ^2 values for 1 columns$
+}
+
+test insert-default-values-with-column-list-before-returning {
+    CREATE TABLE u(a, b);
+    INSERT INTO u(a) DEFAULT VALUES RETURNING zz;
+}
+expect error {
+    ^0 values for 1 columns$
+}
+
+test insert-select-source-before-conflict-target {
+    CREATE TABLE u(a, b);
+    INSERT INTO u(a, b) SELECT nosuch, 1 ON CONFLICT(zz) DO NOTHING;
+}
+expect error {
+    ^no such column: nosuch$
+}
+
+test insert-select-source-before-returning {
+    CREATE TABLE u(a, b);
+    INSERT INTO u(a, b) SELECT nosuch, 1 RETURNING zz;
+}
+expect error {
+    ^no such column: nosuch$
+}
+
+# A statement of a trigger cannot name a database, so the error has none.
+test insert-in-trigger-number-of-values-error-names-no-database {
+    CREATE TABLE t(a, b);
+    CREATE TABLE s(x);
+    CREATE TRIGGER tr AFTER INSERT ON s BEGIN INSERT INTO t VALUES(1); END;
+    INSERT INTO s VALUES(1);
+}
+expect error {
+    ^table t has 2 columns but 1 values were supplied$
+}
+
 @cross-check-integrity
 test insert-column-count-mismatch-values {
     CREATE TABLE t1 (x);

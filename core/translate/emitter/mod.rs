@@ -1,7 +1,7 @@
 // This module contains code for emitting bytecode instructions for SQL query execution.
 // It handles translating high-level SQL operations into low-level bytecode that can be executed by the virtual machine.
 use super::{
-    catalog::{CatalogContext, DatabaseScopeContext},
+    catalog::CatalogContext,
     collate::{CollationSeq, TextCollation},
     compound_select::emit_program_for_compound_select,
     emitter::{
@@ -217,6 +217,9 @@ pub(super) struct ForkShared {
     pub(super) trigger_bodies: TriggerBodies,
     /// Number of active SELECT scopes, including the outermost query.
     query_nesting_depth: Cell<usize>,
+    /// The view that the statement writes with RETURNING. The statements of
+    /// the trigger bodies that the statement fires read it.
+    pub(super) returning_view: RefCell<Option<super::view_dml::ReturningView>>,
 }
 
 /// The column a register stands for in [Resolver::register_columns].
@@ -716,11 +719,8 @@ impl<'a> Resolver<'a> {
         trigger_name: String,
     ) -> Resolver<'a> {
         let fork = self.fork();
-        *fork.catalog.database_scope.borrow_mut() = Some(DatabaseScopeContext {
-            namespace,
-            kind: "trigger",
-            object_name: trigger_name,
-        });
+        fork.catalog
+            .enter_database_scope(namespace, "trigger", trigger_name);
         fork
     }
 
