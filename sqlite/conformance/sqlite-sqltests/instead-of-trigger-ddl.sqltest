@@ -388,6 +388,30 @@ expect error {
     ^error in trigger tr after rename: no such column: new\.b$
 }
 
+# new.a is the column a of the FROM item t named new, so the rename of t.a
+# renames it, and the trigger reads a column that t has after the rename.
+test rename-column-renames-from-item-named-new-in-instead-of-trigger {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER z1 INSTEAD OF INSERT ON v BEGIN SELECT new.a FROM t AS new; END;
+    ALTER TABLE t RENAME COLUMN a TO aa;
+    SELECT sql FROM sqlite_schema WHERE name = 'z1';
+}
+expect {
+    CREATE TRIGGER z1 INSTEAD OF INSERT ON v BEGIN SELECT new.aa FROM t AS new; END
+}
+
+# A DELETE trigger has no row NEW, so new.a names no column (lookupName).
+test rename-column-with-instead-of-delete-trigger-that-reads-new {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT * FROM t;
+    CREATE TRIGGER tr INSTEAD OF DELETE ON v BEGIN SELECT new.a; END;
+    ALTER TABLE t RENAME COLUMN b TO bb;
+}
+expect error {
+    ^error in trigger tr: no such column: new\.a$
+}
+
 # SQLite finds a FROM item named new in these places: in an ON clause, in
 # the arguments of a table-valued function, in a correlated subquery, and in
 # the HAVING clause of a subquery. The parentheses of a join that starts the

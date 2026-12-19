@@ -111,7 +111,7 @@ impl FiringRow {
 
 /// The NEW or OLD row of a trigger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TriggerRow {
+pub(super) enum TriggerRow {
     New,
     Old,
 }
@@ -119,7 +119,7 @@ enum TriggerRow {
 impl TriggerRow {
     /// The row that the qualifier `new` or `old` names, in any case of its
     /// ASCII letters.
-    fn from_qualifier(qualifier: &str) -> Option<Self> {
+    pub(super) fn from_qualifier(qualifier: &str) -> Option<Self> {
         if qualifier.eq_ignore_ascii_case("new") {
             Some(Self::New)
         } else if qualifier.eq_ignore_ascii_case("old") {
@@ -131,7 +131,7 @@ impl TriggerRow {
 
     /// Whether a trigger on `event` has this row: an INSERT trigger has NEW,
     /// a DELETE trigger has OLD, and an UPDATE trigger has both.
-    fn exists_for(self, event: &TriggerEvent) -> bool {
+    pub(super) fn exists_for(self, event: &TriggerEvent) -> bool {
         match event {
             TriggerEvent::Insert => self == Self::New,
             TriggerEvent::Update | TriggerEvent::UpdateOf(_) => true,

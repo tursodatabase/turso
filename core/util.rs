@@ -2196,10 +2196,19 @@ pub(crate) fn visit_trigger<V: AstVisitor>(trigger: &Trigger, visitor: &mut V) -
     if visitor.report_target_tables() {
         visitor.trigger_table(trigger)?;
     }
-    if let Some(when_clause) = &trigger.when_clause {
+    visit_trigger_body(trigger.when_clause.as_ref(), &trigger.commands, visitor)
+}
+
+/// Walk the WHEN clause and the commands of a trigger.
+pub(crate) fn visit_trigger_body<V: AstVisitor>(
+    when_clause: Option<&ast::Expr>,
+    commands: &[ast::TriggerCmd],
+    visitor: &mut V,
+) -> Result<()> {
+    if let Some(when_clause) = when_clause {
         visit_expr_with_subqueries(when_clause, visitor)?;
     }
-    for command in &trigger.commands {
+    for command in commands {
         visit_trigger_cmd(command, visitor)?;
     }
     Ok(())
@@ -2333,16 +2342,17 @@ pub(crate) fn visit_select<V: AstVisitor>(select: &ast::Select, visitor: &mut V)
     // A term of the ORDER BY can name the items of the FROM clause of a
     // SELECT core, but not those of an enclosing query. In a compound SELECT,
     // SQLite resolves the term in the first core, then in the next ones
-    // (resolveCompoundOrderBy).
+    // (resolveCompoundOrderBy). So the scope of the first core is the
+    // innermost one, and the scope of the last core encloses the others.
     visitor.enter_from_scope(None, EnclosingScopes::Hidden);
     let mut order_by_scopes = 1;
-    let cores = std::iter::once(&select.body.select).chain(
-        select
-            .body
-            .compounds
-            .iter()
-            .map(|compound| &compound.select),
-    );
+    let cores = select
+        .body
+        .compounds
+        .iter()
+        .rev()
+        .map(|compound| &compound.select)
+        .chain(std::iter::once(&select.body.select));
     for core in cores {
         if let ast::OneSelect::Select { from, .. } = core {
             visitor.enter_from_scope(from.as_ref(), EnclosingScopes::Visible);
