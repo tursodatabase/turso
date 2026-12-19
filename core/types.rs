@@ -3814,7 +3814,9 @@ pub enum Cursor {
     IndexMethod(Box<dyn IndexMethodCursor>),
     Pseudo(Box<PseudoCursor>),
     Sorter(Box<Sorter>),
-    Virtual(VirtualTableCursor),
+    /// Boxed like the other cursors: a virtual table cursor is 72 bytes, and
+    /// each statement keeps a slot of the size of this enum for each cursor.
+    Virtual(Box<VirtualTableCursor>),
     /// Permanently-null placeholder installed by `NullRow` on a
     /// never-opened cursor slot; all reads yield NULL.
     NullRow,
