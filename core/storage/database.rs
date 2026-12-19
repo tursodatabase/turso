@@ -27,9 +27,6 @@ impl IOContext {
         }
     }
 
-    #[turso_macros::keep_visibility(
-        "the checkpoint crash tests read the reserved space of a default IO context"
-    )]
     pub fn get_reserved_space_bytes(&self) -> u8 {
         match &self.page_transform {
             PageTransform::Checksum(ctx) => ctx.required_reserved_bytes(),
