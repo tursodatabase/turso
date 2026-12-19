@@ -35,10 +35,8 @@ use tantivy::directory::{
 };
 use tantivy::HasLen;
 
-#[cfg(not(nightly))]
-use crate::alloc::TursoVecInExt;
 use crate::alloc::{
-    try_arc_slice_from_slice_in, ArcSlice, DynAllocator, DynVec, TursoFromIterator,
+    try_arc_slice_from_slice_in, ArcSlice, DynAllocator, DynVec, TursoFromIterator, TursoVecInExt,
 };
 use crate::sync::Arc;
 
@@ -342,7 +340,7 @@ impl Directory for BuildDirectory {
         }
         let writer: Box<dyn TerminatingWrite + Send + Sync> = Box::new(CaptureWriter {
             path: path.to_path_buf(),
-            buffer: DynVec::new_in(self.allocator.clone()),
+            buffer: <DynVec<u8> as TursoVecInExt<u8, DynAllocator>>::new_in(self.allocator.clone()),
             inner: Arc::clone(&self.inner),
         });
         Ok(BufWriter::new(writer))
