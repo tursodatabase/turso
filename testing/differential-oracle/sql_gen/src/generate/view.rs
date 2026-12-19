@@ -532,7 +532,15 @@ fn insert_into_view<C: Capabilities>(
         .iter()
         .map(|&i| view.columns[i].name.clone())
         .collect();
-    let (values, select) = if ctx.gen_bool_with_prob(config.insert_select_probability) {
+    // In a trigger body, the SELECT can read the table that the triggers of
+    // the view write. Then each firing copies that table into itself again,
+    // and with recursive triggers one statement writes millions of rows
+    // (seed 132 of the views-triggers profile). Thus the body uses VALUES.
+    // The draw stays, so that a run with no insert into a view in a trigger
+    // body gives the same statements as before.
+    let select_source =
+        ctx.gen_bool_with_prob(config.insert_select_probability) && !ctx.in_trigger_body();
+    let (values, select) = if select_source {
         (
             Vec::new(),
             Some(Box::new(insert_source(generator, ctx, view, &indexes))),
@@ -953,7 +961,7 @@ pub(super) fn literal_test(
 mod tests {
     use super::*;
     use crate::Full;
-    use crate::ast::{TriggerEventKind, TriggerTiming};
+    use crate::ast::{TriggerEventKind, TriggerStmt, TriggerTiming};
     use crate::schema::{SchemaBuilder, TriggerDefinition, is_plain_identifier};
 
     fn tables() -> SchemaBuilder {
@@ -1222,6 +1230,41 @@ mod tests {
             )
             .build();
         assert_eq!(count(schema), (0, 0));
+    }
+
+    #[test]
+    fn insert_into_a_view_in_a_trigger_body_uses_values() {
+        use crate::generate::stmt::generate_create_trigger;
+        use crate::policy::TriggerBodyStmtWeights;
+        let mut policy = Policy::default();
+        policy.view_config.write_probability = 1.0;
+        policy.view_config.insert_select_probability = 1.0;
+        policy.trigger_config.timing_weights.instead_of = 0;
+        policy.trigger_config.body_stmt_weights = TriggerBodyStmtWeights {
+            insert: 1,
+            update: 0,
+            delete: 0,
+            select: 0,
+        };
+        let generator = SqlGen::<Full>::new(tables().view(view_v()).build(), policy);
+        let mut view_inserts = 0;
+        for seed in 0..100 {
+            let mut ctx = Context::new_with_seed(seed);
+            let Stmt::CreateTrigger(trigger) =
+                generate_create_trigger(&generator, &mut ctx).unwrap()
+            else {
+                panic!("not a CREATE TRIGGER");
+            };
+            for stmt in &trigger.body {
+                if let TriggerStmt::Insert(insert) = stmt
+                    && insert.table == "v"
+                {
+                    assert!(insert.select.is_none(), "{trigger}");
+                    view_inserts += 1;
+                }
+            }
+        }
+        assert!(view_inserts > 50, "{view_inserts}");
     }
 
     #[test]
