@@ -2359,6 +2359,43 @@ expect error {
     ^table t has no column named nosuch$
 }
 
+# SQLite writes the table as the statement names it: the alias, or the name
+# after the database when the statement names one.
+test insert-number-of-values-error-names-the-database {
+    CREATE TABLE t(a, b);
+    INSERT INTO main.t VALUES(1);
+}
+expect error {
+    ^table main\.t has 2 columns but 1 values were supplied$
+}
+
+test insert-number-of-values-error-names-the-alias {
+    CREATE TABLE t(a, b);
+    INSERT INTO T AS x VALUES(1);
+}
+expect error {
+    ^table x has 2 columns but 1 values were supplied$
+}
+
+test insert-unknown-column-error-names-the-table-as-written {
+    CREATE TABLE t(a, b);
+    INSERT INTO MAIN.T(nosuch) VALUES(1);
+}
+expect error {
+    ^table MAIN\.T has no column named nosuch$
+}
+
+# A statement of a trigger cannot name a database, so the error has none.
+test insert-in-trigger-number-of-values-error-names-no-database {
+    CREATE TABLE t(a, b);
+    CREATE TABLE s(x);
+    CREATE TRIGGER tr AFTER INSERT ON s BEGIN INSERT INTO t VALUES(1); END;
+    INSERT INTO s VALUES(1);
+}
+expect error {
+    ^table t has 2 columns but 1 values were supplied$
+}
+
 @cross-check-integrity
 test insert-column-count-mismatch-values {
     CREATE TABLE t1 (x);

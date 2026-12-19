@@ -208,7 +208,7 @@ pub(super) fn bind_insert(
         !returning.is_empty(),
         connection,
     )?;
-    let targets = insert::bind_insert_columns(&Table::BTree(table.clone()), &columns)?;
+    let targets = insert::bind_insert_columns(&Table::BTree(table.clone()), tbl_name, &columns)?;
     let target_count = targets.len();
     let (column_values, rowid_value) = insert_value_positions(&table, targets);
     let (source, upsert) = match body {
@@ -240,12 +240,7 @@ pub(super) fn bind_insert(
         InsertSource::DefaultValues => 0,
         InsertSource::Query(query) => query.plan.select_result_columns().len(),
     };
-    insert::check_insert_value_count(
-        tbl_name.name.as_str(),
-        !columns.is_empty(),
-        target_count,
-        supplied,
-    )?;
+    insert::check_insert_value_count(tbl_name, !columns.is_empty(), target_count, supplied)?;
     if let InsertSource::Query(query) = &source {
         super::select::validate_insert_source(&query.plan)?;
     }
