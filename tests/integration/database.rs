@@ -853,6 +853,46 @@ fn test_sdk_close_finalizes_leaked_statements() {
     );
 }
 
+/// Checks that the last close of a database that the SDK kit opened
+/// checkpoints and truncates the WAL, as after a blocking `Database::open`.
+/// The SDK kit keeps the state of its async open for the life of the
+/// database. If that state kept the connection of the open, the close of the
+/// last user connection would not be the last close.
+#[test]
+fn test_sdk_last_close_checkpoints_the_wal() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("sdk.db");
+    let wal_size = || {
+        std::fs::metadata(tmp_dir.path().join("sdk.db-wal"))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    };
+    let db = TursoDatabase::new(TursoDatabaseConfig {
+        path: path.to_str().unwrap().to_string(),
+        experimental_features: None,
+        async_io: false,
+        encryption: None,
+        vfs: IoBackend::Default,
+        io: None,
+        db_file: None,
+        page_codec: None,
+        open_flags: OpenFlags::default(),
+    });
+    assert!(!db.open().unwrap().is_io());
+    let conn = db.connect().unwrap();
+    for sql in ["CREATE TABLE t(v)", "INSERT INTO t VALUES (1)"] {
+        let mut stmt = conn.prepare_single(sql).unwrap();
+        assert_eq!(stmt.execute(None).unwrap().status, TursoStatusCode::Done);
+    }
+    assert!(wal_size() > 0);
+    conn.close().unwrap();
+    assert_eq!(
+        wal_size(),
+        0,
+        "the last close of an SDK-kit database did not checkpoint the WAL"
+    );
+}
+
 /// Database::open with OpenOptions: works with pre-opened storage, and — when
 /// no storage is supplied — resolves the default file storage at `path`.
 #[test]
