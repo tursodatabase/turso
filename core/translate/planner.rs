@@ -224,8 +224,9 @@ pub(super) fn link_window_function(
                     let def = named_windows
                         .iter()
                         .rfind(|d| d.name == window_name)
-                        .ok_or_else(|| {
-                            crate::LimboError::ParseError(format!("no such window: {window_name}"))
+                        .ok_or_else(|| crate::LimboError::UndefinedObject {
+                            kind: "window",
+                            name: window_name.to_string(),
                         })?;
                     // `bound` may already be `None` (taken on an earlier
                     // attachment), but the def's order_by length we
@@ -377,7 +378,10 @@ fn chain_inline_window_base(
     let base = window.base.as_ref().expect("caller checked base.is_some()");
     let base_name = normalize_ident(rules, base.as_str());
     let Some(base_def) = named_windows.iter().rfind(|d| d.name == base_name) else {
-        crate::bail_parse_error!("no such window: {}", base_name);
+        return Err(crate::LimboError::UndefinedObject {
+            kind: "window",
+            name: base_name,
+        });
     };
     if !window.partition_by.is_empty() {
         crate::bail_parse_error!("cannot override PARTITION clause of window: {}", base_name);
@@ -450,8 +454,9 @@ fn resolve_window<'a>(
             let def = named_windows
                 .iter_mut()
                 .rfind(|d| d.name == window_name)
-                .ok_or_else(|| {
-                    crate::LimboError::ParseError(format!("no such window: {window_name}"))
+                .ok_or_else(|| crate::LimboError::UndefinedObject {
+                    kind: "window",
+                    name: window_name.to_string(),
                 })?;
             // First attachment under this name takes ownership of the
             // bound exprs. Subsequent distinct-frame

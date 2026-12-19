@@ -445,6 +445,9 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
             ERRCODE_UNDEFINED_TABLE
         }
         LimboError::UndefinedColumn(_) => ERRCODE_UNDEFINED_COLUMN,
+        LimboError::UndefinedFunction(_) => ERRCODE_UNDEFINED_FUNCTION,
+        LimboError::UndefinedParameter(_) => ERRCODE_UNDEFINED_PARAMETER,
+        LimboError::UndefinedCast(_) => ERRCODE_CANNOT_COERCE,
         LimboError::SqlError(msg) => sql_error_sqlstate(msg),
         LimboError::PlanningError(_) => ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION,
         LimboError::DivisionByZero => ERRCODE_DIVISION_BY_ZERO,
@@ -500,7 +503,9 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::NotSupported(_) => ERRCODE_FEATURE_NOT_SUPPORTED,
         LimboError::PermissionDenied(_) => ERRCODE_INSUFFICIENT_PRIVILEGE,
         LimboError::DependentObjects(_) => ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
-        LimboError::UndefinedObject { .. } => ERRCODE_UNDEFINED_OBJECT,
+        LimboError::UndefinedObject { .. } | LimboError::UndefinedIndex { .. } => {
+            ERRCODE_UNDEFINED_OBJECT
+        }
         LimboError::WrongObjectType(_) | LimboError::InvalidFunctionType { .. } => {
             ERRCODE_WRONG_OBJECT_TYPE
         }
@@ -523,8 +528,6 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         ERRCODE_INVALID_PARAMETER_VALUE
     } else if msg.starts_with("type ") && msg.ends_with(" is not an enum") {
         ERRCODE_WRONG_OBJECT_TYPE
-    } else if msg.starts_with("no such type: ") {
-        ERRCODE_UNDEFINED_OBJECT
     } else if msg.starts_with("cannot rename value ")
         || msg.starts_with("cannot index an expression of enum type ")
         || msg.contains(" cannot be a key: the elements of an array of an enum type")
@@ -553,10 +556,6 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         ERRCODE_DUPLICATE_TABLE
     } else if msg.starts_with("role \"") && msg.ends_with("\" already exists") {
         ERRCODE_DUPLICATE_OBJECT
-    } else if msg.contains("no such function") || msg.contains("no such window") {
-        ERRCODE_UNDEFINED_FUNCTION
-    } else if msg.starts_with("cannot cast type ") {
-        ERRCODE_CANNOT_COERCE
     } else if msg == turso_core::GENERATION_EXPRESSION_NOT_IMMUTABLE
         || msg == turso_core::INDEX_EXPRESSION_NOT_IMMUTABLE
         || msg == turso_core::INDEX_PREDICATE_NOT_IMMUTABLE
@@ -593,13 +592,8 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         && (msg.contains("\" is not a") || msg.ends_with("\" is an index"))
     {
         ERRCODE_WRONG_OBJECT_TYPE
-    } else if msg.starts_with("cannot change ownership of identity sequence") {
-        ERRCODE_FEATURE_NOT_SUPPORTED
-    } else if msg.starts_with("function ") && msg.ends_with(" does not exist") {
-        ERRCODE_UNDEFINED_FUNCTION
-    } else if msg.starts_with("there is no parameter $") {
-        ERRCODE_UNDEFINED_PARAMETER
-    } else if msg == "subqueries in policies are not supported"
+    } else if msg.starts_with("cannot change ownership of identity sequence")
+        || msg == "subqueries in policies are not supported"
         || (msg.contains("DISTINCT ON") && msg.ends_with(" is not supported"))
         || (msg.starts_with("the row of ") && msg.ends_with(" is not supported"))
     {
@@ -847,7 +841,6 @@ mod tests {
     #[test]
     fn parse_errors_classify_by_message() {
         for (msg, code) in [
-            ("no such function: f", ERRCODE_UNDEFINED_FUNCTION),
             ("table t already exists", ERRCODE_DUPLICATE_TABLE),
             ("type t already exists", ERRCODE_DUPLICATE_OBJECT),
             ("relation \"t\" already exists", ERRCODE_DUPLICATE_TABLE),
@@ -896,8 +889,6 @@ mod tests {
                 "cannot change ownership of identity sequence",
                 ERRCODE_FEATURE_NOT_SUPPORTED,
             ),
-            ("function f does not exist", ERRCODE_UNDEFINED_FUNCTION),
-            ("there is no parameter $1", ERRCODE_UNDEFINED_PARAMETER),
             (
                 "window functions are not allowed in policy expressions",
                 ERRCODE_WINDOWING_ERROR,

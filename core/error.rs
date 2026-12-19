@@ -239,6 +239,16 @@ pub enum LimboError {
     /// is the one that SQLite gives.
     #[error("{0}")]
     UndefinedColumn(String),
+    #[error("{0}")]
+    UndefinedFunction(String),
+    /// An expression reads a parameter in a place that has none.
+    #[error("there is no parameter ${0}")]
+    UndefinedParameter(u32),
+    #[error("No such index: {name}")]
+    UndefinedIndex { name: String },
+    /// No cast between two types exists.
+    #[error("{0}")]
+    UndefinedCast(String),
     /// A statement uses something the engine does not support, such as a
     /// feature in a place where the engine cannot run it.
     #[error("{0}")]
@@ -784,6 +794,98 @@ impl LimboError {
             Self::Raise(action, _) => *action,
             Self::ConstraintViolation(violation) => violation.error_action,
             _ => ErrorAction::Abort,
+        }
+    }
+
+    /// Whether the error is a `ParseError`, or has one of the types that core
+    /// returned as a `ParseError` before the type existed. Code that handles
+    /// every statement that core refuses to compile calls this method, so
+    /// that it handles the same errors when one of them gets its own type.
+    /// The match has no wildcard: a new error type must choose a side.
+    pub fn is_parse_error(&self) -> bool {
+        match self {
+            Self::ParseError(..)
+            | Self::UndefinedTable(..)
+            | Self::UndefinedSequence { .. }
+            | Self::UndefinedColumn(..)
+            | Self::UndefinedFunction(..)
+            | Self::UndefinedParameter(..)
+            | Self::UndefinedCast(..) => true,
+            Self::Corrupt(..)
+            | Self::NotADB
+            | Self::InternalError(..)
+            | Self::IoBackendUnavailable(..)
+            | Self::SqlError(..)
+            | Self::CacheError(..)
+            | Self::DatabaseFull
+            | Self::SequenceExhausted(..)
+            | Self::UndefinedIndex { .. }
+            | Self::NotSupported(..)
+            | Self::InvalidFunctionType { .. }
+            | Self::LexerError(..)
+            | Self::ConversionError(..)
+            | Self::EnvVarError(..)
+            | Self::TxError(..)
+            | Self::NoActiveTransaction { .. }
+            | Self::TransactionAlreadyActive
+            | Self::CompletionError(..)
+            | Self::LockingError(..)
+            | Self::ParseIntError(..)
+            | Self::ParseFloatError(..)
+            | Self::InvalidDate(..)
+            | Self::DatetimeFieldOverflow(..)
+            | Self::InvalidTime(..)
+            | Self::InvalidModifier(..)
+            | Self::InvalidArgument(..)
+            | Self::InvalidFormatter(..)
+            | Self::PermissionDenied(..)
+            | Self::Constraint(..)
+            | Self::DatatypeMismatch
+            | Self::ConstraintViolation(..)
+            | Self::ForeignKeyConstraint(..)
+            | Self::Raise(..)
+            | Self::RaiseIgnore
+            | Self::ExtensionError(..)
+            | Self::IntegerOverflow
+            | Self::DivisionByZero
+            | Self::InvalidTextRepresentation(..)
+            | Self::InvalidEnumLabel(..)
+            | Self::NumberOutOfRange(..)
+            | Self::TooBig
+            | Self::ArrayShape(..)
+            | Self::ArrayNullInput
+            | Self::ArrayOperand(..)
+            | Self::ArrayDimensionsUnsupported(..)
+            | Self::ArrayTooManyDimensions { .. }
+            | Self::MalformedArrayLiteral(..)
+            | Self::ArraySizeTooLarge
+            | Self::ArrayBoundTooLarge { .. }
+            | Self::TableLocked
+            | Self::ReadOnly
+            | Self::Busy
+            | Self::StatementsInProgress(..)
+            | Self::Interrupt
+            | Self::BusySnapshot
+            | Self::Conflict(..)
+            | Self::SchemaUpdated
+            | Self::SchemaConflict
+            | Self::Page1NotAlloc
+            | Self::TxTerminated
+            | Self::WriteWriteConflict
+            | Self::CommitDependencyAborted
+            | Self::NoSuchTransactionID(..)
+            | Self::NullValue
+            | Self::InvalidColumnType
+            | Self::InvalidBlobSize(..)
+            | Self::BlobHandleExpired
+            | Self::PlanningError(..)
+            | Self::CheckpointFailed(..)
+            | Self::UnsupportedEncoding(..)
+            | Self::OutOfMemory
+            | Self::Dialect(..)
+            | Self::DependentObjects(..)
+            | Self::UndefinedObject { .. }
+            | Self::WrongObjectType(..) => false,
         }
     }
 

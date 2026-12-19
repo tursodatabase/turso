@@ -3735,7 +3735,10 @@ pub(super) fn translate_alter_type(
     let normalized_name = normalize_ident(resolver.schema().ident_rules(), type_name);
     let shown = display_name_of_key(&normalized_name);
     let Some(type_def) = resolver.schema().get_type_def_unchecked(&normalized_name) else {
-        bail_parse_error!("no such type: {shown}");
+        return Err(LimboError::UndefinedObject {
+            kind: "type",
+            name: shown,
+        });
     };
     if type_def.is_builtin {
         bail_parse_error!("cannot alter built-in type: {shown}");

@@ -2785,12 +2785,7 @@ pub(crate) async fn read_last_change_id<Ctx>(
     // fetch last_change_id from the target DB in order to guarantee atomic replay of changes and avoid conflicts in case of failure
     let mut select_last_change_id_stmt = match conn.prepare(TURSO_SYNC_SELECT_LAST_CHANGE_ID) {
         Ok(stmt) => stmt,
-        Err(
-            LimboError::ParseError(..)
-            | LimboError::UndefinedTable(..)
-            | LimboError::UndefinedColumn(..)
-            | LimboError::UndefinedSequence { .. },
-        ) => return Ok((0, None)),
+        Err(err) if err.is_parse_error() => return Ok((0, None)),
         Err(err) => return Err(err.into()),
     };
 

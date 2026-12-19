@@ -350,7 +350,9 @@ impl Dialect for PostgresDialect {
         // the dialect that has the name of the keyword. CURRENT_USER, CURRENT_ROLE and USER
         // are the same value in PostgreSQL.
         let Some(keyword) = RoleKeyword::from_word(name) else {
-            return Err(LimboError::ParseError(format!("no such function: {name}")));
+            return Err(LimboError::UndefinedFunction(format!(
+                "no such function: {name}"
+            )));
         };
         Ok(Value::build_text(crate::functions::role_keyword_name(
             conn, keyword,
