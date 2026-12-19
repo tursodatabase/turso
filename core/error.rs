@@ -244,6 +244,10 @@ pub enum LimboError {
     /// An expression reads a parameter in a place that has none.
     #[error("there is no parameter ${0}")]
     UndefinedParameter(u32),
+    /// A name refers to a database, or to a namespace of one, that the
+    /// connection does not have.
+    #[error("no such database: {name}")]
+    UndefinedDatabase { name: String },
     #[error("No such index: {name}")]
     UndefinedIndex { name: String },
     /// A statement creates a table, a view, an index or a sequence whose name
@@ -258,6 +262,9 @@ pub enum LimboError {
     /// other duplicates, such as a type, an enum label or a trigger.
     #[error("{0}")]
     DuplicateObject(String),
+    /// The search path has no namespace to create an object in.
+    #[error("no schema has been selected to create in")]
+    NoSchemaToCreateIn,
     /// No cast between two types exists.
     #[error("{0}")]
     UndefinedCast(String),
@@ -826,7 +833,8 @@ impl LimboError {
             | Self::DuplicateTable(..)
             | Self::DuplicateColumn(..)
             | Self::DuplicateSchema(..)
-            | Self::DuplicateObject(..) => true,
+            | Self::DuplicateObject(..)
+            | Self::NoSchemaToCreateIn => true,
             Self::Corrupt(..)
             | Self::NotADB
             | Self::InternalError(..)
@@ -835,6 +843,7 @@ impl LimboError {
             | Self::CacheError(..)
             | Self::DatabaseFull
             | Self::SequenceExhausted(..)
+            | Self::UndefinedDatabase { .. }
             | Self::UndefinedIndex { .. }
             | Self::NotSupported(..)
             | Self::InvalidFunctionType { .. }

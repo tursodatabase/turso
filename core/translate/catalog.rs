@@ -1049,9 +1049,10 @@ impl<'a> CatalogContext<'a> {
     ) -> Result<NamespaceRef> {
         let resolved = if let Some(db_name) = &qualified_name.namespace {
             let db_name_normalized = normalize_ident(self.schema().ident_rules(), db_name.as_str());
-            self.namespace_named(&db_name_normalized).ok_or_else(|| {
-                LimboError::InvalidArgument(format!("no such database: {db_name_normalized}"))
-            })
+            self.namespace_named(&db_name_normalized)
+                .ok_or(LimboError::UndefinedDatabase {
+                    name: db_name_normalized,
+                })
         } else if let Some(ctx) = self.database_scope.borrow().as_ref() {
             if ctx.restricts_db_references() {
                 Ok(ctx.namespace)
@@ -1095,9 +1096,10 @@ impl<'a> CatalogContext<'a> {
         if qualified_name.namespace.is_some() {
             return self.resolve_namespace_without_usage(qualified_name);
         }
-        self.search_order.first().copied().ok_or_else(|| {
-            LimboError::ParseError("no schema has been selected to create in".to_string())
-        })
+        self.search_order
+            .first()
+            .copied()
+            .ok_or(LimboError::NoSchemaToCreateIn)
     }
 
     /// The database that namespace `name` refers to. `name` is normalized.

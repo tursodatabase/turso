@@ -229,6 +229,10 @@ impl From<&LimboError> for ErrorReport {
                 invalid.label
             );
         }
+        // A qualifier that core calls a database is a schema in PostgreSQL.
+        if let LimboError::UndefinedDatabase { name } = error {
+            report.message = format!("schema \"{name}\" does not exist");
+        }
         if let LimboError::PermissionDenied(denial) = error {
             report.message = permission_denied_message(denial);
             report.detail = permission_denied_detail(denial);
@@ -451,6 +455,9 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::DuplicateColumn(_) => ERRCODE_DUPLICATE_COLUMN,
         LimboError::DuplicateSchema(_) => ERRCODE_DUPLICATE_SCHEMA,
         LimboError::DuplicateObject(_) => ERRCODE_DUPLICATE_OBJECT,
+        LimboError::UndefinedDatabase { .. } | LimboError::NoSchemaToCreateIn => {
+            ERRCODE_INVALID_SCHEMA_NAME
+        }
         LimboError::UndefinedCast(_) => ERRCODE_CANNOT_COERCE,
         LimboError::SqlError(msg) => sql_error_sqlstate(msg),
         LimboError::PlanningError(_) => ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION,
@@ -473,8 +480,9 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         | LimboError::InvalidTime(_)
         | LimboError::InvalidModifier(_) => ERRCODE_INVALID_DATETIME_FORMAT,
         LimboError::DatetimeFieldOverflow(_) => ERRCODE_DATETIME_FIELD_OVERFLOW,
-        LimboError::InvalidArgument(msg) => invalid_argument_sqlstate(msg),
-        LimboError::ConversionError(_) | LimboError::InvalidFormatter(_) => ERRCODE_DATA_EXCEPTION,
+        LimboError::InvalidArgument(_)
+        | LimboError::ConversionError(_)
+        | LimboError::InvalidFormatter(_) => ERRCODE_DATA_EXCEPTION,
         LimboError::ParseIntError(_) | LimboError::ParseFloatError(_) => {
             ERRCODE_INVALID_TEXT_REPRESENTATION
         }
@@ -587,8 +595,6 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         ERRCODE_FEATURE_NOT_SUPPORTED
     } else if msg == "sequence must have same owner as table it is linked to" {
         ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE
-    } else if msg == "no schema has been selected to create in" {
-        ERRCODE_INVALID_SCHEMA_NAME
     } else if msg.contains("query_only mode") {
         ERRCODE_READ_ONLY_SQL_TRANSACTION
     } else {
@@ -613,14 +619,6 @@ fn is_invalid_sequence_parameter(msg: &str) -> bool {
     msg == "INCREMENT must not be zero"
         || (msg.starts_with("MINVALUE (") && msg.contains(") must be less than MAXVALUE ("))
         || (msg.starts_with("START value (") && msg.contains(") cannot be "))
-}
-
-fn invalid_argument_sqlstate(msg: &str) -> &'static str {
-    if msg.starts_with("no such database") {
-        ERRCODE_INVALID_SCHEMA_NAME
-    } else {
-        ERRCODE_DATA_EXCEPTION
-    }
 }
 
 /// The SQLSTATE of an error that a statement of the engine raised when it ran.
@@ -880,10 +878,6 @@ mod tests {
             (
                 "cannot UPDATE generated column \"b\"",
                 ERRCODE_GENERATED_ALWAYS,
-            ),
-            (
-                "no schema has been selected to create in",
-                ERRCODE_INVALID_SCHEMA_NAME,
             ),
             (
                 "Invalid statement: syntax error at or near \"'malformed JSON'\"",

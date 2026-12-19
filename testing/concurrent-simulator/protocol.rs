@@ -142,7 +142,9 @@ pub(crate) fn limbo_error_to_kind(err: &LimboError) -> &'static str {
         LimboError::SchemaUpdated => "SchemaUpdated",
         LimboError::SchemaConflict => "SchemaConflict",
         LimboError::TableLocked => "TableLocked",
-        LimboError::InvalidArgument(_) | LimboError::UndefinedIndex { .. } => "InvalidArgument",
+        LimboError::InvalidArgument(_)
+        | LimboError::UndefinedIndex { .. }
+        | LimboError::UndefinedDatabase { .. } => "InvalidArgument",
         LimboError::Constraint(_) => "Constraint",
         LimboError::Corrupt(_) => "Corrupt",
         LimboError::ReadOnly => "ReadOnly",

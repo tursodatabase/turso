@@ -57,6 +57,7 @@ pub(crate) fn classify_op_error(err: &LimboError, in_tx: bool) -> ErrorAction {
         | LimboError::CommitDependencyAborted
         | LimboError::InvalidArgument(..)
         | LimboError::UndefinedIndex { .. }
+        | LimboError::UndefinedDatabase { .. }
         | LimboError::DependentObjects(..)
         | LimboError::UndefinedObject { .. }
         | LimboError::WrongObjectType(_)
