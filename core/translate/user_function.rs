@@ -13,25 +13,27 @@ use crate::{
 };
 
 /// `CREATE [OR REPLACE] FUNCTION`. Fails when the engine cannot compile
-/// `body` in place of a call, so the catalog stores no function that every
-/// call of would fail.
+/// `inlined_expression` in place of a call, so the catalog stores no
+/// function that every call of would fail.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn translate_create_function(
     or_replace: bool,
     name: &ast::QualifiedName,
     argument_count: usize,
-    body: &ast::Expr,
+    inlined_expression: Option<&ast::Expr>,
     sql: &str,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
 ) -> Result<()> {
-    check_sql_function_body(
-        name.name.as_str(),
-        body,
-        &*resolver.catalog.dialect,
-        resolver.catalog.symbol_table,
-    )?;
+    if let Some(expression) = inlined_expression {
+        check_sql_function_body(
+            name.name.as_str(),
+            expression,
+            &*resolver.catalog.dialect,
+            resolver.catalog.symbol_table,
+        )?;
+    }
     let cmd = CatalogCmd::CreateFunction(CreateFunction {
         or_replace,
         name,

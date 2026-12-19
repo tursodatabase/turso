@@ -3083,12 +3083,22 @@ impl SnapshotRows for PgProcTable {
     }
 }
 
-/// PostgreSQL's oid of the `sql` language in `pg_language`.
-const SQL_LANGUAGE_OID: i64 = 14;
+/// The oid of the language `name` in the `pg_language` of the catalog
+/// snapshot. initdb gives `plpgsql` its oid, so the oid of `plpgsql` differs
+/// between installations of PostgreSQL.
+fn language_oid(name: &str) -> i64 {
+    let language = turso_pg_catalog::PG_LANGUAGE
+        .iter()
+        .find(|language| language.lanname == name)
+        .unwrap_or_else(|| panic!("{name} has no row in PG_LANGUAGE"));
+    i64::from(language.oid)
+}
 
 /// The `pg_proc` rows of the functions that users defined with CREATE
 /// FUNCTION.
 fn sql_function_rows(conn: &Connection) -> Vec<Vec<Value>> {
+    use turso_pg_parser::translator::FunctionBody;
+
     let schema = conn.current_schema();
     let Some(state) = crate::schema_state::schema_state(&schema) else {
         return Vec::new();
@@ -3124,12 +3134,16 @@ fn sql_function_rows(conn: &Connection) -> Vec<Vec<Value>> {
             } else {
                 Value::Null
             };
+            let language = language_oid(match definition.body {
+                FunctionBody::Sql(_) => "sql",
+                FunctionBody::Plpgsql => "plpgsql",
+            });
             Some(vec![
                 Value::from_i64(function.oid),                                   // oid
                 Value::build_text(function.name.clone()),                        // proname
                 Value::from_i64(namespace_oid(function.namespace)),              // pronamespace
                 Value::from_i64(role_oid(function.owner)),                       // proowner
-                Value::from_i64(SQL_LANGUAGE_OID),                               // prolang
+                Value::from_i64(language),                                       // prolang
                 Value::from_f64(definition.hints.cost),                          // procost
                 Value::from_f64(0.0),                                            // prorows
                 Value::from_i64(0),                                              // provariadic
@@ -4110,31 +4124,31 @@ impl SnapshotRows for PgLanguageTable {
     ) STRICT";
     const TABLE_OID: Option<i64> = Some(Self::CATALOG_OID);
     const ESTIMATED_COST: f64 = 1.0;
-    const ESTIMATED_ROWS: u32 = 3;
+    const ESTIMATED_ROWS: u32 = 4;
 
     fn load_rows(_conn: &Connection) -> Vec<Vec<Value>> {
-        // The languages and whether each is trusted, as in pg_language.dat.
-        // CREATE FUNCTION makes functions in `sql`.
-        [
-            (12, "internal", false),
-            (13, "c", false),
-            (SQL_LANGUAGE_OID, "sql", true),
-        ]
-        .into_iter()
-        .map(|(oid, name, trusted)| {
-            vec![
-                Value::from_i64(oid),
-                Value::build_text(name),
-                Value::from_i64(10),
-                Value::from_i64(0),
-                Value::from_i64(trusted as i64),
-                Value::from_i64(0),
-                Value::from_i64(0),
-                Value::from_i64(0),
-                Value::Null,
-            ]
-        })
-        .collect()
+        // The languages of the catalog snapshot. CREATE FUNCTION makes
+        // functions in `sql`, and trigger functions in `plpgsql`.
+        turso_pg_catalog::PG_LANGUAGE
+            .iter()
+            .map(|language| {
+                vec![
+                    Value::from_i64(i64::from(language.oid)),
+                    Value::build_text(language.lanname),
+                    Value::from_i64(i64::from(language.lanowner)),
+                    Value::from_i64(i64::from(language.lanispl)),
+                    Value::from_i64(i64::from(language.lanpltrusted)),
+                    Value::from_i64(i64::from(language.lanplcallfoid)),
+                    Value::from_i64(i64::from(language.laninline)),
+                    Value::from_i64(i64::from(language.lanvalidator)),
+                    language.lanacl.map_or(Value::Null, |acl| {
+                        let mut text = String::new();
+                        turso_pg_catalog::push_array(acl, &mut text);
+                        Value::build_text(text)
+                    }),
+                ]
+            })
+            .collect()
     }
 }
 
