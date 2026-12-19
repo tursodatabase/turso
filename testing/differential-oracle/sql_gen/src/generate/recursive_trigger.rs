@@ -253,7 +253,7 @@ impl<C: Capabilities> Builder<'_, C> {
             }
             5..=7 => {
                 let when = self.bound(ctx, "NEW", &counter);
-                let target = match (single_key(other), single_key(self.table)) {
+                let target = match (other.single_primary_key(), self.table.single_primary_key()) {
                     (Some(other_key), Some(key)) => {
                         let left = Expr::column_ref(ctx, None, other_key.name.clone());
                         let right = row_value(ctx, "NEW", &key.name);
@@ -469,7 +469,7 @@ fn counter_column(ctx: &mut Context, table: &Table) -> ColumnDef {
 
 /// The row `row` of `table`, or the row whose primary key is one more.
 fn row_or_next_row(ctx: &mut Context, table: &Table, row: &str) -> Expr {
-    match single_key(table) {
+    match table.single_primary_key() {
         Some(key) if ctx.gen_bool_with_prob(0.3) => {
             let left = Expr::column_ref(ctx, None, key.name.clone());
             let right = next_value(ctx, row, &key.name);
@@ -482,21 +482,13 @@ fn row_or_next_row(ctx: &mut Context, table: &Table, row: &str) -> Expr {
 /// The condition that finds the row `row` (NEW or OLD) of `table`: by its
 /// primary key, or by its rowid.
 fn same_row(ctx: &mut Context, table: &Table, row: &str) -> Expr {
-    let key = single_key(table)
+    let key = table
+        .single_primary_key()
         .map(|c| c.name.clone())
         .unwrap_or_else(|| "rowid".to_string());
     let left = Expr::column_ref(ctx, None, key.clone());
     let right = row_value(ctx, row, &key);
     Expr::binary_op(ctx, left, BinOp::Eq, right)
-}
-
-/// The single primary key column of `table`, if it has one.
-fn single_key(table: &Table) -> Option<&ColumnDef> {
-    let mut keys = table.columns.iter().filter(|c| c.primary_key);
-    match (keys.next(), keys.next()) {
-        (Some(key), None) => Some(key),
-        _ => None,
-    }
 }
 
 /// `counter = row.counter + 1`: the next row of a chain.

@@ -310,9 +310,16 @@ impl Table {
     /// The INTEGER PRIMARY KEY column of the table, which is its rowid, if
     /// it has one.
     pub(crate) fn rowid_alias(&self) -> Option<&ColumnDef> {
+        self.single_primary_key()
+            .filter(|column| column.data_type == DataType::Integer)
+    }
+
+    /// The primary key column of the table, if its primary key has one
+    /// column.
+    pub(crate) fn single_primary_key(&self) -> Option<&ColumnDef> {
         let mut primary_key = self.columns.iter().filter(|c| c.primary_key);
         match (primary_key.next(), primary_key.next()) {
-            (Some(column), None) if column.data_type == DataType::Integer => Some(column),
+            (Some(column), None) => Some(column),
             _ => None,
         }
     }

@@ -516,7 +516,9 @@ fn key_filter<C: Capabilities>(
     }
     let index = (0..view.columns.len()).find(|&index| {
         source_column(generator.schema(), view, index).is_some_and(|(table, column)| {
-            column.primary_key && table.primary_key_columns().len() == 1
+            table
+                .single_primary_key()
+                .is_some_and(|key| key.name == column.name)
         })
     })?;
     let column = Expr::column_ref(ctx, None, view.columns[index].name.clone());
