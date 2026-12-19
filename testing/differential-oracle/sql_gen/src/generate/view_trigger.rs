@@ -19,6 +19,7 @@ use crate::ast::{
 use crate::capabilities::Capabilities;
 use crate::context::Context;
 use crate::generate::fk_trigger::{add_required_column_values, row_value};
+use crate::generate::recursive_trigger::{chain_bound, next_value};
 use crate::generate::foreign_key::generate_column_value;
 use crate::generate::literal::{generate_integer, generate_literal};
 use crate::generate::stmt::avoids_second_temp_trigger;
@@ -191,18 +192,8 @@ fn write_self<C: Capabilities>(
         TriggerEventKind::Insert | TriggerEventKind::Update => "NEW",
         TriggerEventKind::Delete => "OLD",
     };
-    let max_key = generator.policy().foreign_key_config.max_key_value.max(8);
-    let low = ctx.gen_i64_range(0, max_key);
-    let high = low + ctx.gen_i64_range(1, 4);
-    let value = row_value(ctx, row, &counter);
-    let low = Expr::literal(ctx, Literal::Integer(low));
-    let high = Expr::literal(ctx, Literal::Integer(high));
-    let bound = Expr::between(ctx, value, low, high, false);
-    let next = {
-        let value = row_value(ctx, row, &counter);
-        let one = Expr::literal(ctx, Literal::Integer(1));
-        Expr::binary_op(ctx, value, BinOp::Add, one)
-    };
+    let bound = chain_bound(generator, ctx, row, &counter);
+    let next = next_value(ctx, row, &counter);
     let write = match scope.event {
         TriggerEventKind::Insert => {
             let mut columns = vec![counter.clone()];

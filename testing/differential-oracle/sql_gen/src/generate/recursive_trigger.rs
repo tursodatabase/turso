@@ -387,19 +387,13 @@ impl<C: Capabilities> Builder<'_, C> {
         (timing, TriggerEvent::Delete, None, vec![body])
     }
 
-    /// `row.k BETWEEN lo AND hi`, a small range that ends a chain of
-    /// firings whose writes add one to `k`; `None` for an unbounded trigger.
+    /// [`chain_bound`] for the counter of the trigger; `None` for an
+    /// unbounded trigger.
     fn bound(&self, ctx: &mut Context, row: &str, counter: &ColumnDef) -> Option<Expr> {
         if self.unbounded {
             return None;
         }
-        let config = &self.generator.policy().foreign_key_config;
-        let low = ctx.gen_i64_range(0, config.max_key_value.max(8));
-        let high = low + ctx.gen_i64_range(1, 5);
-        let value = row_value(ctx, row, &counter.name);
-        let low = Expr::literal(ctx, Literal::Integer(low));
-        let high = Expr::literal(ctx, Literal::Integer(high));
-        Some(Expr::between(ctx, value, low, high, false))
+        Some(chain_bound(self.generator, ctx, row, &counter.name))
     }
 
     /// `INSERT INTO table (counter, ...) VALUES (NEW.source + 1, ...)`,
@@ -512,8 +506,25 @@ fn next_row(ctx: &mut Context, counter: &ColumnDef, row: &str) -> Expr {
     Expr::binary_op(ctx, left, BinOp::Eq, right)
 }
 
+/// `row.column BETWEEN lo AND hi`, a small range that ends a chain of
+/// firings whose writes add one to `column`.
+pub(super) fn chain_bound<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+    row: &str,
+    column: &str,
+) -> Expr {
+    let config = &generator.policy().foreign_key_config;
+    let low = ctx.gen_i64_range(0, config.max_key_value.max(8));
+    let high = low + ctx.gen_i64_range(1, 5);
+    let value = row_value(ctx, row, column);
+    let low = Expr::literal(ctx, Literal::Integer(low));
+    let high = Expr::literal(ctx, Literal::Integer(high));
+    Expr::between(ctx, value, low, high, false)
+}
+
 /// `row.column + 1`.
-fn next_value(ctx: &mut Context, row: &str, column: &str) -> Expr {
+pub(super) fn next_value(ctx: &mut Context, row: &str, column: &str) -> Expr {
     let value = row_value(ctx, row, column);
     let one = Expr::literal(ctx, Literal::Integer(1));
     Expr::binary_op(ctx, value, BinOp::Add, one)
