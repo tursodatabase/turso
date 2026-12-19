@@ -1168,10 +1168,13 @@ pub fn replace_sim_schema() -> Vec<(String, String)> {
     ]
 }
 
-/// Write `REPLACE_SIM_TABLE` with REPLACE and DELETE, and turn on PRAGMA
-/// recursive_triggers, so that REPLACE fires the DELETE triggers of the table (see
-/// [replace_sim_schema]). Each connection keeps the pragma, so a few statements turn it
-/// on for all the connections. `k` and `v` are never NULL or negative.
+/// Write `REPLACE_SIM_TABLE` with REPLACE and DELETE. Each connection starts with PRAGMA
+/// recursive_triggers ON, so that REPLACE fires the DELETE triggers of the table (see
+/// [replace_sim_schema]). The workload sometimes turns the pragma off on its connection,
+/// so that REPLACE also runs without the triggers, and turns it on again more often.
+/// An UPDATE that shifts the keys of a range of rows gives many key conflicts: REPLACE
+/// deletes rows, and pins the cursor, while the UPDATE scans the table. `k` and `v` are
+/// never NULL or negative.
 pub struct ReplaceSimWriteWorkload;
 
 impl Workload for ReplaceSimWriteWorkload {
@@ -1181,8 +1184,18 @@ impl Workload for ReplaceSimWriteWorkload {
         let k = rng.random_range(0..REPLACE_SIM_MAX_KEY);
         let v = rng.random_range(0..1000);
         let sql = match rng.random_range(0..10) {
-            0 => "PRAGMA recursive_triggers = ON".to_string(),
-            1..=5 => format!("UPDATE OR REPLACE {table} SET k = {k}, v = {v} WHERE id = {id}"),
+            0 => {
+                let on = if rng.random_bool(0.75) { "ON" } else { "OFF" };
+                format!("PRAGMA recursive_triggers = {on}")
+            }
+            1..=2 => format!("UPDATE OR REPLACE {table} SET k = {k}, v = {v} WHERE id = {id}"),
+            3..=5 => {
+                let shift = rng.random_range(1..REPLACE_SIM_MAX_KEY);
+                format!(
+                    "UPDATE OR REPLACE {table} SET k = (k + {shift}) % {REPLACE_SIM_MAX_KEY}, \
+                     v = {v} WHERE id >= {id}"
+                )
+            }
             6..=8 => format!("INSERT OR REPLACE INTO {table} VALUES ({id}, {k}, {v})"),
             _ => format!("DELETE FROM {table} WHERE id = {id}"),
         };

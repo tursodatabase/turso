@@ -1747,6 +1747,15 @@ impl Whopper {
                     ),
                 )
                 .map_err(|e| anyhow::anyhow!("Failed to create fiber connection {}: {}", i, e))?;
+            // REPLACE fires the DELETE triggers of the rows that it deletes, and an UPDATE
+            // pins its cursor then, only with recursive triggers on (see
+            // workloads::replace_sim_schema). Each connection starts with them on, because
+            // a pragma of a workload is lost when the connection reopens, and MVCC runs
+            // reopen often.
+            conn.execute("PRAGMA recursive_triggers = ON")
+                .map_err(|e| {
+                    anyhow::anyhow!("Failed to turn on recursive triggers on connection {i}: {e}")
+                })?;
             self.context.fibers.push(SimulatorFiber {
                 connection: conn,
                 yield_injector: Arc::new(SimulatorYieldInjector::new(fiber_yield_seed(
