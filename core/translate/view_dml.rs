@@ -30,7 +30,7 @@ use crate::translate::expr::{
 use crate::translate::expr_context::ExprContext;
 use crate::translate::insert::{emit_insert_returning_row, emit_returning_subqueries};
 use crate::translate::plan::{
-    ColumnUsedMask, EphemeralRowidMode, JoinedTable, NonFromClauseSubquery, Operation,
+    ColumnUsedMask, EphemeralRowidMode, JoinedTable, NonFromClauseSubquery, Operation, Plan,
     QueryDestination, ResultSetColumn, SubqueryOrigin, TableReferences,
 };
 use crate::translate::planner::ROWID_STRS;
@@ -514,7 +514,6 @@ fn bind_update_from_rows(
     from: ast::FromClause,
     where_clause: Option<Box<ast::Expr>>,
 ) -> Result<ViewUpdate> {
-    let rules = resolver.schema().ident_rules();
     let identifier = tbl_name.alias.as_ref().unwrap_or(&tbl_name.name);
     if from_has_target(resolver, scope, target, tbl_name.alias.as_ref(), &from) {
         bail_parse_error!(
@@ -572,32 +571,13 @@ fn bind_update_from_rows(
         name: ast::Name::exact(target.view.name.clone()),
         alias: None,
     };
-    // SQLite reads the columns of the view by their positions in the row of
-    // the join. Here the SELECT names them, so a FROM item with the name of
-    // the view, such as `FROM t AS v`, would hide them: the view then takes
-    // a name that no item of FROM has.
-    let mut from_names = Vec::new();
-    from_item_names(&from, &mut from_names);
-    let has_name = |name: &str| {
-        from_names
-            .iter()
-            .any(|from_name| crate::schema::ident::same(rules, from_name, name))
-    };
-    let alias = if tbl_name.alias.is_none() && has_name(identifier.as_str()) {
-        let hidden = (1..)
-            .map(|n| match n {
-                1 => "__turso_view_target".to_string(),
-                n => format!("__turso_view_target_{n}"),
-            })
-            .find(|name| !has_name(name))
-            .expect("a FROM clause has a finite number of names");
-        Some(ast::Name::exact(hidden))
-    } else {
-        tbl_name.alias.clone()
-    };
-    let mut result_columns = vec![ResultColumn::TableStar(
-        alias.clone().unwrap_or_else(|| identifier.clone()),
-    )];
+    // The view keeps its name, also when an item of FROM has it too, as in
+    // SQLite. A name cannot read the columns of the view then, so the first
+    // result columns are placeholders, which read the columns of the view by
+    // their positions after the binding.
+    let mut result_columns: Vec<ResultColumn> = (0..column_count)
+        .map(|_| ResultColumn::Expr(Box::new(ast::Expr::Literal(ast::Literal::Null)), None))
+        .collect();
     result_columns.extend(
         values
             .into_iter()
@@ -616,7 +596,11 @@ fn bind_update_from_rows(
                 distinctness: None,
                 columns: result_columns,
                 from: Some(ast::FromClause {
-                    select: Box::new(ast::SelectTable::Table(view, alias.map(ast::As::As), None)),
+                    select: Box::new(ast::SelectTable::Table(
+                        view,
+                        tbl_name.alias.clone().map(ast::As::As),
+                        None,
+                    )),
                     joins,
                 }),
                 where_clause,
@@ -628,7 +612,7 @@ fn bind_update_from_rows(
         order_by: vec![],
         limit: None,
     };
-    let rows = bind_query(
+    let mut rows = bind_query(
         select,
         resolver,
         binder,
@@ -637,6 +621,26 @@ fn bind_update_from_rows(
         scope,
         false,
     )?;
+    // As SQLite's updateFromSelect, the rows read the columns of the view,
+    // the first table of the join, by their positions.
+    let Plan::Select(plan) = &mut rows.plan else {
+        unreachable!("the rows of UPDATE ... FROM are a SELECT without compounds");
+    };
+    let view_id = plan.table_references.joined_tables()[0].internal_id;
+    for (index, column) in plan
+        .result_columns
+        .iter_mut()
+        .take(column_count)
+        .enumerate()
+    {
+        column.expr = ast::Expr::Column {
+            database: None,
+            table: view_id,
+            column: index,
+            is_rowid_alias: false,
+        };
+        plan.table_references.mark_column_used(view_id, index);
+    }
     Ok(ViewUpdate {
         rows: Box::new(rows),
         set_names: Vec::new(),
@@ -685,43 +689,6 @@ fn from_has_target(
             }
             _ => false,
         })
-}
-
-/// Adds to `names` the name that each item of `from` has in the statement:
-/// its alias, else its table name. The items of the joins in parentheses
-/// count too.
-fn from_item_names(from: &ast::FromClause, names: &mut Vec<String>) {
-    for item in std::iter::once(from.select.as_ref())
-        .chain(from.joins.iter().map(|join| join.table.as_ref()))
-    {
-        match item {
-            ast::SelectTable::Table(name, alias, _)
-            | ast::SelectTable::TableCall(name, _, alias) => {
-                names.push(
-                    alias
-                        .as_ref()
-                        .map_or(&name.name, |alias| alias.name())
-                        .as_str()
-                        .to_string(),
-                );
-            }
-            ast::SelectTable::Select { alias, .. } => {
-                names.extend(
-                    alias
-                        .as_ref()
-                        .map(|alias| alias.name().as_str().to_string()),
-                );
-            }
-            ast::SelectTable::Sub(from, alias) => {
-                names.extend(
-                    alias
-                        .as_ref()
-                        .map(|alias| alias.name().as_str().to_string()),
-                );
-                from_item_names(from, names);
-            }
-        }
-    }
 }
 
 /// The view `view` of `namespace` as a table, which the triggers of the view
