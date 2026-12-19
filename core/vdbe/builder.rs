@@ -350,6 +350,12 @@ pub struct ProgramBuilder {
     /// Registry of materialized CTEs, keyed by cte_id.
     /// Used to share materialized data across multiple CTE references via OpenDup.
     materialized_ctes: HashMap<usize, MaterializedCteInfo>,
+    /// Maps table internal_id to result_columns_start_reg for FROM clause subqueries.
+    /// Used when nested subqueries need to reference columns from outer query subqueries.
+    subquery_result_regs: HashMap<TableInternalId, usize>,
+    /// The maps that only some programs fill. None until the first insert:
+    /// see [BuilderMaps].
+    maps: Option<Box<BuilderMaps>>,
     /// If this ProgramBuilder is building trigger subprogram, a ref to the trigger is stored here.
     pub(crate) trigger: Option<Arc<Trigger>>,
     pub(crate) table_reference_counter: TableRefIdCounter,
@@ -364,26 +370,9 @@ pub struct ProgramBuilder {
     write_databases: BitSet,
     /// Set of attached database IDs that need read transactions.
     read_databases: BitSet,
-    /// Schema cookies for attached databases at prepare time. The main
-    /// database is not in it: its cookie comes from the schema.
-    write_database_cookies: HashMap<usize, u32>,
-    /// Schema cookies for attached databases opened for reading. The main
-    /// database is not in it: its cookie comes from the schema.
-    read_database_cookies: HashMap<usize, u32>,
     /// Temporary cursor mappings for code that reads a source through a second cursor.
     /// A later mapping takes priority, which permits nested translation scopes.
     cursor_overrides: Vec<(CursorKey, CursorID)>,
-    /// Maps identifier names to registers for custom type encode expressions.
-    /// When set, `Expr::Id("value")` resolves to the register holding the input value,
-    /// and type parameter names resolve to registers holding their concrete values.
-    pub(crate) id_register_overrides: HashMap<String, usize>,
-    /// Hash join build signatures keyed by hash table id.
-    hash_build_signatures: HashMap<usize, HashBuildSignature>,
-    /// Hash tables to keep open across subplans (e.g. materialization).
-    hash_tables_to_keep_open: BitSet,
-    /// Maps table internal_id to result_columns_start_reg for FROM clause subqueries.
-    /// Used when nested subqueries need to reference columns from outer query subqueries.
-    subquery_result_regs: HashMap<TableInternalId, usize>,
     /// The mode in which the query is being executed.
     mode: BuilderQueryMode,
     pub flags: ProgramBuilderFlags,
@@ -442,6 +431,28 @@ pub struct ProgramBuilder {
     /// The domains whose CHECK constraints are compiled now, innermost last, each with the
     /// register of the value it tests. [ast::Typed::CoerceToDomainValue] reads the last one.
     pub(crate) open_domains: Vec<(ast::TypeId, usize)>,
+}
+
+/// The maps of a builder that only some programs fill: the hash joins, the
+/// expressions of custom types and the attached databases use them. Each
+/// prepare makes a builder, and most programs fill none of these maps, so a
+/// builder makes them at the first insert.
+#[derive(Default)]
+struct BuilderMaps {
+    /// Maps identifier names to registers for custom type encode expressions.
+    /// When set, `Expr::Id("value")` resolves to the register holding the input value,
+    /// and type parameter names resolve to registers holding their concrete values.
+    id_register_overrides: HashMap<String, usize>,
+    /// Hash join build signatures keyed by hash table id.
+    hash_build_signatures: HashMap<usize, HashBuildSignature>,
+    /// Hash tables to keep open across subplans (e.g. materialization).
+    hash_tables_to_keep_open: BitSet,
+    /// Schema cookies for attached databases at prepare time. The main
+    /// database is not in it: its cookie comes from the schema.
+    write_database_cookies: HashMap<usize, u32>,
+    /// Schema cookies for attached databases opened for reading. The main
+    /// database is not in it: its cookie comes from the schema.
+    read_database_cookies: HashMap<usize, u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -979,8 +990,6 @@ impl ProgramBuilder {
             txn_mode: TransactionMode::None,
             write_databases: BitSet::default(),
             read_databases: BitSet::default(),
-            write_database_cookies: HashMap::default(),
-            read_database_cookies: HashMap::default(),
             mode: BuilderQueryMode::new(query_mode),
             reg_result_cols_start: None,
             flags: ProgramBuilderFlags::new(is_subprogram),
@@ -989,12 +998,10 @@ impl ProgramBuilder {
             trigger,
             trigger_conflict_override: None,
             cursor_overrides: Vec::new(),
-            id_register_overrides: HashMap::default(),
-            hash_build_signatures: HashMap::default(),
-            hash_tables_to_keep_open: BitSet::default(),
-            subquery_result_regs: HashMap::default(),
             next_cte_id: 0,
             materialized_ctes: HashMap::default(),
+            subquery_result_regs: HashMap::default(),
+            maps: None,
             next_subquery_eqp_id: 1,
             target_union_type: None,
             has_materialized_views: false,
@@ -1074,17 +1081,21 @@ impl ProgramBuilder {
 
     /// Returns true if the given hash table id should be kept open across subplans.
     pub(crate) fn should_keep_hash_table_open(&self, hash_table_id: usize) -> bool {
-        self.hash_tables_to_keep_open.get(hash_table_id)
+        self.maps
+            .as_deref()
+            .is_some_and(|maps| maps.hash_tables_to_keep_open.get(hash_table_id))
     }
 
     /// Set the set of hash tables to keep open across subplans.
     pub(crate) fn set_hash_tables_to_keep_open(&mut self, tables: &BitSet) {
-        self.hash_tables_to_keep_open.clone_from(tables);
+        self.maps_mut().hash_tables_to_keep_open.clone_from(tables);
     }
 
     /// Reset the set of hash tables to keep open.
     pub(crate) fn clear_hash_tables_to_keep_open(&mut self) {
-        self.hash_tables_to_keep_open = BitSet::default();
+        if let Some(maps) = self.maps.as_deref_mut() {
+            maps.hash_tables_to_keep_open = BitSet::default();
+        }
     }
 
     /// Returns true if the given hash build signature matches the recorded one for the given hash table id.
@@ -1093,14 +1104,17 @@ impl ProgramBuilder {
         hash_table_id: usize,
         signature: &HashBuildSignature,
     ) -> bool {
-        self.hash_build_signatures
-            .get(&hash_table_id)
+        self.maps
+            .as_deref()
+            .and_then(|maps| maps.hash_build_signatures.get(&hash_table_id))
             .is_some_and(|existing| existing == signature)
     }
 
     /// Returns true if there is a recorded hash build signature for the given hash table id.
     pub(crate) fn has_hash_build_signature(&self, hash_table_id: usize) -> bool {
-        self.hash_build_signatures.contains_key(&hash_table_id)
+        self.maps
+            .as_deref()
+            .is_some_and(|maps| maps.hash_build_signatures.contains_key(&hash_table_id))
     }
 
     /// Insert or update the hash build signature for the given hash table id.
@@ -1109,12 +1123,16 @@ impl ProgramBuilder {
         hash_table_id: usize,
         signature: HashBuildSignature,
     ) {
-        self.hash_build_signatures.insert(hash_table_id, signature);
+        self.maps_mut()
+            .hash_build_signatures
+            .insert(hash_table_id, signature);
     }
 
     /// Clear the hash build signature for the given hash table id.
     pub(crate) fn clear_hash_build_signature(&mut self, hash_table_id: usize) {
-        self.hash_build_signatures.remove(&hash_table_id);
+        if let Some(maps) = self.maps.as_deref_mut() {
+            maps.hash_build_signatures.remove(&hash_table_id);
+        }
     }
 
     /// Store the result_columns_start_reg for a FROM clause subquery by its internal_id.
@@ -1131,6 +1149,35 @@ impl ProgramBuilder {
     /// Returns None if the subquery hasn't been emitted yet.
     pub(crate) fn get_subquery_result_reg(&self, internal_id: TableInternalId) -> Option<usize> {
         self.subquery_result_regs.get(&internal_id).copied()
+    }
+
+    /// The register that `name` resolves to in a custom type expression, if
+    /// [Self::set_id_register_override] set one.
+    pub(crate) fn id_register_override(&self, name: &str) -> Option<usize> {
+        self.maps
+            .as_deref()?
+            .id_register_overrides
+            .get(name)
+            .copied()
+    }
+
+    /// Makes `name` resolve to `reg` in the custom type expressions that the
+    /// builder translates until [Self::clear_id_register_overrides]. For
+    /// example, `value` resolves to the register of the input value.
+    pub(crate) fn set_id_register_override(&mut self, name: String, reg: usize) {
+        self.maps_mut().id_register_overrides.insert(name, reg);
+    }
+
+    /// Ends the overrides that [Self::set_id_register_override] set.
+    pub(crate) fn clear_id_register_overrides(&mut self) {
+        if let Some(maps) = self.maps.as_deref_mut() {
+            maps.id_register_overrides.clear();
+        }
+    }
+
+    /// The rare maps, made if the builder has none, for an insert.
+    fn maps_mut(&mut self) -> &mut BuilderMaps {
+        self.maps.get_or_insert_with(Box::default)
     }
 
     /// Mark that this statement may modify/insert multiple rows (mirrors SQLite's sqlite3MultiWrite).
@@ -2529,7 +2576,8 @@ impl ProgramBuilder {
         self.write_databases.set(database_id)?;
         // The epilogue reads the cookie of the main database from its schema.
         if database_id != crate::MAIN_DB_ID {
-            self.write_database_cookies
+            self.maps_mut()
+                .write_database_cookies
                 .insert(database_id, schema_cookie);
         }
         Ok(schema_cookie)
@@ -2559,7 +2607,8 @@ impl ProgramBuilder {
         self.read_databases.set(database_id)?;
         // The epilogue reads the cookie of the main database from its schema.
         if database_id != crate::MAIN_DB_ID {
-            self.read_database_cookies
+            self.maps_mut()
+                .read_database_cookies
                 .insert(database_id, schema_cookie);
         }
         Ok(schema_cookie)
@@ -2614,8 +2663,9 @@ impl ProgramBuilder {
                     let schema_cookie = if db_id == crate::MAIN_DB_ID {
                         schema.schema_version
                     } else {
-                        self.write_database_cookies
-                            .get(&db_id)
+                        self.maps
+                            .as_deref()
+                            .and_then(|maps| maps.write_database_cookies.get(&db_id))
                             .copied()
                             .unwrap_or(0)
                     };
@@ -2633,7 +2683,11 @@ impl ProgramBuilder {
                         let schema_cookie = if db_id == crate::MAIN_DB_ID {
                             schema.schema_version
                         } else {
-                            self.read_database_cookies.get(&db_id).copied().unwrap_or(0)
+                            self.maps
+                                .as_deref()
+                                .and_then(|maps| maps.read_database_cookies.get(&db_id))
+                                .copied()
+                                .unwrap_or(0)
                         };
                         self.emit_insn(Insn::Transaction {
                             db: db_id,
