@@ -195,6 +195,7 @@ fn emit_row_loop_delete(
             resolver,
             returning_buffer.as_ref(),
             plan.checks_fks,
+            plan.fires_triggers,
         )?;
 
         // Continue loop
@@ -241,6 +242,7 @@ fn emit_row_loop_delete(
             resolver,
             returning_buffer.as_ref(),
             plan.checks_fks,
+            plan.fires_triggers,
         )?;
 
         // Clean up and close the main execution loop
@@ -671,6 +673,7 @@ fn emit_delete_insns<'a>(
     resolver: &Resolver,
     returning_buffer: Option<&ReturningBufferCtx>,
     checks_fks: bool,
+    has_delete_triggers: bool,
 ) -> Result<()> {
     let table_reference = table_references.joined_tables().first().unwrap();
     if table_reference
@@ -706,14 +709,9 @@ fn emit_delete_insns<'a>(
             unreachable!("access through MultiIndexScan is not supported for delete statements")
         }
     };
-    let btree_table = table_reference.btree();
-    let namespace = table_reference.namespace;
     let main_table_cursor_id = program.resolve_cursor_id(&CursorKey::table(internal_id));
     let iteration_index = table_reference.op.index();
     let has_returning = !result_columns.is_empty();
-    let has_delete_triggers = btree_table.as_ref().is_some_and(|btree_table| {
-        delete_fires_triggers(program, &t_ctx.resolver, namespace, btree_table, connection)
-    });
 
     let cols_len = table_reference.columns().len();
     let (columns_start_reg, rowid_reg): (Option<usize>, usize) = {
@@ -1043,6 +1041,7 @@ fn emit_delete_insns_when_triggers_present(
     resolver: &Resolver,
     returning_buffer: Option<&ReturningBufferCtx>,
     checks_fks: bool,
+    has_delete_triggers: bool,
 ) -> Result<()> {
     // Seek to the rowid and delete it
     let skip_not_found_label = program.allocate_label();
@@ -1064,9 +1063,6 @@ fn emit_delete_insns_when_triggers_present(
     let btree_table = table_reference.btree();
     let namespace = table_reference.namespace;
     let has_returning = !result_columns.is_empty();
-    let has_delete_triggers = btree_table.as_ref().is_some_and(|btree_table| {
-        delete_fires_triggers(program, &t_ctx.resolver, namespace, btree_table, connection)
-    });
     let cols_len = table_reference.columns().len();
 
     let columns_start_reg = if !has_returning && !has_delete_triggers {

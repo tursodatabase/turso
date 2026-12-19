@@ -391,6 +391,20 @@ expect {
     3
 }
 
+# TRUNCATE fires no row trigger, so the BEFORE DELETE trigger does not keep
+# the rows.
+test truncate-fires-no-delete-trigger {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1), (2);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE DELETE ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    TRUNCATE t;
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
 # DROP TRIGGER
 
 # PostgreSQL opens the relation of DROP TRIGGER as a table before it looks

@@ -466,8 +466,7 @@ trigger name is unique for each table.
 
 tursopg cannot run a trigger function yet. A statement that fires the
 trigger fails with `0A000` when it is prepared, also when it changes no row.
-`TRUNCATE` of a table with a `DELETE` trigger fails too, where PostgreSQL
-does not fire the trigger.
+`TRUNCATE` fires no trigger, as in PostgreSQL.
 
 The errors are those of PostgreSQL: `42P01` for a table that does not exist,
 `42809` for a view, a sequence, an index or a materialized view, `42883` for
