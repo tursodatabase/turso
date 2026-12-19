@@ -1328,7 +1328,9 @@ pub struct Schema {
     /// The views met before the names of the namespaces were
     /// loaded, built once they are. A view body names tables by their
     /// namespace, so a view cannot be built until the names are known.
-    pending_views: Option<UnbuiltViews>,
+    /// Boxed because few schemas have such views, and each database and
+    /// each copy of its schema keeps this field.
+    pending_views: Option<Box<UnbuiltViews>>,
 
     /// What the dialect loaded from its own tables, such as the classes and
     /// roles of the PostgreSQL frontend. The steps of
@@ -1356,11 +1358,6 @@ struct NamespaceSchema {
     name: Option<String>,
     tables: HashMap<Arc<str>, Arc<Table>>,
 
-    /// The materialized views, by name, with the definitions that
-    /// the compiled incremental view maintenance programs use. Each one is
-    /// also in `tables`.
-    incremental_views: HashMap<String, Arc<Mutex<IncrementalView>>>,
-
     views: ViewsMap,
     /// The names of `views` in the order in which they were added. The schema
     /// load of a SQLite database adds the views in the order of their rows in
@@ -1374,6 +1371,25 @@ struct NamespaceSchema {
 
     /// The indexes, by table and by name.
     indexes: indexes::NamespaceIndexes,
+
+    /// The maps of the materialized views and of the views that the schema
+    /// cannot build. None until the first insert: see [ViewMaps].
+    view_maps: Option<Box<ViewMaps>>,
+
+    /// Named sequences (CREATE SEQUENCE)
+    sequences: HashMap<String, Arc<Sequence>>,
+}
+
+/// The maps of a namespace that only materialized views, and views that the
+/// schema cannot build, fill. Most namespaces have none of these views, and
+/// each namespace of each copy of a schema has the maps, so a namespace makes
+/// them at the first insert. Until then, [NO_VIEW_MAPS] stands for them.
+#[derive(Debug, Default)]
+struct ViewMaps {
+    /// The materialized views, by name, with the definitions that
+    /// the compiled incremental view maintenance programs use. Each one is
+    /// also in `tables`.
+    incremental_views: HashMap<String, Arc<Mutex<IncrementalView>>>,
 
     /// Mapping from table names to the materialized views that depend on them
     table_to_materialized_views: HashMap<String, Vec<String>>,
@@ -1390,10 +1406,16 @@ struct NamespaceSchema {
     /// The rows are tolerated at load time so the database stays usable;
     /// tracking the names lets DROP VIEW remove them.
     broken_views: HashSet<String>,
-
-    /// Named sequences (CREATE SEQUENCE)
-    sequences: HashMap<String, Arc<Sequence>>,
 }
+
+/// The view maps of a namespace that has none of these views.
+static NO_VIEW_MAPS: ViewMaps = ViewMaps {
+    incremental_views: HashMap::with_hasher(rustc_hash::FxBuildHasher),
+    table_to_materialized_views: HashMap::with_hasher(rustc_hash::FxBuildHasher),
+    incompatible_views: HashSet::with_hasher(rustc_hash::FxBuildHasher),
+    incompatible_materialized_view_roots: HashMap::with_hasher(rustc_hash::FxBuildHasher),
+    broken_views: HashSet::with_hasher(rustc_hash::FxBuildHasher),
+};
 
 impl Default for Schema {
     fn default() -> Self {
@@ -1726,7 +1748,7 @@ impl Schema {
         }
         self.namespace_names_loaded = true;
         if let Some(pending) = self.pending_views.take() {
-            self.populate_views(dialect, pending)?;
+            self.populate_views(dialect, *pending)?;
         }
         Ok(())
     }
@@ -1769,7 +1791,7 @@ impl Schema {
         let mut relations = vec![];
         for (namespace, objects) in &self.namespaces {
             for (name, table) in &objects.tables {
-                let kind = if objects.incremental_views.contains_key(&**name) {
+                let kind = if objects.view_maps().incremental_views.contains_key(&**name) {
                     RelationKind::MaterializedView
                 } else {
                     RelationKind::Table
@@ -1950,12 +1972,16 @@ impl Schema {
 
     pub(crate) fn is_incompatible_view(&self, namespace: NamespaceId, name: &str) -> bool {
         self.namespace(namespace)
+            .view_maps()
             .incompatible_views
             .contains(&normalize_ident(self.ident_rules, name))
     }
 
     pub(crate) fn is_broken_view(&self, namespace: NamespaceId, name: &str) -> bool {
-        self.namespace(namespace).broken_views.contains(name)
+        self.namespace(namespace)
+            .view_maps()
+            .broken_views
+            .contains(name)
     }
 
     /// The name of a B-tree table as the CREATE TABLE statement wrote it,
@@ -1968,7 +1994,10 @@ impl Schema {
     }
 
     pub(crate) fn remove_broken_view(&mut self, namespace: NamespaceId, name: &str) -> bool {
-        self.namespace_mut(namespace).broken_views.remove(name)
+        self.namespace_mut(namespace)
+            .view_maps
+            .as_deref_mut()
+            .is_some_and(|maps| maps.broken_views.remove(name))
     }
 
     /// The root pages of the materialized views of the namespace that were
@@ -1978,6 +2007,7 @@ impl Schema {
         namespace: NamespaceId,
     ) -> impl Iterator<Item = i64> + '_ {
         self.namespace(namespace)
+            .view_maps()
             .incompatible_materialized_view_roots
             .values()
             .copied()
@@ -1987,7 +2017,7 @@ impl Schema {
     pub fn has_materialized_views(&self) -> bool {
         self.namespaces
             .values()
-            .any(|objects| !objects.table_to_materialized_views.is_empty())
+            .any(|objects| !objects.view_maps().table_to_materialized_views.is_empty())
     }
 
     /// The namespace and definition of the B-tree table called `name`
@@ -2872,6 +2902,7 @@ impl Schema {
 
         // Store the definition used to compile maintenance programs.
         objects
+            .view_maps_mut()
             .incremental_views
             .insert(name, Arc::new(Mutex::new(view)));
     }
@@ -2883,7 +2914,7 @@ impl Schema {
     ) -> Option<Arc<Mutex<IncrementalView>>> {
         let objects = self.namespace(namespace);
         let name = self.ident_rules.key(name);
-        objects.incremental_views.get(&*name).cloned()
+        objects.view_maps().incremental_views.get(&*name).cloned()
     }
 
     /// Whether the view has its current storage marker and no hidden operator
@@ -2935,7 +2966,7 @@ impl Schema {
     pub fn is_materialized_view(&self, namespace: NamespaceId, name: &str) -> bool {
         let objects = self.namespace(namespace);
         let name = self.ident_rules.key(name);
-        objects.incremental_views.contains_key(&*name)
+        objects.view_maps().incremental_views.contains_key(&*name)
     }
 
     pub(crate) fn incompatible_materialized_view_root(
@@ -2945,6 +2976,7 @@ impl Schema {
     ) -> Option<i64> {
         let objects = self.namespace(namespace);
         objects
+            .view_maps()
             .incompatible_materialized_view_roots
             .get(&normalize_ident(self.ident_rules, name))
             .copied()
@@ -2972,11 +3004,16 @@ impl Schema {
         let mut views: SmallVec<[&String; 8]> = SmallVec::with_capacity(8);
 
         // Get all materialized views that depend on this table
-        if let Some(v) = objects.table_to_materialized_views.get(&*table_name) {
+        if let Some(v) = objects
+            .view_maps()
+            .table_to_materialized_views
+            .get(&*table_name)
+        {
             v.iter()
                 .filter(|key| {
                     let (view_namespace, view_name) = self.demangle_name(key);
                     self.namespace(view_namespace)
+                        .view_maps()
                         .incompatible_views
                         .contains(view_name)
                 })
@@ -2993,8 +3030,9 @@ impl Schema {
             objects.views.remove(&name);
             objects.view_order.retain(|view| view != &name);
             Ok(())
-        } else if objects.incremental_views.contains_key(&name)
+        } else if objects.view_maps().incremental_views.contains_key(&name)
             || objects
+                .view_maps()
                 .incompatible_materialized_view_roots
                 .contains_key(&name)
         {
@@ -3019,16 +3057,20 @@ impl Schema {
             }
 
             // Remove from materialized view tracking
-            let objects = self.namespace_mut(namespace);
-            objects.incremental_views.remove(&name);
-            objects.incompatible_views.remove(&name);
-            objects.incompatible_materialized_view_roots.remove(&name);
+            if let Some(maps) = self.namespace_mut(namespace).view_maps.as_deref_mut() {
+                maps.incremental_views.remove(&name);
+                maps.incompatible_views.remove(&name);
+                maps.incompatible_materialized_view_roots.remove(&name);
 
-            // Remove from table_to_materialized_views dependencies, which
-            // live with the tables the view reads, in any namespace
-            objects.table_to_materialized_views.remove(&name);
+                // Remove from table_to_materialized_views dependencies, which
+                // live with the tables the view reads, in any namespace
+                maps.table_to_materialized_views.remove(&name);
+            }
             for objects in self.namespaces.values_mut() {
-                for views in objects.table_to_materialized_views.values_mut() {
+                let Some(maps) = objects.view_maps.as_deref_mut() else {
+                    continue;
+                };
+                for views in maps.table_to_materialized_views.values_mut() {
                     views.retain(|v| v != &view_key);
                 }
             }
@@ -3059,6 +3101,7 @@ impl Schema {
         let view_name = view_key.to_string();
 
         let views = objects
+            .view_maps_mut()
             .table_to_materialized_views
             .entry(table_name)
             .or_insert_with(|| vec![]);
@@ -3077,11 +3120,12 @@ impl Schema {
         table_name: &str,
     ) -> Vec<String> {
         let objects = self.namespace(namespace);
-        if objects.table_to_materialized_views.is_empty() {
+        if objects.view_maps().table_to_materialized_views.is_empty() {
             return vec![];
         }
         let table_name = normalize_ident(self.ident_rules, table_name);
         objects
+            .view_maps()
             .table_to_materialized_views
             .get(&table_name)
             .cloned()
@@ -3106,6 +3150,7 @@ impl Schema {
         let dependents_of = |view_key: &str| -> Vec<String> {
             let (namespace, view_name) = self.demangle_name(view_key);
             self.namespace(namespace)
+                .view_maps()
                 .table_to_materialized_views
                 .get(view_name)
                 .cloned()
@@ -3348,7 +3393,9 @@ impl Schema {
         objects.tables.remove(name.as_str());
 
         // If this was a materialized view, also clean up the metadata
-        objects.incremental_views.remove(&name);
+        if let Some(maps) = objects.view_maps.as_deref_mut() {
+            maps.incremental_views.remove(&name);
+        }
         #[cfg(feature = "conn_raw_api")]
         if let Some(table) = removed {
             self.unregister_table_root_page(&table);
@@ -4034,6 +4081,7 @@ impl Schema {
                     view_name
                 );
                 self.namespace_mut(namespace)
+                    .view_maps_mut()
                     .incompatible_views
                     .insert(view_name.clone());
             }
@@ -4090,6 +4138,7 @@ impl Schema {
                 .iter()
                 .find(|(table_namespace, table_name)| {
                     self.namespace(*table_namespace)
+                        .view_maps()
                         .incompatible_views
                         .contains(table_name)
                 })
@@ -4102,6 +4151,7 @@ impl Schema {
                     dependency
                 );
                 self.namespace_mut(namespace)
+                    .view_maps_mut()
                     .incompatible_views
                     .insert(view_name.clone());
             }
@@ -4112,10 +4162,12 @@ impl Schema {
             // maintenance.
             if self
                 .namespace(namespace)
+                .view_maps()
                 .incompatible_views
                 .contains(&view_name)
             {
                 self.namespace_mut(namespace)
+                    .view_maps_mut()
                     .incompatible_materialized_view_roots
                     .insert(view_name.clone(), main_root);
                 for (table_namespace, table_name) in &referenced_tables {
@@ -4299,7 +4351,7 @@ impl Schema {
             // A view body names tables by their namespace, so the views wait
             // for the names of the namespaces. No index is on a view: CREATE
             // INDEX refuses views.
-            let pending = self.pending_views.get_or_insert_with(UnbuiltViews::default);
+            let pending = self.pending_views.get_or_insert_with(Box::default);
             pending.view_info.extend(views.view_info);
             pending.dbsp_state_roots.extend(views.dbsp_state_roots);
             pending
@@ -4945,7 +4997,10 @@ impl Schema {
                         "view '{view_name}' has unparseable SQL in sqlite_schema; \
                          it is unavailable but can be removed with DROP VIEW: {sql}"
                     );
-                    self.namespace_mut(namespace).broken_views.insert(view_name);
+                    self.namespace_mut(namespace)
+                        .view_maps_mut()
+                        .broken_views
+                        .insert(view_name);
                 } else if let Ok(Some(Cmd::Stmt(stmt))) = parsed {
                     match stmt {
                         Stmt::CreateMaterializedView { .. } => {
@@ -5573,6 +5628,7 @@ impl Schema {
         }
 
         if objects
+            .view_maps()
             .incompatible_materialized_view_roots
             .contains_key(&*normalized_name)
         {
@@ -5871,11 +5927,13 @@ impl TryClone for NamespaceSchema {
             .map(|(name, table)| (name.clone(), Arc::clone(table)))
             .try_collect()?;
         let indexes = self.indexes.try_clone()?;
-        let incremental_views = self
-            .incremental_views
-            .iter()
-            .map(|(name, view)| (name.clone(), view.clone()))
-            .try_collect()?;
+        let view_maps = match self.view_maps.as_deref() {
+            Some(maps) => Some(
+                <Box<ViewMaps> as TursoTryNewExt<_>>::try_new(maps.try_clone()?)
+                    .map_err(|_| TryReserveError)?,
+            ),
+            None => None,
+        };
         let views = self
             .views
             .iter()
@@ -5892,22 +5950,49 @@ impl TryClone for NamespaceSchema {
                 ))
             })
             .try_collect::<Result<_, TryReserveError>>()??;
-        let incompatible_views = self.incompatible_views.try_clone()?;
-        let incompatible_materialized_view_roots =
-            self.incompatible_materialized_view_roots.try_clone()?;
         Ok(Self {
             name: self.name.clone(),
             tables,
-            incremental_views,
             views,
             view_order,
             triggers,
             indexes,
-            table_to_materialized_views: self.table_to_materialized_views.try_clone()?,
-            incompatible_views,
-            incompatible_materialized_view_roots,
-            broken_views: self.broken_views.try_clone()?,
+            view_maps,
             sequences: self.sequences.try_clone()?,
+        })
+    }
+}
+
+impl NamespaceSchema {
+    /// The view maps, or [NO_VIEW_MAPS] if the namespace has none, for a
+    /// read.
+    fn view_maps(&self) -> &ViewMaps {
+        self.view_maps.as_deref().unwrap_or(&NO_VIEW_MAPS)
+    }
+
+    /// The view maps, made if the namespace has none, for an insert.
+    fn view_maps_mut(&mut self) -> &mut ViewMaps {
+        self.view_maps.get_or_insert_with(Box::default)
+    }
+}
+
+impl TryClone for ViewMaps {
+    type Error = TryReserveError;
+
+    fn try_clone(&self) -> Result<Self, Self::Error> {
+        let incremental_views = self
+            .incremental_views
+            .iter()
+            .map(|(name, view)| (name.clone(), view.clone()))
+            .try_collect()?;
+        Ok(Self {
+            incremental_views,
+            table_to_materialized_views: self.table_to_materialized_views.try_clone()?,
+            incompatible_views: self.incompatible_views.try_clone()?,
+            incompatible_materialized_view_roots: self
+                .incompatible_materialized_view_roots
+                .try_clone()?,
+            broken_views: self.broken_views.try_clone()?,
         })
     }
 }
@@ -8360,7 +8445,7 @@ pub fn create_table(
                     )
                 });
                 col.identity = identity_col;
-                col.ty_params = ty_params;
+                col.ty_params = ty_params.into_boxed_slice();
                 if let Some(t) = col_type.as_ref() {
                     col.apply_written_type(t);
                 }
@@ -8958,9 +9043,11 @@ pub struct Column {
     pub ty_str: String,
     /// The type name as written in the CREATE TABLE statement, when it is not
     /// the same as `ty_str`, which has its quotes removed and may not be
-    /// valid SQL, e.g. `[x] INT` has the declared type `x] IN`.
-    written_ty_str: Option<String>,
-    pub ty_params: std::vec::Vec<Box<Expr>>,
+    /// valid SQL, e.g. `[x] INT` has the declared type `x] IN`. A boxed `str`,
+    /// as `ty_params` is a boxed slice, because the column does not change
+    /// them, and each column of each table of each schema keeps them.
+    written_ty_str: Option<Box<str>>,
+    pub ty_params: Box<[Box<Expr>]>,
     /// The DEFAULT as written. [Column::bound_default] has it bound.
     pub default: Option<Box<Expr>>,
     /// The DEFAULT bound by [Schema::bind_schema_expressions] or by the
@@ -9129,7 +9216,7 @@ impl Column {
             name,
             ty_str,
             written_ty_str: None,
-            ty_params: std::vec::Vec::new(),
+            ty_params: Box::default(),
             default,
             default_bound: None,
             generated_type,
@@ -9256,7 +9343,7 @@ impl Column {
             )
         });
         col.identity = value.identity_kind();
-        col.ty_params = ty_params;
+        col.ty_params = ty_params.into_boxed_slice();
         if let Some(t) = value.col_type.as_ref() {
             col.apply_written_type(t);
         }
@@ -9265,7 +9352,7 @@ impl Column {
 
     fn apply_written_type(&mut self, written: &ast::Type) {
         if written.name != self.ty_str {
-            self.written_ty_str = Some(written.name.clone());
+            self.written_ty_str = Some(written.name.as_str().into());
         }
         if self.ty_str.is_empty() {
             self.override_affinity(Affinity::Numeric);
@@ -10349,10 +10436,14 @@ mod tests {
     fn incompatible_materialized_view_can_be_removed() {
         let mut schema = Schema::new();
         let root = schema.namespace_mut(NamespaceId::ROOT);
-        root.incompatible_views.insert("old_view".to_string());
-        root.incompatible_materialized_view_roots
+        root.view_maps_mut()
+            .incompatible_views
+            .insert("old_view".to_string());
+        root.view_maps_mut()
+            .incompatible_materialized_view_roots
             .insert("old_view".to_string(), 42);
-        root.table_to_materialized_views
+        root.view_maps_mut()
+            .table_to_materialized_views
             .insert("base".to_string(), vec!["old_view".to_string()]);
 
         assert!(schema.materialized_view_exists(NamespaceId::ROOT, "old_view"));

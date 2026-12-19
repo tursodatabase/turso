@@ -953,6 +953,10 @@ impl QueryDestination {
     }
 }
 
+/// The join order of a query. Most queries read one table, so the order
+/// keeps one member inline and needs no allocation for it.
+pub(super) type JoinOrder = smallvec::SmallVec<[JoinOrderMember; 1]>;
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct JoinOrderMember {
     /// The internal ID of the[TableReference]
@@ -1245,7 +1249,7 @@ pub(super) enum SimpleAggregate {
 pub struct SelectPlan {
     pub(crate) table_references: TableReferences,
     /// The order in which the tables are joined. Tables have usize Ids (their index in joined_tables)
-    pub(super) join_order: Vec<JoinOrderMember>,
+    pub(super) join_order: JoinOrder,
     /// the columns inside SELECT ... FROM
     pub(crate) result_columns: Vec<ResultSetColumn>,
     /// where clause split into a vec at 'AND' boundaries. all join conditions also get shoved in here,
@@ -2109,6 +2113,16 @@ pub struct TableReferences {
     joined_tables: Vec<JoinedTable>,
     /// Tables from outer scopes that are referenced in this query scope.
     outer_query_refs: Vec<OuterQueryReference>,
+    /// None until the first record: see [ScopeRecords].
+    records: Option<Box<ScopeRecords>>,
+}
+
+/// The records of a [TableReferences] that only scalar subqueries and joins
+/// that hide tables from their ON condition add. Each plan, program builder
+/// and prepared program keeps a [TableReferences], and most queries add no
+/// record, so the lists are boxed at the first record.
+#[derive(Debug, Clone, Default)]
+struct ScopeRecords {
     /// The affinity of each single-column scalar subquery in this query scope.
     scalar_subquery_affinities: Vec<(TableInternalId, Affinity)>,
     /// The right table of each join whose ON condition cannot name some joined
@@ -2152,8 +2166,7 @@ impl TableReferences {
         Self {
             joined_tables,
             outer_query_refs,
-            scalar_subquery_affinities: Vec::new(),
-            join_condition_hidden_tables: Vec::new(),
+            records: None,
         }
     }
 
@@ -2166,8 +2179,16 @@ impl TableReferences {
         Self {
             joined_tables: vec![target_table],
             outer_query_refs: from_tables.outer_query_refs.to_vec(),
-            scalar_subquery_affinities: from_tables.scalar_subquery_affinities.clone(),
-            join_condition_hidden_tables: Vec::new(),
+            records: from_tables
+                .records
+                .as_deref()
+                .filter(|records| !records.scalar_subquery_affinities.is_empty())
+                .map(|records| {
+                    Box::new(ScopeRecords {
+                        scalar_subquery_affinities: records.scalar_subquery_affinities.clone(),
+                        join_condition_hidden_tables: Vec::new(),
+                    })
+                }),
         }
     }
 
@@ -2175,8 +2196,7 @@ impl TableReferences {
         Self {
             joined_tables: Vec::new(),
             outer_query_refs: Vec::new(),
-            scalar_subquery_affinities: Vec::new(),
-            join_condition_hidden_tables: Vec::new(),
+            records: None,
         }
     }
 
@@ -2214,21 +2234,31 @@ impl TableReferences {
         subquery_id: TableInternalId,
         affinity: Affinity,
     ) {
-        self.scalar_subquery_affinities
+        self.records_mut()
+            .scalar_subquery_affinities
             .push((subquery_id, affinity));
     }
 
     /// Take the recorded affinities of `other`, for when its WHERE terms move into this query.
     pub(super) fn take_scalar_subquery_affinities_from(&mut self, other: &mut TableReferences) {
-        self.scalar_subquery_affinities
-            .append(&mut other.scalar_subquery_affinities);
+        let Some(other_records) = other.records.as_deref_mut() else {
+            return;
+        };
+        if other_records.scalar_subquery_affinities.is_empty() {
+            return;
+        }
+        self.records_mut()
+            .scalar_subquery_affinities
+            .append(&mut other_records.scalar_subquery_affinities);
     }
 
     pub(super) fn scalar_subquery_affinity(
         &self,
         subquery_id: TableInternalId,
     ) -> Option<Affinity> {
-        self.scalar_subquery_affinities
+        self.records
+            .as_deref()?
+            .scalar_subquery_affinities
             .iter()
             .find(|(id, _)| *id == subquery_id)
             .map(|(_, affinity)| *affinity)
@@ -2240,7 +2270,8 @@ impl TableReferences {
         right_table: TableInternalId,
         hidden: Vec<TableInternalId>,
     ) {
-        self.join_condition_hidden_tables
+        self.records_mut()
+            .join_condition_hidden_tables
             .push((right_table, hidden));
     }
 
@@ -2249,10 +2280,20 @@ impl TableReferences {
         let WhereTermOrigin::Join(join) = origin else {
             return &[];
         };
-        self.join_condition_hidden_tables
-            .iter()
-            .find(|(id, _)| *id == join.right_table())
+        self.records
+            .as_deref()
+            .and_then(|records| {
+                records
+                    .join_condition_hidden_tables
+                    .iter()
+                    .find(|(id, _)| *id == join.right_table())
+            })
             .map_or(&[], |(_, hidden)| hidden)
+    }
+
+    /// The rare records, made if the references have none, for an insert.
+    fn records_mut(&mut self) -> &mut ScopeRecords {
+        self.records.get_or_insert_with(Box::default)
     }
 
     /// Returns an immutable reference to the [JoinedTable]s in the query plan.
@@ -2603,8 +2644,7 @@ impl TableReferences {
         let TableReferences {
             joined_tables,
             outer_query_refs,
-            scalar_subquery_affinities,
-            join_condition_hidden_tables,
+            records,
         } = other;
 
         // Avoid `Vec::extend` here: `JoinedTable` is large, and many prepare
@@ -2613,14 +2653,20 @@ impl TableReferences {
         // and copying every element into a fresh buffer.
         take_or_append(&mut self.joined_tables, joined_tables);
         take_or_append(&mut self.outer_query_refs, outer_query_refs);
-        take_or_append(
-            &mut self.scalar_subquery_affinities,
-            scalar_subquery_affinities,
-        );
-        take_or_append(
-            &mut self.join_condition_hidden_tables,
-            join_condition_hidden_tables,
-        );
+        if let Some(mut records) = records {
+            if let Some(own) = self.records.as_deref_mut() {
+                take_or_append(
+                    &mut own.scalar_subquery_affinities,
+                    std::mem::take(&mut records.scalar_subquery_affinities),
+                );
+                take_or_append(
+                    &mut own.join_condition_hidden_tables,
+                    std::mem::take(&mut records.join_condition_hidden_tables),
+                );
+            } else {
+                self.records = Some(records);
+            }
+        }
     }
 }
 

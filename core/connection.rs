@@ -521,8 +521,9 @@ pub struct Connection {
     /// off; see `start_explicit_transaction`.
     explicit_transaction_start: RwLock<Option<WallClockInstant>>,
     /// The times of the client command being executed, set by a server that
-    /// receives commands. See `Connection::set_command_times`.
-    command_times: RwLock<Option<crate::dialect::StatementTimes>>,
+    /// receives commands. See `Connection::set_command_times`. Boxed because
+    /// most connections never set them.
+    command_times: RwLock<Option<Box<crate::dialect::StatementTimes>>>,
     pub(super) transaction_state: AtomicTransactionState,
     /// True when an unfinished write statement inside an explicit transaction
     /// was reset or dropped and there was no statement savepoint to undo only
@@ -649,7 +650,9 @@ pub struct Connection {
     /// while it runs (see `op_program`), but other triggers on the same table
     /// fire.
     pub executing_triggers: TriggerStack,
-    pub(crate) encryption_key: Option<EncryptionKey>,
+    /// Boxed, because only the connections of an encrypted database have a
+    /// key, and inline it takes 33 bytes.
+    pub(crate) encryption_key: Option<Box<EncryptionKey>>,
     sync_mode: AtomicSyncMode,
     temp_store: AtomicTempStore,
     data_sync_retry: AtomicBool,
@@ -668,8 +671,8 @@ pub struct Connection {
     /// Whether pragma foreign_keys=ON for this connection
     fk_pragma: CompiledFlag,
     /// What the statements that this connection prepares remove together
-    /// with their targets.
-    removal_scope: RwLock<Option<RemovalScope>>,
+    /// with their targets. Boxed because most connections never set it.
+    removal_scope: RwLock<Option<Box<RemovalScope>>>,
     /// Whether pragma defer_foreign_keys=ON for this connection
     defer_fk_pragma: CompiledFlag,
     /// The count of [DeferredFkCounter::DeferredKeys].
@@ -907,7 +910,7 @@ impl Connection {
             metrics: RwLock::new(ConnectionMetrics::new()),
             nestedness: AtomicI32::new(0),
             executing_triggers: crate::connection::TriggerStack::new(),
-            encryption_key,
+            encryption_key: encryption_key.map(Box::new),
             sync_mode: AtomicSyncMode::new(SyncMode::Full),
             temp_store: AtomicTempStore::new(crate::TempStore::Default),
             data_sync_retry: AtomicBool::new(false),
@@ -1940,11 +1943,11 @@ impl Connection {
     /// scope runs with another, and a `TRUNCATE` of several tables does not
     /// make every prepared statement of the connection prepare again.
     pub fn set_removal_scope(&self, scope: Option<RemovalScope>) {
-        *self.removal_scope.write() = scope;
+        *self.removal_scope.write() = scope.map(Box::new);
     }
 
     pub(crate) fn removal_scope(&self) -> Option<RemovalScope> {
-        self.removal_scope.read().clone()
+        self.removal_scope.read().as_deref().cloned()
     }
 
     /// Turns non-TEMP triggers on or off for statements prepared from now on.
@@ -2720,7 +2723,7 @@ impl Connection {
 
     #[cfg(feature = "conn_raw_api")]
     pub fn reload_wal_after_external_restore(&self) -> Result<()> {
-        let encryption_key = self.encryption_key.clone();
+        let encryption_key = self.encryption_key.as_deref().cloned();
         self.db
             .reload_wal_after_external_restore_with_encryption_key(encryption_key)
     }
@@ -3008,12 +3011,12 @@ impl Connection {
     /// of the time at which the statement starts. A server calls this when
     /// it receives a command message that holds several statements.
     pub fn set_command_times(&self, times: Option<crate::dialect::StatementTimes>) {
-        *self.command_times.write() = times;
+        *self.command_times.write() = times.map(Box::new);
     }
 
     /// The times set by `set_command_times`.
     pub(crate) fn command_times(&self) -> Option<crate::dialect::StatementTimes> {
-        *self.command_times.read()
+        self.command_times.read().as_deref().copied()
     }
 
     /// The wall clock now.
@@ -5663,7 +5666,7 @@ pub type StepResult = vdbe::StepResult;
 /// Each map is in an [Arc], so that a connection shares the maps of the
 /// built-in symbols of its database. A change to a map copies it first, with
 /// [Arc::make_mut], so that the change is visible only to its owner.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct SymbolTable {
     pub functions: Arc<HashMap<String, Arc<function::ExternalFunc>>>,
     /// The functions that typed calls run, by the id the dialect registered
@@ -5678,6 +5681,34 @@ pub struct SymbolTable {
     /// database that has one, by the normalized name of the table. See
     /// [`crate::OpenOptions::table_overlay`].
     pub(crate) table_overlays: Arc<HashMap<String, Arc<VirtualTable>>>,
+}
+
+/// An [Arc] of the empty map of type `$map`, which all the callers share.
+/// [Arc::make_mut] copies the map before the first change of a caller.
+macro_rules! shared_empty_map {
+    ($map:ty) => {{
+        static EMPTY: std::sync::LazyLock<Arc<$map>> = std::sync::LazyLock::new(Arc::default);
+        Arc::clone(&EMPTY)
+    }};
+}
+
+impl Default for SymbolTable {
+    /// A table with no symbols. Its maps are the shared empty maps, so that
+    /// a new table, as each database makes one, allocates a map only when
+    /// it adds a symbol to it.
+    fn default() -> Self {
+        Self {
+            functions: shared_empty_map!(HashMap<String, Arc<function::ExternalFunc>>),
+            functions_by_id: shared_empty_map!(
+                HashMap<ast::FunctionId, Arc<function::ExternalFunc>>
+            ),
+            collations: shared_empty_map!(HashMap<String, Arc<function::ExternalCollation>>),
+            vtabs: shared_empty_map!(HashMap<String, Arc<VirtualTable>>),
+            vtab_modules: shared_empty_map!(HashMap<String, Arc<crate::ext::VTabImpl>>),
+            index_methods: shared_empty_map!(HashMap<String, Arc<dyn IndexMethod>>),
+            table_overlays: shared_empty_map!(HashMap<String, Arc<VirtualTable>>),
+        }
+    }
 }
 
 impl std::fmt::Debug for SymbolTable {

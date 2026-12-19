@@ -1042,16 +1042,14 @@ fn emit_expr_with_bindings(
     bindings: &[(&str, &ast::Expr)],
     resolver: &Resolver,
 ) -> Result<usize> {
-    program
-        .id_register_overrides
-        .insert("value".to_string(), value_reg);
+    program.set_id_register_override("value".to_string(), value_reg);
 
     // Capture the result so the overrides are cleared even on error.
     let bind_result: Result<()> = (|| {
         for (name, bound_expr) in bindings {
             let reg = program.alloc_register();
             translate_expr(program, None, bound_expr, reg, resolver)?;
-            program.id_register_overrides.insert(name.to_string(), reg);
+            program.set_id_register_override(name.to_string(), reg);
         }
         Ok(())
     })();
@@ -1069,7 +1067,7 @@ fn emit_expr_with_bindings(
         )
     });
 
-    program.id_register_overrides.clear();
+    program.clear_id_register_overrides();
 
     result
 }
