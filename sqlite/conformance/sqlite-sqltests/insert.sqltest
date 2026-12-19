@@ -2281,6 +2281,75 @@ expect error {
     table test1 has 3 columns but 4 values were supplied
 }
 
+# As in SQLite, the names of the column list and the values come before the
+# check of the number of values.
+test insert-unknown-column-before-number-of-values {
+    CREATE TABLE t(a, b);
+    INSERT INTO t(nosuch) VALUES(1, 2);
+}
+expect error {
+    ^table t has no column named nosuch$
+}
+
+test insert-unknown-name-in-values-before-number-of-values {
+    CREATE TABLE t(a, b);
+    INSERT INTO t(a) VALUES(nosuch, 2);
+}
+expect error {
+    ^no such column: nosuch$
+}
+
+test insert-default-values-with-column-list {
+    CREATE TABLE t(a, b);
+    INSERT INTO t(a) DEFAULT VALUES;
+}
+expect error {
+    ^0 values for 1 columns$
+}
+
+test insert-column-list-with-other-number-of-values {
+    CREATE TABLE t(a, b);
+    INSERT INTO t(a) VALUES(1, 2), (3, 4);
+}
+expect error {
+    ^2 values for 1 columns$
+}
+
+# SQLite codes a VALUES of one row after it checks the number of values, also
+# when a value is a subquery. It codes the rows of a VALUES of several rows
+# before.
+test insert-row-subquery-in-one-row-with-other-number-of-values {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b, c);
+    INSERT INTO t(a, b) VALUES((SELECT 1, 2));
+}
+expect error {
+    ^1 values for 2 columns$
+}
+
+test insert-row-subquery-in-one-row-without-column-list {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b, c);
+    INSERT INTO t VALUES((SELECT 1, 2));
+}
+expect error {
+    ^table t has 3 columns but 1 values were supplied$
+}
+
+test insert-row-value-in-several-rows-with-other-number-of-values {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b, c);
+    INSERT INTO t(a, b) VALUES((1, 2)), ((3, 4));
+}
+expect error {
+    ^row value misused$
+}
+
+test insert-unknown-column-before-row-subquery-in-values {
+    CREATE TABLE t(a, b);
+    INSERT INTO t(nosuch) VALUES((SELECT 1, 2));
+}
+expect error {
+    ^table t has no column named nosuch$
+}
+
 @cross-check-integrity
 test insert-column-count-mismatch-values {
     CREATE TABLE t1 (x);

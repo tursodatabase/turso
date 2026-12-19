@@ -252,6 +252,9 @@ pub(super) fn bind_insert(
         }
         _ => {}
     }
+    if let InsertSource::Query(query) = &source {
+        super::select::validate_insert_source(&query.plan)?;
+    }
     if upsert.is_some() {
         bail_parse_error!("cannot UPSERT a view");
     }

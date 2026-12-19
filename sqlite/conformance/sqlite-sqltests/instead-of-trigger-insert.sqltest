@@ -23,6 +23,48 @@ expect error {
     ^cannot modify v because it is a view$
 }
 
+# As in SQLite, the check that the view is writable comes before the check
+# of the number of values.
+test insert-into-view-without-trigger-with-other-number-of-values-fails {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    INSERT INTO v(a) VALUES(1, 2);
+}
+expect error {
+    ^cannot modify v because it is a view$
+}
+
+test insert-default-values-into-view-without-trigger-fails {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    INSERT INTO v(a) DEFAULT VALUES;
+}
+expect error {
+    ^cannot modify v because it is a view$
+}
+
+# With a trigger, the names of the column list come before the number of
+# values.
+test insert-into-view-with-unknown-column-and-other-number-of-values-fails {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+    INSERT INTO v(nosuch) VALUES(1, 2);
+}
+expect error {
+    ^table v has no column named nosuch$
+}
+
+test insert-into-view-row-subquery-with-other-number-of-values-fails {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+    INSERT INTO v(a, b) VALUES((SELECT 1, 2));
+}
+expect error {
+    ^1 values for 2 columns$
+}
+
 # A trigger for another event does not make the view writable for INSERT.
 test insert-into-view-with-delete-trigger-fails {
     CREATE TABLE t(x);
