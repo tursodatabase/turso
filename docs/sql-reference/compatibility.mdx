@@ -50,9 +50,25 @@ different window in a `SELECT`, because each of these adds one level of
 subquery to the plan. Sibling subqueries do not add to the depth.
 
 The levels of triggers count the trigger programs and the foreign key action
-programs that execute one inside the other, for example a chain of triggers or
-an `ON DELETE CASCADE` through a chain of rows. As in SQLite, the error occurs
-only when a statement gets to level 1001, and the statement rolls back.
+programs that execute one inside the other. A statement fails when Turso
+prepares it if the statement has a chain of these programs with more than 1000
+levels. The statement fails also when no row gets to level 1001 at run time,
+where SQLite fails only when a row gets to that level. When foreign keys are
+on, `DROP TABLE` compiles the `ON DELETE` actions of the foreign keys that
+refer to the table. Thus `DROP TABLE` can fail in the same way, also when the
+table has no rows.
+
+As in SQLite, Turso compiles the program of a trigger one time for a statement,
+at the first level where the statement needs it. The program then runs at each
+level where the trigger fires. When the body of a trigger fires the same
+trigger, directly or through other triggers, Turso drops the programs of the
+triggers between the two firings, and compiles them again where the statement
+needs them. Turso compiles a foreign key action at each place where the
+statement needs it, and compiles again with it the programs of the triggers that
+the action fires. A foreign key action that cascades to its own table runs the
+same program at each level of the cascade, for example an `ON DELETE CASCADE`
+through a chain of rows of one table. Thus a statement can also fail when it
+gets to level 1001 at run time, as in SQLite, and then the statement rolls back.
 
 The limits on compound terms and on nested queries also apply when Turso reads
 the views and triggers that a database stores. SQLite and older versions of
@@ -97,6 +113,16 @@ The public schema reports `pg_database_owner` as its owner, with `CREATE` and
 The catalogs and role-name lookup expose this built-in role alongside `turso`.
 This metadata does not implement role management or permission enforcement.
 
+`pg_roles` lists the predefined roles of PostgreSQL 18, such as
+`pg_read_all_data` and `pg_monitor`, with their PostgreSQL oids. They cannot be
+dropped. `GRANT pg_read_all_data TO role` gives the role `SELECT` on every
+relation and `USAGE` on every schema, and `GRANT pg_write_all_data TO role`
+gives it `INSERT`, `UPDATE` and `DELETE` on every relation and `USAGE` on every
+schema, as in PostgreSQL. Row-level security still applies to them. A grant of
+any other predefined role fails with SQLSTATE 0A000, because Turso does not have
+the server functions and statistics that it gives access to. PostgreSQL accepts
+the grant.
+
 In PostgreSQL mode, a name in double quotes keeps its case, and two names that
 differ only in case are two names. The parser puts an unquoted name in lower
 case, and after that the names of schemas, tables, columns, indexes and
@@ -120,6 +146,29 @@ in PostgreSQL. `CREATE SCHEMA` with the name of a built-in schema fails with
 SQLSTATE 42P06. `DROP SCHEMA pg_catalog` and `DROP SCHEMA pg_toast` fail with
 SQLSTATE 2BP01, as in PostgreSQL. `DROP SCHEMA information_schema` fails with
 SQLSTATE 0A000, where PostgreSQL drops the schema.
+
+`GRANT` and `REVOKE` take a column list for `SELECT`, `INSERT`, `UPDATE` and
+`REFERENCES` on a table, such as `GRANT UPDATE (title, content) ON posts TO
+authenticated`. `pg_attribute.attacl` and `information_schema.column_privileges`
+show the privileges. As in PostgreSQL, a statement may use a column when its role
+has the privilege on the table or on that column: `SELECT`, `COPY`, `WHERE` and
+`RETURNING` need `SELECT` on each column that they read, `INSERT` and `UPDATE`
+need the privilege on each column that they give a value to, and a foreign key
+needs `REFERENCES` on each column that it refers to. `SELECT *` fails when one
+column is not allowed, and `SELECT count(*)` needs the privilege on one column.
+`REVOKE` on the table also takes the privilege away from each column.
+`INSERT ... ON CONFLICT` needs `SELECT` on each column that its conflict target
+names and that `DO UPDATE` reads, and `UPDATE` on each column that `DO UPDATE`
+sets. A statement checks these privileges each time it starts to run, like the
+privileges on tables.
+
+Two things differ from PostgreSQL:
+
+- `GRANT` or `REVOKE` of a privilege on a column of a sequence fails with
+  SQLSTATE 0A000.
+- When a write breaks a constraint, the error shows the values of the row or
+  the key only to a role with `SELECT` on the table. PostgreSQL also shows the
+  values of the columns that the role has `SELECT` on.
 
 ## See Also
 

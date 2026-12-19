@@ -42,11 +42,11 @@ use crate::vdbe::BranchOffset;
 use crate::Connection;
 use crate::Result;
 
-pub fn sequence_backing_table_name(seq_name: &str) -> String {
+pub(crate) fn sequence_backing_table_name(seq_name: &str) -> String {
     String::from(SEQ_BACKING_TABLE_PREFIX) + seq_name
 }
 
-pub fn sequence_backing_table_sql(seq_name: &str) -> String {
+pub(super) fn sequence_backing_table_sql(seq_name: &str) -> String {
     let escaped_table_name = sequence_backing_table_name(seq_name).replace('"', "\"\"");
     // INTEGER PRIMARY KEY makes `value` the rowid alias: nextval inserts are
     // keyed by the sequence value itself (no synthetic rowid) and the inline
@@ -69,7 +69,7 @@ pub fn sequence_backing_table_sql(seq_name: &str) -> String {
 /// initial row + ParseSchema). It is an engine table, so its sqlite_schema
 /// row is written here. The sqlite_schema cursor must already be open for
 /// writing.
-pub fn emit_sequence_backing_table(
+pub(super) fn emit_sequence_backing_table(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     database_id: usize,
@@ -224,7 +224,7 @@ fn emit_seek_state_row(
 /// The seq descriptor's `start/inc/min/max/cycle` are baked into the
 /// bytecode as `Insn::Integer` literals — they are immutable schema and
 /// reading them back from the row would be wasteful.
-pub fn emit_disk_read_nextval(
+pub(crate) fn emit_disk_read_nextval(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     namespace: NamespaceRef,
@@ -336,7 +336,7 @@ pub fn emit_disk_read_nextval(
 /// in a transaction of its own when the connection has one that may not see
 /// the last `nextval`, as `nextval` does, because sequence state does not
 /// follow the snapshot of the transaction that reads it.
-pub fn emit_sequence_state_read(
+pub(super) fn emit_sequence_state_read(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     namespace: NamespaceRef,
@@ -403,7 +403,7 @@ pub fn emit_sequence_state_read(
 /// `value` when is_called is 0 (not handed out yet) and the id after `value`
 /// when is_called is 1. If the explicit rowid is the next id or later, this
 /// writes a row `(rowid, is_called = 1)`; otherwise it does nothing.
-pub fn emit_disk_advance_past(
+pub(super) fn emit_disk_advance_past(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     namespace: NamespaceRef,
@@ -696,7 +696,7 @@ impl BackingTableWrite {
 /// here (in bytecode emitted at prepare time) preserves the vdbe async
 /// contract — every page read is a normal `StepResult::IO` yield, not
 /// a synchronous `pager.io.step()` drive.
-pub(crate) fn emit_backing_table_compaction(
+fn emit_backing_table_compaction(
     program: &mut ProgramBuilder,
     cursor_id: usize,
     seq_name: &str,
@@ -721,7 +721,7 @@ pub(crate) fn emit_backing_table_compaction(
     });
     program.emit_insn(Insn::Delete {
         cursor_id,
-        table_name: seq_name.to_string(),
+        table_name: seq_name.into(),
         // Sequence compaction is internal bookkeeping, not a SQL row change.
         is_part_of_update: true,
     });
@@ -754,7 +754,7 @@ pub(crate) fn emit_backing_table_compaction(
 /// database — the schema-bootstrap path in `translate/schema/mod.rs`
 /// creates it lazily on first need; until then no AUTOINCREMENT activity
 /// is possible so there is nothing to sync.
-pub(crate) fn emit_autoincrement_sqlite_sequence_sync(
+pub(super) fn emit_autoincrement_sqlite_sequence_sync(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     database_id: usize,
@@ -946,7 +946,7 @@ fn emit_sqlite_sequence_row_write_of_table(
     program.preassign_label_to_next_insn(delete_label);
     program.emit_insn(Insn::Delete {
         cursor_id: sseq_cursor,
-        table_name: SQLITE_SEQUENCE_TABLE_NAME.to_string(),
+        table_name: SQLITE_SEQUENCE_TABLE_NAME.into(),
         // sqlite_sequence maintenance is excluded from changes().
         is_part_of_update: true,
     });
@@ -990,7 +990,7 @@ fn emit_sqlite_sequence_row_write_of_table(
         key_reg: rowid_reg,
         record_reg,
         flag: InsertFlags::new().require_seek().skip_all_change_counts(),
-        table_name: SQLITE_SEQUENCE_TABLE_NAME.to_string(),
+        table_name: SQLITE_SEQUENCE_TABLE_NAME.into(),
     });
     program.emit_insn(Insn::Close {
         cursor_id: sseq_cursor,
@@ -1004,7 +1004,7 @@ fn emit_sqlite_sequence_row_write_of_table(
 /// the descriptor of `seq` as `Insn::Integer` literals, which never change
 /// for a sequence. The insert counts neither for `changes()` nor for
 /// `last_insert_rowid()`.
-pub(crate) fn emit_backing_table_row_insert(
+pub(super) fn emit_backing_table_row_insert(
     program: &mut ProgramBuilder,
     cursor_id: usize,
     seq: &Sequence,
@@ -1041,13 +1041,13 @@ pub(crate) fn emit_backing_table_row_insert(
         key_reg,
         record_reg,
         flag: InsertFlags::new().require_seek().skip_all_change_counts(),
-        table_name: table_name.to_string(),
+        table_name: table_name.into(),
     });
 }
 
 /// Translate CREATE SEQUENCE into bytecode that persists the definition in sqlite_schema.
 #[expect(clippy::too_many_arguments)]
-pub fn translate_create_sequence(
+pub(super) fn translate_create_sequence(
     seq_name: &ast::QualifiedName,
     if_not_exists: bool,
     start: &Option<i64>,
@@ -1181,7 +1181,7 @@ pub fn translate_create_sequence(
 /// Returns `Ok(true)` when the sequence existed and cleanup bytecode was
 /// emitted; `Ok(false)` when the sequence (or its backing table) is absent,
 /// so the caller can decide whether that's a no-op or an error.
-pub(crate) fn emit_drop_sequence_cleanup(
+pub(super) fn emit_drop_sequence_cleanup(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     namespace: NamespaceRef,
@@ -1245,7 +1245,7 @@ fn emit_destroy_sequence(
 }
 
 /// Translate DROP SEQUENCE into bytecode that removes the definition from sqlite_schema.
-pub fn translate_drop_sequence(
+pub(super) fn translate_drop_sequence(
     seq_name: &ast::QualifiedName,
     if_exists: bool,
     resolver: &Resolver,
@@ -1306,7 +1306,7 @@ pub fn translate_drop_sequence(
 /// Emits the removal of sequence `seq_name` of `namespace` from the schema
 /// and from the dialect's catalog. Returns false, emitting nothing,
 /// when the sequence does not exist.
-pub(crate) fn emit_drop_sequence(
+pub(super) fn emit_drop_sequence(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     connection: &Arc<Connection>,
@@ -1331,7 +1331,7 @@ pub(crate) fn emit_drop_sequence(
 
 /// Gives the sequence that the call `expr` of a sequence function names the
 /// namespace that it resolves to now. Returns whether the argument changed.
-pub(crate) fn bind_sequence_call(expr: &mut ast::Expr, resolver: &Resolver) -> bool {
+pub(super) fn bind_sequence_call(expr: &mut ast::Expr, resolver: &Resolver) -> bool {
     let ast::Expr::FunctionCall { name, args, .. } = expr else {
         return false;
     };
@@ -1353,22 +1353,21 @@ pub(crate) fn bind_sequence_call(expr: &mut ast::Expr, resolver: &Resolver) -> b
 /// the first of the search path that has a sequence of the name. None when
 /// no namespace has the sequence; an error when the qualifier names no
 /// namespace.
-pub(crate) fn sequence_namespace(
+pub(super) fn sequence_namespace(
     seq_name: &ast::QualifiedName,
     resolver: &Resolver,
 ) -> Result<Option<NamespaceRef>> {
-    let normalized_name = normalize_ident(resolver.schema().ident_rules(), seq_name.name.as_str());
     let namespace = if seq_name.namespace.is_some() {
         resolver.resolve_namespace(seq_name)?
     } else {
-        match resolver.find_existing_sequence(&normalized_name) {
+        match resolver.find_existing_sequence(seq_name.name.as_str()) {
             Some(namespace) => namespace,
             None => return Ok(None),
         }
     };
     let exists = resolver.with_schema(namespace.database_id, |schema| {
         schema
-            .get_sequence(namespace.id, &normalized_name)
+            .get_sequence(namespace.id, seq_name.name.as_str())
             .is_some()
     });
     Ok(exists.then_some(namespace))
@@ -1379,7 +1378,7 @@ pub(crate) fn sequence_namespace(
 /// own schema state, as PostgreSQL does for a `serial` column's sequence.
 /// The table must be in the sequence's namespace, have the column, and have
 /// the sequence's owner.
-pub fn translate_alter_sequence_owned_by(
+pub(super) fn translate_alter_sequence_owned_by(
     seq_name: &ast::QualifiedName,
     owner: Option<&(ast::QualifiedName, ast::Name)>,
     resolver: &Resolver,
@@ -1487,7 +1486,7 @@ fn is_identity_sequence(resolver: &Resolver, namespace: NamespaceRef, sequence: 
 /// The namespace and bare name of the sequence `name` names: `schema.name`,
 /// the mangled name of a sequence of a namespace, or a bare name found on
 /// the search path. None when the schema or the sequence does not exist.
-pub(crate) fn resolve_sequence_name(
+pub(super) fn resolve_sequence_name(
     name: &str,
     resolver: &Resolver,
 ) -> Option<(NamespaceRef, String)> {
@@ -1513,7 +1512,7 @@ pub(crate) fn resolve_sequence_name(
 
 /// The namespace and bare name of the sequence that `expr` calls `nextval`,
 /// `currval` or `setval` on, when that sequence exists.
-pub(crate) fn sequence_called_by(
+pub(super) fn sequence_called_by(
     expr: &ast::Expr,
     resolver: &Resolver,
 ) -> Option<(NamespaceRef, String)> {
@@ -1533,7 +1532,7 @@ pub(crate) fn sequence_called_by(
     resolve_sequence_name(&crate::util::dequote(text), resolver)
 }
 
-pub(crate) fn is_sequence_function(name: &str) -> bool {
+pub(super) fn is_sequence_function(name: &str) -> bool {
     name.eq_ignore_ascii_case("nextval")
         || name.eq_ignore_ascii_case("currval")
         || name.eq_ignore_ascii_case("setval")

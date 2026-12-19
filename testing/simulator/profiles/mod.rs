@@ -20,23 +20,23 @@ use crate::profiles::{
     query::QueryProfile,
 };
 
-pub mod io;
-pub mod query;
+mod io;
+pub(crate) mod query;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Validate)]
 #[serde(default)]
 #[schemars(deny_unknown_fields)]
-pub struct Profile {
+pub(crate) struct Profile {
     #[garde(skip)]
-    pub mvcc: bool,
+    pub(crate) mvcc: bool,
     #[garde(range(min = 1, max = 64))]
-    pub max_connections: usize,
+    pub(crate) max_connections: usize,
     #[garde(dive)]
-    pub io: IOProfile,
+    pub(crate) io: IOProfile,
     #[garde(dive)]
-    pub query: QueryProfile,
+    pub(crate) query: QueryProfile,
     #[garde(range(min = 200, max = 2000))]
-    pub cache_size_pages: Option<usize>,
+    pub(crate) cache_size_pages: Option<usize>,
 }
 
 impl Default for Profile {
@@ -52,7 +52,7 @@ impl Default for Profile {
 }
 
 impl Profile {
-    pub fn write_heavy() -> Self {
+    pub(crate) fn write_heavy() -> Self {
         let profile = Profile {
             query: QueryProfile {
                 gen_opts: Opts {
@@ -89,7 +89,7 @@ impl Profile {
         profile
     }
 
-    pub fn write_heavy_spill() -> Self {
+    fn write_heavy_spill() -> Self {
         let mut profile = Self::write_heavy();
         profile.cache_size_pages = Some(200);
         profile
@@ -98,7 +98,7 @@ impl Profile {
     /// Profile for write-stress testing with cache pressure.
     ///
     /// this uses padding as without padding we need way too many rows and simulator is taking more than 15 minutes.
-    pub fn write_stress() -> Self {
+    fn write_stress() -> Self {
         let profile = Profile {
             cache_size_pages: Some(200),
             query: QueryProfile {
@@ -131,7 +131,7 @@ impl Profile {
 
     /// Profile that biases generation toward named savepoint rollback under
     /// cache pressure, where WAL spill and page restoration bugs tend to hide.
-    pub fn savepoint_stress() -> Self {
+    fn savepoint_stress() -> Self {
         let profile = Profile {
             io: IOProfile {
                 fault: FaultProfile {
@@ -186,7 +186,7 @@ impl Profile {
         profile
     }
 
-    pub fn faultless() -> Self {
+    pub(crate) fn faultless() -> Self {
         let profile = Profile {
             io: IOProfile {
                 fault: FaultProfile {
@@ -204,7 +204,7 @@ impl Profile {
     }
 
     /// Simple profile for testing MVCC: 2 connections, 1 table, no faults, no indexes
-    pub fn simple_mvcc() -> Self {
+    pub(crate) fn simple_mvcc() -> Self {
         let profile = Profile {
             io: IOProfile {
                 fault: FaultProfile {
@@ -226,7 +226,7 @@ impl Profile {
         profile
     }
 
-    pub fn parse_from_type(profile_type: ProfileType) -> anyhow::Result<Self> {
+    pub(crate) fn parse_from_type(profile_type: ProfileType) -> anyhow::Result<Self> {
         let profile = match profile_type {
             ProfileType::Default => Self::default(),
             ProfileType::WriteHeavy => Self::write_heavy(),
@@ -246,7 +246,7 @@ impl Profile {
     /// MVCC with one connection, I/O faults and many checkpoint statements, so
     /// that faults hit MVCC checkpoints. It has one connection because MVCC
     /// plans with more connections fail on table-content assertions.
-    pub fn mvcc_single_connection() -> Self {
+    fn mvcc_single_connection() -> Self {
         let profile = Profile {
             mvcc: true,
             max_connections: 1,
@@ -261,7 +261,7 @@ impl Profile {
     }
 
     // TODO: in the future handle extension and composability of profiles here
-    pub fn parse(path: impl AsRef<Path>) -> anyhow::Result<Self> {
+    fn parse(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let contents = fs::read_to_string(path)?;
         // use json5 so we can support comments and trailing commas
         let profile: Profile = json5::from_str(&contents)?;
@@ -286,7 +286,7 @@ impl Profile {
 )]
 #[serde(rename_all = "snake_case")]
 #[strum(ascii_case_insensitive, serialize_all = "snake_case")]
-pub enum ProfileType {
+pub(crate) enum ProfileType {
     #[default]
     Default,
     WriteHeavy,
@@ -301,7 +301,7 @@ pub enum ProfileType {
 }
 
 impl ProfileType {
-    pub fn parse(s: &str) -> anyhow::Result<Self> {
+    pub(crate) fn parse(s: &str) -> anyhow::Result<Self> {
         if let Ok(prof) = ProfileType::from_str(s) {
             return Ok(prof);
         }

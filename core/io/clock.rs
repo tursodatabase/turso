@@ -83,7 +83,7 @@ impl WallClockInstant {
         }
     }
 
-    pub fn checked_add_duration(&self, other: &Duration) -> Option<WallClockInstant> {
+    fn checked_add_duration(&self, other: &Duration) -> Option<WallClockInstant> {
         let mut secs = self.secs.checked_add_unsigned(other.as_secs())?;
         let mut micros = other.subsec_micros() + self.micros;
         if micros >= MICROS_PER_SEC {
@@ -93,7 +93,7 @@ impl WallClockInstant {
         Some(Self { secs, micros })
     }
 
-    pub fn checked_sub_duration(&self, other: &Duration) -> Option<WallClockInstant> {
+    fn checked_sub_duration(&self, other: &Duration) -> Option<WallClockInstant> {
         let mut secs = self.secs.checked_sub_unsigned(other.as_secs())?;
         let mut micros = self.micros as i32 - other.subsec_micros() as i32;
         if micros < 0 {

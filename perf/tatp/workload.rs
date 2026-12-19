@@ -9,7 +9,7 @@ use rand_chacha::ChaCha8Rng;
 
 /// The suite's `bin/targetDBSchema.sql` without its `DROP TABLE`s and the
 /// `tps` table, which no transaction uses.
-pub const SCHEMA: &str = "
+pub(crate) const SCHEMA: &str = "
 CREATE TABLE subscriber
     (s_id INTEGER NOT NULL PRIMARY KEY, sub_nbr VARCHAR(15) NOT NULL UNIQUE,
     bit_1 TINYINT, bit_2 TINYINT, bit_3 TINYINT, bit_4 TINYINT, bit_5 TINYINT,
@@ -36,48 +36,51 @@ CREATE TABLE call_forwarding
     FOREIGN KEY (s_id, sf_type) REFERENCES special_facility(s_id, sf_type));
 ";
 
-pub const INSERT_SUBSCRIBER: &str = "INSERT INTO subscriber VALUES \
+pub(crate) const INSERT_SUBSCRIBER: &str = "INSERT INTO subscriber VALUES \
     (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
-pub const INSERT_ACCESS_INFO: &str = "INSERT INTO access_info VALUES (?, ?, ?, ?, ?, ?)";
-pub const INSERT_SPECIAL_FACILITY: &str = "INSERT INTO special_facility VALUES (?, ?, ?, ?, ?, ?)";
-pub const INSERT_CALL_FORWARDING: &str = "INSERT INTO call_forwarding VALUES (?, ?, ?, ?, ?)";
+pub(crate) const INSERT_ACCESS_INFO: &str = "INSERT INTO access_info VALUES (?, ?, ?, ?, ?, ?)";
+pub(crate) const INSERT_SPECIAL_FACILITY: &str =
+    "INSERT INTO special_facility VALUES (?, ?, ?, ?, ?, ?)";
+pub(crate) const INSERT_CALL_FORWARDING: &str =
+    "INSERT INTO call_forwarding VALUES (?, ?, ?, ?, ?)";
 
 /// The statements of the seven transactions, from the suite's
 /// `bin/tr_mix_generic.sql`, with the reference's placeholders
 /// turned into parameters.
-pub const GET_SUBSCRIBER_DATA: &str = "SELECT s_id, sub_nbr,
+pub(crate) const GET_SUBSCRIBER_DATA: &str = "SELECT s_id, sub_nbr,
     bit_1, bit_2, bit_3, bit_4, bit_5, bit_6, bit_7, bit_8, bit_9, bit_10,
     hex_1, hex_2, hex_3, hex_4, hex_5, hex_6, hex_7, hex_8, hex_9, hex_10,
     byte2_1, byte2_2, byte2_3, byte2_4, byte2_5, byte2_6, byte2_7, byte2_8, byte2_9, byte2_10,
     msc_location, vlr_location
     FROM subscriber WHERE s_id = ?";
-pub const GET_NEW_DESTINATION: &str = "SELECT cf.numberx
+pub(crate) const GET_NEW_DESTINATION: &str = "SELECT cf.numberx
     FROM special_facility AS sf, call_forwarding AS cf
     WHERE (sf.s_id = ?1 AND sf.sf_type = ?2 AND sf.is_active = 1)
     AND (cf.s_id = sf.s_id AND cf.sf_type = sf.sf_type)
     AND (cf.start_time <= ?3 AND ?4 < cf.end_time)";
-pub const GET_ACCESS_DATA: &str =
+pub(crate) const GET_ACCESS_DATA: &str =
     "SELECT data1, data2, data3, data4 FROM access_info WHERE s_id = ? AND ai_type = ?";
-pub const UPDATE_SUBSCRIBER_BIT: &str = "UPDATE subscriber SET bit_1 = ? WHERE s_id = ?";
-pub const UPDATE_SPECIAL_FACILITY: &str =
+pub(crate) const UPDATE_SUBSCRIBER_BIT: &str = "UPDATE subscriber SET bit_1 = ? WHERE s_id = ?";
+pub(crate) const UPDATE_SPECIAL_FACILITY: &str =
     "UPDATE special_facility SET data_a = ? WHERE s_id = ? AND sf_type = ?";
-pub const UPDATE_LOCATION: &str = "UPDATE subscriber SET vlr_location = ? WHERE sub_nbr = ?";
-pub const SUBSCRIBER_BY_NUMBER: &str = "SELECT s_id FROM subscriber WHERE sub_nbr = ?";
-pub const SPECIAL_FACILITY_TYPES: &str = "SELECT sf_type FROM special_facility WHERE s_id = ?";
-pub const DELETE_CALL_FORWARDING: &str =
+pub(crate) const UPDATE_LOCATION: &str = "UPDATE subscriber SET vlr_location = ? WHERE sub_nbr = ?";
+pub(crate) const SUBSCRIBER_BY_NUMBER: &str = "SELECT s_id FROM subscriber WHERE sub_nbr = ?";
+pub(crate) const SPECIAL_FACILITY_TYPES: &str =
+    "SELECT sf_type FROM special_facility WHERE s_id = ?";
+pub(crate) const DELETE_CALL_FORWARDING: &str =
     "DELETE FROM call_forwarding WHERE s_id = ? AND sf_type = ? AND start_time = ?";
 
 /// Subscribers inserted per transaction while populating, as in the
 /// suite's `tdf/example.tdf`.
-pub const POPULATION_COMMIT_BLOCK: u64 = 2000;
+const POPULATION_COMMIT_BLOCK: u64 = 2000;
 
 #[derive(Debug, Clone)]
-pub enum Param {
+pub(crate) enum Param {
     Int(i64),
     Text(String),
 }
 
-pub enum Table {
+pub(crate) enum Table {
     Subscriber,
     AccessInfo,
     SpecialFacility,
@@ -89,14 +92,14 @@ pub enum Table {
 /// each followed by its 1 to 4 access_info rows, its 1 to 4
 /// special_facility rows and, under each of those, 0 to 3 call_forwarding
 /// rows.
-pub struct Population {
+pub(crate) struct Population {
     rng: ChaCha8Rng,
     subscribers: u64,
     order: Vec<u64>,
 }
 
 impl Population {
-    pub fn new(subscribers: u64, seed: u64) -> Self {
+    pub(crate) fn new(subscribers: u64, seed: u64) -> Self {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let mut order: Vec<u64> = (1..=subscribers).collect();
         for i in 0..order.len() {
@@ -112,7 +115,7 @@ impl Population {
 
     /// The rows of the next `POPULATION_COMMIT_BLOCK` subscribers, in the
     /// order they are inserted, or `None` when every subscriber is in.
-    pub fn next_block(&mut self) -> Option<Vec<(Table, Vec<Param>)>> {
+    pub(crate) fn next_block(&mut self) -> Option<Vec<(Table, Vec<Param>)>> {
         if self.order.is_empty() {
             return None;
         }
@@ -205,12 +208,12 @@ fn letters(rng: &mut ChaCha8Rng, len: usize) -> String {
 }
 
 /// The subscriber number of a subscriber: its id as 15 digits.
-pub fn sub_nbr(s_id: u64) -> String {
+fn sub_nbr(s_id: u64) -> String {
     format!("{s_id:015}")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Kind {
+pub(crate) enum Kind {
     GetSubscriberData,
     GetNewDestination,
     GetAccessData,
@@ -221,7 +224,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 7] = [
+    pub(crate) const ALL: [Kind; 7] = [
         Kind::GetSubscriberData,
         Kind::GetNewDestination,
         Kind::GetAccessData,
@@ -231,7 +234,7 @@ impl Kind {
         Kind::DeleteCallForwarding,
     ];
 
-    pub fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Kind::GetSubscriberData => "GET_SUBSCRIBER_DATA",
             Kind::GetNewDestination => "GET_NEW_DESTINATION",
@@ -243,7 +246,7 @@ impl Kind {
         }
     }
 
-    pub fn writes(self) -> bool {
+    pub(crate) fn writes(self) -> bool {
         matches!(
             self,
             Kind::UpdateSubscriberData
@@ -256,7 +259,7 @@ impl Kind {
 
 /// One transaction with every key and value it uses already drawn.
 #[derive(Debug, Clone)]
-pub enum Txn {
+pub(crate) enum Txn {
     GetSubscriberData {
         s_id: i64,
     },
@@ -295,7 +298,7 @@ pub enum Txn {
 }
 
 impl Txn {
-    pub fn kind(&self) -> Kind {
+    pub(crate) fn kind(&self) -> Kind {
         match self {
             Txn::GetSubscriberData { .. } => Kind::GetSubscriberData,
             Txn::GetNewDestination { .. } => Kind::GetNewDestination,
@@ -309,7 +312,7 @@ impl Txn {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mix {
+pub(crate) enum Mix {
     /// 80% reads and 20% writes: the mix TATP results are quoted for.
     Standard,
     /// Only the three read transactions, `read_mix` in the
@@ -318,7 +321,7 @@ pub enum Mix {
 }
 
 impl Mix {
-    pub fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Mix::Standard => "standard",
             Mix::Read => "read",
@@ -353,7 +356,7 @@ impl Mix {
 /// Draws transactions for one connection: the kind from the mix, the
 /// subscriber with the non-uniform distribution of the specification
 /// (or a uniform one), and every other value uniformly.
-pub struct Generator {
+pub(crate) struct Generator {
     rng: ChaCha8Rng,
     mix: Mix,
     subscribers: i64,
@@ -362,7 +365,7 @@ pub struct Generator {
 }
 
 impl Generator {
-    pub fn new(seed: u64, mix: Mix, subscribers: u64, uniform: bool) -> Self {
+    pub(crate) fn new(seed: u64, mix: Mix, subscribers: u64, uniform: bool) -> Self {
         let nurand_a = match subscribers {
             _ if uniform => None,
             0..=1_000_000 => Some(65535),
@@ -377,7 +380,7 @@ impl Generator {
         }
     }
 
-    pub fn next_txn(&mut self) -> Txn {
+    pub(crate) fn next_txn(&mut self) -> Txn {
         let kind = self.kind();
         match kind {
             Kind::GetSubscriberData => Txn::GetSubscriberData { s_id: self.s_id() },

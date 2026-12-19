@@ -34,7 +34,7 @@ use super::{
 /// Emits the bytecode for processing an aggregate without a GROUP BY clause.
 /// This is called when the main query execution loop has finished processing,
 /// and we can now materialize the aggregate results.
-pub fn emit_ungrouped_aggregation<'a>(
+pub(super) fn emit_ungrouped_aggregation<'a>(
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx<'a>,
     plan: &'a SelectPlan,
@@ -234,7 +234,9 @@ pub fn emit_ungrouped_aggregation<'a>(
 /// Columns of an outer query are left out: the outer row does not change while
 /// this loop runs, so they are read directly, also when no row reaches the
 /// aggregates.
-pub fn columns_read_after_ungrouped_aggregation(plan: &SelectPlan) -> Result<Vec<ast::Expr>> {
+pub(super) fn columns_read_after_ungrouped_aggregation(
+    plan: &SelectPlan,
+) -> Result<Vec<ast::Expr>> {
     let mut columns: Vec<ast::Expr> = Vec::new();
     let mut add_column = |column: &ast::Expr| {
         if !columns.iter().any(|c| exprs_are_equivalent(c, column)) {
@@ -325,7 +327,11 @@ impl BareColumnRowCheck {
 
     /// Emits what comes before the FILTER of `agg` and returns the register to
     /// pass to its step.
-    pub fn emit_before_step(&self, program: &mut ProgramBuilder, agg: &Aggregate) -> Option<usize> {
+    pub(super) fn emit_before_step(
+        &self,
+        program: &mut ProgramBuilder,
+        agg: &Aggregate,
+    ) -> Option<usize> {
         let reg = self
             .minmax_keeps_best_reg
             .filter(|_| matches!(agg.func, AggFunc::Min | AggFunc::Max))?;
@@ -340,7 +346,7 @@ impl BareColumnRowCheck {
     }
 
     /// The register that is not 0 when the current row is not read.
-    pub fn skip_reg(&self) -> usize {
+    pub(super) fn skip_reg(&self) -> usize {
         self.minmax_keeps_best_reg
             .unwrap_or(self.first_row_done_flag)
     }
@@ -349,11 +355,7 @@ impl BareColumnRowCheck {
 /// Emits the bytecode for handling duplicates in a distinct aggregate.
 /// This is used in both GROUP BY and non-GROUP BY aggregations to jump over
 /// the AggStep that would otherwise accumulate the same value multiple times.
-pub fn handle_distinct(
-    program: &mut ProgramBuilder,
-    distinctness: &Distinctness,
-    agg_arg_reg: usize,
-) {
+fn handle_distinct(program: &mut ProgramBuilder, distinctness: &Distinctness, agg_arg_reg: usize) {
     let Distinctness::Distinct { ctx, .. } = distinctness else {
         return;
     };
@@ -383,14 +385,14 @@ pub enum AggArgumentSource<'a> {
 }
 
 impl<'a> AggArgumentSource<'a> {
-    pub fn new_from_registers(src_reg_start: usize, aggregate: &'a Aggregate) -> Self {
+    pub(super) fn new_from_registers(src_reg_start: usize, aggregate: &'a Aggregate) -> Self {
         Self::Register {
             src_reg_start,
             aggregate,
         }
     }
 
-    pub fn new_from_expression(
+    pub(super) fn new_from_expression(
         func: &'a AggFunc,
         args: &'a Vec<ast::Expr>,
         distinctness: &'a Distinctness,
@@ -402,28 +404,28 @@ impl<'a> AggArgumentSource<'a> {
         }
     }
 
-    pub fn distinctness(&self) -> &Distinctness {
+    fn distinctness(&self) -> &Distinctness {
         match self {
             AggArgumentSource::Register { aggregate, .. } => &aggregate.distinctness,
             AggArgumentSource::Expression { distinctness, .. } => distinctness,
         }
     }
 
-    pub fn agg_func(&self) -> &AggFunc {
+    fn agg_func(&self) -> &AggFunc {
         match self {
             AggArgumentSource::Register { aggregate, .. } => &aggregate.func,
             AggArgumentSource::Expression { func, .. } => func,
         }
     }
 
-    pub fn arg_at(&self, idx: usize) -> &ast::Expr {
+    fn arg_at(&self, idx: usize) -> &ast::Expr {
         match self {
             AggArgumentSource::Register { aggregate, .. } => &aggregate.args[idx],
             AggArgumentSource::Expression { args, .. } => &args[idx],
         }
     }
 
-    pub fn num_args(&self) -> usize {
+    fn num_args(&self) -> usize {
         match self {
             AggArgumentSource::Register { aggregate, .. } => aggregate.args.len(),
             AggArgumentSource::Expression { args, .. } => args.len(),
@@ -450,7 +452,7 @@ impl<'a> AggArgumentSource<'a> {
     }
 }
 
-pub fn emit_aggregate_step(
+pub(super) fn emit_aggregate_step(
     program: &mut ProgramBuilder,
     tables: &TableReferences,
     aggregate: &Aggregate,
@@ -509,7 +511,7 @@ pub fn emit_aggregate_step(
     Ok(target_register)
 }
 
-pub fn emit_aggregate_final(
+pub(super) fn emit_aggregate_final(
     program: &mut ProgramBuilder,
     tables: &TableReferences,
     aggregate: &Aggregate,
@@ -604,7 +606,7 @@ pub fn emit_aggregate_final(
     Ok(())
 }
 
-pub(crate) fn open_aggregate_sorter(
+pub(super) fn open_aggregate_sorter(
     program: &mut ProgramBuilder,
     tables: &TableReferences,
     resolver: &Resolver,
@@ -651,7 +653,7 @@ pub(crate) fn open_aggregate_sorter(
 /// * In `SELECT SUM(price) FROM t`, `price` is evaluated for each row and added to the accumulator.
 /// * In `SELECT product_category, SUM(price) FROM t GROUP BY product_category`, `price` is evaluated for
 ///   each row in the group and added to that group’s accumulator.
-pub fn translate_aggregation_step(
+pub(super) fn translate_aggregation_step(
     program: &mut ProgramBuilder,
     referenced_tables: &TableReferences,
     agg_arg_source: AggArgumentSource,

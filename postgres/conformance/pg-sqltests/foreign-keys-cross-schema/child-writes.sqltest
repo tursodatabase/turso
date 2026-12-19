@@ -1,0 +1,71 @@
+# Inserts and updates of a child table whose parent table is in another
+# schema, through the PostgreSQL frontend.
+
+@database :memory:
+
+setup users_and_profiles {
+    CREATE SCHEMA auth;
+    CREATE TABLE auth.users (id int PRIMARY KEY, email text);
+    CREATE TABLE profiles (id int PRIMARY KEY, user_id int REFERENCES auth.users (id));
+    INSERT INTO auth.users VALUES (1, 'ada@example.com'), (2, 'bob@example.com');
+    INSERT INTO profiles VALUES (10, 1);
+}
+
+@setup users_and_profiles
+test insert-of-a-row-whose-parent-is-in-another-schema-is-accepted {
+    INSERT INTO profiles VALUES (11, 2);
+    SELECT id, user_id FROM profiles ORDER BY id;
+}
+expect {
+    10|1
+    11|2
+}
+
+@setup users_and_profiles
+test insert-of-a-row-with-a-null-foreign-key-is-accepted {
+    INSERT INTO profiles VALUES (11, NULL);
+    SELECT id, user_id FROM profiles ORDER BY id;
+}
+expect {
+    10|1
+    11|
+}
+
+@setup users_and_profiles
+test update-of-a-foreign-key-to-another-parent-is-accepted {
+    UPDATE profiles SET user_id = 2 WHERE id = 10;
+    SELECT id, user_id FROM profiles;
+}
+expect {
+    10|2
+}
+
+@setup users_and_profiles
+test upsert-that-moves-a-row-to-another-parent-is-accepted {
+    INSERT INTO profiles VALUES (10, 2)
+    ON CONFLICT (id) DO UPDATE SET user_id = EXCLUDED.user_id;
+    SELECT id, user_id FROM profiles;
+}
+expect {
+    10|2
+}
+
+setup org_projects_with_default_tenant {
+    CREATE SCHEMA org;
+    CREATE TABLE org.tenants (id int PRIMARY KEY);
+    CREATE TABLE projects (
+        id int PRIMARY KEY,
+        tenant_id int NOT NULL DEFAULT 1 REFERENCES org.tenants (id)
+    );
+}
+
+# The insert gives tenant_id its default value 1, and tenant 1 does not
+# exist. The foreign key checks the default value too.
+@setup org_projects_with_default_tenant
+test default-of-a-foreign-key-column-is-checked-in-the-other-schema {
+    INSERT INTO projects (id) VALUES (10);
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "projects" violates foreign key constraint "projects_tenant_id_fkey"
+}

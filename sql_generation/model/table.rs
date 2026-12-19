@@ -19,8 +19,8 @@ impl Deref for Name {
 
 #[derive(Debug, Clone, Copy)]
 pub struct ContextColumn<'a> {
-    pub table_name: &'a str,
-    pub column: &'a Column,
+    pub(crate) table_name: &'a str,
+    pub(crate) column: &'a Column,
 }
 
 pub trait TableContext {
@@ -223,7 +223,7 @@ impl Display for SimValue {
 
 impl SimValue {
     pub const FALSE: Self = SimValue(types::Value::Numeric(Numeric::Integer(0)));
-    pub const TRUE: Self = SimValue(types::Value::Numeric(Numeric::Integer(1)));
+    pub(crate) const TRUE: Self = SimValue(types::Value::Numeric(Numeric::Integer(1)));
     pub const NULL: Self = SimValue(types::Value::Null);
 
     pub fn as_bool(&self) -> bool {
@@ -268,7 +268,7 @@ impl SimValue {
     /// TODO: have the [ast::Operator::Equals], [ast::Operator::NotEquals], [ast::Operator::Greater],
     /// [ast::Operator::GreaterEquals], [ast::Operator::Less], [ast::Operator::LessEquals] function to be extracted
     /// into its functions in turso_core so that it can be used here. For now we just do the `not_null` check to avoid refactoring code in core
-    pub fn binary_compare(&self, other: &Self, operator: ast::Operator) -> SimValue {
+    pub(super) fn binary_compare(&self, other: &Self, operator: ast::Operator) -> SimValue {
         match operator {
             ast::Operator::Add => self.0.exec_add(&other.0).into(),
             ast::Operator::And => self.0.exec_and(&other.0).into(),
@@ -324,7 +324,7 @@ impl SimValue {
     }
 
     // TODO: support more operators. Copy the implementation for exec_glob
-    pub fn like_compare(
+    pub(super) fn like_compare(
         &self,
         other: &Self,
         operator: ast::LikeOperator,
@@ -345,7 +345,7 @@ impl SimValue {
         }
     }
 
-    pub fn unary_exec(&self, operator: ast::UnaryOperator) -> SimValue {
+    pub(crate) fn unary_exec(&self, operator: ast::UnaryOperator) -> SimValue {
         let new_value = match operator {
             ast::UnaryOperator::BitwiseNot => self.0.exec_bit_not(),
             ast::UnaryOperator::Negative => {

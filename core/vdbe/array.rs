@@ -22,7 +22,7 @@ pub fn array_leaves(arr: &Value) -> Option<Vec<Value>> {
 }
 
 /// [array_values_from_any] with the lower bound of the array.
-pub(crate) fn array_from_any(arr: &Value) -> Option<ArrayValue> {
+fn array_from_any(arr: &Value) -> Option<ArrayValue> {
     match arr {
         Value::Blob(blob) => ArrayValue::decode(blob).ok(),
         Value::Text(text) => parse_text_array_value(text.as_str()),
@@ -34,7 +34,7 @@ pub(crate) fn array_from_any(arr: &Value) -> Option<ArrayValue> {
 /// Compute the number of elements in an array value. Shared by
 /// op_array_length (instruction) and ScalarFunc::ArrayLength (function).
 /// Returns None for NULL or non-blob input (maps to SQL NULL).
-pub(crate) fn compute_array_length(val: &Value) -> Option<i64> {
+pub(super) fn compute_array_length(val: &Value) -> Option<i64> {
     match val {
         Value::Null => None,
         Value::Blob(b) => match ArrayView::parse(b) {
@@ -510,7 +510,7 @@ pub fn array_contains_all(a: &Value, b: &Value) -> Option<bool> {
 /// The array that array_agg gives for arrays: one more dimension than they have, the arrays as its
 /// elements. As in PostgreSQL, a NULL input and an empty array are refused, and all inputs must have
 /// the same dimensions, lengths and lower bounds.
-pub(crate) fn aggregate_arrays(inputs: &[Value]) -> Result<Value> {
+pub(super) fn aggregate_arrays(inputs: &[Value]) -> Result<Value> {
     let mut shape: Option<(u32, Vec<(i32, usize)>)> = None;
     let mut elements = Vec::with_capacity(inputs.len());
     for input in inputs {
@@ -552,7 +552,7 @@ pub(crate) fn aggregate_arrays(inputs: &[Value]) -> Result<Value> {
 }
 
 /// Collect values from contiguous registers into a record-format array blob.
-pub(crate) fn make_array_from_registers(
+pub(super) fn make_array_from_registers(
     registers: &[super::Register],
     start_reg: usize,
     count: usize,

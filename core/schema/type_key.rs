@@ -40,7 +40,7 @@ impl TypeKey {
     }
 
     /// The text that the registry of types finds the type by.
-    pub fn registry_key(&self) -> String {
+    pub(super) fn registry_key(&self) -> String {
         self.to_string().to_lowercase()
     }
 }

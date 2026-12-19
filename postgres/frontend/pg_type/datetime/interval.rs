@@ -31,39 +31,39 @@ use turso_core::ast;
 use turso_core::type_ordering::{OrderingDef, TypeOrdering};
 use turso_core::types::{Conversion, Order, TextInput, TextOutput, Type, ValueRef};
 use turso_core::{Result, Value};
-use turso_pg_parser::sqlstate::SQLSTATE_DATATYPE_MISMATCH;
+use turso_pg_catalog::errcodes::ERRCODE_DATATYPE_MISMATCH;
 
 const STORED_LEN: usize = 16;
 
 /// An interval as PostgreSQL keeps it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Interval {
-    pub(crate) month: i32,
-    pub(crate) day: i32,
-    pub(crate) time: i64,
+    pub(super) month: i32,
+    pub(super) day: i32,
+    pub(super) time: i64,
 }
 
 impl Interval {
-    pub(crate) const NOBEGIN: Self = Self {
+    const NOBEGIN: Self = Self {
         month: i32::MIN,
         day: i32::MIN,
         time: i64::MIN,
     };
-    pub(crate) const NOEND: Self = Self {
+    const NOEND: Self = Self {
         month: i32::MAX,
         day: i32::MAX,
         time: i64::MAX,
     };
 
-    pub(crate) fn is_nobegin(self) -> bool {
+    pub(super) fn is_nobegin(self) -> bool {
         self == Self::NOBEGIN
     }
 
-    pub(crate) fn is_noend(self) -> bool {
+    fn is_noend(self) -> bool {
         self == Self::NOEND
     }
 
-    pub(crate) fn is_finite(self) -> bool {
+    pub(super) fn is_finite(self) -> bool {
         !self.is_nobegin() && !self.is_noend()
     }
 
@@ -91,7 +91,7 @@ impl Interval {
         }
         .ok_or_else(|| {
             sqlstate_error(
-                SQLSTATE_DATATYPE_MISMATCH,
+                ERRCODE_DATATYPE_MISMATCH,
                 format!("the value {value} is not a stored interval"),
                 None,
             )
@@ -100,12 +100,12 @@ impl Interval {
 
     /// `interval_cmp_value`: the interval in microseconds, with a month of 30
     /// days and a day of 24 hours.
-    pub(crate) fn span(self) -> i128 {
+    fn span(self) -> i128 {
         let days = i64::from(self.month) * 30 + i64::from(self.day);
         i128::from(self.time) + i128::from(days) * i128::from(super::calendar::USECS_PER_DAY)
     }
 
-    pub(crate) fn sign(self) -> Ordering {
+    fn sign(self) -> Ordering {
         self.span().cmp(&0)
     }
 }
@@ -113,7 +113,7 @@ impl Interval {
 /// The type interval, without the fields and the precision that
 /// `interval day to second(3)` gives.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct IntervalType;
+pub(in crate::pg_type) struct IntervalType;
 
 impl Type for IntervalType {
     fn name(&self) -> &str {
@@ -161,7 +161,7 @@ fn encode_interval(value: &Value, _params: &[Value]) -> Result<Value> {
         Value::Text(text) => interval_input(text.as_str()),
         Value::Blob(_) => Interval::from_value(value).map(|_| value.clone()),
         other => Err(sqlstate_error(
-            SQLSTATE_DATATYPE_MISMATCH,
+            ERRCODE_DATATYPE_MISMATCH,
             format!("the value {other} is not of type interval"),
             None,
         )),

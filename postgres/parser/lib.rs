@@ -15,7 +15,6 @@ use pg_query::NodeEnum;
 pub use pg_query::ParseResult;
 use thiserror::Error;
 
-pub mod sqlstate;
 pub mod table_functions;
 pub mod translator;
 mod type_name;
@@ -101,7 +100,7 @@ impl ParseError {
     /// PostgreSQL's `feature_not_supported` error, reading "`what` is not supported".
     pub(crate) fn not_supported(what: impl std::fmt::Display) -> Self {
         Self::sqlstate(
-            sqlstate::SQLSTATE_FEATURE_NOT_SUPPORTED,
+            turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
             format!("{what} is not supported"),
         )
     }
@@ -109,13 +108,13 @@ impl ParseError {
     /// PostgreSQL's `syntax_error`, for SQL that pg_query accepts but
     /// PostgreSQL refuses in a later step.
     pub(crate) fn syntax_error(message: impl Into<String>) -> Self {
-        Self::sqlstate(sqlstate::SQLSTATE_SYNTAX_ERROR, message)
+        Self::sqlstate(turso_pg_catalog::errcodes::ERRCODE_SYNTAX_ERROR, message)
     }
 
     /// PostgreSQL's `internal_error`, which PostgreSQL reports for an error
     /// raised without a SQLSTATE.
     pub(crate) fn internal_error(message: impl Into<String>) -> Self {
-        Self::sqlstate(sqlstate::SQLSTATE_INTERNAL_ERROR, message)
+        Self::sqlstate(turso_pg_catalog::errcodes::ERRCODE_INTERNAL_ERROR, message)
     }
 
     /// The error with the HINT `hint`.
@@ -217,7 +216,10 @@ fn restore_engine_name(
 fn parse_error(error: pg_query::Error) -> ParseError {
     match &error {
         pg_query::Error::Parse(message) if is_reserved_role_name_error(message) => {
-            ParseError::sqlstate(sqlstate::SQLSTATE_RESERVED_NAME, message.clone())
+            ParseError::sqlstate(
+                turso_pg_catalog::errcodes::ERRCODE_RESERVED_NAME,
+                message.clone(),
+            )
         }
         _ => ParseError::PgQuery(error.into()),
     }
@@ -317,7 +319,7 @@ pub fn quote_identifier(ident: &str) -> String {
 /// The name of a sequence, as its `parts` (`[name]` or `[schema, name]`),
 /// written so that `regclass` reads it back: each part is quoted where it
 /// needs quotes. A dot inside a part stays inside it.
-pub fn sequence_name_text(parts: &[&str]) -> String {
+fn sequence_name_text(parts: &[&str]) -> String {
     parts
         .iter()
         .map(|part| quote_identifier(part))
@@ -341,9 +343,9 @@ pub fn name_create_index(sql: &str, location: usize, name: &str) -> String {
     sql
 }
 
-/// Returns `sql` with `CONSTRAINT name` before the constraint that the ALTER
-/// TABLE ADD CONSTRAINT statement `sql` adds without a name. The constraint
-/// starts at the byte offset `location`.
+/// Returns `sql` with `CONSTRAINT name` before a constraint that the CREATE
+/// TABLE or ALTER TABLE ADD CONSTRAINT statement `sql` adds without a name. The
+/// constraint starts at the byte offset `location`.
 pub fn name_added_constraint(sql: &str, location: usize, name: &str) -> String {
     let mut sql = sql.to_string();
     sql.insert_str(location, &format!("CONSTRAINT {} ", quote_identifier(name)));
@@ -1025,7 +1027,7 @@ pub(crate) fn name_at_location(sql: &str, location: usize) -> Option<String> {
 
 /// The byte offset just past the name that starts at byte offset
 /// `location` of `sql`, with the schema that may be in front of it.
-fn qualified_name_end(sql: &str, location: usize) -> Result<usize, ParseError> {
+pub fn qualified_name_end(sql: &str, location: usize) -> Result<usize, ParseError> {
     use pg_query::protobuf::Token;
 
     let scan = pg_query::scan(sql).map_err(|e| ParseError::PgQuery(e.into()))?;

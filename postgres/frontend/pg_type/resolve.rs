@@ -1,31 +1,31 @@
 //! Finding the type that a name in a statement means.
 
-use super::pg_catalog_has_type;
 use crate::catalog::{builtin_schemas, namespace_exists};
 use crate::namespace::acl::has_schema_usage;
-use crate::procs::PG_CATALOG;
 use crate::session::{current_schema, current_schemas};
+use crate::type_catalog;
 use std::sync::Arc;
 use turso_core::namespace::has_mangled_prefix;
 use turso_core::schema::type_key::TypeKey;
-use turso_core::schema::{RelationKind, TypeDef};
+use turso_core::schema::RelationKind;
 use turso_core::{Connection, MAIN_DB_ID};
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INVALID_SCHEMA_NAME,
-    SQLSTATE_UNDEFINED_OBJECT,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INVALID_SCHEMA_NAME,
+    ERRCODE_UNDEFINED_OBJECT,
 };
-use turso_pg_parser::translator::TypeResolution;
+use turso_pg_parser::translator::{ResolvedTypeName, TypeResolution};
 use turso_pg_parser::ParseError;
 
 /// What a name means.
 pub(crate) enum ResolvedType {
-    /// A type of pg_catalog.
-    BuiltIn(Arc<TypeDef>),
-    /// A type of a built-in schema in PostgreSQL that tursopg does not have, with
-    /// the oid of that schema.
-    OnlyInPostgres(turso_pg_catalog::Oid),
+    /// A generated pg_type row, independent of support for reading values.
+    BuiltIn(&'static turso_pg_catalog::PgType),
     /// A type made by CREATE TYPE or CREATE DOMAIN.
-    User(Arc<TypeDef>),
+    User(TypeKey),
+    /// A generated array, identified by the key of its element.
+    UserArray(TypeKey),
+    /// The implicit array of a relation that has no stored type row yet.
+    RowArray,
     /// The row type of a table, a view or a sequence.
     RowOfRelation,
 }
@@ -49,17 +49,8 @@ pub(crate) fn resolve_type(
 
 fn resolve_in_schema(conn: &Connection, schema: &str, name: &str) -> Option<ResolvedType> {
     if let Some((namespace, _)) = builtin_schemas().find(|(_, builtin)| *builtin == schema) {
-        if !pg_catalog_has_type(namespace, name) {
-            return None;
-        }
-        if namespace == PG_CATALOG {
-            let built_in =
-                conn.with_schema(MAIN_DB_ID, |s| s.type_registry().builtin_get(name).cloned());
-            if let Some(type_def) = built_in {
-                return Some(ResolvedType::BuiltIn(type_def));
-            }
-        }
-        return Some(ResolvedType::OnlyInPostgres(namespace));
+        let row = turso_pg_catalog::PgType::by_name(namespace, name)?;
+        return Some(ResolvedType::BuiltIn(row));
     }
     // A schema of the search path without USAGE is not in current_schemas,
     // so only a schema that the name gives gets here without USAGE.
@@ -70,13 +61,28 @@ fn resolve_in_schema(conn: &Connection, schema: &str, name: &str) -> Option<Reso
     let namespace = conn.qualifier(schema)?;
     conn.with_schema(namespace.database_id(), |s| {
         if namespace.database_id() == MAIN_DB_ID {
-            if let Some(type_def) = s.type_by_key(&TypeKey::new(namespace.target.id, name)) {
-                return Some(ResolvedType::User(Arc::clone(type_def)));
+            let key = TypeKey::new(namespace.target.id, name);
+            if let Some(row) = type_catalog::by_key(s, &key) {
+                if row.typelem == 0 {
+                    return Some(ResolvedType::User(key));
+                }
+                let element = type_catalog::by_oid(s, i64::from(row.typelem))
+                    .expect("a stored array links to its element");
+                return Some(ResolvedType::UserArray(type_catalog::key(&element)));
             }
         }
-        s.relation_kind(namespace.target.id, name)
-            .filter(|kind| *kind != RelationKind::Index)
-            .map(|_| ResolvedType::RowOfRelation)
+        // FIXME(pg-catalog): Relation row types and their arrays have no
+        // pg_type rows yet. Check both before moving to the next schema.
+        let relation = |name: &str| {
+            s.relation_kind(namespace.target.id, name)
+                .is_some_and(|kind| kind != RelationKind::Index)
+        };
+        if relation(name) {
+            return Some(ResolvedType::RowOfRelation);
+        }
+        name.strip_prefix('_')
+            .filter(|element| relation(element))
+            .map(|_| ResolvedType::RowArray)
     })
 }
 
@@ -87,12 +93,9 @@ pub(crate) fn type_exists(conn: &Connection, schema: Option<&str>, name: &str) -
 /// Whether the type has an array type. A pseudo-type has none.
 pub(crate) fn type_has_array(conn: &Connection, schema: Option<&str>, name: &str) -> bool {
     match resolve_type(conn, schema, name) {
-        Some(ResolvedType::BuiltIn(type_def)) => !type_def.is_pseudo,
-        Some(ResolvedType::OnlyInPostgres(namespace)) => {
-            pg_catalog_has_type(namespace, &format!("_{name}"))
-        }
+        Some(ResolvedType::BuiltIn(row)) => row.typarray != 0,
         Some(ResolvedType::User(_) | ResolvedType::RowOfRelation) => true,
-        None => false,
+        Some(ResolvedType::UserArray(_) | ResolvedType::RowArray) | None => false,
     }
 }
 
@@ -103,19 +106,22 @@ pub(crate) fn resolve_user_type(
     schema: Option<&str>,
     name: &str,
     resolution: TypeResolution,
-) -> Result<Option<String>, ParseError> {
+) -> Result<Option<ResolvedTypeName>, ParseError> {
     if has_mangled_prefix(name) {
         return Err(ParseError::sqlstate(
-            SQLSTATE_UNDEFINED_OBJECT,
+            ERRCODE_UNDEFINED_OBJECT,
             format!("type \"{name}\" does not exist"),
         ));
     }
     if let Some(schema) = schema {
         turso_pg_parser::schema_qualifier(schema)?;
     }
-    match resolution {
+    let key = match resolution {
         TypeResolution::Existing => Ok(match resolve_type(conn, schema, name) {
-            Some(ResolvedType::User(type_def)) => Some(type_def.stored_name().to_string()),
+            Some(ResolvedType::User(type_def)) => Some(type_def.to_string()),
+            Some(ResolvedType::UserArray(element)) => {
+                return Ok(Some(ResolvedTypeName::Array(element.to_string())))
+            }
             _ => None,
         }),
         TypeResolution::Dropped => {
@@ -124,13 +130,13 @@ pub(crate) fn resolve_user_type(
             if let Some(schema) = schema {
                 if namespace_exists(conn, schema) && !has_schema_usage(conn, schema) {
                     return Err(ParseError::sqlstate(
-                        SQLSTATE_INSUFFICIENT_PRIVILEGE,
+                        ERRCODE_INSUFFICIENT_PRIVILEGE,
                         format!("permission denied for schema {schema}"),
                     ));
                 }
             }
             match resolve_type(conn, schema, name) {
-                Some(ResolvedType::User(type_def)) => Ok(Some(type_def.stored_name().to_string())),
+                Some(ResolvedType::User(type_def)) => Ok(Some(type_def.to_string())),
                 Some(_) => Ok(None),
                 None => Ok(missing_type_key(conn, schema, name)),
             }
@@ -139,7 +145,8 @@ pub(crate) fn resolve_user_type(
         TypeResolution::CastTarget { dimensions } => {
             cast_target_key(conn, schema, name, dimensions)
         }
-    }
+    }?;
+    Ok(key.map(ResolvedTypeName::Scalar))
 }
 
 /// The key of the user type that a cast to `schema.name` names, or None for a
@@ -161,10 +168,10 @@ fn cast_target_key(
         resolve_type(conn, schema, name)
     };
     match resolved {
-        Some(ResolvedType::User(type_def)) => Ok(Some(type_def.stored_name().to_string())),
-        Some(ResolvedType::BuiltIn(_) | ResolvedType::OnlyInPostgres(_)) => Ok(None),
+        Some(ResolvedType::User(type_def)) => Ok(Some(type_def.to_string())),
+        Some(ResolvedType::BuiltIn(_)) => Ok(None),
         Some(ResolvedType::RowOfRelation) => Err(unsupported_cast_target(&written_name)),
-        None if dimensions == 0 && array_element_type(conn, schema, name).is_some() => {
+        Some(ResolvedType::UserArray(_) | ResolvedType::RowArray) => {
             Err(unsupported_cast_target(&written_name))
         }
         None => {
@@ -187,33 +194,18 @@ pub(crate) fn is_array_of_array(
         return false;
     }
     match resolve_type(conn, schema, name) {
-        Some(ResolvedType::BuiltIn(_) | ResolvedType::OnlyInPostgres(_)) => name.starts_with('_'),
+        Some(ResolvedType::BuiltIn(row)) => super::array_element(row).is_some(),
         Some(ResolvedType::User(_) | ResolvedType::RowOfRelation) => false,
-        None => array_element_type(conn, schema, name).is_some(),
+        Some(ResolvedType::UserArray(_) | ResolvedType::RowArray) => true,
+        None => false,
     }
 }
 
 fn unsupported_cast_target(written_name: &str) -> ParseError {
     ParseError::sqlstate(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        ERRCODE_FEATURE_NOT_SUPPORTED,
         format!("casts of type {written_name} are not supported"),
     )
-}
-
-/// The user type or relation whose array type `schema.name` is.
-pub(crate) fn array_element_type(
-    conn: &Connection,
-    schema: Option<&str>,
-    name: &str,
-) -> Option<ResolvedType> {
-    // FIXME(pg-catalog): PostgreSQL names the array type of `x` `_x`, and keeps the name in pg_type.typarray. pg_type rows for user types and relations replace this.
-    let element = name.strip_prefix('_')?;
-    resolve_type(conn, schema, element).filter(|resolved| {
-        matches!(
-            resolved,
-            ResolvedType::User(_) | ResolvedType::RowOfRelation
-        )
-    })
 }
 
 /// The SQLSTATE and the message for `written_name`, a name that no type has.
@@ -224,15 +216,15 @@ pub(crate) fn missing_type(
 ) -> (&'static str, String) {
     match schema {
         Some(schema) if !namespace_exists(conn, schema) => (
-            SQLSTATE_INVALID_SCHEMA_NAME,
+            ERRCODE_INVALID_SCHEMA_NAME,
             format!("schema \"{schema}\" does not exist"),
         ),
         Some(schema) if !has_schema_usage(conn, schema) => (
-            SQLSTATE_INSUFFICIENT_PRIVILEGE,
+            ERRCODE_INSUFFICIENT_PRIVILEGE,
             format!("permission denied for schema {schema}"),
         ),
         _ => (
-            SQLSTATE_UNDEFINED_OBJECT,
+            ERRCODE_UNDEFINED_OBJECT,
             format!("type \"{written_name}\" does not exist"),
         ),
     }
@@ -255,7 +247,7 @@ fn created_type_key(
         Some(schema) => schema.to_string(),
         None => current_schema(conn).ok_or_else(|| {
             ParseError::sqlstate(
-                SQLSTATE_INVALID_SCHEMA_NAME,
+                ERRCODE_INVALID_SCHEMA_NAME,
                 "no schema has been selected to create in",
             )
         })?,
@@ -263,19 +255,19 @@ fn created_type_key(
     // FIXME(pg-namespace): pg_catalog and information_schema are refused by name. The privileges of their pg_namespace rows replace this.
     if matches!(schema_name.as_str(), "pg_catalog" | "information_schema") {
         return Err(ParseError::sqlstate(
-            SQLSTATE_INSUFFICIENT_PRIVILEGE,
+            ERRCODE_INSUFFICIENT_PRIVILEGE,
             format!("permission denied to create \"{schema_name}.{name}\""),
         ));
     }
     let namespace = conn.qualifier(&schema_name).ok_or_else(|| {
         ParseError::sqlstate(
-            SQLSTATE_INVALID_SCHEMA_NAME,
+            ERRCODE_INVALID_SCHEMA_NAME,
             format!("schema \"{schema_name}\" does not exist"),
         )
     })?;
     if namespace.database_id() != MAIN_DB_ID {
         return Err(ParseError::sqlstate(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            ERRCODE_FEATURE_NOT_SUPPORTED,
             format!("a type in schema \"{schema_name}\" is not supported"),
         ));
     }

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Replaces upstream/postgres.bki, upstream/system_functions.sql,
-# upstream/pin_oids.h and upstream/initdb.bki with those of a PostgreSQL
-# release and generates src/generated.rs from them again.
+# upstream/errcodes.txt, upstream/pin_oids.h and upstream/initdb.bki with
+# those of a PostgreSQL release and generates src/generated.rs and
+# src/errcodes.rs from them again. src/errcodes.rs also reads
+# raised-errcodes.txt, the conditions that Turso raises.
 #
 #   ./update.sh REL_18_4
 #
@@ -44,6 +46,7 @@ git -C "$work/postgres" sparse-checkout set --no-cone \
     /src/backend/catalog/genbki.pl \
     /src/backend/catalog/Catalog.pm \
     /src/backend/catalog/system_functions.sql \
+    /src/backend/utils/errcodes.txt \
     /src/include/access/transam.h \
     /src/include/mb/pg_wchar.h \
     /src/include/pg_config_manual.h
@@ -61,6 +64,7 @@ mkdir "$work/out"
 
 cp "$work/out/postgres.bki" "$catalog_dir/upstream/postgres.bki"
 cp "$work/postgres/src/backend/catalog/system_functions.sql" "$catalog_dir/upstream/system_functions.sql"
+cp "$work/postgres/src/backend/utils/errcodes.txt" "$catalog_dir/upstream/errcodes.txt"
 
 # The rule that says which objects are pinned names four oids. Their
 # #define lines are taken as they are: the oid ranges from transam.h, and
@@ -83,7 +87,8 @@ docker pull --quiet "$image" >/dev/null
 docker run --rm --interactive --user postgres "$image" bash -c '
     set -e
     initdb --pgdata=/tmp/data --username=postgres --auth=trust \
-        --encoding=UTF8 --locale=en_US.utf8 >/dev/null
+        --encoding=UTF8 --locale-provider=builtin --builtin-locale=C.UTF-8 \
+        --locale=C >/dev/null
     pg_ctl --pgdata=/tmp/data --options="-c autovacuum=off -c listen_addresses=" \
         --wait --silent start >/dev/null
     psql --no-psqlrc --quiet --username=postgres --dbname=postgres --file=-
@@ -98,4 +103,4 @@ image: $image_digest
 VERSION
 
 cargo run --quiet --manifest-path "$catalog_dir/generator/Cargo.toml"
-echo "the files of upstream/ and src/generated.rs are now those of $tag ($commit)"
+echo "the files of upstream/, src/generated.rs and src/errcodes.rs are now those of $tag ($commit)"

@@ -35,7 +35,11 @@ impl WalSession {
     /// with the same growing delays as a statement's busy timeout. Between attempts it returns
     /// to the caller, so an app on the same thread can finish the transaction that holds
     /// the lock. After `busy_timeout` it fails with `Busy`.
-    pub async fn begin<Ctx>(&mut self, coro: &Coro<Ctx>, busy_timeout: Duration) -> Result<()> {
+    pub(crate) async fn begin<Ctx>(
+        &mut self,
+        coro: &Coro<Ctx>,
+        busy_timeout: Duration,
+    ) -> Result<()> {
         assert!(!self.in_txn);
         let mut busy_wait = BusyWait::new(self.conn.get_pager().io.clone(), busy_timeout);
         loop {
@@ -53,7 +57,7 @@ impl WalSession {
         let info = self.conn.wal_insert_frame(frame_no, frame)?;
         Ok(info)
     }
-    pub fn read_at(&mut self, frame_no: u64, frame: &mut [u8]) -> Result<WalFrameInfo> {
+    pub(crate) fn read_at(&mut self, frame_no: u64, frame: &mut [u8]) -> Result<WalFrameInfo> {
         assert!(self.in_txn);
         let info = self.conn.wal_get_frame(frame_no, frame)?;
         Ok(info)
@@ -70,7 +74,7 @@ impl WalSession {
         result?;
         Ok(())
     }
-    pub fn in_txn(&self) -> bool {
+    pub(crate) fn in_txn(&self) -> bool {
         self.in_txn
     }
 }

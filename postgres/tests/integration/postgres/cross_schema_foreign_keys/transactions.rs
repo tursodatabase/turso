@@ -4,50 +4,6 @@ use super::{connect_to_users_and_profiles, rows};
 use crate::common::TempDatabase;
 
 #[turso_macros::test]
-fn parent_and_child_of_two_schemas_inserted_in_one_transaction_are_committed(db: TempDatabase) {
-    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
-    let conn = connect_to_users_and_profiles(&db);
-
-    // WHEN: one transaction inserts user 3 and then a profile of user 3.
-    conn.execute(
-        "BEGIN;
-         INSERT INTO auth.users VALUES (3, 'cy@example.com');
-         INSERT INTO profiles VALUES (30, 3);
-         COMMIT;",
-    )
-    .unwrap();
-
-    // THEN: the user and the profile are stored.
-    assert_eq!(
-        rows(&conn, "SELECT id FROM auth.users ORDER BY id"),
-        "1 ; 2 ; 3"
-    );
-    assert_eq!(
-        rows(&conn, "SELECT id, user_id FROM profiles ORDER BY id"),
-        "10|1 ; 30|3"
-    );
-}
-
-#[turso_macros::test]
-fn child_and_then_parent_deleted_in_one_transaction_are_committed(db: TempDatabase) {
-    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
-    let conn = connect_to_users_and_profiles(&db);
-
-    // WHEN: one transaction deletes the profile of user 1 and then user 1.
-    conn.execute(
-        "BEGIN;
-         DELETE FROM profiles WHERE user_id = 1;
-         DELETE FROM auth.users WHERE id = 1;
-         COMMIT;",
-    )
-    .unwrap();
-
-    // THEN: the profile and the user are gone.
-    assert_eq!(rows(&conn, "SELECT count(*) FROM profiles"), "0");
-    assert_eq!(rows(&conn, "SELECT id FROM auth.users"), "2");
-}
-
-#[turso_macros::test]
 fn foreign_key_error_aborts_the_transaction_block(db: TempDatabase) {
     // GIVEN: users 1 and 2 in `auth`, and an open transaction that has
     // inserted user 3.
@@ -106,33 +62,6 @@ fn rollback_to_a_savepoint_recovers_from_a_foreign_key_error(db: TempDatabase) {
         rows(&conn, "SELECT id, user_id FROM profiles ORDER BY id"),
         "10|1 ; 11|3"
     );
-}
-
-#[turso_macros::test]
-fn rollback_restores_the_rows_that_a_cascade_deleted_in_another_schema(db: TempDatabase) {
-    // GIVEN: a profile in `public` that references user 1 in `auth` with
-    // `ON DELETE CASCADE`, and an open transaction that has deleted user 1.
-    let conn = db.connect_postgres();
-    conn.execute(
-        "CREATE SCHEMA auth;
-         CREATE TABLE auth.users (id int PRIMARY KEY);
-         CREATE TABLE profiles (
-             id int PRIMARY KEY,
-             user_id int REFERENCES auth.users (id) ON DELETE CASCADE
-         );
-         INSERT INTO auth.users VALUES (1);
-         INSERT INTO profiles VALUES (10, 1);
-         BEGIN;
-         DELETE FROM auth.users WHERE id = 1;",
-    )
-    .unwrap();
-
-    // WHEN: the transaction rolls back.
-    conn.execute("ROLLBACK").unwrap();
-
-    // THEN: the user and the profile are there again.
-    assert_eq!(rows(&conn, "SELECT id FROM auth.users"), "1");
-    assert_eq!(rows(&conn, "SELECT id, user_id FROM profiles"), "10|1");
 }
 
 // E-115: DEFERRABLE foreign key

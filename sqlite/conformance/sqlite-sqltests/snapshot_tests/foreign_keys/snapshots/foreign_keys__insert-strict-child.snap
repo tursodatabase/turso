@@ -27,7 +27,7 @@ addr  opcode        p1  p2  p3  p4                             p5  comment
   10  Copy           3   5   0                                  0  r[5]=r[3]
   11  Affinity       5   1   0                                  0  r[5..6] = B
   12  Found          2  15   5                                  0  if found goto 15
-  13  Halt         787   0   0  FOREIGN KEY constraint failed   0
+  13  Halt         787   0   0  FOREIGN KEY constraint failed   0  ABORT
   14  Goto           0  15   0                                  0
   15  Close          2   0   0                                  0
   16  Goto           0  17   0                                  0

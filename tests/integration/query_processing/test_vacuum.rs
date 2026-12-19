@@ -544,6 +544,179 @@ fn populate_until_page_count(
     }
 }
 
+/// `BEGIN DEFERRED` starts no read transaction, so `VACUUM INTO` used to copy what the
+/// connection had cached from its last transaction and miss rows that another connection
+/// committed after that.
+#[turso_macros::test(mvcc, init_sql = "CREATE TABLE t (a INTEGER);")]
+fn test_vacuum_into_copies_rows_committed_by_another_connection(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn1 = tmp_db.connect_limbo();
+    conn1.execute("INSERT INTO t VALUES (1)")?;
+    // Reading warms the page cache of this connection.
+    let cached: Vec<(i64,)> = conn1.exec_rows("SELECT a FROM t");
+    assert_eq!(cached, vec![(1,)]);
+
+    let conn2 = tmp_db.connect_limbo();
+    conn2.execute("INSERT INTO t VALUES (2)")?;
+
+    let dest_dir = TempDir::new()?;
+    let dest_path = dest_dir.path().join("copy.db");
+    conn1.execute(format!("VACUUM INTO '{}'", dest_path.to_str().unwrap()))?;
+
+    let dest_db = TempDatabase::new_with_existent_with_opts(&dest_path, tmp_db.db_opts);
+    let dest_conn = dest_db.connect_limbo();
+    assert_eq!(run_integrity_check(&dest_conn), "ok");
+    let copied: Vec<(i64,)> = dest_conn.exec_rows("SELECT a FROM t ORDER BY a");
+    assert_eq!(copied, vec![(1,), (2,)]);
+    Ok(())
+}
+
+/// A schema change that another connection committed made the first run of `VACUUM INTO`
+/// fail with "output file already exists", and left a file behind.
+#[turso_macros::test(mvcc, init_sql = "CREATE TABLE t (a INTEGER);")]
+fn test_vacuum_into_copies_table_created_by_another_connection(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn1 = tmp_db.connect_limbo();
+    conn1.execute("INSERT INTO t VALUES (1)")?;
+    let cached: Vec<(i64,)> = conn1.exec_rows("SELECT a FROM t");
+    assert_eq!(cached, vec![(1,)]);
+
+    let conn2 = tmp_db.connect_limbo();
+    conn2.execute("CREATE TABLE u (b INTEGER)")?;
+    conn2.execute("INSERT INTO u VALUES (7)")?;
+
+    let dest_dir = TempDir::new()?;
+    let dest_path = dest_dir.path().join("copy.db");
+    conn1.execute(format!("VACUUM INTO '{}'", dest_path.to_str().unwrap()))?;
+
+    let dest_db = TempDatabase::new_with_existent_with_opts(&dest_path, tmp_db.db_opts);
+    let dest_conn = dest_db.connect_limbo();
+    assert_eq!(run_integrity_check(&dest_conn), "ok");
+    let u_rows: Vec<(i64,)> = dest_conn.exec_rows("SELECT b FROM u");
+    assert_eq!(u_rows, vec![(7,)]);
+    let t_rows: Vec<(i64,)> = dest_conn.exec_rows("SELECT a FROM t");
+    assert_eq!(t_rows, vec![(1,)]);
+    Ok(())
+}
+
+#[test]
+fn test_vacuum_into_copies_one_snapshot_wal() {
+    check_vacuum_into_copies_one_snapshot("wal", false);
+}
+
+#[test]
+fn test_vacuum_into_copies_one_snapshot_wal_attached() {
+    check_vacuum_into_copies_one_snapshot("wal", true);
+}
+
+#[test]
+fn test_vacuum_into_copies_one_snapshot_mvcc() {
+    check_vacuum_into_copies_one_snapshot("mvcc", false);
+}
+
+#[test]
+fn test_vacuum_into_copies_one_snapshot_mvcc_attached() {
+    check_vacuum_into_copies_one_snapshot("mvcc", true);
+}
+
+/// Runs `VACUUM INTO` again and again. Each run commits from another connection one VM
+/// step later than the run before, until the commit comes after the end of the copy.
+fn check_vacuum_into_copies_one_snapshot(journal_mode: &str, attached: bool) {
+    let mut step = 1;
+    while let Some(copy) = vacuum_into_with_commit_at_step(journal_mode, attached, step) {
+        assert!(
+            copy == [2, 2, 2] || copy == [3, 3, 3],
+            "commit at step {step}: [rows, total, user_version] of the copy is {copy:?}"
+        );
+        step += 1;
+    }
+    assert!(step > 10, "the commit must land inside VACUUM INTO");
+}
+
+/// Commits from another connection when `VACUUM INTO` is at VM step `step`. The commit
+/// changes the row count of `t`, `meta.total` and `user_version` from 2 to 3. Returns the
+/// three values in the copy, or `None` if `VACUUM INTO` has fewer steps.
+fn vacuum_into_with_commit_at_step(
+    journal_mode: &str,
+    attached: bool,
+    step: usize,
+) -> Option<[i64; 3]> {
+    let dir = TempDir::new().unwrap();
+    let opts = DatabaseOpts::new().with_attach(true);
+    let set_journal_mode = format!("PRAGMA journal_mode = '{journal_mode}'");
+
+    let source_path = dir.path().join("source.db");
+    let source_db = TempDatabase::new_with_existent_with_opts(&source_path, opts);
+    let writer = source_db.connect_limbo();
+    let _: Vec<(String,)> = writer.exec_rows(&set_journal_mode);
+    for sql in [
+        "CREATE TABLE t (a INTEGER)",
+        "CREATE TABLE meta (total INTEGER)",
+        "INSERT INTO t VALUES (1), (2)",
+        "INSERT INTO meta VALUES (2)",
+        "PRAGMA user_version = 2",
+    ] {
+        writer.execute(sql).unwrap();
+    }
+
+    let main_db = TempDatabase::new_with_existent_with_opts(&dir.path().join("main.db"), opts);
+    let (conn, schema) = if attached {
+        let conn = main_db.connect_limbo();
+        let _: Vec<(String,)> = conn.exec_rows(&set_journal_mode);
+        conn.execute(format!("ATTACH '{}' AS aux", source_path.display()))
+            .unwrap();
+        (conn, "aux")
+    } else {
+        (source_db.connect_limbo(), "main")
+    };
+    // Reading t, but not meta, leaves only the page of t in the cache of this connection.
+    let rows: Vec<(i64,)> = conn.exec_rows(&format!("SELECT a FROM {schema}.t"));
+    assert_eq!(rows.len(), 2);
+
+    let steps = Arc::new(AtomicUsize::new(0));
+    let steps_in_handler = steps.clone();
+    conn.set_progress_handler(
+        1,
+        Some(Box::new(move || {
+            if steps_in_handler.fetch_add(1, StdOrdering::SeqCst) + 1 == step {
+                for sql in [
+                    "BEGIN",
+                    "INSERT INTO t VALUES (3)",
+                    "UPDATE meta SET total = 3",
+                    "PRAGMA user_version = 3",
+                    "COMMIT",
+                ] {
+                    writer.execute(sql).unwrap();
+                }
+            }
+            false
+        })),
+    );
+    let dest_path = dir.path().join("copy.db");
+    conn.execute(format!("VACUUM {schema} INTO '{}'", dest_path.display()))
+        .unwrap();
+    conn.set_progress_handler(0, None);
+    if steps.load(StdOrdering::SeqCst) < step {
+        return None;
+    }
+
+    let dest_db = TempDatabase::new_with_existent_with_opts(&dest_path, opts);
+    let dest_conn = dest_db.connect_limbo();
+    Some(
+        [
+            "SELECT count(*) FROM t",
+            "SELECT total FROM meta",
+            "PRAGMA user_version",
+        ]
+        .map(|sql| {
+            let rows: Vec<(i64,)> = dest_conn.exec_rows(sql);
+            rows[0].0
+        }),
+    )
+}
+
 #[turso_macros::test(mvcc, init_sql = "CREATE TABLE t (a INTEGER, b TEXT, c BLOB);")]
 fn test_vacuum_into_basic(tmp_db: TempDatabase) -> anyhow::Result<()> {
     let _ = env_logger::try_init();

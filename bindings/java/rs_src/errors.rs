@@ -46,70 +46,70 @@ impl From<jni::errors::Error> for TursoError {
     }
 }
 
-pub type Result<T> = std::result::Result<T, TursoError>;
+pub(crate) type Result<T> = std::result::Result<T, TursoError>;
 
-pub const SQLITE_OK: i32 = 0; // Successful result
-pub const SQLITE_ERROR: i32 = 1; // Generic error
+pub(crate) const SQLITE_OK: i32 = 0; // Successful result
+pub(crate) const SQLITE_ERROR: i32 = 1; // Generic error
 #[allow(dead_code)]
-pub const SQLITE_INTERNAL: i32 = 2; // Internal logic error in SQLite
+const SQLITE_INTERNAL: i32 = 2; // Internal logic error in SQLite
 #[allow(dead_code)]
-pub const SQLITE_PERM: i32 = 3; // Access permission denied
+const SQLITE_PERM: i32 = 3; // Access permission denied
 #[allow(dead_code)]
-pub const SQLITE_ABORT: i32 = 4; // Callback routine requested an abort
+const SQLITE_ABORT: i32 = 4; // Callback routine requested an abort
 #[allow(dead_code)]
-pub const SQLITE_BUSY: i32 = 5; // The database file is locked
+const SQLITE_BUSY: i32 = 5; // The database file is locked
 #[allow(dead_code)]
-pub const SQLITE_LOCKED: i32 = 6; // A table in the database is locked
+const SQLITE_LOCKED: i32 = 6; // A table in the database is locked
 #[allow(dead_code)]
-pub const SQLITE_NOMEM: i32 = 7; // A malloc() failed
+const SQLITE_NOMEM: i32 = 7; // A malloc() failed
 #[allow(dead_code)]
-pub const SQLITE_READONLY: i32 = 8; // Attempt to write a readonly database
+const SQLITE_READONLY: i32 = 8; // Attempt to write a readonly database
 #[allow(dead_code)]
-pub const SQLITE_INTERRUPT: i32 = 9; // Operation terminated by sqlite3_interrupt()
+const SQLITE_INTERRUPT: i32 = 9; // Operation terminated by sqlite3_interrupt()
 #[allow(dead_code)]
-pub const SQLITE_IOERR: i32 = 10; // Some kind of disk I/O error occurred
+const SQLITE_IOERR: i32 = 10; // Some kind of disk I/O error occurred
 #[allow(dead_code)]
-pub const SQLITE_CORRUPT: i32 = 11; // The database disk image is malformed
+const SQLITE_CORRUPT: i32 = 11; // The database disk image is malformed
 #[allow(dead_code)]
-pub const SQLITE_NOTFOUND: i32 = 12; // Unknown opcode in sqlite3_file_control()
+const SQLITE_NOTFOUND: i32 = 12; // Unknown opcode in sqlite3_file_control()
 #[allow(dead_code)]
-pub const SQLITE_FULL: i32 = 13; // Insertion failed because database is full
+const SQLITE_FULL: i32 = 13; // Insertion failed because database is full
 #[allow(dead_code)]
-pub const SQLITE_CANTOPEN: i32 = 14; // Unable to open the database file
+const SQLITE_CANTOPEN: i32 = 14; // Unable to open the database file
 #[allow(dead_code)]
-pub const SQLITE_PROTOCOL: i32 = 15; // Database lock protocol error
+const SQLITE_PROTOCOL: i32 = 15; // Database lock protocol error
 #[allow(dead_code)]
-pub const SQLITE_EMPTY: i32 = 16; // Internal use only
+const SQLITE_EMPTY: i32 = 16; // Internal use only
 #[allow(dead_code)]
-pub const SQLITE_SCHEMA: i32 = 17; // The database schema changed
+const SQLITE_SCHEMA: i32 = 17; // The database schema changed
 #[allow(dead_code)]
-pub const SQLITE_TOOBIG: i32 = 18; // String or BLOB exceeds size limit
+const SQLITE_TOOBIG: i32 = 18; // String or BLOB exceeds size limit
 #[allow(dead_code)]
-pub const SQLITE_CONSTRAINT: i32 = 19; // Abort due to constraint violation
+const SQLITE_CONSTRAINT: i32 = 19; // Abort due to constraint violation
 #[allow(dead_code)]
-pub const SQLITE_MISMATCH: i32 = 20; // Data type mismatch
+const SQLITE_MISMATCH: i32 = 20; // Data type mismatch
 #[allow(dead_code)]
-pub const SQLITE_MISUSE: i32 = 21; // Library used incorrectly
+pub(crate) const SQLITE_MISUSE: i32 = 21; // Library used incorrectly
 #[allow(dead_code)]
-pub const SQLITE_NOLFS: i32 = 22; // Uses OS features not supported on host
+const SQLITE_NOLFS: i32 = 22; // Uses OS features not supported on host
 #[allow(dead_code)]
-pub const SQLITE_AUTH: i32 = 23; // Authorization denied
+const SQLITE_AUTH: i32 = 23; // Authorization denied
 #[allow(dead_code)]
-pub const SQLITE_ROW: i32 = 100; // sqlite3_step() has another row ready
+const SQLITE_ROW: i32 = 100; // sqlite3_step() has another row ready
 #[allow(dead_code)]
-pub const SQLITE_DONE: i32 = 101; // sqlite3_step() has finished executing
+const SQLITE_DONE: i32 = 101; // sqlite3_step() has finished executing
 
 #[allow(dead_code)]
-pub const SQLITE_INTEGER: i32 = 1;
+const SQLITE_INTEGER: i32 = 1;
 #[allow(dead_code)]
-pub const SQLITE_FLOAT: i32 = 2;
+const SQLITE_FLOAT: i32 = 2;
 #[allow(dead_code)]
-pub const SQLITE_TEXT: i32 = 3;
+const SQLITE_TEXT: i32 = 3;
 #[allow(dead_code)]
-pub const SQLITE_BLOB: i32 = 4;
+const SQLITE_BLOB: i32 = 4;
 #[allow(dead_code)]
-pub const SQLITE_NULL: i32 = 5;
+const SQLITE_NULL: i32 = 5;
 
-pub const TURSO_FAILED_TO_PARSE_BYTE_ARRAY: i32 = 1100;
-pub const TURSO_FAILED_TO_PREPARE_STATEMENT: i32 = 1200;
-pub const TURSO_ETC: i32 = 9999;
+pub(crate) const TURSO_FAILED_TO_PARSE_BYTE_ARRAY: i32 = 1100;
+pub(crate) const TURSO_FAILED_TO_PREPARE_STATEMENT: i32 = 1200;
+pub(crate) const TURSO_ETC: i32 = 9999;
