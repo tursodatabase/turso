@@ -487,8 +487,9 @@ fn write_source<C: Capabilities>(
             // unique key holds, can conflict with a row that a later row of
             // the view changes back.
             let keys = generator.schema().candidate_keys(table);
-            let shows_key = table.primary_key_columns().len() == 1
-                && mapped.iter().any(|(_, column)| column.primary_key);
+            let shows_key = table
+                .single_primary_key()
+                .is_some_and(|key| mapped.iter().any(|(_, column)| column.name == key.name));
             let settable: Vec<(usize, &ColumnDef)> = mapped
                 .iter()
                 .copied()
