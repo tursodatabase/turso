@@ -1,0 +1,28 @@
+@database :memory:
+
+test add-column-keeps-inline-unique-constraint-name {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, a CONSTRAINT "My U" UNIQUE ON CONFLICT IGNORE);
+    ALTER TABLE t ADD COLUMN q;
+    SELECT sql FROM sqlite_schema WHERE name = 't';
+}
+expect {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, a CONSTRAINT "My U" UNIQUE ON CONFLICT IGNORE, q)
+}
+
+test drop-column-keeps-inline-unique-constraint-name {
+    CREATE TABLE t (a CONSTRAINT "My U" UNIQUE, b, c);
+    ALTER TABLE t DROP COLUMN c;
+    SELECT sql FROM sqlite_schema WHERE name = 't';
+}
+expect {
+    CREATE TABLE t (a CONSTRAINT "My U" UNIQUE, b)
+}
+
+test add-column-quotes-inline-unique-constraint-name {
+    CREATE TABLE t (a CONSTRAINT "odd""name" UNIQUE);
+    ALTER TABLE t ADD COLUMN b;
+    SELECT sql FROM sqlite_schema WHERE name = 't';
+}
+expect {
+    CREATE TABLE t (a CONSTRAINT "odd""name" UNIQUE, b)
+}
