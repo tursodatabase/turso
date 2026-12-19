@@ -1328,7 +1328,9 @@ pub struct ProgramState {
     ///
     /// capture_data_changes has type `Option<CaptureDataChangesInfo>` (off mode is None)
     /// so, for pending_cdc_info we wrap it in one more Option<...> layer to represent if mode changed during program execution
-    pending_cdc_info: Option<Option<CaptureDataChangesInfo>>,
+    ///
+    /// Boxed because only the statement of a CDC pragma sets it.
+    pending_cdc_info: Option<Box<Option<CaptureDataChangesInfo>>>,
     /// Cached subprogram Statements keyed by the PC of the Program instruction.
     /// Avoids re-allocating ProgramState on each trigger/FK-action fire.
     /// None until the first subprogram runs, because most programs have
@@ -3499,7 +3501,7 @@ impl Program {
         execute::index_method_on_transaction_committed_all(state, connection);
         // Apply deferred CDC state and reset CDC txn ID after successful commit
         if let Some(cdc_info) = state.pending_cdc_info.take() {
-            connection.set_capture_data_changes_info(cdc_info);
+            connection.set_capture_data_changes_info(*cdc_info);
         }
         connection.set_cdc_transaction_id(-1);
         Ok(IOResult::Done(()))
