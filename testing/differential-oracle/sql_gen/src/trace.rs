@@ -107,22 +107,22 @@ pub enum TreeMode {
 
 /// A path of origins representing nesting.
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Default)]
-pub struct OriginPath(pub Vec<Origin>);
+pub struct OriginPath(pub(crate) Vec<Origin>);
 
 impl OriginPath {
     pub fn new() -> Self {
         Self(vec![Origin::Root])
     }
 
-    pub fn push(&mut self, origin: Origin) {
+    pub(crate) fn push(&mut self, origin: Origin) {
         self.0.push(origin);
     }
 
-    pub fn pop(&mut self) -> Option<Origin> {
+    pub(crate) fn pop(&mut self) -> Option<Origin> {
         if self.0.len() > 1 { self.0.pop() } else { None }
     }
 
-    pub fn current(&self) -> Origin {
+    pub(crate) fn current(&self) -> Origin {
         *self.0.last().unwrap_or(&Origin::Root)
     }
 }
@@ -149,12 +149,12 @@ impl fmt::Display for OriginPath {
 #[derive(Clone, Debug, Default)]
 pub struct Coverage {
     /// Total counts by statement kind.
-    pub stmt_counts: HashMap<StmtKind, usize>,
+    stmt_counts: HashMap<StmtKind, usize>,
 
     /// Hierarchical: origin path -> expr kind -> count.
     /// Paths are inserted (with empty maps) on scope entry, so even scopes
     /// that generate no expressions are tracked.
-    pub by_origin: HashMap<OriginPath, HashMap<ExprKind, usize>>,
+    pub(crate) by_origin: HashMap<OriginPath, HashMap<ExprKind, usize>>,
 }
 
 impl Coverage {
@@ -163,14 +163,14 @@ impl Coverage {
     }
 
     /// Record that a scope was entered at the given origin path.
-    pub fn record_scope(&mut self, path: &OriginPath) {
+    pub(crate) fn record_scope(&mut self, path: &OriginPath) {
         if !self.by_origin.contains_key(path) {
             self.by_origin.insert(path.clone(), HashMap::default());
         }
     }
 
     /// Record an expression at the given origin path.
-    pub fn record_expr(&mut self, path: &OriginPath, kind: ExprKind) {
+    pub(crate) fn record_expr(&mut self, path: &OriginPath, kind: ExprKind) {
         // Fast path: the scope was already registered by record_scope, so
         // get_mut succeeds without cloning the path key.
         if let Some(counts) = self.by_origin.get_mut(path) {
@@ -182,12 +182,12 @@ impl Coverage {
     }
 
     /// Record a statement.
-    pub fn record_stmt(&mut self, kind: StmtKind) {
+    pub(crate) fn record_stmt(&mut self, kind: StmtKind) {
         *self.stmt_counts.entry(kind).or_default() += 1;
     }
 
     /// Compute expression counts aggregated across all origin paths.
-    pub fn expr_counts(&self) -> HashMap<ExprKind, usize> {
+    fn expr_counts(&self) -> HashMap<ExprKind, usize> {
         let mut counts = HashMap::new();
         for path_counts in self.by_origin.values() {
             for (kind, count) in path_counts {
@@ -198,12 +198,12 @@ impl Coverage {
     }
 
     /// Get total expression count.
-    pub fn total_exprs(&self) -> usize {
+    pub(crate) fn total_exprs(&self) -> usize {
         self.by_origin.values().flat_map(|m| m.values()).sum()
     }
 
     /// Get total statement count.
-    pub fn total_stmts(&self) -> usize {
+    pub(crate) fn total_stmts(&self) -> usize {
         self.stmt_counts.values().sum()
     }
 
@@ -381,28 +381,28 @@ pub struct CoverageReport<'a> {
 }
 
 impl CoverageReport<'_> {
-    pub fn total_exprs(&self) -> usize {
+    fn total_exprs(&self) -> usize {
         self.coverage.total_exprs()
     }
 
-    pub fn total_stmts(&self) -> usize {
+    fn total_stmts(&self) -> usize {
         self.coverage.total_stmts()
     }
 
-    pub fn expr_variants_hit(&self) -> usize {
+    fn expr_variants_hit(&self) -> usize {
         let counts = self.coverage.expr_counts();
         ExprKind::iter()
             .filter(|k| counts.get(k).is_some_and(|c| *c > 0))
             .count()
     }
 
-    pub fn stmt_variants_hit(&self) -> usize {
+    fn stmt_variants_hit(&self) -> usize {
         StmtKind::iter()
             .filter(|k| self.coverage.stmt_counts.get(k).is_some_and(|c| *c > 0))
             .count()
     }
 
-    pub fn origin_variants_hit(&self) -> usize {
+    fn origin_variants_hit(&self) -> usize {
         self.coverage
             .by_origin
             .keys()
@@ -411,7 +411,7 @@ impl CoverageReport<'_> {
             .len()
     }
 
-    pub fn expr_coverage_pct(&self) -> f64 {
+    fn expr_coverage_pct(&self) -> f64 {
         let total = ExprKind::iter().count();
         if total == 0 {
             return 0.0;
@@ -419,7 +419,7 @@ impl CoverageReport<'_> {
         (self.expr_variants_hit() as f64 / total as f64) * 100.0
     }
 
-    pub fn stmt_coverage_pct(&self) -> f64 {
+    fn stmt_coverage_pct(&self) -> f64 {
         let total = StmtKind::iter().count();
         if total == 0 {
             return 0.0;
@@ -427,7 +427,7 @@ impl CoverageReport<'_> {
         (self.stmt_variants_hit() as f64 / total as f64) * 100.0
     }
 
-    pub fn origin_coverage_pct(&self) -> f64 {
+    fn origin_coverage_pct(&self) -> f64 {
         let total = Origin::iter().count();
         if total == 0 {
             return 0.0;
@@ -435,14 +435,14 @@ impl CoverageReport<'_> {
         (self.origin_variants_hit() as f64 / total as f64) * 100.0
     }
 
-    pub fn missing_expr_kinds(&self) -> Vec<ExprKind> {
+    fn missing_expr_kinds(&self) -> Vec<ExprKind> {
         let counts = self.coverage.expr_counts();
         ExprKind::iter()
             .filter(|k| counts.get(k).is_none_or(|c| *c == 0))
             .collect()
     }
 
-    pub fn missing_stmt_kinds(&self) -> Vec<StmtKind> {
+    fn missing_stmt_kinds(&self) -> Vec<StmtKind> {
         StmtKind::iter()
             .filter(|k| self.coverage.stmt_counts.get(k).is_none_or(|c| *c == 0))
             .collect()

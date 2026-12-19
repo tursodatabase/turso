@@ -571,7 +571,7 @@ fn build_blob_program(
     b.preassign_label_to_next_insn(l_done);
     b.emit_insn(Insn::Goto { target_pc: l_end });
     b.preassign_label_to_next_insn(l_notfound);
-    b.emit_halt_err(1, format!("no such rowid: {rowid}"));
+    b.emit_halt_err(1, compact_str::format_compact!("no such rowid: {rowid}"));
     b.preassign_label_to_next_insn(l_end);
 
     conn.with_schema_mut(|schema| b.epilogue(schema))?;

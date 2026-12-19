@@ -22,15 +22,15 @@ fn delete_temp_dirs() {
     TEMP_DIRS.lock().unwrap().clear();
 }
 
-pub struct TempDatabase {
-    pub path: PathBuf,
+pub(crate) struct TempDatabase {
+    pub(crate) path: PathBuf,
     #[allow(dead_code)]
-    pub io: Arc<dyn IO + Send>,
-    pub db: Arc<Database>,
+    pub(crate) io: Arc<dyn IO + Send>,
+    pub(crate) db: Arc<Database>,
 }
 
 #[derive(Debug, Default, Clone)]
-pub struct TempDatabaseBuilder {
+pub(crate) struct TempDatabaseBuilder {
     db_name: Option<String>,
     opts: Option<turso_core::DatabaseOpts>,
     init_sql: Option<String>,
@@ -106,7 +106,7 @@ impl IO for TestIo {
 }
 
 impl TempDatabaseBuilder {
-    pub const fn new() -> Self {
+    const fn new() -> Self {
         Self {
             db_name: None,
             opts: None,
@@ -115,34 +115,34 @@ impl TempDatabaseBuilder {
         }
     }
 
-    pub fn with_db_name(mut self, db_name: impl AsRef<str>) -> Self {
+    pub(crate) fn with_db_name(mut self, db_name: impl AsRef<str>) -> Self {
         self.db_name = Some(db_name.as_ref().to_string());
         self
     }
 
-    pub fn with_opts(mut self, opts: turso_core::DatabaseOpts) -> Self {
+    pub(crate) fn with_opts(mut self, opts: turso_core::DatabaseOpts) -> Self {
         self.opts = Some(opts);
         self
     }
 
     #[allow(dead_code)]
-    pub fn with_init_sql(mut self, init_sql: impl AsRef<str>) -> Self {
+    fn with_init_sql(mut self, init_sql: impl AsRef<str>) -> Self {
         self.init_sql = Some(init_sql.as_ref().to_string());
         self
     }
 
     #[allow(dead_code)]
-    pub fn with_mvcc(self, _enable: bool) -> Self {
+    pub(crate) fn with_mvcc(self, _enable: bool) -> Self {
         self
     }
 
     #[allow(dead_code)]
-    pub fn with_views(mut self, enable: bool) -> Self {
+    pub(crate) fn with_views(mut self, enable: bool) -> Self {
         self.enable_views = enable;
         self
     }
 
-    pub fn build(self) -> TempDatabase {
+    pub(crate) fn build(self) -> TempDatabase {
         let mut opts = self
             .opts
             .unwrap_or_else(|| turso_core::DatabaseOpts::new().with_encryption(true));
@@ -188,23 +188,23 @@ impl TempDatabaseBuilder {
 
 #[allow(clippy::arc_with_non_send_sync)]
 impl TempDatabase {
-    pub const fn builder() -> TempDatabaseBuilder {
+    pub(crate) const fn builder() -> TempDatabaseBuilder {
         TempDatabaseBuilder::new()
     }
 
-    pub fn connect_limbo(&self) -> Arc<turso_core::Connection> {
+    pub(crate) fn connect_limbo(&self) -> Arc<turso_core::Connection> {
         self.db
             .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap()
     }
 
-    pub fn connect_postgres(&self) -> Connection {
+    pub(crate) fn connect_postgres(&self) -> Connection {
         Connection::connect(&self.db).unwrap()
     }
 
     /// Closes the database and opens the same file again.
     #[allow(dead_code)]
-    pub fn reopen(self) -> TempDatabase {
+    pub(crate) fn reopen(self) -> TempDatabase {
         let TempDatabase { path, io, db } = self;
         assert_eq!(
             Arc::strong_count(&db),

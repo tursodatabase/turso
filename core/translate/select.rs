@@ -41,10 +41,11 @@ use crate::vdbe::builder::ProgramBuilderOpts;
 use crate::vdbe::insn::Insn;
 use crate::HashSet;
 use crate::{vdbe::builder::ProgramBuilder, Result};
+use compact_str::CompactString;
 use std::borrow::Cow;
 
 #[turso_macros::trace_stack]
-pub fn translate_select(
+pub(super) fn translate_select(
     select: ast::Select,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
@@ -235,7 +236,7 @@ pub(super) fn assign_insert_source(
 
 /// Optimize and emit bytecode for an already-prepared select plan.
 #[turso_macros::trace_stack]
-pub fn emit_select_plan(
+pub(super) fn emit_select_plan(
     mut plan: Plan,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
@@ -337,7 +338,7 @@ fn select_plan_first_virtual_table_name(select_plan: &SelectPlan) -> Option<Stri
 
 /// Plans `select` and the subqueries in it, for a query that no other query
 /// contains.
-pub fn prepare_select_plan(
+pub(crate) fn prepare_select_plan(
     select: ast::Select,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
@@ -1615,7 +1616,7 @@ fn bind_result_columns(
             ResultColumn::Expr(mut expr, maybe_alias) => {
                 // Take the name before binding replaces the identifier.
                 let written_name =
-                    column_reference_name(&expr).map(|name| name.as_str().to_string());
+                    column_reference_name(&expr).map(|name| CompactString::from(name.as_str()));
                 let scan_before = scope.query.and_then(|query| query.set_returning_scan.get());
                 // Hide the scan that core adds for a set-returning call from name lookup.
                 let hidden_tables: Vec<ast::TableInternalId> = scope
@@ -1657,13 +1658,13 @@ fn bind_result_columns(
                     first_aggregate_without_over_clause(&expr, resolver)?.is_some();
                 let (alias, implicit_column_name, written_name) = match maybe_alias {
                     Some(ast::As::As(name)) | Some(ast::As::Elided(name)) => {
-                        (Some(name.into_string()), None, None)
+                        (Some(name.into_compact_string()), None, None)
                     }
                     Some(ast::As::ImplicitColumnName(name)) => {
-                        (None, Some(name.into_string()), written_name)
+                        (None, Some(name.into_compact_string()), written_name)
                     }
                     Some(ast::As::ReplacedColumnName(name)) => {
-                        (None, None, Some(name.into_string()))
+                        (None, None, Some(name.into_compact_string()))
                     }
                     None => {
                         // A dialect can name a column without a name after a
@@ -1674,7 +1675,8 @@ fn bind_result_columns(
                                 &expr,
                                 &query.subqueries.borrow(),
                                 resolver,
-                            ),
+                            )
+                            .map(CompactString::from),
                             _ => None,
                         };
                         (alias, None, written_name)
@@ -1943,7 +1945,7 @@ fn bind_values(
         result_columns.push(ResultSetColumn {
             // these result_columns work as placeholders for the values, so the expr doesn't matter
             expr: ast::Expr::Literal(ast::Literal::Numeric(i.to_string())),
-            alias: Some(default_column_name(i)),
+            alias: Some(default_column_name(i).into()),
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
@@ -2030,7 +2032,7 @@ fn bind_values(
 /// Records the type of each column of a VALUES list in its result column,
 /// which holds only a placeholder. A step that casts the rows afterwards
 /// calls it again.
-pub(crate) fn set_values_types(plan: &mut SelectPlan, resolver: &Resolver) {
+pub(super) fn set_values_types(plan: &mut SelectPlan, resolver: &Resolver) {
     if crate::translate::plan::result_value_types(&plan.result_columns).is_some() {
         return;
     }
@@ -2049,7 +2051,7 @@ pub(crate) fn set_values_types(plan: &mut SelectPlan, resolver: &Resolver) {
     }
 }
 
-pub(crate) fn first_aggregate_without_over_clause<'a>(
+pub(super) fn first_aggregate_without_over_clause<'a>(
     expr: &'a ast::Expr,
     resolver: &Resolver,
 ) -> Result<Option<&'a str>> {
@@ -2064,7 +2066,7 @@ pub(crate) fn first_aggregate_without_over_clause<'a>(
 }
 
 /// The function name when `expr` itself is an aggregate call without an OVER clause.
-pub(crate) fn aggregate_call_name<'a>(expr: &'a ast::Expr, resolver: &Resolver) -> Option<&'a str> {
+pub(super) fn aggregate_call_name<'a>(expr: &'a ast::Expr, resolver: &Resolver) -> Option<&'a str> {
     let (name, args_count, filter_over, within_group) = match expr {
         ast::Expr::FunctionCall {
             name,
@@ -2232,7 +2234,7 @@ fn complete_copy_of_result_column(
 
 /// Whether an ORDER BY or DISTINCT ON term is only a name, so that it names a
 /// result alias before a column. See [ResultAliases] for COLLATE.
-pub(crate) fn sort_term_is_name(expr: &ast::Expr, resolver: &Resolver) -> bool {
+pub(super) fn sort_term_is_name(expr: &ast::Expr, resolver: &Resolver) -> bool {
     let dialect = &resolver.catalog.dialect;
     match dialect.clause_scope(ClauseKind::OrderBy).result_aliases {
         ResultAliases::WholeTerm => bare_name(expr).is_some(),
@@ -2244,19 +2246,19 @@ pub(crate) fn sort_term_is_name(expr: &ast::Expr, resolver: &Resolver) -> bool {
 
 /// The names that a term of a clause can read besides the FROM clause, as
 /// [BindScope] fields.
-pub(crate) struct ClauseNames<'a> {
+pub(super) struct ClauseNames<'a> {
     /// The result columns whose aliases the term can name.
-    pub aliases: &'a [ResultSetColumn],
+    pub(super) aliases: &'a [ResultSetColumn],
     /// A term that names an alias is the result column itself, not a copy.
     /// See [ResultAliases::WholeTerm].
     alias_is_result_column: bool,
     /// The term cannot name the enclosing queries.
-    pub hides_enclosing_queries: bool,
+    pub(super) hides_enclosing_queries: bool,
 }
 
 /// Returns the names that a term of `clause` can read besides the FROM
 /// clause. `is_name` is true when the term is only a name.
-pub(crate) fn clause_visibility<'a>(
+pub(super) fn clause_visibility<'a>(
     resolver: &Resolver,
     clause: ClauseKind,
     is_name: bool,
@@ -2318,7 +2320,7 @@ fn debug_assert_bound(
 }
 
 /// Asserts that `exprs` have no name or subquery left to bind.
-pub(crate) fn debug_assert_exprs_bound<'a>(exprs: impl Iterator<Item = &'a ast::Expr>) {
+pub(super) fn debug_assert_exprs_bound<'a>(exprs: impl Iterator<Item = &'a ast::Expr>) {
     if !cfg!(debug_assertions) {
         return;
     }
@@ -2506,7 +2508,7 @@ fn check_sort_name_is_one_output_column(
     Ok(())
 }
 
-pub(crate) fn bare_name(expr: &ast::Expr) -> Option<&ast::Name> {
+pub(super) fn bare_name(expr: &ast::Expr) -> Option<&ast::Name> {
     match expr {
         ast::Expr::Id(name) => Some(name),
         ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => bare_name(&exprs[0]),
@@ -2718,7 +2720,7 @@ fn resolve_compound_order_by(
         .map(Some)
 }
 
-pub(crate) fn resolve_recursive_cte_queue_order(
+pub(super) fn resolve_recursive_cte_queue_order(
     order_by: &[ast::SortedColumn],
     initial_query: &Plan,
     recursive_query: &Plan,
@@ -2948,7 +2950,7 @@ fn estimate_num_labels_for_simple_select(select: &SelectPlan) -> usize {
     init_halt_labels + table_labels + group_by_labels + order_by_labels + condition_labels
 }
 
-pub fn emit_simple_count(
+pub(super) fn emit_simple_count(
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx,
     plan: &SelectPlan,

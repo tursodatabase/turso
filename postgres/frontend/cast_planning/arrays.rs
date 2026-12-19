@@ -294,7 +294,7 @@ pub(super) fn array_type_of_name(name: &str) -> Option<CastType> {
 
 /// The type modifier that a cast to an array applies to each element, and
 /// whether the cast is explicit.
-pub(super) type ElementModifier = (i64, bool);
+type ElementModifier = (i64, bool);
 
 /// `array` cast element by element, as `ArrayCoerceExpr` does.
 pub(crate) fn convert_array(

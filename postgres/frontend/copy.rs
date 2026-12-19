@@ -143,7 +143,7 @@ fn not_a_plain_table() -> LimboError {
 type CopyRow = Vec<Option<String>>;
 
 /// Parse COPY text format data into rows of column values.
-pub fn parse_copy_text_format(
+pub(crate) fn parse_copy_text_format(
     data: &str,
     delimiter: char,
     null_string: &str,

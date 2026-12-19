@@ -285,7 +285,7 @@ fn parse_number_format(format: &str) -> Result<(Vec<Node>, NumDesc)> {
 }
 
 /// What `to_char` is given.
-pub(crate) enum Number {
+enum Number {
     Int4(i64),
     Int8(i64),
     Float4(f32),
@@ -486,7 +486,7 @@ fn out_of_range(what: &str) -> turso_core::LimboError {
 }
 
 /// `to_char(number, format)`: an empty format gives an empty text.
-pub(crate) fn number_to_char(value: Number, format: &str) -> Result<String> {
+fn number_to_char(value: Number, format: &str) -> Result<String> {
     if format.is_empty() {
         return Ok(String::new());
     }

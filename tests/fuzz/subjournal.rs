@@ -467,7 +467,7 @@ mod subjournal_tests {
     /// Turso raises `PRAGMA cache_size=50` to its minimum of 200 pages, so the
     /// pragma does not make Turso spill pages to the WAL.
     #[turso_macros::test]
-    pub fn subjournal_differential_fuzz(db: TempDatabase) {
+    fn subjournal_differential_fuzz(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("subjournal_differential_fuzz");
 
         let limbo_conn = db.connect_limbo();
@@ -770,7 +770,7 @@ mod subjournal_tests {
     /// REPLACE is multi_write (deletes conflicting row + inserts new one) and
     /// may_abort (NOT NULL without default falls back to ABORT).
     #[turso_macros::test]
-    pub fn subjournal_replace_abort_fallback(db: TempDatabase) {
+    fn subjournal_replace_abort_fallback(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("subjournal_replace_abort_fallback");
 
         let limbo_conn = db.connect_limbo();
@@ -893,7 +893,7 @@ mod subjournal_tests {
     /// Targeted test: UPDATE OR REPLACE with UNIQUE constraint + nested savepoints.
     /// Tests the update path where REPLACE causes delete of conflicting row.
     #[turso_macros::test]
-    pub fn subjournal_update_replace_fuzz(db: TempDatabase) {
+    fn subjournal_update_replace_fuzz(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("subjournal_update_replace_fuzz");
 
         let limbo_conn = db.connect_limbo();
@@ -1019,7 +1019,7 @@ mod subjournal_tests {
     /// Targeted test: DELETE with FK constraints inside nested savepoints.
     /// Exercises the delete path where may_abort depends on FK/trigger presence.
     #[turso_macros::test]
-    pub fn subjournal_delete_fk_fuzz(db: TempDatabase) {
+    fn subjournal_delete_fk_fuzz(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("subjournal_delete_fk_fuzz");
 
         let limbo_conn = db.connect_limbo();

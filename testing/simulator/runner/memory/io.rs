@@ -20,7 +20,7 @@ use crate::runner::clock::SimulatorClock;
 use crate::runner::memory::file::MemorySimFile;
 
 /// File descriptor
-pub type Fd = String;
+type Fd = String;
 
 const FILE_BLOCK_SIZE: usize = 4096;
 
@@ -125,7 +125,7 @@ pub(super) enum OperationType {
 }
 
 impl OperationType {
-    pub(super) fn get_completion(&self) -> &Completion {
+    fn get_completion(&self) -> &Completion {
         match self {
             OperationType::Read { completion, .. }
             | OperationType::Write { completion, .. }
@@ -199,13 +199,13 @@ pub(super) type CallbackQueue = Arc<Mutex<Vec<Operation>>>;
 pub struct MemorySimIO {
     callbacks: CallbackQueue,
     timeouts: CallbackQueue,
-    pub files: RefCell<IndexMap<Fd, Arc<MemorySimFile>>>,
+    pub(super) files: RefCell<IndexMap<Fd, Arc<MemorySimFile>>>,
     file_states: RefCell<Vec<Weak<RefCell<FileState>>>>,
     generation: Arc<AtomicU64>,
     power_loss_in_progress: AtomicBool,
-    pub rng: RefCell<ChaCha8Rng>,
+    rng: RefCell<ChaCha8Rng>,
     #[expect(dead_code)]
-    pub page_size: usize,
+    page_size: usize,
     seed: u64,
     latency_probability: u8,
     clock: Arc<SimulatorClock>,

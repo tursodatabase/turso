@@ -2,6 +2,7 @@ use super::*;
 use crate::function::{AccumulatorFunc, AggFunc};
 use crate::types::StrictType;
 use crate::vdbe::insn::{AggStepData, ArrayEncodeData, ArrayEncodeTarget};
+use compact_str::CompactString;
 
 /// Asserts that the statement has no typer. This array code is for SQLite, which reaches it with
 /// `CAST(x AS T[])` and `ADD COLUMN a T[]`. Typed dialects have their own array operations.
@@ -95,7 +96,7 @@ pub(crate) fn emit_array_leaf_loop(
     program.emit_insn(Insn::Halt {
         constraint_info: None,
         err_code: SQLITE_ERROR,
-        description: "expected an array, but the value is not an array".to_string(),
+        description: CompactString::const_new("expected an array, but the value is not an array"),
         on_error: crate::vdbe::insn::HaltAction::ABORT,
         description_reg: None,
     });

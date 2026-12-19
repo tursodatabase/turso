@@ -65,7 +65,7 @@ fn extract_block_content(lexer: &mut Lexer<'_, Token>) -> Option<String> {
 /// Token types for the `.sqltest` DSL
 #[derive(Logos, Debug, Clone, PartialEq)]
 #[logos(skip r"[ \t\r]+")]
-pub enum Token {
+pub(super) enum Token {
     /// `@database`
     #[token("@database")]
     AtDatabase,
@@ -310,13 +310,13 @@ impl fmt::Display for Token {
 
 /// A token with its span in the source
 #[derive(Debug, Clone)]
-pub struct SpannedToken {
-    pub token: Token,
-    pub span: std::ops::Range<usize>,
+pub(super) struct SpannedToken {
+    pub(super) token: Token,
+    pub(super) span: std::ops::Range<usize>,
 }
 
 /// Tokenize input and collect all tokens with their spans
-pub fn tokenize(input: &str) -> Result<Vec<SpannedToken>, LexerError> {
+pub(super) fn tokenize(input: &str) -> Result<Vec<SpannedToken>, LexerError> {
     let mut lexer = Token::lexer(input);
     let mut tokens = Vec::new();
 

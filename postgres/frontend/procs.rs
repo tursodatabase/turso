@@ -16,20 +16,20 @@ use std::sync::LazyLock;
 
 /// A row of `pg_proc`. A type is the `oid` of its `pg_type` row.
 pub(crate) struct Proc {
-    pub oid: i64,
-    pub name: &'static str,
-    pub kind: &'static str,
-    pub leakproof: bool,
-    pub strict: bool,
-    pub returns_set: bool,
-    pub volatility: &'static str,
-    pub parallel: &'static str,
-    pub cost: f64,
-    pub rows: f64,
-    pub variadic_type: i64,
-    pub arg_types: &'static [i64],
-    pub result: i64,
-    pub source: &'static str,
+    pub(crate) oid: i64,
+    pub(crate) name: &'static str,
+    pub(crate) kind: &'static str,
+    pub(crate) leakproof: bool,
+    pub(crate) strict: bool,
+    pub(crate) returns_set: bool,
+    pub(crate) volatility: &'static str,
+    pub(crate) parallel: &'static str,
+    pub(crate) cost: f64,
+    pub(crate) rows: f64,
+    pub(crate) variadic_type: i64,
+    pub(crate) arg_types: &'static [i64],
+    pub(crate) result: i64,
+    pub(crate) source: &'static str,
 }
 
 macro_rules! procs {
@@ -361,7 +361,7 @@ const RESOLVED_SOURCES: &[&str] = &[
 /// The functions that are found by their name and not by a row of `pg_proc`.
 /// Registering a function that is not in this list, and is not resolved, fails.
 /// Do not add a function: resolve it. Remove a function when it is resolved.
-pub(crate) const LEGACY_FUNCTIONS: &[&str] = &[
+const LEGACY_FUNCTIONS: &[&str] = &[
     "acldefault",
     "age",
     "array_to_json",
@@ -506,7 +506,7 @@ pub(crate) fn procs_named(name: &str) -> &'static [&'static Proc] {
 }
 
 /// The rows of `PROCS` with the `prosrc` `source`, in the order of `PROCS`.
-pub(crate) fn procs_with_source(source: &str) -> &'static [&'static Proc] {
+fn procs_with_source(source: &str) -> &'static [&'static Proc] {
     INDEX.by_source.get(source).map_or(&[], Vec::as_slice)
 }
 

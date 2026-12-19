@@ -1,85 +1,110 @@
-use crate::alloc::StatementAllocationSite;
+//! The triggers that a statement fires.
+//!
+//! A statement asks [TriggerFactory::of] for the triggers that it fires at
+//! one time, BEFORE or AFTER. The factory compiles the body of each trigger
+//! the first time that the statement needs it, with a [TriggerBodyBuilder],
+//! and gives back the same body after that. The dialect of the database
+//! writes the commands of the trigger with the builder (see
+//! [crate::Dialect::compile_trigger_body]). The statement compiles the WHEN
+//! condition of each trigger itself, and calls the body with
+//! [emit_trigger_call]. When a body does not compile, the statement gets the
+//! error of the body where it calls the body, as in SQLite (see
+//! [FiringBody::Failed]).
+
 use crate::ast::{self, Expr, TriggerEvent, TriggerTime};
 use crate::namespace::{NamespaceId, NamespaceRef};
-use crate::schema::{BTreeTable, Column, Trigger};
-use crate::sync::Arc;
-use crate::translate::collate::column_collation;
-use crate::translate::emitter::new_values::emit_converted_value;
+use crate::schema::{ident::IdentRules, BTreeTable, Column, Trigger};
+use crate::security::roles::RoleId;
+use crate::sync::{Arc, OnceLock, Weak};
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::expr::WalkControl;
-use crate::translate::plan::{ColumnMask, QueryDestination};
-use crate::translate::select::translate_select;
+use crate::translate::plan::ColumnMask;
+use crate::translate::subprogram::emit_subprogram_call;
 use crate::translate::subquery::{
     emit_non_from_clause_subquery, plan_subqueries_in_expr_without_from_clause,
 };
 use crate::translate::{
-    build_program,
     emitter::Resolver,
-    expr::{
-        expr_type::column_custom_type_names, sanitize_string, translate_expr, walk_expr_mut,
-        BindScope,
-    },
-    new_program_builder,
+    expr::{expr_type::column_custom_type_names, translate_expr, walk_expr_mut, BindScope},
     planner::ROWID_STRS,
-    translate_inner, ProgramBuilder, ProgramBuilderOpts,
+    ProgramBuilder,
 };
 use crate::turso_assert;
-use crate::util::{
-    normalize_ident, rewrite_select_expressions, single_value_of, visit_expr_with_subqueries_mut,
-    visit_stmt_mut,
-};
+use crate::util::rewrite_select_expressions;
 use crate::vdbe::insn::{Insn, Subprogram};
-use crate::vdbe::BranchOffset;
-use crate::{bail_parse_error, Dialect, QueryMode, Result};
+use crate::vdbe::{BranchOffset, PreparedProgram};
+use crate::{bail_parse_error, CaptureDataChangesInfo, Connection, Result};
 use std::cell::RefCell;
-use std::num::NonZero;
+use std::collections::BTreeSet;
+use std::rc::Rc;
 
-/// Context for trigger execution
-#[derive(Debug)]
-pub struct TriggerContext {
-    /// Table the trigger is attached to
-    pub table: Arc<BTreeTable>,
-    /// NEW row registers (for INSERT/UPDATE). The last element is always the rowid.
-    pub new_registers: Option<Vec<usize>>,
-    /// OLD row registers (for UPDATE/DELETE). The last element is always the rowid.
-    pub old_registers: Option<Vec<usize>>,
-    /// Override conflict resolution for statements within this trigger.
-    /// When set, all INSERT/UPDATE statements in the trigger will use this
-    /// conflict resolution instead of their specified OR clause.
-    /// This is needed for UPSERT DO UPDATE triggers where SQLite requires
-    /// that nested OR IGNORE/REPLACE clauses do not suppress errors.
-    pub override_conflict: Option<ast::ResolveType>,
+mod builder;
+use builder::CompiledTriggerBody;
+pub use builder::TriggerBodyBuilder;
+
+/// A statement that fires triggers.
+pub(crate) struct FiringStatement<'a> {
+    pub(super) table: &'a Arc<BTreeTable>,
+    /// The namespace of `table`.
+    pub(super) namespace: NamespaceRef,
+    pub(crate) event: FiringEvent<'a>,
+    /// The conflict resolution that the statements of the bodies take, if any.
+    pub(super) conflict_override: Option<ast::ResolveType>,
 }
 
-impl TriggerContext {
-    pub fn new(
-        table: Arc<BTreeTable>,
-        new_registers: Option<Vec<usize>>,
-        old_registers: Option<Vec<usize>>,
-    ) -> Self {
-        Self {
-            table,
-            new_registers,
-            old_registers,
-            override_conflict: None,
+/// The change that a statement makes to the rows of its table.
+pub(crate) enum FiringEvent<'a> {
+    Insert,
+    /// `set_columns` selects the `UPDATE OF` triggers.
+    Update {
+        set_columns: UpdatedColumns<'a>,
+    },
+    Delete,
+}
+
+impl FiringStatement<'_> {
+    /// The event of the triggers that the statement fires, and the columns
+    /// that it sets.
+    fn trigger_event(&self) -> (TriggerEvent, Option<UpdatedColumns<'_>>) {
+        match self.event {
+            FiringEvent::Insert => (TriggerEvent::Insert, None),
+            FiringEvent::Update { set_columns } => (TriggerEvent::Update, Some(set_columns)),
+            FiringEvent::Delete => (TriggerEvent::Delete, None),
         }
     }
+}
 
-    /// The same context with a conflict resolution override. Used for UPSERT
-    /// DO UPDATE triggers where nested OR IGNORE/REPLACE clauses should not
-    /// suppress errors.
-    pub fn with_override_conflict(self, override_conflict: ast::ResolveType) -> Self {
+/// A row for which a statement fires triggers: the registers of its NEW and
+/// OLD rows, and the place where the code continues after RAISE(IGNORE).
+#[derive(Debug)]
+pub(crate) struct FiringRow {
+    /// The registers of the NEW row, if the statement has one: one register
+    /// for each column of the table, and then one for the rowid.
+    new: Option<Vec<usize>>,
+    /// The registers of the OLD row, in the same order.
+    old: Option<Vec<usize>>,
+    /// Where the code continues when a body raises IGNORE.
+    ignore_jump_target: BranchOffset,
+}
+
+impl FiringRow {
+    pub(crate) fn new(
+        new: Option<Vec<usize>>,
+        old: Option<Vec<usize>>,
+        ignore_jump_target: BranchOffset,
+    ) -> Self {
         Self {
-            override_conflict: Some(override_conflict),
-            ..self
+            new,
+            old,
+            ignore_jump_target,
         }
     }
 
     /// The registers of the NEW or OLD row: one per column, then the rowid.
-    fn row_registers(&self, row: TriggerRow) -> Option<&[usize]> {
+    fn registers(&self, row: TriggerRow) -> Option<&[usize]> {
         match row {
-            TriggerRow::New => self.new_registers.as_deref(),
-            TriggerRow::Old => self.old_registers.as_deref(),
+            TriggerRow::New => self.new.as_deref(),
+            TriggerRow::Old => self.old.as_deref(),
         }
     }
 }
@@ -92,7 +117,8 @@ enum TriggerRow {
 }
 
 impl TriggerRow {
-    /// The row that a normalized qualifier `new` or `old` names.
+    /// The row that the qualifier `new` or `old` names, in any case of its
+    /// ASCII letters.
     fn from_qualifier(qualifier: &str) -> Option<Self> {
         if qualifier.eq_ignore_ascii_case("new") {
             Some(Self::New)
@@ -103,10 +129,13 @@ impl TriggerRow {
         }
     }
 
-    fn name(self) -> &'static str {
-        match self {
-            Self::New => "NEW",
-            Self::Old => "OLD",
+    /// Whether a trigger on `event` has this row: an INSERT trigger has NEW,
+    /// a DELETE trigger has OLD, and an UPDATE trigger has both.
+    fn exists_for(self, event: &TriggerEvent) -> bool {
+        match event {
+            TriggerEvent::Insert => self == Self::New,
+            TriggerEvent::Update | TriggerEvent::UpdateOf(_) => true,
+            TriggerEvent::Delete => self == Self::Old,
         }
     }
 
@@ -122,586 +151,507 @@ impl TriggerRow {
     }
 }
 
-/// The parameters of one NEW or OLD row.
-#[derive(Debug)]
-struct RowParams<'a> {
-    /// The parent registers of the row: one per column, then the rowid.
-    registers: &'a [usize],
-    /// For each register, the assigned 1-based parameter index, or None if unreferenced.
-    params: Vec<Option<NonZero<usize>>>,
+/// Makes the firing triggers of a statement. It is the only code that
+/// compiles a trigger body. It compiles each body the first time that the
+/// top-level statement needs it, and gives back the same body after that.
+/// The bodies are keyed by the trigger, the conflict override, the
+/// namespace of the table and the role that the resolver compiles for.
+pub(super) struct TriggerFactory<'r> {
+    /// Keeps the bodies, and compiles them.
+    resolver: &'r Resolver<'r>,
 }
 
-/// Allocates parameter indices on demand for NEW/OLD column references.
-/// Only columns actually referenced in the trigger body get assigned a parameter,
-/// so `Insn::Program` maps K caller registers (referenced columns), not N (all
-/// columns).
-#[derive(Debug)]
-struct ParamAllocator<'a> {
-    new: Option<RowParams<'a>>,
-    old: Option<RowParams<'a>>,
-    /// The parent register that each parameter reads, in parameter order.
-    param_registers: Vec<usize>,
-}
-
-impl<'a> ParamAllocator<'a> {
-    fn new(ctx: &'a TriggerContext) -> Self {
-        let row_params = |registers: Option<&'a [usize]>| {
-            registers.map(|registers| RowParams {
-                registers,
-                params: vec![None; registers.len()],
-            })
-        };
-        Self {
-            new: row_params(ctx.row_registers(TriggerRow::New)),
-            old: row_params(ctx.row_registers(TriggerRow::Old)),
-            param_registers: Vec::new(),
-        }
+impl<'r> TriggerFactory<'r> {
+    pub(super) fn new(resolver: &'r Resolver<'r>) -> Self {
+        Self { resolver }
     }
 
-    fn has_row(&self, row: TriggerRow) -> bool {
-        match row {
-            TriggerRow::New => self.new.is_some(),
-            TriggerRow::Old => self.old.is_some(),
-        }
-    }
-
-    /// The parameter for a column of `row`, or for its rowid when `column` is
-    /// None. Allocates the parameter on the first reference.
-    fn param(&mut self, row: TriggerRow, column: Option<usize>) -> NonZero<usize> {
-        let row_params = match row {
-            TriggerRow::New => self.new.as_mut(),
-            TriggerRow::Old => self.old.as_mut(),
-        }
-        .expect("trigger row parameters must be provided");
-        let slot = column.unwrap_or(row_params.registers.len() - 1);
-        *row_params.params[slot].get_or_insert_with(|| {
-            self.param_registers.push(row_params.registers[slot]);
-            NonZero::new(self.param_registers.len()).unwrap()
-        })
-    }
-}
-
-/// Context for compiling trigger subprograms - maps NEW/OLD to parameter indices
-#[derive(Debug)]
-struct TriggerSubprogramContext<'a> {
-    /// Sparse parameter allocator (allocates on demand during AST rewrite)
-    param_alloc: RefCell<ParamAllocator<'a>>,
-    table: Arc<BTreeTable>,
-    /// The custom type of each column. NEW and OLD parameters hold decoded
-    /// values, so they say which custom type they hold.
-    column_types: Vec<Option<Box<ast::Type>>>,
-    /// Override conflict resolution for statements within this trigger.
-    override_conflict: Option<ast::ResolveType>,
-    /// Database name for the trigger's database (used to qualify unqualified table names in body)
-    db_name: Option<ast::Name>,
-}
-
-/// The parameter that stands for NEW.x or OLD.x. It carries the custom type
-/// and the collation of column x, and marks the rowid and its INTEGER PRIMARY
-/// KEY alias, which have INTEGER affinity as in SQLite. None for the rowid.
-fn parameter_from_index(
-    index: NonZero<usize>,
-    column: Option<(&Column, Option<&ast::Type>)>,
-) -> Expr {
-    let nz = u32::try_from(index.get())
-        .ok()
-        .and_then(std::num::NonZeroU32::new)
-        .expect("trigger parameter index must fit into NonZeroU32");
-    match column {
-        Some((column, custom_type)) => {
-            let collation = column_collation(column).map(|collation| collation.name());
-            Expr::Parameter(ast::Parameter::for_column(
-                nz,
-                custom_type.cloned(),
-                collation.as_deref(),
-                column.is_rowid_alias(),
-            ))
-        }
-        None => Expr::Parameter(ast::Parameter::for_column(nz, None, None, true)),
-    }
-}
-
-impl TriggerSubprogramContext<'_> {
-    /// Converts a command of a trigger body to the statement that the body runs.
-    /// The statement takes the conflict resolution of the statement that fires
-    /// the trigger, if that statement has one, and an unqualified table of a
-    /// trigger in an attached database is in that database. NEW and OLD stay as
-    /// they are: [Self::rewrite_row_references] rewrites them.
-    ///
-    /// It returns the statement in a [Box] and it is not inlined, so that the frames
-    /// on the recursive path of nested programs keep only the [Box] (see
-    /// [crate::translate::translate_inner]).
-    #[turso_macros::trace_stack(detail = trigger_command_kind(cmd))]
-    #[inline(never)]
-    fn trigger_cmd_to_stmt(&self, cmd: &ast::TriggerCmd) -> Box<ast::Stmt> {
-        use ast::{InsertBody, QualifiedName};
-
-        let tbl_name = |name: &ast::Name| QualifiedName {
-            namespace: self.db_name.clone(),
-            name: name.clone(),
-            alias: None,
-        };
-        match cmd {
-            ast::TriggerCmd::Insert {
-                or_conflict,
-                tbl_name: name,
-                col_names,
-                select,
-                upsert,
-                returning,
-            } => Box::new(ast::Stmt::Insert {
-                overriding_system_value: false,
-                default_columns: vec![],
-                with: None,
-                // If override_conflict is set (e.g., in UPSERT DO UPDATE context),
-                // use it instead of the command's or_conflict to ensure errors propagate.
-                or_conflict: self.override_conflict.or(*or_conflict),
-                tbl_name: tbl_name(name),
-                columns: col_names.clone(),
-                body: InsertBody::Select(select.clone(), upsert.clone()),
-                returning: returning.clone(),
-            }),
-            ast::TriggerCmd::Update {
-                or_conflict,
-                tbl_name: name,
-                sets,
-                from,
-                where_clause,
-            } => Box::new(ast::Stmt::Update(ast::Update {
-                with: None,
-                or_conflict: self.override_conflict.or(*or_conflict),
-                tbl_name: tbl_name(name),
-                indexed: None,
-                sets: sets.clone(),
-                from: from.clone(),
-                where_clause: where_clause.clone(),
-                returning: vec![],
-            })),
-            ast::TriggerCmd::Delete {
-                tbl_name: name,
-                where_clause,
-            } => Box::new(ast::Stmt::Delete {
-                tbl_name: tbl_name(name),
-                where_clause: where_clause.clone(),
-                returning: vec![],
-                indexed: None,
-                with: None,
-                truncate: false,
-            }),
-            ast::TriggerCmd::Select(select) => Box::new(ast::Stmt::Select(select.clone())),
-        }
-    }
-
-    /// Rewrites the references to NEW and OLD in `statement` into parameters of
-    /// the subprogram, in the order in which the subprogram first reads them.
-    /// The rewrite covers the expressions that [visit_stmt_mut] visits: also
-    /// the ones in the WITH and RETURNING clauses and in subqueries, but not
-    /// the conflict targets of an UPSERT. SQLite resolves a conflict target
-    /// against the table that the INSERT writes before NEW and OLD, so
-    /// `ON CONFLICT(new.x)` of an INSERT into a table named "new" names the
-    /// column x of that table.
-    fn rewrite_row_references(&self, statement: &mut ast::Stmt) -> Result<()> {
-        visit_stmt_mut(statement, &mut |expr: &mut ast::Expr| {
-            self.rewrite_row_reference(expr)
-        })
-    }
-
-    /// Rewrites `e` into a parameter if it is a reference to a column of NEW or
-    /// OLD. The walk over the statement visits the expressions in `e`.
-    fn rewrite_row_reference(&self, e: &mut ast::Expr) -> Result<()> {
-        if let Expr::Qualified(ns, col) | Expr::DoublyQualified(_, ns, col) = e {
-            let rules = self.table.name.rules();
-            if let Some(row) = TriggerRow::from_qualifier(ns.as_str()) {
-                let mut param_alloc = self.param_alloc.borrow_mut();
-                if !param_alloc.has_row(row) {
-                    return Err(row.not_available_error());
-                }
-                if let Some((idx, col_def)) = self.table.get_column(col.as_str()) {
-                    // A rowid alias column reads the rowid parameter.
-                    let column = (!col_def.is_rowid_alias()).then_some(idx);
-                    *e = parameter_from_index(
-                        param_alloc.param(row, column),
-                        Some((col_def, self.column_types[idx].as_deref())),
-                    );
-                    return Ok(());
-                }
-                if ROWID_STRS
-                    .iter()
-                    .any(|s| crate::schema::ident::same(rules, s, col.as_str()))
-                {
-                    *e = parameter_from_index(param_alloc.param(row, None), None);
-                    return Ok(());
-                }
-                bail_parse_error!(
-                    "no such column: {}.{}",
-                    normalize_ident(rules, ns.as_str()),
-                    normalize_ident(rules, col.as_str())
-                );
-            }
-            // If the namespace is neither NEW nor OLD, this can be a regular
-            // table-qualified reference inside the SELECT statement of the
-            // trigger subprogram. Leave it untouched so the normal SELECT
-            // binding/resolution phase can handle it.
-        }
-        Ok(())
-    }
-}
-
-/// Execute trigger commands by compiling them as a subprogram and emitting Program instruction
-/// Returns true if there are triggers that will fire.
-#[turso_macros::trace_stack(detail = trigger_event_kind(&trigger.event))]
-fn execute_trigger_commands(
-    program: &mut ProgramBuilder,
-    resolver: &mut Resolver,
-    trigger: &Arc<Trigger>,
-    ctx: &TriggerContext,
-    connection: &Arc<crate::Connection>,
-    namespace: NamespaceRef,
-    ignore_jump_target: BranchOffset,
-) -> Result<bool> {
-    struct TriggerCompilationGuard {
-        connection: Arc<crate::Connection>,
-    }
-
-    impl Drop for TriggerCompilationGuard {
-        fn drop(&mut self) {
-            self.connection.compiling_triggers.pop();
-        }
-    }
-
-    if connection.compiling_triggers.contains(trigger) {
-        // Do not recursively compile the same trigger
-        tracing::debug!("Trigger is already compiling: {}", trigger.name);
-        return Ok(false);
-    }
-    let Some(depth) = program.nested_subprogram_depth() else {
-        return Ok(true);
-    };
-    connection.compiling_triggers.push(trigger.clone());
-    let _trigger_compilation_guard = TriggerCompilationGuard {
-        connection: connection.clone(),
-    };
-
-    // Ordinary non-main triggers need unqualified DML targets rewritten into the
-    // trigger's schema. Temp-backed triggers intentionally keep unqualified names
-    // unresolved so they can follow SQLite's normal temp/main lookup rules.
-    let db_name = if namespace == NamespaceRef::root_of(crate::MAIN_DB_ID)
-        || namespace == NamespaceRef::root_of(crate::TEMP_DB_ID)
-    {
-        None
-    } else {
-        resolver.name_of_namespace(namespace).map(ast::Name::exact)
-    };
-    // Parameter indices are allocated on demand during the AST rewrite.
-    // Only columns actually referenced in the trigger body get a parameter.
-    let subprogram_ctx = TriggerSubprogramContext {
-        param_alloc: RefCell::new(ParamAllocator::new(ctx)),
-        table: ctx.table.clone(),
-        column_types: column_custom_type_names(
-            ctx.table.columns(),
-            ctx.table.is_strict,
-            resolver.schema(),
-        ),
-        override_conflict: ctx.override_conflict,
-        db_name,
-    };
-    // The compilation of nested triggers recurses one time for each level, so
-    // new_program_builder makes the large builder in its own stack frame, and
-    // not in the frame of this function.
-    let mut subprogram_builder = new_program_builder(
-        connection,
-        StatementAllocationSite::TriggerProgramBuilder,
-        || {
-            ProgramBuilder::new_for_trigger(
-                QueryMode::Normal,
-                program.ident_rules(),
-                program.capture_data_changes_info().clone(),
-                ProgramBuilderOpts::new(1, 32, 2),
-                trigger.clone(),
-                program.is_mvcc_enabled(),
-                depth,
-            )
-        },
-    )?;
-    // If we have an override_conflict (e.g. from UPSERT DO UPDATE context),
-    // propagate it to the subprogram so that nested trigger firing will also use it.
-    if let Some(override_conflict) = ctx.override_conflict {
-        subprogram_builder.set_trigger_conflict_override(override_conflict);
-    }
-    // Restrict table resolution to the trigger's database during subprogram compilation.
-    // Temp triggers live in TEMP_DB_ID, regardless of which database the target table is in.
-    let trigger_namespace = if trigger.temporary {
-        NamespaceRef::root_of(crate::TEMP_DB_ID)
-    } else {
-        namespace
-    };
-    // `resolver` is reborrowed as `&mut Resolver` on every trigger command
-    // below (`translate_inner` needs it), so the scope closure takes
-    // `resolver` as a parameter rather than capturing the outer binding -
-    // see `Resolver::with_database_scope_mut`.
-    subprogram_builder.prologue();
-    // Whether any command of the trigger body may raise an ABORT. SQLite
-    // codes a trigger body with the firing statement as its top-level parse,
-    // so the sqlite3MayAbort() calls made for the body set the firing
-    // statement's mayAbort flag (trigger.c codeRowTrigger). A trigger whose
-    // body cannot abort does not make the firing statement use a statement
-    // journal.
-    let mut body_may_abort = false;
-    resolver.with_trigger_scope(trigger_namespace, trigger.name.clone(), |resolver| {
-        for command in trigger.commands.iter() {
-            if let Some((column, value)) =
-                trigger_assignment(command, resolver.catalog.dialect.as_ref())
-            {
-                // As for a SELECT, the builder records the function calls and
-                // RAISE(ABORT) expressions of the value that may abort.
-                subprogram_builder.set_may_abort(false);
-                emit_trigger_assignment(
-                    &column,
-                    value,
-                    &subprogram_ctx,
-                    resolver,
-                    &mut subprogram_builder,
-                    connection,
-                )?;
-                body_may_abort |= subprogram_builder.may_abort();
-                continue;
-            }
-            let mut stmt = subprogram_ctx.trigger_cmd_to_stmt(command);
-            subprogram_ctx.rewrite_row_references(&mut stmt)?;
-            // The translation of an INSERT, UPDATE or DELETE sets the flag from
-            // its own analysis, or keeps this conservative value. A SELECT
-            // does not set it: it may abort only through the function calls
-            // and RAISE(ABORT) expressions that the builder records itself.
-            subprogram_builder.set_may_abort(!matches!(command, ast::TriggerCmd::Select(_)));
-            translate_inner(
-                stmt,
-                resolver,
-                &mut subprogram_builder,
-                connection,
-                "trigger subprogram",
-                &BindScope::default(),
-            )?;
-            body_may_abort |= subprogram_builder.may_abort();
-            if matches!(
-                command,
-                ast::TriggerCmd::Insert { .. }
-                    | ast::TriggerCmd::Update { .. }
-                    | ast::TriggerCmd::Delete { .. }
-            ) {
-                subprogram_builder.emit_insn(Insn::ResetCount);
+    /// The triggers of `statement` that fire at `time`, each with its
+    /// compiled body, or with the error of a body that does not compile. The
+    /// list ends at the first body that does not compile. A body that a
+    /// statement of the body fires while it is compiled gets a call that does
+    /// not run (see [FiringBody::BeingCompiled]).
+    pub(super) fn of(
+        &self,
+        statement: &FiringStatement<'_>,
+        time: TriggerTime,
+    ) -> Result<FiringTriggers> {
+        let (event, set_columns) = statement.trigger_event();
+        let connection = self
+            .resolver
+            .fork_shared
+            .trigger_bodies
+            .settings()
+            .connection
+            .clone();
+        let triggers = get_triggers_including_temp(
+            self.resolver,
+            statement.namespace,
+            event,
+            time,
+            set_columns,
+            statement.table,
+            &connection,
+        );
+        let mut firing = FiringTriggers::default();
+        for trigger in triggers {
+            let body = self
+                .body_of(&trigger, statement)
+                .unwrap_or_else(FiringBody::Failed);
+            let failed = matches!(body, FiringBody::Failed(_));
+            firing.push(FiringTrigger { trigger, body })?;
+            // The statement calls the triggers in this order, and fails where
+            // it calls this body. So it calls no trigger after this one, and
+            // their bodies do not compile. In a tree of triggers, they would
+            // otherwise compile again at each level, as many as 2^depth times.
+            if failed {
+                break;
             }
         }
-        Ok(())
-    })?;
-    subprogram_builder.epilogue(resolver.schema());
-    if body_may_abort {
-        program.mark_may_abort();
+        Ok(firing)
     }
-    let built_subprogram =
-        build_program(subprogram_builder, connection, true, "trigger subprogram")?;
-    emit_trigger_program_call(
-        program,
-        resolver,
-        &subprogram_ctx,
-        built_subprogram,
-        ignore_jump_target,
-    )?;
-    Ok(true)
-}
 
-/// The columns of `table` that the commands of `triggers` assign to NEW.
-pub(crate) fn columns_modified_by_triggers(
-    triggers: &[Arc<Trigger>],
-    table: &BTreeTable,
-    dialect: &dyn Dialect,
-) -> Result<ColumnMask> {
-    let mut columns = ColumnMask::default();
-    for command in triggers.iter().flat_map(|trigger| &trigger.commands) {
-        let Some((column, _)) = trigger_assignment(command, dialect) else {
-            continue;
+    /// The body of `trigger`, which `statement` fires. Compiles the body if
+    /// the statement has no body for it yet.
+    fn body_of(
+        &self,
+        trigger: &Arc<Trigger>,
+        statement: &FiringStatement<'_>,
+    ) -> Result<FiringBody> {
+        let bodies = &self.resolver.fork_shared.trigger_bodies;
+        let key = BodyKey {
+            trigger: trigger.clone(),
+            conflict_override: statement.conflict_override,
+            namespace: statement.namespace,
+            role: self.resolver.row_security_role,
         };
-        let (index, _) = assigned_column(table, &column)?;
-        columns.set(index)?;
+        if let Some(body) = bodies.find(&key) {
+            return Ok(body);
+        }
+        // The statement does not keep a body past the trigger depth limit,
+        // so that a call at a lower level can compile the body.
+        let depth = bodies.nested_depth()?;
+        bodies.start(key.clone());
+        let compiled = compile_body(self.resolver, &key, statement.table, depth);
+        Ok(bodies.finish(compiled))
     }
-    Ok(columns)
 }
 
-/// The column and the value of a trigger command that assigns to NEW: the
-/// command `SELECT f('column', value)` with no other clause, where `f` is the
-/// assignment function of `dialect` (see [Dialect::trigger_assign_function]).
-/// None for any other command.
-pub(crate) fn trigger_assignment<'a>(
-    command: &'a ast::TriggerCmd,
-    dialect: &dyn Dialect,
-) -> Option<(ast::Name, &'a Expr)> {
-    let function = dialect.trigger_assign_function()?;
-    let ast::TriggerCmd::Select(select) = command else {
-        return None;
-    };
-    let Expr::FunctionCall {
-        name,
-        distinctness: None,
-        args,
-        order_by,
-        within_group,
-        filter_over,
-        ..
-    } = single_value_of(select)?
-    else {
-        return None;
-    };
-    if !name.as_str().eq_ignore_ascii_case(function)
-        || !order_by.is_empty()
-        || !within_group.is_empty()
-        || filter_over.filter_clause.is_some()
-        || filter_over.over_clause.is_some()
-    {
-        return None;
-    }
-    let [column, value] = args.as_slice() else {
-        return None;
-    };
-    let Expr::Literal(ast::Literal::String(column)) = column.as_ref() else {
-        return None;
-    };
-    Some((ast::Name::exact(sanitize_string(column)), value))
-}
-
-/// Emits `NEW.column := value` of a trigger body, for
-/// [execute_trigger_commands]. It computes `value` into a register of the
-/// program, as a SELECT computes a scalar subquery, so the value can have
-/// subqueries, and converts it to the type of the column. Then it copies the
-/// value into the register of the caller that holds the column. A later read
-/// of the column in the program reads that register, so it sees the new value.
-fn emit_trigger_assignment(
-    column: &ast::Name,
-    value: &ast::Expr,
-    ctx: &TriggerSubprogramContext,
+/// Compiles the body of `key`, the trigger on `table` that a statement fires,
+/// at the nesting level `depth`. The dialect writes the commands of the
+/// trigger into it. The statement uses the body again for each call with the
+/// same key, so the body depends only on the key and on the table of the
+/// trigger.
+#[turso_macros::trace_stack(detail = trigger_event_kind(&key.trigger.event))]
+fn compile_body(
     resolver: &Resolver,
-    program: &mut ProgramBuilder,
-    connection: &Arc<crate::Connection>,
-) -> Result<()> {
-    let (index, _) = assigned_column(&ctx.table, column)?;
-    let parameter = {
-        let mut param_alloc = ctx.param_alloc.borrow_mut();
-        if !param_alloc.has_row(TriggerRow::New) {
-            return Err(TriggerRow::New.not_available_error());
-        }
-        param_alloc.param(TriggerRow::New, Some(index))
-    };
-    let mut value = value.clone();
-    visit_expr_with_subqueries_mut(&mut value, &mut |expr: &mut ast::Expr| {
-        ctx.rewrite_row_reference(expr)
-    })?;
-    let select = ast::Select {
-        with: None,
-        body: ast::SelectBody {
-            select: ast::OneSelect::Select {
-                distinctness: None,
-                columns: vec![ast::ResultColumn::Expr(Box::new(value), None)],
-                from: None,
-                where_clause: None,
-                group_by: None,
-                window_clause: vec![],
-            },
-            compounds: vec![],
-        },
-        order_by: vec![],
-        limit: None,
-    };
-    // The statement converts the row that NEW reads to the column types
-    // before the triggers run. PostgreSQL converts an assigned value at the
-    // assignment, so NEW keeps values of the column types.
-    let value_reg = emit_converted_value(program, resolver, &ctx.table, index, |program, reg| {
-        translate_select(
-            select,
-            resolver,
-            program,
-            QueryDestination::RowValueSubqueryResult {
-                result_reg_start: reg,
-                num_regs: 1,
-                row_count_reg: None,
-            },
-            connection,
-            &BindScope::default(),
-        )
-        .map(|_| ())
-    })?;
-    // A read of NEW is a parameter, and the compiler takes a parameter as a
-    // constant. A later read sees the new value only because this program
-    // does not give the register of a constant to an equal constant, and
-    // does not move its constants to an init section (see
-    // ProgramBuilder::emit_constant_insns).
-    program.emit_insn(Insn::SetParam {
-        index: parameter,
-        src: value_reg,
-    });
-    Ok(())
+    key: &BodyKey,
+    table: &Arc<BTreeTable>,
+    depth: usize,
+) -> Result<CompiledTriggerBody> {
+    let settings = resolver.fork_shared.trigger_bodies.settings();
+    let mut builder = TriggerBodyBuilder::new(resolver, &settings, key, table, depth)?;
+    resolver
+        .catalog
+        .dialect
+        .compile_trigger_body(&key.trigger, &mut builder)?;
+    builder.build()
 }
 
 /// The index and the definition of the column of `table` that an
 /// assignment to NEW sets.
-pub(crate) fn assigned_column<'a>(
-    table: &'a BTreeTable,
-    column: &ast::Name,
-) -> Result<(usize, &'a Column)> {
+fn assigned_column<'a>(table: &'a BTreeTable, column: &ast::Name) -> Result<(usize, &'a Column)> {
     let Some(found) = table.get_column(column.as_str()) else {
         bail_parse_error!("no such column: NEW.{}", column.as_str());
     };
     Ok(found)
 }
 
-/// Emits the Program instruction that runs a built trigger program, for
-/// [execute_trigger_commands]. It also starts the transactions that the
-/// trigger program needs, and gives the program the registers of the NEW and
-/// OLD columns that it reads.
-///
-/// This function is not inlined, so that its values are not in the stack frame
-/// of [execute_trigger_commands], which is on the recursive path of nested
-/// programs (see [crate::translate::translate_inner]).
-#[inline(never)]
-fn emit_trigger_program_call(
-    program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    subprogram_ctx: &TriggerSubprogramContext,
-    built_subprogram: crate::Program,
-    ignore_jump_target: BranchOffset,
-) -> Result<()> {
-    let subprogram_prepared = built_subprogram.prepared();
+/// The trigger bodies that one top-level statement compiles, with the
+/// settings and the nesting level with which its resolver compiles them. The
+/// resolver keeps them in the state that its forks share (see
+/// [crate::translate::emitter::ForkShared]), because they compile parts of
+/// the same statement.
+#[derive(Default)]
+pub(super) struct TriggerBodies(RefCell<TriggerBodiesState>);
 
-    // Trigger subprograms do not emit Transaction opcodes, so the parent statement
-    // must acquire any attached/temp database transactions the trigger body needs
-    // before OP_Program enters the subprogram.
-    for db_id in &subprogram_prepared.write_databases {
-        program.begin_write_on_database(db_id, resolver)?;
+#[derive(Default)]
+struct TriggerBodiesState {
+    /// What a body takes from the program of the statement. None for a
+    /// resolver that does not compile a statement, which fires no trigger.
+    settings: Option<Rc<BodySettings>>,
+    /// The nesting level of the program whose statement the resolver
+    /// compiles now: 0 for the program of the top-level statement.
+    program_depth: usize,
+    /// The compiled bodies that the statement can use again, in the order of
+    /// their compilation.
+    compiled: Vec<CompiledBody>,
+    /// The bodies that are being compiled, the innermost last.
+    being_compiled: Vec<BodyBeingCompiled>,
+    /// The number of foreign key actions that the statement compiles now,
+    /// one inside the other.
+    fk_actions: usize,
+}
+
+/// What a trigger body takes from the program of the statement that fires
+/// it, as a nested program of the statement.
+struct BodySettings {
+    connection: Arc<Connection>,
+    ident_rules: &'static dyn IdentRules,
+    capture_data_changes_info: Option<CaptureDataChangesInfo>,
+    mvcc_enabled: bool,
+}
+
+/// What a body depends on: the trigger, the conflict resolution that its
+/// statements take, the namespace of the table of the trigger, and the role
+/// that the resolver compiles for.
+#[derive(Clone)]
+struct BodyKey {
+    trigger: Arc<Trigger>,
+    conflict_override: Option<ast::ResolveType>,
+    namespace: NamespaceRef,
+    /// The role whose privileges and row-level security the statements of
+    /// the body take. A foreign key action compiles as the superuser
+    /// ([Resolver::as_superuser]), so a trigger that the action fires reads
+    /// all rows. The same trigger that the statement fires reads only the
+    /// rows of the role of the statement.
+    role: RoleId,
+}
+
+impl BodyKey {
+    fn is(&self, other: &BodyKey) -> bool {
+        // The pattern names each field, so that a new field of the key does
+        // not compile before this comparison uses it.
+        let BodyKey {
+            trigger,
+            conflict_override,
+            namespace,
+            role,
+        } = self;
+        Arc::ptr_eq(trigger, &other.trigger)
+            && *conflict_override == other.conflict_override
+            && *namespace == other.namespace
+            && *role == other.role
     }
-    for db_id in &subprogram_prepared.read_databases {
-        if !subprogram_prepared.write_databases.get(db_id) {
-            program.begin_read_on_database(db_id, resolver)?;
+}
+
+struct CompiledBody {
+    key: BodyKey,
+    /// The body, or the error of a body that does not compile.
+    body: Result<Arc<CompiledTriggerBody>>,
+    /// The bodies that are being compiled whose call this body holds before
+    /// their program exists (see FiringBody::BeingCompiled), directly or
+    /// through the bodies that it calls, as their indexes in
+    /// `being_compiled`. The statement uses this body only while all of them
+    /// are being compiled.
+    pending_calls: BTreeSet<usize>,
+    /// The number of foreign key actions that the statement compiled when it
+    /// compiled this body. The statement uses this body only while these
+    /// actions are being compiled (see [TriggerBodies::end_fk_action]).
+    fk_actions: usize,
+}
+
+struct BodyBeingCompiled {
+    key: BodyKey,
+    /// The program of the body, once it is compiled. A call of the body that
+    /// is compiled before the body ends finds the program here.
+    program: Arc<OnceLock<Weak<PreparedProgram>>>,
+    /// The other bodies that are being compiled whose call this body holds
+    /// before their program exists, as for [CompiledBody::pending_calls].
+    pending_calls: BTreeSet<usize>,
+}
+
+impl TriggerBodies {
+    /// Gives the bodies that the resolver compiles the settings of
+    /// `program`, the program of the top-level statement, which runs on
+    /// `connection`. Each nested program of the statement has these settings.
+    pub(super) fn compile_for(&self, connection: &Arc<Connection>, program: &ProgramBuilder) {
+        self.0.borrow_mut().settings = Some(Rc::new(BodySettings {
+            connection: connection.clone(),
+            ident_rules: program.ident_rules(),
+            capture_data_changes_info: program.capture_data_changes_info().clone(),
+            mvcc_enabled: program.is_mvcc_enabled(),
+        }));
+    }
+
+    /// Runs `compile`, which compiles a statement of a program at the nesting
+    /// level `depth`, and gives its result. While `compile` runs, a body that
+    /// the statement fires is a program one level deeper. Then the level is
+    /// the level before the call again, also when `compile` fails.
+    ///
+    /// The compilation of nested triggers recurses through this function, so
+    /// it is always inlined, as `compile` is at its call, and adds no frame.
+    #[inline(always)]
+    pub(super) fn with_program_depth<T>(&self, depth: usize, compile: impl FnOnce() -> T) -> T {
+        let callers_depth = std::mem::replace(&mut self.0.borrow_mut().program_depth, depth);
+        let result = compile();
+        self.0.borrow_mut().program_depth = callers_depth;
+        result
+    }
+
+    fn settings(&self) -> Rc<BodySettings> {
+        self.0
+            .borrow()
+            .settings
+            .clone()
+            .expect("a statement that fires a trigger has the settings of its program")
+    }
+
+    /// The nesting level of a body that the program of the statement that the
+    /// resolver compiles fires. Fails past the trigger depth limit.
+    fn nested_depth(&self) -> Result<usize> {
+        crate::vdbe::nested_program_depth(self.program_depth())
+    }
+
+    /// The nesting level of the program whose statement the resolver
+    /// compiles now.
+    fn program_depth(&self) -> usize {
+        self.0.borrow().program_depth
+    }
+
+    /// The body of `key`, if the statement compiled it, or the body of its
+    /// trigger, if the statement compiles this body now. For a body that does
+    /// not compile, the error of the body.
+    fn find(&self, key: &BodyKey) -> Option<FiringBody> {
+        let mut state = self.0.borrow_mut();
+        let TriggerBodiesState {
+            compiled,
+            being_compiled,
+            ..
+        } = &mut *state;
+        // A call of a trigger in the body of the same trigger does not run
+        // (see FiringBody::BeingCompiled), whatever its conflict resolution,
+        // namespace and role are. So the call uses the body that is being
+        // compiled, also for another key, and the statement does not compile
+        // the trigger again one level deeper. SQLite compiles the body again
+        // for each conflict resolution (getRowTrigger in trigger.c), but it
+        // keeps all bodies until the statement ends. This statement drops the
+        // bodies that a foreign key action compiles when the action ends. So
+        // for a chain of triggers that each fire an action that fires the
+        // first trigger again, it would compile the chain again in each
+        // action.
+        if let Some(index) = being_compiled
+            .iter()
+            .position(|being_compiled| Arc::ptr_eq(&being_compiled.key.trigger, &key.trigger))
+        {
+            let body = FiringBody::BeingCompiled(being_compiled[index].program.clone());
+            hold_pending_calls(being_compiled, [index]);
+            return Some(body);
+        }
+        let compiled = compiled.iter().find(|compiled| compiled.key.is(key))?;
+        hold_pending_calls(being_compiled, compiled.pending_calls.iter().copied());
+        Some(compiled.firing_body())
+    }
+
+    /// Records that the compilation of the body of `key` starts.
+    fn start(&self, key: BodyKey) {
+        let mut state = self.0.borrow_mut();
+        state.being_compiled.push(BodyBeingCompiled {
+            key,
+            program: Arc::new(OnceLock::new()),
+            pending_calls: BTreeSet::new(),
+        });
+    }
+
+    /// Ends the compilation of the innermost body that is being compiled,
+    /// which gave `compiled`, and keeps the body for the next calls. As in
+    /// SQLite (getRowTrigger in trigger.c), the statement also keeps the
+    /// error of a body that does not compile, and does not compile the body
+    /// again.
+    fn finish(&self, compiled: Result<CompiledTriggerBody>) -> FiringBody {
+        let mut state = self.0.borrow_mut();
+        let being_compiled = state
+            .being_compiled
+            .pop()
+            .expect("the compilation of a body ends after it starts");
+        let body = compiled.map(Arc::new);
+        if let Ok(body) = &body {
+            being_compiled
+                .program
+                .set(Arc::downgrade(body.subprogram().program()))
+                .expect("the program of a body is set when its compilation ends");
+        }
+        // A body that the statement compiled while it compiled this body can
+        // hold a call of this body that does not run (see
+        // FiringBody::BeingCompiled). Such a call reads no column of NEW and
+        // OLD, and starts no transaction, because the facts of this body were
+        // not known. The call is correct only inside this trigger, where
+        // op_program skips it. In another place it could run, so the
+        // statement does not keep the bodies that hold such a call, directly
+        // or through the bodies that they call, and compiles them again when
+        // it needs them. It keeps the other bodies, so that triggers that
+        // fire themselves do not compile the bodies below them again at each
+        // level. When this body does not compile, such a call also has no
+        // program. A later change can let the statement keep every body: a
+        // body can read NEW and OLD from its caller at run time, as SQLite
+        // does with OP_Param, and find its transactions at run time.
+        let index = state.being_compiled.len();
+        state
+            .compiled
+            .retain(|compiled| !compiled.pending_calls.contains(&index));
+        // A body that does not compile has no program, so it calls no body.
+        let pending_calls = if body.is_ok() {
+            being_compiled.pending_calls
+        } else {
+            BTreeSet::new()
+        };
+        // The body that fired this body calls it, so it also holds the calls
+        // of this body.
+        hold_pending_calls(&mut state.being_compiled, pending_calls.iter().copied());
+        let compiled = CompiledBody {
+            key: being_compiled.key,
+            body,
+            pending_calls,
+            fk_actions: state.fk_actions,
+        };
+        let body = compiled.firing_body();
+        state.compiled.push(compiled);
+        body
+    }
+
+    /// Records that the statement starts to compile a foreign key action.
+    pub(super) fn start_fk_action(&self) {
+        self.0.borrow_mut().fk_actions += 1;
+    }
+
+    /// Records that the compilation of the innermost foreign key action ends,
+    /// and drops the bodies that the statement compiled for it. A trigger that
+    /// the action fires can run the same action again, before the program of
+    /// the action exists (FkActionCompileStack). Such a call is correct only
+    /// inside the action, as for the bodies of triggers (see [Self::finish]).
+    /// The statement compiles an action again at each place where it needs
+    /// the action, so it also compiles these bodies again there.
+    pub(super) fn end_fk_action(&self) {
+        let mut state = self.0.borrow_mut();
+        let fk_actions = state.fk_actions;
+        state
+            .compiled
+            .retain(|compiled| compiled.fk_actions < fk_actions);
+        state.fk_actions = fk_actions
+            .checked_sub(1)
+            .expect("the compilation of a foreign key action ends after it starts");
+    }
+}
+
+/// Records that the innermost body in `being_compiled` holds the calls of the
+/// bodies at `pending_calls` in `being_compiled`, before their programs
+/// exist. A body that calls itself needs no record: the call is always inside
+/// the body, where op_program skips it.
+fn hold_pending_calls(
+    being_compiled: &mut [BodyBeingCompiled],
+    pending_calls: impl IntoIterator<Item = usize>,
+) {
+    for pending_call in pending_calls {
+        let innermost_index = being_compiled
+            .len()
+            .checked_sub(1)
+            .expect("only a body that is being compiled calls a body before its program exists");
+        turso_assert!(
+            pending_call <= innermost_index,
+            "the statement keeps no body that calls a body whose compilation ended"
+        );
+        if pending_call < innermost_index {
+            being_compiled[innermost_index]
+                .pending_calls
+                .insert(pending_call);
         }
     }
+}
 
-    // Each parameter reads the parent register that the allocator recorded for it.
-    let param_registers =
-        std::mem::take(&mut subprogram_ctx.param_alloc.borrow_mut().param_registers);
-
-    program.emit_insn(Insn::Program {
-        param_registers: param_registers.into(),
-        program: Subprogram::PreparedProgram(built_subprogram.prepared().clone()),
-        ignore_jump_target,
-    });
-    Ok(())
+impl CompiledBody {
+    /// The body that the calls of this entry use.
+    fn firing_body(&self) -> FiringBody {
+        match &self.body {
+            Ok(body) => FiringBody::Compiled(body.clone()),
+            Err(error) => FiringBody::Failed(error.clone()),
+        }
+    }
 }
 
 /// The columns that an UPDATE assigns, by the names that its SET list
 /// wrote. UPDATE OF triggers match these names.
 #[derive(Clone, Copy)]
-pub(super) enum UpdatedColumns<'a> {
+pub(crate) enum UpdatedColumns<'a> {
     /// The names in a list, as the DO UPDATE of an UPSERT has them.
     Names(&'a [ast::Name]),
     /// The names of these SET clauses. The planner reads them in place, so
     /// that each trigger lookup does not copy the names into a list.
     SetClauses(&'a [crate::translate::plan::UpdateSetClause]),
+}
+
+/// The triggers that a statement fires at one time, BEFORE or AFTER, in the
+/// order in which they fire, each with its compiled body.
+#[derive(Default)]
+pub(crate) struct FiringTriggers {
+    triggers: Vec<FiringTrigger>,
+    /// The columns of NEW that the triggers can assign.
+    assigned_new_columns: ColumnMask,
+}
+
+impl FiringTriggers {
+    /// The columns of NEW that these triggers can assign. The statement takes
+    /// them as changed, like the columns of its SET clause.
+    pub(super) fn assigned_new_columns(&self) -> &ColumnMask {
+        &self.assigned_new_columns
+    }
+
+    /// The triggers, in the order in which they fire.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &FiringTrigger> {
+        self.triggers.iter()
+    }
+
+    /// Whether the statement fires no trigger at this time.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.triggers.is_empty()
+    }
+
+    fn push(&mut self, trigger: FiringTrigger) -> Result<()> {
+        // Only a compiled body assigns columns. The call of a body that is
+        // being compiled does not run, and the statement fails where it calls
+        // a body that does not compile.
+        if let FiringBody::Compiled(body) = &trigger.body {
+            self.assigned_new_columns
+                .union_with(body.assigned_new_columns())?;
+        }
+        self.triggers.push(trigger);
+        Ok(())
+    }
+}
+
+/// A trigger that a statement fires, with its compiled body. Only
+/// [TriggerFactory] makes one.
+#[derive(Clone)]
+pub(crate) struct FiringTrigger {
+    trigger: Arc<Trigger>,
+    body: FiringBody,
+}
+
+impl FiringTrigger {
+    /// The WHEN condition, which the firing statement compiles itself.
+    fn when(&self) -> Option<&ast::Expr> {
+        self.trigger.when_clause.as_ref()
+    }
+}
+
+/// The body of a trigger that a statement fires.
+#[derive(Clone)]
+enum FiringBody {
+    Compiled(Arc<CompiledTriggerBody>),
+    /// The body of a trigger that a statement of the body fires, directly or
+    /// through other triggers, while the body is compiled, also with another
+    /// conflict resolution, namespace or role. The call uses this body, and
+    /// reads its program when the compilation ends. The call runs only inside
+    /// the trigger, and, as in SQLite without PRAGMA recursive_triggers, a
+    /// trigger does not fire while it runs, so op_program skips the call.
+    /// Thus the call assigns no column of NEW, and it cannot abort.
+    BeingCompiled(Arc<OnceLock<Weak<PreparedProgram>>>),
+    /// The error of a body that does not compile, also of a body past the
+    /// trigger depth limit. SQLite compiles a body at the place where the
+    /// statement calls it (codeRowTrigger in trigger.c). Thus an error that
+    /// the statement finds before this place comes before the error of the
+    /// body, and the statement gets the error of the body when it emits the
+    /// call (see [emit_trigger_call]).
+    Failed(crate::LimboError),
 }
 
 /// Check if there are any triggers for a given event (regardless of time).
@@ -773,7 +723,7 @@ impl UpdatedColumns<'_> {
 /// schema when the table is not in the temp database. Temp triggers on a
 /// non-temp table are stored in the temp schema, so both schemas must be
 /// consulted for DML on any table. Returns a combined, de-duplicated list.
-pub(super) fn get_triggers_including_temp(
+fn get_triggers_including_temp(
     resolver: &Resolver,
     namespace: NamespaceRef,
     event: TriggerEvent,
@@ -931,18 +881,33 @@ fn trigger_fires_on_event(
     }
 }
 
-#[turso_macros::trace_stack(detail = trigger_event_kind(&trigger.event))]
-pub fn fire_trigger(
+/// Fires each of `triggers`, which `statement` fires for `row`.
+pub(super) fn fire_triggers(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
-    trigger: Arc<Trigger>,
-    ctx: &TriggerContext,
-    connection: &Arc<crate::Connection>,
-    namespace: NamespaceRef,
-    ignore_jump_target: BranchOffset,
+    statement: &FiringStatement<'_>,
+    triggers: &FiringTriggers,
+    row: &FiringRow,
+) -> Result<()> {
+    for trigger in triggers.iter() {
+        fire_trigger(program, resolver, statement, trigger, row)?;
+    }
+    Ok(())
+}
+
+/// Fires `trigger`, which `statement` fires for `row`: the code computes the
+/// WHEN condition of the trigger, and calls the body when the condition is
+/// true.
+#[turso_macros::trace_stack(detail = trigger_event_kind(&trigger.trigger.event))]
+fn fire_trigger(
+    program: &mut ProgramBuilder,
+    resolver: &mut Resolver,
+    statement: &FiringStatement<'_>,
+    trigger: &FiringTrigger,
+    row: &FiringRow,
 ) -> Result<()> {
     let saved_register_columns = std::mem::take(&mut resolver.register_columns);
-    populate_trigger_register_columns(resolver, ctx);
+    populate_trigger_register_columns(resolver, statement.table, row);
     let result = (|| -> Result<()> {
         // A trigger body is inlined and re-executed once per affected row. Any
         // run-once block inside it (an uncorrelated subquery, a hash or
@@ -959,26 +924,18 @@ pub fn fire_trigger(
 
         // Evaluate WHEN clause if present. The code jumps over the trigger
         // commands when it is false or NULL.
-        let skip_label = match &trigger.when_clause {
+        let skip_label = match trigger.when() {
             Some(when_clause) => Some(emit_trigger_when_clause(
                 program,
                 resolver,
-                ctx,
-                connection,
+                statement.table,
+                row,
                 when_clause,
             )?),
             None => None,
         };
 
-        execute_trigger_commands(
-            program,
-            resolver,
-            &trigger,
-            ctx,
-            connection,
-            namespace,
-            ignore_jump_target,
-        )?;
+        emit_trigger_call(program, resolver, trigger, row)?;
 
         if let Some(skip_label) = skip_label {
             program.preassign_label_to_next_insn(skip_label);
@@ -988,8 +945,62 @@ pub fn fire_trigger(
         program.preassign_label_to_next_insn(firing_end);
         Ok(())
     })();
+    resolver.release_register_columns();
     resolver.register_columns = saved_register_columns;
     result
+}
+
+/// Emits the call that fires `trigger` for `row`. This is the only way to
+/// fire a trigger. [emit_subprogram_call] adds the needs of the body to
+/// `program`. Fails with the error of the body when the body does not
+/// compile.
+///
+/// This function is not inlined, so that its values are not in the stack
+/// frame of the code on the recursive path of nested programs (see
+/// [crate::translate::translate_inner]).
+#[inline(never)]
+fn emit_trigger_call(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    trigger: &FiringTrigger,
+    row: &FiringRow,
+) -> Result<()> {
+    // The factory compiles a body without the program, so the resolver keeps
+    // a copy of the depth of the program.
+    turso_assert!(
+        resolver.fork_shared.trigger_bodies.program_depth() == program.subprogram_depth(),
+        "the resolver keeps the depth of the program that it compiles"
+    );
+    let body = match &trigger.body {
+        FiringBody::Compiled(body) => body,
+        // The call does not run (see FiringBody::BeingCompiled), so it gives
+        // no parameter, starts no transaction, and adds no needs.
+        FiringBody::BeingCompiled(being_compiled) => {
+            program.emit_insn(Insn::Program {
+                param_registers: Vec::new().into(),
+                program: Subprogram::Pending(being_compiled.clone()),
+                ignore_jump_target: row.ignore_jump_target,
+            });
+            return Ok(());
+        }
+        FiringBody::Failed(error) => return Err(error.clone()),
+    };
+    // Each parameter reads the register of its column in the row.
+    let param_registers = body
+        .reads()
+        .iter()
+        .map(|column| {
+            row.registers(column.row)
+                .expect("a trigger body reads only a row that the statement has")[column.slot]
+        })
+        .collect();
+    emit_subprogram_call(
+        program,
+        resolver,
+        body.subprogram(),
+        param_registers,
+        row.ignore_jump_target,
+    )
 }
 
 /// Emits the WHEN clause of a trigger for [fire_trigger], and a jump to the
@@ -1003,8 +1014,8 @@ pub fn fire_trigger(
 fn emit_trigger_when_clause(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
-    ctx: &TriggerContext,
-    connection: &Arc<crate::Connection>,
+    table: &BTreeTable,
+    rows: &FiringRow,
     when_clause: &ast::Expr,
 ) -> Result<BranchOffset> {
     crate::stack::trace_stack!("when_clause");
@@ -1013,19 +1024,27 @@ fn emit_trigger_when_clause(
     // NEW and OLD registers hold decoded values, so they say which
     // custom type they hold.
     let column_types =
-        column_custom_type_names(ctx.table.columns(), ctx.table.is_strict, resolver.schema());
-    rewrite_trigger_expr_for_when_clause(&mut when_expr, ctx, &column_types)?;
+        column_custom_type_names(table.columns(), table.is_strict, resolver.schema());
+    rewrite_trigger_expr_for_when_clause(&mut when_expr, table, rows, &column_types)?;
 
     // Plan and emit any subqueries in the WHEN clause (e.g. IN (SELECT ...), EXISTS, scalar subqueries).
     // This transforms InSelect/Exists/Subquery nodes into SubqueryResult nodes that translate_expr can handle.
     let mut subqueries = Vec::new();
+    // The statement that fires the trigger runs on the connection of the
+    // bodies, which the factory also reads (see TriggerFactory::of).
+    let connection = resolver
+        .fork_shared
+        .trigger_bodies
+        .settings()
+        .connection
+        .clone();
     plan_subqueries_in_expr_without_from_clause(
         program,
         &mut subqueries,
         &mut when_expr,
         &BindScope::default(),
         resolver,
-        connection,
+        &connection,
     )?;
     // Emit the planned subqueries so their results are available when we evaluate the WHEN expression.
     // Always treat these as correlated (no `Once` caching) because the WHEN clause is evaluated
@@ -1062,18 +1081,13 @@ fn trigger_event_kind(event: &TriggerEvent) -> &'static str {
     }
 }
 
-fn trigger_command_kind(command: &ast::TriggerCmd) -> &'static str {
-    match command {
-        ast::TriggerCmd::Insert { .. } => "insert",
-        ast::TriggerCmd::Update { .. } => "update",
-        ast::TriggerCmd::Delete { .. } => "delete",
-        ast::TriggerCmd::Select(_) => "select",
-    }
-}
-
-fn populate_trigger_register_columns(resolver: &mut Resolver, ctx: &TriggerContext) {
-    populate_trigger_row_register_columns(resolver, &ctx.table, ctx.new_registers.as_deref());
-    populate_trigger_row_register_columns(resolver, &ctx.table, ctx.old_registers.as_deref());
+fn populate_trigger_register_columns(
+    resolver: &mut Resolver,
+    table: &BTreeTable,
+    rows: &FiringRow,
+) {
+    populate_trigger_row_register_columns(resolver, table, rows.registers(TriggerRow::New));
+    populate_trigger_row_register_columns(resolver, table, rows.registers(TriggerRow::Old));
 }
 
 /// NEW/OLD registers hold one register per table column followed by the rowid.
@@ -1090,7 +1104,7 @@ fn populate_trigger_row_register_columns(
         registers.len() == columns.len() + 1,
         "a trigger row has one register per column and one for the rowid"
     );
-    resolver.register_columns.reserve(registers.len());
+    resolver.register_columns_mut().reserve(registers.len());
     for (column, &register) in columns.iter().zip(registers) {
         let register_column =
             RegisterColumn::trigger_row_column(column, table.is_strict, resolver.schema());
@@ -1108,11 +1122,12 @@ fn populate_trigger_row_register_columns(
 #[turso_macros::trace_stack]
 fn rewrite_trigger_expr_for_when_clause(
     expr: &mut ast::Expr,
-    ctx: &TriggerContext,
+    table: &BTreeTable,
+    rows: &FiringRow,
     column_types: &[Option<Box<ast::Type>>],
 ) -> Result<()> {
     walk_expr_mut(expr, &mut |e: &mut ast::Expr| -> Result<WalkControl> {
-        rewrite_trigger_expr_single_for_when_clause(e, ctx, column_types, false)?;
+        rewrite_trigger_expr_single_for_when_clause(e, table, rows, column_types, false)?;
         Ok(WalkControl::Continue)
     })?;
     Ok(())
@@ -1121,21 +1136,22 @@ fn rewrite_trigger_expr_for_when_clause(
 /// Rewrite NEW/OLD references in all expressions within a SELECT statement for trigger WHEN clauses.
 fn rewrite_expressions_in_select_for_when_clause(
     select: &mut ast::Select,
-    ctx: &TriggerContext,
+    table: &BTreeTable,
+    rows: &FiringRow,
     column_types: &[Option<Box<ast::Type>>],
 ) -> Result<()> {
     rewrite_select_expressions(select, &mut |e: &mut ast::Expr| {
-        rewrite_trigger_expr_single_for_when_clause(e, ctx, column_types, true)
+        rewrite_trigger_expr_single_for_when_clause(e, table, rows, column_types, true)
     })
 }
 
 fn rewrite_trigger_expr_single_for_when_clause(
     expr: &mut ast::Expr,
-    ctx: &TriggerContext,
+    table: &BTreeTable,
+    rows: &FiringRow,
     column_types: &[Option<Box<ast::Type>>],
     allow_non_trigger_qualified: bool,
 ) -> Result<()> {
-    let table = &ctx.table;
     let decoded_column = |register: usize, column: usize| Expr::Register {
         register,
         custom_type: column_types[column].clone(),
@@ -1144,20 +1160,18 @@ fn rewrite_trigger_expr_single_for_when_clause(
         // Bare column references are not valid in trigger WHEN clauses.
         // Per SQLite docs, columns must be qualified with NEW or OLD.
         Expr::Id(name) if !allow_non_trigger_qualified => {
-            if table.get_column(name.as_str()).is_some()
+            let name = name.as_str();
+            if table.get_column(name).is_some()
                 || ROWID_STRS
                     .iter()
-                    .any(|s| crate::schema::ident::same(table.name.rules(), s, name.as_str()))
+                    .any(|s| crate::schema::ident::same(table.name.rules(), s, name))
             {
-                crate::bail_parse_error!(
-                    "no such column: {}",
-                    normalize_ident(table.name.rules(), name.as_str())
-                );
+                crate::bail_parse_error!("no such column: {}", name);
             }
             return Ok(());
         }
         Expr::Exists(select) | Expr::Subquery(select) => {
-            rewrite_expressions_in_select_for_when_clause(select, ctx, column_types)?;
+            rewrite_expressions_in_select_for_when_clause(select, table, rows, column_types)?;
             return Ok(());
         }
         Expr::InSelect {
@@ -1165,47 +1179,31 @@ fn rewrite_trigger_expr_single_for_when_clause(
             lhs: _lhs,
             not: _not,
         } => {
-            rewrite_expressions_in_select_for_when_clause(rhs, ctx, column_types)?;
+            rewrite_expressions_in_select_for_when_clause(rhs, table, rows, column_types)?;
             return Ok(());
         }
         Expr::Qualified(ns, col) | Expr::DoublyQualified(_, ns, col) => {
-            let rules = table.name.rules();
-            if let Some(row) = TriggerRow::from_qualifier(ns.as_str()) {
-                let Some(registers) = ctx.row_registers(row) else {
-                    return Err(row.not_available_error());
-                };
+            let reference =
+                resolve_row_reference(table, ns, col, |row| rows.registers(row).is_some())?;
+            if let Some((row, column)) = reference {
+                let registers = rows
+                    .registers(row)
+                    .expect("resolve_row_reference refuses a row that the trigger does not have");
                 let rowid_register = *registers
                     .last()
                     .expect("a trigger row has a rowid register");
-                if let Some((idx, col_def)) = table.get_column(col.as_str()) {
+                *expr = match column {
                     // NEW of a rowid alias column reads the rowid register.
-                    *expr = if row == TriggerRow::New && col_def.is_rowid_alias() {
+                    Some((_, col_def)) if row == TriggerRow::New && col_def.is_rowid_alias() => {
                         Expr::register(rowid_register)
-                    } else {
-                        decoded_column(registers[idx], idx)
-                    };
-                    return Ok(());
-                }
-                if ROWID_STRS
-                    .iter()
-                    .any(|s| crate::schema::ident::same(rules, s, col.as_str()))
-                {
-                    *expr = Expr::register(rowid_register);
-                    return Ok(());
-                }
-                bail_parse_error!(
-                    "no such column in {}: {}",
-                    row.name(),
-                    normalize_ident(rules, col.as_str())
-                );
+                    }
+                    Some((idx, _)) => decoded_column(registers[idx], idx),
+                    None => Expr::register(rowid_register),
+                };
+                return Ok(());
             }
-
             if !allow_non_trigger_qualified {
-                bail_parse_error!(
-                    "no such column: {}.{}",
-                    normalize_ident(rules, ns.as_str()),
-                    normalize_ident(rules, col.as_str())
-                );
+                bail_parse_error!("no such column: {}.{}", ns.as_str(), col.as_str());
             }
         }
         _ => {}
@@ -1213,3 +1211,42 @@ fn rewrite_trigger_expr_single_for_when_clause(
 
     Ok(())
 }
+
+/// Resolves the reference `ns.col` in a trigger on `table`, for the body and
+/// the WHEN clause of the trigger. None if `ns` is not NEW or OLD: then the
+/// reference names a table of the statement. Otherwise the row, and the
+/// index and the definition of the column that `col` names, or None in place
+/// of the column for a name of the rowid that is not a column of the table.
+/// Fails if `has_row` says that the trigger does not have the row, or if
+/// `col` names neither. The lookups compare the names by the rules of the
+/// dialect, and an error names them as the statement writes them, as in
+/// SQLite.
+fn resolve_row_reference<'a>(
+    table: &'a BTreeTable,
+    ns: &ast::Name,
+    col: &ast::Name,
+    has_row: impl FnOnce(TriggerRow) -> bool,
+) -> Result<Option<RowReference<'a>>> {
+    let (ns, col) = (ns.as_str(), col.as_str());
+    let Some(row) = TriggerRow::from_qualifier(ns) else {
+        return Ok(None);
+    };
+    if !has_row(row) {
+        return Err(row.not_available_error());
+    }
+    if let Some(column) = table.get_column(col) {
+        return Ok(Some((row, Some(column))));
+    }
+    if ROWID_STRS
+        .iter()
+        .any(|s| crate::schema::ident::same(table.name.rules(), s, col))
+    {
+        return Ok(Some((row, None)));
+    }
+    bail_parse_error!("no such column: {ns}.{col}");
+}
+
+/// A reference to NEW or OLD, as [resolve_row_reference] resolves it: the
+/// row, and the index and the definition of the column that the reference
+/// names, or None in place of the column for a name of the rowid.
+type RowReference<'a> = (TriggerRow, Option<(usize, &'a Column)>);

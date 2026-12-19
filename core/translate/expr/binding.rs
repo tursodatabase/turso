@@ -41,39 +41,39 @@ pub struct BindScope<'a> {
     // Inputs: what a name in the clause can find.
     /// Result columns whose aliases the clause can name. Empty when the clause
     /// cannot name aliases.
-    pub aliases: &'a [ResultSetColumn],
+    pub(in crate::translate) aliases: &'a [ResultSetColumn],
     /// A bare name is an alias before it is a column, as in ORDER BY.
-    pub aliases_before_columns: bool,
+    pub(in crate::translate) aliases_before_columns: bool,
     /// True when an alias that is a whole term means the result column itself, as a column number
     /// does, so a subquery in the column is not copied. Example: `ORDER BY m` in
     /// `SELECT (SELECT max(y) FROM u) AS m FROM t ORDER BY m` in PostgreSQL.
     pub(in crate::translate) alias_is_result_column: bool,
     /// Joined tables of the query that the clause cannot name.
-    pub hidden_tables: &'a [TableInternalId],
+    pub(in crate::translate) hidden_tables: &'a [TableInternalId],
     /// Tables of the clause that are a row in registers, in no FROM clause:
     /// the `excluded` row of an upsert's DO UPDATE (SQLite's NC_UUpsert in
     /// resolve.c lookupName) and the row of RETURNING (NC_UBaseReg in
     /// trigger.c codeReturningTrigger).
-    pub pseudo_tables: &'a [TableInternalId],
+    pub(in crate::translate) pseudo_tables: &'a [TableInternalId],
     /// The clause of the enclosing query that contains this query.
     pub parent: Option<&'a BindScope<'a>>,
     /// The scope is the tables on the left of a LATERAL subquery, which the
     /// subquery can name. These tables are in the FROM clause that contains
     /// the subquery, so they are not an enclosing query of the subquery for
     /// [crate::dialect::Visibility::enclosing_queries].
-    pub(crate) lateral: bool,
+    pub(in crate::translate) lateral: bool,
     /// The clause cannot name the enclosing queries, as
     /// [crate::dialect::Visibility::enclosing_queries] is false for it. It
     /// can still name the tables of a LATERAL scope in `parent`.
-    pub(crate) hides_enclosing_queries: bool,
+    pub(in crate::translate) hides_enclosing_queries: bool,
     /// The CTEs that a FROM clause in this clause can name.
-    pub(crate) ctes: Option<&'a CteScope<'a>>,
+    pub(in crate::translate) ctes: Option<&'a CteScope<'a>>,
 
     // Inputs: what the clause is and what it allows.
     /// The clause, which decides when the subqueries in it are evaluated.
-    pub clause: SubqueryOrigin,
+    pub(in crate::translate) clause: SubqueryOrigin,
     /// The clause can call an aggregate, as SQLite's NC_AllowAgg.
-    pub allows_aggregates: bool,
+    pub(in crate::translate) allows_aggregates: bool,
     /// The query computes the aggregate calls of the clause, as SQLite's
     /// sqlite3Select gives the clause to sqlite3ExprAnalyzeAggList: the
     /// result columns, HAVING, and the ORDER BY of an aggregate query that
@@ -82,11 +82,11 @@ pub struct BindScope<'a> {
     /// until the query is coded. The PostgreSQL dialect reports it at once,
     /// but not in ORDER BY. Only those clauses set it. The scope of the query
     /// does not, so that no other clause gets it by accident.
-    pub(crate) computes_aggregates: bool,
+    pub(in crate::translate) computes_aggregates: bool,
     /// The clause can call a window function, as SQLite's NC_AllowWin: the
     /// result columns and ORDER BY of a SELECT, but not the arguments of a
     /// call in them.
-    pub(crate) allows_windows: bool,
+    pub(in crate::translate) allows_windows: bool,
     /// True when the whole expression can be a set-returning call, as in
     /// `SELECT generate_series(1, 3)`. Only `bind_result_columns` sets it.
     pub(in crate::translate) allows_set_returning: bool,
@@ -94,19 +94,19 @@ pub struct BindScope<'a> {
     /// query (select.c:1433, selectInnerLoop with SRT_Exists) and its ORDER
     /// BY, which it drops (select.c:7475, IgnorableDistinct). A subquery in
     /// the clause does not read the aggregates that it names.
-    pub(crate) never_evaluated: bool,
+    pub(in crate::translate) never_evaluated: bool,
     /// The scope is the enclosing clause that a subquery in a FROM clause
     /// sees, as SQLite's NameContext with nNestedSelect > 0 (resolve.c:1908).
     /// The query of that FROM clause is between them, but SQLite does not
     /// count it when it copies an alias (resolveAlias, incrAggFunctionDepth).
-    pub(crate) nested_from_clause: bool,
+    pub(in crate::translate) nested_from_clause: bool,
     /// The clause is an expression of one table's schema, as SQLite's
     /// NC_IsDDL with the type flag of sqlite3ResolveSelfReference.
-    pub(crate) self_reference: Option<SelfReference>,
+    pub(in crate::translate) self_reference: Option<SelfReference>,
     /// The schema expression comes from the stored schema, as when SQLite's
     /// init.busy is set. A call of an unknown function is then not an error
     /// here. It fails when a statement translates the call.
-    pub(crate) stored_schema: bool,
+    pub(in crate::translate) stored_schema: bool,
     /// True for a column DEFAULT that the statement writes, as in `CREATE TABLE t (a int
     /// DEFAULT 1)`. A DEFAULT cannot read a column, so it has no [SelfReference].
     pub(in crate::translate) column_default: bool,
@@ -121,18 +121,19 @@ pub struct BindScope<'a> {
     /// adds to them. It is `None` when there is no query: in a schema
     /// expression, which cannot have a subquery, and in the scope of a
     /// statement before it binds one of its clauses.
-    pub(crate) query: Option<&'a QueryBindContext>,
+    pub(in crate::translate) query: Option<&'a QueryBindContext>,
     /// The cell that holds the error of a misused aggregate call in the
     /// clause, in place of [QueryBindContext::codegen_error]. ORDER BY has
     /// its own, as SQLite drops the error of a term that it does not code.
-    pub(crate) held_error: Option<&'a std::cell::RefCell<Option<LimboError>>>,
+    pub(in crate::translate) held_error: Option<&'a std::cell::RefCell<Option<LimboError>>>,
     /// What the arguments of the aggregate call being bound read, when the
     /// clause is inside these arguments.
-    pub(crate) outer_reads: Option<&'a std::cell::RefCell<SubqueryOuterReads>>,
+    pub(in crate::translate) outer_reads: Option<&'a std::cell::RefCell<SubqueryOuterReads>>,
     /// The aggregates of enclosing queries that the subquery this clause
     /// contains reads. Only the scope that a subquery names as its parent has
     /// it.
-    pub(crate) subquery_reads_aggregate: Option<&'a std::cell::RefCell<SubqueryOuterReads>>,
+    pub(in crate::translate) subquery_reads_aggregate:
+        Option<&'a std::cell::RefCell<SubqueryOuterReads>>,
 }
 
 /// Who calls the typer's `finish_expr` on a clause's expression, which applies the clause's rule.
@@ -160,7 +161,7 @@ pub(crate) enum FinishMode {
 #[derive(Debug, Default)]
 pub(crate) struct QueryBindContext {
     /// The subqueries of the query. Binding a subquery expression adds it here.
-    pub(crate) subqueries: std::cell::RefCell<Vec<NonFromClauseSubquery>>,
+    pub(in crate::translate) subqueries: std::cell::RefCell<Vec<NonFromClauseSubquery>>,
     /// The clause, text and id of the first copy of each scalar subquery bound
     /// in the query, so that a later copy can name it as its
     /// [NonFromClauseSubquery::same_query].
@@ -169,7 +170,7 @@ pub(crate) struct QueryBindContext {
         std::cell::RefCell<Vec<(SubqueryOrigin, ast::Select, TableInternalId)>>,
     /// The aggregates of the query, as SQLite's AggInfo. Binding an aggregate
     /// call that the query computes adds it here.
-    pub(crate) aggregates: std::cell::RefCell<Vec<crate::translate::plan::Aggregate>>,
+    pub(in crate::translate) aggregates: std::cell::RefCell<Vec<crate::translate::plan::Aggregate>>,
     /// The windows and named windows of the query. Binding a window function
     /// call links it to its window here, as sqlite3WindowLink.
     #[allow(clippy::type_complexity)]
@@ -183,7 +184,7 @@ pub(crate) struct QueryBindContext {
     /// the statement, and codes no part that it drops, so the error is
     /// reported only when the query is coded. Only a SELECT moves the error
     /// into its plan. Another context drops it.
-    pub(crate) codegen_error: std::cell::RefCell<Option<LimboError>>,
+    pub(in crate::translate) codegen_error: std::cell::RefCell<Option<LimboError>>,
     /// The function scan that [bind_set_returning_call] added for a result column.
     /// Example: the scan of `generate_series` in `SELECT generate_series(1, 3) FROM t`.
     pub(in crate::translate) set_returning_scan: std::cell::Cell<Option<TableInternalId>>,
@@ -191,7 +192,9 @@ pub(crate) struct QueryBindContext {
 
 impl QueryBindContext {
     /// The context of a SELECT whose WINDOW clause has `named_windows`.
-    pub(crate) fn select(named_windows: Vec<crate::translate::plan::NamedWindowDef>) -> Self {
+    pub(in crate::translate) fn select(
+        named_windows: Vec<crate::translate::plan::NamedWindowDef>,
+    ) -> Self {
         QueryBindContext {
             windows: std::cell::RefCell::new((Vec::new(), named_windows)),
             ..QueryBindContext::default()
@@ -291,7 +294,7 @@ impl SelfReference {
 /// sqlite3ReferencesSrcList, it also counts what the subqueries in them read
 /// from outside the subqueries.
 #[derive(Debug, Default)]
-pub(crate) struct SubqueryOuterReads {
+pub(in crate::translate) struct SubqueryOuterReads {
     /// The nearest query whose column is read.
     column_depth: Option<usize>,
     /// The nearest query that computes an aggregate call in them, and the
@@ -333,7 +336,7 @@ impl BindScope<'_> {
 
     /// The scope that a query in this clause starts from: its parent is this
     /// clause.
-    pub(crate) fn nested(&self) -> BindScope<'_> {
+    pub(in crate::translate) fn nested(&self) -> BindScope<'_> {
         BindScope {
             parent: Some(self),
             ..self.root()
@@ -360,7 +363,7 @@ impl BindScope<'_> {
 
     /// A copy of this scope that differs only in its clause, which is
     /// `clause`.
-    pub(crate) fn in_clause(self, clause: SubqueryOrigin) -> Self {
+    pub(in crate::translate) fn in_clause(self, clause: SubqueryOrigin) -> Self {
         BindScope { clause, ..self }
     }
 
@@ -381,7 +384,7 @@ impl BindScope<'_> {
     /// FROM clause: the joined tables of `tables`, except the hidden ones, at
     /// scope depth 0, and the outer tables of `tables` that this clause can
     /// name, one level deeper.
-    pub(crate) fn flatten(
+    pub(in crate::translate) fn flatten(
         &self,
         tables: &TableReferences,
     ) -> Result<crate::alloc::Vec<OuterQueryReference>> {
@@ -421,7 +424,7 @@ impl BindScope<'_> {
 /// reference against a single candidate table whose identifier already
 /// matches `<tbl>`.
 #[derive(Debug, Clone, Copy)]
-pub(super) enum QualifiedMatch {
+enum QualifiedMatch {
     /// `<id>` named a real column on the candidate table.
     Column {
         col_idx: usize,
@@ -446,7 +449,7 @@ pub(super) enum QualifiedMatch {
 ///   * `Ok(None)` — `<id>` is not present on this ref.
 ///   * `Err(_)` — `<id>` is a rowid alias but the btree has no rowid
 ///     (definitively invalid; reported as "no such column: <id>" per SQLite).
-pub(super) fn resolve_qualified_on_ref(
+fn resolve_qualified_on_ref(
     table: &Table,
     internal_id: TableInternalId,
     normalized_id: &str,
@@ -842,7 +845,7 @@ fn analyze_self_reference(
             }),
             unmatched_right_rows_plan: None,
             table: table.clone(),
-            identifier: table.name().to_ascii_lowercase(),
+            identifier: table.name().to_ascii_lowercase().into(),
             has_alias: false,
             internal_id,
             join_info: None,
@@ -3583,7 +3586,7 @@ fn not_valid_in_schema(
 /// Whether the node `expr` is a call of a window function: a call with an
 /// OVER clause, or a call of a function that only runs over a window, such as
 /// row_number(). The expressions in the call are not checked.
-pub(crate) fn is_window_function_call(expr: &Expr, resolver: &Resolver<'_>) -> bool {
+pub(super) fn is_window_function_call(expr: &Expr, resolver: &Resolver<'_>) -> bool {
     match expr {
         Expr::FunctionCall {
             name,
@@ -4139,7 +4142,7 @@ fn add_read_to_aggregate_calls(scope: &BindScope<'_>, depth: usize) {
 /// Calls `f` with each table of the enclosing queries that `plan` and the
 /// subqueries in it read. The subqueries of a bound subquery are not planned
 /// yet, so their reads are not in the outer tables of `plan`.
-pub(crate) fn for_each_outer_read(
+pub(in crate::translate) fn for_each_outer_read(
     plan: &crate::translate::plan::Plan,
     f: &mut dyn FnMut(&OuterQueryReference) -> Result<()>,
 ) -> Result<()> {
@@ -4362,7 +4365,7 @@ fn missing_row_marker(table: &Table, internal_id: TableInternalId) -> Result<ast
 /// A record with a field for each name and value of `fields`, which are the
 /// columns of a row. With a `missing_row_marker`, the record is NULL when the
 /// marker is NULL.
-pub(crate) fn record_of_row(
+fn record_of_row(
     fields: impl IntoIterator<Item = (String, Box<ast::Expr>)>,
     missing_row_marker: Option<ast::Expr>,
 ) -> ast::Expr {
@@ -5020,7 +5023,7 @@ pub(super) fn extract_string_literal(expr: &ast::Expr) -> crate::Result<String> 
 /// `referenced_tables` is `None` and columns use `SELF_TABLE`. We fall back
 /// to the Resolver's `SelfTableContext::ForDML` to obtain column metadata.
 /// Resolve the TypeDef for a column expression (Column or DML self-table column).
-pub(super) fn resolve_typedef_from_column(
+fn resolve_typedef_from_column(
     expr: &ast::Expr,
     referenced_tables: Option<&TableReferences>,
     resolver: &Resolver,
@@ -5115,7 +5118,7 @@ pub(super) fn resolve_struct_from_expr(
 }
 
 /// Get the type string for a column
-pub(super) fn resolve_column_type_str(
+fn resolve_column_type_str(
     table: ast::TableInternalId,
     column: usize,
     referenced_tables: Option<&TableReferences>,
@@ -5133,7 +5136,7 @@ pub(super) fn resolve_column_type_str(
 }
 
 /// Result of finding a column with a custom (struct/union) type across joined tables.
-pub(super) struct CustomTypeColumnMatch<'a> {
+struct CustomTypeColumnMatch<'a> {
     table_id: TableInternalId,
     col_idx: usize,
     is_rowid_alias: bool,
@@ -5143,7 +5146,7 @@ pub(super) struct CustomTypeColumnMatch<'a> {
 /// Search the joined tables, except those in `excluded`, for a column named `col_name` with a struct/union type.
 /// Errors on ambiguity (>1 match). Returns `None` if no match.
 #[turso_macros::trace_stack]
-pub(super) fn find_custom_type_column<'a>(
+fn find_custom_type_column<'a>(
     referenced_tables: &TableReferences,
     col_name: &str,
     resolver: &'a Resolver<'a>,
@@ -5187,7 +5190,7 @@ pub(super) fn find_custom_type_column<'a>(
 /// Build an `Expr::FieldAccess { base: Expr::Column { ... }, field, resolved }` node,
 /// resolving the field index via `resolve_field_access`. Fails when `td` has no
 /// such field or variant.
-pub(super) fn make_field_access_expr(
+fn make_field_access_expr(
     table_id: TableInternalId,
     col_idx: usize,
     is_rowid_alias: bool,
@@ -5228,7 +5231,7 @@ pub(super) fn make_field_access_expr(
 /// a variant with struct type, and `chat_id` is a struct field).
 ///
 /// Returns the nested FieldAccess expr plus table_id/col_idx for `mark_column_used`.
-pub(super) fn try_resolve_nested_field_access<'a>(
+fn try_resolve_nested_field_access<'a>(
     referenced_tables: &TableReferences,
     col_name: &str,
     mid_name: &str,
@@ -5285,7 +5288,7 @@ pub(super) fn try_resolve_nested_field_access<'a>(
 }
 
 /// Resolve a field/variant name against a TypeDef to produce a FieldAccessResolution.
-pub(super) fn resolve_field_access(
+fn resolve_field_access(
     td: &crate::schema::TypeDef,
     field_name: &str,
 ) -> Option<ast::FieldAccessResolution> {
@@ -5305,7 +5308,7 @@ pub(super) fn resolve_field_access(
 /// (for arity and literal checks). Catching errors here avoids wasting
 /// optimizer and translation cycles on invalid queries, and keeps the
 /// translate_expr match arms focused purely on register allocation and codegen.
-pub(super) fn validate_custom_type_function_call(
+fn validate_custom_type_function_call(
     name: &str,
     args: &[Box<ast::Expr>],
     resolver: &Resolver<'_>,

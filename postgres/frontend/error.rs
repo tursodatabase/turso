@@ -73,7 +73,7 @@ pub fn sqlstate_error(
 
 /// PostgreSQL's `feature_not_supported` error, reading "`what` is not
 /// supported".
-pub fn not_supported(what: impl std::fmt::Display) -> LimboError {
+pub(crate) fn not_supported(what: impl std::fmt::Display) -> LimboError {
     sqlstate_error(
         ERRCODE_FEATURE_NOT_SUPPORTED,
         format!("{what} is not supported"),
@@ -88,7 +88,7 @@ pub(crate) fn division_by_zero() -> LimboError {
 
 /// Like `sqlstate_error`, with the HINT `hint`: how to get the same result in
 /// a way that tursopg supports.
-pub fn sqlstate_error_with_hint(
+pub(crate) fn sqlstate_error_with_hint(
     sqlstate: &'static str,
     message: impl Into<String>,
     hint: impl Into<String>,
@@ -105,7 +105,7 @@ const DROP_CASCADE_HINT: &str = "Use DROP ... CASCADE to drop the dependent obje
 
 /// The error of a DROP of several objects that `error` refused because other
 /// objects depend on one of them. PostgreSQL does not say which one.
-pub fn several_dropped_objects_have_dependents(error: LimboError) -> LimboError {
+pub(crate) fn several_dropped_objects_have_dependents(error: LimboError) -> LimboError {
     let LimboError::DependentObjects(refusal) = error else {
         return error;
     };
@@ -119,7 +119,7 @@ pub fn several_dropped_objects_have_dependents(error: LimboError) -> LimboError 
 
 /// The error of a DROP that names a relation of another kind than the one
 /// it drops, with the DROP statement that removes that kind.
-pub fn wrong_relation_kind(name: &str, expected_kind: &str, kind: &str) -> LimboError {
+pub(crate) fn wrong_relation_kind(name: &str, expected_kind: &str, kind: &str) -> LimboError {
     LimboError::Dialect(Box::new(DialectError {
         code: ERRCODE_WRONG_OBJECT_TYPE,
         message: format!("\"{name}\" is not a {expected_kind}"),

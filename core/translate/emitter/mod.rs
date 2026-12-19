@@ -21,7 +21,7 @@ use super::{
         TableReferences,
     },
     planner::TableMask,
-    trigger_exec::{get_triggers_including_temp, has_triggers_including_temp},
+    trigger_exec::has_triggers_including_temp,
     window::WindowMetadata,
 };
 use crate::alloc::{TryClone, TursoIteratorExt};
@@ -41,6 +41,7 @@ use crate::statement::StatementOrigin;
 use crate::translate::expr::expr_type::{column_type, BuiltinType, ExprType};
 use crate::translate::fkeys::FkActionCompileStack;
 use crate::translate::plan::{ColumnMask, QueryDestination};
+use crate::translate::trigger_exec::{TriggerBodies, TriggerFactory};
 use crate::vdbe::{
     affinity::Affinity,
     builder::{
@@ -58,6 +59,7 @@ use crate::{
     util::{exprs_are_equivalent, parse_numeric_literal},
     CaptureDataChangesExt, Connection, DatabaseCatalog, LimboError, Result, RwLock, SymbolTable,
 };
+use compact_str::CompactString;
 use rustc_hash::FxHashMap as HashMap;
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -65,11 +67,11 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use turso_macros::turso_assert;
 
-pub(crate) mod delete;
-pub(crate) mod gencol;
-pub(crate) mod new_values;
-pub(crate) mod select;
-pub(crate) mod update;
+pub(super) mod delete;
+pub(super) mod gencol;
+pub(super) mod new_values;
+pub(super) mod select;
+pub(super) mod update;
 
 /// Initialize EXISTS subquery result registers to 0, but only for subqueries that haven't
 /// been evaluated yet (i.e., correlated subqueries that will be evaluated in the loop).
@@ -112,23 +114,23 @@ fn init_exists_result_regs(
 #[derive(Debug, Clone)]
 pub struct CachedExprReg<'a> {
     pub expr: Cow<'a, ast::Expr>,
-    pub reg: usize,
+    reg: usize,
     /// The [Resolver::query_level] of the query that computes the aggregate
     /// call `expr` into `reg`, or None if `expr` is not such a call.
-    pub aggregate_of_query_level: Option<usize>,
+    aggregate_of_query_level: Option<usize>,
 }
 
 /// Whether SQLite's DQS (double-quoted strings) misfeature is enabled for DML.
 /// When `Enabled`, unresolved double-quoted identifiers fall back to string literals;
 /// when `Disabled`, they raise "no such column" errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DoubleQuotedDml {
+pub(crate) enum DoubleQuotedDml {
     Enabled,
     Disabled,
 }
 
 impl DoubleQuotedDml {
-    pub fn is_enabled(self) -> bool {
+    pub(super) fn is_enabled(self) -> bool {
         matches!(self, DoubleQuotedDml::Enabled)
     }
 }
@@ -145,11 +147,11 @@ impl From<bool> for DoubleQuotedDml {
 
 pub struct Resolver<'a> {
     pub(crate) catalog: CatalogContext<'a>,
-    pub expr_to_reg_cache_enabled: bool,
+    pub(super) expr_to_reg_cache_enabled: bool,
     /// Cache entries for previously translated expressions.
-    pub expr_to_reg_cache: Vec<CachedExprReg<'a>>,
+    pub(super) expr_to_reg_cache: Vec<CachedExprReg<'a>>,
     /// The number of queries that the code being made is nested in.
-    pub(crate) query_level: usize,
+    query_level: usize,
     /// The column each register stands for, where column references were
     /// rewritten to Expr::Register: index expressions and partial index WHERE
     /// clauses during INSERT and UPDATE, UPSERT DO UPDATE, and NEW./OLD. in
@@ -157,7 +159,7 @@ pub struct Resolver<'a> {
     /// affinity and collation. Analogous to SQLite's iSelfTab mechanism, but
     /// operates as a side-channel since limbo rewrites the AST rather than
     /// redirecting column reads at codegen time.
-    pub register_columns: HashMap<usize, RegisterColumn>,
+    pub(super) register_columns: HashMap<usize, RegisterColumn>,
     /// The planned subqueries that give one row, and the types of the result
     /// columns of the planned IN subqueries.
     pub(super) subqueries: Rc<PlannedSubqueries>,
@@ -169,30 +171,30 @@ pub struct Resolver<'a> {
     self_table_scope: RefCell<Option<Box<SelfTableScope>>>,
     /// Controls whether unresolved double-quoted identifiers fall back to string
     /// literals (SQLite's DQS misfeature) in DML statements.
-    pub dqs_dml: DoubleQuotedDml,
-    pub(crate) automatic_index: bool,
+    pub(super) dqs_dml: DoubleQuotedDml,
+    pub(super) automatic_index: bool,
     /// Whether `PRAGMA defer_foreign_keys` is on for the connection.
-    pub defer_foreign_keys: bool,
+    pub(super) defer_foreign_keys: bool,
     #[cfg(feature = "simulator")]
     subquery_unnesting_mode: crate::SubqueryUnnestingMode,
     /// The state that the resolver shares with its forks.
     pub(super) fork_shared: Rc<ForkShared>,
     /// The statement is compiled for a role that is not a superuser, which may
     /// not use a sequence or a PRAGMA anywhere, including inside a view.
-    pub(crate) role_is_not_superuser: bool,
+    pub(super) role_is_not_superuser: bool,
     /// The privileges on relations that the statement needs, which it checks
     /// when it starts to run. Forks share them, because they compile parts
     /// of the same statement.
-    pub(crate) required_permissions: RequiredPermissions,
+    pub(super) required_permissions: RequiredPermissions,
     /// The role whose access row-level security limits in the statement being
     /// compiled. Every caller of [`Resolver::new`] says which role it is, so
     /// that compiling a statement as the superuser is a visible choice: the
     /// engine makes it for the statements it runs on its own behalf and
     /// inside [`Resolver::as_superuser`].
-    pub(crate) row_security_role: RoleId,
+    pub(super) row_security_role: RoleId,
     /// Who prepared the statement being compiled: the connection's user or
     /// the engine. Every caller of [`Resolver::new`] says which.
-    pub(crate) origin: StatementOrigin,
+    origin: StatementOrigin,
     /// The statement's typer. Forks share it, because they compile parts of the same statement.
     pub(super) typing: crate::translate::typing::TyperHandle,
 }
@@ -208,6 +210,9 @@ pub(super) struct ForkShared {
     /// self-referential `ON DELETE CASCADE` could fail to see that its own
     /// action program is already being built.
     pub(super) fk_action_compile_stack: FkActionCompileStack,
+    /// The trigger bodies that the statement compiles. Forks share them,
+    /// because they compile parts of the same statement.
+    pub(super) trigger_bodies: TriggerBodies,
     /// Number of active SELECT scopes, including the outermost query.
     query_nesting_depth: Cell<usize>,
 }
@@ -215,17 +220,17 @@ pub(super) struct ForkShared {
 /// The column a register stands for in [Resolver::register_columns].
 #[derive(Debug, Clone)]
 pub struct RegisterColumn {
-    pub affinity: Affinity,
+    pub(super) affinity: Affinity,
     /// None for the rowid, which has no collation.
     pub collation: Option<TextCollation>,
     /// The column's declared type, such as `integer[]` or `numeric(10, 2)`.
-    pub(crate) column_type: ExprType,
+    pub(super) column_type: ExprType,
 }
 
 impl RegisterColumn {
     /// A column of the table being written, with its affinity, collation and
     /// type.
-    pub fn table_column(column: &Column, is_strict: bool, schema: &Schema) -> Self {
+    pub(super) fn table_column(column: &Column, is_strict: bool, schema: &Schema) -> Self {
         Self {
             affinity: column.affinity(),
             collation: crate::translate::collate::column_collation(column),
@@ -236,7 +241,7 @@ impl RegisterColumn {
     /// NEW.x or OLD.x in a trigger. It has the collation and type of column x
     /// but, as in SQLite, no affinity unless x is the rowid alias.
     /// See https://www.sqlite.org/forum/forumpost/819f2d6627
-    pub fn trigger_row_column(column: &Column, is_strict: bool, schema: &Schema) -> Self {
+    pub(super) fn trigger_row_column(column: &Column, is_strict: bool, schema: &Schema) -> Self {
         Self {
             affinity: if column.is_rowid_alias() {
                 Affinity::Integer
@@ -333,23 +338,23 @@ impl PlannedSubqueries {
 
 /// What the outer query knows about the result columns of a subquery that
 /// gives one row, such as `(SELECT e FROM u)` or `(SELECT x, y FROM v)`.
-pub(crate) struct RowValueSubquery {
-    pub(crate) columns: Vec<RowValueSubqueryColumn>,
+pub(super) struct RowValueSubquery {
+    pub(super) columns: Vec<RowValueSubqueryColumn>,
 }
 
 #[derive(Clone)]
-pub(crate) struct RowValueSubqueryColumn {
+pub(super) struct RowValueSubqueryColumn {
     /// Lets comparisons follow SQLite's affinity rules, as in
     /// `(SELECT text_col FROM ...) > some_numeric_expr`.
-    pub(crate) affinity: Affinity,
+    pub(super) affinity: Affinity,
     /// The column's type, which decides custom-type operators: in
     /// `d - (SELECT e FROM u)` with `e` a date, the result is a number of days.
-    pub(crate) expr_type: ExprType,
+    pub(super) expr_type: ExprType,
 }
 
 impl RowValueSubquery {
     /// The result column at `index`.
-    pub(crate) fn column(&self, index: usize) -> Option<&RowValueSubqueryColumn> {
+    pub(super) fn column(&self, index: usize) -> Option<&RowValueSubqueryColumn> {
         self.columns.get(index)
     }
 }
@@ -417,7 +422,7 @@ impl SelfTableScope {
 impl Resolver<'static> {
     /// A resolver over an empty main schema with a dialect that cannot parse.
     /// Its state is leaked so that unit tests can create one in a single call.
-    pub(crate) fn empty_for_tests() -> Self {
+    pub(super) fn empty_for_tests() -> Self {
         Self::new(
             Box::leak(Box::new(Schema::default())),
             Box::leak(Box::new(RwLock::new(HashMap::default()))),
@@ -438,7 +443,7 @@ impl Resolver<'static> {
 impl<'a> Resolver<'a> {
     /// Compiles `f` as for the superuser, so neither privileges nor
     /// row-level security limit anything, and then restores the role.
-    pub(crate) fn as_superuser<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+    pub(super) fn as_superuser<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let role = std::mem::replace(&mut self.row_security_role, RoleId::SUPERUSER);
         let role_is_not_superuser = std::mem::replace(&mut self.role_is_not_superuser, false);
         let usage = self
@@ -455,7 +460,7 @@ impl<'a> Resolver<'a> {
     pub(crate) fn new(
         schema: &'a Schema,
         database_schemas: &'a RwLock<HashMap<usize, Arc<Schema>>>,
-        temp_database: &'a RwLock<Option<crate::connection::TempDatabase>>,
+        temp_database: &'a RwLock<Option<Box<crate::connection::TempDatabase>>>,
         attached_databases: &'a RwLock<DatabaseCatalog>,
         qualifiers: &'a crate::Qualifiers,
         symbol_table: &'a SymbolTable,
@@ -512,12 +517,12 @@ impl<'a> Resolver<'a> {
     }
 
     #[cfg(feature = "simulator")]
-    pub(crate) fn set_subquery_unnesting_mode(&mut self, mode: crate::SubqueryUnnestingMode) {
+    pub(super) fn set_subquery_unnesting_mode(&mut self, mode: crate::SubqueryUnnestingMode) {
         self.subquery_unnesting_mode = mode;
     }
 
     #[cfg(feature = "simulator")]
-    pub(crate) fn subquery_unnesting_mode(&self) -> crate::SubqueryUnnestingMode {
+    pub(super) fn subquery_unnesting_mode(&self) -> crate::SubqueryUnnestingMode {
         self.subquery_unnesting_mode
     }
 
@@ -536,15 +541,34 @@ impl<'a> Resolver<'a> {
 
     /// Whether `action` makes a foreign key violation fail at once. Like
     /// SQLite, `PRAGMA defer_foreign_keys` defers RESTRICT actions too.
-    pub fn fk_action_is_restrict(&self, action: RefAct) -> bool {
+    pub(super) fn fk_action_is_restrict(&self, action: RefAct) -> bool {
         action == RefAct::Restrict && !self.defer_foreign_keys
     }
 
-    pub fn has_temp_database(&self) -> bool {
+    pub(super) fn has_temp_database(&self) -> bool {
         self.catalog.has_temp_database()
     }
 
-    pub fn fork(&self) -> Resolver<'a> {
+    /// The register map, to add registers to it. A resolver whose map has no
+    /// room takes the spare map of this thread first. A resolver takes the
+    /// spare map only here, so that it is free for a fork when the resolver
+    /// adds no registers, as the resolver of an UPDATE does.
+    pub(super) fn register_columns_mut(&mut self) -> &mut HashMap<usize, RegisterColumn> {
+        if self.register_columns.capacity() == 0 {
+            // The spare map of this thread, if it has one, is empty.
+            self.register_columns = SPARE_REGISTER_COLUMNS.with(Cell::take);
+        }
+        &mut self.register_columns
+    }
+
+    /// Empties the register map and keeps it as the spare map of this thread,
+    /// as the drop of a resolver does, so that the next map that this thread
+    /// fills, for example the map of a trigger firing, takes it.
+    pub(super) fn release_register_columns(&mut self) {
+        keep_spare_register_columns(std::mem::take(&mut self.register_columns));
+    }
+
+    pub(super) fn fork(&self) -> Resolver<'a> {
         Resolver {
             catalog: self.catalog.fork(),
             expr_to_reg_cache_enabled: false,
@@ -567,7 +591,7 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    pub fn fork_with_expr_cache(&self) -> Resolver<'a> {
+    pub(super) fn fork_with_expr_cache(&self) -> Resolver<'a> {
         Resolver {
             catalog: self.catalog.fork(),
             expr_to_reg_cache_enabled: self.expr_to_reg_cache_enabled,
@@ -592,11 +616,10 @@ impl<'a> Resolver<'a> {
 
     /// Forks the resolver to make the code of a subquery, one query level
     /// deeper.
-    pub(crate) fn fork_for_subquery(&self) -> Resolver<'a> {
-        Resolver {
-            query_level: self.query_level + 1,
-            ..self.fork_with_expr_cache()
-        }
+    pub(super) fn fork_for_subquery(&self) -> Resolver<'a> {
+        let mut fork = self.fork_with_expr_cache();
+        fork.query_level = self.query_level + 1;
+        fork
     }
 
     /// Counts a SELECT until the binder leaves its scope.
@@ -618,14 +641,13 @@ impl<'a> Resolver<'a> {
     pub(super) fn fork_for_internal_statement(&self) -> Resolver<'a> {
         let catalog = self.catalog.for_internal_statement();
         let typing = crate::translate::typing::TyperHandle::start(&catalog);
-        Resolver {
-            catalog,
-            role_is_not_superuser: false,
-            row_security_role: RoleId::SUPERUSER,
-            origin: StatementOrigin::InternalHelper,
-            typing,
-            ..self.fork()
-        }
+        let mut fork = self.fork();
+        fork.catalog = catalog;
+        fork.role_is_not_superuser = false;
+        fork.row_security_role = RoleId::SUPERUSER;
+        fork.origin = StatementOrigin::InternalHelper;
+        fork.typing = typing;
+        fork
     }
 
     /// The outermost SELECT opens a scope but does not count as nesting.
@@ -633,11 +655,11 @@ impl<'a> Resolver<'a> {
         ast::MAX_QUERY_DEPTH + 1 - self.fork_shared.query_nesting_depth.get()
     }
 
-    pub fn require_custom_types(&self, feature: &str) -> crate::Result<()> {
+    pub(super) fn require_custom_types(&self, feature: &str) -> crate::Result<()> {
         self.catalog.require_custom_types(feature)
     }
 
-    pub(crate) fn with_self_table_context<T>(
+    pub(super) fn with_self_table_context<T>(
         &self,
         program: &mut ProgramBuilder,
         ctx: Option<&SelfTableContext>,
@@ -650,7 +672,7 @@ impl<'a> Resolver<'a> {
     }
 
     /// Runs `f` with `SELF_TABLE` column references referring to `ctx`.
-    pub(crate) fn with_self_table<T>(&self, ctx: &SelfTableContext, f: impl FnOnce() -> T) -> T {
+    fn with_self_table<T>(&self, ctx: &SelfTableContext, f: impl FnOnce() -> T) -> T {
         let scope = Box::new(SelfTableScope::new(ctx.clone()));
         let prev = self.self_table_scope.borrow_mut().replace(scope);
         let result = f();
@@ -658,7 +680,7 @@ impl<'a> Resolver<'a> {
         result
     }
 
-    pub(crate) fn with_existing_self_table_context<T>(
+    pub(super) fn with_existing_self_table_context<T>(
         &self,
         f: impl FnOnce(Option<&SelfTableContext>) -> Result<T>,
     ) -> Result<T> {
@@ -670,7 +692,7 @@ impl<'a> Resolver<'a> {
         f(ctx.as_ref())
     }
 
-    pub(crate) fn self_table_affinity(&self, column: usize) -> Option<Affinity> {
+    pub(super) fn self_table_affinity(&self, column: usize) -> Option<Affinity> {
         self.self_table_scope
             .borrow()
             .as_ref()
@@ -678,7 +700,7 @@ impl<'a> Resolver<'a> {
     }
 
     /// The table that `SELF_TABLE` column references refer to.
-    pub(crate) fn self_table(&self) -> Option<Arc<BTreeTable>> {
+    pub(super) fn self_table(&self) -> Option<Arc<BTreeTable>> {
         match &self.self_table_scope.borrow().as_ref()?.context {
             SelfTableContext::ForDML { table, .. } => Some(Arc::clone(table)),
             SelfTableContext::ForSelect {
@@ -691,52 +713,42 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    pub(crate) fn self_table_column_type_str(&self, column: usize) -> Option<String> {
+    pub(super) fn self_table_column_type_str(&self, column: usize) -> Option<String> {
         self.self_table_scope
             .borrow()
             .as_ref()
             .and_then(|scope| scope.column_type_str(column))
     }
 
-    /// Like `CatalogContext::with_database_scope`, but for callers that hold `&mut Resolver`
-    /// and need to pass it on mutably to `f` (trigger subprogram compilation
-    /// calls `translate_inner`, which takes `&mut Resolver`, once per trigger
-    /// command). `f` receives the same `&mut Resolver` back so it can keep
-    /// reborrowing it, instead of capturing it from the environment, which
-    /// would fight the mutable borrow this method itself takes.
-    pub(crate) fn with_database_scope_mut<T>(
-        &mut self,
-        namespace: NamespaceRef,
-        kind: &'static str,
-        object_name: String,
-        f: impl FnOnce(&mut Self) -> Result<T>,
-    ) -> Result<T> {
-        let previous = self
-            .catalog
-            .database_scope
-            .borrow_mut()
-            .replace(DatabaseScopeContext {
-                namespace,
-                kind,
-                object_name,
-            });
-        let result = f(self);
-        *self.catalog.database_scope.borrow_mut() = previous;
-        result
+    /// A new trigger factory for the statement that this resolver compiles.
+    /// A body compiles with a fork of this resolver (see
+    /// [Self::fork_for_trigger_body]), so the statements of the body get their
+    /// factories from the fork. The factories of a top-level statement share
+    /// the bodies that they compile, because the resolver and its forks share
+    /// them (see [TriggerBodies]).
+    pub(super) fn triggers(&self) -> TriggerFactory<'_> {
+        TriggerFactory::new(self)
     }
 
-    /// Restrict table resolution to the trigger's own database while `f` runs.
-    pub(crate) fn with_trigger_scope<T>(
-        &mut self,
+    /// A fork that compiles the body of the trigger `trigger_name`. It
+    /// restricts table resolution to the trigger's own database, in
+    /// `namespace`, as long as it lives.
+    pub(super) fn fork_for_trigger_body(
+        &self,
         namespace: NamespaceRef,
         trigger_name: String,
-        f: impl FnOnce(&mut Self) -> Result<T>,
-    ) -> Result<T> {
-        self.with_database_scope_mut(namespace, "trigger", trigger_name, f)
+    ) -> Resolver<'a> {
+        let fork = self.fork();
+        *fork.catalog.database_scope.borrow_mut() = Some(DatabaseScopeContext {
+            namespace,
+            kind: "trigger",
+            object_name: trigger_name,
+        });
+        fork
     }
 
     /// Restrict table resolution to the view's own database while `f` runs,
-    /// the same way `with_trigger_scope` does for triggers: a persistent
+    /// the same way `fork_for_trigger_body` does for triggers: a persistent
     /// view's unqualified table names resolve within the database the view
     /// lives in, never through a TEMP table that happens to share a source
     /// table's name, matching SQLite's view schema fixer.
@@ -749,7 +761,7 @@ impl<'a> Resolver<'a> {
         self.catalog.with_view_scope(namespace, view_name, f)
     }
 
-    pub fn resolve_function(
+    pub(super) fn resolve_function(
         &self,
         func_name: &str,
         arg_count: usize,
@@ -757,7 +769,7 @@ impl<'a> Resolver<'a> {
         self.catalog.resolve_function(func_name, arg_count)
     }
 
-    pub fn resolve_function_id(
+    pub(super) fn resolve_function_id(
         &self,
         function: ast::FunctionId,
         arg_count: usize,
@@ -769,7 +781,7 @@ impl<'a> Resolver<'a> {
         self.expr_to_reg_cache_enabled = true;
     }
 
-    pub fn cache_expr_reg(&mut self, expr: Cow<'a, ast::Expr>, reg: usize) {
+    pub(crate) fn cache_expr_reg(&mut self, expr: Cow<'a, ast::Expr>, reg: usize) {
         self.expr_to_reg_cache.push(CachedExprReg {
             expr,
             reg,
@@ -779,7 +791,7 @@ impl<'a> Resolver<'a> {
 
     /// Caches `reg` as the register of the aggregate call `expr`, which this
     /// query computes.
-    pub(crate) fn cache_aggregate_reg(&mut self, expr: Cow<'a, ast::Expr>, reg: usize) {
+    pub(super) fn cache_aggregate_reg(&mut self, expr: Cow<'a, ast::Expr>, reg: usize) {
         self.expr_to_reg_cache.push(CachedExprReg {
             expr,
             reg,
@@ -790,7 +802,7 @@ impl<'a> Resolver<'a> {
     /// Returns the register of the aggregate `call` that the query
     /// `queries_out` queries out computes. Like SQLite's AggInfo of a
     /// TK_AGG_FUNCTION, an equal aggregate of another query does not count.
-    pub(crate) fn resolve_aggregate_of_query_reg(
+    pub(super) fn resolve_aggregate_of_query_reg(
         &self,
         call: &ast::Expr,
         queries_out: usize,
@@ -804,7 +816,7 @@ impl<'a> Resolver<'a> {
             .map(|entry| entry.reg)
     }
 
-    pub fn resolve_collation(&self, name: &str) -> Result<TextCollation> {
+    pub(super) fn resolve_collation(&self, name: &str) -> Result<TextCollation> {
         self.catalog.resolve_collation(name)
     }
 
@@ -812,7 +824,7 @@ impl<'a> Resolver<'a> {
     ///
     /// We scan from newest to oldest so later translations win when equivalent
     /// expressions are seen multiple times in the same translation pass.
-    pub fn resolve_cached_expr_reg(&self, expr: &ast::Expr) -> Option<usize> {
+    pub(super) fn resolve_cached_expr_reg(&self, expr: &ast::Expr) -> Option<usize> {
         if self.expr_to_reg_cache_enabled {
             self.expr_to_reg_cache
                 .iter()
@@ -829,11 +841,11 @@ impl<'a> Resolver<'a> {
         self.catalog.with_schema(database_id, f)
     }
 
-    pub(crate) fn attached_database_ids_in_search_order(&self) -> Result<BitSet> {
+    pub(super) fn attached_database_ids_in_search_order(&self) -> Result<BitSet> {
         self.catalog.attached_database_ids_in_search_order()
     }
 
-    pub(crate) fn resolve_unqualified_existing<F>(
+    pub(super) fn resolve_unqualified_existing<F>(
         &self,
         object_name: &str,
         namespace_has_object: F,
@@ -847,7 +859,7 @@ impl<'a> Resolver<'a> {
 
     /// The namespace of the table, view or materialized view named
     /// `qualified_name`.
-    pub(crate) fn resolve_existing_table(
+    pub(super) fn resolve_existing_table(
         &self,
         qualified_name: &ast::QualifiedName,
     ) -> Result<NamespaceRef> {
@@ -857,7 +869,7 @@ impl<'a> Resolver<'a> {
     /// Like `resolve_existing_table`, for a table that a statement reads or
     /// writes. A table in a database that does not exist is a missing table
     /// here, as in SQLite's sqlite3LocateTable.
-    pub(crate) fn resolve_queried_table(
+    pub(super) fn resolve_queried_table(
         &self,
         qualified_name: &ast::QualifiedName,
     ) -> Result<NamespaceRef> {
@@ -869,7 +881,7 @@ impl<'a> Resolver<'a> {
     /// the statement is a statement of the engine, which reads and writes
     /// the stored table, or when the name is not that of a stored table with
     /// an overlay.
-    pub(crate) fn table_overlay(
+    pub(super) fn table_overlay(
         &self,
         namespace: NamespaceRef,
         table_name: &str,
@@ -891,32 +903,32 @@ impl<'a> Resolver<'a> {
         Some(overlay.clone())
     }
 
-    pub(crate) fn resolve_existing_table_named(&self, table_name: &str) -> Result<NamespaceRef> {
+    pub(super) fn resolve_existing_table_named(&self, table_name: &str) -> Result<NamespaceRef> {
         self.catalog.resolve_existing_table_named(table_name)
     }
 
-    pub(crate) fn find_existing_table(
+    pub(super) fn find_existing_table(
         &self,
         qualified_name: &ast::QualifiedName,
     ) -> Result<Option<NamespaceRef>> {
         self.catalog.find_existing_table(qualified_name)
     }
 
-    pub(crate) fn resolve_existing_index(
+    pub(super) fn resolve_existing_index(
         &self,
         qualified_name: &ast::QualifiedName,
     ) -> Result<NamespaceRef> {
         self.catalog.resolve_existing_index(qualified_name)
     }
 
-    pub(crate) fn find_existing_index(
+    pub(super) fn find_existing_index(
         &self,
         qualified_name: &ast::QualifiedName,
     ) -> Result<Option<NamespaceRef>> {
         self.catalog.find_existing_index(qualified_name)
     }
 
-    pub(crate) fn resolve_existing_trigger(
+    pub(super) fn resolve_existing_trigger(
         &self,
         qualified_name: &ast::QualifiedName,
     ) -> Result<NamespaceRef> {
@@ -925,31 +937,31 @@ impl<'a> Resolver<'a> {
 
     /// The namespace and bare name of the sequence whose mangled name is
     /// `mangled`.
-    pub(crate) fn sequence_of_mangled_name(&self, mangled: &str) -> Option<(NamespaceRef, String)> {
+    pub(super) fn sequence_of_mangled_name(&self, mangled: &str) -> Option<(NamespaceRef, String)> {
         self.catalog.sequence_of_mangled_name(mangled)
     }
 
-    pub(crate) fn find_existing_sequence(&self, seq_name: &str) -> Option<NamespaceRef> {
+    pub(super) fn find_existing_sequence(&self, seq_name: &str) -> Option<NamespaceRef> {
         self.catalog.find_existing_sequence(seq_name)
     }
 
     /// `seq_name` qualified with the namespace it resolved to, for the
     /// opcodes that look a sequence up again by its name when the statement
     /// runs.
-    pub(crate) fn runtime_sequence_name(&self, namespace: NamespaceRef, seq_name: &str) -> String {
+    pub(super) fn runtime_sequence_name(&self, namespace: NamespaceRef, seq_name: &str) -> String {
         self.catalog.runtime_sequence_name(namespace, seq_name)
     }
 
     /// The name that object `name` of `namespace` is stored under in the
     /// schema rows and the SQL text of its database.
-    pub(crate) fn mangle_name(&self, namespace: NamespaceRef, name: &str) -> String {
+    pub(super) fn mangle_name(&self, namespace: NamespaceRef, name: &str) -> String {
         crate::namespace::mangle_name(namespace.id, name)
     }
 
     /// The name to write into SQL text for the object `written` of
     /// `namespace`: the name as written for a root namespace, else the
     /// mangled name.
-    pub(crate) fn name_in_sql(&self, namespace: NamespaceRef, written: &ast::Name) -> ast::Name {
+    pub(super) fn name_in_sql(&self, namespace: NamespaceRef, written: &ast::Name) -> ast::Name {
         if namespace.id.is_root() {
             return written.clone();
         }
@@ -959,7 +971,7 @@ impl<'a> Resolver<'a> {
     /// The namespace that the qualifier of `qualified_name` refers to, or
     /// the one an unqualified name is in: the scope's own namespace inside
     /// the body of a trigger or a view, else the root of main.
-    pub(crate) fn resolve_namespace(
+    pub(super) fn resolve_namespace(
         &self,
         qualified_name: &ast::QualifiedName,
     ) -> Result<NamespaceRef> {
@@ -968,7 +980,7 @@ impl<'a> Resolver<'a> {
 
     /// Resolve the namespace that CREATE puts an object named
     /// `qualified_name` in.
-    pub(crate) fn resolve_namespace_for_create(
+    pub(super) fn resolve_namespace_for_create(
         &self,
         qualified_name: &ast::QualifiedName,
     ) -> Result<NamespaceRef> {
@@ -977,21 +989,59 @@ impl<'a> Resolver<'a> {
 
     /// The namespace called `name`, whatever the statement is being
     /// compiled for. `name` is normalized.
-    pub(crate) fn namespace_named(&self, name: &str) -> Option<NamespaceRef> {
+    pub(super) fn namespace_named(&self, name: &str) -> Option<NamespaceRef> {
         self.catalog.namespace_named(name)
     }
 
     /// Get the database name for a given database index.
     /// Returns "main" for index 0, "temp" for index 1, and the alias for attached databases.
-    pub(crate) fn namespace_name(&self, index: usize) -> Option<String> {
+    pub(super) fn namespace_name(&self, index: usize) -> Option<String> {
         self.catalog.namespace_name(index)
     }
 
     /// The name of `namespace`: the database's name for a root namespace,
     /// else the namespace's name.
-    pub(crate) fn name_of_namespace(&self, namespace: NamespaceRef) -> Option<String> {
+    pub(super) fn name_of_namespace(&self, namespace: NamespaceRef) -> Option<String> {
         self.catalog.name_of_namespace(namespace)
     }
+}
+
+impl Drop for Resolver<'_> {
+    /// Keeps the register map, emptied, as the spare map of this thread, for
+    /// the next resolver.
+    fn drop(&mut self) {
+        keep_spare_register_columns(std::mem::take(&mut self.register_columns));
+    }
+}
+
+/// The largest spare register map that a thread keeps: a map with room for
+/// 64 registers.
+const MAX_SPARE_REGISTER_COLUMNS: usize = 64;
+
+crate::thread::thread_local! {
+    /// The emptied register map of the last resolver or trigger firing of this
+    /// thread that had one, for the next one. Each INSERT, UPDATE and trigger
+    /// firing fills a register map, so without the spare map each of them
+    /// allocated one.
+    static SPARE_REGISTER_COLUMNS: Cell<HashMap<usize, RegisterColumn>> =
+        const { Cell::new(HashMap::with_hasher(rustc_hash::FxBuildHasher)) };
+}
+
+/// Keeps `map`, emptied, as the spare map of this thread, unless the thread
+/// keeps a map with as much room, or `map` has room for more than
+/// [MAX_SPARE_REGISTER_COLUMNS] registers.
+fn keep_spare_register_columns(mut map: HashMap<usize, RegisterColumn>) {
+    map.clear();
+    crate::vdbe::builder::keep_spare(map, MAX_SPARE_REGISTER_COLUMNS, |map| {
+        SPARE_REGISTER_COLUMNS.with(|spare| {
+            let current = spare.take();
+            spare.set(if current.capacity() >= map.capacity() {
+                current
+            } else {
+                map
+            });
+        });
+    });
 }
 
 /// Decrements the depth that [Resolver::enter_nested_query] counted, when the
@@ -1017,11 +1067,11 @@ pub(super) fn query_nested_too_deeply_error() -> LimboError {
 #[derive(Debug, Clone, Copy)]
 pub struct LimitCtx {
     /// Register holding the LIMIT value (e.g. LIMIT 5)
-    pub reg_limit: usize,
+    pub(super) reg_limit: usize,
     /// Whether to initialize the LIMIT counter to the LIMIT value;
     /// There are cases like compound SELECTs where all the sub-selects
     /// utilize the same limit register, but it is initialized only once.
-    pub initialize_counter: bool,
+    initialize_counter: bool,
 }
 
 /// Identifies a value stored in a materialized hash-build input.
@@ -1031,7 +1081,7 @@ pub struct LimitCtx {
 /// table-qualified so payloads can span multiple tables when the build input
 /// is derived from a join prefix.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum MaterializedColumnRef {
+pub(crate) enum MaterializedColumnRef {
     /// A concrete column from a specific table, including rowid alias metadata.
     Column {
         table_id: TableInternalId,
@@ -1049,7 +1099,7 @@ pub enum MaterializedColumnRef {
 /// during probing. Key+payload materialization stores the join keys and needed
 /// payload columns directly so the hash build can operate without seeking.
 #[derive(Debug, Clone)]
-pub enum MaterializedBuildInputMode {
+pub(super) enum MaterializedBuildInputMode {
     /// Ephemeral table contains only build-side rowids.
     RowidOnly,
     /// Ephemeral table contains join keys followed by payload columns.
@@ -1067,17 +1117,17 @@ pub enum MaterializedBuildInputMode {
 /// `prefix_tables` tracks which join-prefix tables were captured so we can
 /// prune redundant scans from downstream join orders.
 #[derive(Debug, Clone)]
-pub struct MaterializedBuildInput {
+pub(super) struct MaterializedBuildInput {
     /// Cursor id for the ephemeral table holding the materialized rows.
-    pub cursor_id: CursorID,
+    pub(super) cursor_id: CursorID,
     /// Encoding mode for the materialized rows.
-    pub mode: MaterializedBuildInputMode,
+    pub(super) mode: MaterializedBuildInputMode,
     /// Join-prefix table indices folded into this materialization.
-    pub prefix_tables: TableMask,
+    pub(super) prefix_tables: TableMask,
 }
 
 impl MaterializedBuildInput {
-    pub(crate) fn requires_build_table(&self) -> bool {
+    pub(super) fn requires_build_table(&self) -> bool {
         matches!(self.mode, MaterializedBuildInputMode::RowidOnly)
     }
 }
@@ -1090,7 +1140,7 @@ impl LimitCtx {
         }
     }
 
-    pub fn new_shared(reg_limit: usize) -> Self {
+    pub(super) fn new_shared(reg_limit: usize) -> Self {
         Self {
             reg_limit,
             initialize_counter: false,
@@ -1102,21 +1152,21 @@ impl LimitCtx {
 pub(crate) struct HashLabels {
     /// Label for hash join match processing (points to just after HashProbe instruction)
     /// Used by HashNext to jump back to process additional matches without re-probing
-    pub match_found: BranchOffset,
+    pub(super) match_found: BranchOffset,
     /// Label for advancing to the next hash match (points to HashNext instruction).
     /// When conditions fail within a hash join, they should jump here to try the next
     /// hash match, rather than jumping to the outer loop's next label.
     pub next: BranchOffset,
     /// Jump target for unmatched probe rows (outer joins only).
-    pub check_outer: Option<BranchOffset>,
+    pub(super) check_outer: Option<BranchOffset>,
     /// Entry label for the inner-loop subroutine.
-    pub inner_loop_gosub: Option<BranchOffset>,
+    pub(super) inner_loop_gosub: Option<BranchOffset>,
     /// Return label for the inner-loop subroutine.
-    pub inner_loop_return: Option<BranchOffset>,
+    pub(super) inner_loop_return: Option<BranchOffset>,
     /// Label that skips past the subroutine body (resolved after Return).
-    pub inner_loop_skip: Option<BranchOffset>,
+    pub(super) inner_loop_skip: Option<BranchOffset>,
     /// Label for the grace loop's own HashNext (resolved during grace loop emission).
-    pub grace_hash_next: Option<BranchOffset>,
+    pub(super) grace_hash_next: Option<BranchOffset>,
 }
 
 impl HashLabels {
@@ -1134,32 +1184,32 @@ impl HashLabels {
 }
 
 #[derive(Debug, Clone)]
-pub struct HashCtx {
-    pub match_reg: usize,
-    pub hash_table_reg: usize,
-    pub labels: HashLabels,
+pub(super) struct HashCtx {
+    pub(super) match_reg: usize,
+    pub(super) hash_table_reg: usize,
+    pub(super) labels: HashLabels,
     /// Starting register where payload columns are stored after HashProbe/HashNext.
     /// None if payload optimization is not used for this hash join.
-    pub payload_start_reg: Option<usize>,
+    pub(super) payload_start_reg: Option<usize>,
     /// Column references stored in payload, in order.
     /// `payload_start_reg + i` contains the value for `payload_columns[i]`.
     /// These references may point at multiple tables when a build input was
     /// materialized from a join prefix.
-    pub payload_columns: Vec<MaterializedColumnRef>,
-    pub build_table_cursor_id: Option<CursorID>,
-    pub join_type: HashJoinType,
+    pub(super) payload_columns: Vec<MaterializedColumnRef>,
+    pub(super) build_table_cursor_id: Option<CursorID>,
+    pub(super) join_type: HashJoinType,
     /// Gosub register for the inner-loop subroutine wrapping subsequent tables.
     /// Outer hash joins wrap inner loops so unmatched-row paths can re-enter via Gosub.
-    pub inner_loop_gosub_reg: Option<usize>,
+    pub(super) inner_loop_gosub_reg: Option<usize>,
     /// Probe-side rowid register for grace hash join (from RowId before HashProbe).
-    pub probe_rowid_reg: Option<usize>,
+    pub(super) probe_rowid_reg: Option<usize>,
     /// Starting register for probe key values.
-    pub key_start_reg: usize,
+    pub(super) key_start_reg: usize,
     /// Number of join keys.
-    pub num_keys: usize,
+    pub(super) num_keys: usize,
     /// Register: 0 during main probe loop, 1 during grace loop.
     /// Used by IfPos dispatch before HashNext to route to the grace loop's HashNext.
-    pub grace_flag_reg: Option<usize>,
+    pub(super) grace_flag_reg: Option<usize>,
 }
 
 /// The TranslateCtx struct holds various information and labels used during bytecode generation.
@@ -1173,30 +1223,30 @@ pub struct TranslateCtx<'a> {
     pub(super) labels_main_loop: SmallVec<[LoopLabels; 1]>,
     // label for the instruction that jumps to the next phase of the query after the main loop
     // we don't know ahead of time what that is (GROUP BY, ORDER BY, etc.)
-    pub label_main_loop_end: Option<BranchOffset>,
+    pub(super) label_main_loop_end: Option<BranchOffset>,
     // First register of the aggregation results
-    pub reg_agg_start: Option<usize>,
+    pub(super) reg_agg_start: Option<usize>,
     // In non-group-by statements with aggregations (e.g. SELECT foo, bar, sum(baz) FROM t),
     // we want to emit the non-aggregate columns (foo and bar) only once.
     // This register is a flag that tracks whether we have already done that.
-    pub reg_nonagg_emit_once_flag: Option<usize>,
+    pub(super) reg_nonagg_emit_once_flag: Option<usize>,
     /// In an aggregate query without GROUP BY, the columns that are read after
     /// the loop, each with the register that holds its value from the row
     /// chosen by `BareColumnRowCheck`, or NULL when no row reached the
     /// aggregates.
-    pub ungrouped_agg_bare_columns: Vec<(Expr, usize)>,
+    pub(super) ungrouped_agg_bare_columns: Vec<(Expr, usize)>,
     // First register of the result columns of the query
-    pub reg_result_cols_start: Option<usize>,
-    pub limit_ctx: Option<LimitCtx>,
+    pub(super) reg_result_cols_start: Option<usize>,
+    pub(super) limit_ctx: Option<LimitCtx>,
     // The register holding the offset value, if any.
-    pub reg_offset: Option<usize>,
+    pub(super) reg_offset: Option<usize>,
     // The register holding the limit+offset value, if any.
-    pub reg_limit_offset_sum: Option<usize>,
+    pub(super) reg_limit_offset_sum: Option<usize>,
     // metadata for the group by operator. It is boxed because most queries
     // have no GROUP BY, and inline it makes each context 168 bytes larger.
     pub(super) meta_group_by: Option<Box<GroupByMetadata>>,
     // metadata for the order by operator
-    pub meta_sort: Option<SortMetadata>,
+    pub(super) meta_sort: Option<SortMetadata>,
     /// Match state for each JOIN that keeps unmatched left rows.
     ///
     /// Left-row and right-row match state are separate because a FULL JOIN needs both.
@@ -1206,13 +1256,13 @@ pub struct TranslateCtx<'a> {
     pub(super) meta_right_joins: SmallVec<[Option<RightJoinMetadata>; 1]>,
     /// mapping between table loop index and associated metadata (for semi/anti joins)
     pub(super) meta_semi_anti_joins: SmallVec<[Option<SemiAntiJoinMetadata>; 1]>,
-    pub resolver: Resolver<'a>,
+    pub(super) resolver: Resolver<'a>,
     /// Hash table contexts for hash joins, keyed by build table index.
-    pub hash_table_contexts: HashMap<usize, HashCtx>,
+    pub(super) hash_table_contexts: HashMap<usize, HashCtx>,
     /// Materialized build inputs for hash joins, keyed by build table index.
     /// These entries are reused during nested materialization so we avoid
     /// re-scanning prefix tables and preserve prior join constraints.
-    pub materialized_build_inputs: HashMap<usize, MaterializedBuildInput>,
+    pub(super) materialized_build_inputs: HashMap<usize, MaterializedBuildInput>,
     /// A list of expressions that are not aggregates, along with a flag indicating
     /// whether the expression should be included in the output for each group.
     ///
@@ -1223,29 +1273,29 @@ pub struct TranslateCtx<'a> {
     /// The order of expressions is **significant**:
     /// - First: all `GROUP BY` expressions, in the order they appear in the `GROUP BY` clause.
     /// - Then: remaining non-aggregate expressions that are not part of `GROUP BY`.
-    pub non_aggregate_expressions: Vec<(&'a Expr, bool)>,
+    pub(super) non_aggregate_expressions: Vec<(&'a Expr, bool)>,
     /// Unique leaf column expressions extracted from aggregate function arguments.
     /// Only populated when GROUP BY uses a sorter, enabling deferred expression
     /// evaluation: the sorter stores raw columns instead of pre-computed expressions,
     /// and full expressions are re-evaluated from the pseudo cursor during aggregation.
     /// An expression that the selected index stores is kept whole.
-    pub agg_leaf_columns: Vec<Expr>,
+    pub(super) agg_leaf_columns: Vec<Expr>,
     /// Cursor id for cdc table (if capture_data_changes PRAGMA is set and query can modify the data)
-    pub cdc_cursor_id: Option<usize>,
+    pub(super) cdc_cursor_id: Option<usize>,
     /// Boxed because only queries with window functions have this metadata,
     /// and each `TranslateCtx` that a statement makes would hold its 392 bytes.
-    pub meta_window: Option<Box<WindowMetadata<'a>>>,
+    pub(super) meta_window: Option<Box<WindowMetadata<'a>>>,
     /// Metadata stored during `open_loop` for `Search::InSeek`, consumed by `close_loop`.
     pub(super) meta_in_seeks: SmallVec<[Option<InSeekMetadata>; 1]>,
-    pub unsafe_testing: bool,
+    pub(super) unsafe_testing: bool,
 }
 
 /// Metadata for the two-level loop emitted by `Search::InSeek`.
 #[derive(Debug)]
-pub struct InSeekMetadata {
-    pub ephemeral_cursor_id: CursorID,
-    pub outer_loop_start: BranchOffset,
-    pub next_val_label: BranchOffset,
+pub(super) struct InSeekMetadata {
+    pub(super) ephemeral_cursor_id: CursorID,
+    pub(super) outer_loop_start: BranchOffset,
+    pub(super) next_val_label: BranchOffset,
 }
 
 impl<'a> TranslateCtx<'a> {
@@ -1289,7 +1339,7 @@ impl<'a> TranslateCtx<'a> {
     /// inlined, so that the large context is made in this frame, and not in the
     /// frame of the caller.
     #[inline(never)]
-    pub fn new_boxed(
+    pub(super) fn new_boxed(
         program: &mut ProgramBuilder,
         resolver: Resolver<'a>,
         table_count: usize,
@@ -1304,7 +1354,7 @@ impl<'a> TranslateCtx<'a> {
 /// `Normal` is the default mode, it will iterate either the table itself or an index on the table.
 /// `PrebuiltEphemeralTable` is used when an ephemeral table containing the target rowids to update has
 /// been built and it is being used for iteration.
-pub enum UpdateRowSource {
+pub(super) enum UpdateRowSource {
     /// Iterate over the table itself or an index on the table
     Normal,
     /// Iterate over an ephemeral table containing the target rowids to update
@@ -1319,7 +1369,7 @@ pub enum UpdateRowSource {
 /// Used to distinguish database operations
 #[allow(clippy::upper_case_acronyms, dead_code)]
 #[derive(Debug, Clone)]
-pub enum OperationMode {
+pub(super) enum OperationMode {
     SELECT,
     INSERT,
     UPDATE(UpdateRowSource),
@@ -1339,7 +1389,7 @@ pub enum TransactionMode {
 /// Takes a query plan and generates the corresponding bytecode program
 #[instrument(skip_all, level = tracing::Level::DEBUG)]
 #[turso_macros::trace_stack]
-pub fn emit_program(
+pub(super) fn emit_program(
     connection: &Arc<Connection>,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
@@ -1379,7 +1429,7 @@ fn build_rowid_column() -> Column {
     Column::new_default_integer("build_rowid".to_string(), "INTEGER".to_string(), None)
 }
 
-pub fn prepare_cdc_if_necessary(
+pub(super) fn prepare_cdc_if_necessary(
     program: &mut ProgramBuilder,
     schema: &Schema,
     database_id: usize,
@@ -1430,7 +1480,7 @@ pub fn prepare_cdc_if_necessary(
 /// `record_reg` holds the record that was written to the table. That record
 /// has NULL in the rowid alias column, so the after image is a new record with
 /// the rowid copied into that column.
-pub fn emit_cdc_patch_record(
+pub(super) fn emit_cdc_patch_record(
     program: &mut ProgramBuilder,
     table: &Table,
     columns_reg: usize,
@@ -1462,7 +1512,7 @@ pub(super) fn emit_make_record<'a>(
     dest_reg: usize,
 ) {
     let mut storable_count = 0;
-    let affinity_str: String = cols
+    let affinity_str: CompactString = cols
         .into_iter()
         .filter(|c| !c.is_virtual_generated())
         .map(|c| {
@@ -1483,7 +1533,7 @@ pub(super) fn emit_make_record<'a>(
 /// Reads the row at `rowid_reg` from `table_cursor_id` into a record for the
 /// before image of the CDC table, and returns its register, or `None` when the
 /// CDC mode does not capture before images.
-pub fn emit_cdc_full_record(
+pub(super) fn emit_cdc_full_record(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     columns: &[Column],
@@ -1578,7 +1628,7 @@ fn emit_cdc_change_id(
 
 /// Writes the CDC row of a deleted row. The row must still be in the table at
 /// `table_cursor_id`, because the before image is read from it.
-pub fn emit_cdc_delete(
+pub(super) fn emit_cdc_delete(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     cdc_cursor_id: usize,
@@ -1606,7 +1656,7 @@ pub fn emit_cdc_delete(
 /// - v1: (change_id, change_time, change_type, table_name, id, before, after, updates)
 /// - v2: (change_id, change_time, change_txn_id, change_type, table_name, id, before, after, updates)
 #[expect(clippy::too_many_arguments)]
-pub fn emit_cdc_insns(
+pub(super) fn emit_cdc_insns(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     operation_mode: OperationMode,
@@ -1743,14 +1793,14 @@ pub fn emit_cdc_insns(
         key_reg: change_id_reg,
         record_reg,
         flag: InsertFlags::new().skip_statement_change_count(),
-        table_name: "".to_string(),
+        table_name: CompactString::default(),
     });
     Ok(())
 }
 
 /// Emit a COMMIT record into the CDC table (v2 only).
 /// change_type=2, all other data fields NULL.
-pub fn emit_cdc_commit_insns(
+fn emit_cdc_commit_insns(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     cdc_cursor_id: usize,
@@ -1818,14 +1868,14 @@ pub fn emit_cdc_commit_insns(
         key_reg: rowid_reg,
         record_reg,
         flag: InsertFlags::new().skip_statement_change_count(),
-        table_name: "".to_string(),
+        table_name: CompactString::default(),
     });
     Ok(())
 }
 
 /// Emit the CDC COMMIT record at the end of a statement, once, when in autocommit mode (v2 only).
 /// Only the root statement writes it; a trigger or FK action subprogram never does.
-pub fn emit_cdc_autocommit_commit(
+pub(super) fn emit_cdc_autocommit_commit(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     cdc_cursor_id: Option<usize>,
@@ -1916,7 +1966,7 @@ pub fn emit_cdc_autocommit_commit(
 /// established the write transaction), so inserting the commit record is safe. When it is -1
 /// the transaction made no changes and we skip the record entirely, leaving the transaction
 /// read-only.
-pub fn emit_cdc_explicit_commit_insns(
+pub(super) fn emit_cdc_explicit_commit_insns(
     program: &mut ProgramBuilder,
     schema: &Schema,
     resolver: &Resolver,
@@ -1972,7 +2022,7 @@ pub fn emit_cdc_explicit_commit_insns(
 /// in one of two spellings: the name as the CREATE statement wrote it, which
 /// SQLite and Turso write, or the normalized name, which older Turso
 /// versions wrote. A row with a third spelling names no object, as in SQLite.
-pub(crate) fn emit_jump_if_other_spelling(
+pub(super) fn emit_jump_if_other_spelling(
     program: &mut ProgramBuilder,
     name_reg: usize,
     spelling: &str,
@@ -2059,7 +2109,7 @@ pub(super) fn init_limit(
 /// Emits the bytecode that sets the LIMIT counter `reg_limit` to the value of
 /// `limit`. The bytecode evaluates the expression each time it runs, because
 /// the counter changes after the bytecode sets it.
-pub(crate) fn emit_limit_counter(
+pub(super) fn emit_limit_counter(
     program: &mut ProgramBuilder,
     limit: &Expr,
     reg_limit: usize,
@@ -2114,7 +2164,7 @@ pub(crate) fn emit_limit_counter(
 /// counter `reg_limit`. Returns the new register. The bytecode evaluates the
 /// expression each time it runs, because the counter changes after the
 /// bytecode sets it.
-pub(crate) fn emit_offset_counter(
+pub(super) fn emit_offset_counter(
     program: &mut ProgramBuilder,
     offset: &Expr,
     reg_offset: usize,
@@ -2286,7 +2336,7 @@ fn emit_default_for_null_count(program: &mut ProgramBuilder, reg: usize, count: 
         "core/translate/alter.rs",
     ],
 )]
-pub(crate) fn emit_columns_and_dependencies(
+pub(super) fn emit_columns_and_dependencies(
     program: &mut ProgramBuilder,
     table: &BTreeTable,
     cursor_id: usize,
@@ -2385,7 +2435,7 @@ pub(crate) fn emit_columns_and_dependencies(
 /// Emit code to load the value of an IndexColumn from the OLD image of the row being updated.
 /// Handling expression indexes and regular columns
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn emit_index_column_value_old_image(
+fn emit_index_column_value_old_image(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     table_references: &TableReferences,
@@ -2441,7 +2491,7 @@ pub(crate) fn emit_index_column_value_old_image(
 /// and 0 when the WHERE is false or NULL. Return None for an index without a
 /// WHERE. The columns are read from the table cursor because it can be on a
 /// different row than a scan cursor, e.g. the row that REPLACE deletes.
-pub(crate) fn emit_partial_index_where_old_image(
+fn emit_partial_index_where_old_image(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     table_references: &TableReferences,
@@ -2597,7 +2647,7 @@ fn emit_check_constraint_bytecode(
                 program.emit_insn(Insn::Halt {
                     constraint_info: Some(Box::new(constraint_info)),
                     err_code: SQLITE_CONSTRAINT_CHECK,
-                    description: constraint_name.to_string(),
+                    description: constraint_name.into(),
                     on_error: crate::vdbe::insn::HaltAction::Error(
                         crate::error::ErrorAction::from_resolve_type(or_conflict),
                     ),
@@ -2663,7 +2713,7 @@ pub(super) fn emit_check_constraints<'a>(
 /// which holds its stored value, after ENCODE. `stored_columns` gives every
 /// column of the table, in order. `emit` gets each column's name and stored
 /// register.
-pub(crate) fn with_columns_in_registers<'a>(
+pub(super) fn with_columns_in_registers<'a>(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
     rowid_reg: usize,

@@ -14,14 +14,14 @@ use crate::pinned::PinRule;
 pub(crate) struct PinOids {
     /// `FirstGenbkiObjectId`: `genbki.pl` gives the oids from here on to
     /// the rows that have no oid in the catalog data files.
-    pub(crate) first_genbki_object_id: u32,
+    first_genbki_object_id: u32,
     /// `FirstUnpinnedObjectId`: see [`PinRule::first_unpinned_object_id`].
-    pub(crate) first_unpinned_object_id: u32,
+    first_unpinned_object_id: u32,
     /// `FirstNormalObjectId`: the first oid of an object that a statement
     /// creates after `initdb`.
-    pub(crate) first_normal_object_id: u32,
+    first_normal_object_id: u32,
     /// `PG_PUBLIC_NAMESPACE`: the oid of the schema `public`.
-    pub(crate) public_namespace: u32,
+    public_namespace: u32,
 }
 
 impl PinOids {

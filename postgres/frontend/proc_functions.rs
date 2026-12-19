@@ -18,7 +18,7 @@ use turso_core::{ExternalFunc, IOResult, Numeric, OpenOptions, Register, Result,
 use crate::operators::{BOOL, BYTEA, FLOAT8, INT4, NUMERIC, TEXT};
 
 /// A function of PostgreSQL called with its arguments, none of which is NULL.
-pub(crate) type ProcFunction = fn(&[Value]) -> Result<Value>;
+type ProcFunction = fn(&[Value]) -> Result<Value>;
 
 /// The implementation of the function whose row of `pg_proc` has this `prosrc`.
 pub(crate) fn proc_function(prosrc: &str) -> Option<ProcFunction> {
@@ -33,7 +33,7 @@ pub(crate) fn proc_function(prosrc: &str) -> Option<ProcFunction> {
 
 /// The type of the result of a built-in function, which the engine reads from
 /// the type that the function returns.
-pub(crate) trait Output: ScalarReturn + 'static {
+trait Output: ScalarReturn + 'static {
     fn of(value: Value) -> Self;
 }
 

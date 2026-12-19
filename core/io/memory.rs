@@ -15,10 +15,10 @@ pub struct MemoryIO {
 }
 
 // TODO: page size flag
-pub(super) const PAGE_SIZE: usize = 4096;
+const PAGE_SIZE: usize = 4096;
 /// The bytes of a page from its start to the end of the last write into it,
 /// at most `PAGE_SIZE`. The bytes of the page after them read as zeros.
-pub(super) type MemPage = Vec<u8>;
+type MemPage = Vec<u8>;
 
 struct MemStoreInner {
     pages: BTreeMap<usize, MemPage>,
@@ -123,9 +123,7 @@ impl MemStore {
     }
 
     #[cfg(test)]
-    pub(super) fn pause_next_write(
-        &self,
-    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    fn pause_next_write(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         assert!(
@@ -291,7 +289,7 @@ impl MemStore {
     }
 }
 
-pub struct MemoryFile {
+struct MemoryFile {
     path: String,
     store: MemStore,
 }

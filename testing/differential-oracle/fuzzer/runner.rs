@@ -228,34 +228,34 @@ pub struct SimStats {
     /// Number of statements executed.
     pub statements_executed: usize,
     /// Number of statements skipped because EXPLAIN failed in at least one engine.
-    pub statements_skipped: usize,
+    pub(crate) statements_skipped: usize,
     /// Number of oracle warnings (e.g., LIMIT without ORDER BY mismatches).
     pub warnings: usize,
     /// Number of oracle failures.
     pub oracle_failures: usize,
     /// Number of errors encountered.
-    pub errors: usize,
+    pub(crate) errors: usize,
     /// Correlated SELECTs checked with unnesting forced and disabled.
-    pub unnesting_invariants_checked: usize,
+    unnesting_invariants_checked: usize,
     /// In foreign key mode, the writes to the tables of each foreign key
     /// shape.
-    pub fk_coverage: Option<FkCoverage>,
+    pub(crate) fk_coverage: Option<FkCoverage>,
     /// For each avoided known gap, how often avoiding it changed a choice of
     /// the generator, which shows what the avoidance costs in coverage.
-    pub avoided_gaps: BTreeMap<KnownGap, usize>,
+    pub(crate) avoided_gaps: BTreeMap<KnownGap, usize>,
     /// For each known gap, how often the comparison accepted a difference
     /// that the gap causes.
-    pub accepted_gap_differences: BTreeMap<KnownGap, usize>,
+    pub(crate) accepted_gap_differences: BTreeMap<KnownGap, usize>,
 }
 
 impl SimStats {
     /// Returns true if the simulation completed successfully (no failures).
-    pub fn is_success(&self) -> bool {
+    fn is_success(&self) -> bool {
         self.oracle_failures == 0
     }
 
     /// Create a colorful table displaying simulation results.
-    pub fn to_table(&self, config: &SimConfig) -> Table {
+    fn to_table(&self, config: &SimConfig) -> Table {
         let mut table = Table::new();
         table.set_content_arrangement(ContentArrangement::Dynamic);
 
@@ -347,7 +347,7 @@ impl SimStats {
     }
 
     /// Print the stats as a colorful table to stdout.
-    pub fn print_table(&self, config: &SimConfig) {
+    pub(crate) fn print_table(&self, config: &SimConfig) {
         println!("\n{}", self.to_table(config));
     }
 }

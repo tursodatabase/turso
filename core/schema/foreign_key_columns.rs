@@ -117,7 +117,7 @@ impl Schema {
             return ForeignKeyComparison::StoredValues;
         };
 
-        (self.foreign_key_comparison_lookup)(&child_types, &parent_types)
+        (self.foreign_key_comparison_lookup)(self, &child_types, &parent_types)
     }
 }
 

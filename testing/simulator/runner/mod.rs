@@ -1,19 +1,19 @@
-pub mod bugbase;
+pub(crate) mod bugbase;
 pub mod cli;
 pub mod clock;
-pub mod differential;
-pub mod doublecheck;
-pub mod env;
+pub(crate) mod differential;
+pub(crate) mod doublecheck;
+pub(crate) mod env;
 pub mod execution;
 #[expect(dead_code)]
-pub mod file;
-pub mod io;
+mod file;
+pub(crate) mod io;
 pub mod memory;
-pub mod swarm;
+pub(crate) mod swarm;
 
-pub const FAULT_ERROR_MSG: &str = "Injected Fault";
+const FAULT_ERROR_MSG: &str = "Injected Fault";
 
-pub trait SimIO: turso_core::IO {
+pub(crate) trait SimIO: turso_core::IO {
     fn inject_fault(&self, fault: bool);
 
     /// Inject faults selectively per database file.

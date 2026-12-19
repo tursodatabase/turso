@@ -42,7 +42,7 @@ const MAIN_SCHEMA_NAME: &str = "main";
 /// sequences and PRAGMAs inside the statement are checked when they are
 /// compiled, by [check_sequence_change] and [check_pragma_function], so that
 /// the views a query reads are checked too.
-pub fn check_statement_privileges(
+pub(super) fn check_statement_privileges(
     stmt: &ast::Stmt,
     resolver: &Resolver,
     connection: &Arc<Connection>,
@@ -390,7 +390,7 @@ fn role_spec_name(role: &ast::RoleSpec) -> String {
 /// UPDATE on it, and `setval()` needs UPDATE. Unlike a table, a sequence
 /// that a view uses is checked for the role that reads the view, because
 /// PostgreSQL checks a function's privileges for the role that calls it.
-pub(crate) fn check_sequence_change(
+pub(super) fn check_sequence_change(
     resolver: &Resolver,
     namespace: NamespaceRef,
     sequence: &str,
@@ -678,7 +678,7 @@ fn has_privilege_on_columns(
 /// `object` names in the error. This is for a statement that changes the
 /// schema, which PostgreSQL also checks where it uses the relation. A
 /// statement that reads or writes rows uses [require_privilege].
-pub(crate) fn check_privilege(
+pub(super) fn check_privilege(
     resolver: &Resolver,
     connection: &Arc<Connection>,
     namespace: NamespaceRef,
@@ -749,7 +749,7 @@ fn has_privilege_on_each_column<'a>(
 /// the table. As in PostgreSQL, only a role that may read the table sees
 /// them; otherwise a role that may only write the table could read it from
 /// the writes that fail.
-pub(crate) fn hide_constraint_values_from_role_without_select(
+pub(super) fn hide_constraint_values_from_role_without_select(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     connection: &Arc<Connection>,
@@ -912,7 +912,7 @@ fn add_columns_read_by_subquery(
 /// a view shows its readers what its owner may see: the tables its owner may
 /// read, and their rows that row-level security shows its owner. A view
 /// without a known owner is read as `role`.
-pub(crate) fn table_reader(resolver: &Resolver, role: RoleId) -> RoleId {
+pub(super) fn table_reader(resolver: &Resolver, role: RoleId) -> RoleId {
     view_owner(resolver).unwrap_or(role)
 }
 
@@ -932,7 +932,7 @@ fn view_owner(resolver: &Resolver) -> Option<RoleId> {
 /// which may not read a table-valued PRAGMA function. The function runs
 /// `pragma_name` as a statement of the engine's own, which is not checked, so
 /// the PRAGMA is checked here as if it was run directly.
-pub(crate) fn check_pragma_function(resolver: &Resolver, pragma_name: &str) -> Result<()> {
+pub(super) fn check_pragma_function(resolver: &Resolver, pragma_name: &str) -> Result<()> {
     if !resolver.role_is_not_superuser {
         return Ok(());
     }
@@ -946,7 +946,7 @@ pub(crate) fn check_pragma_function(resolver: &Resolver, pragma_name: &str) -> R
 /// and lacks CREATE on the schema that an object named `name` goes in. A
 /// name whose schema does not resolve passes, so that translation reports
 /// the missing schema.
-pub(crate) fn check_create_in_schema(resolver: &Resolver, name: &ast::QualifiedName) -> Result<()> {
+pub(super) fn check_create_in_schema(resolver: &Resolver, name: &ast::QualifiedName) -> Result<()> {
     if !resolver.role_is_not_superuser {
         return Ok(());
     }
@@ -1035,7 +1035,7 @@ fn permission_denied(denial: PermissionDenied) -> LimboError {
 /// the privileges it stores with each relation, through its relation hooks,
 /// as it stores ownership. Of roles, the dialect stores the membership,
 /// through the same hook as its other catalog changes.
-pub fn translate_grant(
+pub(super) fn translate_grant(
     grant: &ast::Grant,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
@@ -1139,7 +1139,7 @@ pub fn translate_grant(
 
 /// `CREATE ROLE`: the dialect stores the role, through the same hook as its
 /// other catalog changes.
-pub fn translate_create_role(
+pub(super) fn translate_create_role(
     role_name: String,
     options: ast::RoleOptions,
     resolver: &Resolver,
@@ -1155,7 +1155,7 @@ pub fn translate_create_role(
 
 /// `DROP ROLE`: the dialect deletes the roles, through the same hook as its
 /// other catalog changes.
-pub fn translate_drop_role(
+pub(super) fn translate_drop_role(
     if_exists: bool,
     roles: Vec<ast::Grantee>,
     resolver: &Resolver,

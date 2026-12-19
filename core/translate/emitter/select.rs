@@ -41,7 +41,7 @@ use tracing::{instrument, Level};
 use turso_macros::turso_assert;
 
 #[instrument(skip_all, level = Level::DEBUG)]
-pub fn emit_program_for_select(
+pub(super) fn emit_program_for_select(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     plan: SelectPlan,
@@ -49,7 +49,7 @@ pub fn emit_program_for_select(
     emit_program_for_select_with_resolver(program, resolver.fork(), plan)
 }
 
-pub fn emit_program_for_select_with_resolver(
+pub(in crate::translate) fn emit_program_for_select_with_resolver(
     program: &mut ProgramBuilder,
     resolver: Resolver,
     mut plan: SelectPlan,
@@ -89,7 +89,7 @@ fn emit_program_for_select_with_inputs(
 /// which is not inlined, so that its values are not in this frame while the
 /// subqueries are emitted.
 #[instrument(skip_all, level = Level::DEBUG)]
-pub fn emit_query<'a>(
+pub(in crate::translate) fn emit_query<'a>(
     program: &mut ProgramBuilder,
     plan: &'a mut SelectPlan,
     t_ctx: &mut TranslateCtx<'a>,
@@ -441,7 +441,7 @@ struct MaterializationSpec {
 /// represents the minimal context needed to evaluate build-side constraints.
 /// The table stores keys and payload for a filtered read or a multi-table
 /// prefix. It can store rowids for a single unfiltered table.
-pub(crate) fn emit_materialized_build_inputs(
+pub(in crate::translate) fn emit_materialized_build_inputs(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     plan: &mut SelectPlan,

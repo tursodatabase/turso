@@ -125,6 +125,19 @@ const MAX_TRIGGER_DEPTH: usize = 1000;
 /// The error when a statement goes past [MAX_TRIGGER_DEPTH], the same as in SQLite.
 const TRIGGER_DEPTH_ERROR: &str = "too many levels of trigger recursion";
 
+/// The nesting level of a trigger or foreign key action program that a
+/// program at the nesting level `depth` starts. Fails when that level is past
+/// [MAX_TRIGGER_DEPTH], so a statement fails when core prepares it, also if no
+/// row gets to that level when the statement runs. SQLite fails only when a
+/// row gets to that level.
+pub(crate) fn nested_program_depth(depth: usize) -> crate::Result<usize> {
+    let nested = depth + 1;
+    if nested > MAX_TRIGGER_DEPTH {
+        return Err(LimboError::SqlError(TRIGGER_DEPTH_ERROR.to_string()));
+    }
+    Ok(nested)
+}
+
 pub(crate) type MvccCommitStateMachine = CommitStateMachine<MvccClock, DynAllocator>;
 
 /// State machine for applying pending view deltas with I/O handling.
@@ -1264,7 +1277,9 @@ pub struct ProgramState {
     /// Scratch buffer for [Insn::HashDistinct] to avoid per-row allocations. It has the
     /// type of the probe keys of a hash table, because one function refills both.
     distinct_key_values: crate::alloc::Vec<Value>,
-    hash_tables: FxHashMap<usize, HashTable>,
+    /// The hash tables of the hash joins, keyed by hash table id. None until
+    /// the first hash table is made, because most programs have none.
+    hash_tables: Option<Box<FxHashMap<usize, HashTable>>>,
     /// TempFile handles for ephemeral cursors, keyed by cursor_id.
     /// Dropping removes the temp file from disk.
     ephemeral_temp_files: FxHashMap<usize, TempFile>,
@@ -1294,7 +1309,9 @@ pub struct ProgramState {
     pending_cdc_info: Option<Option<CaptureDataChangesInfo>>,
     /// Cached subprogram Statements keyed by the PC of the Program instruction.
     /// Avoids re-allocating ProgramState on each trigger/FK-action fire.
-    subprogram_stmt_cache: FxHashMap<usize, crate::alloc::DynBox<Statement>>,
+    /// None until the first subprogram runs, because most programs have
+    /// none.
+    subprogram_stmt_cache: Option<Box<FxHashMap<usize, crate::alloc::DynBox<Statement>>>>,
     /// Number of trigger and foreign key action programs that execute this
     /// program, one inside the other. It is 0 for the program of a statement.
     pub(crate) subprogram_depth: usize,
@@ -1443,7 +1460,7 @@ impl ProgramState {
             dialect_array_loops: FxHashMap::default(),
             spare_agg_payloads: Vec::new(),
             bloom_filters: None,
-            hash_tables: FxHashMap::default(),
+            hash_tables: None,
             ephemeral_temp_files: FxHashMap::default(),
             uses_subjournal: false,
             is_active_write: false,
@@ -1459,7 +1476,7 @@ impl ProgramState {
             pending_fail_error: None,
             halt_in_progress: false,
             pending_cdc_info: None,
-            subprogram_stmt_cache: FxHashMap::default(),
+            subprogram_stmt_cache: None,
             subprogram_depth: 0,
             mv_store_cache: None,
             pending_fresh_tx: None,
@@ -1672,8 +1689,8 @@ impl ProgramState {
         if let Some(bloom_filters) = self.bloom_filters.as_deref_mut() {
             bloom_filters.clear();
         }
-        if !self.hash_tables.is_empty() {
-            self.hash_tables.clear();
+        if let Some(hash_tables) = self.hash_tables.as_deref_mut() {
+            hash_tables.clear();
         }
         if !self.ephemeral_temp_files.is_empty() {
             self.ephemeral_temp_files.clear();
@@ -1694,7 +1711,9 @@ impl ProgramState {
         self.pending_fail_error = None;
         self.halt_in_progress = false;
         self.pending_cdc_info = None;
-        self.subprogram_stmt_cache.clear();
+        if let Some(subprogram_stmt_cache) = self.subprogram_stmt_cache.as_deref_mut() {
+            subprogram_stmt_cache.clear();
+        }
         self.pending_fresh_tx = None;
     }
 

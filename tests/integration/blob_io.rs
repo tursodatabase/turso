@@ -97,7 +97,7 @@ fn run_blob_program(
     let l_end = b.allocate_label();
     b.emit_insn(Insn::Goto { target_pc: l_end });
     b.preassign_label_to_next_insn(l_notfound);
-    b.emit_halt_err(1, "row not found".to_string());
+    b.emit_halt_err(1, "row not found".into());
     b.preassign_label_to_next_insn(l_end);
     conn.with_schema_mut(|schema| b.epilogue(schema)).unwrap();
     let program = b.build(conn, false, "blob io test").unwrap();

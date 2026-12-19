@@ -57,7 +57,7 @@ struct StoredDefault {
 /// A row of `pg_attrdef`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ColumnDefault {
-    pub(crate) oid: i64,
+    oid: i64,
     pub(crate) table_oid: i64,
     /// The number of the column: its position in the table, from 1.
     pub(crate) column_number: i64,

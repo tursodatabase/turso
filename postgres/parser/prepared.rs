@@ -67,7 +67,7 @@ pub fn wrong_argument_count(name: &str) -> ParseError {
 /// cast to `oid` in the kept query. Typed parameters in the compiled query,
 /// with the input function of the type to read an argument, replace this
 /// limit.
-pub fn try_extract_prepare(
+pub(crate) fn try_extract_prepare(
     parse_result: &ParseResult,
 ) -> Result<Option<PgPrepareStmt>, ParseError> {
     let Some((NodeRef::PrepareStmt(stmt), ..)) = parse_result.protobuf.nodes().into_iter().next()
@@ -149,7 +149,7 @@ pub fn try_extract_execute(
 }
 
 /// `DEALLOCATE [PREPARE] name` and `DEALLOCATE [PREPARE] ALL`.
-pub fn try_extract_deallocate(parse_result: &ParseResult) -> Option<PgDeallocateStmt> {
+pub(crate) fn try_extract_deallocate(parse_result: &ParseResult) -> Option<PgDeallocateStmt> {
     let (NodeRef::DeallocateStmt(stmt), ..) = parse_result.protobuf.nodes().into_iter().next()?
     else {
         return None;

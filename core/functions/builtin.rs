@@ -1175,7 +1175,7 @@ pub fn call_builtin_scalar(
 
 /// The stored form of a boolean: 1 or 0 for an integer or a text that is a
 /// boolean, and an error for another value.
-pub(crate) fn exec_boolean_to_int(value: &Value) -> crate::Result<Value> {
+fn exec_boolean_to_int(value: &Value) -> crate::Result<Value> {
     Ok(match value {
         Value::Null => Value::Null,
         Value::Numeric(Numeric::Integer(i)) => match *i {

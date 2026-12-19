@@ -34,7 +34,7 @@ impl DateOperator {
         ALL.iter().any(|operator| operator.function_name() == name)
     }
 
-    pub(crate) fn function_name(self) -> &'static str {
+    fn function_name(self) -> &'static str {
         match self {
             Self::DatePlusInteger => "date_pli",
             Self::IntegerPlusDate => "integer_pl_date",

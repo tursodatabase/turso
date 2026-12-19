@@ -1,4 +1,5 @@
 use crate::translate::collate::CollationSeq;
+use compact_str::CompactString;
 use rustc_hash::FxHashMap as HashMap;
 use std::borrow::Cow;
 use std::num::NonZeroUsize;
@@ -34,8 +35,8 @@ use crate::translate::plan::ColumnMask;
 use crate::translate::roles;
 use crate::translate::row_security::{emit_row_checks, UpsertRowChecks};
 use crate::translate::trigger_exec::{
-    columns_modified_by_triggers, fire_trigger, get_triggers_including_temp,
-    has_triggers_including_temp, TriggerContext, UpdatedColumns,
+    fire_triggers, has_triggers_including_temp, FiringEvent, FiringRow, FiringStatement,
+    FiringTriggers, UpdatedColumns,
 };
 use crate::translate::update::{bind_set_expr, rowid_name_column_index, split_update_set_values};
 use crate::vdbe::insn::{to_u32, CmpInsFlags, ConstraintInfo};
@@ -153,7 +154,7 @@ fn upsert_index_is_affected(
 }
 
 #[derive(Clone, Debug)]
-pub enum ResolvedUpsertTarget {
+pub(super) enum ResolvedUpsertTarget {
     // ON CONFLICT DO
     CatchAll,
     // ON CONFLICT(pk) DO
@@ -193,10 +194,11 @@ pub(super) fn resolve_upsert_target(
         vec![JoinedTable {
             op: Operation::default_scan_for(table),
             table: table.clone(),
-            identifier: normalize_ident(
-                resolver.schema().ident_rules(),
-                alias.map_or(table.name(), |alias| alias.as_str()),
-            ),
+            identifier: resolver
+                .schema()
+                .ident_rules()
+                .key(alias.map_or(table.name(), |alias| alias.as_str()))
+                .into(),
             has_alias: alias.is_some(),
             internal_id: ast::TableInternalId::SELF_TABLE,
             unmatched_right_rows_plan: None,
@@ -311,7 +313,7 @@ pub(super) fn resolve_upsert_target(
 
 /// A DO UPDATE arm whose SET values and WHERE are bound, as SQLite's Upsert
 /// with its pUpsertSrc.
-pub struct BoundDoUpdate {
+pub(super) struct BoundDoUpdate {
     /// The target, named by the INSERT's alias when it has one, and the
     /// `excluded` row.
     tables: TableReferences,
@@ -391,7 +393,7 @@ pub(super) fn bind_do_update(
     let mut tables = insert_tables.clone();
     let target = &mut tables.joined_tables_mut()[0];
     if let Some(alias) = table_alias {
-        target.identifier = normalize_ident(resolver.schema().ident_rules(), alias);
+        target.identifier = resolver.schema().ident_rules().key(alias).into();
         target.has_alias = true;
     }
     let namespace = target.namespace;
@@ -413,7 +415,7 @@ pub(super) fn bind_do_update(
     // calls `excluded` hides it, and a subquery that reads it is correlated.
     let excluded = binder.table_reference_counter.next();
     tables.add_outer_query_reference(OuterQueryReference {
-        identifier: "excluded".to_string(),
+        identifier: CompactString::const_new("excluded"),
         has_alias: true,
         internal_id: excluded,
         table,
@@ -540,8 +542,9 @@ pub(super) fn emit_upsert(
         program.emit_insn(Insn::Halt {
             constraint_info: None,
             err_code: SQLITE_ERROR,
-            description: "ON CONFLICT DO UPDATE command cannot affect row a second time"
-                .to_string(),
+            description: CompactString::const_new(
+                "ON CONFLICT DO UPDATE command cannot affect row a second time",
+            ),
             on_error: crate::vdbe::insn::HaltAction::ABORT,
             description_reg: None,
         });
@@ -650,23 +653,18 @@ pub(super) fn emit_upsert(
     let upsert_namespace: NamespaceRef = ctx.namespace;
     let upsert_database_id = upsert_namespace.database_id;
     let table_btree = table.btree();
-    let relevant_before_update_triggers = match table_btree.as_deref() {
-        Some(btree_table) => get_triggers_including_temp(
-            resolver,
-            upsert_namespace,
-            TriggerEvent::Update,
-            TriggerTime::Before,
-            Some(UpdatedColumns::Names(set_column_names)),
-            btree_table,
-            connection,
-        ),
-        None => Vec::new(),
+    let firing = table_btree.as_ref().map(|btree_table| {
+        do_update_firing_statement(btree_table, upsert_namespace, set_column_names)
+    });
+    let before_update_triggers = match &firing {
+        Some(firing) => resolver.triggers().of(firing, TriggerTime::Before)?,
+        None => FiringTriggers::default(),
     };
     // As in SQLite and PostgreSQL, the BEFORE UPDATE triggers fire before the
     // checks of the new row, so the NOT NULL checks of the SET values wait for
     // them.
     let defers_notnull_checks =
-        converts_values_before_not_null || !relevant_before_update_triggers.is_empty();
+        converts_values_before_not_null || !before_update_triggers.is_empty();
     let mut new_rowid_reg: Option<usize> = None;
     with_rows_in_registers(
         program,
@@ -768,16 +766,8 @@ pub(super) fn emit_upsert(
         .try_collect()?;
     // The columns that the BEFORE triggers set in NEW. The row changes them as
     // it changes the SET columns.
-    let modified_by_triggers = match table_btree.as_deref() {
-        Some(btree_table) => columns_modified_by_triggers(
-            &relevant_before_update_triggers,
-            btree_table,
-            resolver.catalog.dialect.as_ref(),
-        )?,
-        None => ColumnMask::default(),
-    };
     let mut changed_positions = updated_positions.clone();
-    changed_positions.union_with(&modified_by_triggers)?;
+    changed_positions.union_with(before_update_triggers.assigned_new_columns())?;
 
     // Fire BEFORE UPDATE triggers. They read and change the row before its
     // checks, as in SQLite and PostgreSQL.
@@ -787,7 +777,7 @@ pub(super) fn emit_upsert(
             .map(|i| layout.to_register(current_start, i))
             .chain(std::iter::once(ctx.conflict_rowid_reg))
             .collect();
-        if !relevant_before_update_triggers.is_empty() {
+        if !before_update_triggers.is_empty() {
             // NEW row values are in new_start registers. As in UPDATE, the row
             // holds stored values only: emit_stored_values runs the ENCODE of
             // the SET values, and the other columns hold the values read from
@@ -819,26 +809,15 @@ pub(super) fn emit_upsert(
                 .chain(std::iter::once(new_rowid_for_trigger))
                 .collect();
 
-            // In UPSERT DO UPDATE context, trigger's INSERT/UPDATE OR IGNORE/REPLACE
-            // clauses should not suppress errors. Override conflict resolution to Abort.
-            let trigger_ctx = TriggerContext::new(
-                btree_table.clone(),
+            let row = FiringRow::new(
                 Some(new_registers),
                 Some(old_registers.clone()),
-            )
-            .with_override_conflict(ast::ResolveType::Abort);
-
-            for trigger in relevant_before_update_triggers {
-                fire_trigger(
-                    program,
-                    resolver,
-                    trigger,
-                    &trigger_ctx,
-                    connection,
-                    upsert_namespace,
-                    ctx.loop_labels.row_done,
-                )?;
-            }
+                ctx.loop_labels.row_done,
+            );
+            let firing = firing
+                .as_ref()
+                .expect("a B-tree table has a firing statement");
+            fire_triggers(program, resolver, firing, &before_update_triggers, &row)?;
 
             // BEFORE UPDATE triggers may have altered the btree, need to re-seek
             program.emit_insn(Insn::NotExists {
@@ -934,7 +913,7 @@ pub(super) fn emit_upsert(
         }
         // The values that the triggers set in the columns that SET does not
         // change. A trigger cannot set the rowid.
-        for index in modified_by_triggers.iter() {
+        for index in before_update_triggers.assigned_new_columns().iter() {
             if !updated_positions.get(index) {
                 emit_set_value_notnull_check(
                     program,
@@ -1054,7 +1033,7 @@ pub(super) fn emit_upsert(
     }
 
     let (mut directly_changed_cols, rowid_changed) = collect_changed_cols(table, set_pairs);
-    directly_changed_cols.union_with(&modified_by_triggers)?;
+    directly_changed_cols.union_with(before_update_triggers.assigned_new_columns())?;
 
     let affected_parent_fks = match (connection.foreign_keys_enabled(), table_btree.as_deref()) {
         (true, Some(table)) => {
@@ -1117,7 +1096,7 @@ pub(super) fn emit_upsert(
         program.emit_insn(Insn::Halt {
             constraint_info: None,
             err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
-            description: format!(
+            description: compact_str::format_compact!(
                 "{}.{}",
                 table.name(),
                 table
@@ -1217,14 +1196,14 @@ pub(super) fn emit_upsert(
                 start_reg: to_u32(ins),
                 count: to_u32(k + 1),
                 dest_reg: to_u32(rec),
-                index_name: Some(idx_meta.name.as_str().to_string()),
+                index_name: Some(idx_meta.name.as_str().into()),
                 affinity_str: None,
             });
 
             if idx_meta.unique {
                 // Affinity on the key columns for the NoConflict probe
                 let ok = program.allocate_label();
-                let aff: String = idx_meta
+                let aff: CompactString = idx_meta
                     .columns
                     .iter()
                     .map(|c| {
@@ -1410,7 +1389,7 @@ pub(super) fn emit_upsert(
         // Now replace the row
         program.emit_insn(Insn::Delete {
             cursor_id: ctx.cursor_id,
-            table_name: table_name.clone(),
+            table_name: table_name.as_str().into(),
             is_part_of_update: true,
         });
         program.emit_insn(Insn::Insert {
@@ -1418,7 +1397,7 @@ pub(super) fn emit_upsert(
             key_reg: rnew,
             record_reg,
             flag: InsertFlags::new().require_seek().update_rowid_change(),
-            table_name: table_name.clone(),
+            table_name: table_name.as_str().into(),
         });
 
         // MVCC AUTOINCREMENT: an ON CONFLICT DO UPDATE that moves the rowid
@@ -1474,7 +1453,7 @@ pub(super) fn emit_upsert(
             key_reg: ctx.conflict_rowid_reg,
             record_reg,
             flag: InsertFlags::new(),
-            table_name: table_name.clone(),
+            table_name: table_name.as_str().into(),
         });
         cdc_before_rec
     };
@@ -1578,42 +1557,22 @@ pub(super) fn emit_upsert(
     }
 
     // Fire AFTER UPDATE triggers
-    if let (Some(btree_table), Some(old_regs)) = (table.btree(), preserved_old_registers) {
-        let relevant_triggers = get_triggers_including_temp(
-            resolver,
-            upsert_namespace,
-            TriggerEvent::Update,
-            TriggerTime::After,
-            Some(UpdatedColumns::Names(set_column_names)),
-            &btree_table,
-            connection,
-        );
-        if !relevant_triggers.is_empty() {
+    if let (Some(firing), Some(old_regs)) = (&firing, preserved_old_registers) {
+        let after_triggers = resolver.triggers().of(firing, TriggerTime::After)?;
+        if !after_triggers.is_empty() {
             let new_rowid_for_trigger = new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg);
             let new_registers_after: Vec<usize> = (0..num_cols)
                 .map(|i| layout.to_register(new_start, i))
                 .chain(std::iter::once(new_rowid_for_trigger))
                 .collect();
-
-            // In UPSERT DO UPDATE context, trigger's INSERT/UPDATE OR IGNORE/REPLACE
-            // clauses should not suppress errors. Override conflict resolution to Abort.
-            let trigger_ctx_after =
-                TriggerContext::new(btree_table, Some(new_registers_after), Some(old_regs))
-                    .with_override_conflict(ast::ResolveType::Abort);
-
             // RAISE(IGNORE) in an AFTER trigger should only abort the trigger body.
             let after_trigger_done = program.allocate_label();
-            for trigger in relevant_triggers {
-                fire_trigger(
-                    program,
-                    resolver,
-                    trigger,
-                    &trigger_ctx_after,
-                    connection,
-                    upsert_namespace,
-                    after_trigger_done,
-                )?;
-            }
+            let row_after = FiringRow::new(
+                Some(new_registers_after),
+                Some(old_regs),
+                after_trigger_done,
+            );
+            fire_triggers(program, resolver, firing, &after_triggers, &row_after)?;
             program.preassign_label_to_next_insn(after_trigger_done);
         }
     }
@@ -1622,6 +1581,26 @@ pub(super) fn emit_upsert(
         target_pc: ctx.loop_labels.row_done,
     });
     Ok(())
+}
+
+/// The DO UPDATE of an UPSERT as the statement that fires the UPDATE triggers
+/// of `table`, which is in `namespace`. The statements of the triggers take
+/// ABORT in place of their conflict resolution: in the DO UPDATE of an
+/// UPSERT, OR IGNORE and OR REPLACE of a statement of a trigger do not
+/// suppress errors.
+fn do_update_firing_statement<'a>(
+    table: &'a Arc<BTreeTable>,
+    namespace: NamespaceRef,
+    set_columns: &'a [ast::Name],
+) -> FiringStatement<'a> {
+    FiringStatement {
+        table,
+        namespace,
+        event: FiringEvent::Update {
+            set_columns: UpdatedColumns::Names(set_columns),
+        },
+        conflict_override: Some(ast::ResolveType::Abort),
+    }
 }
 
 /// A row of `table` that the resolver reads from registers.
@@ -1677,7 +1656,7 @@ fn with_rows_in_registers(
                 let mut register_column =
                     RegisterColumn::table_column(column, is_strict, resolver.schema());
                 register_column.collation = None;
-                resolver.register_columns.insert(reg, register_column);
+                resolver.register_columns_mut().insert(reg, register_column);
             }
         }
     }
@@ -1722,7 +1701,7 @@ fn emit_set_value_notnull_check(
             constraint_info: None,
             target_reg: set_value_reg,
             err_code: SQLITE_CONSTRAINT_NOTNULL,
-            description: table.name().to_string() + "." + column.name.as_str(),
+            description: compact_str::format_compact!("{}.{}", table.name(), column.name),
             on_error: crate::error::ErrorAction::Abort,
         });
     }
@@ -1771,7 +1750,11 @@ fn emit_generated_column_notnull_checks(
             constraint_info: None,
             target_reg: layout.to_register(new_start, idx),
             err_code: SQLITE_CONSTRAINT_NOTNULL,
-            description: format!("{}.{}", ctx.table.name.as_str(), column.name.as_str()),
+            description: compact_str::format_compact!(
+                "{}.{}",
+                ctx.table.name.as_str(),
+                column.name.as_str()
+            ),
             on_error: crate::error::ErrorAction::Abort,
         });
     }
