@@ -723,14 +723,14 @@ fn emit_drop_view_rows(
     if !own_triggers.is_empty() {
         let names: Vec<String> = own_triggers
             .iter()
-            .map(|trigger| ctx.resolver.mangle_name(namespace, &trigger.name))
+            .map(|trigger| ctx.resolver.mangle_name(namespace, &trigger.trigger.name))
             .collect();
         let cursor = ctx.sqlite_schema_cursor(program);
         emit_delete_trigger_rows_named(program, ctx, cursor, &names);
     }
     let temp_names: Vec<String> = temp_triggers
         .into_iter()
-        .map(|trigger| trigger.name)
+        .map(|trigger| trigger.trigger.name.clone())
         .collect();
     emit_delete_temp_trigger_rows(program, ctx, &temp_names)
 }

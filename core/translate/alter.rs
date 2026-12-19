@@ -18,6 +18,7 @@ use super::{
     index::emit_refill_index,
     planner::ROWID_STRS,
     schema::{self, check_column_type, validate_default_expr},
+    view::TriggerOfView,
 };
 use crate::{
     schema::alter_table::{
@@ -3533,7 +3534,7 @@ fn rewrite_trigger_sql_for_column_rename(
 /// the view no longer has. SQLite checks the whole schema after a rename
 /// (renameTestSchema in alter.c) and fails with "error in trigger tr after
 /// rename: no such column: new.a". This check looks only at the views of the
-/// database of the table.
+/// database of the table, and at their triggers, TEMP triggers included.
 fn check_view_triggers_after_rename(
     resolver: &Resolver,
     connection: &Arc<crate::Connection>,
@@ -3543,17 +3544,18 @@ fn check_view_triggers_after_rename(
     new_name: &str,
     views: &[RewrittenView],
 ) -> Result<()> {
-    let views: Vec<&RewrittenView> = views
+    // The triggers of each view, as DROP VIEW finds them: the triggers of the
+    // database of the view and the TEMP triggers on the view. SQLite checks
+    // the triggers of the temp schema too after a rename (renameTestSchema in
+    // alter.c).
+    let views: Vec<(&RewrittenView, Vec<TriggerOfView>)> = views
         .iter()
-        .filter(|view| {
-            view.namespace == namespace
-                && resolver.with_schema(namespace.database_id, |schema| {
-                    schema
-                        .get_triggers_for_table(namespace.id, &view.name)
-                        .next()
-                        .is_some()
-                })
+        .filter(|view| view.namespace == namespace)
+        .map(|view| {
+            let triggers = super::view::triggers_of_view(resolver, namespace, &view.name);
+            (view, triggers)
         })
+        .filter(|(_, triggers)| !triggers.is_empty())
         .collect();
     if views.is_empty() {
         return Ok(());
@@ -3570,7 +3572,7 @@ fn check_view_triggers_after_rename(
         schema.add_btree_table(namespace.id, Arc::new(renamed))?;
         Ok(schema)
     })?;
-    for view in views {
+    for (view, triggers) in views {
         let Ok(Some(ast::Cmd::Stmt(ast::Stmt::CreateView {
             columns: column_names,
             select,
@@ -3597,7 +3599,7 @@ fn check_view_triggers_after_rename(
             })
             .map(|view| view_trigger_table(resolver, &view, namespace, connection))
             .transpose()?;
-        for trigger in schema_after.get_triggers_for_table(namespace.id, &view.name) {
+        for TriggerOfView { trigger, .. } in &triggers {
             // SQLite reads each trigger before the rename too, and reports a
             // trigger that is wrong already without "after rename".
             if let Some(table_before) = &table_before {

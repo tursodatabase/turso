@@ -801,7 +801,7 @@ pub(super) fn translate_drop_view(
         program.emit_insn(Insn::DropTrigger {
             db: trigger.database_id,
             namespace: trigger.namespace,
-            trigger_name: trigger.name,
+            trigger_name: trigger.trigger.name.clone(),
         });
     }
 
@@ -836,8 +836,7 @@ pub(super) fn translate_drop_view(
 pub(super) struct TriggerOfView {
     pub(super) database_id: usize,
     namespace: NamespaceId,
-    /// The name of the trigger, normalized.
-    pub(super) name: String,
+    pub(super) trigger: Arc<crate::schema::Trigger>,
 }
 
 /// The triggers on the view `view_name` of `namespace`, which DROP VIEW drops
@@ -861,7 +860,7 @@ pub(super) fn triggers_of_view(
             .map(|trigger| TriggerOfView {
                 database_id,
                 namespace: namespace.id,
-                name: trigger.name.clone(),
+                trigger: trigger.clone(),
             })
             .collect()
     });
@@ -874,7 +873,7 @@ pub(super) fn triggers_of_view(
                     .map(|trigger| TriggerOfView {
                         database_id: crate::TEMP_DB_ID,
                         namespace: NamespaceId::ROOT,
-                        name: trigger.name.clone(),
+                        trigger: trigger.clone(),
                     }),
             )
         });
