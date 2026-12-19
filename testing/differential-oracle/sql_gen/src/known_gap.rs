@@ -404,6 +404,21 @@ pub enum KnownGap {
     /// `total_changes()` is 1 more on Turso, and `changes()` is 1 until the
     /// first write. Avoided by not reading the change counters in MVCC runs.
     MvccSwitchCountsAsChange,
+    /// Skipped tests in
+    /// `sqlite/conformance/sqlite-sqltests/trigger-select-order-by-distinct.sqltest`,
+    /// found by this fuzzer: SQLite drops the ORDER BY and the DISTINCT of
+    /// a SELECT statement in a trigger body before it finds the tables of
+    /// the statement, because the trigger does not use the rows
+    /// (`IgnorableOrderby` and `IgnorableDistinct` in `sqlite3Select`).
+    /// Turso keeps them. So a table that only the ORDER BY names must exist
+    /// on Turso, and with LIMIT, Turso can compute other rows than SQLite.
+    /// Example: `CREATE TABLE t(a); CREATE TABLE m(x); CREATE TRIGGER tr
+    /// AFTER INSERT ON t BEGIN SELECT a FROM t ORDER BY (SELECT x FROM m);
+    /// END; DROP TABLE m; INSERT INTO t VALUES (1);` fails with "no such
+    /// table: m" on Turso only. Avoided by writing no ORDER BY in the
+    /// SELECT statements of trigger bodies, and no DISTINCT in their last
+    /// SELECT core.
+    TriggerSelectKeepsOrderByAndDistinct,
 }
 
 impl KnownGap {
@@ -429,7 +444,8 @@ impl KnownGap {
             | KnownGap::BrokenViewKeepsColumnsInTableInfo
             | KnownGap::TempTriggerBodyResolvedInOtherDatabase
             | KnownGap::TempTriggersFireInHashOrderInSqlite
-            | KnownGap::MvccSwitchCountsAsChange => dialect == Dialect::Sqlite,
+            | KnownGap::MvccSwitchCountsAsChange
+            | KnownGap::TriggerSelectKeepsOrderByAndDistinct => dialect == Dialect::Sqlite,
             KnownGap::TursopgRefusesAddColumnNotNull
             | KnownGap::TursopgRefusesDropConstrainedColumn
             | KnownGap::TursopgKeepsLongIdentifiers
@@ -472,7 +488,8 @@ impl KnownGap {
             | KnownGap::StrictTypeCheckBeforeRowidConflict
             | KnownGap::BrokenViewKeepsColumnsInTableInfo
             | KnownGap::TempTriggerBodyResolvedInOtherDatabase
-            | KnownGap::TempTriggersFireInHashOrderInSqlite => false,
+            | KnownGap::TempTriggersFireInHashOrderInSqlite
+            | KnownGap::TriggerSelectKeepsOrderByAndDistinct => false,
         }
     }
 }

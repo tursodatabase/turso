@@ -855,9 +855,9 @@ impl fmt::Display for CompoundOperator {
 
 /// A compound SELECT arm (e.g. `UNION SELECT ...`).
 #[derive(Debug, Clone)]
-pub(crate) struct CompoundSelectArm {
+pub struct CompoundSelectArm {
     pub(crate) operator: CompoundOperator,
-    pub(crate) distinct: bool,
+    pub distinct: bool,
     pub(crate) columns: Vec<SelectColumn>,
     pub(crate) from: Option<FromClause>,
     pub(crate) where_clause: Option<Expr>,
@@ -892,7 +892,7 @@ impl fmt::Display for CompoundSelectArm {
 #[derive(Debug, Clone)]
 pub struct SelectStmt {
     pub(crate) with_clause: Option<WithClause>,
-    pub(crate) distinct: bool,
+    pub distinct: bool,
     pub(crate) columns: Vec<SelectColumn>,
     /// The FROM clause. None for table-less SELECTs (e.g. `SELECT 1+2`).
     pub(crate) from: Option<FromClause>,
@@ -900,8 +900,8 @@ pub struct SelectStmt {
     pub(crate) where_clause: Option<Expr>,
     pub(crate) group_by: Option<GroupByClause>,
     /// Compound arms (UNION/INTERSECT/EXCEPT) following the first SELECT core.
-    pub(crate) compounds: Vec<CompoundSelectArm>,
-    pub(crate) order_by: Vec<OrderByItem>,
+    pub compounds: Vec<CompoundSelectArm>,
+    pub order_by: Vec<OrderByItem>,
     pub(crate) limit: Option<u64>,
     pub(crate) offset: Option<u64>,
 }
@@ -1021,7 +1021,7 @@ impl fmt::Display for SelectColumn {
 
 /// An ORDER BY item.
 #[derive(Debug, Clone)]
-pub(crate) struct OrderByItem {
+pub struct OrderByItem {
     pub(crate) expr: Expr,
     pub(crate) direction: OrderDirection,
     pub(crate) nulls: Option<NullsOrder>,
@@ -1693,7 +1693,7 @@ pub struct CreateTriggerStmt {
     pub(crate) event: TriggerEvent,
     pub(crate) for_each_row: bool,
     pub(crate) when_clause: Option<Expr>,
-    pub(crate) body: Vec<TriggerStmt>,
+    pub body: Vec<TriggerStmt>,
     pub(crate) if_not_exists: bool,
     /// When true, emit `CREATE TEMP TRIGGER`. TEMP triggers live in
     /// the temp schema regardless of their name's qualifier and can

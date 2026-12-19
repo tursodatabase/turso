@@ -2318,7 +2318,7 @@ impl Default for TriggerEventWeights {
 /// Weights for statement types in trigger body.
 #[derive(Debug, Clone)]
 pub struct TriggerBodyStmtWeights {
-    pub(crate) insert: u32,
+    pub insert: u32,
     pub update: u32,
     pub delete: u32,
     pub select: u32,

@@ -1,7 +1,9 @@
 //! Each avoided known gap keeps its construct out of the generated SQL, and
 //! the construct comes back when nothing is avoided.
 
-use sql_gen::ast::{AlterTableAction, CreateTableStmt, ForeignKeyClause, Stmt, TableConstraint};
+use sql_gen::ast::{
+    AlterTableAction, CreateTableStmt, ForeignKeyClause, Stmt, TableConstraint, TriggerStmt,
+};
 use sql_gen::generate::stmt::{
     PG_MAX_IDENTIFIER_BYTES, generate_alter_table, generate_create_index, generate_create_table,
     generate_create_trigger, generate_drop_table, generate_statement,
@@ -791,6 +793,54 @@ fn no_change_counters_are_read_in_mvcc_runs_while_the_gap_is_avoided() {
     let mut all_but_gap = AvoidedGaps::all();
     all_but_gap.remove(gap);
     assert!(counters(all_but_gap) > 0);
+}
+
+#[test]
+fn no_trigger_body_select_has_order_by_or_distinct_while_the_gap_is_avoided() {
+    let gap = KnownGap::TriggerSelectKeepsOrderByAndDistinct;
+    // (SELECT statements of trigger bodies, those with ORDER BY or with
+    // DISTINCT in their last SELECT core)
+    let selects = |avoided| {
+        let mut policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default()
+        };
+        policy.trigger_config.body_stmt_weights.insert = 0;
+        policy.trigger_config.body_stmt_weights.update = 0;
+        policy.trigger_config.body_stmt_weights.delete = 0;
+        let (statements, _) =
+            generate_all(&parent_and_child(), policy, gap, generate_create_trigger);
+        let selects: Vec<_> = statements
+            .iter()
+            .filter_map(|stmt| match stmt {
+                Stmt::CreateTrigger(trigger) => Some(&trigger.body),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|stmt| match stmt {
+                TriggerStmt::Select(select) => Some(select),
+                _ => None,
+            })
+            .collect();
+        let with_dropped_clauses = selects
+            .iter()
+            .filter(|select| {
+                let distinct = match select.compounds.last() {
+                    Some(arm) => arm.distinct,
+                    None => select.distinct,
+                };
+                !select.order_by.is_empty() || distinct
+            })
+            .count();
+        (selects.len(), with_dropped_clauses)
+    };
+
+    let (count, with_dropped_clauses) = selects(AvoidedGaps::all());
+    assert!(count > 0);
+    assert_eq!(with_dropped_clauses, 0);
+    let mut all_but_gap = AvoidedGaps::all();
+    all_but_gap.remove(gap);
+    assert!(selects(all_but_gap).1 > 0);
 }
 
 #[test]

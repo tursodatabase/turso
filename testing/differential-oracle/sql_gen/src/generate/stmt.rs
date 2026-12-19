@@ -4,9 +4,9 @@ use crate::SqlGen;
 use crate::ast::{
     AlterTableAction, AlterTableActionKind, AlterTableStmt, BinOp, ColumnDefStmt, ConflictClause,
     CreateIndexStmt, CreateTableStmt, CreateTriggerStmt, DeleteStmt, DropIndexStmt, DropTableStmt,
-    DropTriggerStmt, Expr, InsertStmt, Literal, PragmaForeignKeyListStmt, Stmt, TableConstraint,
-    TemporaryKeyword, TriggerBodyStmtKind, TriggerEvent, TriggerEventKind, TriggerStmt,
-    TriggerTiming, UpdateStmt,
+    DropTriggerStmt, Expr, InsertStmt, Literal, PragmaForeignKeyListStmt, SelectStmt, Stmt,
+    TableConstraint, TemporaryKeyword, TriggerBodyStmtKind, TriggerEvent, TriggerEventKind,
+    TriggerStmt, TriggerTiming, UpdateStmt,
 };
 use crate::capabilities::Capabilities;
 use crate::context::{Context, TransactionState};
@@ -2337,10 +2337,38 @@ fn generate_trigger_body_stmt<C: Capabilities>(
             _ => unreachable!(),
         },
         TriggerBodyStmtKind::Select => match generate_select(generator, ctx)? {
-            Stmt::Select(stmt) => Ok(TriggerStmt::Select(Box::new(stmt))),
+            Stmt::Select(stmt) => Ok(TriggerStmt::Select(Box::new(
+                without_clauses_that_sqlite_drops(ctx, policy, stmt),
+            ))),
             _ => unreachable!(),
         },
     }
+}
+
+/// `stmt`, a SELECT statement of a trigger body, without its ORDER BY and
+/// without the DISTINCT of its last SELECT core, while the policy avoids
+/// [`KnownGap::TriggerSelectKeepsOrderByAndDistinct`]. SQLite drops these
+/// clauses because the trigger does not use the rows.
+fn without_clauses_that_sqlite_drops(
+    ctx: &mut Context,
+    policy: &Policy,
+    mut stmt: SelectStmt,
+) -> SelectStmt {
+    let gap = KnownGap::TriggerSelectKeepsOrderByAndDistinct;
+    let distinct = match stmt.compounds.last() {
+        Some(arm) => arm.distinct,
+        None => stmt.distinct,
+    };
+    if !policy.avoids(gap) || (stmt.order_by.is_empty() && !distinct) {
+        return stmt;
+    }
+    ctx.record_avoided_gap(gap);
+    stmt.order_by.clear();
+    match stmt.compounds.last_mut() {
+        Some(arm) => arm.distinct = false,
+        None => stmt.distinct = false,
+    }
+    stmt
 }
 
 /// `conflict`, or no conflict clause in place of OR REPLACE while the policy
