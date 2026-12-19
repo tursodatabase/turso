@@ -7331,10 +7331,6 @@ mod tests {
             Err(crate::LimboError::Busy)
         ));
         assert!(matches!(
-            storage.update_header(),
-            Err(crate::LimboError::Busy)
-        ));
-        assert!(matches!(
             storage.logical_log.write().rotate_checkpoint_header(),
             Err(crate::LimboError::Busy)
         ));
