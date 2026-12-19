@@ -24,6 +24,7 @@ use crate::generate::literal::generate_literal;
 use crate::generate::recursive_trigger::{chain_bound, next_value};
 use crate::generate::stmt::{avoids_second_temp_trigger, with_rowid_never_null};
 use crate::generate::typed::{stored_literal_table_key, table_literal_key};
+use crate::generate::view::literal_test;
 use crate::known_gap::KnownGap;
 use crate::policy::Policy;
 use crate::schema::{ColumnDef, DataType, Schema, Table, View};
@@ -409,41 +410,29 @@ fn row_condition<C: Capabilities>(
     Expr::binary_op(ctx, first, op, second)
 }
 
-/// One test of a row: see [`row_condition`].
+/// One test of a row: see [`row_condition`]. In an UPDATE trigger, the test
+/// is sometimes `NEW.c IS [NOT] OLD.c`. Otherwise it is a test of a value of
+/// the row with a literal (see [`literal_test`]).
 fn row_test<C: Capabilities>(generator: &SqlGen<C>, ctx: &mut Context, scope: &BodyScope) -> Expr {
     let view = scope.view;
     let index = ctx.gen_range(view.columns.len());
     let column = &view.columns[index];
+    if scope.event == TriggerEventKind::Update && ctx.gen_range(6) == 0 {
+        let old = row_value(ctx, "OLD", &column.name);
+        let new = row_value(ctx, "NEW", &column.name);
+        let op = if ctx.gen_bool() {
+            BinOp::IsNot
+        } else {
+            BinOp::Is
+        };
+        return Expr::binary_op(ctx, new, op, old);
+    }
     let rows = scope.rows();
     let row = rows[ctx.gen_range(rows.len())];
     let value = row_value(ctx, row, &column.name);
-    match ctx.gen_range(6) {
-        0 => {
-            let negated = ctx.gen_bool();
-            Expr::is_null(ctx, value, negated)
-        }
-        1 if scope.event == TriggerEventKind::Update => {
-            let old = row_value(ctx, "OLD", &column.name);
-            let new = row_value(ctx, "NEW", &column.name);
-            let op = if ctx.gen_bool() {
-                BinOp::IsNot
-            } else {
-                BinOp::Is
-            };
-            Expr::binary_op(ctx, new, op, old)
-        }
-        2 => {
-            let low = column_literal(generator, ctx, view, index);
-            let high = column_literal(generator, ctx, view, index);
-            Expr::between(ctx, value, low, high, false)
-        }
-        _ => {
-            const OPERATORS: [BinOp; 5] = [BinOp::Eq, BinOp::Ne, BinOp::Lt, BinOp::Gt, BinOp::Ge];
-            let op = OPERATORS[ctx.gen_range(OPERATORS.len())];
-            let rhs = column_literal(generator, ctx, view, index);
-            Expr::binary_op(ctx, value, op, rhs)
-        }
-    }
+    literal_test(ctx, value, |ctx| {
+        column_literal(generator, ctx, view, index)
+    })
 }
 
 /// A literal for a test of column `index` of `view`: often a value that

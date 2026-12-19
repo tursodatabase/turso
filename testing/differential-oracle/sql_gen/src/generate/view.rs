@@ -912,8 +912,8 @@ fn view_returning(ctx: &mut Context, policy: &Policy, view: &View) -> Option<Vec
 }
 
 /// A test of `value`, the value of `column` of the table whose stored
-/// literals have the key `table_key`: a comparison with a value the column
-/// holds or a random one, BETWEEN, or IS [NOT] NULL.
+/// literals have the key `table_key`: see [`literal_test`]. A literal is a
+/// value that the column holds or a random one.
 fn value_test(
     ctx: &mut Context,
     policy: &Policy,
@@ -921,13 +921,22 @@ fn value_test(
     table_key: &str,
     column: &ColumnDef,
 ) -> Expr {
-    let literal = |ctx: &mut Context| {
+    literal_test(ctx, value, |ctx| {
         let lit = ctx
             .choose_stored_literal(table_key, &column.name)
             .filter(|_| ctx.gen_bool())
             .unwrap_or_else(|| generate_literal(ctx, column.data_type, policy));
         Expr::literal(ctx, lit)
-    };
+    })
+}
+
+/// A test of `value`: IS [NOT] NULL, BETWEEN two literals, or a comparison
+/// with a literal. `literal` gives each literal.
+pub(super) fn literal_test(
+    ctx: &mut Context,
+    value: Expr,
+    mut literal: impl FnMut(&mut Context) -> Expr,
+) -> Expr {
     match ctx.gen_range(6) {
         0 => {
             let negated = ctx.gen_bool();
