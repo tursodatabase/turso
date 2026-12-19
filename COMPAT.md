@@ -702,10 +702,10 @@ Modifiers:
 | sqlite3_trace_v2         | ❌ No      | Stub    |
 | sqlite3_progress_handler | ✅ Yes     | Step-time callbacks only |
 | sqlite3_set_authorizer   | ❌ No      | Stub    |
-| sqlite3_commit_hook      | ❌ No      |         |
-| sqlite3_rollback_hook    | ❌ No      |         |
-| sqlite3_update_hook      | ❌ No      |         |
-| sqlite3_preupdate_hook   | ❌ No      |         |
+| sqlite3_commit_hook      | ✅ Yes     |         |
+| sqlite3_rollback_hook    | ✅ Yes     | Also called when sqlite3_close() rolls back a transaction, as in SQLite |
+| sqlite3_update_hook      | ✅ Yes     |         |
+| sqlite3_preupdate_hook   | ✅ Yes     | With sqlite3_preupdate_old, _new, _count and _depth. sqlite3_preupdate_blobwrite always returns -1 |
 | sqlite3_unlock_notify    | ❌ No      |         |
 | sqlite3_wal_hook         | ❌ No      |         |
 

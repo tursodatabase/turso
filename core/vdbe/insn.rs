@@ -195,6 +195,8 @@ impl InsertFlags {
     pub(super) const SET_LAST_ROWID: u8 = 0x08; // Flag indicating that this insert sets last_insert_rowid(). As in SQLite, only INSERT sets it
     pub(crate) const SKIP_STATEMENT_CHANGE_COUNT: u8 = 0x10; // Flag indicating that changes() must not count this insert
     pub(super) const SKIP_ALL_CHANGE_COUNTS: u8 = 0x20; // Flag indicating that neither changes() nor total_changes() must count this insert
+    pub(super) const UPDATE_HOOK: u8 = 0x40; // Flag indicating that the insert calls the update hook of the connection, like an OP_Insert of SQLite that has a table in P4
+    pub(super) const IS_UPDATE: u8 = 0x80; // Flag indicating that the update hook reports the insert as SQLITE_UPDATE, like OPFLAG_ISUPDATE of SQLite
 
     pub fn new() -> Self {
         InsertFlags(0)
@@ -232,6 +234,28 @@ impl InsertFlags {
     pub fn skip_all_change_counts(mut self) -> Self {
         self.0 |= InsertFlags::SKIP_ALL_CHANGE_COUNTS;
         self
+    }
+
+    /// Makes the insert call the update hook with SQLITE_INSERT. Only the
+    /// row that an INSERT statement writes calls the hook, not a row that
+    /// the engine writes for its own bookkeeping.
+    pub(crate) fn update_hook_insert(mut self) -> Self {
+        self.0 |= InsertFlags::UPDATE_HOOK;
+        self
+    }
+
+    /// Makes the insert call the update hook with SQLITE_UPDATE, for the new
+    /// version of a row that an UPDATE or an upsert changes.
+    pub(crate) fn update_hook_update(mut self) -> Self {
+        self.0 |= InsertFlags::UPDATE_HOOK | InsertFlags::IS_UPDATE;
+        self
+    }
+
+    /// The flags that EXPLAIN shows as P5. The update hook flags are left
+    /// out: they only say whether the insert calls the update hook, and
+    /// every INSERT and UPDATE of a rowid table has them.
+    pub(super) fn explain_p5(&self) -> u8 {
+        self.0 & !(InsertFlags::UPDATE_HOOK | InsertFlags::IS_UPDATE)
     }
 }
 
@@ -1817,6 +1841,24 @@ pub enum Insn {
         table_name: CompactString,
         /// Whether the DELETE is part of an UPDATE statement. If so, it doesn't count towards the change counter.
         is_part_of_update: bool,
+        /// Whether the delete calls the update hook of the connection with
+        /// SQLITE_DELETE, like an OP_Delete of SQLite that has a table in P4
+        /// and OPFLAG_NCHANGE. Only the rows that a DELETE statement removes
+        /// call the hook, not the rows that REPLACE or the engine removes.
+        update_hook: bool,
+    },
+
+    /// Calls the pre-update hook of the connection for `change`, which the
+    /// next write of cursor `cursor_id` makes: the pre-update hook call of
+    /// SQLite's OP_Insert and OP_Delete. For UPDATE and DELETE, the cursor is
+    /// on the row before the change. For INSERT and UPDATE, `new_row` holds
+    /// the register of the new rowid and the register of the new record. A
+    /// program has the instruction only when the connection had a pre-update
+    /// hook when the program was prepared.
+    PreUpdate {
+        cursor_id: CursorID,
+        change: crate::data_change_hooks::RowChange,
+        new_row: Option<(usize, usize)>,
     },
 
     /// If P5 is not zero, then raise an SQLITE_CORRUPT_INDEX error if no matching index entry
@@ -2823,6 +2865,7 @@ impl InsnVariants {
             InsnVariants::Int64 => execute::op_int_64,
             InsnVariants::IdxInsert => execute::op_idx_insert,
             InsnVariants::Delete => execute::op_delete,
+            InsnVariants::PreUpdate => execute::op_pre_update,
             InsnVariants::NewRowid => execute::op_new_rowid,
             InsnVariants::MustBeInt => execute::op_must_be_int,
             InsnVariants::GetSubtype => execute::op_get_subtype,

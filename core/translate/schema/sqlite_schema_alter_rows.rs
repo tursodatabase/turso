@@ -324,6 +324,7 @@ fn emit_rewrite_of_every_row(
                 cursor_id,
                 table_name: SQLITE_TABLEID.into(),
                 is_part_of_update: true,
+                update_hook: false,
             });
         }
 
@@ -433,6 +434,7 @@ fn emit_rename_autoincrement_backing_table_entry(
                 cursor_id,
                 table_name: SQLITE_TABLEID.into(),
                 is_part_of_update: true,
+                update_hook: false,
             });
         }
 
@@ -534,6 +536,7 @@ fn emit_rename_sqlite_sequence_entry(
                 cursor_id: seq_cursor_id,
                 table_name: crate::schema::SQLITE_SEQUENCE_TABLE_NAME.into(),
                 is_part_of_update: true,
+                update_hook: false,
             });
         }
 

@@ -586,6 +586,7 @@ fn emit_deduplicating_set_op(
             cursor_id: state_cursor_id,
             table_name: state_table_name.as_str().into(),
             is_part_of_update: true,
+            update_hook: false,
         });
         program.emit_int(0, v_new_reg);
         program.emit_insn(Insn::Goto {
@@ -887,6 +888,7 @@ fn emit_deduplicating_set_op(
             cursor_id: append_cursor_id,
             table_name: append_table_name.as_str().into(),
             is_part_of_update: true,
+            update_hook: false,
         });
         program.emit_insn(Insn::Goto {
             target_pc: m_emit_label,

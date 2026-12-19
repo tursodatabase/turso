@@ -1,6 +1,9 @@
 #[cfg(feature = "conn_raw_api")]
 use crate::alloc::TryClone;
 use crate::connection_hooks::{ConnectionContext, ConnectionHooks, SavepointMemo};
+use crate::data_change_hooks::{
+    CommitHook, DataChangeHooks, PreUpdate, PreUpdateHook, RollbackHook, RowChange, UpdateHook,
+};
 use crate::error::io_error;
 use crate::incremental::view::TransactionChanges;
 #[cfg(any(test, injected_yields))]
@@ -658,6 +661,9 @@ pub struct Connection {
     busy_handler: RwLock<BusyHandler>,
     /// Step-based progress callback for SQLite-compatible cancellation hooks.
     progress_handler: ProgressHandler,
+    /// The update, commit and rollback hooks (sqlite3_update_hook,
+    /// sqlite3_commit_hook and sqlite3_rollback_hook).
+    data_change_hooks: DataChangeHooks,
     /// Maximum execution time for a single statement on this connection.
     /// `Duration::ZERO` means disabled.
     query_timeout_ms: AtomicU64,
@@ -913,6 +919,7 @@ impl Connection {
             data_sync_retry: AtomicBool::new(false),
             busy_handler: RwLock::new(BusyHandler::None),
             progress_handler: ProgressHandler::new(),
+            data_change_hooks: DataChangeHooks::default(),
             query_timeout_ms: AtomicU64::new(0),
             interrupt_requested: AtomicBool::new(false),
             is_mvcc_bootstrap_connection: AtomicBool::new(is_mvcc_bootstrap_connection),
@@ -2516,6 +2523,7 @@ impl Connection {
         if self.is_closed() {
             return Ok(());
         }
+        self.refuse_in_data_change_hook("cannot close the connection from a hook")?;
         // Rolling back a transaction whose commit has built its log record
         // would remove its rows in memory while recovery still replays them.
         if self.n_active_mvcc_commits.load(Ordering::SeqCst) > 0 {
@@ -2523,33 +2531,38 @@ impl Connection {
                 "cannot close a connection while a commit is in progress",
             ));
         }
-        self.closed.store(true, Ordering::SeqCst);
         let pager = self.pager.load();
-
-        match self.get_tx_state() {
-            TransactionState::None => {
-                // No active transaction
-            }
-            _ => {
-                if self.mvcc_enabled() {
-                    if let Some(mv_store) = self.mv_store().as_ref() {
-                        if let Some(tx_id) = self.get_mv_tx_id() {
-                            mv_store.rollback_tx(tx_id, pager.clone(), self, MAIN_DB_ID);
-                        }
-                    }
-                    pager.end_read_tx();
-                } else {
-                    pager.rollback_tx(self);
+        // SQLite 3.50.4 calls the rollback hook when sqlite3_close() rolls
+        // back an open transaction (sqlite3LeaveMutexAndCloseZombie calls
+        // sqlite3RollbackAll), though its documentation says that it does not.
+        self.roll_back_transaction(|| {
+            self.closed.store(true, Ordering::SeqCst);
+            match self.get_tx_state() {
+                TransactionState::None => {
+                    // No active transaction
                 }
-                // Roll back all attached DB transactions regardless of main
-                // DB mode — a :memory: attached DB may use WAL even when the
-                // main DB uses MVCC.
-                self.rollback_attached_mvcc_txs(false);
-                self.rollback_attached_wal_txns();
-                self.set_tx_state(TransactionState::None);
+                _ => {
+                    if self.mvcc_enabled() {
+                        if let Some(mv_store) = self.mv_store().as_ref() {
+                            if let Some(tx_id) = self.get_mv_tx_id() {
+                                mv_store.rollback_tx(tx_id, pager.clone(), self, MAIN_DB_ID);
+                            }
+                        }
+                        pager.end_read_tx();
+                    } else {
+                        pager.rollback_tx(self);
+                    }
+                    // Roll back all attached DB transactions regardless of main
+                    // DB mode — a :memory: attached DB may use WAL even when the
+                    // main DB uses MVCC.
+                    self.rollback_attached_mvcc_txs(false);
+                    self.rollback_attached_wal_txns();
+                    self.set_tx_state(TransactionState::None);
+                }
             }
-        }
+        });
         self.index_methods_on_transaction_rolled_back();
+        self.call_pending_rollback_hook();
         self.clear_mvcc_log_meta();
 
         let is_memory_db = is_memory_like(&self.db.path);
@@ -5002,6 +5015,183 @@ impl Connection {
         self.progress_handler.should_interrupt(prev_steps, vm_steps)
     }
 
+    /// Sets the hook that is called after a row of a rowid table is inserted,
+    /// updated or deleted, or removes the hook with `None`. Like SQLite's
+    /// `sqlite3_update_hook`, the hook is also called for the rows that
+    /// triggers and foreign key actions change. It is not called for WITHOUT
+    /// ROWID tables, for the rows that the engine writes for its own
+    /// bookkeeping (the schema table, AUTOINCREMENT counters, ANALYZE), for
+    /// the rows that REPLACE deletes and for a DELETE that erases a whole
+    /// table (a DELETE with no WHERE clause, no RETURNING, no triggers and no
+    /// foreign keys).
+    pub fn set_update_hook(&self, hook: Option<UpdateHook>) {
+        self.data_change_hooks.set_update_hook(hook);
+    }
+
+    /// Sets the hook that is called before a transaction that writes
+    /// commits, or removes the hook with `None`. Like SQLite's
+    /// `sqlite3_commit_hook`. When the hook returns true, the transaction
+    /// rolls back, the rollback hook is called and the statement fails with
+    /// [LimboError::CommitHookRollback].
+    pub fn set_commit_hook(&self, hook: Option<CommitHook>) {
+        self.data_change_hooks.set_commit_hook(hook);
+    }
+
+    /// Sets the hook that is called after a transaction rolls back, or
+    /// removes the hook with `None`. Like SQLite's `sqlite3_rollback_hook`:
+    /// the hook is called for ROLLBACK, for an error that rolls back the
+    /// transaction, for a commit that the commit hook refuses and when
+    /// [Connection::close] rolls back an open transaction. ROLLBACK TO a
+    /// savepoint does not call it.
+    pub fn set_rollback_hook(&self, hook: Option<RollbackHook>) {
+        self.data_change_hooks.set_rollback_hook(hook);
+    }
+
+    /// Sets the hook that is called before a row of a table is inserted,
+    /// updated or deleted, or removes the hook with `None`. Like SQLite's
+    /// `sqlite3_preupdate_hook`, the hook gets the values of the row before
+    /// and after the change. It is also called for the rows of WITHOUT
+    /// ROWID tables, for the rows that REPLACE deletes and for the rows of
+    /// `sqlite_stat1` that ANALYZE writes, but not for the schema table.
+    /// When the connection gets its first hook or loses it, the statements
+    /// prepare again, so that their writes call the hook from their next run.
+    pub fn set_preupdate_hook(&self, hook: Option<PreUpdateHook>) {
+        let had_hook = self.has_preupdate_hook();
+        let has_hook = hook.is_some();
+        self.data_change_hooks.set_preupdate_hook(hook);
+        // Only a statement that was prepared while a hook was set calls the
+        // hook. A new hook in place of an old one needs no new statements.
+        if had_hook != has_hook {
+            self.bump_prepare_context_generation();
+        }
+    }
+
+    /// Whether an update hook is set. The code that writes a row tests this
+    /// before it does any work for the hook.
+    #[inline(always)]
+    pub(crate) fn has_update_hook(&self) -> bool {
+        self.data_change_hooks.has_update_hook()
+    }
+
+    /// Calls the update hook for a row of table `table` of database
+    /// `database_id`.
+    #[cold]
+    pub(crate) fn call_update_hook(
+        &self,
+        change: RowChange,
+        database_id: usize,
+        table: &str,
+        rowid: i64,
+    ) {
+        let database = self
+            .namespace_name(database_id)
+            .expect("a database that a statement writes has a name");
+        self.data_change_hooks
+            .call_update_hook(change, &database, table, rowid);
+    }
+
+    /// Whether a pre-update hook is set.
+    #[inline(always)]
+    pub(crate) fn has_preupdate_hook(&self) -> bool {
+        self.data_change_hooks.has_preupdate_hook()
+    }
+
+    #[cold]
+    pub(crate) fn call_preupdate_hook(&self, change: &PreUpdate<'_>) {
+        self.data_change_hooks.call_preupdate_hook(change);
+    }
+
+    /// Calls the commit hook before the transaction commits, when the
+    /// transaction writes. Like SQLite's vdbeCommit, a transaction that only
+    /// read does not call the hook. Fails with [LimboError::CommitHookRollback]
+    /// when the hook asks to roll back; the caller then rolls back the
+    /// transaction.
+    pub(crate) fn call_commit_hook(&self) -> Result<()> {
+        if !self.data_change_hooks.has_commit_hook()
+            || self.is_nested_stmt()
+            || !self.has_write_transaction()
+        {
+            return Ok(());
+        }
+        if self.data_change_hooks.call_commit_hook() {
+            return Err(LimboError::CommitHookRollback);
+        }
+        Ok(())
+    }
+
+    /// Runs `rollback`, which rolls back the transaction, and records the
+    /// rollback for the rollback hook when SQLite's sqlite3RollbackAll would
+    /// call the hook: a hook is set, and an explicit transaction is open or
+    /// the transaction writes. The condition uses the state before the
+    /// rollback. The statement that rolled back calls the hook with
+    /// [Self::call_pending_rollback_hook] when it has finished its own
+    /// clean-up. Each rollback of a transaction goes through this function,
+    /// mostly in [Self::rollback_current_txn_state], so that none of them
+    /// skips the hook.
+    pub(crate) fn roll_back_transaction<T>(&self, rollback: impl FnOnce() -> T) -> T {
+        let calls_rollback_hook = self.data_change_hooks.has_rollback_hook()
+            && (!self.get_auto_commit() || self.has_write_transaction());
+        let result = rollback();
+        if calls_rollback_hook {
+            self.data_change_hooks.note_rollback();
+        }
+        result
+    }
+
+    /// Calls the rollback hook for a rollback that
+    /// [Self::roll_back_transaction] recorded. A statement calls this when it no longer counts as an
+    /// active statement, so that a query of the hook runs, and ends its own
+    /// transaction, like a query that the application runs after the step.
+    pub(crate) fn call_pending_rollback_hook(&self) {
+        self.data_change_hooks.call_pending_rollback_hook();
+    }
+
+    /// Fails with [LimboError::StatementsInProgress] when a commit, rollback
+    /// or update hook of this connection runs now. A hook can read the
+    /// database, but it must not write to it or change the transaction of
+    /// the statement that called it. `refused` names the refused operation.
+    pub(crate) fn refuse_in_data_change_hook(&self, refused: &'static str) -> Result<()> {
+        if self.data_change_hooks.is_running() {
+            return Err(LimboError::StatementsInProgress(refused));
+        }
+        Ok(())
+    }
+
+    /// Whether the transaction of the connection writes: a write transaction
+    /// is open on the main database, on the temp database or on an attached
+    /// database. These are the databases in the WRITE transaction state that
+    /// SQLite's vdbeCommit and sqlite3RollbackAll look for.
+    fn has_write_transaction(&self) -> bool {
+        if self.is_in_write_tx() {
+            return true;
+        }
+        let attached_wal_write = self.with_all_attached_pagers_with_index(|pagers| {
+            pagers.iter().any(|(_, pager)| pager.holds_write_lock())
+        });
+        if attached_wal_write {
+            return true;
+        }
+        let attached_mv_txs: SmallVec<[(usize, crate::mvcc::database::TxID, TransactionMode); 4]> =
+            self.attached_mv_txs
+                .read()
+                .as_deref()
+                .into_iter()
+                .flatten()
+                .map(|(&db_id, &(tx_id, mode))| (db_id, tx_id, mode))
+                .collect();
+        attached_mv_txs
+            .into_iter()
+            .any(|(db_id, tx_id, mode)| match mode {
+                TransactionMode::Write => true,
+                // A concurrent transaction stays in this mode when it writes.
+                TransactionMode::Concurrent => self
+                    .mv_store_for_db(db_id)
+                    .and_then(|mv_store| mv_store.tx_write_set_len(tx_id))
+                    .is_some_and(|len| len > 0),
+                TransactionMode::None | TransactionMode::Read => false,
+            })
+    }
+
     /// Request interruption of currently running root statements on this connection.
     /// If no root statement is active, the request is ignored to match SQLite semantics.
     pub fn interrupt(&self) {
@@ -5429,8 +5619,23 @@ impl Connection {
     }
 
     /// Roll back the current main-db transaction state and any attached-db
-    /// transaction state on this connection.
+    /// transaction state on this connection, and record the rollback for
+    /// the rollback hook (see [Self::roll_back_transaction]).
     pub(crate) fn rollback_current_txn_state(
+        &self,
+        pager: &Arc<Pager>,
+        clear_attached_schemas: bool,
+    ) {
+        self.roll_back_transaction(|| {
+            self.rollback_txn_state_before_retry(pager, clear_attached_schemas)
+        });
+    }
+
+    /// Like [Self::rollback_current_txn_state], but without the rollback
+    /// hook, for a statement that runs again at once after a schema change.
+    /// The statement would call the hook only when it ends, after the commit
+    /// of its second run.
+    pub(crate) fn rollback_txn_state_before_retry(
         &self,
         pager: &Arc<Pager>,
         clear_attached_schemas: bool,
@@ -5493,16 +5698,18 @@ impl Connection {
         if main_has_implicit_state {
             self.rollback_current_txn_state(pager, clear_attached_schemas);
         } else {
-            if self.next_attached_mv_tx().is_some() {
-                self.rollback_attached_mvcc_txs(clear_attached_schemas);
-            }
-            self.rollback_attached_wal_txns();
-            self.rollback_temp_schema();
-            self.index_methods_on_transaction_rolled_back();
-            self.set_tx_state(TransactionState::None);
-            self.auto_commit.store(true, Ordering::SeqCst);
-            self.set_tx_read_only(false);
-            self.set_defer_foreign_keys(false);
+            self.roll_back_transaction(|| {
+                if self.next_attached_mv_tx().is_some() {
+                    self.rollback_attached_mvcc_txs(clear_attached_schemas);
+                }
+                self.rollback_attached_wal_txns();
+                self.rollback_temp_schema();
+                self.index_methods_on_transaction_rolled_back();
+                self.set_tx_state(TransactionState::None);
+                self.auto_commit.store(true, Ordering::SeqCst);
+                self.set_tx_read_only(false);
+                self.set_defer_foreign_keys(false);
+            });
         }
 
         self.finish_transaction(pager, true)

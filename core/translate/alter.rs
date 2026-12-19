@@ -3011,6 +3011,7 @@ fn emit_rewrite_table_rows(
                 cursor_id,
                 table_name: table_name.as_str().into(),
                 is_part_of_update: true,
+                update_hook: false,
             });
         }
 

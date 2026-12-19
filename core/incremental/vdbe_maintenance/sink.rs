@@ -206,6 +206,7 @@ pub(super) fn emit_terminal_delta(
         cursor_id: view_cursor_id,
         table_name: view_name.into(),
         is_part_of_update: true,
+        update_hook: false,
     });
     program.emit_insn(Insn::Goto {
         target_pc: next_label,

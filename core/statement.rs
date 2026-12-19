@@ -940,6 +940,12 @@ impl Statement {
             self.state.pending_fresh_tx = None;
         }
 
+        // The statement no longer counts as active, so a query of the
+        // rollback hook runs in its own transaction.
+        if self.origin == StatementOrigin::Root {
+            self.connection.call_pending_rollback_hook();
+        }
+
         // The interpreter chain carries a boxed error to keep per-row returns
         // register-sized; unbox once at the public boundary.
         res.map_err(|err| (*err).into_structured_constraint())
@@ -1202,7 +1208,7 @@ impl Statement {
             || attached_leaked
             || self.state.auto_txn_cleanup != vdbe::TxnCleanup::None;
         if conn.get_auto_commit() && has_implicit_txn_state {
-            conn.rollback_current_txn_state(&main_pager, true);
+            conn.rollback_txn_state_before_retry(&main_pager, true);
             self.state.auto_txn_cleanup = vdbe::TxnCleanup::None;
         }
 
@@ -1669,8 +1675,12 @@ impl Statement {
     }
 
     pub fn reset(&mut self) -> Result<()> {
-        self.reset_internal(None, None, false)
-            .map_err(|error| self.format_error(error))
+        let result = self.reset_internal(None, None, false);
+        // A reset of an unfinished statement can roll back its transaction.
+        if self.origin == StatementOrigin::Root {
+            self.connection.call_pending_rollback_hook();
+        }
+        result.map_err(|error| self.format_error(error))
     }
 
     /// If `Insn::SequenceBeginInnerTx` swapped the connection's mv_tx to

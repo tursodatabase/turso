@@ -828,6 +828,7 @@ pub(super) fn emit_semi_or_anti_join(
         cursor_id: state_cursor,
         table_name: state_name.into(),
         is_part_of_update: true,
+        update_hook: false,
     });
     program.preassign_label_to_next_insn(visit_next);
     program.emit_insn(Insn::Next {

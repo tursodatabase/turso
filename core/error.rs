@@ -360,6 +360,11 @@ pub enum LimboError {
     /// own statement can. The payload names the rejected operation.
     #[error("{0} - SQL statements in progress")]
     StatementsInProgress(&'static str),
+    /// The commit hook of the connection asked to roll back the transaction
+    /// instead of committing it. SQLite reports this as the constraint error
+    /// SQLITE_CONSTRAINT_COMMITHOOK, and the whole transaction rolls back.
+    #[error("constraint failed")]
+    CommitHookRollback,
     #[error("interrupt")]
     Interrupt,
     #[error("Database snapshot is stale. You must rollback and retry the whole transaction.")]
@@ -491,6 +496,7 @@ impl LimboError {
         let code = match self {
             Self::ConstraintViolation(violation) => violation.kind.sqlite_extended_result_code(),
             Self::ForeignKeyConstraint(_) => SQLITE_CONSTRAINT_FOREIGNKEY,
+            Self::CommitHookRollback => SQLITE_CONSTRAINT_COMMITHOOK,
             Self::Raise(_, error) => return error.sqlite_extended_result_code(),
             _ => return self.sqlite_result_code(),
         };
@@ -702,6 +708,7 @@ pub(crate) const SQLITE_CONSTRAINT_FOREIGNKEY: usize = SQLITE_CONSTRAINT | (3 <<
 pub(crate) const SQLITE_CONSTRAINT_NOTNULL: usize = SQLITE_CONSTRAINT | (5 << 8);
 pub(crate) const SQLITE_CONSTRAINT_TRIGGER: usize = SQLITE_CONSTRAINT | (7 << 8);
 const SQLITE_CONSTRAINT_DATATYPE: usize = SQLITE_CONSTRAINT | (12 << 8);
+const SQLITE_CONSTRAINT_COMMITHOOK: usize = SQLITE_CONSTRAINT | (2 << 8);
 pub(crate) const SQLITE_FULL: usize = 13; // we want this in autoincrement - incase if user inserts max allowed int
 pub const SQLITE_CONSTRAINT_UNIQUE: usize = 2067;
 
@@ -747,6 +754,7 @@ impl LimboError {
             self,
             Self::Constraint(_)
                 | Self::ConstraintViolation(_)
+                | Self::CommitHookRollback
                 | Self::InvalidTextRepresentation(_)
                 | Self::NumberOutOfRange(_)
                 | Self::DivisionByZero
@@ -762,6 +770,7 @@ impl LimboError {
         match self {
             Self::Raise(action, _) => *action,
             Self::ConstraintViolation(violation) => violation.error_action,
+            Self::CommitHookRollback => ErrorAction::Rollback,
             _ => ErrorAction::Abort,
         }
     }

@@ -1795,7 +1795,7 @@ fn insn_to_row(
                 *record_reg as i64,
                 *key_reg as i64,
                 Value::build_text(table_name.clone()),
-                flag.0 as i64,
+                flag.explain_p5() as i64,
                 format!("intkey=r[{key_reg}] data=r[{record_reg}]"),
             ),
             Insn::Delete { cursor_id, table_name, .. } => (
@@ -1804,6 +1804,23 @@ fn insn_to_row(
                 0,
                 0,
                 Value::build_text(table_name.clone()),
+                0,
+                "".to_string(),
+            ),
+            Insn::PreUpdate {
+                cursor_id,
+                change,
+                new_row,
+            } => (
+                "PreUpdate",
+                *cursor_id as i64,
+                new_row.map_or(0, |(rowid_reg, _)| rowid_reg as i64),
+                new_row.map_or(0, |(_, record_reg)| record_reg as i64),
+                Value::build_text(match change {
+                    crate::data_change_hooks::RowChange::Insert => "INSERT",
+                    crate::data_change_hooks::RowChange::Update => "UPDATE",
+                    crate::data_change_hooks::RowChange::Delete => "DELETE",
+                }),
                 0,
                 "".to_string(),
             ),
