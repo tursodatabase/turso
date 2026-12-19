@@ -153,6 +153,18 @@ impl BufferPool {
         }
     }
 
+    /// Makes a pool with no arena, which gives temporary buffers of `page_size` bytes.
+    pub fn without_arena(page_size: usize) -> Arc<Self> {
+        let pool = Self::default();
+        pool.inner_mut().db_page_size = OnceLock::from(page_size);
+        Arc::new(pool)
+    }
+
+    /// The page size of the pool, if it is set.
+    pub fn page_size(&self) -> Option<usize> {
+        self.inner().db_page_size.get().copied()
+    }
+
     /// Request a `Buffer` of size `len`
     #[inline]
     pub fn allocate(&self, len: usize) -> Buffer {
