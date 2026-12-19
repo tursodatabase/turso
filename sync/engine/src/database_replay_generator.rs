@@ -35,7 +35,7 @@ fn sql_string_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-fn quote_ident(name: &str) -> String {
+pub(crate) fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
@@ -371,7 +371,10 @@ impl DatabaseReplayGenerator {
                             )));
                         }
                     };
-                    let query = format!("DROP {entity_type} {}", quote_ident(entity_name.as_str()));
+                    let query = format!(
+                        "DROP {entity_type} IF EXISTS {}",
+                        quote_ident(entity_name.as_str())
+                    );
                     let delete = ReplayInfo {
                         change_type: DatabaseChangeType::Delete,
                         query,
@@ -720,7 +723,8 @@ impl DatabaseReplayGenerator {
     /// Execute a DDL statement idempotently: CREATE TABLE for an existing table
     /// drops the generated columns that it removes or changes, and adds the
     /// columns that are missing, named schema objects are skipped when already
-    /// present, and `ALTER TABLE ADD COLUMN` only adds missing columns. Falls
+    /// present, `ALTER TABLE ADD COLUMN` only adds missing columns, and
+    /// `ALTER TABLE DROP COLUMN` only drops existing columns. Falls
     /// back to direct execution for other DDL.
     ///
     /// With `alter_columns`, CREATE TABLE also changes the existing regular
@@ -861,6 +865,26 @@ impl DatabaseReplayGenerator {
                     );
                 } else {
                     self.execute_ddl(ddl)?;
+                }
+                Ok(())
+            }
+            turso_core::ast::Stmt::AlterTable(turso_core::ast::AlterTable {
+                name: tbl_name,
+                body: turso_core::ast::AlterTableBody::DropColumn(col_name),
+            }) => {
+                let table_name = tbl_name.name.as_str();
+                let local_columns = self
+                    .local_column_definitions(coro, table_name)
+                    .await?
+                    .unwrap_or_default();
+                let col_name = col_name.as_str();
+
+                if has_column(&local_columns, col_name) {
+                    self.execute_ddl(ddl)?;
+                } else {
+                    tracing::debug!(
+                        "execute_ddl_idempotent: column {col_name} does not exist in {table_name}, skipping"
+                    );
                 }
                 Ok(())
             }
@@ -1414,7 +1438,7 @@ mod tests {
             let drop = replay_info_for(&[], SQLITE_SCHEMA_TABLE, kind, false).unwrap();
             assert_eq!(
                 drop.query,
-                format!(r#"DROP {entity_type} "my ""odd"" name""#)
+                format!(r#"DROP {entity_type} IF EXISTS "my ""odd"" name""#)
             );
         }
         let kind = sqlite_schema_delete("table; DROP TABLE x", "t");
