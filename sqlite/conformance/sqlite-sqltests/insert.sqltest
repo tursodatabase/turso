@@ -2385,6 +2385,57 @@ expect error {
     ^table MAIN\.T has no column named nosuch$
 }
 
+# SQLite binds the source and checks the number of values before it binds
+# the ON CONFLICT clauses and RETURNING.
+test insert-number-of-values-before-returning {
+    CREATE TABLE u(a, b);
+    INSERT INTO u(a) VALUES(1, 2) RETURNING zz;
+}
+expect error {
+    ^2 values for 1 columns$
+}
+
+test insert-number-of-values-before-conflict-target {
+    CREATE TABLE u(a, b);
+    INSERT INTO u(a, b) VALUES(1) ON CONFLICT(zz) DO NOTHING;
+}
+expect error {
+    ^1 values for 2 columns$
+}
+
+test insert-number-of-values-before-do-update {
+    CREATE TABLE u(a, b);
+    CREATE UNIQUE INDEX ua ON u(a);
+    INSERT INTO u(a) VALUES(1, 2) ON CONFLICT(a) DO UPDATE SET b = yy;
+}
+expect error {
+    ^2 values for 1 columns$
+}
+
+test insert-default-values-with-column-list-before-returning {
+    CREATE TABLE u(a, b);
+    INSERT INTO u(a) DEFAULT VALUES RETURNING zz;
+}
+expect error {
+    ^0 values for 1 columns$
+}
+
+test insert-select-source-before-conflict-target {
+    CREATE TABLE u(a, b);
+    INSERT INTO u(a, b) SELECT nosuch, 1 ON CONFLICT(zz) DO NOTHING;
+}
+expect error {
+    ^no such column: nosuch$
+}
+
+test insert-select-source-before-returning {
+    CREATE TABLE u(a, b);
+    INSERT INTO u(a, b) SELECT nosuch, 1 RETURNING zz;
+}
+expect error {
+    ^no such column: nosuch$
+}
+
 # A statement of a trigger cannot name a database, so the error has none.
 test insert-in-trigger-number-of-values-error-names-no-database {
     CREATE TABLE t(a, b);
