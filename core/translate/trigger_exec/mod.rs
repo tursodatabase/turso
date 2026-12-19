@@ -18,6 +18,7 @@ use crate::security::roles::RoleId;
 use crate::sync::{Arc, OnceLock, Weak};
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::expr::WalkControl;
+use crate::translate::plan::ColumnMask;
 use crate::translate::subprogram::emit_subprogram_call;
 use crate::translate::subquery::{
     emit_non_from_clause_subquery, plan_subqueries_in_expr_without_from_clause,
@@ -198,7 +199,7 @@ impl<'r> TriggerFactory<'r> {
                 .body_of(&trigger, statement)
                 .unwrap_or_else(FiringBody::Failed);
             let failed = matches!(body, FiringBody::Failed(_));
-            firing.push(FiringTrigger { trigger, body });
+            firing.push(FiringTrigger { trigger, body })?;
             // The statement calls the triggers in this order, and fails where
             // it calls this body. So it calls no trigger after this one, and
             // their bodies do not compile. In a tree of triggers, they would
@@ -255,6 +256,15 @@ fn compile_body(
         .dialect
         .compile_trigger_body(&key.trigger, &mut builder)?;
     builder.build()
+}
+
+/// The index and the definition of the column of `table` that an
+/// assignment to NEW sets.
+fn assigned_column<'a>(table: &'a BTreeTable, column: &ast::Name) -> Result<(usize, &'a Column)> {
+    let Some(found) = table.get_column(column.as_str()) else {
+        bail_parse_error!("no such column: NEW.{}", column.as_str());
+    };
+    Ok(found)
 }
 
 /// The trigger bodies that one top-level statement compiles, with the
@@ -574,9 +584,17 @@ pub(crate) enum UpdatedColumns<'a> {
 #[derive(Default)]
 pub(crate) struct FiringTriggers {
     triggers: Vec<FiringTrigger>,
+    /// The columns of NEW that the triggers can assign.
+    assigned_new_columns: ColumnMask,
 }
 
 impl FiringTriggers {
+    /// The columns of NEW that these triggers can assign. The statement takes
+    /// them as changed, like the columns of its SET clause.
+    pub(super) fn assigned_new_columns(&self) -> &ColumnMask {
+        &self.assigned_new_columns
+    }
+
     /// The triggers, in the order in which they fire.
     pub(crate) fn iter(&self) -> impl Iterator<Item = &FiringTrigger> {
         self.triggers.iter()
@@ -587,8 +605,16 @@ impl FiringTriggers {
         self.triggers.is_empty()
     }
 
-    fn push(&mut self, trigger: FiringTrigger) {
+    fn push(&mut self, trigger: FiringTrigger) -> Result<()> {
+        // Only a compiled body assigns columns. The call of a body that is
+        // being compiled does not run, and the statement fails where it calls
+        // a body that does not compile.
+        if let FiringBody::Compiled(body) = &trigger.body {
+            self.assigned_new_columns
+                .union_with(body.assigned_new_columns())?;
+        }
         self.triggers.push(trigger);
+        Ok(())
     }
 }
 
@@ -1155,11 +1181,23 @@ fn rewrite_trigger_expr_single_for_when_clause(
                     .last()
                     .expect("a trigger row has a rowid register");
                 *expr = match column {
-                    // NEW of a rowid alias column reads the rowid register.
-                    Some((_, col_def)) if row == TriggerRow::New && col_def.is_rowid_alias() => {
-                        Expr::register(rowid_register)
+                    Some((idx, col_def)) => {
+                        // NEW of a rowid alias column reads the rowid register.
+                        let register = if row == TriggerRow::New && col_def.is_rowid_alias() {
+                            rowid_register
+                        } else {
+                            registers[idx]
+                        };
+                        match col_def.value_type() {
+                            // The typer reads the column's type from the node.
+                            Some(value_type) => Expr::Typed(Box::new(ast::Typed::ExecParam {
+                                register,
+                                ty: value_type.ty,
+                                collation: value_type.collation,
+                            })),
+                            None => Expr::register(register),
+                        }
                     }
-                    Some((idx, _)) => Expr::register(registers[idx]),
                     None => Expr::register(rowid_register),
                 };
                 return Ok(());

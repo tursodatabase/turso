@@ -2,7 +2,8 @@
 //!
 //! Core runs each trigger that fires as a subprogram of the statement that
 //! fires it. The subprogram reads the columns of the NEW and OLD rows that it
-//! needs as parameters. [TriggerBodyBuilder] writes the body of this subprogram. Its
+//! needs as parameters, and it can write a column of NEW back into the
+//! statement. [TriggerBodyBuilder] writes the body of this subprogram. Its
 //! public operations write the commands of the trigger into the body. Core
 //! starts and ends the body, and keeps everything around it: the selection of
 //! the triggers that fire, their order, the WHEN condition and the call.
@@ -14,20 +15,23 @@
 use std::num::NonZero;
 
 use crate::alloc::{DynBox, StatementAllocationSite};
-use crate::ast::{self, Expr};
+use crate::ast::{self, Expr, TriggerTime};
 use crate::namespace::NamespaceRef;
-use crate::schema::{BTreeTable, Column};
+use crate::schema::{BTreeTable, Column, Trigger};
 use crate::sync::Arc;
 use crate::translate::collate::column_collation;
+use crate::translate::emitter::new_values::emit_converted_value;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::BindScope;
+use crate::translate::plan::{ColumnMask, QueryDestination};
+use crate::translate::select::{bind_query, compile_query, translate_select};
 use crate::translate::subprogram::{build_subprogram, BuiltSubprogram};
 use crate::translate::{new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts};
-use crate::util::visit_stmt_mut;
+use crate::util::{visit_expr_with_subqueries_mut, visit_stmt_mut};
 use crate::vdbe::insn::Insn;
 use crate::{bail_parse_error, Connection, QueryMode, Result};
 
-use super::{resolve_row_reference, BodyKey, BodySettings, TriggerRow};
+use super::{assigned_column, resolve_row_reference, BodyKey, BodySettings, TriggerRow};
 
 /// Writes the body of one trigger into a subprogram. The dialect of the
 /// trigger writes its commands with it (see
@@ -42,9 +46,12 @@ pub struct TriggerBodyBuilder<'a> {
     /// in the database of the trigger.
     resolver: Resolver<'a>,
     connection: &'a Arc<Connection>,
+    trigger: &'a Trigger,
     /// The table of the trigger.
     table: &'a Arc<BTreeTable>,
     inputs: BodyInputs,
+    /// The columns of NEW that the body assigns.
+    assigned_new_columns: ColumnMask,
     conflict_override: Option<ast::ResolveType>,
     database: Option<ast::Name>,
     /// Whether code of the body can raise an error that undoes the firing
@@ -129,12 +136,14 @@ impl<'a> TriggerBodyBuilder<'a> {
             program: body_program,
             resolver: resolver.fork_for_trigger_body(trigger_namespace, trigger.name.clone()),
             connection: &settings.connection,
+            trigger,
             table,
             inputs: BodyInputs::new(
                 table,
                 TriggerRow::New.exists_for(&trigger.event),
                 TriggerRow::Old.exists_for(&trigger.event),
             ),
+            assigned_new_columns: ColumnMask::default(),
             conflict_override: key.conflict_override,
             database,
             may_abort: false,
@@ -193,9 +202,113 @@ impl<'a> TriggerBodyBuilder<'a> {
         Ok(changes_rows)
     }
 
-    /// The rewrite of NEW and OLD in a statement of the body, for
-    /// [visit_stmt_mut]: each expression that the walk visits, also in the
-    /// WITH and RETURNING clauses
+    /// Appends an assignment of `value` to the column `column` of the NEW row:
+    /// the row that the firing statement writes. The value is converted to the
+    /// column's type, and a later read of the column, in this body or after
+    /// it, reads the new value. Fails if the trigger has no NEW row that it can
+    /// change (an AFTER trigger, or a DELETE trigger), if the table has no
+    /// column `column`, or if the column is the rowid. An assignment to a
+    /// generated column has no effect on the row, because the firing statement
+    /// computes the column after its BEFORE triggers.
+    /// Example: PL/pgSQL `NEW.updated_at := now(); RETURN NEW;`.
+    ///
+    /// This function is not inlined, so that its values are not in the frame
+    /// of its caller, through which the compilation of nested triggers
+    /// recurses (see [translate_inner]).
+    #[inline(never)]
+    #[turso_macros::funnel(
+        id = "new-row-write",
+        bans = ["Insn::SetParam { $$$ }"],
+        scope = ["core/translate/**/*.rs"],
+    )]
+    pub fn append_new_row_assignment(
+        &mut self,
+        column: &ast::Name,
+        mut value: ast::Expr,
+    ) -> Result<()> {
+        let is_before = self.trigger.time == TriggerTime::Before;
+        let has_new = TriggerRow::New.exists_for(&self.trigger.event);
+        if !is_before || !has_new {
+            bail_parse_error!(
+                "only a BEFORE INSERT or UPDATE trigger can set NEW.{}",
+                column.as_str()
+            );
+        }
+        let (index, table_column) = assigned_column(self.table, column)?;
+        if table_column.is_rowid_alias() {
+            bail_parse_error!("a trigger cannot set the rowid NEW.{}", column.as_str());
+        }
+        let parameter = self.inputs.param(TriggerRow::New, Some(index));
+        visit_expr_with_subqueries_mut(&mut value, &mut self.row_references())?;
+        let select = ast::Select {
+            with: None,
+            body: ast::SelectBody {
+                select: ast::OneSelect::Select {
+                    distinctness: None,
+                    // A typed statement's result column needs a name. Nothing reads it.
+                    columns: vec![ast::ResultColumn::Expr(
+                        Box::new(value),
+                        Some(ast::As::ImplicitColumnName(column.clone())),
+                    )],
+                    from: None,
+                    where_clause: None,
+                    group_by: None,
+                    window_clause: vec![],
+                },
+                compounds: vec![],
+            },
+            order_by: vec![],
+            limit: None,
+        };
+        // The value is computed as a scalar subquery, so it can have
+        // subqueries. As for a SELECT, the program builder records the
+        // function calls and RAISE(ABORT) expressions that may abort.
+        self.program.set_may_abort(false);
+        let resolver = &self.resolver;
+        let connection = self.connection;
+        let value_reg = match table_column.value_type() {
+            Some(_) => emit_typed_value(
+                &mut self.program,
+                resolver,
+                connection,
+                select,
+                table_column,
+            )?,
+            None => emit_converted_value(
+                &mut self.program,
+                resolver,
+                self.table,
+                index,
+                |program, reg| {
+                    translate_select(
+                        select,
+                        resolver,
+                        program,
+                        scalar_destination(reg),
+                        connection,
+                        &BindScope::default(),
+                    )
+                    .map(|_| ())
+                },
+            )?,
+        };
+        // A read of NEW is a parameter, and the compiler takes a parameter as
+        // a constant. A later read sees the new value only because this
+        // program does not give the register of a constant to an equal
+        // constant, and does not move its constants to an init section (see
+        // ProgramBuilder::emit_constant_insns).
+        self.program.emit_insn(Insn::SetParam {
+            index: parameter,
+            src: value_reg,
+        });
+        self.assigned_new_columns.set(index)?;
+        self.may_abort |= self.program.may_abort();
+        Ok(())
+    }
+
+    /// The rewrite of NEW and OLD in a statement or an expression of the body,
+    /// for [visit_stmt_mut] and [visit_expr_with_subqueries_mut]: each
+    /// expression that the walk visits, also in the WITH and RETURNING clauses
     /// and in subqueries, but not the conflict targets of an UPSERT. SQLite
     /// resolves a conflict target against the table that the INSERT writes
     /// before NEW and OLD, so `ON CONFLICT(new.x)` of an INSERT into a table
@@ -237,6 +350,7 @@ impl<'a> TriggerBodyBuilder<'a> {
             resolver,
             connection,
             inputs,
+            assigned_new_columns,
             may_abort,
             ..
         } = *self;
@@ -246,16 +360,57 @@ impl<'a> TriggerBodyBuilder<'a> {
         Ok(CompiledTriggerBody {
             subprogram: build_subprogram(program, may_abort, connection, "trigger subprogram")?,
             reads: RowReads(inputs.reads),
+            assigned_new_columns,
         })
     }
 }
 
-/// A compiled trigger body and the columns of NEW and OLD that it reads. Only
-/// [TriggerBodyBuilder::build] makes one.
+/// Compiles `select`, whose one column is a value that a trigger assigns to the typed `column`,
+/// into a new register. The typer casts the value to the column's type as it casts an
+/// INSERT value. Example: `NEW.n := '7'` stores 7 in an int4 column.
+fn emit_typed_value(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    connection: &Arc<Connection>,
+    select: ast::Select,
+    column: &Column,
+) -> Result<usize> {
+    let reg = program.alloc_register();
+    let mut query = bind_query(
+        select,
+        resolver,
+        &mut program.binding(),
+        scalar_destination(reg),
+        connection,
+        &BindScope::default(),
+        true,
+    )?;
+    resolver
+        .typing
+        .assign_insert_source(&mut query.plan, &|position| {
+            (position == 0).then_some(column)
+        })?;
+    compile_query(query, resolver, program, connection)?;
+    Ok(reg)
+}
+
+/// The destination of a SELECT that computes one value into `reg`.
+fn scalar_destination(reg: usize) -> QueryDestination {
+    QueryDestination::RowValueSubqueryResult {
+        result_reg_start: reg,
+        num_regs: 1,
+        row_count_reg: None,
+    }
+}
+
+/// A compiled trigger body, the columns of NEW and OLD that it reads, and the
+/// columns of NEW that it assigns. Only [TriggerBodyBuilder::build] makes one.
 pub(super) struct CompiledTriggerBody {
     subprogram: BuiltSubprogram,
     /// The columns of NEW and OLD that the body reads: its inputs.
     reads: RowReads,
+    /// The columns of NEW that the body assigns: its outputs.
+    assigned_new_columns: ColumnMask,
 }
 
 impl CompiledTriggerBody {
@@ -265,6 +420,10 @@ impl CompiledTriggerBody {
 
     pub(super) fn reads(&self) -> &RowReads {
         &self.reads
+    }
+
+    pub(super) fn assigned_new_columns(&self) -> &ColumnMask {
+        &self.assigned_new_columns
     }
 }
 
@@ -347,15 +506,28 @@ impl BodyInputs {
             return Ok(());
         };
         *e = match column {
-            // A rowid alias column reads the rowid parameter.
-            Some((idx, col_def)) => parameter_from_index(
-                self.param(row, (!col_def.is_rowid_alias()).then_some(idx)),
-                Some(col_def),
-            ),
+            Some((idx, col_def)) => {
+                // A rowid alias column reads the rowid parameter.
+                let index = self.param(row, (!col_def.is_rowid_alias()).then_some(idx));
+                match col_def.value_type() {
+                    Some(value_type) => typed_parameter(index, value_type),
+                    None => parameter_from_index(index, Some(col_def)),
+                }
+            }
             None => parameter_from_index(self.param(row, None), None),
         };
         Ok(())
     }
+}
+
+/// The parameter that stands for NEW.x or OLD.x of the typed column x, with the column's type.
+fn typed_parameter(index: NonZero<usize>, value_type: ast::ValueType) -> Expr {
+    let parameter_index = std::num::NonZeroU32::try_from(index)
+        .expect("trigger parameter index must fit into NonZeroU32");
+    Expr::Parameter(ast::Parameter::for_typed_column(
+        parameter_index,
+        ast::DialectType::plain(value_type.ty.id),
+    ))
 }
 
 /// The parameter that stands for NEW.x or OLD.x. It carries the collation of

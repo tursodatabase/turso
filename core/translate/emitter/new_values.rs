@@ -4,7 +4,7 @@ use crate::schema::{BTreeTable, ColumnLayout};
 use crate::translate::plan::ColumnMask;
 use crate::vdbe::affinity::Affinity;
 use crate::vdbe::insn::Insn;
-use crate::{Arc, Result};
+use crate::{turso_assert, Arc, Result};
 
 use super::{ProgramBuilder, Resolver};
 
@@ -92,6 +92,54 @@ pub(in crate::translate) fn emit_input_conversion(
         });
     }
     Ok(())
+}
+
+/// Emits a value for column `column_index` of `table` with `emit_value`, which
+/// writes the register that it gets, and converts the value to the column's
+/// input type, as [emit_input_conversion] converts the values of a row. Returns
+/// the register of the value.
+pub(in crate::translate) fn emit_converted_value(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    table: &Arc<BTreeTable>,
+    column_index: usize,
+    emit_value: impl FnOnce(&mut ProgramBuilder, usize) -> Result<()>,
+) -> Result<usize> {
+    turso_assert!(
+        table.columns()[column_index].value_type().is_none(),
+        "the typer casts a value for a typed column"
+    );
+    if !table.is_strict {
+        let reg = program.alloc_register();
+        emit_value(program, reg)?;
+        let affinity = table.columns()[column_index].affinity();
+        if affinity != Affinity::Blob {
+            program.emit_insn(Insn::Affinity {
+                start_reg: reg,
+                count: NonZeroUsize::MIN,
+                affinities: std::iter::once(affinity.aff_mask()).collect(),
+            });
+        }
+        return Ok(reg);
+    }
+    // emit_input_conversion converts a row, so the value goes into a row of
+    // registers of its own, in the register of its column. The conversion
+    // reads only that register.
+    let layout = table.column_layout()?;
+    let row_start = program.alloc_registers(table.columns().len());
+    let value_reg = layout.to_register(row_start, column_index);
+    emit_value(program, value_reg)?;
+    let mut column = ColumnMask::default();
+    column.set(column_index)?;
+    emit_input_conversion(
+        program,
+        resolver,
+        table,
+        row_start,
+        &layout,
+        StatementValues::Only(&column),
+    )?;
+    Ok(value_reg)
 }
 
 /// Checks the types of the generated columns of a STRICT `table` in the row

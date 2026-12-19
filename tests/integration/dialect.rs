@@ -2707,7 +2707,8 @@ mod typing {
                 else {
                     panic!("a SELECT parses to a SELECT");
                 };
-                let ast::OneSelect::Select { mut columns, .. } = select.body.select else {
+                let turso_core::ast::OneSelect::Select { mut columns, .. } = select.body.select
+                else {
                     panic!("a plain SELECT");
                 };
                 let ast::ResultColumn::Expr(body, _) = columns.remove(0) else {
@@ -9905,4 +9906,77 @@ fn typer_does_not_get_the_statements_of_the_engine() {
         typed_rows(&conn, "SELECT a, b FROM t ORDER BY a"),
         ["1|'x'", "2|'Y'", "3|'z'"]
     );
+}
+
+/// [typing::TypingDialect], whose triggers run their commands and then set NEW.a to '7'.
+/// No SQL syntax assigns to NEW, so the dialect's trigger compiler adds the assignment.
+#[derive(Default)]
+struct AssignsNewDialect(typing::TypingDialect);
+
+#[turso_macros::delegate(to = self.0)]
+impl Dialect for AssignsNewDialect {
+    fn compile_trigger_body(
+        &self,
+        trigger: &turso_core::schema::Trigger,
+        builder: &mut turso_core::trigger_body::TriggerBodyBuilder<'_>,
+    ) -> Result<()> {
+        SqliteDialect.compile_trigger_body(trigger, builder)?;
+        builder.append_new_row_assignment(
+            &turso_core::ast::Name::exact("a".to_string()),
+            text_literal_7(),
+        )
+    }
+}
+
+/// The expression `'7'`, a text literal.
+fn text_literal_7() -> Expr {
+    let mut parser = turso_parser::parser::Parser::new(b"SELECT '7'");
+    let Some(Cmd::Stmt(Stmt::Select(select))) = parser.next_cmd().unwrap() else {
+        panic!("a SELECT parses to a SELECT");
+    };
+    let turso_core::ast::OneSelect::Select { mut columns, .. } = select.body.select else {
+        panic!("a plain SELECT");
+    };
+    let turso_core::ast::ResultColumn::Expr(expr, _) = columns.remove(0) else {
+        panic!("an expression column");
+    };
+    *expr
+}
+
+/// A typed database with `t(a INTEGER, b TEXT)` and an index on `a`, in [AssignsNewDialect].
+fn assigning_db(path: &str) -> Arc<Connection> {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = open_db(&io, path, Arc::new(AssignsNewDialect::default())).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t (a INTEGER, b TEXT)").unwrap();
+    conn.execute("CREATE INDEX ta ON t (a)").unwrap();
+    conn
+}
+
+/// A BEFORE INSERT trigger of a typed table sets NEW.a. The typer casts the text '7' to the
+/// integer column, so the row stores the integer 7.
+#[test]
+fn typed_before_insert_trigger_sets_new() {
+    let conn = assigning_db("assigns-new-insert.db");
+    conn.execute("CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT 1; END")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'x')").unwrap();
+    assert_eq!(typed_rows(&conn, "SELECT a, b FROM t"), ["7|'x'"]);
+    assert_eq!(typed_rows(&conn, "SELECT b FROM t WHERE a = 7"), ["'x'"]);
+}
+
+/// A BEFORE UPDATE trigger of a typed table sets NEW.a, a column that SET does not change. The
+/// UPDATE writes the cast value and changes the index on `a`.
+#[test]
+fn typed_before_update_trigger_sets_new() {
+    let conn = assigning_db("assigns-new-update.db");
+    conn.execute("INSERT INTO t VALUES (1, 'x')").unwrap();
+    conn.execute("CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN SELECT 1; END")
+        .unwrap();
+    conn.execute("UPDATE t SET b = 'y'").unwrap();
+    assert_eq!(typed_rows(&conn, "SELECT a, b FROM t"), ["7|'y'"]);
+    assert_eq!(typed_rows(&conn, "SELECT b FROM t WHERE a = 7"), ["'y'"]);
+    assert_eq!(typed_rows(&conn, "SELECT b FROM t WHERE a = 1"), [""; 0]);
 }

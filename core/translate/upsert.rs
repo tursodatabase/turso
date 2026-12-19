@@ -768,6 +768,10 @@ pub(super) fn emit_upsert(
         .iter()
         .map(|(col_idx, _)| *col_idx)
         .try_collect()?;
+    // The columns that the BEFORE triggers set in NEW. The row changes them as
+    // it changes the SET columns.
+    let mut changed_positions = updated_positions.clone();
+    changed_positions.union_with(before_update_triggers.assigned_new_columns())?;
 
     // Fire BEFORE UPDATE triggers. They read and change the row before its
     // checks, as in SQLite and PostgreSQL.
@@ -825,9 +829,10 @@ pub(super) fn emit_upsert(
             // Same for the NEW image: like SQLite, columns not in the SET list
             // must keep the values the triggers wrote, while SET columns keep
             // their values computed from the pre-trigger row. Virtual columns
-            // are recomputed from the refreshed base columns, below.
+            // are recomputed from the refreshed base columns, below. A column
+            // that a trigger sets keeps the value that the trigger gave it.
             for (i, column) in table.columns().iter().enumerate() {
-                if updated_positions.get(i) || column.is_virtual_generated() {
+                if changed_positions.get(i) || column.is_virtual_generated() {
                     continue;
                 }
                 emit_table_column(
@@ -896,6 +901,19 @@ pub(super) fn emit_upsert(
             let set_value_reg = layout.to_register(new_start, *col_idx);
             emit_set_value_notnull_check(program, table, col, set_value_reg, key_may_be_generated);
         }
+        // The values that the triggers set in the columns that SET does not
+        // change. A trigger cannot set the rowid.
+        for index in before_update_triggers.assigned_new_columns().iter() {
+            if !updated_positions.get(index) {
+                emit_set_value_notnull_check(
+                    program,
+                    table,
+                    &table.columns()[index],
+                    layout.to_register(new_start, index),
+                    key_may_be_generated,
+                );
+            }
+        }
     }
 
     // Compute the generated columns of the new row from the SET values and from the
@@ -914,7 +932,7 @@ pub(super) fn emit_upsert(
     // again after ArrayEncode, below, and their NOT NULL checks wait for these values.
     let computes_generated_columns_after_encode = table
         .btree()
-        .is_some_and(|bt| bt.is_strict && sets_engine_array_column(&bt, &updated_positions));
+        .is_some_and(|bt| bt.is_strict && sets_engine_array_column(&bt, &changed_positions));
     emit_generated_column_notnull_checks(program, ctx, new_start, &layout, |_| {
         !computes_generated_columns_after_encode
     });
@@ -1003,11 +1021,12 @@ pub(super) fn emit_upsert(
         )?;
     }
 
-    let (directly_changed_cols, rowid_changed) = collect_changed_cols(table, set_pairs);
+    let (mut directly_changed_cols, rowid_changed) = collect_changed_cols(table, set_pairs);
+    directly_changed_cols.union_with(before_update_triggers.assigned_new_columns())?;
 
     let affected_parent_fks = match (connection.foreign_keys_enabled(), table_btree.as_deref()) {
         (true, Some(table)) => {
-            affected_parent_fks_for_update(resolver, table, &updated_positions, upsert_namespace)?
+            affected_parent_fks_for_update(resolver, table, &changed_positions, upsert_namespace)?
         }
         _ => crate::alloc::vec![],
     };

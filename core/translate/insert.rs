@@ -743,6 +743,8 @@ pub(super) fn compile_insert(
             .or(ctx.statement_on_conflict),
     };
     let before_triggers = resolver.triggers().of(&firing, TriggerTime::Before)?;
+    // NEW is the row itself (see emit_row_for_before_triggers), so a BEFORE trigger that
+    // assigns to NEW writes the registers of these columns.
     translate_rows_and_open_tables(
         program,
         resolver,
@@ -750,6 +752,7 @@ pub(super) fn compile_insert(
         &ctx,
         &values,
         inserting_multiple_rows,
+        before_triggers.assigned_new_columns(),
     )?;
 
     // Emit subqueries for RETURNING clause (uncorrelated subqueries are evaluated once)
@@ -1656,6 +1659,7 @@ fn emit_commit_phase(
     Ok(())
 }
 
+/// `assigned_columns` are the columns that a BEFORE trigger of the statement assigns to.
 #[turso_macros::trace_stack]
 fn translate_rows_and_open_tables(
     program: &mut ProgramBuilder,
@@ -1664,6 +1668,7 @@ fn translate_rows_and_open_tables(
     ctx: &InsertEmitCtx,
     values: &[Box<Expr>],
     inserting_multiple_rows: bool,
+    assigned_columns: &ColumnMask,
 ) -> Result<()> {
     if inserting_multiple_rows {
         let select_result_start_reg = program
@@ -1675,6 +1680,7 @@ fn translate_rows_and_open_tables(
             select_result_start_reg,
             resolver,
             &ctx.temp_table_ctx,
+            assigned_columns,
         )?;
     } else {
         // Single row - populate registers directly
@@ -1684,7 +1690,7 @@ fn translate_rows_and_open_tables(
             db: ctx.namespace.database_id,
         });
 
-        translate_rows_single(program, values, insertion, resolver)?;
+        translate_rows_single(program, values, insertion, resolver, assigned_columns)?;
     }
 
     // Open all the index btrees for writing
@@ -3121,6 +3127,7 @@ fn translate_rows_multiple<'short, 'long: 'short>(
     yield_reg: usize,
     resolver: &Resolver,
     temp_table_ctx: &Option<TempTableCtx>,
+    assigned_columns: &ColumnMask,
 ) -> Result<()> {
     if let Some(ref temp_table_ctx) = temp_table_ctx {
         // Rewind loop to read from ephemeral table
@@ -3152,7 +3159,13 @@ fn translate_rows_multiple<'short, 'long: 'short>(
             }
             Ok(())
         };
-    translate_rows_base(program, insertion, translate_value_fn, resolver)
+    translate_rows_base(
+        program,
+        insertion,
+        translate_value_fn,
+        resolver,
+        assigned_columns,
+    )
 }
 /// Populates the column registers with values for a single row
 fn translate_rows_single(
@@ -3160,6 +3173,7 @@ fn translate_rows_single(
     value: &[Box<Expr>],
     insertion: &Insertion,
     resolver: &Resolver,
+    assigned_columns: &ColumnMask,
 ) -> Result<()> {
     let translate_value_fn =
         |prg: &mut ProgramBuilder, value_index: usize, column_register: usize| -> Result<()> {
@@ -3175,7 +3189,13 @@ fn translate_rows_single(
             )?;
             Ok(())
         };
-    translate_rows_base(program, insertion, translate_value_fn, resolver)
+    translate_rows_base(
+        program,
+        insertion,
+        translate_value_fn,
+        resolver,
+        assigned_columns,
+    )
 }
 
 /// Translate the key and the columns of the insertion.
@@ -3188,15 +3208,22 @@ fn translate_rows_base<'short, 'long: 'short>(
     insertion: &'short Insertion<'long>,
     mut translate_value_fn: impl FnMut(&mut ProgramBuilder, usize, usize) -> Result<()>,
     resolver: &Resolver,
+    assigned_columns: &ColumnMask,
 ) -> Result<()> {
     translate_key(program, insertion, &mut translate_value_fn, resolver)?;
-    for col in insertion.col_mappings.iter() {
+    // col_mappings has one entry for each column of the table, in the order of the table.
+    for (index, col) in insertion.col_mappings.iter().enumerate() {
         if col.column.is_rowid_alias() {
             // Although a non-NULL integer key is used for the insertion key,
             // the rowid alias column is emitted as NULL.
             program.emit_insn(Insn::SoftNull { reg: col.register });
             continue;
         }
+        let default_load = if assigned_columns.get(index) {
+            DefaultLoad::ForEachRow
+        } else {
+            DefaultLoad::IntoColumnRegister
+        };
         translate_column(
             program,
             col.column,
@@ -3205,6 +3232,7 @@ fn translate_rows_base<'short, 'long: 'short>(
             col.type_default,
             &mut translate_value_fn,
             resolver,
+            default_load,
         )?;
     }
 
@@ -3227,6 +3255,7 @@ fn translate_key(
             rowid_alias_column.type_default,
             &mut translate_value_fn,
             resolver,
+            DefaultLoad::IntoColumnRegister,
         ),
         InsertionKey::LiteralRowid {
             value_index,
@@ -3239,11 +3268,25 @@ fn translate_key(
             None,
             &mut translate_value_fn,
             resolver,
+            DefaultLoad::IntoColumnRegister,
         ),
         InsertionKey::Autogenerated { .. } => Ok(()), // will be populated later
     }
 }
 
+/// How [translate_column_default] loads a constant DEFAULT into the register of its column.
+#[derive(Clone, Copy)]
+enum DefaultLoad {
+    /// Into the column register, one time before the loop of the statement.
+    IntoColumnRegister,
+    /// Into the column register for each row. A BEFORE trigger that assigns to the column
+    /// writes the column register, so the constant is not loaded into it only once (see
+    /// [NoConstantOptReason::TriggerAssignment]).
+    ForEachRow,
+}
+
+/// `default_load` says how a constant DEFAULT of the column gets into `column_register`.
+#[expect(clippy::too_many_arguments)]
 fn translate_column(
     program: &mut ProgramBuilder,
     column: &Column,
@@ -3252,6 +3295,7 @@ fn translate_column(
     type_default: Option<&Expr>,
     translate_value_fn: &mut impl FnMut(&mut ProgramBuilder, usize, usize) -> Result<()>,
     resolver: &Resolver,
+    default_load: DefaultLoad,
 ) -> Result<()> {
     if let Some(value_index) = value_index {
         translate_value_fn(program, value_index, column_register)?;
@@ -3262,17 +3306,26 @@ fn translate_column(
             dest_end: None,
         });
     } else {
-        translate_column_default(program, column, column_register, type_default, resolver)?;
+        translate_column_default(
+            program,
+            column,
+            column_register,
+            type_default,
+            resolver,
+            default_load,
+        )?;
     }
     Ok(())
 }
 
+/// `default_load` says how a constant DEFAULT gets into `column_register`.
 fn translate_column_default(
     program: &mut ProgramBuilder,
     column: &Column,
     column_register: usize,
     type_default: Option<&Expr>,
     resolver: &Resolver,
+    default_load: DefaultLoad,
 ) -> Result<()> {
     let default_expr = column.bound_default().or(type_default);
     let Some(default_expr) = default_expr else {
@@ -3282,7 +3335,21 @@ fn translate_column_default(
         });
         return Ok(());
     };
-    translate_expr(program, None, default_expr, column_register, resolver)?;
+    match default_load {
+        DefaultLoad::IntoColumnRegister => {
+            translate_expr(program, None, default_expr, column_register, resolver)?;
+        }
+        DefaultLoad::ForEachRow => {
+            translate_expr_no_constant_opt(
+                program,
+                None,
+                default_expr,
+                column_register,
+                resolver,
+                NoConstantOptReason::TriggerAssignment,
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -3815,6 +3882,8 @@ fn translate_virtual_table_insert(
      * argv[2..] = column values
      * */
     let insertion = build_insertion(program, &table, &columns)?;
+    // A virtual table has no triggers, so no trigger assigns to a column.
+    let assigned_columns = ColumnMask::default();
     match &row_source {
         Some((select_result_start_reg, temp_table_ctx)) => translate_rows_multiple(
             program,
@@ -3822,8 +3891,9 @@ fn translate_virtual_table_insert(
             *select_result_start_reg,
             resolver,
             temp_table_ctx,
+            &assigned_columns,
         )?,
-        None => translate_rows_single(program, values, &insertion, resolver)?,
+        None => translate_rows_single(program, values, &insertion, resolver, &assigned_columns)?,
     }
 
     // Like SQLite, RETURNING reads a copy of the row with column affinity

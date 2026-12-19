@@ -1945,7 +1945,7 @@ fn visit_stmt<V: AstVisitor>(stmt: &ast::Stmt, visitor: &mut V) -> Result<()> {
     Ok(())
 }
 
-pub(crate) use visit_mut::visit_stmt_mut;
+pub(crate) use visit_mut::{visit_expr_with_subqueries_mut, visit_stmt_mut};
 
 /// The mutable walk over a statement: [visit_stmt_mut] and
 /// [visit_expr_with_subqueries_mut] give each expression to a closure, which
