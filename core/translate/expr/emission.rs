@@ -3,6 +3,7 @@ use crate::alloc::TursoIteratorExt;
 use crate::schema::BTreeCharacteristics;
 use crate::translate::plan::{result_column_name_from_subquery, NonFromClauseSubquery};
 use crate::vdbe::builder::CursorType;
+use compact_str::CompactString;
 
 /// Emit literal values - shared between regular and RETURNING expression evaluation
 pub fn emit_literal(
@@ -154,16 +155,17 @@ pub fn process_returning_clause(
                 // RETURNING "t"."id" is named `id` just like SELECT is.
                 let (alias, implicit_column_name) = match alias.as_ref() {
                     Some(ast::As::As(name)) | Some(ast::As::Elided(name)) => {
-                        (Some(name.as_str().to_string()), None)
+                        (Some(CompactString::from(name.as_str())), None)
                     }
                     Some(ast::As::ImplicitColumnName(name)) => {
-                        (None, Some(name.as_str().to_string()))
+                        (None, Some(CompactString::from(name.as_str())))
                     }
                     Some(ast::As::ReplacedColumnName(_)) => (None, None),
                     // A dialect can name a column without a name after a
                     // scalar subquery in it.
                     None => (
-                        result_column_name_from_subquery(expr, subqueries, resolver),
+                        result_column_name_from_subquery(expr, subqueries, resolver)
+                            .map(CompactString::from),
                         None,
                     ),
                 };
@@ -205,7 +207,7 @@ pub fn process_returning_clause(
                             .typing
                             .value_type(&column_expr, Some(&*table_references)),
                         expr: column_expr,
-                        alias: Some(column.name.clone()),
+                        alias: Some(column.name.as_str().into()),
                         implicit_column_name: None,
                         written_name: None,
                         contains_aggregates: false,
@@ -229,9 +231,9 @@ pub fn process_returning_clause(
 /// and a scan-back loop after the DML loop yields them to the caller.
 pub struct ReturningBufferCtx {
     /// Cursor ID of the ephemeral table to buffer results into
-    pub cursor_id: usize,
+    cursor_id: usize,
     /// Number of RETURNING columns (used for scan-back)
-    pub num_columns: usize,
+    num_columns: usize,
 }
 
 impl ReturningBufferCtx {
@@ -381,7 +383,7 @@ pub(crate) fn emit_returning_results<'a>(
                 key_reg: eph_rowid_reg,
                 record_reg,
                 flag: InsertFlags::new().is_ephemeral_table_insert(),
-                table_name: String::new(),
+                table_name: CompactString::default(),
             });
         } else {
             program.emit_insn(Insn::ResultRow {

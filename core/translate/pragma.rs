@@ -246,7 +246,7 @@ fn parse_pragma_name(name: &str) -> Option<PragmaName> {
     None
 }
 
-pub fn translate_pragma(
+pub(super) fn translate_pragma(
     resolver: &Resolver,
     name: &ast::QualifiedName,
     body: Option<ast::PragmaBody>,

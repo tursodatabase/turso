@@ -1,5 +1,6 @@
 use super::*;
 use crate::schema::ident::Ident;
+use compact_str::CompactString;
 
 /// Emit the start of the two-level loop for an `IN` search.
 ///
@@ -182,7 +183,7 @@ pub(super) fn open_in_seek_source_cursor(
             });
             let val_reg = program.alloc_register();
             let record_reg = program.alloc_register();
-            let affinity_str = affinity.aff_mask().to_string();
+            let affinity_str: CompactString = std::iter::once(affinity.aff_mask()).collect();
             // Each value takes at least three instructions: the value, MakeRecord
             // and IdxInsert.
             program.reserve_insns(values.len() * 3);

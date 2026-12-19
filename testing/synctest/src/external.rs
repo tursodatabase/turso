@@ -17,7 +17,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 /// Runs one test through drivers. A test with an `interleave` block runs once.
-pub fn run_once(test: &Test, options: &RunOptions, dir: &Path) -> Result<(), String> {
+pub(crate) fn run_once(test: &Test, options: &RunOptions, dir: &Path) -> Result<(), String> {
     let server = crate::server::SyncServer::start(&options.tursodb, &dir.join("server.db"))
         .map_err(|error| format!("{error:#}"))?;
     let mut env = Env {

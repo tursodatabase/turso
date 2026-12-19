@@ -66,8 +66,9 @@ use crate::ast::{self, Cmd, CreateTableBody, Expr, IdentityKind, Privilege, Qual
 use crate::{
     function::ScalarFunc,
     namespace::{NamespaceId, NamespaceRef, Qualifiers},
-    schema::{BTreeTable, Schema, SchemaBuilder},
+    schema::{BTreeTable, Schema, SchemaBuilder, Trigger},
     security::{policy::RowPolicy, roles::RoleId},
+    trigger_body::TriggerBodyBuilder,
     vdbe::Register,
     Clock, CollationSeq, Connection, Func, LimboError, OpenOptions, Result, Value,
     WallClockInstant, IO,
@@ -222,7 +223,7 @@ impl StatementTimes {
 /// of its identity columns, as in `/* turso_identity 0:always 2:default */ `.
 // FIXME: temporary. Remove the marker once the real PostgreSQL catalog is
 // adopted (pedrocarlo is working on it) and stores the identity kind itself.
-pub const IDENTITY_TABLE_SQL_MARKER: &str = "/* turso_identity";
+const IDENTITY_TABLE_SQL_MARKER: &str = "/* turso_identity";
 
 impl dyn Dialect {
     /// The schema a database of this dialect has before its objects are
@@ -1029,6 +1030,16 @@ pub trait Dialect: Send + Sync + 'static {
     /// the check. SQLite checks NOT NULL first, unless the table is STRICT
     /// and has generated columns.
     fn converts_values_before_not_null(&self) -> bool;
+
+    /// Writes the body of `trigger` with `builder`: the subprogram that runs
+    /// each time the trigger fires for a row. Core calls this when it
+    /// compiles a statement that fires the trigger. Only the dialect knows
+    /// the syntax of the commands of its triggers.
+    fn compile_trigger_body(
+        &self,
+        trigger: &Trigger,
+        builder: &mut TriggerBodyBuilder<'_>,
+    ) -> Result<()>;
 
     /// When CREATE TABLE refuses a foreign key that has a different number
     /// of columns than the column list after `REFERENCES`.

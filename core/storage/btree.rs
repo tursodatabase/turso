@@ -112,7 +112,7 @@ const MAX_CELL_HEADER: usize = 22;
 ///
 pub mod offset {
     /// Type of the B-Tree page (u8).
-    pub const BTREE_PAGE_TYPE: usize = 0;
+    pub(in crate::storage) const BTREE_PAGE_TYPE: usize = 0;
 
     /// A pointer to the first freeblock (u16).
     ///
@@ -124,10 +124,10 @@ pub mod offset {
     /// of the cell content area pointer, but instead blocks of at least 4
     /// bytes WITHIN the cell content area that are not in use due to e.g.
     /// deletions.
-    pub const BTREE_FIRST_FREEBLOCK: usize = 1;
+    pub(in crate::storage) const BTREE_FIRST_FREEBLOCK: usize = 1;
 
     /// The number of cells in the page (u16).
-    pub const BTREE_CELL_COUNT: usize = 3;
+    pub(in crate::storage) const BTREE_CELL_COUNT: usize = 3;
 
     /// A pointer to the first byte of cell allocated content from top (u16).
     ///
@@ -141,15 +141,15 @@ pub mod offset {
     /// SQLite strives to place cells as far toward the end of the b-tree page as it can, in
     /// order to leave space for future growth of the cell pointer array. This means that the
     /// cell content area pointer moves leftward as cells are added to the page.
-    pub const BTREE_CELL_CONTENT_AREA: usize = 5;
+    pub(in crate::storage) const BTREE_CELL_CONTENT_AREA: usize = 5;
 
     /// The number of fragmented bytes (u8).
     ///
     /// Fragments are isolated groups of 1, 2, or 3 unused bytes within the cell content area.
-    pub const BTREE_FRAGMENTED_BYTES_COUNT: usize = 7;
+    pub(in crate::storage) const BTREE_FRAGMENTED_BYTES_COUNT: usize = 7;
 
     /// The right-most pointer (saved separately from cells) (u32)
-    pub const BTREE_RIGHTMOST_PTR: usize = 8;
+    pub(in crate::storage) const BTREE_RIGHTMOST_PTR: usize = 8;
 }
 
 /// Maximum depth of an SQLite B-Tree structure. Any B-Tree deeper than
@@ -159,13 +159,13 @@ pub mod offset {
 ///
 /// If a tree that appears to be taller than this is encountered, it is
 /// assumed that the database is corrupt.
-pub const BTCURSOR_MAX_DEPTH: usize = 20;
+const BTCURSOR_MAX_DEPTH: usize = 20;
 
 /// Maximum number of sibling pages that balancing is performed on.
-pub const MAX_SIBLING_PAGES_TO_BALANCE: usize = 3;
+const MAX_SIBLING_PAGES_TO_BALANCE: usize = 3;
 
 /// We only need maximum 5 pages to balance 3 pages, because we can guarantee that cells from 3 pages will fit in 5 pages.
-pub const MAX_NEW_SIBLING_PAGES_AFTER_BALANCE: usize = 5;
+const MAX_NEW_SIBLING_PAGES_AFTER_BALANCE: usize = 5;
 
 /// Validate cells in a page are in a valid state. Only in debug mode.
 macro_rules! debug_validate_cells {
@@ -254,7 +254,7 @@ enum DeleteState {
 }
 
 #[derive(Debug)]
-pub enum OverwriteCellState {
+enum OverwriteCellState {
     /// Allocate a new payload for the cell.
     AllocatePayload,
     /// Fill the cell payload with the new payload.
@@ -437,7 +437,7 @@ impl Clone for PinGuard {
 }
 
 impl PinGuard {
-    pub fn to_page(&self) -> PageRef {
+    pub(super) fn to_page(&self) -> PageRef {
         self.0.clone()
     }
 }
@@ -464,17 +464,17 @@ pub enum BTreeKey<'a> {
 impl<'a> BTreeKey<'a> {
     /// Create a new table rowid key from a rowid and an optional immutable record.
     /// The record is optional because it may not be available when the key is created.
-    pub fn new_table_rowid(rowid: i64, record: Option<&'a ImmutableRecord>) -> Self {
+    pub(crate) fn new_table_rowid(rowid: i64, record: Option<&'a ImmutableRecord>) -> Self {
         BTreeKey::TableRowId((rowid, record))
     }
 
     /// Create a new index key from an immutable record.
-    pub fn new_index_key(record: ImmutableRecordRef<'a>) -> Self {
+    pub(crate) fn new_index_key(record: ImmutableRecordRef<'a>) -> Self {
         BTreeKey::IndexKey(record)
     }
 
     /// Get the record, if present. Index will always be present,
-    pub fn get_record(&self) -> Option<ImmutableRecordRef<'_>> {
+    fn get_record(&self) -> Option<ImmutableRecordRef<'_>> {
         match self {
             BTreeKey::TableRowId((_, record)) => record.map(|record| record.as_record_ref()),
             BTreeKey::IndexKey(record) => Some(record.reborrow()),
@@ -482,7 +482,7 @@ impl<'a> BTreeKey<'a> {
     }
 
     /// Get the rowid, if present. Index will never be present.
-    pub fn maybe_rowid(&self) -> Option<i64> {
+    fn maybe_rowid(&self) -> Option<i64> {
         match self {
             BTreeKey::TableRowId((rowid, _)) => Some(*rowid),
             BTreeKey::IndexKey(_) => None,
@@ -576,7 +576,7 @@ enum OverflowState {
 /// Holds a Record or RowId, so that these can be transformed into a SeekKey to restore
 /// cursor position to its previous location.
 #[derive(Debug)]
-pub enum CursorContextKey {
+pub(crate) enum CursorContextKey {
     TableRowId(i64),
 
     /// If we are in an index tree we can then reuse this field to save
@@ -587,7 +587,7 @@ pub enum CursorContextKey {
 #[derive(Debug)]
 pub struct CursorContext {
     pub key: CursorContextKey,
-    pub seek_op: SeekOp,
+    seek_op: SeekOp,
 }
 
 impl CursorContext {
@@ -610,7 +610,7 @@ impl CursorContext {
 
 /// In the future, we may expand these general validity states
 #[derive(Debug, PartialEq, Eq)]
-pub enum CursorValidState {
+pub(crate) enum CursorValidState {
     /// Cursor does not point to a valid entry, and Btree will never yield a record.
     Invalid,
     /// Cursor is pointing a to an existing location/cell in the Btree
@@ -622,7 +622,7 @@ pub enum CursorValidState {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct InteriorPageBinarySearchState {
+struct InteriorPageBinarySearchState {
     min_cell_idx: isize,
     max_cell_idx: isize,
     nearest_matching_cell: Option<usize>,
@@ -642,7 +642,7 @@ enum CurrentTableLeafSeek {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct LeafPageBinarySearchState {
+struct LeafPageBinarySearchState {
     min_cell_idx: isize,
     max_cell_idx: isize,
     nearest_matching_cell: Option<usize>,
@@ -669,7 +669,7 @@ pub struct LeafPageBinarySearchState {
 
 #[derive(Debug)]
 /// State used for seeking
-pub enum CursorSeekState {
+enum CursorSeekState {
     Start,
     MovingBetweenPages {
         eq_seen: bool,
@@ -900,7 +900,7 @@ pub struct BTreeCursor {
     /// Page id of the root page used to go back up fast.
     root_page: i64,
     /// Rowid and record are stored before being consumed.
-    pub has_record: bool,
+    has_record: bool,
     null_flag: bool,
     /// Index internal pages are consumed on the way up, so we store going upwards flag in case
     /// we just moved to a parent page and the parent page is an internal index page which requires
@@ -932,7 +932,7 @@ pub struct BTreeCursor {
     /// Stores the cursor context before rebalancing so that a seek can be done later
     context: Option<CursorContext>,
     /// Store whether the Cursor is in a valid state. Meaning if it is pointing to a valid cell index or not
-    pub valid_state: CursorValidState,
+    pub(crate) valid_state: CursorValidState,
     seek_state: CursorSeekState,
     /// Separate state to read a record with overflow pages. This separation from `state` is necessary as
     /// we can be in a function that relies on `state`, but also needs to process overflow pages
@@ -958,7 +958,7 @@ pub struct BTreeCursor {
     /// This is currently only used after a delete operation causes a rebalancing.
     /// Advancing is only skipped if the cursor is currently pointing to a valid record
     /// when next() is called.
-    pub skip_advance: bool,
+    skip_advance: bool,
     /// Reusable buffer for cell payloads during insert/update operations.
     /// This avoids allocating a new Vec for each write operation.
     reusable_cell_payload: crate::alloc::Vec<u8>,
@@ -1377,7 +1377,11 @@ impl BTreeCursor {
     }
 
     /// Like [Self::new_table], but on the heap (see [Self::new_boxed_with_index_info]).
-    pub fn new_table_boxed(pager: Arc<Pager>, root_page: i64, num_columns: usize) -> Box<Self> {
+    pub(crate) fn new_table_boxed(
+        pager: Arc<Pager>,
+        root_page: i64,
+        num_columns: usize,
+    ) -> Box<Self> {
         Self::new_boxed_with_index_info(pager, root_page, num_columns, None)
     }
 
@@ -1393,7 +1397,7 @@ impl BTreeCursor {
 
     /// Like [Self::new_without_rowid_table], but on the heap (see
     /// [Self::new_boxed_with_index_info]).
-    pub fn new_without_rowid_table_boxed(
+    pub(crate) fn new_without_rowid_table_boxed(
         pager: Arc<Pager>,
         root_page: i64,
         table: &BTreeTable,
@@ -1421,7 +1425,7 @@ impl BTreeCursor {
         )
     }
 
-    pub fn new_index(
+    pub(crate) fn new_index(
         pager: Arc<Pager>,
         root_page: i64,
         index: &Index,
@@ -1436,7 +1440,7 @@ impl BTreeCursor {
         ))
     }
 
-    pub fn new_index_boxed(
+    pub(crate) fn new_index_boxed(
         pager: Arc<Pager>,
         root_page: i64,
         index: &Index,
@@ -1508,7 +1512,7 @@ impl BTreeCursor {
     /// Move the cursor to the previous record and return it.
     /// Used in backwards iteration.
     #[cfg_attr(debug_assertions, instrument(skip(self), level = Level::DEBUG, name = "prev"))]
-    pub fn get_prev_record(&mut self) -> IOResultOr<()> {
+    fn get_prev_record(&mut self) -> IOResultOr<()> {
         let mut inner = || {
             if self.stack.current_page == -1 {
                 return Ok::<_, Box<crate::LimboError>>(IOResult::Done(false));
@@ -1841,7 +1845,7 @@ impl BTreeCursor {
     /// Move the cursor to the next record and return it.
     /// Used in forwards iteration, which is the default.
     #[cfg_attr(debug_assertions, instrument(skip(self), level = Level::DEBUG, name = "next"))]
-    pub fn get_next_record(&mut self) -> IOResultOr<()> {
+    fn get_next_record(&mut self) -> IOResultOr<()> {
         let mut inner = || {
             if self.stack.current_page == -1 {
                 // This can happen in nested left joins. See:
@@ -3186,7 +3190,7 @@ impl BTreeCursor {
     }
 
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
-    pub fn move_to(&mut self, key: SeekKey<'_>, cmp: SeekOp) -> IOResultOr<()> {
+    fn move_to(&mut self, key: SeekKey<'_>, cmp: SeekOp) -> IOResultOr<()> {
         tracing::trace!(?key, ?cmp);
         // For a table with N rows, we can find any row by row id in O(log(N)) time by starting at the root page and following the B-tree pointers.
         // B-trees consist of interior pages and leaf pages. Interior pages contain pointers to other pages, while leaf pages contain the actual row data.
@@ -6411,7 +6415,7 @@ impl BTreeCursor {
     /// Total byte length of column `column`'s value in the current row, validating
     /// that the value is byte-addressable (TEXT or BLOB). This backs
     /// `sqlite3_blob_open`, so the type error surfaces at open time.
-    pub fn blob_column_len_inherent(&mut self, column: usize) -> IOResultOr<usize> {
+    fn blob_column_len_inherent(&mut self, column: usize) -> IOResultOr<usize> {
         return_if_io!(self.blob_typed_column(column));
         Ok(IOResult::Done(self.blob_cache.col_len))
     }
@@ -6421,7 +6425,7 @@ impl BTreeCursor {
     /// Reentrant: on an IO yield it restarts from the beginning. Every step is a pure
     /// read and therefore idempotent, so no per-call state is saved — a restart simply
     /// re-reads (now-cached) pages and reproduces the same output.
-    pub fn blob_read_column_inherent(
+    fn blob_read_column_inherent(
         &mut self,
         column: usize,
         off: usize,
@@ -6450,7 +6454,7 @@ impl BTreeCursor {
     /// Reentrant: on an IO yield it restarts from the beginning. Every write is
     /// idempotent (the same bytes to the same offsets), so a restart re-applies
     /// already-written bytes harmlessly.
-    pub fn blob_write_column_inherent(
+    fn blob_write_column_inherent(
         &mut self,
         column: usize,
         off: usize,
@@ -6464,7 +6468,7 @@ impl BTreeCursor {
         Ok(IOResult::Done(()))
     }
 
-    pub fn overwrite_cell(
+    fn overwrite_cell(
         &mut self,
         page: &PageRef,
         cell_idx: usize,
@@ -6564,7 +6568,7 @@ impl BTreeCursor {
         }
     }
 
-    pub fn overwrite_content(page: &PageRef, dest_offset: usize, new_payload: &[u8]) -> Result<()> {
+    fn overwrite_content(page: &PageRef, dest_offset: usize, new_payload: &[u8]) -> Result<()> {
         turso_assert!(page.is_loaded(), "page should be loaded");
         let buf = page.get_contents().as_ptr();
         buf[dest_offset..dest_offset + new_payload.len()].copy_from_slice(new_payload);
@@ -6600,7 +6604,7 @@ impl BTreeCursor {
         self.reusable_immutable_record.as_ref()
     }
 
-    pub fn is_write_in_progress(&self) -> bool {
+    fn is_write_in_progress(&self) -> bool {
         matches!(self.state, CursorState::Write(_))
     }
 
@@ -6614,7 +6618,7 @@ impl BTreeCursor {
     /// divider whose row was deleted keeps its key, so the divider can
     /// be >= the rowid being inserted — in which case the caller must re-seek
     /// from the root.
-    pub fn is_positioned_past_page_start(&self) -> bool {
+    pub(crate) fn is_positioned_past_page_start(&self) -> bool {
         self.has_record() && self.stack.current_cell_index() > 0
     }
 
@@ -6628,7 +6632,7 @@ impl BTreeCursor {
     /// can insert here without re-seeking from the root. Without this check
     /// every append pays a full root-to-leaf seek: `next()` after inserting
     /// the last cell always runs off the end.
-    pub fn is_at_end_of_rightmost_leaf(&self) -> bool {
+    pub(crate) fn is_at_end_of_rightmost_leaf(&self) -> bool {
         if self.has_record()
             || self.valid_state != CursorValidState::Valid
             || self.stack.current_page < 0
@@ -6729,7 +6733,7 @@ impl BTreeCursor {
     }
 
     // Save cursor context, to be restored later
-    pub fn save_context(&mut self, cursor_context: CursorContext) {
+    fn save_context(&mut self, cursor_context: CursorContext) {
         self.valid_state = CursorValidState::RequireSeek;
         self.context = Some(cursor_context);
         self.noted_payload = NotedPayload::NONE;
@@ -8532,8 +8536,8 @@ pub enum PageCategory {
 
 #[derive(Clone)]
 pub struct CheckFreelist {
-    pub expected_count: usize,
-    pub actual_count: usize,
+    pub(crate) expected_count: usize,
+    pub(crate) actual_count: usize,
 }
 
 #[derive(Clone)]
@@ -8547,9 +8551,9 @@ struct IntegrityCheckPageEntry {
 }
 pub struct IntegrityCheckState {
     page_stack: crate::alloc::Vec<IntegrityCheckPageEntry>,
-    pub db_size: usize,
+    pub(crate) db_size: usize,
     first_leaf_level: Option<usize>,
-    pub page_reference: HashMap<i64, i64>,
+    pub(crate) page_reference: HashMap<i64, i64>,
     page: Option<PageRef>,
     pub freelist_count: CheckFreelist,
 }
@@ -8569,7 +8573,7 @@ impl IntegrityCheckState {
         }
     }
 
-    pub fn set_expected_freelist_count(&mut self, count: usize) {
+    pub(crate) fn set_expected_freelist_count(&mut self, count: usize) {
         self.freelist_count.expected_count = count;
     }
 
@@ -9541,12 +9545,12 @@ impl std::fmt::Debug for CellArray {
 }
 
 impl CellArray {
-    pub fn cell_size_bytes(&self, cell_idx: usize) -> u16 {
+    fn cell_size_bytes(&self, cell_idx: usize) -> u16 {
         self.cell_payloads[cell_idx].len() as u16
     }
 
     /// Returns the number of cells up to and including the given page.
-    pub fn cell_count_up_to_page(&self, page_idx: usize) -> usize {
+    fn cell_count_up_to_page(&self, page_idx: usize) -> usize {
         self.cell_count_per_page_cumulative[page_idx] as usize
     }
 }
@@ -9663,7 +9667,12 @@ fn find_free_slot(
     Ok(None)
 }
 
-pub fn btree_init_page(page: &PageRef, page_type: PageType, offset: usize, usable_space: usize) {
+pub(super) fn btree_init_page(
+    page: &PageRef,
+    page_type: PageType,
+    offset: usize,
+    usable_space: usize,
+) {
     // setup btree page
     let contents = page.get_contents();
     turso_assert!(
@@ -9933,7 +9942,7 @@ fn page_free_array(
 /// which ensures the page has been defragmented before any insert operations.
 /// Functions like [`page_insert_array`] require this type to enforce at compile-time
 /// that defragmentation has occurred.
-pub struct DefragmentedPage<'a>(&'a mut PageContent);
+struct DefragmentedPage<'a>(&'a mut PageContent);
 
 impl std::ops::Deref for DefragmentedPage<'_> {
     type Target = PageContent;
@@ -10944,7 +10953,7 @@ fn allocate_cell_space(
 }
 
 #[derive(Debug, Clone)]
-pub enum FillCellPayloadState {
+enum FillCellPayloadState {
     /// Determine whether we can fit the record on the current page.
     /// If yes, return immediately after copying the data.
     /// Otherwise move to [CopyData] state.
@@ -10975,7 +10984,7 @@ pub enum FillCellPayloadState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Copy)]
-pub enum CopyDataState {
+enum CopyDataState {
     /// Copy the next chunk of data from the record buffer to the cell payload.
     Copy,
     /// Allocate a new overflow page if we couldn't fit all data to the current page.
@@ -11159,10 +11168,10 @@ fn fill_cell_payload(
 /// The payload sizes at which a cell spills to overflow pages
 #[derive(Clone, Copy, Debug)]
 pub struct PayloadLimits {
-    pub usable_size: usize,
-    pub max_local_table: usize,
-    pub max_local_index: usize,
-    pub min_local: usize,
+    pub(super) usable_size: usize,
+    pub(super) max_local_table: usize,
+    pub(super) max_local_index: usize,
+    pub(super) min_local: usize,
 }
 
 impl PayloadLimits {
@@ -11176,7 +11185,7 @@ impl PayloadLimits {
     }
 
     #[inline(always)]
-    pub fn max_local(&self, page_type: PageType) -> usize {
+    pub(super) fn max_local(&self, page_type: PageType) -> usize {
         match page_type {
             PageType::IndexInterior | PageType::IndexLeaf => self.max_local_index,
             PageType::TableInterior | PageType::TableLeaf => self.max_local_table,
@@ -11195,7 +11204,7 @@ impl PayloadLimits {
 /// - Ensure enough payload is on the b-tree page that the record header can usually be accessed
 ///   without consulting an overflow page
 #[inline]
-pub fn payload_overflow_threshold_max(page_type: PageType, usable_space: usize) -> usize {
+pub(super) fn payload_overflow_threshold_max(page_type: PageType, usable_space: usize) -> usize {
     match page_type {
         PageType::IndexInterior | PageType::IndexLeaf => {
             ((usable_space - 12) * 64 / 255) - 23 // Index page formula
@@ -11216,7 +11225,7 @@ pub fn payload_overflow_threshold_max(page_type: PageType, usable_space: usize) 
 ///
 /// The remaining bytes are stored on overflow pages in both cases.
 #[inline]
-pub fn payload_overflow_threshold_min(_page_type: PageType, usable_space: usize) -> usize {
+pub(super) fn payload_overflow_threshold_min(_page_type: PageType, usable_space: usize) -> usize {
     // Same formula for all page types
     ((usable_space - 12) * 32 / 255) - 23
 }
@@ -12149,7 +12158,7 @@ mod tests {
     }
 
     #[test]
-    pub fn btree_test_overflow_pages_are_cleared_on_overwrite() {
+    fn btree_test_overflow_pages_are_cleared_on_overwrite() {
         // Create a database with a table
         let (pager, root_page) = empty_btree();
         let num_columns = 5;
@@ -12278,7 +12287,7 @@ mod tests {
 
     #[test]
     #[ignore]
-    pub fn btree_insert_fuzz_ex() {
+    fn btree_insert_fuzz_ex() {
         for sequence in [
             &[
                 (777548915, 3364),
@@ -12924,7 +12933,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_drop_odd() {
+    fn test_drop_odd() {
         let pager = pager_of_new_database();
 
         let page = get_page(2);
@@ -13019,7 +13028,7 @@ mod tests {
     }
 
     #[test]
-    pub fn btree_insert_fuzz_run_equal_size() {
+    fn btree_insert_fuzz_run_equal_size() {
         for size in 1..8 {
             tracing::info!("======= size:{} =======", size);
             btree_insert_fuzz_run(2, 1024, |_| size);
@@ -13027,12 +13036,12 @@ mod tests {
     }
 
     #[test]
-    pub fn btree_index_insert_fuzz_run_equal_size() {
+    fn btree_index_insert_fuzz_run_equal_size() {
         btree_index_insert_fuzz_run(2, 1024);
     }
 
     #[test]
-    pub fn btree_index_insert_delete_fuzz_run_test() {
+    fn btree_index_insert_delete_fuzz_run_test() {
         btree_index_insert_delete_fuzz_run(
             2,
             2000,
@@ -13046,28 +13055,28 @@ mod tests {
     }
 
     #[test]
-    pub fn btree_insert_fuzz_run_random() {
+    fn btree_insert_fuzz_run_random() {
         btree_insert_fuzz_run(128, 16, |rng| (rng.next_u32() % 4096) as usize);
     }
 
     #[test]
-    pub fn btree_insert_fuzz_run_small() {
+    fn btree_insert_fuzz_run_small() {
         btree_insert_fuzz_run(1, 100, |rng| (rng.next_u32() % 128) as usize);
     }
 
     #[test]
-    pub fn btree_insert_fuzz_run_big() {
+    fn btree_insert_fuzz_run_big() {
         btree_insert_fuzz_run(64, 32, |rng| 3 * 1024 + (rng.next_u32() % 1024) as usize);
     }
 
     #[test]
-    pub fn btree_insert_fuzz_run_overflow() {
+    fn btree_insert_fuzz_run_overflow() {
         btree_insert_fuzz_run(64, 32, |rng| (rng.next_u32() % 32 * 1024) as usize);
     }
 
     #[test]
     #[ignore]
-    pub fn fuzz_long_btree_insert_fuzz_run_equal_size() {
+    fn fuzz_long_btree_insert_fuzz_run_equal_size() {
         for size in 1..8 {
             tracing::info!("======= size:{} =======", size);
             btree_insert_fuzz_run(2, 10_000, |_| size);
@@ -13076,7 +13085,7 @@ mod tests {
 
     #[test]
     #[ignore]
-    pub fn fuzz_long_btree_index_insert_fuzz_run_equal_size() {
+    fn fuzz_long_btree_index_insert_fuzz_run_equal_size() {
         btree_index_insert_fuzz_run(2, 10_000);
     }
 
@@ -13089,7 +13098,7 @@ mod tests {
     /// duplicate-registry-row corruption). The full scan must see every key
     /// exactly once.
     #[test]
-    pub fn btree_index_reinsert_after_tryadvance_never_duplicates() {
+    fn btree_index_reinsert_after_tryadvance_never_duplicates() {
         use crate::storage::pager::CreateBTreeFlags;
         let (mut rng, seed) = rng_from_time_or_env();
         tracing::info!("seed: {seed}");
@@ -13251,7 +13260,7 @@ mod tests {
 
     #[test]
     #[ignore]
-    pub fn fuzz_long_btree_index_insert_delete_fuzz_run() {
+    fn fuzz_long_btree_index_insert_delete_fuzz_run() {
         btree_index_insert_delete_fuzz_run(
             2,
             10000,
@@ -13266,25 +13275,25 @@ mod tests {
 
     #[test]
     #[ignore]
-    pub fn fuzz_long_btree_insert_fuzz_run_random() {
+    fn fuzz_long_btree_insert_fuzz_run_random() {
         btree_insert_fuzz_run(2, 10_000, |rng| (rng.next_u32() % 4096) as usize);
     }
 
     #[test]
     #[ignore]
-    pub fn fuzz_long_btree_insert_fuzz_run_small() {
+    fn fuzz_long_btree_insert_fuzz_run_small() {
         btree_insert_fuzz_run(2, 10_000, |rng| (rng.next_u32() % 128) as usize);
     }
 
     #[test]
     #[ignore]
-    pub fn fuzz_long_btree_insert_fuzz_run_big() {
+    fn fuzz_long_btree_insert_fuzz_run_big() {
         btree_insert_fuzz_run(2, 10_000, |rng| 3 * 1024 + (rng.next_u32() % 1024) as usize);
     }
 
     #[test]
     #[ignore]
-    pub fn fuzz_long_btree_insert_fuzz_run_overflow() {
+    fn fuzz_long_btree_insert_fuzz_run_overflow() {
         btree_insert_fuzz_run(2, 5_000, |rng| (rng.next_u32() % 32 * 1024) as usize);
     }
 
@@ -13332,7 +13341,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_clear_overflow_pages() -> Result<()> {
+    fn test_clear_overflow_pages() -> Result<()> {
         let pager = setup_test_env(5);
         let num_columns = 5;
 
@@ -13571,7 +13580,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_clear_overflow_pages_no_overflow() -> Result<()> {
+    fn test_clear_overflow_pages_no_overflow() -> Result<()> {
         let pager = setup_test_env(5);
         let num_columns = 5;
 
@@ -13714,7 +13723,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_clear_btree_with_single_page() -> Result<()> {
+    fn test_clear_btree_with_single_page() -> Result<()> {
         let (pager, root_page) = empty_btree();
         let num_columns = 5;
         let record_count = 10;
@@ -13739,7 +13748,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_clear_btree_with_multiple_pages() -> Result<()> {
+    fn test_clear_btree_with_multiple_pages() -> Result<()> {
         let (pager, root_page) = empty_btree();
         let num_columns = 5;
         let record_count = 1000;
@@ -13765,7 +13774,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_clear_btree_reinsertion() -> Result<()> {
+    fn test_clear_btree_reinsertion() -> Result<()> {
         let (pager, root_page) = empty_btree();
         let num_columns = 5;
         let record_count = 1000;
@@ -13812,7 +13821,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_clear_btree_multiple_cursors() -> Result<()> {
+    fn test_clear_btree_multiple_cursors() -> Result<()> {
         let (pager, root_page) = empty_btree();
         let num_columns = 5;
         let record_count = 1000;
@@ -13854,7 +13863,7 @@ mod tests {
     /// OpenDup cursors. If count_state/count are not reset, the Count instruction on the
     /// dup cursor returns the previous partition's row count.
     #[test]
-    pub fn test_clear_btree_resets_count_cache() -> Result<()> {
+    fn test_clear_btree_resets_count_cache() -> Result<()> {
         let (pager, root_page) = empty_btree();
         let num_columns = 1;
 
@@ -13892,7 +13901,7 @@ mod tests {
 
     /// Verify that clear_btree() resets its own count cache, not just sibling cursors.
     #[test]
-    pub fn test_clear_btree_resets_own_count_cache() -> Result<()> {
+    fn test_clear_btree_resets_own_count_cache() -> Result<()> {
         let (pager, root_page) = empty_btree();
         let num_columns = 1;
 
@@ -13924,7 +13933,7 @@ mod tests {
     /// Verify that insert() invalidates the count cache so a subsequent count()
     /// re-traverses the btree instead of returning the stale cached value.
     #[test]
-    pub fn test_insert_invalidates_count_cache() -> Result<()> {
+    fn test_insert_invalidates_count_cache() -> Result<()> {
         let (pager, root_page) = empty_btree();
         let num_columns = 1;
 
@@ -13955,7 +13964,7 @@ mod tests {
     /// Verify that count() correctly navigates multi-level B-trees with interior
     /// pages and reads left-child pointers accurately.
     #[test]
-    pub fn test_btree_count_multi_level_table() -> Result<()> {
+    fn test_btree_count_multi_level_table() -> Result<()> {
         let (pager, root_page) = empty_btree();
         let num_columns = 1;
         let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, num_columns);
@@ -13989,7 +13998,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_clear_btree_with_overflow_pages() -> Result<()> {
+    fn test_clear_btree_with_overflow_pages() -> Result<()> {
         let (pager, root_page) = empty_btree();
         let num_columns = 5;
         let record_count = 100;
@@ -14020,7 +14029,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_defragment() {
+    fn test_defragment() {
         let pager = pager_of_new_database();
 
         let page = get_page(2);
@@ -14060,7 +14069,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_drop_odd_with_defragment() {
+    fn test_drop_odd_with_defragment() {
         let pager = pager_of_new_database();
 
         let page = get_page(2);
@@ -14106,7 +14115,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_fuzz_drop_defragment_insert() {
+    fn test_fuzz_drop_defragment_insert() {
         let pager = pager_of_new_database();
 
         let page = get_page(2);
@@ -14187,7 +14196,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_fuzz_drop_defragment_insert_issue_1085() {
+    fn test_fuzz_drop_defragment_insert_issue_1085() {
         // This test is used to demonstrate that issue at https://github.com/tursodatabase/turso/issues/1085
         // is FIXED.
         let pager = pager_of_new_database();
@@ -14261,7 +14270,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_free_space() {
+    fn test_free_space() {
         let pager = pager_of_new_database();
         let page = get_page(2);
 
@@ -14283,7 +14292,7 @@ mod tests {
     /// the cell content area slides one byte into the cell pointer array.
     /// The cell must go to the overflow path instead.
     #[test]
-    pub fn test_tiny_cell_insert_must_not_overlap_cell_pointer_array() {
+    fn test_tiny_cell_insert_must_not_overlap_cell_pointer_array() {
         let page = get_page(2);
         btree_init_page(&page, PageType::IndexLeaf, 0, 4096);
         let contents = page.get_contents();
@@ -14323,7 +14332,7 @@ mod tests {
     /// be padded to MINIMUM_CELL_SIZE, as it would be on the page, or balancing counts and checks
     /// a cell shorter than any cell on a page.
     #[test]
-    pub fn test_tiny_cell_overflowing_a_leaf_is_padded() {
+    fn test_tiny_cell_overflowing_a_leaf_is_padded() {
         for page_type in [PageType::TableLeaf, PageType::IndexLeaf] {
             let page = get_page(2);
             btree_init_page(&page, page_type, 0, 4096);
@@ -14364,7 +14373,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_defragment_1() {
+    fn test_defragment_1() {
         let pager = pager_of_new_database();
 
         let page = get_page(2);
@@ -14385,7 +14394,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_insert_drop_insert() {
+    fn test_insert_drop_insert() {
         let pager = pager_of_new_database();
 
         let page = get_page(2);
@@ -14415,7 +14424,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_insert_drop_insert_multiple() {
+    fn test_insert_drop_insert_multiple() {
         let pager = pager_of_new_database();
 
         let page = get_page(2);
@@ -14447,7 +14456,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_drop_a_few_insert() {
+    fn test_drop_a_few_insert() {
         let pager = pager_of_new_database();
 
         let page = get_page(2);
@@ -14472,7 +14481,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_fuzz_victim_1() {
+    fn test_fuzz_victim_1() {
         let pager = pager_of_new_database();
 
         let page = get_page(2);
@@ -14503,7 +14512,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_fuzz_victim_2() {
+    fn test_fuzz_victim_2() {
         let pager = pager_of_new_database();
 
         let page = get_page(2);
@@ -14543,7 +14552,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_fuzz_victim_3() {
+    fn test_fuzz_victim_3() {
         let pager = pager_of_new_database();
 
         let page = get_page(2);
@@ -14597,7 +14606,7 @@ mod tests {
     }
 
     #[test]
-    pub fn btree_insert_sequential() {
+    fn btree_insert_sequential() {
         let (pager, root_page) = empty_btree();
         let mut keys = Vec::new();
         let num_columns = 5;
@@ -14642,7 +14651,7 @@ mod tests {
     /// the b-tree again. OpenRead uses an open cursor again, and a read before the next seek
     /// must not see what the cursor kept from its last run.
     #[test]
-    pub fn clear_position_forgets_the_row_and_the_count() {
+    fn clear_position_forgets_the_row_and_the_count() {
         let (pager, root_page) = empty_btree();
         let num_columns = 1;
         let insert = |rowid: i64| {
@@ -14700,7 +14709,7 @@ mod tests {
     /// `UPDATE t SET c = (SELECT t3.c FROM t t2 LEFT JOIN t t3 ON t3.a = t2.b WHERE t2.a = t.a)`
     /// when `t2.b` is NULL.
     #[test]
-    pub fn clear_position_forgets_a_saved_position() {
+    fn clear_position_forgets_a_saved_position() {
         let (pager, root_page) = empty_btree();
         let num_columns = 1;
         let mut writer = BTreeCursor::new_table(pager.clone(), root_page, num_columns);
@@ -14751,7 +14760,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_big_payload_compute_free() {
+    fn test_big_payload_compute_free() {
         let pager = pager_of_new_database();
 
         let page = get_page(2);
@@ -15315,7 +15324,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_delete_balancing() {
+    fn test_delete_balancing() {
         // What does this test do:
         // 1. Insert 10,000 rows of ~15 byte payload each. This creates
         //    nearly 40 pages (10,000 * 15 / 4096) and 240 rows per page.
@@ -15392,7 +15401,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_overflow_cells() {
+    fn test_overflow_cells() {
         let iterations = 10_usize;
         let mut huge_texts = Vec::new();
         for i in 0..iterations {
@@ -15453,7 +15462,7 @@ mod tests {
     /// buffer pool can hold the bytes of an earlier page. The overflow pages of
     /// a cell get the payload and zeros, and no byte of the earlier page.
     #[test]
-    pub fn test_overflow_pages_hold_no_bytes_of_an_earlier_page() {
+    fn test_overflow_pages_hold_no_bytes_of_an_earlier_page() {
         let (pager, root_page) = empty_btree();
         // Put bytes that are not zero into the free page buffers of the pool, as
         // a page that used a buffer before does.
@@ -15493,7 +15502,7 @@ mod tests {
     /// pages of a cell get the payload and zeros, and no byte of the earlier
     /// page.
     #[test]
-    pub fn test_overflow_pages_from_the_freelist_hold_no_bytes_of_an_earlier_page() {
+    fn test_overflow_pages_from_the_freelist_hold_no_bytes_of_an_earlier_page() {
         let (pager, root_page) = empty_btree();
         let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
         // This payload fills two overflow pages and a part of a third one. The

@@ -61,7 +61,7 @@ struct DirectMaterializedSubquery {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MaterializedFromClauseSubqueryStorage {
+pub(super) enum MaterializedFromClauseSubqueryStorage {
     TableBacked,
     DirectIndex,
 }
@@ -72,7 +72,7 @@ enum FromClauseSubqueryExecutionMode {
     DirectMaterializedIndex(DirectMaterializedSubquery),
 }
 
-pub(crate) fn materialized_from_clause_subquery_storage(
+pub(super) fn materialized_from_clause_subquery_storage(
     subquery: &crate::schema::FromClauseSubquery,
 ) -> Option<MaterializedFromClauseSubqueryStorage> {
     match subquery.plan.select_query_destination() {
@@ -158,7 +158,7 @@ fn count_shared_cte_references_in_plan(counts: &mut HashMap<usize, usize>, plan:
 
 /// Mark CTE references that must be materialized once and shared across
 /// multiple reads of the same query tree.
-pub(crate) fn mark_shared_cte_materialization_requirements(
+pub(super) fn mark_shared_cte_materialization_requirements(
     table_references: &mut TableReferences,
     non_from_clause_subqueries: &mut [NonFromClauseSubquery],
 ) {
@@ -311,7 +311,7 @@ pub(super) fn plan_select_arm(
 /// read them, and moves them from `bound` to `planned`. Each
 /// [ast::Expr::SubqueryResult] gets the registers or the cursor of its
 /// subquery.
-pub(crate) fn plan_bound_subqueries<'e>(
+fn plan_bound_subqueries<'e>(
     program: &mut ProgramBuilder,
     exprs: impl Iterator<Item = &'e mut ast::Expr>,
     bound: &mut Vec<NonFromClauseSubquery>,
@@ -547,7 +547,7 @@ pub(super) fn plan_bound_query(
 /// windows of a SELECT is one of these (see
 /// [crate::translate::window::plan_windows]), so it is planned before the
 /// query that reads it.
-pub(crate) fn plan_from_clause_subqueries(
+pub(super) fn plan_from_clause_subqueries(
     program: &mut ProgramBuilder,
     table_references: &mut TableReferences,
     resolver: &Resolver,
@@ -1024,7 +1024,7 @@ fn returning_exprs(returning: &mut [ast::ResultColumn]) -> impl Iterator<Item = 
 /// query references. Trigger NEW/OLD references should already be rewritten
 /// to Expr::Register. `root` is the scope that the expression starts from.
 #[turso_macros::trace_stack]
-pub fn plan_subqueries_in_expr_without_from_clause(
+pub(super) fn plan_subqueries_in_expr_without_from_clause(
     program: &mut ProgramBuilder,
     non_from_clause_subqueries: &mut Vec<NonFromClauseSubquery>,
     expr: &mut ast::Expr,
@@ -1395,7 +1395,7 @@ fn choose_from_clause_subquery_execution_mode(
 
 /// Emit the subqueries contained in the FROM clause.
 /// This is done first so the results can be read in the main query loop.
-pub fn emit_from_clause_subqueries(
+pub(super) fn emit_from_clause_subqueries(
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx,
     tables: &mut TableReferences,
@@ -2034,7 +2034,7 @@ fn allocate_cursors_read_by_lateral_subquery(
 ///
 /// Since a subquery has its own Plan, it can contain nested subqueries,
 /// which can contain even more nested subqueries, etc.
-pub fn emit_from_clause_subquery(
+fn emit_from_clause_subquery(
     program: &mut ProgramBuilder,
     plan: &mut Plan,
     t_ctx: &mut TranslateCtx,
@@ -2331,7 +2331,7 @@ fn fork_resolver_boxed<'a>(resolver: &Resolver<'a>) -> Box<Resolver<'a>> {
 ///
 /// A correlated subquery is emitted as a subroutine, which is returned so
 /// that a `Gosub` can run the subquery again.
-pub fn emit_non_from_clause_subquery(
+pub(super) fn emit_non_from_clause_subquery(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     plan: Plan,
@@ -2574,7 +2574,7 @@ fn emit_converted_in_subquery(
     Ok(())
 }
 
-pub fn emit_non_from_clause_subqueries_for_phase(
+pub(super) fn emit_non_from_clause_subqueries_for_phase(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     subqueries: &mut [NonFromClauseSubquery],
@@ -2626,7 +2626,7 @@ pub fn emit_non_from_clause_subqueries_for_phase(
     Ok(())
 }
 
-pub fn emit_non_from_clause_subqueries_for_eval_at(
+pub(super) fn emit_non_from_clause_subqueries_for_eval_at(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     subqueries: &mut [NonFromClauseSubquery],
@@ -2649,7 +2649,7 @@ pub fn emit_non_from_clause_subqueries_for_eval_at(
     )
 }
 
-pub(crate) fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Result<()> {
+pub(super) fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Result<()> {
     let has_grouped_output = plan
         .group_by
         .as_ref()
@@ -2809,7 +2809,7 @@ pub(crate) fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Resul
 
 /// The columns of `plan`'s own tables that are read by its subqueries that run
 /// in `phase`.
-pub(crate) fn columns_read_by_subqueries(
+pub(super) fn columns_read_by_subqueries(
     plan: &SelectPlan,
     phase: SubqueryEvalPhase,
 ) -> Vec<ast::Expr> {

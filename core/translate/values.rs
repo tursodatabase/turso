@@ -8,8 +8,9 @@ use crate::vdbe::builder::ProgramBuilder;
 use crate::vdbe::insn::{to_u32, IdxInsertFlags, InsertFlags, Insn};
 use crate::vdbe::BranchOffset;
 use crate::Result;
+use compact_str::CompactString;
 
-pub fn emit_values(
+pub(super) fn emit_values(
     program: &mut ProgramBuilder,
     plan: &SelectPlan,
     t_ctx: &mut TranslateCtx,
@@ -315,8 +316,10 @@ fn emit_values_to_index(
             start_reg: to_u32(record_start),
             count: to_u32(record_count),
             dest_reg: to_u32(record_reg),
-            index_name: Some(index.name.as_str().to_string()),
-            affinity_str: affinity_str.as_ref().map(|s| (**s).clone()),
+            index_name: Some(index.name.as_str().into()),
+            affinity_str: affinity_str
+                .as_ref()
+                .map(|s| CompactString::from(s.as_str())),
         });
         program.emit_insn(Insn::IdxInsert {
             cursor_id: *cursor_id,
@@ -347,7 +350,7 @@ fn emit_values_to_table(
         start_reg: to_u32(start_reg),
         count: to_u32(row_len),
         dest_reg: to_u32(record_reg),
-        index_name: Some(table.name.key()),
+        index_name: Some(table.name.compact_key()),
         affinity_str: None,
     });
     program.emit_insn(Insn::NewRowid {
@@ -360,6 +363,6 @@ fn emit_values_to_table(
         key_reg: rowid_reg,
         record_reg,
         flag: InsertFlags::new().is_ephemeral_table_insert(),
-        table_name: table.name.key(),
+        table_name: table.name.compact_key(),
     });
 }

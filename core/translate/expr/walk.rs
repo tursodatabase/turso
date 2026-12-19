@@ -268,7 +268,7 @@ fn unresolved_children_mut<'a>(
 /// Walks a mutable expression with each sub-expression before the expression
 /// that holds it, so that `func` sees its children after it changed them.
 #[turso_macros::trace_stack]
-pub fn walk_expr_mut_post<F>(expr: &mut ast::Expr, func: &mut F) -> Result<()>
+fn walk_expr_mut_post<F>(expr: &mut ast::Expr, func: &mut F) -> Result<()>
 where
     F: FnMut(&mut ast::Expr) -> Result<()>,
 {
@@ -278,7 +278,7 @@ where
 
 /// Calls `visit` on each direct sub-expression of `expr`, in the order that
 /// [walk_expr_mut] visits them.
-pub(crate) fn for_each_child_mut(
+pub(super) fn for_each_child_mut(
     expr: &mut ast::Expr,
     visit: &mut dyn FnMut(&mut ast::Expr) -> Result<()>,
 ) -> Result<()> {

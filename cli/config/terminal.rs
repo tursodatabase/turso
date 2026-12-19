@@ -110,7 +110,7 @@ impl TerminalDetector {
     /// Detect the terminal background theme once per process; each detection
     /// round-trips a query through the terminal with a timeout, so repeated
     /// calls would visibly stall the CLI.
-    pub fn detect_theme() -> TerminalTheme {
+    pub(super) fn detect_theme() -> TerminalTheme {
         static THEME: std::sync::OnceLock<TerminalTheme> = std::sync::OnceLock::new();
         *THEME.get_or_init(Self::detect_theme_uncached)
     }

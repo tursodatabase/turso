@@ -135,7 +135,7 @@ fn contiguous_operands(program: &mut ProgramBuilder, lhs: usize, rhs: usize) -> 
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(super) fn emit_binary_expr_scalar(
+fn emit_binary_expr_scalar(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
     e1: &ast::Expr,
@@ -211,7 +211,7 @@ pub(super) fn emit_binary_expr_scalar(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(super) fn emit_binary_expr_row_valued(
+fn emit_binary_expr_row_valued(
     program: &mut ProgramBuilder,
     op: &ast::Operator,
     lhs_start: usize,
@@ -410,7 +410,7 @@ pub(super) fn emit_binary_expr_row_valued(
     Ok(())
 }
 
-pub(super) fn invert_boolean_register(program: &mut ProgramBuilder, target_register: usize) {
+fn invert_boolean_register(program: &mut ProgramBuilder, target_register: usize) {
     program.emit_insn(Insn::Not {
         reg: target_register,
         dest: target_register,
@@ -550,7 +550,7 @@ fn row_value_len(expr: &Expr) -> Result<usize> {
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(super) fn emit_binary_insn(
+fn emit_binary_insn(
     program: &mut ProgramBuilder,
     op: &ast::Operator,
     lhs: usize,
@@ -741,7 +741,7 @@ pub(super) fn emit_binary_insn(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(super) fn emit_binary_condition_insn(
+fn emit_binary_condition_insn(
     program: &mut ProgramBuilder,
     op: &ast::Operator,
     lhs: usize,

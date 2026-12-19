@@ -137,7 +137,7 @@ pub(crate) fn add_aggregate(
 /// SQLite's sqlite3WindowLink. `windows` is `None` in a clause that cannot
 /// call a window function (SQLite's NC_AllowWin is not set). Does nothing
 /// when `expr` is not a call of a known window or aggregate function.
-pub(crate) fn link_window_function(
+pub(super) fn link_window_function(
     windows: Option<&mut Vec<Window>>,
     named_windows: &mut [crate::translate::plan::NamedWindowDef],
     resolver: &Resolver,
@@ -751,7 +751,10 @@ pub(super) fn bind_join_conditions(
     Ok(())
 }
 
-pub fn rewrite_between_exprs(expr: &mut Expr, resolver: Option<&Resolver<'_>>) -> Result<()> {
+pub(super) fn rewrite_between_exprs(
+    expr: &mut Expr,
+    resolver: Option<&Resolver<'_>>,
+) -> Result<()> {
     walk_expr_mut(expr, &mut |e: &mut Expr| -> Result<WalkControl> {
         if let Expr::Between {
             lhs,
@@ -840,7 +843,7 @@ fn is_literal_between_bound(expr: &Expr) -> bool {
   For expressions not referencing any tables (e.g. constants), this is before the main loop is
   opened, because they do not need any table data.
 */
-pub fn determine_where_to_eval_term(
+pub(super) fn determine_where_to_eval_term(
     term: &WhereTerm,
     join_order: &[JoinOrderMember],
     subqueries: &[NonFromClauseSubquery],
@@ -944,14 +947,14 @@ pub fn determine_where_to_eval_term(
 /// the [TableMask] refers to the index of the table in the original join order, not the internal ID.
 /// This is simply because we want to represent the tables as a contiguous set of bits, and the internal ID
 /// might not be contiguous after e.g. subquery unnesting or other transformations.
-pub type TableMask = BitSet;
+pub(super) type TableMask = BitSet;
 
 /// Returns a [TableMask] representing the tables referenced in the given expression.
 ///
 /// This includes outer references from subqueries, even if the subquery plan has
 /// already been consumed, by relying on the cached outer reference ids.
 /// Used in the optimizer for constraint analysis.
-pub fn table_mask_from_expr(
+pub(super) fn table_mask_from_expr(
     top_level_expr: &Expr,
     table_references: &TableReferences,
     subqueries: &[NonFromClauseSubquery],
@@ -1073,7 +1076,7 @@ fn for_each_outer_read_id(
     Ok(())
 }
 
-pub fn expr_reads_an_outer_query(
+pub(super) fn expr_reads_an_outer_query(
     top_level_expr: &Expr,
     table_references: &TableReferences,
     subqueries: &[NonFromClauseSubquery],
@@ -1122,7 +1125,7 @@ pub fn expr_reads_an_outer_query(
 /// When a referenced table is not found in `join_order`, we check if it's a hash-join
 /// build table and map the condition to the probe loop where its rows are produced.
 /// Subquery references are also respected, even after their plans are consumed.
-pub fn determine_where_to_eval_expr(
+fn determine_where_to_eval_expr(
     top_level_expr: &Expr,
     join_order: &[JoinOrderMember],
     subqueries: &[NonFromClauseSubquery],
@@ -1292,7 +1295,7 @@ fn vtab_predicate_table_id(expr: &Expr) -> Option<TableInternalId> {
 
 /// Splits `predicate` at its top-level ANDs and adds the parts to
 /// `out_predicates`. The parts are moved out of `predicate`, not copied.
-pub fn break_predicate_at_and_boundaries<T: From<Expr>>(
+pub(super) fn break_predicate_at_and_boundaries<T: From<Expr>>(
     predicate: Expr,
     out_predicates: &mut Vec<T>,
 ) {

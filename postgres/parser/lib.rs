@@ -346,7 +346,7 @@ pub fn quote_identifier(ident: &str) -> String {
 /// The name of a sequence, as its `parts` (`[name]` or `[schema, name]`),
 /// written so that `regclass` reads it back: each part is quoted where it
 /// needs quotes. A dot inside a part stays inside it.
-pub fn sequence_name_text(parts: &[&str]) -> String {
+fn sequence_name_text(parts: &[&str]) -> String {
     parts
         .iter()
         .map(|part| quote_identifier(part))
@@ -1213,7 +1213,7 @@ fn identity_constraint_end(sql: &str, location: usize) -> Result<usize, ParseErr
 
 /// The byte offset just past the name that starts at byte offset
 /// `location` of `sql`, with the schema that may be in front of it.
-fn qualified_name_end(sql: &str, location: usize) -> Result<usize, ParseError> {
+pub fn qualified_name_end(sql: &str, location: usize) -> Result<usize, ParseError> {
     use pg_query::protobuf::Token;
 
     let scan = pg_query::scan(sql).map_err(|e| ParseError::PgQuery(e.into()))?;

@@ -5,6 +5,7 @@
 //! SQLite parser.
 
 mod expanded_sql;
+mod trigger_body;
 mod typing;
 
 use std::sync::Arc;
@@ -16,8 +17,11 @@ use turso_core::dialect::{
     ForeignKeyOrder, JoinSide, Refusal, ResultAliases, ScalarFuncContext, SqliteCatalog,
     StoredTable, Visibility,
 };
-use turso_core::schema::{BTreeTable, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder};
+use turso_core::schema::{
+    BTreeTable, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder, Trigger,
+};
 use turso_core::security::{policy::RowPolicy, roles::RoleId};
+use turso_core::trigger_body::TriggerBodyBuilder;
 use turso_core::{
     Connection, Dialect, DialectChecks, Func, LimboError, NamespaceId, OpenOptions, Register,
     Result, ScalarFunc, Value,
@@ -25,6 +29,7 @@ use turso_core::{
 use turso_parser::parser::Parser;
 
 pub use expanded_sql::expanded_sql;
+pub use trigger_body::trigger_cmd_to_stmt;
 pub use turso_core::dialect::{SQLITE_VERSION, SQLITE_VERSION_NUMBER};
 pub use typing::type_of as sqlite_type_of;
 
@@ -47,6 +52,18 @@ impl Dialect for SqliteDialect {
         true
     }
 
+    fn compile_trigger_body(
+        &self,
+        trigger: &Trigger,
+        builder: &mut TriggerBodyBuilder<'_>,
+    ) -> Result<()> {
+        // A SQLite trigger runs its commands in their order.
+        for command in &trigger.commands {
+            let statement = trigger_cmd_to_stmt(command, builder);
+            builder.append_statement(statement)?;
+        }
+        Ok(())
+    }
     fn unchanged_child_key_check(&self) -> turso_core::dialect::UnchangedChildKeyCheck {
         turso_core::dialect::UnchangedChildKeyCheck::Always
     }

@@ -14,7 +14,7 @@ mod internal;
 
 use internal::*;
 
-pub fn register_extension(ext_api: &mut ExtensionApi) {
+pub(crate) fn register_extension(ext_api: &mut ExtensionApi) {
     use ReturnType::{Blob, Integer, Text};
     // time_get gives a REAL for the second and epoch fields and an INTEGER
     // for the others, so its type is not known before it runs.

@@ -70,7 +70,7 @@ struct CustomCollations {
 impl CollationSeq {
     pub const BINARY: Self = Self::Text(TextCollation::Binary);
     pub const NOCASE: Self = Self::Text(TextCollation::NoCase);
-    pub const RTRIM: Self = Self::Text(TextCollation::Rtrim);
+    pub(crate) const RTRIM: Self = Self::Text(TextCollation::Rtrim);
 
     pub fn new(collation: &str) -> crate::Result<Self> {
         TextCollation::new(collation).map(Self::Text)
@@ -86,7 +86,7 @@ impl CollationSeq {
     }
 
     #[inline]
-    pub const fn is_custom(&self) -> bool {
+    pub(crate) const fn is_custom(&self) -> bool {
         matches!(self, Self::Text(TextCollation::Custom(_)))
     }
 
@@ -94,7 +94,7 @@ impl CollationSeq {
     /// get the same hash. A custom collation is an arbitrary callback, so
     /// queries that compare with one must not use a hash table.
     #[inline]
-    pub const fn can_hash(&self) -> bool {
+    pub(crate) const fn can_hash(&self) -> bool {
         !self.is_custom() && !matches!(self, Self::Dialect(_))
     }
 
@@ -140,7 +140,7 @@ impl CollationSeq {
     /// Feeds `value` to `hasher` so that values that [Self::compare] calls
     /// equal hash the same. Integers hash like the equal REAL, so 10 and 10.0
     /// land in the same bucket.
-    pub fn hash_value(&self, value: ValueRef, hasher: &mut impl Hasher) {
+    pub(crate) fn hash_value(&self, value: ValueRef, hasher: &mut impl Hasher) {
         let collation = match self {
             Self::Type(ordering) => return ordering.hash(value, hasher),
             Self::Text(collation) => collation,
@@ -199,7 +199,7 @@ impl TextCollation {
         external
     }
 
-    pub const fn is_custom(self) -> bool {
+    pub(crate) const fn is_custom(self) -> bool {
         matches!(self, Self::Custom(_))
     }
 
@@ -432,7 +432,7 @@ impl LocaleCollationRegistry {
 ///    column; a column inside a function call, `||`, CASE or a subquery does
 ///    not. A column without a declared collation has BINARY.
 /// 3. Otherwise BINARY.
-pub fn comparison_collation(
+pub(super) fn comparison_collation(
     lhs: &Expr,
     rhs: &Expr,
     context: &ExprContext<'_, '_>,
@@ -443,7 +443,7 @@ pub fn comparison_collation(
 /// [comparison_collation] for `x IN (SELECT y ...)` and other comparisons
 /// whose operands belong to different queries, so each operand's columns are
 /// looked up in its own tables.
-pub fn comparison_collation_across_queries(
+fn comparison_collation_across_queries(
     lhs: &Expr,
     lhs_context: &ExprContext<'_, '_>,
     rhs: &Expr,
@@ -490,7 +490,7 @@ fn text_comparison_collation(
 /// [query_column_type] gives it, which in a compound SELECT comes from every
 /// SELECT, not only from `rhs`, the column of the rightmost SELECT. `rhs`
 /// gives the text collation, as in SQLite.
-pub fn in_subquery_collation(
+pub(super) fn in_subquery_collation(
     lhs: &Expr,
     lhs_tables: Option<&TableReferences>,
     query: &Plan,
@@ -521,7 +521,7 @@ pub fn in_subquery_collation(
 /// has a type with an order, every comparison uses that order, so
 /// `'10.0' IN (n)` agrees with `'10.0' = n`. Otherwise the text collation is
 /// the one of x alone, as in SQLite.
-pub fn in_list_collation(
+pub(super) fn in_list_collation(
     lhs: &Expr,
     rhs: &[Box<Expr>],
     context: &ExprContext<'_, '_>,
@@ -544,7 +544,7 @@ pub fn in_list_collation(
 /// The collation of one expression, BINARY when it has none. Sort, grouping,
 /// DISTINCT, compound select, window partition and index keys use it. An
 /// expression whose type has an order uses that order.
-pub fn expr_collation(expr: &Expr, context: &ExprContext<'_, '_>) -> Result<CollationSeq> {
+pub(super) fn expr_collation(expr: &Expr, context: &ExprContext<'_, '_>) -> Result<CollationSeq> {
     key_collation_for(expr, context, KeyRequirement::Equality)
 }
 
@@ -575,7 +575,7 @@ fn key_collation_for(
 /// it has none. A subquery or view column stores it apart from the order of
 /// its type (see `Column::text_collation`), so that `CAST(col AS text)` in the
 /// outer query, whose type has no order, compares with the text collation.
-pub(crate) fn expr_text_collation(
+pub(super) fn expr_text_collation(
     expr: &Expr,
     metadata: &impl ExprProperties,
     catalog: &CatalogContext<'_>,
@@ -591,7 +591,7 @@ pub(crate) fn expr_text_collation(
 /// column with the collation of the leftmost SELECT whose column has one.
 /// Each expression comes with the context its columns refer to. As in
 /// [comparison_collation], an expression whose type has an order decides.
-pub fn first_collation<'a, 'c, 's: 'c>(
+pub(crate) fn first_collation<'a, 'c, 's: 'c>(
     exprs: impl IntoIterator<Item = (&'a Expr, ExprContext<'c, 's>)> + Clone,
 ) -> Result<CollationSeq> {
     if let Some(collation) = engine_order_of_typed_keys(exprs.clone(), KeyRequirement::Equality)? {
@@ -611,7 +611,7 @@ pub fn first_collation<'a, 'c, 's: 'c>(
 /// compares in numeric order and keeps one of `10.00` and `10`. Otherwise the
 /// text collation of the leftmost SELECT whose column has one, as in SQLite's
 /// `multiSelectCollSeq`.
-pub fn compound_column_collation(
+pub(super) fn compound_column_collation(
     arms: &[&SelectPlan],
     column: usize,
     resolver: &Resolver,
@@ -630,7 +630,7 @@ pub fn compound_column_collation(
 /// Sets the types of a compound query's result columns. A typer casts each column to the
 /// common type of the SELECTs: `SELECT 1 UNION SELECT 1.5` is numeric. An untyped VALUES
 /// arm gets the engine types.
-pub fn cast_compound_columns(
+pub(super) fn cast_compound_columns(
     left: &mut [(SelectPlan, ast::CompoundOperator)],
     right_most: &mut SelectPlan,
     resolver: &Resolver,
@@ -782,7 +782,7 @@ pub(super) fn unify_values_columns(
 /// where `arms` are its SELECTs. The COLLATE applies to the column of every
 /// SELECT, so it is an error when any of them has a type that takes none, as
 /// in a comparison.
-pub fn compound_order_by_collation(
+pub(super) fn compound_order_by_collation(
     arms: &[&SelectPlan],
     column: usize,
     explicit_collation: TextCollation,
@@ -829,7 +829,7 @@ fn compound_result_column_exprs<'a, 's>(
 
 /// The text collation of the first expression that has one, BINARY when none
 /// has.
-pub(crate) fn first_text_collation<'a, 'c, 's: 'c>(
+fn first_text_collation<'a, 'c, 's: 'c>(
     exprs: impl IntoIterator<Item = (&'a Expr, ExprContext<'c, 's>)>,
 ) -> Result<TextCollation> {
     for (expr, context) in exprs {
@@ -987,7 +987,7 @@ pub(crate) fn key_collation(
 
 /// Fails when `operand`, the operand of a COLLATE operator, has a type that
 /// takes no COLLATE, such as `d COLLATE nocase` for a date d.
-pub(crate) fn check_collate_operand(operand: &Expr, context: &ExprContext<'_, '_>) -> Result<()> {
+pub(super) fn check_collate_operand(operand: &Expr, context: &ExprContext<'_, '_>) -> Result<()> {
     common_ordering_of([(operand, context)], true).map(|_| ())
 }
 
@@ -1137,7 +1137,7 @@ fn expr_collation_if_any(
 
 /// A column has its declared collation, BINARY when it declares none. A rowid
 /// alias (INTEGER PRIMARY KEY) is the rowid and has none, as in SQLite.
-pub(crate) fn column_collation(column: &crate::schema::Column) -> Option<TextCollation> {
+pub(super) fn column_collation(column: &crate::schema::Column) -> Option<TextCollation> {
     (!column.is_rowid_alias()).then(|| column.text_collation().unwrap_or(TextCollation::Binary))
 }
 
@@ -1770,7 +1770,7 @@ mod tests {
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
-            identifier: "foo".to_string(),
+            identifier: "foo".into(),
             has_alias: false,
             internal_id: TableInternalId::from(1),
             join_info: None,
@@ -1809,7 +1809,7 @@ mod tests {
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
-            identifier: "t1".to_string(),
+            identifier: "t1".into(),
             has_alias: false,
             internal_id: TableInternalId::from(1),
             join_info: None,
@@ -1850,7 +1850,7 @@ mod tests {
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
-            identifier: "t2".to_string(),
+            identifier: "t2".into(),
             has_alias: false,
             internal_id: TableInternalId::from(2),
             join_info: None,
@@ -1901,7 +1901,7 @@ mod tests {
             column_use_counts: Vec::new(),
             expression_index_usages: Vec::new(),
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
-            identifier: "bar".to_string(),
+            identifier: "bar".into(),
             has_alias: false,
             internal_id: TableInternalId::from(1),
             join_info: None,

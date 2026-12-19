@@ -52,13 +52,12 @@ use crate::{
             emit_non_from_clause_subquery, BoundReturning,
         },
         trigger_exec::{
-            fire_trigger, get_triggers_including_temp, has_triggers_including_temp, TriggerContext,
+            fire_triggers, has_triggers_including_temp, FiringEvent, FiringRow, FiringStatement,
         },
         upsert::{
             bind_do_update, emit_upsert, resolve_upsert_target, BoundDoUpdate, ResolvedUpsertTarget,
         },
     },
-    util::normalize_ident,
     vdbe::{
         affinity::Affinity,
         builder::{
@@ -72,6 +71,7 @@ use crate::{
     },
     Connection, LimboError, Result, VirtualTable,
 };
+use compact_str::CompactString;
 use gencol::compute_generated_columns;
 use std::borrow::Cow;
 use std::num::NonZeroUsize;
@@ -118,71 +118,71 @@ fn validate(
     }))
 }
 
-pub struct TempTableCtx {
+struct TempTableCtx {
     cursor_id: usize,
     loop_start_label: BranchOffset,
     loop_end_label: BranchOffset,
 }
 
 /// Labels for INSERT loop control flow
-pub struct InsertLoopLabels {
+pub(super) struct InsertLoopLabels {
     /// Beginning of the loop for multiple-row inserts
-    pub loop_start: BranchOffset,
+    loop_start: BranchOffset,
     /// Label to jump to when a row is done processing (either inserted or upserted)
-    pub row_done: BranchOffset,
+    pub(super) row_done: BranchOffset,
     /// Jump here at the complete end of the statement
-    pub stmt_epilogue: BranchOffset,
+    stmt_epilogue: BranchOffset,
     /// Jump here when the insert value SELECT source has been fully exhausted
-    pub select_exhausted: Option<BranchOffset>,
+    select_exhausted: Option<BranchOffset>,
 }
 
 /// Labels for rowid/key generation flow
-pub struct InsertKeyLabels {
+struct InsertKeyLabels {
     /// Label to jump to when a generated key is ready for uniqueness check
-    pub key_ready_for_check: BranchOffset,
+    key_ready_for_check: BranchOffset,
     /// Label to jump to when no key is provided and one must be generated
-    pub key_generation: BranchOffset,
+    key_generation: BranchOffset,
 }
 
 #[allow(dead_code)]
-pub struct InsertEmitCtx<'a> {
+pub(super) struct InsertEmitCtx<'a> {
     /// Parent table being inserted into
-    pub table: &'a Arc<BTreeTable>,
+    pub(super) table: &'a Arc<BTreeTable>,
 
     /// Each index of the table, with the cursor that writes it.
-    pub idx_cursors: Vec<(Arc<Index>, usize)>,
+    pub(super) idx_cursors: Vec<(Arc<Index>, usize)>,
 
     /// Context for if the insert values are materialized first
     /// into a temporary table
-    pub temp_table_ctx: Option<TempTableCtx>,
+    temp_table_ctx: Option<TempTableCtx>,
     /// on conflict, default to ABORT
-    pub on_conflict: ResolveType,
+    on_conflict: ResolveType,
     /// The original statement-level ON CONFLICT clause (None = no explicit clause)
     statement_on_conflict: Option<ResolveType>,
     /// The yield register, if a coroutine is used to yield multiple rows
-    pub yield_reg_opt: Option<usize>,
+    yield_reg_opt: Option<usize>,
     /// The register to hold the rowid of a conflicting row
-    pub conflict_rowid_reg: usize,
+    pub(super) conflict_rowid_reg: usize,
     /// The cursor id of the table being inserted into
-    pub cursor_id: usize,
+    pub(super) cursor_id: usize,
 
     /// Label to jump to on HALT
-    pub halt_label: BranchOffset,
+    halt_label: BranchOffset,
     /// Labels for loop control flow
-    pub loop_labels: InsertLoopLabels,
+    pub(super) loop_labels: InsertLoopLabels,
     /// Labels for key generation flow
-    pub key_labels: InsertKeyLabels,
+    key_labels: InsertKeyLabels,
 
     /// CDC table info
-    pub cdc_table: Option<(usize, Arc<BTreeTable>)>,
+    pub(super) cdc_table: Option<(usize, Arc<BTreeTable>)>,
     /// Autoincrement sequence table info
-    pub autoincrement_meta: Option<AutoincMeta>,
+    autoincrement_meta: Option<AutoincMeta>,
     /// The namespace of the table.
-    pub namespace: NamespaceRef,
+    pub(super) namespace: NamespaceRef,
     /// Ephemeral table for buffering RETURNING results.
     /// When present, RETURNING rows are buffered into an ephemeral table during the DML loop,
     /// then scanned back and yielded to the caller after all DML is complete.
-    pub returning_buffer: Option<ReturningBufferCtx>,
+    pub(super) returning_buffer: Option<ReturningBufferCtx>,
     /// Ephemeral table of the rowids this statement inserted or updated, used
     /// when a DO UPDATE must fail on such a row (see
     /// [crate::Dialect::upsert_rejects_row_written_by_same_statement]).
@@ -730,6 +730,18 @@ pub(super) fn compile_insert(
     let has_user_provided_rowid = btree_table.has_rowid && columns.rowid.is_supplied();
     let insertion = build_insertion(program, &table, &columns)?;
 
+    // The statements of the triggers take the conflict resolution of an
+    // enclosing UPSERT DO UPDATE, which forces ABORT, or else of the OR clause
+    // of this INSERT, as in SQLite. Without both, they keep their own.
+    let firing = FiringStatement {
+        table: &btree_table,
+        namespace,
+        event: FiringEvent::Insert,
+        conflict_override: program
+            .trigger_conflict_override
+            .or(ctx.statement_on_conflict),
+    };
+    let before_triggers = resolver.triggers().of(&firing, TriggerTime::Before)?;
     translate_rows_and_open_tables(
         program,
         resolver,
@@ -757,16 +769,7 @@ pub(super) fn compile_insert(
     //   3. NOT NULL, conversion to the column types, generated columns
     //   4. CHECK, uniqueness, foreign keys
     //   5. MakeRecord, Insert, AFTER triggers
-    let relevant_before_triggers = get_triggers_including_temp(
-        resolver,
-        namespace,
-        TriggerEvent::Insert,
-        TriggerTime::Before,
-        None,
-        &btree_table,
-        connection,
-    );
-    let has_before_triggers = !relevant_before_triggers.is_empty();
+    let has_before_triggers = !before_triggers.is_empty();
     if has_before_triggers {
         let new_key_reg =
             emit_new_rowid_for_before_triggers(program, &insertion, has_user_provided_rowid);
@@ -785,35 +788,9 @@ pub(super) fn compile_insert(
         let new_registers =
             emit_row_for_before_triggers(program, resolver, &insertion, &btree_table, new_key_reg)?;
         emit_generated_column_type_check(program, ctx.table, insertion.first_col_register())?;
-        // Determine the conflict resolution to propagate to triggers:
-        // 1. If there's already an override from UPSERT DO UPDATE context, use it (forces ABORT)
-        // 2. If the INSERT uses an explicit ON CONFLICT clause, propagate it to
-        //    trigger statements (per SQLite semantics, the outer statement's
-        //    conflict resolution overrides the trigger body's)
-        // 3. Otherwise, don't override (use statement's own conflict resolution)
-        let trigger_ctx = TriggerContext::new(
-            btree_table.clone(),
-            Some(new_registers),
-            None, // No OLD for INSERT
-        );
-        let trigger_ctx = match program
-            .trigger_conflict_override
-            .or(ctx.statement_on_conflict)
-        {
-            Some(override_conflict) => trigger_ctx.with_override_conflict(override_conflict),
-            None => trigger_ctx,
-        };
-        for trigger in relevant_before_triggers {
-            fire_trigger(
-                program,
-                resolver,
-                trigger,
-                &trigger_ctx,
-                connection,
-                namespace,
-                ctx.loop_labels.row_done,
-            )?;
-        }
+        // An INSERT has no OLD row. RAISE(IGNORE) skips the row.
+        let row = FiringRow::new(Some(new_registers), None, ctx.loop_labels.row_done);
+        fire_triggers(program, resolver, &firing, &before_triggers, &row)?;
     }
 
     // The inserted values are the user's values until ENCODE runs below.
@@ -1052,7 +1029,7 @@ pub(super) fn compile_insert(
     // One entry for each column mapping and one for the rowid. With the room
     // reserved, the map does not grow while it is filled.
     resolver
-        .register_columns
+        .register_columns_mut()
         .reserve(insertion.col_mappings.len() + 1);
     for cm in &insertion.col_mappings {
         let register_column = RegisterColumn::table_column(cm.column, ctx.table.is_strict);
@@ -1083,16 +1060,8 @@ pub(super) fn compile_insert(
 
     // The AFTER INSERT triggers fire after the row is written, but the foreign
     // key checks below need to know whether there are any.
-    let relevant_after_triggers = get_triggers_including_temp(
-        resolver,
-        namespace,
-        TriggerEvent::Insert,
-        TriggerTime::After,
-        None,
-        &btree_table,
-        connection,
-    );
-    let has_after_triggers = !relevant_after_triggers.is_empty();
+    let after_triggers = resolver.triggers().of(&firing, TriggerTime::After)?;
+    let has_after_triggers = !after_triggers.is_empty();
 
     if has_fks {
         // The FK checks run before any writes (IdxInsert / Insert), in the
@@ -1139,7 +1108,9 @@ pub(super) fn compile_insert(
 
     emit_commit_phase(program, resolver, &insertion, &ctx)?;
 
-    resolver.register_columns.clear();
+    // The rest of the INSERT uses an empty map. The AFTER triggers and the
+    // UPSERT fill maps of their own, and they take this map as the spare map.
+    resolver.release_register_columns();
 
     let mut insert_flags = InsertFlags::new().set_last_rowid();
 
@@ -1156,7 +1127,7 @@ pub(super) fn compile_insert(
         flag: insert_flags,
         // Runtime change attribution must use the resolved table identity,
         // not the SQL token spelling (`"t"`, `[t]`, aliases, case, ...).
-        table_name: btree_table.name.key(),
+        table_name: btree_table.name.compact_key(),
     });
     emit_remember_written_rowid(program, &ctx, insertion.key_register());
 
@@ -1207,31 +1178,12 @@ pub(super) fn compile_insert(
             .map(|(_, reg)| reg)
             .chain(std::iter::once(insertion.key_register()))
             .collect();
-        // Determine the conflict resolution to propagate to AFTER triggers (same logic as BEFORE)
-        let trigger_ctx_after =
-            TriggerContext::new(btree_table.clone(), Some(new_registers_after), None);
-        let trigger_ctx_after = match program
-            .trigger_conflict_override
-            .or(ctx.statement_on_conflict)
-        {
-            Some(override_conflict) => trigger_ctx_after.with_override_conflict(override_conflict),
-            None => trigger_ctx_after,
-        };
         // RAISE(IGNORE) in an AFTER trigger should only abort the trigger body,
         // not skip post-row work (FK counters, autoincrement, CDC).
         // Use a label that falls through to the next instruction after the trigger loop.
         let after_trigger_done = program.allocate_label();
-        for trigger in relevant_after_triggers {
-            fire_trigger(
-                program,
-                resolver,
-                trigger,
-                &trigger_ctx_after,
-                connection,
-                namespace,
-                after_trigger_done,
-            )?;
-        }
+        let row_after = FiringRow::new(Some(new_registers_after), None, after_trigger_done);
+        fire_triggers(program, resolver, &firing, &after_triggers, &row_after)?;
         program.preassign_label_to_next_insn(after_trigger_done);
     }
 
@@ -1378,7 +1330,7 @@ fn emit_row_for_before_triggers(
 
 /// Emits the RETURNING subqueries of an INSERT against the row whose column
 /// values start at `reg_columns_start` and whose rowid is in `rowid_reg`.
-pub(crate) fn emit_returning_subqueries(
+fn emit_returning_subqueries(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
     table_references: &TableReferences,
@@ -1427,7 +1379,7 @@ pub(crate) fn emit_returning_subqueries(
     result
 }
 
-pub(crate) fn emit_remember_written_rowid(
+pub(super) fn emit_remember_written_rowid(
     program: &mut ProgramBuilder,
     ctx: &InsertEmitCtx,
     rowid_reg: usize,
@@ -1452,7 +1404,7 @@ pub(crate) fn emit_remember_written_rowid(
         flag: InsertFlags::new()
             .require_seek()
             .is_ephemeral_table_insert(),
-        table_name: ctx.table.name.key(),
+        table_name: ctx.table.name.compact_key(),
     });
 }
 
@@ -1685,7 +1637,7 @@ fn emit_commit_phase(
             start_reg: to_u32(idx_start_reg),
             count: to_u32(num_cols + 1),
             dest_reg: to_u32(record_reg),
-            index_name: Some(index.name.as_str().to_string()),
+            index_name: Some(index.name.as_str().into()),
             affinity_str: None,
         });
         program.emit_insn(Insn::IdxInsert {
@@ -1819,7 +1771,7 @@ fn emit_rowid_generation(
         program.emit_insn(Insn::Halt {
             constraint_info: None,
             err_code: crate::error::SQLITE_FULL,
-            description: "database or disk is full".to_string(),
+            description: CompactString::const_new("database or disk is full"),
             on_error: crate::vdbe::insn::HaltAction::ABORT,
             description_reg: None,
         });
@@ -2098,7 +2050,7 @@ fn emit_notnulls(
                     program.emit_insn(Insn::Affinity {
                         start_reg: column_mapping.register,
                         count: NonZeroUsize::MIN,
-                        affinities: affinity.aff_mask().to_string(),
+                        affinities: std::iter::once(affinity.aff_mask()).collect(),
                     });
                 }
 
@@ -2164,7 +2116,7 @@ fn emit_notnulls(
                 target_reg: check_reg,
                 err_code: SQLITE_CONSTRAINT_NOTNULL,
                 description: {
-                    let mut description = String::with_capacity(
+                    let mut description = CompactString::with_capacity(
                         ctx.table.name.as_str().len() + column_mapping.column.name.len() + 2,
                     );
                     description.push_str(ctx.table.name.as_str());
@@ -2360,7 +2312,7 @@ struct BoundInsertValues {
 /// dialect's ARRAY sublink).
 /// This is used to detect when single-row VALUES should be routed through the
 /// multi-row path which has proper subquery handling.
-pub(crate) fn expr_contains_subquery(expr: &Expr) -> bool {
+pub(super) fn expr_contains_subquery(expr: &Expr) -> bool {
     let mut found_subquery = false;
     let _ = walk_expr(expr, &mut |e| {
         let is_array_sublink = matches!(
@@ -2752,7 +2704,7 @@ fn init_source_emission<'a>(
 }
 
 #[derive(Clone, Copy)]
-pub struct AutoincMeta {
+struct AutoincMeta {
     seq_cursor_id: usize,
     r_seq: usize,
     r_seq_rowid: usize,
@@ -2768,7 +2720,7 @@ pub struct AutoincMeta {
     trigger_inserts_into_table: bool,
 }
 
-pub static ROWID_COLUMN: std::sync::LazyLock<Column> = std::sync::LazyLock::new(|| {
+pub(super) static ROWID_COLUMN: std::sync::LazyLock<Column> = std::sync::LazyLock::new(|| {
     Column::new(
         "rowid".to_string(),
         String::new(), // type string
@@ -2785,7 +2737,7 @@ pub static ROWID_COLUMN: std::sync::LazyLock<Column> = std::sync::LazyLock::new(
 
 /// Represents how a table should be populated during an INSERT.
 #[derive(Debug)]
-pub struct Insertion<'a> {
+pub(super) struct Insertion<'a> {
     /// The integer key ("rowid") provided to the VDBE.
     key: InsertionKey<'a>,
     /// Whether a missing or NULL key gets a generated rowid.
@@ -2805,7 +2757,7 @@ pub struct Insertion<'a> {
 
 impl<'a> Insertion<'a> {
     /// Return the register that contains the rowid.
-    pub fn key_register(&self) -> usize {
+    pub(super) fn key_register(&self) -> usize {
         self.key.register()
     }
 
@@ -2828,12 +2780,12 @@ impl<'a> Insertion<'a> {
             .map(|mapping| (mapping.column, self.column_register(mapping)))
     }
 
-    pub fn first_col_register(&self) -> usize {
+    pub(super) fn first_col_register(&self) -> usize {
         self.base_reg
     }
 
     /// Return the register that contains the record built using the MakeRecord instruction.
-    pub fn record_register(&self) -> usize {
+    fn record_register(&self) -> usize {
         self.record_reg
     }
 
@@ -2842,7 +2794,7 @@ impl<'a> Insertion<'a> {
     }
 
     /// Returns the column mapping for a given column name.
-    pub fn get_col_mapping_by_name(
+    fn get_col_mapping_by_name(
         &self,
         rules: &dyn crate::schema::ident::IdentRules,
         name: &str,
@@ -2895,14 +2847,14 @@ impl InsertionKey<'_> {
 #[derive(Debug)]
 pub struct ColMapping<'a> {
     /// Column definition
-    pub column: &'a Column,
+    column: &'a Column,
     /// Index of the value to use from a tuple in the insert statement.
     /// This is needed because the values in the insert statement are not necessarily
     /// in the same order as the columns in the table, nor do they necessarily contain
     /// all of the columns in the table.
     /// If None, a NULL will be emitted for the column, unless it has a default value.
     /// The dialect decides whether a NULL rowid alias gets a generated key.
-    pub value_index: Option<usize>,
+    value_index: Option<usize>,
     type_default: Option<&'a Expr>,
     /// Register where the value will be stored for insertion into the table.
     pub register: usize,
@@ -3356,7 +3308,7 @@ fn emit_pk_uniqueness_check(
                     .unwrap_or_else(|| panic!("primary key column missing from insertion: {name}"));
                 col.column.affinity().aff_mask()
             })
-            .collect::<String>();
+            .collect::<CompactString>();
         for (i, (name, _)) in ctx.table.primary_key_columns.iter().enumerate() {
             let src_reg = insertion
                 .get_col_mapping_by_name(ctx.table.name.rules(), name)
@@ -3390,13 +3342,13 @@ fn emit_pk_uniqueness_check(
                 target_pc: ctx.loop_labels.row_done,
             });
         } else {
-            let raw_desc = ctx
-                .table
-                .primary_key_columns
-                .iter()
-                .map(|(name, _)| format!("{}.{}", ctx.table.name.as_str(), name))
-                .collect::<Vec<_>>()
-                .join(", ");
+            let raw_desc = qualified_column_names(
+                ctx.table.name.as_str(),
+                ctx.table
+                    .primary_key_columns
+                    .iter()
+                    .map(|(name, _)| name.as_str()),
+            );
             let mut constraint_info = ConstraintInfo::primary_key(
                 ctx.namespace.id,
                 ctx.table.name.as_str(),
@@ -3472,7 +3424,8 @@ fn emit_pk_uniqueness_check(
             });
             break 'emit_halt;
         }
-        let raw_desc = format!("{}.{}", ctx.table.name.as_str(), rowid_column_name);
+        let raw_desc =
+            compact_str::format_compact!("{}.{}", ctx.table.name.as_str(), rowid_column_name);
         program.emit_insn(Insn::Halt {
             constraint_info: Some(Box::new(ConstraintInfo::primary_key(
                 ctx.namespace.id,
@@ -3589,7 +3542,7 @@ fn emit_unique_index_check(
                 ctx.table.columns()[ic.pos_in_table].affinity().aff_mask()
             }
         })
-        .collect::<String>();
+        .collect::<CompactString>();
     program.emit_insn(Insn::Affinity {
         start_reg: idx_start_reg,
         count: NonZeroUsize::new(num_cols).expect("nonzero col count"),
@@ -3999,7 +3952,7 @@ fn bind_insert_returning(
     let mut table_references = TableReferences::new(
         vec![JoinedTable {
             table: table.clone(),
-            identifier: normalize_ident(resolver.schema().ident_rules(), table_name),
+            identifier: resolver.schema().ident_rules().key(table_name).into(),
             has_alias: false,
             internal_id: binder.table_reference_counter.next(),
             op: Operation::default_scan_for(table),
@@ -4032,7 +3985,7 @@ fn bind_insert_returning(
 /// inserted row: the subqueries of the RETURNING clause that read the row,
 /// then the result columns.
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn emit_insert_returning_row(
+pub(super) fn emit_insert_returning_row(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
     table_references: &TableReferences,
@@ -4153,7 +4106,7 @@ fn emit_insert_select_into_temp_table(
         flag: InsertFlags::new()
             .require_seek()
             .is_ephemeral_table_insert(),
-        table_name: "".to_string(),
+        table_name: CompactString::default(),
     });
     // loop back
     program.emit_insn(Insn::Goto {
@@ -4195,19 +4148,35 @@ fn insert_select_temp_table(table: &Table, columns: &[InsertTarget]) -> Result<A
 /// Build the UNIQUE constraint error description to match sqlite
 /// columns:     `t.c1` or `t.k, t.c1`
 /// expressions: `index 'i'`
-pub fn format_unique_violation_desc(table: &BTreeTable, index: &Index) -> String {
+pub(super) fn format_unique_violation_desc(table: &BTreeTable, index: &Index) -> CompactString {
     if index.columns.iter().any(|c| c.expression().is_some()) {
-        return format!("index '{}'", index.name.as_str());
+        return compact_str::format_compact!("index '{}'", index.name.as_str());
     }
-    index
-        .columns
-        .iter()
-        .map(|c| {
-            let column = &table.columns()[c.pos_in_table].name;
-            format!("{}.{column}", table.name.as_str())
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
+    qualified_column_names(
+        table.name.as_str(),
+        index
+            .columns
+            .iter()
+            .map(|c| table.columns()[c.pos_in_table].name.as_str()),
+    )
+}
+
+/// The `table.column` names of `columns`, separated by ", ", as the error
+/// text of a UNIQUE or PRIMARY KEY constraint gives them.
+fn qualified_column_names<'a>(
+    table_name: &str,
+    columns: impl Iterator<Item = &'a str>,
+) -> CompactString {
+    let mut names = CompactString::default();
+    for (i, column) in columns.enumerate() {
+        if i > 0 {
+            names.push_str(", ");
+        }
+        names.push_str(table_name);
+        names.push('.');
+        names.push_str(column);
+    }
+    names
 }
 
 fn emit_index_column_value_for_insert(
@@ -4247,7 +4216,10 @@ fn emit_index_column_value_for_insert(
 
 #[derive(Default)]
 struct ConstraintsToCheck {
-    constraints_to_check: Vec<(ResolvedUpsertTarget, Option<usize>)>,
+    /// The uniqueness checks, in the order that they run. One check is
+    /// inline, so that an insert with one check, for example an insert with
+    /// a rowid into a table without indexes, makes no allocation for them.
+    constraints_to_check: smallvec::SmallVec<[(ResolvedUpsertTarget, Option<usize>); 1]>,
     upsert_catch_all_position: Option<usize>,
 }
 
@@ -4285,9 +4257,8 @@ fn build_constraints_to_check(
     let indices: Vec<_> = resolver.with_schema(namespace.database_id, |s| {
         s.get_indices(namespace.id, table_name).cloned().collect()
     });
-    // The first push to a Vec makes room for 4 checks, also for the one
-    // check of the rowid of a table without indexes.
-    let mut constraints_to_check = Vec::with_capacity(usize::from(checks_rowid) + indices.len());
+    let mut constraints_to_check: smallvec::SmallVec<[_; 1]> =
+        smallvec::SmallVec::with_capacity(usize::from(checks_rowid) + indices.len());
     if checks_rowid {
         // Check uniqueness constraint for rowid if it was provided by user.
         // When the DB allocates it there are no need for separate uniqueness checks.
@@ -4401,7 +4372,7 @@ fn emit_update_sqlite_sequence(
         .columns()
         .iter()
         .map(|col| col.affinity().aff_mask())
-        .collect::<String>();
+        .collect::<CompactString>();
     program.emit_insn(Insn::MakeRecord {
         start_reg: to_u32(record_start_reg),
         count: to_u32(2),
@@ -4427,7 +4398,7 @@ fn emit_update_sqlite_sequence(
         key_reg: r_seq_rowid,
         record_reg,
         flag: autoincrement_bookkeeping_insert_flags(),
-        table_name: SQLITE_SEQUENCE_TABLE_NAME.to_string(),
+        table_name: SQLITE_SEQUENCE_TABLE_NAME.into(),
     });
     program.emit_insn(Insn::Goto {
         target_pc: end_update_label,
@@ -4440,7 +4411,7 @@ fn emit_update_sqlite_sequence(
         key_reg: r_seq_rowid,
         record_reg,
         flag: autoincrement_bookkeeping_insert_flags().require_seek(),
-        table_name: SQLITE_SEQUENCE_TABLE_NAME.to_string(),
+        table_name: SQLITE_SEQUENCE_TABLE_NAME.into(),
     });
 
     program.preassign_label_to_next_insn(end_update_label);
@@ -4453,7 +4424,7 @@ fn emit_update_sqlite_sequence(
 /// so neither OPFLAG_NCHANGE nor OPFLAG_LASTROWID), it changes neither
 /// changes(), total_changes() nor last_insert_rowid(). A user's INSERT into
 /// sqlite_sequence has none of these flags and counts as usual.
-pub(crate) fn autoincrement_bookkeeping_insert_flags() -> InsertFlags {
+pub(super) fn autoincrement_bookkeeping_insert_flags() -> InsertFlags {
     InsertFlags::new().skip_all_change_counts()
 }
 
@@ -4490,7 +4461,7 @@ fn emit_replace_delete_conflicting_row(
 /// Emits the child-side foreign key checks of one inserted row: the check of
 /// [emit_fk_child_new_key_check] for each foreign key of `child_tbl`.
 #[expect(clippy::too_many_arguments)]
-pub fn emit_fk_child_insert_checks(
+fn emit_fk_child_insert_checks(
     program: &mut ProgramBuilder,
     child_tbl: &BTreeTable,
     new_start_reg: usize,
@@ -4557,8 +4528,8 @@ fn build_parent_key_image_for_insert(
     }
 
     // Apply affinities of the parent columns (or integer for rowid)
-    let aff: String = if pref.parent_uses_rowid {
-        "i".to_string()
+    let aff: CompactString = if pref.parent_uses_rowid {
+        CompactString::const_new("i")
     } else {
         parent_cols
             .iter()
@@ -4568,7 +4539,7 @@ fn build_parent_key_image_for_insert(
                 })?;
                 Ok::<_, crate::LimboError>(col.affinity().aff_mask())
             })
-            .collect::<Result<String, _>>()?
+            .collect::<Result<CompactString, _>>()?
     };
     if let Some(count) = NonZeroUsize::new(ncols) {
         program.emit_insn(Insn::Affinity {
@@ -4590,7 +4561,7 @@ fn build_parent_key_image_for_insert(
 /// The scan runs before the row is inserted, as in SQLite, so a
 /// self-referencing row does not find itself as its own child. Whether it
 /// references itself was checked when its child key was checked.
-pub fn emit_parent_side_fk_decrement_on_insert(
+fn emit_parent_side_fk_decrement_on_insert(
     program: &mut ProgramBuilder,
     parent_table: &BTreeTable,
     insertion: &Insertion,

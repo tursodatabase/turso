@@ -155,7 +155,7 @@ impl SqlBackend for RustBackend {
 }
 
 /// A database instance backed by Turso Rust bindings
-pub struct RustDatabaseInstance {
+struct RustDatabaseInstance {
     /// The database handle (kept alive for the connection)
     _db: Database,
     /// The connection to execute queries on

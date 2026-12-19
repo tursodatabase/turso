@@ -959,6 +959,42 @@ expect {
 expect @tursopg error {
 }
 
+@setup test_assign
+@compat-gap "syntax:create-trigger"
+test update-trigger-sets-generated-column {
+    CREATE TABLE t (a int, g int GENERATED ALWAYS AS (a * 2) STORED);
+    INSERT INTO t (a) VALUES (5);
+    CREATE TRIGGER t_set_g BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('g', '1');
+    UPDATE t SET a = 6;
+    SELECT a, g FROM t;
+}
+expect {
+    6|12
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+# A column can become generated after CREATE TRIGGER. The trigger then
+# sets it, and the statement computes the column after its BEFORE triggers,
+# so the assignment has no effect, as in PostgreSQL.
+@setup test_assign
+@compat-gap "syntax:create-trigger"
+test trigger-sets-column-that-became-generated {
+    CREATE TABLE t (a int, b int);
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.a * 10');
+    ALTER TABLE t DROP COLUMN b;
+    ALTER TABLE t ADD COLUMN b int GENERATED ALWAYS AS (a * 2) STORED;
+    INSERT INTO t (a) VALUES (3);
+    SELECT a, b FROM t;
+}
+expect {
+    3|6
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
 # RENAME COLUMN of a column that the trigger does not name keeps the trigger.
 @setup test_assign
 @compat-gap "syntax:create-trigger"
@@ -1714,6 +1750,38 @@ test trigger-compares-a-column-with-a-role-keyword {
 expect {
     me
     other
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+# A foreign key action changes rows as the owner of the table, so row-level
+# security does not limit the BEFORE UPDATE trigger that its cascade fires.
+# The trigger counts the rows of ta_secret_2 that it can read: one row for
+# the UPDATE of ta_alice_2, whose policy shows one row, and two rows for the
+# cascade to the child row. The statement compiles the trigger for each of
+# the two roles.
+@setup test_assign
+@compat-gap "syntax:create-trigger"
+test fk-action-trigger-reads-without-row-security {
+    CREATE ROLE ta_alice_2;
+    CREATE TABLE ta_secret_2 (v int);
+    INSERT INTO ta_secret_2 VALUES (1), (2);
+    ALTER TABLE ta_secret_2 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY one ON ta_secret_2 FOR SELECT USING (v = 1);
+    CREATE TABLE ta_tree_2 (id int PRIMARY KEY, parent int REFERENCES ta_tree_2 (id) ON UPDATE CASCADE, b int);
+    INSERT INTO ta_tree_2 VALUES (1, NULL, 0), (2, 1, 0);
+    CREATE TRIGGER ta_tree_2_count BEFORE UPDATE ON ta_tree_2 FOR EACH ROW
+        EXECUTE FUNCTION test_assign('b', '(SELECT count(*) FROM ta_secret_2)');
+    GRANT ALL ON ta_secret_2, ta_tree_2 TO ta_alice_2;
+    SET ROLE ta_alice_2;
+    UPDATE ta_tree_2 SET id = 11 WHERE id = 1;
+    RESET ROLE;
+    SELECT id, b FROM ta_tree_2 ORDER BY id;
+}
+expect {
+    2|2
+    11|1
 }
 @sqlstate 0A000
 expect @tursopg error {

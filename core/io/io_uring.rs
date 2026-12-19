@@ -687,7 +687,7 @@ fn wake_user_data(key: u64) {
     .wake_progress();
 }
 
-pub struct UringFile {
+struct UringFile {
     ring: Arc<io_uring::IoUring>,
     state: Arc<Mutex<RingState>>,
     caps: Arc<UringCapabilities>,

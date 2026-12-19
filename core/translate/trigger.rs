@@ -87,7 +87,7 @@ pub(crate) fn create_trigger_to_sql(
 
 /// Translate CREATE TRIGGER statement
 #[expect(clippy::too_many_arguments)]
-pub fn translate_create_trigger(
+pub(super) fn translate_create_trigger(
     trigger_name: QualifiedName,
     resolver: &Resolver,
     temporary: bool,
@@ -246,7 +246,6 @@ pub fn translate_create_trigger(
     if table.virtual_table().is_some() {
         bail_parse_error!("cannot create triggers on virtual tables");
     }
-
     let opts = ProgramBuilderOpts::new(1, 30, 1);
     program.extend(&opts);
 
@@ -588,7 +587,7 @@ fn check_select_table_ref(
 }
 
 /// Translate DROP TRIGGER statement
-pub fn translate_drop_trigger(
+pub(super) fn translate_drop_trigger(
     resolver: &Resolver,
     trigger_name: &ast::QualifiedName,
     if_exists: bool,

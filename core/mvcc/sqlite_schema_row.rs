@@ -5,24 +5,24 @@ use crate::types::{
 };
 use crate::{LimboError, Numeric, Result};
 
-pub(crate) const SQLITE_SCHEMA_COLUMN_COUNT: usize = 5;
+pub(super) const SQLITE_SCHEMA_COLUMN_COUNT: usize = 5;
 
 /// The columns of one `sqlite_schema` record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SqliteSchemaRow<'a> {
     /// "table", "index", "view", "trigger", ...
-    pub(crate) row_type: &'a str,
+    pub(super) row_type: &'a str,
     pub(crate) name: &'a str,
-    pub(crate) table_name: &'a str,
+    pub(super) table_name: &'a str,
     /// Zero for an object without a B-tree. Negative for a table or index
     /// that no checkpoint has written yet; the value is then its MVCC table id.
-    pub(crate) root_page: i64,
+    pub(super) root_page: i64,
     /// `None` when the column is NULL, as it is for an automatic index.
-    pub(crate) sql: Option<&'a str>,
+    pub(super) sql: Option<&'a str>,
 }
 
 impl<'a> SqliteSchemaRow<'a> {
-    pub(crate) fn from_record_bytes(record: &'a [u8]) -> Result<Self> {
+    pub(super) fn from_record_bytes(record: &'a [u8]) -> Result<Self> {
         let column_count = ImmutableRecordRef::from_bin_record(record).column_count();
         if column_count < SQLITE_SCHEMA_COLUMN_COUNT {
             return Err(LimboError::Corrupt(format!(
@@ -63,11 +63,11 @@ impl<'a> SqliteSchemaRow<'a> {
     }
 
     /// This row with `root_page` as its rootpage.
-    pub(crate) fn with_root_page(self, root_page: i64) -> Self {
+    pub(super) fn with_root_page(self, root_page: i64) -> Self {
         Self { root_page, ..self }
     }
 
-    pub(crate) fn to_record(self) -> Result<ImmutableRecord> {
+    pub(super) fn to_record(self) -> Result<ImmutableRecord> {
         let text = |value: &'a str| ValueRef::Text(TextRef::new(value, TextSubtype::Text));
         let columns = [
             text(self.row_type),

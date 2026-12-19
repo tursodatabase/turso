@@ -416,6 +416,64 @@ expect @tursopg error {
     a type name with more than two modifiers is not supported: "numeric\(1, 2, 3\)"
 }
 
+test pg-type-prints-every-generated-type {
+    SELECT count(*) FROM pg_type
+    WHERE format_type(oid, NULL) = '???' OR oid::regtype::text = oid::text;
+}
+expect {
+    0
+}
+
+test pg-type-prints-rows-without-an-input-implementation {
+    SELECT typname, oid::regtype, format_type(oid, NULL)
+    FROM pg_type WHERE typname IN ('_xml', 'pg_class', 'tid', 'xml')
+    ORDER BY typname;
+}
+expect {
+    _xml|xml[]|xml[]
+    pg_class|pg_class|pg_class
+    tid|tid|tid
+    xml|xml|xml
+}
+
+test pg-type-searches-arrays-and-scalar-types-in-schema-order {
+    CREATE SCHEMA a;
+    CREATE SCHEMA b;
+    CREATE TYPE b.x AS ENUM ('eb');
+    CREATE TYPE a._x AS ENUM ('ea');
+    SET search_path = b, a;
+    SELECT '_x'::regtype, '_x'::regtype::oid = 'b.x[]'::regtype::oid,
+           'a._x'::regtype;
+    CREATE TABLE t (c _x);
+    SELECT atttypid::regtype FROM pg_attribute WHERE attrelid = 't'::regclass AND attname = 'c';
+    INSERT INTO t VALUES ('{eb}');
+    SELECT c FROM t;
+}
+expect {
+    x[]|t|a._x
+    x[]
+    {eb}
+}
+
+@compat-gap "syntax:search-path"
+test pg-type-qualifies-hidden-catalog-names {
+    CREATE SCHEMA s;
+    CREATE TYPE s.xml AS ENUM ('only');
+    SET search_path = s, pg_catalog;
+    SELECT oid::regtype, format_type(oid, NULL)
+    FROM pg_type WHERE oid IN (142, 143) ORDER BY oid;
+    SELECT 'pg_catalog.xml'::regtype, 'xml'::regtype, 'information_schema.cardinal_number'::regtype;
+}
+expect {
+    pg_catalog.xml|pg_catalog.xml
+    pg_catalog.xml[]|pg_catalog.xml[]
+    pg_catalog.xml|xml|information_schema.cardinal_number
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a search_path that names pg_catalog after another schema is not supported
+}
+
 # The constant of a regtype DEFAULT is read when the table is created, and
 # it can name a type of a user.
 test regtype-default-names-a-type-of-a-user {

@@ -1,0 +1,378 @@
+//! The builder that writes the body of a trigger.
+//!
+//! Core runs each trigger that fires as a subprogram of the statement that
+//! fires it. The subprogram reads the columns of the NEW and OLD rows that it
+//! needs as parameters. [TriggerBodyBuilder] writes the body of this subprogram. Its
+//! public operations write the commands of the trigger into the body. Core
+//! starts and ends the body, and keeps everything around it: the selection of
+//! the triggers that fire, their order, the WHEN condition and the call.
+//!
+//! Each operation of [TriggerBodyBuilder] adds code to the body. Its name and
+//! its comment say what the code does, not which statement of a trigger
+//! language uses it. An operation comes only with the change that needs it.
+
+use std::num::NonZero;
+
+use crate::alloc::{DynBox, StatementAllocationSite};
+use crate::ast::{self, Expr};
+use crate::namespace::NamespaceRef;
+use crate::schema::{BTreeTable, Column};
+use crate::sync::Arc;
+use crate::translate::collate::column_collation;
+use crate::translate::emitter::Resolver;
+use crate::translate::expr::BindScope;
+use crate::translate::subprogram::{build_subprogram, BuiltSubprogram};
+use crate::translate::{new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts};
+use crate::util::visit_stmt_mut;
+use crate::vdbe::insn::Insn;
+use crate::{bail_parse_error, Connection, QueryMode, Result};
+
+use super::{resolve_row_reference, BodyKey, BodySettings, TriggerRow};
+
+/// Writes the body of one trigger into a subprogram. The dialect of the
+/// trigger writes its commands with it (see
+/// [crate::Dialect::compile_trigger_body]). Each `append_` call adds code
+/// after the code that is already there, so the order of the calls is the
+/// order in which the body runs.
+pub struct TriggerBodyBuilder<'a> {
+    /// The program of the body.
+    program: DynBox<ProgramBuilder>,
+    /// Compiles the statements of the body: a fork of the resolver of the
+    /// statement that fires the trigger, which finds the tables of the body
+    /// in the database of the trigger.
+    resolver: Resolver<'a>,
+    connection: &'a Arc<Connection>,
+    /// The table of the trigger.
+    table: &'a Arc<BTreeTable>,
+    inputs: BodyInputs,
+    conflict_override: Option<ast::ResolveType>,
+    database: Option<ast::Name>,
+    /// Whether code of the body can raise an error that undoes the firing
+    /// statement (ABORT). The analysis of an INSERT, UPDATE or DELETE sets the
+    /// flag of the program in place of adding to it, so each operation sets
+    /// the flag of the program before its code, and adds the flag after its
+    /// code to this one.
+    may_abort: bool,
+}
+
+impl<'a> TriggerBodyBuilder<'a> {
+    /// Starts the body of `key`, the trigger on `table` that a statement
+    /// fires, with the `settings` of the program of the statement. `depth`
+    /// is the nesting level of the body.
+    ///
+    /// This function is not inlined, so that the forked [Resolver] and the
+    /// other values that it makes are not in the frame of its caller while the
+    /// body compiles. The compilation of nested triggers recurses through that
+    /// frame (see [translate_inner]).
+    #[inline(never)]
+    pub(super) fn new(
+        resolver: &Resolver<'a>,
+        settings: &'a BodySettings,
+        key: &'a BodyKey,
+        table: &'a Arc<BTreeTable>,
+        depth: usize,
+    ) -> Result<Box<Self>> {
+        let trigger = &key.trigger;
+        let namespace = key.namespace;
+        // A statement of a trigger in an attached database writes an
+        // unqualified table of that database. A trigger in the main or the
+        // temp database keeps the name unqualified, so that the name finds a
+        // table by the rules of SQLite: first in temp, then in main.
+        //
+        // FIXME(pg-search-path): this qualifier and the resolver of the body
+        // below find a table without a qualifier by the rules of SQLite, for
+        // each dialect. PostgreSQL finds such a table by the search path when
+        // the trigger runs: a trigger on s.t whose function writes `log`
+        // writes public.log with the default search path. A method of the
+        // Dialect trait will decide this. Also, `namespace` is the database
+        // of the table and not of the trigger, so a TEMP trigger on a table
+        // of an attached database qualifies its targets with that database,
+        // where SQLite finds them in temp, then main, then the attached
+        // databases.
+        let database = if namespace == NamespaceRef::root_of(crate::MAIN_DB_ID)
+            || namespace == NamespaceRef::root_of(crate::TEMP_DB_ID)
+        {
+            None
+        } else {
+            resolver.name_of_namespace(namespace).map(ast::Name::exact)
+        };
+        // The body finds its tables in the database of the trigger. A temp
+        // trigger is in the temp database, whatever the database of its table.
+        let trigger_namespace = if trigger.temporary {
+            NamespaceRef::root_of(crate::TEMP_DB_ID)
+        } else {
+            namespace
+        };
+        // new_program_builder makes the large builder in its own stack frame,
+        // and not in the frame of this function.
+        let mut body_program = new_program_builder(
+            &settings.connection,
+            StatementAllocationSite::TriggerProgramBuilder,
+            || {
+                ProgramBuilder::new_for_trigger(
+                    QueryMode::Normal,
+                    settings.ident_rules,
+                    settings.capture_data_changes_info.clone(),
+                    ProgramBuilderOpts::new(1, 32, 2),
+                    trigger.clone(),
+                    settings.mvcc_enabled,
+                    depth,
+                )
+            },
+        )?;
+        // The triggers that the body fires take the same conflict resolution.
+        if let Some(conflict_override) = key.conflict_override {
+            body_program.set_trigger_conflict_override(conflict_override);
+        }
+        body_program.prologue();
+        Ok(Box::new(Self {
+            program: body_program,
+            resolver: resolver.fork_for_trigger_body(trigger_namespace, trigger.name.clone()),
+            connection: &settings.connection,
+            table,
+            inputs: BodyInputs::new(
+                table,
+                TriggerRow::New.exists_for(&trigger.event),
+                TriggerRow::Old.exists_for(&trigger.event),
+            ),
+            conflict_override: key.conflict_override,
+            database,
+            may_abort: false,
+        }))
+    }
+
+    /// Appends `statement`, compiled as core compiles it at the top level.
+    /// `NEW.c` and `OLD.c` in any part of it read the columns of the rows of
+    /// the trigger. Rows that it returns are discarded. After a statement that
+    /// changes rows, the body resets the count of changed rows, so that the
+    /// firing statement does not count them. Fails for a statement other than
+    /// INSERT, UPDATE, DELETE and SELECT.
+    pub fn append_statement(&mut self, mut statement: Box<ast::Stmt>) -> Result<()> {
+        let changes_rows = self.prepare_statement(&mut statement)?;
+        // The translation of an INSERT, UPDATE or DELETE sets the flag from
+        // its own analysis, or keeps this conservative value. A SELECT does
+        // not set it: it may abort only through the function calls and
+        // RAISE(ABORT) expressions that the program builder records itself.
+        let is_select = matches!(*statement, ast::Stmt::Select(_));
+        self.program.set_may_abort(!is_select);
+        translate_inner(
+            statement,
+            &mut self.resolver,
+            &mut self.program,
+            self.connection,
+            "trigger subprogram",
+            &BindScope::default(),
+        )?;
+        self.may_abort |= self.program.may_abort();
+        if changes_rows {
+            self.program.emit_insn(Insn::ResetCount);
+        }
+        Ok(())
+    }
+
+    /// Refuses a statement that a trigger body cannot run, and rewrites NEW
+    /// and OLD in `statement`. Returns whether the statement changes rows.
+    /// This function is not inlined, so that its values are not in the frame
+    /// of [Self::append_statement] while the statement compiles.
+    #[inline(never)]
+    fn prepare_statement(&mut self, statement: &mut ast::Stmt) -> Result<bool> {
+        // The grammar of SQLite allows only these statements in a trigger.
+        // A statement from other code can be of any kind, and most kinds
+        // cannot run inside the statement that fires the trigger: BEGIN
+        // starts a transaction, VACUUM fails while a read lock is held, and
+        // DROP TRIGGER drops the trigger that runs. A new kind of statement
+        // is refused until it is allowed here.
+        let changes_rows = match statement {
+            ast::Stmt::Insert { .. } | ast::Stmt::Update(_) | ast::Stmt::Delete { .. } => true,
+            ast::Stmt::Select(_) => false,
+            _ => bail_parse_error!(
+                "a trigger body can run only INSERT, UPDATE, DELETE and SELECT statements"
+            ),
+        };
+        visit_stmt_mut(statement, &mut self.row_references())?;
+        Ok(changes_rows)
+    }
+
+    /// The rewrite of NEW and OLD in a statement of the body, for
+    /// [visit_stmt_mut]: each expression that the walk visits, also in the
+    /// WITH and RETURNING clauses
+    /// and in subqueries, but not the conflict targets of an UPSERT. SQLite
+    /// resolves a conflict target against the table that the INSERT writes
+    /// before NEW and OLD, so `ON CONFLICT(new.x)` of an INSERT into a table
+    /// named "new" names the column x of that table.
+    ///
+    /// FIXME(pg-triggers): core decides here which names read NEW and OLD,
+    /// and rewrites them before the binder resolves the names of the
+    /// statement. So a table of the statement that is named new or old does
+    /// not come first: in `UPDATE new SET x = new.x + 1`, `new.x` reads the
+    /// NEW row, where SQLite reads the column x of the table named new. In
+    /// PostgreSQL, NEW and OLD of a PL/pgSQL trigger function are variables,
+    /// which the column reference hooks of the parser resolve
+    /// (plpgsql_pre_column_ref and plpgsql_post_column_ref in pl_comp.c). A
+    /// method of the binder that each dialect implements will decide this.
+    fn row_references(&mut self) -> impl FnMut(&mut ast::Expr) -> Result<()> + '_ {
+        let (inputs, table) = (&mut self.inputs, self.table);
+        move |expr| inputs.rewrite_row_reference(expr, table)
+    }
+
+    /// The conflict resolution that the statements of the body take in place
+    /// of their own, if any. An UPSERT that updates a row sets it.
+    pub fn conflict_override(&self) -> Option<ast::ResolveType> {
+        self.conflict_override
+    }
+
+    /// The attached database of the trigger, or None for a trigger in the
+    /// main or the temp database.
+    pub fn trigger_database(&self) -> Option<&ast::Name> {
+        self.database.as_ref()
+    }
+
+    /// Ends the body. This function is not inlined, so that its values are not
+    /// in the frame of its caller, through which the compilation of nested
+    /// triggers recurses (see [translate_inner]).
+    #[inline(never)]
+    pub(super) fn build(self: Box<Self>) -> Result<CompiledTriggerBody> {
+        let Self {
+            mut program,
+            resolver,
+            connection,
+            inputs,
+            may_abort,
+            ..
+        } = *self;
+        program.epilogue(resolver.schema());
+        // The flag of the program holds only the analysis of the last
+        // operation, so the body gives the flag of all its operations.
+        Ok(CompiledTriggerBody {
+            subprogram: build_subprogram(program, may_abort, connection, "trigger subprogram")?,
+            reads: RowReads(inputs.reads),
+        })
+    }
+}
+
+/// A compiled trigger body and the columns of NEW and OLD that it reads. Only
+/// [TriggerBodyBuilder::build] makes one.
+pub(super) struct CompiledTriggerBody {
+    subprogram: BuiltSubprogram,
+    /// The columns of NEW and OLD that the body reads: its inputs.
+    reads: RowReads,
+}
+
+impl CompiledTriggerBody {
+    pub(super) fn subprogram(&self) -> &BuiltSubprogram {
+        &self.subprogram
+    }
+
+    pub(super) fn reads(&self) -> &RowReads {
+        &self.reads
+    }
+}
+
+/// The columns of the NEW and OLD rows that a trigger body reads: its
+/// inputs. The body reads the first of them as parameter 1, the second as
+/// parameter 2, and so on.
+pub(super) struct RowReads(Vec<RowColumn>);
+
+impl RowReads {
+    pub(super) fn iter(&self) -> impl Iterator<Item = &RowColumn> {
+        self.0.iter()
+    }
+}
+
+/// A column of the NEW or OLD row of a trigger, or the rowid of the row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RowColumn {
+    pub(super) row: TriggerRow,
+    /// The index of the column in the table, or the number of columns of the
+    /// table for the rowid: the place of its register among the registers of
+    /// the row.
+    pub(super) slot: usize,
+}
+
+/// Gives a parameter to each column of NEW and OLD that the body reads, the
+/// first time the body reads it.
+struct BodyInputs {
+    /// For each slot of NEW (see [RowColumn::slot]), its parameter, or None
+    /// before the body reads it. None if the trigger has no NEW row.
+    new: Option<Vec<Option<NonZero<usize>>>>,
+    /// The same for OLD.
+    old: Option<Vec<Option<NonZero<usize>>>>,
+    /// The column that each parameter reads, in the order of the parameters.
+    reads: Vec<RowColumn>,
+}
+
+impl BodyInputs {
+    fn new(table: &BTreeTable, has_new: bool, has_old: bool) -> Self {
+        // One slot for each column, then one for the rowid.
+        let slots = || vec![None; table.columns().len() + 1];
+        Self {
+            new: has_new.then(slots),
+            old: has_old.then(slots),
+            reads: Vec::new(),
+        }
+    }
+
+    fn has_row(&self, row: TriggerRow) -> bool {
+        match row {
+            TriggerRow::New => self.new.is_some(),
+            TriggerRow::Old => self.old.is_some(),
+        }
+    }
+
+    /// The parameter for a column of `row`, or for its rowid when `column` is
+    /// None. Gives the parameter on the first read.
+    fn param(&mut self, row: TriggerRow, column: Option<usize>) -> NonZero<usize> {
+        let params = match row {
+            TriggerRow::New => self.new.as_mut(),
+            TriggerRow::Old => self.old.as_mut(),
+        }
+        .expect("the body reads only a row that the trigger has");
+        let slot = column.unwrap_or(params.len() - 1);
+        *params[slot].get_or_insert_with(|| {
+            self.reads.push(RowColumn { row, slot });
+            NonZero::new(self.reads.len()).expect("a parameter number starts at 1")
+        })
+    }
+
+    /// Rewrites `e` into a parameter if it reads a column of NEW or OLD. The
+    /// walk over the statement visits the expressions in `e`.
+    fn rewrite_row_reference(&mut self, e: &mut ast::Expr, table: &BTreeTable) -> Result<()> {
+        let (Expr::Qualified(ns, col) | Expr::DoublyQualified(_, ns, col)) = e else {
+            return Ok(());
+        };
+        // Any other qualifier than NEW and OLD names a table of the statement,
+        // which the binding of the statement finds.
+        let Some((row, column)) = resolve_row_reference(table, ns, col, |row| self.has_row(row))?
+        else {
+            return Ok(());
+        };
+        *e = match column {
+            // A rowid alias column reads the rowid parameter.
+            Some((idx, col_def)) => parameter_from_index(
+                self.param(row, (!col_def.is_rowid_alias()).then_some(idx)),
+                Some(col_def),
+            ),
+            None => parameter_from_index(self.param(row, None), None),
+        };
+        Ok(())
+    }
+}
+
+/// The parameter that stands for NEW.x or OLD.x. It carries the collation of
+/// column x, and marks the rowid and its INTEGER PRIMARY KEY alias, which have
+/// INTEGER affinity as in SQLite. None for the rowid.
+fn parameter_from_index(index: NonZero<usize>, column: Option<&Column>) -> Expr {
+    let parameter_index = std::num::NonZeroU32::try_from(index)
+        .expect("trigger parameter index must fit into NonZeroU32");
+    match column {
+        Some(column) => {
+            let collation = column_collation(column).map(|collation| collation.name());
+            Expr::Parameter(ast::Parameter::for_column(
+                parameter_index,
+                collation.as_deref(),
+                column.is_rowid_alias(),
+            ))
+        }
+        None => Expr::Parameter(ast::Parameter::for_column(parameter_index, None, true)),
+    }
+}

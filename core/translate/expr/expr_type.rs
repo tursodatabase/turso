@@ -92,7 +92,7 @@ impl ExprType {
 
     /// Whether this is an array whose element type nothing declares, such as
     /// `ARRAY[x]` over a column without a type, or `ARRAY[]`.
-    pub(crate) fn is_array_of_unknown_elements(&self) -> bool {
+    pub(in crate::translate) fn is_array_of_unknown_elements(&self) -> bool {
         matches!(self, Self::Array { element, .. } if element.is_unknown_element())
     }
 
@@ -108,7 +108,7 @@ impl ExprType {
         )
     }
 
-    pub(crate) fn array_dimensions(&self) -> u32 {
+    pub(in crate::translate) fn array_dimensions(&self) -> u32 {
         match self {
             Self::Array { dimensions, .. } => *dimensions,
             _ => 0,
@@ -173,7 +173,7 @@ impl<'a> TypeEnv<'a> {
         Self::Statement { tables, resolver }
     }
 
-    pub(crate) fn over_table(
+    pub(in crate::translate) fn over_table(
         table: &'a BTreeTable,
         schema: &'a Schema,
         syms: &'a SymbolTable,
@@ -217,7 +217,7 @@ impl<'a> TypeEnv<'a> {
     }
 
     /// The function with this name and number of arguments, if there is one.
-    pub(crate) fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
+    pub(super) fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
         match self {
             Self::Statement { resolver, .. } => resolver.resolve_function(name, arg_count),
             // The schema is read without the connection's dialect. Both
@@ -276,7 +276,7 @@ impl<'a> TypeEnv<'a> {
 /// expression read without a statement, such as an index expression or the body
 /// of a type, is typed by the rules of SQLite: the schema is read without a
 /// dialect.
-pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
+pub(in crate::translate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
     let expr = without_wrappers(expr);
     env.dialect().type_of(expr, &ExprTyper { env })
 }
@@ -411,7 +411,7 @@ fn register_column_type(expr: &ast::Expr, env: &TypeEnv) -> Option<ExprType> {
 
 /// The expression inside parentheses, COLLATE and unary `+`, which give their
 /// operand's value unchanged: `(d)`, `d COLLATE NOCASE` and `+d` are all `d`.
-pub(crate) fn without_wrappers(mut expr: &ast::Expr) -> &ast::Expr {
+pub(in crate::translate) fn without_wrappers(mut expr: &ast::Expr) -> &ast::Expr {
     loop {
         expr = match expr {
             ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => &exprs[0],
@@ -444,7 +444,11 @@ fn column_reference_type(
 /// The type of column `column` of a query's result. In a compound SELECT it is
 /// [compound_column_type], and in a recursive CTE the type the first SELECT
 /// gives it, as in PostgreSQL.
-pub(crate) fn query_column_type(plan: &Plan, column: usize, resolver: &Resolver) -> ExprType {
+pub(in crate::translate) fn query_column_type(
+    plan: &Plan,
+    column: usize,
+    resolver: &Resolver,
+) -> ExprType {
     match plan {
         Plan::Select(select) => select_column_type(select, column, resolver),
         Plan::CompoundSelect {
@@ -466,7 +470,7 @@ pub(crate) fn query_column_type(plan: &Plan, column: usize, resolver: &Resolver)
 /// The type of column `column` of a compound SELECT whose SELECTs are `arms`:
 /// the common type of the column in each SELECT. The compound removes
 /// duplicates with the order of this type, and an outer query sees this type.
-pub(crate) fn compound_column_type<'p>(
+fn compound_column_type<'p>(
     arms: impl IntoIterator<Item = &'p SelectPlan>,
     column: usize,
     resolver: &Resolver,
@@ -480,7 +484,7 @@ pub(crate) fn compound_column_type<'p>(
 /// The type of column `column` of one SELECT or VALUES list. The result
 /// columns of a VALUES list only hold its column names, so its type is the
 /// common type of the column in every row.
-pub(crate) fn select_column_type(
+pub(in crate::translate) fn select_column_type(
     select: &SelectPlan,
     column: usize,
     resolver: &Resolver,
@@ -653,7 +657,7 @@ pub fn first_and_third_arguments(
 /// written in the statement mixed with an integer stays a decimal: both are
 /// exact, as in PostgreSQL. String literals count
 /// as text. Any other mix is `Any`.
-pub(crate) fn common_type<'e>(
+pub(super) fn common_type<'e>(
     exprs: impl Iterator<Item = &'e ast::Expr>,
     env: &TypeEnv,
 ) -> ExprType {

@@ -11,7 +11,7 @@ use super::{ProgramBuilder, Resolver};
 
 /// Read the row at `cursor_id` into `column_regs`: each stored column once, then each
 /// virtual column, computed from those registers in dependency order.
-pub(crate) fn emit_row_from_cursor(
+pub(in crate::translate) fn emit_row_from_cursor(
     program: &mut ProgramBuilder,
     table: &Arc<BTreeTable>,
     cursor_id: usize,
@@ -58,7 +58,7 @@ pub(crate) fn emit_row_from_cursor(
 ///   functions can fail, so a column that extracts a field from a JSON document is still
 ///   computed.
 #[turso_macros::trace_stack]
-pub fn compute_generated_columns(
+pub(in crate::translate) fn compute_generated_columns(
     program: &mut ProgramBuilder,
     columns: &ColumnsTopologicalSort<'_>,
     dml_ctx: &DmlColumnContext,
@@ -77,7 +77,7 @@ pub fn compute_generated_columns(
 
 /// Emit bytecode to compute virtual generated columns for a row.
 #[turso_macros::trace_stack]
-pub fn compute_virtual_columns(
+pub(in crate::translate) fn compute_virtual_columns(
     program: &mut ProgramBuilder,
     columns: &ColumnsTopologicalSort<'_>,
     dml_ctx: &DmlColumnContext,

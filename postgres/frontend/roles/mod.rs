@@ -46,7 +46,7 @@ use crate::schema_state::{change_schema_state, emit_catalog_apply};
 use predefined::{predefined_role_by_oid, predefined_role_oid};
 
 /// The table that stores the roles created with `CREATE ROLE`.
-pub(crate) const AUTHID_TABLE_NAME: &str = "__turso_internal_authid";
+const AUTHID_TABLE_NAME: &str = "__turso_internal_authid";
 
 /// Creates [`AUTHID_TABLE_NAME`]. The rowid of a row is the id of its role.
 const CREATE_AUTHID_TABLE_SQL: &str = "CREATE TABLE __turso_internal_authid (\
@@ -215,7 +215,7 @@ impl RoleCatalog {
 
     /// `role` and every role whose privileges it has without `SET ROLE`:
     /// the roles it reaches through memberships that inherit privileges.
-    pub(crate) fn roles_used_by(&self, role: RoleId) -> Vec<RoleId> {
+    fn roles_used_by(&self, role: RoleId) -> Vec<RoleId> {
         self.memberships
             .reached_from(role, |membership| membership.inherit_option)
     }

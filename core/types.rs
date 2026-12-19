@@ -38,7 +38,7 @@ pub(crate) mod array_text;
 /// SQLite by default uses 2000 as maximum numbers in a row.
 /// It controlld by the constant called SQLITE_MAX_COLUMN
 /// But the hard limit of number of columns is 32,767 columns i16::MAX
-pub const MAX_COLUMN: usize = 2000;
+pub(crate) const MAX_COLUMN: usize = 2000;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ValueType {
@@ -109,7 +109,7 @@ impl StorageClass {
 
     /// The affinity of a column of this type: what turns '5' into 5 for
     /// INTEGER and 5 into 5.0 for REAL.
-    pub fn affinity(self) -> crate::vdbe::affinity::Affinity {
+    pub(crate) fn affinity(self) -> crate::vdbe::affinity::Affinity {
         use crate::vdbe::affinity::Affinity;
         match self {
             Self::Integer => Affinity::Integer,
@@ -272,7 +272,7 @@ pub(crate) fn is_ascii(data: &[u8]) -> bool {
 #[derive(Debug, Clone, Copy)]
 pub struct TextRef<'a> {
     pub value: &'a str,
-    pub subtype: TextSubtype,
+    pub(crate) subtype: TextSubtype,
 }
 
 impl<'a> TextRef<'a> {
@@ -302,7 +302,7 @@ impl<'a> Deref for TextRef<'a> {
     }
 }
 
-pub trait Extendable<T> {
+pub(crate) trait Extendable<T> {
     fn do_extend(&mut self, other: &T) -> Result<()>;
 }
 
@@ -509,7 +509,7 @@ impl<T: AnyBlob> Extendable<T> for ValueBlob {
     }
 }
 
-pub trait AnyText: AsRef<str> {
+trait AnyText: AsRef<str> {
     fn subtype(&self) -> TextSubtype;
 }
 
@@ -602,14 +602,14 @@ mod value_blob_serde {
     use serde::{Deserializer, Serialize as _, Serializer};
     use std::fmt;
 
-    pub fn serialize<S>(value: &ValueBlob, serializer: S) -> Result<S::Ok, S::Error>
+    pub(super) fn serialize<S>(value: &ValueBlob, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
         value.as_slice().serialize(serializer)
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<ValueBlob, D::Error>
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<ValueBlob, D::Error>
     where
         D: Deserializer<'de>,
     {
@@ -798,7 +798,7 @@ impl<V: AsValueRef> AsValueRef for &V {
 
 /// What a SQL dialect does with a floating-point NaN.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NanPolicy {
+pub(crate) enum NanPolicy {
     Null,
     Preserve,
 }
@@ -896,7 +896,7 @@ impl Value {
         }
     }
 
-    pub fn to_float_or_zero(&self) -> f64 {
+    pub(crate) fn to_float_or_zero(&self) -> f64 {
         match self {
             Value::Numeric(Numeric::Float(f)) => f64::from(*f),
             Value::Numeric(Numeric::Integer(i)) => *i as f64,
@@ -1015,7 +1015,7 @@ impl Display for Value {
 }
 
 impl Value {
-    pub fn to_ffi(&self) -> ExtValue {
+    pub(crate) fn to_ffi(&self) -> ExtValue {
         match self {
             Self::Null => ExtValue::null(),
             Self::Numeric(Numeric::Integer(i)) => ExtValue::from_integer(*i),
@@ -1068,7 +1068,7 @@ impl Value {
         }
     }
 
-    pub fn from_ffi(v: ExtValue) -> Result<Self> {
+    pub(crate) fn from_ffi(v: ExtValue) -> Result<Self> {
         let res = Self::from_ffi_ref(&v);
         unsafe { v.__free_internal_type() };
         res
@@ -1196,10 +1196,10 @@ use crate::vdbe::insn::Insn;
 use sealed::Sealed;
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct SumAggState {
-    pub r_err: f64,   // Error term for Kahan-Babushka-Neumaier summation
-    pub approx: bool, // True if any non-integer value was input to the sum
-    pub ovrfl: bool,  // Integer overflow seen
+pub(crate) struct SumAggState {
+    pub(crate) r_err: f64,   // Error term for Kahan-Babushka-Neumaier summation
+    pub(crate) approx: bool, // True if any non-integer value was input to the sum
+    pub(crate) ovrfl: bool,  // Integer overflow seen
 }
 impl Default for SumAggState {
     fn default() -> Self {
@@ -1249,7 +1249,7 @@ impl AggContext {
     }
 
     /// Get a mutable reference to the builtin payload as a slice
-    pub fn payload_mut(&mut self) -> &mut [Value] {
+    pub(crate) fn payload_mut(&mut self) -> &mut [Value] {
         match self {
             Self::Builtin(payload) => payload,
             Self::External(_) | Self::Native(_) | Self::Dialect(_) => {
@@ -1260,7 +1260,7 @@ impl AggContext {
 
     /// Get a mutable reference to the builtin payload Vec (for aggregates that
     /// grow the payload, e.g. array_agg).
-    pub fn payload_vec_mut(&mut self) -> &mut Vec<Value> {
+    pub(crate) fn payload_vec_mut(&mut self) -> &mut Vec<Value> {
         match self {
             Self::Builtin(payload) => payload,
             Self::External(_) | Self::Native(_) | Self::Dialect(_) => {
@@ -1828,7 +1828,10 @@ mod immutable_record {
         }
 
         // Don't use this in performance critical paths, prefer using `iter()` instead
-        pub fn get_values_range(&self, range: std::ops::Range<usize>) -> Result<Vec<ValueRef<'_>>> {
+        pub(crate) fn get_values_range(
+            &self,
+            range: std::ops::Range<usize>,
+        ) -> Result<Vec<ValueRef<'_>>> {
             values_range(self.get_payload(), range)
         }
 
@@ -1881,7 +1884,7 @@ mod immutable_record {
         /// Returns true if the record contains any NULL values.
         /// This is an optimization that only examines the header (serial types)
         /// without deserializing the data section.
-        pub fn contains_null(&self) -> Result<bool> {
+        pub(crate) fn contains_null(&self) -> Result<bool> {
             contains_null(self.get_payload())
         }
 
@@ -1925,7 +1928,7 @@ mod immutable_record {
         /// vector because it has 200 bytes: a returned vector was copied out of
         /// this function and then out of the `Result`.
         #[inline]
-        pub fn get_values_inline<'b>(&'b self, values: &mut InlineValues<'b>) -> Result<()> {
+        pub(crate) fn get_values_inline<'b>(&'b self, values: &mut InlineValues<'b>) -> Result<()> {
             values.clear();
             for value in iter(self.get_payload())? {
                 let value = value?;
@@ -1958,12 +1961,12 @@ mod immutable_record {
         }
 
         #[inline]
-        pub fn contains_null(&self) -> Result<bool> {
+        pub(crate) fn contains_null(&self) -> Result<bool> {
             contains_null(self.get_payload())
         }
 
         #[inline]
-        pub fn last_value(&self) -> Option<Result<ValueRef<'_>>> {
+        pub(crate) fn last_value(&self) -> Option<Result<ValueRef<'_>>> {
             last_value(self.get_payload())
         }
 
@@ -1994,7 +1997,7 @@ mod immutable_record {
         }
 
         /// An invalidated record backed by `buf`'s allocation.
-        pub fn from_buf(buf: RecordBuf) -> Self {
+        pub(crate) fn from_buf(buf: RecordBuf) -> Self {
             Self {
                 payload: Value::Blob(buf.0),
             }
@@ -2002,7 +2005,10 @@ mod immutable_record {
 
         /// A record holding a copy of `payload`, serialized into `buf`.
         #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::RecordCopy)]
-        pub fn copy_payload(payload: &[u8], buf: RecordBuf) -> Result<Self, TryReserveError> {
+        pub(crate) fn copy_payload(
+            payload: &[u8],
+            buf: RecordBuf,
+        ) -> Result<Self, TryReserveError> {
             let RecordBuf(mut buf) = buf;
             buf.try_extend(payload.iter().copied())?;
             Ok(Self {
@@ -2016,11 +2022,11 @@ mod immutable_record {
             }
         }
 
-        pub fn as_record_ref(&self) -> ImmutableRecordRef<'_> {
+        pub(crate) fn as_record_ref(&self) -> ImmutableRecordRef<'_> {
             ImmutableRecordRef::from_bin_record(self.get_payload())
         }
 
-        pub fn from_registers<'a, I: Iterator<Item = &'a Register> + Clone>(
+        pub(crate) fn from_registers<'a, I: Iterator<Item = &'a Register> + Clone>(
             // we need to accept both &[Register] and &[&Register] values - that's why non-trivial signature
             //
             // std::slice::Iter under the hood just stores pointer and length of slice and also implements a Clone which just copy those meta-values
@@ -2033,7 +2039,7 @@ mod immutable_record {
 
         /// Like [Self::from_registers], but serializes into `buf`; see [Self::build].
         #[inline]
-        pub fn build_from_registers<'a, I: Iterator<Item = &'a Register> + Clone>(
+        pub(crate) fn build_from_registers<'a, I: Iterator<Item = &'a Register> + Clone>(
             registers: impl IntoIterator<Item = &'a Register, IntoIter = I>,
             buf: RecordBuf,
         ) -> Result<Self> {
@@ -2116,7 +2122,7 @@ mod immutable_record {
         }
 
         #[inline]
-        pub const fn as_blob_mut(&mut self) -> &mut ValueBlob {
+        pub(crate) const fn as_blob_mut(&mut self) -> &mut ValueBlob {
             match &mut self.payload {
                 Value::Blob(b) => b,
                 _ => panic!("payload must be a blob"),
@@ -2124,7 +2130,7 @@ mod immutable_record {
         }
 
         #[inline]
-        pub const fn as_blob_value(&self) -> &Value {
+        pub(crate) const fn as_blob_value(&self) -> &Value {
             &self.payload
         }
 
@@ -2140,19 +2146,19 @@ mod immutable_record {
         }
 
         #[inline]
-        pub fn invalidate(&mut self) {
+        pub(crate) fn invalidate(&mut self) {
             self.as_blob_mut().clear();
         }
 
         /// Makes `payload` the bytes of the record. The record takes the
         /// buffer, so the bytes are not copied.
         #[inline]
-        pub fn set_payload(&mut self, payload: ValueBlob) {
+        pub(crate) fn set_payload(&mut self, payload: ValueBlob) {
             *self.as_blob_mut() = payload;
         }
 
         #[inline]
-        pub const fn is_invalidated(&self) -> bool {
+        pub(crate) const fn is_invalidated(&self) -> bool {
             self.as_blob().is_empty()
         }
 
@@ -2197,7 +2203,7 @@ mod immutable_record {
             self.get_payload().is_empty()
         }
 
-        pub fn reborrow(&self) -> ImmutableRecordRef<'_> {
+        pub(crate) fn reborrow(&self) -> ImmutableRecordRef<'_> {
             ImmutableRecordRef {
                 payload: ImmutableRecordRefPayload::Borrowed(self.get_payload()),
             }
@@ -2305,25 +2311,25 @@ impl<'a> ValueIterator<'a> {
 
     /// Returns a reference to the current header section.
     #[inline(always)]
-    pub const fn header_section_ref(&self) -> &'a [u8] {
+    pub(crate) const fn header_section_ref(&self) -> &'a [u8] {
         self.header_section.get()
     }
 
     /// Returns a reference to the current data section.
     #[inline(always)]
-    pub const fn data_section_ref(&self) -> &'a [u8] {
+    pub(crate) const fn data_section_ref(&self) -> &'a [u8] {
         self.data_section.get()
     }
 
     /// Sets the header section to a new slice.
     #[inline(always)]
-    pub fn set_header_section(&self, header: &'a [u8]) {
+    pub(crate) fn set_header_section(&self, header: &'a [u8]) {
         self.header_section.set(header);
     }
 
     /// Sets the data section to a new slice.
     #[inline(always)]
-    pub fn set_data_section(&self, data: &'a [u8]) {
+    pub(crate) fn set_data_section(&self, data: &'a [u8]) {
         self.data_section.set(data);
     }
 
@@ -2332,7 +2338,7 @@ impl<'a> ValueIterator<'a> {
     /// corrupt record: [Iterator::next] then gives the error. The iterator
     /// does not move. [Self::skip_value] moves it past the integer.
     #[inline(always)]
-    pub fn peek_integer(&self) -> Option<(i64, usize)> {
+    pub(crate) fn peek_integer(&self) -> Option<(i64, usize)> {
         let &serial_type = self.header_section.get().first()?;
         try_read_integer(self.data_section.get(), serial_type)
     }
@@ -2342,7 +2348,7 @@ impl<'a> ValueIterator<'a> {
     /// and are valid UTF-8. Else None, also for a corrupt record:
     /// [Iterator::next] then gives the error. The iterator does not move.
     #[inline(always)]
-    pub fn peek_text(&self) -> Option<(&'a str, usize, usize)> {
+    pub(crate) fn peek_text(&self) -> Option<(&'a str, usize, usize)> {
         let (serial_type, header_len) = read_varint(self.header_section.get()).ok()?;
         if serial_type < 13 || serial_type % 2 == 0 {
             return None;
@@ -2356,7 +2362,7 @@ impl<'a> ValueIterator<'a> {
     /// [Self::peek_text] gave, which has `header_len` serial type bytes and
     /// `data_len` data bytes.
     #[inline(always)]
-    pub fn skip_value(&self, header_len: usize, data_len: usize) {
+    pub(crate) fn skip_value(&self, header_len: usize, data_len: usize) {
         self.header_section
             .set(&self.header_section.get()[header_len..]);
         self.data_section.set(&self.data_section.get()[data_len..]);
@@ -2553,7 +2559,7 @@ impl<'a> ValueRef<'a> {
     }
 
     /// Reads the 8 bytes of a REAL in a record.
-    pub const fn from_record_real(bytes: [u8; 8]) -> Self {
+    pub(crate) const fn from_record_real(bytes: [u8; 8]) -> Self {
         match Double::from_record_bytes(bytes) {
             Some(real) => Self::Numeric(Numeric::Float(real)),
             None => Self::Null,
@@ -2581,7 +2587,7 @@ impl<'a> ValueRef<'a> {
         }
     }
 
-    pub fn to_text(&self) -> Option<&'a str> {
+    pub(crate) fn to_text(self) -> Option<&'a str> {
         match self {
             Self::Text(t) => Some(t.as_str()),
             _ => None,
@@ -2731,11 +2737,11 @@ pub struct IndexInfo {
     /// Specifies the sorting order (ascending or descending) for each column in the index.
     pub key_info: IndexKeyInfo,
     /// Indicates whether the index includes a row ID column.
-    pub has_rowid: bool,
+    pub(crate) has_rowid: bool,
     /// The total number of columns in the index, including the row ID column if present.
-    pub num_cols: usize,
+    pub(crate) num_cols: usize,
     /// Indicates whether index rows should be unique.
-    pub is_unique: bool,
+    pub(crate) is_unique: bool,
 }
 
 impl Default for IndexInfo {
@@ -2750,7 +2756,7 @@ impl Default for IndexInfo {
 }
 
 impl IndexInfo {
-    pub fn key_info_in<A: ConcurrentAllocator>(alloc: A) -> IndexKeyInfo {
+    fn key_info_in<A: ConcurrentAllocator>(alloc: A) -> IndexKeyInfo {
         <IndexKeyInfo as TursoVecInExt<KeyInfo, DynAllocator>>::new_in(DynAllocator::new(alloc))
     }
 
@@ -2815,7 +2821,7 @@ impl IndexInfo {
         Self::new_from_index_in(index, TursoAllocator)
     }
 
-    pub fn new_from_index_in<A: ConcurrentAllocator>(
+    pub(crate) fn new_from_index_in<A: ConcurrentAllocator>(
         index: &Index,
         alloc: A,
     ) -> Result<Self, TryReserveError> {
@@ -2934,17 +2940,17 @@ where
 
 /// [cmp_in_column] that fails for a stored value its type cannot read, or when a typed dialect's
 /// comparison fails.
-pub fn try_cmp_in_column(a: &ValueRef, b: &ValueRef, key: &KeyInfo) -> Result<Ordering> {
+pub(crate) fn try_cmp_in_column(a: &ValueRef, b: &ValueRef, key: &KeyInfo) -> Result<Ordering> {
     Ok(cmp_with_sort(key.collation.try_compare(*a, *b)?, a, b, key))
 }
 
-pub fn cmp_in_column(a: &ValueRef, b: &ValueRef, key: &KeyInfo) -> Ordering {
+pub(crate) fn cmp_in_column(a: &ValueRef, b: &ValueRef, key: &KeyInfo) -> Ordering {
     cmp_with_sort(key.collation.compare(*a, *b), a, b, key)
 }
 
 /// Outputs a modified [Ordering] that takes into account the sort order and the NULLS order.
 #[must_use]
-pub fn cmp_with_sort(cmp: Ordering, a: &ValueRef, b: &ValueRef, key: &KeyInfo) -> Ordering {
+fn cmp_with_sort(cmp: Ordering, a: &ValueRef, b: &ValueRef, key: &KeyInfo) -> Ordering {
     if cmp != Ordering::Equal {
         let involves_null = matches!(a, ValueRef::Null) || matches!(b, ValueRef::Null);
         if involves_null {
@@ -2967,7 +2973,7 @@ pub fn cmp_with_sort(cmp: Ordering, a: &ValueRef, b: &ValueRef, key: &KeyInfo) -
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum RecordCompare {
+pub(crate) enum RecordCompare {
     /// Optimization: the first rhs value is this integer.
     Int {
         rhs_first_value: i64,
@@ -2976,7 +2982,7 @@ pub enum RecordCompare {
     Generic,
 }
 
-pub fn compare_record<V, I>(
+pub(crate) fn compare_record<V, I>(
     left_payload: &[u8],
     right_values: I,
     index_info: &IndexInfo,
@@ -2995,7 +3001,7 @@ impl RecordCompare {
     /// compare the cells of a page where they lie, without a copy into the
     /// cursor's record buffer.
     #[inline(always)]
-    pub fn compare_payload<V, E, I>(
+    pub(crate) fn compare_payload<V, E, I>(
         &self,
         left_payload: &[u8],
         right_values: I,
@@ -3022,7 +3028,10 @@ impl RecordCompare {
     }
 }
 
-pub fn find_compare<V, I>(mut right_values: Peekable<I>, index_info: &IndexInfo) -> RecordCompare
+pub(crate) fn find_compare<V, I>(
+    mut right_values: Peekable<I>,
+    index_info: &IndexInfo,
+) -> RecordCompare
 where
     V: AsValueRef,
     I: ExactSizeIterator<Item = V>,
@@ -3046,7 +3055,7 @@ where
     }
 }
 
-pub fn get_tie_breaker_from_seek_op(seek_op: SeekOp) -> std::cmp::Ordering {
+pub(crate) fn get_tie_breaker_from_seek_op(seek_op: SeekOp) -> std::cmp::Ordering {
     match seek_op {
         // exact‐match “key == X” opcodes
         SeekOp::GE { eq_only: true } | SeekOp::LE { eq_only: true } => std::cmp::Ordering::Equal,
@@ -3522,7 +3531,7 @@ pub enum SerialTypeKind {
 
 impl SerialType {
     #[inline(always)]
-    pub fn u64_is_valid_serial_type(n: u64) -> bool {
+    pub(crate) fn u64_is_valid_serial_type(n: u64) -> bool {
         n != 10 && n != 11
     }
 
@@ -3541,15 +3550,15 @@ impl SerialType {
         Self::NULL
     }
 
-    pub const fn i8() -> Self {
+    pub(crate) const fn i8() -> Self {
         Self::I8
     }
 
-    pub const fn i16() -> Self {
+    pub(crate) const fn i16() -> Self {
         Self::I16
     }
 
-    pub const fn i24() -> Self {
+    pub(crate) const fn i24() -> Self {
         Self::I24
     }
 
@@ -3557,7 +3566,7 @@ impl SerialType {
         Self::I32
     }
 
-    pub const fn i48() -> Self {
+    pub(crate) const fn i48() -> Self {
         Self::I48
     }
 
@@ -3569,11 +3578,11 @@ impl SerialType {
         Self::F64
     }
 
-    pub const fn const_int0() -> Self {
+    pub(crate) const fn const_int0() -> Self {
         Self::CONST_INT0
     }
 
-    pub const fn const_int1() -> Self {
+    pub(crate) const fn const_int1() -> Self {
         Self::CONST_INT1
     }
 
@@ -3632,7 +3641,7 @@ impl SerialType {
 }
 
 #[inline(always)]
-pub fn get_serial_type_size(serial: u64) -> Result<usize> {
+pub(crate) fn get_serial_type_size(serial: u64) -> Result<usize> {
     match serial {
         0 | 8 | 9 => Ok(0),
         1 => Ok(1),
@@ -3711,7 +3720,7 @@ impl Record {
     ///
     /// For small headers (<=126 bytes), we only need 1 byte to encode the header size, because 127 fits in 7 bits (varint uses 7 bits for the value and 1 continuation bit)
     /// For larger headers, we need to account for the variable length of the header size varint.
-    pub fn calc_header_size(sizeof_serial_types: usize) -> usize {
+    fn calc_header_size(sizeof_serial_types: usize) -> usize {
         if sizeof_serial_types < i8::MAX as usize {
             return sizeof_serial_types + 1;
         }
@@ -3817,28 +3826,28 @@ impl Debug for Cursor {
 }
 
 impl Cursor {
-    pub fn new_btree(cursor: Box<BTreeCursor>) -> Self {
+    pub(crate) fn new_btree(cursor: Box<BTreeCursor>) -> Self {
         // Matches sqlite3BtreeCursor adding to BtShared.pCursor (btree.c:4699).
         cursor.register_with_pager();
         let index_info = cursor.index_info().cloned();
         Self::BTree(cursor, index_info)
     }
 
-    pub fn new_btree_dyn(cursor: Box<dyn CursorTrait>) -> Self {
+    pub(crate) fn new_btree_dyn(cursor: Box<dyn CursorTrait>) -> Self {
         cursor.register_with_pager();
         let index_info = cursor.index_info().cloned();
         Self::Dyn(cursor, index_info)
     }
 
-    pub fn new_pseudo(cursor: PseudoCursor) -> Self {
+    pub(crate) fn new_pseudo(cursor: PseudoCursor) -> Self {
         Self::Pseudo(Box::new(cursor))
     }
 
-    pub fn new_sorter(cursor: Sorter) -> Self {
+    pub(crate) fn new_sorter(cursor: Sorter) -> Self {
         Self::Sorter(Box::new(cursor))
     }
 
-    pub fn new_delta(cursor: crate::incremental::vdbe_maintenance::DeltaCursor) -> Self {
+    pub(crate) fn new_delta(cursor: crate::incremental::vdbe_maintenance::DeltaCursor) -> Self {
         Self::Delta(Box::new(cursor))
     }
 
@@ -3852,7 +3861,7 @@ impl Cursor {
         }
     }
 
-    pub fn as_btree_mut(&mut self) -> &mut dyn CursorTrait {
+    pub(crate) fn as_btree_mut(&mut self) -> &mut dyn CursorTrait {
         match self {
             Self::BTree(cursor, _) => cursor.as_mut(),
             Self::Dyn(cursor, _) => cursor.as_mut(),
@@ -3868,7 +3877,7 @@ impl Cursor {
     /// cursor gets a direct call, so the fast path of its `record_payload` is
     /// inlined, without a call through `dyn CursorTrait`.
     #[inline(always)]
-    pub fn index_record_payload(&mut self) -> (IOResultOr<Option<&[u8]>>, &IndexInfo) {
+    pub(crate) fn index_record_payload(&mut self) -> (IOResultOr<Option<&[u8]>>, &IndexInfo) {
         match self {
             Self::BTree(cursor, Some(index_info)) => {
                 crate::turso_debug_assert!(
@@ -3886,7 +3895,7 @@ impl Cursor {
         }
     }
 
-    pub fn as_index_cursor_mut(&mut self) -> (&mut dyn CursorTrait, &IndexInfo) {
+    pub(crate) fn as_index_cursor_mut(&mut self) -> (&mut dyn CursorTrait, &IndexInfo) {
         let (cursor, index_info) = match self {
             Self::BTree(cursor, index_info) => {
                 (cursor.as_mut() as &mut dyn CursorTrait, index_info)
@@ -3909,7 +3918,7 @@ impl Cursor {
         (cursor, index_info)
     }
 
-    pub fn as_pseudo_mut(&mut self) -> &mut PseudoCursor {
+    pub(crate) fn as_pseudo_mut(&mut self) -> &mut PseudoCursor {
         match self {
             Self::Pseudo(cursor) => cursor,
             _ => {
@@ -3919,7 +3928,7 @@ impl Cursor {
         }
     }
 
-    pub fn as_sorter_mut(&mut self) -> &mut Sorter {
+    pub(crate) fn as_sorter_mut(&mut self) -> &mut Sorter {
         match self {
             Self::Sorter(cursor) => cursor,
             _ => {
@@ -3929,7 +3938,7 @@ impl Cursor {
         }
     }
 
-    pub fn as_virtual_mut(&mut self) -> &mut VirtualTableCursor {
+    pub(crate) fn as_virtual_mut(&mut self) -> &mut VirtualTableCursor {
         match self {
             Self::Virtual(cursor) => cursor,
             _ => {
@@ -3939,7 +3948,7 @@ impl Cursor {
         }
     }
 
-    pub fn as_index_method_mut(&mut self) -> &mut dyn IndexMethodCursor {
+    pub(crate) fn as_index_method_mut(&mut self) -> &mut dyn IndexMethodCursor {
         match self {
             Self::IndexMethod(cursor) => cursor.as_mut(),
             _ => {
@@ -3950,7 +3959,7 @@ impl Cursor {
     }
 
     /// Move the cursor to a synthetic null row. See [Insn::NullRow]
-    pub fn set_null_flag(&mut self, flag: bool) {
+    pub(crate) fn set_null_flag(&mut self, flag: bool) {
         match self {
             Self::BTree(cursor, ..) => cursor.set_null_flag(flag),
             Self::Dyn(cursor, ..) => cursor.set_null_flag(flag),
@@ -3975,7 +3984,7 @@ impl Cursor {
     }
 
     /// Whether the cursor is on a synthetic null row. See [Insn::NullRow]
-    pub fn get_null_flag(&self) -> bool {
+    pub(crate) fn get_null_flag(&self) -> bool {
         match self {
             Self::BTree(cursor, ..) => cursor.get_null_flag(),
             Self::Dyn(cursor, ..) => cursor.get_null_flag(),
@@ -3990,7 +3999,7 @@ impl Cursor {
 #[must_use]
 pub struct IOCompletions(pub Completion);
 
-pub struct IOCompletionAsync<'a, I: ?Sized + IO> {
+struct IOCompletionAsync<'a, I: ?Sized + IO> {
     io: &'a I,
     completion: Completion,
 }
@@ -4169,21 +4178,21 @@ impl SeekOp {
     /// Find the last table/index key that compares less than or equal to the seek key
     /// -> used in backwards iteration.
     #[inline(always)]
-    pub fn iteration_direction(&self) -> IterationDirection {
+    pub(crate) fn iteration_direction(&self) -> IterationDirection {
         match self {
             SeekOp::GE { .. } | SeekOp::GT => IterationDirection::Forwards,
             SeekOp::LE { .. } | SeekOp::LT => IterationDirection::Backwards,
         }
     }
 
-    pub fn eq_only(&self) -> bool {
+    pub(crate) fn eq_only(&self) -> bool {
         match self {
             SeekOp::GE { eq_only } | SeekOp::LE { eq_only } => *eq_only,
             _ => false,
         }
     }
 
-    pub fn reverse(&self) -> Self {
+    pub(crate) fn reverse(&self) -> Self {
         match self {
             SeekOp::GE { eq_only } => SeekOp::LE { eq_only: *eq_only },
             SeekOp::GT => SeekOp::LT,
@@ -4563,7 +4572,7 @@ mod tests {
             .is_err());
     }
 
-    pub fn compare_immutable_for_testing(
+    fn compare_immutable_for_testing(
         l: &[ValueRef],
         r: &[ValueRef],
         index_key_info: &[KeyInfo],

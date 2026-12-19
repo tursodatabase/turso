@@ -29,8 +29,8 @@ pub enum Feature {
 
 #[derive(Clone, Debug)]
 pub(super) struct Config {
-    pub profile: Profile,
-    pub disabled: Vec<Feature>,
+    pub(super) profile: Profile,
+    pub(super) disabled: Vec<Feature>,
 }
 
 const DISABLED_BY_DEFAULT: [Feature; 7] = [
@@ -67,7 +67,7 @@ pub fn disabled_features(enable: &[Feature], disable: &[Feature]) -> Result<Vec<
 }
 
 impl Config {
-    pub fn enabled(&self, feature: Feature) -> bool {
+    pub(super) fn enabled(&self, feature: Feature) -> bool {
         !self.disabled.contains(&feature)
     }
 }

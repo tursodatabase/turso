@@ -14,9 +14,10 @@ use crate::dialect::{
 };
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
-use crate::schema::{BTreeTable, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder};
+use crate::schema::{BTreeTable, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder, Trigger};
 use crate::security::{policy::RowPolicy, roles::RoleId};
 use crate::sync::Arc;
+use crate::trigger_body::TriggerBodyBuilder;
 use crate::vdbe::Register;
 use crate::{Connection, Func, LimboError, OpenOptions, Result, Value};
 
@@ -37,6 +38,14 @@ impl Dialect for DialectThatCannotParse {
         true
     }
 
+    fn compile_trigger_body(
+        &self,
+        trigger: &Trigger,
+        _builder: &mut TriggerBodyBuilder<'_>,
+    ) -> Result<()> {
+        // A trigger comes from SQL, which this dialect cannot parse.
+        Err(asked_to_parse(&trigger.sql))
+    }
     fn unchanged_child_key_check(&self) -> super::UnchangedChildKeyCheck {
         super::UnchangedChildKeyCheck::Always
     }

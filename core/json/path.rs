@@ -65,7 +65,7 @@ pub struct MalformedStep<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum MalformedStepKind {
+pub(crate) enum MalformedStepKind {
     /// A step that starts with `[`. SQLite reads it only on an array, so it
     /// finds nothing in any other element. `from_end` is N when the step
     /// starts with `[#-N`: SQLite finds nothing in an array of fewer than N

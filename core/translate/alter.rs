@@ -13,6 +13,7 @@ use crate::translate::row_security;
 use crate::translate::stored_names::statement_with_call_schemas;
 use crate::types::StrictType;
 use crate::{turso_assert, turso_assert_eq, turso_assert_ne};
+use compact_str::CompactString;
 
 use super::{
     index::emit_refill_index,
@@ -129,7 +130,7 @@ fn collect_triggers_for_alter_target(
 /// reads the column computes the default. For any other default, ADD COLUMN
 /// needs an empty table or writes the value into each row, so every row
 /// stores the column.
-pub(crate) fn add_column_leaves_default_unstored(default: &ast::Expr) -> bool {
+pub(super) fn add_column_leaves_default_unstored(default: &ast::Expr) -> bool {
     is_strict_constant_default(default) && !default_requires_empty_table(default)
 }
 
@@ -309,7 +310,7 @@ fn emit_halt_if_table_has_rows(
         program.emit_insn(Insn::Halt {
             constraint_info: None,
             err_code: 1,
-            description: message.to_string(),
+            description: message.into(),
             on_error: crate::vdbe::insn::HaltAction::ABORT,
             description_reg: None,
         });
@@ -412,7 +413,7 @@ fn emit_column_constraints_validation(
                     program.emit_insn(Insn::Halt {
                         constraint_info: None,
                         err_code: 1,
-                        description: "type mismatch on DEFAULT".to_string(),
+                        description: CompactString::const_new("type mismatch on DEFAULT"),
                         on_error: crate::vdbe::insn::HaltAction::ABORT,
                         description_reg: None,
                     });
@@ -461,7 +462,11 @@ fn emit_column_constraints_validation(
                     ))),
                     target_reg: result_reg,
                     err_code: crate::error::SQLITE_CONSTRAINT_NOTNULL,
-                    description: format!("{}.{}", table.name.key(), column.name),
+                    description: compact_str::format_compact!(
+                        "{}.{}",
+                        table.name.key(),
+                        column.name
+                    ),
                     on_error: crate::error::ErrorAction::Abort,
                 });
             } else if has_notnull {
@@ -473,7 +478,7 @@ fn emit_column_constraints_validation(
                 program.emit_insn(Insn::Halt {
                     constraint_info: None,
                     err_code: 1,
-                    description: "NOT NULL constraint failed".to_string(),
+                    description: CompactString::const_new("NOT NULL constraint failed"),
                     on_error: crate::vdbe::insn::HaltAction::ABORT,
                     description_reg: None,
                 });
@@ -2485,7 +2490,7 @@ fn emit_check_of_row(
             op: Operation::default_scan_for(&joined_table),
             unmatched_right_rows_plan: None,
             table: joined_table,
-            identifier: table.name.key(),
+            identifier: table.name.compact_key(),
             has_alias: false,
             internal_id: program.table_reference_counter.next(),
             join_info: None,
@@ -2584,7 +2589,7 @@ fn translate_alter_owner(
 /// The namespace and kind of the relation `qualified_name` names: a table,
 /// view, materialized view, sequence or index, whichever exists. None when
 /// none does.
-pub(crate) fn owned_relation(
+pub(super) fn owned_relation(
     resolver: &Resolver,
     qualified_name: &ast::QualifiedName,
     normalized_name: &str,
@@ -3054,7 +3059,7 @@ fn emit_rewrite_table_rows(
         if database_uses_mvcc(connection, database_id) {
             program.emit_insn(Insn::Delete {
                 cursor_id,
-                table_name: table_name.clone(),
+                table_name: table_name.as_str().into(),
                 is_part_of_update: true,
             });
         }
@@ -3064,7 +3069,7 @@ fn emit_rewrite_table_rows(
             key_reg: rowid,
             record_reg: record,
             flag: crate::vdbe::insn::InsertFlags(0),
-            table_name: table_name.clone(),
+            table_name: table_name.as_str().into(),
         });
         Ok(())
     })
@@ -3125,7 +3130,7 @@ fn emit_strict_column_conversion(
     Ok(())
 }
 
-fn non_virtual_affinity_str(table: &BTreeTable) -> String {
+fn non_virtual_affinity_str(table: &BTreeTable) -> CompactString {
     table
         .columns()
         .iter()

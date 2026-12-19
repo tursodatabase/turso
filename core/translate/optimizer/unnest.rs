@@ -979,7 +979,7 @@ fn try_rewrite_single_value_aggregate(
     for (index, column) in group_columns.iter().enumerate() {
         inner_plan.result_columns.push(ResultSetColumn {
             expr: column.clone(),
-            alias: Some(format!("correlation_key_{index}")),
+            alias: Some(compact_str::format_compact!("correlation_key_{index}")),
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,

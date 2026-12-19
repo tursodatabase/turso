@@ -1614,7 +1614,7 @@ impl DeferredExecution {
         };
     }
 
-    pub(crate) fn reset(&mut self) -> Result<()> {
+    fn reset(&mut self) -> Result<()> {
         loop {
             match self.cleanup_nonblock()? {
                 IOResult::Done(()) => return Ok(()),
@@ -2725,7 +2725,7 @@ pub(crate) fn relation_lookup_namespaces(
 
 /// The name of the database that has the objects of `namespace`, for
 /// reading its sqlite_schema.
-pub(crate) fn database_of(conn: &Connection, namespace: &Qualifier) -> String {
+fn database_of(conn: &Connection, namespace: &Qualifier) -> String {
     conn.namespace_name(namespace.database_id())
         .expect("the database of a namespace has a name")
 }

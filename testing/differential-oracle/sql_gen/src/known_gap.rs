@@ -278,26 +278,38 @@ pub enum KnownGap {
     RemovedForgottenOrphanUndercountsInSqlite,
     /// No issue needed: a bug of the SQLite that rusqlite bundles in this
     /// workspace (3.50.2), also in 3.50.4 and fixed by 3.54; SQLite 3.54 and
-    /// Turso agree. With foreign keys on, when UPDATE OR REPLACE
-    /// writes a parent key of a foreign key whose ON UPDATE action is not
-    /// NO ACTION, and REPLACE deletes a row for a conflict on one UNIQUE
-    /// index, SQLite 3.50.2 then fails on a UNIQUE index that comes after
-    /// it, though no row conflicts there: `PRAGMA foreign_keys=ON; CREATE
-    /// TABLE c (x REFERENCES t(d) ON UPDATE CASCADE); CREATE TABLE t (a
-    /// INTEGER PRIMARY KEY, d INTEGER UNIQUE, b INTEGER, UNIQUE (a, b));
-    /// INSERT INTO t VALUES (1, 1, 1), (7, 4, 6); UPDATE OR REPLACE t SET d
-    /// = 2;` fails with "UNIQUE constraint failed: t.a, t.b". An UPDATE in
+    /// Turso agree. With foreign keys on, when the table that UPDATE OR
+    /// REPLACE writes is on either end of a foreign key, and REPLACE deletes
+    /// a row for a conflict on one UNIQUE index, SQLite 3.50.2 can then fail
+    /// on a UNIQUE index that comes after it, though no row conflicts there:
+    /// `PRAGMA foreign_keys=ON; CREATE TABLE c (x REFERENCES t(d) ON UPDATE
+    /// CASCADE); CREATE TABLE t (a INTEGER PRIMARY KEY, d INTEGER UNIQUE, b
+    /// INTEGER, UNIQUE (a, b)); INSERT INTO t VALUES (1, 1, 1), (7, 4, 6);
+    /// UPDATE OR REPLACE t SET d = 2;` fails with "UNIQUE constraint failed:
+    /// t.a, t.b". A key without an action can show it too: `PRAGMA
+    /// foreign_keys=ON; CREATE TABLE t (a INTEGER PRIMARY KEY, w UNIQUE, m
+    /// UNIQUE, r REAL, UNIQUE (a, r)); CREATE TABLE c (x REFERENCES t(m));
+    /// INSERT INTO t VALUES (2, NULL, 'x', 1.0), (3, 'y', NULL, 4.0); UPDATE
+    /// OR REPLACE t SET r = 4.0, w = 1;` fails with "UNIQUE constraint
+    /// failed: t.a, t.r". So can a key of the table itself, when no key
+    /// references it: `PRAGMA foreign_keys=ON; CREATE TABLE p (id INTEGER
+    /// PRIMARY KEY); CREATE TABLE t (a INTEGER PRIMARY KEY, w UNIQUE, r
+    /// REAL, x REFERENCES p, UNIQUE (a, r)); INSERT INTO t VALUES (2, NULL,
+    /// 1.0, NULL), (3, 'y', 4.0, NULL); UPDATE OR REPLACE t SET r = 4.0, w =
+    /// 1;` fails with "UNIQUE constraint failed: t.a, t.r". None of these
+    /// scripts fails without the key or with foreign keys off. An UPDATE in
     /// the body of a trigger uses the conflict clause of the outer
     /// statement, so an INSERT OR REPLACE that fires such an UPDATE fails
     /// too.
     ///
-    /// Avoided by not writing UPDATE OR REPLACE to a table that has two or
-    /// more UNIQUE indexes when a foreign key whose ON UPDATE action is not
-    /// NO ACTION references the table, by not writing OR REPLACE when a
-    /// table that the write can change has a trigger and some table could
-    /// show the gap, and by writing no OR REPLACE in trigger bodies: a body
-    /// runs after later statements can add such a key or index. Delete the
-    /// gap when the bundled SQLite is 3.54 or later.
+    /// Avoided, more broadly than the cases above need, by not writing
+    /// UPDATE OR REPLACE to a table that has two or more UNIQUE indexes when
+    /// the table has a foreign key or any foreign key references it, by not
+    /// writing OR REPLACE when a table that the write can change has a
+    /// trigger and some table could show the gap, and by writing no OR
+    /// REPLACE in trigger bodies: a body runs after later statements can add
+    /// such a key or index. Delete the gap when the bundled SQLite is 3.54
+    /// or later.
     UpdateOrReplaceFailsOnLaterUniqueIndexInBundledSqlite,
     /// #12120: Turso matches the parent columns of a foreign key to a
     /// UNIQUE index or PRIMARY KEY only in the order of the index, where
@@ -367,7 +379,7 @@ impl KnownGap {
     }
 
     /// Whether the gap shows only when Turso runs in MVCC mode.
-    pub fn needs_mvcc(self) -> bool {
+    fn needs_mvcc(self) -> bool {
         match self {
             KnownGap::MvccAssignsOtherRowids => true,
             KnownGap::FailedStatementKeepsDeferredViolations

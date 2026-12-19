@@ -22650,9 +22650,9 @@ impl CatalogTable for PgTsTemplate {
 
 /// A row of `pg_type`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PgType {
+pub struct PgType<S = &'static str> {
     pub oid: Oid,
-    pub typname: &'static str,
+    pub typname: S,
     pub typnamespace: Oid,
     pub typowner: Oid,
     pub typlen: i16,
@@ -22680,9 +22680,48 @@ pub struct PgType {
     pub typtypmod: i32,
     pub typndims: i32,
     pub typcollation: Oid,
-    pub typdefaultbin: Option<&'static str>,
-    pub typdefault: Option<&'static str>,
+    pub typdefaultbin: Option<S>,
+    pub typdefault: Option<S>,
     pub typacl: Option<&'static [&'static str]>,
+}
+impl PgType<String> {
+    /// Borrow the text of a stored catalog row.
+    pub fn as_ref(&self) -> PgType<&str> {
+        PgType {
+            oid: self.oid,
+            typname: self.typname.as_str(),
+            typnamespace: self.typnamespace,
+            typowner: self.typowner,
+            typlen: self.typlen,
+            typbyval: self.typbyval,
+            typtype: self.typtype,
+            typcategory: self.typcategory,
+            typispreferred: self.typispreferred,
+            typisdefined: self.typisdefined,
+            typdelim: self.typdelim,
+            typrelid: self.typrelid,
+            typsubscript: self.typsubscript,
+            typelem: self.typelem,
+            typarray: self.typarray,
+            typinput: self.typinput,
+            typoutput: self.typoutput,
+            typreceive: self.typreceive,
+            typsend: self.typsend,
+            typmodin: self.typmodin,
+            typmodout: self.typmodout,
+            typanalyze: self.typanalyze,
+            typalign: self.typalign,
+            typstorage: self.typstorage,
+            typnotnull: self.typnotnull,
+            typbasetype: self.typbasetype,
+            typtypmod: self.typtypmod,
+            typndims: self.typndims,
+            typcollation: self.typcollation,
+            typdefaultbin: self.typdefaultbin.as_deref(),
+            typdefault: self.typdefault.as_deref(),
+            typacl: self.typacl,
+        }
+    }
 }
 
 /// The built-in rows of `pg_type`, in the order of `oid`.

@@ -374,8 +374,6 @@ expect {
     1
 }
 
-# PostgreSQL has no = operator for timestamp[] with timestamptz[], so tursopg
-# keeps refusing it although it allows the scalar comparison.
 test datetime-compare-timestamp-array-eq-timestamptz-array {
     SELECT ARRAY['2024-01-05 10:00:00'::timestamp] = ARRAY['2024-01-05 10:00:00+00'::timestamptz];
 }

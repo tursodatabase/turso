@@ -249,7 +249,7 @@ impl TursoMcpServer {
         }
     }
 
-    pub fn run(&self) -> Result<()> {
+    pub(crate) fn run(&self) -> Result<()> {
         let stdout = io::stdout();
         let mut stdout_lock = stdout.lock();
 

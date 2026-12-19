@@ -5,22 +5,23 @@ use crate::translate::emitter::HashLabels;
 use crate::translate::expr::{emit_table_column, maybe_apply_affinity, HashUse};
 use crate::translate::expr_context::ExprContext;
 use crate::translate::plan::ColumnUsedMask;
+use compact_str::CompactString;
 
 #[derive(Debug, Clone)]
 /// Payload layout metadata recorded during hash-build planning or reuse.
-pub(super) struct HashBuildPayloadInfo {
-    pub payload_columns: Vec<MaterializedColumnRef>,
-    pub key_affinities: String,
-    pub use_bloom_filter: bool,
-    pub bloom_filter_cursor_id: CursorID,
-    pub requires_build_table: bool,
+struct HashBuildPayloadInfo {
+    payload_columns: Vec<MaterializedColumnRef>,
+    key_affinities: CompactString,
+    use_bloom_filter: bool,
+    bloom_filter_cursor_id: CursorID,
+    requires_build_table: bool,
 }
 
 /// Static configuration for a fresh hash-table build.
 struct HashBuildConfig {
     payload_columns: Vec<MaterializedColumnRef>,
     payload_signature_columns: ColumnUsedMask,
-    key_affinities: String,
+    key_affinities: CompactString,
     collations: Vec<CollationSeq>,
     use_bloom_filter: bool,
     bloom_filter_cursor_id: CursorID,
@@ -33,7 +34,7 @@ struct HashBuildConfig {
 ///
 /// Planning decides whether an existing hash build can be reused and, if not,
 /// captures all configuration needed to emit a fresh build deterministically.
-pub(crate) struct HashBuildPlanner<'a, 'plan> {
+pub(super) struct HashBuildPlanner<'a, 'plan> {
     program: &'a mut ProgramBuilder,
     t_ctx: &'a mut TranslateCtx<'plan>,
     table_references: &'a TableReferences,
@@ -47,7 +48,7 @@ pub(crate) struct HashBuildPlanner<'a, 'plan> {
 }
 
 /// A planned hash build whose signature check has already completed.
-pub(super) struct PreparedHashBuild<'a, 'plan> {
+struct PreparedHashBuild<'a, 'plan> {
     planner: HashBuildPlanner<'a, 'plan>,
     config: HashBuildConfig,
 }
@@ -56,7 +57,7 @@ pub(super) struct PreparedHashBuild<'a, 'plan> {
 ///
 /// Reuse means the caller can immediately probe an existing compatible hash
 /// table. Build means the caller must execute the prepared build before probing.
-pub(super) enum HashBuildPlan<'a, 'plan> {
+enum HashBuildPlan<'a, 'plan> {
     Reuse(HashBuildPayloadInfo),
     Build(Box<PreparedHashBuild<'a, 'plan>>),
 }
@@ -89,7 +90,7 @@ impl<'a, 'plan> HashBuildPlanner<'a, 'plan> {
     }
 
     /// Decide whether the hash table can be reused or must be rebuilt.
-    pub(super) fn prepare(self) -> Result<HashBuildPlan<'a, 'plan>> {
+    fn prepare(self) -> Result<HashBuildPlan<'a, 'plan>> {
         let materialized_input = self
             .t_ctx
             .materialized_build_inputs
@@ -97,7 +98,7 @@ impl<'a, 'plan> HashBuildPlanner<'a, 'plan> {
         let materialized_cursor_id = materialized_input.map(|input| input.cursor_id);
         let num_keys = self.hash_join_op.join_keys.len();
 
-        let mut key_affinities = String::new();
+        let mut key_affinities = CompactString::default();
         for key_use in self.key_uses {
             key_affinities.push(key_use.affinity.aff_mask());
         }
@@ -206,7 +207,7 @@ impl<'a, 'plan> HashBuildPlanner<'a, 'plan> {
 
 impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
     /// Emit the fresh hash build after planning has fixed its configuration.
-    pub(super) fn emit(self) -> Result<HashBuildPayloadInfo> {
+    fn emit(self) -> Result<HashBuildPayloadInfo> {
         let Self { planner, config } = self;
         let build_table =
             &planner.table_references.joined_tables()[planner.hash_join_op.build_table_idx];
@@ -894,7 +895,7 @@ pub(super) struct HashProbeCloseOutcome {
     /// Preassigned label anchored at the point semi/anti-join `label_next_outer`
     /// labels should target. Callers link their labels to it via
     /// `ProgramBuilder::link_label_to_other_label`.
-    pub semi_anti_next_anchor: Option<BranchOffset>,
+    pub(super) semi_anti_next_anchor: Option<BranchOffset>,
 }
 
 /// Close-loop path of a hash-join probe.
@@ -1180,14 +1181,14 @@ fn payload_regs(start_reg: Option<usize>, num_payload: usize) -> Range<usize> {
 }
 
 /// Grace Hash Join processing loop after the probe cursor is exhausted.
-pub(crate) struct GraceHashLoop;
+pub(super) struct GraceHashLoop;
 
 impl GraceHashLoop {
     /// Emit VDBE-driven grace hash join processing loop.
     /// Uses the shared inner body via `Goto match_found_label` and `grace_flag_reg`
     /// dispatch so that aggregates, LIMIT, ORDER BY, etc. all work naturally.
     /// At runtime, HashGraceInit is a no-op if the build side didn't spill.
-    pub fn emit<'a>(
+    pub(super) fn emit<'a>(
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx<'a>,
         hash_join_op: &HashJoinOp,

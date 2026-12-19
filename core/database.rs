@@ -77,10 +77,10 @@ pub struct DatabaseOpts {
     /// Open the database in MVCC mode. A database that is not in MVCC mode
     /// yet has its journal mode switched during open; read-only opens cannot
     /// write the conversion and keep the current mode.
-    pub enable_mvcc: bool,
-    pub enable_experimental_mvcc_passive_checkpoint: bool,
-    pub unsafe_testing: bool,
-    pub(crate) enable_load_extension: bool,
+    enable_mvcc: bool,
+    enable_experimental_mvcc_passive_checkpoint: bool,
+    pub(crate) unsafe_testing: bool,
+    enable_load_extension: bool,
 }
 
 impl DatabaseOpts {
@@ -203,7 +203,7 @@ impl EncryptionOpts {
 
     /// Parses the cipher name and the hex key, and checks that the key has the size that the
     /// cipher needs. It does not check the key against a database.
-    pub(crate) fn parse(&self) -> Result<(CipherMode, EncryptionKey)> {
+    fn parse(&self) -> Result<(CipherMode, EncryptionKey)> {
         let cipher = CipherMode::try_from(self.cipher.as_str())?;
         let key = EncryptionKey::from_hex_string(&self.hexkey)?;
         cipher.check_key_size(&key)?;
@@ -416,7 +416,7 @@ pub enum OpenDbAsyncPhase {
 }
 
 /// Result of [`Database::read_db_header_buf`].
-pub(crate) enum DbHeaderRead {
+enum DbHeaderRead {
     /// The full 512-byte header was read.
     Full(Arc<Buffer>),
     /// The file is shorter than the header. Only the first `len` bytes of
@@ -943,7 +943,7 @@ const CUSTOM_TYPES_REMOVED: &str =
 
 impl Database {
     /// Returns true if this database is backed by MemoryIO.
-    pub fn is_in_memory_db(&self) -> bool {
+    pub(crate) fn is_in_memory_db(&self) -> bool {
         is_memory_like(&self.path)
     }
 
@@ -2515,7 +2515,7 @@ impl Database {
         }
     }
 
-    pub fn get_database_canonical_path(&self) -> String {
+    pub(crate) fn get_database_canonical_path(&self) -> String {
         if self.is_in_memory_db() {
             // For in-memory databases, SQLite shows empty string
             String::new()
@@ -3291,7 +3291,7 @@ impl Database {
     }
 
     #[cfg(host_shared_wal)]
-    pub(crate) fn open_shared_wal_coordination_for_open(
+    fn open_shared_wal_coordination_for_open(
         &self,
     ) -> Result<Option<Arc<MappedSharedWalCoordination>>> {
         self.open_shared_wal_coordination_inner()
@@ -3941,7 +3941,7 @@ impl Database {
         self.dialect.as_ref()
     }
 
-    pub fn register_virtual_table(&self, table: Arc<VirtualTable>) -> Result<String> {
+    pub(crate) fn register_virtual_table(&self, table: Arc<VirtualTable>) -> Result<String> {
         let name = table.name.clone();
         self.with_schema_mut(|schema| schema.add_virtual_table(NamespaceId::ROOT, table))?;
         Ok(name)
@@ -3975,11 +3975,11 @@ impl Database {
         self.mv_store.load()
     }
 
-    pub fn experimental_views_enabled(&self) -> bool {
+    pub(crate) fn experimental_views_enabled(&self) -> bool {
         self.opts.enable_views
     }
 
-    pub fn experimental_index_method_enabled(&self) -> bool {
+    pub(crate) fn experimental_index_method_enabled(&self) -> bool {
         self.opts.enable_index_method
     }
 
@@ -3987,27 +3987,27 @@ impl Database {
         self.opts.enable_encryption
     }
 
-    pub fn experimental_autovacuum_enabled(&self) -> bool {
+    pub(crate) fn experimental_autovacuum_enabled(&self) -> bool {
         self.opts.enable_autovacuum
     }
 
-    pub fn experimental_vacuum_enabled(&self) -> bool {
+    pub(crate) fn experimental_vacuum_enabled(&self) -> bool {
         self.opts.enable_vacuum
     }
 
-    pub fn experimental_mvcc_passive_checkpoint_enabled(&self) -> bool {
+    pub(crate) fn experimental_mvcc_passive_checkpoint_enabled(&self) -> bool {
         self.opts.enable_experimental_mvcc_passive_checkpoint
     }
 
-    pub fn experimental_attach_enabled(&self) -> bool {
+    pub(crate) fn experimental_attach_enabled(&self) -> bool {
         self.opts.enable_attach
     }
 
-    pub fn experimental_multiprocess_wal_enabled(&self) -> bool {
+    pub(crate) fn experimental_multiprocess_wal_enabled(&self) -> bool {
         self.opts.enable_multiprocess_wal
     }
 
-    pub fn experimental_without_rowid_enabled(&self) -> bool {
+    pub(crate) fn experimental_without_rowid_enabled(&self) -> bool {
         self.opts.enable_without_rowid
     }
 
