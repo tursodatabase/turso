@@ -5361,6 +5361,91 @@ fn commit_between_checkpoint_snapshot_and_collection_survives_restart() {
     );
 }
 
+/// A setval that commits while a passive checkpoint is between its pager commit and its
+/// publish keeps its row. The checkpoint planned, from its snapshot, to delete the older
+/// row at the same key.
+#[test]
+fn setval_during_passive_checkpoint_publish_keeps_its_value() {
+    let mut db = MvccTestDbNoConn::new_with_random_db_passive();
+    {
+        let setup = db.connect();
+        setup
+            .execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+            .unwrap();
+        setup.execute("CREATE SEQUENCE s START WITH 1").unwrap();
+        // Sequence compaction only runs on a backing table that has a root page in the
+        // database file.
+        setup.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        // nextval in BEGIN CONCURRENT does not delete older rows, so the backing table
+        // keeps keys 1, 2 and 3 until a checkpoint compacts it.
+        for expected in 1..=3 {
+            setup.execute("BEGIN CONCURRENT").unwrap();
+            let rows = get_rows(&setup, "SELECT nextval('s')");
+            assert_eq!(rows[0][0].as_int().unwrap(), expected);
+            setup.execute("COMMIT").unwrap();
+        }
+        setup
+            .execute("PRAGMA mvcc_checkpoint_threshold = -1")
+            .unwrap();
+
+        // The auto-checkpoint after this INSERT plans to delete keys 1 and 2 and keep
+        // key 3. It stops after its pager commit and before its publish.
+        let ckpt_conn = db.connect();
+        ckpt_conn
+            .execute("PRAGMA mvcc_checkpoint_threshold = 0")
+            .unwrap();
+        let park = FixedYieldInjector::new([CheckpointYieldPoint::BeforePublishWindow.point()]);
+        ckpt_conn.set_yield_injector(Some(park.clone()));
+        let mut checkpoint = ckpt_conn.prepare("INSERT INTO t VALUES (1)").unwrap();
+        let io = ckpt_conn.get_pager().io.clone();
+        let mut parked = false;
+        for _ in 0..200_000 {
+            match checkpoint.step().unwrap() {
+                turso_core::StepResult::Yield | turso_core::StepResult::IO => {
+                    if park.is_empty() {
+                        parked = true;
+                        break;
+                    }
+                    io.step().unwrap();
+                }
+                turso_core::StepResult::Done => break,
+                other => panic!("unexpected checkpoint step: {other:?}"),
+            }
+        }
+        ckpt_conn.set_yield_injector(None);
+        assert!(parked, "checkpoint should stop before its publish");
+
+        // setval deletes keys 1, 2 and 3 and inserts a new row at key 2.
+        let writer = db.connect();
+        let rows = get_rows(&writer, "SELECT setval('s', 2)");
+        assert_eq!(rows[0][0].as_int().unwrap(), 2);
+
+        drive_statement_to_done(&mut checkpoint, &io);
+        drop(checkpoint);
+
+        let reader = db.connect();
+        let rows = get_rows(&reader, "SELECT nextval('s')");
+        assert_eq!(
+            rows[0][0].as_int().unwrap(),
+            3,
+            "nextval after setval('s', 2) must return 3"
+        );
+    }
+
+    // Recovery replays the logical log on top of the checkpointed database file.
+    db.restart();
+    let conn = db.connect();
+    let rows = get_rows(&conn, "SELECT nextval('s')");
+    assert_eq!(rows[0][0].as_int().unwrap(), 4);
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    drop(conn);
+
+    db.restart();
+    let conn = db.connect();
+    let rows = get_rows(&conn, "SELECT nextval('s')");
+    assert_eq!(rows[0][0].as_int().unwrap(), 5);
+}
+
 fn conflict_abort_ckpt_indexed_update_body(db: MvccTestDbNoConn) {
     let conn = db.connect();
     // NUMERIC UNIQUE column => autoindex, mirroring empty_leaf_594 in the trace.
