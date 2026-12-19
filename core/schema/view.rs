@@ -9,7 +9,8 @@ use crate::translate::plan::{
     left_using_column_sources, unqualified_column_sources, ColumnLookup, JoinInfo, JoinType,
 };
 use crate::util::{
-    extract_column_name_from_expr, normalize_ident, type_from_name, visit_select, AstVisitor,
+    extract_column_name_from_expr, normalize_ident, sqlite_from_group, type_from_name,
+    visit_select, AstVisitor, FromGroup,
 };
 use crate::vdbe::affinity::Affinity;
 use crate::{
@@ -191,7 +192,11 @@ fn view_source_from_select_table(
                 join_info: None,
             })
         }
-        ast::SelectTable::Sub(from, alias) if from.joins.is_empty() => {
+        // view_sources_from_clause took away the parentheses of a join that
+        // starts the FROM clause without an alias, so this join is not one.
+        ast::SelectTable::Sub(from, alias)
+            if sqlite_from_group(from, alias.as_ref(), false) == FromGroup::Lift =>
+        {
             let mut source_table = from.select.as_ref().clone();
             match &mut source_table {
                 ast::SelectTable::Table(_, source_alias, _)
@@ -299,15 +304,32 @@ fn view_sources_from_clause(
     ctes: &HashMap<String, ViewColumnSchema>,
     tables: &mut Vec<ViewTable>,
 ) -> Result<Vec<ViewSource>> {
-    let first = view_source_from_select_table(namespace, &from.select, schema, ctes, tables)?;
+    // As SQLite's parser, take away the parentheses of the joins that start
+    // the FROM clause without an alias: their items are items of the FROM
+    // clause, before the joins that follow them.
+    let mut first = from.select.as_ref();
+    let mut groups = Vec::new();
+    while let ast::SelectTable::Sub(group, alias) = first {
+        if sqlite_from_group(group, alias.as_ref(), true) != FromGroup::Splice {
+            break;
+        }
+        groups.push(group);
+        first = group.select.as_ref();
+    }
+    let joins: Vec<&ast::JoinedSelectTable> = groups
+        .iter()
+        .rev()
+        .flat_map(|group| &group.joins)
+        .chain(&from.joins)
+        .collect();
+    let first = view_source_from_select_table(namespace, first, schema, ctes, tables)?;
     let mut sources = vec![first];
     // SQLite enables strict USING checks for the full list when any join keeps right rows.
-    let has_right_or_full_join = from
-        .joins
+    let has_right_or_full_join = joins
         .iter()
         .any(|join| JoinType::from_join_operator(&join.operator).keeps_right_rows());
 
-    for join in &from.joins {
+    for join in joins {
         let right = view_source_from_select_table(namespace, &join.table, schema, ctes, tables)?;
         let natural = matches!(
             join.operator,
