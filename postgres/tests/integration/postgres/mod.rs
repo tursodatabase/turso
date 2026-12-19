@@ -22,5 +22,6 @@ mod schema_types;
 mod sequence;
 mod sql_functions;
 mod table;
+mod triggers;
 mod type_aliases;
 mod update_from;

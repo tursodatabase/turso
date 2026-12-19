@@ -40,7 +40,7 @@ use turso_pg_catalog::errcodes::{
 };
 use turso_pg_catalog::{
     CatalogTable, PgAttrdef, PgConstraint, PgDepend, PgDescription, PgEnum, PgIndex, PgInitPrivs,
-    PgNamespace, PgPolicy, PgSequence, PgType,
+    PgNamespace, PgPolicy, PgSequence, PgTrigger, PgType,
 };
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::role_keyword::RoleKeyword;
@@ -859,12 +859,14 @@ impl Dialect for PostgresDialect {
         namespace: NamespaceId,
         table: &str,
     ) -> Vec<Arc<turso_core::schema::Trigger>> {
-        // FIXME(pg-triggers): tursopg keeps its triggers in sqlite_schema.
-        // PostgreSQL keeps them in the catalog pg_trigger. When tursopg
-        // stores pg_trigger, a read of its rows replaces this.
-        schema
-            .get_triggers_for_table(namespace, table)
-            .cloned()
+        // The triggers of pg_trigger, and the triggers of sqlite_schema that
+        // execute test_assign, which a test build creates.
+        let class = crate::classes::class_catalog(schema)
+            .and_then(|classes| classes.get_by_name(namespace, table));
+        class
+            .into_iter()
+            .flat_map(|class| class.reltriggers.iter().cloned())
+            .chain(schema.get_triggers_for_table(namespace, table).cloned())
             .collect()
     }
 
@@ -1520,7 +1522,7 @@ fn namespaces_sorted(schema: &Schema) -> Vec<NamespaceId> {
 }
 
 /// The PostgreSQL schema name of `namespace`.
-fn schema_name_of(schema: &Schema, namespace: NamespaceId) -> &str {
+pub(crate) fn schema_name_of(schema: &Schema, namespace: NamespaceId) -> &str {
     schema.namespace_name(namespace).unwrap_or("")
 }
 
@@ -1730,7 +1732,8 @@ macro_rules! builtin_catalogs {
             $(($table::CATALOG_OID, $name, RelationKind::$kind, $shared),)*
             // catalog_table registers the virtual tables for pg_attrdef,
             // pg_constraint, pg_depend, pg_description, pg_enum, pg_index,
-            // pg_init_privs, pg_namespace, pg_policy, pg_sequence and pg_type.
+            // pg_init_privs, pg_namespace, pg_policy, pg_sequence, pg_trigger
+            // and pg_type.
             (PgDepend::OID as i64, PgDepend::NAME, RelationKind::Table, false),
             (PgAttrdef::OID as i64, PgAttrdef::NAME, RelationKind::Table, false),
             (PgConstraint::OID as i64, PgConstraint::NAME, RelationKind::Table, false),
@@ -1742,6 +1745,7 @@ macro_rules! builtin_catalogs {
             (PgNamespace::OID as i64, PgNamespace::NAME, RelationKind::Table, false),
             (PgPolicy::OID as i64, PgPolicy::NAME, RelationKind::Table, false),
             (PgSequence::OID as i64, PgSequence::NAME, RelationKind::Table, false),
+            (PgTrigger::OID as i64, PgTrigger::NAME, RelationKind::Table, false),
         ];
 
         fn register_builtin_catalogs(mut options: OpenOptions) -> OpenOptions {
@@ -3376,7 +3380,7 @@ impl SnapshotRows for PgTablesTable {
             tablespace name,
             hasindexes INTEGER,
             hasrules INTEGER,
-            hastriggers INTEGER,
+            hastriggers BOOLEAN,
             rowsecurity INTEGER
         ) STRICT";
     const TABLE_OID: Option<i64> = None;
@@ -3390,6 +3394,10 @@ impl SnapshotRows for PgTablesTable {
 
         for (namespace, name, table) in tables {
             let btree = table.btree().expect("user tables are B-trees");
+            // As pg_class.relhastriggers says it.
+            let has_triggers = crate::classes::class_catalog(&schema)
+                .and_then(|classes| classes.get_by_name(namespace, &name))
+                .is_some_and(|class| !class.reltriggers.is_empty());
             rows.push(vec![
                 Value::build_text(schema_name_of(&schema, namespace).to_string()), // schemaname
                 Value::Text(btree.name.as_str().to_string().into()),               // tablename
@@ -3397,7 +3405,7 @@ impl SnapshotRows for PgTablesTable {
                 Value::Null,        // tablespace
                 Value::from_i64(0), // hasindexes
                 Value::from_i64(0), // hasrules
-                Value::from_i64(0), // hastriggers
+                Value::from_i64(i64::from(has_triggers)),
                 Value::from_i64(0), // rowsecurity
             ]);
         }
@@ -3902,11 +3910,6 @@ fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions {
         },
     );
 
-    options = options.native_module(
-        "pg_trigger",
-        VTabKind::TableValuedFunction,
-        EmptyPgCatalogTable { create_sql: "CREATE TABLE pg_trigger (oid INTEGER, tgrelid INTEGER, tgname name, tgfoid INTEGER, tgtype INTEGER, tgenabled \"char\", tgisinternal INTEGER, tgconstrrelid INTEGER, tgconstrindid INTEGER, tgconstraint INTEGER, tgdeferrable INTEGER, tginitdeferred INTEGER, tgnargs INTEGER, tgattr INT2VECTOR, tgargs TEXT, tgqual TEXT, tgoldtable name, tgnewtable name, tgparentid INTEGER, tableoid INTEGER HIDDEN) STRICT".to_string() },
-    );
     options = options.native_module(
         "pg_statistic_ext",
         VTabKind::TableValuedFunction,
@@ -6272,7 +6275,6 @@ mod tests {
             "pg_settings",
             "pg_extension",
             "pg_policies",
-            "pg_trigger",
             "pg_statistic_ext",
             "pg_inherits",
             "pg_rewrite",

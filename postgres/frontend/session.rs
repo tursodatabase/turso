@@ -1608,6 +1608,23 @@ impl DeferredOperation {
                             .into_iter()
                             .collect()
                     }
+                    FrontendStmt::CreateTrigger(stmt) => {
+                        if conn.is_tx_read_only() {
+                            return Err(LimboError::ReadOnly);
+                        }
+                        vec![ast_statement(crate::triggers::create_statement(
+                            conn, stmt,
+                        )?)]
+                    }
+                    FrontendStmt::DropTrigger(stmt) => {
+                        if conn.is_tx_read_only() {
+                            return Err(LimboError::ReadOnly);
+                        }
+                        crate::triggers::drop_statement(conn, stmt)?
+                            .map(ast_statement)
+                            .into_iter()
+                            .collect()
+                    }
                     FrontendStmt::Truncate(stmt) => {
                         if conn.is_tx_read_only() {
                             return Err(LimboError::ReadOnly);
@@ -2539,6 +2556,8 @@ fn try_prepare_special(
         | FrontendStmt::DropRelations(_)
         | FrontendStmt::CreateFunction(_)
         | FrontendStmt::DropFunction(_)
+        | FrontendStmt::CreateTrigger(_)
+        | FrontendStmt::DropTrigger(_)
         | FrontendStmt::Truncate(_)
         | FrontendStmt::CopyFrom(_)
         | FrontendStmt::RefreshMatview(_)
@@ -2670,8 +2689,11 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
         FrontendStmt::CreateFunction(stmt) => {
             return check_create_function_in(conn, stmt.schema.as_deref())
         }
-        // Who may drop a function is decided when the function is found.
-        FrontendStmt::DropFunction(_) => return Ok(()),
+        // Who may drop a function is decided when the function is found,
+        // and who may create or drop a trigger when its table is found.
+        FrontendStmt::DropFunction(_)
+        | FrontendStmt::CreateTrigger(_)
+        | FrontendStmt::DropTrigger(_) => return Ok(()),
         FrontendStmt::CopyFrom(stmt) => {
             PermissionDenied::privilege(Action::Read, Object::File(stmt.filename.clone()))
         }

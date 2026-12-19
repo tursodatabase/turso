@@ -345,30 +345,6 @@ expect {
 expect @tursopg error {
 }
 
-# A trigger name is unique for each table in PostgreSQL. tursopg keeps the
-# rule of SQLite: a trigger name is unique in the database.
-@compat-gap "syntax:trigger-name"
-test trigger-name-on-two-tables {
-    CREATE TABLE users (a int, updated int);
-    CREATE TABLE posts (a int, updated int);
-    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
-    BEGIN
-        NEW.updated := 0;
-        RETURN NEW;
-    END $$;
-    CREATE TRIGGER set_updated BEFORE INSERT ON users FOR EACH ROW EXECUTE FUNCTION f();
-    CREATE TRIGGER set_updated BEFORE INSERT ON posts FOR EACH ROW EXECUTE FUNCTION f();
-    INSERT INTO users VALUES (1, 5);
-    INSERT INTO posts VALUES (1, 5);
-    SELECT (SELECT updated FROM users), (SELECT updated FROM posts);
-}
-expect {
-    0|0
-}
-@sqlstate 0A000
-expect @tursopg error {
-}
-
 @compat-gap "syntax:trigger-instead-of"
 test instead-of-trigger {
     CREATE TABLE t (a int);

@@ -294,7 +294,7 @@ fn lookup_namespaces(conn: &Arc<Connection>, schema_name: Option<&str>) -> Vec<N
 
 /// PostgreSQL's error for a relation name, written with or without a
 /// schema, that names no relation.
-fn undefined_relation(schema_name: Option<&str>, name: &str) -> LimboError {
+pub(crate) fn undefined_relation(schema_name: Option<&str>, name: &str) -> LimboError {
     let name = match schema_name {
         Some(schema_name) => format!("{schema_name}.{name}"),
         None => name.to_string(),

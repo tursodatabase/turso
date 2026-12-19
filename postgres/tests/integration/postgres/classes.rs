@@ -1622,6 +1622,7 @@ fn assert_implemented_catalog_rows(conn: &Arc<Connection>) {
         "pg_sequences",
         "pg_settings",
         "pg_tables",
+        "pg_trigger",
         "pg_type",
     ];
     let expected: Vec<_> = expected
