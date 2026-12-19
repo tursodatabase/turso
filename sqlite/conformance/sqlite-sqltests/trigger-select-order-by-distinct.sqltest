@@ -1,0 +1,38 @@
+@database :memory:
+
+# SQLite drops the ORDER BY and the DISTINCT of a SELECT statement in a
+# trigger body before it finds the tables of the statement, because the
+# trigger does not use the rows (IgnorableOrderby and IgnorableDistinct in
+# sqlite3Select). Turso keeps them. The differential fuzzer found this
+# difference, and avoids it as the known gap
+# TriggerSelectKeepsOrderByAndDistinct.
+
+# The table that the ORDER BY names is dropped. SQLite does not look for it.
+@skip "TriggerSelectKeepsOrderByAndDistinct: Turso fails with no such table: m"
+test trigger-select-order-by-names-a-dropped-table {
+    CREATE TABLE t(a);
+    CREATE TABLE m(x);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT a FROM t ORDER BY (SELECT x FROM m); END;
+    DROP TABLE m;
+    INSERT INTO t VALUES (1);
+    SELECT a FROM t;
+}
+expect {
+    1
+}
+
+# Without DISTINCT, LIMIT 2 stops the SELECT before the row that overflows.
+@skip "TriggerSelectKeepsOrderByAndDistinct: Turso fails with integer overflow"
+test trigger-select-distinct-with-limit {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (1), (2);
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr AFTER INSERT ON log BEGIN
+        SELECT DISTINCT CASE WHEN a = 2 THEN abs(-9223372036854775807 - 1) ELSE a END FROM t LIMIT 2;
+    END;
+    INSERT INTO log VALUES (1);
+    SELECT count(*) FROM log;
+}
+expect {
+    1
+}
