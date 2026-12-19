@@ -4824,29 +4824,9 @@ fn table_reference_exists_after_rename(
     trigger_database_id: usize,
     altered_database_id: usize,
 ) -> bool {
-    let lookup_namespace = if let Some(db_name) = explicit_db_name {
-        resolver
-            .resolve_namespace(&ast::QualifiedName::fullname(
-                ast::Name::exact(db_name.to_string()),
-                ast::Name::exact(table_name.to_string()),
-            ))
-            .ok()
-    } else if trigger_database_id == crate::TEMP_DB_ID {
-        if resolver.with_schema(crate::TEMP_DB_ID, |s| {
-            s.get_table(NamespaceId::ROOT, table_name).is_some()
-                || s.get_view(NamespaceId::ROOT, table_name).is_some()
-                || s.get_materialized_view(NamespaceId::ROOT, table_name)
-                    .is_some()
-        }) {
-            Some(NamespaceRef::root_of(crate::TEMP_DB_ID))
-        } else {
-            Some(NamespaceRef::root_of(crate::MAIN_DB_ID))
-        }
-    } else {
-        Some(NamespaceRef::root_of(trigger_database_id))
-    };
-
-    let Some(lookup_namespace) = lookup_namespace else {
+    let Some(lookup_namespace) =
+        trigger_table_namespace(resolver, trigger_database_id, table_name, explicit_db_name)
+    else {
         return false;
     };
 
@@ -5324,6 +5304,15 @@ fn collect_one_select_output_columns(
     crate::schema::alter_table::output_column_aliases(rules, one_select)
 }
 
+/// The namespace where a trigger of the database `trigger_database_id`
+/// finds the table `table_name`, which `explicit_db_name` qualifies if the
+/// trigger writes a database, as SQLite finds it when ALTER TABLE reads the
+/// trigger again. A trigger of a database finds its tables there. A TEMP
+/// trigger finds an unqualified name as a statement does, in the search
+/// order with the temp schema first, the rule of
+/// [super::trigger_exec::temp_trigger_is_on] for a trigger whose database is
+/// not known. A qualified name is found by the name of its database, so a
+/// database that was detached and attached again is found.
 fn trigger_table_namespace(
     resolver: &Resolver,
     trigger_database_id: usize,
@@ -5338,13 +5327,7 @@ fn trigger_table_namespace(
             ))
             .ok()
     } else if trigger_database_id == crate::TEMP_DB_ID {
-        if resolver.with_schema(crate::TEMP_DB_ID, |s| {
-            super::trigger_exec::has_temp_object(s, table_name)
-        }) {
-            Some(NamespaceRef::root_of(crate::TEMP_DB_ID))
-        } else {
-            Some(NamespaceRef::root_of(crate::MAIN_DB_ID))
-        }
+        resolver.catalog.find_unqualified_table(table_name)
     } else {
         Some(NamespaceRef::root_of(trigger_database_id))
     }

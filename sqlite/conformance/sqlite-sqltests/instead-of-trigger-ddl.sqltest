@@ -316,6 +316,55 @@ expect {
     c
 }
 
+# An unqualified TEMP trigger on a view of an attached database is on that
+# view, as the name finds it in the search order. RENAME COLUMN and RENAME
+# TO of the table of the view keep the trigger.
+@skip-if mvcc "attach is not supported for mvcc"
+test rename-table-of-attached-view-with-unqualified-temp-trigger {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t(a, b);
+    CREATE VIEW aux.v AS SELECT a, b FROM t;
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER tr INSTEAD OF INSERT ON v BEGIN INSERT INTO log VALUES (new.b); END;
+    ALTER TABLE aux.t RENAME COLUMN a TO z;
+    SELECT sql FROM aux.sqlite_schema WHERE name = 'v';
+    ALTER TABLE aux.t RENAME TO t2;
+    SELECT name, tbl_name FROM sqlite_temp_schema;
+}
+expect {
+    CREATE VIEW v AS SELECT z, b FROM t
+    tr|v
+}
+
+# An unqualified TEMP trigger on a table of an attached database is on that
+# table, as the name finds it in the search order. RENAME TO of the table
+# rewrites the trigger, and the trigger fires on the renamed table. The text
+# of a TEMP trigger in sqlite_temp_schema has another form in Turso, so the
+# tests read tbl_name.
+@skip-if mvcc "attach is not supported for mvcc"
+test rename-table-of-attached-table-with-unqualified-temp-trigger {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t(a);
+    CREATE TEMP TRIGGER tr AFTER INSERT ON t BEGIN SELECT RAISE(ABORT, 'tr fired'); END;
+    ALTER TABLE aux.t RENAME TO t2;
+    SELECT name, tbl_name FROM sqlite_temp_schema WHERE type = 'trigger';
+}
+expect {
+    tr|t2
+}
+
+@skip-if mvcc "attach is not supported for mvcc"
+test renamed-attached-table-fires-unqualified-temp-trigger {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t(a);
+    CREATE TEMP TRIGGER tr AFTER INSERT ON t BEGIN SELECT RAISE(ABORT, 'tr fired'); END;
+    ALTER TABLE aux.t RENAME TO t2;
+    INSERT INTO aux.t2 VALUES (1);
+}
+expect error {
+    ^tr fired$
+}
+
 test rename-column-with-instead-of-trigger-that-is-already-wrong {
     CREATE TABLE t(a, b);
     CREATE VIEW v AS SELECT * FROM t;

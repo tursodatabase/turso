@@ -925,13 +925,6 @@ pub(super) fn temp_trigger_is_on(
     }
 }
 
-/// Whether the temp schema `temp_schema` has a table or a view named `name`,
-/// which an unqualified TEMP trigger on `name` is on.
-pub(super) fn has_temp_object(temp_schema: &crate::schema::Schema, name: &str) -> bool {
-    temp_schema.get_table(NamespaceId::ROOT, name).is_some()
-        || temp_schema.get_view(NamespaceId::ROOT, name).is_some()
-}
-
 /// Returns true when `trigger` fires for a statement of kind `event` that
 /// assigns the columns `updated_column_names`.
 fn trigger_fires_on_event(
