@@ -432,3 +432,160 @@ fn test_descending_sequence_compaction() {
         "after restart, descending seq should resume from most advanced value"
     );
 }
+
+/// A reload after an external restore can fail after it published the
+/// restored state. Statements and checkpoints then fail until a reload
+/// succeeds, so that no connection reads or writes the state of before the
+/// restore. The next reload gives the restored rows.
+#[test]
+fn test_failed_reload_after_external_restore_blocks_statements_until_a_reload_succeeds() {
+    use crate::queued_io::{QueuedIo, QueuedIoOpKind};
+    use std::sync::Arc;
+    use turso_core::{
+        CheckpointMode, ConnectOpts, Database, DatabaseOpts, EncryptionKey, EncryptionOpts,
+        LimboError, OpenFlags, PlatformIO, SessionRole, Value,
+    };
+    use turso_sqlite::SqliteDialect;
+
+    const KEY: &str = "b1bbfda4f589dc9daaf004fe21111e00dc00c98237102f5c7002a5669fc76327";
+    let texts = |values: &[&'static str]| -> Vec<Vec<Value>> {
+        values.iter().map(|v| vec![Value::build_text(*v)]).collect()
+    };
+    let copy_files = |from: &str, to: &str| {
+        for suffix in ["", "-wal", "-log"] {
+            std::fs::copy(format!("{from}{suffix}"), format!("{to}{suffix}")).unwrap();
+        }
+    };
+    let is_blocked = |error: Option<&LimboError>| matches!(error, Some(LimboError::InvalidArgument(message)) if message.contains("reload"));
+    // Each fault fails the reload when it hits the I/O of the reload after the
+    // first `allowed` operations of its kind on its file.
+    let faults = [
+        ("", QueuedIoOpKind::Pread),
+        ("-wal", QueuedIoOpKind::Truncate),
+    ];
+    for encrypted in [false, true] {
+        let open = |io: Arc<QueuedIo>, path: &str| {
+            let (opts, encryption, key) = if encrypted {
+                (
+                    DatabaseOpts::new().with_mvcc(true).with_encryption(true),
+                    Some(EncryptionOpts {
+                        cipher: "aegis256".to_string(),
+                        hexkey: KEY.to_string(),
+                    }),
+                    Some(EncryptionKey::from_hex_string(KEY).unwrap()),
+                )
+            } else {
+                (DatabaseOpts::new().with_mvcc(true), None, None)
+            };
+            let db = Database::open_file_with_flags(
+                io,
+                path,
+                OpenFlags::default(),
+                opts,
+                encryption,
+                Arc::new(SqliteDialect),
+            )
+            .unwrap();
+            let conn = db
+                .connect(ConnectOpts::new(SessionRole::Superuser).with_encryption_key(key))
+                .unwrap();
+            (db, conn)
+        };
+        for (suffix, kind) in faults {
+            let mut blocked = 0;
+            let mut reloaded = false;
+            for allowed in 0..50 {
+                let dir = tempfile::TempDir::new().unwrap();
+                let path = dir.path().join("restore.db").to_str().unwrap().to_owned();
+                let backup = dir.path().join("backup.db").to_str().unwrap().to_owned();
+                let case = format!("encrypted={encrypted} {kind:?} on {suffix:?} after {allowed}");
+                let io = Arc::new(QueuedIo::new_with_io(Arc::new(PlatformIO::new().unwrap())));
+                let (db, conn) = open(io.clone(), &path);
+                conn.execute("CREATE TABLE t(v TEXT)").unwrap();
+                conn.execute("INSERT INTO t VALUES ('a')").unwrap();
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+                copy_files(&path, &backup);
+                conn.execute("INSERT INTO t VALUES ('b')").unwrap();
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+                conn.execute("INSERT INTO t VALUES ('c')").unwrap();
+                // Restore the files of the backup in place, as the sync engine does.
+                copy_files(&backup, &path);
+
+                io.fault_after(format!("{path}{suffix}"), kind, allowed);
+                let reload = conn.reload_wal_after_external_restore();
+                io.clear_fault();
+                if reload.is_ok() {
+                    assert_eq!(
+                        get_rows(&conn, "SELECT v FROM t ORDER BY v"),
+                        texts(&["a"]),
+                        "{case}"
+                    );
+                    reloaded = true;
+                    break;
+                }
+                let select = conn
+                    .prepare("SELECT v FROM t")
+                    .and_then(|mut stmt| stmt.run_collect_rows());
+                if !is_blocked(select.as_ref().err()) {
+                    // The reload failed before it published the restored state.
+                    // Then the live state stays, and the caller puts back its files.
+                    continue;
+                }
+                blocked += 1;
+                assert!(
+                    is_blocked(conn.execute("INSERT INTO t VALUES ('x')").err().as_ref()),
+                    "{case}"
+                );
+                assert!(
+                    is_blocked(
+                        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                            .err()
+                            .as_ref()
+                    ),
+                    "{case}"
+                );
+                let checkpoint = conn.checkpoint(CheckpointMode::Truncate {
+                    upper_bound_inclusive: None,
+                });
+                assert!(
+                    is_blocked(checkpoint.as_ref().err()),
+                    "{case}: {checkpoint:?}"
+                );
+                let key = encrypted.then(|| EncryptionKey::from_hex_string(KEY).unwrap());
+                let other = db
+                    .connect(ConnectOpts::new(SessionRole::Superuser).with_encryption_key(key))
+                    .unwrap();
+                let select = other
+                    .prepare("SELECT v FROM t")
+                    .and_then(|mut stmt| stmt.run_collect_rows());
+                assert!(is_blocked(select.as_ref().err()), "{case}: {select:?}");
+                drop(other);
+
+                conn.reload_wal_after_external_restore().unwrap();
+                assert_eq!(
+                    get_rows(&conn, "SELECT v FROM t ORDER BY v"),
+                    texts(&["a"]),
+                    "{case}"
+                );
+                conn.execute("INSERT INTO t VALUES ('d')").unwrap();
+                assert_integrity_ok(&conn);
+                conn.close().unwrap();
+                drop(db);
+                let (_db, conn) = open(io, &path);
+                assert_eq!(
+                    get_rows(&conn, "SELECT v FROM t ORDER BY v"),
+                    texts(&["a", "d"]),
+                    "{case}"
+                );
+            }
+            assert!(
+                blocked > 0,
+                "encrypted={encrypted} {kind:?}{suffix}: no reload failed after the publication"
+            );
+            assert!(
+                reloaded,
+                "encrypted={encrypted} {kind:?}{suffix}: no reload succeeded"
+            );
+        }
+    }
+}
