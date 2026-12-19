@@ -1328,7 +1328,9 @@ pub struct Schema {
     /// The views met before the names of the namespaces were
     /// loaded, built once they are. A view body names tables by their
     /// namespace, so a view cannot be built until the names are known.
-    pending_views: Option<UnbuiltViews>,
+    /// Boxed because few schemas have such views, and each database and
+    /// each copy of its schema keeps this field.
+    pending_views: Option<Box<UnbuiltViews>>,
 
     /// What the dialect loaded from its own tables, such as the classes and
     /// roles of the PostgreSQL frontend. The steps of
@@ -1726,7 +1728,7 @@ impl Schema {
         }
         self.namespace_names_loaded = true;
         if let Some(pending) = self.pending_views.take() {
-            self.populate_views(dialect, pending)?;
+            self.populate_views(dialect, *pending)?;
         }
         Ok(())
     }
@@ -4299,7 +4301,7 @@ impl Schema {
             // A view body names tables by their namespace, so the views wait
             // for the names of the namespaces. No index is on a view: CREATE
             // INDEX refuses views.
-            let pending = self.pending_views.get_or_insert_with(UnbuiltViews::default);
+            let pending = self.pending_views.get_or_insert_with(Box::default);
             pending.view_info.extend(views.view_info);
             pending.dbsp_state_roots.extend(views.dbsp_state_roots);
             pending
