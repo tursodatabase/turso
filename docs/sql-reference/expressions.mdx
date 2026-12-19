@@ -376,6 +376,8 @@ SELECT * FROM products
 WHERE price > (SELECT AVG(price) FROM products);
 ```
 
+The build and probe of a hash join use the same result for an uncorrelated scalar subquery.
+
 The `ORDER BY` of a subquery cannot name a column of an outer query, as in SQLite. It can name a result column of the subquery, and that result column can read an outer column:
 
 ```sql
