@@ -13,17 +13,17 @@ use syn::{
     Path, ReturnType, Signature, Token, TraitItem, TraitItemFn, Type,
 };
 
-pub fn delegatable(attr: TokenStream, item: TokenStream) -> TokenStream {
+pub(crate) fn delegatable(attr: TokenStream, item: TokenStream) -> TokenStream {
     let result = expand_delegatable(attr, item.clone());
     item_or_error(item, result)
 }
 
-pub fn delegate(attr: TokenStream, item: TokenStream) -> TokenStream {
+pub(crate) fn delegate(attr: TokenStream, item: TokenStream) -> TokenStream {
     let result = expand_delegate(attr, item.clone());
     item_or_error(item, result)
 }
 
-pub fn delegate_impl(input: TokenStream) -> TokenStream {
+pub(crate) fn delegate_impl(input: TokenStream) -> TokenStream {
     match syn::parse2::<DelegateImplInput>(input) {
         Ok(input) => expand_delegate_impl(input),
         Err(error) => error.to_compile_error(),
