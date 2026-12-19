@@ -132,6 +132,7 @@ impl Trigger {
     /// database that is not temp, which the catalog of a dialect stores.
     /// `catalog_data` is what the catalog keeps for it. The dialect gives it
     /// to core in [crate::dialect::Dialect::table_triggers].
+    #[turso_macros::keep_visibility("a dialect makes the triggers of its catalog with it")]
     pub fn of_catalog(
         name: String,
         table_name: String,
@@ -153,6 +154,7 @@ impl Trigger {
     }
 
     /// What the catalog that stores the trigger keeps for it.
+    #[turso_macros::keep_visibility("a dialect reads the data of its triggers with it")]
     pub fn catalog_data(&self) -> &(dyn std::any::Any + Send + Sync) {
         self.catalog_data.as_ref()
     }

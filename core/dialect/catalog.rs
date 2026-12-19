@@ -632,7 +632,7 @@ pub struct DropFunction<'a> {
 /// A trigger that runs a function that a user defines, which `CREATE
 /// TRIGGER ... EXECUTE FUNCTION` creates on `table`. The engine does not
 /// store such triggers: a catalog that stores none refuses the statement.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, turso_macros::KeepVisibility)]
 pub struct CreateFunctionTrigger<'a> {
     pub name: &'a ast::Name,
     pub time: ast::TriggerTime,
@@ -642,6 +642,7 @@ pub struct CreateFunctionTrigger<'a> {
     /// The function, with the namespace that has it.
     pub function: &'a ast::QualifiedName,
     /// The arguments that the trigger gives the function.
+    #[keep_visibility("the catalog of a dialect reads it, and core does not")]
     pub arguments: &'a [String],
 }
 
