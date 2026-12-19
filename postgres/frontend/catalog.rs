@@ -163,6 +163,7 @@ impl Dialect for PostgresDialect {
 
     fn compile_trigger_body(
         &self,
+        _schema: &Schema,
         trigger: &turso_core::schema::Trigger,
         builder: &mut turso_core::trigger_body::TriggerBodyBuilder<'_>,
     ) -> Result<()> {
@@ -850,6 +851,21 @@ impl Dialect for PostgresDialect {
     // quoted name, as PostgreSQL does, makes this order the same.
     fn fires_triggers_in_name_order(&self) -> bool {
         true
+    }
+
+    fn table_triggers(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &str,
+    ) -> Vec<Arc<turso_core::schema::Trigger>> {
+        // FIXME(pg-triggers): tursopg keeps its triggers in sqlite_schema.
+        // PostgreSQL keeps them in the catalog pg_trigger. When tursopg
+        // stores pg_trigger, a read of its rows replaces this.
+        schema
+            .get_triggers_for_table(namespace, table)
+            .cloned()
+            .collect()
     }
 
     /// FIXME(registered-types): Core types the columns of the new table with the storage types of the engine. A column of a type that converts values is refused here. A copy of a smallint, integer, bigint or varchar(n) column is accepted, because its values stay what they are, but it is a plain column: it loses the range or length check, and a copied key is not described as its type. A CREATE TABLE AS that gives each column the registered type of its expression replaces this.

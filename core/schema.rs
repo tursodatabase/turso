@@ -63,13 +63,11 @@ type ViewsMap = HashMap<String, Arc<View>>;
 #[derive(Debug, Clone)]
 pub struct Trigger {
     pub name: String,
-    pub sql: String,
     pub(crate) table_name: String,
     pub time: crate::ast::TriggerTime,
     pub event: crate::ast::TriggerEvent,
     pub(crate) for_each_row: bool,
     pub(crate) when_clause: Option<crate::ast::Expr>,
-    pub commands: std::vec::Vec<crate::ast::TriggerCmd>,
     pub(crate) temporary: bool,
     /// For temp triggers that target a table in a specific database.
     /// - `None` — the trigger was created without a db qualifier and
@@ -83,6 +81,10 @@ pub struct Trigger {
     ///   `aux` is not attached). The trigger never fires against a
     ///   real db, which is the correct fail-safe behaviour.
     pub(crate) target_database_id: Option<usize>,
+    /// What the catalog that stores the trigger keeps for it. For a trigger
+    /// of `sqlite_schema`, this is a [`SqliteTriggerData`]. The code that
+    /// selects and fires triggers does not read it.
+    pub(crate) catalog_data: Arc<dyn std::any::Any + Send + Sync>,
 }
 
 impl Trigger {
@@ -93,7 +95,7 @@ impl Trigger {
         &self,
         dialect: &dyn crate::dialect::Dialect,
     ) -> Option<ast::Name> {
-        match crate::dialect::parse_statement(dialect, &self.sql) {
+        match crate::dialect::parse_statement(dialect, &SqliteTriggerData::of(self).sql) {
             Ok(Some(ast::Cmd::Stmt(ast::Stmt::CreateTrigger { tbl_name, .. }))) => {
                 tbl_name.namespace
             }
@@ -102,29 +104,27 @@ impl Trigger {
     }
 
     #[expect(clippy::too_many_arguments)]
-    pub fn new(
+    pub(crate) fn new(
         name: String,
-        sql: String,
         table_name: String,
         time: Option<crate::ast::TriggerTime>,
         event: crate::ast::TriggerEvent,
         for_each_row: bool,
         when_clause: Option<crate::ast::Expr>,
-        commands: std::vec::Vec<crate::ast::TriggerCmd>,
         temporary: bool,
         target_database_id: Option<usize>,
+        catalog_data: Arc<dyn std::any::Any + Send + Sync>,
     ) -> Self {
         Self {
             name,
-            sql,
             table_name,
             time: time.unwrap_or(crate::ast::TriggerTime::Before),
             event,
             for_each_row,
             when_clause,
-            commands,
             temporary,
             target_database_id,
+            catalog_data,
         }
     }
 }
@@ -213,11 +213,13 @@ mod foreign_key_columns;
 pub mod ident;
 mod indexes;
 pub(crate) mod load;
+mod sqlite_trigger_data;
 pub mod type_key;
 pub mod type_registry;
 pub mod view;
 
 pub use foreign_key_columns::{ForeignKeyColumn, ParentKeyColumn};
+pub use sqlite_trigger_data::SqliteTriggerData;
 
 /// Recursively rewrite `Expr::Id("value")` (case-insensitive) to `Expr::Id(col_name)`.
 fn rewrite_value_to_column(expr: &ast::Expr, col_name: &str) -> Box<ast::Expr> {
@@ -3259,7 +3261,8 @@ impl Schema {
         }
     }
 
-    pub(crate) fn get_triggers_for_table(
+    /// The triggers of `sqlite_schema` on table `table_name` of `namespace`.
+    pub fn get_triggers_for_table(
         &self,
         namespace: NamespaceId,
         table_name: &str,
@@ -5039,7 +5042,6 @@ impl Schema {
                     namespace,
                     Trigger::new(
                         trigger_name,
-                        sql.to_string(),
                         // Store the bare (unquoted) table name. `Name::to_string()`
                         // renders the quoted form (`"t1"`), which then fails every
                         // schema lookup since `normalize_ident` does not strip quotes.
@@ -5049,9 +5051,12 @@ impl Schema {
                         event,
                         for_each_row,
                         when_clause.map(|e| *e),
-                        commands,
                         temporary,
                         target_database_id,
+                        Arc::new(SqliteTriggerData {
+                            sql: sql.to_string(),
+                            commands,
+                        }),
                     ),
                     table_name,
                 )?;

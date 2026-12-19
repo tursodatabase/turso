@@ -1552,7 +1552,7 @@ fn any_trigger_inserts_into(
     let inserts_into_table = |schema: &schema::Schema, namespace: NamespaceId| {
         schema
             .triggers(namespace)
-            .flat_map(|trigger| trigger.commands.iter())
+            .flat_map(|trigger| schema::SqliteTriggerData::of(trigger).commands.iter())
             .any(|command| {
                 matches!(command, ast::TriggerCmd::Insert { tbl_name, .. }
                     if crate::schema::ident::same(resolver.schema().ident_rules(), tbl_name.as_str(), table_name))
