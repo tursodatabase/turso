@@ -126,25 +126,55 @@ fn push_text_with_escapes(
     first_escape: usize,
     escape_quote_and_backslash: bool,
 ) {
+    // SAFETY: the helper writes only slices of `text` and ASCII escapes, so
+    // the string stays valid UTF-8.
+    append_escaped_bytes(
+        unsafe { string.as_mut_vec() },
+        text,
+        scanned,
+        first_escape,
+        escape_quote_and_backslash,
+    );
+}
+
+/// Appends the escaped form of `text` to `out`, starting from the byte to
+/// escape at `first_escape`: segments of `text` as they are, with the bytes
+/// to escape replaced by their JSON escapes. This is the one escape table
+/// for JSON string output, used for JSON text and for JSONB payloads alike.
+#[inline(never)]
+fn append_escaped_bytes<E: for<'a> Extend<&'a u8>>(
+    out: &mut E,
+    text: &str,
+    scanned: &[u8],
+    first_escape: usize,
+    escape_quote_and_backslash: bool,
+) {
+    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut pos = 0;
     let mut len = first_escape;
     loop {
-        string.push_str(&text[pos..pos + len]);
+        out.extend(&text.as_bytes()[pos..pos + len]);
         pos += len;
         let Some(&b) = text.as_bytes().get(pos) else {
-            return;
+            break;
         };
         pos += 1;
         match b {
-            b'"' => string.push_str("\\\""),
-            b'\\' => string.push_str("\\\\"),
-            0x08 => string.push_str("\\b"),
-            0x0C => string.push_str("\\f"),
-            b'\n' => string.push_str("\\n"),
-            b'\r' => string.push_str("\\r"),
-            b'\t' => string.push_str("\\t"),
+            b'"' => out.extend(b"\\\""),
+            b'\\' => out.extend(b"\\\\"),
+            0x08 => out.extend(b"\\b"),
+            0x0C => out.extend(b"\\f"),
+            b'\n' => out.extend(b"\\n"),
+            b'\r' => out.extend(b"\\r"),
+            b'\t' => out.extend(b"\\t"),
             c => {
-                let _ = write!(string, "\\u{c:04x}");
+                // A control character without a short escape: \u00XX.
+                out.extend(b"\\u00");
+                let digits = [
+                    HEX_DIGITS[(c >> 4) as usize],
+                    HEX_DIGITS[(c & 0xF) as usize],
+                ];
+                out.extend(digits.iter());
             }
         }
         len = escape_free_len(
@@ -1056,6 +1086,47 @@ type ArrayIteratorItem = (usize, ArrayIteratorState);
 /// The key element of a member, in the document, its index and the state after it.
 type ObjectIteratorItem<'a> = (&'a [u8], usize, ObjectIteratorState);
 
+/// Builds the JSON text bytes for [Jsonb::normalize_for_constructor], with
+/// fallible growth and the engine value size limit.
+struct JsonTextBuilder {
+    bytes: ValueBlob,
+}
+
+impl JsonTextBuilder {
+    fn new() -> Self {
+        Self {
+            bytes: crate::alloc::vec![],
+        }
+    }
+
+    fn push(&mut self, byte: u8) -> PResult<()> {
+        self.reserve(1)?;
+        self.bytes.push(byte);
+        Ok(())
+    }
+
+    fn extend(&mut self, bytes: &[u8]) -> PResult<()> {
+        self.reserve(bytes.len())?;
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn reserve(&mut self, extra: usize) -> PResult<()> {
+        let new_len = self
+            .bytes
+            .len()
+            .checked_add(extra)
+            .filter(|&len| len <= crate::Value::MAX_BLOB_LENGTH as usize)
+            .ok_or(PError::TooBig)?;
+        if new_len > self.bytes.capacity() {
+            self.bytes
+                .try_reserve(extra)
+                .map_err(|_| PError::OutOfMemory)?;
+        }
+        Ok(())
+    }
+}
+
 impl Jsonb {
     pub fn empty() -> Self {
         Self {
@@ -1094,8 +1165,25 @@ impl Jsonb {
         self.data.append(&mut data);
     }
 
-    pub(crate) fn finalize_unsafe(&mut self, element_type: ElementType) -> Result<()> {
-        self.write_element_header(0, element_type, self.len() - 1, false)?;
+    pub(crate) fn finalize_unsafe(
+        &mut self,
+        element_type: ElementType,
+        binary: bool,
+    ) -> Result<()> {
+        let payload_size = self
+            .len()
+            .checked_sub(1)
+            .filter(|&size| size <= u32::MAX as usize)
+            .ok_or(LimboError::TooBig)?;
+        let header = JsonbHeader::new(element_type, payload_size).into_bytes();
+        let header_len = header.as_bytes().len();
+        if binary {
+            payload_size
+                .checked_add(header_len)
+                .filter(|&size| size <= crate::Value::MAX_BLOB_LENGTH as usize)
+                .ok_or(LimboError::TooBig)?;
+        }
+        self.write_element_header(0, element_type, payload_size, false)?;
         Ok(())
     }
 
@@ -1145,6 +1233,272 @@ impl Jsonb {
         let mut result = String::with_capacity(self.data.len() * 2);
         self.serialize_value(&mut result, 0, 0, &JsonIndentation::None)?;
         Ok(result)
+    }
+
+    /// Rewrites this JSONB value as the parser makes it from its JSON text,
+    /// as SQLite does for a JSONB argument to a constructor. Bytes that are
+    /// not UTF-8 stay as they are, unlike [Jsonb::to_string] followed by a
+    /// parse.
+    pub(super) fn normalize_for_constructor(&self) -> PResult<Self> {
+        let mut out = JsonTextBuilder::new();
+        let mut scratch = String::new();
+        self.write_json_text_bytes(&mut out, 0, 0, &mut scratch)?;
+        let text = out.bytes;
+        let mut result = Self::new(text.len() + PARSE_CAPACITY_SLACK)?;
+        result.parse_reserved(&text)?;
+        Ok(result)
+    }
+
+    fn write_json_text_bytes(
+        &self,
+        out: &mut JsonTextBuilder,
+        cursor: usize,
+        depth: usize,
+        scratch: &mut String,
+    ) -> PResult<usize> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(parse_error("Too deep", cursor));
+        }
+        let (header, skip_header) = self
+            .read_header(cursor)
+            .map_err(|_| parse_error("malformed JSON", cursor))?;
+        let cursor = cursor + skip_header;
+        let JsonbHeader(element_type, len) = header;
+        let end = cursor
+            .checked_add(len)
+            .ok_or_else(|| parse_error("Invalid JSONB: payload size overflow", cursor))?;
+        if end > self.data.len() {
+            return Err(parse_error(
+                "Invalid JSONB: element extends beyond data",
+                cursor,
+            ));
+        }
+        match element_type {
+            ElementType::OBJECT => {
+                out.push(b'{')?;
+                let mut pos = cursor;
+                let mut first = true;
+                while pos < end {
+                    if !first {
+                        out.push(b',')?;
+                    }
+                    first = false;
+                    let (key_header, key_skip) = self
+                        .read_header(pos)
+                        .map_err(|_| parse_error("malformed JSON", pos))?;
+                    let JsonbHeader(key_type, key_len) = key_header;
+                    if !key_type.is_valid_key() {
+                        return Err(parse_error("Key should be string", pos));
+                    }
+                    pos += key_skip;
+                    pos = self.write_json_text_string_bytes(out, pos, key_len, key_type)?;
+                    out.push(b':')?;
+                    pos = self.write_json_text_bytes(out, pos, depth + 1, scratch)?;
+                }
+                out.push(b'}')?;
+            }
+            ElementType::ARRAY => {
+                out.push(b'[')?;
+                let mut pos = cursor;
+                let mut first = true;
+                while pos < end {
+                    if !first {
+                        out.push(b',')?;
+                    }
+                    first = false;
+                    pos = self.write_json_text_bytes(out, pos, depth + 1, scratch)?;
+                }
+                out.push(b']')?;
+            }
+            ElementType::TEXT | ElementType::TEXTRAW | ElementType::TEXTJ | ElementType::TEXT5 => {
+                self.write_json_text_string_bytes(out, cursor, len, element_type)?;
+            }
+            ElementType::INT | ElementType::INT5 | ElementType::FLOAT | ElementType::FLOAT5 => {
+                if matches!(element_type, ElementType::INT | ElementType::FLOAT) {
+                    let payload = &self.data[cursor..end];
+                    validate_utf8(payload).ok_or_else(|| parse_error("Invalid number", cursor))?;
+                    out.extend(payload)?;
+                } else {
+                    scratch.clear();
+                    let payload = &self.data[cursor..end];
+                    let hex = matches!(element_type, ElementType::INT5)
+                        && payload.len() > 2
+                        && (payload[..2].eq_ignore_ascii_case(b"0x")
+                            || ((payload[0] == b'+' || payload[0] == b'-')
+                                && payload.len() > 3
+                                && payload[1..3].eq_ignore_ascii_case(b"0x")));
+                    let reserve = if hex {
+                        24
+                    } else {
+                        len.saturating_add(4).max(24)
+                    };
+                    if scratch.capacity() < reserve {
+                        scratch
+                            .try_reserve(reserve)
+                            .map_err(|_| PError::OutOfMemory)?;
+                    }
+                    self.serialize_number(scratch, cursor, len, &element_type)
+                        .map_err(|error| parse_error(&error.to_string(), cursor))?;
+                    out.extend(scratch.as_bytes())?;
+                }
+            }
+            ElementType::TRUE => out.extend(b"true")?,
+            ElementType::FALSE => out.extend(b"false")?,
+            ElementType::NULL => out.extend(b"null")?,
+            ElementType::RESERVED1 | ElementType::RESERVED2 | ElementType::RESERVED3 => {
+                return Err(parse_error("Invalid element type", cursor));
+            }
+        }
+        Ok(end)
+    }
+
+    fn write_json_text_string_bytes(
+        &self,
+        out: &mut JsonTextBuilder,
+        cursor: usize,
+        len: usize,
+        kind: ElementType,
+    ) -> PResult<usize> {
+        let end = cursor
+            .checked_add(len)
+            .ok_or_else(|| parse_error("Invalid JSONB: payload size overflow", cursor))?;
+        let payload = self
+            .data
+            .get(cursor..end)
+            .ok_or_else(|| parse_error("Invalid JSONB: string extends beyond data", cursor))?;
+        out.push(b'"')?;
+        const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+        match kind {
+            ElementType::TEXT | ElementType::TEXTRAW | ElementType::TEXTJ => {
+                let escape_quote_and_backslash = kind != ElementType::TEXTJ;
+                let mut start = 0;
+                for (index, &byte) in payload.iter().enumerate() {
+                    let escape = match byte {
+                        b'"' if escape_quote_and_backslash => Some(&b"\\\""[..]),
+                        b'\\' if escape_quote_and_backslash => Some(&b"\\\\"[..]),
+                        0x08 => Some(&b"\\b"[..]),
+                        0x0C => Some(&b"\\f"[..]),
+                        b'\n' => Some(&b"\\n"[..]),
+                        b'\r' => Some(&b"\\r"[..]),
+                        b'\t' => Some(&b"\\t"[..]),
+                        _ => None,
+                    };
+                    if let Some(escape) = escape {
+                        out.extend(&payload[start..index])?;
+                        out.extend(escape)?;
+                        start = index + 1;
+                    } else if byte <= 0x1F {
+                        out.extend(&payload[start..index])?;
+                        out.extend(b"\\u00")?;
+                        let digits = [
+                            HEX_DIGITS[(byte >> 4) as usize],
+                            HEX_DIGITS[(byte & 0xf) as usize],
+                        ];
+                        out.extend(&digits)?;
+                        start = index + 1;
+                    }
+                }
+                out.extend(&payload[start..])?;
+            }
+            ElementType::TEXT5 => {
+                let mut i = 0;
+                while i < payload.len() {
+                    let byte = payload[i];
+                    if is_json_ok(byte) || byte == b'\'' {
+                        let start = i;
+                        while i < payload.len() && (is_json_ok(payload[i]) || payload[i] == b'\'') {
+                            i += 1;
+                        }
+                        out.extend(&payload[start..i])?;
+                        continue;
+                    }
+                    match byte {
+                        b'"' => {
+                            out.extend(b"\\\"")?;
+                            i += 1;
+                        }
+                        c if c <= 0x1F => {
+                            match c {
+                                0x08 => out.extend(b"\\b")?,
+                                b'\t' => out.extend(b"\\t")?,
+                                b'\n' => out.extend(b"\\n")?,
+                                0x0C => out.extend(b"\\f")?,
+                                b'\r' => out.extend(b"\\r")?,
+                                _ => {
+                                    out.extend(b"\\u00")?;
+                                    let digits = [
+                                        HEX_DIGITS[(c >> 4) as usize],
+                                        HEX_DIGITS[(c & 0x0f) as usize],
+                                    ];
+                                    out.extend(&digits)?;
+                                }
+                            }
+                            i += 1;
+                        }
+                        b'\\' => {
+                            let Some(&next) = payload.get(i + 1) else {
+                                return Err(parse_error("malformed JSON", cursor + i));
+                            };
+                            match next {
+                                b'\'' => {
+                                    out.push(b'\'')?;
+                                    i += 2;
+                                }
+                                b'v' => {
+                                    out.extend(b"\\u0009")?;
+                                    i += 2;
+                                }
+                                b'x' => {
+                                    if i + 3 >= payload.len() {
+                                        return Err(parse_error("malformed JSON", cursor + i));
+                                    }
+                                    out.extend(b"\\u00")?;
+                                    out.extend(&payload[i + 2..i + 4])?;
+                                    i += 4;
+                                }
+                                b'0' => {
+                                    out.extend(b"\\u0000")?;
+                                    i += 2;
+                                }
+                                b'\r' => {
+                                    if i + 2 < payload.len() && payload[i + 2] == b'\n' {
+                                        i += 3;
+                                    } else {
+                                        i += 2;
+                                    }
+                                }
+                                b'\n' => i += 2,
+                                0xe2 => {
+                                    if !matches!(
+                                        payload.get(i + 2..i + 4),
+                                        Some([0x80, 0xa8 | 0xa9])
+                                    ) {
+                                        return Err(parse_error("malformed JSON", cursor + i));
+                                    }
+                                    i += 4;
+                                }
+                                _ if next.is_ascii() => {
+                                    out.extend(b"\\")?;
+                                    out.push(next)?;
+                                    i += 2;
+                                }
+                                _ => {
+                                    out.extend(b"\\")?;
+                                    i += 1;
+                                }
+                            }
+                        }
+                        _ => {
+                            out.push(byte)?;
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        out.push(b'"')?;
+        Ok(end)
     }
 
     /// Returns the JSON text of `element`, an element of this document.
@@ -2035,11 +2389,27 @@ impl Jsonb {
             let end_pos = pos + len;
             let header_pos = self.data.len();
 
-            // Write header and content
-            if let Some(&header) = TEXT_HEADERS.get(len) {
+            // A single-quoted string with a raw double quote in its payload
+            // is TEXT5, as SQLite writes it: only TEXT5 payloads hold a raw
+            // double quote, because the other element types escape it.
+            let element_type = if quote == b'\'' && rest[..len].contains(&b'"') {
+                ElementType::TEXT5
+            } else {
+                ElementType::TEXT
+            };
+
+            // Write header and content. Short TEXT payloads have their
+            // header in TEXT_HEADERS; everything else goes through
+            // write_element_header.
+            let text_header = if element_type == ElementType::TEXT {
+                TEXT_HEADERS.get(len).copied()
+            } else {
+                None
+            };
+            if let Some(header) = text_header {
                 self.data.push(header);
             } else {
-                self.write_element_header(header_pos, ElementType::TEXT, len, false)
+                self.write_element_header(header_pos, element_type, len, false)
                     .map_err(|_| PError::Message {
                         msg: "Failed to write header".to_string(),
                         location: Some(pos),
@@ -2182,6 +2552,13 @@ impl Jsonb {
             pos += plain_part_len(&input[pos..], quote);
         }
 
+        // A raw double quote in a single-quoted payload also makes the
+        // string TEXT5, whatever escapes it has: TEXT and TEXTJ payloads
+        // hold their double quotes as escapes already, so a raw one would
+        // be copied into the JSON text unescaped.
+        if quote == b'\'' && Self::has_raw_double_quote(&input[start..pos]) {
+            element_type = ElementType::TEXT5;
+        }
         if matches!(element_type, ElementType::TEXT5) {
             info.has_json5 = true;
         }
@@ -2189,6 +2566,22 @@ impl Jsonb {
             .map_err(|_| parse_error("Failed to write header", pos))?;
         self.data.extend_from_slice(&input[start..pos]);
         Ok(pos + 1) // Skip past closing quote
+    }
+
+    /// Whether `payload` holds a double quote that no backslash escapes.
+    /// The byte after a backslash is skipped whatever it is, which is
+    /// enough here: an escaped quote is `\"`, and the digits of a `\u`
+    /// escape are never a quote.
+    fn has_raw_double_quote(payload: &[u8]) -> bool {
+        let mut i = 0;
+        while i < payload.len() {
+            match payload[i] {
+                b'\\' => i += 2,
+                b'"' => return true,
+                _ => i += 1,
+            }
+        }
+        false
     }
 
     /// Parses an unquoted JSON5 object key, whose first byte is `first`. `pos`
@@ -2693,12 +3086,20 @@ impl Jsonb {
     /// Makes the JSONB string element for `text` used as a JSON string.
     ///
     /// The result is the element that the parser makes for `text` with each
-    /// `\` and `"` escaped and with quotes around it, without that text: the
-    /// payload is the escaped text, and the element is TEXT5 when `text` has a
-    /// control character, TEXTJ when it has an escape, and TEXT otherwise.
+    /// `\`, `"` and control character escaped and with quotes around it,
+    /// without that text: the payload is the escaped text, and the element
+    /// is TEXTJ when `text` has an escape, and TEXT otherwise.
     pub(super) fn from_string_literal(text: &str) -> PResult<Self> {
         let mut jsonb = Self::empty();
         append_string_literal(&mut jsonb.data, text)?;
+        Ok(jsonb)
+    }
+
+    /// Makes the TEXTRAW JSONB string element for `text`: the payload is
+    /// the text as it is. SQLite stores a `jsonb_set` value this way.
+    pub(super) fn from_string_raw(text: &str) -> PResult<Self> {
+        let mut jsonb = Self::empty();
+        append_string_raw(&mut jsonb.data, text)?;
         Ok(jsonb)
     }
 
@@ -3693,51 +4094,86 @@ fn parse_error(msg: &str, location: usize) -> PError {
 pub(crate) fn append_string_literal(
     data: &mut ValueBlob,
     text: &str,
-) -> std::result::Result<(), TryReserveError> {
+) -> std::result::Result<(), PError> {
     let bytes = text.as_bytes();
-    let mut element_type = ElementType::TEXT;
-    let mut escapes = 0;
-    for &byte in bytes {
-        if byte == b'\\' || byte == b'"' {
-            escapes += 1;
-            if element_type == ElementType::TEXT {
-                element_type = ElementType::TEXTJ;
-            }
-        } else if byte <= 0x1F {
-            element_type = ElementType::TEXT5;
-        }
+    // The payload escapes `\`, `"` and the control characters, as SQLite
+    // writes a constructed string: TEXTJ when anything is escaped, TEXT
+    // otherwise. Never TEXT5: the payload holds no JSON5 syntax.
+    let mut payload_size = bytes.len();
+    if payload_size > crate::Value::MAX_BLOB_LENGTH as usize {
+        return Err(PError::TooBig);
     }
-    let payload_size = bytes.len() + escapes;
+    for &byte in bytes {
+        payload_size = add_escaped_payload_size(payload_size, byte).ok_or(PError::TooBig)?;
+    }
+    let element_type = if payload_size == bytes.len() {
+        ElementType::TEXT
+    } else {
+        ElementType::TEXTJ
+    };
     let header = JsonbHeader::new(element_type, payload_size).into_bytes();
     let header = header.as_bytes();
-    data.try_reserve(header.len() + payload_size)?;
+    let total = data
+        .len()
+        .checked_add(header.len())
+        .and_then(|size| size.checked_add(payload_size))
+        .filter(|&size| size <= crate::Value::MAX_BLOB_LENGTH as usize)
+        .ok_or(PError::TooBig)?;
+    data.try_reserve(total - data.len())
+        .map_err(|_| PError::OutOfMemory)?;
     data.extend_from_slice(header);
-    if escapes == 0 {
+    if payload_size == bytes.len() {
         data.extend_from_slice(bytes);
     } else {
-        for &byte in bytes {
-            if byte == b'\\' || byte == b'"' {
-                data.push(b'\\');
-            }
-            data.push(byte);
-        }
+        let first_escape = escape_free_len(bytes, bytes.len(), true);
+        append_escaped_bytes(data, text, bytes, first_escape, true);
     }
+    Ok(())
+}
+
+/// The payload size after escaping `byte`, or None when it passes the
+/// engine value size limit.
+fn add_escaped_payload_size(payload_size: usize, byte: u8) -> Option<usize> {
+    let added = match byte {
+        b'\\' | b'"' | 0x08 | 0x09 | 0x0A | 0x0C | 0x0D => 1,
+        0..=0x1F => 5,
+        _ => 0,
+    };
+    payload_size
+        .checked_add(added)
+        .filter(|&size| size <= crate::Value::MAX_BLOB_LENGTH as usize)
+}
+
+/// Appends to `data` the TEXTRAW JSONB string element for `text`: the
+/// header for [ElementType::TEXTRAW] and the bytes of `text` as they are.
+#[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::JsonbConstruction)]
+fn append_string_raw(data: &mut ValueBlob, text: &str) -> std::result::Result<(), TryReserveError> {
+    let bytes = text.as_bytes();
+    let header = JsonbHeader::new(ElementType::TEXTRAW, bytes.len()).into_bytes();
+    let header = header.as_bytes();
+    data.try_reserve(header.len() + bytes.len())?;
+    data.extend_from_slice(header);
+    data.extend_from_slice(bytes);
     Ok(())
 }
 
 /// Appends to `data` the JSONB INT element for `int`, as [Jsonb::from_i64]
 /// makes it.
 #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::JsonbConstruction)]
-pub(super) fn append_i64(
-    data: &mut ValueBlob,
-    int: i64,
-) -> std::result::Result<(), TryReserveError> {
+pub(super) fn append_i64(data: &mut ValueBlob, int: i64) -> PResult<()> {
     let mut digits = [0u8; 20];
     let digits = crate::numeric::write_decimal_digits(&mut digits, int.unsigned_abs());
     let payload_size = digits.len() + usize::from(int < 0);
     let header = JsonbHeader::new(ElementType::INT, payload_size).into_bytes();
     let header = header.as_bytes();
-    data.try_reserve(header.len() + payload_size)?;
+    let total = data
+        .len()
+        .checked_add(header.len())
+        .and_then(|size| size.checked_add(payload_size))
+        .filter(|&size| size <= crate::Value::MAX_BLOB_LENGTH as usize)
+        .ok_or(PError::TooBig)?;
+    data.try_reserve(total - data.len())
+        .map_err(|_| PError::OutOfMemory)?;
     data.extend_from_slice(header);
     if int < 0 {
         data.push(b'-');
@@ -3752,14 +4188,25 @@ pub(super) fn append_i64(
 pub(super) fn append_number_text(data: &mut ValueBlob, text: &str) -> PResult<()> {
     if !is_json_float(text.as_bytes()) {
         let json = Jsonb::from_str(text)?;
-        data.try_reserve(json.data.len())
+        let total = data
+            .len()
+            .checked_add(json.data.len())
+            .filter(|&size| size <= crate::Value::MAX_BLOB_LENGTH as usize)
+            .ok_or(PError::TooBig)?;
+        data.try_reserve(total - data.len())
             .map_err(|_| PError::OutOfMemory)?;
         data.extend_from_slice(&json.data);
         return Ok(());
     }
     let header = JsonbHeader::new(ElementType::FLOAT, text.len()).into_bytes();
     let header = header.as_bytes();
-    data.try_reserve(header.len() + text.len())
+    let total = data
+        .len()
+        .checked_add(header.len())
+        .and_then(|size| size.checked_add(text.len()))
+        .filter(|&size| size <= crate::Value::MAX_BLOB_LENGTH as usize)
+        .ok_or(PError::TooBig)?;
+    data.try_reserve(total - data.len())
         .map_err(|_| PError::OutOfMemory)?;
     data.extend_from_slice(header);
     data.extend_from_slice(text.as_bytes());
@@ -4003,10 +4450,10 @@ pub(super) fn scalar_payload(element: &[u8]) -> Option<&[u8]> {
     element.get(header_size..payload_end)
 }
 
-/// Returns the payload of the string element at the start of `element` when
-/// its JSON text has no escape: the element is TEXT, TEXTJ or TEXTRAW, and the
-/// payload has no `"`, `\` or control character. The JSON text of the string
-/// is then the payload in quotes, and its decoded text is the payload.
+/// Returns the stored string bytes at the start of `element` when they are
+/// the SQL text value: TEXT and TEXTRAW store their bytes as they are, and a
+/// TEXTJ payload qualifies when it holds no escape or control character. The
+/// returned bytes can hold raw quotes, backslashes or control characters.
 pub(super) fn plain_string_payload(element: &[u8]) -> Option<&[u8]> {
     let (JsonbHeader(element_type, len), header_size) = JsonbHeader::from_slice(0, element).ok()?;
     if !matches!(
@@ -4016,8 +4463,17 @@ pub(super) fn plain_string_payload(element: &[u8]) -> Option<&[u8]> {
         return None;
     }
     let payload = element.get(header_size..header_size.checked_add(len)?)?;
-    // ESCAPED_IN_TEXT marks the control characters, `"` and `\`.
-    (!payload.iter().any(|&byte| ESCAPED_IN_TEXT[byte as usize])).then_some(payload)
+    match element_type {
+        // TEXT and TEXTRAW store their bytes as they are, including raw
+        // control characters, quotes and backslashes.
+        ElementType::TEXT | ElementType::TEXTRAW => Some(payload),
+        // A TEXTJ payload holds escapes already; a byte needing escaping
+        // means the JSON text or SQL text differs from the stored bytes.
+        ElementType::TEXTJ => {
+            (!payload.iter().any(|&byte| ESCAPED_IN_TEXT[byte as usize])).then_some(payload)
+        }
+        _ => unreachable!(),
+    }
 }
 
 /// Whether the JSON text of the string `text` has an escape: `text` has a
@@ -4055,16 +4511,13 @@ fn read_text_payload(data: &[u8], start: usize, len: usize) -> Result<&[u8]> {
 /// Picks the element type for an object key created from a path label.
 /// A quoted label that contains a backslash carries escape sequences
 /// that must stay escape sequences, so it is stored as TEXT5 exactly
-/// like SQLite stores it; a quoted label without escapes is raw text
-/// (TEXTRAW). An unquoted label keeps the historical TEXT encoding,
-/// whose serialization also escapes the raw bytes.
+/// like SQLite stores it. Every other label is raw text (TEXTRAW):
+/// its bytes are stored as they are and escaped only on JSON output.
 fn new_key_element_type(path_key: &str, is_quoted: bool) -> ElementType {
     if is_quoted && path_key.contains('\\') {
         ElementType::TEXT5
-    } else if is_quoted {
-        ElementType::TEXTRAW
     } else {
-        ElementType::TEXT
+        ElementType::TEXTRAW
     }
 }
 
@@ -5353,7 +5806,23 @@ mod tests {
 
     /// The element that the parser makes for `text` quoted as a JSON string.
     fn parse_string_literal(text: &str) -> Jsonb {
-        let quoted = format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""));
+        let mut quoted = String::from("\"");
+        for c in text.chars() {
+            match c {
+                '"' | '\\' => {
+                    quoted.push('\\');
+                    quoted.push(c);
+                }
+                '\u{8}' => quoted.push_str("\\b"),
+                '\t' => quoted.push_str("\\t"),
+                '\n' => quoted.push_str("\\n"),
+                '\u{c}' => quoted.push_str("\\f"),
+                '\r' => quoted.push_str("\\r"),
+                c if c <= '\u{1f}' => quoted.push_str(&format!("\\u{:04x}", c as u32)),
+                c => quoted.push(c),
+            }
+        }
+        quoted.push('"');
         Jsonb::from_str(&quoted).unwrap()
     }
 
@@ -5692,6 +6161,43 @@ mod tests {
                 assert_eq!(json.to_string().unwrap(), input, "{input:?}");
             }
         }
+    }
+
+    /// A single-quoted string with a raw double quote in its payload is
+    /// TEXT5, with or without other escapes: TEXT and TEXTJ payloads hold
+    /// their double quotes as escapes already, so a raw one would be
+    /// copied into the JSON text unescaped. SQLite writes TEXT5 here.
+    #[test]
+    fn single_quoted_string_with_raw_double_quote_is_text5() {
+        let cases = [
+            ("'a\"b'", "\"a\\\"b\""),
+            ("'\"'", "\"\\\"\""),
+            ("'a\\n\"b'", "\"a\\n\\\"b\""),
+            ("['s\"q']", "[\"s\\\"q\"]"),
+        ];
+        for (input, expected_json) in cases {
+            let json = Jsonb::from_str(input).unwrap();
+            assert_eq!(json.to_string().unwrap(), expected_json, "{input:?}");
+        }
+        let json = Jsonb::from_str("'a\\n\"b'").unwrap();
+        let header = JsonbHeader::from_slice(0, &json.data).unwrap().0;
+        assert!(matches!(header.0, ElementType::TEXT5));
+        let json = Jsonb::from_str("'a\"b'").unwrap();
+        let header = JsonbHeader::from_slice(0, &json.data).unwrap().0;
+        assert!(matches!(header.0, ElementType::TEXT5));
+    }
+
+    #[test]
+    fn escaped_payload_size_limit_is_checked() {
+        let max = crate::Value::MAX_BLOB_LENGTH as usize;
+        assert_eq!(add_escaped_payload_size(max - 5, 0), Some(max));
+        assert_eq!(add_escaped_payload_size(max - 4, 0), None);
+        assert_eq!(add_escaped_payload_size(max - 1, b'a'), Some(max - 1));
+        assert_eq!(add_escaped_payload_size(max, b'a'), Some(max));
+        assert_eq!(add_escaped_payload_size(max - 1, b'\n'), Some(max));
+        assert_eq!(add_escaped_payload_size(max, b'\n'), None);
+        assert_eq!(add_escaped_payload_size(max, 0x01), None);
+        assert_eq!(add_escaped_payload_size(usize::MAX, b'a'), None);
     }
 
     #[test]

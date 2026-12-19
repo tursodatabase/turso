@@ -777,7 +777,7 @@ pub fn call_builtin_scalar(
                     )?;
                     json.append_jsonb_to_end(name_json.data());
                 }
-                json.finalize_unsafe(json::jsonb::ElementType::ARRAY)?;
+                json.finalize_unsafe(json::jsonb::ElementType::ARRAY, false)?;
                 json::json_string_to_db_type(
                     json,
                     json::jsonb::ElementType::ARRAY,
@@ -854,7 +854,7 @@ pub fn call_builtin_scalar(
                     let val_json = json::convert_ref_dbtype_to_jsonb(val, json::Conv::NotStrict)?;
                     json.append_jsonb_to_end(val_json.data());
                 }
-                json.finalize_unsafe(json::jsonb::ElementType::OBJECT)?;
+                json.finalize_unsafe(json::jsonb::ElementType::OBJECT, false)?;
 
                 json::json_string_to_db_type(
                     json,

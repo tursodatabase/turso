@@ -16,6 +16,8 @@ pub enum Error {
         location: Option<usize>,
     },
     OutOfMemory,
+    /// A text value expands past the largest JSONB payload size.
+    TooBig,
 }
 
 impl From<crate::alloc::TryReserveError> for Error {
@@ -47,6 +49,7 @@ impl Display for Error {
         match self {
             Self::Message { ref msg, .. } => write!(formatter, "{msg}"),
             Self::OutOfMemory => formatter.write_str("out of memory"),
+            Self::TooBig => formatter.write_str("string too large"),
         }
     }
 }
@@ -58,6 +61,7 @@ impl From<Error> for crate::LimboError {
         match err {
             Error::Message { msg, .. } => crate::LimboError::ParseError(msg),
             Error::OutOfMemory => crate::LimboError::OutOfMemory,
+            Error::TooBig => crate::LimboError::TooBig,
         }
     }
 }
