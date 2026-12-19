@@ -555,6 +555,58 @@ fn str_to_i64_checked(input: impl AsRef<str>) -> Result<i64, IntOverflow> {
         })
 }
 
+/// The integer at the start of `text` if it fits in a signed 32-bit integer,
+/// as SQLite's `sqlite3GetInt32` in util.c reads it. The number is a decimal
+/// number with an optional sign, or a hexadecimal number after "0x" with no
+/// sign. A hexadecimal number gives `None` if it has more than 8 digits after
+/// its leading zeros, or if it sets the sign bit. The text after the number
+/// is not read.
+pub(crate) fn get_int32(text: &str) -> Option<i32> {
+    let bytes = text.as_bytes();
+    let (negative, digits) = match bytes {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        [b'0', b'x' | b'X', first, ..] if first.is_ascii_hexdigit() => {
+            let digits = &bytes[2..];
+            let digits = &digits[digits.iter().take_while(|&&digit| digit == b'0').count()..];
+            let len = digits
+                .iter()
+                .take(8)
+                .take_while(|digit| digit.is_ascii_hexdigit())
+                .count();
+            if digits.get(len).is_some_and(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            let value = digits[..len].iter().fold(0u32, |value, &digit| {
+                let digit = char::from(digit)
+                    .to_digit(16)
+                    .expect("the digit is a hexadecimal digit");
+                value * 16 + digit
+            });
+            return i32::try_from(value).ok();
+        }
+        _ => (false, bytes),
+    };
+    if !digits.first().is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let digits = &digits[digits.iter().take_while(|&&digit| digit == b'0').count()..];
+    // The longest decimal number that fits in 32 bits has 10 digits. SQLite
+    // reads one more digit to find a number that is too long.
+    let len = digits
+        .iter()
+        .take(11)
+        .take_while(|digit| digit.is_ascii_digit())
+        .count();
+    if len > 10 {
+        return None;
+    }
+    let value = digits[..len]
+        .iter()
+        .fold(0i64, |value, &digit| value * 10 + i64::from(digit - b'0'));
+    i32::try_from(if negative { -value } else { value }).ok()
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum StrToF64 {
     Fractional(Double),
@@ -1262,6 +1314,38 @@ mod tests {
         ];
         for (text, expected) in cases {
             assert_eq!(parts(text), expected, "{text:?}");
+        }
+    }
+
+    /// SQLite's `PRAGMA cache_size` reads its value with `sqlite3GetInt32`
+    /// and stores 0 when the function fails. It gives these values.
+    #[test]
+    fn get_int32_reads_the_number_at_the_start_of_the_text_as_sqlite() {
+        let cases = [
+            ("12", Some(12)),
+            ("+12", Some(12)),
+            ("-12", Some(-12)),
+            ("0012abc", Some(12)),
+            ("2147483647", Some(i32::MAX)),
+            ("2147483648", None),
+            ("-2147483648", Some(i32::MIN)),
+            ("-2147483649", None),
+            ("00000000002147483647", Some(i32::MAX)),
+            ("12345678901", None),
+            ("0x7fffffff", Some(i32::MAX)),
+            ("0x80000000", None),
+            ("0x000000001f", Some(31)),
+            ("0x123456789", None),
+            ("0x10g", Some(16)),
+            ("-0x10", Some(0)),
+            ("0x", Some(0)),
+            ("", None),
+            ("-", None),
+            ("x", None),
+            (" 12", None),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(get_int32(text), expected, "{text:?}");
         }
     }
 }

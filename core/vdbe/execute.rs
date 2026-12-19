@@ -6226,11 +6226,6 @@ fn finish_subprogram(
     parent_state.metrics.merge(&statement.metrics());
     statement.reset_metrics();
 
-    let pending_changes = statement.n_total_change();
-    if pending_changes != 0 {
-        connection.add_total_changes(pending_changes);
-    }
-
     // Only end trigger execution for normal completion. Error paths
     // already called `executing_triggers.pop()` via abort() in the subprogram.
     if is_trigger && !subprogram_aborted {
@@ -6330,8 +6325,9 @@ pub(super) fn op_program(
                 // calls it at each level where the trigger fires, and a
                 // foreign key action that cascades to its own table executes
                 // one program for each level of the cascade. So this check
-                // finds the depth of each call.
-                if state.subprogram_depth >= crate::vdbe::MAX_TRIGGER_DEPTH {
+                // finds the depth of each call. As in SQLite, it reads the
+                // limit of the connection when the call runs.
+                if state.subprogram_depth >= connection.trigger_depth_limit() {
                     return trigger_depth_error();
                 }
                 // Try to reuse a cached statement for this PC, otherwise create a new one.
@@ -6459,6 +6455,15 @@ pub(super) fn op_program(
                             return Err(err.into());
                         }
                     }
+                }
+                // SQLite adds the changes of a trigger program to
+                // total_changes() at the end of each of its statements
+                // (OP_ResetCount) and when the program halts, also for
+                // RAISE(IGNORE). So a program that ends adds the changes that
+                // it did not add yet, and a program that fails does not.
+                let pending_changes = statement.n_total_change();
+                if pending_changes != 0 {
+                    connection.add_total_changes(pending_changes);
                 }
                 finish_subprogram(
                     connection,

@@ -20,3 +20,22 @@ test pragma-query-only-float-disable {
 expect {
     0
 }
+
+# SQLite reads the value with sqlite3GetBoolean, as for each flag PRAGMA: ON
+# and YES turn the flag on, and 256 and -1 turn it off.
+test pragma-query-only-flag-values {
+    PRAGMA query_only = ON;
+    PRAGMA query_only;
+    PRAGMA query_only = 256;
+    PRAGMA query_only;
+    PRAGMA query_only = yes;
+    PRAGMA query_only;
+    PRAGMA query_only = -1;
+    PRAGMA query_only;
+}
+expect {
+    1
+    0
+    1
+    0
+}

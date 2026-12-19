@@ -119,8 +119,9 @@ const MAX_CHECK_INTERVAL: u64 = 256;
 /// Maximum number of trigger and foreign key action programs that execute one
 /// inside the other, the same as SQLite's `SQLITE_MAX_TRIGGER_DEPTH` (1000).
 /// The compilation and the execution of these programs recurse one time for
-/// each level, so this limit bounds their stack use.
-const MAX_TRIGGER_DEPTH: usize = 1000;
+/// each level, so this limit bounds their stack use. A connection can set a
+/// lower limit (see `Connection::set_trigger_depth_limit`).
+pub(crate) const MAX_TRIGGER_DEPTH: usize = 1000;
 
 /// The error when a statement goes past [MAX_TRIGGER_DEPTH], the same as in SQLite.
 const TRIGGER_DEPTH_ERROR: &str = "too many levels of trigger recursion";
@@ -4426,6 +4427,19 @@ impl Program {
                 }
             }
 
+            // As in SQLite (sqlite3VdbeHalt), an INSERT, UPDATE or DELETE that
+            // fails sets changes() to 0. A FAIL error keeps the count of the
+            // rows that the statement changed, which the arm of the
+            // constraint errors below sets. A statement that the schema
+            // change makes prepare again has not run yet: SQLite finds such
+            // an expired statement before it runs it, so changes() keeps the
+            // count of the statement before.
+            if err.is_some()
+                && self.change_cnt_on
+                && !matches!(err, Some(LimboError::SchemaUpdated))
+            {
+                connection.set_changes(0);
+            }
             match err {
                 // A constraint error, a foreign key violation or a RAISE
                 // error does what its action says (see

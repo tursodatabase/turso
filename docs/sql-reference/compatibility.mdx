@@ -53,7 +53,10 @@ The levels of triggers count the trigger programs and the foreign key action
 programs that execute one inside the other. A statement fails when Turso
 prepares it if the statement has a chain of these programs with more than 1000
 levels. The statement fails also when no row gets to level 1001 at run time,
-where SQLite fails only when a row gets to that level. When foreign keys are
+where SQLite fails only when a row gets to that level. A connection can lower
+the limit with the C function `sqlite3_limit` and `SQLITE_LIMIT_TRIGGER_DEPTH`,
+or with `Connection::set_trigger_depth_limit` in Rust. The statements check the
+limit when they run. When foreign keys are
 on, `DROP TABLE` compiles the `ON DELETE` actions of the foreign keys that
 refer to the table. Thus `DROP TABLE` can fail in the same way, also when the
 table has no rows.
