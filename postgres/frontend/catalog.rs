@@ -116,6 +116,17 @@ impl Dialect for PostgresDialect {
         Ok((cmd, parser.offset()))
     }
 
+    fn compile_trigger_body(
+        &self,
+        _trigger: &turso_core::schema::Trigger,
+        _builder: &mut turso_core::trigger_body::TriggerBodyBuilder<'_>,
+    ) -> Result<()> {
+        // FIXME(pg-triggers): tursopg refuses CREATE TRIGGER, so a database has no trigger
+        // to compile. Calling trigger functions from pg_trigger replaces this.
+        Err(LimboError::NotSupported(
+            "triggers are not supported".to_string(),
+        ))
+    }
     fn parse_internal_column_definition(
         &self,
         sql: &str,
@@ -1659,11 +1670,11 @@ fn foreign_key_detail_lines(
         .collect()
 }
 
-pub fn encode_pg_schema_sql(sql: &str) -> String {
+fn encode_pg_schema_sql(sql: &str) -> String {
     format!("{POSTGRES_TABLE_SQL_PREFIX}{sql}")
 }
 
-pub fn decode_stored_pg_schema_sql(sql: &str) -> Option<&str> {
+pub(crate) fn decode_stored_pg_schema_sql(sql: &str) -> Option<&str> {
     sql.strip_prefix(POSTGRES_TABLE_SQL_PREFIX)
 }
 
@@ -4214,7 +4225,7 @@ const SEQUENCES_CYCLE: usize = 8;
 const SEQUENCES_CACHE_SIZE: usize = 9;
 const SEQUENCES_LAST_VALUE: usize = 10;
 
-pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions {
+fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions {
     options = register_snapshot_catalogs(options);
     options = options.native_module(
         "pg_information_schema_schemata",

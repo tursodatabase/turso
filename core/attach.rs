@@ -25,7 +25,7 @@ use crate::{
 };
 
 /// Translate ATTACH statement
-pub fn translate_attach(
+pub(crate) fn translate_attach(
     expr: &Expr,
     resolver: &Resolver,
     db_name: &Expr,
@@ -129,7 +129,7 @@ pub fn translate_attach(
 }
 
 /// Translate DETACH statement
-pub fn translate_detach(
+pub(crate) fn translate_detach(
     expr: &Expr,
     resolver: &Resolver,
     program: &mut ProgramBuilder,

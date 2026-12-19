@@ -541,7 +541,7 @@ fn stored_index_of_namespace(
 /// records have been collected and sorted. Statement journaling is therefore required
 /// around REINDEX callers so any later refill error restores the original index b-tree.
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn emit_refill_index(
+pub(super) fn emit_refill_index(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     namespace: NamespaceRef,
@@ -571,7 +571,7 @@ pub(crate) fn emit_refill_index(
             }),
             unmatched_right_rows_plan: None,
             table: Table::BTree(tbl.clone()),
-            identifier: tbl_name,
+            identifier: tbl_name.into(),
             has_alias: false,
             internal_id: table_ref,
             join_info: None,
@@ -658,7 +658,7 @@ pub(crate) fn emit_refill_index(
             start_reg: to_u32(start_reg),
             count: to_u32(columns.len() + 1),
             dest_reg: to_u32(record_reg),
-            index_name: Some(idx.name.as_str().to_string()),
+            index_name: Some(idx.name.as_str().into()),
             affinity_str: None,
         });
 
@@ -759,7 +759,7 @@ pub(crate) fn emit_refill_index(
             start_reg: to_u32(start_reg),
             count: to_u32(columns.len() + 1),
             dest_reg: to_u32(record_reg),
-            index_name: Some(idx.name.as_str().to_string()),
+            index_name: Some(idx.name.as_str().into()),
             affinity_str: None,
         });
         program.emit_insn(Insn::SorterInsert {
@@ -880,7 +880,7 @@ type ReindexTarget = (NamespaceRef, Arc<BTreeTable>, Arc<Index>);
 /// resolution accepts SQLite's all-index, collation-name, table-name, and
 /// index-name forms, then emits a destructive clear-plus-refill program for
 /// each resolved index.
-pub fn translate_reindex(
+pub(super) fn translate_reindex(
     name: Option<QualifiedName>,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
@@ -1161,7 +1161,7 @@ fn index_matches_collation(index: &Index, collation: &CollationSeq) -> bool {
         .any(|column| column.collation == *collation)
 }
 
-pub fn resolve_sorted_columns(
+pub(crate) fn resolve_sorted_columns(
     table: &BTreeTable,
     cols: &[SortedColumn],
     schema: &Schema,
@@ -1171,7 +1171,7 @@ pub fn resolve_sorted_columns(
     resolve_sorted_columns_with_catalog(table, cols, None, schema, syms, dialect)
 }
 
-pub fn reject_explicit_nulls(cols: &[SortedColumn]) -> crate::Result<()> {
+pub(super) fn reject_explicit_nulls(cols: &[SortedColumn]) -> crate::Result<()> {
     for sc in cols {
         if let Some(nulls) = sc.nulls {
             crate::bail_parse_error!("unsupported use of {}", nulls);
@@ -1285,7 +1285,7 @@ fn without_table_qualifiers(expr: &Expr) -> crate::Result<Box<Expr>> {
 /// The order of the type of an index expression over `table`'s columns, such
 /// as numeric's order for `n * 2` when n is numeric. The columns of `expr` are
 /// bound to [TableInternalId::SELF_TABLE].
-pub(crate) fn expression_type_ordering(
+pub(super) fn expression_type_ordering(
     expr: &Expr,
     table: &BTreeTable,
     schema: &Schema,
@@ -1297,7 +1297,7 @@ pub(crate) fn expression_type_ordering(
 
 /// The type of `expr`, an expression over `table`'s columns such as an
 /// index expression or a CHECK constraint.
-pub(crate) fn expression_type(
+pub(super) fn expression_type(
     expr: &Expr,
     table: &BTreeTable,
     schema: &Schema,
@@ -1421,7 +1421,7 @@ fn emit_index_column_value_from_cursor(
     Ok(())
 }
 
-pub fn resolve_index_method_parameters(
+pub(crate) fn resolve_index_method_parameters(
     parameters: Vec<(crate::ast::Name, Box<Expr>)>,
 ) -> crate::Result<HashMap<String, crate::Value>> {
     let mut resolved = HashMap::default();
@@ -1446,7 +1446,7 @@ pub fn resolve_index_method_parameters(
     Ok(resolved)
 }
 
-pub fn translate_drop_index(
+pub(super) fn translate_drop_index(
     qualified_name: &QualifiedName,
     resolver: &Resolver,
     if_exists: bool,
@@ -1559,7 +1559,7 @@ pub fn translate_drop_index(
 /// Translate `OPTIMIZE INDEX [idx_name]` statement.
 /// If idx_name is provided, optimize that specific index.
 /// If idx_name is None, optimize all index method indexes.
-pub fn translate_optimize(
+pub(super) fn translate_optimize(
     idx_name: Option<ast::QualifiedName>,
     resolver: &Resolver,
     program: &mut ProgramBuilder,

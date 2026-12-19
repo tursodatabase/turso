@@ -15,6 +15,7 @@ use crate::namespace::NamespaceRef;
 use crate::sync::{Arc, Mutex};
 use crate::translate::bind::BindContext;
 use crate::turso_assert;
+use compact_str::CompactString;
 
 use super::{
     expr::{
@@ -1517,7 +1518,7 @@ pub(super) fn function_scan_table(
         unmatched_right_rows_plan: None,
         table,
         has_alias: alias_name.is_some(),
-        identifier: table_name,
+        identifier: table_name.into(),
         internal_id: binder.table_reference_counter.next(),
         join_info: None,
         col_used_mask: ColumnUsedMask::default(),
@@ -1979,7 +1980,7 @@ fn parenthesized_join_output_columns(
 fn parenthesized_join_result_column(expr: Expr, column_name: &str) -> ResultSetColumn {
     ResultSetColumn {
         expr,
-        alias: Some(column_name.to_string()),
+        alias: Some(column_name.into()),
         implicit_column_name: None,
         written_name: None,
         contains_aggregates: false,
@@ -2009,16 +2010,17 @@ fn parse_table(
     indexed: Option<ast::Indexed>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
-    let normalized_qualified_name = normalize_ident(
-        resolver.schema().ident_rules(),
-        qualified_name.name.as_str(),
-    );
+    let normalized_qualified_name: CompactString = resolver
+        .schema()
+        .ident_rules()
+        .key(qualified_name.name.as_str())
+        .into();
     let table_name = &qualified_name.name;
 
     if qualified_name.namespace.is_none() {
         if let Some((cte_definition, defining_scope)) = from_scope
             .ctes
-            .and_then(|ctes| ctes.find(&normalized_qualified_name))
+            .and_then(|ctes| ctes.find(normalized_qualified_name.as_str()))
         {
             return parse_cte_table(
                 table_references,
@@ -2111,7 +2113,7 @@ fn parse_table(
         resolver,
         namespace,
         qualified_name,
-        &normalized_qualified_name,
+        normalized_qualified_name.as_str(),
     )
 }
 
@@ -2287,7 +2289,7 @@ fn add_cte_table(
     maybe_alias: Option<&As>,
 ) {
     if let Some(a) = maybe_alias {
-        cte_table.identifier = normalize_ident(rules, a.name().as_str());
+        cte_table.identifier = rules.key(a.name().as_str()).into();
         cte_table.has_alias = true;
     }
     table_references.add_joined_table(*cte_table);
@@ -2305,13 +2307,13 @@ fn add_recursive_input_table(
     input_table_id: TableInternalId,
     maybe_alias: Option<&As>,
 ) {
-    let alias = maybe_alias.map(|a| normalize_ident(rules, a.name().as_str()));
+    let alias = maybe_alias.map(|a| CompactString::from(rules.key(a.name().as_str())));
     table_references.add_joined_table(JoinedTable {
         op: Operation::default_scan_for(&input_table),
         unmatched_right_rows_plan: None,
         table: input_table,
         has_alias: alias.is_some(),
-        identifier: alias.unwrap_or_else(|| cte_name.to_string()),
+        identifier: alias.unwrap_or_else(|| cte_name.into()),
         internal_id: input_table_id,
         join_info: None,
         col_used_mask: ColumnUsedMask::default(),
@@ -2335,14 +2337,14 @@ fn add_schema_table(
     vtab_predicates: &mut Vec<Expr>,
     table: &Table,
     namespace: NamespaceRef,
-    normalized_qualified_name: String,
+    normalized_qualified_name: CompactString,
     table_name: &ast::Name,
     maybe_alias: Option<&As>,
     args: &[Box<Expr>],
     indexed: Option<ast::Indexed>,
 ) -> Result<()> {
-    let alias =
-        maybe_alias.map(|a| normalize_ident(resolver.schema().ident_rules(), a.name().as_str()));
+    let alias = maybe_alias
+        .map(|a| CompactString::from(resolver.schema().ident_rules().key(a.name().as_str())));
     let internal_id = binder.table_reference_counter.next();
     let mut permissions = None;
     let tbl_ref = if let Table::Virtual(tbl) = table {
@@ -2558,7 +2560,7 @@ fn add_materialized_view_table(
     binder: &mut BindContext<'_>,
     view: &Mutex<IncrementalView>,
     namespace: NamespaceRef,
-    normalized_qualified_name: String,
+    normalized_qualified_name: CompactString,
     table_name: &ast::Name,
     maybe_alias: Option<&As>,
 ) -> Result<()> {
@@ -2614,8 +2616,8 @@ fn add_materialized_view_table(
     ));
     drop(view_guard);
 
-    let alias =
-        maybe_alias.map(|a| normalize_ident(resolver.schema().ident_rules(), a.name().as_str()));
+    let alias = maybe_alias
+        .map(|a| CompactString::from(resolver.schema().ident_rules().key(a.name().as_str())));
 
     table_references.add_joined_table(JoinedTable {
         op: Operation::Scan(Scan::BTreeTable {
@@ -3253,7 +3255,7 @@ fn expand_table_star(
 /// Appends the columns of `<table_name>.*` to `out_columns`, as
 /// [expand_table_star] does, and returns false when no table of the query
 /// has that name.
-pub(crate) fn append_table_star(
+pub(super) fn append_table_star(
     rules: &dyn crate::schema::ident::IdentRules,
     table_references: &mut TableReferences,
     out_columns: &mut Vec<ResultColumn>,
@@ -3449,7 +3451,7 @@ fn resolve_star_column(
 ///
 /// A later USING clause and a later RIGHT or FULL JOIN are both required.
 /// They can belong to different joins.
-pub fn star_column_uses_merged_value<'a>(
+pub(crate) fn star_column_uses_merged_value<'a>(
     rules: &dyn crate::schema::ident::IdentRules,
     later_joins: impl Iterator<Item = &'a JoinInfo>,
     column_name: &str,

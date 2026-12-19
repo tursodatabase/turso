@@ -18,7 +18,7 @@ pub use data::{lookup, zone, zones, FoundZone, NamedZone};
 pub use state::AbbreviationMeaning;
 pub use zone::{Offset, Resolved, Zone};
 
-pub const MAGIC: &[u8; 4] = b"TZDB";
+const MAGIC: &[u8; 4] = b"TZDB";
 
 static ZONES: &[u8] = include_bytes!("../zones.bin");
 

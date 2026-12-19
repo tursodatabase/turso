@@ -34,7 +34,7 @@ use tracing::Level;
 /// functions that are not inlined, so that their values are not in this frame
 /// while the SELECTs are emitted.
 #[instrument(skip_all, level = Level::DEBUG)]
-pub fn emit_program_for_compound_select(
+pub(super) fn emit_program_for_compound_select(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     plan: &mut Plan,
@@ -862,7 +862,7 @@ fn read_intersect_rows(
 }
 
 /// Sets where a SELECT plan writes its rows, including each query in a compound SELECT.
-pub(crate) fn set_select_plan_destination(plan: &mut Plan, destination: &QueryDestination) {
+pub(super) fn set_select_plan_destination(plan: &mut Plan, destination: &QueryDestination) {
     match plan {
         Plan::CompoundSelect {
             left, right_most, ..

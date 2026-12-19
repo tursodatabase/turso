@@ -84,14 +84,14 @@ impl FileShadow {
 }
 
 /// The captured post-crash disk state.
-pub struct CrashSnapshot {
+pub(crate) struct CrashSnapshot {
     /// Per-file disk image at the crash point, with every second unsynced
     /// write to the crash-target file on disk.
-    pub files: HashMap<String, Vec<u8>>,
+    pub(crate) files: HashMap<String, Vec<u8>>,
     /// Unsynced writes to the crash-target file that made it to disk.
-    pub writes_persisted: usize,
+    pub(crate) writes_persisted: usize,
     /// Unsynced writes to the crash-target file that were lost.
-    pub writes_dropped: usize,
+    pub(crate) writes_dropped: usize,
     /// The durable bytes of each file at the crash point.
     durable: HashMap<String, Vec<u8>>,
     crash_path: String,
@@ -188,7 +188,7 @@ struct UnreliableIoState {
 
 /// How an injected fsync failure reaches the caller.
 #[derive(Clone, Copy, Debug)]
-pub enum SyncFailure {
+pub(crate) enum SyncFailure {
     /// The fsync fails its completion before `File::sync` returns.
     Completion,
     /// The fsync fails its completion at the next `IO::step`, as with io_uring.
@@ -266,7 +266,7 @@ impl UnreliableIo {
 
     /// Settle: pretend everything written so far reached stable storage
     /// (baseline state before the scenario under test).
-    pub fn mark_all_durable(&self) {
+    pub(crate) fn mark_all_durable(&self) {
         for shadow in self.state.files.lock().unwrap().values() {
             shadow.lock().unwrap().promote_all();
         }
@@ -274,17 +274,17 @@ impl UnreliableIo {
 
     /// Arm the power-loss trigger: the next fsync of `path` that has
     /// pending (unsynced) writes captures the crash snapshot.
-    pub fn arm_crash_on_sync(&self, path: &str) {
+    pub(crate) fn arm_crash_on_sync(&self, path: &str) {
         *self.state.armed_path.lock().unwrap() = Some(path.to_string());
     }
 
     /// Makes the next fsync of `path` fail as `failure` says. The fsync makes
     /// none of the unsynced writes of the file durable.
-    pub fn fail_next_sync(&self, path: &str, failure: SyncFailure) {
+    pub(crate) fn fail_next_sync(&self, path: &str, failure: SyncFailure) {
         *self.state.failing_sync.lock().unwrap() = Some((path.to_string(), failure));
     }
 
-    pub fn take_crash_snapshot(&self) -> Option<CrashSnapshot> {
+    pub(crate) fn take_crash_snapshot(&self) -> Option<CrashSnapshot> {
         self.state.snapshot.lock().unwrap().take()
     }
 
@@ -292,7 +292,7 @@ impl UnreliableIo {
     /// file is lost) and recovers the surviving image with a fresh database.
     /// The image has the database file, its WAL and its MVCC logical log.
     /// Returns the tempdir alongside the connection to keep the files alive.
-    pub fn crash_now_and_recover(
+    pub(crate) fn crash_now_and_recover(
         &self,
         db_path_sim: &str,
     ) -> anyhow::Result<(tempfile::TempDir, Arc<Connection>)> {
@@ -342,7 +342,7 @@ impl UnreliableIo {
 
     /// Simulate power loss right now: return, for each file, only the bytes
     /// that were fsync-acknowledged. Every unsynced write is lost.
-    pub fn durable_files(&self) -> HashMap<String, Vec<u8>> {
+    pub(crate) fn durable_files(&self) -> HashMap<String, Vec<u8>> {
         self.state
             .files
             .lock()
@@ -353,7 +353,7 @@ impl UnreliableIo {
     }
 
     /// True when `path` has writes not yet covered by a successful fsync.
-    pub fn has_unsynced_writes(&self, path: &str) -> bool {
+    pub(crate) fn has_unsynced_writes(&self, path: &str) -> bool {
         self.state
             .files
             .lock()

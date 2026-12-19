@@ -234,7 +234,7 @@ pub fn arguments_query(
 }
 
 /// `DEALLOCATE [PREPARE] name` and `DEALLOCATE [PREPARE] ALL`.
-pub fn try_extract_deallocate(parse_result: &ParseResult) -> Option<PgDeallocateStmt> {
+pub(crate) fn try_extract_deallocate(parse_result: &ParseResult) -> Option<PgDeallocateStmt> {
     let (NodeRef::DeallocateStmt(stmt), ..) = parse_result.protobuf.nodes().into_iter().next()?
     else {
         return None;

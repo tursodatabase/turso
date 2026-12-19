@@ -17,7 +17,7 @@ pub struct ScopedTable {
     pub table: Table,
     /// The qualifier used to prefix column references: either an alias (e.g. "t0")
     /// or the table name when no alias is assigned.
-    pub qualifier: String,
+    pub(crate) qualifier: String,
 }
 
 /// The transaction state that the statements generated so far leave the
@@ -55,7 +55,7 @@ pub(crate) struct OpenSavepoint {
 }
 
 impl TransactionState {
-    pub fn is_open(&self) -> bool {
+    pub(crate) fn is_open(&self) -> bool {
         self.open
     }
 
@@ -204,7 +204,7 @@ impl Context {
     }
 
     /// Get the current scope as a string.
-    pub fn current_scope(&self) -> &str {
+    pub(crate) fn current_scope(&self) -> &str {
         // Return a static string based on current origin
         match self.origin_stack.current() {
             Origin::Root => "root",
@@ -279,22 +279,22 @@ impl Context {
     }
 
     /// Get the current subquery depth.
-    pub fn subquery_depth(&self) -> usize {
+    pub(crate) fn subquery_depth(&self) -> usize {
         self.subquery_depth
     }
 
     /// Record an expression kind (automatically tracked by origin).
-    pub fn record(&mut self, kind: ExprKind) {
+    pub(crate) fn record(&mut self, kind: ExprKind) {
         self.coverage.record_expr(&self.origin_stack, kind);
     }
 
     /// Record a statement kind.
-    pub fn record_stmt(&mut self, kind: StmtKind) {
+    pub(crate) fn record_stmt(&mut self, kind: StmtKind) {
         self.coverage.record_stmt(kind);
     }
 
     /// Run the closure under the given scope. Should only be used for generation
-    pub fn scope<T>(&mut self, origin: Origin, func: impl FnOnce(&mut Self) -> T) -> T {
+    pub(crate) fn scope<T>(&mut self, origin: Origin, func: impl FnOnce(&mut Self) -> T) -> T {
         self.enter_scope(origin);
         let t = func(self);
         self.exit_scope();
@@ -332,7 +332,7 @@ impl Context {
     ///
     /// `tables` is an iterator of `(Table, Option<String>)` pairs that are
     /// pushed into the new frame before `func` runs. Pass `[]` for an empty frame.
-    pub fn with_table_scope<T>(
+    pub(crate) fn with_table_scope<T>(
         &mut self,
         tables: impl IntoIterator<Item = (Table, Option<String>)>,
         func: impl FnOnce(&mut Self) -> T,
@@ -349,7 +349,7 @@ impl Context {
     /// Push a table into the current (topmost) scope frame.
     ///
     /// `alias` is used as the qualifier when present; otherwise the table name is used.
-    pub fn push_table(&mut self, table: Table, alias: Option<String>) {
+    pub(crate) fn push_table(&mut self, table: Table, alias: Option<String>) {
         let qualifier = alias.unwrap_or_else(|| table.name.clone());
         let scoped = ScopedTable { table, qualifier };
         if let Some(frame) = self.table_scope.last_mut() {
@@ -358,17 +358,17 @@ impl Context {
     }
 
     /// Returns the tables visible in the current (topmost) scope frame.
-    pub fn tables_in_scope(&self) -> &[ScopedTable] {
+    pub(crate) fn tables_in_scope(&self) -> &[ScopedTable] {
         self.table_scope.last().map_or(&[], |f| f.as_slice())
     }
 
     /// Returns true if more than one table is in the current scope (i.e. a join).
-    pub fn has_multiple_tables(&self) -> bool {
+    pub(crate) fn has_multiple_tables(&self) -> bool {
         self.tables_in_scope().len() > 1
     }
 
     /// Generate the next unique table alias (t0, t1, t2, ...).
-    pub fn next_table_alias(&mut self) -> String {
+    pub(crate) fn next_table_alias(&mut self) -> String {
         let alias = format!("t{}", self.alias_counter);
         self.alias_counter += 1;
         alias
@@ -376,7 +376,7 @@ impl Context {
 
     /// Returns the tables from the outer scope frame (one level up), if any.
     /// Useful for future correlated subquery support.
-    pub fn outer_tables(&self) -> Option<&[ScopedTable]> {
+    pub(crate) fn outer_tables(&self) -> Option<&[ScopedTable]> {
         if self.table_scope.len() >= 2 {
             Some(&self.table_scope[self.table_scope.len() - 2])
         } else {
@@ -384,7 +384,7 @@ impl Context {
         }
     }
 
-    pub fn record_correlated_subquery(&mut self) {
+    pub(crate) fn record_correlated_subquery(&mut self) {
         self.generated_correlated_subquery = true;
     }
 
@@ -392,7 +392,7 @@ impl Context {
         std::mem::take(&mut self.generated_correlated_subquery)
     }
 
-    pub fn transaction(&self) -> &TransactionState {
+    pub(crate) fn transaction(&self) -> &TransactionState {
         &self.transaction
     }
 
@@ -413,7 +413,7 @@ impl Context {
     /// Record that avoiding `gap` changed a choice of the generator: it
     /// left out a candidate or replaced a value it had drawn. Recording does
     /// not use the RNG.
-    pub fn record_avoided_gap(&mut self, gap: KnownGap) {
+    pub(crate) fn record_avoided_gap(&mut self, gap: KnownGap) {
         *self.avoided_gaps.entry(gap).or_default() += 1;
     }
 
@@ -437,14 +437,14 @@ impl Context {
     // RNG methods
 
     /// Generate a random boolean.
-    pub fn gen_bool(&mut self) -> bool {
+    pub(crate) fn gen_bool(&mut self) -> bool {
         self.rng.random()
     }
 
     /// Record a literal that an INSERT or UPDATE writes to `column` of
     /// `table`. Recording does not use the RNG, so it does not change which
     /// statements a seed generates.
-    pub fn remember_stored_literal(&mut self, table: &str, column: &str, literal: &Literal) {
+    pub(crate) fn remember_stored_literal(&mut self, table: &str, column: &str, literal: &Literal) {
         if matches!(literal, Literal::Null) {
             return;
         }
@@ -459,7 +459,7 @@ impl Context {
     }
 
     /// Pick one of the recent literals written to `column` of `table`, if any.
-    pub fn choose_stored_literal(&mut self, table: &str, column: &str) -> Option<Literal> {
+    pub(crate) fn choose_stored_literal(&mut self, table: &str, column: &str) -> Option<Literal> {
         let key = (table.to_string(), column.to_string());
         let count = self.stored_literals.get(&key).map_or(0, VecDeque::len);
         if count == 0 {
@@ -481,14 +481,14 @@ impl Context {
 
     /// The declared type name of `column` of the table with qualified name
     /// `table`, if it is known.
-    pub fn column_type_name(&self, table: &str, column: &str) -> Option<&str> {
+    pub(crate) fn column_type_name(&self, table: &str, column: &str) -> Option<&str> {
         self.column_type_names
             .get(&(table.to_string(), column.to_string()))
             .map(String::as_str)
     }
 
     /// Move the recorded column type names of a renamed table.
-    pub fn rename_table_type_names(&mut self, old_table: &str, new_table: &str) {
+    pub(crate) fn rename_table_type_names(&mut self, old_table: &str, new_table: &str) {
         let moved: Vec<((String, String), String)> = self
             .column_type_names
             .iter()
@@ -503,7 +503,12 @@ impl Context {
     }
 
     /// Move the recorded type name of a renamed column.
-    pub fn rename_column_type_name(&mut self, table: &str, old_column: &str, new_column: &str) {
+    pub(crate) fn rename_column_type_name(
+        &mut self,
+        table: &str,
+        old_column: &str,
+        new_column: &str,
+    ) {
         if let Some(type_name) = self
             .column_type_names
             .remove(&(table.to_string(), old_column.to_string()))
@@ -513,12 +518,12 @@ impl Context {
     }
 
     /// Generate a random boolean with the given probability of being true.
-    pub fn gen_bool_with_prob(&mut self, prob: f64) -> bool {
+    pub(crate) fn gen_bool_with_prob(&mut self, prob: f64) -> bool {
         self.rng.random_bool(prob)
     }
 
     /// Generate a random usize in the range [0, max).
-    pub fn gen_range(&mut self, max: usize) -> usize {
+    pub(crate) fn gen_range(&mut self, max: usize) -> usize {
         if max == 0 {
             0
         } else {
@@ -527,7 +532,7 @@ impl Context {
     }
 
     /// Generate a random usize in the range [min, max].
-    pub fn gen_range_inclusive(&mut self, min: usize, max: usize) -> usize {
+    pub(crate) fn gen_range_inclusive(&mut self, min: usize, max: usize) -> usize {
         if min >= max {
             min
         } else {
@@ -536,7 +541,7 @@ impl Context {
     }
 
     /// Generate a random i64 in the given range.
-    pub fn gen_i64_range(&mut self, min: i64, max: i64) -> i64 {
+    pub(crate) fn gen_i64_range(&mut self, min: i64, max: i64) -> i64 {
         if min >= max {
             min
         } else {
@@ -545,7 +550,7 @@ impl Context {
     }
 
     /// Generate a random f64 in the given range.
-    pub fn gen_f64_range(&mut self, min: f64, max: f64) -> f64 {
+    pub(crate) fn gen_f64_range(&mut self, min: f64, max: f64) -> f64 {
         if min >= max {
             min
         } else {
@@ -554,7 +559,7 @@ impl Context {
     }
 
     /// Select a random element from a slice.
-    pub fn choose<'a, T>(&mut self, items: &'a [T]) -> Option<&'a T> {
+    pub(crate) fn choose<'a, T>(&mut self, items: &'a [T]) -> Option<&'a T> {
         if items.is_empty() {
             None
         } else {
@@ -566,7 +571,7 @@ impl Context {
     /// Select a random index based on weights.
     ///
     /// Returns `None` if all weights are zero (no valid options).
-    pub fn weighted_index(&mut self, weights: &[u32]) -> Option<usize> {
+    pub(crate) fn weighted_index(&mut self, weights: &[u32]) -> Option<usize> {
         let total: u32 = weights.iter().sum();
         if total == 0 {
             return None;
@@ -587,7 +592,7 @@ impl Context {
     /// clamped to `1..=items.len()`.
     ///
     /// Returns elements in their original order (stable selection).
-    pub fn subsequence<T: Clone>(
+    pub(crate) fn subsequence<T: Clone>(
         &mut self,
         items: &[T],
         range: std::ops::RangeInclusive<usize>,
@@ -629,7 +634,7 @@ impl Context {
     ///
     /// Uses the anarchist readable name generator to create human-readable
     /// names like "happy_elephant" or "swift_falcon".
-    pub fn gen_readable_name(&mut self) -> String {
+    fn gen_readable_name(&mut self) -> String {
         readable_name_custom("_", &mut self.rng).replace('-', "_")
     }
 
@@ -640,7 +645,7 @@ impl Context {
     ///
     /// # Panics
     /// Panics if unable to find a unique name after 1,000,000 attempts.
-    pub fn gen_unique_name(
+    pub(crate) fn gen_unique_name(
         &mut self,
         prefix: &str,
         existing: &std::collections::HashSet<String>,
@@ -663,7 +668,7 @@ impl Context {
     ///
     /// # Panics
     /// Panics if unable to find a unique name after 1,000,000 attempts.
-    pub fn gen_unique_name_excluding(
+    pub(crate) fn gen_unique_name_excluding(
         &mut self,
         prefix: &str,
         existing: &std::collections::HashSet<String>,

@@ -1169,7 +1169,7 @@ pub fn call_builtin_scalar(
 /// boolean, and an error for another value.
 // FIXME(pg-engine-errors): the PostgreSQL frontend picks the SQLSTATE from this text.
 // A typed error, with the text written by the dialect, replaces it.
-pub(crate) fn exec_boolean_to_int(value: &Value) -> crate::Result<Value> {
+fn exec_boolean_to_int(value: &Value) -> crate::Result<Value> {
     Ok(match value {
         Value::Null => Value::Null,
         Value::Numeric(Numeric::Integer(i)) => match *i {

@@ -53,12 +53,12 @@ static TEXT_ARRAY_DEF: OrderingDef = OrderingDef {
 impl TypeOrdering {
     /// Arrays whose elements are not texts, such as `integer[]`. An array in
     /// text form is read with numbers for its elements.
-    pub const fn array() -> Self {
+    pub(crate) const fn array() -> Self {
         Self(&ARRAY_DEF)
     }
     /// Arrays whose elements are texts, such as `text[]`. An array in text
     /// form is read with texts for its elements, so `{1}` and `{1.0}` differ.
-    pub const fn text_array() -> Self {
+    pub(crate) const fn text_array() -> Self {
         Self(&TEXT_ARRAY_DEF)
     }
 
@@ -71,7 +71,7 @@ impl TypeOrdering {
         self.0.name
     }
 
-    pub fn compare(&self, left: ValueRef, right: ValueRef) -> Ordering {
+    pub(crate) fn compare(&self, left: ValueRef, right: ValueRef) -> Ordering {
         (self.0.compare)(left, right)
     }
 

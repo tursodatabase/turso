@@ -1,4 +1,5 @@
 use super::*;
+use compact_str::CompactString;
 
 /// Reason why [translate_expr_no_constant_opt()] was called.
 #[derive(Debug)]
@@ -459,7 +460,7 @@ fn translate_subquery_result_expr(
                     program.emit_insn(Insn::Affinity {
                         start_reg: lhs_column_regs_start,
                         count,
-                        affinities: affinity_str.as_ref().clone(),
+                        affinities: CompactString::from(affinity_str.as_str()),
                     });
                 }
             }
@@ -613,8 +614,9 @@ fn translate_subquery_result_expr(
                     constraint_info: None,
                     target_reg: row_count_reg,
                     err_code: SQLITE_ERROR,
-                    description: "more than one row returned by a subquery used as an expression"
-                        .to_string(),
+                    description: CompactString::const_new(
+                        "more than one row returned by a subquery used as an expression",
+                    ),
                     on_error: crate::error::ErrorAction::Abort,
                 });
             }
@@ -2685,7 +2687,7 @@ fn translate_raise_expr(
             program.emit_insn(Insn::Halt {
                 constraint_info: None,
                 err_code: 0,
-                description: String::new(),
+                description: CompactString::default(),
                 on_error: crate::vdbe::insn::HaltAction::Ignore,
                 description_reg: None,
             });
@@ -2707,7 +2709,7 @@ fn translate_raise_expr(
                         program.emit_insn(Insn::Halt {
                             constraint_info: None,
                             err_code,
-                            description: sanitize_string(s),
+                            description: sanitize_string(s).into(),
                             on_error: crate::vdbe::insn::HaltAction::Raise(action),
                             description_reg: None,
                         });
@@ -2719,7 +2721,7 @@ fn translate_raise_expr(
                         program.emit_insn(Insn::Halt {
                             constraint_info: None,
                             err_code,
-                            description: String::new(),
+                            description: CompactString::default(),
                             on_error: crate::vdbe::insn::HaltAction::Raise(action),
                             description_reg: Some(crate::vdbe::insn::to_u32(reg)),
                         });
@@ -2843,7 +2845,7 @@ fn translate_parameter_expr(
     let ast::Expr::Parameter(parameter) = expr else {
         unreachable!("translate_parameter_expr expects Expr::Parameter");
     };
-    emit_parameter(program, parameter, target_register);
+    emit_parameter(program, parameter, target_register)?;
     Ok(target_register)
 }
 
@@ -2852,7 +2854,7 @@ pub(super) fn emit_parameter(
     program: &mut ProgramBuilder,
     parameter: &ast::Parameter,
     target_register: usize,
-) {
+) -> Result<()> {
     match &parameter.kind {
         ast::ParameterKind::CallerColumn { .. } => {
             // The caller gives the value, so the statement does not bind it.
@@ -2869,13 +2871,14 @@ pub(super) fn emit_parameter(
         | ast::ParameterKind::Numbered
         | ast::ParameterKind::Declared(_)
         | ast::ParameterKind::Named(_) => {
-            let index = program.parameters.register_parameter(parameter);
+            let index = program.parameters.register_parameter(parameter)?;
             program.emit_insn(Insn::Variable {
                 index,
                 dest: target_register,
             });
         }
     }
+    Ok(())
 }
 
 #[inline(never)]

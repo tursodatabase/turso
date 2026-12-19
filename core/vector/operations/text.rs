@@ -5,7 +5,7 @@ use crate::{
     LimboError, Result, ValueBlob,
 };
 
-pub fn vector_to_text(vector: &Vector) -> String {
+pub(in crate::vector) fn vector_to_text(vector: &Vector) -> String {
     match vector.vector_type {
         VectorType::Float32Dense => format_text(vector.as_f32_slice().iter()),
         VectorType::Float64Dense => format_text(vector.as_f64_slice().iter()),

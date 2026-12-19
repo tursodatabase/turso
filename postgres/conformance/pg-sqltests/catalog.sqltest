@@ -1337,8 +1337,6 @@ expect {
     3807|_jsonb|b|A|f|-1|f|i|x|0|,|3802
 }
 
-# tursopg has date, timestamp and timestamptz but not their arrays, so the
-# three types have no array row and their typarray is 0.
 test pg-type-rows-of-date-and-timestamp-types {
     SELECT oid, typname, typtype, typcategory, typispreferred, typlen, typbyval, typalign, typstorage,
         typarray, typdelim, typelem
@@ -1355,8 +1353,6 @@ expect {
     1185|_timestamptz|b|A|f|-1|f|d|x|0|,|1184
 }
 
-# A type that tursopg does not support has no row, so pg_type says which
-# types tursopg has.
 test pg-type-has-no-row-for-a-type-tursopg-does-not-support {
     SELECT count(*) FROM pg_type
     WHERE typname IN ('_time', 'timetz', 'point', 'box', 'xml', 'money', 'tsvector', 'jsonpath');
@@ -1365,6 +1361,32 @@ expect {
     8
 }
 
+test pg-type-user-types-have-distinct-oids-and-array-links {
+    CREATE TYPE aaaa AS ENUM ('ok');
+    CREATE DOMAIN akms AS text NOT NULL;
+    SELECT t.typname, t.typtype, t.typbasetype, t.typnotnull, t.typcollation,
+           a.typname, a.typelem = t.oid
+    FROM pg_type t JOIN pg_type a ON a.oid = t.typarray
+    WHERE t.typname IN ('aaaa', 'akms') ORDER BY t.typname;
+}
+expect {
+    aaaa|e|0|f|0|_aaaa|t
+    akms|d|25|t|100|_akms|t
+}
+
+test pg-type-drop-and-recreate-replaces-enum-identity {
+    CREATE TYPE mood AS ENUM ('ok');
+    CREATE TABLE saved (old_oid oid);
+    INSERT INTO saved SELECT oid FROM pg_type WHERE typname = 'mood';
+    DROP TYPE mood;
+    CREATE TYPE mood AS ENUM ('fine');
+    SELECT t.oid <> saved.old_oid, e.enumlabel
+    FROM saved, pg_type t JOIN pg_enum e ON e.enumtypid = t.oid
+    WHERE t.typname = 'mood';
+}
+expect {
+    t|fine
+}
 
 test pg-indexes-lists-index-definitions {
     CREATE TABLE items (id INT, name TEXT, price INT);
@@ -3697,4 +3719,62 @@ test pg-constraint-has-no-row-of-a-table-for-the-check-of-a-domain-after-alter-t
 expect {
     dc_pos|c
     1
+}
+
+test pg-type-uses-catalog-functions-and-collations {
+    SELECT typname, typinput, typoutput, typsubscript, typcollation
+    FROM pg_type WHERE typname IN ('int4','text','_int4','_text','jsonb')
+    ORDER BY typname;
+}
+expect {
+    _int4|array_in|array_out|array_subscript_handler|0
+    _text|array_in|array_out|array_subscript_handler|100
+    int4|int4in|int4out|-|0
+    jsonb|jsonb_in|jsonb_out|jsonb_subscript_handler|0
+    text|textin|textout|-|100
+}
+
+test pg-type-domain-and-array-inherit-collation {
+    CREATE DOMAIN catalogue_label AS text;
+    SELECT typname, typinput, typoutput, typlen, typcollation
+    FROM pg_type WHERE typname IN ('catalogue_label', '_catalogue_label')
+    ORDER BY typname;
+}
+expect {
+    _catalogue_label|array_in|array_out|-1|100
+    catalogue_label|domain_in|textout|-1|100
+}
+
+@compat-gap "type:_colour"
+test pg-type-regtype-follows-the-stored-array-name {
+    CREATE TYPE _colour AS ENUM ('first');
+    CREATE TYPE colour AS ENUM ('red');
+    SELECT typname, oid = 'colour[]'::regtype::oid, oid = '_colour_1'::regtype::oid
+    FROM pg_type WHERE typname = '_colour_1';
+}
+expect {
+    _colour_1|t|t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an enum whose array type name "_colour" is the name of another type is not supported
+}
+
+@compat-gap "type:_colour"
+test pg-type-moves-a-generated-array-when-a-domain-takes-its-name {
+    CREATE TYPE colour AS ENUM ('red');
+    CREATE DOMAIN _colour AS text;
+    SELECT typname, oid = 'colour[]'::regtype::oid,
+           oid = '_colour[]'::regtype::oid
+    FROM pg_type WHERE typname IN ('__colour', '_colour', '__colour_1')
+    ORDER BY typname;
+}
+expect {
+    __colour|t|f
+    __colour_1|f|t
+    _colour|f|f
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a domain with the name of the array type "_colour" is not supported
 }

@@ -30,13 +30,13 @@ type TypedKey = Vec<(String, DataType)>;
 /// A table that is gone but that foreign keys still reference, with what
 /// those foreign keys need of it when it is created again.
 pub(super) struct DroppedParent {
-    pub name: String,
+    pub(super) name: String,
     /// The keys that the foreign keys name, each as column names and types.
-    pub keys: Vec<TypedKey>,
+    keys: Vec<TypedKey>,
     /// The types of the child columns of the first foreign key that names
     /// no parent columns and so references the primary key. Empty when no
     /// foreign key does so.
-    pub primary_key: Vec<DataType>,
+    primary_key: Vec<DataType>,
 }
 
 /// With `ForeignKeyConfig::recreate_parent_probability`, or always with
@@ -230,15 +230,15 @@ pub(super) fn is_constrained_column(schema: &Schema, table: &Table, column: &str
 pub(super) struct NewTable<'a> {
     /// The database or schema of the table, with the convention of
     /// `Table::database`.
-    pub database: Option<&'a str>,
-    pub name: &'a str,
-    pub columns: Vec<ColumnDefStmt>,
-    pub col_names: HashSet<String>,
-    pub constraints: Vec<TableConstraint>,
+    pub(super) database: Option<&'a str>,
+    pub(super) name: &'a str,
+    pub(super) columns: Vec<ColumnDefStmt>,
+    pub(super) col_names: HashSet<String>,
+    pub(super) constraints: Vec<TableConstraint>,
     /// The deferral mode of the table's first foreign key, which its other
     /// foreign keys follow while the policy avoids
     /// [`KnownGap::FailedStatementKeepsDeferredViolations`] (#13043).
-    pub deferral: Option<bool>,
+    pub(super) deferral: Option<bool>,
 }
 
 impl NewTable<'_> {
@@ -252,26 +252,26 @@ impl NewTable<'_> {
 pub(super) struct ParentKey {
     /// The parent's database or schema, with the convention of
     /// `Table::database`.
-    pub database: Option<String>,
-    pub table: String,
+    pub(super) database: Option<String>,
+    pub(super) table: String,
     /// The key columns with their types, in key order.
-    pub columns: TypedKey,
+    pub(super) columns: TypedKey,
     /// Whether the key is the parent's primary key, so that the reference
     /// may omit the parent column list.
-    pub is_primary_key: bool,
+    pub(super) is_primary_key: bool,
 }
 
 /// How `declare_foreign_key` declares a foreign key. `None` omits an
 /// action, which means NO ACTION.
 pub(super) struct FkOptions {
-    pub on_delete: Option<FkAction>,
-    pub on_update: Option<FkAction>,
+    pub(super) on_delete: Option<FkAction>,
+    on_update: Option<FkAction>,
     /// `DEFERRABLE INITIALLY DEFERRED`. Only the SQLite dialect sets it.
-    pub deferred: bool,
+    pub(super) deferred: bool,
     /// Give every child column that can have one another type than its
     /// parent column (see `FkShape::CrossType`), instead of drawing the type
     /// with `cross_type_probability`.
-    pub cross_type: bool,
+    pub(super) cross_type: bool,
 }
 
 impl FkOptions {

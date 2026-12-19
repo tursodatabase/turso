@@ -83,12 +83,12 @@ impl IO for UnixIO {
     }
 }
 
-pub struct UnixFile {
+struct UnixFile {
     file: std::fs::File,
     path: String,
 }
 
-pub(crate) struct UnixSharedWalMapping {
+struct UnixSharedWalMapping {
     mapping_ptr: NonNull<u8>,
     mapping_len: usize,
     ptr: NonNull<u8>,
@@ -122,7 +122,7 @@ impl Drop for UnixSharedWalMapping {
     }
 }
 
-pub(crate) fn unix_shared_wal_lock_byte(
+pub(super) fn unix_shared_wal_lock_byte(
     fd: RawFd,
     offset: u64,
     exclusive: bool,
@@ -179,7 +179,7 @@ pub(crate) fn unix_shared_wal_lock_byte(
     }
 }
 
-pub(crate) fn unix_shared_wal_unlock_byte(
+pub(super) fn unix_shared_wal_unlock_byte(
     fd: RawFd,
     offset: u64,
     kind: SharedWalLockKind,
@@ -215,7 +215,7 @@ pub(crate) fn unix_shared_wal_unlock_byte(
     }
 }
 
-pub(crate) fn unix_shared_wal_map(
+pub(super) fn unix_shared_wal_map(
     offset: u64,
     len: usize,
     fd: RawFd,

@@ -77,7 +77,7 @@ const CONBIN_COLUMN: usize = 27;
 
 /// `contype`: what a constraint is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ConstraintKind {
+enum ConstraintKind {
     PrimaryKey,
     Unique,
     ForeignKey,
@@ -110,30 +110,30 @@ impl ConstraintKind {
 /// A constraint of a table: what its row of `pg_constraint` says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Constraint {
-    pub(crate) oid: i64,
+    oid: i64,
     pub(crate) name: String,
     /// `connamespace`: the oid of the schema of the table.
     pub(crate) namespace_oid: i64,
-    pub(crate) kind: ConstraintKind,
+    kind: ConstraintKind,
     /// `conrelid`: the oid of the table.
     pub(crate) table_oid: i64,
     /// `conindid`: the oid of the index of a PRIMARY KEY or UNIQUE
     /// constraint, or of the index of the columns that a foreign key
     /// references. 0 for a CHECK.
-    pub(crate) index_oid: i64,
+    index_oid: i64,
     /// `conkey`: the numbers of the columns of the constraint.
-    pub(crate) columns: Vec<i64>,
-    pub(crate) reference: Option<Reference>,
+    columns: Vec<i64>,
+    reference: Option<Reference>,
 }
 
 /// What a foreign key references, and what it does when the referenced row
 /// changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Reference {
+struct Reference {
     /// `confrelid`: the oid of the referenced table.
-    pub(crate) table_oid: i64,
+    table_oid: i64,
     /// `confkey`: the numbers of the referenced columns.
-    pub(crate) columns: Vec<i64>,
+    columns: Vec<i64>,
     /// `confupdtype` and `confdeltype`: the letters of the actions.
     on_update: u8,
     on_delete: u8,

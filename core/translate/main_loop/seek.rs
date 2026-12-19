@@ -4,8 +4,9 @@ use crate::translate::expr::expr_type::TypeEnv;
 use crate::translate::expr_context::TableMetadata;
 use crate::translate::plan::BitSet;
 use crate::vdbe::insn::NullMatchingMask;
+use compact_str::CompactString;
 
-fn index_seek_affinities(seek_def: &SeekDef, seek_key: &SeekKey) -> String {
+fn index_seek_affinities(seek_def: &SeekDef, seek_key: &SeekKey) -> CompactString {
     // Apply the constraint's resolved comparison affinity to the seek key,
     // not the indexed column's affinity.
     seek_def
@@ -56,13 +57,13 @@ pub(super) struct SeekEmitter<'a, 'plan> {
 /// left can match.
 pub(super) struct InValuesSkip {
     /// The cursor of the IN values.
-    pub cursor_id: CursorID,
+    pub(super) cursor_id: CursorID,
     /// The position of the IN column in the key.
-    pub key_pos: usize,
+    pub(super) key_pos: usize,
     /// The label that seeks with the current value.
-    pub next_value: BranchOffset,
+    pub(super) next_value: BranchOffset,
     /// The label to go to when no value is left.
-    pub values_end: BranchOffset,
+    pub(super) values_end: BranchOffset,
 }
 
 impl<'a, 'plan> SeekEmitter<'a, 'plan> {

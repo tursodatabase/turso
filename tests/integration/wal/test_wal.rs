@@ -289,7 +289,7 @@ fn test_wal_1_writer_1_reader() -> Result<()> {
 }
 
 /// Execute a statement and get strings result
-pub(crate) fn execute_and_get_strings(conn: &Arc<Connection>, sql: &str) -> Result<Vec<String>> {
+fn execute_and_get_strings(conn: &Arc<Connection>, sql: &str) -> Result<Vec<String>> {
     let mut stmt = conn.prepare(sql)?;
     let mut result = Vec::new();
 
@@ -303,7 +303,7 @@ pub(crate) fn execute_and_get_strings(conn: &Arc<Connection>, sql: &str) -> Resu
 }
 
 /// Execute a statement and get integers
-pub(crate) fn execute_and_get_ints(conn: &Arc<Connection>, sql: &str) -> Result<Vec<i64>> {
+fn execute_and_get_ints(conn: &Arc<Connection>, sql: &str) -> Result<Vec<i64>> {
     let mut stmt = conn.prepare(sql)?;
     let mut result = Vec::new();
 

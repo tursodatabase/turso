@@ -16,14 +16,14 @@ use crate::parser::ast::{Backend, TestCase, TestFile};
 use std::path::{Path, PathBuf};
 
 /// The test files of one tree, with paths relative to the root of the tree.
-pub type Tree<'a> = &'a [(PathBuf, TestFile)];
+type Tree<'a> = &'a [(PathBuf, TestFile)];
 
 /// Returns one message per gap test of `base` that `head` does not keep.
 /// A test is kept when some file of `head` has a test with the same name
 /// that is still a gap test, or that is a plain test with the same SQL,
 /// setups and default `expect` block as the gap test in `base`. The file may
 /// differ, so a change can move a test to another file when it fixes the gap.
-pub fn removed_gaps(base: Tree<'_>, head: Tree<'_>) -> Vec<String> {
+pub(crate) fn removed_gaps(base: Tree<'_>, head: Tree<'_>) -> Vec<String> {
     let mut errors = Vec::new();
     for (path, base_file) in base {
         for base_test in &base_file.tests {
@@ -82,7 +82,10 @@ pub fn removed_gaps(base: Tree<'_>, head: Tree<'_>) -> Vec<String> {
 ///
 /// The files are parsed without the gap lints: each tree passed them in its
 /// own CI run.
-pub async fn load_tree(root: &Path, is_base: bool) -> Result<Vec<(PathBuf, TestFile)>, String> {
+pub(crate) async fn load_tree(
+    root: &Path,
+    is_base: bool,
+) -> Result<Vec<(PathBuf, TestFile)>, String> {
     if !root.is_dir() {
         return Err(format!("{} is not a directory", root.display()));
     }

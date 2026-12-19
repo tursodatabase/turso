@@ -1578,6 +1578,12 @@ mod tests {
                 b"\0\0\0\x08pg_class",
             ),
             (
+                "SELECT typinput AS f FROM pg_type WHERE typname = 'int4'",
+                Type::REGPROC,
+                b"\0\0\0\x04\0\0\0\x2a",
+                b"\0\0\0\x06int4in",
+            ),
+            (
                 "SELECT 'int4'::regtype",
                 Type::REGTYPE,
                 b"\0\0\0\x04\0\0\0\x17",

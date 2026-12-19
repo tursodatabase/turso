@@ -7283,6 +7283,7 @@ dependencies = [
  "cfg_aliases",
  "cfg_block",
  "chrono",
+ "compact_str",
  "crc32c",
  "crc32fast",
  "crossbeam-epoch",

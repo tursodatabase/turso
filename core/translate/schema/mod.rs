@@ -62,7 +62,7 @@ use turso_ext::VTabKind;
 
 // FIXME(pg-engine-errors): the errors have SQLite's text and get the default SQLSTATE
 // 42601. A typed Refusal replaces them.
-pub(crate) fn validate_default_expr(expr: &ast::Expr, col: &ColumnDefinition) -> Result<()> {
+pub(super) fn validate_default_expr(expr: &ast::Expr, col: &ColumnDefinition) -> Result<()> {
     let expr = translate_ident_to_string_literal(expr).unwrap_or_else(|| Box::new(expr.clone()));
     walk_expr(&expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
         match e {
@@ -870,7 +870,7 @@ pub(super) fn check_foreign_key_column_types(
 /// `fk` and on a column that `fk` refers to, as in PostgreSQL: the checks of
 /// the foreign key read these columns of the parent table. A parent that the
 /// schema does not have yet is the new table itself.
-pub(crate) fn check_references_privilege(
+pub(super) fn check_references_privilege(
     fk: &ForeignKey,
     database_id: usize,
     resolver: &Resolver,
@@ -915,7 +915,7 @@ pub(crate) fn check_references_privilege(
 
 /// Fails when `columns`, the child columns of a FOREIGN KEY table
 /// constraint, name a column that `table` does not have.
-pub(crate) fn check_foreign_key_columns_exist(
+pub(super) fn check_foreign_key_columns_exist(
     table: &BTreeTable,
     columns: &[ast::IndexedColumn],
 ) -> Result<()> {
@@ -936,7 +936,7 @@ pub(crate) fn check_foreign_key_columns_exist(
 /// foreign key can reference `table` before the schema has it. If
 /// `table_is_new` is false, the schema has `table` and its unique indexes, as
 /// for ALTER TABLE.
-pub(crate) fn foreign_key_target_problem<'a>(
+pub(super) fn foreign_key_target_problem<'a>(
     fk: &'a ForeignKey,
     table: &BTreeTable,
     table_is_new: bool,
@@ -1130,7 +1130,7 @@ fn key_column_positions<'a>(
 /// Refuses a column type that a table cannot have. CREATE TABLE, ADD COLUMN
 /// and ALTER COLUMN all call this, so ALTER cannot give a column a type that
 /// CREATE TABLE refuses ([crate::dialect::DialectChecks::check_column_type]).
-pub(crate) fn check_column_type(
+pub(super) fn check_column_type(
     column: &ast::ColumnDefinition,
     table_name: &str,
     is_strict: bool,
@@ -1532,7 +1532,7 @@ fn emit_ctas_insert(
         key_reg: rowid_reg,
         record_reg,
         flag: InsertFlags::new(),
-        table_name: table_name.to_string(),
+        table_name: table_name.into(),
     });
 
     program.emit_insn(Insn::Goto {
@@ -1548,7 +1548,7 @@ fn emit_ctas_insert(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub fn translate_create_table(
+pub(super) fn translate_create_table(
     tbl_name: ast::QualifiedName,
     resolver: &Resolver,
     temporary: bool,
@@ -1972,7 +1972,7 @@ pub fn translate_create_table(
 /// name of a new table. Ok(true) when `if_not_exists` makes the statement
 /// skip; an error when the name is reserved, or taken and IF NOT EXISTS
 /// does not cover it; Ok(false) when the name is free.
-pub(crate) fn table_name_is_taken(
+pub(super) fn table_name_is_taken(
     tbl_name: &ast::QualifiedName,
     namespace: NamespaceRef,
     normalized_tbl_name: &str,
@@ -2028,7 +2028,7 @@ pub(crate) fn table_name_is_taken(
 /// Translates `CREATE SCHEMA name`: a new namespace of the main
 /// database. The catalog of the dialect stores it and gives it its id.
 /// Only a dialect that supports namespaces has them.
-pub fn translate_create_schema(
+pub(super) fn translate_create_schema(
     name: &ast::Name,
     resolver: &Resolver,
     connection: &Arc<Connection>,
@@ -2074,7 +2074,7 @@ pub fn translate_create_schema(
 /// Translates `DROP SCHEMA name`: the catalog of the dialect removes the
 /// namespace that it stores, and the schema forgets its name. The objects stored under its id
 /// stay until they are dropped, so the caller drops them first.
-pub fn translate_drop_schema(
+pub(super) fn translate_drop_schema(
     name: &ast::Name,
     resolver: &Resolver,
     connection: &Arc<Connection>,
@@ -2112,7 +2112,7 @@ pub fn translate_drop_schema(
     Ok(())
 }
 
-pub const SQLITE_TABLEID: &str = "sqlite_schema";
+const SQLITE_TABLEID: &str = "sqlite_schema";
 
 /// Check if an automatic PRIMARY KEY index is required for the table.
 /// If so, create a register for the index root page and return it.
@@ -2218,7 +2218,7 @@ fn create_vtable_body_to_str(vtab: &ast::CreateVirtualTable, module: Arc<VTabImp
     )
 }
 
-pub fn translate_create_virtual_table(
+pub(super) fn translate_create_virtual_table(
     vtab: ast::CreateVirtualTable,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
@@ -2357,7 +2357,7 @@ fn validate_drop_table(
     Ok(())
 }
 
-pub fn translate_drop_table(
+pub(super) fn translate_drop_table(
     tbl_name: ast::QualifiedName,
     resolver: &mut Resolver,
     if_exists: bool,
@@ -2602,7 +2602,7 @@ pub fn translate_drop_table(
             key_reg: schema_row_id_register,
             record_reg: schema_data_register,
             flag: InsertFlags::new(),
-            table_name: "scratch_table".to_string(),
+            table_name: "scratch_table".into(),
         });
 
         program.preassign_label_to_next_insn(next_label);
@@ -2662,7 +2662,7 @@ pub fn translate_drop_table(
         });
         program.emit_insn(Insn::Delete {
             cursor_id: sqlite_schema_cursor_id_1,
-            table_name: SQLITE_TABLEID.to_string(),
+            table_name: SQLITE_TABLEID.into(),
             is_part_of_update: false,
         });
         program.emit_insn(Insn::Insert {
@@ -2670,7 +2670,7 @@ pub fn translate_drop_table(
             key_reg: schema_row_id_register,
             record_reg: new_record_register,
             flag: InsertFlags::new(),
-            table_name: SQLITE_TABLEID.to_string(),
+            table_name: SQLITE_TABLEID.into(),
         });
 
         program.preassign_label_to_next_insn(next_label);
@@ -2731,7 +2731,7 @@ pub fn translate_drop_table(
 
         program.emit_insn(Insn::Delete {
             cursor_id: seq_cursor_id,
-            table_name: SQLITE_SEQUENCE_TABLE_NAME.to_string(),
+            table_name: SQLITE_SEQUENCE_TABLE_NAME.into(),
             is_part_of_update: false,
         });
 
@@ -2834,7 +2834,7 @@ pub fn translate_drop_table(
 
         program.emit_insn(Insn::Delete {
             cursor_id: ver_cursor_id,
-            table_name: crate::cdc::TURSO_CDC_VERSION_TABLE_NAME.to_string(),
+            table_name: crate::cdc::TURSO_CDC_VERSION_TABLE_NAME.into(),
             is_part_of_update: false,
         });
 
@@ -2899,7 +2899,7 @@ pub fn translate_drop_table(
 /// What a statement drops together with the sequences it checks. The
 /// expressions of the dropped object do not count as uses of them.
 #[derive(Clone, Copy)]
-pub(crate) enum DroppedWithSequences<'a> {
+pub(super) enum DroppedWithSequences<'a> {
     Nothing,
     Table(&'a str),
     Column { table: &'a str, column: &'a str },
@@ -2913,7 +2913,7 @@ pub(crate) enum DroppedWithSequences<'a> {
 // FIXME(pg-depend): This finds the users of the sequences by walking every
 // expression that the schema stores. The pg_depend rows of the sequences
 // replace this scan.
-pub(crate) fn find_object_using_sequence(
+pub(super) fn find_object_using_sequence(
     resolver: &Resolver,
     connection: &Connection,
     namespace: NamespaceRef,
@@ -3012,7 +3012,7 @@ pub(crate) fn find_object_using_sequence(
 
 /// Marks the transaction as having changed the schema, so that a rollback restores the connection
 /// schema, and bumps the schema cookie of the main database.
-pub(crate) fn emit_schema_cookie(resolver: &Resolver, program: &mut ProgramBuilder) {
+pub(super) fn emit_schema_cookie(resolver: &Resolver, program: &mut ProgramBuilder) {
     program.emit_insn(Insn::SetCookie {
         db: MAIN_DB_ID,
         cookie: Cookie::SchemaVersion,
@@ -3026,7 +3026,7 @@ pub(crate) fn emit_schema_cookie(resolver: &Resolver, program: &mut ProgramBuild
 /// `if_not_exists` makes the statement skip; an error when the name is
 /// taken and the statement has no IF NOT EXISTS; Ok(false) when the name
 /// is free, or the dialect keeps its own, kind-specific rules.
-pub(crate) fn relation_name_is_taken(
+pub(super) fn relation_name_is_taken(
     resolver: &Resolver,
     namespace: NamespaceRef,
     name: &str,

@@ -31,7 +31,7 @@ pub struct View {
     pub sql: String,
     pub select_stmt: ast::Select,
     pub columns: Vec<Column>,
-    pub explicit_columns: Vec<String>,
+    pub(crate) explicit_columns: Vec<String>,
 }
 
 impl View {
@@ -53,20 +53,20 @@ impl View {
 }
 
 /// Type alias for regular views collection
-pub type ViewsMap = HashMap<String, Arc<View>>;
+type ViewsMap = HashMap<String, Arc<View>>;
 
 /// Trigger structure
 #[derive(Debug, Clone)]
 pub struct Trigger {
     pub name: String,
     pub sql: String,
-    pub table_name: String,
+    pub(crate) table_name: String,
     pub time: crate::ast::TriggerTime,
     pub event: crate::ast::TriggerEvent,
-    pub for_each_row: bool,
-    pub when_clause: Option<crate::ast::Expr>,
+    pub(crate) for_each_row: bool,
+    pub(crate) when_clause: Option<crate::ast::Expr>,
     pub commands: std::vec::Vec<crate::ast::TriggerCmd>,
-    pub temporary: bool,
+    pub(crate) temporary: bool,
     /// For temp triggers that target a table in a specific database.
     /// - `None` — the trigger was created without a db qualifier and
     ///   targets a table in its own schema (or, if it's a temp trigger
@@ -78,14 +78,14 @@ pub struct Trigger {
     ///   (e.g. reloading `CREATE TEMP TRIGGER ... ON aux.x` when
     ///   `aux` is not attached). The trigger never fires against a
     ///   real db, which is the correct fail-safe behaviour.
-    pub target_database_id: Option<usize>,
+    pub(crate) target_database_id: Option<usize>,
 }
 
 impl Trigger {
     /// The database qualifier of the trigger's `ON db.t` clause as its SQL
     /// writes it, or `None` when the table name is unqualified (or the SQL
     /// does not parse). SQLite resolves that qualifier by name.
-    pub fn written_table_qualifier(
+    pub(crate) fn written_table_qualifier(
         &self,
         dialect: &dyn crate::dialect::Dialect,
     ) -> Option<ast::Name> {
@@ -157,21 +157,21 @@ use tracing::trace;
 
 const CUSTOM_TYPES_REMOVED_ADVICE: &str = "Custom types were removed from this version of Turso. Open the database with an older version of Turso that supports custom types, and export the data.";
 pub const SCHEMA_TABLE_NAME: &str = "sqlite_schema";
-pub const SCHEMA_TABLE_NAME_ALT: &str = "sqlite_master";
-pub const TEMP_SCHEMA_TABLE_NAME: &str = "sqlite_temp_schema";
-pub const TEMP_SCHEMA_TABLE_NAME_ALT: &str = "sqlite_temp_master";
-pub const SQLITE_SEQUENCE_TABLE_NAME: &str = "sqlite_sequence";
+pub(crate) const SCHEMA_TABLE_NAME_ALT: &str = "sqlite_master";
+pub(crate) const TEMP_SCHEMA_TABLE_NAME: &str = "sqlite_temp_schema";
+pub(crate) const TEMP_SCHEMA_TABLE_NAME_ALT: &str = "sqlite_temp_master";
+pub(crate) const SQLITE_SEQUENCE_TABLE_NAME: &str = "sqlite_sequence";
 pub const TURSO_TYPES_TABLE_NAME: &str = "__turso_internal_types";
-pub const DBSP_TABLE_PREFIX: &str = "__turso_internal_dbsp_state_v";
+pub(crate) const DBSP_TABLE_PREFIX: &str = "__turso_internal_dbsp_state_v";
 /// Hidden per-view value-multiset table backing MIN/MAX and DISTINCT
 /// aggregates.
-pub const DBSP_MULTISET_TABLE_PREFIX: &str = "__turso_internal_dbsp_multiset_v";
+pub(crate) const DBSP_MULTISET_TABLE_PREFIX: &str = "__turso_internal_dbsp_multiset_v";
 /// Hidden z-set integral for an operator output consumed as a join
 /// arrangement.
-pub const DBSP_ARRANGEMENT_TABLE_PREFIX: &str = "__turso_internal_dbsp_arrangement_v";
+pub(crate) const DBSP_ARRANGEMENT_TABLE_PREFIX: &str = "__turso_internal_dbsp_arrangement_v";
 /// Hidden storage-version marker owned by every materialized view, including
 /// views whose maintenance circuit has no stateful operators.
-pub const DBSP_METADATA_TABLE_PREFIX: &str = "__turso_internal_dbsp_metadata_v";
+pub(crate) const DBSP_METADATA_TABLE_PREFIX: &str = "__turso_internal_dbsp_metadata_v";
 pub const TURSO_INTERNAL_PREFIX: &str = "__turso_internal_";
 pub const SEQ_BACKING_TABLE_PREFIX: &str = "__turso_internal_seq_";
 // Prefix for the hidden sequence *name* owned by an AUTOINCREMENT table.
@@ -217,7 +217,7 @@ pub use foreign_key_columns::{ForeignKeyColumn, ParentKeyColumn};
 
 /// A view the loader met, before it is built: its namespace,
 /// its SQL text and its root page.
-pub type StoredView = (NamespaceId, String, i64);
+type StoredView = (NamespaceId, String, i64);
 
 /// The indexes and views that [`Schema::handle_schema_row`] met in the schema
 /// rows. They are built after all rows are read, by
@@ -264,7 +264,7 @@ impl Default for PendingTables {
 /// What [Schema::stored_schema_resolver] reads besides the schema.
 pub(crate) struct StoredSchemaScope {
     database_schemas: RwLock<HashMap<usize, Arc<Schema>>>,
-    temp_database: RwLock<Option<crate::connection::TempDatabase>>,
+    temp_database: RwLock<Option<Box<crate::connection::TempDatabase>>>,
     attached_databases: RwLock<crate::DatabaseCatalog>,
     qualifiers: crate::Qualifiers,
 }
@@ -336,7 +336,7 @@ struct UnbuiltViews {
 
 /// Phase tracking for async schema loading
 #[derive(Default, Debug)]
-pub enum MakeFromBtreePhase {
+enum MakeFromBtreePhase {
     #[default]
     Init,
     Rewinding,
@@ -393,7 +393,7 @@ impl MakeFromBtreeState {
     }
 
     /// Cleanup on error - ensures end_read_tx is called
-    pub fn cleanup(&mut self, pager: &Pager) {
+    fn cleanup(&mut self, pager: &Pager) {
         if self.read_tx_active {
             pager.end_read_tx();
             self.read_tx_active = false;
@@ -404,13 +404,13 @@ impl MakeFromBtreeState {
 }
 
 /// Used to refer to the implicit rowid column in tables without an alias during UPDATE
-pub const ROWID_SENTINEL: usize = usize::MAX;
+pub(crate) const ROWID_SENTINEL: usize = usize::MAX;
 
 /// The Position in Table for indexes which are arbitrary expressions (index.expr.is_some())
-pub const EXPR_INDEX_SENTINEL: usize = usize::MAX;
+pub(crate) const EXPR_INDEX_SENTINEL: usize = usize::MAX;
 
 /// Internal table prefixes that should be protected from CREATE/DROP
-pub const RESERVED_TABLE_PREFIXES: [&str; 2] = ["sqlite_", "__turso_internal_"];
+pub(crate) const RESERVED_TABLE_PREFIXES: [&str; 2] = ["sqlite_", "__turso_internal_"];
 
 /// Check if a table name refers to a system table that should be protected from direct writes
 pub fn is_system_table(table_name: &str) -> bool {
@@ -438,7 +438,7 @@ pub fn is_user_relation_name(kind: RelationKind, name: &str) -> bool {
 
 /// Check if a table is one of the internal tables that store a materialized
 /// view's state, of any storage version.
-pub fn is_materialized_view_state_table(table_name: &str) -> bool {
+pub(crate) fn is_materialized_view_state_table(table_name: &str) -> bool {
     [
         DBSP_METADATA_TABLE_PREFIX,
         DBSP_TABLE_PREFIX,
@@ -449,7 +449,7 @@ pub fn is_materialized_view_state_table(table_name: &str) -> bool {
     .any(|prefix| table_name.starts_with(prefix))
 }
 
-pub fn allow_user_dml(table_name: &str) -> bool {
+pub(crate) fn allow_user_dml(table_name: &str) -> bool {
     const NAMES: [&str; 2] = [SCHEMA_TABLE_NAME, SCHEMA_TABLE_NAME_ALT];
     !(NAMES.iter().any(|n| n.eq_ignore_ascii_case(table_name))
         || table_name
@@ -515,7 +515,7 @@ pub struct Sequence {
 }
 
 /// Sequences grouped by namespace, each by normalized name.
-pub type SequencesByNamespace = std::vec::Vec<(NamespaceId, HashMap<String, Arc<Sequence>>)>;
+pub(crate) type SequencesByNamespace = std::vec::Vec<(NamespaceId, HashMap<String, Arc<Sequence>>)>;
 
 impl Sequence {
     // FIXME(pg-engine-errors): 22023 from the texts below; a typed Refusal replaces it.
@@ -563,7 +563,7 @@ impl Sequence {
 
     /// The sequence that CREATE TABLE makes for an AUTOINCREMENT column. It
     /// counts up from 1 to `i64::MAX`, and it does not cycle.
-    pub fn autoincrement(name: String) -> Self {
+    pub(crate) fn autoincrement(name: String) -> Self {
         Self {
             name,
             start_value: 1,
@@ -665,7 +665,7 @@ pub use crate::ast::RelationKind;
 
 /// The objects of one namespace, by name.
 #[derive(Debug, Default)]
-pub struct NamespaceSchema {
+struct NamespaceSchema {
     /// The name of a namespace. The root namespace has none: it is
     /// named by its database.
     name: Option<String>,
@@ -787,7 +787,7 @@ impl SchemaBuilder {
 
     /// Makes room for `additional` more tables in the root namespace, so that
     /// the map of its tables does not grow again for each of them.
-    pub(crate) fn reserve_tables(mut self, additional: usize) -> Self {
+    fn reserve_tables(mut self, additional: usize) -> Self {
         self.schema
             .namespace_mut(NamespaceId::ROOT)
             .tables
@@ -802,7 +802,8 @@ impl SchemaBuilder {
     }
 
     /// Adds the virtual table `table` to the root namespace.
-    pub fn internal_vtab<T>(mut self, table: T) -> crate::Result<Self>
+    #[cfg(feature = "cli_only")]
+    fn internal_vtab<T>(mut self, table: T) -> crate::Result<Self>
     where
         T: crate::vtab::InternalVirtualTable + 'static,
     {
@@ -1085,7 +1086,7 @@ impl Schema {
     }
 
     /// The indexes of every namespace of the schema, to change.
-    pub fn all_indexes_mut(&mut self) -> impl Iterator<Item = &mut Arc<Index>> {
+    pub(crate) fn all_indexes_mut(&mut self) -> impl Iterator<Item = &mut Arc<Index>> {
         self.namespaces
             .values_mut()
             .flat_map(|objects| objects.indexes.all_mut())
@@ -1093,7 +1094,7 @@ impl Schema {
 
     /// The sequences of every namespace of the schema, with the namespace
     /// each is in.
-    pub fn all_sequences(&self) -> impl Iterator<Item = (NamespaceId, &Arc<Sequence>)> {
+    pub(crate) fn all_sequences(&self) -> impl Iterator<Item = (NamespaceId, &Arc<Sequence>)> {
         self.namespaces.iter().flat_map(|(namespace, objects)| {
             objects
                 .sequences
@@ -1102,7 +1103,7 @@ impl Schema {
         })
     }
 
-    pub fn table_names(&self, namespace: NamespaceId) -> impl Iterator<Item = &str> {
+    pub(crate) fn table_names(&self, namespace: NamespaceId) -> impl Iterator<Item = &str> {
         self.namespace(namespace).tables.keys().map(|name| &**name)
     }
 
@@ -1127,7 +1128,7 @@ impl Schema {
 
     /// Puts `table` in the namespace under `name`, replacing a table of
     /// that name.
-    pub fn insert_table(
+    pub(crate) fn insert_table(
         &mut self,
         namespace: NamespaceId,
         name: impl Into<Arc<str>>,
@@ -1139,7 +1140,7 @@ impl Schema {
     }
 
     /// Takes the table named `name` out of the namespace.
-    pub fn take_table(&mut self, namespace: NamespaceId, name: &str) -> Option<Arc<Table>> {
+    pub(crate) fn take_table(&mut self, namespace: NamespaceId, name: &str) -> Option<Arc<Table>> {
         let name = normalize_ident(self.ident_rules, name);
         self.namespace_mut(namespace).tables.remove(name.as_str())
     }
@@ -1160,37 +1161,41 @@ impl Schema {
         })
     }
 
-    pub fn view_mut(&mut self, namespace: NamespaceId, name: &str) -> Option<&mut Arc<View>> {
+    pub(crate) fn view_mut(
+        &mut self,
+        namespace: NamespaceId,
+        name: &str,
+    ) -> Option<&mut Arc<View>> {
         let name = normalize_ident(self.ident_rules, name);
         self.namespace_mut(namespace).views.get_mut(&name)
     }
 
-    pub fn is_incompatible_view(&self, namespace: NamespaceId, name: &str) -> bool {
+    pub(crate) fn is_incompatible_view(&self, namespace: NamespaceId, name: &str) -> bool {
         self.namespace(namespace)
             .incompatible_views
             .contains(&normalize_ident(self.ident_rules, name))
     }
 
-    pub fn is_broken_view(&self, namespace: NamespaceId, name: &str) -> bool {
+    pub(crate) fn is_broken_view(&self, namespace: NamespaceId, name: &str) -> bool {
         self.namespace(namespace).broken_views.contains(name)
     }
 
     /// The name of a B-tree table as the CREATE TABLE statement wrote it,
     /// with the prefix of its namespace. `row_name` is the normalized form
     /// of that name. None when the schema has no such table.
-    pub fn written_table_row_name(&self, row_name: &str) -> Option<String> {
+    pub(crate) fn written_table_row_name(&self, row_name: &str) -> Option<String> {
         let (namespace, name) = self.demangle_name(row_name);
         let table = self.get_btree_table(namespace, name)?;
         Some(mangle_name(namespace, table.name.as_str()))
     }
 
-    pub fn remove_broken_view(&mut self, namespace: NamespaceId, name: &str) -> bool {
+    pub(crate) fn remove_broken_view(&mut self, namespace: NamespaceId, name: &str) -> bool {
         self.namespace_mut(namespace).broken_views.remove(name)
     }
 
     /// The root pages of the materialized views of the namespace that were
     /// written by an incompatible storage version.
-    pub fn incompatible_materialized_view_roots(
+    pub(crate) fn incompatible_materialized_view_roots(
         &self,
         namespace: NamespaceId,
     ) -> impl Iterator<Item = i64> + '_ {
@@ -1211,7 +1216,7 @@ impl Schema {
     /// whose root page is `root_page`, in whichever namespace it is. With
     /// a root page of 0 the table is the one of that name, if exactly one
     /// namespace has it.
-    pub fn btree_table_with_root(
+    pub(crate) fn btree_table_with_root(
         &self,
         name: &str,
         root_page: i64,
@@ -1262,7 +1267,7 @@ impl Schema {
     }
 
     /// Takes every index of `table_name` out of the namespace.
-    pub fn take_indices(
+    pub(crate) fn take_indices(
         &mut self,
         namespace: NamespaceId,
         table_name: &str,
@@ -1436,11 +1441,11 @@ impl Schema {
         Ok(name)
     }
 
-    pub fn is_unique_idx_name(&self, namespace: NamespaceId, name: &str) -> bool {
+    pub(crate) fn is_unique_idx_name(&self, namespace: NamespaceId, name: &str) -> bool {
         self.get_index_by_name(namespace, name).is_none()
     }
 
-    pub fn add_materialized_view(
+    fn add_materialized_view(
         &mut self,
         namespace: NamespaceId,
         view: IncrementalView,
@@ -1472,7 +1477,7 @@ impl Schema {
 
     /// Whether the view has its current storage marker and no hidden operator
     /// storage from an incompatible version.
-    pub fn has_compatible_materialized_view_storage(
+    pub(crate) fn has_compatible_materialized_view_storage(
         &self,
         namespace: NamespaceId,
         view_name: &str,
@@ -1487,11 +1492,7 @@ impl Schema {
 
     /// True when a metadata marker or operator table for this view exists
     /// under a different storage version than the current one.
-    pub(crate) fn dbsp_storage_version_mismatch(
-        &self,
-        namespace: NamespaceId,
-        view_name: &str,
-    ) -> bool {
+    fn dbsp_storage_version_mismatch(&self, namespace: NamespaceId, view_name: &str) -> bool {
         let objects = self.namespace(namespace);
         let view_name = normalize_ident(self.ident_rules, view_name);
         objects.tables.keys().any(|table_name| {
@@ -1526,7 +1527,7 @@ impl Schema {
         objects.incremental_views.contains_key(&*name)
     }
 
-    pub fn incompatible_materialized_view_root(
+    pub(crate) fn incompatible_materialized_view_root(
         &self,
         namespace: NamespaceId,
         name: &str,
@@ -1538,7 +1539,7 @@ impl Schema {
             .copied()
     }
 
-    pub fn materialized_view_exists(&self, namespace: NamespaceId, name: &str) -> bool {
+    pub(crate) fn materialized_view_exists(&self, namespace: NamespaceId, name: &str) -> bool {
         self.is_materialized_view(namespace, name)
             || self
                 .incompatible_materialized_view_root(namespace, name)
@@ -1546,7 +1547,7 @@ impl Schema {
     }
 
     /// Apply a function to a table's incompatible dependent materialized views
-    pub fn with_incompatible_dependent_views<F, T>(
+    pub(crate) fn with_incompatible_dependent_views<F, T>(
         &self,
         namespace: NamespaceId,
         table_name: &str,
@@ -1573,7 +1574,7 @@ impl Schema {
         f(&views)
     }
 
-    pub fn remove_view(&mut self, namespace: NamespaceId, name: &str) -> Result<()> {
+    pub(crate) fn remove_view(&mut self, namespace: NamespaceId, name: &str) -> Result<()> {
         let name = normalize_ident(self.ident_rules, name);
         let objects = self.namespace_mut(namespace);
 
@@ -1659,7 +1660,7 @@ impl Schema {
     /// Get all materialized views that depend on a given table
     /// The keys of the materialized views that read `table_name` of
     /// `namespace`.
-    pub fn get_dependent_materialized_views(
+    pub(crate) fn get_dependent_materialized_views(
         &self,
         namespace: NamespaceId,
         table_name: &str,
@@ -1687,7 +1688,7 @@ impl Schema {
     /// The keys of the materialized views to maintain after the views in
     /// `initially_touched` changed, in dependency order: a view before the
     /// views that read it.
-    pub fn materialized_view_maintenance_order(
+    pub(crate) fn materialized_view_maintenance_order(
         &self,
         initially_touched: Vec<String>,
     ) -> Result<Vec<String>> {
@@ -1717,7 +1718,7 @@ impl Schema {
     }
 
     /// Add a regular (non-materialized) view
-    pub fn add_view(&mut self, namespace: NamespaceId, view: View) -> Result<()> {
+    fn add_view(&mut self, namespace: NamespaceId, view: View) -> Result<()> {
         self.check_object_name_conflict(namespace, &view.name, SchemaObjectType::View)?;
         let name = normalize_ident(self.ident_rules, &view.name);
         let objects = self.namespace_mut(namespace);
@@ -1733,7 +1734,7 @@ impl Schema {
         objects.views.get(&name).cloned()
     }
 
-    pub fn add_trigger(
+    fn add_trigger(
         &mut self,
         namespace: NamespaceId,
         trigger: Trigger,
@@ -1755,7 +1756,7 @@ impl Schema {
         Ok(())
     }
 
-    pub fn remove_trigger(&mut self, namespace: NamespaceId, name: &str) -> Result<()> {
+    pub(crate) fn remove_trigger(&mut self, namespace: NamespaceId, name: &str) -> Result<()> {
         let rules = self.ident_rules;
         let objects = self.namespace_mut(namespace);
         let name = normalize_ident(rules, name);
@@ -1781,14 +1782,14 @@ impl Schema {
         }
         Ok(())
     }
-    pub fn remove_triggers_for_table(&mut self, namespace: NamespaceId, table_name: &str) {
+    pub(crate) fn remove_triggers_for_table(&mut self, namespace: NamespaceId, table_name: &str) {
         let rules = self.ident_rules;
         let objects = self.namespace_mut(namespace);
         let table_name = normalize_ident(rules, table_name);
         objects.triggers.remove(&table_name);
     }
 
-    pub fn set_trigger_target_database_id(
+    pub(crate) fn set_trigger_target_database_id(
         &mut self,
         namespace: NamespaceId,
         trigger_name: &str,
@@ -1818,7 +1819,7 @@ impl Schema {
     /// without accidentally removing ones that target `temp.t` or
     /// `aux.t` (the plain `remove_triggers_for_table` keys only on
     /// table name).
-    pub fn remove_triggers_for_table_with_db(
+    pub(crate) fn remove_triggers_for_table_with_db(
         &mut self,
         namespace: NamespaceId,
         table_name: &str,
@@ -1847,7 +1848,7 @@ impl Schema {
         }
     }
 
-    pub fn get_triggers_for_table(
+    pub(crate) fn get_triggers_for_table(
         &self,
         namespace: NamespaceId,
         table_name: &str,
@@ -1860,7 +1861,7 @@ impl Schema {
             .unwrap_or_default()
     }
 
-    pub fn get_trigger(&self, namespace: NamespaceId, name: &str) -> Option<Arc<Trigger>> {
+    pub(crate) fn get_trigger(&self, namespace: NamespaceId, name: &str) -> Option<Arc<Trigger>> {
         let objects = self.namespace(namespace);
         let name = normalize_ident(self.ident_rules, name);
         objects
@@ -1902,7 +1903,7 @@ impl Schema {
         Ok(())
     }
 
-    pub fn add_virtual_table(
+    pub(crate) fn add_virtual_table(
         &mut self,
         namespace: NamespaceId,
         table: Arc<VirtualTable>,
@@ -1945,7 +1946,7 @@ impl Schema {
     }
 
     #[cfg(feature = "conn_raw_api")]
-    pub fn register_table_root_page(&mut self, name: &str, table: &Table) {
+    pub(crate) fn register_table_root_page(&mut self, name: &str, table: &Table) {
         if let Table::BTree(table) = table {
             self.table_names_by_root_page
                 .insert(table.root_page, normalize_ident(self.ident_rules, name));
@@ -1953,7 +1954,7 @@ impl Schema {
     }
 
     #[cfg(feature = "conn_raw_api")]
-    pub fn unregister_table_root_page(&mut self, table: &Table) {
+    pub(crate) fn unregister_table_root_page(&mut self, table: &Table) {
         if let Table::BTree(table) = table {
             self.table_names_by_root_page.remove(&table.root_page);
         }
@@ -1992,7 +1993,7 @@ impl Schema {
             .filter(|i| !i.is_backing_btree_index())
     }
 
-    pub fn get_unowned_backing_btrees(
+    pub(crate) fn get_unowned_backing_btrees(
         &self,
         namespace: NamespaceId,
         table_name: &str,
@@ -2026,7 +2027,7 @@ impl Schema {
     }
 
     #[cfg(all(feature = "fts", not(target_family = "wasm")))]
-    pub fn has_fts_index(&self, namespace: NamespaceId, table_name: &str) -> bool {
+    pub(crate) fn has_fts_index(&self, namespace: NamespaceId, table_name: &str) -> bool {
         self.get_indices(namespace, table_name).any(|idx| {
             idx.index_method.as_ref().is_some_and(|m| {
                 m.definition().method_name == crate::index_method::fts::FTS_INDEX_METHOD_NAME
@@ -2051,19 +2052,23 @@ impl Schema {
 
     /// The index of the namespace named `name`, in any case of ASCII
     /// letters.
-    pub fn get_index_by_name(&self, namespace: NamespaceId, name: &str) -> Option<&Arc<Index>> {
+    pub(crate) fn get_index_by_name(
+        &self,
+        namespace: NamespaceId,
+        name: &str,
+    ) -> Option<&Arc<Index>> {
         self.namespace(namespace)
             .indexes
             .by_name(self.ident_rules, name)
     }
 
-    pub fn remove_indices_for_table(&mut self, namespace: NamespaceId, table_name: &str) {
+    pub(crate) fn remove_indices_for_table(&mut self, namespace: NamespaceId, table_name: &str) {
         let name = normalize_ident(self.ident_rules, table_name);
         self.namespace_mut(namespace).indexes.take_table(&name);
         self.analyze_stats.remove_table(namespace, &name);
     }
 
-    pub fn remove_index(&mut self, namespace: NamespaceId, idx: &Index) {
+    pub(crate) fn remove_index(&mut self, namespace: NamespaceId, idx: &Index) {
         let rules = self.ident_rules;
         let name = normalize_ident(rules, &idx.table_name);
         self.namespace_mut(namespace)
@@ -2904,7 +2909,7 @@ impl Schema {
     /// table that is not bound, or that is bound to the old columns. RENAME
     /// TO does not use it: a bound expression names its table as SELF_TABLE,
     /// so a new table name does not change it.
-    pub fn alter_table<T>(
+    pub(crate) fn alter_table<T>(
         &mut self,
         namespace: NamespaceId,
         table_name: &str,
@@ -3308,7 +3313,7 @@ impl Schema {
     /// Yield (backing_table_name, sequence_name) for every backing table
     /// currently in the schema. Shared shape for the SQL-based descriptor
     /// loader in `Connection` so the prefix-strip lives in one place.
-    pub fn sequence_backing_table_names(&self) -> Vec<(String, String)> {
+    pub(crate) fn sequence_backing_table_names(&self) -> Vec<(String, String)> {
         self.namespace(NamespaceId::ROOT)
             .tables
             .keys()
@@ -4178,7 +4183,7 @@ impl Schema {
     }
 
     /// Returns true if `table_name` is the parent or the child of any FOREIGN KEY.
-    pub fn has_foreign_keys(&self, namespace: NamespaceId, table_name: &str) -> bool {
+    pub(crate) fn has_foreign_keys(&self, namespace: NamespaceId, table_name: &str) -> bool {
         // Check has_child_fks first: it is one lookup, and
         // any_resolved_fks_referencing can scan every table.
         self.has_child_fks(namespace, table_name)
@@ -4201,7 +4206,7 @@ impl Schema {
     }
 
     /// Returns true if `table_name` declares any FOREIGN KEYs
-    pub fn has_child_fks(&self, namespace: NamespaceId, table_name: &str) -> bool {
+    pub(crate) fn has_child_fks(&self, namespace: NamespaceId, table_name: &str) -> bool {
         self.get_table(namespace, table_name)
             .and_then(|t| t.btree())
             .is_some_and(|t| !t.foreign_keys.is_empty())
@@ -4243,7 +4248,7 @@ impl Schema {
     /// [`Self::get_sequence`], the namespace need not exist: the backing
     /// table of a sequence is in the root namespace, so a loader can meet it
     /// before anything has added the sequence's namespace.
-    pub fn has_sequence(&self, namespace: NamespaceId, name: &str) -> bool {
+    pub(crate) fn has_sequence(&self, namespace: NamespaceId, name: &str) -> bool {
         self.namespaces.get(&namespace).is_some_and(|objects| {
             objects
                 .sequences
@@ -4252,7 +4257,7 @@ impl Schema {
     }
 
     /// Remove a sequence and its backing table from the in-memory schema.
-    pub fn remove_sequence(&mut self, namespace: NamespaceId, name: &str) {
+    pub(crate) fn remove_sequence(&mut self, namespace: NamespaceId, name: &str) {
         let normalized = normalize_ident(self.ident_rules, name);
         self.namespace_mut(namespace).sequences.remove(&normalized);
         let backing_table = crate::translate::sequence::sequence_backing_table_name(&mangle_name(
@@ -4656,7 +4661,7 @@ pub enum ColumnLayout {
 }
 
 impl ColumnLayout {
-    pub fn from_table(table: &Table) -> Result<Self, TryReserveError> {
+    pub(crate) fn from_table(table: &Table) -> Result<Self, TryReserveError> {
         match table {
             Table::BTree(btree) => Self::from_btree(btree),
             Table::Virtual(vtable) => Ok(Self::Identity {
@@ -4671,7 +4676,7 @@ impl ColumnLayout {
         }
     }
 
-    pub fn from_btree(btree: &BTreeTable) -> Result<Self, TryReserveError> {
+    pub(crate) fn from_btree(btree: &BTreeTable) -> Result<Self, TryReserveError> {
         // Most tables have the identity layout, which does not keep the map.
         // Thus check for it before the copy of the map, because each DML
         // statement gets the layout of its table more than once.
@@ -4684,7 +4689,7 @@ impl ColumnLayout {
     }
 
     /// The layout of `columns` stored in the order of a rowid table.
-    pub fn from_columns(
+    pub(crate) fn from_columns(
         rules: &dyn IdentRules,
         columns: &[Column],
     ) -> Result<Self, TryReserveError> {
@@ -4717,7 +4722,7 @@ impl ColumnLayout {
 
     /// Map a schema column index to its register offset.
     #[inline(always)]
-    pub fn to_reg_offset(&self, col_idx: usize) -> usize {
+    pub(crate) fn to_reg_offset(&self, col_idx: usize) -> usize {
         match self {
             Self::Identity { .. } => col_idx,
             Self::Mapped { offsets, .. } => offsets[col_idx],
@@ -4726,7 +4731,7 @@ impl ColumnLayout {
 
     /// Resolve schema column index to an absolute register.
     #[inline(always)]
-    pub fn to_register(&self, base: usize, schema_idx: usize) -> usize {
+    pub(crate) fn to_register(&self, base: usize, schema_idx: usize) -> usize {
         base + self.to_reg_offset(schema_idx)
     }
 
@@ -4735,7 +4740,7 @@ impl ColumnLayout {
     /// column register of a rowid alias holds NULL, so the value of a rowid
     /// alias is in `rowid_reg`.
     #[inline(always)]
-    pub fn column_register(
+    pub(crate) fn column_register(
         &self,
         base: usize,
         rowid_reg: usize,
@@ -4751,7 +4756,7 @@ impl ColumnLayout {
 
     /// Each column of `columns` with the register that holds it, as
     /// [Self::column_register] gives it.
-    pub fn row_registers<'a>(
+    pub(crate) fn row_registers<'a>(
         &'a self,
         columns: &'a [Column],
         base: usize,
@@ -4764,7 +4769,7 @@ impl ColumnLayout {
     }
 
     #[inline(always)]
-    pub fn num_non_virtual_cols(&self) -> usize {
+    pub(crate) fn num_non_virtual_cols(&self) -> usize {
         match self {
             Self::Identity {
                 column_count: total,
@@ -4796,7 +4801,7 @@ pub enum Table {
 }
 
 impl Table {
-    pub fn get_root_page(&self) -> crate::Result<i64> {
+    pub(crate) fn get_root_page(&self) -> crate::Result<i64> {
         match self {
             Table::BTree(table) => Ok(table.root_page),
             Table::Virtual(_) => Err(crate::LimboError::InternalError(
@@ -4812,7 +4817,7 @@ impl Table {
     }
 
     /// The rules that say when two names are the same name in this table.
-    pub fn ident_rules(&self) -> &'static dyn IdentRules {
+    pub(crate) fn ident_rules(&self) -> &'static dyn IdentRules {
         match self {
             Self::BTree(table) => table.name.rules(),
             Self::FromClauseSubquery(subquery) => subquery.rules,
@@ -4844,7 +4849,7 @@ impl Table {
 
     /// [`Self::legacy_name`], without a copy when the name already has that
     /// form.
-    pub fn legacy_name_ref(&self) -> Cow<'_, str> {
+    pub(crate) fn legacy_name_ref(&self) -> Cow<'_, str> {
         match self {
             Self::BTree(table) => table.name.rules().key(table.name.as_str()),
             Self::Virtual(_) | Self::FromClauseSubquery(_) | Self::RecursiveCteInput(_) => {
@@ -4853,7 +4858,7 @@ impl Table {
         }
     }
 
-    pub fn get_column_at(&self, index: usize) -> Option<&Column> {
+    pub(crate) fn get_column_at(&self, index: usize) -> Option<&Column> {
         match self {
             Self::BTree(table) => table.columns.get(index),
             Self::Virtual(table) => table.columns.get(index),
@@ -4865,7 +4870,7 @@ impl Table {
     }
 
     /// Returns the column position and column for a given column name.
-    pub fn get_column_by_name(&self, name: &str) -> Option<(usize, &Column)> {
+    pub(crate) fn get_column_by_name(&self, name: &str) -> Option<(usize, &Column)> {
         match self {
             Self::BTree(table) => table.get_column(name),
             Self::Virtual(table) => {
@@ -4939,7 +4944,7 @@ impl Table {
     }
 
     /// Like `btree()` but returns an error instead of None.
-    pub fn require_btree(&self) -> crate::Result<Arc<BTreeTable>> {
+    pub(crate) fn require_btree(&self) -> crate::Result<Arc<BTreeTable>> {
         self.btree().ok_or_else(|| {
             crate::LimboError::InternalError(
                 "operation requires a btree table, not a virtual table".into(),
@@ -4947,7 +4952,7 @@ impl Table {
         })
     }
 
-    pub fn btree_mut(&mut self) -> Option<&mut Arc<BTreeTable>> {
+    pub(crate) fn btree_mut(&mut self) -> Option<&mut Arc<BTreeTable>> {
         match self {
             Self::BTree(table) => Some(table),
             Self::Virtual(_) => None,
@@ -4956,7 +4961,7 @@ impl Table {
         }
     }
 
-    pub fn virtual_table(&self) -> Option<Arc<VirtualTable>> {
+    pub(crate) fn virtual_table(&self) -> Option<Arc<VirtualTable>> {
         match self {
             Self::Virtual(table) => Some(table.clone()),
             _ => None,
@@ -4991,7 +4996,7 @@ pub struct UniqueSet {
     pub columns: Vec<UniqueSetColumn>,
     pub is_primary_key: bool,
     pub placement: ConstraintPlacement,
-    pub conflict_clause: Option<ResolveType>,
+    pub(crate) conflict_clause: Option<ResolveType>,
     /// Explicit constraint name from `CONSTRAINT name UNIQUE/PRIMARY KEY`, if given.
     pub constraint_name: Option<String>,
 }
@@ -5018,7 +5023,7 @@ pub struct CheckConstraint {
     /// None if this is a table-level CHECK constraint.
     pub column: Option<String>,
     /// `expr` bound.
-    pub bound: Bound<ast::Expr>,
+    pub(crate) bound: Bound<ast::Expr>,
 }
 
 /// A schema expression, or the expressions of an index, bound once to
@@ -5029,7 +5034,7 @@ pub type Bound<T> = Option<T>;
 
 /// The value of `bound`. Each schema expression that a statement can see is
 /// bound.
-pub fn bound<T>(bound: &Bound<T>) -> &T {
+fn bound<T>(bound: &Bound<T>) -> &T {
     let bound = bound.as_ref();
     turso_assert!(bound.is_some(), "schema expression is not bound");
     bound.expect("asserted above")
@@ -5053,7 +5058,7 @@ impl CheckConstraint {
 
     /// The bound expression. A statement that evaluates the constraint uses
     /// it. Each CHECK constraint that a statement can see is bound.
-    pub fn bound_expr(&self) -> &ast::Expr {
+    pub(crate) fn bound_expr(&self) -> &ast::Expr {
         bound(&self.bound)
     }
 
@@ -5074,7 +5079,7 @@ impl CheckConstraint {
 
 /// RAII wrapper that resets its inner value when cloned.
 #[derive(Debug, Default)]
-pub struct ResetOnClone<T: Default>(T);
+struct ResetOnClone<T: Default>(T);
 
 impl<T: Default> Clone for ResetOnClone<T> {
     fn clone(&self) -> Self {
@@ -5095,7 +5100,7 @@ bitflags! {
 }
 
 #[derive(Debug)]
-pub(crate) struct GeneratedColGraph {
+struct GeneratedColGraph {
     /// `dependencies[j]` = columns `j` transitively reads from (excludes `j`).
     dependencies: Vec<ColumnMask>,
     /// `dependents[i]` = columns that transitively read from `i` (excludes `i`).
@@ -5201,7 +5206,7 @@ pub struct BTreeTable {
     pub name: Ident,
     pub primary_key_columns: Vec<(String, SortOrder)>,
     /// Where the PRIMARY KEY is declared. None when the table has no PRIMARY KEY.
-    pub primary_key_placement: Option<ConstraintPlacement>,
+    pub(crate) primary_key_placement: Option<ConstraintPlacement>,
     columns: Vec<Column>,
     pub has_rowid: bool,
     pub is_strict: bool,
@@ -5211,14 +5216,14 @@ pub struct BTreeTable {
     pub check_constraints: Vec<CheckConstraint>,
     /// ON CONFLICT clause for the INTEGER PRIMARY KEY constraint.
     /// Stored here because rowid-alias PKs have their UniqueSet removed.
-    pub rowid_alias_conflict_clause: Option<ResolveType>,
+    pub(crate) rowid_alias_conflict_clause: Option<ResolveType>,
     pub primary_key_constraint_name: Option<String>,
     pub has_virtual_columns: bool,
     /// True when a column of the table is generated, VIRTUAL or STORED. It is
     /// kept with `has_virtual_columns`, so that a walk over all the tables of a
     /// schema can skip a table without reading its columns.
     has_generated_columns: bool,
-    pub logical_to_physical_map: Vec<usize>,
+    pub(crate) logical_to_physical_map: Vec<usize>,
     /// The place of the table among the tables of its database, in the order
     /// of their rows in `sqlite_schema`, which is the order in which the
     /// tables were created. It orders the foreign keys that reference a
@@ -5234,7 +5239,7 @@ pub struct BTreeTable {
     column_dependencies: ResetOnClone<OnceLock<GeneratedColGraph>>,
 }
 
-pub struct ColumnsMut<'a> {
+pub(crate) struct ColumnsMut<'a> {
     table: &'a mut BTreeTable,
 }
 
@@ -5331,7 +5336,7 @@ impl BTreeTable {
         &self.columns
     }
 
-    pub fn columns_mut(&mut self) -> ColumnsMut<'_> {
+    pub(crate) fn columns_mut(&mut self) -> ColumnsMut<'_> {
         ColumnsMut { table: self }
     }
 
@@ -5515,7 +5520,7 @@ impl BTreeTable {
 
     /// Whether `index` is the automatic index that enforces this table's
     /// PRIMARY KEY. An INTEGER PRIMARY KEY is the rowid and has no such index.
-    pub fn is_primary_key_index(&self, index: &Index) -> bool {
+    pub(crate) fn is_primary_key_index(&self, index: &Index) -> bool {
         self.get_rowid_alias_column().is_none()
             && index
                 .name
@@ -5529,17 +5534,17 @@ impl BTreeTable {
             )
     }
 
-    pub fn has_virtual_columns(&self) -> bool {
+    pub(crate) fn has_virtual_columns(&self) -> bool {
         self.has_virtual_columns
     }
 
     #[turso_macros::spec(ensures: |out| *out == self.columns.iter().any(Column::is_generated))]
-    pub fn has_generated_columns(&self) -> bool {
+    pub(crate) fn has_generated_columns(&self) -> bool {
         self.has_generated_columns
     }
 
     /// Build a `ColumnLayout` for this table's register mapping.
-    pub fn column_layout(&self) -> Result<ColumnLayout, TryReserveError> {
+    pub(crate) fn column_layout(&self) -> Result<ColumnLayout, TryReserveError> {
         ColumnLayout::from_btree(self)
     }
 
@@ -5948,13 +5953,13 @@ impl BTreeTable {
     }
 
     #[inline]
-    pub fn logical_to_physical_column(&self, logical: usize) -> usize {
+    pub(crate) fn logical_to_physical_column(&self, logical: usize) -> usize {
         self.logical_to_physical_map[logical]
     }
 
     /// Returns the column stored at record offset `physical`, the reverse of
     /// [Self::logical_to_physical_column].
-    pub fn column_at_physical_offset(&self, physical: usize) -> Option<&Column> {
+    pub(crate) fn column_at_physical_offset(&self, physical: usize) -> Option<&Column> {
         let logical = self
             .logical_to_physical_map
             .iter()
@@ -5962,7 +5967,7 @@ impl BTreeTable {
         self.columns.get(logical)
     }
 
-    pub fn build_logical_to_physical_map(
+    fn build_logical_to_physical_map(
         rules: &dyn IdentRules,
         columns: &[Column],
         primary_key_columns: &[(String, SortOrder)],
@@ -5972,7 +5977,7 @@ impl BTreeTable {
             .expect(crate::alloc::ALLOC_ERR_MSG)
     }
 
-    pub fn try_build_logical_to_physical_map(
+    fn try_build_logical_to_physical_map(
         rules: &dyn IdentRules,
         columns: &[Column],
         primary_key_columns: &[(String, SortOrder)],
@@ -6017,7 +6022,7 @@ impl BTreeTable {
 
     /// Refreshes the metadata of the columns, and finds cycles and self
     /// references in generated columns.
-    pub fn prepare_generated_columns(&mut self) -> Result<()> {
+    pub(crate) fn prepare_generated_columns(&mut self) -> Result<()> {
         // Dropping the guard refreshes the metadata.
         drop(self.columns_mut());
         // A table without generated columns has no cycle, so column_graph()
@@ -6031,7 +6036,7 @@ impl BTreeTable {
     /// Removes each foreign key that has the column `column_name` among its
     /// child columns, for ALTER TABLE DROP COLUMN. Translation of the
     /// statement refuses the drop when such a foreign key must stay.
-    pub fn drop_foreign_keys_of_column(&mut self, column_name: &str) {
+    pub(crate) fn drop_foreign_keys_of_column(&mut self, column_name: &str) {
         self.foreign_keys.retain(|fk| {
             !fk.child_columns
                 .iter()
@@ -6135,7 +6140,7 @@ impl BTreeTable {
     /// bound yet, for a statement that uses a copy of the table that the
     /// schema does not have, as ALTER TABLE does. The schema binds its own tables in
     /// [Schema::bind_schema_expressions].
-    pub fn bind_expressions(
+    pub(crate) fn bind_expressions(
         &mut self,
         namespace: crate::namespace::NamespaceRef,
         resolver: &crate::translate::emitter::Resolver,
@@ -6208,7 +6213,7 @@ impl BTreeTable {
     }
 
     #[cfg(test)]
-    pub(crate) fn peek_column_dependencies(&self) -> Option<&GeneratedColGraph> {
+    fn peek_column_dependencies(&self) -> Option<&GeneratedColGraph> {
         self.column_dependencies.0.get()
     }
 
@@ -6370,7 +6375,7 @@ impl<'a> ColumnsTopologicalSort<'a> {
             .map(|&idx| (idx, &self.columns[idx]))
     }
 
-    pub fn retain_columns(mut self, columns: &ColumnMask) -> Self {
+    pub(crate) fn retain_columns(mut self, columns: &ColumnMask) -> Self {
         self.topological_sort.retain(|&idx| columns.get(idx));
         self
     }
@@ -6386,7 +6391,7 @@ impl PseudoCursorType {
         Self { column_count: 0 }
     }
 
-    pub fn new_with_columns(columns: impl AsRef<[Column]>) -> Self {
+    pub(crate) fn new_with_columns(columns: impl AsRef<[Column]>) -> Self {
         Self {
             column_count: columns.as_ref().len(),
         }
@@ -6400,7 +6405,7 @@ pub struct FromClauseSubquery {
     pub name: String,
     /// The query plan for the derived table. Can be either a simple SelectPlan
     /// or a compound select (UNION/INTERSECT/EXCEPT).
-    pub plan: Box<Plan>,
+    pub(crate) plan: Box<Plan>,
     /// The columns of the derived table.
     pub columns: Vec<Column>,
     /// The type of each column, computed once when the subquery is planned.
@@ -6420,13 +6425,13 @@ pub struct FromClauseSubquery {
     pub(crate) parenthesized_join_columns: Option<Vec<ParenthesizedJoinColumn>>,
     /// The start register for the result columns of the derived table;
     /// must be set before data is read from it.
-    pub result_columns_start_reg: Option<usize>,
+    pub(crate) result_columns_start_reg: Option<usize>,
     /// The table cursor backing a materialized EphemeralTable representation of
     /// this subquery, if one was emitted.
-    pub materialized_cursor_id: Option<CursorID>,
+    pub(crate) materialized_cursor_id: Option<CursorID>,
     /// CTE-specific materialization metadata, when this FROM-subquery is a CTE
     /// reference rather than an inline derived table.
-    pub cte: Option<FromClauseSubqueryCteMetadata>,
+    pub(crate) cte: Option<FromClauseSubqueryCteMetadata>,
     /// The rules that compare the names of the columns.
     pub(crate) rules: &'static dyn IdentRules,
 }
@@ -6549,25 +6554,25 @@ pub struct FromClauseSubqueryCteMetadata {
     pub id: usize,
     /// True when more than one read in the same query tree can reuse one
     /// materialized result for this CTE.
-    pub shared_materialization: bool,
+    pub(crate) shared_materialization: bool,
     /// True for explicit WITH ... AS MATERIALIZED.
-    pub materialize_hint: bool,
+    pub(crate) materialize_hint: bool,
 }
 
 impl FromClauseSubquery {
-    pub fn cte_id(&self) -> Option<usize> {
+    pub(crate) fn cte_id(&self) -> Option<usize> {
         self.cte.map(|cte| cte.id)
     }
 
-    pub fn materialize_hint(&self) -> bool {
+    pub(crate) fn materialize_hint(&self) -> bool {
         self.cte.is_some_and(|cte| cte.materialize_hint)
     }
 
-    pub fn shared_materialization(&self) -> bool {
+    fn shared_materialization(&self) -> bool {
         self.cte.is_some_and(|cte| cte.shared_materialization)
     }
 
-    pub fn set_shared_materialization(&mut self, shared: bool) {
+    pub(crate) fn set_shared_materialization(&mut self, shared: bool) {
         if let Some(cte) = &mut self.cte {
             cte.shared_materialization = shared;
         }
@@ -6575,7 +6580,7 @@ impl FromClauseSubquery {
 
     /// Shared CTE references and explicit MATERIALIZED hints both force a
     /// table-backed materialization that can be scanned or probed later.
-    pub fn requires_table_materialization(&self) -> bool {
+    pub(crate) fn requires_table_materialization(&self) -> bool {
         self.shared_materialization() || self.materialize_hint()
     }
 
@@ -6583,7 +6588,7 @@ impl FromClauseSubquery {
     /// synthesized seek index as the storage target directly. Compound
     /// subqueries still need table-backed storage so their set-operation
     /// semantics are preserved before any later SEARCH shape is chosen.
-    pub fn supports_direct_index_materialization(&self) -> bool {
+    pub(crate) fn supports_direct_index_materialization(&self) -> bool {
         matches!(self.plan.as_ref(), Plan::Select(_)) && !self.requires_table_materialization()
     }
 }
@@ -7212,7 +7217,7 @@ pub fn create_table(
 
 /// SQLite treats bare identifiers in DEFAULT clauses as string literals.
 /// E.g., `DEFAULT hello` becomes the string "hello", not a column reference.
-pub fn translate_ident_to_string_literal(expr: &Expr) -> Option<Box<Expr>> {
+pub(crate) fn translate_ident_to_string_literal(expr: &Expr) -> Option<Box<Expr>> {
     match expr {
         Expr::Name(name) | Expr::Id(name) => {
             Some(Box::new(Expr::Literal(Literal::String(name.as_literal()))))
@@ -7257,7 +7262,7 @@ fn fk_mismatch_err(child: &str, parent: &str) -> crate::LimboError {
 
 impl UniqueSet {
     /// Builds the set of a table constraint such as `UNIQUE (a, b)`.
-    pub fn from_table_constraint(constraint: &ast::NamedTableConstraint) -> Result<Self> {
+    pub(crate) fn from_table_constraint(constraint: &ast::NamedTableConstraint) -> Result<Self> {
         let ast::TableConstraint::Unique {
             columns,
             conflict_clause,
@@ -7296,7 +7301,7 @@ impl UniqueSet {
     /// Whether `other` has the same columns as this set, in the same order.
     /// `rules` compare the column names. This function does not compare the
     /// sort orders. A table keeps only the first of two such sets.
-    pub fn has_same_columns(&self, other: &UniqueSet, rules: &dyn IdentRules) -> bool {
+    pub(crate) fn has_same_columns(&self, other: &UniqueSet, rules: &dyn IdentRules) -> bool {
         self.columns.len() == other.columns.len()
             && self
                 .columns
@@ -7310,7 +7315,7 @@ impl ForeignKey {
     /// Builds the foreign key of a column constraint such as
     /// `c REFERENCES parent(p) ON DELETE CASCADE`. Used by CREATE TABLE,
     /// ADD COLUMN and ALTER COLUMN.
-    pub fn from_column_constraint(
+    fn from_column_constraint(
         child_column: &str,
         constraint: &ast::NamedColumnConstraint,
         decl_order: usize,
@@ -7348,7 +7353,7 @@ impl ForeignKey {
     /// Builds the foreign key of `constraint`, a table constraint such as
     /// `FOREIGN KEY (a) REFERENCES parent(p)`. `tbl_name` is the name of the
     /// table of the constraint.
-    pub fn from_table_constraint(
+    pub(crate) fn from_table_constraint(
         tbl_name: &str,
         constraint: &ast::NamedTableConstraint,
         decl_order: usize,
@@ -7447,7 +7452,7 @@ impl ForeignKey {
         })
     }
 
-    pub fn child_key_assigned(&self, child: &BTreeTable, updated_cols: &ColumnMask) -> bool {
+    pub(crate) fn child_key_assigned(&self, child: &BTreeTable, updated_cols: &ColumnMask) -> bool {
         self.child_columns.iter().any(|cname| {
             child
                 .get_column(cname)
@@ -7512,14 +7517,14 @@ pub struct ResolvedFkRef {
     pub parent_uses_rowid: bool,
     /// For non-rowid parents: the UNIQUE index that enforces the parent key.
     /// (None when `parent_uses_rowid == true`.)
-    pub parent_unique_index: Option<Arc<Index>>,
+    pub(crate) parent_unique_index: Option<Arc<Index>>,
 }
 
 #[derive(Debug)]
 pub struct FkCheckItem {
-    pub fkid: usize,
-    pub parent_table: String,
-    pub child_pos: BoxedSlice<usize>,
+    pub(crate) fkid: usize,
+    pub(crate) parent_table: String,
+    pub(crate) child_pos: BoxedSlice<usize>,
     pub parent: FkCheckParent,
 }
 
@@ -7541,7 +7546,7 @@ pub enum FkCheckParent {
 
 impl ResolvedFkRef {
     /// Whether this foreign key's child table is the same table as its parent.
-    pub fn is_self_referencing(&self) -> bool {
+    pub(crate) fn is_self_referencing(&self) -> bool {
         self.child_namespace == self.fk.parent_namespace
             && self.child_table.name.is(self.fk.parent_table.as_str())
     }
@@ -7552,7 +7557,7 @@ impl ResolvedFkRef {
     }
 
     /// Returns if any referenced parent column can change when these column positions are updated.
-    pub fn parent_key_may_change(
+    pub(crate) fn parent_key_may_change(
         &self,
         updated_parent_positions: &ColumnMask,
         parent_tbl: &BTreeTable,
@@ -7629,7 +7634,7 @@ pub struct Column {
     /// The type name as written in the CREATE TABLE statement, when it is not
     /// the same as `ty_str`, which has its quotes removed and may not be
     /// valid SQL, e.g. `[x] INT` has the declared type `x] IN`.
-    pub written_ty_str: Option<String>,
+    written_ty_str: Option<String>,
     pub ty_params: std::vec::Vec<Box<Expr>>,
     /// The DEFAULT as written. [Column::bound_default] has it bound.
     pub default: Option<Box<Expr>>,
@@ -7719,7 +7724,7 @@ fn declared_value_type(
 
 #[derive(Default)]
 pub struct ColDef {
-    pub notnull_conflict_clause: Option<ResolveType>,
+    pub(crate) notnull_conflict_clause: Option<ResolveType>,
     pub flags: ColDefFlags,
 }
 
@@ -7756,7 +7761,7 @@ impl FromDefinitionFlags {
 
 impl ColDefFlags {
     #[inline]
-    pub const fn from_def_flags(flags: &FromDefinitionFlags) -> Self {
+    const fn from_def_flags(flags: &FromDefinitionFlags) -> Self {
         Self::from_bits_truncate(flags.bits())
     }
 
@@ -8062,7 +8067,7 @@ impl Column {
     }
 
     /// Returns an error if this is a `GENERATED ALWAYS AS IDENTITY` column.
-    pub fn ensure_insert_value_allowed(&self) -> Result<()> {
+    pub(crate) fn ensure_insert_value_allowed(&self) -> Result<()> {
         if self.identity == Some(ast::IdentityKind::Always) {
             // FIXME(pg-engine-errors): 428C9 from this text; a typed Refusal replaces it.
             bail_parse_error!(
@@ -8074,7 +8079,11 @@ impl Column {
     }
 
     /// Returns an error if an UPDATE sets this identity column to anything but DEFAULT.
-    pub fn ensure_update_value_allowed(&self, value: &ast::Expr, col_name: &str) -> Result<()> {
+    pub(crate) fn ensure_update_value_allowed(
+        &self,
+        value: &ast::Expr,
+        col_name: &str,
+    ) -> Result<()> {
         if self.identity == Some(ast::IdentityKind::Always) && !matches!(value, ast::Expr::Default)
         {
             // FIXME(pg-engine-errors): 428C9 from this text; a typed Refusal replaces it.
@@ -8094,7 +8103,7 @@ impl Column {
     }
 
     #[inline]
-    pub fn is_virtual_generated(&self) -> bool {
+    pub(crate) fn is_virtual_generated(&self) -> bool {
         matches!(self.generated_type, GeneratedType::Virtual { .. })
     }
 
@@ -8105,7 +8114,7 @@ impl Column {
 
     /// The generation expression as the column definition writes it.
     #[inline]
-    pub fn generated_expr(&self) -> Option<&Expr> {
+    pub(crate) fn generated_expr(&self) -> Option<&Expr> {
         match &self.generated_type {
             GeneratedType::Virtual { expr, .. } | GeneratedType::Stored { expr, .. } => {
                 Some(expr.as_ref())
@@ -8115,7 +8124,7 @@ impl Column {
     }
 
     #[inline]
-    pub fn generated_expr_mut(&mut self) -> Option<&mut Expr> {
+    pub(crate) fn generated_expr_mut(&mut self) -> Option<&mut Expr> {
         match &mut self.generated_type {
             GeneratedType::Virtual { expr, .. } | GeneratedType::Stored { expr, .. } => {
                 Some(expr.as_mut())
@@ -8162,7 +8171,7 @@ impl Column {
 
     /// The generation expression bound by [Schema::bind_schema_expressions].
     /// Each generated column that a statement can see is bound.
-    pub fn bound_generated_expr(&self) -> Option<&Expr> {
+    pub(crate) fn bound_generated_expr(&self) -> Option<&Expr> {
         match &self.generated_type {
             GeneratedType::Virtual { bound: b, .. } | GeneratedType::Stored { bound: b, .. } => {
                 Some(bound(b).as_ref())
@@ -8172,7 +8181,7 @@ impl Column {
     }
 
     #[inline]
-    pub fn override_affinity(&mut self, affinity: Affinity) {
+    pub(crate) fn override_affinity(&mut self, affinity: Affinity) {
         self.info.override_affinity(affinity)
     }
     #[inline]
@@ -8181,7 +8190,7 @@ impl Column {
     }
     /// The declared type with its parameters, as `PRAGMA table_info` shows it,
     /// e.g. `VARCHAR(40)`. Empty for a column declared without a type.
-    pub fn declared_type(&self) -> String {
+    pub(crate) fn declared_type(&self) -> String {
         let written_type = self.written_ty_str.as_deref().unwrap_or(&self.ty_str);
         // SQLite keeps the type names that STRICT tables accept in upper case.
         if self.ty_params.is_empty() && is_builtin_strict_type(written_type) {
@@ -8216,7 +8225,7 @@ impl Column {
         declared_type
     }
     #[inline]
-    pub fn set_ty(&mut self, ty: Type) {
+    fn set_ty(&mut self, ty: Type) {
         self.info.set_ty(ty)
     }
     /// How values of the column compare in keys: the order of its type when
@@ -8249,7 +8258,7 @@ impl Column {
         }
     }
     #[inline]
-    pub fn type_ordering(&self) -> Option<TypeOrdering> {
+    pub(crate) fn type_ordering(&self) -> Option<TypeOrdering> {
         self.type_ordering.clone()
     }
     /// Sets up an engine array column of a STRICT table: blob type and affinity, and array
@@ -8271,7 +8280,7 @@ impl Column {
     /// The affinity that comparisons with the column's values use: BLOB for an
     /// engine array column, else the column's own affinity, as in SQLite.
     #[inline]
-    pub fn comparison_affinity(&self) -> Affinity {
+    pub(crate) fn comparison_affinity(&self) -> Affinity {
         match self.value_affinity {
             Some(affinity) => affinity,
             // #11380: also reached by an array column that `resolve_array_storage` never
@@ -8282,11 +8291,11 @@ impl Column {
     /// Set the key order of a derived table's column, which takes it from the
     /// type of the expression the column comes from.
     #[inline]
-    pub fn set_type_ordering(&mut self, ordering: Option<TypeOrdering>) {
+    pub(crate) fn set_type_ordering(&mut self, ordering: Option<TypeOrdering>) {
         self.type_ordering = ordering;
     }
     #[inline]
-    pub fn set_collation(&mut self, c: Option<TextCollation>) {
+    pub(crate) fn set_collation(&mut self, c: Option<TextCollation>) {
         self.collation = c;
     }
     #[inline]
@@ -8314,7 +8323,7 @@ impl Column {
         self.info.hidden()
     }
     #[inline]
-    pub fn set_primary_key(&mut self, v: bool) {
+    fn set_primary_key(&mut self, v: bool) {
         self.info.set_primary_key(v)
     }
     #[inline]
@@ -8342,12 +8351,12 @@ impl Column {
         self.info.array_dimensions()
     }
     #[inline]
-    pub fn set_array_dimensions(&mut self, dims: u32) {
+    pub(crate) fn set_array_dimensions(&mut self, dims: u32) {
         self.info.set_array_dimensions(dims)
     }
     /// The type of a STRICT column declared INTEGER, INT, REAL, TEXT, BLOB or
     /// ANY. Callers handle arrays before asking.
-    pub fn strict_type(&self, table_name: &Ident) -> Result<StrictType> {
+    pub(crate) fn strict_type(&self, table_name: &Ident) -> Result<StrictType> {
         StrictType::named(&self.ty_str).ok_or_else(|| {
             LimboError::InternalError(format!(
                 "STRICT column {}.{} has type {}, which is not INTEGER, REAL, TEXT, BLOB or ANY",
@@ -8359,7 +8368,7 @@ impl Column {
     }
     /// Whether both columns declare the same type: name, type parameters
     /// (`varchar(10)` is not `varchar(3)`) and array dimensions.
-    pub fn has_same_declared_type(&self, other: &Column) -> bool {
+    pub(crate) fn has_same_declared_type(&self, other: &Column) -> bool {
         self.ty_str.eq_ignore_ascii_case(&other.ty_str)
             && self.ty_params == other.ty_params
             && self.array_dimensions() == other.array_dimensions()
@@ -8424,7 +8433,7 @@ fn shared_schema_table() -> Result<&'static (Arc<str>, Arc<Table>)> {
     Ok(TABLE.get_or_init(|| table))
 }
 
-pub fn sqlite_schema_table() -> Result<BTreeTable> {
+fn sqlite_schema_table() -> Result<BTreeTable> {
     let columns = try_vec![
         Column::new_default_text("type".to_string(), "TEXT".to_string(), None),
         Column::new_default_text("name".to_string(), "TEXT".to_string(), None),
@@ -8472,7 +8481,7 @@ pub struct Index {
     pub root_page: i64,
     pub columns: Vec<IndexColumn>,
     pub unique: bool,
-    pub ephemeral: bool,
+    pub(crate) ephemeral: bool,
     /// Does the index have a rowid as the last column?
     /// This is the case for btree indexes (persistent or ephemeral) that
     /// have been created based on a table with a rowid.
@@ -8485,25 +8494,25 @@ pub struct Index {
     /// For an automatic index: bound WHERE terms of the statement. Only rows
     /// for which they are true go into the index. This is not a partial index
     /// WHERE clause, so no code binds it as a schema expression.
-    pub prefilter: Option<Box<Expr>>,
+    pub(crate) prefilter: Option<Box<Expr>>,
     pub index_method: Option<Arc<dyn IndexMethodAttachment>>,
     /// ON CONFLICT clause from the constraint definition (PRIMARY KEY or UNIQUE).
-    pub on_conflict: Option<ResolveType>,
+    pub(crate) on_conflict: Option<ResolveType>,
     /// Explicit constraint name from `CONSTRAINT name UNIQUE/PRIMARY KEY`, if any.
     pub constraint_name: Option<String>,
     /// The expressions of the index. None for an index that has no expression.
-    pub bound: Bound<BoundIndexExpressions>,
+    pub(crate) bound: Bound<BoundIndexExpressions>,
 }
 
 /// The index expressions and the WHERE clause of an index, bound to
 /// [ast::TableInternalId::SELF_TABLE] as SQLite's sqlite3ResolveSelfReference binds
 /// them.
 #[derive(Debug, Clone)]
-pub struct BoundIndexExpressions {
+pub(crate) struct BoundIndexExpressions {
     /// One item for each index column. The item of a column that is not an
     /// expression is None.
-    pub keys: Vec<Option<Expr>>,
-    pub where_clause: Option<Expr>,
+    pub(crate) keys: Vec<Option<Expr>>,
+    pub(crate) where_clause: Option<Expr>,
 }
 
 #[allow(dead_code)]
@@ -8522,7 +8531,7 @@ pub struct IndexColumn {
     /// The COLLATE the index or constraint SQL names for this column, if any.
     /// Reading the schema again keeps it even when the column's own
     /// collation has changed since, as after ALTER COLUMN.
-    pub explicit_collation: Option<TextCollation>,
+    pub(crate) explicit_collation: Option<TextCollation>,
     pub default: Option<Box<Expr>>,
     /// Expression for expression indexes, as written. None for simple column
     /// indexes. A column that is a virtual generated column also has its
@@ -8712,7 +8721,7 @@ impl Index {
     }
 
     /// Check if this is an expression index.
-    pub fn is_expression_index(&self) -> bool {
+    pub(crate) fn is_expression_index(&self) -> bool {
         self.columns.iter().any(|c| c.expr.is_some())
     }
 
@@ -8727,7 +8736,11 @@ impl Index {
     /// key expression, or the expression of a virtual generated column of
     /// the table, whose columns are `columns`. None for a column that has no
     /// expression.
-    pub fn index_column_expr<'a>(&'a self, pos: usize, columns: &'a [Column]) -> Option<&'a Expr> {
+    pub(crate) fn index_column_expr<'a>(
+        &'a self,
+        pos: usize,
+        columns: &'a [Column],
+    ) -> Option<&'a Expr> {
         match self.columns[pos].expression() {
             Some(_) => self.bound_key_expr(pos),
             None => columns
@@ -8738,7 +8751,7 @@ impl Index {
     }
 
     /// The bound WHERE clause of a partial index.
-    pub fn bound_where_clause(&self) -> Option<&Expr> {
+    pub(crate) fn bound_where_clause(&self) -> Option<&Expr> {
         self.where_clause.as_ref()?;
         bound(&self.bound).where_clause.as_ref()
     }
@@ -8750,14 +8763,14 @@ impl Index {
     }
 
     /// check if this is special backing_btree index created and managed by custom index_method
-    pub fn is_backing_btree_index(&self) -> bool {
+    pub(crate) fn is_backing_btree_index(&self) -> bool {
         self.index_method
             .as_ref()
             .is_some_and(|x| x.definition().backing_btree)
     }
 
     /// Whether this schema index owns a B-tree root page.
-    pub fn is_btree_backed(&self) -> bool {
+    pub(crate) fn is_btree_backed(&self) -> bool {
         self.index_method.is_none() || self.is_backing_btree_index()
     }
 
@@ -8895,7 +8908,7 @@ impl Index {
     /// CREATE TABLE t (a, b, c)
     /// CREATE INDEX idx ON t(b)
     /// then column_table_pos_to_index_pos(1) returns Some(0)
-    pub fn column_table_pos_to_index_pos(&self, table_pos: usize) -> Option<usize> {
+    pub(crate) fn column_table_pos_to_index_pos(&self, table_pos: usize) -> Option<usize> {
         self.columns
             .iter()
             .position(|c| c.pos_in_table == table_pos && c.expr.is_none())
@@ -9227,7 +9240,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_sqlite_schema() -> Result<()> {
+    fn test_sqlite_schema() -> Result<()> {
         let expected = r#"CREATE TABLE sqlite_schema (type TEXT, name TEXT, tbl_name TEXT, rootpage INT, sql TEXT)"#;
         let actual = sqlite_schema_table()?.to_sql();
         assert_eq!(expected, actual);
@@ -9739,9 +9752,9 @@ mod column_info {
     #[derive(Clone, Debug)]
     pub struct ColumnInfo(u32);
 
-    pub struct NewColumnInfoParams<'a> {
-        pub ty: Type,
-        pub coldef: &'a ColDef,
+    pub(super) struct NewColumnInfoParams<'a> {
+        pub(super) ty: Type,
+        pub(super) coldef: &'a ColDef,
     }
 
     impl ColumnInfo {
@@ -9770,42 +9783,42 @@ mod column_info {
         }
 
         #[inline]
-        pub fn primary_key(&self) -> bool {
+        pub(super) fn primary_key(&self) -> bool {
             self.0 & F_PRIMARY_KEY != 0
         }
 
         #[inline]
-        pub fn is_rowid_alias(&self) -> bool {
+        pub(super) fn is_rowid_alias(&self) -> bool {
             self.0 & F_ROWID_ALIAS != 0
         }
 
         #[inline]
-        pub fn set_primary_key(&mut self, v: bool) {
+        pub(super) fn set_primary_key(&mut self, v: bool) {
             self.set_flag(F_PRIMARY_KEY, v);
         }
 
         #[inline]
-        pub fn set_rowid_alias(&mut self, v: bool) {
+        pub(super) fn set_rowid_alias(&mut self, v: bool) {
             self.set_flag(F_ROWID_ALIAS, v);
         }
 
         #[inline]
-        pub fn notnull(&self) -> bool {
+        pub(super) fn notnull(&self) -> bool {
             self.0 & F_NOTNULL != 0
         }
 
         #[inline]
-        pub fn set_notnull(&mut self, v: bool) {
+        pub(super) fn set_notnull(&mut self, v: bool) {
             self.set_flag(F_NOTNULL, v);
         }
 
         #[inline]
-        pub fn unique(&self) -> bool {
+        pub(super) fn unique(&self) -> bool {
             self.0 & F_UNIQUE != 0
         }
 
         #[inline]
-        pub fn set_unique(&mut self, v: bool) {
+        pub(super) fn set_unique(&mut self, v: bool) {
             self.set_flag(F_UNIQUE, v);
         }
 
@@ -9819,27 +9832,27 @@ mod column_info {
         }
 
         #[inline]
-        pub fn hidden(&self) -> bool {
+        pub(super) fn hidden(&self) -> bool {
             self.0 & F_HIDDEN != 0
         }
 
         #[inline]
-        pub fn set_hidden(&mut self, v: bool) {
+        pub(super) fn set_hidden(&mut self, v: bool) {
             self.set_flag(F_HIDDEN, v);
         }
 
         #[inline]
-        pub fn is_array(&self) -> bool {
+        pub(super) fn is_array(&self) -> bool {
             (self.0 & ARRAY_DIM_MASK) != 0
         }
 
         #[inline]
-        pub fn array_dimensions(&self) -> u32 {
+        pub(super) fn array_dimensions(&self) -> u32 {
             (self.0 & ARRAY_DIM_MASK) >> ARRAY_DIM_SHIFT
         }
 
         #[inline]
-        pub fn set_array_dimensions(&mut self, dims: u32) {
+        pub(super) fn set_array_dimensions(&mut self, dims: u32) {
             assert!(
                 dims <= crate::ast::MAX_ARRAY_DIMENSIONS,
                 "array dimensions must be <= {}",
@@ -9849,24 +9862,24 @@ mod column_info {
         }
 
         #[inline]
-        pub fn ty(&self) -> Type {
+        pub(super) fn ty(&self) -> Type {
             let v = ((self.0 & TYPE_MASK) >> TYPE_SHIFT) as u8;
             Type::from_bits(v)
         }
 
         #[inline]
-        pub fn set_ty(&mut self, ty: Type) {
+        pub(super) fn set_ty(&mut self, ty: Type) {
             self.0 = (self.0 & !TYPE_MASK) | (((ty as u32) << TYPE_SHIFT) & TYPE_MASK);
         }
 
         #[inline]
-        pub fn affinity(&self) -> Affinity {
+        pub(super) fn affinity(&self) -> Affinity {
             let v = (self.0 & BASE_AFF_MASK) >> BASE_AFF_SHIFT;
             Affinity::from_repr(v).expect("column affinity must be initialized")
         }
 
         #[inline]
-        pub fn override_affinity(&mut self, affinity: Affinity) {
+        pub(super) fn override_affinity(&mut self, affinity: Affinity) {
             let v: u32 = affinity as u32;
             self.0 = (self.0 & !BASE_AFF_MASK) | ((v << BASE_AFF_SHIFT) & BASE_AFF_MASK);
         }

@@ -46,7 +46,7 @@ pub(super) fn translate_create_function(
 }
 
 /// `DROP FUNCTION`.
-pub fn translate_drop_function(
+pub(super) fn translate_drop_function(
     if_exists: bool,
     functions: &[ast::FunctionSignature],
     resolver: &Resolver,

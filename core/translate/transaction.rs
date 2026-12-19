@@ -5,7 +5,7 @@ use crate::translate::{ProgramBuilder, ProgramBuilderOpts};
 use crate::vdbe::insn::Insn;
 use crate::Result;
 
-pub fn translate_tx_begin(
+pub(super) fn translate_tx_begin(
     tx_type: Option<TransactionType>,
     _tx_name: Option<Name>,
     access_mode: Option<AccessMode>,
@@ -88,7 +88,7 @@ fn temp_schema_cookie(resolver: &Resolver) -> u32 {
     }
 }
 
-pub fn translate_tx_commit(
+pub(super) fn translate_tx_commit(
     _tx_name: Option<Name>,
     schema: &Schema,
     resolver: &Resolver,

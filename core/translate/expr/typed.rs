@@ -74,7 +74,7 @@ pub(super) fn translate_typed_node(
         ),
         ast::Typed::Const { value, .. } => emit_datum(program, value, target_register)?,
         ast::Typed::Param { parameter, .. } => {
-            emit_parameter(program, parameter, target_register);
+            emit_parameter(program, parameter, target_register)?;
         }
         ast::Typed::ExecParam { register, .. } => {
             program.emit_insn(Insn::Copy {

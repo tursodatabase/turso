@@ -90,7 +90,7 @@ impl<'a, 'schema> ExprContext<'a, 'schema> {
 
     /// What `type_of` needs to know the type of an expression here, such as
     /// the table of a column.
-    pub(crate) fn type_env(&self) -> TypeEnv<'_> {
+    pub(super) fn type_env(&self) -> TypeEnv<'_> {
         if let Some(schema_table) = self.schema_table {
             return TypeEnv::over_table(
                 schema_table,

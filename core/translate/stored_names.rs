@@ -27,7 +27,7 @@ pub enum StoredNames {
 /// Qualifies each unqualified sequence name in the stored expressions of `stmt` with its
 /// current schema: `DEFAULT nextval('s')` becomes `DEFAULT nextval('app.s')`. Functions are
 /// handled by [statement_with_call_schemas].
-pub(crate) fn bind_names_in_stored_expressions(
+pub(super) fn bind_names_in_stored_expressions(
     stmt: &mut ast::Stmt,
     resolver: &Resolver,
 ) -> Result<StoredNames> {

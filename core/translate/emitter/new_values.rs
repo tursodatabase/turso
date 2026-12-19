@@ -10,7 +10,7 @@ use super::{ProgramBuilder, Resolver};
 
 /// Which columns of a row hold a value that the statement gave. The other
 /// columns hold stored values.
-pub(crate) enum StatementValues<'a> {
+pub(in crate::translate) enum StatementValues<'a> {
     /// Every column, as in an INSERT.
     All,
     /// The columns of the mask, as the SET columns of an UPDATE.
@@ -21,7 +21,7 @@ pub(crate) enum StatementValues<'a> {
 
 impl StatementValues<'_> {
     /// The values of a row that an INSERT writes.
-    pub(crate) fn of_insert(program: &ProgramBuilder) -> Self {
+    pub(in crate::translate) fn of_insert(program: &ProgramBuilder) -> Self {
         if program.flags.writes_stored_values() {
             Self::Stored
         } else {

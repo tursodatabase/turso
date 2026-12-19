@@ -49,7 +49,7 @@ impl VersionChain {
         })
     }
 
-    pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), TryReserveError> {
+    pub(super) fn try_reserve_exact(&mut self, additional: usize) -> Result<(), TryReserveError> {
         self.reserve_buffer(additional, |versions, additional| {
             versions.try_reserve_exact(additional)
         })
@@ -106,11 +106,11 @@ impl VersionChain {
         self.insert(self.len(), version);
     }
 
-    pub fn retain(&mut self, mut keep: impl FnMut(&RowVersion) -> bool) {
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&RowVersion) -> bool) {
         self.retain_mut(|version| keep(version));
     }
 
-    pub fn retain_mut(&mut self, mut keep: impl FnMut(&mut RowVersion) -> bool) {
+    pub(super) fn retain_mut(&mut self, mut keep: impl FnMut(&mut RowVersion) -> bool) {
         match self {
             Self::Empty => {}
             Self::One(version) => {
@@ -129,7 +129,7 @@ impl VersionChain {
         *self = Self::Empty;
     }
 
-    pub fn shrink_to(&mut self, min_capacity: usize) {
+    pub(super) fn shrink_to(&mut self, min_capacity: usize) {
         if let Self::Many(versions) = self {
             versions.shrink_to(min_capacity);
         }
