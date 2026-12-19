@@ -35,6 +35,7 @@ mod operator_classes;
 mod operators;
 mod options;
 mod pg_type;
+mod plpgsql;
 mod policies;
 mod proc_functions;
 mod procs;
