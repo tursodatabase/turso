@@ -39,6 +39,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 mod builder;
+pub(super) mod row_lookup;
 use builder::CompiledTriggerBody;
 pub use builder::TriggerBodyBuilder;
 
@@ -131,7 +132,7 @@ impl TriggerRow {
 
     /// Whether a trigger on `event` has this row: an INSERT trigger has NEW,
     /// a DELETE trigger has OLD, and an UPDATE trigger has both.
-    pub(super) fn exists_for(self, event: &TriggerEvent) -> bool {
+    fn exists_for(self, event: &TriggerEvent) -> bool {
         match event {
             TriggerEvent::Insert => self == Self::New,
             TriggerEvent::Update | TriggerEvent::UpdateOf(_) => true,
@@ -927,6 +928,35 @@ pub(super) fn temp_trigger_is_on(
     match trigger.target_database_id {
         Some(target_db) => target_db == namespace.database_id,
         None => resolver.catalog.find_unqualified_table(&trigger.table_name) == Some(namespace),
+    }
+}
+
+/// The namespace where a trigger of the database `trigger_database_id`
+/// finds the table `table_name`, which `explicit_db_name` qualifies if the
+/// trigger writes a database, as SQLite finds it when ALTER TABLE reads the
+/// trigger again. A trigger of a database finds its tables there. A TEMP
+/// trigger finds an unqualified name as a statement does, in the search
+/// order with the temp schema first, the rule of
+/// [temp_trigger_is_on] for a trigger whose database is
+/// not known. A qualified name is found by the name of its database, so a
+/// database that was detached and attached again is found.
+pub(super) fn trigger_table_namespace(
+    resolver: &Resolver,
+    trigger_database_id: usize,
+    table_name: &str,
+    explicit_db_name: Option<&str>,
+) -> Option<NamespaceRef> {
+    if let Some(db_name) = explicit_db_name {
+        resolver
+            .resolve_namespace(&ast::QualifiedName::fullname(
+                ast::Name::exact(db_name.to_string()),
+                ast::Name::exact(table_name.to_string()),
+            ))
+            .ok()
+    } else if trigger_database_id == crate::TEMP_DB_ID {
+        resolver.catalog.find_unqualified_table(table_name)
+    } else {
+        Some(NamespaceRef::root_of(trigger_database_id))
     }
 }
 
