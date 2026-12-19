@@ -1121,9 +1121,15 @@ fn emit_trigger_when_clause(
     } else {
         statement.namespace
     };
-    resolver.with_trigger_scope(trigger_namespace, trigger.name.clone(), |resolver| {
-        emit_when_condition(program, resolver, statement.table, rows, when_clause)
-    })
+    // The clause finds its tables in the database of the trigger, as the
+    // body does (see Resolver::fork_for_trigger_body).
+    let previous =
+        resolver
+            .catalog
+            .enter_database_scope(trigger_namespace, "trigger", trigger.name.clone());
+    let when = emit_when_condition(program, resolver, statement.table, rows, when_clause);
+    resolver.catalog.leave_database_scope(previous);
+    when
 }
 
 /// Emits the WHEN clause of [emit_trigger_when_clause], with the names of the
