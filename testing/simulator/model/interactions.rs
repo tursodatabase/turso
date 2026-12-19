@@ -470,7 +470,8 @@ impl PropertyMetadata {
 }
 
 #[derive(Debug, Clone, derive_builder::Builder)]
-pub struct Interaction {
+#[builder(vis = "pub(crate)")]
+pub(crate) struct Interaction {
     pub connection_index: usize,
     pub interaction: InteractionType,
     #[builder(default)]
