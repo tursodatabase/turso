@@ -53,7 +53,7 @@ enum LoadQueryKind {
 
 impl LoadQuery {
     /// Reads `sqlite_schema`. Only the engine's own step uses it.
-    pub(crate) fn schema_table_read() -> Self {
+    fn schema_table_read() -> Self {
         Self(LoadQueryKind::SchemaTableRead)
     }
 
@@ -67,7 +67,7 @@ impl LoadQuery {
     }
 
     /// A helper statement, as [`Connection::prepare_internal`] prepares it.
-    pub(crate) fn internal_helper(sql: impl Into<String>) -> Self {
+    fn internal_helper(sql: impl Into<String>) -> Self {
         Self(LoadQueryKind::Sql {
             sql: sql.into(),
             origin: StatementOrigin::InternalHelper,

@@ -46,7 +46,7 @@ pub enum OutputVariant {
     String,
 }
 
-pub fn get_json(json_value: &Value, indent: Option<&str>) -> crate::Result<Value> {
+pub(crate) fn get_json(json_value: &Value, indent: Option<&str>) -> crate::Result<Value> {
     match json_value {
         Value::Text(ref t) if t.subtype == TextSubtype::Json && indent.is_none() => {
             // optimization: once we know the subtype is a valid JSON, we do not have
@@ -108,7 +108,7 @@ pub(crate) fn raw_jsonb_element_len(data: &[u8], cursor: usize) -> crate::Result
     Ok(element_len)
 }
 
-pub fn json_from_raw_bytes_agg(data: &[u8], raw: bool) -> crate::Result<Value> {
+pub(crate) fn json_from_raw_bytes_agg(data: &[u8], raw: bool) -> crate::Result<Value> {
     let mut json = Jsonb::from_raw_data(data)?;
     let el_type = json.element_type()?;
     json.finalize_unsafe(el_type, raw)?;
@@ -197,7 +197,7 @@ fn looks_like_jsonb_blob(slice: &[u8]) -> bool {
     true
 }
 
-pub fn convert_ref_dbtype_to_jsonb(val: ValueRef<'_>, strict: Conv) -> crate::Result<Jsonb> {
+pub(crate) fn convert_ref_dbtype_to_jsonb(val: ValueRef<'_>, strict: Conv) -> crate::Result<Jsonb> {
     match val {
         ValueRef::Text(text) => {
             let res = if text.subtype == TextSubtype::Json || matches!(strict, Conv::Strict) {
@@ -334,15 +334,13 @@ pub(crate) fn ensure_blob_arg_is_jsonb(value: ValueRef<'_>) -> crate::Result<()>
     Ok(())
 }
 
-pub fn curry_convert_dbtype_to_jsonb(
-    strict: Conv,
-) -> impl FnOnce(ValueRef) -> crate::Result<Jsonb> {
+fn curry_convert_dbtype_to_jsonb(strict: Conv) -> impl FnOnce(ValueRef) -> crate::Result<Jsonb> {
     move |val| convert_dbtype_to_jsonb(val, strict)
 }
 
 /// Returns [convert_ref_dbtype_into_jsonb] for `strict`, for
 /// [JsonCacheCell::with_jsonb].
-pub fn curry_convert_dbtype_into_jsonb(
+fn curry_convert_dbtype_into_jsonb(
     strict: Conv,
 ) -> impl FnOnce(ValueRef, &mut Jsonb) -> crate::Result<()> {
     move |val, json| convert_ref_dbtype_into_jsonb(val, strict, json)
@@ -424,7 +422,7 @@ pub fn json_array_length(
 
 /// Implements the -> operator. Always returns a proper JSON value.
 /// <https://sqlite.org/json1.html#the_and_operators>
-pub fn json_arrow_extract(
+pub(crate) fn json_arrow_extract(
     value: impl AsValueRef,
     path: impl AsValueRef,
     json_cache: &JsonCacheCell,
@@ -442,7 +440,7 @@ pub fn json_arrow_extract(
 
 /// Implements the ->> operator. Always returns a SQL representation of the JSON subcomponent.
 /// <https://sqlite.org/json1.html#the_and_operators>
-pub fn json_arrow_shift_extract(
+pub(crate) fn json_arrow_shift_extract(
     value: impl AsValueRef,
     path: impl AsValueRef,
     json_cache: &JsonCacheCell,
@@ -679,7 +677,7 @@ where
 ///   - If it is `OutputVariant::ElementType` and the `element_type` is text, the result has a subtype of `TextSubtype::Text`, with the outer quotes removed.
 ///   - If it is `OutputVariant::String` and the `element_type` is text, the result has a subtype of `TextSubtype::Text`.
 ///   - If the `element_type` is not text, the flag is ignored.
-pub fn json_string_to_db_type(
+pub(crate) fn json_string_to_db_type(
     json: Jsonb,
     element_type: ElementType,
     flag: OutputVariant,
@@ -695,7 +693,7 @@ pub fn json_string_to_db_type(
 
 /// Like [json_string_to_db_type], for a document that the caller keeps. Only
 /// `OutputVariant::Binary` copies the document.
-pub(crate) fn json_ref_to_db_type(
+fn json_ref_to_db_type(
     json: &Jsonb,
     element_type: ElementType,
     flag: OutputVariant,
@@ -965,7 +963,7 @@ fn cached_json_path<'a>(
 }
 
 /// Like SQLite, a BLOB path is read as text, and the path ends at the first NUL.
-pub(crate) fn json_path_text(path: ValueRef<'_>) -> Option<Cow<'_, str>> {
+fn json_path_text(path: ValueRef<'_>) -> Option<Cow<'_, str>> {
     match path {
         ValueRef::Text(t) => Some(Cow::Borrowed(sqlite_text_prefix(t.as_str()))),
         ValueRef::Blob(b) => Some(String::from_utf8_lossy(
@@ -1002,7 +1000,7 @@ fn json_edit_path<'a>(
     cached_json_path(json_cache, path, true)
 }
 
-pub fn json_document_to_db_type(
+fn json_document_to_db_type(
     json: Jsonb,
     element_type: ElementType,
     output: OutputVariant,
@@ -1125,11 +1123,11 @@ where
 /// json_valid() flag: X is text that is strict RFC 8259 JSON.
 pub const JSON_VALID_FLAG_TEXT_STRICT: i64 = 0x01;
 /// json_valid() flag: X is text that is JSON5.
-pub const JSON_VALID_FLAG_TEXT_JSON5: i64 = 0x02;
+const JSON_VALID_FLAG_TEXT_JSON5: i64 = 0x02;
 /// json_valid() flag: X is a blob that superficially looks like JSONB.
-pub const JSON_VALID_FLAG_BLOB_PROBABLE: i64 = 0x04;
+const JSON_VALID_FLAG_BLOB_PROBABLE: i64 = 0x04;
 /// json_valid() flag: X is a blob that is valid JSONB.
-pub const JSON_VALID_FLAG_BLOB_STRICT: i64 = 0x08;
+const JSON_VALID_FLAG_BLOB_STRICT: i64 = 0x08;
 
 /// Implements json_valid(X, Y). Y is a bitmask of the JSON_VALID_FLAG_*
 /// constants picking which representations count as valid, and X is

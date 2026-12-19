@@ -285,7 +285,7 @@ pub(super) fn translate_sequence_function(
         program.preassign_label_to_next_insn(loop_label);
         program.emit_insn(Insn::Delete {
             cursor_id,
-            table_name: normalized_name.clone(),
+            table_name: normalized_name.as_str().into(),
             // Sequence storage is internal bookkeeping, not a SQL row change.
             is_part_of_update: true,
         });
@@ -355,7 +355,10 @@ pub(super) fn translate_sequence_function(
 /// order is empty.
 /// Whether the sequence argument of `args` is the mangled name of a
 /// sequence of a namespace, which names the namespace by its id.
-pub(crate) fn names_mangled_sequence(args: &[Box<ast::Expr>], resolver: &Resolver) -> bool {
+pub(in crate::translate) fn names_mangled_sequence(
+    args: &[Box<ast::Expr>],
+    resolver: &Resolver,
+) -> bool {
     let Some(name) = args
         .first()
         .and_then(|arg| extract_string_literal(arg).ok())
@@ -370,7 +373,7 @@ pub(crate) fn names_mangled_sequence(args: &[Box<ast::Expr>], resolver: &Resolve
     })
 }
 
-pub(crate) fn qualify_sequence_argument(
+pub(in crate::translate) fn qualify_sequence_argument(
     args: &[Box<ast::Expr>],
     resolver: &Resolver,
 ) -> Option<Box<[Box<ast::Expr>]>> {

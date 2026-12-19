@@ -1,0 +1,95 @@
+@database :memory:
+@requires-file trigger "trigger tests require trigger support"
+
+# SQLite compiles the body of a trigger at the place where the statement calls
+# it (codeRowTrigger in trigger.c). Thus an error that SQLite finds in the
+# statement before this place comes before an error of the body.
+
+# SQLite computes the values of the row before it calls the BEFORE INSERT
+# triggers.
+test insert-row-value-error-before-error-of-before-insert-trigger {
+    CREATE TABLE t(a, b);
+    CREATE TRIGGER tb BEFORE INSERT ON t BEGIN INSERT INTO missing VALUES (1); END;
+    INSERT INTO t VALUES ((1, 2), 3);
+}
+expect error {
+    row value misused
+}
+
+# SQLite finds this error of a SET value when it resolves the names of the
+# statement, before it compiles the triggers.
+test update-row-value-error-before-error-of-before-update-trigger {
+    CREATE TABLE t(a, b);
+    CREATE TRIGGER tb BEFORE UPDATE ON t BEGIN INSERT INTO missing VALUES (1); END;
+    UPDATE t SET a = ((b, 2) = (1, 2, 3));
+}
+expect error {
+    row value misused
+}
+
+# The same for a SET value of DO UPDATE.
+test upsert-row-value-error-before-error-of-before-update-trigger {
+    CREATE TABLE t(a PRIMARY KEY, b);
+    CREATE TRIGGER tb BEFORE UPDATE ON t BEGIN INSERT INTO missing VALUES (1); END;
+    INSERT INTO t VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = ((b, 2) = (1, 2, 3));
+}
+expect error {
+    row value misused
+}
+
+# SQLite checks the foreign keys before it calls the AFTER INSERT triggers.
+test insert-foreign-key-error-before-error-of-after-insert-trigger {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(x);
+    CREATE TABLE c(y REFERENCES p(x));
+    CREATE TRIGGER ta AFTER INSERT ON c BEGIN INSERT INTO missing VALUES (1); END;
+    INSERT INTO c VALUES (1);
+}
+expect error {
+    foreign key mismatch - "c" referencing "p"
+}
+
+# SQLite compiles the WHEN condition of a trigger before its body. Thus an
+# error of the WHEN condition comes before an error of the body.
+test update-when-error-before-error-of-the-body {
+    CREATE TABLE u(a, b);
+    CREATE TRIGGER u1 AFTER UPDATE ON u WHEN (SELECT 1 FROM nowhen) BEGIN INSERT INTO nobody VALUES (1); END;
+    UPDATE u SET a = 1;
+}
+expect error {
+    no such table: (main\.)?nowhen
+}
+
+test upsert-when-error-before-error-of-the-body {
+    CREATE TABLE u(a PRIMARY KEY, b);
+    CREATE TRIGGER u1 BEFORE UPDATE ON u WHEN (SELECT 1 FROM nowhen) BEGIN INSERT INTO nobody VALUES (1); END;
+    INSERT INTO u VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = 3;
+}
+expect error {
+    no such table: (main\.)?nowhen
+}
+
+# The triggers of a table fire in the reverse order of their creation, and
+# SQLite compiles each trigger in this order. Here u2 fires first, so the
+# error of its WHEN condition comes before the error of the body of u1.
+test insert-when-error-before-error-of-the-body-of-a-later-trigger {
+    CREATE TABLE u(a, b);
+    CREATE TRIGGER u1 BEFORE INSERT ON u BEGIN INSERT INTO nobody VALUES (1); END;
+    CREATE TRIGGER u2 BEFORE INSERT ON u WHEN (SELECT 1 FROM nowhen) BEGIN SELECT 1; END;
+    INSERT INTO u VALUES (1, 2);
+}
+expect error {
+    no such table: (main\.)?nowhen
+}
+
+# Here the error of the body of u2 comes before the error of the WHEN
+# condition of u1.
+test delete-error-of-the-body-before-when-error-of-a-later-trigger {
+    CREATE TABLE u(a, b);
+    CREATE TRIGGER u1 AFTER DELETE ON u WHEN (SELECT 1 FROM nowhen) BEGIN SELECT 1; END;
+    CREATE TRIGGER u2 AFTER DELETE ON u BEGIN INSERT INTO nobody VALUES (1); END;
+    DELETE FROM u;
+}
+expect error {
+    no such table: (main\.)?nobody
+}

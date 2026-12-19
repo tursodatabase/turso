@@ -6,7 +6,7 @@ use crate::error::sqlstate_error;
 use turso_core::ast;
 use turso_core::types::{Conversion, Order, TextInput, TextOutput, Type};
 use turso_core::{Numeric, Result, Value};
-use turso_pg_parser::sqlstate::{SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE};
+use turso_pg_catalog::errcodes::{ERRCODE_DATATYPE_MISMATCH, ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE};
 
 /// The type of one byte of text, which PostgreSQL's catalogs use for the
 /// codes of its enumerations, such as `relkind`.
@@ -104,7 +104,7 @@ fn encode_char(value: &Value, _params: &[Value]) -> Result<Value> {
 
 fn not_a_char(value: &Value) -> turso_core::LimboError {
     sqlstate_error(
-        SQLSTATE_DATATYPE_MISMATCH,
+        ERRCODE_DATATYPE_MISMATCH,
         format!("the value {value} is not of type \"char\""),
         None,
     )
@@ -117,7 +117,7 @@ pub(crate) fn char_from_int4(number: i64) -> Result<Value> {
         .map(|byte| Value::from_i64(i64::from(byte as u8)))
         .map_err(|_| {
             sqlstate_error(
-                SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+                ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
                 "\"char\" out of range".to_string(),
                 None,
             )

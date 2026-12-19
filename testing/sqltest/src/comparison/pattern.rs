@@ -2,7 +2,7 @@ use super::{ComparisonResult, format_rows};
 use regex::RegexBuilder;
 
 /// Compare error string against a regex pattern (case-insensitive)
-pub fn compare_error(actual: &str, pattern: &str) -> ComparisonResult {
+pub(super) fn compare_error(actual: &str, pattern: &str) -> ComparisonResult {
     match RegexBuilder::new(pattern).case_insensitive(true).build() {
         Ok(re) => {
             if re.is_match(actual) {
@@ -18,7 +18,7 @@ pub fn compare_error(actual: &str, pattern: &str) -> ComparisonResult {
 }
 
 /// Compare rows against a regex pattern
-pub fn compare(actual: &[Vec<String>], pattern: &str) -> ComparisonResult {
+pub(super) fn compare(actual: &[Vec<String>], pattern: &str) -> ComparisonResult {
     let actual_str = format_rows(actual);
 
     match RegexBuilder::new(pattern).build() {

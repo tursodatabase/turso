@@ -41,18 +41,18 @@ impl JsonTraversalMode {
     }
 }
 
-pub struct JsonVirtualTable {
+pub(crate) struct JsonVirtualTable {
     traversal_mode: JsonTraversalMode,
 }
 
 impl JsonVirtualTable {
-    pub fn json_each() -> Self {
+    pub(crate) fn json_each() -> Self {
         Self {
             traversal_mode: JsonTraversalMode::Each,
         }
     }
 
-    pub fn json_tree() -> Self {
+    pub(crate) fn json_tree() -> Self {
         Self {
             traversal_mode: JsonTraversalMode::Tree,
         }
@@ -205,7 +205,7 @@ impl std::fmt::Debug for JsonVirtualTable {
     }
 }
 
-pub struct JsonEachCursor {
+struct JsonEachCursor {
     rowid: i64,
     id: i64,
     root_offset: i64,

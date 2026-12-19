@@ -27,7 +27,7 @@ use super::{access_method::AccessMethod, cost::index_access_is_unique_point_look
 
 /// Target component in an ORDER BY/GROUP BY that may be a plain column or an expression.
 #[derive(Debug, PartialEq, Clone)]
-pub enum ColumnTarget {
+pub(crate) enum ColumnTarget {
     Column(usize),
     RowId,
     /// We know that the ast lives at least as long as the Statement/Program,
@@ -40,7 +40,7 @@ pub enum ColumnTarget {
 pub struct ColumnOrder {
     pub table_id: TableInternalId,
     pub target: ColumnTarget,
-    pub order: SortOrder,
+    pub(super) order: SortOrder,
     pub collation: CollationSeq,
     pub nulls_order: Option<ast::NullsOrder>,
 }
@@ -50,14 +50,14 @@ impl_effective_nulls_order!(ColumnOrder);
 #[derive(Debug, PartialEq, Clone)]
 /// If an [OrderTarget] is satisfied, then [EliminatesSort] describes which part
 /// of the query no longer requires sorting.
-pub enum EliminatesSortBy {
+pub(super) enum EliminatesSortBy {
     Group,
     Order,
     GroupByAndOrder,
 }
 
 #[derive(Debug, PartialEq, Clone)]
-pub enum OrderTargetPurpose {
+pub(super) enum OrderTargetPurpose {
     /// Matching this target lets the planner eliminate a later ORDER BY and/or
     /// GROUP BY sort step.
     EliminatesSort(EliminatesSortBy),
@@ -71,9 +71,9 @@ pub enum OrderTargetPurpose {
 /// An [OrderTarget] is considered in join optimization and index selection,
 /// so that if a given join ordering and its access methods satisfy the [OrderTarget],
 /// then the join ordering and its access methods are preferred, all other things being equal.
-pub struct OrderTarget {
-    pub columns: Vec<ColumnOrder>,
-    pub purpose: OrderTargetPurpose,
+pub(super) struct OrderTarget {
+    pub(super) columns: Vec<ColumnOrder>,
+    pub(super) purpose: OrderTargetPurpose,
 }
 
 impl OrderTarget {
@@ -102,13 +102,13 @@ impl OrderTarget {
         }))
     }
 
-    pub fn is_extremum(&self) -> bool {
+    pub(super) fn is_extremum(&self) -> bool {
         matches!(self.purpose, OrderTargetPurpose::Extremum)
     }
 }
 
 /// Build the synthetic ordering requirement used by simple MIN/MAX aggregation.
-pub fn simple_aggregate_order_target(
+pub(super) fn simple_aggregate_order_target(
     simple_aggregate: &SimpleAggregate,
     tables: &TableReferences,
     resolver: &Resolver,
@@ -137,7 +137,7 @@ pub fn simple_aggregate_order_target(
 ///
 /// TODO: this does not currently handle the case where we definitely cannot eliminate
 /// the ORDER BY sorter, but we could still eliminate the GROUP BY sorter.
-pub fn compute_order_target(
+pub(super) fn compute_order_target(
     order_by: &mut Vec<(Box<ast::Expr>, SortOrder, Option<ast::NullsOrder>)>,
     group_by_opt: Option<&mut GroupBy>,
     tables: &TableReferences,
@@ -238,7 +238,7 @@ pub fn compute_order_target(
     }
 }
 
-pub fn plan_groups_equal_keys(
+pub(super) fn plan_groups_equal_keys(
     plan: &JoinN,
     access_methods_arena: &[AccessMethod],
     joined_tables: &[JoinedTable],
@@ -274,7 +274,7 @@ pub fn plan_groups_equal_keys(
 
 /// Check if the plan's row iteration order matches the [OrderTarget]'s column order.
 /// If yes, and this plan is selected, then a sort operation can be eliminated.
-pub fn plan_satisfies_order_target(
+pub(super) fn plan_satisfies_order_target(
     plan: &JoinN,
     access_methods_arena: &[AccessMethod],
     joined_tables: &[JoinedTable],
@@ -491,7 +491,7 @@ fn access_method_emits_unique_order_prefix(
 /// 1. An explicit final `ORDER BY` on the subquery.
 /// 2. GROUP BY keys (we always use a sorter, never hashing - FOR NOW).
 /// 3. A simple single-source finalized scan whose output order is already known.
-pub fn subquery_intrinsic_order_consumed(
+pub(super) fn subquery_intrinsic_order_consumed(
     table_id: TableInternalId,
     subquery: &FromClauseSubquery,
     iter_dir: IterationDirection,
@@ -839,16 +839,16 @@ pub(super) struct OrderConsumption {
     /// How many leading order-target columns the access path satisfies.
     pub consumed: usize,
     /// True if no two rows have the same values in these columns.
-    pub unique_prefix: bool,
+    unique_prefix: bool,
 }
 
 impl OrderConsumption {
-    pub const NONE: OrderConsumption = OrderConsumption {
+    const NONE: OrderConsumption = OrderConsumption {
         consumed: 0,
         unique_prefix: false,
     };
 
-    pub fn satisfies(
+    pub(super) fn satisfies(
         &self,
         target: &OrderTarget,
         table_id: TableInternalId,

@@ -1,7 +1,9 @@
 use super::*;
 use crate::alloc::TursoIteratorExt;
 use crate::schema::BTreeCharacteristics;
+use crate::translate::plan::{result_column_name_from_subquery, NonFromClauseSubquery};
 use crate::vdbe::builder::CursorType;
+use compact_str::CompactString;
 
 /// Emit literal values - shared between regular and RETURNING expression evaluation
 pub fn emit_literal(
@@ -118,13 +120,16 @@ pub fn emit_function_call(
 }
 
 /// Process a RETURNING clause, converting ResultColumn expressions into ResultSetColumn structures
-/// with proper column binding and alias handling.
+/// with proper column binding and alias handling. `subqueries` holds the
+/// planned subqueries of the clause.
 pub fn process_returning_clause(
     returning: &mut [ast::ResultColumn],
     table_references: &mut TableReferences,
+    subqueries: &[NonFromClauseSubquery],
+    resolver: &Resolver,
 ) -> Result<Vec<ResultSetColumn>> {
     let mut result_columns = Vec::with_capacity(returning.len());
-    // plan_subqueries_from_returning bound the names, so they are not bound
+    // bind_returning bound the names, so they are not bound
     // here again.
     crate::translate::select::debug_assert_exprs_bound(returning.iter().filter_map(
         |rc| match rc {
@@ -150,12 +155,19 @@ pub fn process_returning_clause(
                 // RETURNING "t"."id" is named `id` just like SELECT is.
                 let (alias, implicit_column_name) = match alias.as_ref() {
                     Some(ast::As::As(name)) | Some(ast::As::Elided(name)) => {
-                        (Some(name.as_str().to_string()), None)
+                        (Some(CompactString::from(name.as_str())), None)
                     }
                     Some(ast::As::ImplicitColumnName(name)) => {
-                        (None, Some(name.as_str().to_string()))
+                        (None, Some(CompactString::from(name.as_str())))
                     }
-                    Some(ast::As::ReplacedColumnName(_)) | None => (None, None),
+                    Some(ast::As::ReplacedColumnName(_)) => (None, None),
+                    // A dialect can name a column without a name after a
+                    // scalar subquery in it.
+                    None => (
+                        result_column_name_from_subquery(expr, subqueries, resolver)
+                            .map(CompactString::from),
+                        None,
+                    ),
                 };
 
                 result_columns.push(ResultSetColumn {
@@ -165,6 +177,7 @@ pub fn process_returning_clause(
                     written_name: None,
                     contains_aggregates: false,
                     values_type: None,
+                    name_source: NameSource::of(expr, Some(&*table_references)),
                 });
             }
             ast::ResultColumn::Star => {
@@ -186,16 +199,17 @@ pub fn process_returning_clause(
 
                     result_columns.push(ResultSetColumn {
                         expr: column_expr,
-                        alias: column.name.clone(),
+                        alias: Some(column.name.as_str().into()),
                         implicit_column_name: None,
                         written_name: None,
                         contains_aggregates: false,
                         values_type: None,
+                        name_source: NameSource::Expression,
                     });
                 }
             }
             ast::ResultColumn::TableStar(_) => {
-                unreachable!("plan_subqueries_from_returning refuses TABLE.* in RETURNING")
+                unreachable!("bind_returning refuses TABLE.* in RETURNING")
             }
         }
     }
@@ -209,9 +223,9 @@ pub fn process_returning_clause(
 /// and a scan-back loop after the DML loop yields them to the caller.
 pub struct ReturningBufferCtx {
     /// Cursor ID of the ephemeral table to buffer results into
-    pub cursor_id: usize,
+    cursor_id: usize,
     /// Number of RETURNING columns (used for scan-back)
-    pub num_columns: usize,
+    num_columns: usize,
 }
 
 impl ReturningBufferCtx {
@@ -226,8 +240,12 @@ impl ReturningBufferCtx {
     ) -> Result<Self> {
         let columns = result_columns
             .iter()
-            .map(|column| {
-                let name = column.name(table_references).map(String::from);
+            .enumerate()
+            .map(|(index, column)| {
+                let name = column.name(table_references).map_or_else(
+                    || crate::translate::plan::default_column_name(index),
+                    String::from,
+                );
                 Column::new_default_text(name, String::new(), None)
             })
             .try_collect()?;
@@ -357,7 +375,7 @@ pub(crate) fn emit_returning_results<'a>(
                 key_reg: eph_rowid_reg,
                 record_reg,
                 flag: InsertFlags::new().is_ephemeral_table_insert(),
-                table_name: String::new(),
+                table_name: CompactString::default(),
             });
         } else {
             program.emit_insn(Insn::ResultRow {

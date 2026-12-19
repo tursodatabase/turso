@@ -40,7 +40,7 @@ impl TypeRegistry {
     }
 
     /// The types that users made, under their keys.
-    pub fn user_types(&self) -> impl Iterator<Item = (&String, &Arc<TypeDef>)> {
+    pub(crate) fn user_types(&self) -> impl Iterator<Item = (&String, &Arc<TypeDef>)> {
         self.user.iter()
     }
 
@@ -55,17 +55,17 @@ impl TypeRegistry {
             .filter(move |type_def| type_def.namespace() == Some(namespace))
     }
 
-    pub(crate) fn builtin_values_mut(&mut self) -> impl Iterator<Item = &mut Arc<TypeDef>> {
+    pub(super) fn builtin_values_mut(&mut self) -> impl Iterator<Item = &mut Arc<TypeDef>> {
         self.builtin.values_mut()
     }
 
-    pub(crate) fn insert_builtin(&mut self, key: String, type_def: Arc<TypeDef>) {
+    pub(super) fn insert_builtin(&mut self, key: String, type_def: Arc<TypeDef>) {
         self.user.remove(&key);
         self.builtin.insert(key, type_def);
     }
 
     /// Adds a type that a user made, replacing the type under the same key.
-    pub(crate) fn insert_user(&mut self, key: String, type_def: Arc<TypeDef>) {
+    pub(super) fn insert_user(&mut self, key: String, type_def: Arc<TypeDef>) {
         self.builtin.remove(&key);
         self.user.insert(key, type_def);
     }

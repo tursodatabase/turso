@@ -22,7 +22,7 @@ enum LoopEmitTarget {
 }
 
 /// Emits the select-loop body.
-pub struct LoopBodyEmitter;
+pub(crate) struct LoopBodyEmitter;
 
 /// Internal state for loop-body emission.
 ///
@@ -37,7 +37,7 @@ struct LoopBody<'prog, 'ctx, 'plan> {
 }
 
 impl LoopBodyEmitter {
-    pub fn emit<'a>(
+    pub(in crate::translate) fn emit<'a>(
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx<'a>,
         plan: &'a SelectPlan,
@@ -141,7 +141,7 @@ fn emit_loop_source<'a>(
                 row_source,
                 registers,
                 ..
-            } = t_ctx.meta_group_by.as_ref().unwrap();
+            } = t_ctx.meta_group_by.as_deref().unwrap();
 
             let start_reg = registers.reg_group_by_source_cols_start;
             let mut cur_reg = start_reg;

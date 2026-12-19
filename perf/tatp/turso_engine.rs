@@ -13,7 +13,7 @@ use std::{
 };
 use turso::{Builder, Connection, Database, Statement, Value};
 
-pub fn populate(config: &PopulateConfig) -> TableCounts {
+pub(crate) fn populate(config: &PopulateConfig) -> TableCounts {
     block_on(async {
         let db = open(&config.db_path, &config.io, config.mode).await;
         let conn = connect(&db, config.timeout).await;
@@ -59,7 +59,7 @@ pub fn populate(config: &PopulateConfig) -> TableCounts {
     })
 }
 
-pub fn run(config: &Config) -> Run {
+pub(crate) fn run(config: &Config) -> Run {
     // One OS thread per connection, each with its own single-threaded tokio
     // runtime. A shared multi-thread runtime does not work here: with the
     // syscall IO backend nothing in a transaction ever yields, so a task

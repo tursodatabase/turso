@@ -52,7 +52,7 @@ impl Parse for FunnelArgs {
 
 /// The input of `funnel_bypass!(id = "...", reason = "...", <expr>)`.
 pub(crate) struct BypassExpr {
-    pub expr: Expr,
+    pub(crate) expr: Expr,
 }
 
 impl Parse for BypassExpr {

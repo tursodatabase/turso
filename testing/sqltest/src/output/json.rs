@@ -5,12 +5,12 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 /// JSON output for machine consumption
-pub struct JsonOutput {
+pub(super) struct JsonOutput {
     results: HashMap<PathBuf, Vec<JsonTestResult>>,
 }
 
 impl JsonOutput {
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             results: HashMap::new(),
         }

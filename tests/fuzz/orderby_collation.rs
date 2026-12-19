@@ -110,7 +110,7 @@ mod tests {
     /// Test ORDER BY with explicit COLLATE that differs from index collation.
     /// if the optimizer incorrectly uses an index whose collation doesn't match the ORDER BY collation, results will be wrong.
     #[turso_macros::test(mvcc)]
-    pub fn orderby_collation_vs_index_fuzz(db: TempDatabase) {
+    fn orderby_collation_vs_index_fuzz(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test_tracing("orderby_collation_vs_index_fuzz");
         let builder = helpers::builder_from_db(&db);
 
@@ -211,7 +211,7 @@ mod tests {
 
     /// Test multi-column ORDER BY where some columns match index collation and some don't.
     #[turso_macros::test(mvcc)]
-    pub fn orderby_multicolumn_collation_fuzz(db: TempDatabase) {
+    fn orderby_multicolumn_collation_fuzz(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test_tracing("orderby_multicolumn_collation_fuzz");
         let builder = helpers::builder_from_db(&db);
 
@@ -299,7 +299,7 @@ mod tests {
     /// The column's declared collation should be used, and if it doesn't match the index,
     /// the index should not be used for ordering.
     #[turso_macros::test(mvcc)]
-    pub fn orderby_implicit_collation_fuzz(db: TempDatabase) {
+    fn orderby_implicit_collation_fuzz(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test_tracing("orderby_implicit_collation_fuzz");
         let builder = helpers::builder_from_db(&db);
 
@@ -364,7 +364,7 @@ mod tests {
     /// Test with multiple indexes having different collations - optimizer should pick
     /// the one that matches ORDER BY collation (if any).
     #[turso_macros::test(mvcc)]
-    pub fn orderby_multiple_indexes_collation_fuzz(db: TempDatabase) {
+    fn orderby_multiple_indexes_collation_fuzz(db: TempDatabase) {
         let (mut rng, seed) =
             helpers::init_fuzz_test_tracing("orderby_multiple_indexes_collation_fuzz");
         let builder = helpers::builder_from_db(&db);
@@ -431,7 +431,7 @@ mod tests {
     /// Test ORDER BY with WHERE clause constraints - the optimizer might use an index
     /// for the WHERE clause but still need to sort for ORDER BY if collations don't match.
     #[turso_macros::test(mvcc)]
-    pub fn orderby_with_where_collation_fuzz(db: TempDatabase) {
+    fn orderby_with_where_collation_fuzz(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test_tracing("orderby_with_where_collation_fuzz");
         let builder = helpers::builder_from_db(&db);
 

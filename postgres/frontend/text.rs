@@ -26,6 +26,8 @@ pub enum TextType {
     RegClass,
     /// An integer prints as the name of the type that has it as oid.
     RegType,
+    /// A procedure OID in pg_type prints as its built-in function name.
+    TypeProcedure,
     /// An int2vector or an oidvector prints as its elements, separated by spaces.
     Vector,
 }
@@ -59,6 +61,7 @@ impl TextType {
             "TIMESTAMPTZ" => Some(TextType::TimestampTz),
             "REGCLASS" => Some(TextType::RegClass),
             "REGTYPE" => Some(TextType::RegType),
+            "REGPROC" => Some(TextType::TypeProcedure),
             "INT2VECTOR" | "OIDVECTOR" => Some(TextType::Vector),
             _ => None,
         }
@@ -107,6 +110,18 @@ pub fn value_text<'a>(
         Value::Null => return None,
         Value::Numeric(Numeric::Integer(i)) if *text_type == TextType::RegClass => {
             Cow::Owned(regclass_text(connection, *i))
+        }
+        Value::Numeric(Numeric::Integer(i)) if *text_type == TextType::TypeProcedure => {
+            if *i == 0 {
+                return Some(Cow::Borrowed("-"));
+            }
+            match u32::try_from(*i)
+                .ok()
+                .and_then(turso_pg_catalog::PgProc::by_oid)
+            {
+                Some(row) => Cow::Borrowed(row.proname),
+                None => Cow::Owned(i.to_string()),
+            }
         }
         Value::Numeric(Numeric::Integer(i)) if *text_type == TextType::RegType => {
             Cow::Owned(regtype_text(connection, *i))
