@@ -317,6 +317,29 @@ fn test_vacuum_into_attached_empty_file(_tmp_db: TempDatabase) -> anyhow::Result
     Ok(())
 }
 
+/// ATTACH keeps the case of a file name in double quotes, like SQLite.
+#[turso_macros::test]
+fn test_attach_double_quoted_file_name_keeps_case(_tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let db = attach_enabled_db(DatabaseOpts::new());
+    let conn = db.connect_limbo();
+
+    let aux_path = db.path.with_file_name("MyData.db");
+    conn.execute(format!("ATTACH \"{}\" AS m", aux_path.display()))?;
+    conn.execute("CREATE TABLE m.t(x)")?;
+    let rows = limbo_exec_rows(
+        &conn,
+        "SELECT file FROM pragma_database_list WHERE name = 'm'",
+    );
+    let [row] = rows.as_slice() else {
+        panic!("expected one row, got {rows:?}");
+    };
+    let rusqlite::types::Value::Text(file) = &row[0] else {
+        panic!("expected a text file name, got {row:?}");
+    };
+    assert_eq!(Path::new(file).file_name().unwrap(), "MyData.db");
+    Ok(())
+}
+
 #[turso_macros::test]
 fn test_fresh_attach_inherits_main_page_size(_tmp_db: TempDatabase) -> anyhow::Result<()> {
     let db = attach_enabled_db(DatabaseOpts::new());
