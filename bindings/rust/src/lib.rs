@@ -57,6 +57,7 @@ pub use params::IntoParams;
 
 use std::fmt::Debug;
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::task::Poll;
@@ -394,6 +395,9 @@ impl Database {
 pub struct Statement {
     conn: Connection,
     inner: Arc<Mutex<Box<turso_sdk_kit::rsapi::TursoStatement>>>,
+    /// Incremented whenever the prepared statement starts a new execution or
+    /// resets, so a stale [`Rows`] cannot change a later execution's options.
+    execution_generation: Arc<AtomicU64>,
 }
 
 struct Execute {
@@ -425,7 +429,32 @@ impl Future for Execute {
 
 impl Statement {
     fn step(&self, columns: usize, cx: &mut std::task::Context<'_>) -> Poll<Result<Option<Row>>> {
+        self.step_with_generation(columns, None, cx)
+    }
+
+    fn step_rows(
+        &self,
+        columns: usize,
+        generation: u64,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<Result<Option<Row>>> {
+        self.step_with_generation(columns, Some(generation), cx)
+    }
+
+    fn step_with_generation(
+        &self,
+        columns: usize,
+        generation: Option<u64>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<Result<Option<Row>>> {
         let mut stmt = self.inner.lock().unwrap();
+        if let Some(generation) = generation {
+            if generation != self.execution_generation.load(Ordering::SeqCst) {
+                return Poll::Ready(Err(Error::Misuse(
+                    "rows belong to an earlier execution of the statement".to_string(),
+                )));
+            }
+        }
         match stmt.step(Some(cx.waker()))? {
             turso_sdk_kit::rsapi::TursoStatusCode::Row => {
                 let mut values = smallvec::SmallVec::with_capacity(columns);
@@ -464,7 +493,7 @@ impl Statement {
         params: impl IntoParams,
         operation_guard: Option<connection::ConnectionOperationGuard>,
     ) -> Result<Rows> {
-        self.reset()?;
+        let generation = self.reset_for_execution()?;
 
         let mut stmt = self.inner.lock().unwrap();
         let params = params.into_params()?;
@@ -482,7 +511,7 @@ impl Statement {
                 }
             }
         }
-        let rows = Rows::new(self.clone(), operation_guard);
+        let rows = Rows::new(self.clone(), generation, operation_guard);
         Ok(rows)
     }
 
@@ -507,7 +536,7 @@ impl Statement {
     ) -> Result<u64> {
         {
             // Reset the statement before executing
-            self.inner.lock().unwrap().reset()?;
+            self.reset()?;
         }
         let params = params.into_params()?;
         match params {
@@ -601,10 +630,20 @@ impl Statement {
         cols
     }
 
+    fn reset_for_execution(&self) -> Result<u64> {
+        let mut stmt = self.inner.lock().unwrap();
+        let reset_result = stmt.reset();
+        let generation = self
+            .execution_generation
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        reset_result?;
+        Ok(generation)
+    }
+
     /// Reset internal statement state after previous execution so it can be reused again
     pub fn reset(&self) -> Result<()> {
-        let mut stmt = self.inner.lock().unwrap();
-        stmt.reset()?;
+        self.reset_for_execution()?;
         Ok(())
     }
 

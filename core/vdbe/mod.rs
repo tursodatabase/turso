@@ -1291,7 +1291,7 @@ pub struct ProgramState {
     /// committing the transaction) must not preempt it — it would replace
     /// the promised outcome and drop staged work. The connection-level flag
     /// stays set and clears once no root statement is active.
-    halt_in_progress: bool,
+    pub(crate) halt_in_progress: bool,
     /// Pending CDC info to apply after the program completes successfully.
     /// Set by InitCdcVersion opcode, applied at Halt/Done so that if the
     /// transaction rolls back, the connection's CDC state remains unchanged.
@@ -1504,7 +1504,7 @@ impl ProgramState {
         self.countdown_synced = 1;
     }
 
-    fn is_interrupted(&self) -> bool {
+    pub(crate) fn is_interrupted(&self) -> bool {
         matches!(self.execution_state, ProgramExecutionState::Interrupting)
     }
 
