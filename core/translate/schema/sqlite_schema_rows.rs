@@ -610,24 +610,22 @@ fn emit_delete_temp_triggers_on_table(
     // `tbl_name` alone is not enough: two triggers with the same
     // unqualified table name can live in the temp schema but point to
     // different databases (e.g. one on `main.t`, one on `temp.t` when a
-    // shadow table exists). We must key on trigger name.
-    let resolver = ctx.resolver;
-    let database_id = ctx.database_id;
-    if database_id == crate::TEMP_DB_ID || !resolver.has_temp_database() {
-        return Ok(());
-    }
+    // shadow table exists). We must key on trigger name. The triggers of
+    // the database of the table go with the table in another way, so
+    // only the TEMP triggers are listed here.
     let namespace = NamespaceRef {
-        database_id,
+        database_id: ctx.database_id,
         id: table.namespace,
     };
-    let trigger_names_to_drop: Vec<String> = resolver.with_schema(crate::TEMP_DB_ID, |s| {
-        s.get_triggers_for_table(NamespaceId::ROOT, table.name)
-            .filter(|trigger| {
-                crate::translate::trigger_exec::temp_trigger_is_on(resolver, trigger, namespace)
-            })
-            .map(|trigger| trigger.name.clone())
-            .collect()
-    });
+    let trigger_names_to_drop: Vec<String> = crate::translate::trigger_exec::triggers_on_object(
+        ctx.resolver,
+        namespace,
+        table.name,
+        false,
+    )
+    .into_iter()
+    .map(|trigger_on_object| trigger_on_object.trigger.name.clone())
+    .collect();
     emit_delete_temp_trigger_rows(program, ctx, &trigger_names_to_drop)
 }
 
@@ -717,9 +715,14 @@ fn emit_drop_view_rows(
         id: view.namespace,
     };
     let (own_triggers, temp_triggers): (Vec<_>, Vec<_>) =
-        crate::translate::view::triggers_of_view(ctx.resolver, namespace, view.name)
-            .into_iter()
-            .partition(|trigger| trigger.database_id == ctx.database_id);
+        crate::translate::trigger_exec::triggers_on_object(
+            ctx.resolver,
+            namespace,
+            view.name,
+            true,
+        )
+        .into_iter()
+        .partition(|trigger| trigger.database_id == ctx.database_id);
     if !own_triggers.is_empty() {
         let names: Vec<String> = own_triggers
             .iter()

@@ -15,6 +15,7 @@ use crate::translate::expr::{check_sequence_namespace_usage, WalkControl};
 use crate::translate::{
     emitter::Resolver,
     schema::{self, emit_schema_entry, SchemaEntryType},
+    trigger_exec::triggers_on_object,
 };
 use crate::util::{
     escape_sql_string_literal, normalize_ident, visit_select, AstVisitor,
@@ -795,9 +796,9 @@ pub(super) fn translate_drop_view(
         program.preassign_label_to_next_insn(dbsp_end_loop_label);
     }
 
-    // The triggers of the view go with it, as in SQLite's sqlite3CodeDropTable.
-    // The catalog deleted their rows above.
-    for trigger in triggers_of_view(resolver, namespace, &normalized_view_name) {
+    // The triggers of the view go with it, as in SQLite's sqlite3CodeDropTable,
+    // also when triggers are off. The catalog deleted their rows above.
+    for trigger in triggers_on_object(resolver, namespace, &normalized_view_name, true) {
         program.emit_insn(Insn::DropTrigger {
             db: trigger.database_id,
             namespace: trigger.namespace,
@@ -830,55 +831,6 @@ pub(super) fn translate_drop_view(
     // constant instructions of the statement again, which the first one
     // already moved.
     Ok(())
-}
-
-/// A trigger that DROP VIEW drops with its view.
-pub(super) struct TriggerOfView {
-    pub(super) database_id: usize,
-    namespace: NamespaceId,
-    pub(super) trigger: Arc<crate::schema::Trigger>,
-}
-
-/// The triggers on the view `view_name` of `namespace`, which DROP VIEW drops
-/// with the view, as SQLite's sqlite3TriggerList (trigger.c) finds them: the
-/// triggers of the database of the view, and the TEMP triggers on the view.
-/// A TEMP trigger on a table or view with the same name in another database
-/// stays.
-pub(super) fn triggers_of_view(
-    resolver: &Resolver,
-    namespace: NamespaceRef,
-    view_name: &str,
-) -> Vec<TriggerOfView> {
-    let database_id = namespace.database_id;
-    let is_on_view = |trigger: &crate::schema::Trigger| {
-        super::trigger_exec::temp_trigger_is_on(resolver, trigger, namespace)
-    };
-    let mut triggers: Vec<TriggerOfView> = resolver.with_schema(database_id, |schema| {
-        schema
-            .get_triggers_for_table(namespace.id, view_name)
-            .filter(|trigger| database_id != crate::TEMP_DB_ID || is_on_view(trigger))
-            .map(|trigger| TriggerOfView {
-                database_id,
-                namespace: namespace.id,
-                trigger: trigger.clone(),
-            })
-            .collect()
-    });
-    if database_id != crate::TEMP_DB_ID && resolver.has_temp_database() {
-        resolver.with_schema(crate::TEMP_DB_ID, |schema| {
-            triggers.extend(
-                schema
-                    .get_triggers_for_table(NamespaceId::ROOT, view_name)
-                    .filter(|trigger| is_on_view(trigger))
-                    .map(|trigger| TriggerOfView {
-                        database_id: crate::TEMP_DB_ID,
-                        namespace: NamespaceId::ROOT,
-                        trigger: trigger.clone(),
-                    }),
-            )
-        });
-    }
-    triggers
 }
 
 /// A description of each object that depends on the table or view `name` of

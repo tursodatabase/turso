@@ -718,28 +718,6 @@ enum FiringBody {
     Failed(crate::LimboError),
 }
 
-/// Check if there are any triggers for a given event (regardless of time).
-/// This is used during plan preparation to determine if materialization is needed.
-fn get_relevant_triggers_type_and_time<'a>(
-    schema: &'a crate::schema::Schema,
-    namespace: NamespaceId,
-    event: TriggerEvent,
-    time: TriggerTime,
-    updated_column_names: Option<UpdatedColumns<'a>>,
-    table: &'a BTreeTable,
-) -> impl Iterator<Item = Arc<Trigger>> + 'a + Clone {
-    let triggers = schema.get_triggers_for_table(namespace, table.name.as_str());
-    let rules = table.name.rules();
-
-    // Filter triggers by event
-    triggers
-        .filter(move |trigger| {
-            trigger_fires_on_event(rules, trigger, &event, updated_column_names)
-                && trigger.time == time
-        })
-        .cloned()
-}
-
 /// Like SQLite, compares the names as written, so `SET rowid = ...` fires
 /// `UPDATE OF rowid` but not `UPDATE OF oid` or `UPDATE OF <INTEGER PRIMARY KEY column>`.
 /// Unrecognized column names in UPDATE OF therefore never match.
@@ -768,10 +746,10 @@ impl UpdatedColumns<'_> {
     }
 }
 
-/// Like [`get_relevant_triggers_type_and_time`], but also searches the temp
-/// schema when the table is not in the temp database. Temp triggers on a
-/// non-temp table are stored in the temp schema, so both schemas must be
-/// consulted for DML on any table. Returns a combined, de-duplicated list.
+/// The triggers for `event` and `time` that a statement that assigns
+/// `updated_column_names` fires on `table` of `namespace`, in the order that
+/// they fire: the triggers of its database and the TEMP triggers on it (see
+/// [triggers_on_object]).
 fn get_triggers_including_temp(
     resolver: &Resolver,
     namespace: NamespaceRef,
@@ -781,46 +759,21 @@ fn get_triggers_including_temp(
     table: &BTreeTable,
     connection: &crate::Connection,
 ) -> Vec<Arc<Trigger>> {
-    let database_id = namespace.database_id;
-    // Non-TEMP triggers are dropped entirely when triggers are off, same as
-    // SQLite's SQLITE_DBCONFIG_ENABLE_TRIGGER=0 (trigger.c, triggersReallyExist).
-    // Triggers that live in the TEMP schema (database_id == TEMP_DB_ID) always
-    // fire; they are collected below, separately from this table's own schema.
-    let mut triggers: Vec<Arc<Trigger>> = if database_id != crate::TEMP_DB_ID
-        && !connection.triggers_enabled()
+    let rules = table.name.rules();
+    let mut own_triggers = Vec::new();
+    let mut temp_triggers = std::collections::VecDeque::new();
+    let own_database = own_triggers_fire(namespace, connection);
+    for TriggerOnObject {
+        database_id,
+        trigger,
+        ..
+    } in triggers_on_object(resolver, namespace, table.name.as_str(), own_database)
     {
-        Vec::new()
-    } else {
-        resolver.with_schema(database_id, |s| {
-            get_relevant_triggers_type_and_time(
-                s,
-                namespace.id,
-                event.clone(),
-                time,
-                updated_column_names,
-                table,
-            )
-            .filter(|trigger| {
-                // A trigger of the temp schema can be on the table of
-                // another database.
-                database_id != crate::TEMP_DB_ID || temp_trigger_is_on(resolver, trigger, namespace)
-            })
-            .collect()
-        })
-    };
-    if database_id != crate::TEMP_DB_ID && resolver.has_temp_database() {
-        let temp_triggers: Vec<Arc<Trigger>> = resolver.with_schema(crate::TEMP_DB_ID, |s| {
-            get_relevant_triggers_type_and_time(
-                s,
-                NamespaceId::ROOT,
-                event,
-                time,
-                updated_column_names,
-                table,
-            )
-            .filter(|trigger| temp_trigger_is_on(resolver, trigger, namespace))
-            .collect()
-        });
+        if trigger.time != time
+            || !trigger_fires_on_event(rules, &trigger, &event, updated_column_names)
+        {
+            continue;
+        }
         // TEMP triggers fire before the table's own triggers, and among
         // themselves in creation order. SQLite builds its trigger list by
         // walking the temp schema's trigger hash — which iterates newest
@@ -829,12 +782,14 @@ fn get_triggers_including_temp(
         // oldest-first at the front. Mirror that exactly: push each temp
         // trigger onto the front in the same newest-first walk. The order is
         // observable whenever one trigger's changes feed another.
-        let mut list: std::collections::VecDeque<Arc<Trigger>> = triggers.into();
-        for trigger in temp_triggers {
-            list.push_front(trigger);
+        if database_id == namespace.database_id {
+            own_triggers.push(trigger);
+        } else {
+            temp_triggers.push_front(trigger);
         }
-        triggers = list.into();
     }
+    temp_triggers.extend(own_triggers);
+    let mut triggers: Vec<Arc<Trigger>> = temp_triggers.into();
     if resolver.catalog.dialect.fires_triggers_in_name_order() {
         triggers.sort_by(|a, b| a.name.cmp(&b.name));
     }
@@ -886,25 +841,75 @@ fn has_trigger_including_temp(
     connection: &crate::Connection,
     fires: impl Fn(&Trigger) -> bool,
 ) -> bool {
+    let own_database = own_triggers_fire(namespace, connection);
+    triggers_on_object(resolver, namespace, table_name, own_database)
+        .iter()
+        .any(|trigger_on_object| fires(&trigger_on_object.trigger))
+}
+
+/// Whether the triggers of the database of `namespace` fire. As with SQLite's
+/// SQLITE_DBCONFIG_ENABLE_TRIGGER=0 (triggersReallyExist in trigger.c), they
+/// do not fire when triggers are off. The triggers of the temp database
+/// always fire.
+fn own_triggers_fire(namespace: NamespaceRef, connection: &crate::Connection) -> bool {
+    namespace.database_id == crate::TEMP_DB_ID || connection.triggers_enabled()
+}
+
+/// A trigger on a table or view, with the database and the namespace of the
+/// schema that has it: the database of the object, or the temp database.
+pub(super) struct TriggerOnObject {
+    pub(super) database_id: usize,
+    pub(super) namespace: NamespaceId,
+    pub(super) trigger: Arc<Trigger>,
+}
+
+/// The triggers on the table or view `name` of `namespace`, as SQLite's
+/// sqlite3TriggerList (trigger.c) finds them: the triggers of the database of
+/// the object when `own_database` is true, and then the TEMP triggers on the
+/// object. Each group comes in the order of its schema. A TEMP trigger on an
+/// object with the same name in another database is not on this object (see
+/// [temp_trigger_is_on]).
+pub(super) fn triggers_on_object(
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    name: &str,
+    own_database: bool,
+) -> Vec<TriggerOnObject> {
     let database_id = namespace.database_id;
-    let has_own_trigger = (database_id == crate::TEMP_DB_ID || connection.triggers_enabled())
-        && resolver.with_schema(database_id, |s| {
-            s.get_triggers_for_table(namespace.id, table_name)
-                .any(|trigger| {
-                    fires(trigger)
-                        && (database_id != crate::TEMP_DB_ID
-                            || temp_trigger_is_on(resolver, trigger, namespace))
+    let mut triggers: Vec<TriggerOnObject> = if own_database {
+        resolver.with_schema(database_id, |schema| {
+            schema
+                .get_triggers_for_table(namespace.id, name)
+                .filter(|trigger| {
+                    // A trigger of the temp schema can be on an object of
+                    // another database.
+                    database_id != crate::TEMP_DB_ID
+                        || temp_trigger_is_on(resolver, trigger, namespace)
                 })
+                .map(|trigger| TriggerOnObject {
+                    database_id,
+                    namespace: namespace.id,
+                    trigger: trigger.clone(),
+                })
+                .collect()
+        })
+    } else {
+        Vec::new()
+    };
+    if database_id != crate::TEMP_DB_ID && resolver.has_temp_database() {
+        let temp_triggers: Vec<TriggerOnObject> = resolver.with_schema(crate::TEMP_DB_ID, |s| {
+            s.get_triggers_for_table(NamespaceId::ROOT, name)
+                .filter(|trigger| temp_trigger_is_on(resolver, trigger, namespace))
+                .map(|trigger| TriggerOnObject {
+                    database_id: crate::TEMP_DB_ID,
+                    namespace: NamespaceId::ROOT,
+                    trigger: trigger.clone(),
+                })
+                .collect()
         });
-    has_own_trigger
-        || (database_id != crate::TEMP_DB_ID
-            && resolver.has_temp_database()
-            && resolver.with_schema(crate::TEMP_DB_ID, |s| {
-                s.get_triggers_for_table(NamespaceId::ROOT, table_name)
-                    .any(|trigger| {
-                        fires(trigger) && temp_trigger_is_on(resolver, trigger, namespace)
-                    })
-            }))
+        triggers.extend(temp_triggers);
+    }
+    triggers
 }
 
 /// Whether the TEMP trigger `trigger` is on the table or view of `namespace`

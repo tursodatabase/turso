@@ -19,8 +19,7 @@ use super::{
     index::emit_refill_index,
     planner::ROWID_STRS,
     schema::{self, check_column_type, validate_default_expr},
-    trigger_exec::TriggerRow,
-    view::TriggerOfView,
+    trigger_exec::{triggers_on_object, TriggerOnObject, TriggerRow},
 };
 use crate::{
     schema::alter_table::{
@@ -3653,7 +3652,7 @@ struct ViewTriggerCheck<'a> {
 impl ViewTriggerCheck<'_> {
     /// The views of `namespace` that have INSTEAD OF triggers, with these
     /// triggers as DROP VIEW finds them, TEMP triggers included.
-    fn views_with_triggers(&self, namespace: NamespaceRef) -> Vec<(String, Vec<TriggerOfView>)> {
+    fn views_with_triggers(&self, namespace: NamespaceRef) -> Vec<(String, Vec<TriggerOnObject>)> {
         self.resolver
             .with_schema(namespace.database_id, |schema| {
                 schema
@@ -3663,7 +3662,7 @@ impl ViewTriggerCheck<'_> {
             })
             .into_iter()
             .map(|name| {
-                let view_triggers = super::view::triggers_of_view(self.resolver, namespace, &name);
+                let view_triggers = triggers_on_object(self.resolver, namespace, &name, true);
                 (name, view_triggers)
             })
             .filter(|(_, view_triggers)| !view_triggers.is_empty())
@@ -3695,7 +3694,7 @@ impl ViewTriggerCheck<'_> {
     fn triggers_of_views(
         &self,
         namespace: NamespaceRef,
-        views_with_triggers: &[(String, Vec<TriggerOfView>)],
+        views_with_triggers: &[(String, Vec<TriggerOnObject>)],
         schema_before: &crate::schema::Schema,
         schema_after: &crate::schema::Schema,
     ) -> Result<()> {
@@ -3735,7 +3734,7 @@ impl ViewTriggerCheck<'_> {
                 })
                 .map(|view| view_trigger_table(self.resolver, &view, namespace, self.connection))
                 .transpose()?;
-            for TriggerOfView {
+            for TriggerOnObject {
                 database_id,
                 trigger,
                 ..
