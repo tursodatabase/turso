@@ -289,6 +289,7 @@ pub trait StatementTyper {
 
     /// The table name and the columns of a function call in FROM.
     /// Example: `FROM generate_series(1, 3) AS g(n)` is a table `g` with one int4 column `n`.
+    /// `call` is the typed call, after [Self::finish_expr].
     fn function_columns(
         &self,
         call: &ast::Expr,

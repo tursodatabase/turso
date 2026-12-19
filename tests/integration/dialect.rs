@@ -3212,6 +3212,8 @@ mod typing {
     const LIST: FunctionId = FunctionId(9130);
     const NOCODE_AGG: FunctionId = FunctionId(9131);
     const RANK: FunctionId = FunctionId(3101);
+    /// `series(n)` returns the rows 1 to n in one int column.
+    const SERIES: FunctionId = FunctionId(9140);
     const INT_FAMILY: OperatorFamily = OperatorFamily(1976);
     const TEXT_LT: (OperatorId, FunctionId) = (OperatorId(664), FunctionId(740));
     const TEXT_CMP: FunctionId = FunctionId(360);
@@ -4087,6 +4089,35 @@ mod typing {
         }
     }
 
+    /// The rows of `series(n)`. It counts its calls as `series`.
+    #[derive(Debug)]
+    struct MockSeries {
+        calls: Calls,
+    }
+
+    impl DialectTableFunc for MockSeries {
+        fn rows(
+            &self,
+            context: &CallContext<'_>,
+            columns: &[ValueType],
+            definitions: Option<&[String]>,
+            args: &[Value],
+        ) -> Result<TableFuncRows> {
+            let site = context.site;
+            assert_eq!(site.function, Some(SERIES));
+            let site_types: Vec<TypeId> = site.arguments.iter().map(|ty| ty.ty.id).collect();
+            assert_eq!(site_types, [INT]);
+            assert_eq!(columns, [plain(INT)]);
+            assert_eq!(definitions, None);
+            let [count] = args else {
+                unreachable!("series has one argument");
+            };
+            assert_stored(count, INT);
+            count_call(&self.calls, "series");
+            Ok(Box::new((1..=int(count)).map(|n| Ok(vec![integer(n)]))))
+        }
+    }
+
     #[derive(Default)]
     pub(super) struct TypingDialect {
         typer: MockTyper,
@@ -4531,10 +4562,15 @@ mod typing {
         }
 
         fn table_func(&self, function: FunctionId) -> Result<Arc<dyn DialectTableFunc>> {
-            Err(LimboError::NotSupported(format!(
-                "the test dialect has no implementation for function {} in FROM",
-                function.0
-            )))
+            match function {
+                SERIES => Ok(Arc::new(MockSeries {
+                    calls: self.calls.clone(),
+                })),
+                other => Err(LimboError::NotSupported(format!(
+                    "the test dialect has no implementation for function {} in FROM",
+                    other.0
+                ))),
+            }
         }
 
         fn array_ops(&self, array: ValueType) -> Result<Arc<dyn DialectArrayOps>> {
@@ -5376,6 +5412,11 @@ mod typing {
                 // An aggregate for which the dialect has no function.
                 ("nocode_agg", [INT]) => return Ok(chosen(NOCODE_AGG, CallKind::Aggregate, INT)),
                 ("rank", []) => return Ok(chosen(RANK, CallKind::Window, INT)),
+                // Core keeps the call node and builds the scan of the function.
+                ("series", [INT | UNKNOWN]) => {
+                    settle_argument(self, call, INT);
+                    return Ok(chosen(SERIES, CallKind::SetReturning, INT));
+                }
                 _ => {}
             }
             if let Some((node, result)) = self.special_call(&name, &types, call, context)? {
@@ -5603,15 +5644,23 @@ mod typing {
             Ok(())
         }
 
+        // One column with the call's type. Like PostgreSQL, the alias names the table and the
+        // column: `FROM series(2) AS s`.
         fn function_columns(
             &self,
-            _call: &Expr,
-            _name: &str,
-            _alias: Option<&str>,
-            _columns: Option<&turso_core::ast::TableCallColumns>,
-            _context: &dyn ColumnTypes,
+            call: &Expr,
+            name: &str,
+            alias: Option<&str>,
+            columns: Option<&turso_core::ast::TableCallColumns>,
+            context: &dyn ColumnTypes,
         ) -> Result<(String, Vec<(String, ValueType)>)> {
-            unreachable!("the test dialect chooses no function in FROM")
+            if columns.is_some() {
+                return Err(LimboError::NotSupported(
+                    "the test dialect has no column list for a function in FROM".to_string(),
+                ));
+            }
+            let name = alias.unwrap_or(name).to_string();
+            Ok((name.clone(), vec![(name, self.value_type(call, context))]))
         }
 
         fn value_type(&self, expr: &Expr, context: &dyn ColumnTypes) -> ValueType {
@@ -7679,6 +7728,53 @@ fn typer_runs_subqueries() {
         "SELECT s.x % 1 FROM (SELECT a + 1 AS x FROM t WHERE a < 3) AS s",
         &["21", "31"],
     );
+}
+
+/// `series(n)` returns 1 to n. Core runs it as a scan in FROM, and runs a call in a select list
+/// as a join with that scan.
+#[test]
+fn typer_runs_a_set_returning_function() {
+    let (dialect, _db, conn) = typed_db("typer_runs_a_set_returning_function.db");
+    conn.execute("CREATE TABLE t (a INTEGER)").unwrap();
+    conn.execute("INSERT INTO t VALUES (10), (20)").unwrap();
+    dialect.reset_calls();
+    assert_eq!(
+        typed_rows(&conn, "SELECT * FROM series(3)"),
+        ["1", "2", "3"]
+    );
+    assert_eq!(
+        typed_rows(&conn, "SELECT s FROM series(2) AS s"),
+        ["1", "2"]
+    );
+    assert_eq!(dialect.calls("series"), 2);
+    // The scan is the inner loop, so the rows of one row of t come together.
+    assert_eq!(
+        typed_rows(&conn, "SELECT a, series(2) FROM t"),
+        ["10|1", "10|2", "20|1", "20|2"]
+    );
+    assert_eq!(dialect.calls("series"), 4);
+    assert_eq!(typed_rows(&conn, "SELECT series(2)"), ["1", "2"]);
+}
+
+#[test]
+fn typer_refuses_a_set_returning_call_that_core_cannot_run() {
+    let (_dialect, _db, conn) = typed_db("typer_refuses_a_set_returning_call.db");
+    conn.execute("CREATE TABLE t (a INTEGER)").unwrap();
+    assert_not_supported(
+        &conn,
+        "SELECT series(2), series(3)",
+        "more than one set-returning function in a select list is not supported",
+    );
+    for sql in [
+        "SELECT a FROM t WHERE series(2) = 1",
+        "SELECT nz(series(2))",
+    ] {
+        assert_not_supported(
+            &conn,
+            sql,
+            "a set-returning function is supported only in FROM and as a column of a select list",
+        );
+    }
 }
 
 /// INSERT, UPDATE and DELETE store and read each value through the dialect's functions.
