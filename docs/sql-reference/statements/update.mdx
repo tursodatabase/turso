@@ -95,7 +95,7 @@ WHERE inventory.product_id = order_items.product_id
   AND order_items.order_id = 1001;
 ```
 
-When the target table also appears in the `FROM` clause, it refers to a second instance of that table that can be used for self-joins.
+The `FROM` clause can name the target table again only as another instance of it, which can be used for self-joins. As in SQLite, the same table with the same alias, or with no alias on both sides, fails with `target object/alias may not appear in FROM clause`, also inside a join in parentheses. With an alias on one side only, or with another alias, the table is a second instance. A CTE with the name of the target table is another table.
 
 As in SQLite, an aggregate function in a `SET` expression of an `UPDATE ... FROM` aggregates over all the joined rows. This includes an aggregate in a subquery that names only columns of the target or of the `FROM` tables, such as `(SELECT max(u.v))`. The join then gives one row, so the statement updates at most one target row. Without `FROM`, such an aggregate is an error. The PostgreSQL frontend refuses an aggregate in `SET` also with `FROM`, as PostgreSQL does.
 
