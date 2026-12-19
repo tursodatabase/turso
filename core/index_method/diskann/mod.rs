@@ -10,6 +10,7 @@ use crate::{
         IndexMethodConfiguration, IndexMethodContext, IndexMethodCostContext,
         IndexMethodCostEstimate, IndexMethodCursor, IndexMethodDefinition, IndexMethodMvccSupport,
     },
+    namespace::NamespaceId,
     numeric::Numeric,
     storage::btree::CursorTrait,
     sync::Arc,
@@ -50,6 +51,7 @@ struct DiskAnnIndexCursor {
     meta_cursor: Option<Box<dyn CursorTrait>>,
     nodes_cursor: Option<Box<dyn CursorTrait>>,
     main_btree: Option<Box<dyn CursorTrait>>,
+    rerank_physical_column: Option<usize>,
     pending_store_ops: VecDeque<BackingStoreOp>,
     insert_state: Option<InsertState>,
     delete_state: Option<DeleteState>,
@@ -67,6 +69,12 @@ impl IndexMethod for DiskAnnIndexMethod {
         if configuration.columns.len() != 1 {
             return Err(LimboError::InvalidArgument(
                 "diskann index requires exactly one vector column".to_string(),
+            ));
+        }
+        if configuration.columns[0].expr.is_some() {
+            return Err(LimboError::InvalidArgument(
+                "diskann index does not support expression or virtual generated columns"
+                    .to_string(),
             ));
         }
         let params = DiskAnnParams::parse(&configuration.parameters)?;
@@ -139,6 +147,7 @@ impl IndexMethodAttachment for DiskAnnIndexAttachment {
 impl IndexMethodCursor for DiskAnnIndexCursor {
     fn create(&mut self, context: &IndexMethodContext) -> IOResultOr<()> {
         if self.pending_store_ops.is_empty() {
+            let _ = self.resolve_rerank_physical_column(context)?;
             self.pending_store_ops
                 .push_back(context.create_backing_schema(&self.schema)?);
         }
@@ -155,6 +164,7 @@ impl IndexMethodCursor for DiskAnnIndexCursor {
 
     fn open_read(&mut self, context: &IndexMethodContext) -> IOResultOr<()> {
         self.open_store_cursors(context)?;
+        self.rerank_physical_column = self.resolve_rerank_physical_column(context)?;
         self.main_btree = Some(context.open_table_cursor(&self.configuration.table_name)?);
         Ok(IOResult::Done(()))
     }
@@ -173,6 +183,7 @@ impl IndexMethodCursor for DiskAnnIndexCursor {
         self.meta_cursor = None;
         self.nodes_cursor = None;
         self.main_btree = None;
+        self.rerank_physical_column = None;
     }
 
     fn insert(&mut self, values: &[Register]) -> IOResultOr<()> {
@@ -302,39 +313,21 @@ impl IndexMethodCursor for DiskAnnIndexCursor {
                 .into());
             }
             let raw_limit = parse_limit_param(values[2].get_value())?;
-            let query_val = values[1].get_value();
-            if query_val.value_type() == ValueType::Null {
+            if raw_limit == 0 {
                 self.search_result.clear();
                 return Ok(IOResult::Done(false));
             }
-            let query_vec = parse_vector(query_val, None)?;
-            validate_dense_vector(&query_vec, self.params.metric)?;
             let limit = if raw_limit < 0 {
                 usize::MAX
             } else {
                 usize::try_from(raw_limit).unwrap_or(usize::MAX)
             };
-            let dims = u32::try_from(query_vec.dims).map_err(|_| {
-                LimboError::InvalidArgument("diskann vector dimensions exceed u32::MAX".to_string())
-            })?;
-            let exact_query_blob = codec::DiskAnnCompression::None.encode_for_graph(&query_vec)?;
-            let graph_query_blob = if self.params.compress.is_lossy() {
-                self.params.compress.encode_for_graph(&query_vec)?
-            } else {
-                exact_query_blob.clone()
-            };
-            self.search_state = Some(QueryState::new(
-                exact_query_blob,
-                graph_query_blob,
-                dims,
-                query_vec.vector_type,
-                limit,
-            ));
+            self.search_state = Some(QueryState::new(values[1].get_value().clone(), limit));
         }
         let state = self.search_state.as_mut().expect("initialized above");
         match state.step(
             &self.params,
-            self.configuration.columns[0].pos_in_table,
+            self.rerank_physical_column,
             meta_cursor,
             nodes_cursor,
             main_cursor,
@@ -468,6 +461,7 @@ impl DiskAnnIndexCursor {
             meta_cursor: None,
             nodes_cursor: None,
             main_btree: None,
+            rerank_physical_column: None,
             pending_store_ops: VecDeque::new(),
             insert_state: None,
             delete_state: None,
@@ -497,6 +491,38 @@ impl DiskAnnIndexCursor {
         self.meta_cursor = Some(context.open_table_cursor(&self.schema.tables[0].table_name())?);
         self.nodes_cursor = Some(context.open_table_cursor(&self.schema.tables[1].table_name())?);
         Ok(())
+    }
+
+    /// Maps the indexed logical column to its physical offset inside table records.
+    /// Rejects lossy compression on virtual generated columns because they have no
+    /// stored record slot for exact reranking.
+    fn resolve_rerank_physical_column(
+        &self,
+        context: &IndexMethodContext,
+    ) -> Result<Option<usize>> {
+        let connection = context.connection()?;
+        let logical_pos = self.configuration.columns[0].pos_in_table;
+        let resolved = connection.with_schema(context.database().id, |schema| {
+            let table =
+                schema.get_btree_table(NamespaceId::ROOT, &self.configuration.table_name)?;
+            let column = table.columns().get(logical_pos)?;
+            if column.is_virtual_generated() {
+                Some(None)
+            } else {
+                Some(Some(table.logical_to_physical_column(logical_pos)))
+            }
+        });
+        match resolved {
+            Some(Some(physical_pos)) => Ok(Some(physical_pos)),
+            Some(None) if self.params.compress.is_lossy() => Err(LimboError::InvalidArgument(
+                "diskann compressed index does not support virtual generated columns".to_string(),
+            )),
+            Some(None) => Ok(None),
+            None => Err(LimboError::InternalError(format!(
+                "diskann table '{}' column {logical_pos} not found in schema",
+                self.configuration.table_name
+            ))),
+        }
     }
 
     fn clear_in_flight_states(&mut self) {

@@ -4,7 +4,7 @@ use crate::{
     index_method::{BackingColumn, BackingSchema, BackingTable},
     numeric::Numeric,
     schema::Type,
-    types::ImmutableRecord,
+    types::{value_blob_from_slice, ImmutableRecord},
     vector::{
         operations,
         vector_types::{Vector, VectorType},
@@ -222,7 +222,10 @@ pub(super) struct DiskAnnMeta {
 
 impl DiskAnnMeta {
     pub(super) fn to_record(self) -> Result<ImmutableRecord> {
-        ImmutableRecord::from_values(&[Value::from_blob(self.encode())], 1)
+        ImmutableRecord::from_values(
+            &[Value::from_blob(value_blob_from_slice(&self.encode())?)],
+            1,
+        )
     }
 
     pub(super) fn from_record(record: Option<&ImmutableRecord>) -> Result<Self> {
@@ -321,8 +324,8 @@ impl DiskAnnNode {
         ImmutableRecord::from_values(
             &[
                 Value::from_i64(flags),
-                Value::from_blob(self.vector_blob.clone()),
-                Value::from_blob(encode_neighbors(&self.neighbors)),
+                Value::from_blob(value_blob_from_slice(&self.vector_blob)?),
+                Value::from_blob(value_blob_from_slice(&encode_neighbors(&self.neighbors))?),
             ],
             3,
         )

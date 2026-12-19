@@ -201,6 +201,7 @@ Constraints and maintenance:
 - Indexed vectors must be non-empty dense vectors with finite components. All indexed rows in one index must share the same vector type and dimension count.
 - `NULL` vector values are skipped during indexing.
 - `metric = 'l2'` does not support `vector1bit` columns or `compress = '1bit'`.
+- Partial `WHERE` clauses, expression index columns, and virtual generated index columns are not supported.
 - Deletes mark graph nodes as tombstones to preserve graph connectivity. Run `OPTIMIZE INDEX idx_docs_embedding` after heavy deletes to repair edges across tombstones and remove deleted nodes.
 
 ## Examples

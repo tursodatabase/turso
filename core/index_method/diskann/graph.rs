@@ -18,8 +18,8 @@ use crate::{
 };
 
 use super::codec::{
-    validate_dense_vector, vector_from_blob, DiskAnnMeta, DiskAnnMetric, DiskAnnNode,
-    DiskAnnParams, META_ROWID,
+    validate_dense_vector, vector_from_blob, DiskAnnCompression, DiskAnnMeta, DiskAnnMetric,
+    DiskAnnNode, DiskAnnParams, META_ROWID,
 };
 
 #[derive(Debug)]
@@ -548,10 +548,9 @@ impl DeleteState {
 
 #[derive(Debug)]
 pub(super) struct QueryState {
+    query_value: crate::Value,
     exact_query_blob: Vec<u8>,
     graph_query_blob: Vec<u8>,
-    query_dims: u32,
-    query_type: VectorType,
     limit: usize,
     meta: DiskAnnMeta,
     candidates: Vec<(FloatOrd, i64)>,
@@ -576,18 +575,11 @@ enum QueryStep {
 }
 
 impl QueryState {
-    pub(super) fn new(
-        exact_query_blob: Vec<u8>,
-        graph_query_blob: Vec<u8>,
-        query_dims: u32,
-        query_type: VectorType,
-        limit: usize,
-    ) -> Self {
+    pub(super) fn new(query_value: crate::Value, limit: usize) -> Self {
         Self {
-            exact_query_blob,
-            graph_query_blob,
-            query_dims,
-            query_type,
+            query_value,
+            exact_query_blob: Vec::new(),
+            graph_query_blob: Vec::new(),
             limit,
             meta: DiskAnnMeta::default(),
             candidates: Vec::new(),
@@ -601,7 +593,7 @@ impl QueryState {
     pub(super) fn step(
         &mut self,
         params: &DiskAnnParams,
-        column_pos_in_table: usize,
+        rerank_physical_column: Option<usize>,
         meta_cursor: &mut Box<dyn CursorTrait>,
         nodes_cursor: &mut Box<dyn CursorTrait>,
         main_cursor: &mut Box<dyn CursorTrait>,
@@ -629,15 +621,22 @@ impl QueryState {
                     if self.meta.live_count == 0 {
                         return Ok(IOResult::Done(VecDeque::new()));
                     }
+                    let query_vec = parse_vector(&self.query_value, None)?;
+                    validate_dense_vector(&query_vec, params.metric)?;
+                    let query_dims = u32::try_from(query_vec.dims).map_err(|_| {
+                        crate::LimboError::InvalidArgument(
+                            "diskann vector dimensions exceed u32::MAX".to_string(),
+                        )
+                    })?;
                     if let Some(expected_type) = self.meta.vector_type {
-                        if expected_type != self.query_type {
+                        if expected_type != query_vec.vector_type {
                             return Err(crate::LimboError::ConversionError(
                                 "Vectors must be of the same type".to_string(),
                             )
                             .into());
                         }
                     }
-                    if self.meta.dims != 0 && self.meta.dims != self.query_dims {
+                    if self.meta.dims != 0 && self.meta.dims != query_dims {
                         return Err(crate::LimboError::ConversionError(
                             "Vectors must have the same dimensions".to_string(),
                         )
@@ -645,6 +644,13 @@ impl QueryState {
                     }
                     let Some(entry_rowid) = self.meta.entry_rowid else {
                         return Ok(IOResult::Done(VecDeque::new()));
+                    };
+                    self.exact_query_blob =
+                        DiskAnnCompression::None.encode_for_graph(&query_vec)?;
+                    self.graph_query_blob = if params.compress.is_lossy() {
+                        params.compress.encode_for_graph(&query_vec)?
+                    } else {
+                        self.exact_query_blob.clone()
                     };
                     let live_count = usize::try_from(self.meta.live_count).unwrap_or(usize::MAX);
                     let tombstone_count =
@@ -752,18 +758,24 @@ impl QueryState {
                 }
                 QueryStep::RerankRead(rowid) => {
                     let rowid = *rowid;
+                    let physical_column = rerank_physical_column.ok_or_else(|| {
+                        crate::LimboError::InternalError(
+                            "diskann reranking requires a stored physical column".to_string(),
+                        )
+                    })?;
                     let record = return_if_io!(main_cursor.record());
                     if let Some(record) = record {
-                        let value = record.get_value(column_pos_in_table)?;
-                        if !matches!(value, ValueRef::Null) {
-                            let row_vec = match &value {
-                                ValueRef::Blob(blob) => vector_from_blob(blob)?,
-                                other => parse_vector(other, None)?,
-                            };
-                            validate_dense_vector(&row_vec, params.metric)?;
-                            let query_vec = vector_from_blob(&self.exact_query_blob)?;
-                            let dist = FloatOrd(params.metric.distance(&row_vec, &query_vec)?);
-                            self.reranked.push((dist, rowid));
+                        if let Some(value) = record.get_value_opt(physical_column) {
+                            if !matches!(value, ValueRef::Null) {
+                                let row_vec = match &value {
+                                    ValueRef::Blob(blob) => vector_from_blob(blob)?,
+                                    other => parse_vector(other, None)?,
+                                };
+                                validate_dense_vector(&row_vec, params.metric)?;
+                                let query_vec = vector_from_blob(&self.exact_query_blob)?;
+                                let dist = FloatOrd(params.metric.distance(&row_vec, &query_vec)?);
+                                self.reranked.push((dist, rowid));
+                            }
                         }
                     }
                     self.step = QueryStep::RerankNext;

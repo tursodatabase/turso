@@ -1,5 +1,5 @@
 @database :memory:
-@requires index_method "uses CREATE INDEX ... USING diskann"
+@requires-file index_method "uses CREATE INDEX ... USING diskann"
 
 test diskann-cosine-basic {
     CREATE TABLE docs(id INTEGER PRIMARY KEY, emb BLOB);
@@ -254,4 +254,92 @@ test diskann-rejects-non-integer-limit {
 }
 expect error {
     datatype mismatch
+}
+
+test diskann-multitable-aggregate-and-distinct {
+    CREATE TABLE items(id INTEGER PRIMARY KEY, tag INTEGER, emb BLOB);
+    CREATE INDEX items_emb ON items USING diskann (emb) WITH (metric = 'l2', max_degree = 8, search_list_size = 16);
+    INSERT INTO items VALUES
+        (1, 10, vector32('[0, 0]')),
+        (2, 10, vector32('[1, 0]')),
+        (3, 20, vector32('[2, 0]'));
+    CREATE TABLE other(k INTEGER);
+    INSERT INTO other VALUES (1), (2);
+    SELECT count(*) FROM items CROSS JOIN other ORDER BY vector_distance_l2(items.emb, vector32('[0, 0]')) LIMIT 1;
+    SELECT DISTINCT items.tag FROM items CROSS JOIN other ORDER BY vector_distance_l2(items.emb, vector32('[0, 0]')) LIMIT 2;
+}
+expect {
+    6
+    10
+    20
+}
+
+test diskann-rejects-partial-where {
+    CREATE TABLE pw(id INTEGER PRIMARY KEY, emb BLOB);
+    CREATE INDEX pwi ON pw USING diskann (emb) WHERE id = 1;
+}
+expect error {
+    diskann index does not support partial WHERE clauses
+}
+
+test diskann-compressed-rerank-after-virtual-column {
+    CREATE TABLE vg(
+        id INTEGER PRIMARY KEY,
+        v INT GENERATED ALWAYS AS (id + 1) VIRTUAL,
+        emb BLOB
+    );
+    CREATE INDEX vgi ON vg USING diskann (emb) WITH (metric = 'l2', max_degree = 8, search_list_size = 16, compress = 'f8');
+    INSERT INTO vg(id, emb) VALUES
+        (1, vector32('[1.0, 0.0, 0.0, 0.0]')),
+        (2, vector32('[1.02, 0.0, 0.0, 0.0]')),
+        (3, vector32('[0.0, 1.0, 0.0, 0.0]'));
+    SELECT id, v FROM vg ORDER BY vector_distance_l2(emb, vector32('[1.0, 0.0, 0.0, 0.0]')) LIMIT 2;
+}
+expect {
+    1|2
+    2|3
+}
+
+test diskann-rejects-compressed-on-virtual-column {
+    CREATE TABLE vgc(
+        id INTEGER PRIMARY KEY,
+        raw BLOB,
+        emb BLOB GENERATED ALWAYS AS (raw) VIRTUAL
+    );
+    CREATE INDEX vgci ON vgc USING diskann (emb) WITH (metric = 'l2', compress = 'f8');
+}
+expect error {
+    diskann index does not support expression or virtual generated columns
+}
+
+test diskann-limit-zero-skips-invalid-query-vector {
+    CREATE TABLE lz(id INTEGER PRIMARY KEY, emb BLOB);
+    CREATE INDEX lzi ON lz USING diskann (emb);
+    INSERT INTO lz VALUES (1, vector32('[1, 0]'));
+    SELECT id FROM lz ORDER BY vector_distance_cos(emb, NULL) LIMIT 0;
+    SELECT id FROM lz ORDER BY vector_distance_cos(emb, 'not-a-vector') LIMIT 0;
+    SELECT count(*) FROM lz;
+}
+expect {
+    1
+}
+
+test diskann-null-query-preserves-error-on-nonempty-table {
+    CREATE TABLE nq(id INTEGER PRIMARY KEY, emb BLOB);
+    CREATE INDEX nqi ON nq USING diskann (emb);
+    INSERT INTO nq VALUES (1, vector32('[1, 0]'));
+    SELECT id FROM nq ORDER BY vector_distance_cos(emb, NULL) LIMIT 2;
+}
+expect error {
+    Invalid vector type
+}
+
+test diskann-null-query-empty-table-returns-no-rows {
+    CREATE TABLE nqe(id INTEGER PRIMARY KEY, emb BLOB);
+    CREATE INDEX nqei ON nqe USING diskann (emb);
+    SELECT id FROM nqe ORDER BY vector_distance_cos(emb, NULL) LIMIT 2;
+    SELECT count(*) FROM nqe;
+}
+expect {
+    0
 }

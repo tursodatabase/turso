@@ -324,7 +324,11 @@ fn index_method_indexes(table: &JoinedTable, resolver: &Resolver) -> Vec<Arc<Ind
     resolver.with_schema(table.namespace.database_id, |schema| {
         schema
             .indices_including_backing(table.namespace.id, &table.table.legacy_name_ref())
-            .filter(|index| index.index_method.is_some() && !index.is_backing_btree_index())
+            .filter(|index| {
+                index.index_method.is_some()
+                    && !index.is_backing_btree_index()
+                    && index.where_clause.is_none()
+            })
             .cloned()
             .collect()
     })
@@ -590,6 +594,7 @@ fn collect_index_method_candidates(
     group_by: &Option<Box<GroupBy>>,
     limit: &Option<Box<Expr>>,
     offset: &Option<Box<Expr>>,
+    rows_pass_through: bool,
     base_table_rows: &[RowCountEstimate],
     params: &cost_params::CostModelParams,
     resolver: &Resolver,
@@ -611,7 +616,7 @@ fn collect_index_method_candidates(
             let Some(module) = &index.index_method else {
                 continue;
             };
-            if index.is_backing_btree_index() {
+            if index.is_backing_btree_index() || index.where_clause.is_some() {
                 continue;
             }
 
@@ -631,6 +636,13 @@ fn collect_index_method_candidates(
                 ) else {
                     continue;
                 };
+
+                // A pattern with LIMIT applies the LIMIT to the rows it gives out, so it serves
+                // only a query whose rows reach the LIMIT as they leave the WHERE clause, with no
+                // aggregate or DISTINCT between.
+                if pattern_match.pattern_has_limit && !rows_pass_through {
+                    continue;
+                }
 
                 // Build covered columns mapping from pattern match
                 let covered_columns = build_covered_columns_mapping(
@@ -2301,7 +2313,7 @@ fn optimize_table_access_with_custom_modules(
         let Some(module) = &index.index_method else {
             continue;
         };
-        if index.is_backing_btree_index() {
+        if index.is_backing_btree_index() || index.where_clause.is_some() {
             continue;
         }
         let definition = module.definition();
@@ -3084,6 +3096,7 @@ fn find_table_access_plan(
             group_by,
             limit,
             offset,
+            rows_pass_through,
             &base_table_rows,
             params,
             resolver,
