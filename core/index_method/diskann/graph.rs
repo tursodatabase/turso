@@ -42,8 +42,7 @@ pub(super) struct InsertState {
 
 #[derive(Debug)]
 enum InsertStep {
-    SeekMeta,
-    ReadMeta,
+    ReadMeta(MetaReadState),
     SeekExistingNode,
     ReadExistingNode,
     RunBeamSearch(Box<BeamSearchState>),
@@ -57,8 +56,7 @@ enum InsertStep {
     ReadMissingNeighbor(i64),
     SeekWriteBacklink(i64),
     InsertBacklink(i64),
-    SeekWriteMeta,
-    InsertMeta,
+    WriteMeta(MetaWriteState),
 }
 
 impl InsertState {
@@ -82,7 +80,7 @@ impl InsertState {
             backlink_node: None,
             missing_neighbors: VecDeque::new(),
             pending_record: None,
-            step: InsertStep::SeekMeta,
+            step: InsertStep::ReadMeta(MetaReadState::new()),
         }
     }
 
@@ -94,14 +92,9 @@ impl InsertState {
     ) -> IOResultOr<()> {
         loop {
             match &mut self.step {
-                InsertStep::SeekMeta => {
-                    let result = return_if_io!(meta_cursor.seek(
-                        SeekKey::TableRowId(META_ROWID),
-                        SeekOp::GE { eq_only: true },
-                    ));
-                    match result {
-                        SeekResult::Found => self.step = InsertStep::ReadMeta,
-                        SeekResult::NotFound | SeekResult::TryAdvance => {
+                InsertStep::ReadMeta(meta_read) => {
+                    match return_if_io!(meta_read.step(meta_cursor)) {
+                        None => {
                             self.meta = DiskAnnMeta {
                                 dims: self.raw_dims,
                                 vector_type: Some(self.raw_type),
@@ -109,31 +102,29 @@ impl InsertState {
                                 live_count: 0,
                                 tombstone_count: 0,
                             };
-                            self.step = InsertStep::SeekExistingNode;
+                        }
+                        Some(meta) => {
+                            self.meta = meta;
+                            if let Some(expected_type) = self.meta.vector_type {
+                                if expected_type != self.raw_type {
+                                    return Err(crate::LimboError::ConversionError(
+                                        "diskann vectors must have the same type".to_string(),
+                                    )
+                                    .into());
+                                }
+                            } else {
+                                self.meta.vector_type = Some(self.raw_type);
+                            }
+                            if self.meta.dims != 0 && self.meta.dims != self.raw_dims {
+                                return Err(crate::LimboError::ConversionError(format!(
+                                    "diskann vector dimension mismatch: expected {}, got {}",
+                                    self.meta.dims, self.raw_dims
+                                ))
+                                .into());
+                            }
+                            self.meta.dims = self.raw_dims;
                         }
                     }
-                }
-                InsertStep::ReadMeta => {
-                    let record = return_if_io!(meta_cursor.record());
-                    self.meta = DiskAnnMeta::from_record(record)?;
-                    if let Some(expected_type) = self.meta.vector_type {
-                        if expected_type != self.raw_type {
-                            return Err(crate::LimboError::ConversionError(
-                                "diskann vectors must have the same type".to_string(),
-                            )
-                            .into());
-                        }
-                    } else {
-                        self.meta.vector_type = Some(self.raw_type);
-                    }
-                    if self.meta.dims != 0 && self.meta.dims != self.raw_dims {
-                        return Err(crate::LimboError::ConversionError(format!(
-                            "diskann vector dimension mismatch: expected {}, got {}",
-                            self.meta.dims, self.raw_dims
-                        ))
-                        .into());
-                    }
-                    self.meta.dims = self.raw_dims;
                     self.step = InsertStep::SeekExistingNode;
                 }
                 InsertStep::SeekExistingNode => {
@@ -212,8 +203,8 @@ impl InsertState {
                 }
                 InsertStep::NextBacklink => {
                     if self.backlink_idx >= self.new_neighbors.len() {
-                        self.finalize_meta()?;
-                        self.step = InsertStep::SeekWriteMeta;
+                        let record = self.finalize_meta()?;
+                        self.step = InsertStep::WriteMeta(MetaWriteState::new(record));
                         continue;
                     }
                     let nb_id = self.new_neighbors[self.backlink_idx];
@@ -321,22 +312,8 @@ impl InsertState {
                     self.backlink_idx += 1;
                     self.step = InsertStep::NextBacklink;
                 }
-                InsertStep::SeekWriteMeta => {
-                    let _ = return_if_io!(meta_cursor.seek(
-                        SeekKey::TableRowId(META_ROWID),
-                        SeekOp::GE { eq_only: true },
-                    ));
-                    self.step = InsertStep::InsertMeta;
-                }
-                InsertStep::InsertMeta => {
-                    let record = self
-                        .pending_record
-                        .as_ref()
-                        .expect("pending meta record must exist");
-                    return_if_io!(
-                        meta_cursor.insert(&BTreeKey::TableRowId((META_ROWID, Some(record))))
-                    );
-                    self.pending_record = None;
+                InsertStep::WriteMeta(meta_write) => {
+                    return_if_io!(meta_write.step(meta_cursor));
                     return Ok(IOResult::Done(()));
                 }
             }
@@ -368,6 +345,7 @@ impl InsertState {
             beam_width,
             params.metric,
             true,
+            false,
         );
         self.step = InsertStep::RunBeamSearch(Box::new(beam));
         Ok(())
@@ -408,7 +386,7 @@ impl InsertState {
         Ok(())
     }
 
-    fn finalize_meta(&mut self) -> Result<()> {
+    fn finalize_meta(&mut self) -> Result<ImmutableRecord> {
         if !self.was_live {
             self.meta.live_count = self.meta.live_count.saturating_add(1);
         }
@@ -423,8 +401,7 @@ impl InsertState {
         if self.meta.entry_rowid.is_none() || entry_is_deleted {
             self.meta.entry_rowid = Some(self.rowid);
         }
-        self.pending_record = Some(self.meta.to_record()?);
-        Ok(())
+        self.meta.to_record()
     }
 }
 
@@ -435,16 +412,14 @@ pub(super) struct DeleteState {
     step: DeleteStep,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 enum DeleteStep {
     SeekNode,
     ReadNode,
     SeekWriteTombstone,
     InsertTombstone,
-    SeekMeta,
-    ReadMeta,
-    SeekWriteMeta,
-    InsertMeta,
+    ReadMeta(MetaReadState),
+    WriteMeta(MetaWriteState),
 }
 
 impl DeleteState {
@@ -462,7 +437,7 @@ impl DeleteState {
         nodes_cursor: &mut Box<dyn CursorTrait>,
     ) -> IOResultOr<()> {
         loop {
-            match self.step {
+            match &mut self.step {
                 DeleteStep::SeekNode => {
                     let result = return_if_io!(nodes_cursor.seek(
                         SeekKey::TableRowId(self.rowid),
@@ -501,44 +476,18 @@ impl DeleteState {
                         nodes_cursor.insert(&BTreeKey::TableRowId((self.rowid, Some(record))))
                     );
                     self.pending_record = None;
-                    self.step = DeleteStep::SeekMeta;
+                    self.step = DeleteStep::ReadMeta(MetaReadState::new());
                 }
-                DeleteStep::SeekMeta => {
-                    let result = return_if_io!(meta_cursor.seek(
-                        SeekKey::TableRowId(META_ROWID),
-                        SeekOp::GE { eq_only: true },
-                    ));
-                    match result {
-                        SeekResult::Found => self.step = DeleteStep::ReadMeta,
-                        SeekResult::NotFound | SeekResult::TryAdvance => {
-                            return Ok(IOResult::Done(()));
-                        }
-                    }
-                }
-                DeleteStep::ReadMeta => {
-                    let record = return_if_io!(meta_cursor.record());
-                    let mut meta = DiskAnnMeta::from_record(record)?;
+                DeleteStep::ReadMeta(meta_read) => {
+                    let Some(mut meta) = return_if_io!(meta_read.step(meta_cursor)) else {
+                        return Ok(IOResult::Done(()));
+                    };
                     meta.live_count = meta.live_count.saturating_sub(1);
                     meta.tombstone_count = meta.tombstone_count.saturating_add(1);
-                    self.pending_record = Some(meta.to_record()?);
-                    self.step = DeleteStep::SeekWriteMeta;
+                    self.step = DeleteStep::WriteMeta(MetaWriteState::new(meta.to_record()?));
                 }
-                DeleteStep::SeekWriteMeta => {
-                    let _ = return_if_io!(meta_cursor.seek(
-                        SeekKey::TableRowId(META_ROWID),
-                        SeekOp::GE { eq_only: true },
-                    ));
-                    self.step = DeleteStep::InsertMeta;
-                }
-                DeleteStep::InsertMeta => {
-                    let record = self
-                        .pending_record
-                        .as_ref()
-                        .expect("pending meta record must exist");
-                    return_if_io!(
-                        meta_cursor.insert(&BTreeKey::TableRowId((META_ROWID, Some(record))))
-                    );
-                    self.pending_record = None;
+                DeleteStep::WriteMeta(meta_write) => {
+                    return_if_io!(meta_write.step(meta_cursor));
                     return Ok(IOResult::Done(()));
                 }
             }
@@ -552,6 +501,7 @@ pub(super) struct QueryState {
     exact_query_blob: Vec<u8>,
     graph_query_blob: Vec<u8>,
     limit: usize,
+    query_first: bool,
     meta: DiskAnnMeta,
     candidates: Vec<(FloatOrd, i64)>,
     seen_candidates: HashSet<i64>,
@@ -562,8 +512,7 @@ pub(super) struct QueryState {
 
 #[derive(Debug)]
 enum QueryStep {
-    SeekMeta,
-    ReadMeta,
+    ReadMeta(MetaReadState),
     RunBeamSearch(Box<BeamSearchState>),
     FallbackRewind,
     FallbackRowid,
@@ -575,18 +524,19 @@ enum QueryStep {
 }
 
 impl QueryState {
-    pub(super) fn new(query_value: crate::Value, limit: usize) -> Self {
+    pub(super) fn new(query_value: crate::Value, limit: usize, query_first: bool) -> Self {
         Self {
             query_value,
             exact_query_blob: Vec::new(),
             graph_query_blob: Vec::new(),
             limit,
+            query_first,
             meta: DiskAnnMeta::default(),
             candidates: Vec::new(),
             seen_candidates: HashSet::default(),
             rerank_queue: VecDeque::new(),
             reranked: Vec::new(),
-            step: QueryStep::SeekMeta,
+            step: QueryStep::ReadMeta(MetaReadState::new()),
         }
     }
 
@@ -600,24 +550,14 @@ impl QueryState {
     ) -> IOResultOr<VecDeque<(i64, f64)>> {
         loop {
             match &mut self.step {
-                QueryStep::SeekMeta => {
+                QueryStep::ReadMeta(meta_read) => {
                     if self.limit == 0 {
                         return Ok(IOResult::Done(VecDeque::new()));
                     }
-                    let result = return_if_io!(meta_cursor.seek(
-                        SeekKey::TableRowId(META_ROWID),
-                        SeekOp::GE { eq_only: true },
-                    ));
-                    match result {
-                        SeekResult::Found => self.step = QueryStep::ReadMeta,
-                        SeekResult::NotFound | SeekResult::TryAdvance => {
-                            return Ok(IOResult::Done(VecDeque::new()));
-                        }
-                    }
-                }
-                QueryStep::ReadMeta => {
-                    let record = return_if_io!(meta_cursor.record());
-                    self.meta = DiskAnnMeta::from_record(record)?;
+                    let Some(meta) = return_if_io!(meta_read.step(meta_cursor)) else {
+                        return Ok(IOResult::Done(VecDeque::new()));
+                    };
+                    self.meta = meta;
                     if self.meta.live_count == 0 {
                         return Ok(IOResult::Done(VecDeque::new()));
                     }
@@ -669,6 +609,7 @@ impl QueryState {
                         ef,
                         params.metric,
                         false,
+                        self.query_first,
                     );
                     self.step = QueryStep::RunBeamSearch(Box::new(beam));
                 }
@@ -716,7 +657,12 @@ impl QueryState {
                     if !node.is_deleted {
                         let query_vec = vector_from_blob(&self.graph_query_blob)?;
                         let node_vec = vector_from_blob(&node.vector_blob)?;
-                        let dist = FloatOrd(params.metric.distance(&query_vec, &node_vec)?);
+                        let dist = FloatOrd(ordered_distance(
+                            params.metric,
+                            &query_vec,
+                            &node_vec,
+                            self.query_first,
+                        )?);
                         self.candidates.push((dist, rowid));
                         self.seen_candidates.insert(rowid);
                     }
@@ -773,7 +719,12 @@ impl QueryState {
                                 };
                                 validate_dense_vector(&row_vec, params.metric)?;
                                 let query_vec = vector_from_blob(&self.exact_query_blob)?;
-                                let dist = FloatOrd(params.metric.distance(&row_vec, &query_vec)?);
+                                let dist = FloatOrd(ordered_distance(
+                                    params.metric,
+                                    &query_vec,
+                                    &row_vec,
+                                    self.query_first,
+                                )?);
                                 self.reranked.push((dist, rowid));
                             }
                         }
@@ -822,10 +773,9 @@ pub(super) struct OptimizeState {
     step: OptimizeStep,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 enum OptimizeStep {
-    SeekMeta,
-    ReadMeta,
+    ReadMeta(MetaReadState),
     CollectRewind,
     CollectRowid,
     CollectRead(i64),
@@ -838,8 +788,7 @@ enum OptimizeStep {
     DeleteNext,
     DeleteSeek(i64),
     DeleteRow,
-    SeekWriteMeta,
-    InsertMeta,
+    WriteMeta(MetaWriteState),
 }
 
 impl OptimizeState {
@@ -852,7 +801,7 @@ impl OptimizeState {
             first_live_rowid: None,
             live_count: 0,
             pending_record: None,
-            step: OptimizeStep::SeekMeta,
+            step: OptimizeStep::ReadMeta(MetaReadState::new()),
         }
     }
 
@@ -863,22 +812,12 @@ impl OptimizeState {
         nodes_cursor: &mut Box<dyn CursorTrait>,
     ) -> IOResultOr<()> {
         loop {
-            match self.step {
-                OptimizeStep::SeekMeta => {
-                    let result = return_if_io!(meta_cursor.seek(
-                        SeekKey::TableRowId(META_ROWID),
-                        SeekOp::GE { eq_only: true },
-                    ));
-                    match result {
-                        SeekResult::Found => self.step = OptimizeStep::ReadMeta,
-                        SeekResult::NotFound | SeekResult::TryAdvance => {
-                            return Ok(IOResult::Done(()));
-                        }
-                    }
-                }
-                OptimizeStep::ReadMeta => {
-                    let record = return_if_io!(meta_cursor.record());
-                    self.meta = DiskAnnMeta::from_record(record)?;
+            match &mut self.step {
+                OptimizeStep::ReadMeta(meta_read) => {
+                    let Some(meta) = return_if_io!(meta_read.step(meta_cursor)) else {
+                        return Ok(IOResult::Done(()));
+                    };
+                    self.meta = meta;
                     if self.meta.tombstone_count == 0 {
                         return Ok(IOResult::Done(()));
                     }
@@ -887,8 +826,8 @@ impl OptimizeState {
                 OptimizeStep::CollectRewind => {
                     return_if_io!(nodes_cursor.rewind());
                     if !nodes_cursor.has_record() {
-                        self.prepare_meta_after_compact()?;
-                        self.step = OptimizeStep::SeekWriteMeta;
+                        let record = self.prepare_meta_after_compact()?;
+                        self.step = OptimizeStep::WriteMeta(MetaWriteState::new(record));
                     } else {
                         self.step = OptimizeStep::CollectRowid;
                     }
@@ -901,6 +840,7 @@ impl OptimizeState {
                     self.step = OptimizeStep::CollectRead(rowid);
                 }
                 OptimizeStep::CollectRead(rowid) => {
+                    let rowid = *rowid;
                     let record = return_if_io!(nodes_cursor.record());
                     let node = DiskAnnNode::from_record(record)?;
                     if node.is_deleted {
@@ -918,8 +858,8 @@ impl OptimizeState {
                     return_if_io!(nodes_cursor.next());
                     if !nodes_cursor.has_record() {
                         if self.tombstones.is_empty() {
-                            self.prepare_meta_after_compact()?;
-                            self.step = OptimizeStep::SeekWriteMeta;
+                            let record = self.prepare_meta_after_compact()?;
+                            self.step = OptimizeStep::WriteMeta(MetaWriteState::new(record));
                         } else {
                             self.delete_queue = self.tombstones.keys().copied().collect();
                             self.step = OptimizeStep::RepairNext;
@@ -933,6 +873,7 @@ impl OptimizeState {
                     None => self.step = OptimizeStep::DeleteNext,
                 },
                 OptimizeStep::RepairSeek(rowid) => {
+                    let rowid = *rowid;
                     let result =
                         return_if_io!(nodes_cursor
                             .seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true }));
@@ -942,6 +883,7 @@ impl OptimizeState {
                     };
                 }
                 OptimizeStep::RepairRead(rowid) => {
+                    let rowid = *rowid;
                     let record = return_if_io!(nodes_cursor.record());
                     let mut node = DiskAnnNode::from_record(record)?;
                     if node.is_deleted
@@ -963,12 +905,14 @@ impl OptimizeState {
                     self.step = OptimizeStep::RepairWriteSeek(rowid);
                 }
                 OptimizeStep::RepairWriteSeek(rowid) => {
+                    let rowid = *rowid;
                     let _ =
                         return_if_io!(nodes_cursor
                             .seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true }));
                     self.step = OptimizeStep::RepairWriteInsert(rowid);
                 }
                 OptimizeStep::RepairWriteInsert(rowid) => {
+                    let rowid = *rowid;
                     let record = self
                         .pending_record
                         .as_ref()
@@ -980,11 +924,12 @@ impl OptimizeState {
                 OptimizeStep::DeleteNext => match self.delete_queue.pop_front() {
                     Some(rowid) => self.step = OptimizeStep::DeleteSeek(rowid),
                     None => {
-                        self.prepare_meta_after_compact()?;
-                        self.step = OptimizeStep::SeekWriteMeta;
+                        let record = self.prepare_meta_after_compact()?;
+                        self.step = OptimizeStep::WriteMeta(MetaWriteState::new(record));
                     }
                 },
                 OptimizeStep::DeleteSeek(rowid) => {
+                    let rowid = *rowid;
                     let result =
                         return_if_io!(nodes_cursor
                             .seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true }));
@@ -997,29 +942,15 @@ impl OptimizeState {
                     return_if_io!(nodes_cursor.delete());
                     self.step = OptimizeStep::DeleteNext;
                 }
-                OptimizeStep::SeekWriteMeta => {
-                    let _ = return_if_io!(meta_cursor.seek(
-                        SeekKey::TableRowId(META_ROWID),
-                        SeekOp::GE { eq_only: true },
-                    ));
-                    self.step = OptimizeStep::InsertMeta;
-                }
-                OptimizeStep::InsertMeta => {
-                    let record = self
-                        .pending_record
-                        .as_ref()
-                        .expect("pending compacted meta record must exist");
-                    return_if_io!(
-                        meta_cursor.insert(&BTreeKey::TableRowId((META_ROWID, Some(record))))
-                    );
-                    self.pending_record = None;
+                OptimizeStep::WriteMeta(meta_write) => {
+                    return_if_io!(meta_write.step(meta_cursor));
                     return Ok(IOResult::Done(()));
                 }
             }
         }
     }
 
-    fn prepare_meta_after_compact(&mut self) -> Result<()> {
+    fn prepare_meta_after_compact(&mut self) -> Result<ImmutableRecord> {
         self.meta.live_count = self.live_count;
         self.meta.tombstone_count = 0;
         if self
@@ -1030,8 +961,7 @@ impl OptimizeState {
         {
             self.meta.entry_rowid = self.first_live_rowid;
         }
-        self.pending_record = Some(self.meta.to_record()?);
-        Ok(())
+        self.meta.to_record()
     }
 }
 
@@ -1041,6 +971,7 @@ struct BeamSearchState {
     beam_width: usize,
     metric: DiskAnnMetric,
     collect_cache: bool,
+    query_first: bool,
     candidates: BinaryHeap<Reverse<(FloatOrd, i64)>>,
     best: Vec<(FloatOrd, i64)>,
     live_results: Vec<(FloatOrd, i64)>,
@@ -1065,6 +996,7 @@ impl BeamSearchState {
         beam_width: usize,
         metric: DiskAnnMetric,
         collect_cache: bool,
+        query_first: bool,
     ) -> Self {
         let mut visited = HashSet::default();
         visited.insert(entry_rowid);
@@ -1075,6 +1007,7 @@ impl BeamSearchState {
             beam_width: beam_width.max(1),
             metric,
             collect_cache,
+            query_first,
             candidates: BinaryHeap::new(),
             best: Vec::new(),
             live_results: Vec::new(),
@@ -1129,7 +1062,12 @@ impl BeamSearchState {
                     let node = DiskAnnNode::from_record(record)?;
                     let query_vec = vector_from_blob(&self.query_blob)?;
                     let node_vec = vector_from_blob(&node.vector_blob)?;
-                    let dist = FloatOrd(self.metric.distance(&query_vec, &node_vec)?);
+                    let dist = FloatOrd(ordered_distance(
+                        self.metric,
+                        &query_vec,
+                        &node_vec,
+                        self.query_first,
+                    )?);
 
                     self.candidates.push(Reverse((dist, rowid)));
                     insert_sorted_capped(&mut self.best, (dist, rowid), self.beam_width);
@@ -1145,6 +1083,84 @@ impl BeamSearchState {
                 }
             }
         }
+    }
+}
+
+#[derive(Debug)]
+struct MetaReadState {
+    read: bool,
+}
+
+impl MetaReadState {
+    fn new() -> Self {
+        Self { read: false }
+    }
+
+    fn step(&mut self, meta_cursor: &mut Box<dyn CursorTrait>) -> IOResultOr<Option<DiskAnnMeta>> {
+        loop {
+            if !self.read {
+                let result = return_if_io!(meta_cursor.seek(
+                    SeekKey::TableRowId(META_ROWID),
+                    SeekOp::GE { eq_only: true },
+                ));
+                match result {
+                    SeekResult::Found => self.read = true,
+                    SeekResult::NotFound | SeekResult::TryAdvance => {
+                        return Ok(IOResult::Done(None))
+                    }
+                }
+            } else {
+                let record = return_if_io!(meta_cursor.record());
+                return Ok(IOResult::Done(Some(DiskAnnMeta::from_record(record)?)));
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct MetaWriteState {
+    record: ImmutableRecord,
+    seeked: bool,
+}
+
+impl MetaWriteState {
+    fn new(record: ImmutableRecord) -> Self {
+        Self {
+            record,
+            seeked: false,
+        }
+    }
+
+    fn step(&mut self, meta_cursor: &mut Box<dyn CursorTrait>) -> IOResultOr<()> {
+        loop {
+            if !self.seeked {
+                let _ = return_if_io!(meta_cursor.seek(
+                    SeekKey::TableRowId(META_ROWID),
+                    SeekOp::GE { eq_only: true },
+                ));
+                self.seeked = true;
+            } else {
+                return_if_io!(
+                    meta_cursor.insert(&BTreeKey::TableRowId((META_ROWID, Some(&self.record),)))
+                );
+                return Ok(IOResult::Done(()));
+            }
+        }
+    }
+}
+
+/// Evaluates `metric` in the exact operand order written in SQL so floating-point
+/// rounding matches a direct `vector_distance_*(...)` call bit-for-bit.
+fn ordered_distance(
+    metric: DiskAnnMetric,
+    query: &Vector<'_>,
+    stored: &Vector<'_>,
+    query_first: bool,
+) -> Result<f64> {
+    if query_first {
+        metric.distance(query, stored)
+    } else {
+        metric.distance(stored, query)
     }
 }
 

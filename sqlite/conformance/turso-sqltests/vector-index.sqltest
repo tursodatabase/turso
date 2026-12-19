@@ -279,7 +279,7 @@ test diskann-rejects-partial-where {
     CREATE INDEX pwi ON pw USING diskann (emb) WHERE id = 1;
 }
 expect error {
-    diskann index does not support partial WHERE clauses
+    custom index module do not support partial indices
 }
 
 test diskann-compressed-rerank-after-virtual-column {
@@ -342,4 +342,36 @@ test diskann-null-query-empty-table-returns-no-rows {
 }
 expect {
     0
+}
+
+test diskann-cosine-distance-exact-operand-order {
+    CREATE TABLE d(id INTEGER PRIMARY KEY, emb BLOB);
+    INSERT INTO d VALUES (1, vector32('[5, 1]'));
+    CREATE INDEX di_none ON d USING diskann (emb);
+    SELECT
+        (SELECT vector_distance_cos(emb, vector32('[4, 1]')) AS x FROM d ORDER BY x LIMIT 1)
+            = (SELECT vector_distance_cos(emb, vector32('[4, 1]')) FROM d NOT INDEXED),
+        (SELECT vector_distance_cos(vector32('[4, 1]'), emb) AS x FROM d ORDER BY x LIMIT 1)
+            = (SELECT vector_distance_cos(vector32('[4, 1]'), emb) FROM d NOT INDEXED);
+    DROP INDEX di_none;
+    CREATE INDEX di_f8 ON d USING diskann (emb) WITH (compress = 'f8');
+    SELECT
+        (SELECT vector_distance_cos(emb, vector32('[4, 1]')) AS x FROM d ORDER BY x LIMIT 1)
+            = (SELECT vector_distance_cos(emb, vector32('[4, 1]')) FROM d NOT INDEXED),
+        (SELECT vector_distance_cos(vector32('[4, 1]'), emb) AS x FROM d ORDER BY x LIMIT 1)
+            = (SELECT vector_distance_cos(vector32('[4, 1]'), emb) FROM d NOT INDEXED);
+}
+expect {
+    1|1
+    1|1
+}
+
+test diskann-invalid-float-limit-mismatch {
+    CREATE TABLE dl(id INTEGER PRIMARY KEY, emb BLOB);
+    INSERT INTO dl VALUES (1, vector32('[1, 0]'));
+    CREATE INDEX dli ON dl USING diskann (emb) WITH (metric = 'l2');
+    SELECT id FROM dl ORDER BY vector_distance_l2(emb, vector32('[0, 0]')) LIMIT 1e30;
+}
+expect error {
+    datatype mismatch
 }

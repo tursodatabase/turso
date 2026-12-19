@@ -299,9 +299,6 @@ pub(super) fn translate_create_index(
             crate::bail_parse_error!("Error: unknown module name '{}'", using);
         }
         if let Some(index_module) = index_module {
-            if using == crate::index_method::DISKANN_INDEX_METHOD_NAME && where_clause.is_some() {
-                crate::bail_parse_error!("diskann index does not support partial WHERE clauses");
-            }
             let parameters = resolve_index_method_parameters(with_clause)?;
             index_method = Some(index_module.attach(
                 connection.dialect().as_ref(),

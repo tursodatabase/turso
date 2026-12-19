@@ -324,11 +324,7 @@ fn index_method_indexes(table: &JoinedTable, resolver: &Resolver) -> Vec<Arc<Ind
     resolver.with_schema(table.namespace.database_id, |schema| {
         schema
             .indices_including_backing(table.namespace.id, &table.table.legacy_name_ref())
-            .filter(|index| {
-                index.index_method.is_some()
-                    && !index.is_backing_btree_index()
-                    && index.where_clause.is_none()
-            })
+            .filter(|index| index.index_method.is_some() && !index.is_backing_btree_index())
             .cloned()
             .collect()
     })
@@ -616,7 +612,7 @@ fn collect_index_method_candidates(
             let Some(module) = &index.index_method else {
                 continue;
             };
-            if index.is_backing_btree_index() || index.where_clause.is_some() {
+            if index.is_backing_btree_index() {
                 continue;
             }
 
@@ -2313,7 +2309,7 @@ fn optimize_table_access_with_custom_modules(
         let Some(module) = &index.index_method else {
             continue;
         };
-        if index.is_backing_btree_index() || index.where_clause.is_some() {
+        if index.is_backing_btree_index() {
             continue;
         }
         let definition = module.definition();

@@ -32,7 +32,7 @@ pub use backing_store::{
 };
 
 pub(crate) const BACKING_BTREE_INDEX_METHOD_NAME: &str = "backing_btree";
-pub(crate) const DISKANN_INDEX_METHOD_NAME: &str = diskann::DISKANN_INDEX_METHOD_NAME;
+pub(crate) const DISKANN_INDEX_METHOD_NAME: &str = "diskann";
 pub(crate) const TOY_VECTOR_SPARSE_IVF_INDEX_METHOD_NAME: &str = "toy_vector_sparse_ivf";
 
 /// Default for `PRAGMA fts_merge_threshold`: the number of visible FTS

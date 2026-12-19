@@ -9,13 +9,13 @@ use crate::{
         parse_patterns, BackingSchema, BackingStoreOp, IndexMethod, IndexMethodAttachment,
         IndexMethodConfiguration, IndexMethodContext, IndexMethodCostContext,
         IndexMethodCostEstimate, IndexMethodCursor, IndexMethodDefinition, IndexMethodMvccSupport,
+        DISKANN_INDEX_METHOD_NAME,
     },
     namespace::NamespaceId,
-    numeric::Numeric,
     storage::btree::CursorTrait,
     sync::Arc,
     types::{IOResult, IOResultOr, ValueType},
-    util::{cast_real_to_integer, checked_cast_text_to_numeric, quote_identifier},
+    util::{quote_identifier, value_to_integer},
     vdbe::Register,
     vector::parse_vector,
     LimboError, Result, Value,
@@ -23,9 +23,6 @@ use crate::{
 
 use codec::{backing_schema, validate_dense_vector, DiskAnnMetric, DiskAnnParams};
 use graph::{DeleteState, InsertState, OptimizeState, QueryState};
-
-/// Name identifier for the DiskANN vector index method (`CREATE INDEX ... USING diskann`).
-pub(super) const DISKANN_INDEX_METHOD_NAME: &str = "diskann";
 
 /// Persistent Vamana/DiskANN approximate nearest neighbor index method for dense vectors.
 ///
@@ -187,18 +184,8 @@ impl IndexMethodCursor for DiskAnnIndexCursor {
     }
 
     fn insert(&mut self, values: &[Register]) -> IOResultOr<()> {
-        let Some(meta_cursor) = &mut self.meta_cursor else {
-            return Err(LimboError::InternalError(
-                "diskann meta cursor must be opened".to_string(),
-            )
-            .into());
-        };
-        let Some(nodes_cursor) = &mut self.nodes_cursor else {
-            return Err(LimboError::InternalError(
-                "diskann nodes cursor must be opened".to_string(),
-            )
-            .into());
-        };
+        let meta_cursor = require_cursor(&mut self.meta_cursor, "meta")?;
+        let nodes_cursor = require_cursor(&mut self.nodes_cursor, "nodes")?;
         if self.insert_state.is_none() {
             if values.len() < 2 {
                 return Err(LimboError::InternalError(
@@ -243,18 +230,8 @@ impl IndexMethodCursor for DiskAnnIndexCursor {
     }
 
     fn delete(&mut self, values: &[Register]) -> IOResultOr<()> {
-        let Some(meta_cursor) = &mut self.meta_cursor else {
-            return Err(LimboError::InternalError(
-                "diskann meta cursor must be opened".to_string(),
-            )
-            .into());
-        };
-        let Some(nodes_cursor) = &mut self.nodes_cursor else {
-            return Err(LimboError::InternalError(
-                "diskann nodes cursor must be opened".to_string(),
-            )
-            .into());
-        };
+        let meta_cursor = require_cursor(&mut self.meta_cursor, "meta")?;
+        let nodes_cursor = require_cursor(&mut self.nodes_cursor, "nodes")?;
         if self.delete_state.is_none() {
             if values.len() < 2 {
                 return Err(LimboError::InternalError(
@@ -287,24 +264,9 @@ impl IndexMethodCursor for DiskAnnIndexCursor {
     }
 
     fn query_start(&mut self, values: &[Register]) -> IOResultOr<bool> {
-        let Some(meta_cursor) = &mut self.meta_cursor else {
-            return Err(LimboError::InternalError(
-                "diskann meta cursor must be opened".to_string(),
-            )
-            .into());
-        };
-        let Some(nodes_cursor) = &mut self.nodes_cursor else {
-            return Err(LimboError::InternalError(
-                "diskann nodes cursor must be opened".to_string(),
-            )
-            .into());
-        };
-        let Some(main_cursor) = &mut self.main_btree else {
-            return Err(LimboError::InternalError(
-                "diskann main table cursor must be opened".to_string(),
-            )
-            .into());
-        };
+        let meta_cursor = require_cursor(&mut self.meta_cursor, "meta")?;
+        let nodes_cursor = require_cursor(&mut self.nodes_cursor, "nodes")?;
+        let main_cursor = require_cursor(&mut self.main_btree, "main table")?;
         if self.search_state.is_none() {
             if values.len() < 3 {
                 return Err(LimboError::InternalError(
@@ -312,7 +274,8 @@ impl IndexMethodCursor for DiskAnnIndexCursor {
                 )
                 .into());
             }
-            let raw_limit = parse_limit_param(values[2].get_value())?;
+            let raw_limit =
+                value_to_integer(values[2].get_value()).ok_or(LimboError::DatatypeMismatch)?;
             if raw_limit == 0 {
                 self.search_result.clear();
                 return Ok(IOResult::Done(false));
@@ -322,7 +285,12 @@ impl IndexMethodCursor for DiskAnnIndexCursor {
             } else {
                 usize::try_from(raw_limit).unwrap_or(usize::MAX)
             };
-            self.search_state = Some(QueryState::new(values[1].get_value().clone(), limit));
+            let query_first = values[0].get_value().as_int() == Some(1);
+            self.search_state = Some(QueryState::new(
+                values[1].get_value().clone(),
+                limit,
+                query_first,
+            ));
         }
         let state = self.search_state.as_mut().expect("initialized above");
         match state.step(
@@ -387,18 +355,8 @@ impl IndexMethodCursor for DiskAnnIndexCursor {
         if self.meta_cursor.is_none() || self.nodes_cursor.is_none() {
             self.open_store_cursors(context)?;
         }
-        let Some(meta_cursor) = &mut self.meta_cursor else {
-            return Err(LimboError::InternalError(
-                "diskann meta cursor must be opened".to_string(),
-            )
-            .into());
-        };
-        let Some(nodes_cursor) = &mut self.nodes_cursor else {
-            return Err(LimboError::InternalError(
-                "diskann nodes cursor must be opened".to_string(),
-            )
-            .into());
-        };
+        let meta_cursor = require_cursor(&mut self.meta_cursor, "meta")?;
+        let nodes_cursor = require_cursor(&mut self.nodes_cursor, "nodes")?;
         if self.optimize_state.is_none() {
             self.optimize_state = Some(OptimizeState::new());
         }
@@ -550,19 +508,13 @@ fn build_patterns(
     parse_patterns(dialect, &[&pattern_col_first, &pattern_arg_first])
 }
 
-/// Coerces a captured `LIMIT` expression value to `i64` using SQLite's `MustBeInt` rules.
-fn parse_limit_param(value: &Value) -> Result<i64> {
-    let converted = match value {
-        Value::Numeric(Numeric::Integer(n)) => Some(*n),
-        Value::Numeric(Numeric::Float(f)) => cast_real_to_integer(f64::from(*f)).ok(),
-        Value::Text(text) => match checked_cast_text_to_numeric(text.as_str(), true) {
-            Ok(Value::Numeric(Numeric::Integer(n))) => Some(n),
-            Ok(Value::Numeric(Numeric::Float(f))) => cast_real_to_integer(f64::from(f)).ok(),
-            _ => None,
-        },
-        _ => None,
-    };
-    converted.ok_or_else(|| LimboError::InvalidArgument("datatype mismatch".to_string()))
+fn require_cursor<'a>(
+    cursor: &'a mut Option<Box<dyn CursorTrait>>,
+    name: &str,
+) -> Result<&'a mut Box<dyn CursorTrait>> {
+    cursor
+        .as_mut()
+        .ok_or_else(|| LimboError::InternalError(format!("diskann {name} cursor must be opened")))
 }
 
 fn constant_integer_expr(expr: &ast::Expr) -> Option<i64> {

@@ -395,6 +395,36 @@ fn diskann_optimize_bridges_multi_hop_tombstones_and_recovers_from_query_error()
     );
 }
 
+#[turso_macros::test]
+fn diskann_invalid_limit_returns_datatype_mismatch(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE d (id INTEGER PRIMARY KEY, emb BLOB)")
+        .unwrap();
+    conn.execute("INSERT INTO d VALUES (1, vector32('[1, 0]'))")
+        .unwrap();
+    conn.execute("CREATE INDEX di ON d USING diskann (emb) WITH (metric = 'l2')")
+        .unwrap();
+
+    for limit in ["1e30", "'abc'", "2.5", "NULL"] {
+        let sql = format!(
+            "SELECT id FROM d ORDER BY vector_distance_l2(emb, vector32('[0, 0]')) LIMIT {limit}"
+        );
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let err = loop {
+            match stmt.step() {
+                Ok(StepResult::IO) | Ok(StepResult::Sleep { .. }) => db.io.step().unwrap(),
+                Ok(StepResult::Yield) => {}
+                Ok(other) => panic!("expected DatatypeMismatch for LIMIT {limit}, got {other:?}"),
+                Err(err) => break err,
+            }
+        };
+        assert!(
+            matches!(err, turso_core::LimboError::DatatypeMismatch),
+            "expected DatatypeMismatch for LIMIT {limit}, got {err:?}"
+        );
+    }
+}
+
 #[derive(Debug)]
 struct AlwaysYieldOnPoints {
     points: [YieldPoint; 2],

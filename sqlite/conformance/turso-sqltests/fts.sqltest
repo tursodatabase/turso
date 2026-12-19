@@ -1262,3 +1262,19 @@ test fts-drop-table-with-self-referencing-set-null-on-indexed-column {
 expect {
     0
 }
+
+# GIVEN an FTS-indexed table cross-joined with another table
+# WHEN an aggregate query uses an FTS pattern with LIMIT
+# THEN the FTS LIMIT pattern does not truncate rows before aggregation
+@backend cli
+test fts-multitable-aggregate-with-limit {
+    CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT);
+    CREATE INDEX docs_fts ON docs USING fts (body);
+    INSERT INTO docs VALUES (1, 'apple pie'), (2, 'apple tart'), (3, 'apple cake');
+    CREATE TABLE other(k INTEGER);
+    INSERT INTO other VALUES (1), (2);
+    SELECT count(*) FROM docs CROSS JOIN other WHERE fts_match(docs.body, 'apple') ORDER BY fts_score(docs.body, 'apple') DESC LIMIT 1;
+}
+expect {
+    6
+}
