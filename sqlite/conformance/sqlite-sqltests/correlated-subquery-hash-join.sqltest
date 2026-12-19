@@ -489,3 +489,152 @@ expect {
     1
     1
 }
+
+# The seek needs the result for the current row of l, even with no IN list.
+@setup seek
+test correlated-seek-prefix {
+    SELECT count(*) FROM l JOIN r ON r.rowid = l.rowid JOIN q ON r.b = q.f
+    WHERE r.a = (SELECT l.x) AND r.b = 1;
+}
+expect {
+    1
+}
+
+@setup seek
+@var op { = /*eq*/ | IS | > /*gt*/ | >= /*ge*/ | < /*lt*/ | <= /*le*/ }
+@var value { l.x | l.x - 1 /*lower*/ | l.x + 1 /*higher*/ | CAST(l.x AS TEXT) | NULLIF(l.x, 1) }
+matrix correlated-seek-bound {
+    SELECT count(*) FROM l CROSS JOIN r JOIN q ON r.b = q.f
+    WHERE l.rowid = 1 AND r.a = 1 AND r.b $op (SELECT $value);
+}
+
+@setup seek
+test correlated-seek-null-rows {
+    DROP INDEX r_ab;
+    CREATE INDEX r_ba ON r(b, a);
+    INSERT INTO l VALUES (NULL), (2);
+    INSERT INTO r VALUES (NULL, 1), (2, 1);
+    SELECT count(*), sum(r.rowid) FROM l CROSS JOIN r JOIN q ON r.b = q.f
+    WHERE r.b = 1 AND r.a IS (SELECT l.x);
+}
+expect {
+    3|6
+}
+
+@setup seek
+test correlated-rowid-seek {
+    SELECT count(*) FROM l CROSS JOIN r JOIN q ON r.b = q.f
+    WHERE l.rowid = 1 AND r.rowid BETWEEN (SELECT l.x) AND 3;
+    SELECT count(*) FROM l CROSS JOIN r ON r.a = l.x JOIN q ON r.b = q.f
+    WHERE r.rowid IN ((SELECT l.x), 3);
+}
+expect {
+    1
+    1
+}
+
+@setup seek
+test correlated-automatic-index {
+    DROP INDEX r_ab;
+    INSERT INTO l VALUES (2);
+    INSERT INTO r VALUES (2, 2);
+    INSERT INTO q VALUES (2);
+    ANALYZE;
+    SELECT count(*) FROM l CROSS JOIN r JOIN q ON r.b = q.f
+    WHERE r.a = (SELECT l.x);
+}
+expect {
+    2
+}
+
+@setup seek
+test correlated-seek-materialized-subquery {
+    INSERT INTO l VALUES (2);
+    INSERT INTO r VALUES (2, 2);
+    INSERT INTO q VALUES (2);
+    CREATE TABLE z(k INTEGER);
+    INSERT INTO z VALUES (1), (2);
+    ANALYZE;
+    SELECT count(*) FROM l CROSS JOIN (SELECT a, b FROM r LIMIT 500) s
+    CROSS JOIN z ON z.rowid = s.b JOIN q ON q.f = z.k
+    WHERE s.a = (SELECT l.x);
+}
+expect {
+    2
+}
+
+@setup seek
+test correlated-seek-before-build-table {
+    CREATE TABLE s(e INTEGER);
+    INSERT INTO s VALUES (1);
+    SELECT count(*) FROM l CROSS JOIN r ON r.rowid = l.rowid
+    CROSS JOIN s ON r.rowid = s.rowid JOIN q ON s.e = q.f
+    WHERE r.a = (SELECT l.x) AND r.b = 1;
+}
+expect {
+    1
+}
+
+@setup seek
+test correlated-multi-index-or {
+    CREATE INDEX r_b ON r(b);
+    SELECT count(*) FROM l CROSS JOIN r ON r.a = l.x JOIN q ON q.f = r.b
+    WHERE r.a IN ((SELECT l.x), 5) OR r.b IN (4, 5);
+}
+expect {
+    1
+}
+
+# This OR has more terms in one branch than the query has top-level terms.
+@setup seek
+test materialized-build-after-compound-or {
+    ALTER TABLE r ADD COLUMN c INTEGER DEFAULT 1;
+    ALTER TABLE r ADD COLUMN d INTEGER DEFAULT 1;
+    DROP INDEX r_ab;
+    CREATE INDEX r_abc ON r(a, b, c);
+    CREATE INDEX r_d ON r(d);
+    SELECT count(*) FROM r CROSS JOIN l ON l.rowid = r.b JOIN q ON l.x = q.f
+    WHERE (r.a = 1 AND r.b = 1 AND r.c = 1 AND r.d >= 1) OR r.d = 4;
+}
+expect {
+    1
+}
+
+@setup seek
+@skip-if sqlite "test_nondet_counter is a Turso test helper"
+test volatile-seek-bound {
+    SELECT count(*) FROM r JOIN q ON r.b = q.f
+    WHERE r.a = 1 AND r.b >= test_nondet_counter() + 1;
+    SELECT test_nondet_counter();
+}
+expect {
+    1
+    1
+}
+
+# The index only supplies a. The hash build must not repeat the filter on b.
+@setup seek
+@skip-if sqlite "test_nondet_counter is a Turso test helper"
+test volatile-filter-after-seek {
+    DROP INDEX r_ab;
+    CREATE INDEX r_a ON r(a);
+    SELECT count(*) FROM r JOIN q ON r.b = q.f
+    WHERE r.a = 1 AND r.b >= test_nondet_counter() + 1;
+    SELECT test_nondet_counter();
+}
+expect {
+    1
+    1
+}
+
+# Only l.x depends on the outer row. The subquery can run before the seek.
+@setup seek
+@skip-if sqlite "SQLite does not use hash joins"
+test uncorrelated-seek-keeps-hash-join {
+    EXPLAIN QUERY PLAN
+    SELECT count(*) FROM l JOIN r ON r.rowid = l.rowid JOIN q ON r.b = q.f
+    WHERE r.a = l.x + (SELECT 0) AND r.b = 1;
+}
+expect pattern {
+    (?s)MATERIALIZE hash build input for r.*HASH JOIN q
+}

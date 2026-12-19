@@ -376,6 +376,8 @@ SELECT * FROM products
 WHERE price > (SELECT AVG(price) FROM products);
 ```
 
+A correlated subquery reads values from the current row of the outer query. In `r.a = (SELECT l.x)`, an index lookup on `r.a` uses the value of `l.x` for that row.
+
 The build and probe of a hash join use the same result for an uncorrelated scalar subquery.
 
 The `ORDER BY` of a subquery cannot name a column of an outer query, as in SQLite. It can name a result column of the subquery, and that result column can read an outer column:
