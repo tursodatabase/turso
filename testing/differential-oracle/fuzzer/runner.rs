@@ -57,8 +57,9 @@ fn state_ddl_query(db: &str, kind: &str) -> String {
 }
 
 /// Rewrite a stored CREATE statement so it recreates the object in the same
-/// database it came from: temp tables and triggers get the TEMP keyword, temp
-/// indexes and aux objects get a `temp.` or `aux.` prefix on the object name.
+/// database it came from: temp tables, views and triggers get the TEMP
+/// keyword, temp indexes and aux objects get a `temp.` or `aux.` prefix on
+/// the object name.
 /// Generated names are simple unquoted identifiers, so a single textual
 /// replacement is enough.
 fn rewrite_state_ddl(db: &str, name: &str, sql: &str, keyword: &str) -> String {
@@ -126,7 +127,18 @@ fn build_state_dump(
         out.push_str("PRAGMA foreign_keys=ON;\n");
     }
 
-    // Indexes and triggers last, so inserting the data above did not fire them.
+    // Views after the tables they read, in the order of creation, so that a
+    // view that reads another view comes after it.
+    out.push_str("\n-- views\n");
+    for db in ["main", "temp", "aux"] {
+        for row in query(&state_ddl_query(db, "view")) {
+            out.push_str(&rewrite_state_ddl(db, &row[0], &row[1], "VIEW"));
+            out.push_str(";\n");
+        }
+    }
+
+    // Indexes and triggers last, so inserting the data above did not fire
+    // them. An INSTEAD OF trigger comes after the view it is on.
     out.push_str("\n-- indexes and triggers\n");
     for db in ["main", "temp", "aux"] {
         for (kind, keyword) in [("index", "INDEX"), ("trigger", "TRIGGER")] {
@@ -135,6 +147,16 @@ fn build_state_dump(
                 out.push_str(";\n");
             }
         }
+    }
+
+    // The connection setting that decides whether triggers fire
+    // recursively, as the engine has it when the statement fails.
+    if query("PRAGMA recursive_triggers")
+        .first()
+        .and_then(|row| row.first())
+        .is_some_and(|value| value == "1")
+    {
+        out.push_str("PRAGMA recursive_triggers=ON;\n");
     }
 
     out.push_str("\n-- FAILING STATEMENT:\n-- ");
@@ -227,7 +249,7 @@ impl Default for SimConfig {
 pub struct SimStats {
     /// Number of statements executed.
     pub statements_executed: usize,
-    /// Number of statements skipped because EXPLAIN failed in at least one engine.
+    /// Number of statements skipped because they failed to prepare in at least one engine.
     pub(crate) statements_skipped: usize,
     /// Number of oracle warnings (e.g., LIMIT without ORDER BY mismatches).
     pub warnings: usize,
@@ -474,10 +496,12 @@ impl Fuzzer {
         HiddenRowids::for_run(self.config.mvcc, &self.config.avoided_gaps)
     }
 
-    /// Whether schema introspection reads table keys: only foreign key mode
-    /// uses them.
+    /// Whether schema introspection reads table keys: foreign key mode uses
+    /// them, and so does a profile that creates views: the bodies of view
+    /// triggers leave the unique keys of a table as they are when the order
+    /// of the rows that fire them is not fixed.
     fn schema_keys(&self) -> Keys {
-        if self.config.foreign_keys {
+        if self.config.foreign_keys || self.config.weight_profile.stmt_weights().creates_views() {
             Keys::Read
         } else {
             Keys::Skip
@@ -663,6 +687,7 @@ impl Fuzzer {
             unordered_limit_reason: None,
             check_unnesting_invariant: false,
             written_table: None,
+            prepare_agreement: false,
         };
         match check_differential(
             &self.turso_conn,
@@ -747,7 +772,7 @@ impl Fuzzer {
             executed_sql.push(FOREIGN_KEYS_ON.to_string());
             stats.fk_coverage = Some(FkCoverage::new(sql_gen::Dialect::Sqlite));
         }
-        let mut schema = self.introspect_and_verify_schemas()?;
+        let mut schema = self.introspect_and_verify_schemas(stats)?;
         let mut ivm_state = self.config.ivm.then(IvmState::new);
 
         // Bootstrap the collation/mixed-type probe table on both engines, up
@@ -766,7 +791,7 @@ impl Fuzzer {
                     executed_sql,
                 )?;
             }
-            schema = self.introspect_and_verify_schemas()?;
+            schema = self.introspect_and_verify_schemas(stats)?;
             for sql in &insert_sql {
                 self.run_ivm_statement(
                     ivm,
@@ -1045,9 +1070,10 @@ impl Fuzzer {
             if unchecked_write && self.turso_conn.get_auto_commit() {
                 unchecked_write = false;
                 self.run_integrity_check(stats, executed_sql, &format!("statement {i}"))?;
+                self.run_index_check(&schema, stats, executed_sql, &format!("statement {i}"))?;
             }
             if stmt.is_ddl || rollback_ended_transaction {
-                schema = match self.introspect_and_verify_schemas() {
+                schema = match self.introspect_and_verify_schemas(stats) {
                     Ok(schema) => schema,
                     Err(e) => {
                         let reason = format!(
@@ -1072,6 +1098,7 @@ impl Fuzzer {
         }
 
         self.run_integrity_check(stats, executed_sql, "the last statement")?;
+        self.run_index_check(&schema, stats, executed_sql, "the last statement")?;
 
         *coverage_out = generator.take_coverage();
 
@@ -1133,9 +1160,34 @@ impl Fuzzer {
         Ok(())
     }
 
-    /// Introspect schemas from both databases and verify they match.
-    fn introspect_and_verify_schemas(&self) -> Result<sql_gen::Schema> {
-        let (turso_schema, sqlite_schema) = (
+    /// Fail when an index of Turso does not match its table (see
+    /// `index_mismatch`). Unlike `PRAGMA integrity_check`, this check also
+    /// runs in MVCC mode. `after` names the statement the check follows,
+    /// for the failure message.
+    fn run_index_check(
+        &self,
+        schema: &sql_gen::Schema,
+        stats: &mut SimStats,
+        executed_sql: &mut Vec<String>,
+        after: &str,
+    ) -> Result<()> {
+        if !self.config.integrity_check {
+            return Ok(());
+        }
+        let Some(mismatch) = index_mismatch(&self.turso_conn, schema) else {
+            return Ok(());
+        };
+        let e = anyhow::anyhow!("{mismatch}").context(format!("index check after {after}"));
+        stats.oracle_failures += 1;
+        executed_sql.push(format!("-- FAILED: index check after {after} ({e:#})"));
+        tracing::error!("{e:#}");
+        Err(e)
+    }
+
+    /// Introspect schemas from both databases and verify they match. The
+    /// accepted differences of known gaps are counted in `stats`.
+    fn introspect_and_verify_schemas(&self, stats: &mut SimStats) -> Result<sql_gen::Schema> {
+        let (mut turso_schema, sqlite_schema) = (
             SchemaIntrospector::from_turso_with_attached(&self.turso_conn, self.schema_keys())
                 .context("Failed to introspect Turso schema (with attached)")?,
             SchemaIntrospector::from_sqlite_with_attached(&self.sqlite_conn, self.schema_keys())
@@ -1208,6 +1260,39 @@ impl Fuzzer {
                 turso_triggers,
                 sqlite_triggers
             );
+        }
+
+        let gap = KnownGap::BrokenViewKeepsColumnsInTableInfo;
+        if self.config.avoided_gaps.contains(gap) {
+            for view in &mut turso_schema.views {
+                let unreadable_in_sqlite = sqlite_schema
+                    .view_in_database(&view.name, view.database.as_deref())
+                    .is_some_and(|sqlite_view| sqlite_view.columns.is_empty());
+                if unreadable_in_sqlite && !view.columns.is_empty() {
+                    view.columns.clear();
+                    view.column_sources.clear();
+                    *stats.accepted_gap_differences.entry(gap).or_default() += 1;
+                }
+            }
+        }
+
+        // Each view with the names of its columns. A view that an engine
+        // cannot read has no columns.
+        let views = |schema: &sql_gen::Schema| -> std::collections::BTreeMap<String, Vec<String>> {
+            schema
+                .views
+                .iter()
+                .map(|view| {
+                    (
+                        view.qualified_name(),
+                        view.columns.iter().map(|c| c.name.clone()).collect(),
+                    )
+                })
+                .collect()
+        };
+        let (turso_views, sqlite_views) = (views(&turso_schema), views(&sqlite_schema));
+        if turso_views != sqlite_views {
+            bail!("View mismatch: Turso has {turso_views:?}, SQLite has {sqlite_views:?}");
         }
 
         // Verify each table's columns and strict flags match
@@ -1328,6 +1413,66 @@ fn push_warning_comments(executed_sql: &mut Vec<String>, stmt_idx: usize, reason
     }
 }
 
+/// How an index of Turso differs from its table, if it does: for each index
+/// of `schema` whose columns are columns of its table, the rowid and the
+/// indexed columns of the rows read through the index (`INDEXED BY`) and
+/// without an index (`NOT INDEXED`), compared as multisets. An index entry
+/// that does not match its row shows here. An index that a query cannot use
+/// alone, such as a partial index, makes a query fail, and is skipped, as
+/// is a table without a rowid.
+fn index_mismatch(conn: &Arc<turso_core::Connection>, schema: &sql_gen::Schema) -> Option<String> {
+    for index in &schema.indexes {
+        let Some(table) = schema
+            .tables
+            .iter()
+            .find(|t| t.name == index.table_name && t.database == index.database)
+        else {
+            continue;
+        };
+        let plain_columns = !index.columns.is_empty()
+            && index
+                .columns
+                .iter()
+                .all(|name| table.columns.iter().any(|c| c.name == *name));
+        if !plain_columns {
+            continue;
+        }
+        let qualified = match &index.database {
+            Some(db) => format!("{db}.{}", table.name),
+            None => table.name.clone(),
+        };
+        let columns = index.columns.join(", ");
+        let read = |access: &str| {
+            let sql = format!("SELECT rowid, {columns} FROM {qualified} {access}");
+            match DifferentialOracle::execute_turso(conn, &sql) {
+                QueryResult::Rows(rows) => {
+                    let mut rows: Vec<String> = rows
+                        .rows()
+                        .iter()
+                        .map(|row| format!("{:?}", row.0))
+                        .collect();
+                    rows.sort();
+                    Some(rows)
+                }
+                _ => None,
+            }
+        };
+        let (Some(table_rows), Some(index_rows)) = (
+            read("NOT INDEXED"),
+            read(&format!("INDEXED BY {}", index.name)),
+        ) else {
+            continue;
+        };
+        if table_rows != index_rows {
+            return Some(format!(
+                "Turso index {} does not match its table {qualified}:\n  rows read without an index: {table_rows:?}\n  rows read through the index: {index_rows:?}",
+                index.name
+            ));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1441,6 +1586,112 @@ mod tests {
             turso.is_error() && sqlite.is_error(),
             "the replay must enforce foreign keys: turso {turso:?}, sqlite {sqlite:?}"
         );
+    }
+
+    #[test]
+    fn state_dump_replays_views_their_triggers_and_recursive_triggers() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER);
+             CREATE VIEW v AS SELECT id, a FROM t;
+             CREATE VIEW w AS SELECT id FROM v;
+             CREATE TEMP VIEW tv AS SELECT a FROM t;
+             CREATE TRIGGER trg INSTEAD OF INSERT ON v BEGIN INSERT INTO t VALUES (NEW.id, NEW.a); END;
+             CREATE TRIGGER rec AFTER INSERT ON t WHEN NEW.a BETWEEN 1 AND 3 \
+                 BEGIN INSERT INTO t (a) VALUES (NEW.a + 1); END;
+             INSERT INTO t VALUES (10, 0);
+             PRAGMA recursive_triggers = ON;",
+        )
+        .unwrap();
+        let schema = SchemaIntrospector::from_sqlite_with_attached(&conn, Keys::Skip).unwrap();
+        let query = |sql: &str| dump_rows(SchemaIntrospector::sqlite_text_query(&conn, sql));
+        let dump = build_state_dump(&schema, "SELECT 1", &query, false);
+        // The data is inserted before the triggers exist, so the replay has
+        // the rows of the run, and then fires the triggers as the run did.
+        let pair = crate::shrink::EnginePair::build_strict(&dump).unwrap();
+        for sql in [
+            "INSERT INTO v VALUES (20, 1)",
+            "SELECT * FROM w",
+            "SELECT * FROM tv",
+        ] {
+            let (turso, sqlite) = pair.run_both(sql);
+            assert!(
+                !turso.is_error() && !sqlite.is_error(),
+                "{sql}: {turso:?} {sqlite:?}"
+            );
+        }
+        let (turso, sqlite) = pair.run_both("SELECT count(*) FROM t");
+        // 10, 20, and the rows that the recursive trigger adds: a = 2, 3, 4.
+        let expected = QueryResult::Rows(
+            query_result_oracle::ResultSet::new(
+                1,
+                vec![query_result_oracle::Row(vec![QueryValue::Integer(5)])],
+            )
+            .unwrap(),
+        );
+        assert_eq!(sqlite, expected);
+        assert_eq!(turso, expected);
+    }
+
+    #[test]
+    fn indexes_that_match_their_tables_pass_the_index_check() {
+        let pair = crate::shrink::EnginePair::build_strict(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT);
+             CREATE INDEX t_a ON t (a);
+             CREATE UNIQUE INDEX t_ba ON t (b, a);
+             CREATE INDEX t_partial ON t (a) WHERE a > 1;
+             INSERT INTO t VALUES (1, 1, 'x'), (2, 3, 'y'), (3, NULL, NULL);
+             UPDATE t SET a = 5 WHERE id = 2;
+             DELETE FROM t WHERE id = 1;",
+        )
+        .unwrap();
+        let (turso, _) = pair.connections();
+        let schema = SchemaIntrospector::from_turso_with_attached(turso, Keys::Skip).unwrap();
+        assert_eq!(schema.indexes.len(), 3);
+        // The partial index cannot serve the query alone, and is skipped.
+        assert_eq!(index_mismatch(turso, &schema), None);
+    }
+
+    #[test]
+    fn an_index_that_does_not_match_its_table_fails_the_index_check() {
+        // SQLite writes a database whose index `t_a` holds the values of
+        // column `a`, and whose schema says that the index is on column `b`.
+        // Turso then reads other values through the index than from the
+        // table.
+        let path = std::env::temp_dir().join(format!(
+            "index-mismatch-{}-{:?}.db",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let remove_files = || {
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+            }
+        };
+        remove_files();
+        let sqlite = rusqlite::Connection::open(&path).unwrap();
+        sqlite
+            .execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER);
+                 CREATE INDEX t_a ON t (a);
+                 INSERT INTO t VALUES (1, 10, 20), (2, 30, 40);
+                 PRAGMA writable_schema = ON;
+                 UPDATE sqlite_schema SET sql = 'CREATE INDEX t_a ON t (b)' WHERE name = 't_a';",
+            )
+            .unwrap();
+        drop(sqlite);
+        let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+        let db = Database::open_file(io, path.to_str().unwrap(), Arc::new(SqliteDialect)).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        let schema = SchemaIntrospector::from_turso_with_attached(&conn, Keys::Skip).unwrap();
+        let mismatch = index_mismatch(&conn, &schema);
+        drop(conn);
+        drop(db);
+        remove_files();
+        let mismatch = mismatch.expect("the index check reports the index");
+        assert!(mismatch.contains("index t_a"), "{mismatch}");
     }
 
     #[test]

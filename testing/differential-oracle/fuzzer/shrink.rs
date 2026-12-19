@@ -29,7 +29,7 @@ use turso_sqlite::SqliteDialect;
 use crate::memory::MemorySimIO;
 use crate::oracle::{
     DifferentialOracle, HiddenRowids, QueryResult, QueryValue, chosen_value_columns,
-    foreign_key_violations_differ,
+    error_message_mismatch, foreign_key_violations_differ,
 };
 use crate::schema::{Keys, SchemaIntrospector, foreign_key_mismatch};
 use query_result_oracle::diff_result_sets_with_chosen_values;
@@ -51,6 +51,9 @@ enum Divergence {
     /// Both succeeded but returned different rows, or left the databases in
     /// different states.
     ResultMismatch,
+    /// Both failed, with errors that differ where the oracle requires the
+    /// same error (see `error_message_mismatch`).
+    ErrorMismatch,
 }
 
 /// Take a stable prefix of an error message for matching candidates against
@@ -167,6 +170,12 @@ impl EnginePair {
         })
     }
 
+    /// The connections of both engines (turso, sqlite).
+    #[cfg(test)]
+    pub(crate) fn connections(&self) -> (&Arc<turso_core::Connection>, &rusqlite::Connection) {
+        (&self.turso, &self.sqlite)
+    }
+
     /// Run `sql` on both engines and return both raw results (turso, sqlite).
     pub fn run_both(&self, sql: &str) -> (QueryResult, QueryResult) {
         (
@@ -185,7 +194,10 @@ impl EnginePair {
             // failed statement left the engines in different states, for
             // example when one engine kept a schema change of the failed
             // statement.
-            (QueryResult::Error(_), QueryResult::Error(_)) => {
+            (QueryResult::Error(te), QueryResult::Error(se)) => {
+                if error_message_mismatch(te, se).is_some() {
+                    return Some(Divergence::ErrorMismatch);
+                }
                 self.states_differ().then_some(Divergence::ResultMismatch)
             }
             (QueryResult::Error(te), _) => Some(Divergence::TursoErr(error_prefix(te))),
@@ -292,6 +304,7 @@ fn matches_divergence(original: &Divergence, candidate: Option<Divergence>) -> b
         (Divergence::TursoErr(p), Some(Divergence::TursoErr(q))) => p == &q,
         (Divergence::SqliteErr(p), Some(Divergence::SqliteErr(q))) => p == &q,
         (Divergence::ResultMismatch, Some(Divergence::ResultMismatch)) => true,
+        (Divergence::ErrorMismatch, Some(Divergence::ErrorMismatch)) => true,
         _ => false,
     }
 }

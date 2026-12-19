@@ -1,0 +1,16 @@
+@database :memory:
+
+# After a DROP TABLE of the table that a view reads, SQLite cannot compile
+# the view, so PRAGMA table_info of the view fails. Turso gives the columns
+# that the view had. The differential fuzzer accepts this difference as the
+# known gap BrokenViewKeepsColumnsInTableInfo.
+@skip "BrokenViewKeepsColumnsInTableInfo: Turso gives the columns of a view whose table is dropped"
+test table-info-of-view-whose-table-is-dropped {
+    CREATE TABLE t (a INTEGER);
+    CREATE VIEW v AS SELECT a FROM t;
+    DROP TABLE t;
+    PRAGMA table_info(v);
+}
+expect error {
+    no such table: main.t
+}

@@ -4,9 +4,9 @@ use crate::SqlGen;
 use crate::ast::{
     AlterTableAction, AlterTableActionKind, AlterTableStmt, BinOp, ColumnDefStmt, ConflictClause,
     CreateIndexStmt, CreateTableStmt, CreateTriggerStmt, DeleteStmt, DropIndexStmt, DropTableStmt,
-    DropTriggerStmt, Expr, InsertStmt, Literal, PragmaForeignKeyListStmt, Stmt, TableConstraint,
-    TemporaryKeyword, TriggerBodyStmtKind, TriggerEvent, TriggerEventKind, TriggerStmt,
-    TriggerTiming, UpdateStmt,
+    DropTriggerStmt, Expr, InsertStmt, Literal, PragmaForeignKeyListStmt, SelectStmt, Stmt,
+    TableConstraint, TemporaryKeyword, TriggerBodyStmtKind, TriggerEvent, TriggerEventKind,
+    TriggerStmt, TriggerTiming, UpdateStmt,
 };
 use crate::capabilities::Capabilities;
 use crate::context::{Context, TransactionState};
@@ -23,12 +23,19 @@ use crate::generate::foreign_key::{
 use crate::generate::literal::{
     PgValueLimit, generate_integer, generate_literal, generate_pg_literal,
 };
+use crate::generate::recursive_trigger::{
+    generate_pragma_recursive_triggers, generate_recursive_trigger,
+};
 use crate::generate::select::{generate_select, generate_with_clause};
 use crate::generate::typed::{
     PG_TYPES, generate_typed_expr, pg_limited_type_names, pg_type_name, stored_literal_table_key,
     typed_literal_expr,
 };
 use crate::generate::upsert::generate_upsert;
+use crate::generate::view::{
+    ViewWrite, generate_create_view, generate_drop_view, maybe_write_view,
+};
+use crate::generate::view_trigger::{choose_trigger_view, generate_view_trigger};
 use crate::known_gap::KnownGap;
 use crate::policy::{AlterTableConfig, Dialect, Policy};
 use crate::schema::{ColumnDef, DataType, FkAction, ForeignKey, Index, Schema, Table};
@@ -72,6 +79,7 @@ fn build_stmt_candidates<C: Capabilities>(
     let valid_candidates: Vec<StmtKind> = filter_by_schema_validity(generator, weighted_candidates)
         .filter(|kind| is_stmt_valid_for_dialect(*kind, dialect))
         .filter(|kind| is_stmt_valid_for_transaction(*kind, ctx.transaction(), dialect))
+        .filter(|kind| !shows_avoided_gap(*kind, generator.policy()))
         .collect();
 
     if valid_candidates.is_empty() {
@@ -82,6 +90,13 @@ fn build_stmt_candidates<C: Capabilities>(
     }
 
     Ok(valid_candidates)
+}
+
+/// Whether every statement of `kind` shows a known gap that `policy`
+/// avoids: in MVCC runs the change counters differ
+/// ([`KnownGap::MvccSwitchCountsAsChange`]).
+fn shows_avoided_gap(kind: StmtKind, policy: &Policy) -> bool {
+    kind == StmtKind::ChangeCounters && policy.avoids(KnownGap::MvccSwitchCountsAsChange)
 }
 
 /// Collect statement kinds allowed by the capability type parameter.
@@ -118,6 +133,10 @@ fn collect_capability_allowed_stmts<C: Capabilities>() -> Vec<StmtKind> {
     if C::PRAGMA {
         candidates.push(StmtKind::PragmaForeignKeyList);
         candidates.push(StmtKind::PragmaDeferForeignKeys);
+        candidates.push(StmtKind::PragmaRecursiveTriggers);
+    }
+    if C::SELECT {
+        candidates.push(StmtKind::ChangeCounters);
     }
     if C::BEGIN {
         candidates.push(StmtKind::Begin);
@@ -218,18 +237,21 @@ fn is_stmt_valid_for_schema(
         | StmtKind::Savepoint
         | StmtKind::Release => true,
         // A connection setting, valid with any schema.
-        StmtKind::PragmaDeferForeignKeys => true,
-        // Stubs — always valid (would require tables for views but weight is 0 anyway)
+        StmtKind::PragmaDeferForeignKeys | StmtKind::PragmaRecursiveTriggers => true,
+        StmtKind::ChangeCounters => true,
+        // A view reads a table. DROP VIEW IF EXISTS is valid without a view.
         StmtKind::CreateView => has_tables,
         StmtKind::DropView => true,
+        // Stubs — always valid
         StmtKind::Vacuum | StmtKind::Analyze => true,
         StmtKind::Reindex => has_tables || has_indexes,
     }
 }
 
 /// Check if a statement kind exists in the dialect. PostgreSQL has no PRAGMA
-/// and no SQLite trigger syntax (its triggers call functions). Views, VACUUM,
-/// REINDEX and ANALYZE are not generated in either dialect.
+/// and no SQLite trigger syntax (its triggers call functions), and the
+/// PostgreSQL frontend has no views. VACUUM, REINDEX and ANALYZE are not
+/// generated in either dialect.
 fn is_stmt_valid_for_dialect(kind: StmtKind, dialect: Dialect) -> bool {
     match dialect {
         Dialect::Sqlite => true,
@@ -250,6 +272,8 @@ fn is_stmt_valid_for_dialect(kind: StmtKind, dialect: Dialect) -> bool {
             | StmtKind::Release => true,
             StmtKind::PragmaForeignKeyList
             | StmtKind::PragmaDeferForeignKeys
+            | StmtKind::PragmaRecursiveTriggers
+            | StmtKind::ChangeCounters
             | StmtKind::CreateTrigger
             | StmtKind::DropTrigger
             | StmtKind::CreateView
@@ -303,15 +327,30 @@ fn dispatch_stmt_generation<C: Capabilities>(
         StmtKind::Rollback => Ok(generate_rollback(generator.policy(), ctx)),
         StmtKind::Savepoint => Ok(Stmt::Savepoint(ctx.transaction_mut().new_savepoint_name())),
         StmtKind::Release => generate_release(ctx),
+        StmtKind::PragmaRecursiveTriggers => Ok(generate_pragma_recursive_triggers(ctx)),
+        StmtKind::ChangeCounters => Ok(generate_change_counters(generator.policy(), ctx)),
         StmtKind::CreateTrigger => generate_create_trigger(generator, ctx),
         StmtKind::DropTrigger => generate_drop_trigger(generator, ctx),
+        StmtKind::CreateView => generate_create_view(generator, ctx),
+        StmtKind::DropView => generate_drop_view(generator, ctx),
         // Stubs
-        StmtKind::CreateView => todo!("CREATE VIEW generation"),
-        StmtKind::DropView => todo!("DROP VIEW generation"),
         StmtKind::Vacuum => todo!("VACUUM generation"),
         StmtKind::Reindex => todo!("REINDEX generation"),
         StmtKind::Analyze => todo!("ANALYZE generation"),
     }
+}
+
+/// Generate `SELECT changes(), total_changes(), last_insert_rowid()`.
+/// `last_insert_rowid()` is left out while the policy avoids
+/// [`KnownGap::MvccAssignsOtherRowids`]: in MVCC mode, Turso chooses other
+/// rowids than SQLite.
+fn generate_change_counters(policy: &Policy, ctx: &mut Context) -> Stmt {
+    let gap = KnownGap::MvccAssignsOtherRowids;
+    let last_insert_rowid = !policy.avoids(gap);
+    if !last_insert_rowid {
+        ctx.record_avoided_gap(gap);
+    }
+    Stmt::ChangeCounters { last_insert_rowid }
 }
 
 /// Generate `ROLLBACK`, or, when a savepoint is open, `ROLLBACK TO` one of the
@@ -357,6 +396,9 @@ pub fn generate_insert<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Stmt, GenError> {
+    if let Some(stmt) = maybe_write_view(generator, ctx, ViewWrite::Insert) {
+        return stmt;
+    }
     let insert_config = &generator.policy().insert_config;
 
     // --- Optional CTE ---
@@ -444,6 +486,8 @@ pub fn generate_insert<C: Capabilities>(
         values,
         conflict,
         upsert,
+        select: None,
+        returning: None,
     }))
 }
 
@@ -536,12 +580,43 @@ pub(super) fn with_rowid_value(
     generate_integer(ctx, &policy.literal_config)
 }
 
+/// While the policy avoids [`KnownGap::MvccAssignsOtherRowids`], the value
+/// that `row` gives the rowid of `table` becomes `coalesce(value, integer)`
+/// when `columns` names the rowid. A value of a row, such as `NEW.id`, can
+/// be NULL, and a NULL rowid lets the engine choose it.
+pub(super) fn with_rowid_never_null(
+    ctx: &mut Context,
+    policy: &Policy,
+    table: &Table,
+    columns: &[String],
+    row: &mut [Expr],
+) {
+    let gap = KnownGap::MvccAssignsOtherRowids;
+    let Some(rowid) = table.rowid_alias() else {
+        return;
+    };
+    let Some(index) = columns.iter().position(|name| *name == rowid.name) else {
+        return;
+    };
+    if !policy.avoids(gap) {
+        return;
+    }
+    ctx.record_avoided_gap(gap);
+    let integer = generate_integer(ctx, &policy.literal_config);
+    let integer = Expr::literal(ctx, integer);
+    let value = row[index].clone();
+    row[index] = Expr::function_call(ctx, "coalesce".to_string(), vec![value, integer]);
+}
+
 /// Generate an UPDATE statement.
 #[trace_gen(Origin::Update)]
 pub fn generate_update<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Stmt, GenError> {
+    if let Some(stmt) = maybe_write_view(generator, ctx, ViewWrite::Update) {
+        return stmt;
+    }
     let update_config = &generator.policy().update_config;
 
     // --- Optional CTE ---
@@ -1100,6 +1175,9 @@ pub(crate) fn generate_delete<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Stmt, GenError> {
+    if let Some(stmt) = maybe_write_view(generator, ctx, ViewWrite::Delete) {
+        return stmt;
+    }
     let delete_config = &generator.policy().delete_config;
 
     // --- Optional CTE ---
@@ -1135,6 +1213,7 @@ pub(crate) fn generate_delete<C: Capabilities>(
             with_clause: with_clause.clone(),
             table: table.qualified_name(),
             where_clause,
+            returning: None,
         }))
     })
 }
@@ -1970,6 +2049,9 @@ pub fn generate_create_trigger<C: Capabilities>(
     if let Some(trigger) = generate_key_table_trigger(generator, ctx) {
         return Ok(Stmt::CreateTrigger(trigger));
     }
+    if let Some(trigger) = generate_recursive_trigger(generator, ctx) {
+        return Ok(Stmt::CreateTrigger(trigger));
+    }
     let trigger_config = &generator.policy().trigger_config;
     let ident_config = &generator.policy().identifier_config;
 
@@ -1986,7 +2068,31 @@ pub fn generate_create_trigger<C: Capabilities>(
     );
 
     // Select timing (BEFORE, AFTER, INSTEAD OF)
-    let timing = generate_trigger_timing(ctx, generator)?;
+    let mut timing = generate_trigger_timing(ctx, generator)?;
+
+    // An INSTEAD OF trigger is on a view. Without a view, it stays on the
+    // table, which both engines refuse. A policy that creates views usually
+    // gives the trigger another timing until a view exists.
+    let creates_views = generator.policy().stmt_weights.creates_views();
+    if timing == TriggerTiming::InsteadOf
+        && creates_views
+        && generator.schema().readable_views().next().is_none()
+        && ctx.gen_bool_with_prob(0.8)
+    {
+        timing = if ctx.gen_bool() {
+            TriggerTiming::Before
+        } else {
+            TriggerTiming::After
+        };
+    }
+    if timing == TriggerTiming::InsteadOf
+        && generator.policy().dialect == Dialect::Sqlite
+        && let Some(view) = choose_trigger_view(generator.schema(), ctx)
+    {
+        return Ok(Stmt::CreateTrigger(generate_view_trigger(
+            generator, ctx, &view,
+        )));
+    }
 
     // Select event (INSERT, UPDATE, DELETE)
     let event = generate_trigger_event(ctx, generator, &table)?;
@@ -2015,7 +2121,21 @@ pub fn generate_create_trigger<C: Capabilities>(
     // schema (required) OR randomly for main-schema tables (so the
     // fuzzer exercises temp-trigger-on-main paths).
     let target_is_temp = matches!(table.database.as_deref(), Some("temp"));
-    let temporary = target_is_temp || ctx.gen_bool_with_prob(0.2);
+    let event_kind = match &event {
+        TriggerEvent::Insert => TriggerEventKind::Insert,
+        TriggerEvent::Update(_) => TriggerEventKind::Update,
+        TriggerEvent::Delete => TriggerEventKind::Delete,
+    };
+    let temporary = target_is_temp
+        || (ctx.gen_bool_with_prob(0.2)
+            && !avoids_second_temp_trigger(generator, ctx, &table.name, timing, event_kind)
+            && !avoids_temp_trigger_on_attached_table(
+                generator,
+                ctx,
+                &table,
+                when_clause.as_ref(),
+                &body,
+            ));
 
     Ok(Stmt::CreateTrigger(CreateTriggerStmt {
         name: trigger_name,
@@ -2032,6 +2152,75 @@ pub fn generate_create_trigger<C: Capabilities>(
         if_not_exists,
         temporary,
     }))
+}
+
+/// Whether the generator must not make a new TEMP trigger on the table or
+/// view `name` of another database, because the object has a TEMP trigger
+/// for the same `timing` and `event`, and the policy avoids
+/// [`KnownGap::TempTriggersFireInHashOrderInSqlite`].
+pub(super) fn avoids_second_temp_trigger<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+    name: &str,
+    timing: TriggerTiming,
+    event: TriggerEventKind,
+) -> bool {
+    let gap = KnownGap::TempTriggersFireInHashOrderInSqlite;
+    let avoided = generator.policy().avoids(gap)
+        && generator.schema().has_temp_trigger_for(name, timing, event);
+    if avoided {
+        ctx.record_avoided_gap(gap);
+    }
+    avoided
+}
+
+/// Whether the generator must not make a TEMP trigger on `table` with
+/// `when_clause` and `body`: `table` is in an attached database, the
+/// trigger names a table or view of the temp or the main database, and the
+/// policy avoids [`KnownGap::TempTriggerBodyResolvedInOtherDatabase`]. An
+/// object counts as named when the WHEN clause or a statement of the body
+/// names it as a table (see [`TriggerStmt::add_table_names`]).
+fn avoids_temp_trigger_on_attached_table<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+    table: &Table,
+    when_clause: Option<&Expr>,
+    body: &[TriggerStmt],
+) -> bool {
+    let gap = KnownGap::TempTriggerBodyResolvedInOtherDatabase;
+    let attached = !matches!(table.database.as_deref(), None | Some("temp"));
+    if !attached || !generator.policy().avoids(gap) {
+        return false;
+    }
+    let schema = generator.schema();
+    let in_temp_or_main = |database: Option<&str>| matches!(database, None | Some("temp"));
+    let names: Vec<&str> = schema
+        .tables
+        .iter()
+        .filter(|t| in_temp_or_main(t.database.as_deref()))
+        .map(|t| t.name.as_str())
+        .chain(
+            schema
+                .views
+                .iter()
+                .filter(|v| in_temp_or_main(v.database.as_deref()))
+                .map(|v| v.name.as_str()),
+        )
+        .collect();
+    let mut named = Vec::new();
+    if let Some(condition) = when_clause {
+        condition.add_table_names(&mut named);
+    }
+    for stmt in body {
+        stmt.add_table_names(&mut named);
+    }
+    let names_other = named
+        .iter()
+        .any(|named| names.iter().any(|name| name.eq_ignore_ascii_case(named)));
+    if names_other {
+        ctx.record_avoided_gap(gap);
+    }
+    names_other
 }
 
 /// Generate trigger timing (BEFORE, AFTER, INSTEAD OF).
@@ -2169,10 +2358,38 @@ fn generate_trigger_body_stmt<C: Capabilities>(
             _ => unreachable!(),
         },
         TriggerBodyStmtKind::Select => match generate_select(generator, ctx)? {
-            Stmt::Select(stmt) => Ok(TriggerStmt::Select(Box::new(stmt))),
+            Stmt::Select(stmt) => Ok(TriggerStmt::Select(Box::new(
+                without_clauses_that_sqlite_drops(ctx, policy, stmt),
+            ))),
             _ => unreachable!(),
         },
     }
+}
+
+/// `stmt`, a SELECT statement of a trigger body, without its ORDER BY and
+/// without the DISTINCT of its last SELECT core, while the policy avoids
+/// [`KnownGap::TriggerSelectKeepsOrderByAndDistinct`]. SQLite drops these
+/// clauses because the trigger does not use the rows.
+fn without_clauses_that_sqlite_drops(
+    ctx: &mut Context,
+    policy: &Policy,
+    mut stmt: SelectStmt,
+) -> SelectStmt {
+    let gap = KnownGap::TriggerSelectKeepsOrderByAndDistinct;
+    let distinct = match stmt.compounds.last() {
+        Some(arm) => arm.distinct,
+        None => stmt.distinct,
+    };
+    if !policy.avoids(gap) || (stmt.order_by.is_empty() && !distinct) {
+        return stmt;
+    }
+    ctx.record_avoided_gap(gap);
+    stmt.order_by.clear();
+    match stmt.compounds.last_mut() {
+        Some(arm) => arm.distinct = false,
+        None => stmt.distinct = false,
+    }
+    stmt
 }
 
 /// `conflict`, or no conflict clause in place of OR REPLACE while the policy
@@ -2210,6 +2427,18 @@ fn generate_drop_trigger<C: Capabilities>(
 ) -> Result<Stmt, GenError> {
     let trigger_config = &generator.policy().trigger_config;
     let ident_config = &generator.policy().identifier_config;
+
+    let triggers = &generator.schema().triggers;
+    if trigger_config.drop_existing_probability > 0.0
+        && !triggers.is_empty()
+        && ctx.gen_bool_with_prob(trigger_config.drop_existing_probability)
+    {
+        let trigger = ctx.choose(triggers).expect("not empty");
+        return Ok(Stmt::DropTrigger(DropTriggerStmt {
+            name: trigger.qualified_name(),
+            if_exists: ctx.gen_bool_with_prob(trigger_config.if_exists_probability),
+        }));
+    }
 
     // Generate a plausible trigger name
     let table = ctx.choose(&generator.schema().tables);

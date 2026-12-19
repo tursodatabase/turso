@@ -34,7 +34,8 @@ pub enum OracleResult {
     Pass,
     /// The oracle passed after comparing distinct forced and disabled plans.
     PassWithUnnestingInvariant,
-    /// EXPLAIN failed in at least one engine, so neither engine ran the statement.
+    /// The statement failed to prepare in at least one engine, so neither
+    /// engine ran it.
     Skipped(String),
     /// The oracle check passed but with a warning (e.g., LIMIT without ORDER BY).
     Warning(String),
@@ -176,10 +177,16 @@ impl DifferentialOracle {
                 OracleResult::Pass
             }
             (QueryResult::Ok, QueryResult::Ok) => OracleResult::Pass,
-            (QueryResult::Error(turso_err), QueryResult::Error(_sqlite_err)) => {
-                // Both errored - this is acceptable (both rejected invalid SQL)
+            (QueryResult::Error(turso_err), QueryResult::Error(sqlite_err)) => {
+                // Both errored - this is acceptable (both rejected invalid
+                // SQL), unless the errors are known ones that differ.
                 tracing::debug!("Both databases errored on: {stmt}: {turso_err}");
-                OracleResult::Pass
+                match error_message_mismatch(turso_err, sqlite_err) {
+                    Some(mismatch) => OracleResult::Fail(format!(
+                        "Both engines failed with different errors:\n  SQL: {stmt}\n{mismatch}"
+                    )),
+                    None => OracleResult::Pass,
+                }
             }
             (QueryResult::Error(turso_err), _) => OracleResult::Fail(format!(
                 "Turso errored but SQLite succeeded:\n  SQL: {stmt}\n  Error: {turso_err}"
@@ -269,7 +276,7 @@ fn format_skipped_statement(
     let turso_error = turso_error.map(error_prefix);
     let sqlite_error = sqlite_error.map(error_prefix);
     format!(
-        "Statement skipped because EXPLAIN failed: sql_hash={:016x} Turso error={turso_error:?} SQLite error={sqlite_error:?}\n  SQL: {}",
+        "Statement skipped because prepare failed: sql_hash={:016x} Turso error={turso_error:?} SQLite error={sqlite_error:?}\n  SQL: {}",
         sql_hash(&stmt.sql),
         short_sql(&stmt.sql, 240),
     )
@@ -634,14 +641,30 @@ fn check_differential_inner(
     // Generated SQL can contain an error in a branch that never runs. SQLite
     // may remove that branch before checking it, while Turso may reject it.
     // If the accepted statement writes data, running it in only one database
-    // would spoil every comparison that follows. EXPLAIN asks each engine to
-    // prepare the statement without changing data. Run it only if both agree
-    // that it can run.
-    let explain_sql = format!("EXPLAIN {}", stmt.sql);
-    let turso_explain = DifferentialOracle::execute_turso(turso_conn, &explain_sql);
-    let sqlite_explain = DifferentialOracle::execute_sqlite(sqlite_conn, &explain_sql);
-    match (&turso_explain, &sqlite_explain) {
+    // would spoil every comparison that follows. Both engines prepare the
+    // statement without running it, the same way: a run of EXPLAIN of an
+    // INSERT, UPDATE or DELETE sets changes() to 0 in SQLite, which would
+    // differ from Turso when the statement is skipped. Run it only if both
+    // agree that it can run.
+    let turso_prepare = match turso_conn.prepare(&stmt.sql) {
+        Ok(_) => QueryResult::Ok,
+        Err(error) => QueryResult::Error(error.to_string()),
+    };
+    let sqlite_prepare = match sqlite_conn.prepare(&stmt.sql) {
+        Ok(_) => QueryResult::Ok,
+        Err(error) => QueryResult::Error(error.to_string()),
+    };
+    match (&turso_prepare, &sqlite_prepare) {
         (QueryResult::Error(turso_error), QueryResult::Error(sqlite_error)) => {
+            if let Some(mismatch) = stmt
+                .prepare_agreement
+                .then(|| error_message_mismatch(turso_error, sqlite_error))
+                .flatten()
+            {
+                return OracleResult::Fail(format!(
+                    "Both engines refused the statement with different errors:\n  SQL: {stmt}\n{mismatch}"
+                ));
+            }
             return OracleResult::Skipped(format_skipped_statement(
                 stmt,
                 Some(turso_error),
@@ -649,9 +672,19 @@ fn check_differential_inner(
             ));
         }
         (QueryResult::Error(turso_error), _) => {
+            if stmt.prepare_agreement {
+                return OracleResult::Fail(format!(
+                    "{TURSO_REFUSED_TO_PREPARE}:\n  SQL: {stmt}\n  Error: {turso_error}"
+                ));
+            }
             return OracleResult::Skipped(format_skipped_statement(stmt, Some(turso_error), None));
         }
         (_, QueryResult::Error(sqlite_error)) => {
+            if stmt.prepare_agreement {
+                return OracleResult::Fail(format!(
+                    "SQLite refused to prepare the statement but Turso prepared it:\n  SQL: {stmt}\n  Error: {sqlite_error}"
+                ));
+            }
             return OracleResult::Skipped(format_skipped_statement(stmt, None, Some(sqlite_error)));
         }
         _ => {}
@@ -750,6 +783,39 @@ fn check_differential_inner(
     }
 
     DifferentialOracle::verify_table_snapshots(turso_conn, sqlite_conn, schema, stmt, rowids)
+}
+
+/// The start of the failure reason when only Turso refuses to prepare a
+/// statement that both engines must prepare alike.
+const TURSO_REFUSED_TO_PREPARE: &str =
+    "Turso refused to prepare the statement but SQLite prepared it";
+
+/// The parts of the error messages of SQLite that Turso must give in the
+/// same words: the errors of views and triggers, which applications test
+/// for, and the message of a RAISE in a generated trigger body.
+const KNOWN_ERRORS: [&str; 7] = [
+    "because it is a view",
+    "too many levels of trigger recursion",
+    "cannot create INSTEAD OF trigger on table",
+    "trigger on view",
+    "use DROP TABLE to delete table",
+    "use DROP VIEW to delete view",
+    sql_gen::VIEW_RAISE_MESSAGE,
+];
+
+/// How the errors `turso` and `sqlite` of one statement differ, when
+/// SQLite's error is a known error (`KNOWN_ERRORS`): Turso's message does not
+/// have SQLite's message in it. `None` when they agree or SQLite's error is
+/// not a known one. When only Turso's error is a known one, both engines
+/// refused the statement, for example at different triggers of a chain that
+/// they compile in another order, and the table snapshots show any other
+/// difference.
+pub(crate) fn error_message_mismatch(turso: &str, sqlite: &str) -> Option<String> {
+    let known = KNOWN_ERRORS.iter().any(|part| sqlite.contains(part));
+    if !known || turso.contains(sqlite) {
+        return None;
+    }
+    Some(format!("  Turso error: {turso}\n  SQLite error: {sqlite}"))
 }
 
 /// `result` with each run of U+FFFD in its TEXT values replaced by one U+FFFD.
@@ -1799,6 +1865,7 @@ mod tests {
             unordered_limit_reason: Some("limit_order_by_scalar_subquery".to_string()),
             check_unnesting_invariant: false,
             written_table: None,
+            prepare_agreement: false,
         };
         let turso =
             QueryResult::Rows(ResultSet::new(1, vec![Row(vec![QueryValue::Integer(1)])]).unwrap());
@@ -1830,6 +1897,7 @@ mod tests {
             unordered_limit_reason: None,
             check_unnesting_invariant: false,
             written_table: None,
+            prepare_agreement: false,
         };
         let oracle = DifferentialOracle;
 
@@ -1912,6 +1980,7 @@ mod tests {
             unordered_limit_reason: None,
             check_unnesting_invariant: false,
             written_table: None,
+            prepare_agreement: false,
         };
 
         let result = check_differential(
@@ -1926,6 +1995,120 @@ mod tests {
             result.is_fail(),
             "post-DML state verification should catch hidden row mismatches"
         );
+    }
+
+    #[test]
+    fn known_errors_of_views_and_triggers_must_match() {
+        let view = "cannot modify v because it is a view";
+        assert_eq!(
+            error_message_mismatch(&format!("Parse error: {view}"), view),
+            None
+        );
+        assert!(error_message_mismatch("no such table: v", view).is_some());
+        let depth = "too many levels of trigger recursion";
+        assert!(error_message_mismatch("UNIQUE constraint failed: t.a", depth).is_some());
+        // Only SQLite's error decides: both engines refused the statement.
+        assert_eq!(error_message_mismatch(depth, "no such column: c"), None);
+        // Other errors may differ in their words.
+        assert_eq!(
+            error_message_mismatch("UNIQUE constraint failed", "constraint failed"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_skipped_write_leaves_changes_as_it_was() {
+        let (turso_conn, sqlite_conn) = engine_pair("skipped-write.db");
+        for sql in ["CREATE TABLE t (a)", "INSERT INTO t VALUES (1), (2), (3)"] {
+            DifferentialOracle::execute_turso(&turso_conn, sql);
+            DifferentialOracle::execute_sqlite(&sqlite_conn, sql);
+        }
+        // Only SQLite has the table, so Turso refuses the UPDATE.
+        DifferentialOracle::execute_sqlite(&sqlite_conn, "CREATE TABLE only_sqlite (a)");
+        let write = GeneratedStatement {
+            mutates_data: true,
+            ..select_stmt("UPDATE only_sqlite SET a = 1")
+        };
+        let result = check_differential(
+            &turso_conn,
+            &sqlite_conn,
+            &Schema::default(),
+            &write,
+            true,
+            HiddenRowids::Compare,
+        );
+        assert!(result.is_skipped(), "{result:?}");
+        let changes = QueryResult::Rows(
+            query_result_oracle::ResultSet::new(
+                1,
+                vec![query_result_oracle::Row(vec![QueryValue::Integer(3)])],
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            DifferentialOracle::execute_sqlite(&sqlite_conn, "SELECT changes()"),
+            changes
+        );
+        assert_eq!(
+            DifferentialOracle::execute_turso(&turso_conn, "SELECT changes()"),
+            changes
+        );
+    }
+
+    #[test]
+    fn a_statement_that_both_engines_must_prepare_fails_when_one_refuses_it() {
+        let (turso_conn, sqlite_conn) = engine_pair("prepare-agreement.db");
+        for sql in [
+            "CREATE TABLE t (a INTEGER)",
+            "CREATE VIEW v AS SELECT a FROM t",
+        ] {
+            DifferentialOracle::execute_turso(&turso_conn, sql);
+            DifferentialOracle::execute_sqlite(&sqlite_conn, sql);
+        }
+        // Both engines refuse a write of a view without a trigger with the
+        // same error, so the statement is skipped.
+        let write_view = GeneratedStatement {
+            mutates_data: true,
+            prepare_agreement: true,
+            ..select_stmt("INSERT INTO v VALUES (1)")
+        };
+        let result = check_differential(
+            &turso_conn,
+            &sqlite_conn,
+            &Schema::default(),
+            &write_view,
+            true,
+            HiddenRowids::Compare,
+        );
+        assert!(result.is_skipped(), "{result:?}");
+        // A statement that only Turso refuses is a failure.
+        DifferentialOracle::execute_sqlite(&sqlite_conn, "CREATE TABLE only_sqlite (a)");
+        let refused_by_turso = GeneratedStatement {
+            prepare_agreement: true,
+            ..select_stmt("SELECT a FROM only_sqlite")
+        };
+        let result = check_differential(
+            &turso_conn,
+            &sqlite_conn,
+            &Schema::default(),
+            &refused_by_turso,
+            true,
+            HiddenRowids::Compare,
+        );
+        let OracleResult::Fail(reason) = result else {
+            panic!("{result:?}");
+        };
+        assert!(reason.starts_with(TURSO_REFUSED_TO_PREPARE), "{reason}");
+        // Without the mark, the statement is skipped.
+        let result = check_differential(
+            &turso_conn,
+            &sqlite_conn,
+            &Schema::default(),
+            &select_stmt("SELECT a FROM only_sqlite"),
+            true,
+            HiddenRowids::Compare,
+        );
+        assert!(result.is_skipped(), "{result:?}");
     }
 
     /// A Turso connection and a SQLite connection, each on an empty database.
@@ -1955,6 +2138,7 @@ mod tests {
             unordered_limit_reason: None,
             check_unnesting_invariant: false,
             written_table: None,
+            prepare_agreement: false,
         }
     }
 
@@ -1992,6 +2176,7 @@ mod tests {
             unordered_limit_reason: None,
             check_unnesting_invariant: false,
             written_table: None,
+            prepare_agreement: false,
         };
         let check =
             |rowids| check_differential(&turso_conn, &sqlite_conn, &schema, &write, false, rowids);
@@ -2594,6 +2779,7 @@ mod tests {
             unordered_limit_reason: None,
             check_unnesting_invariant: false,
             written_table: None,
+            prepare_agreement: false,
         };
 
         let result = check_differential(
@@ -2606,7 +2792,7 @@ mod tests {
         );
         match result {
             OracleResult::Skipped(reason) => {
-                assert!(reason.contains("Statement skipped because EXPLAIN failed"));
+                assert!(reason.contains("Statement skipped because prepare failed"));
                 assert!(reason.contains("Turso error=Some"));
                 assert!(reason.contains("SQLite error=None"));
             }
@@ -2680,6 +2866,7 @@ mod tests {
                 unordered_limit_reason: None,
                 check_unnesting_invariant: true,
                 written_table: None,
+                prepare_agreement: false,
             };
             assert!(
                 check_subquery_unnesting_invariant(&conn, &stmt)
@@ -2712,6 +2899,7 @@ mod tests {
             unordered_limit_reason: None,
             check_unnesting_invariant: true,
             written_table: None,
+            prepare_agreement: false,
         };
         assert!(
             check_subquery_unnesting_invariant(&conn, &non_equality).is_none(),
@@ -2815,6 +3003,7 @@ mod tests {
                 unordered_limit_reason: None,
                 check_unnesting_invariant: false,
                 written_table: None,
+                prepare_agreement: false,
             };
             let result = check_differential(
                 &turso_conn,

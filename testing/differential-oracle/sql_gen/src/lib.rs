@@ -63,6 +63,7 @@ pub use context::{Context, TransactionState};
 pub use error::{GenError, GenErrorKind};
 pub use fk_shape::FkShape;
 pub use functions::{FunctionCategory, FunctionDef, SCALAR_FUNCTIONS};
+pub use generate::view_trigger::VIEW_RAISE_MESSAGE;
 pub use known_gap::{AvoidedGaps, KnownGap};
 pub use policy::{
     BinOpCategoryWeights, BinOpWeights, CompoundOpWeights, CompoundOperatorWeights, CteConfig,
@@ -70,9 +71,13 @@ pub use policy::{
     ForeignKeyConfig, FunctionConfig, IdentifierConfig, InsertConfig, LiteralConfig,
     LiteralTypeWeights, NullsOrderWeights, OrderDirectionWeights, Policy, PostgresConfig,
     SelectConfig, StmtWeights, StringCharset, TriggerBodyStmtWeights, TriggerConfig,
-    TriggerEventWeights, TriggerTimingWeights, UnaryOpWeights, UpdateConfig, WindowFramePolicy,
+    TriggerEventWeights, TriggerTimingWeights, UnaryOpWeights, UpdateConfig, ViewConfig,
+    WindowFramePolicy,
 };
-pub use schema::{ColumnDef, DataType, FkAction, ForeignKey, Index, Schema, SchemaBuilder, Table};
+pub use schema::{
+    ColumnDef, DataType, FkAction, ForeignKey, Index, Schema, SchemaBuilder, Table,
+    TriggerDefinition, View,
+};
 pub use strategy::{GeneratedSql, SqlStrategy};
 pub use trace::{Coverage, CoverageReport, ExprKind, Origin, OriginPath, StmtKind, TreeMode};
 

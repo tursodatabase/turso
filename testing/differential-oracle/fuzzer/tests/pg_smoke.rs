@@ -41,6 +41,7 @@ fn statement(sql: &str, kind: Kind) -> GeneratedStatement {
         unordered_limit_reason: None,
         check_unnesting_invariant: false,
         written_table: None,
+        prepare_agreement: false,
     }
 }
 
@@ -274,6 +275,7 @@ fn pg_writes_count_toward_shape_coverage_only_when_they_run() {
         let written_table = matches!(kind, Kind::Write).then(|| "t".to_string());
         let stmt = GeneratedStatement {
             written_table,
+            prepare_agreement: false,
             ..statement(sql, kind)
         };
         let report = session

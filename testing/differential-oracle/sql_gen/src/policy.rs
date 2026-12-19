@@ -109,6 +109,9 @@ pub struct Policy {
     /// Configuration for trigger generation.
     pub trigger_config: TriggerConfig,
 
+    /// Configuration for views and the statements that write them.
+    pub view_config: ViewConfig,
+
     /// Configuration for function call generation.
     pub function_config: FunctionConfig,
 
@@ -173,6 +176,7 @@ impl Default for Policy {
             create_index_config: CreateIndexConfig::default(),
             drop_index_config: DropIndexConfig::default(),
             trigger_config: TriggerConfig::default(),
+            view_config: ViewConfig::default(),
             function_config: FunctionConfig::default(),
             max_expr_depth: 6,
             max_subquery_depth: 3,
@@ -525,8 +529,17 @@ pub struct StmtWeights {
     /// `PRAGMA defer_foreign_keys`, read or set. Zero by default; foreign key
     /// mode (`Policy::with_foreign_keys`) gives it a weight.
     pub pragma_defer_foreign_keys: u32,
+    /// `PRAGMA recursive_triggers`, read or set. Zero by default.
+    pub pragma_recursive_triggers: u32,
+    /// `SELECT changes(), total_changes(), last_insert_rowid()`. Zero by
+    /// default.
+    pub change_counters: u32,
     pub create_trigger: u32,
     pub drop_trigger: u32,
+    /// CREATE VIEW. Zero by default.
+    pub create_view: u32,
+    /// DROP VIEW. Zero by default.
+    pub drop_view: u32,
 
     // Transactions
     pub begin: u32,
@@ -537,8 +550,6 @@ pub struct StmtWeights {
     pub release: u32,
 
     // Stubs (not yet implemented, weight 0)
-    pub create_view: u32,
-    pub drop_view: u32,
     pub vacuum: u32,
     pub reindex: u32,
     pub analyze: u32,
@@ -560,8 +571,12 @@ impl Default for StmtWeights {
             drop_index: 1,
             pragma_foreign_key_list: 1,
             pragma_defer_foreign_keys: 0,
+            pragma_recursive_triggers: 0,
+            change_counters: 0,
             create_trigger: 1,
             drop_trigger: 1,
+            create_view: 0,
+            drop_view: 0,
             // Transactions. The generator emits only the ones that are valid
             // in the current transaction state, so these weights apply among
             // the valid ones.
@@ -571,8 +586,6 @@ impl Default for StmtWeights {
             savepoint: 1,
             release: 1,
             // Stubs (not yet implemented)
-            create_view: 0,
-            drop_view: 0,
             vacuum: 0,
             reindex: 0,
             analyze: 0,
@@ -581,6 +594,11 @@ impl Default for StmtWeights {
 }
 
 impl StmtWeights {
+    /// Whether these weights create views.
+    pub fn creates_views(&self) -> bool {
+        self.create_view > 0
+    }
+
     /// Create weights for DML-only generation.
     pub fn dml_only() -> Self {
         Self {
@@ -614,6 +632,8 @@ impl StmtWeights {
             drop_index: 0,
             pragma_foreign_key_list: 0,
             pragma_defer_foreign_keys: 0,
+            pragma_recursive_triggers: 0,
+            change_counters: 0,
             create_trigger: 0,
             drop_trigger: 0,
             begin: 0,
@@ -643,14 +663,16 @@ impl StmtWeights {
             StmtKind::DropIndex => self.drop_index,
             StmtKind::PragmaForeignKeyList => self.pragma_foreign_key_list,
             StmtKind::PragmaDeferForeignKeys => self.pragma_defer_foreign_keys,
+            StmtKind::PragmaRecursiveTriggers => self.pragma_recursive_triggers,
+            StmtKind::ChangeCounters => self.change_counters,
             StmtKind::CreateTrigger => self.create_trigger,
             StmtKind::DropTrigger => self.drop_trigger,
             StmtKind::Begin => self.begin,
             StmtKind::Commit => self.commit,
             StmtKind::Rollback => self.rollback,
-            // Stubs
             StmtKind::CreateView => self.create_view,
             StmtKind::DropView => self.drop_view,
+            // Stubs
             StmtKind::Vacuum => self.vacuum,
             StmtKind::Reindex => self.reindex,
             StmtKind::Analyze => self.analyze,
@@ -676,14 +698,19 @@ impl StmtWeights {
                 StmtKind::PragmaDeferForeignKeys,
                 self.pragma_defer_foreign_keys,
             ),
+            (
+                StmtKind::PragmaRecursiveTriggers,
+                self.pragma_recursive_triggers,
+            ),
+            (StmtKind::ChangeCounters, self.change_counters),
             (StmtKind::CreateTrigger, self.create_trigger),
             (StmtKind::DropTrigger, self.drop_trigger),
             (StmtKind::Begin, self.begin),
             (StmtKind::Commit, self.commit),
             (StmtKind::Rollback, self.rollback),
-            // Stubs
             (StmtKind::CreateView, self.create_view),
             (StmtKind::DropView, self.drop_view),
+            // Stubs
             (StmtKind::Vacuum, self.vacuum),
             (StmtKind::Reindex, self.reindex),
             (StmtKind::Analyze, self.analyze),
@@ -1999,10 +2026,10 @@ pub struct ForeignKeyConfig {
     /// Probability that a value for a key column (a parent key or a child
     /// column) comes from the small range `1..=max_key_value`, so that keys
     /// collide and parent writes hit referenced rows.
-    pub(crate) key_value_probability: f64,
+    pub key_value_probability: f64,
 
     /// The largest value of the small key range.
-    pub(crate) max_key_value: i64,
+    pub max_key_value: i64,
 
     /// Probability that a key value is written in another form of the same
     /// number, such as '01', ' 1', '+1', '1.0' or 1.0 for 1, or 1 for '1' in
@@ -2012,7 +2039,7 @@ pub struct ForeignKeyConfig {
 
     /// Probability that the WHERE clause of a DELETE or UPDATE compares a
     /// key column with a key value.
-    pub(crate) key_where_probability: f64,
+    pub key_where_probability: f64,
 
     /// Probability that a CREATE TRIGGER targets the parent or the child
     /// of a foreign key and its body writes to the other table of it (see
@@ -2189,7 +2216,7 @@ pub struct TriggerConfig {
     pub(crate) max_body_statements: usize,
 
     /// Probability of generating WHEN clause.
-    pub(crate) when_probability: f64,
+    pub when_probability: f64,
 
     /// Probability of using FOR EACH ROW.
     pub(crate) for_each_row_probability: f64,
@@ -2201,10 +2228,10 @@ pub struct TriggerConfig {
     pub(crate) if_exists_probability: f64,
 
     /// Weights for trigger timing (BEFORE, AFTER, INSTEAD OF).
-    pub(crate) timing_weights: TriggerTimingWeights,
+    pub timing_weights: TriggerTimingWeights,
 
     /// Weights for trigger events (INSERT, UPDATE, DELETE).
-    pub(crate) event_weights: TriggerEventWeights,
+    pub event_weights: TriggerEventWeights,
 
     /// Weights for statement types in trigger body.
     pub body_stmt_weights: TriggerBodyStmtWeights,
@@ -2214,6 +2241,25 @@ pub struct TriggerConfig {
 
     /// Maximum number of columns in UPDATE OF clause.
     pub(crate) max_update_of_columns: usize,
+
+    /// Probability that a CREATE TRIGGER builds a trigger whose body fires
+    /// itself again, alone or with another trigger (`RecursiveTrigger`).
+    /// Zero by default.
+    pub recursive_probability: f64,
+
+    /// Probability that such a recursive trigger has no bound. With PRAGMA
+    /// recursive_triggers ON, a statement that fires it fails with "too
+    /// many levels of trigger recursion" after many levels, which is slow.
+    pub unbounded_recursion_probability: f64,
+
+    /// Probability that a DROP TRIGGER names an existing trigger. Zero by
+    /// default: DROP TRIGGER names a made-up trigger.
+    pub drop_existing_probability: f64,
+
+    /// Probability that a statement in the body of an INSTEAD OF trigger
+    /// on a view is `SELECT RAISE(IGNORE)` with a condition, which skips
+    /// the rest of the body for some rows.
+    pub(crate) raise_ignore_probability: f64,
 }
 
 impl Default for TriggerConfig {
@@ -2230,6 +2276,10 @@ impl Default for TriggerConfig {
             body_stmt_weights: TriggerBodyStmtWeights::default(),
             update_of_columns_probability: 0.3,
             max_update_of_columns: 3,
+            recursive_probability: 0.0,
+            unbounded_recursion_probability: 0.0,
+            drop_existing_probability: 0.0,
+            raise_ignore_probability: 0.15,
         }
     }
 }
@@ -2237,9 +2287,9 @@ impl Default for TriggerConfig {
 /// Weights for trigger timing.
 #[derive(Debug, Clone)]
 pub struct TriggerTimingWeights {
-    pub(crate) before: u32,
-    pub(crate) after: u32,
-    pub(crate) instead_of: u32,
+    pub before: u32,
+    pub after: u32,
+    pub instead_of: u32,
 }
 
 impl Default for TriggerTimingWeights {
@@ -2255,9 +2305,9 @@ impl Default for TriggerTimingWeights {
 /// Weights for trigger events.
 #[derive(Debug, Clone)]
 pub struct TriggerEventWeights {
-    pub(crate) insert: u32,
-    pub(crate) update: u32,
-    pub(crate) delete: u32,
+    pub insert: u32,
+    pub update: u32,
+    pub delete: u32,
 }
 
 impl Default for TriggerEventWeights {
@@ -2273,7 +2323,7 @@ impl Default for TriggerEventWeights {
 /// Weights for statement types in trigger body.
 #[derive(Debug, Clone)]
 pub struct TriggerBodyStmtWeights {
-    pub(crate) insert: u32,
+    pub insert: u32,
     pub update: u32,
     pub delete: u32,
     pub select: u32,
@@ -2286,6 +2336,94 @@ impl Default for TriggerBodyStmtWeights {
             update: 25,
             delete: 20,
             select: 25,
+        }
+    }
+}
+
+// =============================================================================
+// View Configuration
+// =============================================================================
+
+/// Configuration for CREATE VIEW, DROP VIEW, and the INSERT, UPDATE and
+/// DELETE statements that write a view. It has an effect only when the
+/// statement weights create views (`StmtWeights::create_view`), or when the
+/// schema already has views.
+#[derive(Debug, Clone)]
+pub struct ViewConfig {
+    /// Probability that a CREATE VIEW reads a join of two tables.
+    pub(crate) join_probability: f64,
+
+    /// Probability that a CREATE VIEW reads another view.
+    pub(crate) view_source_probability: f64,
+
+    /// Probability that a CREATE VIEW has a WHERE clause.
+    pub(crate) where_probability: f64,
+
+    /// Probability that a CREATE VIEW names its columns after the view
+    /// name, instead of with aliases in the query.
+    pub(crate) column_list_probability: f64,
+
+    /// Probability that the first result column of a CREATE VIEW is the
+    /// primary key of the first table it reads, so that a trigger of the
+    /// view can find the row of the table that a row of the view shows.
+    pub(crate) key_column_probability: f64,
+
+    /// The most result columns of a CREATE VIEW besides that key.
+    pub(crate) max_columns: usize,
+
+    /// Probability that a result column of a CREATE VIEW is an expression
+    /// of a column instead of the column.
+    pub(crate) expression_column_probability: f64,
+
+    /// Probability of CREATE TEMP VIEW.
+    pub(crate) temporary_probability: f64,
+
+    /// Probability of IF NOT EXISTS in CREATE VIEW.
+    pub(crate) if_not_exists_probability: f64,
+
+    /// Probability of IF EXISTS in DROP VIEW.
+    pub(crate) if_exists_probability: f64,
+
+    /// Probability that an INSERT, UPDATE or DELETE writes a view instead
+    /// of a table, when the schema has a view.
+    pub write_probability: f64,
+
+    /// Probability that a write of a view is a statement that an INSTEAD OF
+    /// trigger of the view serves, when a view has such a trigger.
+    /// Otherwise the write picks any view, and a statement that no trigger
+    /// serves fails.
+    pub(crate) triggered_write_probability: f64,
+
+    /// Probability that an INSERT into a view takes its rows from a SELECT.
+    pub(crate) insert_select_probability: f64,
+
+    /// Probability of a RETURNING clause on a write of a view.
+    pub(crate) returning_probability: f64,
+
+    /// Probability of an OR conflict clause on a write of a view. The
+    /// clause replaces the conflict clauses of the statements in the
+    /// triggers that the write fires.
+    pub(crate) conflict_probability: f64,
+}
+
+impl Default for ViewConfig {
+    fn default() -> Self {
+        Self {
+            join_probability: 0.3,
+            view_source_probability: 0.1,
+            where_probability: 0.4,
+            column_list_probability: 0.3,
+            key_column_probability: 0.8,
+            max_columns: 4,
+            expression_column_probability: 0.2,
+            temporary_probability: 0.1,
+            if_not_exists_probability: 0.2,
+            if_exists_probability: 0.5,
+            write_probability: 0.0,
+            triggered_write_probability: 0.8,
+            insert_select_probability: 0.2,
+            returning_probability: 0.2,
+            conflict_probability: 0.15,
         }
     }
 }

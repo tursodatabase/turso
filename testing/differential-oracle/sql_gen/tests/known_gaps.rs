@@ -1,7 +1,9 @@
 //! Each avoided known gap keeps its construct out of the generated SQL, and
 //! the construct comes back when nothing is avoided.
 
-use sql_gen::ast::{AlterTableAction, CreateTableStmt, ForeignKeyClause, Stmt, TableConstraint};
+use sql_gen::ast::{
+    AlterTableAction, CreateTableStmt, ForeignKeyClause, Stmt, TableConstraint, TriggerStmt,
+};
 use sql_gen::generate::stmt::{
     PG_MAX_IDENTIFIER_BYTES, generate_alter_table, generate_create_index, generate_create_table,
     generate_create_trigger, generate_drop_table, generate_statement,
@@ -10,7 +12,8 @@ use sql_gen::generate::typed::pg_type_name;
 use sql_gen::schema::Trigger;
 use sql_gen::{
     AvoidedGaps, ColumnDef, Context, DataType, Dialect, FkAction, ForeignKey, Full, Index,
-    KnownGap, Policy, Schema, SchemaBuilder, SqlGen, StmtWeights, Table,
+    KnownGap, Policy, Schema, SchemaBuilder, SqlGen, StmtWeights, Table, TriggerDefinition,
+    TriggerEventKind, TriggerEventWeights, TriggerTiming, TriggerTimingWeights,
 };
 
 const SEEDS: std::ops::Range<u64> = 0..300;
@@ -766,6 +769,168 @@ fn no_or_replace_in_trigger_bodies_while_the_gap_is_avoided() {
     let mut all_but_gap = AvoidedGaps::all();
     all_but_gap.remove(gap);
     assert!(replaces(all_but_gap).0 > 0);
+}
+
+#[test]
+fn no_change_counters_are_read_in_mvcc_runs_while_the_gap_is_avoided() {
+    let gap = KnownGap::MvccSwitchCountsAsChange;
+    let counters = |avoided| {
+        let policy = Policy {
+            avoided_gaps: avoided,
+            mvcc: true,
+            ..Policy::default().with_stmt_weights(StmtWeights {
+                change_counters: 1,
+                ..StmtWeights::select_only()
+            })
+        };
+        let (statements, _) = generate_all(&parent_and_child(), policy, gap, generate_statement);
+        statements
+            .iter()
+            .filter(|stmt| matches!(stmt, Stmt::ChangeCounters { .. }))
+            .count()
+    };
+    assert_eq!(counters(AvoidedGaps::all()), 0);
+    let mut all_but_gap = AvoidedGaps::all();
+    all_but_gap.remove(gap);
+    assert!(counters(all_but_gap) > 0);
+}
+
+#[test]
+fn no_trigger_body_select_has_order_by_or_distinct_while_the_gap_is_avoided() {
+    let gap = KnownGap::TriggerSelectKeepsOrderByAndDistinct;
+    // (SELECT statements of trigger bodies, those with ORDER BY or with
+    // DISTINCT in their last SELECT core)
+    let selects = |avoided| {
+        let mut policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default()
+        };
+        policy.trigger_config.body_stmt_weights.insert = 0;
+        policy.trigger_config.body_stmt_weights.update = 0;
+        policy.trigger_config.body_stmt_weights.delete = 0;
+        let (statements, _) =
+            generate_all(&parent_and_child(), policy, gap, generate_create_trigger);
+        let selects: Vec<_> = statements
+            .iter()
+            .filter_map(|stmt| match stmt {
+                Stmt::CreateTrigger(trigger) => Some(&trigger.body),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|stmt| match stmt {
+                TriggerStmt::Select(select) => Some(select),
+                _ => None,
+            })
+            .collect();
+        let with_dropped_clauses = selects
+            .iter()
+            .filter(|select| {
+                let distinct = match select.compounds.last() {
+                    Some(arm) => arm.distinct,
+                    None => select.distinct,
+                };
+                !select.order_by.is_empty() || distinct
+            })
+            .count();
+        (selects.len(), with_dropped_clauses)
+    };
+
+    let (count, with_dropped_clauses) = selects(AvoidedGaps::all());
+    assert!(count > 0);
+    assert_eq!(with_dropped_clauses, 0);
+    let mut all_but_gap = AvoidedGaps::all();
+    all_but_gap.remove(gap);
+    assert!(selects(all_but_gap).1 > 0);
+}
+
+#[test]
+fn no_temp_trigger_on_an_attached_table_names_a_main_table_while_the_gap_is_avoided() {
+    let columns = || {
+        vec![
+            ColumnDef::new("id", DataType::Integer).primary_key(),
+            ColumnDef::new("x", DataType::Integer),
+        ]
+    };
+    let schema = SchemaBuilder::new()
+        .database("aux")
+        .table(Table::new("main_t", columns()))
+        .table(Table::new("aux_t", columns()).in_database("aux"))
+        .build();
+    let gap = KnownGap::TempTriggerBodyResolvedInOtherDatabase;
+    // (TEMP triggers on the aux table, those that name the main table)
+    let temp_triggers = |avoided| {
+        let policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default()
+        };
+        let (statements, _) = generate_all(&schema, policy, gap, generate_create_trigger);
+        let on_aux: Vec<String> = statements
+            .iter()
+            .map(ToString::to_string)
+            .filter(|sql| sql.starts_with("CREATE TEMP TRIGGER") && sql.contains(" ON aux_t "))
+            .collect();
+        let naming_main = on_aux.iter().filter(|sql| sql.contains("main_t")).count();
+        (on_aux.len(), naming_main)
+    };
+
+    let (on_aux, naming_main) = temp_triggers(AvoidedGaps::all());
+    assert!(on_aux > 0);
+    assert_eq!(naming_main, 0);
+    let mut all_but_gap = AvoidedGaps::all();
+    all_but_gap.remove(gap);
+    assert!(temp_triggers(all_but_gap).1 > 0);
+}
+
+#[test]
+fn no_second_temp_trigger_for_an_event_while_the_gap_is_avoided() {
+    let schema =
+        SchemaBuilder::new()
+            .table(Table::new(
+                "t",
+                vec![
+                    ColumnDef::new("id", DataType::Integer).primary_key(),
+                    ColumnDef::new("x", DataType::Integer),
+                ],
+            ))
+            .trigger(Trigger::new("tt", "t").in_database("temp").with_definition(
+                TriggerDefinition {
+                    timing: TriggerTiming::After,
+                    event: TriggerEventKind::Insert,
+                    update_of: Vec::new(),
+                    writes: Vec::new(),
+                },
+            ))
+            .build();
+    let gap = KnownGap::TempTriggersFireInHashOrderInSqlite;
+    let temp_triggers = |avoided| {
+        let mut policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default()
+        };
+        policy.trigger_config.timing_weights = TriggerTimingWeights {
+            before: 0,
+            after: 1,
+            instead_of: 0,
+        };
+        policy.trigger_config.event_weights = TriggerEventWeights {
+            insert: 1,
+            update: 0,
+            delete: 0,
+        };
+        let (statements, count) = generate_all(&schema, policy, gap, generate_create_trigger);
+        let written = statements
+            .iter()
+            .filter(|stmt| stmt.to_string().starts_with("CREATE TEMP TRIGGER"))
+            .count();
+        (written, count)
+    };
+
+    let (written, count) = temp_triggers(AvoidedGaps::all());
+    assert_eq!(written, 0);
+    assert!(count > 0);
+    let mut all_but_gap = AvoidedGaps::all();
+    all_but_gap.remove(gap);
+    assert!(temp_triggers(all_but_gap).0 > 0);
 }
 
 #[test]
