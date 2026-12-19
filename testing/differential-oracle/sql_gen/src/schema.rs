@@ -16,7 +16,7 @@ pub fn is_plain_identifier(name: &str) -> bool {
 }
 
 /// Whether `c` can be a part of an identifier without quotes.
-pub(crate) fn is_identifier_char(c: char) -> bool {
+fn is_identifier_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 

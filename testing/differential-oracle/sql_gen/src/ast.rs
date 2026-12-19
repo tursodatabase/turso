@@ -2856,6 +2856,231 @@ impl fmt::Display for InSubqueryExpr {
     }
 }
 
+// =============================================================================
+// Names of tables
+// =============================================================================
+
+impl TriggerStmt {
+    /// Add to `names` the name of each table or view that the statement
+    /// names: the target of a write, the items of FROM clauses and joins,
+    /// and the same in its subqueries and CTEs. The name of a CTE that a
+    /// FROM clause reads counts too.
+    pub(crate) fn add_table_names<'a>(&'a self, names: &mut Vec<&'a str>) {
+        match self {
+            TriggerStmt::Insert(stmt) => stmt.add_table_names(names),
+            TriggerStmt::Update(stmt) => stmt.add_table_names(names),
+            TriggerStmt::Delete(stmt) => stmt.add_table_names(names),
+            TriggerStmt::Select(stmt) => stmt.add_table_names(names),
+        }
+    }
+}
+
+impl InsertStmt {
+    fn add_table_names<'a>(&'a self, names: &mut Vec<&'a str>) {
+        add_cte_table_names(self.with_clause.as_ref(), names);
+        names.push(&self.table);
+        for value in self.values.iter().flatten() {
+            value.add_table_names(names);
+        }
+        if let Some(select) = &self.select {
+            select.add_table_names(names);
+        }
+        if let Some(UpsertClause {
+            action: UpsertAction::Update { sets, where_clause },
+            ..
+        }) = &self.upsert
+        {
+            for (_, value) in sets {
+                value.add_table_names(names);
+            }
+            if let Some(condition) = where_clause {
+                condition.add_table_names(names);
+            }
+        }
+        for expr in self.returning.iter().flatten() {
+            expr.add_table_names(names);
+        }
+    }
+}
+
+impl UpdateStmt {
+    fn add_table_names<'a>(&'a self, names: &mut Vec<&'a str>) {
+        add_cte_table_names(self.with_clause.as_ref(), names);
+        names.push(&self.table);
+        for (_, value) in &self.sets {
+            value.add_table_names(names);
+        }
+        if let Some(from) = &self.from {
+            from.add_table_names(names);
+        }
+        for join in &self.joins {
+            join.add_table_names(names);
+        }
+        if let Some(condition) = &self.where_clause {
+            condition.add_table_names(names);
+        }
+        for expr in self.returning.iter().flatten() {
+            expr.add_table_names(names);
+        }
+    }
+}
+
+impl DeleteStmt {
+    fn add_table_names<'a>(&'a self, names: &mut Vec<&'a str>) {
+        add_cte_table_names(self.with_clause.as_ref(), names);
+        names.push(&self.table);
+        if let Some(condition) = &self.where_clause {
+            condition.add_table_names(names);
+        }
+        for expr in self.returning.iter().flatten() {
+            expr.add_table_names(names);
+        }
+    }
+}
+
+impl SelectStmt {
+    fn add_table_names<'a>(&'a self, names: &mut Vec<&'a str>) {
+        add_cte_table_names(self.with_clause.as_ref(), names);
+        for column in &self.columns {
+            column.expr.add_table_names(names);
+        }
+        if let Some(from) = &self.from {
+            from.add_table_names(names);
+        }
+        for join in &self.joins {
+            join.add_table_names(names);
+        }
+        if let Some(condition) = &self.where_clause {
+            condition.add_table_names(names);
+        }
+        if let Some(group_by) = &self.group_by {
+            for expr in &group_by.exprs {
+                expr.add_table_names(names);
+            }
+            if let Some(having) = &group_by.having {
+                having.add_table_names(names);
+            }
+        }
+        for arm in &self.compounds {
+            for column in &arm.columns {
+                column.expr.add_table_names(names);
+            }
+            if let Some(from) = &arm.from {
+                from.add_table_names(names);
+            }
+            if let Some(condition) = &arm.where_clause {
+                condition.add_table_names(names);
+            }
+        }
+        for item in &self.order_by {
+            item.expr.add_table_names(names);
+        }
+    }
+}
+
+/// Add to `names` the tables that the queries of the CTEs of `with` name.
+fn add_cte_table_names<'a>(with: Option<&'a WithClause>, names: &mut Vec<&'a str>) {
+    for cte in with.iter().flat_map(|with| &with.ctes) {
+        cte.query.add_table_names(names);
+    }
+}
+
+impl FromClause {
+    fn add_table_names<'a>(&'a self, names: &mut Vec<&'a str>) {
+        match &self.source {
+            FromSource::Table(name) => names.push(name),
+            FromSource::Derived(select) => select.add_table_names(names),
+        }
+    }
+}
+
+impl JoinClause {
+    fn add_table_names<'a>(&'a self, names: &mut Vec<&'a str>) {
+        names.push(&self.table);
+        if let Some(JoinConstraint::On(condition)) = &self.constraint {
+            condition.add_table_names(names);
+        }
+    }
+}
+
+impl Expr {
+    /// Add to `names` the tables and views that the subqueries of the
+    /// expression name (see [`TriggerStmt::add_table_names`]).
+    pub(crate) fn add_table_names<'a>(&'a self, names: &mut Vec<&'a str>) {
+        match self {
+            Expr::ColumnRef(_) | Expr::Literal(_) | Expr::Collate(_) | Expr::Raise(_) => {}
+            Expr::BinaryOp(op) => {
+                op.left.add_table_names(names);
+                op.right.add_table_names(names);
+            }
+            Expr::UnaryOp(op) => op.operand.add_table_names(names),
+            Expr::FunctionCall(call) => {
+                for arg in &call.args {
+                    arg.add_table_names(names);
+                }
+                for item in &call.order_by {
+                    item.expr.add_table_names(names);
+                }
+                if let Some(filter) = &call.filter {
+                    filter.add_table_names(names);
+                }
+            }
+            Expr::Subquery(select) => select.add_table_names(names),
+            Expr::Case(case) => {
+                if let Some(operand) = &case.operand {
+                    operand.add_table_names(names);
+                }
+                for (when, then) in &case.when_clauses {
+                    when.add_table_names(names);
+                    then.add_table_names(names);
+                }
+                if let Some(other) = &case.else_clause {
+                    other.add_table_names(names);
+                }
+            }
+            Expr::Cast(cast) => cast.expr.add_table_names(names),
+            Expr::Between(between) => {
+                between.expr.add_table_names(names);
+                between.low.add_table_names(names);
+                between.high.add_table_names(names);
+            }
+            Expr::InList(in_list) => {
+                in_list.expr.add_table_names(names);
+                for item in &in_list.list {
+                    item.add_table_names(names);
+                }
+            }
+            Expr::InSubquery(in_subquery) => {
+                in_subquery.expr.add_table_names(names);
+                in_subquery.subquery.add_table_names(names);
+            }
+            Expr::IsNull(is_null) => is_null.expr.add_table_names(names),
+            Expr::Exists(exists) => exists.subquery.add_table_names(names),
+            Expr::Parenthesized(inner) => inner.add_table_names(names),
+            Expr::ArrayLiteral(array) => {
+                for element in &array.elements {
+                    element.add_table_names(names);
+                }
+            }
+            Expr::ArraySubscript(subscript) => {
+                subscript.array.add_table_names(names);
+                subscript.index.add_table_names(names);
+            }
+            Expr::WindowFunction(window) => {
+                for arg in &window.args {
+                    arg.add_table_names(names);
+                }
+                for expr in &window.partition_by {
+                    expr.add_table_names(names);
+                }
+                for (expr, _) in &window.order_by {
+                    expr.add_table_names(names);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
