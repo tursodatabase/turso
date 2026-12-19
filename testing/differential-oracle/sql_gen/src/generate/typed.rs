@@ -31,7 +31,7 @@ use crate::schema::{ColumnDef, DataType, Schema, Table};
 use crate::trace::{ExprKind, Origin};
 
 /// The type families of the values that the PostgreSQL dialect generates.
-pub const PG_TYPES: [DataType; 5] = [
+pub(super) const PG_TYPES: [DataType; 5] = [
     DataType::Integer,
     DataType::Numeric,
     DataType::Real,
@@ -70,7 +70,7 @@ const TYPED_KINDS: [ExprKind; 13] = [
 ];
 
 /// Returns true if the PostgreSQL dialect generates values of `data_type`.
-pub fn is_pg_type(data_type: DataType) -> bool {
+pub(super) fn is_pg_type(data_type: DataType) -> bool {
     PG_TYPES.contains(&data_type)
 }
 
@@ -95,7 +95,7 @@ pub fn pg_type_name(data_type: DataType) -> Option<&'static str> {
 /// The PostgreSQL type names with a range or length limit that a column of
 /// type family `data_type` can be declared with. [`pg_type_name`] is the
 /// widest type of the family.
-pub fn pg_limited_type_names(data_type: DataType) -> &'static [&'static str] {
+pub(super) fn pg_limited_type_names(data_type: DataType) -> &'static [&'static str] {
     match data_type {
         DataType::Integer => &["smallint", "integer"],
         DataType::Text => &["varchar(8)", "varchar(32)", "varchar(255)"],
@@ -113,7 +113,7 @@ pub fn pg_limited_type_names(data_type: DataType) -> &'static [&'static str] {
 
 /// Every type name that the PostgreSQL dialect declares a column of type
 /// family `data_type` with: the widest type first, then the limited ones.
-pub fn pg_type_names(data_type: DataType) -> impl Iterator<Item = &'static str> {
+pub(super) fn pg_type_names(data_type: DataType) -> impl Iterator<Item = &'static str> {
     pg_type_name(data_type)
         .into_iter()
         .chain(pg_limited_type_names(data_type).iter().copied())
@@ -121,7 +121,7 @@ pub fn pg_type_names(data_type: DataType) -> impl Iterator<Item = &'static str> 
 
 /// `name` as one of the type names that the PostgreSQL dialect declares
 /// columns with, if it is one.
-pub fn known_pg_type_name(name: &str) -> Option<&'static str> {
+pub(super) fn known_pg_type_name(name: &str) -> Option<&'static str> {
     PG_TYPES
         .iter()
         .flat_map(|data_type| pg_type_names(*data_type))
@@ -131,13 +131,13 @@ pub fn known_pg_type_name(name: &str) -> Option<&'static str> {
 /// The key under which the stored literals of `table` are kept. The
 /// PostgreSQL dialect uses the qualified name, because two schemas can have
 /// tables of the same name with different column types.
-pub fn stored_literal_table_key(policy: &Policy, table: &Table) -> String {
+pub(super) fn stored_literal_table_key(policy: &Policy, table: &Table) -> String {
     table_literal_key(policy, table.database.as_deref(), &table.name)
 }
 
 /// [`stored_literal_table_key`] for the table `name` in `database`, for a
 /// table known only by name, such as the parent of a foreign key.
-pub fn table_literal_key(policy: &Policy, database: Option<&str>, name: &str) -> String {
+pub(super) fn table_literal_key(policy: &Policy, database: Option<&str>, name: &str) -> String {
     match (policy.dialect, database) {
         (crate::Dialect::Postgres, Some(database)) => format!("{database}.{name}"),
         (crate::Dialect::Sqlite, _) | (crate::Dialect::Postgres, None) => name.to_string(),
@@ -145,7 +145,7 @@ pub fn table_literal_key(policy: &Policy, database: Option<&str>, name: &str) ->
 }
 
 /// Pick a stored literal of `column` that has the column's type family.
-pub fn choose_stored_pg_literal(
+pub(super) fn choose_stored_pg_literal(
     ctx: &mut Context,
     table_key: &str,
     column: &ColumnDef,
@@ -170,36 +170,22 @@ pub fn choose_stored_pg_literal(
 }
 
 /// The type name of a child column of a foreign key of type family
-/// `data_type`: `drawn`, unless the policy avoids a gap that it would hit.
-/// `parent` is the declared type of the parent column, `None` when it is
-/// unknown, and `self_reference` tells that the parent is the child's own
-/// table.
-///
-/// - [`KnownGap::TursopgSelfReferenceFailsAcrossNumericTypes`]: a numeric
-///   child of its own table gets the parent's type.
-/// - [`KnownGap::TursopgChecksValuesOnlyWhenWriting`]: a child whose type
-///   does not hold every value of the parent's type gets the parent's
-///   type, or the widest type of the family when the parent's is unknown.
-///   A foreign key copies parent values into the child, and a wider child
-///   keeps keys of different widths.
-pub fn foreign_key_child_type_name(
+/// `data_type`: `drawn`, unless the policy avoids
+/// [`KnownGap::TursopgChecksValuesOnlyWhenWriting`] and `drawn` does not
+/// hold every value of the parent's type `parent` (`None` when it is
+/// unknown). Then the child gets the parent's type, or the widest type of
+/// the family when the parent's is unknown. A foreign key copies parent
+/// values into the child, and a wider child keeps keys of different
+/// widths.
+pub(super) fn foreign_key_child_type_name(
     ctx: &mut Context,
     policy: &Policy,
     data_type: DataType,
     drawn: Option<&'static str>,
     parent: Option<&'static str>,
-    self_reference: bool,
 ) -> Option<&'static str> {
-    let numeric_gap = KnownGap::TursopgSelfReferenceFailsAcrossNumericTypes;
-    if self_reference
-        && data_type == DataType::Numeric
-        && drawn != parent
-        && policy.avoids(numeric_gap)
-    {
-        ctx.record_avoided_gap(numeric_gap);
-        return parent.or_else(|| pg_type_name(data_type));
-    }
     let gap = KnownGap::TursopgChecksValuesOnlyWhenWriting;
+
     if !policy.avoids(gap) || holds_every_value(PgValueLimit::of(drawn), PgValueLimit::of(parent)) {
         return drawn;
     }
@@ -211,7 +197,7 @@ pub fn foreign_key_child_type_name(
 /// declared `parent`: always, unless the policy avoids
 /// [`KnownGap::TursopgChecksValuesOnlyWhenWriting`], which needs a child
 /// that holds every value of the parent's type.
-pub fn child_type_holds_parent(
+pub(super) fn child_type_holds_parent(
     policy: &Policy,
     child: Option<&'static str>,
     parent: Option<&'static str>,
@@ -243,7 +229,7 @@ fn holds_every_value(outer: PgValueLimit, inner: PgValueLimit) -> bool {
 
 /// Generate a literal for `column` of the table with qualified name
 /// `table_key`, within the range or length that its declared type allows.
-pub fn generate_column_pg_literal(
+pub(super) fn generate_column_pg_literal(
     ctx: &mut Context,
     policy: &Policy,
     table_key: &str,
@@ -255,7 +241,7 @@ pub fn generate_column_pg_literal(
 
 /// Pick the type of an operand: the type of a column in scope or one of the
 /// PostgreSQL types, so that columns in scope are used more often.
-pub fn choose_operand_type(ctx: &mut Context) -> DataType {
+pub(super) fn choose_operand_type(ctx: &mut Context) -> DataType {
     let mut types: Vec<DataType> = PG_TYPES.to_vec();
     types.extend(
         ctx.tables_in_scope()
@@ -269,7 +255,7 @@ pub fn choose_operand_type(ctx: &mut Context) -> DataType {
 
 /// Generate an expression of type family `want`. Falls back to a literal of
 /// that type when no other expression kind is possible.
-pub fn generate_typed_expr<C: Capabilities>(
+pub(super) fn generate_typed_expr<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
     depth: usize,
@@ -345,7 +331,10 @@ fn kind_produces<C: Capabilities>(
 }
 
 /// The tables of `schema` that have a column of type `data_type`.
-pub fn tables_with_column_of(schema: &Schema, data_type: DataType) -> impl Iterator<Item = &Table> {
+pub(super) fn tables_with_column_of(
+    schema: &Schema,
+    data_type: DataType,
+) -> impl Iterator<Item = &Table> {
     schema
         .tables
         .iter()
@@ -393,15 +382,15 @@ fn dispatch_typed<C: Capabilities>(
 
 /// A column in scope: the qualifier to write before it, the qualified name of
 /// its table and the column.
-pub struct ScopedColumn {
-    pub qualifier: Option<String>,
-    pub table_key: String,
-    pub column: ColumnDef,
+struct ScopedColumn {
+    qualifier: Option<String>,
+    table_key: String,
+    column: ColumnDef,
 }
 
 /// The columns of type `want` in scope. A column is qualified when another
 /// table is in scope or its table has an alias.
-pub fn typed_columns(ctx: &Context, want: DataType) -> Vec<ScopedColumn> {
+fn typed_columns(ctx: &Context, want: DataType) -> Vec<ScopedColumn> {
     let scope = ctx.tables_in_scope();
     scope
         .iter()
@@ -423,7 +412,7 @@ pub fn typed_columns(ctx: &Context, want: DataType) -> Vec<ScopedColumn> {
 }
 
 /// A reference to a random column of type `want` in scope.
-pub fn typed_column_ref(ctx: &mut Context, want: DataType) -> Option<Expr> {
+pub(super) fn typed_column_ref(ctx: &mut Context, want: DataType) -> Option<Expr> {
     let columns = typed_columns(ctx, want);
     let index = ctx.gen_range(columns.len());
     let column = columns.into_iter().nth(index)?;
@@ -449,7 +438,7 @@ fn typed_literal<C: Capabilities>(
 /// fraction is a numeric constant, so a double precision is a cast of it.
 /// NULL has no type of its own, and an operator or function with only NULL
 /// arguments is ambiguous, so NULL is cast too.
-pub fn typed_literal_expr(ctx: &mut Context, literal: Literal, want: DataType) -> Expr {
+pub(super) fn typed_literal_expr(ctx: &mut Context, literal: Literal, want: DataType) -> Expr {
     let cast_to = match (&literal, want) {
         (Literal::Null, _) | (Literal::Real(_), DataType::Real) => pg_type_name(want),
         _ => None,
@@ -466,7 +455,7 @@ pub fn typed_literal_expr(ctx: &mut Context, literal: Literal, want: DataType) -
 /// regroup it. A negative number is not a single term: `~-5` reads as the
 /// operator `~-`. `in_binary_op` is true for an operand of a binary
 /// operator, which writes parentheses around a binary operand itself.
-pub fn operand(expr: Expr, in_binary_op: bool) -> Expr {
+fn operand(expr: Expr, in_binary_op: bool) -> Expr {
     let single_term = match &expr {
         Expr::ColumnRef(_)
         | Expr::FunctionCall(_)
@@ -687,7 +676,7 @@ fn typed_like<C: Capabilities>(
 /// Without ESCAPE, a PostgreSQL LIKE pattern escapes with a backslash, where
 /// SQLite has no escape character. Double each backslash so that it matches
 /// itself, as `build_pattern` intends.
-pub fn pg_like_pattern(pattern: String, escape: Option<char>) -> String {
+pub(super) fn pg_like_pattern(pattern: String, escape: Option<char>) -> String {
     match escape {
         Some(_) => pattern,
         None => pattern.replace('\\', "\\\\"),

@@ -17,13 +17,13 @@ use crate::schema::{ColumnDef, DataType, Schema};
 #[derive(Debug, Clone)]
 pub struct DataTypeWeights {
     /// Weight for INTEGER type.
-    pub integer: u32,
+    integer: u32,
     /// Weight for REAL type.
-    pub real: u32,
+    real: u32,
     /// Weight for TEXT type.
-    pub text: u32,
+    text: u32,
     /// Weight for BLOB type.
-    pub blob: u32,
+    blob: u32,
 }
 
 impl Default for DataTypeWeights {
@@ -39,7 +39,7 @@ impl Default for DataTypeWeights {
 
 impl DataTypeWeights {
     /// Builder method to create weights for only integer types.
-    pub fn integer_only(self) -> Self {
+    fn integer_only(self) -> Self {
         Self {
             integer: 100,
             real: 0,
@@ -49,31 +49,31 @@ impl DataTypeWeights {
     }
 
     /// Builder method to set integer weight.
-    pub fn with_integer(mut self, weight: u32) -> Self {
+    fn with_integer(mut self, weight: u32) -> Self {
         self.integer = weight;
         self
     }
 
     /// Builder method to set real weight.
-    pub fn with_real(mut self, weight: u32) -> Self {
+    fn with_real(mut self, weight: u32) -> Self {
         self.real = weight;
         self
     }
 
     /// Builder method to set text weight.
-    pub fn with_text(mut self, weight: u32) -> Self {
+    fn with_text(mut self, weight: u32) -> Self {
         self.text = weight;
         self
     }
 
     /// Builder method to set blob weight.
-    pub fn with_blob(mut self, weight: u32) -> Self {
+    fn with_blob(mut self, weight: u32) -> Self {
         self.blob = weight;
         self
     }
 
     /// Returns an iterator over enabled data types with their weights.
-    pub fn enabled_types(&self) -> impl Iterator<Item = (DataType, u32)> {
+    fn enabled_types(&self) -> impl Iterator<Item = (DataType, u32)> {
         [
             (DataType::Integer, self.integer),
             (DataType::Real, self.real),
@@ -93,15 +93,15 @@ impl DataTypeWeights {
 #[derive(Debug, Clone)]
 pub struct ColumnProfile {
     /// Probability (0-100) that a non-PK column is NOT NULL.
-    pub not_null_probability: u8,
+    not_null_probability: u8,
     /// Probability (0-100) that a non-PK column has UNIQUE constraint.
-    pub unique_probability: u8,
+    unique_probability: u8,
     /// Probability (0-100) that a column has a DEFAULT value.
-    pub default_probability: u8,
+    default_probability: u8,
     /// Probability (0-100) that a column has a CHECK constraint.
-    pub check_constraint_probability: u8,
+    check_constraint_probability: u8,
     /// Weights for data type generation.
-    pub data_type_weights: DataTypeWeights,
+    data_type_weights: DataTypeWeights,
 }
 
 impl Default for ColumnProfile {
@@ -118,7 +118,7 @@ impl Default for ColumnProfile {
 
 impl ColumnProfile {
     /// Builder method to create a profile where all columns are nullable with no constraints.
-    pub fn minimal(self) -> Self {
+    fn minimal(self) -> Self {
         Self {
             not_null_probability: 0,
             unique_probability: 0,
@@ -129,7 +129,7 @@ impl ColumnProfile {
     }
 
     /// Builder method to create a profile with high constraints (many NOT NULL and UNIQUE).
-    pub fn high_constraints(self) -> Self {
+    fn high_constraints(self) -> Self {
         Self {
             not_null_probability: 70,
             unique_probability: 30,
@@ -140,7 +140,7 @@ impl ColumnProfile {
     }
 
     /// Builder method to create a profile with all constraints enabled at maximum probability.
-    pub fn full_constraints(self) -> Self {
+    fn full_constraints(self) -> Self {
         Self {
             not_null_probability: 100,
             unique_probability: 50,
@@ -189,13 +189,13 @@ impl ColumnProfile {
 #[derive(Debug, Clone)]
 pub struct PrimaryKeyProfile {
     /// Whether to always include a primary key column.
-    pub always_include: bool,
+    always_include: bool,
     /// Probability (0-100) of including a primary key when not always_include.
-    pub include_probability: u8,
+    include_probability: u8,
     /// Whether primary key should be INTEGER (enables ROWID alias optimization).
     pub prefer_integer: bool,
     /// Weights for data types allowed for primary keys.
-    pub data_type_weights: DataTypeWeights,
+    data_type_weights: DataTypeWeights,
 }
 
 impl Default for PrimaryKeyProfile {
@@ -215,7 +215,7 @@ impl Default for PrimaryKeyProfile {
 
 impl PrimaryKeyProfile {
     /// Builder method to create a profile that always uses INTEGER PRIMARY KEY.
-    pub fn integer_only(self) -> Self {
+    fn integer_only(self) -> Self {
         Self {
             always_include: true,
             include_probability: 100,
@@ -235,7 +235,7 @@ impl PrimaryKeyProfile {
     }
 
     /// Builder method to create a profile with no primary keys.
-    pub fn none(self) -> Self {
+    fn none(self) -> Self {
         Self {
             always_include: false,
             include_probability: 0,
@@ -279,15 +279,15 @@ pub struct CreateTableProfile {
     /// Pattern for table name generation (regex).
     pub identifier_pattern: String,
     /// Range for number of non-PK columns.
-    pub column_count_range: RangeInclusive<usize>,
+    column_count_range: RangeInclusive<usize>,
     /// Probability (0-100) of generating IF NOT EXISTS clause.
-    pub if_not_exists_probability: u8,
+    if_not_exists_probability: u8,
     /// Probability (0-100) of generating a STRICT table.
-    pub strict_probability: u8,
+    strict_probability: u8,
     /// Profile for primary key generation.
-    pub primary_key: PrimaryKeyProfile,
+    primary_key: PrimaryKeyProfile,
     /// Profile for non-PK column generation.
-    pub column: ColumnProfile,
+    column: ColumnProfile,
 }
 
 impl Default for CreateTableProfile {
@@ -386,11 +386,11 @@ impl CreateTableProfile {
 /// A CREATE TABLE statement.
 #[derive(Debug, Clone)]
 pub struct CreateTableStatement {
-    pub table_name: String,
-    pub columns: Vec<ColumnDef>,
-    pub if_not_exists: bool,
-    pub strict: bool,
-    pub temporary: Option<TemporaryKeyword>,
+    pub(crate) table_name: String,
+    columns: Vec<ColumnDef>,
+    if_not_exists: bool,
+    strict: bool,
+    temporary: Option<TemporaryKeyword>,
 }
 
 impl fmt::Display for CreateTableStatement {
@@ -419,7 +419,7 @@ impl fmt::Display for CreateTableStatement {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TemporaryKeyword {
+enum TemporaryKeyword {
     Temp,
     Temporary,
 }
@@ -430,7 +430,7 @@ impl TemporaryKeyword {
     /// `prop_map` tuples so the proptest RNG (and therefore replay
     /// and shrinking) drives the choice. An earlier version of this
     /// function read the wall clock, which broke determinism.
-    pub fn from_bool(use_long: bool) -> Self {
+    fn from_bool(use_long: bool) -> Self {
         if use_long {
             TemporaryKeyword::Temporary
         } else {
@@ -524,7 +524,7 @@ pub fn data_type() -> impl Strategy<Value = DataType> {
 }
 
 /// Generate a data type with custom weights.
-pub fn data_type_weighted(weights: &DataTypeWeights) -> BoxedStrategy<DataType> {
+fn data_type_weighted(weights: &DataTypeWeights) -> BoxedStrategy<DataType> {
     let weighted_types: Vec<(u32, BoxedStrategy<DataType>)> = weights
         .enabled_types()
         .map(|(dt, w)| (w, Just(dt).boxed()))
@@ -599,7 +599,7 @@ fn check_constraint_for_column(name: &str, data_type: DataType) -> BoxedStrategy
 }
 
 /// Generate a column definition with profile-controlled constraints.
-pub fn column_def_with_profile(profile: &ColumnProfile) -> BoxedStrategy<ColumnDef> {
+fn column_def_with_profile(profile: &ColumnProfile) -> BoxedStrategy<ColumnDef> {
     let not_null_prob = profile.not_null_probability;
     let unique_prob = profile.unique_probability;
     let default_prob = profile.default_probability;
@@ -655,9 +655,7 @@ pub fn column_def() -> BoxedStrategy<ColumnDef> {
 }
 
 /// Generate a primary key column definition with profile.
-pub fn primary_key_column_def_with_profile(
-    profile: &PrimaryKeyProfile,
-) -> BoxedStrategy<ColumnDef> {
+fn primary_key_column_def_with_profile(profile: &PrimaryKeyProfile) -> BoxedStrategy<ColumnDef> {
     let data_type_weights = profile.data_type_weights.clone();
 
     (identifier(), data_type_weighted(&data_type_weights))

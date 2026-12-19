@@ -43,7 +43,7 @@ mod subquery_tests {
 
     /// Tests scalar subqueries as function arguments
     #[turso_macros::test]
-    pub fn subquery_in_function_args(db: TempDatabase) {
+    fn subquery_in_function_args(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("subquery_in_function_args");
 
         let limbo_conn = db.connect_limbo();
@@ -72,7 +72,7 @@ mod subquery_tests {
 
     /// Tests scalar subqueries in arithmetic expressions
     #[turso_macros::test]
-    pub fn subquery_in_arithmetic(db: TempDatabase) {
+    fn subquery_in_arithmetic(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("subquery_in_arithmetic");
 
         let limbo_conn = db.connect_limbo();
@@ -114,7 +114,7 @@ mod subquery_tests {
 
     /// Tests scalar subqueries in comparison expressions
     #[turso_macros::test]
-    pub fn subquery_in_comparisons(db: TempDatabase) {
+    fn subquery_in_comparisons(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("subquery_in_comparisons");
 
         let limbo_conn = db.connect_limbo();
@@ -143,7 +143,7 @@ mod subquery_tests {
 
     /// Tests CASE expressions with subqueries
     #[turso_macros::test]
-    pub fn subquery_in_case(db: TempDatabase) {
+    fn subquery_in_case(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("subquery_in_case");
 
         let limbo_conn = db.connect_limbo();
@@ -191,7 +191,7 @@ mod subquery_tests {
 
     /// Tests BETWEEN with subqueries
     #[turso_macros::test]
-    pub fn subquery_in_between(db: TempDatabase) {
+    fn subquery_in_between(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("subquery_in_between");
 
         let limbo_conn = db.connect_limbo();
@@ -219,7 +219,7 @@ mod subquery_tests {
 
     /// Tests LIKE/GLOB with subqueries
     #[turso_macros::test]
-    pub fn subquery_in_like_glob(db: TempDatabase) {
+    fn subquery_in_like_glob(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("subquery_in_like_glob");
 
         let limbo_conn = db.connect_limbo();
@@ -255,7 +255,7 @@ mod subquery_tests {
 
     /// Tests FROM clause subqueries with various operations
     #[turso_macros::test]
-    pub fn subquery_in_from_clause(db: TempDatabase) {
+    fn subquery_in_from_clause(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("subquery_in_from_clause");
 
         let limbo_conn = db.connect_limbo();
@@ -329,7 +329,7 @@ mod subquery_tests {
 
     /// Tests joins between subqueries
     #[turso_macros::test]
-    pub fn subquery_joins(db: TempDatabase) {
+    fn subquery_joins(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("subquery_joins");
 
         let limbo_conn = db.connect_limbo();
@@ -388,7 +388,7 @@ mod subquery_tests {
 
     /// Tests CTE combined with scalar subqueries
     #[turso_macros::test]
-    pub fn cte_with_scalar_subqueries(db: TempDatabase) {
+    fn cte_with_scalar_subqueries(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("cte_with_scalar_subqueries");
 
         let limbo_conn = db.connect_limbo();
@@ -465,7 +465,7 @@ mod subquery_tests {
 
     /// Tests empty subquery edge cases
     #[turso_macros::test]
-    pub fn subquery_empty_results(db: TempDatabase) {
+    fn subquery_empty_results(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("subquery_empty_results");
 
         let limbo_conn = db.connect_limbo();
@@ -513,7 +513,7 @@ mod subquery_tests {
 
     /// Tests NOT IN with NULL handling edge cases
     #[turso_macros::test]
-    pub fn subquery_not_in_null_handling(db: TempDatabase) {
+    fn subquery_not_in_null_handling(db: TempDatabase) {
         let (mut rng, seed) = helpers::init_fuzz_test("subquery_not_in_null_handling");
 
         let limbo_conn = db.connect_limbo();

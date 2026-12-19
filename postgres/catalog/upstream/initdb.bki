@@ -6885,9 +6885,9 @@ insert ( '4530' 'euc_jis_2004_to_shift_jis_2004' '11' '10' '5' '41' '4386' 't' )
 insert ( '4531' 'shift_jis_2004_to_euc_jis_2004' '11' '10' '41' '5' '4387' 't' )
 close pg_conversion
 open pg_database
-insert ( '1' 'template1' '10' '6' 'c' 't' 't' 'f' '-1' '744' '1' '1663' 'en_US.utf8' 'en_US.utf8' _null_ _null_ '2.41' '{=c/postgres,postgres=CTc/postgres}' )
-insert ( '4' 'template0' '10' '6' 'c' 't' 'f' 'f' '-1' '744' '1' '1663' 'en_US.utf8' 'en_US.utf8' _null_ _null_ _null_ '{=c/postgres,postgres=CTc/postgres}' )
-insert ( '5' 'postgres' '10' '6' 'c' 'f' 't' 'f' '-1' '744' '1' '1663' 'en_US.utf8' 'en_US.utf8' _null_ _null_ '2.41' _null_ )
+insert ( '1' 'template1' '10' '6' 'b' 't' 't' 'f' '-1' '744' '1' '1663' 'C' 'C' 'C.UTF-8' _null_ '1' '{=c/postgres,postgres=CTc/postgres}' )
+insert ( '4' 'template0' '10' '6' 'b' 't' 'f' 'f' '-1' '744' '1' '1663' 'C' 'C' 'C.UTF-8' _null_ _null_ '{=c/postgres,postgres=CTc/postgres}' )
+insert ( '5' 'postgres' '10' '6' 'b' 'f' 't' 'f' '-1' '744' '1' '1663' 'C' 'C' 'C.UTF-8' _null_ '1' _null_ )
 close pg_database
 open pg_db_role_setting
 close pg_db_role_setting

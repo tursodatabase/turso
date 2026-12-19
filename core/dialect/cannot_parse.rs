@@ -16,10 +16,11 @@ use crate::dialect::{
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
 use crate::schema::{
-    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder, TypeDef,
+    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder, Trigger, TypeDef,
 };
 use crate::security::{policy::RowPolicy, roles::RoleId};
 use crate::sync::Arc;
+use crate::trigger_body::TriggerBodyBuilder;
 use crate::vdbe::Register;
 use crate::{Connection, Func, LimboError, OpenOptions, Result, Value};
 
@@ -40,12 +41,17 @@ impl Dialect for DialectThatCannotParse {
         true
     }
 
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
+    fn compile_trigger_body(
+        &self,
+        trigger: &Trigger,
+        _builder: &mut TriggerBodyBuilder<'_>,
+    ) -> Result<()> {
+        // A trigger comes from SQL, which this dialect cannot parse.
+        Err(asked_to_parse(&trigger.sql))
     }
 
     fn foreign_key_comparison_lookup(&self) -> super::ForeignKeyComparisonLookup {
-        |_, _| super::ForeignKeyComparison::StoredValues
+        |_, _, _| super::ForeignKeyComparison::StoredValues
     }
 
     fn unchanged_child_key_check(&self) -> super::UnchangedChildKeyCheck {
@@ -88,6 +94,10 @@ impl Dialect for DialectThatCannotParse {
 
     fn name(&self) -> &'static str {
         "cannot-parse"
+    }
+
+    fn enforces_foreign_keys_by_default(&self) -> bool {
+        false
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<ast::Cmd>, usize)> {
@@ -290,7 +300,7 @@ impl Dialect for DialectThatCannotParse {
         Vec::new()
     }
 
-    fn role_has_privilege(
+    fn role_has_relation_privilege(
         &self,
         _schema: &Schema,
         _namespace: NamespaceId,
@@ -299,6 +309,29 @@ impl Dialect for DialectThatCannotParse {
         _privilege: Privilege,
     ) -> bool {
         true
+    }
+
+    fn role_has_column_privilege(
+        &self,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _name: &str,
+        _column: &str,
+        _role: RoleId,
+        _privilege: Privilege,
+    ) -> bool {
+        false
+    }
+
+    fn role_has_any_column_privilege(
+        &self,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _name: &str,
+        _role: RoleId,
+        _privilege: Privilege,
+    ) -> bool {
+        false
     }
 
     fn table_rls_enabled(&self, _schema: &Schema, _namespace: NamespaceId, _name: &str) -> bool {
@@ -515,6 +548,10 @@ impl DialectTyping for DialectThatCannotParse {
 
     fn declared_type(&self, _name: &str) -> Option<crate::ast::DialectType> {
         None
+    }
+
+    fn can_be_rowid_alias(&self, _ty: &crate::ast::Type) -> bool {
+        false
     }
 
     fn common_type(&self, _inputs: &[crate::ast::DialectType]) -> Option<crate::ast::DialectType> {

@@ -697,3 +697,21 @@ expect {
     3
     3
 }
+
+# The policy gives NULL for a row without tags, which hides the row.
+test policy-on-the-length-of-a-jsonb-array {
+    CREATE ROLE rp_tags_reader;
+    CREATE TABLE rp_tags_docs (id INT PRIMARY KEY, tags JSONB);
+    INSERT INTO rp_tags_docs VALUES (1, '["a","b"]'), (2, '[]'), (3, NULL), (4, '[[]]');
+    ALTER TABLE rp_tags_docs ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY tagged ON rp_tags_docs FOR SELECT USING (jsonb_array_length(tags) > 0);
+    GRANT SELECT ON rp_tags_docs TO rp_tags_reader;
+    SELECT count(*) FROM rp_tags_docs;
+    SET ROLE rp_tags_reader;
+    SELECT id, tags FROM rp_tags_docs ORDER BY id;
+}
+expect {
+    4
+    1|["a", "b"]
+    4|[[]]
+}

@@ -1,7 +1,9 @@
 //! The PostgreSQL frontend's schema state: what the engine keeps for it as
 //! the opaque dialect schema state of the main database. It holds the
 //! relation catalog of [`crate::classes`] with the policies of
-//! [`crate::policies`], the roles of [`crate::roles`]
+//! [`crate::policies`] and the owners of the sequences of
+//! [`crate::depends`], the column defaults of [`crate::attrdefs`], the
+//! constraints of [`crate::constraints`], the roles of [`crate::roles`]
 //! with their memberships of [`crate::auth_members`], the functions of
 //! [`crate::function_catalog`] and the privileges on schemas of
 //! [`crate::namespace::acl`], each loaded from its own table.
@@ -14,18 +16,25 @@ use turso_core::{
     MAIN_DB_ID,
 };
 
+use crate::attrdefs::{self, ColumnDefaults};
 use crate::auth_members;
 use crate::classes::{self, ClassCatalog};
+use crate::constraints::{self, ConstraintCatalog};
+use crate::depends;
 use crate::function_catalog::{self, FunctionCatalog};
 use crate::indexes;
 use crate::namespace::{self, acl::NamespaceAcls};
 use crate::policies;
 use crate::roles::{self, RoleCatalog};
+use crate::type_catalog::{self, TypeCatalog};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SchemaState {
     pub(crate) classes: Arc<ClassCatalog>,
+    pub(crate) defaults: Arc<ColumnDefaults>,
+    pub(crate) constraints: Arc<ConstraintCatalog>,
     pub(crate) roles: Arc<RoleCatalog>,
+    pub(crate) types: Arc<TypeCatalog>,
     pub(crate) functions: Arc<FunctionCatalog>,
     pub(crate) namespace_acls: Arc<NamespaceAcls>,
 }
@@ -47,15 +56,18 @@ pub(crate) fn load_steps() -> Vec<Box<dyn LoadStep>> {
 
 /// Loads the frontend's schema state. It reads the tables of [`Table`] in
 /// order. `reading` is the table being read now, None before the first one.
-/// When a table ends, its rows go into `classes`, `roles`, `functions` or
-/// `namespace_acls`. The step stores the result only after the last table,
+/// When a table ends, its rows go into `classes`, `defaults`, `roles`,
+/// `functions` or `namespace_acls`. The step stores the result only after the last table,
 /// because a statement must never see classes without their roles. The
 /// schemas come after the roles, which their privileges name.
 #[derive(Default)]
 struct SchemaStateRows {
     reading: Option<TableRows>,
     classes: ClassCatalog,
+    defaults: ColumnDefaults,
+    constraints: ConstraintCatalog,
     roles: RoleCatalog,
+    types: TypeCatalog,
     functions: FunctionCatalog,
     namespace_acls: NamespaceAcls,
 }
@@ -74,19 +86,30 @@ enum Table {
     Indexes,
     /// `pg_policy`, for the policies of each table.
     Policies,
+    /// `pg_depend`, for the column that owns each sequence.
+    Depends,
+    /// `pg_attrdef`, for the oid of each column default.
+    Defaults,
+    /// `pg_constraint`, for the constraints of each table.
+    Constraints,
     Roles,
     Memberships,
+    Types,
     Functions,
     Namespaces,
 }
 
 impl Table {
-    const ALL: [Table; 7] = [
+    const ALL: [Table; 11] = [
         Table::Classes,
         Table::Indexes,
         Table::Policies,
+        Table::Depends,
+        Table::Defaults,
+        Table::Constraints,
         Table::Roles,
         Table::Memberships,
+        Table::Types,
         Table::Functions,
         Table::Namespaces,
     ];
@@ -98,8 +121,12 @@ impl Table {
             Table::Classes => classes::schema_state_query(schema)?,
             Table::Indexes => indexes::schema_state_query(schema),
             Table::Policies => policies::schema_state_query(schema),
+            Table::Depends => depends::schema_state_query(schema),
+            Table::Defaults => attrdefs::schema_state_query(schema),
+            Table::Constraints => constraints::schema_state_query(schema),
             Table::Roles => roles::schema_state_query(schema),
             Table::Memberships => auth_members::schema_state_query(schema),
+            Table::Types => type_catalog::schema_state_query(schema),
             Table::Functions => function_catalog::schema_state_query(schema),
             Table::Namespaces => namespace::acl::schema_state_query(schema),
         })
@@ -141,8 +168,12 @@ impl LoadStep for SchemaStateRows {
             Table::Classes => self.classes = ClassCatalog::from_rows(rows)?,
             Table::Indexes => self.classes.set_index_tables(rows)?,
             Table::Policies => self.classes.set_policies(rows)?,
+            Table::Depends => self.classes.set_sequence_owners(rows)?,
+            Table::Defaults => self.defaults = ColumnDefaults::from_rows(rows)?,
+            Table::Constraints => self.constraints = ConstraintCatalog::from_rows(rows)?,
             Table::Roles => self.roles = RoleCatalog::new(rows, &[])?,
             Table::Memberships => self.roles.set_memberships(rows)?,
+            Table::Types => self.types = TypeCatalog::new(rows)?,
             Table::Functions => self.functions = FunctionCatalog::new(rows)?,
             Table::Namespaces => {
                 self.namespace_acls = NamespaceAcls::new(rows, &self.roles)?;
@@ -155,9 +186,14 @@ impl LoadStep for SchemaStateRows {
 impl SchemaStateRows {
     fn store_schema_state(&mut self, load: &mut SchemaLoad) -> turso_core::Result<()> {
         let classes = std::mem::take(&mut self.classes).complete(load.schema())?;
+        let defaults = std::mem::take(&mut self.defaults);
+        defaults.check(load.schema(), &classes)?;
         load.schema_mut()?.dialect_schema = Some(Arc::new(SchemaState {
             classes: Arc::new(classes),
+            defaults: Arc::new(defaults),
+            constraints: Arc::new(std::mem::take(&mut self.constraints)),
             roles: Arc::new(std::mem::take(&mut self.roles)),
+            types: Arc::new(std::mem::take(&mut self.types)),
             functions: Arc::new(std::mem::take(&mut self.functions)),
             namespace_acls: Arc::new(std::mem::take(&mut self.namespace_acls)),
         }));

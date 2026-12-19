@@ -61,7 +61,7 @@ Basics not enumerated by the official feature matrix.
 | INSERT (column lists, multi-row VALUES, DEFAULT, DEFAULT VALUES, INSERT ... SELECT) | ✅ Supported | Without a column list, `INSERT ... SELECT *` must give a value for every column that is not generated; duplicate target columns, array-element/field targets, OVERRIDING USER VALUE and ON CONFLICT with DEFAULT VALUES are rejected |
 | UPDATE (incl. FROM clause) | ✅ Supported | Multi-column `SET (a,b) = (...)` not supported; duplicate assignments and array-element/field targets rejected |
 | DELETE | 🟡 Partial | `USING` clause rejected |
-| CREATE TABLE | ✅ Supported | PK, NOT NULL, UNIQUE, DEFAULT, CHECK, FK (with ON DELETE/UPDATE actions); a foreign key to a table or column that does not exist, a view, a sequence, an index, a system catalog, the same column twice, columns without a PRIMARY KEY or UNIQUE constraint, or a different number of columns than it has, is rejected as in PostgreSQL; a foreign key whose columns have types that PostgreSQL cannot compare with the types of the columns that it references, such as text and integer, is rejected with 42804 as in PostgreSQL; a foreign key that names the columns of a UNIQUE constraint in another order than the constraint is rejected (0A000); IF NOT EXISTS; tables are created STRICT; the index of a UNIQUE constraint keeps NULLs first, where PostgreSQL keeps them last, so on a nullable column `ORDER BY` with the default NULL order sorts instead of reading the index |
+| CREATE TABLE | ✅ Supported | PK, NOT NULL, UNIQUE, DEFAULT, CHECK, FK (with ON DELETE/UPDATE actions); a foreign key or a CHECK without a name gets PostgreSQL's default name, such as `t_pid_fkey` or `t_s_check`, with a number when another constraint of the statement or of the schema has that name, as in PostgreSQL, except that the constraints of domains do not count; the default name of a PRIMARY KEY or UNIQUE constraint, such as `t_pkey` or `t_s_key`, avoids the relations and the constraints of the schema in the same way, and the CHECK constraints of the statement; a foreign key with the name of a key of the same statement is rejected with 42710; the table keeps the name when it is renamed; a foreign key to a table or column that does not exist, a view, a sequence, an index, a system catalog, the same column twice, columns without a PRIMARY KEY or UNIQUE constraint, or a different number of columns than it has, is rejected as in PostgreSQL; a foreign key whose columns have types that PostgreSQL cannot compare with the types of the columns that it references, such as text and integer, is rejected with 42804 as in PostgreSQL; a foreign key that names the columns of a UNIQUE constraint in another order than the constraint is rejected (0A000); IF NOT EXISTS; tables are created STRICT; the index of a UNIQUE constraint keeps NULLs first, where PostgreSQL keeps them last, so on a nullable column `ORDER BY` with the default NULL order sorts instead of reading the index |
 | CREATE TABLE AS / SELECT INTO | 🟡 Partial | Schema derived from the SELECT; a result column whose type converts values (timestamptz, timestamp, date, time, uuid, json, numeric, boolean, a comparison or other condition, inet, domains, now()), is rejected with 0A000 because the copy would be a plain column; a copy of a varchar(n), smallint or integer column keeps the values but not the length or range check; a column of a registered type that keeps its stored value (float4, float8, smallint, integer) is declared with the name of its type, so it is shown as that type and written as it is, but the new table is not STRICT, so a value written to it later is not rounded to single precision and an expression on it is typed as a plain REAL; WITH NO DATA supported (lowered to LIMIT 0, so errors in an overridden LIMIT go unreported); explicit column list rejected; INTO on the first leaf of a compound SELECT (legal in PG) rejected; TEMP, WITH (...), TABLESPACE, USING and ON COMMIT rejected; completes with `SELECT n` like PostgreSQL, though an IF NOT EXISTS skip tags `SELECT 0` instead of `CREATE TABLE AS` |
 | ALTER TABLE | 🟡 Partial | ADD/DROP COLUMN, RENAME TABLE/COLUMN, OWNER TO, ENABLE/DISABLE ROW LEVEL SECURITY work (RENAME TABLE, like CREATE INDEX, needs CREATE on the schema); one subcommand per statement; ALTER COLUMN TYPE, IF [NOT] EXISTS (except for OWNER TO) and CASCADE rejected; SET/DROP DEFAULT, SET/DROP NOT NULL rejected. ADD CONSTRAINT works for UNIQUE, FOREIGN KEY and CHECK: it checks the rows of the table first and fails with 23505, 23503 or 23514 as PostgreSQL does, and a constraint without a name gets PostgreSQL's default name, such as `t_s_key`, `t_pid_fkey` or `t_s_check`. The rows are checked against a new foreign key also when foreign key checks are off for writes, as PostgreSQL always checks them; a foreign key to a table or columns that cannot be its key, or with key columns of types that PostgreSQL cannot compare (42804), is rejected as in CREATE TABLE; a UNIQUE constraint on a jsonb column is rejected with 42601, as CREATE INDEX does. ADD PRIMARY KEY, EXCLUDE, NOT NULL, NOT VALID, USING INDEX, a UNIQUE constraint on the columns of another UNIQUE or PRIMARY KEY constraint of the table, and a foreign key that names the columns of a UNIQUE constraint in another order are rejected with 0A000; DROP CONSTRAINT is rejected |
 | ALTER TABLE/VIEW/MATERIALIZED VIEW/SEQUENCE/INDEX ... OWNER TO | 🟡 Partial | Changes the stored owner, which may then alter and drop the relation; a table's indexes and serial sequences move with it, ALTER INDEX changes nothing, and a serial column's sequence refuses its own OWNER TO (0A000); superuser-only for now, so an owner cannot transfer ownership |
@@ -126,6 +126,13 @@ and the predicate in a form that only tursopg reads, and
 `pg_get_expr(indexprs, indrelid)` and `pg_get_expr(indpred, indrelid)` print
 them. `ALTER TABLE ... DROP COLUMN` gives the later columns new numbers in
 `pg_attribute`, and `indkey` follows them.
+`pg_attrdef` is a stored table with one row for each column default and for
+each stored generated column. An identity column has no row, as in PostgreSQL.
+A default gets its oid when its column gets the default, and keeps it until
+the column or its table is dropped. `adbin` holds the default in a form that
+only tursopg reads, and `pg_get_expr(adbin, adrelid)` prints the default that
+the column has now. `ALTER TABLE ... DROP COLUMN` gives the later columns new
+numbers in `pg_attribute`, and `adnum` follows them.
 `pg_policy` is a stored table with one row for each row-level security
 policy. `polqual` and `polwithcheck` hold the conditions in a form that only
 tursopg reads, as a `pg_node_tree` is a form that only PostgreSQL reads.
@@ -133,6 +140,21 @@ tursopg reads, as a `pg_node_tree` is a form that only PostgreSQL reads.
 condition that it cannot print in that form, it prints the text that
 `CREATE POLICY` wrote. A policy that names `PUBLIC` and other roles has
 `polroles = '{0}'`, as in PostgreSQL.
+`pg_constraint` is a stored table with one row for each PRIMARY KEY, UNIQUE,
+FOREIGN KEY and CHECK constraint of a table. A constraint gets its oid when it
+is made and keeps it. It also shows the rows of the constraints of
+PostgreSQL's system catalogs, which come from the running binary. `conkey` and
+`confkey` are arrays of column numbers, and `conindid` is the index that
+PostgreSQL chooses when it makes the constraint. `ALTER TABLE ... DROP COLUMN`
+gives the later columns new numbers in `pg_attribute`, and `conkey` and
+`confkey` follow them. `conbin` holds the expression of a CHECK in a form that
+only tursopg reads, and `pg_get_expr(conbin, conrelid)` prints it.
+`conpfeqop`, `conppeqop` and `conffeqop` of a foreign key are NULL. The oids
+are in the order in which PostgreSQL makes the constraints of a table, but
+the CHECK constraints of a table come before those of its columns. Two
+constraints of a new table with the same name are refused with 42710. A
+table has no rows for its NOT NULL constraints (`contype` `n` in
+PostgreSQL 18), and a domain has no rows for its CHECK constraints.
 `pg_description` has the 3,675 built-in comments of PostgreSQL 18 and the
 comments that `COMMENT ON` stored. The built-in comments come from the running
 binary and are not stored in the database file, so a newer binary shows its own
@@ -152,6 +174,20 @@ lists. Dropping a relation, a
 column, a function or a schema deletes its comments. The public schema reports
 `pg_database_owner` as its owner, with CREATE and USAGE for that role and USAGE
 for PUBLIC. These are catalog defaults; role management is not implemented.
+`pg_depend` is a stored table. The statement that makes an object writes the
+rows of its dependencies, and the statement that drops it deletes them. It
+has these rows: a table depends on its schema; an index depends on its key
+columns, or on its PRIMARY KEY or UNIQUE constraint; a constraint depends on
+its columns, and a foreign key on the referenced columns and their index; a
+column default depends on its column and on each relation that it names; a
+sequence that a column owns depends on the column, with `deptype` `i` for the
+sequence of an identity column and `a` for the sequence of a serial column or
+of `ALTER SEQUENCE ... OWNED BY`. `pg_depend` also shows the rows of the
+objects of PostgreSQL itself, which come from the running binary.
+`refobjsubid` is the number of a column. `ALTER TABLE ... DROP COLUMN` gives
+the later columns new numbers in `pg_attribute`, and `refobjsubid` follows
+them. PostgreSQL has rows that tursopg does not have, such as the row of the
+row type of a table and the row of a sequence on its schema.
 `pg_depend` has the rows of each view's `_RETURN` rule: the rule is part of
 the view, and depends on each table and view that the view reads, as whole
 relations and not column by column. The rule is in `pg_rewrite` and the
@@ -337,8 +373,8 @@ Type mapping: serial, smallserial and bigserial (and serial2/4/8) become
 `int4`, `smallint` and `bigint` with `NOT NULL DEFAULT nextval(...)` and an
 implicit sequence named `<table>_<column>_seq`, or, when a relation of the
 schema has that name, the first of `<table>_<column>_seq1`, `..._seq2`, ...
-that none has. A primary key of one smallint, integer or bigint column is the
-rowid of its table and has no index of its own. boolean, smallint, integer, bigint, uuid, date, time, timestamp[tz], bytea, json, jsonb, inet,
+that none has. A primary key of one smallint, integer, bigint or oid column is the
+rowid of its table and has no index of its own. A negative integer that a single-row INSERT, an INSERT ... SELECT, an UPDATE or an upsert gives to an oid key fails with 22003, where PostgreSQL wraps it around, so that -1 is 4294967295 (`gaps/oid-primary-key.sqltest`). boolean, smallint, integer, bigint, uuid, date, time, timestamp[tz], bytea, json, jsonb, inet,
 cidr, macaddr, macaddr8 map to Turso custom types. varchar(n), char(n) and
 numeric(p,s) keep their type modifiers; type modifiers on any other type,
 including time(p), timestamp(p) and bit(n), are rejected. xml, tsvector/tsquery,
@@ -653,6 +689,7 @@ that pair, so Turso accepts a comparison that PostgreSQL rejects.
 | JSONB subscripting | ❌ Not supported | |
 | JSON data type | ✅ Supported | A value is stored as it is written, with its spaces, and only its syntax is checked, as in PostgreSQL. A cast to `json[]` checks each element so, and gives an array of json. Casts follow PostgreSQL's pg_cast rows. A json column, or a column of a domain over json, cannot be a column of an index, a UNIQUE constraint or a PRIMARY KEY: the statement fails with 42704, as in PostgreSQL |
 | array_to_json | ✅ Supported | |
+| json_array_length / jsonb_array_length | ✅ Supported | |
 | to_json / to_jsonb / row_to_json | 🟡 Partial | A value is written by its type, as PostgreSQL writes it; to_jsonb uses the jsonb output format. The row of a table, as `to_json(t)`, `to_json(t.*)` or `row_to_json(t [, pretty])`, is written as a JSON object, and is NULL when an outer join left it out. The row of a subquery, a view or a table without a rowid that an outer join can leave out fails with `0A000` |
 | json_strip_nulls | 🟡 Partial | Input nested deeper than 1000 levels errors with `stack depth limit exceeded`, where PostgreSQL's limit depends on `max_stack_depth`; a text or jsonb argument is accepted, where PostgreSQL only takes json; `jsonb_strip_nulls` is not supported |
 | json_each | 🟡 Partial | Returns `key` (text) and `value` (json), accepts WITH ORDINALITY and column aliases. The wire protocol describes `value` as `text` (OID 25), where PostgreSQL describes it as `json` (OID 114). Input nested deeper than 1000 levels errors with `stack depth limit exceeded`, where PostgreSQL's limit depends on `max_stack_depth`; a text or jsonb argument is accepted, where PostgreSQL only takes json. `jsonb_each`, `json_each_text`, `jsonb_each_text` and the other functions that return members are not supported |

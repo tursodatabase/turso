@@ -3359,3 +3359,15 @@ expect {
     1
     1.5
 }
+
+test count-subquery-compared-with-zero-raises-a-cast-error-after-a-match {
+    CREATE TABLE count_outer (id int PRIMARY KEY, x int);
+    CREATE TABLE count_inner (s text);
+    INSERT INTO count_outer VALUES (1, 1);
+    INSERT INTO count_inner VALUES ('1'), ('abc');
+    SELECT id FROM count_outer WHERE (SELECT count(*) FROM count_inner WHERE count_inner.s::int = count_outer.x) > 0;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type integer: "abc"
+}

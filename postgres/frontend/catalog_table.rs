@@ -22,6 +22,10 @@
 //! of the engine that read that table, and its unique indexes, thus see only
 //! rows that exist.
 //!
+//! A catalog without a unique index on integer columns, such as
+//! `pg_depend`, has no key. A statement cannot delete or replace a built-in
+//! row of such a catalog, and every query reads all its rows.
+//!
 //! Only some rows can be written (see [`Catalog::is_writable`]): a row of a
 //! pinned object cannot, and neither can a built-in row whose oid is that of
 //! another object in another release of PostgreSQL. A tombstone therefore
@@ -42,7 +46,7 @@ use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
 use turso_core::ast;
-use turso_core::dialect::parse_statement;
+use turso_core::dialect::{parse_statement, Dialect};
 use turso_core::native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule};
 use turso_core::schema::{BTreeTable, Column, Schema};
 use turso_core::types::{IOCompletions, IOResultOr, TextInput};
@@ -53,14 +57,15 @@ use turso_core::{
 use turso_ext::{
     ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode,
 };
+use turso_pg_catalog::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
 use turso_pg_catalog::{
-    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgDescription, PgEnum, PgIndex,
-    PgInitPrivs, PgNamespace, PgPolicy, PgSequence, RowObject, RowSink,
+    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgConstraint,
+    PgDepend, PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace, PgPolicy, PgSequence,
+    PgType, RowObject, RowSink,
 };
-use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
-use turso_sqlite::SqliteDialect;
 
 use crate::casts::CastType;
+use crate::catalog::{PostgresDialect, TypingMode};
 use crate::catalog_writer::CatalogWriter;
 use crate::error::sqlstate_error;
 use crate::schema_init::TableInit;
@@ -82,7 +87,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 7]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 11]> = LazyLock::new(|| {
     [
         // CREATE SCHEMA and DROP SCHEMA write it, and the schema loader
         // reads it.
@@ -92,6 +97,7 @@ static CATALOG_TABLES: LazyLock<[Catalog; 7]> = LazyLock::new(|| {
         Catalog::of::<PgDescription>(),
         // CREATE TYPE ... AS ENUM and DROP TYPE write it.
         Catalog::of::<PgEnum>(),
+        Catalog::of::<PgType>(),
         // No statement writes it yet. pg_dump compares the ACL of an object
         // with its row here.
         Catalog::of::<PgInitPrivs>(),
@@ -104,6 +110,18 @@ static CATALOG_TABLES: LazyLock<[Catalog; 7]> = LazyLock::new(|| {
         // CREATE POLICY, DROP POLICY and the statements that drop a table
         // with policies write it, and the load of the schema state reads it.
         Catalog::of::<PgPolicy>(),
+        // The statements that give a column a default and those that drop
+        // the column or its table write it, and the load of the schema
+        // state reads it.
+        Catalog::of::<PgAttrdef>(),
+        // The statements that create and drop a table, add a constraint or
+        // drop a column write it, and the load of the schema state reads it.
+        Catalog::of::<PgConstraint>(),
+        // The statements that create and drop a table, an index, a
+        // constraint, a column default, a view or an owned sequence write
+        // it, and the load of the schema state reads the owner of each
+        // sequence.
+        Catalog::of::<PgDepend>(),
     ]
 });
 
@@ -123,6 +141,16 @@ pub(crate) fn overlay_columns(name: &str) -> Option<Vec<Column>> {
         .iter()
         .find(|catalog| catalog.name() == name)?;
     Some(catalog.table.columns().to_vec())
+}
+
+/// The stored table uses int4 for regproc. The generated column types
+/// distinguish procedure references from ordinary integers for output.
+pub(crate) fn is_type_procedure(table: &str, column: &str) -> bool {
+    table == PgType::NAME
+        && catalog::<PgType>()
+            .table
+            .get_column(column)
+            .is_some_and(|(index, _)| PgType::COLUMN_TYPES[index] == "regproc")
 }
 
 /// Whether `name` is the name of a catalog of [`CATALOG_TABLES`].
@@ -161,8 +189,8 @@ pub(crate) fn create_missing_catalog_tables(
 /// A catalog of [`CATALOG_TABLES`]: what its [`CatalogTable`] says, and the
 /// SQL of its stored table.
 pub(crate) struct Catalog {
-    /// The catalog as core reads its `CREATE TABLE`: its name, its columns
-    /// and its rowid.
+    /// The catalog as core reads its `CREATE TABLE`: its name and its
+    /// columns.
     table: BTreeTable,
     /// For each column, how the overlay reads a value of a built-in row.
     readers: Vec<BuiltinReader>,
@@ -187,8 +215,10 @@ pub(crate) struct Catalog {
 
 impl Catalog {
     fn of<C: CatalogTable>() -> Self {
-        // The generator writes the SQL for the parser of the engine.
-        let table = BTreeTable::from_stored_sql(&SqliteDialect, C::CREATE_SQL, 0, false)
+        // The dialect reads the SQL as it reads the SQL of the stored
+        // table when it loads the schema of a database.
+        let table = catalog_dialect()
+            .parse_table_sql(C::CREATE_SQL, 0)
             .unwrap_or_else(|error| {
                 panic!("the CREATE TABLE of {} is malformed: {error}", C::NAME)
             });
@@ -202,7 +232,7 @@ impl Catalog {
         let readers = table.columns().iter().map(BuiltinReader::of).collect();
         let key = C::ROWS.key_columns();
         assert!(
-            (1..=TOMBSTONE_KEY_COLUMNS).contains(&key.len()),
+            key.len() <= TOMBSTONE_KEY_COLUMNS,
             "a tombstone holds the key of a row of {}",
             C::NAME
         );
@@ -213,7 +243,7 @@ impl Catalog {
             ObjectCatalog::Column(column) => vec![object.oid_column, column],
         };
         assert!(
-            object_columns.iter().all(|column| key.contains(column)),
+            key.is_empty() || object_columns.iter().all(|column| key.contains(column)),
             "the key of {} has the columns of the object of a row",
             C::NAME
         );
@@ -246,7 +276,10 @@ impl Catalog {
             create_sql,
             select_sql,
         };
-        catalog.deletable = (0..C::ROWS.len())
+        // A tombstone names a built-in row by its key, so a catalog without
+        // a key has none.
+        let deletable = if key.is_empty() { 0 } else { C::ROWS.len() };
+        catalog.deletable = (0..deletable)
             .filter(|&index| {
                 let mut row = Vec::new();
                 C::ROWS.row(index, &mut ValueRow(&mut row));
@@ -278,11 +311,6 @@ impl Catalog {
     /// The number of columns.
     fn column_count(&self) -> usize {
         self.table.columns().len()
-    }
-
-    /// Whether the key is the `oid` column, which is the rowid.
-    fn key_is_rowid(&self) -> bool {
-        self.table.get_rowid_alias_column().is_some()
     }
 
     /// The positions of the key columns.
@@ -400,7 +428,7 @@ impl Catalog {
         let writer = CatalogWriter::open_table(program, schema, TOMBSTONE_TABLE_NAME, 1)?
             .ok_or_else(|| {
                 sqlstate_error(
-                    SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+                    ERRCODE_READ_ONLY_SQL_TRANSACTION,
                     format!("the database has no {TOMBSTONE_TABLE_NAME} table"),
                     None,
                 )
@@ -524,15 +552,19 @@ impl BuiltinReader {
 /// the generator writes for a catalog.
 ///
 /// FIXME(registered-types): The generator writes the SQL of a catalog in
-/// the syntax of the engine, so it is parsed with the SQLite dialect. It
-/// names some types of PostgreSQL that the frontend registers, and writes
-/// a SQLite type (INTEGER, TEXT) for the others. Once it names each type,
-/// the PostgreSQL dialect parses this SQL.
+/// the syntax of the engine, as the engine stores the SQL of an internal
+/// table, so the internal dialect of the PostgreSQL dialect parses it.
+/// Once each column has its type, the generator writes PostgreSQL syntax.
 fn parse_catalog_sql(sql: &str) -> ast::Stmt {
-    match parse_statement(&SqliteDialect, sql) {
+    match parse_statement(catalog_dialect().get_internal_dialect().as_ref(), sql) {
         Ok(Some(ast::Cmd::Stmt(stmt))) => stmt,
         other => panic!("the generated statement {sql:?} does not parse: {other:?}"),
     }
+}
+
+/// The dialect that reads the SQL of a catalog.
+fn catalog_dialect() -> PostgresDialect {
+    PostgresDialect::with_typing(TypingMode::default())
 }
 
 /// `sql`, a `CREATE INDEX` statement that the generator writes for the
@@ -559,7 +591,7 @@ fn column_names(table: &BTreeTable) -> Vec<&str> {
 /// The virtual table of a catalog of [`CATALOG_TABLES`]. It has the columns
 /// of the catalog and the hidden system column `tableoid` after them.
 #[derive(Clone, Copy)]
-pub(crate) struct CatalogVTab(&'static Catalog);
+struct CatalogVTab(&'static Catalog);
 
 impl std::fmt::Debug for CatalogVTab {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -581,7 +613,7 @@ impl VirtualTableModule for CatalogVTab {
         let columns = create_sql
             .strip_suffix(") STRICT")
             .expect("the stored table of a catalog is STRICT");
-        Ok(format!("{columns}, tableoid INTEGER HIDDEN) STRICT"))
+        Ok(format!("{columns}, tableoid oid HIDDEN) STRICT"))
     }
 
     fn create(&self, _args: &[Value]) -> Result<Self::Table> {
@@ -607,6 +639,8 @@ impl VirtualTable for CatalogVTab {
             active: None,
             filter: Filter::Idle,
             current: Current::Done,
+            filtered: false,
+            builtin_rows: Vec::new(),
             row: Vec::new(),
         })
     }
@@ -714,7 +748,7 @@ impl RowSink for ValueRow<'_> {
 /// A cursor over the rows of a catalog: first the matching built-in rows
 /// without a tombstone, then the matching stored rows. It reads one row at a
 /// time.
-pub(crate) struct CatalogCursor {
+struct CatalogCursor {
     conn: Arc<Connection>,
     catalog: &'static Catalog,
     /// The built-in rows of the filter that the cursor did not read yet.
@@ -737,13 +771,28 @@ pub(crate) struct CatalogCursor {
     /// it returned IO.
     filter: Filter,
     current: Current,
-    /// The values of the current row, without `tableoid`.
+    /// Whether a filter ran on the cursor.
+    filtered: bool,
+    /// At the index of a built-in row, its values as the types of the
+    /// columns store them, once the cursor read the row. A conversion
+    /// parses text, and the cursor of the inner side of a join or of a
+    /// correlated subquery reads the same built-in rows for each outer row.
+    /// Empty until the cursor is filtered a second time, so that a cursor
+    /// that is filtered once keeps no rows.
+    builtin_rows: Vec<Option<Vec<Value>>>,
+    /// The values of the current row, without `tableoid`, when the row is
+    /// not in `builtin_rows`.
     row: Vec<Value>,
 }
 
 impl VirtualTableCursor for CatalogCursor {
     fn filter(&mut self, args: &[Value], _idx_str: Option<&str>, idx_num: i32) -> IOResultOr<bool> {
         if self.filter == Filter::Idle {
+            if self.filtered && self.builtin_rows.is_empty() {
+                self.builtin_rows
+                    .resize_with(self.catalog.rows.len(), || None);
+            }
+            self.filtered = true;
             let key_len = self.catalog.key().len();
             let prefix_len = usize::try_from(idx_num).unwrap_or(usize::MAX);
             if prefix_len > key_len || args.len() != prefix_len {
@@ -789,20 +838,11 @@ impl VirtualTableCursor for CatalogCursor {
         self.advance()
     }
 
-    /// The rowid of the current row. For a catalog whose key is `oid`, it
-    /// is the oid. For another catalog, it is the index of a built-in row
-    /// in the built-in rows plus 1, and minus the rowid of a stored row, so that
+    /// The rowid of the current row: the index of a built-in row in the
+    /// built-in rows plus 1, and minus the rowid of a stored row, so that
     /// no two rows have the same rowid.
     fn rowid(&self) -> i64 {
         match self.current {
-            Current::Builtin(_) | Current::Stored(_) if self.catalog.key_is_rowid() => {
-                match &self.row[0] {
-                    Value::Numeric(Numeric::Integer(oid)) => *oid,
-                    other => {
-                        unreachable!("the oid of a row of {} is {other:?}", self.catalog.name())
-                    }
-                }
-            }
             Current::Builtin(index) => index as i64 + 1,
             Current::Stored(rowid) => -rowid,
             Current::Done => 0,
@@ -814,13 +854,24 @@ impl VirtualTableCursor for CatalogCursor {
             Current::Done => Value::Null,
             // `tableoid` is the column after the columns of the catalog.
             _ if column == self.catalog.column_count() => Value::from_i64(self.catalog.table_oid),
-            _ => self.row[column].clone(),
+            _ => self.values()[column].clone(),
         };
         Ok(IOResult::Done(value))
     }
 }
 
 impl CatalogCursor {
+    /// The values of the current row, without `tableoid`.
+    fn values(&self) -> &[Value] {
+        match self.current {
+            Current::Builtin(index) if !self.builtin_rows.is_empty() => self.builtin_rows[index]
+                .as_deref()
+                .expect("advance converts a built-in row before it makes the row current"),
+            Current::Builtin(_) | Current::Stored(_) => &self.row,
+            Current::Done => unreachable!("{} has no current row", self.catalog.name()),
+        }
+    }
+
     /// Starts a filter that reads the rows whose key starts with `prefix`.
     /// Returns the first step of the filter.
     fn start(&mut self, prefix: &[i64]) -> Result<Filter> {
@@ -912,9 +963,16 @@ impl CatalogCursor {
     fn advance(&mut self) -> IOResultOr<bool> {
         let deleted = &self.deleted;
         if let Some(index) = self.builtin.find(|index| !deleted.contains(index)) {
-            self.row.clear();
-            self.catalog.rows.row(index, &mut ValueRow(&mut self.row));
-            self.catalog.convert_row(&self.conn, &mut self.row)?;
+            if self.builtin_rows.is_empty() {
+                self.row.clear();
+                self.catalog.rows.row(index, &mut ValueRow(&mut self.row));
+                self.catalog.convert_row(&self.conn, &mut self.row)?;
+            } else if self.builtin_rows[index].is_none() {
+                let mut row = Vec::with_capacity(self.catalog.column_count());
+                self.catalog.rows.row(index, &mut ValueRow(&mut row));
+                self.catalog.convert_row(&self.conn, &mut row)?;
+                self.builtin_rows[index] = Some(row);
+            }
             self.current = Current::Builtin(index);
             return Ok(IOResult::Done(true));
         }
@@ -1027,8 +1085,8 @@ mod tests {
         assert_eq!(
             description.create_sql,
             [
-                "CREATE TABLE pg_description (objoid INTEGER NOT NULL, \
-                 classoid INTEGER NOT NULL, objsubid int4 NOT NULL, \
+                "CREATE TABLE pg_description (objoid oid NOT NULL, \
+                 classoid oid NOT NULL, objsubid int4 NOT NULL, \
                  description text NOT NULL) STRICT",
                 "CREATE UNIQUE INDEX pg_description_o_c_o_index \
                  ON pg_description (objoid, classoid, objsubid)",
@@ -1039,12 +1097,20 @@ mod tests {
             "SELECT objoid, classoid, objsubid, description, rowid \
              FROM pg_description WHERE objoid = ?1 AND classoid = ?2"
         );
-        // A catalog whose key is its oid. pg_collation is not on the list,
-        // but its stored table would have this SQL.
+        // A catalog whose key is its oid has the oid as its PRIMARY KEY and
+        // no index on it. An int4 PRIMARY KEY is the rowid, which the types
+        // of PostgreSQL decide, so pg_collation has the rowid as its oid.
+        // pg_collation is not on the list, but its stored table would have
+        // this SQL.
         let collation = Catalog::of::<PgCollation>();
-        assert!(collation.key_is_rowid());
-        assert!(collation.create_sql[0]
-            .starts_with("CREATE TABLE pg_collation (oid INTEGER PRIMARY KEY,"));
+        assert!(collation.table.get_rowid_alias_column().is_some());
+        assert!(
+            collation.create_sql[0].starts_with("CREATE TABLE pg_collation (oid oid PRIMARY KEY,")
+        );
+        assert!(!collation
+            .create_sql
+            .iter()
+            .any(|sql| sql.contains("pg_collation_oid_index")));
         assert_eq!(
             collation.select_sql[1],
             format!(
@@ -1060,23 +1126,23 @@ mod tests {
         let overlay_sql = |catalog| CatalogVTab(catalog).schema(&[]).unwrap();
         assert_eq!(
             overlay_sql(catalog::<PgEnum>()),
-            "CREATE TABLE pg_enum (oid INTEGER PRIMARY KEY, enumtypid INTEGER NOT NULL, \
+            "CREATE TABLE pg_enum (oid oid PRIMARY KEY, enumtypid oid NOT NULL, \
              enumsortorder float4 NOT NULL, enumlabel name NOT NULL, \
-             tableoid INTEGER HIDDEN) STRICT"
+             tableoid oid HIDDEN) STRICT"
         );
         assert_eq!(
             overlay_sql(catalog::<PgInitPrivs>()),
-            "CREATE TABLE pg_init_privs (objoid INTEGER NOT NULL, classoid INTEGER NOT NULL, \
-             objsubid int4 NOT NULL, privtype \"char\" NOT NULL, initprivs TEXT NOT NULL, \
-             tableoid INTEGER HIDDEN) STRICT"
+            "CREATE TABLE pg_init_privs (objoid oid NOT NULL, classoid oid NOT NULL, \
+             objsubid int4 NOT NULL, privtype \"char\" NOT NULL, initprivs text NOT NULL, \
+             tableoid oid HIDDEN) STRICT"
         );
         let types: Vec<String> = overlay_columns("pg_namespace")
             .unwrap()
             .iter()
             .map(|column| column.ty_str.clone())
             .collect();
-        assert_eq!(types, ["INTEGER", "name", "INTEGER", "TEXT"]);
-        assert!(overlay_columns("pg_type").is_none());
+        assert_eq!(types, ["oid", "name", "oid", "text"]);
+        assert!(overlay_columns("pg_type").is_some());
     }
 
     /// The overlay gives a `"char"` and a vector as the type stores it,

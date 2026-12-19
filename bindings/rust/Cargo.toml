@@ -48,6 +48,7 @@ turso_sdk_kit = { path = "../../sdk-kit", version = "0.9.0-pre.10", default-feat
 ] }
 turso_sync_sdk_kit = { path = "../../sync/sdk-kit", version = "0.9.0-pre.10", default-features = false, optional = true }
 thiserror = { workspace = true }
+smallvec = "1.15.1"
 tracing-subscriber.workspace = true
 tracing.workspace = true
 

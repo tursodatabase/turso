@@ -37,6 +37,7 @@ use crate::catalog::{role_id_from_oid, role_name_by_oid, role_oid_by_name};
 use crate::catalog_table::catalog;
 use crate::catalog_writer::{CatalogWriter, Duplicates};
 use crate::error::sqlstate_error;
+use crate::roles::predefined::privileges_on_all_schemas;
 use crate::roles::{schema_roles, RoleCatalog};
 use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
 use crate::session::undefined_schema;
@@ -208,7 +209,7 @@ impl SchemaPrivilegeQuery {
                 "create with grant option" => (Privileges::CREATE, true),
                 _ => {
                     return Err(sqlstate_error(
-                        turso_pg_parser::sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
+                        turso_pg_catalog::errcodes::ERRCODE_INVALID_PARAMETER_VALUE,
                         format!("unrecognized privilege type: \"{chunk}\""),
                         None,
                     ))
@@ -253,7 +254,11 @@ pub(crate) fn role_has_schema_privileges(
         // entries and those of PUBLIC count.
         None => (vec![role], role == owner),
     };
-    let has_privilege = query
+    let has_privilege = role_id.is_some_and(|role| {
+        query
+            .privileges
+            .intersects(privileges_on_all_schemas(roles, role))
+    }) || query
         .privileges
         .iter()
         .any(|privilege| acl.grants(&acl_roles, privilege));
@@ -263,8 +268,9 @@ pub(crate) fn role_has_schema_privileges(
 /// Whether `role` has `privilege`, USAGE or CREATE, on `namespace`, as
 /// PostgreSQL's `object_aclcheck` decides: a superuser has every privilege,
 /// and any other role has those that the list gives it, PUBLIC, or a role
-/// whose privileges it inherits. The owner has no privilege that the list
-/// does not give it.
+/// whose privileges it inherits, and USAGE through `pg_read_all_data` or
+/// `pg_write_all_data`. The owner has no privilege that the list does not
+/// give it.
 pub(crate) fn role_has_namespace_privilege(
     schema: &Schema,
     namespace: NamespaceId,
@@ -276,6 +282,9 @@ pub(crate) fn role_has_namespace_privilege(
         return true;
     }
     let wanted = Privileges::named_of(Privileges::SCHEMA, &[privilege]);
+    if !wanted.is_empty() && privileges_on_all_schemas(roles, role).contains(wanted) {
+        return true;
+    }
     let (_, acl) = owner_and_acl(schema, namespace);
     !wanted.is_empty() && acl.grants(&acl_roles_of(roles, role), wanted)
 }
@@ -303,15 +312,21 @@ pub(crate) fn emit_grant_schemas(
             .ok_or_else(|| LimboError::InternalError(format!("schema {namespace:?} has no name")))?
             .to_string();
         let (owner, before) = owner_and_acl(schema, namespace);
-        if !has_privileges_of_owner(roles, current, owner) {
-            if before.gives_anything_to(&acl_roles_of(roles, current)) {
-                continue;
-            }
+        let is_owner = has_privileges_of_owner(roles, current, owner);
+        // The privileges that a predefined role gives on every schema
+        // count, as in PostgreSQL's `pg_namespace_aclmask`.
+        if !is_owner
+            && !before.gives_anything_to(&acl_roles_of(roles, current))
+            && privileges_on_all_schemas(roles, current).is_empty()
+        {
             return Err(LimboError::PermissionDenied(Box::new(
                 PermissionDenied::privilege(Action::Read, Object::Schema(name)),
             )));
         }
+        // A role without the privileges of the owner changes nothing, but
+        // the list is stored when the schema has none yet, as in PostgreSQL.
         let mut acl = before.clone();
+        let grantees: &[i64] = if is_owner { grantees } else { &[] };
         for &grantee in grantees {
             if revoke {
                 acl.revoke(grantee, named, owner);
@@ -497,7 +512,7 @@ pub(crate) fn schemas_naming_role(schema: &Schema, oid: i64) -> Vec<(i64, String
 
 /// Whether DROP SCHEMA of the built-in schema `namespace` deletes a stored
 /// row that replaced its built-in row, which has a tombstone already.
-pub(crate) fn replaces_builtin_row(schema: &Schema, namespace: NamespaceId) -> bool {
+pub(super) fn replaces_builtin_row(schema: &Schema, namespace: NamespaceId) -> bool {
     builtin_row(namespace).is_some()
         && schema_state(schema)
             .is_some_and(|state| state.namespace_acls.stored.contains_key(&namespace))
@@ -505,7 +520,7 @@ pub(crate) fn replaces_builtin_row(schema: &Schema, namespace: NamespaceId) -> b
 
 /// Emits the instruction that forgets the privileges of `namespace`, which
 /// the statement drops.
-pub(crate) fn emit_forget(program: &mut ProgramBuilder, namespace: NamespaceId) {
+pub(super) fn emit_forget(program: &mut ProgramBuilder, namespace: NamespaceId) {
     emit_catalog_apply(program, NamespaceAclDropped { namespace }, vec![]);
 }
 

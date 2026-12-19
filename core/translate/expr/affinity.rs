@@ -18,11 +18,11 @@ bitflags! {
 }
 
 impl StorageClassMask {
-    pub const fn from_numeric() -> Self {
+    const fn from_numeric() -> Self {
         Self::NUMERIC
     }
 
-    pub const fn from_text() -> Self {
+    const fn from_text() -> Self {
         Self::TEXT
     }
 
@@ -30,20 +30,20 @@ impl StorageClassMask {
         Self::BLOB
     }
 
-    pub const fn from_null() -> Self {
+    pub(in crate::translate) const fn from_null() -> Self {
         Self::empty()
     }
 
-    pub fn has_numeric(&self) -> bool {
+    pub(in crate::translate) fn has_numeric(&self) -> bool {
         self.contains(Self::NUMERIC)
     }
 
-    pub fn has_text(&self) -> bool {
+    pub(in crate::translate) fn has_text(&self) -> bool {
         self.contains(Self::TEXT)
     }
 
     #[allow(dead_code)]
-    pub fn has_blob(&self) -> bool {
+    fn has_blob(&self) -> bool {
         self.contains(Self::BLOB)
     }
 }
@@ -257,7 +257,7 @@ pub(crate) fn do_comparison_affinity(lhs: Affinity, rhs: Affinity) -> Affinity {
 }
 
 /// Returns the [Affinity] to be used to compare two terms.
-pub fn comparison_affinity(
+pub(crate) fn comparison_affinity(
     lhs: impl HasComparableAffinity,
     rhs: impl HasComparableAffinity,
     metadata: &impl ExprProperties,

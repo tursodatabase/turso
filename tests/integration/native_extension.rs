@@ -1865,6 +1865,33 @@ fn native_writes_yield_and_keep_existing_transaction_callbacks() {
     assert_eq!(events.lock().last(), Some(&"destroy"));
 }
 
+/// A write to a virtual table needs a statement journal, also for one row,
+/// because the module can fail on each row. SQLite calls sqlite3MayAbort()
+/// for each write to a virtual table.
+#[test]
+fn native_writes_need_statement_journal() {
+    let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)).native_module(
+        "native_store",
+        VTabKind::VirtualTable,
+        RowsModule {
+            queue: Arc::new(Mutex::new(Vec::new())),
+            rows: Arc::new(Mutex::new(Vec::new())),
+            events: Arc::new(Mutex::new(Vec::new())),
+            writable: true,
+        },
+    ));
+    conn.execute("CREATE VIRTUAL TABLE store USING native_store")
+        .unwrap();
+    for sql in [
+        "INSERT INTO store(value) VALUES (13)",
+        "INSERT INTO store(value) VALUES (13), (27)",
+        "UPDATE store SET value = value + 1 WHERE rowid = 1",
+        "DELETE FROM store WHERE rowid = 2",
+    ] {
+        assert!(crate::stmt_journal::needs_stmt_journal(&conn, sql), "{sql}");
+    }
+}
+
 #[test]
 fn native_insert_returning_writes_and_returns_every_row() {
     let queue = Arc::new(Mutex::new(Vec::new()));

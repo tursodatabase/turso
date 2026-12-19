@@ -30,7 +30,7 @@ use turso_core::{Insn, LimboError, Numeric, ProgramBuilder, Result, Value};
 use turso_pg_catalog::{CatalogTable, PgIndex};
 
 use crate::catalog_table::catalog;
-use crate::catalog_writer::{CatalogWriter, Duplicates};
+use crate::catalog_writer::{emit_oid_reference, CatalogWriter, Duplicates};
 use crate::pg_type::{int2vector_value, oidvector_value};
 
 const INDEXRELID_COLUMN: usize = 0;
@@ -204,24 +204,8 @@ pub(crate) fn emit_new_index(
         if !present {
             continue;
         }
-        // The text is the JSON of a `StoredExpression` with the oid of the
-        // index, which the statement only has in a register.
-        let dest = row.column(column);
-        program.emit_insn(Insn::String8 {
-            value: format!("{{\"{key}\":"),
-            dest,
-        });
-        program.emit_insn(Insn::Concat {
-            lhs: dest,
-            rhs: oid_reg,
-            dest,
-        });
-        let end_reg = program.emit_string8_new_reg("}".to_string());
-        program.emit_insn(Insn::Concat {
-            lhs: dest,
-            rhs: end_reg,
-            dest,
-        });
+        // The text is the JSON of a `StoredExpression`.
+        emit_oid_reference(program, key, oid_reg, row.column(column));
     }
     writer.insert(program, &row);
     Ok(())

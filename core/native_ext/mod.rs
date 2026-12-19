@@ -77,7 +77,7 @@ impl OpenOptions {
 #[derive(Clone, Default)]
 pub struct NativeExtensions {
     pub functions: Vec<Arc<ExternalFunc>>,
-    pub functions_by_id: Vec<(crate::ast::FunctionId, Arc<ExternalFunc>)>,
+    pub(crate) functions_by_id: Vec<(crate::ast::FunctionId, Arc<ExternalFunc>)>,
     modules: Vec<(String, Arc<crate::ext::VTabImpl>)>,
     overlays: Vec<(String, Arc<crate::ext::VTabImpl>)>,
 }

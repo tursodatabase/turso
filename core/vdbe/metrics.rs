@@ -68,7 +68,8 @@ impl CursorWork {
 /// load and a store, not an atomic read-modify-write. The atomics only make the type
 /// `Sync`.
 #[derive(Debug, Default)]
-pub struct CursorWorkCounters {
+#[cfg_attr(not(debug_assertions), expect(dead_code))]
+pub(crate) struct CursorWorkCounters {
     #[cfg(debug_assertions)]
     mvcc_entries_examined: AtomicU64,
     #[cfg(debug_assertions)]
@@ -223,11 +224,11 @@ impl<'a> CursorWorkRef<'a> {
         }
     }
 
-    pub(crate) fn is_zero(self) -> bool {
+    pub(super) fn is_zero(self) -> bool {
         self.get() == CursorWork::default()
     }
 
-    pub(crate) fn reset(self) {
+    pub(super) fn reset(self) {
         #[cfg(debug_assertions)]
         for counter in [
             &self.counters.mvcc_entries_examined,
@@ -248,8 +249,8 @@ pub struct HashJoinMetrics {
     // Spill metrics
     pub spill_bytes_written: u64,
     pub spill_chunks: u64,
-    pub spill_max_chunks_per_partition: u64,
-    pub spill_max_partition_bytes: u64,
+    pub(super) spill_max_chunks_per_partition: u64,
+    pub(super) spill_max_partition_bytes: u64,
 
     // Load metrics
     pub load_bytes_read: u64,
@@ -258,12 +259,12 @@ pub struct HashJoinMetrics {
     pub probe_calls: u64,
 
     // Grace hash join metrics
-    pub probe_spill_bytes_written: u64,
-    pub probe_spill_chunks: u64,
+    pub(super) probe_spill_bytes_written: u64,
+    pub(super) probe_spill_chunks: u64,
     pub grace_partitions_processed: u64,
-    pub grace_probe_rows_streamed: u64,
-    pub grace_probe_rows_buffered: u64,
-    pub grace_matches: u64,
+    pub(super) grace_probe_rows_streamed: u64,
+    pub(super) grace_probe_rows_buffered: u64,
+    grace_matches: u64,
 }
 
 impl HashJoinMetrics {
@@ -317,11 +318,11 @@ pub struct StatementMetrics {
     // Execution statistics
     pub vm_steps: u64,
     pub insn_executed: u64,
-    pub reprepares: u64,
+    pub(crate) reprepares: u64,
     /// Number of `Init` instructions executed, as SQLite counts
     /// SQLITE_STMTSTATUS_RUN: one per run plus one per trigger or foreign
     /// key action program started.
-    pub runs: u64,
+    pub(crate) runs: u64,
 
     // Table scan metrics
     pub fullscan_steps: u64,
@@ -329,7 +330,7 @@ pub struct StatementMetrics {
 
     // Sort and filter operations
     pub sort_operations: u64,
-    pub filter_operations: u64,
+    pub(super) filter_operations: u64,
 
     // B-tree operations
     pub btree_seeks: u64,
@@ -343,8 +344,9 @@ pub struct StatementMetrics {
     /// rewind to avoid double-counting. Exposed as `sqlite3_search_count`.
     pub search_count: i64,
 
-    // Hash join spill/probe metrics
-    pub hash_join: HashJoinMetrics,
+    /// Hash join spill/probe metrics. Only statements with a hash table write
+    /// them, so they are boxed at the first write: see [Self::hash_join_mut].
+    pub hash_join: Option<Box<HashJoinMetrics>>,
 
     /// Work inside the operations of MVCC cursors.
     pub cursor_work: CursorWork,
@@ -353,6 +355,21 @@ pub struct StatementMetrics {
 impl StatementMetrics {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The hash join metrics, for a write. The first call makes them.
+    pub(super) fn hash_join_mut(
+        &mut self,
+    ) -> Result<&mut HashJoinMetrics, crate::alloc::AllocError> {
+        if self.hash_join.is_none() {
+            self.hash_join = Some(crate::alloc::TursoTryNewExt::try_new(
+                HashJoinMetrics::default(),
+            )?);
+        }
+        Ok(self
+            .hash_join
+            .as_deref_mut()
+            .expect("the hash join metrics were made above"))
     }
 
     /// Get total row operations
@@ -381,7 +398,14 @@ impl StatementMetrics {
         self.btree_next = self.btree_next.wrapping_add(other.btree_next);
         self.btree_prev = self.btree_prev.wrapping_add(other.btree_prev);
         self.search_count = self.search_count.wrapping_add(other.search_count);
-        self.hash_join.merge(&other.hash_join);
+        if let Some(other_hash_join) = other.hash_join.as_deref() {
+            match self.hash_join.as_deref_mut() {
+                Some(hash_join) => hash_join.merge(other_hash_join),
+                // A merge cannot fail, so this copy is not a fallible allocation.
+                // Only a statement that ran a hash join has these metrics.
+                None => self.hash_join = Some(Box::new(other_hash_join.clone())),
+            }
+        }
         self.cursor_work.merge(&other.cursor_work);
     }
 
@@ -416,54 +440,48 @@ impl fmt::Display for StatementMetrics {
         writeln!(f, "    Next:             {}", self.btree_next)?;
         writeln!(f, "    Prev:             {}", self.btree_prev)?;
         writeln!(f, "  Hash Join:")?;
-        writeln!(
-            f,
-            "    Spill bytes:      {}",
-            self.hash_join.spill_bytes_written
-        )?;
-        writeln!(f, "    Spill chunks:     {}", self.hash_join.spill_chunks)?;
+        let no_hash_join = HashJoinMetrics::default();
+        let hash_join = self.hash_join.as_deref().unwrap_or(&no_hash_join);
+        writeln!(f, "    Spill bytes:      {}", hash_join.spill_bytes_written)?;
+        writeln!(f, "    Spill chunks:     {}", hash_join.spill_chunks)?;
         writeln!(
             f,
             "    Max chunks/part:  {}",
-            self.hash_join.spill_max_chunks_per_partition
+            hash_join.spill_max_chunks_per_partition
         )?;
         writeln!(
             f,
             "    Max part bytes:   {}",
-            self.hash_join.spill_max_partition_bytes
+            hash_join.spill_max_partition_bytes
         )?;
-        writeln!(
-            f,
-            "    Load bytes:       {}",
-            self.hash_join.load_bytes_read
-        )?;
-        writeln!(f, "    Probes:           {}", self.hash_join.probe_calls)?;
+        writeln!(f, "    Load bytes:       {}", hash_join.load_bytes_read)?;
+        writeln!(f, "    Probes:           {}", hash_join.probe_calls)?;
         writeln!(
             f,
             "    Probe spill bytes: {}",
-            self.hash_join.probe_spill_bytes_written
+            hash_join.probe_spill_bytes_written
         )?;
         writeln!(
             f,
             "    Probe spill chunks: {}",
-            self.hash_join.probe_spill_chunks
+            hash_join.probe_spill_chunks
         )?;
         writeln!(
             f,
             "    Grace partitions:  {}",
-            self.hash_join.grace_partitions_processed
+            hash_join.grace_partitions_processed
         )?;
         writeln!(
             f,
             "    Grace streamed:    {}",
-            self.hash_join.grace_probe_rows_streamed
+            hash_join.grace_probe_rows_streamed
         )?;
         writeln!(
             f,
             "    Grace buffered:    {}",
-            self.hash_join.grace_probe_rows_buffered
+            hash_join.grace_probe_rows_buffered
         )?;
-        writeln!(f, "    Grace matches:     {}", self.hash_join.grace_matches)?;
+        writeln!(f, "    Grace matches:     {}", hash_join.grace_matches)?;
         // The cursor work counters exist in debug builds only.
         #[cfg(debug_assertions)]
         {
@@ -499,14 +517,14 @@ impl fmt::Display for StatementMetrics {
 #[derive(Debug, Default, Clone)]
 pub struct ConnectionMetrics {
     /// Total number of statements executed
-    pub total_statements: u64,
+    total_statements: u64,
 
     /// Aggregate metrics from all statements
     pub aggregate: StatementMetrics,
 
     /// High-water marks for monitoring
-    pub max_vm_steps_per_statement: u64,
-    pub max_rows_read_per_statement: u64,
+    max_vm_steps_per_statement: u64,
+    max_rows_read_per_statement: u64,
 }
 
 impl ConnectionMetrics {
@@ -515,7 +533,7 @@ impl ConnectionMetrics {
     }
 
     /// Record a completed statement's metrics (borrows, no clone).
-    pub fn record_statement(&mut self, metrics: &StatementMetrics) {
+    pub(crate) fn record_statement(&mut self, metrics: &StatementMetrics) {
         self.total_statements = self.total_statements.wrapping_add(1);
 
         // Update high-water marks
@@ -566,7 +584,7 @@ mod tests {
         m1.btree_table_seeks = 3;
         m1.btree_index_seeks = 4;
         m1.btree_deferred_seeks = 2;
-        m1.hash_join.spill_bytes_written = 42;
+        m1.hash_join_mut().unwrap().spill_bytes_written = 42;
 
         let mut m2 = StatementMetrics::new();
         m2.rows_read = 200;
@@ -574,8 +592,8 @@ mod tests {
         m2.btree_table_seeks = 5;
         m2.btree_index_seeks = 6;
         m2.btree_deferred_seeks = 1;
-        m2.hash_join.spill_bytes_written = 8;
-        m2.hash_join.spill_max_partition_bytes = 1024;
+        m2.hash_join_mut().unwrap().spill_bytes_written = 8;
+        m2.hash_join_mut().unwrap().spill_max_partition_bytes = 1024;
 
         m1.merge(&m2);
         assert_eq!(m1.rows_read, 300);
@@ -583,8 +601,9 @@ mod tests {
         assert_eq!(m1.btree_table_seeks, 8);
         assert_eq!(m1.btree_index_seeks, 10);
         assert_eq!(m1.btree_deferred_seeks, 3);
-        assert_eq!(m1.hash_join.spill_bytes_written, 50);
-        assert_eq!(m1.hash_join.spill_max_partition_bytes, 1024);
+        let hash_join = m1.hash_join.as_deref().unwrap();
+        assert_eq!(hash_join.spill_bytes_written, 50);
+        assert_eq!(hash_join.spill_max_partition_bytes, 1024);
     }
 
     #[test]

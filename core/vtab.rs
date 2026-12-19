@@ -74,7 +74,7 @@ impl VirtualTable {
     /// implementation. Schema dialects use this to construct catalog tables
     /// (e.g. a `pg_catalog` surface) with a non-table-valued-function kind
     /// and install them through [`crate::dialect::Dialect::schema_builder`].
-    pub fn new_internal(
+    fn new_internal(
         name: String,
         columns: &[ast::ColumnDefinition],
         kind: VTabKind,
@@ -187,7 +187,7 @@ impl VirtualTable {
         Ok(Arc::new(vtab))
     }
 
-    pub(crate) fn resolve_columns(
+    fn resolve_columns(
         dialect: &(impl crate::dialect::Dialect + ?Sized),
         schema: String,
     ) -> crate::Result<(Vec<Column>, bool)> {
@@ -224,6 +224,7 @@ impl VirtualTable {
             columns.push(Column::from_definition(
                 definition,
                 FromDefinitionFlags::empty(),
+                false,
             )?);
         }
         // Like SQLite, HIDDEN marks the column and is not part of its declared type.
@@ -351,7 +352,7 @@ pub struct VirtualTableCursor {
 crate::assert::assert_send_sync!(VirtualTableCursor);
 
 impl VirtualTableCursor {
-    pub(crate) fn new_pragma(cursor: PragmaVirtualTableCursor) -> Self {
+    fn new_pragma(cursor: PragmaVirtualTableCursor) -> Self {
         Self {
             inner: VirtualTableCursorInner::Pragma(Box::new(cursor)),
             null_flag: false,
@@ -359,7 +360,7 @@ impl VirtualTableCursor {
         }
     }
 
-    pub(crate) fn new_external(cursor: crate::ext::ExtensionCursor) -> Self {
+    fn new_external(cursor: crate::ext::ExtensionCursor) -> Self {
         Self {
             inner: VirtualTableCursorInner::External(cursor),
             null_flag: false,
@@ -367,7 +368,7 @@ impl VirtualTableCursor {
         }
     }
 
-    pub(crate) fn new_internal(cursor: Arc<RwLock<dyn InternalVirtualTableCursor>>) -> Self {
+    fn new_internal(cursor: Arc<RwLock<dyn InternalVirtualTableCursor>>) -> Self {
         Self {
             inner: VirtualTableCursorInner::Internal(cursor),
             null_flag: false,
@@ -381,12 +382,6 @@ impl VirtualTableCursor {
 
     pub(crate) fn get_null_flag(&self) -> bool {
         self.null_flag
-    }
-
-    /// Whether this is the cursor of an internal virtual table, whose filter
-    /// starts a new scan each time.
-    pub(crate) fn is_internal(&self) -> bool {
-        matches!(&self.inner, VirtualTableCursorInner::Internal(_))
     }
 
     pub(crate) fn needs_close_at_done(&self) -> bool {
@@ -682,7 +677,7 @@ impl ExtVirtualTable {
     }
 }
 
-pub struct ExtVirtualTableCursor {
+pub(crate) struct ExtVirtualTableCursor {
     cursor: NonNull<c_void>,
     // the core `[Connection]` pointer the vtab module needs to
     // query other internal tables.

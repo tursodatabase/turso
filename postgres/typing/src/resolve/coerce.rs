@@ -1,25 +1,19 @@
 // Translated from PostgreSQL 18.6, src/backend/parser/parse_coerce.c and src/backend/catalog/pg_inherits.c. See licenses/postgres-license.md.
 
-use super::catalog::{
-    get_base_type, get_element_type, get_type_category_preferred, is_complex, is_polymorphic_type,
-    is_polymorphic_type_family1, typeid_type_is_composite, CastMethod, Catalog, TypeKind,
-    ANYARRAYOID, ANYCOMPATIBLEARRAYOID, ANYCOMPATIBLEMULTIRANGEOID, ANYCOMPATIBLENONARRAYOID,
-    ANYCOMPATIBLEOID, ANYCOMPATIBLERANGEOID, ANYELEMENTOID, ANYENUMOID, ANYMULTIRANGEOID,
-    ANYNONARRAYOID, ANYOID, ANYRANGEOID, INT2VECTOROID, INTERNALOID, INVALID_OID, OIDVECTOROID,
-    RECORDARRAYOID, RECORDOID, TYPCATEGORY_INVALID, TYPCATEGORY_STRING, UNKNOWNOID,
-};
+use super::catalog::*;
 use super::{ArgCoercion, Reason};
 use crate::Coercion as CoercionContext;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CoercionPathType {
+pub(super) enum CoercionPathType {
     None,
     Func(i64),
     RelabelType,
     CoerceViaIo,
+    Array,
 }
 
-pub fn coerce_type(
+pub(super) fn coerce_type(
     catalog: &dyn Catalog,
     input_type_id: i64,
     target_type_id: i64,
@@ -59,6 +53,7 @@ pub fn coerce_type(
 
     let coercion = match find_coercion_pathway(catalog, target_type_id, input_type_id, ccontext)? {
         CoercionPathType::None => None,
+        CoercionPathType::Array => return Err(Reason::Array),
         CoercionPathType::Func(func_id) => Some(ArgCoercion::Function(func_id)),
         CoercionPathType::CoerceViaIo => Some(ArgCoercion::ViaInputOutput),
         CoercionPathType::RelabelType => Some(ArgCoercion::Relabel),
@@ -80,9 +75,7 @@ pub fn coerce_type(
         return Err(Reason::Composite);
     }
 
-    if type_inherits_from(catalog, input_type_id, target_type_id)?
-        || type_is_of_typed_table(catalog, input_type_id)?
-    {
+    if catalog.inherits(input_type_id, target_type_id) {
         return Err(Reason::Composite);
     }
 
@@ -137,20 +130,18 @@ pub fn can_coerce_type(
         }
 
         if input_type_id == RECORDOID && is_complex(catalog, target_type_id)? {
-            return Err(Reason::Composite);
+            continue;
         }
 
         if target_type_id == RECORDOID && is_complex(catalog, input_type_id)? {
-            return Err(Reason::Composite);
+            continue;
         }
 
         if target_type_id == RECORDARRAYOID && is_complex_array(catalog, input_type_id)? {
-            return Err(Reason::Composite);
+            continue;
         }
 
-        if type_inherits_from(catalog, input_type_id, target_type_id)?
-            || type_is_of_typed_table(catalog, input_type_id)?
-        {
+        if catalog.inherits(input_type_id, target_type_id) {
             continue;
         }
 
@@ -164,7 +155,7 @@ pub fn can_coerce_type(
     Ok(true)
 }
 
-pub fn is_element_polymorphic_type(type_id: i64) -> bool {
+pub(super) fn is_element_polymorphic_type(type_id: i64) -> bool {
     [ANYELEMENTOID, ANYNONARRAYOID, ANYENUMOID].contains(&type_id)
 }
 
@@ -273,7 +264,7 @@ pub fn is_preferred_type(
     }
 }
 
-pub fn find_coercion_pathway(
+pub(super) fn find_coercion_pathway(
     catalog: &dyn Catalog,
     target_type_id: i64,
     source_type_id: i64,
@@ -316,7 +307,7 @@ pub fn find_coercion_pathway(
                 let elempathtype =
                     find_coercion_pathway(catalog, target_elem, source_elem, ccontext)?;
                 if elempathtype != CoercionPathType::None {
-                    return Err(Reason::Array);
+                    return Ok(CoercionPathType::Array);
                 }
             }
         }
@@ -338,27 +329,4 @@ fn is_complex_array(catalog: &dyn Catalog, typid: i64) -> Result<bool, Reason> {
     let elemtype = get_element_type(catalog, typid);
 
     Ok(elemtype != INVALID_OID && is_complex(catalog, elemtype)?)
-}
-
-fn type_is_of_typed_table(catalog: &dyn Catalog, reltype_id: i64) -> Result<bool, Reason> {
-    if is_complex(catalog, reltype_id)? {
-        return Err(Reason::Composite);
-    }
-
-    Ok(false)
-}
-
-fn type_inherits_from(
-    catalog: &dyn Catalog,
-    subclass_type_id: i64,
-    superclass_type_id: i64,
-) -> Result<bool, Reason> {
-    if !is_complex(catalog, subclass_type_id)? {
-        return Ok(false);
-    }
-    if !typeid_type_is_composite(catalog, superclass_type_id)? {
-        return Ok(false);
-    }
-
-    Err(Reason::Composite)
 }

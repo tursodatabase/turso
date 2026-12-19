@@ -66,7 +66,7 @@ fn num_word(value: i64) -> String {
     }
 }
 
-pub(crate) fn cash_words(cents: Cash) -> String {
+fn cash_words(cents: Cash) -> String {
     let mut text = String::new();
     if cents < 0 {
         text.push_str("minus ");

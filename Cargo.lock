@@ -7171,6 +7171,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "serde_json",
+ "smallvec",
  "tempfile",
  "thiserror 2.0.16",
  "tokio",
@@ -7231,6 +7232,7 @@ name = "turso_ast"
 version = "0.9.0-pre.10"
 dependencies = [
  "bitflags 2.13.2",
+ "compact_str",
  "miette",
  "serde",
  "strum",
@@ -7323,6 +7325,7 @@ dependencies = [
  "cfg_aliases",
  "cfg_block",
  "chrono",
+ "compact_str",
  "crc32c",
  "crc32fast",
  "crossbeam-epoch",
@@ -7452,6 +7455,7 @@ dependencies = [
  "anodized",
  "bitflags 2.13.2",
  "chrono",
+ "getrandom 0.4.2",
  "hex",
  "parking_lot",
  "pg_query",
@@ -7557,6 +7561,7 @@ dependencies = [
  "turso_core",
  "turso_macros",
  "turso_pg",
+ "turso_pg_catalog",
  "turso_pg_client",
  "turso_pg_parser",
 ]

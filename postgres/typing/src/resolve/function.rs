@@ -2,9 +2,8 @@
 
 use super::candidates::{funcname_get_candidates, FuncCandidate, FunctionName};
 use super::catalog::{
-    get_base_type, get_type_category_preferred, is_complex, is_polymorphic_type,
-    typeid_type_is_composite, Catalog, INTERNALOID, INVALID_OID, RECORDOID, TYPCATEGORY_INVALID,
-    TYPCATEGORY_STRING, UNKNOWNOID,
+    get_base_type, get_type_category_preferred, is_complex, is_polymorphic_type, Catalog,
+    INTERNALOID, INVALID_OID, RECORDOID, TYPCATEGORY_INVALID, TYPCATEGORY_STRING, UNKNOWNOID,
 };
 use super::coerce::{
     can_coerce_type, coerce_type, find_coercion_pathway, is_element_polymorphic_type,
@@ -17,7 +16,7 @@ use crate::Coercion as CoercionContext;
 const FUNC_MAX_ARGS: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FuncDetailCode {
+enum FuncDetailCode {
     NotFound,
     Multiple,
     Normal,
@@ -28,17 +27,17 @@ pub enum FuncDetailCode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FuncDetail {
-    pub code: FuncDetailCode,
-    pub funcid: i64,
-    pub rettype: i64,
-    pub true_typeids: Vec<i64>,
+struct FuncDetail {
+    code: FuncDetailCode,
+    funcid: i64,
+    rettype: i64,
+    true_typeids: Vec<i64>,
     /// How many of the arguments a variadic parameter takes, 0 for a row that
     /// is not variadic.
-    pub nvargs: usize,
+    nvargs: usize,
 }
 
-pub fn parse_func_or_column(
+pub(super) fn parse_func_or_column(
     catalog: &dyn Catalog,
     funcname: FunctionName<'_>,
     fargs: &[ArgType],
@@ -132,7 +131,7 @@ pub enum CallResult {
 /// for a function, an aggregate or a window function. `None` when no row is
 /// picked, or the result type is polymorphic, except for an aggregate (see
 /// `CallResult::Argument`), or `internal`.
-pub fn call_result(
+pub(super) fn call_result(
     catalog: &dyn Catalog,
     funcname: FunctionName<'_>,
     fargs: &[ArgType],
@@ -167,7 +166,7 @@ fn actual_types(fargs: &[ArgType]) -> Vec<i64> {
         .collect()
 }
 
-pub fn func_get_detail(
+fn func_get_detail(
     catalog: &dyn Catalog,
     funcname: FunctionName<'_>,
     argtypes: &[i64],
@@ -270,7 +269,7 @@ pub fn func_get_detail(
     })
 }
 
-pub fn func_match_argtypes(
+fn func_match_argtypes(
     catalog: &dyn Catalog,
     input_typeids: &[i64],
     raw_candidates: Vec<FuncCandidate>,
@@ -291,7 +290,7 @@ pub fn func_match_argtypes(
     Ok(candidates)
 }
 
-pub fn func_select_candidate(
+fn func_select_candidate(
     catalog: &dyn Catalog,
     input_typeids: &[i64],
     mut candidates: Vec<FuncCandidate>,
@@ -482,7 +481,7 @@ fn keep_candidates_with_most_matches(
     Ok(kept)
 }
 
-pub fn make_fn_arguments(
+fn make_fn_arguments(
     catalog: &dyn Catalog,
     actual_arg_types: &[i64],
     declared_arg_types: &[i64],
@@ -510,14 +509,14 @@ fn func_name_as_type(catalog: &dyn Catalog, funcname: &str) -> Result<Option<i64
         return Ok(None);
     };
 
-    if typeid_type_is_composite(catalog, typid)? {
+    if is_complex(catalog, typid)? {
         return Ok(None);
     }
 
     Ok(Some(typid))
 }
 
-pub fn func_signature_string(catalog: &dyn Catalog, funcname: &str, argtypes: &[i64]) -> String {
+fn func_signature_string(catalog: &dyn Catalog, funcname: &str, argtypes: &[i64]) -> String {
     let mut argbuf = format!("{funcname}(");
 
     for (i, &argtype) in argtypes.iter().enumerate() {

@@ -3,8 +3,8 @@
 
 use crate::error::sqlstate_error;
 use turso_core::{LimboError, Result};
+use turso_pg_catalog::errcodes::{ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_PARAMETER_VALUE};
 use turso_pg_parser::datetime_unit::DatetimeUnit;
-use turso_pg_parser::sqlstate::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE};
 use turso_pg_parser::translator::clip_to_identifier_length;
 
 /// The unit of a truncation, and its name as PostgreSQL writes it in an error.
@@ -23,7 +23,7 @@ pub(super) fn lower_identifier(units: &str) -> String {
 
 pub(super) fn not_recognized(name: &str, type_name: &str) -> LimboError {
     sqlstate_error(
-        SQLSTATE_INVALID_PARAMETER_VALUE,
+        ERRCODE_INVALID_PARAMETER_VALUE,
         format!("unit \"{name}\" not recognized for type {type_name}"),
         None,
     )
@@ -31,7 +31,7 @@ pub(super) fn not_recognized(name: &str, type_name: &str) -> LimboError {
 
 pub(super) fn not_supported(name: &str, type_name: &str, detail: Option<String>) -> LimboError {
     sqlstate_error(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        ERRCODE_FEATURE_NOT_SUPPORTED,
         format!("unit \"{name}\" not supported for type {type_name}"),
         detail,
     )

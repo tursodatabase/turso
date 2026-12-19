@@ -340,7 +340,7 @@ impl TempFile {
     /// When temp_store is Memory, uses in-memory storage.
     /// When temp_store is Default or File, uses file-based storage when
     /// available. In `no-fs` builds, temp storage always falls back to memory.
-    pub fn with_temp_store(io: &Arc<dyn IO>, temp_store: crate::TempStore) -> Result<Self> {
+    pub(crate) fn with_temp_store(io: &Arc<dyn IO>, temp_store: crate::TempStore) -> Result<Self> {
         #[cfg(not(target_family = "wasm"))]
         {
             #[cfg(not(feature = "fs"))]
@@ -674,7 +674,7 @@ impl<'a> WriteBatch<'a> {
     }
 
     #[inline]
-    pub fn writev(&mut self, pos: u64, bufs: &'a [Arc<Buffer>]) {
+    pub(crate) fn writev(&mut self, pos: u64, bufs: &'a [Arc<Buffer>]) {
         if !bufs.is_empty() {
             self.ops.push(WriteOp { pos, bufs });
         }
@@ -692,7 +692,7 @@ impl<'a> WriteBatch<'a> {
     /// Submit all writes. Returns completions caller must wait on. Each
     /// write is added to `group`, when given, before it is submitted.
     #[inline]
-    pub fn submit(self, mut group: Option<&mut CompletionGroup>) -> Result<Vec<Completion>> {
+    pub(crate) fn submit(self, mut group: Option<&mut CompletionGroup>) -> Result<Vec<Completion>> {
         let mut completions = Vec::with_capacity(self.ops.len());
         for WriteOp { pos, bufs } in self.ops {
             let total_len = bufs.iter().map(|b| b.len()).sum::<usize>() as i32;
@@ -719,7 +719,7 @@ impl<'a> WriteBatch<'a> {
     }
 }
 
-pub type BufferData = Pin<Box<[u8]>>;
+type BufferData = Pin<Box<[u8]>>;
 
 #[derive(Clone)]
 pub enum SharedBufferData {
@@ -765,7 +765,7 @@ impl SharedBufferData {
         Self::Full(data)
     }
 
-    pub fn new_view(data: Arc<DynBoxedSlice<u8>>, start: usize) -> Self {
+    pub(crate) fn new_view(data: Arc<DynBoxedSlice<u8>>, start: usize) -> Self {
         Self::View(SharedBufferView::new(data, start))
     }
 
@@ -853,7 +853,7 @@ impl Buffer {
         Self::Shared(SharedBufferData::new(data))
     }
 
-    pub fn new_shared_data(data: SharedBufferData) -> Self {
+    pub(crate) fn new_shared_data(data: SharedBufferData) -> Self {
         Self::Shared(data)
     }
 
@@ -883,7 +883,7 @@ impl Buffer {
         }
     }
 
-    pub fn new_pooled(buf: ArenaBuffer) -> Self {
+    pub(crate) fn new_pooled(buf: ArenaBuffer) -> Self {
         Self::Pooled(buf)
     }
 
@@ -901,7 +901,7 @@ impl Buffer {
     /// from the cache keeps the bytes of its last use, so it is set to zero.
     /// A new buffer is zero when it is allocated, so it is not set to zero
     /// a second time.
-    pub fn new_temporary_zeroed(size: usize) -> Self {
+    pub(crate) fn new_temporary_zeroed(size: usize) -> Self {
         TEMP_BUFFER_CACHE.with(|cache| {
             if let Some(mut buffer) = cache.borrow_mut().get_buffer(size) {
                 buffer.fill(0);
@@ -916,7 +916,7 @@ impl Buffer {
     /// [`Buffer::new_temporary`] and two copies do. When the cache has no
     /// buffer of this size, the new buffer is built from the two slices, so
     /// its bytes are written once and are not set to zero first.
-    pub fn new_temporary_from(head: &[u8], tail: &[u8]) -> Self {
+    pub(crate) fn new_temporary_from(head: &[u8], tail: &[u8]) -> Self {
         let size = head.len() + tail.len();
         TEMP_BUFFER_CACHE.with(|cache| {
             if let Some(mut buffer) = cache.borrow_mut().get_buffer(size) {
@@ -1000,7 +1000,7 @@ impl Buffer {
 
 crate::thread::thread_local! {
     /// thread local cache to re-use temporary buffers to prevent churn when pool overflows
-    pub static TEMP_BUFFER_CACHE: RefCell<TempBufferCache> = RefCell::new(TempBufferCache::new());
+    pub(crate) static TEMP_BUFFER_CACHE: RefCell<TempBufferCache> = RefCell::new(TempBufferCache::new());
 }
 
 #[cfg(test)]
@@ -1110,7 +1110,7 @@ impl TempBufferCache {
 
     /// If the `[Database::page_size]` is set, any temporary buffers that might
     /// exist prior need to be cleared and new `page_size` needs to be saved.
-    pub fn reinit_cache(&mut self, page_size: usize) {
+    pub(crate) fn reinit_cache(&mut self, page_size: usize) {
         self.page_buffers.clear();
         self.wal_frame_buffers.clear();
         self.page_size = page_size;

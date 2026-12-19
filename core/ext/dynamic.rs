@@ -18,7 +18,7 @@ type ExtensionStore = Vec<(Arc<Library>, ExtensionApiRef)>;
 #[cfg(not(target_family = "wasm"))]
 static EXTENSIONS: OnceLock<Arc<Mutex<ExtensionStore>>> = OnceLock::new();
 #[cfg(not(target_family = "wasm"))]
-pub fn get_extension_libraries() -> Arc<Mutex<ExtensionStore>> {
+fn get_extension_libraries() -> Arc<Mutex<ExtensionStore>> {
     EXTENSIONS
         .get_or_init(|| Arc::new(Mutex::new(Vec::new())))
         .clone()
@@ -78,7 +78,7 @@ impl Connection {
 }
 
 #[allow(clippy::arc_with_non_send_sync)]
-pub(crate) unsafe extern "C" fn register_vfs(
+pub(super) unsafe extern "C" fn register_vfs(
     name: *const c_char,
     vfs: *const VfsImpl,
 ) -> ResultCode {
@@ -180,7 +180,7 @@ pub fn list_vfs_modules() -> Vec<String> {
         .collect()
 }
 
-pub fn get_vfs_modules() -> Vec<Vfs> {
+pub(super) fn get_vfs_modules() -> Vec<Vfs> {
     VFS_MODULES
         .get_or_init(|| Mutex::new(Vec::new()))
         .lock()
