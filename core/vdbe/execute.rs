@@ -16012,10 +16012,10 @@ pub(super) fn op_populate_materialized_views(
     // population program opens its own cursor.
     loop {
         if state.populate_matviews_state.is_none() {
-            state.populate_matviews_state = Some(crate::vdbe::PopulateMatViewsState {
+            state.populate_matviews_state = Some(Box::new(crate::vdbe::PopulateMatViewsState {
                 view_idx: 0,
                 stmt: None,
-            });
+            }));
         }
         let view_idx = state
             .populate_matviews_state
