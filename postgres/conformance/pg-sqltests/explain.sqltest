@@ -30,6 +30,12 @@ setup like_index_table {
     CREATE INDEX users_age ON users (age) WHERE name LIKE 'J%';
 }
 
+setup coalesce_index_table {
+    CREATE TABLE cx (id int PRIMARY KEY, n int4);
+    INSERT INTO cx VALUES (1, NULL), (2, 5);
+    CREATE INDEX cx_n ON cx ((coalesce(n, 0)));
+}
+
 setup bytea_index_table {
     CREATE TABLE bx (id int PRIMARY KEY, b bytea);
     INSERT INTO bx VALUES (1, '\\x01'), (2, '\\x02ff'), (3, '\\x03');
@@ -56,6 +62,18 @@ test explain-uses-the-index-of-a-uuid-column-for-a-cast-to-uuid {
 }
 expect {
     1|0|0|SEARCH ux USING COVERING INDEX ux_u (u=?)
+    2
+}
+
+# The index expression is read back from stored SQL, so it must be the
+# same node as the COALESCE of the query.
+@setup coalesce_index_table
+test explain-uses-an-index-on-a-coalesce {
+    EXPLAIN SELECT id FROM cx WHERE coalesce(n, 0) = 5;
+    SELECT id FROM cx WHERE coalesce(n, 0) = 5;
+}
+expect {
+    1|0|0|SEARCH cx USING INDEX cx_n (coalesce (n, 0)=?)
     2
 }
 

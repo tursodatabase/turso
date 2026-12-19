@@ -1,6 +1,7 @@
 //! `DialectTyping::type_expr` for PostgreSQL.
 
 use turso_core::{ast, walk_expr_mut, Result, WalkControl};
+use turso_pg_catalog::errcodes::ERRCODE_DATATYPE_MISMATCH;
 use turso_pg_typing::resolve::Catalog as ResolverCatalog;
 use turso_pg_typing::{Builtins, CastRow, Catalog, Error, FunctionRow, OperatorRow};
 
@@ -38,6 +39,9 @@ pub(crate) fn type_expr(
             )));
         }
         Err(Error::Unsupported(_)) => {}
+        Err(Error::NotBoolean { construct, found }) => {
+            return Err(not_boolean(construct, found));
+        }
     }
     // FIXME(pg-catalog): the parts that the typer can't type fall back to the
     // hand-written rules (read_literal_operands, check_custom_types,
@@ -47,15 +51,39 @@ pub(crate) fn type_expr(
         // A constant or a column alone keeps its node, because the
         // hand-written rules of the expression that holds it read that node.
         match turso_pg_typing::type_expr(node, catalog, context) {
-            Ok((typed @ ast::Expr::TypedCall { .. }, _)) => {
+            Ok((typed @ (ast::Expr::TypedCall { .. } | ast::Expr::Coalesce { .. }), _)) => {
                 *node = typed;
                 Ok(WalkControl::SkipChildren)
             }
+            Ok(_) | Err(Error::Unsupported(_)) => Ok(WalkControl::Continue),
             Err(Error::Rejected(error)) => Err(resolve_error(&error)),
-            _ => Ok(WalkControl::Continue),
+            Err(Error::NotBoolean { construct, found }) => Err(not_boolean(construct, found)),
         }
     })?;
     Ok(())
+}
+
+/// The 42804 error of coerce_to_boolean (parse_coerce.c): an argument of
+/// `construct` has type `found`, which PostgreSQL can't convert to boolean.
+fn not_boolean(construct: &str, found: ast::DialectType) -> turso_core::LimboError {
+    crate::error::sqlstate_error(
+        ERRCODE_DATATYPE_MISMATCH,
+        format!(
+            "argument of {construct} must be type boolean, not type {}",
+            crate::functions::format_type(i64::from(found.id.0), None)
+        ),
+        None,
+    )
+}
+
+/// The type of the bound expression `expr` by the PostgreSQL 18 rules
+/// (exprType).
+pub(crate) fn expr_type(
+    expr: &ast::Expr,
+    context: &dyn ast::TypingContext,
+    catalog: &dyn Catalog,
+) -> Option<ast::DialectType> {
+    turso_pg_typing::expr_type(expr, catalog, context)
 }
 
 /// The PostgreSQL catalog, where a type name is found as tursopg registers

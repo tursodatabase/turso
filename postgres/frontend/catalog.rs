@@ -367,7 +367,29 @@ impl Dialect for PostgresDialect {
     // constants below as casts, as it writes casts of a user. A translator
     // that writes `Expr::TypedConst` would replace this.
     fn is_constant_that_cannot_fail(&self, expr: &ast::Expr) -> bool {
-        turso_pg_parser::translator::PostgreSQLTranslator::is_constant_that_cannot_fail(expr)
+        use turso_pg_typing::Catalog as _;
+        match expr {
+            // The typer writes `1::boolean` as a call of the cast function
+            // bool(int4) on the int4 constant 1. It is the same cast as the
+            // translator's cast of 0 or 1 to boolean.
+            ast::Expr::TypedCall { function, args, .. } => {
+                let typing = turso_pg_typing::Builtins;
+                let int4_to_bool = typing
+                    .type_oid("int4")
+                    .zip(typing.type_oid("bool"))
+                    .and_then(|(int4, bool)| typing.cast(int4, bool))
+                    .map(|cast| cast.function);
+                Some(function.0) == int4_to_bool
+                    && matches!(args.as_slice(), [arg] if matches!(&**arg,
+                        ast::Expr::TypedConst {
+                            value: ast::Literal::Numeric(value),
+                            ty,
+                        } if (value == "0" || value == "1") && typing.type_oid("int4") == Some(ty.id.0)))
+            }
+            _ => turso_pg_parser::translator::PostgreSQLTranslator::is_constant_that_cannot_fail(
+                expr,
+            ),
+        }
     }
 
     fn is_stable_function(&self, func: &Func) -> bool {
@@ -912,6 +934,14 @@ impl<C: turso_pg_typing::Catalog> DialectTyping for PostgresTyping<C> {
         context: &dyn turso_core::ast::TypingContext,
     ) -> Result<()> {
         crate::typing_hook::type_expr(expr, context, self.mode, &self.catalog)
+    }
+
+    fn expr_type(
+        &self,
+        expr: &turso_core::ast::Expr,
+        context: &dyn turso_core::ast::TypingContext,
+    ) -> Option<turso_core::ast::DialectType> {
+        crate::typing_hook::expr_type(expr, context, &self.catalog)
     }
 
     fn function(&self, function: turso_core::ast::FunctionId) -> FunctionInfo {

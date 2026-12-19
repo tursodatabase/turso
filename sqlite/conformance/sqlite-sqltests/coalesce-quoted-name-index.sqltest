@@ -1,0 +1,19 @@
+@database :memory:
+
+# A quoted "coalesce" names the function coalesce, so an index on it matches
+# a COALESCE written without quotes.
+
+setup quoted-coalesce-index {
+    CREATE TABLE t(c);
+    CREATE UNIQUE INDEX i ON t("coalesce"(c, 'z'));
+}
+
+@setup quoted-coalesce-index
+test on-conflict-matches-an-index-on-a-quoted-coalesce {
+    INSERT INTO t VALUES ('x') ON CONFLICT (coalesce(c, 'z')) DO NOTHING;
+    INSERT INTO t VALUES ('x') ON CONFLICT (coalesce(c, 'z')) DO NOTHING;
+    SELECT c FROM t;
+}
+expect {
+    x
+}
