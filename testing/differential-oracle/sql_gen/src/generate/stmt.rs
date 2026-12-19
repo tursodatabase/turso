@@ -582,6 +582,34 @@ pub(super) fn with_rowid_value(
     generate_integer(ctx, &policy.literal_config)
 }
 
+/// While the policy avoids [`KnownGap::MvccAssignsOtherRowids`], the value
+/// that `row` gives the rowid of `table` becomes `coalesce(value, integer)`
+/// when `columns` names the rowid. A value of a row, such as `NEW.id`, can
+/// be NULL, and a NULL rowid lets the engine choose it.
+pub(super) fn with_rowid_never_null(
+    ctx: &mut Context,
+    policy: &Policy,
+    table: &Table,
+    columns: &[String],
+    row: &mut [Expr],
+) {
+    let gap = KnownGap::MvccAssignsOtherRowids;
+    let Some(rowid) = table.rowid_alias() else {
+        return;
+    };
+    let Some(index) = columns.iter().position(|name| *name == rowid.name) else {
+        return;
+    };
+    if !policy.avoids(gap) {
+        return;
+    }
+    ctx.record_avoided_gap(gap);
+    let integer = generate_integer(ctx, &policy.literal_config);
+    let integer = Expr::literal(ctx, integer);
+    let value = row[index].clone();
+    row[index] = Expr::function_call(ctx, "coalesce".to_string(), vec![value, integer]);
+}
+
 /// Generate an UPDATE statement.
 #[trace_gen(Origin::Update)]
 pub fn generate_update<C: Capabilities>(
