@@ -4175,16 +4175,9 @@ mod typing {
                     };
                 }
                 Expr::Binary(left, operator, right) => {
-                    let name = match operator {
-                        Operator::Add => "+",
-                        Operator::Modulus => "%",
-                        Operator::Equals => "=",
-                        Operator::Less => "<",
-                        Operator::Concat => "||",
-                        other => {
-                            return Err(type_error(format!("operator does not exist: {other}")))
-                        }
-                    };
+                    let name = operator_name(operator).ok_or_else(|| {
+                        type_error(format!("operator does not exist: {operator}"))
+                    })?;
                     *node = self.operator(name, *left, *right, context)?;
                 }
                 // The equality of two columns that JOIN USING names.
@@ -4745,6 +4738,19 @@ mod typing {
                     })
                 })
                 .collect()
+        }
+    }
+
+    /// The name of the typer's operator for a SQLite binary operator, or None when the typer
+    /// has no such operator.
+    pub(super) fn operator_name(operator: Operator) -> Option<&'static str> {
+        match operator {
+            Operator::Add => Some("+"),
+            Operator::Modulus => Some("%"),
+            Operator::Equals => Some("="),
+            Operator::Less => Some("<"),
+            Operator::Concat => Some("||"),
+            _ => None,
         }
     }
 }
@@ -9979,4 +9985,113 @@ fn typed_before_update_trigger_sets_new() {
     assert_eq!(typed_rows(&conn, "SELECT a, b FROM t"), ["7|'y'"]);
     assert_eq!(typed_rows(&conn, "SELECT b FROM t WHERE a = 7"), ["'y'"]);
     assert_eq!(typed_rows(&conn, "SELECT b FROM t WHERE a = 1"), [""; 0]);
+}
+
+/// Each statement gives the same rows when its operators are [turso_core::ast::Unresolved]
+/// nodes, as a PostgreSQL parser writes them, and when they are SQLite's `Expr::Binary` nodes.
+#[test]
+fn unresolved_operators_give_the_rows_of_binary_operators() {
+    let open = |path: &str, dialect: Arc<dyn Dialect>| {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = open_db(&io, path, dialect).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("CREATE TABLE t (a INTEGER, b TEXT)").unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, 'x'), (4, NULL)")
+            .unwrap();
+        conn.execute("CREATE TABLE u (a INTEGER, c TEXT)").unwrap();
+        conn.execute("INSERT INTO u VALUES (1, 'p'), (2, 'q'), (4, 'r')")
+            .unwrap();
+        (db, conn)
+    };
+    let (_binary_db, binary) = open(
+        "binary-operators.db",
+        Arc::new(typing::TypingDialect::default()),
+    );
+    let dialect = Arc::new(UnresolvedOperatorsDialect {
+        inner: typing::TypingDialect::default(),
+    });
+    let (_unresolved_db, unresolved) = open("unresolved-operators.db", dialect.clone());
+    for (sql, rows) in [
+        // A column of a joined table, in WHERE and in ORDER BY.
+        (
+            "SELECT t.a, u.c FROM t JOIN u ON t.a = u.a WHERE t.a + u.a < 5 ORDER BY u.a + t.a",
+            &["1|'p'", "2|'q'"][..],
+        ),
+        // A column of the outer query in a correlated scalar subquery, in the select list.
+        (
+            "SELECT a, (SELECT u.c FROM u WHERE u.a = t.a + 1) || '!' FROM t ORDER BY a",
+            &["1|'q!'", "2|NULL", "3|'r!'", "4|NULL"],
+        ),
+        // A correlated scalar subquery under an operator in WHERE.
+        (
+            "SELECT a FROM t WHERE (SELECT count(*) FROM u WHERE u.a < t.a) = 2",
+            &["3", "4"],
+        ),
+        // The same expression in GROUP BY, in the select list and in ORDER BY. The test
+        // dialect sorts text in reverse.
+        (
+            "SELECT b || '!', count(*) FROM t GROUP BY b || '!' ORDER BY b || '!'",
+            &["NULL|1", "'y!'|1", "'x!'|2"],
+        ),
+    ] {
+        dialect.inner.take_log();
+        let actual = typed_rows(&unresolved, sql);
+        let log = dialect.inner.take_log();
+        assert!(
+            log.iter().any(|line| line == "type_node Unresolved"),
+            "{sql}: {log:?}"
+        );
+        assert!(
+            !log.iter().any(|line| line == "type_node Binary"),
+            "{sql}: {log:?}"
+        );
+        assert_eq!(actual, typed_rows(&binary, sql), "{sql}");
+        assert_eq!(actual, rows, "{sql}");
+    }
+}
+
+/// The typed test dialect. Its parser writes each operator of a SELECT that the typer has as an
+/// [turso_core::ast::Unresolved::Operator], also in subqueries.
+struct UnresolvedOperatorsDialect {
+    inner: typing::TypingDialect,
+}
+
+#[turso_macros::delegate(to = self.inner)]
+impl Dialect for UnresolvedOperatorsDialect {
+    fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
+        let (mut cmd, offset) = self.inner.parse(sql)?;
+        if let Some(Cmd::Stmt(Stmt::Select(select))) = &mut cmd {
+            unresolve_operators(select)?;
+        }
+        Ok((cmd, offset))
+    }
+}
+
+fn unresolve_operators(select: &mut turso_core::ast::Select) -> Result<()> {
+    use turso_core::ast::{OperatorName, Unresolved};
+    turso_core::rewrite_select_expressions(select, &mut |node| {
+        match node {
+            // AND, OR and IS are not operators in PostgreSQL, so they stay binary nodes.
+            Expr::Binary(_, operator, _) => {
+                if let Some(name) = typing::operator_name(*operator) {
+                    let Expr::Binary(left, _, right) = std::mem::take(node) else {
+                        unreachable!("the node is a binary operator");
+                    };
+                    *node = Expr::Unresolved(Box::new(Unresolved::Operator {
+                        name: OperatorName::unqualified(name),
+                        left: Some(*left),
+                        right: *right,
+                    }));
+                }
+            }
+            // The walk does not enter subqueries.
+            Expr::Subquery(select) | Expr::Exists(select) | Expr::InSelect { rhs: select, .. } => {
+                unresolve_operators(select)?
+            }
+            _ => {}
+        }
+        Ok(())
+    })
 }

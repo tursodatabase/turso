@@ -1465,3 +1465,160 @@ impl Unresolved {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Name, OneSelect, SelectBody};
+
+    /// `for_each_child` and `for_each_child_mut` visit the same children of each variant,
+    /// once each and in the order that they are written.
+    #[test]
+    fn child_walkers_visit_each_child_in_written_order() {
+        let mut names = Vec::new();
+        for (mut sample, children) in samples() {
+            names.push(variant_name(&sample));
+            let expected: Vec<String> = (1..=children).map(|n| format!("m{n}")).collect();
+            let mut visited = Vec::new();
+            sample.for_each_child(&mut |child| visited.push(marker_name(child)));
+            assert_eq!(visited, expected, "for_each_child of {sample:?}");
+            let mut visited_mut = Vec::new();
+            sample
+                .for_each_child_mut(&mut |child| {
+                    visited_mut.push(marker_name(child));
+                    Ok::<(), ()>(())
+                })
+                .unwrap();
+            assert_eq!(visited_mut, expected, "for_each_child_mut of {sample:?}");
+        }
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), 13, "each variant needs a sample: {names:?}");
+    }
+
+    /// One value of each variant, with the number of its children. The children are
+    /// `m1`, `m2`, ... in the order that SQL writes them.
+    fn samples() -> Vec<(Unresolved, usize)> {
+        let m = |n: usize| Expr::Id(Name::exact(format!("m{n}")));
+        let operator = OperatorName::unqualified("+");
+        // The column of the subquery is not a child: the binder binds a subquery on its own.
+        let subquery = Select {
+            with: None,
+            body: SelectBody {
+                select: OneSelect::Values(vec![vec![Box::new(Expr::Id(Name::exact(
+                    "sub".into(),
+                )))]]),
+                compounds: Vec::new(),
+            },
+            order_by: Vec::new(),
+            limit: None,
+        };
+        vec![
+            (
+                Unresolved::Operator {
+                    name: operator.clone(),
+                    left: Some(m(1)),
+                    right: m(2),
+                },
+                2,
+            ),
+            (
+                Unresolved::Quantified {
+                    name: operator,
+                    all: false,
+                    left: m(1),
+                    right: m(2),
+                },
+                2,
+            ),
+            (
+                Unresolved::BooleanTest {
+                    arg: m(1),
+                    test: BooleanTest::IsTrue,
+                },
+                1,
+            ),
+            (
+                Unresolved::NullIf {
+                    left: m(1),
+                    right: m(2),
+                },
+                2,
+            ),
+            (Unresolved::Coalesce(vec![m(1), m(2)]), 2),
+            (
+                Unresolved::MinMax {
+                    greatest: true,
+                    args: vec![m(1), m(2), m(3)],
+                },
+                3,
+            ),
+            (
+                Unresolved::BetweenSymmetric {
+                    lhs: m(1),
+                    not: false,
+                    start: m(2),
+                    end: m(3),
+                },
+                3,
+            ),
+            (Unresolved::Row(vec![m(1), m(2)]), 2),
+            (Unresolved::BitString("b0101".into()), 0),
+            (
+                Unresolved::SqlValueFunction {
+                    function: SqlValueFunction::CurrentDate,
+                    precision: None,
+                },
+                0,
+            ),
+            // `m1[m2:m3][m4]`
+            (
+                Unresolved::Subscript {
+                    base: m(1),
+                    indices: vec![
+                        SubscriptIndex {
+                            lower: Some(m(2)),
+                            upper: Some(m(3)),
+                            slice: true,
+                        },
+                        SubscriptIndex {
+                            lower: None,
+                            upper: Some(m(4)),
+                            slice: false,
+                        },
+                    ],
+                },
+                4,
+            ),
+            (Unresolved::ArraySubLink(Box::new(subquery)), 0),
+            (Unresolved::SqlSyntaxCall(m(1)), 1),
+        ]
+    }
+
+    /// The variant's name. The match has no wildcard, so a new variant does not compile
+    /// until it has a name here and a sample in [samples].
+    fn variant_name(unresolved: &Unresolved) -> &'static str {
+        match unresolved {
+            Unresolved::Operator { .. } => "Operator",
+            Unresolved::Quantified { .. } => "Quantified",
+            Unresolved::BooleanTest { .. } => "BooleanTest",
+            Unresolved::NullIf { .. } => "NullIf",
+            Unresolved::Coalesce(_) => "Coalesce",
+            Unresolved::MinMax { .. } => "MinMax",
+            Unresolved::BetweenSymmetric { .. } => "BetweenSymmetric",
+            Unresolved::Row(_) => "Row",
+            Unresolved::BitString(_) => "BitString",
+            Unresolved::SqlValueFunction { .. } => "SqlValueFunction",
+            Unresolved::Subscript { .. } => "Subscript",
+            Unresolved::ArraySubLink(_) => "ArraySubLink",
+            Unresolved::SqlSyntaxCall(_) => "SqlSyntaxCall",
+        }
+    }
+
+    fn marker_name(expr: &Expr) -> String {
+        let Expr::Id(name) = expr else {
+            panic!("a child is not a marker: {expr:?}");
+        };
+        name.as_str().to_string()
+    }
+}
