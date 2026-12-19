@@ -333,7 +333,7 @@ pub(super) fn bind_insert_statement(
     };
     // SQLite checks the names of the column list before it binds the source
     // (sqlite3Insert), so that a statement with both errors reports the name.
-    let targets = bind_insert_columns(&table, &columns)?;
+    let targets = bind_insert_columns(&table, &tbl_name, &columns)?;
     // DEFAULT VALUES supplies no value, so with a column list it fails as
     // in SQLite.
     let default_values = matches!(body, InsertBody::DefaultValues);
@@ -486,12 +486,7 @@ pub(super) fn bind_insert_statement(
         _ if default_values => 0,
         _ => values.len(),
     };
-    check_insert_value_count(
-        &table.legacy_name(),
-        !columns.is_empty(),
-        targets.len(),
-        num_values,
-    )?;
+    check_insert_value_count(&tbl_name, !columns.is_empty(), targets.len(), num_values)?;
     if let InsertSource::Query(query) = &source {
         super::select::validate_insert_source(&query.plan)?;
     }
@@ -3091,8 +3086,14 @@ impl InsertTarget {
 
 /// The column or the rowid that each value of an INSERT into `table` with
 /// the column list `names` goes to, in the order of the values. Without a
-/// list, the values go to the columns that store a value.
-pub(super) fn bind_insert_columns(table: &Table, names: &[ast::Name]) -> Result<Vec<InsertTarget>> {
+/// list, the values go to the columns that store a value. `tbl_name` is the
+/// target as the statement writes it, for the error on a name that is not a
+/// column.
+pub(super) fn bind_insert_columns(
+    table: &Table,
+    tbl_name: &QualifiedName,
+    names: &[ast::Name],
+) -> Result<Vec<InsertTarget>> {
     if names.is_empty() {
         return Ok(table
             .columns()
@@ -3118,7 +3119,7 @@ pub(super) fn bind_insert_columns(table: &Table, names: &[ast::Name]) -> Result<
                 // SQLite names the column as the statement writes it.
                 crate::bail_parse_error!(
                     "table {} has no column named {}",
-                    &table.legacy_name(),
+                    insert_target_for_error(tbl_name),
                     name.as_str()
                 )
             }
@@ -3126,12 +3127,12 @@ pub(super) fn bind_insert_columns(table: &Table, names: &[ast::Name]) -> Result<
         .collect()
 }
 
-/// Checks that an INSERT into the table `table_name` supplies one value for
-/// each of the `columns` columns that its values go to, with the errors of
-/// SQLite's sqlite3Insert. Without a column list, DEFAULT VALUES supplies no
-/// value and passes.
+/// Checks that an INSERT into `tbl_name` supplies one value for each of the
+/// `columns` columns that its values go to, with the errors of SQLite's
+/// sqlite3Insert. Without a column list, DEFAULT VALUES supplies no value
+/// and passes.
 pub(super) fn check_insert_value_count(
-    table_name: &str,
+    tbl_name: &QualifiedName,
     has_column_list: bool,
     columns: usize,
     supplied: usize,
@@ -3141,10 +3142,21 @@ pub(super) fn check_insert_value_count(
     }
     if !has_column_list && supplied != 0 && supplied != columns {
         crate::bail_parse_error!(
-            "table {table_name} has {columns} columns but {supplied} values were supplied"
+            "table {} has {columns} columns but {supplied} values were supplied",
+            insert_target_for_error(tbl_name)
         );
     }
     Ok(())
+}
+
+/// The target of an INSERT as the `%S` format of SQLite writes it in an
+/// error: the alias, else the name as the statement writes it, after the
+/// database when the statement names one.
+fn insert_target_for_error(tbl_name: &QualifiedName) -> String {
+    match &tbl_name.alias {
+        Some(alias) => alias.as_str().to_owned(),
+        None => crate::util::table_name_for_error(tbl_name),
+    }
 }
 
 /// Assign registers to the columns of a bound INSERT.

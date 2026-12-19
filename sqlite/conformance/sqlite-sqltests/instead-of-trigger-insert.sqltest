@@ -65,6 +65,27 @@ expect error {
     ^1 values for 2 columns$
 }
 
+# SQLite writes the view as the statement names it, as for a table.
+test insert-into-view-number-of-values-error-names-the-database {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+    INSERT INTO main.V VALUES(1);
+}
+expect error {
+    ^table main\.V has 2 columns but 1 values were supplied$
+}
+
+test insert-into-view-unknown-column-error-names-the-alias {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+    INSERT INTO v AS x(nosuch) VALUES(1);
+}
+expect error {
+    ^table x has no column named nosuch$
+}
+
 # A trigger for another event does not make the view writable for INSERT.
 test insert-into-view-with-delete-trigger-fails {
     CREATE TABLE t(x);
