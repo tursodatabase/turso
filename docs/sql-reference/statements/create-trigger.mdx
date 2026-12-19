@@ -149,6 +149,15 @@ BEGIN
 END;
 ```
 
+## PostgreSQL frontend
+
+In the PostgreSQL frontend, `CREATE TRIGGER name BEFORE { INSERT | UPDATE |
+DELETE } ON table FOR EACH ROW EXECUTE FUNCTION f(arguments)` stores a trigger
+that executes a PL/pgSQL trigger function in `pg_catalog.pg_trigger`. The
+frontend cannot run a trigger function yet: a statement that fires the trigger
+fails with SQLSTATE `0A000`. Other forms of the statement, such as `AFTER`,
+`FOR EACH STATEMENT`, `UPDATE OF` and `WHEN`, also fail with `0A000`.
+
 ## Examples
 
 ### Audit Logging Trigger

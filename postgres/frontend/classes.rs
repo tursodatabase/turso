@@ -3,8 +3,9 @@
 //! `sqlite_schema` describes the engine's storage: type, name, root page
 //! and SQL. A private table stores user relations and hidden fields for
 //! engine names. The column that owns a sequence is in `pg_depend`, see
-//! [`crate::depends`], and the row-level security policies are in
-//! `pg_policy`, see [`crate::policies`].
+//! [`crate::depends`], the row-level security policies are in `pg_policy`,
+//! see [`crate::policies`], and the triggers are in `pg_trigger`, see
+//! [`crate::triggers`].
 //!
 //! Core knows nothing of this table. [`crate::catalog::PostgresDialect`]
 //! maintains it through the engine's catalog hooks: every statement that
@@ -67,6 +68,7 @@ use crate::roles::predefined::privileges_on_all_relations;
 use crate::roles::{schema_roles, stored_role_id};
 use crate::schema_init::{is_stored_catalog_table, TableInit};
 use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
+use crate::triggers::{self, TableTriggers};
 use turso_core::security::policy::RowPolicy;
 
 const CLASSES_TABLE_NAME: &str = "__turso_internal_classes";
@@ -170,7 +172,7 @@ fn relkind_letter(kind: RelationKind) -> &'static str {
 }
 
 /// The relation kind that the `pg_class.relkind` letter `letter` stands for.
-fn relation_kind_of_letter(letter: &str) -> Option<RelationKind> {
+pub(crate) fn relation_kind_of_letter(letter: &str) -> Option<RelationKind> {
     const KINDS: [RelationKind; 5] = [
         RelationKind::Table,
         RelationKind::View,
@@ -210,6 +212,8 @@ pub(crate) struct RelationClass {
     relrowsecurity: bool,
     /// The table's row-level security policies.
     pub(crate) relpolicies: TablePolicies,
+    /// The table's triggers of `pg_trigger`.
+    pub(crate) reltriggers: TableTriggers,
 }
 
 /// The class rows of a database, loaded as the engine's opaque dialect
@@ -256,6 +260,7 @@ impl ClassCatalog {
                 attacls: ColumnAcls::default(),
                 relrowsecurity: false,
                 relpolicies: TablePolicies::default(),
+                reltriggers: TableTriggers::default(),
             });
         }
         Ok(catalog)
@@ -504,6 +509,44 @@ impl ClassCatalog {
             table.relpolicies.push(details, policy);
         }
         Ok(())
+    }
+
+    /// Gives the tables their triggers from `rows`, the rows that
+    /// [`triggers::schema_state_query`] read.
+    pub(crate) fn set_triggers(&mut self, rows: &[Vec<Value>]) -> turso_core::Result<()> {
+        for row in rows {
+            let (table_oid, name, event, data) = triggers::trigger_from_row(row)?;
+            let corrupt = |problem: &str| {
+                LimboError::Corrupt(format!(
+                    "trigger \"{name}\" is on the relation {table_oid}, {problem}"
+                ))
+            };
+            let table = self
+                .by_oid
+                .get_mut(&table_oid)
+                .filter(|table| table.relkind == RelationKind::Table)
+                .ok_or_else(|| corrupt("which is not a table"))?;
+            if table.reltriggers.get(&name).is_some() {
+                return Err(corrupt("which has another trigger of the name"));
+            }
+            let table_name = table.engine_name.clone().unwrap_or_default();
+            table.reltriggers.push(name, event, data, &table_name);
+        }
+        Ok(())
+    }
+
+    /// Changes the triggers of the table with the oid `table_oid` with
+    /// `change`, which also gets the name of the table. Does nothing when no
+    /// table has the oid.
+    pub(crate) fn change_triggers(
+        &mut self,
+        table_oid: i64,
+        change: impl FnOnce(&mut TableTriggers, &str),
+    ) {
+        if let Some(table) = self.by_oid.get_mut(&table_oid) {
+            let table_name = table.engine_name.clone().unwrap_or_default();
+            change(&mut table.reltriggers, &table_name);
+        }
     }
 
     /// The class rows, ordered by oid.
@@ -811,8 +854,10 @@ fn class_from_row(row: &[Value]) -> turso_core::Result<RelationClass> {
                 relacl,
                 attacls,
                 relrowsecurity: *relrowsecurity == 1,
-                // The rows of pg_policy have the policies.
+                // The rows of pg_policy have the policies, and the rows of
+                // pg_trigger the triggers.
                 relpolicies: TablePolicies::default(),
+                reltriggers: TableTriggers::default(),
             })
         }
         _ => Err(corrupt_row(row)),
@@ -1022,11 +1067,12 @@ impl Catalog for PostgresCatalog {
     ) -> turso_core::Result<()> {
         // FIXME: These commands return before the catalog of SQLite sees
         // them. A schema has no row in `sqlite_schema`, and the catalog of
-        // SQLite stores no namespaces and no functions, so it refuses these
-        // commands with an error. Every other command goes to it first, for
-        // its `sqlite_schema` rows, and gets its class rows below. A catalog
-        // that says for each command whether the catalog of SQLite has a
-        // part in it would replace this early return.
+        // SQLite stores no namespaces, no functions and no triggers that
+        // execute a function, so it refuses these commands with an error.
+        // Every other command goes to it first, for its `sqlite_schema` rows,
+        // and gets its class rows below. A catalog that says for each command
+        // whether the catalog of SQLite has a part in it would replace this
+        // early return.
         match cmd {
             CatalogCmd::CreateSchema(schema) => {
                 return crate::namespace::emit_create_schema(program, ctx, schema)
@@ -1042,6 +1088,12 @@ impl Catalog for PostgresCatalog {
             }
             CatalogCmd::DropFunction(drop) => {
                 return function_catalog::emit_drop_function(program, ctx, drop)
+            }
+            CatalogCmd::CreateFunctionTrigger(create) => {
+                return triggers::emit_create(program, ctx, create)
+            }
+            CatalogCmd::DropFunctionTrigger(drop) => {
+                return triggers::emit_drop(program, ctx, drop)
             }
             _ => {}
         }
@@ -1330,11 +1382,11 @@ impl Catalog for PostgresCatalog {
             | CatalogCmd::ReplaceType(_)
             | CatalogCmd::CreateSchema(_)
             | CatalogCmd::DropSchema(_) => {}
-            CatalogCmd::CreateFunction(_) | CatalogCmd::DropFunction(_) => {
-                unreachable!("functions are stored above")
-            }
-            CatalogCmd::CreateFunctionTrigger(_) | CatalogCmd::DropFunctionTrigger(_) => {
-                unreachable!("the catalog of SQLite refuses triggers of functions above")
+            CatalogCmd::CreateFunction(_)
+            | CatalogCmd::DropFunction(_)
+            | CatalogCmd::CreateFunctionTrigger(_)
+            | CatalogCmd::DropFunctionTrigger(_) => {
+                unreachable!("functions and their triggers are stored above")
             }
         }
         Ok(())
@@ -2148,10 +2200,21 @@ impl<'a> ClassRowWriter<'a> {
         if class.relkind == RelationKind::Index {
             crate::indexes::emit_drop_index(program, self.schema, class.oid)?;
         }
-        // PostgreSQL drops the policies of a table with the table.
+        // PostgreSQL drops the policies and the triggers of a table with the
+        // table, without a NOTICE.
         for (policy, _) in class.relpolicies.iter() {
             policies::emit_drop_policy(program, self.schema, policy.oid)?;
         }
+        let trigger_oids: Vec<i64> = class
+            .reltriggers
+            .iter()
+            .map(|trigger| {
+                triggers::PgTriggerData::of(trigger)
+                    .expect("a trigger of pg_trigger has its data")
+                    .oid
+            })
+            .collect();
+        triggers::emit_delete_triggers(program, self.schema, &trigger_oids)?;
         // The defaults of the columns of a table go away with the table.
         crate::attrdefs::emit_drop_table_defaults(program, self.schema, class.oid)?;
         // The rows of pg_depend of the relation: those of a table, an index
@@ -3236,6 +3299,7 @@ impl ClassCreated {
             attacls: ColumnAcls::default(),
             relrowsecurity: false,
             relpolicies: TablePolicies::default(),
+            reltriggers: TableTriggers::default(),
         });
         Ok(())
     }
@@ -3294,6 +3358,7 @@ impl ClassRenamed {
         if let Some(mut class) = classes.remove(self.namespace, &self.old_name) {
             class.relname.clone_from(&self.new_name);
             class.engine_name = Some(self.new_name.clone());
+            class.reltriggers = class.reltriggers.renamed_table(&self.new_name);
             classes.add(class);
         }
         Ok(())
