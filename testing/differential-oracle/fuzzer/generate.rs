@@ -301,23 +301,23 @@ pub struct SqlGenBackend {
 
 /// How [`SqlGenBackend`] generates statements.
 #[derive(Debug, Clone)]
-pub struct SqlGenOptions {
+pub(crate) struct SqlGenOptions {
     /// Probability that each expression-list SELECT column is a window
     /// function.
-    pub window_function_probability: f64,
+    pub(crate) window_function_probability: f64,
     /// Named statement-weight mix.
-    pub profile: WeightProfile,
+    pub(crate) profile: WeightProfile,
     /// Leave out DROP TABLE and ALTER TABLE, which materialized views do not
     /// follow.
-    pub ivm: bool,
+    pub(crate) ivm: bool,
     /// Generate foreign keys, upserts and values that hit parent keys.
-    pub foreign_keys: bool,
+    pub(crate) foreign_keys: bool,
     /// The SQL dialect to generate.
-    pub dialect: Dialect,
+    pub(crate) dialect: Dialect,
     /// The known gaps that generation steers around.
-    pub avoided_gaps: AvoidedGaps,
+    pub(crate) avoided_gaps: AvoidedGaps,
     /// Turso runs in MVCC mode, where some known gaps show.
-    pub mvcc: bool,
+    pub(crate) mvcc: bool,
 }
 
 impl Default for SqlGenOptions {
@@ -362,7 +362,7 @@ fn schema_has_a_shadowed_table_name(schema: &sql_gen::Schema) -> bool {
 impl SqlGenBackend {
     /// Record the declared type name of `column` of the table with
     /// qualified name `table`, which limits the values generated for it.
-    pub fn set_column_type_name(&mut self, table: &str, column: &str, type_name: &str) {
+    pub(crate) fn set_column_type_name(&mut self, table: &str, column: &str, type_name: &str) {
         self.ctx.set_column_type_name(table, column, type_name);
     }
 
@@ -373,7 +373,7 @@ impl SqlGenBackend {
     /// Construct with a non-zero probability that each expression-list
     /// result column is a window function (used by the window-function-
     /// focused fuzzing path) and a chosen statement-weight profile.
-    pub fn new_with_window_weight(
+    fn new_with_window_weight(
         seed: u64,
         window_function_probability: f64,
         profile: WeightProfile,
@@ -388,7 +388,7 @@ impl SqlGenBackend {
         )
     }
 
-    pub fn new_with_options(seed: u64, options: SqlGenOptions) -> Self {
+    pub(crate) fn new_with_options(seed: u64, options: SqlGenOptions) -> Self {
         let SqlGenOptions {
             window_function_probability,
             profile,
@@ -559,7 +559,11 @@ impl PropTestBackend {
         Self::new_with_options(seed_bytes, recursive_cte_focus, false)
     }
 
-    pub fn new_with_options(seed_bytes: [u8; 32], recursive_cte_focus: bool, ivm: bool) -> Self {
+    pub(crate) fn new_with_options(
+        seed_bytes: [u8; 32],
+        recursive_cte_focus: bool,
+        ivm: bool,
+    ) -> Self {
         let test_runner = TestRunner::new_with_rng(
             proptest::test_runner::Config::default(),
             proptest::test_runner::TestRng::from_seed(

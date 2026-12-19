@@ -14,7 +14,7 @@ const LOWER_BOUND: i32 = 0;
 
 /// An array of numbers that starts at subscript 0, read as numbers separated by spaces.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum Vector {
+pub(super) enum Vector {
     Int2,
     Oid,
 }

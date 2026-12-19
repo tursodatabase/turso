@@ -17,7 +17,7 @@ pub enum ConstraintKind {
 }
 
 impl ConstraintKind {
-    pub fn sqlite_extended_result_code(self) -> usize {
+    pub(crate) fn sqlite_extended_result_code(self) -> usize {
         match self {
             Self::PrimaryKey => SQLITE_CONSTRAINT_PRIMARYKEY,
             Self::Unique => SQLITE_CONSTRAINT_UNIQUE,
@@ -634,7 +634,7 @@ pub(crate) const fn cold_return<T>(v: T) -> T {
 #[doc(hidden)]
 #[cold]
 #[inline(never)]
-pub fn parse_error(message: std::fmt::Arguments<'_>) -> LimboError {
+pub(crate) fn parse_error(message: std::fmt::Arguments<'_>) -> LimboError {
     LimboError::ParseError(std::fmt::format(message))
 }
 
@@ -695,14 +695,14 @@ impl From<turso_ext::ResultCode> for LimboError {
 }
 
 pub const SQLITE_ERROR: usize = 1;
-pub const SQLITE_CONSTRAINT: usize = 19;
-pub const SQLITE_CONSTRAINT_CHECK: usize = SQLITE_CONSTRAINT | (1 << 8);
-pub const SQLITE_CONSTRAINT_PRIMARYKEY: usize = SQLITE_CONSTRAINT | (6 << 8);
-pub const SQLITE_CONSTRAINT_FOREIGNKEY: usize = SQLITE_CONSTRAINT | (3 << 8);
-pub const SQLITE_CONSTRAINT_NOTNULL: usize = SQLITE_CONSTRAINT | (5 << 8);
-pub const SQLITE_CONSTRAINT_TRIGGER: usize = SQLITE_CONSTRAINT | (7 << 8);
-pub const SQLITE_CONSTRAINT_DATATYPE: usize = SQLITE_CONSTRAINT | (12 << 8);
-pub const SQLITE_FULL: usize = 13; // we want this in autoincrement - incase if user inserts max allowed int
+const SQLITE_CONSTRAINT: usize = 19;
+pub(crate) const SQLITE_CONSTRAINT_CHECK: usize = SQLITE_CONSTRAINT | (1 << 8);
+pub(crate) const SQLITE_CONSTRAINT_PRIMARYKEY: usize = SQLITE_CONSTRAINT | (6 << 8);
+pub(crate) const SQLITE_CONSTRAINT_FOREIGNKEY: usize = SQLITE_CONSTRAINT | (3 << 8);
+pub(crate) const SQLITE_CONSTRAINT_NOTNULL: usize = SQLITE_CONSTRAINT | (5 << 8);
+pub(crate) const SQLITE_CONSTRAINT_TRIGGER: usize = SQLITE_CONSTRAINT | (7 << 8);
+const SQLITE_CONSTRAINT_DATATYPE: usize = SQLITE_CONSTRAINT | (12 << 8);
+pub(crate) const SQLITE_FULL: usize = 13; // we want this in autoincrement - incase if user inserts max allowed int
 pub const SQLITE_CONSTRAINT_UNIQUE: usize = 2067;
 
 // Standard SQLite error code; kept for documentation and potential
@@ -711,7 +711,7 @@ pub const SQLITE_CONSTRAINT_UNIQUE: usize = 2067;
 // returned directly via Err(LimboError::Busy) from
 // op_sequence_commit_inner_tx.
 #[allow(dead_code)]
-pub const SQLITE_BUSY: usize = 5;
+const SQLITE_BUSY: usize = 5;
 
 impl LimboError {
     pub fn into_sqlite_error(self) -> Self {

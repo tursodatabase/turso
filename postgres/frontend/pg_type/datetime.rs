@@ -280,7 +280,7 @@ fn encode_timestamptz(value: &Value, _params: &[Value]) -> Result<Value> {
 }
 
 /// The integer that a stored date, time or timestamp holds.
-pub(super) fn stored_integer(value: &Value) -> Result<i64> {
+fn stored_integer(value: &Value) -> Result<i64> {
     match value {
         Value::Numeric(Numeric::Integer(number)) => Ok(*number),
         other => Err(LimboError::InternalError(format!(

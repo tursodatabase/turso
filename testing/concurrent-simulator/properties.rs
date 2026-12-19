@@ -71,12 +71,12 @@ pub trait Property: Send + Sync {
 pub struct SimpleKeysDoNotDisappear {
     /// map which stores moment of start for the transaction which equals to start of the successful BEGIN operation
     /// we use this moment in order to "merge" AdditionMoments from transaction keys to the global scope after COMMIT operation
-    pub txn_started_at: HashMap<u64, u64>,
+    txn_started_at: HashMap<u64, u64>,
     /// map of simple keys addition moment: TxnId -> (Table, Key) -> AdditionMoment
     /// For every transaction we put information about key addition moment which equals to end of successful INSERT operation
     /// We use None key to represent "commited" state of the database
     /// The "commited" state modified by operations in auto-commit mode (txn_id is None) or after successful COMMIT operation
-    pub simple_keys_added_at: HashMap<Option<u64>, HashMap<(String, String), u64>>,
+    simple_keys_added_at: HashMap<Option<u64>, HashMap<(String, String), u64>>,
 }
 
 impl Default for SimpleKeysDoNotDisappear {
@@ -223,7 +223,7 @@ impl Property for SimpleKeysDoNotDisappear {
 
 /// Validate a `PRAGMA integrity_check` result. Shared by the inline property and
 /// the post-run final-only check.
-pub fn validate_integrity_check_result(
+fn validate_integrity_check_result(
     step: usize,
     fiber_id: usize,
     result: &OpResult,
@@ -583,7 +583,7 @@ impl ElleHistoryRecorder {
     }
 
     /// Export all buffered events to the EDN file, sorted by index.
-    pub fn export(&self) -> std::io::Result<()> {
+    fn export(&self) -> std::io::Result<()> {
         use std::io::Write;
 
         let mut sorted_events: Vec<_> = self.events.iter().collect();

@@ -2017,7 +2017,7 @@ fn step_until_yield_or_done_pumping_io(
 type Store = MvStore<MvccClock, DynAllocator>;
 
 pub(crate) struct MvccTestDb {
-    pub(crate) mvcc_store: Arc<Store>,
+    pub(super) mvcc_store: Arc<Store>,
     pub(crate) db: Arc<Database>,
     pub(crate) conn: Arc<Connection>,
 }
@@ -5191,7 +5191,7 @@ fn test_cursor_with_btree_and_mvcc_fuzz() {
     }
 }
 
-pub fn rng_from_time_or_env() -> (ChaCha8Rng, u64) {
+fn rng_from_time_or_env() -> (ChaCha8Rng, u64) {
     let seed = std::env::var("SEED").map_or(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

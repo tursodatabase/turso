@@ -12,7 +12,7 @@ use turso_core::{LimboError, Result};
 use turso_pg_catalog::errcodes::ERRCODE_DATETIME_FIELD_OVERFLOW;
 use turso_pg_parser::datetime_unit::DatetimeUnit;
 
-pub(crate) fn is_infinite_timestamp(micros: i64) -> bool {
+pub(super) fn is_infinite_timestamp(micros: i64) -> bool {
     micros == TIMESTAMP_NOBEGIN || micros == TIMESTAMP_NOEND
 }
 
@@ -83,7 +83,7 @@ pub(crate) fn timestamp_to_date(micros: i64) -> Result<i32> {
 }
 
 /// `date_pli`: `days` more than the date.
-pub(crate) fn date_plus_days(date: i32, days: i32) -> Result<i32> {
+pub(super) fn date_plus_days(date: i32, days: i32) -> Result<i32> {
     if matches!(date, DATE_NOBEGIN | DATE_NOEND) {
         return Ok(date);
     }
@@ -93,7 +93,7 @@ pub(crate) fn date_plus_days(date: i32, days: i32) -> Result<i32> {
 }
 
 /// `date_mii`: `days` fewer than the date.
-pub(crate) fn date_minus_days(date: i32, days: i32) -> Result<i32> {
+pub(super) fn date_minus_days(date: i32, days: i32) -> Result<i32> {
     if matches!(date, DATE_NOBEGIN | DATE_NOEND) {
         return Ok(date);
     }
@@ -103,7 +103,7 @@ pub(crate) fn date_minus_days(date: i32, days: i32) -> Result<i32> {
 }
 
 /// `date_mi`: the days from `second` to `first`.
-pub(crate) fn date_difference(first: i32, second: i32) -> Result<i32> {
+pub(super) fn date_difference(first: i32, second: i32) -> Result<i32> {
     if matches!(first, DATE_NOBEGIN | DATE_NOEND) || matches!(second, DATE_NOBEGIN | DATE_NOEND) {
         return Err(out_of_range("cannot subtract infinite dates"));
     }
@@ -121,7 +121,7 @@ fn timestamp_of(tm: &Tm, fsec: i32) -> Result<i64> {
 /// `timestamp_pl_interval`: the timestamp plus an interval of `months`, `days`
 /// and `micros`, added in that order. A day past the end of the month moves
 /// back to the last day of the month.
-pub(crate) fn timestamp_plus_interval(
+pub(super) fn timestamp_plus_interval(
     timestamp: i64,
     months: i64,
     days: i64,

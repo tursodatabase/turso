@@ -448,7 +448,7 @@ fn tables_of_the_same_name_in_two_namespaces_keep_their_own_statistics() {
 }
 
 #[test]
-pub fn test_has_rowid_true() -> Result<()> {
+fn test_has_rowid_true() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER PRIMARY KEY, b TEXT);"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     assert!(table.has_rowid, "has_rowid should be set to true");
@@ -456,7 +456,7 @@ pub fn test_has_rowid_true() -> Result<()> {
 }
 
 #[test]
-pub fn test_has_rowid_false() -> Result<()> {
+fn test_has_rowid_false() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER PRIMARY KEY, b TEXT) WITHOUT ROWID;"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     assert!(!table.has_rowid, "has_rowid should be set to false");
@@ -464,7 +464,7 @@ pub fn test_has_rowid_false() -> Result<()> {
 }
 
 #[test]
-pub fn test_column_default_collation_is_effective_binary() -> Result<()> {
+fn test_column_default_collation_is_effective_binary() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a TEXT);"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -474,7 +474,7 @@ pub fn test_column_default_collation_is_effective_binary() -> Result<()> {
 }
 
 #[test]
-pub fn test_column_is_rowid_alias_single_text() -> Result<()> {
+fn test_column_is_rowid_alias_single_text() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a TEXT PRIMARY KEY, b TEXT);"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -486,7 +486,7 @@ pub fn test_column_is_rowid_alias_single_text() -> Result<()> {
 }
 
 #[test]
-pub fn test_column_is_rowid_alias_single_integer() -> Result<()> {
+fn test_column_is_rowid_alias_single_integer() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER PRIMARY KEY, b TEXT);"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -498,7 +498,7 @@ pub fn test_column_is_rowid_alias_single_integer() -> Result<()> {
 }
 
 #[test]
-pub fn test_column_is_rowid_alias_single_integer_separate_primary_key_definition() -> Result<()> {
+fn test_column_is_rowid_alias_single_integer_separate_primary_key_definition() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER, b TEXT, PRIMARY KEY(a));"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -510,7 +510,7 @@ pub fn test_column_is_rowid_alias_single_integer_separate_primary_key_definition
 }
 
 #[test]
-pub fn test_column_is_rowid_alias_single_integer_separate_primary_key_definition_without_rowid(
+fn test_column_is_rowid_alias_single_integer_separate_primary_key_definition_without_rowid(
 ) -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER, b TEXT, PRIMARY KEY(a)) WITHOUT ROWID;"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
@@ -523,7 +523,7 @@ pub fn test_column_is_rowid_alias_single_integer_separate_primary_key_definition
 }
 
 #[test]
-pub fn test_column_is_rowid_alias_single_integer_without_rowid() -> Result<()> {
+fn test_column_is_rowid_alias_single_integer_without_rowid() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER PRIMARY KEY, b TEXT) WITHOUT ROWID;"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -535,7 +535,7 @@ pub fn test_column_is_rowid_alias_single_integer_without_rowid() -> Result<()> {
 }
 
 #[test]
-pub fn test_multiple_pk_forbidden() -> Result<()> {
+fn test_multiple_pk_forbidden() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER PRIMARY KEY, b TEXT PRIMARY KEY);"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false);
     let error = table.unwrap_err();
@@ -546,7 +546,7 @@ pub fn test_multiple_pk_forbidden() -> Result<()> {
 }
 
 #[test]
-pub fn test_column_is_rowid_alias_separate_composite_primary_key_definition() -> Result<()> {
+fn test_column_is_rowid_alias_separate_composite_primary_key_definition() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER, b TEXT, PRIMARY KEY(a, b));"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -558,7 +558,7 @@ pub fn test_column_is_rowid_alias_separate_composite_primary_key_definition() ->
 }
 
 #[test]
-pub fn test_primary_key_inline_single() -> Result<()> {
+fn test_primary_key_inline_single() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER PRIMARY KEY, b TEXT, c REAL);"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -582,7 +582,7 @@ pub fn test_primary_key_inline_single() -> Result<()> {
 }
 
 #[test]
-pub fn test_primary_key_inline_multiple_forbidden() -> Result<()> {
+fn test_primary_key_inline_multiple_forbidden() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER PRIMARY KEY, b TEXT PRIMARY KEY, c REAL);"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false);
     let error = table.unwrap_err();
@@ -593,7 +593,7 @@ pub fn test_primary_key_inline_multiple_forbidden() -> Result<()> {
 }
 
 #[test]
-pub fn test_conflicting_on_conflict_unique_rejected() -> Result<()> {
+fn test_conflicting_on_conflict_unique_rejected() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a UNIQUE ON CONFLICT FAIL, b, UNIQUE(a) ON CONFLICT IGNORE);"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false);
     let error = table.unwrap_err();
@@ -604,7 +604,7 @@ pub fn test_conflicting_on_conflict_unique_rejected() -> Result<()> {
 }
 
 #[test]
-pub fn test_conflicting_on_conflict_composite_unique_rejected() -> Result<()> {
+fn test_conflicting_on_conflict_composite_unique_rejected() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a, b, UNIQUE(a, b) ON CONFLICT FAIL, UNIQUE(a, b) ON CONFLICT IGNORE);"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false);
     let error = table.unwrap_err();
@@ -615,21 +615,21 @@ pub fn test_conflicting_on_conflict_composite_unique_rejected() -> Result<()> {
 }
 
 #[test]
-pub fn test_same_on_conflict_unique_allowed() -> Result<()> {
+fn test_same_on_conflict_unique_allowed() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a UNIQUE ON CONFLICT FAIL, b, UNIQUE(a) ON CONFLICT FAIL);"#;
     assert!(turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false).is_ok());
     Ok(())
 }
 
 #[test]
-pub fn test_one_on_conflict_unique_allowed() -> Result<()> {
+fn test_one_on_conflict_unique_allowed() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a UNIQUE ON CONFLICT FAIL, b, UNIQUE(a));"#;
     assert!(turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false).is_ok());
     Ok(())
 }
 
 #[test]
-pub fn test_primary_key_separate_single() -> Result<()> {
+fn test_primary_key_separate_single() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER, b TEXT, c REAL, PRIMARY KEY(a desc));"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -653,7 +653,7 @@ pub fn test_primary_key_separate_single() -> Result<()> {
 }
 
 #[test]
-pub fn test_primary_key_separate_multiple() -> Result<()> {
+fn test_primary_key_separate_multiple() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER, b TEXT, c REAL, PRIMARY KEY(a, b desc));"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -677,7 +677,7 @@ pub fn test_primary_key_separate_multiple() -> Result<()> {
 }
 
 #[test]
-pub fn test_primary_key_separate_single_quoted() -> Result<()> {
+fn test_primary_key_separate_single_quoted() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER, b TEXT, c REAL, PRIMARY KEY('a'));"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -701,7 +701,7 @@ pub fn test_primary_key_separate_single_quoted() -> Result<()> {
 }
 
 #[test]
-pub fn test_primary_key_separate_single_doubly_quoted() -> Result<()> {
+fn test_primary_key_separate_single_doubly_quoted() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER, b TEXT, c REAL, PRIMARY KEY("a"));"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -725,7 +725,7 @@ pub fn test_primary_key_separate_single_doubly_quoted() -> Result<()> {
 }
 
 #[test]
-pub fn test_default_value() -> Result<()> {
+fn test_default_value() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER DEFAULT 23);"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -735,7 +735,7 @@ pub fn test_default_value() -> Result<()> {
 }
 
 #[test]
-pub fn test_col_notnull() -> Result<()> {
+fn test_col_notnull() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER NOT NULL);"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -766,7 +766,7 @@ fn rowid_alias_is_not_nullable() {
 }
 
 #[test]
-pub fn test_col_notnull_negative() -> Result<()> {
+fn test_col_notnull_negative() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a INTEGER);"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -775,7 +775,7 @@ pub fn test_col_notnull_negative() -> Result<()> {
 }
 
 #[test]
-pub fn test_col_type_string_integer() -> Result<()> {
+fn test_col_type_string_integer() -> Result<()> {
     let sql = r#"CREATE TABLE t1 (a InTeGeR);"#;
     let table = turso_core::schema::BTreeTable::from_stored_sql(&SqliteDialect, sql, 0, false)?;
     let column = table.get_column("a").unwrap().1;
@@ -810,7 +810,7 @@ fn check_constraint_comments_survive_table_reconstruction() -> Result<()> {
 }
 
 #[test]
-pub fn test_special_column_names() -> Result<()> {
+fn test_special_column_names() -> Result<()> {
     let tests = [
         ("foobar", "CREATE TABLE t (foobar TEXT)"),
         ("_table_name3", r#"CREATE TABLE t (_table_name3 TEXT)"#),

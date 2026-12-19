@@ -35,8 +35,8 @@ pub struct ExternalCollation {
     pub collation: TextCollation,
     pub name: String,
     pub context: usize,
-    pub callback: ContextCollationFunction,
-    pub context_destructor: Option<ContextDestructor>,
+    callback: ContextCollationFunction,
+    context_destructor: Option<ContextDestructor>,
 }
 
 impl ExternalCollation {
@@ -55,7 +55,7 @@ impl ExternalCollation {
         })
     }
 
-    pub fn compare(&self, left: &str, right: &str) -> std::cmp::Ordering {
+    pub(crate) fn compare(&self, left: &str, right: &str) -> std::cmp::Ordering {
         let result = unsafe {
             (self.callback)(
                 self.context,
@@ -171,14 +171,14 @@ impl Drop for ExternalContext {
 
 impl ExtFunc {
     #[allow(clippy::result_unit_err)]
-    pub fn agg_args(&self) -> Result<i32, ()> {
+    pub(crate) fn agg_args(&self) -> Result<i32, ()> {
         if let ExtFunc::Aggregate { argc, .. } | ExtFunc::NativeAggregate { argc, .. } = self {
             return Ok(*argc);
         }
         Err(())
     }
 
-    pub fn matches_arg_count(&self, arg_count: usize) -> bool {
+    pub(crate) fn matches_arg_count(&self, arg_count: usize) -> bool {
         match self {
             Self::NativeScalar { arity, .. } => arity.accepts(arg_count),
             Self::Scalar { argc, .. }
@@ -196,7 +196,7 @@ impl ExtFunc {
         }
     }
 
-    pub fn receives_argument_types(&self) -> bool {
+    pub(crate) fn receives_argument_types(&self) -> bool {
         matches!(
             self,
             Self::NativeScalar {
@@ -206,7 +206,7 @@ impl ExtFunc {
         )
     }
 
-    pub fn takes_records(&self) -> bool {
+    pub(crate) fn takes_records(&self) -> bool {
         matches!(
             self,
             Self::NativeScalar {
@@ -217,7 +217,7 @@ impl ExtFunc {
     }
 
     /// How the type of the function's result follows from its arguments.
-    pub fn result_type(&self) -> ResultType {
+    fn result_type(&self) -> ResultType {
         match self {
             Self::NativeScalar {
                 returns_argument_type: Some(index),
@@ -239,11 +239,11 @@ impl ExtFunc {
         }
     }
 
-    pub fn is_aggregate(&self) -> bool {
+    pub(crate) fn is_aggregate(&self) -> bool {
         matches!(self, Self::Aggregate { .. } | Self::NativeAggregate { .. })
     }
 
-    pub fn with_aggregate_arg_count(&self, arg_count: usize) -> Self {
+    pub(crate) fn with_aggregate_arg_count(&self, arg_count: usize) -> Self {
         match self {
             Self::Aggregate {
                 context,
@@ -393,7 +393,7 @@ impl Deterministic for JsonFunc {
 
 #[cfg(feature = "json")]
 impl JsonFunc {
-    pub fn return_type(&self) -> Option<ReturnType> {
+    fn return_type(&self) -> Option<ReturnType> {
         match self {
             Self::Json
             | Self::JsonArray
@@ -466,11 +466,11 @@ impl Display for JsonFunc {
 #[cfg(feature = "json")]
 impl JsonFunc {
     /// Returns true for operator-style entries that should not appear in PRAGMA function_list.
-    pub fn is_internal(&self) -> bool {
+    fn is_internal(&self) -> bool {
         matches!(self, Self::JsonArrowExtract | Self::JsonArrowShiftExtract)
     }
 
-    pub fn arities(&self) -> &'static [i32] {
+    fn arities(&self) -> &'static [i32] {
         match self {
             Self::Json | Self::Jsonb | Self::JsonQuote | Self::JsonErrorPosition => &[1],
             Self::JsonPatch | Self::JsonbPatch => &[2],
@@ -519,7 +519,7 @@ impl Deterministic for VectorFunc {
 }
 
 impl VectorFunc {
-    pub fn return_type(&self) -> Option<ReturnType> {
+    fn return_type(&self) -> Option<ReturnType> {
         Some(match self {
             Self::Vector
             | Self::Vector32
@@ -560,7 +560,7 @@ impl Display for VectorFunc {
 }
 
 impl VectorFunc {
-    pub fn arities(&self) -> &'static [i32] {
+    pub(crate) fn arities(&self) -> &'static [i32] {
         match self {
             Self::Vector
             | Self::Vector32
@@ -596,11 +596,11 @@ pub enum FtsFunc {
 
 #[cfg(all(feature = "fts", not(target_family = "wasm")))]
 impl FtsFunc {
-    pub fn is_deterministic(&self) -> bool {
+    fn is_deterministic(&self) -> bool {
         true
     }
 
-    pub fn arities(&self) -> &'static [i32] {
+    fn arities(&self) -> &'static [i32] {
         match self {
             Self::Highlight => &[4],
             // Score and Match take variable columns + query
@@ -701,7 +701,7 @@ impl WindowFunc {
         }
     }
 
-    pub fn arities(&self) -> &'static [i32] {
+    fn arities(&self) -> &'static [i32] {
         match self {
             Self::RowNumber | Self::Rank | Self::DenseRank | Self::PercentRank | Self::CumeDist => {
                 &[0]
@@ -719,7 +719,7 @@ impl WindowFunc {
     /// must not be advertised via `pragma_function_list`, or introspection
     /// drifts ahead of the resolver and users get "no such function" when
     /// they try to call them.
-    pub fn is_implemented(&self) -> bool {
+    fn is_implemented(&self) -> bool {
         matches!(
             self,
             Self::RowNumber
@@ -742,7 +742,7 @@ impl WindowFunc {
     /// - `None` = the function honors the user's frame, falling back to Frame::default() when user hasn't specified one.
     ///
     /// This is taken from SQLite's `sqlite3WindowUpdate` table at `window.c:699-708`.
-    pub fn coerced_frame(&self) -> Option<crate::translate::plan::Frame> {
+    pub(crate) fn coerced_frame(&self) -> Option<crate::translate::plan::Frame> {
         use crate::ast::{Expr, FrameBound, FrameMode, Literal};
         use crate::translate::plan::Frame;
         match self {
@@ -859,7 +859,7 @@ pub enum AccumulatorFunc {
 impl AccumulatorFunc {
     /// Whether the aggregate compares its argument values, and so uses the
     /// collation of its AggStep.
-    pub fn compares_values(&self) -> bool {
+    pub(crate) fn compares_values(&self) -> bool {
         matches!(
             self,
             Self::Agg(
@@ -877,7 +877,7 @@ impl AccumulatorFunc {
     /// that carry an `AccumulatorFunc` are the AggStep / AggValue /
     /// AggFinal trio, and the call sites that emit those wrap aggregates
     /// only. A `Window` value reaching here is a planner bug.
-    pub fn expect_agg(&self) -> &AggFunc {
+    pub(crate) fn expect_agg(&self) -> &AggFunc {
         match self {
             Self::Agg(f) => f,
             Self::Window(f) => {
@@ -960,7 +960,7 @@ impl AggFunc {
 
     /// Returns all valid arities for this aggregate function.
     /// Most aggregates have a single arity, but group_concat accepts 1 or 2 args.
-    pub fn arities(&self) -> &'static [i32] {
+    fn arities(&self) -> &'static [i32] {
         match self {
             Self::Avg => &[1],
             Self::Count0 => &[0],
@@ -1267,7 +1267,7 @@ impl Deterministic for ScalarFunc {
 
 impl ScalarFunc {
     /// How the type of the function's result follows from its arguments.
-    pub fn result_type(&self) -> ResultType {
+    fn result_type(&self) -> ResultType {
         match self {
             Self::Coalesce | Self::IfNull | Self::Min | Self::Max => ResultType::OneOfTheArguments,
             Self::Iif => ResultType::OneOfTheIifValues,
@@ -1393,7 +1393,7 @@ impl ScalarFunc {
     /// array, as `ARRAY[x, y]` and `array_append(a, x)` do. Then those values
     /// must compare. A function that turns its arguments into text, such as
     /// `concat`, compares nothing.
-    pub fn compares_or_combines_array_elements(&self) -> bool {
+    fn compares_or_combines_array_elements(&self) -> bool {
         match self {
             Self::Array
             | Self::ArraySetElement
@@ -1509,7 +1509,7 @@ impl ScalarFunc {
         }
     }
 
-    pub fn is_date_time_function(&self) -> bool {
+    pub(crate) fn is_date_time_function(&self) -> bool {
         matches!(
             self,
             Self::Date
@@ -1643,7 +1643,7 @@ impl Display for ScalarFunc {
 
 impl ScalarFunc {
     /// Returns true for internal functions that should not appear in PRAGMA function_list.
-    pub fn is_internal(&self) -> bool {
+    fn is_internal(&self) -> bool {
         matches!(
             self,
             Self::Cast
@@ -1666,7 +1666,7 @@ impl ScalarFunc {
     /// Whether a call with `arg_count` arguments is in [Self::arities], and,
     /// for a function that takes any number of arguments, has at least
     /// [Self::min_arg_count].
-    pub fn takes(&self, arg_count: usize) -> bool {
+    fn takes(&self, arg_count: usize) -> bool {
         let arities = self.arities();
         if arities.contains(&-1) {
             return arg_count >= self.min_arg_count();
@@ -1690,7 +1690,7 @@ impl ScalarFunc {
     /// Returns the valid arities for this function.
     /// Each value becomes a separate row in PRAGMA function_list.
     /// -1 means truly variable arguments (e.g. coalesce, printf).
-    pub fn arities(&self) -> &'static [i32] {
+    pub(crate) fn arities(&self) -> &'static [i32] {
         match self {
             // 0-arg
             Self::Changes
@@ -1812,7 +1812,7 @@ impl ScalarFunc {
     ///
     /// This is used by planner/optimizer logic that needs to reason about whether
     /// predicates are null-rejecting for outer-join simplification.
-    pub fn can_mask_nulls(&self) -> bool {
+    fn can_mask_nulls(&self) -> bool {
         matches!(self, Self::Coalesce | Self::IfNull)
     }
 }
@@ -1850,7 +1850,7 @@ pub enum MathFunc {
     Trunc,
 }
 
-pub enum MathFuncArity {
+pub(crate) enum MathFuncArity {
     Nullary,
     Unary,
     Binary,
@@ -1865,7 +1865,7 @@ impl Deterministic for MathFunc {
 
 impl MathFunc {
     /// How the type of the function's result follows from its arguments.
-    pub fn result_type(&self) -> ResultType {
+    fn result_type(&self) -> ResultType {
         match self {
             // An integer for an integer and a real for a real.
             Self::Ceil | Self::Ceiling | Self::Floor | Self::Trunc => {
@@ -1885,7 +1885,7 @@ impl MathFunc {
 }
 
 impl MathFunc {
-    pub fn arity(&self) -> MathFuncArity {
+    pub(crate) fn arity(&self) -> MathFuncArity {
         match self {
             Self::Pi => MathFuncArity::Nullary,
             Self::Acos
@@ -1918,7 +1918,7 @@ impl MathFunc {
         }
     }
 
-    pub fn arities(&self) -> &'static [i32] {
+    fn arities(&self) -> &'static [i32] {
         match self.arity() {
             MathFuncArity::Nullary => &[0],
             MathFuncArity::Unary => &[1],
@@ -2025,7 +2025,7 @@ pub struct FuncCtx {
     pub func: Func,
     /// The number of arguments of the call. It is a u32 so that
     /// [crate::vdbe::insn::Insn::Function] fits in 64 bytes.
-    pub arg_count: u32,
+    pub(crate) arg_count: u32,
     /// The collation the function compares its arguments with when
     /// [Func::needs_collation] is true. BINARY for the other functions.
     pub collation: CollationSeq,
@@ -2177,7 +2177,7 @@ impl Func {
     /// Whether the function compares its arguments, and so needs the
     /// collation of its first argument that has one. SQLite marks these
     /// functions `SQLITE_FUNC_NEEDCOLL`.
-    pub fn needs_collation(&self) -> bool {
+    pub(crate) fn needs_collation(&self) -> bool {
         matches!(
             self,
             Self::Scalar(ScalarFunc::Min | ScalarFunc::Max | ScalarFunc::Nullif)
@@ -2186,7 +2186,7 @@ impl Func {
 
     /// [ScalarFunc::compares_or_combines_array_elements] for any function.
     /// The other kinds of function take no array to compare or combine.
-    pub fn compares_or_combines_array_elements(&self) -> bool {
+    pub(crate) fn compares_or_combines_array_elements(&self) -> bool {
         match self {
             Self::Scalar(func) => func.compares_or_combines_array_elements(),
             Self::Agg(_)
@@ -2204,7 +2204,7 @@ impl Func {
     }
 
     /// Whether the function is an aggregate, built in or from an extension.
-    pub fn is_aggregate(&self) -> bool {
+    pub(crate) fn is_aggregate(&self) -> bool {
         match self {
             Self::Agg(_) => true,
             Self::External(f) => f.func.is_aggregate(),
@@ -2287,7 +2287,7 @@ impl Func {
     /// checks the count of an aggregate and a window function, and the
     /// symbol table the count of an extension function. fts_highlight() takes
     /// any number of text columns and checks the count when it runs.
-    pub fn takes(&self, arg_count: usize) -> bool {
+    pub(crate) fn takes(&self, arg_count: usize) -> bool {
         let arities = match self {
             Self::Scalar(func) => return func.takes(arg_count),
             Self::Math(func) => func.arities(),
@@ -2395,7 +2395,7 @@ pub struct FunctionListEntry {
     pub name: String,
     pub func_type: &'static str, // "s" = scalar, "a" = aggregate, "w" = window
     pub narg: i32,               // -1 = variable
-    pub deterministic: bool,
+    pub(crate) deterministic: bool,
 }
 
 /// The array and a lower and an upper bound for each of up to MAX_DIMENSIONS dimensions.

@@ -47,16 +47,16 @@ where
 
 /// Detailed result of comparing two result sets.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResultDiff<T> {
+struct ResultDiff<T> {
     /// Rows present in the first set but not the second (or with higher multiplicity).
-    pub only_in_first: Vec<T>,
+    only_in_first: Vec<T>,
     /// Rows present in the second set but not the first (or with higher multiplicity).
-    pub only_in_second: Vec<T>,
+    only_in_second: Vec<T>,
 }
 
 impl<T> ResultDiff<T> {
     /// Returns true if there are no differences.
-    pub fn is_empty(&self) -> bool {
+    fn is_empty(&self) -> bool {
         self.only_in_first.is_empty() && self.only_in_second.is_empty()
     }
 }
@@ -65,7 +65,7 @@ impl<T> ResultDiff<T> {
 ///
 /// Returns a `ResultDiff` containing rows that differ between the two sets,
 /// accounting for multiplicities.
-pub fn diff_results<T>(a: &[T], b: &[T]) -> ResultDiff<T>
+fn diff_results<T>(a: &[T], b: &[T]) -> ResultDiff<T>
 where
     T: Eq + Hash + Clone,
 {

@@ -8,7 +8,7 @@ use crate::{schema::Index, sync::Arc, Result};
 /// Find the selected index key that stores this complete expression.
 ///
 /// GROUP BY and expression translation must use the same match rules.
-pub fn selected_expression_index<'a>(
+pub(super) fn selected_expression_index<'a>(
     expr: &ast::Expr,
     table_references: &'a TableReferences,
 ) -> Option<(&'a JoinedTable, &'a Arc<Index>, usize)> {
@@ -21,7 +21,7 @@ pub fn selected_expression_index<'a>(
 
 /// The position of the key of `index` that stores `expr`, a bound expression
 /// of `table_reference`.
-pub fn index_expression_position(
+pub(super) fn index_expression_position(
     index: &Index,
     expr: &ast::Expr,
     table_reference: &JoinedTable,
@@ -36,7 +36,7 @@ pub fn index_expression_position(
 
 /// Whether `schema_expr`, a stored bound expression of `table_reference`'s
 /// schema, is the bound expression `expr` of the statement.
-pub fn schema_expr_is(
+pub(super) fn schema_expr_is(
     schema_expr: Option<&ast::Expr>,
     expr: &ast::Expr,
     table_reference: &JoinedTable,
@@ -55,7 +55,9 @@ pub fn schema_expr_is(
 ///
 /// - `a + b` on table `t` -> returns table `t` plus a mask for `a` and `b`.
 /// - `t.a + u.b` -> returns `None` so we do not mis-apply a single-table expression index.
-pub fn single_table_column_usage(expr: &ast::Expr) -> Option<(TableInternalId, ColumnUsedMask)> {
+pub(super) fn single_table_column_usage(
+    expr: &ast::Expr,
+) -> Option<(TableInternalId, ColumnUsedMask)> {
     let mut table_id: Option<TableInternalId> = None;
     let mut columns = ColumnUsedMask::default();
     let mut ok = true;
@@ -82,7 +84,7 @@ pub fn single_table_column_usage(expr: &ast::Expr) -> Option<(TableInternalId, C
 }
 
 /// The columns that `expr`, a bound expression of one table, reads.
-pub fn expression_index_column_usage(expr: &ast::Expr) -> ColumnUsedMask {
+pub(super) fn expression_index_column_usage(expr: &ast::Expr) -> ColumnUsedMask {
     single_table_column_usage(expr)
         .map(|(_, columns_mask)| columns_mask)
         .unwrap_or_default()

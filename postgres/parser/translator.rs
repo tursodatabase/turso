@@ -31,8 +31,8 @@ use turso_pg_catalog::errcodes::{
 };
 
 mod type_names;
-pub use type_names::TypeResolution;
 use type_names::{cast_target_type, check_type_is_supported, takes_modifier_in_cast};
+pub use type_names::{ResolvedTypeName, TypeResolution};
 
 /// Result of translating a PostgreSQL command, which may include
 /// prerequisite statements (e.g., implicit CREATE SEQUENCE for serial columns).
@@ -77,7 +77,7 @@ pub struct SerialSequence {
     /// text implies. A table whose sequence is named otherwise has to be
     /// stored as text that names the sequence.
     pub has_default_name: bool,
-    pub options: SequenceOptions,
+    options: SequenceOptions,
 }
 
 /// Whether a schema, by name, has a relation of a name.
@@ -579,8 +579,8 @@ impl PostgreSQLTranslator {
             .relation
             .as_ref()
             .ok_or_else(|| ParseError::internal_error("CREATE TRIGGER missing table name"))?;
-        // Core reads the command `SELECT test_assign('column', value)` as an
-        // assignment (see Dialect::trigger_assign_function).
+        // The PostgreSQL dialect reads each command `SELECT test_assign('column',
+        // value)` as an assignment (see postgres/frontend/trigger_body.rs).
         let commands = arguments
             .chunks(2)
             .map(|pair| {
@@ -7864,7 +7864,7 @@ impl SequenceDataType {
     }
 
     /// The name that PostgreSQL gives the type, which is how `AS` writes it.
-    pub fn name(self) -> &'static str {
+    fn name(self) -> &'static str {
         match self {
             Self::Smallint => "smallint",
             Self::Integer => "integer",
@@ -7876,14 +7876,19 @@ impl SequenceDataType {
     fn ast_type(self) -> ast::Type {
         ast::Type {
             namespace: None,
-            name: self.name().to_string(),
+            name: match self {
+                Self::Smallint => "int2",
+                Self::Integer => "int4",
+                Self::Bigint => "int8",
+            }
+            .to_string(),
             size: None,
             array_dimensions: 0,
         }
     }
 
     /// The smallest and the largest value of the type.
-    pub fn range(self) -> (i64, i64) {
+    fn range(self) -> (i64, i64) {
         match self {
             Self::Smallint => (i64::from(i16::MIN), i64::from(i16::MAX)),
             Self::Integer => (i64::from(i32::MIN), i64::from(i32::MAX)),
@@ -7894,12 +7899,12 @@ impl SequenceDataType {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SequenceOptions {
-    pub data_type: SequenceDataType,
-    pub start: Option<i64>,
-    pub increment: Option<i64>,
-    pub min_value: Option<i64>,
-    pub max_value: Option<i64>,
-    pub cycle: bool,
+    data_type: SequenceDataType,
+    start: Option<i64>,
+    increment: Option<i64>,
+    min_value: Option<i64>,
+    max_value: Option<i64>,
+    cycle: bool,
 }
 
 impl SequenceOptions {
@@ -8756,13 +8761,13 @@ fn def_elem_string_val(def: &pg_query::protobuf::DefElem) -> Option<String> {
 /// and type parameters (e.g. `[4]` for `varchar(4)`, `[10, 2]` for `numeric(10, 2)`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PgTypeMapping {
-    pub type_name: String,
-    pub array_dimensions: u32,
-    pub type_params: Vec<i64>,
+    type_name: String,
+    array_dimensions: u32,
+    type_params: Vec<i64>,
 }
 
 impl PgTypeMapping {
-    pub fn scalar(name: impl Into<String>) -> Self {
+    fn scalar(name: impl Into<String>) -> Self {
         Self {
             type_name: name.into(),
             array_dimensions: 0,
@@ -8770,7 +8775,7 @@ impl PgTypeMapping {
         }
     }
 
-    pub fn with_params(name: impl Into<String>, params: Vec<i64>) -> Self {
+    fn with_params(name: impl Into<String>, params: Vec<i64>) -> Self {
         Self {
             type_name: name.into(),
             array_dimensions: 0,
@@ -8803,7 +8808,7 @@ fn is_serial_type(pg_type: &str) -> bool {
 /// For array types (e.g. `INTEGER[]`, `_int4`), returns the base scalar type
 /// with `array_dimensions > 0` so native Turso arrays are used.
 // FIXME(pg-catalog): This maps PostgreSQL type names to Turso or SQLite type names by hand. A pg_type lookup replaces this.
-pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
+fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
     // Check for array types first
     if pg_type.ends_with("[]") || (pg_type.starts_with('_') && !is_mangled_name(pg_type)) {
         let (base, dims) = if pg_type.ends_with("[]") {
@@ -10402,7 +10407,7 @@ pub fn try_extract_set(parse_result: &ParseResult) -> Option<PgSetStmt> {
 }
 
 /// Returns true if the parse result is a RESET ALL statement.
-pub fn is_reset_all(parse_result: &ParseResult) -> bool {
+fn is_reset_all(parse_result: &ParseResult) -> bool {
     use pg_query::{protobuf::VariableSetKind, NodeRef};
 
     matches!(
@@ -10412,7 +10417,7 @@ pub fn is_reset_all(parse_result: &ParseResult) -> bool {
 }
 
 /// Returns true if the parse result is a DISCARD ALL statement.
-pub fn is_discard_all(parse_result: &ParseResult) -> bool {
+fn is_discard_all(parse_result: &ParseResult) -> bool {
     use pg_query::{protobuf::DiscardMode, NodeRef};
 
     matches!(
@@ -10513,7 +10518,7 @@ pub fn check_enum_labels(parse_result: &ParseResult) -> Result<(), ParseError> {
     Ok(())
 }
 
-pub fn check_set_transaction(parse_result: &ParseResult) -> Result<bool, ParseError> {
+fn check_set_transaction(parse_result: &ParseResult) -> Result<bool, ParseError> {
     use pg_query::{protobuf::VariableSetKind, NodeRef};
 
     match parse_result.protobuf.nodes().first().map(|node| &node.0) {
@@ -10773,7 +10778,7 @@ fn char_boundary_prefix(s: &str, max_len: usize) -> &str {
 
 /// Try to extract a SHOW statement from a PG parse result.
 /// Returns None if the statement is not a SHOW.
-pub fn try_extract_show(parse_result: &ParseResult) -> Option<PgShowStmt> {
+fn try_extract_show(parse_result: &ParseResult) -> Option<PgShowStmt> {
     use pg_query::NodeRef;
 
     if parse_result.protobuf.nodes().is_empty() {
@@ -10808,7 +10813,7 @@ pub struct PgDropSchemaStmt {
 }
 
 /// Try to extract a CREATE SCHEMA statement from pg_query parse output.
-pub fn try_extract_create_schema(
+fn try_extract_create_schema(
     parse_result: &ParseResult,
 ) -> Result<Option<PgCreateSchemaStmt>, ParseError> {
     use pg_query::NodeRef;
@@ -10878,7 +10883,7 @@ fn create_schema_elements(
 }
 
 /// Try to extract a DROP SCHEMA statement from pg_query parse output.
-pub fn try_extract_drop_schema(parse_result: &ParseResult) -> Option<PgDropSchemaStmt> {
+fn try_extract_drop_schema(parse_result: &ParseResult) -> Option<PgDropSchemaStmt> {
     use pg_query::protobuf::{DropBehavior, ObjectType};
     use pg_query::NodeRef;
 
@@ -10929,7 +10934,7 @@ pub struct PgDropRelationsStmt {
 
 /// The DROP statement of `parse_result` when the frontend runs it as several
 /// statements: a DROP of tables or views with CASCADE or with several names.
-pub fn try_extract_drop_relations(parse_result: &ParseResult) -> Option<PgDropRelationsStmt> {
+fn try_extract_drop_relations(parse_result: &ParseResult) -> Option<PgDropRelationsStmt> {
     use pg_query::protobuf::{DropBehavior, ObjectType};
     use pg_query::NodeRef;
 
@@ -11033,7 +11038,7 @@ pub struct PgRefreshMatviewStmt {
 }
 
 /// Extracts a REFRESH MATERIALIZED VIEW statement.
-pub fn try_extract_refresh_matview(
+fn try_extract_refresh_matview(
     parse_result: &ParseResult,
 ) -> Result<Option<PgRefreshMatviewStmt>, ParseError> {
     use pg_query::NodeRef;
@@ -11134,7 +11139,7 @@ impl PgGrantee {
 /// so other objects, grant options and `GRANTED BY` are rejected rather than
 /// reported as done. `RESTRICT` and `CASCADE` are accepted: without grant options no
 /// privilege depends on another, so both revoke the same.
-pub fn try_extract_grant(parse_result: &ParseResult) -> Result<Option<PgGrantStmt>, ParseError> {
+fn try_extract_grant(parse_result: &ParseResult) -> Result<Option<PgGrantStmt>, ParseError> {
     use pg_query::protobuf::node::Node;
     use pg_query::protobuf::{GrantTargetType, ObjectType, RoleSpecType};
     use pg_query::NodeRef;
@@ -11555,7 +11560,7 @@ pub enum PgCommentObject {
 }
 
 /// Extracts a COMMENT ON statement.
-pub fn try_extract_comment_on(parse_result: &ParseResult) -> Option<PgCommentOnStmt> {
+fn try_extract_comment_on(parse_result: &ParseResult) -> Option<PgCommentOnStmt> {
     use pg_query::protobuf::ObjectType;
     use pg_query::NodeRef;
 
@@ -11677,9 +11682,7 @@ pub struct PgCopyFromStmt {
 
 /// Try to extract a COPY FROM file statement from pg_query parse output.
 /// Returns None if the statement is not a COPY FROM with a filename.
-pub fn try_extract_copy_from(
-    parse_result: &ParseResult,
-) -> Result<Option<PgCopyFromStmt>, ParseError> {
+fn try_extract_copy_from(parse_result: &ParseResult) -> Result<Option<PgCopyFromStmt>, ParseError> {
     use pg_query::NodeRef;
 
     let nodes = parse_result.protobuf.nodes();
@@ -11996,7 +11999,7 @@ impl FunctionVolatility {
 /// tursopg cannot define: only a function in the SQL language, whose body
 /// is one SELECT of one expression without FROM, can be inlined where it is
 /// called.
-pub fn try_extract_create_function(
+fn try_extract_create_function(
     sql: &str,
     parse_result: &ParseResult,
 ) -> Result<Option<PgCreateFunctionStmt>, ParseError> {
@@ -12228,7 +12231,7 @@ pub struct PgFunctionTarget {
 }
 
 /// Extracts a DROP FUNCTION statement.
-pub fn try_extract_drop_function(
+fn try_extract_drop_function(
     parse_result: &ParseResult,
 ) -> Result<Option<PgDropFunctionStmt>, ParseError> {
     use pg_query::protobuf::node::Node;

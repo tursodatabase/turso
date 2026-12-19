@@ -8,7 +8,7 @@ use turso_pg_catalog::{PG_CATALOG_NAMESPACE as PG_CATALOG, PG_PROC};
 
 /// How the immutability of a function depends on its arguments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Immutability {
+pub(crate) enum Immutability {
     /// Always returns the same value for the same arguments.
     Always,
     /// Never returns the same value for the same arguments (STABLE or VOLATILE).
@@ -27,7 +27,7 @@ impl Immutability {
     /// predicate `is_tz_arg(position)` that returns true when the argument at
     /// that position is timezone-dependent. The predicate is only called when
     /// the answer depends on it, and its error is passed on.
-    pub fn check<E>(
+    pub(crate) fn check<E>(
         self,
         arg_count: usize,
         is_tz_arg: impl Fn(usize) -> Result<bool, E>,
@@ -46,17 +46,17 @@ impl Immutability {
 
 /// A PostgreSQL built-in function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PgFunc {
+pub(crate) struct PgFunc {
     /// How the immutability of this function depends on its arguments.
-    pub immutability: Immutability,
+    immutability: Immutability,
     /// Whether the function returns a set of rows.
-    pub set_returning: bool,
+    pub(crate) set_returning: bool,
     /// Whether the function is an aggregate.
-    pub aggregate: bool,
+    pub(crate) aggregate: bool,
 }
 
 /// Whether `name` is a PostgreSQL system column.
-pub fn is_system_column(name: &str) -> bool {
+pub(crate) fn is_system_column(name: &str) -> bool {
     matches!(
         name,
         "tableoid" | "ctid" | "xmin" | "xmax" | "cmin" | "cmax"
@@ -77,14 +77,14 @@ pub const GREATEST_FUNCTION: &str = "__pg_greatest";
 pub const LEAST_FUNCTION: &str = "__pg_least";
 
 /// The built-in function called `name`, compared without regard to case.
-pub fn pg_func(name: &str) -> Option<&'static PgFunc> {
+pub(crate) fn pg_func(name: &str) -> Option<&'static PgFunc> {
     PG_FUNCS.get(name.to_ascii_lowercase().as_str())
 }
 
 /// How the immutability of the built-in function `name` depends on its
 /// arguments. A name that is not in the registry is immutable, unless
 /// pg_proc declares every function of that name STABLE or VOLATILE.
-pub fn immutability_of(name: &str) -> Immutability {
+pub(crate) fn immutability_of(name: &str) -> Immutability {
     if let Some(function) = pg_func(name) {
         return function.immutability;
     }
@@ -341,7 +341,7 @@ static PG_FUNCS: phf::Map<&'static str, PgFunc> = phf_map! {
 /// unless tursopg implements them: it supports the types, but not these
 /// functions.
 #[rustfmt::skip]
-pub fn datetime_result_type(name: &str) -> Option<&'static str> {
+pub(crate) fn datetime_result_type(name: &str) -> Option<&'static str> {
     Some(match name.to_ascii_lowercase().as_str() {
         "date" | "date_in" | "date_larger" | "date_mii" | "date_pli" | "date_recv" | "date_smaller"
         | "integer_pl_date" | "make_date" | "to_date" => "date",

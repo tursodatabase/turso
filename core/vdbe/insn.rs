@@ -22,6 +22,7 @@ use crate::{
     vdbe::affinity::Affinity,
     PreparedProgram, Value,
 };
+use compact_str::CompactString;
 use strum::EnumCount;
 use strum_macros::{EnumDiscriminants, FromRepr, VariantArray};
 use turso_macros::Description;
@@ -58,18 +59,21 @@ impl std::fmt::Display for HaltAction {
 /// The program run by an `Insn::Program` instruction.
 ///
 /// Most callers already have a finished trigger or foreign-key action program.
-/// Recursive foreign-key actions are different: while compiling one action
-/// program, the generated SQL can need to emit a call back to that same action
-/// program before it has finished compiling.
+/// Recursive foreign-key actions and trigger bodies are different: while
+/// compiling one action program or trigger body, the generated SQL can need to
+/// emit a call back to that same program before it has finished compiling.
 #[derive(Debug, Clone)]
 pub enum Subprogram {
     /// A finished trigger or foreign-key action program.
     PreparedProgram(Arc<PreparedProgram>),
-    /// A recursive foreign-key action program that is still being compiled.
+    /// A recursive foreign-key action program or trigger body that is still
+    /// being compiled.
     ///
     /// Example: `t(id PRIMARY KEY, parent REFERENCES t(id) ON DELETE CASCADE)`.
     /// The action that deletes child rows from `t` can itself delete more rows
     /// from `t`, so it must call the same action program that is being built.
+    /// A trigger body that writes the table of its trigger calls itself in the
+    /// same way, but that call does not run (see `op_program`).
     /// The slot is filled after compilation finishes. The stored reference is
     /// weak so the finished program does not own itself.
     Pending(Arc<OnceLock<Weak<PreparedProgram>>>),
@@ -80,15 +84,12 @@ impl Subprogram {
     ///
     /// `Pending` must have been filled during compilation before execution
     /// reaches the instruction. If it has not been filled, compilation emitted
-    /// a recursive foreign-key action call without connecting it to the
-    /// finished action program.
+    /// a recursive call without connecting it to the finished program.
     pub(super) fn prepared_program(&self) -> crate::Result<Arc<PreparedProgram>> {
         match self {
             Self::PreparedProgram(program) => Ok(program.clone()),
             Self::Pending(program) => program.get().and_then(Weak::upgrade).ok_or_else(|| {
-                crate::LimboError::InternalError(
-                    "recursive foreign-key action subprogram was not resolved".into(),
-                )
+                crate::LimboError::InternalError("recursive subprogram was not resolved".into())
             }),
         }
     }
@@ -1360,15 +1361,21 @@ pub enum Insn {
         start_reg: u32, // P1
         count: u32,     // P2
         dest_reg: u32,  // P3
-        index_name: Option<String>,
-        affinity_str: Option<String>,
+        /// The name of the index of the record, for EXPLAIN. Most names are
+        /// short, so the name is kept inline.
+        index_name: Option<CompactString>,
+        /// One affinity character for each column. Most tables have few
+        /// columns, so the string is kept inline.
+        affinity_str: Option<CompactString>,
     },
 
     /// Halt the program.
     Halt {
         constraint_info: Option<Box<ConstraintInfo>>,
         err_code: usize,
-        description: String,
+        /// Most descriptions are short, such as the `table.column` of a
+        /// constraint, so the text is kept inline.
+        description: CompactString,
         /// What the halt does with its error. A halt without an error
         /// (`err_code` 0) only reads it for `RAISE(IGNORE)`.
         on_error: HaltAction,
@@ -1380,9 +1387,11 @@ pub enum Insn {
     /// Halt the program if P3 is null.
     HaltIfNull {
         constraint_info: Option<Box<ConstraintInfo>>,
-        target_reg: usize,   // P3
-        description: String, // p4
-        err_code: usize,     // p1
+        target_reg: usize, // P3
+        /// The `table.column` of the constraint. Most are short, so the text
+        /// is kept inline.
+        description: CompactString, // p4
+        err_code: usize,   // p1
         /// The action of the NOT NULL error (see `LimboError::error_action`).
         on_error: crate::error::ErrorAction, // p2
     },
@@ -1789,7 +1798,9 @@ pub enum Insn {
         key_reg: usize,    // Must be int.
         record_reg: usize, // Blob of record data.
         flag: InsertFlags, // Flags used by insert, for now not used.
-        table_name: String,
+        /// The name of the table, for error messages and EXPLAIN. Most names
+        /// are short, so the name is kept inline.
+        table_name: CompactString,
     },
 
     Int64 {
@@ -1801,7 +1812,9 @@ pub enum Insn {
 
     Delete {
         cursor_id: CursorID,
-        table_name: String,
+        /// The name of the table, for error messages and EXPLAIN. Most names
+        /// are short, so the name is kept inline.
+        table_name: CompactString,
         /// Whether the DELETE is part of an UPDATE statement. If so, it doesn't count towards the change counter.
         is_part_of_update: bool,
     },
@@ -2365,7 +2378,9 @@ pub enum Insn {
     Affinity {
         start_reg: usize,
         count: NonZeroUsize,
-        affinities: String,
+        /// One affinity character for each register. Most affinity strings
+        /// are short, so the string is kept inline.
+        affinities: CompactString,
     },
 
     /// Store the number of entries (an integer value) in the table or index opened by cursor P1 in register P2.
@@ -3052,8 +3067,9 @@ impl Insn {
             | Self::JournalMode { .. }
             | Self::Vacuum { .. } => false,
             Self::MaxPgcnt { new_max, .. } => *new_max == 0,
-            // A recursive foreign-key action is treated as writable while it's still being
-            // compiled; only fully-prepared subprograms can declare themselves read-only.
+            // A recursive foreign-key action or trigger body is treated as writable while it's
+            // still being compiled; only fully-prepared subprograms can declare themselves
+            // read-only.
             Self::Program { program, .. } => match program {
                 Subprogram::PreparedProgram(p) => p.is_readonly(),
                 Subprogram::Pending(_) => false,

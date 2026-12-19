@@ -13,7 +13,7 @@ use sql_gen::{Dialect, FkShape, Schema};
 /// shape that applies, that is, when no statement wrote to a table of the
 /// shape. `coverage` is `None` outside foreign key mode, where nothing can be
 /// required.
-pub fn check_required_shapes(coverage: Option<&FkCoverage>, require: bool) -> Result<()> {
+pub(crate) fn check_required_shapes(coverage: Option<&FkCoverage>, require: bool) -> Result<()> {
     match (coverage, require) {
         (Some(coverage), true) => coverage.check(),
         (None, true) => bail!("requiring foreign key shapes needs foreign key mode"),
@@ -46,7 +46,7 @@ impl FkCoverage {
     /// Count a statement that writes to `written_table`, the table name as
     /// the statement names it (`sql_gen::Stmt::written_table`). `schema` is
     /// the schema before the statement ran.
-    pub fn record(&mut self, schema: &Schema, written_table: Option<&str>) {
+    pub(crate) fn record(&mut self, schema: &Schema, written_table: Option<&str>) {
         let Some(written) = written_table
             .and_then(|name| schema.tables.iter().find(|t| t.qualified_name() == name))
         else {
@@ -68,7 +68,7 @@ impl FkCoverage {
 
     /// Fail when no statement wrote to a table of a shape that applies to
     /// the dialect.
-    pub fn check(&self) -> Result<()> {
+    fn check(&self) -> Result<()> {
         let untouched: Vec<String> = self
             .touches
             .iter()
@@ -88,7 +88,7 @@ impl FkCoverage {
 
     /// Add a row per shape to the results table: the touch count, red when
     /// the run did not reach the shape.
-    pub fn add_rows(&self, table: &mut comfy_table::Table) {
+    pub(crate) fn add_rows(&self, table: &mut comfy_table::Table) {
         for (shape, count) in &self.touches {
             let color = if *count == 0 {
                 Color::Red

@@ -76,7 +76,7 @@ impl VirtualTable {
     /// implementation. Schema dialects use this to construct catalog tables
     /// (e.g. a `pg_catalog` surface) with a non-table-valued-function kind
     /// and install them through [`crate::dialect::Dialect::schema_builder`].
-    pub fn new_internal(
+    fn new_internal(
         name: String,
         columns: &[ast::ColumnDefinition],
         kind: VTabKind,
@@ -416,7 +416,7 @@ pub struct VirtualTableCursor {
 crate::assert::assert_send_sync!(VirtualTableCursor);
 
 impl VirtualTableCursor {
-    pub(crate) fn new_pragma(cursor: PragmaVirtualTableCursor) -> Self {
+    fn new_pragma(cursor: PragmaVirtualTableCursor) -> Self {
         Self {
             inner: VirtualTableCursorInner::Pragma(Box::new(cursor)),
             null_flag: false,
@@ -424,7 +424,7 @@ impl VirtualTableCursor {
         }
     }
 
-    pub(crate) fn new_external(cursor: crate::ext::ExtensionCursor) -> Self {
+    fn new_external(cursor: crate::ext::ExtensionCursor) -> Self {
         Self {
             inner: VirtualTableCursorInner::External(cursor),
             null_flag: false,
@@ -432,7 +432,7 @@ impl VirtualTableCursor {
         }
     }
 
-    pub(crate) fn new_internal(cursor: Arc<RwLock<dyn InternalVirtualTableCursor>>) -> Self {
+    fn new_internal(cursor: Arc<RwLock<dyn InternalVirtualTableCursor>>) -> Self {
         Self {
             inner: VirtualTableCursorInner::Internal(cursor),
             null_flag: false,
@@ -741,7 +741,7 @@ impl ExtVirtualTable {
     }
 }
 
-pub struct ExtVirtualTableCursor {
+pub(crate) struct ExtVirtualTableCursor {
     cursor: NonNull<c_void>,
     // the core `[Connection]` pointer the vtab module needs to
     // query other internal tables.

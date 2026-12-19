@@ -22,6 +22,7 @@ use crate::util::normalize_ident;
 use crate::vdbe::builder::{DroppedTableIndexes, ProgramBuilder, ProgramBuilderOpts};
 use crate::vdbe::insn::{DeferredFkCounter, FkCounterKind, Insn};
 use crate::Result;
+use compact_str::CompactString;
 
 use super::plan::{ColumnUsedMask, JoinedTable, TableReferences};
 
@@ -243,7 +244,7 @@ pub(super) fn plan_delete(
 ///
 /// The DELETE needs no privilege on the table and no row-level security
 /// policy limits it, because the rows go away with the table.
-pub fn emit_delete_of_dropped_table(
+pub(super) fn emit_delete_of_dropped_table(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     connection: &Arc<crate::Connection>,
@@ -294,7 +295,7 @@ pub fn emit_delete_of_dropped_table(
             });
             program.emit_halt_err(
                 SQLITE_ERROR,
-                "foreign keys on WITHOUT ROWID tables are not supported".to_string(),
+                CompactString::const_new("foreign keys on WITHOUT ROWID tables are not supported"),
             );
             program.preassign_label_to_next_insn(is_empty);
             program.emit_insn(Insn::Close { cursor_id });
@@ -482,7 +483,7 @@ fn bind_delete_clauses(
     let alias = target.identifier.clone();
     let has_alias = target.has_alias;
     if uses_table_name {
-        target.identifier = target.table.name().to_string();
+        target.identifier = target.table.name().into();
         target.has_alias = false;
     }
     let bound = bind_returning(

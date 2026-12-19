@@ -760,7 +760,7 @@ impl<'a, K, V, C, A: SkiplistAllocator> Entry<'a, K, V, C, A> {
     }
 
     /// Returns `true` if the entry is removed from the map.
-    pub fn is_removed(&self) -> bool {
+    pub(crate) fn is_removed(&self) -> bool {
         self.inner.is_removed()
     }
 }
@@ -778,13 +778,13 @@ where
     C: Comparator<K>,
 {
     /// Moves to the next entry in the map.
-    pub fn move_next(&mut self) -> bool {
+    pub(super) fn move_next(&mut self) -> bool {
         let guard = &epoch::pin();
         self.inner.move_next(guard)
     }
 
     /// Moves to the previous entry in the map.
-    pub fn move_prev(&mut self) -> bool {
+    pub(super) fn move_prev(&mut self) -> bool {
         let guard = &epoch::pin();
         self.inner.move_prev(guard)
     }
@@ -796,7 +796,7 @@ where
     }
 
     /// Returns the previous entry in the map.
-    pub fn prev(&self) -> Option<Self> {
+    pub(super) fn prev(&self) -> Option<Self> {
         let guard = &epoch::pin();
         self.inner.prev(guard).map(Entry::new)
     }

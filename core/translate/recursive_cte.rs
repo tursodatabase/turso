@@ -30,7 +30,7 @@ use crate::{emit_explain, LimboError, Result};
 /// CTEs. The cursors are opened in [open_recursive_cte_cursors], which is not
 /// inlined, so that its values are not in this frame while the queries of the
 /// CTE are emitted.
-pub(crate) fn emit_recursive_cte(
+pub(super) fn emit_recursive_cte(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     recursive_cte: &mut RecursiveCtePlan,
@@ -79,7 +79,7 @@ pub(crate) fn emit_recursive_cte(
             });
             program.emit_insn(Insn::Delete {
                 cursor_id: queue_cursor_id,
-                table_name: table.name.key(),
+                table_name: table.name.compact_key(),
                 is_part_of_update: false,
             });
             for result_column_index in 0..num_result_columns {
