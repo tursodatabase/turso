@@ -95,10 +95,10 @@ impl RegisteredType for Network {
 
 /// The `inet_struct` of PostgreSQL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct InetStruct {
-    pub(crate) family: u8,
-    pub(crate) bits: u8,
-    pub(crate) ipaddr: [u8; 16],
+pub(super) struct InetStruct {
+    pub(super) family: u8,
+    pub(super) bits: u8,
+    pub(super) ipaddr: [u8; 16],
 }
 
 impl InetStruct {
@@ -136,7 +136,7 @@ impl InetStruct {
 
     /// The value that the stored bytes hold, or None for bytes that are not
     /// an address.
-    pub(crate) fn from_stored(stored: &[u8]) -> Option<Self> {
+    pub(super) fn from_stored(stored: &[u8]) -> Option<Self> {
         let [family, bits, address @ ..] = stored else {
             return None;
         };
@@ -330,7 +330,7 @@ fn address_of(value: ValueRef) -> Option<InetStruct> {
 ///
 /// Comparison is first on the common bits of the network part, then on the
 /// length of the network part, and then on the whole unmasked address.
-pub(crate) fn network_cmp_internal(a1: &InetStruct, a2: &InetStruct) -> i32 {
+fn network_cmp_internal(a1: &InetStruct, a2: &InetStruct) -> i32 {
     if a1.family == a2.family {
         let order = bitncmp(&a1.ipaddr, &a2.ipaddr, i32::from(a1.bits.min(a2.bits)));
         if order != 0 {

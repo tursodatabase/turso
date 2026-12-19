@@ -43,7 +43,7 @@ pub struct ResolvedCall {
     pub oid: i64,
     pub parameter_types: Vec<i64>,
     pub coercions: Vec<ArgCoercion>,
-    pub result_type: i64,
+    result_type: i64,
     /// The arguments that the variadic parameter of the row takes, none for a
     /// row that is not variadic.
     pub variadic: Option<Variadic>,

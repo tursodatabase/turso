@@ -443,7 +443,7 @@ pub struct TypeDef {
     pub(crate) name: String,
     pub(crate) key: type_key::TypeKey,
     pub is_builtin: bool,
-    pub not_null: bool,
+    pub(crate) not_null: bool,
     /// Whether this is a domain (CREATE DOMAIN) vs a custom type (CREATE TYPE).
     pub is_domain: bool,
     /// The offsets a RANGE frame over values of the type may have. None for a
@@ -504,7 +504,7 @@ impl TypeDef {
         self.key.registry_key()
     }
 
-    pub fn namespace(&self) -> Option<NamespaceId> {
+    pub(crate) fn namespace(&self) -> Option<NamespaceId> {
         self.key.namespace()
     }
 
@@ -603,7 +603,7 @@ impl TypeDef {
     }
 
     /// The labels of an enum type, in the order it sorts them.
-    pub fn enum_values(&self) -> Option<&[crate::types::EnumValue]> {
+    pub(crate) fn enum_values(&self) -> Option<&[crate::types::EnumValue]> {
         match &self.kind {
             TypeDefKind::Custom { enum_values, .. } => enum_values.as_deref(),
             TypeDefKind::Struct(_) | TypeDefKind::Union(_) => None,

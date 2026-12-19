@@ -57,7 +57,7 @@ impl Clock for SparseLinuxIo {
     }
 }
 
-pub struct SparseLinuxFile {
+struct SparseLinuxFile {
     file: RwLock<std::fs::File>,
 }
 
@@ -197,7 +197,7 @@ mod tests {
     use crate::sparse_io::SparseLinuxIo;
 
     #[test]
-    pub fn sparse_io_test() {
+    fn sparse_io_test() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
         let tmp_path = tmp.into_temp_path();
         let tmp_path = tmp_path.as_os_str().to_str().unwrap();
@@ -234,7 +234,7 @@ mod tests {
         assert!(file.has_hole(4096, 4097).unwrap());
     }
     #[test]
-    pub fn pread_reports_short_read_at_end_of_file() {
+    fn pread_reports_short_read_at_end_of_file() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
         let tmp_path = tmp.into_temp_path();
         let tmp_path = tmp_path.as_os_str().to_str().unwrap();

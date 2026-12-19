@@ -24,10 +24,10 @@ register_extension! {
 type Store = Rc<RefCell<BTreeMap<i64, (String, String, String)>>>;
 
 #[derive(VTabModuleDerive, Default)]
-pub struct KVStoreVTabModule;
+struct KVStoreVTabModule;
 
 /// the cursor holds a snapshot of (rowid, comment, key, value) in memory.
-pub struct KVStoreCursor {
+struct KVStoreCursor {
     rows: Vec<(i64, String, String, String)>,
     index: Option<usize>,
     store: Store,
@@ -150,7 +150,7 @@ impl VTabCursor for KVStoreCursor {
     }
 }
 
-pub struct KVStoreTable {
+struct KVStoreTable {
     store: Store,
     in_tx: bool,
 }
@@ -304,13 +304,13 @@ impl CallbackQueue {
     }
 
     // Store a callback with its result for later execution
-    pub fn enqueue(&self, callback: Callback, result: i32) {
+    fn enqueue(&self, callback: Callback, result: i32) {
         let mut queue = self.queue.lock().unwrap();
         queue.push_back((callback, result));
     }
 
     // Process all pending callbacks
-    pub fn process_all(&self) {
+    fn process_all(&self) {
         let mut queue = self.queue.lock().unwrap();
         while let Some((callback, result)) = queue.pop_front() {
             callback(result);
@@ -452,15 +452,15 @@ impl VfsFile for TestFile {
 }
 
 #[derive(VTabModuleDerive, Default)]
-pub struct TableStatsVtabModule;
+struct TableStatsVtabModule;
 
-pub struct StatsCursor {
+struct StatsCursor {
     pos: usize,
     rows: Vec<(String, i64)>,
     conn: Option<Arc<Connection>>,
 }
 
-pub struct StatsTable {}
+struct StatsTable {}
 impl VTabModule for TableStatsVtabModule {
     type Table = StatsTable;
     const VTAB_KIND: VTabKind = VTabKind::VirtualTable;

@@ -25,15 +25,15 @@ use turso_pg_catalog::errcodes::{
 /// A row of `pg_operator`. A type is the `oid` of its `pg_type` row, and
 /// `left` is `NONE` for a prefix operator.
 pub(crate) struct Operator {
-    pub oid: i64,
-    pub name: &'static str,
-    pub left: i64,
-    pub right: i64,
-    pub result: i64,
-    pub commutator: i64,
-    pub negator: i64,
-    pub can_merge: bool,
-    pub can_hash: bool,
+    pub(crate) oid: i64,
+    pub(crate) name: &'static str,
+    pub(crate) left: i64,
+    pub(crate) right: i64,
+    pub(crate) result: i64,
+    pub(crate) commutator: i64,
+    pub(crate) negator: i64,
+    pub(crate) can_merge: bool,
+    pub(crate) can_hash: bool,
 }
 
 /// PostgreSQL's choice of an operator named `op` for operands of these types
@@ -1503,7 +1503,7 @@ fn refuse_enum_next_to_another_type(construct: &str, operands: &[OperandType]) -
 /// float4 or a float8, as `select_common_type` finds it: a float4 with
 /// integers and decimals is a float4, and any float8 makes a float8. A REAL of
 /// the engine is taken to be a float8, and a decimal to be a numeric.
-pub(crate) fn common_float_type(operands: &[OperandType]) -> Option<&'static str> {
+fn common_float_type(operands: &[OperandType]) -> Option<&'static str> {
     let types = checked_operand_types(operands)?;
     if !types
         .iter()

@@ -13,7 +13,7 @@ use turso_core::{Numeric, Value};
 use turso_pg_parser::role_keyword::RoleKeyword;
 
 /// The type of `expr`. `expr` has no parentheses, unary plus or COLLATE around it.
-pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
+pub(crate) fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
     match expr {
         ast::Expr::Literal(literal) => literal_type(literal, typer),
         ast::Expr::TypedConst { ty, .. } => registered_type_of(ty.id, typer),

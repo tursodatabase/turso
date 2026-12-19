@@ -36,7 +36,7 @@ use crate::schema_init::TableInit;
 use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
 use crate::sql_functions::{created_definition, function_namespace, Definition, SqlFunction};
 
-pub(crate) const FUNCTIONS_TABLE_NAME: &str = "__turso_internal_functions";
+const FUNCTIONS_TABLE_NAME: &str = "__turso_internal_functions";
 
 /// `sql` is the text of the CREATE FUNCTION statement. `pronargs` is the
 /// number of parameters: a schema has one function of a name for each

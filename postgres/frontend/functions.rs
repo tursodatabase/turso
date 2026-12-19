@@ -543,7 +543,7 @@ impl ScalarReturn for Json {
 
 /// A `jsonb` value in its text form. Returning one gives the function the
 /// type `jsonb`, as in PostgreSQL, instead of text.
-pub(crate) struct Jsonb(pub(crate) String);
+struct Jsonb(String);
 
 impl ScalarReturn for Jsonb {
     const TYPE: Option<ReturnType> = Some(ReturnType::Custom("jsonb"));
@@ -567,7 +567,7 @@ impl ScalarReturn for Boolean {
 }
 
 /// A `uuid` value as its 16 bytes.
-pub(crate) struct Uuid(pub(crate) [u8; 16]);
+struct Uuid([u8; 16]);
 
 impl ScalarReturn for Uuid {
     const TYPE: Option<ReturnType> = Some(ReturnType::Custom("uuid"));
@@ -2424,7 +2424,7 @@ pub(crate) fn invalid_json() -> LimboError {
     )
 }
 
-pub(crate) fn unsupported_unicode_escape() -> LimboError {
+fn unsupported_unicode_escape() -> LimboError {
     sqlstate_error(
         ERRCODE_UNTRANSLATABLE_CHARACTER,
         "unsupported Unicode escape sequence",
@@ -2935,7 +2935,7 @@ fn pg_type_name(value: &Value) -> &'static str {
 
 /// What is wrong with text as input of a type: PostgreSQL's message and
 /// SQLSTATE.
-pub(crate) type InputError = (String, String);
+type InputError = (String, String);
 
 /// What is wrong with `input` as text of the type that `type_name` names, or
 /// None when the type reads it. `type_name` is resolved as a statement
@@ -3097,7 +3097,7 @@ fn hand_written_input_error(
 /// as PostgreSQL's boolean input (boolin) reads it: white space around the
 /// text does not matter, and [`parse_bool`] reads the remaining text.
 /// None when the text is not a boolean literal.
-pub fn parse_pg_bool(text: &str) -> Option<bool> {
+pub(crate) fn parse_pg_bool(text: &str) -> Option<bool> {
     // The white space is the white space of C's isspace, which includes the
     // vertical tab. Rust's is_ascii_whitespace does not include it.
     parse_bool(text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{b}'))

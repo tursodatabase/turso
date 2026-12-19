@@ -591,7 +591,7 @@ fn column_names(table: &BTreeTable) -> Vec<&str> {
 /// The virtual table of a catalog of [`CATALOG_TABLES`]. It has the columns
 /// of the catalog and the hidden system column `tableoid` after them.
 #[derive(Clone, Copy)]
-pub(crate) struct CatalogVTab(&'static Catalog);
+struct CatalogVTab(&'static Catalog);
 
 impl std::fmt::Debug for CatalogVTab {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -748,7 +748,7 @@ impl RowSink for ValueRow<'_> {
 /// A cursor over the rows of a catalog: first the matching built-in rows
 /// without a tombstone, then the matching stored rows. It reads one row at a
 /// time.
-pub(crate) struct CatalogCursor {
+struct CatalogCursor {
     conn: Arc<Connection>,
     catalog: &'static Catalog,
     /// The built-in rows of the filter that the cursor did not read yet.

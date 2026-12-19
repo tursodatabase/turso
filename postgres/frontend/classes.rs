@@ -69,11 +69,11 @@ use crate::schema_init::{is_stored_catalog_table, TableInit};
 use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
 use turso_core::security::policy::RowPolicy;
 
-pub(crate) const CLASSES_TABLE_NAME: &str = "__turso_internal_classes";
+const CLASSES_TABLE_NAME: &str = "__turso_internal_classes";
 
 /// Persistent relation identity, ownership and privileges. Public
 /// pg_class fields that follow from the schema are computed by the virtual table.
-pub(crate) const CREATE_CLASSES_TABLE_SQL: &str = "CREATE TABLE __turso_internal_classes (\
+const CREATE_CLASSES_TABLE_SQL: &str = "CREATE TABLE __turso_internal_classes (\
     oid INTEGER PRIMARY KEY, \
     relname TEXT NOT NULL, \
     relenginenamespace INTEGER NOT NULL, \
@@ -159,7 +159,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 };
 
 /// PostgreSQL's `pg_class.relkind` letter for `kind`.
-pub(crate) fn relkind_letter(kind: RelationKind) -> &'static str {
+fn relkind_letter(kind: RelationKind) -> &'static str {
     match kind {
         RelationKind::Table => "r",
         RelationKind::View => "v",
@@ -170,7 +170,7 @@ pub(crate) fn relkind_letter(kind: RelationKind) -> &'static str {
 }
 
 /// The relation kind that the `pg_class.relkind` letter `letter` stands for.
-pub(crate) fn relation_kind_of_letter(letter: &str) -> Option<RelationKind> {
+fn relation_kind_of_letter(letter: &str) -> Option<RelationKind> {
     const KINDS: [RelationKind; 5] = [
         RelationKind::Table,
         RelationKind::View,
@@ -207,7 +207,7 @@ pub(crate) struct RelationClass {
     /// of the columns in `pg_attribute`.
     pub(crate) attacls: ColumnAcls,
     /// Whether the table has row-level security.
-    pub(crate) relrowsecurity: bool,
+    relrowsecurity: bool,
     /// The table's row-level security policies.
     pub(crate) relpolicies: TablePolicies,
 }
@@ -2279,7 +2279,7 @@ fn writes_class_rows(ctx: &CmdContext<'_>) -> turso_core::Result<bool> {
 /// which only warns. `ALTER TABLE ... ENABLE ROW LEVEL SECURITY` sets
 /// `relrowsecurity` of the table's row, which a catalog table does not have
 /// (42501).
-pub(crate) fn translate_access_statement(
+fn translate_access_statement(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     statement: &AccessStatement<'_>,

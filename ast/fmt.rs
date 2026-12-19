@@ -59,7 +59,7 @@ impl<'a> SqlWriter<'a> {
     }
 
     /// Writes a keyword, such as `SELECT`.
-    pub fn keyword(&mut self, keyword: &'static str) -> fmt::Result {
+    fn keyword(&mut self, keyword: &'static str) -> fmt::Result {
         if !self.spaced {
             self.write.write_char(' ')?;
         }
@@ -68,7 +68,7 @@ impl<'a> SqlWriter<'a> {
     }
 
     /// Writes an operator or a punctuation mark, such as `=` or `(`.
-    pub fn punct(&mut self, punct: &'static str) -> fmt::Result {
+    fn punct(&mut self, punct: &'static str) -> fmt::Result {
         if !self.spaced && !matches!(punct, "," | ";" | ")" | "." | "[" | "]") {
             self.write.write_char(' ')?;
         }
@@ -88,7 +88,7 @@ impl<'a> SqlWriter<'a> {
 
     /// Writes a blob literal, such as `X'CAFE'`. The piece after it gets no
     /// space before it: `X'CAFE'AS b`.
-    pub fn blob_literal(&mut self, literal: &str) -> fmt::Result {
+    fn blob_literal(&mut self, literal: &str) -> fmt::Result {
         if !self.spaced {
             self.write.write_char(' ')?;
         }
@@ -97,13 +97,13 @@ impl<'a> SqlWriter<'a> {
     }
 
     /// Ends the line. The next piece starts the new line.
-    pub fn newline(&mut self) -> fmt::Result {
+    fn newline(&mut self) -> fmt::Result {
         self.spaced = true;
         self.write.write_char('\n')
     }
 
     /// Writes `items` with a comma between each two of them.
-    pub fn comma<I, C: ToSqlContext>(&mut self, items: I, context: &C) -> fmt::Result
+    fn comma<I, C: ToSqlContext>(&mut self, items: I, context: &C) -> fmt::Result
     where
         I: IntoIterator,
         I::Item: WriteSql,

@@ -37,7 +37,7 @@ pub(crate) enum TxRole {
 /// does not: the aborted-block flag, whether the current transaction has
 /// run its first query, and the access mode saved by each savepoint.
 #[derive(Default)]
-pub struct PgTxState {
+pub(crate) struct PgTxState {
     aborted: AtomicBool,
     query_started: AtomicBool,
     /// Access mode in force when each live savepoint was created, oldest
@@ -72,7 +72,7 @@ impl PgTxState {
         self.savepoint_modes.lock().unwrap().clear();
     }
 
-    pub(crate) fn transaction_ended(&self) {
+    fn transaction_ended(&self) {
         self.aborted.store(false, Ordering::Relaxed);
         self.transaction_began();
     }
@@ -611,7 +611,7 @@ impl Statement {
             .map(|io| turso_core::types::IOCompletions(io.0.clone()))
     }
 
-    pub fn clear_bindings(&mut self) {
+    pub(crate) fn clear_bindings(&mut self) {
         self.inner.clear_bindings();
     }
 
