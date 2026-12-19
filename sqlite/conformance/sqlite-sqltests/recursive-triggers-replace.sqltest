@@ -306,6 +306,45 @@ expect {
     1|110
 }
 
+# Known difference: a DELETE trigger that REPLACE fires deletes the row that
+# the UPDATE changes, and writes a row whose UNIQUE value is the new value of
+# that row. SQLite then deletes the row of the trigger too, and the table has
+# no row. Turso keeps the row of the trigger.
+@skip "UPDATE OR REPLACE after a trigger that deletes the updated row: Turso keeps 5|x"
+test update-or-replace-delete-trigger-writes-new-unique-value {
+    PRAGMA recursive_triggers = true;
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE);
+    INSERT INTO t VALUES(1, 'x'), (2, 'y');
+    CREATE TRIGGER d AFTER DELETE ON t WHEN old.a = 2 BEGIN
+        DELETE FROM t WHERE a = 1;
+        INSERT INTO t VALUES(5, 'x');
+    END;
+    UPDATE OR REPLACE t SET a = 2 WHERE a = 1;
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+# Known difference: when the trigger writes a row with the new rowid, SQLite
+# checks the rowid again after the triggers of REPLACE, and the UPDATE fails
+# (the recheck in sqlite3GenerateConstraintChecks). Turso keeps the row of
+# the trigger.
+@skip "UPDATE OR REPLACE after a trigger that deletes the updated row: Turso keeps 2|z"
+test update-or-replace-delete-trigger-writes-new-rowid {
+    PRAGMA recursive_triggers = true;
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES(1, 'x'), (2, 'y');
+    CREATE TRIGGER d AFTER DELETE ON t WHEN old.a = 2 BEGIN
+        DELETE FROM t WHERE a = 1;
+        INSERT INTO t VALUES(2, 'z');
+    END;
+    UPDATE OR REPLACE t SET a = 2 WHERE a = 1;
+}
+expect error {
+    ^UNIQUE constraint failed: t\.a$
+}
+
 # The row that REPLACE deletes is the root of an ON DELETE CASCADE chain in
 # its own table. Each row of the chain fires the DELETE triggers.
 test replace-delete-triggers-with-self-referencing-cascade {
