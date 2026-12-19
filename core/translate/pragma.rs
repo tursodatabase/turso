@@ -398,6 +398,25 @@ fn update_pragma(
                 program,
             )
         }
+        PragmaName::QueryTimeout => {
+            let data = parse_signed_number(&value)?;
+            let Some(query_timeout_ms) = pragma_int_value(&value, &data) else {
+                bail_parse_error!("expected integer, got {:?}", data);
+            };
+            let query_timeout_ms = query_timeout_ms.max(0);
+            connection.set_query_timeout(std::time::Duration::from_millis(query_timeout_ms as u64));
+            // Like busy_timeout, the setter also returns the new query timeout.
+            query_pragma(
+                PragmaName::QueryTimeout,
+                resolver,
+                None,
+                pager,
+                connection,
+                namespace,
+                schema_was_explicit,
+                program,
+            )
+        }
         PragmaName::CacheSize => {
             let data = parse_signed_number(&value)?;
             let Some(cache_size) = pragma_int_value(&value, &data) else {
@@ -884,6 +903,15 @@ fn query_pragma(
         }
         PragmaName::BusyTimeout => {
             program.emit_int(connection.get_busy_timeout().as_millis() as i64, register);
+            program.emit_result_row(register, 1);
+            program.add_pragma_result_column(pragma.to_string());
+            Ok(TransactionMode::None)
+        }
+        PragmaName::QueryTimeout => {
+            program.emit_int(
+                i64::try_from(connection.get_query_timeout_ms()).unwrap_or(i64::MAX),
+                register,
+            );
             program.emit_result_row(register, 1);
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)
