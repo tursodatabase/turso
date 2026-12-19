@@ -10,7 +10,7 @@ use crate::model::table::{Column, ColumnType};
 /// Generates a type-compatible expression for a generated column.
 ///
 /// Returns (expression, set of column indices referenced by the expression).
-pub fn generate_column_expr_with_refs<R: Rng + ?Sized>(
+pub(super) fn generate_column_expr_with_refs<R: Rng + ?Sized>(
     rng: &mut R,
     all_columns: &[Column],
     current_col_idx: usize,
@@ -222,7 +222,7 @@ fn pick_unary_op<R: Rng + ?Sized>(rng: &mut R, target_type: &ColumnType) -> Opti
 }
 
 /// Extract all column references from an expression.
-pub fn extract_column_refs(expr: &Expr) -> HashSet<String> {
+pub(super) fn extract_column_refs(expr: &Expr) -> HashSet<String> {
     fn collect_refs_recursive(expr: &Expr, refs: &mut HashSet<String>) {
         match expr {
             Expr::Id(name) | Expr::Name(name) => {

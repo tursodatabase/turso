@@ -48,14 +48,11 @@ fn created_role_is_visible_to_another_connection() {
     let db = TempDatabase::builder().build();
     let conn1 = db.connect_postgres();
     let conn2 = db.connect_postgres();
-    assert_eq!(role_names(&conn2), vec!["postgres", "pg_database_owner"]);
+    assert_eq!(role_names(&conn2), vec!["postgres"]);
 
     conn1.execute("CREATE ROLE alice").unwrap();
 
-    assert_eq!(
-        role_names(&conn2),
-        vec!["postgres", "pg_database_owner", "alice"]
-    );
+    assert_eq!(role_names(&conn2), vec!["postgres", "alice"]);
 }
 
 #[test]
@@ -68,8 +65,8 @@ fn role_created_in_rolled_back_transaction_is_not_visible_to_another_connection(
     conn1.execute("CREATE ROLE alice").unwrap();
     conn1.execute("ROLLBACK").unwrap();
 
-    assert_eq!(role_names(&conn1), vec!["postgres", "pg_database_owner"]);
-    assert_eq!(role_names(&conn2), vec!["postgres", "pg_database_owner"]);
+    assert_eq!(role_names(&conn1), vec!["postgres"]);
+    assert_eq!(role_names(&conn2), vec!["postgres"]);
 }
 
 #[test]
@@ -79,12 +76,9 @@ fn preparing_create_role_without_running_it_does_not_create_the_role() {
 
     drop(conn.prepare("CREATE ROLE alice").unwrap());
 
-    assert_eq!(role_names(&conn), vec!["postgres", "pg_database_owner"]);
+    assert_eq!(role_names(&conn), vec!["postgres"]);
     conn.execute("CREATE ROLE alice").unwrap();
-    assert_eq!(
-        role_names(&conn),
-        vec!["postgres", "pg_database_owner", "alice"]
-    );
+    assert_eq!(role_names(&conn), vec!["postgres", "alice"]);
 }
 
 #[test]
@@ -99,15 +93,71 @@ fn roles_are_kept_after_reopening_the_database() {
     let db = db.reopen();
 
     let conn = db.connect_postgres();
-    assert_eq!(
-        role_names(&conn),
-        vec!["postgres", "pg_database_owner", "alice", "bob"]
-    );
+    assert_eq!(role_names(&conn), vec!["postgres", "alice", "bob"]);
     conn.execute("CREATE ROLE carol").unwrap();
-    assert_eq!(
-        role_names(&conn),
-        vec!["postgres", "pg_database_owner", "alice", "bob", "carol"]
-    );
+    assert_eq!(role_names(&conn), vec!["postgres", "alice", "bob", "carol"]);
+}
+
+/// A predefined role is not stored, so the row of an object that it owns
+/// names a role that the role table does not have.
+#[test]
+fn objects_of_a_predefined_role_are_kept_after_reopening() {
+    let owners = "SELECT (SELECT rolname FROM pg_roles WHERE oid = relowner) FROM pg_class \
+                  WHERE relname IN ('t', 'sq') \
+                  UNION ALL \
+                  SELECT (SELECT rolname FROM pg_roles WHERE oid = proowner) FROM pg_proc \
+                  WHERE proname = 'f'";
+    let names = |conn: &PgConnection| -> Vec<String> {
+        let mut stmt = conn.query(owners).unwrap().unwrap();
+        stmt.run_collect_rows()
+            .unwrap()
+            .into_iter()
+            .map(|row| row[0].to_string())
+            .collect()
+    };
+    let expected = vec!["pg_monitor", "pg_monitor", "pg_monitor"];
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("GRANT CREATE ON SCHEMA public TO pg_monitor")
+        .unwrap();
+    conn.execute("SET ROLE pg_monitor").unwrap();
+    conn.execute("CREATE TABLE t (id int)").unwrap();
+    conn.execute("CREATE SEQUENCE sq").unwrap();
+    conn.execute("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'")
+        .unwrap();
+    conn.execute("RESET ROLE").unwrap();
+    assert_eq!(names(&conn), expected);
+    conn.close().unwrap();
+    drop(conn);
+
+    let db = db.reopen();
+
+    assert_eq!(names(&db.connect_postgres()), expected);
+}
+
+/// A predefined role is not stored, so the row of a membership in it names
+/// a role that the role table does not have.
+#[test]
+fn membership_in_a_predefined_role_is_kept_after_reopening() {
+    let can_read = |conn: &PgConnection| {
+        conn.execute("SET ROLE alice").unwrap();
+        let result = conn.execute("SELECT id FROM t");
+        conn.execute("RESET ROLE").unwrap();
+        result.is_ok()
+    };
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE t (id int)").unwrap();
+    conn.execute("CREATE ROLE alice").unwrap();
+    assert!(!can_read(&conn));
+    conn.execute("GRANT pg_read_all_data TO alice").unwrap();
+    assert!(can_read(&conn));
+    conn.close().unwrap();
+    drop(conn);
+
+    let db = db.reopen();
+
+    assert!(can_read(&db.connect_postgres()));
 }
 
 /// The in-memory catalog rejects a name it knows, but only the stored table
@@ -146,7 +196,7 @@ fn roles_are_kept_after_reopening_an_mvcc_database() {
     conn.execute("CREATE ROLE alice").unwrap();
     assert_eq!(
         role_names(&db.connect_postgres()),
-        vec!["postgres", "pg_database_owner", "alice"]
+        vec!["postgres", "alice"]
     );
     conn.close().unwrap();
     drop(conn);
@@ -155,7 +205,7 @@ fn roles_are_kept_after_reopening_an_mvcc_database() {
 
     assert_eq!(
         role_names(&db.connect_postgres()),
-        vec!["postgres", "pg_database_owner", "alice"]
+        vec!["postgres", "alice"]
     );
 }
 
@@ -174,7 +224,7 @@ fn roles_are_kept_after_checkpointing_and_reopening_an_mvcc_database() {
 
     assert_eq!(
         role_names(&db.connect_postgres()),
-        vec!["postgres", "pg_database_owner", "alice"]
+        vec!["postgres", "alice"]
     );
 }
 
@@ -194,11 +244,11 @@ fn roles_are_kept_after_checkpointing_and_reopening_an_mvcc_database() {
 //
 //     assert_eq!(
 //         role_names(&conn),
-//         vec!["postgres", "pg_database_owner", "alice"]
+//         vec!["postgres", "alice"]
 //     );
 //     assert_eq!(
 //         role_names(&db.connect_postgres()),
-//         vec!["postgres", "pg_database_owner", "alice"]
+//         vec!["postgres", "alice"]
 //     );
 // }
 
@@ -256,14 +306,240 @@ fn statement_checks_table_privileges_each_time_it_runs() {
     assert_eq!(error.to_string(), "permission denied for table t");
 }
 
+/// As in PostgreSQL, a DROP or TRUNCATE of several tables checks the
+/// privileges on every table it names, in the order written, before what
+/// depends on them: a later table that the role may not remove is what it
+/// reports, not the foreign key that references an earlier table, unless a
+/// name before that table finds nothing.
+#[test]
+fn removal_of_several_tables_reports_a_missing_privilege_before_a_dependent() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE p (id int PRIMARY KEY)").unwrap();
+    conn.execute("CREATE TABLE c (x int REFERENCES p)").unwrap();
+    conn.execute("CREATE TABLE q (id int)").unwrap();
+    conn.execute("CREATE SCHEMA hidden").unwrap();
+    conn.execute("CREATE TABLE hidden.h (id int)").unwrap();
+    conn.execute("CREATE ROLE alice").unwrap();
+    conn.execute("ALTER TABLE p OWNER TO alice").unwrap();
+    conn.execute("SET ROLE alice").unwrap();
+    let refusal = |sql: &str| {
+        let error = conn.execute(sql).unwrap_err();
+        (error.sqlstate, error.message.clone())
+    };
+
+    let not_owner = ("42501", "must be owner of table q".to_string());
+    let no_truncate = ("42501", "permission denied for table q".to_string());
+    assert_eq!(refusal("DROP TABLE p, q"), not_owner);
+    assert_eq!(refusal("TRUNCATE p, q"), no_truncate);
+    assert_eq!(refusal("DROP TABLE q, nosuch"), not_owner);
+    assert_eq!(refusal("TRUNCATE q, nosuch"), no_truncate);
+    assert_eq!(refusal("DROP TABLE IF EXISTS nosuch, q"), not_owner);
+    // A name that finds nothing, written before q, stops the statement as it
+    // stops a statement of that name alone.
+    assert_eq!(
+        refusal("DROP TABLE nosuch, q"),
+        refusal("DROP TABLE nosuch")
+    );
+    assert_eq!(refusal("TRUNCATE nosuch, q"), refusal("TRUNCATE nosuch"));
+    // A schema that a name writes, and that alice has no USAGE on, is
+    // refused before the relation that the name finds, as PostgreSQL looks
+    // the schema up first.
+    let no_usage = ("42501", "permission denied for schema hidden".to_string());
+    assert_eq!(refusal("DROP TABLE hidden.h, q"), no_usage);
+    assert_eq!(refusal("TRUNCATE hidden.h, q"), no_usage);
+
+    // A read-only transaction is refused before the privileges, also for a
+    // single table, as PostgreSQL refuses the command when it starts.
+    for sql in [
+        "DROP TABLE q",
+        "TRUNCATE q",
+        "DROP TABLE p, q",
+        "TRUNCATE p, q",
+    ] {
+        conn.execute("BEGIN TRANSACTION READ ONLY").unwrap();
+        assert_eq!(refusal(sql).0, "25006", "{sql}");
+        conn.execute("ROLLBACK").unwrap();
+    }
+
+    // With the TRUNCATE privilege on q, or ownership of q through a role
+    // that alice is a member of, the foreign key that references p is what
+    // stops the statement.
+    conn.execute("RESET ROLE").unwrap();
+    conn.execute("GRANT TRUNCATE ON q TO alice").unwrap();
+    conn.execute("CREATE ROLE owners").unwrap();
+    conn.execute("ALTER TABLE q OWNER TO owners").unwrap();
+    conn.execute("GRANT owners TO alice").unwrap();
+    conn.execute("SET ROLE alice").unwrap();
+    assert_eq!(refusal("TRUNCATE p, q").0, "0A000");
+    assert_eq!(refusal("DROP TABLE p, q").0, "2BP01");
+}
+
+/// As in PostgreSQL, `DROP TABLE IF EXISTS` skips a name that finds no
+/// relation for a role that is not superuser, so a role drops the tables it
+/// owns that the statement also names.
+#[test]
+fn drop_table_if_exists_skips_a_missing_name_for_an_owner() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE p (id int PRIMARY KEY)").unwrap();
+    conn.execute("CREATE ROLE alice").unwrap();
+    conn.execute("ALTER TABLE p OWNER TO alice").unwrap();
+    conn.execute("SET ROLE alice").unwrap();
+
+    conn.execute("DROP TABLE IF EXISTS nosuch").unwrap();
+    conn.execute("DROP TABLE IF EXISTS nosuch, p").unwrap();
+
+    let error = conn.execute("SELECT * FROM p").unwrap_err();
+    assert_eq!(error.sqlstate, "42P01");
+}
+
+/// An index is a relation, so the owner check does not skip its name as
+/// missing, and a role that does not own the index cannot name it where a
+/// table is expected.
+#[test]
+fn owner_check_refuses_an_index_name_for_a_role_that_does_not_own_it() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE t (id int)").unwrap();
+    conn.execute("CREATE INDEX ti ON t (id)").unwrap();
+    conn.execute("CREATE ROLE alice").unwrap();
+    // Without CREATE on the schema, ALTER ... OWNER TO fails for that reason
+    // before the owner check.
+    conn.execute("GRANT CREATE ON SCHEMA public TO alice")
+        .unwrap();
+    conn.execute("SET ROLE alice").unwrap();
+
+    // As in PostgreSQL, the owner check refuses these with 42501.
+    for sql in [
+        "ALTER INDEX ti OWNER TO alice",
+        "ALTER TABLE ti OWNER TO alice",
+    ] {
+        let error = conn.execute(sql).unwrap_err();
+        assert_eq!(error.sqlstate, "42501", "{sql}");
+    }
+
+    // PostgreSQL refuses these with 42809 (wrong object type) for every
+    // role. Turso refuses them with the owner check, so only the refusal is
+    // checked.
+    for sql in ["DROP TABLE IF EXISTS ti", "DROP POLICY IF EXISTS p ON ti"] {
+        assert!(conn.execute(sql).is_err(), "{sql}");
+    }
+}
+
+/// PostgreSQL has no rowid. tursopg lets a statement name the rowid of a
+/// table, and a role with the privilege on the table can give it a value.
+#[test]
+fn role_with_privileges_on_the_table_can_write_the_rowid() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE ROLE alice").unwrap();
+    conn.execute("CREATE TABLE t (k text UNIQUE, a int)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES ('x', 1)").unwrap();
+    conn.execute("GRANT SELECT, INSERT, UPDATE ON t TO alice")
+        .unwrap();
+
+    conn.execute("SET ROLE alice").unwrap();
+    conn.execute("UPDATE t SET rowid = 50").unwrap();
+    conn.execute("INSERT INTO t (rowid, k, a) VALUES (100, 'y', 2)")
+        .unwrap();
+    conn.execute("INSERT INTO t (k, a) VALUES ('y', 3) ON CONFLICT (k) DO UPDATE SET rowid = 60")
+        .unwrap();
+
+    conn.execute("RESET ROLE").unwrap();
+    let mut rowids = conn
+        .query("SELECT rowid FROM t ORDER BY 1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rowids.run_collect_rows().unwrap(),
+        vec![
+            vec![turso_core::Value::from_i64(50)],
+            vec![turso_core::Value::from_i64(60)]
+        ]
+    );
+}
+
+/// No privilege on a column covers the rowid, so a statement that gives the
+/// rowid a value needs the privilege on the table.
+#[test]
+fn role_with_privileges_on_columns_only_cannot_write_the_rowid() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE ROLE alice").unwrap();
+    conn.execute("CREATE TABLE t (k text UNIQUE, a int)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES ('x', 1)").unwrap();
+    conn.execute("GRANT SELECT ON t TO alice").unwrap();
+    conn.execute("GRANT INSERT (k, a), UPDATE (k, a) ON t TO alice")
+        .unwrap();
+
+    conn.execute("SET ROLE alice").unwrap();
+    for sql in [
+        "UPDATE t SET rowid = 50",
+        "INSERT INTO t (rowid, k, a) VALUES (100, 'y', 2)",
+        "INSERT INTO t (k, a) VALUES ('x', 3) ON CONFLICT (k) DO UPDATE SET rowid = 60",
+    ] {
+        let error = conn.execute(sql).unwrap_err();
+        assert_eq!(error.to_string(), "permission denied for table t", "{sql}");
+    }
+    // The privileges on the columns cover a write of the columns.
+    conn.execute("UPDATE t SET a = 2").unwrap();
+    conn.execute("INSERT INTO t (k, a) VALUES ('x', 3) ON CONFLICT (k) DO UPDATE SET a = 4")
+        .unwrap();
+
+    conn.execute("RESET ROLE").unwrap();
+    let mut rows = conn.query("SELECT rowid, a FROM t").unwrap().unwrap();
+    assert_eq!(
+        rows.run_collect_rows().unwrap(),
+        vec![vec![
+            turso_core::Value::from_i64(1),
+            turso_core::Value::from_i64(4)
+        ]]
+    );
+}
+
+/// A conflict target that names the rowid reads the key, as one that names a
+/// column does, so the INSERT needs SELECT for it: on the integer primary key
+/// column that holds the rowid, or on the table. Without it, a role with
+/// INSERT only could learn whether a key exists.
+#[test]
+fn conflict_target_that_names_the_rowid_needs_select() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE ROLE alice").unwrap();
+    conn.execute("CREATE TABLE t (id int PRIMARY KEY, v int)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 1)").unwrap();
+    conn.execute("GRANT INSERT ON t TO alice").unwrap();
+
+    let statements = [
+        "INSERT INTO t (id, v) VALUES (1, 2) ON CONFLICT (id) DO NOTHING",
+        "INSERT INTO t (id, v) VALUES (1, 2) ON CONFLICT (rowid) DO NOTHING",
+        "INSERT INTO t (id, v) VALUES (1, 2) ON CONFLICT (_rowid_) DO NOTHING",
+    ];
+    conn.execute("SET ROLE alice").unwrap();
+    for sql in statements {
+        let error = conn.execute(sql).unwrap_err();
+        assert_eq!(error.to_string(), "permission denied for table t", "{sql}");
+    }
+
+    // SELECT on the column that holds the rowid covers each of them.
+    conn.execute("RESET ROLE").unwrap();
+    conn.execute("GRANT SELECT (id) ON t TO alice").unwrap();
+    conn.execute("SET ROLE alice").unwrap();
+    for sql in statements {
+        conn.execute(sql).unwrap();
+    }
+}
+
 /// Foreign-key checks and actions need no privileges on the other table, as
-/// in PostgreSQL. The PostgreSQL frontend does not turn foreign keys on, so
-/// the test does.
+/// in PostgreSQL.
 #[test]
 fn foreign_key_checks_and_actions_need_no_privileges_on_the_other_table() {
     let db = TempDatabase::builder().build();
     let conn = db.connect_postgres();
-    conn.inner().set_foreign_keys_enabled(true);
     conn.execute("CREATE ROLE alice").unwrap();
     conn.execute("CREATE TABLE parent (id int PRIMARY KEY)")
         .unwrap();
@@ -348,10 +624,7 @@ fn schema_is_read_again_after_creating_a_role() {
 
     conn.inner().force_reparse_schema_without_publish().unwrap();
 
-    assert_eq!(
-        role_names(&conn),
-        vec!["postgres", "pg_database_owner", "alice"]
-    );
+    assert_eq!(role_names(&conn), vec!["postgres", "alice"]);
 }
 
 /// The table-valued PRAGMA functions run their PRAGMA as a statement of the
@@ -630,9 +903,12 @@ fn session_user(conn: &PgConnection) -> String {
     stmt.run_collect_rows().unwrap()[0][0].to_string()
 }
 
+/// The names of the bootstrap superuser and of the roles that CREATE ROLE
+/// made, in the order of their oids. The predefined roles, which have oids
+/// below 16384, are left out.
 fn role_names(conn: &PgConnection) -> Vec<String> {
     let mut stmt = conn
-        .query("SELECT rolname FROM pg_roles ORDER BY oid")
+        .query("SELECT rolname FROM pg_roles WHERE oid = 10 OR oid >= 16384 ORDER BY oid")
         .unwrap()
         .unwrap();
     stmt.run_collect_rows()
@@ -841,10 +1117,7 @@ fn database_without_the_membership_table_has_no_memberships_after_its_schema_is_
     conn.inner().force_reparse_schema_without_publish().unwrap();
 
     assert_eq!(memberships(&conn), vec![]);
-    assert_eq!(
-        role_names(&conn),
-        vec!["postgres", "pg_database_owner", "readers", "alice"]
-    );
+    assert_eq!(role_names(&conn), vec!["postgres", "readers", "alice"]);
 }
 
 /// A database can have a classes table and no roles table. Then it has no
@@ -862,11 +1135,7 @@ fn database_without_the_roles_table_opens_read_only_without_roles() {
     let conn = PgConnection::connect(&reopen_read_only(db)).unwrap();
 
     for read in ["after open", "after the schema is read again"] {
-        assert_eq!(
-            role_names(&conn),
-            vec!["postgres", "pg_database_owner"],
-            "{read}"
-        );
+        assert_eq!(role_names(&conn), vec!["postgres"], "{read}");
         assert_eq!(memberships(&conn), vec![], "{read}");
         let mut stmt = conn
             .query("SELECT relname FROM pg_class WHERE relname = 't'")
@@ -1063,14 +1332,11 @@ fn dropped_role_is_not_visible_to_another_connection() {
     let conn1 = db.connect_postgres();
     let conn2 = db.connect_postgres();
     conn1.execute("CREATE ROLE alice").unwrap();
-    assert_eq!(
-        role_names(&conn2),
-        vec!["postgres", "pg_database_owner", "alice"]
-    );
+    assert_eq!(role_names(&conn2), vec!["postgres", "alice"]);
 
     conn1.execute("DROP ROLE alice").unwrap();
 
-    assert_eq!(role_names(&conn2), vec!["postgres", "pg_database_owner"]);
+    assert_eq!(role_names(&conn2), vec!["postgres"]);
 }
 
 #[test]
@@ -1082,10 +1348,7 @@ fn drop_role_that_fails_drops_none_of_its_roles() {
     let error = conn.execute("DROP ROLE alice, bob").unwrap_err();
 
     assert_eq!(error.to_string(), "role \"bob\" does not exist");
-    assert_eq!(
-        role_names(&conn),
-        vec!["postgres", "pg_database_owner", "alice"]
-    );
+    assert_eq!(role_names(&conn), vec!["postgres", "alice"]);
 }
 
 #[test]
@@ -1105,10 +1368,7 @@ fn dropped_roles_and_their_memberships_stay_dropped_after_reopening() {
     let db = db.reopen();
 
     let conn = db.connect_postgres();
-    assert_eq!(
-        role_names(&conn),
-        vec!["postgres", "pg_database_owner", "readers", "bob"]
-    );
+    assert_eq!(role_names(&conn), vec!["postgres", "readers", "bob"]);
     assert_eq!(memberships(&conn), vec![membership("readers", "bob")]);
     conn.execute("CREATE ROLE alice").unwrap();
     conn.execute("GRANT readers TO alice").unwrap();
@@ -1302,10 +1562,7 @@ fn superuser_session_cannot_drop_its_session_role_or_the_built_in_superuser() {
     assert_eq!(error.to_string(), "session user cannot be dropped");
 
     admin.execute("DROP ROLE other").unwrap();
-    assert_eq!(
-        role_names(&admin),
-        vec!["postgres", "pg_database_owner", "admin"]
-    );
+    assert_eq!(role_names(&admin), vec!["postgres", "admin"]);
 }
 
 /// PostgreSQL lets a superuser drop the role another session runs as. That

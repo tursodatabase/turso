@@ -551,6 +551,8 @@ impl FormatSpec {
             self.flags.alt_form_2,
         )?
         else {
+            // SQLite prints NULL as an empty string, so width still pads it.
+            self.write_text(output, "");
             return Ok(());
         };
         self.write_text(output, self.truncate_to_precision(&text));
@@ -1288,7 +1290,7 @@ pub(super) fn exec_printf_values_with_limit(
 }
 
 /// Append `value` as `printf('%.<precision>g', value)` writes it.
-pub(crate) fn push_general_format(output: &mut String, value: &Value, precision: usize) {
+pub(super) fn push_general_format(output: &mut String, value: &Value, precision: usize) {
     let spec = FormatSpec {
         flags: FormatFlags::default(),
         width: None,
@@ -1364,6 +1366,10 @@ mod tests {
             (
                 vec![text("Hello, %s!"), Register::Value(Value::Null)],
                 text("Hello, !"),
+            ),
+            (
+                vec![text("%-10s|%10s|"), Register::Value(Value::Null)],
+                text("          |          |"),
             ),
             (vec![text("Value: %s"), integer(42)], text("Value: 42")),
             (vec![text("100%% complete")], text("100% complete")),

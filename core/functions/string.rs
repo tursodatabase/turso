@@ -11,7 +11,7 @@ use crate::{LimboError, Result};
 /// for NULL input or NULL count. `n <= 0` produces an empty string (matches
 /// PG; SQLite's analogue isn't built-in).
 #[cfg(test)]
-pub fn exec_repeat(input: &Value, count: &Value) -> Result<Value> {
+pub(super) fn exec_repeat(input: &Value, count: &Value) -> Result<Value> {
     exec_repeat_with_limit(input, count, Value::MAX_BLOB_LENGTH as usize)
 }
 
@@ -47,7 +47,7 @@ pub(super) fn exec_repeat_with_limit(input: &Value, count: &Value, limit: usize)
 /// space) so the result is exactly `length` characters. If `string` already
 /// has `length` or more characters, it is truncated from the right.
 #[cfg(test)]
-pub fn exec_lpad(input: &Value, length: &Value, fill: Option<&Value>) -> Result<Value> {
+pub(super) fn exec_lpad(input: &Value, length: &Value, fill: Option<&Value>) -> Result<Value> {
     pad(
         input,
         length,
@@ -70,7 +70,7 @@ pub(super) fn exec_lpad_with_limit(
 /// space) to exactly `length` characters. Same truncation behaviour as
 /// [`exec_lpad`].
 #[cfg(test)]
-pub fn exec_rpad(input: &Value, length: &Value, fill: Option<&Value>) -> Result<Value> {
+pub(super) fn exec_rpad(input: &Value, length: &Value, fill: Option<&Value>) -> Result<Value> {
     pad(
         input,
         length,

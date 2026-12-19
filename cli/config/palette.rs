@@ -228,7 +228,7 @@ impl Validate for LimboColor {
 }
 
 impl LimboColor {
-    pub fn as_comfy_table_color(&self) -> comfy_table::Color {
+    pub(crate) fn as_comfy_table_color(&self) -> comfy_table::Color {
         match self.0 {
             Color::Black => comfy_table::Color::Black,
             Color::Red => comfy_table::Color::Red,

@@ -1,8 +1,10 @@
 use crate::sync::Arc;
 use rustc_hash::FxHashMap as HashMap;
+use smallvec::SmallVec;
+use std::borrow::Cow;
 
 use crate::alloc::TursoIteratorExt;
-use crate::ast::{self, Expr, TriggerEvent, TriggerTime};
+use crate::ast::{self, Expr, TriggerTime};
 use crate::namespace::NamespaceRef;
 use crate::schema::{ColDef, Column, Type, EXPR_INDEX_SENTINEL, ROWID_SENTINEL};
 use crate::security::policy::Command;
@@ -11,36 +13,33 @@ use crate::translate::expr::{bind_names_and_subqueries, BindScope, QueryBindCont
 use crate::translate::expression_index::expression_index_column_usage;
 use crate::translate::plan::{ColumnMask, Operation};
 use crate::translate::planner::ROWID_STRS;
-use crate::translate::trigger_exec::{
-    columns_modified_by_triggers, get_triggers_including_temp, UpdatedColumns,
-};
+use crate::translate::trigger_exec::UpdatedColumns;
 use crate::translate::{roles, row_security};
 use crate::{
     bail_parse_error,
     schema::Table,
-    util::normalize_ident,
     vdbe::builder::{ProgramBuilder, ProgramBuilderOpts},
     CaptureDataChangesExt, Connection,
 };
 use turso_macros::turso_assert;
 
 use super::emitter::emit_program;
-use super::emitter::update::set_value_sources;
+use super::emitter::update::{set_value_sources, update_firing_statement};
 use super::expand::{parse_from, CteScope};
-use super::expr::process_returning_clause;
 use super::insert::column_default_expr;
 use super::optimizer::optimize_plan;
 use super::optimizer::write_set_plan;
 use super::plan::{
-    Aggregate, ColumnUsedMask, DmlSafety, JoinInfo, JoinType, JoinedTable, NonFromClauseSubquery,
-    Plan, ResultSetColumn, SubqueryOrigin, TableReferences, UpdatePlan, UpdateSetClause, WhereTerm,
-    WriteSetPlan,
+    Aggregate, ColumnUsedMask, DmlSafety, JoinInfo, JoinType, JoinedTable, NameSource,
+    NonFromClauseSubquery, Plan, ResultSetColumn, SubqueryOrigin, TableReferences, UpdatePlan,
+    UpdateSetClause, WhereTerm, WriteSetPlan,
 };
 use super::planner::{append_vtab_predicates_to_where_clause, bind_join_conditions, parse_where};
 use super::select::first_aggregate_without_over_clause;
 use super::subquery::{
-    assign_select_subquery_eval_phases, mark_shared_cte_materialization_requirements,
-    plan_bound_update_subqueries, plan_from_clause_subqueries, plan_subqueries_from_returning,
+    assign_select_subquery_eval_phases, bind_returning,
+    mark_shared_cte_materialization_requirements, plan_clause_subqueries,
+    plan_from_clause_subqueries, BoundReturning,
 };
 /*
 * Update is simple. By default we scan the table, and for each row, we check the WHERE
@@ -73,15 +72,21 @@ addr  opcode         p1    p2    p3    p4             p5  comment
 */
 /// Plans and optimizes an UPDATE, up to its emission with
 /// [crate::translate::emitter::emit_program].
-pub fn plan_update(
-    body: ast::Update,
+pub(super) fn plan_update(
+    bound: BoundUpdate,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
-    connection: &Arc<crate::Connection>,
-    root: &BindScope,
+    connection: &Arc<Connection>,
 ) -> crate::Result<Plan> {
-    let plan =
-        prepare_and_optimize_update_plan(program, resolver, body, connection, false, None, root)?;
+    let before_trigger_columns = before_trigger_columns(&bound, resolver, program)?;
+    let plan = prepare_and_optimize_update_plan(
+        program,
+        resolver,
+        bound,
+        connection,
+        None,
+        before_trigger_columns,
+    )?;
     let Plan::Update(ref update_plan) = plan else {
         unreachable!("prepare_and_optimize_update_plan must return Plan::Update");
     };
@@ -96,21 +101,21 @@ pub fn plan_update(
     Ok(plan)
 }
 
-/// Normalize a planned UPDATE RHS into the per-column expressions consumed by SET.
+/// Normalize a bound UPDATE RHS into the per-column expressions consumed by SET.
 ///
 /// Example:
 /// UPDATE t SET (a, b) = (SELECT x, y FROM s)
-/// After planning, the right-hand side (SELECT x, y FROM s) becomes a
+/// After binding, the right-hand side (SELECT x, y FROM s) becomes a
 /// SubqueryResult with 2 columns, and this is split into 2 1-column SubqueryResult expressions
 /// i.e. one per each SET assignment.
 ///
 /// Each value keeps the box of its parsed expression, so that a value is not
-/// moved out of its box and boxed again.
-#[allow(clippy::vec_box)]
+/// moved out of its box and boxed again. Most SET items assign one column, so
+/// the list keeps one value inline.
 pub(super) fn split_update_set_values(
     mut expr: Box<Expr>,
     target_count: usize,
-) -> crate::Result<Vec<Box<Expr>>> {
+) -> crate::Result<SmallVec<[Box<Expr>; 1]>> {
     while let Expr::Parenthesized(exprs) = expr.as_mut() {
         if exprs.len() != 1 {
             break;
@@ -123,7 +128,7 @@ pub(super) fn split_update_set_values(
             if vals.len() != target_count {
                 bail_parse_error!("{} columns assigned {} values", target_count, vals.len());
             }
-            Ok(vals)
+            Ok(SmallVec::from_vec(vals))
         }
         Expr::SubqueryResult {
             subquery_id,
@@ -157,32 +162,40 @@ pub(super) fn split_update_set_values(
                 .collect())
         }
         Expr::Subquery(_) => Err(crate::LimboError::InternalError(
-            "UPDATE set clause subquery should be planned before normalization".to_string(),
+            "UPDATE set clause subquery should be bound before normalization".to_string(),
         )),
         _ => {
             if target_count != 1 {
                 bail_parse_error!("{} columns assigned 1 values", target_count);
             }
-            Ok(vec![expr])
+            Ok(smallvec::smallvec![expr])
         }
     }
 }
 
-pub fn translate_update_for_schema_change(
+pub(super) fn translate_update_for_schema_change(
     body: ast::Update,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
     ddl_query: &str,
 ) -> crate::Result<()> {
-    let plan = prepare_and_optimize_update_plan(
-        program,
+    let bound = bind_update(
+        &mut program.binding(),
         resolver,
         body,
         connection,
         true,
-        Some(ddl_query),
         &BindScope::default(),
+    )?;
+    let before_trigger_columns = before_trigger_columns(&bound, resolver, program)?;
+    let plan = prepare_and_optimize_update_plan(
+        program,
+        resolver,
+        bound,
+        connection,
+        Some(ddl_query),
+        before_trigger_columns,
     )?;
     let opts = ProgramBuilderOpts::new(1, 20, 4);
     program.extend(&opts);
@@ -190,33 +203,51 @@ pub fn translate_update_for_schema_change(
     Ok(())
 }
 
+/// The columns that the BEFORE triggers of the UPDATE `bound` can assign.
+/// The UPDATE compiles the bodies of these triggers here, before it plans
+/// the statement: the compilation of nested triggers recurses through this
+/// function (see [crate::translate::translate_inner]), and the frames of
+/// the planner are large. A body that does not compile assigns no column,
+/// and the UPDATE gives its error where it calls the body.
+#[inline(never)]
+fn before_trigger_columns(
+    bound: &BoundUpdate,
+    resolver: &Resolver,
+    program: &ProgramBuilder,
+) -> crate::Result<ColumnMask> {
+    let target = &bound.read_scope_tables.joined_tables()[0];
+    let Some(btree) = target.table.btree() else {
+        return Ok(ColumnMask::default());
+    };
+    // The emitter makes the firing statement with the same function, so it
+    // finds the bodies that this compiles.
+    let firing = update_firing_statement(
+        program,
+        &btree,
+        target.namespace,
+        UpdatedColumns::SetClauses(&bound.set_clauses),
+        bound.or_conflict,
+    );
+    let before_triggers = resolver.triggers().of(&firing, TriggerTime::Before)?;
+    Ok(before_triggers.assigned_new_columns().clone())
+}
+
 fn prepare_and_optimize_update_plan(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
-    mut body: ast::Update,
-    connection: &Arc<crate::Connection>,
-    is_internal_schema_change: bool,
+    bound: BoundUpdate,
+    connection: &Arc<Connection>,
     ddl_query_for_cdc_update: Option<&str>,
-    root: &BindScope,
+    columns_modified_by_triggers: ColumnMask,
 ) -> crate::Result<Plan> {
-    let cte_scope = body
-        .with
-        .take()
-        .map(|with| CteScope::new(with, None, &[], program))
-        .transpose()?;
-    let scope = BindScope {
-        ctes: cte_scope.as_ref(),
-        ..*root
-    };
     let mut update_plan = prepare_update_plan(
         program,
         resolver,
-        body,
-        &scope,
+        bound,
         connection,
-        is_internal_schema_change,
+        ddl_query_for_cdc_update.is_some(),
+        columns_modified_by_triggers,
     )?;
-
     if let Some(ddl_query_for_cdc_update) = ddl_query_for_cdc_update {
         if program.capture_data_changes_info().has_updates() {
             update_plan.cdc_update_alter_statement = Some(ddl_query_for_cdc_update.to_string());
@@ -269,14 +300,23 @@ fn validate_update(
     }))
 }
 
-fn prepare_update_plan(
-    program: &mut ProgramBuilder,
+pub(super) fn bind_update(
+    binder: &mut super::bind::BindContext<'_>,
     resolver: &Resolver,
     mut body: ast::Update,
-    scope: &BindScope,
-    connection: &Arc<crate::Connection>,
+    connection: &Arc<Connection>,
     is_internal_schema_change: bool,
-) -> crate::Result<UpdatePlan> {
+    root: &BindScope,
+) -> crate::Result<BoundUpdate> {
+    let cte_scope = body
+        .with
+        .take()
+        .map(|with| CteScope::new(with, None, &[], binder))
+        .transpose()?;
+    let scope = BindScope {
+        ctes: cte_scope.as_ref(),
+        ..*root
+    };
     let namespace = resolver.resolve_queried_table(&body.tbl_name)?;
     let database_id = namespace.database_id;
     let target_name = &body.tbl_name.name;
@@ -289,7 +329,7 @@ fn prepare_update_plan(
             crate::util::table_name_for_error(&body.tbl_name)
         ),
     };
-    if program.trigger.is_some() && table.virtual_table().is_some() {
+    if binder.in_trigger && table.virtual_table().is_some() {
         bail_parse_error!(
             "unsafe use of virtual table \"{}\"",
             body.tbl_name.name.as_str()
@@ -303,7 +343,6 @@ fn prepare_update_plan(
     if table.btree().is_some_and(|bt| !bt.has_rowid) {
         bail_parse_error!("UPDATE of WITHOUT ROWID tables is not supported");
     }
-    program.begin_write_on_database(database_id, resolver)?;
     validate_update(
         resolver,
         namespace,
@@ -313,16 +352,13 @@ fn prepare_update_plan(
     )?;
 
     // Extract OR conflict clause and INDEXED BY before borrowing body mutably
-    let or_conflict = body.or_conflict.take();
     let indexed = body.indexed.take();
-
-    let table_name = table.legacy_name_ref();
 
     let target_table = JoinedTable {
         table: table.as_ref().clone(),
         identifier: body.tbl_name.identifier(),
         has_alias: body.tbl_name.alias.is_some(),
-        internal_id: program.table_reference_counter.next(),
+        internal_id: binder.table_reference_counter.next(),
         op: Operation::default_scan_for(&table),
         unmatched_right_rows_plan: None,
         join_info: None,
@@ -333,140 +369,106 @@ fn prepare_update_plan(
         indexed,
         plan_estimate: None,
         row_filter: None,
+        permissions: None,
     };
-    let mut from_tables = TableReferences::new_empty();
-    let mut where_clause = vec![];
-    let mut vtab_predicates = vec![];
-    parse_from(
-        body.from.take(),
+    let mut bound = bind_update_clauses(
+        binder,
         resolver,
-        program,
-        scope,
-        &mut where_clause,
-        &mut vtab_predicates,
-        &mut from_tables,
+        &mut body,
+        &scope,
         connection,
+        target_table,
     )?;
-    plan_from_clause_subqueries(program, &mut from_tables, resolver)?;
-    let query = QueryBindContext::default();
-    let where_scope = BindScope {
-        clause: SubqueryOrigin::DmlWhere,
-        query: Some(&query),
-        ..*scope
-    };
-    bind_join_conditions(
-        &mut where_clause,
-        &mut from_tables,
-        &[],
-        &where_scope,
-        resolver,
-        program,
-        connection,
-    )?;
-    row_security::filter_rows(
-        &[Command::Select],
-        &mut from_tables,
-        &mut where_clause,
-        resolver,
-        program,
-    )?;
-
-    // SQLite rejects UPDATE FROM when a NATURAL JOIN (or explicit USING) introduces
-    // a column name that already appears in another FROM-side table without being
-    // deduplicated. This proactive check mirrors what SQLite does even when no
-    // unqualified column reference appears in the query.
-    if !from_tables.joined_tables().is_empty() {
-        check_update_from_column_ambiguity(from_tables.joined_tables(), connection.as_ref())?;
+    if !is_internal_schema_change {
+        let target = bound.read_scope_tables.joined_tables()[0].internal_id;
+        let mut reads = roles::columns_read_of(
+            target,
+            bound.where_clause[bound.where_terms_from_on..]
+                .iter()
+                .map(|term| &term.expr),
+            &bound.where_queries,
+        )?;
+        reads.add(&roles::columns_read_of(
+            target,
+            bound.set_clauses.iter().map(|set| set.expr.as_ref()),
+            &bound.set_queries,
+        )?)?;
+        if let Some((_, returning)) = &bound.returning {
+            reads.add(&roles::columns_read_of(
+                target,
+                returning.columns.iter().map(|column| &column.expr),
+                &returning.subqueries,
+            )?)?;
+        }
+        roles::require_write_privileges(
+            resolver,
+            namespace,
+            &table.legacy_name_ref(),
+            table.columns(),
+            ast::Privilege::Update,
+            || {
+                bound
+                    .set_clauses
+                    .iter()
+                    .map(|set| set.column_index)
+                    .collect()
+            },
+            &reads,
+        );
+        bound.row_checks =
+            apply_update_policies(&mut bound.read_scope_tables, reads.any(), resolver)?;
     }
+    Ok(bound)
+}
 
-    // The subqueries of RETURNING, and for a plain UPDATE also those of SET
-    // and WHERE.
+/// `columns_modified_by_triggers` are the columns that the BEFORE triggers
+/// of the statement can assign (see [before_trigger_columns]).
+fn prepare_update_plan(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    bound: BoundUpdate,
+    connection: &Arc<Connection>,
+    is_internal_schema_change: bool,
+    columns_modified_by_triggers: ColumnMask,
+) -> crate::Result<UpdatePlan> {
+    let BoundUpdate {
+        or_conflict,
+        row_checks,
+        mut read_scope_tables,
+        set_clauses: mut assignments,
+        mut where_clause,
+        where_terms_from_on,
+        on_queries,
+        set_queries,
+        where_queries,
+        set_aggregates,
+        returning,
+    } = bound;
+    let target = &read_scope_tables.joined_tables()[0];
+    let namespace = target.namespace;
+    let table = target.table.clone();
+    let table_name = table.legacy_name_ref();
+    program.begin_write_on_database(namespace.database_id, resolver)?;
+    let is_update_from = read_scope_tables.joined_tables().len() > 1;
     let mut non_from_clause_subqueries = vec![];
-    // The subqueries of the SELECT of UPDATE ... FROM: those of the ON
-    // clauses, SET and WHERE.
     let mut select_subqueries = vec![];
-    // Reject fairly specific cases like UPDATE t SET x=5 FROM t. Only
-    // UPDATE ... FROM has FROM tables, so the names are made only for it.
-    let illegal_target_reference = !from_tables.joined_tables().is_empty() && {
-        let target_identifier = body.tbl_name.alias.as_ref().map_or_else(
-            || normalize_ident(resolver.schema().ident_rules(), body.tbl_name.name.as_str()),
-            |alias| normalize_ident(resolver.schema().ident_rules(), alias.as_str()),
-        );
-        let target_table_name =
-            normalize_ident(resolver.schema().ident_rules(), body.tbl_name.name.as_str());
-        from_tables.joined_tables().iter().any(|joined| {
-            joined.namespace == namespace
-                && normalize_ident(resolver.schema().ident_rules(), joined.identifier.as_str())
-                    == target_identifier
-                && crate::schema::ident::same(
-                    resolver.schema().ident_rules(),
-                    joined.table.name(),
-                    &target_table_name,
-                )
-        })
-    };
-    if illegal_target_reference {
-        bail_parse_error!(
-            "target object/alias may not appear in FROM clause: {}",
-            body.tbl_name
-                .alias
-                .as_ref()
-                .map_or(body.tbl_name.name.as_str(), |alias| alias.as_str())
-        );
+    if is_update_from {
+        // The ON terms were bound without the target. Plan them in that same scope.
+        let target = read_scope_tables.joined_tables_mut().remove(0);
+        plan_from_clause_subqueries(program, &mut read_scope_tables, resolver)?;
+        plan_clause_subqueries(
+            program,
+            &mut select_subqueries,
+            &mut read_scope_tables,
+            where_clause[..where_terms_from_on]
+                .iter_mut()
+                .map(|term| &mut term.expr),
+            on_queries,
+            resolver,
+        )?;
+        read_scope_tables.joined_tables_mut().insert(0, target);
     }
-
-    // At this point where_clause only contains items collected from the FROM clause's JOIN ON conditions.
-    // Subqueries within those conditions are not allowed to reference the UPDATE target table, so we do a subquery
-    // planning pass here before extending the table scope with the target table.
-    plan_bound_update_subqueries(
-        program,
-        &mut select_subqueries,
-        &mut from_tables,
-        where_clause.iter_mut().map(|term| &mut term.expr),
-        query.subqueries.take(),
-        resolver,
-    )?;
-
-    let is_update_from = !from_tables.joined_tables().is_empty();
-    let mut read_scope_tables = TableReferences::new(vec![target_table], vec![]);
-    read_scope_tables.extend(from_tables);
-
-    // SQLite binds the SET values of UPDATE ... FROM as the result columns of
-    // a SELECT over the target and the FROM tables (update.c,
-    // updateFromSelect). The write-set SELECT is that SELECT, so its
-    // subqueries are planned as result-column subqueries. That SELECT also
-    // computes the aggregates of SET, so an aggregate there makes it an
-    // aggregate query with one row. A plain UPDATE binds SET with no
-    // aggregate context (NC_UUpsert only), so an aggregate that it must
-    // compute is a misuse.
-    let (set_origin, set_computes_aggregates) = if is_update_from {
-        let dialect = &resolver.catalog.dialect;
-        (
-            SubqueryOrigin::SelectList,
-            dialect.update_from_set_computes_aggregates(),
-        )
-    } else {
-        (SubqueryOrigin::DmlSet, false)
-    };
-    let set_scope = BindScope {
-        allows_aggregates: set_computes_aggregates,
-        computes_aggregates: set_computes_aggregates,
-        ..where_scope.in_clause(set_origin)
-    };
-    for set in &mut body.sets {
-        bind_set_expr(&mut set.expr, &mut |expr| {
-            bind_names_and_subqueries(
-                expr,
-                Some(&mut read_scope_tables),
-                &set_scope,
-                resolver,
-                program,
-                connection,
-            )
-        })?;
-    }
-    let set_aggregates = query.aggregates.take();
-    plan_bound_update_subqueries(
+    plan_clause_subqueries(
         program,
         if is_update_from {
             &mut select_subqueries
@@ -474,67 +476,36 @@ fn prepare_update_plan(
             &mut non_from_clause_subqueries
         },
         &mut read_scope_tables,
-        body.sets.iter_mut().map(|set| set.expr.as_mut()),
-        query.subqueries.take(),
+        assignments.iter_mut().map(|set| set.expr.as_mut()),
+        set_queries,
         resolver,
     )?;
 
-    let mut set_clauses =
-        collect_update_set_clauses(&mut body.sets, &table, &table_name, resolver)?;
-
-    let result_columns = if !body.returning.is_empty() {
-        // Plan subqueries in RETURNING expressions before processing
-        // (so SubqueryResult nodes are cloned into result_columns)
-        let mut returning_target = read_scope_tables.joined_tables()[0].clone();
-        // SQLite resolves RETURNING columns for an aliased UPDATE target through the
-        // base table name, not the UPDATE alias. Keep the target table in scope, but
-        // under its schema name so `RETURNING t.col` works while `RETURNING alias.col`
-        // still fails. PostgreSQL keeps the alias.
-        if resolver.catalog.dialect.returning_uses_table_name() {
-            returning_target.identifier = table_name.to_string();
-            returning_target.has_alias = false;
+    // Plan every written value before a later assignment can replace it.
+    let mut set_clauses: Vec<UpdateSetClause> = Vec::with_capacity(assignments.len());
+    for set in assignments {
+        match set_clauses
+            .iter_mut()
+            .find(|other| other.column_index == set.column_index)
+        {
+            Some(existing) => {
+                existing.column_names.extend(set.column_names);
+                compose_update_set_clause(existing, set.expr);
+            }
+            None => set_clauses.push(set),
         }
-        let mut returning_table_references = TableReferences::new(
-            vec![returning_target],
-            read_scope_tables.outer_query_refs().to_vec(),
-        );
-        plan_subqueries_from_returning(
-            program,
-            &mut non_from_clause_subqueries,
-            &mut returning_table_references,
-            &mut body.returning,
-            scope,
-            resolver,
-            connection,
-        )?;
+    }
 
-        process_returning_clause(&mut body.returning, &mut returning_table_references)?
+    let result_columns = if let Some((mut tables, mut returning)) = returning {
+        returning.plan(program, &mut tables, resolver)?;
+        non_from_clause_subqueries.extend(returning.subqueries);
+        returning.columns
     } else {
         vec![]
     };
 
     let columns = table.columns();
-    // As in SQLite, WHERE cannot name a RETURNING alias.
-    let where_terms_from_on = where_clause.len();
-    parse_where(
-        body.where_clause,
-        &mut read_scope_tables,
-        &where_scope,
-        &mut where_clause,
-        resolver,
-        program,
-        connection,
-    )?;
-    append_vtab_predicates_to_where_clause(
-        &mut vtab_predicates,
-        &mut read_scope_tables,
-        &where_scope,
-        &mut where_clause,
-        resolver,
-        program,
-        connection,
-    )?;
-    plan_bound_update_subqueries(
+    plan_clause_subqueries(
         program,
         if is_update_from {
             &mut select_subqueries
@@ -545,29 +516,11 @@ fn prepare_update_plan(
         where_clause[where_terms_from_on..]
             .iter_mut()
             .map(|term| &mut term.expr),
-        query.subqueries.take(),
+        where_queries,
         resolver,
     )?;
 
-    let columns_modified_by_triggers = match table.btree() {
-        Some(btree) => {
-            let before_triggers = get_triggers_including_temp(
-                resolver,
-                namespace,
-                TriggerEvent::Update,
-                TriggerTime::Before,
-                Some(UpdatedColumns::SetClauses(&set_clauses)),
-                &btree,
-                connection,
-            );
-            columns_modified_by_triggers(
-                &before_triggers,
-                &btree,
-                resolver.catalog.dialect.as_ref(),
-            )?
-        }
-        None => ColumnMask::default(),
-    };
+    row_security::plan_filters(program, &mut read_scope_tables, &mut where_clause, resolver)?;
     let indexes_to_update = collect_indexes_to_update(
         &table,
         &table_name,
@@ -583,31 +536,7 @@ fn prepare_update_plan(
     // of UPDATE ... FROM takes its own.
     let update_subqueries_start = select_subqueries.len();
     select_subqueries.append(&mut non_from_clause_subqueries);
-    // An ALTER that rewrites the schema table has had its own privileges
-    // checked already, and no policy applies to it.
-    let mut row_checks = Vec::new();
     if !is_internal_schema_change {
-        let reads_target_columns = update_reads_target_columns(
-            read_scope_tables.joined_tables()[0].internal_id,
-            &where_clause,
-            &set_clauses,
-            &result_columns,
-            &select_subqueries,
-        )?;
-        roles::require_write_privileges(
-            resolver,
-            namespace,
-            &table_name,
-            ast::Privilege::Update,
-            reads_target_columns,
-        );
-        row_checks = apply_update_policies(
-            &mut read_scope_tables,
-            &mut where_clause,
-            reads_target_columns,
-            resolver,
-            program,
-        )?;
         roles::hide_constraint_values_from_role_without_select(
             program,
             resolver,
@@ -673,26 +602,204 @@ fn prepare_update_plan(
     })
 }
 
-/// Whether SET, WHERE or RETURNING reads the columns of the target table,
-/// which makes the UPDATE need SELECT on it and its SELECT policies apply,
-/// as in PostgreSQL. Subqueries must be planned first, so that only a
-/// subquery that refers to the target table counts as reading it.
-fn update_reads_target_columns(
-    target: ast::TableInternalId,
-    where_clause: &[WhereTerm],
-    set_clauses: &[UpdateSetClause],
-    returning: &[ResultSetColumn],
-    subqueries: &[NonFromClauseSubquery],
-) -> crate::Result<bool> {
-    roles::reads_columns_of(
+/// The scopes of UPDATE clauses differ. Keep their subqueries separate until
+/// the compiler assigns a destination to each result.
+pub(super) struct BoundUpdate {
+    or_conflict: Option<ast::ResolveType>,
+    row_checks: Vec<row_security::RowCheck>,
+    read_scope_tables: TableReferences,
+    where_clause: Vec<WhereTerm>,
+    where_terms_from_on: usize,
+    on_queries: Vec<NonFromClauseSubquery>,
+    set_clauses: Vec<UpdateSetClause>,
+    set_queries: Vec<NonFromClauseSubquery>,
+    where_queries: Vec<NonFromClauseSubquery>,
+    set_aggregates: Vec<Aggregate>,
+    pub(super) returning: Option<(TableReferences, BoundReturning)>,
+}
+
+fn bind_update_clauses(
+    binder: &mut super::bind::BindContext<'_>,
+    resolver: &Resolver,
+    body: &mut ast::Update,
+    scope: &BindScope,
+    connection: &Arc<Connection>,
+    target_table: JoinedTable,
+) -> crate::Result<BoundUpdate> {
+    let namespace = target_table.namespace;
+    let mut from_tables = TableReferences::new_empty();
+    let mut where_clause = vec![];
+    let mut vtab_predicates = vec![];
+    parse_from(
+        body.from.take(),
+        resolver,
+        binder,
+        scope,
+        &mut where_clause,
+        &mut vtab_predicates,
+        &mut from_tables,
+        connection,
+    )?;
+    let query = QueryBindContext::default();
+    let where_scope = BindScope {
+        clause: SubqueryOrigin::DmlWhere,
+        query: Some(&query),
+        ..*scope
+    };
+    bind_join_conditions(
+        &mut where_clause,
+        &mut from_tables,
+        &[],
+        &where_scope,
+        resolver,
+        binder,
+        connection,
+    )?;
+    row_security::filter_rows(&[Command::Select], &mut from_tables, resolver)?;
+    // SQLite rejects UPDATE FROM when a NATURAL JOIN (or explicit USING) introduces
+    // a column name that already appears in another FROM-side table without being
+    // deduplicated. This proactive check mirrors what SQLite does even when no
+    // unqualified column reference appears in the query.
+    if !from_tables.joined_tables().is_empty() {
+        check_update_from_column_ambiguity(from_tables.joined_tables(), connection.as_ref())?;
+    }
+
+    // Reject fairly specific cases like UPDATE t SET x=5 FROM t. Only
+    // UPDATE ... FROM has FROM tables, so the names are made only for it.
+    let illegal_target_reference = !from_tables.joined_tables().is_empty() && {
+        let rules = resolver.schema().ident_rules();
+        let target_table_name = body.tbl_name.name.as_str();
+        let target_identifier = body
+            .tbl_name
+            .alias
+            .as_ref()
+            .map_or(target_table_name, |alias| alias.as_str());
+        from_tables.joined_tables().iter().any(|joined| {
+            joined.namespace == namespace
+                && crate::schema::ident::same(rules, joined.identifier.as_str(), target_identifier)
+                && crate::schema::ident::same(rules, joined.table.name(), target_table_name)
+        })
+    };
+    if illegal_target_reference {
+        bail_parse_error!(
+            "target object/alias may not appear in FROM clause: {}",
+            body.tbl_name
+                .alias
+                .as_ref()
+                .map_or(body.tbl_name.name.as_str(), |alias| alias.as_str())
+        );
+    }
+
+    let on_queries = query.subqueries.take();
+    let is_update_from = !from_tables.joined_tables().is_empty();
+    let mut read_scope_tables = TableReferences::new(vec![target_table], vec![]);
+    read_scope_tables.extend(from_tables);
+
+    // SQLite binds the SET values of UPDATE ... FROM as the result columns of
+    // a SELECT over the target and the FROM tables (update.c,
+    // updateFromSelect). The write-set SELECT is that SELECT, so its
+    // subqueries are planned as result-column subqueries. That SELECT also
+    // computes the aggregates of SET, so an aggregate there makes it an
+    // aggregate query with one row. A plain UPDATE binds SET with no
+    // aggregate context (NC_UUpsert only), so an aggregate that it must
+    // compute is a misuse.
+    let (set_origin, set_computes_aggregates) = if is_update_from {
+        let dialect = &resolver.catalog.dialect;
+        (
+            SubqueryOrigin::SelectList,
+            dialect.update_from_set_computes_aggregates(),
+        )
+    } else {
+        (SubqueryOrigin::DmlSet, false)
+    };
+    let set_scope = BindScope {
+        allows_aggregates: set_computes_aggregates,
+        computes_aggregates: set_computes_aggregates,
+        ..where_scope.in_clause(set_origin)
+    };
+    for set in &mut body.sets {
+        bind_set_expr(&mut set.expr, &mut |expr| {
+            bind_names_and_subqueries(
+                expr,
+                Some(&mut read_scope_tables),
+                &set_scope,
+                resolver,
+                binder,
+                connection,
+            )
+        })?;
+    }
+
+    let set_aggregates = query.aggregates.take();
+    let set_queries = query.subqueries.take();
+    let target = &read_scope_tables.joined_tables()[0].table;
+    // Nothing reads the SET items of the statement after this, so their
+    // expressions and names move into the SET clauses.
+    let set_clauses = collect_update_set_clauses(
+        std::mem::take(&mut body.sets),
         target,
-        where_clause
-            .iter()
-            .map(|term| &term.expr)
-            .chain(set_clauses.iter().map(|set| set.expr.as_ref()))
-            .chain(returning.iter().map(|column| &column.expr)),
-        subqueries,
-    )
+        &target.legacy_name_ref(),
+        resolver,
+    )?;
+    let returning = if body.returning.is_empty() {
+        None
+    } else {
+        let mut returning_target = read_scope_tables.joined_tables()[0].clone();
+        // SQLite resolves RETURNING columns for an aliased UPDATE target through the
+        // base table name, not the UPDATE alias. Keep the target table in scope, but
+        // under its schema name so `RETURNING t.col` works while `RETURNING alias.col`
+        // still fails. PostgreSQL keeps the alias.
+        if resolver.catalog.dialect.returning_uses_table_name() {
+            returning_target.identifier = returning_target.table.name().into();
+            returning_target.has_alias = false;
+        }
+        let mut returning_table_references = TableReferences::new(
+            vec![returning_target],
+            read_scope_tables.outer_query_refs().to_vec(),
+        );
+        let bound = bind_returning(
+            binder,
+            &mut returning_table_references,
+            &mut body.returning,
+            scope,
+            resolver,
+            connection,
+        )?;
+        Some((returning_table_references, bound))
+    };
+    // As in SQLite, WHERE cannot name a RETURNING alias.
+    let where_terms_from_on = where_clause.len();
+    parse_where(
+        body.where_clause.take(),
+        &mut read_scope_tables,
+        &where_scope,
+        &mut where_clause,
+        resolver,
+        binder,
+        connection,
+    )?;
+    append_vtab_predicates_to_where_clause(
+        &mut vtab_predicates,
+        &mut read_scope_tables,
+        &where_scope,
+        &mut where_clause,
+        resolver,
+        binder,
+        connection,
+    )?;
+    Ok(BoundUpdate {
+        or_conflict: body.or_conflict,
+        row_checks: vec![],
+        read_scope_tables,
+        where_clause,
+        where_terms_from_on,
+        on_queries,
+        set_clauses,
+        set_queries,
+        where_queries: query.subqueries.into_inner(),
+        set_aggregates,
+        returning,
+    })
 }
 
 /// Applies the target table's row-level security policies: the UPDATE
@@ -702,10 +809,8 @@ fn update_reads_target_columns(
 /// `read_scope_tables`; the FROM tables have their SELECT policies already.
 fn apply_update_policies(
     read_scope_tables: &mut TableReferences,
-    where_clause: &mut Vec<WhereTerm>,
     reads_target_columns: bool,
     resolver: &Resolver,
-    program: &mut ProgramBuilder,
 ) -> crate::Result<Vec<row_security::RowCheck>> {
     let commands: &[Command] = if reads_target_columns {
         &[Command::Update, Command::Select]
@@ -713,7 +818,7 @@ fn apply_update_policies(
         &[Command::Update]
     };
     let target_table = read_scope_tables.joined_tables_mut().remove(0);
-    let row_checks = row_security::new_row_checks(
+    let mut row_checks = row_security::new_row_checks(
         resolver,
         target_table.namespace,
         &target_table.table.legacy_name_ref(),
@@ -721,7 +826,8 @@ fn apply_update_policies(
         reads_target_columns,
     );
     let mut target_scope = TableReferences::new(vec![target_table], vec![]);
-    row_security::filter_rows(commands, &mut target_scope, where_clause, resolver, program)?;
+    row_security::filter_rows(commands, &mut target_scope, resolver)?;
+    row_security::bind_checks(&mut row_checks, &target_scope.joined_tables()[0], resolver)?;
     let target_table = target_scope.joined_tables_mut().remove(0);
     read_scope_tables
         .joined_tables_mut()
@@ -752,7 +858,7 @@ fn build_update_from_select(
     let columns = (0..set_clauses.len())
         .map(|idx| {
             Column::new(
-                Some(format!("__update_from_{idx}")),
+                format!("__update_from_{idx}"),
                 "BLOB".to_string(),
                 None,
                 None,
@@ -774,10 +880,11 @@ fn build_update_from_select(
         result_columns.push(ResultSetColumn {
             contains_aggregates: first_aggregate_without_over_clause(&expr, resolver)?.is_some(),
             expr,
-            alias: Some(format!("__update_from_{idx}")),
+            alias: Some(compact_str::format_compact!("__update_from_{idx}")),
             implicit_column_name: None,
             written_name: None,
             values_type: None,
+            name_source: NameSource::Expression,
         });
     }
 
@@ -831,32 +938,29 @@ pub(super) fn bind_set_expr(
 }
 
 fn collect_update_set_clauses(
-    sets: &mut [ast::Set],
+    sets: Vec<ast::Set>,
     table: &Table,
     table_name: &str,
     resolver: &Resolver,
 ) -> crate::Result<Vec<UpdateSetClause>> {
     let rules = resolver.schema().ident_rules();
-    let column_lookup: HashMap<String, usize> = table
+    // A key borrows the name when the name is already in key form, which
+    // most names are, so the lookup copies no names.
+    let column_lookup: HashMap<Cow<'_, str>, usize> = table
         .columns()
         .iter()
         .enumerate()
-        .filter_map(|(i, col)| {
-            col.name
-                .as_ref()
-                .map(|name| (rules.key(name).into_owned(), i))
-        })
+        .map(|(i, col)| (rules.key(&col.name), i))
         .collect();
     let mut set_clauses: Vec<UpdateSetClause> = Vec::with_capacity(sets.len());
 
-    for set in sets {
-        let expr = std::mem::replace(&mut set.expr, Box::new(Expr::Literal(ast::Literal::Null)));
-        let values = split_update_set_values(expr, set.col_names.len())?;
+    for ast::Set { col_names, expr } in sets {
+        let values = split_update_set_values(expr, col_names.len())?;
 
-        for (col_name, mut expr) in set.col_names.iter().zip(values) {
-            let ident = normalize_ident(resolver.schema().ident_rules(), col_name.as_str());
+        for (col_name, mut expr) in col_names.into_iter().zip(values) {
+            let ident = rules.key(col_name.as_str());
 
-            let col_index = match column_lookup.get(&ident) {
+            let col_index = match column_lookup.get(ident.as_ref()) {
                 Some(idx) => {
                     let col = &table.columns()[*idx];
                     col.ensure_not_generated("UPDATE", col_name.as_str())?;
@@ -874,23 +978,14 @@ fn collect_update_set_clauses(
                 },
             };
 
-            match set_clauses
-                .iter_mut()
-                .find(|set| set.column_index == col_index)
-            {
-                Some(existing) => {
-                    existing.column_names.push(col_name.clone());
-                    compose_update_set_clause(existing, expr)
-                }
-                None => set_clauses.push(UpdateSetClause::new(col_index, col_name.clone(), expr)),
-            }
+            set_clauses.push(UpdateSetClause::new(col_index, col_name, expr));
         }
     }
 
     Ok(set_clauses)
 }
 
-pub(crate) fn rowid_name_column_index(table: &Table, name: &str) -> Option<usize> {
+pub(super) fn rowid_name_column_index(table: &Table, name: &str) -> Option<usize> {
     if !ROWID_STRS
         .iter()
         .any(|s| crate::schema::ident::same(table.ident_rules(), s, name))
@@ -1078,8 +1173,6 @@ fn check_update_from_column_ambiguity(
             _ => continue,
         };
         for using_col in using {
-            let col_name = normalize_ident(connection.ident_rules(), using_col.as_str());
-
             // Count how many *other* tables expose this column without it
             // being covered by their own USING clause.
             let mut found_count = 0usize;
@@ -1088,9 +1181,11 @@ fn check_update_from_column_ambiguity(
                     continue;
                 }
                 let has_col = other.columns().iter().any(|c| {
-                    c.name.as_ref().is_some_and(|n| {
-                        crate::schema::ident::same(connection.ident_rules(), n, &col_name)
-                    })
+                    crate::schema::ident::same(
+                        connection.ident_rules(),
+                        &c.name,
+                        using_col.as_str(),
+                    )
                 });
                 if !has_col {
                     continue;
@@ -1099,7 +1194,11 @@ fn check_update_from_column_ambiguity(
                 // it was deduplicated by its own NATURAL/USING JOIN — skip.
                 let already_deduped = other.join_info.as_ref().is_some_and(|info| {
                     info.using.iter().any(|u| {
-                        crate::schema::ident::same(connection.ident_rules(), u.as_str(), &col_name)
+                        crate::schema::ident::same(
+                            connection.ident_rules(),
+                            u.as_str(),
+                            using_col.as_str(),
+                        )
                     })
                 });
                 if !already_deduped {

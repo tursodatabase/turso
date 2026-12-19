@@ -11,7 +11,7 @@ use turso_core::{Clock, IO, MonotonicInstant, OpenFlags, Result, WallClockInstan
 use crate::memory::file::MemorySimFile;
 
 /// File descriptor type (path string).
-pub type Fd = String;
+type Fd = String;
 
 /// Trait for simulation IO implementations.
 ///
@@ -32,9 +32,9 @@ pub trait SimIO: turso_core::IO {
 /// Files are stored in memory and can be persisted to disk on demand.
 pub struct MemorySimIO {
     /// Open files indexed by path.
-    pub files: RefCell<IndexMap<Fd, Arc<MemorySimFile>>>,
+    files: RefCell<IndexMap<Fd, Arc<MemorySimFile>>>,
     /// Random number generator for deterministic behavior.
-    pub rng: RefCell<ChaCha8Rng>,
+    rng: RefCell<ChaCha8Rng>,
 }
 
 unsafe impl Send for MemorySimIO {}

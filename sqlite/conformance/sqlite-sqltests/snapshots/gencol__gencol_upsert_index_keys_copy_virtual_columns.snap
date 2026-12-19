@@ -41,7 +41,7 @@ addr  opcode         p1  p2  p3  p4      p5  comment
   23  Copy            2  14   0           0  r[14]=r[2]
   24  Affinity       13   1   0           0  r[13..14] = A
   25  NoConflict      1  27  13  1        0  key=r[13..13]
-  26  Halt         2067   0   0  t.e      0
+  26  Halt         2067   0   0  t.e      0  ABORT
   27  MakeRecord      3   3   8           0  r[8]=mkrec(r[3..5])
   28  Copy            6  15   0           0  r[15]=r[6]
   29  Copy            2  16   0           0  r[16]=r[2]
@@ -80,7 +80,7 @@ addr  opcode         p1  p2  p3  p4      p5  comment
   62  NoConflict      1  66  45  1        0  key=r[45..45]
   63  IdxRowId        1  48   0           0  r[48]=cursor 1.rowid
   64  Eq              1  48  66  Binary   0  if r[1]==r[48] goto 66
-  65  Halt         2067   0   0  t.e      0
+  65  Halt         2067   0   0  t.e      0  ABORT
   66  Copy           32  49   0           0  r[49]=r[32]
   67  Copy            1  50   0           0  r[50]=r[1]
   68  IdxDelete       0  49   2           1

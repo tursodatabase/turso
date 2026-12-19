@@ -16,7 +16,7 @@ use crate::{
 /// `body` in place of a call, so the catalog stores no function that every
 /// call of would fail.
 #[expect(clippy::too_many_arguments)]
-pub fn translate_create_function(
+pub(super) fn translate_create_function(
     or_replace: bool,
     name: &ast::QualifiedName,
     argument_count: usize,
@@ -42,7 +42,7 @@ pub fn translate_create_function(
 }
 
 /// `DROP FUNCTION`.
-pub fn translate_drop_function(
+pub(super) fn translate_drop_function(
     if_exists: bool,
     functions: &[ast::FunctionSignature],
     resolver: &Resolver,

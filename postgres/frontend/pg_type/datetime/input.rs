@@ -926,7 +926,7 @@ pub(super) struct Scanned<'a> {
     pub(super) value: i32,
     pub(super) overflow: bool,
     pub(super) rest: &'a str,
-    pub(super) parsed: bool,
+    parsed: bool,
 }
 
 /// C's `strtoint(text, &rest, 10)`.
@@ -945,7 +945,7 @@ pub(super) struct Scanned64<'a> {
     pub(super) value: i64,
     pub(super) overflow: bool,
     pub(super) rest: &'a str,
-    pub(super) parsed: bool,
+    parsed: bool,
 }
 
 pub(super) fn strtoi64(text: &str) -> Scanned64<'_> {

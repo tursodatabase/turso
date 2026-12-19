@@ -11,7 +11,7 @@ use std::{
 
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
 
-pub fn run(config: &Config) -> Run {
+pub(crate) fn run(config: &Config) -> Run {
     setup(config);
 
     let ready = Arc::new(Barrier::new(config.connections + 1));

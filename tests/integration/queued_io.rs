@@ -25,7 +25,7 @@ pub(crate) enum QueuedIoOpKind {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct QueuedIoRequestId {
     pub(crate) owner: String,
-    pub(crate) ordinal: u32,
+    ordinal: u32,
 }
 
 impl std::fmt::Display for QueuedIoRequestId {
@@ -48,10 +48,10 @@ pub(crate) struct QueuedIoEvent {
 #[derive(Clone, Debug)]
 pub(crate) struct QueuedIoRecord {
     pub(crate) event: QueuedIoEvent,
-    pub(crate) injected_error: bool,
+    injected_error: bool,
     /// The completion was aborted before the request ran. The underlying action
     /// still runs in that case; see `QueuedIo::cancel`.
-    pub(crate) aborted_before_dispatch: bool,
+    aborted_before_dispatch: bool,
     completion: Completion,
 }
 

@@ -21,9 +21,16 @@ pub enum TypeResolution {
     CastTarget { dimensions: usize },
 }
 
+/// A generated array has its own catalog name. The engine stores its
+/// element key and array dimensions separately.
+pub enum ResolvedTypeName {
+    Scalar(String),
+    Array(String),
+}
+
 /// Gives the key of the user type that `schema.name` means, or None.
 type TypeResolver =
-    Box<dyn Fn(Option<&str>, &str, TypeResolution) -> Result<Option<String>, ParseError>>;
+    Box<dyn Fn(Option<&str>, &str, TypeResolution) -> Result<Option<ResolvedTypeName>, ParseError>>;
 
 /// What the translator keeps to name the types of a statement by key.
 #[derive(Default)]
@@ -59,7 +66,7 @@ impl PostgreSQLTranslator {
     /// Replaces the name of each user type by the key that `resolve` gives.
     pub fn with_type_resolver(
         mut self,
-        resolve: impl Fn(Option<&str>, &str, TypeResolution) -> Result<Option<String>, ParseError>
+        resolve: impl Fn(Option<&str>, &str, TypeResolution) -> Result<Option<ResolvedTypeName>, ParseError>
             + 'static,
     ) -> Self {
         self.type_naming.resolver = Some(Box::new(resolve));
@@ -72,7 +79,7 @@ impl PostgreSQLTranslator {
         self
     }
 
-    /// The byte offsets of the replaced names with their keys, last first.
+    /// SQL replacements for type names at byte offsets, last first.
     pub fn type_name_splices(&self) -> Vec<(usize, String)> {
         last_first(&self.type_naming.splices)
     }
@@ -96,9 +103,19 @@ impl PostgreSQLTranslator {
         resolution: TypeResolution,
     ) -> Result<WrittenType, ParseError> {
         let location = usize::try_from(type_name.location).ok();
-        let dimensions = type_name.array_bounds.len();
+        let mut dimensions = type_name.array_bounds.len();
         let base = match self.resolve(&type_name.names, location, resolution)? {
-            Some(key) => key,
+            Some(ResolvedTypeName::Scalar(key)) => key,
+            Some(ResolvedTypeName::Array(key)) => {
+                if dimensions != 0 {
+                    return Err(ParseError::sqlstate(
+                        turso_pg_catalog::errcodes::ERRCODE_UNDEFINED_OBJECT,
+                        "an array type has no array type".to_string(),
+                    ));
+                }
+                dimensions = 1;
+                key
+            }
             None => {
                 let name = object_name(&type_name.names, is_default_schema, "type")?;
                 let name = self.whole_key(name, location);
@@ -143,7 +160,11 @@ impl PostgreSQLTranslator {
         resolution: TypeResolution,
     ) -> Result<String, ParseError> {
         match self.resolve(names, location, resolution)? {
-            Some(key) => Ok(key),
+            Some(ResolvedTypeName::Scalar(key)) => Ok(key),
+            Some(ResolvedTypeName::Array(_)) => Err(ParseError::sqlstate(
+                turso_pg_catalog::errcodes::ERRCODE_WRONG_OBJECT_TYPE,
+                "an array type is not an enum".to_string(),
+            )),
             None => {
                 let name = object_name(names, is_default_schema, "type")?;
                 Ok(self.whole_key(name, location))
@@ -156,7 +177,7 @@ impl PostgreSQLTranslator {
         names: &[pg_query::protobuf::Node],
         location: Option<usize>,
         resolution: TypeResolution,
-    ) -> Result<Option<String>, ParseError> {
+    ) -> Result<Option<ResolvedTypeName>, ParseError> {
         let Some(resolver) = &self.type_naming.resolver else {
             return Ok(None);
         };
@@ -175,10 +196,11 @@ impl PostgreSQLTranslator {
         }
         let key = resolver(schema, name, resolution)?;
         if let (Some(key), Some(location)) = (&key, location) {
-            self.type_naming
-                .splices
-                .borrow_mut()
-                .insert(location, key.clone());
+            let sql = match key {
+                ResolvedTypeName::Scalar(key) => crate::quote_identifier(key),
+                ResolvedTypeName::Array(key) => format!("{}[]", crate::quote_identifier(key)),
+            };
+            self.type_naming.splices.borrow_mut().insert(location, sql);
         }
         Ok(key)
     }
@@ -331,11 +353,13 @@ mod tests {
         schema: Option<&str>,
         name: &str,
         resolution: TypeResolution,
-    ) -> Result<Option<String>, ParseError> {
+    ) -> Result<Option<ResolvedTypeName>, ParseError> {
         Ok(match (schema, name) {
-            (None | Some("s"), "color") => Some("__turso_ns2_color".to_string()),
+            (None | Some("s"), "color") => {
+                Some(ResolvedTypeName::Scalar("__turso_ns2_color".to_string()))
+            }
             (Some("s"), LONG_NAME) if resolution == TypeResolution::Created => {
-                Some(format!("__turso_ns2_{LONG_NAME}"))
+                Some(ResolvedTypeName::Scalar(format!("__turso_ns2_{LONG_NAME}")))
             }
             _ => None,
         })

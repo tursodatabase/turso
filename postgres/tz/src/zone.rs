@@ -1,5 +1,8 @@
+use std::sync::OnceLock;
+
 use crate::civil::{year_from_days, SECONDS_PER_DAY};
 use crate::posix::PosixRule;
+use crate::state::{AbbreviationMeaning, Designations, State};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ZoneType {
@@ -36,6 +39,10 @@ pub struct Zone {
     types: Vec<ZoneType>,
     default_type: usize,
     rule: Option<PosixRule>,
+    /// The abbreviations of a zone of the database as its file has them. None for the zone of a POSIX TZ string.
+    designations: Option<Designations>,
+    /// PostgreSQL's `struct state` of the zone. It is made when a function first reads it, because most uses of a zone do not.
+    state: OnceLock<State>,
 }
 
 struct Segment<'a> {
@@ -59,25 +66,29 @@ impl Zone {
         types: Vec<ZoneType>,
         default_type: usize,
         rule: Option<PosixRule>,
+        designations: Option<Designations>,
     ) -> Zone {
         assert!(default_type < types.len());
         assert!(transitions.iter().all(|t| t.type_index < types.len()));
+        assert!(designations.is_some() || (transitions.is_empty() && rule.is_some()));
         Zone {
             transitions,
             types,
             default_type,
             rule,
+            designations,
+            state: OnceLock::new(),
         }
     }
 
     /// The zone of a POSIX TZ string, such as `EST5EDT,M3.2.0,M11.1.0`.
-    pub fn from_posix(spec: &str) -> Option<Zone> {
+    pub(crate) fn from_posix(spec: &str) -> Option<Zone> {
         let rule = PosixRule::parse(spec)?;
         let mut types = vec![rule.standard.clone()];
         if let Some(daylight) = &rule.daylight {
             types.push(daylight.zone_type.clone());
         }
-        Some(Zone::new(Vec::new(), types, 0, Some(rule)))
+        Some(Zone::new(Vec::new(), types, 0, Some(rule), None))
     }
 
     /// The offset of a zone that never changes it, which is the only kind that has one without a date.
@@ -95,19 +106,45 @@ impl Zone {
         self.segment(utc).current.offset()
     }
 
-    /// The offset that `abbreviation`, in uppercase, has in the zone around the UTC instant `utc`, found as PostgreSQL's `pg_interpret_timezone_abbrev` finds it: the latest period before `utc` that uses it, then the first before any transition, then the first period after `utc`.
+    /// PostgreSQL's `pg_interpret_timezone_abbrev`: the offset that `abbreviation`, in uppercase, has in the zone around the UTC instant `utc`. It is the offset of the latest period at or before `utc` that uses the abbreviation, then of the time before each transition, then of the first period after `utc`. None when the zone never used the abbreviation.
     pub fn offset_of_abbreviation(&self, abbreviation: &str, utc: i64) -> Option<Offset<'_>> {
-        let cutoff = self.transitions.partition_point(|t| t.at <= utc);
-        let (before, after) = self.transitions.split_at(cutoff);
-        before
-            .iter()
-            .rev()
-            .map(|t| t.type_index)
-            .chain(std::iter::once(self.default_type))
-            .chain(after.iter().map(|t| t.type_index))
-            .map(|type_index| &self.types[type_index])
-            .find(|zone_type| zone_type.abbreviation == abbreviation)
-            .map(ZoneType::offset)
+        let state = self.state();
+        let (utc_offset, is_dst) = state.interpret_abbrev(abbreviation, utc)?;
+        Some(Offset {
+            utc_offset,
+            is_dst,
+            abbreviation: state
+                .abbrevs()
+                .find(|known| *known == abbreviation)
+                .expect("the zone has the abbreviation"),
+        })
+    }
+
+    /// PostgreSQL's `pg_timezone_abbrev_is_known`: what `abbreviation`, in uppercase, means in the types of the zone. None when no type of the zone has it.
+    pub fn abbreviation_meaning(&self, abbreviation: &str) -> Option<AbbreviationMeaning> {
+        self.state().abbrev_is_known(abbreviation)
+    }
+
+    /// PostgreSQL's `pg_get_next_timezone_abbrev` for each index: the abbreviations of the zone, in the order of its file. An abbreviation that only the rule for the years after the file has comes last.
+    pub fn abbreviations(&self) -> impl Iterator<Item = &str> {
+        self.state().abbrevs()
+    }
+
+    /// PostgreSQL's `pg_get_timezone_offset`: the offset from UTC in seconds, positive east of Greenwich, of a zone whose types all have one offset. Such a zone can have transitions that change only the abbreviation. None for a zone that has two offsets.
+    pub fn single_utc_offset(&self) -> Option<i32> {
+        self.state().single_offset()
+    }
+
+    fn state(&self) -> &State {
+        self.state.get_or_init(|| match &self.designations {
+            Some(designations) => State::of_file(
+                &self.transitions,
+                &self.types,
+                designations,
+                self.rule.as_ref(),
+            ),
+            None => State::of_rule(self.rule.as_ref().expect("a POSIX zone has a rule")),
+        })
     }
 
     /// The UTC instant of a local time, given as seconds since 1970-01-01 as if it were UTC.

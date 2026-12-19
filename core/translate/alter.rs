@@ -2,8 +2,8 @@ use crate::alloc::{TursoFromIterator, TursoIteratorExt, TursoTryWithCapacityExt,
 use crate::ast::{self, TableInternalId};
 use crate::dialect::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, CatalogCmd, CmdContext,
-    Dialect, DropColumn, DropColumnInTableForeignKey, ForeignKeyColumnCountCheck, NewOwner,
-    RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, TempTriggerOfRenamedTable,
+    Dialect, DropColumn, DropColumnInTableForeignKey, NewOwner, RenameColumn, RenameTable,
+    RewrittenTrigger, RewrittenView, TempTriggerOfRenamedTable,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ident::IdentRules;
@@ -12,6 +12,7 @@ use crate::sync::Arc;
 use crate::translate::row_security;
 use crate::types::StrictType;
 use crate::{turso_assert, turso_assert_eq, turso_assert_ne, SymbolTable};
+use compact_str::CompactString;
 
 use super::{
     index::emit_refill_index,
@@ -122,7 +123,7 @@ fn collect_triggers_for_alter_target(
 /// reads the column computes the default. For any other default, ADD COLUMN
 /// needs an empty table or writes the value into each row, so every row
 /// stores the column.
-pub(crate) fn add_column_leaves_default_unstored(default: &ast::Expr) -> bool {
+pub(super) fn add_column_leaves_default_unstored(default: &ast::Expr) -> bool {
     is_strict_constant_default(default) && !default_requires_empty_table(default)
 }
 
@@ -302,8 +303,8 @@ fn emit_halt_if_table_has_rows(
         program.emit_insn(Insn::Halt {
             constraint_info: None,
             err_code: 1,
-            description: message.to_string(),
-            on_error: None,
+            description: message.into(),
+            on_error: crate::vdbe::insn::HaltAction::ABORT,
             description_reg: None,
         });
         Ok(())
@@ -411,10 +412,7 @@ fn emit_column_constraints_validation(
     let mut resolved_table = table.clone();
     resolved_table.prepare_generated_columns()?;
     resolved_table.bind_expressions(namespace, resolver)?;
-    let new_column_name = column
-        .name
-        .as_deref()
-        .ok_or_else(|| LimboError::ParseError("generated column name is missing".to_string()))?;
+    let new_column_name = column.name.as_str();
     let (new_column_idx, _) = resolved_table.get_column(new_column_name).ok_or_else(|| {
         LimboError::ParseError(format!(
             "new generated column unexpectedly missing from table {}",
@@ -445,8 +443,8 @@ fn emit_column_constraints_validation(
                     program.emit_insn(Insn::Halt {
                         constraint_info: None,
                         err_code: 1,
-                        description: "type mismatch on DEFAULT".to_string(),
-                        on_error: None,
+                        description: CompactString::const_new("type mismatch on DEFAULT"),
+                        on_error: crate::vdbe::insn::HaltAction::ABORT,
                         description_reg: None,
                     });
                     program.preassign_label_to_next_insn(type_passed);
@@ -495,8 +493,8 @@ fn emit_column_constraints_validation(
                 program.emit_insn(Insn::Halt {
                     constraint_info: None,
                     err_code: 1,
-                    description: "NOT NULL constraint failed".to_string(),
-                    on_error: None,
+                    description: CompactString::const_new("NOT NULL constraint failed"),
+                    on_error: crate::vdbe::insn::HaltAction::ABORT,
                     description_reg: None,
                 });
                 program.preassign_label_to_next_insn(notnull_passed);
@@ -506,7 +504,7 @@ fn emit_column_constraints_validation(
     )
 }
 
-pub fn translate_alter_table(
+pub(super) fn translate_alter_table(
     alter: ast::AlterTable,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
@@ -647,26 +645,40 @@ pub fn translate_alter_table(
             // Tables always have at least one column.
             turso_assert_ne!(btree.columns().len(), 0);
 
+            let (dropped_index, column) = btree.get_column(column_name).ok_or_else(|| {
+                LimboError::ParseError(format!("no such column: \"{column_name}\""))
+            })?;
+
+            // PostgreSQL can drop the only column of a table, but it refuses
+            // to drop a column that a foreign key references. That refusal
+            // must come before the refusal below.
+            resolver.with_schema(database_id, |schema| {
+                connection.dialect().checks().check_column_removal(
+                    connection,
+                    schema,
+                    namespace.id,
+                    &btree,
+                    dropped_index,
+                )
+            })?;
+
             if btree.columns().len() == 1 {
                 return Err(LimboError::ParseError(format!(
                     "cannot drop column \"{column_name}\": no other columns exist"
                 )));
             }
 
-            let (dropped_index, column) = btree.get_column(column_name).ok_or_else(|| {
-                LimboError::ParseError(format!("no such column: \"{column_name}\""))
-            })?;
-
             // Column cannot be dropped if:
-            // The column is a PRIMARY KEY or part of one.
-            // The column has a UNIQUE constraint.
-            // The column is indexed.
-            // The column is referenced in an expression index.
-            // The column is named in the WHERE clause of a partial index.
-            // The column is named in a table or column CHECK constraint not associated with the column being dropped.
-            // The column is named in a table-level foreign key constraint.
-            // The column is used in the expression of a generated column.
-            // The column appears in a trigger or view.
+            // - The column is a PRIMARY KEY or part of one.
+            // - The column has a UNIQUE constraint.
+            // - The column is indexed.
+            // - The column is referenced in an expression index.
+            // - The column is named in the WHERE clause of a partial index.
+            // - The column is named in a table or column CHECK constraint not
+            //   associated with the column being dropped.
+            // - The column is named in a table-level foreign key constraint.
+            // - The column is used in the expression of a generated column.
+            // - The column appears in a trigger or view.
 
             if column.primary_key() {
                 return Err(LimboError::ParseError(format!(
@@ -793,7 +805,11 @@ pub fn translate_alter_table(
                 });
             for check in &btree.check_constraints {
                 if check.column.as_ref().is_some_and(|col| {
-                    normalize_ident(resolver.schema().ident_rules(), col) == col_normalized
+                    crate::schema::ident::same(
+                        resolver.schema().ident_rules(),
+                        col,
+                        &col_normalized,
+                    )
                 }) {
                     // Constraint on the dropped column: removed below
                     continue;
@@ -807,8 +823,7 @@ pub fn translate_alter_table(
             // Remove column-level CHECK constraints for the dropped column
             btree.check_constraints.retain(|c| {
                 c.column.as_ref().is_none_or(|col| {
-                    normalize_ident(resolver.schema().ident_rules(), col)
-                        != normalize_ident(resolver.schema().ident_rules(), column_name)
+                    !crate::schema::ident::same(resolver.schema().ident_rules(), col, column_name)
                 })
             });
 
@@ -943,6 +958,7 @@ pub fn translate_alter_table(
                     namespace: namespace.id,
                     name: &table_name_norm,
                     table: &btree,
+                    column_index: dropped_index,
                     statement: input,
                 }),
             )?;
@@ -1009,10 +1025,16 @@ pub fn translate_alter_table(
                 }
             }
             let constraints = col_def.constraints.clone();
+            let rowid_alias_dialect = connection.dialect();
+            let can_be_rowid_alias = col_def
+                .col_type
+                .as_ref()
+                .is_some_and(|ty| rowid_alias_dialect.typing().can_be_rowid_alias(ty));
             let mut column = Column::from_definition(
                 &col_def,
                 FromDefinitionFlags::empty()
                     .with(FromDefinitionFlags::InStrictTable, btree.is_strict),
+                can_be_rowid_alias,
             )?;
 
             if btree.columns().len() >= crate::types::MAX_COLUMN {
@@ -1022,11 +1044,7 @@ pub fn translate_alter_table(
                 )));
             }
 
-            let new_column_name = column.name.clone().ok_or_else(|| {
-                LimboError::ParseError(
-                    "column name is missing in ALTER TABLE ADD COLUMN".to_string(),
-                )
-            })?;
+            let new_column_name = column.name.clone();
             if btree.get_column(&new_column_name).is_some() {
                 return Err(LimboError::ParseError(
                     "duplicate column name: ".to_string() + &new_column_name,
@@ -1079,28 +1097,20 @@ pub fn translate_alter_table(
                 )?;
             }
 
-            // Add foreign key constraints and CHECK constraints to the btree table
+            btree.replace_column_foreign_keys(
+                &new_column_name,
+                &constraints,
+                resolver.catalog.dialect.supports_namespaces(),
+            )?;
+
             for constraint in &constraints {
-                match &constraint.constraint {
-                    ast::ColumnConstraint::ForeignKey { .. } => {
-                        add_column_foreign_key(
-                            &mut btree,
-                            &new_column_name,
-                            constraint,
-                            resolver.catalog.dialect.supports_namespaces(),
-                        )?;
-                    }
-                    ast::ColumnConstraint::Check { expr, source } => {
-                        btree.check_constraints.push(CheckConstraint::new(
-                            constraint.name.as_ref(),
-                            expr,
-                            source.as_deref(),
-                            Some(&new_column_name),
-                        ));
-                    }
-                    _ => {
-                        // Other constraints (PRIMARY KEY, NOT NULL, etc.) are handled elsewhere
-                    }
+                if let ast::ColumnConstraint::Check { expr, source } = &constraint.constraint {
+                    btree.check_constraints.push(CheckConstraint::new(
+                        constraint.name.as_ref(),
+                        expr,
+                        source.as_deref(),
+                        Some(&new_column_name),
+                    ));
                 }
             }
             let new_column = btree
@@ -1116,8 +1126,11 @@ pub fn translate_alter_table(
             // Propagate domain CHECK and NOT NULL constraints to the newly
             // added column. Without this, columns typed with a domain would
             // silently skip domain-level enforcement after ALTER TABLE.
+            // The other columns already have the constraints of their
+            // domains.
+            let new_column_index = btree.columns().len() - 1;
             resolver.with_schema(database_id, |schema| {
-                btree.propagate_domain_constraints(schema)
+                btree.propagate_domain_constraints_of_column(schema, new_column_index)
             })?;
             // Refresh local `column` from btree so that domain NOT NULL is
             // visible to the empty-table check below.
@@ -1299,11 +1312,12 @@ pub fn translate_alter_table(
                     )));
                 }
                 if trigger_entry.namespace.database_id == crate::TEMP_DB_ID {
-                    let temp_trigger_targets_renamed_table = normalize_ident(
-                        resolver.schema().ident_rules(),
-                        &trigger_entry.trigger.table_name,
-                    ) == normalized_old_name
-                        && match trigger_entry.trigger.target_database_id {
+                    let temp_trigger_targets_renamed_table =
+                        crate::schema::ident::same(
+                            resolver.schema().ident_rules(),
+                            &trigger_entry.trigger.table_name,
+                            &normalized_old_name,
+                        ) && match trigger_entry.trigger.target_database_id {
                             Some(target_db) => target_db == database_id,
                             None => resolver.with_schema(crate::TEMP_DB_ID, |schema| {
                                 schema
@@ -1434,10 +1448,7 @@ pub fn translate_alter_table(
             };
 
             // Built here so a name an index method cannot use fails before anything is written
-            let old_column_name = btree.columns()[column_index]
-                .name
-                .as_deref()
-                .expect("column being ALTERed should be named");
+            let old_column_name = btree.columns()[column_index].name.as_str();
             let mut renamed_index_methods = Vec::new();
             for index in &table_indexes {
                 let Some(index_method) = &index.index_method else {
@@ -1514,8 +1525,12 @@ pub fn translate_alter_table(
                             btree.is_strict,
                             &resolver.catalog,
                         )?;
-                        let replacement_column =
-                            btree.column_for_alter(column_index, &definition, resolver.schema())?;
+                        let replacement_column = btree.column_for_alter(
+                            column_index,
+                            &definition,
+                            resolver.schema(),
+                            &*connection.dialect(),
+                        )?;
                         let old_column = &btree.columns()[column_index];
                         // Switching between a rowid alias and a key with an automatic
                         // index would need that index created or dropped.
@@ -1610,28 +1625,19 @@ pub fn translate_alter_table(
 
             let altered_table = if let Some(replacement_column) = &replacement_column {
                 let mut table = btree.clone();
-                if let (Some(old_name), Some(new_name)) = (
-                    btree.columns()[column_index].name.as_deref(),
-                    replacement_column.name.as_deref(),
-                ) {
-                    table.rename_column_in_keys(old_name, new_name);
-                }
+                table.rename_column_in_keys(
+                    &btree.columns()[column_index].name,
+                    &replacement_column.name,
+                );
                 table.columns_mut()[column_index] = replacement_column.clone();
-                // An inline REFERENCES in the new definition is a new FOREIGN KEY
-                // of the table, so the key checks below see it.
-                for constraint in &definition.constraints {
-                    if matches!(
-                        constraint.constraint,
-                        ast::ColumnConstraint::ForeignKey { .. }
-                    ) {
-                        add_column_foreign_key(
-                            &mut table,
-                            col_name,
-                            constraint,
-                            resolver.catalog.dialect.supports_namespaces(),
-                        )?;
-                    }
-                }
+                // The REFERENCES clauses of the new definition replace those
+                // of the old one, so `is_key_column` below sees the keys that
+                // the stored SQL has.
+                table.replace_column_foreign_keys(
+                    col_name,
+                    &definition.constraints,
+                    resolver.catalog.dialect.supports_namespaces(),
+                )?;
                 let column = &table.columns()[column_index];
                 let ty = column_type(column, table.is_strict, resolver.schema());
                 key_collation(column.text_collation(), &ty, resolver.schema())?;
@@ -2296,7 +2302,7 @@ fn column_checks(
                     c.name.as_ref(),
                     expr,
                     source.as_deref(),
-                    column.name.as_deref(),
+                    Some(column.name.as_str()),
                 ))
             } else {
                 None
@@ -2427,7 +2433,7 @@ fn emit_check_of_row(
             op: Operation::default_scan_for(&joined_table),
             unmatched_right_rows_plan: None,
             table: joined_table,
-            identifier: table.name.key(),
+            identifier: table.name.compact_key(),
             has_alias: false,
             internal_id: program.table_reference_counter.next(),
             join_info: None,
@@ -2438,12 +2444,12 @@ fn emit_check_of_row(
             indexed: None,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
         }],
         vec![],
     );
     let mut check_resolver = resolver.fork();
     let skip_row_label = program.allocate_label();
-    let check_halt_on_error = program.constraint_halt_on_error(ast::ResolveType::Abort);
     emit_check_constraints(
         program,
         checks,
@@ -2457,7 +2463,6 @@ fn emit_check_of_row(
             .map(|(idx, col)| (col, columns.to_column_reg(idx))),
         connection,
         ast::ResolveType::Abort,
-        check_halt_on_error,
         skip_row_label,
         &table_references,
     )
@@ -2544,7 +2549,7 @@ fn translate_alter_owner(
 /// The namespace and kind of the relation `qualified_name` names: a table,
 /// view, materialized view, sequence or index, whichever exists. None when
 /// none does.
-pub(crate) fn owned_relation(
+pub(super) fn owned_relation(
     resolver: &Resolver,
     qualified_name: &ast::QualifiedName,
     normalized_name: &str,
@@ -2564,49 +2569,6 @@ pub(crate) fn owned_relation(
             schema.relation_kind(namespace.id, normalized_name)
         })
         .map(|kind| (namespace, kind))
-}
-
-/// Adds the FOREIGN KEY of an inline `REFERENCES` clause on column
-/// `column_name` to `table`. `constraint` must be a
-/// [ast::ColumnConstraint::ForeignKey].
-///
-/// The key comes after the keys of the other columns and before the
-/// `FOREIGN KEY` table constraints, where it is when the schema is read from
-/// the stored SQL again: ADD COLUMN puts the new column before the table
-/// constraints, as SQLite does.
-fn add_column_foreign_key(
-    table: &mut BTreeTable,
-    column_name: &str,
-    constraint: &ast::NamedColumnConstraint,
-    supports_namespaces: bool,
-) -> Result<()> {
-    let decl_order = table
-        .foreign_keys
-        .iter()
-        .filter(|fk| fk.placement == ConstraintPlacement::Column)
-        .map(|fk| fk.decl_order)
-        .max()
-        .map_or(0, |order| order + 1);
-
-    for fk in &mut table.foreign_keys {
-        if fk.decl_order >= decl_order {
-            let mut later = ForeignKey::clone(fk);
-            later.decl_order += 1;
-            *fk = Arc::new(later);
-        }
-    }
-
-    let fk = ForeignKey::from_column_constraint(
-        column_name,
-        constraint,
-        decl_order,
-        supports_namespaces,
-        table.name.rules(),
-        // ALTER TABLE does not check the referenced table and columns.
-        ForeignKeyColumnCountCheck::WhenParsed,
-    )?;
-    table.foreign_keys.push(Arc::new(fk));
-    Ok(())
 }
 
 /// The declaration order of the foreign key that ALTER TABLE ADD CONSTRAINT
@@ -2679,10 +2641,7 @@ fn reject_change_of_indexed_column_order(
     syms: &SymbolTable,
     dialect: &dyn Dialect,
 ) -> Result<()> {
-    let column_name = original_table.columns()[column_index]
-        .name
-        .as_deref()
-        .expect("ALTER COLUMN target must be named");
+    let column_name = original_table.columns()[column_index].name.as_str();
     let new_column = &rewritten_table.columns()[column_index];
     for index in indexes {
         for (pos, index_column) in index.columns.iter().enumerate() {
@@ -2741,14 +2700,8 @@ fn indexes_affected_by_column_rewrite(
     let mut affected_columns = original_table.columns_affected_by_update([column_index])?;
     affected_columns.union_with(&rewritten_table.columns_affected_by_update([column_index])?)?;
     let affected_names = affected_column_names(original_table, rewritten_table, &affected_columns);
-    let old_column_name = original_table.columns()[column_index]
-        .name
-        .as_deref()
-        .expect("ALTER COLUMN target must be named");
-    let new_column_name = rewritten_table.columns()[column_index]
-        .name
-        .as_deref()
-        .expect("ALTER COLUMN replacement must be named");
+    let old_column_name = original_table.columns()[column_index].name.as_str();
+    let new_column_name = rewritten_table.columns()[column_index].name.as_str();
 
     Ok(indexes
         .iter()
@@ -2775,9 +2728,7 @@ fn affected_column_names(
     for table in [original_table, rewritten_table] {
         for (idx, column) in table.columns().iter().enumerate() {
             if affected_columns.get(idx) {
-                if let Some(name) = &column.name {
-                    names.insert(normalize_ident(original_table.name.rules(), name));
-                }
+                names.insert(normalize_ident(original_table.name.rules(), &column.name));
             }
         }
     }
@@ -2849,9 +2800,7 @@ fn rewrite_index_for_column_rewrite(
 
         if column.pos_in_table != EXPR_INDEX_SENTINEL {
             let table_column = &rewritten_table.columns()[column.pos_in_table];
-            if let Some(name) = &table_column.name {
-                column.name = normalize_ident(rewritten_table.name.rules(), name);
-            }
+            column.name = normalize_ident(rewritten_table.name.rules(), &table_column.name);
             column.default.clone_from(&table_column.default);
             column.expr = table_column
                 .generated_expr()
@@ -3061,7 +3010,7 @@ fn emit_rewrite_table_rows(
         if database_uses_mvcc(connection, database_id) {
             program.emit_insn(Insn::Delete {
                 cursor_id,
-                table_name: table_name.clone(),
+                table_name: table_name.as_str().into(),
                 is_part_of_update: true,
             });
         }
@@ -3071,7 +3020,7 @@ fn emit_rewrite_table_rows(
             key_reg: rowid,
             record_reg: record,
             flag: crate::vdbe::insn::InsertFlags(0),
-            table_name: table_name.clone(),
+            table_name: table_name.as_str().into(),
         });
         Ok(())
     })
@@ -3149,7 +3098,7 @@ fn emit_strict_column_conversion(
     Ok(())
 }
 
-fn non_virtual_affinity_str(table: &BTreeTable) -> String {
+fn non_virtual_affinity_str(table: &BTreeTable) -> CompactString {
     table
         .columns()
         .iter()
@@ -3402,8 +3351,11 @@ fn rewrite_trigger_sql_for_column_rename(
             ast::TriggerEvent::UpdateOf(mut cols) => {
                 // Rewrite column names in UPDATE OF list
                 for col in &mut cols {
-                    let col_norm = normalize_ident(resolver.schema().ident_rules(), col.as_str());
-                    if col_norm == old_col_norm {
+                    if crate::schema::ident::same(
+                        resolver.schema().ident_rules(),
+                        col.as_str(),
+                        &old_col_norm,
+                    ) {
                         *col = ast::Name::from_string(new_col_norm.clone());
                     }
                 }
@@ -3428,20 +3380,12 @@ fn rewrite_trigger_sql_for_column_rename(
                     if let ast::Expr::Qualified(ns, col) | ast::Expr::DoublyQualified(_, ns, col) =
                         ex
                     {
-                        let ns_norm = normalize_ident(resolver.schema().ident_rules(), ns.as_str());
-                        let col_norm =
-                            normalize_ident(resolver.schema().ident_rules(), col.as_str());
-                        if (crate::schema::ident::same(
-                            resolver.schema().ident_rules(),
-                            &ns_norm,
-                            "new",
-                        ) || crate::schema::ident::same(
-                            resolver.schema().ident_rules(),
-                            ns_norm,
-                            "old",
-                        )) && col_norm == *old_col_norm
+                        let rules = resolver.schema().ident_rules();
+                        if (crate::schema::ident::same(rules, ns.as_str(), "new")
+                            || crate::schema::ident::same(rules, ns.as_str(), "old"))
+                            && crate::schema::ident::same(rules, col.as_str(), &old_col_norm)
                             && is_renaming_trigger_table
-                            && trigger_table.get_column(&col_norm).is_some()
+                            && trigger_table.get_column(col.as_str()).is_some()
                         {
                             *col = ast::Name::from_string(&*new_col_norm);
                         }
@@ -3461,9 +3405,11 @@ fn rewrite_trigger_sql_for_column_rename(
             &mut when_expr.clone(),
             &mut |ex: &mut ast::Expr| -> Result<WalkControl> {
                 if let ast::Expr::Id(ref name) | ast::Expr::Name(ref name) = ex {
-                    if normalize_ident(resolver.schema().ident_rules(), name.as_str())
-                        == *old_col_norm
-                    {
+                    if crate::schema::ident::same(
+                        resolver.schema().ident_rules(),
+                        name.as_str(),
+                        &old_col_norm,
+                    ) {
                         has_bare_old_col = true;
                     }
                 }
@@ -3647,7 +3593,13 @@ impl TargetQualifiers {
                             )
                         })?
                         .iter()
-                        .any(|column| column == old_col_norm);
+                        .any(|column| {
+                            crate::schema::ident::same(
+                                resolver.schema().ident_rules(),
+                                column,
+                                old_col_norm,
+                            )
+                        });
                 }
             }
         }
@@ -3666,27 +3618,27 @@ fn trigger_from_table_has_column(
     table_name: &ast::QualifiedName,
     col_norm: &str,
 ) -> bool {
-    let table_name_norm =
-        normalize_ident(resolver.schema().ident_rules(), table_name.name.as_str());
     let Some(namespace) = trigger_table_namespace(
         resolver,
         trigger_database_id,
-        &table_name_norm,
+        table_name.name.as_str(),
         table_name.namespace.as_ref().map(|db| db.as_str()),
     ) else {
         return false;
     };
     resolver.with_schema(namespace.database_id, |schema| {
-        if let Some(table) = schema.get_table(namespace.id, &table_name_norm) {
+        if let Some(table) = schema.get_table(namespace.id, table_name.name.as_str()) {
             return table.get_column_by_name(col_norm).is_some();
         }
         schema
-            .get_view(namespace.id, &table_name_norm)
+            .get_view(namespace.id, table_name.name.as_str())
             .is_some_and(|view| {
                 view.columns.iter().any(|column| {
-                    column.name.as_deref().is_some_and(|name| {
-                        crate::schema::ident::same(resolver.schema().ident_rules(), name, col_norm)
-                    })
+                    crate::schema::ident::same(
+                        resolver.schema().ident_rules(),
+                        &column.name,
+                        col_norm,
+                    )
                 })
             })
     })
@@ -3734,9 +3686,11 @@ impl TriggerColumnRename<'_> {
         if self.is_renaming_trigger_table {
             if let ast::TriggerEvent::UpdateOf(cols) = &mut event {
                 for col in cols {
-                    if normalize_ident(self.resolver.schema().ident_rules(), col.as_str())
-                        == *old_col_norm
-                    {
+                    if crate::schema::ident::same(
+                        self.resolver.schema().ident_rules(),
+                        col.as_str(),
+                        old_col_norm,
+                    ) {
                         return Err(no_such_column_error(old_col_norm));
                     }
                 }
@@ -3772,9 +3726,11 @@ impl TriggerColumnRename<'_> {
                 where_clause,
                 ..
             } => {
-                let update_table_name_norm =
-                    normalize_ident(self.resolver.schema().ident_rules(), tbl_name.as_str());
-                let is_renaming_update_table = update_table_name_norm == *target_table_name;
+                let is_renaming_update_table = crate::schema::ident::same(
+                    self.resolver.schema().ident_rules(),
+                    tbl_name.as_str(),
+                    target_table_name,
+                );
                 let from_target_qualifiers =
                     TargetQualifiers::default().with_from_tables(from_clause_tables(from), self)?;
 
@@ -3800,7 +3756,7 @@ impl TriggerColumnRename<'_> {
                     self.expr(
                         &mut set.expr,
                         ColumnRenameExprTraversal::Normal,
-                        Some(&update_table_name_norm),
+                        Some(tbl_name.as_str()),
                         &from_target_qualifiers,
                     )?;
                 }
@@ -3809,7 +3765,7 @@ impl TriggerColumnRename<'_> {
                     self.expr(
                         where_expr,
                         ColumnRenameExprTraversal::Normal,
-                        Some(&update_table_name_norm),
+                        Some(tbl_name.as_str()),
                         &from_target_qualifiers,
                     )?;
                 }
@@ -3855,13 +3811,11 @@ impl TriggerColumnRename<'_> {
                 tbl_name,
                 where_clause,
             } => {
-                let delete_table_name_norm =
-                    normalize_ident(self.resolver.schema().ident_rules(), tbl_name.as_str());
                 if let Some(where_expr) = where_clause {
                     self.expr(
                         where_expr,
                         ColumnRenameExprTraversal::Normal,
-                        Some(&delete_table_name_norm),
+                        Some(tbl_name.as_str()),
                         &TargetQualifiers::default(),
                     )?;
                 }
@@ -3877,16 +3831,18 @@ impl TriggerColumnRename<'_> {
     fn upsert(&self, upsert: &mut ast::Upsert, insert_table_name: &str) -> Result<()> {
         let mode = self.mode;
         let old_col_norm = self.old_col_norm;
-        let insert_table_name_norm =
-            normalize_ident(self.resolver.schema().ident_rules(), insert_table_name);
-        let insert_targets_renamed_table = insert_table_name_norm == *self.target_table_name;
+        let insert_targets_renamed_table = crate::schema::ident::same(
+            self.resolver.schema().ident_rules(),
+            insert_table_name,
+            self.target_table_name,
+        );
 
         if let Some(index) = &mut upsert.index {
             for target in &mut index.targets {
                 self.expr(
                     &mut target.expr,
                     ColumnRenameExprTraversal::Normal,
-                    Some(&insert_table_name_norm),
+                    Some(insert_table_name),
                     &TargetQualifiers::default(),
                 )?;
                 if insert_targets_renamed_table {
@@ -3904,7 +3860,7 @@ impl TriggerColumnRename<'_> {
                 self.expr(
                     where_clause,
                     ColumnRenameExprTraversal::Normal,
-                    Some(&insert_table_name_norm),
+                    Some(insert_table_name),
                     &TargetQualifiers::default(),
                 )?;
                 if insert_targets_renamed_table {
@@ -3940,7 +3896,7 @@ impl TriggerColumnRename<'_> {
                 self.expr(
                     &mut set.expr,
                     ColumnRenameExprTraversal::Normal,
-                    Some(&insert_table_name_norm),
+                    Some(insert_table_name),
                     &TargetQualifiers::default(),
                 )?;
                 if insert_targets_renamed_table {
@@ -3958,7 +3914,7 @@ impl TriggerColumnRename<'_> {
                 self.expr(
                     expr,
                     ColumnRenameExprTraversal::Normal,
-                    Some(&insert_table_name_norm),
+                    Some(insert_table_name),
                     &TargetQualifiers::default(),
                 )?;
                 if insert_targets_renamed_table {
@@ -4336,10 +4292,10 @@ impl TriggerColumnRename<'_> {
                     ast::Expr::DoublyQualified(db, ns, col) => (Some(&*db), &*ns, col),
                     _ => unreachable!("outer match arm only admits (Doubly)Qualified"),
                 };
-                let ns_norm = normalize_ident(self.resolver.schema().ident_rules(), ns.as_str());
-                let col_norm = normalize_ident(self.resolver.schema().ident_rules(), col.as_str());
+                let rules = self.resolver.schema().ident_rules();
+                let ns_norm = normalize_ident(rules, ns.as_str());
 
-                if col_norm != *old_col_norm {
+                if !crate::schema::ident::same(rules, col.as_str(), old_col_norm) {
                     return Ok(());
                 }
 
@@ -4360,14 +4316,11 @@ impl TriggerColumnRename<'_> {
                 // double-rewrite if the context table and the trigger
                 // table shared a name, because two branches both issued
                 // a rewrite on the same `col` node.
-                if crate::schema::ident::same(self.resolver.schema().ident_rules(), &ns_norm, "new")
-                    || crate::schema::ident::same(
-                        self.resolver.schema().ident_rules(),
-                        &ns_norm,
-                        "old",
-                    )
+                if crate::schema::ident::same(rules, &ns_norm, "new")
+                    || crate::schema::ident::same(rules, &ns_norm, "old")
                 {
-                    if is_renaming_trigger_table && trigger_table.get_column(&col_norm).is_some() {
+                    if is_renaming_trigger_table && trigger_table.get_column(col.as_str()).is_some()
+                    {
                         if let Some(new_col_norm) = mode.rewritten_name() {
                             *col = ast::Name::from_string(new_col_norm);
                         } else {
@@ -4388,21 +4341,14 @@ impl TriggerColumnRename<'_> {
                         return Err(no_such_column_error(&error_column_ref));
                     }
                 } else if is_renaming_trigger_table
-                    && crate::schema::ident::same(
-                        self.resolver.schema().ident_rules(),
-                        &ns_norm,
-                        trigger_table_name,
-                    )
-                    && trigger_table.get_column(&col_norm).is_some()
+                    && crate::schema::ident::same(rules, &ns_norm, trigger_table_name)
+                    && trigger_table.get_column(col.as_str()).is_some()
                 {
                     if let Some(new_col_norm) = mode.rewritten_name() {
-                        let trigger_table_name_norm = normalize_ident(
-                            self.resolver.schema().ident_rules(),
-                            trigger_table_name,
-                        );
-                        let ctx_is_different_table = context_table
-                            .as_ref()
-                            .is_some_and(|(_, ctx_name, _)| *ctx_name != trigger_table_name_norm);
+                        let ctx_is_different_table =
+                            context_table.as_ref().is_some_and(|(_, ctx_name, _)| {
+                                !crate::schema::ident::same(rules, ctx_name, trigger_table_name)
+                            });
                         if ctx_is_different_table {
                             return Err(no_such_column_error(&error_column_ref));
                         }
@@ -4419,13 +4365,16 @@ impl TriggerColumnRename<'_> {
                 }
             }
             ast::Expr::Id(col) => {
-                let col_norm = normalize_ident(self.resolver.schema().ident_rules(), col.as_str());
-                if col_norm != *old_col_norm {
+                if !crate::schema::ident::same(
+                    self.resolver.schema().ident_rules(),
+                    col.as_str(),
+                    old_col_norm,
+                ) {
                     return Ok(());
                 }
 
                 if let Some((ctx_table, _, is_renaming_ctx)) = context_table {
-                    if ctx_table.get_column(&col_norm).is_some() {
+                    if ctx_table.get_column(col.as_str()).is_some() {
                         if is_renaming_ctx {
                             if let Some(new_col_norm) = mode.rewritten_name() {
                                 *e = ast::Expr::Id(ast::Name::from_string(new_col_norm));
@@ -4449,7 +4398,7 @@ impl TriggerColumnRename<'_> {
                 // pre-rename column name.
                 if !from_target_qualifiers.unqualified_column_is_from_other_table
                     && ((is_renaming_trigger_table
-                        && trigger_table.get_column(&col_norm).is_some())
+                        && trigger_table.get_column(col.as_str()).is_some())
                         || !from_target_qualifiers.names.is_empty())
                 {
                     if let Some(new_col_norm) = mode.rewritten_name() {
@@ -4505,18 +4454,19 @@ fn validate_trigger_columns_after_drop(
     trigger_database_id: usize,
     altered_database_id: usize,
 ) -> Result<Option<String>> {
-    let trigger_table_norm = normalize_ident(resolver.schema().ident_rules(), &trigger.table_name);
-    let allow_bare_owning_columns =
-        trigger_database_id == altered_database_id && trigger_table_norm == *altered_table_norm;
+    let allow_bare_owning_columns = trigger_database_id == altered_database_id
+        && crate::schema::ident::same(
+            resolver.schema().ident_rules(),
+            &trigger.table_name,
+            altered_table_norm,
+        );
 
     // Determine the trigger's owning table columns (post-drop if it's the altered table)
-    let owning_table_columns: Option<Vec<String>> = if trigger_database_id == altered_database_id
-        && trigger_table_norm == *altered_table_norm
-    {
+    let owning_table_columns: Option<Vec<String>> = if allow_bare_owning_columns {
         Some(referenceable_column_names(post_drop_table))
     } else {
         resolver.with_schema(trigger_database_id, |s| {
-            s.get_table(NamespaceId::ROOT, &trigger_table_norm)
+            s.get_table(NamespaceId::ROOT, &trigger.table_name)
                 .and_then(|t| t.btree().map(|bt| referenceable_column_names(&bt)))
         })
     };
@@ -4548,9 +4498,7 @@ fn validate_trigger_columns_after_drop(
                 where_clause,
                 ..
             } => {
-                let cmd_table_norm =
-                    normalize_ident(resolver.schema().ident_rules(), tbl_name.as_str());
-                let cmd_table_cols = check.table_columns(&cmd_table_norm, None);
+                let cmd_table_cols = check.table_columns(tbl_name.as_str(), None);
                 let mut visible_columns = cmd_table_cols.clone().unwrap_or_default();
                 if let Some(from_clause) = from {
                     if let Some(bad) = check.joined_tables(from_clause, &visible_columns)? {
@@ -4589,9 +4537,7 @@ fn validate_trigger_columns_after_drop(
                 where_clause,
                 ..
             } => {
-                let cmd_table_norm =
-                    normalize_ident(resolver.schema().ident_rules(), tbl_name.as_str());
-                let cmd_table_cols = check.table_columns(&cmd_table_norm, None);
+                let cmd_table_cols = check.table_columns(tbl_name.as_str(), None);
                 if let Some(ref where_expr) = where_clause {
                     if let Some(bad) =
                         check.expr(where_expr, cmd_table_cols.as_deref().unwrap_or(&[]))?
@@ -4699,7 +4645,6 @@ fn table_reference_exists_after_rename(
     trigger_database_id: usize,
     altered_database_id: usize,
 ) -> bool {
-    let table_name_norm = normalize_ident(resolver.schema().ident_rules(), table_name);
     let lookup_namespace = if let Some(db_name) = explicit_db_name {
         resolver
             .resolve_namespace(&ast::QualifiedName::fullname(
@@ -4709,9 +4654,9 @@ fn table_reference_exists_after_rename(
             .ok()
     } else if trigger_database_id == crate::TEMP_DB_ID {
         if resolver.with_schema(crate::TEMP_DB_ID, |s| {
-            s.get_table(NamespaceId::ROOT, &table_name_norm).is_some()
-                || s.get_view(NamespaceId::ROOT, &table_name_norm).is_some()
-                || s.get_materialized_view(NamespaceId::ROOT, &table_name_norm)
+            s.get_table(NamespaceId::ROOT, table_name).is_some()
+                || s.get_view(NamespaceId::ROOT, table_name).is_some()
+                || s.get_materialized_view(NamespaceId::ROOT, table_name)
                     .is_some()
         }) {
             Some(NamespaceRef::root_of(crate::TEMP_DB_ID))
@@ -4726,15 +4671,20 @@ fn table_reference_exists_after_rename(
         return false;
     };
 
-    if lookup_namespace.database_id == altered_database_id && table_name_norm == *altered_table_norm
+    if lookup_namespace.database_id == altered_database_id
+        && crate::schema::ident::same(
+            resolver.schema().ident_rules(),
+            table_name,
+            altered_table_norm,
+        )
     {
         return true;
     }
 
     resolver.with_schema(lookup_namespace.database_id, |s| {
-        s.get_table(lookup_namespace.id, &table_name_norm).is_some()
-            || s.get_view(lookup_namespace.id, &table_name_norm).is_some()
-            || s.get_materialized_view(lookup_namespace.id, &table_name_norm)
+        s.get_table(lookup_namespace.id, table_name).is_some()
+            || s.get_view(lookup_namespace.id, table_name).is_some()
+            || s.get_materialized_view(lookup_namespace.id, table_name)
                 .is_some()
     })
 }
@@ -5016,10 +4966,7 @@ impl DropColumnCheck<'_> {
     ) -> Vec<String> {
         let columns = self
             .table_columns(
-                &normalize_ident(
-                    self.resolver.schema().ident_rules(),
-                    qualified_name.name.as_str(),
-                ),
+                qualified_name.name.as_str(),
                 qualified_name.namespace.as_ref().map(|name| name.as_str()),
             )
             .unwrap_or_default();
@@ -5038,14 +4985,11 @@ impl DropColumnCheck<'_> {
             if let Some(db_name) = &qualified_name.namespace {
                 let database =
                     normalize_ident(self.resolver.schema().ident_rules(), db_name.as_str());
-                let table = normalize_ident(
-                    self.resolver.schema().ident_rules(),
-                    qualified_name.name.as_str(),
-                );
+                // Without an alias, the qualifier is the name of the table.
                 visible.extend(
                     columns
                         .iter()
-                        .map(|column| format!("{database}.{table}.{column}")),
+                        .map(|column| format!("{database}.{qualifier}.{column}")),
                 );
             }
         }
@@ -5139,7 +5083,7 @@ impl DropColumnCheck<'_> {
     /// altered table.
     fn table_columns(
         &self,
-        table_name_norm: &str,
+        table_name: &str,
         explicit_db_name: Option<&str>,
     ) -> Option<Vec<String>> {
         let DropColumnCheck {
@@ -5150,20 +5094,20 @@ impl DropColumnCheck<'_> {
             altered_database_id,
             ..
         } = *self;
-        let lookup_namespace = trigger_table_namespace(
-            resolver,
-            trigger_database_id,
-            table_name_norm,
-            explicit_db_name,
-        )?;
+        let lookup_namespace =
+            trigger_table_namespace(resolver, trigger_database_id, table_name, explicit_db_name)?;
 
         if lookup_namespace.database_id == altered_database_id
-            && table_name_norm == altered_table_norm
+            && crate::schema::ident::same(
+                resolver.schema().ident_rules(),
+                table_name,
+                altered_table_norm,
+            )
         {
             Some(referenceable_column_names(post_drop_table))
         } else {
             resolver.with_schema(lookup_namespace.database_id, |s| {
-                s.get_table(lookup_namespace.id, table_name_norm)
+                s.get_table(lookup_namespace.id, table_name)
                     .and_then(|t| t.btree().map(|bt| referenceable_column_names(&bt)))
             })
         }
@@ -5204,19 +5148,19 @@ fn collect_one_select_output_columns(
 fn trigger_table_namespace(
     resolver: &Resolver,
     trigger_database_id: usize,
-    table_name_norm: &str,
+    table_name: &str,
     explicit_db_name: Option<&str>,
 ) -> Option<NamespaceRef> {
     if let Some(db_name) = explicit_db_name {
         resolver
             .resolve_namespace(&ast::QualifiedName::fullname(
                 ast::Name::exact(db_name.to_string()),
-                ast::Name::exact(table_name_norm.to_string()),
+                ast::Name::exact(table_name.to_string()),
             ))
             .ok()
     } else if trigger_database_id == crate::TEMP_DB_ID {
         if resolver.with_schema(crate::TEMP_DB_ID, |s| {
-            s.get_table(NamespaceId::ROOT, table_name_norm).is_some()
+            s.get_table(NamespaceId::ROOT, table_name).is_some()
         }) {
             Some(NamespaceRef::root_of(crate::TEMP_DB_ID))
         } else {
@@ -5233,11 +5177,7 @@ fn referenceable_column_names(table: &BTreeTable) -> Vec<String> {
     let mut names: Vec<String> = table
         .columns()
         .iter()
-        .filter_map(|c| {
-            c.name
-                .as_deref()
-                .map(|name| normalize_ident(table.name.rules(), name))
-        })
+        .map(|c| normalize_ident(table.name.rules(), &c.name))
         .collect();
     if table.has_rowid {
         for rowid_name in ROWID_STRS {

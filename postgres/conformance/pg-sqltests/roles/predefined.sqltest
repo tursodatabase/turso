@@ -1,0 +1,344 @@
+# PostgreSQL's predefined roles, such as pg_read_all_data, through the
+# PostgreSQL frontend. PostgreSQL roles belong to the whole server, not to
+# one database, so every test uses its own role names.
+
+@database :memory:
+
+test pg-roles-lists-the-predefined-roles {
+    SELECT rolname, rolsuper::int, rolinherit::int, rolcanlogin::int, rolbypassrls::int
+    FROM pg_roles WHERE oid < 16384 AND rolname <> 'postgres' ORDER BY oid;
+}
+expect {
+    pg_monitor|0|1|0|0
+    pg_read_all_settings|0|1|0|0
+    pg_read_all_stats|0|1|0|0
+    pg_stat_scan_tables|0|1|0|0
+    pg_signal_backend|0|1|0|0
+    pg_checkpoint|0|1|0|0
+    pg_use_reserved_connections|0|1|0|0
+    pg_read_server_files|0|1|0|0
+    pg_write_server_files|0|1|0|0
+    pg_execute_server_program|0|1|0|0
+    pg_database_owner|0|1|0|0
+    pg_read_all_data|0|1|0|0
+    pg_write_all_data|0|1|0|0
+    pg_create_subscription|0|1|0|0
+    pg_maintain|0|1|0|0
+    pg_signal_autovacuum_worker|0|1|0|0
+}
+
+test grant-role-membership {
+    GRANT pg_read_all_data TO CURRENT_USER;
+}
+expect {
+}
+
+test grant-of-pg-read-all-data-shows-the-membership {
+    CREATE ROLE pr_shown_member;
+    GRANT pg_read_all_data TO pr_shown_member;
+    SELECT r.rolname, r.oid
+    FROM pg_auth_members a
+    JOIN pg_roles r ON r.oid = a.roleid
+    JOIN pg_roles m ON m.oid = a.member
+    WHERE m.rolname = 'pr_shown_member';
+}
+expect {
+    pg_read_all_data|6181
+}
+
+# pg_read_all_data
+
+test pg-read-all-data-gives-select-on-every-table {
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    INSERT INTO t VALUES (1, 'a');
+    CREATE ROLE pr_reader;
+    GRANT pg_read_all_data TO pr_reader;
+    SET ROLE pr_reader;
+    SELECT * FROM t;
+}
+expect {
+    1|a
+}
+
+test pg-read-all-data-gives-usage-on-every-schema {
+    CREATE SCHEMA pr_hidden;
+    CREATE TABLE pr_hidden.t (id int);
+    INSERT INTO pr_hidden.t VALUES (1);
+    CREATE ROLE pr_schema_reader;
+    GRANT pg_read_all_data TO pr_schema_reader;
+    SET ROLE pr_schema_reader;
+    SELECT id, has_schema_privilege('pr_hidden', 'USAGE'),
+        has_schema_privilege('pr_hidden', 'CREATE')
+    FROM pr_hidden.t;
+}
+expect {
+    1|t|f
+}
+
+test pg-read-all-data-does-not-give-insert {
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    CREATE ROLE pr_reader_insert;
+    GRANT pg_read_all_data TO pr_reader_insert;
+    SET ROLE pr_reader_insert;
+    INSERT INTO t VALUES (1, 'a');
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test pg-read-all-data-through-a-group-gives-select {
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    INSERT INTO t VALUES (1, 'a');
+    CREATE ROLE pr_group;
+    CREATE ROLE pr_group_member;
+    GRANT pg_read_all_data TO pr_group;
+    GRANT pr_group TO pr_group_member;
+    SET ROLE pr_group_member;
+    SELECT s FROM t;
+}
+expect {
+    a
+}
+
+test pg-read-all-data-of-a-noinherit-role-does-not-give-select {
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    CREATE ROLE pr_noinherit NOINHERIT;
+    GRANT pg_read_all_data TO pr_noinherit;
+    SET ROLE pr_noinherit;
+    SELECT s FROM t;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test revoke-of-pg-read-all-data-takes-select-away {
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    CREATE ROLE pr_revoked;
+    GRANT pg_read_all_data TO pr_revoked;
+    REVOKE pg_read_all_data FROM pr_revoked;
+    SET ROLE pr_revoked;
+    SELECT s FROM t;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test pg-read-all-data-does-not-bypass-row-level-security {
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    INSERT INTO t VALUES (1, 'a'), (2, 'b');
+    ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY t_first ON t FOR SELECT USING (id = 1);
+    CREATE ROLE pr_rls_reader;
+    GRANT pg_read_all_data TO pr_rls_reader;
+    SET ROLE pr_rls_reader;
+    SELECT s FROM t;
+}
+expect {
+    a
+}
+
+test pg-read-all-data-gives-select-on-a-sequence {
+    CREATE SEQUENCE pr_seq;
+    SELECT nextval('pr_seq');
+    CREATE ROLE pr_seq_reader;
+    GRANT pg_read_all_data TO pr_seq_reader;
+    SET ROLE pr_seq_reader;
+    SELECT last_value FROM pr_seq;
+}
+expect {
+    1
+    1
+}
+
+test policy-for-pg-read-all-data-applies-to-its-members {
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    INSERT INTO t VALUES (1, 'a'), (2, 'b');
+    ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY t_second ON t FOR SELECT TO pg_read_all_data USING (id = 2);
+    CREATE ROLE pr_policy_reader;
+    GRANT pg_read_all_data TO pr_policy_reader;
+    SET ROLE pr_policy_reader;
+    SELECT s FROM t;
+}
+expect {
+    b
+}
+
+test set-role-to-pg-read-all-data-reads-every-table {
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    INSERT INTO t VALUES (1, 'a');
+    SET ROLE pg_read_all_data;
+    SELECT current_user, s FROM t;
+}
+expect {
+    pg_read_all_data|a
+}
+
+# pg_write_all_data
+
+test pg-write-all-data-gives-insert-update-and-delete-on-every-table {
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    INSERT INTO t VALUES (1, 'a'), (2, 'b');
+    CREATE ROLE pr_writer;
+    GRANT pg_write_all_data TO pr_writer;
+    SET ROLE pr_writer;
+    INSERT INTO t VALUES (3, 'c');
+    UPDATE t SET s = 'x';
+    DELETE FROM t;
+    RESET ROLE;
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+test pg-write-all-data-does-not-give-select {
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    CREATE ROLE pr_writer_select;
+    GRANT pg_write_all_data TO pr_writer_select;
+    SET ROLE pr_writer_select;
+    SELECT s FROM t;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test pg-write-all-data-gives-usage-on-every-schema {
+    CREATE SCHEMA pr_written;
+    CREATE TABLE pr_written.t (id int);
+    CREATE ROLE pr_schema_writer;
+    GRANT pg_write_all_data TO pr_schema_writer;
+    SET ROLE pr_schema_writer;
+    INSERT INTO pr_written.t VALUES (1);
+    RESET ROLE;
+    SELECT id FROM pr_written.t;
+}
+expect {
+    1
+}
+
+test pg-write-all-data-gives-nextval-on-a-sequence {
+    CREATE SEQUENCE pr_written_seq;
+    CREATE ROLE pr_seq_writer;
+    GRANT pg_write_all_data TO pr_seq_writer;
+    SET ROLE pr_seq_writer;
+    SELECT nextval('pr_written_seq');
+}
+expect {
+    1
+}
+
+# A role that is not the owner and has a privilege on an object, but no
+# grant option, changes nothing with GRANT or REVOKE. The privileges that a
+# predefined role gives count.
+
+test grant-on-a-table-by-a-member-of-pg-read-all-data-changes-nothing {
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    CREATE ROLE pr_reader_grants;
+    CREATE ROLE pr_gets_nothing;
+    GRANT pg_read_all_data TO pr_reader_grants;
+    SET ROLE pr_reader_grants;
+    GRANT SELECT ON t TO pr_gets_nothing;
+    REVOKE SELECT ON t FROM pr_gets_nothing;
+    GRANT SELECT (id) ON t TO pr_gets_nothing;
+    RESET ROLE;
+    SELECT relacl FROM pg_class WHERE relname = 't';
+    SELECT count(*) FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attacl IS NOT NULL;
+}
+expect {
+    {postgres=arwdDxtm/postgres}
+    0
+}
+
+test grant-on-a-schema-by-a-member-of-pg-write-all-data-changes-nothing {
+    CREATE SCHEMA pr_granted_schema;
+    CREATE ROLE pr_writer_grants;
+    CREATE ROLE pr_gets_no_schema;
+    GRANT pg_write_all_data TO pr_writer_grants;
+    SET ROLE pr_writer_grants;
+    GRANT USAGE ON SCHEMA pr_granted_schema TO pr_gets_no_schema;
+    RESET ROLE;
+    SELECT has_schema_privilege('pr_gets_no_schema', 'pr_granted_schema', 'USAGE');
+    SELECT nspacl FROM pg_namespace WHERE nspname = 'pr_granted_schema';
+}
+expect {
+    f
+    {postgres=UC/postgres}
+}
+
+# Privileges on objects and ownership for a predefined role.
+
+test grant-on-a-table-to-a-predefined-role-shows-it-in-the-list {
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT SELECT ON t TO pg_monitor;
+    SELECT relacl FROM pg_class WHERE relname = 't';
+}
+expect {
+    {postgres=arwdDxtm/postgres,pg_monitor=r/postgres}
+}
+
+test alter-owner-to-a-predefined-role-shows-it-as-the-owner {
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    ALTER TABLE t OWNER TO pg_read_all_data;
+    SELECT tableowner FROM pg_tables WHERE tablename = 't';
+}
+expect {
+    pg_read_all_data
+}
+
+# The other predefined roles give access to server functions and statistics
+# that tursopg does not have.
+
+@compat-gap "syntax:grant"
+test grant-of-pg-monitor {
+    CREATE ROLE pr_monitor;
+    GRANT pg_monitor TO pr_monitor;
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {
+    GRANT of predefined role "pg_monitor" is not supported
+}
+
+@compat-gap "syntax:grant"
+test grant-of-pg-signal-backend {
+    CREATE ROLE pr_signal;
+    GRANT pg_signal_backend TO pr_signal;
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {
+    GRANT of predefined role "pg_signal_backend" is not supported
+}
+
+test revoke-of-pg-monitor-that-was-not-granted-does-nothing {
+    CREATE ROLE pr_not_monitor;
+    REVOKE pg_monitor FROM pr_not_monitor;
+    SELECT count(*) FROM pg_auth_members a JOIN pg_roles m ON m.oid = a.member
+    WHERE m.rolname = 'pr_not_monitor';
+}
+expect {
+    0
+}
+
+test grant-of-a-role-to-a-predefined-role {
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    INSERT INTO t VALUES (1, 'a');
+    CREATE ROLE pr_granted_to_reader;
+    GRANT SELECT ON t TO pr_granted_to_reader;
+    GRANT pr_granted_to_reader TO pg_write_all_data;
+    CREATE ROLE pr_writer_through;
+    GRANT pg_write_all_data TO pr_writer_through;
+    SET ROLE pr_writer_through;
+    SELECT s FROM t;
+}
+expect {
+    a
+}

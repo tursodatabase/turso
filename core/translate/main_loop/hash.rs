@@ -2,25 +2,26 @@ use super::*;
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::schema::GeneratedType;
 use crate::translate::emitter::HashLabels;
-use crate::translate::expr::{comparison_affinity, emit_table_column, maybe_apply_affinity};
+use crate::translate::expr::{emit_table_column, maybe_apply_affinity, HashUse};
 use crate::translate::expr_context::ExprContext;
 use crate::translate::plan::ColumnUsedMask;
+use compact_str::CompactString;
 
 #[derive(Debug, Clone)]
 /// Payload layout metadata recorded during hash-build planning or reuse.
-pub(super) struct HashBuildPayloadInfo {
-    pub payload_columns: Vec<MaterializedColumnRef>,
-    pub key_affinities: String,
-    pub use_bloom_filter: bool,
-    pub bloom_filter_cursor_id: CursorID,
-    pub requires_build_table: bool,
+struct HashBuildPayloadInfo {
+    payload_columns: Vec<MaterializedColumnRef>,
+    key_affinities: CompactString,
+    use_bloom_filter: bool,
+    bloom_filter_cursor_id: CursorID,
+    requires_build_table: bool,
 }
 
 /// Static configuration for a fresh hash-table build.
 struct HashBuildConfig {
     payload_columns: Vec<MaterializedColumnRef>,
     payload_signature_columns: ColumnUsedMask,
-    key_affinities: String,
+    key_affinities: CompactString,
     collations: Vec<CollationSeq>,
     use_bloom_filter: bool,
     bloom_filter_cursor_id: CursorID,
@@ -33,19 +34,21 @@ struct HashBuildConfig {
 ///
 /// Planning decides whether an existing hash build can be reused and, if not,
 /// captures all configuration needed to emit a fresh build deterministically.
-pub(crate) struct HashBuildPlanner<'a, 'plan> {
+pub(super) struct HashBuildPlanner<'a, 'plan> {
     program: &'a mut ProgramBuilder,
     t_ctx: &'a mut TranslateCtx<'plan>,
     table_references: &'a TableReferences,
     non_from_clause_subqueries: &'a [NonFromClauseSubquery],
     predicates: &'a [WhereTerm],
     hash_join_op: &'a HashJoinOp,
+    /// How the hash table reads each key of `hash_join_op`.
+    key_uses: &'a [HashUse<'a>],
     hash_build_cursor_id: CursorID,
     hash_table_id: usize,
 }
 
 /// A planned hash build whose signature check has already completed.
-pub(super) struct PreparedHashBuild<'a, 'plan> {
+struct PreparedHashBuild<'a, 'plan> {
     planner: HashBuildPlanner<'a, 'plan>,
     config: HashBuildConfig,
 }
@@ -54,7 +57,7 @@ pub(super) struct PreparedHashBuild<'a, 'plan> {
 ///
 /// Reuse means the caller can immediately probe an existing compatible hash
 /// table. Build means the caller must execute the prepared build before probing.
-pub(super) enum HashBuildPlan<'a, 'plan> {
+enum HashBuildPlan<'a, 'plan> {
     Reuse(HashBuildPayloadInfo),
     Build(Box<PreparedHashBuild<'a, 'plan>>),
 }
@@ -69,6 +72,7 @@ impl<'a, 'plan> HashBuildPlanner<'a, 'plan> {
         non_from_clause_subqueries: &'a [NonFromClauseSubquery],
         predicates: &'a [WhereTerm],
         hash_join_op: &'a HashJoinOp,
+        key_uses: &'a [HashUse<'a>],
         hash_build_cursor_id: CursorID,
         hash_table_id: usize,
     ) -> Self {
@@ -79,13 +83,14 @@ impl<'a, 'plan> HashBuildPlanner<'a, 'plan> {
             non_from_clause_subqueries,
             predicates,
             hash_join_op,
+            key_uses,
             hash_build_cursor_id,
             hash_table_id,
         }
     }
 
     /// Decide whether the hash table can be reused or must be rebuilt.
-    pub(super) fn prepare(self) -> Result<HashBuildPlan<'a, 'plan>> {
+    fn prepare(self) -> Result<HashBuildPlan<'a, 'plan>> {
         let materialized_input = self
             .t_ctx
             .materialized_build_inputs
@@ -93,40 +98,16 @@ impl<'a, 'plan> HashBuildPlanner<'a, 'plan> {
         let materialized_cursor_id = materialized_input.map(|input| input.cursor_id);
         let num_keys = self.hash_join_op.join_keys.len();
 
-        let mut key_affinities = String::new();
-        for join_key in &self.hash_join_op.join_keys {
-            let build_expr = join_key.get_build_expr(self.predicates);
-            let probe_expr = join_key.get_probe_expr(self.predicates);
-            let affinity = comparison_affinity(
-                build_expr,
-                probe_expr,
-                &ExprContext::new(Some(self.table_references), &self.t_ctx.resolver),
-            );
-            key_affinities.push(affinity.aff_mask());
+        let mut key_affinities = CompactString::default();
+        for key_use in self.key_uses {
+            key_affinities.push(key_use.affinity.aff_mask());
         }
 
         let collations = self
-            .hash_join_op
-            .join_keys
+            .key_uses
             .iter()
-            .map(|join_key| {
-                let (original_lhs, original_rhs) = match join_key.build_side {
-                    BinaryExprSide::Lhs => (
-                        join_key.get_build_expr(self.predicates),
-                        join_key.get_probe_expr(self.predicates),
-                    ),
-                    BinaryExprSide::Rhs => (
-                        join_key.get_probe_expr(self.predicates),
-                        join_key.get_build_expr(self.predicates),
-                    ),
-                };
-                comparison_collation(
-                    original_lhs,
-                    original_rhs,
-                    &ExprContext::new(Some(self.table_references), &self.t_ctx.resolver),
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
+            .map(|key_use| key_use.collation.clone())
+            .collect::<Vec<_>>();
 
         let use_bloom_filter = self.hash_join_op.use_bloom_filter
             && collations.iter().all(|c| *c == CollationSeq::BINARY);
@@ -226,7 +207,7 @@ impl<'a, 'plan> HashBuildPlanner<'a, 'plan> {
 
 impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
     /// Emit the fresh hash build after planning has fixed its configuration.
-    pub(super) fn emit(self) -> Result<HashBuildPayloadInfo> {
+    fn emit(self) -> Result<HashBuildPayloadInfo> {
         let Self { planner, config } = self;
         let build_table =
             &planner.table_references.joined_tables()[planner.hash_join_op.build_table_idx];
@@ -340,12 +321,11 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
                 );
             }
         } else {
-            for (idx, join_key) in planner.hash_join_op.join_keys.iter().enumerate() {
-                let build_expr = join_key.get_build_expr(planner.predicates);
+            for (idx, key_use) in planner.key_uses.iter().enumerate() {
                 translate_expr(
                     planner.program,
                     Some(planner.table_references),
-                    build_expr,
+                    key_use.build_key,
                     build_key_start_reg + idx,
                     &planner.t_ctx.resolver,
                 )?;
@@ -598,7 +578,7 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
     }
 
     /// Ensure the build cursor exists and the hash table is ready for probing.
-    fn prepare_build(&mut self) -> Result<PreparedProbeBuild> {
+    fn prepare_build(&mut self, key_uses: &[HashUse<'_>]) -> Result<PreparedProbeBuild> {
         let build_table = &self.table_references.joined_tables()[self.hash_join_op.build_table_idx];
         let hash_table_id: usize = build_table.internal_id.into();
         let btree = build_table
@@ -615,6 +595,7 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
             self.subqueries,
             self.predicates,
             self.hash_join_op,
+            key_uses,
             hash_build_cursor_id,
             hash_table_id,
         )
@@ -651,7 +632,11 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
 
     /// Emit the probe-side cursor positioning, key loading, and `HashProbe`. Advance
     /// to the state needed to install the resulting `HashCtx`.
-    fn emit_probe(&mut self, prepared: PreparedProbeBuild) -> Result<ProbeSetupState> {
+    fn emit_probe(
+        &mut self,
+        prepared: PreparedProbeBuild,
+        key_uses: &[HashUse<'_>],
+    ) -> Result<ProbeSetupState> {
         let PreparedProbeBuild {
             build_table_cursor_id,
             payload_info,
@@ -672,12 +657,11 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
         self.program.preassign_label_to_next_insn(self.loop_start);
 
         let probe_key_start_reg = self.program.alloc_registers(num_keys);
-        for (idx, join_key) in self.hash_join_op.join_keys.iter().enumerate() {
-            let probe_expr = join_key.get_probe_expr(self.predicates);
+        for (idx, key_use) in key_uses.iter().enumerate() {
             translate_expr(
                 self.program,
                 Some(self.table_references),
-                probe_expr,
+                key_use.probe_key,
                 probe_key_start_reg + idx,
                 &self.t_ctx.resolver,
             )?;
@@ -875,8 +859,16 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
     }
 
     pub(super) fn emit(mut self) -> Result<()> {
-        let prepared = self.prepare_build()?;
-        let state = self.emit_probe(prepared)?;
+        let predicates = self.predicates;
+        let context = ExprContext::new(Some(self.table_references), &self.t_ctx.resolver);
+        let key_uses = self
+            .hash_join_op
+            .join_keys
+            .iter()
+            .map(|join_key| join_key.hash_use(predicates, &context))
+            .collect::<Result<Vec<_>>>()?;
+        let prepared = self.prepare_build(&key_uses)?;
+        let state = self.emit_probe(prepared, &key_uses)?;
         self.install_context(state)
     }
 }
@@ -891,7 +883,7 @@ pub(super) struct HashProbeCloseOutcome {
     /// Preassigned label anchored at the point semi/anti-join `label_next_outer`
     /// labels should target. Callers link their labels to it via
     /// `ProgramBuilder::link_label_to_other_label`.
-    pub semi_anti_next_anchor: Option<BranchOffset>,
+    pub(super) semi_anti_next_anchor: Option<BranchOffset>,
 }
 
 /// Close-loop path of a hash-join probe.
@@ -1177,14 +1169,14 @@ fn payload_regs(start_reg: Option<usize>, num_payload: usize) -> Range<usize> {
 }
 
 /// Grace Hash Join processing loop after the probe cursor is exhausted.
-pub(crate) struct GraceHashLoop;
+pub(super) struct GraceHashLoop;
 
 impl GraceHashLoop {
     /// Emit VDBE-driven grace hash join processing loop.
     /// Uses the shared inner body via `Goto match_found_label` and `grace_flag_reg`
     /// dispatch so that aggregates, LIMIT, ORDER BY, etc. all work naturally.
     /// At runtime, HashGraceInit is a no-op if the build side didn't spill.
-    pub fn emit<'a>(
+    pub(super) fn emit<'a>(
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx<'a>,
         hash_join_op: &HashJoinOp,

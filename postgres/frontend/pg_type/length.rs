@@ -12,7 +12,7 @@
 use super::VARHDRSZ;
 use crate::error::sqlstate_error;
 use turso_core::{Register, Result, Value};
-use turso_pg_parser::sqlstate::SQLSTATE_STRING_DATA_RIGHT_TRUNCATION;
+use turso_pg_catalog::errcodes::ERRCODE_STRING_DATA_RIGHT_TRUNCATION;
 
 /// `varchar(varchar, int4, bool)`: `value` as a varchar with the length that
 /// `typmod` holds.
@@ -67,7 +67,7 @@ fn clip<'a>(text: &'a str, maxlen: usize, is_explicit: bool, type_name: &str) ->
     let (kept, cut) = text.split_at(end);
     if !is_explicit && cut.chars().any(|character| character != ' ') {
         return Err(sqlstate_error(
-            SQLSTATE_STRING_DATA_RIGHT_TRUNCATION,
+            ERRCODE_STRING_DATA_RIGHT_TRUNCATION,
             format!("value too long for type {type_name}({maxlen})"),
             None,
         ));

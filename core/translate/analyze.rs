@@ -155,7 +155,7 @@ fn find_index_target(
     })
 }
 
-pub fn translate_analyze(
+pub(super) fn translate_analyze(
     target_opt: Option<ast::QualifiedName>,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
@@ -353,7 +353,7 @@ pub fn translate_analyze(
             });
             program.emit_insn(Insn::Delete {
                 cursor_id: stat_cursor,
-                table_name: "sqlite_stat1".to_string(),
+                table_name: "sqlite_stat1".into(),
                 is_part_of_update: false,
             });
             program.emit_insn(Insn::Next {
@@ -370,7 +370,7 @@ pub fn translate_analyze(
             });
             program.emit_insn(Insn::Delete {
                 cursor_id: stat_cursor,
-                table_name: "sqlite_stat1".to_string(),
+                table_name: "sqlite_stat1".into(),
                 is_part_of_update: false,
             });
             program.emit_insn(Insn::Next {
@@ -468,7 +468,7 @@ pub fn translate_analyze(
                 key_reg: rowid_reg,
                 record_reg,
                 flag: Default::default(),
-                table_name: "sqlite_stat1".to_string(),
+                table_name: "sqlite_stat1".into(),
             });
             program.preassign_label_to_next_insn(after_insert);
         }
@@ -685,7 +685,7 @@ fn emit_index_stats(
         key_reg: idx_rowid_reg,
         record_reg: idx_record_reg,
         flag: Default::default(),
-        table_name: "sqlite_stat1".to_string(),
+        table_name: "sqlite_stat1".into(),
     });
 
     // Label for empty index case, just skip the insert

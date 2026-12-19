@@ -16,6 +16,7 @@ use crate::{
         main_loop::{init_distinct, CloseLoop, InitLoop, LoopBodyEmitter, OpenLoop},
         optimizer::{constraints::partial_index, mark_partial_index_predicate_terms_consumed},
         order_by::EmitOrderBy,
+        plan::NameSource,
         plan::{
             BitSet, DistinctOnRegisters, Distinctness, EphemeralRowidMode, EvalAt,
             IndexMethodQuery, JoinOrderMember, NonFromClauseSubquery, Operation, QueryDestination,
@@ -39,7 +40,7 @@ use tracing::{instrument, Level};
 use turso_macros::turso_assert;
 
 #[instrument(skip_all, level = Level::DEBUG)]
-pub fn emit_program_for_select(
+pub(super) fn emit_program_for_select(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     plan: SelectPlan,
@@ -47,7 +48,7 @@ pub fn emit_program_for_select(
     emit_program_for_select_with_resolver(program, resolver.fork(), plan)
 }
 
-pub fn emit_program_for_select_with_resolver(
+pub(in crate::translate) fn emit_program_for_select_with_resolver(
     program: &mut ProgramBuilder,
     resolver: Resolver,
     mut plan: SelectPlan,
@@ -87,7 +88,7 @@ fn emit_program_for_select_with_inputs(
 /// which is not inlined, so that its values are not in this frame while the
 /// subqueries are emitted.
 #[instrument(skip_all, level = Level::DEBUG)]
-pub fn emit_query<'a>(
+pub(in crate::translate) fn emit_query<'a>(
     program: &mut ProgramBuilder,
     plan: &'a mut SelectPlan,
     t_ctx: &mut TranslateCtx<'a>,
@@ -431,7 +432,7 @@ struct MaterializationSpec {
 /// represents the minimal context needed to evaluate build-side constraints.
 /// The table stores keys and payload for a filtered read or a multi-table
 /// prefix. It can store rowids for a single unfiltered table.
-pub(crate) fn emit_materialized_build_inputs(
+pub(in crate::translate) fn emit_materialized_build_inputs(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     plan: &mut SelectPlan,
@@ -917,9 +918,9 @@ fn build_materialized_input_columns(
     payload_columns: &[MaterializedColumnRef],
 ) -> Result<crate::alloc::Vec<Column>> {
     Ok((0..num_keys)
-        .map(|i| Column::new_default_text(Some(format!("key_{i}")), "BLOB".to_string(), None))
+        .map(|i| Column::new_default_text(format!("key_{i}"), "BLOB".to_string(), None))
         .chain(payload_columns.iter().enumerate().map(|(i, payload)| {
-            let name = Some(format!("payload_{i}"));
+            let name = format!("payload_{i}");
             match payload {
                 MaterializedColumnRef::RowId { .. } => {
                     Column::new_default_integer(name, "INTEGER".to_string(), None)
@@ -1128,6 +1129,7 @@ fn build_materialized_build_input_plan(
             written_name: None,
             contains_aggregates: false,
             values_type: None,
+            name_source: NameSource::Expression,
         }],
         MaterializedBuildInputMode::KeyPayload { num_keys, .. } => {
             turso_assert!(
@@ -1143,6 +1145,7 @@ fn build_materialized_build_input_plan(
                     written_name: None,
                     contains_aggregates: false,
                     values_type: None,
+                    name_source: NameSource::Expression,
                 });
             }
             for payload in payload_columns.iter() {
@@ -1169,6 +1172,7 @@ fn build_materialized_build_input_plan(
                     written_name: None,
                     contains_aggregates: false,
                     values_type: None,
+                    name_source: NameSource::Expression,
                 });
             }
             result_columns
@@ -1216,6 +1220,7 @@ fn build_materialized_build_input_plan(
         estimated_cost: None,
         simple_aggregate: None,
         codegen_error: None,
+        bound_clauses: None,
     };
 
     prune_join_order_for_materialized_inputs(&mut materialize_plan, materialized_build_inputs)?;

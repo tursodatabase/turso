@@ -32,10 +32,10 @@ pub use catalog::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, Catalog, CatalogApply,
     CatalogCmd, CmdContext, CmdOrigin, CreateFunction, CreateIndex, CreateMaterializedView,
     CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView,
-    CreateVirtualTable, Dependent, DependentObject, DropColumn, DropFunction, DropIndex,
-    DropSchema, DropSequence, DropTable, DropTrigger, DropType, DropView, EnumLabelChange,
-    NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable, RewrittenTrigger,
-    RewrittenView, TableText, TempTriggerOfRenamedTable,
+    CreateVirtualTable, Dependent, DependentObject, DomainDefinition, DropColumn, DropFunction,
+    DropIndex, DropSchema, DropSequence, DropTable, DropTrigger, DropType, DropView,
+    EnumLabelChange, GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn,
+    RenameTable, RewrittenTrigger, RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
 pub use checks::DialectChecks;
 pub use typing::{DialectTyping, FunctionInfo, Untyped, Volatility};
@@ -44,8 +44,9 @@ use crate::ast::{self, Cmd, CreateTableBody, Expr, IdentityKind, Privilege, Qual
 use crate::{
     function::ScalarFunc,
     namespace::{NamespaceId, NamespaceRef, Qualifiers},
-    schema::{BTreeTable, Schema, SchemaBuilder, TypeDef},
+    schema::{BTreeTable, Schema, SchemaBuilder, Trigger, TypeDef},
     security::{policy::RowPolicy, roles::RoleId},
+    trigger_body::TriggerBodyBuilder,
     vdbe::Register,
     Clock, CollationSeq, Connection, Func, LimboError, OpenOptions, Result, Value,
     WallClockInstant, IO,
@@ -177,7 +178,7 @@ impl StatementTimes {
 /// of its identity columns, as in `/* turso_identity 0:always 2:default */ `.
 // FIXME: temporary. Remove the marker once the real PostgreSQL catalog is
 // adopted (pedrocarlo is working on it) and stores the identity kind itself.
-pub const IDENTITY_TABLE_SQL_MARKER: &str = "/* turso_identity";
+const IDENTITY_TABLE_SQL_MARKER: &str = "/* turso_identity";
 
 impl dyn Dialect {
     /// The schema a database of this dialect has before its objects are
@@ -190,6 +191,7 @@ impl dyn Dialect {
             .supports_namespaces(self.supports_namespaces())
             .default_namespaces(self.default_namespaces())
             .foreign_key_order(self.foreign_key_order())
+            .foreign_key_comparison_lookup(self.foreign_key_comparison_lookup())
             .build())
     }
 }
@@ -451,6 +453,25 @@ pub trait Dialect: Send + Sync + 'static {
     /// entry, and without an alias `public.t.a` works.
     fn returning_uses_table_name(&self) -> bool;
 
+    /// The name that a result column without a name takes from a scalar
+    /// subquery in `expr`, the bound expression of the column. None leaves
+    /// the column without a name. `first_column_name` gives the name of the
+    /// first result column of the subquery with an id.
+    ///
+    /// SQLite gives each result column a name in its parser: the text of an
+    /// expression without an alias is its name (sqlite3ExprListSetSpan).
+    /// PostgreSQL names a scalar subquery after the first result column of
+    /// the subquery, which it names after it expands a `*` there. A cast, a
+    /// COLLATE, a subscript and the ELSE of a CASE pass the name of the
+    /// subquery through (parse_target.c, FigureColnameInternal). The
+    /// PostgreSQL translator does not know the columns of a `*`, so it gives
+    /// such a column no name.
+    fn result_column_name_from_subquery(
+        &self,
+        expr: &ast::Expr,
+        first_column_name: &dyn Fn(ast::TableInternalId) -> Option<String>,
+    ) -> Option<String>;
+
     /// The rules that say when two names are the same name.
     fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules;
 
@@ -475,11 +496,14 @@ pub trait Dialect: Send + Sync + 'static {
 
     /// The objects that depend on the table or view `name` of `namespace`,
     /// directly or through other objects, which DROP without CASCADE refuses
-    /// to leave without it. Each object comes before the objects that it
-    /// depends on, so they can be dropped in this order.
+    /// to leave without it: views and the foreign keys of other tables. Each
+    /// object comes before the objects that it depends on, so they can be
+    /// dropped in this order.
     ///
-    /// SQLite records no dependencies: it drops the relation, and a view
-    /// that reads it fails when it is read.
+    /// SQLite records no dependencies: it drops the relation, a view that
+    /// reads it fails when it is read, and its foreign keys are handled as
+    /// for a `DELETE` of every row
+    /// ([Dialect::table_removal_runs_foreign_key_actions]).
     fn relation_dependents(
         &self,
         schema: &Schema,
@@ -560,7 +584,37 @@ pub trait Dialect: Send + Sync + 'static {
     /// Whether `role` has `privilege` on relation `name` of `namespace`,
     /// from the privileges the dialect stores. A dialect without privileges
     /// gives every role every privilege.
-    fn role_has_privilege(
+    fn role_has_relation_privilege(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        name: &str,
+        role: RoleId,
+        privilege: Privilege,
+    ) -> bool;
+
+    /// Whether `role` has `privilege` on column `column` of relation `name`
+    /// of `namespace`, from the privileges the dialect stores for single
+    /// columns. A privilege on the whole relation, which
+    /// [`Self::role_has_relation_privilege`] gives, does not count here: a
+    /// statement asks for it first, and asks for the columns it uses only
+    /// when the role lacks it. A dialect without column privileges gives
+    /// none.
+    fn role_has_column_privilege(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        name: &str,
+        column: &str,
+        role: RoleId,
+        privilege: Privilege,
+    ) -> bool;
+
+    /// Whether `role` has `privilege` on at least one column of relation
+    /// `name` of `namespace`, as [`Self::role_has_column_privilege`] says for
+    /// one column. A statement that needs the privilege and uses no column
+    /// asks this, such as `SELECT count(*) FROM t`.
+    fn role_has_any_column_privilege(
         &self,
         schema: &Schema,
         namespace: NamespaceId,
@@ -612,6 +666,13 @@ pub trait Dialect: Send + Sync + 'static {
     /// the keys were created.
     fn foreign_key_order(&self) -> ForeignKeyOrder;
 
+    /// Whether a new connection checks foreign keys. The connection can
+    /// change it later with [crate::Connection::set_foreign_keys_enabled].
+    ///
+    /// PostgreSQL always checks foreign keys. SQLite checks them only after
+    /// `PRAGMA foreign_keys = ON`.
+    fn enforces_foreign_keys_by_default(&self) -> bool;
+
     /// Whether `ON DELETE RESTRICT` and `ON UPDATE RESTRICT` fail a statement
     /// before the row is deleted or updated and before the action of any
     /// other key runs, when a child row references the old key.
@@ -620,6 +681,38 @@ pub trait Dialect: Send + Sync + 'static {
     /// runs after the row is deleted or updated, and fails only if a child
     /// row still references the old key at its turn.
     fn checks_restrict_before_actions(&self) -> bool;
+
+    /// Whether `DROP TABLE` and `TRUNCATE` run the foreign key actions on the
+    /// rows that they remove, as a `DELETE` does: `CASCADE`, `SET NULL` and
+    /// `SET DEFAULT` change the child rows, and `RESTRICT` and `NO ACTION`
+    /// fail when a child row references a removed row.
+    ///
+    /// SQLite runs them: when foreign keys are on and a key references the
+    /// table, or the table has a deferred key, `DROP TABLE` first deletes
+    /// every row of the table (`sqlite3FkDropTable`). PostgreSQL runs none.
+    /// A dialect can return false only if [Dialect::relation_dependents]
+    /// lists the foreign keys of other tables that reference the table, so
+    /// that DROP TABLE refuses them, and [DialectChecks::check_truncate]
+    /// refuses them for TRUNCATE, unless the statement removes their tables.
+    /// Then the statement, with the other statements of the same removal,
+    /// removes every row that references a removed row, so no immediate
+    /// violation remains. The removal does not count rows for deferred keys:
+    /// with [crate::Connection::set_defer_foreign_keys] on, a violation that
+    /// the transaction counted for a removed row stays counted, and COMMIT
+    /// fails. PostgreSQL refuses such a removal earlier, with 55006, because
+    /// the table has pending trigger events.
+    fn table_removal_runs_foreign_key_actions(&self) -> bool;
+
+    /// How a foreign key compares a value of a child key column with a value
+    /// of the parent key column that it references, when the two columns
+    /// have different types (see [ForeignKeyComparisonLookup]). The schema
+    /// keeps the lookup and calls it when it resolves a foreign key. SQLite
+    /// compares the stored values of every key.
+    fn foreign_key_comparison_lookup(&self) -> ForeignKeyComparisonLookup;
+
+    /// Which UPDATE checks a child key that it assigns without changing it
+    /// (see [UnchangedChildKeyCheck]).
+    fn unchanged_child_key_check(&self) -> UnchangedChildKeyCheck;
 
     /// Whether `INSERT ... ON CONFLICT DO UPDATE` fails when the conflicting
     /// row was already inserted or updated by the same statement.
@@ -945,14 +1038,15 @@ pub trait Dialect: Send + Sync + 'static {
     /// and has generated columns.
     fn converts_values_before_not_null(&self) -> bool;
 
-    /// The function that stands for an assignment to NEW: the command
-    /// `SELECT f('column', value)` of a BEFORE trigger sets the column of NEW
-    /// to the value, where `f` is this function. None when the dialect has no
-    /// such function, as SQLite has none.
-    ///
-    /// Only tests use this, until tursopg runs the PL/pgSQL trigger functions
-    /// that assign to NEW.
-    fn trigger_assign_function(&self) -> Option<&'static str>;
+    /// Writes the body of `trigger` with `builder`: the subprogram that runs
+    /// each time the trigger fires for a row. Core calls this when it
+    /// compiles a statement that fires the trigger. Only the dialect knows
+    /// the syntax of the commands of its triggers.
+    fn compile_trigger_body(
+        &self,
+        trigger: &Trigger,
+        builder: &mut TriggerBodyBuilder<'_>,
+    ) -> Result<()>;
 
     /// When CREATE TABLE refuses a foreign key that has a different number
     /// of columns than the column list after `REFERENCES`.
@@ -1191,8 +1285,9 @@ impl TypeRef {
 #[derive(Debug, Clone)]
 pub enum CastDecision {
     /// The dialect decided the cast. The engine casts this operand, which
-    /// may be the operand of the cast wrapped in a conversion, to the target
-    /// and checks nothing else.
+    /// may be the operand of the cast wrapped in a conversion, to the target.
+    /// The engine makes no check of the source type, but a target of a
+    /// custom type still runs its ENCODE.
     Applied(ast::Expr),
     /// The dialect leaves the cast to the rules of the engine.
     EngineRules,
@@ -1246,6 +1341,83 @@ pub enum ForeignKeyOrder {
     /// The oldest key comes first, as in PostgreSQL.
     OldestFirst,
 }
+
+/// Which UPDATE of a child row checks the foreign key of the row when the
+/// UPDATE assigns the child key columns, and the new child key is equal to
+/// the old one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnchangedChildKeyCheck {
+    /// Every such UPDATE checks the key, as SQLite does.
+    Always,
+    /// Only an UPDATE of a row that the current transaction inserted checks
+    /// the key, as PostgreSQL does (RI_FKey_fk_upd_check_required). Turso
+    /// does not record which transaction inserted a row, so a check of an
+    /// unchanged key that finds no parent row fails with
+    /// [crate::LimboError::NotSupported].
+    RowsOfThisTransaction,
+}
+
+/// Decides how a foreign key compares a value of a child key column with a
+/// value of the parent key column that it references, from the types of the
+/// two columns. The schema calls it when it resolves a foreign key, for two
+/// columns of STRICT tables whose declared types differ.
+pub type ForeignKeyComparisonLookup = fn(
+    schema: &crate::schema::Schema,
+    child: &KeyColumnTypes,
+    parent: &KeyColumnTypes,
+) -> ForeignKeyComparison;
+
+/// The types of a key column of a foreign key (see [column_type_refs]).
+#[derive(Debug)]
+pub struct KeyColumnTypes {
+    /// The declared type, which can be a domain.
+    pub declared: TypeRef,
+    /// The type of the values: the declared type without its domains.
+    pub without_domains: TypeRef,
+}
+
+/// How a foreign key compares a value of a child key column with a value of
+/// the parent key column that it references (see
+/// [ForeignKeyComparisonLookup]). The two values compare with the collation
+/// of the parent column, unless the variant says otherwise.
+#[derive(Debug, Clone)]
+pub enum ForeignKeyComparison {
+    /// The stored values compare as they are. Every key of SQLite compares so.
+    StoredValues,
+    /// The two types store equal values differently. A search converts the
+    /// key value to the stored form of the column whose rows it searches,
+    /// so it can seek an index of that column. A search of child rows
+    /// compares with the collation of the child column.
+    Converted(ForeignKeyConversion),
+    /// The child value is cast to the type named `to`, without type
+    /// modifiers, before it compares with a parent value. A search of child
+    /// rows casts the value of each row, so it cannot seek an index of the
+    /// child key.
+    CastChild { to: &'static str },
+}
+
+/// The scalar functions that convert a key value of a foreign key between the
+/// stored forms of the types of its child and parent key columns (see
+/// [ForeignKeyComparison::Converted]). Each function takes one stored value of
+/// one type and gives the stored value of the other type that is equal to it,
+/// or NULL when no value of the other type is equal to it. NULL gives NULL,
+/// because NULL is equal to no value. A function fails when its argument is
+/// not a stored value of its type. A dialect gives the functions themselves,
+/// so SQL cannot call them by name.
+///
+/// Both types must read their stored values unchanged (see
+/// [crate::schema::ResolvedType::reads_stored_values_unchanged]), because an
+/// ON DELETE or ON UPDATE action gets the stored key values as parameters of
+/// these types. An action fails with an error when a type of one of its
+/// parameters does not.
+#[derive(Debug, Clone)]
+pub struct ForeignKeyConversion {
+    /// From the type of the child key column to that of the parent key column.
+    pub to_parent: crate::function::Func,
+    /// From the type of the parent key column to that of the child key column.
+    pub to_child: crate::function::Func,
+}
+
 /// What ALTER TABLE DROP COLUMN does with a `FOREIGN KEY (...)` table
 /// constraint that names the dropped column. A `REFERENCES` clause in the
 /// definition of the column always goes away with the column.

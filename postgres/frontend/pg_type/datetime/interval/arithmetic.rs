@@ -15,8 +15,8 @@ use super::Interval;
 use crate::error::{division_by_zero, sqlstate_error};
 use crate::pg_type::fits_in_i64;
 use turso_core::Result;
+use turso_pg_catalog::errcodes::ERRCODE_DATETIME_FIELD_OVERFLOW;
 use turso_pg_parser::datetime_unit::DatetimeUnit;
-use turso_pg_parser::sqlstate::SQLSTATE_DATETIME_FIELD_OVERFLOW;
 
 pub(super) const DAYS_PER_MONTH: i32 = 30;
 const SECS_PER_DAY: f64 = 86_400.0;
@@ -24,7 +24,7 @@ const MICROSECONDS_PER_SECOND: f64 = 1_000_000.0;
 
 pub(crate) fn interval_out_of_range() -> turso_core::LimboError {
     sqlstate_error(
-        SQLSTATE_DATETIME_FIELD_OVERFLOW,
+        ERRCODE_DATETIME_FIELD_OVERFLOW,
         "interval out of range",
         None,
     )
@@ -514,7 +514,7 @@ pub(crate) fn timestamp_age(first: i64, second: i64) -> Result<Interval> {
 }
 
 fn infinite_interval_with_time(message: &str) -> turso_core::LimboError {
-    sqlstate_error(SQLSTATE_DATETIME_FIELD_OVERFLOW, message, None)
+    sqlstate_error(ERRCODE_DATETIME_FIELD_OVERFLOW, message, None)
 }
 
 /// The time of day of `time` plus `micros`, wrapped into a day.

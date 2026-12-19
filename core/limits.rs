@@ -18,6 +18,13 @@ pub struct SqlLimits {
 }
 
 impl SqlLimits {
+    /// Whether every limit is unset, so no value can exceed a host limit.
+    pub(crate) const fn is_unlimited(&self) -> bool {
+        self.max_value_bytes.is_none()
+            && self.max_row_bytes.is_none()
+            && self.max_returning_bytes.is_none()
+    }
+
     /// The limits with every field unset.
     pub const fn new() -> Self {
         Self {

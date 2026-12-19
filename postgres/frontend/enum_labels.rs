@@ -19,10 +19,10 @@ use turso_core::{
 };
 use turso_pg_catalog::{CatalogTable, PgEnum};
 
-use crate::catalog::user_type_oid;
 use crate::catalog_table::catalog;
 use crate::catalog_writer::{CatalogWriter, Duplicates, RowRegs};
 use crate::classes::FIRST_NORMAL_OBJECT_ID;
+use crate::type_catalog;
 
 const TYPID_COLUMN: usize = 1;
 const SORTORDER_COLUMN: usize = 2;
@@ -38,8 +38,15 @@ pub(crate) fn emit_enum_labels(
 ) -> Result<Vec<usize>> {
     let writer = CatalogWriter::open(program, ctx.schema, catalog::<PgEnum>())?
         .ok_or_else(|| LimboError::Corrupt(format!("the database has no {}", PgEnum::NAME)))?;
-    let typid_reg = program.alloc_register();
-    program.emit_int(user_type_oid(type_name), typid_reg);
+    let typid_reg = if matches!(change, EnumLabelChange::Create { .. }) {
+        type_catalog::emit_create(program, ctx, type_name, None)?
+    } else {
+        let ty = type_catalog::declared(ctx.schema, type_name)
+            .ok_or_else(|| type_catalog::missing(type_name))?;
+        let reg = program.alloc_register();
+        program.emit_int(i64::from(ty.oid), reg);
+        reg
+    };
     match change {
         EnumLabelChange::Create { labels } => Ok(labels
             .iter()
@@ -62,18 +69,17 @@ pub(crate) fn emit_enum_labels(
     }
 }
 
-/// Emits the deletion of the rows of `pg_enum` of the type `type_name`. A
-/// type that is not an enum has none.
+/// Emits the deletion of the rows of `pg_enum` of the type `oid`.
 pub(crate) fn emit_delete_enum_labels(
     program: &mut ProgramBuilder,
     schema: &Schema,
-    type_name: &str,
+    oid: i64,
 ) -> Result<()> {
     let Some(writer) = CatalogWriter::open(program, schema, catalog::<PgEnum>())? else {
         return Ok(());
     };
     let typid_reg = program.alloc_register();
-    program.emit_int(user_type_oid(type_name), typid_reg);
+    program.emit_int(oid, typid_reg);
     writer.for_each_row(program, |program, row, next| {
         emit_skip_unless_type(program, row, typid_reg, next);
         writer.delete(program, row);

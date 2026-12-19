@@ -2,6 +2,7 @@ use super::*;
 use crate::function::{AccumulatorFunc, AggFunc};
 use crate::types::StrictType;
 use crate::vdbe::insn::{AggStepData, ArrayEncodeData, ArrayEncodeTarget};
+use compact_str::CompactString;
 
 /// What an array leaf loop accepts in place of an array blob.
 #[derive(Clone, Copy)]
@@ -87,8 +88,8 @@ pub(crate) fn emit_array_leaf_loop(
     program.emit_insn(Insn::Halt {
         constraint_info: None,
         err_code: SQLITE_ERROR,
-        description: "expected an array, but the value is not an array".to_string(),
-        on_error: None,
+        description: CompactString::const_new("expected an array, but the value is not an array"),
+        on_error: crate::vdbe::insn::HaltAction::ABORT,
         description_reg: None,
     });
     program.preassign_label_to_next_insn(is_array_label);
@@ -167,19 +168,16 @@ pub(crate) fn emit_array_leaf_loop(
 /// `col` stores: parse text input, run the element type's ENCODE and COERCE on
 /// each leaf element, check each element against the type's storage type, and
 /// serialize to a native record-format BLOB.
-pub(super) fn emit_array_encode(
+fn emit_array_encode(
     program: &mut ProgramBuilder,
     reg: usize,
     col: &Column,
     resolver: &Resolver,
     table_name: &str,
 ) -> Result<()> {
-    let Some(col_name) = col.name.as_deref() else {
-        crate::bail_parse_error!("array column of table {table_name} has no name");
-    };
     let target = ArrayEncodeTarget::Column {
         table_name: table_name.into(),
-        col_name: col_name.into(),
+        col_name: col.name.as_str().into(),
     };
     let resolved = resolve_array_element_type(col, resolver)?;
     emit_array_encode_as(program, reg, col, resolved.as_ref(), resolver, target)
@@ -299,7 +297,7 @@ fn resolve_array_element_type(
         // the column is created or altered.
         None => Err(LimboError::InternalError(format!(
             "array column {} has element type \"{}\", which is not a known type",
-            col.name.as_deref().unwrap_or(""),
+            col.name.as_str(),
             col.ty_str
         ))),
     }

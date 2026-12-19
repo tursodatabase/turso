@@ -1,6 +1,6 @@
 ---
 name: testing
-description: How to write tests, when to use each type of test, and how to run them. Covers `.sqltest` files, Rust integration tests, and converting `.test` files to `.sqltest`
+description: How to write tests, when to use each type of test, and how to run them. Covers `.sqltest` files, Rust integration tests, when to write a snapshot test and when to assert one fact instead, and converting `.test` files to `.sqltest`
 ---
 # Testing Guide
 
@@ -75,6 +75,47 @@ fn test_something() {
 For anything beyond trivial checks, use the [`asserting`](https://github.com/innoave/asserting)
 crate (`assert_that!`, `verify_that!`). `tests/integration/` also has `row!`,
 `.column(n)` and query-plan assertions such as `.uses_index("idx")`.
+
+## Snapshot test or assertion
+
+A `snapshot` block records the full `EXPLAIN QUERY PLAN` and bytecode of a statement:
+each opcode, operand, register, root page and comment. Any change to them makes the
+snapshot fail, also a change that is not related to the test. A snapshot that checks
+one fact thus makes each later change to code generation cost more, and it does not
+tell the reader which fact it checks.
+
+Write a snapshot only when the full plan or program is the subject of the test. An
+example is the order of the index inserts, deletes and conflict checks of a statement,
+which must be the same as in SQLite.
+
+When the test checks one fact, write a Rust integration test that asserts only that
+fact. Use the assertions of `tests/integration/assertions.rs` on the rows of `EXPLAIN`
+or `EXPLAIN QUERY PLAN`:
+
+| The test checks | Assertion |
+|-----------------|-----------|
+| The plan uses an index, or scans or searches a table | `.uses_index("idx")`, `.uses_no_index()`, `.scans_table("t")`, `.searches_table("t")` |
+| The order in which the plan reads tables | `.has_table_access_order(["t1", "t2"])` |
+| A step of the plan | `.has_step_containing("...")`, `.has_no_step_containing("...")` |
+| The program has an opcode | `.column(1).contains(Cell::from("HashProbe"))` |
+| A name or a value in an instruction comment | `.has_comment_containing("=ephemeral(t).rowid")` |
+
+```rust
+use crate::assertions::AssertProgram;
+
+assert_that!(limbo_exec_rows(
+    &conn,
+    "EXPLAIN INSERT INTO t(rowid, d) SELECT rowid + 10, a FROM t",
+))
+.has_comment_containing("=ephemeral(t).rowid");
+```
+
+Do not match register numbers, addresses or root pages. Changes to code generation that
+are not related to the test change them.
+
+If no assertion checks the fact, add one to `tests/integration/assertions.rs`, as
+`AssertQueryPlan` and `AssertProgram` do: a trait that is implemented for `Spec`. When
+the check fails, call `do_fail_with_message` with the output that the assertion examined.
 
 ## Rules
 

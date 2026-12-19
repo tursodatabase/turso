@@ -18,7 +18,7 @@ mod commands {
 mod input {
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     #[allow(dead_code)]
-    pub enum OutputMode {
+    pub(crate) enum OutputMode {
         List,
         Pretty,
         Line,
@@ -50,10 +50,10 @@ use turso_pg_server::TursoPgServer;
 // Statics
 // ---------------------------------------------------------------------------
 
-pub static HOME_DIR: LazyLock<PathBuf> =
+static HOME_DIR: LazyLock<PathBuf> =
     LazyLock::new(|| dirs::home_dir().expect("Could not determine home directory"));
 
-pub static HISTORY_FILE: LazyLock<PathBuf> = LazyLock::new(|| HOME_DIR.join(".tursopg_history"));
+static HISTORY_FILE: LazyLock<PathBuf> = LazyLock::new(|| HOME_DIR.join(".tursopg_history"));
 
 const PROMPT: &str = "tursopg> ";
 const PROMPT_CONT: &str = "tursopg-> ";
@@ -200,7 +200,7 @@ fn cmd_list_tables(conn: &Connection, w: &mut dyn Write) -> bool {
 fn cmd_describe_table(conn: &Connection, table_name: &str, w: &mut dyn Write) -> bool {
     let safe_name = table_name.replace('\'', "''");
     let sql = format!(
-        "SELECT a.attname, t.typname, a.attnotnull, COALESCE(d.adbin, ''), a.attnum \
+        "SELECT a.attname, t.typname, a.attnotnull, COALESCE(pg_get_expr(d.adbin, d.adrelid), ''), a.attnum \
          FROM pg_attribute a \
          JOIN pg_class c ON a.attrelid = c.oid \
          JOIN pg_type t ON a.atttypid = t.oid \

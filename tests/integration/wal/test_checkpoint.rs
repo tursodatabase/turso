@@ -33,7 +33,7 @@ fn shared_wal_test_io() -> Arc<dyn IO> {
 /// The returned `TempDir` deletes the database directory when it drops, so
 /// callers must hold it for as long as they use the database.
 #[allow(clippy::arc_with_non_send_sync)]
-pub(crate) fn get_database() -> (Arc<Database>, tempfile::TempDir) {
+fn get_database() -> (Arc<Database>, tempfile::TempDir) {
     let temp_dir = tempfile::tempdir().unwrap();
     let path = temp_dir.path().join("test.db");
     {

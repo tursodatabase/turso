@@ -65,7 +65,7 @@ fn validate_materialized(
     Ok(())
 }
 
-pub fn translate_create_materialized_view(
+pub(super) fn translate_create_materialized_view(
     view_name: &ast::QualifiedName,
     resolver: &Resolver,
     select_stmt: &ast::Select,
@@ -208,7 +208,7 @@ pub fn translate_create_materialized_view(
     program.preassign_label_to_next_insn(clear_loop_label);
     program.emit_insn(Insn::Delete {
         cursor_id: view_cursor_id,
-        table_name: normalized_view_name.clone(),
+        table_name: normalized_view_name.as_str().into(),
         is_part_of_update: false,
     });
     program.emit_insn(Insn::Next {
@@ -351,7 +351,7 @@ fn validate_create_view(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub fn translate_create_view(
+pub(super) fn translate_create_view(
     view_name: &ast::QualifiedName,
     resolver: &Resolver,
     select_stmt: &ast::Select,
@@ -496,7 +496,7 @@ impl AstVisitor for ViewNameUsage<'_, '_> {
     }
 }
 
-pub fn translate_drop_view(
+pub(super) fn translate_drop_view(
     resolver: &Resolver,
     view_name: &ast::QualifiedName,
     if_exists: bool,
@@ -745,7 +745,7 @@ pub fn translate_drop_view(
         });
         program.emit_insn(Insn::Delete {
             cursor_id: sqlite_schema_cursor_id,
-            table_name: "sqlite_schema".to_string(),
+            table_name: "sqlite_schema".into(),
             is_part_of_update: false,
         });
         program.emit_insn(Insn::Goto {
@@ -775,7 +775,7 @@ pub fn translate_drop_view(
         });
         program.emit_insn(Insn::Delete {
             cursor_id: sqlite_schema_cursor_id,
-            table_name: "sqlite_schema".to_string(),
+            table_name: "sqlite_schema".into(),
             is_part_of_update: false,
         });
 
@@ -818,33 +818,58 @@ pub fn translate_drop_view(
 }
 
 /// A description of each object that depends on the table or view `name` of
-/// `namespace`, directly or through other objects, nearest first. `name` is
-/// normalized.
-pub(crate) fn dependents_blocking_drop(
+/// `namespace` and that stops a DROP of it without CASCADE (see
+/// [dependents_outside_removal]). `name` is normalized.
+pub(super) fn dependents_blocking_drop(
     resolver: &Resolver,
     connection: &Connection,
     namespace: NamespaceRef,
     name: &str,
 ) -> Vec<String> {
+    let dependents = dependents_outside_removal(resolver, connection, namespace, name);
+
+    resolver.with_schema(namespace.database_id, |schema| {
+        dependents
+            .iter()
+            .map(|dependent| describe_dependent(connection, schema, dependent))
+            .collect()
+    })
+}
+
+/// The objects that depend on the table or view `name` of `namespace`,
+/// directly or through other objects, nearest first. An object in the
+/// connection's removal scope does not count, because the statement removes
+/// it too. `name` is normalized.
+pub(super) fn dependents_outside_removal(
+    resolver: &Resolver,
+    connection: &Connection,
+    namespace: NamespaceRef,
+    name: &str,
+) -> Vec<Dependent> {
     if namespace.database_id != crate::MAIN_DB_ID {
         return Vec::new();
     }
-    let namespace_being_dropped = connection.namespace_being_dropped();
-    resolver.with_schema(namespace.database_id, |schema| {
+
+    let removal_scope = connection.removal_scope();
+    let removed = |namespace: NamespaceId, relation: &str| {
+        removal_scope
+            .as_ref()
+            .is_some_and(|scope| scope.removes(namespace, relation))
+    };
+    let mut dependents = resolver.with_schema(namespace.database_id, |schema| {
         resolver
             .catalog
             .dialect
             .relation_dependents(schema, namespace.id, name)
-            .iter()
-            .rev()
-            .filter(|dependent| match &dependent.object {
-                DependentObject::View { namespace, .. } => {
-                    Some(*namespace) != namespace_being_dropped
-                }
-            })
-            .map(|dependent| describe_dependent(connection, schema, dependent))
-            .collect()
-    })
+    });
+    dependents.retain(|dependent| match &dependent.object {
+        DependentObject::View { namespace, name } => !removed(*namespace, name),
+        DependentObject::ForeignKey {
+            namespace, table, ..
+        } => !removed(*namespace, table),
+    });
+    dependents.reverse();
+    dependents
 }
 
 /// A dependent object as PostgreSQL describes it, such as
@@ -870,6 +895,14 @@ pub(crate) fn describe_dependent(
             "view {} depends on {depends_on_kind} {depends_on}",
             dialect.relation_name_in_messages(connection, schema, *namespace, name)
         ),
+        DependentObject::ForeignKey {
+            namespace,
+            table,
+            constraint,
+        } => format!(
+            "constraint {constraint} on table {} depends on {depends_on_kind} {depends_on}",
+            dialect.relation_name_in_messages(connection, schema, *namespace, table)
+        ),
     }
 }
 
@@ -877,7 +910,7 @@ pub(crate) fn describe_dependent(
 /// a schema, the schema the name is found in now, so that the view keeps
 /// reading that table when the search path changes. A name that no schema
 /// has a table for is left as written.
-pub(crate) fn bind_table_names(select: &mut ast::Select, resolver: &Resolver) {
+pub(super) fn bind_table_names(select: &mut ast::Select, resolver: &Resolver) {
     for (qualifier, table) in referenced_tables(resolver.schema().ident_rules(), select) {
         if qualifier.is_some() {
             continue;

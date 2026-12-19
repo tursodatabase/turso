@@ -190,67 +190,67 @@ impl Value {
 // we use math functions from Rust stdlib in order to be as portable as possible for the production version of the tursodb
 #[cfg(not(test))]
 mod cmath {
-    pub fn exp(x: f64) -> f64 {
+    pub(super) fn exp(x: f64) -> f64 {
         x.exp()
     }
-    pub fn log(x: f64) -> f64 {
+    pub(super) fn log(x: f64) -> f64 {
         x.ln()
     }
     // Use log10/log2 directly rather than log(x, base): the latter computes
     // ln(x)/ln(base), which can be 1 ulp off from the dedicated functions
     // SQLite calls, and e.g. mod() amplifies that into visible divergence.
-    pub fn log10(x: f64) -> f64 {
+    pub(super) fn log10(x: f64) -> f64 {
         x.log10()
     }
-    pub fn log2(x: f64) -> f64 {
+    pub(super) fn log2(x: f64) -> f64 {
         x.log2()
     }
-    pub fn pow(x: f64, y: f64) -> f64 {
+    pub(super) fn pow(x: f64, y: f64) -> f64 {
         x.powf(y)
     }
-    pub fn sin(x: f64) -> f64 {
+    pub(super) fn sin(x: f64) -> f64 {
         x.sin()
     }
-    pub fn sinh(x: f64) -> f64 {
+    pub(super) fn sinh(x: f64) -> f64 {
         x.sinh()
     }
-    pub fn asin(x: f64) -> f64 {
+    pub(super) fn asin(x: f64) -> f64 {
         x.asin()
     }
-    pub fn asinh(x: f64) -> f64 {
+    pub(super) fn asinh(x: f64) -> f64 {
         x.asinh()
     }
-    pub fn cos(x: f64) -> f64 {
+    pub(super) fn cos(x: f64) -> f64 {
         x.cos()
     }
-    pub fn cosh(x: f64) -> f64 {
+    pub(super) fn cosh(x: f64) -> f64 {
         x.cosh()
     }
-    pub fn acos(x: f64) -> f64 {
+    pub(super) fn acos(x: f64) -> f64 {
         x.acos()
     }
-    pub fn acosh(x: f64) -> f64 {
+    pub(super) fn acosh(x: f64) -> f64 {
         x.acosh()
     }
-    pub fn tan(x: f64) -> f64 {
+    pub(super) fn tan(x: f64) -> f64 {
         x.tan()
     }
-    pub fn tanh(x: f64) -> f64 {
+    pub(super) fn tanh(x: f64) -> f64 {
         x.tanh()
     }
-    pub fn atan(x: f64) -> f64 {
+    pub(super) fn atan(x: f64) -> f64 {
         x.atan()
     }
-    pub fn atanh(x: f64) -> f64 {
+    pub(super) fn atanh(x: f64) -> f64 {
         x.atanh()
     }
-    pub fn atan2(x: f64, y: f64) -> f64 {
+    pub(super) fn atan2(x: f64, y: f64) -> f64 {
         x.atan2(y)
     }
-    pub fn degrees(x: f64) -> f64 {
+    pub(super) fn degrees(x: f64) -> f64 {
         x.to_degrees()
     }
-    pub fn radians(x: f64) -> f64 {
+    pub(super) fn radians(x: f64) -> f64 {
         x.to_radians()
     }
 }
@@ -259,37 +259,37 @@ mod cmath {
 #[cfg(test)]
 mod cmath {
     extern "C" {
-        pub fn exp(x: f64) -> f64;
-        pub fn log(x: f64) -> f64;
-        pub fn log10(x: f64) -> f64;
-        pub fn log2(x: f64) -> f64;
-        pub fn pow(x: f64, y: f64) -> f64;
+        pub(super) fn exp(x: f64) -> f64;
+        pub(super) fn log(x: f64) -> f64;
+        pub(super) fn log10(x: f64) -> f64;
+        pub(super) fn log2(x: f64) -> f64;
+        pub(super) fn pow(x: f64, y: f64) -> f64;
 
-        pub fn sin(x: f64) -> f64;
-        pub fn sinh(x: f64) -> f64;
-        pub fn asin(x: f64) -> f64;
-        pub fn asinh(x: f64) -> f64;
+        pub(super) fn sin(x: f64) -> f64;
+        pub(super) fn sinh(x: f64) -> f64;
+        pub(super) fn asin(x: f64) -> f64;
+        pub(super) fn asinh(x: f64) -> f64;
 
-        pub fn cos(x: f64) -> f64;
-        pub fn cosh(x: f64) -> f64;
-        pub fn acos(x: f64) -> f64;
-        pub fn acosh(x: f64) -> f64;
+        pub(super) fn cos(x: f64) -> f64;
+        pub(super) fn cosh(x: f64) -> f64;
+        pub(super) fn acos(x: f64) -> f64;
+        pub(super) fn acosh(x: f64) -> f64;
 
-        pub fn tan(x: f64) -> f64;
-        pub fn tanh(x: f64) -> f64;
-        pub fn atan(x: f64) -> f64;
-        pub fn atanh(x: f64) -> f64;
-        pub fn atan2(x: f64, y: f64) -> f64;
+        pub(super) fn tan(x: f64) -> f64;
+        pub(super) fn tanh(x: f64) -> f64;
+        pub(super) fn atan(x: f64) -> f64;
+        pub(super) fn atanh(x: f64) -> f64;
+        pub(super) fn atan2(x: f64, y: f64) -> f64;
     }
 
     // SQLite's M_PI constant (same value as SQLite's func.c)
     #[allow(clippy::excessive_precision)]
     const M_PI: f64 = 3.141592653589793238462643383279502884;
 
-    pub fn degrees(x: f64) -> f64 {
+    pub(super) fn degrees(x: f64) -> f64 {
         x * 180.0 / M_PI
     }
-    pub fn radians(x: f64) -> f64 {
+    pub(super) fn radians(x: f64) -> f64 {
         x * M_PI / 180.0
     }
 }
@@ -344,11 +344,16 @@ pub(crate) fn sqlite_text_prefix(s: &str) -> &str {
     }
 }
 
-/// The offset of the first NUL byte, a machine word at a time. LIKE and GLOB
-/// ask this of their pattern and their text on every row, and a byte-at-a-time
-/// scan of a short value costs more than the match that follows it.
+/// The offset of the first NUL byte. LIKE and GLOB ask this of their pattern
+/// and their text on every row, and a byte-at-a-time scan of a short value
+/// costs more than the match that follows it, so short values are tested a
+/// machine word at a time. Long values go through `memchr`, which tests
+/// wider vectors at a time.
 #[inline(always)]
 pub(crate) fn first_nul(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() > FIRST_NUL_SHORT_BYTES {
+        return memchr::memchr(0, bytes);
+    }
     const WORD_BYTES: usize = size_of::<usize>();
     const LOW_BITS: usize = usize::from_ne_bytes([0x01; WORD_BYTES]);
     const HIGH_BITS: usize = usize::from_ne_bytes([0x80; WORD_BYTES]);
@@ -568,9 +573,9 @@ impl Value {
     }
 
     /// SQLite default max blob/string size (1GB)
-    pub const MAX_BLOB_LENGTH: i64 = 1_000_000_000;
+    pub(crate) const MAX_BLOB_LENGTH: i64 = 1_000_000_000;
 
-    pub fn check_length_limit(&self) -> Result<()> {
+    pub(super) fn check_length_limit(&self) -> Result<()> {
         self.check_value_limit(&SqlLimits::new())
     }
 
@@ -933,7 +938,7 @@ impl Value {
             .expect("the default limit is the engine ceiling")
     }
 
-    pub fn exec_subtype(&self) -> Value {
+    pub(crate) fn exec_subtype(&self) -> Value {
         match self {
             Value::Text(t) => Value::from_i64(i64::from(t.subtype)),
             _ => Value::from_i64(i64::from(TextSubtype::Text)),
@@ -994,7 +999,9 @@ impl Value {
                 },
                 Some(ignore) => match ignore.cast_text_ref() {
                     Some(ignore) => {
-                        let input = self.cast_text_ref().expect("a NULL value returns above");
+                        let raw_input_text =
+                            self.cast_text_ref().expect("a NULL value returns above");
+                        let input = sqlite_text_prefix(&raw_input_text);
                         let mut chars = input.chars().peekable();
                         let mut out =
                             <crate::ValueBlob as crate::alloc::TursoVecExt<u8>>::with_capacity(
@@ -1052,7 +1059,7 @@ impl Value {
     /// `offset` as an integer in the range 0..=255. Raises an error when the
     /// offset falls outside `0..length-1`, matching PostgreSQL exactly. A `NULL`
     /// input or offset yields `NULL`.
-    pub fn exec_get_byte(&self, offset: &Value) -> Result<Value> {
+    pub(crate) fn exec_get_byte(&self, offset: &Value) -> Result<Value> {
         let Value::Numeric(Numeric::Integer(offset)) = offset.exec_cast("INT")? else {
             return Ok(Value::Null);
         };
@@ -1073,7 +1080,7 @@ impl Value {
     /// byte at the 0-based `offset` replaced by the low 8 bits of `newvalue`.
     /// Raises an error when the offset falls outside `0..length-1`, matching
     /// PostgreSQL exactly. A `NULL` input, offset, or value yields `NULL`.
-    pub fn exec_set_byte(&self, offset: &Value, new_value: &Value) -> Result<Value> {
+    pub(crate) fn exec_set_byte(&self, offset: &Value, new_value: &Value) -> Result<Value> {
         let Value::Numeric(Numeric::Integer(offset)) = offset.exec_cast("INT")? else {
             return Ok(Value::Null);
         };
@@ -1110,7 +1117,7 @@ impl Value {
         }
     }
 
-    pub fn exec_unistr(&self) -> Result<Value> {
+    pub(crate) fn exec_unistr(&self) -> Result<Value> {
         let text = match self {
             Value::Text(t) => std::borrow::Cow::Borrowed(t.as_str()),
             Value::Numeric(_) | Value::Blob(_) => std::borrow::Cow::Owned(self.to_string()),
@@ -1840,7 +1847,7 @@ impl Value {
     /// U+10FFFF, and `escape` is such a character. There are no fast paths
     /// that compare bytes, because different invalid byte sequences can be
     /// the same character.
-    pub fn exec_like_bytes(
+    pub(crate) fn exec_like_bytes(
         pattern: &[u8],
         text: &[u8],
         escape: Option<u32>,
@@ -1856,7 +1863,7 @@ impl Value {
 
     /// GLOB with a pattern or text that is not valid UTF-8, read as
     /// `exec_like_bytes` reads it.
-    pub fn exec_glob_bytes(pattern: &[u8], text: &[u8]) -> Result<bool, LimboError> {
+    pub(crate) fn exec_glob_bytes(pattern: &[u8], text: &[u8]) -> Result<bool, LimboError> {
         check_like_pattern_length(pattern)?;
         Ok(pattern_compare(
             SqliteUtf8Chars::new(sqlite_bytes_prefix(pattern)),
@@ -2349,6 +2356,10 @@ fn find_text(haystack: &str, needle: &str) -> Option<usize> {
 
 /// The longest text that `find_text` searches byte by byte.
 const SHORT_TEXT_BYTES: usize = 64;
+
+/// The longest value that `first_nul` tests a machine word at a time before
+/// it switches to `memchr`.
+const FIRST_NUL_SHORT_BYTES: usize = 64;
 
 /// `lhs` followed by `rhs`, as a TEXT value.
 #[inline]
@@ -4141,13 +4152,20 @@ mod tests {
 
     #[test]
     fn first_nul_finds_each_position_across_word_boundaries() {
-        let len = 2 * std::mem::size_of::<usize>() + 3;
-        let mut bytes = vec![0x80; len];
-        assert_eq!(super::first_nul(&bytes), None);
-        for index in 0..len {
-            bytes[index] = 0;
-            assert_eq!(super::first_nul(&bytes), Some(index));
-            bytes[index] = 0x80;
+        // Lengths on both sides of the switch from the word loop to memchr.
+        for len in [
+            2 * std::mem::size_of::<usize>() + 3,
+            super::FIRST_NUL_SHORT_BYTES,
+            super::FIRST_NUL_SHORT_BYTES + 1,
+            200,
+        ] {
+            let mut bytes = vec![0x80; len];
+            assert_eq!(super::first_nul(&bytes), None, "len {len}");
+            for index in 0..len {
+                bytes[index] = 0;
+                assert_eq!(super::first_nul(&bytes), Some(index), "len {len}");
+                bytes[index] = 0x80;
+            }
         }
         assert_eq!(super::sqlite_text_prefix("é🙂\0tail"), "é🙂");
     }

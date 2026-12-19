@@ -53,7 +53,7 @@ impl Select {
         )
     }
 
-    pub fn expr(expr: Predicate) -> Self {
+    pub(crate) fn expr(expr: Predicate) -> Self {
         Select {
             body: SelectBody {
                 select: Box::new(SelectInner {
@@ -141,7 +141,7 @@ pub struct SelectBody {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OrderBy {
-    pub columns: Vec<(String, SortOrder)>,
+    pub(crate) columns: Vec<(String, SortOrder)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -255,7 +255,7 @@ impl FromClause {
         }
     }
 
-    pub fn dependencies(&self) -> Vec<String> {
+    fn dependencies(&self) -> Vec<String> {
         let mut deps = self.table.dependencies();
         for join in &self.joins {
             deps.push(join.table.clone());
@@ -263,11 +263,11 @@ impl FromClause {
         deps
     }
 
-    pub fn into_join_table(&self, tables: &[Table]) -> JoinTable {
+    pub(crate) fn to_join_table(&self, tables: &[Table]) -> JoinTable {
         let self_table = if let SelectTable::Table(table) = &self.table {
             table.clone()
         } else {
-            unimplemented!("into_join_table is only implemented for Table");
+            unimplemented!("to_join_table is only implemented for Table");
         };
 
         let first_table = tables
@@ -318,7 +318,7 @@ impl FromClause {
 }
 
 impl Select {
-    pub fn to_sql_ast(&self) -> ast::Select {
+    fn to_sql_ast(&self) -> ast::Select {
         ast::Select {
             with: None,
             body: ast::SelectBody {
@@ -420,7 +420,7 @@ impl Display for Select {
 }
 
 impl SelectTable {
-    pub fn dependencies(&self) -> Vec<String> {
+    pub(crate) fn dependencies(&self) -> Vec<String> {
         match self {
             SelectTable::Table(table) => vec![table.to_owned()],
             SelectTable::Select(select) => {

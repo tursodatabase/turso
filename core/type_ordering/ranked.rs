@@ -87,7 +87,7 @@ impl EnumRanks {
     /// The largest id that the type with `identity` has had in this database,
     /// including the ids of a definition that was rolled back, so that no
     /// new label reuses one.
-    pub fn largest_id(&self, identity: u64) -> Option<i64> {
+    pub(crate) fn largest_id(&self, identity: u64) -> Option<i64> {
         let ranks = Arc::clone(self.tables.lock().get(&identity)?);
         ranks.table.load().by_id.last().map(|(id, ..)| *id)
     }

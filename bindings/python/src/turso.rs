@@ -22,7 +22,7 @@ use pyo3::exceptions::{PyException, PyOverflowError, PyTypeError};
 // support equality for status codes
 #[pyclass(eq, eq_int, skip_from_py_object)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] // Add necessary traits for your use case
-pub enum PyTursoStatusCode {
+pub(crate) enum PyTursoStatusCode {
     Ok = 0,
     Done = 1,
     Row = 2,
@@ -74,33 +74,33 @@ fn turso_status_to_py(status: TursoStatusCode) -> PyTursoStatusCode {
 }
 
 #[pyclass]
-pub struct PyTursoExecutionResult {
+pub(crate) struct PyTursoExecutionResult {
     #[pyo3(get)]
-    pub status: PyTursoStatusCode,
+    status: PyTursoStatusCode,
     #[pyo3(get)]
-    pub rows_changed: u64,
+    rows_changed: u64,
 }
 
 #[pyclass]
-pub struct PyTursoLog {
+pub(crate) struct PyTursoLog {
     #[pyo3(get)]
-    pub message: String,
+    message: String,
     #[pyo3(get)]
-    pub target: String,
+    target: String,
     #[pyo3(get)]
-    pub file: String,
+    file: String,
     #[pyo3(get)]
-    pub timestamp: u64,
+    timestamp: u64,
     #[pyo3(get)]
-    pub line: usize,
+    line: usize,
     #[pyo3(get)]
-    pub level: String,
+    level: String,
 }
 
 #[pyclass]
 pub struct PyTursoSetupConfig {
-    pub logger: Option<Py<PyAny>>,
-    pub log_level: Option<String>,
+    logger: Option<Py<PyAny>>,
+    log_level: Option<String>,
 }
 
 #[pymethods]
@@ -115,8 +115,8 @@ impl PyTursoSetupConfig {
 #[pyclass(skip_from_py_object)]
 #[derive(Clone)]
 pub struct PyTursoEncryptionConfig {
-    pub cipher: String,
-    pub hexkey: String,
+    pub(crate) cipher: String,
+    pub(crate) hexkey: String,
 }
 
 #[pymethods]
@@ -130,22 +130,22 @@ impl PyTursoEncryptionConfig {
 
 #[pyclass]
 pub struct PyTursoDatabaseConfig {
-    pub path: String,
+    pub(crate) path: String,
 
     /// comma-separated list of experimental features to enable
     /// this field is intentionally just a string in order to make enablement of experimental features as flexible as possible
-    pub experimental_features: Option<String>,
+    pub(crate) experimental_features: Option<String>,
 
     /// optional VFS parameter explicitly specifying FS backend for the database.
     /// Available options are:
     /// - "memory": in-memory backend
     /// - "syscall": generic syscall backend
     /// - "io_uring": IO uring (supported only on Linux)
-    pub vfs: IoBackend,
+    vfs: IoBackend,
 
     /// optional encryption parameters
     /// as encryption is experimental - experimental_features must have "encryption" in the list
-    pub encryption: Option<PyTursoEncryptionConfig>,
+    pub(crate) encryption: Option<PyTursoEncryptionConfig>,
 }
 
 #[pymethods]
@@ -175,7 +175,7 @@ pub struct PyTursoDatabase {
 /// Setup logging for the turso globally
 /// Only first invocation has effect - all subsequent updates will be ignored
 #[pyfunction]
-pub fn py_turso_setup(py: Python, config: &PyTursoSetupConfig) -> PyResult<()> {
+pub(crate) fn py_turso_setup(py: Python, config: &PyTursoSetupConfig) -> PyResult<()> {
     rsapi::turso_setup(rsapi::TursoSetupConfig {
         logger: if let Some(logger) = &config.logger {
             let logger = logger.clone_ref(py);
@@ -203,7 +203,7 @@ pub fn py_turso_setup(py: Python, config: &PyTursoSetupConfig) -> PyResult<()> {
 
 /// Open the database
 #[pyfunction]
-pub fn py_turso_database_open(config: &PyTursoDatabaseConfig) -> PyResult<PyTursoDatabase> {
+pub(crate) fn py_turso_database_open(config: &PyTursoDatabaseConfig) -> PyResult<PyTursoDatabase> {
     let database = rsapi::TursoDatabase::new(rsapi::TursoDatabaseConfig {
         path: config.path.clone(),
         experimental_features: config.experimental_features.clone(),
@@ -226,7 +226,7 @@ pub fn py_turso_database_open(config: &PyTursoDatabaseConfig) -> PyResult<PyTurs
 
 #[pymethods]
 impl PyTursoDatabase {
-    pub fn connect(&self) -> PyResult<PyTursoConnection> {
+    fn connect(&self) -> PyResult<PyTursoConnection> {
         Ok(PyTursoConnection {
             connection: self.database.connect().map_err(turso_error_to_py_err)?,
         })
@@ -241,7 +241,7 @@ pub struct PyTursoConnection {
 #[pymethods]
 impl PyTursoConnection {
     /// prepare single statement from the string
-    pub fn prepare_single(&self, sql: &str) -> PyResult<PyTursoStatement> {
+    fn prepare_single(&self, sql: &str) -> PyResult<PyTursoStatement> {
         Ok(PyTursoStatement {
             statement: self
                 .connection
@@ -252,7 +252,7 @@ impl PyTursoConnection {
     /// prepare first statement from the string which can have multiple statements separated by semicolon
     /// returns None if string has no statements
     /// returns Some with prepared statement and position in the string right after the prepared statement end
-    pub fn prepare_first(&self, sql: &str) -> PyResult<Option<(PyTursoStatement, usize)>> {
+    fn prepare_first(&self, sql: &str) -> PyResult<Option<(PyTursoStatement, usize)>> {
         match self
             .connection
             .prepare_first(sql)
@@ -263,36 +263,36 @@ impl PyTursoConnection {
         }
     }
     /// Get the auto_commmit mode for the connection
-    pub fn get_auto_commit(&self) -> PyResult<bool> {
+    fn get_auto_commit(&self) -> PyResult<bool> {
         Ok(self.connection.get_auto_commit())
     }
     /// Rowid of the most recent successful INSERT on this connection.
-    pub fn last_insert_rowid(&self) -> i64 {
+    fn last_insert_rowid(&self) -> i64 {
         self.connection.last_insert_rowid()
     }
     /// Request interruption of the statement currently executing on this connection.
-    pub fn interrupt(&self) {
+    fn interrupt(&self) {
         self.connection.interrupt();
     }
     /// Set how long (in milliseconds) a statement waits for a lock held by another
     /// connection before it fails with [`Busy`]. A value of `0` disables waiting.
-    pub fn set_busy_timeout(&self, milliseconds: u64) {
+    fn set_busy_timeout(&self, milliseconds: u64) {
         self.connection
             .set_busy_timeout(std::time::Duration::from_millis(milliseconds));
     }
     /// Set the maximum time (in milliseconds) a single statement may run before it
     /// is interrupted and raises [`Interrupt`]. A value of `0` disables the timeout.
-    pub fn set_query_timeout(&self, milliseconds: u64) {
+    fn set_query_timeout(&self, milliseconds: u64) {
         self.connection
             .set_query_timeout(std::time::Duration::from_millis(milliseconds));
     }
     /// Get the current per-statement query timeout in milliseconds (`0` when disabled).
-    pub fn get_query_timeout(&self) -> u64 {
+    fn get_query_timeout(&self) -> u64 {
         self.connection.get_query_timeout().as_millis() as u64
     }
     /// Close the connection
     /// (caller must ensure that no operations over connection or derived statements will happen after the call)
-    pub fn close(&self) -> PyResult<()> {
+    fn close(&self) -> PyResult<()> {
         self.connection.close().map_err(turso_error_to_py_err)
     }
 }
@@ -305,7 +305,7 @@ pub struct PyTursoStatement {
 #[pymethods]
 impl PyTursoStatement {
     /// binds positional parameters to the statement
-    pub fn bind(&mut self, parameters: Bound<PyTuple>) -> PyResult<()> {
+    fn bind(&mut self, parameters: Bound<PyTuple>) -> PyResult<()> {
         let len = parameters.len();
         for i in 0..len {
             let parameter = parameters.get_item(i)?;
@@ -317,7 +317,7 @@ impl PyTursoStatement {
     }
 
     /// bind one positional parameter (1-based index)
-    pub fn bind_positional(&mut self, index: usize, parameter: Bound<PyAny>) -> PyResult<()> {
+    fn bind_positional(&mut self, index: usize, parameter: Bound<PyAny>) -> PyResult<()> {
         self.statement
             .bind_positional(index, py_to_db_value(parameter)?)
             .map_err(turso_error_to_py_err)?;
@@ -325,12 +325,12 @@ impl PyTursoStatement {
     }
 
     /// number of parameter slots in the statement (the largest parameter index)
-    pub fn parameters_count(&self) -> usize {
+    fn parameters_count(&self) -> usize {
         self.statement.parameters_count()
     }
 
     /// name of the parameter at the 1-based index, with its prefix (e.g. :name), or None for a `?` parameter
-    pub fn parameter_name(&self, index: usize) -> Option<String> {
+    fn parameter_name(&self, index: usize) -> Option<String> {
         self.statement.parameter_name(index)
     }
 
@@ -340,7 +340,7 @@ impl PyTursoStatement {
     /// Returns [PyTursoStatusCode::Io] when async_io is set and execution needs IO in order to make progress
     ///
     /// The caller must always either use [Self::step] or [Self::execute] methods for single statement - but never mix them together
-    pub fn step(&mut self, py: Python) -> PyResult<PyTursoStatusCode> {
+    fn step(&mut self, py: Python) -> PyResult<PyTursoStatusCode> {
         // Release the GIL while the engine runs so other Python threads (parallel
         // readers, or a watchdog calling `interrupt()`) can make progress.
         let status = py
@@ -356,7 +356,7 @@ impl PyTursoStatement {
     /// Note, that execute never returns Row status code
     ///
     /// The caller must always either use [Self::step] or [Self::execute] methods for single statement - but never mix them together
-    pub fn execute(&mut self, py: Python) -> PyResult<PyTursoExecutionResult> {
+    fn execute(&mut self, py: Python) -> PyResult<PyTursoExecutionResult> {
         // Release the GIL while the engine runs (see `step`).
         let result = py
             .detach(|| self.statement.execute(None))
@@ -367,18 +367,18 @@ impl PyTursoStatement {
         })
     }
     /// Run one iteration of IO backend
-    pub fn run_io(&self, py: Python) -> PyResult<()> {
+    fn run_io(&self, py: Python) -> PyResult<()> {
         // Release the GIL while IO is performed (see `step`).
         py.detach(|| self.statement.run_io())
             .map_err(turso_error_to_py_err)?;
         Ok(())
     }
     /// Returns true if the statement does not write to the database, like sqlite3_stmt_readonly
-    pub fn is_readonly(&self) -> bool {
+    fn is_readonly(&self) -> bool {
         self.statement.is_readonly()
     }
     /// Get column names of the statement
-    pub fn columns(&self, py: Python) -> PyResult<Py<PyTuple>> {
+    fn columns(&self, py: Python) -> PyResult<Py<PyTuple>> {
         let columns_count = self.statement.column_count();
         let mut columns = Vec::with_capacity(columns_count);
         for i in 0..columns_count {
@@ -393,7 +393,7 @@ impl PyTursoStatement {
     }
     /// Get tuple with current row values
     /// This method is only valid to call after [Self::step] returned [PyTursoStatusCode::Row] status code
-    pub fn row(&self, py: Python) -> PyResult<Py<PyTuple>> {
+    fn row(&self, py: Python) -> PyResult<Py<PyTuple>> {
         let columns_count = self.statement.column_count();
         let mut py_values = Vec::with_capacity(columns_count);
         for i in 0..columns_count {
@@ -410,7 +410,7 @@ impl PyTursoStatement {
     /// (for example, in `INSERT INTO ... RETURNING ...` query, finalize is essential as it will make sure that all inserts will be completed, even if only few first rows were consumed by the caller)
     ///
     /// Note, that if statement wasn't started (no step / execute methods was called) - finalize will not execute the statement
-    pub fn finalize(&mut self, py: Python) -> PyResult<PyTursoStatusCode> {
+    fn finalize(&mut self, py: Python) -> PyResult<PyTursoStatusCode> {
         // Release the GIL while the engine runs any pending work (see `step`).
         let status = py
             .detach(|| self.statement.finalize(None))
@@ -419,7 +419,7 @@ impl PyTursoStatement {
     }
     /// Reset the statement by clearing bindings and reclaiming memory of the program from previous run
     /// This will also abort last operation if any was unfinished (but if transaction was opened before this statement - its state will be untouched, reset will only affect operation within current statement)
-    pub fn reset(&mut self, py: Python) -> PyResult<()> {
+    fn reset(&mut self, py: Python) -> PyResult<()> {
         py.detach(|| self.statement.reset().map_err(turso_error_to_py_err))
     }
 }
