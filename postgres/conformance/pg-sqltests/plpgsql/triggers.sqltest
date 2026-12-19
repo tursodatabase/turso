@@ -4,21 +4,22 @@
 # CONFLICT and ON DELETE CASCADE run, transactions, and what other DDL does to
 # a trigger.
 #
-# tursopg has no PL/pgSQL yet. Each gap test has a `@compat-gap` label: its
-# default `expect` block is the answer of PostgreSQL 18, and its
-# `expect @tursopg` block is the current answer of tursopg. When tursopg gives
-# the PostgreSQL answer, the tursopg run fails with "gap fixed". Then delete
-# only `@compat-gap` and the `expect @tursopg` block, and keep the test.
+# tursopg runs only BEFORE ROW triggers whose function returns NEW, OLD or
+# NULL. Each gap test has a `@compat-gap` label: its default `expect` block is
+# the answer of PostgreSQL 18, and its `expect @tursopg` block is the current
+# answer of tursopg. When tursopg gives the PostgreSQL answer, the tursopg run
+# fails with "gap fixed". Then delete only `@compat-gap` and the
+# `expect @tursopg` block, and keep the test.
 #
-# The `expect @tursopg` block of a gap test gives only the SQLSTATE 0A000, not
-# the message. A change that adds part of PL/pgSQL must refuse the other parts
-# with 0A000. Then the gap tests of the other parts stay known gaps.
+# The `expect @tursopg` block of a gap test usually gives only the SQLSTATE
+# 0A000, not the message. A change that adds part of PL/pgSQL must refuse the
+# other parts with 0A000. Then the gap tests of the other parts stay known
+# gaps.
 
 @database :memory:
 
 # BEFORE ROW triggers and the row that the function returns.
 
-@compat-gap "syntax:plpgsql-return"
 test before-insert-trigger-returns-new {
     CREATE TABLE t (a int);
     CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
@@ -30,11 +31,7 @@ expect {
     1
     2
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-return"
 test before-insert-trigger-returns-null {
     CREATE TABLE t (a int);
     CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
@@ -45,11 +42,7 @@ test before-insert-trigger-returns-null {
 expect {
     0
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-return"
 test before-update-trigger-returns-new {
     CREATE TABLE t (a int);
     INSERT INTO t VALUES (1);
@@ -61,11 +54,7 @@ test before-update-trigger-returns-new {
 expect {
     2
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:plpgsql-return"
 test before-update-trigger-returns-null {
     CREATE TABLE t (a int);
     INSERT INTO t VALUES (1);
@@ -77,12 +66,8 @@ test before-update-trigger-returns-null {
 expect {
     1
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # The update writes the row that the function returns: here, the old row.
-@compat-gap "syntax:plpgsql-return"
 test before-update-trigger-returns-old {
     CREATE TABLE t (a int);
     INSERT INTO t VALUES (1);
@@ -95,11 +80,42 @@ expect {
     1
     1
 }
-@sqlstate 0A000
-expect @tursopg error {
+
+# The old row keeps its key, and the statement computes the generated column
+# from the old row.
+test before-update-trigger-returns-old-with-text-key-and-generated-column {
+    CREATE TABLE t (k text PRIMARY KEY, a int, g int GENERATED ALWAYS AS (a * 2) STORED);
+    INSERT INTO t (k, a) VALUES ('x', 1);
+    CREATE FUNCTION keep_old() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN OLD; END $$;
+    CREATE TRIGGER t_keep_old BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION keep_old();
+    UPDATE t SET k = 'y', a = 5 RETURNING k, a, g;
+    SELECT k, a, g FROM t;
+}
+expect {
+    x|1|2
+    x|1|2
 }
 
+# An integer primary key is the rowid of a table in tursopg, and a trigger
+# cannot set the rowid. So tursopg refuses RETURN OLD in a BEFORE UPDATE
+# trigger on such a table, because the row cannot keep its old key.
 @compat-gap "syntax:plpgsql-return"
+test before-update-trigger-returns-old-on-integer-primary-key {
+    CREATE TABLE t (id int PRIMARY KEY, v text);
+    INSERT INTO t VALUES (1, 'x');
+    CREATE FUNCTION keep_old() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN OLD; END $$;
+    CREATE TRIGGER t_keep_old BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION keep_old();
+    UPDATE t SET id = 2, v = 'y';
+    SELECT id, v FROM t;
+}
+expect {
+    1|x
+}
+@sqlstate 0A000
+expect @tursopg error {
+    RETURN OLD in BEFORE UPDATE trigger "t_keep_old" on a table with an integer primary key is not supported
+}
+
 test before-delete-trigger-returns-old {
     CREATE TABLE t (a int);
     INSERT INTO t VALUES (1), (2);
@@ -111,14 +127,10 @@ test before-delete-trigger-returns-old {
 expect {
     2
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
 # The DELETE skips both rows, so RETURNING gives no row. The runner joins the
 # rows of all statements into one answer. RETURNING gives rows of another form
 # than the SELECT, so a DELETE that removes the rows gives another answer.
-@compat-gap "syntax:plpgsql-return"
 test before-delete-trigger-returns-null {
     CREATE TABLE t (a int);
     INSERT INTO t VALUES (1), (2);
@@ -130,9 +142,6 @@ test before-delete-trigger-returns-null {
 expect {
     1
     2
-}
-@sqlstate 0A000
-expect @tursopg error {
 }
 
 # PostgreSQL finds the missing RETURN when the function runs, not when
@@ -173,7 +182,6 @@ expect @tursopg error {
 
 # CREATE TRIGGER
 
-@compat-gap "syntax:create-trigger"
 test execute-procedure {
     CREATE TABLE t (a int);
     CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
@@ -184,11 +192,7 @@ test execute-procedure {
 expect {
     0
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:create-trigger"
 test one-function-for-two-tables {
     CREATE TABLE t (a int);
     CREATE TABLE u (a int);
@@ -202,11 +206,26 @@ test one-function-for-two-tables {
 expect {
     0|0
 }
-@sqlstate 0A000
-expect @tursopg error {
+
+# Each trigger writes the old row of its own table.
+test one-function-returns-old-for-two-tables {
+    CREATE TABLE t (a int);
+    CREATE TABLE u (b text, c int);
+    INSERT INTO t VALUES (1);
+    INSERT INTO u VALUES ('x', 2);
+    CREATE FUNCTION keep_old() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN OLD; END $$;
+    CREATE TRIGGER t_keep_old BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION keep_old();
+    CREATE TRIGGER u_keep_old BEFORE UPDATE ON u FOR EACH ROW EXECUTE FUNCTION keep_old();
+    UPDATE t SET a = 10;
+    UPDATE u SET b = 'y', c = 20;
+    SELECT a FROM t;
+    SELECT b, c FROM u;
+}
+expect {
+    1
+    x|2
 }
 
-@compat-gap "syntax:create-trigger"
 test trigger-function-and-table-in-other-schema {
     CREATE SCHEMA app;
     CREATE TABLE app.t (a int);
@@ -217,9 +236,6 @@ test trigger-function-and-table-in-other-schema {
 }
 expect {
     0
-}
-@sqlstate 0A000
-expect @tursopg error {
 }
 
 test trigger-function-of-wrong-type {
@@ -378,8 +394,7 @@ expect {
 expect @tursopg error {
 }
 
-# A trigger fires only for the event that it names. tursopg cannot run a
-# trigger function yet: a statement that fires a trigger fails with 0A000.
+# A trigger fires only for the event that it names.
 test statements-of-other-events-fire-no-trigger {
     CREATE TABLE t (a int);
     INSERT INTO t VALUES (1);
@@ -886,6 +901,45 @@ expect {
 expect @tursopg error {
 }
 
+# A BEFORE trigger of the child table that returns NULL skips the row of a
+# foreign key action, and PostgreSQL keeps the child row without its parent.
+# tursopg checks the foreign key after the action, and fails the statement.
+@compat-gap "syntax:foreign-key"
+test on-delete-cascade-skipped-by-trigger-of-child-table {
+    CREATE TABLE parents (id int PRIMARY KEY);
+    CREATE TABLE children (id int PRIMARY KEY, parent_id int REFERENCES parents (id) ON DELETE CASCADE);
+    INSERT INTO parents VALUES (1);
+    INSERT INTO children VALUES (10, 1);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER children_skip BEFORE DELETE ON children FOR EACH ROW EXECUTE FUNCTION skip_row();
+    DELETE FROM parents;
+    SELECT (SELECT count(*) FROM parents), (SELECT count(*) FROM children);
+}
+expect {
+    0|1
+}
+@sqlstate 23503
+expect @tursopg error {
+}
+
+@compat-gap "syntax:foreign-key"
+test on-update-cascade-skipped-by-trigger-of-child-table {
+    CREATE TABLE parents (id int PRIMARY KEY);
+    CREATE TABLE children (id int PRIMARY KEY, parent_id int REFERENCES parents (id) ON UPDATE CASCADE);
+    INSERT INTO parents VALUES (1);
+    INSERT INTO children VALUES (10, 1);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER children_skip BEFORE UPDATE ON children FOR EACH ROW EXECUTE FUNCTION skip_row();
+    UPDATE parents SET id = 2;
+    SELECT (SELECT id FROM parents), (SELECT parent_id FROM children);
+}
+expect {
+    2|1
+}
+@sqlstate 23503
+expect @tursopg error {
+}
+
 # Transactions. The writes of a trigger are part of the transaction of the
 # statement that runs it.
 
@@ -971,7 +1025,6 @@ expect {
     1
 }
 
-@compat-gap "syntax:create-function"
 test replaced-trigger-function-takes-effect {
     CREATE TABLE t (a int);
     CREATE FUNCTION check_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
@@ -984,11 +1037,7 @@ test replaced-trigger-function-takes-effect {
 expect {
     2
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:drop-table"
 test drop-table-drops-its-triggers {
     CREATE TABLE t (a int);
     CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
@@ -1003,11 +1052,7 @@ test drop-table-drops-its-triggers {
 expect {
     1
 }
-@sqlstate 0A000
-expect @tursopg error {
-}
 
-@compat-gap "syntax:alter-table"
 test renamed-table-keeps-its-triggers {
     CREATE TABLE t (a int);
     CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
@@ -1018,9 +1063,6 @@ test renamed-table-keeps-its-triggers {
 }
 expect {
     0
-}
-@sqlstate 0A000
-expect @tursopg error {
 }
 
 @compat-gap "syntax:alter-table"

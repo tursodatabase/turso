@@ -153,10 +153,15 @@ END;
 
 In the PostgreSQL frontend, `CREATE TRIGGER name BEFORE { INSERT | UPDATE |
 DELETE } ON table FOR EACH ROW EXECUTE FUNCTION f(arguments)` stores a trigger
-that executes a PL/pgSQL trigger function in `pg_catalog.pg_trigger`. The
-frontend cannot run a trigger function yet: a statement that fires the trigger
-fails with SQLSTATE `0A000`. Other forms of the statement, such as `AFTER`,
-`FOR EACH STATEMENT`, `UPDATE OF` and `WHEN`, also fail with `0A000`.
+that executes a PL/pgSQL trigger function in `pg_catalog.pg_trigger`. A
+statement that fires the trigger runs the function for each row. The function
+can only return `NEW`, `OLD` or `NULL`, and its first `RETURN` decides what
+the statement does with the row, as in PostgreSQL: `NULL` skips the row, and
+`OLD` makes an `UPDATE` write the old row. On a table with an integer primary
+key, a `BEFORE UPDATE` trigger whose function returns `OLD` fails with
+SQLSTATE `0A000`. `TRUNCATE` fires no trigger. Other forms of the
+statement, such as `AFTER`, `FOR EACH STATEMENT`, `UPDATE OF` and `WHEN`, also
+fail with `0A000`.
 
 ## Examples
 

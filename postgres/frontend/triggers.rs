@@ -11,14 +11,14 @@
 //! [`PgTriggerData`]. Core knows a trigger by its `Arc`, so the state gives
 //! the same `Arc` at each call of [`turso_core::Dialect::table_triggers`].
 //!
-//! tursopg cannot run a trigger function yet, so a statement that fires such
-//! a trigger fails with 0A000 (see [`crate::trigger_body`]).
+//! A statement that fires such a trigger runs the body that
+//! [`crate::plpgsql`] compiles from the trigger function.
 
 use std::sync::Arc;
 
 use turso_core::ast;
 use turso_core::namespace::NamespaceId;
-use turso_core::schema::{RelationKind, Schema, Trigger};
+use turso_core::schema::{BTreeTable, RelationKind, Schema, Trigger};
 use turso_core::{
     CatalogApply, CmdContext, Connection, CreateFunctionTrigger, DropFunctionTrigger, Insn,
     LimboError, Numeric, ProgramBuilder, Result, Value, MAIN_DB_ID, TEMP_DB_ID,
@@ -80,6 +80,39 @@ impl PgTriggerData {
     /// The data of `trigger`, None for a trigger of `sqlite_schema`.
     pub(crate) fn of(trigger: &Trigger) -> Option<&Self> {
         trigger.catalog_data().downcast_ref()
+    }
+
+    /// The trigger function of the trigger in `schema`, the schema whose
+    /// state has the trigger. DROP FUNCTION does not drop a function that a
+    /// trigger executes, so only a damaged catalog has a trigger without its
+    /// function.
+    pub(crate) fn function<'a>(&self, schema: &'a Schema) -> Result<&'a Arc<SqlFunction>> {
+        schema_state(schema)
+            .and_then(|state| {
+                state
+                    .functions
+                    .iter()
+                    .find(|function| function.oid == self.function_oid)
+            })
+            .ok_or_else(|| {
+                LimboError::Corrupt(format!(
+                    "the trigger {} of {} executes the function {}, which does not exist",
+                    self.oid,
+                    PgTrigger::NAME,
+                    self.function_oid
+                ))
+            })
+    }
+
+    /// The table of the trigger in `schema`, the schema whose state has the
+    /// trigger.
+    pub(crate) fn table(&self, schema: &Schema) -> Arc<BTreeTable> {
+        stored_triggers(schema)
+            .find(|(_, _, data)| data.oid == self.oid)
+            .and_then(|(class, _, _)| {
+                schema.get_btree_table(class.relnamespace, class.engine_name.as_deref()?)
+            })
+            .expect("the schema state of a trigger has the table of the trigger")
     }
 }
 
@@ -767,10 +800,7 @@ pub(crate) fn trigger_definition(conn: &Connection, oid: i64, pretty: bool) -> O
             quote_identifier(&class.relname)
         )
     };
-    let function = schema_state(&schema)?
-        .functions
-        .iter()
-        .find(|function| function.oid == data.function_oid)?;
+    let function = data.function(&schema).ok()?;
     let function_name =
         qualified_function_name(schema.namespace_name(function.namespace)?, &function.name);
     let function = crate::sql_functions::printed_call(conn, &function_name, 0)?.name;
