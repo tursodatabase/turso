@@ -4126,7 +4126,7 @@ pub(crate) fn halt(
             // errors (e.g. WriteWriteConflict) to the writer's own step
             // instead of whichever sibling happens to finish last.
             if let Some(cdc_info) = state.pending_cdc_info.take() {
-                connection.set_capture_data_changes_info(cdc_info);
+                connection.set_capture_data_changes_info(*cdc_info);
             }
             if program.change_cnt_on {
                 connection.set_changes(state.n_change.load(Ordering::SeqCst));
@@ -4147,7 +4147,7 @@ pub(crate) fn halt(
         index_method_register_transaction_all(state, connection)?;
         // Apply deferred CDC state after successful statement completion
         if let Some(cdc_info) = state.pending_cdc_info.take() {
-            connection.set_capture_data_changes_info(cdc_info);
+            connection.set_capture_data_changes_info(*cdc_info);
         }
         if program.change_cnt_on {
             connection.set_changes(state.n_change.load(Ordering::SeqCst));
@@ -15832,7 +15832,7 @@ pub(super) fn op_init_cdc_version(
     if state.active_op_state.init_cdc_version().is_none() {
         // "off" — disable CDC (table and version entry are preserved).
         if CaptureDataChangesInfo::parse(cdc_mode, None)?.is_none() {
-            state.pending_cdc_info = Some(None);
+            state.pending_cdc_info = Some(Box::new(None));
             state.pc += 1;
             return Ok(InsnFunctionStepResult::Step);
         }
@@ -15847,7 +15847,7 @@ pub(super) fn op_init_cdc_version(
             })
         {
             let opts = CaptureDataChangesInfo::parse(cdc_mode, info.version)?;
-            state.pending_cdc_info = Some(opts);
+            state.pending_cdc_info = Some(Box::new(opts));
             state.pc += 1;
             return Ok(InsnFunctionStepResult::Step);
         }
@@ -15980,7 +15980,7 @@ fn drive_init_cdc_version(
                     // Defer enabling CDC until the program completes
                     // successfully (Halt). Ensures rollback leaves the
                     // connection's CDC state unchanged.
-                    state.pending_cdc_info = Some(opts);
+                    state.pending_cdc_info = Some(Box::new(opts));
                     state.active_op_state.clear();
                     state.pc += 1;
                     return Ok(InsnFunctionStepResult::Step);
