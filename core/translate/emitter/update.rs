@@ -2427,8 +2427,6 @@ fn emit_update_index_and_fk_checks(
             all_index_cursors,
             rowid_set_clause_reg.expect("rowid_set_clause_reg must be set"),
             beg,
-            check_rowid_not_exists_label
-                .expect("check_rowid_not_exists_label must be set when rowid is updated"),
             recheck_after_replace_reg,
             update_namespace,
             t_ctx,
@@ -2436,6 +2434,10 @@ fn emit_update_index_and_fk_checks(
     }
 
     // ---- Phase 1: Constraint checks + new key build ----
+    // Phase 1 does not read the row under update from the table cursor. A
+    // REPLACE delete moves the table cursor, and its triggers or foreign key
+    // actions can delete the row under update. As in SQLite, all checks run
+    // before the table cursor goes back to that row.
     let mut seen_replace = false;
     for (index, (idx_cursor_id, record_reg)) in indexes_to_update.iter().zip(index_cursors) {
         let new_satisfies_where = if index.where_clause.is_some() {
@@ -2583,13 +2585,6 @@ fn emit_update_index_and_fk_checks(
                     });
                 }
                 ResolveType::Replace => {
-                    let original_rowid_reg = program.alloc_register();
-                    program.emit_insn(Insn::Copy {
-                        src_reg: beg,
-                        dst_reg: original_rowid_reg,
-                        extra_amount: 0,
-                    });
-
                     // Seek to the conflicting row
                     let after_delete_label = program.allocate_label();
                     program.emit_insn(Insn::SeekRowid {
@@ -2630,15 +2625,6 @@ fn emit_update_index_and_fk_checks(
                     }
 
                     program.preassign_label_to_next_insn(after_delete_label);
-
-                    // Seek back to the original row we're updating. A foreign
-                    // key action run by the delete may have deleted it; then
-                    // skip it, like SQLite.
-                    program.emit_insn(Insn::SeekRowid {
-                        cursor_id: target_table_cursor_id,
-                        src_reg: original_rowid_reg,
-                        target_pc: skip_row_label,
-                    });
                 }
                 _ => {
                     // ABORT/FAIL/ROLLBACK behavior
@@ -2682,18 +2668,17 @@ fn emit_update_index_and_fk_checks(
             all_index_cursors,
             rowid_set_clause_reg.expect("rowid_set_clause_reg must be set"),
             beg,
-            check_rowid_not_exists_label
-                .expect("check_rowid_not_exists_label must be set when rowid is updated"),
             recheck_after_replace_reg,
             update_namespace,
             t_ctx,
         )?;
     }
 
-    // Foreign key actions run by a REPLACE delete can insert a row that
-    // conflicts with the new row again. When any REPLACE delete ran, check the
-    // rowid and every UNIQUE index once more, failing with ABORT on a
-    // conflict, like SQLite's `sqlite3GenerateConstraintChecks`.
+    // The DELETE triggers and the foreign key actions of a REPLACE delete can
+    // write a row that conflicts with the new row again. When any REPLACE
+    // delete ran, check the rowid and every UNIQUE index once more, failing
+    // with ABORT on a conflict, like SQLite's `sqlite3GenerateConstraintChecks`.
+    // As in SQLite, the checks run also when the row under update is gone.
     if let Some(recheck_reg) = recheck_after_replace_reg {
         let recheck_done = program.allocate_label();
         program.emit_insn(Insn::IfNot {
@@ -2723,13 +2708,6 @@ fn emit_update_index_and_fk_checks(
                 ResolveType::Abort,
             );
             program.preassign_label_to_next_insn(rowid_ok);
-            // NotExists moved the table cursor off the row under update.
-            program.emit_insn(Insn::NotExists {
-                cursor: target_table_cursor_id,
-                rowid_reg: beg,
-                target_pc: check_rowid_not_exists_label
-                    .expect("check_rowid_not_exists_label must be set when rowid is updated"),
-            });
         }
         for (index, ctx) in indexes_to_update.iter().zip(idx_phase_ctxs.iter()) {
             if !index.unique {
@@ -2773,6 +2751,21 @@ fn emit_update_index_and_fk_checks(
             program.preassign_label_to_next_insn(index_ok);
         }
         program.preassign_label_to_next_insn(recheck_done);
+    }
+
+    // The REPLACE deletes and the checks of the rowid moved the table cursor.
+    // As in SQLite (sqlite3Update, after sqlite3GenerateConstraintChecks), it
+    // goes back to the row under update only after all the checks. The FK
+    // checks and Phase 2 read the old row from it. If a trigger or a foreign
+    // key action deleted the row, the UPDATE skips it. Without the label of a
+    // missing row, for example when a false WHERE clause makes the UPDATE read
+    // the table directly, it goes to the next row, as SQLite's labelContinue.
+    if rowid_replace || seen_replace {
+        program.emit_insn(Insn::NotExists {
+            cursor: target_table_cursor_id,
+            rowid_reg: beg,
+            target_pc: check_rowid_not_exists_label.unwrap_or(skip_row_label),
+        });
     }
 
     // This is the first point where FK counter changes are safe:
@@ -2894,8 +2887,8 @@ fn emit_update_index_and_fk_checks(
     Ok(())
 }
 
-/// Delete the row that holds the new rowid, if it is not the row under update,
-/// then seek back to the row under update.
+/// Delete the row that holds the new rowid, if it is not the row under update.
+/// The table cursor stays where the delete leaves it.
 #[expect(clippy::too_many_arguments)]
 fn emit_rowid_replace<'a>(
     program: &mut ProgramBuilder,
@@ -2906,7 +2899,6 @@ fn emit_rowid_replace<'a>(
     all_index_cursors: &[(Arc<Index>, usize)],
     new_rowid_reg: usize,
     old_rowid_reg: usize,
-    row_not_found_label: BranchOffset,
     recheck_after_replace_reg: Option<usize>,
     update_namespace: NamespaceRef,
     t_ctx: &mut TranslateCtx<'a>,
@@ -2939,11 +2931,6 @@ fn emit_rowid_replace<'a>(
         recheck_after_replace_reg,
     )?;
     program.preassign_label_to_next_insn(no_rowid_conflict_label);
-    program.emit_insn(Insn::NotExists {
-        cursor: target_table_cursor_id,
-        rowid_reg: old_rowid_reg,
-        target_pc: row_not_found_label,
-    });
     Ok(())
 }
 

@@ -163,6 +163,28 @@ expect error {
     UNIQUE constraint failed: t.b
 }
 
+# The WHERE clause is always false, so the UPDATE reads no row, and the
+# planner reads the table directly instead of a write set of rows. The code
+# after the checks of REPLACE still goes to the next row when the row under
+# update is gone, as SQLite's labelContinue.
+test update-or-replace-with-false-where {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE, c);
+    INSERT INTO t VALUES(1, 1, 5), (2, 2, 5);
+    UPDATE OR REPLACE t SET b = 1 WHERE 0;
+    UPDATE OR REPLACE t SET b = 1 WHERE 'x';
+    CREATE TABLE u(x UNIQUE ON CONFLICT REPLACE, y);
+    INSERT INTO u VALUES(1, 'p'), (2, 'q');
+    UPDATE u SET x = 1 WHERE 0;
+    SELECT * FROM t;
+    SELECT x, y FROM u;
+}
+expect {
+    1|1|5
+    2|2|5
+    1|p
+    2|q
+}
+
 # With foreign keys, the BEFORE trigger sees the child rows, the ON DELETE
 # CASCADE action deletes them, and the AFTER trigger sees that they are gone.
 test replace-delete-triggers-and-foreign-key-actions {
@@ -342,11 +364,11 @@ expect {
     2|50
 }
 
-# Known difference: a DELETE trigger that REPLACE fires deletes the row that
-# the UPDATE changes, and writes a row whose UNIQUE value is the new value of
-# that row. SQLite then deletes the row of the trigger too, and the table has
-# no row. Turso keeps the row of the trigger.
-@skip "UPDATE OR REPLACE after a trigger that deletes the updated row: Turso keeps 5|x"
+# A DELETE trigger that REPLACE fires deletes the row that the UPDATE changes,
+# and writes a row whose UNIQUE value is the new value of that row. As in
+# SQLite, the UPDATE does all of its checks before it skips the deleted row.
+# Thus the check of the UNIQUE index deletes the row of the trigger too, and
+# the table has no row.
 test update-or-replace-delete-trigger-writes-new-unique-value {
     PRAGMA recursive_triggers = true;
     CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE);
@@ -362,11 +384,9 @@ expect {
     0
 }
 
-# Known difference: when the trigger writes a row with the new rowid, SQLite
-# checks the rowid again after the triggers of REPLACE, and the UPDATE fails
-# (the recheck in sqlite3GenerateConstraintChecks). Turso keeps the row of
-# the trigger.
-@skip "UPDATE OR REPLACE after a trigger that deletes the updated row: Turso keeps 2|z"
+# The trigger writes a row with the new rowid. After the triggers of REPLACE,
+# the rowid is checked again, also when the row under update is gone, and the
+# UPDATE fails (the recheck in sqlite3GenerateConstraintChecks).
 test update-or-replace-delete-trigger-writes-new-rowid {
     PRAGMA recursive_triggers = true;
     CREATE TABLE t(a INTEGER PRIMARY KEY, b);
@@ -379,6 +399,85 @@ test update-or-replace-delete-trigger-writes-new-rowid {
 }
 expect error {
     ^UNIQUE constraint failed: t\.a$
+}
+
+# The REPLACE of the INTEGER PRIMARY KEY comes from the table definition, so it
+# runs after the check of the UNIQUE index. The rowid is checked again after
+# its triggers in the same way.
+test update-rowid-replace-of-table-delete-trigger-writes-new-rowid {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b UNIQUE);
+    INSERT INTO t VALUES(1, 'x'), (2, 'y');
+    CREATE TRIGGER d AFTER DELETE ON t WHEN old.a = 2 BEGIN
+        DELETE FROM t WHERE a = 1;
+        INSERT INTO t VALUES(2, 'z');
+    END;
+    UPDATE t SET a = 2 WHERE a = 1;
+}
+expect error {
+    ^UNIQUE constraint failed: t\.a$
+}
+
+# Without PRAGMA recursive_triggers, the foreign key actions of a REPLACE
+# delete also make the UPDATE check the keys again. Here the trigger of the
+# child table deletes the row under update and writes a row with its new
+# rowid.
+test update-or-replace-fk-action-writes-new-rowid {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, k);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id) ON DELETE CASCADE);
+    CREATE TRIGGER cd AFTER DELETE ON c BEGIN
+        DELETE FROM p WHERE id = 1;
+        INSERT INTO p VALUES(2, 'z');
+    END;
+    INSERT INTO p VALUES(1, 'x'), (2, 'y');
+    INSERT INTO c VALUES(10, 2);
+    UPDATE OR REPLACE p SET id = 2 WHERE id = 1;
+}
+expect error {
+    ^UNIQUE constraint failed: p\.id$
+}
+
+# The same for a conflict on a UNIQUE index. The table has no DELETE triggers
+# that REPLACE fires, so the cursor of the UPDATE is not pinned, and the
+# trigger of the child table can write the table.
+test update-or-replace-fk-action-writes-new-unique-value {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, k UNIQUE);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pk REFERENCES p(k) ON DELETE CASCADE);
+    CREATE TRIGGER cd AFTER DELETE ON c BEGIN
+        DELETE FROM p WHERE id = 1;
+        INSERT INTO p VALUES(100, 'y');
+    END;
+    INSERT INTO p VALUES(1, 'x'), (2, 'y');
+    INSERT INTO c VALUES(10, 'y');
+    UPDATE OR REPLACE p SET k = 'y' WHERE id = 1;
+}
+expect error {
+    ^UNIQUE constraint failed: p\.k$
+}
+
+# The action of the first REPLACE delete deletes the row under update, and the
+# action of the second one writes a row with the same rowid. The checks after
+# the actions pass, so the UPDATE does not skip the row: it changes the row
+# that the action wrote.
+test update-or-replace-fk-actions-delete-and-write-row-under-update {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, k UNIQUE, v);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id) ON DELETE CASCADE);
+    CREATE TABLE d(id INTEGER PRIMARY KEY, pk REFERENCES p(k) ON DELETE CASCADE);
+    CREATE TRIGGER cd AFTER DELETE ON c BEGIN DELETE FROM p WHERE id = 1; END;
+    CREATE TRIGGER dd AFTER DELETE ON d BEGIN INSERT INTO p VALUES(1, 'q', 'again'); END;
+    INSERT INTO p VALUES(1, 'x', 'one'), (2, 'y', 'two'), (3, 'z', 'three');
+    INSERT INTO c VALUES(10, 2);
+    INSERT INTO d VALUES(20, 'z');
+    UPDATE OR REPLACE p SET id = 2, k = 'z' WHERE id = 1;
+    SELECT * FROM p;
+    PRAGMA integrity_check;
+}
+expect {
+    2|z|one
+    ok
 }
 
 # The row that REPLACE deletes is the root of an ON DELETE CASCADE chain in
@@ -456,4 +555,21 @@ test replace-without-recursive-triggers-keeps-child-rows {
 }
 expect error {
     FOREIGN KEY constraint failed
+}
+
+setup update_or_replace_with_delete_trigger {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE);
+    CREATE TABLE log(x);
+    CREATE TRIGGER d AFTER DELETE ON t BEGIN INSERT INTO log VALUES(old.a); END;
+}
+
+# The order of the checks is the order of SQLite: the rowid and then the UNIQUE
+# index, each with its REPLACE delete and its DELETE trigger. Then the rowid
+# and the index are checked again. Last, the table cursor goes back to the row
+# under update, and the UPDATE skips the row if it is gone.
+@setup update_or_replace_with_delete_trigger
+@skip-if mvcc "MVCC uses negative root page numbers, so the bytecode snapshot differs"
+snapshot update-or-replace-checks-keys-again-after-delete-triggers {
+    UPDATE OR REPLACE t SET a = 2 WHERE a = 1;
 }
