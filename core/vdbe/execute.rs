@@ -1566,7 +1566,7 @@ pub(super) fn op_vopen(
         ),
         _ => {
             let cursor = virtual_table.open(connection.clone())?;
-            slot.replace(Cursor::Virtual(cursor));
+            slot.replace(Cursor::Virtual(Box::new(cursor)));
         }
     }
     state.pc += 1;
