@@ -314,7 +314,7 @@ set test_files {
   indexexpr2           fail
   indexexpr3           fail
   init                 fail
-  insert               fail
+  insert               pass
   insert2              pass
   insert3              pass
   insert4              fail

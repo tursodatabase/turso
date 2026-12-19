@@ -2652,6 +2652,9 @@ pub enum PragmaName {
     PageSize,
     /// make connection query only
     QueryOnly,
+    /// When ON, a trigger can fire again while it runs, and the rows that
+    /// REPLACE deletes fire the DELETE triggers of their table.
+    RecursiveTriggers,
     /// Returns schema version of the database file.
     SchemaVersion,
     /// Deprecated: control whether unaliased column names omit the table name prefix

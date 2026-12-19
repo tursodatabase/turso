@@ -1174,9 +1174,13 @@ fn insert_journal_decisions(tmp_db: TempDatabase) -> anyhow::Result<()> {
         &conn,
         &[
             // RETURNING computes its expressions after the row is written,
-            // also when the statement writes one row.
-            ("INSERT INTO t VALUES (1, 2) RETURNING a", true),
-            ("INSERT INTO t VALUES (1, 2), (3, 4) RETURNING a", true),
+            // also when the statement writes one row. As in SQLite
+            // (usesStmtJournal in EXPLAIN), an expression that can fail, such
+            // as a function call, needs a statement journal, and a column
+            // does not.
+            ("INSERT INTO t VALUES (1, 2) RETURNING a", false),
+            ("INSERT INTO t VALUES (1, 2), (3, 4) RETURNING a", false),
+            ("INSERT INTO t VALUES (1, 2) RETURNING abs(a)", true),
             ("INSERT INTO t SELECT a, b FROM t", false),
             // A DO UPDATE always runs with ABORT.
             (
@@ -1219,20 +1223,64 @@ fn update_and_delete_journal_decisions(tmp_db: TempDatabase) -> anyhow::Result<(
     assert_journal_decisions(
         &conn,
         &[
-            ("UPDATE t SET a = 1 RETURNING a", true),
-            ("UPDATE t SET a = 1 WHERE rowid = 1 RETURNING a", true),
+            // As for INSERT: only a RETURNING expression that can fail needs a
+            // statement journal.
+            ("UPDATE t SET a = 1 RETURNING a", false),
+            ("UPDATE t SET a = 1 WHERE rowid = 1 RETURNING a", false),
+            ("UPDATE t SET a = 1 RETURNING abs(a)", true),
             ("UPDATE t SET a = abs(b)", true),
             ("UPDATE u SET y = 'z'", true),
             ("UPDATE OR IGNORE u SET y = 'z'", false),
             ("UPDATE OR FAIL u SET y = 'z'", false),
             ("UPDATE OR REPLACE u SET y = 'z'", true),
-            ("DELETE FROM t RETURNING a", true),
-            ("DELETE FROM t WHERE rowid = 1 RETURNING a", true),
+            ("DELETE FROM t RETURNING a", false),
+            ("DELETE FROM t WHERE rowid = 1 RETURNING a", false),
+            ("DELETE FROM t WHERE rowid = 1 RETURNING abs(a)", true),
             ("DELETE FROM t WHERE abs(a) = 1", true),
             // A DELETE does not check NOT NULL and UNIQUE constraints.
             ("DELETE FROM u", false),
         ],
     );
+    Ok(())
+}
+
+/// As in SQLite, a statement whose RETURNING expressions cannot fail opens no
+/// statement journal. So in an explicit transaction, an error that the
+/// analysis does not expect keeps the rows that the statement changed before
+/// it, also with RETURNING: the trigger depth limit, or a STRICT type error.
+/// The results are those of sqlite3 3.50.4.
+#[turso_macros::test(mvcc)]
+fn returning_keeps_rows_after_error_without_journal(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE f(pk INTEGER PRIMARY KEY, r REAL)")?;
+    conn.execute(
+        "CREATE TRIGGER tr AFTER UPDATE ON f BEGIN UPDATE f SET r = 2.5 WHERE pk = 6; END",
+    )?;
+    conn.execute("INSERT INTO f VALUES (6, 6.5), (8, 8.5)")?;
+    conn.execute("PRAGMA recursive_triggers = ON")?;
+    // A low limit keeps the recursion within the stack of a test thread.
+    conn.set_trigger_depth_limit(5);
+    conn.execute("BEGIN")?;
+    let err = conn
+        .execute("UPDATE f SET r = 1 WHERE pk = 8 RETURNING 1")
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("too many levels of trigger recursion"),
+        "{err}"
+    );
+    assert_eq!(query_rows(&conn, "SELECT * FROM f"), vec!["6|2.5", "8|1.0"]);
+    conn.execute("COMMIT")?;
+
+    conn.execute("CREATE TABLE s(a INTEGER PRIMARY KEY, b INTEGER) STRICT")?;
+    conn.execute("INSERT INTO s VALUES (1, 1), (2, 2)")?;
+    conn.execute("BEGIN")?;
+    let err = conn
+        .execute("UPDATE s SET b = CASE a WHEN 2 THEN 'x' ELSE 10 END RETURNING a")
+        .unwrap_err();
+    assert!(err.to_string().contains("cannot store TEXT value"), "{err}");
+    assert_eq!(query_rows(&conn, "SELECT * FROM s"), vec!["1|10", "2|2"]);
+    conn.execute("COMMIT")?;
     Ok(())
 }
 

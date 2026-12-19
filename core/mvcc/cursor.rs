@@ -611,6 +611,9 @@ pub struct MvccLazyCursor<Clock: LogicalClock + 'static, A: ConcurrentAllocator 
     /// The work counters of the statement that opened the cursor.
     /// See [`crate::vdbe::metrics::CursorWork`].
     work: CursorWorkHandle,
+    /// Whether the cursor is pinned (see [CursorTrait::set_pinned]).
+    /// `tx_shared` records the table of each pinned cursor.
+    pinned: bool,
 }
 
 pub(crate) enum NextRowidResult {
@@ -743,6 +746,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             tx_shared,
             mvcc_peek_tx_writes: 0,
             work: new_cursor_work_handle(),
+            pinned: false,
         })
     }
 
@@ -1998,6 +2002,11 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> Drop for MvccLazyCur
         // while paused at an op_new_rowid IO yield. end_new_rowid is a no-op
         // when creating_new_rowid is false, so this is safe in every case.
         self.end_new_rowid();
+        // A statement that fails between CursorLock and CursorUnlock drops
+        // the cursor while it is pinned. Its pin must not stay in the
+        // transaction. For a cursor that is not pinned, set_pinned does
+        // nothing.
+        self.set_pinned(false);
     }
 }
 
@@ -2211,6 +2220,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
     /// Insert a row into the table or index.
     /// Sets the cursor to the inserted row.
     fn insert(&mut self, key: &BTreeKey) -> IOResultOr<()> {
+        self.check_no_other_cursor_is_pinned()?;
         let row_id = match key {
             BTreeKey::TableRowId((rowid, _)) => RowID::new(self.table_id, RowKey::Int(*rowid)),
             BTreeKey::IndexKey(record) => {
@@ -2315,6 +2325,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
     }
 
     fn delete(&mut self) -> IOResultOr<()> {
+        self.check_no_other_cursor_is_pinned()?;
         let (rowid, in_btree) = match self.get_current_pos() {
             CursorPosition::Loaded {
                 row_id, in_btree, ..
@@ -2647,6 +2658,35 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
     /// Returns true if this cursor operates in MVCC mode.
     fn is_mvcc(&self) -> bool {
         true
+    }
+
+    fn set_pinned(&mut self, pinned: bool) {
+        if self.pinned != pinned {
+            self.pinned = pinned;
+            self.tx_shared.set_cursor_pinned(self.table_id, pinned);
+        }
+    }
+
+    fn is_pinned(&self) -> bool {
+        self.pinned
+    }
+}
+
+impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock, A> {
+    /// Fails when another cursor of the transaction is pinned on the table
+    /// of this cursor, before a write through this cursor. As in SQLite
+    /// (saveAllCursors gives SQLITE_CONSTRAINT_PINNED), the write fails
+    /// with "constraint failed". A cursor is pinned while the DELETE
+    /// triggers of a REPLACE in an UPDATE run. The UPDATE keeps the values
+    /// and the index keys of the row that it updates, and writes them after
+    /// the triggers. A trigger that changed the table could make them stale,
+    /// and the UPDATE would then write index entries that do not match the
+    /// row.
+    fn check_no_other_cursor_is_pinned(&self) -> Result<()> {
+        if self.tx_shared.pinned_cursors_on(self.table_id) > usize::from(self.pinned) {
+            return Err(LimboError::Constraint("constraint failed".to_string()));
+        }
+        Ok(())
     }
 }
 

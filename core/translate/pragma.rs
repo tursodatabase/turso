@@ -7,6 +7,7 @@ use crate::ast::{self, Expr, Literal};
 use crate::sync::Arc;
 use crate::turso_soft_unreachable;
 use chrono::Datelike;
+use std::borrow::Cow;
 use turso_macros::{match_ignore_ascii_case, turso_debug_assert};
 
 use super::foreign_key_check::translate_foreign_key_check;
@@ -350,25 +351,10 @@ fn update_pragma(
     program: &mut ProgramBuilder,
 ) -> crate::Result<TransactionMode> {
     let database_id = namespace.database_id;
-    let parse_pragma_enabled = |expr: &ast::Expr| -> bool {
-        if let Expr::Literal(Literal::Numeric(n)) = expr {
-            return !matches!(n.as_str(), "0");
-        };
-        let name_bytes = match expr {
-            Expr::Literal(Literal::Keyword(name)) => name.as_bytes(),
-            Expr::Name(name) | Expr::Id(name) => name.as_str().as_bytes(),
-            _ => "".as_bytes(),
-        };
-        match_ignore_ascii_case!(match name_bytes {
-            b"ON" | b"TRUE" | b"YES" | b"1" => true,
-            _ => false,
-        })
-    };
     match pragma {
         PragmaName::ApplicationId => {
-            let data = parse_signed_number(&value)?;
-            let Some(app_id_value) = pragma_int_value(&value, &data) else {
-                bail_parse_error!("expected integer, got {:?}", data);
+            let Some(app_id_value) = pragma_int_value(&value) else {
+                bail_parse_error!("expected integer, got {:?}", value);
             };
 
             program.emit_insn(Insn::SetCookie {
@@ -380,9 +366,8 @@ fn update_pragma(
             Ok(TransactionMode::Write)
         }
         PragmaName::BusyTimeout => {
-            let data = parse_signed_number(&value)?;
-            let Some(busy_timeout_ms) = pragma_int_value(&value, &data) else {
-                bail_parse_error!("expected integer, got {:?}", data);
+            let Some(busy_timeout_ms) = pragma_int_value(&value) else {
+                bail_parse_error!("expected integer, got {:?}", value);
             };
             let busy_timeout_ms = busy_timeout_ms.max(0);
             connection.set_busy_timeout(std::time::Duration::from_millis(busy_timeout_ms as u64));
@@ -399,15 +384,14 @@ fn update_pragma(
             )
         }
         PragmaName::CacheSize => {
-            let data = parse_signed_number(&value)?;
-            let Some(cache_size) = pragma_int_value(&value, &data) else {
+            let Some(cache_size) = pragma_int_value(&value) else {
                 bail_parse_error!("Invalid value for cache size pragma");
             };
             update_cache_size(i64::from(cache_size), pager, connection)?;
             Ok(TransactionMode::None)
         }
         PragmaName::CacheSpill => {
-            let enabled = parse_pragma_enabled(&value);
+            let enabled = pragma_flag_value(&value);
             connection.get_pager().set_spill_enabled(enabled);
             connection.bump_prepare_context_generation();
             Ok(TransactionMode::None)
@@ -459,12 +443,12 @@ fn update_pragma(
             )
         }
         PragmaName::FullColumnNames => {
-            let enabled = parse_pragma_enabled(&value);
+            let enabled = pragma_flag_value(&value);
             connection.set_pragma_flag(program, CompiledSetting::FullColumnNames, enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::ShortColumnNames => {
-            let enabled = parse_pragma_enabled(&value);
+            let enabled = pragma_flag_value(&value);
             connection.set_pragma_flag(program, CompiledSetting::ShortColumnNames, enabled);
             Ok(TransactionMode::None)
         }
@@ -472,9 +456,8 @@ fn update_pragma(
             Ok(TransactionMode::None)
         }
         PragmaName::WalAutocheckpoint => {
-            let data = parse_signed_number(&value)?;
-            let Some(frames) = pragma_int_value(&value, &data) else {
-                bail_parse_error!("expected integer, got {:?}", data);
+            let Some(frames) = pragma_int_value(&value) else {
+                bail_parse_error!("expected integer, got {:?}", value);
             };
             let frames = u32::try_from(frames).unwrap_or(0);
             connection.set_wal_autocheckpoint(frames);
@@ -529,9 +512,8 @@ fn update_pragma(
             Ok(TransactionMode::Read)
         }
         PragmaName::UserVersion => {
-            let data = parse_signed_number(&value)?;
-            let Some(version_value) = pragma_int_value(&value, &data) else {
-                bail_parse_error!("expected integer, got {:?}", data);
+            let Some(version_value) = pragma_int_value(&value) else {
+                bail_parse_error!("expected integer, got {:?}", value);
             };
 
             program.emit_insn(Insn::SetCookie {
@@ -561,8 +543,7 @@ fn update_pragma(
             unreachable!();
         }
         PragmaName::PageSize => {
-            let data = parse_signed_number(&value)?;
-            let Some(page_size) = pragma_int_value(&value, &data) else {
+            let Some(page_size) = pragma_int_value(&value) else {
                 bail_parse_error!("Invalid value for page size pragma");
             };
             // A negative size is invalid, so it reads as 0 like an out-of-range one.
@@ -699,7 +680,7 @@ fn update_pragma(
             Ok(TransactionMode::None)
         }
         PragmaName::DataSyncRetry => {
-            let retry_enabled = parse_pragma_enabled(&value);
+            let retry_enabled = pragma_flag_value(&value);
             connection.set_data_sync_retry(retry_enabled);
             Ok(TransactionMode::None)
         }
@@ -730,7 +711,7 @@ fn update_pragma(
             Ok(TransactionMode::None)
         }
         PragmaName::MvccGroupCommit => {
-            connection.set_mvcc_group_commit(parse_pragma_enabled(&value))?;
+            connection.set_mvcc_group_commit(pragma_flag_value(&value))?;
             Ok(TransactionMode::None)
         }
         PragmaName::FtsMergeThreshold => {
@@ -745,39 +726,44 @@ fn update_pragma(
         }
         PragmaName::ForeignKeys => {
             if connection.get_auto_commit() {
-                let enabled = parse_pragma_enabled(&value);
+                let enabled = pragma_flag_value(&value);
                 connection.set_pragma_flag(program, CompiledSetting::ForeignKeys, enabled);
             }
             Ok(TransactionMode::None)
         }
         PragmaName::IAmADummy | PragmaName::RequireWhere => {
-            let enabled = parse_pragma_enabled(&value);
+            let enabled = pragma_flag_value(&value);
             connection.set_pragma_flag(program, CompiledSetting::RequireWhere, enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::CountChanges => {
-            let enabled = parse_pragma_enabled(&value);
+            let enabled = pragma_flag_value(&value);
             connection.set_pragma_flag(program, CompiledSetting::CountChanges, enabled);
             Ok(TransactionMode::None)
         }
+        PragmaName::RecursiveTriggers => {
+            let enabled = pragma_flag_value(&value);
+            connection.set_pragma_flag(program, CompiledSetting::RecursiveTriggers, enabled);
+            Ok(TransactionMode::None)
+        }
         PragmaName::DeferForeignKeys => {
-            let enabled = parse_pragma_enabled(&value);
+            let enabled = pragma_flag_value(&value);
             connection.set_pragma_flag(program, CompiledSetting::DeferForeignKeys, enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::IgnoreCheckConstraints => {
-            let enabled = parse_pragma_enabled(&value);
+            let enabled = pragma_flag_value(&value);
             connection.set_pragma_flag(program, CompiledSetting::IgnoreCheckConstraints, enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::AutomaticIndex => {
-            let enabled = parse_pragma_enabled(&value);
+            let enabled = pragma_flag_value(&value);
             connection.set_pragma_flag(program, CompiledSetting::AutomaticIndex, enabled);
             Ok(TransactionMode::None)
         }
         #[cfg(target_vendor = "apple")]
         PragmaName::Fullfsync => {
-            let enabled = parse_pragma_enabled(&value);
+            let enabled = pragma_flag_value(&value);
             let sync_type = if enabled {
                 crate::io::FileSyncType::FullFsync
             } else {
@@ -829,7 +815,7 @@ fn update_pragma(
             Ok(TransactionMode::None)
         }
         PragmaName::VdbeTrace => {
-            let enabled = parse_pragma_enabled(&value);
+            let enabled = pragma_flag_value(&value);
             connection.set_vdbe_trace(enabled);
             Ok(TransactionMode::None)
         }
@@ -1698,33 +1684,7 @@ fn query_pragma(
         }
         PragmaName::QueryOnly => {
             if let Some(value_expr) = value {
-                let is_query_only = match value_expr {
-                    ast::Expr::Literal(Literal::Numeric(i)) => i
-                        .parse::<i64>()
-                        .map(|v| v != 0)
-                        .or_else(|_| i.parse::<f64>().map(|v| v != 0.0))
-                        .map_err(|_| {
-                            LimboError::ParseError(format!(
-                                "Invalid numeric value for PRAGMA query_only: {i}"
-                            ))
-                        })?,
-                    ast::Expr::Literal(Literal::String(..)) | ast::Expr::Name(..) => {
-                        let s = match &value_expr {
-                            ast::Expr::Literal(Literal::String(s)) => s.as_bytes(),
-                            ast::Expr::Name(n) => n.as_str().as_bytes(),
-                            _ => unreachable!(),
-                        };
-                        match_ignore_ascii_case!(match s {
-                            b"1" | b"on" | b"true" => true,
-                            _ => false,
-                        })
-                    }
-                    _ => {
-                        return Err(LimboError::ParseError(format!(
-                            "Invalid value for PRAGMA query_only: {value_expr:?}"
-                        )));
-                    }
-                };
+                let is_query_only = pragma_flag_value(&value_expr);
                 connection.set_pragma_flag(program, CompiledSetting::QueryOnly, is_query_only);
                 return Ok(TransactionMode::None);
             };
@@ -1838,6 +1798,14 @@ fn query_pragma(
         PragmaName::CountChanges => {
             let register = program.alloc_register();
             let enabled = connection.get_count_changes();
+            program.emit_int(enabled as i64, register);
+            program.emit_result_row(register, 1);
+            program.add_pragma_result_column(pragma.to_string());
+            Ok(TransactionMode::None)
+        }
+        PragmaName::RecursiveTriggers => {
+            let register = program.alloc_register();
+            let enabled = connection.recursive_triggers_enabled();
             program.emit_int(enabled as i64, register);
             program.emit_result_row(register, 1);
             program.add_pragma_result_column(pragma.to_string());
@@ -1957,6 +1925,26 @@ fn query_pragma(
             Ok(TransactionMode::None)
         }
     }
+}
+
+/// Whether `value`, the value of a flag PRAGMA, turns the flag on. SQLite
+/// reads the text of the value (see [`pragma_value_text`]) with
+/// `sqlite3GetBoolean(z, 0)` (pragma.c). A text that starts with a digit is
+/// a 32-bit integer (`sqlite3Atoi`), and only its low byte counts, so `00`,
+/// `0.0` and `256` are false. Any other text is true only if it is ON, YES
+/// or TRUE, in any case. The text of a negative number starts with "-", so
+/// a negative number is false.
+fn pragma_flag_value(value: &ast::Expr) -> bool {
+    let Some(text) = pragma_value_text(value) else {
+        return false;
+    };
+    if text.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        // As `sqlite3Atoi`, a number that does not fit is 0.
+        return crate::numeric::get_int32(&text).unwrap_or(0) as u8 != 0;
+    }
+    ["on", "yes", "true"]
+        .iter()
+        .any(|word| text.eq_ignore_ascii_case(word))
 }
 
 fn find_index_or_without_rowid_primary_key(
@@ -2124,32 +2112,39 @@ fn emit_columns_for_table_info(
     }
 }
 
-/// Reads the value of an integer PRAGMA the way SQLite's `sqlite3Atoi` does:
-/// only the leading digits of a float literal count, so `8.192e3` is 8, and a
-/// value outside the 32-bit range reads as 0. Returns `None` for a value that
-/// is not a number.
-fn pragma_int_value(expr: &ast::Expr, data: &Value) -> Option<i32> {
-    let value = match data {
-        Value::Numeric(Numeric::Integer(i)) => *i,
-        Value::Numeric(Numeric::Float(_)) => {
-            let (negative, literal) = match expr {
-                Expr::Unary(ast::UnaryOperator::Negative, inner) => (true, inner.as_ref()),
-                Expr::Unary(_, inner) => (false, inner.as_ref()),
-                literal => (false, literal),
-            };
-            let Expr::Literal(Literal::Numeric(digits)) = literal else {
-                return None;
-            };
-            let leading = crate::numeric::str_to_i64(digits).unwrap_or(0);
-            if negative {
-                leading.checked_neg().unwrap_or(0)
-            } else {
-                leading
-            }
-        }
+/// Reads the value of an integer PRAGMA the way SQLite's `sqlite3Atoi`
+/// reads its text (see [`pragma_value_text`]). Only the leading digits
+/// count, so `8.192e3` and `'8abc'` are 8, and a word is 0. A value that
+/// does not fit in 32 bits reads as 0, also a hexadecimal number with more
+/// than 8 digits. A minus sign stops the hexadecimal form, so `-0x10` reads
+/// as 0. Returns `None` for an expression that the grammar of PRAGMA values
+/// does not give.
+fn pragma_int_value(value: &ast::Expr) -> Option<i32> {
+    let text = pragma_value_text(value)?;
+    Some(crate::numeric::get_int32(&text).unwrap_or(0))
+}
+
+/// The text of `value`, the value of a PRAGMA, as SQLite gives it to
+/// `sqlite3GetBoolean` and `sqlite3Atoi`: a number keeps its minus sign and
+/// drops its plus sign, a quoted value drops its quotes, and a word is its
+/// text. `None` for an expression that the grammar of PRAGMA values does
+/// not give.
+fn pragma_value_text(value: &ast::Expr) -> Option<Cow<'_, str>> {
+    Some(match value {
+        Expr::Literal(Literal::Numeric(digits)) => Cow::Borrowed(digits.as_str()),
+        // SQLite drops the plus sign of a number.
+        Expr::Unary(ast::UnaryOperator::Positive, number) => match number.as_ref() {
+            Expr::Literal(Literal::Numeric(digits)) => Cow::Borrowed(digits.as_str()),
+            _ => return None,
+        },
+        Expr::Unary(ast::UnaryOperator::Negative, number) => match number.as_ref() {
+            Expr::Literal(Literal::Numeric(digits)) => Cow::Owned(format!("-{digits}")),
+            _ => return None,
+        },
+        Expr::Literal(Literal::Keyword(word)) => Cow::Borrowed(word.as_str()),
+        Expr::Name(name) | Expr::Id(name) => Cow::Borrowed(name.as_str()),
         _ => return None,
-    };
-    Some(i32::try_from(value).unwrap_or(0))
+    })
 }
 
 fn update_cache_size(

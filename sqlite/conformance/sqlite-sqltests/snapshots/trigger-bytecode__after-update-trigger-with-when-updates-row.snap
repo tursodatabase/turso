@@ -14,7 +14,7 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode           p1  p2  p3  p4                  p5  comment
-   0  Init              0  31   0                       0  Start at 31
+   0  Init              0  30   0                       0  Start at 30
    1  OpenEphemeral     0   1   0                       0  cursor=0 is_table=true
    2  OpenRead          1   2   0  k(3,B,B)             0  table=t, root=2, iDb=0
    3    Rewind          1   8   0                       0  Rewind table t
@@ -23,31 +23,30 @@ addr  opcode           p1  p2  p3  p4                  p5  comment
    6      Insert        0   2   1  ephemeral_scratch    6  intkey=r[1] data=r[2]
    7    Next            1   4   0                       1
    8    OpenWrite       1   2   0                       0  root=2; iDb=0
-   9    Rewind          0  30   0                       0  Rewind table ephemeral(ephemeral_scratch)
+   9    Rewind          0  29   0                       0  Rewind table ephemeral(ephemeral_scratch)
   10      RowId         0   3   0                       0  r[3]=ephemeral(ephemeral_scratch).rowid
-  11      NotExists     1  29   3                       0
+  11      NotExists     1  28   3                       0
   12      Column        1   0   4                       0  r[4]=t.a
   13      Column        1   1   6                       0  r[6]=t.b
   14      Add           6   7   5                       0  r[5]=r[6]+r[7]
   15      Affinity      4   2   0                       0  r[4..6] = D, D
   16      ColumnRange   1   0   8  2                    0  r[8..9]=t.a..b
   17      MakeRecord    4   2  10                       0  r[10]=mkrec(r[4..5])
-  18      NotExists     1  29   3                       0
+  18      NotExists     1  28   3                       0
   19      Delete        1   0   0  t                    0
   20      Insert        1  10   3  t                    3  intkey=r[3] data=r[10]
-  21      ResetOnce    29   0   0                       0  clear once flags before 29
+  21      ResetOnce    28   0   0                       0  clear once flags before 28
   22      Copy          5  12   0                       0  r[12]=r[5]
   23      Copy          9  13   0                       0  r[13]=r[9]
   24      Integer       1  11   0                       0  r[11]=1
   25      Gt           12  13  27  Binary               0  if r[12]>r[13] goto 27
   26      ZeroOrNull   12  11  13                       0  ((r[12]=NULL)|(r[13]=NULL)) ? r[11]=NULL : r[11]=0
-  27      IfNot        11  29   1                       0  if !r[11] goto 29
-  28      Program       5  29   2  trigger subprogram   0  subprogram=trigger subprogram
-  29    Next            0  10   0                       1
-  30    Halt            0   0   0                       0
-  31    Transaction     0   2   3                       0  iDb=0 tx_mode=Write
-  32    Integer         1   7   0                       0  r[7]=1
-  33    Goto            0   1   0                       0
+  27      Program       5  28   2  trigger subprogram   0  subprogram=trigger subprogram if r[11]
+  28    Next            0  10   0                       1
+  29    Halt            0   0   0                       0
+  30    Transaction     0   2   3                       0  iDb=0 tx_mode=Write
+  31    Integer         1   7   0                       0  r[7]=1
+  32    Goto            0   1   0                       0
    0    Init            0   1   0                       0  Start at 1
    1    OpenWrite       0   3   0                       0  root=3; iDb=0
    2    Rewind          0  14   0                       0  Rewind table log

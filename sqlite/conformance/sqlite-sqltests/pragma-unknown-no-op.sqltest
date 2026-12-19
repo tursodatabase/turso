@@ -1,8 +1,8 @@
 @database :memory:
 
 # Regression test for #7645: unknown PRAGMA names are silently ignored (SQLite behavior).
-test unknown-pragma-recursive-triggers {
-    PRAGMA recursive_triggers=OFF;
+test unknown-pragma-cell-size-check {
+    PRAGMA cell_size_check=OFF;
     SELECT 1;
 }
 expect {

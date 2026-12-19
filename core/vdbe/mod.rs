@@ -119,8 +119,9 @@ const MAX_CHECK_INTERVAL: u64 = 256;
 /// Maximum number of trigger and foreign key action programs that execute one
 /// inside the other, the same as SQLite's `SQLITE_MAX_TRIGGER_DEPTH` (1000).
 /// The compilation and the execution of these programs recurse one time for
-/// each level, so this limit bounds their stack use.
-const MAX_TRIGGER_DEPTH: usize = 1000;
+/// each level, so this limit bounds their stack use. A connection can set a
+/// lower limit (see `Connection::set_trigger_depth_limit`).
+pub(crate) const MAX_TRIGGER_DEPTH: usize = 1000;
 
 /// The error when a statement goes past [MAX_TRIGGER_DEPTH], the same as in SQLite.
 const TRIGGER_DEPTH_ERROR: &str = "too many levels of trigger recursion";
@@ -3211,6 +3212,14 @@ impl Program {
                     // Every other opcode goes through the function table.
                     // A finished instruction needs no metrics write: the
                     // countdown step counted it.
+                    //
+                    // An unoptimized build does not reuse stack slots, so the
+                    // inlined opcodes would put all their values in the frame of
+                    // this loop: about 17 KiB. Each nested trigger or foreign key
+                    // action program adds one such frame. Thus an unoptimized build
+                    // calls each opcode through the function table, so that the
+                    // programs at the trigger depth limit fit in a stack of 8 MiB.
+                    #[cfg(not(unoptimized))]
                     macro_rules! step_inline {
                         ($op:path) => {
                             match $op(program, state, insn, connection, pager) {
@@ -3220,6 +3229,9 @@ impl Program {
                             }
                         };
                     }
+                    #[cfg(unoptimized)]
+                    let result = insn.to_function()(program, state, insn, connection, pager);
+                    #[cfg(not(unoptimized))]
                     let result = match insn {
                         Insn::Next { .. } => step_inline!(execute::op_next),
                         Insn::ResultRow { .. } => step_inline!(execute::op_result_row),
@@ -4304,6 +4316,20 @@ impl Program {
         // nested helper statements whose drop releases nested guards. Drop
         // them before the `is_nested_stmt()` check below for the same reason.
         state.close_virtual_table_cursors();
+        // A program that fails between CursorLock and CursorUnlock keeps a
+        // pinned cursor, and the cursors stay until the statement is reset
+        // or dropped. A pinned cursor makes each write of the connection to
+        // its table fail. SQLite closes all cursors of a program that halts
+        // (closeAllCursors in sqlite3VdbeHalt), so the pin ends here.
+        for cursor in state.cursors.iter_mut().flatten() {
+            match cursor {
+                Cursor::BTree(cursor, _) => {
+                    crate::storage::btree::CursorTrait::set_pinned(cursor.as_mut(), false)
+                }
+                Cursor::Dyn(cursor, _) => cursor.set_pinned(false),
+                _ => {}
+            }
+        }
         // RAISE(IGNORE) rolls nothing back — halt() already staged the
         // trigger's index-method writes and the kept rows keep their index
         // entries — so it must not discard staged index-method work here.
@@ -4426,6 +4452,19 @@ impl Program {
                 }
             }
 
+            // As in SQLite (sqlite3VdbeHalt), an INSERT, UPDATE or DELETE that
+            // fails sets changes() to 0. A FAIL error keeps the count of the
+            // rows that the statement changed, which the arm of the
+            // constraint errors below sets. A statement that the schema
+            // change makes prepare again has not run yet: SQLite finds such
+            // an expired statement before it runs it, so changes() keeps the
+            // count of the statement before.
+            if err.is_some()
+                && self.change_cnt_on
+                && !matches!(err, Some(LimboError::SchemaUpdated))
+            {
+                connection.set_changes(0);
+            }
             match err {
                 // A constraint error, a foreign key violation or a RAISE
                 // error does what its action says (see

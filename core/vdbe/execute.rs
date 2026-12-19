@@ -6192,6 +6192,9 @@ pub(super) enum OpProgramState {
     Step {
         is_trigger: bool,
         statement: DynBox<Statement>,
+        /// For each parameter of the subprogram, the register of the caller
+        /// that holds it (see `Subprogram::parameter_registers`).
+        param_registers: Arc<[usize]>,
         /// Saved last_insert_rowid to restore after trigger subprogram completes.
         /// Per SQLite docs, trigger-body INSERTs must not overwrite the top-level rowid.
         saved_last_insert_rowid: Option<i64>,
@@ -6225,11 +6228,6 @@ fn finish_subprogram(
     // drops its cached subprogram statements when it is reset.
     parent_state.metrics.merge(&statement.metrics());
     statement.reset_metrics();
-
-    let pending_changes = statement.n_total_change();
-    if pending_changes != 0 {
-        connection.add_total_changes(pending_changes);
-    }
 
     // Only end trigger execution for normal completion. Error paths
     // already called `executing_triggers.pop()` via abort() in the subprogram.
@@ -6310,18 +6308,40 @@ pub(super) fn op_program(
     load_insn!(
         Program {
             param_registers,
-            program: subprogram,
+            program: call,
             ignore_jump_target,
+            skips_running_trigger,
+            when,
         },
         insn
     );
-    let subprogram = subprogram.prepared_program()?;
+    if let Some(when) = when {
+        if state.active_op_state.is_idle()
+            && state.registers[*when as usize]
+                .get_value()
+                .exec_if(true, true)
+        {
+            return skip_call_when_condition_is_false(
+                insn,
+                *skips_running_trigger,
+                call,
+                state,
+                connection,
+            );
+        }
+    }
+    let subprogram = call.prepared_program()?;
     loop {
         match std::mem::take(state.active_op_state.program()) {
             OpProgramState::Start => {
                 // As in SQLite, the check of a running trigger comes before
                 // the check of the depth.
-                if calls_running_trigger(insn, &subprogram, connection) {
+                if skips_call_of_running_trigger(
+                    insn,
+                    *skips_running_trigger,
+                    &subprogram,
+                    connection,
+                ) {
                     state.active_op_state.clear();
                     state.pc += 1;
                     return Ok(InsnFunctionStepResult::Step);
@@ -6330,10 +6350,12 @@ pub(super) fn op_program(
                 // calls it at each level where the trigger fires, and a
                 // foreign key action that cascades to its own table executes
                 // one program for each level of the cascade. So this check
-                // finds the depth of each call.
-                if state.subprogram_depth >= crate::vdbe::MAX_TRIGGER_DEPTH {
+                // finds the depth of each call. As in SQLite, it reads the
+                // limit of the connection when the call runs.
+                if state.subprogram_depth >= connection.trigger_depth_limit() {
                     return trigger_depth_error();
                 }
+                let param_registers = call.parameter_registers(param_registers)?;
                 // Try to reuse a cached statement for this PC, otherwise create a new one.
                 // When we have triggers or fk-actions with multi-row inserts, we can re-use
                 // cached statements by storing them key'd by the state.pc if we are in a loop
@@ -6372,6 +6394,7 @@ pub(super) fn op_program(
                 *state.active_op_state.program() = OpProgramState::Step {
                     is_trigger,
                     statement,
+                    param_registers,
                     saved_last_insert_rowid,
                     saved_changes_value: saved_last_changes_value,
                 };
@@ -6379,6 +6402,7 @@ pub(super) fn op_program(
             OpProgramState::Step {
                 is_trigger,
                 mut statement,
+                param_registers,
                 saved_last_insert_rowid,
                 saved_changes_value: saved_last_changes_value,
             } => {
@@ -6399,7 +6423,7 @@ pub(super) fn op_program(
                     statement.set_query_deadline(state.query_deadline);
                     let res = statement.step_subprogram_with_caller_registers(
                         &mut state.registers,
-                        param_registers,
+                        &param_registers,
                     );
                     match res {
                         Ok(step_result) => match step_result {
@@ -6411,6 +6435,7 @@ pub(super) fn op_program(
                                 *state.active_op_state.program() = OpProgramState::Step {
                                     is_trigger,
                                     statement,
+                                    param_registers,
                                     saved_last_insert_rowid,
                                     saved_changes_value: saved_last_changes_value,
                                 };
@@ -6434,6 +6459,7 @@ pub(super) fn op_program(
                                 *state.active_op_state.program() = OpProgramState::Step {
                                     is_trigger,
                                     statement,
+                                    param_registers,
                                     saved_last_insert_rowid,
                                     saved_changes_value: saved_last_changes_value,
                                 };
@@ -6459,6 +6485,15 @@ pub(super) fn op_program(
                             return Err(err.into());
                         }
                     }
+                }
+                // SQLite adds the changes of a trigger program to
+                // total_changes() at the end of each of its statements
+                // (OP_ResetCount) and when the program halts, also for
+                // RAISE(IGNORE). So a program that ends adds the changes that
+                // it did not add yet, and a program that fails does not.
+                let pending_changes = statement.n_total_change();
+                if pending_changes != 0 {
+                    connection.add_total_changes(pending_changes);
                 }
                 finish_subprogram(
                     connection,
@@ -6494,39 +6529,68 @@ pub(super) fn op_program(
     }
 }
 
-/// Whether the Program instruction `insn` calls `subprogram`, the body of a
-/// trigger that runs. A trigger does not fire while it runs: its call does
-/// nothing, as in SQLite without PRAGMA recursive_triggers (OP_Program with
-/// P5).
+/// Skips the Program instruction `insn`, a call of a trigger whose WHEN
+/// condition is false or NULL. SQLite evaluates the condition in the program
+/// of the trigger, after the check of the trigger depth, so the call fails
+/// past the limit also when the condition is false, unless the call of a
+/// running trigger does nothing (see [skips_call_of_running_trigger]).
 ///
 /// This function is not inlined, so that its values are not in the stack
 /// frame of [op_program], which is on the recursive path of nested programs.
 #[inline(never)]
-fn calls_running_trigger(
+fn skip_call_when_condition_is_false(
     insn: &Insn,
+    skips_running_trigger: bool,
+    call: &Subprogram,
+    state: &mut ProgramState,
+    connection: &Connection,
+) -> InsnResult {
+    if state.subprogram_depth >= connection.trigger_depth_limit() {
+        let subprogram = call.prepared_program()?;
+        if !skips_call_of_running_trigger(insn, skips_running_trigger, &subprogram, connection) {
+            return trigger_depth_error();
+        }
+    }
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// Whether the Program instruction `insn` does nothing because it calls
+/// `subprogram`, the body of a trigger that runs, and `skips_running_trigger`.
+/// As in SQLite without PRAGMA recursive_triggers (OP_Program with P5), a
+/// trigger then does not fire while it runs.
+///
+/// This function is not inlined, so that its values are not in the stack
+/// frame of [op_program], which is on the recursive path of nested programs.
+#[inline(never)]
+fn skips_call_of_running_trigger(
+    insn: &Insn,
+    skips_running_trigger: bool,
     subprogram: &super::PreparedProgram,
     connection: &Connection,
 ) -> bool {
     let Some(trigger) = &subprogram.trigger else {
         return false;
     };
-    if connection.executing_triggers.contains(trigger) {
-        return true;
+    let calls_body_being_compiled = matches!(
+        insn,
+        Insn::Program {
+            program: Subprogram::PendingTrigger(_),
+            ..
+        }
+    );
+    if !skips_running_trigger && !calls_body_being_compiled {
+        return false;
     }
+    let runs = connection.executing_triggers.contains(trigger);
     // Only the bodies that a statement compiles while it compiles a body call
     // that body before its program exists, and the statement uses them only
     // inside it.
     turso_assert!(
-        !matches!(
-            insn,
-            Insn::Program {
-                program: Subprogram::Pending(_),
-                ..
-            }
-        ),
+        runs || !calls_body_being_compiled,
         "a call of a trigger body that was being compiled runs only inside that trigger"
     );
-    false
+    runs && skips_running_trigger
 }
 
 /// The error of a call past the trigger depth limit.
@@ -6567,6 +6631,35 @@ fn new_subprogram_statement(
     Ok(statement)
 }
 
+pub(super) fn op_cursor_lock(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(CursorLock { cursor_id }, insn);
+    state.get_cursor(*cursor_id).as_btree_mut().set_pinned(true);
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+pub(super) fn op_cursor_unlock(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(CursorUnlock { cursor_id }, insn);
+    state
+        .get_cursor(*cursor_id)
+        .as_btree_mut()
+        .set_pinned(false);
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
 pub(super) fn abort_active_subprogram(
     connection: &Arc<Connection>,
     state: &mut ProgramState,
@@ -6580,6 +6673,7 @@ pub(super) fn abort_active_subprogram(
     if let OpProgramState::Step {
         is_trigger,
         mut statement,
+        param_registers: _,
         saved_last_insert_rowid,
         saved_changes_value,
     } = subprogram

@@ -15,7 +15,7 @@ use crate::ast::{self, Expr, TriggerEvent, TriggerTime};
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{ident::IdentRules, BTreeTable, Column, Trigger};
 use crate::security::roles::RoleId;
-use crate::sync::{Arc, OnceLock, Weak};
+use crate::sync::{Arc, OnceLock};
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::expr::WalkControl;
 use crate::translate::plan::ColumnMask;
@@ -31,8 +31,8 @@ use crate::translate::{
 };
 use crate::turso_assert;
 use crate::util::rewrite_select_expressions;
-use crate::vdbe::insn::{Insn, Subprogram};
-use crate::vdbe::{BranchOffset, PreparedProgram};
+use crate::vdbe::insn::{Insn, PendingTriggerBody, Subprogram};
+use crate::vdbe::BranchOffset;
 use crate::{bail_parse_error, CaptureDataChangesInfo, Connection, Result};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -169,8 +169,8 @@ impl<'r> TriggerFactory<'r> {
     /// The triggers of `statement` that fire at `time`, each with its
     /// compiled body, or with the error of a body that does not compile. The
     /// list ends at the first body that does not compile. A body that a
-    /// statement of the body fires while it is compiled gets a call that does
-    /// not run (see [FiringBody::BeingCompiled]).
+    /// statement of the body fires while it is compiled gets a call of the
+    /// body that is being compiled (see [FiringBody::BeingCompiled]).
     pub(super) fn of(
         &self,
         statement: &FiringStatement<'_>,
@@ -233,7 +233,7 @@ impl<'r> TriggerFactory<'r> {
         let depth = bodies.nested_depth()?;
         bodies.start(key.clone());
         let compiled = compile_body(self.resolver, &key, statement.table, depth);
-        Ok(bodies.finish(compiled))
+        Ok(bodies.finish(compiled, statement.table.columns().len() + 1))
     }
 }
 
@@ -300,6 +300,11 @@ struct BodySettings {
     ident_rules: &'static dyn IdentRules,
     capture_data_changes_info: Option<CaptureDataChangesInfo>,
     mvcc_enabled: bool,
+    /// PRAGMA recursive_triggers when the statement is prepared: whether a
+    /// trigger fires again while it runs. SQLite also reads the flag when it
+    /// compiles the call (P5 of OP_Program in trigger.c), and a change of
+    /// the flag makes the statement prepare again.
+    recursive: bool,
 }
 
 /// What a body depends on: the trigger, the conflict resolution that its
@@ -355,10 +360,13 @@ struct BodyBeingCompiled {
     key: BodyKey,
     /// The program of the body, once it is compiled. A call of the body that
     /// is compiled before the body ends finds the program here.
-    program: Arc<OnceLock<Weak<PreparedProgram>>>,
+    program: Arc<OnceLock<PendingTriggerBody>>,
     /// The other bodies that are being compiled whose call this body holds
     /// before their program exists, as for [CompiledBody::pending_calls].
     pending_calls: BTreeSet<usize>,
+    /// Whether the statement compiled a call of this body that runs, before
+    /// the body ends (PRAGMA recursive_triggers is ON).
+    has_running_calls: bool,
 }
 
 impl TriggerBodies {
@@ -371,6 +379,7 @@ impl TriggerBodies {
             ident_rules: program.ident_rules(),
             capture_data_changes_info: program.capture_data_changes_info().clone(),
             mvcc_enabled: program.is_mvcc_enabled(),
+            recursive: connection.recursive_triggers_enabled(),
         }));
     }
 
@@ -387,6 +396,12 @@ impl TriggerBodies {
         let result = compile();
         self.0.borrow_mut().program_depth = callers_depth;
         result
+    }
+
+    /// PRAGMA recursive_triggers when the statement is prepared (see
+    /// [BodySettings::recursive]).
+    pub(super) fn recursive(&self) -> bool {
+        self.settings().recursive
     }
 
     fn settings(&self) -> Rc<BodySettings> {
@@ -415,25 +430,39 @@ impl TriggerBodies {
     fn find(&self, key: &BodyKey) -> Option<FiringBody> {
         let mut state = self.0.borrow_mut();
         let TriggerBodiesState {
+            settings,
             compiled,
             being_compiled,
             ..
         } = &mut *state;
-        // A call of a trigger in the body of the same trigger does not run
-        // (see FiringBody::BeingCompiled), whatever its conflict resolution,
-        // namespace and role are. So the call uses the body that is being
-        // compiled, also for another key, and the statement does not compile
-        // the trigger again one level deeper. SQLite compiles the body again
-        // for each conflict resolution (getRowTrigger in trigger.c), but it
-        // keeps all bodies until the statement ends. This statement drops the
-        // bodies that a foreign key action compiles when the action ends. So
-        // for a chain of triggers that each fire an action that fires the
-        // first trigger again, it would compile the chain again in each
-        // action.
-        if let Some(index) = being_compiled
-            .iter()
-            .position(|being_compiled| Arc::ptr_eq(&being_compiled.key.trigger, &key.trigger))
-        {
+        let recursive = settings
+            .as_ref()
+            .expect("a statement that fires a trigger has the settings of its program")
+            .recursive;
+        // Without PRAGMA recursive_triggers, a call of a trigger in the body
+        // of the same trigger does not run (see FiringBody::BeingCompiled),
+        // whatever its conflict resolution, namespace and role are. So the
+        // call uses the body that is being compiled, also for another key,
+        // and the statement does not compile the trigger again one level
+        // deeper. SQLite compiles the body again for each conflict resolution
+        // (getRowTrigger in trigger.c), but it keeps all bodies until the
+        // statement ends. This statement drops the bodies that a foreign key
+        // action compiles when the action ends. So for a chain of triggers
+        // that each fire an action that fires the first trigger again, it
+        // would compile the chain again in each action.
+        //
+        // With the pragma, the call runs, so it needs a body with its own
+        // key. As in SQLite, the statement compiles the trigger again for a
+        // key that is not being compiled, and only one time for each key.
+        let is_body_of_call = |being_compiled: &BodyBeingCompiled| {
+            if recursive {
+                being_compiled.key.is(key)
+            } else {
+                Arc::ptr_eq(&being_compiled.key.trigger, &key.trigger)
+            }
+        };
+        if let Some(index) = being_compiled.iter().position(is_body_of_call) {
+            being_compiled[index].has_running_calls |= recursive;
             let body = FiringBody::BeingCompiled(being_compiled[index].program.clone());
             hold_pending_calls(being_compiled, [index]);
             return Some(body);
@@ -450,41 +479,72 @@ impl TriggerBodies {
             key,
             program: Arc::new(OnceLock::new()),
             pending_calls: BTreeSet::new(),
+            has_running_calls: false,
         });
     }
 
     /// Ends the compilation of the innermost body that is being compiled,
-    /// which gave `compiled`, and keeps the body for the next calls. As in
-    /// SQLite (getRowTrigger in trigger.c), the statement also keeps the
-    /// error of a body that does not compile, and does not compile the body
-    /// again.
-    fn finish(&self, compiled: Result<CompiledTriggerBody>) -> FiringBody {
+    /// which gave `compiled`, and keeps the body for the next calls. Each row
+    /// of the table of the trigger has `row_len` registers: one for each
+    /// column, and one for the rowid. As in SQLite (getRowTrigger in
+    /// trigger.c), the statement also keeps the error of a body that does
+    /// not compile, and does not compile the body again.
+    fn finish(&self, compiled: Result<CompiledTriggerBody>, row_len: usize) -> FiringBody {
         let mut state = self.0.borrow_mut();
         let being_compiled = state
             .being_compiled
             .pop()
             .expect("the compilation of a body ends after it starts");
-        let body = compiled.map(Arc::new);
+        let event = &being_compiled.key.trigger.event;
+        let body = compiled
+            .and_then(|body| {
+                // A call that the statement compiled before the body ended
+                // takes no column of NEW as changed (see
+                // FiringTriggers::push). The statement of such a call could
+                // then keep an index entry of the old value of a column that
+                // the body sets.
+                if being_compiled.has_running_calls && !body.assigned_new_columns().is_empty() {
+                    return Err(crate::LimboError::NotSupported(
+                        "a trigger that sets NEW cannot fire itself".to_string(),
+                    ));
+                }
+                Ok(body)
+            })
+            .map(Arc::new);
         if let Ok(body) = &body {
+            let row_positions = body
+                .reads()
+                .iter()
+                .map(|column| {
+                    let rows_before = rows_of_event(event)
+                        .take_while(|row| *row != column.row)
+                        .count();
+                    rows_before * row_len + column.slot
+                })
+                .collect();
+            let program = Arc::downgrade(body.subprogram().program());
             being_compiled
                 .program
-                .set(Arc::downgrade(body.subprogram().program()))
+                .set(PendingTriggerBody {
+                    program,
+                    row_positions,
+                })
                 .expect("the program of a body is set when its compilation ends");
         }
         // A body that the statement compiled while it compiled this body can
-        // hold a call of this body that does not run (see
-        // FiringBody::BeingCompiled). Such a call reads no column of NEW and
-        // OLD, and starts no transaction, because the facts of this body were
-        // not known. The call is correct only inside this trigger, where
-        // op_program skips it. In another place it could run, so the
-        // statement does not keep the bodies that hold such a call, directly
-        // or through the bodies that they call, and compiles them again when
-        // it needs them. It keeps the other bodies, so that triggers that
-        // fire themselves do not compile the bodies below them again at each
-        // level. When this body does not compile, such a call also has no
-        // program. A later change can let the statement keep every body: a
-        // body can read NEW and OLD from its caller at run time, as SQLite
-        // does with OP_Param, and find its transactions at run time.
+        // hold a call of this body (see FiringBody::BeingCompiled). Such a
+        // call starts no transaction, because the facts of this body were not
+        // known. The call is correct only inside this trigger, which started
+        // the transactions, and where op_program skips the call without PRAGMA
+        // recursive_triggers. In another place it could run without its
+        // transactions, so the statement does not keep the bodies that hold
+        // such a call, directly or through the bodies that they call, and
+        // compiles them again when it needs them. It keeps the other bodies,
+        // so that triggers that fire themselves do not compile the bodies
+        // below them again at each level. When this body does not compile,
+        // such a call also has no program. A later change can let the
+        // statement keep every body: a body can find its transactions at run
+        // time.
         let index = state.being_compiled.len();
         state
             .compiled
@@ -606,9 +666,10 @@ impl FiringTriggers {
     }
 
     fn push(&mut self, trigger: FiringTrigger) -> Result<()> {
-        // Only a compiled body assigns columns. The call of a body that is
-        // being compiled does not run, and the statement fails where it calls
-        // a body that does not compile.
+        // Only a compiled body assigns columns. A body that is being compiled
+        // fails to compile if it assigns a column and its call runs (see
+        // TriggerBodies::finish), and the statement fails where it calls a
+        // body that does not compile.
         if let FiringBody::Compiled(body) = &trigger.body {
             self.assigned_new_columns
                 .union_with(body.assigned_new_columns())?;
@@ -638,13 +699,16 @@ impl FiringTrigger {
 enum FiringBody {
     Compiled(Arc<CompiledTriggerBody>),
     /// The body of a trigger that a statement of the body fires, directly or
-    /// through other triggers, while the body is compiled, also with another
-    /// conflict resolution, namespace or role. The call uses this body, and
-    /// reads its program when the compilation ends. The call runs only inside
-    /// the trigger, and, as in SQLite without PRAGMA recursive_triggers, a
-    /// trigger does not fire while it runs, so op_program skips the call.
-    /// Thus the call assigns no column of NEW, and it cannot abort.
-    BeingCompiled(Arc<OnceLock<Weak<PreparedProgram>>>),
+    /// through other triggers, while the body is compiled. The call uses this
+    /// body, and reads its program when the compilation ends. The call runs
+    /// only inside the trigger. Without PRAGMA recursive_triggers, as in
+    /// SQLite, a trigger does not fire while it runs, so op_program skips the
+    /// call, and the call uses this body also with another conflict
+    /// resolution, namespace or role. With the pragma, the call runs, and
+    /// its key is the key of the body. The trigger that runs already made the
+    /// statement take the facts of the body: its transactions, and whether it
+    /// can abort.
+    BeingCompiled(Arc<OnceLock<PendingTriggerBody>>),
     /// The error of a body that does not compile, also of a body past the
     /// trigger depth limit. SQLite compiles a body at the place where the
     /// statement calls it (codeRowTrigger in trigger.c). Thus an error that
@@ -922,9 +986,9 @@ fn fire_trigger(
             region_end: firing_end,
         });
 
-        // Evaluate WHEN clause if present. The code jumps over the trigger
-        // commands when it is false or NULL.
-        let skip_label = match trigger.when() {
+        // Evaluate WHEN clause if present. The call does nothing when it is
+        // false or NULL.
+        let when = match trigger.when() {
             Some(when_clause) => Some(emit_trigger_when_clause(
                 program,
                 resolver,
@@ -935,11 +999,7 @@ fn fire_trigger(
             None => None,
         };
 
-        emit_trigger_call(program, resolver, trigger, row)?;
-
-        if let Some(skip_label) = skip_label {
-            program.preassign_label_to_next_insn(skip_label);
-        }
+        emit_trigger_call(program, resolver, trigger, row, when)?;
 
         // Marks the end of this firing's instruction range for ResetOnce above.
         program.preassign_label_to_next_insn(firing_end);
@@ -950,10 +1010,11 @@ fn fire_trigger(
     result
 }
 
-/// Emits the call that fires `trigger` for `row`. This is the only way to
-/// fire a trigger. [emit_subprogram_call] adds the needs of the body to
-/// `program`. Fails with the error of the body when the body does not
-/// compile.
+/// Emits the call that fires `trigger` for `row`, which runs the body only if
+/// the register `when` holds a true value, when the trigger has a WHEN
+/// clause. This is the only way to fire a trigger. [emit_subprogram_call]
+/// adds the needs of the body to `program`. Fails with the error of the body
+/// when the body does not compile.
 ///
 /// This function is not inlined, so that its values are not in the stack
 /// frame of the code on the recursive path of nested programs (see
@@ -964,22 +1025,38 @@ fn emit_trigger_call(
     resolver: &Resolver,
     trigger: &FiringTrigger,
     row: &FiringRow,
+    when: Option<usize>,
 ) -> Result<()> {
+    let when = when.map(|register| {
+        u32::try_from(register).expect("a register index of a program fits in 32 bits")
+    });
     // The factory compiles a body without the program, so the resolver keeps
     // a copy of the depth of the program.
     turso_assert!(
         resolver.fork_shared.trigger_bodies.program_depth() == program.subprogram_depth(),
         "the resolver keeps the depth of the program that it compiles"
     );
+    let skips_running_trigger = !resolver.fork_shared.trigger_bodies.settings().recursive;
     let body = match &trigger.body {
         FiringBody::Compiled(body) => body,
-        // The call does not run (see FiringBody::BeingCompiled), so it gives
-        // no parameter, starts no transaction, and adds no needs.
+        // The call starts no transaction and adds no needs (see
+        // FiringBody::BeingCompiled). The body does not know yet which
+        // columns of NEW and OLD it reads, so the call gives all of them.
         FiringBody::BeingCompiled(being_compiled) => {
+            let param_registers = rows_of_event(&trigger.trigger.event)
+                .flat_map(|trigger_row| {
+                    row.registers(trigger_row)
+                        .expect("a statement has the rows of the triggers that it fires")
+                        .iter()
+                        .copied()
+                })
+                .collect();
             program.emit_insn(Insn::Program {
-                param_registers: Vec::new().into(),
-                program: Subprogram::Pending(being_compiled.clone()),
+                param_registers,
+                program: Subprogram::PendingTrigger(being_compiled.clone()),
                 ignore_jump_target: row.ignore_jump_target,
+                skips_running_trigger,
+                when,
             });
             return Ok(());
         }
@@ -1000,12 +1077,22 @@ fn emit_trigger_call(
         body.subprogram(),
         param_registers,
         row.ignore_jump_target,
+        skips_running_trigger,
+        when,
     )
 }
 
-/// Emits the WHEN clause of a trigger for [fire_trigger], and a jump to the
-/// returned label when the clause is false or NULL. The caller assigns the
-/// label after the trigger commands.
+/// The rows of a trigger on `event`: NEW, then OLD. A call of a body that is
+/// being compiled gives the registers of these rows in this order (see
+/// [PendingTriggerBody]).
+fn rows_of_event(event: &TriggerEvent) -> impl Iterator<Item = TriggerRow> + '_ {
+    [TriggerRow::New, TriggerRow::Old]
+        .into_iter()
+        .filter(move |row| row.exists_for(event))
+}
+
+/// Emits the WHEN clause of a trigger for [fire_trigger], and returns the
+/// register that holds its value.
 ///
 /// This function is not inlined, so that the values of the WHEN clause are not
 /// in the stack frame of [fire_trigger], which is on the recursive path of nested
@@ -1017,7 +1104,7 @@ fn emit_trigger_when_clause(
     table: &BTreeTable,
     rows: &FiringRow,
     when_clause: &ast::Expr,
-) -> Result<BranchOffset> {
+) -> Result<usize> {
     crate::stack::trace_stack!("when_clause");
     let mut when_expr = when_clause.clone();
     // Rewrite NEW/OLD references in WHEN clause to use registers
@@ -1062,14 +1149,7 @@ fn emit_trigger_when_clause(
 
     let when_reg = program.alloc_register();
     translate_expr(program, None, &when_expr, when_reg, resolver)?;
-
-    let skip_label = program.allocate_label();
-    program.emit_insn(Insn::IfNot {
-        reg: when_reg,
-        jump_if_null: true,
-        target_pc: skip_label,
-    });
-    Ok(skip_label)
+    Ok(when_reg)
 }
 
 fn trigger_event_kind(event: &TriggerEvent) -> &'static str {

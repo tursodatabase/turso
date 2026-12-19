@@ -8,7 +8,7 @@ use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ColumnLayout;
 use crate::translate::catalog::{AggregateClauses, WrittenCall};
 use crate::translate::collate::CollationSeq;
-use crate::translate::emitter::delete::emit_replace_delete;
+use crate::translate::emitter::delete::{emit_replace_delete, replace_fires_delete_triggers};
 use crate::translate::emitter::emit_preupdate;
 use crate::translate::emitter::gencol;
 use crate::translate::emitter::new_values::{
@@ -1042,7 +1042,12 @@ pub(super) fn compile_insert(
             )
         });
     let on_replace = matches!(ctx.on_conflict, ResolveType::Replace) || has_ddl_replace;
-    let recheck_after_replace_reg = (on_replace && has_fks).then(|| {
+    // As in SQLite (regTrigCnt in sqlite3GenerateConstraintChecks), the
+    // constraints are checked again when a REPLACE delete can run foreign key
+    // actions or DELETE triggers, which can write a conflicting row.
+    let replace_runs_programs = has_fks
+        || replace_fires_delete_triggers(program, resolver, ctx.namespace, ctx.table, connection);
+    let recheck_after_replace_reg = (on_replace && replace_runs_programs).then(|| {
         let reg = program.alloc_register();
         program.emit_insn(Insn::Integer {
             value: 0,

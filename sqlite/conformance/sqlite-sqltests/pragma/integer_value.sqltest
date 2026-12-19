@@ -93,3 +93,83 @@ test pragma-cache-size-float-reads-leading-digits {
 expect {
     1000
 }
+
+# sqlite3Atoi reads the text of the value. A hexadecimal number with more than
+# 8 digits does not fit in 32 bits, and the text of a negative hexadecimal
+# number is a minus sign, a 0 and the letter x, which reads as 0.
+
+test pragma-user-version-hex-of-64-bits-is-zero {
+    PRAGMA user_version=0xffffffffffffffff;
+    PRAGMA user_version;
+}
+expect {
+    0
+}
+
+test pragma-user-version-negative-hex-is-zero {
+    PRAGMA user_version=-0x10;
+    PRAGMA user_version;
+}
+expect {
+    0
+}
+
+test pragma-application-id-negative-hex-is-zero {
+    PRAGMA application_id=-0x10;
+    PRAGMA application_id;
+}
+expect {
+    0
+}
+
+test pragma-user-version-hex-in-range {
+    PRAGMA user_version=0x7fffffff;
+    PRAGMA user_version;
+}
+expect {
+    2147483647
+}
+
+# sqlite3Atoi reads the text of a quoted value or of a word too. A word does
+# not start with a digit, so it reads as 0.
+
+test pragma-user-version-quoted-number {
+    PRAGMA user_version='7';
+    PRAGMA user_version;
+}
+expect {
+    7
+}
+
+test pragma-user-version-quoted-leading-digits {
+    PRAGMA user_version='7abc';
+    PRAGMA user_version;
+}
+expect {
+    7
+}
+
+test pragma-user-version-double-quoted-number {
+    PRAGMA user_version="12";
+    PRAGMA user_version;
+}
+expect {
+    12
+}
+
+test pragma-user-version-word-is-zero {
+    PRAGMA user_version=5;
+    PRAGMA user_version=abc;
+    PRAGMA user_version;
+}
+expect {
+    0
+}
+
+test pragma-cache-size-quoted-number {
+    PRAGMA cache_size='300';
+    PRAGMA cache_size;
+}
+expect {
+    300
+}
