@@ -93,11 +93,6 @@ fn validate_stream_expr(
                     return Ok(WalkControl::SkipChildren);
                 }
             }
-            ast::Expr::Parameter(_) => {
-                return Err(LimboError::ParseError(
-                    "materialized views with bound parameters are not supported".to_string(),
-                ));
-            }
             ast::Expr::Id(_) | ast::Expr::Qualified(_, _) | ast::Expr::DoublyQualified(_, _, _) => {
                 return Err(LimboError::InternalError(
                     "maintenance expression contains an unresolved identifier".to_string(),
@@ -833,7 +828,7 @@ impl OperatorStateCatalog {
         Ok(state)
     }
 
-    fn hidden_tables(&self) -> impl Iterator<Item = &HiddenTableDef> {
+    pub(super) fn hidden_tables(&self) -> impl Iterator<Item = &HiddenTableDef> {
         self.nodes.iter().flat_map(OperatorStateDef::hidden_tables)
     }
 }
@@ -993,6 +988,31 @@ pub(crate) fn plan_view(
     resolver: &Resolver,
     connection: &Arc<Connection>,
 ) -> Result<MaintenancePlan> {
+    // Persistent definitions cannot retain a caller's statement bindings.
+    crate::util::walk_select_expressions(select, &mut |e| {
+        if matches!(e, ast::Expr::Parameter(_)) {
+            return Err(LimboError::ParseError(
+                "materialized views with bound parameters are not supported".into(),
+            ));
+        }
+        Ok(WalkControl::Continue)
+    })?;
+    plan_bound_view(view_name, select, resolver, connection, ViewStorage::Stored)
+}
+
+pub(super) enum ViewStorage {
+    Stored,
+    #[cfg(feature = "live-queries")]
+    Live,
+}
+
+pub(super) fn plan_bound_view(
+    view_name: &str,
+    select: &ast::Select,
+    resolver: &Resolver,
+    connection: &Arc<Connection>,
+    storage: ViewStorage,
+) -> Result<MaintenancePlan> {
     let mut planner_program =
         new_program_builder(connection, StatementAllocationSite::ProgramBuilder, || {
             ProgramBuilder::new_for_subprogram(
@@ -1023,7 +1043,7 @@ pub(crate) fn plan_view(
         connection,
     )?;
     let dag = build_dag_from_plan(&relational_plan, resolver)?;
-    let operator_states = plan_operator_states(view_name, &dag, resolver)?;
+    let operator_states = plan_operator_states(view_name, storage, &dag, resolver)?;
     let output_arity = dag.root_schema().len();
     let version_marker = version_marker_table(view_name);
     Ok(MaintenancePlan {
@@ -1576,6 +1596,7 @@ fn node_requires_output_arrangement(
     dag: &dag::MaintenanceDag,
     node_id: dag::NodeId,
     emitted_identity: DeltaIdentity,
+    live: bool,
 ) -> bool {
     if matches!(dag.nodes[node_id], dag::OpNode::SetOp { prefix_len: 0, .. }) {
         return true;
@@ -1583,7 +1604,9 @@ fn node_requires_output_arrangement(
     // Preserve binding rowids through consumers that may reference them.
     // Composite identities are normalized only when they reach a terminal
     // sink or must back a downstream join arrangement.
-    if node_id == dag.root
+    // Only the stored sink needs a single rowid for a composite result.
+    if !live
+        && node_id == dag.root
         && !matches!(
             emitted_identity,
             DeltaIdentity::BindingRowids(1) | DeltaIdentity::OperatorRowid
@@ -1591,10 +1614,12 @@ fn node_requires_output_arrangement(
     {
         return true;
     }
-    if !node_is_join_input(dag, node_id) || node_has_native_arrangement(&dag.nodes[node_id]) {
-        return false;
-    }
-    true
+    // A live program can run several commits behind the writer. Its join
+    // must probe its own post-commit rows, never the current source btree.
+    let node = &dag.nodes[node_id];
+    node_is_join_input(dag, node_id)
+        && (!node_has_native_arrangement(node)
+            || (live && matches!(node, dag::OpNode::Scan { .. })))
 }
 
 /// Build the persistent-state inventory in DAG order.
@@ -1604,11 +1629,17 @@ fn node_requires_output_arrangement(
 /// storage selection depends only on node and edge contracts.
 fn plan_operator_states(
     view_name: &str,
+    storage: ViewStorage,
     dag: &dag::MaintenanceDag,
     resolver: &Resolver,
 ) -> Result<OperatorStateCatalog> {
     use crate::incremental::view::DBSP_CIRCUIT_VERSION;
 
+    let (state_prefix, live) = match storage {
+        ViewStorage::Stored => ("", false),
+        #[cfg(feature = "live-queries")]
+        ViewStorage::Live => ("private", true),
+    };
     let mut catalog = OperatorStateCatalog {
         nodes: Vec::with_capacity(dag.nodes.len()),
     };
@@ -1619,7 +1650,7 @@ fn plan_operator_states(
         let needs_state = node_requires_primary_state(dag, node_id);
         let state_table = if needs_state {
             let table_name = format!(
-                "{}{DBSP_CIRCUIT_VERSION}_{view_name}__n{node_id}",
+                "{state_prefix}{}{DBSP_CIRCUIT_VERSION}_{view_name}__n{node_id}",
                 crate::schema::DBSP_TABLE_PREFIX,
             );
             Some(HiddenTableDef {
@@ -1632,16 +1663,17 @@ fn plan_operator_states(
         };
         let auxiliary_tables = plan_auxiliary_tables(
             view_name,
+            state_prefix,
             node_id,
             node,
             dag.output_schema(node_id).len(),
             &output.binding_rowids,
         );
         let arrangement_table =
-            if node_requires_output_arrangement(dag, node_id, output.emitted_identity) {
+            if node_requires_output_arrangement(dag, node_id, output.emitted_identity, live) {
                 let identity_width = output.emitted_identity.width();
                 let table_name = format!(
-                    "{}{DBSP_CIRCUIT_VERSION}_{view_name}__n{node_id}",
+                    "{state_prefix}{}{DBSP_CIRCUIT_VERSION}_{view_name}__n{node_id}",
                     crate::schema::DBSP_ARRANGEMENT_TABLE_PREFIX,
                 );
                 Some(HiddenTableDef {
@@ -1683,12 +1715,15 @@ fn plan_operator_states(
         catalog.nodes.push(state);
         validate_planned_node(dag, node_id, &catalog, resolver)?;
     }
-    validate_terminal_delta_identity(&catalog, dag.root)?;
+    if !live {
+        validate_terminal_delta_identity(&catalog, dag.root)?;
+    }
     Ok(catalog)
 }
 
 fn plan_auxiliary_tables(
     view_name: &str,
+    state_prefix: &str,
     node_id: dag::NodeId,
     node: &dag::OpNode,
     output_width: usize,
@@ -1698,7 +1733,7 @@ fn plan_auxiliary_tables(
 
     let table_name = |suffix: &str| {
         format!(
-            "{}{DBSP_CIRCUIT_VERSION}_{view_name}__n{node_id}{suffix}",
+            "{state_prefix}{}{DBSP_CIRCUIT_VERSION}_{view_name}__n{node_id}{suffix}",
             crate::schema::DBSP_MULTISET_TABLE_PREFIX,
         )
     };

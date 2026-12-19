@@ -826,6 +826,8 @@ pub struct Database<
     pub(crate) mv_store: ArcSwapOption<mvcc::MvStore<mvcc::MvccClock, A>>,
     pub(crate) allocators: DatabaseAllocators<A, F>,
     pub(crate) schema: Arc<Mutex<Arc<Schema>>>,
+    #[cfg(feature = "live-queries")]
+    pub(crate) live: crate::live::Registry,
     /// The ranks of the enum types of this database, shared by all of its
     /// schemas.
     enum_ranks: Arc<crate::type_ordering::EnumRanks>,
@@ -1011,6 +1013,8 @@ impl Database {
             allocators: options.allocators.clone(),
             path,
             wal_path,
+            #[cfg(feature = "live-queries")]
+            live: Default::default(),
             schema: Arc::new(Mutex::new(Arc::new({
                 let mut schema = dialect.new_schema(enable_custom_types)?;
                 schema.set_enum_ranks(Arc::clone(&enum_ranks));
@@ -2617,6 +2621,8 @@ impl Database {
             &mut *new_shared_wal.write(),
             WalFileShared::new_noop_state(),
         );
+        #[cfg(feature = "live-queries")]
+        self.live.invalidate_all("database restored");
         self.shared_wal
             .write()
             .replace_after_external_restore(restored);
