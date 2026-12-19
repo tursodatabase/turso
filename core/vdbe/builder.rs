@@ -1544,6 +1544,20 @@ impl ProgramBuilder {
         });
     }
 
+    /// Emits what `RAISE(IGNORE)` does in a trigger subprogram: the end of
+    /// the subprogram, and the end of the work of the firing statement on
+    /// the row of the trigger, which the statement does not write, delete or
+    /// count.
+    pub(crate) fn emit_raise_ignore(&mut self) {
+        self.emit_insn(Insn::Halt {
+            constraint_info: None,
+            err_code: 0,
+            description: CompactString::default(),
+            on_error: crate::vdbe::insn::HaltAction::Ignore,
+            description_reg: None,
+        });
+    }
+
     #[instrument(skip(self), level = Level::DEBUG)]
     pub fn emit_insn(&mut self, insn: Insn) {
         // This seemingly empty trace here is needed so that a function span is emmited with it

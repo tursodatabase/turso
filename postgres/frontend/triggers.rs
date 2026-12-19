@@ -11,8 +11,8 @@
 //! [`PgTriggerData`]. Core knows a trigger by its `Arc`, so the state gives
 //! the same `Arc` at each call of [`turso_core::Dialect::table_triggers`].
 //!
-//! tursopg cannot run a trigger function yet, so a statement that fires such
-//! a trigger fails with 0A000 (see [`crate::trigger_body`]).
+//! A statement that fires such a trigger runs the body that
+//! [`crate::plpgsql`] compiles from the trigger function.
 
 use std::sync::Arc;
 
@@ -45,7 +45,7 @@ use crate::functions::encode::{hex_decode, hex_encode};
 use crate::functions::lsyscache::TRIGGEROID;
 use crate::functions::session::TriggerRow;
 use crate::oids::FIRST_NORMAL_OBJECT_ID;
-use crate::schema_state::{change_schema_state, emit_catalog_apply};
+use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
 use crate::sql_functions::SqlFunction;
 
 const TGRELID_COLUMN: usize = column_position(PgTrigger::COLUMNS, "tgrelid");
@@ -78,6 +78,24 @@ impl PgTriggerData {
     /// The data of `trigger`, None for a trigger of `sqlite_schema`.
     pub(crate) fn of(trigger: &Trigger) -> Option<&Self> {
         trigger.catalog_data().downcast_ref()
+    }
+
+    /// The trigger function of the trigger in `schema`, the schema whose
+    /// state has the trigger. DROP FUNCTION does not drop a function that a
+    /// trigger executes, so only a damaged catalog has a trigger without its
+    /// function.
+    pub(crate) fn function<'a>(&self, schema: &'a Schema) -> Result<&'a Arc<SqlFunction>> {
+        schema_state(schema)
+            .zip(u32::try_from(self.function_oid).ok())
+            .and_then(|(state, oid)| state.functions.by_oid(oid)?.as_sql())
+            .ok_or_else(|| {
+                LimboError::Corrupt(format!(
+                    "the trigger {} of {} executes the function {}, which does not exist",
+                    self.oid,
+                    PgTrigger::NAME,
+                    self.function_oid
+                ))
+            })
     }
 }
 

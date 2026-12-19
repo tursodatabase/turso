@@ -1181,6 +1181,9 @@ struct CopyState {
     rows: Vec<Vec<Option<String>>>,
     sql: String,
     index: usize,
+    /// The rows that the INSERT statements of the rows before `index` wrote.
+    /// A BEFORE trigger can skip a row, and PostgreSQL does not count it.
+    inserted: i64,
 }
 
 pub(crate) struct DeferredExecution {
@@ -1750,6 +1753,7 @@ impl DeferredOperation {
                             rows,
                             sql,
                             index: 0,
+                            inserted: 0,
                         })));
                     }
                     FrontendStmt::RefreshMatview(_) => {
@@ -1854,7 +1858,7 @@ impl DeferredWork {
 
     fn complete(&self, inner: &mut Statement) {
         match self {
-            Self::Copy(state) => inner.set_n_change(state.rows.len() as i64),
+            Self::Copy(state) => inner.set_n_change(state.inserted),
             Self::Prerequisites(_) | Self::Commands(_) => {}
         }
     }
@@ -1938,12 +1942,16 @@ impl CopyState {
     }
 
     fn finish_statement(&mut self, active: &mut Option<crate::Statement>) -> Result<bool> {
+        let finished = active
+            .as_mut()
+            .expect("the INSERT of a row of COPY runs before it finishes");
+        self.inserted += finished.inner.n_change();
         let next = self.index + 1;
         if next == self.rows.len() {
             *active = None;
             return Ok(true);
         }
-        let active = active.as_mut().unwrap();
+        let active = finished;
         active.reset().map_err(crate::Error::into_core_error)?;
         active.clear_bindings();
         bind_copy_row(active, &self.rows[next])?;
