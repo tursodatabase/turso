@@ -1096,7 +1096,7 @@ fn same_table(a: &Table, b: &Table) -> bool {
 
 /// Generate a DELETE statement.
 #[trace_gen(Origin::Delete)]
-pub fn generate_delete<C: Capabilities>(
+pub(crate) fn generate_delete<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Stmt, GenError> {
@@ -1925,7 +1925,7 @@ fn leaves_permuted_parent_key(schema: &Schema, index: &Index) -> bool {
 }
 
 /// Generate a PRAGMA foreign_key_list statement.
-pub fn generate_pragma_foreign_key_list<C: Capabilities>(
+fn generate_pragma_foreign_key_list<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Stmt, GenError> {
@@ -2204,7 +2204,7 @@ fn qualified_table_name(database: Option<&str>, name: &str) -> String {
 }
 
 /// Generate a DROP TRIGGER statement.
-pub fn generate_drop_trigger<C: Capabilities>(
+fn generate_drop_trigger<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Stmt, GenError> {
