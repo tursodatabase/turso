@@ -959,7 +959,7 @@ mod tests {
     use super::*;
     use crate::Full;
     use crate::ast::{TriggerEventKind, TriggerTiming};
-    use crate::schema::{SchemaBuilder, TriggerDefinition};
+    use crate::schema::{SchemaBuilder, TriggerDefinition, is_plain_identifier};
 
     fn tables() -> SchemaBuilder {
         SchemaBuilder::new()
@@ -1010,13 +1010,6 @@ mod tests {
         })
     }
 
-    fn is_identifier(name: &str) -> bool {
-        name.chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    }
-
     #[test]
     fn created_views_read_the_tables_and_name_every_column() {
         let generator: SqlGen<Full> = SqlGen::new(tables().build(), Policy::default());
@@ -1039,8 +1032,8 @@ mod tests {
             assert!(select.joins.len() <= 1, "seed {seed}: {view}");
             for column in &select.columns {
                 let named = match (&column.alias, &column.expr) {
-                    (Some(alias), _) => is_identifier(alias),
-                    (None, Expr::ColumnRef(column)) => is_identifier(&column.column),
+                    (Some(alias), _) => is_plain_identifier(alias),
+                    (None, Expr::ColumnRef(column)) => is_plain_identifier(&column.column),
                     (None, _) => !view.columns.is_empty(),
                 };
                 assert!(named, "seed {seed}: {view} has a column without a name");
@@ -1050,7 +1043,10 @@ mod tests {
             }
             if !view.columns.is_empty() {
                 assert_eq!(view.columns.len(), select.columns.len(), "seed {seed}");
-                assert!(view.columns.iter().all(|c| is_identifier(c)), "{view}");
+                assert!(
+                    view.columns.iter().all(|c| is_plain_identifier(c)),
+                    "{view}"
+                );
                 column_lists += 1;
             }
             joins += usize::from(!select.joins.is_empty());

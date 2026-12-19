@@ -5,6 +5,21 @@ use std::fmt;
 
 use crate::ast::{TriggerEventKind, TriggerTiming};
 
+/// Whether `name` is an identifier that SQL can name without quotes: a
+/// letter or `_`, then letters, digits and `_`.
+pub fn is_plain_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(is_identifier_char)
+}
+
+/// Whether `c` can be a part of an identifier without quotes.
+pub(crate) fn is_identifier_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
 /// SQL data types supported by the generator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]

@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use sql_gen::schema::Trigger;
+use sql_gen::schema::{Trigger, is_plain_identifier};
 use sql_gen::{
     ColumnDef, DataType, FkAction, ForeignKey, Index, Schema, SchemaBuilder, Table,
     TriggerDefinition, TriggerEventKind, TriggerTiming, View,
@@ -933,12 +933,7 @@ fn view_column(row: &[Option<String>]) -> Option<ColumnDef> {
     let name = row.get(1).cloned().flatten()?;
     let declared_type = row.get(2).cloned().flatten();
     let data_type = SchemaIntrospector::parse_type(&declared_type.clone().unwrap_or_default());
-    let plain = name
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    let name = if plain {
+    let name = if is_plain_identifier(&name) {
         name
     } else {
         format!("\"{}\"", name.replace('"', "\"\""))
