@@ -378,33 +378,15 @@ pub(super) fn generate_drop_view<C: Capabilities>(
     Ok(Stmt::DropView(stmt))
 }
 
-/// The statement that writes a view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ViewWrite {
-    Insert,
-    Update,
-    Delete,
-}
-
-impl ViewWrite {
-    /// The trigger event that the statement fires.
-    fn event(self) -> TriggerEventKind {
-        match self {
-            ViewWrite::Insert => TriggerEventKind::Insert,
-            ViewWrite::Update => TriggerEventKind::Update,
-            ViewWrite::Delete => TriggerEventKind::Delete,
-        }
-    }
-}
-
 /// With `ViewConfig::write_probability`, when the schema has a view whose
-/// columns the engine can read, a `write` of a view. `None` when the caller
-/// is to write a table. Draws nothing from the RNG when the schema has no
-/// such view, so that runs without views do not change.
+/// columns the engine can read, a statement that writes a view and fires
+/// the triggers of `write`. `None` when the caller is to write a table.
+/// Draws nothing from the RNG when the schema has no such view, so that
+/// runs without views do not change.
 pub(super) fn maybe_write_view<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
-    write: ViewWrite,
+    write: TriggerEventKind,
 ) -> Option<Result<Stmt, GenError>> {
     let schema = generator.schema();
     schema.readable_views().next()?;
@@ -423,37 +405,39 @@ pub(super) fn maybe_write_view<C: Capabilities>(
     // choose differently. When the effects can depend on that order, the
     // statement changes one row of the view, or a table instead.
     let one_row = match write {
-        ViewWrite::Update | ViewWrite::Delete if order_sensitive(schema, &view) => {
+        TriggerEventKind::Update | TriggerEventKind::Delete if order_sensitive(schema, &view) => {
             Some(key_filter(&generator, ctx, &view)?)
         }
-        ViewWrite::Insert | ViewWrite::Update | ViewWrite::Delete => None,
+        TriggerEventKind::Insert | TriggerEventKind::Update | TriggerEventKind::Delete => None,
     };
     if !ctx.in_trigger_body() {
         ctx.require_prepare_agreement();
     }
     Some(match write {
-        ViewWrite::Insert => Ok(Stmt::Insert(insert_into_view(&generator, ctx, &view))),
-        ViewWrite::Update => {
+        TriggerEventKind::Insert => Ok(Stmt::Insert(insert_into_view(&generator, ctx, &view))),
+        TriggerEventKind::Update => {
             update_view(&generator, ctx, &view, trigger.as_ref(), one_row).map(Stmt::Update)
         }
-        ViewWrite::Delete => delete_from_view(&generator, ctx, &view, one_row).map(Stmt::Delete),
+        TriggerEventKind::Delete => {
+            delete_from_view(&generator, ctx, &view, one_row).map(Stmt::Delete)
+        }
     })
 }
 
-/// The view that a `write` writes. With
-/// `ViewConfig::triggered_write_probability`, a view with an INSTEAD OF
-/// trigger for the write, which comes with it; otherwise any view.
+/// The view that a statement writes, which fires the triggers of `write`.
+/// With `ViewConfig::triggered_write_probability`, a view with an INSTEAD OF
+/// trigger for `write`, which comes with it; otherwise any view.
 fn choose_written_view<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
-    write: ViewWrite,
+    write: TriggerEventKind,
 ) -> (View, Option<Trigger>) {
     let schema = generator.schema();
     let config = &generator.policy().view_config;
     let mut served: Vec<(&View, &Trigger)> = Vec::new();
     for view in schema.readable_views() {
         for trigger in schema.triggers_on(&view.name, view.database.as_deref()) {
-            if trigger.is_instead_of(write.event()) {
+            if trigger.is_instead_of(write) {
                 served.push((view, trigger));
             }
         }
