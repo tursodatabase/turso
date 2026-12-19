@@ -2342,6 +2342,15 @@ expect error {
     ^row value misused$
 }
 
+# The names of the column list come before the source.
+test insert-unknown-column-before-unknown-name-in-values {
+    CREATE TABLE t(a, b);
+    INSERT INTO t(nosuch) VALUES(nosuch2);
+}
+expect error {
+    ^table t has no column named nosuch$
+}
+
 test insert-unknown-column-before-row-subquery-in-values {
     CREATE TABLE t(a, b);
     INSERT INTO t(nosuch) VALUES((SELECT 1, 2));
