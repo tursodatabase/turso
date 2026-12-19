@@ -407,6 +407,8 @@ These are errors with SQLSTATE `0A000`:
   `RETURNS SETOF trigger`.
 - A `DECLARE` section, an `EXCEPTION` section, a nested block, and each
   statement other than `RETURN NEW`, `RETURN OLD` and `RETURN NULL`.
+- A body without `RETURN`. PostgreSQL accepts it, and fails with `2F005`
+  when the trigger fires.
 - `SECURITY DEFINER`, `SET`, `SUPPORT`, `TRANSFORM` and `WINDOW`.
 - A function whose compilation looks up an object, such as a variable of a
   type in a schema other than `pg_catalog` and `public`, or a result type

@@ -4,9 +4,9 @@
 //! a function (see `turso_pg_parser::plpgsql::compile`). This module decides
 //! from the tree which bodies tursopg can run.
 //!
-//! tursopg runs a body that is one block of `RETURN NEW`, `RETURN OLD` and
-//! `RETURN NULL` statements, without variables and without an EXCEPTION
-//! section. CREATE FUNCTION refuses the other bodies with
+//! tursopg runs a body that is one block of one or more `RETURN NEW`,
+//! `RETURN OLD` and `RETURN NULL` statements, without variables and without
+//! an EXCEPTION section. CREATE FUNCTION refuses the other bodies with
 //! feature_not_supported.
 
 use turso_core::{LimboError, Result};
@@ -37,6 +37,12 @@ fn check_trigger_function_body(function: &PLpgSqlFunction) -> Result<()> {
     }
     if block.exceptions.is_some() {
         return Err(not_supported("an EXCEPTION section"));
+    }
+    // PostgreSQL accepts a body without RETURN, and fails with 2F005 when
+    // the function ends without RETURN. Each statement of a body that tursopg
+    // runs is a RETURN, so only an empty body ends without one.
+    if block.body.is_empty() {
+        return Err(not_supported("a body without RETURN"));
     }
     for statement in &block.body {
         let statement = statement.node.as_ref().ok_or_else(|| {
