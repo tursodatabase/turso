@@ -879,12 +879,12 @@ pub trait CursorTrait: Any + Send + Sync {
     fn set_has_peers_for_external_writes(&self, _has_peers: bool) {}
     /// Pins or unpins the cursor, as SQLite's sqlite3BtreeCursorPin and
     /// sqlite3BtreeCursorUnpin (BTCF_Pinned). A write through another cursor
-    /// of the same b-tree fails while the cursor is pinned. Default no-op.
-    fn set_pinned(&mut self, _pinned: bool) {}
+    /// of the same b-tree fails while the cursor is pinned. The method has no
+    /// default, so that each cursor type says what a pin does, and no cursor
+    /// type ignores a pin.
+    fn set_pinned(&mut self, pinned: bool);
     /// Whether the cursor is pinned (see [Self::set_pinned]).
-    fn is_pinned(&self) -> bool {
-        false
-    }
+    fn is_pinned(&self) -> bool;
     /// Save position so the cursor can re-seek after a peer write. Returns
     /// [`SavePositionResult::MustInvalidate`] when the position can't be
     /// represented (MVCC cursors, stale page stack); the caller falls back to

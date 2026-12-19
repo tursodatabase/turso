@@ -274,6 +274,14 @@ impl CursorTrait for MaterializedViewCursor {
             .set_has_peers_for_external_writes(has_peers)
     }
 
+    fn set_pinned(&mut self, pinned: bool) {
+        self.btree_cursor.set_pinned(pinned)
+    }
+
+    fn is_pinned(&self) -> bool {
+        self.btree_cursor.is_pinned()
+    }
+
     fn try_save_position_for_external_balance(&mut self) -> IOResultOr<SavePositionResult> {
         self.btree_cursor.try_save_position_for_external_balance()
     }
@@ -571,6 +579,14 @@ mod tests {
         }
 
         fn get_skip_advance(&self) -> bool {
+            false
+        }
+
+        fn set_pinned(&mut self, pinned: bool) {
+            assert!(!pinned, "the tests do not pin the mock cursor");
+        }
+
+        fn is_pinned(&self) -> bool {
             false
         }
     }
