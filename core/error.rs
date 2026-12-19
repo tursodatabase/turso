@@ -229,6 +229,12 @@ pub enum LimboError {
     SequenceExhausted(Box<SequenceExhausted>),
     #[error("{0}")]
     ParseError(String),
+    /// A statement names a table, a view or an index that does not exist, or
+    /// a table that its FROM clause does not have.
+    #[error("{0}")]
+    UndefinedTable(String),
+    #[error("sequence \"{name}\" does not exist")]
+    UndefinedSequence { name: String },
     /// A statement names a column that its table does not have. The message
     /// is the one that SQLite gives.
     #[error("{0}")]
@@ -626,23 +632,38 @@ pub(crate) const fn cold_return<T>(v: T) -> T {
     v
 }
 
-/// Builds the error for [bail_parse_error!]. The message is formatted here, out
-/// of line, so that the many functions that can fail with a parse error do not
+#[macro_export]
+macro_rules! bail_parse_error {
+    ($($arg:tt)*) => {
+        $crate::error::bail_error!(ParseError, $($arg)*)
+    };
+}
+
+/// Returns an error of a variant of [LimboError] that holds only a message:
+/// `bail_error!(UndefinedTable, "no such table: {name}")`.
+macro_rules! bail_error {
+    ($variant:ident, $($arg:tt)*) => {
+        return $crate::error::cold_return(Err($crate::error::error_with_message(
+            $crate::LimboError::$variant,
+            format_args!($($arg)*),
+        ).into()))
+    };
+}
+pub(crate) use bail_error;
+
+/// Builds the error for [bail_error!]. The message is formatted here, out of
+/// line, so that the many functions that can fail with such an error do not
 /// each hold the formatting temporaries in their stack frames. This matters
 /// for the functions that translate expressions, which recurse once per level
 /// of an expression.
 #[doc(hidden)]
 #[cold]
 #[inline(never)]
-pub(crate) fn parse_error(message: std::fmt::Arguments<'_>) -> LimboError {
-    LimboError::ParseError(std::fmt::format(message))
-}
-
-#[macro_export]
-macro_rules! bail_parse_error {
-    ($($arg:tt)*) => {
-        return $crate::error::cold_return(Err($crate::error::parse_error(format_args!($($arg)*)).into()))
-    };
+pub(crate) fn error_with_message(
+    variant: fn(String) -> LimboError,
+    message: std::fmt::Arguments<'_>,
+) -> LimboError {
+    variant(std::fmt::format(message))
 }
 
 #[macro_export]

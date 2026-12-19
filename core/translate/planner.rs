@@ -932,7 +932,7 @@ pub(super) fn table_mask_from_expr(
                     // Tables from outer query scopes are guaranteed to be 'in scope' for this query,
                     // so they don't need to be added to the table mask. However, if the table is not found
                     // in the outer scope either, then it's an invalid reference.
-                    crate::bail_parse_error!("table not found in joined_tables");
+                    crate::bail_error!(UndefinedTable, "table not found in joined_tables");
                 }
             }
             // Given something like WHERE t.a = (SELECT ...), we can only evaluate that expression
