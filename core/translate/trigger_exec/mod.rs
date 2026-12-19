@@ -1181,11 +1181,23 @@ fn rewrite_trigger_expr_single_for_when_clause(
                     .last()
                     .expect("a trigger row has a rowid register");
                 *expr = match column {
-                    // NEW of a rowid alias column reads the rowid register.
-                    Some((_, col_def)) if row == TriggerRow::New && col_def.is_rowid_alias() => {
-                        Expr::register(rowid_register)
+                    Some((idx, col_def)) => {
+                        // NEW of a rowid alias column reads the rowid register.
+                        let register = if row == TriggerRow::New && col_def.is_rowid_alias() {
+                            rowid_register
+                        } else {
+                            registers[idx]
+                        };
+                        match col_def.value_type() {
+                            // The typer reads the column's type from the node.
+                            Some(value_type) => Expr::Typed(Box::new(ast::Typed::ExecParam {
+                                register,
+                                ty: value_type.ty,
+                                collation: value_type.collation,
+                            })),
+                            None => Expr::register(register),
+                        }
                     }
-                    Some((idx, _)) => Expr::register(registers[idx]),
                     None => Expr::register(rowid_register),
                 };
                 return Ok(());

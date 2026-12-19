@@ -24,7 +24,7 @@ use crate::translate::emitter::new_values::emit_converted_value;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::BindScope;
 use crate::translate::plan::{ColumnMask, QueryDestination};
-use crate::translate::select::translate_select;
+use crate::translate::select::{bind_query, compile_query, translate_select};
 use crate::translate::subprogram::{build_subprogram, BuiltSubprogram};
 use crate::translate::{new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts};
 use crate::util::{visit_expr_with_subqueries_mut, visit_stmt_mut};
@@ -245,7 +245,11 @@ impl<'a> TriggerBodyBuilder<'a> {
             body: ast::SelectBody {
                 select: ast::OneSelect::Select {
                     distinctness: None,
-                    columns: vec![ast::ResultColumn::Expr(Box::new(value), None)],
+                    // A typed statement's result column needs a name. Nothing reads it.
+                    columns: vec![ast::ResultColumn::Expr(
+                        Box::new(value),
+                        Some(ast::As::ImplicitColumnName(column.clone())),
+                    )],
                     from: None,
                     where_clause: None,
                     group_by: None,
@@ -262,27 +266,32 @@ impl<'a> TriggerBodyBuilder<'a> {
         self.program.set_may_abort(false);
         let resolver = &self.resolver;
         let connection = self.connection;
-        let value_reg = emit_converted_value(
-            &mut self.program,
-            resolver,
-            self.table,
-            index,
-            |program, reg| {
-                translate_select(
-                    select,
-                    resolver,
-                    program,
-                    QueryDestination::RowValueSubqueryResult {
-                        result_reg_start: reg,
-                        num_regs: 1,
-                        row_count_reg: None,
-                    },
-                    connection,
-                    &BindScope::default(),
-                )
-                .map(|_| ())
-            },
-        )?;
+        let value_reg = match table_column.value_type() {
+            Some(_) => emit_typed_value(
+                &mut self.program,
+                resolver,
+                connection,
+                select,
+                table_column,
+            )?,
+            None => emit_converted_value(
+                &mut self.program,
+                resolver,
+                self.table,
+                index,
+                |program, reg| {
+                    translate_select(
+                        select,
+                        resolver,
+                        program,
+                        scalar_destination(reg),
+                        connection,
+                        &BindScope::default(),
+                    )
+                    .map(|_| ())
+                },
+            )?,
+        };
         // A read of NEW is a parameter, and the compiler takes a parameter as
         // a constant. A later read sees the new value only because this
         // program does not give the register of a constant to an equal
@@ -353,6 +362,44 @@ impl<'a> TriggerBodyBuilder<'a> {
             reads: RowReads(inputs.reads),
             assigned_new_columns,
         })
+    }
+}
+
+/// Compiles `select`, whose one column is a value that a trigger assigns to the typed `column`,
+/// into a new register. The typer casts the value to the column's type as it casts an
+/// INSERT value. Example: `NEW.n := '7'` stores 7 in an int4 column.
+fn emit_typed_value(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    connection: &Arc<Connection>,
+    select: ast::Select,
+    column: &Column,
+) -> Result<usize> {
+    let reg = program.alloc_register();
+    let mut query = bind_query(
+        select,
+        resolver,
+        &mut program.binding(),
+        scalar_destination(reg),
+        connection,
+        &BindScope::default(),
+        true,
+    )?;
+    resolver
+        .typing
+        .assign_insert_source(&mut query.plan, &|position| {
+            (position == 0).then_some(column)
+        })?;
+    compile_query(query, resolver, program, connection)?;
+    Ok(reg)
+}
+
+/// The destination of a SELECT that computes one value into `reg`.
+fn scalar_destination(reg: usize) -> QueryDestination {
+    QueryDestination::RowValueSubqueryResult {
+        result_reg_start: reg,
+        num_regs: 1,
+        row_count_reg: None,
     }
 }
 
@@ -459,15 +506,28 @@ impl BodyInputs {
             return Ok(());
         };
         *e = match column {
-            // A rowid alias column reads the rowid parameter.
-            Some((idx, col_def)) => parameter_from_index(
-                self.param(row, (!col_def.is_rowid_alias()).then_some(idx)),
-                Some(col_def),
-            ),
+            Some((idx, col_def)) => {
+                // A rowid alias column reads the rowid parameter.
+                let index = self.param(row, (!col_def.is_rowid_alias()).then_some(idx));
+                match col_def.value_type() {
+                    Some(value_type) => typed_parameter(index, value_type),
+                    None => parameter_from_index(index, Some(col_def)),
+                }
+            }
             None => parameter_from_index(self.param(row, None), None),
         };
         Ok(())
     }
+}
+
+/// The parameter that stands for NEW.x or OLD.x of the typed column x, with the column's type.
+fn typed_parameter(index: NonZero<usize>, value_type: ast::ValueType) -> Expr {
+    let parameter_index = std::num::NonZeroU32::try_from(index)
+        .expect("trigger parameter index must fit into NonZeroU32");
+    Expr::Parameter(ast::Parameter::for_typed_column(
+        parameter_index,
+        ast::DialectType::plain(value_type.ty.id),
+    ))
 }
 
 /// The parameter that stands for NEW.x or OLD.x. It carries the collation of

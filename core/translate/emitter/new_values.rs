@@ -4,7 +4,7 @@ use crate::schema::{BTreeTable, ColumnLayout};
 use crate::translate::plan::ColumnMask;
 use crate::vdbe::affinity::Affinity;
 use crate::vdbe::insn::Insn;
-use crate::{Arc, Result};
+use crate::{turso_assert, Arc, Result};
 
 use super::{ProgramBuilder, Resolver};
 
@@ -105,6 +105,10 @@ pub(in crate::translate) fn emit_converted_value(
     column_index: usize,
     emit_value: impl FnOnce(&mut ProgramBuilder, usize) -> Result<()>,
 ) -> Result<usize> {
+    turso_assert!(
+        table.columns()[column_index].value_type().is_none(),
+        "the typer casts a value for a typed column"
+    );
     if !table.is_strict {
         let reg = program.alloc_register();
         emit_value(program, reg)?;
