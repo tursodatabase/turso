@@ -98,6 +98,11 @@ impl WeightProfile {
         }
     }
 
+    /// Whether the profile creates views.
+    pub(crate) fn creates_views(self) -> bool {
+        self.stmt_weights().create_view > 0
+    }
+
     /// The top-level statement weights for this profile. Transaction
     /// statements keep the sql_gen default weights, and not-yet-implemented
     /// statements stay at 0.

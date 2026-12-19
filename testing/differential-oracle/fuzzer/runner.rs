@@ -497,11 +497,11 @@ impl Fuzzer {
     }
 
     /// Whether schema introspection reads table keys: foreign key mode uses
-    /// them, and the views-triggers profile, whose trigger bodies leave the
-    /// unique keys of a table as they are when the order of the rows that
-    /// fire them is not fixed.
+    /// them, and so does a profile that creates views: the bodies of view
+    /// triggers leave the unique keys of a table as they are when the order
+    /// of the rows that fire them is not fixed.
     fn schema_keys(&self) -> Keys {
-        if self.config.foreign_keys || self.config.weight_profile == WeightProfile::ViewsTriggers {
+        if self.config.foreign_keys || self.config.weight_profile.creates_views() {
             Keys::Read
         } else {
             Keys::Skip
