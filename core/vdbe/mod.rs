@@ -1347,6 +1347,9 @@ pub struct ProgramState {
     has_stmt_transaction: bool,
     pub(crate) n_change: AtomicI64,
     pub(crate) n_total_change: AtomicI64,
+    /// The last row ID inserted by the current run, reported once the run
+    /// completes successfully.
+    pub(crate) last_insert_rowid: Option<i64>,
     /// The connection's MvStore handle, revalidated with one pointer compare
     /// per use instead of a full ArcSwap load (see `ProgramState::mv_store`).
     mv_store_cache: Option<arc_swap::Cache<MvStoreHandle, Option<Arc<MvStore>>>>,
@@ -1461,6 +1464,7 @@ impl ProgramState {
             attached_savepoint_pagers: Vec::new(),
             n_change: AtomicI64::new(0),
             n_total_change: AtomicI64::new(0),
+            last_insert_rowid: None,
             explain_state: RwLock::new(None),
             pending_fail_error: None,
             halt_in_progress: false,
@@ -1573,6 +1577,46 @@ impl ProgramState {
                 self.commit_state,
                 CommitState::CommittingMvcc { .. } | CommitState::CommittingAttachedMvcc { .. }
             )
+    }
+
+    /// Begin one step of the current run. An interrupted or failed run
+    /// resumes at the instruction that stopped it, as after a busy or I/O
+    /// pause; `mark_failed` has cleared the insert row ID, so a run that
+    /// then completes does not report the failed attempt as a success. A
+    /// done run repeats Done until reset, as on main.
+    fn begin_step(&mut self) -> Option<ProgramStep> {
+        self.result_row = None;
+        match self.execution_state {
+            ProgramExecutionState::Init | ProgramExecutionState::Running => {
+                self.execution_state = ProgramExecutionState::Running;
+                None
+            }
+            // A pending interrupt stays set until the next instruction checks it.
+            ProgramExecutionState::Interrupting => None,
+            ProgramExecutionState::Done => Some(ProgramStep::Done),
+            ProgramExecutionState::Interrupted | ProgramExecutionState::Failed => {
+                self.execution_state = ProgramExecutionState::Running;
+                None
+            }
+        }
+    }
+
+    fn mark_done(&mut self) {
+        crate::native_ext::close_cursors(&mut self.cursors);
+        self.execution_state = ProgramExecutionState::Done;
+        // The metrics of a statement are read when it is done (see
+        // Statement::step), so they are synced one time here, and
+        // not for each row.
+        self.sync_step_counts();
+    }
+
+    fn mark_interrupted(&mut self) {
+        self.execution_state = ProgramExecutionState::Interrupted;
+    }
+
+    pub(crate) fn mark_failed(&mut self) {
+        self.execution_state = ProgramExecutionState::Failed;
+        self.last_insert_rowid = None;
     }
 
     pub fn reset(&mut self, max_registers: Option<usize>, max_cursors: Option<usize>) {
@@ -1690,6 +1734,7 @@ impl ProgramState {
         self.attached_savepoint_pagers.clear();
         *self.n_change.get_mut() = 0;
         *self.n_total_change.get_mut() = 0;
+        self.last_insert_rowid = None;
         // reset has exclusive access, so no lock or atomic store is needed.
         if let Some(explain_state) = self.explain_state.get_mut() {
             explain_state.clear();
@@ -2786,17 +2831,19 @@ impl Program {
         if let QueryMode::Normal = query_mode {
             return self.normal_step(state, connection, pager, waker).into();
         }
-        state.execution_state = ProgramExecutionState::Running;
+        if let Some(terminal) = state.begin_step() {
+            return terminal.into();
+        }
         let result = self.explain_step_for_mode(state, connection, pager, query_mode);
         match &result {
             Ok(StepResult::Done) => {
-                state.execution_state = ProgramExecutionState::Done;
+                state.mark_done();
             }
             Ok(StepResult::Interrupt) => {
-                state.execution_state = ProgramExecutionState::Interrupted;
+                state.mark_interrupted();
             }
             Err(_) => {
-                state.execution_state = ProgramExecutionState::Failed;
+                state.mark_failed();
             }
             _ => {}
         }
@@ -3074,44 +3121,34 @@ impl Program {
         pager: &Arc<Pager>,
         waker: Option<&Waker>,
     ) -> ProgramStep {
-        // An interrupt requested between two steps stays pending until the
-        // next instruction checks it.
-        if !state.is_interrupted() {
-            state.execution_state = ProgramExecutionState::Running;
-        }
-        let enable_tracing = tracing::enabled!(tracing::Level::TRACE);
-        let vdbe_trace = connection.get_vdbe_trace();
-        let result = if enable_tracing || vdbe_trace {
-            dispatch_loop_traced(
-                self,
-                state,
-                connection,
-                pager,
-                waker,
-                enable_tracing,
-                vdbe_trace,
-            )
-        } else {
-            dispatch_loop::<false>(self, state, connection, pager, waker, false, false)
+        let result = match state.begin_step() {
+            Some(terminal) => terminal,
+            None => {
+                let enable_tracing = tracing::enabled!(tracing::Level::TRACE);
+                let vdbe_trace = connection.get_vdbe_trace();
+                let result = if enable_tracing || vdbe_trace {
+                    dispatch_loop_traced(
+                        self,
+                        state,
+                        connection,
+                        pager,
+                        waker,
+                        enable_tracing,
+                        vdbe_trace,
+                    )
+                } else {
+                    dispatch_loop::<false>(self, state, connection, pager, waker, false, false)
+                };
+                match &result {
+                    ProgramStep::Row => {}
+                    ProgramStep::Done => state.mark_done(),
+                    ProgramStep::Interrupt => state.mark_interrupted(),
+                    ProgramStep::Error(_) => state.mark_failed(),
+                    _ => {}
+                }
+                result
+            }
         };
-        match &result {
-            ProgramStep::Row => {}
-            ProgramStep::Done => {
-                crate::native_ext::close_cursors(&mut state.cursors);
-                state.execution_state = ProgramExecutionState::Done;
-                // The metrics of a statement are read when it is done (see
-                // Statement::step), so they are synced one time here, and
-                // not for each row.
-                state.sync_step_counts();
-            }
-            ProgramStep::Interrupt => {
-                state.execution_state = ProgramExecutionState::Interrupted;
-            }
-            ProgramStep::Error(_) => {
-                state.execution_state = ProgramExecutionState::Failed;
-            }
-            _ => {}
-        }
         if !matches!(result, ProgramStep::IO | ProgramStep::Yield) {
             state.current_time = None;
         }
@@ -3152,10 +3189,6 @@ impl Program {
             // every iteration defeats LLVM's hoisting because the opcode call
             // below is opaque to it.
             let insns = program.insns.as_slice();
-            // Invalidate the previous result row once per step call: rows are only
-            // handed out between step calls, and ResultRow returns immediately
-            // after setting a fresh one.
-            let _ = state.result_row.take();
             // The outer loop runs once per step call and is re-entered only when an
             // instruction completed its IO inline; the inner loop dispatches
             // instructions without re-inspecting the completion slot every time.

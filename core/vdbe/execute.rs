@@ -1779,6 +1779,7 @@ pub(super) fn op_vupdate(
             state.record_rows_written(1);
             state.record_statement_change();
             if is_insert {
+                state.last_insert_rowid = Some(new_rowid.unwrap_or(0));
                 connection.update_last_rowid(new_rowid.unwrap_or(0));
             }
             state.pc += 1;
@@ -12640,6 +12641,7 @@ pub(super) fn op_insert(
                             Value::Numeric(Numeric::Integer(i)) => *i,
                             _ => unreachable!("expected integer key"),
                         };
+                        state.last_insert_rowid = Some(rowid);
                         connection.update_last_rowid(rowid);
                     }
                     if !flag.has(InsertFlags::SKIP_ALL_CHANGE_COUNTS) {

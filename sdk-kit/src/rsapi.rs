@@ -1682,6 +1682,17 @@ impl TursoStatement {
         step_inner(stmt, self.async_io, waker, self.sync_busy.as_ref())
     }
 
+    /// Return the last row ID inserted by this statement after it completes.
+    ///
+    /// Returns `None` before completion or if the statement did not insert a row.
+    pub fn last_insert_rowid(&self) -> Option<i64> {
+        self.handle
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|stmt| stmt.last_insert_rowid())
+    }
+
     /// execute statement to completion
     /// method returns [TursoStatusCode::Done] if execution completed
     /// method returns [TursoStatusCode::Io] if async_io was set and execution needs IO in order to make progress

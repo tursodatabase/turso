@@ -322,7 +322,6 @@ impl Connection {
 
     /// Execute one statement of a batch, buffering its rows.
     async fn execute_batch_statement(&self, stmt: BatchStatement) -> Result<BatchResult> {
-        let rowid_before = self.last_insert_rowid();
         let mut prepared = self.prepare(&stmt.sql).await?;
         let mut rows = prepared.query_without_operation_guard(stmt.params).await?;
         let columns = rows.columns();
@@ -330,10 +329,6 @@ impl Connection {
         while let Some(row) = rows.next().await? {
             buffered.push(row);
         }
-        let rowid_after = self.last_insert_rowid();
-        // The engine tracks the inserted rowid per connection, not per
-        // statement; a change across this statement means it inserted.
-        let last_insert_rowid = (rowid_after != rowid_before).then_some(rowid_after);
         // n_change reports the connection's last change count, which a
         // row-returning statement does not update; report 0 for those
         // rather than the previous statement's count, matching the server.
@@ -346,7 +341,7 @@ impl Connection {
             columns,
             buffered,
             rows_affected,
-            last_insert_rowid,
+            rows.last_insert_rowid(),
         ))
     }
 
