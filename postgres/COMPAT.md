@@ -258,7 +258,10 @@ parent-trigger lookup and hidden `tableoid` during dump discovery.
 `pg_rewrite` also exposes hidden `tableoid` for rule discovery, and `pg_policy`
 exposes it for policy discovery. `pg_publication`, `pg_publication_rel`, and
 `pg_publication_namespace` expose hidden `tableoid` for publication discovery.
-`pg_get_triggerdef(oid)` and `pg_get_triggerdef(oid, pretty)` return NULL.
+`pg_get_triggerdef(oid)` and `pg_get_triggerdef(oid, pretty)` give the
+`CREATE TRIGGER` statement of a trigger, as PostgreSQL writes it.
+`pg_class.relhastriggers` and `pg_tables.hastriggers` are true while the table
+has a trigger. PostgreSQL keeps them true after `DROP TRIGGER`, until `VACUUM`.
 `pg_partition_ancestors(regclass)` works in FROM and in a select list, and
 returns no rows: partitioned tables are not supported. An argument whose type
 has only an explicit cast to `regclass`, such as `name`, is accepted;

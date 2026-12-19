@@ -28,7 +28,8 @@ use turso_pg_catalog::errcodes::{
     ERRCODE_UNDEFINED_OBJECT, ERRCODE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_catalog::{CatalogTable, PgClass, PgTrigger};
-use turso_pg_parser::translator::PgFunctionTarget;
+use turso_pg_parser::quote_identifier;
+use turso_pg_parser::translator::{qualified_function_name, PgFunctionTarget};
 use turso_pg_parser::triggers::{
     PgCreateTriggerStmt, PgDropTriggerStmt, WrittenName, TRIGGER_TYPE_BEFORE, TRIGGER_TYPE_DELETE,
     TRIGGER_TYPE_INSERT, TRIGGER_TYPE_ROW, TRIGGER_TYPE_UPDATE,
@@ -41,6 +42,7 @@ use crate::classes::{class_catalog, relation_kind_of_letter, RelationClass};
 use crate::depends::{self, Dependency, DependencyKind, ObjectAddress, Oid};
 use crate::descriptions::undefined_relation;
 use crate::error::{not_supported, sqlstate_error};
+use crate::functions::ruleutils::simple_quote_literal;
 use crate::oids::FIRST_NORMAL_OBJECT_ID;
 use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
 use crate::sql_functions::{qualified_name, SqlFunction};
@@ -70,6 +72,8 @@ pub(crate) struct PgTriggerData {
     pub(crate) oid: i64,
     /// `tgfoid`: the trigger function.
     function_oid: i64,
+    /// `tgargs`: the arguments that the trigger gives the function.
+    arguments: Vec<String>,
 }
 
 impl PgTriggerData {
@@ -96,6 +100,10 @@ impl Eq for TableTriggers {}
 impl TableTriggers {
     pub(crate) fn iter(&self) -> impl Iterator<Item = &Arc<Trigger>> {
         self.0.iter()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 
     /// The trigger named `name`. A name is unique on a table.
@@ -180,12 +188,13 @@ pub(crate) fn trigger_from_row(
     .into_iter()
     .find(|event| trigger_type(event) == *tgtype)
     .ok_or_else(corrupt)?;
-    parse_arguments(arguments.as_slice())
+    let arguments = parse_arguments(arguments.as_slice())
         .filter(|arguments| i64::try_from(arguments.len()).ok() == Some(*count))
         .ok_or_else(corrupt)?;
     let data = PgTriggerData {
         oid: *oid,
         function_oid: *function_oid,
+        arguments,
     };
     Ok((*table_oid, name.as_str().to_string(), event, data))
 }
@@ -581,6 +590,7 @@ pub(crate) fn emit_create(
             name: create.name.as_str().to_string(),
             event: create.event.clone(),
             function_oid,
+            arguments: create.arguments.to_vec(),
         },
         vec![row.rowid],
     );
@@ -730,6 +740,54 @@ pub(crate) fn triggers_of_function(conn: &Connection, function_oid: i64) -> Vec<
     triggers.into_iter().map(|(_, trigger)| trigger).collect()
 }
 
+/// `pg_get_triggerdef`: the CREATE TRIGGER statement of the trigger with the
+/// oid `oid`, as PostgreSQL's `pg_get_triggerdef_worker` writes it. The table
+/// has its schema, or with `pretty` only when the search path does not find
+/// the table. None when no trigger has the oid.
+pub(crate) fn trigger_definition(conn: &Connection, oid: i64, pretty: bool) -> Option<String> {
+    let schema = conn.current_schema();
+    let (class, trigger, data) = stored_triggers(&schema).find(|(_, _, data)| data.oid == oid)?;
+    let time = match trigger.time {
+        ast::TriggerTime::Before => "BEFORE",
+        ast::TriggerTime::After => "AFTER",
+        ast::TriggerTime::InsteadOf => "INSTEAD OF",
+    };
+    let event = match trigger.event {
+        ast::TriggerEvent::Insert => "INSERT",
+        ast::TriggerEvent::Delete => "DELETE",
+        ast::TriggerEvent::Update => "UPDATE",
+        ast::TriggerEvent::UpdateOf(_) => unreachable!("tursopg refuses UPDATE OF in a trigger"),
+    };
+    let table = if pretty {
+        crate::catalog::regclass_text(conn, class.oid)
+    } else {
+        format!(
+            "{}.{}",
+            quote_identifier(schema.namespace_name(class.relnamespace)?),
+            quote_identifier(&class.relname)
+        )
+    };
+    let function = schema_state(&schema)?
+        .functions
+        .iter()
+        .find(|function| function.oid == data.function_oid)?;
+    let function_name =
+        qualified_function_name(schema.namespace_name(function.namespace)?, &function.name);
+    let function = crate::sql_functions::printed_call(conn, &function_name, 0)?.name;
+    let mut arguments = String::new();
+    for (i, argument) in data.arguments.iter().enumerate() {
+        if i > 0 {
+            arguments.push_str(", ");
+        }
+        simple_quote_literal(&mut arguments, argument);
+    }
+    // Trigger::of_catalog makes only triggers FOR EACH ROW.
+    Some(format!(
+        "CREATE TRIGGER {} {time} {event} ON {table} FOR EACH ROW EXECUTE FUNCTION {function}({arguments})",
+        quote_identifier(&trigger.name),
+    ))
+}
+
 /// Each trigger of `pg_trigger` in `schema`, with its table and its data.
 fn stored_triggers(
     schema: &Schema,
@@ -753,6 +811,7 @@ struct TriggerCreated {
     name: String,
     event: ast::TriggerEvent,
     function_oid: i64,
+    arguments: Vec<String>,
 }
 
 impl CatalogApply for TriggerCreated {
@@ -765,6 +824,7 @@ impl CatalogApply for TriggerCreated {
         let data = PgTriggerData {
             oid: *oid,
             function_oid: self.function_oid,
+            arguments: self.arguments.clone(),
         };
         change_schema_state(schema, |state| {
             let classes = Arc::make_mut(&mut state.classes);
@@ -822,6 +882,7 @@ mod tests {
         assert_eq!(event, ast::TriggerEvent::Update);
         assert_eq!(data.oid, 16390);
         assert_eq!(data.function_oid, 16385);
+        assert_eq!(data.arguments, arguments);
     }
 
     #[test]
