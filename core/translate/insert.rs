@@ -339,17 +339,36 @@ pub(super) fn bind_insert_statement(
     let default_values = matches!(body, InsertBody::DefaultValues);
     let BoundInsertValues {
         values,
-        mut upsert_actions,
+        upsert,
         inserting_multiple_rows,
-    } = bind_insert_values(
+    } = bind_insert_values(resolver, &scope, &table, &columns, &mut body)?;
+    // SQLite binds the source and checks the number of the values before it
+    // binds the ON CONFLICT clauses and RETURNING (sqlite3Insert).
+    let mut source = bind_insert_source(
+        body,
+        inserting_multiple_rows,
+        binder,
+        resolver,
+        connection,
+        &scope,
+    )?;
+    let num_values = match &source {
+        InsertSource::Query(query) => query.plan.select_result_columns().len(),
+        _ if default_values => 0,
+        _ => values.len(),
+    };
+    check_insert_value_count(&tbl_name, !columns.is_empty(), targets.len(), num_values)?;
+    if let InsertSource::Query(query) = &source {
+        super::select::validate_insert_source(&query.plan)?;
+    }
+    let mut upsert_actions = bind_upsert_targets(
+        upsert,
         binder,
         connection,
         resolver,
         &scope,
-        &table,
-        &columns,
-        &mut body,
         namespace,
+        &table,
         tbl_name.alias.as_ref(),
     )?;
     let updates_on_conflict = upsert_actions
@@ -409,7 +428,7 @@ pub(super) fn bind_insert_statement(
         resolver,
     )?;
     // The rowid determines which UPSERT arms can run. Resolve it before
-    // binding those arms, but keep target errors after the source query.
+    // binding those arms.
     let rowid = BoundRowid::bind(&table, &columns, resolver)?;
     let constraints = if let Some(btree_table) = table.btree() {
         build_constraints_to_check(
@@ -473,23 +492,6 @@ pub(super) fn bind_insert_statement(
         do_updates.push(Some(do_update));
     }
 
-    let mut source = bind_insert_source(
-        body,
-        inserting_multiple_rows,
-        binder,
-        resolver,
-        connection,
-        &scope,
-    )?;
-    let num_values = match &source {
-        InsertSource::Query(query) => query.plan.select_result_columns().len(),
-        _ if default_values => 0,
-        _ => values.len(),
-    };
-    check_insert_value_count(&tbl_name, !columns.is_empty(), targets.len(), num_values)?;
-    if let InsertSource::Query(query) = &source {
-        super::select::validate_insert_source(&query.plan)?;
-    }
     let value_sources = if let InsertSource::Query(query) = &mut source {
         let targets = if table.is_strict() && !connection.writes_stored_values() {
             targets.iter().map(|target| target.column(&table)).collect()
@@ -2379,7 +2381,9 @@ fn require_target_reads(
 struct BoundInsertValues {
     #[allow(clippy::vec_box)]
     values: Vec<Box<Expr>>,
-    upsert_actions: Vec<(ResolvedUpsertTarget, Box<Upsert>)>,
+    /// The ON CONFLICT clauses, taken out of the body. The caller binds them
+    /// after the source (see [bind_upsert_targets]).
+    upsert: Option<Box<Upsert>>,
     inserting_multiple_rows: bool,
 }
 
@@ -2606,22 +2610,16 @@ fn bound_column_default<'a>(
     Ok(Some(Cow::Owned(default)))
 }
 
-#[expect(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
 fn bind_insert_values(
-    binder: &mut super::bind::BindContext<'_>,
-    connection: &Arc<crate::Connection>,
     resolver: &Resolver,
     scope: &BindScope,
     table: &Table,
     columns: &[ast::Name],
     body: &mut InsertBody,
-    namespace: NamespaceRef,
-    alias: Option<&ast::Name>,
 ) -> Result<BoundInsertValues> {
     let mut values: Vec<Box<Expr>> = vec![];
     let mut upsert: Option<Box<Upsert>> = None;
-    let mut upsert_actions = Vec::new();
     let mut inserting_multiple_rows = false;
     match body {
         InsertBody::DefaultValues => {
@@ -2675,10 +2673,30 @@ fn bind_insert_values(
             upsert = upsert_opt.take();
         }
     }
+    Ok(BoundInsertValues {
+        values,
+        upsert,
+        inserting_multiple_rows,
+    })
+}
+
+/// Resolves the conflict target of each ON CONFLICT clause of the chain
+/// `upsert`, in the order of the statement.
+#[expect(clippy::too_many_arguments)]
+fn bind_upsert_targets(
+    mut upsert: Option<Box<Upsert>>,
+    binder: &mut super::bind::BindContext<'_>,
+    connection: &Arc<crate::Connection>,
+    resolver: &Resolver,
+    scope: &BindScope,
+    namespace: NamespaceRef,
+    table: &Table,
+    alias: Option<&ast::Name>,
+) -> Result<Vec<(ResolvedUpsertTarget, Box<Upsert>)>> {
+    let mut upsert_actions = Vec::new();
     while let Some(mut upsert_opt) = upsert.take() {
         let next = upsert_opt.next.take();
         upsert_actions.push((
-            // resolve the constrained target for UPSERT in the chain
             resolve_upsert_target(
                 binder,
                 connection,
@@ -2693,11 +2711,7 @@ fn bind_insert_values(
         ));
         upsert = next;
     }
-    Ok(BoundInsertValues {
-        values,
-        upsert_actions,
-        inserting_multiple_rows,
-    })
+    Ok(upsert_actions)
 }
 
 enum InsertSource {
