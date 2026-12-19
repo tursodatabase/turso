@@ -38,7 +38,9 @@ use crate::generate::view::{
 use crate::generate::view_trigger::{choose_trigger_view, generate_view_trigger};
 use crate::known_gap::KnownGap;
 use crate::policy::{AlterTableConfig, Dialect, Policy};
-use crate::schema::{ColumnDef, DataType, FkAction, ForeignKey, Index, Schema, Table};
+use crate::schema::{
+    ColumnDef, DataType, FkAction, ForeignKey, Index, Schema, Table, is_identifier_char,
+};
 use crate::trace::{Origin, StmtKind};
 use sql_gen_macros::trace_gen;
 
@@ -2193,7 +2195,6 @@ fn avoids_temp_trigger_on_attached_table<C: Capabilities>(
 /// Whether `name` is a word of `sql`: an occurrence that is not a part of
 /// a longer identifier.
 fn names_identifier(sql: &str, name: &str) -> bool {
-    let is_identifier_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
     sql.match_indices(name).any(|(start, _)| {
         let before = sql[..start].chars().next_back();
         let after = sql[start + name.len()..].chars().next();

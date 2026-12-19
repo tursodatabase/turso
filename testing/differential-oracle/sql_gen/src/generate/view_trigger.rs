@@ -738,7 +738,7 @@ fn write_other_view<C: Capabilities>(
             let column = names[index].clone();
             let lit = generate_literal(ctx, view.columns[index].data_type, generator.policy());
             let new = Expr::literal(ctx, lit);
-            let filter = other_view_filter(generator, ctx, scope, view);
+            let filter = other_view_filter(ctx, scope, view);
             TriggerStmt::Update(UpdateStmt {
                 with_clause: None,
                 table: view.name.clone(),
@@ -753,7 +753,7 @@ fn write_other_view<C: Capabilities>(
             })
         }
         TriggerEventKind::Delete => {
-            let filter = other_view_filter(generator, ctx, scope, view);
+            let filter = other_view_filter(ctx, scope, view);
             TriggerStmt::Delete(DeleteStmt {
                 with_clause: None,
                 table: view.name.clone(),
@@ -766,12 +766,7 @@ fn write_other_view<C: Capabilities>(
 
 /// `column = OLD.column`: a column of `view` equal to a column of the old row
 /// of the view of the trigger.
-fn other_view_filter<C: Capabilities>(
-    _generator: &SqlGen<C>,
-    ctx: &mut Context,
-    scope: &BodyScope,
-    view: &View,
-) -> Expr {
+fn other_view_filter(ctx: &mut Context, scope: &BodyScope, view: &View) -> Expr {
     let column = ctx
         .choose(&view.columns)
         .expect("a view has columns")
