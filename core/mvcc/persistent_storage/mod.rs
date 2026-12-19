@@ -141,7 +141,7 @@ pub trait DurableStorage: Send + Sync + Debug {
 }
 
 pub struct Storage {
-    logical_log: RwLock<LogicalLog>,
+    pub(in crate::mvcc) logical_log: RwLock<LogicalLog>,
     /// Shadowed from LogicalLog::offset for lock-free should_checkpoint() reads.
     log_offset: AtomicU64,
     checkpoint_threshold: AtomicI64,
@@ -158,6 +158,21 @@ impl Storage {
             log_offset: AtomicU64::new(0),
             checkpoint_threshold: AtomicI64::new(DEFAULT_LOG_CHECKPOINT_THRESHOLD),
         }
+    }
+
+    pub(in crate::mvcc) fn confirmed_replication_cursor(
+        &self,
+        checkpoint_txid: u64,
+    ) -> Result<Option<crate::mvcc::replication::MvccLogCursor>> {
+        self.with_log(|log| log.confirmed_replication_cursor(checkpoint_txid))
+    }
+
+    pub(in crate::mvcc) fn encrypted_frame_format(&self) -> (Option<(usize, usize)>, usize) {
+        let log = self.logical_log.read();
+        let overhead = log
+            .encryption_ctx()
+            .map(|cipher| (cipher.tag_size(), cipher.nonce_size()));
+        (overhead, log.encrypted_payload_chunk_size)
     }
 
     /// Runs `f` with the log locked for writing, then copies the log's offset
@@ -286,6 +301,7 @@ impl DurableStorage for Storage {
 
     fn restore_logical_log_state_after_recovery(&self, offset: u64, running_crc: u32) {
         self.with_log(|log| {
+            log.confirmed_prefix = None;
             log.offset = offset;
             log.running_crc = running_crc;
         });

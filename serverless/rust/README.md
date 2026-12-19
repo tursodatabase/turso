@@ -9,6 +9,10 @@ The API mirrors the embedded [`turso`](https://crates.io/crates/turso)
 driver, so the same application code can run against a local database or
 Turso Cloud.
 
+Native MVCC checkpoint and log export require direct access to the database files.
+The [embedded Rust driver](../../bindings/rust/README.md#native-mvcc-replication)
+provides these operations through its `turso::local` module.
+
 ## Usage
 
 ```rust

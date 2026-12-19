@@ -193,7 +193,7 @@ pub struct Resolver<'a> {
     pub(super) row_security_role: RoleId,
     /// Who prepared the statement being compiled: the connection's user or
     /// the engine. Every caller of [`Resolver::new`] says which.
-    origin: StatementOrigin,
+    pub(super) origin: StatementOrigin,
 }
 
 /// The state that a resolver shares with its forks, which compile parts of

@@ -27,6 +27,13 @@ impl ValidatedLogHeader {
         derive_initial_crc(self.header.salt)
     }
 
+    pub(in crate::mvcc) fn check_frame_layout(&self, layout: &FrameLayout) -> Result<()> {
+        if self.version() == LOG_VERSION_V2 && layout.header_size == TX_EXT_HEADER_SIZE {
+            return Err(corrupt("extension frame requires logical log version 3"));
+        }
+        Ok(())
+    }
+
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
@@ -114,6 +121,14 @@ pub fn inspect_frame_prefix_with_overhead(
     bytes: &[u8],
     overhead: Option<(usize, usize)>,
 ) -> Result<Option<FrameLayout>> {
+    inspect_frame_prefix_with_chunk_size(bytes, overhead, ENCRYPTED_PAYLOAD_CHUNK_SIZE)
+}
+
+pub(in crate::mvcc) fn inspect_frame_prefix_with_chunk_size(
+    bytes: &[u8],
+    overhead: Option<(usize, usize)>,
+    chunk_size: usize,
+) -> Result<Option<FrameLayout>> {
     if bytes.len() < 4 {
         return Ok(None);
     }
@@ -143,16 +158,14 @@ pub fn inspect_frame_prefix_with_overhead(
         .checked_add(extension_size)
         .ok_or_else(|| corrupt("logical log plaintext size overflow"))?;
     let stored_body_size = if let Some((tag_size, nonce_size)) = overhead {
-        let chunks = encrypted_payload_chunk_count(plaintext_size, ENCRYPTED_PAYLOAD_CHUNK_SIZE);
+        if chunk_size == 0 {
+            return Err(corrupt("zero encrypted logical log chunk size"));
+        }
+        let chunks = encrypted_payload_chunk_count(plaintext_size, chunk_size);
         if chunks > u32::MAX as usize {
             return Err(corrupt("logical log chunk index overflow"));
         }
-        encrypted_payload_blob_size(
-            plaintext_size,
-            ENCRYPTED_PAYLOAD_CHUNK_SIZE,
-            tag_size,
-            nonce_size,
-        )?
+        encrypted_payload_blob_size(plaintext_size, chunk_size, tag_size, nonce_size)?
     } else {
         plaintext_size
     };
@@ -219,19 +232,12 @@ pub fn validate_frame_into<'a>(
     if source_start < LOG_HDR_SIZE as u64 {
         return Err(corrupt("logical log frame overlaps file header"));
     }
-    if log.version() == LOG_VERSION_V2 && layout.header_size == TX_EXT_HEADER_SIZE {
-        return Err(corrupt("extension frame requires logical log version 3"));
-    }
+    log.check_frame_layout(&layout)?;
     let source_end = source_start
         .checked_add(stored_frame.len() as u64)
         .ok_or_else(|| corrupt("logical log source offset overflow"))?;
     let trailer_start = stored_frame.len() - TX_TRAILER_SIZE;
-    let crc = crc32c::crc32c_append(source_crc, &stored_frame[..trailer_start]);
-    if crc != u32_at(stored_frame, trailer_start)
-        || u32_at(stored_frame, trailer_start + 4) != END_MAGIC
-    {
-        return Err(corrupt("logical log frame checksum or trailer mismatch"));
-    }
+    let crc = verify_frame_checksum(stored_frame, source_crc)?;
     let stored_body = &stored_frame[layout.header_size..trailer_start];
     if let Some(crypto) = crypto {
         let chunks =
@@ -302,15 +308,30 @@ pub fn plaintext_wire_parts<'a>(
         crc32c::crc32c_append(wire_crc, frame.header),
         frame.plaintext,
     );
-    let mut trailer = [0; TX_TRAILER_SIZE];
-    trailer[..4].copy_from_slice(&next_crc.to_le_bytes());
-    trailer[4..].copy_from_slice(&END_MAGIC.to_le_bytes());
+    let trailer = frame_trailer(next_crc);
     PlaintextWireParts {
         header: frame.header,
         body: frame.plaintext,
         trailer,
         next_crc,
     }
+}
+
+/// Verify the trailer of a frame whose full size was checked against its layout.
+pub(in crate::mvcc) fn verify_frame_checksum(frame: &[u8], previous: u32) -> Result<u32> {
+    let trailer_start = frame.len() - TX_TRAILER_SIZE;
+    let crc = crc32c::crc32c_append(previous, &frame[..trailer_start]);
+    if frame[trailer_start..] != frame_trailer(crc) {
+        return Err(corrupt("logical log frame checksum or trailer mismatch"));
+    }
+    Ok(crc)
+}
+
+pub(in crate::mvcc) fn frame_trailer(crc: u32) -> [u8; TX_TRAILER_SIZE] {
+    let mut trailer = [0; TX_TRAILER_SIZE];
+    trailer[..4].copy_from_slice(&crc.to_le_bytes());
+    trailer[4..].copy_from_slice(&END_MAGIC.to_le_bytes());
+    trailer
 }
 
 fn u32_at(bytes: &[u8], offset: usize) -> u32 {
