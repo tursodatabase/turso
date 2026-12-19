@@ -22,7 +22,7 @@ use crate::ast::{
 use crate::capabilities::Capabilities;
 use crate::context::Context;
 use crate::generate::fk_trigger::row_value;
-use crate::generate::view_trigger::add_required_values;
+use crate::generate::view_trigger::{add_required_values, log_insert};
 use crate::known_gap::KnownGap;
 use crate::policy::Dialect;
 use crate::schema::{ColumnDef, DataType, Schema, Table};
@@ -320,30 +320,14 @@ impl<C: Capabilities> Builder<'_, C> {
         let body = match (ctx.gen_range(4), ctx.choose(&others).copied()) {
             (0, Some(other)) => {
                 // Log the old row in another table.
-                let names: Vec<String> = other.columns.iter().map(|c| c.name.clone()).collect();
-                let mut columns = ctx.subsequence(&names, 1..=names.len());
-                let mut row: Vec<Expr> = columns
-                    .iter()
-                    .map(|_| {
-                        let source = ctx
-                            .choose(&self.table.columns)
-                            .expect("the table has columns")
-                            .name
-                            .clone();
-                        row_value(ctx, "OLD", &source)
-                    })
-                    .collect();
-                add_required_values(self.generator, ctx, other, &mut columns, &mut row);
-                TriggerStmt::Insert(InsertStmt {
-                    with_clause: None,
-                    table: other.name.clone(),
-                    columns,
-                    values: vec![row],
-                    select: None,
-                    conflict: None,
-                    upsert: None,
-                    returning: None,
-                })
+                TriggerStmt::Insert(log_insert(
+                    self.generator,
+                    ctx,
+                    other,
+                    "OLD",
+                    &self.table.columns,
+                    |_| None,
+                ))
             }
             (1, Some(other)) => {
                 let counter = counter_column(ctx, self.table);
