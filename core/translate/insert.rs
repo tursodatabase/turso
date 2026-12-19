@@ -331,6 +331,9 @@ pub(super) fn bind_insert_statement(
         }
         false
     };
+    // DEFAULT VALUES supplies no value, so with a column list it fails as
+    // in SQLite, after the names of the list are checked.
+    let default_values = matches!(body, InsertBody::DefaultValues);
     let BoundInsertValues {
         values,
         mut upsert_actions,
@@ -477,9 +480,13 @@ pub(super) fn bind_insert_statement(
     )?;
     let num_values = match &source {
         InsertSource::Query(query) => query.plan.select_result_columns().len(),
+        _ if default_values && !columns.is_empty() => 0,
         _ => values.len(),
     };
     let targets = bind_insert_columns(&table, columns, Some(num_values))?;
+    if let InsertSource::Query(query) = &source {
+        super::select::validate_insert_source(&query.plan)?;
+    }
     let value_sources = if let InsertSource::Query(query) = &mut source {
         let targets = if table.is_strict() && !connection.writes_stored_values() {
             targets.iter().map(|target| target.column(&table)).collect()
@@ -3069,8 +3076,9 @@ impl InsertTarget {
 /// The column or the rowid that each value of an INSERT into `table` with
 /// the column list `names` goes to, in the order of the values. Without a
 /// list, the values go to the columns that store a value. With
-/// `num_values`, the number of the values, it checks that they fit; a caller
-/// that checks this itself gives None.
+/// `num_values`, the number of the values, it checks that they fit, after
+/// the names of the list, as SQLite does; a caller that checks this itself
+/// gives None.
 pub(super) fn bind_insert_columns(
     table: &Table,
     names: Vec<ast::Name>,
@@ -3081,25 +3089,22 @@ pub(super) fn bind_insert_columns(
         .iter()
         .enumerate()
         .filter(|(_, col)| !col.hidden() && !col.is_generated());
-    let expected = if names.is_empty() {
-        storable.clone().count()
-    } else {
-        names.len()
-    };
-    if let Some(num_values) = num_values.filter(|num_values| *num_values != expected) {
-        crate::bail_parse_error!(
-            "table {} has {} columns but {} values were supplied",
-            &table.legacy_name(),
-            expected,
-            num_values
-        );
-    }
     if names.is_empty() {
+        let expected = storable.clone().count();
+        if let Some(num_values) = num_values.filter(|num_values| *num_values != expected) {
+            crate::bail_parse_error!(
+                "table {} has {} columns but {} values were supplied",
+                &table.legacy_name(),
+                expected,
+                num_values
+            );
+        }
         return Ok(storable
             .map(|(index, _)| InsertTarget::Column(index))
             .collect());
     }
-    names
+    let named = names.len();
+    let targets = names
         .into_iter()
         .map(|name| {
             let key = table.ident_rules().key(name.as_str());
@@ -3120,7 +3125,11 @@ pub(super) fn bind_insert_columns(
                 )
             }
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(num_values) = num_values.filter(|num_values| *num_values != named) {
+        crate::bail_parse_error!("{num_values} values for {named} columns");
+    }
+    Ok(targets)
 }
 
 /// Assign registers to the columns of a bound INSERT.
