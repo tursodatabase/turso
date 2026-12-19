@@ -57,7 +57,7 @@ impl Catalog for SqliteCatalog {
             CatalogCmd::CreateMaterializedView(view) => {
                 emit_create_materialized_view_row(program, ctx, view)
             }
-            CatalogCmd::DropView(view) => emit_drop_view_row(program, ctx, view),
+            CatalogCmd::DropView(view) => emit_drop_view_rows(program, ctx, view),
             CatalogCmd::RenameTable(table) => emit_rename_table_rows(program, ctx, table),
             CatalogCmd::RenameColumn(column) => emit_rename_column_rows(program, ctx, column),
             CatalogCmd::AlterColumn(column) => emit_alter_column_rows(program, ctx, column),
@@ -613,108 +613,22 @@ fn emit_delete_temp_triggers_on_table(
     // shadow table exists). We must key on trigger name.
     let resolver = ctx.resolver;
     let database_id = ctx.database_id;
-    if database_id != crate::TEMP_DB_ID && resolver.has_temp_database() {
-        // A temp schema trigger targets the dropped db iff:
-        //   - it explicitly qualifies with the dropped db, or
-        //   - it is unqualified AND dropping from main AND temp has no
-        //     shadow table of the same name (in which case the
-        //     unqualified reference resolves to main).
-        let temp_has_shadow = resolver.with_schema(crate::TEMP_DB_ID, |s| {
-            s.get_table(NamespaceId::ROOT, table.name).is_some()
-        });
-        let trigger_names_to_drop: Vec<String> = resolver.with_schema(crate::TEMP_DB_ID, |s| {
-            s.get_triggers_for_table(NamespaceId::ROOT, table.name)
-                .filter(|trigger| match trigger.target_database_id {
-                    Some(db_id) => db_id == database_id,
-                    None => !temp_has_shadow && database_id == crate::MAIN_DB_ID,
-                })
-                .map(|trigger| trigger.name.clone())
-                .collect()
-        });
-
-        if !trigger_names_to_drop.is_empty() {
-            let temp_schema_cookie =
-                program.begin_write_on_database(crate::TEMP_DB_ID, resolver)?;
-            let temp_cursor = open_sqlite_schema_for_write(program, resolver, crate::TEMP_DB_ID);
-            // Hoist the literal trigger names + `"trigger"` type
-            // string into constant registers before the loop.
-            let trigger_type_reg = program.emit_string8_new_reg("trigger".to_string());
-            program.mark_last_insn_constant();
-            let name_regs: Vec<usize> = trigger_names_to_drop
-                .iter()
-                .map(|name| {
-                    let reg = program.emit_string8_new_reg(name.clone());
-                    program.mark_last_insn_constant();
-                    reg
-                })
-                .collect();
-
-            let temp_end_label = program.allocate_label();
-            let temp_loop_label = program.allocate_label();
-            program.emit_insn(Insn::Rewind {
-                cursor_id: temp_cursor,
-                pc_if_empty: temp_end_label,
-            });
-            program.preassign_label_to_next_insn(temp_loop_label);
-            let temp_next_label = program.allocate_label();
-            let temp_delete_label = program.allocate_label();
-
-            // Skip non-trigger rows (column 0 = type).
-            let temp_type_reg = program.alloc_register();
-            program.emit_column_or_rowid(temp_cursor, 0, temp_type_reg);
-            program.emit_insn(Insn::Ne {
-                lhs: temp_type_reg,
-                rhs: trigger_type_reg,
-                target_pc: temp_next_label,
-                flags: crate::vdbe::insn::CmpInsFlags::default(),
-                collation: crate::translate::collate::CollationSeq::for_internal_values(),
-            });
-
-            // Cascade-check name (column 1) against each trigger we
-            // want to drop. First match jumps to the delete label. The
-            // name column keeps the case that CREATE TRIGGER gave the name.
-            let temp_name_reg = program.alloc_register();
-            program.emit_column_or_rowid(temp_cursor, 1, temp_name_reg);
-            for name_reg in &name_regs {
-                program.emit_insn(Insn::Eq {
-                    lhs: temp_name_reg,
-                    rhs: *name_reg,
-                    target_pc: temp_delete_label,
-                    flags: crate::vdbe::insn::CmpInsFlags::default(),
-                    collation: name_collation(ctx),
-                });
-            }
-            // No name matched — skip the delete.
-            program.emit_insn(Insn::Goto {
-                target_pc: temp_next_label,
-            });
-            program.preassign_label_to_next_insn(temp_delete_label);
-            program.emit_insn(Insn::Delete {
-                cursor_id: temp_cursor,
-                table_name: SQLITE_TABLEID.into(),
-                is_part_of_update: false,
-                update_hook: false,
-            });
-            program.preassign_label_to_next_insn(temp_next_label);
-            program.emit_insn(Insn::Next {
-                cursor_id: temp_cursor,
-                pc_if_next: temp_loop_label,
-                fullscan: false,
-                is_index: false,
-            });
-            program.preassign_label_to_next_insn(temp_end_label);
-            // As in SQLite's `sqlite3DropTriggerPtr`. This also tells
-            // ROLLBACK to restore the temp triggers that `DropTable`
-            // removes from the in-memory temp schema.
-            program.emit_insn(Insn::SetCookie {
-                db: crate::TEMP_DB_ID,
-                cookie: Cookie::SchemaVersion,
-                value: (temp_schema_cookie + 1) as i32,
-                p5: 0,
-            });
-        }
+    if database_id == crate::TEMP_DB_ID || !resolver.has_temp_database() {
+        return Ok(());
     }
-    Ok(())
+    let namespace = NamespaceRef {
+        database_id,
+        id: table.namespace,
+    };
+    let trigger_names_to_drop: Vec<String> = resolver.with_schema(crate::TEMP_DB_ID, |s| {
+        s.get_triggers_for_table(NamespaceId::ROOT, table.name)
+            .filter(|trigger| {
+                crate::translate::trigger_exec::temp_trigger_is_on(resolver, trigger, namespace)
+            })
+            .map(|trigger| trigger.name.clone())
+            .collect()
+    });
+    emit_delete_temp_trigger_rows(program, ctx, &trigger_names_to_drop)
 }
 
 /// Writes the row of a new view.
@@ -788,6 +702,37 @@ fn emit_create_materialized_view_row(
     )?;
 
     Ok(())
+}
+
+/// Deletes the rows of a view or materialized view and of the triggers on
+/// it, as SQLite's sqlite3CodeDropTable does.
+fn emit_drop_view_rows(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    view: &DropView<'_>,
+) -> Result<()> {
+    emit_drop_view_row(program, ctx, view)?;
+    let namespace = NamespaceRef {
+        database_id: ctx.database_id,
+        id: view.namespace,
+    };
+    let (own_triggers, temp_triggers): (Vec<_>, Vec<_>) =
+        crate::translate::view::triggers_of_view(ctx.resolver, namespace, view.name)
+            .into_iter()
+            .partition(|trigger| trigger.database_id == ctx.database_id);
+    if !own_triggers.is_empty() {
+        let names: Vec<String> = own_triggers
+            .iter()
+            .map(|trigger| ctx.resolver.mangle_name(namespace, &trigger.trigger.name))
+            .collect();
+        let cursor = ctx.sqlite_schema_cursor(program);
+        emit_delete_trigger_rows_named(program, ctx, cursor, &names);
+    }
+    let temp_names: Vec<String> = temp_triggers
+        .into_iter()
+        .map(|trigger| trigger.trigger.name.clone())
+        .collect();
+    emit_delete_temp_trigger_rows(program, ctx, &temp_names)
 }
 
 /// Deletes the row of a view or materialized view.
@@ -872,6 +817,110 @@ fn emit_drop_view_row(
     program.preassign_label_to_next_insn(end_loop_label);
 
     Ok(())
+}
+
+/// Deletes the rows of the TEMP triggers named `trigger_names`, which the
+/// statement drops with their table or view.
+fn emit_delete_temp_trigger_rows(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    trigger_names: &[String],
+) -> Result<()> {
+    if trigger_names.is_empty() {
+        return Ok(());
+    }
+    let resolver = ctx.resolver;
+    let temp_schema_cookie = program.begin_write_on_database(crate::TEMP_DB_ID, resolver)?;
+    let temp_cursor = open_sqlite_schema_for_write(program, resolver, crate::TEMP_DB_ID);
+    emit_delete_trigger_rows_named(program, ctx, temp_cursor, trigger_names);
+    // As in SQLite's `sqlite3DropTriggerPtr`. This also tells
+    // ROLLBACK to restore the temp triggers that the statement
+    // removes from the in-memory temp schema.
+    program.emit_insn(Insn::SetCookie {
+        db: crate::TEMP_DB_ID,
+        cookie: Cookie::SchemaVersion,
+        value: (temp_schema_cookie + 1) as i32,
+        p5: 0,
+    });
+    Ok(())
+}
+
+/// Deletes the rows of the triggers named `trigger_names` from the
+/// `sqlite_schema` table that `cursor` writes. The names are the names in
+/// the rows.
+fn emit_delete_trigger_rows_named(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    cursor: usize,
+    trigger_names: &[String],
+) {
+    // Hoist the literal trigger names + `"trigger"` type
+    // string into constant registers before the loop.
+    let trigger_type_reg = program.emit_string8_new_reg("trigger".to_string());
+    program.mark_last_insn_constant();
+    let name_regs: Vec<usize> = trigger_names
+        .iter()
+        .map(|name| {
+            let reg = program.emit_string8_new_reg(name.clone());
+            program.mark_last_insn_constant();
+            reg
+        })
+        .collect();
+
+    let end_label = program.allocate_label();
+    let loop_label = program.allocate_label();
+    program.emit_insn(Insn::Rewind {
+        cursor_id: cursor,
+        pc_if_empty: end_label,
+    });
+    program.preassign_label_to_next_insn(loop_label);
+    let next_label = program.allocate_label();
+    let delete_label = program.allocate_label();
+
+    // Skip non-trigger rows (column 0 = type).
+    let type_reg = program.alloc_register();
+    program.emit_column_or_rowid(cursor, 0, type_reg);
+    program.emit_insn(Insn::Ne {
+        lhs: type_reg,
+        rhs: trigger_type_reg,
+        target_pc: next_label,
+        flags: crate::vdbe::insn::CmpInsFlags::default(),
+        collation: crate::translate::collate::CollationSeq::for_internal_values(),
+    });
+
+    // Cascade-check name (column 1) against each trigger we
+    // want to drop. First match jumps to the delete label. The
+    // name column keeps the case that CREATE TRIGGER gave the name.
+    let name_reg = program.alloc_register();
+    program.emit_column_or_rowid(cursor, 1, name_reg);
+    for trigger_name_reg in &name_regs {
+        program.emit_insn(Insn::Eq {
+            lhs: name_reg,
+            rhs: *trigger_name_reg,
+            target_pc: delete_label,
+            flags: crate::vdbe::insn::CmpInsFlags::default(),
+            collation: name_collation(ctx),
+        });
+    }
+    // No name matched — skip the delete.
+    program.emit_insn(Insn::Goto {
+        target_pc: next_label,
+    });
+    program.preassign_label_to_next_insn(delete_label);
+    program.emit_insn(Insn::Delete {
+        cursor_id: cursor,
+        table_name: SQLITE_TABLEID.into(),
+        is_part_of_update: false,
+        update_hook: false,
+    });
+    program.preassign_label_to_next_insn(next_label);
+    program.emit_insn(Insn::Next {
+        cursor_id: cursor,
+        pc_if_next: loop_label,
+        fullscan: false,
+        is_index: false,
+    });
+    program.preassign_label_to_next_insn(end_label);
 }
 
 /// The SQL text to store for a new view or materialized view.

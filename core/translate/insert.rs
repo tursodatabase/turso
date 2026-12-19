@@ -331,19 +331,44 @@ pub(super) fn bind_insert_statement(
         }
         false
     };
+    // SQLite checks the names of the column list before it binds the source
+    // (sqlite3Insert), so that a statement with both errors reports the name.
+    let targets = bind_insert_columns(&table, &tbl_name, &columns)?;
+    // DEFAULT VALUES supplies no value, so with a column list it fails as
+    // in SQLite.
+    let default_values = matches!(body, InsertBody::DefaultValues);
     let BoundInsertValues {
         values,
-        mut upsert_actions,
+        upsert,
         inserting_multiple_rows,
-    } = bind_insert_values(
+    } = bind_insert_values(resolver, &scope, &table, &columns, &mut body)?;
+    // SQLite binds the source and checks the number of the values before it
+    // binds the ON CONFLICT clauses and RETURNING (sqlite3Insert).
+    let mut source = bind_insert_source(
+        body,
+        inserting_multiple_rows,
+        binder,
+        resolver,
+        connection,
+        &scope,
+    )?;
+    let num_values = match &source {
+        InsertSource::Query(query) => query.plan.select_result_columns().len(),
+        _ if default_values => 0,
+        _ => values.len(),
+    };
+    check_insert_value_count(&tbl_name, !columns.is_empty(), targets.len(), num_values)?;
+    if let InsertSource::Query(query) = &source {
+        super::select::validate_insert_source(&query.plan)?;
+    }
+    let mut upsert_actions = bind_upsert_targets(
+        upsert,
         binder,
         connection,
         resolver,
         &scope,
-        &table,
-        &columns,
-        &mut body,
         namespace,
+        &table,
         tbl_name.alias.as_ref(),
     )?;
     let updates_on_conflict = upsert_actions
@@ -403,7 +428,7 @@ pub(super) fn bind_insert_statement(
         resolver,
     )?;
     // The rowid determines which UPSERT arms can run. Resolve it before
-    // binding those arms, but keep target errors after the source query.
+    // binding those arms.
     let rowid = BoundRowid::bind(&table, &columns, resolver)?;
     let constraints = if let Some(btree_table) = table.btree() {
         build_constraints_to_check(
@@ -467,19 +492,6 @@ pub(super) fn bind_insert_statement(
         do_updates.push(Some(do_update));
     }
 
-    let mut source = bind_insert_source(
-        body,
-        inserting_multiple_rows,
-        binder,
-        resolver,
-        connection,
-        &scope,
-    )?;
-    let num_values = match &source {
-        InsertSource::Query(query) => query.plan.select_result_columns().len(),
-        _ => values.len(),
-    };
-    let targets = bind_insert_columns(&table, columns, num_values)?;
     let value_sources = if let InsertSource::Query(query) = &mut source {
         let targets = if table.is_strict() && !connection.writes_stored_values() {
             targets.iter().map(|target| target.column(&table)).collect()
@@ -1393,7 +1405,7 @@ fn emit_row_for_before_triggers(
 
 /// Emits the RETURNING subqueries of an INSERT against the row whose column
 /// values start at `reg_columns_start` and whose rowid is in `rowid_reg`.
-fn emit_returning_subqueries(
+pub(super) fn emit_returning_subqueries(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
     table_references: &TableReferences,
@@ -2369,7 +2381,9 @@ fn require_target_reads(
 struct BoundInsertValues {
     #[allow(clippy::vec_box)]
     values: Vec<Box<Expr>>,
-    upsert_actions: Vec<(ResolvedUpsertTarget, Box<Upsert>)>,
+    /// The ON CONFLICT clauses, taken out of the body. The caller binds them
+    /// after the source (see [bind_upsert_targets]).
+    upsert: Option<Box<Upsert>>,
     inserting_multiple_rows: bool,
 }
 
@@ -2596,22 +2610,16 @@ fn bound_column_default<'a>(
     Ok(Some(Cow::Owned(default)))
 }
 
-#[expect(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
 fn bind_insert_values(
-    binder: &mut super::bind::BindContext<'_>,
-    connection: &Arc<crate::Connection>,
     resolver: &Resolver,
     scope: &BindScope,
     table: &Table,
     columns: &[ast::Name],
     body: &mut InsertBody,
-    namespace: NamespaceRef,
-    alias: Option<&ast::Name>,
 ) -> Result<BoundInsertValues> {
     let mut values: Vec<Box<Expr>> = vec![];
     let mut upsert: Option<Box<Upsert>> = None;
-    let mut upsert_actions = Vec::new();
     let mut inserting_multiple_rows = false;
     match body {
         InsertBody::DefaultValues => {
@@ -2665,10 +2673,30 @@ fn bind_insert_values(
             upsert = upsert_opt.take();
         }
     }
+    Ok(BoundInsertValues {
+        values,
+        upsert,
+        inserting_multiple_rows,
+    })
+}
+
+/// Resolves the conflict target of each ON CONFLICT clause of the chain
+/// `upsert`, in the order of the statement.
+#[expect(clippy::too_many_arguments)]
+fn bind_upsert_targets(
+    mut upsert: Option<Box<Upsert>>,
+    binder: &mut super::bind::BindContext<'_>,
+    connection: &Arc<crate::Connection>,
+    resolver: &Resolver,
+    scope: &BindScope,
+    namespace: NamespaceRef,
+    table: &Table,
+    alias: Option<&ast::Name>,
+) -> Result<Vec<(ResolvedUpsertTarget, Box<Upsert>)>> {
+    let mut upsert_actions = Vec::new();
     while let Some(mut upsert_opt) = upsert.take() {
         let next = upsert_opt.next.take();
         upsert_actions.push((
-            // resolve the constrained target for UPSERT in the chain
             resolve_upsert_target(
                 binder,
                 connection,
@@ -2683,11 +2711,7 @@ fn bind_insert_values(
         ));
         upsert = next;
     }
-    Ok(BoundInsertValues {
-        values,
-        upsert_actions,
-        inserting_multiple_rows,
-    })
+    Ok(upsert_actions)
 }
 
 enum InsertSource {
@@ -3060,7 +3084,7 @@ impl InsertColumns {
 }
 
 /// A value can name an implicit rowid, which has no schema column.
-enum InsertTarget {
+pub(super) enum InsertTarget {
     Column(usize),
     Rowid(ast::Name),
 }
@@ -3074,36 +3098,27 @@ impl InsertTarget {
     }
 }
 
-fn bind_insert_columns(
+/// The column or the rowid that each value of an INSERT into `table` with
+/// the column list `names` goes to, in the order of the values. Without a
+/// list, the values go to the columns that store a value. `tbl_name` is the
+/// target as the statement writes it, for the error on a name that is not a
+/// column.
+pub(super) fn bind_insert_columns(
     table: &Table,
-    names: Vec<ast::Name>,
-    num_values: usize,
+    tbl_name: &QualifiedName,
+    names: &[ast::Name],
 ) -> Result<Vec<InsertTarget>> {
-    let storable = table
-        .columns()
-        .iter()
-        .enumerate()
-        .filter(|(_, col)| !col.hidden() && !col.is_generated());
-    let expected = if names.is_empty() {
-        storable.clone().count()
-    } else {
-        names.len()
-    };
-    if expected != num_values {
-        crate::bail_parse_error!(
-            "table {} has {} columns but {} values were supplied",
-            &table.legacy_name(),
-            expected,
-            num_values
-        );
-    }
     if names.is_empty() {
-        return Ok(storable
+        return Ok(table
+            .columns()
+            .iter()
+            .enumerate()
+            .filter(|(_, col)| !col.hidden() && !col.is_generated())
             .map(|(index, _)| InsertTarget::Column(index))
             .collect());
     }
     names
-        .into_iter()
+        .iter()
         .map(|name| {
             let key = table.ident_rules().key(name.as_str());
             if let Some((index, column)) = table.get_column_by_name(&key) {
@@ -3113,16 +3128,49 @@ fn bind_insert_columns(
                 .iter()
                 .any(|s| crate::schema::ident::same(table.ident_rules(), s, &key))
             {
-                Ok(InsertTarget::Rowid(name))
+                Ok(InsertTarget::Rowid(name.clone()))
             } else {
+                // SQLite names the column as the statement writes it.
                 crate::bail_parse_error!(
                     "table {} has no column named {}",
-                    &table.legacy_name(),
-                    key
+                    insert_target_for_error(tbl_name),
+                    name.as_str()
                 )
             }
         })
         .collect()
+}
+
+/// Checks that an INSERT into `tbl_name` supplies one value for each of the
+/// `columns` columns that its values go to, with the errors of SQLite's
+/// sqlite3Insert. Without a column list, DEFAULT VALUES supplies no value
+/// and passes.
+pub(super) fn check_insert_value_count(
+    tbl_name: &QualifiedName,
+    has_column_list: bool,
+    columns: usize,
+    supplied: usize,
+) -> Result<()> {
+    if has_column_list && supplied != columns {
+        crate::bail_parse_error!("{supplied} values for {columns} columns");
+    }
+    if !has_column_list && supplied != 0 && supplied != columns {
+        crate::bail_parse_error!(
+            "table {} has {columns} columns but {supplied} values were supplied",
+            insert_target_for_error(tbl_name)
+        );
+    }
+    Ok(())
+}
+
+/// The target of an INSERT as the `%S` format of SQLite writes it in an
+/// error: the alias, else the name as the statement writes it, after the
+/// database when the statement names one.
+fn insert_target_for_error(tbl_name: &QualifiedName) -> String {
+    match &tbl_name.alias {
+        Some(alias) => alias.as_str().to_owned(),
+        None => crate::util::table_name_for_error(tbl_name),
+    }
 }
 
 /// Assign registers to the columns of a bound INSERT.

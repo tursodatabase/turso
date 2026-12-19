@@ -561,3 +561,45 @@ expect {
     1|1
     2|3
 }
+
+# SQLite finds the tables of a view in the database of the view, and an
+# error names that database.
+test view-over-dropped-table-names-database-in-error {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    DROP TABLE t;
+    SELECT * FROM v;
+}
+expect error {
+    ^no such table: main\.t$
+}
+
+test view-over-view-over-missing-table-names-database-in-error {
+    CREATE VIEW w AS SELECT * FROM nosuch;
+    CREATE VIEW w2 AS SELECT * FROM w;
+    SELECT * FROM w2;
+}
+expect error {
+    ^no such table: main\.nosuch$
+}
+
+# SQLite does not fix the tables of a TEMP view in a database.
+test temp-view-over-missing-table-error {
+    CREATE TEMP VIEW tw AS SELECT * FROM nosuch;
+    SELECT * FROM tw;
+}
+expect error {
+    ^no such table: nosuch$
+}
+
+@skip-if mvcc "attach is not supported for mvcc"
+test view-of-attached-database-over-dropped-table-error {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.x(a);
+    CREATE VIEW aux.av AS SELECT * FROM x;
+    DROP TABLE aux.x;
+    SELECT * FROM aux.av;
+}
+expect error {
+    ^no such table: aux\.x$
+}

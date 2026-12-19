@@ -1,0 +1,789 @@
+@database :memory:
+@requires-file trigger "trigger tests require trigger support"
+
+# INSERT on a view fires the INSTEAD OF INSERT triggers of the view, as in
+# SQLite's sqlite3Insert for a view.
+
+setup view_with_log {
+    CREATE TABLE t(x, y);
+    INSERT INTO t VALUES(1, 2), (3, 4);
+    CREATE TABLE log(a, b, c, d);
+    CREATE VIEW v AS SELECT x, y, x + y AS s FROM t;
+    CREATE TRIGGER v_ins INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO log VALUES('ins', new.x, new.y, new.s);
+    END;
+}
+
+test insert-into-view-without-trigger-fails {
+    CREATE TABLE t(x);
+    CREATE VIEW v AS SELECT x FROM t;
+    INSERT INTO v VALUES(1);
+}
+expect error {
+    ^cannot modify v because it is a view$
+}
+
+# As in SQLite, the check that the view is writable comes before the check
+# of the number of values.
+test insert-into-view-without-trigger-with-other-number-of-values-fails {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    INSERT INTO v(a) VALUES(1, 2);
+}
+expect error {
+    ^cannot modify v because it is a view$
+}
+
+test insert-default-values-into-view-without-trigger-fails {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    INSERT INTO v(a) DEFAULT VALUES;
+}
+expect error {
+    ^cannot modify v because it is a view$
+}
+
+# With a trigger, the names of the column list come before the number of
+# values.
+test insert-into-view-with-unknown-column-and-other-number-of-values-fails {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+    INSERT INTO v(nosuch) VALUES(1, 2);
+}
+expect error {
+    ^table v has no column named nosuch$
+}
+
+test insert-into-view-row-subquery-with-other-number-of-values-fails {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+    INSERT INTO v(a, b) VALUES((SELECT 1, 2));
+}
+expect error {
+    ^1 values for 2 columns$
+}
+
+# SQLite writes the view as the statement names it, as for a table.
+test insert-into-view-number-of-values-error-names-the-database {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+    INSERT INTO main.V VALUES(1);
+}
+expect error {
+    ^table main\.V has 2 columns but 1 values were supplied$
+}
+
+test insert-into-view-unknown-column-error-names-the-alias {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+    INSERT INTO v AS x(nosuch) VALUES(1);
+}
+expect error {
+    ^table x has no column named nosuch$
+}
+
+# A trigger for another event does not make the view writable for INSERT.
+test insert-into-view-with-delete-trigger-fails {
+    CREATE TABLE t(x);
+    CREATE VIEW v AS SELECT x FROM t;
+    CREATE TRIGGER v_del INSTEAD OF DELETE ON v BEGIN SELECT 1; END;
+    INSERT INTO v VALUES(1);
+}
+expect error {
+    ^cannot modify v because it is a view$
+}
+
+@setup view_with_log
+test insert-values-fires-trigger {
+    INSERT INTO v VALUES(10, 20, 30);
+    SELECT * FROM log;
+    SELECT * FROM t;
+}
+expect {
+    ins|10|20|30
+    1|2
+    3|4
+}
+
+# A column that the statement does not give is NULL in NEW. A column of a
+# view has no DEFAULT.
+@setup view_with_log
+test insert-column-list-gives-null-to-other-columns {
+    INSERT INTO v(y) VALUES(5);
+    INSERT INTO v(s, x) VALUES(6, 7);
+    INSERT INTO v DEFAULT VALUES;
+    SELECT a, quote(b), quote(c), quote(d) FROM log;
+}
+expect {
+    ins|NULL|5|NULL
+    ins|7|NULL|6
+    ins|NULL|NULL|NULL
+}
+
+# SQLite has no DEFAULT in VALUES. Turso has it, and a column of a view has
+# no DEFAULT, so it gives NULL.
+@skip-if sqlite "SQLite has no DEFAULT in VALUES"
+@setup view_with_log
+test insert-default-value-into-view-is-null {
+    INSERT INTO v(x, y) VALUES(DEFAULT, 8);
+    SELECT a, quote(b), quote(c), quote(d) FROM log;
+}
+expect {
+    ins|NULL|8|NULL
+}
+
+@setup view_with_log
+test insert-select-fires-trigger-for-each-row {
+    INSERT INTO v SELECT x, y, 9 FROM t;
+    INSERT INTO v VALUES(1, 1, 1), (2, 2, 2);
+    SELECT * FROM log;
+}
+expect {
+    ins|1|2|9
+    ins|3|4|9
+    ins|1|1|1
+    ins|2|2|2
+}
+
+# The rows of the SELECT are read before the first trigger fires, so a
+# trigger that writes the table of the SELECT does not change them.
+test insert-select-reads-all-rows-first {
+    CREATE TABLE t(x);
+    INSERT INTO t VALUES(1), (2);
+    CREATE VIEW v AS SELECT x FROM t;
+    CREATE TRIGGER v_ins INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t VALUES(new.x + 10);
+    END;
+    INSERT INTO v SELECT x FROM v;
+    SELECT x FROM t ORDER BY x;
+}
+expect {
+    1
+    2
+    11
+    12
+}
+
+# NEW has the values as the statement gives them: SQLite applies no
+# affinity of the columns of the view.
+test insert-new-values-keep-their-types {
+    CREATE TABLE t(i INTEGER, r REAL, s TEXT);
+    CREATE TABLE log(a, b, c);
+    CREATE VIEW v AS SELECT i, r, s FROM t;
+    CREATE TRIGGER v_ins INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO log VALUES(typeof(new.i), typeof(new.r), typeof(new.s));
+    END;
+    INSERT INTO v VALUES('5', '6', 7);
+    SELECT * FROM log;
+}
+expect {
+    text|text|integer
+}
+
+# A trigger reads a column of NEW that has REAL affinity as a floating point
+# value, as SQLite reads each column of NEW (TK_TRIGGER in expr.c). Other
+# columns keep the type that the statement gives.
+test insert-new-real-column-reads-as-real-in-trigger {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, x REAL, y TEXT, z INTEGER);
+    CREATE TABLE log(a, b, c, d, e, f);
+    CREATE VIEW v AS SELECT id, x, y, z FROM t;
+    CREATE TRIGGER v_ins INSTEAD OF INSERT ON v WHEN typeof(new.x) = 'real' BEGIN
+        INSERT INTO log VALUES(new.x, typeof(new.x), new.x + 0, new.y, typeof(new.y), typeof(new.z));
+    END;
+    INSERT INTO v VALUES(2, 3, 4, '5'), (3, '6', 7, 8);
+    SELECT a, typeof(a), b, typeof(c), d, e, f FROM log;
+}
+expect {
+    3.0|real|real|real|4|integer|text
+}
+# JS Number omits .0 for whole numbers
+expect @js {
+    3|real|real|real|4|integer|text
+}
+
+# RETURNING reads NEW as the statement gives it, but a RETURNING expression
+# of REAL affinity gives a floating point value, as in SQLite's
+# codeReturningTrigger. The trigger reads its own copy of the row.
+test insert-returning-real-column-of-view {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, x REAL, y TEXT, z INTEGER);
+    CREATE TABLE log(a, b);
+    CREATE VIEW v AS SELECT id, x, y, z FROM t;
+    CREATE TRIGGER v_ins INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO log VALUES(new.x, typeof(new.x));
+    END;
+    INSERT INTO v VALUES(2, 3, 4, '5') RETURNING *;
+    INSERT INTO v(x) VALUES(6) RETURNING x, typeof(x), x + 0, CAST(x AS REAL), x COLLATE nocase, (SELECT x), +x;
+    SELECT * FROM log;
+}
+expect {
+    2|3.0|4|5
+    6.0|integer|6|6.0|6.0|6.0|6
+    3.0|real
+    6.0|real
+}
+# JS Number omits .0 for whole numbers
+expect @js {
+    2|3|4|5
+    6|integer|6|6|6|6|6
+    3|real
+    6|real
+}
+
+# Without a trigger that fires, RETURNING gives the same values.
+test insert-returning-real-column-of-view-with-trigger-for-other-event {
+    CREATE TABLE t(x REAL, n);
+    CREATE VIEW v AS SELECT x, n FROM t;
+    CREATE TRIGGER v_del INSTEAD OF DELETE ON v BEGIN SELECT 1; END;
+    INSERT INTO v VALUES(7, 8) RETURNING x, typeof(x), n;
+}
+expect {
+    7.0|integer|8
+}
+# JS Number omits .0 for whole numbers
+expect @js {
+    7|integer|8
+}
+
+@setup view_with_log
+test insert-column-named-twice-takes-first-value {
+    INSERT INTO v(x, x) VALUES(9, 10);
+    SELECT a, b FROM log;
+}
+expect {
+    ins|9
+}
+
+@setup view_with_log
+test insert-unknown-column-into-view {
+    INSERT INTO v(z) VALUES(1);
+}
+expect error {
+    ^table v has no column named z$
+}
+
+@setup view_with_log
+test insert-too-few-values-into-view {
+    INSERT INTO v VALUES(1);
+}
+expect error {
+    ^table v has 3 columns but 1 values were supplied$
+}
+
+@setup view_with_log
+test insert-more-values-than-columns-into-view {
+    INSERT INTO v(x) VALUES(1, 2);
+}
+expect error {
+    ^2 values for 1 columns$
+}
+
+@setup view_with_log
+test upsert-on-view-fails {
+    INSERT INTO v VALUES(1, 2, 3) ON CONFLICT DO NOTHING;
+}
+expect error {
+    ^cannot UPSERT a view$
+}
+
+# The column list can name the rowid. The triggers cannot read it, but
+# SQLite checks that it is an integer.
+@setup view_with_log
+test insert-rowid-into-view {
+    INSERT INTO v(rowid, x) VALUES('12', 6);
+    INSERT INTO v(oid, x) VALUES(NULL, 7);
+    SELECT a, b FROM log;
+}
+expect {
+    ins|6
+    ins|7
+}
+
+@setup view_with_log
+test insert-non-integer-rowid-into-view {
+    INSERT INTO v(rowid, x) VALUES('abc', 5);
+}
+expect error {
+    datatype mismatch
+}
+
+test new-rowid-of-view-is-not-a-column {
+    CREATE TABLE t(x);
+    CREATE TABLE log(a);
+    CREATE VIEW v AS SELECT x FROM t;
+    CREATE TRIGGER v_ins INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO log VALUES(new.rowid);
+    END;
+    INSERT INTO v VALUES(1);
+}
+expect error {
+    ^no such column: new\.rowid$
+}
+
+# The view column named like a table rowid alias is a plain column of the
+# view, so NEW.id reads the value of the statement.
+test new-reads-column-of-integer-primary-key {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, x);
+    CREATE TABLE log(a, b);
+    CREATE VIEW v AS SELECT id, x FROM t;
+    CREATE TRIGGER v_ins INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO log VALUES(new.id, new.x);
+    END;
+    INSERT INTO v VALUES(7, 'seven');
+    INSERT INTO v(x) VALUES('none');
+    SELECT quote(a), b FROM log;
+}
+expect {
+    7|seven
+    NULL|none
+}
+
+test insert-when-clause-and-trigger-order {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    CREATE TABLE log(x);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER v1 INSTEAD OF INSERT ON v WHEN new.a > 0 BEGIN
+        INSERT INTO t VALUES(new.a, new.b);
+        INSERT INTO log VALUES('v1 ' || new.a);
+    END;
+    CREATE TRIGGER v2 INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO log VALUES('v2 ' || new.a);
+    END;
+    INSERT INTO v VALUES(1, 'one');
+    INSERT INTO v VALUES(-1, 'neg');
+    SELECT * FROM log;
+    SELECT * FROM t;
+}
+expect {
+    v2 1
+    v1 1
+    v2 -1
+    1|one
+}
+
+# changes() is 0 after a statement on a view: the rows that the triggers
+# write do not count. total_changes() counts them. An INSERT on a view does
+# not change last_insert_rowid().
+test insert-into-view-changes-and-last-insert-rowid {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    CREATE TABLE log(x);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER v_ins INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t VALUES(new.a, new.b);
+        INSERT INTO log VALUES(last_insert_rowid());
+    END;
+    INSERT INTO log VALUES('first');
+    INSERT INTO v VALUES(5, 'five'), (6, 'six');
+    SELECT changes(), total_changes(), last_insert_rowid();
+    SELECT * FROM log;
+}
+expect {
+    0|5|1
+    first
+    5
+    6
+}
+
+test insert-or-replace-into-view-replaces-in-trigger {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER v_ins INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t VALUES(new.a, new.b);
+    END;
+    INSERT INTO v VALUES(1, 'one');
+    INSERT OR REPLACE INTO v VALUES(1, 'uno');
+    INSERT OR IGNORE INTO v VALUES(1, 'ignored');
+    SELECT * FROM t;
+}
+expect {
+    1|uno
+}
+
+test insert-into-view-unique-error-in-trigger {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER v_ins INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO t VALUES(new.a, new.b);
+    END;
+    INSERT INTO v VALUES(1, 'one');
+    INSERT INTO v VALUES(1, 'uno');
+}
+expect error {
+    UNIQUE constraint failed: t\.a
+}
+
+setup view_with_raise {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER v_ins INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO log VALUES(new.a);
+        INSERT INTO t VALUES(new.a, new.b);
+    END;
+    CREATE TRIGGER v_ignore INSTEAD OF INSERT ON v WHEN new.a = 100 BEGIN
+        SELECT RAISE(IGNORE);
+    END;
+    CREATE TRIGGER v_abort INSTEAD OF INSERT ON v WHEN new.a = 200 BEGIN
+        SELECT RAISE(ABORT, 'no 200');
+    END;
+    CREATE TRIGGER v_fail INSTEAD OF INSERT ON v WHEN new.a = 300 BEGIN
+        SELECT RAISE(FAIL, 'no 300');
+    END;
+    CREATE TRIGGER v_rollback INSTEAD OF INSERT ON v WHEN new.a = 400 BEGIN
+        SELECT RAISE(ROLLBACK, 'no 400');
+    END;
+}
+
+# RAISE(IGNORE) skips the other triggers of the row and the count of the
+# row.
+@setup view_with_raise
+test insert-raise-ignore-skips-row {
+    PRAGMA count_changes = 1;
+    INSERT INTO v VALUES(1, 'a'), (100, 'b'), (2, 'c');
+    PRAGMA count_changes = 0;
+    SELECT * FROM t;
+}
+expect {
+    2
+    1|a
+    2|c
+}
+
+# The runner stops at the first error of a test, so the rows that ABORT,
+# FAIL and ROLLBACK keep are checked in tests/integration/views.rs.
+@setup view_with_raise
+test insert-raise-abort {
+    INSERT INTO v VALUES(1, 'a'), (200, 'b');
+}
+expect error {
+    ^no 200$
+}
+
+@setup view_with_raise
+test insert-raise-fail {
+    INSERT INTO v VALUES(1, 'a'), (300, 'b'), (2, 'c');
+}
+expect error {
+    ^no 300$
+}
+
+@setup view_with_raise
+test insert-raise-rollback {
+    BEGIN;
+    INSERT INTO v VALUES(1, 'a');
+    INSERT INTO v VALUES(400, 'b');
+}
+expect error {
+    ^no 400$
+}
+
+# A trigger can write another view, which fires its own triggers.
+test insert-trigger-writes-other-view {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(x);
+    CREATE VIEW v1 AS SELECT a, b FROM t;
+    CREATE VIEW v2 AS SELECT a AS p, b AS q FROM t;
+    CREATE TRIGGER v2_ins INSTEAD OF INSERT ON v2 BEGIN
+        INSERT INTO v1(b, a) VALUES(new.q, new.p * 10);
+        INSERT INTO log VALUES('v2 ' || new.p);
+    END;
+    CREATE TRIGGER v1_ins INSTEAD OF INSERT ON v1 BEGIN
+        INSERT INTO t VALUES(new.a, new.b);
+        INSERT INTO log VALUES('v1 ' || new.a);
+    END;
+    INSERT INTO v2 VALUES(1, 'x');
+    SELECT * FROM t;
+    SELECT * FROM log;
+}
+expect {
+    10|x
+    v1 10
+    v2 1
+}
+
+test insert-into-temp-view {
+    CREATE TABLE t(a, b);
+    CREATE TEMP VIEW tv AS SELECT a FROM t;
+    CREATE TRIGGER tv_ins INSTEAD OF INSERT ON tv BEGIN
+        INSERT INTO t VALUES(new.a, 'temp');
+    END;
+    INSERT INTO tv VALUES(5);
+    INSERT INTO temp.tv VALUES(6);
+    SELECT * FROM t;
+}
+expect {
+    5|temp
+    6|temp
+}
+
+# TEMP triggers on a view of main fire before the triggers of main.
+test insert-fires-temp-trigger-on-view-of-main {
+    CREATE TABLE t(a);
+    CREATE TABLE log(x);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TRIGGER v_main INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO log VALUES('main ' || new.a);
+    END;
+    CREATE TEMP TRIGGER v_temp INSTEAD OF INSERT ON main.v BEGIN
+        INSERT INTO log VALUES('temp ' || new.a);
+    END;
+    INSERT INTO v VALUES(7);
+    SELECT * FROM log;
+}
+expect {
+    temp 7
+    main 7
+}
+
+# A TEMP trigger on a TEMP view does not fire for a view of main with the
+# same name.
+test temp-view-trigger-does-not-fire-for-main-view {
+    CREATE TABLE t(a);
+    CREATE TABLE log(x);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TRIGGER v_main INSTEAD OF INSERT ON main.v BEGIN
+        INSERT INTO log VALUES('main ' || new.a);
+    END;
+    CREATE TEMP VIEW v AS SELECT a FROM t;
+    CREATE TRIGGER v_temp INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO log VALUES('temp ' || new.a);
+    END;
+    INSERT INTO main.v VALUES(1);
+    INSERT INTO v VALUES(2);
+    SELECT * FROM log;
+}
+expect {
+    main 1
+    temp 2
+}
+
+@skip-if mvcc "attach is not supported for mvcc"
+test insert-into-view-of-attached-database {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t(a);
+    CREATE TABLE aux.log(x);
+    CREATE VIEW aux.v AS SELECT a FROM t;
+    CREATE TRIGGER aux.v_ins INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO log VALUES(new.a);
+        INSERT INTO t VALUES(new.a);
+    END;
+    INSERT INTO aux.v VALUES(42);
+    INSERT INTO v VALUES(43);
+    SELECT * FROM aux.log;
+    SELECT * FROM aux.t;
+}
+expect {
+    42
+    43
+    42
+    43
+}
+
+test insert-into-compound-view {
+    CREATE TABLE log(x, y);
+    CREATE VIEW v AS SELECT 1 AS one UNION ALL SELECT 2;
+    CREATE TRIGGER v_ins INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO log VALUES(new.one, typeof(new.one));
+    END;
+    INSERT INTO v VALUES('3');
+    INSERT INTO v VALUES(4.0);
+    SELECT * FROM log;
+}
+expect {
+    3|text
+    4.0|real
+}
+# JS Number omits .0 for whole numbers
+expect @js {
+    3|text
+    4|real
+}
+
+test insert-into-values-view {
+    CREATE TABLE log(x, y);
+    CREATE VIEW v AS VALUES(1, 2);
+    CREATE TRIGGER v_ins INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO log VALUES(new.column1, new.column2);
+    END;
+    INSERT INTO v VALUES(5, 6);
+    INSERT INTO v(column2) VALUES(7);
+    SELECT quote(x), y FROM log;
+}
+expect {
+    5|6
+    NULL|7
+}
+
+@setup view_with_log
+test insert-into-view-count-changes {
+    PRAGMA count_changes = 1;
+    INSERT INTO v VALUES(1, 2, 3);
+    INSERT INTO v SELECT * FROM v;
+}
+expect {
+    1
+    2
+}
+
+# RETURNING reads NEW after the triggers ran, as an AFTER trigger does. A
+# subquery that does not read the view runs once, when the first row needs
+# it.
+test insert-into-view-returning {
+    CREATE TABLE t(x, y);
+    CREATE TABLE log(a);
+    CREATE VIEW v AS SELECT x, y, x + y AS s FROM t;
+    CREATE TRIGGER v_ins INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO log VALUES(new.x);
+    END;
+    INSERT INTO v VALUES(7, 8, 9), (1, 2, 3) RETURNING x, y, s, x + y, (SELECT count(*) FROM log);
+    INSERT INTO v(y) VALUES(5) RETURNING *;
+}
+expect {
+    7|8|9|15|1
+    1|2|3|3|1
+    |5|
+}
+
+@setup view_with_log
+test insert-into-view-returning-rowid {
+    INSERT INTO v VALUES(7, 8, 9) RETURNING rowid;
+}
+expect error {
+    ^no such column: rowid$
+}
+
+# SQLite compiles RETURNING as an AFTER trigger, after the INSTEAD OF
+# triggers, so the error of a trigger body comes first.
+test insert-into-view-trigger-error-before-returning-error {
+    CREATE TABLE t(a, b);
+    CREATE TABLE log(op, r, a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tr1 INSTEAD OF INSERT ON v BEGIN
+        INSERT INTO log VALUES('insert', new.rowid, new.a, new.b);
+    END;
+    INSERT INTO v(a, b) VALUES(1234, 5678) RETURNING rowid;
+}
+expect error {
+    ^no such column: new\.rowid$
+}
+
+test insert-into-view-returning-without-trigger-fails {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS SELECT a FROM t;
+    INSERT INTO v VALUES(1) RETURNING a;
+}
+expect error {
+    ^cannot modify v because it is a view$
+}
+
+# The INSERT of a trigger body on a view uses the WITH clause of the
+# statement.
+@setup view_with_log
+test insert-into-view-with-cte {
+    WITH c(p, q) AS (SELECT 5, 6) INSERT INTO v(x, y) SELECT p, q FROM c;
+    SELECT * FROM log;
+}
+expect {
+    ins|5|6|
+}
+
+# The INSERT reads the columns of the view, so a view over a dropped table
+# fails with the error of the view.
+test insert-into-view-over-dropped-table {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER v_ins INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+    DROP TABLE t;
+    INSERT INTO v VALUES(1, 2);
+}
+expect error {
+    ^no such table: main\.t$
+}
+
+# SQLite runs RETURNING as a trigger of the statement (sqlite3IsReadOnly).
+# So a view with a trigger for another event takes INSERT ... RETURNING:
+# no trigger fires, nothing changes, and the statement returns its rows.
+test insert-returning-into-view-with-trigger-for-other-event {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 'x'), (2, 'y');
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tu INSTEAD OF UPDATE ON v BEGIN SELECT 1; END;
+    INSERT INTO v VALUES (5, 'z') RETURNING *;
+    SELECT * FROM t;
+    SELECT changes();
+}
+expect {
+    5|z
+    1|x
+    2|y
+    0
+}
+
+test insert-returning-into-view-with-temp-trigger-for-other-event {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TEMP TRIGGER td INSTEAD OF DELETE ON v BEGIN SELECT 1; END;
+    PRAGMA count_changes = 1;
+    INSERT INTO v VALUES (9, 'q') RETURNING *;
+}
+expect {
+    9|q
+}
+
+# The RETURNING of an INSERT makes the view writable only for an INSERT in
+# a trigger body, as the RETURNING trigger of SQLite has the event of the
+# statement.
+test insert-returning-view-deleted-by-its-trigger-body-fails {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TRIGGER ti INSTEAD OF INSERT ON v BEGIN
+        DELETE FROM v WHERE a = new.a;
+    END;
+    INSERT INTO v VALUES (1) RETURNING *;
+}
+expect error {
+    ^cannot modify v because it is a view$
+}
+
+# A TEMP trigger on main.v is on main.v, also when a TEMP view v hides it.
+# So the TEMP view has no trigger, as SQLite's sqlite3TriggerList finds the
+# triggers, and an INSERT on it fails.
+setup temp_view_over_main_view_with_trigger {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TEMP VIEW v AS SELECT 1 AS a;
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER tr INSTEAD OF INSERT ON main.v BEGIN
+        INSERT INTO log VALUES (new.a);
+    END;
+}
+
+@setup temp_view_over_main_view_with_trigger
+test insert-into-temp-view-with-temp-trigger-on-main-view-fails {
+    INSERT INTO temp.v VALUES (1);
+}
+expect error {
+    ^cannot modify v because it is a view$
+}
+
+@setup temp_view_over_main_view_with_trigger
+test insert-into-main-view-fires-temp-trigger-on-it {
+    INSERT INTO main.v VALUES (2);
+    SELECT * FROM log;
+}
+expect {
+    2
+}
+
+test insert-into-view-with-trigger-for-other-event-fails {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tu INSTEAD OF UPDATE ON v BEGIN SELECT 1; END;
+    INSERT INTO v VALUES (5, 'z');
+}
+expect error {
+    ^cannot modify v because it is a view$
+}

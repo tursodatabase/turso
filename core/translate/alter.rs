@@ -11,6 +11,7 @@ use crate::schema::RelationKind;
 use crate::sync::Arc;
 use crate::translate::row_security;
 use crate::types::StrictType;
+use crate::util::EnclosingScopes;
 use crate::{turso_assert, turso_assert_eq, turso_assert_ne, SymbolTable};
 use compact_str::CompactString;
 
@@ -18,6 +19,7 @@ use super::{
     index::emit_refill_index,
     planner::ROWID_STRS,
     schema::{self, check_column_type, validate_default_expr},
+    view::TriggerOfView,
 };
 use crate::{
     schema::alter_table::{
@@ -1312,19 +1314,16 @@ pub(super) fn translate_alter_table(
                     )));
                 }
                 if trigger_entry.namespace.database_id == crate::TEMP_DB_ID {
-                    let temp_trigger_targets_renamed_table =
-                        crate::schema::ident::same(
-                            resolver.schema().ident_rules(),
-                            &trigger_entry.trigger.table_name,
-                            &normalized_old_name,
-                        ) && match trigger_entry.trigger.target_database_id {
-                            Some(target_db) => target_db == database_id,
-                            None => resolver.with_schema(crate::TEMP_DB_ID, |schema| {
-                                schema
-                                    .get_table(NamespaceId::ROOT, &normalized_old_name)
-                                    .is_none()
-                            }),
-                        };
+                    let temp_trigger_targets_renamed_table = crate::schema::ident::same(
+                        resolver.schema().ident_rules(),
+                        &trigger_entry.trigger.table_name,
+                        &normalized_old_name,
+                    )
+                        && super::trigger_exec::temp_trigger_is_on(
+                            resolver,
+                            &trigger_entry.trigger,
+                            namespace,
+                        );
                     // Pass the renamed database's NAME so the rewrite
                     // only touches triggers whose `tbl_name.namespace`
                     // actually points at the db we are renaming in
@@ -1733,6 +1732,7 @@ pub(super) fn translate_alter_table(
                         trigger_entry.namespace.database_id,
                         database_id,
                         resolver,
+                        connection,
                     ) {
                         Ok(new_sql) => {
                             if new_sql != trigger_entry.trigger.sql {
@@ -1822,6 +1822,17 @@ pub(super) fn translate_alter_table(
                         })?;
                     views_to_rewrite.extend(temp_rewrites);
                 }
+            }
+            if rename {
+                check_view_triggers_after_rename(
+                    resolver,
+                    connection,
+                    namespace,
+                    &btree,
+                    column_index,
+                    col_name,
+                    &views_to_rewrite,
+                )?;
             }
             let has_temp_rewrites = triggers_to_rewrite
                 .iter()
@@ -3282,6 +3293,7 @@ fn rewrite_trigger_sql_for_column_rename(
     trigger_database_id: usize,
     target_database_id: usize,
     resolver: &Resolver,
+    connection: &Arc<crate::Connection>,
 ) -> Result<String> {
     // Parse the trigger SQL
     let cmd = crate::dialect::parse_statement(dialect, trigger_sql)
@@ -3319,15 +3331,23 @@ fn rewrite_trigger_sql_for_column_rename(
         &trigger_table_name,
         tbl_name.namespace.as_ref().map(|db| db.as_str()),
     );
-    let trigger_table = trigger_table_namespace
-        .and_then(|namespace| {
-            resolver.with_schema(namespace.database_id, |schema| {
-                schema.get_btree_table(namespace.id, &trigger_table_name)
-            })
-        })
-        .ok_or_else(|| {
-            LimboError::ParseError(format!("trigger table not found: {trigger_table_name}"))
-        })?;
+    let trigger_table = match trigger_table_namespace {
+        Some(namespace) => match resolver.with_schema(namespace.database_id, |schema| {
+            schema.get_btree_table(namespace.id, &trigger_table_name)
+        }) {
+            Some(table) => Some(table),
+            None => resolver
+                .with_schema(namespace.database_id, |schema| {
+                    schema.get_view(namespace.id, &trigger_table_name)
+                })
+                .map(|view| view_trigger_table(resolver, &view, namespace, connection))
+                .transpose()?,
+        },
+        None => None,
+    }
+    .ok_or_else(|| {
+        LimboError::ParseError(format!("trigger table not found: {trigger_table_name}"))
+    })?;
 
     // Check if this trigger references the column being renamed
     // We need to check if the column exists in the table being renamed
@@ -3507,6 +3527,284 @@ fn rewrite_trigger_sql_for_column_rename(
     }
 
     Ok(new_sql)
+}
+
+/// Refuses a RENAME COLUMN of the column at `column_index` of `table`, in
+/// `namespace`, to `new_name`, when an INSTEAD OF trigger of a view in
+/// `views`, which the rename rewrites, then reads a column of NEW or OLD that
+/// the view no longer has. SQLite checks the whole schema after a rename
+/// (renameTestSchema in alter.c) and fails with "error in trigger tr after
+/// rename: no such column: new.a". This check looks only at the views of the
+/// database of the table, and at their triggers, TEMP triggers included.
+fn check_view_triggers_after_rename(
+    resolver: &Resolver,
+    connection: &Arc<crate::Connection>,
+    namespace: NamespaceRef,
+    table: &BTreeTable,
+    column_index: usize,
+    new_name: &str,
+    views: &[RewrittenView],
+) -> Result<()> {
+    // The triggers of each view, as DROP VIEW finds them: the triggers of the
+    // database of the view and the TEMP triggers on the view. SQLite checks
+    // the triggers of the temp schema too after a rename (renameTestSchema in
+    // alter.c).
+    let views: Vec<(&RewrittenView, Vec<TriggerOfView>)> = views
+        .iter()
+        .filter(|view| view.namespace == namespace)
+        .map(|view| {
+            let triggers = super::view::triggers_of_view(resolver, namespace, &view.name);
+            (view, triggers)
+        })
+        .filter(|(_, triggers)| !triggers.is_empty())
+        .collect();
+    if views.is_empty() {
+        return Ok(());
+    }
+    // The view columns after the rename come from the rewritten views over
+    // the table with its new column name.
+    let mut renamed = table.clone();
+    let old_name = renamed.columns()[column_index].name.clone();
+    renamed.rename_column_in_keys(&old_name, new_name);
+    renamed.columns_mut()[column_index].name = new_name.to_string();
+    let schema_after = resolver.with_schema(namespace.database_id, |schema| -> Result<_> {
+        let mut schema = crate::alloc::TryClone::try_clone(schema)?;
+        schema.remove_table(namespace.id, table.name.as_str());
+        schema.add_btree_table(namespace.id, Arc::new(renamed))?;
+        Ok(schema)
+    })?;
+    for (view, triggers) in views {
+        let Ok(Some(ast::Cmd::Stmt(ast::Stmt::CreateView {
+            columns: column_names,
+            select,
+            ..
+        }))) = crate::dialect::parse_statement(connection.dialect().as_ref(), &view.sql)
+        else {
+            continue;
+        };
+        let mut columns =
+            crate::schema::view::extract_view_columns(namespace.id, &select, &schema_after)?;
+        columns.rename_columns(&column_names);
+        let columns = columns.flat_columns()?;
+        // The columns of a view that this extraction cannot find, such as the
+        // columns of a VALUES view, are empty: the check skips such a view.
+        if columns.is_empty() {
+            continue;
+        }
+        // The columns of the view before the rename, as a statement on the
+        // view sees them now. A view over `*` has the columns that its table
+        // has now, and the stored columns of the view can be older.
+        let table_before = resolver
+            .with_schema(namespace.database_id, |schema| {
+                schema.get_view(namespace.id, &view.name)
+            })
+            .map(|view| view_trigger_table(resolver, &view, namespace, connection))
+            .transpose()?;
+        for TriggerOfView { trigger, .. } in &triggers {
+            // SQLite reads each trigger before the rename too, and reports a
+            // trigger that is wrong already without "after rename".
+            if let Some(table_before) = &table_before {
+                let missing = resolver.with_schema(namespace.database_id, |schema_before| {
+                    missing_row_column(trigger, table_before.columns(), schema_before)
+                })?;
+                if let Some(missing) = missing {
+                    return Err(LimboError::ParseError(format!(
+                        "error in trigger {}: no such column: {missing}",
+                        trigger.name
+                    )));
+                }
+            }
+            if let Some(missing) = missing_row_column(trigger, &columns, &schema_after)? {
+                return Err(LimboError::ParseError(format!(
+                    "error in trigger {} after rename: no such column: {missing}",
+                    trigger.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The first reference of `trigger` to a column of NEW or OLD, such as
+/// `new.a`, that is not one of `columns`, as the trigger writes it.
+fn missing_row_column(
+    trigger: &crate::schema::Trigger,
+    columns: &[crate::schema::Column],
+    schema: &crate::schema::Schema,
+) -> Result<Option<String>> {
+    let mut finder = MissingRowColumn {
+        schema,
+        columns,
+        ctes: Vec::new(),
+        scopes: Vec::new(),
+        missing: None,
+    };
+    crate::util::visit_trigger(trigger, &mut finder)?;
+    Ok(finder.missing)
+}
+
+/// Finds the first reference to a column of NEW or OLD, such as `new.a`,
+/// that is not one of `columns`, as SQLite's name resolution finds it.
+struct MissingRowColumn<'a> {
+    /// The schema where a FROM item finds its table.
+    schema: &'a crate::schema::Schema,
+    columns: &'a [crate::schema::Column],
+    /// The columns of the CTEs of each enclosing WITH clause, with the CTEs of
+    /// the outer clauses, or None when the check cannot find them.
+    ctes: Vec<Option<rustc_hash::FxHashMap<String, crate::schema::view::ViewColumnSchema>>>,
+    /// The FROM scopes around the expression that the walk visits, innermost
+    /// last (see [crate::util::AstVisitor::enter_from_scope]).
+    scopes: Vec<RowItemScope>,
+    /// The first such reference, as the trigger writes it.
+    missing: Option<String>,
+}
+
+impl crate::util::AstVisitor for MissingRowColumn<'_> {
+    fn expr(&mut self, expr: &ast::Expr) -> Result<WalkControl> {
+        if self.missing.is_some() {
+            return Ok(WalkControl::SkipChildren);
+        }
+        if let ast::Expr::Qualified(row, column) = expr {
+            let rules = self.schema.ident_rules();
+            let has_column = |columns: &[String]| {
+                columns
+                    .iter()
+                    .any(|name| crate::schema::ident::same(rules, name, column.as_str()))
+            };
+            let is_row = is_row_name(rules, row.as_str());
+            let visible = self
+                .scopes
+                .iter()
+                .rposition(|scope| scope.enclosing == EnclosingScopes::Hidden)
+                .unwrap_or(0);
+            let item_has_column = self.scopes[visible..]
+                .iter()
+                .flat_map(|scope| &scope.items)
+                .filter(|(name, _)| crate::schema::ident::same(rules, name, row.as_str()))
+                .any(|(_, columns)| columns.as_deref().is_none_or(has_column));
+            let is_column = self.columns.iter().any(|candidate| {
+                crate::schema::ident::same(rules, &candidate.name, column.as_str())
+            });
+            if is_row && !item_has_column && !is_column {
+                self.missing = Some(format!("{}.{}", row.as_str(), column.as_str()));
+            }
+        }
+        Ok(WalkControl::Continue)
+    }
+
+    fn enter_with(&mut self, with: &ast::With) {
+        let no_ctes = Default::default();
+        let outer = match self.ctes.last() {
+            Some(None) => None,
+            Some(Some(ctes)) => Some(ctes),
+            None => Some(&no_ctes),
+        };
+        let ctes = outer.and_then(|outer| {
+            crate::schema::view::extract_cte_columns(
+                NamespaceId::ROOT,
+                Some(with),
+                self.schema,
+                outer,
+            )
+            .ok()
+        });
+        self.ctes.push(ctes);
+    }
+
+    fn leave_with(&mut self) {
+        self.ctes.pop();
+    }
+
+    fn enter_from_scope(&mut self, from: Option<&ast::FromClause>, enclosing: EnclosingScopes) {
+        let rules = self.schema.ident_rules();
+        let items = from
+            .map(crate::util::sqlite_from_items)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|item| {
+                let name = match (item.alias, item.table) {
+                    (Some(alias), _) => alias.as_str(),
+                    (
+                        None,
+                        ast::SelectTable::Table(table, ..) | ast::SelectTable::TableCall(table, ..),
+                    ) => table.name.as_str(),
+                    (None, ast::SelectTable::Select { .. } | ast::SelectTable::Sub(..)) => {
+                        return None
+                    }
+                };
+                is_row_name(rules, name).then(|| (name.to_owned(), self.item_columns(item.table)))
+            })
+            .collect();
+        self.scopes.push(RowItemScope { items, enclosing });
+    }
+
+    fn leave_from_scope(&mut self) {
+        self.scopes.pop();
+    }
+}
+
+/// The FROM items of a scope of [MissingRowColumn].
+struct RowItemScope {
+    /// The items named `new` or `old`, with the names of their columns, or
+    /// None where the check cannot list them, such as for a table of another
+    /// database. SQLite looks for a qualifier in these items before NEW and
+    /// OLD, so in `SELECT new.zz FROM x AS new`, `new.zz` is a column of `x`
+    /// when `x` has the column.
+    items: Vec<(String, Option<Vec<String>>)>,
+    enclosing: EnclosingScopes,
+}
+
+impl MissingRowColumn<'_> {
+    /// The names of the columns of `item`, a FROM item, which can be a table,
+    /// a view, a subquery or a CTE. None when the check cannot list them: a
+    /// table that the schema does not have, such as a table of another
+    /// database, or a CTE of a WITH clause whose columns it cannot find.
+    fn item_columns(&self, item: &ast::SelectTable) -> Option<Vec<String>> {
+        let no_ctes = Default::default();
+        let ctes = match self.ctes.last() {
+            Some(None) => return None,
+            Some(Some(ctes)) => ctes,
+            None => &no_ctes,
+        };
+        let columns = crate::schema::view::select_table_column_names(
+            NamespaceId::ROOT,
+            item,
+            self.schema,
+            ctes,
+        )
+        .ok()?;
+        // A table that the schema does not have gives no column.
+        (!columns.is_empty()).then_some(columns)
+    }
+}
+
+/// Whether `name` is `new` or `old`, the rows of a trigger.
+fn is_row_name(rules: &dyn IdentRules, name: &str) -> bool {
+    ["new", "old"]
+        .into_iter()
+        .any(|row| crate::schema::ident::same(rules, row, name))
+}
+
+/// The view `view` of `namespace` as the table of its INSTEAD OF triggers,
+/// with the columns of the view as a statement on the view sees them now
+/// (see [crate::translate::view_dml::bind_view_table]). ALTER TABLE cannot
+/// change a view, so the rewrite of such a trigger and the check after the
+/// rename only read the names of these columns.
+fn view_trigger_table(
+    resolver: &Resolver,
+    view: &crate::schema::View,
+    namespace: NamespaceRef,
+    connection: &Arc<crate::Connection>,
+) -> Result<Arc<BTreeTable>> {
+    let mut ids = crate::vdbe::builder::TableRefIdCounter::new();
+    let mut next_cte = 0;
+    let mut binder = crate::translate::bind::BindContext::new(
+        resolver.schema().ident_rules(),
+        &mut ids,
+        &mut next_cte,
+        false,
+    );
+    crate::translate::view_dml::bind_view_table(view, namespace, resolver, &mut binder, connection)
 }
 
 #[derive(Clone, Copy)]
@@ -3731,8 +4029,8 @@ impl TriggerColumnRename<'_> {
                     tbl_name.as_str(),
                     target_table_name,
                 );
-                let from_target_qualifiers =
-                    TargetQualifiers::default().with_from_tables(from_clause_tables(from), self)?;
+                let from_target_qualifiers = TargetQualifiers::default()
+                    .with_from_tables(from_clause_tables(from.as_ref()), self)?;
 
                 if is_renaming_update_table {
                     for set in sets.iter_mut() {
@@ -3946,7 +4244,7 @@ impl TriggerColumnRename<'_> {
             ctes: self.resolver.with_schema(self.database_id, |schema| {
                 crate::schema::view::extract_cte_columns(
                     NamespaceId::ROOT,
-                    &select.with,
+                    select.with.as_ref(),
                     schema,
                     &outer_target_qualifiers.ctes,
                 )
@@ -3967,7 +4265,7 @@ impl TriggerColumnRename<'_> {
 
         let body_target_qualifiers = match &select.body.select {
             ast::OneSelect::Select { from, .. } => {
-                outer_target_qualifiers.with_from_tables(from_clause_tables(from), self)?
+                outer_target_qualifiers.with_from_tables(from_clause_tables(from.as_ref()), self)?
             }
             ast::OneSelect::Values(_) => outer_target_qualifiers.clone(),
         };
@@ -4028,8 +4326,8 @@ impl TriggerColumnRename<'_> {
                 window_clause,
                 distinctness,
             } => {
-                let visible_target_qualifiers =
-                    outer_target_qualifiers.with_from_tables(from_clause_tables(from), self)?;
+                let visible_target_qualifiers = outer_target_qualifiers
+                    .with_from_tables(from_clause_tables(from.as_ref()), self)?;
 
                 for col in columns {
                     if let ast::ResultColumn::Expr(expr, _) = col {
@@ -4415,8 +4713,8 @@ impl TriggerColumnRename<'_> {
     }
 }
 
-fn from_clause_tables(from: &Option<ast::FromClause>) -> impl Iterator<Item = &ast::SelectTable> {
-    from.iter().flat_map(|from| {
+fn from_clause_tables(from: Option<&ast::FromClause>) -> impl Iterator<Item = &ast::SelectTable> {
+    from.into_iter().flat_map(|from| {
         std::iter::once(from.select.as_ref())
             .chain(from.joins.iter().map(|join| join.table.as_ref()))
     })
@@ -4645,29 +4943,9 @@ fn table_reference_exists_after_rename(
     trigger_database_id: usize,
     altered_database_id: usize,
 ) -> bool {
-    let lookup_namespace = if let Some(db_name) = explicit_db_name {
-        resolver
-            .resolve_namespace(&ast::QualifiedName::fullname(
-                ast::Name::exact(db_name.to_string()),
-                ast::Name::exact(table_name.to_string()),
-            ))
-            .ok()
-    } else if trigger_database_id == crate::TEMP_DB_ID {
-        if resolver.with_schema(crate::TEMP_DB_ID, |s| {
-            s.get_table(NamespaceId::ROOT, table_name).is_some()
-                || s.get_view(NamespaceId::ROOT, table_name).is_some()
-                || s.get_materialized_view(NamespaceId::ROOT, table_name)
-                    .is_some()
-        }) {
-            Some(NamespaceRef::root_of(crate::TEMP_DB_ID))
-        } else {
-            Some(NamespaceRef::root_of(crate::MAIN_DB_ID))
-        }
-    } else {
-        Some(NamespaceRef::root_of(trigger_database_id))
-    };
-
-    let Some(lookup_namespace) = lookup_namespace else {
+    let Some(lookup_namespace) =
+        trigger_table_namespace(resolver, trigger_database_id, table_name, explicit_db_name)
+    else {
         return false;
     };
 
@@ -5145,6 +5423,15 @@ fn collect_one_select_output_columns(
     crate::schema::alter_table::output_column_aliases(rules, one_select)
 }
 
+/// The namespace where a trigger of the database `trigger_database_id`
+/// finds the table `table_name`, which `explicit_db_name` qualifies if the
+/// trigger writes a database, as SQLite finds it when ALTER TABLE reads the
+/// trigger again. A trigger of a database finds its tables there. A TEMP
+/// trigger finds an unqualified name as a statement does, in the search
+/// order with the temp schema first, the rule of
+/// [super::trigger_exec::temp_trigger_is_on] for a trigger whose database is
+/// not known. A qualified name is found by the name of its database, so a
+/// database that was detached and attached again is found.
 fn trigger_table_namespace(
     resolver: &Resolver,
     trigger_database_id: usize,
@@ -5159,13 +5446,7 @@ fn trigger_table_namespace(
             ))
             .ok()
     } else if trigger_database_id == crate::TEMP_DB_ID {
-        if resolver.with_schema(crate::TEMP_DB_ID, |s| {
-            s.get_table(NamespaceId::ROOT, table_name).is_some()
-        }) {
-            Some(NamespaceRef::root_of(crate::TEMP_DB_ID))
-        } else {
-            Some(NamespaceRef::root_of(crate::MAIN_DB_ID))
-        }
+        resolver.catalog.find_unqualified_table(table_name)
     } else {
         Some(NamespaceRef::root_of(trigger_database_id))
     }

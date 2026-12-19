@@ -5605,33 +5605,16 @@ impl<'a> Parser<'a> {
         eat_expect!(self, TK_INTO);
         let tbl_name = self.parse_fullname(true)?;
         let columns = self.parse_nm_list_opt()?;
+        // The number of values is checked when the statement is bound, as in
+        // SQLite: after the checks of the target table and of its columns.
         let (body, returning) = match self.peek_no_eof()?.token_type {
             TK_DEFAULT => {
-                if !columns.is_empty() {
-                    return Err(Error::Custom(format!(
-                        "0 values for {} columns",
-                        columns.len()
-                    )));
-                }
-
                 eat_assert!(self, TK_DEFAULT);
                 eat_expect!(self, TK_VALUES);
                 (InsertBody::DefaultValues, self.parse_returning()?)
             }
             _ => {
                 let select = self.parse_select()?;
-                if !columns.is_empty() {
-                    if let ColumnCount::Fixed(n) = select.body.select.column_count() {
-                        if n != columns.len() {
-                            return Err(Error::Custom(format!(
-                                "{} values for {} columns",
-                                n,
-                                columns.len()
-                            )));
-                        }
-                    }
-                }
-
                 let (upsert, returning) = self.parse_upsert()?;
                 (InsertBody::Select(select, upsert), returning)
             }
@@ -5987,8 +5970,6 @@ mod tests {
             "CREATE VIEW foo(bar) AS SELECT 1, 1",
             "CREATE VIEW v AS WITH cte AS (SELECT 1), cte AS (SELECT 1) SELECT 1",
             "DELETE FROM my_table ORDER BY col1",
-            "INSERT INTO my_table(bar) DEFAULT VALUES",
-            "INSERT INTO my_table(bar, baz, barr) VALUES (1, 1)",
             "UPDATE foo SET bar = 1 ORDER BY bar",
             "CREATE TRIGGER foo INSERT ON bar BEGIN INSERT INTO foo VALUES (1, 2) RETURNING bar, baz; END",
             "CREATE TRIGGER foo INSERT ON bar BEGIN INSERT INTO foo VALUES (1, 2) ON CONFLICT (bar, baz) WHERE 1 DO NOTHING RETURNING bar, baz; END",

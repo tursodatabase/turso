@@ -113,16 +113,10 @@ pub(super) fn plan_update(
 /// moved out of its box and boxed again. Most SET items assign one column, so
 /// the list keeps one value inline.
 pub(super) fn split_update_set_values(
-    mut expr: Box<Expr>,
+    expr: Box<Expr>,
     target_count: usize,
 ) -> crate::Result<SmallVec<[Box<Expr>; 1]>> {
-    while let Expr::Parenthesized(exprs) = expr.as_mut() {
-        if exprs.len() != 1 {
-            break;
-        }
-        expr = exprs.pop().expect("single parenthesized expr");
-    }
-
+    let expr = without_single_item_parentheses(expr);
     match *expr {
         Expr::Parenthesized(vals) => {
             if vals.len() != target_count {
@@ -171,6 +165,19 @@ pub(super) fn split_update_set_values(
             Ok(smallvec::smallvec![expr])
         }
     }
+}
+
+/// `expr`, the value of a SET item, without the parentheses around a single
+/// item. As in SQLite, `SET (a, b) = ((x, y))` assigns `x` and `y`, as
+/// `SET (a, b) = (x, y)` does.
+pub(super) fn without_single_item_parentheses(mut expr: Box<Expr>) -> Box<Expr> {
+    while let Expr::Parenthesized(exprs) = expr.as_mut() {
+        if exprs.len() != 1 {
+            break;
+        }
+        expr = exprs.pop().expect("single parenthesized expr");
+    }
+    expr
 }
 
 pub(super) fn translate_update_for_schema_change(
@@ -627,6 +634,18 @@ fn bind_update_clauses(
     target_table: JoinedTable,
 ) -> crate::Result<BoundUpdate> {
     let namespace = target_table.namespace;
+    // SQLite refuses the target in FROM after it resolved the names of the
+    // statement, so this error comes after the errors of the FROM clause.
+    let from_has_target = body.from.as_ref().is_some_and(|from| {
+        from_has_update_target(
+            resolver,
+            scope,
+            namespace,
+            body.tbl_name.name.as_str(),
+            body.tbl_name.alias.as_ref(),
+            from,
+        )
+    });
     let mut from_tables = TableReferences::new_empty();
     let mut where_clause = vec![];
     let mut vtab_predicates = vec![];
@@ -664,23 +683,7 @@ fn bind_update_clauses(
         check_update_from_column_ambiguity(from_tables.joined_tables(), connection.as_ref())?;
     }
 
-    // Reject fairly specific cases like UPDATE t SET x=5 FROM t. Only
-    // UPDATE ... FROM has FROM tables, so the names are made only for it.
-    let illegal_target_reference = !from_tables.joined_tables().is_empty() && {
-        let rules = resolver.schema().ident_rules();
-        let target_table_name = body.tbl_name.name.as_str();
-        let target_identifier = body
-            .tbl_name
-            .alias
-            .as_ref()
-            .map_or(target_table_name, |alias| alias.as_str());
-        from_tables.joined_tables().iter().any(|joined| {
-            joined.namespace == namespace
-                && crate::schema::ident::same(rules, joined.identifier.as_str(), target_identifier)
-                && crate::schema::ident::same(rules, joined.table.name(), target_table_name)
-        })
-    };
-    if illegal_target_reference {
+    if from_has_target {
         bail_parse_error!(
             "target object/alias may not appear in FROM clause: {}",
             body.tbl_name
@@ -800,6 +803,55 @@ fn bind_update_clauses(
         set_aggregates,
         returning,
     })
+}
+
+/// Whether `from`, the FROM clause of an UPDATE of the table or view
+/// `target_name` of `target_namespace` with the alias `target_alias`, has the
+/// target again, as SQLite's sameSrcAlias finds it: the same table or view,
+/// and the same alias or no alias on both. It looks in the joins in
+/// parentheses too. An object of another database, or a CTE with the name
+/// of the target, is another object.
+pub(super) fn from_has_update_target(
+    resolver: &Resolver,
+    scope: &BindScope,
+    target_namespace: NamespaceRef,
+    target_name: &str,
+    target_alias: Option<&ast::Name>,
+    from: &ast::FromClause,
+) -> bool {
+    let rules = resolver.schema().ident_rules();
+    std::iter::once(from.select.as_ref())
+        .chain(from.joins.iter().map(|join| join.table.as_ref()))
+        .any(|item| match item {
+            ast::SelectTable::Table(name, alias, _) => {
+                let same_alias = match (alias.as_ref().map(|alias| alias.name()), target_alias) {
+                    (None, None) => true,
+                    (Some(alias), Some(target_alias)) => {
+                        crate::schema::ident::same(rules, alias.as_str(), target_alias.as_str())
+                    }
+                    _ => false,
+                };
+                let is_cte = name.namespace.is_none()
+                    && scope
+                        .ctes
+                        .is_some_and(|ctes| ctes.defines(&rules.key(name.name.as_str())));
+                same_alias
+                    && !is_cte
+                    && crate::schema::ident::same(rules, name.name.as_str(), target_name)
+                    && resolver
+                        .resolve_queried_table(name)
+                        .is_ok_and(|namespace| namespace == target_namespace)
+            }
+            ast::SelectTable::Sub(from, _) => from_has_update_target(
+                resolver,
+                scope,
+                target_namespace,
+                target_name,
+                target_alias,
+                from,
+            ),
+            _ => false,
+        })
 }
 
 /// Applies the target table's row-level security policies: the UPDATE

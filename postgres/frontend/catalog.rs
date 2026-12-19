@@ -1373,6 +1373,18 @@ impl DialectChecks for PostgresDialect {
 
         Err(LimboError::dependent_objects(target, dependents))
     }
+
+    // FIXME(pg-views): PostgreSQL writes the table of a simple view itself
+    // (rewriteTargetView in rewriteHandler.c) and runs the INSTEAD OF trigger
+    // functions of a view. The frontend has neither, so it refuses the
+    // statement.
+    fn check_view_write(&self, statement: &str, view: &str) -> Result<()> {
+        Err(sqlstate_error(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            format!("{statement} on view \"{view}\" is not supported"),
+            None,
+        ))
+    }
 }
 
 /// Whether `index` is the only index of the parent table with which Turso can

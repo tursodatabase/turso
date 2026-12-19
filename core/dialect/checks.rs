@@ -180,4 +180,13 @@ pub trait DialectChecks {
         table: &BTreeTable,
         column_index: usize,
     ) -> Result<()>;
+
+    /// Refuses `statement`, an INSERT, UPDATE or DELETE, on the view `view`.
+    ///
+    /// SQLite runs such a statement as the INSTEAD OF triggers of the view,
+    /// and refuses it when the view has none. PostgreSQL also writes the
+    /// table of a simple view itself, and its INSTEAD OF triggers call
+    /// trigger functions. The PostgreSQL frontend can do neither, so it
+    /// refuses the statement with 0A000.
+    fn check_view_write(&self, statement: &str, view: &str) -> Result<()>;
 }

@@ -226,24 +226,25 @@ impl<'a> CatalogContext<'a> {
         Ok(())
     }
 
-    fn with_database_scope<T>(
+    /// Makes the trigger or view (`kind`) `object_name` of `namespace` the
+    /// object whose names the catalog resolves, and returns the previous
+    /// scope, which [Self::leave_database_scope] puts back.
+    pub(super) fn enter_database_scope(
         &self,
         namespace: NamespaceRef,
         kind: &'static str,
         object_name: String,
-        f: impl FnOnce() -> Result<T>,
-    ) -> Result<T> {
-        let previous = self
-            .database_scope
-            .borrow_mut()
-            .replace(DatabaseScopeContext {
-                namespace,
-                kind,
-                object_name,
-            });
-        let result = f();
+    ) -> Option<DatabaseScopeContext> {
+        self.database_scope.replace(Some(DatabaseScopeContext {
+            namespace,
+            kind,
+            object_name,
+        }))
+    }
+
+    /// Puts back the scope that [Self::enter_database_scope] returned.
+    pub(super) fn leave_database_scope(&self, previous: Option<DatabaseScopeContext>) {
         *self.database_scope.borrow_mut() = previous;
-        result
     }
 
     pub(super) fn with_view_scope<T>(
@@ -252,7 +253,10 @@ impl<'a> CatalogContext<'a> {
         view_name: String,
         f: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        self.with_database_scope(namespace, "view", view_name, f)
+        let previous = self.enter_database_scope(namespace, "view", view_name);
+        let result = f();
+        self.leave_database_scope(previous);
+        result
     }
 
     /// The view whose query is being planned, innermost first, or None
@@ -807,6 +811,14 @@ impl<'a> CatalogContext<'a> {
                 })
             })
             .or_else(|| self.search_order.first().copied())
+    }
+
+    /// The namespace of the table, view or materialized view that the
+    /// unqualified name `name` finds in the search order, as for a statement
+    /// outside any trigger or view: the temp schema first. The scope of an
+    /// enclosing trigger or view does not change it.
+    pub(super) fn find_unqualified_table(&self, name: &str) -> Option<NamespaceRef> {
+        self.find_unqualified_existing(name, Self::namespace_has_table_like_object)
     }
 
     /// The namespace of the table, view or materialized view named

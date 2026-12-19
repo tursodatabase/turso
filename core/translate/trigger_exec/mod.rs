@@ -720,21 +720,6 @@ enum FiringBody {
 
 /// Check if there are any triggers for a given event (regardless of time).
 /// This is used during plan preparation to determine if materialization is needed.
-fn has_relevant_triggers_type_only(
-    schema: &crate::schema::Schema,
-    namespace: NamespaceId,
-    event: TriggerEvent,
-    updated_column_names: Option<UpdatedColumns<'_>>,
-    table: &BTreeTable,
-) -> bool {
-    let mut triggers = schema.get_triggers_for_table(namespace, table.name.as_str());
-    triggers.any(|trigger| {
-        trigger_fires_on_event(table.name.rules(), trigger, &event, updated_column_names)
-    })
-}
-
-/// Check if there are any triggers for a given event (regardless of time).
-/// This is used during plan preparation to determine if materialization is needed.
 fn get_relevant_triggers_type_and_time<'a>(
     schema: &'a crate::schema::Schema,
     namespace: NamespaceId,
@@ -801,30 +786,28 @@ fn get_triggers_including_temp(
     // SQLite's SQLITE_DBCONFIG_ENABLE_TRIGGER=0 (trigger.c, triggersReallyExist).
     // Triggers that live in the TEMP schema (database_id == TEMP_DB_ID) always
     // fire; they are collected below, separately from this table's own schema.
-    let mut triggers: Vec<Arc<Trigger>> =
-        if database_id != crate::TEMP_DB_ID && !connection.triggers_enabled() {
-            Vec::new()
-        } else {
-            resolver.with_schema(database_id, |s| {
-                get_relevant_triggers_type_and_time(
-                    s,
-                    namespace.id,
-                    event.clone(),
-                    time,
-                    updated_column_names,
-                    table,
-                )
-                .filter(|trigger| {
-                    // In the temp schema, triggers may target a different database.
-                    // Only include triggers whose target matches this database.
-                    match trigger.target_database_id {
-                        Some(target_db) => target_db == database_id,
-                        None => true, // unqualified → targets this schema's own table
-                    }
-                })
-                .collect()
+    let mut triggers: Vec<Arc<Trigger>> = if database_id != crate::TEMP_DB_ID
+        && !connection.triggers_enabled()
+    {
+        Vec::new()
+    } else {
+        resolver.with_schema(database_id, |s| {
+            get_relevant_triggers_type_and_time(
+                s,
+                namespace.id,
+                event.clone(),
+                time,
+                updated_column_names,
+                table,
+            )
+            .filter(|trigger| {
+                // A trigger of the temp schema can be on the table of
+                // another database.
+                database_id != crate::TEMP_DB_ID || temp_trigger_is_on(resolver, trigger, namespace)
             })
-        };
+            .collect()
+        })
+    };
     if database_id != crate::TEMP_DB_ID && resolver.has_temp_database() {
         let temp_triggers: Vec<Arc<Trigger>> = resolver.with_schema(crate::TEMP_DB_ID, |s| {
             get_relevant_triggers_type_and_time(
@@ -835,16 +818,7 @@ fn get_triggers_including_temp(
                 updated_column_names,
                 table,
             )
-            .filter(|trigger| match trigger.target_database_id {
-                // Explicit qualifier: include if it matches this database.
-                Some(target_db) => target_db == database_id,
-                // Unqualified: the trigger targets the temp schema's table if one
-                // exists, otherwise it targets main/attached. Include it only when
-                // no temp table with that name shadows it.
-                None => s
-                    .get_table(NamespaceId::ROOT, &trigger.table_name)
-                    .is_none(),
-            })
+            .filter(|trigger| temp_trigger_is_on(resolver, trigger, namespace))
             .collect()
         });
         // TEMP triggers fire before the table's own triggers, and among
@@ -867,7 +841,8 @@ fn get_triggers_including_temp(
     triggers
 }
 
-/// Like [`has_relevant_triggers_type_only`], but also checks the temp schema.
+/// Whether a trigger for `event` that assigns `updated_column_names` is on
+/// `table` of `namespace`, a trigger of its database or a TEMP trigger.
 /// Gated on `connection.triggers_enabled()` the same way as
 /// [`get_triggers_including_temp`], so the two agree on whether a table has
 /// triggers that will actually fire.
@@ -879,47 +854,75 @@ pub(super) fn has_triggers_including_temp(
     table: &BTreeTable,
     connection: &crate::Connection,
 ) -> bool {
+    has_trigger_including_temp(
+        resolver,
+        namespace,
+        table.name.as_str(),
+        connection,
+        |trigger| trigger_fires_on_event(table.name.rules(), trigger, &event, updated_column_names),
+    )
+}
+
+/// Whether a trigger of any event and any time is on the table or view
+/// `table_name` of `namespace`, as SQLite's sqlite3TriggerList finds them:
+/// the triggers of its database when triggers are on, and the TEMP triggers
+/// on it.
+pub(super) fn has_any_trigger_including_temp(
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    table_name: &str,
+    connection: &crate::Connection,
+) -> bool {
+    has_trigger_including_temp(resolver, namespace, table_name, connection, |_| true)
+}
+
+/// Whether a trigger for which `fires` is true is on the table or view
+/// `table_name` of `namespace`: a trigger of its database when triggers are
+/// on, or a TEMP trigger on it.
+fn has_trigger_including_temp(
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    table_name: &str,
+    connection: &crate::Connection,
+    fires: impl Fn(&Trigger) -> bool,
+) -> bool {
     let database_id = namespace.database_id;
-    let found = if database_id != crate::TEMP_DB_ID && !connection.triggers_enabled() {
-        false
-    } else {
-        resolver.with_schema(database_id, |s| {
-            has_relevant_triggers_type_only(
-                s,
-                namespace.id,
-                event.clone(),
-                updated_column_names,
-                table,
-            )
-        })
-    };
-    if found {
-        return true;
-    }
-    if database_id != crate::TEMP_DB_ID && resolver.has_temp_database() {
-        // Check temp schema for triggers that target this database.
-        let has_temp = resolver.with_schema(crate::TEMP_DB_ID, |s| {
-            s.get_triggers_for_table(NamespaceId::ROOT, table.name.as_str())
-                .filter(|trigger| {
-                    trigger_fires_on_event(
-                        table.name.rules(),
-                        trigger,
-                        &event,
-                        updated_column_names,
-                    )
-                })
-                .any(|trigger| match trigger.target_database_id {
-                    Some(target_db) => target_db == database_id,
-                    None => s
-                        .get_table(NamespaceId::ROOT, &trigger.table_name)
-                        .is_none(),
+    let has_own_trigger = (database_id == crate::TEMP_DB_ID || connection.triggers_enabled())
+        && resolver.with_schema(database_id, |s| {
+            s.get_triggers_for_table(namespace.id, table_name)
+                .any(|trigger| {
+                    fires(trigger)
+                        && (database_id != crate::TEMP_DB_ID
+                            || temp_trigger_is_on(resolver, trigger, namespace))
                 })
         });
-        if has_temp {
-            return true;
-        }
+    has_own_trigger
+        || (database_id != crate::TEMP_DB_ID
+            && resolver.has_temp_database()
+            && resolver.with_schema(crate::TEMP_DB_ID, |s| {
+                s.get_triggers_for_table(NamespaceId::ROOT, table_name)
+                    .any(|trigger| {
+                        fires(trigger) && temp_trigger_is_on(resolver, trigger, namespace)
+                    })
+            }))
+}
+
+/// Whether the TEMP trigger `trigger` is on the table or view of `namespace`
+/// that has the table name of the trigger, as SQLite's sqlite3TriggerList
+/// finds it. A trigger whose ON clause names a database, or whose CREATE
+/// found the database of its table, is on the table of that database.
+/// Another trigger is on the table or view that its unqualified table name
+/// finds: the object of the temp schema if it has one, else the object of
+/// the first database in the search order that has the name.
+pub(super) fn temp_trigger_is_on(
+    resolver: &Resolver,
+    trigger: &Trigger,
+    namespace: NamespaceRef,
+) -> bool {
+    match trigger.target_database_id {
+        Some(target_db) => target_db == namespace.database_id,
+        None => resolver.catalog.find_unqualified_table(&trigger.table_name) == Some(namespace),
     }
-    false
 }
 
 /// Returns true when `trigger` fires for a statement of kind `event` that
@@ -992,7 +995,8 @@ fn fire_trigger(
             Some(when_clause) => Some(emit_trigger_when_clause(
                 program,
                 resolver,
-                statement.table,
+                statement,
+                &trigger.trigger,
                 row,
                 when_clause,
             )?),
@@ -1091,8 +1095,11 @@ fn rows_of_event(event: &TriggerEvent) -> impl Iterator<Item = TriggerRow> + '_ 
         .filter(move |row| row.exists_for(event))
 }
 
-/// Emits the WHEN clause of a trigger for [fire_trigger], and returns the
-/// register that holds its value.
+/// Emits the WHEN clause of `trigger` for [fire_trigger], and returns the
+/// register that holds its value. The clause finds its tables in the
+/// database of the trigger, as the body does (see TriggerBodyBuilder::new),
+/// and not as `statement` finds them: SQLite fixes the names of the clause to
+/// that database (sqlite3FixExpr in sqlite3FinishTrigger).
 ///
 /// This function is not inlined, so that the values of the WHEN clause are not
 /// in the stack frame of [fire_trigger], which is on the recursive path of nested
@@ -1101,11 +1108,39 @@ fn rows_of_event(event: &TriggerEvent) -> impl Iterator<Item = TriggerRow> + '_ 
 fn emit_trigger_when_clause(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
-    table: &BTreeTable,
+    statement: &FiringStatement<'_>,
+    trigger: &Trigger,
     rows: &FiringRow,
     when_clause: &ast::Expr,
 ) -> Result<usize> {
     crate::stack::trace_stack!("when_clause");
+    // A TEMP trigger is in the temp database, whatever the database of its
+    // table.
+    let trigger_namespace = if trigger.temporary {
+        NamespaceRef::root_of(crate::TEMP_DB_ID)
+    } else {
+        statement.namespace
+    };
+    // The clause finds its tables in the database of the trigger, as the
+    // body does (see Resolver::fork_for_trigger_body).
+    let previous =
+        resolver
+            .catalog
+            .enter_database_scope(trigger_namespace, "trigger", trigger.name.clone());
+    let when = emit_when_condition(program, resolver, statement.table, rows, when_clause);
+    resolver.catalog.leave_database_scope(previous);
+    when
+}
+
+/// Emits the WHEN clause of [emit_trigger_when_clause], with the names of the
+/// clause in the database of the trigger.
+fn emit_when_condition(
+    program: &mut ProgramBuilder,
+    resolver: &mut Resolver,
+    table: &BTreeTable,
+    rows: &FiringRow,
+    when_clause: &ast::Expr,
+) -> Result<usize> {
     let mut when_expr = when_clause.clone();
     // Rewrite NEW/OLD references in WHEN clause to use registers
     // NEW and OLD registers hold decoded values, so they say which
@@ -1317,9 +1352,11 @@ fn resolve_row_reference<'a>(
     if let Some(column) = table.get_column(col) {
         return Ok(Some((row, Some(column))));
     }
-    if ROWID_STRS
-        .iter()
-        .any(|s| crate::schema::ident::same(table.name.rules(), s, col))
+    // The row of a table without rowid, such as a view, has no rowid.
+    if table.has_rowid
+        && ROWID_STRS
+            .iter()
+            .any(|s| crate::schema::ident::same(table.name.rules(), s, col))
     {
         return Ok(Some((row, None)));
     }

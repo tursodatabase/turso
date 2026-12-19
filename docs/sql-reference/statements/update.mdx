@@ -95,7 +95,7 @@ WHERE inventory.product_id = order_items.product_id
   AND order_items.order_id = 1001;
 ```
 
-When the target table also appears in the `FROM` clause, it refers to a second instance of that table that can be used for self-joins.
+The `FROM` clause can name the target table again only as another instance of it, which can be used for self-joins. As in SQLite, the same table with the same alias, or with no alias on both sides, fails with `target object/alias may not appear in FROM clause`, also inside a join in parentheses. With an alias on one side only, or with another alias, the table is a second instance. A CTE with the name of the target table is another table.
 
 As in SQLite, an aggregate function in a `SET` expression of an `UPDATE ... FROM` aggregates over all the joined rows. This includes an aggregate in a subquery that names only columns of the target or of the `FROM` tables, such as `(SELECT max(u.v))`. The join then gives one row, so the statement updates at most one target row. Without `FROM`, such an aggregate is an error. The PostgreSQL frontend refuses an aggregate in `SET` also with `FROM`, as PostgreSQL does.
 
@@ -128,6 +128,31 @@ SET archived = 1
 WHERE id IN (SELECT id FROM logs ORDER BY created_at ASC LIMIT 1000);
 ```
 </Info>
+
+### UPDATE on a View
+
+A view has no rows of its own. An `UPDATE` on a view runs the `INSTEAD OF UPDATE` triggers of the view for each row of the view that the `WHERE` clause selects, in place of an update. The triggers can update the tables of the view. Without such a trigger, the statement fails with `cannot modify v because it is a view`. As in SQLite, a `RETURNING` clause counts as a trigger when the view has a trigger of another kind: the statement then fires no trigger, changes nothing, and returns its rows. An `INSTEAD OF UPDATE OF` trigger counts only when a `SET` clause names one of its columns.
+
+```sql
+CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT);
+CREATE VIEW names AS SELECT id, name FROM people;
+
+CREATE TRIGGER names_update INSTEAD OF UPDATE OF name ON names
+BEGIN
+    UPDATE people SET name = NEW.name WHERE id = OLD.id;
+END;
+
+UPDATE names SET name = upper(name) WHERE id = 1;
+```
+
+- The statement reads all rows that it updates before the first trigger runs.
+- `OLD` holds the columns of the view, and `NEW` holds them with the values of the `SET` clauses. `NEW` takes the affinities of the columns of the view. A view has no rowid.
+- Without `FROM`, the `SET` values of a row are computed after the triggers of the rows before it. With `FROM`, they are computed for all rows first, and a row of the view that joins several rows of the `FROM` clause runs the triggers once for each of them, as in SQLite.
+- The `SET` values can name the view by the alias of the statement. Without an alias, the `WHERE` clause of an `UPDATE` without `FROM` can name the view by its name. With an alias, the `WHERE` clause names a column only without a qualifier, as in SQLite: `UPDATE v AS x SET a = 1 WHERE x.a = 1` fails with `no such column: x.a`, and `... WHERE v.a = 1` fails with `no such column: v.a`.
+- In `UPDATE ... FROM`, the view keeps its name or its alias. So when a `FROM` item has the same name, a column such as `v.a` is ambiguous, as in SQLite.
+- The OR clause, such as `UPDATE OR REPLACE`, applies to the statements of the triggers.
+- `RETURNING` reads `NEW` after the triggers ran.
+- `changes()` is 0 after the statement. `PRAGMA count_changes` counts the rows for which the triggers ran.
 
 ## Examples
 
@@ -188,3 +213,4 @@ RETURNING name, value;
 - [DELETE](/docs/sql-reference/statements/delete) for removing rows
 - [INSERT ... ON CONFLICT](/docs/sql-reference/statements/upsert) for conditional insert-or-update operations
 - [SELECT](/docs/sql-reference/statements/select) for querying data
+- [CREATE TRIGGER](/docs/sql-reference/statements/create-trigger) for the INSTEAD OF triggers that make a view writable

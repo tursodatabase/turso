@@ -1,0 +1,729 @@
+@database :memory:
+@requires-file trigger "trigger tests require trigger support"
+
+# UPDATE on a view fires the INSTEAD OF UPDATE triggers of the view, as in
+# SQLite's sqlite3Update for a view.
+
+setup view_with_log {
+    CREATE TABLE t(a INTEGER, b TEXT);
+    INSERT INTO t VALUES(1, 'x'), (2, 'y');
+    CREATE TABLE f(k, v);
+    INSERT INTO f VALUES(1, 'f1'), (1, 'f1b'), (2, 'f2');
+    CREATE TABLE log(op, oa, ob, na, nb);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER v_upd INSTEAD OF UPDATE ON v BEGIN
+        INSERT INTO log VALUES('u', old.a, old.b, new.a, new.b);
+    END;
+}
+
+test update-view-without-trigger-fails {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS SELECT a FROM t;
+    UPDATE v SET a = 1;
+}
+expect error {
+    ^cannot modify v because it is a view$
+}
+
+@setup view_with_log
+test update-fires-trigger-with-old-and-new {
+    UPDATE v SET b = 'z' WHERE a = 2;
+    UPDATE v SET a = a + 10;
+    SELECT * FROM log;
+}
+expect {
+    u|2|y|2|z
+    u|1|x|11|x
+    u|2|y|12|y
+}
+
+# The last SET clause of a column gives its value, as in SQLite.
+@setup view_with_log
+test update-same-column-twice {
+    UPDATE v SET a = 10, a = 20 WHERE a = 1;
+    SELECT * FROM log;
+}
+expect {
+    u|1|x|20|x
+}
+
+@setup view_with_log
+test update-row-value {
+    UPDATE v SET (a, b) = (7, 'seven') WHERE a = 2;
+    UPDATE v SET (a, b) = (SELECT k, v FROM f WHERE k = 2) WHERE a = 1;
+    SELECT * FROM log;
+}
+expect {
+    u|2|y|7|seven
+    u|1|x|2|f2
+}
+
+@setup view_with_log
+test update-unknown-column {
+    UPDATE v SET nosuch = 1;
+}
+expect error {
+    ^no such column: nosuch$
+}
+
+# The SET clauses can name the rowid. The triggers cannot read it, but
+# SQLite checks that it is an integer.
+@setup view_with_log
+test update-rowid-of-view {
+    UPDATE v SET rowid = 5 WHERE a = 1;
+    SELECT * FROM log;
+}
+expect {
+    u|1|x|1|x
+}
+
+@setup view_with_log
+test update-rowid-of-view-not-integer {
+    UPDATE v SET rowid = 'abc';
+}
+expect error {
+    datatype mismatch
+}
+
+@setup view_with_log
+test update-set-reads-rowid-of-view {
+    UPDATE v SET a = rowid;
+}
+expect error {
+    ^no such column: rowid$
+}
+
+# The SET values name the view by its alias. With an alias, the WHERE
+# clause names a column only without a qualifier, as in SQLite: the SELECT of
+# the rows names the view without the alias, and then the WHERE clause is
+# resolved again against the target with the alias.
+@setup view_with_log
+test update-with-alias {
+    UPDATE v AS x SET a = x.a + 10 WHERE a = 1;
+    UPDATE v SET a = v.a + 100 WHERE v.a = 1;
+    UPDATE main.v SET a = main.v.a + 1000 WHERE a = 1;
+    SELECT * FROM log;
+}
+expect {
+    u|1|x|11|x
+    u|1|x|101|x
+    u|1|x|1001|x
+}
+
+@setup view_with_log
+test update-where-names-alias {
+    UPDATE v AS x SET a = x.a + 10 WHERE x.a = 1;
+}
+expect error {
+    ^no such column: x\.a$
+}
+
+@setup view_with_log
+test update-where-names-view-with-alias {
+    UPDATE v AS x SET a = 5 WHERE v.a = 1;
+}
+expect error {
+    ^no such column: v\.a$
+}
+
+@setup view_with_log
+test update-set-without-alias-name {
+    UPDATE v SET a = x.a + 10 WHERE a = 1;
+}
+expect error {
+    ^no such column: x\.a$
+}
+
+@setup view_with_log
+test update-aggregate-in-set {
+    UPDATE v SET b = max(b);
+}
+expect error {
+    misuse of aggregate function max\(\)
+}
+
+# NEW takes the affinities of the columns of the view, as SQLite's
+# sqlite3TableAffinity gives them.
+test update-new-takes-column-affinity {
+    CREATE TABLE t(i INTEGER, r REAL, s TEXT, n);
+    INSERT INTO t VALUES(1, 2, 'x', 3);
+    CREATE TABLE log(a, b, c, d);
+    CREATE VIEW v AS SELECT i, r, s, n FROM t;
+    CREATE TRIGGER v_upd INSTEAD OF UPDATE ON v BEGIN
+        INSERT INTO log VALUES(typeof(new.i), typeof(new.r), typeof(new.s), typeof(new.n));
+        INSERT INTO log VALUES(typeof(old.i), typeof(old.r), typeof(old.s), typeof(old.n));
+    END;
+    UPDATE v SET i = '5', r = '6', s = 7, n = '8';
+    SELECT * FROM log;
+}
+expect {
+    integer|real|text|text
+    integer|real|text|integer
+}
+
+# The rows of the view are read before the first trigger fires.
+test update-reads-all-rows-first {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1), (2);
+    CREATE TABLE log(x);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TRIGGER v_upd INSTEAD OF UPDATE ON v BEGIN
+        DELETE FROM t;
+        INSERT INTO log VALUES(old.a || '->' || new.a);
+    END;
+    UPDATE v SET a = a * 10;
+    SELECT * FROM log;
+}
+expect {
+    1->10
+    2->20
+}
+
+# Each row computes its SET values after the triggers of the rows before
+# it, so a correlated subquery sees what they wrote. A subquery that reads
+# no column of the view runs once.
+test update-set-values-per-row {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES(1, 0), (2, 0), (3, 0);
+    CREATE TABLE log(x);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER v_upd INSTEAD OF UPDATE ON v BEGIN
+        INSERT INTO log VALUES(new.a);
+        UPDATE t SET b = new.b WHERE a = old.a;
+    END;
+    UPDATE v SET b = (SELECT count(*) FROM log WHERE log.x <= v.a + 100);
+    SELECT * FROM t;
+    UPDATE v SET b = (SELECT count(*) FROM log);
+    SELECT * FROM t;
+    UPDATE v SET b = (SELECT b FROM t AS tt WHERE tt.a = v.a - 1) WHERE a > 1;
+    SELECT * FROM t;
+}
+expect {
+    1|0
+    2|1
+    3|2
+    1|3
+    2|3
+    3|3
+    1|3
+    2|3
+    3|3
+}
+
+setup view_with_update_of {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, c REAL);
+    INSERT INTO t VALUES(1, 'x', 1.5), (2, 'y', 2.5), (3, 'z', 3.5);
+    CREATE TABLE log(x);
+    CREATE VIEW v AS SELECT a, b, c FROM t;
+    CREATE TRIGGER v_ua INSTEAD OF UPDATE OF a ON v BEGIN
+        INSERT INTO log VALUES('ua ' || old.a || '->' || new.a);
+    END;
+    CREATE TRIGGER v_ub INSTEAD OF UPDATE OF b, c ON v WHEN new.b <> old.b BEGIN
+        INSERT INTO log VALUES('ub ' || old.b || '->' || new.b);
+    END;
+}
+
+# An UPDATE OF trigger fires only when a SET clause names one of its
+# columns.
+@setup view_with_update_of
+test update-of-column-list {
+    UPDATE v SET a = a + 10 WHERE a = 1;
+    UPDATE v SET b = b WHERE a = 2;
+    UPDATE v SET b = 'w' WHERE a = 2;
+    UPDATE v SET c = 1, b = 'q' WHERE a = 3;
+    SELECT * FROM log;
+}
+expect {
+    ua 1->11
+    ub y->w
+    ub z->q
+}
+
+# Without a trigger for the columns of the SET clauses, the view is not
+# writable.
+test update-of-other-column-fails {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER v_ua INSTEAD OF UPDATE OF a ON v BEGIN SELECT 1; END;
+    UPDATE v SET b = 1;
+}
+expect error {
+    ^cannot modify v because it is a view$
+}
+
+@setup view_with_log
+test update-from {
+    UPDATE v SET b = f.v FROM f WHERE f.k = v.a;
+    SELECT * FROM log;
+}
+expect {
+    u|1|x|1|f1
+    u|1|x|1|f1b
+    u|2|y|2|f2
+}
+
+@setup view_with_log
+test update-from-with-alias {
+    UPDATE v AS x SET b = f.v || '!' FROM f WHERE f.k = x.a;
+    SELECT * FROM log;
+}
+expect {
+    u|1|x|1|f1!
+    u|1|x|1|f1b!
+    u|2|y|2|f2!
+}
+
+# As for a table, a row value in two pairs of parentheses assigns its items.
+@setup view_with_log
+test update-from-row-value-in-two-pairs-of-parentheses {
+    UPDATE v SET (a, b) = ((f.k + 10, f.v)) FROM f WHERE f.k = v.a AND f.v <> 'f1b';
+    SELECT * FROM log;
+}
+expect {
+    u|1|x|11|f1
+    u|2|y|12|f2
+}
+
+# As for a table, a row value whose number of values is not the number of
+# columns fails.
+@setup view_with_log
+test update-from-row-value-with-other-number-of-values-fails {
+    UPDATE v SET (b) = (1, 2) FROM f WHERE f.k = v.a;
+}
+expect error {
+    ^1 columns assigned 2 values$
+}
+
+@setup view_with_log
+test update-from-one-value-for-two-columns-fails {
+    UPDATE v SET (a, b) = 5 FROM f WHERE f.k = v.a;
+}
+expect error {
+    ^2 columns assigned 1 values$
+}
+
+# As SET on a table, a subquery gives each column of a row value one of its
+# columns. The subquery can read the FROM clause.
+@setup view_with_log
+test update-from-row-value-subquery {
+    UPDATE v SET (a, b) = (SELECT f.k + 10, f.v || '!') FROM f WHERE f.k = v.a AND f.v <> 'f1b';
+    UPDATE v SET (b, a) = (SELECT v, k FROM f WHERE k = 2) FROM f WHERE f.v = 'f1b';
+    SELECT * FROM log;
+}
+expect {
+    u|1|x|11|f1!
+    u|2|y|12|f2!
+    u|1|x|2|f2
+    u|2|y|2|f2
+}
+
+# The columns of a row value come from the same row of the subquery.
+@setup view_with_log
+test update-from-row-value-subquery-gives-columns-of-one-row {
+    UPDATE v SET (a, b) = (SELECT r, r FROM (SELECT abs(random()) % 1000 + 1000 AS r)) FROM f WHERE f.v = 'f2';
+    SELECT count(*), sum(na = CAST(nb AS INTEGER)), typeof(na), typeof(nb) FROM log;
+}
+expect {
+    2|2|integer|text
+}
+
+# A subquery without rows gives NULL to each column of the row value. A later
+# SET item of a column replaces its value.
+@setup view_with_log
+test update-from-row-value-subquery-without-rows {
+    UPDATE v SET (a, b) = (SELECT k, v FROM f WHERE 0), b = 'z' FROM f WHERE f.v = 'f2';
+    SELECT * FROM log;
+}
+expect {
+    u|1|x||z
+    u|2|y||z
+}
+
+@setup view_with_log
+test update-from-row-value-subquery-with-other-number-of-columns-fails {
+    UPDATE v SET (a, b) = (SELECT 1, 2, 3) FROM f;
+}
+expect error {
+    ^2 columns assigned 3 values$
+}
+
+# The FROM clause can have a table with the name of the view as its alias.
+@setup view_with_log
+test update-from-alias-with-name-of-view {
+    UPDATE v SET a = 5 FROM f AS v WHERE k = 2;
+    SELECT * FROM log;
+}
+expect {
+    u|1|x|5|x
+    u|2|y|5|y
+}
+
+# As SQLite's updateFromSelect, the rows read the columns of the view by
+# their positions, so the view keeps its name when an item of FROM has it
+# too. A name that both have is then ambiguous.
+@setup view_with_log
+test update-from-subquery-with-name-of-view {
+    UPDATE v SET a = 7 FROM (SELECT * FROM f) AS v WHERE k = 2;
+    UPDATE v SET a = 8 FROM f AS v WHERE v.k = 1 AND v.v = 'f1';
+    SELECT * FROM log;
+}
+expect {
+    u|1|x|7|x
+    u|2|y|7|y
+    u|1|x|8|x
+    u|2|y|8|y
+}
+
+@setup view_with_log
+test update-from-view-under-its-name-as-alias-is-ambiguous {
+    UPDATE v SET b = 'y' FROM v AS v WHERE v.a = 1;
+}
+expect error {
+    ^ambiguous column name: v\.a$
+}
+
+@setup view_with_log
+test update-from-names-target {
+    UPDATE v SET a = 5 FROM v;
+}
+expect error {
+    ^target object/alias may not appear in FROM clause: v$
+}
+
+@setup view_with_log
+test update-from-names-target-alias {
+    UPDATE v AS x SET a = 5 FROM v AS x;
+}
+expect error {
+    ^target object/alias may not appear in FROM clause: x$
+}
+
+# As SQLite's sameSrcAlias, the FROM clause cannot have the target again
+# with the same alias, or both without an alias. A view of another database
+# with the name of the target, a CTE with this name, or the target with
+# another alias is allowed. A join in parentheses is searched too.
+@skip-if mvcc "attach is not supported for mvcc"
+test update-from-view-of-other-database-with-name-of-target {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 'x'), (2, 'y');
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TABLE aux.t(a, b);
+    INSERT INTO aux.t VALUES (1, 'p');
+    CREATE VIEW aux.v AS SELECT a, b FROM t;
+    CREATE TABLE log(x);
+    CREATE TRIGGER tu INSTEAD OF UPDATE ON main.v BEGIN
+        INSERT INTO log VALUES (old.a || ':' || new.b);
+    END;
+    UPDATE main.v SET b = 'A' FROM aux.v;
+    UPDATE main.v SET b = 'B' FROM aux.v AS w WHERE w.a = v.a;
+    SELECT * FROM log;
+}
+expect {
+    1:A
+    2:A
+    1:B
+}
+
+@setup view_with_log
+test update-from-cte-or-alias-with-name-of-target {
+    WITH v AS (SELECT 1 AS z) UPDATE main.v SET a = 5 FROM v WHERE z = 1 AND v.z = 1;
+    UPDATE v SET a = 6 FROM v AS v2 WHERE v2.a = v.a AND v.a = 2;
+    SELECT * FROM log;
+}
+expect {
+    u|1|x|5|x
+    u|2|y|5|y
+    u|2|y|6|y
+}
+
+@setup view_with_log
+test update-from-names-target-in-join-in-parentheses {
+    UPDATE v SET a = 5 FROM (f JOIN v ON 1);
+}
+expect error {
+    ^target object/alias may not appear in FROM clause: v$
+}
+
+# The target view and the view of aux have the same name v, so v.a is
+# ambiguous.
+@skip-if mvcc "attach is not supported for mvcc"
+test update-from-other-view-with-name-of-target-is-ambiguous {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 'x'), (2, 'y');
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TABLE aux.t(a, b);
+    INSERT INTO aux.t VALUES (1, 'p'), (3, 'q');
+    CREATE VIEW aux.v AS SELECT a, b FROM t;
+    CREATE TABLE log(x);
+    CREATE TRIGGER tu INSTEAD OF UPDATE ON main.v BEGIN
+        INSERT INTO log VALUES (old.a || ':' || new.b);
+    END;
+    UPDATE main.v SET b = 'A' FROM aux.v WHERE v.a = 1;
+}
+expect error {
+    ^ambiguous column name: v\.a$
+}
+
+# The SET values of UPDATE ... FROM are computed for all rows before the
+# first trigger fires.
+test update-from-computes-values-first {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1), (2);
+    CREATE TABLE log(x);
+    CREATE TABLE one(o);
+    INSERT INTO one VALUES(1);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TRIGGER v_upd INSTEAD OF UPDATE ON v BEGIN
+        INSERT INTO log VALUES(new.a);
+    END;
+    UPDATE v SET a = (SELECT count(*) FROM log) + o FROM one;
+    SELECT * FROM log;
+}
+expect {
+    1
+    1
+}
+
+# A row of the view that joins several rows of the FROM clause fires the
+# triggers for each of them, as in SQLite.
+@setup view_with_log
+test update-from-returning {
+    UPDATE v SET a = k + 1 FROM f WHERE b = 'y' RETURNING a, b;
+}
+expect {
+    2|y
+    2|y
+    3|y
+}
+
+@setup view_with_log
+test update-from-returning-names-from-table {
+    UPDATE v SET a = k FROM f WHERE b = 'y' RETURNING a, b, k;
+}
+expect error {
+    ^no such column: k$
+}
+
+# RETURNING reads NEW after the triggers ran.
+@setup view_with_log
+test update-returning {
+    UPDATE v SET b = a + 1 RETURNING a, b, (SELECT count(*) FROM log);
+}
+expect {
+    1|2|1
+    2|3|1
+}
+
+test update-returning-reads-columns-that-keep-their-value {
+    CREATE TABLE t(a, b, c);
+    INSERT INTO t VALUES(1, 'x', 'c1');
+    CREATE TABLE log(x);
+    CREATE VIEW v AS SELECT a, b, c FROM t;
+    CREATE TRIGGER v_upd INSTEAD OF UPDATE ON v BEGIN
+        INSERT INTO log VALUES(old.a);
+    END;
+    UPDATE v SET a = 5 RETURNING *;
+}
+expect {
+    5|x|c1
+}
+
+test new-rowid-of-view-in-update-trigger {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1);
+    CREATE TABLE log(x);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TRIGGER v_upd INSTEAD OF UPDATE ON v BEGIN
+        INSERT INTO log VALUES(new.rowid);
+    END;
+    UPDATE v SET a = 2 RETURNING rowid;
+}
+expect error {
+    ^no such column: new\.rowid$
+}
+
+@setup view_with_log
+test update-view-changes {
+    UPDATE v SET b = 'q';
+    SELECT changes(), total_changes();
+}
+expect {
+    0|7
+}
+
+test update-view-count-changes-and-raise-ignore {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1), (2), (3);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TRIGGER v_upd INSTEAD OF UPDATE ON v BEGIN SELECT 1; END;
+    CREATE TRIGGER v_ignore INSTEAD OF UPDATE ON v WHEN new.a = 20 BEGIN
+        SELECT RAISE(IGNORE);
+    END;
+    PRAGMA count_changes = 1;
+    UPDATE v SET a = a * 10;
+}
+expect {
+    2
+}
+
+test update-raise-abort {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1), (2);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TRIGGER v_upd INSTEAD OF UPDATE ON v WHEN new.a = 2 BEGIN
+        SELECT RAISE(ABORT, 'no 2');
+    END;
+    UPDATE v SET a = a;
+}
+expect error {
+    ^no 2$
+}
+
+# The OR clause of the statement applies to the statements of the triggers.
+test update-or-replace-applies-to-trigger {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES(1, 'x'), (2, 'y');
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER v_upd INSTEAD OF UPDATE ON v BEGIN
+        UPDATE t SET a = new.a, b = new.b WHERE a = old.a;
+    END;
+    UPDATE OR REPLACE v SET a = 1 WHERE a = 2;
+    SELECT * FROM t;
+}
+expect {
+    1|y
+}
+
+test update-trigger-updates-other-view {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES(1, 'x');
+    CREATE VIEW v1 AS SELECT a, b FROM t;
+    CREATE VIEW v2 AS SELECT a AS p, b AS q FROM t;
+    CREATE TRIGGER v2_upd INSTEAD OF UPDATE ON v2 BEGIN
+        UPDATE v1 SET b = new.q WHERE a = old.p;
+    END;
+    CREATE TRIGGER v1_upd INSTEAD OF UPDATE ON v1 BEGIN
+        UPDATE t SET b = new.b || '!' WHERE a = old.a;
+    END;
+    UPDATE v2 SET q = 'y';
+    SELECT * FROM t;
+}
+expect {
+    1|y!
+}
+
+@setup view_with_log
+test update-view-with-cte {
+    WITH c(k) AS (SELECT 2) UPDATE v SET b = 'w' WHERE a IN (SELECT k FROM c);
+    SELECT * FROM log;
+}
+expect {
+    u|2|y|2|w
+}
+
+@setup view_with_log
+test update-indexed-by-on-view {
+    CREATE INDEX ti ON t(a);
+    UPDATE v INDEXED BY ti SET a = 1;
+}
+expect error {
+    ^no such index: ti$
+}
+
+# SQLite runs RETURNING as a trigger of the statement (sqlite3IsReadOnly).
+# So a view with a trigger for another event, or with an UPDATE OF trigger
+# for other columns, takes UPDATE ... RETURNING: no trigger fires, nothing
+# changes, and the statement returns the rows. Without an INSTEAD OF
+# trigger, SQLite gives NEW no affinity.
+test update-returning-view-with-trigger-for-other-event {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 'x'), (2, 'y');
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER ti INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+    CREATE TRIGGER tuo INSTEAD OF UPDATE OF b ON v BEGIN SELECT 1; END;
+    UPDATE v SET a = '7' RETURNING a, typeof(a), b;
+    SELECT * FROM t;
+    SELECT changes();
+}
+expect {
+    7|text|x
+    7|text|y
+    1|x
+    2|y
+    0
+}
+
+# Without a trigger that fires, a RETURNING expression of REAL affinity
+# gives a floating point value, as in SQLite's codeReturningTrigger, but
+# the value of the column keeps its type.
+test update-returning-real-column-of-view-with-trigger-for-other-event {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, x REAL, z INTEGER);
+    INSERT INTO t VALUES (1, 2.5, 7);
+    CREATE VIEW v AS SELECT id, x, z FROM t;
+    CREATE TRIGGER ti INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
+    UPDATE v SET x = 4, z = '6' RETURNING x, typeof(x), x + 0, z, typeof(z);
+}
+expect {
+    4.0|integer|4|6|text
+}
+# JS Number omits .0 for whole numbers
+expect @js {
+    4|integer|4|6|text
+}
+
+# With a trigger that fires, NEW takes the affinities of the view.
+test update-returning-view-with-trigger-applies-affinity {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 'x');
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tu INSTEAD OF UPDATE ON v BEGIN SELECT 1; END;
+    UPDATE v SET a = '7' RETURNING a, typeof(a);
+}
+expect {
+    7|integer
+}
+
+# SQLite compiles RETURNING as a TEMP trigger on the view, which the
+# statements of the trigger bodies see too (sqlite3TriggerList). So a
+# statement of a body can write the view for the event of the statement,
+# also when no trigger of the view fires for it. Without RETURNING, the
+# statement of the body fails.
+setup view_written_by_its_trigger_body {
+    CREATE TEMP TABLE t(p INTEGER PRIMARY KEY, r, n);
+    CREATE TEMP VIEW v(n, r) AS SELECT p, r FROM t;
+    CREATE TEMP TRIGGER tr INSTEAD OF UPDATE OF r ON v BEGIN
+        UPDATE v SET n = new.n + 1 WHERE r IS old.r;
+    END;
+}
+
+@setup view_written_by_its_trigger_body
+test update-returning-view-written-by-its-trigger-body {
+    UPDATE v SET r = 1 RETURNING *;
+    INSERT INTO t VALUES (1, 0, 0);
+    UPDATE v SET r = 1 RETURNING *;
+    SELECT * FROM t;
+}
+expect {
+    1|1
+    1|0|0
+}
+
+@setup view_written_by_its_trigger_body
+test update-view-written-by-its-trigger-body-fails-without-returning {
+    UPDATE v SET r = 1;
+}
+expect error {
+    ^cannot modify v because it is a view$
+}
+
+test update-view-with-update-of-other-column-fails {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TRIGGER tuo INSTEAD OF UPDATE OF b ON v BEGIN SELECT 1; END;
+    UPDATE v SET a = '8';
+}
+expect error {
+    ^cannot modify v because it is a view$
+}

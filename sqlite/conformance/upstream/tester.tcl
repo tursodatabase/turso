@@ -437,7 +437,9 @@ proc clang_sanitize_address {} {
 # entry is 1 even where Turso lacks the feature, so the file runs and its
 # tests fail on their own assertions instead of the file skipping itself.
 # The 0 entries are modules (fts, rtree, utf16 encoding, sessions) where
-# every test in the file would stop the file at its first statement.
+# every test in the file would stop the file at its first statement, and
+# allow_rowid_in_view, which the default build of SQLite does not have: a
+# view of Turso has no rowid either.
 array set sqlite_options {
   altertable 1 analyze 1 api_armor 1 atomicwrite 1 attach 1 auth 1
   autoinc 1 autoindex 1 autoreset 1 autovacuum 1 between_opt 1 bloblit 1
@@ -460,6 +462,7 @@ array set sqlite_options {
   view 1 vtab 1 wal 1 windowfunc 1 with 1 worker_threads 1 wsd 1
   casesensitivelike 0 default_autovacuum 0 default_ckptfullfsync 0
   default_memstatus 0 secure_delete 1 windowfunc 1
+  allow_rowid_in_view 0
 }
 if {![info exists ::SQLITE_DEFAULT_SYNCHRONOUS]} { set ::SQLITE_DEFAULT_SYNCHRONOUS 2 }
 if {![info exists ::SQLITE_DEFAULT_WAL_SYNCHRONOUS]} { set ::SQLITE_DEFAULT_WAL_SYNCHRONOUS 2 }
