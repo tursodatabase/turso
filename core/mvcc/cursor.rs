@@ -2004,10 +2004,9 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> Drop for MvccLazyCur
         self.end_new_rowid();
         // A statement that fails between CursorLock and CursorUnlock drops
         // the cursor while it is pinned. Its pin must not stay in the
-        // transaction.
-        if self.pinned {
-            self.set_pinned(false);
-        }
+        // transaction. For a cursor that is not pinned, set_pinned does
+        // nothing.
+        self.set_pinned(false);
     }
 }
 

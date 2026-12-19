@@ -1282,14 +1282,22 @@ pub(in crate::translate) fn emit_replace_delete(
     // The end of the delete. A BEFORE trigger can delete the row, and a
     // trigger can raise IGNORE: then the code continues here.
     let delete_done = program.allocate_label();
+    // SQLite fires these triggers with the REPLACE conflict resolution
+    // (sqlite3GenerateConstraintChecks in insert.c), so the statements of
+    // their bodies take it.
+    let firing = FiringStatement {
+        table,
+        namespace,
+        event: FiringEvent::Delete,
+        conflict_override: Some(ResolveType::Replace),
+    };
     let triggers = if replace_fires_delete_triggers(program, resolver, namespace, table, connection)
     {
         Some(emit_replace_delete_before_triggers(
             program,
             resolver,
-            table,
+            &firing,
             table_cursor_id,
-            namespace,
             conflicting_rowid_reg,
             delete_done,
         )?)
@@ -1387,7 +1395,6 @@ pub(in crate::translate) fn emit_replace_delete(
         namespace.database_id,
     )?;
     if let Some(old_row) = triggers {
-        let firing = replace_delete_firing_statement(table, namespace);
         let after_triggers = resolver.triggers().of(&firing, TriggerTime::After)?;
         let row = FiringRow::new(None, Some(old_row), delete_done);
         fire_triggers(program, resolver, &firing, &after_triggers, &row)?;
@@ -1439,19 +1446,19 @@ pub(in crate::translate) fn delete_fires_triggers(
 }
 
 /// Emits the start of a delete of [emit_replace_delete] that fires the DELETE
-/// triggers of `table`: the OLD row from the table cursor, the BEFORE
+/// triggers of `firing`: the OLD row from the table cursor, the BEFORE
 /// triggers, and a new seek of the row, which a BEFORE trigger can delete or
 /// move. Jumps to `delete_done` if the row is gone. Returns the registers of
 /// the OLD row: one for each column, then the rowid.
 fn emit_replace_delete_before_triggers(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
-    table: &Arc<BTreeTable>,
+    firing: &FiringStatement<'_>,
     table_cursor_id: usize,
-    namespace: NamespaceRef,
     conflicting_rowid_reg: usize,
     delete_done: BranchOffset,
 ) -> Result<Vec<usize>> {
+    let table = firing.table;
     let columns_len = table.columns().len();
     let columns_start_reg = program.alloc_registers(columns_len);
     let column_regs: Vec<usize> = (columns_start_reg..columns_start_reg + columns_len).collect();
@@ -1460,11 +1467,10 @@ fn emit_replace_delete_before_triggers(
         .into_iter()
         .chain(std::iter::once(conflicting_rowid_reg))
         .collect();
-    let firing = replace_delete_firing_statement(table, namespace);
-    let before_triggers = resolver.triggers().of(&firing, TriggerTime::Before)?;
+    let before_triggers = resolver.triggers().of(firing, TriggerTime::Before)?;
     if !before_triggers.is_empty() {
         let row = FiringRow::new(None, Some(old_row.clone()), delete_done);
-        fire_triggers(program, resolver, &firing, &before_triggers, &row)?;
+        fire_triggers(program, resolver, firing, &before_triggers, &row)?;
         program.emit_insn(Insn::NotExists {
             cursor: table_cursor_id,
             rowid_reg: conflicting_rowid_reg,
@@ -1472,20 +1478,4 @@ fn emit_replace_delete_before_triggers(
         });
     }
     Ok(old_row)
-}
-
-/// The delete of a row that REPLACE runs, as the statement that fires the
-/// triggers of `table`, which is in `namespace`. SQLite fires these triggers
-/// with the REPLACE conflict resolution (sqlite3GenerateConstraintChecks in
-/// insert.c), so the statements of their bodies take it.
-fn replace_delete_firing_statement(
-    table: &Arc<BTreeTable>,
-    namespace: NamespaceRef,
-) -> FiringStatement<'_> {
-    FiringStatement {
-        table,
-        namespace,
-        event: FiringEvent::Delete,
-        conflict_override: Some(ResolveType::Replace),
-    }
 }

@@ -132,19 +132,10 @@ impl Subprogram {
 pub struct PendingTriggerBody {
     /// The program of the body. The reference is weak so the finished program
     /// does not own itself.
-    program: Weak<PreparedProgram>,
+    pub(crate) program: Weak<PreparedProgram>,
     /// For each parameter of the body, the position of its register in the
     /// registers that such a call gives.
-    row_positions: Box<[usize]>,
-}
-
-impl PendingTriggerBody {
-    pub(crate) fn new(program: Weak<PreparedProgram>, row_positions: Box<[usize]>) -> Self {
-        Self {
-            program,
-            row_positions,
-        }
-    }
+    pub(crate) row_positions: Box<[usize]>,
 }
 
 /// Flags provided to comparison instructions (e.g. Eq, Ne) which determine behavior related to NULL values.

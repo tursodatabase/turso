@@ -525,7 +525,10 @@ impl TriggerBodies {
             let program = Arc::downgrade(body.subprogram().program());
             being_compiled
                 .program
-                .set(PendingTriggerBody::new(program, row_positions))
+                .set(PendingTriggerBody {
+                    program,
+                    row_positions,
+                })
                 .expect("the program of a body is set when its compilation ends");
         }
         // A body that the statement compiled while it compiled this body can
