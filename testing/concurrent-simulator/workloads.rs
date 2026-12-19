@@ -1112,6 +1112,98 @@ impl Workload for ScanSimCompareWorkload {
     }
 }
 
+pub(crate) const REPLACE_SIM_TABLE: &str = "replace_sim";
+pub(crate) const REPLACE_SIM_KEY_INDEX: &str = "replace_sim_k";
+pub(crate) const REPLACE_SIM_VALUE_INDEX: &str = "replace_sim_v";
+const REPLACE_SIM_LOG: &str = "replace_sim_log";
+
+/// A small range of IDs and keys makes REPLACE delete the rows that other connections write.
+const REPLACE_SIM_MAX_ID: i64 = 32;
+const REPLACE_SIM_MAX_KEY: i64 = 32;
+
+/// `REPLACE_SIM_TABLE` has a UNIQUE index on `k`. An UPDATE OR REPLACE that gives a row
+/// the key of another row deletes that other row. With PRAGMA recursive_triggers ON,
+/// the delete fires the DELETE triggers of the table while the cursor of the UPDATE is
+/// pinned, as SQLite's OP_CursorLock pins it. The triggers write another table, so the
+/// pin does not make them fail, and their writes can yield while the cursor is pinned.
+pub fn replace_sim_schema() -> Vec<(String, String)> {
+    let table = REPLACE_SIM_TABLE;
+    let log = REPLACE_SIM_LOG;
+    vec![
+        (
+            table.to_string(),
+            format!(
+                "CREATE TABLE IF NOT EXISTS {table} (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER)"
+            ),
+        ),
+        (
+            REPLACE_SIM_KEY_INDEX.to_string(),
+            format!("CREATE UNIQUE INDEX IF NOT EXISTS {REPLACE_SIM_KEY_INDEX} ON {table}(k)"),
+        ),
+        (
+            REPLACE_SIM_VALUE_INDEX.to_string(),
+            format!("CREATE INDEX IF NOT EXISTS {REPLACE_SIM_VALUE_INDEX} ON {table}(v)"),
+        ),
+        (
+            log.to_string(),
+            format!("CREATE TABLE IF NOT EXISTS {log} (id INTEGER, k INTEGER, phase TEXT)"),
+        ),
+        (
+            format!("{table}_before_delete"),
+            format!(
+                "CREATE TRIGGER IF NOT EXISTS {table}_before_delete BEFORE DELETE ON {table} \
+                 BEGIN INSERT INTO {log} VALUES (old.id, old.k, 'before'); END"
+            ),
+        ),
+        (
+            format!("{table}_after_delete"),
+            format!(
+                "CREATE TRIGGER IF NOT EXISTS {table}_after_delete AFTER DELETE ON {table} \
+                 BEGIN \
+                     INSERT INTO {log} VALUES (old.id, old.k, 'after'); \
+                     DELETE FROM {log} WHERE rowid <= (SELECT max(rowid) FROM {log}) - 64; \
+                 END"
+            ),
+        ),
+    ]
+}
+
+/// Write `REPLACE_SIM_TABLE` with REPLACE and DELETE, and turn on PRAGMA
+/// recursive_triggers, so that REPLACE fires the DELETE triggers of the table (see
+/// [replace_sim_schema]). Each connection keeps the pragma, so a few statements turn it
+/// on for all the connections. `k` and `v` are never NULL or negative.
+pub struct ReplaceSimWriteWorkload;
+
+impl Workload for ReplaceSimWriteWorkload {
+    fn generate(&self, _ctx: &WorkloadContext, rng: &mut ChaCha8Rng) -> Option<Operation> {
+        let table = REPLACE_SIM_TABLE;
+        let id = rng.random_range(0..REPLACE_SIM_MAX_ID);
+        let k = rng.random_range(0..REPLACE_SIM_MAX_KEY);
+        let v = rng.random_range(0..1000);
+        let sql = match rng.random_range(0..10) {
+            0 => "PRAGMA recursive_triggers = ON".to_string(),
+            1..=5 => format!("UPDATE OR REPLACE {table} SET k = {k}, v = {v} WHERE id = {id}"),
+            6..=8 => format!("INSERT OR REPLACE INTO {table} VALUES ({id}, {k}, {v})"),
+            _ => format!("DELETE FROM {table} WHERE id = {id}"),
+        };
+        Some(Operation::Execute { sql })
+    }
+}
+
+/// Compare the rows of `REPLACE_SIM_TABLE` that a table scan and its two indexes return,
+/// with [`Operation::CompareReplaceSim`].
+pub struct ReplaceSimCompareWorkload;
+
+impl Workload for ReplaceSimCompareWorkload {
+    fn generate(&self, _ctx: &WorkloadContext, _rng: &mut ChaCha8Rng) -> Option<Operation> {
+        Some(Operation::CompareReplaceSim)
+    }
+
+    fn checks_results(&self) -> bool {
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

@@ -169,6 +169,10 @@ pub enum Operation {
     /// A write to `scan_sim` with `RETURNING id`. A statement writes a row at most once,
     /// so an ID must not come back twice.
     WriteScanSim { sql: String },
+    /// Read the rows of `replace_sim` with a table scan and with a scan of each of its two
+    /// indexes, in one statement. All the reads see the same database view, so each
+    /// returns the same summary of the rows.
+    CompareReplaceSim,
 }
 pub type OpResult = Result<Vec<Vec<Value>>, LimboError>;
 /// Context passed to Operation::start_op and Operation::finish_op.
@@ -370,6 +374,20 @@ impl Operation {
                 )
             }
             Operation::WriteScanSim { sql } => sql.clone(),
+            Operation::CompareReplaceSim => {
+                let table = crate::workloads::REPLACE_SIM_TABLE;
+                let key_index = crate::workloads::REPLACE_SIM_KEY_INDEX;
+                let value_index = crate::workloads::REPLACE_SIM_VALUE_INDEX;
+                let rows = "count(*)||':'||total(id)||':'||total(k)||':'||total(v)";
+                // The workload never writes a NULL or negative k or v, so the conditions
+                // keep all the rows, and they let INDEXED BY scan the index.
+                format!(
+                    "SELECT \
+                       (SELECT {rows} FROM {table} NOT INDEXED), \
+                       (SELECT {rows} FROM {table} INDEXED BY {key_index} WHERE k >= 0), \
+                       (SELECT {rows} FROM {table} INDEXED BY {value_index} WHERE v >= 0)"
+                )
+            }
         }
     }
 
@@ -505,7 +523,7 @@ impl Operation {
             Operation::CompareFtsResults { .. } => {
                 stats.fts_checks += 1;
             }
-            Operation::CompareScans { .. } => {
+            Operation::CompareScans { .. } | Operation::CompareReplaceSim => {
                 stats.scan_checks += 1;
             }
             _ => {}
