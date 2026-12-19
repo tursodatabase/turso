@@ -890,12 +890,14 @@ impl Dialect for PostgresDialect {
         namespace: NamespaceId,
         table: &str,
     ) -> Vec<Arc<turso_core::schema::Trigger>> {
-        // FIXME(pg-triggers): tursopg keeps its triggers in sqlite_schema.
-        // PostgreSQL keeps them in the catalog pg_trigger. When tursopg
-        // stores pg_trigger, a read of its rows replaces this.
-        schema
-            .get_triggers_for_table(namespace, table)
-            .cloned()
+        // The triggers of pg_trigger, and the triggers of sqlite_schema that
+        // execute test_assign, which a test build creates.
+        let class = crate::classes::class_catalog(schema)
+            .and_then(|classes| classes.get_by_name(namespace, table));
+        class
+            .into_iter()
+            .flat_map(|class| class.reltriggers.iter().cloned())
+            .chain(schema.get_triggers_for_table(namespace, table).cloned())
             .collect()
     }
 
@@ -1646,7 +1648,7 @@ fn namespaces_sorted(schema: &Schema) -> Vec<NamespaceId> {
 }
 
 /// The PostgreSQL schema name of `namespace`.
-fn schema_name_of(schema: &Schema, namespace: NamespaceId) -> &str {
+pub(crate) fn schema_name_of(schema: &Schema, namespace: NamespaceId) -> &str {
     schema.namespace_name(namespace).unwrap_or("")
 }
 

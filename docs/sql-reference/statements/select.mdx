@@ -686,14 +686,14 @@ The catalog currently returns no rows. Select `tableoid` explicitly; it is
 not included in `SELECT *`. The catalog has the columns of PostgreSQL 18, and
 `pg_attribute` lists them.
 
-`pg_catalog.pg_trigger` has the columns of PostgreSQL 18, such as `tgparentid`
-for parent-trigger lookup during `pg_dump` discovery. It also exposes the hidden system column `tableoid`, which
-must be selected explicitly and is not included in `SELECT *`. This catalog
-currently returns no rows.
+`pg_catalog.pg_trigger` has a row for each trigger of `CREATE TRIGGER`, with
+the columns of PostgreSQL 18, such as `tgparentid` for parent-trigger lookup
+during `pg_dump` discovery. It also exposes the hidden system column
+`tableoid`, which must be selected explicitly and is not included in
+`SELECT *`.
 
-`pg_get_triggerdef(oid)` and `pg_get_triggerdef(oid, pretty)` return NULL for
-missing trigger OIDs and NULL arguments. PostgreSQL triggers are not currently
-supported, so no trigger definitions are available.
+`pg_get_triggerdef(oid)` and `pg_get_triggerdef(oid, pretty)` return NULL,
+also for a trigger of `CREATE TRIGGER`.
 
 `pg_partition_ancestors(regclass)` works in the `FROM` clause and returns no
 rows, because partitioned tables are not supported. It also works as a whole

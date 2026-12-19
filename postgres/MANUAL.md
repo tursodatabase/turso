@@ -395,8 +395,8 @@ off, PostgreSQL does not compile the body and accepts the function. tursopg
 needs the compiled body, so it compiles the body also then.
 
 The body can only return `NEW`, `OLD` or `NULL`. tursopg cannot run a
-trigger function yet: `CREATE TRIGGER ... EXECUTE FUNCTION` is not
-supported. PostgreSQL refuses a call of a trigger function in SQL with
+trigger function yet: a statement that fires a trigger fails with `0A000`
+(see `CREATE TRIGGER`). PostgreSQL refuses a call of a trigger function in SQL with
 `0A000` when the call runs, and refuses many uses of its result before that.
 tursopg refuses each call with `0A000` when it prepares the statement, also
 a call that does not run.
@@ -441,8 +441,58 @@ Drop the object that calls the function first. The body of another function
 that calls the function does not keep it: as in PostgreSQL, the function is
 dropped, and a call of the other function then fails.
 
+A trigger that executes the function also makes `DROP FUNCTION` fail with
+`2BP01`. With `CASCADE`, the trigger is dropped with the function, as in
+PostgreSQL, but without a NOTICE.
+
 `DROP SCHEMA` needs `CASCADE` for a schema that has functions. It fails with
-`0A000` while an object of another schema calls one of them.
+`0A000` while an object of another schema calls one of them. A trigger of a
+table in another schema that executes one of them is dropped.
+
+### `CREATE TRIGGER` — define a trigger
+
+```sql
+CREATE TRIGGER name BEFORE { INSERT | UPDATE | DELETE }
+    ON table_name FOR EACH ROW
+    EXECUTE { FUNCTION | PROCEDURE } function_name ( [ argument [, ...] ] )
+```
+
+Defines a trigger that executes a trigger function, which `CREATE FUNCTION
+... LANGUAGE plpgsql` defines, for each row that the event changes. The
+arguments are strings, numbers or names, which the function gets as text.
+The trigger is listed in `pg_trigger`. It depends on its function and on its
+table in `pg_depend`. A trigger name is unique for each table.
+
+tursopg cannot run a trigger function yet. A statement that fires the
+trigger fails with `0A000` when it is prepared, also when it changes no row.
+`TRUNCATE` of a table with a `DELETE` trigger fails too, where PostgreSQL
+does not fire the trigger.
+
+The errors are those of PostgreSQL: `42P01` for a table that does not exist,
+`42809` for a view, a sequence, an index or a materialized view, `42883` for
+a function without parameters that does not exist, `42P17` for a function
+that does not return `trigger`, and `42710` for a name that a trigger of the
+table has. Only a role with the `TRIGGER` privilege on the table creates a
+trigger on it. These are errors with SQLSTATE `0A000`:
+
+- `AFTER`, `INSTEAD OF`, `FOR EACH STATEMENT` (the default without `FOR
+  EACH`), `TRUNCATE`, more than one event, `UPDATE OF`, `WHEN`,
+  `REFERENCING`, `CONSTRAINT TRIGGER` and `OR REPLACE`.
+- A trigger on a temporary table.
+- A built-in trigger function of PostgreSQL, such as
+  `suppress_redundant_updates_trigger()`.
+
+### `DROP TRIGGER` — remove a trigger
+
+```sql
+DROP TRIGGER [ IF EXISTS ] name ON table_name [ CASCADE | RESTRICT ]
+```
+
+Removes a trigger of `CREATE TRIGGER`. No object depends on a trigger, so
+`CASCADE` and `RESTRICT` do the same. Only an owner of the table drops its
+triggers. With `IF EXISTS`, a trigger or a table that does not exist is
+skipped without the NOTICE of PostgreSQL. `DROP TABLE` drops the triggers of
+the table.
 
 ### `CREATE ROLE` — create a role
 
@@ -673,9 +723,9 @@ UPDATE` also needs `UPDATE`. A subquery in these places needs `SELECT` only
 when it reads a column of the table that is written, as in PostgreSQL.
 Foreign-key checks and
 actions need no privileges on the other table. `TRUNCATE` needs the
-`TRUNCATE` privilege, not `DELETE`, as in PostgreSQL. The `REFERENCES`,
-`TRIGGER` and `MAINTAIN` privileges are stored but let a role do nothing
-yet. On a sequence, `nextval` needs `USAGE`
+`TRUNCATE` privilege, not `DELETE`, as in PostgreSQL. The `TRIGGER`
+privilege lets a role create a trigger on the table. The `REFERENCES` and
+`MAINTAIN` privileges are stored but let a role do nothing yet. On a sequence, `nextval` needs `USAGE`
 or `UPDATE`, `setval` needs `UPDATE`, and `currval` needs `SELECT` or
 `USAGE`, as in PostgreSQL, so a role that inserts into a table with a
 `serial` column needs `USAGE` on the column's sequence too, also when the

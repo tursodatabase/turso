@@ -455,7 +455,10 @@ fn check_function_schema_usage(
 /// The namespace of schema `name`, given `qualifier`, which is what looking
 /// the name up found. The name of a database, like main, is not the name of
 /// a schema.
-fn schema_namespace(name: &str, qualifier: Option<Qualifier>) -> turso_core::Result<NamespaceId> {
+pub(crate) fn schema_namespace(
+    name: &str,
+    qualifier: Option<Qualifier>,
+) -> turso_core::Result<NamespaceId> {
     match qualifier {
         Some(qualifier) if !qualifier.is_database() && qualifier.database_id() == MAIN_DB_ID => {
             Ok(qualifier.target.id)
@@ -587,9 +590,9 @@ pub(crate) fn created_definition(conn: &Connection, sql: &str) -> turso_core::Re
     Definition::new(parsed)
 }
 
-/// The name of function `name` of schema `schema`, as the engine's
-/// statements name it.
-fn qualified_name(schema: &str, name: &str) -> ast::QualifiedName {
+/// The name of the function or the table `name` of schema `schema`, as the
+/// engine's statements name it.
+pub(crate) fn qualified_name(schema: &str, name: &str) -> ast::QualifiedName {
     ast::QualifiedName::fullname(
         ast::Name::exact(schema.to_string()),
         ast::Name::exact(name.to_string()),
@@ -747,6 +750,13 @@ pub(crate) fn drop_statement(
                 )));
             }
             dependents.push(format!("{dependent} depends on function {signature}"));
+        }
+        // CASCADE drops the triggers that execute the function, without the
+        // NOTICE of PostgreSQL.
+        if !stmt.cascade {
+            for trigger in crate::triggers::triggers_of_function(conn, function.oid) {
+                dependents.push(format!("{trigger} depends on function {signature}"));
+            }
         }
         let argument_types = function
             .definition()?

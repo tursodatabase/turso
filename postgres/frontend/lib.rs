@@ -54,6 +54,7 @@ mod text;
 mod text_functions;
 mod time_zone;
 mod trigger_body;
+mod triggers;
 mod type_catalog;
 #[cfg(test)]
 #[path = "tests/type_differential/mod.rs"]
