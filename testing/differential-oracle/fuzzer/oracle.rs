@@ -784,7 +784,7 @@ fn check_differential_inner(
 
 /// The start of the failure reason when only Turso refuses to prepare a
 /// statement that both engines must prepare alike.
-pub(crate) const TURSO_REFUSED_TO_PREPARE: &str =
+const TURSO_REFUSED_TO_PREPARE: &str =
     "Turso refused to prepare the statement but SQLite prepared it";
 
 /// The parts of the error messages of SQLite that Turso must give in the
