@@ -279,6 +279,7 @@ pub(super) fn bind_delete(
     connection: &Arc<Connection>,
     root: &BindScope,
     with: Option<With>,
+    tbl_name: &QualifiedName,
     indexed: Option<ast::Indexed>,
     where_clause: Option<Box<ast::Expr>>,
     mut returning: Vec<ResultColumn>,
@@ -309,7 +310,16 @@ pub(super) fn bind_delete(
         !returning.is_empty(),
         connection,
     )?;
-    let rows = bind_view_rows(resolver, binder, connection, &scope, &target, where_clause)?;
+    let rows = bind_view_rows(
+        resolver,
+        binder,
+        connection,
+        &scope,
+        &target,
+        &table,
+        tbl_name.alias.as_ref(),
+        where_clause,
+    )?;
     let returning = bind_view_returning(
         resolver,
         binder,
@@ -479,7 +489,16 @@ fn bind_update_rows(
         }
     }
     let set_subqueries = query.subqueries.into_inner();
-    let rows = bind_view_rows(resolver, binder, connection, scope, target, where_clause)?;
+    let rows = bind_view_rows(
+        resolver,
+        binder,
+        connection,
+        scope,
+        target,
+        table,
+        tbl_name.alias.as_ref(),
+        where_clause,
+    )?;
     Ok(ViewUpdate {
         rows: Box::new(rows),
         set_names: Vec::new(),
@@ -733,14 +752,23 @@ fn set_targets(table: &BTreeTable, names: &[ast::Name]) -> Result<Vec<Option<usi
 /// an UPDATE or DELETE on the view changes, as SQLite's
 /// sqlite3MaterializeView does. As there, the SELECT names the view with its
 /// database and without the alias of the statement.
+///
+/// SQLite then resolves the WHERE clause again against the target of the
+/// statement, which has the alias (sqlite3Update and sqlite3DeleteFrom). So
+/// with an alias, neither `v.a` nor `x.a` resolves in the WHERE clause, only
+/// `a`. Without an alias, both resolve the same names.
+#[expect(clippy::too_many_arguments)]
 fn bind_view_rows(
     resolver: &Resolver,
     binder: &mut BindContext<'_>,
     connection: &Arc<Connection>,
     scope: &BindScope,
     target: &ViewTarget,
+    table: &Arc<BTreeTable>,
+    alias: Option<&ast::Name>,
     where_clause: Option<Box<ast::Expr>>,
 ) -> Result<BoundQuery> {
+    let aliased_where = alias.zip(where_clause.clone());
     let database = resolver
         .namespace_name(target.namespace.database_id)
         .map(ast::Name::exact);
@@ -768,7 +796,7 @@ fn bind_view_rows(
         order_by: vec![],
         limit: None,
     };
-    bind_query(
+    let rows = bind_query(
         select,
         resolver,
         binder,
@@ -776,7 +804,27 @@ fn bind_view_rows(
         connection,
         scope,
         false,
-    )
+    )?;
+    if let Some((alias, mut where_clause)) = aliased_where {
+        let mut target_scope =
+            view_references(resolver, binder, table, target.namespace, Some(alias));
+        let query = QueryBindContext::default();
+        let where_scope = BindScope {
+            query: Some(&query),
+            allows_aggregates: false,
+            computes_aggregates: false,
+            ..scope.in_clause(SubqueryOrigin::DmlWhere)
+        };
+        bind_names_and_subqueries(
+            &mut where_clause,
+            Some(&mut target_scope),
+            &where_scope,
+            resolver,
+            binder,
+            connection,
+        )?;
+    }
+    Ok(rows)
 }
 
 /// Refuses the statement when the view has no INSTEAD OF trigger for

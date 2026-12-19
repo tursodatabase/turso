@@ -68,7 +68,7 @@ DELETE FROM names WHERE name = 'Alice';
 ```
 
 - The statement reads all rows that it deletes before the first trigger runs, so the triggers do not change which rows it deletes.
-- The `WHERE` clause reads the view by its name, not by the alias of the statement, as in SQLite: `DELETE FROM v AS x WHERE x.a = 1` fails with `no such column: x.a`.
+- Without an alias, the `WHERE` clause can name the view by its name. With an alias, the `WHERE` clause names a column only without a qualifier, as in SQLite: `DELETE FROM v AS x WHERE x.a = 1` fails with `no such column: x.a`, and `DELETE FROM v AS x WHERE v.a = 1` fails with `no such column: v.a`.
 - `OLD` holds the columns of the view. A view has no rowid.
 - `RETURNING` reads `OLD` after the triggers ran.
 - `changes()` is 0 after the statement. `PRAGMA count_changes` counts the rows that the `WHERE` clause selects.

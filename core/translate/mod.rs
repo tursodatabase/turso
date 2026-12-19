@@ -888,6 +888,7 @@ fn bind_statement(
                     connection,
                     root,
                     with,
+                    &tbl_name,
                     indexed,
                     where_clause,
                     returning,

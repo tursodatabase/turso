@@ -93,8 +93,10 @@ expect error {
     ^no such column: rowid$
 }
 
-# The SET values name the view by its alias. The WHERE clause names the
-# view only by its name, as in SQLite.
+# The SET values name the view by its alias. With an alias, the WHERE
+# clause names a column only without a qualifier, as in SQLite: the SELECT of
+# the rows names the view without the alias, and then the WHERE clause is
+# resolved again against the target with the alias.
 @setup view_with_log
 test update-with-alias {
     UPDATE v AS x SET a = x.a + 10 WHERE a = 1;
@@ -114,6 +116,14 @@ test update-where-names-alias {
 }
 expect error {
     ^no such column: x\.a$
+}
+
+@setup view_with_log
+test update-where-names-view-with-alias {
+    UPDATE v AS x SET a = 5 WHERE v.a = 1;
+}
+expect error {
+    ^no such column: v\.a$
 }
 
 @setup view_with_log

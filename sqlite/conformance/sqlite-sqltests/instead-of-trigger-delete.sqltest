@@ -90,13 +90,22 @@ expect {
 
 # The rows of the view come from a SELECT that names the view without the
 # alias of the statement, so a column with the alias is not found, as in
-# SQLite.
+# SQLite. Then the WHERE clause is resolved again against the target with the
+# alias, so a column with the name of the view is not found either.
 @setup view_with_log
 test delete-where-names-alias {
     DELETE FROM v AS x WHERE x.a = 1;
 }
 expect error {
     ^no such column: x\.a$
+}
+
+@setup view_with_log
+test delete-where-names-view-with-alias {
+    DELETE FROM v AS x WHERE v.a = 1;
+}
+expect error {
+    ^no such column: v\.a$
 }
 
 @setup view_with_log
