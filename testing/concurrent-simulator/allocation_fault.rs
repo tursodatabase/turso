@@ -266,6 +266,7 @@ fn allocation_site_id(site: AllocationSite) -> u64 {
             VectorAllocationSite::SparseConstruction => 20,
             VectorAllocationSite::Float8Construction => 21,
             VectorAllocationSite::IndexPayloadCopy => 22,
+            VectorAllocationSite::Normalize => 47,
         },
     }
 }
@@ -314,6 +315,7 @@ mod tests {
             VectorAllocationSite::SparseConstruction,
             VectorAllocationSite::Float8Construction,
             VectorAllocationSite::IndexPayloadCopy,
+            VectorAllocationSite::Normalize,
         ];
         let ids = sites.map(|site| allocation_site_id(AllocationSite::Vector(site)));
         for (index, id) in ids.iter().enumerate() {
@@ -563,14 +565,12 @@ mod tests {
             turso_core::json::convert_dbtype_to_jsonb(&insert_key, turso_core::json::Conv::Strict)
                 .unwrap();
         let insert_closure_called = Cell::new(false);
-        assert!(
-            insert_cache
-                .get_or_insert_with(&insert_key, |_| {
-                    insert_closure_called.set(true);
-                    Ok(prepared_json)
-                })
-                .is_ok()
-        );
+        assert!(insert_cache
+            .get_or_insert_with(&insert_key, |_| {
+                insert_closure_called.set(true);
+                Ok(prepared_json)
+            })
+            .is_ok());
         assert!(insert_closure_called.get());
 
         let flags = turso_core::Value::from_i64(turso_core::json::JSON_VALID_FLAG_TEXT_STRICT);

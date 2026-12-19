@@ -361,9 +361,13 @@ pub(crate) fn resolve_builtin_function_name(
         "vector1bit" => Ok(Some(Func::Vector(VectorFunc::Vector1Bit))),
         "vector_extract" => Ok(Some(Func::Vector(VectorFunc::VectorExtract))),
         "vector_distance_cos" => Ok(Some(Func::Vector(VectorFunc::VectorDistanceCos))),
+        "vector_distance_l1" => Ok(Some(Func::Vector(VectorFunc::VectorDistanceL1))),
         "vector_distance_l2" => Ok(Some(Func::Vector(VectorFunc::VectorDistanceL2))),
         "vector_distance_jaccard" => Ok(Some(Func::Vector(VectorFunc::VectorDistanceJaccard))),
         "vector_distance_dot" => Ok(Some(Func::Vector(VectorFunc::VectorDistanceDot))),
+        "vector_dims" => Ok(Some(Func::Vector(VectorFunc::VectorDims))),
+        "vector_norm" => Ok(Some(Func::Vector(VectorFunc::VectorNorm))),
+        "vector_normalize" => Ok(Some(Func::Vector(VectorFunc::VectorNormalize))),
         "vector_concat" => Ok(Some(Func::Vector(VectorFunc::VectorConcat))),
         "vector_slice" => Ok(Some(Func::Vector(VectorFunc::VectorSlice))),
         // FTS functions
