@@ -163,3 +163,45 @@ expect {
     3
     3
 }
+
+# COUNT(expr) skips NULL results even when neither operand can be NULL.
+test count-infinite-arithmetic {
+    CREATE TABLE t(x REAL NOT NULL);
+    INSERT INTO t VALUES (0),(1),(1e999),(-1e999);
+    SELECT count(x * 1e999) FROM t;
+    SELECT count(x - 1e999) FROM t;
+    SELECT count(x + 1e999) FROM t;
+    SELECT count(0 * 1e999) FROM t;
+    SELECT count(x + 1) FROM t;
+}
+expect {
+    3
+    3
+    3
+    0
+    4
+}
+
+# An INTEGER column outside a STRICT table can hold an infinity.
+setup integer-operands {
+    CREATE TABLE t(x INTEGER NOT NULL, y INTEGER NOT NULL);
+    INSERT INTO t VALUES (1e999,-1e999),(0,1e999),(2,1);
+}
+
+# Adding a finite literal cannot make a NULL subexpression non-NULL.
+@setup integer-operands
+test count-nested-infinite-arithmetic {
+    SELECT count((x - 1e999) + 1) FROM t;
+}
+expect {
+    2
+}
+
+# Compare each aggregate alone so it can use the fast count.
+@setup integer-operands
+@var op { + /*plus*/ | - /*minus*/ | * /*times*/ }
+@var x { x | y | 0 | 1 | -0.0 | 1e-999 | 1e999 | -1e999 /*negative*/ }
+@var y { x | y | 0 | 1 | -0.0 | 1e-999 | 1e999 | -1e999 /*negative*/ }
+matrix count-arithmetic {
+    SELECT count($x $op $y) FROM t;
+}

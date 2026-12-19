@@ -13,8 +13,8 @@ use crate::{
         collate::CollationSeq,
         expr::{
             as_binary_components, bound_to_table, comparison_of, do_comparison_affinity,
-            expr_is_volatile, get_expr_affinity, truth_test_rhs, unwrap_parens, walk_expr_mut,
-            Comparison, KeyUse, Rhs, WalkControl,
+            expr_is_volatile, expr_references_any_subquery, get_expr_affinity, truth_test_rhs,
+            unwrap_parens, walk_expr_mut, Comparison, KeyUse, Rhs, WalkControl,
         },
         expression_index::index_expression_position,
         plan::{
@@ -35,6 +35,8 @@ use crate::{
 };
 use crate::{turso_assert, turso_debug_assert};
 use smallvec::SmallVec;
+use std::cell::OnceCell;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use turso_ext::{ConstraintInfo, ConstraintOp};
 
@@ -110,8 +112,8 @@ pub struct Constraint {
     comparison_affinity: Option<Affinity>,
     /// Whether this constraint's seek key can be NULL and still match rows.
     /// True only for `IS` whose constraining value is not known to be
-    /// non-NULL. `a IS 5` gets false: a literal 5 is never NULL, so the
-    /// constraint filters exactly like `a = 5`. `a IS NULL`, `a IS ?` and
+    /// non-NULL after conversion. For a built-in integer, `a IS 5` filters
+    /// exactly like `a = 5`. `a IS NULL`, `a IS ?` and
     /// `a IS other.col` get true — an index (even a UNIQUE one) can store
     /// many NULL keys, so such a constraint can match many rows and its cost
     /// and row estimates must not be taken from equality statistics.
@@ -249,17 +251,18 @@ impl Constraint {
 
     /// Whether this is `x IN (value, ...)` on a column of the table, which an
     /// index search can use as one key column: it seeks once for each value.
-    /// The values must not read a table of the query, because the search reads
-    /// them into a temporary index before its loop starts.
+    /// An outer column is ready when its table is on the left. A scalar
+    /// subquery in the list can run later, when the filter is evaluated.
     fn is_in_list_seek_key(&self, where_clause: &[WhereTerm]) -> bool {
         matches!(self.operator, ConstraintOperator::In { not: false, .. })
             && !self.is_rowid
             && self.table_col_pos.is_some()
-            && self.lhs_mask.is_empty()
             && !self.constraining_expr_is_volatile
             && matches!(
-                where_clause[self.where_clause_pos.0].expr,
-                ast::Expr::InList { .. }
+                &where_clause[self.where_clause_pos.0].expr,
+                ast::Expr::InList { rhs, .. }
+                    if self.lhs_mask.is_empty()
+                        || !rhs.iter().any(|value| expr_references_any_subquery(value))
             )
     }
 
@@ -351,12 +354,19 @@ pub struct TableConstraints {
     pub(super) candidates: Vec<ConstraintUseCandidate>,
     /// Conditions that a temporary index may use for a lookup.
     pub(super) temporary_index_terms: SmallVec<[ConstraintRef; 4]>,
+    /// Constraint positions and probe counts for lists that can extend a key.
+    /// Several indexes and join orders can use the same list.
+    pub(super) in_keys: Vec<(usize, OnceCell<NonZeroUsize>)>,
 }
 
 impl TableConstraints {
     /// Remove the index key references of IN constraints, for a read whose
     /// loop code cannot seek once for each IN value.
     pub(super) fn remove_in_seek_keys(&mut self) {
+        if self.in_keys.is_empty() {
+            return;
+        }
+        self.in_keys.clear();
         let constraints = &self.constraints;
         for candidate in self.candidates.iter_mut() {
             candidate.refs.retain(|cref| {
@@ -367,6 +377,70 @@ impl TableConstraints {
             });
         }
     }
+
+    /// Compute the probe count only when a plan can use it. The filter
+    /// and the temporary index still process the full list.
+    pub(super) fn in_key_probes(&self, pos: usize, terms: &[WhereTerm]) -> NonZeroUsize {
+        let (_, count) = self
+            .in_keys
+            .iter()
+            .find(|(key, _)| *key == pos)
+            .expect("an IN key must have a probe count");
+        *count.get_or_init(|| {
+            let constraint = &self.constraints[pos];
+            let ast::Expr::InList { rhs, .. } = &terms[constraint.where_clause_pos.0].expr else {
+                unreachable!("an IN seek key must come from an IN list");
+            };
+            let affinity = do_comparison_affinity(
+                constraint.comparison_affinity.unwrap_or(Affinity::Blob),
+                Affinity::None,
+            );
+            estimate_distinct_in_values(
+                rhs,
+                affinity,
+                constraint.collation.as_ref().expect("IN list collation"),
+            )
+        })
+    }
+}
+
+/// Estimate the number of non-NULL probes. Only the temporary index removes
+/// duplicates at execution time. Parameters and expressions can all differ.
+fn estimate_distinct_in_values(
+    rhs: &[Box<ast::Expr>],
+    affinity: Affinity,
+    collation: &CollationSeq,
+) -> NonZeroUsize {
+    use crate::types::AsValueRef;
+    use std::hash::Hasher;
+
+    if !collation.can_hash() || matches!(collation, CollationSeq::Type(_)) {
+        return NonZeroUsize::new(rhs.len()).unwrap_or(NonZeroUsize::MIN);
+    }
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut unknown = 0;
+    for item in rhs {
+        let value = match item.as_ref() {
+            ast::Expr::Literal(ast::Literal::Null) => continue,
+            ast::Expr::Literal(literal) if !literal.varies_between_statements() => {
+                crate::translate::alter::literal_default_value(literal).ok()
+            }
+            ast::Expr::Unary(_, _) => crate::util::parse_signed_number(item).ok(),
+            _ => None,
+        };
+        let Some(value) = value else {
+            unknown += 1;
+            continue;
+        };
+        let converted = affinity.convert_for_compare(&value);
+        let key = converted
+            .as_ref()
+            .map_or(value.as_value_ref(), AsValueRef::as_value_ref);
+        let mut hasher = rustc_hash::FxHasher::default();
+        collation.hash_value(key, &mut hasher);
+        seen.insert(hasher.finish());
+    }
+    NonZeroUsize::new(seen.len() + unknown).unwrap_or(NonZeroUsize::MIN)
 }
 
 /// Build the search terms for an automatic index.
@@ -875,6 +949,7 @@ pub(super) fn table_constraints_from_where_clause(
         table_id: table_reference.internal_id,
         constraints: Vec::new(),
         temporary_index_terms: SmallVec::new(),
+        in_keys: Vec::new(),
         candidates,
     };
     // Add a candidate for the rowid index, which is always available when the table has a rowid alias.
@@ -1008,12 +1083,15 @@ pub(super) fn table_constraints_from_where_clause(
                 };
                 let is_op = matches!(key_use.operator.as_ast_operator(), Some(ast::Operator::Is));
                 let lhs_mask = table_mask_from_expr(constraining, table_references, subqueries)?;
+                let null_matching = is_op
+                    && (key_use.null_matching
+                        || key_may_encode_null(table_column, table_reference, schema));
                 let selectivity = estimate_constraint_selectivity(
                     schema,
                     table_reference,
                     table_column,
                     key_use.operator,
-                    key_use.null_matching,
+                    null_matching,
                     index,
                     params,
                     is_rowid,
@@ -1044,7 +1122,7 @@ pub(super) fn table_constraints_from_where_clause(
                     outer_join_compatible: can_use_before_null_extension(is_op),
                     is_rowid,
                     comparison_affinity: key_use.affinity,
-                    null_matching: key_use.null_matching,
+                    null_matching,
                     collation: key_use.collation,
                     constraining_expr_is_volatile: is_volatile(constraining)?,
                 });
@@ -1225,8 +1303,15 @@ pub(super) fn table_constraints_from_where_clause(
         .sort_by_key(|c| !is_equality_operator(c.operator));
 
     // For each constraint we found, add a reference to it for each index that may be able to use it.
-    for (i, constraint) in cs.constraints.iter_mut().enumerate() {
-        let is_in_key = constraint.is_in_list_seek_key(where_clause);
+    for (i, constraint) in cs.constraints.iter().enumerate() {
+        // A WHERE filter must still see the NULL row of an outer join.
+        // Only that table's ON clause can use the list to find matches.
+        let is_in_key = constraint.is_in_list_seek_key(where_clause)
+            && (!table_references.outer_join_may_null_extend(table_reference.internal_id)
+                || where_clause[constraint.where_clause_pos.0]
+                    .origin
+                    .join_origin()
+                    == Some(JoinOrigin::Outer(table_reference.internal_id)));
         // Skip constraints that don't participate in range-seek matching (IN, collation mismatches)
         if !(constraint.usable || is_in_key) || !constraint.outer_join_compatible {
             continue;
@@ -1309,6 +1394,23 @@ pub(super) fn table_constraints_from_where_clause(
                         None
                     }
                 }) {
+                    if is_in_key {
+                        // All equalities are already present. A gap or
+                        // a range cannot extend a leading equality prefix.
+                        if !(0..position_in_index).all(|pos| {
+                            index_candidate.refs.iter().any(|r| {
+                                r.index_col_pos == pos
+                                    && is_equality_operator(
+                                        cs.constraints[r.constraint_vec_pos].operator,
+                                    )
+                            })
+                        }) {
+                            continue;
+                        }
+                        if cs.in_keys.last().is_none_or(|(pos, _)| *pos != i) {
+                            cs.in_keys.push((i, OnceCell::new()));
+                        }
+                    }
                     index_candidate.refs.push(ConstraintRef {
                         constraint_vec_pos: i,
                         index_col_pos: position_in_index,
@@ -1322,7 +1424,19 @@ pub(super) fn table_constraints_from_where_clause(
 
     for candidate in cs.candidates.iter_mut() {
         // Sort by index_col_pos, ascending -- index columns must be consumed in contiguous order.
-        candidate.refs.sort_by_key(|cref| cref.index_col_pos);
+        if cs.in_keys.is_empty() {
+            candidate.refs.sort_by_key(|cref| cref.index_col_pos);
+        } else {
+            // Try the IN key first, then the range on the same column.
+            // WHERE term order must not decide which plan is available.
+            candidate.refs.sort_by_key(|cref| {
+                let op = cs.constraints[cref.constraint_vec_pos].operator;
+                (
+                    cref.index_col_pos,
+                    !is_equality_operator(op) && !matches!(op, ConstraintOperator::In { .. }),
+                )
+            });
+        }
     }
     cs.candidates.retain(|c| {
         if let Some(idx) = &c.index {
@@ -1405,7 +1519,7 @@ pub(super) struct EqConstraintRef {
     /// For `x IN (...)`: the estimated number of IN values. The search seeks
     /// once for each value, so the column holds more than one value in the
     /// rows that it returns. None for `=` and `IS`.
-    pub(super) in_values: Option<f64>,
+    pub(super) in_values: Option<NonZeroUsize>,
 }
 
 #[derive(Debug, Clone)]
@@ -1513,14 +1627,20 @@ impl RangeConstraintRef {
             };
         }
         if let Some(ref eq) = self.eq {
+            let (mut op, expr, affinity) = constraints[eq.constraint_pos].get_constraining_expr(
+                where_clause,
+                referenced_tables,
+                resolver,
+            );
+            // Use the same NULL decision for unique lookups, bloom filters
+            // and the seek itself. Only the planner knows the column type.
+            if op == ast::Operator::Is && !eq.null_matching {
+                op = ast::Operator::Equals;
+            }
             return SeekRangeConstraint::new_eq(
                 self.sort_order,
                 self.nulls_order,
-                constraints[eq.constraint_pos].get_constraining_expr(
-                    where_clause,
-                    referenced_tables,
-                    resolver,
-                ),
+                (op, expr, affinity),
             );
         }
         SeekRangeConstraint::new_range(
@@ -1562,7 +1682,7 @@ pub(super) fn usable_constraints_for_lhs_mask(
     table_idx: usize,
 ) -> SmallVec<[RangeConstraintRef; 2]> {
     let mut usable = SmallVec::new();
-    fill_usable_constraints_for_lhs_mask(constraints, refs, lhs_mask, table_idx, &mut usable);
+    fill_usable_constraints_for_lhs_mask(constraints, refs, lhs_mask, table_idx, true, &mut usable);
     usable
 }
 
@@ -1574,6 +1694,7 @@ pub(super) fn fill_usable_constraints_for_lhs_mask(
     refs: &[ConstraintRef],
     lhs_mask: &TableMask,
     table_idx: usize,
+    include_in: bool,
     usable: &mut SmallVec<[RangeConstraintRef; 2]>,
 ) {
     turso_debug_assert!(refs.is_sorted_by_key(|x| x.index_col_pos));
@@ -1674,7 +1795,7 @@ pub(super) fn fill_usable_constraints_for_lhs_mask(
                     not: false,
                     estimated_values,
                     ..
-                } => RangeConstraintRef {
+                } if include_in => RangeConstraintRef {
                     table_col_pos,
                     index_col_pos: cref.index_col_pos,
                     sort_order: cref.sort_order,
@@ -1682,7 +1803,7 @@ pub(super) fn fill_usable_constraints_for_lhs_mask(
                     eq: Some(EqConstraintRef {
                         constraint_pos: cref.constraint_vec_pos,
                         null_matching: false,
-                        in_values: Some(estimated_values),
+                        in_values: NonZeroUsize::new(estimated_values.max(1.0) as usize),
                     }),
                     lower_bound: None,
                     upper_bound: None,
@@ -2105,10 +2226,9 @@ fn estimate_bound_expr_selectivity(
         let index = col_pos.and_then(|pos| {
             selectivity_index_for_column(schema, table_reference, available_indexes, pos)
         });
-        // For `IS`, the key can be NULL unless one side is a non-NULL literal
-        // (the constrained column is on the other side).
         let null_matching = op.as_ast_operator() == Some(ast::Operator::Is)
-            && !(is_non_null_literal(lhs) || is_non_null_literal(rhs));
+            && ((!is_non_null_literal(lhs) && !is_non_null_literal(rhs))
+                || key_may_encode_null(col, table_reference, schema));
         estimate_constraint_selectivity(
             schema,
             table_reference,
@@ -2454,6 +2574,9 @@ impl AccessMethodSearch<'_, '_> {
         let affinity = affinity.unwrap_or(Affinity::Blob);
 
         let table_column = table_col_pos.and_then(|pos| table_reference.table.columns().get(pos));
+        // See [Constraint::null_matching].
+        let null_matching = operator.as_ast_operator() == Some(ast::Operator::Is)
+            && (null_matching || key_may_encode_null(table_column, table_reference, schema));
         let selectivity = estimate_constraint_selectivity(
             schema,
             table_reference,
@@ -2728,6 +2851,13 @@ fn single_constraint_ref(
             _ => None,
         },
     }
+}
+
+/// A custom type can encode even a non-NULL literal as NULL. An index
+/// expression has no table column here, so its type can also be custom.
+fn key_may_encode_null(column: Option<&Column>, table: &JoinedTable, schema: &Schema) -> bool {
+    !schema.type_registry().is_empty()
+        && column.is_none_or(|col| schema.column_has_custom_type(col, table.table.is_strict()))
 }
 
 #[cfg(test)]

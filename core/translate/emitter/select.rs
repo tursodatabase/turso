@@ -18,7 +18,7 @@ use crate::{
         order_by::EmitOrderBy,
         plan::NameSource,
         plan::{
-            BitSet, DistinctOnRegisters, Distinctness, EphemeralRowidMode, EvalAt,
+            BitSet, DistinctOnRegisters, Distinctness, EphemeralRowidMode, EvalAt, InSeekSource,
             IndexMethodQuery, JoinOrderMember, NonFromClauseSubquery, Operation, QueryDestination,
             Scan, Search, SeekKeyComponent, SelectPlan, SimpleAggregate, SubqueryEvalPhase,
             SubqueryOrigin, SubqueryState, TableReferences,
@@ -99,7 +99,7 @@ pub(in crate::translate) fn emit_query<'a>(
     let after_main_loop_label = program.allocate_label();
     t_ctx.label_main_loop_end = Some(after_main_loop_label);
 
-    emit_before_loop_subqueries(program, plan, t_ctx)?;
+    emit_before_loop_subqueries(program, plan, &t_ctx.resolver)?;
 
     // Handle VALUES clause - emit values after subqueries are prepared
     if !plan.values.is_empty() {
@@ -116,16 +116,16 @@ pub(in crate::translate) fn emit_query<'a>(
 /// function is not inlined, so that its values are not in the frame of
 /// [emit_query] while the FROM clause subqueries are emitted.
 #[inline(never)]
-fn emit_before_loop_subqueries<'a>(
+fn emit_before_loop_subqueries(
     program: &mut ProgramBuilder,
-    plan: &'a mut SelectPlan,
-    t_ctx: &TranslateCtx<'a>,
+    plan: &mut SelectPlan,
+    resolver: &Resolver,
 ) -> Result<()> {
     // Evaluate uncorrelated subqueries as early as possible, because even LIMIT can reference a subquery.
     // This must happen before VALUES emission since VALUES expressions may contain scalar subqueries.
     emit_non_from_clause_subqueries_for_eval_at(
         program,
-        &t_ctx.resolver,
+        resolver,
         &mut plan.non_from_clause_subqueries,
         &plan.join_order,
         Some(&plan.table_references),
@@ -560,6 +560,13 @@ pub(in crate::translate) fn emit_materialized_build_inputs(
         }
     }
 
+    // Emit subqueries that can run before the loops once, before we clone
+    // the plan. Otherwise the build and probe can get different results
+    // from the same uncorrelated subquery.
+    if !materializations.is_empty() && !plan.non_from_clause_subqueries.is_empty() {
+        emit_before_loop_subqueries(program, plan, resolver)?;
+    }
+
     // Now we emit each of the materialization subplans into an ephemeral table.
     for spec in materializations.iter() {
         let build_table = &plan.table_references.joined_tables()[spec.build_table_idx];
@@ -731,7 +738,8 @@ fn prune_join_order_for_materialized_inputs(
         return Ok(());
     }
 
-    for term in plan.where_clause.iter_mut() {
+    let mut applied_filters = BitSet::default();
+    for (pos, term) in plan.where_clause.iter_mut().enumerate() {
         if term.consumed {
             continue;
         }
@@ -750,6 +758,9 @@ fn prune_join_order_for_materialized_inputs(
         )?;
         if tables_to_remove.contains_all_set_bits_of(&mask) {
             term.consumed = true;
+            if !plan.non_from_clause_subqueries.is_empty() {
+                applied_filters.set(pos)?;
+            }
         }
     }
     plan.join_order
@@ -791,16 +802,28 @@ fn prune_join_order_for_materialized_inputs(
                         .position(|table| table.internal_id == *outer_ref_id)
                         .is_some_and(|table_idx| tables_to_remove.get(table_idx))
                 });
-        let only_used_by_applied_where_terms = subquery.origin == SubqueryOrigin::SelectWhere
-            && plan
+        if !reads_removed_table {
+            continue;
+        }
+        if subquery.origin == SubqueryOrigin::SelectWhere {
+            let mut uses = plan
                 .where_clause
                 .iter()
-                .filter(|term| expr_references_subquery_id(&term.expr, subquery.internal_id))
-                .all(|term| term.consumed);
-        if reads_removed_table
-            && !only_used_by_applied_where_terms
-            && subquery.get_eval_at(&plan.join_order, Some(&plan.table_references))?
-                < EvalAt::Loop(payload_loop)
+                .enumerate()
+                .filter(|(_, term)| expr_references_subquery_id(&term.expr, subquery.internal_id))
+                .peekable();
+            // A seek or a hash key can also consume a term. Only filters
+            // applied by this build have already run before the probe.
+            if uses.peek().is_some() && uses.clone().all(|(pos, _)| applied_filters.get(pos)) {
+                subquery.consume_plan(EvalAt::BeforeLoop);
+                continue;
+            }
+            if uses.all(|(_, term)| term.consumed) {
+                continue;
+            }
+        }
+        if subquery.get_eval_at(&plan.join_order, Some(&plan.table_references))?
+            < EvalAt::Loop(payload_loop)
         {
             subquery.preferred_eval_after_table = Some(payload_probe_table_id);
         }
@@ -1063,6 +1086,18 @@ fn build_materialized_build_input_plan(
                         }
                     }
                 }
+                // The seek component represents the left operand. A
+                // list value can also depend on another table.
+                if let Some((_, InSeekSource::LiteralList { values, .. })) =
+                    seek_def.in_key_component()
+                {
+                    for value in values {
+                        if expr_depends_outside_prefix(value)? {
+                            reset_op = true;
+                            break;
+                        }
+                    }
+                }
             }
             Operation::IndexMethodQuery(IndexMethodQuery { arguments, .. }) => {
                 // Index method queries are driven by argument expressions.
@@ -1179,13 +1214,25 @@ fn build_materialized_build_input_plan(
         }
     };
 
-    // The WHERE terms that use a subquery reading tables outside the prefix are
-    // replaced above, so the subquery must not be emitted in this subplan either.
+    // Reading only prefix tables does not mean the build needs a subquery.
+    // A filter that now belongs to the probe, or an output column, can
+    // also read those tables. Running it here would evaluate it twice.
     let non_from_clause_subqueries = plan
         .non_from_clause_subqueries
         .iter()
         .filter(|subquery| {
-            subquery_reads_only_tables_in(subquery, &plan.table_references, &included_tables)
+            if !subquery_reads_only_tables_in(subquery, &plan.table_references, &included_tables) {
+                return false;
+            }
+            let uses_result = |expr: &Expr| expr_references_subquery_id(expr, subquery.internal_id);
+            !subquery.correlated
+                || where_clause.iter().any(|term| uses_result(&term.expr))
+                || key_exprs.iter().any(uses_result)
+                || join_order.iter().any(|member| {
+                    let table = &table_references.joined_tables()[member.original_idx];
+                    matches!(&table.op, Operation::IndexMethodQuery(query)
+                        if query.arguments.iter().any(uses_result))
+                })
         })
         .cloned()
         .collect();

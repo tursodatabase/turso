@@ -143,8 +143,8 @@ use crate::translate::{
     },
     plan::{
         plan_is_correlated, Distinctness, GroupBy, JoinInfo, JoinOrigin, JoinType, JoinedTable,
-        NameSource, Operation, QueryDestination, ResultSetColumn, Search, SelectPlan,
-        SubqueryState, TableReferences, WhereTerm, WhereTermOrigin,
+        NameSource, NonFromClauseSubquery, Operation, QueryDestination, ResultSetColumn, Search,
+        SelectPlan, SubqueryState, TableReferences, WhereTerm, WhereTermOrigin,
     },
 };
 use crate::util::exprs_are_equivalent;
@@ -1237,7 +1237,7 @@ fn find_direct_aggregate_comparison(
     for (index, term) in plan.where_clause.iter().enumerate() {
         if !expr_references_subquery_id(&term.expr, subquery_id) {
             if expr_is_nondeterministic(&term.expr, resolver)?
-                || expr_references_correlated_subquery(&term.expr, plan)
+                || expr_references_correlated_subquery(&term.expr, &plan.non_from_clause_subqueries)
             {
                 return Ok(None);
             }
@@ -1270,8 +1270,11 @@ fn find_direct_aggregate_comparison(
 }
 
 /// Return whether an expression reads the result of a correlated subquery.
-fn expr_references_correlated_subquery(expr: &Expr, plan: &SelectPlan) -> bool {
-    plan.non_from_clause_subqueries
+pub(super) fn expr_references_correlated_subquery(
+    expr: &Expr,
+    subqueries: &[NonFromClauseSubquery],
+) -> bool {
+    subqueries
         .iter()
         .filter(|subquery| subquery.correlated)
         .any(|subquery| expr_references_subquery_id(expr, subquery.internal_id))

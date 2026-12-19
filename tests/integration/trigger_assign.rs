@@ -133,7 +133,70 @@ fn test_statement(command: &ast::TriggerCmd) -> Option<Box<ast::Stmt>> {
     Some(Box::new(statement))
 }
 
-/// Text that a column stores in upper case: its ENCODE changes the value.
+// A dialect can convert a non-NULL lookup value to NULL.
+#[test]
+fn seek_with_encoded_null() {
+    let db = TempDatabase::builder()
+        .with_dialect(Arc::new(AssignDialect { custom_types: true }))
+        .build();
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a shout, b INTEGER, u INTEGER UNIQUE) STRICT;
+         CREATE UNIQUE INDEX ab ON t(a, b);
+         CREATE UNIQUE INDEX ab_desc ON t(a, b DESC);
+         INSERT INTO t VALUES (NULL, 1, 10), (NULL, 1, 20), (NULL, 2, 30), ('ok', 1, 40);",
+    )
+    .unwrap();
+
+    let check = |condition: &str| {
+        let expected = rows(
+            &conn,
+            &format!("SELECT rowid FROM t NOT INDEXED WHERE {condition} ORDER BY rowid"),
+        );
+        for index in ["ab", "ab_desc"] {
+            let sql =
+                format!("SELECT rowid FROM t INDEXED BY {index} WHERE {condition} ORDER BY rowid");
+            assert_eq!(rows(&conn, &sql), expected, "{sql}");
+        }
+    };
+    for key in ["'missing'", "'ok'"] {
+        for op in ["=", "IS"] {
+            check(&format!("{key} {op} a AND b = 1"));
+            for suffix in [
+                "= 1",
+                "IS 1",
+                "> 0",
+                ">= 1",
+                "< 3",
+                "<= 2",
+                "BETWEEN 1 AND 2",
+                "IN (1, 2)",
+            ] {
+                check(&format!("a {op} {key} AND b {suffix}"));
+            }
+        }
+        for op in ["<", "<=", ">", ">="] {
+            check(&format!("a {op} {key}"));
+        }
+    }
+
+    // A UNIQUE index can have multiple NULL keys. If the second row
+    // conflicts, the statement must roll back the change to the first.
+    conn.execute("BEGIN; UPDATE t SET u = 41 WHERE u = 40")
+        .unwrap();
+    let err = error(
+        &conn,
+        "UPDATE t INDEXED BY ab SET u = 99 WHERE a IS 'missing' AND b = 1",
+    );
+    assert!(err.contains("UNIQUE constraint failed"), "{err}");
+    assert_eq!(
+        rows(&conn, "SELECT u FROM t ORDER BY rowid"),
+        ["10", "20", "30", "41"]
+    );
+    conn.execute("ROLLBACK").unwrap();
+}
+
+/// Text stored in upper case. The marker 'missing' encodes as NULL.
 /// CREATE TYPE cannot give a type its own ENCODE, so the dialect adds this
 /// type.
 #[derive(Debug)]
@@ -157,6 +220,9 @@ impl Type for Shout {
 
     fn encode(&self) -> Option<Conversion> {
         Some(Conversion::Function(|value, _params| {
+            if value.to_string() == "missing" {
+                return Ok(Value::Null);
+            }
             Ok(Value::build_text(value.to_string().to_uppercase()))
         }))
     }

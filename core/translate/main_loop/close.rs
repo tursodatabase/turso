@@ -152,6 +152,20 @@ impl CloseLoop {
                 }
                 operation => {
                     resolve_next(program);
+                    // A NULL-extended row re-enters the body after the
+                    // search ended. Its list cursor can be unopened or
+                    // still point at a value that the search skipped.
+                    if t_ctx.meta_left_joins[table_index].is_some()
+                        && t_ctx.meta_in_seeks[table_index].is_some()
+                        && matches!(operation, Operation::Search(Search::Seek { .. }))
+                    {
+                        let dest = program.alloc_register();
+                        program.emit_insn(Insn::IfNullRow {
+                            cursor_id: index_cursor_id.expect("an IN key requires an index"),
+                            target_pc: loop_labels.loop_end,
+                            dest,
+                        });
+                    }
                     let temp_cursor_id = match &mode {
                         OperationMode::UPDATE(UpdateRowSource::PrebuiltEphemeralTable {
                             ephemeral_table_cursor_id,
@@ -710,15 +724,15 @@ fn emit_table_read_advance(
                     // A seek key with an IN column seeks again for the next
                     // IN value.
                     if let Some(meta) = t_ctx.meta_in_seeks[table_index].as_ref() {
-                        emit_in_seek_end(program, None, loop_start, meta);
+                        emit_in_seek_end(program, None, meta);
                     }
                 }
                 Search::InSeek { index, .. } => {
                     let meta = t_ctx.meta_in_seeks[table_index]
                         .as_ref()
                         .expect("InSeek must have metadata");
-                    let matching_rows_cursor_id = index.as_ref().map(|_| iteration_cursor_id);
-                    emit_in_seek_end(program, matching_rows_cursor_id, loop_start, meta);
+                    let matching_rows = index.as_ref().map(|_| (iteration_cursor_id, loop_start));
+                    emit_in_seek_end(program, matching_rows, meta);
                 }
             }
         }
