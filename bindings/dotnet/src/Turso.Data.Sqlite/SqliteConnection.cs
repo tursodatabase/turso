@@ -26,7 +26,6 @@ public partial class SqliteConnection : DbConnection
     private int _openReaderCount;
     private string? _dataSource;
     private bool _readOnly;
-    private bool _recursiveTriggers;
     private bool _readUncommitted;
     private string? _sharedMemoryPath;
     private bool _extensionsEnabled;
@@ -249,7 +248,6 @@ public partial class SqliteConnection : DbConnection
         _database = null;
         _dataSource = null;
         _readOnly = false;
-        _recursiveTriggers = false;
         _readUncommitted = false;
         if (_sharedMemoryPath is not null)
         {
@@ -670,8 +668,6 @@ public partial class SqliteConnection : DbConnection
 
     internal bool IsReadOnly => _readOnly;
 
-    internal bool RecursiveTriggers => _recursiveTriggers;
-
     internal bool ManagedReadYourWrites => _connectionOptions.ReadYourWrites;
 
     internal void ReaderOpened() => _openReaderCount++;
@@ -899,7 +895,7 @@ public partial class SqliteConnection : DbConnection
         if (_connectionOptions.ForeignKeys.HasValue)
             ExecuteNonQuery("PRAGMA foreign_keys = " + (_connectionOptions.ForeignKeys.Value ? "1" : "0") + ";");
         if (_connectionOptions.RecursiveTriggers)
-            _recursiveTriggers = true;
+            ExecuteNonQuery("PRAGMA recursive_triggers = 1;");
     }
 
     private void ApplyExtensionSettings()

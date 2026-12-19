@@ -358,8 +358,9 @@ impl Property for FtsResultComparisonProperty {
     }
 }
 
-/// Check that the access paths of [`Operation::CompareScans`] return the same rows, and
-/// that a write of [`Operation::WriteScanSim`] returns each row ID at most once.
+/// Check that the access paths of [`Operation::CompareScans`] and
+/// [`Operation::CompareReplaceSim`] return the same rows, and that a write of
+/// [`Operation::WriteScanSim`] returns each row ID at most once.
 pub struct ScanConsistencyProperty;
 
 impl Property for ScanConsistencyProperty {
@@ -375,7 +376,9 @@ impl Property for ScanConsistencyProperty {
     ) -> anyhow::Result<()> {
         if !matches!(
             op,
-            Operation::CompareScans { .. } | Operation::WriteScanSim { .. }
+            Operation::CompareScans { .. }
+                | Operation::WriteScanSim { .. }
+                | Operation::CompareReplaceSim
         ) {
             return Ok(());
         }
@@ -399,6 +402,19 @@ impl Property for ScanConsistencyProperty {
                     bail!(
                         "step {step} fiber {fiber_id}: the access paths of scan_sim disagree \
                          for k in {lo}..={hi}: {row:?}"
+                    );
+                }
+            }
+            Operation::CompareReplaceSim => {
+                let Some(row) = rows.first() else {
+                    bail!(
+                        "step {step} fiber {fiber_id}: the replace_sim comparison returned no row"
+                    );
+                };
+                if row.iter().any(|value| value != &row[0]) {
+                    bail!(
+                        "step {step} fiber {fiber_id}: the access paths of replace_sim disagree: \
+                         {row:?}"
                     );
                 }
             }

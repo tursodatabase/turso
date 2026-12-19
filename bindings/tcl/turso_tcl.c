@@ -740,11 +740,31 @@ static int TursoDbCmd(ClientData cd, Tcl_Interp *interp,
         Tcl_DeleteCommand(interp, Tcl_GetString(objv[0]));
         return TCL_OK;
 
-    /* ---- limit (stub) ---- */
+    /* ---- limit ---- */
 
-    case CMD_LIMIT:
+    case CMD_LIMIT: {
+        /*
+         * db limit trigger_depth ?N? reads and sets the trigger depth
+         * limit with sqlite3_limit, as upstream DB_LIMIT does. The other
+         * limits are not implemented and give a large value.
+         */
+        if (objc >= 3 && strcmp(Tcl_GetString(objv[2]), "trigger_depth") == 0) {
+            int value = -1;
+            if (objc > 4) {
+                Tcl_WrongNumArgs(interp, 2, objv, "LIMIT-TYPE ?NEW-VALUE?");
+                return TCL_ERROR;
+            }
+            if (objc == 4 && Tcl_GetIntFromObj(interp, objv[3], &value) != TCL_OK) {
+                return TCL_ERROR;
+            }
+            Tcl_SetObjResult(
+                interp,
+                Tcl_NewIntObj(sqlite3_limit(tdb->db, SQLITE_LIMIT_TRIGGER_DEPTH, value)));
+            return TCL_OK;
+        }
         Tcl_SetObjResult(interp, Tcl_NewIntObj(1000000));
         return TCL_OK;
+    }
 
     /* ---- cache ---- */
 

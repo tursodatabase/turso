@@ -1,0 +1,546 @@
+@database :memory:
+
+# PRAGMA recursive_triggers. When it is OFF (the default), a trigger does not
+# fire while it runs, also through other triggers. When it is ON, a trigger
+# can fire itself, directly or through other triggers, up to the trigger
+# depth limit (1000 nested programs). The chains at the depth limit are in
+# turso-sqltests/trigger-depth-limits.sqltest: they need more stack than the
+# runner of this file has. Each recursion here stays short.
+
+# Issue #10330: the trigger fires again for each row that it inserts.
+test recursive-insert-trigger-issue-10330 {
+    PRAGMA recursive_triggers = on;
+    CREATE TABLE r(n);
+    CREATE TRIGGER rt AFTER INSERT ON r WHEN new.n < 5 BEGIN INSERT INTO r VALUES (new.n + 1); END;
+    INSERT INTO r VALUES (1);
+    SELECT count(*) FROM r;
+    PRAGMA recursive_triggers;
+}
+expect {
+    5
+    1
+}
+
+test recursive-triggers-off-fires-one-level {
+    CREATE TABLE r(n);
+    CREATE TRIGGER rt AFTER INSERT ON r WHEN new.n < 5 BEGIN INSERT INTO r VALUES (new.n + 1); END;
+    INSERT INTO r VALUES (1);
+    SELECT n FROM r ORDER BY n;
+}
+expect {
+    1
+    2
+}
+
+test recursive-after-insert-trigger {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t2(a PRIMARY KEY);
+    CREATE TRIGGER t2_trig AFTER INSERT ON t2 WHEN (new.a > 0) BEGIN
+        INSERT INTO t2 VALUES(new.a - 1);
+    END;
+    INSERT INTO t2 VALUES(10);
+    SELECT a FROM t2 ORDER BY rowid;
+}
+expect {
+    10
+    9
+    8
+    7
+    6
+    5
+    4
+    3
+    2
+    1
+    0
+}
+
+# RAISE(IGNORE) ends only the innermost trigger and skips its row.
+test recursive-trigger-raise-ignore {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t2(a PRIMARY KEY);
+    CREATE TRIGGER t2_trig AFTER INSERT ON t2 BEGIN
+        SELECT CASE WHEN new.a == 2 THEN RAISE(IGNORE) ELSE NULL END;
+        INSERT INTO t2 VALUES(new.a - 1);
+    END;
+    INSERT INTO t2 VALUES(10);
+    SELECT a FROM t2 ORDER BY rowid;
+}
+expect {
+    10
+    9
+    8
+    7
+    6
+    5
+    4
+    3
+    2
+}
+
+# A BEFORE trigger inserts its rows before the row that fired it.
+test recursive-before-insert-trigger {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t2(a PRIMARY KEY);
+    CREATE TRIGGER t2_trig BEFORE INSERT ON t2 WHEN (new.a > 0) BEGIN
+        INSERT INTO t2 VALUES(new.a - 1);
+    END;
+    INSERT INTO t2 VALUES(10);
+    SELECT a FROM t2 ORDER BY rowid;
+}
+expect {
+    0
+    1
+    2
+    3
+    4
+    5
+    6
+    7
+    8
+    9
+    10
+}
+
+test recursive-before-insert-trigger-raise-ignore {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t2(a PRIMARY KEY);
+    CREATE TRIGGER t2_trig BEFORE INSERT ON t2 BEGIN
+        SELECT CASE WHEN new.a == 2 THEN RAISE(IGNORE) ELSE NULL END;
+        INSERT INTO t2 VALUES(new.a - 1);
+    END;
+    INSERT INTO t2 VALUES(10);
+    SELECT a FROM t2 ORDER BY rowid;
+}
+expect {
+    3
+    4
+    5
+    6
+    7
+    8
+    9
+    10
+}
+
+# The INSERT OR IGNORE of the trigger skips its row, which it inserted one
+# level higher, and the recursion ends.
+test recursive-trigger-insert-or-ignore {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t2(a PRIMARY KEY);
+    CREATE TRIGGER t2_trig AFTER INSERT ON t2 WHEN (new.a > 0) BEGIN
+        INSERT OR IGNORE INTO t2 VALUES(new.a);
+    END;
+    INSERT INTO t2 VALUES(10);
+    SELECT a FROM t2 ORDER BY rowid;
+}
+expect {
+    10
+}
+
+# Each level of a recursive UPDATE trigger sees the row as the level above
+# left it.
+test recursive-update-trigger {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(id INTEGER PRIMARY KEY, n);
+    INSERT INTO t VALUES(1, 0);
+    CREATE TRIGGER tu AFTER UPDATE ON t WHEN new.n < 20 BEGIN
+        UPDATE t SET n = n + 1 WHERE id = new.id;
+    END;
+    UPDATE t SET n = 1;
+    SELECT * FROM t;
+}
+expect {
+    1|20
+}
+
+# The body reads the columns of NEW and OLD that it needs, also at each level
+# of the recursion.
+test recursive-update-trigger-reads-new-and-old {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a, b, c);
+    CREATE TABLE log(lvl, oa, ob, oc, na, nb, nc);
+    INSERT INTO t VALUES(1, 1, 'x', 10);
+    CREATE TRIGGER tu BEFORE UPDATE OF a ON t WHEN new.a < 5 BEGIN
+        INSERT INTO log VALUES((SELECT count(*) FROM log), old.a, old.b, old.c, new.a, new.b, new.c);
+        UPDATE t SET a = new.a + 1, c = old.c + new.c WHERE id = old.id;
+    END;
+    UPDATE t SET a = 2, b = 'y';
+    SELECT * FROM t;
+    SELECT * FROM log;
+}
+expect {
+    1|2|y|20
+    0|1|x|10|2|y|10
+    1|1|x|10|3|x|20
+    2|1|x|10|4|x|30
+}
+
+# A tree of rows: an UPDATE of a node updates its children, at each level.
+test recursive-update-trigger-tree {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE node(id INTEGER PRIMARY KEY, parent, val);
+    INSERT INTO node VALUES(1, NULL, 0), (2, 1, 0), (3, 1, 0), (4, 2, 0), (5, 2, 0), (6, 3, 0), (7, 6, 0);
+    CREATE TRIGGER prop AFTER UPDATE OF val ON node BEGIN
+        UPDATE node SET val = new.val + 1 WHERE parent = new.id;
+    END;
+    UPDATE node SET val = 10 WHERE id = 1;
+    SELECT * FROM node;
+}
+expect {
+    1||10
+    2|1|11
+    3|1|11
+    4|2|12
+    5|2|12
+    6|3|12
+    7|6|13
+}
+
+test recursive-update-trigger-tree-off {
+    CREATE TABLE node(id INTEGER PRIMARY KEY, parent, val);
+    INSERT INTO node VALUES(1, NULL, 0), (2, 1, 0), (3, 1, 0), (4, 2, 0), (5, 2, 0), (6, 3, 0), (7, 6, 0);
+    CREATE TRIGGER prop AFTER UPDATE OF val ON node BEGIN
+        UPDATE node SET val = new.val + 1 WHERE parent = new.id;
+    END;
+    UPDATE node SET val = 10 WHERE id = 1;
+    SELECT * FROM node;
+}
+expect {
+    1||10
+    2|1|11
+    3|1|11
+    4|2|0
+    5|2|0
+    6|3|0
+    7|6|0
+}
+
+# triggerC-9.2 of SQLite: each deleted row deletes the rows that point to it.
+test recursive-delete-trigger {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t9(a, b);
+    CREATE INDEX t9b ON t9(b);
+    INSERT INTO t9 VALUES(1, 0);
+    INSERT INTO t9 VALUES(2, 1);
+    INSERT INTO t9 VALUES(3, 2);
+    INSERT INTO t9 SELECT a + 3, a + 2 FROM t9;
+    INSERT INTO t9 SELECT a + 6, a + 5 FROM t9;
+    CREATE TRIGGER t9r1 AFTER DELETE ON t9 BEGIN
+        DELETE FROM t9 WHERE b = old.a;
+    END;
+    DELETE FROM t9 WHERE b = 4;
+    SELECT a FROM t9 ORDER BY a;
+}
+expect {
+    1
+    2
+    3
+    4
+}
+
+# Two triggers fire each other through two tables. Without the pragma, the
+# chain ends when it comes back to the first trigger.
+test recursive-triggers-through-two-tables {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE a(x);
+    CREATE TABLE b(x);
+    CREATE TRIGGER ta AFTER INSERT ON a WHEN new.x < 10 BEGIN INSERT INTO b VALUES(new.x + 1); END;
+    CREATE TRIGGER tb AFTER INSERT ON b WHEN new.x < 10 BEGIN INSERT INTO a VALUES(new.x + 1); END;
+    INSERT INTO a VALUES(0);
+    SELECT 'a', x FROM a UNION ALL SELECT 'b', x FROM b ORDER BY 2;
+}
+expect {
+    a|0
+    b|1
+    a|2
+    b|3
+    a|4
+    b|5
+    a|6
+    b|7
+    a|8
+    b|9
+    a|10
+}
+
+test recursive-triggers-off-through-two-tables {
+    CREATE TABLE a(x);
+    CREATE TABLE b(x);
+    CREATE TRIGGER ta AFTER INSERT ON a WHEN new.x < 10 BEGIN INSERT INTO b VALUES(new.x + 1); END;
+    CREATE TRIGGER tb AFTER INSERT ON b WHEN new.x < 10 BEGIN INSERT INTO a VALUES(new.x + 1); END;
+    INSERT INTO a VALUES(0);
+    SELECT 'a', x FROM a UNION ALL SELECT 'b', x FROM b ORDER BY 2;
+}
+expect {
+    a|0
+    b|1
+    a|2
+}
+
+# Each trigger fires for each row that the other one inserts. The trigger
+# that was created last fires first.
+test recursive-two-triggers-on-one-table {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(x, who);
+    CREATE TRIGGER a1 AFTER INSERT ON t WHEN new.x < 3 BEGIN INSERT INTO t VALUES(new.x + 1, 'a1'); END;
+    CREATE TRIGGER a2 AFTER INSERT ON t WHEN new.x < 3 BEGIN INSERT INTO t VALUES(new.x + 1, 'a2'); END;
+    INSERT INTO t VALUES(0, 'top');
+    SELECT * FROM t;
+}
+expect {
+    0|top
+    1|a2
+    2|a2
+    3|a2
+    3|a1
+    2|a1
+    3|a2
+    3|a1
+    1|a1
+    2|a2
+    3|a2
+    3|a1
+    2|a1
+    3|a2
+    3|a1
+}
+
+# The statement that fires the trigger has an OR clause, which the
+# statements of the trigger body take. So the body is compiled for this
+# conflict resolution, and it calls itself with it.
+test recursive-trigger-takes-or-clause-of-statement {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr AFTER INSERT ON t WHEN new.a < 6 BEGIN
+        INSERT INTO log VALUES(new.a);
+        INSERT INTO t VALUES(new.a + 1, 'n');
+        INSERT INTO t VALUES(new.a, 'dup');
+    END;
+    INSERT OR IGNORE INTO t VALUES(1, 'first');
+    SELECT * FROM t ORDER BY a;
+    SELECT group_concat(x) FROM log;
+}
+expect {
+    1|first
+    2|n
+    3|n
+    4|n
+    5|n
+    6|n
+    1,2,3,4,5
+}
+
+# The statement of the trigger body has an OR clause, so the body that it
+# fires is compiled for this conflict resolution. That body calls itself,
+# and the body without the OR clause.
+test recursive-trigger-body-with-or-clause {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    CREATE TABLE log(x, y);
+    CREATE TRIGGER tr AFTER INSERT ON t WHEN new.a < 6 BEGIN
+        INSERT INTO log VALUES(new.a, new.b);
+        INSERT OR IGNORE INTO t VALUES(new.a + 1, 'ignore');
+        INSERT OR IGNORE INTO t VALUES(new.a, 'dup');
+    END;
+    INSERT INTO t VALUES(1, 'plain');
+    SELECT * FROM t ORDER BY a;
+    SELECT * FROM log;
+}
+expect {
+    1|plain
+    2|ignore
+    3|ignore
+    4|ignore
+    5|ignore
+    6|ignore
+    1|plain
+    2|ignore
+    3|ignore
+    4|ignore
+    5|ignore
+}
+
+# Without an OR clause, the INSERT of the duplicate row fails at the deepest
+# level, and the statement makes no change.
+test recursive-trigger-error-undoes-the-statement {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr AFTER INSERT ON t WHEN new.a < 6 BEGIN
+        INSERT INTO log VALUES(new.a);
+        INSERT INTO t VALUES(new.a + 1, 'n');
+        INSERT INTO t VALUES(new.a, 'dup');
+    END;
+    INSERT INTO t VALUES(1, 'first');
+}
+expect error {
+    UNIQUE constraint failed: t.a
+}
+
+test recursive-trigger-raise-abort-at-depth {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(x);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+        SELECT RAISE(ABORT, 'stop at 7') WHERE new.x = 7;
+        INSERT INTO t VALUES(new.x + 1);
+    END;
+    INSERT INTO t VALUES(1);
+}
+expect error {
+    stop at 7
+}
+
+# last_insert_rowid() and changes() at each level of the recursion.
+test recursive-trigger-last-insert-rowid-and-changes {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(id INTEGER PRIMARY KEY, x);
+    CREATE TABLE log(lvl, lir, ch);
+    CREATE TRIGGER tr AFTER INSERT ON t WHEN new.x < 4 BEGIN
+        INSERT INTO log VALUES(new.x, last_insert_rowid(), changes());
+        INSERT INTO t(x) VALUES(new.x + 1);
+        INSERT INTO log VALUES(new.x, last_insert_rowid(), changes());
+    END;
+    INSERT INTO t(x) VALUES(1);
+    SELECT last_insert_rowid(), changes(), total_changes();
+    SELECT * FROM log;
+}
+expect {
+    1|1|10
+    1|1|0
+    2|2|1
+    3|3|1
+    3|4|1
+    2|3|1
+    1|2|1
+}
+
+# A subquery of the WHEN clause and of the body runs again at each level.
+test recursive-trigger-subqueries {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(x);
+    CREATE TABLE cfg(lim);
+    INSERT INTO cfg VALUES(5);
+    CREATE TABLE log(x, c, m);
+    CREATE TRIGGER tr AFTER INSERT ON t WHEN new.x < (SELECT lim FROM cfg) BEGIN
+        INSERT INTO log VALUES(new.x, (SELECT count(*) FROM t), (SELECT max(x) FROM t WHERE x IN (SELECT x FROM t)));
+        INSERT INTO t VALUES(new.x + 1);
+        INSERT INTO log VALUES(new.x, (SELECT count(*) FROM t), (SELECT max(x) FROM t));
+    END;
+    INSERT INTO t VALUES(1);
+    SELECT * FROM log;
+}
+expect {
+    1|1|1
+    2|2|2
+    3|3|3
+    4|4|4
+    4|5|5
+    3|5|5
+    2|5|5
+    1|5|5
+}
+
+test recursive-temp-triggers {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(x);
+    CREATE TEMP TRIGGER tr AFTER INSERT ON t WHEN new.x < 5 BEGIN INSERT INTO t VALUES(new.x + 1); END;
+    INSERT INTO t VALUES(1);
+    SELECT group_concat(x) FROM t;
+    CREATE TEMP TABLE tt(x);
+    CREATE TRIGGER ttr AFTER INSERT ON tt WHEN new.x < 5 BEGIN INSERT INTO tt VALUES(new.x + 1); END;
+    INSERT INTO tt VALUES(2);
+    SELECT group_concat(x) FROM tt;
+}
+expect {
+    1,2,3,4,5
+    2,3,4,5
+}
+
+test recursive-trigger-with-upsert {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t(k PRIMARY KEY, n);
+    CREATE TRIGGER tu AFTER UPDATE ON t WHEN new.n < 5 BEGIN
+        INSERT INTO t VALUES(new.k, 0) ON CONFLICT(k) DO UPDATE SET n = n + 1;
+    END;
+    CREATE TRIGGER ti AFTER INSERT ON t WHEN new.n < 3 BEGIN
+        INSERT INTO t VALUES(new.k, 9) ON CONFLICT(k) DO UPDATE SET n = n + 1;
+    END;
+    INSERT INTO t VALUES('a', 0);
+    SELECT * FROM t;
+}
+expect {
+    a|5
+}
+
+# triggerC-2.2 of SQLite, with a lower limit: the AFTER trigger doubles the
+# rows of the table at each level, and the BEFORE trigger skips each row
+# after 50 rows.
+test recursive-trigger-doubles-rows {
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE t22(x);
+    CREATE TRIGGER t22a AFTER INSERT ON t22 BEGIN
+        INSERT INTO t22 SELECT x + (SELECT max(x) FROM t22) FROM t22;
+    END;
+    CREATE TRIGGER t22b BEFORE INSERT ON t22 BEGIN
+        SELECT CASE WHEN (SELECT count(*) FROM t22) >= 50 THEN RAISE(IGNORE) ELSE NULL END;
+    END;
+    INSERT INTO t22 VALUES(1);
+    SELECT count(*), max(x) FROM t22;
+}
+expect {
+    50|50
+}
+
+# A trigger that an ON DELETE CASCADE action fires deletes the next parent
+# row, whose action fires the trigger again. Without the pragma, the trigger
+# does not fire while it runs, and the chain ends after one more parent row.
+test recursive-trigger-through-foreign-key-actions {
+    PRAGMA foreign_keys = ON;
+    PRAGMA recursive_triggers = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, n);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id) ON DELETE CASCADE);
+    CREATE TABLE log(x);
+    CREATE TRIGGER cad AFTER DELETE ON c BEGIN
+        INSERT INTO log VALUES('cad ' || old.id);
+        DELETE FROM p WHERE id = old.pid + 1;
+    END;
+    CREATE TRIGGER pad AFTER DELETE ON p BEGIN INSERT INTO log VALUES('pad ' || old.id); END;
+    INSERT INTO p VALUES(1, 'a'), (2, 'b'), (3, 'c'), (4, 'd');
+    INSERT INTO c VALUES(10, 1), (20, 2), (30, 3), (40, 4);
+    DELETE FROM p WHERE id = 1;
+    SELECT group_concat(x, ', ') FROM log;
+    SELECT count(*) FROM p;
+    SELECT count(*) FROM c;
+}
+expect {
+    cad 10, cad 20, cad 30, cad 40, pad 4, pad 3, pad 2, pad 1
+    0
+    0
+}
+
+test recursive-triggers-off-through-foreign-key-actions {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, n);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id) ON DELETE CASCADE);
+    CREATE TABLE log(x);
+    CREATE TRIGGER cad AFTER DELETE ON c BEGIN
+        INSERT INTO log VALUES('cad ' || old.id);
+        DELETE FROM p WHERE id = old.pid + 1;
+    END;
+    CREATE TRIGGER pad AFTER DELETE ON p BEGIN INSERT INTO log VALUES('pad ' || old.id); END;
+    INSERT INTO p VALUES(1, 'a'), (2, 'b'), (3, 'c'), (4, 'd');
+    INSERT INTO c VALUES(10, 1), (20, 2), (30, 3), (40, 4);
+    DELETE FROM p WHERE id = 1;
+    SELECT group_concat(x, ', ') FROM log;
+    SELECT * FROM p;
+    SELECT * FROM c;
+}
+expect {
+    cad 10, pad 2, pad 1
+    3|c
+    4|d
+    30|3
+    40|4
+}

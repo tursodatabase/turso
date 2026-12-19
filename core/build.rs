@@ -9,6 +9,14 @@ fn main() {
         host_shared_wal: { all(any(unix, target_os = "windows"), target_pointer_width = "64") },
     }
 
+    // An unoptimized build does not reuse stack slots, so it runs the
+    // instructions of a program in another way (see the dispatch loop of
+    // Program::normal_step).
+    println!("cargo::rustc-check-cfg=cfg(unoptimized)");
+    if env::var("OPT_LEVEL").as_deref() == Ok("0") {
+        println!("cargo::rustc-cfg=unoptimized");
+    }
+
     // Ensure Cargo reruns when this script or the reproducibility seed changes.
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-env-changed=SOURCE_DATE_EPOCH");

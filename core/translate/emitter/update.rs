@@ -11,7 +11,7 @@ use crate::schema::{Column, ColumnLayout, GeneratedType, Table};
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::plan::ColumnMask;
-use crate::translate::stmt_journal::any_effective_replace;
+use crate::translate::stmt_journal::{any_effective_replace, check_reads_changed_column};
 use crate::{
     ast, emit_explain,
     error::{SQLITE_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_PRIMARYKEY},
@@ -22,9 +22,10 @@ use crate::{
     sync::Arc,
     translate::{
         emitter::{
-            delete::emit_replace_delete, emit_cdc_autocommit_commit, emit_cdc_full_record,
-            emit_cdc_insns, emit_cdc_patch_record, emit_check_constraints,
-            emit_index_column_value_new_image, emit_index_column_value_old_image, emit_make_record,
+            delete::{emit_replace_delete, replace_fires_delete_triggers},
+            emit_cdc_autocommit_commit, emit_cdc_full_record, emit_cdc_insns,
+            emit_cdc_patch_record, emit_check_constraints, emit_index_column_value_new_image,
+            emit_index_column_value_old_image, emit_make_record,
             emit_partial_index_where_old_image, emit_program_for_select, OperationMode, Resolver,
             UpdateRowSource,
         },
@@ -33,7 +34,7 @@ use crate::{
             emit_constraint_values_output, emit_dml_partial_index_where, emit_returning_results,
             emit_returning_scan_back, emit_table_column, restore_returning_row_image_in_cache,
             seed_returning_row_image_in_cache, translate_expr, translate_expr_no_constant_opt,
-            walk_expr, NoConstantOptReason, ReturningBufferCtx, WalkControl,
+            NoConstantOptReason, ReturningBufferCtx,
         },
         fkeys::{
             affected_parent_fks_for_update, emit_fk_update_checks, fire_fk_update_actions,
@@ -1872,34 +1873,9 @@ fn emit_update_insns<'a>(
         }
 
         if !btree_table.check_constraints.is_empty() {
-            // As SQLite's checkConstraintUnchanged, a CHECK runs when it reads
-            // a column that the UPDATE changes, or the rowid when the UPDATE
-            // changes the rowid.
             let mut relevant_checks: Vec<CheckConstraint> = Vec::new();
             for check in &btree_table.check_constraints {
-                let mut reads_changed = false;
-                walk_expr(
-                    check.bound_expr(),
-                    &mut |e: &ast::Expr| -> Result<WalkControl> {
-                        reads_changed |= match e {
-                            ast::Expr::Column {
-                                column,
-                                is_rowid_alias,
-                                table: _table,
-                                database: _database,
-                            } => {
-                                affected_columns.get(*column) || (*is_rowid_alias && updates_rowid)
-                            }
-                            ast::Expr::RowId {
-                                table: _table,
-                                database: _database,
-                            } => updates_rowid,
-                            _ => false,
-                        };
-                        Ok(WalkControl::Continue)
-                    },
-                )?;
-                if reads_changed {
+                if check_reads_changed_column(check, &affected_columns, updates_rowid)? {
                     relevant_checks.push(check.clone());
                 }
             }
@@ -2352,10 +2328,10 @@ fn emit_update_index_and_fk_checks(
     let or_conflict = statement_or_conflict.unwrap_or(ResolveType::Abort);
     // =========================================================================
     // Three-phase index update — matches SQLite's separated architecture.
-    // Phase 1: Evaluate partial WHERE predicates, build new index keys,
-    //          and check unique constraints (with inline REPLACE deletion;
-    //          REPLACE indexes are ordered last, after all other indexes,
-    //          because they are the only mutative ones).
+    // Phase 1: Evaluate partial WHERE predicates of the new row, build new
+    //          index keys, and check unique constraints (with inline REPLACE
+    //          deletion; REPLACE indexes are ordered last, after all other
+    //          indexes, because they are the only mutative ones).
     // Phase 2: Delete old index entries from ALL indexes.
     // Phase 3: Insert new index entries into ALL indexes.
     // This ensures no index mutations happen until ALL constraint checks pass.
@@ -2367,7 +2343,6 @@ fn emit_update_index_and_fk_checks(
         record_reg: usize,
         idx_start_reg: usize,
         num_cols: usize,
-        old_satisfies_where: Option<usize>,
         new_satisfies_where: Option<usize>,
     }
 
@@ -2381,13 +2356,25 @@ fn emit_update_index_and_fk_checks(
             indexes_to_update.iter().map(|idx| idx.on_conflict),
         )
     });
-    let recheck_after_replace_reg = (any_replace
-        && connection.foreign_keys_enabled()
-        && t_ctx.resolver.with_schema(update_database_id, |s| {
-            s.has_child_fks(update_namespace.id, table_name)
-                || s.any_resolved_fks_referencing(update_namespace.id, table_name)
-        }))
-    .then(|| {
+    let replace_fires_triggers = target_table.table.btree().is_some_and(|btree_table| {
+        replace_fires_delete_triggers(
+            program,
+            &t_ctx.resolver,
+            update_namespace,
+            &btree_table,
+            connection,
+        )
+    });
+    // As in SQLite (regTrigCnt in sqlite3GenerateConstraintChecks), the
+    // constraints are checked again when a REPLACE delete can run foreign key
+    // actions or DELETE triggers, which can write a conflicting row.
+    let replace_runs_programs = replace_fires_triggers
+        || (connection.foreign_keys_enabled()
+            && t_ctx.resolver.with_schema(update_database_id, |s| {
+                s.has_child_fks(update_namespace.id, table_name)
+                    || s.any_resolved_fks_referencing(update_namespace.id, table_name)
+            }));
+    let recheck_after_replace_reg = (any_replace && replace_runs_programs).then(|| {
         let reg = program.alloc_register();
         program.emit_insn(Insn::Integer {
             value: 0,
@@ -2415,8 +2402,6 @@ fn emit_update_index_and_fk_checks(
             all_index_cursors,
             rowid_set_clause_reg.expect("rowid_set_clause_reg must be set"),
             beg,
-            check_rowid_not_exists_label
-                .expect("check_rowid_not_exists_label must be set when rowid is updated"),
             recheck_after_replace_reg,
             update_namespace,
             t_ctx,
@@ -2424,19 +2409,13 @@ fn emit_update_index_and_fk_checks(
     }
 
     // ---- Phase 1: Constraint checks + new key build ----
+    // Phase 1 does not read the row under update from the table cursor. A
+    // REPLACE delete moves the table cursor, and its triggers or foreign key
+    // actions can delete the row under update. As in SQLite, all checks run
+    // before the table cursor goes back to that row.
     let mut seen_replace = false;
     for (index, (idx_cursor_id, record_reg)) in indexes_to_update.iter().zip(index_cursors) {
-        let (old_satisfies_where, new_satisfies_where) = if index.where_clause.is_some() {
-            let old_satisfied_reg = emit_partial_index_where_old_image(
-                program,
-                &t_ctx.resolver,
-                table_references,
-                target_table_cursor_id,
-                internal_id,
-                index,
-            )?
-            .expect("index.where_clause was checked to be Some above");
-
+        let new_satisfies_where = if index.where_clause.is_some() {
             // Evaluate the partial index predicate against the NEW row image.
             // We use emit_dml_partial_index_where which properly sets up SelfTableContext::ForDML,
             // allowing resolve_union_from_column to find type definitions for custom type
@@ -2455,13 +2434,9 @@ fn emit_update_index_and_fk_checks(
                 &bt,
                 new_satisfied_reg,
             )?;
-
-            // now we have two registers that tell us whether or not the old and new values satisfy
-            // the partial index predicate, and we can use those to decide whether or not to
-            // delete/insert a new index entry for this partial index.
-            (Some(old_satisfied_reg), Some(new_satisfied_reg))
+            Some(new_satisfied_reg)
         } else {
-            (None, None)
+            None
         };
 
         // Build new index key for constraint checking and later insertion (Phase 3).
@@ -2585,13 +2560,6 @@ fn emit_update_index_and_fk_checks(
                     });
                 }
                 ResolveType::Replace => {
-                    let original_rowid_reg = program.alloc_register();
-                    program.emit_insn(Insn::Copy {
-                        src_reg: beg,
-                        dst_reg: original_rowid_reg,
-                        extra_amount: 0,
-                    });
-
                     // Seek to the conflicting row
                     let after_delete_label = program.allocate_label();
                     program.emit_insn(Insn::SeekRowid {
@@ -2600,12 +2568,23 @@ fn emit_update_index_and_fk_checks(
                         target_pc: after_delete_label, // Skip if row doesn't exist
                     });
 
+                    // As SQLite does (OP_CursorLock in
+                    // sqlite3GenerateConstraintChecks), the cursor of the UPDATE
+                    // is pinned while the DELETE triggers run. A trigger that
+                    // writes the table then fails with "constraint failed": the
+                    // UPDATE has read the row and the index keys that it writes,
+                    // and a change under it would leave wrong index entries.
+                    if replace_fires_triggers {
+                        program.emit_insn(Insn::CursorLock {
+                            cursor_id: target_table_cursor_id,
+                        });
+                    }
                     emit_replace_delete(
                         program,
                         &mut t_ctx.resolver,
                         connection,
                         table_references,
-                        &*target_table.table.require_btree()?,
+                        &target_table.table.require_btree()?,
                         target_table.internal_id,
                         target_table_cursor_id,
                         update_namespace,
@@ -2614,17 +2593,13 @@ fn emit_update_index_and_fk_checks(
                         t_ctx.cdc_cursor_id,
                         recheck_after_replace_reg,
                     )?;
+                    if replace_fires_triggers {
+                        program.emit_insn(Insn::CursorUnlock {
+                            cursor_id: target_table_cursor_id,
+                        });
+                    }
 
                     program.preassign_label_to_next_insn(after_delete_label);
-
-                    // Seek back to the original row we're updating. A foreign
-                    // key action run by the delete may have deleted it; then
-                    // skip it, like SQLite.
-                    program.emit_insn(Insn::SeekRowid {
-                        cursor_id: target_table_cursor_id,
-                        src_reg: original_rowid_reg,
-                        target_pc: skip_row_label,
-                    });
                 }
                 _ => {
                     // ABORT/FAIL/ROLLBACK behavior
@@ -2648,7 +2623,6 @@ fn emit_update_index_and_fk_checks(
             record_reg: *record_reg,
             idx_start_reg,
             num_cols,
-            old_satisfies_where,
             new_satisfies_where,
         });
     }
@@ -2669,18 +2643,17 @@ fn emit_update_index_and_fk_checks(
             all_index_cursors,
             rowid_set_clause_reg.expect("rowid_set_clause_reg must be set"),
             beg,
-            check_rowid_not_exists_label
-                .expect("check_rowid_not_exists_label must be set when rowid is updated"),
             recheck_after_replace_reg,
             update_namespace,
             t_ctx,
         )?;
     }
 
-    // Foreign key actions run by a REPLACE delete can insert a row that
-    // conflicts with the new row again. When any REPLACE delete ran, check the
-    // rowid and every UNIQUE index once more, failing with ABORT on a
-    // conflict, like SQLite's `sqlite3GenerateConstraintChecks`.
+    // The DELETE triggers and the foreign key actions of a REPLACE delete can
+    // write a row that conflicts with the new row again. When any REPLACE
+    // delete ran, check the rowid and every UNIQUE index once more, failing
+    // with ABORT on a conflict, like SQLite's `sqlite3GenerateConstraintChecks`.
+    // As in SQLite, the checks run also when the row under update is gone.
     if let Some(recheck_reg) = recheck_after_replace_reg {
         let recheck_done = program.allocate_label();
         program.emit_insn(Insn::IfNot {
@@ -2710,13 +2683,6 @@ fn emit_update_index_and_fk_checks(
                 ResolveType::Abort,
             );
             program.preassign_label_to_next_insn(rowid_ok);
-            // NotExists moved the table cursor off the row under update.
-            program.emit_insn(Insn::NotExists {
-                cursor: target_table_cursor_id,
-                rowid_reg: beg,
-                target_pc: check_rowid_not_exists_label
-                    .expect("check_rowid_not_exists_label must be set when rowid is updated"),
-            });
         }
         for (index, ctx) in indexes_to_update.iter().zip(idx_phase_ctxs.iter()) {
             if !index.unique {
@@ -2762,6 +2728,21 @@ fn emit_update_index_and_fk_checks(
         program.preassign_label_to_next_insn(recheck_done);
     }
 
+    // The REPLACE deletes and the checks of the rowid moved the table cursor.
+    // As in SQLite (sqlite3Update, after sqlite3GenerateConstraintChecks), it
+    // goes back to the row under update only after all the checks. The FK
+    // checks and Phase 2 read the old row from it. If a trigger or a foreign
+    // key action deleted the row, the UPDATE skips it. Without the label of a
+    // missing row, for example when a false WHERE clause makes the UPDATE read
+    // the table directly, it goes to the next row, as SQLite's labelContinue.
+    if rowid_replace || seen_replace {
+        program.emit_insn(Insn::NotExists {
+            cursor: target_table_cursor_id,
+            rowid_reg: beg,
+            target_pc: check_rowid_not_exists_label.unwrap_or(skip_row_label),
+        });
+    }
+
     // This is the first point where FK counter changes are safe:
     //
     // * `ON CONFLICT IGNORE` no-op paths for CHECK/PK/UNIQUE have already
@@ -2801,16 +2782,26 @@ fn emit_update_index_and_fk_checks(
     // ---- Phase 2: Delete old index entries ----
     // All constraint checks passed. Now safe to mutate indexes.
     for (index, ctx) in indexes_to_update.iter().zip(idx_phase_ctxs.iter()) {
-        let mut skip_delete_label = None;
-
-        if let Some(old_satisfied) = ctx.old_satisfies_where {
-            skip_delete_label = Some(program.allocate_label());
+        // As in SQLite (sqlite3GenerateRowIndexDelete), the WHERE of a partial
+        // index is evaluated for the old row here, where the table cursor is
+        // on the row under update.
+        let skip_delete_label = emit_partial_index_where_old_image(
+            program,
+            &t_ctx.resolver,
+            table_references,
+            target_table_cursor_id,
+            internal_id,
+            index,
+        )?
+        .map(|where_reg| {
+            let label = program.allocate_label();
             program.emit_insn(Insn::IfNot {
-                reg: old_satisfied,
-                target_pc: skip_delete_label.unwrap(),
+                reg: where_reg,
+                target_pc: label,
                 jump_if_null: true,
             });
-        }
+            label
+        });
 
         let num_regs = index.columns.len() + 1;
         let delete_start_reg = program.alloc_registers(num_regs);
@@ -2871,8 +2862,8 @@ fn emit_update_index_and_fk_checks(
     Ok(())
 }
 
-/// Delete the row that holds the new rowid, if it is not the row under update,
-/// then seek back to the row under update.
+/// Delete the row that holds the new rowid, if it is not the row under update.
+/// The table cursor stays where the delete leaves it.
 #[expect(clippy::too_many_arguments)]
 fn emit_rowid_replace<'a>(
     program: &mut ProgramBuilder,
@@ -2883,7 +2874,6 @@ fn emit_rowid_replace<'a>(
     all_index_cursors: &[(Arc<Index>, usize)],
     new_rowid_reg: usize,
     old_rowid_reg: usize,
-    row_not_found_label: BranchOffset,
     recheck_after_replace_reg: Option<usize>,
     update_namespace: NamespaceRef,
     t_ctx: &mut TranslateCtx<'a>,
@@ -2906,7 +2896,7 @@ fn emit_rowid_replace<'a>(
         &mut t_ctx.resolver,
         connection,
         table_references,
-        &*target_table.table.require_btree()?,
+        &target_table.table.require_btree()?,
         target_table.internal_id,
         target_table_cursor_id,
         update_namespace,
@@ -2916,11 +2906,6 @@ fn emit_rowid_replace<'a>(
         recheck_after_replace_reg,
     )?;
     program.preassign_label_to_next_insn(no_rowid_conflict_label);
-    program.emit_insn(Insn::NotExists {
-        cursor: target_table_cursor_id,
-        rowid_reg: old_rowid_reg,
-        target_pc: row_not_found_label,
-    });
     Ok(())
 }
 

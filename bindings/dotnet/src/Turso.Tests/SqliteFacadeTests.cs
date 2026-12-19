@@ -475,6 +475,17 @@ public class SqliteFacadeTests
     }
 
     [Test]
+    public void RecursiveTriggersPragmaShowsValueThatSqlSets()
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+
+        connection.ExecuteScalar<long>("PRAGMA recursive_triggers;").Should().Be(0);
+        connection.ExecuteNonQuery("PRAGMA recursive_triggers = 1;");
+        connection.ExecuteScalar<long>("PRAGMA recursive_triggers;").Should().Be(1);
+    }
+
+    [Test]
     public void ReadUncommittedTransactionSetsAndResetsPragma()
     {
         using var connection = new SqliteConnection("Data Source=:memory:;Cache=Shared");

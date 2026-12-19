@@ -16,6 +16,18 @@ PRAGMA pragma-name = value;
 PRAGMA pragma-name(value);
 ```
 
+A PRAGMA that turns a setting on or off, such as `foreign_keys`, reads its value as
+SQLite does. A value that starts with a digit is a 32-bit integer, and only its lowest
+byte counts: `1` and `2` turn the setting on, and `0`, `00`, `0.5` and `256` turn it
+off. A word turns the setting on only if it is `ON`, `YES` or `TRUE`, in any case. Any
+other value turns the setting off, also a negative number such as `-1`.
+
+A PRAGMA that sets an integer, such as `user_version` or `cache_size`, reads its value
+as SQLite does: as a 32-bit integer, from the leading digits of the text of the value.
+So `8.192e3` is 8, `'7'` and `'7abc'` are 7, and a word such as `abc` is 0. A value that
+does not fit in 32 bits is 0, for example `4294967297` or `0xffffffffffffffff`. A minus
+sign stops the hexadecimal form, so `-0x10` is 0.
+
 ## Database Metadata
 
 ### database_list
@@ -460,6 +472,31 @@ PRAGMA foreign_keys = OFF;
 
 Foreign key enforcement is off by default for SQLite compatibility. The PostgreSQL frontend has no `PRAGMA foreign_keys`, and it checks foreign keys by default.
 Changing this setting is a no-op while a transaction or savepoint is open.
+
+### recursive_triggers
+
+Reads or sets whether a trigger can fire again while it runs. The setting is off by
+default, and each connection has its own value.
+
+```sql
+PRAGMA recursive_triggers;        -- 0 (default)
+PRAGMA recursive_triggers = ON;
+PRAGMA recursive_triggers = OFF;
+```
+
+When the setting is off, a trigger does not fire while it runs: a change that a
+statement of the trigger makes to the table of the trigger, directly or through other
+triggers, does not fire it. Other triggers fire as usual. When the setting is on, a
+trigger also fires for these changes. Trigger programs and foreign key actions can run
+one inside the other up to 1000 levels. Past this limit, the statement fails with
+`too many levels of trigger recursion`.
+
+When the setting is on, a row that the `REPLACE` conflict resolution deletes also fires
+the `DELETE` triggers of its table, and the statements of these triggers use the
+`REPLACE` conflict resolution.
+
+A statement that was prepared before the setting changes is prepared again before it
+runs, as in SQLite.
 
 ### defer_foreign_keys
 

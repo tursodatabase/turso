@@ -261,6 +261,8 @@ void sqlite3_sleep(int _ms);
 
 int sqlite3_limit(sqlite3 *_db, int _id, int _new_value);
 
+#define SQLITE_LIMIT_TRIGGER_DEPTH 10
+
 void *sqlite3_malloc64(int _n);
 
 void sqlite3_free(void *_ptr);

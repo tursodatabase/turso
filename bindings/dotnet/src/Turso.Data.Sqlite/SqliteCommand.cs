@@ -774,8 +774,6 @@ public class SqliteCommand : DbCommand
 
     private static string RewriteUnsupportedPragmas(string normalized, string sql, SqliteConnection connection)
     {
-        if (normalized.Equals("PRAGMA recursive_triggers", StringComparison.OrdinalIgnoreCase))
-            return "SELECT " + (connection.RecursiveTriggers ? "1" : "0");
         if (TryParseReadUncommittedSetter(normalized, out _))
             return EmptyResultSql;
         if (normalized.Equals("PRAGMA read_uncommitted", StringComparison.OrdinalIgnoreCase))

@@ -149,6 +149,33 @@ BEGIN
 END;
 ```
 
+## Recursive Triggers
+
+By default, a trigger does not fire while it runs. If a statement in the body of a
+trigger changes the table of the trigger, directly or through other triggers, the
+trigger does not fire for this change. Other triggers fire as usual.
+
+With [`PRAGMA recursive_triggers = ON`](/docs/sql-reference/pragmas#recursive_triggers),
+a trigger also fires for the changes of its own statements. Use a `WHEN` clause or a
+condition in the body to stop the recursion:
+
+```sql
+PRAGMA recursive_triggers = ON;
+CREATE TABLE numbers (n INTEGER);
+CREATE TRIGGER count_up AFTER INSERT ON numbers WHEN NEW.n < 5
+BEGIN
+    INSERT INTO numbers VALUES (NEW.n + 1);
+END;
+INSERT INTO numbers VALUES (1);  -- inserts 1, 2, 3, 4 and 5
+```
+
+With this setting, a row that the `REPLACE` conflict resolution deletes also fires the
+`DELETE` triggers of its table.
+
+Trigger programs and foreign key actions can run one inside the other up to 1000
+levels. Past this limit, the statement fails with `too many levels of trigger
+recursion`.
+
 ## Examples
 
 ### Audit Logging Trigger

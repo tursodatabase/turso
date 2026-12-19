@@ -523,20 +523,16 @@ fn known_truth_value(expr: &ast::Expr) -> Option<bool> {
         ast::Expr::Literal(ast::Literal::True) => Some(true),
         ast::Expr::Literal(ast::Literal::False) => Some(false),
         ast::Expr::Literal(ast::Literal::Numeric(text)) => {
-            let value = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-                Some(hex) if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
-                    u32::from_str_radix(hex.trim_start_matches('0'), 16)
-                        .ok()
-                        .or_else(|| hex.bytes().all(|b| b == b'0').then_some(0))
-                        .filter(|v| v & 0x8000_0000 == 0)? as i64
-                }
-                Some(_) => return None,
-                None if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) => {
-                    text.parse::<i32>().ok()? as i64
-                }
-                None => return None,
+            // An integer token is decimal digits, or "0x" and hexadecimal
+            // digits. A token of a real number has no known truth value.
+            let is_integer = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+                Some(hex) => !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+                None => !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()),
             };
-            Some(value != 0)
+            if !is_integer {
+                return None;
+            }
+            crate::numeric::get_int32(text).map(|value| value != 0)
         }
         _ => None,
     }

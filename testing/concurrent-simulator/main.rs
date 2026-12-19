@@ -604,6 +604,8 @@ fn build_workloads_and_properties(args: &Args, swarm: Option<&SwarmConfig>) -> B
             (10, Box::new(IntegrityCheckWorkload)),
             (15, Box::new(ScanSimWriteWorkload)),
             (8, Box::new(ScanSimCompareWorkload)),
+            (10, Box::new(ReplaceSimWriteWorkload)),
+            (4, Box::new(ReplaceSimCompareWorkload)),
         ];
         let w = match swarm {
             Some(swarm) => {
@@ -635,6 +637,7 @@ fn build_workloads_and_properties(args: &Args, swarm: Option<&SwarmConfig>) -> B
         let mut extra_schema = fts_sim_schema();
         extra_schema.extend(upsert_sim_schema());
         extra_schema.extend(scan_sim_schema());
+        extra_schema.extend(replace_sim_schema());
         (w, p, extra_schema, vec![])
     }
 }

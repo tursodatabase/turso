@@ -26,7 +26,7 @@ select-statement
 
 With a plain `INSERT`, a constraint violation causes the statement to fail with an error. With `REPLACE`, the conflicting row is silently deleted and the new row takes its place.
 
-Because the conflicting row is deleted first, `REPLACE` may fire `DELETE` triggers on the old row and `INSERT` triggers on the new row.
+The new row fires the `INSERT` triggers of the table. The deleted row fires the `DELETE` triggers of the table only when [`PRAGMA recursive_triggers`](/docs/sql-reference/pragmas#recursive_triggers) is on, as in SQLite. The statements of these `DELETE` triggers then use the `REPLACE` conflict resolution.
 
 <Info>
 `REPLACE` deletes the entire conflicting row and inserts a new one. This means any columns not specified in the `REPLACE` statement receive their default values, not the values from the deleted row. If you want to keep existing column values while updating specific columns, use [INSERT ... ON CONFLICT DO UPDATE](/docs/sql-reference/statements/upsert) instead.

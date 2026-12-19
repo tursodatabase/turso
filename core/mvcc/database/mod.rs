@@ -1337,6 +1337,12 @@ pub(crate) struct TxSharedState {
     /// Hekaton Section 2.7: "AbortNow that other transactions can set to tell T to abort."
     /// It only goes from false to true.
     pub(super) abort_now: AtomicBool,
+    /// The number of entries in `pinned_tables`. A write reads it first, so
+    /// that it locks `pinned_tables` only when a cursor is pinned.
+    pinned_cursors: AtomicUsize,
+    /// The table of each pinned cursor of this transaction, once for each
+    /// cursor (see [CursorTrait::set_pinned]).
+    pinned_tables: Mutex<Vec<MVTableId>>,
 }
 
 impl TxSharedState {
@@ -1344,7 +1350,43 @@ impl TxSharedState {
         Self {
             writes: AtomicU64::new(0),
             abort_now: AtomicBool::new(false),
+            pinned_cursors: AtomicUsize::new(0),
+            pinned_tables: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Records that a cursor of this transaction on `table` is now pinned
+    /// (`pinned`), or is not pinned any more.
+    pub(super) fn set_cursor_pinned(&self, table: MVTableId, pinned: bool) {
+        let mut pinned_tables = self.pinned_tables.lock();
+        if pinned {
+            pinned_tables.push(table);
+        } else {
+            let position = pinned_tables
+                .iter()
+                .position(|pinned_table| *pinned_table == table);
+            turso_assert!(
+                position.is_some(),
+                "a cursor that is not pinned any more was pinned on its table"
+            );
+            if let Some(position) = position {
+                pinned_tables.swap_remove(position);
+            }
+        }
+        self.pinned_cursors
+            .store(pinned_tables.len(), Ordering::Release);
+    }
+
+    /// The number of pinned cursors of this transaction on `table`.
+    pub(super) fn pinned_cursors_on(&self, table: MVTableId) -> usize {
+        if self.pinned_cursors.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        self.pinned_tables
+            .lock()
+            .iter()
+            .filter(|pinned_table| **pinned_table == table)
+            .count()
     }
 }
 

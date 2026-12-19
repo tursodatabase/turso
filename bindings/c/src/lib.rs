@@ -2141,13 +2141,31 @@ pub unsafe extern "C" fn sqlite3_sleep(_ms: ffi::c_int) {
     stub!();
 }
 
+/// The id of the trigger depth limit for [sqlite3_limit].
+const SQLITE_LIMIT_TRIGGER_DEPTH: ffi::c_int = 10;
+
+/// Reads the limit `id` of the connection, and sets it to `new_value` if
+/// `new_value` is not negative. Returns the old limit. Only the trigger depth
+/// limit (SQLITE_LIMIT_TRIGGER_DEPTH) is implemented.
 #[no_mangle]
-pub unsafe extern "C" fn sqlite3_limit(
-    _db: *mut sqlite3,
-    _id: ffi::c_int,
-    _new_value: ffi::c_int,
+unsafe extern "C" fn sqlite3_limit(
+    db: *mut sqlite3,
+    id: ffi::c_int,
+    new_value: ffi::c_int,
 ) -> ffi::c_int {
-    stub!();
+    if id != SQLITE_LIMIT_TRIGGER_DEPTH {
+        stub!();
+    }
+    if db.is_null() {
+        return -1;
+    }
+    let db: &sqlite3 = &*db;
+    let inner = db.inner.lock().unwrap();
+    let old_limit = match usize::try_from(new_value) {
+        Ok(new_limit) => inner.conn.set_trigger_depth_limit(new_limit),
+        Err(_) => inner.conn.trigger_depth_limit(),
+    };
+    ffi::c_int::try_from(old_limit).expect("the trigger depth limit is at most 1000")
 }
 
 #[no_mangle]
@@ -4259,6 +4277,60 @@ mod tests {
             let msg = CStr::from_ptr(sqlite3_errmsg(db)).to_str().unwrap();
             assert_eq!(msg, "UNIQUE constraint failed: u.a");
             sqlite3_finalize(stmt);
+            sqlite3_close(db);
+        }
+    }
+
+    /// sqlite3_limit reads and sets the trigger depth limit of the
+    /// connection: it returns the old value, a negative value only reads it,
+    /// and a value above 1000 is lowered to 1000.
+    #[test]
+    fn test_sqlite3_limit_trigger_depth() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let limit = SQLITE_LIMIT_TRIGGER_DEPTH;
+            assert_eq!(sqlite3_limit(db, limit, -1), 1000);
+            assert_eq!(sqlite3_limit(db, limit, 1), 1000);
+            assert_eq!(sqlite3_limit(db, limit, -1), 1);
+            assert_eq!(
+                sqlite3_exec(
+                    db,
+                    c"PRAGMA recursive_triggers = ON; CREATE TABLE t(x);
+                      CREATE TRIGGER tr AFTER INSERT ON t WHEN new.x < 10 BEGIN
+                        INSERT INTO t VALUES (new.x + 1);
+                      END;"
+                        .as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(
+                sqlite3_exec(
+                    db,
+                    c"INSERT INTO t VALUES (9)".as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ),
+                SQLITE_ERROR
+            );
+            let msg = CStr::from_ptr(sqlite3_errmsg(db)).to_str().unwrap();
+            assert_eq!(msg, "too many levels of trigger recursion");
+            assert_eq!(sqlite3_limit(db, limit, 5000), 1);
+            assert_eq!(sqlite3_limit(db, limit, -1), 1000);
+            assert_eq!(
+                sqlite3_exec(
+                    db,
+                    c"INSERT INTO t VALUES (9)".as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ),
+                SQLITE_OK
+            );
             sqlite3_close(db);
         }
     }

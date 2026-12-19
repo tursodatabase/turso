@@ -1216,13 +1216,18 @@ fn insn_to_row(
                 param_registers,
                 ignore_jump_target,
                 program: subprogram,
+                skips_running_trigger: _,
+                when,
             } => {
                 let sql = subprogram
                     .prepared_program()
                     .expect("Program subprogram should be resolved before EXPLAIN")
                     .sql
                     .clone();
-                let comment = format!("subprogram={sql}");
+                let comment = match when {
+                    Some(when) => format!("subprogram={sql} if r[{when}]"),
+                    None => format!("subprogram={sql}"),
+                };
                 (
                     "Program",
                     // P1: first parent register that contains a param
@@ -1236,6 +1241,24 @@ fn insn_to_row(
                     comment,
                 )
             }
+            Insn::CursorLock { cursor_id } => (
+                "CursorLock",
+                *cursor_id as i64,
+                0,
+                0,
+                Value::build_text(""),
+                0,
+                String::new(),
+            ),
+            Insn::CursorUnlock { cursor_id } => (
+                "CursorUnlock",
+                *cursor_id as i64,
+                0,
+                0,
+                Value::build_text(""),
+                0,
+                String::new(),
+            ),
             Insn::ResetCount => (
                 "ResetCount",
                 0,

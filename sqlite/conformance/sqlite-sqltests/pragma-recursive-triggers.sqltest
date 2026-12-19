@@ -1,0 +1,218 @@
+@database :memory:
+
+# PRAGMA recursive_triggers reads and sets a flag of the connection. The flag
+# is OFF by default. SQLite reads the value with sqlite3GetBoolean: a value
+# that starts with a digit is a 32-bit integer, and only its low byte counts.
+# Other text is true only if it is ON, YES or TRUE.
+
+test recursive-triggers-default-off {
+    PRAGMA recursive_triggers;
+}
+expect {
+    0
+}
+
+test recursive-triggers-on-off {
+    PRAGMA recursive_triggers = ON;
+    PRAGMA recursive_triggers;
+    PRAGMA recursive_triggers = OFF;
+    PRAGMA recursive_triggers;
+}
+expect {
+    1
+    0
+}
+
+test recursive-triggers-call-form {
+    PRAGMA recursive_triggers(1);
+    PRAGMA recursive_triggers;
+}
+expect {
+    1
+}
+
+test recursive-triggers-table-valued-function {
+    SELECT * FROM pragma_recursive_triggers;
+    PRAGMA recursive_triggers = yes;
+    SELECT * FROM pragma_recursive_triggers;
+}
+expect {
+    0
+    1
+}
+
+test recursive-triggers-schema-prefix {
+    PRAGMA main.recursive_triggers = 1;
+    PRAGMA temp.recursive_triggers;
+}
+expect {
+    1
+}
+
+# The flag is not part of the transaction: ROLLBACK keeps the new value.
+test recursive-triggers-not-rolled-back {
+    BEGIN;
+    PRAGMA recursive_triggers = 1;
+    ROLLBACK;
+    PRAGMA recursive_triggers;
+}
+expect {
+    1
+}
+
+# Issue #13499: SQLite reads 00, 0.0 and 256 as false.
+test recursive-triggers-false-numbers-of-issue {
+    PRAGMA recursive_triggers = 1;
+    PRAGMA recursive_triggers = 00;
+    PRAGMA recursive_triggers;
+    PRAGMA recursive_triggers = 1;
+    PRAGMA recursive_triggers = 0.0;
+    PRAGMA recursive_triggers;
+    PRAGMA recursive_triggers = 1;
+    PRAGMA recursive_triggers = 256;
+    PRAGMA recursive_triggers;
+}
+expect {
+    0
+    0
+    0
+}
+
+# The low byte of 512 and of 2147483648 (which does not fit in 32 bits, so it
+# reads as 0) is 0. A negative number is false, because its text starts with
+# "-". 0.9 reads as 0.
+test recursive-triggers-false-numbers {
+    PRAGMA recursive_triggers = 1;
+    PRAGMA recursive_triggers = 512;
+    PRAGMA recursive_triggers;
+    PRAGMA recursive_triggers = 1;
+    PRAGMA recursive_triggers = 2147483648;
+    PRAGMA recursive_triggers;
+    PRAGMA recursive_triggers = 1;
+    PRAGMA recursive_triggers = 99999999999;
+    PRAGMA recursive_triggers;
+    PRAGMA recursive_triggers = 1;
+    PRAGMA recursive_triggers = -1;
+    PRAGMA recursive_triggers;
+    PRAGMA recursive_triggers = 1;
+    PRAGMA recursive_triggers = 0.9;
+    PRAGMA recursive_triggers;
+    PRAGMA recursive_triggers = 1;
+    PRAGMA recursive_triggers = 0x80000000;
+    PRAGMA recursive_triggers;
+    PRAGMA recursive_triggers = 1;
+    PRAGMA recursive_triggers = '0x100';
+    PRAGMA recursive_triggers;
+}
+expect {
+    0
+    0
+    0
+    0
+    0
+    0
+    0
+}
+
+test recursive-triggers-true-numbers {
+    PRAGMA recursive_triggers = 2;
+    PRAGMA recursive_triggers;
+    PRAGMA recursive_triggers = 0;
+    PRAGMA recursive_triggers = 511;
+    PRAGMA recursive_triggers;
+    PRAGMA recursive_triggers = 0;
+    PRAGMA recursive_triggers = +1;
+    PRAGMA recursive_triggers;
+    PRAGMA recursive_triggers = 0;
+    PRAGMA recursive_triggers = 1.5;
+    PRAGMA recursive_triggers;
+    PRAGMA recursive_triggers = 0;
+    PRAGMA recursive_triggers = 1e3;
+    PRAGMA recursive_triggers;
+    PRAGMA recursive_triggers = 0;
+    PRAGMA recursive_triggers = 0x10;
+    PRAGMA recursive_triggers;
+    PRAGMA recursive_triggers = 0;
+    PRAGMA recursive_triggers = 2147483647;
+    PRAGMA recursive_triggers;
+    PRAGMA recursive_triggers = 0;
+    PRAGMA recursive_triggers = '1abc';
+    PRAGMA recursive_triggers;
+}
+expect {
+    1
+    1
+    1
+    1
+    1
+    1
+    1
+    1
+}
+
+test recursive-triggers-true-words {
+    PRAGMA recursive_triggers = yes;
+    PRAGMA recursive_triggers;
+    PRAGMA recursive_triggers = 0;
+    PRAGMA recursive_triggers = TRUE;
+    PRAGMA recursive_triggers;
+    PRAGMA recursive_triggers = 0;
+    PRAGMA recursive_triggers = 'On';
+    PRAGMA recursive_triggers;
+    PRAGMA recursive_triggers = 0;
+    PRAGMA recursive_triggers = "on";
+    PRAGMA recursive_triggers;
+    PRAGMA recursive_triggers = 0;
+    PRAGMA recursive_triggers = [yes];
+    PRAGMA recursive_triggers;
+}
+expect {
+    1
+    1
+    1
+    1
+    1
+}
+
+# A word other than ON, YES and TRUE is false, also FULL and EXTRA, and text
+# that starts with a space or a sign.
+test recursive-triggers-false-words {
+    PRAGMA recursive_triggers = 1;
+    PRAGMA recursive_triggers = no;
+    PRAGMA recursive_triggers;
+    PRAGMA recursive_triggers = 1;
+    PRAGMA recursive_triggers = false;
+    PRAGMA recursive_triggers;
+    PRAGMA recursive_triggers = 1;
+    PRAGMA recursive_triggers = full;
+    PRAGMA recursive_triggers;
+    PRAGMA recursive_triggers = 1;
+    PRAGMA recursive_triggers = 'extra';
+    PRAGMA recursive_triggers;
+    PRAGMA recursive_triggers = 1;
+    PRAGMA recursive_triggers = default;
+    PRAGMA recursive_triggers;
+    PRAGMA recursive_triggers = 1;
+    PRAGMA recursive_triggers = on1;
+    PRAGMA recursive_triggers;
+    PRAGMA recursive_triggers = 1;
+    PRAGMA recursive_triggers = ' 1';
+    PRAGMA recursive_triggers;
+    PRAGMA recursive_triggers = 1;
+    PRAGMA recursive_triggers = '+1';
+    PRAGMA recursive_triggers;
+    PRAGMA recursive_triggers = 1;
+    PRAGMA recursive_triggers = '';
+    PRAGMA recursive_triggers;
+}
+expect {
+    0
+    0
+    0
+    0
+    0
+    0
+    0
+    0
+    0
+}
