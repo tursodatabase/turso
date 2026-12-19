@@ -700,7 +700,8 @@ fn commit_hook_that_refuses_rolls_back_the_transaction(db: TempDatabase) {
     assert_eq!(log.take(), ["COMMIT", "ROLLBACK"]);
     assert!(in_autocommit(&conn));
 
-    // So does the RELEASE that ends a transaction.
+    // So does the RELEASE that ends a transaction, but as in SQLite,
+    // autocommit mode stays off. The open transaction has no changes.
     conn.execute("SAVEPOINT s; INSERT INTO t2(rowid, a, b) VALUES(4, 10, 11);")
         .unwrap();
     assert!(matches!(
@@ -708,6 +709,8 @@ fn commit_hook_that_refuses_rolls_back_the_transaction(db: TempDatabase) {
         LimboError::CommitHookRollback
     ));
     assert_eq!(log.take(), ["INSERT main t2 4", "COMMIT", "ROLLBACK"]);
+    assert!(!in_autocommit(&conn));
+    assert_eq!(log.run(&conn, "COMMIT"), [] as [&str; 0]);
     assert!(in_autocommit(&conn));
 
     log.refuse_commits(false);
@@ -717,6 +720,61 @@ fn commit_hook_that_refuses_rolls_back_the_transaction(db: TempDatabase) {
         ["INSERT main t2 5", "COMMIT"]
     );
     assert_eq!(count_rows(&conn, "t2"), 2);
+}
+
+/// When the commit hook refuses the commit of a RELEASE, SQLite's
+/// OP_Savepoint rolls back the transaction but sets autocommit off again.
+/// The expected calls and states are those of SQLite 3.50.4.
+#[turso_macros::test(mvcc)]
+fn a_refused_commit_of_release_leaves_autocommit_off(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(a INTEGER PRIMARY KEY)")
+        .unwrap();
+    let log = HookLog::install(&conn);
+    log.refuse_commits(true);
+    let refuse_release = |rowid: i64| {
+        assert_eq!(
+            log.run(
+                &conn,
+                &format!("SAVEPOINT s1; INSERT INTO t VALUES({rowid});")
+            ),
+            [format!("INSERT main t {rowid}")]
+        );
+        assert!(matches!(
+            conn.execute("RELEASE s1").unwrap_err(),
+            LimboError::CommitHookRollback
+        ));
+        assert_eq!(log.take(), ["COMMIT", "ROLLBACK"]);
+        assert!(!in_autocommit(&conn));
+        assert_eq!(count_rows(&conn, "t"), 0);
+    };
+
+    refuse_release(1);
+    // The transaction is open, so BEGIN fails, and ROLLBACK calls the
+    // rollback hook.
+    assert_eq!(
+        conn.execute("BEGIN").unwrap_err().to_string(),
+        "cannot start a transaction within a transaction"
+    );
+    assert_eq!(log.run(&conn, "ROLLBACK"), ["ROLLBACK"]);
+    assert!(in_autocommit(&conn));
+
+    // The transaction wrote nothing, so COMMIT calls no commit hook.
+    refuse_release(2);
+    assert_eq!(log.run(&conn, "COMMIT"), [] as [&str; 0]);
+    assert!(in_autocommit(&conn));
+
+    // A write after the refused RELEASE is part of the open transaction.
+    refuse_release(3);
+    log.refuse_commits(false);
+    assert_eq!(
+        log.run(&conn, "INSERT INTO t VALUES(4)"),
+        ["INSERT main t 4"]
+    );
+    assert!(!in_autocommit(&conn));
+    assert_eq!(log.run(&conn, "COMMIT"), ["COMMIT"]);
+    assert!(in_autocommit(&conn));
+    assert_eq!(count_rows(&conn, "t"), 1);
 }
 
 #[turso_macros::test(mvcc)]

@@ -5969,7 +5969,7 @@ pub(super) fn op_savepoint(
             // op_auto_commit after the savepoint was already removed. On
             // re-entry, resume that commit instead of looking up the savepoint again.
             if !matches!(state.commit_state, CommitState::Ready) {
-                return op_auto_commit(program, state, &release_commit_insn(), connection, pager);
+                return commit_for_release(program, state, connection, pager);
             }
             let release_result = if let Some(mv_store) = mv_store.as_ref() {
                 match conn.get_mv_tx_id() {
@@ -5998,13 +5998,7 @@ pub(super) fn op_savepoint(
                         SavepointMirror::Release(name),
                     )?;
                     // This means that releasing the savepoint caused the transaction to commit, so we need to auto-commit here.
-                    return op_auto_commit(
-                        program,
-                        state,
-                        &release_commit_insn(),
-                        connection,
-                        pager,
-                    );
+                    return commit_for_release(program, state, connection, pager);
                 }
             }
 
@@ -6079,6 +6073,22 @@ pub(super) fn op_savepoint(
             Ok(InsnFunctionStepResult::Step)
         }
     }
+}
+
+/// Commits the transaction for a RELEASE of its outermost savepoint. When
+/// the commit hook refuses the commit, the transaction rolls back, but
+/// autocommit stays off, as in SQLite's OP_Savepoint.
+fn commit_for_release(
+    program: &Program,
+    state: &mut ProgramState,
+    connection: &Arc<Connection>,
+    pager: &Arc<Pager>,
+) -> InsnResult {
+    let result = op_auto_commit(program, state, &release_commit_insn(), connection, pager);
+    if matches!(&result, Err(err) if matches!(**err, LimboError::CommitHookRollback)) {
+        state.release_commit_refused = true;
+    }
+    result
 }
 
 fn release_commit_insn() -> Insn {

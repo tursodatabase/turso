@@ -1266,6 +1266,10 @@ pub struct ProgramState {
     /// Whether this run of the statement called the commit hook. A commit
     /// that waits for IO runs again, and must not call the hook again.
     commit_hook_called: bool,
+    /// Whether the commit hook refused the commit that a RELEASE started. As
+    /// in SQLite's OP_Savepoint, the transaction then rolls back, but
+    /// autocommit stays off, as if the transaction had started again.
+    release_commit_refused: bool,
     /// The state of an EXPLAIN that also shows its subprograms. Only EXPLAIN uses it, and a
     /// prepared statement keeps its program state for as long as it exists, so the first
     /// EXPLAIN step makes it.
@@ -1449,6 +1453,7 @@ impl ProgramState {
             populate_matviews_state: None,
             auto_txn_cleanup: TxnCleanup::None,
             commit_hook_called: false,
+            release_commit_refused: false,
             fk_deferred_violations_when_stmt_started: Default::default(),
             fk_violations: StmtFkViolations::default(),
             rowsets: None,
@@ -1673,6 +1678,7 @@ impl ProgramState {
         self.populate_matviews_state = None;
         self.auto_txn_cleanup = TxnCleanup::None;
         self.commit_hook_called = false;
+        self.release_commit_refused = false;
         self.fk_violations.clear();
         self.fk_deferred_violations_when_stmt_started = Default::default();
         if let Some(rowsets) = self.rowsets.as_deref_mut() {
@@ -4449,6 +4455,18 @@ impl Program {
                             // All deferred FK violations are undone by the
                             // full rollback.
                             connection.clear_deferred_fk_violations();
+                            if state.release_commit_refused {
+                                state.release_commit_refused = false;
+                                // SQLite's OP_Savepoint sets autocommit off
+                                // again after the rollback, like a BEGIN.
+                                if connection.mv_store().is_some() {
+                                    connection.set_tx_state(TransactionState::Pending {
+                                        concurrent: false,
+                                    });
+                                }
+                                connection
+                                    .start_explicit_transaction(pager.io.current_time_wall_clock());
+                            }
                         }
                         ErrorAction::Fail => {
                             // FAIL: Don't rollback the transaction.
