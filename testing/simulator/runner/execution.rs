@@ -17,7 +17,7 @@ use turso_core::{Connection, LimboError, Result, Value};
 ///   retries. The simulator's outer loop treats them as transient and
 ///   moves on (no progress to undo because the engine never acquired
 ///   the resource).
-/// - ParseError("sequence \"...\" does not exist"): cross-connection
+/// - UndefinedSequence: cross-connection
 ///   schema-lag artifact. Connection A's `CREATE SEQUENCE` commits;
 ///   connection B picks the seq from the model and runs `nextval`
 ///   before B's connection schema reparse has observed A's commit.
@@ -33,10 +33,7 @@ fn is_recoverable_tx_error(err: &LimboError) -> bool {
             | LimboError::NoActiveTransaction { .. }
             | LimboError::Busy
             | LimboError::BusySnapshot
-    ) || matches!(
-        err,
-        LimboError::ParseError(msg)
-            if msg.starts_with("sequence \"") && msg.contains("does not exist")
+            | LimboError::UndefinedSequence { .. }
     )
 }
 

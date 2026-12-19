@@ -995,6 +995,8 @@ impl DatabaseReplayGenerator {
             Ok(statement) => statement,
             Err(
                 error @ (turso_core::LimboError::ParseError(_)
+                | turso_core::LimboError::UndefinedTable(_)
+                | turso_core::LimboError::UndefinedSequence { .. }
                 | turso_core::LimboError::LexerError(_)),
             ) => {
                 tracing::warn!("skip DDL `{ddl}` that core refuses: {error}");

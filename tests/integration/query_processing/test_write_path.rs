@@ -920,7 +920,7 @@ fn test_wal_bad_frame(tmp_db: TempDatabase) -> anyhow::Result<()> {
                 dbg!(&error);
                 let panic_msg = error.downcast_ref::<LimboError>().unwrap();
                 let msg = match panic_msg {
-                    LimboError::ParseError(message) => message,
+                    LimboError::UndefinedTable(message) => message,
                     _ => panic!("Unexpected panic message: {panic_msg}"),
                 };
 

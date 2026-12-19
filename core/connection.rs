@@ -1253,10 +1253,7 @@ impl Connection {
         self: &Arc<Connection>,
         err: &LimboError,
     ) -> Result<bool> {
-        let LimboError::ParseError(msg) = err else {
-            return Ok(false);
-        };
-        if !msg.contains("no such table") && !msg.contains("table not found") {
+        if !matches!(err, LimboError::UndefinedTable(_)) {
             return Ok(false);
         }
         if self.get_tx_state() != TransactionState::None {
@@ -4105,8 +4102,8 @@ impl Connection {
         &self,
         name: &str,
     ) -> Result<(NamespaceRef, Arc<crate::schema::Sequence>)> {
-        let not_found = |seq_name: &str| {
-            LimboError::ParseError(format!("sequence \"{seq_name}\" does not exist"))
+        let not_found = |seq_name: &str| LimboError::UndefinedSequence {
+            name: seq_name.to_string(),
         };
         let get = |namespace: NamespaceRef, seq_name: &str| {
             self.with_schema(namespace.database_id, |schema| {

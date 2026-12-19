@@ -213,7 +213,7 @@ impl DatabaseTape {
             format!("SELECT version FROM turso_cdc_version WHERE table_name = '{cdc_table}'");
         let mut stmt = match connection.prepare(&query) {
             Ok(stmt) => stmt,
-            Err(turso_core::LimboError::ParseError(err)) if err.contains("no such table") => {
+            Err(turso_core::LimboError::UndefinedTable(_)) => {
                 return Ok(turso_core::CdcVersion::V1)
             }
             Err(err) => return Err(err.into()),
@@ -536,7 +536,7 @@ impl DatabaseChangesIterator {
             );
             let stmt = match self.conn.prepare(&query) {
                 Ok(stmt) => stmt,
-                Err(LimboError::ParseError(err)) if err.contains("no such table") => return Ok(()),
+                Err(LimboError::UndefinedTable(_)) => return Ok(()),
                 Err(err) => return Err(err.into()),
             };
             self.query_stmt = Some(stmt);
