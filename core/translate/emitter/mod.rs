@@ -605,17 +605,20 @@ impl<'a> Resolver<'a> {
         fork
     }
 
-    /// Counts a SELECT until the binder leaves its scope.
+    /// Counts a SELECT until the binder leaves its scope. Check the stack
+    /// before entering the scope so an error leaves the counters unchanged.
     pub(super) fn enter_nested_query(&self) -> Result<NestedQueryGuard<'_>> {
         let depth = self.fork_shared.query_nesting_depth.get();
         if self.remaining_query_depth() == 0 {
             return Err(query_nested_too_deeply_error());
         }
+        let stack = crate::stack::check_stack_depth()?;
         self.fork_shared.query_nesting_depth.set(depth + 1);
         self.required_permissions.enter_query();
         Ok(NestedQueryGuard {
             depth: &self.fork_shared.query_nesting_depth,
             required_permissions: &self.required_permissions,
+            _stack: stack,
         })
     }
 
@@ -1018,6 +1021,8 @@ fn keep_spare_register_columns(mut map: HashMap<usize, RegisterColumn>) {
 pub(super) struct NestedQueryGuard<'r> {
     depth: &'r Cell<usize>,
     required_permissions: &'r RequiredPermissions,
+    /// Keeps the stack reserve until the binder leaves this query.
+    _stack: crate::stack::StackCheckGuard,
 }
 
 impl Drop for NestedQueryGuard<'_> {

@@ -35,8 +35,8 @@ use turso_core::{Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
 use turso_pg_catalog::errcodes::{
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INTERNAL_ERROR,
-    ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_OBJECT,
-    ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
+    ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_STATEMENT_TOO_COMPLEX, ERRCODE_UNDEFINED_COLUMN,
+    ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_catalog::{
     CatalogTable, PgAttrdef, PgConstraint, PgDepend, PgDescription, PgEnum, PgIndex, PgInitPrivs,
@@ -126,11 +126,18 @@ impl Dialect for PostgresDialect {
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<turso_core::ast::Cmd>, usize)> {
-        // Engine-generated helper statements and pragmas are canonical SQLite
-        // text that pg_query rejects, so anything the PostgreSQL parser cannot
-        // handle falls back to SQLite parsing.
-        let Ok(parse_result) = turso_pg_parser::parse(sql) else {
-            return self.parse_internal(sql);
+        // Engine-generated helpers and pragmas can use SQLite syntax.
+        // Retrying a depth error can exhaust the stack in the SQLite parser.
+        let fallback = |error| match error {
+            turso_pg_parser::ParseError::Sqlstate {
+                sqlstate: ERRCODE_STATEMENT_TOO_COMPLEX,
+                ..
+            } => Err(sql_parse_error(error)),
+            _ => self.parse_internal(sql),
+        };
+        let parse_result = match turso_pg_parser::parse(sql) {
+            Ok(parsed) => parsed,
+            Err(error) => return fallback(error),
         };
         let stmts = &parse_result.protobuf.stmts;
         if stmts.is_empty() {
@@ -148,7 +155,7 @@ impl Dialect for PostgresDialect {
             turso_pg_parser::translator::PostgreSQLTranslator::new().with_source_text(sql);
         match translator.translate_with_prereqs(&parse_result) {
             Ok(translated) => Ok((Some(translated.cmd), consumed)),
-            Err(_) => self.parse_internal(sql),
+            Err(error) => fallback(error),
         }
     }
 
