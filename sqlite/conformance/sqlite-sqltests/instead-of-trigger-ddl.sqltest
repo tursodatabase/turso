@@ -280,6 +280,20 @@ expect error {
     ^error in trigger tr after rename: no such column: NEW\.b$
 }
 
+# The check after a rename also reads the TEMP triggers on a view of the
+# main database, as SQLite's renameTestSchema reads the temp schema.
+test rename-column-that-temp-instead-of-trigger-reads-through-main-view {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    CREATE TEMP TRIGGER tr INSTEAD OF INSERT ON main.v BEGIN
+        INSERT INTO t VALUES(NEW.a, NEW.b);
+    END;
+    ALTER TABLE t RENAME COLUMN b TO c;
+}
+expect error {
+    ^error in trigger tr after rename: no such column: NEW\.b$
+}
+
 test rename-column-keeps-view-column-of-alias {
     CREATE TABLE t(a, b);
     CREATE TABLE log(x);
