@@ -2,43 +2,44 @@
 
 #[cfg(feature = "test_assign")]
 use turso_core::ast;
-use turso_core::schema::{SqliteTriggerData, Trigger};
+use turso_core::schema::{Schema, SqliteTriggerData, Trigger};
 use turso_core::trigger_body::TriggerBodyBuilder;
-use turso_core::Result;
-use turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED;
+use turso_core::{LimboError, Result};
 
-use crate::error::sqlstate_error;
+use crate::sql_functions::Body;
 use crate::triggers::PgTriggerData;
 
-/// Writes the commands of `trigger` into `builder`, in their order. The parser
-/// of tursopg falls back to the parser of core, so a trigger of
-/// `sqlite_schema` can have commands in the syntax of core. Such a command
-/// runs as in a SQLite trigger.
+/// Writes the body of `trigger` into `builder`. A trigger of `pg_trigger`
+/// runs its trigger function, which `schema` has. A trigger of
+/// `sqlite_schema` runs its commands in their order. The parser of tursopg
+/// falls back to the parser of core, so such a trigger can have commands in
+/// the syntax of core. Such a command runs as in a SQLite trigger.
 pub(crate) fn compile_trigger_body(
+    schema: &Schema,
     trigger: &Trigger,
     builder: &mut TriggerBodyBuilder<'_>,
 ) -> Result<()> {
-    // FIXME(pg-plpgsql): The body of a trigger of pg_trigger calls its
-    // trigger function, and tursopg cannot run one. A compiled PL/pgSQL
-    // function replaces this refusal.
-    if PgTriggerData::of(trigger).is_some() {
-        return Err(sqlstate_error(
-            ERRCODE_FEATURE_NOT_SUPPORTED,
-            format!(
-                "the statement fires trigger \"{}\", and tursopg cannot run a trigger function yet",
-                trigger.name
-            ),
-            None,
-        ));
+    if let Some(data) = PgTriggerData::of(trigger) {
+        let function = data.function(schema)?;
+        // CREATE TRIGGER takes only a trigger function, and CREATE OR REPLACE
+        // FUNCTION keeps the return type of a function.
+        let Body::Trigger(returned) = function.definition()?.body else {
+            return Err(LimboError::Corrupt(format!(
+                "trigger \"{}\" executes function {}, which is not a trigger function",
+                trigger.name, function.name
+            )));
+        };
+        let table = data.table(schema);
+        return crate::plpgsql::write_trigger_body(returned, trigger, &table, builder);
     }
     for command in &SqliteTriggerData::of(trigger).commands {
-        // FIXME(pg-plpgsql): tursopg cannot run a trigger function. In a test
-        // build, the parser makes the trigger `EXECUTE FUNCTION
-        // test_assign(...)` with one command `SELECT test_assign('column',
-        // value)` for each assignment. The body runs this command as
-        // `NEW.column := value`, as the PL/pgSQL function test_assign of the
-        // tests does. A compiled PL/pgSQL function will write its assignments
-        // to NEW in place of these commands.
+        // FIXME(pg-plpgsql): tursopg cannot run an assignment to NEW in a
+        // trigger function. In a test build, the parser makes the trigger
+        // `EXECUTE FUNCTION test_assign(...)` with one command `SELECT
+        // test_assign('column', value)` for each assignment. The body runs
+        // this command as `NEW.column := value`, as the PL/pgSQL function
+        // test_assign of the tests does. A compiled PL/pgSQL function will
+        // write its assignments to NEW in place of these commands.
         #[cfg(feature = "test_assign")]
         if let Some((column, value)) = test_assignment(command) {
             builder.append_new_row_assignment(&column, value.clone())?;
