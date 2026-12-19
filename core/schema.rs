@@ -8597,7 +8597,7 @@ pub fn create_table(
                     )
                 });
                 col.identity = identity_col;
-                col.ty_params = ty_params;
+                col.ty_params = ty_params.into_boxed_slice();
                 if let Some(t) = col_type.as_ref() {
                     col.apply_written_type(t);
                 }
@@ -9198,9 +9198,11 @@ pub struct Column {
     pub ty_str: String,
     /// The type name as written in the CREATE TABLE statement, when it is not
     /// the same as `ty_str`, which has its quotes removed and may not be
-    /// valid SQL, e.g. `[x] INT` has the declared type `x] IN`.
-    written_ty_str: Option<String>,
-    pub ty_params: std::vec::Vec<Box<Expr>>,
+    /// valid SQL, e.g. `[x] INT` has the declared type `x] IN`. A boxed `str`,
+    /// as `ty_params` is a boxed slice, because the column does not change
+    /// them, and each column of each table of each schema keeps them.
+    written_ty_str: Option<Box<str>>,
+    pub ty_params: Box<[Box<Expr>]>,
     /// The DEFAULT as written. [Column::bound_default] has it bound.
     pub default: Option<Box<Expr>>,
     /// The DEFAULT bound by [Schema::bind_schema_expressions] or by the
@@ -9428,7 +9430,7 @@ impl Column {
             name,
             ty_str,
             written_ty_str: None,
-            ty_params: std::vec::Vec::new(),
+            ty_params: Box::default(),
             default,
             default_bound: None,
             generated_type,
@@ -9581,7 +9583,7 @@ impl Column {
             )
         });
         col.identity = value.identity_kind();
-        col.ty_params = ty_params;
+        col.ty_params = ty_params.into_boxed_slice();
         if let Some(t) = value.col_type.as_ref() {
             col.apply_written_type(t);
         }
@@ -9593,7 +9595,7 @@ impl Column {
 
     fn apply_written_type(&mut self, written: &ast::Type) {
         if written.name != self.ty_str {
-            self.written_ty_str = Some(written.name.clone());
+            self.written_ty_str = Some(written.name.as_str().into());
         }
         if self.ty_str.is_empty() {
             self.override_affinity(Affinity::Numeric);
