@@ -1,7 +1,7 @@
 // This module contains code for emitting bytecode instructions for SQL query execution.
 // It handles translating high-level SQL operations into low-level bytecode that can be executed by the virtual machine.
 use super::{
-    catalog::{CatalogContext, DatabaseScopeContext},
+    catalog::CatalogContext,
     collate::{CollationSeq, TextCollation},
     compound_select::emit_program_for_compound_select,
     emitter::{
@@ -719,35 +719,9 @@ impl<'a> Resolver<'a> {
         trigger_name: String,
     ) -> Resolver<'a> {
         let fork = self.fork();
-        *fork.catalog.database_scope.borrow_mut() = Some(DatabaseScopeContext {
-            namespace,
-            kind: "trigger",
-            object_name: trigger_name,
-        });
+        fork.catalog
+            .enter_database_scope(namespace, "trigger", trigger_name);
         fork
-    }
-
-    /// Runs `f` with table resolution restricted to the database of the
-    /// trigger `trigger_name`, in `namespace`, as [Self::fork_for_trigger_body]
-    /// restricts it for the body. The statement that fires the trigger
-    /// compiles the WHEN clause of the trigger with this.
-    pub(super) fn with_trigger_scope<T>(
-        &mut self,
-        namespace: NamespaceRef,
-        trigger_name: String,
-        f: impl FnOnce(&mut Self) -> Result<T>,
-    ) -> Result<T> {
-        let previous = self
-            .catalog
-            .database_scope
-            .replace(Some(DatabaseScopeContext {
-                namespace,
-                kind: "trigger",
-                object_name: trigger_name,
-            }));
-        let result = f(self);
-        *self.catalog.database_scope.borrow_mut() = previous;
-        result
     }
 
     /// Restrict table resolution to the view's own database while `f` runs,
