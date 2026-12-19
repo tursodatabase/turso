@@ -28,7 +28,9 @@ use crate::translate::expr::{
     NoConstantOptReason, QueryBindContext, ReturningBufferCtx,
 };
 use crate::translate::expr_context::ExprContext;
-use crate::translate::insert::{emit_insert_returning_row, emit_returning_subqueries};
+use crate::translate::insert::{
+    self, emit_insert_returning_row, emit_returning_subqueries, InsertTarget,
+};
 use crate::translate::plan::{
     ColumnUsedMask, EphemeralRowidMode, JoinedTable, NonFromClauseSubquery, Operation, Plan,
     QueryDestination, ResultSetColumn, SubqueryOrigin, TableReferences,
@@ -206,9 +208,9 @@ pub(super) fn bind_insert(
         !returning.is_empty(),
         connection,
     )?;
-    let (column_values, rowid_value) = bind_insert_columns(&table, &columns)?;
     // The number of names of the column list, None without a list.
     let value_count = (!columns.is_empty()).then_some(columns.len());
+    let (column_values, rowid_value) = insert_value_positions(&table, columns)?;
     let (source, upsert) = match body {
         InsertBody::DefaultValues => (InsertSource::DefaultValues, None),
         InsertBody::Select(mut select, upsert) => {
@@ -845,32 +847,25 @@ fn check_writable(
 }
 
 /// The position in a source row of the value of each column of the view, and
-/// the position of the value of the rowid, for the column list `names`. A
-/// name that is in the list twice takes the first value, as in SQLite.
-fn bind_insert_columns(
-    table: &BTreeTable,
-    names: &[ast::Name],
+/// the position of the value of the rowid, for the column list `names`, as
+/// INSERT on a table binds it (see [insert::bind_insert_columns]). A name
+/// that is in the list twice takes the first value, as in SQLite. The caller
+/// checks the number of the values after it binds them.
+fn insert_value_positions(
+    table: &Arc<BTreeTable>,
+    names: Vec<ast::Name>,
 ) -> Result<(Vec<Option<usize>>, Option<usize>)> {
-    if names.is_empty() {
-        return Ok(((0..table.columns().len()).map(Some).collect(), None));
-    }
+    let targets = insert::bind_insert_columns(&Table::BTree(table.clone()), names, None)?;
     let mut column_values = vec![None; table.columns().len()];
     let mut rowid_value = None;
-    let rules = table.name.rules();
-    for (position, name) in names.iter().enumerate() {
-        if let Some((index, _)) = table.get_column(name.as_str()) {
-            column_values[index].get_or_insert(position);
-        } else if ROWID_STRS
-            .iter()
-            .any(|rowid| crate::schema::ident::same(rules, rowid, name.as_str()))
-        {
-            rowid_value.get_or_insert(position);
-        } else {
-            bail_parse_error!(
-                "table {} has no column named {}",
-                table.name.as_str(),
-                name.as_str()
-            );
+    for (position, target) in targets.into_iter().enumerate() {
+        match target {
+            InsertTarget::Column(index) => {
+                column_values[index].get_or_insert(position);
+            }
+            InsertTarget::Rowid(_) => {
+                rowid_value.get_or_insert(position);
+            }
         }
     }
     Ok((column_values, rowid_value))

@@ -479,7 +479,7 @@ pub(super) fn bind_insert_statement(
         InsertSource::Query(query) => query.plan.select_result_columns().len(),
         _ => values.len(),
     };
-    let targets = bind_insert_columns(&table, columns, num_values)?;
+    let targets = bind_insert_columns(&table, columns, Some(num_values))?;
     let value_sources = if let InsertSource::Query(query) = &mut source {
         let targets = if table.is_strict() && !connection.writes_stored_values() {
             targets.iter().map(|target| target.column(&table)).collect()
@@ -3052,7 +3052,7 @@ impl InsertColumns {
 }
 
 /// A value can name an implicit rowid, which has no schema column.
-enum InsertTarget {
+pub(super) enum InsertTarget {
     Column(usize),
     Rowid(ast::Name),
 }
@@ -3066,10 +3066,15 @@ impl InsertTarget {
     }
 }
 
-fn bind_insert_columns(
+/// The column or the rowid that each value of an INSERT into `table` with
+/// the column list `names` goes to, in the order of the values. Without a
+/// list, the values go to the columns that store a value. With
+/// `num_values`, the number of the values, it checks that they fit; a caller
+/// that checks this itself gives None.
+pub(super) fn bind_insert_columns(
     table: &Table,
     names: Vec<ast::Name>,
-    num_values: usize,
+    num_values: Option<usize>,
 ) -> Result<Vec<InsertTarget>> {
     let storable = table
         .columns()
@@ -3081,7 +3086,7 @@ fn bind_insert_columns(
     } else {
         names.len()
     };
-    if expected != num_values {
+    if let Some(num_values) = num_values.filter(|num_values| *num_values != expected) {
         crate::bail_parse_error!(
             "table {} has {} columns but {} values were supplied",
             &table.legacy_name(),
@@ -3107,10 +3112,11 @@ fn bind_insert_columns(
             {
                 Ok(InsertTarget::Rowid(name))
             } else {
+                // SQLite names the column as the statement writes it.
                 crate::bail_parse_error!(
                     "table {} has no column named {}",
                     &table.legacy_name(),
-                    key
+                    name.as_str()
                 )
             }
         })
