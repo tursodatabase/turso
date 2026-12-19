@@ -38,9 +38,7 @@ use crate::generate::view::{
 use crate::generate::view_trigger::{choose_trigger_view, generate_view_trigger};
 use crate::known_gap::KnownGap;
 use crate::policy::{AlterTableConfig, Dialect, Policy};
-use crate::schema::{
-    ColumnDef, DataType, FkAction, ForeignKey, Index, Schema, Table, is_identifier_char,
-};
+use crate::schema::{ColumnDef, DataType, FkAction, ForeignKey, Index, Schema, Table};
 use crate::trace::{Origin, StmtKind};
 use sql_gen_macros::trace_gen;
 
@@ -2180,8 +2178,8 @@ pub(super) fn avoids_second_temp_trigger<C: Capabilities>(
 /// `when_clause` and `body`: `table` is in an attached database, the
 /// trigger names a table or view of the temp or the main database, and the
 /// policy avoids [`KnownGap::TempTriggerBodyResolvedInOtherDatabase`]. An
-/// object counts as named when its name is a word of the SQL of the WHEN
-/// clause or of a statement of the body.
+/// object counts as named when the WHEN clause or a statement of the body
+/// names it as a table (see [`TriggerStmt::add_table_names`]).
 fn avoids_temp_trigger_on_attached_table<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
@@ -2209,25 +2207,20 @@ fn avoids_temp_trigger_on_attached_table<C: Capabilities>(
                 .map(|v| v.name.as_str()),
         )
         .collect();
-    let mut texts = when_clause
-        .map(ToString::to_string)
-        .into_iter()
-        .chain(body.iter().map(ToString::to_string));
-    let names_other = texts.any(|sql| names.iter().any(|name| names_identifier(&sql, name)));
+    let mut named = Vec::new();
+    if let Some(condition) = when_clause {
+        condition.add_table_names(&mut named);
+    }
+    for stmt in body {
+        stmt.add_table_names(&mut named);
+    }
+    let names_other = named
+        .iter()
+        .any(|named| names.iter().any(|name| name.eq_ignore_ascii_case(named)));
     if names_other {
         ctx.record_avoided_gap(gap);
     }
     names_other
-}
-
-/// Whether `name` is a word of `sql`: an occurrence that is not a part of
-/// a longer identifier.
-fn names_identifier(sql: &str, name: &str) -> bool {
-    sql.match_indices(name).any(|(start, _)| {
-        let before = sql[..start].chars().next_back();
-        let after = sql[start + name.len()..].chars().next();
-        !before.is_some_and(is_identifier_char) && !after.is_some_and(is_identifier_char)
-    })
 }
 
 /// Generate trigger timing (BEFORE, AFTER, INSTEAD OF).
