@@ -302,6 +302,51 @@ expect error {
     ^2 columns assigned 1 values$
 }
 
+# As SET on a table, a subquery gives each column of a row value one of its
+# columns. The subquery can read the FROM clause.
+@setup view_with_log
+test update-from-row-value-subquery {
+    UPDATE v SET (a, b) = (SELECT f.k + 10, f.v || '!') FROM f WHERE f.k = v.a AND f.v <> 'f1b';
+    UPDATE v SET (b, a) = (SELECT v, k FROM f WHERE k = 2) FROM f WHERE f.v = 'f1b';
+    SELECT * FROM log;
+}
+expect {
+    u|1|x|11|f1!
+    u|2|y|12|f2!
+    u|1|x|2|f2
+    u|2|y|2|f2
+}
+
+# The columns of a row value come from the same row of the subquery.
+@setup view_with_log
+test update-from-row-value-subquery-gives-columns-of-one-row {
+    UPDATE v SET (a, b) = (SELECT r, r FROM (SELECT abs(random()) % 1000 + 1000 AS r)) FROM f WHERE f.v = 'f2';
+    SELECT count(*), sum(na = CAST(nb AS INTEGER)), typeof(na), typeof(nb) FROM log;
+}
+expect {
+    2|2|integer|text
+}
+
+# A subquery without rows gives NULL to each column of the row value. A later
+# SET item of a column replaces its value.
+@setup view_with_log
+test update-from-row-value-subquery-without-rows {
+    UPDATE v SET (a, b) = (SELECT k, v FROM f WHERE 0), b = 'z' FROM f WHERE f.v = 'f2';
+    SELECT * FROM log;
+}
+expect {
+    u|1|x||z
+    u|2|y||z
+}
+
+@setup view_with_log
+test update-from-row-value-subquery-with-other-number-of-columns-fails {
+    UPDATE v SET (a, b) = (SELECT 1, 2, 3) FROM f;
+}
+expect error {
+    ^2 columns assigned 3 values$
+}
+
 # The FROM clause can have a table with the name of the view as its alias.
 @setup view_with_log
 test update-from-alias-with-name-of-view {

@@ -544,32 +544,32 @@ fn bind_update_from_rows(
     let column_count = table.columns().len();
     let mut columns: Vec<Option<SetValue>> = (0..column_count).map(|_| None).collect();
     let mut rowid = None;
+    // The values of the SET items, and the number of targets of each value. A
+    // subquery is one value for all the targets of its item, because only the
+    // binding gives it its columns.
     let mut values = Vec::new();
+    let mut widths = Vec::new();
+    let mut target_count = 0;
     for ast::Set { col_names, expr } in sets {
         let targets = set_targets(table, &col_names)?;
         let expr = super::update::without_single_item_parentheses(expr);
-        let exprs = if matches!(*expr, ast::Expr::Subquery(_)) {
-            if col_names.len() > 1 {
-                // FIXME: a row value subquery would need one SELECT result
-                // column for each of its columns, which the binding of a
-                // SELECT cannot give.
-                bail_parse_error!(
-                    "a row value of {} columns in UPDATE ... FROM on a view is not supported: {expr}",
-                    col_names.len()
-                )
-            }
-            smallvec::smallvec![expr]
+        if matches!(*expr, ast::Expr::Subquery(_)) {
+            values.push(expr);
+            widths.push(targets.len());
         } else {
-            super::update::split_update_set_values(expr, col_names.len())?
-        };
-        for (target, expr) in targets.into_iter().zip(exprs) {
-            let value = SetValue::InRow(column_count + values.len());
-            // A view has no DEFAULT, so DEFAULT gives NULL.
-            values.push(if matches!(*expr, ast::Expr::Default) {
-                Box::new(ast::Expr::Literal(ast::Literal::Null))
-            } else {
-                expr
-            });
+            for expr in split_update_set_values(expr, targets.len())? {
+                // A view has no DEFAULT, so DEFAULT gives NULL.
+                values.push(if matches!(*expr, ast::Expr::Default) {
+                    Box::new(ast::Expr::Literal(ast::Literal::Null))
+                } else {
+                    expr
+                });
+                widths.push(1);
+            }
+        }
+        for target in targets {
+            let value = SetValue::InRow(column_count + target_count);
+            target_count += 1;
             match target {
                 Some(index) => columns[index] = Some(value),
                 None => rowid = Some(value),
@@ -653,6 +653,18 @@ fn bind_update_from_rows(
             is_rowid_alias: false,
         };
         plan.table_references.mark_column_used(view_id, index);
+    }
+    // Each target of a subquery reads one column of the subquery, as SET on a
+    // table does, so that the subquery runs one time for each row.
+    let values = plan.result_columns.split_off(column_count);
+    for (mut value, width) in values.into_iter().zip(widths) {
+        let expr = std::mem::replace(&mut value.expr, ast::Expr::Literal(ast::Literal::Null));
+        for expr in split_update_set_values(Box::new(expr), width)? {
+            plan.result_columns.push(ResultSetColumn {
+                expr: *expr,
+                ..value.clone()
+            });
+        }
     }
     Ok(ViewUpdate {
         rows: Box::new(rows),

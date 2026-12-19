@@ -154,10 +154,6 @@ UPDATE names SET name = upper(name) WHERE id = 1;
 - `RETURNING` reads `NEW` after the triggers ran.
 - `changes()` is 0 after the statement. `PRAGMA count_changes` counts the rows for which the triggers ran.
 
-<Warning>
-In `UPDATE ... FROM` on a view, a `SET` clause that gives several columns the values of a subquery, such as `SET (a, b) = (SELECT x, y FROM t)`, is not supported yet.
-</Warning>
-
 ## Examples
 
 ### Update rows matching a condition
