@@ -42,6 +42,7 @@ use crate::classes::{class_catalog, RelationClass};
 use crate::depends::{self, Dependency, DependencyKind, ObjectAddress, Oid};
 use crate::descriptions::undefined_relation;
 use crate::error::{not_supported, sqlstate_error};
+use crate::functions::ruleutils::simple_quote_literal;
 use crate::oids::FIRST_NORMAL_OBJECT_ID;
 use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
 use crate::sql_functions::{qualified_name, SqlFunction};
@@ -706,10 +707,16 @@ pub(crate) fn triggers_of_function(conn: &Connection, function_oid: i64) -> Vec<
 pub(crate) fn trigger_definition(conn: &Connection, oid: i64, pretty: bool) -> Option<String> {
     let schema = conn.current_schema();
     let (class, trigger, data) = stored_triggers(&schema).find(|(_, _, data)| data.oid == oid)?;
+    let time = match trigger.time {
+        ast::TriggerTime::Before => "BEFORE",
+        ast::TriggerTime::After => "AFTER",
+        ast::TriggerTime::InsteadOf => "INSTEAD OF",
+    };
     let event = match trigger.event {
         ast::TriggerEvent::Insert => "INSERT",
         ast::TriggerEvent::Delete => "DELETE",
-        ast::TriggerEvent::Update | ast::TriggerEvent::UpdateOf(_) => "UPDATE",
+        ast::TriggerEvent::Update => "UPDATE",
+        ast::TriggerEvent::UpdateOf(_) => unreachable!("tursopg refuses UPDATE OF in a trigger"),
     };
     let table = if pretty {
         crate::catalog::regclass_text(conn, class.oid)
@@ -727,17 +734,17 @@ pub(crate) fn trigger_definition(conn: &Connection, oid: i64, pretty: bool) -> O
     let function_name =
         qualified_function_name(schema.namespace_name(function.namespace)?, &function.name);
     let function = crate::sql_functions::printed_call(conn, &function_name, 0)?.name;
-    // PostgreSQL's simple_quote_literal doubles each quote when
-    // standard_conforming_strings is on, as it always is in tursopg.
-    let arguments: Vec<String> = data
-        .arguments
-        .iter()
-        .map(|argument| format!("'{}'", argument.replace('\'', "''")))
-        .collect();
+    let mut arguments = String::new();
+    for (i, argument) in data.arguments.iter().enumerate() {
+        if i > 0 {
+            arguments.push_str(", ");
+        }
+        simple_quote_literal(&mut arguments, argument);
+    }
+    // Trigger::of_catalog makes only triggers FOR EACH ROW.
     Some(format!(
-        "CREATE TRIGGER {} BEFORE {event} ON {table} FOR EACH ROW EXECUTE FUNCTION {function}({})",
+        "CREATE TRIGGER {} {time} {event} ON {table} FOR EACH ROW EXECUTE FUNCTION {function}({arguments})",
         quote_identifier(&trigger.name),
-        arguments.join(", ")
     ))
 }
 

@@ -3253,7 +3253,7 @@ mod regex;
 mod regexp;
 mod regproc;
 mod rowtypes;
-mod ruleutils;
+pub(crate) mod ruleutils;
 mod tid;
 mod timestamp;
 mod uuid;

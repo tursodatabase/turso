@@ -268,7 +268,7 @@ fn deparse_default(call: &Call<'_>, constant: &str, argtype: Oid) -> Result<Stri
 /// single quotes, with each quote doubled.
 // FIXME(pg-guc): PostgreSQL also doubles each backslash when the setting
 // standard_conforming_strings is off. tursopg has the setting on only.
-fn simple_quote_literal(buf: &mut String, val: &str) {
+pub(crate) fn simple_quote_literal(buf: &mut String, val: &str) {
     buf.push('\'');
     buf.push_str(&val.replace('\'', "''"));
     buf.push('\'');
